@@ -250,6 +250,25 @@ fn mutate_commit(
                                 // aggregate is the OCC baseline for the next redo.
                                 obj.insert("beforeSnapshot".to_string(), live);
                             }
+                        } else if kind == "codex_phase" && op_kind == "patch" {
+                            // restore_phase_patch advances the row's version and
+                            // updated_at, so the journal's pre-commit snapshot is no
+                            // longer the live state. The Undo's change-feed `after`
+                            // is this beforeSnapshot: without the live state here the
+                            // next write to the phase (or a delete of its entry)
+                            // fails with NARRATIVE_CHANGE_FEED_DISCONTINUITY.
+                            let live = collect_phase_snapshot(conn, id)?;
+                            let live_version = live
+                                .get("version")
+                                .and_then(Value::as_i64)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("phase snapshot missing version after undo")
+                                })?;
+                            if let Some(obj) = row.as_object_mut() {
+                                obj.insert("version".to_string(), Value::from(live_version));
+                                // Keep `snapshot` as the post-apply (redo) target.
+                                obj.insert("beforeSnapshot".to_string(), live);
+                            }
                         }
                         after_entities.push(row);
                     }
