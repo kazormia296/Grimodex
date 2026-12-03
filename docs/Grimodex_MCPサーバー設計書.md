@@ -232,8 +232,8 @@ pub fn open_db(workspace_path: &Path) -> Result<Connection> {
 }
 ```
 
-※ 現状の実装では、絞り込みで親の行が外れると、その下の行は返らない。`node_type` に `scene`・`note` を
-指定すると root 直下の一致する行だけになる（`status` の指定も、親の folder が一致しなければ同じ）。
+※ `node_type`・`status` で絞ると、一致する行を読む順で返す。一致する行は、最も近い一致する祖先の
+`children` に入り、無ければ最上位に出る。
 
 **戻り値:**
 ```json
@@ -898,7 +898,7 @@ Grimodex 内蔵 Agent の read-only executor 14 種のうち、専用 MCP ツー
 | `search_codex` | `search_project(scope="codex")` |
 | `list_codex_by_type` | `list_codex_entries(type_slug=...)` |
 | `get_codex_entry` | `get_codex_entry(entry_id=...)` |
-| `list_chapters` | `list_tree(node_type=...)`（絞り込みの注意は §3.2） |
+| `list_chapters` | `list_tree(node_type=...)`（絞り込んだ行の並びは §3.2） |
 | `get_scene` | `read_scene(scene_id=...)` |
 | `search_scenes` | `search_project(scope="scenes")` |
 | `search_snippets` | `search_project(scope="snippets")` または `list_snippets(tag=...)` |
