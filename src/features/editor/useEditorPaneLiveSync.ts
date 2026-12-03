@@ -12,6 +12,10 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
+import {
+  adoptPeerBodySource,
+  readLoadedPhaseBodySource,
+} from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import {
   useSceneContentStore,
@@ -33,6 +37,14 @@ import type { EditorInstanceId } from "./document/documentKey";
 import type { SplitLineage } from "./document/splitLineage";
 import type { AutoSave } from "@/hooks/useAutoSave";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
+
+function matchesPeerDocument(editor: TiptapEditor, content: object): boolean {
+  try {
+    return editor.state.doc.eq(editor.schema.nodeFromJSON(content));
+  } catch {
+    return false;
+  }
+}
 
 interface EditorPaneLiveSyncOptions {
   documentSession: Pick<
@@ -88,12 +100,12 @@ export function useEditorPaneLiveSync({
       activeLoadedDocumentKey,
       editorInstanceIdRef.current,
       (next, senderVersion, droppedPaneMirror) => {
+        const documentKey =
+          loadedDocumentKeyRef.current ?? activeLoadedDocumentKey;
         if (
           !inputProjectionReadyRef.current ||
           inputProjectionKeyRef.current !== subscribedProjectionKey ||
-          encodeDocumentKey(
-            loadedDocumentKeyRef.current ?? activeLoadedDocumentKey,
-          ) !== subscribedDocumentKey
+          encodeDocumentKey(documentKey) !== subscribedDocumentKey
         ) {
           return;
         }
@@ -131,17 +143,12 @@ export function useEditorPaneLiveSync({
         ) {
           return;
         }
-        // 本文が同じ写しは当てない（caret を保つ）。本文は相手と同じなので、由来は
-        // 相手の画面のものを引き継ぐ。相手が打っていた分があれば記録は空にする。
-        try {
-          if (editor.state.doc.eq(editor.schema.nodeFromJSON(next))) {
-            if (senderVersion && splitLineage.adopt(senderVersion.lineage)) {
-              resetPeerUndo(editor);
-            }
-            return;
+        // 同じ本文は当てず caret を保つ。相手の編集が含まれていれば undo を空にする。
+        if (matchesPeerDocument(editor, next)) {
+          if (senderVersion && splitLineage.adopt(senderVersion.lineage)) {
+            resetPeerUndo(editor);
           }
-        } catch {
-          // setContent 側の既存の変換に任せる。
+          return;
         }
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
@@ -150,10 +157,17 @@ export function useEditorPaneLiveSync({
             runProgrammaticProjectionUpdate(() => {
               // 版の読み手を渡すのは分割の相手の EditorPane だけ。AI の反映、改名、
               // 小さい編集欄の写しは、今まで通り記録に積む。
+              const before = editor.state.doc;
               applyPeerDocument(editor, next, {
                 resetUndo: !!senderVersion || !!droppedPaneMirror,
                 asSent: !!senderVersion,
               });
+              if (
+                documentKey.kind === "codex" &&
+                !editor.state.doc.eq(before)
+              ) {
+                adoptPeerBodySource(documentKey, senderVersion);
+              }
             });
             markEnd("editor.externalSync.setContent");
           });
@@ -185,13 +199,21 @@ export function useEditorPaneLiveSync({
       ) {
         return;
       }
+      const documentKey =
+        loadedDocumentKeyRef.current ?? activeLoadedDocumentKey;
       useSceneContentStore
         .getState()
         .setLiveContent(
           activeLoadedDocumentKey,
           editor.getJSON(),
           editorInstanceIdRef.current,
-          createSenderVersionReader(mutationGate, lineage),
+          createSenderVersionReader(
+            mutationGate,
+            lineage,
+            documentKey.kind === "codex"
+              ? readLoadedPhaseBodySource(documentKey)
+              : undefined,
+          ),
         );
     });
     return () => {

@@ -282,16 +282,14 @@ fn read_owned_state(conn: &Connection, run_id: &str) -> Result<Option<(String, R
         .optional()?)
 }
 
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "discarded")
+}
+
 fn require_nonterminal_state(conn: &Connection, run_id: &str, owner: &str) -> Result<RunState> {
     let (actual_owner, state) = read_owned_state(conn, run_id)?.context("AGENT_RUN_NOT_FOUND")?;
     ensure!(actual_owner == owner, "AGENT_RUN_OWNER_MISMATCH");
-    ensure!(
-        !matches!(
-            state.status.as_str(),
-            "completed" | "failed" | "cancelled" | "discarded"
-        ),
-        "AGENT_RUN_TERMINAL"
-    );
+    ensure!(!is_terminal_status(&state.status), "AGENT_RUN_TERMINAL");
     Ok(state)
 }
 
@@ -454,11 +452,13 @@ pub fn list_finalizing(db: &Database) -> Result<Vec<FinalizingRun>> {
     })
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunStatus {
     pub run_id: String,
     pub project_id: String,
     pub chat_session_id: String,
+    #[serde(skip_serializing)]
     pub execution_owner: String,
     pub status: String,
     pub version: i64,
@@ -508,6 +508,156 @@ pub fn get_run_status(db: &Database, run_id: &str) -> Result<Option<RunStatus>> 
                 RunStatus::from_row,
             )
             .optional()?)
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingInteractionView {
+    kind: String,
+    interaction_id: String,
+    version: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunView {
+    #[serde(flatten)]
+    run: RunStatus,
+    owned_by_caller: bool,
+    turn_id: String,
+    route: String,
+    mastra_memory_turn: bool,
+    origin_user_message_id: String,
+    origin_assistant_message_id: Option<String>,
+    model_provider_id: String,
+    model_id: String,
+    endpoint_hash: String,
+    activity_at: String,
+    created_at: String,
+    finalizing_target_status: Option<String>,
+    checkpoint_step: i64,
+    checkpoint_bytes: i64,
+    ledger_entry_count: i64,
+    pending: Option<PendingInteractionView>,
+}
+
+pub fn get_run_view(db: &Database, run_id: &str, caller: Option<&str>) -> Result<Option<RunView>> {
+    db.with_conn(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT r.run_id,r.project_id,r.chat_session_id,r.execution_owner,r.status,
+                        r.version,r.resumable,r.terminal_reason,r.interrupt_reason,
+                        r.not_resumable_reason,r.resume_block_detail,r.finalizing_target_reason,
+                        r.route,r.turn_id,r.mastra_memory_turn,r.origin_user_message_id,
+                        r.origin_assistant_message_id,r.model_provider_id,r.model_id,r.endpoint_hash,
+                        r.activity_at,r.created_at,r.finalizing_target_status,r.checkpoint_step,
+                        COALESCE(length(CAST(r.checkpoint AS BLOB)),0),
+                        json_array_length(r.tool_call_ledger),i.interaction_id,i.kind,i.version
+                   FROM agent_runs r LEFT JOIN agent_run_interactions i
+                     ON i.run_id=r.run_id AND i.root_run_id=r.root_run_id AND i.status='pending'
+                  WHERE r.run_id=?1",
+                [run_id],
+                |row| {
+                    let run = RunStatus::from_row(row)?;
+                    let owned_by_caller = caller == Some(run.execution_owner.as_str());
+                    let pending = match row.get::<_, Option<String>>(26)? {
+                        Some(interaction_id) => Some(PendingInteractionView {
+                            kind: row.get(27)?,
+                            interaction_id,
+                            version: row.get(28)?,
+                        }),
+                        None => None,
+                    };
+                    Ok(RunView {
+                        run,
+                        owned_by_caller,
+                        turn_id: row.get(13)?,
+                        route: row.get(12)?,
+                        mastra_memory_turn: row.get(14)?,
+                        origin_user_message_id: row.get(15)?,
+                        origin_assistant_message_id: row.get(16)?,
+                        model_provider_id: row.get(17)?,
+                        model_id: row.get(18)?,
+                        endpoint_hash: row.get(19)?,
+                        activity_at: row.get(20)?,
+                        created_at: row.get(21)?,
+                        finalizing_target_status: row.get(22)?,
+                        checkpoint_step: row.get(23)?,
+                        checkpoint_bytes: row.get(24)?,
+                        ledger_entry_count: row.get(25)?,
+                        pending,
+                    })
+                },
+            )
+            .optional()?)
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeState {
+    run_id: String,
+    version: i64,
+    status: String,
+    owned_by_caller: bool,
+    checkpoint_step: i64,
+    checkpoint_digest: Option<String>,
+    checkpoint: Option<Value>,
+    ledger: Vec<LedgerEntry>,
+}
+
+/// 他 owner の finalizing は、回収（recover_finalizing）で interrupted になってから読める。
+pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> Result<ResumeState> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT version,status,execution_owner,checkpoint_step,checkpoint_digest,route,
+                    not_resumable_reason,checkpoint,tool_call_ledger
+               FROM agent_runs WHERE run_id=?1",
+        )?;
+        let mut rows = stmt.query([run_id])?;
+        let row = rows.next()?.context("AGENT_RUN_NOT_FOUND")?;
+        let status: String = row.get(1)?;
+        let owner: String = row.get(2)?;
+        let owned_by_caller = caller == Some(owner.as_str());
+        ensure!(!is_terminal_status(&status), "AGENT_RUN_TERMINAL");
+        ensure!(
+            status == "interrupted" || owned_by_caller,
+            "AGENT_RUN_OWNER_MISMATCH"
+        );
+
+        let route: String = row.get(5)?;
+        let reason: Option<String> = row.get(6)?;
+        let (checkpoint, ledger) =
+            if route == RunRoute::Mastra.sql() || reason.as_deref() == Some("restored_from_copy") {
+                (None, Vec::new())
+            } else {
+                let checkpoint = row
+                    .get::<_, Option<String>>(7)
+                    .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
+                ensure!(
+                    checkpoint.as_ref().is_none_or(Value::is_object),
+                    "AGENT_RUN_CHECKPOINT_INVALID"
+                );
+                let ledger: String = row.get(8)?;
+                let ledger = serde_json::from_str(&ledger)
+                    .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
+                (checkpoint, ledger)
+            };
+        Ok(ResumeState {
+            run_id: run_id.into(),
+            version: row.get(0)?,
+            status,
+            owned_by_caller,
+            checkpoint_step: row.get(3)?,
+            checkpoint_digest: row.get(4)?,
+            checkpoint,
+            ledger,
+        })
     })
 }
 
