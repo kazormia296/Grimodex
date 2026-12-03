@@ -2176,6 +2176,7 @@ fn validate_codex_parent_in_project(
     project_id: &str,
     entry_id: &str,
     parent_id: Option<&str>,
+    current_parent_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let Some(parent_id) = parent_id else {
         return Ok(());
@@ -2193,6 +2194,29 @@ fn validate_codex_parent_in_project(
         found == 1,
         "codex parent '{parent_id}' is not found in project '{project_id}'"
     );
+    // Preserve edits to other fields when the existing parent link is unchanged.
+    if Some(parent_id) == current_parent_id {
+        return Ok(());
+    }
+
+    let mut next_parent =
+        conn.prepare_cached("SELECT parent_id FROM codex_entries WHERE id = ?1")?;
+    let mut visited = std::collections::HashSet::new();
+    let mut ancestor = Some(parent_id.to_owned());
+    while let Some(id) = ancestor {
+        anyhow::ensure!(
+            id != entry_id,
+            "codex parent '{parent_id}' would create a cycle for entry '{entry_id}'"
+        );
+        if visited.contains(&id) {
+            break;
+        }
+        ancestor = next_parent
+            .query_row([&id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        visited.insert(id);
+    }
     Ok(())
 }
 
@@ -2202,7 +2226,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
     input: CodexEntryCreateTxInput<'_>,
 ) -> anyhow::Result<CodexEntryCreateTxResult> {
     let parent_id = normalize_codex_parent_id(input.parent_id);
-    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, parent_id)?;
+    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, parent_id, None)?;
     conn.execute(
         "INSERT INTO codex_entries
          (id, project_id, type, name, aliases, excluded_aliases, readings,
@@ -2420,7 +2444,13 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
         Some(parent_id) => parent_id,
         None => current_parent_id,
     };
-    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, effective_parent_id)?;
+    validate_codex_parent_in_project(
+        conn,
+        input.project_id,
+        input.entry_id,
+        effective_parent_id,
+        current_parent_id,
+    )?;
 
     let current_summary: Option<String> = conn.query_row(
         "SELECT summary FROM codex_entries WHERE id = ?1 AND project_id = ?2",
@@ -14312,6 +14342,89 @@ mod tests {
             codex_root_and_spans(&db, "local-target")["parentId"],
             "local-parent"
         );
+    }
+
+    #[test]
+    fn codex_parent_change_rejects_two_and_three_entry_cycles() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "a", "A", 5);
+        for (entry_id, parent_id) in [("b", "a"), ("c", "b")] {
+            let mut create = tracked_codex_create_payload(&project_id, entry_id, entry_id, 5);
+            create.parent_id = Some(parent_id.into());
+            agent_codex_create_impl(&db, create).expect("create a descendant");
+        }
+
+        let before = codex_root_and_spans(&db, "a");
+        let journals_before = table_count(&db, "undo_journal");
+        let changes_before = table_count(&db, "change_events");
+        for new_parent in ["b", "c"] {
+            let mut patch = tracked_codex_update_payload(&project_id, "a", 1, "A", 5);
+            patch.parent_id = Some(new_parent.into());
+            let error = agent_codex_update_impl(&db, patch).expect_err("reject the cycle");
+            assert!(
+                error.to_string().contains("would create a cycle"),
+                "{error:#}"
+            );
+            assert_eq!(codex_root_and_spans(&db, "a"), before);
+            assert_eq!(table_count(&db, "undo_journal"), journals_before);
+            assert_eq!(table_count(&db, "change_events"), changes_before);
+        }
+
+        let mut patch = tracked_codex_update_payload(&project_id, "b", 1, "B", 5);
+        patch.parent_id = Some(String::new());
+        agent_codex_update_impl(&db, patch).expect("remove the parent");
+        assert_eq!(codex_root_and_spans(&db, "b")["parentId"], Value::Null);
+
+        let mut patch = tracked_codex_update_payload(&project_id, "a", 1, "A", 5);
+        patch.parent_id = Some("c".into());
+        agent_codex_update_impl(&db, patch).expect("reattach under a disconnected entry");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "c");
+    }
+
+    #[test]
+    fn codex_parent_change_terminates_on_preexisting_cycles() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        db.with_conn(|conn| {
+            for id in ["a", "b", "c", "d", "outside"] {
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, type, name, version)
+                     VALUES (?1, ?2, 'character', ?1, 1)",
+                    rusqlite::params![id, project_id],
+                )?;
+            }
+            for (id, parent_id) in [("a", "b"), ("b", "a"), ("c", "d"), ("d", "c")] {
+                conn.execute(
+                    "UPDATE codex_entries SET parent_id = ?1 WHERE id = ?2",
+                    rusqlite::params![parent_id, id],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed two preexisting cycles");
+
+        agent_codex_update_impl(
+            &db,
+            tracked_codex_update_payload(&project_id, "a", 1, "Edited", 5),
+        )
+        .expect("allow an edit that preserves the old parent");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "b");
+
+        let mut create = tracked_codex_create_payload(&project_id, "new", "New", 5);
+        create.parent_id = Some("c".into());
+        agent_codex_create_impl(&db, create).expect("stop at a repeated ancestor");
+        assert_eq!(codex_root_and_spans(&db, "new")["parentId"], "c");
+
+        let mut patch = tracked_codex_update_payload(&project_id, "a", 2, "Edited", 5);
+        patch.parent_id = Some("outside".into());
+        agent_codex_update_impl(&db, patch).expect("move A outside its cycle");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "outside");
+
+        let mut patch = tracked_codex_update_payload(&project_id, "c", 1, "C", 5);
+        patch.parent_id = Some(String::new());
+        agent_codex_update_impl(&db, patch).expect("detach a member of an existing cycle");
+        assert_eq!(codex_root_and_spans(&db, "c")["parentId"], Value::Null);
     }
 
     #[test]
