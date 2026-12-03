@@ -457,6 +457,91 @@ fn current_marker_missing_invariants_uses_shadow_path() {
 }
 
 #[test]
+fn current_schema_without_scene_ref_shadow_migrates_then_opens_on_fast_path() {
+    use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
+
+    let ws = temp_workspace("missing-scene-ref");
+    let db_path = ws.join("grimodex.db");
+    {
+        let db = Database::new(&db_path).expect("new database");
+        db.migrate().expect("migrate current");
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            conn.execute_batch(
+                "DROP TRIGGER change_events_scene_ref_capture;
+                 ALTER TABLE change_events DROP COLUMN scene_ref;",
+            )?;
+            assert!(!has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })
+        .expect("shape pre-scene_ref schema 51");
+    }
+    assert_eq!(live_user_version(&ws), SCHEMA_VERSION);
+
+    #[cfg(feature = "test-failpoints")]
+    {
+        let before = sha256_file(&db_path);
+        let error = migration_supervisor::open_or_migrate_workspace_db_with_failpoint(
+            &ws,
+            Some(Failpoint::DiskFull),
+        )
+        .expect_err("insufficient capacity aborts before snapshot");
+        assert!(matches!(
+            error,
+            migration_supervisor::MigrationSupervisorError::Failpoint(Failpoint::DiskFull)
+        ));
+        assert!(!ws.join("backups/migrations").exists());
+        assert_eq!(sha256_file(&db_path), before);
+    }
+
+    let outcome = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("shadow migrate");
+    match outcome {
+        WorkspaceOpenDbOutcome::Migrated {
+            from_schema,
+            to_schema,
+            receipt_path,
+            opened,
+        } => {
+            assert_eq!((from_schema, to_schema), (SCHEMA_VERSION, SCHEMA_VERSION));
+            assert!(receipt_path.is_file());
+            drop(opened);
+        }
+        other => panic!("expected an in-version shadow migration, got {other:?}"),
+    }
+    let snapshots = || {
+        fs::read_dir(ws.join("backups/migrations"))
+            .expect("migration snapshots directory")
+            .map(|entry| entry.expect("snapshot entry").path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("db"))
+            .collect::<Vec<_>>()
+    };
+    let saved = snapshots();
+    assert_eq!(saved.len(), 1);
+    let snapshot = rusqlite::Connection::open_with_flags(
+        &saved[0],
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open pre-migration snapshot");
+    assert!(!has_current_schema_checkpoint_invariants(&snapshot).expect("snapshot checkpoint"));
+    let live =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("open migrated DB");
+    assert!(has_current_schema_checkpoint_invariants(&live).expect("live checkpoint"));
+    drop(live);
+
+    let before = sha256_file(&db_path);
+    let reopened =
+        migration_supervisor::open_or_migrate_workspace_db(&ws).expect("reopen schema 51");
+    assert!(
+        matches!(reopened, WorkspaceOpenDbOutcome::Ready { .. }),
+        "{reopened:?}"
+    );
+    drop(reopened);
+    assert_eq!(sha256_file(&db_path), before);
+    assert_eq!(snapshots(), saved);
+}
+
+#[test]
 fn current_marker_missing_change_feed_index_is_shadow_repaired() {
     let ws = temp_workspace("missing-feed-index");
     let db_path = ws.join("grimodex.db");

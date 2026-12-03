@@ -397,7 +397,7 @@ impl ParkWindow {
     }
 }
 
-/// The only write of `change_events` outside the append (DR-SRX-9, 確認 115).
+/// The `change_events` writes made by snapshot restore (DR-SRX-9, 確認 115・131).
 ///
 /// A project snapshot restore deletes the scenes of the Body scope and puts
 /// them back, and `change_events.scene_id` (`ON DELETE SET NULL`) would lose
@@ -410,13 +410,13 @@ impl ParkWindow {
 /// - `park`: `scene_id` becomes `<prefix> || scene_id`, for the rows whose
 ///   scene is one of the project's scenes;
 /// - `restore`: a parked value becomes the scene id it was made from when that
-///   scene exists, and NULL when it does not (what the foreign key does when
-///   a scene is deleted).
+///   scene exists. When it does not, that id is saved in `scene_ref` and
+///   `scene_id` becomes NULL (確認 131 Q9).
 ///
-/// No other column is read into a write, no value other than "the parked
-/// value, with or without the prefix" or NULL can be produced, and the caller
-/// never passes a string (the prefix is built here from the snapshot id).
-/// Rows are never inserted or deleted.
+/// `scene_ref` is written only for those rows. No other column is read into a
+/// write, no value other than "the parked value, with or without the prefix"
+/// or NULL can be produced, and the caller never passes a string (the prefix
+/// is built here from the snapshot id). Rows are never inserted or deleted.
 pub(crate) struct RestoreSceneIdParking {
     window: ParkWindow,
 }
@@ -438,8 +438,8 @@ impl RestoreSceneIdParking {
         )?)
     }
 
-    /// Put the parked values back; returns how many rows lost their scene
-    /// because the scene is gone.
+    /// Put the parked values back and return how many were saved in `scene_ref`
+    /// because their scene is gone.
     pub(crate) fn restore(&self, conn: &Connection) -> anyhow::Result<usize> {
         conn.execute(
             "UPDATE change_events
@@ -457,9 +457,13 @@ impl RestoreSceneIdParking {
         )?;
         Ok(conn.execute(
             "UPDATE change_events
-                SET scene_id = NULL
+                SET scene_ref = substr(scene_id, ?3), scene_id = NULL
               WHERE scene_id >= ?1 AND scene_id < ?2",
-            params![self.window.prefix, self.window.upper],
+            params![
+                self.window.prefix,
+                self.window.upper,
+                self.window.original_from
+            ],
         )?)
     }
 
@@ -497,6 +501,9 @@ impl Database {
         self.with_conn(|conn| append_change_events(conn, project_id, session_id, events))
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::assert_chain_ok;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -637,7 +644,8 @@ mod tests {
                 sequence INTEGER NOT NULL,
                 timestamp INTEGER NOT NULL,
                 prev_hash TEXT NOT NULL,
-                hash TEXT NOT NULL
+                hash TEXT NOT NULL,
+                scene_ref TEXT
              );
              CREATE UNIQUE INDEX uq_change_events_project_seq
                 ON change_events(project_id, sequence);
@@ -671,17 +679,17 @@ mod tests {
         conn
     }
 
-    fn stored_events(conn: &Connection) -> Vec<StoredEvent> {
+    fn stored_events(conn: &Connection, project_id: &str) -> Vec<StoredEvent> {
         let mut stmt = conn
             .prepare(
-                "SELECT project_id, scene_id, domain, op_type, entity_type, entity_id,
+                "SELECT project_id, COALESCE(scene_id, scene_ref), domain, op_type, entity_type, entity_id,
                         payload, session_id, sequence, timestamp, prev_hash, hash
                  FROM change_events
-                 WHERE project_id = 'p'
+                 WHERE project_id = ?1
                  ORDER BY sequence",
             )
             .unwrap();
-        stmt.query_map([], |row| {
+        stmt.query_map([project_id], |row| {
             Ok(StoredEvent {
                 project_id: row.get(0)?,
                 scene_id: row.get(1)?,
@@ -702,8 +710,8 @@ mod tests {
         .unwrap()
     }
 
-    fn assert_chain_ok(conn: &Connection) {
-        let events = stored_events(conn);
+    pub(crate) fn assert_chain_ok(conn: &Connection, project_id: &str) {
+        let events = stored_events(conn, project_id);
         let mut previous: Option<String> = None;
         for (idx, event) in events.iter().enumerate() {
             assert_eq!(event.sequence, idx as i64 + 1);
@@ -729,6 +737,91 @@ mod tests {
             assert_eq!(event.hash, recomputed);
             previous = Some(event.hash.clone());
         }
+    }
+
+    #[test]
+    fn scene_ref_trigger_uses_the_park_window_and_ignores_parked_old_values() {
+        use grimodex_core::workspace_schema::CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL;
+
+        let (root, upper) = ParkWindow::reserved_range();
+        assert_eq!(root, RESTORE_PARK_ROOT);
+        assert!(CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL.contains(&format!(
+            "(OLD.scene_id < '{root}' OR OLD.scene_id >= '{upper}')"
+        )));
+
+        let db = crate::test_support::current_schema_memory().expect("migrated schema");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('p', 'Test');
+                 INSERT INTO tree_nodes (id, project_id, node_type) VALUES
+                    ('stays', 'p', 'scene'), ('gone', 'p', 'scene'), ('legacy', 'p', 'scene');",
+            )?;
+            append_change_events(
+                conn,
+                "p",
+                "s",
+                &[
+                    event("stays", Some("stays"), 1),
+                    event("gone", Some("gone"), 2),
+                    event("legacy", Some("legacy"), 3),
+                ],
+            )?;
+            let count_refs = |conn: &Connection| -> rusqlite::Result<i64> {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM change_events WHERE scene_ref IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+            };
+            let parking = RestoreSceneIdParking::for_snapshot("snap__雪");
+            assert!(parking
+                .park(conn, "p")
+                .expect_err("undeferred FK must reject parking")
+                .to_string()
+                .contains("FOREIGN KEY constraint failed"));
+            let tx = conn.unchecked_transaction()?;
+            tx.pragma_update(None, "defer_foreign_keys", true)?;
+            assert_eq!(parking.park(&tx, "p")?, 3);
+            assert_eq!(count_refs(&tx)?, 0, "parking does not write scene_ref");
+            tx.execute_batch(
+                "DELETE FROM tree_nodes WHERE project_id = 'p';
+                              INSERT INTO tree_nodes (id, project_id, node_type)
+                              VALUES ('stays', 'p', 'scene');",
+            )?;
+            assert_eq!(count_refs(&tx)?, 0, "DELETE does not capture parked values");
+            // The pre-HSR/1 second UPDATE only cleared the parked scene_id.
+            tx.execute(
+                "UPDATE change_events SET scene_id = NULL WHERE event_uid = 'legacy'",
+                [],
+            )?;
+            assert_eq!(
+                count_refs(&tx)?,
+                0,
+                "clearing a parked value does not capture it"
+            );
+            assert_eq!(parking.restore(&tx)?, 1);
+            assert_eq!(parking.remaining(&tx)?, 0);
+            let rows = tx
+                .prepare("SELECT scene_id, scene_ref FROM change_events ORDER BY sequence")?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                rows,
+                [
+                    (Some("stays".into()), None),
+                    (None, Some("gone".into())),
+                    (None, None)
+                ]
+            );
+            tx.commit()?;
+            Ok(())
+        })
+        .expect("exercise each parking update");
     }
 
     #[test]
@@ -768,7 +861,7 @@ mod tests {
 
         assert_eq!(result.inserted_count, 2);
         assert_eq!(result.tail_sequence, 2);
-        assert_chain_ok(&conn);
+        assert_chain_ok(&conn, "p");
     }
 
     #[test]
@@ -793,8 +886,8 @@ mod tests {
         assert_eq!(first.inserted_count, 2);
         assert_eq!(second.inserted_count, 0);
         assert_eq!(second.tail_sequence, 2);
-        assert_eq!(stored_events(&conn).len(), 2);
-        assert_chain_ok(&conn);
+        assert_eq!(stored_events(&conn, "p").len(), 2);
+        assert_chain_ok(&conn, "p");
     }
 
     #[test]
@@ -828,8 +921,8 @@ mod tests {
             .unwrap();
         assert_eq!(uid1_count, 1, "committed prefix must not duplicate");
         assert_eq!(uid2_count, 1, "merged-in new event must persist");
-        assert_eq!(stored_events(&conn).len(), 2);
-        assert_chain_ok(&conn);
+        assert_eq!(stored_events(&conn, "p").len(), 2);
+        assert_chain_ok(&conn, "p");
     }
 
     #[test]
@@ -855,11 +948,11 @@ mod tests {
         )
         .unwrap();
 
-        let events = stored_events(&conn);
+        let events = stored_events(&conn, "p");
         assert_eq!(events[0].scene_id, None);
         assert_eq!(events[1].scene_id.as_deref(), Some("scene-1"));
         assert_eq!(events[2].scene_id.as_deref(), Some("folder-1"));
-        assert_chain_ok(&conn);
+        assert_chain_ok(&conn, "p");
     }
 
     #[test]
@@ -884,7 +977,7 @@ mod tests {
             )
             .unwrap();
         assert!(scene_id.is_none());
-        assert_chain_ok(&conn);
+        assert_chain_ok(&conn, "p");
     }
 
     #[test]
@@ -896,11 +989,11 @@ mod tests {
 
         append_change_events(&conn, "p", "session-2", &[event("uid-2", None, 2)]).unwrap();
 
-        let rows = stored_events(&conn);
+        let rows = stored_events(&conn, "p");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].sequence, 1);
         assert_eq!(rows[0].prev_hash, GENESIS_HASH_HEX);
-        assert_chain_ok(&conn);
+        assert_chain_ok(&conn, "p");
     }
 
     #[test]
@@ -953,7 +1046,7 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM change_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 20);
-        assert_chain_ok(&conn);
+        assert_chain_ok(&conn, "p");
 
         drop(conn);
         let _ = std::fs::remove_file(&path);

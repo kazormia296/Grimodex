@@ -95,6 +95,7 @@ const RUST_ONLY_TABLES = new Set([
 const BROWSER_UNAVAILABLE_TABLES = new Set([...RUST_ONLY_TABLES]);
 
 const RUST_ONLY_COLUMNS: Record<string, Set<string>> = {
+  change_events: new Set(["scene_ref"]),
   projects: new Set(["is_sample"]),
   // CB-1: Scene 本文の宣言は Native の宣言 writer だけが書く。renderer の
   // Drizzle には載せず、generic SQL からは table 保護で拒否する。

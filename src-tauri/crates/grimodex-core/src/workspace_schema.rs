@@ -202,6 +202,45 @@ pub fn has_en_fts_delete_triggers(conn: &Connection) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+pub const CHANGE_EVENTS_SCENE_REF_CAPTURE: &str = "change_events_scene_ref_capture";
+pub const CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL: &str =
+    "CREATE TRIGGER change_events_scene_ref_capture
+    AFTER UPDATE OF scene_id ON change_events
+    WHEN OLD.scene_id IS NOT NULL AND NEW.scene_id IS NULL AND NEW.scene_ref IS NULL
+     AND (OLD.scene_id < '__grimodex_restore_park_' OR OLD.scene_id >= '__grimodex_restore_park`')
+    BEGIN
+        UPDATE change_events SET scene_ref = OLD.scene_id WHERE id = OLD.id;
+    END";
+
+pub fn has_change_events_scene_ref_capture_trigger(conn: &Connection) -> anyhow::Result<bool> {
+    let actual: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1 COLLATE NOCASE",
+            [CHANGE_EVENTS_SCENE_REF_CAPTURE],
+            |row| row.get(0),
+        )
+        .optional()?;
+    // Compare word by word: the generated schema contract, and the objects an
+    // import rebuilds from it, lay the same statement out on one line. Case
+    // stays significant, because the park range in the WHEN clause is.
+    Ok(actual.is_some_and(|sql| {
+        sql.split_whitespace()
+            .eq(CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL.split_whitespace())
+    }))
+}
+
+fn has_change_events_scene_ref(conn: &Connection) -> anyhow::Result<bool> {
+    let column_matches: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('change_events')
+                        WHERE name = 'scene_ref' AND upper(type) = 'TEXT' AND \"notnull\" = 0 AND pk = 0)
+            AND NOT EXISTS(SELECT 1 FROM pragma_foreign_key_list('change_events')
+                            WHERE \"from\" = 'scene_ref' COLLATE NOCASE)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(column_matches && has_change_events_scene_ref_capture_trigger(conn)?)
+}
+
 const AI_AUDIT_COLUMNS: &[(&str, &str, bool, i32)] = &[
     ("id", "INTEGER", false, 1),
     ("scope_id", "TEXT", true, 0),
@@ -874,7 +913,8 @@ pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Re
         && has_chronicle_date_migration_marker(conn)?
         && has_chronicle_date_migration_table(conn)?
         && has_v50_agent_run_storage(conn)?
-        && has_v51_mastra_step_storage(conn)?)
+        && has_v51_mastra_step_storage(conn)?
+        && has_change_events_scene_ref(conn)?)
 }
 
 pub const CHRONICLE_DATE_MIGRATION_ID: &str = "chronicle-event-date-v49";
@@ -897,7 +937,9 @@ fn has_chronicle_date_migration_table(conn: &Connection) -> anyhow::Result<bool>
         return Ok(false);
     }
     let columns = table_columns(conn, table)?;
-    Ok(columns.iter().all(|c| c.not_null && c.declared_type == "TEXT")
+    Ok(columns
+        .iter()
+        .all(|c| c.not_null && c.declared_type == "TEXT")
         && columns
             .iter()
             .map(|c| (c.name.as_str(), c.primary_key))
@@ -1074,7 +1116,9 @@ fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let run_sql = compact_sql(&table_sql(conn, "agent_runs")?);
-    if !run_sql.contains(&compact_sql(&format!("mastra_memory_turn {MASTRA_MEMORY_TURN_COLUMN}"))) {
+    if !run_sql.contains(&compact_sql(&format!(
+        "mastra_memory_turn {MASTRA_MEMORY_TURN_COLUMN}"
+    ))) {
         return Ok(false);
     }
     let guard: Option<String> = conn.query_row(
@@ -1128,9 +1172,9 @@ fn has_v47_mastra_memory_storage(conn: &Connection) -> anyhow::Result<bool> {
             .any(|column| column.name == name && column.primary_key == 1)
     };
     let required_text = |columns: &[ColumnShape], name: &str| {
-        columns.iter().any(|column| {
-            column.name == name && column.declared_type == "TEXT" && column.not_null
-        })
+        columns
+            .iter()
+            .any(|column| column.name == name && column.declared_type == "TEXT" && column.not_null)
     };
 
     let message_parts = table_columns(conn, "mastra_message_parts")?;
@@ -3501,6 +3545,54 @@ pub(crate) fn compact_sql(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_ref_checkpoint_accepts_the_one_line_trigger_and_keeps_case() {
+        let one_line = CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let other_case = one_line.replace("__grimodex_", "__GRIMODEX_");
+        for (trigger, expected) in [(one_line, true), (other_case, false)] {
+            let conn = Connection::open_in_memory().expect("open fixture database");
+            conn.execute_batch(
+                "CREATE TABLE tree_nodes (id TEXT PRIMARY KEY);
+                 CREATE TABLE change_events (id INTEGER, scene_id TEXT, scene_ref TEXT);",
+            )
+            .expect("create fixture tables");
+            conn.execute_batch(&trigger).expect("install trigger");
+            assert_eq!(
+                has_change_events_scene_ref(&conn).expect("probe"),
+                expected,
+                "{trigger}"
+            );
+        }
+    }
+
+    #[test]
+    fn scene_ref_checkpoint_requires_nullable_text_without_a_foreign_key() {
+        for (declaration, expected) in [
+            ("TEXT", true),
+            ("INTEGER", false),
+            ("TEXT NOT NULL", false),
+            ("TEXT REFERENCES tree_nodes(id)", false),
+            ("TEXT PRIMARY KEY", false),
+        ] {
+            let conn = Connection::open_in_memory().expect("open fixture database");
+            conn.execute_batch(&format!(
+                "CREATE TABLE tree_nodes (id TEXT PRIMARY KEY);
+                 CREATE TABLE change_events (id INTEGER, scene_id TEXT, scene_ref {declaration});"
+            ))
+            .expect("create fixture tables");
+            conn.execute_batch(CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL)
+                .expect("install canonical capture trigger");
+            assert_eq!(
+                has_change_events_scene_ref(&conn).expect("probe"),
+                expected,
+                "{declaration}"
+            );
+        }
+    }
 
     fn converged_v2_connection() -> Connection {
         let conn = Connection::open_in_memory().expect("open fixture database");
