@@ -38,11 +38,11 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
 
 function AddChildInput({
   allEntries,
-  currentChildIds,
+  excludedChildIds,
   onAdd,
 }: {
   allEntries: CodexEntry[];
-  currentChildIds: Set<string>;
+  excludedChildIds: Set<string>;
   onAdd: (entry: CodexEntry) => void;
 }) {
   const { t } = useTranslation();
@@ -54,10 +54,10 @@ function AddChildInput({
     const q = query.toLowerCase();
     return allEntries
       .filter(
-        (e) => !currentChildIds.has(e.id) && e.name.toLowerCase().includes(q),
+        (e) => !excludedChildIds.has(e.id) && e.name.toLowerCase().includes(q),
       )
       .slice(0, 8);
-  }, [query, allEntries, currentChildIds]);
+  }, [query, allEntries, excludedChildIds]);
 
   if (!open) {
     return (
@@ -140,23 +140,30 @@ export function RelationSection({ entry }: RelationSectionProps) {
     [allEntries, entry.parentId],
   );
 
-  const [suggestions, setSuggestions] = useState<CodexEntry[]>([]);
+  const excludedChildIds = useMemo(() => {
+    const parents = new Map(
+      allEntries.map(({ id, parentId }) => [id, parentId]),
+    );
+    const ids = new Set([entry.id]);
+    let parentId = entry.parentId;
+    while (parentId && !ids.has(parentId)) {
+      ids.add(parentId);
+      parentId = parents.get(parentId) ?? null;
+    }
+    for (const child of children) ids.add(child.id);
+    return ids;
+  }, [allEntries, children, entry.id, entry.parentId]);
+
+  const [mentionedEntries, setMentionedEntries] = useState<CodexEntry[]>([]);
   useEffect(() => {
     const text = extractPlainText(entry.content ?? "{}");
-    const existingIds = new Set<string>(
-      [
-        entry.id,
-        entry.parentId,
-        ...children.map((c) => c.id),
-        ...dismissedIds,
-      ].filter(Boolean) as string[],
-    );
     void findMentionedEntriesAsync(text, allEntries).then((mentioned) => {
-      setSuggestions(
-        mentioned.filter((e) => !existingIds.has(e.id)) as CodexEntry[],
-      );
+      setMentionedEntries(mentioned as CodexEntry[]);
     });
-  }, [entry, allEntries, children, dismissedIds]);
+  }, [entry.content, allEntries]);
+  const suggestions = mentionedEntries.filter(
+    (e) => !excludedChildIds.has(e.id) && !dismissedIds.has(e.id),
+  );
 
   const pushParentChange = useCallback(
     (
@@ -266,11 +273,6 @@ export function RelationSection({ entry }: RelationSectionProps) {
     [entry.id, allEntries, loadEntries, pushParentChange, t],
   );
 
-  const childIds = useMemo(
-    () => new Set([entry.id, ...children.map((c) => c.id)]),
-    [entry.id, children],
-  );
-
   return (
     <div className="space-y-3 border-t border-border pt-3">
       <div>
@@ -327,7 +329,7 @@ export function RelationSection({ entry }: RelationSectionProps) {
         )}
         <AddChildInput
           allEntries={allEntries}
-          currentChildIds={childIds}
+          excludedChildIds={excludedChildIds}
           onAdd={handleAddChild}
         />
       </div>

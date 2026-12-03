@@ -5800,9 +5800,15 @@ test("product runner keeps the real boundary assertions", async () => {
   assert.match(source, /mcp-d2a-pre-dispatch-denial/);
   assert.match(source, /D2A_EGRESS_DENIED/);
   assert.match(source, /propose_scene_body/);
-  assert.doesNotMatch(source, /prose_staging/);
-  assert.doesNotMatch(source, /mcp-clean-external-write-reloaded/);
-  assert.doesNotMatch(source, /mcp-dirty-external-write-conflict/);
+  assert.match(source, /mcp-clean-external-write-reloaded/);
+  assert.match(source, /mcp-dirty-external-write-conflict/);
+  assert.match(source, /"get_mcp_config"/);
+  assert.match(source, /--profile-egress-file/);
+  assert.match(source, /argsPrefix/);
+  assert.match(source, /writeFile\(\s*stateFile/);
+  assert.match(source, /restricted:\s*true/);
+  assert.match(source, /reason:\s*"restricted"/);
+  assert.match(source, /rm\(stateFile,\s*\{\s*force:\s*true\s*\}\)/);
   assert.match(source, /chronicle_bulk_mutate/);
   assert.match(source, /chronicle-native-roundtrip-restored/);
   assert.match(source, /lint_term_dictionary_insert/);
