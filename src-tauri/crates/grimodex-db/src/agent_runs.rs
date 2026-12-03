@@ -253,13 +253,10 @@ pub fn start_run_with_checkpoint(
     digest: &str,
 ) -> Result<RunState> {
     immediate(db, |tx| {
-        ensure!(
-            !run.mastra_memory_turn && !digest.is_empty(),
-            "AGENT_RUN_CHECKPOINT_INVALID"
-        );
-        let state = start_run_in_tx(tx, run, &ResumeRoutes::Released)?;
+        ensure!(!run.mastra_memory_turn, "AGENT_RUN_CHECKPOINT_INVALID");
         let write =
             prepare_checkpoint_write(run.run_id, run.execution_owner, 1, checkpoint, digest)?;
+        let state = start_run_in_tx(tx, run, &ResumeRoutes::Released)?;
         write(tx)?;
         Ok(state)
     })
@@ -1049,6 +1046,9 @@ fn claim_run_with_routes(
         gate,
         answer,
     } = claim;
+    if let Some(answer) = answer {
+        validate_resolution(answer.resolution)?;
+    }
     match gate {
         ResumeGate::Blocked(detail) => {
             immediate(db, |tx| {
@@ -1189,6 +1189,9 @@ fn validate_tool_call_key(execution_id: &str, tool_call_id: &str) -> Result<()> 
     Ok(())
 }
 
+const MAX_LEDGER_ENTRY_ARGS_BYTES: usize = 256 * 1024;
+const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
+
 pub fn append_tool_calls(
     db: &Database,
     run_id: &str,
@@ -1230,9 +1233,21 @@ pub fn append_tool_calls(
                 "AGENT_RUN_DUPLICATE_TOOL_CALL_ID"
             );
         }
-        add_audit_execution_id_in_tx(tx, run_id, owner, execution_id)?;
+        let execution_id = execution_id.to_owned();
         ledger.extend(entries);
-        write_ledger(tx, run_id, owner, &ledger)
+        ensure!(
+            ledger.len() <= MAX_AUDIT_EXECUTION_IDS,
+            "AGENT_RUN_LEDGER_TOO_LARGE"
+        );
+        for entry in &ledger {
+            ensure!(
+                serde_json::to_string(&entry.canonical_args)?.len() <= MAX_LEDGER_ENTRY_ARGS_BYTES,
+                "AGENT_RUN_LEDGER_TOO_LARGE"
+            );
+        }
+        let ledger_json = serialize_ledger(&ledger)?;
+        add_audit_execution_id_in_tx(tx, run_id, owner, &execution_id)?;
+        write_ledger(tx, run_id, owner, &ledger_json)
     })
 }
 
@@ -1256,16 +1271,20 @@ fn read_ledger(
     Ok(serde_json::from_str(&ledger)?)
 }
 
-fn write_ledger(
-    tx: &Transaction<'_>,
-    run_id: &str,
-    owner: &str,
-    ledger: &[LedgerEntry],
-) -> Result<()> {
+fn serialize_ledger(ledger: &[LedgerEntry]) -> Result<String> {
+    let ledger_json = serde_json::to_string(ledger)?;
+    ensure!(
+        ledger_json.len() <= MAX_LEDGER_BYTES,
+        "AGENT_RUN_LEDGER_TOO_LARGE"
+    );
+    Ok(ledger_json)
+}
+
+fn write_ledger(tx: &Transaction<'_>, run_id: &str, owner: &str, ledger_json: &str) -> Result<()> {
     tx.execute(
         "UPDATE agent_runs SET tool_call_ledger=?1,activity_at=datetime('now')
           WHERE run_id=?2 AND execution_owner=?3",
-        params![serde_json::to_string(ledger)?, run_id, owner],
+        params![ledger_json, run_id, owner],
     )?;
     Ok(())
 }
@@ -1373,7 +1392,7 @@ pub fn update_tool_call(db: &Database, update: ToolCallUpdate<'_>) -> Result<()>
             );
             entry.execution_state = next;
         }
-        write_ledger(tx, run_id, owner, &ledger)
+        write_ledger(tx, run_id, owner, &serialize_ledger(&ledger)?)
     })
 }
 
@@ -1391,21 +1410,31 @@ pub fn write_checkpoint(
     )
 }
 
+const MAX_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CHECKPOINT_DIGEST_BYTES: usize = 256;
+
 fn prepare_checkpoint_write<'a>(
     run_id: &'a str,
     owner: &'a str,
     step: i64,
-    checkpoint: &'a Value,
+    checkpoint: &Value,
     digest: &'a str,
 ) -> Result<impl FnOnce(&Transaction<'_>) -> Result<()> + 'a> {
     ensure!(
-        step > 0 && checkpoint.is_object(),
+        step > 0
+            && checkpoint.is_object()
+            && !digest.is_empty()
+            && digest.len() <= MAX_CHECKPOINT_DIGEST_BYTES,
         "AGENT_RUN_CHECKPOINT_INVALID"
     );
+    let checkpoint_json = serde_json::to_string(checkpoint)?;
+    ensure!(
+        checkpoint_json.len() <= MAX_CHECKPOINT_BYTES,
+        "AGENT_RUN_CHECKPOINT_TOO_LARGE"
+    );
+    serde_json::from_str::<Value>(&checkpoint_json)
+        .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
     Ok(move |tx: &Transaction<'_>| {
-        let checkpoint_json = serde_json::to_string(checkpoint)?;
-        serde_json::from_str::<Value>(&checkpoint_json)
-            .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
         let changed = tx.execute(
             "UPDATE agent_runs SET checkpoint=?1,checkpoint_digest=?2,checkpoint_step=?3,
                     activity_at=datetime('now')
@@ -1888,6 +1917,14 @@ pub fn invalidate_approval(
     )
 }
 
+fn validate_resolution(resolution: &str) -> Result<()> {
+    ensure!(
+        resolution.len() <= MAX_INTERACTION_REQUEST_BYTES,
+        "AGENT_RUN_REQUEST_TOO_LARGE"
+    );
+    Ok(())
+}
+
 pub fn answer_live(
     db: &Database,
     run_id: &str,
@@ -1897,6 +1934,7 @@ pub fn answer_live(
     interaction_version: i64,
     resolution: &str,
 ) -> Result<RunState> {
+    validate_resolution(resolution)?;
     immediate(db, |tx| {
         require_cas(tx, run_id, owner, tx.execute(
             "UPDATE agent_run_interactions SET status='resolved',resolution=?1,version=version+1

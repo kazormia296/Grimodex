@@ -1,0 +1,18 @@
+// 暫定。旗の前に実 tokenizer の fixture で測って確定する。窓 1M の byte 換算は実測前の推測。
+export const AGENT_RUN_CHECKPOINT_MAX_BYTES = 8 * 1024 * 1024;
+export const AGENT_RUN_CHECKPOINT_DIGEST_MAX_BYTES = 256;
+export const AGENT_RUN_LEDGER_MAX_ENTRIES = 512;
+export const AGENT_RUN_LEDGER_ENTRY_ARGS_MAX_BYTES = 256 * 1024;
+export const AGENT_RUN_LEDGER_MAX_BYTES = 2 * 1024 * 1024;
+export const AGENT_RUN_RESOLUTION_MAX_BYTES = 64 * 1024;
+export const AGENT_RUN_USER_MESSAGE_MAX_BYTES = 256 * 1024;
+export const AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES = 1024 * 1024;
+
+export function deriveCheckpointByteCap(tokenBudget: number): number {
+  const marginBytes = 256 * 1024;
+  if (!Number.isFinite(tokenBudget) || tokenBudget <= 0) return marginBytes;
+  return Math.min(
+    AGENT_RUN_CHECKPOINT_MAX_BYTES,
+    Math.ceil(6 * tokenBudget * 1.5) + marginBytes,
+  );
+}

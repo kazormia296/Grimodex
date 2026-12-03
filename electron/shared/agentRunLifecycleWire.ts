@@ -4,6 +4,8 @@ import {
   type AgentRunStopWord,
 } from "./agentRunStopReason.js";
 
+export { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "./agentRunLimits.js";
+
 export const AGENT_RUN_NOTIFY_COMMAND = "agent_run_notify";
 
 type AgentRunFinalizingWord = {

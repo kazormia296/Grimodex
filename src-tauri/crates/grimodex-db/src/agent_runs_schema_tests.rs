@@ -2294,6 +2294,155 @@ fn superseding_start_discards_only_when_new_run_commits() {
 }
 
 #[test]
+fn 質問への回答の上限はライブと再開で同じ() {
+    for 再開 in [false, true] {
+        let db = current_schema_memory().expect("スキーマを作る");
+        seed(&db, &["s"]);
+        agent_runs::start_run(&db, &start("r", "s", "owner")).expect("回を開始する");
+        record_tools(&db, "r", "owner", &["tool"]);
+        agent_runs::open_user_question(
+            &db,
+            &OpenQuestion {
+                interaction_id: "q",
+                run_id: "r",
+                owner: "owner",
+                expected_version: 0,
+                execution_id: EXECUTION_ID,
+                tool_call_id: "tool",
+                args_digest: "digest",
+                request: "質問",
+            },
+        )
+        .expect("質問を開く");
+        if 再開 {
+            agent_runs::interrupt_run(
+                &db,
+                "r",
+                "owner",
+                ActiveStatus::WaitingUser,
+                1,
+                InterruptReason::AppShutdown,
+            )
+            .expect("回を中断する");
+        }
+        let 回答する = |resolution: &str| {
+            if 再開 {
+                agent_runs::claim_run(
+                    &db,
+                    ClaimRequest {
+                        run_id: "r",
+                        old_owner: "owner",
+                        new_owner: "new",
+                        expected_version: 2,
+                        request_id: "claim",
+                        gate: ResumeGate::Allowed,
+                        answer: Some(&ClaimAnswer {
+                            interaction_id: "q",
+                            expected_version: 0,
+                            resolution,
+                        }),
+                    },
+                )
+            } else {
+                agent_runs::answer_live(&db, "r", "owner", 1, "q", 0, resolution).map(Some)
+            }
+        };
+        let 回の状態 = 読み取り前後の状態(&db);
+        let 質問の状態 = interaction_state(&db, "q");
+        assert_eq!(
+            回答する(&指定バイト数の本文(64 * 1024 + 1))
+                .unwrap_err()
+                .to_string(),
+            "AGENT_RUN_REQUEST_TOO_LARGE",
+            "再開={再開}"
+        );
+        assert!(読み取り前後の状態(&db) == 回の状態);
+        assert_eq!(interaction_state(&db, "q"), 質問の状態);
+        let 本文 = 指定バイト数の本文(64 * 1024);
+        let 回 = 回答する(&本文)
+            .expect("上限ちょうどの回答を保存する")
+            .unwrap();
+        let (_, 状態, 回答, 版) = interaction_state(&db, "q");
+        assert_eq!((状態.as_str(), 版), ("resolved", 1));
+        assert!(回答.as_deref() == Some(本文.as_str()));
+        assert_eq!(
+            (回.status.as_str(), 回.version),
+            ("running", if 再開 { 3 } else { 2 })
+        );
+    }
+}
+
+fn 指定バイト数の本文(バイト数: usize) -> String {
+    let mut 本文 = "あ".repeat(バイト数 / 3);
+    本文.push_str(&"a".repeat(バイト数 % 3));
+    本文
+}
+
+#[test]
+fn チェックポイントのバイト上限を超えても回とステップを保つ() {
+    const 上限: usize = 8 * 1024 * 1024;
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s", "other"]);
+    let 空の長さ = json!({"body": ""}).to_string().len();
+    let 上限ちょうど = json!({"body": 指定バイト数の本文(上限 - 空の長さ)});
+    let 上限超過 = json!({"body": 指定バイト数の本文(上限 + 1 - 空の長さ)});
+    let run = start("r", "s", "owner");
+    agent_runs::start_run(&db, &run).expect("回を開始する");
+    let 更新 = |step, checkpoint, digest| {
+        agent_runs::write_checkpoint(&db, "r", "owner", step, checkpoint, digest)
+    };
+    let digest = "é".repeat(128);
+    更新(1, &上限ちょうど, &digest).expect("上限ちょうどの checkpoint と digest を保存する");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE agent_runs SET activity_at='2000-01-01 00:00:00' WHERE run_id='r'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("拒否時の活動時刻の書き換えを検出できるようにする");
+    let 保存済み = 読み取り前後の状態(&db);
+    assert_eq!(
+        更新(2, &上限超過, "next").unwrap_err().to_string(),
+        "AGENT_RUN_CHECKPOINT_TOO_LARGE"
+    );
+    assert!(読み取り前後の状態(&db) == 保存済み);
+    assert_eq!(
+        agent_runs::start_run_with_checkpoint(
+            &db,
+            &start("other", "other", "owner"),
+            &上限超過,
+            "digest",
+        )
+        .unwrap_err()
+        .to_string(),
+        "AGENT_RUN_CHECKPOINT_TOO_LARGE"
+    );
+    assert!(読み取り前後の状態(&db) == 保存済み);
+    更新(2, &json!({}), "next").expect("拒否したステップで小さい checkpoint を保存する");
+}
+
+#[test]
+fn 空または長すぎるダイジェストでチェックポイントを更新しない() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    let run = start("r", "s", "owner");
+    let 長すぎる値 = format!("{}a", "é".repeat(128));
+    初期チェックポイントの拒否を確認(&db, &run, &json!({}), &長すぎる値);
+    agent_runs::start_run(&db, &run).expect("回を開始する");
+    let 開始時の状態 = 読み取り前後の状態(&db);
+    for 不正な値 in ["", &長すぎる値] {
+        assert_eq!(
+            agent_runs::write_checkpoint(&db, "r", "owner", 1, &json!({}), 不正な値)
+                .unwrap_err()
+                .to_string(),
+            "AGENT_RUN_CHECKPOINT_INVALID"
+        );
+        assert!(読み取り前後の状態(&db) == 開始時の状態);
+    }
+}
+
+#[test]
 fn 初期チェックポイントを開始時に保存して後続の更新を受け付ける() {
     let db = current_schema_memory().expect("スキーマを作る");
     seed(&db, &["s", "legacy"]);
@@ -2349,8 +2498,8 @@ fn 初期チェックポイントを開始時に保存して後続の更新を�
             .to_string(),
         "AGENT_RUN_CHECKPOINT_STEP_MISMATCH"
     );
-    agent_runs::write_checkpoint(&db, "r", "owner", 2, &json!({}), "")
-        .expect("step 2 に進める。既存の更新経路では空の digest も使える");
+    agent_runs::write_checkpoint(&db, "r", "owner", 2, &json!({}), digest)
+        .expect("ステップ 2 に進める");
     let resume =
         agent_runs::read_resume_state(&db, "r", Some("owner")).expect("更新後の状態を読む");
     assert_eq!(serde_json::to_value(resume).unwrap()["checkpointStep"], 2);
@@ -2548,6 +2697,128 @@ fn ledger_and_audit_ids(db: &Database, run_id: &str) -> (Vec<LedgerEntry>, Vec<S
         Ok((serde_json::from_str(&ledger)?, serde_json::from_str(&ids)?))
     })
     .expect("read ledger and audit IDs")
+}
+
+#[test]
+fn 台帳の件数超過は監査を書き込む前に拒む() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("回を開始する");
+    let 追記 = |entries| agent_runs::append_tool_calls(&db, "r", "owner", entries);
+    追記((0..511).map(|id| ledger_entry(&id.to_string())).collect()).expect("台帳を埋める");
+    let 追加行 = |id| LedgerEntry {
+        execution_id: "next".into(),
+        ..ledger_entry(id)
+    };
+    let 保存済み = 読み取り前後の状態(&db);
+    assert_eq!(
+        追記(vec![追加行("a"), 追加行("b")])
+            .unwrap_err()
+            .to_string(),
+        "AGENT_RUN_LEDGER_TOO_LARGE"
+    );
+    let (台帳, 監査) = ledger_and_audit_ids(&db, "r");
+    assert_eq!(台帳.len(), 511);
+    assert_eq!(監査, [EXECUTION_ID]);
+    assert!(読み取り前後の状態(&db) == 保存済み);
+    追記(vec![追加行("a")]).expect("上限ちょうどまで追記できる");
+    let 保存済み = 読み取り前後の状態(&db);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_audit_write BEFORE UPDATE OF audit_execution_ids ON agent_runs
+             BEGIN SELECT RAISE(ABORT, '試験用の監査書き込み拒否'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("台帳の検査より先に監査を書き込むと失敗させる");
+    assert_eq!(
+        追記(vec![LedgerEntry {
+            execution_id: "last".into(),
+            ..ledger_entry("b")
+        }])
+        .unwrap_err()
+        .to_string(),
+        "AGENT_RUN_LEDGER_TOO_LARGE"
+    );
+    assert!(読み取り前後の状態(&db) == 保存済み);
+}
+
+#[test]
+fn 台帳の引数は一件ごとのシリアライズ後のバイト数で制限する() {
+    const 上限: usize = 256 * 1024;
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("回を開始する");
+    let 追加行 = |バイト数| LedgerEntry {
+        canonical_args: json!(指定バイト数の本文(バイト数 - 2)),
+        ..ledger_entry("tool")
+    };
+    let 追記 = |バイト数| agent_runs::append_tool_calls(&db, "r", "owner", vec![追加行(バイト数)]);
+    let 保存済み = 読み取り前後の状態(&db);
+    assert_eq!(
+        追記(上限 + 1).unwrap_err().to_string(),
+        "AGENT_RUN_LEDGER_TOO_LARGE"
+    );
+    assert!(読み取り前後の状態(&db) == 保存済み);
+    追記(上限).expect("上限ちょうどの引数を保存する");
+}
+
+#[test]
+fn 台帳の合計バイト数を追記と既存行の更新で制限する() {
+    const 上限: usize = 2 * 1024 * 1024;
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("回を開始する");
+    let 追加行 = |id: &str, execution_id: &str| LedgerEntry {
+        canonical_args: json!(""),
+        execution_id: execution_id.into(),
+        main_owned_provenance_id: String::new(),
+        ..ledger_entry(id)
+    };
+    agent_runs::append_tool_calls(&db, "r", "owner", vec![追加行("existing", EXECUTION_ID)])
+        .expect("台帳に既存行を作る");
+    let batch = |バイト数| {
+        let mut entries: Vec<_> = (0..8).map(|id| 追加行(&id.to_string(), "next")).collect();
+        entries.insert(0, 追加行("existing", EXECUTION_ID));
+        let 空の長さ = serde_json::to_string(&entries).unwrap().len();
+        let 余り = バイト数 - 空の長さ;
+        entries.remove(0);
+        for (index, entry) in entries.iter_mut().enumerate() {
+            entry.canonical_args = json!(指定バイト数の本文(
+                余り / 8 + usize::from(index < 余り % 8)
+            ));
+        }
+        entries
+    };
+    let 追記 = |バイト数| agent_runs::append_tool_calls(&db, "r", "owner", batch(バイト数));
+    let 保存済み = 読み取り前後の状態(&db);
+    assert_eq!(
+        追記(上限 + 1).unwrap_err().to_string(),
+        "AGENT_RUN_LEDGER_TOO_LARGE"
+    );
+    assert!(読み取り前後の状態(&db) == 保存済み);
+    追記(上限).expect("上限ちょうどの台帳を保存する");
+    let 保存済み = 読み取り前後の状態(&db);
+    let 更新 = |provenance, execution_state| {
+        agent_runs::update_tool_call(
+            &db,
+            ToolCallUpdate {
+                run_id: "r",
+                owner: "owner",
+                execution_id: EXECUTION_ID,
+                tool_call_id: "existing",
+                main_owned_provenance_id: provenance,
+                capability_state: None,
+                execution_state,
+            },
+        )
+    };
+    assert_eq!(
+        更新(Some("a"), None).unwrap_err().to_string(),
+        "AGENT_RUN_LEDGER_TOO_LARGE"
+    );
+    assert!(読み取り前後の状態(&db) == 保存済み);
+    更新(None, Some(ExecutionState::Failed)).expect("台帳が小さくなる状態変更を保存する");
 }
 
 #[test]
