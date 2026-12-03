@@ -358,9 +358,9 @@ pub fn find_scene_by_title(
         .context("find_scene_by_title query failed")
 }
 
-/// 一覧・名前検索・タグ検索・全文検索・関連・子の列挙では、base またはいずれかの
-/// Phase が hidden／不明値の entry を除く。id 指定の取得では base hidden を
-/// 存在しない id と同じ「not found」にする。
+/// 一覧・名前検索・タグ検索・全文検索・関連・子の列挙では、base が非公開値または
+/// 不明な override を持つ entry を除く。hidden の Phase はその行だけを除く。
+/// id 指定の取得では base hidden を存在しない id と同じ「not found」にする。
 pub fn list_codex_entries(
     conn: &Connection,
     project_id: &str,
@@ -500,10 +500,9 @@ pub fn get_codex_entry_full(
 
     // Detail values — チャット注入/アプリ内 Agent ツールと同じく
     // include_in_context=1 のみ公開する。
-    // `codex_reference` の値は参照先の項目 id なので、参照先が見えない（base／Phase が hidden・
-    // 不明な値・存在しない・別プロジェクト）行は返さない。アプリ内の文脈（sceneContextSource の
-    // `if (!referenced) continue`）と同じ。返すと可視の項目の応答から hidden の id が出て、
-    // id 指定の `get_codex_entry` で、Phase だけ hidden の項目の見せてよい部分まで取れてしまう。
+    // `codex_reference` の値は参照先の項目 id なので、参照先が見えない（base が非公開値、
+    // 不明な override、存在しない、別プロジェクト）行は返さない。Phase が hidden でも、
+    // base が公開であれば参照先の項目は見える。
     let ref_visible = codex_visible_without_scene_for("rf");
     let mut stmt = conn.prepare(&format!(
         "SELECT d.name, d.field_type, v.value
@@ -528,29 +527,15 @@ pub fn get_codex_entry_full(
         .collect::<rusqlite::Result<Vec<_>>>()
         .context("detail_values query failed")?;
 
-    // Phases — 項目そのもの（base が公開）は見えるが、「どこかの Phase で hidden」にした
-    // Phase の分は返さない（DR-MP4-45）。外した印は付けない（Phase が元から無い項目と同形）。
-    // - hidden の Phase は行ごと除く。allowlist 形：mode が always／mentioned／suppress の
-    //   Phase だけが公開で、hidden と不明な値は除く（`isCodexContextModeHiddenFromAi` と一致）。
-    // - アプリ内の Phase 解決は「後の Phase の override が NULL なら前の mode を継承」する
-    //   ので、同じ項目に hidden の Phase が 1 つでもあるときは、override が NULL の Phase も
-    //   除く（場面の位置は解決しない保守的な近似。順序は見ない）。
-    // - override が NULL の Phase（本文だけを上書き）は、hidden の Phase が無い項目では返す
-    //   ので `IS NULL` の枝が要る（`IN (…)` だけでは NULL の行が全部落ちる）。
+    // Phase の行を個別に返す（DR-PHC-1・DR-PHC-5）。hidden と不明 override の行は除くが、
+    // override が NULL の行は同じ項目に hidden の Phase があっても返す。外した印は付けない。
     let mut stmt = conn.prepare(
         "SELECT p.id, p.label, p.summary_override, p.content_override, p.context_mode_override,
                 p.anchor_node_id, p.created_at, p.updated_at
          FROM codex_entry_phases p
          WHERE p.entry_id = ?1
-           AND (
-             p.context_mode_override IN ('always', 'mentioned', 'suppress')
-             OR (p.context_mode_override IS NULL
-                 AND NOT EXISTS (
-                   SELECT 1 FROM codex_entry_phases h
-                   WHERE h.entry_id = p.entry_id
-                     AND h.context_mode_override IS NOT NULL
-                     AND h.context_mode_override NOT IN ('always', 'mentioned', 'suppress')))
-           )
+           AND (p.context_mode_override IS NULL
+                OR p.context_mode_override IN ('always', 'mentioned', 'suppress'))
          ORDER BY p.created_at",
     )?;
     let phases: Vec<CodexPhase> = stmt
@@ -1090,8 +1075,8 @@ pub fn get_attribution_report(
          GROUP BY a.source ORDER BY char_count DESC"
             .to_string()
     } else {
-        // Codex の分は、見えない項目（base／Phase が hidden・不明な値）の span を数えない
-        // （件数・文字数も hidden の派生情報。`get_project_stats` の件数と同じ基準）。
+        // Codex の分は、base が非公開値か不明な override を持つ項目の span と、hidden の
+        // Phase に付いた span を数えない（件数・文字数も hidden の派生情報）。
         let codex_visible = codex_visible_without_scene_for("ce");
         format!(
             "SELECT source, SUM(char_count) as char_count, COUNT(*) as span_count
@@ -1105,6 +1090,10 @@ pub fn get_attribution_report(
                FROM authorship_spans a
                JOIN codex_entries ce ON ce.id = a.codex_entry_id
                WHERE ce.project_id = ?1 AND {codex_visible}
+                 AND (a.phase_id IS NULL OR NOT EXISTS (
+                     SELECT 1 FROM codex_entry_phases hp
+                     WHERE hp.id = a.phase_id AND hp.context_mode_override = 'hidden'
+                 ))
                UNION ALL
                SELECT a.source, (a.to_pos - a.from_pos) as char_count
                FROM authorship_spans a
@@ -1194,18 +1183,18 @@ pub fn get_attribution_report(
 // ─── Chat executor parity reads ─────────────────────────────────────────────
 
 /// 項目そのもの（base）の許可値（`isCodexContextModeHiddenFromAi` と一致する allowlist。hidden と
-/// 不明な値は閉じる）。id 指定の読み書きの判定に使う（Phase は見ない。DR-MCP-4）。
+/// 不明な値は閉じる）。id 指定の読み書きは base だけで判定する（DR-PHC-5）。
 /// 下の `CODEX_VISIBLE_WITHOUT_SCENE` の先頭と同じ許可値。
 const CODEX_BASE_VISIBLE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')";
 
-/// `isCodexContextModeHiddenFromAi` の許可値で、場面を持たない一覧・件数を絞り込む。
-/// 場面を持つ `get_writing_context` の Phase 解決は別の作業。
+/// 場面を持たない一覧・件数では base の許可値と、不明な override の有無を判定する。
+/// hidden の Phase はその内容だけを除き、場面を持つ `get_writing_context` の解決は別の作業。
 const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')
     AND NOT EXISTS (
         SELECT 1 FROM codex_entry_phases p
         WHERE p.entry_id = e.id
           AND p.context_mode_override IS NOT NULL
-          AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress')
+          AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress', 'hidden')
     )";
 
 // SQL 内の固定の別名を受け取る。Phase の別名 `p` と重複させない。
@@ -4383,7 +4372,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn list_codex_tags_excludes_hidden_entries_from_usage_counts() {
+    async fn list_codex_tags_excludes_base_hidden_and_unknown_entries_from_usage_counts() {
         use crate::tools::codex::{list_codex_tags, ListCodexTagsParams};
 
         let server = seed_hidden_codex_counts();
@@ -4406,7 +4395,7 @@ pub(crate) mod tests {
                 .map(|tag| (tag.name.as_str(), tag.usage_count))
                 .collect();
             counts.sort_unstable();
-            let mut expected = vec![("hidden-only", 0), ("shared", 3), ("unused", 0)];
+            let mut expected = vec![("hidden-only", 1), ("shared", 4), ("unused", 0)];
             if type_filter.is_none() {
                 expected.insert(1, ("location", 1));
             }
@@ -4415,7 +4404,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn get_project_stats_excludes_hidden_entries_from_codex_counts() {
+    async fn get_project_stats_excludes_base_hidden_and_unknown_entries_from_codex_counts() {
         let server = seed_hidden_codex_counts();
         let result = crate::tools::project::get_project_stats(&server)
             .await
@@ -4428,10 +4417,10 @@ pub(crate) mod tests {
             stats.status_distribution,
             vec![("draft".to_string(), 2), ("outline".to_string(), 1)]
         );
-        assert_eq!(stats.codex_entry_count, 3);
+        assert_eq!(stats.codex_entry_count, 4);
         assert_eq!(
             stats.codex_by_type,
-            vec![("Character".to_string(), 2), ("Location".to_string(), 1)]
+            vec![("Character".to_string(), 3), ("Location".to_string(), 1)]
         );
     }
 
@@ -5469,7 +5458,8 @@ pub(crate) mod tests {
         entries.iter().map(|e| e.id.as_str()).collect()
     }
 
-    const VISIBLE_CODEX_READ_IDS: [&str; 3] = ["inherited", "no-phase", "visible-phase"];
+    const VISIBLE_CODEX_READ_IDS: [&str; 4] =
+        ["hidden-phase", "inherited", "no-phase", "visible-phase"];
 
     fn seed_hidden_codex_reads() -> crate::server::GrimodexServer {
         let server = seed_hidden_codex_counts();
@@ -5488,13 +5478,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn list_codex_entries_excludes_hidden_and_unknown_modes() {
+    fn list_codex_entries_excludes_hidden_base_and_unknown_overrides() {
         let server = seed_hidden_codex_reads();
         let conn = server.conn.lock().unwrap();
         let entries = list_codex_entries(&conn, "p1", &CodexFilter::default()).unwrap();
         assert_eq!(
             codex_ids(&entries),
-            ["inherited", "no-phase", "visible-phase", "e-parent"]
+            [
+                "hidden-phase",
+                "inherited",
+                "no-phase",
+                "visible-phase",
+                "e-parent"
+            ]
         );
     }
 
@@ -5504,10 +5500,18 @@ pub(crate) mod tests {
         let conn = server.conn.lock().unwrap();
         let cases = [
             ("base-hidden-child", Some("hidden-base"), None),
-            ("phase-hidden-child", Some("hidden-phase"), None),
+            (
+                "phase-hidden-child",
+                Some("hidden-phase"),
+                Some("hidden-phase"),
+            ),
             ("base-unknown-child", Some("unknown-base"), None),
             ("phase-unknown-child", Some("unknown-phase"), None),
-            ("visible-parent-child", Some("visible-phase"), Some("visible-phase")),
+            (
+                "visible-parent-child",
+                Some("visible-phase"),
+                Some("visible-phase"),
+            ),
             ("root-entry", None, None),
         ];
         for (id, parent_id, _) in cases {
@@ -5522,7 +5526,10 @@ pub(crate) mod tests {
         let parent = get_codex_entry_full(&conn, "p1", "hidden-phase").unwrap();
         assert_eq!(parent.summary.id, "hidden-phase");
         assert_eq!(codex_ids(&parent.children), ["phase-hidden-child"]);
-        assert_eq!(parent.children[0].parent_id.as_deref(), Some("hidden-phase"));
+        assert_eq!(
+            parent.children[0].parent_id.as_deref(),
+            Some("hidden-phase")
+        );
 
         let listed = list_codex_entries(&conn, "p1", &CodexFilter::default()).unwrap();
         for (id, _, expected_parent_id) in cases {
@@ -5544,8 +5551,8 @@ pub(crate) mod tests {
     }
 
     /// `codex_reference` の詳細欄（値は参照先の項目 id）を、`holder` に集める。
-    /// 参照先が見える 2 件と、見えない 6 件（base hidden・Phase hidden・不明な base／Phase・
-    /// 存在しない・別プロジェクト）と、値が NULL の欄と、文脈に含めない欄。
+    /// 参照先が見える 3 件（hidden Phase を含む）と、見えない 5 件（base hidden・不明な
+    /// base／Phase・存在しない・別プロジェクト）、NULL 値、文脈に含めない欄。
     fn seed_codex_reference_details(conn: &Connection) {
         insert_project(conn, "p2", "Other");
         conn.execute_batch(
@@ -5581,9 +5588,8 @@ pub(crate) mod tests {
         .unwrap();
     }
 
-    const CODEX_REFERENCE_LEAK_MARKERS: [&str; 6] = [
+    const CODEX_REFERENCE_LEAK_MARKERS: [&str; 5] = [
         "hidden-base",
-        "hidden-phase",
         "unknown-base",
         "unknown-phase",
         "missing-ref",
@@ -5608,6 +5614,7 @@ pub(crate) mod tests {
                 ("text", Some("plain")),
                 ("ref-ok-phase", Some("visible-phase")),
                 ("ref-ok-inherited", Some("inherited")),
+                ("ref-hp", Some("hidden-phase")),
             ]
         );
         let json = serde_json::to_string(&entry).unwrap();
@@ -5637,6 +5644,7 @@ pub(crate) mod tests {
             let text = &result.content[0].as_text().unwrap().text;
             assert!(text.contains("visible-phase"), "{text}");
             assert!(text.contains("ref-ok-inherited"), "{text}");
+            assert!(text.contains("ref-hp"), "{text}");
             for marker in CODEX_REFERENCE_LEAK_MARKERS {
                 assert!(!text.contains(marker), "{marker} leaked: {text}");
             }
@@ -5644,11 +5652,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn get_attribution_report_excludes_spans_on_entries_that_are_not_visible() {
+    fn get_attribution_report_excludes_spans_on_base_hidden_and_unknown_entries() {
         let server = seed_hidden_codex_counts();
         let conn = server.conn.lock().unwrap();
-        // 見える項目の span は ai、見えない項目の span は human。hidden の分が混ざれば
-        // human の行が出るか、ai の件数・文字数が増える。
+        // Phase だけ hidden の項目は見える。base hidden と不明 override は集計しない。
         let spans = [
             ("inherited", "ai", 10),
             ("visible-phase", "ai", 20),
@@ -5667,11 +5674,70 @@ pub(crate) mod tests {
         }
 
         let report = get_attribution_report(&conn, "p1", None).unwrap();
-        assert_eq!(report.total_char_count, 30);
-        assert_eq!(report.by_source.len(), 1);
-        assert_eq!(report.by_source[0].source, "ai");
-        assert_eq!(report.by_source[0].char_count, 30);
-        assert_eq!(report.by_source[0].span_count, 2);
+        assert_eq!(report.total_char_count, 70);
+        assert_eq!(report.by_source.len(), 2);
+        assert!(report.by_source.iter().any(|source| {
+            source.source == "ai" && source.char_count == 30 && source.span_count == 2
+        }));
+        assert!(report.by_source.iter().any(|source| {
+            source.source == "human" && source.char_count == 40 && source.span_count == 1
+        }));
+    }
+
+    #[test]
+    fn attribution_report_omits_hidden_phase_spans_only_from_global_codex_totals() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        insert_scene(&conn, "s1", "p1", "Scene", "draft");
+        insert_codex_entry(&conn, "public", "p1", "Public", "character");
+        insert_codex_entry(&conn, "base-hidden", "p1", "Base hidden", "character");
+        insert_codex_entry(
+            &conn,
+            "unknown-override",
+            "p1",
+            "Unknown override",
+            "character",
+        );
+        conn.execute_batch(
+            "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'base-hidden';
+             INSERT INTO codex_entry_phases (id, entry_id, context_mode_override) VALUES
+                ('phase-hidden', 'public', 'hidden'),
+                ('phase-public', 'public', 'always'),
+                ('phase-unknown', 'unknown-override', 'future-mode');",
+        )
+        .unwrap();
+        for (id, entry_id, phase_id, to_pos) in [
+            ("hidden-phase-span", "public", Some("phase-hidden"), 4),
+            ("public-phase-span", "public", Some("phase-public"), 5),
+            ("base-span", "public", None, 6),
+            ("base-hidden-span", "base-hidden", None, 7),
+            ("unknown-override-span", "unknown-override", None, 8),
+        ] {
+            conn.execute(
+                "INSERT INTO authorship_spans (id, codex_entry_id, phase_id, from_pos, to_pos, source)
+                 VALUES (?1, ?2, ?3, 0, ?4, 'ai')",
+                params![id, entry_id, phase_id, to_pos],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO authorship_spans (id, node_id, phase_id, from_pos, to_pos, source)
+             VALUES ('scene-span', 's1', 'phase-hidden', 0, 9, 'ai')",
+            [],
+        )
+        .unwrap();
+
+        let global = get_attribution_report(&conn, "p1", None).unwrap();
+        assert_eq!(global.total_char_count, 20);
+        assert_eq!(global.by_source.len(), 1);
+        assert_eq!(global.by_source[0].char_count, 20);
+        assert_eq!(global.by_source[0].span_count, 3);
+
+        let scene = get_attribution_report(&conn, "p1", Some("s1")).unwrap();
+        assert_eq!(scene.total_char_count, 9);
+        assert_eq!(scene.by_source.len(), 1);
+        assert_eq!(scene.by_source[0].char_count, 9);
+        assert_eq!(scene.by_source[0].span_count, 1);
     }
 
     #[test]
@@ -5684,7 +5750,7 @@ pub(crate) mod tests {
             assert!(get_codex_entry_full(&conn, "p1", id).is_err(), "{id}");
         }
         // base が見える項目：Phase だけ hidden／不明でも、id 指定は base だけで判定する
-        // （DR-MCP-4。得られるのは見せてよい部分）。
+        // （DR-PHC-5。Phase 行は個別に絞る）。
         for id in [
             "inherited",
             "no-phase",
@@ -5703,7 +5769,57 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn codex_children_exclude_hidden_and_unknown_modes() {
+    fn unknown_modes_close_non_id_reads_but_id_reads_stay_base_only() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "Novel");
+        for id in [
+            "a-base-unknown",
+            "b-override-unknown",
+            "c-base-hidden",
+            "d-mixed-phases",
+        ] {
+            insert_codex_entry(&conn, id, "p1", &format!("Needle {id}"), "character");
+        }
+        conn.execute_batch(
+            "UPDATE codex_entries SET context_mode = 'future-mode' WHERE id = 'a-base-unknown';
+             UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'c-base-hidden';
+             INSERT INTO codex_entry_phases (id, entry_id, context_mode_override) VALUES
+                ('b-unknown', 'b-override-unknown', 'future-mode'),
+                ('c-public', 'c-base-hidden', 'always'),
+                ('d-hidden', 'd-mixed-phases', 'hidden'),
+                ('d-null', 'd-mixed-phases', NULL),
+                ('d-unknown', 'd-mixed-phases', 'future-mode');",
+        )
+        .unwrap();
+
+        assert!(list_codex_entries(&conn, "p1", &CodexFilter::default())
+            .unwrap()
+            .is_empty());
+        assert!(find_codex_by_name(&conn, "p1", "Needle")
+            .unwrap()
+            .is_empty());
+        seed_codex_fts(&conn);
+        assert!(search_fts(&conn, "p1", "Needle", "codex", 20)
+            .unwrap()
+            .is_empty());
+        assert!(get_codex_entry_full(&conn, "p1", "a-base-unknown").is_err());
+        assert!(get_codex_entry_full(&conn, "p1", "c-base-hidden").is_err());
+
+        // ID 指定は DR-PHC-5 のとおり base だけを判定し、Phase 行は個別に絞る。
+        assert!(get_codex_entry_full(&conn, "p1", "b-override-unknown").is_ok());
+        assert_eq!(
+            get_codex_entry_full(&conn, "p1", "d-mixed-phases")
+                .unwrap()
+                .phases
+                .iter()
+                .map(|phase| phase.id.as_str())
+                .collect::<Vec<_>>(),
+            ["d-null"]
+        );
+    }
+
+    #[test]
+    fn codex_children_exclude_hidden_base_and_unknown_overrides() {
         let server = seed_hidden_codex_reads();
         let conn = server.conn.lock().unwrap();
         let parent = get_codex_entry_full(&conn, "p1", "e-parent").unwrap();
@@ -5711,7 +5827,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn find_codex_by_name_excludes_hidden_and_unknown_modes() {
+    fn find_codex_by_name_excludes_hidden_base_and_unknown_overrides() {
         let server = seed_hidden_codex_reads();
         let conn = server.conn.lock().unwrap();
         let entries = find_codex_by_name(&conn, "p1", "ore").unwrap();
@@ -5719,7 +5835,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn search_codex_like_excludes_hidden_and_unknown_modes() {
+    fn search_codex_like_excludes_hidden_base_and_unknown_overrides() {
         let server = seed_hidden_codex_reads();
         let conn = server.conn.lock().unwrap();
         let hits = search_fts(&conn, "p1", "Lo", "codex", 20).unwrap();
@@ -5729,7 +5845,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn search_codex_fts_excludes_hidden_and_unknown_modes() {
+    fn search_codex_fts_excludes_hidden_base_and_unknown_overrides() {
         let server = seed_hidden_codex_reads();
         let conn = server.conn.lock().unwrap();
         seed_codex_fts(&conn);
@@ -5740,7 +5856,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn search_codex_by_tags_excludes_hidden_and_unknown_modes() {
+    fn search_codex_by_tags_excludes_hidden_base_and_unknown_overrides() {
         let server = seed_hidden_codex_reads();
         let conn = server.conn.lock().unwrap();
         let hits = search_codex_by_tags(&conn, "p1", &["shared".into()]).unwrap();
@@ -5750,7 +5866,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn related_codex_candidates_exclude_hidden_and_unknown_modes() {
+    fn related_codex_candidates_exclude_hidden_base_and_unknown_overrides() {
         let server = seed_hidden_codex_reads();
         let conn = server.conn.lock().unwrap();
         let related = find_related_entries(&conn, "p1", "e-parent", None).unwrap();
@@ -5760,10 +5876,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn related_codex_returns_nothing_for_sources_with_hidden_or_unknown_modes() {
+    fn related_codex_returns_nothing_for_hidden_base_or_unknown_modes() {
         let server = seed_hidden_codex_reads();
         let conn = server.conn.lock().unwrap();
-        for id in ["hidden-base", "hidden-phase", "unknown-phase", "unknown-base"] {
+        for id in ["hidden-base", "unknown-phase", "unknown-base"] {
             let related = find_related_entries(&conn, "p1", id, None).unwrap();
             assert!(related.is_empty(), "{id}: {related:?}");
         }
@@ -5896,12 +6012,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn chronicle_hidden_codex_ids_include_base_and_phase_hidden_in_project_only() {
+    fn chronicle_hidden_codex_ids_include_base_hidden_and_unknown_override_in_project_only() {
         let conn = make_simple_db();
         insert_project(&conn, "p1", "Novel");
         insert_project(&conn, "p2", "Other");
         insert_codex_entry(&conn, "base-hidden", "p1", "Base hidden", "character");
         insert_codex_entry(&conn, "phase-hidden", "p1", "Phase hidden", "character");
+        insert_codex_entry(
+            &conn,
+            "unknown-override",
+            "p1",
+            "Unknown override",
+            "character",
+        );
         insert_codex_entry(&conn, "visible", "p1", "Visible", "character");
         insert_codex_entry(&conn, "foreign-hidden", "p2", "Foreign hidden", "character");
         conn.execute(
@@ -5912,6 +6035,7 @@ pub(crate) mod tests {
         conn.execute(
             "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
              VALUES ('phase-1', 'phase-hidden', '', 'hidden'),
+                    ('phase-unknown', 'unknown-override', '', 'future-mode'),
                     ('phase-foreign', 'foreign-phase', '', 'hidden'),
                     ('phase-orphan', 'orphan', '', 'hidden')",
             [],
@@ -5921,8 +6045,9 @@ pub(crate) mod tests {
         let hidden = chronicle_hidden_codex_ids(&conn, "p1").unwrap();
         assert_eq!(
             hidden,
-            HashSet::from(["base-hidden".into(), "phase-hidden".into()])
+            HashSet::from(["base-hidden".into(), "unknown-override".into()])
         );
+        assert!(!hidden.contains("phase-hidden"));
         assert!(!hidden.contains("visible"));
         assert!(!hidden.contains("foreign-hidden"));
         assert!(!hidden.contains("foreign-phase"));
@@ -5931,4 +6056,5 @@ pub(crate) mod tests {
 
     // lane E2-c（DR-ARC-2）：archived の場面・folder を読み系 tool から外す試験群。
     pub(crate) mod archived_reads;
+    pub(crate) mod phase_hidden_fixture;
 }

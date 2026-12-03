@@ -8443,18 +8443,33 @@ pub fn agent_event_create_with_authority_impl(
 }
 
 /// surface ごとの「AI から伏せる人物」の判定（WHERE 句の断片。`codex_entries c` を指す）。
-/// アプリ内の AI（`in-app-agent`・省略時＝旧経路）は、Phase が場面ごとに解決されるので base の
-/// `hidden` だけ。それ以外の AI の surface（MCP・未知の値）は、場面を解決できないので、
-/// MCP の読みと同じ「base が hidden、または hidden の Phase がある」（強い方）に倒す。
+/// - アプリ内の AI（`in-app-agent`・省略時＝旧経路）は、Phase が場面ごとに解決されるので base の
+///   `hidden` だけ。
+/// - MCP は、場面を解決できないので、MCP の読み（`grimodex-mcp` の `CODEX_VISIBLE_WITHOUT_SCENE`）と
+///   同じ条件の否定：base が許可値（always・mentioned・suppress）でない、または hidden でない
+///   不明な値の override を持つ Phase がある。hidden の Phase はその内容だけを隠し、項目は
+///   伏せない（DR-PHC-1・DR-PHC-5。MCP の読みで見える人物を、書き込みだけが伏せ続けない）。
+/// - 未知の surface は、この判定を持たないので、従来どおり強い方（base が hidden、または hidden の
+///   Phase がある）に倒す。
+///
 /// 作者の surface（`manual`・`import`）は、呼び出し側が判定しない。
 fn codex_entry_hidden_for_surface_sql(surface: Option<&str>) -> &'static str {
-    if matches!(surface, None | Some("in-app-agent")) {
-        "c.context_mode = 'hidden'"
-    } else {
-        "c.context_mode = 'hidden' OR EXISTS (
-            SELECT 1 FROM codex_entry_phases p
-            WHERE p.entry_id = c.id AND p.context_mode_override = 'hidden'
-        )"
+    match surface {
+        None | Some("in-app-agent") => "c.context_mode = 'hidden'",
+        Some("mcp") => {
+            "NOT COALESCE(c.context_mode IN ('always', 'mentioned', 'suppress'), 0) OR EXISTS (
+                SELECT 1 FROM codex_entry_phases p
+                WHERE p.entry_id = c.id
+                  AND p.context_mode_override IS NOT NULL
+                  AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress', 'hidden')
+            )"
+        }
+        Some(_) => {
+            "c.context_mode = 'hidden' OR EXISTS (
+                SELECT 1 FROM codex_entry_phases p
+                WHERE p.entry_id = c.id AND p.context_mode_override = 'hidden'
+            )"
+        }
     }
 }
 
@@ -18931,9 +18946,11 @@ mod tests {
     }
 
     #[test]
-    fn event_participants_preserve_phase_only_hidden_entries_only_for_mcp() {
+    fn event_participants_preserve_phase_only_hidden_entries_only_for_unknown_surfaces() {
+        // hidden の Phase だけを持つ項目は、MCP の読みで見える（Phase の内容だけを隠す。DR-PHC-1）。
+        // 参加者の置き換えでも、MCP は残さない。未知の surface だけが従来の強い判定のまま。
         for (surface, hidden_remains) in [
-            (Some("mcp"), true),
+            (Some("mcp"), false),
             (Some("future-ai-surface"), true),
             (Some("in-app-agent"), false),
             (None, false),
@@ -19002,6 +19019,70 @@ mod tests {
                     "surface {surface:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn event_participants_mcp_retains_unknown_override_entries() {
+        // MCP の読みは、hidden でない不明な値の override の Phase を持つ項目を閉じる（防御。DR-PHC-1）。
+        // 書き込みも同じ項目を「見えない」側として残す。アプリ内の Agent は base だけを見る。
+        for (surface, retained) in [(Some("mcp"), true), (Some("in-app-agent"), false)] {
+            let db = test_db();
+            let project_id = insert_project(&db);
+            let unknown_override = insert_codex(&db, &project_id, "Unknown override");
+            let requested = insert_codex(&db, &project_id, "Requested");
+            let (event_id, _) = create_event(&db, &project_id, "seed", vec![], vec![]);
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE codex_entries SET context_mode = 'mentioned' WHERE id = ?1",
+                    rusqlite::params![unknown_override],
+                )?;
+                // schema の CHECK は不明な値を通さない。防御の判定を試すので、この挿入の間だけ外す。
+                conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                conn.execute(
+                    "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                     VALUES ('phase-unknown', ?1, 'Unknown phase', 'unknown')",
+                    rusqlite::params![unknown_override],
+                )?;
+                conn.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                Ok(())
+            })
+            .expect("seed unknown override");
+
+            agent_event_set_participants_impl(
+                &db,
+                AgentEventParticipantsPayload {
+                    project_id: project_id.clone(),
+                    session_id: "sess".to_string(),
+                    surface: surface.map(str::to_string),
+                    event_id: event_id.clone(),
+                    base_version: 1,
+                    codex_entry_ids: vec![unknown_override.clone()],
+                    participant_roles: Some(vec![Some("ally".to_string())]),
+                },
+            )
+            .expect("seed unknown override participant through the writer");
+
+            agent_event_set_participants_impl(
+                &db,
+                AgentEventParticipantsPayload {
+                    project_id,
+                    session_id: "sess".to_string(),
+                    surface: surface.map(str::to_string),
+                    event_id: event_id.clone(),
+                    base_version: 2,
+                    codex_entry_ids: vec![requested.clone()],
+                    participant_roles: None,
+                },
+            )
+            .expect("replace participants");
+
+            assert!(participant_has(&db, &event_id, &requested));
+            assert_eq!(
+                participant_has(&db, &event_id, &unknown_override),
+                retained,
+                "surface {surface:?}"
+            );
         }
     }
 
@@ -19269,8 +19350,10 @@ mod tests {
 
     #[test]
     fn event_update_applies_surface_specific_phase_hidden_guard() {
+        // hidden の Phase だけを持つ項目は、MCP の読みで見える（DR-PHC-1）ので、MCP も差し替えられる。
+        // 未知の surface だけが従来の強い判定のまま。
         for (surface, rejects) in [
-            (Some("mcp"), true),
+            (Some("mcp"), false),
             (Some("future-ai-surface"), true),
             (Some("in-app-agent"), false),
             (None, false),
