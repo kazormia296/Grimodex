@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
 import {
   parseAgentRunErrorCode,
   type AgentRunErrorCode,
@@ -7,6 +8,7 @@ import {
   type AgentRunTerminalReason,
 } from "../shared/agentRunTypes.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import {
   AGENT_RUN_HEARTBEAT_INTERVAL_MS,
   createAgentRunHeartbeat,
@@ -67,6 +69,7 @@ interface StartInput extends RunBinding {
   mastraMemoryTurn?: boolean;
   userMessageId: string;
   userMessage?: string;
+  w0?: AgentRunStartW0;
   assistantMessageId: string;
   providerId: string;
   modelId: string;
@@ -555,6 +558,7 @@ export function createAgentRunRecorder({
     scope: Workspace,
     input: StartInput,
     binding: RunBinding,
+    initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>,
   ): Promise<TrackedRun> {
     assertAvailable(scope);
     if (input.mastraMemoryTurn && input.route !== "mastra")
@@ -579,7 +583,7 @@ export function createAgentRunRecorder({
       state = await native<AgentRunState>(
         scope,
         "agentRunStart",
-        payload,
+        initialCheckpoint ? { ...payload, initialCheckpoint } : payload,
         runId,
       );
     } else {
@@ -611,6 +615,7 @@ export function createAgentRunRecorder({
         old ? mutate(old, () => supersede(oldRunId)) : supersede(oldRunId),
       );
     }
+    if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
     const run = {
       binding,
       mastraMemoryTurn: input.mastraMemoryTurn === true,
@@ -1045,6 +1050,24 @@ export function createAgentRunRecorder({
       const scope = workspace;
       if (scope.quiescing) return { kind: "unrecorded" };
       if (!isEnabled()) return { kind: "not_recording" };
+      const { w0, userMessage } = input;
+      let initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>;
+      if (w0 !== undefined) {
+        if (
+          input.route !== "legacy" ||
+          input.mastraMemoryTurn ||
+          input.supersede !== undefined ||
+          userMessage === undefined
+        ) {
+          return { kind: "unrecorded" };
+        }
+        initialCheckpoint = buildInitialAgentRunCheckpoint({
+          ...input,
+          w0,
+          userMessage,
+        });
+        if (!initialCheckpoint) return { kind: "unrecorded" };
+      }
       const { senderId, operationId, projectId, chatSessionId } = input;
       const fields = {
         projectId,
@@ -1060,11 +1083,12 @@ export function createAgentRunRecorder({
       };
       const startFingerprint = JSON.stringify({
         ...fields,
-        // JSON 化してからハッシュ化し、単独のサロゲートも置換文字と区別する。
+        // 従来の入力も JSON 化して照合し、単独のサロゲートを置換文字と区別する。
         userMessage:
-          input.userMessage === undefined
+          initialCheckpoint?.digest ??
+          (userMessage === undefined
             ? undefined
-            : sha256Hex(JSON.stringify(input.userMessage)),
+            : sha256Hex(JSON.stringify(userMessage))),
       });
       const key = operationKey(input);
       let operation = scope.operations.get(key);
@@ -1082,6 +1106,7 @@ export function createAgentRunRecorder({
                   scope,
                   { senderId, operationId, ...fields },
                   binding,
+                  initialCheckpoint,
                 );
                 pending.run = run;
                 return run;
@@ -1095,10 +1120,22 @@ export function createAgentRunRecorder({
       if (operation.startFingerprint !== startFingerprint) {
         return { kind: "unrecorded" };
       }
+      // 開始待ちの通知は元の結果を共有し、確定済みの checkpoint 付き開始だけ再確認する。
+      const replay =
+        initialCheckpoint !== undefined && !scope.pending.has(operation.ready);
       const run = await operation.ready;
-      return run && scope === workspace
-        ? { kind: "recorded", runId: run.state.runId }
-        : { kind: "unrecorded" };
+      if (
+        !run ||
+        scope !== workspace ||
+        (replay &&
+          (scope.runs.get(run.state.runId) !== run ||
+            run.dirty ||
+            run.pendingTransitions > 0 ||
+            !activeStatuses.has(run.state.status)))
+      ) {
+        return { kind: "unrecorded" };
+      }
+      return { kind: "recorded", runId: run.state.runId };
     },
 
     async recordResponse(input) {

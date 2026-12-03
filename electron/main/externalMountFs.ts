@@ -467,13 +467,25 @@ export async function fileMtimeIso(absPath: string): Promise<string> {
  * symlink は非追従（Rust `follow_links = false`）。深さ / 件数 / バイト上限で
  * DoS を弾く。Rust `scan_root` の忠実移植（rel_path 昇順ソート）。
  */
-export async function scanRoot(root: string): Promise<ScanResult> {
+export async function scanRoot(
+  root: string,
+  isAllowed?: (absPath: string) => Promise<boolean>,
+): Promise<ScanResult> {
   const canonicalRoot = await realpath(root);
   const dirs: ScannedDir[] = [];
   const files: ScannedFile[] = [];
   const visited = new Set<string>();
   const counters = { totalBytes: 0 };
-  await walk(canonicalRoot, canonicalRoot, 0, visited, dirs, files, counters);
+  await walk(
+    canonicalRoot,
+    canonicalRoot,
+    0,
+    visited,
+    dirs,
+    files,
+    counters,
+    isAllowed,
+  );
   dirs.sort((a, b) =>
     a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0,
   );
@@ -491,7 +503,9 @@ async function walk(
   dirs: ScannedDir[],
   files: ScannedFile[],
   counters: { totalBytes: number },
-): Promise<void> {
+  isAllowed?: (absPath: string) => Promise<boolean>,
+): Promise<boolean> {
+  if (isAllowed && !(await isAllowed(current))) return false;
   if (depth > MAX_SCAN_DEPTH) {
     throw new Error(
       `scan depth exceeded maximum of ${MAX_SCAN_DEPTH} at ${current}`,
@@ -507,12 +521,24 @@ async function walk(
       if (visited.has(abs)) continue;
       visited.add(abs);
       const rel = normalizeRelPath(path.relative(root, abs));
-      if (rel !== "") {
+      if (
+        (await walk(
+          root,
+          abs,
+          depth + 1,
+          visited,
+          dirs,
+          files,
+          counters,
+          isAllowed,
+        )) &&
+        rel !== ""
+      ) {
         dirs.push({ name: entry.name, relPath: rel });
       }
-      await walk(root, abs, depth + 1, visited, dirs, files, counters);
     } else if (entry.isFile()) {
       if (path.extname(entry.name) !== ".md") continue;
+      if (isAllowed && !(await isAllowed(abs))) continue;
       // 件数上限（攻撃者フォルダの大量 .md でメモリ枯渇 → renderer 転送 DoS を防ぐ）。
       if (files.length >= MAX_SCAN_FILES) {
         throw new Error(
@@ -547,4 +573,5 @@ async function walk(
       });
     }
   }
+  return true;
 }

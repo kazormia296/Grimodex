@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunLedgerEntry,
@@ -20,6 +21,23 @@ const turn = {
   modelId: "model",
   endpointHash: "endpoint-hash",
 } as const;
+
+const checkpointTurn = {
+  ...turn,
+  userMessage: "作者本文の固有マーカー d9f774",
+  w0: {
+    userCreatedAt: "2026-12-03T03:00:00.000Z",
+    assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+    turn: {
+      activeSceneId: "scene",
+      effectiveSceneId: "effective",
+      mentionedSceneIds: ["scene-2", "scene-3"],
+      mentionedCodexIds: ["codex", "codex-2"],
+      commandInstruction: "指示の固有マーカー a2b006",
+    },
+    limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+  },
+};
 
 const response = {
   ...turn,
@@ -135,6 +153,7 @@ function fixture(
     });
   const backend = {
     agentRunStart: wire(add),
+    agentRunWriteCheckpoint: wire(() => null),
     agentRunStartSuperseding: wire(
       ({
         oldRunId,
@@ -1222,7 +1241,7 @@ describe("AgentRun recorder", () => {
       expect(method).not.toHaveBeenCalled();
   });
 
-  it("shares in-flight and completed starts by sender and operation", async () => {
+  it("Native の開始 1 回で checkpoint を渡し、確定を待って同じ送信元と操作の再通知を共有する", async () => {
     const { backend, recorder } = fixture();
     const entered = defer();
     const release = defer();
@@ -1232,20 +1251,34 @@ describe("AgentRun recorder", () => {
       await release.promise;
       return nativeStart(payload);
     });
-    const first = recorder.start(turn);
+    const settled = vi.fn();
+    const first = recorder.start(checkpointTurn).then((result) => {
+      settled(result);
+      return result;
+    });
     await entered.promise;
-    const second = recorder.start(turn);
+    const second = recorder.start({
+      ...checkpointTurn,
+      w0: {
+        limits: checkpointTurn.w0.limits,
+        turn: checkpointTurn.w0.turn,
+        assistantCreatedAt: checkpointTurn.w0.assistantCreatedAt,
+        userCreatedAt: checkpointTurn.w0.userCreatedAt,
+      },
+    });
+    expect(settled).not.toHaveBeenCalled();
     release.release();
     const recorded = { kind: "recorded", runId: "run-1" };
     expect(await Promise.all([first, second])).toEqual([recorded, recorded]);
-    expect(await recorder.start(turn)).toEqual(recorded);
+    expect(await recorder.start(checkpointTurn)).toEqual(recorded);
     expect(
       await recorder.start({
-        ...turn,
+        ...checkpointTurn,
         mastraMemoryTurn: false,
         supersede: undefined,
       }),
     ).toEqual(recorded);
+    expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
     expect(backend.agentRunStart).toHaveBeenCalledExactlyOnceWith({
       runId: "run-1",
       projectId: "project",
@@ -1257,13 +1290,62 @@ describe("AgentRun recorder", () => {
       modelProviderId: "provider",
       modelId: "model",
       endpointHash: "endpoint-hash",
+      initialCheckpoint: {
+        checkpoint: expect.objectContaining({
+          v: 1,
+          origin: {
+            user: {
+              id: "user",
+              content: checkpointTurn.userMessage,
+              createdAt: checkpointTurn.w0.userCreatedAt,
+              mentionedSceneIds: checkpointTurn.w0.turn.mentionedSceneIds,
+            },
+            assistant: {
+              id: "assistant",
+              createdAt: checkpointTurn.w0.assistantCreatedAt,
+            },
+          },
+          turn: checkpointTurn.w0.turn,
+          limits: checkpointTurn.w0.limits,
+        }),
+        digest: expect.stringMatching(/^[0-9a-f]{64}$/u),
+      },
     });
     expect(
-      await recorder.start({ ...turn, senderId: 8, chatSessionId: "other" }),
+      await recorder.start({
+        ...checkpointTurn,
+        senderId: 8,
+        chatSessionId: "other",
+      }),
     ).toEqual({
       kind: "recorded",
       runId: "run-2",
     });
+  });
+
+  it("finalizing と finalized で完了した Run の開始を再通知しても記録済みにならない", async () => {
+    const { backend, recorder } = fixture();
+    expect(await recorder.start(checkpointTurn)).toEqual({
+      kind: "recorded",
+      runId: "run-1",
+    });
+    expect(
+      await recorder.beginFinalizing(
+        checkpointTurn,
+        "completed",
+        checkpointTurn.assistantMessageId,
+      ),
+    ).toMatchObject({ status: "finalizing" });
+    expect(await recorder.finishFinalizing(checkpointTurn)).toMatchObject({
+      status: "completed",
+    });
+
+    expect(await recorder.start(checkpointTurn)).toEqual({
+      kind: "unrecorded",
+    });
+    expect(backend.agentRunStart).toHaveBeenCalledOnce();
+    expect(backend.agentRunFinishFinalizing).toHaveBeenCalledOnce();
+    expect(backend.agentRunFinishWithoutMessages).not.toHaveBeenCalled();
   });
 
   it.each(
@@ -1320,6 +1402,131 @@ describe("AgentRun recorder", () => {
     },
   );
 
+  const { w0 } = checkpointTurn;
+  it.each([
+    ["作者本文", { userMessage: "別の本文" }],
+    ["作者メッセージ ID", { userMessageId: "other-user" }],
+    ["応答メッセージ ID", { assistantMessageId: "other-assistant" }],
+    [
+      "作者メッセージ日時",
+      { w0: { ...w0, userCreatedAt: w0.assistantCreatedAt } },
+    ],
+    [
+      "応答メッセージ日時",
+      { w0: { ...w0, assistantCreatedAt: w0.userCreatedAt } },
+    ],
+    ...Object.entries({
+      activeSceneId: null,
+      effectiveSceneId: "other",
+      mentionedSceneIds: [...w0.turn.mentionedSceneIds].reverse(),
+      mentionedCodexIds: [...w0.turn.mentionedCodexIds].reverse(),
+      commandInstruction: "別の指示",
+    }).map(
+      ([field, value]) =>
+        [
+          field,
+          { w0: { ...w0, turn: { ...w0.turn, [field]: value } } },
+        ] as const,
+    ),
+    ...Object.entries(w0.limits).map(
+      ([field, value]) =>
+        [
+          field,
+          { w0: { ...w0, limits: { ...w0.limits, [field]: value + 1 } } },
+        ] as const,
+    ),
+  ] as const)(
+    "%s が違う再通知を拒み、元の Run をそのまま共有する",
+    async (_field, patch) => {
+      const { backend, recorder } = fixture();
+      const recorded = { kind: "recorded", runId: "run-1" };
+      expect(await recorder.start(checkpointTurn)).toEqual(recorded);
+      expect(await recorder.start({ ...checkpointTurn, ...patch })).toEqual({
+        kind: "unrecorded",
+      });
+      expect(await recorder.start(checkpointTurn)).toEqual(recorded);
+      expect(backend.agentRunStart).toHaveBeenCalledOnce();
+      expect(backend.agentRunFinishWithoutMessages).not.toHaveBeenCalled();
+      expect(await recorder.recordResponse(response)).toBe("recorded");
+      expect(recorder.resolveRun(resolveInput)).toMatchObject(recorded);
+    },
+  );
+
+  it("checkpoint の UTF-8 JSON 上限ちょうどで開始し、1 byte 超過では Native を呼ばない", async () => {
+    const sample = fixture();
+    const tokenBudget = 1;
+    const input = {
+      ...checkpointTurn,
+      userMessage: "é",
+      w0: { ...w0, limits: { ...w0.limits, tokenBudget } },
+    };
+    expect(await sample.recorder.start(input)).toMatchObject({
+      kind: "recorded",
+    });
+    const payload = sample.backend.agentRunStart.mock.calls[0]?.[0] as {
+      initialCheckpoint: { checkpoint: unknown };
+    };
+    const bytes = Buffer.byteLength(
+      JSON.stringify(payload.initialCheckpoint.checkpoint),
+      "utf8",
+    );
+    const userMessage =
+      input.userMessage +
+      "a".repeat(deriveCheckpointByteCap(tokenBudget) - bytes);
+    const boundary = fixture();
+    expect(
+      await boundary.recorder.start({ ...input, userMessage }),
+    ).toMatchObject({ kind: "recorded" });
+    expect(boundary.backend.agentRunStart).toHaveBeenCalledOnce();
+    const oversized = fixture();
+    expect(
+      await oversized.recorder.start({
+        ...input,
+        userMessage: userMessage + "a",
+      }),
+    ).toEqual({ kind: "unrecorded" });
+    for (const method of Object.values(oversized.backend)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    { route: "mastra", mastraMemoryTurn: true },
+    { route: "legacy", supersede: "interrupted-run" },
+  ] as const)("w0 付きの未対応の開始経路を拒む（%j）", async (patch) => {
+    const { backend, recorder } = fixture();
+    expect(await recorder.start({ ...checkpointTurn, ...patch })).toEqual({
+      kind: "unrecorded",
+    });
+    for (const method of Object.values(backend)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+  });
+
+  it("Mastra memory の開始は従来の Native payload を使う", async () => {
+    const { backend, recorder } = fixture();
+    expect(
+      await recorder.start({
+        ...turn,
+        route: "mastra",
+        mastraMemoryTurn: true,
+      }),
+    ).toMatchObject({ kind: "recorded" });
+    expect(backend.agentRunStart).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-1",
+      projectId: turn.projectId,
+      chatSessionId: turn.chatSessionId,
+      turnId: turn.operationId,
+      route: "mastra",
+      mastraMemoryTurn: true,
+      originUserMessageId: turn.userMessageId,
+      originAssistantMessageId: turn.assistantMessageId,
+      modelProviderId: turn.providerId,
+      modelId: turn.modelId,
+      endpointHash: turn.endpointHash,
+    });
+  });
+
   it("refuses a legacy fallback during a pending Mastra start", async () => {
     const { backend, recorder } = fixture();
     const mastra = recorder.start({ ...turn, route: "mastra" });
@@ -1331,7 +1538,7 @@ describe("AgentRun recorder", () => {
     expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
   });
 
-  it("uses the interrupted Run version for a superseding start and closes its old handle", async () => {
+  it("supersede は中断した Run の版と従来の payload を使い、古いハンドルを閉じる", async () => {
     const { backend, recorder, recordedRun } = fixture();
     const old = await recordedRun();
     await recorder.interrupt(turn, "renderer_lost");
@@ -1348,11 +1555,18 @@ describe("AgentRun recorder", () => {
     expect(backend.agentRunStartSuperseding).toHaveBeenCalledExactlyOnceWith({
       oldRunId: "run-1",
       oldVersion: 1,
-      newRun: expect.objectContaining({
+      newRun: {
         runId: "run-2",
+        projectId: turn.projectId,
+        chatSessionId: turn.chatSessionId,
         turnId: "replacement",
         route: "mastra",
-      }),
+        originUserMessageId: turn.userMessageId,
+        originAssistantMessageId: turn.assistantMessageId,
+        modelProviderId: turn.providerId,
+        modelId: turn.modelId,
+        endpointHash: turn.endpointHash,
+      },
     });
     expect(recorder.resolveRun(resolveInput)).toEqual({ kind: "unrecorded" });
     await expect(old.transact(vi.fn())).rejects.toThrow("AGENT_RUN_TERMINAL");
