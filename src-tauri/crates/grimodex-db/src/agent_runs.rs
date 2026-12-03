@@ -243,15 +243,40 @@ fn start_run_with_routes(
     run: &RunStart<'_>,
     routes: &ResumeRoutes,
 ) -> Result<RunState> {
+    immediate(db, |tx| start_run_in_tx(tx, run, routes))
+}
+
+pub fn start_run_with_checkpoint(
+    db: &Database,
+    run: &RunStart<'_>,
+    checkpoint: &Value,
+    digest: &str,
+) -> Result<RunState> {
     immediate(db, |tx| {
-        let unfinished: bool =
-            tx.query_row(UNFINISHED_RUN_EXISTS_SQL, [run.chat_session_id], |row| {
-                row.get(0)
-            })?;
-        ensure!(!unfinished, "AGENT_RUN_UNFINISHED_SESSION_EXISTS");
-        insert_run(tx, run, routes)?;
-        Ok(RunState::new(run.run_id, 0, "running"))
+        ensure!(
+            !run.mastra_memory_turn && !digest.is_empty(),
+            "AGENT_RUN_CHECKPOINT_INVALID"
+        );
+        let state = start_run_in_tx(tx, run, &ResumeRoutes::Released)?;
+        let write =
+            prepare_checkpoint_write(run.run_id, run.execution_owner, 1, checkpoint, digest)?;
+        write(tx)?;
+        Ok(state)
     })
+}
+
+fn start_run_in_tx(
+    tx: &Transaction<'_>,
+    run: &RunStart<'_>,
+    routes: &ResumeRoutes,
+) -> Result<RunState> {
+    let unfinished: bool =
+        tx.query_row(UNFINISHED_RUN_EXISTS_SQL, [run.chat_session_id], |row| {
+            row.get(0)
+        })?;
+    ensure!(!unfinished, "AGENT_RUN_UNFINISHED_SESSION_EXISTS");
+    insert_run(tx, run, routes)?;
+    Ok(RunState::new(run.run_id, 0, "running"))
 }
 
 fn immediate<T>(db: &Database, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
@@ -1107,6 +1132,7 @@ fn claim_run_with_routes(
                 require_cas(tx, run_id, old_owner, tx.execute(
                     "UPDATE agent_runs SET status=?5,execution_owner=?1,
                             interrupt_reason=NULL,resume_block_detail=NULL,resume_blocked_at=NULL,version=version+1,
+                            finalizing_target_status=NULL,finalizing_target_reason=NULL,
                             activity_at=datetime('now'),updated_at=datetime('now')
                       WHERE run_id=?2 AND execution_owner=?3 AND status='interrupted'
                         AND version=?4 AND resumable=1",
@@ -1359,23 +1385,33 @@ pub fn write_checkpoint(
     checkpoint: &Value,
     digest: &str,
 ) -> Result<()> {
+    immediate(
+        db,
+        prepare_checkpoint_write(run_id, owner, step, checkpoint, digest)?,
+    )
+}
+
+fn prepare_checkpoint_write<'a>(
+    run_id: &'a str,
+    owner: &'a str,
+    step: i64,
+    checkpoint: &'a Value,
+    digest: &'a str,
+) -> Result<impl FnOnce(&Transaction<'_>) -> Result<()> + 'a> {
     ensure!(
         step > 0 && checkpoint.is_object(),
         "AGENT_RUN_CHECKPOINT_INVALID"
     );
-    immediate(db, |tx| {
+    Ok(move |tx: &Transaction<'_>| {
+        let checkpoint_json = serde_json::to_string(checkpoint)?;
+        serde_json::from_str::<Value>(&checkpoint_json)
+            .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
         let changed = tx.execute(
             "UPDATE agent_runs SET checkpoint=?1,checkpoint_digest=?2,checkpoint_step=?3,
                     activity_at=datetime('now')
               WHERE run_id=?4 AND execution_owner=?5 AND mastra_memory_turn=0 AND checkpoint_step<?3 AND status IN
                 ('running','waiting_user','waiting_approval','finalizing','interrupted')",
-            params![
-                serde_json::to_string(checkpoint)?,
-                digest,
-                step,
-                run_id,
-                owner
-            ],
+            params![checkpoint_json, digest, step, run_id, owner],
         )?;
         if changed == 0 {
             require_nonterminal_state(tx, run_id, owner)?;
