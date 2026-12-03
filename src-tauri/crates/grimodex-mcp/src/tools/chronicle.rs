@@ -4111,7 +4111,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chronicle_tools_omit_hidden_codex_ids_and_names() {
+    async fn chronicle_tools_keep_base_hidden_codex_hidden_and_expose_hidden_phase_entries() {
         let server = make_server(false);
         seed_scene(&server, "p1", "s1");
         for id in [
@@ -4240,7 +4240,14 @@ mod tests {
         );
         assert_eq!(detail["primaryCharacter"], serde_json::Value::Null);
         assert_eq!(detail["location"], serde_json::Value::Null);
-        assert!(detail["participants"].as_array().unwrap().is_empty());
+        assert_eq!(
+            detail["participants"],
+            serde_json::json!([{
+                "codexId": "hidden-phase",
+                "name": "Secret Phase Person",
+                "role": "supporting"
+            }])
+        );
 
         let hidden_timeline = result_json(
             &get_character_timeline(
@@ -4288,7 +4295,12 @@ mod tests {
         );
         assert!(hidden_timeline.is_null());
         assert_eq!(hidden_timeline, missing_timeline);
-        assert_eq!(hidden_phase_timeline, missing_timeline);
+        assert_eq!(hidden_phase_timeline["character"], "Secret Phase Person");
+        assert!(hidden_phase_timeline["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["id"] == "event-hidden-death"));
         assert_eq!(foreign_timeline, missing_timeline);
         let empty_timeline = result_json(
             &get_character_timeline(
@@ -4343,18 +4355,23 @@ mod tests {
         assert_eq!(characters[0]["codexId"], "hero");
         assert_eq!(characters[0]["location"], serde_json::Value::Null);
 
-        for output in [
-            &list,
-            &detail,
-            &hidden_timeline,
-            &hidden_phase_timeline,
-            &state,
-        ] {
+        let listed_hidden_phase_event = list["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["id"] == "event-hidden-death")
+            .unwrap();
+        assert_eq!(
+            listed_hidden_phase_event["primaryCharacter"],
+            "Secret Phase Person"
+        );
+
+        for output in [&list, &detail, &hidden_timeline, &state] {
             let json = output.to_string();
-            for hidden_id in ["hidden-base", "hidden-phase", "hidden-place"] {
+            for hidden_id in ["hidden-base", "hidden-place"] {
                 assert!(!json.contains(hidden_id), "{hidden_id} leaked in {json}");
             }
-            for hidden_name in ["Secret Base Person", "Secret Phase Person", "Secret Place"] {
+            for hidden_name in ["Secret Base Person", "Secret Place"] {
                 assert!(
                     !json.contains(hidden_name),
                     "{hidden_name} leaked in {json}"
