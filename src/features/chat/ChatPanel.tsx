@@ -33,6 +33,10 @@ import type { ChatContextMenuState } from "./components/ChatDialogs";
 import { ChatDialogs } from "./components/ChatDialogs";
 import { ChatPanelHeader } from "./components/ChatPanelHeader";
 import { AccessibleChatTranscriptDialog } from "./components/AccessibleChatTranscriptDialog";
+import {
+  InterruptedRunEmptySlot,
+  InterruptedRunSlot,
+} from "./components/InterruptedRunSlot";
 import { ChatInput } from "./components/ChatInput";
 import { AgentProgressBar } from "./components/AgentProgressBar";
 import { UserQuestionCard } from "./components/UserQuestionCard";
@@ -445,14 +449,16 @@ function ChatMessageViewport({
         {isLoadingMessages ? (
           <MessageBubbleSkeletonList testId="chat-messages-loading" />
         ) : transcriptMessages.length === 0 ? (
-          <div className="mt-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              {t("chat.noMessages")}
-            </p>
-            <p className="mt-2 text-[11px] leading-tight text-muted-foreground/70">
-              {t("chat.disclaimer")}
-            </p>
-          </div>
+          <InterruptedRunEmptySlot>
+            <div className="mt-8 text-center">
+              <p className="text-sm text-muted-foreground">
+                {t("chat.noMessages")}
+              </p>
+              <p className="mt-2 text-[11px] leading-tight text-muted-foreground/70">
+                {t("chat.disclaimer")}
+              </p>
+            </div>
+          </InterruptedRunEmptySlot>
         ) : (
           <>
             <div
@@ -1350,6 +1356,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         onCodexApprovalDecision={handleCodexApprovalDecision}
         renderMessage={renderViewportMessage}
       />
+      <InterruptedRunSlot />
 
       {error && (
         <div className="border-t border-destructive bg-destructive/10 px-4 py-2">

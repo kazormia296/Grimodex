@@ -42,6 +42,11 @@ import {
   type ChatTurnStoreActionCompositionPorts,
 } from "./chatTurnStoreActions";
 import type { ChatState } from "./chatStoreTypes";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 
 export function createConfiguredChatTurnStoreActions(
   ports: ChatTurnStoreActionCompositionPorts,
@@ -75,6 +80,37 @@ export function createConfiguredChatTurnStoreActions(
     toast,
     i18next,
   });
+  if (AGENT_RUN_NOTIFY_ENABLED) {
+    const interruptedRunRefresh = import("./agentRunInterruptionStore").then(
+      ({ observeInterruptedRuns }) => observeInterruptedRuns(ports),
+      () => null,
+    );
+    const sendMessage = withChatTurnAdmission(
+      actions.sendMessage,
+      ports.turnRuntime,
+    );
+    return {
+      ...actions,
+      sendMessage: (...args) => {
+        const workspace = getCurrentWorkspaceIdentity();
+        const projectId = getLoadedProjectId();
+        const result = sendMessage(...args);
+        // 終端の保存まで含む追跡 Promise が完了してから読み直す。
+        const refresh = async () => {
+          const refreshInterruptedRun = await interruptedRunRefresh;
+          if (
+            workspace &&
+            isCurrentWorkspaceIdentity(workspace) &&
+            projectId === getLoadedProjectId()
+          ) {
+            await refreshInterruptedRun?.();
+          }
+        };
+        void result.then(refresh, refresh);
+        return result;
+      },
+    };
+  }
   return {
     ...actions,
     sendMessage: withChatTurnAdmission(actions.sendMessage, ports.turnRuntime),
