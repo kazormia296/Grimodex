@@ -7,6 +7,9 @@ import {
 export { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "./agentRunLimits.js";
 
 export const AGENT_RUN_NOTIFY_COMMAND = "agent_run_notify";
+export const AGENT_RUN_ID_MAX_LENGTH = 512;
+// 暫定値。上限は 5-1b で確定する。
+export const AGENT_RUN_USER_MESSAGE_MAX_BYTES = 256 * 1024;
 
 type AgentRunFinalizingWord = {
   [Word in AgentRunStopWord]: (typeof AGENT_RUN_STOP_WORD_TABLE)[Word]["savesRows"] extends true
@@ -26,6 +29,7 @@ export type AgentRunNotifyRequest = AgentRunNotifyScope &
         event: "start";
         chatSessionId: string;
         userMessageId: string;
+        userMessage?: string;
         assistantMessageId: string;
         provider?: string | null;
         model?: string | null;
@@ -57,7 +61,7 @@ const EVENT_KEYS = {
   finalized: [],
   closed: ["word"],
 } satisfies Record<AgentRunNotifyRequest["event"], readonly string[]>;
-const OVERRIDE_KEYS = ["provider", "model", "endpointId"];
+const START_OPTIONAL_KEYS = ["provider", "model", "endpointId", "userMessage"];
 
 export function parseAgentRunNotifyRequest(
   value: unknown,
@@ -84,7 +88,7 @@ export function parseAgentRunNotifyRequest(
   }
 
   const required = [...COMMON_KEYS, ...EVENT_KEYS[event]];
-  const optional = event === "start" ? OVERRIDE_KEYS : [];
+  const optional = event === "start" ? START_OPTIONAL_KEYS : [];
   if (
     Reflect.ownKeys(value).some(
       (key) =>
@@ -100,11 +104,26 @@ export function parseAgentRunNotifyRequest(
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (descriptor && !Object.hasOwn(descriptor, "value")) return { ok: false };
     const field: unknown = descriptor?.value;
+    if (key === "userMessage") {
+      if (field === undefined) continue;
+      if (
+        typeof field !== "string" ||
+        field.length === 0 ||
+        field.length > AGENT_RUN_USER_MESSAGE_MAX_BYTES ||
+        new TextEncoder().encode(field).byteLength >
+          AGENT_RUN_USER_MESSAGE_MAX_BYTES
+      ) {
+        return { ok: false };
+      }
+      request[key] = field;
+      continue;
+    }
     if ((field === undefined || field === null) && optional.includes(key)) {
       if (field === null) request[key] = field;
       continue;
     }
-    const limit = key === "expectedWorkspacePath" ? 16_384 : 512;
+    const limit =
+      key === "expectedWorkspacePath" ? 16_384 : AGENT_RUN_ID_MAX_LENGTH;
     if (
       typeof field !== "string" ||
       field.length === 0 ||

@@ -25,6 +25,7 @@ import type {
 } from "../shared/ipcContract.js";
 import {
   createNodeCliProcessRunner,
+  defaultHashFile,
   type CliCommandSpec,
   type CliProcessRunner,
   type RunningCliProcess,
@@ -56,6 +57,26 @@ interface VivliostyleFile {
 interface ValidatedExecutable {
   requestedPath: string;
   executable: string;
+}
+
+interface ExecutableApproval {
+  executable: string;
+  sha256: string;
+  requestedPaths: Set<string>;
+  revoked: boolean;
+}
+
+interface ApprovedExecutable {
+  requestedPath: string;
+  approval: ExecutableApproval;
+}
+
+class ExecutableChangedError extends Error {
+  constructor(executable: string) {
+    super(
+      `Vivliostyle executable changed: ${executable}. Re-approval is required.`,
+    );
+  }
 }
 
 interface BuildRun {
@@ -106,6 +127,7 @@ interface VivliostyleDependencies {
   detectBinary?: () => Promise<string | null>;
   isFile?: (candidate: string) => Promise<boolean>;
   realPath?: (candidate: string) => Promise<string>;
+  hashFile?: (candidate: string) => Promise<string | null>;
   /** custom absolute pathをnative UIで許可する。未注入時はfail-closed。 */
   authorizeExecutable?: (executable: string) => Promise<boolean>;
   /** rendererへ保存先pathを渡さず、native dialog由来pathだけを返す。 */
@@ -477,6 +499,7 @@ export function createVivliostyleManager(
     supplied.tempRoot ?? path.join(os.tmpdir(), "grimodex-vivliostyle");
   const isFile = supplied.isFile ?? defaultIsFile;
   const resolveRealPath = supplied.realPath ?? realpath;
+  const hashFile = supplied.hashFile ?? defaultHashFile;
   const detectBinary =
     supplied.detectBinary ??
     (() => defaultDetectBinary(runner, platform, currentEnv(), isFile));
@@ -511,9 +534,9 @@ export function createVivliostyleManager(
   );
   const runs = new Map<string, BuildRun>();
   const outputs = new Map<string, OutputArtifact>();
-  const trustedCustomExecutables = new Set<string>();
-  let detectedExecutable: ValidatedExecutable | null = null;
-  let detectionInFlight: Promise<ValidatedExecutable | null> | null = null;
+  const trustedCustomExecutables = new Map<string, ExecutableApproval>();
+  let detectedExecutable: ApprovedExecutable | null = null;
+  let detectionInFlight: Promise<ApprovedExecutable | null> | null = null;
   let preview: PreviewProcess | null = null;
   let previewGeneration = 0;
   let latestPreviewStartGeneration = 0;
@@ -579,28 +602,104 @@ export function createVivliostyleManager(
     }
   };
 
+  const captureApproval = async (
+    validated: ValidatedExecutable,
+  ): Promise<ExecutableApproval> => {
+    const sha256 = await hashFile(validated.executable);
+    if (sha256 === null) {
+      throw new Error(
+        `Vivliostyle executable could not be fingerprinted: ${validated.executable}`,
+      );
+    }
+    return {
+      executable: validated.executable,
+      sha256,
+      requestedPaths: new Set([validated.requestedPath]),
+      revoked: false,
+    };
+  };
+
+  const approvalForPath = (
+    requestedPath: string,
+  ): ExecutableApproval | undefined => {
+    const detected = detectedExecutable?.approval;
+    if (
+      detected?.executable === requestedPath ||
+      detected?.requestedPaths.has(requestedPath)
+    ) {
+      return detected;
+    }
+    return (
+      trustedCustomExecutables.get(requestedPath) ??
+      [...trustedCustomExecutables.values()].find((approval) =>
+        approval.requestedPaths.has(requestedPath),
+      )
+    );
+  };
+
+  const verifyExecutable = async ({
+    requestedPath,
+    approval,
+  }: ApprovedExecutable): Promise<void> => {
+    let verified = false;
+    try {
+      if (!approval.revoked) {
+        const current = await validateExecutable(
+          requestedPath,
+          platform,
+          isFile,
+          resolveRealPath,
+        );
+        verified =
+          current.executable === approval.executable &&
+          (await hashFile(current.executable)) === approval.sha256 &&
+          !approval.revoked;
+      }
+    } catch {
+      // A missing or unreadable executable cannot retain its approval.
+    }
+    if (verified) return;
+    approval.revoked = true;
+    if (detectedExecutable?.approval === approval) detectedExecutable = null;
+    if (trustedCustomExecutables.get(approval.executable) === approval) {
+      trustedCustomExecutables.delete(approval.executable);
+    }
+    throw new ExecutableChangedError(requestedPath);
+  };
+
   const detectAndTrust = async (
     refresh = false,
-  ): Promise<ValidatedExecutable | null> => {
+  ): Promise<ApprovedExecutable | null> => {
     ensureNotDisposed();
     if (!refresh && detectedExecutable) return detectedExecutable;
     // build / preview / panel-open detect が同時に来ても、PATH probeを多重起動せず
     // 同じ結果へ収束させる。refreshはin-flight完了後の次回呼び出しから効く。
     if (detectionInFlight) return detectionInFlight;
+    const previous = detectedExecutable?.approval;
     if (refresh) detectedExecutable = null;
-    const task = (async (): Promise<ValidatedExecutable | null> => {
+    const task = (async (): Promise<ApprovedExecutable | null> => {
       const found = await detectBinary();
       ensureNotDisposed();
       if (!found) return null;
-      const validated = await validateExecutable(
-        found,
-        platform,
-        isFile,
-        resolveRealPath,
-      );
+      let approval = approvalForPath(found);
+      if (previous?.requestedPaths.has(found)) approval = previous;
+      if (!approval) {
+        const validated = await validateExecutable(
+          found,
+          platform,
+          isFile,
+          resolveRealPath,
+        );
+        approval =
+          previous?.executable === validated.executable
+            ? previous
+            : (approvalForPath(validated.executable) ??
+              (await captureApproval(validated)));
+      }
       ensureNotDisposed();
-      detectedExecutable = validated;
-      return validated;
+      approval.requestedPaths.add(found);
+      detectedExecutable = { requestedPath: found, approval };
+      return detectedExecutable;
     })();
     detectionInFlight = task;
     try {
@@ -610,7 +709,38 @@ export function createVivliostyleManager(
     }
   };
 
-  const resolveExecutable = async (raw: unknown): Promise<string> => {
+  const resolveCustomExecutable = async (
+    requestedPath: string,
+  ): Promise<ApprovedExecutable> => {
+    let approval = approvalForPath(requestedPath);
+    if (!approval) {
+      const validated = await validateExecutable(
+        requestedPath,
+        platform,
+        isFile,
+        resolveRealPath,
+      );
+      ensureNotDisposed();
+      approval = approvalForPath(validated.executable);
+      if (!approval) {
+        approval = await captureApproval(validated);
+        ensureNotDisposed();
+        if (!(await authorizeExecutable(validated.executable))) {
+          throw new Error(
+            `Vivliostyle executable was not authorized: ${validated.executable}`,
+          );
+        }
+        ensureNotDisposed();
+        trustedCustomExecutables.set(validated.executable, approval);
+      }
+    }
+    approval.requestedPaths.add(requestedPath);
+    return { requestedPath, approval };
+  };
+
+  const resolveExecutable = async (
+    raw: unknown,
+  ): Promise<ApprovedExecutable> => {
     ensureNotDisposed();
     const requested = optionalString(raw, "binaryPath");
     if (requested === null || requested.toLowerCase() === VIVLIOSTYLE_BINARY) {
@@ -620,30 +750,9 @@ export function createVivliostyleManager(
           "vivliostyle CLI が見つかりません。`npm install -g @vivliostyle/cli` でインストールするか、設定でパスを指定してください",
         );
       }
-      return detected.executable;
+      return detected;
     }
-
-    const validated = await validateExecutable(
-      requested,
-      platform,
-      isFile,
-      resolveRealPath,
-    );
-    ensureNotDisposed();
-    if (
-      detectedExecutable?.executable === validated.executable ||
-      trustedCustomExecutables.has(validated.executable)
-    ) {
-      return validated.executable;
-    }
-    if (!(await authorizeExecutable(validated.executable))) {
-      throw new Error(
-        `Vivliostyle executable was not authorized: ${validated.executable}`,
-      );
-    }
-    ensureNotDisposed();
-    trustedCustomExecutables.add(validated.executable);
-    return validated.executable;
+    return resolveCustomExecutable(requested);
   };
 
   const expireOutputs = async (): Promise<void> => {
@@ -764,9 +873,13 @@ export function createVivliostyleManager(
   const executeBuild = async (run: BuildRun): Promise<void> => {
     let preserveDir = false;
     try {
-      const executable = await resolveExecutable(run.binaryPath);
+      const approved = await resolveExecutable(run.binaryPath);
       if (run.aborted) throw new BuildAbortedError();
       ensureNotDisposed();
+      await verifyExecutable(approved);
+      if (run.aborted) throw new BuildAbortedError();
+      ensureNotDisposed();
+      const { executable } = approved.approval;
       const spec: CliCommandSpec = {
         executable,
         args: [
@@ -885,21 +998,15 @@ export function createVivliostyleManager(
       await ready();
       const raw = optionalString(args.binaryPath, "binaryPath");
       try {
-        const validated =
+        const approved =
           raw === null
             ? await detectAndTrust(true)
-            : await validateExecutable(raw, platform, isFile, resolveRealPath);
-        if (!validated) return null;
-        if (
-          raw !== null &&
-          detectedExecutable?.executable !== validated.executable &&
-          !trustedCustomExecutables.has(validated.executable)
-        ) {
-          if (!(await authorizeExecutable(validated.executable))) return null;
-          trustedCustomExecutables.add(validated.executable);
-        }
+            : await resolveCustomExecutable(raw);
+        if (!approved) return null;
+        await verifyExecutable(approved);
+        ensureNotDisposed();
         const result = await runner.run(
-          { executable: validated.executable, args: ["--version"] },
+          { executable: approved.approval.executable, args: ["--version"] },
           {
             timeoutMs: DETECT_TIMEOUT_MS,
             maxOutputBytes: DETECT_MAX_OUTPUT_BYTES,
@@ -908,8 +1015,9 @@ export function createVivliostyleManager(
         if (result.exitCode !== 0) return null;
         const version =
           firstNonEmptyLine(result.stdout) ?? firstNonEmptyLine(result.stderr);
-        return version ? { path: validated.requestedPath, version } : null;
-      } catch {
+        return version ? { path: approved.requestedPath, version } : null;
+      } catch (cause) {
+        if (cause instanceof ExecutableChangedError) throw cause;
         // Tauri契約: 未検出・起動確認失敗はinvoke errorではなくnull。
         return null;
       }
@@ -1047,7 +1155,7 @@ export function createVivliostyleManager(
       latestPreviewStartGeneration = generation;
       const startEpoch = previewStopEpoch;
 
-      const executable = await resolveExecutable(binaryPath);
+      const approved = await resolveExecutable(binaryPath);
       if (generation !== previewGeneration) {
         notifyStoppedStart(startEpoch, generation);
         return null;
@@ -1078,7 +1186,15 @@ export function createVivliostyleManager(
         }
 
         let process: RunningCliProcess | null = null;
+        const { executable } = approved.approval;
         try {
+          await verifyExecutable(approved);
+          if (generation !== previewGeneration || disposed) {
+            await cleanupDir(dir);
+            if (disposed) ensureNotDisposed();
+            notifyStoppedStart(startEpoch, generation);
+            return null;
+          }
           process = runner.start({
             executable,
             args: ["preview", INPUT_FILE_NAME],

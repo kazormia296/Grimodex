@@ -1,6 +1,7 @@
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   AGENT_RUN_NOTIFY_COMMAND,
+  AGENT_RUN_USER_MESSAGE_MAX_BYTES,
   parseAgentRunNotifyRequest,
   type AgentRunNotifyRequest,
   type AgentRunNotifyResponse,
@@ -277,4 +278,61 @@ it("exposes exactly the six response statuses and no other fields", () => {
       | "invalid"
       | "refused";
   }>();
+});
+
+describe("start の作者本文", () => {
+  it("UTF-8 で 256 KiB ちょうどを受け付け、1 byte 超過を拒む", () => {
+    const limit = 256 * 1024;
+    expect(AGENT_RUN_USER_MESSAGE_MAX_BYTES).toBe(limit);
+    for (const userMessage of [
+      "a".repeat(limit),
+      "𠮷".repeat(limit / 4),
+      "  本文\n",
+    ]) {
+      expect(parseAgentRunNotifyRequest({ ...start, userMessage })).toEqual({
+        ok: true,
+        value: { ...start, userMessage },
+      });
+    }
+    for (const userMessage of [
+      "a".repeat(limit + 1),
+      "𠮷".repeat(limit / 4) + "a",
+    ]) {
+      expect(parseAgentRunNotifyRequest({ ...start, userMessage })).toEqual({
+        ok: false,
+      });
+    }
+  });
+
+  it("文字数の超過は UTF-8 に符号化する前に拒む", () => {
+    const encode = vi.spyOn(TextEncoder.prototype, "encode");
+    try {
+      expect(
+        parseAgentRunNotifyRequest({
+          ...start,
+          userMessage: "a".repeat(AGENT_RUN_USER_MESSAGE_MAX_BYTES + 1),
+        }),
+      ).toEqual({ ok: false });
+      expect(encode).not.toHaveBeenCalled();
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
+  it("省略を許し、空文字・文字列以外・start 以外の本文を拒む", () => {
+    expect(
+      parseAgentRunNotifyRequest({ ...start, userMessage: undefined }),
+    ).toEqual({
+      ok: true,
+      value: start,
+    });
+    for (const userMessage of ["", null, 1, {}]) {
+      expect(parseAgentRunNotifyRequest({ ...start, userMessage })).toEqual({
+        ok: false,
+      });
+    }
+    expect(
+      parseAgentRunNotifyRequest({ ...closed, userMessage: "本文" }),
+    ).toEqual({ ok: false });
+  });
 });

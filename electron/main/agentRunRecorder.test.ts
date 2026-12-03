@@ -1294,6 +1294,32 @@ describe("AgentRun recorder", () => {
     expect(recorder.resolveRun(resolveInput)).toMatchObject(started);
   });
 
+  it.each([
+    { first: "作者の発言", retry: "別の発言" },
+    { first: "作者の発言", retry: undefined },
+    { first: undefined, retry: "作者の発言" },
+    { first: "\uD800", retry: "�" },
+  ])(
+    "本文が違う再通知を拒み、初回の Run を保つ（%#）",
+    async ({ first, retry }) => {
+      const { backend, recorder } = fixture();
+      const input = { ...turn, userMessage: first };
+      const recorded = { kind: "recorded", runId: "run-1" };
+      expect(await recorder.start(input)).toEqual(recorded);
+      expect(await recorder.start({ ...input, userMessage: retry })).toEqual({
+        kind: "unrecorded",
+      });
+      expect(await recorder.start(input)).toEqual(recorded);
+      expect(backend.agentRunStart).toHaveBeenCalledTimes(1);
+      expect(backend.agentRunStart.mock.calls[0]?.[0]).not.toHaveProperty(
+        "userMessage",
+      );
+      expect(backend.agentRunStartSuperseding).not.toHaveBeenCalled();
+      expect(await recorder.recordResponse(response)).toBe("recorded");
+      expect(recorder.resolveRun(resolveInput)).toMatchObject(recorded);
+    },
+  );
+
   it("refuses a legacy fallback during a pending Mastra start", async () => {
     const { backend, recorder } = fixture();
     const mastra = recorder.start({ ...turn, route: "mastra" });

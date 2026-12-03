@@ -1,0 +1,109 @@
+import { describe, expect, it, vi } from "vitest";
+import { parseAgentRunResumeRequest } from "./agentRunResumeWire.js";
+
+const scope = {
+  projectId: "project",
+  chatSessionId: "chat",
+  expectedWorkspacePath: "/workspace",
+};
+const target = { ...scope, runId: "run", expectedVersion: 0 };
+const operation = { ...target, operationId: "operation" };
+const resume = { ...operation, requestId: "request" };
+
+describe.each([
+  ["agent_run_interrupted_status", scope],
+  ["agent_run_interrupted_content", target],
+  ["agent_run_close_after_preserve", operation],
+  ["agent_run_resume", resume],
+] as const)("%s の入力", (command, request) => {
+  it("必須欄を持つ入力を受け付ける", () => {
+    expect(parseAgentRunResumeRequest(command, request)).toEqual(request);
+  });
+
+  it("未知の欄や必須欄の欠落を拒む", () => {
+    for (const key of ["senderId", "payload", Symbol("extra")]) {
+      expect(
+        parseAgentRunResumeRequest(command, { ...request, [key]: "extra" }),
+      ).toBeUndefined();
+    }
+    for (const key of Object.keys(request)) {
+      const missing: Record<string, unknown> = { ...request };
+      delete missing[key];
+      expect(parseAgentRunResumeRequest(command, missing)).toBeUndefined();
+    }
+  });
+
+  it("アクセサーや継承から値を読まない", () => {
+    const get = vi.fn(() => request.projectId);
+    const accessor = Object.defineProperty({ ...request }, "projectId", {
+      get,
+    });
+    expect(parseAgentRunResumeRequest(command, accessor)).toBeUndefined();
+    expect(get).not.toHaveBeenCalled();
+    expect(
+      parseAgentRunResumeRequest(command, Object.create(request)),
+    ).toBeUndefined();
+  });
+
+  it("文字列の型・空白・長さと版番号の範囲を検証する", () => {
+    for (const [key, field] of Object.entries(request)) {
+      // `agent_run_notify` と同じく、作業場所の path だけ上限が長い。
+      const limit = key === "expectedWorkspacePath" ? 16_384 : 512;
+      const invalid =
+        typeof field === "string"
+          ? [null, 1, "", " ", " a", "a ", "x".repeat(limit + 1)]
+          : [-1, 0.5, "0", NaN, Infinity, Number.MAX_SAFE_INTEGER + 1];
+      for (const value of invalid) {
+        expect(
+          parseAgentRunResumeRequest(command, { ...request, [key]: value }),
+        ).toBeUndefined();
+      }
+      const boundary =
+        typeof field === "string" ? "x".repeat(limit) : Number.MAX_SAFE_INTEGER;
+      expect(
+        parseAgentRunResumeRequest(command, { ...request, [key]: boundary }),
+      ).toEqual({ ...request, [key]: boundary });
+    }
+  });
+});
+
+it.each(["provider", "model", "endpointId"])(
+  "再開に限り送信先の申告 %s を受け付ける",
+  (key) => {
+    const parse = (value: unknown) =>
+      parseAgentRunResumeRequest("agent_run_resume", {
+        ...resume,
+        [key]: value,
+      });
+    expect(parse(undefined)).toEqual(resume);
+    expect(parse(null)).toEqual({ ...resume, [key]: null });
+    expect(parse("x".repeat(512))).toEqual({
+      ...resume,
+      [key]: "x".repeat(512),
+    });
+    for (const value of [1, {}, "", " x", "x".repeat(513)]) {
+      expect(parse(value)).toBeUndefined();
+    }
+    expect(
+      parseAgentRunResumeRequest("agent_run_close_after_preserve", {
+        ...operation,
+        [key]: null,
+      }),
+    ).toBeUndefined();
+  },
+);
+
+it("読み取りの operationId と再開以外の requestId を拒む", () => {
+  expect(
+    parseAgentRunResumeRequest("agent_run_interrupted_status", {
+      ...scope,
+      operationId: "operation",
+    }),
+  ).toBeUndefined();
+  expect(
+    parseAgentRunResumeRequest("agent_run_interrupted_content", operation),
+  ).toBeUndefined();
+  expect(
+    parseAgentRunResumeRequest("agent_run_close_after_preserve", resume),
+  ).toBeUndefined();
+});

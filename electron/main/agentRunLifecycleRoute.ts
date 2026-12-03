@@ -142,6 +142,9 @@ export async function notifyAgentRun(
             route: "legacy",
             chatSessionId: request.chatSessionId,
             userMessageId: request.userMessageId,
+            ...(request.userMessage === undefined
+              ? {}
+              : { userMessage: request.userMessage }),
             assistantMessageId: request.assistantMessageId,
             providerId,
             modelId,
