@@ -379,7 +379,7 @@ describe("AgentRun 再開・破棄の IPC", () => {
     ["agent_run_close_after_preserve", operation],
     ["agent_run_resume", { ...operation, requestId: "request" }],
   ] as const)(
-    "%s は形だけを検証し、依存もログも使わない",
+    "%s は旗が閉じていれば依存もログも使わない",
     async (command, request) => {
       const getAiSettings = vi.fn();
       const dbExecute = vi.fn();
@@ -415,13 +415,15 @@ describe("AgentRun 再開・破棄の IPC", () => {
         undefined,
         undefined,
         {
-          enabled: true,
-          recorder,
-          lifecycle: {
-            workspaceMatches,
-            resolveStartBinding,
-            recorder: { start },
-          } as unknown as AgentRunLifecycle,
+          ...{
+            recorder,
+            lifecycle: {
+              workspaceMatches,
+              resolveStartBinding,
+              recorder: { start },
+            } as unknown as AgentRunLifecycle,
+          },
+          enabled: false,
         },
       );
 
@@ -451,7 +453,12 @@ describe("AgentRun 再開・破棄の IPC", () => {
         await expect(invokeHandler()(event, command, invalid)).resolves.toEqual(
           {
             ok: true,
-            value: { status: "invalid" },
+            value: {
+              status:
+                command === "agent_run_close_after_preserve"
+                  ? "not_recording"
+                  : "invalid",
+            },
           },
         );
       }

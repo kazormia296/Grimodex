@@ -3,34 +3,36 @@ import {
   AGENT_RUN_RESUME_COMMANDS,
   type AgentRunResumeCommand,
   type AgentRunResumeRequests,
-  type AgentRunResumeShellResponse,
+  isAgentRunResumeResponse,
+  type AgentRunResumeResponses,
 } from "@/../electron/shared/agentRunResumeWire";
 
 const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
 
-async function invokeResumeShell<C extends AgentRunResumeCommand>(
+type ResumeResult<C extends AgentRunResumeCommand> =
+  | Exclude<AgentRunResumeResponses[C]["status"], "found">
+  | Extract<
+      AgentRunResumeResponses[C],
+      { status: "found" } | { reason: unknown }
+    >
+  | "not_recording"
+  | "error";
+
+async function invokeResumeCommand<C extends AgentRunResumeCommand>(
   command: C,
   request: AgentRunResumeRequests[C],
-): Promise<AgentRunResumeShellResponse["status"] | "error"> {
+): Promise<ResumeResult<C>> {
   if (AGENT_RUN_NOTIFY_ENABLED) {
     try {
       const { invoke } = await import("./tauri");
       const response = await invoke<unknown>(command, request);
-      if (
-        response !== null &&
-        typeof response === "object" &&
-        !Array.isArray(response) &&
-        "status" in response
-      ) {
-        const { status } = response;
-        if (
-          status === "not_recording" ||
-          status === "invalid" ||
-          status === "refused"
-        ) {
-          return status;
-        }
+      if (isAgentRunResumeResponse(command, response)) {
+        return (
+          response.status === "found" || "reason" in response
+            ? response
+            : response.status
+        ) as ResumeResult<C>;
       }
     } catch {
       // 呼び手には通信の例外を状態として返す。
@@ -43,23 +45,23 @@ async function invokeResumeShell<C extends AgentRunResumeCommand>(
 export function invokeAgentRunInterruptedStatus(
   request: AgentRunResumeRequests[typeof interruptedStatus],
 ) {
-  return invokeResumeShell(interruptedStatus, request);
+  return invokeResumeCommand(interruptedStatus, request);
 }
 
 export function invokeAgentRunInterruptedContent(
   request: AgentRunResumeRequests[typeof interruptedContent],
 ) {
-  return invokeResumeShell(interruptedContent, request);
+  return invokeResumeCommand(interruptedContent, request);
 }
 
 export function invokeAgentRunCloseAfterPreserve(
   request: AgentRunResumeRequests[typeof closeAfterPreserve],
 ) {
-  return invokeResumeShell(closeAfterPreserve, request);
+  return invokeResumeCommand(closeAfterPreserve, request);
 }
 
 export function invokeAgentRunResume(
   request: AgentRunResumeRequests[typeof resume],
 ) {
-  return invokeResumeShell(resume, request);
+  return invokeResumeCommand(resume, request);
 }
