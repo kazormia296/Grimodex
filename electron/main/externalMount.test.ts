@@ -92,6 +92,13 @@ function guardOptions(): {
   return { profileDataGuard: createProfileDataGuard(() => profileDir) };
 }
 
+/**
+ * 配信を待つ。Windows の timer の粒度（約 16ms）や runner の混雑で、固定の待ちは
+ * 判定と debounce の遅れを超えないことがあるので、件数が揃うまで待つ。
+ */
+const delivered = (events: unknown[], count: number): Promise<void> =>
+  vi.waitFor(() => expect(events).toHaveLength(count), { timeout: 5000 });
+
 const tick = (ms = 20): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -231,7 +238,7 @@ describe("watcher broadcast", () => {
     await manager.register("r", dir, "R");
     watchers[0].fire("add", "new.md");
     expect(events).toHaveLength(0); // debounce 前は未配信
-    await tick();
+    await delivered(events, 1);
     expect(events).toEqual([
       {
         channel: "external-mount://file-added",
@@ -246,7 +253,7 @@ describe("watcher broadcast", () => {
     await manager.register("r", dir, "R");
     watchers[0].fire("unlink", "old.md");
     watchers[0].fire("add", "renamed.md");
-    await tick();
+    await delivered(events, 2);
     expect(events.map((e) => e.channel)).toEqual([
       "external-mount://file-removed",
       "external-mount://file-added",
@@ -260,7 +267,7 @@ describe("watcher broadcast", () => {
     const dir = withFiles("w-change");
     await manager.register("r", dir, "R");
     watchers[0].fire("change", path.join("chapter", "01.md"));
-    await tick();
+    await delivered(events, 1);
     expect(events[0].channel).toBe("external-mount://file-changed");
     expect(events[0].payload.relPath).toBe("chapter/01.md");
   });
@@ -585,8 +592,7 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
     expect(await manager.fileMtime("r", "a.md")).toMatch(/^\d{4}-/);
     expect((await manager.scan("r")).files).toHaveLength(2);
     watchers[0].fire("add", path.join(dir, "a.md"));
-    await tick(30);
-    expect(events).toHaveLength(1);
+    await delivered(events, 1);
     expect(classifyLocation).not.toHaveBeenCalled();
     await manager.disposeAll();
   });
@@ -852,7 +858,8 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
     await manager.register("r", root, "R");
     watchers[0].fire("add", "blocked.md");
     watchers[0].fire("add", "a.md");
-    await tick(40);
+    // 通知は順に処理されるので、後の a.md が届いた時点で blocked.md は除かれている。
+    await delivered(events, 1);
     expect(events.map((event) => event.payload.relPath)).toEqual(["a.md"]);
     await manager.disposeAll();
   });
@@ -871,7 +878,7 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
     delayRemoved = true;
     watchers[0].fire("unlink", "old.md");
     watchers[0].fire("add", "new.md");
-    await tick(50);
+    await delivered(events, 2);
     expect(events.map((event) => event.channel)).toEqual([
       "external-mount://file-removed",
       "external-mount://file-added",
@@ -880,10 +887,16 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
   });
 
   it("serializes same-root flushes while a location check is pending", async () => {
+    // first.md の 2 回目の判定（flush の中）を、合図を出してから止めておく。
     let firstPathChecks = 0;
+    let flushStarted!: () => void;
+    let release!: () => void;
+    const started = new Promise<void>((resolve) => (flushStarted = resolve));
+    const gate = new Promise<void>((resolve) => (release = resolve));
     const classifyLocation = async (absPath: string) => {
       if (absPath.endsWith("first.md") && ++firstPathChecks === 2) {
-        await tick(80);
+        flushStarted();
+        await gate;
       }
       return "local" as const;
     };
@@ -894,9 +907,13 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
     );
     await manager.register("r", withFiles("network-watch-flush-order"), "R");
     watchers[0].fire("add", "first.md");
-    await tick(40);
+    await started;
     watchers[0].fire("add", "second.md");
-    await tick(130);
+    // second.md の debounce が過ぎても、止めている first.md の flush を追い越さない。
+    await tick(100);
+    expect(events).toHaveLength(0);
+    release();
+    await delivered(events, 2);
     expect(events.map((event) => event.payload.relPath)).toEqual([
       "first.md",
       "second.md",
