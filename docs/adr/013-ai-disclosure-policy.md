@@ -444,3 +444,27 @@ AI 経路と画面が「場面の前後」をどこから取るかには、**4 �
 - MCP の件数・タグ名・`usageCount`・`update_codex_entry` の応答（既存の残る漏れ。項目が見えるので、この変更の影響を受けない）。
 - 本文の行（`:60`・`:124`・`:174`）。この追補は、読み替えを示すだけで、本文を直さない。
 - 公開、閾値・Gold・凍結・評価の規則の変更、新しい送信先・保存先。
+
+## 追補（2026-12-03）：Phase の hidden は、その Phase の内容だけを隠す（DR-PHC。P-2〜P-4）
+
+2026-12-03 に、問 68〔contracts `04be2af49`〕・問 69〔`0cb276529`〕・問 71〔`d316c2426`〕で確認された規則に基づく。本 ADR の本文と、これまでの追補は書き換えない。本 ADR の記述のうち、この決定で読み替わる箇所を以下に記す。
+
+- 記録：[DR-PHC-1〜11](../plans/phase-hidden-content-only-decisions-2026-12.md) と[設計書](../plans/phase-hidden-content-only-design.md)。実装は P-2〜P-4。
+- 規則の正本は DR-PHC-1〜11 である。この追補は、本 ADR のどこが読み替わるかを示すだけで、規則を足さない。
+
+### 読み替える点
+
+1. **本文 :60・:322（未来の Phase と J4）。** 未来の Phase を位置に応じて自動注入しない点は変わらない。Phase が hidden のときは、その位置に達しても項目全体を閉じず、その Phase の内容だけを AI に出さない（DR-PHC-1）。
+2. **本文 :124・:438（MCP の Phase override）。** Phase hidden だけでは MCP の項目全体を閉じず、base で項目を判定する。`phases[]` から hidden の Phase 行は返さず、不明な override の Phase を持つ項目は閉じる（DR-PHC-10）。
+3. **本文 :176・:192（地図の AI Branch と候補画面）。** Phase hidden を理由に Codex 項目全体を地図の種・Spotlight または候補評価から除く記述は、Phase の内容だけを除く扱いに読み替わる。base hidden などの残る除外は DR-PHC-1・6 に従う。
+4. **本文 :283・:318（D2・J2 の Codex hidden）。** 「どの経路でも AI に渡さない」は、各経路の既存の判定で hidden の項目と hidden Phase の内容を渡さない意味で読む。hidden Phase がある項目全体を閉じる意味ではない（DR-PHC-1）。
+5. **本文 :367（抽出の文脈）。** 抽出経路が同じ Phase 処理を使う場合の hidden の扱いは DR-PHC に従う。ADR が記すとおり抽出 agent は未実装なので、この追補は現行経路が変わったとは述べない。
+6. **本文 :388（年表の人物）。** hidden Phase だけを理由にアプリ内の年表から人物・項目全体を外す記述は、その Phase の内容だけを隠す扱いに読み替わる。MCP の項目判定は base を使い、base hidden は閉じたままである（DR-PHC-1・10）。
+7. **本文 :429〜:439（2026-11-23 の追補）。** 同じ項目に hidden Phase があっても、`phases[]` では override が NULL の Phase 行を返す（設計書 §7・§9。起案者の読みで、共通 fixture で固定する。利用者が個別に確認した条文ではない）。hidden または不明な override の Phase 行を返さない点は変わらない（DR-PHC-10）。
+
+### 変えないもの
+
+- D1・D2。base が hidden で公開 Phase による解除がない項目は閉じたまま。base と公開 Phase の判定の仕組みは変えない。
+- NIR-1 の A3 は今の厳しい規則のまま（DR-PHC-5）。
+- MCP の id 指定の `get_codex_entry`・`update_codex_entry` は base だけで判定する（DR-PHC-5）。不明な override の Phase は飛ばさず、不明値は A4 の fail-closed に従う（DR-PHC-1）。
+- 閾値・Gold・凍結・公開・送信先・保存先。

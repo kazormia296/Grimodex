@@ -2640,6 +2640,12 @@ struct CodexDeleteCascadeSnapshot {
     details: Vec<Value>,
     tags: Vec<Value>,
     children: Vec<Value>,
+    /// 台帳（change feed）に出す phase の写し。`phase.create`／`phase.update` が台帳に残す形
+    /// （`collect_phase_snapshot`。`detailOverrides` を含む）。`phases` は journal のための写しで
+    /// `detailOverrides` を持たないため、台帳の before にそのまま使うと digest が食い違う。
+    /// journal には入れない（Undo が保存する内容は増やさない）。
+    #[serde(skip)]
+    phase_feed: Vec<Value>,
 }
 
 fn codex_delete_journal_snapshot(entry: Value, cascade: CodexDeleteCascadeSnapshot) -> Value {
@@ -2895,9 +2901,12 @@ fn codex_delete_cascade_restore_feed_events(
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Codex phase restore snapshot has no id"))?;
+        // 戻した行の実際の状態から作る。journal の写し（detailOverrides を持たない）の digest だと、
+        // 戻した後の最初の phase.update の before と食い違う。
+        let after = crate::narrative_extraction::collect_phase_snapshot(conn, id)?;
         events.push(restored_cascade_event(
             json!({ "kind": "codex-phase", "phaseId": id }),
-            phase,
+            &after,
             "metadata",
             vec!["/".to_string()],
         )?);
@@ -3061,12 +3070,23 @@ fn collect_codex_delete_cascade_snapshot(
         .into_iter()
         .map(|child_id| collect_codex_entry_snapshot(conn, &child_id))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let phase_feed = phases
+        .iter()
+        .map(|phase| {
+            let id = phase
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("Codex phase cascade snapshot has no id"))?;
+            crate::narrative_extraction::collect_phase_snapshot(conn, id)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(CodexDeleteCascadeSnapshot {
         relations,
         phases,
         details,
         tags,
         children,
+        phase_feed,
     })
 }
 
@@ -3111,7 +3131,13 @@ fn codex_delete_cascade_feed_events(
             vec!["/".to_string()],
         )?);
     }
-    for phase in &snapshot.phases {
+    // 台帳の before は、phase.create／phase.update が残した after と同じ形でなければ、
+    // 次の事象が NARRATIVE_CHANGE_FEED_DISCONTINUITY で拒否される。
+    anyhow::ensure!(
+        snapshot.phase_feed.len() == snapshot.phases.len(),
+        "Codex phase cascade snapshot has no feed form"
+    );
+    for phase in &snapshot.phase_feed {
         let id = phase
             .get("id")
             .and_then(Value::as_str)
@@ -8443,18 +8469,33 @@ pub fn agent_event_create_with_authority_impl(
 }
 
 /// surface ごとの「AI から伏せる人物」の判定（WHERE 句の断片。`codex_entries c` を指す）。
-/// アプリ内の AI（`in-app-agent`・省略時＝旧経路）は、Phase が場面ごとに解決されるので base の
-/// `hidden` だけ。それ以外の AI の surface（MCP・未知の値）は、場面を解決できないので、
-/// MCP の読みと同じ「base が hidden、または hidden の Phase がある」（強い方）に倒す。
+/// - アプリ内の AI（`in-app-agent`・省略時＝旧経路）は、Phase が場面ごとに解決されるので base の
+///   `hidden` だけ。
+/// - MCP は、場面を解決できないので、MCP の読み（`grimodex-mcp` の `CODEX_VISIBLE_WITHOUT_SCENE`）と
+///   同じ条件の否定：base が許可値（always・mentioned・suppress）でない、または hidden でない
+///   不明な値の override を持つ Phase がある。hidden の Phase はその内容だけを隠し、項目は
+///   伏せない（DR-PHC-1・DR-PHC-5。MCP の読みで見える人物を、書き込みだけが伏せ続けない）。
+/// - 未知の surface は、この判定を持たないので、従来どおり強い方（base が hidden、または hidden の
+///   Phase がある）に倒す。
+///
 /// 作者の surface（`manual`・`import`）は、呼び出し側が判定しない。
 fn codex_entry_hidden_for_surface_sql(surface: Option<&str>) -> &'static str {
-    if matches!(surface, None | Some("in-app-agent")) {
-        "c.context_mode = 'hidden'"
-    } else {
-        "c.context_mode = 'hidden' OR EXISTS (
-            SELECT 1 FROM codex_entry_phases p
-            WHERE p.entry_id = c.id AND p.context_mode_override = 'hidden'
-        )"
+    match surface {
+        None | Some("in-app-agent") => "c.context_mode = 'hidden'",
+        Some("mcp") => {
+            "NOT COALESCE(c.context_mode IN ('always', 'mentioned', 'suppress'), 0) OR EXISTS (
+                SELECT 1 FROM codex_entry_phases p
+                WHERE p.entry_id = c.id
+                  AND p.context_mode_override IS NOT NULL
+                  AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress', 'hidden')
+            )"
+        }
+        Some(_) => {
+            "c.context_mode = 'hidden' OR EXISTS (
+                SELECT 1 FROM codex_entry_phases p
+                WHERE p.entry_id = c.id AND p.context_mode_override = 'hidden'
+            )"
+        }
     }
 }
 
@@ -12921,6 +12962,212 @@ mod tests {
             "after": { "name": "After" },
         }));
         context
+    }
+
+    /// 通常の writer で作った phase の変更（台帳の連続性の試験で使う）。
+    fn writer_phase_mutation(
+        project_id: &str,
+        operation: &str,
+        request: &str,
+        phase_id: &str,
+        extra: Value,
+    ) -> crate::codex_writes::AgentCodexMutationPayload {
+        let mut fields = json!({
+            "operation": operation,
+            "projectId": project_id,
+            "requestId": request,
+            "sessionId": "writer-phase-session",
+            "eventUid": format!("{request}-event"),
+            "origin": "human",
+            "surface": "manual",
+            "phaseId": phase_id,
+        });
+        for (key, value) in extra.as_object().expect("extra fields") {
+            fields[key] = value.clone();
+        }
+        serde_json::from_value(fields).expect("phase mutation payload")
+    }
+
+    /// 項目に、hidden で、値（detailOverrides）を持つ phase を、writer（phase.create）で作る。
+    /// 台帳の before／after に値が入る形なので、「空の detailOverrides を足しただけ」の実装は通らない。
+    fn seed_hidden_writer_phase_with_value(
+        db: &Database,
+        project_id: &str,
+        entry_id: &str,
+        phase_id: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+                 VALUES (?1, ?2, 'character', 'Fact')",
+                rusqlite::params![format!("{phase_id}-definition"), project_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed a detail definition");
+        crate::codex_writes::agent_codex_mutate_impl(
+            db,
+            writer_phase_mutation(
+                project_id,
+                "phase.create",
+                &format!("{phase_id}-create"),
+                phase_id,
+                json!({
+                    "entryId": entry_id,
+                    "label": "Before",
+                    "contextModeOverride": "hidden",
+                    "detailOverrides": [
+                        { "definitionId": format!("{phase_id}-definition"), "value": "secret" }
+                    ],
+                }),
+            ),
+        )
+        .expect("the writer creates a hidden phase with a value");
+    }
+
+    /// 通常の writer（phase.create）で作った phase を持つ項目の削除と、Undo での復元が、台帳の連続性を
+    /// 切らないこと。削除の before と、戻した後の after が、phase.create／phase.update が台帳に残す形
+    /// （detailOverrides を含む）と同じでなければ、次の事象が NARRATIVE_CHANGE_FEED_DISCONTINUITY で拒否される。
+    /// 上の試験は phase を SQL で直接入れるため、先行する台帳の事象が無く、この連続性の検査を欠いていた。
+    #[test]
+    fn codex_delete_and_undo_chain_with_a_phase_the_writer_created() {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "chain-root", "Root", 4);
+        grant_agent_codex_authority(&db, &project_id, "chain-root");
+        seed_hidden_writer_phase_with_value(&db, &project_id, "chain-root", "chain-phase");
+
+        let result = renderer_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: project_id.clone(),
+                session_id: "chain-delete-session".to_string(),
+                surface: Some("manual".to_string()),
+                entry_id: "chain-root".to_string(),
+                base_version: 1,
+            },
+            {
+                let mut context =
+                    renderer_agent_context("chain-delete-request", "chain-delete-event");
+                context.canonical_payload = Some(json!({ "name": "Root", "type": "character" }));
+                context
+            },
+        )
+        .expect("an entry with a writer-created phase must delete");
+        let transaction_id = result["maintenanceTransactionId"]
+            .as_str()
+            .expect("maintenance transaction id");
+        let delete_journal_id = result["undoJournalId"]
+            .as_str()
+            .expect("delete Undo Journal id")
+            .to_string();
+
+        let mut restore_payload =
+            tracked_codex_create_payload(&project_id, "chain-root", "stale renderer copy", 1);
+        restore_payload.request_id = None;
+        restore_payload.session_id = "chain-restore-session".to_string();
+        restore_payload.surface = Some("manual".to_string());
+        let restore_context = RendererCanonicalWriteContext {
+            request_id: "chain-restore-request".to_string(),
+            event_uid: "chain-restore-event".to_string(),
+            authority_session_id: None,
+            origin: NarrativeChangeOrigin::Undo,
+            authority_route: "history-replay".to_string(),
+            caller: "history-controller".to_string(),
+            controls: renderer_authority_fields("history-replay", "history-controller").2,
+            provenance: None,
+            writes_authority_protected_field: false,
+            original_transaction_id: Some(transaction_id.to_string()),
+            undo_journal_id: Some(delete_journal_id),
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            canonical_payload: None,
+        };
+        renderer_codex_create_impl(&db, restore_payload, restore_context)
+            .expect("restore the Codex delete cascade");
+
+        // 戻した phase の最初の更新が、台帳の連続性で拒否されない。
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project_id,
+                "phase.update",
+                "chain-update",
+                "chain-phase",
+                json!({ "baseVersion": 0, "label": "After" }),
+            ),
+        )
+        .expect("the restored phase must update without a feed discontinuity");
+        let state: (String, Option<String>, i64) = db
+            .with_conn(|conn| {
+                let phase: (String, Option<String>) = conn.query_row(
+                    "SELECT label, context_mode_override FROM codex_entry_phases
+                      WHERE id = 'chain-phase'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let values: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM codex_phase_detail_overrides
+                      WHERE phase_id = 'chain-phase'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((phase.0, phase.1, values))
+            })
+            .expect("read the restored phase");
+        assert_eq!(state.0, "After");
+        // hidden の印は Undo の復元でも保たれる。
+        assert_eq!(state.1.as_deref(), Some("hidden"));
+        // 既存の制限：Undo の journal は phase ごとの値を持たないので、値は戻らない（この修正の範囲外）。
+        assert_eq!(state.2, 0);
+    }
+
+    /// journal の undo／redo（AI の削除の取り消しと、やり直し）でも、writer で作った phase の台帳が切れない。
+    /// redo の before は、復元した行から集める。その復元の after が行の実際の状態と同じでなければ、
+    /// 2 回目の削除が DISCONTINUITY で拒否される。
+    #[test]
+    fn codex_journal_undo_and_redo_chain_with_a_phase_the_writer_created() {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "journal-root", "Root", 4);
+        seed_hidden_writer_phase_with_value(&db, &project_id, "journal-root", "journal-phase");
+        let deleted = agent_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: project_id.clone(),
+                session_id: "journal-session".to_string(),
+                surface: None,
+                entry_id: "journal-root".to_string(),
+                base_version: 1,
+            },
+        )
+        .expect("the Agent deletes an entry with a writer-created phase");
+        let journal = deleted["undoJournalId"]
+            .as_str()
+            .expect("delete journal")
+            .to_string();
+
+        agent_undo_journal_impl(&db, undo_payload(&project_id, &journal, "undo"))
+            .expect("undo the delete");
+        agent_undo_journal_impl(&db, undo_payload(&project_id, &journal, "redo"))
+            .expect("redo the delete, whose before chains from the restored phase");
+        agent_undo_journal_impl(&db, undo_payload(&project_id, &journal, "undo"))
+            .expect("undo the delete again");
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project_id,
+                "phase.update",
+                "journal-update",
+                "journal-phase",
+                json!({ "baseVersion": 0, "label": "After" }),
+            ),
+        )
+        .expect("the restored phase must update without a feed discontinuity");
     }
 
     #[test]
@@ -18931,9 +19178,11 @@ mod tests {
     }
 
     #[test]
-    fn event_participants_preserve_phase_only_hidden_entries_only_for_mcp() {
+    fn event_participants_preserve_phase_only_hidden_entries_only_for_unknown_surfaces() {
+        // hidden の Phase だけを持つ項目は、MCP の読みで見える（Phase の内容だけを隠す。DR-PHC-1）。
+        // 参加者の置き換えでも、MCP は残さない。未知の surface だけが従来の強い判定のまま。
         for (surface, hidden_remains) in [
-            (Some("mcp"), true),
+            (Some("mcp"), false),
             (Some("future-ai-surface"), true),
             (Some("in-app-agent"), false),
             (None, false),
@@ -19002,6 +19251,70 @@ mod tests {
                     "surface {surface:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn event_participants_mcp_retains_unknown_override_entries() {
+        // MCP の読みは、hidden でない不明な値の override の Phase を持つ項目を閉じる（防御。DR-PHC-1）。
+        // 書き込みも同じ項目を「見えない」側として残す。アプリ内の Agent は base だけを見る。
+        for (surface, retained) in [(Some("mcp"), true), (Some("in-app-agent"), false)] {
+            let db = test_db();
+            let project_id = insert_project(&db);
+            let unknown_override = insert_codex(&db, &project_id, "Unknown override");
+            let requested = insert_codex(&db, &project_id, "Requested");
+            let (event_id, _) = create_event(&db, &project_id, "seed", vec![], vec![]);
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE codex_entries SET context_mode = 'mentioned' WHERE id = ?1",
+                    rusqlite::params![unknown_override],
+                )?;
+                // schema の CHECK は不明な値を通さない。防御の判定を試すので、この挿入の間だけ外す。
+                conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                conn.execute(
+                    "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                     VALUES ('phase-unknown', ?1, 'Unknown phase', 'unknown')",
+                    rusqlite::params![unknown_override],
+                )?;
+                conn.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                Ok(())
+            })
+            .expect("seed unknown override");
+
+            agent_event_set_participants_impl(
+                &db,
+                AgentEventParticipantsPayload {
+                    project_id: project_id.clone(),
+                    session_id: "sess".to_string(),
+                    surface: surface.map(str::to_string),
+                    event_id: event_id.clone(),
+                    base_version: 1,
+                    codex_entry_ids: vec![unknown_override.clone()],
+                    participant_roles: Some(vec![Some("ally".to_string())]),
+                },
+            )
+            .expect("seed unknown override participant through the writer");
+
+            agent_event_set_participants_impl(
+                &db,
+                AgentEventParticipantsPayload {
+                    project_id,
+                    session_id: "sess".to_string(),
+                    surface: surface.map(str::to_string),
+                    event_id: event_id.clone(),
+                    base_version: 2,
+                    codex_entry_ids: vec![requested.clone()],
+                    participant_roles: None,
+                },
+            )
+            .expect("replace participants");
+
+            assert!(participant_has(&db, &event_id, &requested));
+            assert_eq!(
+                participant_has(&db, &event_id, &unknown_override),
+                retained,
+                "surface {surface:?}"
+            );
         }
     }
 
@@ -19269,8 +19582,10 @@ mod tests {
 
     #[test]
     fn event_update_applies_surface_specific_phase_hidden_guard() {
+        // hidden の Phase だけを持つ項目は、MCP の読みで見える（DR-PHC-1）ので、MCP も差し替えられる。
+        // 未知の surface だけが従来の強い判定のまま。
         for (surface, rejects) in [
-            (Some("mcp"), true),
+            (Some("mcp"), false),
             (Some("future-ai-surface"), true),
             (Some("in-app-agent"), false),
             (None, false),
