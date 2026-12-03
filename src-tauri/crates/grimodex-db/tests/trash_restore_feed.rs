@@ -12,7 +12,7 @@ use grimodex_db::domain_writes::{
     tree_node_delete, tree_node_patch, TreeNodeDeletePayload, TreeNodePatchPayload,
 };
 use grimodex_db::scene_body::{save_scene_body_bundle, SaveSceneBodyBundlePayload};
-use grimodex_db::{foreshadow, snippet_writes, trash_bin, Database};
+use grimodex_db::{foreshadow, map_writes, snippet_writes, trash_bin, Database};
 use serde_json::{json, Value};
 
 const PROJECT_ID: &str = "default-project";
@@ -281,4 +281,43 @@ fn restored_grid_chapter_can_be_deleted() {
     let id = restore_grid_chapter(&db);
     tree_node_delete(&db, tree_delete_payload(&id))
         .expect("author can delete the restored Grid chapter");
+}
+
+// 復元した付箋を、Map の昇格（付箋の削除を伴う）で snippet にできる。付箋の復元の台帳の key は
+// 通常の書き手の key と違うので、直す前から通る。
+#[test]
+fn restored_map_sticky_can_be_promoted() {
+    let db = db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO map_boards (id, project_id, title) VALUES ('probe-board', ?1, 'Board')",
+            [PROJECT_ID],
+        )?;
+        Ok(())
+    })
+    .expect("board");
+    let id = restore(
+        &db,
+        "probe-sticky",
+        "map-sticky",
+        json!({ "boardId": "probe-board", "x": 1.0, "y": 2.0, "title": "Idea", "body": "{}" }),
+    );
+    let position_id: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT id FROM map_node_positions WHERE sticky_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("sticky position");
+    let promote = serde_json::from_value(json!({
+        "kind": "promote-sticky", "requestId": "probe-promote", "sessionId": "session-1",
+        "eventUid": "probe-promote-event", "origin": "human", "projectId": PROJECT_ID,
+        "boardId": "probe-board", "targetType": "snippet", "newEntityId": "probe-promoted",
+        "title": "Idea", "body": "{}", "positionId": position_id, "stickyId": id,
+        "createdAt": "2026-12-04T00:00:00.000Z", "updatedAt": "2026-12-04T00:00:00.000Z"
+    }))
+    .expect("promote payload");
+    map_writes::apply_map_write(&db, promote).expect("author can promote the restored sticky");
 }
