@@ -47,6 +47,8 @@ import {
   type TreeNodeData,
 } from "@/features/tree/treeStore";
 import type { Snippet } from "@/features/snippets/api";
+// 断片の本文を読む口（登録は起動時。trash-bin の読み手と同じ文字になる）。
+import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,
@@ -1087,7 +1089,7 @@ export async function collectNonSceneContext(
     pinnedSnippets = snippetItems.map((snippet) => ({
       id: snippet.id,
       title: snippet.title,
-      content: extractPlainText(snippet.content) || snippet.title,
+      content: readSnippetBody(snippet.content) || snippet.title,
     }));
   }
   if (snippetAnchor) {
@@ -1263,7 +1265,7 @@ export async function collectNonSceneContext(
         activeTabContent = {
           type: "snippet",
           title: snippet.title,
-          content: extractPlainText(snippet.content) || snippet.title,
+          content: readSnippetBody(snippet.content) || snippet.title,
         };
       } else {
         diagnostics.push({
@@ -1304,7 +1306,7 @@ export async function collectNonSceneContext(
     focusSubject = {
       kind: "snippet",
       name: snippetAnchor.title,
-      body: extractPlainText(snippetAnchor.content),
+      body: readSnippetBody(snippetAnchor.content),
     };
     scopeAnchor = {
       kind: "snippet",
