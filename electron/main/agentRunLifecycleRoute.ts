@@ -59,6 +59,7 @@ const notificationState = new WeakMap<
   {
     pending: Map<string, Promise<void>>;
     recorded: Map<string, MastraAgentTurnInvokeContext["callerIdentity"]>;
+    startsInFlight: Set<string>;
   }
 >();
 
@@ -102,6 +103,12 @@ export async function notifyAgentRun(
     if (!parsed.ok) return { status: "invalid" };
 
     const request = parsed.value;
+    if (
+      request.event === "start" &&
+      (request.w0 === undefined || request.userMessage === undefined)
+    ) {
+      return { status: "unrecorded" };
+    }
     const { expectedWorkspacePath, operationId, projectId } = request;
     if (!lifecycle.workspaceMatches(expectedWorkspacePath)) {
       return { status: "unrecorded" };
@@ -112,10 +119,14 @@ export async function notifyAgentRun(
     const { recorder } = lifecycle;
     let state = notificationState.get(lifecycle);
     if (!state) {
-      state = { pending: new Map(), recorded: new Map() };
+      state = {
+        pending: new Map(),
+        recorded: new Map(),
+        startsInFlight: new Set(),
+      };
       notificationState.set(lifecycle, state);
     }
-    const { pending, recorded } = state;
+    const { pending, recorded, startsInFlight } = state;
     const operationKey = JSON.stringify([senderId, operationId]);
     const previous = pending.get(operationKey);
     const deadlineMs = lifecycle.deadlineMs ?? AGENT_RUN_NOTIFY_DEADLINE_MS;
@@ -136,28 +147,35 @@ export async function notifyAgentRun(
             return "unrecorded";
           }
           if (!admitsCaller(context, gate)) return "refused";
-          const { providerId, modelId, endpointHash } = binding;
-          const result = await recorder.start({
-            ...projectKey,
-            route: "legacy",
-            chatSessionId: request.chatSessionId,
-            userMessageId: request.userMessageId,
-            ...(request.userMessage === undefined
-              ? {}
-              : { userMessage: request.userMessage }),
-            assistantMessageId: request.assistantMessageId,
-            providerId,
-            modelId,
-            endpointHash,
-          });
-          if (expired && result.kind === "recorded") {
-            try {
-              await recorder.finishWithoutMessages(key, "record_failed");
-            } catch {
-              console.warn("AGENT_RUN_NOTIFY_LATE_START_CLOSE_FAILED");
+          // 直列化の順番がここへ回った時点で同じ操作の開始が残っていれば、先行は期限切れで、
+          // この後に遅延 close（checkpoint を消す）が走り得る。その結果を再通知と共有しない。
+          if (startsInFlight.has(operationKey)) return "unrecorded";
+          startsInFlight.add(operationKey);
+          try {
+            const { providerId, modelId, endpointHash } = binding;
+            const result = await recorder.start({
+              ...projectKey,
+              route: "legacy",
+              chatSessionId: request.chatSessionId,
+              userMessageId: request.userMessageId,
+              userMessage: request.userMessage,
+              w0: request.w0,
+              assistantMessageId: request.assistantMessageId,
+              providerId,
+              modelId,
+              endpointHash,
+            });
+            if (expired && result.kind === "recorded") {
+              try {
+                await recorder.finishWithoutMessages(key, "record_failed");
+              } catch {
+                console.warn("AGENT_RUN_NOTIFY_LATE_START_CLOSE_FAILED");
+              }
             }
+            return result.kind;
+          } finally {
+            startsInFlight.delete(operationKey);
           }
-          return result.kind;
         }
         case "finalizing": {
           const stop = resolveAgentRunStopWord(request.word, {

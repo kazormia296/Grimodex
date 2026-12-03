@@ -8,6 +8,16 @@ export const AGENT_RUN_RESOLUTION_MAX_BYTES = 64 * 1024;
 export const AGENT_RUN_USER_MESSAGE_MAX_BYTES = 256 * 1024;
 export const AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES = 1024 * 1024;
 
+// 暫定。旗の前に実測して確定する。
+export const AGENT_RUN_START_REQUEST_MAX_BYTES = 1024 * 1024;
+export const AGENT_RUN_START_MAX_MENTIONED_IDS = 256;
+export const AGENT_RUN_START_COMMAND_MAX_BYTES = 64 * 1024;
+export const AGENT_RUN_START_LIMIT_CEILINGS = {
+  tokenBudget: 10_000_000,
+  maxToolCalls: 512,
+  maxUserQuestions: 64,
+} as const;
+
 export function deriveCheckpointByteCap(tokenBudget: number): number {
   const marginBytes = 256 * 1024;
   if (!Number.isFinite(tokenBudget) || tokenBudget <= 0) return marginBytes;

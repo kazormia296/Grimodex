@@ -16,6 +16,19 @@ const start = {
   userMessageId: "user",
   assistantMessageId: "assistant",
   provider: "requested-provider",
+  userMessage: "作者の本文",
+  w0: {
+    userCreatedAt: "2026-12-03T03:00:00.000Z",
+    assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+    turn: {
+      activeSceneId: null,
+      effectiveSceneId: "scene",
+      mentionedSceneIds: [],
+      mentionedCodexIds: [],
+      commandInstruction: null,
+    },
+    limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+  },
 };
 const finalizing = {
   ...scope,
@@ -165,6 +178,7 @@ describe("agent_run_notify route", () => {
     { ...start, sender: { id: 8 } },
     { ...start, route: "mastra" },
     { ...start, callerIdentity: {} },
+    { ...start, initialCheckpoint: {} },
     { ...start, supersede: "other-run" },
     { ...finalizing, word: "timeout" },
     { ...finalizing, word: "project_switch" },
@@ -205,7 +219,7 @@ describe("agent_run_notify route", () => {
     expect(recorder.start).not.toHaveBeenCalled();
   });
 
-  it("starts a legacy run with the sender from main and the resolved binding", async () => {
+  it("main が確認した送信元と接続先で legacy Run を開始する", async () => {
     const { notify, lifecycle, recorder } = fixture();
     await expect(notify(start)).resolves.toEqual({ status: "recorded" });
     expect(lifecycle.resolveStartBinding).toHaveBeenCalledExactlyOnceWith({
@@ -218,6 +232,8 @@ describe("agent_run_notify route", () => {
       route: "legacy",
       chatSessionId: start.chatSessionId,
       userMessageId: start.userMessageId,
+      userMessage: start.userMessage,
+      w0: start.w0,
       assistantMessageId: start.assistantMessageId,
       ...binding,
     });
@@ -233,15 +249,35 @@ describe("agent_run_notify route", () => {
     },
   );
 
-  it("start の本文を recorder に渡し、応答とログには含めない", async () => {
+  it.each(["w0", "userMessage"] as const)(
+    "%s が無い開始通知は binding を解決せず unrecorded を返す",
+    async (field) => {
+      const { notify, lifecycle, recorder } = fixture();
+      const request: Partial<typeof start> = { ...start };
+      delete request[field];
+      await expect(notify(request)).resolves.toEqual({ status: "unrecorded" });
+      expect(lifecycle.resolveStartBinding).not.toHaveBeenCalled();
+      expect(recorder.start).not.toHaveBeenCalled();
+      expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+    },
+  );
+
+  it("start の本文と同じ回の入力を recorder に渡し、応答とログには含めない", async () => {
     const { notify, recorder } = fixture();
-    const userMessage = "この本文は応答に出さない";
+    const userMessage = "作者本文の固有マーカー d9f774";
+    const w0 = {
+      ...start.w0,
+      turn: {
+        ...start.w0.turn,
+        commandInstruction: "指示の固有マーカー a2b006",
+      },
+    };
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    await expect(notify({ ...start, userMessage })).resolves.toEqual({
+    await expect(notify({ ...start, userMessage, w0 })).resolves.toEqual({
       status: "recorded",
     });
     expect(recorder.start).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ userMessage }),
+      expect.objectContaining({ userMessage, w0 }),
     );
     expect(warn).not.toHaveBeenCalled();
   });
@@ -396,6 +432,55 @@ describe("agent_run_notify route", () => {
     } else {
       expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
     }
+  });
+
+  it("再通知の期限が先に切れても、期限内の開始と別の操作の開始は記録する", async () => {
+    vi.useFakeTimers();
+    const { notify, recorder, lifecycle } = fixture();
+    const work = deferred<{ kind: "recorded"; runId: string }>();
+    recorder.start.mockReturnValueOnce(work.promise);
+    lifecycle.deadlineMs = 50;
+    const starting = notify(start);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.start).toHaveBeenCalledOnce();
+
+    lifecycle.deadlineMs = 25;
+    const replay = notify(start);
+    await vi.advanceTimersByTimeAsync(lifecycle.deadlineMs);
+    await expect(replay).resolves.toEqual({ status: "unrecorded" });
+    await expect(notify({ ...start, operationId: "other" })).resolves.toEqual({
+      status: "recorded",
+    });
+
+    work.resolve({ kind: "recorded", runId: "private-run" });
+    await expect(starting).resolves.toEqual({ status: "recorded" });
+    expect(recorder.start).toHaveBeenCalledTimes(2);
+    expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+  });
+
+  it("期限切れの開始が残る間の再通知は、何度でも結果を共有せず unrecorded を返す", async () => {
+    vi.useFakeTimers();
+    const { notify, recorder, lifecycle } = fixture();
+    const work = deferred<{ kind: "recorded"; runId: string }>();
+    recorder.start.mockReturnValueOnce(work.promise);
+    lifecycle.deadlineMs = 25;
+    const starting = notify(start);
+    await vi.advanceTimersByTimeAsync(lifecycle.deadlineMs);
+    await expect(starting).resolves.toEqual({ status: "unrecorded" });
+
+    // 2 回目以降の再通知も、先行の開始が残る限り recorder に触れない。
+    await expect(notify(start)).resolves.toEqual({ status: "unrecorded" });
+    await expect(notify(start)).resolves.toEqual({ status: "unrecorded" });
+    expect(recorder.start).toHaveBeenCalledOnce();
+    expect(recorder.finishWithoutMessages).not.toHaveBeenCalled();
+
+    work.resolve({ kind: "recorded", runId: "private-run" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.finishWithoutMessages).toHaveBeenCalledOnce();
+    // 遅延 close の後の再通知は recorder の判定（終端した Run は unrecorded）に任せる。
+    recorder.start.mockResolvedValueOnce({ kind: "unrecorded" } as never);
+    await expect(notify(start)).resolves.toEqual({ status: "unrecorded" });
+    expect(recorder.start).toHaveBeenCalledTimes(2);
   });
 
   it.each([
