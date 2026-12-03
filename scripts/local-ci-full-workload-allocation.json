@@ -105,7 +105,7 @@
     },
     {
       "path": "electron/scripts/product-journey-catalog.mjs",
-      "sha256": "76ac71ceb1d0da3571b5a53a12489a9d012a46b9ef58e9f55bc77b8321020823"
+      "sha256": "9ac292266ab5432e5a05964f07c246a9e870aea07ce4518d50fff3217e0283a6"
     },
     {
       "path": "src/features/chat/chatScopeRegistry.json",

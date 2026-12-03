@@ -750,11 +750,15 @@ describe("addEventRelation", () => {
 });
 
 describe("linkSceneToEvent", () => {
-  async function seedScene(id: string, projectId: string): Promise<void> {
+  async function seedNode(
+    id: string,
+    projectId: string,
+    nodeType: "scene" | "folder" = "scene",
+  ): Promise<void> {
     await db.insert(treeNodes).values({
       id,
       projectId,
-      nodeType: "scene",
+      nodeType,
       title: id,
       sortOrder: "a0",
       content: "{}",
@@ -764,7 +768,7 @@ describe("linkSceneToEvent", () => {
   }
 
   it("scene と event が同じ project に属する場合だけ link する", async () => {
-    await seedScene("s1", "p1");
+    await seedNode("s1", "p1");
     await seed("e1", "p1", "a0");
 
     await linkSceneToEvent("p1", "s1", "e1");
@@ -775,12 +779,21 @@ describe("linkSceneToEvent", () => {
   });
 
   it("scene と event の project が不一致なら link しない", async () => {
-    await seedScene("s2", "p2");
+    await seedNode("s2", "p2");
     await seed("e1", "p1", "a0");
 
     await linkSceneToEvent("p1", "s2", "e1");
 
     expect(await listSceneEvents(["e1"])).toEqual([]);
+  });
+
+  it("同じ project のフォルダでも link を呼び出さない", async () => {
+    await seedNode("folder-1", "p1", "folder");
+    await seed("e1", "p1", "a0");
+
+    await linkSceneToEvent("p1", "folder-1", "e1");
+
+    expect(invokeTauri).not.toHaveBeenCalled();
   });
 });
 

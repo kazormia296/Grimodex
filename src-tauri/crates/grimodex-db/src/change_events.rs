@@ -227,14 +227,18 @@ fn event_uid_exists(conn: &Connection, project_id: &str, event_uid: &str) -> any
         .is_some())
 }
 
-fn live_scene_id(conn: &Connection, scene_id: Option<&str>) -> anyhow::Result<Option<String>> {
+fn live_scene_id(
+    conn: &Connection,
+    project_id: &str,
+    scene_id: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     let Some(scene_id) = scene_id else {
         return Ok(None);
     };
     let exists = conn
         .query_row(
-            "SELECT 1 FROM tree_nodes WHERE id = ? LIMIT 1",
-            params![scene_id],
+            "SELECT 1 FROM tree_nodes WHERE id = ? AND project_id = ? LIMIT 1",
+            params![scene_id, project_id],
             |row| row.get::<_, i64>(0),
         )
         .optional()?
@@ -277,7 +281,7 @@ pub fn append_change_events_in_tx(
             continue;
         }
         sequence += 1;
-        let scene_id = live_scene_id(conn, event.scene_id.as_deref())?;
+        let scene_id = live_scene_id(conn, project_id, event.scene_id.as_deref())?;
         let hash = compute_event_hash_hex(HashInput {
             project_id,
             scene_id: scene_id.as_deref(),
@@ -825,6 +829,36 @@ mod tests {
         assert_eq!(uid1_count, 1, "committed prefix must not duplicate");
         assert_eq!(uid2_count, 1, "merged-in new event must persist");
         assert_eq!(stored_events(&conn).len(), 2);
+        assert_chain_ok(&conn);
+    }
+
+    #[test]
+    fn append_keeps_only_scene_references_in_the_same_project() {
+        let conn = setup_conn();
+        conn.execute_batch(
+            "INSERT INTO projects (id, title) VALUES ('other', 'Other Project');
+             INSERT INTO tree_nodes (id, project_id, node_type, title) VALUES
+                ('other-scene', 'other', 'scene', 'Other Scene'),
+                ('folder-1', 'p', 'folder', 'Folder 1');",
+        )
+        .unwrap();
+
+        append_change_events(
+            &conn,
+            "p",
+            "session-1",
+            &[
+                event("uid-1", Some("other-scene"), 1),
+                event("uid-2", Some("scene-1"), 2),
+                event("uid-3", Some("folder-1"), 3),
+            ],
+        )
+        .unwrap();
+
+        let events = stored_events(&conn);
+        assert_eq!(events[0].scene_id, None);
+        assert_eq!(events[1].scene_id.as_deref(), Some("scene-1"));
+        assert_eq!(events[2].scene_id.as_deref(), Some("folder-1"));
         assert_chain_ok(&conn);
     }
 

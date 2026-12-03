@@ -57,6 +57,7 @@ const IMPLEMENTED_CONTRACT_IDS = [
   "scope-transition:agent-stream:workspace",
   "scope-transition:editor-pending:project",
   "d2a:mcp:pre-dispatch-denial",
+  "mcp:external-write:open",
   "native-command-roundtrip:chronicle-bulk",
   "native-command-roundtrip:lint-term-dictionary",
   "native-command-roundtrip:map-write-bundle",
@@ -87,6 +88,18 @@ test("implemented scope, MCP, and native-command journeys are active catalog ent
   assert.deepEqual(
     PRODUCT_JOURNEY_CATALOG.map((entry) => entry.id),
     EXPECTED_JOURNEY_IDS,
+  );
+  assert.deepEqual(
+    PRODUCT_JOURNEY_CATALOG.find(
+      (entry) => entry.id === "mcp-external-write-conflict",
+    )?.contracts,
+    ["d2a:mcp:pre-dispatch-denial", "mcp:external-write:open"],
+  );
+  assert.deepEqual(
+    PRODUCT_CONTRACT_REQUIREMENTS.find(
+      (contract) => contract.id === "mcp:external-write:open",
+    )?.domains,
+    ["mcp", "sqlite"],
   );
   assert.deepEqual(
     IMPLEMENTED_CONTRACT_IDS.filter((contractId) =>

@@ -1233,7 +1233,9 @@ pub fn append_tool_calls(
                 "AGENT_RUN_DUPLICATE_TOOL_CALL_ID"
             );
         }
-        let execution_id = execution_id.to_owned();
+        // 監査 ID の上限の符号は従来どおり先に返す。後の台帳の拒否は同じ tx ごと取り消すので、
+        // 監査 ID だけが残ることは無い。
+        add_audit_execution_id_in_tx(tx, run_id, owner, execution_id)?;
         ledger.extend(entries);
         ensure!(
             ledger.len() <= MAX_AUDIT_EXECUTION_IDS,
@@ -1246,7 +1248,6 @@ pub fn append_tool_calls(
             );
         }
         let ledger_json = serialize_ledger(&ledger)?;
-        add_audit_execution_id_in_tx(tx, run_id, owner, &execution_id)?;
         write_ledger(tx, run_id, owner, &ledger_json)
     })
 }

@@ -303,7 +303,13 @@ export async function linkSceneToEvent(
   const [scene] = await db
     .select({ id: treeNodes.id })
     .from(treeNodes)
-    .where(and(eq(treeNodes.id, sceneId), eq(treeNodes.projectId, projectId)));
+    .where(
+      and(
+        eq(treeNodes.id, sceneId),
+        eq(treeNodes.projectId, projectId),
+        eq(treeNodes.nodeType, "scene"),
+      ),
+    );
   if (!scene) return;
   const [event] = await db
     .select({ id: events.id })

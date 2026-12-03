@@ -2021,6 +2021,12 @@ fn merge_codex_authorship_spans(
         chat_msg_id,
         trace_id,
     } = merge;
+    for span in spans {
+        anyhow::ensure!(
+            0 <= span.from_pos && span.from_pos <= span.to_pos,
+            "codex authorship span must satisfy 0 <= fromPos <= toPos"
+        );
+    }
     if update_summary && update_content {
         conn.execute(
             "DELETE FROM authorship_spans WHERE codex_entry_id = ?1",
@@ -2170,6 +2176,7 @@ fn validate_codex_parent_in_project(
     project_id: &str,
     entry_id: &str,
     parent_id: Option<&str>,
+    current_parent_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let Some(parent_id) = parent_id else {
         return Ok(());
@@ -2187,6 +2194,29 @@ fn validate_codex_parent_in_project(
         found == 1,
         "codex parent '{parent_id}' is not found in project '{project_id}'"
     );
+    // Preserve edits to other fields when the existing parent link is unchanged.
+    if Some(parent_id) == current_parent_id {
+        return Ok(());
+    }
+
+    let mut next_parent =
+        conn.prepare_cached("SELECT parent_id FROM codex_entries WHERE id = ?1")?;
+    let mut visited = std::collections::HashSet::new();
+    let mut ancestor = Some(parent_id.to_owned());
+    while let Some(id) = ancestor {
+        anyhow::ensure!(
+            id != entry_id,
+            "codex parent '{parent_id}' would create a cycle for entry '{entry_id}'"
+        );
+        if visited.contains(&id) {
+            break;
+        }
+        ancestor = next_parent
+            .query_row([&id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        visited.insert(id);
+    }
     Ok(())
 }
 
@@ -2196,7 +2226,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
     input: CodexEntryCreateTxInput<'_>,
 ) -> anyhow::Result<CodexEntryCreateTxResult> {
     let parent_id = normalize_codex_parent_id(input.parent_id);
-    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, parent_id)?;
+    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, parent_id, None)?;
     conn.execute(
         "INSERT INTO codex_entries
          (id, project_id, type, name, aliases, excluded_aliases, readings,
@@ -2414,7 +2444,13 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
         Some(parent_id) => parent_id,
         None => current_parent_id,
     };
-    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, effective_parent_id)?;
+    validate_codex_parent_in_project(
+        conn,
+        input.project_id,
+        input.entry_id,
+        effective_parent_id,
+        current_parent_id,
+    )?;
 
     let current_summary: Option<String> = conn.query_row(
         "SELECT summary FROM codex_entries WHERE id = ?1 AND project_id = ?2",
@@ -8109,16 +8145,18 @@ fn ensure_codex_referenceable(
     Ok(())
 }
 
-/// Verify a scene tree-node belongs to `project_id`; bail otherwise. Prevents a
-/// caller from planting a cross-project row in `scene_events` — a project-A event
-/// linked to a project-B scene. Mirrors `agent_scene_event_mutate_impl`'s guard.
+/// Verify `scene_id` is a scene tree-node (`node_type = 'scene'`) belonging to
+/// `project_id`; bail otherwise. Prevents a caller from planting a cross-project
+/// row in `scene_events` — a project-A event linked to a project-B scene — and
+/// from anchoring an event on a folder or other non-scene node of the same
+/// project. Mirrors `agent_scene_event_mutate_impl`'s guard.
 fn ensure_scene_in_project(
     conn: &rusqlite::Connection,
     project_id: &str,
     scene_id: &str,
 ) -> anyhow::Result<()> {
     let ok: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+        "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
         rusqlite::params![scene_id, project_id],
         |r| r.get(0),
     )?;
@@ -8264,7 +8302,8 @@ pub(crate) fn apply_event_create_in_tx(
         ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
     }
     for scene_id in input.scene_ids {
-        // Scope guard: reject scenes from another project (see above).
+        // Scope guard: reject scenes from another project and non-scene nodes
+        // (see above).
         ensure_scene_in_project(conn, input.project_id, scene_id)?;
     }
     let participant_rows: Vec<(&str, Option<&str>)> = input
@@ -10052,9 +10091,16 @@ pub fn agent_scene_event_mutate_with_authority_impl(
                     payload.surface.as_deref(),
                 )?;
             }
+            // A new link requires a scene. Unlinking only requires the project
+            // scope, so that associations with non-scene nodes written by
+            // earlier versions can still be removed. A replay of an applied
+            // request writes nothing and is checked against its stored result
+            // below.
+            let require_scene = link && existing_request.is_none();
             let scene_ok: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
-                rusqlite::params![payload.scene_id, payload.project_id],
+                "SELECT COUNT(*) FROM tree_nodes
+                 WHERE id = ?1 AND project_id = ?2 AND (node_type = 'scene' OR ?3)",
+                rusqlite::params![payload.scene_id, payload.project_id, !require_scene],
                 |r| r.get(0),
             )?;
             if scene_ok == 0 {
@@ -13587,6 +13633,66 @@ mod tests {
     }
 
     #[test]
+    fn invalid_codex_authorship_spans_roll_back_create_and_update() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry_id = "codex-span-validation";
+        let create = tracked_codex_create_payload(&project, entry_id, "before", 0);
+        for (from, to) in [(-1, 1), (0, -1), (5, 2)] {
+            let mut rejected = create.clone();
+            let mut span = rejected.authorship_spans[0].clone();
+            span.from_pos = from;
+            span.to_pos = to;
+            rejected.authorship_spans.push(span);
+            let error = agent_codex_create_impl(&db, rejected)
+                .expect_err("invalid span must roll back the whole creation");
+            assert!(
+                error.to_string().contains("codex authorship span"),
+                "{error}"
+            );
+            assert_eq!(table_count(&db, "codex_entries"), 0);
+            assert_eq!(table_count(&db, "authorship_spans"), 0);
+            assert!(codex_journal_tokens(&db, entry_id).is_empty());
+        }
+        agent_codex_create_impl(&db, create).expect("zero-width span must be accepted");
+        let before = codex_root_and_spans(&db, entry_id);
+        let journal = codex_journal_tokens(&db, entry_id);
+        let stored_range = || {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT from_pos, to_pos FROM authorship_spans WHERE codex_entry_id = ?1",
+                    [entry_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .expect("stored authorship range")
+        };
+        assert_eq!(stored_range(), (0, 0));
+        let update = tracked_codex_update_payload(&project, entry_id, 1, "after", 1);
+        for (from, to) in [(-1, 1), (0, -1), (5, 2)] {
+            let mut rejected = update.clone();
+            let spans = rejected.authorship_spans.as_mut().expect("spans");
+            let mut span = spans[0].clone();
+            span.from_pos = from;
+            span.to_pos = to;
+            spans.push(span);
+            let error = agent_codex_update_impl(&db, rejected)
+                .expect_err("invalid span must roll back the whole update");
+            assert!(
+                error.to_string().contains("codex authorship span"),
+                "{error}"
+            );
+            assert_eq!(codex_root_and_spans(&db, entry_id), before);
+            assert_eq!(stored_range(), (0, 0));
+            assert_eq!(codex_journal_tokens(&db, entry_id), journal);
+        }
+        let result = agent_codex_update_impl(&db, update).expect("ordered span is accepted");
+        assert_eq!(result["version"], 2);
+        assert_eq!(codex_root_and_spans(&db, entry_id)["name"], "after");
+        assert_eq!(stored_range(), (1, 1));
+    }
+
+    #[test]
     fn codex_authorship_span_preserves_main_owned_timestamp() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -14353,6 +14459,89 @@ mod tests {
             codex_root_and_spans(&db, "local-target")["parentId"],
             "local-parent"
         );
+    }
+
+    #[test]
+    fn codex_parent_change_rejects_two_and_three_entry_cycles() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "a", "A", 5);
+        for (entry_id, parent_id) in [("b", "a"), ("c", "b")] {
+            let mut create = tracked_codex_create_payload(&project_id, entry_id, entry_id, 5);
+            create.parent_id = Some(parent_id.into());
+            agent_codex_create_impl(&db, create).expect("create a descendant");
+        }
+
+        let before = codex_root_and_spans(&db, "a");
+        let journals_before = table_count(&db, "undo_journal");
+        let changes_before = table_count(&db, "change_events");
+        for new_parent in ["b", "c"] {
+            let mut patch = tracked_codex_update_payload(&project_id, "a", 1, "A", 5);
+            patch.parent_id = Some(new_parent.into());
+            let error = agent_codex_update_impl(&db, patch).expect_err("reject the cycle");
+            assert!(
+                error.to_string().contains("would create a cycle"),
+                "{error:#}"
+            );
+            assert_eq!(codex_root_and_spans(&db, "a"), before);
+            assert_eq!(table_count(&db, "undo_journal"), journals_before);
+            assert_eq!(table_count(&db, "change_events"), changes_before);
+        }
+
+        let mut patch = tracked_codex_update_payload(&project_id, "b", 1, "B", 5);
+        patch.parent_id = Some(String::new());
+        agent_codex_update_impl(&db, patch).expect("remove the parent");
+        assert_eq!(codex_root_and_spans(&db, "b")["parentId"], Value::Null);
+
+        let mut patch = tracked_codex_update_payload(&project_id, "a", 1, "A", 5);
+        patch.parent_id = Some("c".into());
+        agent_codex_update_impl(&db, patch).expect("reattach under a disconnected entry");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "c");
+    }
+
+    #[test]
+    fn codex_parent_change_terminates_on_preexisting_cycles() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        db.with_conn(|conn| {
+            for id in ["a", "b", "c", "d", "outside"] {
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, type, name, version)
+                     VALUES (?1, ?2, 'character', ?1, 1)",
+                    rusqlite::params![id, project_id],
+                )?;
+            }
+            for (id, parent_id) in [("a", "b"), ("b", "a"), ("c", "d"), ("d", "c")] {
+                conn.execute(
+                    "UPDATE codex_entries SET parent_id = ?1 WHERE id = ?2",
+                    rusqlite::params![parent_id, id],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed two preexisting cycles");
+
+        agent_codex_update_impl(
+            &db,
+            tracked_codex_update_payload(&project_id, "a", 1, "Edited", 5),
+        )
+        .expect("allow an edit that preserves the old parent");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "b");
+
+        let mut create = tracked_codex_create_payload(&project_id, "new", "New", 5);
+        create.parent_id = Some("c".into());
+        agent_codex_create_impl(&db, create).expect("stop at a repeated ancestor");
+        assert_eq!(codex_root_and_spans(&db, "new")["parentId"], "c");
+
+        let mut patch = tracked_codex_update_payload(&project_id, "a", 2, "Edited", 5);
+        patch.parent_id = Some("outside".into());
+        agent_codex_update_impl(&db, patch).expect("move A outside its cycle");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "outside");
+
+        let mut patch = tracked_codex_update_payload(&project_id, "c", 1, "C", 5);
+        patch.parent_id = Some(String::new());
+        agent_codex_update_impl(&db, patch).expect("detach a member of an existing cycle");
+        assert_eq!(codex_root_and_spans(&db, "c")["parentId"], Value::Null);
     }
 
     #[test]
@@ -21562,6 +21751,110 @@ mod tests {
         );
         assert!(participant_has(&db, &event_id, &local));
         assert!(!participant_has(&db, &event_id, &foreign));
+    }
+
+    #[test]
+    fn event_scene_references_reject_same_project_folders_atomically() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let scene_id = insert_scene(&db, &project_id);
+        let next_scene_id = insert_scene(&db, &project_id);
+        let folder_id = "folder-1";
+        db.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+             VALUES (?, ?, 'folder', 'Folder', 'a1')",
+            &[json!(folder_id), json!(project_id)],
+            "run",
+        )
+        .expect("insert folder");
+        let expected_error = format!("scene '{folder_id}' not found in project '{project_id}'");
+
+        let mut create = empty_create(&project_id, "invalid sceneIds");
+        create.scene_ids = Some(vec![scene_id.clone(), folder_id.to_string()]);
+        let error = agent_event_create_impl(&db, create).expect_err("folder in sceneIds");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(table_count(&db, "events"), 0);
+        assert_eq!(table_count(&db, "scene_events"), 0);
+
+        let mut create = empty_create(&project_id, "invalid revealSceneId");
+        create.reveal_scene_id = Some(folder_id.to_string());
+        let error =
+            agent_event_create_impl(&db, create).expect_err("folder in create revealSceneId");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(table_count(&db, "events"), 0);
+        assert_eq!(table_count(&db, "scene_events"), 0);
+        assert_eq!(table_count(&db, "undo_journal"), 0);
+        assert_eq!(table_count(&db, "change_events"), 0);
+
+        let mut create = empty_create(&project_id, "valid scene references");
+        create.scene_ids = Some(vec![scene_id.clone()]);
+        create.reveal_scene_id = Some(scene_id.clone());
+        let created = agent_event_create_impl(&db, create).expect("create with a scene");
+        let event_id = created["entityId"].as_str().expect("entityId");
+        assert!(scene_link_has(&db, event_id, &scene_id));
+        assert_eq!(event_scalar_references(&db, event_id).2, Some(scene_id));
+        let before = event_update_state(&db, event_id);
+
+        let mut update = empty_update(&project_id, event_id);
+        update.reveal_scene_id = Some(folder_id.to_string());
+        let error =
+            agent_event_update_impl(&db, update).expect_err("folder in update revealSceneId");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(event_update_state(&db, event_id), before);
+
+        let error = agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, folder_id, event_id),
+            true,
+        )
+        .expect_err("folder in scene_event_link");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(event_update_state(&db, event_id), before);
+        assert_eq!(table_count(&db, "events"), 1);
+        assert_eq!(table_count(&db, "scene_events"), 1);
+
+        // An association with a non-scene node left by an earlier version can
+        // still be removed. Earlier versions wrote it through this same path,
+        // so link it as a scene first and then retype the node.
+        let legacy_id = insert_scene(&db, &project_id);
+        let legacy_link = scene_payload(&project_id, &legacy_id, event_id);
+        let legacy_request_id = legacy_link.request_id.clone();
+        let linked = agent_scene_event_mutate_impl(&db, legacy_link, true)
+            .expect("link before retyping");
+        db.execute(
+            "UPDATE tree_nodes SET node_type = 'folder' WHERE id = ?",
+            &[json!(legacy_id)],
+            "run",
+        )
+        .expect("retype the linked node");
+        let mut replay = scene_payload(&project_id, &legacy_id, event_id);
+        replay.request_id = legacy_request_id;
+        let replayed = agent_scene_event_mutate_impl(&db, replay, true)
+            .expect("replay the applied link request");
+        assert_eq!(replayed, linked);
+        agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, &legacy_id, event_id),
+            false,
+        )
+        .expect("unlink a legacy non-scene link");
+        assert!(!scene_link_has(&db, event_id, &legacy_id));
+        assert_eq!(table_count(&db, "scene_events"), 1);
+
+        let mut update = empty_update(&project_id, event_id);
+        update.reveal_scene_id = Some(next_scene_id.clone());
+        agent_event_update_impl(&db, update).expect("update revealSceneId with a scene");
+        assert_eq!(
+            event_scalar_references(&db, event_id).2,
+            Some(next_scene_id.clone())
+        );
+        agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, &next_scene_id, event_id),
+            true,
+        )
+        .expect("link a scene");
+        assert!(scene_link_has(&db, event_id, &next_scene_id));
     }
 
     #[test]
