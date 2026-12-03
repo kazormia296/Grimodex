@@ -276,7 +276,7 @@
   - lock を握るのは Native。既存の `workspace_lease`（`workspace_lease.rs:63・110`）と同じ Rust の std の `File::try_lock` を使い、main の process の中で file を閉じずに持ち続ける。
   - 順序：lock を握る → owner ID を行に書く。手放すのは、自分の Run を interrupted にした後。
   - 同期フォルダの上の workspace で、lock が効かないことがある。
-    - 回収は、行の `activity_at` が十分に古い（既定は 24 時間）owner だけに行う。（DR-A3-30：活動時刻は main が 30 秒ごとに進め、他の PC からの引き継ぎの下限は 30 分〔案 1〕。適用範囲は未決。）
+    - 回収は、行の `activity_at` が十分に古い（既定は 24 時間）owner だけに行う。（DR-A3-30：活動時刻は main が 30 秒ごとに進め、他の PC からの引き継ぎの下限は 30 分〔案 1〕。適用範囲は未決。）（適用範囲の後続の確認）同じ PC の異常終了後も、他 owner の回収下限は一律 30 分とし、帯の状態を読むときに間引いて 1 回再試行する（問 77-2、DR-A3-31 の Q4）。
     - 画面に「中断の検出が遅れることがある」と出す。
     - 孤児の行が active の index を塞いで、その会話で新しい turn を始められなくなることを避けるため。
 - **すべての書込みの CAS に `execution_owner` を入れる**（B2）。
@@ -355,6 +355,7 @@
   - 作者は、起点の会話の「破棄」で捨てられる。捨てると `discarded`（`discarded_by_author`）になり、checkpoint を消す。
   - 破棄の置き場所と文言は、画面の PR の前にユーザーに見せる（第 9 節）。
 - 同じ会話で、`interrupted` の Run があるのに新しい turn を始める操作：
+  - 【改訂】この手順のうち送信・再生成の破棄は、問 78-2(b)（DR-A3-31）で「保存→破棄→入口の操作」に改められた。以下は当時の案。
   - 対象の操作：送信、再生成、message の削除、会話の消去。
   - 先に確認を出す（「中断した実行を破棄して進めますか」）。
   - 進めたら、新しい turn の開始と同じ tx で、その Run を `discarded`（`superseded_by_new_turn`）にする。preflight で止まったら、破棄も行わない。
@@ -515,7 +516,7 @@ SessionTasks の材料に対応して、次を受入れの条件に入れる。
 - **`resumable` を偽にする操作**：偽の行の理由は上書きしない。`restored_from_copy` は写しの消去だけが書く。
 - **回収**：
   - Native が owner の lock を取り、握ったまま 1 つの tx で行う。取れなければ何もしない。
-  - 行の `activity_at` の古さの下限は引数にする。DR-A3-5 の「24 時間」は lock が効かない場合の備えで、同期フォルダかを判定する仕組みは今は無い。判定と値は PR 4 で決める。
+  - 行の `activity_at` の古さの下限は引数にする。DR-A3-5 の「24 時間」は lock が効かない場合の備えで、同期フォルダかを判定する仕組みは今は無い。判定と値は PR 4 で決める。（後続の確認）別の PC からの引き継ぎの下限は問 72（DR-A3-30 の案 1）で 30 分とした。同じ PC の異常終了後も、他 owner の回収下限は一律 30 分とし、帯の状態を読むときに間引いて 1 回再試行する（問 77-2、DR-A3-31 の Q4）。
   - 戻り値は、対象の Run ごとの `run_id`、version、結果にする。
   - 生きている main が、自分の `finalizing` の 1 件に同じ判定をする操作を足す（DR-A3-11）。
 - **写し**：
@@ -721,7 +722,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
 - **確認の区分**：
   - 利用者の確認済み（問 60、2026-12-02）：切替・窓を閉じる時に止めた回は保存せず、再開か破棄を選べる／切替は進める／開始・終了の内部通信を新設する／保存の真偽だけを返す Native の読み口を新設する。
   - 本節が使うのは「切替は進める」（進めた切替の後に残る Run を閉じる入口の要件）と「保存の真偽を返す読み口」（回収の証拠の入力）だけ。(a)・(b)・(c) の規則と、証拠を省く扱いは担当の技術判断。通知の経路・旗・確認文・再開と破棄の画面は本節に含めない。
-  - 暫定・未決（旗を開ける前に利用者に伺う）：回収の活動時刻の下限の値と適用範囲（DR-A3-5 の「既定は 24 時間」は暫定の既定で、DR-A3-16 は「判定と値は PR 4 で決める」とする。同期フォルダかを判定する仕組みは今は無い）、待ち上限の値、ExecutionAuthority の要否、checkpoint の上限、旗を開ける許可。回収中の `start` の扱い（暫定：受け付ける）と、読みに失敗した Run の扱いの差（(c)）も未決。recorder は値を持たない。
+  - 暫定・未決（旗を開ける前に利用者に伺う）：回収の活動時刻の下限の値と適用範囲（DR-A3-5 の「既定は 24 時間」は暫定の既定で、DR-A3-16 は「判定と値は PR 4 で決める」とする。同期フォルダかを判定する仕組みは今は無い）、待ち上限の値、ExecutionAuthority の要否、checkpoint の上限、旗を開ける許可。回収中の `start` の扱い（暫定：受け付ける）と、読みに失敗した Run の扱いの差（(c)）も未決。recorder は値を持たない。（後続の確認）別の PC からの引き継ぎの下限は問 72（DR-A3-30 の案 1）で 30 分とした。同じ PC の異常終了後も、他 owner の回収下限は一律 30 分とし、帯の状態を読むときに間引いて 1 回再試行する（問 77-2、DR-A3-31 の Q4）。ExecutionAuthority は問 70-4 で A4a へ先送りと確認済み。後続の確認済みと回答待ちは DR-A3-31 で整理。
 - **(a) `start` の再通知の照合**：DR-A3-23 の「同じ turn の開始が重ねて来たら、記録の持ち主が同じ Run を返す」を、入力が同じときに限る形に狭める。同じ (sender, `operationId`) の再通知は、入力の 10 欄（`route`・`mastraMemoryTurn`・`userMessageId`・`assistantMessageId`・`providerId`・`modelId`・`endpointHash`・`supersede`・`projectId`・`chatSessionId`）が初回と同じときだけ、初回の Run を返す。1 欄でも違えば `unrecorded` で、新しい Run を作らず Native も呼ばず、初回の Run と `resolveRun` の対応を変えない。
   - 同じ入力とみなすのは、`mastraMemoryTurn` の省略と偽、`supersede` の省略と `undefined`。初回が完了する前の並行の再通知も、同じ入力なら初回の結果を待って同じ Run を返す。route だけが違う同じ `operationId`（Mastra の開始が未完の間の legacy への切替え）は束ねず `unrecorded`。
   - 従来の順序は変えない：受付を閉じている間は `unrecorded`、旗が閉じていれば `not_recording`。どちらも欄の比較より先に見る。
@@ -737,7 +738,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - **読みに失敗した Run には証拠を渡さない**：読み手が無い・例外・真偽でない値・null・状態が無い、のどれでも、その Run の証拠だけを省き、`{false,false}` を渡さない。Native は証拠の無い `finalizing` の行に触れず（`AGENT_RUN_FINALIZING_EVIDENCE_MISSING`）、行は次の回収の呼出しの対象に残る。一過性の読み失敗で、保存済みの回を `interrupted` にしたり、Stop の回を保存の流し直し待ちに止めたりしないため。同じ process の中断は DR-A3-24 のまま（読み手が無いか失敗したら未完とする）。回収は証拠を省く。この差を埋めるかは別の判断として未決。証拠が 1 件も無くても `agentRunRecover` は呼ぶ（他の owner の `running` などの行を閉じるため）。
   - **drain と変化の確認**：回収は `scope.pending` に登録し、切替の drain は回収が終わるまで待ってから中断を書く。一覧・状態の読み・読み手・`agentRunRecover` の各 await の後と例外の経路で、workspace の変化・受付・旗の順に確かめ、変わっていれば `skipped(workspace_changed／quiescing／not_recording)` を返して以後の呼出しをしない。それより前に済んだ Native の回収は取り消さず、集計だけを捨てる。
   - **結果と例外**：結果は Run ごとの `runId` と結果（`interrupted`・`finalized`・`needs_stop_message_replay`・`skipped`）、owner の回収の失敗数だけ。本文・path・Native の error 文は返さず、log にも出さない。例外は、メッセージが既知の `AGENT_RUN_*` の符号で始まるときだけその符号、それ以外と Native の呼出しの欠落は `AGENT_RUN_RECOVERY_FAILED` を `skipped(native_error)` で返し、throw しない。
-  - **決めないもの**（後続・未決）：活動時刻の下限の値と適用範囲（呼び手が決める）、待ち上限（recorder は上限を持たず、切替の drain に含まれるので、呼び手が置く）、回収中の `start` を止めるか（暫定：受け付ける）、読み口の述語（どの列を見て完了とみなすか。読み口の PR で、利用者の回答の文言と照合して決める）。
+  - **決めないもの**（後続・未決）：活動時刻の下限の値と適用範囲（呼び手が決める）（確認済み：同じ PC の異常終了後も一律 30 分、再試行は帯の状態を読むときに間引いて 1 回。問 77-2、DR-A3-31）、待ち上限（recorder は上限を持たず、切替の drain に含まれるので、呼び手が置く）、回収中の `start` を止めるか（暫定：受け付ける）、読み口の述語（どの列を見て完了とみなすか。読み口の PR で、利用者の回答の文言と照合して決める）。
   - 合格条件：入口で旗が閉じている／受付を閉じている場合は Native の呼出しが 0 件で、回収の途中で旗が閉じると以後の呼出しが無い。`ownedByCaller` が偽の行だけに読み手が呼ばれ、証拠が一覧の版つきで 1 回の `agentRunRecover` に渡る。読み手が無い形では、証拠が空の `finalizingEvidence` で `agentRunRecover` が 1 回呼ばれる。読み手の例外・真偽でない値・欠けた真偽・null・状態無しの各形では、その Run の証拠だけが省かれ、他の Run の証拠は残り、`agentRunRecover` は 1 回呼ばれる（`{false,false}` は渡らない）。一覧・状態の読み・読み手・`agentRunRecover` の各段で workspace が変わると `workspace_changed` で、以後の呼出しが無い。回収の途中で切替が始まると、`agentRunInterrupt` は一覧の読みの後で、回収は `skipped(quiescing)`、状態の読みと `agentRunRecover` は呼ばれない。例外は、先頭が既知の符号ならその符号、未知の符号・他の文字列が先頭なら `AGENT_RUN_RECOVERY_FAILED` で、path が結果にも log にも出ない。4 種の結果と owner の失敗数が集計される。回収の最中の別の Run の `start` は、暫定の挙動として受け付けられ、live の Run の行と対応は変わらない。
 - **検証と範囲**：偽の backend の試験（`agentRunRecorder.test.ts`・`agentRunRecorder.exchange.test.ts`）が通る。偽の backend の `agentRunRecover` は Native の規則（証拠の突合せ・下限・owner の lock）を写さず、試験が確かめるのは recorder が渡す引数と結果の集計まで。実 Native を通す確認は、実 `.node` の pipeline spec（CI で動く）で後続の PR に足す。Rust・N-API・schema・IPC は変えない。製品の呼び手の配線・旗を開ける許可・起動量の測定は本節の外。
 
@@ -778,23 +779,23 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 合格条件：旗が閉じた製品の組み立てで recorder の呼出し 0 回。ready の open の後・既存 lease の `resume` の前に `retired`。`not-admitted` の結果と、切替の前と同じ token の `ready` の snapshot で `intact` になり、既存 lease は ok のまま。dispatch に届かない例外で abort と既存 lease の rollback。lease の取得に失敗しても open の結果は保たれる。後着 lease が決まった結果で解かれる。`unknown` の保持が後の切替で解かれる。`unsettled` が非空でも切替が進む。`resume` が上限を超えても settle が終わる。
 - **(e) 自分の owner の回収**（recorder の `recoverWorkspace`）：Native の `agentRunRecover` は、他の owner の行だけを、lock が取れた行にだけ、活動時刻の下限つきで回収する。owner は同じ path が続く間だけ再利用され、別の path で `agentRun*` が呼ばれると新しい owner になる（元の path に戻っても他の owner）。このため、`forgetAll` の後に残った回は、間に別の path の呼出しが無いときだけ自分の owner の行になる。
   - **規則**：旗が閉じていれば Native を呼ばない。`agentRunListOwned` の一覧から、`interrupted` と、この process が今も駆動している Run（scope の runs に `runId` がある、または進行中の operation に同じ（`turnId`＝`operationId`、`chatSessionId`）がある。start は Native の insert の後に Run を登録するため）を除き、残る `running`・`waiting_user`・`waiting_approval` を `agentRunInterrupt`（`workspace_switched`、期待する status つき）で中断する。`finalizing` は保存の読み手の証拠が得られたときだけ `agentRunRecoverFinalizing` に渡し、読み手が無い・失敗・不正・assistant の ID が無いときは触らず次に開いた時に再試行する（`{false,false}` を渡して終端を確定しない）。1 行の例外は握って符号だけ log に出し、ほかの行を続ける。結果は他の owner の分と混ぜず返し、旗の閉・quiescing・workspace の変化は `skipped` か捨てる。
-  - **下限**：自分の owner は Native の既存の規則（`agentRunRecoverFinalizing` は自分の owner の行に下限を掛けない）に従い、下限を掛けない。他の owner と同期フォルダの下限の値と適用範囲は未決で、呼び手が注入する（既定値を持たない）。同じ process の中断は DR-A3-24 のまま（読み手が無いか失敗したら未完とする）で、回収は証拠を省く。この差を埋めるかは別の判断として未決。
+  - **下限**：自分の owner は Native の既存の規則（`agentRunRecoverFinalizing` は自分の owner の行に下限を掛けない）に従い、下限を掛けない。他の owner と同期フォルダの下限の値と適用範囲は未決（確認済み：同じ PC の異常終了後も一律 30 分、再試行は帯の状態を読むときに間引いて 1 回。問 77-2、DR-A3-31）で、呼び手が注入する（既定値を持たない）。同じ process の中断は DR-A3-24 のまま（読み手が無いか失敗したら未完とする）で、回収は証拠を省く。この差を埋めるかは別の判断として未決。
   - 合格条件：駆動中の Run、登録前の operation、`interrupted` を除外する試験。証拠の無い `finalizing` に触れない。1 行の失敗で続行する。fake の試験は、下限を引数として渡すところまで確かめる。選んだ下限での挙動と実 Native の再 open は未検証で、下限の決定の後に実 `.node` の pipeline spec で固定する。
 - **(f) recording の factory**（`electron/main/agentRunRecording.ts` の `createAgentRunRecording`）：recorder・lifecycle（route と coordinator が同じ recorder を共有）・`shutdown`・`watchSender` を返す。`index.ts` への組み込みは旗を開ける PR（quit の finalizer の中で、画面の drain と Mastra の終端の後・workspace を閉じる前に `shutdown` を呼ぶ）で、本 DR 時点では未接続。
   - `shutdown` は冪等（同時の呼出しと finalizer の再試行は同じ結果を返す）。旗が閉じていれば Native を呼ばず終わる。`interruptAll("app_shutdown")` を上限（暫定 5 秒）で待ち、reject せず、符号だけ log に出す（`AGENT_RUN_SHUTDOWN_TIMEOUT`・`_UNSETTLED`・`_FAILED`。件数・ID は出さない）。`watchSender` は、旗が閉じていれば listener も中断も無い。sender ID ごとに 1 つ登録し、`destroyed`・`render-process-gone`・`did-start-navigation`（main frame で same-document でないとき）を見て `interruptSender` を呼ぶ。理由は quit 中なら `app_shutdown`、そうでなければ `renderer_lost`。喪失（`render-process-gone`・`destroyed`）の中断は、どちらが先でも sender ごとに 1 回だけ。navigation は喪失の 1 回に数えず毎回中断し、navigation の後に同じ sender で始まった Run も、その後の喪失で中断される。`destroyed` で listener を全部外して ID を掃除し（ID は再利用されうる）、その sender の再登録を拒む。すでに破棄された sender は listener を付けず 1 回だけ中断する。中断の失敗は握る。recorder の log は「Run の ID と符号」の形なので、logger には符号だけを渡し（符号が無ければ `AGENT_RUN_RECORDER_FAILED`）、logger の例外は呼び手へ出さない。
   - 合格条件：旗が閉じた間は Native の呼出し 0 回、listener 0。`shutdown` の同時の呼出しと再試行で中断は 1 回。上限超過・例外・lease 保持中の `shutdown` でも resolve し、log に ID・件数・error 文が無い。同じ ID の再登録は、破棄の前は重ねず、後は新しい sender として登録される。subframe と same-document の navigation は中断しない。main frame の navigation を繰り返した後の喪失でも中断が起き、`render-process-gone` と `destroyed` の重複では増えない。
 - **画面に見える制限（未決。PR 5 の前に利用者に伺う）**：(i) 切替・窓を閉じる時に `interrupted` になった Run が残る間（「続ける／破棄」は PR 5）、その会話の新しい `start` は Native が未完の Run として拒み、`unrecorded`（従来どおり保存し、記録しない）になる。(ii) 別の owner になった後に残った Run は、他の owner の下限が過ぎるまで回収されず、その間その会話の新しい `start` も同じ（会話ごとに終わっていない Run は 1 つ）。(iii) `recorded` でない回の切替・close は従来どおり保存して停止するので、回答 (1) の保存しない動作の例外になる。
-- **暫定・未決（旗を開ける前に利用者に伺う）**：回収の活動時刻の下限（他の owner と同期フォルダ。値と適用範囲）、待ち上限の値（route・snapshot・lease・`resume`・回収・`shutdown`。上の 5 秒は仮置き）と再通知の記憶の 256 件、ExecutionAuthority の扱い、checkpoint・台帳の上限、`project_switched` の語、旗を開ける許可。実 Native・実機での切替は未検証。
+- **暫定・未決（旗を開ける前に利用者に伺う）**：回収の活動時刻の下限（他の owner と同期フォルダ。値と適用範囲）（確認済み：同じ PC の異常終了後も一律 30 分、再試行は帯の状態を読むときに間引いて 1 回。問 77-2、DR-A3-31）、待ち上限の値（route・snapshot・lease・`resume`・回収・`shutdown`。上の 5 秒は仮置き）と再通知の記憶の 256 件、ExecutionAuthority の扱い（問 70-4 で A4a へ先送りと確認済み。DR-A3-31）、checkpoint・台帳の上限、`project_switched` の語、旗を開ける許可。実 Native・実機での切替は未検証。後続の確認済みと回答待ちは DR-A3-31 で整理。
 
 ### DR-A3-29 4c の renderer 側：止めた理由の通し配線、開始・終了の通知の部品、保存・失敗の出口の hook、cts への配線（2026-12-02）
 
 要件と合格条件の形で書く（DR-A3-23・24 の renderer 側の補足。4c の renderer 側の配線に同梱）。新しい送信先・schema の変更・保存範囲の拡大は無い。新設する内部通信は、利用者が確認した問 60 の 1 本だけで、本 DR はその呼び手を足す。担当の技術判断は notifier の規則と lane の例外。通知の wire・main の受け口・語の表は DR-A3-28（4c の main 側）。記録の旗（main）と通知の旗（renderer）は閉じたままで、旗が閉じている間の製品の挙動は変わらない。
 
 - **利用者の確認済み（問 60、2026-12-02）**：切替・窓を閉じる時に止めた回は、会話に保存せず、再開か破棄を選べる。画面から main へ「AI の回の開始・終了」を知らせる内部通信を 1 本新設する。DR-A3-23 の作品切替の写しの行を `interrupted` に改める件は DR-A3-28 が定める。本 DR は語（`project_switch`）を通すだけで、写しの表は持たない。
-- **暫定・未決（旗を開ける前に利用者に伺う）**：待ち上限と保持期限の値（start 2 秒・終端 3 秒・保持 5 分・IPC の caller timeout 10 秒）、語を持たない入口の写し、`settleAbandoned` の語、「保存しない」を記録された回だけに限ること、start の await 中の Stop の扱い、記録された切替の停止後の会話上の見え方（(e)）、旗を開ける許可。ExecutionAuthority、checkpoint の上限、回収の活動時刻の下限は本 DR の範囲外で、未決。
+- **暫定・未決（旗を開ける前に利用者に伺う）**：待ち上限と保持期限の値（start 2 秒・終端 3 秒・保持 5 分・IPC の caller timeout 10 秒）、語を持たない入口の写し、`settleAbandoned` の語（画面が回を手放す場合は「中断」として記録し、続ける・破棄を選べると確認済み（問 78-2(d)）。`closed(abandoned)` の語と main での写し方は担当の技術判断（案）。DR-A3-31 の Q11 を参照。）、「保存しない」を記録された回だけに限ること、start の await 中の Stop の扱い、記録された切替の停止後の会話上の見え方（(e)）、旗を開ける許可。ExecutionAuthority（問 70-4 で A4a へ先送りと確認済み。DR-A3-31）、checkpoint の上限、回収の活動時刻の下限は本 DR の範囲外で、未決（確認済み：同じ PC の異常終了後も一律 30 分、再試行は帯の状態を読むときに間引いて 1 回。問 77-2、DR-A3-31）。後続の確認済みと回答待ちは DR-A3-31 で整理。
 - **(a) 止めた理由の通し配線**：確認の第 2 引数 → `ActiveTurnStopper.stop(cause)` → `stopGeneration(cause)` → `TurnControl.stopCause`。語は `author_stop`・`project_switch`・`workspace_switch`・`window_close` の 4 つに閉じる（`ChatStopCause`。型は shared の語の表から `import type` で取り、実行時の 4 語の一覧は `chatTurnLifecycle.ts` に置く。起動時の graph への影響は (b) の前後の比較で確かめる）。呼び手は、作品の切替の確認（`project_switch`）、workspace の切替（`workspace_switch`）、窓を閉じる確認（`window_close`）。`ChatStopConfirmKind`（`close`／`switch`）は割らない（pending の共有・翻訳 key・locale の検査を動かさない）。同じ kind の確認が重なったら先に出た語を使い、断れば stop は呼ばれない。
   - `stopCause` は先着で 1 回だけ、abort の直前に書く。abort 済みの turn には書かない。引数なしと閉じた語以外は `author_stop` に落とす（Stop ボタンは引数なしで呼び、click event を理由にしない）。理由は transport の cleanup に渡さず、Run の終端の通知（(e)）だけが読む（DR-A3 の §6「順の変更」の「`stopGeneration` に理由の引数を足して transport の cleanup まで渡せば足り」は、理由を cleanup に渡さない形に改める）。
-  - 語を持たない abort（`stopGeneration` を通らない coordinator の abort と、`shouldAbortTurn` が真になる現在の turn でなくなった・束縛や会話の権限の喪失・policy・license・静止）は `stopCause` を持たない。保存して閉じる出口では `author_stop` に倒し〔暫定〕、保存しない出口と放棄では終端を書かない（Run は main の見張りと回収が閉じる）。この写しは未決。
+  - 語を持たない abort（`stopGeneration` を通らない coordinator の abort と、`shouldAbortTurn` が真になる現在の turn でなくなった・束縛や会話の権限の喪失・policy・license・静止）は `stopCause` を持たない。保存して閉じる出口では `author_stop` に倒し〔暫定〕、保存しない出口と放棄では終端を書かない（Run は main の見張りと回収が閉じる）。この写しは未決。（当時の案。画面が回を手放す場合は「中断」として記録し、続ける・破棄を選べると確認済み（問 78-2(d)）。`closed(abandoned)` の語と main での写し方は担当の技術判断（案）。DR-A3-31 の Q11 を参照。）
   - 合格条件：先着（2 回目の stop で語が変わらない）、abort 済みで書かない、引数なし・click event・不正な語が `author_stop`、4 語のそれぞれが一覧から漏れず `stopCause` に残って終端の語に届く、3 つの呼び手の語、断ると stop 0 回、共有した確認で先の語、を試験で固定する。`ChatStopConfirmKind` の型は不変。
 - **(b) 通知の旗**：`AGENT_RUN_NOTIFY_ENABLED`（`agentRunNotifyAvailability.ts`）は `false as const`。読み手（通知 wrapper・IPC の lane の分岐・hook の生成）は関数を介さず定数を直接読み、閉じた分岐と通知の読み込みを bundler が落とせるようにする。ただし `tauri.ts` は通知の command 名を `agentRunLifecycleWire` から静的に import し、その module は語の表（`agentRunStopReason`）を値で import するので、起動時の graph に増えないことは断定せず、前後の比較で確かめる。閉じている間は IPC を出さず、wrapper は `not_recording` を返し、hook は何もせず、`chatTurnStoreActions.ts`（以下 cts）は hook を持たない。開くのは main の `enabled` と同時にだけ（片方だけだと、通知が拒否されるか、Run が無いまま agent の書込みが拒否される）。開ける許可は未決で、本 DR は旗を変えない。
   - 合格条件：既定で bridge の invoke が 0 回（wrapper の試験）、全 hook が何もしない、閉じた本番 bundle の起動時 graph に notifier・通知の本体・語の表が増えない（前後の比較。4c の renderer 側の受入れで測る）、画面の挙動と保存の順が従来と同じ。
@@ -813,7 +814,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 完了して user 行（と assistant 行）を保存する出口：`finalizing(語)`（保存の前）→ 保存 → `finalized()`（保存の後）。初回の保存・再試行・drain が保持した payload を流す保存が通る 1 点（runtime の `persistCompletedTurn` に渡す `retry` の内側）に置く。語は agent loop の結果から導く（`completed`・`limit_calls`・`limit_questions`・`limit_tokens`、打ち切りは `output_truncated`）。`limit_calls`・`limit_questions` は main が `completed` に写す（DR-A3-23）。中断（`aborted`）には語が無く、終端を書かない。保存が失敗して保持された間は `finalized` を出さず、再試行が成功した時に出す。
   - 手動の Stop（`author_stop`）と、記録されていない回（`recorded` でない。不明を含む）の切替・窓を閉じる停止は、従来どおり停止として保存し、`finalizing(author_stop)` → `finalized`（main が `cancelled`／`user_stop` に写す。start が `recorded` 以外で通知が止まっている回は送らない。(c)）。
   - 記録された回（start が `recorded`）の切替・窓を閉じる停止（`project_switch`・`workspace_switch`・`window_close`）は、user 行も assistant 行も保存せず、`closed(語)` で閉じる（main が `interrupted` に写す）。途中までの保存と、続ける／破棄は PR 5 で、本 DR では行わない。`closed` が reject しても保存へは戻らない。「保存しない」を記録された回に限ることは暫定で、画面に見える制限として利用者に伺う。
-  - 失敗：予約した assistant 行があれば失敗の印で確定し、その後に、行の有無によらず `closed(語)`（語は `timeout`〔IPC の timeout〕・`context_window_exceeded`・`provider_error`）。保存そのものの失敗（`ChatTurnPersistenceError`）では `closed` を出さない。`settleAbandoned`（放棄）には足さない（語が未決。Run は main の見張りと回収が閉じる）。
+  - 失敗：予約した assistant 行があれば失敗の印で確定し、その後に、行の有無によらず `closed(語)`（語は `timeout`〔IPC の timeout〕・`context_window_exceeded`・`provider_error`）。保存そのものの失敗（`ChatTurnPersistenceError`）では `closed` を出さない。`settleAbandoned`（放棄）には足さない（語が未決。Run は main の見張りと回収が閉じる）。（当時の案。画面が回を手放す場合は「中断」として記録し、続ける・破棄を選べると確認済み（問 78-2(d)）。`closed(abandoned)` の語と main での写し方は担当の技術判断（案）。DR-A3-31 の Q11 を参照。）
   - hook の失敗は保存・失敗の処理に影響せず、保存を再試行しない。待ちは notifier の上限つきで、保存の Promise の一部として drain が待つ。start の await 中の Stop は transport 開始後の Stop として扱う（`transportStarted` は start の前に立つ）。送信前の Stop（行を保存しない）と違い停止として保存する読みで、旗が開くまで届かない。
   - 合格条件：finalizing が最初の保存より前、finalized が最後の保存より後、両通知が reject しても保存される、再試行が成功した時だけ finalized、記録された 3 語は保存 0 件で closed、記録されていない 3 語は保存して `author_stop`、手動の Stop は保存、失敗は closed の語、旗が閉じていれば通知 0。
   - 未決の確認事項：予約行を持つ回の、記録された切替の停止後の会話上の見え方は、PR 5 の続ける／破棄と合わせて旗を開ける前に確かめる。
@@ -832,29 +833,191 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
 - **更新しない Run・時**：遷移中（`pendingTransitions > 0`。`resolveMastraMemoryRun` と同じ条件。遷移が SQLite で確定してから main が応答を受け取るまでの間に、古い `running` を見て `finalizing`／`interrupted` を触らないため）、中断を試みた Run（`interruptRequested`。中断の書込みが一時的に失敗して `running` のまま残っても、止めると決めた Run を生かし続けない。印は戻さない：中断を求める経路は画面側も止めに入る〔DR-A3-29 の `closed`〕ので、中断が書けなかった Run が実際には動き続ける経路は無い）、切替中（`quiesce`）、`forgetAll()` の後、旗が閉じているとき、backend に `agentRunTouchActivity` が無いとき。
 - **周期の規則**：30 秒（`AGENT_RUN_HEARTBEAT_INTERVAL_MS`）。前の周期が終わっていなければ重ねない。タイマーは `unref()` で process を止めず、対象が空になった周期で自動停止する（未解決の更新があっても止まる）。`stop()` で世代を進め、旧 workspace の未完了の更新が新しい周期を塞がない。同じ失敗の警告は（Run・符号の単位で）1 回だけ、成功すると記録を消す。Native の例外は符号だけにして出す（本文が含まれうる）。
 - **回収側の下限**：`AGENT_RUN_TAKEOVER_STALE_SECS = 1800`（30 分）は定数として置くだけで、`recoverWorkspace` の `minActivityAgeSecs` には**配線していない**（呼び手の組み立ては旗を開ける PR）。1,799／1,800 秒の境界の試験は、その PR で配線と一緒に入れる。
-- **未決（利用者に伺う）**：30 分を「別の PC からの引き継ぎだけ」に使うか、「同じ PC の異常終了の後の再起動」にも使うか（後者だと、再起動してから最大 30 分は前の Run を回収できず、その間その会話の新しい `start` も `unrecorded` になる）。旗を開ける前の実機確認の項目：更新が実際に 30 秒ごとに進むこと、アプリを閉じて 30 分未満では別の PC が回収しないこと。
+- **未決（利用者に伺う）**：30 分を「別の PC からの引き継ぎだけ」に使うか、「同じ PC の異常終了の後の再起動」にも使うか（後者だと、再起動してから最大 30 分は前の Run を回収できず、その間その会話の新しい `start` も `unrecorded` になる）（当時の記述。DR-A3-31 で、30 分を超えうる〔下限を過ぎ、その後の状態の読みで回収が成立するまで〕に改める）。旗を開ける前の実機確認の項目：更新が実際に 30 秒ごとに進むこと、アプリを閉じて 30 分未満では別の PC が回収しないこと。（適用範囲と再試行の後続の確認）同じ PC の異常終了後も、他 owner の回収下限は一律 30 分とし、帯の状態を読むときに間引いて 1 回再試行する（問 77-2、DR-A3-31 の Q4）。
 - **採用しなかった独立点検の指摘**：切替が並行したとき、旧 Run ID が新しい workspace の Native へ touch される（切替の coordinator の既存の設計。新しい DB に行が無ければ失敗して警告が 1 回出るだけ）。
 - **合格条件（試験で固定済み）**：30 秒ごとに全ての動いている Run を更新し、終端・中断済み・遷移中・切替中・旗が閉じているときは更新しない。周期が重ならない。1 つの Run の失敗が他を止めず、同じ失敗の警告は 1 回。対象が空でタイマーが止まる。`interruptSender` の中断の書込みが失敗しても更新しない。
 
+### DR-A3-31 PR 5（続ける／破棄）の設計：反証を受けた改訂と利用者の確認（2026-12-03）
+
+Mastra 担当の Claude の技術判断を、要件と合格条件の形で記録する。設計第 2 版（`a3-pr5-design-20261203.md`）に問 77・78 の回答を反映する。以前の DR にある回収下限の適用範囲と再試行の未決事項は、この DR の Q4 に従う。schema と公開 IPC の形は未確定。記録の旗と通知の旗は閉じたまま。実装は別 PR とする。
+
+- **利用者の確認済み**（引用は contracts の回答原文）：
+  - 旗を開ける順序（`7128aebe3`、問 70-1）：「PR 5 の画面と実機確認の後に開ける (推奨)」。
+  - 記録の待ち上限を決める進め方（`7128aebe3`、問 70-3）：「仮の値のまま開け、実機で測って確定 (推奨)」。
+  - 中断の理由語、ExecutionAuthority の A4a への先送り、記録対象の維持（`7128aebe3`、問 70-4）：「3 点とも推奨どおり (推奨)」。
+  - 同期フォルダの使い方と heartbeat（`962b218fa`、問 72-1）：「交互に使うだけ、案 1（心拍 30 秒・30 分） (推奨)」。
+  - PR 5 の画面（`962b218fa`、問 72-2）：「15 項目とも異議なし (推奨)」。
+  - 編集して再送と A/B の採用（`962b218fa`、問 72-3）：「同じ確認を出す (推奨)」。
+  - 4c の前提は DR-A3-28 の確認の範囲（`957be965e`、問 60）。A3 と Mastra の担当は contracts `0e953ba12`、問 59。
+  - 内部通信の一覧と区分（`0cdfb3490`、問 77-1）：「この一覧と区分でよい (推奨)」。
+  - 見える制限 2 点（`0cdfb3490`、問 77-2）：「2 点とも説明して進めてよい (推奨)」。
+  - 上限の決め方と保存範囲の拡大（`0cdfb3490`、問 77-3）：「(1)(2) とも推奨どおり (推奨)」。
+  - 公開版 MCP の方針（`0cdfb3490`、問 77-4）：「次の版で直し、リリースノートで知らせる (推奨)」。
+  - hidden の扱い（`e15480425`、問 78-1）：「その内容を露出した回は続けられない (推奨)」。
+  - PR 5 の細部 7 点（`e15480425`、問 78-2）：「7 点とも推奨どおり (推奨)」。
+  - PR 5 の技術判断 3 点（`e15480425`、問 78-3）：「3 点ともこのとおりでよい (推奨)」。
+
+- **担当と統合者の読み**（利用者の回答原文は上の引用。設計への反映は以下の各欄）：回収の 30 分は最後の活動更新から引き継ぎまでの下限とする。Q4 に従い同じ PC の異常終了後も適用し、帯の状態読みから間引いて再試行する。内部通信の契約変更は問 77-1、保存範囲の拡大は問 77-3(2) の範囲とする。公開版 MCP の対応は統合の範囲で扱う。
+
+- **反証を受けた採用事項**（設計第 2 版の第 1 節に問 77・78 の回答を反映）：
+
+  | 指摘                                         | 要件・合格条件                                                                                                                                                                                                                                                                                                                                                                                                                                       | 採用の理由                                                                                                                                                                                      | §5.1 との関係                                                                                          |
+  | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+  | P1 scope P1-1、P2 scope P2-1                 | `agent_run_resume`（新設案（現行コードに無い）） は start と同じ provider／model／endpointId の申告を取り、`resolveStartBinding` を再利用して providerId・modelId・endpointHash が行と一致するか判定する。再開 loop は申告値だけで送る。5-2b は model だけを変えても blocked。理由は既存の 7 語に写す（`endpoint_changed` の説明を「接続先または model」とする案）。                                                                                 | 現行の送信先は renderer が決める。model の変更を見落とすと確認済みの項目 12 を弱める。                                                                                                          | 範囲内の技術判断。hash の定義は担当の技術判断（案）。技術判断として扱うことは問 78-3(c) で確認済み。   |
+  | P1 lifecycle P1-1                            | 他 owner は一律 30 分。main が帯の状態読みで下限に達した非終端の行を見つけたときに、間引いて `recoverWorkspace` を 1 回呼ぶ。項目 8 の表示文言は旗の前に確定する。                                                                                                                                                                                                                                                                                   | 状態読みでの再試行が必要なのは、workspace を開いた時点では 30 分の下限に達していないことがあるため。すぐ再起動して開いたままなら帯が出ず、その会話の `start` は `unrecorded` のままになりうる。 | 確認済み（問 77-2、Q4）。                                                                              |
+  | P1 lifecycle P1-2                            | 再開した回の `timeout`／`provider_error`／`context_window_exceeded` を `interrupted` に戻し checkpoint を残す（Q16）。閉じる場合も少なくとも元の ID で user 行を保存する。5-2c は失敗しても依頼文が残ることを試験する。                                                                                                                                                                                                                              | DR-A3-28 の失敗語では `savesRows:false`。現行の `finishWithoutMessages` は checkpoint を消し、依頼文を失う。                                                                                    | 確認済み（問 78-3(a)、Q16）。                                                                          |
+  | P1 safety S-1、P2 scope P2-8                 | 破棄での途中返答の保存・保存の流し直し・再開の最終保存は元の assistant ID に `replaceReservedAssistant: true` で保存する（再開では `AssistantRowReservation` を `attempted=true` で作る方法もある）。空の予約行は残す。5-1f・5-1h・5-2c は流し直し・最終保存・途中返答・負け競合の 4 ケースを試験する。                                                                                                                                              | `create_codex_entry`／`create_snippet` の空の予約行で `addMessage` が衝突する。予約行は Codex／snippet の `source_chat_message_id` の親でもある。                                               | 範囲内の技術判断。保存の確認方法は確認済み（問 78-2(a)、Q8）。                                         |
+  | P2 scope P2-2・lifecycle P2-1・safety S-2    | renderer は `beginAgentToolTurn` の後、loop に入った直後に ack を出す。引き渡しの 15 秒は claim から ack まで（暫定。旗の前に確定）。claim の応答を失ったら renderer が同じ operationId の `closed(語)` で戻し、main のタイマーを保険にする。ack 後の生存は heartbeat が見る。                                                                                                                                                                       | provider の応答完了を待つと、健全な生成中の Run も `interrupted` に戻り、後続の `recordResponse` が拒まれる。                                                                                   | ack に置く判断は確認済み（問 78-3(c)）。待ち上限の値は旗の前に別に伺う。                               |
+  | P2 scope P2-3・P2-4                          | 5-0b の cts の純減と、5-0c の `resumeAgentRun`（新設案（現行コードに無い）） の置き場所・共有範囲の決定と抽出を分ける。配線は `chatStoreActions.ts`／各 actions の内側に置く。`chatStore.ts` を触る場合は同じ PR で同数を純減し、`--write-baseline` を行う。                                                                                                                                                                                         | `sendMessage` の closure は文脈・上限導出・保存・回収・終端を持つ。cts の余白と `chatStore.ts` の ratchet がある。                                                                              | 範囲内の技術判断。                                                                                     |
+  | P2 scope P2-5、P3 safety S-8                 | `idempotency_requests` の照会を Native N-5 に置く。domain・requestId・必要なら payload hash を受け、committed／not_found を返す。tool ごとの対応表、元の provenance ID と引数 digest の照合、失敗側 hook の確認を先に行う。15 本の writer が mutation と同じ tx で台帳に書くことを合格条件にする（未確認）。                                                                                                                                         | 5-3c の照会に Native の読み口が欠けていた。                                                                                                                                                     | 範囲内の技術判断。settle を旗の前に要求する点は確認済み（問 78-2(e)、Q12）。                           |
+  | P2 scope P2-6                                | 5-0a を 5-1e・5-2b・5-3a の前提にし、claim から終端までの受付・再入・取消・待ち上限・終了の証拠を §4 に記す。                                                                                                                                                                                                                                                                                                                                        | GDX-PRECHECK-001 は mutation の前に owner と lifecycle の記録を求める。                                                                                                                         | 範囲内の技術判断。防御に触れる下記 6 点は確認済み（問 78-3(c)）。                                      |
+  | P2 scope P2-7                                | 送信・再生成も、会話に保存してから中断した Run を破棄し、入口の操作に進む（Q9）。保存に失敗したら破棄に進まない。                                                                                                                                                                                                                                                                                                                                    | 送信が止まると破棄だけが済む場合がある。依頼文と保存対象の返答は会話に残る。                                                                                                                    | 確認済み（問 78-2(b)、Q9）。                                                                           |
+  | P2 lifecycle P2-2                            | renderer は resume の前に turn の admission を取る。main は claim 前に `assertAdmission`、claim から adopt までを 1 つの `scope.pending` に載せる。adopt 直前に admission・sender の生存・workspace を再確認し、失敗なら `interrupt_run`。同じ operationId の `closed`／`finalizing` と直列にし、新 command は tracked lane へ載せる。caller timeout は「不明」として status を読み直し、main の deadline 後に成立した claim は `interrupt` で戻す。 | `quiesce` は `scope.pending` を待つ。claim から adopt までを切替・終了・sender 喪失・Stop から追跡できるようにし、後着で checkpoint を失わない。                                                | 範囲内の技術判断。                                                                                     |
+  | P2 lifecycle P2-3                            | claim の SQL で `finalizing_target_*` を NULL にする。保存途中で止まった a' の判別には claim 前の N-1 の値か checkpoint の終端 phase を使う。                                                                                                                                                                                                                                                                                                        | 古い保存予定が残ると a' の判定を誤り、第 2 段が塞がる。                                                                                                                                         | 範囲内の技術判断。                                                                                     |
+  | P2 lifecycle P2-4・P3 scope P3-1・safety S-6 | N-0 の `agent_run_start` に任意の初期 checkpoint を渡し、同じ tx で step=1 まで書く。`deny_unknown_fields` と d.ts の再生成を含む。旧い step=0・resumable=1・interrupted の行は状態 e とし、破棄だけを出す。                                                                                                                                                                                                                                         | Native 呼出しが 2 回だと、間の crash や書込みと close の失敗で、破棄できない step=0 の running が残る。                                                                                         | 同じ tx にするのは範囲内の技術判断。開始の契約と W0 の保存範囲は確認済み（問 77-1・77-3(2)、Q1・Q6）。 |
+  | P2 lifecycle P2-5                            | 他 owner の `finalizing` も、下限を超え lock が取れれば `close_after_preserve`（新設案（現行コードに無い）） から `minActivityAgeSecs` つきの `finish_finalizing` を許す。`AGENT_RUN_ACTIVITY_TOO_RECENT` は「回収待ち」に写す。                                                                                                                                                                                                                     | 再起動後の行は他 owner なので、一律に操作を拒むと Stop の保存を流し直せない。                                                                                                                   | 範囲内の技術判断。下限の適用範囲は確認済み（問 77-2、Q4）。                                            |
+  | P2 safety S-3                                | adopt は N-2 の checkpoint と step を記録器に取り込む。再開→再中断→再々開を試験する。                                                                                                                                                                                                                                                                                                                                                                | `write_checkpoint` は全置換なので、引き継がないと 2 回目の中断で内容を失う。                                                                                                                    | 範囲内の技術判断。                                                                                     |
+  | P2 safety S-4                                | `unavailable`・`unverifiable`・読み失敗は `user_only`、中身なし・`restored_from_copy` は `none`。main は閉じる直前に scope を取り直し、増えれば `needs_preserve`（新設案（現行コードに無い））。`finish_replay`（新設案（現行コードに無い）） は scope にかかわらず user・assistant 両行を直前に照合する。                                                                                                                                           | 判定や読みが失敗した場合も fail-closed にし、流し直しでは保存の証拠を取る。                                                                                                                     | 範囲内の技術判断。                                                                                     |
+  | safety 1-2、5-2a                             | `judgeResume`（新設案（現行コードに無い）） は `decideCodexAiVisibility` を包み、その出力と露出の差分を判定する純関数とする。規則表を試験する。判定語 `blocked_hidden`・`unverifiable`・`unavailable` も新設案（現行コードの Run 判定に無い）。                                                                                                                                                                                                      | P-2 で規則が変わったばかりで、可視性の正本を使う。                                                                                                                                              | 範囲内の技術判断。hidden の扱いは確認済み（問 78-1、Q7）。                                             |
+
+- **採用した残りの P3**：
+  - scope P3-2：5-3d の `includeSourceBasis` は `recorded()` が真のときだけ有効にする。provider に渡す tool_result は byte 同一とし、共有の read core は Mastra 担当が parity を取る。
+  - scope P3-3：起動時 graph の予算を PR ごとに見積もり、5-1d・5-1g・5-1h(b) に前後の raw byte を記録する。
+  - scope P3-4・P3-5：語・真偽・件数だけの status と close は internal の前例で進めてよい（確認済み、問 77-1）。CLI・Codex App Server の「記録だけ」の行は落とす（確認済み、問 78-2(f)。Q13 は問 70-4 で回答済み）。
+  - scope P3-6・P3-7：checkpoint の byte 数は `length(CAST(checkpoint AS BLOB))` で測る。PR の依存、旗の前提、実通しのための seam を設計に含める。
+  - safety S-5・S-7：破棄で保存する user 行は通常保存と同じ引数を使う。破棄・流し直しの確認文は Q17 に従う。AI 監査（forward-only）と Chronicle の履歴は残る。破棄・流し直しでの `recordTimelapse` の扱いは未確認。
+  - safety S-9・S-10：写しから戻した行の `resumable=0`（`restored_from_copy`）は a' より先に表示する。帯・破棄・再開は legacy の行だけが対象。Mastra の finalizing の行き止まり・破棄の意味・再入の実証・旗 L・MP-9 は Mastra 担当のレーンで扱う。
+  - lifecycle P3：切替等の `closed` 前にも cut を流すか、adopt 時の旧 TrackedRun の退役、status の整理、claim 後が `running` 以外なら loop に入らないこと、`watchSender` の呼び手を 5-2b・5-3b の合格条件に含める。
+
+- **§5.1 の防御に関わる技術判断（確認済み、問 78-3(c)）**：
+  - claim 後の再読込で step・digest を照合し、判定が反転して `blocked_hidden` になったら `mark_not_resumable(hidden_source_read)` の後に `interrupt_run(renderer_lost)`。上限の導出は `min(保存値, 今の導出値)` とし、現在の導出値より緩めない。
+  - `endpointHash` は `providerId`、正規化した endpoint（scheme・小文字の host・port・path。資格情報と query を除く）、API 種別の canonical JSON の sha256 とする。保存するのは hash だけ。URL や key は保存・log ともに対象外。5-1c で host の大文字・末尾 slash・資格情報・query の扱いと、異なる接続先の識別を試験する。query は資格情報（例：`?key=`）を含みうる。含めると、key の差し替えだけで接続先が変わったと判定して再開を止め、資格情報由来の値も保存することになる。query を除くため、query で deployment を切り替える接続先（例：`api-version`）の差は検出できない。この限界は旗の前に提示する。query を除くのは、問 78-3(c) で接続先の識別値の定義を技術判断として扱うと確認された範囲での担当の判断。
+  - 引き渡しは loop 入口の ack で確認する。15 秒は暫定で、旗の前に別に伺う。ExecutionAuthority は問 70-4 のとおり A4a に先送りし、既存の gate を呼ぶ。`propose_setting_change`（effect=ui）は `run_app_command` と同じ「結果が分からない」とする。
+  - この 6 点は §5.1 の重要な変更（新しい契約・許可の変更）に当たらない技術判断として扱うことを確認済み（問 78-3(c)）。確認した actor・防御・受信先・受入れに重要な変更がある場合は、実装の mutation 前に改めて利用者の確認を得る。
+
+- **再開・破棄と Phase hidden の要件**：
+  - 破棄と保存の流し直しを先に作る。再開は応答前の回から始め、応答後の回は露出・台帳の選り分けが揃ってから扱う。W0 を最初の送信前、W1 を各応答後・tool 実行前に記録し、終端の W1 も `finalizing` より先に確定させる。claim 時に台帳の executionId と checkpoint を突き合わせ、不一致は `checkpoint_write_failed`。W0 に足す保存範囲は確認済み（問 77-3(2)、Q6）。
+  - main が本窓・sender・caller identity・workspace と会話の所属、Run の状態と保存済みかを照合し、現行の gate を通す。応答前の再開では checkpoint の応答・台帳・pending・claim 前の保存予定が空であることも確かめる。新しい operationId に束縛し直し、旧 capability を失効させる。再開後の新しい tool_use の発行元は main が受けた新しい応答（DR-A3-6、§5）。書換えと stage の旧呼出しは照会に限る。
+  - 破棄は main の保存計画を受けて元の ID で会話へ保存し、main が保存の証拠を照合してから閉じる。保存失敗時は破棄しない。再開時も元の ID・createdAt を使う。終端の証拠は保存した行と Native の状態。
+  - 露出の記録には項目 ID・版、適用 Phase の ID・版、tool または注入の経路を持たせる。注入した設定資料の保存は ID・版まで（本文なし。問 77-3(2)、Q6）。設計の「5-4 帰結」では、5-3d でこの記録を判定の入力に足す。応答を受けた後に中断した回も判定できるようになり、判定核は作り直さない。Phase の変更で親項目の版が上がらないため、親の版比較だけで判定しない。起点の場面を anchor にし、status・claim 前・claim 後の初回送信前・破棄の保存範囲を決める時点で判定する。判定と初回送信の間の hidden 化は原子的に閉じられない。
+  - 非公開になった項目または hidden になった Phase の内容を AI に露出した回（解除された項目または注入）は `blocked_hidden` とし、「続ける」を出さない。破棄はできる（確認済み、問 78-1、Q7）。露出した項目を公開していた Phase が外れた場合も `blocked_hidden` とする。公開 base の項目で tool の結果だけが露出し、その後 Phase だけが hidden になった回は続けられる（tool の結果には base の文しか出ていない）。露出した base 自体が hidden になった回は続けられない（`blocked_hidden`）。Phase の内容が露出しておらず、Phase だけが hidden になった場合も続けられる。注入記録や Codex の basis が足りないと `unverifiable`、一時的な読み失敗は `unavailable` として claim しない。削除や版の変更は結果の除外で扱う。「hidden にしてから削除した」履歴を判別できない限界は受け入れ済み（問 78-1）。画面では「項目または Phase」とする。
+  - 合格条件：未知の入力は続行に倒さない。`hidden_source_read` の永続化は claim を試みたときの `blocked_hidden` だけ。破棄は `continue`／`strip` のときだけ途中の返答を残す。tool_result の除外は tool_use との対を保って本文を固定文に置き換え、署名つき thinking は保持する。`unverifiable` の回を破棄するときは依頼文だけを残す。
+
+- **15 項目の対応表**（設計第 2 版の統合案 1-3）：他 owner の 30 分の下限と再試行は確認済み（問 77-2、Q4）。帯が出るまでの説明は状態読みと回収の成立を踏まえ、文言は旗の前に別に伺う。Q13 は問 70-4 で回答済み。改訂で 5-3c を 5-3c1・5-3c2 に分ける。
+
+  | 項目                                                              | 達成する PR              | PR 5 で満たせない・条件つきの点                                                                                                                                                                                                      |
+  | ----------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+  | 1 中断の表示、続ける／破棄、破棄前の確認、期限なし                | 5-1g、5-1f               | 異常終了後の帯は、項目 8 の下限と状態読みからの回収に従う（確認済み、問 77-2）。                                                                                                                                                     |
+  | 2 送信・再生成・削除・会話の消去で確認（問 72：編集再送、A/B も） | 5-1g                     | 送信・再生成は保存 → 破棄 → 入口の操作（確認済み、問 78-2(b)、Q9）。編集再送・A/B は同じ確認を出すことを確認済み（問 72-3）。各入口の処理は Q9 を参照。                                                                              |
+  | 3 破棄で途中の文を残す。非公開を読んだ回は依頼文だけ              | 5-1f、5-3d、5-3e         | 注入の記録を判定に使う。記録が足りず確かめきれない回は依頼文だけを残す（問 77-3(2)、Q6）。                                                                                                                                           |
+  | 4 変わった場面や項目は結果だけ外して AI に知らせる                | 5-3d、5-3e、5-3f         | basis の無い tool は常に外す（DR-A3-6:327）。                                                                                                                                                                                        |
+  | 5 承認待ちで中断した回は承認カードを出し直す                      | A2                       | **PR 5 では満たせない。** 問 72-2 の確認後に分かった範囲の違い。                                                                                                                                                                     |
+  | 6 続けられない回（hidden・復元）                                  | 5-1g                     | 非公開の項目または hidden の Phase の内容を露出した回は破棄を選べる（問 78-1）。                                                                                                                                                     |
+  | 7 落ちる直前の生成は消え、費用は再発生                            | 5-2c、5-3b               | —                                                                                                                                                                                                                                    |
+  | 8 同期フォルダでは検出が遅れる                                    | 5-1g、5-1i、5-4          | 同じ PC の異常終了後も他 owner の回収下限は一律 30 分（問 77-2）。30 分の下限を過ぎた後、帯の状態を読むときに間引いて 1 回再試行し、回収が成立してから帯が出る。帯が出るまでの待ちは 30 分を超えうる。文言の確定は旗の前に提示する。 |
+  | 9 確かめきれない回は依頼文だけ残す                                | 5-1f                     | —                                                                                                                                                                                                                                    |
+  | 10 会話・全履歴の削除                                             | 5-1g                     | 確認文は「会話と中断した実行は残しません」に限る（問 78-3(b)）。cascade は migrate.rs:4898-4903（調査）。                                                                                                                            |
+  | 11 保存できなかった回と Mastra は続けられない                     | 5-1g                     | —                                                                                                                                                                                                                                    |
+  | 12 接続先・model・license 等の変化は再開せず理由を出す            | 5-1c、5-2b               | endpointHash の定義は技術判断（6 節の 5-1c）。                                                                                                                                                                                       |
+  | 13 書換えは再実行せず、反映有無を AI に伝える                     | 5-3c1、5-3c2、5-3e、5-3f | **settle が旗の前の必須（確認済み、問 78-2(e)、Q12）。**                                                                                                                                                                             |
+  | 14 承認を 30 分待つと中断、後から承認                             | A2                       | **PR 5 では満たせない。** 問 72-2 の確認後に分かった範囲の違い。                                                                                                                                                                     |
+  | 15 保存の途中で落ちた回は「途中で止まりました」                   | 5-1h、5-3a               | 完了系の予定の回だけが実際に出る。失敗系の語は `finalizing` を通らない（agentRunStopReason.ts。確認）。問 72-2 の確認後に分かった範囲の違い。                                                                                        |
+  - 項目 5・14 は A2 の実接続側（[Gate A の A2 判断記録](gate-a2-approval-decisions.md)）で、項目 15 は完了系の予定の回のみ。問 72-2 の確認の後に分かった範囲の違いで、利用者にはまだ個別に提示していない。旗の前に提示する。
+
+- **PR の列と依存**（設計第 2 版の第 2 節）：
+  - 先行・並行可能：5-0a（本 DR）、5-0b（cts の純減）、5-0c（`resumeAgentRun` の配置と共有範囲）、5-1a（N-1・N-2 と byte 数）、5-1a'（claim の `finalizing_target_*` の消去と N-0 の初期 checkpoint を小さく分ける）、5-1c（endpointHash と `resolveStartBinding`、model 比較を含む、呼び手 0）、5-2a（`judgeResume`、呼び手 0）。
+  - Q1 は確認済み（問 77-1）。依存に従って進めてよい：5-1b（Native の上限 N-3 と main の同じ定数。暫定値で merge 可能、Q5）、5-1d（契約の殻。wire・parser・区分・lane・wrapper。語・真偽・件数だけの status と close は internal の前例に従う）、5-1e（W0 を Native の同じ tx で step=1 まで）、5-1f（status・content・close、他 owner の finalizing の例外、fail-closed と予約行）、5-1g（帯・確認・入口）、5-1h（保存の流し直しと `replaceReservedAssistant`。語なしの出口は Q11）、5-2b（再開の main）。
+  - 新設・分割：5-1i（回収の再試行。依存する Q4 は確認済み、問 77-2）、5-3c1（Native N-5 の照会）、5-3c2（settle の配線）。5-2b・5-2c・5-3a〜g・5-4 は統合案の順とし、反証の反映を合格条件に加える。
+  - 依存：5-0a → 5-1e・5-2b・5-3a。5-0b → 5-0c → 5-1e・5-2c・5-3b。5-1a・5-1a'・5-1c → 5-1e・5-2b。5-1a → 5-1b → 5-1e。Q1 → 5-1d → 5-1e → 5-1f → 5-1g・5-1h・5-2b。
+  - 合格条件：docs を除く open 4 本の枠で、依存のない 5-0b・5-1a・5-1c・5-2a から 1〜2 本ずつ出す。docs を除き約 20 本。各 PR は旗を閉じた状態で単独で merge できる形とする。
+
+- **利用者に提示する制限**（設計第 2 版の第 7 節）：1・2 は、画面で説明したうえで進めることを利用者が承認済み（問 77-2）。画面の文言は旗の前に別に伺う。
+  1. 記録されない回では AI の書換え tool が出ない（Q3）。
+  2. 同じ PC でも異常終了後の回収は最後の活動更新から一律 30 分を下限とし、下限を過ぎた後の帯の状態読みで間引いて 1 回再試行する。回収が成立するまではその会話の送信が記録されず、書換え tool が出ない（Q4）。
+     - 問 77-2 で示したのは、同じ PC の場合も一律 30 分の待ち。帯は下限後の状態読みで回収が成立してから出るため、実際には 30 分を超えうる。文言の確定は旗の前に提示する。
+  3. lease の保持中は受付が閉じ、書換え tool も出ない（DR-A3-28）。
+  4. 最初の checkpoint が書けなかった回は従来どおり停止として保存され、続ける／破棄の対象にはならない。
+  5. 注入の記録を含め、露出の判定に必要な記録が足りない回は続けられない（Q6）。
+  6. 担当の案（利用者の確認前）：編集再送・user 行の削除では、途中の返答は会話に残らない。
+  7. 保存の後・破棄の前に落ちると「内容は会話に残っています」の帯が出る。
+  8. CLI・Codex App の回は帯が出ず、「記録だけ」の行は設けない（確認済み、問 78-2(f)）。
+  9. 承認カードの再表示は A2 の実接続で扱う。`ask_user` の質問は Q10 に従って再表示する。
+  10. mobile の帯は PR 5 の範囲外（確認済み、問 78-2(g)、Q14）。
+  11. 切替・close の確認文は、記録された回では保存しないため変わる（DR-A3-29）。
+  12. lock file が owner ごとに増える。同期フォルダでは他の端末へ同期される。片付けは未決。
+  13. 項目 5・14 は A2、項目 15 は完了系の予定の回のみ。問 72-2 の確認の後に分かった範囲の違いで、利用者にはまだ個別に提示していない。旗の前に提示する。
+
+- **設計の問いへの回答**（Q は設計第 2 版の番号）：
+  - **Q1 内部通信の本数・区分（確認済み、問 77-1）。** `start` の `userMessage` 同梱、本文を受ける `agent_run_checkpoint`、平文を返す `agent_run_interrupted_content`、`agent_run_resume`、語・真偽・件数だけの status と close。画面と main の内部通信で、status と close は `agent_run_notify` と同じ internal の扱い。checkpoint・content・resume・status（`agent_run_interrupted_status`）・close（`agent_run_close_after_preserve`）の通信名は新設案（現行コードに無い）。
+  - **Q3 見える制限（確認済み、問 77-2）。** 中断した回がある、記録が間に合わない、受付が閉じている場合など、記録されない回では書換え tool を出さない。
+  - **Q4 回収の下限の適用範囲・再試行（確認済み、問 77-2）。** 最後の活動更新から他 owner 一律 30 分とし、同じ PC の異常終了後にも適用する。帯の状態を読むとき、他 owner の非終端の行が下限に達していれば、間引いて `recoverWorkspace` を 1 回呼ぶ。帯はその状態読みで回収が成立してから出るため、待ちは 30 分を超えうる。
+  - **Q5 checkpoint・台帳・resolution の上限の決め方（確認済み、問 77-3(1)）。** AI の文脈の窓の 30% から導き、実測を添えて旗の前に提示する。5-1b は暫定値で merge 可能。上限超過時は続行不可となり、生成と会話保存は続く。
+  - **Q6 checkpoint の保存範囲の拡大（確認済み、問 77-3(2)）。** 作者の入力と同じ turn の入力（`mentionedCodexIds`・`commandInstruction`・起点の場面 ID・loop 外の計数〔research・UI 操作・IR〕）と、AI に最初に渡した設定資料の ID・版（Codex の entry・適用 Phase。本文なし）を途中経過に足す。
+  - **Q7 hidden の扱い（確認済み、問 78-1）。** 非公開の項目または hidden の Phase の内容を AI に露出した回（解除された項目または注入）は続けられず、破棄はできる。「hidden にしてから削除した」履歴の検出不能は受け入れ済み。画面では「項目または Phase」とする。
+  - **Q8 保存済みの確認（確認済み、問 78-2(a)）。** 本体の内部で返答が空でないかを確認し、真偽だけを返す。会話の本文は読み口から渡さない。設計第 2 版の述語 `m.content<>'' OR m.metadata IS NOT NULL` のうち、返答が空で metadata だけがある行を保存済みと扱えるかは未確認。
+  - **Q9 入口別の破棄の順序。** 送信・再生成は問 78-2(b) で確認済みで、「保存→破棄→入口の操作」の順。確認後に送信が止まると破棄だけが済む場合がある。依頼文と保存対象の返答は会話に残る。
+    - 編集再送・A/B は確認を出すことまで確認済み（問 72-3）。編集再送・user 行の削除で途中の返答を残さない扱いと、A/B や帯の「破棄」を含む各入口の個別の保存範囲・処理順は担当の案（利用者の確認前）。
+    - 設計第 2 版の Q9 改訂案は送信・再生成を開始と同じ tx で置換する案 B としたが、問 78-2(b) に従い保存 → 破棄 → 入口の操作に改める。
+  - **Q10 `ask_user` の再表示（確認済み、問 78-2(c)）。** checkpoint に質問を持たせる。PR 5 の最初の merge の条件にはしない。
+  - **Q11 語なしの出口。** 画面が回を手放す場合は「中断」として記録し、「続ける／破棄」を選べる。挙動は問 78-2(d) で確認済み。通知語 `abandoned` を `AGENT_RUN_STOP_WORDS` に足し、`closed(abandoned)` を受けた main が既存の理由語 `renderer_lost` で `interrupted` に写す形は、担当の技術判断（案）。
+  - **Q12 legacy の台帳の settle（確認済み、問 78-2(e)）。** 旗を開ける前の必須とする。
+  - **Q14 PR 5 の画面の範囲（確認済み、問 78-2(g)）。** 会話一覧の「中断」印、作品全体の一括破棄、mobile の帯、回収待ちの注記は PR 5 に含めない。
+  - **Q16 再開後の provider 失敗（確認済み、問 78-3(a)）。** `interrupted` に戻し、依頼文を失わないよう checkpoint を保持する。
+  - **Q17 破棄・流し直しの確認文（確認済み、問 78-3(b)）。** 「会話と中断した実行は残しません」に限る。AI 監査と Chronicle の履歴は残る。
+
+- **利用者に伺う点**（旗の前に別に伺う）：
+  - **回答待ち（Q15）**。旗を開ける許可、実際の AI 提供元での確認、旗 L（Mastra）との関係。隔離環境（local-ci-xvfb）と利用者の実機の結果を添える。実 provider は評価用の合成会話だけを対象に Anthropic API を優先する案で、送信先・内容・費用上限を添える。旗 L と同時に開け、片方だけの状態では本文を記録しない案。
+  - **回答待ち（値の確定）**。待ち上限と、checkpoint・台帳・resolution の具体の上限、cut の頻度。保存の上限は窓の 30% から導き、実測を添えて旗の前に提示する。記録の待ち上限の確定は実機で測るという問 70-3 の進め方に従う。
+  - **回答待ち（画面）**。PR 5 の画面の文言の確定。項目 8 の説明とその置き場所を含む。
+  - **回答待ち（統合の範囲）**。公開版 MCP のリリースノートの文面、版の作成と公開。次の版で対応する方針は問 77-4 で確認済み。
+
+- **旗を開ける前提**（旗を開ける許可は Q15）：
+  - 必須 PR は 5-0a〜c、5-1a〜i、5-2a〜c、5-3a（W1。終端の応答の cut を含む）、5-3c1・5-3c2（legacy の書換え台帳の settle。問 78-2(e) で確認済み）、5-4。5-3a と 5-3c1・5-3c2 は応答後の再開の有無にかかわらず必須。W1 が無いと、保存の途中で落ちた回（a'）の最終応答を失う。
+  - 5-3e・5-3f は応答後の再開を含める場合に揃える。5-3g は `ask_user` の扱いに従い、確認済みの Q10 に沿って途中経過（checkpoint）に質問を持たせ、再表示する。
+  - 設計第 2 版の冒頭（61 行）は 5-3a・5-3c1・5-3c2 も条件つきに読め、PR 分割表（154 行）は 5-4 の依存を「全部」としている。ここでの旗の前提は同版末尾の記述（818〜828 行）に従う。
+  - PR 5 で満たす項目が揃い、`undecided` が 0 件で、記録と通知の 2 つの旗が同時にしか反転しない。見える制限を提示する。
+  - 5-4 で回収下限を配線し、実 Native の A→B→A を検証する。起動量と書込み時計を測る。製品の `createAgentRunRecording` と `resolveStartBinding` を接続し、旗 L との関係を確認する。
+  - 合格条件：画面と実機で、process の kill → 再起動 → 帯 → 続ける／破棄、切替・close 後の帯、heartbeat の 30 秒更新、別の PC でも同じ PC の異常終了後でも 30 分未満では回収せず、下限に達した後の帯の状態読みで回収を再試行することを確かめる。問 70-1 の順序に従う。
+
+- **手元で確かめられないもの・CI に任せるもの**：
+  - 実 `.node` の `agent-runs.test.mjs` と main の `*.pipeline.spec.ts`、3 OS の lock と `File::try_lock`（同期フォルダを含む）、`napi:build` の d.ts 再生成、実 main の書込み IPC の往復、共有の読み core の Mastra parity は CI で確認する。手元の旧い `.node` は証拠に使わず、pipeline spec の `.node` の path は部品から組み立てる。AI 指示変更の全 suite は hosted の `canonical-ci.yml`。Full と merge 前の 36 時間以内の nightly `ci.yml` の成功確認は実装 PR 側で扱う。手元の実装検証は対象 crate 全件と clippy を含む。
+  - 旗を開けた renderer→main の実通しは、CI と試験用の seam で補う案。`narrativeMaintenanceCiSeam` の前例を参照し、旗の同時反転の静的試験と整合させる。kill → 再起動後の帯、実機での heartbeat と実 provider は実機側の確認項目。再開前後の文脈の大きさは mock provider で決定的に測り、Anthropic 実測は別に確認する。
+  - 未測定：大きい checkpoint の JS→serde_json 変換と IPC 遅延、全体上書きの書込み量と WAL の伸び、書込み時計の bump による NIR-1 再検証（DR-CP4-V-6）への影響。電源断で最後の checkpoint と台帳が一緒に失われうる点は推測。provider ごとの署名の必須性、台帳上限超過時の capability の扱いは未確認。
+  - 本文書の合格条件：利用者の回答を原文と照合し、設計への反映と旗の前に別に伺う点を記録し、§4 の表を同期する。
+
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 
-| 場面                   | 持ち主                                            | 受付を閉じる点                                                                                    | 取り消し                                      | 待ちの上限                              | 終わった証拠                          | 再起動の後                                  |
-| ---------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------- | --------------------------------------------- | --------------------------------------- | ------------------------------------- | ------------------------------------------- |
-| Run の開始の記録       | main（port）                                      | admission の後、transport の前。active が 1 つあれば拒む                                          | なし                                          | 同期                                    | 行の作成                              | 回収の対象                                  |
-| 台帳の書込み           | main                                              | provider の応答の受信時。書けなければ変更系を実行しない                                           | —                                             | 同期                                    | 台帳の行                              | 残る                                        |
-| checkpoint の書込み    | 画面の loop → IPC → main                          | 終端の後は拒む。束縛や台帳と合わなければ拒む                                                      | 失敗したら `resumable` を偽にし、生成は続ける | 同期（枠を待たない）                    | 戻り値と `checkpoint_step`            | 残る                                        |
-| 活動の更新（DR-A3-30） | main（recorder のタイマー）                       | 動いている Run だけ。遷移中・中断を試みた Run・切替中・forgetAll 後・旗が閉じているときは触らない | なし（`stop()` でタイマーを止める）           | 30 秒ごと。前の周期が終わるまで重ねない | なし                                  | —（再起動で止まる。別の PC は 30 分で回収） |
-| Interaction を開く     | 経路の owner（legacy は画面→IPC、Mastra は main） | Run が終端なら拒む。pending は 1 件                                                               | Run の終端で `cancelled`                      | live の期限のまま（legacy は無し）      | 行の状態                              | pending のまま残り、再表示する              |
-| 回答の受理（live）     | 経路の owner、記録は main                         | 受理の前に OCC で pending を消費                                                                  | 二重・遅い回答は拒む                          | 即時                                    | 戻り値と行の状態                      | —                                           |
-| 同じ起動の中の中断     | main の見張り                                     | 当たった時点で transport と tool を止める                                                         | transport の abort                            | 既存の上限（切替 30 秒、quit 5 秒）     | transport の終端の後に `interrupted`  | 残る                                        |
-| 回収                   | main（workspace を開いた後）                      | lock が取れた owner の行だけ                                                                      | —                                             | 開く処理の中で有限                      | 更新した件数                          | —                                           |
-| 途中再開の門           | main                                              | 状態を変えない                                                                                    | —                                             | 即時                                    | 門の結果                              | —                                           |
-| 途中再開の claim       | main                                              | 門の後、OCC で 1 つだけ勝つ。active が 1 つあれば拒む                                             | —                                             | 即時                                    | 行の `execution_owner` と version     | —                                           |
-| finalizing と終端      | main と画面                                       | `finalizing` を CAS で 1 つだけ取る                                                               | —                                             | 同期                                    | 保存した message と `terminal_reason` | `finalizing` は回収で判定                   |
-| 破棄                   | 作者 → main                                       | `interrupted` だけ                                                                                | —                                             | 即時                                    | `discarded` と checkpoint の削除      | —                                           |
-| backup                 | main の自動 backup                                | 写しの slim で checkpoint を空にする                                                              | —                                             | 既存                                    | 写しの列が空                          | 戻すと続けられない                          |
-| detach（R1）           | 画面の projection                                 | —                                                                                                 | 配信だけ止める                                | 即時                                    | なし（実行は続く）                    | —                                           |
-| cancel（R1）           | main（abort の command）                          | 終端の後は no-op                                                                                  | provider と process の停止                    | 既存の SIGTERM→SIGKILL                  | result の終端                         | —                                           |
+| 場面                   | 持ち主                                            | 受付を閉じる点                                                                                    | 取り消し                                          | 待ちの上限                                 | 終わった証拠                          | 再起動の後                            | retry・再入・待ち上限・timeout の持ち主                                                                                                                                                        |
+| ---------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------------------- | ------------------------------------------ | ------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Run の開始の記録       | main（port）                                      | admission の後、transport の前。active が 1 つあれば拒む                                          | なし                                              | 同期                                       | 行の作成                              | 回収の対象                            | main の port                                                                                                                                                                                   |
+| 台帳の書込み           | main                                              | provider の応答の受信時。書けなければ変更系を実行しない                                           | —                                                 | 同期                                       | 台帳の行                              | 残る                                  | main                                                                                                                                                                                           |
+| checkpoint の書込み    | 画面の loop → IPC → main                          | 終端の後は拒む。束縛や台帳と合わなければ拒む                                                      | 失敗したら `resumable` を偽にし、生成は続ける     | 同期（枠を待たない）                       | 戻り値と `checkpoint_step`            | 残る                                  | renderer が差分、main が受付                                                                                                                                                                   |
+| 活動の更新（DR-A3-30） | main（recorder のタイマー）                       | 動いている Run だけ。遷移中・中断を試みた Run・切替中・forgetAll 後・旗が閉じているときは触らない | なし（`stop()` でタイマーを止める）               | 30 秒ごと。前の周期が終わるまで重ねない    | なし                                  | 再起動で止まる。他 owner は一律 30 分 | main の recorder。周期は重ねない                                                                                                                                                               |
+| Interaction を開く     | 経路の owner（legacy は画面→IPC、Mastra は main） | Run が終端なら拒む。pending は 1 件                                                               | Run の終端で `cancelled`                          | live の期限のまま（legacy は無し）         | 行の状態                              | pending のまま残り、再表示する        | 経路の owner                                                                                                                                                                                   |
+| 回答の受理（live）     | 経路の owner、記録は main                         | 受理の前に OCC で pending を消費                                                                  | 二重・遅い回答は拒む                              | 即時                                       | 戻り値と行の状態                      | —                                     | 経路の owner                                                                                                                                                                                   |
+| 同じ起動の中の中断     | main の見張り                                     | 当たった時点で transport と tool を止める                                                         | transport の abort                                | 既存の上限（切替 30 秒、quit 5 秒）        | transport の終端の後に `interrupted`  | 残る                                  | main の見張りと切替・quit の呼び手                                                                                                                                                             |
+| 回収                   | main（workspace を開いた後）                      | lock が取れた owner の行だけ                                                                      | —                                                 | 開く処理の中で有限                         | 更新した件数                          | —                                     | workspace open の呼び手                                                                                                                                                                        |
+| 途中再開の門           | main                                              | 状態を変えない                                                                                    | —                                                 | 即時                                       | 門の結果                              | —                                     | main。再試行は作者の操作                                                                                                                                                                       |
+| 途中再開の claim       | main                                              | 門の後、OCC で 1 つだけ勝つ。active が 1 つあれば拒む                                             | —                                                 | 即時                                       | 行の `execution_owner` と version     | —                                     | main。PR 5 の再入は下記                                                                                                                                                                        |
+| finalizing と終端      | main と画面                                       | `finalizing` を CAS で 1 つだけ取る                                                               | —                                                 | 同期                                       | 保存した message と `terminal_reason` | `finalizing` は回収で判定             | main と画面                                                                                                                                                                                    |
+| 破棄                   | 作者 → main                                       | `interrupted` だけ                                                                                | —                                                 | 即時                                       | `discarded` と checkpoint の削除      | —                                     | 作者の操作と main                                                                                                                                                                              |
+| backup                 | main の自動 backup                                | 写しの slim で checkpoint を空にする                                                              | —                                                 | 既存                                       | 写しの列が空                          | 戻すと続けられない                    | main の自動 backup                                                                                                                                                                             |
+| detach（R1）           | 画面の projection                                 | —                                                                                                 | 配信だけ止める                                    | 即時                                       | なし（実行は続く）                    | —                                     | 画面                                                                                                                                                                                           |
+| cancel（R1）           | main（abort の command）                          | 終端の後は no-op                                                                                  | provider と process の停止                        | 既存の SIGTERM→SIGKILL                     | result の終端                         | —                                     | main                                                                                                                                                                                           |
+| 4c 開始・終端の通知    | renderer notifier と main route                   | 同じ sender・operationId で直列。静止中は admission で拒む                                        | caller timeout で drain を解放                    | DR-A3-28・29 の暫定値                      | route の結果と保存・終端の行          | 未完は回収                            | renderer notifier が会話ごとに再送と待ちを管理し、main route が deadline と冪等を管理。tracked lane の caller が timeout を持つ。                                                              |
+| 4c 切替の lease        | main の切替 coordinator                           | `beginSwitch` で閉じる。先行の調整を待つ                                                          | dispatch 前の例外は `resume(false)`               | DR-A3-28 の暫定値                          | snapshot と lease の解放              | 残った Run は回収                     | main coordinator が待ち・取得・解放と後着を管理し、snapshot は切替の判定が持つ。`unknown` の保持は後の切替で再判定する。                                                                       |
+| 4c 自分の owner の回収 | main の recorder                                  | workspace open 後。駆動中・登録前・`interrupted` を除く                                           | 切替中・workspace 変更は skip                     | open の呼び手が有限に待つ                  | 更新結果と保存の証拠                  | 証拠がなければ次の open               | open の呼び手が待ちを持ち、recorder が対象を再確認する。保存の証拠が無い finalizing は次の open で再試行。                                                                                     |
+| PR 5 再開の claim      | renderer が受付、main が claim                    | 門と admission の後。OCC・requestId で冪等                                                        | 後着 claim は interrupt                           | main deadline と caller timeout            | owner・version・status                | 中断した状態から再照合                | main が deadline・直列化と後着の interrupt を持つ。renderer の tracked lane は timeout を「不明」にして status を読み直す。                                                                    |
+| PR 5 adopt             | main の recorder                                  | adopt の直前に認可・sender の生存・workspace を再確認し、条件を満たさなければ拒む                 | 失敗・sender 喪失で interrupt                     | 個別の時間上限は未確認                     | 新 operationId と引継ぎの step        | checkpoint が残る                     | main が claim から adopt までを 1 つの `scope.pending` で追跡し、旧 TrackedRun を退役させる。                                                                                                  |
+| PR 5 引き渡し確認      | renderer が ack、main が待つ                      | ack を受理した時点、または待ち期限に達した時点                                                    | 応答喪失は `closed(語)`                           | claim から ack まで暫定 15 秒              | ack、以後は heartbeat                 | 未確認の Run は中断に戻す             | renderer は `beginAgentToolTurn` 後の loop 入口で ack を送る。main が ack のタイマー、renderer が応答を失った時の `closed` を持つ。ack 後は heartbeat。                                        |
+| PR 5 再開の loop       | renderer の turn、記録は main                     | 採用済みの `running` に限り、旧 operationId の差分を拒む                                          | Stop・切替・sender 喪失                           | ack 後は既存の上限                         | checkpoint の step                    | 中断時は帯で再選択                    | renderer が turn の取消を持ち、main が新 operationId で cut を照合する。生存は heartbeat。                                                                                                     |
+| PR 5 再開の終端        | renderer が保存、main が照合                      | 同じ operationId の通知と直列。終端後の差分は拒む                                                 | `closed(abandoned)`・再開後の provider 失敗は中断 | 有限の通知待ちと caller timeout            | 保存の証拠と終端の行                  | 中断なら checkpoint が残る            | 通知の待ちと冪等は 4c。画面が手放した回は main が既存の理由語で中断に写す。provider の失敗時は checkpoint を保持する。                                                                         |
+| PR 5 帯の状態読み      | renderer が読み、main が判定                      | 未確認                                                                                            | timeout は「不明」                                | tracked lane の caller timeout             | status の応答                         | 会話を開いた後に読み直す              | 会話読込・open・turn／再開／破棄の応答後に renderer が状態を読む。main は回収の再試行を判断する（問 77-2）。帯は 30 分の下限経過後の状態読みで回収が成立してから出る。待ちは 30 分を超えうる。 |
+| PR 5 回収の再試行      | main（帯の状態読み）                              | 他 owner の非終端の行に限り、最終活動から 30 分を過ぎて lock が取れれば回収する                   | 具体の取消条件は未確認                            | 待ち上限の具体値は未確認。旗の前に別に伺う | recoverWorkspace の結果               | workspace open 時の回収               | main が、帯の状態を読むときに間引いて `recoverWorkspace` を 1 回呼ぶ（問 77-2）。                                                                                                              |
+| PR 5 保存の流し直し    | renderer が保存、main が照合                      | `finish_replay` は両行の証拠。他 owner は下限と lock                                              | 保存失敗なら閉じない                              | tracked lane の caller timeout             | 保存の両行と終端の行                  | 未完なら再照合                        | renderer が保存と同一 ID の再試行、main が scope の再判定と終了を持つ。timeout は status を読み直す。                                                                                          |
+| PR 5 破棄              | 作者の確認、renderer と main                      | 保存計画と証拠を照合後に閉じる。送信・再生成の入口操作は破棄の後（問 78-2(b)）                    | 保存失敗なら破棄しない                            | tracked lane の caller timeout             | `discarded` と保存の証拠              | 完了前なら帯で再照合                  | renderer が確認を出し、送信・再生成では保存 → 破棄 → 入口の順で進める。main が保存を照合して破棄する。timeout は status を読み直す。                                                           |
+
+4c の待ち上限は DR-A3-28・29 の仮置きに従う。PR 5 の新しい待ち上限は暫定。旗の前に確定し、記録の待ち上限の実機での確定は問 70-3 の方針に従う。
 
 ## 5. 脅威モデルへの影響
 
@@ -868,9 +1031,9 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
   - 書いた時点で hidden のものは入らない。後から hidden にした項目を読んでいた Run は、途中再開しない。
 - **新しい authority**：
   - Run・Interaction・checkpoint・台帳の Native の表。
-  - 台帳の tool_use から、main が読む tool の capability を発行し直す信頼の境界。
+  - tool_use の信頼の境界。capability の発行は、main が provider の応答を受けた時点。再開後の新しい tool_use も同じ。台帳から capability を発行し直す経路は置かない（DR-A3-6）。
     - 台帳は、main が見た provider の応答だけから作る。
-    - 変更系は再実行しない。
+    - 読む tool は台帳の `tool_call_id` で capability なしに再実行する。Gate A の前は変更系と stage を再実行せず、台帳の元の provenance と requestId で結果を照会する。
   - 保存した resolution は、認可に使わない。
 - **送り直しの安全**：門（license、policy、egress、route、endpoint）を通し、選り分けを行ってから送る。
 - **W12 と DR-MP5-11**：
@@ -880,7 +1043,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
 - **legacy の経路の脅威モデル**：W12 は Mastra の経路の行。legacy の checkpoint の行は、ADR 007 の追補に書く。
 - **ADR の追補**（docs の PR に入れる）：
   - ADR 007 §4・§5：直列化した continuation の契約を足す。§4 の最後の文は、この導入を許している。
-  - ADR 008 §4：capability の発行の時点に、「台帳の tool_use から、読む tool の再実行に限って発行し直す」を足す。
+  - [ADR 008 の追補（2026-11-27）](../adr/008-agent-default-mode-and-write-approval.md)：§4 の capability 発行の時点を維持する。台帳からの再発行経路は置かず、読む tool は capability なしで再実行できる。
 - **suspend の snapshot**：Mastra の workflows store は永続化しない（変えない）。
 
 ### 5.1 脅威モデルの確定（2026-11-27、AskUserQuestion。GDX-PRECHECK-001）
@@ -1148,10 +1311,11 @@ PR 5 の画面を作る前に、次をユーザーに見せる。
 1. **中断の表示**：起点の会話に「中断」と、「続ける」「破棄」の操作を出す。破棄の置き場所と文言を見せる（統合者の注 1）。
 2. **新しく送るとき**：中断した実行がある会話で、送信・再生成・message の削除・会話の消去をすると、確認が出る。「中断した実行を破棄して進めますか」。
 3. **続けられない場合**（「続けられない」とその理由を出す）：
-   - 中断の間に hidden にした項目を、その実行が読んでいた。
+   - 中断の間に非公開にした項目または hidden にした Phase の内容を、その実行が AI に露出していた（解除された項目または注入）。「続ける」は出さず、破棄はできる。画面では「項目または Phase」とする（問 78-1）。
+   - 公開 base の項目で tool の結果だけが露出し、その後 Phase だけが hidden になった回は続けられる（tool の結果には base の文しか出ていない）。露出した base 自体が hidden になった回は続けられない（`blocked_hidden`）。
    - backup、復元の前の退避、migration の前の snapshot から戻した。
    - 途中の状態を書けなかった。
-   - CLI、Codex App Server の実行。
+   - CLI、Codex App Server の実行。（問 78-2(f) で、これらの「記録だけ」の行は落とす＝PR 5 の帯の対象外。DR-A3-31）
    - 当面の Mastra の経路。
 4. **再開を止める場合**：再開の門で止まったときは、理由を出す。後で再試行できる。
    - endpoint や model が変わっていた。
@@ -1159,7 +1323,7 @@ PR 5 の画面を作る前に、次をユーザーに見せる。
 5. **落ちる直前の生成**：途中まで出ていた出力は消え、最後の切れ目からやり直す。provider への送信と費用は、もう一度かかる。
 6. **実行中だった変更系の tool**：再実行しない。AI には、commit 済みか未実行かを伝える。`run_app_command` などは「結果が分からない」と伝える。
 7. **中断の間に変わった場面や項目**：その結果だけを外して、AI に知らせる。
-8. **同期フォルダの上の workspace**：中断の検出が遅れることがある（最長で既定 24 時間）。
+8. **同期フォルダの上の workspace**：中断の検出が遅れることがある。別の PC からの引き継ぎの下限は案 1 の 30 分（旧：24 時間。DR-A3-30 / 問 72 で 30 分に）。同じ PC の異常終了後も、他 owner の回収は最後の活動更新から一律 30 分を下限とする。30 分の下限を過ぎた後、帯の状態を読むときに間引いて 1 回再試行し、回収が成立してから帯が出る。帯が出るまでの待ちは 30 分を超えうる（DR-A3-31 の Q4、問 77-2）。文言の確定は旗の前に提示する。
 9. **承認待ちで中断した実行**（問 22・23）：再開すると、承認のカードを起点の会話に出し直す。承認すると、main が確かめ直してから書き換える。年表の承認のカードも同じ。
 
 ### 回答（2026-11-27、AskUserQuestion）
@@ -1170,12 +1334,12 @@ PR 5 の画面を作る前に、次をユーザーに見せる。
 - 3 点とも第 3 版の設計（DR-A3-6・DR-A3-7）と同じ。
 - 破棄の置き場所と文言（1）は、画面の PR の前に、改めて画面の形で見せる。
 
-### 提示（2026-11-28 20:31、利用者向けの本文。返事はまだ無い）
+### 提示（2026-11-28 20:31、利用者向けの本文。当時は返事待ち。問 72-2 の回答は DR-A3-31）
 
 11-27 の本文では一部しか示していなかった。11-28 の昼に「提示は PR 5 の条件」と伝えたのは、この文書の冒頭（PR 4・5）と食い違っていた。次の 15 項目を示した。
 
 - 回答済みの点（確認として再掲）：中断の帯と呼び方・置き場所・破棄の確認、期限なし。新しい送信・再生成・削除の前の確認と破棄。破棄の前に会話へ残す（非公開の項目を読んでいた回は依頼文だけ）。中断の間に変わった結果を外して知らせる。承認待ちを記録して出し直す。
-- 本文で伝えたことがある点：非公開・backup と写し・CLI・Codex App Server の回は続けられない。途中の出力は消え、送信と費用がもう一度かかる。同期フォルダでは検出が最長 24 時間遅れる。
+- 本文で伝えたことがある点：非公開・backup と写し・CLI・Codex App Server の回は続けられない。途中の出力は消え、送信と費用がもう一度かかる。同期フォルダでは検出が最長 24 時間遅れる。（のち DR-A3-30 / 問 72 で下限 30 分）
 - 今回が初めての点（異論を待つ）：
   1. 読んだ内容を確かめきれない回は、依頼文だけを残す（A3 の判断）。
   2. 会話の削除と全履歴の削除では何も残さない（M4 と A3 の読み）。
@@ -1184,5 +1348,5 @@ PR 5 の画面を作る前に、次をユーザーに見せる。
   5. 実行中だった書き換えの tool は再実行せず、反映の有無を AI に伝える。`run_app_command` とレイアウトの適用は「結果が分からない」と伝える。
   6. 承認を 30 分待つと中断になり、後から承認できる。
   7. 失敗で終わるはずの回が保存の途中で落ちると、「途中で止まりました」と出る。
-- 案として示した点（未決定）：発言の編集して再送と A/B の採用でも、同じ確認を出す。
+- 案として示した点：発言の編集して再送と A/B の採用でも、同じ確認を出す（問 72-3 で回答済み。DR-A3-31）。
 - 訂正（2026-11-28、M4 の担当の指摘）：承認待ちで中断した回を再開するとカードが出直すのは、legacy の経路に限る。Mastra の経路の Run は、MP-9 と再入の実証が済むまで再開できない（DR-A3-8。実証の担当は Mastra）。次の利用者向けの本文で伝える。

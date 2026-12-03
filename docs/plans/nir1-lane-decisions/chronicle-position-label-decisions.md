@@ -24,6 +24,8 @@
 
 ### DR-CPL-2　渡す条件は、規則どおり（hidden と、Codex に無い人物だけ渡さない）
 
+> **注記（2026-12-03、Phase hidden の直し）**：base が公開で Phase だけが hidden の人物は、項目名を返す扱いに読み替わる（DR-PHC-1）。base hidden が公開 Phase で解除されない場合と、不明な解決 mode は引き続き閉じる。
+
 - 経緯：最初の実装は、名前を引いて渡してよいかの判定を、同じ場面の予定ビートの視点の名前と同じ集合（`contextEligibleIds`）に合わせていた。これは V2 より狭く、Codex で「AI の文脈に入れない」（suppress。明示のピン無し）にした人物や、このターンで自動から外した人物（`excludedAutoEntryIds`）の名前も、渡していなかった。ユーザーが、規則どおり、と決めた（確認 82、2026-11-22。原文は `user-confirmation-2026-11-22-chronicle-scene-review-apply.md` の末尾）。この版で、その決定に直した。
 - 渡す条件：視点の id が、その project の Codex の索引（`effectiveIndexById`。場面の Phase を解決した後）にあり、解決後の contextMode が hidden でないこと。次は、条件にしない：suppress かどうか、このターンの自動除外（`excludedAutoEntryIds`）、明示のピンの有無。
   - 「AI の文脈に入れない」設定の人物でも、場面の視点に設定してあれば、名前は渡す。項目の中身（summary・content）は、ここでは渡さない。視点の人物の項目を、L4 の候補に足したり、relation の起点にしたりもしない（名前の 1 行だけ）。

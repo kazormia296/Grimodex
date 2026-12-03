@@ -107,8 +107,7 @@ fn seed_phase_entries(conn: &Connection) {
         None,
         "2024-01-01",
     );
-    // always／suppress の Phase と同じ項目にある override NULL の Phase。hidden の Phase が無い
-    // ので返る（NOT EXISTS の内側の allowlist から always／suppress を落とす変異を守る）。
+    // always／suppress の Phase と同じ項目にある override NULL の Phase。
     insert_phase(
         conn,
         "ph-always-null",
@@ -166,7 +165,7 @@ fn seed_phase_entries(conn: &Connection) {
         None,
         "2024-01-01",
     );
-    // 不明な mode の Phase がある項目では、override NULL の Phase も除く（不明も hidden 扱い）。
+    // 不明な override の行だけを除き、NULL override の行は返す。
     insert_phase(
         conn,
         "ph-unknown-null",
@@ -290,22 +289,23 @@ fn only_public_phases_are_returned() {
         phase_ids(&conn, "e-suppress"),
         vec!["ph-suppress", "ph-suppress-null"]
     );
-    // hidden の Phase が無い項目の、override が NULL の Phase（本文だけ上書き）は返る。
-    // 別の項目（e-other）の hidden の Phase の影響を受けない。
+    // override が NULL の Phase（本文だけ上書き）は、同じ項目に hidden があっても返る。
+    // 別の項目（e-other）の hidden の Phase の影響も受けない。
     assert_eq!(phase_ids(&conn, "e-text-only"), vec!["ph-text-only"]);
-    // 不明な mode は hidden 扱い（allowlist。fail-closed）。
-    assert!(phase_ids(&conn, "e-unknown").is_empty());
+    // 不明な override 行は除くが、同じ項目の NULL override 行は返す。
+    assert_eq!(phase_ids(&conn, "e-unknown"), vec!["ph-unknown-null"]);
     assert!(phase_ids(&conn, "e-other").is_empty());
 }
 
 #[test]
-fn null_phase_is_dropped_when_the_entry_has_a_hidden_phase() {
+fn null_phase_is_returned_when_the_entry_has_a_hidden_phase() {
     let conn = make_simple_db();
     seed_phase_entries(&conn);
-    // hidden（早い）・NULL（遅い）・mentioned（最後）：hidden と、継承しうる NULL を除き、
-    // 明示的に mentioned を指定した Phase は返す（順序は見ない）。
-    assert_eq!(phase_ids(&conn, "e-inherit"), vec!["ph-inh-mentioned"]);
-    // hidden の Phase より前にある NULL の Phase も除く（保守的）。
+    // hidden 行を除き、NULL と明示的な公開 mode の行を created_at 順で返す。
+    assert_eq!(
+        phase_ids(&conn, "e-inherit"),
+        vec!["ph-inh-null", "ph-inh-mentioned"]
+    );
     insert_phase(
         &conn,
         "ph-inh-null-early",
@@ -317,7 +317,10 @@ fn null_phase_is_dropped_when_the_entry_has_a_hidden_phase() {
         None,
         "2023-12-31",
     );
-    assert_eq!(phase_ids(&conn, "e-inherit"), vec!["ph-inh-mentioned"]);
+    assert_eq!(
+        phase_ids(&conn, "e-inherit"),
+        vec!["ph-inh-null-early", "ph-inh-null", "ph-inh-mentioned"]
+    );
 }
 
 #[test]
@@ -439,19 +442,18 @@ fn production_schema_omits_hidden_phases() {
                 phase_ids(conn, "e-plain"),
                 vec!["ph-plain-mentioned", "ph-plain-null"]
             );
-            // hidden の Phase と、継承しうる NULL の Phase は返らず、mentioned の Phase は返る。
-            assert_eq!(phase_ids(conn, "e-secret"), vec!["ph-secret-mentioned"]);
+            // hidden の行だけ除き、NULL override の行は返る。
+            assert_eq!(
+                phase_ids(conn, "e-secret"),
+                vec!["ph-secret-mentioned", "ph-secret-null"]
+            );
             // 別の項目の hidden の Phase は、他の項目に効かない。
             assert!(phase_ids(conn, "e-other").is_empty());
             let json = serde_json::to_string(&get_codex_entry_full(conn, "p1", "e-secret")?)?;
-            for leaked in [
-                SECRET_LABEL,
-                SECRET_SUMMARY,
-                SECRET_CONTENT,
-                "secret-null-content",
-            ] {
+            for leaked in [SECRET_LABEL, SECRET_SUMMARY, SECRET_CONTENT] {
                 assert!(!json.contains(leaked), "{leaked} leaked: {json}");
             }
+            assert!(json.contains("secret-null-content"));
             Ok(())
         })
         .expect("production schema read");

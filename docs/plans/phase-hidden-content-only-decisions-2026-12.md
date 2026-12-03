@@ -94,10 +94,11 @@
 - 「この場面以降、項目をまた隠す」ができなくなる。
 - hidden の本文が公開 Phase にコピーされて保存されていると、元の hidden 行を飛ばしてもコピーが出る（Timeline が新しい Phase の本文欄を有効にするとき、直前の本文を解決して `contentOverride` に保存する。コードでは防げない。既存データにあるかは未確認。Mastra の洗い出し A5、調査のまま）。
 - 起点を失った hidden の Phase が、項目を閉じなくなる（今の master の DR-MP4-46 より緩い。v2.0.10 のコードでの扱いは未読）。
-- MCP の一覧・検索・関連・子・名前指定・件数・年表は、「どれかの Phase が hidden」では除かず、base だけで判定する（今の master の「広く隠す」より緩く、v2.0.10 と同じ）。
+- MCP の一覧・検索・関連・子・名前指定・件数・年表は、「どれかの Phase が hidden」では除かず、base だけで判定する（今の master の「広く隠す」より緩い）。
 
 **AI に出なくなる**（守りが強まる）：
 - MCP の `get_codex_entry` の `phases[]` から、hidden の Phase の行を返さない（v2.0.10 は全 Phase の行〔hidden の Phase の content_override を含む〕を返した）。これは今の master ですでに（DR-MP4-45）。
+- MCP の一覧・検索・取得で base が hidden の項目を返さない（v2.0.10 は Codex の `context_mode` を WHERE に使わず、base hidden の項目も返した。#1347 で塞いだ）。
 - Codex スコープの履歴に、過去の hidden の Phase の label・summary・解除時の累積本文が出ない。
 - 本体の同種の穴（DR-PHC-6）：`codex_reference` の参照先が hidden の値、hidden の項目だけに付くタグの使用件数。
 
@@ -108,3 +109,5 @@
 - 出所：Mastra の洗い出し B10（調査のまま。`loadCodexDocument.ts`・`inlineAiContext.ts`・`EditorPane.tsx`）、統合の判断（利用者に伺うのは統合）。
 - Codex のエディタ（Phase の本文も読み込む）でインライン AI を使うと、編集中の全文（`editor.getText()`）がプロンプトに入る。hidden の Phase の本文を編集中なら、それも送られる。可視性の判定は関連 Codex の要約にだけ掛かる。
 - 今回の規則変更では変わらない（P-2〜P-4 の範囲外）。ただし「hidden の Phase の内容は AI に出ない」という新しい意味と、より直接に食い違う（作者が自分で編集中の本文を AI に渡す操作ではある）。直すなら厳しくなる側で、確認 6（同種の穴）に含めるか、別に伺う。統合が利用者に伺い、リリースノートにも書く。
+
+**訂正（2026-12-03）**：DR-PHC-10 の MCP 比較で「v2.0.10 と同じ」を改め、v2.0.10 は `context_mode` を WHERE に使わず base hidden 項目も返していた（#1347 で塞いだ）と記録し、設計 §5 の MCP 比較も同じ事実に合わせた。
