@@ -4558,11 +4558,24 @@ async function runMcpExternalWriteConflictJourney(harness) {
       conflict: true,
     });
 
+    // The journey workspace UI is Japanese: match the diff toolbar's reject
+    // button by either label together with its Esc hint, and click it.
     const reject = external.page.getByRole("button", {
-      name: /Reject/,
+      name: /^(Reject|破棄)\s*Esc$/,
     });
-    await reject.waitFor({ state: "visible", timeout: 30_000 });
-    await external.page.keyboard.press("Escape");
+    try {
+      await reject.waitFor({ state: "visible", timeout: 30_000 });
+    } catch (error) {
+      const buttons = await external.page
+        .getByRole("button")
+        .allInnerTexts()
+        .catch(() => []);
+      throw new Error(
+        `MCP stale proposal diff toolbar did not appear; buttons: ${JSON.stringify(buttons.slice(0, 40))}`,
+        { cause: error },
+      );
+    }
+    await reject.click();
     await harness.waitUntil(async () => {
       const stage = await findProseStage(
         harness,
