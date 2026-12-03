@@ -352,13 +352,34 @@ pub fn save_post_effect_annotations(
     scene_id: String,
     annotations: Vec<Value>,
 ) -> anyhow::Result<()> {
-    db.with_conn(|conn| {
-        for ann in &annotations {
-            let id = ann["id"].as_str().unwrap_or("");
-            let range_start = ann["range_start"].as_i64().unwrap_or(0);
-            let range_end = ann["range_end"].as_i64().unwrap_or(0);
-            let text_snapshot = ann["text_snapshot"].as_str().unwrap_or("");
-            conn.execute(
+    let anchors = annotations
+        .iter()
+        .enumerate()
+        .map(|(index, ann)| {
+            let id = ann["id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("annotation {index} id must be a string"))?;
+            let range_start = ann["range_start"].as_i64().ok_or_else(|| {
+                anyhow::anyhow!("annotation {index} range_start must be an integer")
+            })?;
+            let range_end = ann["range_end"].as_i64().ok_or_else(|| {
+                anyhow::anyhow!("annotation {index} range_end must be an integer")
+            })?;
+            let text_snapshot = ann["text_snapshot"].as_str().ok_or_else(|| {
+                anyhow::anyhow!("annotation {index} text_snapshot must be a string")
+            })?;
+            anyhow::ensure!(
+                0 <= range_start && range_start <= range_end,
+                "annotation {index} range must satisfy 0 <= range_start <= range_end"
+            );
+            Ok((id, range_start, range_end, text_snapshot))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    db.with_conn_mut(|conn| {
+        let tx = conn.transaction()?;
+        for (id, range_start, range_end, text_snapshot) in anchors {
+            tx.execute(
                 "UPDATE post_effect_annotations
                     SET range_start = ?, range_end = ?, text_snapshot = ?,
                         updated_at = datetime('now')
@@ -374,7 +395,7 @@ pub fn save_post_effect_annotations(
             )?;
         }
 
-        Ok(())
+        Ok(tx.commit()?)
     })
 }
 
@@ -862,5 +883,115 @@ mod list_scene_lens_for_project_tests {
         );
 
         assert_eq!(query_run_ids(&conn), vec!["rB".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod save_annotation_anchor_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn annotations_db() -> anyhow::Result<Database> {
+        let db = crate::test_support::current_schema_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('p', 'Project');
+                 INSERT INTO tree_nodes (id, project_id, node_type, title, content, sort_order)
+                 VALUES ('s', 'p', 'scene', 'Scene', '{}', 0);
+                 INSERT INTO post_effect_annotations
+                     (id, project_id, scene_id, range_start, range_end, text_snapshot, category, content)
+                 VALUES ('first', 'p', 's', 1, 4, 'first before', 'review', ''),
+                        ('second', 'p', 's', 5, 9, 'second before', 'review', '');",
+            )?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    fn save(db: &Database, annotations: Vec<Value>) -> anyhow::Result<()> {
+        save_post_effect_annotations(db, "p".into(), "s".into(), annotations)
+    }
+
+    fn stored_anchors(db: &Database) -> anyhow::Result<Vec<(i64, i64, String)>> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT range_start, range_end, text_snapshot
+                   FROM post_effect_annotations ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    #[test]
+    fn malformed_annotation_rejects_the_entire_batch() -> anyhow::Result<()> {
+        let db = annotations_db()?;
+        let before = stored_anchors(&db)?;
+        let first = json!({"id": "first", "range_start": 0, "range_end": 0, "text_snapshot": ""});
+        let second =
+            json!({"id": "second", "range_start": 10, "range_end": 12, "text_snapshot": "ok"});
+        for (field, wrong_type) in [
+            ("id", json!(2)),
+            ("range_start", json!("10")),
+            ("range_end", json!(12.5)),
+            ("text_snapshot", json!(false)),
+        ] {
+            let mut missing = second.clone();
+            missing
+                .as_object_mut()
+                .expect("annotation object")
+                .remove(field);
+            let mut mistyped = second.clone();
+            mistyped[field] = wrong_type;
+            for invalid in [missing, mistyped] {
+                let error = save(&db, vec![first.clone(), invalid]).expect_err("invalid batch");
+                assert!(error.to_string().contains(field), "{error}");
+                assert_eq!(stored_anchors(&db)?, before);
+            }
+        }
+        for (start, end) in [(-1, 12), (0, -1), (13, 12)] {
+            let mut invalid = second.clone();
+            invalid["range_start"] = json!(start);
+            invalid["range_end"] = json!(end);
+            assert!(save(&db, vec![first.clone(), invalid]).is_err());
+            assert_eq!(stored_anchors(&db)?, before);
+        }
+        save(
+            &db,
+            vec![
+                first,
+                json!({"id": "missing", "range_start": 0, "range_end": 1, "text_snapshot": "none"}),
+                second,
+            ],
+        )?;
+        assert_eq!(
+            stored_anchors(&db)?,
+            [(0, 0, String::new()), (10, 12, "ok".into())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn annotation_sql_failure_during_batch_rolls_back_earlier_rows() -> anyhow::Result<()> {
+        let db = annotations_db()?;
+        let before = stored_anchors(&db)?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER reject_second_anchor BEFORE UPDATE ON post_effect_annotations
+                 WHEN NEW.id = 'second' BEGIN SELECT RAISE(ABORT, 'fixture rejection'); END;",
+            )?;
+            Ok(())
+        })?;
+        let error = save(
+            &db,
+            vec![
+                json!({"id": "first", "range_start": 0, "range_end": 1, "text_snapshot": "new"}),
+                json!({"id": "second", "range_start": 2, "range_end": 3, "text_snapshot": "new"}),
+            ],
+        )
+        .expect_err("SQL trigger rejects the second update");
+        assert!(error.to_string().contains("fixture rejection"), "{error}");
+        assert_eq!(stored_anchors(&db)?, before);
+        Ok(())
     }
 }

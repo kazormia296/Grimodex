@@ -141,6 +141,82 @@ test("MCP client performs the stdio handshake, calls a tool, and closes cleanly"
   assert.equal(child.killed, false);
 });
 
+test("MCP client places argsPrefix before workspace arguments", async () => {
+  const spawnCalls = [];
+  const child = createFakeMcpProcess((message) => {
+    if (message.method === "initialize") {
+      return {
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          protocolVersion: "2025-11-25",
+          capabilities: { tools: {} },
+          serverInfo: { name: "fake-grimodex", version: "1.0.0" },
+        },
+      };
+    }
+    return undefined;
+  });
+  const client = await launchProductJourneyMcpClient({
+    binaryPath: "/tmp/grimodex-mcp",
+    workspacePath: "/tmp/workspace",
+    projectId: "project-1",
+    argsPrefix: [
+      "--license-file",
+      "/tmp/license.json",
+      "--profile-egress-file",
+      "/tmp/profile-egress.json",
+    ],
+    spawnProcess: (command, args) => {
+      spawnCalls.push({ command, args });
+      return child;
+    },
+  });
+  await client.close();
+
+  assert.deepEqual(spawnCalls, [
+    {
+      command: "/tmp/grimodex-mcp",
+      args: [
+        "--license-file",
+        "/tmp/license.json",
+        "--profile-egress-file",
+        "/tmp/profile-egress.json",
+        "--workspace",
+        "/tmp/workspace",
+        "--project",
+        "project-1",
+      ],
+    },
+  ]);
+});
+
+test("MCP client rejects malformed argsPrefix before spawning", async () => {
+  for (const argsPrefix of [
+    null,
+    "--profile-egress-file",
+    [""],
+    ["  "],
+    ["--flag", 1],
+    new Array(1),
+  ]) {
+    let spawned = false;
+    await assert.rejects(
+      launchProductJourneyMcpClient({
+        binaryPath: "/tmp/grimodex-mcp",
+        workspacePath: "/tmp/workspace",
+        argsPrefix,
+        spawnProcess: () => {
+          spawned = true;
+          throw new Error("invalid argsPrefix reached spawn");
+        },
+      }),
+      TypeError,
+    );
+    assert.equal(spawned, false);
+  }
+});
+
 test("MCP client rejects protocol and tool-level errors", async () => {
   const rpcErrorChild = createFakeMcpProcess((message) => {
     if (message.method === "initialize") {

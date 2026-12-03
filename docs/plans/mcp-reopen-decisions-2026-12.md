@@ -162,7 +162,7 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 - (7) 取消通知や stdin の EOF でも handler の future は強制 drop されず完了まで走る（EOF 後の drain は最大 5 秒）。同期の DB 処理が長いと lock が長く保持され、activation が断られ続けうる（可用性。安全は損なわない）。
 - (8) 判定と書き込みの競合：`update_codex_entry` は、base の hidden の判定と更新が別の DB 操作（作者が同時に hidden へ切り替える競合は未検証。稀）。年表の書き込みのガードは、書き込みの transaction の中で判定する。
 - (9) Timeline の本文の複製（設計 §5 の 4）：hidden の Phase の本文が複製されて mode が NULL の Phase に保存されていれば、その複製が MCP から見える（コードでは防げない。リリースノート）。
-- (10) 製品 journey `mcp-d2a-pre-dispatch-denial`（`electron/scripts/product-journeys.mjs`）は、起動引数に `--profile-egress-file` が無く、拒否を外した後も「場所が決まらない」ので通る（意味が変わる）。実 main の設定（`argsPrefix`）で開く・Restricted で閉じる journey に直す別 PR（③c）で、activation と MCP の競合（DR-MCP-8）の実機確認も行う。
+- (10) 製品 journey `mcp-d2a-pre-dispatch-denial`（`electron/scripts/product-journeys.mjs`）は、起動引数に `--profile-egress-file` が無く、拒否を外した後も「場所が決まらない」ので通る（意味が変わる）。実 main の設定（`argsPrefix`）で開く・Restricted で閉じる journey に直した（別 PR ③c。DR-MCP-12）。activation と MCP の競合（DR-MCP-8）の実機確認は、制限モードの公開前の確認項目（DR-MCP-12）。
 - (11) **`update_event` の primary／location が hidden か否かの 1 bit**（独立の点検の P2。**許容**〔統合の判断〕）：primary／location を変える要求は、現在の値が hidden の event だけが「変更できない」で失敗し、primary なしの event は成功する（読みは hidden も無しも `null`）。原因は `validate_event_update_references` の既存の guard（AI が見えない hidden の値を上書きしない。N8）で、アプリ内 AI と共有。弱い（書き込み可の接続が要り、探る操作が event を変える）。直すなら共有の guard の変更になるので別 PR。
 - (12) hidden の項目にしか付いていないタグの名前が `usageCount: 0` で出る（タグは作品単位の行。タグ名自体が秘密を含む使い方は未対応）。
 - (13) `db.rs` の古い年表の書き込み関数（`chronicle_create_event` など。`#[allow(dead_code)]`、呼び手は `lib.rs` の試験だけで router から届かない）には hidden の参照検査が無い（`ensure_chronicle_codex_in_project` は存在の確認だけ）。**router に将来つなぐなら、hidden の参照検査が要る**。
@@ -182,6 +182,16 @@ standalone の MCP server（`src-tauri/crates/grimodex-mcp`）は、`server.rs` 
 - **試験**（router 経由。本番 schema の DB。`server/router_hidden_tests.rs`）：公開・Phase だけ hidden・hidden・不明な base・不明な override・紐づけなしの 6 会話に、hidden の項目の抽出元のメッセージ（`source_chat_message_id` の腕、`extractedCodex` の文字列とオブジェクトの要素）、`tool_calls` を持つメッセージ、hidden 側の会話の壊れた metadata の行を足した。一覧（`node_id` の有無、`message_count`）、履歴（hidden 側の 3 会話は壊れた metadata の行があっても存在しない会話と応答が一致。見えるメッセージの `extractedCodex` は不変、`tool_calls` だけ消える。`anchors_only`）、検索（長い語＝FTS、短い語＝LIKE。scope `chat`・`all`）、応答に hidden 側の id・題名・本文・`tool_calls` の中身が出ない、事前の空返しが本体の SQL より前で効く試験。**mutation 10 本**（メッセージの断片の 2 つの腕、履歴の 2 SQL、検索の LIKE・FTS、一覧の 2 つの JOIN、`drop_internal_tool_calls` の呼び出し、事前の空返し）で、該当の試験が落ちることを確認した。
 - **範囲外**：会話の本文（利用者や AI が会話に書いた文章の中身）の検閲（機械的に特定できる範囲＝抽出元のメッセージ・hidden の項目に紐づく会話だけを除く）。`snippet_anchor_id` など Codex 以外の紐づけ。
 - **残る点**：(1) 紐づけなし（または見える項目に紐づく）会話の本文に、hidden の項目の内容（名前・設定）が、抽出元でない形で書かれていれば、その会話は見える（コードでは防げない。Timeline の本文の複製〔DR-MCP-10 (6)〕と同じ種類）。(2) 会話の題名は、紐づけなしなら見える（自動付与の題名が hidden の項目の名前を含みうる）。(3) 見える項目の `source_chat_message_id` が、閉じた会話のメッセージを指すとき、その id が `get_codex_entry` に出る（id だけ。MCP にメッセージ id で読む tool は無い）。(4) 紐づけ先の項目をゴミ箱に入れている間は、紐づけが NULL になって（削除は物理削除で、`codex_anchor_id` は `ON DELETE SET NULL`）その会話が見える。戻すと紐づけも戻り、また閉じる。(5) `extractedCodex` の形：アプリが保存する形（id の文字列の配列）と `{"id": ...}` の要素だけを対象にする。
+
+### DR-MCP-12 製品 journey を、実 main の設定で Restricted の拒否と Open の反映・衝突に直す（PR ③c）
+
+- 出所：DR-MCP-10 (10)。拒否を外した後の journey は、起動引数に `--profile-egress-file` が無く「場所が決まらない」ので通るだけになっていた（意味が変わる）。統合の了承（2026-12-03）。版を切る前に入れる。
+- journey `mcp-external-write-conflict`（id は変えない。journey の件数と shard の台帳を増やさない）：実 main の `get_mcp_config` の `argsPrefix`（`--license-file`・`--profile-egress-file`）で MCP を起動する（`product-journey-mcp-client.mjs` に `argsPrefix` を足した）。
+  - 相 1（Restricted）：状態ファイルに Restricted を書き、`propose_scene_body` が `-32602`／`D2A_EGRESS_DENIED:` で拒まれ、シーンの行・`prose` の change_events・editor の衝突が変わらないこと（今の assertion を保つ。timeline `mcp-d2a-pre-dispatch-denial`、`reason: "restricted"`）。
+  - 相 2（Open）：状態ファイルを消し（MCP は呼び出しごとに読むので起動し直さない）、拒否の前（#588 より前）の journey の、clean な外部書き込みの自動反映と、editor が dirty のときの衝突を戻した（`mcp-clean-external-write-reloaded`・`mcp-dirty-external-write-conflict`）。
+- 台帳・試験：catalog の名前・説明を直し、契約 `mcp:external-write:open` を足した（`d2a:mcp:pre-dispatch-denial` は残す）。`electron-product-journeys.test.mjs` は 3 つの timeline と、実 main の設定・状態ファイルの操作を要求する（`prose_staging` の禁止は、戻した helper が結果の確認に読むので外した）。catalog の sizing digest（`local-ci-full-workload-allocation.json`）を更新した。
+- 確認の範囲：実機の journey は CI の `ci.yml` でだけ走る。
+- **含めない**：DR-MCP-8 の「activation と MCP の競合の実機確認」。統合の決定（2026-12-03）：今の版の必須にしない（制限モードへ入る画面は閉じていて〔`PROFILE_ACTIVATION_UI_ENABLED=false`〕到達せず、lease は 3 OS の別 process の試験〔#1359 以降の master push〕で確認済み）。**制限モードの公開前の確認項目**（応答の送出の窓の再評価〔DR-MCP-9〕、Windows の UNC の実機、外部マウントのネットワーク共有、activation と MCP の競合の実機）に入れる。
 
 ## 検証（この PR）
 
