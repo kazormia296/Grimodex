@@ -1,5 +1,12 @@
-import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
+import {
+  parseAgentRunStartW0,
+  type AgentRunStartW0,
+} from "../shared/agentRunLifecycleWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
+import {
+  isAgentRunReadRecord,
+  isAgentRunReadWord,
+} from "../shared/agentRunResumeWire.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
 export interface AgentRunCheckpointV1 {
@@ -32,6 +39,27 @@ export interface AgentRunCheckpointV1 {
   conversation: [];
   phase: "awaiting_response";
   question: null;
+}
+
+export function hasAgentRunCheckpointV1State(
+  checkpoint: Record<string, unknown>,
+  origin: AgentRunCheckpointV1["origin"],
+): checkpoint is Record<string, unknown> & { conversation: unknown[] } {
+  return (
+    isAgentRunReadRecord(checkpoint.counters) &&
+    Array.isArray(checkpoint.conversation) &&
+    isAgentRunReadWord(
+      ["awaiting_response", "question", "approval"],
+      checkpoint.phase,
+    ) &&
+    Object.hasOwn(checkpoint, "question") &&
+    parseAgentRunStartW0({
+      userCreatedAt: origin.user.createdAt,
+      assistantCreatedAt: origin.assistant.createdAt,
+      turn: checkpoint.turn,
+      limits: checkpoint.limits,
+    }) !== undefined
+  );
 }
 
 export function buildInitialAgentRunCheckpoint({

@@ -97,3 +97,98 @@ it("IPC の同期例外と拒否を error にする", async () => {
   await expect(invokeAgentRunResume(resume)).resolves.toBe("error");
   await expect(invokeAgentRunResume(resume)).resolves.toBe("error");
 });
+
+const foundStatus = {
+  status: "found",
+  runId: "run",
+  version: 0,
+  runStatus: "interrupted",
+  phase: "resumable",
+  waitingFor: null,
+  resumable: true,
+  contentAvailable: true,
+  savedPendingDiscard: false,
+  userMessageComplete: false,
+  reason: null,
+};
+const foundContent = {
+  status: "found",
+  scope: "user_only",
+  next: "discard",
+  userMessage: {
+    id: "user",
+    createdAt: "2026-12-03T03:00:00.000Z",
+    content: "作者の発言",
+    mentionedSceneIds: ["scene"],
+  },
+  assistantMessage: null,
+};
+
+it("各読み取りの成功と失敗をコマンド別に受け取る", async () => {
+  mocks.enabled = true;
+  for (const [call, response] of [
+    [() => invokeAgentRunInterruptedStatus(scope), foundStatus],
+    [() => invokeAgentRunInterruptedContent(target), foundContent],
+    [
+      () => invokeAgentRunInterruptedContent(target),
+      {
+        ...foundContent,
+        next: "finish_replay",
+        stoppedAssistant: {
+          id: "assistant",
+          createdAt: "2026-12-03T03:00:01.000Z",
+        },
+      },
+    ],
+    [() => invokeAgentRunInterruptedStatus(scope), "none"],
+    [() => invokeAgentRunInterruptedContent(target), "conflict"],
+    [
+      () => invokeAgentRunInterruptedContent(target),
+      {
+        status: "conflict",
+        reason: { kind: "fixed", code: "waiting_for_recovery" },
+      },
+    ],
+    [() => invokeAgentRunInterruptedStatus(scope), "unavailable"],
+  ] as const) {
+    mocks.invoke.mockResolvedValueOnce(
+      typeof response === "string" ? { status: response } : response,
+    );
+    await expect(call()).resolves.toEqual(response);
+  }
+});
+
+it("別 command の形・余分な欄・未知語・矛盾を error にする", async () => {
+  mocks.enabled = true;
+  for (const response of [
+    foundContent,
+    { ...foundStatus, reason: { kind: "interrupt", code: "秘密" } },
+    { ...foundStatus, phase: "未知" },
+    { ...foundStatus, version: -1 },
+    { ...foundStatus, checkpoint: "秘密" },
+    { ...foundStatus, resumable: false },
+  ]) {
+    mocks.invoke.mockResolvedValueOnce(response);
+    await expect(invokeAgentRunInterruptedStatus(scope)).resolves.toBe("error");
+  }
+  for (const response of [
+    foundStatus,
+    { ...foundContent, assistantMessage: "秘密" },
+    { ...foundContent, scope: "user_and_assistant" },
+    { ...foundContent, scope: "none" },
+    { ...foundContent, next: "finish_replay" },
+    {
+      ...foundContent,
+      userMessage: { ...foundContent.userMessage, extra: "秘密" },
+    },
+    { status: "none" },
+    { status: "refused", extra: "秘密" },
+  ]) {
+    mocks.invoke.mockResolvedValueOnce(response);
+    await expect(invokeAgentRunInterruptedContent(target)).resolves.toBe(
+      "error",
+    );
+  }
+  mocks.invoke.mockResolvedValueOnce(foundStatus);
+  await expect(invokeAgentRunResume(resume)).resolves.toBe("error");
+});

@@ -413,13 +413,15 @@ describe("AgentRun 再開・破棄の IPC", () => {
         undefined,
         undefined,
         {
-          enabled: true,
-          recorder,
-          lifecycle: {
-            workspaceMatches,
-            resolveStartBinding,
-            recorder: { start },
-          } as unknown as AgentRunLifecycle,
+          ...{
+            recorder,
+            lifecycle: {
+              workspaceMatches,
+              resolveStartBinding,
+              recorder: { start },
+            } as unknown as AgentRunLifecycle,
+          },
+          enabled: false,
         },
       );
 

@@ -44,7 +44,24 @@ type RunBackend = Required<
     | "agentRunUpdateToolCall"
   >
 >;
+type InterruptedReadBackend = Pick<
+  NapiBackendLike,
+  | "agentRunGetRunView"
+  | "agentRunReadResumeState"
+  | "agentRunReadTurnPersistence"
+  | "agentRunReadFinalizingOrigin"
+  | "agentRunGetUnfinishedForSession"
+>;
+
+interface InterruptedReadScope {
+  isCurrent(): boolean;
+  isDriving(runId: string, chatSessionId: string, turnId: string): boolean;
+  needsStopReplay(runId: string, version: number): boolean;
+  read(method: keyof InterruptedReadBackend, payload: unknown): Promise<string>;
+}
+
 type Backend = RunBackend &
+  InterruptedReadBackend &
   Pick<NapiBackendLike, "agentRunTouchActivity"> &
   Pick<
     NapiBackendLike,
@@ -202,6 +219,7 @@ function createWorkspace() {
     executions: new Map<string, ExecutionBinding | null>(),
     tails: new Map<string, Promise<void>>(),
     pending: new Set<Promise<unknown>>(),
+    stopReplays: new Map<string, number>(),
     quiescing: false,
     switching: undefined as Promise<string[]> | undefined,
     switchLeases: 0,
@@ -228,6 +246,7 @@ interface AgentRunSwitchLease {
 interface AgentRunRecorder
   extends AgentRunApprovalPort, AgentRunResolver, MastraMemoryRunLookup {
   start(input: StartInput): Promise<StartResult>;
+  openInterruptedRead(): InterruptedReadScope;
   recoverWorkspace(input: {
     minActivityAgeSecs: number;
   }): Promise<WorkspaceRecovery>;
@@ -767,6 +786,8 @@ export function createAgentRunRecorder({
             status: "interrupted",
           });
         case "needs_stop_message_replay":
+          // 回収と同じく、追跡中でも「流し直し待ち」として読めるようにする。
+          scope.stopReplays.set(run.state.runId, run.state.version);
           return run.state;
         case "finalized":
           return save(run, result);
@@ -940,11 +961,14 @@ export function createAgentRunRecorder({
       const owners = JSON.parse(recovered) as OwnerRecovery[];
 
       const results: Pick<Recovery, "runId" | "outcome">[] = [];
+      const stopReplays = new Map<string, number>();
       let ownerFailures = 0;
       for (const owner of owners) {
         if (owner.outcome === "failed") ownerFailures++;
         else {
-          for (const { runId, outcome } of owner.results) {
+          for (const { runId, version, outcome } of owner.results) {
+            if (outcome === "needs_stop_message_replay")
+              stopReplays.set(runId, version);
             results.push({ runId, outcome });
           }
         }
@@ -1005,17 +1029,28 @@ export function createAgentRunRecorder({
           }
           skipped = recoverySkip();
           if (skipped) return skipped;
-          const outcome =
+          const result =
             status === "finalizing"
-              ? (JSON.parse(reply) as Recovery).outcome
-              : "interrupted";
-          ownLeftovers.push({ runId, outcome });
+              ? (JSON.parse(reply) as Recovery)
+              : undefined;
+          ownLeftovers.push({
+            runId,
+            outcome: result?.outcome ?? "interrupted",
+          });
+          if (
+            result?.outcome === "needs_stop_message_replay" &&
+            result.runId === runId &&
+            result.version === version
+          )
+            stopReplays.set(runId, version);
         } catch (error) {
           skipped = recoverySkip();
           if (skipped) return skipped;
           logger?.warn(recoveryErrorCode(error));
         }
       }
+      for (const [runId, version] of stopReplays)
+        scope.stopReplays.set(runId, version);
       return { kind: "done", results, ownLeftovers, ownerFailures };
     } catch (error) {
       const skipped = recoverySkip();
@@ -1029,6 +1064,29 @@ export function createAgentRunRecorder({
   }
 
   return {
+    openInterruptedRead() {
+      const scope = workspace;
+      return {
+        isCurrent: () => scope === workspace && !scope.quiescing && isEnabled(),
+        isDriving: (runId, chatSessionId, turnId) =>
+          scope.runs.has(runId) ||
+          [...scope.operations.values()].some(
+            ({ binding, ready }) =>
+              binding.chatSessionId === chatSessionId &&
+              binding.operationId === turnId &&
+              scope.pending.has(ready),
+          ),
+        needsStopReplay: (runId, version) =>
+          scope.stopReplays.get(runId) === version,
+        read(method, payload) {
+          assertAdmission(scope);
+          const read = backend[method];
+          if (!read) throw new Error("AGENT_RUN_READ_UNAVAILABLE");
+          return read.call(backend, payload);
+        },
+      };
+    },
+
     recoverWorkspace,
 
     resolveMastraMemoryRun(key, waiting) {
