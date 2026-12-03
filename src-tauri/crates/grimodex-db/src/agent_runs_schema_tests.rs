@@ -107,6 +107,90 @@ fn 保存の証拠と返答本文の有無を読み取り専用で区別する()
 }
 
 #[test]
+fn 履歴切断は同じ会話の作者行と起点以前の順序を照合する() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s", "other"]);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO chat_messages (id,session_id,role,content,created_at) VALUES
+                ('before','s','user','前','2026-12-03T02:59:59.000Z'),
+                ('origin','s','user','起点','2026-12-03T03:00:00.000Z'),
+                ('fractional-origin','s','user','小数秒のある起点','2026-12-03T03:00:00.500Z'),
+                ('tie','s','user','同時','2026-12-03T03:00:00.000Z'),
+                ('legacy-tie','s','user','同時','2026-12-03 03:00:00'),
+                ('legacy-before','s','user','前の秒','2026-12-03 02:59:59'),
+                ('offset-before','s','user','時刻だけ先','2026-12-03T04:00:00+02:00'),
+                ('after','s','user','後','2026-12-03T03:00:01.000Z'),
+                ('foreign','other','user','別会話','2026-12-03T02:59:59.000Z'),
+                ('assistant','s','assistant','返答','2026-12-03T02:59:59.000Z');",
+        )?;
+        Ok(())
+    })
+    .expect("発言を用意");
+    let before = 読み取り前後の状態(&db);
+    let checkpoint_time = "2026-12-03T03:00:00.000Z";
+    for (project, origin, cut, fallback, allowed) in [
+        ("p", "origin", "origin", None, true),
+        ("p", "origin", "before", None, true),
+        (
+            "p",
+            "origin",
+            "after",
+            Some("2026-12-03T04:00:00.000Z"),
+            false,
+        ),
+        ("p", "origin", "tie", None, false),
+        ("p", "origin", "legacy-tie", None, false),
+        ("p", "fractional-origin", "legacy-tie", None, false),
+        ("p", "fractional-origin", "tie", None, true),
+        ("p", "fractional-origin", "legacy-before", None, true),
+        ("p", "origin", "offset-before", None, false),
+        ("p", "origin", "foreign", None, false),
+        ("p", "origin", "assistant", None, false),
+        ("p", "origin", "missing", None, false),
+        ("別作品", "origin", "before", None, false),
+        ("p", "unsaved", "before", Some(checkpoint_time), true),
+        ("p", "unsaved", "after", Some(checkpoint_time), false),
+        ("p", "unsaved", "tie", Some(checkpoint_time), false),
+        (
+            "p",
+            "unsaved",
+            "legacy-tie",
+            Some("2026-12-03T03:00:00.500Z"),
+            false,
+        ),
+        ("p", "unsaved", "unsaved", Some(checkpoint_time), false),
+        ("p", "unsaved", "before", None, false),
+        ("p", "foreign", "before", Some(checkpoint_time), false),
+        ("p", "assistant", "before", Some(checkpoint_time), false),
+    ] {
+        let mut payload = json!({
+            "projectId": project,
+            "chatSessionId": "s",
+            "userMessageId": origin,
+            "assistantMessageId": "assistant",
+            "historyCutMessageId": cut,
+        });
+        if let Some(fallback) = fallback {
+            payload["originUserCreatedAt"] = json!(fallback);
+        }
+        let request = serde_json::from_value(payload).expect("履歴切断の入力");
+        let actual = agent_runs::read_turn_persistence(&db, request).expect("保存状態の読取");
+        assert_eq!(
+            serde_json::to_value(actual).unwrap(),
+            json!({
+                "userMessageComplete": matches!(origin, "origin" | "fractional-origin") && project == "p",
+                "assistantMessageComplete": project == "p",
+                "assistantContentPresent": project == "p",
+                "historyCutAllowed": allowed,
+            }),
+            "{project}/{origin}/{cut}/{fallback:?}",
+        );
+    }
+    assert!(読み取り前後の状態(&db) == before);
+}
+
+#[test]
 fn 保存の読み取りは不正な入力を拒む() {
     let valid = json!({
         "projectId": "p",
@@ -138,6 +222,29 @@ fn 保存の読み取りは不正な入力を拒む() {
         payload.as_object_mut().unwrap().remove(field);
         assert!(parse(payload).is_err(), "missing {field}");
     }
+    let mut cut = valid.clone();
+    cut["historyCutMessageId"] = json!("x".repeat(512));
+    assert!(parse(cut.clone()).is_ok());
+    for invalid in [
+        json!("x".repeat(513)),
+        json!(""),
+        json!(" cut"),
+        json!(1),
+        json!(null),
+    ] {
+        cut["historyCutMessageId"] = invalid;
+        assert!(parse(cut.clone()).is_err(), "{cut}");
+    }
+    cut["historyCutMessageId"] = json!("cut");
+    cut["originUserCreatedAt"] = json!("2026-12-03T03:00:00.000Z");
+    assert!(parse(cut.clone()).is_ok());
+    for invalid in [json!("不明"), json!(1), json!(null)] {
+        cut["originUserCreatedAt"] = invalid;
+        assert!(parse(cut.clone()).is_err(), "{cut}");
+    }
+    let mut timestamp_only = valid.clone();
+    timestamp_only["originUserCreatedAt"] = json!("2026-12-03T03:00:00.000Z");
+    assert!(parse(timestamp_only).is_err());
     let mut unknown = valid;
     unknown["route"] = json!("legacy");
     assert!(parse(unknown).is_err());

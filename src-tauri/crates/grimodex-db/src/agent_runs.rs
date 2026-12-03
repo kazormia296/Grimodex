@@ -812,6 +812,8 @@ pub struct TurnPersistenceRequest {
     chat_session_id: String,
     user_message_id: String,
     assistant_message_id: String,
+    history_cut_message_id: Option<String>,
+    origin_user_created_at: Option<String>,
 }
 
 impl TryFrom<BTreeMap<String, String>> for TurnPersistenceRequest {
@@ -829,9 +831,28 @@ impl TryFrom<BTreeMap<String, String>> for TurnPersistenceRequest {
             chat_session_id: id("chatSessionId")?,
             user_message_id: id("userMessageId")?,
             assistant_message_id: id("assistantMessageId")?,
+            history_cut_message_id: fields.remove("historyCutMessageId"),
+            origin_user_created_at: fields.remove("originUserCreatedAt"),
         };
         if let Some((name, _)) = fields.first_key_value() {
             anyhow::bail!("unknown field `{name}`");
+        }
+        if let Some(message_id) = &request.history_cut_message_id {
+            ensure!(
+                !message_id.is_empty()
+                    && message_id.trim() == message_id
+                    && message_id.encode_utf16().count() <= 512,
+                "invalid historyCutMessageId"
+            );
+        }
+        if let Some(created_at) = &request.origin_user_created_at {
+            ensure!(
+                request.history_cut_message_id.is_some()
+                    && matches!(created_at.len(), 24 | 27)
+                    && chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%dT%H:%M:%S%.3fZ")
+                        .is_ok(),
+                "invalid originUserCreatedAt"
+            );
         }
         Ok(request)
     }
@@ -843,12 +864,15 @@ pub struct TurnPersistence {
     pub user_message_complete: bool,
     pub assistant_message_complete: bool,
     pub assistant_content_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_cut_allowed: Option<bool>,
 }
 
 pub fn read_turn_persistence(
     db: &Database,
     request: TurnPersistenceRequest,
 ) -> Result<TurnPersistence> {
+    // 履歴の文字列順と時刻の前後が一致する場合だけ、別の発言を起点より前と認める。
     db.with_conn(|conn| {
         Ok(conn.query_row(
             "WITH scoped_session AS (
@@ -863,18 +887,38 @@ pub fn read_turn_persistence(
              ), EXISTS(
                  SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
                  WHERE m.id=?4 AND m.role='assistant' AND m.content<>''
-             )",
+             ), CASE WHEN ?5 IS NOT NULL THEN EXISTS(
+                 SELECT 1 FROM chat_messages cut
+                 JOIN (
+                     SELECT s.id, CASE
+                         WHEN origin.id IS NULL THEN ?6
+                         WHEN origin.session_id=s.id AND origin.role='user' THEN origin.created_at
+                     END AS created_at
+                     FROM scoped_session s LEFT JOIN chat_messages origin ON origin.id=?3
+                 ) origin ON origin.id=cut.session_id
+                 WHERE cut.id=?5 AND cut.role='user'
+                   AND (cut.id=?3 OR (
+                       cut.created_at < origin.created_at
+                       AND julianday(cut.created_at) < julianday(origin.created_at)
+                       AND (unixepoch(cut.created_at) <> unixepoch(origin.created_at)
+                           OR (instr(cut.created_at, '.') > 0 AND instr(origin.created_at, '.') > 0))
+                   ))
+             ) END",
             params![
                 request.project_id,
                 request.chat_session_id,
                 request.user_message_id,
                 request.assistant_message_id,
+                request.history_cut_message_id,
+                // 未保存の起点には、会話の並びと保存に使う renderer の w0.userCreatedAt を使う。
+                request.origin_user_created_at,
             ],
             |row| {
                 Ok(TurnPersistence {
                     user_message_complete: row.get(0)?,
                     assistant_message_complete: row.get(1)?,
                     assistant_content_present: row.get(2)?,
+                    history_cut_allowed: row.get(3)?,
                 })
             },
         )?)

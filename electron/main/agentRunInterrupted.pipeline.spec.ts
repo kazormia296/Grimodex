@@ -84,6 +84,11 @@ const userMessage = {
   content: "北門の番人について教えて。",
   createdAt: "2026-12-03T03:00:00.000Z",
 };
+const earlierMessage = {
+  id: "earlier-message",
+  content: "北門に着いた。",
+  createdAt: "2026-12-03T02:59:00.000Z",
+};
 const operationId = "chat-turn";
 const userRole = "user";
 
@@ -198,6 +203,7 @@ function ok<T>(value: T) {
 async function saveUserMessage(
   invoke: Awaited<ReturnType<typeof openFixture>>["invoke"],
   chatSessionId: string,
+  message = userMessage,
 ) {
   vi.stubGlobal("window", { grimodex: { invoke } });
   // renderer の型検査は renderer 側で行い、実行時は Vite の @ alias から読む。
@@ -210,7 +216,7 @@ async function saveUserMessage(
       extra: { id: string; createdAt: string; recordTimelapse: boolean },
     ): Promise<unknown>;
   };
-  const { id, content, createdAt } = userMessage;
+  const { id, content, createdAt } = message;
   await expect(
     addMessage(chatSessionId, userRole, content, {
       id,
@@ -218,7 +224,7 @@ async function saveUserMessage(
       recordTimelapse: false,
     }),
   ).resolves.toMatchObject({
-    ...userMessage,
+    ...message,
     sessionId: chatSessionId,
     role: userRole,
   });
@@ -229,9 +235,19 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
     {
       name: "発言が未保存なら終端せず、保存後に破棄する",
       savedBeforeInterrupt: false,
+      historyCut: false,
     },
-    { name: "発言を保存済みならそのまま破棄する", savedBeforeInterrupt: true },
-  ])("$name", async ({ savedBeforeInterrupt }) => {
+    {
+      name: "発言を保存済みならそのまま破棄する",
+      savedBeforeInterrupt: true,
+      historyCut: false,
+    },
+    {
+      name: "以前の発言から履歴を切断するときは起点を保存せず破棄する",
+      savedBeforeInterrupt: false,
+      historyCut: true,
+    },
+  ])("$name", async ({ savedBeforeInterrupt, historyCut }) => {
     const { native, invoke, scope, runId } = await openFixture(true);
     const { projectId, chatSessionId, expectedWorkspacePath } = scope;
     await expect(
@@ -241,6 +257,8 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
         method: "run",
       }),
     ).resolves.toEqual(ok({ rows: [] }));
+    if (historyCut)
+      await saveUserMessage(invoke, chatSessionId, earlierMessage);
     const notification = { projectId, expectedWorkspacePath, operationId };
     const start = {
       ...notification,
@@ -297,16 +315,28 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
       }),
     );
 
-    const close = () => invoke(closeAfterPreserve, { ...target, operationId });
+    const close = (historyCutMessageId?: string) =>
+      invoke(closeAfterPreserve, {
+        ...target,
+        operationId,
+        ...(historyCutMessageId === undefined ? {} : { historyCutMessageId }),
+      });
     if (!savedBeforeInterrupt) {
       await expect(close()).resolves.toEqual(ok({ status: "needs_preserve" }));
       await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
         found,
       );
-      await saveUserMessage(invoke, chatSessionId);
+      if (historyCut) {
+        await expect(close(userMessage.id)).resolves.toEqual(
+          ok({ status: "needs_preserve" }),
+        );
+      } else {
+        await saveUserMessage(invoke, chatSessionId);
+      }
     }
-    await expect(close()).resolves.toEqual(ok({ status: "discarded" }));
-    await expect(close()).resolves.toEqual(ok({ status: "conflict" }));
+    const cut = historyCut ? earlierMessage.id : undefined;
+    await expect(close(cut)).resolves.toEqual(ok({ status: "discarded" }));
+    await expect(close(cut)).resolves.toEqual(ok({ status: "conflict" }));
     await expect(invoke(interruptedStatus, scope)).resolves.toEqual(
       ok({ status: "none" }),
     );
@@ -317,6 +347,7 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
         version: version + 1,
       },
     );
+    const remaining = historyCut ? earlierMessage : userMessage;
     await expect(
       invoke("db_execute", {
         sql: "SELECT id, content, created_at FROM chat_messages WHERE session_id = ? AND role = 'user'",
@@ -327,9 +358,9 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
       ok({
         rows: [
           {
-            id: userMessage.id,
-            content: userMessage.content,
-            created_at: userMessage.createdAt,
+            id: remaining.id,
+            content: remaining.content,
+            created_at: remaining.createdAt,
           },
         ],
       }),
