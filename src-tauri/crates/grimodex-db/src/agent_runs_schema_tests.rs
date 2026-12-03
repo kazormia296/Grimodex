@@ -1972,6 +1972,94 @@ fn finish_without_messages_checks_owner_version_and_outcome() {
 }
 
 #[test]
+fn 保存途中の印は中断と再開拒否で残り再開成功で消える() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "old")).expect("開始する");
+    let finalizing = agent_runs::begin_finalizing(
+        &db,
+        "r",
+        "old",
+        ActiveStatus::Running,
+        0,
+        TerminalOutcome::Completed,
+        "assistant",
+    )
+    .expect("保存を始める");
+    let interrupted = agent_runs::recover_finalizing(
+        &db,
+        "old",
+        &FinalizingEvidence {
+            run_id: "r",
+            version: finalizing.version,
+            user_message_complete: true,
+            assistant_message_complete: false,
+        },
+        InterruptReason::AppShutdown,
+        None,
+    )
+    .expect("保存途中の回を中断する");
+    assert_eq!(interrupted.outcome, RecoveryOutcome::Interrupted);
+
+    let view = || {
+        let view = agent_runs::get_run_view(&db, "r", None)
+            .expect("概要を読む")
+            .expect("回が存在する");
+        serde_json::to_value(view).expect("概要を JSON にする")
+    };
+    let assert_target = |target| {
+        let view = view();
+        assert_eq!(view["finalizingTargetStatus"], target);
+        assert_eq!(view["finalizingTargetReason"], target);
+    };
+    assert_target(json!("completed"));
+    let claim = || ClaimRequest {
+        run_id: "r",
+        old_owner: "old",
+        new_owner: "new",
+        expected_version: interrupted.version,
+        request_id: "claim",
+        gate: ResumeGate::Allowed,
+        answer: None,
+    };
+    assert_eq!(
+        agent_runs::claim_run(
+            &db,
+            ClaimRequest {
+                gate: ResumeGate::Blocked(ResumeBlockReason::AiPolicy),
+                ..claim()
+            },
+        )
+        .expect("再開拒否を記録する"),
+        None
+    );
+    assert_target(json!("completed"));
+
+    let claimed = agent_runs::claim_run(&db, claim())
+        .expect("再開する")
+        .expect("再開に成功する");
+    assert_eq!(claimed.status, "running");
+    assert_target(json!(null));
+    assert_eq!(
+        agent_runs::claim_run(&db, claim()).expect("再開を再送する"),
+        Some(claimed)
+    );
+    agent_runs::interrupt_run(
+        &db,
+        "r",
+        "new",
+        ActiveStatus::Running,
+        interrupted.version + 1,
+        InterruptReason::RendererLost,
+    )
+    .expect("別の理由で中断する");
+    let interrupted_view = view();
+    assert_eq!(interrupted_view["status"], "interrupted");
+    assert_eq!(interrupted_view["interruptReason"], "renderer_lost");
+    assert_target(json!(null));
+}
+
+#[test]
 fn claim_replay_and_two_claims() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["s"]);
@@ -2203,6 +2291,211 @@ fn superseding_start_discards_only_when_new_run_commits() {
         Ok(())
     })
     .expect("atomic change");
+}
+
+#[test]
+fn 初期チェックポイントを開始時に保存して後続の更新を受け付ける() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s", "legacy"]);
+    agent_runs::start_run(&db, &start("legacy", "legacy", "owner")).expect("従来どおり開始する");
+    let legacy =
+        agent_runs::read_resume_state(&db, "legacy", Some("owner")).expect("従来の再開状態を読む");
+    assert_eq!(serde_json::to_value(legacy).unwrap()["checkpointStep"], 0);
+
+    let checkpoint = json!({"body": "初期チェックポイントの本文"});
+    let digest = "digest";
+    let state =
+        agent_runs::start_run_with_checkpoint(&db, &start("r", "s", "owner"), &checkpoint, digest)
+            .expect("初期チェックポイントつきで開始する");
+    assert_eq!(
+        state,
+        RunState {
+            run_id: "r".into(),
+            version: 0,
+            status: "running".into(),
+        }
+    );
+    let resume = agent_runs::read_resume_state(&db, "r", Some("owner")).expect("再開状態を読む");
+    assert_eq!(
+        serde_json::to_value(resume).unwrap(),
+        json!({
+            "runId": "r", "version": 0, "status": "running", "ownedByCaller": true,
+            "checkpointStep": 1, "checkpointDigest": digest, "checkpoint": checkpoint, "ledger": [],
+        })
+    );
+    assert_eq!(
+        agent_runs::start_run_with_checkpoint(
+            &db,
+            &start("other", "s", "owner"),
+            &checkpoint,
+            digest,
+        )
+        .unwrap_err()
+        .to_string(),
+        "AGENT_RUN_UNFINISHED_SESSION_EXISTS"
+    );
+    assert_eq!(
+        db.with_conn(|conn| Ok(conn.query_row(
+            "SELECT count(*) FROM agent_runs WHERE chat_session_id='s'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?))
+        .expect("セッションの回の件数を読む"),
+        1
+    );
+    assert_eq!(
+        agent_runs::write_checkpoint(&db, "r", "owner", 1, &checkpoint, digest)
+            .unwrap_err()
+            .to_string(),
+        "AGENT_RUN_CHECKPOINT_STEP_MISMATCH"
+    );
+    agent_runs::write_checkpoint(&db, "r", "owner", 2, &json!({}), "")
+        .expect("step 2 に進める。既存の更新経路では空の digest も使える");
+    let resume =
+        agent_runs::read_resume_state(&db, "r", Some("owner")).expect("更新後の状態を読む");
+    assert_eq!(serde_json::to_value(resume).unwrap()["checkpointStep"], 2);
+}
+
+#[test]
+fn 不正な初期チェックポイントでは回を作らない() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    let run = start("r", "s", "owner");
+    for checkpoint in [json!([]), json!("初期チェックポイントの本文"), json!(null)] {
+        初期チェックポイントの拒否を確認(&db, &run, &checkpoint, "digest");
+    }
+    agent_runs::start_run(&db, &run).expect("同じセッションで開始する");
+}
+
+fn 入れ子のチェックポイント(深さ: usize) -> serde_json::Value {
+    (0..深さ).fold(
+        json!("チェックポイント本文"),
+        |内側, _| json!({ "x": 内側 }),
+    )
+}
+
+#[test]
+fn 深すぎる初期チェックポイントを拒み同じセッションで開始し直せる() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    let run = start("r", "s", "owner");
+    初期チェックポイントの拒否を確認(
+        &db,
+        &run,
+        &入れ子のチェックポイント(128),
+        "digest",
+    );
+
+    let checkpoint = 入れ子のチェックポイント(127);
+    agent_runs::start_run_with_checkpoint(&db, &run, &checkpoint, "digest")
+        .expect("同じセッションで読み戻せる最大の深さのチェックポイントを保存する");
+    let resume = agent_runs::read_resume_state(&db, "r", Some("owner")).expect("再開状態を読む");
+    assert_eq!(
+        serde_json::to_value(resume).unwrap()["checkpoint"],
+        checkpoint
+    );
+}
+
+#[test]
+fn 深すぎるチェックポイントへの更新を拒みステップを保つ() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("回を開始する");
+    let checkpoint = 入れ子のチェックポイント(127);
+    agent_runs::write_checkpoint(&db, "r", "owner", 1, &checkpoint, "digest")
+        .expect("読み戻せる最大の深さのチェックポイントを保存する");
+
+    assert_eq!(
+        agent_runs::write_checkpoint(
+            &db,
+            "r",
+            "owner",
+            2,
+            &入れ子のチェックポイント(128),
+            "digest"
+        )
+        .unwrap_err()
+        .to_string(),
+        "AGENT_RUN_CHECKPOINT_INVALID"
+    );
+    let resume = agent_runs::read_resume_state(&db, "r", Some("owner")).expect("再開状態を読む");
+    let resume = serde_json::to_value(resume).unwrap();
+    assert_eq!(resume["checkpointStep"], 1);
+    assert_eq!(resume["checkpoint"], checkpoint);
+}
+
+#[test]
+fn 初期チェックポイントの空のダイジェストを拒む() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    let run = start("r", "s", "owner");
+    初期チェックポイントの拒否を確認(&db, &run, &json!({}), "");
+    agent_runs::start_run(&db, &run).expect("同じセッションで開始する");
+}
+
+#[test]
+fn マストラのメモリーターンでは初期チェックポイントを拒む() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    let run = RunStart {
+        mastra_memory_turn: true,
+        route: RunRoute::Mastra,
+        ..start("r", "s", "owner")
+    };
+    初期チェックポイントの拒否を確認(&db, &run, &json!({}), "digest");
+    agent_runs::start_run(&db, &run).expect("同じセッションで開始する");
+}
+
+fn 初期チェックポイントの拒否を確認(
+    db: &Database,
+    run: &RunStart<'_>,
+    checkpoint: &serde_json::Value,
+    digest: &str,
+) {
+    assert_eq!(
+        agent_runs::start_run_with_checkpoint(db, run, checkpoint, digest)
+            .unwrap_err()
+            .to_string(),
+        "AGENT_RUN_CHECKPOINT_INVALID"
+    );
+    assert_eq!(
+        db.with_conn(|conn| Ok(
+            conn.query_row("SELECT count(*) FROM agent_runs", [], |row| {
+                row.get::<_, i64>(0)
+            })?
+        ))
+        .expect("回の件数を読む"),
+        0
+    );
+}
+
+#[test]
+fn 初期チェックポイントの書き込みに失敗すると開始も取り消す() {
+    let db = current_schema_memory().expect("スキーマを作る");
+    seed(&db, &["s"]);
+    // INSERT の後で UPDATE だけを失敗させ、同じトランザクションが巻き戻ることを確かめる。
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER reject_initial_checkpoint BEFORE UPDATE OF checkpoint ON agent_runs
+             WHEN NEW.checkpoint_digest='reject'
+             BEGIN SELECT RAISE(ABORT, '試験用の書き込み失敗'); END;",
+        )?;
+        Ok(())
+    })
+    .expect("試験用トリガーを設定する");
+    let run = start("r", "s", "owner");
+    let checkpoint = json!({});
+    assert_eq!(
+        agent_runs::start_run_with_checkpoint(&db, &run, &checkpoint, "reject")
+            .unwrap_err()
+            .to_string(),
+        "試験用の書き込み失敗"
+    );
+    assert!(agent_runs::get_run_status(&db, "r")
+        .expect("開始に失敗した回の状態を読む")
+        .is_none());
+    agent_runs::start_run_with_checkpoint(&db, &run, &checkpoint, "digest")
+        .expect("同じセッションで開始し直す");
 }
 
 #[test]

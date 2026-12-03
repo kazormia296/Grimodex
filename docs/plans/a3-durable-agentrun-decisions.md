@@ -891,7 +891,12 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
 
 - **§5.1 の防御に関わる技術判断（確認済み、問 78-3(c)）**：
   - claim 後の再読込で step・digest を照合し、判定が反転して `blocked_hidden` になったら `mark_not_resumable(hidden_source_read)` の後に `interrupt_run(renderer_lost)`。上限の導出は `min(保存値, 今の導出値)` とし、現在の導出値より緩めない。
-  - `endpointHash` は `providerId`、正規化した endpoint（scheme・小文字の host・port・path。資格情報と query を除く）、API 種別の canonical JSON の sha256 とする。保存するのは hash だけ。URL や key は保存・log ともに対象外。5-1c で host の大文字・末尾 slash・資格情報・query の扱いと、異なる接続先の識別を試験する。query は資格情報（例：`?key=`）を含みうる。含めると、key の差し替えだけで接続先が変わったと判定して再開を止め、資格情報由来の値も保存することになる。query を除くため、query で deployment を切り替える接続先（例：`api-version`）の差は検出できない。この限界は旗の前に提示する。query を除くのは、問 78-3(c) で接続先の識別値の定義を技術判断として扱うと確認された範囲での担当の判断。
+  - `endpointHash` は `providerId`、正規化した endpoint（scheme・小文字の host・port・入力の path）、query と fragment の**有無**の canonical JSON の sha256 とする。保存するのは hash だけ。URL や key は保存・log ともに対象外。5-1c（#1386）で host の大文字・末尾 slash・資格情報・query の扱いと、異なる接続先の識別を試験した。query は資格情報（例：`?key=`）を含みうる。含めると、key の差し替えだけで接続先が変わったと判定して再開を止め、資格情報由来の値も保存することになるので、**値は入れない**。query を除くため、query で deployment を切り替える接続先（例：`api-version`）の差は検出できない。この限界は旗の前に提示する。query を除くのは、問 78-3(c) で接続先の識別値の定義を技術判断として扱うと確認された範囲での担当の判断。
+  - **5-1c で決めた細部（旧記述の訂正。技術判断）**：
+    - **API の形式（`apiVariant` など）は hash に入れない**（旧記述は「API 種別を含める」）。実効の API は設定と model から決まり、Rust の規則の複製になるため。**限界：同じ接続先・同じ model での API 形式の切替（例：`/v1/chat/completions` と `/v1/responses`）は検出しない。** 確認済みの項目 12 は「接続先または model が変わった回は続けられない」で、接続先（providerId・endpoint）と model（`modelId` の比較）は検出する。この限界は旗の前に提示する。
+    - path は `URL.pathname` の意味的な正規化を使わず、入力の文字列の path 部分をそのまま使う（`/v1` と `/v1//%2e` を同一にしない）。末尾の `/` は Rust の連結（ベース URL 全体の末尾の `/` を除いて path を連結する）に合わせ、ベース URL 全体の末尾だけを除く。
+    - query・fragment は値を入れず**有無**だけ入れる（Rust は path を文字列連結するので、query の有無でも実際の送信パスが変わる）。
+    - model・endpointId は、長さ・空白と制御文字・`@`・`?`・`#`・`:/` を含まない識別子の形だけを受ける（資格情報つき URL が `modelId` として保存・比較に出る経路を作らない）。openai-compatible の接続先は Rust と同じ順序（`endpointId` の明示 → 保存済みの active → 先頭）で 1 要素だけ選び、その要素だけを検証する。設定が壊れている・期限超過・CLI・Codex App Server は束縛を作らない（従来どおり `unrecorded`）。
   - 引き渡しは loop 入口の ack で確認する。15 秒は暫定で、旗の前に別に伺う。ExecutionAuthority は問 70-4 のとおり A4a に先送りし、既存の gate を呼ぶ。`propose_setting_change`（effect=ui）は `run_app_command` と同じ「結果が分からない」とする。
   - この 6 点は §5.1 の重要な変更（新しい契約・許可の変更）に当たらない技術判断として扱うことを確認済み（問 78-3(c)）。確認した actor・防御・受信先・受入れに重要な変更がある場合は、実装の mutation 前に改めて利用者の確認を得る。
 

@@ -47,6 +47,7 @@ const mocks = vi.hoisted(() => ({
   buildShellCommandHandlers: vi.fn(() => ({})),
   registerShellBridgeHandlers: vi.fn(),
   focusPanelWindow: vi.fn(),
+  getWindow: vi.fn(),
   hasPanelWindow: vi.fn(),
   openPanelWindow: vi.fn(),
 }));
@@ -76,6 +77,7 @@ vi.mock("./shellCommands.js", () => ({
 
 vi.mock("./windows.js", () => ({
   focusPanelWindow: mocks.focusPanelWindow,
+  getWindow: mocks.getWindow,
   hasPanelWindow: mocks.hasPanelWindow,
   openPanelWindow: mocks.openPanelWindow,
 }));
@@ -356,6 +358,127 @@ describe("agent_run_notify IPC", () => {
       expect(issue).not.toHaveBeenCalled();
       expect(getAiSettings).not.toHaveBeenCalled();
       expect(recorder.recordResponse).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("AgentRun 再開・破棄の IPC", () => {
+  const scope = {
+    projectId: "project",
+    chatSessionId: "chat",
+    expectedWorkspacePath: "/workspace",
+  };
+  const target = { ...scope, runId: "run", expectedVersion: 0 };
+  const operation = { ...target, operationId: "operation" };
+
+  it.each([
+    ["agent_run_interrupted_status", scope],
+    ["agent_run_interrupted_content", target],
+    ["agent_run_close_after_preserve", operation],
+    ["agent_run_resume", { ...operation, requestId: "request" }],
+  ] as const)(
+    "%s は形だけを検証し、依存もログも使わない",
+    async (command, request) => {
+      const getAiSettings = vi.fn();
+      const dbExecute = vi.fn();
+      const agentRunStart = vi.fn();
+      const workspaceMatches = vi.fn();
+      const resolveStartBinding = vi.fn();
+      const start = vi.fn();
+      const recorder = {
+        recordResponse: vi.fn(),
+        recordSubagentExecution: vi.fn(),
+      };
+      const gate = await createProfileEgressGate(null);
+      const issue = vi.spyOn(gate, "issueCallerIdentity");
+      const assertInvoke = vi.spyOn(gate, "assertInvoke");
+      const shell = vi.fn(() => ({}));
+      registerIpcRouter(
+        {
+          getAiSettings,
+          dbExecute,
+          agentRunStart,
+        } as unknown as NapiBackendLike,
+        shell,
+        undefined,
+        undefined,
+        undefined,
+        gate,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          enabled: true,
+          recorder,
+          lifecycle: {
+            workspaceMatches,
+            resolveStartBinding,
+            recorder: { start },
+          } as unknown as AgentRunLifecycle,
+        },
+      );
+
+      const sender = vi.fn(() => {
+        throw new Error("sender に触れた");
+      });
+      const event = Object.defineProperty({ sender: undefined }, "sender", {
+        get: sender,
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const log = vi.spyOn(console, "log").mockImplementation(() => {});
+      const debug = vi.spyOn(console, "debug").mockImplementation(() => {});
+      const unreadable = new Proxy(
+        {},
+        {
+          ownKeys() {
+            throw new Error("応答やログに出してはいけない本文");
+          },
+        },
+      );
+      for (const invalid of [
+        null,
+        { ...request, userMessage: "応答やログに出してはいけない本文" },
+        unreadable,
+      ]) {
+        await expect(invokeHandler()(event, command, invalid)).resolves.toEqual(
+          {
+            ok: true,
+            value: { status: "invalid" },
+          },
+        );
+      }
+      await expect(invokeHandler()(event, command, request)).resolves.toEqual({
+        ok: true,
+        value: { status: "not_recording" },
+      });
+      for (const spy of [
+        sender,
+        issue,
+        assertInvoke,
+        shell,
+        mocks.buildShellCommandHandlers,
+        mocks.getWindow,
+        workspaceMatches,
+        resolveStartBinding,
+        start,
+        getAiSettings,
+        dbExecute,
+        agentRunStart,
+        recorder.recordResponse,
+        recorder.recordSubagentExecution,
+        warn,
+        error,
+        log,
+        debug,
+      ]) {
+        expect(spy).not.toHaveBeenCalled();
+      }
     },
   );
 });

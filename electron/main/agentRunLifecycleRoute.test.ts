@@ -233,6 +233,19 @@ describe("agent_run_notify route", () => {
     },
   );
 
+  it("start の本文を recorder に渡し、応答とログには含めない", async () => {
+    const { notify, recorder } = fixture();
+    const userMessage = "この本文は応答に出さない";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await expect(notify({ ...start, userMessage })).resolves.toEqual({
+      status: "recorded",
+    });
+    expect(recorder.start).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ userMessage }),
+    );
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("does not start without a binding", async () => {
     const { notify, lifecycle, recorder } = fixture();
     lifecycle.resolveStartBinding.mockResolvedValue(undefined);
