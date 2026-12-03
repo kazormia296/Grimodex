@@ -3,7 +3,10 @@ import {
   type AgentRunNotifyRequest,
   type AgentRunNotifyResponse,
 } from "@/../electron/shared/agentRunLifecycleWire";
-import type { AgentRunStopWord } from "@/../electron/shared/agentRunStopReason";
+import {
+  AGENT_RUN_STOP_WORD_TABLE,
+  type AgentRunStopWord,
+} from "@/../electron/shared/agentRunStopReason";
 import { isAgentRunNotifyStatus } from "@/lib/agentRunNotifyApi";
 
 type StartRequest = Extract<AgentRunNotifyRequest, { event: "start" }>;
@@ -38,7 +41,6 @@ type Deps = {
 };
 
 export type TurnNotifier = {
-  start(): Promise<void>;
   recorded(): boolean;
   finalizing(word: FinalizingWord): Promise<void>;
   finalized(): Promise<void>;
@@ -116,7 +118,10 @@ export function createAgentRunNotifier({
   }
 
   return {
-    forTurn(turn: Turn): TurnNotifier {
+    forTurn(turn: Turn): TurnNotifier & {
+      start(): Promise<void>;
+      closeUnconfirmed(word?: AgentRunStopWord): Promise<void>;
+    } {
       if (!enabled) {
         return {
           start: noop,
@@ -124,6 +129,7 @@ export function createAgentRunNotifier({
           finalizing: noop,
           finalized: noop,
           closed: noop,
+          closeUnconfirmed: noop,
         };
       }
       expireTerminals();
@@ -133,6 +139,8 @@ export function createAgentRunNotifier({
         projectId,
         chatSessionId,
         userMessageId,
+        userMessage,
+        w0,
         assistantMessageId,
         provider,
         model,
@@ -261,6 +269,8 @@ export function createAgentRunNotifier({
             event: "start",
             chatSessionId,
             userMessageId,
+            userMessage,
+            w0,
             assistantMessageId,
             ...(provider == null ? {} : { provider }),
             ...(model == null ? {} : { model }),
@@ -291,6 +301,20 @@ export function createAgentRunNotifier({
           }),
         finalized: () => terminal({ event: "finalized" }),
         closed: (word) => terminal({ event: "closed", word }),
+        closeUnconfirmed(word) {
+          // 保存側が終端を担当する回は、保留中の再送もその経路に任せる。
+          // 放棄は記録済みの回と同様に通知せず、5-1h の abandoned で扱う。
+          if (
+            !word ||
+            AGENT_RUN_STOP_WORD_TABLE[word]?.kind !== "interrupt" ||
+            startResult !== undefined ||
+            calls.finalizing ||
+            calls.closed
+          ) {
+            return noop();
+          }
+          return terminal({ event: "closed", word });
+        },
       };
     },
   };

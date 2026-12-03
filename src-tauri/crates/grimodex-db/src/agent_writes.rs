@@ -1945,10 +1945,12 @@ fn existing_request_result(
     request_id: &str,
     request_hash: &str,
     conflict_marker: &str,
+    surface: Option<&str>,
 ) -> anyhow::Result<Option<AgentWriteResult>> {
     let row = conn
         .query_row(
-            "SELECT uj.entity_id, uj.result_version, uj.change_event_uid, ce.payload
+            "SELECT uj.surface, uj.entity_id, uj.result_version,
+                    uj.change_event_uid, ce.payload
              FROM undo_journal uj
              LEFT JOIN change_events ce
                ON ce.project_id = uj.project_id
@@ -1958,16 +1960,20 @@ fn existing_request_result(
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((entity_id, version, change_event_uid, event_payload)) = row else {
+    let Some((journal_surface, entity_id, version, change_event_uid, event_payload)) = row else {
         return Ok(None);
     };
+    if surface == Some("mcp") && journal_surface != "mcp" {
+        anyhow::bail!("{conflict_marker}: request id reused with different payload");
+    }
     let stored_hash = event_payload
         .as_deref()
         .map(request_hash_from_change_payload)
@@ -1984,6 +1990,35 @@ fn existing_request_result(
         change_event_uid,
         undo_journal_id: request_id.to_string(),
     }))
+}
+
+fn ensure_mcp_replay_surface(
+    conn: &rusqlite::Connection,
+    response: &Value,
+    surface: Option<&str>,
+    conflict_marker: &str,
+) -> anyhow::Result<()> {
+    if surface != Some("mcp") {
+        return Ok(());
+    }
+    let conflict = || {
+        anyhow::anyhow!("{conflict_marker}: request id reused with different payload")
+    };
+    let Some(undo_journal_id) = response.get("undoJournalId").and_then(Value::as_str) else {
+        return Err(conflict());
+    };
+    let journal_surface = conn
+        .query_row(
+            "SELECT surface FROM undo_journal WHERE id = ?1",
+            rusqlite::params![undo_journal_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    anyhow::ensure!(
+        journal_surface.as_deref() == Some("mcp"),
+        "{conflict_marker}: request id reused with different payload"
+    );
+    Ok(())
 }
 
 const LANE_SUMMARY_MODEL: &str = "__lane_summary__";
@@ -3545,6 +3580,7 @@ fn agent_codex_create_internal(
                     request_id,
                     &request_hash,
                     "AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT",
+                    surface.as_deref(),
                 )? {
                     return Ok(existing);
                 }
@@ -3746,6 +3782,12 @@ fn agent_codex_update_internal(
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
+                    ensure_mcp_replay_surface(
+                        conn,
+                        &existing,
+                        payload.surface.as_deref(),
+                        request.conflict_marker,
+                    )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
@@ -4341,6 +4383,7 @@ fn agent_snippet_create_with_surface_and_renderer_context(
                     request_id,
                     &request_hash,
                     "AGENT_SNIPPET_CREATE_IDEMPOTENCY_CONFLICT",
+                    Some(surface),
                 )? {
                     return Ok(existing);
                 }
@@ -8444,6 +8487,7 @@ pub fn agent_event_create_with_authority_impl(
                 &request_id,
                 &request_hash,
                 "AGENT_EVENT_CREATE_IDEMPOTENCY_CONFLICT",
+                payload.surface.as_deref(),
             )? {
                 return Ok(existing);
             }
@@ -9144,6 +9188,12 @@ fn agent_event_update_with_request_and_authority_impl(
             }
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
+                    ensure_mcp_replay_surface(
+                        conn,
+                        &existing,
+                        payload.surface.as_deref(),
+                        request.conflict_marker,
+                    )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
@@ -9540,6 +9590,12 @@ fn agent_event_delete_with_request_and_authority_impl(
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
+                    ensure_mcp_replay_surface(
+                        conn,
+                        &existing,
+                        payload.surface.as_deref(),
+                        request.conflict_marker,
+                    )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
@@ -9815,6 +9871,12 @@ fn agent_event_set_participants_with_request_and_authority_impl(
 
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
+                    ensure_mcp_replay_surface(
+                        conn,
+                        &existing,
+                        payload.surface.as_deref(),
+                        request.conflict_marker,
+                    )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
@@ -10082,6 +10144,7 @@ pub fn agent_scene_event_mutate_with_authority_impl(
                 &payload.request_id,
                 &request_hash,
                 "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+                payload.surface.as_deref(),
             )?;
             if existing_request.is_none() {
                 ensure_event_writable_for_surface(
@@ -10366,6 +10429,7 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
                 &payload.request_id,
                 &request_hash,
                 "AGENT_SCENE_EVENT_LINK_BATCH_IDEMPOTENCY_CONFLICT",
+                payload.surface.as_deref(),
             )?;
             if existing_request.is_none() {
                 ensure_event_writable_for_surface(
@@ -10590,6 +10654,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
                 &payload.request_id,
                 &request_hash,
                 "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+                payload.surface.as_deref(),
             )?;
             if payload.cause_event_id == payload.effect_event_id {
                 anyhow::bail!("self-loop event relation forbidden");
@@ -14656,6 +14721,208 @@ mod tests {
     }
 
     #[test]
+    fn mcp_replay_rejects_non_mcp_undo_journal_receipts_without_writes() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let counts = || {
+            (
+                table_count(&db, "snippets"),
+                table_count(&db, "events"),
+                table_count(&db, "undo_journal"),
+                table_count(&db, "change_events"),
+            )
+        };
+        let assert_conflict = |result: anyhow::Result<Value>, marker: &str, before| {
+            let error = format!("{:#}", result.expect_err("cross-surface replay must conflict"));
+            assert!(
+                error.contains(&format!("{marker}: request id reused with different payload")),
+                "{error}"
+            );
+            assert_eq!(counts(), before);
+        };
+
+        let snippet = AgentSnippetCreatePayload {
+            request_id: Some("surface-snippet".to_string()),
+            snippet_id: None,
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            title: "Snippet".to_string(),
+            content: None,
+            scene_id: None,
+            source_chat_message_id: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+            authorship_spans: vec![],
+        };
+        agent_snippet_create_with_surface_impl(&db, snippet.clone(), "manual")
+            .expect("manual snippet create");
+        let before = counts();
+        assert_conflict(
+            agent_snippet_create_with_surface_impl(&db, snippet, "mcp"),
+            "AGENT_SNIPPET_CREATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+
+        let mut create = empty_create(&project_id, "MCP replay event");
+        create.request_id = "surface-event-create".to_string();
+        create.surface = Some("manual".to_string());
+        let created = agent_event_create_impl(&db, create.clone()).expect("manual event create");
+        let event_id = created["entityId"].as_str().expect("event id").to_string();
+        let before = counts();
+        create.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_create_impl(&db, create),
+            "AGENT_EVENT_CREATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &event_id), 1);
+
+        let scene_id = insert_scene(&db, &project_id);
+        let (linked_event_id, _) = create_event(&db, &project_id, "Stamp", vec![], vec![]);
+        let mut stamp = scene_payload(&project_id, &scene_id, &linked_event_id);
+        stamp.request_id = "surface-scene-stamp".to_string();
+        stamp.surface = Some("manual".to_string());
+        agent_scene_event_mutate_impl(&db, stamp.clone(), true).expect("manual scene stamp");
+        let before = counts();
+        let version = event_version(&db, &linked_event_id);
+        stamp.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_scene_event_mutate_impl(&db, stamp, true),
+            "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &linked_event_id), version);
+
+        let (unlinked_event_id, _) = create_event(&db, &project_id, "Unstamp", vec![], vec![]);
+        let mut seed_link = scene_payload(&project_id, &scene_id, &unlinked_event_id);
+        seed_link.request_id = "surface-unstamp-seed".to_string();
+        seed_link.surface = Some("manual".to_string());
+        agent_scene_event_mutate_impl(&db, seed_link, true).expect("seed scene link");
+        let mut unstamp = scene_payload(&project_id, &scene_id, &unlinked_event_id);
+        unstamp.request_id = "surface-scene-unstamp".to_string();
+        unstamp.surface = Some("manual".to_string());
+        agent_scene_event_mutate_impl(&db, unstamp.clone(), false).expect("manual scene unstamp");
+        let before = counts();
+        let version = event_version(&db, &unlinked_event_id);
+        unstamp.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_scene_event_mutate_impl(&db, unstamp, false),
+            "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &unlinked_event_id), version);
+
+        let (cause, _) = create_event(&db, &project_id, "Cause", vec![], vec![]);
+        let (effect, _) = create_event(&db, &project_id, "Effect", vec![], vec![]);
+        let mut add = relation_payload(&project_id, &cause, &effect);
+        add.request_id = "surface-relation-add".to_string();
+        add.surface = Some("manual".to_string());
+        agent_event_relation_mutate_impl(&db, add.clone(), true).expect("manual relation add");
+        let before = counts();
+        let versions = (event_version(&db, &cause), event_version(&db, &effect));
+        add.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_relation_mutate_impl(&db, add, true),
+            "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(
+            (event_version(&db, &cause), event_version(&db, &effect)),
+            versions
+        );
+
+        let (remove_cause, _) = create_event(&db, &project_id, "Remove cause", vec![], vec![]);
+        let (remove_effect, _) = create_event(&db, &project_id, "Remove effect", vec![], vec![]);
+        let mut seed_relation = relation_payload(&project_id, &remove_cause, &remove_effect);
+        seed_relation.request_id = "surface-relation-remove-seed".to_string();
+        seed_relation.surface = Some("manual".to_string());
+        agent_event_relation_mutate_impl(&db, seed_relation, true).expect("seed relation");
+        let mut remove = relation_payload(&project_id, &remove_cause, &remove_effect);
+        remove.request_id = "surface-relation-remove".to_string();
+        remove.surface = Some("manual".to_string());
+        agent_event_relation_mutate_impl(&db, remove.clone(), false)
+            .expect("manual relation remove");
+        let before = counts();
+        let versions = (
+            event_version(&db, &remove_cause),
+            event_version(&db, &remove_effect),
+        );
+        remove.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_relation_mutate_impl(&db, remove, false),
+            "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(
+            (
+                event_version(&db, &remove_cause),
+                event_version(&db, &remove_effect),
+            ),
+            versions
+        );
+
+        let (mcp_stamp_event, _) = create_event(&db, &project_id, "MCP stamp", vec![], vec![]);
+        let mut mcp_stamp = scene_payload(&project_id, &scene_id, &mcp_stamp_event);
+        mcp_stamp.request_id = "surface-mcp-scene-stamp".to_string();
+        mcp_stamp.surface = Some("mcp".to_string());
+        let first = agent_scene_event_mutate_impl(&db, mcp_stamp.clone(), true).expect("MCP stamp");
+        let before = counts();
+        let replay = agent_scene_event_mutate_impl(&db, mcp_stamp, true).expect("MCP stamp retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let (mcp_unstamp_event, _) = create_event(&db, &project_id, "MCP unstamp", vec![], vec![]);
+        let mut mcp_seed_link = scene_payload(&project_id, &scene_id, &mcp_unstamp_event);
+        mcp_seed_link.request_id = "surface-mcp-unstamp-seed".to_string();
+        mcp_seed_link.surface = Some("mcp".to_string());
+        agent_scene_event_mutate_impl(&db, mcp_seed_link, true).expect("seed MCP link");
+        let mut mcp_unstamp = scene_payload(&project_id, &scene_id, &mcp_unstamp_event);
+        mcp_unstamp.request_id = "surface-mcp-scene-unstamp".to_string();
+        mcp_unstamp.surface = Some("mcp".to_string());
+        let first = agent_scene_event_mutate_impl(&db, mcp_unstamp.clone(), false)
+            .expect("MCP unstamp");
+        let before = counts();
+        let replay = agent_scene_event_mutate_impl(&db, mcp_unstamp, false)
+            .expect("MCP unstamp retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let (mcp_cause, _) = create_event(&db, &project_id, "MCP cause", vec![], vec![]);
+        let (mcp_effect, _) = create_event(&db, &project_id, "MCP effect", vec![], vec![]);
+        let mut mcp_add = relation_payload(&project_id, &mcp_cause, &mcp_effect);
+        mcp_add.request_id = "surface-mcp-relation-add".to_string();
+        mcp_add.surface = Some("mcp".to_string());
+        let first = agent_event_relation_mutate_impl(&db, mcp_add.clone(), true)
+            .expect("MCP relation add");
+        let before = counts();
+        let replay = agent_event_relation_mutate_impl(&db, mcp_add, true)
+            .expect("MCP relation add retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let (mcp_remove_cause, _) =
+            create_event(&db, &project_id, "MCP remove cause", vec![], vec![]);
+        let (mcp_remove_effect, _) =
+            create_event(&db, &project_id, "MCP remove effect", vec![], vec![]);
+        let mut mcp_seed_relation =
+            relation_payload(&project_id, &mcp_remove_cause, &mcp_remove_effect);
+        mcp_seed_relation.request_id = "surface-mcp-relation-remove-seed".to_string();
+        mcp_seed_relation.surface = Some("mcp".to_string());
+        agent_event_relation_mutate_impl(&db, mcp_seed_relation, true).expect("seed MCP relation");
+        let mut mcp_remove = relation_payload(&project_id, &mcp_remove_cause, &mcp_remove_effect);
+        mcp_remove.request_id = "surface-mcp-relation-remove".to_string();
+        mcp_remove.surface = Some("mcp".to_string());
+        let first = agent_event_relation_mutate_impl(&db, mcp_remove.clone(), false)
+            .expect("MCP relation remove");
+        let before = counts();
+        let replay = agent_event_relation_mutate_impl(&db, mcp_remove, false)
+            .expect("MCP relation remove retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+    }
+
+    #[test]
     fn direct_agent_create_writers_reject_missing_request_identity() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -16965,6 +17232,275 @@ mod tests {
             Ok(())
         })
         .expect("inspect event retry receipts");
+    }
+
+    #[test]
+    fn mcp_replay_rejects_non_mcp_idempotent_receipts_without_writes() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let counts = || {
+            (
+                table_count(&db, "codex_entries"),
+                table_count(&db, "events"),
+                table_count(&db, "idempotency_requests"),
+                table_count(&db, "undo_journal"),
+                table_count(&db, "change_events"),
+            )
+        };
+        let assert_conflict = |result: anyhow::Result<Value>, marker: &str, before| {
+            let error = format!("{:#}", result.expect_err("cross-surface replay must conflict"));
+            assert!(
+                error.contains(&format!("{marker}: request id reused with different payload")),
+                "{error}"
+            );
+            assert_eq!(counts(), before);
+        };
+
+        let codex_id = "surface-codex-update";
+        tracked_codex_create(&db, &project_id, codex_id, "Before", 3);
+        let mut codex_update = tracked_codex_update_payload(&project_id, codex_id, 1, "After", 6);
+        codex_update.surface = Some("manual".to_string());
+        agent_codex_update_with_request_impl(
+            &db,
+            codex_update.clone(),
+            Some("surface-codex-update-request"),
+            None,
+        )
+        .expect("manual Codex update");
+        let before = counts();
+        let version = codex_root_and_spans(&db, codex_id)["version"].as_i64();
+        codex_update.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_codex_update_with_request_impl(
+                &db,
+                codex_update,
+                Some("surface-codex-update-request"),
+                None,
+            ),
+            "AGENT_CODEX_UPDATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(codex_root_and_spans(&db, codex_id)["version"].as_i64(), version);
+
+        let mut update_seed = empty_create(&project_id, "Update");
+        update_seed.surface = Some("manual".to_string());
+        let update_seed = agent_event_create_impl(&db, update_seed).expect("manual event create");
+        let update_event = update_seed["entityId"].as_str().expect("event id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_field_authority
+                    SET owner_kind = 'ai', explicit_lock = 0, updated_at = 'fixture'
+                  WHERE project_id = ?1 AND entity_kind = 'event'
+                    AND entity_id = ?2 AND field_path = '/title'",
+                rusqlite::params![project_id, update_event],
+            )?;
+            Ok(())
+        })
+        .expect("authorize the application AI title update");
+        let mut update = empty_update(&project_id, &update_event);
+        update.surface = Some("in-app-agent".to_string());
+        update.title = Some("After".to_string());
+        agent_event_update_with_request_impl(
+            &db,
+            update.clone(),
+            Some("surface-event-update"),
+            None,
+        )
+        .expect("in-app event update");
+        let before = counts();
+        let version = event_version(&db, &update_event);
+        update.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_update_with_request_impl(&db, update, Some("surface-event-update"), None),
+            "AGENT_EVENT_UPDATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &update_event), version);
+
+        let participant = insert_codex(&db, &project_id, "Participant");
+        let (participants_event, _) =
+            create_event(&db, &project_id, "Participants", vec![], vec![]);
+        let mut participants = AgentEventParticipantsPayload {
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            surface: Some("manual".to_string()),
+            event_id: participants_event.clone(),
+            base_version: 1,
+            codex_entry_ids: vec![participant],
+            participant_roles: None,
+        };
+        agent_event_set_participants_with_request_impl(
+            &db,
+            participants.clone(),
+            Some("surface-event-participants"),
+        )
+        .expect("manual participant update");
+        let before = counts();
+        let version = event_version(&db, &participants_event);
+        participants.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_set_participants_with_request_impl(
+                &db,
+                participants,
+                Some("surface-event-participants"),
+            ),
+            "AGENT_EVENT_PARTICIPANTS_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &participants_event), version);
+
+        let participant = insert_codex(&db, &project_id, "MCP participant");
+        let (mcp_participants_event, _) =
+            create_event(&db, &project_id, "MCP participants", vec![], vec![]);
+        let mcp_participants = AgentEventParticipantsPayload {
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            surface: Some("mcp".to_string()),
+            event_id: mcp_participants_event.clone(),
+            base_version: 1,
+            codex_entry_ids: vec![participant],
+            participant_roles: None,
+        };
+        let first = agent_event_set_participants_with_request_impl(
+            &db,
+            mcp_participants.clone(),
+            Some("surface-mcp-event-participants"),
+        )
+        .expect("MCP participant update");
+        let before = counts();
+        let replay = agent_event_set_participants_with_request_impl(
+            &db,
+            mcp_participants,
+            Some("surface-mcp-event-participants"),
+        )
+        .expect("MCP participant retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let (delete_event, _) = create_event(&db, &project_id, "Delete", vec![], vec![]);
+        let mut delete = AgentEventIdPayload {
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            surface: Some("manual".to_string()),
+            event_id: delete_event.clone(),
+            base_version: 1,
+            expected: None,
+        };
+        agent_event_delete_with_request_impl(&db, delete.clone(), Some("surface-event-delete"))
+            .expect("manual event delete");
+        let before = counts();
+        delete.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_delete_with_request_impl(&db, delete, Some("surface-event-delete")),
+            "AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        let deleted: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE id = ?1",
+                    [&delete_event],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("check deleted event");
+        assert_eq!(deleted, 0);
+
+        let mut mcp_delete_seed = empty_create(&project_id, "MCP delete");
+        mcp_delete_seed.surface = Some("manual".to_string());
+        let mcp_delete_seed =
+            agent_event_create_impl(&db, mcp_delete_seed).expect("manual event create");
+        let mcp_delete_event = mcp_delete_seed["entityId"]
+            .as_str()
+            .expect("event id")
+            .to_string();
+        db.with_conn(|conn| {
+            let updated = conn.execute(
+                "UPDATE narrative_field_authority
+                    SET owner_kind = 'ai', explicit_lock = 0, updated_at = 'fixture'
+                  WHERE project_id = ?1 AND entity_kind = 'event' AND entity_id = ?2",
+                rusqlite::params![project_id, mcp_delete_event],
+            )?;
+            assert!(updated > 0, "manual event has field authority rows");
+            Ok(())
+        })
+        .expect("authorize MCP event delete");
+        let mcp_delete = AgentEventIdPayload {
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            surface: Some("mcp".to_string()),
+            event_id: mcp_delete_event,
+            base_version: 1,
+            expected: None,
+        };
+        let first = agent_event_delete_with_request_impl(
+            &db,
+            mcp_delete.clone(),
+            Some("surface-mcp-event-delete"),
+        )
+        .expect("MCP event delete");
+        let before = counts();
+        let replay = agent_event_delete_with_request_impl(
+            &db,
+            mcp_delete,
+            Some("surface-mcp-event-delete"),
+        )
+        .expect("MCP event delete retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let mut pruned_seed = empty_create(&project_id, "Pruned");
+        pruned_seed.surface = Some("manual".to_string());
+        let pruned_seed = agent_event_create_impl(&db, pruned_seed).expect("manual event create");
+        let pruned_event = pruned_seed["entityId"].as_str().expect("event id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_field_authority
+                    SET owner_kind = 'ai', explicit_lock = 0, updated_at = 'fixture'
+                  WHERE project_id = ?1 AND entity_kind = 'event'
+                    AND entity_id = ?2 AND field_path = '/title'",
+                rusqlite::params![project_id, pruned_event],
+            )?;
+            Ok(())
+        })
+        .expect("authorize the MCP title update");
+        let mut pruned_update = empty_update(&project_id, &pruned_event);
+        pruned_update.surface = Some("mcp".to_string());
+        pruned_update.title = Some("Saved".to_string());
+        let receipt = agent_event_update_with_request_impl(
+            &db,
+            pruned_update.clone(),
+            Some("surface-pruned-journal"),
+            None,
+        )
+        .expect("MCP event update");
+        let same_mcp_replay = agent_event_update_with_request_impl(
+            &db,
+            pruned_update.clone(),
+            Some("surface-pruned-journal"),
+            None,
+        )
+        .expect("same-surface MCP event retry");
+        assert_eq!(same_mcp_replay, receipt);
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM undo_journal WHERE id = ?1",
+                [&receipt["undoJournalId"].as_str().expect("journal id")],
+            )?;
+            Ok(())
+        })
+        .expect("simulate a pruned undo journal");
+        let before = counts();
+        assert_conflict(
+            agent_event_update_with_request_impl(
+                &db,
+                pruned_update,
+                Some("surface-pruned-journal"),
+                None,
+            ),
+            "AGENT_EVENT_UPDATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
     }
 
     #[test]
