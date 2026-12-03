@@ -8145,16 +8145,18 @@ fn ensure_codex_referenceable(
     Ok(())
 }
 
-/// Verify a scene tree-node belongs to `project_id`; bail otherwise. Prevents a
-/// caller from planting a cross-project row in `scene_events` — a project-A event
-/// linked to a project-B scene. Mirrors `agent_scene_event_mutate_impl`'s guard.
+/// Verify `scene_id` is a scene tree-node (`node_type = 'scene'`) belonging to
+/// `project_id`; bail otherwise. Prevents a caller from planting a cross-project
+/// row in `scene_events` — a project-A event linked to a project-B scene — and
+/// from anchoring an event on a folder or other non-scene node of the same
+/// project. Mirrors `agent_scene_event_mutate_impl`'s guard.
 fn ensure_scene_in_project(
     conn: &rusqlite::Connection,
     project_id: &str,
     scene_id: &str,
 ) -> anyhow::Result<()> {
     let ok: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+        "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
         rusqlite::params![scene_id, project_id],
         |r| r.get(0),
     )?;
@@ -8300,7 +8302,8 @@ pub(crate) fn apply_event_create_in_tx(
         ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
     }
     for scene_id in input.scene_ids {
-        // Scope guard: reject scenes from another project (see above).
+        // Scope guard: reject scenes from another project and non-scene nodes
+        // (see above).
         ensure_scene_in_project(conn, input.project_id, scene_id)?;
     }
     let participant_rows: Vec<(&str, Option<&str>)> = input
@@ -10088,9 +10091,16 @@ pub fn agent_scene_event_mutate_with_authority_impl(
                     payload.surface.as_deref(),
                 )?;
             }
+            // A new link requires a scene. Unlinking only requires the project
+            // scope, so that associations with non-scene nodes written by
+            // earlier versions can still be removed. A replay of an applied
+            // request writes nothing and is checked against its stored result
+            // below.
+            let require_scene = link && existing_request.is_none();
             let scene_ok: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
-                rusqlite::params![payload.scene_id, payload.project_id],
+                "SELECT COUNT(*) FROM tree_nodes
+                 WHERE id = ?1 AND project_id = ?2 AND (node_type = 'scene' OR ?3)",
+                rusqlite::params![payload.scene_id, payload.project_id, !require_scene],
                 |r| r.get(0),
             )?;
             if scene_ok == 0 {
@@ -21741,6 +21751,110 @@ mod tests {
         );
         assert!(participant_has(&db, &event_id, &local));
         assert!(!participant_has(&db, &event_id, &foreign));
+    }
+
+    #[test]
+    fn event_scene_references_reject_same_project_folders_atomically() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let scene_id = insert_scene(&db, &project_id);
+        let next_scene_id = insert_scene(&db, &project_id);
+        let folder_id = "folder-1";
+        db.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+             VALUES (?, ?, 'folder', 'Folder', 'a1')",
+            &[json!(folder_id), json!(project_id)],
+            "run",
+        )
+        .expect("insert folder");
+        let expected_error = format!("scene '{folder_id}' not found in project '{project_id}'");
+
+        let mut create = empty_create(&project_id, "invalid sceneIds");
+        create.scene_ids = Some(vec![scene_id.clone(), folder_id.to_string()]);
+        let error = agent_event_create_impl(&db, create).expect_err("folder in sceneIds");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(table_count(&db, "events"), 0);
+        assert_eq!(table_count(&db, "scene_events"), 0);
+
+        let mut create = empty_create(&project_id, "invalid revealSceneId");
+        create.reveal_scene_id = Some(folder_id.to_string());
+        let error =
+            agent_event_create_impl(&db, create).expect_err("folder in create revealSceneId");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(table_count(&db, "events"), 0);
+        assert_eq!(table_count(&db, "scene_events"), 0);
+        assert_eq!(table_count(&db, "undo_journal"), 0);
+        assert_eq!(table_count(&db, "change_events"), 0);
+
+        let mut create = empty_create(&project_id, "valid scene references");
+        create.scene_ids = Some(vec![scene_id.clone()]);
+        create.reveal_scene_id = Some(scene_id.clone());
+        let created = agent_event_create_impl(&db, create).expect("create with a scene");
+        let event_id = created["entityId"].as_str().expect("entityId");
+        assert!(scene_link_has(&db, event_id, &scene_id));
+        assert_eq!(event_scalar_references(&db, event_id).2, Some(scene_id));
+        let before = event_update_state(&db, event_id);
+
+        let mut update = empty_update(&project_id, event_id);
+        update.reveal_scene_id = Some(folder_id.to_string());
+        let error =
+            agent_event_update_impl(&db, update).expect_err("folder in update revealSceneId");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(event_update_state(&db, event_id), before);
+
+        let error = agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, folder_id, event_id),
+            true,
+        )
+        .expect_err("folder in scene_event_link");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(event_update_state(&db, event_id), before);
+        assert_eq!(table_count(&db, "events"), 1);
+        assert_eq!(table_count(&db, "scene_events"), 1);
+
+        // An association with a non-scene node left by an earlier version can
+        // still be removed. Earlier versions wrote it through this same path,
+        // so link it as a scene first and then retype the node.
+        let legacy_id = insert_scene(&db, &project_id);
+        let legacy_link = scene_payload(&project_id, &legacy_id, event_id);
+        let legacy_request_id = legacy_link.request_id.clone();
+        let linked = agent_scene_event_mutate_impl(&db, legacy_link, true)
+            .expect("link before retyping");
+        db.execute(
+            "UPDATE tree_nodes SET node_type = 'folder' WHERE id = ?",
+            &[json!(legacy_id)],
+            "run",
+        )
+        .expect("retype the linked node");
+        let mut replay = scene_payload(&project_id, &legacy_id, event_id);
+        replay.request_id = legacy_request_id;
+        let replayed = agent_scene_event_mutate_impl(&db, replay, true)
+            .expect("replay the applied link request");
+        assert_eq!(replayed, linked);
+        agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, &legacy_id, event_id),
+            false,
+        )
+        .expect("unlink a legacy non-scene link");
+        assert!(!scene_link_has(&db, event_id, &legacy_id));
+        assert_eq!(table_count(&db, "scene_events"), 1);
+
+        let mut update = empty_update(&project_id, event_id);
+        update.reveal_scene_id = Some(next_scene_id.clone());
+        agent_event_update_impl(&db, update).expect("update revealSceneId with a scene");
+        assert_eq!(
+            event_scalar_references(&db, event_id).2,
+            Some(next_scene_id.clone())
+        );
+        agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, &next_scene_id, event_id),
+            true,
+        )
+        .expect("link a scene");
+        assert!(scene_link_has(&db, event_id, &next_scene_id));
     }
 
     #[test]
