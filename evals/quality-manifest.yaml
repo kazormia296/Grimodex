@@ -26,6 +26,7 @@ requirements:
       - src/features/chat/modelRouting.ts
       - src/features/chat/turn/resolveTurnRoute.ts
       - src/application/chat/chatTurnStoreActions.ts
+      - src/application/chat/chatAgentSendToLLM.ts
       - src/application/chat/chatTurnLifecycle.ts
       - src/application/chat/chatAgentToolHandlers.ts
       - src/features/chat/chatContentGeneration.ts
@@ -163,6 +164,7 @@ requirements:
       - .agents/skills/rerun-sandbox-eperm/SKILL.md
       - src/features/chat/turn/resolveTurnRoute.ts
       - src/application/chat/chatTurnStoreActions.ts
+      - src/application/chat/chatAgentSendToLLM.ts
       - src/application/chat/chatTurnLifecycle.ts
       - src/features/chat/turn/turnCoordinator.ts
       - src/features/chat/context/chatContextPlanner.ts

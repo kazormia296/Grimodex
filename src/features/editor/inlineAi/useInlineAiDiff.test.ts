@@ -22,6 +22,7 @@ vi.mock("@/features/project/api", () => ({
   getProject: vi.fn(() => Promise.resolve({ language: "ja" })),
 }));
 
+import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { DocumentKey } from "../document/documentKey";
@@ -80,6 +81,7 @@ describe("useInlineAiDiff", () => {
   });
 
   afterEach(() => {
+    useCodexStore.setState({ completionTargets: [] });
     usePhaseStore.setState({ phasesByEntry: {} });
     hookUnmounts.splice(0).forEach((unmount) => unmount());
     createdEditors.splice(0).forEach((editor) => {
@@ -272,6 +274,18 @@ describe("useInlineAiDiff", () => {
       entryId: "entry",
       contextModeOverride: "mentioned",
     } as CodexEntryPhase;
+    useCodexStore.setState({
+      completionTargets: [
+        {
+          id: phase.entryId,
+          name: "項目",
+          type: "character",
+          aliases: null,
+          excludedAliases: null,
+          contextMode: "always",
+        },
+      ],
+    });
     usePhaseStore.setState({ phasesByEntry: { entry: [phase] } });
     vi.mocked(generateInlineAi).mockResolvedValue({
       text: "",

@@ -4346,6 +4346,8 @@
     "accept": "Accept",
     "reject": "Reject",
     "generateFailed": "Generation failed",
+    "entryBodyHidden": "The body of an entry whose base visibility is set to \"Exclude from AI\" (hidden) can't be sent to AI. To have AI revise it, temporarily turn off \"Exclude from AI\" in the entry settings.",
+    "entryVisibilityUnavailable": "The entry body can't be sent because its AI exposure setting couldn't be verified. The entry list may still be loading. Wait a moment or reopen the project.",
     "phaseBodyHidden": "The body of a hidden Phase can't be sent to the AI. To let the AI edit it, turn off hidden temporarily.",
     "phaseBodyInheritedHidden": "This Phase's body is inherited from a hidden Phase (or one whose AI exposure setting can't be verified), so it can't be sent to the AI. To have the AI revise it, temporarily turn hidden off on the Phase it inherits from.",
     "phaseVisibilityUnavailable": "The Phase body can't be sent because its AI exposure setting couldn't be verified.",
