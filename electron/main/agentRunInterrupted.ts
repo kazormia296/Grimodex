@@ -32,14 +32,16 @@ import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
 import { getWindow } from "./windows.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
-const { interruptedStatus, interruptedContent } = AGENT_RUN_RESUME_COMMANDS;
+const { interruptedStatus, interruptedContent, closeAfterPreserve } =
+  AGENT_RUN_RESUME_COMMANDS;
 type Scope = AgentRunResumeRequests[typeof interruptedStatus];
 type Target = AgentRunResumeRequests[typeof interruptedContent];
 type Status = AgentRunResumeResponses[typeof interruptedStatus];
 type Content = AgentRunResumeResponses[typeof interruptedContent];
+type Close = AgentRunResumeResponses[typeof closeAfterPreserve];
 type Context = () => MastraAgentTurnInvokeContext;
-type ReadScope = ReturnType<
-  NonNullable<AgentRunLifecycle["recorder"]["openInterruptedRead"]>
+type RunScope = ReturnType<
+  NonNullable<AgentRunLifecycle["recorder"]["openInterruptedRun"]>
 >;
 const READ_DEADLINE_MS = 5_000;
 
@@ -100,6 +102,13 @@ function nativeErrorCode(error: unknown) {
   } catch {
     return null;
   }
+}
+
+function isRecoveryBlocked(code: unknown) {
+  return isWord(
+    ["AGENT_RUN_OWNER_LOCK_BUSY", "AGENT_RUN_ACTIVITY_TOO_RECENT"],
+    code,
+  );
 }
 
 function terminal(status: string): status is keyof typeof TERMINAL_REASONS {
@@ -260,15 +269,26 @@ type Plan =
       user: InterruptedUserMessage | null;
       stoppedAssistant: InterruptedMessageRef;
     };
+
+function preservationContent({ user }: Plan) {
+  return user === null
+    ? ({ scope: "none", userMessage: null } as const)
+    : ({ scope: "user_only", userMessage: user } as const);
+}
+
 type Classification = {
   phase: AgentRunInterruptedStatus["phase"];
   reason: InterruptedReason | null;
   userMessageComplete: boolean | null;
-  plan: Plan | null;
+  plan: Plan | "unavailable" | null;
+  recoveryBlocked?: true;
 };
 
 function readyRead(
-  command: typeof interruptedStatus | typeof interruptedContent,
+  command:
+    | typeof interruptedStatus
+    | typeof interruptedContent
+    | typeof closeAfterPreserve,
   request: Scope,
   lifecycle: AgentRunLifecycle,
   getContext: Context,
@@ -290,19 +310,21 @@ function readyRead(
   };
   checkCaller();
   const binding = lifecycle.switching?.currentBindingToken();
-  const port = lifecycle.recorder.openInterruptedRead?.();
+  const port = lifecycle.recorder.openInterruptedRun?.();
   if (typeof binding !== "string" || binding.trim() === "" || !port)
     return unavailable();
   const deadlineAt =
     performance.now() + (lifecycle.deadlineMs ?? READ_DEADLINE_MS);
 
-  const check = () => {
+  const checkBinding = () => {
     checkCaller();
-    if (
-      !port.isCurrent() ||
-      binding !== lifecycle.switching?.currentBindingToken()
-    )
+    if (binding !== lifecycle.switching?.currentBindingToken())
       throw new ReadFailure("refused");
+  };
+  const check = () => {
+    checkBinding();
+    if (command === closeAfterPreserve) port.assertCloseAdmission();
+    else if (!port.isCurrent()) throw new ReadFailure("refused");
     if (performance.now() >= deadlineAt) return unavailable();
   };
   const read = async (start: () => Promise<string>): Promise<unknown> => {
@@ -317,7 +339,7 @@ function readyRead(
       throw error;
     }
   };
-  const native = (method: Parameters<ReadScope["read"]>[0], payload: unknown) =>
+  const native = (method: Parameters<RunScope["read"]>[0], payload: unknown) =>
     read(() => port.read(method, payload));
   const readView = async (runId: string) => {
     const row = await native("agentRunGetRunView", { runId });
@@ -326,7 +348,17 @@ function readyRead(
     if (view.runId !== runId) return unavailable();
     return view;
   };
-  return { port, check, native, readView };
+  const waitForClose = async <T>(work: Promise<T>) => {
+    const result = await raceDeadline(
+      work,
+      deadlineAt - performance.now(),
+    ).finally(() => {
+      if (performance.now() >= deadlineAt) unavailable();
+    });
+    if (result === TIMED_OUT) return unavailable();
+    return result;
+  };
+  return { port, check, checkBinding, native, readView, waitForClose };
 }
 
 type Reader = ReturnType<typeof readyRead>;
@@ -359,6 +391,13 @@ async function readPersistence(reader: Reader, request: Scope, row: RunView) {
   };
 }
 
+// 本文があるかもしれないのに起点を確かめられない行。範囲を決めず、何も破棄させない。
+// 本文が無いと確定できるのは、step 0 と写しから戻した行（scope=none）だけ。
+const unverifiedOrigin = {
+  originUnavailable: true,
+  missing: "checkpoint_invalid",
+} as const;
+
 async function readInterruptedOrigin(reader: Reader, row: RunView) {
   if (row.checkpointStep === 0)
     return { missing: "checkpoint_missing" } as const;
@@ -369,9 +408,9 @@ async function readInterruptedOrigin(reader: Reader, row: RunView) {
       runId: row.runId,
     });
   } catch (error) {
-    // Native が破損を返すと、台帳だけの破損でも依頼文を保存せずに破棄できる。
+    // 台帳だけの破損でも起点を消さない（起点だけを読む経路を Native に足すまで破棄できない）。
     if (nativeErrorCode(error) === "AGENT_RUN_CHECKPOINT_INVALID")
-      return { missing: "checkpoint_invalid" } as const;
+      return { ...unverifiedOrigin };
     throw error;
   }
   if (
@@ -397,15 +436,15 @@ async function readInterruptedOrigin(reader: Reader, row: RunView) {
   const { checkpoint } = result;
   if (checkpoint.v !== 1) {
     if (isVersion(checkpoint.v)) return unavailable();
-    return { missing: "checkpoint_invalid" } as const;
+    return { ...unverifiedOrigin };
   }
   if (checkpoint.route !== "legacy") {
     if (typeof checkpoint.route === "string" && checkpoint.route !== "mastra")
       return unavailable();
-    return { missing: "checkpoint_invalid" } as const;
+    return { ...unverifiedOrigin };
   }
   const origin = projectOrigin(checkpoint.origin, row);
-  if (!origin) return { missing: "checkpoint_invalid" } as const;
+  if (!origin) return { ...unverifiedOrigin };
   if (
     (checkpoint.phase === "question" && row.waitingFor === "approval") ||
     (checkpoint.phase === "approval" && row.waitingFor === "user_question")
@@ -461,15 +500,11 @@ async function classify(
         minActivityAgeSecs: AGENT_RUN_TAKEOVER_STALE_SECS,
       });
     } catch (error) {
-      if (
-        isWord(
-          ["AGENT_RUN_OWNER_LOCK_BUSY", "AGENT_RUN_ACTIVITY_TOO_RECENT"],
-          nativeErrorCode(error),
-        )
-      )
+      if (isRecoveryBlocked(nativeErrorCode(error)))
         return {
           ...waitingForRecovery,
           userMessageComplete: evidence.userMessageComplete,
+          recoveryBlocked: true,
         };
       throw error;
     }
@@ -498,6 +533,10 @@ async function classify(
 
   const evidence = await readPersistence(reader, request, row);
   const { userMessageComplete, assistantContentPresent } = evidence;
+  const checkpoint =
+    row.notResumableReason === "restored_from_copy"
+      ? null
+      : await readInterruptedOrigin(reader, row);
   const discard = (
     phase: Classification["phase"],
     reason: InterruptedReason | null,
@@ -506,17 +545,19 @@ async function classify(
     phase,
     reason,
     userMessageComplete,
-    plan: { next: "discard", user },
+    plan:
+      checkpoint && "originUnavailable" in checkpoint
+        ? "unavailable"
+        : { next: "discard", user },
   });
 
-  if (row.notResumableReason === "restored_from_copy")
+  if (!checkpoint)
     return discard(
       "not_resumable",
-      { kind: "not_resumable", code: row.notResumableReason },
+      { kind: "not_resumable", code: "restored_from_copy" },
       null,
     );
 
-  const checkpoint = await readInterruptedOrigin(reader, row);
   const user = checkpoint.origin?.user ?? null;
   const interrupted = row.interruptReason
     ? ({ kind: "interrupt", code: row.interruptReason } as const)
@@ -599,7 +640,8 @@ export async function readInterruptedStatus(
       phase: state.phase,
       waitingFor: row.waitingFor,
       resumable: state.phase === "resumable",
-      contentAvailable: state.plan?.user != null,
+      contentAvailable:
+        state.plan !== "unavailable" && state.plan?.user != null,
       savedPendingDiscard: state.phase === "saved_pending_discard",
       userMessageComplete,
       reason: state.reason,
@@ -630,16 +672,14 @@ export async function readInterruptedContent(
     await checkUnchanged(reader, row);
     reader.check();
     if (!state) return { status: "conflict" };
+    if (state.plan === "unavailable") return { status: "unavailable" };
     if (!state.plan)
       return {
         status: "conflict",
         reason: { kind: "fixed", code: "waiting_for_recovery" },
       };
     const { plan } = state;
-    const message =
-      plan.user === null
-        ? ({ scope: "none", userMessage: null } as const)
-        : ({ scope: "user_only", userMessage: plan.user } as const);
+    const message = preservationContent(plan);
     return plan.next === "discard"
       ? { status: "found", next: "discard", assistantMessage: null, ...message }
       : {
@@ -650,6 +690,81 @@ export async function readInterruptedContent(
           ...message,
         };
   } catch (error) {
+    return failureValue(error, true);
+  }
+}
+
+export async function closeInterruptedAfterPreserve(
+  request: AgentRunResumeRequests[typeof closeAfterPreserve],
+  lifecycle: AgentRunLifecycle,
+  getContext: Context,
+  gate: CallerGate | undefined,
+): Promise<Close> {
+  const blocked = {
+    status: "conflict",
+    reason: "waiting_for_recovery",
+  } as const;
+  try {
+    const reader = readyRead(
+      closeAfterPreserve,
+      request,
+      lifecycle,
+      getContext,
+      gate,
+    );
+    const { runId, expectedVersion } = request;
+    const result = await reader.waitForClose(
+      reader.port.enqueueClose(runId, async (): Promise<Close> => {
+        const row = await reader.readView(runId);
+        if (row.version !== expectedVersion) return { status: "conflict" };
+        const state = await classify(reader, request, row);
+        const plan = state?.plan;
+        if (plan === "unavailable") return { status: "unavailable" };
+        if (!plan)
+          return state?.recoveryBlocked ? blocked : { status: "conflict" };
+
+        await checkUnchanged(reader, row);
+        const { userMessageComplete, assistantMessageComplete } =
+          await readPersistence(reader, request, row);
+        const replay = plan.next === "finish_replay";
+        const { scope } = preservationContent(plan);
+        const preserved = replay
+          ? userMessageComplete && assistantMessageComplete
+          : scope === "none" || userMessageComplete;
+        if (!preserved) {
+          await checkUnchanged(reader, row);
+          return { status: "needs_preserve" };
+        }
+
+        reader.check();
+        // 保存確認と終端は別トランザクションなので、確認直後に作者が行を削除する競合は許容する。
+        const status = await reader.port.close({
+          runId,
+          version: row.version,
+          ...(replay
+            ? {
+                status: "cancelled",
+                ...(row.ownedByCaller
+                  ? {}
+                  : { minActivityAgeSecs: AGENT_RUN_TAKEOVER_STALE_SECS }),
+              }
+            : { status: "discarded" }),
+        });
+        return { status };
+      }),
+    );
+    reader.checkBinding();
+    return result;
+  } catch (error) {
+    if (isRecoveryBlocked(nativeErrorCode(error))) return blocked;
+    if (error instanceof Error) {
+      if (error.message === "AGENT_RUN_QUIESCING")
+        return { status: "conflict" };
+      if (error.message === "AGENT_RUN_WORKSPACE_CHANGED")
+        return { status: "refused" };
+      if (error.message === "AGENT_RUN_NOT_RECORDING")
+        return { status: "not_recording" };
+    }
     return failureValue(error, true);
   }
 }

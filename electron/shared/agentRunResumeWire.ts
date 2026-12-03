@@ -130,6 +130,16 @@ export type InterruptedRecoveryConflict = {
   status: "conflict";
   reason: { kind: "fixed"; code: "waiting_for_recovery" };
 };
+type CloseAfterPreserveResponse =
+  | {
+      status:
+        | InterruptedReadFailure["status"]
+        | "discarded"
+        | "finished"
+        | "needs_preserve";
+    }
+  | { status: "conflict"; reason: "waiting_for_recovery" };
+
 export type AgentRunResumeResponses = {
   [interruptedStatus]:
     | InterruptedReadFailure
@@ -139,7 +149,7 @@ export type AgentRunResumeResponses = {
     | InterruptedReadFailure
     | InterruptedRecoveryConflict
     | AgentRunInterruptedContent;
-  [closeAfterPreserve]: AgentRunResumeShellResponse;
+  [closeAfterPreserve]: CloseAfterPreserveResponse;
   [resume]: AgentRunResumeShellResponse;
 };
 
@@ -290,6 +300,17 @@ export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
   if (!isAgentRunReadRecord(value)) return false;
   if (isAgentRunReadWord(["invalid", "refused", "not_recording"], value.status))
     return exactKeys(value, ["status"]);
+  if (command === closeAfterPreserve)
+    return (
+      (isAgentRunReadWord(
+        ["discarded", "finished", "needs_preserve", "conflict", "unavailable"],
+        value.status,
+      ) &&
+        exactKeys(value, ["status"])) ||
+      (value.status === "conflict" &&
+        value.reason === "waiting_for_recovery" &&
+        exactKeys(value, ["status", "reason"]))
+    );
   if (command !== interruptedStatus && command !== interruptedContent)
     return false;
   if (value.status === "found")

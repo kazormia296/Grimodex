@@ -1,6 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
 import {
+  isAgentRunReadRecord,
+  isAgentRunReadVersion,
+} from "../shared/agentRunResumeWire.js";
+import {
   parseAgentRunErrorCode,
   type AgentRunErrorCode,
   type AgentRunInterruptReason,
@@ -53,16 +57,24 @@ type InterruptedReadBackend = Pick<
   | "agentRunGetUnfinishedForSession"
 >;
 
-interface InterruptedReadScope {
+interface InterruptedRunScope {
   isCurrent(): boolean;
   isDriving(runId: string, chatSessionId: string, turnId: string): boolean;
   needsStopReplay(runId: string, version: number): boolean;
   read(method: keyof InterruptedReadBackend, payload: unknown): Promise<string>;
+  assertCloseAdmission(): void;
+  enqueueClose<T>(runId: string, work: () => Promise<T>): Promise<T>;
+  close(
+    input: { runId: string; version: number } & (
+      | { status: "discarded" }
+      | { status: "cancelled"; minActivityAgeSecs?: number }
+    ),
+  ): Promise<"discarded" | "finished">;
 }
 
 type Backend = RunBackend &
   InterruptedReadBackend &
-  Pick<NapiBackendLike, "agentRunTouchActivity"> &
+  Pick<NapiBackendLike, "agentRunTouchActivity" | "agentRunDiscard"> &
   Pick<
     NapiBackendLike,
     "agentRunListFinalizing" | "agentRunRecover" | "agentRunListOwned"
@@ -246,7 +258,7 @@ interface AgentRunSwitchLease {
 interface AgentRunRecorder
   extends AgentRunApprovalPort, AgentRunResolver, MastraMemoryRunLookup {
   start(input: StartInput): Promise<StartResult>;
-  openInterruptedRead(): InterruptedReadScope;
+  openInterruptedRun(): InterruptedRunScope;
   recoverWorkspace(input: {
     minActivityAgeSecs: number;
   }): Promise<WorkspaceRecovery>;
@@ -1064,7 +1076,7 @@ export function createAgentRunRecorder({
   }
 
   return {
-    openInterruptedRead() {
+    openInterruptedRun() {
       const scope = workspace;
       return {
         isCurrent: () => scope === workspace && !scope.quiescing && isEnabled(),
@@ -1083,6 +1095,51 @@ export function createAgentRunRecorder({
           const read = backend[method];
           if (!read) throw new Error("AGENT_RUN_READ_UNAVAILABLE");
           return read.call(backend, payload);
+        },
+        assertCloseAdmission: () => assertAdmission(scope),
+        enqueueClose(runId, work) {
+          assertAdmission(scope);
+          return enqueue(scope, runId, work);
+        },
+        async close(input) {
+          assertAdmission(scope);
+          const { runId, version, status } = input;
+          const discard = status === "discarded";
+          const write = discard
+            ? backend.agentRunDiscard
+            : backend.agentRunFinishFinalizing;
+          if (!write) throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          const payload =
+            discard || input.minActivityAgeSecs === undefined
+              ? { runId, version }
+              : {
+                  runId,
+                  version,
+                  minActivityAgeSecs: input.minActivityAgeSecs,
+                };
+          const result: unknown = JSON.parse(
+            await write.call(backend, payload),
+          );
+          if (!isAgentRunReadRecord(result) || result.runId !== runId)
+            throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          if (
+            !discard &&
+            result.outcome === "skipped" &&
+            result.version === version &&
+            result.reason === "AGENT_RUN_ACTIVITY_TOO_RECENT"
+          )
+            throw new Error(result.reason);
+          if (
+            "outcome" in result ||
+            result.status !== status ||
+            !isAgentRunReadVersion(result.version) ||
+            result.version !== version + 1
+          )
+            throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          const run = scope.runs.get(runId);
+          if (run) save(run, { runId, version: result.version, status });
+          scope.stopReplays.delete(runId);
+          return discard ? "discarded" : "finished";
         },
       };
     },

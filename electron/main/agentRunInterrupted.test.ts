@@ -1,4 +1,5 @@
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { deferred } from "../test-fixtures/deferred.js";
 import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
@@ -10,12 +11,15 @@ vi.mock("electron", () => ({ dialog: {} }));
 
 const statusCommand = "agent_run_interrupted_status";
 const contentCommand = "agent_run_interrupted_content";
+const closeCommand = "agent_run_close_after_preserve";
+const resumeCommand = "agent_run_resume";
 const scope = {
   projectId: "project",
   chatSessionId: "chat",
   expectedWorkspacePath: "/秘密のパス",
 };
 const target = { ...scope, runId: "run", expectedVersion: 2 };
+const closeRequest = { ...target, operationId: "close" };
 const user = {
   id: "user",
   content: "秘密の作者本文",
@@ -75,6 +79,8 @@ const stop = {
 function fixture(changes: Record<string, unknown> = {}) {
   const row = { ...view, ...changes };
   const reply = (value: unknown) => JSON.stringify(value);
+  const terminalReply = (status: string) =>
+    reply({ runId: row.runId, version: row.version + 1, status });
   let binding = "A-1";
   let path = scope.expectedWorkspacePath;
   const sender = { id: 7, isDestroyed: vi.fn(() => false) };
@@ -121,6 +127,10 @@ function fixture(changes: Record<string, unknown> = {}) {
         assistantContentPresent: false,
       }),
     ),
+    agentRunDiscard: vi.fn().mockResolvedValue(terminalReply("discarded")),
+    agentRunFinishFinalizing: vi
+      .fn()
+      .mockResolvedValue(terminalReply("cancelled")),
     agentRunListFinalizing: vi.fn().mockResolvedValue("[]"),
     agentRunListOwned: vi.fn().mockResolvedValue("[]"),
     agentRunRecoverFinalizing: vi.fn(),
@@ -176,6 +186,18 @@ function fixture(changes: Record<string, unknown> = {}) {
       gate as unknown as ProfileEgressGate,
     );
   const recover = () => recorder.recoverWorkspace({ minActivityAgeSecs: 1800 });
+  const close = (input: unknown = closeRequest) => invoke(closeCommand, input);
+  const persistence = (
+    userMessageComplete: boolean,
+    assistantMessageComplete = false,
+  ) =>
+    backend.agentRunReadTurnPersistence.mockResolvedValue(
+      reply({
+        userMessageComplete,
+        assistantMessageComplete,
+        assistantContentPresent: false,
+      }),
+    );
   const switchAwayAndBack = () => {
     path = "/B";
     binding = "B-1";
@@ -184,10 +206,12 @@ function fixture(changes: Record<string, unknown> = {}) {
   };
   return {
     backend,
+    close,
     eventSender,
     gate,
     invoke,
     lifecycle,
+    persistence,
     readState,
     recorder,
     recover,
@@ -640,23 +664,35 @@ it.each([
   await expect(f.invoke()).resolves.toEqual(value("unavailable"));
 });
 
+// 本文があるかもしれないのに起点を確かめられない行は、破棄の範囲を決めない。
 it.each([
-  ["確定した破損", undefined, "AGENT_RUN_CHECKPOINT_INVALID", "found"],
   [
-    "既知版で origin ID が違う",
+    "既知版で作者の起点 ID が違う",
     {
       ...checkpoint,
       origin: { ...checkpoint.origin, user: { ...user, id: "other" } },
     },
     undefined,
-    "found",
   ],
-  ["未知版", { ...checkpoint, v: 2 }, undefined, "unavailable"],
-  ["一時的な読み失敗", undefined, "秘密の読み失敗", "unavailable"],
-  ["step と payload の矛盾", null, undefined, "unavailable"],
+  [
+    "既知版で返答の起点 ID だけが違う",
+    {
+      ...checkpoint,
+      origin: {
+        ...checkpoint.origin,
+        assistant: { ...checkpoint.origin.assistant, id: "other" },
+      },
+    },
+    undefined,
+  ],
+  ["経路が欠けた", { ...checkpoint, route: null }, undefined],
+  ["版の欄が壊れた", { ...checkpoint, v: "1" }, undefined],
+  ["未知版", { ...checkpoint, v: 2 }, undefined],
+  ["一時的な読み失敗", undefined, "秘密の読み失敗"],
+  ["step と payload の矛盾", null, undefined],
 ] as const)(
-  "%s の content を安全側に分類する",
-  async (_name, payload, error, expected) => {
+  "%s 場合は content も close も何も破棄させない",
+  async (_name, payload, error) => {
     const f = fixture();
     if (error)
       f.backend.agentRunReadResumeState.mockRejectedValue(new Error(error));
@@ -665,18 +701,12 @@ it.each([
         JSON.stringify({ ...f.readState, checkpoint: payload }),
       );
     await expect(f.invoke(contentCommand, target)).resolves.toEqual(
-      value(
-        expected,
-        expected === "found"
-          ? {
-              scope: "none",
-              next: "discard",
-              userMessage: null,
-              assistantMessage: null,
-            }
-          : {},
-      ),
+      value("unavailable"),
     );
+    await expect(
+      f.invoke(closeCommand, { ...target, operationId: "close" }),
+    ).resolves.toEqual(value("unavailable"));
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
   },
 );
 
@@ -940,8 +970,8 @@ it("同じ path の workspace を recorder が切り替えたら本文を読ま�
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
 });
 
-it("既知の破損は再開不可・保存用本文なしで表示する", async () => {
-  const f = fixture();
+it("台帳の破損で起点を読めなければ再開不可と表示し保存計画も破棄も拒む", async () => {
+  const f = fixture({ ledgerEntryCount: 1 });
   f.backend.agentRunReadResumeState.mockRejectedValue(
     new Error("AGENT_RUN_CHECKPOINT_INVALID"),
   );
@@ -952,6 +982,12 @@ it("既知の破損は再開不可・保存用本文なしで表示する", asyn
       reason: { kind: "fixed", code: "checkpoint_invalid" },
     }),
   );
+  await expect
+    .soft(f.invoke(contentCommand, target))
+    .resolves.toEqual(value("unavailable"));
+  await expect.soft(f.close()).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
 });
 
 it("停止保存で作者の行が確認済みなら本文を返さない", async () => {
@@ -1022,20 +1058,411 @@ it("回収待ちでも作者の行の保存証拠を返す", async () => {
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
 });
 
-it.each([
-  ["agent_run_close_after_preserve", { ...target, operationId: "close" }],
-  [
-    "agent_run_resume",
-    { ...target, operationId: "resume", requestId: "request" },
-  ],
-] as const)("%s は旗が開いていても殻の応答を返す", async (command, request) => {
+it("再開は旗が開いていても殻の応答を返す", async () => {
   const f = fixture();
-  await expect(f.invoke(command, request)).resolves.toEqual(
-    value("not_recording"),
-  );
+  await expect(
+    f.invoke(resumeCommand, {
+      ...target,
+      operationId: "resume",
+      requestId: "request",
+    }),
+  ).resolves.toEqual(value("not_recording"));
   expect(f.eventSender).not.toHaveBeenCalled();
   for (const spy of Object.values(f.backend))
     expect(spy).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["none", false, "discarded"],
+  ["none", true, "discarded"],
+  ["user_only", false, "needs_preserve"],
+  ["user_only", true, "discarded"],
+] as const)(
+  "破棄の保存範囲 %s、作者行 %s なら %s",
+  async (saveScope, saved, status) => {
+    const f = fixture(
+      saveScope === "none" ? { checkpointStep: 0, checkpointBytes: 0 } : {},
+    );
+    f.persistence(saved);
+    await expect(f.close()).resolves.toEqual(value(status));
+    expect(f.backend.agentRunReadTurnPersistence).toHaveBeenLastCalledWith({
+      projectId: scope.projectId,
+      chatSessionId: scope.chatSessionId,
+      userMessageId: user.id,
+      assistantMessageId: assistant.id,
+    });
+    if (status === "discarded") {
+      expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+        runId: target.runId,
+        version: target.expectedVersion,
+      });
+    } else {
+      expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    }
+    expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["checkpoint なし", { checkpointStep: 0, checkpointBytes: 0 }],
+  [
+    "コピーから復元",
+    { resumable: false, notResumableReason: "restored_from_copy" },
+  ],
+] as const)(
+  "本文がないと確定していれば保存なしで破棄できる（%s）",
+  async (_name, row) => {
+    const f = fixture(row);
+    await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+      value("found", {
+        next: "discard",
+        scope: "none",
+        userMessage: null,
+        assistantMessage: null,
+      }),
+    );
+    await expect(f.close()).resolves.toEqual(value("discarded"));
+    expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+      runId: target.runId,
+      version: target.expectedVersion,
+    });
+  },
+);
+
+it.each([
+  [false, "行なし", false, "needs_preserve"],
+  [true, "行なし", false, "needs_preserve"],
+  [false, "空の予約行", false, "needs_preserve"],
+  [true, "空の予約行", false, "needs_preserve"],
+  [false, "停止行", true, "needs_preserve"],
+  [true, "停止行", true, "finished"],
+] as const)(
+  "停止の流し直しで作者行 %s、assistant が %s",
+  async (saved, _kind, complete, status) => {
+    const f = fixture(stop);
+    await f.recover();
+    f.persistence(saved, complete);
+    await expect(f.close()).resolves.toEqual(value(status));
+    if (status === "finished") {
+      expect(
+        f.backend.agentRunFinishFinalizing,
+      ).toHaveBeenCalledExactlyOnceWith({
+        runId: target.runId,
+        version: target.expectedVersion,
+        minActivityAgeSecs: 1800,
+      });
+    } else {
+      expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+    }
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  },
+);
+
+it("保存計画を取得した後に作者行が消えれば破棄しない", async () => {
+  const f = fixture();
+  f.persistence(true);
+  await expect(f.invoke(contentCommand, target)).resolves.toMatchObject(
+    value("found", { scope: "user_only" }),
+  );
+  f.persistence(false);
+  await expect(f.close()).resolves.toEqual(value("needs_preserve"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("同じ close で最初の照会後に作者行が消えれば保存を求めて破棄しない", async () => {
+  const f = fixture();
+  f.persistence(false).mockResolvedValueOnce(
+    '{"userMessageComplete":true,"assistantMessageComplete":false,"assistantContentPresent":false}',
+  );
+  await expect(f.close()).resolves.toEqual(value("needs_preserve"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["会話の連鎖削除で消失", null],
+  ["別の版に更新", { ...view, version: view.version + 1 }],
+] as const)(
+  "終端直前の保存照会で Run が変われば競合を返す（%s）",
+  async (_name, current) => {
+    const f = fixture();
+    f.persistence(false)
+      .mockResolvedValueOnce(
+        '{"userMessageComplete":true,"assistantMessageComplete":false,"assistantContentPresent":false}',
+      )
+      .mockImplementationOnce(async () => {
+        f.backend.agentRunGetRunView.mockResolvedValue(JSON.stringify(current));
+        return '{"userMessageComplete":false,"assistantMessageComplete":false,"assistantContentPresent":false}';
+      });
+    await expect(f.close()).resolves.toEqual(value("conflict"));
+    expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+  },
+);
+
+it("流し直しの保存範囲が none でも終端直前に作者行が欠ければ閉じない", async () => {
+  const f = fixture(stop);
+  await f.recover();
+  f.persistence(false, true).mockResolvedValueOnce(
+    '{"userMessageComplete":true,"assistantMessageComplete":true,"assistantContentPresent":false}',
+  );
+  await expect(f.close()).resolves.toEqual(value("needs_preserve"));
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("申告された scope と保存の真偽を拒み Native に触れない", async () => {
+  const f = fixture();
+  for (const extra of [
+    { scope: "none" },
+    { userMessageComplete: true },
+    { assistantMessageComplete: true },
+  ]) {
+    await expect(f.close({ ...closeRequest, ...extra })).resolves.toEqual(
+      value("invalid"),
+    );
+  }
+  expect(f.eventSender).not.toHaveBeenCalled();
+  for (const spy of Object.values(f.backend))
+    expect(spy).not.toHaveBeenCalled();
+});
+
+it("旗が閉じていれば入力も送信元も読まない", async () => {
+  const f = fixture();
+  const ownKeys = vi.fn(() => {
+    throw new Error("入力に触れた");
+  });
+  const input = new Proxy(closeRequest, { ownKeys });
+  await expect(
+    f.invoke(closeCommand, input, { enabled: false }),
+  ).resolves.toEqual(value("not_recording"));
+  expect(ownKeys).not.toHaveBeenCalled();
+  expect(f.eventSender).not.toHaveBeenCalled();
+  expect(f.lifecycle.workspaceMatches).not.toHaveBeenCalled();
+  expect(f.gate.issueCallerIdentity).not.toHaveBeenCalled();
+  for (const spy of Object.values(f.backend))
+    expect(spy).not.toHaveBeenCalled();
+});
+
+it("close 固有の認可で拒否されたら Native に触れない", async () => {
+  const f = fixture();
+  f.gate.assertInvoke.mockImplementation((...args: unknown[]) => {
+    if (args[0] === closeCommand) throw new Error("拒否");
+  });
+  await expect(f.close()).resolves.toEqual(value("refused"));
+  for (const spy of Object.values(f.backend))
+    expect(spy).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["版の不一致", { version: 3 }],
+  ["駆動中", { status: "running", interruptReason: null, ownedByCaller: true }],
+  [
+    "別の終端予定",
+    {
+      ...stop,
+      finalizingTargetStatus: "completed",
+      finalizingTargetReason: "completed",
+    },
+  ],
+  ["流し直し待ちになる前", stop],
+  ["既に終端", { status: "discarded", terminalReason: "discarded_by_author" }],
+  ["対象の消失", null],
+] as const)("%s なら競合を返して終端を書かない", async (_name, changes) => {
+  const f = fixture(changes ?? {});
+  if (!changes) f.backend.agentRunGetRunView.mockResolvedValue("null");
+  f.persistence(true, true);
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("起点が読めない停止は両行があっても終端を書かない", async () => {
+  const f = fixture(stop);
+  await f.recover();
+  f.persistence(true, true);
+  f.backend.agentRunReadFinalizingOrigin.mockResolvedValue("null");
+  await expect(f.close()).resolves.toEqual(value("unavailable"));
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["起点照合のロック", "read", "AGENT_RUN_OWNER_LOCK_BUSY"],
+  ["起点照合の活動時刻", "read", "AGENT_RUN_ACTIVITY_TOO_RECENT"],
+  ["終端のロック", "write", "AGENT_RUN_OWNER_LOCK_BUSY"],
+  ["終端の活動時刻", "write", "AGENT_RUN_ACTIVITY_TOO_RECENT"],
+] as const)(
+  "他 owner の%sで拒まれたら回収待ちを返す",
+  async (_name, phase, code) => {
+    const f = fixture(stop);
+    await f.recover();
+    f.persistence(true, true);
+    if (phase === "read") {
+      f.backend.agentRunReadFinalizingOrigin.mockRejectedValue(new Error(code));
+    } else if (code === "AGENT_RUN_ACTIVITY_TOO_RECENT") {
+      f.backend.agentRunFinishFinalizing.mockResolvedValue(
+        JSON.stringify({
+          runId: target.runId,
+          version: target.expectedVersion,
+          outcome: "skipped",
+          reason: code,
+        }),
+      );
+    } else {
+      f.backend.agentRunFinishFinalizing.mockRejectedValue(new Error(code));
+    }
+    await expect(f.close()).resolves.toEqual(
+      value("conflict", { reason: "waiting_for_recovery" }),
+    );
+    expect(f.backend.agentRunFinishFinalizing).toHaveBeenCalledTimes(
+      phase === "read" ? 0 : 1,
+    );
+  },
+);
+
+it("Native の CAS に負けたら競合を返す", async () => {
+  const f = fixture();
+  f.persistence(true);
+  f.backend.agentRunDiscard.mockRejectedValue(
+    new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"),
+  );
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+});
+
+it.each(["保存証拠の読取エラー", "不正な保存証拠", "不正な終端応答"])(
+  "%s を unavailable にする",
+  async (failure) => {
+    const f = fixture();
+    f.persistence(true);
+    if (failure === "保存証拠の読取エラー") {
+      f.backend.agentRunReadTurnPersistence.mockRejectedValue(
+        new Error("読取失敗"),
+      );
+    } else if (failure === "不正な保存証拠") {
+      f.backend.agentRunReadTurnPersistence.mockResolvedValue("{}");
+    } else {
+      f.backend.agentRunDiscard.mockResolvedValue(
+        JSON.stringify({
+          runId: target.runId,
+          version: 3,
+          status: "cancelled",
+        }),
+      );
+    }
+    await expect(f.close()).resolves.toEqual(value("unavailable"));
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledTimes(
+      failure === "不正な終端応答" ? 1 : 0,
+    );
+  },
+);
+
+it.each(["close", "別の操作"])(
+  "同時の close を直列化し後続を再照合する（%s）",
+  async (operationId) => {
+    vi.useFakeTimers();
+    const f = fixture();
+    f.persistence(true);
+    const write = deferred<string>();
+    f.backend.agentRunDiscard.mockReturnValue(write.promise);
+    const first = f.close();
+    const second = f.close({ ...closeRequest, operationId });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledTimes(1);
+    f.backend.agentRunGetRunView.mockResolvedValue(
+      JSON.stringify({
+        ...view,
+        version: 3,
+        status: "discarded",
+        terminalReason: "discarded_by_author",
+      }),
+    );
+    write.resolve(
+      JSON.stringify({ runId: target.runId, version: 3, status: "discarded" }),
+    );
+    await expect(first).resolves.toEqual(value("discarded"));
+    await expect(second).resolves.toEqual(value("conflict"));
+    await expect(f.close()).resolves.toEqual(value("conflict"));
+    expect(f.backend.agentRunDiscard).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("保存証拠を待つ間に切替が始まれば終端を書かない", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const evidence = deferred<string>();
+  f.backend.agentRunReadTurnPersistence.mockReturnValue(evidence.promise);
+  const result = f.close();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.backend.agentRunReadTurnPersistence).toHaveBeenCalled();
+  const switching = f.recorder.beginSwitch("workspace_switched");
+  evidence.resolve(
+    '{"userMessageComplete":true,"assistantMessageComplete":false,"assistantContentPresent":false}',
+  );
+  await expect(result).resolves.toEqual(value("conflict"));
+  const lease = await switching;
+  await expect(f.close()).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  await lease.resume(false);
+});
+
+it("読みが期限を過ぎた close は証拠が後着しても終端を書かない", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const evidence = deferred<string>();
+  f.backend.agentRunReadTurnPersistence.mockReturnValue(evidence.promise);
+  const result = f.close();
+  await vi.advanceTimersByTimeAsync(1001);
+  await expect(result).resolves.toEqual(value("unavailable"));
+  evidence.resolve(
+    '{"userMessageComplete":true,"assistantMessageComplete":false,"assistantContentPresent":false}',
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+});
+
+it("応答期限を過ぎた終端書き込みも切替が完了まで待つ", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.persistence(true);
+  const write = deferred<string>();
+  f.backend.agentRunDiscard.mockReturnValue(write.promise);
+  const result = f.close();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.backend.agentRunDiscard).toHaveBeenCalledTimes(1);
+  const done = vi.fn();
+  const switching = f.recorder
+    .beginSwitch("workspace_switched")
+    .then((lease) => {
+      done();
+      return lease;
+    });
+  await vi.advanceTimersByTimeAsync(1001);
+  await expect(result).resolves.toEqual(value("unavailable"));
+  expect(done).not.toHaveBeenCalled();
+  write.resolve(
+    JSON.stringify({ runId: target.runId, version: 3, status: "discarded" }),
+  );
+  const lease = await switching;
+  expect(done).toHaveBeenCalledOnce();
+  await lease.resume(true);
+});
+
+it("先行の close を待つ間に期限を過ぎた後続は読みも書きもしない", async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.persistence(true);
+  const write = deferred<string>();
+  f.backend.agentRunDiscard.mockReturnValue(write.promise);
+  const first = f.close();
+  await vi.advanceTimersByTimeAsync(0);
+  const reads = f.backend.agentRunGetRunView.mock.calls.length;
+  const second = f.close({ ...closeRequest, operationId: "後続" });
+  await vi.advanceTimersByTimeAsync(1001);
+  await expect(first).resolves.toEqual(value("unavailable"));
+  await expect(second).resolves.toEqual(value("unavailable"));
+  write.reject(new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.backend.agentRunGetRunView).toHaveBeenCalledTimes(reads);
+  expect(f.backend.agentRunDiscard).toHaveBeenCalledTimes(1);
 });
 
 it("台帳が空でなければ応答前の再開候補にしない", async () => {
@@ -1055,7 +1482,7 @@ it("台帳が空でなければ応答前の再開候補にしない", async () =
   );
 });
 
-it("中断の処理が停止の保存の未完を返した追跡中の Run は、流し直し待ちとして読める", async () => {
+it("中断で停止の保存が未完だった自 owner の Run は流し直して閉じられる", async () => {
   const f = fixture({
     ...stop,
     status: "finalizing",
@@ -1089,4 +1516,13 @@ it("中断の処理が停止の保存の未完を返した追跡中の Run は�
   expect(await f.invoke()).toMatchObject(
     value("found", { phase: "waiting_for_save_replay" }),
   );
+  f.persistence(true, true);
+  await expect(f.close()).resolves.toEqual(value("finished"));
+  expect(f.backend.agentRunFinishFinalizing).toHaveBeenCalledExactlyOnceWith({
+    runId: target.runId,
+    version: target.expectedVersion,
+  });
+  const lease = await f.recorder.beginSwitch("workspace_switched");
+  expect(f.backend.agentRunRecoverFinalizing).toHaveBeenCalledTimes(1);
+  await lease.resume(true);
 });

@@ -39,7 +39,7 @@ export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
       "beginSwitch" | "recoverWorkspace"
     > &
     Partial<
-      Pick<ReturnType<typeof createAgentRunRecorder>, "openInterruptedRead">
+      Pick<ReturnType<typeof createAgentRunRecorder>, "openInterruptedRun">
     >;
   readonly switching?: {
     currentBindingToken(): string | null;

@@ -158,6 +158,47 @@ it("各読み取りの成功と失敗をコマンド別に受け取る", async (
   }
 });
 
+it("close の固定応答と回収待ちの理由を受け取る", async () => {
+  mocks.enabled = true;
+  for (const status of [
+    "discarded",
+    "finished",
+    "needs_preserve",
+    "conflict",
+    "unavailable",
+  ]) {
+    mocks.invoke.mockResolvedValueOnce({ status });
+    await expect(invokeAgentRunCloseAfterPreserve(operation)).resolves.toBe(
+      status,
+    );
+  }
+  const waiting = { status: "conflict", reason: "waiting_for_recovery" };
+  mocks.invoke.mockResolvedValueOnce(waiting);
+  await expect(invokeAgentRunCloseAfterPreserve(operation)).resolves.toEqual(
+    waiting,
+  );
+});
+
+it("close で不正な理由や余分な欄を拒み、再開には close の語を通さない", async () => {
+  mocks.enabled = true;
+  for (const response of [
+    { status: "conflict", reason: "未知" },
+    {
+      status: "conflict",
+      reason: { kind: "fixed", code: "waiting_for_recovery" },
+    },
+    { status: "finished", reason: "waiting_for_recovery" },
+    { status: "discarded", extra: "余分な欄" },
+  ]) {
+    mocks.invoke.mockResolvedValueOnce(response);
+    await expect(invokeAgentRunCloseAfterPreserve(operation)).resolves.toBe(
+      "error",
+    );
+  }
+  mocks.invoke.mockResolvedValueOnce({ status: "discarded" });
+  await expect(invokeAgentRunResume(resume)).resolves.toBe("error");
+});
+
 it("別 command の形・余分な欄・未知語・矛盾を error にする", async () => {
   mocks.enabled = true;
   for (const response of [

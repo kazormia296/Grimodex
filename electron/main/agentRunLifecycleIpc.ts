@@ -6,7 +6,6 @@ import {
   type AgentRunResumeCommand,
   type AgentRunResumeRequests,
   type AgentRunResumeResponses,
-  type AgentRunResumeWriteCommand,
 } from "../shared/agentRunResumeWire.js";
 import {
   dispatchInvoke,
@@ -15,6 +14,7 @@ import {
   type ShellCommandHandlers,
 } from "../shared/ipcContract.js";
 import {
+  closeInterruptedAfterPreserve,
   readInterruptedContent,
   readInterruptedStatus,
 } from "./agentRunInterrupted.js";
@@ -59,10 +59,10 @@ export function dispatchAgentRunInvoke(
   const getLifecycle = () =>
     legacyRunRecording.enabled ? legacyRunRecording.lifecycle : undefined;
   if (resumeCommands.has(cmd)) {
-    const readHandler =
-      <C extends typeof interruptedStatus | typeof interruptedContent>(
+    const handler =
+      <C extends Exclude<AgentRunResumeCommand, typeof resume>>(
         command: C,
-        read: (
+        handle: (
           request: AgentRunResumeRequests[NoInfer<C>],
           lifecycle: NonNullable<ReturnType<typeof getLifecycle>>,
           context: typeof getContext,
@@ -70,34 +70,30 @@ export function dispatchAgentRunInvoke(
         ) => Promise<AgentRunResumeResponses[NoInfer<C>]>,
       ) =>
       async (raw: unknown): Promise<AgentRunResumeResponses[C]> => {
-        const request = readRequest(command, raw);
-        if (!request) return { status: "invalid" };
         try {
           const lifecycle = getLifecycle();
+          if (command === closeAfterPreserve && !lifecycle)
+            return { status: "not_recording" };
+          const request = readRequest(command, raw);
+          if (!request) return { status: "invalid" };
           if (!lifecycle) return { status: "not_recording" };
-          return await read(request, lifecycle, getContext, profileEgress);
+          return await handle(request, lifecycle, getContext, profileEgress);
         } catch {
           return { status: "unavailable" };
         }
       };
-    const stubHandler =
-      (command: AgentRunResumeWriteCommand) =>
-      async (
-        raw: unknown,
-      ): Promise<AgentRunResumeResponses[typeof command]> => ({
-        status: readRequest(command, raw) ? "not_recording" : "invalid",
-      });
     const shell = {
-      [interruptedStatus]: readHandler(
-        interruptedStatus,
-        readInterruptedStatus,
+      [interruptedStatus]: handler(interruptedStatus, readInterruptedStatus),
+      [interruptedContent]: handler(interruptedContent, readInterruptedContent),
+      [closeAfterPreserve]: handler(
+        closeAfterPreserve,
+        closeInterruptedAfterPreserve,
       ),
-      [interruptedContent]: readHandler(
-        interruptedContent,
-        readInterruptedContent,
-      ),
-      [closeAfterPreserve]: stubHandler(closeAfterPreserve),
-      [resume]: stubHandler(resume),
+      [resume]: async (
+        raw: unknown,
+      ): Promise<AgentRunResumeResponses[typeof resume]> => ({
+        status: readRequest(resume, raw) ? "not_recording" : "invalid",
+      }),
     } satisfies Required<Pick<ShellCommandHandlers, AgentRunResumeCommand>>;
     return dispatchInvoke(cmd, args as CommandArgs, { backend: null, shell });
   }
