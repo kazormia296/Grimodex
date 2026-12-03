@@ -13,6 +13,7 @@ import { setCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { notifyAgentRun } from "@/lib/agentRunNotifyApi";
 import { chatContextPreparationComposition } from "@/application/composition/chatContextPreparationComposition";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { registerChatContextPreparation } from "./chatContextPreparation";
 import { pendingCompletedTurnPersistence } from "./pendingCompletedTurnPersistence";
 
@@ -84,6 +85,7 @@ beforeEach(() => {
   setCurrentImeWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
   useTreeStore.setState({ projectId: session.projectId });
   useAiSettingsStore.setState({
+    chatModelOverride: null,
     settings: {
       ...DEFAULT_AI_SETTINGS,
       provider: "openai-compatible",
@@ -239,7 +241,7 @@ describe("AgentRun の開始から保存まで", () => {
     ["手動停止の保存成功", ["finalizing", "finalized"], ["user"]],
     ["手動停止の保存失敗", ["finalizing"], ["user", "user"]],
     ["プロジェクト切替", ["closed"], ["user"]],
-    ["権限喪失による放棄", [], []],
+    ["権限喪失による放棄", ["closed"], []],
   ] as const)(
     "開始応答が２秒を過ぎた回の %s で、保存と通知を所定の順序で行う",
     async (ending, events, roles) => {
@@ -316,6 +318,15 @@ describe("AgentRun の開始から保存まで", () => {
           }),
         );
       }
+      if (ending === "権限喪失による放棄") {
+        expect(notify).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            event: "closed",
+            word: "abandoned",
+            operationId,
+          }),
+        );
+      }
       if (ending === "手動停止の保存成功" || ending === "手動停止の保存失敗") {
         expect(notify).toHaveBeenNthCalledWith(
           2,
@@ -345,9 +356,140 @@ describe("AgentRun の開始から保存まで", () => {
           addMessage.mock.invocationCallOrder.at(-1)!,
         );
       }
-      expect(activeOperation).toBe(
-        ending === "権限喪失による放棄" ? operationId : undefined,
+      expect(activeOperation).toBeUndefined();
+    },
+  );
+});
+
+describe("画面が回を手放すときの通知", () => {
+  it.each([
+    ["完了側・書込み不可", true, false, ["start", "closed"]],
+    ["例外側・書込み不可", true, true, ["start", "closed"]],
+    ["完了側・旗閉鎖", false, false, []],
+    ["例外側・旗閉鎖", false, true, []],
+  ] as const)(
+    "%s で放棄し、既存の書込み条件を保つ",
+    async (_label, enabled, rejects, events) => {
+      gate.enabled = enabled;
+      vi.mocked(chatApi.sendAgentMessage).mockImplementationOnce(async () => {
+        useChatStore.setState({ activeProjectId: "別のプロジェクト" });
+        if (rejects) throw new Error("接続が失われた");
+        return reply;
+      });
+
+      await useChatStore.getState().sendMessage("作者の発言");
+
+      expect(chatApi.sendAgentMessage).toHaveBeenCalledOnce();
+      expect(savedRoles()).toEqual([]);
+      expect(notify.mock.calls.map(([request]) => request.event)).toEqual(
+        events,
+      );
+      if (enabled) {
+        expect(notify).toHaveBeenLastCalledWith(
+          expect.objectContaining({ event: "closed", word: "abandoned" }),
+        );
+      }
+    },
+  );
+
+  it.each([
+    ["ループが中断", false],
+    ["送信が例外", true],
+  ] as const)(
+    "%s した回は受領分を保存してから放棄を一度通知する",
+    async (_label, rejects) => {
+      vi.mocked(chatApi.sendAgentMessage)
+        .mockResolvedValueOnce(toolReply)
+        .mockImplementationOnce(async () => {
+          useAiSettingsStore.setState({ chatModelOverride: "別のモデル" });
+          if (rejects) throw new Error("応答を失った");
+          return toolReply;
+        });
+
+      await useChatStore.getState().sendMessage("作者の発言");
+
+      expect(savedRoles()).toEqual(["user", "assistant"]);
+      expect(notify.mock.calls.map(([request]) => request.event)).toEqual([
+        "start",
+        "closed",
+      ]);
+      expect(notify).toHaveBeenLastCalledWith(
+        expect.objectContaining({ event: "closed", word: "abandoned" }),
+      );
+      expect(notify.mock.invocationCallOrder[1]).toBeGreaterThan(
+        vi.mocked(chatApi.addMessage).mock.invocationCallOrder.at(-1)!,
       );
     },
   );
+
+  it.each(["project_switch", "workspace_switch", "window_close"] as const)(
+    "記録済みの %s は固有の語で一度だけ通知する",
+    async (cause) => {
+      vi.mocked(chatApi.sendAgentMessage).mockImplementationOnce(async () => {
+        useChatStore.getState().stopGeneration(cause);
+        return toolReply;
+      });
+
+      await useChatStore.getState().sendMessage("作者の発言");
+
+      expect(savedRoles()).toEqual([]);
+      expect(notify.mock.calls.map(([request]) => request.event)).toEqual([
+        "start",
+        "closed",
+      ]);
+      expect(notify).toHaveBeenLastCalledWith(
+        expect.objectContaining({ event: "closed", word: cause }),
+      );
+    },
+  );
+
+  it("応答行がない正常完了では作者の行を保存して完了を一度通知する", async () => {
+    vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce({
+      ...reply,
+      blocks: [],
+    });
+
+    await useChatStore.getState().sendMessage("作者の発言");
+
+    expect(savedRoles()).toEqual(["user"]);
+    expect(notify.mock.calls.map(([request]) => request.event)).toEqual([
+      "start",
+      "closed",
+    ]);
+    expect(notify).toHaveBeenLastCalledWith(
+      expect.objectContaining({ event: "closed", word: "completed" }),
+    );
+    expect(notify.mock.invocationCallOrder[1]).toBeGreaterThan(
+      vi.mocked(chatApi.addMessage).mock.invocationCallOrder[0],
+    );
+  });
+
+  it("開始応答を待つ間に静止に入った回を送信せずに中断する", async () => {
+    const started = deferred();
+    const acknowledge = deferred();
+    notify.mockImplementationOnce(async () => {
+      started.resolve();
+      await acknowledge.promise;
+      return "recorded";
+    });
+    const pending = useChatStore.getState().sendMessage("作者の発言");
+    await Promise.race([started.promise, pending]);
+    expect(notify).toHaveBeenCalledOnce();
+    const lease = acquireQuiescenceLease("workspace-open");
+    try {
+      acknowledge.resolve();
+      await pending;
+      expect(chatApi.sendAgentMessage).not.toHaveBeenCalled();
+      expect(savedRoles()).toEqual([]);
+      expect(notify.mock.calls.map(([request]) => request.event)).toEqual([
+        "start",
+        "closed",
+      ]);
+      expect(notify).toHaveBeenLastCalledWith(
+        expect.objectContaining({ event: "closed", word: "abandoned" }),
+      );
+    } finally {
+      lease.release();
+    }
+  });
 });

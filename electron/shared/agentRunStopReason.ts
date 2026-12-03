@@ -3,7 +3,7 @@ import type {
   AgentRunTerminalReason,
 } from "./agentRunTypes.js";
 
-// 未決：policy／license／送信条件の変化／権限喪失／scope の変更。語が決まるまで renderer は終端を書かない
+// policy・license・送信条件・権限・scope の変化で回を手放す場合は abandoned を使う。
 export const AGENT_RUN_STOP_WORDS = [
   "completed",
   "limit_calls",
@@ -18,6 +18,7 @@ export const AGENT_RUN_STOP_WORDS = [
   "project_switch",
   "workspace_switch",
   "window_close",
+  "abandoned",
 ] as const;
 
 export type AgentRunStopWord = (typeof AGENT_RUN_STOP_WORDS)[number];
@@ -68,6 +69,7 @@ export const AGENT_RUN_STOP_WORD_TABLE = {
     savesRows: false,
   },
   window_close: { kind: "interrupt", reason: "app_shutdown", savesRows: false },
+  abandoned: { kind: "interrupt", reason: "renderer_lost", savesRows: false },
 } as const satisfies Record<AgentRunStopWord, AgentRunStopMapping>;
 
 export function resolveAgentRunStopWord(
@@ -76,7 +78,7 @@ export function resolveAgentRunStopWord(
 ) {
   if (!Object.hasOwn(AGENT_RUN_STOP_WORD_TABLE, word)) return undefined;
   const mapping = AGENT_RUN_STOP_WORD_TABLE[word as AgentRunStopWord];
-  return !recorded && mapping.kind === "interrupt"
+  return !recorded && mapping.kind === "interrupt" && word !== "abandoned"
     ? AGENT_RUN_STOP_WORD_TABLE.author_stop
     : mapping;
 }

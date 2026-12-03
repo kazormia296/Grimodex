@@ -302,8 +302,7 @@ export function createAgentRunNotifier({
         finalized: () => terminal({ event: "finalized" }),
         closed: (word) => terminal({ event: "closed", word }),
         closeUnconfirmed(word) {
-          // 保存側が終端を担当する回は、保留中の再送もその経路に任せる。
-          // 放棄は記録済みの回と同様に通知せず、5-1h の abandoned で扱う。
+          // 保存・放棄の出口で終端を送った回は、その経路に再送も任せる。
           if (
             !word ||
             AGENT_RUN_STOP_WORD_TABLE[word]?.kind !== "interrupt" ||
