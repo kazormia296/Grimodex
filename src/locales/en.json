@@ -3730,6 +3730,7 @@
     "pickupFailed": "Failed to pick up",
     "pickupSuccess": "Restored",
     "brokenLinkWarning": "Restored, but some links are broken",
+    "restoredHiddenWarning": "Some details could not be restored, so this was restored as \"Exclude from AI\". Please review it.",
     "noDropTarget": "No pickup target is open",
     "copyToClipboard": "Copy to clipboard",
     "copied": "Copied",
