@@ -855,14 +855,16 @@ pub fn search_fts(
     }
 
     if scope == "all" || scope == "chat" {
+        let session_visibility = chat_session_codex_visible();
         if use_like {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT m.id, cs.title, substr(m.content, 1, 300)
                  FROM chat_messages m
                  JOIN chat_sessions cs ON cs.id = m.session_id
-                 WHERE cs.project_id = ?1 AND m.content LIKE ?2
-                 LIMIT ?3",
-            )?;
+                 WHERE cs.project_id = ?1 AND m.content LIKE ?2 AND {session_visibility}
+                 LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![project_id, like_pattern, lim], |row| {
                 Ok(SearchResult {
                     source_type: "chat".to_string(),
@@ -875,14 +877,15 @@ pub fn search_fts(
                 results.push(r.context("search chat (like)")?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT m.id, cs.title, substr(m.content, 1, 300)
                  FROM chat_messages_fts
                  JOIN chat_messages m ON m.rowid = chat_messages_fts.rowid
                  JOIN chat_sessions cs ON cs.id = m.session_id
-                 WHERE chat_messages_fts MATCH ?1 AND cs.project_id = ?2
-                 ORDER BY rank LIMIT ?3",
-            )?;
+                 WHERE chat_messages_fts MATCH ?1 AND cs.project_id = ?2 AND {session_visibility}
+                 ORDER BY rank LIMIT ?3"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![match_expr, project_id, lim], |row| {
                 Ok(SearchResult {
                     source_type: "chat".to_string(),
@@ -905,25 +908,26 @@ pub fn list_chat_sessions(
     project_id: &str,
     node_id: Option<&str>,
 ) -> Result<Vec<ChatSession>> {
+    let session_visibility = chat_session_codex_visible();
     let sql = if node_id.is_some() {
-        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
+        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
                 COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
          FROM chat_sessions cs
          LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
          LEFT JOIN chat_messages cm ON cm.session_id = cs.id
-         WHERE cs.project_id = ?1 AND cs.node_id = ?2
-         GROUP BY cs.id ORDER BY cs.updated_at DESC"
+         WHERE cs.project_id = ?1 AND cs.node_id = ?2 AND {session_visibility}
+         GROUP BY cs.id ORDER BY cs.updated_at DESC")
     } else {
-        "SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
+        format!("SELECT cs.id, cs.project_id, cs.node_id, tn.title, cs.title, cs.model,
                 COUNT(cm.id) as message_count, cs.created_at, cs.updated_at
          FROM chat_sessions cs
          LEFT JOIN tree_nodes tn ON tn.id = cs.node_id
          LEFT JOIN chat_messages cm ON cm.session_id = cs.id
-         WHERE cs.project_id = ?1
-         GROUP BY cs.id ORDER BY cs.updated_at DESC"
+         WHERE cs.project_id = ?1 AND {session_visibility}
+         GROUP BY cs.id ORDER BY cs.updated_at DESC")
     };
 
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let map_row = |row: &rusqlite::Row<'_>| {
         Ok(ChatSession {
             id: row.get(0)?,
@@ -962,32 +966,44 @@ pub fn get_chat_messages(
     //
     // limit は「直近 N 件」: 内側で新しい順に切ってから時系列順へ並べ直す。
     // 古い順に LIMIT すると長い会話で直近のやり取りが欠落する。
+    let session_visibility = chat_session_codex_visible();
     let sql = if anchors_only {
-        "SELECT * FROM (
+        let extracted_codex_visible = format!(
+            "EXISTS (
+                SELECT 1 FROM json_each(json_extract(m.metadata, '$.extractedCodex')) j
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM codex_entries h
+                    WHERE h.id = j.value AND h.project_id = cs.project_id
+                      AND NOT COALESCE(({}), 0)
+                )
+            )",
+            codex_visible_without_scene_for("h")
+        );
+        format!("SELECT * FROM (
            SELECT m.id, m.session_id, m.role, m.content, m.model, m.metadata, m.is_starred, m.created_at
            FROM chat_messages m
            JOIN chat_sessions cs ON cs.id = m.session_id
-           WHERE cs.project_id = ?1 AND m.session_id = ?2 AND (
+           WHERE cs.project_id = ?1 AND m.session_id = ?2 AND {session_visibility} AND (
              m.role = 'user'
              OR json_extract(m.metadata, '$.insertedToEditor') = 1
              OR json_extract(m.metadata, '$.insertedToEditor') = 'true'
              OR (json_type(json_extract(m.metadata, '$.extractedCodex')) = 'array'
-                 AND json_array_length(json_extract(m.metadata, '$.extractedCodex')) > 0)
+                 AND {extracted_codex_visible})
              OR (json_type(json_extract(m.metadata, '$.extractedSnippets')) = 'array'
                  AND json_array_length(json_extract(m.metadata, '$.extractedSnippets')) > 0)
            )
            ORDER BY m.created_at DESC, m.id DESC LIMIT ?3
-         ) ORDER BY created_at, id"
+         ) ORDER BY created_at, id")
     } else {
-        "SELECT * FROM (
+        format!("SELECT * FROM (
            SELECT m.id, m.session_id, m.role, m.content, m.model, m.metadata, m.is_starred, m.created_at
            FROM chat_messages m
            JOIN chat_sessions cs ON cs.id = m.session_id
-           WHERE cs.project_id = ?1 AND m.session_id = ?2
+           WHERE cs.project_id = ?1 AND m.session_id = ?2 AND {session_visibility}
            ORDER BY m.created_at DESC, m.id DESC LIMIT ?3
-         ) ORDER BY created_at, id"
+         ) ORDER BY created_at, id")
     };
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare(&sql)?;
     let lim = limit.min(200) as i64;
     let rows = stmt.query_map(params![project_id, session_id, lim], |row| {
         Ok(ChatMessage {
@@ -1001,8 +1017,71 @@ pub fn get_chat_messages(
             created_at: row.get(7)?,
         })
     })?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .context("get_chat_messages query failed")
+    let messages = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .context("get_chat_messages query failed")?;
+    strip_hidden_extracted_codex(conn, project_id, messages)
+}
+
+fn strip_hidden_extracted_codex(
+    conn: &Connection,
+    project_id: &str,
+    mut messages: Vec<ChatMessage>,
+) -> Result<Vec<ChatMessage>> {
+    let has_extracted_codex = messages.iter().any(|message| {
+        message
+            .metadata
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .is_some_and(|metadata| {
+                metadata
+                    .as_object()
+                    .and_then(|object| object.get("extractedCodex"))
+                    .and_then(serde_json::Value::as_array)
+                    .is_some()
+            })
+    });
+    if !has_extracted_codex {
+        return Ok(messages);
+    }
+
+    let mut stmt = conn.prepare(&format!(
+        "SELECT e.id FROM codex_entries e
+         WHERE e.project_id = ?1 AND NOT COALESCE(({CODEX_VISIBLE_WITHOUT_SCENE}), 0)"
+    ))?;
+    let hidden_ids = stmt
+        .query_map([project_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .context("query hidden Codex ids for chat metadata")?;
+
+    for message in &mut messages {
+        let Some(raw) = message.metadata.as_deref() else {
+            continue;
+        };
+        let Ok(mut metadata) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        let Some(extracted_codex) = metadata
+            .as_object_mut()
+            .and_then(|object| object.get_mut("extractedCodex"))
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        let original_len = extracted_codex.len();
+        extracted_codex.retain(|entry| {
+            !entry
+                .as_str()
+                .or_else(|| entry.get("id").and_then(serde_json::Value::as_str))
+                .is_some_and(|id| hidden_ids.contains(id))
+        });
+        if extracted_codex.len() != original_len {
+            message.metadata = Some(
+                serde_json::to_string(&metadata).context("serialize sanitized chat metadata")?,
+            );
+        }
+    }
+    Ok(messages)
 }
 
 pub fn list_snippets(
@@ -1200,6 +1279,17 @@ pub(crate) const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always
 // SQL 内の固定の別名を受け取る。Phase の別名 `p` と重複させない。
 fn codex_visible_without_scene_for(alias: &str) -> String {
     CODEX_VISIBLE_WITHOUT_SCENE.replace("e.", &format!("{alias}."))
+}
+
+fn chat_session_codex_visible() -> String {
+    format!(
+        "(cs.codex_anchor_id IS NULL OR EXISTS (
+            SELECT 1 FROM codex_entries ae
+            WHERE ae.id = cs.codex_anchor_id AND ae.project_id = cs.project_id
+              AND {}
+        ))",
+        codex_visible_without_scene_for("ae")
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -3474,6 +3564,7 @@ pub(crate) mod tests {
                 id TEXT PRIMARY KEY,
                 project_id TEXT NOT NULL,
                 node_id TEXT,
+                codex_anchor_id TEXT,
                 title TEXT NOT NULL DEFAULT 'New session',
                 title_manual INTEGER NOT NULL DEFAULT 0,
                 model TEXT NOT NULL DEFAULT 'claude-sonnet-4-6',

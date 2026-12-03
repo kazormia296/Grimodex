@@ -21,6 +21,21 @@ const HP_SECRET_CONTENT: &str = "HP_SECRET_CONTENT_R3";
 const HP_SECRET_ANCHOR: &str = "hp-secret-anchor";
 const UO_SECRET_PHASE: &str = "uo-secret-phase";
 const UO_SECRET_LABEL: &str = "UO_UNKNOWN_PHASE_LABEL_S4";
+const CHAT_TITLE_HB: &str = "CHAT_TITLE_HB_LEAKMARKER_P1";
+const CHAT_TITLE_UB: &str = "CHAT_TITLE_UB_LEAKMARKER_P2";
+const CHAT_TITLE_UO: &str = "CHAT_TITLE_UO_LEAKMARKER_P3";
+const CHAT_NONE_LONG: &str = "CHAT_NONE_BODY_LONG_LEAKMARKER_B1";
+const CHAT_NONE_SHORT: &str = "n0";
+const CHAT_PUB_LONG: &str = "CHAT_PUB_BODY_LONG_LEAKMARKER_B2";
+const CHAT_PUB_SHORT: &str = "p2";
+const CHAT_HP_LONG: &str = "CHAT_HP_BODY_LONG_LEAKMARKER_B3";
+const CHAT_HP_SHORT: &str = "h3";
+const CHAT_HB_LONG: &str = "CHAT_HB_BODY_LONG_LEAKMARKER_B4";
+const CHAT_HB_SHORT: &str = "b4";
+const CHAT_UB_LONG: &str = "CHAT_UB_BODY_LONG_LEAKMARKER_B5";
+const CHAT_UB_SHORT: &str = "u5";
+const CHAT_UO_LONG: &str = "CHAT_UO_BODY_LONG_LEAKMARKER_B6";
+const CHAT_UO_SHORT: &str = "o6";
 
 fn router_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
     let (root, db_path) = test_database();
@@ -101,6 +116,97 @@ fn router_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
     .expect("seed public phase");
     conn.execute_batch("PRAGMA ignore_check_constraints = OFF;")
         .expect("restore visibility CHECK constraints");
+    for (
+        session_id,
+        codex_anchor_id,
+        title,
+        long_marker,
+        short_marker,
+        user_metadata,
+        assistant_metadata,
+    ) in [
+        (
+            "s-none",
+            None,
+            "Unanchored conversation",
+            CHAT_NONE_LONG,
+            CHAT_NONE_SHORT,
+            Some(r#"{"extractedCodex":[{"id":"hb"}],"insertedToEditor":false}"#),
+            Some(r#"{"extractedCodex":["hb"],"insertedToEditor":false}"#),
+        ),
+        (
+            "s-pub",
+            Some("pub"),
+            "Public conversation",
+            CHAT_PUB_LONG,
+            CHAT_PUB_SHORT,
+            None,
+            Some(r#"{"extractedCodex":["hb","pub","ub","uo","hp","gone"],"insertedToEditor":false}"#),
+        ),
+        (
+            "s-hp",
+            Some("hp"),
+            "Hidden phase base conversation",
+            CHAT_HP_LONG,
+            CHAT_HP_SHORT,
+            Some("malformed metadata"),
+            Some(r#"{"extractedCodex":["hp"]}"#),
+        ),
+        (
+            "s-hb",
+            Some("hb"),
+            CHAT_TITLE_HB,
+            CHAT_HB_LONG,
+            CHAT_HB_SHORT,
+            None,
+            Some(r#"{"extractedCodex":["hb"]}"#),
+        ),
+        (
+            "s-ub",
+            Some("ub"),
+            CHAT_TITLE_UB,
+            CHAT_UB_LONG,
+            CHAT_UB_SHORT,
+            None,
+            Some(r#"{"extractedCodex":["ub"]}"#),
+        ),
+        (
+            "s-uo",
+            Some("uo"),
+            CHAT_TITLE_UO,
+            CHAT_UO_LONG,
+            CHAT_UO_SHORT,
+            None,
+            Some(r#"{"extractedCodex":["uo"]}"#),
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO chat_sessions (id, project_id, node_id, codex_anchor_id, title)
+             VALUES (?1, 'p1', 'hp-public-anchor', ?2, ?3)",
+            params![session_id, codex_anchor_id, title],
+        )
+        .expect("seed chat session");
+        for (order, role) in ["user", "assistant"].into_iter().enumerate() {
+            let metadata = if role == "user" {
+                user_metadata
+            } else {
+                assistant_metadata
+            };
+            conn.execute(
+                "INSERT INTO chat_messages (id, session_id, role, content, metadata, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    format!("msg-{session_id}-{role}"),
+                    session_id,
+                    role,
+                    format!("{title} {long_marker} {short_marker} {role}"),
+                    metadata,
+                    format!("2026-12-01T00:00:{order:02}Z")
+                ],
+            )
+            .expect("seed chat message");
+        }
+    }
     conn.execute(
         "INSERT INTO events (id, project_id, title, start_time, precision, kind, version)
          VALUES ('event-1', 'p1', 'Existing event', 0, 'exact', 'generic', 0)",
@@ -263,9 +369,179 @@ fn no_leaks(text: &str) {
         HP_SECRET_ANCHOR,
         UO_SECRET_PHASE,
         UO_SECRET_LABEL,
+        "s-hb",
+        "s-ub",
+        "s-uo",
+        CHAT_TITLE_HB,
+        CHAT_TITLE_UB,
+        CHAT_TITLE_UO,
+        CHAT_HB_LONG,
+        CHAT_HB_SHORT,
+        CHAT_UB_LONG,
+        CHAT_UB_SHORT,
+        CHAT_UO_LONG,
+        CHAT_UO_SHORT,
     ] {
         assert!(!text.contains(marker), "hidden marker {marker} leaked: {text}");
     }
+}
+
+#[tokio::test]
+async fn router_chat_reads_hide_hidden_codex_anchors_and_extracted_ids() {
+    let (root, db_path) = router_fixture();
+    let paths = profile_paths(&root, "open");
+    let mut requests = vec![
+        req("list_chat_sessions", json!({})),
+        req("list_chat_sessions", json!({"node_id":"hp-public-anchor"})),
+    ];
+    let hidden_start = requests.len();
+    for session_id in ["s-hb", "s-ub", "s-uo"] {
+        for anchors_only in [false, true] {
+            requests.push(req(
+                "read_chat_history",
+                json!({"session_id":session_id,"anchors_only":anchors_only}),
+            ));
+        }
+    }
+    let missing_start = requests.len();
+    for anchors_only in [false, true] {
+        requests.push(req(
+            "read_chat_history",
+            json!({"session_id":"missing-session","anchors_only":anchors_only}),
+        ));
+    }
+    let visible_start = requests.len();
+    for session_id in ["s-pub", "s-none"] {
+        for anchors_only in [false, true] {
+            requests.push(req(
+                "read_chat_history",
+                json!({"session_id":session_id,"anchors_only":anchors_only}),
+            ));
+        }
+    }
+    requests.push(req(
+        "read_chat_history",
+        json!({"session_id":"s-hp","anchors_only":false}),
+    ));
+    let outcomes = call_tool_requests(
+        fixture_server(&db_path, false).with_profile_paths(Some(paths)),
+        requests,
+    )
+    .await;
+
+    let expected: BTreeSet<String> = ["s-none", "s-pub", "s-hp"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for outcome in [&outcomes[0].1, &outcomes[1].1] {
+        let ids: BTreeSet<String> = response_json(outcome)
+            .as_array()
+            .expect("chat session list")
+            .iter()
+            .map(|session| session["id"].as_str().expect("session id").to_string())
+            .collect();
+        assert_eq!(ids, expected);
+    }
+    for (index, session_id) in ["s-hb", "s-ub", "s-uo"].into_iter().enumerate() {
+        for anchors_offset in 0..2 {
+            assert_eq!(
+                response_json(&outcomes[hidden_start + index * 2 + anchors_offset].1),
+                response_json(&outcomes[missing_start + anchors_offset].1),
+                "{session_id} matches a missing session for anchors_only={}",
+                anchors_offset == 1
+            );
+        }
+    }
+
+    let pub_history = response_json(&outcomes[visible_start].1);
+    assert_eq!(pub_history.as_array().unwrap().len(), 2);
+    let pub_metadata: Value = serde_json::from_str(
+        pub_history[1]["metadata"].as_str().expect("public metadata string"),
+    )
+    .expect("public metadata JSON");
+    assert_eq!(pub_metadata["extractedCodex"], json!(["pub", "hp", "gone"]));
+    assert_eq!(pub_metadata["insertedToEditor"], false);
+
+    let none_history = response_json(&outcomes[visible_start + 2].1);
+    let none_metadata: Value = serde_json::from_str(
+        none_history[1]["metadata"].as_str().expect("unanchored metadata string"),
+    )
+    .expect("unanchored metadata JSON");
+    assert_eq!(none_metadata["extractedCodex"], json!([]));
+    assert_eq!(none_metadata["insertedToEditor"], false);
+    let none_user_metadata: Value = serde_json::from_str(
+        none_history[0]["metadata"]
+            .as_str()
+            .expect("unanchored user metadata string"),
+    )
+    .expect("unanchored user metadata JSON");
+    assert_eq!(none_user_metadata["extractedCodex"], json!([]));
+    let none_anchors = response_json(&outcomes[visible_start + 3].1);
+    assert_eq!(none_anchors.as_array().unwrap().len(), 1);
+    assert_eq!(none_anchors[0]["id"], "msg-s-none-user");
+    let hp_history = response_json(&outcomes[visible_start + 4].1);
+    assert_eq!(hp_history.as_array().unwrap().len(), 2);
+    assert_eq!(hp_history[0]["metadata"], "malformed metadata");
+    assert_eq!(hp_history[1]["metadata"], r#"{"extractedCodex":["hp"]}"#);
+
+    for (_, outcome) in &outcomes {
+        no_leaks(&response_text(outcome));
+    }
+    std::fs::remove_dir_all(root).expect("remove test directory");
+}
+
+#[tokio::test]
+async fn router_chat_search_hides_hidden_codex_anchors_in_like_and_fts() {
+    let (root, db_path) = router_fixture();
+    let paths = profile_paths(&root, "open");
+    let conversations = [
+        ("Unanchored conversation", CHAT_NONE_LONG, CHAT_NONE_SHORT, true),
+        ("Public conversation", CHAT_PUB_LONG, CHAT_PUB_SHORT, true),
+        ("Hidden phase base conversation", CHAT_HP_LONG, CHAT_HP_SHORT, true),
+        (CHAT_TITLE_HB, CHAT_HB_LONG, CHAT_HB_SHORT, false),
+        (CHAT_TITLE_UB, CHAT_UB_LONG, CHAT_UB_SHORT, false),
+        (CHAT_TITLE_UO, CHAT_UO_LONG, CHAT_UO_SHORT, false),
+    ];
+    let mut requests = Vec::new();
+    for scope in ["chat", "all"] {
+        for (_, long_marker, short_marker, _) in conversations {
+            for query in [long_marker, short_marker] {
+                requests.push(req(
+                    "search_project",
+                    json!({"query":query,"scope":scope,"limit":50}),
+                ));
+            }
+        }
+    }
+    let outcomes = call_tool_requests(
+        fixture_server(&db_path, false).with_profile_paths(Some(paths)),
+        requests,
+    )
+    .await;
+
+    let mut index = 0;
+    for scope in ["chat", "all"] {
+        for (title, long_marker, short_marker, visible) in conversations {
+            for query in [long_marker, short_marker] {
+                let text = response_text(&outcomes[index].1);
+                no_leaks(&text);
+                let results = response_json(&outcomes[index].1);
+                if visible {
+                    let rows = results.as_array().expect("search result array");
+                    assert!(!rows.is_empty(), "visible {scope} result for {query}");
+                    assert!(rows.iter().all(|row| {
+                        row["source_type"] == "chat"
+                            && row["title"] == title
+                            && row["excerpt"].as_str().unwrap().contains(query)
+                    }));
+                } else {
+                    assert_eq!(results, json!([]), "hidden {scope} result for {query}");
+                }
+                index += 1;
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).expect("remove test directory");
 }
 
 #[tokio::test]
