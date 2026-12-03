@@ -57,6 +57,11 @@ import {
 import type { ScanResult } from "./externalMountFs.js";
 import { ProfileDataGuardError } from "./profileDataGuard.js";
 import type { ProfileDataGuard } from "./profileDataGuard.js";
+import {
+  classifyMountLocation,
+  createMountLocationChecker,
+} from "./externalMountNetwork.js";
+import type { MountLocation } from "./externalMountNetwork.js";
 
 /** watcher イベントを batch する debounce（Rust watch.rs `DEBOUNCE_MS`）。 */
 const DEBOUNCE_MS = 500;
@@ -117,6 +122,8 @@ const defaultWatcherFactory: WatcherFactory = (rootPath) =>
 /** restricted の間に `.md` 以外を拒否したときの typed な理由（path を含まない）。 */
 export const EXTERNAL_MOUNT_RESTRICTED_EXTENSION_CODE =
   "EXTERNAL_MOUNT_RESTRICTED_EXTENSION";
+export const EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE =
+  "EXTERNAL_MOUNT_RESTRICTED_NETWORK";
 
 /** 構成されていない guard は何も通さない（fail closed）。 */
 const FAIL_CLOSED_GUARD: ProfileDataGuard = {
@@ -139,6 +146,7 @@ export interface ExternalMountManagerOptions {
    * 読む）。true の間、read／write／mtime は `.md` だけを通す。省略は false。
    */
   isProfileRestricted?: () => boolean;
+  classifyLocation?: (absPath: string) => Promise<MountLocation>;
 }
 
 /**
@@ -158,6 +166,11 @@ export class ExternalMountManager {
   private readonly debounceMs: number;
   private readonly profileDataGuard: ProfileDataGuard;
   private readonly isProfileRestricted: () => boolean;
+  private readonly classifyLocation: (
+    absPath: string,
+  ) => Promise<MountLocation>;
+  private readonly eventChecks = new Map<string, Promise<void>>();
+  private readonly flushes = new Map<string, Promise<void>>();
 
   constructor(
     private readonly broadcast: (channel: string, payload: unknown) => void,
@@ -167,6 +180,7 @@ export class ExternalMountManager {
     this.debounceMs = options.debounceMs ?? DEBOUNCE_MS;
     this.profileDataGuard = options.profileDataGuard ?? FAIL_CLOSED_GUARD;
     this.isProfileRestricted = options.isProfileRestricted ?? (() => false);
+    this.classifyLocation = options.classifyLocation ?? classifyMountLocation;
   }
 
   // ── コマンド本体（Tauri external_mount_* の写像） ──────────────────────────
@@ -176,6 +190,7 @@ export class ExternalMountManager {
     mountPath: string,
     label: string,
   ): Promise<ScanResult> {
+    await this.assertNetworkAllowed(path.resolve(mountPath));
     // open_workspace と対称の defense-in-depth（PIO-1）。
     await rejectUnsafeMountPath(mountPath);
     const st = await stat(mountPath).catch(() => null);
@@ -185,9 +200,11 @@ export class ExternalMountManager {
     // SF-1: profile data directory と等しい、含む、含まれる root は、scan（内容を
     // renderer に返す）と registry への登録の前に拒否する。
     await this.profileDataGuard.assertNoOverlap(mountPath);
-    // scan は木を walk して全 .md を読むため、registry の同期区間の外で実行する。
-    const scan = await scanRoot(mountPath);
     const canonical = await realpath(mountPath);
+    const isAllowed = await this.createRestrictedPathFilter(canonical);
+    if (!isAllowed) await this.assertNetworkAllowed(canonical);
+    // scan は木を walk して全 .md を読むため、registry の同期区間の外で実行する。
+    const scan = await scanRoot(canonical, isAllowed);
 
     // overlap check + insert は同期（Node イベントループは await 無しなら非割込 =
     // Rust の MutexGuard 相当の原子性）。
@@ -208,7 +225,9 @@ export class ExternalMountManager {
   }
 
   async readFile(rootId: string, relPath: string): Promise<string> {
-    const abs = await resolveUnderRoot(this.lookupCanonical(rootId), relPath);
+    const root = this.lookupCanonical(rootId);
+    await this.assertNetworkAllowed(root);
+    const abs = await resolveUnderRoot(root, relPath);
     await this.assertFileReachable(abs);
     return readTextFile(abs);
   }
@@ -218,20 +237,27 @@ export class ExternalMountManager {
     relPath: string,
     content: string,
   ): Promise<void> {
-    const abs = await resolveUnderRoot(this.lookupCanonical(rootId), relPath);
+    const root = this.lookupCanonical(rootId);
+    await this.assertNetworkAllowed(root);
+    const abs = await resolveUnderRoot(root, relPath);
     // SF-1: 書込みの直前に、解決した最終 path を検査する。
     await this.assertFileReachable(abs);
     await atomicWriteText(abs, content);
   }
 
   async fileMtime(rootId: string, relPath: string): Promise<string> {
-    const abs = await resolveUnderRoot(this.lookupCanonical(rootId), relPath);
+    const root = this.lookupCanonical(rootId);
+    await this.assertNetworkAllowed(root);
+    const abs = await resolveUnderRoot(root, relPath);
     await this.assertFileReachable(abs);
     return fileMtimeIso(abs);
   }
 
   async scan(rootId: string): Promise<ScanResult> {
-    return scanRoot(this.lookupCanonical(rootId));
+    const root = this.lookupCanonical(rootId);
+    const isAllowed = await this.createRestrictedPathFilter(root);
+    if (!isAllowed) await this.assertNetworkAllowed(root);
+    return scanRoot(root, isAllowed);
   }
 
   /** app 終了時のクリーンアップ（watcher / タイマー全停止）。 */
@@ -272,12 +298,58 @@ export class ExternalMountManager {
    * - SF-1: mode を問わず、profile data directory の中なら拒否する。
    */
   private async assertFileReachable(abs: string): Promise<void> {
+    await this.assertNetworkAllowed(abs);
     if (this.isProfileRestricted() && path.extname(abs) !== ".md") {
       throw new Error(
         `${EXTERNAL_MOUNT_RESTRICTED_EXTENSION_CODE}: only .md files are reachable while the profile is restricted`,
       );
     }
     await this.profileDataGuard.assertOutside(abs);
+  }
+
+  private async assertNetworkAllowed(
+    absPath: string,
+    classify = this.classifyLocation,
+  ): Promise<void> {
+    if (!this.isProfileRestricted()) return;
+    try {
+      if ((await classify(absPath)) === "local") return;
+    } catch {
+      // Classification failure is unknown and therefore denied while restricted.
+    }
+    throw new Error(
+      `${EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE}: network locations are unavailable while the profile is restricted`,
+    );
+  }
+
+  private async isNetworkLocationAllowed(
+    absPath: string,
+    classify: (absPath: string) => Promise<MountLocation>,
+  ): Promise<boolean> {
+    if (!this.isProfileRestricted()) return true;
+    try {
+      return (await classify(absPath)) === "local";
+    } catch {
+      return false;
+    }
+  }
+
+  private async createLocationChecker(): Promise<
+    (absPath: string) => Promise<MountLocation>
+  > {
+    if (this.classifyLocation === classifyMountLocation) {
+      return createMountLocationChecker();
+    }
+    return (absPath) => this.classifyLocation(absPath);
+  }
+
+  private async createRestrictedPathFilter(
+    rootPath?: string,
+  ): Promise<((absPath: string) => Promise<boolean>) | undefined> {
+    if (!this.isProfileRestricted()) return undefined;
+    const classify = await this.createLocationChecker();
+    if (rootPath) await this.assertNetworkAllowed(rootPath, classify);
+    return (absPath) => this.isNetworkLocationAllowed(absPath, classify);
   }
 
   private lookupCanonical(rootId: string): string {
@@ -291,13 +363,13 @@ export class ExternalMountManager {
     this.stopWatcher(rootId);
     const watcher = this.watcherFactory(canonicalRoot);
     watcher.on("add", (p: string) =>
-      this.onFsEvent(rootId, canonicalRoot, p, "added"),
+      this.onFsEvent(rootId, canonicalRoot, p, "added", watcher),
     );
     watcher.on("change", (p: string) =>
-      this.onFsEvent(rootId, canonicalRoot, p, "changed"),
+      this.onFsEvent(rootId, canonicalRoot, p, "changed", watcher),
     );
     watcher.on("unlink", (p: string) =>
-      this.onFsEvent(rootId, canonicalRoot, p, "removed"),
+      this.onFsEvent(rootId, canonicalRoot, p, "removed", watcher),
     );
     watcher.on("error", (e: unknown) => {
       console.warn(
@@ -327,11 +399,41 @@ export class ExternalMountManager {
     canonicalRoot: string,
     filePath: string,
     kind: FileEventKind,
+    source: MountWatcher,
   ): void {
     // should_track_path: `.md` のみ（dir イベントは購読していない）。
     if (path.extname(filePath) !== ".md") return;
-    const relPath = normalizeRelPath(path.relative(canonicalRoot, filePath));
-    this.queueEvent(rootId, { rootId, relPath, kind, oldRelPath: null });
+    const previous = this.eventChecks.get(rootId) ?? Promise.resolve();
+    const current = previous
+      .then(async () => {
+        if (
+          this.watchers.get(rootId) !== source ||
+          this.roots.get(rootId)?.canonical !== canonicalRoot
+        ) {
+          return;
+        }
+        try {
+          await this.assertNetworkAllowed(filePath);
+        } catch {
+          return;
+        }
+        if (this.watchers.get(rootId) !== source) return;
+        const relPath = normalizeRelPath(
+          path.relative(canonicalRoot, filePath),
+        );
+        this.queueEvent(rootId, {
+          rootId,
+          relPath,
+          kind,
+          oldRelPath: null,
+        });
+      })
+      .catch(() => {});
+    this.eventChecks.set(rootId, current);
+    void current.then(() => {
+      if (this.eventChecks.get(rootId) === current)
+        this.eventChecks.delete(rootId);
+    });
   }
 
   /** Rust WatchRegistry::queue_event: 最後のイベントから debounceMs 後に flush。 */
@@ -351,11 +453,36 @@ export class ExternalMountManager {
   }
 
   private flush(rootId: string): void {
+    const previous = this.flushes.get(rootId) ?? Promise.resolve();
+    const current = previous
+      .then(() => this.flushPending(rootId))
+      .catch(() => {});
+    this.flushes.set(rootId, current);
+    void current.then(() => {
+      if (this.flushes.get(rootId) === current) this.flushes.delete(rootId);
+    });
+  }
+
+  private async flushPending(rootId: string): Promise<void> {
     const batch = this.pending.get(rootId);
     if (!batch) return;
     this.pending.delete(rootId);
+    const root = this.roots.get(rootId);
+    if (!root) return;
+    const classify = this.isProfileRestricted()
+      ? await this.createLocationChecker()
+      : this.classifyLocation;
     // 挿入順を保持（rename 再構成のため removed が added より前に届く必要がある）。
     for (const ev of batch.events) {
+      try {
+        await this.assertNetworkAllowed(
+          path.resolve(root.canonical, ev.relPath),
+          classify,
+        );
+      } catch {
+        continue;
+      }
+      if (this.roots.get(rootId) !== root) return;
       this.broadcast(CHANNEL_BY_KIND[ev.kind], {
         rootId: ev.rootId,
         relPath: ev.relPath,

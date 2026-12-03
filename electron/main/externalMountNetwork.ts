@@ -1,0 +1,134 @@
+import { readFile } from "node:fs/promises";
+
+export type MountLocation = "local" | "network" | "unknown";
+
+export interface MountLocationDeps {
+  platform: NodeJS.Platform;
+  readMountInfo(): Promise<string>;
+}
+
+type MountLocationClassifier = (absPath: string) => Promise<MountLocation>;
+
+const DEFAULT_DEPS: MountLocationDeps = {
+  platform: process.platform,
+  readMountInfo: () => readFile("/proc/self/mountinfo", "utf8"),
+};
+
+const NETWORK_FS_TYPES = new Set([
+  "nfs",
+  "nfs4",
+  "cifs",
+  "smb3",
+  "smbfs",
+  "ncpfs",
+  "9p",
+  "ceph",
+  "glusterfs",
+  "lustre",
+  "afs",
+  "coda",
+  "davfs",
+  "autofs",
+  "gpfs",
+  "vboxsf",
+  "fuse.sshfs",
+  "fuse.davfs",
+  "fuse.davfs2",
+  "fuse.rclone",
+  "fuse.s3fs",
+  "fuse.gvfsd-fuse",
+  "fuse.glusterfs",
+  "fuse.curlftpfs",
+]);
+
+function decodeMountPoint(value: string): string {
+  return value.replace(/\\(040|011|012|134)/g, (_, code: string) => {
+    switch (code) {
+      case "040":
+        return " ";
+      case "011":
+        return "\t";
+      case "012":
+        return "\n";
+      case "134":
+        return "\\";
+      default:
+        return _;
+    }
+  });
+}
+
+function parseMountInfo(mountInfo: string): Map<string, string> {
+  const mounts = new Map<string, string>();
+  for (const line of mountInfo.split("\n")) {
+    const separator = line.indexOf(" - ");
+    if (separator < 0) continue;
+    const mountFields = line.slice(0, separator).trim().split(/\s+/);
+    const fsFields = line
+      .slice(separator + 3)
+      .trim()
+      .split(/\s+/);
+    if (mountFields.length < 6 || fsFields.length < 3 || !fsFields[0]) continue;
+    const mountPoint = decodeMountPoint(mountFields[4]);
+    if (!mountPoint.startsWith("/")) continue;
+    mounts.set(mountPoint, fsFields[0]);
+  }
+  return mounts;
+}
+
+function classifyWindowsPath(absPath: string): MountLocation {
+  if (absPath.startsWith("\\\\") || absPath.startsWith("//")) return "network";
+  if (/^[A-Za-z]:[\\/]/.test(absPath)) return "local";
+  return "unknown";
+}
+
+function classifyLinuxPath(
+  absPath: string,
+  mounts: ReadonlyMap<string, string> | null,
+): MountLocation {
+  if (!absPath.startsWith("/") || !mounts?.size) return "unknown";
+  let selectedPoint = "";
+  let selectedFs = "";
+  for (const [mountPoint, fsType] of mounts) {
+    if (
+      (mountPoint === "/" && absPath.startsWith("/")) ||
+      absPath === mountPoint ||
+      absPath.startsWith(`${mountPoint}/`)
+    ) {
+      if (mountPoint.length > selectedPoint.length) {
+        selectedPoint = mountPoint;
+        selectedFs = fsType;
+      }
+    }
+  }
+  if (!selectedPoint) return "unknown";
+  return NETWORK_FS_TYPES.has(selectedFs) ? "network" : "local";
+}
+
+/** Creates one mount-table snapshot for a complete scan or watcher flush. */
+export async function createMountLocationChecker(
+  deps: MountLocationDeps = DEFAULT_DEPS,
+): Promise<MountLocationClassifier> {
+  let mounts: Map<string, string> | null = null;
+  if (deps.platform === "linux") {
+    try {
+      mounts = parseMountInfo(await deps.readMountInfo());
+      if (!mounts.size) mounts = null;
+    } catch {
+      mounts = null;
+    }
+  }
+  return async (absPath) => {
+    if (deps.platform === "win32") return classifyWindowsPath(absPath);
+    if (deps.platform === "linux") return classifyLinuxPath(absPath, mounts);
+    return "local";
+  };
+}
+
+export async function classifyMountLocation(
+  absPath: string,
+  deps: MountLocationDeps = DEFAULT_DEPS,
+): Promise<MountLocation> {
+  const classify = await createMountLocationChecker(deps);
+  return classify(absPath);
+}
