@@ -25,7 +25,7 @@ pub struct ReadScenesBatchParams {
     pub scene_ids: Option<Vec<String>>,
     /// Read all scenes under this parent folder ID.
     pub parent_id: Option<String>,
-    /// Filter by status ("outline", "draft", "revised", "final").
+    /// Filter by status ("outline", "draft", "complete", "revision", "final").
     pub status: Option<String>,
 }
 

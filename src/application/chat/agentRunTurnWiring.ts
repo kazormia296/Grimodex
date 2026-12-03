@@ -3,7 +3,10 @@ import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { notifyAgentRun } from "@/lib/agentRunNotifyApi";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import { createAgentRunNotifier } from "./agentRunNotifier";
-import { terminalWordForAgentLoop } from "./agentRunTerminalWord";
+import {
+  terminalWordForAgentLoop,
+  terminalWordForStop,
+} from "./agentRunTerminalWord";
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 import type { ChatTurnPreflightResult } from "./chatTurnPreflight";
 
@@ -35,6 +38,7 @@ type TurnAgentRun = AgentRunTurnHooks & {
   captureMentions(options?: Mentions): Mentions;
   startFor(tokenBudget: number, maxToolCalls: number): StartAgentRun;
   terminalWordForLoop: typeof terminalWordForAgentLoop;
+  abandoned(cause?: ChatStopCause): Promise<void> | undefined;
   closeUnconfirmed(cause?: ChatStopCause): Promise<void>;
 };
 
@@ -109,6 +113,10 @@ export function createTurnAgentRunFactory(notify: typeof notifyAgentRun) {
       finalized: () => hooks?.finalized() ?? noop(),
       closed: (word) => hooks?.closed(word) ?? noop(),
       terminalWordForLoop: terminalWordForAgentLoop,
+      abandoned: (cause) =>
+        hooks?.closed(
+          terminalWordForStop(cause === "author_stop" ? undefined : cause),
+        ),
       closeUnconfirmed: (cause) => hooks?.closeUnconfirmed(cause) ?? noop(),
     };
   };

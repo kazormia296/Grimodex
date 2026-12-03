@@ -122,6 +122,7 @@ describe("createAssistantRowReservation", () => {
     guards?: (() => boolean)[];
     content?: string;
     metadata?: string;
+    onAbandoned?: () => Promise<void>;
   }) => {
     const warn = vi.fn();
     const reservation = createAssistantRowReservation({
@@ -138,6 +139,7 @@ describe("createAssistantRowReservation", () => {
           : [{ id: "a1", content: opts.content, metadata: opts.metadata }],
       assertCurrent: () => {},
       writeGuards: opts.guards ?? [() => true],
+      onAbandoned: opts.onAbandoned,
       debugLog: { warn },
       errorDetail: (error) => String(error),
     });
@@ -330,6 +332,37 @@ describe("createAssistantRowReservation", () => {
         replaceReservedAssistant: true,
       }),
     );
+  });
+
+  it("予約した応答行の書込みが保留中でも放棄を一度だけ通知する", async () => {
+    let finishWrite!: () => void;
+    const pendingWrite = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    const addMessage = vi
+      .fn()
+      .mockResolvedValueOnce({})
+      .mockReturnValueOnce(pendingWrite);
+    const onAbandoned = vi.fn(async () => {});
+    const { reservation } = setup({ addMessage, onAbandoned });
+    await reservation.before("create_snippet", "t1", true);
+
+    const settlement = reservation.settleAbandoned("model-x");
+    try {
+      await Promise.resolve();
+      expect(addMessage).toHaveBeenCalledTimes(2);
+      expect(onAbandoned).toHaveBeenCalledOnce();
+      expect(onAbandoned.mock.invocationCallOrder[0]).toBeGreaterThan(
+        addMessage.mock.invocationCallOrder[1],
+      );
+    } finally {
+      finishWrite();
+      await settlement;
+    }
+
+    await reservation.settleAbandoned("model-x");
+    expect(addMessage).toHaveBeenCalledTimes(2);
+    expect(onAbandoned).toHaveBeenCalledOnce();
   });
 
   it("keeps the store metadata (tool_calls) under the stopped marker", async () => {

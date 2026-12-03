@@ -1,5 +1,7 @@
 //! list_tree tool.
 
+use std::collections::HashMap;
+
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 use rusqlite::Connection;
@@ -13,7 +15,7 @@ use crate::server::{internal_err, GrimodexServer};
 pub struct ListTreeParams {
     /// Filter by node type: "scene" or "folder". Omit for all.
     pub node_type: Option<String>,
-    /// Filter by status: "outline", "draft", "revised", "final". Omit for all.
+    /// Filter by status: "outline", "draft", "complete", "revision", "final". Omit for all.
     pub status: Option<String>,
 }
 
@@ -54,7 +56,8 @@ pub async fn get_chapter_summaries(server: &GrimodexServer) -> Result<CallToolRe
     ]))
 }
 
-/// Build hierarchy (only makes sense when not filtering by type/status).
+/// Build the hierarchy. With a type/status filter, a matching node hangs under its
+/// nearest matching ancestor, or at the root.
 fn nested_tree(
     conn: &Connection,
     project_id: &str,
@@ -62,9 +65,45 @@ fn nested_tree(
 ) -> anyhow::Result<Vec<TreeNodeNested>> {
     // archived の行は出さず、その下の live の行は archived の行の位置へ繰り上げる
     // （`db::collapse_archived_nodes`。Q-E1）。archived が無い project では結果は変わらない。
-    let rows = db::list_tree_nodes_with_archived(conn, project_id, filter)?;
-    let nodes = db::collapse_archived_nodes(rows);
+    // 絞り込みは木を組んだ後で行う。SQL で絞ると、合う行が合わない folder ごと root から
+    // 辿れなくなり、落ちていた。
+    let rows = db::list_tree_nodes_with_archived(conn, project_id, &TreeFilter::default())?;
+    let nodes = keep_matching_nodes(db::collapse_archived_nodes(rows), filter);
     Ok(build_tree(&nodes, None))
+}
+
+/// 条件に合う行だけを残し、親を最も近い「条件に合う祖先」に付け替える（無ければ root）。
+/// `nodes` は先行順（`collapse_archived_nodes` の返す順）で、返る順も読む順のまま。
+fn keep_matching_nodes(nodes: Vec<TreeNode>, filter: &TreeFilter) -> Vec<TreeNode> {
+    if filter.node_type.is_none() && filter.status.is_none() {
+        return nodes;
+    }
+    // 行の id → その行を含めた最も近い「条件に合う祖先」。
+    let mut nearest: HashMap<String, Option<String>> = HashMap::new();
+    let mut kept = Vec::new();
+    for mut node in nodes {
+        let inherited = node
+            .parent_id
+            .as_ref()
+            .and_then(|parent| nearest.get(parent).cloned())
+            .flatten();
+        let matches = filter
+            .node_type
+            .as_deref()
+            .is_none_or(|node_type| node.node_type == node_type)
+            && filter
+                .status
+                .as_deref()
+                .is_none_or(|status| node.status.as_deref() == Some(status));
+        if matches {
+            nearest.insert(node.id.clone(), Some(node.id.clone()));
+            node.parent_id = inherited;
+            kept.push(node);
+        } else {
+            nearest.insert(node.id.clone(), inherited);
+        }
+    }
+    kept
 }
 
 fn build_tree(nodes: &[TreeNode], parent_id: Option<&str>) -> Vec<TreeNodeNested> {
@@ -132,6 +171,52 @@ mod tests {
         let nested = nested_tree(&conn, "p1", &TreeFilter::default()).unwrap();
         let roots: Vec<&str> = nested.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(roots, ["f-live", "s4", "s5"]);
+    }
+
+    fn filtered_shape(
+        conn: &Connection,
+        node_type: Option<&str>,
+        status: Option<&str>,
+    ) -> Vec<(String, Vec<String>)> {
+        let filter = TreeFilter {
+            node_type: node_type.map(str::to_string),
+            status: status.map(str::to_string),
+        };
+        let mut out = Vec::new();
+        shape(&nested_tree(conn, "p1", &filter).unwrap(), &mut out);
+        out
+    }
+
+    #[test]
+    fn list_tree_filters_keep_matches_inside_folders() {
+        let conn = make_simple_db();
+        seed_archive_tree(&conn);
+        conn.execute_batch(
+            "UPDATE tree_nodes SET status = 'outline' WHERE project_id = 'p1';
+             UPDATE tree_nodes SET status = 'draft' WHERE id IN ('s1', 's4');",
+        )
+        .unwrap();
+        // folder の中の場面も、読む順で返る（archived の場面は出ない）。
+        assert_eq!(
+            filtered_shape(&conn, Some("scene"), None),
+            vec![row("s1", &[]), row("s3", &[]), row("s4", &[]), row("s5", &[])]
+        );
+        assert_eq!(
+            filtered_shape(&conn, None, Some("draft")),
+            vec![row("s1", &[]), row("s4", &[])]
+        );
+        assert_eq!(
+            filtered_shape(&conn, Some("folder"), None),
+            vec![row("f-live", &[])]
+        );
+        // 合う folder の下の合う場面は、その folder の下に残る。
+        conn.execute("UPDATE tree_nodes SET status = 'draft' WHERE id = 'f-live'", [])
+            .unwrap();
+        assert_eq!(
+            filtered_shape(&conn, None, Some("draft")),
+            vec![row("f-live", &["s1"]), row("s1", &[]), row("s4", &[])]
+        );
+        assert!(filtered_shape(&conn, Some("scene"), Some("final")).is_empty());
     }
 
     #[test]
