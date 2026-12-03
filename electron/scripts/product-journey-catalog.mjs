@@ -287,13 +287,14 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
   },
   {
     id: "mcp-external-write-conflict",
-    name: "MCP D2a egress denial",
+    name: "MCP profile egress and external write conflict",
     domains: ["mcp"],
     interactions: ["mcp->sqlite"],
-    contracts: ["d2a:mcp:pre-dispatch-denial"],
+    contracts: ["d2a:mcp:pre-dispatch-denial", "mcp:external-write:open"],
     capabilities: ["electron", "napi", "mcp"],
     description:
-      "standalone MCP propose_scene_body is denied before handler dispatch, DB mutation, or external-write feed",
+      "Restricted profile egress denies before handler dispatch; open egress " +
+      "applies clean MCP body proposals and surfaces dirty editor conflicts",
   },
   {
     id: "chronicle-native-roundtrip",
@@ -865,6 +866,10 @@ export const PRODUCT_CONTRACT_REQUIREMENTS = freezeEntries([
   },
   {
     id: "d2a:mcp:pre-dispatch-denial",
+    domains: ["mcp", "sqlite"],
+  },
+  {
+    id: "mcp:external-write:open",
     domains: ["mcp", "sqlite"],
   },
   {

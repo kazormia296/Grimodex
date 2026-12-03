@@ -88,7 +88,7 @@ export function createReplayCursor(
   function processEvent(ev: ReplayEvent): boolean {
     if (ev.opType !== "doc.step") return true;
     if (!isEditorBodyDomain(ev.domain)) return true;
-    let payload: { steps?: unknown };
+    let payload: unknown;
     try {
       payload = JSON.parse(ev.payload);
     } catch (e) {
@@ -98,7 +98,15 @@ export function createReplayCursor(
       };
       return false;
     }
-    if (!Array.isArray(payload.steps)) return true;
+    if (
+      typeof payload !== "object" ||
+      payload === null ||
+      Array.isArray(payload) ||
+      !("steps" in payload) ||
+      !Array.isArray(payload.steps)
+    ) {
+      return true;
+    }
     for (const rawStep of payload.steps) {
       let step: Step;
       try {

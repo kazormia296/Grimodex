@@ -2,7 +2,7 @@
 
 import { constants, createReadStream, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { access, mkdir, realpath, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
@@ -51,6 +51,9 @@ const PENDING_PROJECT_SAVE_TEXT = `PENDING-PROJECT-SAVE-JOURNEY-${Date.now()}`;
 const CLEAN_EXTERNAL_TEXT = `CLEAN-EXTERNAL-JOURNEY-${Date.now()}`;
 const DIRTY_LOCAL_TEXT = `DIRTY-LOCAL-JOURNEY-${Date.now()}`;
 const DIRTY_EXTERNAL_TEXT = `DIRTY-EXTERNAL-JOURNEY-${Date.now()}`;
+const MCP_CLEAN_EXTERNAL_TEXT = `MCP-CLEAN-EXTERNAL-JOURNEY-${Date.now()}`;
+const MCP_DIRTY_LOCAL_TEXT = `MCP-DIRTY-LOCAL-JOURNEY-${Date.now()}`;
+const MCP_DIRTY_EXTERNAL_TEXT = `MCP-DIRTY-EXTERNAL-JOURNEY-${Date.now()}`;
 const CHAT_AUTHORITY_PROMPT = `CHAT-AUTHORITY-JOURNEY-${Date.now()}`;
 const FOLDER_CHAT_SWITCH_PROMPT = `FOLDER-CHAT-SWITCH-${Date.now()}`;
 const CODEX_CHAT_SWITCH_PROMPT = `CODEX-CHAT-SWITCH-${Date.now()}`;
@@ -594,6 +597,37 @@ async function queryRows(harness, page, sql, params = []) {
     method: "all",
   });
   return result?.rows ?? [];
+}
+
+function parseMcpTextResult(result, label) {
+  const textBlock = result?.content?.find(
+    (item) => item?.type === "text" && typeof item.text === "string",
+  );
+  if (!textBlock) {
+    throw new Error(`${label} did not return a text content block`);
+  }
+  try {
+    return JSON.parse(textBlock.text);
+  } catch (error) {
+    throw new Error(`${label} returned invalid JSON: ${textBlock.text}`, {
+      cause: error,
+    });
+  }
+}
+
+async function findProseStage(harness, page, stagingId) {
+  const rows = await queryRows(
+    harness,
+    page,
+    `SELECT id, project_id AS projectId, scene_id AS sceneId,
+      proposed_content AS proposedContent, base_version AS baseVersion,
+      status, source_surface AS sourceSurface,
+      source_session_id AS sourceSessionId
+     FROM prose_staging
+     WHERE id = ?`,
+    [stagingId],
+  );
+  return rows[0] ?? null;
 }
 
 async function currentProjectRow(harness, page) {
@@ -4219,23 +4253,40 @@ async function runExternalWriteConflictJourney(harness) {
   }
 }
 
-async function runMcpD2aEgressDenialJourney(harness) {
+async function runMcpExternalWriteConflictJourney(harness) {
   const journeyId = "mcp-external-write-conflict";
   const workspace = harness.workspacePath(journeyId);
-  await configureWorkspace(harness, workspace);
+  await configureWorkspace(harness, workspace, {
+    appSettings: {
+      "editor.autoSaveDelay": PENDING_SAVE_AUTOSAVE_DELAY_MS,
+    },
+  });
+  const preparedProject = await prepareProjectSettings(
+    harness,
+    journeyId,
+    workspace,
+    {
+      "ai.autoAcceptBodyProposals": true,
+    },
+  );
 
   const external = await harness.launch(journeyId);
   let mcpClient = null;
+  let dirtyStagingId = null;
+  let stateFile = null;
   let journeyFailure = null;
   try {
-    const scene = await createSceneThroughUi(harness, external.page);
+    const restricted = await createSceneThroughUi(harness, external.page);
+    if (restricted.projectId !== preparedProject.id) {
+      throw new Error("MCP journey started under the wrong project");
+    }
     const beforeRows = await queryRows(
       harness,
       external.page,
       `SELECT id, project_id AS projectId, version, content
        FROM tree_nodes
        WHERE id = ? AND project_id = ? AND node_type = 'scene'`,
-      [scene.sceneId, scene.projectId],
+      [restricted.sceneId, restricted.projectId],
     );
     if (beforeRows.length !== 1) {
       throw new Error("MCP D2a journey could not read its scene snapshot");
@@ -4247,14 +4298,39 @@ async function runMcpD2aEgressDenialJourney(harness) {
        FROM change_events
        WHERE project_id = ? AND domain = 'prose'
        ORDER BY sequence`,
-      [scene.projectId],
+      [restricted.projectId],
     );
+    const config = await harness.invokeOk(external.page, "get_mcp_config", {});
+    const argsPrefix = config?.argsPrefix;
+    const profileEgressIndex = Array.isArray(argsPrefix)
+      ? argsPrefix.indexOf("--profile-egress-file")
+      : -1;
+    if (profileEgressIndex < 0) {
+      throw new Error("Electron MCP config omitted --profile-egress-file");
+    }
+    stateFile = argsPrefix[profileEgressIndex + 1];
+    if (typeof stateFile !== "string" || !path.isAbsolute(stateFile)) {
+      throw new Error("Electron MCP profile egress state path is not absolute");
+    }
 
     const mcpArtifact = await resolveMcpArtifact();
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        schemaVersion: 2,
+        profileId: "product-journey",
+        callerEpoch: 1,
+        restricted: true,
+        handlesInvalidated: true,
+        inFlightStopped: true,
+      }),
+      "utf8",
+    );
     mcpClient = await launchProductJourneyMcpClient({
       binaryPath: mcpArtifact.path,
       workspacePath: workspace,
-      projectId: scene.projectId,
+      projectId: restricted.projectId,
+      argsPrefix,
       onStderr: (chunk) =>
         process.stderr.write(`  [product:${journeyId}:mcp] ${String(chunk)}`),
     });
@@ -4271,7 +4347,7 @@ async function runMcpD2aEgressDenialJourney(harness) {
     const expectedRpcPrefix = `MCP JSON-RPC error (-32602): ${denialMarker}`;
     try {
       await mcpClient.callTool("propose_scene_body", {
-        scene_id: scene.sceneId,
+        scene_id: restricted.sceneId,
         text: sentinel,
         mode: "append",
       });
@@ -4294,7 +4370,7 @@ async function runMcpD2aEgressDenialJourney(harness) {
       `SELECT id, project_id AS projectId, version, content
        FROM tree_nodes
        WHERE id = ? AND project_id = ? AND node_type = 'scene'`,
-      [scene.sceneId, scene.projectId],
+      [restricted.sceneId, restricted.projectId],
     );
     const afterEvents = await queryRows(
       harness,
@@ -4303,7 +4379,7 @@ async function runMcpD2aEgressDenialJourney(harness) {
        FROM change_events
        WHERE project_id = ? AND domain = 'prose'
        ORDER BY sequence`,
-      [scene.projectId],
+      [restricted.projectId],
     );
     const beforeScene = beforeRows[0];
     const afterScene = afterRows[0];
@@ -4323,7 +4399,7 @@ async function runMcpD2aEgressDenialJourney(harness) {
       throw new Error("MCP D2a denial changed prose change-event metadata");
     }
     if (
-      (await scene.editorSurface
+      (await restricted.editorSurface
         .getByTestId("external-edit-conflict")
         .count()) !== 0
     ) {
@@ -4332,10 +4408,11 @@ async function runMcpD2aEgressDenialJourney(harness) {
 
     harness.recordTimeline("mcp-d2a-pre-dispatch-denial", {
       workspace,
-      projectId: scene.projectId,
-      sceneId: scene.sceneId,
+      projectId: restricted.projectId,
+      sceneId: restricted.sceneId,
       tool: "propose_scene_body",
       denial: { code: -32602, marker: denialMarker },
+      reason: "restricted",
       handlerDispatch: false,
       sceneVersionBefore: beforeScene.version,
       sceneVersionAfter: afterScene.version,
@@ -4345,24 +4422,237 @@ async function runMcpD2aEgressDenialJourney(harness) {
       changeEventsUnchanged,
       editorConflict: false,
     });
+
+    await rm(stateFile, { force: true });
+    stateFile = null;
+
+    const clean = await createSceneThroughUi(harness, external.page);
+    if (clean.projectId !== preparedProject.id) {
+      throw new Error("MCP clean write started under the wrong project");
+    }
+    const cleanResult = parseMcpTextResult(
+      await mcpClient.callTool("propose_scene_body", {
+        scene_id: clean.sceneId,
+        text: MCP_CLEAN_EXTERNAL_TEXT,
+        mode: "append",
+      }),
+      "clean propose_scene_body",
+    );
+    if (
+      cleanResult.scene_id !== clean.sceneId ||
+      cleanResult.status !== "proposed" ||
+      typeof cleanResult.staging_id !== "string"
+    ) {
+      throw new Error(
+        `clean MCP proposal returned an invalid authority result: ${JSON.stringify(cleanResult)}`,
+      );
+    }
+    const cleanEvidence = await harness.waitUntil(async () => {
+      const [stage, scene] = await Promise.all([
+        findProseStage(harness, external.page, cleanResult.staging_id),
+        findSceneById(harness, external.page, clean.sceneId),
+      ]);
+      return stage?.status === "accepted" &&
+        stage.sourceSurface === "mcp" &&
+        String(scene?.content ?? "").includes(MCP_CLEAN_EXTERNAL_TEXT)
+        ? { stage, scene }
+        : null;
+    }, "MCP clean auto-apply");
+    await clean.editor
+      .locator(`text=${MCP_CLEAN_EXTERNAL_TEXT}`)
+      .waitFor({ state: "visible", timeout: 30_000 });
+    if (
+      await clean.editorSurface.getByTestId("external-edit-conflict").count()
+    ) {
+      throw new Error("clean MCP external write incorrectly opened a conflict");
+    }
+    const cleanEvents = await queryRows(
+      harness,
+      external.page,
+      `SELECT session_id AS sessionId, domain, op_type AS opType,
+        entity_id AS entityId
+       FROM change_events
+       WHERE entity_id = ? AND domain = 'prose' AND op_type = 'prose.propose'`,
+      [cleanResult.staging_id],
+    );
+    if (
+      cleanEvents.length !== 1 ||
+      cleanEvents[0].sessionId !== cleanEvidence.stage.sourceSessionId
+    ) {
+      throw new Error(
+        "clean MCP proposal did not retain its external writer session",
+      );
+    }
+    harness.recordTimeline("mcp-clean-external-write-reloaded", {
+      workspace,
+      projectId: clean.projectId,
+      sceneId: clean.sceneId,
+      stagingId: cleanResult.staging_id,
+      sourceSurface: cleanEvidence.stage.sourceSurface,
+      status: cleanEvidence.stage.status,
+      conflict: false,
+    });
+
+    const dirty = await createSceneThroughUi(harness, external.page);
+    if (dirty.projectId !== preparedProject.id) {
+      throw new Error("MCP dirty write started under the wrong project");
+    }
+    await dirty.editor.click();
+    await external.page.keyboard.type(MCP_DIRTY_LOCAL_TEXT);
+    if (
+      await findSceneWithTextForProject(
+        harness,
+        external.page,
+        dirty.projectId,
+        MCP_DIRTY_LOCAL_TEXT,
+      )
+    ) {
+      throw new Error("dirty MCP setup autosaved before the proposal");
+    }
+    const dirtyResult = parseMcpTextResult(
+      await mcpClient.callTool("propose_scene_body", {
+        scene_id: dirty.sceneId,
+        text: MCP_DIRTY_EXTERNAL_TEXT,
+        mode: "append",
+      }),
+      "dirty propose_scene_body",
+    );
+    dirtyStagingId = String(dirtyResult.staging_id ?? "");
+    if (
+      dirtyResult.scene_id !== dirty.sceneId ||
+      dirtyResult.status !== "proposed" ||
+      !dirtyStagingId
+    ) {
+      throw new Error(
+        `dirty MCP proposal returned an invalid authority result: ${JSON.stringify(dirtyResult)}`,
+      );
+    }
+
+    const conflict = dirty.editorSurface.getByTestId("external-edit-conflict");
+    await conflict.waitFor({ state: "visible", timeout: 30_000 });
+    const dirtyEvidence = await harness.waitUntil(async () => {
+      const [stage, scene] = await Promise.all([
+        findProseStage(harness, external.page, dirtyStagingId),
+        findSceneById(harness, external.page, dirty.sceneId),
+      ]);
+      return stage?.status === "proposed" &&
+        stage.sourceSurface === "mcp" &&
+        String(stage.proposedContent ?? "").includes(MCP_DIRTY_EXTERNAL_TEXT) &&
+        String(scene?.content ?? "").includes(MCP_DIRTY_LOCAL_TEXT) &&
+        !String(scene?.content ?? "").includes(MCP_DIRTY_EXTERNAL_TEXT)
+        ? { stage, scene }
+        : null;
+    }, "MCP dirty stale conflict");
+    if (!(await dirty.editor.textContent())?.includes(MCP_DIRTY_LOCAL_TEXT)) {
+      throw new Error("dirty MCP conflict overwrote the local editor draft");
+    }
+    harness.recordTimeline("mcp-dirty-external-write-conflict", {
+      workspace,
+      projectId: dirty.projectId,
+      sceneId: dirty.sceneId,
+      stagingId: dirtyStagingId,
+      sourceSurface: dirtyEvidence.stage.sourceSurface,
+      status: dirtyEvidence.stage.status,
+      localDraftPersisted: true,
+      externalProposalApplied: false,
+      conflict: true,
+    });
+
+    // The journey workspace UI is Japanese: match the diff toolbar's reject
+    // button by either label together with its Esc hint, and click it.
+    const reject = external.page.getByRole("button", {
+      name: /^(Reject|破棄)\s*Esc$/,
+    });
+    try {
+      await reject.waitFor({ state: "visible", timeout: 30_000 });
+    } catch (error) {
+      const buttons = await external.page
+        .getByRole("button")
+        .allInnerTexts()
+        .catch(() => []);
+      throw new Error(
+        `MCP stale proposal diff toolbar did not appear; buttons: ${JSON.stringify(buttons.slice(0, 40))}`,
+        { cause: error },
+      );
+    }
+    await reject.click();
+    await harness.waitUntil(async () => {
+      const stage = await findProseStage(
+        harness,
+        external.page,
+        dirtyStagingId,
+      );
+      return stage?.status === "discarded" ? stage : null;
+    }, "MCP stale proposal discard");
+    await conflict.getByTestId("external-edit-keep").click();
+    await conflict.waitFor({ state: "detached", timeout: 30_000 });
     log(
-      "MCP D2a egress denial: pre-dispatch, no DB or external-write-feed mutation",
+      "MCP external write: restricted denial, clean auto-apply, and dirty stale conflict passed",
     );
     return {
       id: journeyId,
       workspace,
-      projectId: scene.projectId,
-      sceneId: scene.sceneId,
-      d2aDenial: { code: -32602, marker: denialMarker },
-      handlerDispatch: false,
-      sceneContentUnchanged,
-      changeEventsUnchanged,
-      editorConflict: false,
+      projectId: preparedProject.id,
+      restrictedSceneId: restricted.sceneId,
+      cleanSceneId: clean.sceneId,
+      dirtySceneId: dirty.sceneId,
+      restrictedDenial: { code: -32602, marker: denialMarker },
+      cleanStagingId: cleanResult.staging_id,
+      dirtyStagingId,
     };
   } catch (error) {
     journeyFailure = error;
     throw error;
   } finally {
+    if (stateFile) {
+      await rm(stateFile, { force: true }).catch((error) => {
+        if (!journeyFailure) throw error;
+        console.error(
+          `[electron:product] profile egress state cleanup failed after the primary assertion: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
+      });
+    }
+    if (!external.page.isClosed()) {
+      if (dirtyStagingId) {
+        const stage = await findProseStage(
+          harness,
+          external.page,
+          dirtyStagingId,
+        ).catch(() => null);
+        if (stage?.status === "proposed") {
+          await external.page.keyboard.press("Escape").catch(() => undefined);
+          const afterEscape = await findProseStage(
+            harness,
+            external.page,
+            dirtyStagingId,
+          ).catch(() => null);
+          if (afterEscape?.status === "proposed") {
+            await harness
+              .invokeOk(external.page, "agent_discard_prose_stage", {
+                payload: {
+                  projectId: preparedProject.id,
+                  sessionId: "product-journey-cleanup",
+                  stagingId: dirtyStagingId,
+                },
+              })
+              .catch(() => undefined);
+          }
+        }
+      }
+      const visibleKeep = external.page.locator(
+        '[data-testid="external-edit-conflict"]:visible [data-testid="external-edit-keep"]',
+      );
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        if ((await visibleKeep.count()) === 0) break;
+        await visibleKeep
+          .first()
+          .click()
+          .then(() => external.page.waitForTimeout(250))
+          .catch(() => undefined);
+      }
+    }
     await mcpClient?.close().catch((error) => {
       if (!journeyFailure) throw error;
       console.error(
@@ -4650,7 +4940,7 @@ export const PRODUCT_JOURNEYS = [
   },
   {
     id: "mcp-external-write-conflict",
-    run: runMcpD2aEgressDenialJourney,
+    run: runMcpExternalWriteConflictJourney,
   },
   ...NATIVE_ROUND_TRIP_JOURNEYS,
   createChronicleExtractionJourney({

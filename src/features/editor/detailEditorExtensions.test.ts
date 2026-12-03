@@ -3,12 +3,10 @@
  * 詳細欄の schema が中央のエディタと一致することと、全記法の往復を固定する。
  * 一致しないと、中央の本文を詳細欄で開いて保存したときに記法が落ちる。
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { Editor, getSchema, type JSONContent } from "@tiptap/core";
-import StarterKit from "@tiptap/starter-kit";
 import type { Schema } from "@tiptap/pm/model";
 import { getEditorExtensions } from "@/features/editor/extensions";
-import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { serializeSnippet } from "@/features/editor/document/saveEditorDocument";
 import {
@@ -34,6 +32,8 @@ const DETAIL_KEPT_EXTENSIONS = [
   "starterKit",
   "paragraph",
   "markdown",
+  "typography",
+  "typographySettings",
   "table",
   "tableRow",
   "tableHeader",
@@ -45,6 +45,7 @@ const DETAIL_KEPT_EXTENSIONS = [
   "tcy",
   "ruby",
   "aozoraInputRules",
+  "autoPairBrackets",
   "sceneBreak",
   "sceneBeat",
   "generatedProseBlock",
@@ -120,13 +121,18 @@ describe("詳細欄の schema", () => {
     ).toEqual(central.filter((name) => DETAIL_KEPT_EXTENSIONS.includes(name)));
   });
 
-  it("打鍵の自動変換（Typography と約物の補完）は除く側", () => {
+  it("打鍵の自動変換（Typography と約物の補完）は詳細欄にも残す", () => {
+    const detail = getDetailEditorExtensions().map(
+      (extension) => extension.name,
+    );
     for (const name of [
       "typography",
       "typographySettings",
       "autoPairBrackets",
     ]) {
-      expect(DETAIL_REMOVED_EXTENSIONS.has(name)).toBe(true);
+      expect(DETAIL_REMOVED_EXTENSIONS.has(name)).toBe(false);
+      expect(DETAIL_KEPT_EXTENSIONS).toContain(name);
+      expect(detail).toContain(name);
     }
   });
 
@@ -200,11 +206,38 @@ function openRaw(raw: string): Editor {
   return detailEditor(read.content);
 }
 
-describe("打鍵", () => {
-  const masterEditor = () =>
-    new Editor({ extensions: [StarterKit.configure(), AuthorshipMark] });
+describe("打鍵（中央と同じ結果）", () => {
+  const originalCache = useSettingsStore.getState().cache;
+  const setSettings = (values: Record<string, string>) =>
+    useSettingsStore.setState((s) => ({ cache: { ...s.cache, ...values } }));
+  /** 設定の既定（約物の補完だけ ON。smartQuotes／smartDashes は OFF）。 */
+  const defaultSettings = () =>
+    setSettings({
+      "editor.autoPairBrackets": "true",
+      "editor.smartQuotes": "false",
+      "editor.smartDashes": "false",
+    });
+  const pressBackspace = (editor: Editor) => {
+    const view = editor.view;
+    const event = new KeyboardEvent("keydown", { key: "Backspace" });
+    return view.someProp("handleKeyDown", (f) => f(view, event)) === true;
+  };
+  const typed = (
+    extensions: ReturnType<typeof centralExtensions>,
+    input: string,
+  ) => {
+    const editor = new Editor({ extensions, content: "" });
+    typeText(editor, input);
+    const html = editor.getHTML();
+    editor.destroy();
+    return html;
+  };
 
-  it.each([
+  afterEach(() => {
+    useSettingsStore.setState({ cache: originalCache });
+  });
+
+  const INPUTS = [
     "...",
     "--",
     "->",
@@ -212,38 +245,203 @@ describe("打鍵", () => {
     "(c)",
     "(r)",
     "(tm)",
+    "(sm)",
     "1/2 ",
+    "1/4 ",
+    "3/4 ",
     "!=",
     "+/-",
     "<<",
     ">>",
     "2x3",
     "2*3",
+    "^2",
+    "^3",
     "「",
     "（",
     "【",
     "『",
     "「」",
+    "《",
+    "［",
     '"a"',
     "'a'",
     "**a**",
     "# ",
     "$100",
-  ])("%j は master の詳細欄と同じになる", (input) => {
-    // 中央の設定を入れていても、詳細欄には効かない。
-    const settings = useSettingsStore.getState();
-    const getBoolean = settings.getBoolean;
-    useSettingsStore.setState({ getBoolean: () => true });
-    const master = masterEditor();
+  ];
+
+  it.each([
+    ["既定の設定", {}],
+    [
+      "全設定 ON",
+      {
+        "editor.autoPairBrackets": "true",
+        "editor.smartQuotes": "true",
+        "editor.smartDashes": "true",
+      },
+    ],
+    [
+      "約物の補完 OFF",
+      {
+        "editor.autoPairBrackets": "false",
+        "editor.smartQuotes": "false",
+        "editor.smartDashes": "false",
+      },
+    ],
+  ])("%s: 同じ文字を打つと、詳細欄は中央と同じ本文になる", (_name, values) => {
+    defaultSettings();
+    setSettings(values);
+
+    for (const input of INPUTS) {
+      expect([input, typed(getDetailEditorExtensions(), input)]).toEqual([
+        input,
+        typed(centralExtensions(), input),
+      ]);
+    }
+  });
+
+  it("常時 ON の Typography の規則（上流の 17 種）が詳細欄で効く", () => {
+    defaultSettings();
+    const detail = (input: string) => typed(getDetailEditorExtensions(), input);
+
+    expect(detail("...")).toBe("<p>…</p>");
+    expect(detail("->")).toBe("<p>→</p>");
+    expect(detail("<-")).toBe("<p>←</p>");
+    expect(detail("(c)")).toBe("<p>©</p>");
+    expect(detail("(tm)")).toBe("<p>™</p>");
+    expect(detail("(sm)")).toBe("<p>℠</p>");
+    expect(detail("(r)")).toBe("<p>®</p>");
+    expect(detail("1/2 ")).toBe("<p>½ </p>");
+    expect(detail("1/4 ")).toBe("<p>¼ </p>");
+    expect(detail("3/4 ")).toBe("<p>¾ </p>");
+    expect(detail("+/-")).toBe("<p>±</p>");
+    expect(detail("!=")).toBe("<p>≠</p>");
+    expect(detail("<<")).toBe("<p>«</p>");
+    expect(detail(">>")).toBe("<p>»</p>");
+    expect(detail("2x3")).toBe("<p>2×3</p>");
+    expect(detail("2*3")).toBe("<p>2×3</p>");
+    expect(detail("^2")).toBe("<p>²</p>");
+    expect(detail("^3")).toBe("<p>³</p>");
+  });
+
+  it("smartQuotes／smartDashes は既定 OFF で変わらず、設定で ON にすると変わる", () => {
+    defaultSettings();
+    const detail = (input: string) => typed(getDetailEditorExtensions(), input);
+
+    expect(detail('"a"')).toBe('<p>"a"</p>');
+    expect(detail("'a'")).toBe("<p>'a'</p>");
+    expect(detail("--")).toBe("<p>--</p>");
+
+    setSettings({ "editor.smartQuotes": "true", "editor.smartDashes": "true" });
+    expect(detail('"a"')).toBe("<p>“a”</p>");
+    expect(detail("--")).toBe("<p>—</p>");
+  });
+
+  it("設定のキーが無い時の既定は、約物の補完 ON、smartQuotes／smartDashes OFF", () => {
+    useSettingsStore.setState((s) => {
+      const cache = { ...s.cache };
+      for (const key of [
+        "editor.autoPairBrackets",
+        "editor.smartQuotes",
+        "editor.smartDashes",
+      ]) {
+        delete cache[key];
+      }
+      return { cache };
+    });
+
+    expect(typed(getDetailEditorExtensions(), "「")).toBe("<p>「」</p>");
+    expect(typed(getDetailEditorExtensions(), '"a"--')).toBe('<p>"a"--</p>');
+  });
+
+  it("Typography は直後の Backspace で打った文字に戻る", () => {
+    defaultSettings();
     const detail = detailEditor("");
 
-    typeText(master, input);
-    typeText(detail, input);
-
-    expect(detail.getHTML()).toBe(master.getHTML());
-    master.destroy();
+    typeText(detail, "...");
+    expect(detail.getText()).toBe("…");
+    expect(pressBackspace(detail)).toBe(true);
+    expect(detail.getText()).toBe("...");
     detail.destroy();
-    useSettingsStore.setState({ getBoolean });
+  });
+
+  it.each([
+    ["「", "」"],
+    ["『", "』"],
+    ["（", "）"],
+    ["【", "】"],
+    ["〔", "〕"],
+    ["〈", "〉"],
+    ["｛", "｝"],
+    ["〝", "〟"],
+  ])(
+    "約物の補完: %s を打つと %s も入り、キャレットは間に置く",
+    (open, close) => {
+      defaultSettings();
+      const detail = detailEditor("");
+
+      typeText(detail, open);
+
+      expect(detail.getText()).toBe(open + close);
+      expect(detail.state.selection.from).toBe(2);
+      typeText(detail, "あ");
+      expect(detail.getText()).toBe(`${open}あ${close}`);
+      detail.destroy();
+    },
+  );
+
+  it("約物の補完: 閉じを打つと通過し、空ペアの Backspace は両方消す", () => {
+    defaultSettings();
+    const detail = detailEditor("");
+
+    typeText(detail, "「あ」");
+    expect(detail.getText()).toBe("「あ」");
+    expect(detail.state.selection.from).toBe(4);
+
+    typeText(detail, "「");
+    expect(detail.getText()).toBe("「あ」「」");
+    expect(pressBackspace(detail)).toBe(true);
+    expect(detail.getText()).toBe("「あ」");
+    detail.destroy();
+  });
+
+  it("約物の補完: 直後が内容文字なら閉じない。《 と ［ は対象外", () => {
+    defaultSettings();
+    const detail = detailEditor("<p>あ</p>");
+    detail.commands.setTextSelection(1);
+
+    typeText(detail, "「");
+    expect(detail.getText()).toBe("「あ");
+    detail.commands.clearContent();
+    typeText(detail, "《［");
+    expect(detail.getText()).toBe("《［");
+    detail.destroy();
+  });
+
+  it("editor.autoPairBrackets を OFF にすると、詳細欄でも補完しない", () => {
+    defaultSettings();
+    setSettings({ "editor.autoPairBrackets": "false" });
+    const detail = detailEditor("");
+
+    typeText(detail, "「");
+
+    expect(detail.getText()).toBe("「");
+    typeText(detail, "」");
+    expect(detail.getText()).toBe("「」");
+    detail.destroy();
+  });
+
+  it("青空記法の入力（ルビ）は、約物の補完と Typography を入れても効く", () => {
+    defaultSettings();
+    const detail = detailEditor("");
+
+    typeText(detail, "｜漢字《かん》");
+
+    expect(JSON.stringify(detail.getJSON())).toContain(
+      '"attrs":{"base":"漢字","annotation":"かん"}',
+    );
+    detail.destroy();
   });
 });
 
