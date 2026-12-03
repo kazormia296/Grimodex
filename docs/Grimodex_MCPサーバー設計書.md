@@ -11,7 +11,7 @@ Claude Code などの AI エージェントから自然言語で操作できる�
 ### ユースケース
 
 ```
-ユーザー → Claude Code → MCP Server → Grimodex DB / Content Files
+ユーザー → Claude Code → MCP Server → Grimodex DB
               ↓
   「第3章のキャラ名を全シーンで置換して」
   「Codexに未登場のキャラがいないか確認して」
@@ -28,7 +28,7 @@ Claude Code などの AI エージェントから自然言語で操作できる�
 
 ### スコープ
 
-- **v1**: 読み取り中心 + Codex 書き込み
+- **v1**: 読み取り中心 + Codex・スニペット・伏線・年表の書き込みと、シーン本文の提案
 - **v2**: シーン書き込み（ファイル監視連携が前提）
 - **v3**: AI チャット履歴の活用、スナップショット操作
 
@@ -52,12 +52,12 @@ Claude Code などの AI エージェントから自然言語で操作できる�
 └────────┬──────────────────────────────┘
          │ 共通 grimodex-mcp::run_blocking
          │ 直接アクセス
-    ┌────┴────┐
-    │         │
-┌───▼───┐ ┌──▼──────────┐
-│SQLite │ │ Content Dir  │
-│(WAL)  │ │ (.md files)  │
-└───────┘ └─────────────┘
+    ┌────┘
+    │
+┌───▼───┐
+│SQLite │
+│(WAL)  │
+└───────┘
     ▲
     │  ← GUI 起動時の本体と同じ DB を共有
 ┌───┴────────────────┐
@@ -70,10 +70,10 @@ Claude Code などの AI エージェントから自然言語で操作できる�
 
 | 決定事項 | 選択 | 理由 |
 |---------|------|------|
-| 配置形態 | 実行コア共通・shell 別 launcher | Tauri は本体 + `mcp`、Electron は standalone sidecar + main-owned `--license-file`。どちらも GUI 未起動で動作し、同じ `run_blocking` を呼ぶ |
+| 配置形態 | 実行コア共通・shell 別 launcher | Tauri は本体 + `mcp`、Electron は standalone sidecar + main-owned `--license-file`・`--profile-egress-file`。どちらも GUI 未起動で動作し、同じ `run_blocking` を呼ぶ |
 | トランスポート | stdio | ローカル用途、設定がシンプル、MCP 標準 |
-| DB 同時アクセス | WAL モード + busy_timeout | 読み取り中心なら安全、書き込みは Codex のみ (v1) |
-| シーン書き込み | v1 では不可（読み取り専用） | エディタ内バッファとの競合を回避 |
+| DB 同時アクセス | WAL モード + busy_timeout | 読み取り中心。書き込みは Codex・スニペット・伏線・年表と本文の提案 |
+| シーン書き込み | v1 では直接の書き込みは不可（`propose_scene_body` の提案だけ） | エディタ内バッファとの競合を回避 |
 | コンテンツ形式 | Markdown テキスト | Claude Code が処理しやすい。ProseMirror JSON は返さない |
 | Rust SDK | `rmcp` クレート | 公式 Rust SDK、tokio ベース |
 
@@ -83,15 +83,19 @@ Claude Code などの AI エージェントから自然言語で操作できる�
 
 ```
 src-tauri/
-├── Cargo.toml          ← workspace root (members = ["crates/grimodex-mcp", "crates/grimodex-lint"])
+├── Cargo.toml          ← workspace root (members は crates/ の 9 クレート)
 ├── src/                ← 既存の Tauri アプリ
 ├── crates/
+│   ├── grimodex-core/        ← 共有ドメイン
+│   ├── grimodex-db/          ← 共有 DB 実装
 │   ├── grimodex-mcp/         ← lib + bin の二段構成
 │   │   ├── Cargo.toml        ← [lib] grimodex_mcp + [[bin]] grimodex-mcp
 │   │   └── src/
 │   │       ├── lib.rs         ← 本体 (pub Cli / run / run_blocking + ログ設定)
 │   │       ├── main.rs        ← standalone bin の薄い shim (run_blocking を呼ぶだけ)
 │   │       ├── server.rs      ← rmcp `ServerHandler` (`GrimodexServer`)
+│   │       ├── license_gate.rs     ← write ツールのライセンスゲート
+│   │       ├── chronicle_snapshot.rs ← `get_chronicle_state` の組み立て
 │   │       ├── tools/
 │   │       │   ├── mod.rs
 │   │       │   ├── project.rs
@@ -104,6 +108,8 @@ src-tauri/
 │   │       │   ├── chat.rs
 │   │       │   ├── snippets.rs
 │   │       │   ├── stats.rs
+│   │       │   ├── chronicle.rs
+│   │       │   ├── context.rs
 │   │       │   └── lint.rs    ← Linter DTO（型のみ Phase 1 で凍結、コマンドは未実装）
 │   │       ├── db.rs          ← DB 接続 (rusqlite + WAL) + 型付きクエリ
 │   │       ├── convert.rs     ← ProseMirror JSON → Markdown 変換
@@ -111,11 +117,10 @@ src-tauri/
 │   └── grimodex-lint/         ← Lint エンジン（別設計書参照）
 ```
 
-※ 現状未実装: `content.rs`（シーン本文はファイルではなく `tree_nodes.content` から読む。後述 §5 参照）、共有ライブラリ `grimodex-core`。
+※ 現状未実装: `content.rs`（シーン本文はファイルではなく `tree_nodes.content` から読む。後述 §5 参照）。
 
-**将来拡張**: `database.rs`, `content.rs` 等を共有ライブラリクレート
-(`grimodex-core`) に抽出し、Tauri アプリと MCP サーバーの両方から
-参照する構成にする。v1 では MCP サーバー側に必要最低限のコードを複製している。
+MCP が依存する共有クレートは `grimodex-core` と `grimodex-db` で、書き込みは主に `grimodex-db` の共有実装を呼ぶ。
+読み取りの SQL は主に MCP 側の `db.rs` にある。
 
 ### エントリポイント（実行コア共通・shell 別起動）
 
@@ -129,9 +134,9 @@ client が spawn する実行ファイルと先頭引数は desktop shell ごと
 - **Electron**: 本体 GUI ではなく、package に同梱した standalone sidecar を直接起動する。
   macOS / Windows は `resources/bin/grimodex-mcp[.exe]`、packaged Linux は起動時に更新する
   `<userData>/bin/grimodex-mcp` を使う。Electron main が sidecar の絶対 path と
-  `<userData>/license.json` の絶対 path を決定し、後者を
-  `--license-file <absolute-path>` として先頭引数へ固定する。renderer はこのライセンス
-  authority を選べない。
+  `<userData>/license.json`・`<userData>/profile-egress.json` の絶対 path を決定し、
+  `--license-file <absolute-path> --profile-egress-file <absolute-path>` として先頭引数へ固定する。
+  renderer はこれらの path を選べない。
 
 standalone `[[bin]]` は Electron の product sidecar に加え、dev / CI / headless の lean
 実行経路としても残置する。本体バイナリが load-time link する `ort` や Linux の
@@ -189,10 +194,10 @@ pub fn open_db(workspace_path: &Path) -> Result<Connection> {
   "pov": "一人称",
   "tense": "現在形",
   "language": "ja",
-  "styleGuide": "比喩は視覚的なものを優先...",
-  "aiInstructions": "...",
-  "createdAt": "2026-01-15T...",
-  "updatedAt": "2026-04-10T..."
+  "style_guide": "比喩は視覚的なものを優先...",
+  "ai_instructions": "...",
+  "created_at": "...",
+  "updated_at": "..."
 }
 ```
 
@@ -227,27 +232,27 @@ pub fn open_db(workspace_path: &Path) -> Result<Connection> {
 }
 ```
 
+※ 現状の実装では、絞り込みで親の行が外れると、その下の行は返らない。`node_type` に `scene`・`note` を
+指定すると root 直下の一致する行だけになる（`status` の指定も、親の folder が一致しなければ同じ）。
+
 **戻り値:**
 ```json
 [
   {
     "id": "uuid",
-    "parentId": null,
-    "nodeType": "folder",
+    "node_type": "folder",
     "title": "第1章 目覚め",
-    "sortOrder": 1.0,
-    "status": null,
     "synopsis": null,
+    "status": null,
+    "sort_order": "...",
     "children": [
       {
         "id": "uuid",
-        "parentId": "parent-uuid",
-        "nodeType": "scene",
+        "node_type": "scene",
         "title": "朝の教室",
-        "sortOrder": 1.0,
-        "status": "draft",
         "synopsis": "主人公が異変に気づく場面",
-        "wordCount": 2340,
+        "status": "draft",
+        "sort_order": "...",
         "children": []
       }
     ]
@@ -262,7 +267,7 @@ pub fn open_db(workspace_path: &Path) -> Result<Connection> {
 ```json
 {
   "name": "read_scene",
-  "description": "指定したシーンの本文をMarkdown形式で取得する。シーンID、タイトル、またはパス（章名/シーン名）で指定可能",
+  "description": "指定したシーンの本文をMarkdown形式で取得する。シーンIDまたはタイトル（部分一致）で指定可能",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -282,16 +287,22 @@ pub fn open_db(workspace_path: &Path) -> Result<Connection> {
 
 **戻り値:**
 ```json
-{
-  "id": "uuid",
-  "title": "朝の教室",
-  "status": "draft",
-  "synopsis": "主人公が異変に気づく場面",
-  "chapter": "第1章 目覚め",
-  "wordCount": 2340,
-  "markdown": "　教室に入ると、いつもと空気が違った。\n\n..."
-}
+[
+  {
+    "id": "uuid",
+    "title": "朝の教室",
+    "synopsis": "主人公が異変に気づく場面",
+    "status": "draft",
+    "parent_id": "uuid",
+    "sort_order": "...",
+    "created_at": "...",
+    "updated_at": "...",
+    "content": "　教室に入ると、いつもと空気が違った。\n\n..."
+  }
+]
 ```
+
+※ `title` 指定は部分一致したノードをすべて返す。ID・タイトルの指定は種類を絞らないため、フォルダも返りうる（`read_scenes_batch` の `scene_ids` も同じ）。
 
 #### `read_scenes_batch`
 
@@ -311,7 +322,7 @@ pub fn open_db(workspace_path: &Path) -> Result<Connection> {
       },
       "parent_id": {
         "type": "string",
-        "description": "指定した章(folder)配下の全シーンを取得"
+        "description": "指定した章(folder)の直下のシーンを取得"
       },
       "status": {
         "type": "string",
@@ -330,7 +341,7 @@ pub fn open_db(workspace_path: &Path) -> Result<Connection> {
 }
 ```
 
-※ 現状の実装: `scene_ids` を渡した場合は先頭から最大 50 件、`parent_id`/`status` 指定で全シーン取得した場合も 50 件で切り詰める。`limit` パラメータは未実装（常に上限 50）。
+※ 現状の実装: `scene_ids` を渡した場合は先頭から最大 50 件、`parent_id`/`status` 指定で全シーン取得した場合も 50 件で切り詰める。`limit` パラメータは未実装（常に上限 50）。戻り値は `read_scene` と同じ形の配列。
 
 ---
 
@@ -346,13 +357,13 @@ FTS5 トリグラムインデックスを使った横断検索。日本語対応
 ```json
 {
   "name": "search_project",
-  "description": "プロジェクト全体をFTS5全文検索する。シーン本文、Codexエントリ、チャット履歴、ノートを横断的に検索。日本語対応（トリグラムトークナイザ）",
+  "description": "プロジェクト全体をFTS5全文検索する。シーン、Codexエントリ、スニペット、チャット履歴を横断的に検索。日本語対応（トリグラムトークナイザ）",
   "inputSchema": {
     "type": "object",
     "properties": {
       "query": {
         "type": "string",
-        "description": "検索クエリ（FTS5構文対応: AND/OR/NOT、フレーズ検索 \"...\" ）"
+        "description": "検索クエリ（最大 500 バイト、`*` は 3 個まで。3 文字以上の語を OR で検索し、AND/OR/NOT などの演算子は解釈しない）"
       },
       "scope": {
         "type": "string",
@@ -362,7 +373,7 @@ FTS5 トリグラムインデックスを使った横断検索。日本語対応
       "limit": {
         "type": "integer",
         "default": 20,
-        "description": "最大結果数"
+        "description": "種類ごとの最大結果数（1-50）"
       }
     },
     "required": ["query"]
@@ -372,28 +383,25 @@ FTS5 トリグラムインデックスを使った横断検索。日本語対応
 
 **戻り値:**
 ```json
-{
-  "results": [
-    {
-      "type": "scene",
-      "id": "uuid",
-      "title": "朝の教室",
-      "chapter": "第1章 目覚め",
-      "snippet": "...教室に入ると、いつもと<<空気が違った>>。窓の外は...",
-      "rank": 0.95
-    },
-    {
-      "type": "codex",
-      "id": "uuid",
-      "name": "真田陽介",
-      "entryType": "character",
-      "snippet": "...<<空気>>を読む能力に長けている...",
-      "rank": 0.72
-    }
-  ],
-  "totalCount": 15
-}
+[
+  {
+    "source_type": "scene",
+    "id": "uuid",
+    "title": "朝の教室",
+    "excerpt": "主人公が異変に気づく場面"
+  },
+  {
+    "source_type": "codex",
+    "id": "uuid",
+    "title": "真田陽介",
+    "excerpt": "主人公。22歳、魔法工学科の学生。"
+  }
+]
 ```
+
+※ `excerpt` は一致箇所の抜粋ではない。scene はあらすじ、codex は `summary`、snippet は `tags_cache`、
+chat は本文の先頭 300 字。chat の `id` はメッセージの id で、`title` は会話の題名。
+scene の検索にノート（`node_type = 'note'`）は含まない。
 
 ---
 
@@ -404,10 +412,13 @@ FTS5 トリグラムインデックスを使った横断検索。日本語対応
 Codex エントリの一覧を取得する。
 
 > **AI に秘匿（`context_mode = 'hidden'`）の Codex は、Codex の読み出し系 tool のどれにも返さない。**
-> 一覧、`get_codex_entry`（子の列挙を含む）、`find_related_entries`、`search_codex_by_tags`、
-> `search_project` の Codex 検索が対象で、判定は `get_writing_context` と同じ base の `context_mode`。
-> `get_codex_entry` に hidden の `entry_id` を渡した応答は、存在しない id と同じ「not found」。
-> suppress・mentioned・always は従来どおり返す。
+> 一覧、`get_codex_entry`（名前指定と子の列挙を含む）、`find_related_entries`、`search_codex_by_tags`、
+> `search_project` の Codex 検索、件数（`get_project_stats`・`list_codex_tags`）、作品全体の帰属集計、
+> `get_writing_context` が対象で、base の `context_mode` が `always`・`mentioned`・`suppress` でない項目と、
+> hidden でない不明な値の Phase 上書きを持つ項目を除く。
+> id 指定（`get_codex_entry` の `entry_id`、`update_codex_entry`）は base の `context_mode` だけで判定する。
+> hidden の `entry_id` を渡した応答は、存在しない id と同じ（汎用の internal error）。
+> 一覧と検索は、`suppress`・`mentioned`・`always` の項目を従来どおり返す。
 
 ```json
 {
@@ -437,17 +448,22 @@ Codex エントリの一覧を取得する。
 [
   {
     "id": "uuid",
+    "project_id": "uuid",
+    "parent_id": null,
+    "type_slug": "character",
     "name": "真田陽介",
-    "type": "character",
-    "typeLabel": "キャラクター",
-    "aliases": ["陽介", "真田"],
+    "aliases": "[\"陽介\",\"真田\"]",
     "summary": "主人公。22歳、魔法工学科の学生。",
-    "tags": ["主要キャラ", "工学科"],
-    "contextMode": "mentioned",
-    "hasChildren": true
+    "tags_cache": null,
+    "context_mode": "mentioned",
+    "created_at": "...",
+    "updated_at": "...",
+    "version": 3
   }
 ]
 ```
+
+※ `aliases` は JSON 配列を文字列にした値。
 
 #### `get_codex_entry`
 
@@ -476,40 +492,54 @@ Codex エントリの詳細を取得する。
 
 **戻り値:**
 ```json
-{
-  "id": "uuid",
-  "name": "真田陽介",
-  "type": "character",
-  "aliases": ["陽介", "真田"],
-  "summary": "主人公。22歳、魔法工学科の学生。",
-  "content": "真田陽介は魔法工学科の3年生で...(Markdown)",
-  "notes": "第8章で覚醒イベント予定 (Markdown)",
-  "tags": ["主要キャラ", "工学科"],
-  "details": [
-    { "name": "年齢", "value": "22" },
-    { "name": "所属", "value": "魔法工学科" },
-    { "name": "関係者", "value": "桐谷凛（同級生）" }
-  ],
-  "phases": [
-    {
-      "id": "uuid",
-      "label": "覚醒後",
-      "anchorScene": "第8章 - 真実",
-      "summaryOverride": "覚醒後の陽介は..."
-    }
-  ],
-  "children": [
-    { "id": "uuid", "name": "真田の剣", "type": "item" }
-  ]
-}
+[
+  {
+    "id": "uuid",
+    "project_id": "uuid",
+    "parent_id": null,
+    "type_slug": "character",
+    "name": "真田陽介",
+    "aliases": "[\"陽介\",\"真田\"]",
+    "summary": "主人公。22歳、魔法工学科の学生。",
+    "tags_cache": null,
+    "context_mode": "mentioned",
+    "created_at": "...",
+    "updated_at": "...",
+    "version": 3,
+    "content": "真田陽介は魔法工学科の3年生で...(Markdown)",
+    "notes": "第8章で覚醒イベント予定 (Markdown)",
+    "icon": null,
+    "children_budget": "compact",
+    "detail_values": [
+      { "definition_name": "年齢", "field_type": "text", "value": "22" }
+    ],
+    "phases": [
+      {
+        "id": "uuid",
+        "label": "覚醒後",
+        "summary_override": "覚醒後の陽介は...",
+        "content_override": null,
+        "context_mode_override": null,
+        "anchor_node_id": "uuid",
+        "created_at": "...",
+        "updated_at": "..."
+      }
+    ],
+    "tags": ["主要キャラ", "工学科"],
+    "children": [],
+    "source_chat_message_id": null
+  }
+]
 ```
+
+※ `name` 指定は部分一致した項目をすべて返す。`content`・`notes` は Markdown に変換し、`phases` の
+`content_override` は保存値のまま返す。`detail_values` は `include_in_context` の項目だけ。
+`children` の要素は一覧と同じ形。
 
 > **`phases` は、hidden の Phase の分を返さない。** `context_mode_override` が `hidden`（または不明な値）の Phase は、
 > 行ごと（id・label・要約／本文の上書き・mode・anchor）除き、外した印は付けない（Phase が元から無い項目と同じ形になる）。
-> 同じ項目に hidden の Phase が 1 つでもあるときは、`context_mode_override` が空（NULL）の Phase も返さない
-> （アプリ内の Phase 解決は、空の override が前の mode を継承するため。MCP は場面の位置を解決しないので、保守的に除く）。
-> `always`・`mentioned`・`suppress` を明示した Phase は返す。項目そのもの（名前・要約・本文・タグ・子）と、
-> 一覧・検索・関連・`get_writing_context` は、従来どおり base の `context_mode` の判定のまま。
+> `context_mode_override` が空（NULL）の Phase と、`always`・`mentioned`・`suppress` を明示した Phase は返す。
+> hidden の Phase は項目そのものを閉じない（DR-PHC-1）。
 > tool の `description` と入出力の形は変えない（DR-MP4-45）。
 
 #### `create_codex_entry`
@@ -523,9 +553,13 @@ Codex エントリの詳細を取得する。
   "inputSchema": {
     "type": "object",
     "properties": {
+      "request_id": {
+        "type": "string",
+        "description": "書き込みの要求 ID（同じ書き込みの再送にだけ同じ値を使う）"
+      },
       "name": {
         "type": "string",
-        "description": "エントリ名（必須、最大 255 文字）"
+        "description": "エントリ名（必須、UTF-8 で最大 255 バイト）"
       },
       "type_slug": {
         "type": "string",
@@ -534,11 +568,11 @@ Codex エントリの詳細を取得する。
       "aliases": {
         "type": "array",
         "items": { "type": "string" },
-        "description": "別名リスト（本文中のハイライト検出に使用、最大 50 個・各 100 文字）"
+        "description": "別名リスト（本文中のハイライト検出に使用、最大 50 個・各 100 バイト）"
       },
       "summary": {
         "type": "string",
-        "description": "概要（AI コンテキストに注入される要約文、最大 2000 文字）"
+        "description": "概要（AI コンテキストに注入される要約文、最大 2000 バイト）"
       },
       "content": {
         "type": "string",
@@ -550,10 +584,12 @@ Codex エントリの詳細を取得する。
         "description": "タグ名のリスト（未登録のタグは新規作成される）"
       }
     },
-    "required": ["name", "type_slug"]
+    "required": ["request_id", "name", "type_slug"]
   }
 }
 ```
+
+戻り値: `{ "id", "version", "message" }`
 
 ※ 現状未実装: `parent_id`（子エントリとして作成する経路）。  
 ※ 実装追加: `tags`（作成と同時にタグを付与）。
@@ -569,9 +605,17 @@ Codex エントリの詳細を取得する。
   "inputSchema": {
     "type": "object",
     "properties": {
+      "request_id": {
+        "type": "string",
+        "description": "書き込みの要求 ID（同じ書き込みの再送にだけ同じ値を使う）"
+      },
       "entry_id": {
         "type": "string",
         "description": "更新するエントリのUUID"
+      },
+      "base_version": {
+        "type": "integer",
+        "description": "読み取りか直前の書き込みが返した version"
       },
       "name": { "type": "string" },
       "aliases": {
@@ -586,14 +630,23 @@ Codex エントリの詳細を取得する。
         "description": "タグ名のリスト（既存のタグを置き換える）"
       }
     },
-    "required": ["entry_id"]
+    "required": ["request_id", "entry_id", "base_version"]
   }
 }
 ```
 
+戻り値: `{ "id", "version", "message" }`
+
 ---
 
 ### 3.5 チャット履歴
+
+> **秘匿の Codex に紐づく会話は返さない。** `list_chat_sessions`・`read_chat_history`・
+> `search_project` の chat 検索は、会話が紐づく Codex 項目（`codex_anchor_id`）が一覧に出ない条件
+> （§3.4）に当たる会話を除く。`read_chat_history` にその `session_id` を渡すと空の配列を返す。
+> その条件に当たる項目の抽出元のメッセージ（項目の `source_chat_message_id`、または
+> `metadata.extractedCodex` がその項目を指すもの）も除き、`message_count` にも数えない。
+> `metadata` の `tool_calls` は返さない。
 
 #### `list_chat_sessions`
 
@@ -787,7 +840,7 @@ Codex エントリの詳細を取得する。
 | `list_open_foreshadows` | R | o | 未回収・未放棄伏線一覧（secret 値にかかわらず。`include_settled=true` で回収済みも含め、`settled: true` を表示。放棄は常に除外） |
 | `get_foreshadow_detail` | R | o | 単一伏線の詳細（setups / payoff） |
 | `create_foreshadow` | W | o | 伏線新規作成（knowledgeWrite gate・secret は schema 非公開。true は拒否、false／省略は 0・tracked: undo_journal+change_event を 1tx 記録） |
-| `update_foreshadow` | W | o | 伏線更新（knowledgeWrite gate・project スコープ・secret 指定は true／false とも拒否・tracked 同上。undo は updated_at 楽観ガードの versionless 設計） |
+| `update_foreshadow` | W | o | 伏線更新（knowledgeWrite gate・project スコープ・secret 指定は true／false とも拒否・tracked 同上。`base_version` による版の照合） |
 | `get_scene_timeline_neighbors` | R | o | story-time 前後シーン（最大各3件） |
 | `get_writing_context` | R | o | curated context 一発集約（project / 章outline / storySoFar / シーン本文MD+intent / timeline近傍 / シーン伏線+未回収・未放棄伏線(secret 値にかかわらず) / codex mention+always。cap超過はdropped数で報告） |
 | `list_events` | R | o | 作中年表イベント一覧（作中順・`events.secret` による除外なし・kind フィルタ可・primaryCharacter は codex 名解決）。任意の `scene_id`（執筆中の場面）を受け付ける。読む順にある `reveal_scene_id` を持つ出来事には `revealScene: {id, title, revealedToReader?}` を付与し、`scene_id` が開示場面と同じか後なら `revealedToReader: true`、前なら `false`。省略時は `revealedToReader` を省略する。指定した `scene_id` が読む順に無く、印の付く出来事がある場合は `revealSceneNote` を返す。 |
@@ -795,17 +848,26 @@ Codex エントリの詳細を取得する。
 | `get_character_timeline` | R | o | 人物の作中経歴（primary/participant 関与イベントを作中順・secret 値による除外なし・各時点の ageAtEvent。存在しない・使えない codex_id は null）。任意の `scene_id` を受け付け、読む順にある `reveal_scene_id` は `revealScene: {id, title, revealedToReader?}` として返す。`revealedToReader` の判定と `revealSceneNote` は `list_events` と同じ。 |
 | `get_chronicle_state` | R | o | シーン作中時刻の世界状態スナップショット（全イベントを入力。現在地と前後は日時で決める（`grimodex-core` の `chronicle_order`）。**in-app と同一 JSON schema**・fixture で TS↔Rust drift を gate） |
 | `create_event` | W | o | 作中年表イベント作成（knowledgeWrite gate・tracked: change_event domain='event' + undo_journal surface='mcp'）。`secret` は廃止（`true` は拒否、`false` は無視）。`reveal_scene_id` は開示の場面として保存する場面 ID。省略・空文字は未指定。 |
-| `update_event` | W | o | イベント更新（渡したフィールドのみ・project スコープ・tracked。XPROJ=他プロジェクト id は no-op→not found。**現在の主な人物・場所が AI に秘匿（hidden）の人物の出来事は、その欄を変更できない**〔hidden は Phase だけの人物を含む。他の欄の更新は通る。拒否は汎用の internal error〕）。`secret` は廃止（`true` は拒否、`false` は無視）。`reveal_scene_id` は開示の場面として保存する場面 ID。省略は変更なし、空文字は解除。書き込みを許可された固定作品接続では、作者の欄（開示の場面を含む）も個別承認なしで更新できる。明示ロックは引き続き適用される。 |
+| `update_event` | W | o | イベント更新（渡したフィールドのみ・project スコープ・tracked。XPROJ=他プロジェクト id は no-op→not found。**現在の主な人物・場所が AI に秘匿（hidden）の人物の出来事は、その欄を変更できない**〔ここでの hidden は、base が `always`・`mentioned`・`suppress` でないか、hidden でない不明な値の Phase 上書きを持つ人物。hidden の Phase だけの人物は含まない。他の欄の更新は通る。拒否は汎用の internal error〕）。`secret` は廃止（`true` は拒否、`false` は無視）。`reveal_scene_id` は開示の場面として保存する場面 ID。省略は変更なし、空文字は解除。書き込みを許可された固定作品接続では、作者の欄（開示の場面を含む）も個別承認なしで更新できる。明示ロックは引き続き適用される。 |
 | `delete_event` | W | o | イベント削除（participants/scene/relation を cascade・削除前スナップショットを undo before に格納）作者の出来事の削除は拒否する。 |
 | `stamp_scene_event` | W | o | シーンにイベントを stamp（scene/event とも active project 必須） |
 | `unstamp_scene_event` | W | o | scene↔event の stamp 解除 |
-| `set_event_participants` | W | o | イベント参加者集合を置換（全削除→再挿入。**AI に秘匿（hidden。base または Phase の上書き）の既存の参加者は、要求に無くても残す**〔読みが伏せる集合と同じ。MCP の AI は、見えない参加者を消せない〕） |
+| `set_event_participants` | W | o | イベント参加者集合を置換（全削除→再挿入。**AI に秘匿（`update_event` の行と同じ判定）の既存の参加者は、要求に無くても残す**〔読みが伏せる集合と同じ。MCP の AI は、見えない参加者を消せない〕） |
 | `add_event_relation` | W | o | 因果エッジ追加（cause→effect。自己ループ禁止・両端 active project 必須） |
 | `remove_event_relation` | W | o | 因果エッジ削除 |
 | `write_scene` | W | v2 | シーン本文書き込み |
 | `create_scene` | W | v2 | シーン新規作成 |
 | `update_scene_metadata` | W | v2 | シーンメタデータ更新 |
 | `semantic_search` | R | defer | セマンティック検索（§3.11・モデルパス解決が前提） |
+
+**書き込みの必須引数と再送**: `propose_scene_body` を除く 13 の書き込みは `request_id` が必須。
+`update_codex_entry`・`update_foreshadow`・`update_event`・`delete_event`・`set_event_participants` は
+`base_version`（読み取りか直前の書き込みが返した `version`）も必須で、古い版は失敗する。
+`create_event` は `start_time` と `precision`（`exact`／`approx`／`unknown`）も必須。
+`request_id` は同じ書き込みの再送にだけ使う。同じ内容の再送は前の結果を返し、内容が違う場合や
+元の要求が MCP でない場合は失敗する（元の書き込みの後に対象の状態が変わった場合も失敗することがある）。
+`create_event`・`update_event`・`set_event_participants` に秘匿の人物・場所（`update_event` の行と
+同じ判定）の id を渡すと、存在しない id と同じ応答になる。作者の欄の保護と失敗の応答は §7。
 
 **`tools/list` 件数（現行）**: プロジェクト管理 2（`list_projects` / `select_project`）
 + 読み取り 24 + 書き込み 14 = **40 ツール**
@@ -836,7 +898,7 @@ Grimodex 内蔵 Agent の read-only executor 14 種のうち、専用 MCP ツー
 | `search_codex` | `search_project(scope="codex")` |
 | `list_codex_by_type` | `list_codex_entries(type_slug=...)` |
 | `get_codex_entry` | `get_codex_entry(entry_id=...)` |
-| `list_chapters` | `list_tree(node_type=...)` |
+| `list_chapters` | `list_tree(node_type=...)`（絞り込みの注意は §3.2） |
 | `get_scene` | `read_scene(scene_id=...)` |
 | `search_scenes` | `search_project(scope="scenes")` |
 | `search_snippets` | `search_project(scope="snippets")` または `list_snippets(tag=...)` |
@@ -903,9 +965,8 @@ Grimodex 内蔵 Agent の read-only executor 14 種のうち、専用 MCP ツー
 
 **フィージビリティの壁:**
 
-- `grimodex-mcp` クレートの依存は `grimodex-core` + rusqlite 等のみで、embedding 基盤
-  （`ort` / `tokenizers` / `ndarray`）も推論コード（`src-tauri/src/semantic/` = 本体
-  `grimodex_lib` 側、`semantic-embedding` feature gate）も**持たない**。
+- `grimodex-mcp` クレートは embedding 基盤に**依存していない**
+  （`ort` / `tokenizers` / `ndarray` は `grimodex-semantic` クレートの optional 依存）。
 - 本命のボトルネックは依存の重さではなく **スタンドアロン stdio バイナリでのモデルパス解決**。
   仮に embedding コードを共有クレートへ抽出しても、MCP バイナリには `tauri::AppHandle` が
   無く `model_int8.onnx` / `tokenizer.json` を**どこから読むか**が未解決のまま残る。
@@ -1002,8 +1063,10 @@ MCP core は共通だが、配布物と `.mcp.json` の `command` / 先頭引数
 
 | Shell | `command` | `args` prefix | ライセンス path |
 |---|---|---|---|
-| Tauri | installer が配る本体アプリの絶対 path | `mcp` | 省略時に従来の Tauri app-data から解決 |
-| Electron | standalone `grimodex-mcp[.exe]` の絶対 path（packaged Linux は `<userData>/bin/grimodex-mcp`） | `--license-file`, `<absolute userData/license.json>` | Electron main が所有・注入 |
+| Tauri | installer が配る本体アプリの絶対 path | `mcp` | 省略時に従来の Tauri app-data から解決（引数の指定は「CLI オプション」を参照） |
+| Electron | standalone `grimodex-mcp[.exe]` の絶対 path（packaged Linux は `<userData>/bin/grimodex-mcp`） | `--license-file`, `<absolute userData/license.json>`, `--profile-egress-file`, `<absolute userData/profile-egress.json>` | Electron main が所有・注入 |
+
+Tauri shell は凍結した legacy（v1 互換・移行確認用）で、現行の配布は Electron。
 
 Tauri 本体の path 例:
 
@@ -1050,11 +1113,16 @@ cd src-tauri
 cargo build --release -p grimodex-mcp
 ./target/release/grimodex-mcp \
   --license-file /absolute/app-data/license.json \
+  --profile-egress-file /absolute/app-data/profile-egress.json \
   --workspace /abs/ws \
   --readonly
 
 # Tauri 統合 path の dev 検証
-cargo run -- mcp --workspace /abs/ws --readonly
+cargo run -- mcp \
+  --license-file /absolute/app-data/license.json \
+  --profile-egress-file /absolute/app-data/profile-egress.json \
+  --workspace /abs/ws \
+  --readonly
 ```
 
 ### .mcp.json（Claude Code / Desktop）
@@ -1070,6 +1138,10 @@ Tauri（本体アプリ + `mcp` subcommand）:
       "command": "/Applications/Grimodex.app/Contents/MacOS/Grimodex",
       "args": [
         "mcp",
+        "--license-file",
+        "/absolute/app-data/license.json",
+        "--profile-egress-file",
+        "/absolute/app-data/profile-egress.json",
         "--workspace",
         "/absolute/path/to/grimodex-workspace",
         "--project",
@@ -1092,6 +1164,8 @@ Electron Linux（stable standalone sidecar + main-owned license path）:
       "args": [
         "--license-file",
         "/absolute/electron-user-data/license.json",
+        "--profile-egress-file",
+        "/absolute/electron-user-data/profile-egress.json",
         "--workspace",
         "/absolute/path/to/grimodex-workspace",
         "--project",
@@ -1105,16 +1179,16 @@ Electron Linux（stable standalone sidecar + main-owned license path）:
 ```
 
 Tauri の `args` prefix は `"mcp"`、Electron の prefix は
-`"--license-file", "<absolute path>"` であり、相互に置換できない。Electron の
-license path は renderer や MCP client の入力ではなく Electron main が現在の `userData` から
-生成する。ローカルで Codex 書き込みも使う場合のみ末尾の `"--readonly"` を外す。固定作品で書き込みを許すと、外部 AI は作者の出来事も個別承認なしで更新できる。
+`"--license-file", "<absolute path>", "--profile-egress-file", "<absolute path>"` であり、
+相互に置換できない。Electron の 2 つの path は renderer や MCP client の入力ではなく
+Electron main が現在の `userData` から生成する。ローカルで書き込みも使う場合のみ末尾の `"--readonly"` を外す。固定作品で書き込みを許すと、外部 AI は作者の出来事も個別承認なしで更新できる。
 
 ### Hermes Agent `mcp_servers`
 
 [Nous Hermes Agent](https://github.com/NousResearch/hermes-agent) 等の MCP クライアントでも
-同じ stdio 設定を使う。`command` / `--workspace` / Electron の `--license-file` は
+同じ stdio 設定を使う。`command` / `--workspace` / `--license-file` / `--profile-egress-file` は
 **absolute path** を使う。次は Tauri の例であり、Electron では直前の JSON 例と同じ
-standalone command / license prefix に置き換える。
+standalone command / 先頭引数に置き換える。
 
 ```yaml
 # Tauri 例: Hermes Agent 設定の mcp_servers 節（YAML 形式の場合）
@@ -1123,19 +1197,25 @@ mcp_servers:
     command: /Applications/Grimodex.app/Contents/MacOS/Grimodex
     args:
       - mcp
+      - --license-file
+      - /absolute/app-data/license.json
+      - --profile-egress-file
+      - /absolute/app-data/profile-egress.json
       - --workspace
       - /absolute/path/to/grimodex-workspace
       - --readonly
     env: {}
 ```
 
-接続後 `tools/list` が **40 ツール**（プロジェクト管理 2 + read 24 + write 14）を返すことを確認する。write 14 種は
+接続後 `tools/list` が **40 ツール**（プロジェクト管理 2 + read 24 + write 14）を返すことと、読み取り tool を
+1 回呼んで結果が返ることを確認する。write 14 種は
 `--readonly` でも list には載るが、呼び出すと call-time でエラー応答する（list-time では隠れない）。
 
 ### .mcp.json（standalone dev / headless）
 
 dev で standalone bin を直に指す例。`mcp` サブコマンドを**付けない**点は Electron と
-同じだが、Electron product config では main が `--license-file` を必ず付与する。次の例も
+同じだが、Electron product config では main が `--license-file` と `--profile-egress-file` を
+必ず付与する。次の例の 2 つの path は、実在するディレクトリの下の絶対 path にする。
 licensing feature を有効にして product parity を確認する場合は実在する絶対 license path を使う。
 
 ```json
@@ -1146,6 +1226,8 @@ licensing feature を有効にして product parity を確認する場合は実�
       "args": [
         "--license-file",
         "/absolute/app-data/license.json",
+        "--profile-egress-file",
+        "/absolute/app-data/profile-egress.json",
         "--workspace",
         "/path/to/your/novel-project",
         "--readonly"
@@ -1167,6 +1249,9 @@ Options:
                            license.json の絶対パス。Electron product は main が
                            <userData>/license.json を注入。省略時は従来の Tauri
                            app-data path を使う
+      --profile-egress-file <ABSOLUTE_PATH>
+                           profile-egress.json の絶対パス。Electron product は main が
+                           <userData>/profile-egress.json を注入
   -p, --project <ID>       プロジェクトID（省略時は最初のプロジェクトを使用。
                            --all-projects 時は初期 current として扱う）
       --readonly           書き込みツールを無効化（call-time gate）
@@ -1175,6 +1260,9 @@ Options:
       --verbose            デバッグログを stderr に出力
   -h, --help               ヘルプ表示
 ```
+
+`--license-file` か `--profile-egress-file` の少なくとも一方は、絶対 path で明示する。Electron の
+設定を手書きするときは、設定画面のコピーが出す値を使う。
 
 **プロジェクトスコープ（既定 = ピン留め）**:
 
@@ -1195,16 +1283,19 @@ Options:
 **現状の実装** (`grimodex-mcp/src/lib.rs::run`。Tauri 本体 subcommand と Electron
 standalone sidecar はどちらも `run_blocking` に委譲する):
 
-1. `--license-file` があれば絶対 path であることを検証し、なければ従来の Tauri
+1. `--profile-egress-file` があれば絶対 path であることを検証する
+2. ログ出力先（stderr ＋ `~/.grimodex/logs/` の `lint-mcp.log` の日次ローテーション）を初期化
+3. `--license-file` があれば絶対 path であることを検証し、なければ従来の Tauri
    app-data path を解決する。Electron product では main が前者を必ず注入する
-2. `--workspace` パスに `grimodex.db` が存在するか確認
-3. DB を WAL モードで開く（`busy_timeout = 5000`、`foreign_keys = ON`）
-4. **スキーマバージョン検証**: `PRAGMA user_version` を読み、`grimodex_core::SCHEMA_VERSION`
-   と不一致なら **readonly に降格**して `warn` ログを出す（`bail` はしない＝古い/新しい
-   DB でも read は通す。書き込みだけ止めて破壊を防ぐ）
-5. `--project` 未指定時は `SELECT id FROM projects ORDER BY created_at LIMIT 1` で先頭プロジェクトを採用
-6. ログ出力先（stderr ＋ `~/.grimodex/logs/lint-mcp-*.log` の日次ローテーション）を初期化
-7. MCP サーバーを stdio で起動。write tool は呼出しごとに同じ license file を再読込する
+4. `--workspace` パスに `grimodex.db` が存在するか確認
+5. workspace の共有 lease を取り、process の終了まで持つ。取れなければ起動に失敗する。
+   MCP が動いている間、アプリの移行・復元は排他 lease を取れない（10 秒待って失敗する）
+6. DB を WAL モードで開く（`busy_timeout = 5000`、`foreign_keys = ON`）
+7. **スキーマ検証**: `PRAGMA user_version` が `grimodex_core::SCHEMA_VERSION` と一致し、
+   現行スキーマの checkpoint が揃っているかを確認する。そうでなければ **readonly に降格**して
+   `warn` ログを出す（`bail` はしない。書き込みを止めて破壊を防ぐ）
+8. `--project` 未指定時は `SELECT id FROM projects ORDER BY created_at LIMIT 1` で先頭プロジェクトを採用
+9. MCP サーバーを stdio で起動。write tool は呼出しごとに同じ license file を再読込する
 
 ※ 現状未実装: Content Dir パスの解決（§5 のとおりファイルを使わないため）。
 DB スキーマの詳細は `docs/Grimodex_統合DBスキーマ.md` を参照。
@@ -1253,7 +1344,7 @@ write 系ツールはライセンス状態でも制限する（`--readonly` と�
 / `create_foreshadow` / `update_foreshadow` / `create_event` / `update_event` /
 `delete_event` / `stamp_scene_event` / `unstamp_scene_event` / `set_event_participants`
 / `add_event_relation` / `remove_event_relation`）の冒頭で呼ばれ、制限状態なら
-`invalid_params` エラーで一括ブロックする。read 系ツールは常時許可（Phase 2 決定）。
+`invalid_params` エラーで一括ブロックする。ライセンス状態では read 系ツールを制限しない（Phase 2 決定）。
 
 - **制限状態**: `grimodex_core::license::LicenseStatus::is_write_restricted()` が
   `true` を返す `TrialExpired`（試用期限切れ） / `LicenseStale`（最終検証から猶予超過）
@@ -1266,32 +1357,51 @@ write 系ツールはライセンス状態でも制限する（`--readonly` と�
   `dirs::data_dir()` ＋ `grimodex_core::license::APP_IDENTIFIER` の従来 path に fallback する。
 - **fail-soft**: `licensing` feature 無効ビルド（ベータ）、`license.json` の欠損・破損、
   パス解決不能はいずれも **許可側に倒す**（read は default = 試用初期状態を返すため）。
-- **ゲート順序**: 各 write ツールは `--readonly`（call-time）→ `ensure_license_allows_write()`
+- **ゲート順序**: 各 write ツールの処理の中では、`--readonly`（call-time）→ `ensure_license_allows_write()`
   → 各ツールの AI ポリシー（`knowledgeWrite` / `bodyWrite`）の順に検査する。
+- **AI ポリシーを読めない場合**: ポリシーが壊れていれば `AI policy is invalid; write tools are disabled`、
+  作品が無ければ `Project is unavailable; write tools are disabled`（`invalid_params`）で
+  書き込みを拒否する。
 
 ### 書き込み制限 (v1)
 
-- シーン本文への書き込みは v1 では無効
+- シーン本文の直接の書き込みは v1 では無効
   - エディタの in-memory バッファとの競合を回避
   - v2 でファイル監視（`notify` クレート）を導入後に解禁
-- Codex エントリの書き込みは許可（条件付き）
-  - Codex パネルは `entries` を Zustand ストアにキャッシュし、
-    明示的な操作（作成・削除・フィルタ変更）時のみ DB から再読み込みする
-  - MCP からの書き込みは Grimodex 側に即座には反映されない
-  - **Phase 3 前提タスク**: Codex ストアに DB 変更検知 or 定期リロードを追加し、
-    外部書き込みを安全にハンドリングできることを確認してから書き込みツールを有効化する
-  - 暫定対応: MCP で Codex を更新した後、ユーザーに Grimodex 側で
-    パネルを閉じて開き直す旨を返答メッセージに含める
+  - `propose_scene_body` は本文の提案をステージする（bodyWrite gate）。通常はアプリ内で
+    accept / reject する。作品の設定 `ai.autoAcceptBodyProposals`（既定 off）が on で
+    bodyWrite が off でなければ、アプリは `append` と `anchor_text` 付きの `insert` を
+    人の確認なしで適用する（提案の後に場面の版が変わった場合は適用しない）
+- Codex・スニペット・年表の書き込みは許可（条件付き）
 - 伏線（foreshadow）の書き込みは許可（条件付き）
   - `create_foreshadow` / `update_foreshadow` は Codex と同じ `knowledgeWrite` gate
     （伏線は構造化メタデータ＝知識のため新ポリシーキーを設けず流用）
   - **XPROJ ハードニング**: 本体の `foreshadow_update_impl` は `WHERE id = ?` のみで
     project スコープしない（アプリ内なら安全）。外部ライターである MCP では
     cross-project 書き込みの穴になるため、MCP 版 `update_foreshadow` は
-    `WHERE id = ? AND project_id = ?` で必ず絞り、0 件なら not-found エラーを返す
+    `WHERE id = ? AND project_id = ?` で必ず絞る。対象が無い場合も版が古い場合も、
+    応答は汎用の `internal error`
   - `secret` は互換入力として読み続けるが schema には出さない。create の `true` と update の指定値（`true`／`false`）は拒否し、create の `false`／省略は `false` として保存する
   - payoff 位置アンカー（`payoff_from_pos` 等）はエディタ座標が必要なため MCP では非公開
 - DB の `busy_timeout` を 5000ms に設定し、`SQLITE_BUSY` をエラーとして返す
+
+### 作者の欄の保護
+
+MCP の更新と削除は、触る欄の持ち主を書き込みの transaction の中で検査する
+（`narrative_field_authority`）。持ち主の記録が人（`human`）の欄、明示ロックの欄、
+記録が無く値が入っている欄は変更できない。対象は `update_codex_entry`・`update_foreshadow`・
+`update_event`・`delete_event`・`set_event_participants`・`stamp_scene_event`・
+`unstamp_scene_event`・`add_event_relation`・`remove_event_relation`。例外は、固定 1 作品で
+書き込み可の接続の `update_event` だけで、持ち主が人の欄と、記録が無く値が入っている欄を変更できる
+（明示ロックの欄は変更できない。AWA/1。§3.8）。
+
+### 失敗の応答
+
+- 理由を示す `invalid_params` を返す主なもの：入力検査、`--readonly`、ライセンス、AI ポリシー、
+  年表の書き込みの `event not found`、`propose_scene_body` の `scene not found in project`。
+- 汎用の `internal error` だけを返す主なもの：版の不一致、作者の欄の保護、`request_id` の衝突、
+  `update_codex_entry`・`update_foreshadow` の対象が無い場合、年表の書き込みで参照する人物・場所の
+  id が無いか秘匿の場合。詳細はサーバーのログに出る。
 
 ### コンテンツサニタイズ (Stored XSS 防止)
 
@@ -1301,42 +1411,38 @@ Tauri webview 内で描画するため、悪意ある HTML/JS が混入すると
 Stored XSS が成立する。
 
 **多層防御:**
-- **MCP サーバー側（書き込み時）**: Codex の `content`, `summary`, `notes`
-  フィールドに対し、書き込み前に HTML タグをストリップする。
-  Markdown として有効なテキストのみを受け付ける
-- **Grimodex 本体側（読み取り時）**: DB からの読み取り時にもサニタイズを行う。
-  外部ライターが存在する前提のセキュリティモデルに移行する
-  （本体側の対応は MCP とは別タスクとして実施）
-- `<script>`, `<iframe>`, `<object>`, `<embed>`, `on*` イベントハンドラ属性、
-  `javascript:` URI スキームを明示的にブロックする
+- **MCP サーバー側（書き込み時）**: 制御文字の除去と長さの検査だけをする
+  （`sanitize.rs`）。HTML の除去はしない。Codex・スニペットの本文は、
+  空行で区切った段落のテキストとして保存する。`propose_scene_body` の `text` は
+  前後の空白を除き、空なら拒否し、そのほかはサイズだけを検査する
+- **Grimodex 本体側（表示時）**: 本文は JSON の doc として editor の schema で読み、
+  そのほかの文字列は画面にテキストとして表示する（HTML・script として解釈しない。
+  2026-12-04 のコードの確認）。外部ライターが存在する前提で扱う
 
 ### FTS5 クエリ制限 (DoS 防止)
 
-`search` ツールはユーザー入力を FTS5 `MATCH` に渡す。
-パラメータ化クエリで SQL インジェクションは防げるが、FTS5 エンジン自体が
-独自構文（`AND`/`OR`/`NOT`、`*` ワイルドカード）を解釈するため、
-複雑なクエリが CPU 負荷を引き起こし、Grimodex 本体の DB パフォーマンスに
-悪影響を与える可能性がある。
+`search_project` はユーザー入力を FTS5 `MATCH` に渡す。
+3 文字以上の語を 1 語ずつ引用して OR で結ぶため、`AND`/`OR`/`NOT` などの
+FTS5 の演算子は解釈されない。3 文字以上の語が無いクエリは `LIKE` で検索する。
 
 **対策:**
-- クエリ文字列の長さ制限: 最大 500 文字
+- クエリ文字列の長さ制限: 最大 500 バイト（UTF-8）
 - ワイルドカード `*` の使用回数制限: 最大 3 個
-- `sqlite3_progress_handler` によるクエリタイムアウト: 3 秒
-- FTS5 構文エラーはユーザーフレンドリーなメッセージで返す
 
 ### 入力バリデーション
 
 - SQL インジェクション防止: パラメータ化クエリのみ使用（`db_execute` パターン踏襲）
 - パストラバーサル防止:
-  - `scene_id` は UUID 形式のみ受け付け
+  - `scene_id` は DB の id として照合し、ファイルパスには使わない
   - `title` ベースの検索は**必ず DB ルックアップ経由で UUID を解決**し、
     ファイルパスへの直接結合は行わない
-- 入力サイズ制限: `content` フィールドは 1MB まで
+- 入力サイズ制限（UTF-8 のバイト数）: `content` は 1MB、名前・タイトルは 255 バイト、
+  `summary` は 2000 バイトまで
 - Codex `aliases` バリデーション:
-  - 1エイリアスあたり最大 100 文字
+  - 1エイリアスあたり最大 100 バイト
   - エイリアス数は最大 50 個
-  - 制御文字・NULL バイトを拒否
-  - FTS5 特殊構文文字（`*`, `"`, `NEAR` 等）はエスケープして格納
+  - C0 制御文字（NULL バイトを含む。tab・改行・復帰を除く）は除去して受け付ける。
+    除去すると空になる別名は拒否する
 
 ---
 
@@ -1346,7 +1452,7 @@ Stored XSS が成立する。
 
 1. Cargo ワークスペース構成を作成
 2. `rmcp` で stdio MCP サーバーの骨格を実装
-3. DB 接続 + Content Dir 読み取りを実装
+3. DB 接続を実装
 4. ProseMirror JSON → Markdown 変換器を実装
 5. 読み取りツール（20個）を実装:
    - プロジェクト・ツリー: `get_project`, `list_tree`, `read_scene`, `read_scenes_batch`, `get_project_stats`
@@ -1368,7 +1474,7 @@ Stored XSS が成立する。
 
 ### Phase 2: 検索 + チャット
 
-1. FTS5 検索ツール `search` を実装（クエリ長制限・タイムアウト含む）
+1. FTS5 検索ツール `search_project` を実装（クエリ長制限含む）
 2. チャット履歴ツール `list_chat_sessions`, `read_chat_history` を実装
 3. スニペット `list_snippets` を実装
 4. `get_attribution_report` を実装
@@ -1376,7 +1482,7 @@ Stored XSS が成立する。
 
 ### Phase 3: Codex 書き込み
 
-1. コンテンツサニタイズ層を実装（HTML ストリップ、aliases バリデーション）
+1. コンテンツサニタイズ層を実装（制御文字の除去、aliases バリデーション）
 2. `create_codex_entry` を実装
 3. `update_codex_entry` を実装
 4. FTS5 インデックスの同期更新を実装
@@ -1396,24 +1502,25 @@ Stored XSS が成立する。
 
 ```toml
 [dependencies]
-rmcp = { version = "1.6", features = ["server", "transport-io", "macros"] }
+grimodex-core = { path = "../grimodex-core" }
+grimodex-db = { path = "../grimodex-db" }
+rmcp = { version = "3.9", features = ["server", "transport-io", "macros"] }
 schemars = "1"
-rusqlite = { version = "0.39", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
-thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-dirs = "5"
+dirs = "6"
 chrono = "0.4"
 ```
 
-※ `rmcp` は当初 0.1 系を想定していたが、現状 1.6 系を使用。`macros` フィーチャを
+※ `rmcp` は当初 0.1 系を想定していたが、現状 3.9 系を使用。`macros` フィーチャを
 有効化して `#[tool_router]` / `#[tool_handler]` マクロでハンドラを定義している。  
 ※ ファイルロギング (`tracing-appender`) と HOME ディレクトリ解決 (`dirs`)、
 タイムスタンプ整形 (`chrono`) は設計書段階では未列挙だった追加分。
@@ -1426,8 +1533,7 @@ chrono = "0.4"
 
 - ProseMirror JSON → Markdown 変換の各ノードタイプ
 - DB クエリの正確性（テスト用 in-memory DB）
-- Content Dir のファイル解決ロジック
-- 入力バリデーション（UUID 形式、サイズ制限）
+- 入力バリデーション（制御文字の除去、サイズ制限）
 
 ### 統合テスト
 
@@ -1440,5 +1546,5 @@ chrono = "0.4"
 - Claude Code から `.mcp.json` 経由で接続
 - 自然言語での操作テスト:
   - 「このプロジェクトの構成を教えて」→ `list_tree` + `get_project`
-  - 「田中というキャラを検索して」→ `search` or `list_codex_entries`
+  - 「田中というキャラを検索して」→ `search_project` or `list_codex_entries`
   - 「新しいキャラをCodexに追加して」→ `create_codex_entry`
