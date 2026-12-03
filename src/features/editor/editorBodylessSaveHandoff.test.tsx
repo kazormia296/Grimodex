@@ -25,6 +25,7 @@ const h = vi.hoisted(() => ({
   autoSaveDelay: 600_000,
   row: null as null | Record<string, unknown>,
   panelWidth: 0,
+  sceneMetaPanelOpen: false,
   /** 版の照合の後、応答を返す前に待たせる（中央の本文の保存の応答待ち）。 */
   holdReply: null as null | Promise<void>,
   /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
@@ -88,6 +89,7 @@ vi.mock(
         ...actual.useEditorSettings(),
         autoSaveDelay: h.autoSaveDelay,
         verticalMode: false,
+        sceneMetaPanelOpen: h.sceneMetaPanelOpen,
       }),
     };
   },
@@ -206,9 +208,12 @@ vi.mock("@/features/editor/EditorPaneRibbon", () => ({
   EditorPaneRibbon: () => null,
 }));
 vi.mock("@/features/editor/EditorPaneViewport", () => ({
-  EditorPaneViewport: (props: { contentAreaProps: unknown }) => {
+  EditorPaneViewport: (props: {
+    contentAreaProps: unknown;
+    isPanelVisible: boolean;
+  }) => {
     h.titles.push(props.contentAreaProps as (typeof h.titles)[number]);
-    return <div />;
+    return props.isPanelVisible ? <div data-testid="scene-meta-panel" /> : null;
   },
 }));
 vi.mock("@/features/editor/EditorPaneStatusBar", () => ({
@@ -749,6 +754,7 @@ function watch(key: DocumentKey) {
 }
 
 afterEach(async () => {
+  h.sceneMetaPanelOpen = false;
   opens.splice(0).forEach((open) => open());
   await new Promise((resolve) => setTimeout(resolve, 80));
   discardAllAutoSaves();
@@ -1271,6 +1277,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
 
   it("codex: 中央が Phase の本文を未保存で開いている時に、詳細欄の Phase の要約を保存しても、中央の保存が通る", async () => {
     const d = seed("codex");
+    h.sceneMetaPanelOpen = true;
     h.phase = {
       id: "phase-1",
       entryId: d.id,
@@ -1305,7 +1312,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
         }
       ).content[0]!.content[0]!.text;
     const before = h.editors.length;
-    render(
+    const pane = render(
       <EditorPane
         nodeId={d.id}
         contentType="codex"
@@ -1315,6 +1322,10 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       />,
     );
     const tab = await editorAfter(before, "phase.");
+    expect(h.titles.at(-1)).toMatchObject({
+      documentKey: { kind: "codex", id: d.id, phaseId: "phase-1" },
+    });
+    expect(pane.queryByTestId("scene-meta-panel")).toBeNull();
     const view = render(
       <DetailsTab
         entry={h.row as unknown as CodexEntry}

@@ -1,8 +1,11 @@
 import { createContext, useContext } from "react";
+import type { DocumentKey } from "../document/documentKey";
 
 export interface SceneBeatEditorContextValue {
   /** Scene tree_node id this editor is bound to. */
   sceneId: string;
+  documentKey?: DocumentKey | null;
+  isDocumentCurrent?: (key: DocumentKey | null) => boolean;
 }
 
 const SceneBeatEditorContext =

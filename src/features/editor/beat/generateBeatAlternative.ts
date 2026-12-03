@@ -8,6 +8,11 @@ import { streamInlineAiText } from "./streamInlineAiText";
 import { buildBeatMessages } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
 import { useTreeStore } from "@/features/tree/treeStore";
+import type { DocumentKey } from "../document/documentKey";
+import {
+  bindInlineAiPrompt,
+  isInlineAiPhaseBodyBlocked,
+} from "../inlineAi/inlineAiPhaseBody";
 import {
   assertAiOperationAuthorityCurrent,
   captureAiOperationAuthority,
@@ -28,12 +33,14 @@ export async function generateBeatAlternative(
   beatId: string,
   sceneId: string,
   callbacks?: GenerateBeatAlternativeCallbacks,
+  documentKey: DocumentKey | null = null,
 ): Promise<void> {
   // 兄弟経路 (generateBeatOnce / useBeatGeneration) と同じ L0 ゲート。
   // ここに無いと制限中でも AI 課金だけ走り、保存 (snippetStore.create) で
   // throw して結果が捨てられる。
   if (blockIfPolicyOff("bodyWrite")) return;
   if (blockIfUnlicensed()) return;
+  if (isInlineAiPhaseBodyBlocked(documentKey)) return;
 
   const auditAuthority = captureAiOperationAuthority(
     useTreeStore.getState().projectId,
@@ -56,19 +63,22 @@ export async function generateBeatAlternative(
     beatModelEndpointId,
   } = ctx;
 
-  const messages = buildBeatMessages({
-    instructions,
-    beatType,
-    projectTitle: ctx.projectTitle,
-    sceneTitle: ctx.sceneTitle,
-    sceneTextSoFar: ctx.sceneTextSoFar,
-    povName: ctx.povName,
-    lang: ctx.lang,
-    codexSummaries: ctx.codexSummaries,
-    customInstruction: useSettingsStore
-      .getState()
-      .get("aiPrompt.custom.beat", ""),
-  });
+  const messages = bindInlineAiPrompt(
+    buildBeatMessages({
+      instructions,
+      beatType,
+      projectTitle: ctx.projectTitle,
+      sceneTitle: ctx.sceneTitle,
+      sceneTextSoFar: ctx.sceneTextSoFar,
+      povName: ctx.povName,
+      lang: ctx.lang,
+      codexSummaries: ctx.codexSummaries,
+      customInstruction: useSettingsStore
+        .getState()
+        .get("aiPrompt.custom.beat", ""),
+    }),
+    documentKey,
+  );
 
   callbacks?.onStart?.();
 
@@ -87,7 +97,7 @@ export async function generateBeatAlternative(
     auditPathId: "beat_alternative",
   });
   if (!result.ok) {
-    callbacks?.onError?.(result.error);
+    if (!result.phaseBodyBlocked) callbacks?.onError?.(result.error);
     return;
   }
 

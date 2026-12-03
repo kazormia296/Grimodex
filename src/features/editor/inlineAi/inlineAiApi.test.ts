@@ -1,6 +1,17 @@
-import { describe, it, expect } from "vitest";
-import { buildSystemPrompt, buildUserPrompt } from "./inlineAiApi";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { useTreeStore } from "@/features/tree/treeStore";
+import {
+  buildSystemPrompt,
+  buildUserPrompt,
+  generateInlineAi,
+} from "./inlineAiApi";
+import { InlineAiPhaseBodyBlockedError } from "./inlineAiPhaseBody";
+import { sendInlineAiStream } from "./inlineAiStreamLoader";
 import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
+
+vi.mock("./inlineAiStreamLoader", () => ({
+  sendInlineAiStream: vi.fn(),
+}));
 
 const cmd: InlineAiCommand = {
   id: "continue",
@@ -92,5 +103,51 @@ describe("buildUserPrompt", () => {
     };
     const text = buildUserPrompt(tr, ctx({ selectedText: "x", arg: "英語" }));
     expect(text).toContain("「英語」");
+  });
+});
+
+describe("インライン AI のストリームエラー", () => {
+  beforeEach(() => {
+    useTreeStore.setState({ projectId: "project" });
+  });
+
+  afterEach(() => {
+    useTreeStore.setState({
+      projectId: useTreeStore.getInitialState().projectId,
+    });
+    vi.mocked(sendInlineAiStream).mockReset();
+  });
+
+  it("IPC キューが Phase 本文を拒否したら専用の例外をそのまま返す", async () => {
+    const cause = new InlineAiPhaseBodyBlockedError();
+    vi.mocked(sendInlineAiStream).mockImplementationOnce(
+      async (_messages, _audit, callbacks) => {
+        callbacks.onError(cause.message, cause);
+        return vi.fn<() => void>();
+      },
+    );
+
+    await expect(
+      generateInlineAi(cmd, ctx(), vi.fn(), undefined, "ja", {
+        kind: "codex",
+        id: "entry",
+        phaseId: "P",
+      }),
+    ).rejects.toBe(cause);
+  });
+
+  it("通常のストリームエラーはメッセージを持つ Error で返す", async () => {
+    vi.mocked(sendInlineAiStream).mockImplementationOnce(
+      async (_messages, _audit, callbacks) => {
+        callbacks.onError("通信エラー");
+        return vi.fn<() => void>();
+      },
+    );
+
+    const result = generateInlineAi(cmd, ctx(), vi.fn());
+    await expect(result).rejects.toThrow("通信エラー");
+    await expect(result).rejects.not.toBeInstanceOf(
+      InlineAiPhaseBodyBlockedError,
+    );
   });
 });

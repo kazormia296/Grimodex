@@ -712,9 +712,16 @@ export function chatAuditRouteCoverage(
       };
 }
 
+export type SingleShotAuditContext = AiAuditTransportContext & {
+  readonly ipcDispatchGuard?: {
+    allow: () => boolean;
+    cancellationReason: string;
+  };
+};
+
 export async function invokeSingleShotChat(
   args: Record<string, unknown>,
-  auditContext: AiAuditTransportContext,
+  { ipcDispatchGuard, ...auditContext }: SingleShotAuditContext,
 ): Promise<ChatResponsePayload> {
   const route = resolveChatAuditRoute(args);
   // Materialize every route field before the first await.  The settings store
@@ -805,9 +812,15 @@ export async function invokeSingleShotChat(
     audit,
     beforeIpcDispatchDetails("send_chat_message"),
   );
+  const dispatchBlocked = Symbol("Single-shot IPC dispatch blocked");
   let response: unknown;
   try {
-    response = await invoke<unknown>("send_chat_message", dispatchArgs);
+    response = ipcDispatchGuard
+      ? await invoke("send_chat_message", dispatchArgs, {
+          allow: ipcDispatchGuard.allow,
+          cancelledValue: dispatchBlocked,
+        })
+      : await invoke("send_chat_message", dispatchArgs);
   } catch (error) {
     const cancellation = isSingleShotCancellationError(error);
     const terminalStatus = cancellation ? "cancelled" : "failed";
@@ -862,6 +875,13 @@ export async function invokeSingleShotChat(
       throw terminalizationError;
     }
     throw error;
+  }
+  if (response === dispatchBlocked && ipcDispatchGuard) {
+    await cancelAiAuditExecution(audit, {
+      reason: ipcDispatchGuard.cancellationReason,
+      metadata: { phase: "before-ipc-dispatch", providerDispatched: false },
+    });
+    throw new Error(ipcDispatchGuard.cancellationReason);
   }
   // Everything after provider dispatch belongs to the same terminal boundary.
   // Response normalization and digesting are part of that boundary too: a

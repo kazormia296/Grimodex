@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EditorState, TextSelection } from "@tiptap/pm/state";
 import { schema } from "prosemirror-schema-basic";
 import type { Editor } from "@tiptap/core";
@@ -44,6 +44,16 @@ vi.mock("@/db/client", async () => {
   return { db: { select: query } };
 });
 
+import { toast } from "sonner";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import type { DocumentKey } from "../document/documentKey";
+import type { InlineAiContext } from "./inlineAiTypes";
+import { buildSystemPrompt, buildUserPrompt } from "./inlineAiApi";
+import {
+  captureEditorSendSnapshot,
+  isEditorSendSnapshotCurrent,
+  sendWhenFresh,
+} from "./sendWhenFresh";
 import { buildInlineAiContextForSend } from "./inlineAiContext";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
@@ -304,12 +314,106 @@ describe("インライン AI の送信経路は hidden 判定を通る", () => {
     it(`${file} は buildInlineAiContext を直接呼ばず、buildInlineAiContextForSend を使う`, () => {
       const source = readFileSync(resolve(root, file), "utf8");
       expect(source).not.toMatch(/\bbuildInlineAiContext\(/);
-      expect(source).toMatch(/\bbuildInlineAiContextForSend\(/);
+      // EditorPane は 3 か所の読み方を 1 つの helper（buildInlineAiContextForPane）にまとめ、helper が ForSend を呼ぶ。
+      expect(source).toMatch(/\bbuildInlineAiContextFor(Send|Pane)\(/);
       // 非同期の context は、送る前の鮮度の検査と reject の処理（sendWhenFresh）を通す。
       expect(source).not.toMatch(
-        /buildInlineAiContextForSend\([\s\S]*?\}\)\.then\(/,
+        /buildInlineAiContextFor(Send|Pane)\([\s\S]*?\}\)\.then\(/,
       );
       expect(source).toMatch(/\bsendWhenFresh\(/);
     });
   }
+
+  it("EditorPane の helper（buildInlineAiContextForPane）は buildInlineAiContextForSend だけを呼ぶ", () => {
+    const source = readFileSync(
+      resolve(root, "editor/inlineAi/buildInlineAiContextForPane.ts"),
+      "utf8",
+    );
+    expect(source).not.toMatch(/\bbuildInlineAiContext\(/);
+    expect(source).toMatch(/\bbuildInlineAiContextForSend\(/);
+  });
+});
+
+describe("編集中の本文のインライン AI 送信", () => {
+  const phaseKey = { kind: "codex", id: "a", phaseId: "phase-a" } as const;
+  const command = {
+    id: "rewrite",
+    label: "Rewrite",
+    description: "",
+    mode: "replace",
+    needsSelection: true,
+  } as const;
+  const body = "編集中の本文ヴェイル";
+
+  afterEach(() => {
+    usePhaseStore.setState({ phasesByEntry: {} });
+    vi.restoreAllMocks();
+  });
+
+  async function submit(documentKey: DocumentKey, mode?: string) {
+    if (mode !== undefined) {
+      usePhaseStore.setState({
+        phasesByEntry: {
+          a: [
+            {
+              id: "phase-a",
+              entryId: "a",
+              contextModeOverride: mode,
+            } as CodexEntryPhase,
+          ],
+        },
+      });
+    }
+    const editor = editorLike(body);
+    const readBody = vi.spyOn(editor, "getText");
+    const messages: string[] = [];
+    const send = vi.fn((ctx: InlineAiContext) => {
+      messages.push(
+        buildSystemPrompt(command, ctx),
+        buildUserPrompt(command, ctx),
+      );
+    });
+    const input = {
+      editor,
+      documentKey,
+      projectTitle: "P",
+      sceneTitle: "S",
+      projectId: "p1",
+      matchedCodexIds: [],
+      codexEntries: ENTRIES,
+    };
+    // Exercise the existing freshness-gated send, with the AI call recorded at its boundary.
+    let preparation: Promise<InlineAiContext> | undefined;
+    sendWhenFresh({
+      capture: () => captureEditorSendSnapshot(editor),
+      build: () => (preparation = buildInlineAiContextForSend(input)),
+      isFresh: (snapshot) => isEditorSendSnapshotCurrent(editor, snapshot),
+      run: send,
+    });
+    await preparation?.catch(() => {});
+    return { readBody, send, messages };
+  }
+
+  it.each([
+    ["hidden Phase", "hidden"],
+    ["不明な Phase override", "unknown"],
+    ["Phase store 未ロード", undefined],
+  ])("%s の本文はプロンプトを作らず AI 呼び出し 0 回", async (_label, mode) => {
+    const notify = vi.spyOn(toast, "info").mockReturnValue(1);
+    const { send, messages, readBody } = await submit(phaseKey, mode);
+    expect(send).not.toHaveBeenCalled();
+    expect(messages.join("\n")).not.toContain(body);
+    expect(readBody).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["公開 Phase", phaseKey, "mentioned"],
+    ["base 本文", { kind: "codex", id: "b", phaseId: null }, undefined],
+    ["場面", { kind: "tree", id: "scene-1", storage: "database" }, undefined],
+  ] as const)("%s では編集中の本文を送る", async (_label, key, mode) => {
+    const { send, messages } = await submit(key, mode);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(messages.join("\n")).toContain(body);
+  });
 });

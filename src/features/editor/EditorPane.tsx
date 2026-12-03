@@ -24,9 +24,8 @@ import type {
 } from "@/features/codex/CodexMentionExtension";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useCodexStore } from "@/features/codex/codexStore";
-import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
-import { useWorkspaceStore } from "@/features/workspace/store";
-import { buildInlineAiContextForSend } from "@/features/editor/inlineAi/inlineAiContext";
+import { bindInlineAiPrompt } from "./inlineAi/inlineAiPhaseBody";
+import { buildInlineAiContextForPane } from "@/features/editor/inlineAi/buildInlineAiContextForPane";
 import {
   captureEditorSendSnapshot,
   isEditorSendSnapshotCurrent,
@@ -376,11 +375,19 @@ export function EditorPane({
   const inputProjectionKeyRef = useRef("");
   const inputProjectionReadyRef = useRef(false);
   const editorWritableRef = useRef(false);
+  const isDocumentCurrent = useCallback(
+    (key: DocumentKey | null) =>
+      paneRef.current !== null &&
+      inputProjectionReadyRef.current &&
+      loadedDocumentKeyRef.current === key,
+    [],
+  );
   const inlineAiProjection = useMemo(
     () => ({
       keyRef: inputProjectionKeyRef,
       readyRef: inputProjectionReadyRef,
       writableRef: editorWritableRef,
+      documentKeyRef: loadedDocumentKeyRef,
     }),
     [],
   );
@@ -1385,21 +1392,12 @@ export function EditorPane({
           ...captureEditorSendSnapshot(ed),
           projectionKey: inputProjectionKeyRef.current,
         }),
-        build: () => {
-          const node = useTreeStore
-            .getState()
-            .nodes.find((n) => n.id === nodeId);
-          return buildInlineAiContextForSend({
+        build: () =>
+          buildInlineAiContextForPane({
             editor: ed,
-            projectTitle:
-              useWorkspaceStore.getState().activeWorkspaceName ?? "",
-            sceneTitle: node?.title ?? "",
-            matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
-            codexEntries: useCodexStore.getState().entries,
-            projectId: useTreeStore.getState().projectId,
-            sceneId: node?.id ?? null,
-          });
-        },
+            nodeId,
+            documentKey: loadedDocumentKeyRef.current,
+          }),
         isFresh: (snapshot) =>
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
@@ -1576,6 +1574,7 @@ export function EditorPane({
     isSceneContentLoading,
     sceneId: nodeId,
     documentKey: activeLoadedDocumentKey,
+    isDocumentCurrent,
     canEditCodexSemanticLink:
       canEditCodexSemanticLink && editor?.isEditable === true,
     zenMode,
@@ -1603,22 +1602,13 @@ export function EditorPane({
           ...captureEditorSendSnapshot(editor),
           projectionKey: inputProjectionKeyRef.current,
         }),
-        build: () => {
-          const node = useTreeStore
-            .getState()
-            .nodes.find((candidate) => candidate.id === nodeId);
-          return buildInlineAiContextForSend({
+        build: () =>
+          buildInlineAiContextForPane({
             editor,
-            projectTitle:
-              useWorkspaceStore.getState().activeWorkspaceName ?? "",
-            sceneTitle: node?.title ?? "",
-            matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
-            codexEntries: useCodexStore.getState().entries,
+            nodeId,
+            documentKey: loadedDocumentKeyRef.current,
             arg: prompt || undefined,
-            projectId: useTreeStore.getState().projectId,
-            sceneId: node?.id ?? null,
-          });
-        },
+          }),
         isFresh: (snapshot) =>
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
@@ -1654,22 +1644,13 @@ export function EditorPane({
           ...captureEditorSendSnapshot(editor),
           projectionKey: inputProjectionKeyRef.current,
         }),
-        build: () => {
-          const node = useTreeStore
-            .getState()
-            .nodes.find((candidate) => candidate.id === nodeId);
-          return buildInlineAiContextForSend({
+        build: () =>
+          buildInlineAiContextForPane({
             editor,
-            projectTitle:
-              useWorkspaceStore.getState().activeWorkspaceName ?? "",
-            sceneTitle: node?.title ?? "",
-            matchedCodexIds: useCodexHighlightStore.getState().matchedEntryIds,
-            codexEntries: useCodexStore.getState().entries,
+            nodeId,
+            documentKey: loadedDocumentKeyRef.current,
             arg: prompt || undefined,
-            projectId: useTreeStore.getState().projectId,
-            sceneId: node?.id ?? null,
-          });
-        },
+          }),
         isFresh: (snapshot) =>
           inputProjectionReadyRef.current &&
           editorWritableRef.current &&
@@ -1692,6 +1673,7 @@ export function EditorPane({
             },
           ];
           const isReplace = command.mode === "replace" && from !== to;
+          bindInlineAiPrompt(messages, loadedDocumentKeyRef.current);
           setAbInline({
             messages,
             mode: isReplace ? "replace" : "insert",

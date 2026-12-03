@@ -1,6 +1,21 @@
 // @vitest-environment happy-dom
 import { describe, expect, it, vi } from "vitest";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import type { SceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import { loadEditorDocument, targetFromTab } from "./loadEditorDocument";
+import type { CodexDocumentLoadContext } from "./loaders/loadCodexDocument";
+
+const sceneTimeIndex: SceneTimeIndex = {
+  readingOrder: new Map([
+    ["scene-1", 0],
+    ["scene-2", 1],
+  ]),
+  explicitStoryOrder: new Map(),
+  inheritedStoryOrder: new Map(),
+  liveSceneCount: 2,
+  scheduledSceneCount: 0,
+  revision: 0,
+};
 
 describe("targetFromTab", () => {
   it("keeps the tree node kind and storage in the target", () => {
@@ -180,8 +195,8 @@ describe("loadEditorDocument", () => {
       {
         codex: {
           phase: { mode: "base" },
-          sceneTimeIndex: null,
-          resolutionMode: null,
+          sceneTimeIndex,
+          resolutionMode: "reading",
         },
         services: {
           codex: {
@@ -203,6 +218,7 @@ describe("loadEditorDocument", () => {
       loadedVersion: 5,
     });
     expect(loaded.content).toEqual({ type: "doc", content: [] });
+    expect(loaded).not.toHaveProperty("codexContentSourcePhaseId");
   });
 
   it("rejects a missing Codex entry or explicitly requested Phase", async () => {
@@ -257,4 +273,111 @@ describe("loadEditorDocument", () => {
       ),
     ).rejects.toThrow("missing-phase");
   });
+});
+
+describe.each([
+  { mode: "explicit", phaseId: "P" },
+  { mode: "auto", sceneId: "scene-2" },
+] as const)("Codex の $mode 読み込み時の本文の出所", (phase) => {
+  const precedingPhase: CodexEntryPhase = {
+    id: "H",
+    entryId: "codex-1",
+    anchorNodeId: "scene-1",
+    label: "先行する Phase",
+    summaryOverride: null,
+    contentOverride: "<p>先行する Phase の本文</p>",
+    contextModeOverride: "hidden",
+    version: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  const targetPhase: CodexEntryPhase = {
+    ...precedingPhase,
+    id: "P",
+    anchorNodeId: "scene-2",
+    label: "編集中の Phase",
+    contentOverride: null,
+    contextModeOverride: "always",
+    version: 2,
+  };
+  const baseContent = "<p>項目のベース本文</p>";
+
+  function load(
+    phases: CodexEntryPhase[],
+    resolutionContext: Omit<CodexDocumentLoadContext, "phase">,
+  ) {
+    return loadEditorDocument(
+      { kind: "codex", id: "codex-1", phase },
+      {
+        codex: { phase, ...resolutionContext },
+        services: {
+          codex: {
+            getCodexEntry: async () => ({ content: baseContent, version: 5 }),
+            loadPhasesForEntry: async () => {},
+            getPhasesForEntry: () => phases,
+            getCurrentProjectId: () => "project-1",
+          },
+        },
+      },
+    );
+  }
+
+  it.each([
+    {
+      name: "先行する Phase の本文を継承",
+      phases: [precedingPhase, targetPhase],
+      source: precedingPhase.id,
+      text: "先行する Phase の本文",
+    },
+    {
+      name: "編集中の Phase 自身が本文を保持",
+      phases: [
+        precedingPhase,
+        { ...targetPhase, contentOverride: "<p>編集中の Phase の本文</p>" },
+      ],
+      source: targetPhase.id,
+      text: "編集中の Phase の本文",
+    },
+    {
+      name: "項目のベース本文を継承",
+      phases: [targetPhase],
+      source: null,
+      text: "項目のベース本文",
+    },
+  ])(
+    "$name するときは表示本文の出所を返す",
+    async ({ phases, source, text }) => {
+      const loaded = await load(phases, {
+        sceneTimeIndex,
+        resolutionMode: "reading",
+      });
+
+      expect(loaded).toMatchObject({
+        binding: {
+          phaseId: targetPhase.id,
+          loadedVersion: targetPhase.version,
+        },
+        content: {
+          type: "doc",
+          content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+        },
+        codexContentSourcePhaseId: source,
+      });
+    },
+  );
+
+  it.each([
+    { sceneTimeIndex: null, resolutionMode: "reading" },
+    { sceneTimeIndex, resolutionMode: null },
+  ] as const)(
+    "場面の時系列または解決モードが欠ける場合は本文の出所を付けない（%#）",
+    async (resolutionContext) => {
+      const loaded = await load(
+        [precedingPhase, targetPhase],
+        resolutionContext,
+      );
+
+      expect(loaded).not.toHaveProperty("codexContentSourcePhaseId");
+    },
+  );
 });

@@ -59,6 +59,8 @@ export interface LoadedEditorDocument {
   /** Candidate binding; the session commits it only after setContent succeeds. */
   binding: LoadedEditorBinding;
   content: EditorDocumentContent;
+  /** Codex の表示本文の出所。項目のベース本文なら null。 */
+  codexContentSourcePhaseId?: string | null;
   title?: string;
   unplacedBeatsDoc?: string;
   /** Present for tree documents so aggregate backfills retain project OCC. */

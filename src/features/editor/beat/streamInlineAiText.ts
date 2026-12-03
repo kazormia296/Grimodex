@@ -5,10 +5,11 @@ import {
 } from "@/features/ai-usage/recordAiUsage";
 import { useTreeStore } from "@/features/tree/treeStore";
 import type { AiAuditJsonObject } from "@/features/ai-audit/types";
+import { InlineAiPhaseBodyBlockedError } from "../inlineAi/inlineAiPhaseBody";
 
 export type InlineAiTextResult =
   | { ok: true; text: string }
-  | { ok: false; error: string };
+  | { ok: false; error: string; phaseBodyBlocked?: boolean };
 
 export interface StreamInlineAiTextOptions {
   model?: string;
@@ -61,6 +62,15 @@ export function streamInlineAiText(
       cleanup = null;
       resolve(result);
     };
+    const settleError = (message: string, cause?: unknown) => {
+      settle({
+        ok: false,
+        error: message,
+        ...(cause instanceof InlineAiPhaseBodyBlockedError
+          ? { phaseBodyBlocked: true }
+          : {}),
+      });
+    };
 
     sendInlineAiStream(
       messages,
@@ -89,7 +99,7 @@ export function streamInlineAiText(
           }
           settle({ ok: true, text: buffer.join("") });
         },
-        onError: (message) => settle({ ok: false, error: message }),
+        onError: settleError,
       },
       {
         model: options.model,
@@ -104,7 +114,7 @@ export function streamInlineAiText(
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
-        settle({ ok: false, error: msg });
+        settleError(msg, err);
       });
   });
 }
