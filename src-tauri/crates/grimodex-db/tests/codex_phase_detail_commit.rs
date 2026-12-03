@@ -911,3 +911,83 @@ fn undo_of_a_phase_commit_after_a_snapshot_restore_is_refused_and_changes_nothin
     assert_eq!(commit_status(&db, &applied_before), "applied");
     assert_eq!(commit_status(&db, &undone_before), "undone");
 }
+
+fn delete_scene(db: &Database, scene_id: &str) {
+    grimodex_db::domain_writes::tree_node_delete(
+        db,
+        grimodex_db::domain_writes::TreeNodeDeletePayload {
+            project_id: "project-1".to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            session_id: "sess-phase".to_string(),
+            event_uid: uuid::Uuid::new_v4().to_string(),
+            origin: grimodex_db::narrative_extraction::change_feed::NarrativeChangeOrigin::Human,
+            original_transaction_id: None,
+            undo_journal_id: None,
+            node_id: scene_id.to_string(),
+            canonical_payload: None,
+        },
+    )
+    .expect("delete the scene");
+}
+
+/// NIR の commit で作った、anchor つきの phase。その anchor のシーンを削除した後でも、commit を Undo できること。
+/// シーンの削除は phase の anchor を NULL にし、その事象を台帳に残す。Undo の事象の before が
+/// journal の写し（anchor あり）のままだと、台帳の head と食い違って Undo が拒否される。
+#[test]
+fn undo_of_a_phase_create_commit_after_its_anchor_scene_was_deleted() {
+    let db = migrated_db();
+    db.execute(
+        "INSERT INTO codex_entries
+            (id, project_id, type, name, aliases, summary, content, parent_id, version, created_at, updated_at)
+         VALUES ('entry-existing', 'project-1', 'character', 'Existing', '[]', '', '{}', NULL, 1, 't', 't')",
+        &[],
+        "run",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version)
+         VALUES ('scene-a', 'project-1', 'scene', 'Scene A', 'a0', 1)",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let create = json!({
+        "phaseId": "phase-anchored",
+        "entryId": "entry-existing",
+        "anchorNodeId": "scene-a",
+        "label": "Anchored",
+        "detailOverrides": [],
+    });
+    let pairs = seed_approved_proposals(
+        &db,
+        "run-anchor",
+        "set-anchor",
+        &[("codex.phase.create", create.clone())],
+    );
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-anchor",
+            "digest-anchor",
+            "set-anchor",
+            "run-anchor",
+            vec![(
+                pairs[0].0.clone(),
+                pairs[0].1.clone(),
+                "codex.phase.create".to_string(),
+                create,
+            )],
+            vec![],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    let commit_id = applied["commitId"].as_str().unwrap().to_string();
+    delete_scene(&db, "scene-a");
+    let undone = narrative_extraction::narrative_extraction_undo_commit(
+        &db,
+        replay_payload(&commit_id, "anchor-undo"),
+    )
+    .expect("undo the phase create commit after its anchor scene was deleted");
+    assert_eq!(undone["status"], "undone");
+    assert_eq!(phase_rows(&db, "phase-anchored"), 0);
+}

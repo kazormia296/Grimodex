@@ -58,26 +58,36 @@ pub(crate) fn collect_for_definition(
     collect_snapshots(conn, ids)
 }
 
-/// シーン（の部分木）を削除する前に、そのシーンを anchor にする phase（同じ作品のもの）を集める。
+/// ノード（`root_ids`）と、その子孫を削除する前に、それらのシーンを anchor にする phase
+/// （同じ作品のもの）を集める。子孫は `tree_nodes.parent_id` の CASCADE で一緒に消えるので、
+/// 呼ぶ側が部分木を数え上げなくてもよいよう、ここで辿る。
 pub(crate) fn collect_anchored_in(
     conn: &Connection,
     project_id: &str,
-    node_ids: &[String],
+    root_ids: &[String],
 ) -> anyhow::Result<Vec<PhaseCascadeBefore>> {
-    if node_ids.is_empty() {
+    if root_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let node_ids_json = serde_json::to_string(node_ids)?;
+    let root_ids_json = serde_json::to_string(root_ids)?;
     let mut stmt = conn.prepare(
-        "SELECT phase.id
+        "WITH RECURSIVE subtree(id) AS (
+           SELECT id FROM tree_nodes
+            WHERE project_id = ?1 AND id IN (SELECT value FROM json_each(?2))
+           UNION
+           SELECT child.id FROM tree_nodes child
+             JOIN subtree parent ON child.parent_id = parent.id
+            WHERE child.project_id = ?1
+         )
+         SELECT phase.id
            FROM codex_entry_phases phase
            JOIN codex_entries entry ON entry.id = phase.entry_id
           WHERE entry.project_id = ?1
-            AND phase.anchor_node_id IN (SELECT value FROM json_each(?2))
+            AND phase.anchor_node_id IN (SELECT id FROM subtree)
           ORDER BY phase.id",
     )?;
     let ids = stmt
-        .query_map(params![project_id, node_ids_json], |row| {
+        .query_map(params![project_id, root_ids_json], |row| {
             row.get::<_, String>(0)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
