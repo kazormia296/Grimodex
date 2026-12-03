@@ -330,7 +330,7 @@ export async function sendInlineAiStream(
     void requestAbort();
   };
 
-  const cancelPhaseDispatch = () => {
+  const cancelBodyDispatch = () => {
     releaseListeners();
     return cancelAiAuditExecution(audit, {
       reason: "inline-ai-phase-body-blocked",
@@ -340,25 +340,25 @@ export async function sendInlineAiStream(
   try {
     assertInlineAiPromptCanSend(messages, requireBinding);
   } catch (error) {
-    await cancelPhaseDispatch();
+    await cancelBodyDispatch();
     throw error;
   }
 
   const documentKey = inlineAiPromptDocument(messages);
-  const phaseBlocked = Symbol("Phase body blocked");
+  const bodyBlocked = Symbol("項目の本文の送出を拒否");
   const dispatch =
-    documentKey?.kind === "codex" && documentKey.phaseId !== null
-      ? invoke<void | typeof phaseBlocked>("send_inline_ai_stream", args, {
+    documentKey?.kind === "codex"
+      ? invoke<void | typeof bodyBlocked>("send_inline_ai_stream", args, {
           allow: () => !isInlineAiPhaseBodyBlocked(documentKey),
-          cancelledValue: phaseBlocked,
+          cancelledValue: bodyBlocked,
         })
       : invoke<void>("send_inline_ai_stream", args);
   void dispatch.then(
     async (result) => {
-      if (result !== phaseBlocked) return;
+      if (result !== bodyBlocked) return;
       transportTerminal = true;
       try {
-        await cancelPhaseDispatch();
+        await cancelBodyDispatch();
       } catch (error) {
         if (uiActive) callbacks.onError(auditErrorSnapshot(error).message);
         return;

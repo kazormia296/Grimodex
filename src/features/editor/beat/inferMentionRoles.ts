@@ -76,8 +76,8 @@ export async function inferMentionRoles(
   const lang = await getPromptLang(auditAuthority.projectId);
   const prompt = buildPrompt(input, lang);
   const { documentKey, isDocumentCurrent } = input;
-  const allowPhaseBody =
-    documentKey?.kind === "codex" && documentKey.phaseId !== null
+  const allowCodexBody =
+    documentKey?.kind === "codex"
       ? () =>
           (isDocumentCurrent?.() ?? true) &&
           !isInlineAiPhaseBodyBlocked(documentKey)
@@ -91,15 +91,15 @@ export async function inferMentionRoles(
       {
         ...aiAuditContextForOperation(auditAuthority, "beat_role"),
         pathId: "beat_role",
-        ...(allowPhaseBody
+        ...(allowCodexBody
           ? {
               onResolvedRouteMetadata: () => {
-                if (!allowPhaseBody())
+                if (!allowCodexBody())
                   throw new InlineAiPhaseBodyBlockedError();
                 return {};
               },
               ipcDispatchGuard: {
-                allow: allowPhaseBody,
+                allow: allowCodexBody,
                 cancellationReason: "inline-ai-phase-body-blocked",
               },
             }
