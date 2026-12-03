@@ -33,7 +33,7 @@ import {
 } from "./agentRunLifecycleWire.js";
 import type {
   AgentRunResumeCommand,
-  AgentRunResumeShellResponse,
+  AgentRunResumeResponses,
 } from "./agentRunResumeWire.js";
 import {
   isAuthorMemorySettingChange,
@@ -13839,7 +13839,7 @@ export type ShellCommandHandlers = Readonly<
   } & {
     [Command in AgentRunResumeCommand]?: (
       args: unknown,
-    ) => Promise<AgentRunResumeShellResponse>;
+    ) => Promise<AgentRunResumeResponses[Command]>;
   }
 >;
 
