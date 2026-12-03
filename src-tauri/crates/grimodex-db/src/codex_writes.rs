@@ -1021,8 +1021,10 @@ fn phase_patch(
     let phase_id = required_string(&payload.fields, "phaseId")?;
     let base_version = required_i64(&payload.fields, "baseVersion")?;
     let current: PhasePatchCurrentRow = conn.query_row(
-        "SELECT entry_id, label, anchor_node_id, summary_override, content_override,
-                    context_mode_override, version
+        // codex_entries にも version があるので、列は phase で修飾する（無修飾だと
+        // `ambiguous column name: version` で、通常のフェーズの更新が必ず失敗する）。
+        "SELECT phase.entry_id, phase.label, phase.anchor_node_id, phase.summary_override,
+                    phase.content_override, phase.context_mode_override, phase.version
              FROM codex_entry_phases phase
              JOIN codex_entries entry ON entry.id = phase.entry_id
               AND entry.project_id = ?2
@@ -1893,7 +1895,13 @@ mod tests {
                     }),
                 ),
             );
-            assert!(result.is_err(), "anchor {anchor_id} must be rejected");
+            // is_err() だけだと、phase_patch の SELECT が曖昧で必ず失敗していた間も通ってしまう。
+            // 拒否の理由が anchor であることまで見る。
+            let error = result.expect_err("a foreign or non-scene anchor must be rejected");
+            assert!(
+                error.to_string().contains("is not a scene in project"),
+                "anchor {anchor_id} must be rejected for its anchor, got: {error}"
+            );
         }
 
         let state = db
@@ -1921,6 +1929,71 @@ mod tests {
             state.2, 1,
             "only the successful create emits a change event"
         );
+    }
+
+    /// phase_patch の SELECT が codex_entries.version と曖昧だった間は、通常のフェーズの更新
+    /// （phase.update／phase.aggregate）が必ず `ambiguous column name: version` で失敗した。
+    /// 上の「拒否」の試験は `is_err()` しか見ないため、更新が成功する経路の欠陥に気づけなかった。
+    #[test]
+    fn phase_update_and_aggregate_apply_to_a_phase_the_writer_created() {
+        let db = test_db();
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.create",
+                json!({
+                    "phaseId": "phase-1",
+                    "entryId": "e1",
+                    "anchorNodeId": "scene1",
+                    "label": "winner",
+                    "detailOverrides": [{ "definitionId": "d1", "value": "kept" }],
+                }),
+            ),
+        )
+        .expect("create the phase");
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.update",
+                json!({ "phaseId": "phase-1", "baseVersion": 0, "label": "renamed" }),
+            ),
+        )
+        .expect("phase.update must apply to a phase the writer created");
+        agent_codex_mutate_impl(
+            &db,
+            mutation(
+                "p1",
+                "phase.aggregate",
+                json!({
+                    "phaseId": "phase-1",
+                    "baseVersion": 1,
+                    "detailOverrides": [{ "definitionId": "d1", "value": "changed" }],
+                }),
+            ),
+        )
+        .expect("phase.aggregate must apply to a phase the writer created");
+
+        let state = db
+            .with_conn(|conn| {
+                Ok((
+                    conn.query_row(
+                        "SELECT label, version FROM codex_entry_phases WHERE id = 'phase-1'",
+                        [],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                    )?,
+                    conn.query_row(
+                        "SELECT value FROM codex_phase_detail_overrides
+                          WHERE phase_id = 'phase-1' AND definition_id = 'd1'",
+                        [],
+                        |row| row.get::<_, Option<String>>(0),
+                    )?,
+                ))
+            })
+            .expect("read the updated phase");
+        assert_eq!(state.0, ("renamed".to_string(), 2));
+        assert_eq!(state.1.as_deref(), Some("changed"));
     }
 
     #[test]
