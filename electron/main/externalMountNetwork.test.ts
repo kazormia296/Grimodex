@@ -141,7 +141,7 @@ describe("classifyMountLocation on Linux", () => {
     );
   });
 
-  it("uses the later row for an over-mounted point", async () => {
+  it("denies when any ancestor mount is network (over-mounts are not resolved)", async () => {
     await expect(
       classifyMountLocation(
         "/mnt/book.md",
@@ -153,7 +153,16 @@ describe("classifyMountLocation on Linux", () => {
         "/mnt/book.md",
         linuxDeps(`${mount(2, "/mnt", "cifs")}\n${mount(3, "/mnt", "ext4")}`),
       ),
-    ).resolves.toBe("local");
+    ).resolves.toBe("network");
+    // 後から浅い側に被せた network の下に隠れた local の mount も拒む。
+    await expect(
+      classifyMountLocation(
+        "/home/me/book.md",
+        linuxDeps(
+          `${mount(1, "/", "ext4")}\n${mount(2, "/home/me", "ext4")}\n${mount(3, "/home", "nfs4")}`,
+        ),
+      ),
+    ).resolves.toBe("network");
   });
 
   it.each([
@@ -161,6 +170,7 @@ describe("classifyMountLocation on Linux", () => {
     ["empty table", ""],
     ["malformed table", "not mountinfo"],
     ["uninterpretable row", "1 2 3 / /mnt rw - ext4"],
+    ["one bad row among good rows", `${mount(1, "/", "ext4")}\ngarbage`],
     ["no matching mount", mount(1, "/other", "ext4")],
   ] as const)("returns unknown for %s", async (_label, table) => {
     const deps: MountLocationDeps = {

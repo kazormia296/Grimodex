@@ -21,15 +21,15 @@
 `electron/main/externalMountNetwork.ts` に「path がネットワークの場所か」の判定を置く。platform・`/proc/self/mountinfo` の読み・`realpath` を引数（依存）にして、実際の network なしで試験する。結果は `local`・`network`・`unknown` の 3 つで、**`network` と `unknown` は拒む**（fail closed）。
 
 - **Windows**：path が `\\` か `//` で始まる（UNC、`\\?\`、`\\.\`）なら `network`。ドライブ文字の絶対 path（`C:\…`）は `local`。それ以外の形は `unknown`。マップしたネットワーク drive は、`realpath.native` の結果が UNC になれば `network`（そうなるかは実機で未確認。残る限界）。
-- **Linux**：`/proc/self/mountinfo` の、path に最も長く一致する mount point の fstype が下の一覧にあれば `network`。それ以外は `local`。mountinfo が読めない・解釈できない・一致する mount が無いときは `unknown`。一覧：`nfs`・`nfs4`・`cifs`・`smb3`・`smbfs`・`ncpfs`・`9p`・`ceph`・`glusterfs`・`lustre`・`afs`・`coda`・`davfs`・`autofs`・`gpfs`・`vboxsf`・`fuse.sshfs`・`fuse.davfs`・`fuse.davfs2`・`fuse.rclone`・`fuse.s3fs`・`fuse.gvfsd-fuse`・`fuse.glusterfs`・`fuse.curlftpfs`。`autofs` は触れると network が mount されうるので含める。**一覧に無い `fuse.*` は `local`**（残る限界。問 80 の範囲外）。
+- **Linux**：`/proc/self/mountinfo` の mount point が path の祖先（自身を含む）に当たる行の**どれか**の fstype が下の一覧にあれば `network`（重ね mount や、後から浅い側に被せた network の下に隠れた mount の判別はせず、拒む側に倒す）。それ以外は `local`。mountinfo が読めない・解釈できない行が 1 つでもある・一致する mount が無いときは `unknown`。一覧：`nfs`・`nfs4`・`cifs`・`smb3`・`smbfs`・`ncpfs`・`9p`・`ceph`・`glusterfs`・`lustre`・`afs`・`coda`・`davfs`・`autofs`・`gpfs`・`vboxsf`・`fuse.sshfs`・`fuse.davfs`・`fuse.davfs2`・`fuse.rclone`・`fuse.s3fs`・`fuse.gvfsd-fuse`・`fuse.glusterfs`・`fuse.curlftpfs`。`autofs` は触れると network が mount されうるので含める。**一覧に無い `fuse.*`、subtype の無い `fuse`・`fuseblk` は `local`**（残る限界。問 80 の範囲外）。
 - **macOS とその他**：`local`（判定しない。残る限界。問 80 の範囲外）。
 
 ### DR-EMN-2 制限中（restricted または unavailable）だけ、呼び出しごとに確かめる
 
 既存の `isProfileRestricted`（E-3 と同じ。呼び出しごとに読む）が真の間だけ効く。**偽の間は、判定を呼ばず、挙動を変えない。**
 
-- **登録**：file system に触れる前に、渡された path の文字列で判定する（Windows の UNC への `stat`・`realpath` は、それ自体が認証を起こすため）。通ったら、既存の検査の後、`realpath` した実体の path でもう一度判定する。
-- **読み・書き・更新時刻**：登録済みの root の canonical を、`realpath` の前に判定し、解決した最終 path をもう一度判定する（root の下の directory が network の mount に差し替えられた場合を閉じる）。
+- **登録**：file system に触れる前に、**渡された文字列そのもの**を判定する（Windows の `\??\UNC\…` は `path.resolve` が drive の path に畳むため）。次に正規化した path を、**各段を判定してから `lstat` し、symlink（junction を含む）の先も判定してから辿る**（`realpath`・`stat` は network の場所へ名前を送る）。通ったら、既存の検査の後、`realpath` した実体の path で判定し、監視を始める直前にもう一度判定する（登録の途中で制限が始まった場合）。
+- **読み・書き・更新時刻**：`root` と `relPath` をつないだ path を、`realpath` の前に同じ「各段を判定してから辿る」方法で判定し、解決した最終 path をもう一度判定する（root の下の directory が network の mount・symlink に差し替えられた場合を閉じる）。
 - **走査**：root を判定し、歩く途中の directory と file も判定して、`network`／`unknown` の部分は読まずに飛ばす。
 - **監視**：開始の前に root を判定し、通らなければ監視を始めない。通知の前に、対象の path を判定し、通らなければ通知しない。
 - **拒否の応答**：`EXTERNAL_MOUNT_RESTRICTED_NETWORK` の型つきの理由。path と内容を含まない。
@@ -54,6 +54,8 @@
 ## 残る点（PR 本文にも書く）
 
 - Windows の実機（UNC・マップしたドライブ・`realpath.native` の結果）は未確認。制限モードの公開前の確認項目。
-- macOS と、一覧に無い `fuse.*` の mount は判定しない。
+- macOS と、一覧に無い `fuse.*`・subtype の無い `fuse` の mount は判定しない。
+- 制限中に network と判定して捨てた監視の通知は、制限が解けても送り直さない（renderer の表示は次の通知か走査まで古いまま）。制限の前に登録した network の root の監視（chokidar の stat・watch）は動いたままで、内容は送らない。
+- Windows のマップした drive（`Z:\…`）は文字列では判定できず、各段の `lstat` が先に触れる（認証は利用者が mount した時に済んでいる）。解決後の UNC で拒むかは実機で未確認。
 - 判定と読み書きの間に mount が差し替えられる隙（TOCTOU）は残る。mount の操作は OS ユーザーか管理者の操作で、乗っ取られた renderer にはできない（脅威モデルの信頼しない相手の外）。
 - 制限中に NAS・共有の vault が使えなくなる（案 A の帰結）。制限モードへ入る画面は今閉じている。

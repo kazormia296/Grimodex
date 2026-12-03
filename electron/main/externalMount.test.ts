@@ -24,6 +24,7 @@ import {
   ExternalMountManager,
 } from "./externalMount.js";
 import type { MountWatcher, WatcherFactory } from "./externalMount.js";
+import { classifyMountLocation } from "./externalMountNetwork.js";
 import {
   PROFILE_DATA_GUARD_ERROR_CODE,
   createProfileDataGuard,
@@ -67,7 +68,10 @@ function makeFactory(): { factory: WatcherFactory; watchers: FakeWatcher[] } {
 const created: string[] = [];
 
 function tempDir(name: string): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `gmx-em-${name}-`));
+  // Windows の 8.3 の短い名前や macOS の /private を、manager が使う native の realpath と揃える。
+  const dir = realpathSync.native(
+    mkdtempSync(path.join(os.tmpdir(), `gmx-em-${name}-`)),
+  );
   created.push(dir);
   return dir;
 }
@@ -571,7 +575,7 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
   it("unrestricted では location 判定を呼ばず既存の操作を通す", async () => {
     const classifyLocation = vi.fn(async () => "network" as const);
     const dir = withFiles("network-unrestricted");
-    const { manager, watchers } = buildWithLocation(
+    const { manager, watchers, events } = buildWithLocation(
       () => false,
       classifyLocation,
     );
@@ -580,8 +584,9 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
     await manager.writeFile("r", "a.md", "changed");
     expect(await manager.fileMtime("r", "a.md")).toMatch(/^\d{4}-/);
     expect((await manager.scan("r")).files).toHaveLength(2);
-    watchers[0].fire("add", "a.md");
-    await tick(20);
+    watchers[0].fire("add", path.join(dir, "a.md"));
+    await tick(30);
+    expect(events).toHaveLength(1);
     expect(classifyLocation).not.toHaveBeenCalled();
     await manager.disposeAll();
   });
@@ -679,7 +684,7 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
     const classifyLocation = async (absPath: string) =>
       network && absPath === root ? ("network" as const) : ("local" as const);
     const { manager } = buildWithLocation(() => true, classifyLocation);
-    root = realpathSync(withFiles("network-root-first"));
+    root = withFiles("network-root-first");
     await manager.register("r", root, "R");
     network = true;
     // 存在しない file でも、root の判定が先に拒む（resolveUnderRoot は file
@@ -690,6 +695,104 @@ describe("DR-EMN: restricted profile の network mount guard", () => {
       manager.writeFile("r", "missing.md", "changed"),
     ).rejects.toThrow(denied);
     await expect(manager.fileMtime("r", "missing.md")).rejects.toThrow(denied);
+    await manager.disposeAll();
+  });
+
+  const DENIED = new RegExp(EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE);
+
+  it.each([
+    String.raw`\??\UNC\host\share`,
+    String.raw`\\host\share`,
+    "//host/share",
+    "relative/dir",
+  ])(
+    "restricted registration with the Windows classifier rejects %s as given",
+    async (raw) => {
+      const { manager, watchers } = buildWithLocation(
+        () => true,
+        (absPath) =>
+          classifyMountLocation(absPath, {
+            platform: "win32",
+            readMountInfo: async () => "",
+          }),
+      );
+      await expect(manager.register("r", raw, "R")).rejects.toThrow(DENIED);
+      expect(watchers).toHaveLength(0);
+    },
+  );
+
+  it("classifies the registration path as given, before normalizing it", async () => {
+    // path.resolve は Windows の `\??\UNC\…` を drive の path に畳むので、生の文字列を先に判定する。
+    const raw = String.raw`\??\UNC\host\share`;
+    const { manager, watchers } = buildWithLocation(
+      () => true,
+      async (absPath) => (absPath === raw ? "network" : "local"),
+    );
+    await expect(manager.register("r", raw, "R")).rejects.toThrow(DENIED);
+    expect(watchers).toHaveLength(0);
+  });
+
+  it("refuses a symlink into a network location before following it", async () => {
+    const target = tempDir("network-target");
+    writeFileSync(path.join(target, "a.md"), "remote");
+    const classifyLocation = async (absPath: string) =>
+      absPath === target || absPath.startsWith(`${target}${path.sep}`)
+        ? ("network" as const)
+        : ("local" as const);
+    const { manager, watchers } = buildWithLocation(
+      () => true,
+      classifyLocation,
+    );
+    const root = withFiles("network-link-root");
+    await manager.register("r", root, "R");
+    symlinkSync(target, path.join(root, "nas"), "dir");
+    // 存在しない名前でも realpath の前に拒む。
+    await expect(manager.readFile("r", "nas/missing.md")).rejects.toThrow(
+      DENIED,
+    );
+    await expect(manager.writeFile("r", "nas/missing.md", "x")).rejects.toThrow(
+      DENIED,
+    );
+    await expect(manager.fileMtime("r", "nas/missing.md")).rejects.toThrow(
+      DENIED,
+    );
+    const link = path.join(tempDir("network-link-parent"), "share");
+    symlinkSync(target, link, "dir");
+    await expect(
+      manager.register("s", path.join(link, "missing"), "S"),
+    ).rejects.toThrow(DENIED);
+    expect(watchers).toHaveLength(1);
+    await manager.disposeAll();
+  });
+
+  it("stops before the watcher when restriction begins during registration", async () => {
+    // register の中の判定は順に 4 回まで制限なしを見て、監視の直前の再確認だけが制限中を見る。
+    let calls = 0;
+    const { manager, watchers } = buildWithLocation(
+      () => ++calls > 4,
+      async () => "network" as const,
+    );
+    await expect(
+      manager.register("r", withFiles("network-mid-register"), "R"),
+    ).rejects.toThrow(DENIED);
+    expect(watchers).toHaveLength(0);
+  });
+
+  it("scan skips a network file and a directory whose classification fails", async () => {
+    let restricted = false;
+    const root = withFiles("network-file-filter");
+    const classifyLocation = async (absPath: string) => {
+      if (absPath === path.join(root, "chapter")) throw new Error("unreadable");
+      return absPath === path.join(root, "a.md")
+        ? ("network" as const)
+        : ("local" as const);
+    };
+    const { manager } = buildWithLocation(() => restricted, classifyLocation);
+    await manager.register("r", root, "R");
+    restricted = true;
+    const scan = await manager.scan("r");
+    expect(scan.files).toEqual([]);
+    expect(scan.dirs).toEqual([]);
     await manager.disposeAll();
   });
 

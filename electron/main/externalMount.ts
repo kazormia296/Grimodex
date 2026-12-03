@@ -35,7 +35,7 @@
  * - `.md` ファイルのみ追跡（dir 変化は `unlinkDir`/`addDir` を購読しないことで無視。
  *   Rust でも dir-only イベントは FE 側で no-op になるため観測等価）。
  */
-import { realpath, stat } from "node:fs/promises";
+import { lstat, readlink, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { watch as chokidarWatch } from "chokidar";
@@ -125,6 +125,16 @@ export const EXTERNAL_MOUNT_RESTRICTED_EXTENSION_CODE =
 export const EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE =
   "EXTERNAL_MOUNT_RESTRICTED_NETWORK";
 
+/** 制限中に辿る symlink の上限（超えたら拒む）。 */
+const MAX_RESTRICTED_LINKS = 40;
+
+/** path と内容を含まない typed な拒否。 */
+function restrictedNetworkError(): Error {
+  return new Error(
+    `${EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE}: network locations are unavailable while the profile is restricted`,
+  );
+}
+
 /** 構成されていない guard は何も通さない（fail closed）。 */
 const FAIL_CLOSED_GUARD: ProfileDataGuard = {
   assertOutside: () =>
@@ -190,7 +200,10 @@ export class ExternalMountManager {
     mountPath: string,
     label: string,
   ): Promise<ScanResult> {
-    await this.assertNetworkAllowed(path.resolve(mountPath));
+    // 生の文字列（Windows の `\??\` など path.resolve が drive に畳む形を含む）を先に判定し、
+    // 次に正規化した path の各段を、lstat する前に判定する。
+    await this.assertNetworkAllowed(mountPath);
+    await this.assertPathStaysLocal(path.resolve(mountPath));
     // open_workspace と対称の defense-in-depth（PIO-1）。
     await rejectUnsafeMountPath(mountPath);
     const st = await stat(mountPath).catch(() => null);
@@ -205,6 +218,9 @@ export class ExternalMountManager {
     if (!isAllowed) await this.assertNetworkAllowed(canonical);
     // scan は木を walk して全 .md を読むため、registry の同期区間の外で実行する。
     const scan = await scanRoot(canonical, isAllowed);
+
+    // 登録の途中で制限が始まった場合に、監視を始める前にもう一度判定する。
+    await this.assertNetworkAllowed(canonical);
 
     // overlap check + insert は同期（Node イベントループは await 無しなら非割込 =
     // Rust の MutexGuard 相当の原子性）。
@@ -226,7 +242,7 @@ export class ExternalMountManager {
 
   async readFile(rootId: string, relPath: string): Promise<string> {
     const root = this.lookupCanonical(rootId);
-    await this.assertNetworkAllowed(root);
+    await this.assertPathStaysLocal(path.join(root, relPath));
     const abs = await resolveUnderRoot(root, relPath);
     await this.assertFileReachable(abs);
     return readTextFile(abs);
@@ -238,7 +254,7 @@ export class ExternalMountManager {
     content: string,
   ): Promise<void> {
     const root = this.lookupCanonical(rootId);
-    await this.assertNetworkAllowed(root);
+    await this.assertPathStaysLocal(path.join(root, relPath));
     const abs = await resolveUnderRoot(root, relPath);
     // SF-1: 書込みの直前に、解決した最終 path を検査する。
     await this.assertFileReachable(abs);
@@ -247,7 +263,7 @@ export class ExternalMountManager {
 
   async fileMtime(rootId: string, relPath: string): Promise<string> {
     const root = this.lookupCanonical(rootId);
-    await this.assertNetworkAllowed(root);
+    await this.assertPathStaysLocal(path.join(root, relPath));
     const abs = await resolveUnderRoot(root, relPath);
     await this.assertFileReachable(abs);
     return fileMtimeIso(abs);
@@ -317,9 +333,57 @@ export class ExternalMountManager {
     } catch {
       // Classification failure is unknown and therefore denied while restricted.
     }
-    throw new Error(
-      `${EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE}: network locations are unavailable while the profile is restricted`,
-    );
+    throw restrictedNetworkError();
+  }
+
+  /**
+   * 制限中は、path の各段を判定してから lstat し、symlink（Windows の junction を含む）の先も
+   * 判定してから辿る。realpath・stat は network の場所へ名前を送るため、その前に通す。
+   * 存在しない段から先は辿らない（後段の操作が失敗する）。判定・lstat・readlink ができない
+   * ときは拒む。
+   */
+  private async assertPathStaysLocal(absPath: string): Promise<void> {
+    if (!this.isProfileRestricted()) return;
+    const classify = await this.createLocationChecker();
+    const split = (value: string) =>
+      value
+        .slice(path.parse(value).root.length)
+        .split(/[\\/]+/)
+        .filter(Boolean);
+    let current = path.parse(absPath).root;
+    let rest = split(absPath);
+    let links = 0;
+    await this.assertNetworkAllowed(current || absPath, classify);
+    while (rest.length > 0) {
+      const next = path.join(current, rest.shift() as string);
+      await this.assertNetworkAllowed(next, classify);
+      let info: Awaited<ReturnType<typeof lstat>>;
+      try {
+        info = await lstat(next);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") return;
+        throw restrictedNetworkError();
+      }
+      if (!info.isSymbolicLink()) {
+        current = next;
+        continue;
+      }
+      if (++links > MAX_RESTRICTED_LINKS) throw restrictedNetworkError();
+      // Windows の readlink が返す `\\?\C:\…` は drive の path として扱う。
+      const target = (
+        await readlink(next).catch(() => {
+          throw restrictedNetworkError();
+        })
+      ).replace(/^\\\\\?\\(?=[A-Za-z]:)/, "");
+      if (path.isAbsolute(target)) {
+        await this.assertNetworkAllowed(target, classify);
+      }
+      const resolved = path.resolve(current, target);
+      current = path.parse(resolved).root;
+      rest = [...split(resolved), ...rest];
+      await this.assertNetworkAllowed(current, classify);
+    }
   }
 
   private async isNetworkLocationAllowed(
@@ -348,7 +412,7 @@ export class ExternalMountManager {
   ): Promise<((absPath: string) => Promise<boolean>) | undefined> {
     if (!this.isProfileRestricted()) return undefined;
     const classify = await this.createLocationChecker();
-    if (rootPath) await this.assertNetworkAllowed(rootPath, classify);
+    if (rootPath) await this.assertPathStaysLocal(rootPath);
     return (absPath) => this.isNetworkLocationAllowed(absPath, classify);
   }
 

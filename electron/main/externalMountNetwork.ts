@@ -58,22 +58,28 @@ function decodeMountPoint(value: string): string {
   });
 }
 
-function parseMountInfo(mountInfo: string): Map<string, string> {
-  const mounts = new Map<string, string>();
+type Mount = readonly [mountPoint: string, fsType: string];
+
+/** 解釈できない行が 1 つでもあれば null（表全体を unknown にする）。 */
+function parseMountInfo(mountInfo: string): Mount[] | null {
+  const mounts: Mount[] = [];
   for (const line of mountInfo.split("\n")) {
+    if (line.trim() === "") continue;
     const separator = line.indexOf(" - ");
-    if (separator < 0) continue;
+    if (separator < 0) return null;
     const mountFields = line.slice(0, separator).trim().split(/\s+/);
     const fsFields = line
       .slice(separator + 3)
       .trim()
       .split(/\s+/);
-    if (mountFields.length < 6 || fsFields.length < 3 || !fsFields[0]) continue;
+    if (mountFields.length < 6 || fsFields.length < 3 || !fsFields[0]) {
+      return null;
+    }
     const mountPoint = decodeMountPoint(mountFields[4]);
-    if (!mountPoint.startsWith("/")) continue;
-    mounts.set(mountPoint, fsFields[0]);
+    if (!mountPoint.startsWith("/")) return null;
+    mounts.push([mountPoint, fsFields[0]]);
   }
-  return mounts;
+  return mounts.length > 0 ? mounts : null;
 }
 
 function classifyWindowsPath(absPath: string): MountLocation {
@@ -82,38 +88,37 @@ function classifyWindowsPath(absPath: string): MountLocation {
   return "unknown";
 }
 
+/**
+ * path の祖先（自身を含む）に当たる mount のどれかが network なら network。重ね mount や、後から
+ * 浅い側に被せた network の下に隠れた mount の判別をしない（拒む側に倒す）。
+ */
 function classifyLinuxPath(
   absPath: string,
-  mounts: ReadonlyMap<string, string> | null,
+  mounts: readonly Mount[] | null,
 ): MountLocation {
-  if (!absPath.startsWith("/") || !mounts?.size) return "unknown";
-  let selectedPoint = "";
-  let selectedFs = "";
+  if (!absPath.startsWith("/") || !mounts) return "unknown";
+  let matched = false;
   for (const [mountPoint, fsType] of mounts) {
     if (
-      (mountPoint === "/" && absPath.startsWith("/")) ||
+      mountPoint === "/" ||
       absPath === mountPoint ||
       absPath.startsWith(`${mountPoint}/`)
     ) {
-      if (mountPoint.length > selectedPoint.length) {
-        selectedPoint = mountPoint;
-        selectedFs = fsType;
-      }
+      matched = true;
+      if (NETWORK_FS_TYPES.has(fsType)) return "network";
     }
   }
-  if (!selectedPoint) return "unknown";
-  return NETWORK_FS_TYPES.has(selectedFs) ? "network" : "local";
+  return matched ? "local" : "unknown";
 }
 
 /** Creates one mount-table snapshot for a complete scan or watcher flush. */
 export async function createMountLocationChecker(
   deps: MountLocationDeps = DEFAULT_DEPS,
 ): Promise<MountLocationClassifier> {
-  let mounts: Map<string, string> | null = null;
+  let mounts: Mount[] | null = null;
   if (deps.platform === "linux") {
     try {
       mounts = parseMountInfo(await deps.readMountInfo());
-      if (!mounts.size) mounts = null;
     } catch {
       mounts = null;
     }
