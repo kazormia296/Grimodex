@@ -10764,7 +10764,7 @@ describe("useChatStore", () => {
       ).toEqual({
         type: "snippet",
         title: "Captured Snippet",
-        content: "Captured Snippet",
+        content: "captured body",
       });
     });
 

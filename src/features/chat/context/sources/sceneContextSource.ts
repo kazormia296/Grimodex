@@ -55,6 +55,8 @@ import type {
 } from "@/features/foreshadow/api";
 import type { Label } from "@/features/labels/labelApi";
 import type { Snippet } from "@/features/snippets/api";
+// 断片の本文を読む口（登録は起動時。trash-bin の読み手と同じ文字になる）。
+import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,
@@ -1105,7 +1107,7 @@ export async function collectSceneContext(
     pinnedSnippets = snippets.map((snippet) => ({
       id: snippet.id,
       title: snippet.title,
-      content: extractPlainText(snippet.content) || snippet.title,
+      content: readSnippetBody(snippet.content) || snippet.title,
     }));
 
     const stickies = appendOptionalDiagnostic(
@@ -1170,7 +1172,7 @@ export async function collectSceneContext(
         activeTabContent = {
           type: "snippet",
           title: snippet.title,
-          content: extractPlainText(snippet.content) || snippet.title,
+          content: readSnippetBody(snippet.content) || snippet.title,
         };
       }
     }

@@ -7,6 +7,10 @@ import {
   type AgentRunTerminalReason,
 } from "../shared/agentRunTypes.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  AGENT_RUN_HEARTBEAT_INTERVAL_MS,
+  createAgentRunHeartbeat,
+} from "./agentRunHeartbeat.js";
 import type {
   AgentRunApprovalPort,
   AgentRunLedgerEntry,
@@ -39,6 +43,7 @@ type RunBackend = Required<
   >
 >;
 type Backend = RunBackend &
+  Pick<NapiBackendLike, "agentRunTouchActivity"> &
   Pick<
     NapiBackendLike,
     "agentRunListFinalizing" | "agentRunRecover" | "agentRunListOwned"
@@ -155,6 +160,7 @@ interface TrackedRun {
   state: AgentRunState;
   dirty: boolean;
   pendingTransitions: number;
+  interruptRequested?: boolean;
 }
 
 interface Operation {
@@ -253,6 +259,7 @@ interface RecorderDeps {
   newRunId(): string;
   readTurnPersistence?(key: TurnPersistenceKey): Promise<TurnPersistence>;
   logger?: { warn(message: string): void };
+  heartbeatIntervalMs?: number;
 }
 
 const terminalStatuses = new Set<AgentRunStatus>([
@@ -279,9 +286,47 @@ export function createAgentRunRecorder({
   newRunId,
   readTurnPersistence,
   logger,
+  heartbeatIntervalMs = AGENT_RUN_HEARTBEAT_INTERVAL_MS,
 }: RecorderDeps): AgentRunRecorder {
   let workspace = createWorkspace();
   const transactions = new AsyncLocalStorage<Transaction>();
+  const heartbeat =
+    heartbeatIntervalMs > 0 && backend.agentRunTouchActivity
+      ? createAgentRunHeartbeat({
+          intervalMs: heartbeatIntervalMs,
+          listLiveRunIds,
+          async touch(runId) {
+            const scope = workspace;
+            try {
+              const pending = backend.agentRunTouchActivity?.({ runId });
+              if (pending) await track(scope, pending);
+            } catch (error) {
+              const code =
+                parseAgentRunErrorCode(error) ?? "AGENT_RUN_RECORDER_FAILED";
+              // eslint-disable-next-line preserve-caught-error -- Native の例外には本文が含まれうる。
+              throw new Error(code);
+            }
+          },
+          onError: (runId, error) =>
+            error instanceof Error && logger?.warn(`${runId} ${error.message}`),
+        })
+      : undefined;
+
+  function listLiveRunIds() {
+    if (!isEnabled() || workspace.quiescing) return [];
+    return [...workspace.runs.values()]
+      .filter((run) => {
+        if (run.pendingTransitions > 0 || run.interruptRequested) return false;
+        return activeStatuses.has(run.state.status);
+      })
+      .map(({ state }) => state.runId);
+  }
+
+  function ensureHeartbeat(scope: Workspace) {
+    if (scope === workspace && heartbeat && listLiveRunIds().length > 0) {
+      heartbeat.ensureStarted();
+    }
+  }
 
   function assertAvailable(scope: Workspace) {
     if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
@@ -427,6 +472,7 @@ export function createAgentRunRecorder({
     run.pendingTransitions += 1;
     return result.finally(() => {
       run.pendingTransitions -= 1;
+      ensureHeartbeat(scope);
     });
   }
 
@@ -578,6 +624,8 @@ export function createAgentRunRecorder({
       pendingTransitions: 0,
     };
     scope.runs.set(runId, run);
+    if (scope === workspace && !scope.quiescing && isEnabled())
+      heartbeat?.ensureStarted();
     return run;
   }
 
@@ -675,6 +723,7 @@ export function createAgentRunRecorder({
     run: TrackedRun,
     reason: InterruptReason,
   ) {
+    run.interruptRequested = true;
     const { runId, version, status } = run.state;
     if (status === "interrupted") return run.state;
     if (status !== "finalizing") {
@@ -765,6 +814,7 @@ export function createAgentRunRecorder({
 
   async function quiesce(scope: Workspace) {
     scope.quiescing = true;
+    heartbeat?.stop();
     while (scope.pending.size > 0) {
       await Promise.allSettled(scope.pending);
     }
@@ -783,6 +833,7 @@ export function createAgentRunRecorder({
   }
 
   function forgetAll() {
+    heartbeat?.stop();
     workspace.operations.clear();
     workspace.runs.clear();
     workspace.executions.clear();
@@ -1238,6 +1289,7 @@ export function createAgentRunRecorder({
           }),
         );
         scope.quiescing = false;
+        ensureHeartbeat(scope);
         // Native logs write errors, and mutate leaves the Run dirty for the next read.
         await Promise.allSettled(marks);
       };
