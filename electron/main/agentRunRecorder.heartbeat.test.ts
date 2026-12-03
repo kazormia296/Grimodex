@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { notifyAgentRun } from "./agentRunLifecycleRoute.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunLedgerEntry,
@@ -19,6 +20,22 @@ const turn = {
   modelId: "model",
   endpointHash: "endpoint-hash",
 } as const;
+const checkpointTurn = {
+  ...turn,
+  userMessage: "作者本文の固有マーカー d9f774",
+  w0: {
+    userCreatedAt: "2026-12-03T03:00:00.000Z",
+    assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+    turn: {
+      activeSceneId: null,
+      effectiveSceneId: "scene",
+      mentionedSceneIds: [],
+      mentionedCodexIds: [],
+      commandInstruction: "指示の固有マーカー a2b006",
+    },
+    limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+  },
+};
 const otherTurn = { ...turn, operationId: "other", chatSessionId: "other" };
 const entry = {
   toolCallId: "call",
@@ -452,4 +469,133 @@ it("更新は Run の操作キューに入らず、操作の順序と version �
     [{ runId: "run-1", expectedVersion: 0, target: "user_stop" }],
     [{ runId: "run-2", expectedVersion: 0, target: "user_stop" }],
   ]);
+});
+
+it.each(["Native の拒否", "トランザクションの例外", "workspace の切替"])(
+  "%s では checkpoint 付きの開始を追跡せず、heartbeat と終了処理も呼ばない",
+  async (failure) => {
+    const { recorder, backend, touch, warn } = fixture();
+    const details = JSON.stringify({
+      content: checkpointTurn.userMessage,
+      commandInstruction: checkpointTurn.w0.turn.commandInstruction,
+    });
+    const pending = deferred<string>();
+    if (failure === "Native の拒否") {
+      backend.agentRunStart.mockRejectedValueOnce(
+        new Error(`AGENT_RUN_UNFINISHED_SESSION_EXISTS ${details}`),
+      );
+    } else if (failure === "トランザクションの例外") {
+      backend.agentRunStart.mockImplementationOnce(() => {
+        throw new Error(details);
+      });
+    } else {
+      backend.agentRunStart.mockReturnValueOnce(pending.promise);
+    }
+
+    const starting = recorder.start(checkpointTurn);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(backend.agentRunStart).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ initialCheckpoint: expect.any(Object) }),
+    );
+    if (failure === "workspace の切替") {
+      recorder.forgetAll();
+      pending.resolve(
+        JSON.stringify({ runId: "run-1", status: "running", version: 0 }),
+      );
+    }
+    expect(await starting).toEqual({ kind: "unrecorded" });
+    await tick();
+    expect(touch).not.toHaveBeenCalled();
+    expect(await recorder.interruptAll("app_shutdown")).toEqual([]);
+    expect(backend.agentRunInterrupt).not.toHaveBeenCalled();
+    expect(backend.agentRunFinishWithoutMessages).not.toHaveBeenCalled();
+    const calls =
+      failure === "Native の拒否"
+        ? [["run-1 AGENT_RUN_UNFINISHED_SESSION_EXISTS"]]
+        : failure === "トランザクションの例外"
+          ? [["run-1 AGENT_RUN_RECORDER_FAILED"]]
+          : [];
+    expect(warn.mock.calls).toEqual(calls);
+  },
+);
+
+it("main の 5 秒の期限後は開始の保留中も同じ開始の再通知を拒み、遅れて成功した開始を record_failed で閉じる", async () => {
+  const { recorder, backend, touch } = fixture();
+  const recorderStart = vi.spyOn(recorder, "start");
+  const work = deferred<string>();
+  const close = deferred<string>();
+  backend.agentRunStart.mockReturnValueOnce(work.promise);
+  backend.agentRunFinishWithoutMessages.mockReturnValueOnce(close.promise);
+  const sender = { id: turn.senderId, isDestroyed: () => false };
+  const callerIdentity = { senderId: sender.id };
+  const lifecycle = {
+    recorder,
+    workspaceMatches: () => true,
+    resolveStartBinding: async () => ({
+      providerId: turn.providerId,
+      modelId: turn.modelId,
+      endpointHash: turn.endpointHash,
+    }),
+  };
+  const notifyStart = () =>
+    notifyAgentRun(
+      {
+        event: "start",
+        expectedWorkspacePath: "/workspace",
+        operationId: turn.operationId,
+        projectId: turn.projectId,
+        chatSessionId: turn.chatSessionId,
+        userMessageId: turn.userMessageId,
+        assistantMessageId: turn.assistantMessageId,
+        userMessage: checkpointTurn.userMessage,
+        w0: checkpointTurn.w0,
+      },
+      lifecycle,
+      () => ({
+        sender,
+        win: { id: 1, isDestroyed: () => false, webContents: sender },
+        callerIdentity,
+      }),
+      {
+        isIssuedCallerIdentity: (value) => value === callerIdentity,
+        assertInvoke: vi.fn(),
+      },
+    );
+  const result = notifyStart();
+
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(backend.agentRunStart).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ initialCheckpoint: expect.any(Object) }),
+  );
+  await expect(result).resolves.toEqual({ status: "unrecorded" });
+  expect(backend.agentRunFinishWithoutMessages).not.toHaveBeenCalled();
+  expect(touch).not.toHaveBeenCalled();
+
+  const replayWhileStarting = notifyStart();
+  await vi.advanceTimersByTimeAsync(0);
+  work.resolve(
+    JSON.stringify({ runId: "run-1", status: "running", version: 0 }),
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(backend.agentRunFinishWithoutMessages).toHaveBeenCalledExactlyOnceWith(
+    {
+      runId: "run-1",
+      expectedVersion: 0,
+      target: "record_failed",
+    },
+  );
+  const replayWhileClosing = await notifyStart();
+  close.resolve(
+    JSON.stringify({ runId: "run-1", status: "cancelled", version: 1 }),
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  await expect(notifyStart()).resolves.toEqual({ status: "unrecorded" });
+  await expect(replayWhileStarting).resolves.toEqual({ status: "unrecorded" });
+  expect(replayWhileClosing).toEqual({ status: "unrecorded" });
+  // 開始・遅延 close の間の再通知は recorder に触れない。close の後の再通知だけ recorder が判定する。
+  expect(recorderStart).toHaveBeenCalledTimes(2);
+  expect(backend.agentRunStart).toHaveBeenCalledOnce();
+  expect(backend.agentRunFinishWithoutMessages).toHaveBeenCalledOnce();
+  await tick();
+  expect(touch).not.toHaveBeenCalled();
 });
