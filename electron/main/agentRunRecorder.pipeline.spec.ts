@@ -111,10 +111,12 @@ async function openFixture({
   route = "legacy",
   readPersistence = false,
   toolInputDigest = () => fixtureDigest,
+  w0,
 }: {
   route?: TurnFixture["route"];
   readPersistence?: boolean;
   toolInputDigest?: typeof agentToolInputDigest;
+  w0?: TurnFixture["w0"];
 } = {}) {
   root = await mkdtemp(path.join(os.tmpdir(), "grimodex-agentrun-"));
   const appData = path.join(root, "app-data");
@@ -184,7 +186,9 @@ async function openFixture({
     return { turn: input, runId: started.runId };
   }
 
-  const { runId } = await startRun(turn);
+  const { runId } = await startRun(
+    w0 ? { ...turn, w0, userMessage: "依頼" } : turn,
+  );
   const status = async (): Promise<unknown> =>
     JSON.parse(await native.agentRunGetStatus({ runId }));
   return {
@@ -1156,8 +1160,21 @@ describe("AgentRun recorder against the real Native addon", () => {
     }
   });
 
-  it("writes the observed legacy response and only a child research execution ID to the real ledger", async () => {
-    const { native, recorder, turn, runId } = await openFixture();
+  it("実 Native では親の応答を台帳とチェックポイントに書き、研究の枝は監査だけに残す", async () => {
+    const { native, recorder, turn, runId } = await openFixture({
+      w0: {
+        userCreatedAt: "2026-12-03T03:00:00.000Z",
+        assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+        turn: {
+          activeSceneId: null,
+          effectiveSceneId: null,
+          mentionedSceneIds: [],
+          mentionedCodexIds: [],
+          commandInstruction: null,
+        },
+        limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+      },
+    });
     const call = {
       type: "tool_use",
       id: "read",
@@ -1170,8 +1187,9 @@ describe("AgentRun recorder against the real Native addon", () => {
       executionId: "primary",
       pathId: "chat_agent_main",
     };
+    const thinking = { type: "thinking", content: "思考", signature: "署名" };
     const reply = {
-      blocks: [{ type: "text", text: "assistant text" }, call],
+      blocks: [{ type: "text", content: "応答" }, thinking, call],
       stopReason: "tool_use",
     };
     expect(
@@ -1210,7 +1228,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     expect(await readLedger(native, runId)).toHaveLength(1);
     const wire = JSON.parse(
       await native.dbExecute(
-        "SELECT audit_execution_ids FROM agent_runs WHERE run_id = ?",
+        "SELECT audit_execution_ids, checkpoint, checkpoint_step FROM agent_runs WHERE run_id = ?",
         [runId],
         "all",
       ),
@@ -1219,6 +1237,19 @@ describe("AgentRun recorder against the real Native addon", () => {
       "primary",
       "child",
     ]);
+    expect(wire.rows[0].checkpoint_step).toBe(2);
+    expect(JSON.parse(wire.rows[0].checkpoint)).toMatchObject({
+      phase: "batch",
+      conversation: [
+        {
+          executionId: "primary",
+          text: "応答",
+          thinkingBlocks: [thinking],
+          toolUseIds: ["read"],
+          results: [],
+        },
+      ],
+    });
   });
 
   it("records a response, approves its tool, updates the ledger and finalizes", async () => {
