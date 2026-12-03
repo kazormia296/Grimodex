@@ -23,6 +23,7 @@ const exits = [
   ["project_switch", "interrupt", "workspace_switched", false],
   ["workspace_switch", "interrupt", "workspace_switched", false],
   ["window_close", "interrupt", "app_shutdown", false],
+  ["abandoned", "interrupt", "renderer_lost", false],
 ] as const;
 
 describe("AgentRun stop words", () => {
@@ -36,7 +37,7 @@ describe("AgentRun stop words", () => {
   });
 
   it.each(exits)(
-    "maps %s for recorded and unrecorded turns",
+    "%s を記録の有無に応じて対応する理由に写す",
     (word, kind, reason, savesRows) => {
       const mapping = { kind, reason, savesRows };
       expect(AGENT_RUN_STOP_WORD_TABLE[word]).toEqual(mapping);
@@ -44,7 +45,7 @@ describe("AgentRun stop words", () => {
         mapping,
       );
       expect(resolveAgentRunStopWord(word, { recorded: false })).toEqual(
-        kind === "terminal"
+        kind === "terminal" || word === "abandoned"
           ? mapping
           : { kind: "terminal", reason: "user_stop", savesRows: true },
       );
