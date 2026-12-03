@@ -861,6 +861,28 @@ fn restore_foreshadow_in_tx(
     })
 }
 
+/// 復元の台帳の事象の after にする写し。通常の書き手と同じ object key を使う種類は、通常の
+/// 書き手と同じ正規の写しにする。行の `SELECT *` の写し（列名と欄が違う）のままだと、復元した物への
+/// 次の書き込みが `NARRATIVE_CHANGE_FEED_DISCONTINUITY` で拒否される。章と付箋は、通常の書き手と
+/// 別の key を使うので、行の写しのままにする。
+fn restored_feed_state(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    object_key: &Value,
+    restored: &RestoredStructure,
+) -> anyhow::Result<Value> {
+    if !matches!(
+        restored.entity_kind,
+        "scene" | "codex_entry" | "snippet" | "foreshadow"
+    ) {
+        return Ok(restored.snapshot.clone());
+    }
+    crate::canonical_feed_snapshots::canonical_snapshot_for_object_key(
+        conn, project_id, object_key,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("restored {} was not persisted", restored.entity_kind))
+}
+
 /// Restore a structural Trash item and consume it in the same transaction as
 /// the canonical audit event and Narrative Change Feed append.
 pub fn restore(
@@ -956,6 +978,8 @@ pub fn restore(
             &item_payload,
             &mut restored,
         )?;
+        let object_key = narrative_object_key(restored.entity_kind, &restored.new_id);
+        let feed_state = restored_feed_state(&tx, &payload.project_id, &object_key, &restored)?;
         let occurred_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let timestamp = Utc::now().timestamp_millis();
         let change_event_uid = uuid::Uuid::new_v4().to_string();
@@ -994,13 +1018,13 @@ pub fn restore(
                 application_ids: Vec::new(),
                 occurred_at,
                 events: std::iter::once(NarrativeChangeEventInput {
-                    object_key: narrative_object_key(restored.entity_kind, &restored.new_id),
+                    object_key,
                     change_kind: restored.change_kind.to_string(),
                     mutation_kind: "restore".to_string(),
                     before_version: None,
                     before_digest: None,
-                    after_version: restored.snapshot.get("version").and_then(Value::as_i64),
-                    after_digest: Some(narrative_snapshot_digest(&restored.snapshot)?),
+                    after_version: feed_state.get("version").and_then(Value::as_i64),
+                    after_digest: Some(narrative_snapshot_digest(&feed_state)?),
                     changed_paths: vec!["/".to_string()],
                     text_impact: None,
                     structural_impact: Some(json!({ "changedPaths": ["/"] })),
