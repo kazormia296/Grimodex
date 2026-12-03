@@ -116,6 +116,32 @@ mod polar_tests {
     const ORG: &str = "11111111-1111-4111-8111-111111111111";
     const ACT: &str = "22222222-2222-4222-8222-222222222222";
 
+    #[tokio::test]
+    async fn normal_polar_requests_reject_redirects_without_contacting_the_destination() {
+        let initial = MockServer::start().await;
+        let destination = MockServer::start().await;
+        let location = format!("{}/redirected?test-query=value", destination.uri());
+        Mock::given(method("POST"))
+            .and(body_partial_json(serde_json::json!({ "key": KEY })))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", location.as_str()))
+            .expect(3)
+            .mount(&initial)
+            .await;
+        let base = initial.uri();
+        let errors = [
+            polar_activate_at(&base, ORG, KEY).await.err(),
+            polar_validate_at(&base, ORG, "benefit-v1", KEY, ACT).await.err(),
+            polar_deactivate_at(&base, ORG, KEY, ACT).await.err(),
+        ];
+        for error in errors {
+            let message = error.expect("redirect must fail").to_string();
+            assert!(message.contains("HTTP 307"), "{message}");
+            assert!(message.contains("転送先に設定し直"), "{message}");
+            assert!(!message.contains("test-query"), "{message}");
+        }
+        assert!(destination.received_requests().await.unwrap().is_empty());
+    }
+
     // -- label / benefit 照合 (純粋関数) --------------------------------------
 
     #[test]
