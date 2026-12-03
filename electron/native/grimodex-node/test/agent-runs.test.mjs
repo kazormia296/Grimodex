@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -183,6 +184,127 @@ test("a queued AgentRun cannot attach its operation to a replacement workspace",
     JSON.parse(await backend.agentRunGetStatus({ runId })).status,
     "running",
   );
+});
+
+test("AgentRun の概要と再開状態を Native owner で読む", async (t) => {
+  const root = tempRoot();
+  const backend = await openWorkspace(t, root);
+  const lockDir = join(root, "workspace", ".grimodex", "agent-run-owners");
+  assert.equal(JSON.parse(await backend.agentRunGetRunView({ runId })), null);
+  await assert.rejects(
+    backend.agentRunReadResumeState({ runId }),
+    /AGENT_RUN_NOT_FOUND/,
+  );
+  assert.equal(existsSync(lockDir), false);
+
+  await backend.agentRunStart(startPayload);
+  const checkpoint = { body: "チェックポイントの印" };
+  const digest = "fixture-checkpoint-digest";
+  await backend.agentRunWriteCheckpoint({ runId, step: 1, checkpoint, digest });
+  await backend.agentRunAppendToolCalls({ runId, entries: [ledgerEntry] });
+  const request = "質問文の印";
+  await backend.agentRunOpenQuestion({ ...interaction, request });
+  const status = JSON.parse(await backend.agentRunGetStatus({ runId }));
+  const view = await backend.agentRunGetRunView({ runId });
+  assert.equal(view.includes(checkpoint.body), false);
+  assert.equal(view.includes(request), false);
+  const runView = JSON.parse(view);
+  assert.deepEqual(runView, {
+    ...status,
+    turnId: startPayload.turnId,
+    route: "legacy",
+    mastraMemoryTurn: false,
+    originUserMessageId,
+    originAssistantMessageId: null,
+    modelProviderId: startPayload.modelProviderId,
+    modelId: startPayload.modelId,
+    endpointHash: startPayload.endpointHash,
+    activityAt: runView.activityAt,
+    createdAt: runView.createdAt,
+    finalizingTargetStatus: null,
+    checkpointStep: 1,
+    checkpointBytes: Buffer.byteLength(JSON.stringify(checkpoint)),
+    ledgerEntryCount: 1,
+    pending: {
+      kind: "user_question",
+      interactionId: interaction.interactionId,
+      version: 0,
+    },
+  });
+  assert.equal(runView.ownedByCaller, true);
+  assert.deepEqual(JSON.parse(await backend.agentRunReadResumeState({ runId })), {
+    ...runState(1, "waiting_user"),
+    ownedByCaller: true,
+    checkpointStep: 1,
+    checkpointDigest: digest,
+    checkpoint,
+    ledger: [ledgerEntry],
+  });
+
+  const secret = "引数の値の印";
+  for (const read of ["agentRunGetRunView", "agentRunReadResumeState"]) {
+    for (const payload of [{ runId, owner: secret }, { runId: [secret] }, [secret]]) {
+      await assert.rejects(backend[read](payload), (error) => {
+        assert.match(error.message, /AgentRun の読み取り引数が不正です/);
+        assert.equal(error.message.includes(secret), false);
+        return true;
+      });
+    }
+  }
+
+  // 本文を壊す試験用の書込みは Native の SQLite 接続と別プロセスで行う。
+  execFileSync(process.execPath, [
+    "--no-warnings",
+    "-e",
+    `
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1]);
+      db.prepare("UPDATE agent_runs SET checkpoint=? WHERE run_id=?")
+        .run("壊れた本文の印", process.argv[2]);
+      db.close();
+    `,
+    join(root, "workspace", "grimodex.db"),
+    runId,
+  ]);
+  await assert.rejects(backend.agentRunReadResumeState({ runId }), (error) => {
+    assert.match(error.message, /AGENT_RUN_CHECKPOINT_INVALID/);
+    assert.equal(error.message.includes("壊れた本文の印"), false);
+    assert.equal(error.message.includes(runId), false);
+    return true;
+  });
+  await backend.agentRunAnswer({
+    runId,
+    interactionId: interaction.interactionId,
+    runVersion: 1,
+    interactionVersion: 0,
+    resolution: "回答",
+  });
+  await backend.agentRunFinishWithoutMessages({
+    runId,
+    expectedVersion: 2,
+    target: "user_stop",
+  });
+  await assert.rejects(backend.agentRunReadResumeState({ runId }), /AGENT_RUN_TERMINAL/);
+  assert.equal(
+    JSON.parse(await backend.agentRunGetRunView({ runId })).status,
+    "cancelled",
+  );
+});
+
+test("AgentRun の他 owner の実行中の再開状態を拒否する", async (t) => {
+  const root = tempRoot();
+  const observer = await openWorkspace(t, root);
+  await withOwnerProcess(root, "agentRunGetStatus", { runId }, async () => {
+    const lockDir = join(root, "workspace", ".grimodex", "agent-run-owners");
+    const before = readdirSync(lockDir);
+    const view = JSON.parse(await observer.agentRunGetRunView({ runId }));
+    assert.equal(view.ownedByCaller, false);
+    await assert.rejects(
+      observer.agentRunReadResumeState({ runId }),
+      /AGENT_RUN_OWNER_MISMATCH/,
+    );
+    assert.deepEqual(readdirSync(lockDir), before);
+  });
 });
 
 test("AgentRun starts, answers a question, and completes finalization", async (t) => {

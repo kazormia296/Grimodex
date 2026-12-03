@@ -172,6 +172,325 @@ fn ledger_entry(id: &str) -> LedgerEntry {
     }
 }
 
+fn 読み取り前後の状態(db: &Database) -> impl PartialEq {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare("SELECT * FROM agent_runs ORDER BY run_id")?;
+        let column_count = stmt.column_count();
+        let runs = stmt
+            .query_map([], |row| {
+                (0..column_count)
+                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((crate::read_db_clock(conn)?, runs))
+    })
+    .expect("書込み時計と全 Run を取得")
+}
+
+#[test]
+fn 概要は本文を含まずバイト数と全欄を返す() {
+    let db = current_schema_memory().expect("スキーマ");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("開始");
+    agent_runs::append_tool_calls(
+        &db,
+        "r",
+        "owner",
+        vec![LedgerEntry {
+            canonical_args: json!({"body": "台帳の印"}),
+            ..ledger_entry("tool")
+        }],
+    )
+    .expect("台帳");
+    let checkpoint = json!({"body": "チェックポイントの印"});
+    let checkpoint_bytes = checkpoint.to_string().len();
+    assert!(checkpoint_bytes > checkpoint.to_string().chars().count());
+    agent_runs::write_checkpoint(&db, "r", "owner", 2, &checkpoint, "digest")
+        .expect("チェックポイント");
+    agent_runs::open_user_question(
+        &db,
+        &OpenQuestion {
+            interaction_id: "q",
+            run_id: "r",
+            owner: "owner",
+            expected_version: 0,
+            execution_id: EXECUTION_ID,
+            tool_call_id: "tool",
+            args_digest: "digest",
+            request: "質問文の印",
+        },
+    )
+    .expect("質問");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "UPDATE agent_runs SET origin_assistant_message_id='assistant-message',
+                    finalizing_target_status='completed',finalizing_target_reason='completed',
+                    resume_block_detail='endpoint_changed',
+                    activity_at='2026-12-03 00:00:01',created_at='2026-12-03 00:00:00'
+              WHERE run_id='r';
+             UPDATE agent_run_interactions SET version=3 WHERE interaction_id='q';
+             INSERT INTO chat_messages (id,session_id,role,content)
+                VALUES ('user-message','s','user','作者の発言の印');",
+        )?;
+        Ok(())
+    })
+    .expect("固定値を準備");
+    let before = 読み取り前後の状態(&db);
+    let status_before = agent_runs::get_run_status(&db, "r").expect("既存の状態");
+    let unfinished_before =
+        agent_runs::get_unfinished_run_for_session(&db, "s").expect("既存の未完了の回");
+    let view = agent_runs::get_run_view(&db, "r", Some("owner"))
+        .expect("概要を読む")
+        .expect("概要が存在する");
+    let wire = serde_json::to_value(view).expect("概要を JSON にする");
+    let encoded = wire.to_string();
+    for marker in [
+        "チェックポイントの印",
+        "台帳の印",
+        "質問文の印",
+        "作者の発言の印",
+    ] {
+        assert!(!encoded.contains(marker), "概要に本文が混入した");
+    }
+    assert_eq!(
+        wire,
+        json!({
+            "runId": "r",
+            "projectId": "p",
+            "chatSessionId": "s",
+            "status": "waiting_user",
+            "version": 1,
+            "resumable": true,
+            "terminalReason": null,
+            "interruptReason": null,
+            "notResumableReason": null,
+            "resumeBlockDetail": "endpoint_changed",
+            "finalizingTargetReason": "completed",
+            "ownedByCaller": true,
+            "turnId": "turn",
+            "route": "legacy",
+            "mastraMemoryTurn": false,
+            "originUserMessageId": "user-message",
+            "originAssistantMessageId": "assistant-message",
+            "modelProviderId": "provider",
+            "modelId": "model",
+            "endpointHash": "endpoint-hash",
+            "activityAt": "2026-12-03 00:00:01",
+            "createdAt": "2026-12-03 00:00:00",
+            "finalizingTargetStatus": "completed",
+            "checkpointStep": 2,
+            "checkpointBytes": checkpoint_bytes,
+            "ledgerEntryCount": 1,
+            "pending": {"kind": "user_question", "interactionId": "q", "version": 3},
+        })
+    );
+    assert!(agent_runs::get_run_view(&db, "不存在の回", None)
+        .expect("存在しない回を読む")
+        .is_none());
+    assert_eq!(
+        agent_runs::get_run_status(&db, "r").expect("状態を再読"),
+        status_before
+    );
+    assert_eq!(
+        agent_runs::get_unfinished_run_for_session(&db, "s").expect("未完了の回を再読"),
+        unfinished_before
+    );
+    assert!(
+        読み取り前後の状態(&db) == before,
+        "概要の読み取りで状態が変わった"
+    );
+}
+
+#[test]
+fn 再開状態は回の状態と呼び手の所有権を照合する() {
+    let db = current_schema_memory().expect("スキーマ");
+    let cases = [
+        ("running", None),
+        ("waiting_user", None),
+        ("waiting_approval", None),
+        ("finalizing", None),
+        ("interrupted", None),
+        ("completed", Some("completed")),
+        ("failed", Some("provider_error")),
+        ("cancelled", Some("user_stop")),
+        ("discarded", Some("discarded_by_author")),
+    ];
+    seed(&db, &cases.map(|(status, _)| status));
+    let checkpoint = json!({"body": "再開本文"});
+    let ledger = serde_json::to_value([ledger_entry("tool")]).expect("台帳の wire");
+    for (status, terminal_reason) in cases {
+        agent_runs::start_run(&db, &start(status, status, "owner")).expect("開始");
+        record_tools(&db, status, "owner", &["tool"]);
+        agent_runs::write_checkpoint(&db, status, "owner", 2, &checkpoint, "digest")
+            .expect("チェックポイント");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE agent_runs SET status=?1,terminal_reason=?2,version=7,
+                        finalizing_target_status='completed',finalizing_target_reason='completed',
+                        origin_assistant_message_id='assistant-message',activity_at='2026-12-03 00:00:01'
+                  WHERE run_id=?1",
+                rusqlite::params![status, terminal_reason],
+            )?;
+            Ok(())
+        })
+        .expect("状態を準備");
+    }
+    let before = 読み取り前後の状態(&db);
+    let status_before = agent_runs::get_run_status(&db, "running").expect("既存の状態");
+    for (status, terminal_reason) in cases {
+        for caller in [Some("owner"), Some("other"), None] {
+            let owned = caller == Some("owner");
+            let result = agent_runs::read_resume_state(&db, status, caller);
+            let error = if terminal_reason.is_some() {
+                Some("AGENT_RUN_TERMINAL")
+            } else if status != "interrupted" && !owned {
+                Some("AGENT_RUN_OWNER_MISMATCH")
+            } else {
+                None
+            };
+            if let Some(code) = error {
+                let Err(error) = result else {
+                    panic!("{status} の読み取りを拒否しなかった");
+                };
+                assert_eq!(
+                    error.to_string(),
+                    code,
+                    "{status} / 呼び手が owner: {owned}"
+                );
+            } else {
+                let actual = serde_json::to_value(result.expect("再開状態を読む"))
+                    .expect("再開状態を JSON にする");
+                assert_eq!(
+                    actual,
+                    json!({
+                        "runId": status, "status": status, "version": 7, "ownedByCaller": owned,
+                        "checkpointStep": 2, "checkpointDigest": "digest",
+                        "checkpoint": checkpoint, "ledger": ledger,
+                    })
+                );
+            }
+        }
+    }
+    assert_eq!(
+        agent_runs::read_resume_state(&db, "不存在の回", None)
+            .err()
+            .expect("存在しない回を拒否")
+            .to_string(),
+        "AGENT_RUN_NOT_FOUND"
+    );
+    assert_eq!(
+        agent_runs::get_run_status(&db, "running").expect("状態を再読"),
+        status_before
+    );
+    assert!(
+        読み取り前後の状態(&db) == before,
+        "再開状態の読み取りで状態が変わった"
+    );
+}
+
+#[test]
+fn 壊れたチェックポイントのエラーに値を含めない() {
+    let db = current_schema_memory().expect("スキーマ");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("回の印", "s", "owner")).expect("開始");
+    db.with_conn(|conn| {
+        conn.execute("UPDATE agent_runs SET checkpoint='壊れた本文の印'", [])?;
+        Ok(())
+    })
+    .expect("壊れた JSON を準備");
+    assert_eq!(
+        format!(
+            "{:#}",
+            agent_runs::read_resume_state(&db, "回の印", Some("owner"))
+                .err()
+                .expect("壊れた JSON を拒否")
+        ),
+        "AGENT_RUN_CHECKPOINT_INVALID"
+    );
+}
+
+#[test]
+fn 終端と写しとマストラの概要および再開状態を読む() {
+    let db = current_schema_memory().expect("スキーマ");
+    seed(&db, &["copy", "terminal", "mastra"]);
+    agent_runs::start_run(&db, &start("copy", "copy", "owner")).expect("開始");
+    record_tools(&db, "copy", "owner", &["tool"]);
+    agent_runs::write_checkpoint(&db, "copy", "owner", 3, &json!({"body": "本文"}), "digest")
+        .expect("チェックポイント");
+    agent_runs::start_run(&db, &start("terminal", "terminal", "owner")).expect("開始");
+    agent_runs::finish_run_without_messages(&db, "terminal", "owner", 0, TerminalOutcome::UserStop)
+        .expect("終端");
+    db.with_conn_mut(agent_runs::scrub_snapshot_copy_on_connection)
+        .expect("写しの本文を消去");
+    agent_runs::start_run(
+        &db,
+        &RunStart {
+            route: RunRoute::Mastra,
+            mastra_memory_turn: true,
+            ..start("mastra", "mastra", "owner")
+        },
+    )
+    .expect("マストラの回を開始");
+    record_tools(&db, "mastra", "owner", &["tool"]);
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE agent_runs SET resumable=1,not_resumable_reason=NULL,
+                    checkpoint='マストラの本文の印',checkpoint_step=3,checkpoint_digest='mastra-digest'
+              WHERE run_id='mastra'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("以前のマストラ行を準備");
+
+    for (id, status, reason, step, digest) in [
+        ("copy", "interrupted", "restored_from_copy", 0, None),
+        (
+            "mastra",
+            "running",
+            "route_unsupported",
+            3,
+            Some("mastra-digest"),
+        ),
+    ] {
+        let view = serde_json::to_value(
+            agent_runs::get_run_view(&db, id, None)
+                .expect("概要を読む")
+                .expect("概要が存在する"),
+        )
+        .expect("概要を JSON にする");
+        assert_eq!(view["status"], status);
+        assert_eq!(view["resumable"], false);
+        assert_eq!(view["notResumableReason"], reason);
+        assert_eq!(view["checkpointStep"], step);
+        assert_eq!(view["ownedByCaller"], false);
+        assert_eq!(view["mastraMemoryTurn"], id == "mastra");
+        assert!(view["pending"].is_null());
+        if id == "copy" {
+            assert_eq!(view["checkpointBytes"], 0);
+            assert_eq!(view["interruptReason"], "copied_snapshot");
+        }
+        let resume = serde_json::to_value(
+            agent_runs::read_resume_state(&db, id, Some("owner")).expect("再開状態を読む"),
+        )
+        .expect("再開状態を JSON にする");
+        assert_eq!(resume["checkpoint"], json!(null));
+        assert_eq!(resume["ledger"], json!([]));
+        assert_eq!(resume["checkpointStep"], step);
+        assert_eq!(resume["checkpointDigest"], json!(digest));
+    }
+    let terminal = serde_json::to_value(
+        agent_runs::get_run_view(&db, "terminal", None)
+            .expect("終端の概要を読む")
+            .expect("終端行が存在する"),
+    )
+    .expect("終端の概要を JSON にする");
+    assert_eq!(terminal["status"], "cancelled");
+    assert_eq!(terminal["terminalReason"], "user_stop");
+    assert_eq!(terminal["checkpointBytes"], 0);
+}
+
 pub(crate) fn record_tools(db: &Database, run_id: &str, owner: &str, ids: &[&str]) {
     agent_runs::append_tool_calls(
         db,
