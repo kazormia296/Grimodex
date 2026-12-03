@@ -289,6 +289,7 @@ function toCompletionTarget(entry: CodexEntry): CodexMatchRow {
     aliases: entry.aliases,
     excludedAliases: entry.excludedAliases,
     readings: entry.readings,
+    contextMode: entry.contextMode,
   };
 }
 
@@ -299,7 +300,8 @@ function sameCompletionTarget(a: CodexMatchRow, b: CodexMatchRow): boolean {
     a.type === b.type &&
     a.aliases === b.aliases &&
     a.excludedAliases === b.excludedAliases &&
-    a.readings === b.readings
+    a.readings === b.readings &&
+    a.contextMode === b.contextMode
   );
 }
 

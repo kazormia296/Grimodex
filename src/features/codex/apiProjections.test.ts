@@ -65,18 +65,27 @@ beforeAll(async () => {
 });
 
 describe("listCodexMatchTargets", () => {
-  it("ローカル照合用の軽量列だけを返す (icon/notes/content を含まない)", async () => {
+  it("基本設定の露出モードを含む軽量列だけを返す", async () => {
     const rows = await listCodexMatchTargets(PROJECT_A);
     const alice = rows.find((r) => r.id === "m10-alice");
     expect(alice).toBeDefined();
     expect(Object.keys(alice!).sort()).toEqual(
-      ["aliases", "excludedAliases", "id", "name", "readings", "type"].sort(),
+      [
+        "aliases",
+        "contextMode",
+        "excludedAliases",
+        "id",
+        "name",
+        "readings",
+        "type",
+      ].sort(),
     );
     expect(alice!.name).toBe("アリス");
     expect(alice!.type).toBe("character");
     expect(alice!.aliases).toBe('["ありす"]');
     expect(alice!.excludedAliases).toBe('["蟻巣"]');
     expect(alice!.readings).toBe('{"アリス":["ありす"]}');
+    expect(alice).toHaveProperty("contextMode", "always");
   });
 
   it("project / type スコープが効く", async () => {

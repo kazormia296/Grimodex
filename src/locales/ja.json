@@ -4339,6 +4339,8 @@
     "accept": "反映",
     "reject": "破棄",
     "generateFailed": "生成に失敗しました",
+    "entryBodyHidden": "基本設定が「AI から除外」（hidden）の項目の本文は AI に送れません。AI に直させたいときは、項目の設定で「AI から除外」を一時的に外してください。",
+    "entryVisibilityUnavailable": "項目の AI 露出設定を確認できないため、本文を送れません。項目一覧の読み込みが終わっていない可能性があります。少し待つか、プロジェクトを開き直してください。",
     "phaseBodyHidden": "hidden の Phase の本文は AI に送れません。AI に直させたいときは、hidden を一時的に外してください。",
     "phaseBodyInheritedHidden": "この Phase の本文は、hidden（または AI への露出設定を確認できない）Phase から引き継いでいるため、AI に送れません。AI に直させたいときは、引き継ぎ元の Phase の hidden を一時的に外してください。",
     "phaseVisibilityUnavailable": "Phase の AI 露出設定を確認できないため、本文を送れません。",

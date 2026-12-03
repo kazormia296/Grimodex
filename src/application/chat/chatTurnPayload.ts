@@ -9,6 +9,7 @@ import {
   TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
 } from "@/features/ai-context/finalizeTurnPayload";
 import {
+  contextWindowUsageFromError,
   contextWindowUsageFromTurnPayloadUsage,
   createContextWindowUsage,
   type ContextWindowUsage,
@@ -33,7 +34,12 @@ import {
   type ResolvedChatTurnRoute,
 } from "@/features/chat/turn/resolveTurnRoute";
 
-export { TURN_PAYLOAD_SAFETY_MARGIN_TOKENS };
+export { buildAgentPayloadMessages } from "./chatAgentPayloadMessages";
+export {
+  contextWindowUsageFromError,
+  stripToolProtocol,
+  TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
+};
 
 /**
  * 会話履歴を CLI に渡す単一プロンプトに平坦化する。

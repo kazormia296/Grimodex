@@ -45,6 +45,7 @@ vi.mock("@/db/client", async () => {
 });
 
 import { toast } from "sonner";
+import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { DocumentKey } from "../document/documentKey";
 import type { InlineAiContext } from "./inlineAiTypes";
@@ -345,7 +346,21 @@ describe("編集中の本文のインライン AI 送信", () => {
   } as const;
   const body = "編集中の本文ヴェイル";
 
+  beforeEach(() => {
+    useCodexStore.setState({
+      completionTargets: ENTRIES.map(({ id, name, contextMode }) => ({
+        id,
+        name,
+        type: "character",
+        aliases: null,
+        excludedAliases: null,
+        contextMode,
+      })),
+    });
+  });
+
   afterEach(() => {
+    useCodexStore.setState({ completionTargets: [] });
     usePhaseStore.setState({ phasesByEntry: {} });
     vi.restoreAllMocks();
   });
@@ -409,7 +424,7 @@ describe("編集中の本文のインライン AI 送信", () => {
 
   it.each([
     ["公開 Phase", phaseKey, "mentioned"],
-    ["base 本文", { kind: "codex", id: "b", phaseId: null }, undefined],
+    ["base 本文", { kind: "codex", id: "c", phaseId: null }, undefined],
     ["場面", { kind: "tree", id: "scene-1", storage: "database" }, undefined],
   ] as const)("%s では編集中の本文を送る", async (_label, key, mode) => {
     const { send, messages } = await submit(key, mode);

@@ -699,6 +699,19 @@ describe("runRoleInference (C-7)", () => {
       contextModeOverride: "mentioned",
     } as CodexEntryPhase;
     const previousPhases = usePhaseStore.getState().phasesByEntry;
+    const { completionTargets } = useCodexStore.getState();
+    useCodexStore.setState({
+      completionTargets: [
+        {
+          id: documentKey.id,
+          name: "項目",
+          type: "character",
+          aliases: null,
+          excludedAliases: null,
+          contextMode: "always",
+        },
+      ],
+    });
     usePhaseStore.setState({ phasesByEntry: { entry: [phase] } });
     auditMocks.complete.mockImplementationOnce(async () => {
       usePhaseStore.setState({
@@ -717,6 +730,7 @@ describe("runRoleInference (C-7)", () => {
       expect(inferMentionRolesMock).not.toHaveBeenCalled();
     } finally {
       editor.destroy();
+      useCodexStore.setState({ completionTargets });
       usePhaseStore.setState({ phasesByEntry: previousPhases });
     }
   });
