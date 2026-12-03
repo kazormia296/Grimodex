@@ -911,7 +911,9 @@ function sameFileStat(a: CliFileStat, b: CliFileStat): boolean {
   );
 }
 
-async function defaultHashFile(candidate: string): Promise<string | null> {
+export async function defaultHashFile(
+  candidate: string,
+): Promise<string | null> {
   return new Promise((resolve) => {
     const hash = createHash("sha256");
     const stream = createReadStream(candidate);
