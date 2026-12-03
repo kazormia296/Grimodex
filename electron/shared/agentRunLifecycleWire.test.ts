@@ -49,9 +49,10 @@ const otherWords = [
   "project_switch",
   "workspace_switch",
   "window_close",
+  "abandoned",
 ] as const;
 
-it("keeps finalizing and closed words distinct in the request type", () => {
+it("要求型で finalizing と closed の語を区別する", () => {
   expectTypeOf<
     Extract<AgentRunNotifyRequest, { event: "finalizing" }>["word"]
   >().toEqualTypeOf<(typeof savingWords)[number]>();
@@ -198,7 +199,7 @@ describe("agent_run_notify request", () => {
     }
   });
 
-  it.each(otherWords)("accepts %s only for closed", (word) => {
+  it.each(otherWords)("%s を closed 専用の語として受け付ける", (word) => {
     expect(parseAgentRunNotifyRequest({ ...finalizing, word })).toEqual({
       ok: false,
     });

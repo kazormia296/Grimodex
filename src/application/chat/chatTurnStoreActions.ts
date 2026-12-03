@@ -651,6 +651,7 @@ export function createChatTurnStoreActions(
           getMessages: () => get().messages,
           assertCurrent: assertTurnAuthority,
           writeGuards: [capturedWorkspaceIsCurrent, capturedProjectIsCurrent],
+          onAbandoned: () => agentRun?.abandoned(sendControl.stopCause),
           debugLog,
           errorDetail,
         });
@@ -1244,12 +1245,11 @@ export function createChatTurnStoreActions(
               : lastMsg;
           // 表示先から消えた返信は保存用に復元する。
           // 使用量と題名の確定には、従来どおり表示中の行を使う。
-          const terminalWord = agentRun?.terminalWordForLoop(
-            agentLoopResult,
-            stoppedAgentTurnCanFinalize ? sendControl.stopCause : undefined,
-          );
           await recovery.persistAgentTurn({
-            ...(terminalWord && { terminalWord }),
+            terminalWord: agentRun?.terminalWordForLoop(
+              agentLoopResult,
+              sendControl,
+            ),
             sessionId: sessionIdForPersist,
             userMetadata,
             promptSnapshot,

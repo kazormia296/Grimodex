@@ -384,26 +384,27 @@ describe("AgentRun recovery hooks", () => {
     expect(args.persistCompletedTurn).not.toHaveBeenCalled();
   });
 
-  it.each(["author_stop", undefined] as const)(
-    "saves a recorded stop for %s",
-    async (cause) => {
+  it.each([
+    [
+      "author_stop",
+      ["finalizing:author_stop", "save user", "save assistant", "finalized"],
+    ],
+    [undefined, ["save user", "save assistant", "closed:abandoned"]],
+  ] as const)(
+    "停止理由が %s の回では既存の行を保存し、対応する通知を送る",
+    async (cause, expected) => {
       const { recovery, events, stoppedArgs } = setupAgentRunRecovery();
       expect(
         await recovery.finalizeStoppedAgentTurnAfterTransport(
           stoppedArgs(cause),
         ),
       ).toBe(true);
-      expect(events).toEqual([
-        "finalizing:author_stop",
-        "save user",
-        "save assistant",
-        "finalized",
-      ]);
+      expect(events).toEqual(expected);
     },
   );
 
   it.each(switching)(
-    "saves an unrecorded %s as an author stop",
+    "記録を確認できない %s の回では既存の行を保存し、切替の語で閉じる",
     async (cause) => {
       const { recovery, events, stoppedArgs } = setupAgentRunRecovery(false);
       expect(
@@ -412,10 +413,9 @@ describe("AgentRun recovery hooks", () => {
         ),
       ).toBe(true);
       expect(events).toEqual([
-        "finalizing:author_stop",
         "save user",
         "save assistant",
-        "finalized",
+        `closed:${cause}`,
       ]);
     },
   );

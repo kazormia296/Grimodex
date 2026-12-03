@@ -8,6 +8,7 @@ import type { ThinkingParams } from "@/features/chat/agent/modelLimits";
 import type * as chatApi from "@/features/chat/chatApi";
 import type { RolePathModel } from "@/features/chat/modelRouting";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import { AgentRunCancelledBeforeTransport } from "./agentRunTerminalWord";
 import type { StartAgentRun } from "./agentRunTurnWiring";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import {
@@ -114,7 +115,7 @@ export function createAgentSendToLLM(
     if (startAgentRun) {
       await startAgentRun(overrides, turnRoute);
       if (!deps.canScheduleQuiescenceMutation() || deps.shouldAbortTurn()) {
-        throw new Error("CHAT_TURN_CANCELLED_BEFORE_TRANSPORT");
+        throw new AgentRunCancelledBeforeTransport();
       }
     }
     const response = await chatApi.sendAgentMessage(
