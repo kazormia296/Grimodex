@@ -53,7 +53,7 @@ export async function generateInlineAi(
     { role: "user", content: buildUserPrompt(command, context, lang) },
   ];
 
-  if (documentKey?.kind === "codex" && documentKey.phaseId !== null) {
+  if (documentKey?.kind === "codex") {
     bindInlineAiPrompt(messages, documentKey);
   }
 

@@ -606,6 +606,9 @@ function seed(kind: Kind) {
   if (kind === "codex") {
     useCodexStore.setState({
       entries: [row as unknown as CodexEntry],
+      completionTargets: [
+        { ...(row as Record<string, unknown>), contextMode: "always" },
+      ] as never,
       selectedEntry: row as unknown as CodexEntry,
     });
   } else if (kind === "snippet") {

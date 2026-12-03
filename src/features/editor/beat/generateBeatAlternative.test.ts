@@ -173,6 +173,7 @@ describe("generateBeatAlternative", () => {
       workspaceSwitchInProgress: false,
     });
     useCodexStore.setState({ entries: [] });
+    setBaseMode("always");
     usePhaseStore.setState({ phasesByEntry: {} });
     useAiSettingsStore.setState({ settings: null });
     seedWritableProject();
@@ -184,6 +185,18 @@ describe("generateBeatAlternative", () => {
     phaseId: "phase",
   } as const;
   const phaseContext = { sceneId: "entry", documentKey: phaseDocument };
+
+  function setBaseMode(contextMode: string) {
+    const target = {
+      id: phaseDocument.id,
+      name: "項目",
+      type: "character",
+      aliases: null,
+      excludedAliases: null,
+      contextMode,
+    };
+    useCodexStore.setState({ completionTargets: [target] });
+  }
 
   function setPhaseMode(contextModeOverride: string) {
     usePhaseStore.setState({
@@ -212,10 +225,25 @@ describe("generateBeatAlternative", () => {
     };
   }
 
-  it.each(["hidden", "unknown", "unloaded"])(
-    "Phase のビート生成は %s なら監査の前に止まる",
-    async (mode) => {
-      if (mode !== "unloaded") setPhaseMode(mode);
+  it.each([
+    ["Phase が hidden", "hidden", "inlineAi.phaseBodyHidden"],
+    [
+      "Phase の露出モードが不明",
+      "unknown",
+      "inlineAi.phaseVisibilityUnavailable",
+    ],
+    ["Phase が未ロード", undefined, "inlineAi.phaseVisibilityUnavailable"],
+    [
+      "基本設定が hidden で Phase が公開",
+      "mentioned",
+      "inlineAi.entryBodyHidden",
+      "hidden",
+    ],
+  ])(
+    "%s のときはビート生成でプロバイダーを呼び出さない",
+    async (_label, phaseMode, key, baseMode?: string) => {
+      if (baseMode !== undefined) setBaseMode(baseMode);
+      if (phaseMode !== undefined) setPhaseMode(phaseMode);
       const notify = vi.spyOn(toast, "info");
       const dispose = renderPhaseBeat();
       try {
@@ -229,10 +257,6 @@ describe("generateBeatAlternative", () => {
             notify.mock.calls.length + invokeMock.mock.calls.length,
           ).toBeGreaterThan(0),
         );
-        const key =
-          mode === "hidden"
-            ? "inlineAi.phaseBodyHidden"
-            : "inlineAi.phaseVisibilityUnavailable";
         expect(notify).toHaveBeenCalledWith(i18next.t(key), { id: key });
         expect(auditMocks.begin).not.toHaveBeenCalled();
         expect(invokeMock).not.toHaveBeenCalled();

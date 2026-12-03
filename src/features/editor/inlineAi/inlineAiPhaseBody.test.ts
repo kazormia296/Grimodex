@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
@@ -17,8 +18,23 @@ import {
 } from "./inlineAiPhaseBody";
 
 const documentKey = { kind: "codex", id: "entry", phaseId: "P" } as const;
+const baseKey = { ...documentKey, phaseId: null };
+const matchTarget = {
+  id: documentKey.id,
+  name: "項目",
+  type: "character",
+  aliases: null,
+  excludedAliases: null,
+};
 const timestamp = "2026-01-01T00:00:00.000Z";
 const inheritedHiddenToast = "inlineAi.phaseBodyInheritedHidden";
+const entryHiddenToast = "inlineAi.entryBodyHidden";
+const entryUnavailableToast = "inlineAi.entryVisibilityUnavailable";
+
+function setBaseMode(contextMode: string) {
+  const target = { ...matchTarget, contextMode };
+  useCodexStore.setState({ completionTargets: [target] });
+}
 
 function scene(id: string, sortOrder: string): TreeNodeData {
   return {
@@ -94,11 +110,69 @@ function expectAllowed(key: DocumentKey = documentKey) {
 }
 
 afterEach(() => {
+  useCodexStore.setState({ completionTargets: [] });
   usePhaseStore.setState(usePhaseStore.getInitialState());
   vi.restoreAllMocks();
 });
 
+describe("インライン AI への項目本文の送信判定", () => {
+  it.each(["hidden", "weird"])(
+    "基本設定が %s の項目は base の本文を送れない",
+    (mode) => {
+      setBaseMode(mode);
+      expectBlocked(entryHiddenToast, baseKey);
+    },
+  );
+
+  it.each(["always", "mentioned", "suppress"])(
+    "基本設定が %s の項目は base の本文を送れる",
+    (mode) => {
+      setBaseMode(mode);
+      expectAllowed(baseKey);
+    },
+  );
+
+  it("ストアに項目がなければ base の本文を送れない", () => {
+    expectBlocked(entryUnavailableToast, baseKey);
+  });
+
+  it("基本設定の露出モードが未設定なら base の本文を送れない", () => {
+    useCodexStore.setState({ completionTargets: [matchTarget] });
+    expectBlocked(entryUnavailableToast, baseKey);
+  });
+
+  it("基本設定が hidden なら公開 Phase 自身の本文も送れない", () => {
+    setBaseMode("hidden");
+    setPhases({ ...publicPhase, contentOverride: "自身の本文" });
+    expectBlocked(entryHiddenToast);
+  });
+
+  it("基本設定が hidden なら Phase が継承した本文も送れない", () => {
+    setBaseMode("hidden");
+    setPhases({ ...publicPhase, contextModeOverride: null });
+    expectBlocked(entryHiddenToast);
+  });
+
+  it("基本設定と Phase がともに hidden なら基本設定の通知を出す", () => {
+    setBaseMode("hidden");
+    setPhases({ ...publicPhase, contextModeOverride: "hidden" });
+    expectBlocked(entryHiddenToast);
+  });
+
+  it.each([
+    ["場面", { kind: "tree", id: "scene-1", storage: "database" }],
+    ["スニペット", { kind: "snippet", id: "snippet-1" }],
+    ["年表イベント", { kind: "chronicle-event", id: "event-1" }],
+  ] as const)("ストアに項目がなくても%sの本文を送れる", (_label, key) => {
+    expectAllowed(key);
+  });
+});
+
 describe("インライン AI への Phase 本文の送信判定", () => {
+  beforeEach(() => {
+    setBaseMode("always");
+  });
+
   it("読み込んだ本文の出所を未記録、項目のベース、Phase の ID に区別する", () => {
     const key = documentKeyFromBinding(documentKey);
 
@@ -113,6 +187,11 @@ describe("インライン AI への Phase 本文の送信判定", () => {
     expect(
       readLoadedPhaseBodySource(documentKeyFromBinding(documentKey)),
     ).toBeUndefined();
+  });
+
+  it("基本設定も Phase も公開なら Phase の本文を送れる", () => {
+    setPhases({ ...publicPhase, contentOverride: "自身の本文" });
+    expectAllowed();
   });
 
   it.each([
