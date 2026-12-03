@@ -86,7 +86,7 @@ T12 の固定費は、起案の見立てを使わず、今の経路で測る。
 ### DR-HSR-9：trigger の SQL の正本と、固定の仕方
 
 - 正本は `grimodex-core` の `workspace_schema.rs`。移行はこの文字列で作る。
-- checkpoint は、空白で区切った語の並びで比べる。生成した契約と、Web Editor の取り込みが作り直す物は、
+- checkpoint は、ASCII の空白で区切った語の並びで比べる（SQLite の区切り方に合わせる）。生成した契約と、Web Editor の取り込みが作り直す物は、
   同じ文を 1 行で持つため。大文字小文字は区別する（`WHEN` の接頭辞の範囲が区別するため）。
 - 復元の静的走査（`restore_links/tests.rs`）は `grimodex-db/src` だけを読む。trigger の本体の `UPDATE` は、
   別の試験で全文を固定する（起案 T18 (i) の読み替え）。

@@ -222,10 +222,11 @@ pub fn has_change_events_scene_ref_capture_trigger(conn: &Connection) -> anyhow:
         .optional()?;
     // Compare word by word: the generated schema contract, and the objects an
     // import rebuilds from it, lay the same statement out on one line. Case
-    // stays significant, because the park range in the WHEN clause is.
+    // stays significant, because the park range in the WHEN clause is. Only
+    // ASCII whitespace separates words, as it does for SQLite.
     Ok(actual.is_some_and(|sql| {
-        sql.split_whitespace()
-            .eq(CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL.split_whitespace())
+        sql.split_ascii_whitespace()
+            .eq(CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL.split_ascii_whitespace())
     }))
 }
 
@@ -937,9 +938,7 @@ fn has_chronicle_date_migration_table(conn: &Connection) -> anyhow::Result<bool>
         return Ok(false);
     }
     let columns = table_columns(conn, table)?;
-    Ok(columns
-        .iter()
-        .all(|c| c.not_null && c.declared_type == "TEXT")
+    Ok(columns.iter().all(|c| c.not_null && c.declared_type == "TEXT")
         && columns
             .iter()
             .map(|c| (c.name.as_str(), c.primary_key))
@@ -1116,9 +1115,7 @@ fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
         return Ok(false);
     }
     let run_sql = compact_sql(&table_sql(conn, "agent_runs")?);
-    if !run_sql.contains(&compact_sql(&format!(
-        "mastra_memory_turn {MASTRA_MEMORY_TURN_COLUMN}"
-    ))) {
+    if !run_sql.contains(&compact_sql(&format!("mastra_memory_turn {MASTRA_MEMORY_TURN_COLUMN}"))) {
         return Ok(false);
     }
     let guard: Option<String> = conn.query_row(
@@ -1172,9 +1169,9 @@ fn has_v47_mastra_memory_storage(conn: &Connection) -> anyhow::Result<bool> {
             .any(|column| column.name == name && column.primary_key == 1)
     };
     let required_text = |columns: &[ColumnShape], name: &str| {
-        columns
-            .iter()
-            .any(|column| column.name == name && column.declared_type == "TEXT" && column.not_null)
+        columns.iter().any(|column| {
+            column.name == name && column.declared_type == "TEXT" && column.not_null
+        })
     };
 
     let message_parts = table_columns(conn, "mastra_message_parts")?;
@@ -3553,7 +3550,13 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         let other_case = one_line.replace("__grimodex_", "__GRIMODEX_");
-        for (trigger, expected) in [(one_line, true), (other_case, false)] {
+        // SQLite reads U+00A0 as part of a name, so it does not separate words.
+        let no_break_space = one_line.replacen("OF scene_id ON", "OF scene_id\u{a0} ON", 1);
+        for (trigger, expected) in [
+            (one_line, true),
+            (other_case, false),
+            (no_break_space, false),
+        ] {
             let conn = Connection::open_in_memory().expect("open fixture database");
             conn.execute_batch(
                 "CREATE TABLE tree_nodes (id TEXT PRIMARY KEY);
