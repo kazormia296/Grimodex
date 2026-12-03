@@ -166,10 +166,12 @@ fn existing_request_result(
     conn: &Connection,
     request_id: &str,
     request_hash: &str,
+    surface: &str,
 ) -> anyhow::Result<Option<WriteResult>> {
     let row = conn
         .query_row(
-            "SELECT uj.entity_id, uj.result_version, uj.change_event_uid, ce.payload
+            "SELECT uj.surface, uj.entity_id, uj.result_version,
+                    uj.change_event_uid, ce.payload
              FROM undo_journal uj
              LEFT JOIN change_events ce
                ON ce.project_id = uj.project_id
@@ -179,16 +181,22 @@ fn existing_request_result(
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((entity_id, version, change_event_uid, payload)) = row else {
+    let Some((journal_surface, entity_id, version, change_event_uid, payload)) = row else {
         return Ok(None);
     };
+    if surface == "mcp" && journal_surface != "mcp" {
+        anyhow::bail!(
+            "AGENT_FORESHADOW_CREATE_IDEMPOTENCY_CONFLICT: request id reused with different payload"
+        );
+    }
     let stored_hash = payload
         .as_deref()
         .map(serde_json::from_str::<serde_json::Value>)
@@ -224,7 +232,7 @@ fn existing_update_request_result(
 ) -> anyhow::Result<Option<WriteResult>> {
     let row = conn
         .query_row(
-            "SELECT uj.project_id, uj.entity_id, uj.result_version,
+            "SELECT uj.project_id, uj.surface, uj.entity_id, uj.result_version,
                     uj.change_event_uid, ce.payload
                FROM undo_journal uj
                LEFT JOIN change_events ce
@@ -236,14 +244,16 @@ fn existing_update_request_result(
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )
         .optional()?;
-    let Some((project_id, entity_id, version, change_event_uid, payload)) = row else {
+    let Some((project_id, journal_surface, entity_id, version, change_event_uid, payload)) = row
+    else {
         return Ok(None);
     };
     let stored_hash = payload
@@ -258,6 +268,7 @@ fn existing_update_request_result(
         });
     if project_id != input.project_id
         || entity_id != input.foreshadow_id
+        || (input.surface == "mcp" && journal_surface != "mcp")
         || stored_hash.as_deref() != Some(request_hash)
     {
         anyhow::bail!(
@@ -326,7 +337,9 @@ where
     let result = (|| -> anyhow::Result<WriteResult> {
         if let Some(request_hash) = input.request_hash {
             if let Some(request_id) = input.request_id {
-                if let Some(existing) = existing_request_result(conn, request_id, request_hash)? {
+                if let Some(existing) =
+                    existing_request_result(conn, request_id, request_hash, input.surface)?
+                {
                     return Ok(existing);
                 }
             } else if let Some(existing) = existing_create_result(conn, &input, request_hash)? {
@@ -965,6 +978,76 @@ mod tests {
     }
 
     #[test]
+    fn mcp_replay_rejects_non_mcp_foreshadow_create_receipts() {
+        let conn = setup_conn();
+        let mut manual = create_input("surface-create", "Clue");
+        manual.surface = "manual";
+        manual.request_id = Some("surface-foreshadow-create");
+        manual.request_hash = Some("same-create-hash");
+        let first = tracked_foreshadow_create(&conn, manual).expect("manual foreshadow create");
+
+        let mut manual_retry = create_input("surface-create", "Clue");
+        manual_retry.surface = "manual";
+        manual_retry.request_id = Some("surface-foreshadow-create");
+        manual_retry.request_hash = Some("same-create-hash");
+        let replay = tracked_foreshadow_create(&conn, manual_retry).expect("manual retry");
+        assert_eq!(replay.entity_id, first.entity_id);
+        assert_eq!(replay.version, first.version);
+        assert_eq!(replay.undo_journal_id, first.undo_journal_id);
+
+        let before = (
+            count(&conn, "foreshadows"),
+            count(&conn, "undo_journal"),
+            count(&conn, "change_events"),
+        );
+        let mut mcp_retry = create_input("surface-create", "Clue");
+        mcp_retry.surface = "mcp";
+        mcp_retry.request_id = Some("surface-foreshadow-create");
+        mcp_retry.request_hash = Some("same-create-hash");
+        let error = tracked_foreshadow_create(&conn, mcp_retry)
+            .expect_err("MCP replay must conflict");
+        assert!(format!("{error:#}").contains(
+            "AGENT_FORESHADOW_CREATE_IDEMPOTENCY_CONFLICT: request id reused with different payload"
+        ));
+        assert_eq!(
+            (
+                count(&conn, "foreshadows"),
+                count(&conn, "undo_journal"),
+                count(&conn, "change_events"),
+            ),
+            before
+        );
+        assert_eq!(row_version(&conn, "surface-create"), 0);
+
+        let mut mcp = create_input("surface-create-mcp", "MCP clue");
+        mcp.surface = "mcp";
+        mcp.request_id = Some("surface-foreshadow-create-mcp");
+        mcp.request_hash = Some("same-mcp-create-hash");
+        let first = tracked_foreshadow_create(&conn, mcp).expect("MCP foreshadow create");
+        let mut mcp_retry = create_input("surface-create-mcp", "MCP clue");
+        mcp_retry.surface = "mcp";
+        mcp_retry.request_id = Some("surface-foreshadow-create-mcp");
+        mcp_retry.request_hash = Some("same-mcp-create-hash");
+        let before = (
+            count(&conn, "foreshadows"),
+            count(&conn, "undo_journal"),
+            count(&conn, "change_events"),
+        );
+        let replay = tracked_foreshadow_create(&conn, mcp_retry).expect("MCP retry");
+        assert_eq!(replay.entity_id, first.entity_id);
+        assert_eq!(replay.version, first.version);
+        assert_eq!(replay.undo_journal_id, first.undo_journal_id);
+        assert_eq!(
+            (
+                count(&conn, "foreshadows"),
+                count(&conn, "undo_journal"),
+                count(&conn, "change_events"),
+            ),
+            before
+        );
+    }
+
+    #[test]
     fn create_rolls_back_atomically_on_failure() {
         let conn = setup_conn();
         seed_raw_row(&conn, "f1", "p1", "Existing", 1000);
@@ -1081,6 +1164,130 @@ mod tests {
         assert_eq!(after["version"], 1);
         assert_eq!(base_v, 0);
         assert_eq!(result_v, 1);
+    }
+
+    #[test]
+    fn mcp_replay_rejects_non_mcp_foreshadow_update_receipts() {
+        let conn = setup_conn();
+        seed_raw_row(&conn, "surface-update", "p1", "Original", 1000);
+        let make_input = |surface: &'static str,
+                          foreshadow_id: &'static str,
+                          title: &'static str| {
+            TrackedForeshadowUpdateInput {
+                project_id: "p1",
+                session_id: "sess",
+                surface,
+                foreshadow_id,
+                event_uid: None,
+                patch: ForeshadowPatch {
+                    title: Some(title),
+                    ..Default::default()
+                },
+            }
+        };
+        let first = tracked_foreshadow_update_at_version_with_request_in_tx_hook(
+            &conn,
+            make_input("manual", "surface-update", "Updated"),
+            0,
+            "surface-foreshadow-update",
+            "same-update-hash",
+            |conn, event, _undo_id| {
+                append_change_events_in_tx(conn, "p1", "sess", std::slice::from_ref(event))?;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("manual update");
+        let replay = tracked_foreshadow_update_at_version_with_request_in_tx_hook(
+            &conn,
+            make_input("manual", "surface-update", "Updated"),
+            0,
+            "surface-foreshadow-update",
+            "same-update-hash",
+            |conn, event, _undo_id| {
+                append_change_events_in_tx(conn, "p1", "sess", std::slice::from_ref(event))?;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("manual retry");
+        assert_eq!(replay.entity_id, first.entity_id);
+        assert_eq!(replay.version, first.version);
+        assert_eq!(replay.undo_journal_id, first.undo_journal_id);
+
+        let before = (
+            count(&conn, "foreshadows"),
+            count(&conn, "undo_journal"),
+            count(&conn, "change_events"),
+        );
+        let error = tracked_foreshadow_update_at_version_with_request_in_tx_hook(
+            &conn,
+            make_input("mcp", "surface-update", "Updated"),
+            0,
+            "surface-foreshadow-update",
+            "same-update-hash",
+            |conn, event, _undo_id| {
+                append_change_events_in_tx(conn, "p1", "sess", std::slice::from_ref(event))?;
+                Ok(())
+            },
+        )
+        .expect_err("MCP replay must conflict");
+        assert!(format!("{error:#}").contains(
+            "AGENT_FORESHADOW_UPDATE_IDEMPOTENCY_CONFLICT: request id reused with different payload"
+        ));
+        assert_eq!(
+            (
+                count(&conn, "foreshadows"),
+                count(&conn, "undo_journal"),
+                count(&conn, "change_events"),
+            ),
+            before
+        );
+        assert_eq!(row_version(&conn, "surface-update"), 1);
+
+        seed_raw_row(&conn, "surface-update-mcp", "p1", "Original", 2000);
+        let first = tracked_foreshadow_update_at_version_with_request_in_tx_hook(
+            &conn,
+            make_input("mcp", "surface-update-mcp", "MCP updated"),
+            0,
+            "surface-foreshadow-update-mcp",
+            "same-mcp-update-hash",
+            |conn, event, _undo_id| {
+                append_change_events_in_tx(conn, "p1", "sess", std::slice::from_ref(event))?;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("MCP update");
+        let before = (
+            count(&conn, "foreshadows"),
+            count(&conn, "undo_journal"),
+            count(&conn, "change_events"),
+        );
+        let replay = tracked_foreshadow_update_at_version_with_request_in_tx_hook(
+            &conn,
+            make_input("mcp", "surface-update-mcp", "MCP updated"),
+            0,
+            "surface-foreshadow-update-mcp",
+            "same-mcp-update-hash",
+            |conn, event, _undo_id| {
+                append_change_events_in_tx(conn, "p1", "sess", std::slice::from_ref(event))?;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .expect("MCP update retry");
+        assert_eq!(replay.entity_id, first.entity_id);
+        assert_eq!(replay.version, first.version);
+        assert_eq!(replay.undo_journal_id, first.undo_journal_id);
+        assert_eq!(
+            (
+                count(&conn, "foreshadows"),
+                count(&conn, "undo_journal"),
+                count(&conn, "change_events"),
+            ),
+            before
+        );
     }
 
     #[test]
