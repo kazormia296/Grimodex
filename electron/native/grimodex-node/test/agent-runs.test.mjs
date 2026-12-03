@@ -227,6 +227,117 @@ test("AgentRun の初期チェックポイントを検証して開始と同時�
   });
 });
 
+test("AgentRun の停止の起点は引数を厳密に検証し起点だけを返す", async (t) => {
+  const root = tempRoot();
+  const backend = await openWorkspace(t, root);
+  const lockDir = join(root, "workspace", ".grimodex", "agent-run-owners");
+  const read = { runId, minActivityAgeSecs: 0 };
+  const marker = "エラーに出さない引数の値";
+  for (const payload of [
+    { runId },
+    { ...read, minActivityAgeSecs: -1 },
+    { ...read, minActivityAgeSecs: 0.5 },
+    { ...read, minActivityAgeSecs: marker },
+    { ...read, owner: marker },
+    [runId, 0],
+  ]) {
+    await assert.rejects(backend.agentRunReadFinalizingOrigin(payload), (error) => {
+      assert.match(error.message, /AgentRun の読み取り引数が不正です/);
+      assert.equal(error.message.includes(marker), false);
+      return true;
+    });
+  }
+  await assert.rejects(backend.agentRunReadFinalizingOrigin(read), /AGENT_RUN_NOT_FOUND/);
+  assert.equal(existsSync(lockDir), false);
+
+  const origin = {
+    user: { id: originUserMessageId, content: "依頼文", createdAt: "1", mentionedSceneIds: [] },
+    assistant: { id: "assistant-message-1", createdAt: "2" },
+  };
+  await backend.agentRunStart({
+    ...startPayload,
+    initialCheckpoint: {
+      checkpoint: { v: 1, origin, turn: { marker } },
+      digest: "fixture-checkpoint-digest",
+    },
+  });
+  await backend.agentRunBeginFinalizing({
+    runId,
+    expectedStatus: "running",
+    version: 0,
+    target: "user_stop",
+    assistantMessageId: origin.assistant.id,
+  });
+  const files = readdirSync(lockDir);
+  assert.deepEqual(
+    JSON.parse(await backend.agentRunReadFinalizingOrigin({ ...read, minActivityAgeSecs: 86_400 })),
+    { runId, version: 1, origin },
+  );
+  assert.deepEqual(readdirSync(lockDir), files);
+});
+
+test("AgentRun は他のプロセスのロックが解放され活動下限に達した停止の起点を返す", async (t) => {
+  const root = tempRoot();
+  const observer = await openWorkspace(t, root);
+  const origin = {
+    user: { id: originUserMessageId, content: "依頼文", createdAt: "1", mentionedSceneIds: [] },
+    assistant: { id: "assistant-message-1", createdAt: "2" },
+  };
+  await withOwnerProcess(
+    root,
+    "agentRunBeginFinalizing",
+    {
+      runId,
+      expectedStatus: "running",
+      version: 0,
+      target: "user_stop",
+      assistantMessageId: origin.assistant.id,
+    },
+    async (ready) => {
+      assert.deepEqual(ready, runState(1, "finalizing"));
+      await assert.rejects(
+        observer.agentRunReadFinalizingOrigin({ runId, minActivityAgeSecs: 0 }),
+        /AGENT_RUN_OWNER_LOCK_BUSY/,
+      );
+    },
+    {
+      ...startPayload,
+      initialCheckpoint: {
+        checkpoint: { v: 1, origin },
+        digest: "fixture-checkpoint-digest",
+      },
+    },
+  );
+
+  const read = { runId, minActivityAgeSecs: 86_400 };
+  await assert.rejects(
+    observer.agentRunReadFinalizingOrigin(read),
+    /AGENT_RUN_ACTIVITY_TOO_RECENT/,
+  );
+  // SQLite の時刻で、最後の活動を下限の秒数だけ過去にずらす。
+  execFileSync(process.execPath, [
+    "--no-warnings",
+    "-e",
+    `
+      const { DatabaseSync } = require("node:sqlite");
+      const db = new DatabaseSync(process.argv[1]);
+      const { changes } = db
+        .prepare("UPDATE agent_runs SET activity_at=datetime('now', ?) WHERE run_id=?")
+        .run(process.argv[2], process.argv[3]);
+      db.close();
+      if (changes !== 1) throw new Error("活動時刻を更新できませんでした");
+    `,
+    join(root, "workspace", "grimodex.db"),
+    `-${read.minActivityAgeSecs} seconds`,
+    runId,
+  ]);
+  assert.deepEqual(JSON.parse(await observer.agentRunReadFinalizingOrigin(read)), {
+    runId,
+    version: 1,
+    origin,
+  });
+});
+
 test("AgentRun の概要と再開状態を Native owner で読む", async (t) => {
   const root = tempRoot();
   const backend = await openWorkspace(t, root);

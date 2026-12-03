@@ -38,6 +38,7 @@ export declare class Backend {
   agentRunGetRunView(payload: any): Promise<string>
   /** 他 owner の finalizing は、回収（recover_finalizing）で interrupted になってから読める。 */
   agentRunReadResumeState(payload: any): Promise<string>
+  agentRunReadFinalizingOrigin(payload: any): Promise<string>
   agentRunReadTurnPersistence(payload: any): Promise<string>
   /** Returns JSON null or the session's unfinished run status with `ownedByCaller`. */
   agentRunGetUnfinishedForSession(payload: any): Promise<string>

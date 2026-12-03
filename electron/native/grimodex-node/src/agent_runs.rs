@@ -31,6 +31,16 @@ pub(crate) struct WorkspaceOwner {
 }
 
 impl WorkspaceOwner {
+    fn current(slot: &Mutex<Option<Arc<Self>>>, path: &Path) -> anyhow::Result<Option<Arc<Self>>> {
+        // 同じ workspace の既存 owner を保持し、読み取りによる lock file の作成を避ける。
+        Ok(slot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("AgentRun owner の状態を取得できません"))?
+            .as_ref()
+            .filter(|owner| owner.path == path)
+            .cloned())
+    }
+
     fn acquire(slot: &Mutex<Option<Arc<Self>>>, path: &Path) -> anyhow::Result<Arc<Self>> {
         let mut current = slot
             .lock()
@@ -117,14 +127,7 @@ impl Backend {
                 .map_err(Into::into)
             },
             move |workspace, input| {
-                // 同じ workspace の既存 owner を保持し、読み取りによる lock file の作成を避ける。
-                let owner = state
-                    .agent_run_owner
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("AgentRun owner の状態を取得できません"))?
-                    .as_ref()
-                    .filter(|owner| owner.path == workspace.path())
-                    .cloned();
+                let owner = WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?;
                 let caller = owner.as_ref().map(|owner| owner.id.as_str());
                 read(workspace.db(), &input.run_id, caller)
             },
@@ -426,6 +429,13 @@ struct NotResumablePayload {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunIdPayload {
     run_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadFinalizingOriginPayload {
+    run_id: String,
+    min_activity_age_secs: u32,
 }
 
 #[derive(Deserialize)]
@@ -1199,6 +1209,34 @@ impl Backend {
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_read_resume_state(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_read(env, payload, db_runs::read_resume_state)
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn agent_run_read_finalizing_origin(&self, env: Env, payload: Value) -> Result<JsObject> {
+        let state = Arc::clone(&self.state);
+        env.spawn_future(pending_memory_work(
+            &self.state,
+            move || {
+                match payload {
+                    Value::Object(_) => {
+                        from_wire::<ReadFinalizingOriginPayload>("payload", payload).ok()
+                    }
+                    _ => None,
+                }
+                .context("AgentRun の読み取り引数が不正です")
+                .map_err(Into::into)
+            },
+            move |workspace, input| {
+                let owner = WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?;
+                db_runs::read_finalizing_origin(
+                    workspace.db(),
+                    workspace.path(),
+                    &input.run_id,
+                    owner.as_ref().map(|owner| owner.id.as_str()),
+                    input.min_activity_age_secs,
+                )
+            },
+        ))
     }
 
     #[napi(ts_return_type = "Promise<string>")]
