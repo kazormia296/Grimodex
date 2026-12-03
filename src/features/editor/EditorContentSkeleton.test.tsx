@@ -50,6 +50,23 @@ describe("EditorBodyWithLoading", () => {
   });
 });
 
+describe("EditorBodyWithLoading の読込み失敗", () => {
+  it("hidden の時は本文を外さずに隠し、戻すと見える", () => {
+    const body = (hidden: boolean) => (
+      <EditorBodyWithLoading isLoading={false} hidden={hidden}>
+        <div data-testid="editor-body">content</div>
+      </EditorBodyWithLoading>
+    );
+    const view = render(body(true));
+    const mounted = screen.getByTestId("editor-body");
+    expect(mounted).not.toBeVisible();
+
+    view.rerender(body(false));
+    expect(screen.getByTestId("editor-body")).toBe(mounted);
+    expect(mounted).toBeVisible();
+  });
+});
+
 describe("EditorBodyWithLoading の読み終わり", () => {
   function renderLoading(now: { value: number }) {
     vi.spyOn(performance, "now").mockImplementation(() => now.value);
