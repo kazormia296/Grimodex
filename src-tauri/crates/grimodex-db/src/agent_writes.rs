@@ -8034,6 +8034,10 @@ fn apply_event_redo_in_tx(
     }
 }
 
+fn codex_not_found_message(codex_id: &str, project_id: &str) -> String {
+    format!("codex entry '{codex_id}' not found in project '{project_id}'")
+}
+
 /// Verify a codex entry belongs to `project_id`; bail otherwise. Prevents a
 /// caller (AI agent / MCP / renderer) from planting a cross-project row in
 /// `event_participants` — a project-A event pointing at a project-B codex entry.
@@ -8050,7 +8054,31 @@ fn ensure_codex_in_project(
         |r| r.get(0),
     )?;
     if ok == 0 {
-        anyhow::bail!("codex entry '{codex_id}' not found in project '{project_id}'");
+        anyhow::bail!("{}", codex_not_found_message(codex_id, project_id));
+    }
+    Ok(())
+}
+
+fn ensure_codex_referenceable(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    codex_id: &str,
+    surface: Option<&str>,
+) -> anyhow::Result<()> {
+    ensure_codex_in_project(conn, project_id, codex_id)?;
+    if surface == Some("mcp") {
+        let hidden_sql = codex_entry_hidden_for_surface_sql(Some("mcp"));
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM codex_entries c WHERE c.id = ?1 AND c.project_id = ?2 AND ({hidden_sql}))"
+        );
+        let hidden: bool = conn.query_row(
+            &sql,
+            rusqlite::params![codex_id, project_id],
+            |row| row.get(0),
+        )?;
+        if hidden {
+            anyhow::bail!("{}", codex_not_found_message(codex_id, project_id));
+        }
     }
     Ok(())
 }
@@ -8163,10 +8191,10 @@ pub(crate) fn apply_event_create_in_tx(
         end: canonical_end,
     })?;
     if let Some(codex_id) = input.primary_codex_id {
-        ensure_codex_in_project(conn, input.project_id, codex_id)?;
+        ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
     }
     if let Some(codex_id) = input.location_codex_id {
-        ensure_codex_in_project(conn, input.project_id, codex_id)?;
+        ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
     }
     if let Some(scene_id) = input.reveal_scene_id {
         ensure_scene_in_project(conn, input.project_id, scene_id)?;
@@ -8207,7 +8235,7 @@ pub(crate) fn apply_event_create_in_tx(
         // Scope guard: reject participants from another project so the
         // event↔codex link can never cross the project boundary. The
         // transaction rolls back the already-inserted event row on bail.
-        ensure_codex_in_project(conn, input.project_id, codex_id)?;
+        ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
     }
     for scene_id in input.scene_ids {
         // Scope guard: reject scenes from another project (see above).
@@ -8904,12 +8932,22 @@ fn validate_event_update_references(
     // existing explicit "clear to NULL" convention.
     if let Some(codex_id) = payload.primary_codex_id.as_deref() {
         if !codex_id.is_empty() {
-            ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
+            ensure_codex_referenceable(
+                conn,
+                &payload.project_id,
+                codex_id,
+                payload.surface.as_deref(),
+            )?;
         }
     }
     if let Some(codex_id) = payload.location_codex_id.as_deref() {
         if !codex_id.is_empty() {
-            ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
+            ensure_codex_referenceable(
+                conn,
+                &payload.project_id,
+                codex_id,
+                payload.surface.as_deref(),
+            )?;
         }
     }
     if let Some(scene_id) = payload.reveal_scene_id.as_deref() {
@@ -9818,7 +9856,12 @@ fn agent_event_set_participants_with_request_and_authority_impl(
                 // Scope guard: the event is already confirmed in this project
                 // above, but each participant must be too — otherwise a P1 event
                 // could be linked to a P2 codex entry. Bail rolls back the tx.
-                ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
+                ensure_codex_referenceable(
+                    conn,
+                    &payload.project_id,
+                    codex_id,
+                    payload.surface.as_deref(),
+                )?;
             }
             let mut participant_rows: Vec<(&str, Option<&str>)> = payload
                 .codex_entry_ids
@@ -18732,7 +18775,7 @@ mod tests {
                 AgentEventParticipantsPayload {
                     project_id: project_id.clone(),
                     session_id: "sess".to_string(),
-                    surface: Some(surface.to_string()),
+                    surface: Some("in-app-agent".to_string()),
                     event_id: event_id.clone(),
                     base_version: 1,
                     codex_entry_ids: vec![codex_a.clone(), hidden.clone()],
@@ -18740,6 +18783,7 @@ mod tests {
                 },
             )
             .expect("seed participants through the writer");
+            seed_mcp_event_authority(&db, &project_id, &event_id, &["/participants"]);
 
             let request_id = format!("set-hidden-{surface}");
             let result = agent_event_set_participants_with_request_impl(
@@ -19054,7 +19098,7 @@ mod tests {
                 AgentEventParticipantsPayload {
                     project_id: project_id.clone(),
                     session_id: "sess".to_string(),
-                    surface: surface.map(str::to_string),
+                    surface: Some("in-app-agent".to_string()),
                     event_id: event_id.clone(),
                     base_version: 1,
                     codex_entry_ids: vec![unknown_override.clone()],
@@ -19062,6 +19106,7 @@ mod tests {
                 },
             )
             .expect("seed unknown override participant through the writer");
+            seed_mcp_event_authority(&db, &project_id, &event_id, &["/participants"]);
 
             agent_event_set_participants_impl(
                 &db,
@@ -19083,6 +19128,413 @@ mod tests {
                 retained,
                 "surface {surface:?}"
             );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EventCodexReferenceWrite {
+        CreatePrimary,
+        CreateLocation,
+        CreateParticipant,
+        UpdatePrimary,
+        UpdateLocation,
+        SetParticipants,
+    }
+
+    fn event_codex_reference_write(
+        db: &Database,
+        project_id: &str,
+        event_id: &str,
+        reference: EventCodexReferenceWrite,
+        codex_id: &str,
+        surface: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        match reference {
+            EventCodexReferenceWrite::CreatePrimary
+            | EventCodexReferenceWrite::CreateLocation
+            | EventCodexReferenceWrite::CreateParticipant => {
+                let mut payload = empty_create(project_id, "Referenced");
+                payload.event_id = Some(event_id.to_string());
+                payload.surface = surface.map(str::to_string);
+                match reference {
+                    EventCodexReferenceWrite::CreatePrimary => {
+                        payload.primary_codex_id = Some(codex_id.to_string());
+                    }
+                    EventCodexReferenceWrite::CreateLocation => {
+                        payload.location_codex_id = Some(codex_id.to_string());
+                    }
+                    EventCodexReferenceWrite::CreateParticipant => {
+                        payload.participant_codex_ids = Some(vec![codex_id.to_string()]);
+                    }
+                    _ => unreachable!(),
+                }
+                agent_event_create_impl(db, payload)
+            }
+            EventCodexReferenceWrite::UpdatePrimary | EventCodexReferenceWrite::UpdateLocation => {
+                let mut payload = empty_update(project_id, event_id);
+                payload.surface = surface.map(str::to_string);
+                payload.base_version = event_version(db, event_id);
+                set_event_codex_patch(&mut payload, match reference {
+                    EventCodexReferenceWrite::UpdatePrimary => "primaryCodexId",
+                    _ => "locationCodexId",
+                }, Some(codex_id.to_string()));
+                agent_event_update_impl(db, payload)
+            }
+            EventCodexReferenceWrite::SetParticipants => {
+                agent_event_set_participants_impl(
+                    db,
+                    AgentEventParticipantsPayload {
+                        project_id: project_id.to_string(),
+                        session_id: "sess".to_string(),
+                        surface: surface.map(str::to_string),
+                        event_id: event_id.to_string(),
+                        base_version: event_version(db, event_id),
+                        codex_entry_ids: vec![codex_id.to_string()],
+                        participant_roles: None,
+                    },
+                )
+            }
+        }
+    }
+
+    fn assert_event_codex_reference_written(
+        db: &Database,
+        event_id: &str,
+        reference: EventCodexReferenceWrite,
+        codex_id: &str,
+    ) {
+        match reference {
+            EventCodexReferenceWrite::CreatePrimary | EventCodexReferenceWrite::UpdatePrimary => {
+                assert_eq!(event_primary_codex(db, event_id).as_deref(), Some(codex_id));
+            }
+            EventCodexReferenceWrite::CreateLocation | EventCodexReferenceWrite::UpdateLocation => {
+                assert_eq!(event_scalar_references(db, event_id).1.as_deref(), Some(codex_id));
+            }
+            EventCodexReferenceWrite::CreateParticipant
+            | EventCodexReferenceWrite::SetParticipants => {
+                assert!(participant_has(db, event_id, codex_id));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EventCodexVisibility {
+        BaseHidden,
+        UnknownOverride,
+        HiddenPhaseOnly,
+        Public,
+        Missing,
+    }
+
+    fn seed_event_reference_codex(
+        db: &Database,
+        project_id: &str,
+        visibility: EventCodexVisibility,
+    ) -> String {
+        if matches!(visibility, EventCodexVisibility::Missing) {
+            return "missing-codex".to_string();
+        }
+        let codex_id = insert_codex(db, project_id, "Reference target");
+        db.with_conn(|conn| {
+            match visibility {
+                EventCodexVisibility::BaseHidden => {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?1",
+                        rusqlite::params![codex_id],
+                    )?;
+                }
+                EventCodexVisibility::UnknownOverride => {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'mentioned' WHERE id = ?1",
+                        rusqlite::params![codex_id],
+                    )?;
+                    conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                    conn.execute(
+                        "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                         VALUES ('unknown-override-phase', ?1, 'Unknown override', 'future-mode')",
+                        rusqlite::params![codex_id],
+                    )?;
+                    conn.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                }
+                EventCodexVisibility::HiddenPhaseOnly => {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'always' WHERE id = ?1",
+                        rusqlite::params![codex_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                         VALUES ('hidden-phase-only', ?1, 'Hidden phase', 'hidden')",
+                        rusqlite::params![codex_id],
+                    )?;
+                }
+                EventCodexVisibility::Public => {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'always' WHERE id = ?1",
+                        rusqlite::params![codex_id],
+                    )?;
+                }
+                EventCodexVisibility::Missing => unreachable!(),
+            }
+            Ok(())
+        })
+        .expect("seed event reference visibility");
+        codex_id
+    }
+
+    fn seed_mcp_event_reference_authority(
+        db: &Database,
+        project_id: &str,
+        event_id: &str,
+        reference: EventCodexReferenceWrite,
+    ) {
+        let field = match reference {
+            EventCodexReferenceWrite::UpdatePrimary => Some("/primaryCodexId"),
+            EventCodexReferenceWrite::UpdateLocation => Some("/locationCodexId"),
+            EventCodexReferenceWrite::SetParticipants => Some("/participants"),
+            _ => None,
+        };
+        if let Some(field) = field {
+            seed_mcp_event_authority(db, project_id, event_id, &[field]);
+        }
+    }
+
+    fn event_reference_effect_counts(db: &Database, event_id: &str) -> (i64, i64, i64) {
+        (
+            event_count(db, event_id),
+            scalar_count(
+                db,
+                "SELECT COUNT(*) FROM undo_journal WHERE entity_id = ?1",
+                event_id,
+                None,
+            ),
+            scalar_count(
+                db,
+                "SELECT COUNT(*) FROM change_events WHERE entity_id = ?1",
+                event_id,
+                None,
+            ),
+        )
+    }
+
+    fn assert_mcp_codex_reference_is_not_found(
+        db: &Database,
+        project_id: &str,
+        event_id: &str,
+        reference: EventCodexReferenceWrite,
+        codex_id: &str,
+    ) -> String {
+        let before_counts = event_reference_effect_counts(db, event_id);
+        let before_snapshot = if before_counts.0 == 0 {
+            None
+        } else {
+            Some(
+                db.with_conn(|conn| collect_event_snapshot(conn, event_id))
+                    .expect("snapshot before rejected reference"),
+            )
+        };
+        let message = event_codex_reference_write(
+            db,
+            project_id,
+            event_id,
+            reference,
+            codex_id,
+            Some("mcp"),
+        )
+        .expect_err("hidden or missing MCP Codex reference must be rejected")
+        .to_string();
+        assert_eq!(
+            message,
+            format!("codex entry '{codex_id}' not found in project '{project_id}'")
+        );
+        assert_eq!(event_reference_effect_counts(db, event_id), before_counts);
+        if let Some(before) = before_snapshot {
+            assert_eq!(
+                db.with_conn(|conn| collect_event_snapshot(conn, event_id))
+                    .expect("snapshot after rejected reference"),
+                before
+            );
+        }
+        message
+    }
+
+    fn normalize_reference_id(message: &str, codex_id: &str) -> String {
+        message.replace(codex_id, "<codex-id>")
+    }
+
+    #[test]
+    fn event_mcp_hidden_and_missing_codex_references_are_indistinguishable_and_atomic() {
+        for reference in [
+            EventCodexReferenceWrite::CreatePrimary,
+            EventCodexReferenceWrite::CreateLocation,
+            EventCodexReferenceWrite::CreateParticipant,
+            EventCodexReferenceWrite::UpdatePrimary,
+            EventCodexReferenceWrite::UpdateLocation,
+            EventCodexReferenceWrite::SetParticipants,
+        ] {
+            let db = test_db();
+            let project_id = insert_project(&db);
+            let hidden = seed_event_reference_codex(
+                &db,
+                &project_id,
+                EventCodexVisibility::BaseHidden,
+            );
+            let unknown_override = seed_event_reference_codex(
+                &db,
+                &project_id,
+                EventCodexVisibility::UnknownOverride,
+            );
+            let missing = seed_event_reference_codex(
+                &db,
+                &project_id,
+                EventCodexVisibility::Missing,
+            );
+            let is_create = matches!(
+                reference,
+                EventCodexReferenceWrite::CreatePrimary
+                    | EventCodexReferenceWrite::CreateLocation
+                    | EventCodexReferenceWrite::CreateParticipant
+            );
+            let event_id = if is_create {
+                "candidate-event".to_string()
+            } else {
+                create_event(&db, &project_id, "Seed", vec![], vec![]).0
+            };
+            seed_mcp_event_reference_authority(&db, &project_id, &event_id, reference);
+
+            let hidden_error = assert_mcp_codex_reference_is_not_found(
+                &db,
+                &project_id,
+                &event_id,
+                reference,
+                &hidden,
+            );
+            let unknown_error = assert_mcp_codex_reference_is_not_found(
+                &db,
+                &project_id,
+                &event_id,
+                reference,
+                &unknown_override,
+            );
+            let missing_error = assert_mcp_codex_reference_is_not_found(
+                &db,
+                &project_id,
+                &event_id,
+                reference,
+                &missing,
+            );
+            assert_eq!(
+                normalize_reference_id(&hidden_error, &hidden),
+                normalize_reference_id(&missing_error, &missing),
+                "base-hidden reference: {reference:?}"
+            );
+            assert_eq!(
+                normalize_reference_id(&unknown_error, &unknown_override),
+                normalize_reference_id(&missing_error, &missing),
+                "unknown override reference: {reference:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_mcp_can_reference_public_and_hidden_phase_only_codex() {
+        for visibility in [
+            EventCodexVisibility::Public,
+            EventCodexVisibility::HiddenPhaseOnly,
+        ] {
+            for reference in [
+                EventCodexReferenceWrite::CreatePrimary,
+                EventCodexReferenceWrite::CreateLocation,
+                EventCodexReferenceWrite::CreateParticipant,
+                EventCodexReferenceWrite::UpdatePrimary,
+                EventCodexReferenceWrite::UpdateLocation,
+                EventCodexReferenceWrite::SetParticipants,
+            ] {
+                let db = test_db();
+                let project_id = insert_project(&db);
+                let codex_id = seed_event_reference_codex(&db, &project_id, visibility);
+                let event_id = if matches!(
+                    reference,
+                    EventCodexReferenceWrite::CreatePrimary
+                        | EventCodexReferenceWrite::CreateLocation
+                        | EventCodexReferenceWrite::CreateParticipant
+                ) {
+                    "candidate-event".to_string()
+                } else {
+                    create_event(&db, &project_id, "Seed", vec![], vec![]).0
+                };
+                seed_mcp_event_reference_authority(&db, &project_id, &event_id, reference);
+
+                event_codex_reference_write(
+                    &db,
+                    &project_id,
+                    &event_id,
+                    reference,
+                    &codex_id,
+                    Some("mcp"),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{visibility:?} reference {reference:?} must be allowed: {error}")
+                });
+                assert_event_codex_reference_written(&db, &event_id, reference, &codex_id);
+            }
+        }
+    }
+
+    #[test]
+    fn event_writes_do_not_add_hidden_codex_rejections_to_other_surfaces() {
+        for surface in [
+            Some("in-app-agent"),
+            Some("manual"),
+            Some("import"),
+            None,
+            Some("future-surface"),
+        ] {
+            for reference in [
+                EventCodexReferenceWrite::CreatePrimary,
+                EventCodexReferenceWrite::CreateLocation,
+                EventCodexReferenceWrite::CreateParticipant,
+                EventCodexReferenceWrite::UpdatePrimary,
+                EventCodexReferenceWrite::UpdateLocation,
+                EventCodexReferenceWrite::SetParticipants,
+            ] {
+                let db = test_db();
+                let project_id = insert_project(&db);
+                let hidden = insert_codex(&db, &project_id, "Hidden");
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?1",
+                        rusqlite::params![hidden],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed base-hidden Codex");
+
+                let event_id = if matches!(
+                    reference,
+                    EventCodexReferenceWrite::CreatePrimary
+                        | EventCodexReferenceWrite::CreateLocation
+                        | EventCodexReferenceWrite::CreateParticipant
+                ) {
+                    "candidate-event".to_string()
+                } else {
+                    create_event(&db, &project_id, "Seed", vec![], vec![]).0
+                };
+
+                let result = event_codex_reference_write(
+                    &db,
+                    &project_id,
+                    &event_id,
+                    reference,
+                    &hidden,
+                    surface,
+                );
+                result.unwrap_or_else(|error| {
+                    panic!(
+                        "surface {surface:?}, {reference:?} must retain current behavior: {error}"
+                    )
+                });
+                assert_event_codex_reference_written(&db, &event_id, reference, &hidden);
+            }
         }
     }
 
@@ -19308,8 +19760,13 @@ mod tests {
             set_event_codex_patch(&mut same_value, field, Some(hidden.clone()));
             let unchanged = agent_event_update_impl(&db, same_value);
             let base_version = if surface == "mcp" {
-                let error = unchanged.expect_err("MCP must reject an unchanged hidden reference");
-                assert!(error.to_string().contains("NEX_EVENT_UPDATE_NO_CHANGE"));
+                let error = unchanged.expect_err("MCP must not expose a hidden reference id");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "codex entry '{hidden}' not found in project '{project_id}'"
+                    )
+                );
                 2
             } else {
                 assert_eq!(unchanged.unwrap()["version"], 3);
