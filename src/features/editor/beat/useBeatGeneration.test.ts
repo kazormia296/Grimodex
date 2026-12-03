@@ -86,6 +86,8 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import type { CodexEntry } from "@/features/codex/api";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { findGeneratedBlockForBeat, findBeatById } from "./insertBeatStream";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
@@ -595,10 +597,8 @@ async function runGeneration(
   result: { current: ReturnType<typeof useBeatGeneration> },
   chunks: string[] = ["散文テキスト"],
 ) {
-  let pending: Promise<void>;
   await act(async () => {
-    pending = result.current.generate();
-    await Promise.resolve();
+    await result.current.generate();
   });
   await waitFor(() => expect(result.current.state.status).toBe("generating"));
   await act(async () => {
@@ -610,7 +610,6 @@ async function runGeneration(
       input_tokens: 0,
       output_tokens: 0,
     });
-    await pending!;
   });
   await waitFor(() => expect(result.current.state.status).toBe("idle"));
 }
@@ -687,6 +686,39 @@ describe("runRoleInference (C-7)", () => {
     expect(suggestions[0].suggestedRole).toBe("actor");
     expect(suggestions[0].codexId).toBe("c1");
     editor.destroy();
+  });
+
+  it("生成中に hidden にした Phase ではビートの役割推論を始めない", async () => {
+    const documentKey = {
+      kind: "codex",
+      id: "entry",
+      phaseId: "phase",
+    } as const;
+    const phase = {
+      id: "phase",
+      contextModeOverride: "mentioned",
+    } as CodexEntryPhase;
+    const previousPhases = usePhaseStore.getState().phasesByEntry;
+    usePhaseStore.setState({ phasesByEntry: { entry: [phase] } });
+    auditMocks.complete.mockImplementationOnce(async () => {
+      usePhaseStore.setState({
+        phasesByEntry: { entry: [{ ...phase, contextModeOverride: "hidden" }] },
+      });
+    });
+    extractBeatMentionsMock.mockReturnValue([
+      { beatId: "b1", codexId: "c1", role: "mentioned" },
+    ]);
+    const editor = createEditorWithBeat("b1");
+    const { result } = renderHook(() =>
+      useBeatGeneration(editor, "b1", "entry", documentKey),
+    );
+    try {
+      await runGeneration(result);
+      expect(inferMentionRolesMock).not.toHaveBeenCalled();
+    } finally {
+      editor.destroy();
+      usePhaseStore.setState({ phasesByEntry: previousPhases });
+    }
   });
 
   it("mention が 0 件のとき inferMentionRoles を呼ばない", async () => {

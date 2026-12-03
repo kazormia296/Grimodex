@@ -1,6 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
+import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import { listPhasesByEntryIds } from "../phaseApi";
 import { isCodexContextModeHiddenFromAi } from "./codexVisibilityPolicy";
 import { listCodexIdsHiddenFromAi } from "./codexHiddenFromAi";
@@ -9,18 +10,16 @@ import { listCodexIdsHiddenFromAi } from "./codexHiddenFromAi";
 const HIDDEN_CHECK_CHUNK = 500;
 
 /**
- * 場面を持たない AI 経路（候補画面の「AI で評価」など）用に、「base が hidden、またはどれかの
- * Phase の override が hidden」の Codex の id を返す。`listCodexIdsHiddenFromAi` を sceneId なしで
- * 呼ぶと base の判定だけになり、Phase でだけ hidden の項目が公開と判定されて漏れる。時点が
- * 決まらない経路では、広く隠す側に倒す。
+ * 場面を持たない AI 経路（候補画面の「AI で評価」など）で送れない Codex の id を返す。
+ * hidden の Phase はその内容だけを隠す。
  *
  * - base の mode が hidden・不明、または DB に無い id（project が合わない id を含む）は hidden。
- * - Phase の `contextModeOverride` が hidden・不明なものを 1 つでも持つ項目は hidden。
+ * - 不明な Phase の `contextModeOverride`を 1 つでも持つ項目は hidden。
  * - `listCodexIdsHiddenFromAi` の結果も足す（正本の判定より狭くならない）。
  *
  * 判定に失敗したら reject する。呼び側は fail-closed で何も送らない。
  */
-export async function listCodexIdsHiddenFromAiInAnyPhase(input: {
+export async function listCodexIdsClosedForAiWithoutScene(input: {
   entryIds: readonly string[];
   projectId?: string | null;
 }): Promise<Set<string>> {
@@ -73,8 +72,7 @@ async function listHiddenChunk(
   const foundIds = [...found];
   if (foundIds.length === 0) return hidden;
   for (const phase of await listPhasesByEntryIds(foundIds)) {
-    const mode = phase.contextModeOverride;
-    if (mode !== null && isCodexContextModeHiddenFromAi(mode)) {
+    if (isUnknownPhaseOverride(phase.contextModeOverride)) {
       hidden.add(phase.entryId);
     }
   }

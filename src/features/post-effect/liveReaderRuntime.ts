@@ -5,6 +5,11 @@ import { isAiFeatureBlockedByPolicy } from "@/features/ai-policy/policyGuard";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useEditorStore } from "@/features/editor/editorStore";
+import {
+  documentKeyForEditor,
+  encodeDocumentKey,
+} from "@/features/editor/document/documentKey";
+import { getEditorDocumentKey } from "@/features/editor/inlineAi/editorDocumentRegistry";
 import { useLinearEditorStore } from "@/features/editor/linearEditorStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -100,6 +105,7 @@ interface LiveReaderRuntimeOptions {
   targetReaders: string | null;
   lang: string;
   ownerId: number;
+  isDocumentCurrent?: () => boolean;
 }
 
 interface LiveReaderServiceTarget {
@@ -110,6 +116,7 @@ interface LiveReaderServiceTarget {
   targetReaders: string | null;
   lang: string;
   signature: string;
+  isDocumentCurrent?: () => boolean;
 }
 
 interface LiveReaderServiceAttachment {
@@ -120,10 +127,11 @@ interface LiveReaderServiceAttachment {
 
 let liveReaderServiceStop: (() => void) | null = null;
 let nextLiveReaderServiceOwnerId = 0;
+const LIVE_READER_DOCUMENT_CHANGED = Symbol("Live reader document changed");
 
 function currentLiveReaderProjectContext(): Omit<
   LiveReaderServiceTarget,
-  "editor" | "sceneId" | "signature"
+  "editor" | "sceneId" | "signature" | "isDocumentCurrent"
 > {
   const state = useProjectStore.getState();
   const project = state.projects.find(
@@ -140,26 +148,46 @@ function currentLiveReaderProjectContext(): Omit<
 
 function collectLiveReaderServiceTargets(): LiveReaderServiceTarget[] {
   const context = currentLiveReaderProjectContext();
-  const targets = new Map<Editor, string>();
+  const targets = new Map<
+    Editor,
+    Pick<LiveReaderServiceTarget, "sceneId" | "isDocumentCurrent">
+  >();
   const linear = useLinearEditorStore.getState();
-  const activeSceneId = useTreeStore.getState().activeSceneId;
+  const { activeSceneId, scenes } = useTreeStore.getState();
   const activeLinearEditor = activeSceneId
     ? linear.editorsById[activeSceneId]
     : undefined;
   if (activeLinearEditor && activeSceneId) {
-    targets.set(activeLinearEditor, activeSceneId);
+    targets.set(activeLinearEditor, { sceneId: activeSceneId });
   } else if (linear.focusedEditor && linear.focusedSceneId) {
-    targets.set(linear.focusedEditor, linear.focusedSceneId);
+    targets.set(linear.focusedEditor, { sceneId: linear.focusedSceneId });
   }
 
   const activeEditor = useEditorStore.getState().editor;
-  if (activeEditor && activeSceneId && !targets.has(activeEditor)) {
-    targets.set(activeEditor, activeSceneId);
+  const activeDocumentKey = getEditorDocumentKey(activeEditor);
+  if (
+    activeEditor &&
+    activeSceneId &&
+    !targets.has(activeEditor) &&
+    scenes.some(({ id }) => id === activeSceneId) &&
+    (activeDocumentKey ===
+      encodeDocumentKey(documentKeyForEditor("scene", activeSceneId)) ||
+      activeDocumentKey ===
+        encodeDocumentKey(
+          documentKeyForEditor("scene", activeSceneId, { storage: "file" }),
+        ))
+  ) {
+    targets.set(activeEditor, {
+      sceneId: activeSceneId,
+      isDocumentCurrent: () =>
+        getEditorDocumentKey(activeEditor) === activeDocumentKey,
+    });
   }
 
-  return Array.from(targets, ([editor, sceneId]) => ({
+  return Array.from(targets, ([editor, { sceneId, isDocumentCurrent }]) => ({
     editor,
     sceneId,
+    isDocumentCurrent,
     ...context,
     signature: [
       sceneId,
@@ -248,7 +276,11 @@ export function startLiveReaderComments(): void {
     },
   );
   const unsubscribeTree = useTreeStore.subscribe((state, previous) => {
-    if (state.activeSceneId !== previous.activeSceneId) reconcile();
+    if (
+      state.activeSceneId !== previous.activeSceneId ||
+      state.scenes !== previous.scenes
+    )
+      reconcile();
   });
   const unsubscribeProject = useProjectStore.subscribe((state, previous) => {
     if (
@@ -290,6 +322,7 @@ export function attachLiveReaderComments({
   targetReaders,
   lang,
   ownerId,
+  isDocumentCurrent,
 }: LiveReaderRuntimeOptions): () => void {
   if (!editor || !sceneId || !enabled) return () => undefined;
 
@@ -318,6 +351,7 @@ export function attachLiveReaderComments({
   let activeRunId: string | null = null;
   let activeCleanup: (() => void) | null = null;
   let disposed = false;
+  const canReadDocument = () => !disposed && (isDocumentCurrent?.() ?? true);
 
   const maybeScheduleNext = () => {
     if (
@@ -343,7 +377,7 @@ export function attachLiveReaderComments({
 
   const launch = async (): Promise<void> => {
     if (
-      disposed ||
+      !canReadDocument() ||
       activeRun ||
       !shouldTriggerLiveReader(
         accumulator,
@@ -363,7 +397,7 @@ export function attachLiveReaderComments({
 
     const settings = await invoke<AiSettings>("get_ai_settings");
     const projectId = getLoadedProjectId();
-    if (!projectId) return;
+    if (!projectId || !canReadDocument()) return;
 
     const { text: addedText, next } = takeLiveReaderInsertion(accumulator);
     accumulator = next;
@@ -391,6 +425,9 @@ export function attachLiveReaderComments({
       );
 
       const callbacks: PostEffectRunCallbacks = {
+        beforeStart: () => {
+          if (!canReadDocument()) throw LIVE_READER_DOCUMENT_CHANGED;
+        },
         onPartial: (event) => {
           // 生成中に次の追記・置換があった結果は、現在の本文へ誤結び付けしない。
           if (
@@ -499,7 +536,9 @@ export function attachLiveReaderComments({
       activeRun = false;
       activeRunId = null;
       activeCleanup = null;
-      console.warn("live reader launch failed", error);
+      if (error !== LIVE_READER_DOCUMENT_CHANGED) {
+        console.warn("live reader launch failed", error);
+      }
       maybeScheduleNext();
     }
   };
@@ -509,7 +548,7 @@ export function attachLiveReaderComments({
   }: {
     transaction: { docChanged: boolean; getMeta: (key: string) => unknown };
   }) => {
-    if (!transaction.docChanged) return;
+    if (!transaction.docChanged || !canReadDocument()) return;
     sourceRevision += 1;
     const nextText = editorText(editor);
     const change = classifyLiveReaderChange(previousText, nextText, {

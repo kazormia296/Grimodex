@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Listener>();
@@ -82,6 +82,10 @@ vi.mock("@/features/ai-audit/api", () => ({
 
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
+import { applyPromptVariant } from "@/features/ab-test/abHarness";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import { bindInlineAiPrompt } from "./inlineAiPhaseBody";
 import { sendInlineAiStream } from "./inlineAiStreaming";
 
 const INLINE_PATHS = [
@@ -118,12 +122,94 @@ describe("inline stream audit contracts", () => {
     });
   });
 
+  afterEach(() => {
+    usePhaseStore.setState({ phasesByEntry: {} });
+  });
+
+  const abContext = { projectId: "project-1", pathId: "ab_inline" };
+  const phaseKey = { kind: "codex", id: "entry", phaseId: "phase" } as const;
+  const callbacks = {
+    onTextDelta: vi.fn(),
+    onDone: vi.fn(),
+    onError: vi.fn(),
+  };
+
+  function setPhaseMode(contextModeOverride: string) {
+    usePhaseStore.setState({
+      phasesByEntry: {
+        entry: [
+          {
+            id: "phase",
+            entryId: "entry",
+            contextModeOverride,
+          } as CodexEntryPhase,
+        ],
+      },
+    });
+  }
+
+  function phaseMessages() {
+    return bindInlineAiPrompt(
+      [{ role: "user", content: "Phase body" }],
+      phaseKey,
+    );
+  }
+
+  it("A/B は先行枠の後に hidden にした Phase の本文を次の枠で送らない", async () => {
+    setPhaseMode("mentioned");
+    const messages = phaseMessages();
+    await sendInlineAiStream(
+      applyPromptVariant(messages, null),
+      abContext,
+      callbacks,
+    );
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    emitInline("inline-ai:stream-done", { stop_reason: "end_turn" });
+    await vi.waitFor(() => expect(listeners.size).toBe(0));
+
+    setPhaseMode("hidden");
+    await expect(
+      sendInlineAiStream(
+        applyPromptVariant(messages, "別の案"),
+        abContext,
+        callbacks,
+      ),
+    ).rejects.toThrow();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(beginMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("監査の開始後に hidden にした Phase の本文を IPC に送らない", async () => {
+    setPhaseMode("mentioned");
+    const messages = phaseMessages();
+    dispatchMock.mockImplementationOnce(async () => {
+      setPhaseMode("hidden");
+    });
+    await expect(
+      sendInlineAiStream(messages, abContext, callbacks),
+    ).rejects.toThrow();
+    expect(invokeMock).not.toHaveBeenCalled();
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    expect(listeners.size).toBe(0);
+  });
+
+  it("文書との対応を失った A/B プロンプトは IPC に送らない", async () => {
+    await expect(
+      sendInlineAiStream(
+        [{ role: "user", content: "unbound" }],
+        abContext,
+        callbacks,
+      ),
+    ).rejects.toThrow();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
   it.each(INLINE_PATHS)("%s", async (label) => {
     const pathId = label.slice("AI audit path: ".length);
     const onDone = vi.fn();
     const onTextDelta = vi.fn(() => order.push("ui:text"));
     const cleanup = await sendInlineAiStream(
-      [{ role: "user", content: `prompt:${pathId}` }],
+      bindInlineAiPrompt([{ role: "user", content: `prompt:${pathId}` }], null),
       { projectId: "project-1", pathId, operationId: "operation-inline" },
       {
         onTextDelta,
@@ -272,8 +358,8 @@ describe("inline stream audit contracts", () => {
         }),
     );
     const cleanup = await sendInlineAiStream(
-      [{ role: "user", content: "prompt" }],
-      { projectId: "project-1", pathId: "ab_inline" },
+      bindInlineAiPrompt([{ role: "user", content: "prompt" }], null),
+      abContext,
       { onTextDelta: vi.fn(), onDone: vi.fn(), onError: vi.fn() },
     );
     emitInline("inline-ai:stream-chunk", {

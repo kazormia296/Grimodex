@@ -1,0 +1,117 @@
+import i18next from "i18next";
+import { toast } from "sonner";
+import { isUnknownPhaseOverride } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import {
+  findEffectiveOverridePhase,
+  resolveApplicablePhases,
+} from "@/features/codex/context/resolveApplicablePhases";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import type { DocumentKey } from "../document/documentKey";
+
+// 同じ文書でも、読み込みごとに表示本文の出所を記録する。
+const loadedBodySources = new WeakMap<DocumentKey, string | null>();
+
+export function recordLoadedPhaseBodySource(
+  key: DocumentKey,
+  sourcePhaseId: string | null | undefined,
+): void {
+  if (sourcePhaseId !== undefined) {
+    loadedBodySources.set(key, sourcePhaseId);
+  }
+}
+
+/** 現在の Phase 設定で本文を AI に送れることを確認する。 */
+export function assertInlineAiPhaseBodyCanSend(
+  documentKey: DocumentKey | null | undefined,
+): void {
+  if (documentKey?.kind !== "codex" || documentKey.phaseId === null) return;
+  const { phasesByEntry, sceneTimeIndex, resolutionMode } =
+    usePhaseStore.getState();
+  const phases = phasesByEntry[documentKey.id] ?? [];
+  const phase = phases.find(({ id }) => id === documentKey.phaseId);
+  if (!phase || isUnknownPhaseOverride(phase.contextModeOverride)) {
+    blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
+  }
+  if (phase.contextModeOverride === "hidden") {
+    blockPhaseBody("inlineAi.phaseBodyHidden");
+  }
+  if (phase.contentOverride !== null) return;
+
+  // 編集画面の読み込み（loadCodexDocument）と同じ解決で、表示本文の出所を確かめる。
+  // 先行 Phase から継承した本文が hidden・不明な値の Phase のものなら送らない。
+  const resolution = resolveApplicablePhases({
+    phases,
+    index: sceneTimeIndex,
+    mode: resolutionMode,
+    anchor: { kind: "phase", phaseId: phase.id },
+  });
+  const source = findEffectiveOverridePhase(resolution, "contentOverride");
+  if (source && isHiddenOrUnknownPhaseOverride(source.contextModeOverride)) {
+    blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
+  }
+
+  // 別画面で Phase が変わっても、読み込んだ本文が表示され続けることがある。
+  const loadedSourceId = loadedBodySources.get(documentKey);
+  if (loadedSourceId != null) {
+    const loadedSource = phases.find(({ id }) => id === loadedSourceId);
+    if (
+      !loadedSource ||
+      isHiddenOrUnknownPhaseOverride(loadedSource.contextModeOverride)
+    ) {
+      blockPhaseBody("inlineAi.phaseBodyInheritedHidden");
+    }
+  }
+}
+
+function isHiddenOrUnknownPhaseOverride(mode: string | null): boolean {
+  return mode === "hidden" || isUnknownPhaseOverride(mode);
+}
+
+export class InlineAiPhaseBodyBlockedError extends Error {
+  constructor() {
+    super("Inline AI Phase body cannot be sent");
+  }
+}
+
+export function isInlineAiPhaseBodyBlocked(
+  documentKey: DocumentKey | null | undefined,
+): boolean {
+  try {
+    assertInlineAiPhaseBodyCanSend(documentKey);
+    return false;
+  } catch (error) {
+    if (error instanceof InlineAiPhaseBodyBlockedError) return true;
+    throw error;
+  }
+}
+
+function blockPhaseBody(key: string): never {
+  toast.info(i18next.t(key), { id: key });
+  throw new InlineAiPhaseBodyBlockedError();
+}
+
+// A/B の各枠は先頭メッセージの参照を保つ。文書キーは監査や IPC の payload に含めない。
+const promptDocuments = new WeakMap<object, DocumentKey | null>();
+
+export function bindInlineAiPrompt<T extends object[]>(
+  messages: T,
+  documentKey: DocumentKey | null,
+): T {
+  promptDocuments.set(messages[0], documentKey);
+  return messages;
+}
+
+export function assertInlineAiPromptCanSend(
+  messages: readonly object[],
+  requireBinding: boolean,
+): void {
+  const documentKey = inlineAiPromptDocument(messages);
+  if (requireBinding && documentKey === undefined) {
+    blockPhaseBody("inlineAi.phaseVisibilityUnavailable");
+  }
+  assertInlineAiPhaseBodyCanSend(documentKey);
+}
+
+export function inlineAiPromptDocument(messages: readonly object[]) {
+  return promptDocuments.get(messages[0]);
+}

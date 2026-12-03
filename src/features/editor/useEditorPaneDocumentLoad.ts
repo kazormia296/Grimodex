@@ -12,6 +12,7 @@ import {
   loadEditorDocument,
   targetFromTab,
 } from "@/features/editor/document/loadEditorDocument";
+import { recordLoadedPhaseBodySource } from "./inlineAi/inlineAiPhaseBody";
 import {
   applySceneSidecars,
   loadSceneSidecars,
@@ -400,6 +401,12 @@ export function useEditorPaneDocumentLoad({
             loadedCodexTabOverrideRef.current = overridePhaseId ?? null;
           }
           const nextDocumentKey = documentKeyFromBinding(loadedBinding);
+          if (loadedBinding.kind === "codex") {
+            recordLoadedPhaseBodySource(
+              nextDocumentKey,
+              loaded.codexContentSourcePhaseId,
+            );
+          }
           setLoadedProjection(
             nextDocumentKey,
             committedProjectId,

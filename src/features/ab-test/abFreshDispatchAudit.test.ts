@@ -12,6 +12,7 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { DEFAULT_AI_SETTINGS } from "@/features/chat/types";
 import { invokeSingleShotChat } from "@/features/chat/singleShotTransport";
+import { bindInlineAiPrompt } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreaming";
 
 describe("A/B fresh dispatch workspace authority", () => {
@@ -54,7 +55,11 @@ describe("A/B fresh dispatch workspace authority", () => {
   it("blocks a fresh inline slot before listeners, audit append or provider invoke after a workspace switch", async () => {
     await expect(
       sendInlineAiStream(
-        [{ role: "user", content: "second inline slot" }],
+        bindInlineAiPrompt([{ role: "user", content: "second inline slot" }], {
+          kind: "tree",
+          id: "scene-1",
+          storage: "database",
+        }),
         {
           projectId: "project-1",
           expectedWorkspacePath: "/workspace/before-switch",

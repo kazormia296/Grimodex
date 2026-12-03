@@ -21,7 +21,7 @@ vi.mock("@/features/tree/treeStore", () => ({
 }));
 // hidden の判定（実物の DB を通す試験は candidateJudgment.realHidden.test.ts）。
 vi.mock("./context/codexHiddenAnyPhase", () => ({
-  listCodexIdsHiddenFromAiInAnyPhase: mockHidden,
+  listCodexIdsClosedForAiWithoutScene: mockHidden,
 }));
 
 import { judgeCandidates } from "./candidateJudgment";

@@ -257,6 +257,10 @@ export function computePhaseExposureBreakdown(input: {
   let aiVisible = 0;
   let wikiOnly = 0;
   for (const phase of phases) {
+    if (phase.contextModeOverride === "hidden") {
+      wikiOnly++;
+      continue;
+    }
     if (phase.contextModeOverride !== null) {
       currentMode = phase.contextModeOverride;
     }
