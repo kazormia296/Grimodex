@@ -13,4 +13,4 @@ pub mod timeline;
 pub mod tree;
 
 #[cfg(test)]
-mod policy_gate_tests;
+pub(crate) mod policy_gate_tests;

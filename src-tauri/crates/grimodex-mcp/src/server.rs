@@ -15,51 +15,58 @@ use rusqlite::Connection;
 use crate::profile_gate::{self, AdmissionDenied, ProfilePaths};
 use crate::tools;
 
-/// All standalone MCP tool calls remain disabled until the later D2b-2
-/// contract.  The inventory below is test-only bookkeeping so a newly added
-/// router tool cannot silently escape review; it is not an allow-list.
 #[cfg(test)]
-const PROFILE_TOOL_LEDGER: &[&str] = &[
-    "list_projects",
-    "select_project",
-    "get_project",
-    "get_project_stats",
-    "list_tree",
-    "read_scene",
-    "read_scenes_batch",
-    "list_codex_entries",
-    "get_codex_entry",
-    "list_codex_tags",
-    "find_related_entries",
-    "search_codex_by_tags",
-    "get_chapter_summaries",
-    "list_open_foreshadows",
-    "get_foreshadow_detail",
-    "create_foreshadow",
-    "update_foreshadow",
-    "get_scene_timeline_neighbors",
-    "search_project",
-    "list_chat_sessions",
-    "read_chat_history",
-    "list_snippets",
-    "create_snippet",
-    "get_attribution_report",
-    "create_codex_entry",
-    "update_codex_entry",
-    "get_writing_context",
-    "propose_scene_body",
-    "list_events",
-    "get_event_detail",
-    "get_character_timeline",
-    "get_chronicle_state",
-    "create_event",
-    "update_event",
-    "delete_event",
-    "stamp_scene_event",
-    "unstamp_scene_event",
-    "set_event_participants",
-    "add_event_relation",
-    "remove_event_relation",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolAccess {
+    Read,
+    Write,
+}
+
+/// Test-only classification for every router tool; new tools need an entry or inventory tests fail.
+/// This is not an allow-list.
+#[cfg(test)]
+const PROFILE_TOOL_LEDGER: &[(&str, ToolAccess)] = &[
+    ("list_projects", ToolAccess::Read),
+    // Read only; project switching is available with --all-projects.
+    ("select_project", ToolAccess::Read),
+    ("get_project", ToolAccess::Read),
+    ("get_project_stats", ToolAccess::Read),
+    ("list_tree", ToolAccess::Read),
+    ("read_scene", ToolAccess::Read),
+    ("read_scenes_batch", ToolAccess::Read),
+    ("list_codex_entries", ToolAccess::Read),
+    ("get_codex_entry", ToolAccess::Read),
+    ("list_codex_tags", ToolAccess::Read),
+    ("find_related_entries", ToolAccess::Read),
+    ("search_codex_by_tags", ToolAccess::Read),
+    ("get_chapter_summaries", ToolAccess::Read),
+    ("list_open_foreshadows", ToolAccess::Read),
+    ("get_foreshadow_detail", ToolAccess::Read),
+    ("create_foreshadow", ToolAccess::Write),
+    ("update_foreshadow", ToolAccess::Write),
+    ("get_scene_timeline_neighbors", ToolAccess::Read),
+    ("search_project", ToolAccess::Read),
+    ("list_chat_sessions", ToolAccess::Read),
+    ("read_chat_history", ToolAccess::Read),
+    ("list_snippets", ToolAccess::Read),
+    ("create_snippet", ToolAccess::Write),
+    ("get_attribution_report", ToolAccess::Read),
+    ("create_codex_entry", ToolAccess::Write),
+    ("update_codex_entry", ToolAccess::Write),
+    ("get_writing_context", ToolAccess::Read),
+    ("propose_scene_body", ToolAccess::Write),
+    ("list_events", ToolAccess::Read),
+    ("get_event_detail", ToolAccess::Read),
+    ("get_character_timeline", ToolAccess::Read),
+    ("get_chronicle_state", ToolAccess::Read),
+    ("create_event", ToolAccess::Write),
+    ("update_event", ToolAccess::Write),
+    ("delete_event", ToolAccess::Write),
+    ("stamp_scene_event", ToolAccess::Write),
+    ("unstamp_scene_event", ToolAccess::Write),
+    ("set_event_participants", ToolAccess::Write),
+    ("add_event_relation", ToolAccess::Write),
+    ("remove_event_relation", ToolAccess::Write),
 ];
 
 pub(crate) const D2A_EGRESS_DENIED_MARKER: &str = "D2A_EGRESS_DENIED:";
@@ -669,7 +676,7 @@ impl rmcp::ServerHandler for GrimodexServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<rmcp::RoleServer>,
+        context: RequestContext<rmcp::RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let _lease = match profile_gate::admit(self.profile_paths.as_ref()) {
             Ok(lease) => lease,
@@ -677,10 +684,11 @@ impl rmcp::ServerHandler for GrimodexServer {
                 if let AdmissionDenied::Profile(reason) = denied {
                     tracing::debug!(?reason, "MCP profile state denied admission");
                 }
-                return deny_tool_call(request).map(CallToolResponse::from);
+                return deny_unadmitted_call().map(CallToolResponse::from);
             }
         };
-        deny_tool_call(request).map(CallToolResponse::from)
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        Self::tool_router().call(tcc).await
     }
 
     fn get_info(&self) -> ServerConfig {
@@ -688,7 +696,8 @@ impl rmcp::ServerHandler for GrimodexServer {
     }
 }
 
-fn deny_tool_call(_request: CallToolRequestParams) -> Result<CallToolResult, ErrorData> {
+/// Close calls whose profile admission failed without reflecting request data.
+fn deny_unadmitted_call() -> Result<CallToolResult, ErrorData> {
     Err(ErrorData::invalid_params(D2A_EGRESS_DENIED_MARKER, None))
 }
 
@@ -755,23 +764,63 @@ mod license_tests {
 
 #[cfg(test)]
 mod tool_route_tests {
-    use super::{GrimodexServer, D2A_EGRESS_DENIED_MARKER, PROFILE_TOOL_LEDGER};
+    use super::{GrimodexServer, ToolAccess, D2A_EGRESS_DENIED_MARKER, PROFILE_TOOL_LEDGER};
     use crate::profile_gate::ProfilePaths;
+    use crate::tools::policy_gate_tests::WRITE_TOOL_PAYLOADS;
+    use grimodex_db::profile_lease::try_acquire_exclusive;
     use rmcp::model::{
-        ClientJsonRpcMessage, ClientRequest, ErrorCode, Implementation, InitializeRequestParams,
-        RequestId,
+        CallToolRequestParams, CallToolResponse, ClientJsonRpcMessage, ClientRequest, ErrorCode,
+        Implementation, InitializeRequestParams, RequestId,
     };
     use rmcp::service::RequestContext;
     use rmcp::transport::async_rw::AsyncRwTransport;
     use rmcp::ServerHandler;
     use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
 
-    fn fixture_server() -> GrimodexServer {
+    pub(super) type Arguments = serde_json::Map<String, serde_json::Value>;
+    pub(super) type CallOutcome = Result<CallToolResponse, rmcp::ErrorData>;
+
+    const FULL_POLICY: &str = r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#;
+
+    pub(super) fn test_database() -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "grimodex-mcp-router-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&root).expect("create test directory");
+        let db_path = root.join("grimodex.sqlite");
+        let database = grimodex_db::Database::new(&db_path).expect("open test database");
+        database.migrate().expect("create current schema");
+        database
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO projects (id, title, ai_policy) VALUES ('p1', 'Novel', ?1)",
+                    [FULL_POLICY],
+                )?;
+                Ok(())
+            })
+            .expect("seed test project");
+        drop(database);
+        (root, db_path)
+    }
+
+    pub(super) fn fixture_server(db_path: &Path, readonly: bool) -> GrimodexServer {
+        fixture_server_with_connection(
+            rusqlite::Connection::open(db_path).expect("open test database connection"),
+            readonly,
+        )
+    }
+
+    fn fixture_server_with_connection(
+        connection: rusqlite::Connection,
+        readonly: bool,
+    ) -> GrimodexServer {
         GrimodexServer::new(
-            rusqlite::Connection::open_in_memory().expect("open in-memory DB"),
-            "project-test".to_string(),
+            connection,
+            "p1".to_string(),
             false,
-            true,
+            readonly,
             "session-test".to_string(),
             grimodex_core::policy::AiPolicyToggles {
                 chat: true,
@@ -783,36 +832,41 @@ mod tool_route_tests {
         )
     }
 
-    #[tokio::test]
-    async fn every_routed_tool_is_denied_before_handler_dispatch() {
-        assert_every_routed_tool_is_denied(fixture_server()).await;
-    }
-
-    #[tokio::test]
-    async fn profile_gate_keeps_every_routed_tool_denied_for_open_and_closed_profiles() {
-        for restricted in [false, true] {
-            let user_data =
-                std::env::temp_dir().join(format!("grimodex-mcp-routes-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir(&user_data).expect("create profile test directory");
-            let state_file = user_data.join("profile-egress.json");
-            let state = serde_json::json!({
-                "schemaVersion": 2,
-                "profileId": "profile",
-                "callerEpoch": 1,
-                "restricted": restricted,
-            });
-            std::fs::write(&state_file, state.to_string()).expect("write profile state");
-            let lock_path = grimodex_db::profile_lease::lock_path(&user_data);
-            let server = fixture_server().with_profile_paths(Some(ProfilePaths {
-                state_file,
-                user_data,
-            }));
-            assert_every_routed_tool_is_denied(server).await;
-            assert!(lock_path.is_file(), "tool calls must attempt profile admission");
+    pub(super) fn profile_paths(root: &Path, name: &str) -> ProfilePaths {
+        let user_data = root.join(name);
+        std::fs::create_dir_all(&user_data).expect("create profile test directory");
+        ProfilePaths {
+            state_file: user_data.join("profile-egress.json"),
+            user_data,
         }
     }
 
-    async fn assert_every_routed_tool_is_denied(server: GrimodexServer) {
+    pub(super) fn write_profile_state(paths: &ProfilePaths, restricted: bool) {
+        let state = serde_json::json!({
+            "schemaVersion": 2,
+            "profileId": "profile",
+            "callerEpoch": 1,
+            "restricted": restricted,
+        });
+        std::fs::write(&paths.state_file, state.to_string()).expect("write profile state");
+    }
+
+    pub(super) fn write_tool_arguments(name: &str) -> Arguments {
+        let (_, payload) = WRITE_TOOL_PAYLOADS
+            .iter()
+            .find(|(tool_name, _)| *tool_name == name)
+            .unwrap_or_else(|| panic!("missing shared payload for {name}"));
+        serde_json::from_str::<serde_json::Value>(payload)
+            .expect("valid shared tool payload")
+            .as_object()
+            .expect("shared payload is an object")
+            .clone()
+    }
+
+    pub(super) async fn call_tool_requests(
+        server: GrimodexServer,
+        requests: impl IntoIterator<Item = (String, Arguments)>,
+    ) -> Vec<(String, CallOutcome)> {
         let (server_io, _client_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let server_transport =
@@ -840,34 +894,358 @@ mod tool_route_tests {
         let running = rmcp::serve_server(server, server_transport)
             .await
             .expect("initialize server");
+        let peer = running.peer().clone();
+        let mut outcomes = Vec::new();
+        for (id, (name, arguments)) in requests.into_iter().enumerate() {
+            let request = CallToolRequestParams::new(name.clone()).with_arguments(arguments);
+            let context = RequestContext::new(RequestId::Number(id as i64 + 2), peer.clone());
+            let result = running
+                .service()
+                .call_tool(request, context)
+                .await;
+            outcomes.push((name, result));
+        }
+        running.cancel().await.expect("close test server");
+        outcomes
+    }
 
+    fn codex_entry_count(db_path: &Path) -> i64 {
+        rusqlite::Connection::open(db_path)
+            .expect("open database for count")
+            .query_row("SELECT COUNT(*) FROM codex_entries", [], |row| row.get(0))
+            .expect("count Codex entries")
+    }
+
+    pub(super) fn database_snapshot(db_path: &Path) -> Vec<(String, Vec<String>)> {
+        let conn = rusqlite::Connection::open(db_path).expect("open database snapshot");
+        let table_names = {
+            let mut statement = conn
+                .prepare(
+                    "SELECT name FROM sqlite_schema
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )
+                .expect("list database tables");
+            statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("query database tables")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("read database table names")
+        };
+        table_names
+            .into_iter()
+            .map(|name| {
+                let quoted_name = name.replace('"', "\"\"");
+                let mut statement = conn
+                    .prepare(&format!("SELECT * FROM \"{quoted_name}\""))
+                    .expect("prepare table snapshot");
+                let column_count = statement.column_count();
+                let mut rows = statement.query([]).expect("query table snapshot");
+                let mut values = Vec::new();
+                while let Some(row) = rows.next().expect("read table snapshot row") {
+                    let row_values = (0..column_count)
+                        .map(|index| {
+                            row.get::<_, rusqlite::types::Value>(index)
+                                .expect("read table snapshot value")
+                        })
+                        .collect::<Vec<_>>();
+                    values.push(format!("{row_values:?}"));
+                }
+                values.sort();
+                (name, values)
+            })
+            .collect()
+    }
+
+    pub(super) fn assert_unadmitted_error(name: &str, result: CallOutcome) {
+        let error = result.expect_err("unadmitted tool call must be stopped");
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{name}");
+        assert_eq!(error.message.as_ref(), D2A_EGRESS_DENIED_MARKER, "{name}");
+        assert!(error.data.is_none(), "{name}");
+    }
+
+    fn assert_not_unadmitted_error(name: &str, result: CallOutcome) {
+        if let Err(error) = result {
+            assert!(
+                !error.message.starts_with(D2A_EGRESS_DENIED_MARKER),
+                "{name} was refused before router dispatch: {error:?}"
+            );
+        }
+    }
+
+    async fn assert_every_tool_denied(server: GrimodexServer, db_path: &Path) {
         let payload = serde_json::json!({
             "scene_id": "scene-with-a-large-body",
             "title": "scene-title-".repeat(100_000),
             "chat_message": "chat-content-".repeat(100_000),
-        });
-        let peer = running.peer().clone();
-        for (id, name) in PROFILE_TOOL_LEDGER.iter().enumerate() {
-            let request = rmcp::model::CallToolRequestParams::new(*name)
-                .with_arguments(payload.as_object().expect("object payload").clone());
-            let context = RequestContext::new(RequestId::Number(id as i64 + 2), peer.clone());
-            let error = running
-                .service()
-                .call_tool(request, context)
-                .await
-                .expect_err("tool call must be stopped");
-            assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
-            assert_eq!(error.message.as_ref(), D2A_EGRESS_DENIED_MARKER);
-            assert!(error.data.is_none());
-            assert!(!error.message.contains("scene-title-"));
-            assert!(!error.message.contains("chat-content-"));
+        })
+        .as_object()
+        .expect("large test payload is an object")
+        .clone();
+        let requests = PROFILE_TOOL_LEDGER
+            .iter()
+            .map(|(name, _)| ((*name).to_string(), payload.clone()))
+            .chain(std::iter::once((
+                "create_codex_entry".to_string(),
+                write_tool_arguments("create_codex_entry"),
+            )));
+        let outcomes = call_tool_requests(server, requests).await;
+        for (name, result) in outcomes {
+            assert_unadmitted_error(&name, result);
         }
-        running.cancel().await.expect("close test server");
+        assert_eq!(codex_entry_count(db_path), 0, "handler side effect");
+    }
+
+    #[tokio::test]
+    async fn unadmitted_profile_denies_every_routed_tool_before_handler_dispatch() {
+        let (root, db_path) = test_database();
+        let server = fixture_server(&db_path, false).with_profile_paths(None);
+        assert_every_tool_denied(server, &db_path).await;
+
+        let restricted_paths = profile_paths(&root, "restricted");
+        write_profile_state(&restricted_paths, true);
+        let server = fixture_server(&db_path, false).with_profile_paths(Some(restricted_paths));
+        assert_every_tool_denied(server, &db_path).await;
+
+        let broken_paths = profile_paths(&root, "broken");
+        std::fs::write(&broken_paths.state_file, b"{").expect("write broken profile state");
+        let server = fixture_server(&db_path, false).with_profile_paths(Some(broken_paths));
+        assert_every_tool_denied(server, &db_path).await;
+
+        let busy_paths = profile_paths(&root, "busy");
+        write_profile_state(&busy_paths, false);
+        let exclusive = try_acquire_exclusive(&busy_paths.user_data).expect("hold exclusive lease");
+        let server = fixture_server(&db_path, false).with_profile_paths(Some(busy_paths));
+        assert_every_tool_denied(server, &db_path).await;
+        drop(exclusive);
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn admitted_profile_dispatches_every_routed_tool_to_its_handler() {
+        let (root, db_path) = test_database();
+        for (index, write_state) in [false, true].into_iter().enumerate() {
+            let paths = profile_paths(&root, &format!("open-{index}"));
+            if write_state {
+                write_profile_state(&paths, false);
+            } else {
+                assert!(!paths.state_file.exists(), "missing state is open");
+            }
+            let user_data = paths.user_data.clone();
+            let server = fixture_server(&db_path, false).with_profile_paths(Some(paths));
+            let malformed = serde_json::json!({"not_a_tool_argument": true})
+                .as_object()
+                .expect("malformed payload is an object")
+                .clone();
+            let requests = PROFILE_TOOL_LEDGER
+                .iter()
+                .map(|(name, _)| ((*name).to_string(), malformed.clone()))
+                .chain(std::iter::once((
+                    "no_such_tool".to_string(),
+                    malformed.clone(),
+                )));
+            let outcomes = call_tool_requests(server, requests).await;
+            for (name, result) in outcomes {
+                assert_not_unadmitted_error(&name, result);
+            }
+            let exclusive = try_acquire_exclusive(&user_data)
+                .expect("profile lease is released after handler completion");
+            drop(exclusive);
+        }
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn admitted_calls_reach_real_handlers_and_return_data() {
+        let (root, db_path) = test_database();
+        let paths = profile_paths(&root, "open");
+        let server = fixture_server(&db_path, false).with_profile_paths(Some(paths));
+        let outcomes = call_tool_requests(
+            server,
+            [
+                ("get_project".to_string(), Arguments::new()),
+                (
+                    "create_codex_entry".to_string(),
+                    write_tool_arguments("create_codex_entry"),
+                ),
+            ],
+        )
+        .await;
+        let mut outcomes = outcomes.into_iter();
+        let project = outcomes
+            .next()
+            .expect("get_project response")
+            .1
+            .expect("get_project succeeds");
+        let project = match project {
+            CallToolResponse::Complete(result) => result,
+            _ => panic!("get_project returns a completed result"),
+        };
+        let project_text = project.content[0]
+            .as_text()
+            .expect("get_project returns text")
+            .text
+            .as_str();
+        assert!(project_text.contains("Novel"), "real project data is returned");
+        outcomes
+            .next()
+            .expect("create_codex_entry response")
+            .1
+            .expect("create_codex_entry succeeds");
+        assert_eq!(codex_entry_count(&db_path), 1, "write reaches database");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn admitted_call_holds_profile_lease_while_handler_waits_for_database_lock() {
+        use std::time::Duration;
+
+        let (root, db_path) = test_database();
+        let paths = profile_paths(&root, "open");
+        let user_data = paths.user_data.clone();
+        let connection = rusqlite::Connection::open(&db_path).expect("open server connection");
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .expect("wait for SQLite writer lock");
+        let server = fixture_server_with_connection(connection, false)
+            .with_profile_paths(Some(paths));
+        let writer = rusqlite::Connection::open(&db_path).expect("open lock-holding connection");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold SQLite writer lock");
+        let lock_probe = rusqlite::Connection::open(&db_path).expect("open lock probe");
+        lock_probe
+            .busy_timeout(Duration::ZERO)
+            .expect("make lock probe nonblocking");
+        assert!(
+            lock_probe.execute_batch("BEGIN IMMEDIATE").is_err(),
+            "test writer lock blocks a second SQLite writer"
+        );
+
+        let mut call = tokio::spawn(call_tool_requests(
+            server,
+            [(
+                "create_codex_entry".to_string(),
+                write_tool_arguments("create_codex_entry"),
+            )],
+        ));
+        // The call is admitted within milliseconds and then waits on the SQLite writer lock
+        // (busy_timeout 5 s). Probe only after that settling time: an earlier exclusive probe
+        // could itself make the call's shared admission fail.
+        let early_result = tokio::time::timeout(Duration::from_millis(1000), &mut call).await;
+        let handler_stayed_pending = early_result.is_err();
+        let lease_busy_during_handler = matches!(
+            try_acquire_exclusive(&user_data),
+            Err(grimodex_db::profile_lease::ProfileLeaseError::Busy)
+        );
+
+        writer
+            .execute_batch("COMMIT")
+            .expect("release SQLite writer lock");
+        let outcomes = match early_result {
+            Ok(result) => result.expect("join tool call"),
+            Err(_) => tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("handler completes after writer lock release")
+                .expect("join tool call"),
+        };
+
+        outcomes[0]
+            .1
+            .as_ref()
+            .expect("create_codex_entry succeeds after lock release");
+        assert!(
+            lease_busy_during_handler,
+            "profile lease stays held while the routed handler is active"
+        );
+        assert!(
+            handler_stayed_pending,
+            "handler waits for the held SQLite writer lock until commit"
+        );
+        let exclusive = try_acquire_exclusive(&user_data)
+            .expect("profile lease is released after handler completion");
+        drop(exclusive);
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[tokio::test]
+    async fn readonly_server_refuses_every_write_tool_through_the_router() {
+        let (root, db_path) = test_database();
+        let before = database_snapshot(&db_path);
+        let paths = profile_paths(&root, "open");
+        write_profile_state(&paths, false);
+        let server = fixture_server(&db_path, true).with_profile_paths(Some(paths));
+        let requests = WRITE_TOOL_PAYLOADS
+            .iter()
+            .map(|(name, payload)| {
+                let arguments = serde_json::from_str::<serde_json::Value>(payload)
+                    .expect("valid shared write payload")
+                    .as_object()
+                    .expect("write payload is an object")
+                    .clone();
+                ((*name).to_string(), arguments)
+            })
+            .chain(std::iter::once((
+                "get_codex_entry".to_string(),
+                serde_json::json!({"entry_id": 7})
+                    .as_object()
+                    .expect("invalid read payload is an object")
+                    .clone(),
+            )));
+        let mut outcomes = call_tool_requests(server, requests).await.into_iter();
+        for _ in 0..WRITE_TOOL_PAYLOADS.len() {
+            let (name, result) = outcomes.next().expect("write tool response");
+            let error = result.expect_err("readonly write must be rejected");
+            assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{name}");
+            assert_eq!(
+                error.message.as_ref(),
+                "Server is running in readonly mode; write tools are disabled",
+                "{name}"
+            );
+        }
+        let read_result = outcomes
+            .next()
+            .expect("read tool response")
+            .1;
+        let read_error = match read_result {
+            Err(error) => error.message.to_string(),
+            Ok(CallToolResponse::Complete(result)) => {
+                assert_eq!(result.is_error, Some(true));
+                result.content[0]
+                    .as_text()
+                    .expect("malformed read payload returns text error")
+                    .text
+                    .clone()
+            }
+            Ok(_) => panic!("malformed read payload returns an error"),
+        };
+        assert!(!read_error.starts_with(D2A_EGRESS_DENIED_MARKER));
+        assert!(!read_error.contains("readonly mode"));
+        assert_eq!(database_snapshot(&db_path), before, "readonly DB unchanged");
+        std::fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[test]
+    fn ledger_classifies_writes_exactly_as_the_policy_gate_matrix() {
+        let ledger_writes: HashSet<&str> = PROFILE_TOOL_LEDGER
+            .iter()
+            .filter(|(_, access)| *access == ToolAccess::Write)
+            .map(|(name, _)| *name)
+            .collect();
+        let policy_writes: HashSet<&str> = WRITE_TOOL_PAYLOADS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(policy_writes.len(), WRITE_TOOL_PAYLOADS.len());
+        assert_eq!(ledger_writes.len(), 14);
+        assert_eq!(ledger_writes, policy_writes);
     }
 
     #[test]
     fn tool_inventory_matches_every_router_tool_exactly() {
-        let ledger_names: HashSet<&str> = PROFILE_TOOL_LEDGER.iter().copied().collect();
+        let ledger_names: HashSet<&str> = PROFILE_TOOL_LEDGER
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
         assert_eq!(
             ledger_names.len(),
             PROFILE_TOOL_LEDGER.len(),
@@ -882,7 +1260,7 @@ mod tool_route_tests {
         assert_eq!(
             ledger_names,
             router_names.iter().map(String::as_str).collect(),
-            "every generated router tool must have an explicit egress disposition"
+            "every generated router tool must have an explicit test classification"
         );
         assert!(ledger_names.contains("select_project"));
     }
@@ -1024,3 +1402,6 @@ mod tool_route_tests {
         assert!(properties.contains_key("include_settled"));
     }
 }
+
+#[cfg(test)]
+mod router_hidden_tests;

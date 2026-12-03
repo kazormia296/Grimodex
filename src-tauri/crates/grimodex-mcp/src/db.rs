@@ -1189,7 +1189,7 @@ const CODEX_BASE_VISIBLE: &str = "e.context_mode IN ('always', 'mentioned', 'sup
 
 /// 場面を持たない一覧・件数では base の許可値と、不明な override の有無を判定する。
 /// hidden の Phase はその内容だけを除き、場面を持つ `get_writing_context` の解決は別の作業。
-const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')
+pub(crate) const CODEX_VISIBLE_WITHOUT_SCENE: &str = "e.context_mode IN ('always', 'mentioned', 'suppress')
     AND NOT EXISTS (
         SELECT 1 FROM codex_entry_phases p
         WHERE p.entry_id = e.id

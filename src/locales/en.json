@@ -3730,6 +3730,7 @@
     "pickupFailed": "Failed to pick up",
     "pickupSuccess": "Restored",
     "brokenLinkWarning": "Restored, but some links are broken",
+    "restoredHiddenWarning": "Some details could not be restored, so this was restored as \"Exclude from AI\". Please review it.",
     "noDropTarget": "No pickup target is open",
     "copyToClipboard": "Copy to clipboard",
     "copied": "Copied",
@@ -4892,7 +4893,8 @@
     "exportFailed": "Could not export the recovery file"
   },
   "sceneLoad": {
-    "failed": "Failed to load scene content (saving paused for this scene): {{reason}}"
+    "failed": "Failed to load content (saving paused for this document): {{reason}}",
+    "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen."
   },
   "debugLog": {
     "logCopied": "Logs copied",

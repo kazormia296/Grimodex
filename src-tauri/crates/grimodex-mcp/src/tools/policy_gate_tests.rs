@@ -6,6 +6,59 @@ use crate::server::{
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData;
 
+pub(crate) const WRITE_TOOL_PAYLOADS: &[(&str, &str)] = &[
+    ("create_snippet", r#"{"request_id":"r1","title":"Note"}"#),
+    ("create_foreshadow", r#"{"request_id":"r2","title":"Clue"}"#),
+    (
+        "update_foreshadow",
+        r#"{"request_id":"r3","id":"f1","base_version":0}"#,
+    ),
+    (
+        "propose_scene_body",
+        r#"{"scene_id":"s1","text":"Prose"}"#,
+    ),
+    (
+        "create_codex_entry",
+        r#"{"request_id":"r4","type_slug":"character","name":"Alice"}"#,
+    ),
+    (
+        "update_codex_entry",
+        r#"{"request_id":"r5","entry_id":"e1","base_version":0}"#,
+    ),
+    (
+        "create_event",
+        r#"{"request_id":"r6","title":"Event","start_time":1,"precision":"exact"}"#,
+    ),
+    (
+        "update_event",
+        r#"{"request_id":"r7","event_id":"event-1","base_version":0}"#,
+    ),
+    (
+        "delete_event",
+        r#"{"request_id":"r8","event_id":"event-1","base_version":0}"#,
+    ),
+    (
+        "stamp_scene_event",
+        r#"{"request_id":"r9","scene_id":"s1","event_id":"event-1"}"#,
+    ),
+    (
+        "unstamp_scene_event",
+        r#"{"request_id":"r10","scene_id":"s1","event_id":"event-1"}"#,
+    ),
+    (
+        "set_event_participants",
+        r#"{"request_id":"r11","event_id":"event-1","base_version":0,"codex_entry_ids":[]}"#,
+    ),
+    (
+        "add_event_relation",
+        r#"{"request_id":"r12","cause_event_id":"event-1","effect_event_id":"event-2"}"#,
+    ),
+    (
+        "remove_event_relation",
+        r#"{"request_id":"r13","cause_event_id":"event-1","effect_event_id":"event-2"}"#,
+    ),
+];
+
 fn make_server(raw: Option<&str>, project_exists: bool, project_id: &str) -> GrimodexServer {
     let conn = make_simple_db();
     if project_exists {
@@ -35,239 +88,77 @@ fn assert_denied(name: &str, result: Result<CallToolResult, ErrorData>, expected
 }
 
 async fn assert_all_write_tools_denied(server: &GrimodexServer, expected: &str) {
-    assert_denied(
-        "create_snippet",
-        snippets::create_snippet(
-            server,
-            snippets::CreateSnippetParams {
-                request_id: "r1".into(),
-                title: "Note".into(),
-                content: None,
-                scene_id: None,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "create_foreshadow",
-        foreshadow::create_foreshadow(
-            server,
-            foreshadow::CreateForeshadowParams {
-                request_id: "r2".into(),
-                title: "Clue".into(),
-                intent: None,
-                notes: None,
-                load_bearing: None,
-                secret: None,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "update_foreshadow",
-        foreshadow::update_foreshadow(
-            server,
-            foreshadow::UpdateForeshadowParams {
-                request_id: "r3".into(),
-                id: "f1".into(),
-                base_version: 0,
-                title: None,
-                intent: None,
-                notes: None,
-                load_bearing: None,
-                payoff_confirmed: None,
-                abandoned: None,
-                secret: None,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "propose_scene_body",
-        scene::propose_scene_body(
-            server,
-            scene::ProposeSceneBodyParams {
-                scene_id: "s1".into(),
-                text: "Prose".into(),
-                mode: None,
-                anchor_text: None,
-                anchor_position: None,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "create_codex_entry",
-        codex::create_codex_entry(
-            server,
-            codex::CreateCodexEntryParams {
-                request_id: "r4".into(),
-                type_slug: "character".into(),
-                name: "Alice".into(),
-                aliases: None,
-                summary: None,
-                content: None,
-                tags: None,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "update_codex_entry",
-        codex::update_codex_entry(
-            server,
-            codex::UpdateCodexEntryParams {
-                request_id: "r5".into(),
-                entry_id: "e1".into(),
-                base_version: 0,
-                name: None,
-                aliases: None,
-                summary: None,
-                content: None,
-                tags: None,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "create_event",
-        chronicle::create_event(
-            server,
-            chronicle::CreateEventParams {
-                request_id: "r6".into(),
-                title: "Event".into(),
-                note: None,
-                kind: None,
-                primary_codex_id: None,
-                location_codex_id: None,
-                start_time: Some(1),
-                precision: Some("exact".into()),
-                end_time: None,
-                start_minute: None,
-                end_minute: None,
-                start_granularity: None,
-                end_granularity: None,
-                secret: None,
-                reveal_scene_id: None,
-                participant_codex_ids: None,
-                scene_ids: None,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "update_event",
-        chronicle::update_event(
-            server,
-            chronicle::UpdateEventParams {
-                request_id: "r7".into(),
-                event_id: "event-1".into(),
-                base_version: 0,
-                title: None,
-                note: None,
-                kind: None,
-                primary_codex_id: None,
-                location_codex_id: None,
-                start_time: None,
-                end_time: None,
-                start_minute: None,
-                end_minute: None,
-                start_granularity: None,
-                end_granularity: None,
-                precision: None,
-                secret: None,
-                reveal_scene_id: None,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "delete_event",
-        chronicle::delete_event(
-            server,
-            chronicle::EventIdParams {
-                request_id: "r8".into(),
-                event_id: "event-1".into(),
-                base_version: 0,
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "stamp_scene_event",
-        chronicle::stamp_scene_event(
-            server,
-            chronicle::SceneEventParams {
-                request_id: "r9".into(),
-                scene_id: "s1".into(),
-                event_id: "event-1".into(),
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "unstamp_scene_event",
-        chronicle::unstamp_scene_event(
-            server,
-            chronicle::SceneEventParams {
-                request_id: "r10".into(),
-                scene_id: "s1".into(),
-                event_id: "event-1".into(),
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "set_event_participants",
-        chronicle::set_event_participants(
-            server,
-            chronicle::SetParticipantsParams {
-                request_id: "r11".into(),
-                event_id: "event-1".into(),
-                base_version: 0,
-                codex_entry_ids: vec![],
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "add_event_relation",
-        chronicle::add_event_relation(
-            server,
-            chronicle::EventRelationParams {
-                request_id: "r12".into(),
-                cause_event_id: "event-1".into(),
-                effect_event_id: "event-2".into(),
-            },
-        )
-        .await,
-        expected,
-    );
-    assert_denied(
-        "remove_event_relation",
-        chronicle::remove_event_relation(
-            server,
-            chronicle::EventRelationParams {
-                request_id: "r13".into(),
-                cause_event_id: "event-1".into(),
-                effect_event_id: "event-2".into(),
-            },
-        )
-        .await,
-        expected,
-    );
+    for &(name, payload) in WRITE_TOOL_PAYLOADS {
+        let result = match name {
+            "create_snippet" => {
+                snippets::create_snippet(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "create_foreshadow" => {
+                foreshadow::create_foreshadow(
+                    server,
+                    serde_json::from_str(payload).expect("payload"),
+                )
+                .await
+            }
+            "update_foreshadow" => {
+                foreshadow::update_foreshadow(
+                    server,
+                    serde_json::from_str(payload).expect("payload"),
+                )
+                .await
+            }
+            "propose_scene_body" => {
+                scene::propose_scene_body(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "create_codex_entry" => {
+                codex::create_codex_entry(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "update_codex_entry" => {
+                codex::update_codex_entry(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "create_event" => {
+                chronicle::create_event(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "update_event" => {
+                chronicle::update_event(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "delete_event" => {
+                chronicle::delete_event(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "stamp_scene_event" => {
+                chronicle::stamp_scene_event(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "unstamp_scene_event" => {
+                chronicle::unstamp_scene_event(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "set_event_participants" => {
+                chronicle::set_event_participants(
+                    server,
+                    serde_json::from_str(payload).expect("payload"),
+                )
+                .await
+            }
+            "add_event_relation" => {
+                chronicle::add_event_relation(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            "remove_event_relation" => {
+                chronicle::remove_event_relation(server, serde_json::from_str(payload).expect("payload"))
+                    .await
+            }
+            _ => panic!("missing policy gate handler for {name}"),
+        };
+        assert_denied(name, result, expected);
+    }
 }
 
 #[tokio::test]

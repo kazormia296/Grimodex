@@ -21,6 +21,18 @@ function gateAt(id: string, version: number) {
 }
 
 describe("live mirror の版の判定", () => {
+  it.each([
+    ["hidden の Phase", "H"],
+    ["項目のベース", null],
+    ["未記録", undefined],
+  ] as const)("「%s」の出所を lineage と一緒に運ぶ", (_label, source) => {
+    const lineage = { pane: 2 };
+    const reader = createSenderVersionReader(gateAt("a", 1), lineage, source);
+
+    expect(reader.bodySourcePhaseId).toBe(source);
+    expect(reader.lineage).toBe(lineage);
+  });
+
   it("発行の後に送り手の保存が確定して版が進んだ写しは当てる", () => {
     const sender = gateAt("a", 0);
     const receiver = gateAt("a", 0);
