@@ -271,6 +271,25 @@ it("送信元喪失による中断の書き込みに失敗しても、その Run
   ]);
 });
 
+it("中断の前処理で状態を読めなかった Run の heartbeat は続く", async () => {
+  const { recorder, backend, touch } = fixture();
+  await recorder.start(turn);
+  backend.agentRunBeginFinalizing.mockRejectedValueOnce(
+    new Error("一時的な書込み失敗"),
+  );
+  await expect(
+    recorder.beginFinalizing(turn, "completed", turn.assistantMessageId),
+  ).rejects.toThrow("AGENT_RUN_RECORDER_FAILED");
+  backend.agentRunGetStatus.mockRejectedValueOnce(new Error("読込み失敗"));
+  expect(
+    await recorder.interruptSender(turn.senderId, "renderer_lost"),
+  ).toEqual(["run-1"]);
+  expect(backend.agentRunGetStatus).toHaveBeenCalledOnce();
+  expect(backend.agentRunInterrupt).not.toHaveBeenCalled();
+  await tick();
+  expect(touch).toHaveBeenCalledExactlyOnceWith({ runId: "run-1" });
+});
+
 it.each(["interruptAll", "interruptSender"] as const)(
   "%s で中断が確定した Run は以後更新しない",
   async (method) => {

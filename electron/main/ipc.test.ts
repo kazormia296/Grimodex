@@ -33,6 +33,7 @@ import {
 } from "./agentApprovalExchange.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
+import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 
 const mocks = vi.hoisted(() => ({
@@ -92,6 +93,7 @@ const {
   consumeAndBindAgentAuthorityCapability,
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
+  recordLegacyAgentResponse,
   recordRendererHistoryJournalForIpc,
   registerIpcRouter,
 } = await import("./ipc.js");
@@ -2078,9 +2080,19 @@ describe("registerIpcRouter fail-soft logging", () => {
     );
   });
 
-  it("records the Native legacy reply before issuing capabilities and preserves the reply on recording failure", async () => {
+  it("旧経路の応答を capability 発行より先に記録し、台帳の失敗時も応答を返す", async () => {
+    const text = { type: "text", content: "返信" };
+    const thinking = {
+      type: "thinking",
+      content: "思考",
+      signature: "署名",
+      summary: "要約",
+    };
+    const ending = { type: "text", content: "続き" };
     const blocks = [
-      { type: "text", text: "reply" },
+      text,
+      thinking,
+      { type: "unknown", content: "保存対象外" },
       { type: "tool_use", id: "r", name: "get_scene", input: { id: "s" } },
       {
         type: "tool_use",
@@ -2088,6 +2100,7 @@ describe("registerIpcRouter fail-soft logging", () => {
         name: "create_foreshadow",
         input: { title: "clue" },
       },
+      ending,
     ];
     const response = { blocks, stopReason: "tool_use" };
     const sendAgentMessage = vi.fn(async () => JSON.stringify(response));
@@ -2191,8 +2204,9 @@ describe("registerIpcRouter fail-soft logging", () => {
       executionId: "execution",
       chatMessageId: "assistant-a",
       model: "settings-model",
+      responseBlocks: [text, thinking, ending],
       toolUses: blocks
-        .slice(1)
+        .filter((block) => "id" in block)
         .map(({ id, name, input }) => ({ id, name, input })),
     });
     finish("recorded");
@@ -2266,6 +2280,150 @@ describe("registerIpcRouter fail-soft logging", () => {
     expect(recorder.recordResponse).not.toHaveBeenCalled();
     expect(recorder.recordSubagentExecution).toHaveBeenCalledOnce();
   });
+
+  it.each(["保存成功", "保存拒否"])(
+    "W1 の %s を待ってから capability の可否を返し、研究の枝は監査だけに残す",
+    async (scenario) => {
+      const state = { runId: "run-1", status: "running", version: 0 };
+      let release!: () => void;
+      const pendingWrite = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const backend = {
+        agentRunStart: vi.fn(async () => JSON.stringify(state)),
+        agentRunAppendToolCalls: vi.fn(async () => "null"),
+        agentRunAddAuditExecutionId: vi.fn(async () => "null"),
+        agentRunWriteCheckpoint: vi.fn(
+          async ({
+            checkpoint,
+          }: {
+            checkpoint: {
+              conversation: [
+                { executionId: string; thinkingBlocks: unknown[] },
+              ];
+            };
+          }) => {
+            if (checkpoint.conversation[0].executionId === "child")
+              return "null";
+            await pendingWrite;
+            if (scenario === "保存拒否")
+              throw new Error("AGENT_RUN_CHECKPOINT_TOO_LARGE");
+            return "null";
+          },
+        ),
+        agentRunMarkNotResumable: vi.fn(async () => JSON.stringify(state)),
+      };
+      const recorder = createAgentRunRecorder({
+        backend: backend as unknown as Parameters<
+          typeof createAgentRunRecorder
+        >[0]["backend"],
+        isEnabled: () => true,
+        toolInputDigest: () => null,
+        newRunId: () => state.runId,
+      });
+      const turn: Parameters<typeof recorder.start>[0] = {
+        senderId: 704,
+        operationId: "turn",
+        projectId: "p",
+        chatSessionId: "chat",
+        route: "legacy",
+        userMessageId: "user",
+        userMessage: "依頼",
+        assistantMessageId: "assistant",
+        providerId: "provider",
+        modelId: "model",
+        endpointHash: "endpoint",
+        w0: {
+          userCreatedAt: "2026-12-03T03:00:00.000Z",
+          assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+          turn: {
+            activeSceneId: null,
+            effectiveSceneId: null,
+            mentionedSceneIds: [],
+            mentionedCodexIds: [],
+            commandInstruction: null,
+          },
+          limits: {
+            tokenBudget: 19_200,
+            maxToolCalls: 12,
+            maxUserQuestions: 8,
+          },
+        },
+      };
+      expect((await recorder.start(turn)).kind).toBe("recorded");
+      const thinking = {
+        type: "thinking",
+        content: "推論",
+        signature: " 署名 e\u0301\r\n ",
+        summary: "要約",
+      };
+      const reply = {
+        blocks: [
+          { type: "text", content: "前" },
+          thinking,
+          { type: "tool_use", id: "call", name: "get_scene", input: {} },
+          { type: "text", content: "後" },
+        ],
+      };
+      const auditContext = {
+        projectId: turn.projectId,
+        operationId: turn.operationId,
+        executionId: "primary",
+        pathId: "chat_agent_main",
+      };
+      const record = (audit: typeof auditContext) =>
+        recordLegacyAgentResponse(
+          recorder,
+          turn.senderId,
+          { auditContext: audit, chatMessageId: turn.assistantMessageId },
+          reply,
+          turn.modelId,
+        );
+      expect(
+        await record({
+          ...auditContext,
+          pathId: "agent_research_subagent",
+          executionId: "child",
+        }),
+      ).toBe(true);
+      expect(
+        backend.agentRunAddAuditExecutionId,
+      ).toHaveBeenCalledExactlyOnceWith({
+        runId: state.runId,
+        executionId: "child",
+      });
+      expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+
+      const responded = vi.fn();
+      const result = record(auditContext).then((allowed) => {
+        responded(allowed);
+        return allowed;
+      });
+      try {
+        await vi.waitFor(() =>
+          expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce(),
+        );
+        expect(responded).not.toHaveBeenCalled();
+        const [{ checkpoint }] = backend.agentRunWriteCheckpoint.mock.calls[0];
+        expect(checkpoint.conversation).toEqual([
+          {
+            executionId: "primary",
+            text: "前\n後",
+            thinkingBlocks: [thinking],
+            toolUseIds: ["call"],
+            results: [],
+          },
+        ]);
+        expect(checkpoint.conversation[0].thinkingBlocks[0]).toBe(thinking);
+      } finally {
+        release();
+      }
+      expect(await result).toBe(true);
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledTimes(
+        scenario === "保存拒否" ? 1 : 0,
+      );
+    },
+  );
 
   it("issues a tool-scoped capability only for the main chat-agent turn", async () => {
     const sendAgentMessage = vi.fn(async () =>

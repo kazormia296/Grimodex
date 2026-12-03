@@ -8,7 +8,11 @@ import {
   type AgentRunTerminalReason,
 } from "../shared/agentRunTypes.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
-import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
+import {
+  buildAgentRunResponseCheckpoint,
+  buildInitialAgentRunCheckpoint,
+  type AgentRunCheckpointV1,
+} from "./agentRunCheckpoint.js";
 import {
   AGENT_RUN_HEARTBEAT_INTERVAL_MS,
   createAgentRunHeartbeat,
@@ -45,7 +49,7 @@ type RunBackend = Required<
   >
 >;
 type Backend = RunBackend &
-  Pick<NapiBackendLike, "agentRunTouchActivity"> &
+  Pick<NapiBackendLike, "agentRunTouchActivity" | "agentRunWriteCheckpoint"> &
   Pick<
     NapiBackendLike,
     "agentRunListFinalizing" | "agentRunRecover" | "agentRunListOwned"
@@ -86,6 +90,7 @@ interface ResponseInput extends ExecutionInput {
   chatMessageId: string;
   model: string;
   toolUses: readonly { id: string; name: string; input: unknown }[];
+  responseBlocks?: readonly Readonly<Record<string, unknown>>[];
 }
 
 type StartResult =
@@ -162,6 +167,7 @@ interface TrackedRun {
   mastraMemoryTurn: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
+  checkpoint?: { value: AgentRunCheckpointV1; step: number };
   dirty: boolean;
   pendingTransitions: number;
   interruptRequested?: boolean;
@@ -363,22 +369,43 @@ export function createAgentRunRecorder({
 
   async function native<T>(
     scope: Workspace,
-    method: keyof RunBackend,
+    method: keyof RunBackend | "agentRunWriteCheckpoint",
     payload: unknown,
     id: string,
   ): Promise<T> {
     assertAvailable(scope);
     let result: T;
     try {
-      result = JSON.parse(await backend[method](payload)) as T;
+      const call = backend[method];
+      if (!call) throw new Error("AGENT_RUN_RECORDER_FAILED");
+      result = JSON.parse(await call.call(backend, payload)) as T;
     } catch (error) {
+      const message = error instanceof Error ? error.message : error;
+      if (
+        method === "agentRunWriteCheckpoint" &&
+        ((error instanceof Error && error.name === "AbortError") ||
+          message === "AGENT_RUN_CHECKPOINT_CANCELLED" ||
+          message === "No workspace is open" ||
+          message === "AGENT_RUN_WORKSPACE_CHANGED" ||
+          (typeof message === "string" &&
+            message.startsWith("WORKSPACE_SWITCHING:")))
+      ) {
+        // eslint-disable-next-line preserve-caught-error -- Native のエラー本文は公開しない。
+        throw new Error("AGENT_RUN_CHECKPOINT_CANCELLED");
+      }
       const code = parseAgentRunErrorCode(error) ?? "AGENT_RUN_RECORDER_FAILED";
       const logId = /^[A-Za-z0-9_-]{1,64}$/u.test(id) ? id : "invalid_id";
       logger?.warn(`${logId} ${code}`);
       // eslint-disable-next-line preserve-caught-error -- The Native error can contain payload data.
       throw new Error(code);
     }
-    if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
+    if (scope !== workspace) {
+      throw new Error(
+        method === "agentRunWriteCheckpoint"
+          ? "AGENT_RUN_CHECKPOINT_CANCELLED"
+          : "AGENT_RUN_WORKSPACE_CHANGED",
+      );
+    }
     return result;
   }
 
@@ -397,6 +424,7 @@ export function createAgentRunRecorder({
     }
     const { runId, version, status } = state;
     run.state = { runId, version, status };
+    if (!activeStatuses.has(status)) run.checkpoint = undefined;
     return state;
   }
 
@@ -616,7 +644,7 @@ export function createAgentRunRecorder({
       );
     }
     if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
-    const run = {
+    const run: TrackedRun = {
       binding,
       mastraMemoryTurn: input.mastraMemoryTurn === true,
       persistenceKey: {
@@ -626,6 +654,10 @@ export function createAgentRunRecorder({
         assistantMessageId: payload.originAssistantMessageId,
       },
       state,
+      checkpoint: initialCheckpoint && {
+        value: initialCheckpoint.checkpoint,
+        step: 1,
+      },
       dirty: false,
       pendingTransitions: 0,
     };
@@ -704,6 +736,76 @@ export function createAgentRunRecorder({
         runId,
       );
     });
+  }
+
+  async function writeResponseCheckpoint(
+    scope: Workspace,
+    run: TrackedRun,
+    input: ResponseInput,
+  ) {
+    const current = run.checkpoint;
+    const { runId, status } = run.state;
+    if (!current || scope !== workspace || !activeStatuses.has(status)) return;
+    const recorded = current.value.conversation.find(
+      ({ executionId }) => executionId === input.executionId,
+    );
+    // 同じ応答の再記録は何もしない。tool が違う再送は台帳だけが増えて会話が欠けるので、
+    // 書けなかった扱いにする。
+    if (
+      recorded &&
+      recorded.toolUseIds.length === input.toolUses.length &&
+      recorded.toolUseIds.every((id, index) => id === input.toolUses[index]?.id)
+    ) {
+      return;
+    }
+
+    // 応答が一つでも欠けたら、後続の応答で会話を上書きしない。
+    run.checkpoint = undefined;
+
+    let expectedStatus = status;
+    const step = current.step + 1;
+    try {
+      const next = recorded
+        ? undefined
+        : buildAgentRunResponseCheckpoint(current.value, input);
+      if (next) {
+        await native(
+          scope,
+          "agentRunWriteCheckpoint",
+          { runId, step, ...next },
+          runId,
+        );
+        run.checkpoint = { value: next.checkpoint, step };
+        return;
+      }
+    } catch (error) {
+      const code = error instanceof Error ? error.message : undefined;
+      if (
+        code === "AGENT_RUN_CHECKPOINT_CANCELLED" ||
+        code === "AGENT_RUN_TERMINAL"
+      )
+        return;
+      if (
+        code === "AGENT_RUN_VERSION_OR_STATUS_MISMATCH" ||
+        code === "AGENT_RUN_CHECKPOINT_STEP_MISMATCH"
+      ) {
+        const state = await readStatus(scope, runId).catch(() => undefined);
+        if (state && !activeStatuses.has(state.status)) return;
+        expectedStatus = state?.status ?? status;
+      }
+    }
+
+    // 再開可否だけを変える操作なので、失敗しても台帳と capability の判定を維持する。
+    await native(
+      scope,
+      "agentRunMarkNotResumable",
+      {
+        runId,
+        expectedStatus,
+        reason: "checkpoint_write_failed",
+      },
+      runId,
+    ).catch(() => undefined);
   }
 
   async function lifecycle(
@@ -1221,6 +1323,12 @@ export function createAgentRunRecorder({
                 expectedStatus: run.state.status,
                 reason: "ledger_write_failed",
               });
+            }
+            if (
+              result !== "failed" &&
+              (!binding || scope.executions.get(executionId) === binding)
+            ) {
+              await writeResponseCheckpoint(scope, run, input);
             }
             if (binding) {
               if (scope.executions.get(executionId) !== binding)
