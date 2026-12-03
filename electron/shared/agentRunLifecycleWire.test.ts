@@ -336,3 +336,306 @@ describe("start の作者本文", () => {
     ).toEqual({ ok: false });
   });
 });
+
+const w0 = {
+  userCreatedAt: "2026-12-03T03:00:00.000Z",
+  assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+  turn: {
+    activeSceneId: "scene",
+    effectiveSceneId: null,
+    mentionedSceneIds: ["scene-2"],
+    mentionedCodexIds: ["codex"],
+    commandInstruction: "  指示\n",
+  },
+  limits: { tokenBudget: 10_000_000, maxToolCalls: 512, maxUserQuestions: 64 },
+};
+
+it.each([
+  "operationId",
+  "projectId",
+  "expectedWorkspacePath",
+  "chatSessionId",
+  "userMessageId",
+  "assistantMessageId",
+  "provider",
+  "model",
+  "endpointId",
+] as const)("start の %s は単独サロゲートを拒み、絵文字を保つ", (field) => {
+  for (const invalid of ["a\uD800b", "a\uDC00b"]) {
+    expect(
+      parseAgentRunNotifyRequest({ ...start, w0, [field]: invalid }),
+    ).toEqual({ ok: false });
+  }
+  const request = { ...start, w0, [field]: "a😀b" };
+  expect(parseAgentRunNotifyRequest(request)).toEqual({
+    ok: true,
+    value: request,
+  });
+});
+
+it("開始以外の ID と workspace パスは従来どおり受け付ける", () => {
+  const request = {
+    ...finalizing,
+    operationId: "turn-\uD800",
+    projectId: "project-\uDC00",
+    expectedWorkspacePath: "/workspace/\uD800",
+    assistantMessageId: "assistant-\uDC00",
+  };
+  expect(parseAgentRunNotifyRequest(request)).toEqual({
+    ok: true,
+    value: request,
+  });
+});
+
+describe("start の w0", () => {
+  it("前後の空白と配列順を保ち、開始以外では w0 を拒む", () => {
+    const request = { ...start, w0 };
+    const result = parseAgentRunNotifyRequest(request);
+    expect(result).toEqual({ ok: true, value: request });
+    if (result.ok && result.value.event === "start") {
+      expect(result.value.w0?.turn.mentionedSceneIds).not.toBe(
+        w0.turn.mentionedSceneIds,
+      );
+    }
+    for (const event of [finalizing, finalized, closed]) {
+      expect(parseAgentRunNotifyRequest({ ...event, w0 })).toEqual({
+        ok: false,
+      });
+    }
+  });
+
+  it.each(["userCreatedAt", "assistantCreatedAt"] as const)(
+    "%s は正規の UTC ISO 日時だけを受け付ける",
+    (field) => {
+      for (const invalid of [
+        "2026-12-03",
+        "2026-12-03T03:00:00Z",
+        "2026-12-03T12:00:00.000+09:00",
+        "2026-02-30T03:00:00.000Z",
+        "2026-12-03T03:00:00.00\uD800Z",
+        "2026-12-03T03:00:00.00\uDC00Z",
+        "日時",
+        0,
+      ]) {
+        expect(
+          parseAgentRunNotifyRequest({
+            ...start,
+            w0: { ...w0, [field]: invalid },
+          }),
+        ).toEqual({ ok: false });
+      }
+      expect(
+        parseAgentRunNotifyRequest({
+          ...start,
+          w0: {
+            ...w0,
+            [field]: "+010000-01-01T00:00:00.000Z",
+          },
+        }).ok,
+      ).toBe(true);
+    },
+  );
+
+  it.each([
+    "activeSceneId",
+    "effectiveSceneId",
+    "mentionedSceneIds",
+    "mentionedCodexIds",
+  ] as const)("%s の ID は長さ・空白・サロゲートを検証する", (field) => {
+    const parse = (id: unknown) =>
+      parseAgentRunNotifyRequest({
+        ...start,
+        w0: {
+          ...w0,
+          turn: {
+            ...w0.turn,
+            [field]: field.startsWith("mentioned") ? [id] : id,
+          },
+        },
+      });
+    expect(parse("x".repeat(512)).ok).toBe(true);
+    expect(parse("a😀b").ok).toBe(true);
+    for (const invalid of [
+      "",
+      " x",
+      "x ",
+      "x".repeat(513),
+      "a\uD800b",
+      "a\uDC00b",
+      1,
+    ]) {
+      expect(parse(invalid)).toEqual({ ok: false });
+    }
+  });
+
+  it.each(["mentionedSceneIds", "mentionedCodexIds"] as const)(
+    "%s は余分な own property の無い密な配列で 256 件まで",
+    (field) => {
+      const parse = (ids: unknown) =>
+        parseAgentRunNotifyRequest({
+          ...start,
+          w0: {
+            ...w0,
+            turn: { ...w0.turn, [field]: ids },
+          },
+        });
+      expect(parse([]).ok).toBe(true);
+      expect(parse(Array(256).fill("id")).ok).toBe(true);
+      const getter = vi.fn(() => "id");
+      for (const invalid of [
+        null,
+        "id",
+        [null],
+        Array(257).fill("id"),
+        Array(1),
+        Object.setPrototypeOf(
+          Array(1),
+          Object.assign(Object.create(Array.prototype), { 0: "id" }),
+        ),
+        Object.assign(["id"], { extra: true }),
+        Object.assign(["id"], { [Symbol("extra")]: true }),
+        Object.defineProperty(["id"], "hidden", { value: true }),
+        Object.defineProperty(["id"], "0", { get: getter }),
+      ]) {
+        expect(parse(invalid)).toEqual({ ok: false });
+      }
+      expect(getter).not.toHaveBeenCalled();
+    },
+  );
+
+  it("commandInstruction は UTF-8 で 64 KiB まで受け付ける", () => {
+    const parse = (commandInstruction: unknown) =>
+      parseAgentRunNotifyRequest({
+        ...start,
+        w0: { ...w0, turn: { ...w0.turn, commandInstruction } },
+      });
+    const boundary = "𠮷".repeat(16 * 1024);
+    for (const value of [null, "", boundary, "a".repeat(64 * 1024)]) {
+      expect(parse(value).ok).toBe(true);
+    }
+    for (const invalid of [
+      boundary + "a",
+      0,
+      {},
+      undefined,
+      "\uD800",
+      "a\uDC00",
+    ]) {
+      expect(parse(invalid)).toEqual({ ok: false });
+    }
+    const encode = vi.spyOn(TextEncoder.prototype, "encode");
+    try {
+      expect(parse("a".repeat(64 * 1024 + 1))).toEqual({ ok: false });
+      expect(encode).not.toHaveBeenCalled();
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
+  it.each(["\uD800", "a\uDC00"])(
+    "単独サロゲートを含む本文を拒む（%#）",
+    (userMessage) => {
+      expect(parseAgentRunNotifyRequest({ ...start, userMessage, w0 })).toEqual(
+        { ok: false },
+      );
+      expect(parseAgentRunNotifyRequest({ ...start, userMessage })).toEqual({
+        ok: false,
+      });
+    },
+  );
+
+  it.each(Object.entries(w0.limits))(
+    "%s は正の safe integer で暫定上限まで",
+    (field, max) => {
+      const parse = (limit: unknown) =>
+        parseAgentRunNotifyRequest({
+          ...start,
+          w0: { ...w0, limits: { ...w0.limits, [field]: limit } },
+        });
+      expect(parse(1).ok).toBe(true);
+      expect(parse(max).ok).toBe(true);
+      for (const invalid of [
+        max + 1,
+        0,
+        -1,
+        1.5,
+        Infinity,
+        NaN,
+        Number.MAX_SAFE_INTEGER + 1,
+        "1",
+        null,
+      ]) {
+        expect(parse(invalid)).toEqual({ ok: false });
+      }
+    },
+  );
+
+  it.each(["w0", "turn", "limits"] as const)(
+    "%s の欠落・余分な key・symbol・accessor・継承値を拒む",
+    (layer) => {
+      const fields = layer === "w0" ? w0 : w0[layer];
+      const parse = (value: unknown) =>
+        parseAgentRunNotifyRequest({
+          ...start,
+          w0: layer === "w0" ? value : { ...w0, [layer]: value },
+        });
+      const getter = vi.fn();
+      for (const key of Object.keys(fields)) {
+        const partial: Record<string, unknown> = { ...fields };
+        const field = partial[key];
+        delete partial[key];
+        for (const invalid of [
+          partial,
+          Object.assign(Object.create({ [key]: field }), partial),
+          Object.defineProperty({ ...partial }, key, { get: getter }),
+        ]) {
+          expect(parse(invalid)).toEqual({ ok: false });
+        }
+      }
+      for (const invalid of [
+        null,
+        [],
+        { ...fields, extra: true },
+        { ...fields, [Symbol("extra")]: true },
+        Object.defineProperty({ ...fields }, "hidden", { value: true }),
+      ]) {
+        expect(parse(invalid)).toEqual({ ok: false });
+      }
+      expect(getter).not.toHaveBeenCalled();
+    },
+  );
+
+  it("w0 自体の getter を呼び出さない", () => {
+    const get = vi.fn(() => w0);
+    expect(
+      parseAgentRunNotifyRequest(
+        Object.defineProperty({ ...start }, "w0", { get }),
+      ),
+    ).toEqual({ ok: false });
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("エスケープ込みの start 全体を UTF-8 JSON で 1 MiB まで受け付ける", () => {
+    const ids = Array<string>(256).fill("\u0000".repeat(256));
+    const request = {
+      ...start,
+      userMessage: "",
+      w0: {
+        ...w0,
+        turn: { ...w0.turn, mentionedSceneIds: ids, mentionedCodexIds: ids },
+      },
+    };
+    const emptyBytes = Buffer.byteLength(JSON.stringify(request), "utf8");
+    request.userMessage = "é" + "a".repeat(1024 * 1024 - emptyBytes - 2);
+    expect(Buffer.byteLength(JSON.stringify(request), "utf8")).toBe(
+      1024 * 1024,
+    );
+    expect(parseAgentRunNotifyRequest(request).ok).toBe(true);
+    expect(
+      parseAgentRunNotifyRequest({
+        ...request,
+        userMessage: request.userMessage + "a",
+      }),
+    ).toEqual({ ok: false });
+  });
+});

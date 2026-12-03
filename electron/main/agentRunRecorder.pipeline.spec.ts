@@ -409,7 +409,7 @@ describe("agent_run_notify against the real Native addon", () => {
       interruptReason: "workspace_switched",
     },
   ] as const)(
-    "records a legacy run through main for $word",
+    "main 経由で legacy Run を開始し、$word を処理する",
     async (expected) => {
       const { native, recorder, turn, openResult, workspacePath } =
         await openFixture();
@@ -486,7 +486,24 @@ describe("agent_run_notify against the real Native addon", () => {
         chatSessionId: run.chatSessionId,
         userMessageId: run.userMessageId,
         assistantMessageId: run.assistantMessageId,
-      } as const;
+        userMessage: "Fixture message",
+        w0: {
+          userCreatedAt: "2026-12-03T03:00:00.000Z",
+          assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+          turn: {
+            activeSceneId: null,
+            effectiveSceneId: null,
+            mentionedSceneIds: [],
+            mentionedCodexIds: [],
+            commandInstruction: null,
+          },
+          limits: {
+            tokenBudget: 19_200,
+            maxToolCalls: 12,
+            maxUserQuestions: 8,
+          },
+        },
+      } satisfies AgentRunNotifyRequest;
       expect(
         await invoke(
           { sender: { ...sender, id: sender.id + 1 } },
