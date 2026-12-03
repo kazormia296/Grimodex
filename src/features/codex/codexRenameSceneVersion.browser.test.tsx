@@ -427,7 +427,7 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 100));
   _resetDocumentSaveCoordinatorForTests();
   _resetRetainedEditorRecoveryDraftsForTests();
-  useExternalWriteStore.setState({ conflicts: [] });
+  useExternalWriteStore.getState().clear();
   useCodexStore.setState({ entries: [], selectedEntry: null });
   usePhaseStore.getState().resetForProject();
   useTreeStore.setState({ activeSceneId: undefined });
