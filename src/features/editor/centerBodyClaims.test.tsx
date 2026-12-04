@@ -104,12 +104,13 @@ describe("pane の読込みの試行ごとの登録", () => {
     hook.unmount();
   });
 
-  it("読み込まないと決めた時と、読込みの失敗では、登録を下ろす", () => {
+  it("読み込まないと決めた時は戻り先の登録を残し、読込みの失敗では下ろす", () => {
     const hook = claimsOf();
     hook.result.current("kept").commit();
+    // 詳細欄を保存できず、commit せずに終わる試行。
     const blocked = hook.result.current("blocked");
-    blocked.giveUpUnsavedDetail();
-    expect(claimed("kept")).toBe(false);
+    blocked.abandon();
+    expect(claimed("kept")).toBe(true);
     expect(claimed("blocked")).toBe(false);
     const broken = hook.result.current("broken");
     broken.commit();
@@ -173,5 +174,41 @@ describe("帯の「自分の版を残す」の届き先", () => {
     stopWideAgain();
     stopTabAgain();
     expect(await delivered()).toBe("");
+  });
+
+  it("未保存の面を先に選び、その中は広い表示、次に最後に登録した面", async () => {
+    const key = { kind: "codex", id: "keep-unsaved", phaseId: null } as const;
+    const unsaved = new Set<string>();
+    const calls: string[] = [];
+    const register = (name: string, wide: boolean) =>
+      registerStandaloneKeepMine(
+        key,
+        async () => {
+          calls.push(name);
+        },
+        wide,
+        () => unsaved.has(name),
+      );
+    const delivered = async () => {
+      calls.length = 0;
+      await keepMineInStandaloneEditor(key);
+      return calls.join();
+    };
+    const stops = [
+      register("tabA", false),
+      register("wide", true),
+      register("tabB", false),
+    ];
+    expect(await delivered()).toBe("wide");
+    // 状態は呼ぶ時点で読む（登録し直さない）。
+    unsaved.add("tabA");
+    expect(await delivered()).toBe("tabA");
+    unsaved.add("tabB");
+    expect(await delivered()).toBe("tabB");
+    unsaved.add("wide");
+    expect(await delivered()).toBe("wide");
+    unsaved.clear();
+    expect(await delivered()).toBe("wide");
+    for (const stop of stops) stop();
   });
 });

@@ -300,7 +300,19 @@ export function useEditorPaneDocumentLoad({
           const saved = await detailSave;
           if (isLoadStale()) return;
           if (!saved) {
-            centerBody.giveUpUnsavedDetail();
+            // 中央はこの項目を開かず、通知して戻るか閉じる。この項目の登録は
+            // finally の abandon が下ろし、持ったままの文書の登録は残る。
+            const { leaveUnsavedDetail } =
+              await import("./centerOpenSaveFailure");
+            if (isLoadStale()) return;
+            preserveCurrentLoadedDocumentRef.current = leaveUnsavedDetail({
+              pane: prevSceneIdRef,
+              nodeId,
+              groupIndex,
+              heldId: loadedDocumentKeyRef.current?.id ?? null,
+              heldPhaseId: loadedCodexTabOverrideRef.current,
+            });
+            setIsSceneContentLoading(false);
             return;
           }
         }

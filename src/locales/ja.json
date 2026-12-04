@@ -2619,6 +2619,7 @@
       "empty": "(空)",
       "contentLabel": "説明",
       "bodyOpenInCentralEditor": "中央のエディタで開いているため、本文はここでは読むだけです。",
+      "centerOpenSaveFailed": "詳細欄の保存に失敗したため、中央では開きませんでした。",
       "customDetailsTitle": "カスタム詳細",
       "showBaseContent": "ベースの説明を表示",
       "selectPlaceholder": "— 選択 —",

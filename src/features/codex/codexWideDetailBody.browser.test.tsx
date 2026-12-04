@@ -68,6 +68,7 @@ import { useCodexStore } from "./codexStore";
 import type { CodexEntry } from "./api";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { usePhaseStore } from "./phaseStore";
+import { useTabStore } from "@/features/editor/tabStore";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -1735,6 +1736,57 @@ describe("狭い表示の詳細欄と、同じ項目を開いた中央のタブ"
         SAVED,
       );
       expect(s.contentSaves().every((save) => save.ok)).toBe(true);
+    },
+    T,
+  );
+});
+
+/** SceneEditor と同じく、左の面の前面のタブがある時だけ中央を描く。 */
+function CentralTab() {
+  const nodeId = useTabStore((state) => state.activeTabId);
+  return nodeId ? (
+    <EditorPane
+      nodeId={nodeId}
+      contentType="codex"
+      groupIndex={0}
+      onFocus={() => {}}
+    />
+  ) : null;
+}
+
+describe("中央を開く前の詳細欄の保存に失敗した時", () => {
+  it(
+    "タブは開かず通知し、詳細欄にそのまま打てる",
+    async () => {
+      useTabStore.setState({ tabs: [], activeTabId: null });
+      const s = await setup(NARROW);
+      await s.detailReady("start.");
+      await waitFor(() => expect(s.detail()!.isEditable).toBe(true));
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      const errors = vi.spyOn(toast, "error");
+      h.failContent = true;
+      render(
+        <div style={{ width: 600, height: 500 }}>
+          <CentralTab />
+        </div>,
+      );
+      act(() => useTabStore.getState().openCodexTab(s.id));
+      await waitFor(
+        () => expect(useTabStore.getState().tabs).toEqual([]),
+        SAVED,
+      );
+      expect(
+        errors.mock.calls.filter(
+          ([message]) =>
+            message === i18next.t("codex.detail.centerOpenSaveFailed"),
+        ),
+      ).toHaveLength(1);
+      expect(s.detail()!.state.doc.textContent).toBe("start.(D1)");
+      expect(s.detail()!.view.dom.getAttribute("contenteditable")).toBe("true");
+      expect(s.view.queryByTestId("codex-body-center-notice")).toBeNull();
+      h.failContent = false;
+      await s.typeAtEnd(s.detail()!, "(D2)");
+      await waitFor(() => expect(dbText()).toBe("start.(D1)(D2)"), SAVED);
     },
     T,
   );

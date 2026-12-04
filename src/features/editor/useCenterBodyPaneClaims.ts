@@ -28,12 +28,6 @@ export interface CenterBodyAttempt {
   abandon(): void;
   /** commit の後の読込みの失敗。pane はこの項目の本文を持たない。 */
   fail(): void;
-  /**
-   * 詳細欄を保存できなかった時の扱い。呼び手はこの項目を読み込まずに戻る。
-   * 詳細欄の文と未保存の状態はそのまま残し、この pane の登録を下ろす。
-   * 画面に出す案内は、保存した側の通知（または衝突の帯）だけ。
-   */
-  giveUpUnsavedDetail(): void;
 }
 
 /**
@@ -123,9 +117,6 @@ export function useCenterBodyPaneClaims(): (
       },
       fail() {
         if (owns()) drop(codexEntryId!);
-      },
-      giveUpUnsavedDetail() {
-        for (const id of [...held.keys()]) drop(id);
       },
     };
   }, []);

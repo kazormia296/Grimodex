@@ -108,6 +108,7 @@ import {
   saveScene,
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
+import { useTabStore, type TabEntry } from "./tabStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
@@ -146,6 +147,8 @@ const h = Object.assign(paneMockState, {
   holdArrival: null as null | Promise<void>,
   /** 本文を運ぶ保存を失敗させる。 */
   failBody: false,
+  /** この項目の本文を運ぶ保存だけを失敗させる。 */
+  failBodyFor: null as null | string,
   saves: [] as Save[],
 });
 
@@ -242,7 +245,8 @@ function installBridge() {
         const fields = ["name", "summary", "content", "notes"].filter(
           (k) => payload[k] !== undefined,
         );
-        const failed = h.failBody && payload.content !== undefined;
+        const failed =
+          (h.failBody || h.failBodyFor === id) && payload.content !== undefined;
         const ok = !failed && base === version;
         h.saves.push({
           fields,
@@ -308,6 +312,7 @@ function seed(centralDelay = 600_000) {
   h.titles.length = 0;
   h.saves.length = 0;
   h.toasts.length = 0;
+  h.toastIds.length = 0;
   lifecycle.order.length = 0;
   const row = (id: string, body: string): Row => ({
     id,
@@ -387,11 +392,11 @@ async function openDetail(id: string, text = "start.", editable = true) {
   return view;
 }
 
-const tabElement = (id: string) => (
+const tabElement = (id: string, groupIndex: 0 | 1 = 0) => (
   <EditorPane
     nodeId={id}
     contentType="codex"
-    groupIndex={0}
+    groupIndex={groupIndex}
     onFocus={() => {}}
   />
 );
@@ -447,6 +452,7 @@ const bodySaves = () => h.saves.filter((s) => s.fields.includes("content"));
 afterEach(async () => {
   for (const open of opens.splice(0)) open();
   h.failBody = false;
+  h.failBodyFor = null;
   h.holdArrival = null;
   oldEntry.left = 0;
   await new Promise((resolve) => setTimeout(resolve, 80));
@@ -460,6 +466,16 @@ afterEach(async () => {
   h.phase = null;
   useTreeStore.setState({ activeSceneId: undefined });
   usePhaseStore.setState({ phasesByEntry: {} });
+  useTabStore.setState({
+    tabs: [],
+    activeTabId: null,
+    secondaryTabs: [],
+    secondaryActiveTabId: null,
+    secondaryGroupOpen: false,
+    activeGroupIndex: 0,
+    tabStateHydrated: true,
+    tabStateProjectId: null,
+  });
 });
 
 /** Codex パネルの広い表示の中央（CodexManagementPanel と同じ指定）。 */
@@ -769,65 +785,6 @@ describe(
       expect(bodySaves().map((s) => s.body)).toEqual(["start.[D]"]);
     });
 
-    it("詳細欄の保存が失敗したら、中央は読み込まず、詳細欄の文と未保存を保つ（最初の mount）", async () => {
-      const d = seed();
-      const detail = await openDetail(d.a);
-      await type(bodyEditor(detail), "[D]");
-      h.failBody = true;
-      const tab = mountTab(d.a);
-      await waitFor(() => expect(bodySaves()).toHaveLength(1), {
-        timeout: 8_000,
-      });
-      await sleep(400);
-      expect(tab.editor()?.state.doc.textContent ?? "").toBe("");
-      expect(tab.editor()?.isEditable ?? false).toBe(false);
-      await waitDetail(detail, "start.[D]", true);
-      expect(noticeIn(detail)).toBeNull();
-      expect(useEditorSessionStore.getState().isDocumentDirty(d.key)).toBe(
-        true,
-      );
-      expect(dbBody(d.a)).toBe("start.");
-      // 開き直すと、もう一度保存してから読む。
-      h.failBody = false;
-      tab.view.unmount();
-      await openTab(d.a, "start.[D]");
-      expect(dbBody(d.a)).toBe("start.[D]");
-    });
-
-    it("詳細欄の保存が失敗したら、中央は読み込まず、詳細欄の文と未保存を保つ（前のタブあり）", async () => {
-      const d = seed();
-      const tab = await openTab(d.b, "other.");
-      const detail = await openDetail(d.a);
-      await type(bodyEditor(detail), "[D]");
-      h.failBody = true;
-      act(() => {
-        tab.view.rerender(tabElement(d.a));
-      });
-      await waitFor(() => expect(bodySaves()).toHaveLength(1), {
-        timeout: 8_000,
-      });
-      await sleep(400);
-      expect(tab.editor.state.doc.textContent).not.toContain("start.");
-      expect(tab.editor.isEditable).toBe(false);
-      await waitDetail(detail, "start.[D]", true);
-      expect(noticeIn(detail)).toBeNull();
-      expect(useEditorSessionStore.getState().isDocumentDirty(d.key)).toBe(
-        true,
-      );
-      // 前の項目へ戻れる。その後に開き直すと、保存してから読む。
-      h.failBody = false;
-      act(() => {
-        tab.view.rerender(tabElement(d.b));
-      });
-      await waitTab(() => tab.editor, "other.");
-      act(() => {
-        tab.view.rerender(tabElement(d.a));
-      });
-      await waitTab(() => tab.editor, "start.[D]");
-      expect(dbBody(d.a)).toBe("start.[D]");
-      expect(dbBody(d.b)).toBe("other.");
-    });
-
     it("詳細欄の帯の「自分の版を残す」は、タブの中央の本文を保存する", async () => {
       const d = seed();
       const detail = await openDetail(d.a);
@@ -917,6 +874,68 @@ describe(
         expect(h.saves.every((s) => s.ok)).toBe(true);
       },
     );
+
+    it.each([
+      ["分割の 2 面で、先に登録した左に打つ", "split"],
+      ["広い表示とタブで、タブに打つ", "wideAndTab"],
+    ])(
+      "帯の「自分の版を残す」は、未保存の面に届く（%s）",
+      async (_label, shape) => {
+        const d = seed();
+        const detail = render(
+          <CodexDetailContent
+            entry={useCodexStore.getState().entries[0]!}
+            onDelete={() => {}}
+            center="mounted"
+          />,
+        );
+        const first = await openCenter(
+          shape === "split" ? tabElement(d.a, 0) : tabElement(d.a),
+        );
+        const second = await openCenter(
+          shape === "split" ? tabElement(d.a, 1) : wideElement(d.a),
+        );
+        const typed = first;
+        await type(typed.editor, "[L]");
+        keepMine.delivered.length = 0;
+        const registered = keepMine.registered;
+        pushOutsideWrite(d);
+        await keepMineFrom(detail);
+        expect(keepMine.registered).toBe(registered);
+        expect(keepMine.delivered).toHaveLength(1);
+        expect(typed.registrations).toContain(keepMine.delivered[0]);
+        expect(second.registrations).not.toContain(keepMine.delivered[0]);
+        await act(async () => {
+          await saveScene(d.a);
+        });
+        expect(dbBody(d.a)).toBe("start.[L]");
+        // 以後の打鍵も保存される。
+        await type(typed.editor, "[M]");
+        await act(async () => {
+          await saveScene(d.a);
+        });
+        expect(dbBody(d.a)).toBe("start.[L][M]");
+        expect(h.saves.every((s) => s.ok)).toBe(true);
+      },
+    );
+
+    it("どの面も未保存でなければ、帯の「自分の版を残す」は広い表示の中央に届く", async () => {
+      const d = seed();
+      const detail = render(
+        <CodexDetailContent
+          entry={useCodexStore.getState().entries[0]!}
+          onDelete={() => {}}
+          center="mounted"
+        />,
+      );
+      const wide = await openCenter(wideElement(d.a));
+      await openCenter(tabElement(d.a));
+      keepMine.delivered.length = 0;
+      pushOutsideWrite(d);
+      await keepMineFrom(detail);
+      expect(keepMine.delivered).toHaveLength(1);
+      expect(wide.registrations).toContain(keepMine.delivered[0]);
+    });
 
     it("pane を mount した直後（読込みの前）から詳細欄は止まり、変更が入っても保存しない", async () => {
       const d = seed();
@@ -1052,6 +1071,330 @@ describe(
         }
         expect(oldEntry.left).toBe(0);
         expect(dbBody(d.a)).toBe("start.[T]");
+      },
+    );
+  },
+);
+
+/** SceneEditor と同じ条件で、面の active のタブを中央に描く。 */
+function TabHost({ group }: { group: 0 | 1 }) {
+  const nodeId = useTabStore((s) =>
+    group === 0
+      ? s.activeTabId
+      : s.secondaryGroupOpen
+        ? s.secondaryActiveTabId
+        : null,
+  );
+  const contentType = useTabStore(
+    (s) =>
+      (group === 0 ? s.tabs : s.secondaryTabs).find((t) => t.nodeId === nodeId)
+        ?.contentType ?? "scene",
+  );
+  return nodeId ? (
+    <EditorPane
+      nodeId={nodeId}
+      contentType={contentType}
+      groupIndex={group}
+      onFocus={() => {}}
+    />
+  ) : null;
+}
+
+/** 面を描く。戻り値はその面の editor（pane が mount した後に取れる）。 */
+function mountPane(group: 0 | 1 = 0) {
+  let before = h.editors.length;
+  render(<TabHost group={group} />);
+  const editor = () => h.editors[before] as TiptapEditor | undefined;
+  /** 次に mount する pane を指し直す。 */
+  const expectRemount = () => {
+    before = h.editors.length;
+  };
+  return Object.assign(editor, { expectRemount });
+}
+
+const codexTab = (nodeId: string, isPreview = false): TabEntry => ({
+  nodeId,
+  isPreview,
+  contentType: "codex",
+});
+
+const tabs = () => useTabStore.getState();
+const primary = () => ({
+  ids: tabs().tabs.map((t) => t.nodeId),
+  active: tabs().activeTabId,
+});
+const secondary = () => ({
+  ids: tabs().secondaryTabs.map((t) => t.nodeId),
+  active: tabs().secondaryActiveTabId,
+});
+
+const centerNotices = () =>
+  h.toasts.flatMap((message, index) =>
+    message === i18next.t("codex.detail.centerOpenSaveFailed")
+      ? [h.toastIds[index]]
+      : [],
+  );
+
+/** 詳細欄で打ち、本文の保存が失敗する状態にする。 */
+async function unsavedDetail(id: string, text = "start.") {
+  const detail = await openDetail(id, text);
+  await type(bodyEditor(detail), "[D]");
+  h.failBody = true;
+  return detail;
+}
+
+/** 操作の後、詳細欄の本文の保存が試され、画面が落ち着くまで待つ。 */
+async function openAndFail(open: () => void) {
+  const before = bodySaves().length;
+  act(open);
+  await waitFor(() => expect(bodySaves().length).toBeGreaterThan(before), {
+    timeout: 8_000,
+  });
+  await sleep(500);
+}
+
+/** 詳細欄の文と未保存の印が残り、打てて、DB は変わらない。 */
+async function expectDetailKept(view: View, d: ReturnType<typeof seed>) {
+  await waitDetail(view, "start.[D]", true);
+  expect(noticeIn(view)).toBeNull();
+  expect(useEditorSessionStore.getState().isDocumentDirty(d.key)).toBe(true);
+  expect(dbBody(d.a)).toBe("start.");
+  expect(isCenterBodyClaimed("codex", d.a)).toBe(false);
+}
+
+describe(
+  "中央を開く前の詳細欄の保存に失敗したら、中央は開かず通知して戻る",
+  { timeout: 40_000 },
+  () => {
+    it("前のタブから切り替えた時は戻り、今回開いたタブは閉じる。保存が通れば打った文が中央に出る", async () => {
+      const d = seed();
+      act(() => tabs().openCodexTab(d.b));
+      const pane = mountPane();
+      await waitTab(pane, "other.");
+      await type(pane()!, "[B]");
+      await act(async () => {
+        await saveScene(d.b);
+      });
+      // 前の項目の切替え前の保存は通し、詳細欄の項目の本文だけ失敗させる。
+      const detail = await openDetail(d.a);
+      await type(bodyEditor(detail), "[D]");
+      h.failBodyFor = d.a;
+      await openAndFail(() => tabs().openCodexTab(d.a));
+      expect(primary()).toEqual({ ids: [d.b], active: d.b });
+      await waitTab(pane, "other.[B]");
+      expect(centerNotices()).toHaveLength(1);
+      await expectDetailKept(detail, d);
+      // 戻った文書は読み直していないので、切替え前の打鍵を取り消せる。
+      act(() => {
+        pane()!.commands.undo();
+      });
+      expect(pane()!.state.doc.textContent).toBe("other.");
+      act(() => {
+        pane()!.commands.redo();
+      });
+      // 戻った項目の登録は残り、中央で打った文は保存される。
+      expect(isCenterBodyClaimed("codex", d.b)).toBe(true);
+      const other = await openDetail(d.b, "other.[B]", false);
+      h.failBodyFor = null;
+      await type(pane()!, "[C]");
+      await act(async () => {
+        await saveScene(d.b);
+      });
+      expect(dbBody(d.b)).toBe("other.[B][C]");
+      expect(bodyEditor(other).isEditable).toBe(false);
+      act(() => tabs().openCodexTab(d.a));
+      await waitTab(pane, "start.[D]");
+      expect(dbBody(d.a)).toBe("start.[D]");
+      expect(primary()).toEqual({ ids: [d.b, d.a], active: d.a });
+    });
+
+    it("開く操作で捨てられたプレビューのタブは、戻して前の文書に戻る", async () => {
+      const d = seed();
+      act(() =>
+        useTabStore.setState({
+          tabs: [codexTab(d.b, true)],
+          activeTabId: d.b,
+        }),
+      );
+      const pane = mountPane();
+      await waitTab(pane, "other.");
+      const detail = await unsavedDetail(d.a);
+      await openAndFail(() => tabs().openCodexTab(d.a));
+      expect(tabs().tabs).toEqual([codexTab(d.b, true)]);
+      expect(tabs().activeTabId).toBe(d.b);
+      await waitTab(pane, "other.");
+      expect(centerNotices()).toHaveLength(1);
+      await expectDetailKept(detail, d);
+    });
+
+    it("裏にあったタブを前面にして失敗した時は、戻るだけでタブは残る", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      act(() =>
+        useTabStore.setState({
+          tabs: [codexTab(d.a), codexTab(d.b)],
+          activeTabId: d.b,
+        }),
+      );
+      const pane = mountPane();
+      await waitTab(pane, "other.");
+      await type(bodyEditor(detail), "[D]");
+      h.failBody = true;
+      await openAndFail(() => tabs().setActiveTab(d.a));
+      expect(primary()).toEqual({ ids: [d.a, d.b], active: d.b });
+      await waitTab(pane, "other.");
+      expect(centerNotices()).toHaveLength(1);
+      await expectDetailKept(detail, d);
+    });
+
+    it("唯一のタブで失敗した時は閉じる。開き直すと、通れば打った文を読む", async () => {
+      const d = seed();
+      const pane = mountPane();
+      const detail = await unsavedDetail(d.a);
+      await openAndFail(() => tabs().openCodexTab(d.a));
+      expect(primary()).toEqual({ ids: [], active: null });
+      expect(centerNotices()).toHaveLength(1);
+      await expectDetailKept(detail, d);
+      h.failBody = false;
+      pane.expectRemount();
+      act(() => tabs().openCodexTab(d.a));
+      await waitTab(pane, "start.[D]");
+      expect(dbBody(d.a)).toBe("start.[D]");
+    });
+
+    it("面がまだ無い時に開いたタブは、ほかのタブがあっても閉じる", async () => {
+      const d = seed();
+      const detail = await unsavedDetail(d.a);
+      act(() =>
+        useTabStore.setState({ tabs: [codexTab(d.b)], activeTabId: d.b }),
+      );
+      act(() => tabs().openCodexTab(d.a));
+      let pane!: ReturnType<typeof mountPane>;
+      await openAndFail(() => {
+        pane = mountPane();
+      });
+      expect(primary()).toEqual({ ids: [d.b], active: d.b });
+      await waitTab(pane, "other.");
+      expect(centerNotices()).toHaveLength(1);
+      await expectDetailKept(detail, d);
+    });
+
+    it("分割の 2 面目を openInSecondaryGroup で開いて失敗した時は、そのタブを閉じる（面は残る）", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      act(() =>
+        useTabStore.setState({
+          tabs: [codexTab(d.a), codexTab(d.b)],
+          activeTabId: d.b,
+        }),
+      );
+      const left = mountPane(0);
+      mountPane(1);
+      await waitTab(left, "other.");
+      await type(bodyEditor(detail), "[D]");
+      h.failBody = true;
+      await openAndFail(() => tabs().openInSecondaryGroup(d.a));
+      expect(secondary()).toEqual({ ids: [], active: null });
+      expect(tabs().secondaryGroupOpen).toBe(true);
+      expect(primary()).toEqual({ ids: [d.a, d.b], active: d.b });
+      await waitTab(left, "other.");
+      expect(centerNotices()).toHaveLength(1);
+      await expectDetailKept(detail, d);
+    });
+
+    /** loadTabState の反映と同じ形（project の切替えの後にまとめて入る）。 */
+    const restore = (next: Partial<ReturnType<typeof tabs>>) => {
+      useTabStore.setState({ tabStateHydrated: false });
+      useTabStore.setState({
+        ...next,
+        tabStateHydrated: true,
+        tabStateProjectId: PROJECT_ID,
+      });
+    };
+
+    it("タブの復元で 2 面とも失敗しても、どちらの面も読込み中で残らない", async () => {
+      const d = seed();
+      mountPane(0);
+      mountPane(1);
+      const detail = await unsavedDetail(d.a);
+      await openAndFail(() =>
+        restore({
+          tabs: [codexTab(d.a)],
+          activeTabId: d.a,
+          secondaryTabs: [codexTab(d.a)],
+          secondaryActiveTabId: d.a,
+          secondaryGroupOpen: true,
+        }),
+      );
+      await waitFor(() => {
+        expect(primary()).toEqual({ ids: [], active: null });
+        expect(secondary()).toEqual({ ids: [], active: null });
+      });
+      // 同じ id なので、画面に出る通知は 1 つ。
+      expect(new Set(centerNotices()).size).toBe(1);
+      expect(centerNotices()[0]).not.toBeNull();
+      await expectDetailKept(detail, d);
+    });
+
+    it("復元されたタブで戻り先が無く、ほかのタブがある時は、そのタブを残して隣を出す", async () => {
+      const d = seed();
+      const pane = mountPane();
+      const detail = await unsavedDetail(d.a);
+      pane.expectRemount();
+      await openAndFail(() =>
+        restore({ tabs: [codexTab(d.a), codexTab(d.b)], activeTabId: d.a }),
+      );
+      expect(primary()).toEqual({ ids: [d.a, d.b], active: d.b });
+      await waitTab(pane, "other.");
+      expect(centerNotices()).toHaveLength(1);
+      await expectDetailKept(detail, d);
+    });
+
+    it("復元されたタブがどれも失敗しても、行き来を繰り返さない", async () => {
+      const d = seed();
+      const first = await openDetail(d.a);
+      const second = await openDetail(d.b, "other.");
+      mountPane();
+      await type(bodyEditor(first), "[D]");
+      await type(bodyEditor(second), "[E]");
+      h.failBody = true;
+      await openAndFail(() =>
+        restore({ tabs: [codexTab(d.a), codexTab(d.b)], activeTabId: d.a }),
+      );
+      await sleep(1_000);
+      expect(primary()).toEqual({ ids: [], active: null });
+      expect(centerNotices().length).toBeLessThanOrEqual(3);
+      expect(bodyEditor(first).state.doc.textContent).toBe("start.[D]");
+      expect(bodyEditor(second).state.doc.textContent).toBe("other.[E]");
+    });
+
+    it.each(["前のタブあり", "唯一のタブ"])(
+      "衝突の帯で保存できない時も、閉じる guard に止められない（%s）",
+      async (shape) => {
+        const d = seed();
+        const pane = mountPane();
+        if (shape === "前のタブあり") {
+          act(() => tabs().openCodexTab(d.b));
+          await waitTab(pane, "other.");
+        }
+        const detail = await openDetail(d.a);
+        await type(bodyEditor(detail), "[D]");
+        pushOutsideWrite(d);
+        await sleep(60);
+        act(() => tabs().openCodexTab(d.a));
+        await sleep(900);
+        expect(primary()).toEqual(
+          shape === "前のタブあり"
+            ? { ids: [d.b], active: d.b }
+            : { ids: [], active: null },
+        );
+        if (shape === "前のタブあり") await waitTab(pane, "other.");
+        expect(centerNotices()).toHaveLength(1);
+        expect(bodyEditor(detail).state.doc.textContent).toBe("start.[D]");
+        expect(bodyEditor(detail).isEditable).toBe(true);
+        expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+        expect(dbBody(d.a)).toBe("outside.");
+        expect(bodySaves()).toEqual([]);
       },
     );
   },

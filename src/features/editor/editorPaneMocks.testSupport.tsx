@@ -13,6 +13,8 @@ export const paneMockState = {
   autoSaveDelay: 600_000,
   sceneMetaPanelOpen: false,
   toasts: [] as string[],
+  /** 通知に渡した id（無ければ null）。toasts と同じ順。 */
+  toastIds: [] as (string | null)[],
   /** 面ごとの、題の欄に渡る props。 */
   titles: [] as {
     editor: TiptapEditor | null;
@@ -24,8 +26,9 @@ export const paneMockState = {
 };
 
 vi.mock("sonner", () => {
-  const record = (message: unknown) => {
+  const record = (message: unknown, options?: { id?: unknown }) => {
     paneMockState.toasts.push(String(message));
+    paneMockState.toastIds.push(options?.id ? String(options.id) : null);
   };
   const toast = Object.assign(record, {
     error: record,

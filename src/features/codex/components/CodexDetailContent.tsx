@@ -80,6 +80,7 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
+import { watchOpenedTabs } from "@/features/editor/centerOpenSaveFailure";
 import { registerDetailBodySave } from "@/features/editor/centerBodyClaims";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
@@ -702,13 +703,13 @@ export function CodexDetailContent({
   const flushOwnDraftsRef = useRef(flushOwnDrafts);
   flushOwnDraftsRef.current = flushOwnDrafts;
   // タブの中央が読む前に待つ口。欄が外れた後の保存も、決着まで残る。
-  useEffect(
-    () =>
-      registerDetailBodySave("codex", entry.id, () =>
-        flushOwnDraftsRef.current(),
-      ),
-    [entry.id],
-  );
+  useEffect(() => {
+    // この保存に失敗した中央が戻り方を決めるので、タブを開く操作を記録する。
+    watchOpenedTabs();
+    return registerDetailBodySave("codex", entry.id, () =>
+      flushOwnDraftsRef.current(),
+    );
+  }, [entry.id]);
 
   const {
     bodyHidden,

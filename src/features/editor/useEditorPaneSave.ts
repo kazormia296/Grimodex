@@ -794,8 +794,14 @@ export function useEditorPaneSave({
       activeLoadedDocumentKey,
       handleKeepExternalEdit,
       phaseIdOverride !== undefined,
+      () => isDirtyRef.current,
     );
-  }, [activeLoadedDocumentKey, handleKeepExternalEdit, phaseIdOverride]);
+  }, [
+    activeLoadedDocumentKey,
+    handleKeepExternalEdit,
+    isDirtyRef,
+    phaseIdOverride,
+  ]);
 
   const handleReloadExternalEdit = useCallback(() => {
     cancel();
