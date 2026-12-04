@@ -27,17 +27,20 @@ const FOLLOW_STORE_META = "unplacedBeatFollowStore";
  * 欄を合わせる。合わせないと、次の打鍵が古い文で置き場を上書きして、その変更が消える。
  *
  * - 置き場へは書き戻さない（emitUpdate: false）。
- * - undo の記録は切る。残すと、Ctrl+Z が前の文を戻して置き場を上書きする。
- * - 日本語の変換中は差し替えない。呼び手が変換の後にもう一度呼ぶ。
+ * - undo の記録は切る。残すと、Ctrl+Z が前の文（消した文字も）を戻して置き場に書く。
+ *   resetEditorHistory は plugin の状態を作り直すが、この欄には失って困る状態が無い。
+ * - 日本語の変換中は差し替えず false を返す。呼び手が変換の後にもう一度呼ぶ。
  */
 function followStoredContent(
   editor: TiptapEditor,
   content: UnplacedBeat["content"],
 ) {
   if (editor.isDestroyed || editor.view.composing) return false;
-  // 置き場に書くのは先頭の段落の中身だけ（handleUpdate と同じ読み方で比べる）。
-  const shown = editor.state.doc.firstChild?.content.toJSON() ?? [];
-  if (JSON.stringify(shown) !== JSON.stringify(content ?? [])) {
+  // 置き場に書くのは先頭の段落の中身だけ。省いた属性の違いで差し替えないよう、欄の schema で
+  // 読んでから比べる。
+  const next = readBeatDoc(editor, content);
+  const shown = editor.state.doc.firstChild;
+  if (next?.firstChild && !shown?.content.eq(next.firstChild.content)) {
     const chain = editor
       .chain()
       .setMeta(FOLLOW_STORE_META, true)
@@ -48,6 +51,15 @@ function followStoredContent(
     resetEditorHistory(editor.view);
   }
   return true;
+}
+
+/** 読めない中身は欄に当てない（null）。 */
+function readBeatDoc(editor: TiptapEditor, content: UnplacedBeat["content"]) {
+  try {
+    return editor.schema.nodeFromJSON(toBeatDoc(content));
+  } catch {
+    return null;
+  }
 }
 
 function toBeatDoc(content: UnplacedBeat["content"]) {

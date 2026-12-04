@@ -100,7 +100,7 @@ describe("UnplacedBeatItem — 欄の外の書換えへの追従", () => {
   });
 
   it("追いつく時に置き場へ書き戻さない（保存を予約しない）", async () => {
-    await renderFields();
+    const [editor] = await renderFields();
     const saves = vi.fn();
     store().subscribe(SCENE, saves);
 
@@ -108,6 +108,7 @@ describe("UnplacedBeatItem — 欄の外の書換えへの追従", () => {
       store().setBeats(SCENE, [beat("読み直した文")], "load");
     });
 
+    expect(editor.getText()).toBe("読み直した文");
     expect(saves).not.toHaveBeenCalled();
     expect(storedText()).toBe("読み直した文");
   });
@@ -179,6 +180,65 @@ describe("UnplacedBeatItem — 欄の外の書換えへの追従", () => {
       editor.commands.undo();
     });
     expect(editor.getText()).toBe("古い文");
+  });
+
+  it("文字を消した後に追いついた欄の undo で、消した文字が新しい文に混ざらない", async () => {
+    const [editor] = await renderFields();
+    await act(async () => {
+      editor.commands.focus("end");
+      const end = editor.state.selection.from;
+      editor.commands.deleteRange({ from: end - 1, to: end });
+    });
+    await act(async () => {
+      store().updateBeat(SCENE, "u1", {
+        content: [{ type: "text", text: "Grid の文" }],
+      });
+    });
+
+    await act(async () => {
+      editor.commands.undo();
+    });
+
+    expect(editor.getText()).toBe("Grid の文");
+    expect(storedText()).toBe("Grid の文");
+  });
+
+  it("省いた属性があるだけの読み直しでは欄を差し替えない", async () => {
+    const mention = { type: "mention", attrs: { id: "e1", label: "名前" } };
+    store().setBeats(
+      SCENE,
+      [{ ...beat(""), content: [mention, { type: "text", text: "の話" }] }],
+      "load",
+    );
+    const [editor] = await renderFields();
+    await act(async () => {
+      editor.commands.setTextSelection(3);
+    });
+
+    await act(async () => {
+      store().setBeats(SCENE, structuredClone(store().getBeats(SCENE)), "load");
+    });
+
+    expect(editor.state.selection.from).toBe(3);
+  });
+
+  it("打っている欄で @ の候補が開いたまま欄の外で変わったら、候補は閉じる", async () => {
+    const popup = vi.fn();
+    const [editor] = await renderFields(1, [popup]);
+    await type(editor, " @");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(popup).toHaveBeenLastCalledWith(
+      expect.objectContaining({ items: expect.any(Array) }),
+    );
+
+    await act(async () => {
+      store().setBeats(SCENE, [beat("読み直した文")], "load");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(popup).toHaveBeenLastCalledWith(null);
   });
 
   it("同じ場面の欄が 2 枚ある時、片方で打った後にもう片方で打っても両方の文が残る", async () => {
