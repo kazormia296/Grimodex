@@ -46,6 +46,8 @@ const h = Object.assign(paneMockState, {
   row: null as Row | null,
   saves: [] as string[],
   failBody: false,
+  /** 本文の保存を待たせる。 */
+  gate: null as Promise<void> | null,
 });
 
 function doc(text: string) {
@@ -93,6 +95,7 @@ function installBridge() {
       if (cmd === "event_update") {
         const payload = args!.payload!;
         const row = h.row!;
+        if (h.gate && payload.detail !== undefined) await h.gate;
         if (h.failBody && payload.detail !== undefined)
           return { ok: false, error: "disk is full" };
         if (Number(payload.baseVersion) !== Number(row.version))
@@ -146,6 +149,7 @@ function seed(): EventRow {
   h.row = row;
   h.saves.length = 0;
   h.failBody = false;
+  h.gate = null;
   h.editors.length = 0;
   h.toasts.length = 0;
   h.toastIds.length = 0;
@@ -159,6 +163,12 @@ function seed(): EventRow {
   installBridge();
   return row as unknown as EventRow;
 }
+
+// 年表のパネルの保存の列（ChroniclePanel の enqueueEventAggregateWrite）は、渡された
+// 版と一覧で知っている版の大きい方で書く。出たままのパネルは保存のたびに一覧を
+// 読み直すので、知っている版は保存先の版として模す。古い版の下書きは衝突で止まらない。
+const panelVersion = (suggested: number) =>
+  Math.max(Number(h.row!.version), suggested);
 
 function Detail({ event }: { event: EventRow }) {
   return (
@@ -192,7 +202,7 @@ function Detail({ event }: { event: EventRow }) {
             },
           },
           {
-            baseVersion,
+            baseVersion: panelVersion(baseVersion),
             ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
           },
         );
@@ -288,6 +298,31 @@ describe(
       await waitEditor(() => detail.editor, "start.[D][C]");
       expect(h.toasts).toEqual([]);
       pane.unmount();
+    });
+
+    it("中央が詳細欄の保存を待つ間に欄が作り直されても、打った文を残す", async () => {
+      const stale = seed();
+      const first = openDetail(stale);
+      let open!: () => void;
+      h.gate = new Promise<void>((resolve) => (open = resolve));
+      await type(first.editor, "[D]");
+      const { pane, editor } = openCentral();
+      await sleep(100);
+      // 年表の一覧の読み直しで、待っている欄が外れて作り直される。
+      first.view.unmount();
+      const second = openDetail(stale);
+      expect(second.editor.isEditable).toBe(false);
+      await act(async () => {
+        open();
+      });
+      await waitEditor(editor, "start.[D]");
+      pane.unmount();
+      await waitFor(
+        () => expect(detailEditor(second.view).isEditable).toBe(true),
+        { timeout: 8_000 },
+      );
+      expect(detailEditor(second.view).state.doc.textContent).toBe("start.[D]");
+      expect(saved()).toBe("start.[D]");
     });
 
     it("中央で開いている間は、詳細欄の本文は読むだけで保存しない", async () => {

@@ -43,6 +43,9 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import { toast } from "sonner";
 import type { ChronicleWriteOptions } from "@/application/chronicle/chronicleCommands";
 
+/** 中央が閉じた後、手元の版より古い行が返った時に読み直す回数。 */
+const MAX_BODY_RELOADS = 3;
+
 interface ChronicleDetailFieldProps {
   event: EventRow;
   /** 詳細を patch 保存する（ChroniclePanel.handlePatch 経由の tracked-write）。 */
@@ -286,9 +289,14 @@ export function ChronicleDetailField({
       reloadToken: externalReloadNonce,
       flushOwnDrafts,
       loadBodyAfterCenter: async () => {
-        const latest = await getEvent(getCurrentProjectId(), event.id);
-        if (latest && latest.version < loadedVersionRef.current) {
-          throw new Error("chronicle event stayed behind the editor version");
+        // 手元の版より古い行は当てずに読み直す。
+        let latest: Awaited<ReturnType<typeof getEvent>>;
+        for (let attempt = 1; ; attempt += 1) {
+          latest = await getEvent(getCurrentProjectId(), event.id);
+          if (!latest || latest.version >= loadedVersionRef.current) break;
+          if (attempt === MAX_BODY_RELOADS) {
+            throw new Error("chronicle event stayed behind the editor version");
+          }
         }
         return () => {
           // 書けていない下書きがあれば残し、版も進めない（保存は衝突になる）。
