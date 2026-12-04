@@ -10,6 +10,7 @@ import {
 import { alias } from "drizzle-orm/sqlite-core";
 
 import { db } from "@/db/client";
+import { hashedSceneId } from "@/features/timelapse/queryEvents";
 import {
   abComparisonRuns,
   abComparisons,
@@ -854,7 +855,10 @@ const DRIZZLE_LEGACY_EVIDENCE_QUERY_SOURCE: LegacyEvidenceQuerySource = {
       }
       case "change_events": {
         const rows = await db
-          .select()
+          .select({
+            ...getTableColumns(changeEvents),
+            sceneId: hashedSceneId(),
+          })
           .from(changeEvents)
           .where(eq(changeEvents.projectId, projectId));
         return directRows(rows, (row) => row.projectId);
