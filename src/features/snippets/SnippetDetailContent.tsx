@@ -778,6 +778,7 @@ export function SnippetDetailContent({
     snippetId: snippet.id,
     base: draftBase,
     autoSave,
+    idle: () => !titleDirtyRef.current && !contentDirtyRef.current,
     ready: editor !== null,
   };
   useSnippetFieldDraft({

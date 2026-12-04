@@ -87,6 +87,8 @@ export function useSnippetFieldDraft(options: {
   autoSave: ReturnType<typeof useAutoSave>;
   /** この欄が未保存か。落とすと AutoSave はこの欄を書かない。 */
   dirty: { current: boolean };
+  /** どの欄にも未保存が無いか。 */
+  idle: () => boolean;
   value: () => string;
   canRestore: () => boolean;
   /** 戻した値を欄に入れ、未保存の印を付ける。 */
@@ -102,6 +104,8 @@ export function useSnippetFieldDraft(options: {
       flush: autoSave.flush,
       cancel: () => {
         dirty.current = false;
+        // 何も持たない AutoSave を止まったまま残すと、終了や切替を塞ぐ。
+        if (options.idle()) autoSave.cancel();
       },
     },
     {

@@ -772,5 +772,32 @@ describe(
       await waitShown(third, "content", "start.[D]");
       await waitStored("content", "start.[D]");
     });
+
+    it("帯で止まったまま閉じた欄の下書きを移した後は、元の AutoSave が残らない", async () => {
+      const first = await openDetail();
+      await type(detailEditor(first), "[D]");
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: { kind: "snippet", id: SNIPPET_ID },
+          sceneId: SNIPPET_ID,
+          domain: "snippet",
+          opType: "snippet.update",
+          entityId: SNIPPET_ID,
+        }),
+      );
+      first.unmount();
+      await sleep(50);
+
+      const view = reopen();
+      await waitShown(view, "content", "start.[D]");
+      await act(async () => {
+        fireEvent.click(button(view, "keep")!);
+      });
+      await waitStored("content", "start.[D]");
+
+      // 元の欄が何も持たないまま止まっていると、全 flush（終了と切替）が失敗する。
+      await act(async () => flushAllAutoSaves());
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    });
   },
 );
