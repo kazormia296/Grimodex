@@ -251,6 +251,113 @@ fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_release_scope_vocabulary_without_default(&db_path);
 }
 
+#[test]
+fn schema_two_shadow_migration_repairs_a_previously_deleted_scene() -> anyhow::Result<()> {
+    use grimodex_core::workspace_schema::{
+        CHANGE_EVENTS_SCENE_REF_REPAIR_ID, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION,
+    };
+    use grimodex_db::change_events::{append_change_events_in_tx, AppendChangeEvent};
+    use release_schema_fixture::PROJECT_ID;
+
+    let workspace = temp_workspace("release-scene-ref-repair");
+    let db_path = seed_previous_release_workspace(&workspace);
+    let scene = "synthetic-schema-two-scene";
+    let pool_scene = "synthetic-schema-two-pool-scene";
+    let hash = {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.execute(
+            "INSERT INTO tree_nodes(id, project_id, node_type)
+             VALUES (?1, ?2, 'scene'), (?3, ?2, 'scene')",
+            (scene, PROJECT_ID, pool_scene),
+        )?;
+        let appended = append_change_events_in_tx(
+            &conn,
+            PROJECT_ID,
+            "synthetic",
+            &[AppendChangeEvent {
+                event_uid: "schema-two-removed".into(),
+                scene_id: Some(scene.into()),
+                domain: "editor".into(),
+                op_type: "doc.step".into(),
+                entity_type: None,
+                entity_id: Some(scene.into()),
+                payload: "{}".into(),
+                timestamp: 42,
+            }],
+        )?;
+        append_change_events_in_tx(
+            &conn,
+            PROJECT_ID,
+            "synthetic",
+            &[AppendChangeEvent {
+                event_uid: "schema-two-pool-only".into(),
+                scene_id: Some(pool_scene.into()),
+                domain: "editor".into(),
+                op_type: "doc.step".into(),
+                entity_type: None,
+                entity_id: None,
+                payload: "{}".into(),
+                timestamp: 42,
+            }],
+        )?;
+        conn.execute(
+            "INSERT INTO trash_items
+                 (id, project_id, kind, sub_kind, preview_text, payload, char_count, deleted_at)
+             VALUES ('schema-two-trash', ?1, 'item', 'scene', '',
+                     json_object('originalId', ?2), 0, datetime('now'))",
+            (PROJECT_ID, pool_scene),
+        )?;
+        conn.execute(
+            "DELETE FROM tree_nodes WHERE id IN (?1, ?2)",
+            (scene, pool_scene),
+        )?;
+        let lost: bool = conn.query_row(
+            "SELECT scene_id IS NULL FROM change_events WHERE event_uid = 'schema-two-removed'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(lost);
+        appended.tail_hash
+    };
+    let outcome = migration_supervisor::open_or_migrate_workspace_db(&workspace)?;
+    let WorkspaceOpenDbOutcome::Migrated {
+        opened,
+        from_schema,
+        to_schema,
+        ..
+    } = outcome
+    else {
+        panic!("expected release upgrade, got {outcome:?}");
+    };
+    assert_eq!(
+        (from_schema, to_schema),
+        (LAST_PUBLIC_RELEASE_SCHEMA_VERSION, SCHEMA_VERSION)
+    );
+    opened.database.with_conn(|conn| {
+        let actual: (Option<String>, Option<String>, String) = conn.query_row(
+            "SELECT scene_id, scene_ref, hash FROM change_events WHERE event_uid = 'schema-two-removed'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(actual, (None, Some(scene.into()), hash));
+        let pool_actual: (Option<String>, Option<String>) = conn.query_row(
+            "SELECT scene_id, scene_ref FROM change_events WHERE event_uid = 'schema-two-pool-only'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(pool_actual, (None, Some(pool_scene.into())));
+        let marker_version: i64 = conn.query_row(
+            "SELECT contract_version FROM schema_data_migrations WHERE migration_id = ?1",
+            [CHANGE_EVENTS_SCENE_REF_REPAIR_ID],
+            |row| row.get(0),
+        )?;
+        assert_eq!(marker_version, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION);
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// SDEF/1 A6 (R13, R15): an upgrade from the last public release gives every
 /// existing project the main-line vocabulary when its registry is first
 /// created, keeps its Scenes `legacy-absent`, and gives no project a default.
