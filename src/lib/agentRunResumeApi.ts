@@ -11,10 +11,10 @@ const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
 
 type ResumeResult<C extends AgentRunResumeCommand> =
-  | Exclude<AgentRunResumeResponses[C]["status"], "found">
+  | Exclude<AgentRunResumeResponses[C]["status"], "found" | "claimed">
   | Extract<
       AgentRunResumeResponses[C],
-      { status: "found" } | { reason: unknown }
+      { status: "found" | "claimed" } | { reason: unknown }
     >
   | "not_recording"
   | "error";
@@ -29,7 +29,9 @@ async function invokeResumeCommand<C extends AgentRunResumeCommand>(
       const response = await invoke<unknown>(command, request);
       if (isAgentRunResumeResponse(command, response)) {
         return (
-          response.status === "found" || "reason" in response
+          response.status === "found" ||
+          response.status === "claimed" ||
+          "reason" in response
             ? response
             : response.status
         ) as ResumeResult<C>;

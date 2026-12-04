@@ -32,11 +32,11 @@ import {
   isTurnSendConditionUnchanged,
 } from "./chatTurnRouting";
 import { isCapturedWorkspaceCurrent } from "./chatSessionAuthority";
+import * as chatStoreSupport from "./chatStoreSupport";
 import {
-  createSessionForCurrentRuntime,
-  fetchRequiredProjectContext,
-} from "./chatStoreSupport";
-import { withChatTurnAdmission } from "./chatTurnLifecycle";
+  withAdmittedChatTurn,
+  withChatTurnAdmission,
+} from "./chatTurnLifecycle";
 import {
   createChatTurnStoreActions,
   type ChatTurnStoreActionCompositionPorts,
@@ -48,6 +48,22 @@ import {
   loadAgentRunInterruptionGate,
   type AgentRunSendOptions,
 } from "./agentRunInterruptionEntry";
+import { notifyAgentRun } from "@/lib/agentRunNotifyApi";
+import { createAgentTextBatcher } from "@/features/chat/agent/agentTextBatcher";
+import { sanitizeCitations } from "@/features/chat/citationVerify";
+import {
+  createTurnControl,
+  createTurnRequest,
+  resolvedChatTurnRouteAuthorityKey,
+} from "@/features/chat/turn/resolveTurnRoute";
+import { adoptTurnAgentRun } from "./agentRunTurnWiring";
+import {
+  failureWord,
+  isFinalizingWord,
+  terminalWordForAgentLoop,
+} from "./agentRunTerminalWord";
+import { prepareChatContext } from "./chatContextPreparation";
+import { createAgentSendToLLM } from "./chatAgentSendToLLM";
 import { regenerationSourceUser } from "@/features/chat/chatMessageRows";
 import {
   getCurrentWorkspaceIdentity,
@@ -75,8 +91,9 @@ export function createConfiguredChatTurnStoreActions(
     isAiFeatureBlockedByPolicy,
     blockIfUnlicensed,
     isWriteRestrictedByLicense,
-    createSessionForCurrentRuntime,
-    fetchRequiredProjectContext,
+    createSessionForCurrentRuntime:
+      chatStoreSupport.createSessionForCurrentRuntime,
+    fetchRequiredProjectContext: chatStoreSupport.fetchRequiredProjectContext,
     resolveModelForPath,
     resolveRolePathConfig,
     getChatApiVariant,
@@ -88,7 +105,28 @@ export function createConfiguredChatTurnStoreActions(
   });
   if (AGENT_RUN_NOTIFY_ENABLED) {
     const interruptedRunRefresh = loadAgentRunInterruptionGate().then(
-      ({ observeInterruptedRuns }) => observeInterruptedRuns(ports),
+      ({ observeInterruptedRuns }) =>
+        observeInterruptedRuns(ports, {
+          userQuestionRuntime: ports.userQuestionRuntime,
+          admit: (run) => withAdmittedChatTurn(ports.turnRuntime, run),
+          // 既存の依存をここで渡し、再開専用の import で起動チャンクが分割されるのを防ぐ。
+          dependencies: {
+            support: chatStoreSupport,
+            notifyAgentRun,
+            createAgentTextBatcher,
+            sanitizeCitations,
+            createTurnControl,
+            createTurnRequest,
+            resolvedChatTurnRouteAuthorityKey,
+            adoptTurnAgentRun,
+            failureWord,
+            isFinalizingWord,
+            terminalWordForAgentLoop,
+            prepareChatContext,
+            createAgentSendToLLM,
+          },
+          load: () => import("./chatAgentResumeStoreActions"),
+        }),
       () => null,
     );
     const sendMessage = withChatTurnAdmission(

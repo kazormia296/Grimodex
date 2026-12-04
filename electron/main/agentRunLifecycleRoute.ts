@@ -45,7 +45,7 @@ export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
     Partial<
       Pick<
         ReturnType<typeof createAgentRunRecorder>,
-        "openInterruptedRun" | "hasPendingResume"
+        "openInterruptedRun" | "hasPendingResume" | "prepareResumeSend"
       >
     >;
   watchSender?(sender: SenderLike): () => boolean;

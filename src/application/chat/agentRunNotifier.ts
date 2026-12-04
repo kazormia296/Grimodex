@@ -28,6 +28,7 @@ type TerminalFields = {
     keyof Scope
   >;
 }[TerminalEvent];
+type AdoptedTurn = Scope & Pick<Turn, "chatSessionId" | "assistantMessageId">;
 
 // 暫定の待ち上限。開始・保存に見える遅延を測ってから確定する。
 const DEFAULT_WAIT_MS = { start: 2_000, terminal: 3_000 } as const;
@@ -117,8 +118,8 @@ export function createAgentRunNotifier({
     }
   }
 
-  return {
-    forTurn(turn: Turn): TurnNotifier & {
+  const notifier = {
+    forTurn(turn: Turn | AdoptedTurn): TurnNotifier & {
       start(): Promise<void>;
       closeUnconfirmed(word?: AgentRunStopWord): Promise<void>;
     } {
@@ -134,21 +135,18 @@ export function createAgentRunNotifier({
       }
       expireTerminals();
 
-      const {
-        operationId,
-        projectId,
-        chatSessionId,
-        userMessageId,
-        userMessage,
-        w0,
-        assistantMessageId,
-        provider,
-        model,
-        endpointId,
-      } = turn;
+      const { operationId, projectId, chatSessionId, assistantMessageId } =
+        turn;
       const calls: Partial<Record<Event, Promise<void>>> = {};
-      let scope: Scope | undefined;
-      let startResult: Status | undefined;
+      const adopted = "expectedWorkspacePath" in turn;
+      let scope: Scope | undefined = adopted
+        ? {
+            operationId,
+            projectId,
+            expectedWorkspacePath: turn.expectedWorkspacePath,
+          }
+        : undefined;
+      let startResult: Status | undefined = adopted ? "recorded" : undefined;
       let finalizingSent = false;
       let stopped = false;
       let turnTail: Promise<void> | undefined;
@@ -200,7 +198,7 @@ export function createAgentRunNotifier({
         expireTerminals();
         const { event } = fields;
         if (
-          !calls.start ||
+          (!calls.start && !adopted) ||
           !scope ||
           (event === "finalized" && !calls.finalizing)
         ) {
@@ -253,6 +251,15 @@ export function createAgentRunNotifier({
 
       return {
         start() {
+          if (!("userMessageId" in turn)) return noop();
+          const {
+            userMessageId,
+            userMessage,
+            w0,
+            provider,
+            model,
+            endpointId,
+          } = turn;
           expireTerminals();
           if (calls.start) return calls.start;
           try {
@@ -316,5 +323,7 @@ export function createAgentRunNotifier({
         },
       };
     },
+    adopt: (turn: AdoptedTurn): TurnNotifier => notifier.forTurn(turn),
   };
+  return notifier;
 }
