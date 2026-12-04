@@ -8,6 +8,7 @@ import { resolveAgentRunStopWord } from "../shared/agentRunStopReason.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
+import type { SenderLike } from "./agentRunRecording.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
 
 const AGENT_RUN_NOTIFY_DEADLINE_MS = 5_000;
@@ -21,7 +22,10 @@ interface AgentRunNotificationLifecycle {
     | "finishFinalizing"
     | "finishWithoutMessages"
     | "interrupt"
-  >;
+  > &
+    Partial<
+      Pick<ReturnType<typeof createAgentRunRecorder>, "acknowledgeResume">
+    >;
   resolveStartBinding(input: {
     senderId: number;
     request: Extract<AgentRunNotifyRequest, { event: "start" }>;
@@ -39,8 +43,12 @@ export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
       "beginSwitch" | "recoverWorkspace"
     > &
     Partial<
-      Pick<ReturnType<typeof createAgentRunRecorder>, "openInterruptedRun">
+      Pick<
+        ReturnType<typeof createAgentRunRecorder>,
+        "openInterruptedRun" | "hasPendingResume"
+      >
     >;
+  watchSender?(sender: SenderLike): () => boolean;
   readonly switching?: {
     currentBindingToken(): string | null;
     readLifecycleSnapshot(): Promise<
@@ -55,6 +63,19 @@ export type CallerGate = Pick<
   ProfileEgressGate,
   "isIssuedCallerIdentity" | "assertInvoke"
 >;
+
+export function allowsAgentRunProvider(
+  gate: CallerGate | undefined,
+  callerIdentity: MastraAgentTurnInvokeContext["callerIdentity"],
+): boolean {
+  try {
+    gate?.assertInvoke("send_agent_message", { callerIdentity });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 type Status = AgentRunNotifyResponse["status"];
 
 const notificationState = new WeakMap<
@@ -65,6 +86,38 @@ const notificationState = new WeakMap<
     startsInFlight: Set<string>;
   }
 >();
+
+function notificationStateFor(lifecycle: AgentRunNotificationLifecycle) {
+  let state = notificationState.get(lifecycle);
+  if (!state) {
+    state = {
+      pending: new Map(),
+      recorded: new Map(),
+      startsInFlight: new Set(),
+    };
+    notificationState.set(lifecycle, state);
+  }
+  return state;
+}
+
+export function pendingOperations(lifecycle: AgentRunNotificationLifecycle) {
+  return notificationStateFor(lifecycle).pending;
+}
+
+export function trackAgentRunOperation(
+  pending: Map<string, Promise<void>>,
+  key: string,
+  work: Promise<unknown>,
+) {
+  const tail = work.then(
+    () => undefined,
+    () => undefined,
+  );
+  pending.set(key, tail);
+  void tail.then(() => {
+    if (pending.get(key) === tail) pending.delete(key);
+  });
+}
 
 export function admitsCaller(
   command: string,
@@ -122,16 +175,8 @@ export async function notifyAgentRun(
     const key = { senderId, operationId };
     const projectKey = { ...key, projectId };
     const { recorder } = lifecycle;
-    let state = notificationState.get(lifecycle);
-    if (!state) {
-      state = {
-        pending: new Map(),
-        recorded: new Map(),
-        startsInFlight: new Set(),
-      };
-      notificationState.set(lifecycle, state);
-    }
-    const { pending, recorded, startsInFlight } = state;
+    const { pending, recorded, startsInFlight } =
+      notificationStateFor(lifecycle);
     const operationKey = JSON.stringify([senderId, operationId]);
     const previous = pending.get(operationKey);
     const deadlineMs = lifecycle.deadlineMs ?? AGENT_RUN_NOTIFY_DEADLINE_MS;
@@ -183,6 +228,13 @@ export async function notifyAgentRun(
             startsInFlight.delete(operationKey);
           }
         }
+        case "resume_ack":
+          return (await recorder.acknowledgeResume?.(
+            projectKey,
+            allowsAgentRunProvider(gate, context.callerIdentity),
+          ))
+            ? "recorded"
+            : "unrecorded";
         case "finalizing": {
           const stop = resolveAgentRunStopWord(request.word, {
             recorded: true,
@@ -225,7 +277,8 @@ export async function notifyAgentRun(
         if (!admitsCaller(AGENT_RUN_NOTIFY_COMMAND, context, gate))
           return "refused";
       }
-      if (request.event === "start") return run();
+      if (request.event === "start" || request.event === "resume_ack")
+        return run();
 
       // Replays may only acknowledge the original workspace, project and caller.
       const eventKey = JSON.stringify([
@@ -258,16 +311,11 @@ export async function notifyAgentRun(
       const ready = previous ?? Promise.resolve();
       const result = Promise.race([deadline, ready.then(process)]);
       // A queued deadline can settle before its predecessor. Preserve the order for later arrivals.
-      const tail = ready
-        .then(() => result)
-        .then(
-          () => undefined,
-          () => undefined,
-        );
-      pending.set(operationKey, tail);
-      void tail.then(() => {
-        if (pending.get(operationKey) === tail) pending.delete(operationKey);
-      });
+      trackAgentRunOperation(
+        pending,
+        operationKey,
+        ready.then(() => result),
+      );
       return { status: await result };
     } finally {
       clearTimeout(timeout);

@@ -4,12 +4,15 @@ import {
   isBoundedText,
   isCanonicalDate,
   readMentionedIds,
+  parseAgentRunTurn,
+  type AgentRunStartW0,
 } from "./agentRunLifecycleWire.js";
 import { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "./agentRunLimits.js";
 import {
   AGENT_RUN_INTERRUPT_REASONS,
   AGENT_RUN_NOT_RESUMABLE_REASONS,
   AGENT_RUN_RESUME_BLOCK_REASONS,
+  type AgentRunResumeBlockReason,
 } from "./agentRunTypes.js";
 
 export const AGENT_RUN_RESUME_COMMANDS = {
@@ -150,7 +153,20 @@ export type AgentRunResumeResponses = {
     | InterruptedRecoveryConflict
     | AgentRunInterruptedContent;
   [closeAfterPreserve]: CloseAfterPreserveResponse;
-  [resume]: AgentRunResumeShellResponse;
+  [resume]:
+    | InterruptedReadFailure
+    | { status: "not_resumable" }
+    | { status: "blocked"; reason: AgentRunResumeBlockReason }
+    | {
+        status: "claimed";
+        runId: string;
+        version: number;
+        bundle: {
+          userMessage: InterruptedUserMessage;
+          assistantMessage: InterruptedMessageRef;
+          turn: AgentRunStartW0["turn"];
+        };
+      };
 };
 
 export function isAgentRunReadRecord(
@@ -293,6 +309,47 @@ function isContentResult(value: Record<string, unknown>): boolean {
   );
 }
 
+function isResumeResult(value: Record<string, unknown>): boolean {
+  if (
+    isAgentRunReadWord(
+      ["conflict", "unavailable", "not_resumable"],
+      value.status,
+    )
+  )
+    return exactKeys(value, ["status"]);
+  if (value.status === "blocked")
+    return (
+      exactKeys(value, ["status", "reason"]) &&
+      isAgentRunReadWord(AGENT_RUN_RESUME_BLOCK_REASONS, value.reason)
+    );
+
+  const { bundle } = value;
+  if (
+    value.status !== "claimed" ||
+    !exactKeys(value, ["status", "runId", "version", "bundle"]) ||
+    !isBoundedId(value.runId) ||
+    !isAgentRunReadVersion(value.version) ||
+    !isAgentRunReadRecord(bundle) ||
+    !exactKeys(bundle, ["userMessage", "assistantMessage", "turn"])
+  )
+    return false;
+  const { userMessage, assistantMessage, turn } = bundle;
+  return (
+    isAgentRunReadRecord(userMessage) &&
+    exactKeys(userMessage, [
+      "id",
+      "content",
+      "createdAt",
+      "mentionedSceneIds",
+    ]) &&
+    projectInterruptedUserMessage(userMessage) !== undefined &&
+    isAgentRunReadRecord(assistantMessage) &&
+    exactKeys(assistantMessage, ["id", "createdAt"]) &&
+    projectInterruptedMessageRef(assistantMessage) !== undefined &&
+    parseAgentRunTurn(turn) !== undefined
+  );
+}
+
 export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
   command: C,
   value: unknown,
@@ -300,6 +357,7 @@ export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
   if (!isAgentRunReadRecord(value)) return false;
   if (isAgentRunReadWord(["invalid", "refused", "not_recording"], value.status))
     return exactKeys(value, ["status"]);
+  if (command === resume) return isResumeResult(value);
   if (command === closeAfterPreserve)
     return (
       (isAgentRunReadWord(
