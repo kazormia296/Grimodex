@@ -1,6 +1,7 @@
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
+import { getSnippet } from "@/features/snippets/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEventVersion } from "@/features/chronicle/version";
 import { getSceneVersion } from "@/features/tree/api";
@@ -750,9 +751,13 @@ export function useEditorPaneSave({
       }
       persistedBinding = { ...binding, loadedVersion: version };
     } else if (snapshot.binding.kind === "snippet") {
-      const version = useSnippetStore
-        .getState()
-        .entries.find((entry) => entry.id === snapshot.binding.id)?.version;
+      // 断片パネルの絞り込みで一覧に無い時は、保存先の版を読む（詳細欄の帯の選択も
+      // ここへ届く）。
+      const version =
+        useSnippetStore
+          .getState()
+          .entries.find((entry) => entry.id === snapshot.binding.id)?.version ??
+        (await getSnippet(getCurrentProjectId(), snapshot.binding.id))?.version;
       if (version === undefined) {
         throw new Error(`Snippet '${snapshot.binding.id}' no longer exists`);
       }

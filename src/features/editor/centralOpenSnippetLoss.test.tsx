@@ -28,6 +28,8 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { claimCenterBody } from "./centerBodyClaims";
 import i18next from "i18next";
 
 const PROJECT_ID = "snippet-project";
@@ -37,6 +39,7 @@ const h = Object.assign(paneMockState, {
   row: null as Row | null,
   saves: [] as string[],
   failBody: false,
+  failTitle: false,
 });
 
 function html(text: string) {
@@ -84,7 +87,10 @@ function installBridge() {
       if (cmd === "snippet_update") {
         const payload = args!.payload!;
         const row = h.row!;
-        if (h.failBody && payload.content !== undefined) {
+        if (
+          (h.failBody && payload.content !== undefined) ||
+          (h.failTitle && payload.title !== undefined)
+        ) {
           return { ok: false, error: "disk is full" };
         }
         if (Number(payload.baseVersion) !== Number(row.version)) {
@@ -129,6 +135,7 @@ function seed() {
   h.editors.length = 0;
   h.toasts.length = 0;
   h.failBody = false;
+  h.failTitle = false;
   useSnippetStore.setState({
     entries: [row as unknown as Snippet],
     selectedSnippet: row as unknown as Snippet,
@@ -139,6 +146,7 @@ function seed() {
   setCurrentWorkspaceIdentity({ path: "/test.gdx", openRevision: 1 });
   useEditorSessionStore.getState().resetForProject();
   useSceneContentStore.getState().resetForProject();
+  useExternalWriteStore.setState({ conflicts: [] });
   useProjectStore.setState({ currentProjectId: PROJECT_ID });
   useTreeStore.setState({ projectId: PROJECT_ID });
   installBridge();
@@ -313,5 +321,94 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     expect(savedText()).toBe("start.");
     h.failBody = false;
     pane.unmount();
+  });
+
+  it.each([
+    ["一覧にある", true],
+    // 検索や絞り込みで、断片パネルの一覧に無い。
+    ["一覧に無い", false],
+  ])(
+    "詳細欄の帯の「自分の版を残す」は、中央の本文を残す（断片が%s）",
+    async (_label, listed) => {
+      const detail = await openDetail();
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "[C]");
+      // 外の書込みで版が進み、衝突の帯が出る。
+      h.row = { ...h.row!, content: html("outside."), version: 1 };
+      act(() => {
+        useSnippetStore.setState({
+          entries: listed ? [h.row as unknown as Snippet] : [],
+        });
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: { kind: "snippet", id: SNIPPET_ID },
+          sceneId: SNIPPET_ID,
+          domain: "snippet",
+          opType: "update",
+          entityId: SNIPPET_ID,
+        });
+      });
+      const keep = detail.container.querySelector(
+        '[data-testid="external-edit-keep"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(keep);
+      });
+      await waitFor(
+        () => expect(useExternalWriteStore.getState().conflicts).toEqual([]),
+        { timeout: 8_000 },
+      );
+      await saveCentral(SNIPPET_ID);
+      await waitFor(() => expect(savedText()).toBe("start.[C]"), {
+        timeout: 8_000,
+      });
+      pane.unmount();
+    },
+  );
+
+  const titleInput = (view: ReturnType<typeof render>) =>
+    view.container.querySelector(
+      '[data-testid="snippet-detail-title"]',
+    ) as HTMLInputElement;
+
+  it("題だけの保存の失敗では、中央を開くのを止めない", async () => {
+    const detail = await openDetail();
+    h.failTitle = true;
+    fireEvent.change(titleInput(detail), { target: { value: "renamed" } });
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.");
+    expect(h.toasts).not.toContain(
+      i18next.t("codex.detail.centerOpenSaveFailed"),
+    );
+    h.failTitle = false;
+    pane.unmount();
+  });
+
+  it("中央が読んだ後は、詳細欄に残った本文の予約を書かない", async () => {
+    const detail = await openDetail();
+    await type(detailEditor(detail), "[D]");
+    // 読む前の保存を待たなかった中央があっても、読んだ後の本文は書かない。
+    const claim = claimCenterBody("snippet", SNIPPET_ID);
+    act(() => claim.takeOver());
+    await new Promise((resolve) => setTimeout(resolve, 2_400));
+    expect(h.saves).toEqual([]);
+    act(() => claim.release());
+  });
+
+  it("題の下書きがある間に中央が閉じても、題の保存が通る", async () => {
+    const detail = await openDetail();
+    const claim = claimCenterBody("snippet", SNIPPET_ID);
+    act(() => claim.takeOver());
+    // 中央が本文を保存し、その通知は詳細欄に届かないままにする。
+    h.row = { ...h.row!, content: html("from center."), version: 1 };
+    fireEvent.change(titleInput(detail), { target: { value: "renamed" } });
+    act(() => claim.release());
+    await waitFor(() => expect(h.row!.title).toBe("renamed"), {
+      timeout: 8_000,
+    });
+    expect(savedText()).toBe("from center.");
+    await waitFor(() =>
+      expect(detailEditor(detail).state.doc.textContent).toBe("from center."),
+    );
   });
 });
