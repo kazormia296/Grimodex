@@ -9,6 +9,7 @@ import { useTabStore } from "./tabStore";
 const h = vi.hoisted(() => ({
   save: vi.fn<(id: string) => Promise<void>>(),
   flush: vi.fn<(kind: string, id: string) => Promise<void>>(),
+  pending: false,
   toast: vi.fn(),
   inlineAiPending: false,
   conflict: false,
@@ -17,7 +18,10 @@ vi.mock("./editorSaveRegistry", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./editorSaveRegistry")>()),
   saveScene: h.save,
 }));
-vi.mock("@/hooks/useAutoSave", () => ({ flushAutoSavesForEntity: h.flush }));
+vi.mock("@/hooks/useAutoSave", () => ({
+  flushAutoSavesForEntity: h.flush,
+  hasPendingOrFailedAutoSaveForEntity: () => h.pending,
+}));
 vi.mock("./inlineAi/pendingGuard", () => ({
   isInlineAiPending: () => h.inlineAiPending,
 }));
@@ -45,6 +49,7 @@ const clean = async () => mark(false);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  h.pending = false;
   h.inlineAiPending = false;
   h.conflict = false;
   h.flush.mockImplementation(clean);
@@ -69,12 +74,24 @@ describe("moveTabAfterSave", () => {
     expect(h.save).not.toHaveBeenCalled();
   });
 
-  it("詳細欄だけが未保存なら、待たずに移す", () => {
+  it("詳細欄だけが未保存なら、通知せずに移す", async () => {
     mark(true, detail);
+    h.flush.mockResolvedValue();
     moveTabAfterSave(request, onMoved);
+    await settle();
     expect(move).toHaveBeenCalledOnce();
-    expect(h.flush).not.toHaveBeenCalled();
     expect(h.save).not.toHaveBeenCalled();
+    expect(h.toast).not.toHaveBeenCalled();
+  });
+
+  it("印が無くても張られた保存が残れば、その決着を待つ", async () => {
+    h.pending = true;
+    h.flush.mockRejectedValue(new Error("disk is full"));
+    moveTabAfterSave(request, onMoved);
+    expect(move).not.toHaveBeenCalled();
+    await settle();
+    expect(move).not.toHaveBeenCalled();
+    expect(h.toast).toHaveBeenCalledOnce();
   });
 
   it("中央の保存が通れば、詳細欄の未保存が残っていても移す", async () => {

@@ -321,6 +321,54 @@ describe("保存できないタブは、面の間で移さない", () => {
     30_000,
   );
 
+  // 切り替えの途中は面の保存の口が外れ、前の文書の未保存だけが残る。
+  it("同じ面で別のタブへ切り替えた直後でも、保存できないタブは移さない", async () => {
+    const d = seed();
+    h.failBody = true;
+    const view = render(<SplitEditor />);
+    await openAndType(view.container, d.id);
+    await waitFor(
+      () => expect(h.saves.some((s) => s.body === d.typed && !s.ok)).toBe(true),
+      { timeout: 10_000 },
+    );
+    h.saveDelayMs = 500;
+    const other = useTabStore.getState().tabs[1].nodeId;
+    await act(async () => {
+      useTabStore.getState().setActiveTab(other);
+    });
+    let moved = 0;
+    await move(d.id, () => moved++);
+    await sleep(2_500);
+    expect(moved).toBe(0);
+    expect(left()).toContain(d.id);
+    expect(right()).not.toContain(d.id);
+    expect(h.toasts).toContain(i18next.t("editor.tab.moveSaveFailed"));
+    h.saveDelayMs = 0;
+  }, 30_000);
+
+  it("切り替え前の保存が遅いだけなら、保存の後に移す", async () => {
+    const d = seed();
+    h.autoSaveDelay = 60_000;
+    const view = render(<SplitEditor />);
+    await openAndType(view.container, d.id);
+    h.saveDelayMs = 500;
+    const other = useTabStore.getState().tabs[1].nodeId;
+    await act(async () => {
+      useTabStore.getState().setActiveTab(other);
+    });
+    let savedAtMove = "";
+    await move(d.id, () => {
+      savedAtMove = dbBody(d.id);
+    });
+    expect(right()).not.toContain(d.id);
+    await waitFor(() => expect(savedAtMove).toBe(d.typed), {
+      timeout: 10_000,
+    });
+    expect(right()).toContain(d.id);
+    h.autoSaveDelay = 250;
+    h.saveDelayMs = 0;
+  }, 30_000);
+
   it("未保存のタブは、保存してから移す", async () => {
     const d = seed();
     h.autoSaveDelay = 60_000;

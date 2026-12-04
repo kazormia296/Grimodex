@@ -8,7 +8,10 @@
  */
 import i18next from "i18next";
 import { toast } from "sonner";
-import { flushAutoSavesForEntity } from "@/hooks/useAutoSave";
+import {
+  flushAutoSavesForEntity,
+  hasPendingOrFailedAutoSaveForEntity,
+} from "@/hooks/useAutoSave";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import type { DocumentKey } from "./document/documentKey";
 import { registeredEditorInstances, saveScene } from "./editorSaveRegistry";
@@ -29,10 +32,18 @@ const DOCUMENT_KIND: Record<TabContentType, DocumentKey["kind"]> = {
 };
 
 /**
- * 保存の口を持つ editor（中央の面）に未保存が残るか。詳細欄は同じ id に印を
- * 付けるが、ここから保存できず、タブの移動で面が外れることもないので数えない。
+ * 移す前に保存を待つ必要があるか。未保存の印に加えて、張られた保存の残りも
+ * 見る。別のタブへ切り替えている途中の面は、印を下ろした後も保存が残る。
  */
-function isDirty(nodeId: string): boolean {
+const needsSave = (nodeId: string, contentType: TabContentType) =>
+  useEditorSessionStore.getState().dirtyDocumentIds.has(nodeId) ||
+  hasPendingOrFailedAutoSaveForEntity(DOCUMENT_KIND[contentType], nodeId);
+
+/**
+ * 保存の口を持つ editor（中央の面）に未保存が残るか。保存の後の判定に使う。
+ * 詳細欄は同じ id に印を付けるが、ここから保存できず、移動で外れることもない。
+ */
+function hasUnsavedPane(nodeId: string): boolean {
   const editors = registeredEditorInstances(nodeId);
   const { dirtyEditorInstances, documentIdsByKey } =
     useEditorSessionStore.getState();
@@ -43,13 +54,14 @@ function isDirty(nodeId: string): boolean {
   );
 }
 
-/** 戻った時に未保存の印が無いことまで確かめる。 */
+/** 戻った時に、中央の面の未保存が残っていないことまで確かめる。 */
 async function saveBeforeMove(nodeId: string, contentType: TabContentType) {
-  // 張られた保存（失敗した試行を含む）を先に流し切り、移した後に書かせない。
+  // 張られた保存（失敗した試行と、切り替え途中の面の分を含む）を先に流し切り、
+  // 移した後に書かせない。保存できなければここで reject する。
   await flushAutoSavesForEntity(DOCUMENT_KIND[contentType], nodeId);
   // 保存を待つ間に打たれた分。
-  if (isDirty(nodeId)) await saveScene(nodeId);
-  if (isDirty(nodeId)) throw new Error("the document is still unsaved");
+  if (hasUnsavedPane(nodeId)) await saveScene(nodeId);
+  if (hasUnsavedPane(nodeId)) throw new Error("the document is still unsaved");
 }
 
 export interface TabMove {
@@ -87,7 +99,7 @@ export function moveTabAfterSave(move: TabMove, onMoved: () => void): void {
     isInlineAiPending() ||
     activeDocumentHasExternalConflict(useTabStore.getState(), fromGroup) ||
     activeDocumentHasExternalConflict(useTabStore.getState(), toGroup);
-  if (!tab || refused || !isDirty(nodeId)) {
+  if (!tab || refused || !needsSave(nodeId, tab.contentType)) {
     apply();
     return;
   }
