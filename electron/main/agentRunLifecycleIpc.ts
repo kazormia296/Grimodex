@@ -18,6 +18,10 @@ import {
   readInterruptedContent,
   readInterruptedStatus,
 } from "./agentRunInterrupted.js";
+import {
+  resumeInterruptedRun,
+  type AgentRunResumeDeps,
+} from "./agentRunResume.js";
 import { notifyAgentRun } from "./agentRunLifecycleRoute.js";
 import type { LegacyRunRecording } from "./ipc.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
@@ -47,6 +51,7 @@ export function dispatchAgentRunInvoke(
   event: Pick<IpcMainInvokeEvent, "sender">,
   legacyRunRecording: LegacyRunRecording,
   profileEgress: ProfileEgressGate | undefined,
+  resumeDeps?: AgentRunResumeDeps,
 ): Promise<Envelope> | undefined {
   const getContext = () => {
     const { sender } = event;
@@ -60,7 +65,7 @@ export function dispatchAgentRunInvoke(
     legacyRunRecording.enabled ? legacyRunRecording.lifecycle : undefined;
   if (resumeCommands.has(cmd)) {
     const handler =
-      <C extends Exclude<AgentRunResumeCommand, typeof resume>>(
+      <C extends AgentRunResumeCommand>(
         command: C,
         handle: (
           request: AgentRunResumeRequests[NoInfer<C>],
@@ -89,11 +94,11 @@ export function dispatchAgentRunInvoke(
         closeAfterPreserve,
         closeInterruptedAfterPreserve,
       ),
-      [resume]: async (
-        raw: unknown,
-      ): Promise<AgentRunResumeResponses[typeof resume]> => ({
-        status: readRequest(resume, raw) ? "not_recording" : "invalid",
-      }),
+      [resume]: handler(resume, (request, lifecycle, context, gate) =>
+        resumeDeps
+          ? resumeInterruptedRun(request, lifecycle, context, gate, resumeDeps)
+          : Promise.resolve({ status: "unavailable" }),
+      ),
     } satisfies Required<Pick<ShellCommandHandlers, AgentRunResumeCommand>>;
     return dispatchInvoke(cmd, args as CommandArgs, { backend: null, shell });
   }

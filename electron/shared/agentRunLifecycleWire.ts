@@ -64,6 +64,7 @@ export type AgentRunNotifyRequest = AgentRunNotifyScope &
         word: AgentRunFinalizingWord;
       }
     | { event: "finalized" }
+    | { event: "resume_ack" }
     | { event: "closed"; word: AgentRunStopWord }
   );
 
@@ -82,6 +83,7 @@ const EVENT_KEYS = {
   start: ["chatSessionId", "userMessageId", "assistantMessageId"],
   finalizing: ["assistantMessageId", "word"],
   finalized: [],
+  resume_ack: [],
   closed: ["word"],
 } satisfies Record<AgentRunNotifyRequest["event"], readonly string[]>;
 const START_OPTIONAL_KEYS = [
@@ -181,27 +183,49 @@ function isBoundedLimit(value: unknown, max: number): value is number {
   );
 }
 
-export function parseAgentRunStartW0(
+export function parseAgentRunTurn(
   value: unknown,
-): AgentRunStartW0 | undefined {
-  const fields = readRequiredFields(value, W0_KEYS);
-  if (!fields) return undefined;
-  const { userCreatedAt, assistantCreatedAt } = fields;
-  if (!isCanonicalDate(userCreatedAt) || !isCanonicalDate(assistantCreatedAt))
-    return undefined;
-
-  const turn = readRequiredFields(fields.turn, TURN_KEYS);
-  const limits = readRequiredFields(fields.limits, LIMIT_KEYS);
-  if (!turn || !limits) return undefined;
+): AgentRunStartW0["turn"] | undefined {
+  const turn = readRequiredFields(value, TURN_KEYS);
+  if (!turn) return;
   const { activeSceneId, effectiveSceneId, commandInstruction } = turn;
   const mentionedSceneIds = readMentionedIds(turn.mentionedSceneIds);
   const mentionedCodexIds = readMentionedIds(turn.mentionedCodexIds);
-  const { tokenBudget, maxToolCalls, maxUserQuestions } = limits;
   if (
     (activeSceneId !== null && !isBoundedId(activeSceneId)) ||
     (effectiveSceneId !== null && !isBoundedId(effectiveSceneId)) ||
     !mentionedSceneIds ||
     !mentionedCodexIds ||
+    (commandInstruction !== null &&
+      !isBoundedText(commandInstruction, AGENT_RUN_START_COMMAND_MAX_BYTES))
+  )
+    return;
+  return {
+    activeSceneId,
+    effectiveSceneId,
+    mentionedSceneIds,
+    mentionedCodexIds,
+    commandInstruction,
+  };
+}
+
+export function parseAgentRunStartW0(
+  value: unknown,
+): AgentRunStartW0 | undefined {
+  const fields = readRequiredFields(value, W0_KEYS);
+  if (!fields) return;
+  const { userCreatedAt, assistantCreatedAt } = fields;
+  const turn = parseAgentRunTurn(fields.turn);
+  const limits = readRequiredFields(fields.limits, LIMIT_KEYS);
+  if (
+    !isCanonicalDate(userCreatedAt) ||
+    !isCanonicalDate(assistantCreatedAt) ||
+    !turn ||
+    !limits
+  )
+    return;
+  const { tokenBudget, maxToolCalls, maxUserQuestions } = limits;
+  if (
     !isBoundedLimit(tokenBudget, AGENT_RUN_START_LIMIT_CEILINGS.tokenBudget) ||
     !isBoundedLimit(
       maxToolCalls,
@@ -210,22 +234,13 @@ export function parseAgentRunStartW0(
     !isBoundedLimit(
       maxUserQuestions,
       AGENT_RUN_START_LIMIT_CEILINGS.maxUserQuestions,
-    ) ||
-    (commandInstruction !== null &&
-      !isBoundedText(commandInstruction, AGENT_RUN_START_COMMAND_MAX_BYTES))
-  ) {
-    return undefined;
-  }
+    )
+  )
+    return;
   return {
     userCreatedAt,
     assistantCreatedAt,
-    turn: {
-      activeSceneId,
-      effectiveSceneId,
-      mentionedSceneIds,
-      mentionedCodexIds,
-      commandInstruction,
-    },
+    turn,
     limits: { tokenBudget, maxToolCalls, maxUserQuestions },
   };
 }
@@ -243,6 +258,7 @@ export function parseAgentRunNotifyRequest(
     event !== "start" &&
     event !== "finalizing" &&
     event !== "finalized" &&
+    event !== "resume_ack" &&
     event !== "closed"
   ) {
     return { ok: false };

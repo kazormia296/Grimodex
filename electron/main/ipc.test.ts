@@ -5199,6 +5199,7 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
         order.push("recorder-begin");
         return { unsettled: [], resume };
       }),
+      hasPendingResume: vi.fn(() => false),
       recoverWorkspace: vi.fn<
         AgentRunLifecycle["recorder"]["recoverWorkspace"]
       >(async () => {
@@ -5318,6 +5319,27 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
         expect(resume).toHaveBeenCalledExactlyOnceWith(true);
     },
   );
+
+  it("再開の後始末が切替の期限に間に合わなければ Native を開き直さない", async () => {
+    vi.useFakeTimers();
+    const f = await fixture();
+    let finish!: (
+      result: Awaited<ReturnType<typeof f.recorder.beginSwitch>>,
+    ) => void;
+    f.recorder.beginSwitch.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    f.recorder.hasPendingResume.mockReturnValueOnce(true);
+    const result = f.invoke();
+    await vi.advanceTimersByTimeAsync(25);
+    expect(await result).toMatchObject({ ok: false });
+    expect(f.openWorkspace).not.toHaveBeenCalled();
+    finish({ unsettled: [], resume: f.resume });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.resume).toHaveBeenCalledExactlyOnceWith(false);
+  });
 
   it("retires AgentRun after an observed ready Open and before the existing leases resume", async () => {
     const { invoke, order, recorder, existingResumes } = await fixture();

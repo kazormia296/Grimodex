@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseAgentRunResumeRequest } from "./agentRunResumeWire.js";
+import {
+  isAgentRunResumeResponse,
+  parseAgentRunResumeRequest,
+} from "./agentRunResumeWire.js";
 
 const scope = {
   projectId: "project",
@@ -156,4 +159,48 @@ it("履歴切断の対象 ID は close に限って省略または有効な文�
       }),
     ).toBeUndefined();
   }
+});
+
+it("再開応答には閉じた理由語と、起点・turn の引数だけを許す", () => {
+  const valid = (value: unknown) =>
+    isAgentRunResumeResponse("agent_run_resume", value);
+  for (const status of ["conflict", "unavailable", "not_resumable"]) {
+    expect(valid({ status })).toBe(true);
+    expect(valid({ status, detail: "本文" })).toBe(false);
+  }
+  expect(valid({ status: "blocked", reason: "endpoint_changed" })).toBe(true);
+  expect(valid({ status: "blocked", reason: "内部の URL" })).toBe(false);
+  expect(valid({ status: "blocked", reason: "ai_policy", key: "秘密" })).toBe(
+    false,
+  );
+  const ref = { id: "message", createdAt: "2026-12-04T00:00:00.000Z" };
+  const bundle = {
+    userMessage: { ...ref, content: "作者の依頼", mentionedSceneIds: [] },
+    assistantMessage: ref,
+    turn: {
+      activeSceneId: null,
+      effectiveSceneId: null,
+      mentionedSceneIds: [],
+      mentionedCodexIds: [],
+      commandInstruction: null,
+    },
+  };
+  const claimed = { status: "claimed", runId: "run", version: 2, bundle };
+  expect(valid(claimed)).toBe(true);
+  expect(valid({ ...claimed, version: -1 })).toBe(false);
+  expect(valid({ ...claimed, bundle: { ...bundle, capability: "権限" } })).toBe(
+    false,
+  );
+  expect(
+    valid({
+      ...claimed,
+      bundle: { ...bundle, assistantMessage: { ...ref, content: "本文" } },
+    }),
+  ).toBe(false);
+  expect(
+    valid({
+      ...claimed,
+      bundle: { ...bundle, turn: { ...bundle.turn, endpoint: "内部の URL" } },
+    }),
+  ).toBe(false);
 });

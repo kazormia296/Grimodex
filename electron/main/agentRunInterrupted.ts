@@ -32,7 +32,7 @@ import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
 import { getWindow } from "./windows.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
-const { interruptedStatus, interruptedContent, closeAfterPreserve } =
+const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
 type Scope = AgentRunResumeRequests[typeof interruptedStatus];
 type Target = AgentRunResumeRequests[typeof interruptedContent];
@@ -72,17 +72,17 @@ const TERMINAL_REASONS = {
   discarded: ["discarded_by_author", "superseded_by_new_turn"],
 } as const;
 
-class ReadFailure extends Error {
+export class ReadFailure extends Error {
   constructor(readonly status: "refused" | "conflict" | "unavailable") {
     super(status);
   }
 }
 
-function unavailable(): never {
+export function unavailable(): never {
   throw new ReadFailure("unavailable");
 }
 
-function failureValue(error: unknown, content: boolean) {
+export function failureValue(error: unknown, content: boolean) {
   if (error instanceof ReadFailure) return { status: error.status };
   if (
     content &&
@@ -100,7 +100,7 @@ function failureValue(error: unknown, content: boolean) {
   return { status: "unavailable" } as const;
 }
 
-function nativeErrorCode(error: unknown) {
+export function nativeErrorCode(error: unknown) {
   // 自由文に紛れた語を Native の判定に使わない。
   try {
     const code =
@@ -292,17 +292,18 @@ type Classification = {
   recoveryBlocked?: true;
 };
 
-function readyRead(
+export function readyRead<T extends MastraAgentTurnInvokeContext>(
   command:
     | typeof interruptedStatus
     | typeof interruptedContent
-    | typeof closeAfterPreserve,
+    | typeof closeAfterPreserve
+    | typeof resume,
   request: Scope,
   lifecycle: AgentRunLifecycle,
-  getContext: Context,
+  getContext: () => T,
   gate: CallerGate | undefined,
 ) {
-  let context: MastraAgentTurnInvokeContext;
+  let context: T;
   try {
     context = getContext();
   } catch {
@@ -324,6 +325,9 @@ function readyRead(
   const deadlineAt =
     performance.now() + (lifecycle.deadlineMs ?? READ_DEADLINE_MS);
 
+  const sameWorkspace = () =>
+    lifecycle.workspaceMatches(request.expectedWorkspacePath) &&
+    binding === lifecycle.switching?.currentBindingToken();
   const checkBinding = () => {
     checkCaller();
     if (binding !== lifecycle.switching?.currentBindingToken())
@@ -331,7 +335,8 @@ function readyRead(
   };
   const checkCurrent = () => {
     checkBinding();
-    if (command === closeAfterPreserve) port.assertCloseAdmission();
+    if (command === closeAfterPreserve || command === resume)
+      port.assertCloseAdmission();
     else if (!port.isCurrent()) throw new ReadFailure("refused");
   };
   const check = () => {
@@ -357,7 +362,11 @@ function readyRead(
     if (row === null) throw new ReadFailure("conflict");
     const view = parseRunView(row, request);
     if (view.runId !== runId) return unavailable();
-    return { view, activityAt: isRecord(row) ? row.activityAt : undefined };
+    return {
+      view,
+      raw: row,
+      activityAt: isRecord(row) ? row.activityAt : undefined,
+    };
   };
   const waitBeforeDeadline = async <T>(work: Promise<T>) => {
     const result = await raceDeadline(
@@ -371,11 +380,14 @@ function readyRead(
   };
   return {
     port,
+    context,
     binding,
     check,
     checkBinding,
+    sameWorkspace,
     checkCurrent,
     native,
+    read,
     readView,
     waitBeforeDeadline,
   };
@@ -383,7 +395,7 @@ function readyRead(
 
 type Reader = ReturnType<typeof readyRead>;
 
-async function readPersistence(
+export async function readPersistence(
   reader: Reader,
   request: Scope,
   row: RunView,
@@ -426,7 +438,7 @@ const unverifiedOrigin = {
   missing: "checkpoint_invalid",
 } as const;
 
-async function readInterruptedOrigin(reader: Reader, row: RunView) {
+export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   if (row.checkpointStep === 0)
     return { missing: "checkpoint_missing" } as const;
 
@@ -482,6 +494,8 @@ async function readInterruptedOrigin(reader: Reader, row: RunView) {
     return { origin, missing: "checkpoint_invalid" } as const;
   return {
     origin,
+    checkpoint,
+    digest: result.checkpointDigest,
     beforeResponse:
       checkpoint.phase === "awaiting_response" &&
       checkpoint.conversation.length === 0 &&

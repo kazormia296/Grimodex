@@ -2022,6 +2022,9 @@ export function registerIpcRouter(
     ...args: Parameters<ConfirmBackgroundMemory>
   ) => Promise<boolean>,
 ): void {
+  const agentRunResumeDeps = legacyRunRecording.enabled
+    ? { backend, secrets, capabilities: agentAuthorityCapabilities }
+    : undefined;
   const agentRunSwitchCoordinator = legacyRunRecording.enabled
     ? createAgentRunSwitchCoordinator(() => legacyRunRecording.lifecycle)
     : undefined;
@@ -2124,6 +2127,7 @@ export function registerIpcRouter(
           event,
           legacyRunRecording,
           profileEgress,
+          agentRunResumeDeps,
         );
         if (agentRunInvoke) return agentRunInvoke;
         if (
@@ -2407,6 +2411,11 @@ export function registerIpcRouter(
                     },
                   )) ?? agentRunSwitch;
               }
+              if (
+                legacyRunRecording.enabled &&
+                legacyRunRecording.lifecycle?.recorder.hasPendingResume?.()
+              )
+                throw new Error("AGENT_RUN_QUIESCING");
               const maintenanceLease =
                 await narrativeMaintenance?.quiesceForWorkspaceSwitch?.();
               if (

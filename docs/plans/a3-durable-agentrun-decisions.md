@@ -1003,6 +1003,9 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
     - 履歴削除は後続の画面側で、close が確定してから行う。削除に失敗すると会話行が残り、Run とそこにだけあった未保存の本文は破棄済みになる。
   - **W1 との整合（#1407 の取込み）。** 応答の後の phase（`batch`／`terminal`）は正しい checkpoint として受け付ける。第 2 段では再開できず（理由は中断の理由）、作者の発言は残せる。
   - **5-2b で扱う点。** checkpoint の書込みと「再開できない」の印の書込みの両方が失敗した場合だけ、古い checkpoint が再開の候補に見える。claim の判定で応答の有無を確かめ直す。
+  - **5-2b のライセンス（統合了承）。** 5-2c の renderer は通常の送信と同じ `isRestrictedLicenseState` を入口で使う。main は Native の `licensingEnabled` が真かつ確定状態が `trial_expired` または `revoked` の場合に `license_restricted` で拒む。通常の送信と同様、main には `license_stale` の確定判定がない。この限界を PR 本文にも記載する。Native の状態 DTO は現行の欄を使う。
+  - **5-2b の引き渡し確認（統合了承）。** internal の `agent_run_notify` に語だけの `resume_ack` を足す。既存の sender・窓・workspace・project・operation の照合を通し、main で引数を再検証する。claim と同じ sender／operation の列で処理する。main は claim 後、暫定 15 秒までに確認できなければ同じ Run を `renderer_lost` で中断し、checkpoint を保持する。確認前は応答や保存の確定を受け付けず、中断は受け付ける。確認後の生存は既存の heartbeat が扱う。
+  - **5-2b の判定と回収。** 送信先や model の変更は既存の `endpoint_changed` に写す。応答または pending の証拠があれば第 2 段の再開を拒む。第 2 段の束には照合済みの起点と turn の引数だけを返す。claim 後も版・owner・checkpoint の step と digest および応答の証拠を再照合する。判定の反転、期限超過、受付停止、sender 喪失は、同じ版を照合して中断で戻す。切替と終了は recorder の claim と後始末を待ち、中断を確認できなかった回を再照合する。切替の待ち上限で再開が未確定なら、元の workspace を開いたまま切替を拒む。確認のタイマーを含む採用後の処理は新しい operation に束縛する。
   - **旗の前に扱いを確定する点（制限プロファイル）。** 制限中は `chat_messages`（台帳の read-open）への書込みが拒まれるので、依頼文が未保存の中断の回は「保存してから終端」ができず、回は残る（何も失わない）。通常のチャット保存と同じ制限で、制限を有効にする画面も記録の旗も閉じている。扱いは旗の前に確定する（統合に報告済み）。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
