@@ -2392,6 +2392,14 @@ export function registerIpcRouter(
                       clear,
                     )
                 : undefined,
+              prepareLegacyAgentSend: legacyRunRecording.enabled
+                ? ({ operationId, projectId }) =>
+                    isNonEmptyTrimmedString(operationId)
+                      ? legacyRunRecording.lifecycle?.recorder.prepareResumeSend?.(
+                          { senderId: event.sender.id, operationId, projectId },
+                        )
+                      : undefined
+                : undefined,
               recordLegacyAgentResponse: legacyRunRecording.enabled
                 ? (args, response, model) =>
                     recordLegacyAgentResponse(

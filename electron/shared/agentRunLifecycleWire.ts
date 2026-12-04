@@ -15,6 +15,7 @@ export { AGENT_RUN_USER_MESSAGE_MAX_BYTES };
 
 export const AGENT_RUN_NOTIFY_COMMAND = "agent_run_notify";
 export const AGENT_RUN_ID_MAX_LENGTH = 512;
+export const AGENT_RUN_WORKSPACE_PATH_MAX_LENGTH = 16_384;
 
 type AgentRunFinalizingWord = {
   [Word in AgentRunStopWord]: (typeof AGENT_RUN_STOP_WORD_TABLE)[Word]["savesRows"] extends true
@@ -105,7 +106,7 @@ const LIMIT_KEYS = Object.keys(AGENT_RUN_START_LIMIT_CEILINGS);
 const utf8 = new TextEncoder();
 const loneSurrogate = /[\uD800-\uDFFF]/u;
 
-function isPlainRecord(value: unknown): value is object {
+export function isPlainRecord(value: unknown): value is object {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return false;
   }
@@ -113,7 +114,7 @@ function isPlainRecord(value: unknown): value is object {
   return prototype === Object.prototype || prototype === null;
 }
 
-function readRequiredFields(value: unknown, keys: readonly string[]) {
+export function readRequiredFields(value: unknown, keys: readonly string[]) {
   if (!isPlainRecord(value) || Reflect.ownKeys(value).length !== keys.length)
     return undefined;
   const fields: Record<string, unknown> = { __proto__: null };
@@ -308,7 +309,9 @@ export function parseAgentRunNotifyRequest(
       continue;
     }
     const limit =
-      key === "expectedWorkspacePath" ? 16_384 : AGENT_RUN_ID_MAX_LENGTH;
+      key === "expectedWorkspacePath"
+        ? AGENT_RUN_WORKSPACE_PATH_MAX_LENGTH
+        : AGENT_RUN_ID_MAX_LENGTH;
     if (
       typeof field !== "string" ||
       field.length === 0 ||

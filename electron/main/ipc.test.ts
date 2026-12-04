@@ -33,6 +33,8 @@ import {
 } from "./agentApprovalExchange.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import * as agentLedgerSettle from "./agentLedgerSettle.js";
+import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
+import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { AgentRunResolver } from "./agentRunRecorderPort.js";
@@ -1040,12 +1042,26 @@ describe("AgentRun 再開・破棄の IPC", () => {
   };
   const target = { ...scope, runId: "run", expectedVersion: 0 };
   const operation = { ...target, operationId: "operation" };
+  const checkpoint = {
+    operationId: operation.operationId,
+    projectId: operation.projectId,
+    expectedWorkspacePath: operation.expectedWorkspacePath,
+    cut: {
+      kind: "tool_result",
+      toolUseId: "tool",
+      content: "本文",
+      isError: false,
+      summary: "要約",
+      tokensUsed: 1,
+    },
+  };
 
   it.each([
     ["agent_run_interrupted_status", scope],
     ["agent_run_interrupted_content", target],
     ["agent_run_close_after_preserve", operation],
     ["agent_run_resume", { ...operation, requestId: "request" }],
+    ["agent_run_checkpoint", checkpoint],
   ] as const)(
     "%s は旗が閉じていれば依存もログも使わない",
     async (command, request) => {
@@ -1158,6 +1174,41 @@ describe("AgentRun 再開・破棄の IPC", () => {
       }
     },
   );
+
+  it("agent_run_checkpoint は旗が開いていても依存を使わず記録しない", async () => {
+    const readDependency = vi.fn((): never => {
+      throw new Error("依存に触れた");
+    });
+    const event = {
+      get sender() {
+        return readDependency();
+      },
+    };
+    const recording: LegacyRunRecording = {
+      enabled: true,
+      get lifecycle() {
+        return readDependency();
+      },
+      get recorder() {
+        return readDependency();
+      },
+    };
+    for (const [request, status] of [
+      [checkpoint, "not_recording"],
+      [null, "invalid"],
+    ] as const) {
+      await expect(
+        dispatchAgentRunInvoke(
+          AGENT_RUN_CHECKPOINT_COMMAND,
+          request,
+          event,
+          recording,
+          undefined,
+        ),
+      ).resolves.toEqual({ ok: true, value: { status } });
+    }
+    expect(readDependency).not.toHaveBeenCalled();
+  });
 });
 
 describe("Agent approval capability exchange helpers", () => {

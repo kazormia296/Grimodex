@@ -14049,7 +14049,10 @@ describe("DA-2 profile activation contract (DR-DA2-9, DR-DA2-16)", () => {
     // 共有 wire の import パスを Native メソッド名の検査から除く。
     const uses = [
       ...source
-        .replace(/from "\.\/agentRun(?:Lifecycle|Resume)Wire\.js";/gu, "")
+        .replace(
+          /from "\.\/agentRun(?:Checkpoint|Lifecycle|Resume)Wire\.js";/gu,
+          "",
+        )
         .matchAll(new RegExp(`\\b(?:${MAIN_ONLY})\\b(?!\\?\\()`, "g")),
     ].map((match) => match[0]);
     expect(uses).toEqual([]);
@@ -14110,6 +14113,7 @@ describe("main-only AgentRun N-API (DR-A3-19)", () => {
       /^agent(?:_run_|Run[A-Z])/u.test(name);
     expect(Object.keys(NAPI_COMMANDS).filter(isAgentRunCommand)).toEqual([]);
     expect(SHELL_COMMAND_NAMES.filter(isAgentRunCommand).sort()).toEqual([
+      "agent_run_checkpoint",
       "agent_run_close_after_preserve",
       "agent_run_interrupted_content",
       "agent_run_interrupted_status",
@@ -14155,6 +14159,7 @@ describe("agent_run_notify shell contract", () => {
 });
 
 it.each([
+  "agent_run_checkpoint",
   "agent_run_interrupted_status",
   "agent_run_interrupted_content",
   "agent_run_close_after_preserve",

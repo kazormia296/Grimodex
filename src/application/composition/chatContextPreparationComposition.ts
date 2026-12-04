@@ -473,7 +473,16 @@ async function prepareCapturedScene(
     {
       scene: createDefaultContextPlannerDeps({
         collectRequiredSceneContext: (sourceRequest) =>
-          collectSceneContext(sourceRequest, captured.sourceDeps),
+          collectSceneContext(
+            sourceRequest,
+            input.omitUnboundedConversationContext
+              ? {
+                  ...captured.sourceDeps,
+                  listSummaries: async () => [],
+                  fetchChatRecall: async () => [],
+                }
+              : captured.sourceDeps,
+          ),
       }),
     },
     {

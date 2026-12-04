@@ -1,0 +1,724 @@
+import { toast } from "sonner";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
+import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
+import { createInputTokenDriftTotals } from "@/features/ai-usage/inputTokenDrift";
+import {
+  getAiFeatureBlockReason,
+  isAiFeatureBlockedByPolicy,
+} from "@/features/ai-policy/policyGuard";
+import {
+  runAgentLoop,
+  type AgentLoopResult,
+} from "@/features/chat/agent/agentLoop";
+import {
+  getAgentToolCallBudgetForContext,
+  getToolTokenBudgetForContext,
+} from "@/features/chat/agent/modelLimits";
+import { snapshotAgentTools } from "@/features/chat/agent/toolDefinitions";
+import {
+  executeReadOnlyTool,
+  executeTool,
+} from "@/features/chat/agent/toolExecutors";
+import * as chatApi from "@/features/chat/chatApi";
+import type { ChatMessage } from "@/features/chat/chatTypes";
+import { getTokenEstimatorFamily } from "@/features/chat/contextBuilder";
+import { useAiSettingsStore } from "@/features/chat/store";
+import { isWriteRestrictedByLicense } from "@/features/license/gate";
+import { invokeAgentRunResume } from "@/lib/agentRunResumeApi";
+import { debugLog, errorDetail } from "@/lib/debugLog";
+import i18next from "@/lib/i18n";
+import { getPromptCatalog } from "@/prompts";
+import type { AgentRunInterruptedStatus } from "@/../electron/shared/agentRunResumeWire";
+import type { InterruptedConversation } from "./agentRunInterruptionStore";
+import {
+  buildAgentPayloadMessages,
+  estimateContextInputOverhead,
+  resolveContextPreparationBudget,
+  snapshotInputTokenRoute,
+} from "./chatTurnPayload";
+import {
+  createAskUserToolHandler,
+  createChatResearchSubagentHandler,
+  createChatTurnToolContext,
+  createGuardedExecuteTool,
+  withUiOperationLimit,
+} from "./chatAgentToolHandlers";
+import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
+import {
+  captureAgentPreflightAuthority,
+  isSameAgentPreflightAuthority,
+  resolveCurrentPreflightRoute,
+} from "./chatTurnRouting";
+import type { ChatTurnRuntime } from "./chatTurnRuntime";
+import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
+import { watchMastraTurnAuthority } from "./mastraTurnAuthorityWatcher";
+
+const noop = async () => {};
+
+export interface ChatAgentResumeDependencies {
+  support: typeof import("./chatStoreSupport");
+  notifyAgentRun: typeof import("@/lib/agentRunNotifyApi").notifyAgentRun;
+  createAgentTextBatcher: typeof import("@/features/chat/agent/agentTextBatcher").createAgentTextBatcher;
+  sanitizeCitations: typeof import("@/features/chat/citationVerify").sanitizeCitations;
+  createTurnControl: typeof import("@/features/chat/turn/resolveTurnRoute").createTurnControl;
+  createTurnRequest: typeof import("@/features/chat/turn/resolveTurnRoute").createTurnRequest;
+  resolvedChatTurnRouteAuthorityKey: typeof import("@/features/chat/turn/resolveTurnRoute").resolvedChatTurnRouteAuthorityKey;
+  adoptTurnAgentRun: typeof import("./agentRunTurnWiring").adoptTurnAgentRun;
+  failureWord: typeof import("./agentRunTerminalWord").failureWord;
+  isFinalizingWord: typeof import("./agentRunTerminalWord").isFinalizingWord;
+  terminalWordForAgentLoop: typeof import("./agentRunTerminalWord").terminalWordForAgentLoop;
+  prepareChatContext: typeof import("./chatContextPreparation").prepareChatContext;
+  createAgentSendToLLM: typeof import("./chatAgentSendToLLM").createAgentSendToLLM;
+}
+
+type ResumePorts = ChatTurnStorePorts & {
+  turnRuntime: ChatTurnRuntime;
+  userQuestionRuntime: ChatUserQuestionRuntime;
+  dependencies: ChatAgentResumeDependencies;
+};
+
+export async function resumeAgentRun(
+  {
+    get,
+    set,
+    subscribe,
+    turnRuntime,
+    userQuestionRuntime,
+    dependencies,
+  }: ResumePorts,
+  selection: InterruptedConversation,
+  run: AgentRunInterruptedStatus,
+  sameConversation: () => boolean,
+  accepted: () => void,
+): Promise<"resume_unknown" | "route_unsupported" | undefined> {
+  const {
+    aiFailureToastText,
+    classifyError,
+    fetchRequiredProjectContext,
+    ChatTurnPersistenceError,
+    createTurnRecovery,
+    createAssistantRowReservation,
+    parseMetadataRecord,
+    sendableHistory,
+  } = dependencies.support;
+  const {
+    notifyAgentRun,
+    createAgentTextBatcher,
+    sanitizeCitations,
+    createTurnControl,
+    createTurnRequest,
+    resolvedChatTurnRouteAuthorityKey,
+    adoptTurnAgentRun,
+    failureWord,
+    isFinalizingWord,
+    terminalWordForAgentLoop,
+    prepareChatContext,
+    createAgentSendToLLM,
+  } = dependencies;
+  const candidate = resolveCurrentPreflightRoute("agent");
+  if (
+    !candidate ||
+    candidate.transport !== "http" ||
+    candidate.capabilities.supportsTools === false ||
+    candidate.model === "openrouter/fusion"
+  )
+    return "route_unsupported";
+  const route = {
+    ...candidate,
+    providerOverride: candidate.provider,
+    endpointId: candidate.resolvedEndpointId,
+  };
+  const capturedAuthority = captureAgentPreflightAuthority();
+  const state = get();
+  const { projectId, chatSessionId, expectedWorkspacePath } = selection.request;
+  const operationId = crypto.randomUUID();
+  const scope = { operationId, projectId, expectedWorkspacePath };
+  const coordinator = turnRuntime.coordinator;
+  const request = createTurnRequest({
+    requestId: operationId,
+    workspace: selection.workspace,
+    projectId,
+    sceneId: state.activeSceneId,
+    sessionId: chatSessionId,
+    scope: state.chatScope,
+    scopeAnchorId: state.scopeAnchorId,
+    routeAuthorityKey: resolvedChatTurnRouteAuthorityKey(route),
+  });
+  const createControl = (userMessageId: string, assistantMessageId: string) =>
+    createTurnControl({
+      request,
+      surface: "agent",
+      transport: "http",
+      userMessageId,
+      assistantMessageId,
+    });
+  // claim の応答が来るまで起点の ID は未確定。Stop が既存行を消さないよう空 ID を使う。
+  let control = createControl("", "");
+  control.preTransportAdmissionPending = true;
+  const sameProjection = () => {
+    const current = get();
+    return (
+      sameConversation() &&
+      current.chatScope === state.chatScope &&
+      current.scopeAnchorId === state.scopeAnchorId &&
+      current.activeSceneId === state.activeSceneId &&
+      current.threadFocusOverride?.threadId ===
+        state.threadFocusOverride?.threadId
+    );
+  };
+  const canContinue = () =>
+    sameProjection() &&
+    canScheduleQuiescenceMutation() &&
+    !isWriteRestrictedByLicense() &&
+    getAiFeatureBlockReason("chat", { refreshMissingProject: false }) ===
+      null &&
+    isSameAgentPreflightAuthority(
+      capturedAuthority,
+      captureAgentPreflightAuthority(),
+    );
+  const shouldAbortTurn = () =>
+    control.aborted || !coordinator.isCurrent(control) || !canContinue();
+  const assertTurnAuthority = () => {
+    if (shouldAbortTurn()) throw new Error("再開した回の権限が変わりました");
+  };
+  const interruptWord = () =>
+    control.stopCause && control.stopCause !== "author_stop"
+      ? control.stopCause
+      : "abandoned";
+  const closeBeforeAck = async (): Promise<"resume_unknown" | undefined> => {
+    const request = {
+      ...scope,
+      event: "closed",
+      word: interruptWord(),
+    } as const;
+    let receipt = await notifyAgentRun(request);
+    if (receipt === "error" || receipt === "unrecorded")
+      receipt = await notifyAgentRun(request);
+    return receipt === "recorded" || receipt === "interrupted"
+      ? undefined
+      : "resume_unknown";
+  };
+  if (!canContinue() || !coordinator.claim(control)) return;
+
+  const check = () => {
+    if (!canContinue() && coordinator.abort(control))
+      get()._cancelPendingUserQuestion();
+  };
+  const unsubscribeAuthority = watchMastraTurnAuthority(check, subscribe);
+  const unsubscribeChat = subscribe((current, previous) => {
+    if (
+      current.activeSessionId !== previous.activeSessionId ||
+      current.activeSceneId !== previous.activeSceneId ||
+      current.isLoadingMessages !== previous.isLoadingMessages ||
+      current.scopeAnchorId !== previous.scopeAnchorId ||
+      current.chatScope !== previous.chatScope ||
+      current.threadFocusOverride !== previous.threadFocusOverride
+    )
+      check();
+  });
+  const unsubscribeAi = useAiSettingsStore.subscribe(check);
+  let adopted: ReturnType<typeof adoptTurnAgentRun> | undefined;
+  let restoreRows: (() => void) | undefined;
+  let saving = false;
+  try {
+    set({ isStreaming: true, agentProgress: null, agentContinuation: null });
+    if (shouldAbortTurn()) return;
+    const claim = await invokeAgentRunResume({
+      ...selection.request,
+      operationId,
+      requestId: operationId,
+      runId: run.runId,
+      expectedVersion: run.version,
+      provider: route.provider,
+      model: route.model,
+      endpointId: route.endpointId,
+    });
+    if (claim === "error") return await closeBeforeAck();
+    if (claim === "unavailable") return "resume_unknown";
+    if (typeof claim !== "object" || claim.status !== "claimed") return;
+    if (
+      shouldAbortTurn() ||
+      claim.runId !== run.runId ||
+      claim.version !== run.version + 1
+    ) {
+      return await closeBeforeAck();
+    }
+
+    const signal = control.abortController.signal;
+    const ack = await new Promise<
+      Awaited<ReturnType<typeof notifyAgentRun>> | undefined
+    >((resolve) => {
+      const onAbort = () => resolve(undefined);
+      signal.addEventListener("abort", onAbort, { once: true });
+      void notifyAgentRun({ ...scope, event: "resume_ack" }).then((receipt) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(receipt);
+      });
+    });
+    if (ack !== "recorded" || shouldAbortTurn()) {
+      return await closeBeforeAck();
+    }
+
+    const { userMessage: origin, assistantMessage: reply, turn } = claim.bundle;
+    const liveControl = createControl(origin.id, reply.id);
+    // ACK 済みの回は、準備中の Stop でも通常の agent と同じ保存の出口を使う。
+    liveControl.transportStarted = true;
+    coordinator.release(control);
+    coordinator.claim(liveControl);
+    control = liveControl;
+    const agentRun = adoptTurnAgentRun({
+      ...scope,
+      chatSessionId,
+      assistantMessageId: reply.id,
+    });
+    adopted = agentRun;
+
+    const stored = await chatApi.listMessages(chatSessionId);
+    const storedUser = stored.find(({ id }) => id === origin.id);
+    const storedAssistant = stored.find(({ id }) => id === reply.id);
+    const validUser = (message: ChatMessage | undefined) =>
+      !message ||
+      (message.sessionId === chatSessionId &&
+        message.role === "user" &&
+        message.createdAt === origin.createdAt &&
+        message.content === origin.content);
+    const validAssistant = (message: ChatMessage | undefined) =>
+      !message ||
+      (message.sessionId === chatSessionId &&
+        message.role === "assistant" &&
+        message.createdAt === reply.createdAt &&
+        !message.content &&
+        message.metadata == null);
+    const liveOrigin = get().messages.find(({ id }) => id === origin.id);
+    const liveReply = get().messages.find(({ id }) => id === reply.id);
+    if (
+      origin.id === reply.id ||
+      reply.createdAt < origin.createdAt ||
+      !validUser(storedUser) ||
+      !validUser(liveOrigin) ||
+      !validAssistant(storedAssistant) ||
+      !validAssistant(liveReply)
+    ) {
+      await agentRun.closed("abandoned");
+      return;
+    }
+    const canSaveAuthorStop = () =>
+      control.stopCause === "author_stop" &&
+      coordinator.isCurrent(control) &&
+      canContinue();
+    if (shouldAbortTurn() && !canSaveAuthorStop()) {
+      await agentRun.closed(interruptWord());
+      return;
+    }
+
+    const history = sendableHistory(
+      stored.filter(
+        (message) =>
+          message.createdAt < origin.createdAt &&
+          !("summary_id" in parseMetadataRecord(message.metadata)),
+      ),
+    );
+    const userMetadata =
+      storedUser?.metadata ??
+      (origin.mentionedSceneIds.length
+        ? JSON.stringify({ mentioned_scene_ids: origin.mentionedSceneIds })
+        : undefined);
+    const userMessage: ChatMessage = {
+      id: origin.id,
+      createdAt: origin.createdAt,
+      sessionId: chatSessionId,
+      role: "user",
+      content: origin.content,
+      metadata: userMetadata,
+    };
+    const assistantMessage: ChatMessage = {
+      ...reply,
+      sessionId: chatSessionId,
+      role: "assistant",
+      content: "",
+    };
+    const originOrder = (left: ChatMessage, right: ChatMessage) =>
+      left.createdAt < right.createdAt
+        ? -1
+        : left.createdAt > right.createdAt
+          ? 1
+          : 0;
+    const withoutOrigin = (messages: ChatMessage[]) =>
+      messages.filter(({ id }) => id !== origin.id && id !== reply.id);
+    const putRows = (rows: ChatMessage[]) =>
+      set((current) => ({
+        messages: [...withoutOrigin(current.messages), ...rows].sort(
+          originOrder,
+        ),
+      }));
+    let savedPartialReply: ChatMessage | undefined;
+    restoreRows = () => {
+      if (!sameProjection()) return;
+      putRows(
+        [liveOrigin, savedPartialReply ?? liveReply].filter(
+          (row) => row !== undefined,
+        ),
+      );
+    };
+    putRows([userMessage, assistantMessage]);
+
+    const tools = state.sessionAgentToolsSnapshot ?? snapshotAgentTools();
+    let prepared: Awaited<ReturnType<typeof prepareChatContext>> | undefined;
+    let result: AgentLoopResult | undefined;
+    let observedText = "";
+    let promptSnapshot = "";
+    let totalTokens: number | null = null;
+    let parentAuditExecutionId: string | null = null;
+    let drift = createInputTokenDriftTotals();
+    let language = "ja";
+    const assistantRow = createAssistantRowReservation({
+      chatApi,
+      message: assistantMessage,
+      resume: { alreadyReserved: storedAssistant !== undefined },
+      getSessionId: () => chatSessionId,
+      getMessages: () => get().messages,
+      assertCurrent: assertTurnAuthority,
+      writeGuards: [canContinue],
+      debugLog,
+      errorDetail,
+    });
+    const batcher = createAgentTextBatcher((text) => {
+      if (shouldAbortTurn()) return;
+      set((current) => ({
+        messages: current.messages.map((message) =>
+          message.id === reply.id
+            ? { ...message, content: message.content + text }
+            : message,
+        ),
+      }));
+    });
+    turnRuntime.setPendingDeltaFlusher(batcher.flush);
+    try {
+      if (!shouldAbortTurn()) {
+        language =
+          (await fetchRequiredProjectContext(projectId)).language ?? "ja";
+        assertTurnAuthority();
+        const input = [...history, userMessage];
+        prepared = await prepareChatContext({
+          requestId: operationId,
+          purpose: "send",
+          privacy: "private",
+          projectId,
+          sessionId: chatSessionId,
+          activeSceneId: turn.activeSceneId ?? "",
+          activeProjectId: projectId,
+          effectiveSceneId: turn.effectiveSceneId,
+          chatScope: state.chatScope,
+          scopeAnchorId: state.scopeAnchorId,
+          threadFocus: state.threadFocusOverride,
+          mode: "agent",
+          agentToolsAvailable: true,
+          route,
+          budget: resolveContextPreparationBudget({
+            mode: "agent",
+            route,
+            inputOverheadTokens: estimateContextInputOverhead({
+              route,
+              messages: input,
+              tools,
+            }),
+          }),
+          messages: input,
+          omitUnboundedConversationContext: true,
+          outgoingUserMessage: origin.content,
+          commandInstruction: turn.commandInstruction ?? undefined,
+          mentionedSceneIds: turn.mentionedSceneIds,
+          mentionedCodexIds: turn.mentionedCodexIds,
+          inputPinnedEntryIds: state.inputPinnedEntryIds,
+          excludedAutoEntryIds: state.excludedAutoEntryIds,
+          sessionStableCodexIds: state.sessionStableCodexIds,
+          sessionStableContextInitialized:
+            state.sessionStableContextInitialized,
+          includeBodies: state.includeBodies,
+          includeMapBoard: state.includeMapBoard,
+          mapBoardId: state.mapBoardId,
+          trackRecallPromote: false,
+          allowSceneRecallSeedFallback: false,
+        });
+        assertTurnAuthority();
+        promptSnapshot = prepared.prompt;
+        totalTokens = prepared.totalTokens;
+        const tokenBudget = getToolTokenBudgetForContext(route.contextWindow);
+        const maxToolCalls = getAgentToolCallBudgetForContext(
+          route.contextWindow,
+        );
+        const agentControl = getPromptCatalog(language).agentControl;
+        const toolContext = createChatTurnToolContext({
+          executeTool,
+          executeReadOnlyTool,
+          enabled: true,
+          projectId,
+          workspacePath: expectedWorkspacePath,
+          currentSceneId: turn.activeSceneId ?? "",
+          tokenBudget,
+          assertTurnAuthority,
+        });
+        const handleAskUserTool = createAskUserToolHandler({
+          set,
+          runtime: userQuestionRuntime,
+          getSessionId: () => chatSessionId,
+          dismissNote: agentControl.userDismissMessage,
+        });
+        const runResearchSubagent = createChatResearchSubagentHandler({
+          set,
+          sendAgentMessage: chatApi.sendAgentMessage,
+          executeReadOnlyTool: toolContext.executeReadOnlyTool,
+          recordAiUsage,
+          assertTurnAuthority,
+          isCurrentTurn: () => coordinator.isCurrent(control),
+          shouldAbortTurn,
+          signal: control.abortController.signal,
+          getParentAuditExecutionId: () => parentAuditExecutionId,
+          resolveTransportOverride: () => ({
+            model: route.model,
+            provider: route.provider,
+            endpointId: route.endpointId,
+          }),
+          turnRoute: route,
+          turnProjectId: projectId,
+          operationId,
+          assistantMessageId: reply.id,
+          projectLanguage: language,
+          model: route.model,
+          provider: route.provider,
+          usageRoute: snapshotInputTokenRoute(route),
+          tokenEstimatorFamily: getTokenEstimatorFamily(),
+          apiVariant: route.apiVariant,
+          thinkingParams: route.thinking,
+          tokenBudget,
+          parentMaxToolCalls: maxToolCalls,
+          systemPrompt: agentControl.researchSubagentSystem,
+          limitMessage: agentControl.researchLimitMessage,
+        });
+        const guardedExecuteTool = createGuardedExecuteTool({
+          executeTool: toolContext.executeTool,
+          assertTurnAuthority,
+          handleAskUserTool,
+          runResearchSubagent,
+          beforeExecute: assistantRow.before,
+          fullyInjectedIds: new Set(prepared.fullyInjectedIds),
+          chatMessageId: reply.id,
+        });
+        const prompt = prepared.prompt;
+        result = await runAgentLoop({
+          messages: buildAgentPayloadMessages({
+            systemPrompt: prompt,
+            history,
+            content: origin.content,
+          }),
+          tools,
+          tokenBudget,
+          maxToolCalls,
+          shouldAbort: shouldAbortTurn,
+          callLimitMessage: agentControl.callLimitMessage,
+          tokenBudgetMessage: agentControl.tokenBudgetMessage,
+          userQuestionLimitMessage: agentControl.userQuestionLimitMessage,
+          sendToLLM: createAgentSendToLLM({
+            turnRoute: route,
+            xprov: null,
+            agentRole: undefined,
+            chatModelOverride: null,
+            turnProjectId: projectId,
+            sendTurnId: operationId,
+            assistantMessageId: reply.id,
+            agentThinkingParams: route.thinking,
+            systemCacheSegmentsForAgent: prepared.cacheSegments,
+            agentApiVariant: route.apiVariant,
+            webSearchConfig: null,
+            systemVolatileTailForAgent: prepared.volatileTail,
+            currentProvider: route.provider,
+            chatApi,
+            getSystemPrompt: () => prompt,
+            assertTurnAuthority,
+            // この操作は保存済みの起点を再送するため、composer の下書きを退役させない。
+            retirePriorCapture: noop,
+            cancelBeforeTransport: shouldAbortTurn,
+            setSentSystemPrompt: (value) => {
+              promptSnapshot = value;
+            },
+            setSentContextTokenCount: (value) => {
+              totalTokens = value;
+            },
+            set,
+            notifyAccepted: accepted,
+            transitionToAgentRunning: () =>
+              coordinator.transition(control, "agent-running"),
+            markTransportStarted: () => {
+              control.transportStarted = true;
+            },
+            canScheduleQuiescenceMutation,
+            shouldAbortTurn,
+            getParentAuditExecutionId: () => parentAuditExecutionId,
+            getSignal: () => control.abortController.signal,
+            setParentAuditExecutionId: (id) => {
+              parentAuditExecutionId = id;
+            },
+            getParentInputTokenDrift: () => drift,
+            setParentInputTokenDrift: (value) => {
+              drift = value;
+            },
+          }),
+          executeTool: withUiOperationLimit(guardedExecuteTool),
+          onProgress: (agentProgress) => {
+            if (!shouldAbortTurn()) set({ agentProgress });
+          },
+          onToolComplete: toolContext.attachUsedIds,
+          onTextChunk: (text) => {
+            if (shouldAbortTurn()) return;
+            observedText += observedText ? `\n\n${text}` : text;
+            batcher.push(text);
+          },
+        });
+      }
+    } catch (error) {
+      if (!canSaveAuthorStop()) {
+        if (!shouldAbortTurn() && observedText) {
+          batcher.flush();
+          savedPartialReply = await assistantRow.finalizeAfterFailure(
+            error,
+            error instanceof Error ? error.message : String(error),
+            route.model,
+          );
+        }
+        throw error;
+      }
+    } finally {
+      batcher.flush();
+      batcher.dispose();
+      turnRuntime.clearPendingDeltaFlusherIf(batcher.flush);
+    }
+
+    const word = canSaveAuthorStop()
+      ? "author_stop"
+      : shouldAbortTurn() || !result
+        ? interruptWord()
+        : terminalWordForAgentLoop(result, control);
+    if (!isFinalizingWord(word)) {
+      await agentRun.closed(word);
+      return;
+    }
+    const citations = sanitizeCitations(result?.citations ?? []);
+    const metadata = JSON.stringify({
+      tool_calls: result?.toolCallRecords ?? [],
+      ...(word === "author_stop" ? { stopped: true } : {}),
+      ...(result?.outputTruncated ? { output_truncated: true } : {}),
+      ...(result?.finalThinkingBlocks.length
+        ? { thinking_blocks: result.finalThinkingBlocks }
+        : {}),
+      ...(citations.length ? { citations } : {}),
+      ...(result?.cost != null ? { cost: result.cost } : {}),
+    });
+    const lastMessage = {
+      ...assistantMessage,
+      content: observedText,
+      metadata,
+      model: route.model,
+      tokensIn: result?.tokensIn,
+      tokensOut: result?.tokensOut,
+    };
+    putRows(
+      observedText || assistantRow.reserved || result?.outputTruncated
+        ? [userMessage, lastMessage]
+        : [userMessage],
+    );
+    coordinator.transition(control, "persisting");
+    const recovery = createTurnRecovery({
+      runtime: turnRuntime,
+      turnId: operationId,
+      workspaceIdentity: selection.workspace,
+      projectId,
+      userMessage,
+      userMessageAlreadySaved: storedUser !== undefined,
+      content: origin.content,
+      chatApi,
+      get,
+      set,
+      isCapturedWorkspaceCurrent: sameConversation,
+      isCapturedProjectCurrent: sameConversation,
+      isCurrentTurn: () => coordinator.isCurrent(control),
+      isAborted: () => control.aborted,
+      transportStarted: () => control.transportStarted,
+      isAgentPath: true,
+      transport: "http",
+      getSessionId: () => chatSessionId,
+      chatScope: state.chatScope,
+      scopeAnchorId: state.scopeAnchorId,
+      assistantMessage,
+      getObservedResponseText: () => observedText,
+      model: route.model,
+      routeModel: route.model,
+      isAiFeatureBlockedByPolicy,
+      isWriteRestrictedByLicense,
+      classifyError,
+      aiFailureToastText,
+      toast,
+      i18next,
+      debugLog,
+      errorDetail,
+      agentRun,
+    });
+    saving = true;
+    await recovery.persistAgentTurn({
+      sessionId: chatSessionId,
+      userMetadata,
+      promptSnapshot,
+      layers: prepared?.layers ?? [],
+      totalTokens,
+      model: route.model,
+      route,
+      assistantRow,
+      lastMessage,
+      agentModel: route.model,
+      agentTokensIn: result?.tokensIn ?? null,
+      agentTokensOut: result?.tokensOut ?? null,
+      metadata,
+      outputTruncated: result?.outputTruncated ?? false,
+      terminalWord: word,
+      commitAssistantReplacement: noop,
+      finalize: async () =>
+        recovery.finalizeAgentTurn({
+          generateTitle: false,
+          sessionId: chatSessionId,
+          lastMessage,
+          previousMessages: history,
+          content: origin.content,
+          model: route.model,
+          provider: route.provider,
+          tokensIn: result?.tokensIn ?? null,
+          tokensOut: result?.tokensOut ?? null,
+          cacheTotals: drift,
+          cost: result?.cost ?? null,
+          messageId: reply.id,
+          usageRoute: snapshotInputTokenRoute(route),
+          estimatorFamily: getTokenEstimatorFamily(),
+          language,
+          contextPlanDigest: prepared?.contextPlan.digest ?? null,
+          titleLanguage: language,
+        }),
+    });
+  } catch (error) {
+    if (error instanceof ChatTurnPersistenceError) throw error;
+    if (!saving)
+      await adopted?.closed(
+        shouldAbortTurn() ? interruptWord() : failureWord(error),
+      );
+  } finally {
+    unsubscribeAuthority();
+    unsubscribeChat();
+    unsubscribeAi();
+    if (coordinator.release(control)) {
+      if (!saving) restoreRows?.();
+      set({
+        isStreaming: false,
+        ...(sameProjection()
+          ? { agentProgress: null, streamingDraft: null }
+          : {}),
+      });
+    }
+  }
+}

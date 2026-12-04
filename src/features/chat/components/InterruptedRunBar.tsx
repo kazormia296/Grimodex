@@ -7,6 +7,7 @@ import {
   useAgentRunInterruptionStore,
   type InterruptedConversation,
 } from "@/application/chat/agentRunInterruptionStore";
+import { useLicenseWriteRestricted } from "@/features/license/gate";
 import { useInterruptedRun } from "../useInterruptedRun";
 import { checkAgentRunEntry } from "@/application/chat/agentRunInterruptionEntry";
 import { useChatStore } from "../chatStore";
@@ -14,34 +15,35 @@ import { useChatStore } from "../chatStore";
 const InterruptedRunPreview = lazy(() => import("./InterruptedRunPreview"));
 ensureAgentRunInterruptTranslations();
 
-interface InterruptedRunBarProps {
-  isResuming?: boolean;
-}
-
-interface OpenPreview {
+interface SelectedRun {
   selection: InterruptedConversation;
   runId: string;
   version: number;
 }
 
-export default function InterruptedRunBar({
-  isResuming = false,
-}: InterruptedRunBarProps) {
+export default function InterruptedRunBar() {
   const { t } = useTranslation();
   const interruption = useInterruptedRun();
   const saving = useAgentRunInterruptionStore((state) => state.saving);
+  const resume = useAgentRunInterruptionStore((state) => state.resume);
   const retrySave = useAgentRunInterruptionStore((state) => state.retrySave);
+  const licenseRestricted = useLicenseWriteRestricted();
+  const licenseReasonId = useId();
   const headingId = useId();
   const previewId = useId();
   const [opened, setOpened] = useAtom(
-    useMemo(() => atom<OpenPreview | null>(null), []),
+    useMemo(() => atom<SelectedRun | null>(null), []),
+  );
+  const [resumeUnavailable, setResumeUnavailable] = useAtom(
+    useMemo(() => atom<SelectedRun | null>(null), []),
   );
   // 制限で保存を拒まれた回。会話と回の組で覚え、別の回には持ち越さない。
   const [restricted, setRestricted] = useAtom(
     useMemo(() => atom<string | null>(null), []),
   );
   if (!interruption) return null;
-  const { run, selection } = interruption;
+  const { run, selection, isResuming } = interruption;
+  const canResume = run.phase === "resumable";
   const restrictedKey = JSON.stringify([selection.key, run.runId]);
   const waitingForSave = run.phase === "waiting_for_save_replay";
   const expanded =
@@ -73,6 +75,19 @@ export default function InterruptedRunBar({
         {t("agentRunInterrupt.title")}
       </h3>
       <p className="text-muted-foreground">{t(message)}</p>
+      {canResume && licenseRestricted && (
+        <p id={licenseReasonId} className="text-muted-foreground">
+          {t("agentRunInterrupt.reason.license_restricted")}
+        </p>
+      )}
+      {canResume &&
+        resumeUnavailable?.selection === selection &&
+        resumeUnavailable.runId === run.runId &&
+        resumeUnavailable.version === run.version && (
+          <p role="status" className="text-muted-foreground">
+            {t("agentRunInterrupt.resumeRouteUnsupported")}
+          </p>
+        )}
       {restricted === restrictedKey && (
         <p role="status" className="text-muted-foreground">
           {t("agentRunInterrupt.saveReplayProfileRestricted")}
@@ -96,10 +111,34 @@ export default function InterruptedRunBar({
           {t("agentRunInterrupt.retrySave")}
         </button>
       )}
-      {!waitingForSave && !isResuming && (
+      {canResume && (
         <button
           type="button"
-          disabled={saving}
+          disabled={saving || isResuming || licenseRestricted}
+          aria-describedby={licenseRestricted ? licenseReasonId : undefined}
+          className="me-2 mt-1 text-xs underline disabled:opacity-50"
+          onClick={() => {
+            setResumeUnavailable(null);
+            void resume(selection, run)
+              .then((result) => {
+                if (result === "route_unsupported") {
+                  setResumeUnavailable({
+                    selection,
+                    runId: run.runId,
+                    version: run.version,
+                  });
+                }
+              })
+              .catch(() => toast.error(t("agentRunInterrupt.resumeFailed")));
+          }}
+        >
+          {t("agentRunInterrupt.resume")}
+        </button>
+      )}
+      {!waitingForSave && (
+        <button
+          type="button"
+          disabled={saving || isResuming}
           className="mt-1 text-xs underline disabled:opacity-50"
           onClick={() => {
             void checkAgentRunEntry("discard", useChatStore.getState, () => {

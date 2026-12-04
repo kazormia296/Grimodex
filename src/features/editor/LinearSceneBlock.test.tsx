@@ -348,8 +348,25 @@ import {
   useUnplacedBeatsStore,
   type UnplacedBeat,
 } from "@/features/editor/beat/unplacedBeatsStore";
+import { DndContext } from "@dnd-kit/core";
+import { UnplacedBeatItem } from "./UnplacedBeatItem";
 
 const TEST_PROJECT_ID = "project-1";
+
+/** 画面の上の未配置ビートの欄（先頭の 1 件）。 */
+function FirstBeatField({ sceneId }: { sceneId: string }) {
+  const beat = useUnplacedBeatsStore((s) => s.sceneBeats[sceneId]?.[0]);
+  return beat ? (
+    <DndContext>
+      <UnplacedBeatItem
+        sceneId={sceneId}
+        beat={beat}
+        mainEditor={null}
+        setMentionPopup={() => {}}
+      />
+    </DndContext>
+  ) : null;
+}
 
 function sceneFull(content: string, unplacedBeatsDoc = "[]") {
   return {
@@ -1767,6 +1784,29 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     expect(dbBeats()).toEqual(["grid", "direct"]);
     expect(db.unplacedBeatsDoc).toContain("edited");
     expect(mockToastError).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  it("開いている欄は Grid の書換えに追いつき、その欄で打っても Grid の分が残る", async () => {
+    const { editUnplacedBeatFromGrid } =
+      await import("@/features/editor/beat/editUnplacedBeatFromGrid");
+    const { unmount } = await renderLoaded();
+    await gridAdd();
+    const fieldIndex = createdEditors.length;
+    const field = render(<FirstBeatField sceneId={SCENE_ID} />);
+    await act(async () => {});
+    await act(() => editUnplacedBeatFromGrid(SCENE_ID, "grid", "edited"));
+
+    await act(async () => {
+      const beatEditor = createdEditors[fieldIndex] as Editor;
+      beatEditor.commands.focus("end");
+      beatEditor.commands.insertContent("打鍵");
+    });
+    await save();
+
+    expect(db.unplacedBeatsDoc).toContain("edited打鍵");
+    expect(mockToastError).not.toHaveBeenCalled();
+    field.unmount();
     unmount();
   });
 

@@ -28,6 +28,10 @@ import {
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
 import {
+  AGENT_RUN_CHECKPOINT_COMMAND,
+  type AgentRunCheckpointResponse,
+} from "./agentRunCheckpointWire.js";
+import {
   AGENT_RUN_NOTIFY_COMMAND,
   type AgentRunNotifyResponse,
 } from "./agentRunLifecycleWire.js";
@@ -13540,7 +13544,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "resolvedToolProtocol",
         "send_agent_message",
       );
-      requireNativeAiAuditContext(a, "send_agent_message");
+      const audit = requireNativeAiAuditContext(a, "send_agent_message");
+      const assertResumeEndpoint = d.prepareLegacyAgentSend?.(audit);
       const sendAgentMessage = requireNapiMethod(
         b,
         b.sendAgentMessage,
@@ -13553,6 +13558,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
         true,
       );
+      assertResumeEndpoint?.(settings, a);
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
       let authorityArgs = a;
       if (d.recordLegacyAgentResponse) {
@@ -13836,6 +13842,9 @@ function restoreLintWireError(e: unknown): unknown {
  */
 export type ShellCommandHandlers = Readonly<
   Record<string, (args: CommandArgs) => Promise<unknown>> & {
+    [AGENT_RUN_CHECKPOINT_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentRunCheckpointResponse>;
     [AGENT_RUN_NOTIFY_COMMAND]?: (
       args: unknown,
     ) => Promise<AgentRunNotifyResponse>;
@@ -13923,6 +13932,7 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   // 専用の 1 本。main の常駐 manager が持ち、Native へは行かない。取得を始める command は無い。
   MODEL_CAPABILITY_SNAPSHOT_COMMAND,
   AGENT_RUN_NOTIFY_COMMAND,
+  AGENT_RUN_CHECKPOINT_COMMAND,
   "agent_run_interrupted_status" satisfies AgentRunResumeCommand,
   "agent_run_interrupted_content" satisfies AgentRunResumeCommand,
   "agent_run_close_after_preserve" satisfies AgentRunResumeCommand,
@@ -13961,6 +13971,9 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
+  prepareLegacyAgentSend?: (
+    audit: CommandArgs,
+  ) => ((settings: unknown, args: CommandArgs) => void) | undefined;
   /** Only the legacy send records before Main considers issuing tool capabilities. */
   recordLegacyAgentResponse?: (
     args: CommandArgs,
