@@ -36,6 +36,8 @@ export declare class Backend {
   /** Returns JSON null or a run status with `ownedByCaller`. */
   agentRunGetStatus(payload: any): Promise<string>
   agentRunGetRunView(payload: any): Promise<string>
+  /** main 専用。書込み経路の終了後に、元の台帳の反映証跡を照会する。 */
+  agentRunReadToolCommitEvidence(payload: { runId: string; executionId: string; toolCallId: string }): Promise<'committed' | 'not_found' | 'unknown'>
   /** 他 owner の finalizing は、回収（recover_finalizing）で interrupted になってから読める。 */
   agentRunReadResumeState(payload: any): Promise<string>
   agentRunReadFinalizingOrigin(payload: any): Promise<string>

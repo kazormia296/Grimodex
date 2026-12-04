@@ -8152,6 +8152,21 @@ mod tests {
                  INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label)
                    VALUES ('phase-below', 'c1', 'scene-under-ai-folder', 'Below');",
             )?;
+            crate::change_events::append_change_events_in_tx(
+                conn,
+                "p1",
+                "ai-tree-session",
+                &[AppendChangeEvent {
+                    event_uid: "undo-scene-event".to_string(),
+                    scene_id: Some("scene-under-ai-folder".to_string()),
+                    domain: "editor".to_string(),
+                    op_type: "step".to_string(),
+                    entity_type: None,
+                    entity_id: None,
+                    payload: "{}".to_string(),
+                    timestamp: 1,
+                }],
+            )?;
             Ok(())
         })
         .expect("anchor a phase below the created folder");
@@ -8200,6 +8215,14 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(anchor, None, "the cascade clears the anchor");
+            let (scene_id, scene_ref): (Option<String>, Option<String>) = conn.query_row(
+                "SELECT scene_id, scene_ref FROM change_events WHERE event_uid = 'undo-scene-event'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(scene_id, None);
+            assert_eq!(scene_ref.as_deref(), Some("scene-under-ai-folder"));
+            crate::change_events::assert_chain_ok(conn, "p1");
             let events: i64 = conn.query_row(
                 "SELECT COUNT(*)
                    FROM narrative_change_events event

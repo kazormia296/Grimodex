@@ -16,7 +16,9 @@ use crate::idempotency::{
 };
 use crate::Database;
 
+mod commit_evidence;
 mod mastra_steps;
+pub use commit_evidence::{read_tool_commit_evidence, ToolCommitEvidence};
 pub use mastra_steps::{
     persist_mastra_step, read_mastra_step, MastraStepCall, MastraStepRead, MastraStepReceipt,
     MastraStepWrite,

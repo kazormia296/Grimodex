@@ -10,7 +10,8 @@ use grimodex_db::agent_runs::{
     ApprovalInvalidation, CapabilityState, ClaimAnswer, ClaimRequest, ExecutionState,
     FinalizingEvidence, FinalizingRun, InterruptReason, LedgerEntry, NotResumableReason,
     OpenApproval, OpenQuestion, RecoveryOutcome, RecoveryResult, ResumeBlockReason, ResumeGate,
-    RunRoute, RunStart, RunState, RunStatus, TerminalOutcome, ToolCallUpdate, UnfinishedRun,
+    RunRoute, RunStart, RunState, RunStatus, TerminalOutcome, ToolCallUpdate, ToolCommitEvidence,
+    UnfinishedRun,
 };
 use grimodex_db::Database;
 use napi::{Env, JsObject, Result};
@@ -20,7 +21,7 @@ use serde_json::Value;
 
 use crate::{
     from_wire,
-    memory_task::{pending_memory_work, run_memory_payload},
+    memory_task::{pending_memory_work, pending_workspace_work, run_memory_payload},
     Backend,
 };
 
@@ -396,6 +397,14 @@ struct UpdateToolCallPayload {
     main_owned_provenance_id: Option<String>,
     capability_state: Option<CapabilityState>,
     execution_state: Option<ExecutionState>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadToolCommitEvidencePayload {
+    run_id: String,
+    execution_id: String,
+    tool_call_id: String,
 }
 
 #[derive(Deserialize)]
@@ -1203,6 +1212,40 @@ impl Backend {
     #[napi(ts_return_type = "Promise<string>")]
     pub fn agent_run_get_run_view(&self, env: Env, payload: Value) -> Result<JsObject> {
         self.agent_run_read(env, payload, db_runs::get_run_view)
+    }
+
+    /// main 専用。書込み経路の終了後に、元の台帳の反映証跡を照会する。
+    #[napi(
+        ts_args_type = "payload: { runId: string; executionId: string; toolCallId: string }",
+        ts_return_type = "Promise<'committed' | 'not_found' | 'unknown'>"
+    )]
+    pub fn agent_run_read_tool_commit_evidence(&self, env: Env, payload: Value) -> Result<JsObject> {
+        let state = Arc::clone(&self.state);
+        let work = pending_workspace_work(
+            &self.state,
+            move || {
+                if !payload.is_object() {
+                    return Err(anyhow::anyhow!("台帳の反映証跡の照会引数が不正です").into());
+                }
+                from_wire::<ReadToolCommitEvidencePayload>("payload", payload)
+            },
+            move |workspace, input| {
+                let Some(owner) = WorkspaceOwner::current(&state.agent_run_owner, workspace.path())?
+                else {
+                    return Ok(ToolCommitEvidence::Unknown);
+                };
+                Ok(db_runs::read_tool_commit_evidence(
+                    workspace.db(),
+                    &owner.id,
+                    &input.run_id,
+                    &input.execution_id,
+                    &input.tool_call_id,
+                ))
+            },
+        );
+        env.spawn_future(async move {
+            Ok(work.await.unwrap_or(ToolCommitEvidence::Unknown).as_str().to_owned())
+        })
     }
 
     /// 他 owner の finalizing は、回収（recover_finalizing）で interrupted になってから読める。

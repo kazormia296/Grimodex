@@ -373,16 +373,22 @@ fn update_statements_on_change_events(normalized: &str) -> Vec<String> {
     found
 }
 
-/// The three statements the parking may run on `change_events`, exactly. Each
-/// assigns `scene_id` and nothing else, so a column added to a `SET` (a hash,
-/// a payload) or a fourth statement fails the comparison.
+/// The three statements the parking may run on `change_events`, exactly. The
+/// first two assign `scene_id` and nothing else; the third also saves the
+/// original id in `scene_ref`. A column added to a `SET` (a hash, a payload)
+/// or a fourth statement fails the comparison. The capture trigger is declared
+/// in grimodex-core, outside this source walk; it is pinned below.
 const EXPECTED_UPDATES: [&str; 3] = [
+    // Park this project's rows while the scene table is rebuilt.
     "update change_events set scene_id = ?1 || scene_id where project_id = ?2 \
      and scene_id in (select id from tree_nodes where project_id = ?2)",
+    // Reattach events whose scene still exists.
     "update change_events set scene_id = substr(scene_id, ?3) \
      where scene_id >= ?1 and scene_id < ?2 and exists ( select 1 from tree_nodes \
      where tree_nodes.id = substr(change_events.scene_id, ?3) )",
-    "update change_events set scene_id = null where scene_id >= ?1 and scene_id < ?2",
+    // Preserve the original hash input when the scene is gone (確認 131 Q9).
+    "update change_events set scene_ref = substr(scene_id, ?3), scene_id = null \
+     where scene_id >= ?1 and scene_id < ?2",
 ];
 
 #[test]
@@ -444,8 +450,7 @@ fn only_the_restore_calls_the_scene_id_parking_and_it_writes_nothing_else() {
             );
         }
     }
-    // Nowhere else is `change_events` updated either, except the parking's
-    // own three statements, which are compared whole.
+    // Within grimodex-db/src, compare the parking's three statements whole.
     let mut all: Vec<(String, String)> = Vec::new();
     for (name, source) in &files {
         for statement in update_statements_on_change_events(&normalized(source)) {
@@ -458,8 +463,19 @@ fn only_the_restore_calls_the_scene_id_parking_and_it_writes_nothing_else() {
         .collect();
     assert_eq!(
         all, expected,
-        "the only UPDATEs of change_events are the three of the parking, each assigning \
-         scene_id and nothing else (DR-SRX-9)"
+        "grimodex-db/src may only park, reattach or preserve the original scene id (DR-SRX-9)"
+    );
+}
+
+/// The capture trigger's `UPDATE` lives in grimodex-core, so the walk above
+/// does not read it. It is pinned whole here: it copies the original scene id
+/// into `scene_ref` and writes nothing else (確認 131 Q1).
+#[test]
+fn the_capture_trigger_updates_only_scene_ref() {
+    let sql = grimodex_core::workspace_schema::CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL;
+    assert_eq!(
+        update_statements_on_change_events(&normalized(sql)),
+        ["update change_events set scene_ref = old.scene_id where id = old.id; end"]
     );
 }
 

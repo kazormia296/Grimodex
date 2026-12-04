@@ -1310,7 +1310,8 @@ describe("per-send payload finalization (R2-b1)", () => {
       kind: "context-overflow",
       overflowTokens: 1,
     });
-  });
+    // 回を 2 本通すので、遅い Windows の CI では既定の 5 秒を超える。
+  }, 20_000);
 
   it("reflects a cache budget downgrade in the request before audit begin", async () => {
     const base = startRequest(TURN_A);
