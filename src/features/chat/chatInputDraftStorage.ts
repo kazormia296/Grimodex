@@ -250,3 +250,54 @@ export function writeChatInputDraft(
     return "unavailable";
   }
 }
+
+/** 履歴の削除が成立するまで、元の保存値を戻せるようにする。 */
+export function stageChatInputDraft(
+  {
+    key,
+    target,
+    purgeIndex,
+  }: { key: string; target: ChatInputDraftTarget; purgeIndex: number },
+  content: ChatInputDraftContent,
+) {
+  const store = storage();
+  if (!store) return "unavailable";
+  try {
+    const previous = store.getItem(key);
+    const result = writeChatInputDraft(
+      key,
+      target,
+      purgeIndex,
+      content,
+      Date.now(),
+      true,
+    );
+    if (result !== "saved") return result;
+    const staged = store.getItem(key);
+    const isStored = () => {
+      try {
+        return (
+          staged !== null &&
+          store.getItem(key) === staged &&
+          !isChatInputDraftPurged(target, purgeIndex)
+        );
+      } catch {
+        return false;
+      }
+    };
+    return {
+      isStored,
+      rollback: () => {
+        if (!isStored()) return;
+        try {
+          if (previous === null) store.removeItem(key);
+          else store.setItem(key, previous);
+        } catch {
+          // 保存先を使えなくなっても、入力欄には元の下書きが残る。
+        }
+      },
+    };
+  } catch {
+    return "unavailable";
+  }
+}

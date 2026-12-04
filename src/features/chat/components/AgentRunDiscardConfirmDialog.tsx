@@ -16,6 +16,7 @@ export default function AgentRunDiscardConfirmDialog({
   entry,
   savingStoppedTurn,
   savesRequest,
+  losesRequest,
   answer,
 }: AgentRunDiscardConfirmRequest) {
   const { t } = useTranslation();
@@ -25,12 +26,18 @@ export default function AgentRunDiscardConfirmDialog({
         <DialogHeader>
           <DialogTitle>{t("agentRunInterrupt.confirmTitle")}</DialogTitle>
           <DialogDescription>
-            {t(
-              `agentRunInterrupt.${savingStoppedTurn ? "confirmReplay" : "confirmDiscard"}.${entry}`,
-            )}
-            {!savingStoppedTurn && savesRequest && (
-              <> {t("agentRunInterrupt.keepsRequest")}</>
-            )}
+            {losesRequest !== undefined
+              ? t(
+                  losesRequest
+                    ? "agentRunInterrupt.historyCutWithRequest"
+                    : "agentRunInterrupt.historyCut",
+                )
+              : t(
+                  `agentRunInterrupt.${savingStoppedTurn ? "confirmReplay" : "confirmDiscard"}.${entry}`,
+                )}
+            {!savingStoppedTurn &&
+              losesRequest === undefined &&
+              savesRequest && <> {t("agentRunInterrupt.keepsRequest")}</>}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter className="gap-2 sm:justify-end">

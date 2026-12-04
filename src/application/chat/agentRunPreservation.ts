@@ -16,6 +16,9 @@ export async function preserveInterruptedRun(input: {
   request: AgentRunResumeRequests["agent_run_interrupted_status"];
   run: AgentRunInterruptedStatus;
   confirmed: boolean;
+  historyCutMessageId?: string;
+  canEdit?: () => Promise<boolean>;
+  prepareDraft?: () => boolean;
   canWrite: () => boolean;
   canConfirmSavedUser: () => boolean;
   refresh: () => Promise<
@@ -25,11 +28,14 @@ export async function preserveInterruptedRun(input: {
     messages: ChatMessage[] | undefined,
     saved: ChatMessage[],
   ) => void;
-}): Promise<boolean> {
+}): Promise<boolean | "cut_not_allowed" | "cut_conflict" | undefined> {
   const {
     request,
     run,
     confirmed,
+    historyCutMessageId,
+    canEdit,
+    prepareDraft,
     canWrite,
     canConfirmSavedUser,
     refresh,
@@ -51,6 +57,8 @@ export async function preserveInterruptedRun(input: {
       typeof status !== "object" ||
       status.phase !== run.phase ||
       (confirmed && status.contentAvailable !== run.contentAvailable) ||
+      (historyCutMessageId !== undefined &&
+        status.userMessageComplete !== run.userMessageComplete) ||
       status.runId !== run.runId ||
       status.version !== run.version ||
       !canWrite()
@@ -62,6 +70,22 @@ export async function preserveInterruptedRun(input: {
       runId: status.runId,
       expectedVersion: status.version,
     };
+    if (canEdit && (!(await canEdit()) || !canWrite())) return;
+    if (prepareDraft && (!prepareDraft() || !canWrite())) return;
+    if (historyCutMessageId !== undefined) {
+      const result = await invokeAgentRunCloseAfterPreserve({
+        ...identity,
+        operationId: crypto.randomUUID(),
+        historyCutMessageId,
+      });
+      if (result === "needs_preserve") return "cut_not_allowed";
+      if (
+        result === "conflict" ||
+        (typeof result === "object" && result.status === "conflict")
+      )
+        return "cut_conflict";
+      return result === "discarded";
+    }
     const plan = await invokeAgentRunInterruptedContent(identity);
     if (
       typeof plan !== "object" ||
