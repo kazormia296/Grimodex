@@ -7,7 +7,10 @@ import { useTranslation } from "react-i18next";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { AnimatedDropdown } from "@/components/ui/animated-dropdown";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import {
+  unplacedBeatEditRevision,
+  useUnplacedBeatsStore,
+} from "@/features/editor/beat/unplacedBeatsStore";
 import { createUnplacedBeatExtensions } from "@/features/editor/beat/createUnplacedBeatExtensions";
 import { placeBeatAtEnd } from "@/features/editor/beat/beatOperations";
 import { generateBeatOnce } from "@/features/editor/beat/generateBeatOnce";
@@ -23,8 +26,9 @@ import { resetEditorHistory } from "./editorDocumentLoad";
 const FOLLOW_STORE_META = "unplacedBeatFollowStore";
 
 /**
- * 欄の外（Grid の編集、分割表示の相手の欄、読み直し、保存の巻き戻し）で置き場が変わったら、
- * 欄を合わせる。合わせないと、次の打鍵が古い文で置き場を上書きして、その変更が消える。
+ * 欄の外の編集（Grid の編集、分割表示の相手の欄の打鍵）に欄を合わせる。合わせないと、次の打鍵が
+ * 古い文で置き場を上書きして、その編集が消える。読込みや保存の失敗の巻き戻しで置き場が古い内容に
+ * 戻っても合わせない（呼び手が除く）。合わせると、欄に打った文が消える。
  *
  * - 置き場へは書き戻さない（emitUpdate: false）。
  * - undo の記録は切る。残すと、Ctrl+Z が前の文（消した文字も）を戻して置き場に書く。
@@ -97,8 +101,10 @@ export function UnplacedBeatItem({
   const removeBeat = useUnplacedBeatsStore((s) => s.removeBeat);
   const addBeat = useUnplacedBeatsStore((s) => s.addBeat);
 
-  // 欄が今対応している置き場の content。自分の打鍵の戻りと、欄の外の変更を分ける。
-  const syncedContentRef = useRef(beat.content);
+  // 欄が見た最後の編集の順番。これより後の編集にだけ追いつく。
+  const seenRevisionRef = useRef(unplacedBeatEditRevision(beat.content));
+  // 欄が最後に置き場へ書いた content。変換の後に、欄の外で変わったかを見る。
+  const writtenContentRef = useRef(beat.content);
   // 今の変換で欄の文が変わったか。変わっていれば、確定の後は欄の文を残す。
   const typedInCompositionRef = useRef(false);
   const followRef = useRef<() => void>(() => {});
@@ -119,9 +125,14 @@ export function UnplacedBeatItem({
       const firstChild = ed.state.doc.firstChild;
       // Fragment.toJSON() returns null when the fragment is empty; normalise to [].
       const content = firstChild ? (firstChild.content.toJSON() ?? []) : [];
-      syncedContentRef.current = content as UnplacedBeat["content"];
+      const written = content as UnplacedBeat["content"];
+      writtenContentRef.current = written;
       typedInCompositionRef.current = true;
-      updateBeat(sceneId, beat.id, { content: syncedContentRef.current });
+      updateBeat(sceneId, beat.id, { content: written });
+      seenRevisionRef.current = Math.max(
+        seenRevisionRef.current,
+        unplacedBeatEditRevision(written),
+      );
     },
     [sceneId, beat.id, updateBeat],
   );
@@ -164,14 +175,15 @@ export function UnplacedBeatItem({
     settleCompositionRef.current = () => {
       if (!typedInCompositionRef.current) return followRef.current();
       // 変換中に欄の外で変わっていた：確定した欄の文を置き場へ戻す。
-      if (editor && beat.content !== syncedContentRef.current) {
+      if (editor && beat.content !== writtenContentRef.current) {
         handleUpdate({ editor });
       }
     };
     followRef.current = () => {
-      if (!editor || beat.content === syncedContentRef.current) return;
+      const revision = unplacedBeatEditRevision(beat.content);
+      if (!editor || revision <= seenRevisionRef.current) return;
       if (followStoredContent(editor, beat.content)) {
-        syncedContentRef.current = beat.content;
+        seenRevisionRef.current = revision;
       }
     };
     followRef.current();

@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 /**
- * 未配置ビートの欄は、置き場が欄の外で変わったら追いつく。追いつかないと、欄は古い文の
- * ままになり、次の打鍵が古い文で置き場を上書きして、外の編集が通知なく消える。
+ * 未配置ビートの欄は、欄の外の編集（Grid、分割表示の相手の欄）に追いつく。追いつかないと、
+ * 欄は古い文のままになり、次の打鍵が古い文で置き場を上書きして、その編集が通知なく消える。
+ * 読込みや巻き戻しで置き場が古い内容に戻った時は追いつかない。追いつくと欄に打った文が消える。
  * 欄は本物の TipTap を使う。
  */
 import { describe, it, expect, beforeEach, vi } from "vitest";
@@ -21,12 +22,13 @@ vi.mock("./inlineAi/inlineAiPeerGuard", async (importOriginal) => ({
 const SCENE = "s1";
 const EMPTY: UnplacedBeat[] = [];
 
-const beat = (text: string): UnplacedBeat => ({
+const text = (value: string) => [{ type: "text", text: value }];
+const beat = (value: string): UnplacedBeat => ({
   id: "u1",
   beatType: "free",
   pov: null,
   collapsed: false,
-  content: [{ type: "text", text }],
+  content: text(value),
 });
 
 const store = () => useUnplacedBeatsStore.getState();
@@ -35,6 +37,23 @@ const storedText = () =>
     .getBeats(SCENE)[0]
     ?.content.map((node) => node.text)
     .join("");
+
+/** 欄の外の編集（Grid の保存、分割表示の相手の欄の打鍵と同じ経路）。 */
+const editOutside = (content: UnplacedBeat["content"] | string) =>
+  act(async () => {
+    store().updateBeat(SCENE, "u1", {
+      content: typeof content === "string" ? text(content) : content,
+    });
+  });
+/** 読込み（DB の列が置き場に入る）。 */
+const reload = (value: string) =>
+  act(async () => {
+    store().setBeats(SCENE, [beat(value)], "load");
+  });
+const wait = (ms: number) =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  });
 
 function Fields({ onPopup }: { onPopup: (popup: unknown) => void }) {
   const beats = useUnplacedBeatsStore((s) => s.sceneBeats[SCENE] ?? EMPTY);
@@ -71,28 +90,32 @@ async function renderFields(
   );
 }
 
-async function type(editor: Editor, text: string) {
+async function type(editor: Editor, value: string) {
   await act(async () => {
     editor.commands.focus("end");
-    editor.commands.insertContent(text);
+    editor.commands.insertContent(value);
   });
 }
 
+const run = (editor: Editor, command: (editor: Editor) => void) =>
+  act(async () => command(editor));
+const compose = (editor: Editor, event: "start" | "end") =>
+  act(async () => {
+    editor.view.dom.dispatchEvent(new Event(`composition${event}`));
+  });
+
 beforeEach(() => {
+  vi.mocked(blockUnplacedBeatEditing).mockReset();
   vi.mocked(blockUnplacedBeatEditing).mockReturnValue(false);
   store().resetForProject();
   store().setBeats(SCENE, [beat("古い文")], "load");
 });
 
-describe("UnplacedBeatItem — 欄の外の書換えへの追従", () => {
-  it("置き場が欄の外で変わったら欄が追いつき、次の打鍵は新しい文の続きになる", async () => {
+describe("UnplacedBeatItem — 欄の外の編集に追いつく", () => {
+  it("追いついた後の打鍵は、新しい文の続きになる", async () => {
     const [editor] = await renderFields();
 
-    await act(async () => {
-      store().updateBeat(SCENE, "u1", {
-        content: [{ type: "text", text: "Grid の文" }],
-      });
-    });
+    await editOutside("Grid の文");
 
     expect(editor.getText()).toBe("Grid の文");
     await type(editor, "続き");
@@ -104,177 +127,97 @@ describe("UnplacedBeatItem — 欄の外の書換えへの追従", () => {
     const saves = vi.fn();
     store().subscribe(SCENE, saves);
 
-    await act(async () => {
-      store().setBeats(SCENE, [beat("読み直した文")], "load");
-    });
+    await editOutside("Grid の文");
 
-    expect(editor.getText()).toBe("読み直した文");
-    expect(saves).not.toHaveBeenCalled();
-    expect(storedText()).toBe("読み直した文");
+    expect(editor.getText()).toBe("Grid の文");
+    expect(saves).toHaveBeenCalledTimes(1);
   });
 
-  it("保存の失敗で置き場が戻った時も、欄は置き場に合わせる", async () => {
-    const [editor] = await renderFields();
-    const previous = store().getBeats(SCENE);
-    await act(async () => {
-      store().updateBeat(SCENE, "u1", {
-        content: [{ type: "text", text: "保存できない文" }],
-      });
-    });
-    expect(editor.getText()).toBe("保存できない文");
-
-    await act(async () => {
-      store().setBeats(SCENE, previous);
-    });
-
-    expect(editor.getText()).toBe("古い文");
-  });
-
-  it("打った後の巻き戻しでも、欄は置き場に合わせる", async () => {
+  it("読込みの後の編集にも追いつく", async () => {
     const [editor] = await renderFields();
     await type(editor, "と打鍵");
-    const previous = store().getBeats(SCENE);
-    await act(async () => {
-      store().updateBeat(SCENE, "u1", {
-        content: [{ type: "text", text: "別の文" }],
-      });
-    });
+    await reload("読み直した文");
 
-    await act(async () => {
-      store().setBeats(SCENE, previous);
-    });
+    await editOutside("Grid の文");
 
-    expect(editor.getText()).toBe("古い文と打鍵");
+    expect(editor.getText()).toBe("Grid の文");
   });
 
   it("追いついた後の undo で、前の文は戻らない", async () => {
     const [editor] = await renderFields();
     await type(editor, "と打鍵");
-    await act(async () => {
-      store().updateBeat(SCENE, "u1", {
-        content: [{ type: "text", text: "Grid の文" }],
-      });
-    });
+    await editOutside("Grid の文");
 
-    await act(async () => {
-      editor.commands.undo();
-    });
+    await run(editor, (e) => e.commands.undo());
 
     expect(editor.getText()).toBe("Grid の文");
     expect(storedText()).toBe("Grid の文");
-  });
-
-  it("同じ中身の読み直しでは欄を差し替えず、undo とカーソルが残る", async () => {
-    const [editor] = await renderFields();
-    await type(editor, "と打鍵");
-    await act(async () => {
-      editor.commands.setTextSelection(2);
-    });
-
-    await act(async () => {
-      store().setBeats(SCENE, structuredClone(store().getBeats(SCENE)), "load");
-    });
-
-    expect(editor.state.selection.from).toBe(2);
-    await act(async () => {
-      editor.commands.undo();
-    });
-    expect(editor.getText()).toBe("古い文");
   });
 
   it("文字を消した後に追いついた欄の undo で、消した文字が新しい文に混ざらない", async () => {
     const [editor] = await renderFields();
-    await act(async () => {
-      editor.commands.focus("end");
-      const end = editor.state.selection.from;
-      editor.commands.deleteRange({ from: end - 1, to: end });
+    await run(editor, (e) => {
+      e.commands.focus("end");
+      const end = e.state.selection.from;
+      e.commands.deleteRange({ from: end - 1, to: end });
     });
-    await act(async () => {
-      store().updateBeat(SCENE, "u1", {
-        content: [{ type: "text", text: "Grid の文" }],
-      });
-    });
+    await editOutside("Grid の文");
 
-    await act(async () => {
-      editor.commands.undo();
-    });
+    await run(editor, (e) => e.commands.undo());
 
     expect(editor.getText()).toBe("Grid の文");
     expect(storedText()).toBe("Grid の文");
   });
 
-  it("省いた属性があるだけの読み直しでは欄を差し替えない", async () => {
-    const mention = { type: "mention", attrs: { id: "e1", label: "名前" } };
-    store().setBeats(
-      SCENE,
-      [{ ...beat(""), content: [mention, { type: "text", text: "の話" }] }],
-      "load",
-    );
+  it("追いつく時に差し替えるのは先頭の段落だけで、欄の 2 段落目は消さない", async () => {
     const [editor] = await renderFields();
-    await act(async () => {
-      editor.commands.setTextSelection(3);
+    await run(editor, (e) => {
+      e.commands.focus("end");
+      e.commands.splitBlock();
+      e.commands.insertContent("二段落目");
     });
 
-    await act(async () => {
-      store().setBeats(SCENE, structuredClone(store().getBeats(SCENE)), "load");
-    });
+    await editOutside("Grid の文");
+
+    expect(editor.getText()).toBe("Grid の文\n\n二段落目");
+  });
+
+  it("省いた属性があるだけの同じ中身では欄を差し替えない", async () => {
+    const mention = { type: "mention", attrs: { id: "e1", label: "名前" } };
+    const content = [mention, { type: "text", text: "の話" }];
+    store().setBeats(SCENE, [{ ...beat(""), content }], "load");
+    const [editor] = await renderFields();
+    await run(editor, (e) => e.commands.setTextSelection(3));
+
+    await editOutside(structuredClone(content));
 
     expect(editor.state.selection.from).toBe(3);
   });
 
-  it("打っている欄で @ の候補が開いたまま欄の外で変わったら、候補は閉じる", async () => {
+  it("欄が止まる前に書かれた編集には、止まった後でも追いつく", async () => {
+    const [editor] = await renderFields();
+    vi.mocked(blockUnplacedBeatEditing)
+      .mockReturnValue(true)
+      .mockReturnValueOnce(false);
+
+    await editOutside("止まる前の編集");
+
+    expect(editor.getText()).toBe("止まる前の編集");
+  });
+
+  it("打っている欄で @ の候補が開いたまま追いついたら、候補は閉じる", async () => {
     const popup = vi.fn();
     const [editor] = await renderFields(1, [popup]);
     await type(editor, " @");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    });
+    await wait(20);
     expect(popup).toHaveBeenLastCalledWith(
       expect.objectContaining({ items: expect.any(Array) }),
     );
 
-    await act(async () => {
-      store().setBeats(SCENE, [beat("読み直した文")], "load");
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    });
+    await editOutside("Grid の文");
+    await wait(20);
 
     expect(popup).toHaveBeenLastCalledWith(null);
-  });
-
-  it("変換中に打った後で欄の外の変更が来て、そのまま確定しても、欄の文が残り置き場に戻る", async () => {
-    const [editor] = await renderFields();
-    await act(async () => {
-      editor.view.dom.dispatchEvent(new Event("compositionstart"));
-    });
-    await type(editor, "と変換");
-    await act(async () => {
-      store().setBeats(SCENE, [beat("変換中に来た文")], "load");
-    });
-
-    await act(async () => {
-      editor.view.dom.dispatchEvent(new Event("compositionend"));
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
-
-    expect(editor.getText()).toBe("古い文と変換");
-    expect(storedText()).toBe("古い文と変換");
-  });
-
-  it("追いつく時に差し替えるのは先頭の段落だけで、欄の 2 段落目は消さない", async () => {
-    const [editor] = await renderFields();
-    await act(async () => {
-      editor.commands.focus("end");
-      editor.commands.splitBlock();
-      editor.commands.insertContent("二段落目");
-    });
-
-    await act(async () => {
-      store().updateBeat(SCENE, "u1", {
-        content: [{ type: "text", text: "Grid の文" }],
-      });
-    });
-
-    expect(editor.getText()).toBe("Grid の文\n\n二段落目");
   });
 
   it("同じ場面の欄が 2 枚ある時、片方で打った後にもう片方で打っても両方の文が残る", async () => {
@@ -293,55 +236,104 @@ describe("UnplacedBeatItem — 欄の外の書換えへの追従", () => {
     const [editor] = await renderFields(2, [left, right]);
 
     await type(editor, " @");
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    });
+    await wait(20);
 
     expect(left).toHaveBeenCalledWith(
       expect.objectContaining({ items: expect.any(Array) }),
     );
     expect(right.mock.calls.filter(([popup]) => popup !== null)).toEqual([]);
   });
+});
 
-  it("AI の差分で欄が止まっている間の読み直しにも追いつく", async () => {
+describe("UnplacedBeatItem — 読込みと巻き戻しには追いつかない", () => {
+  it("打った欄は、読込みが置き場を古い内容に戻しても打った文を失わない", async () => {
     const [editor] = await renderFields();
-    vi.mocked(blockUnplacedBeatEditing).mockReturnValue(true);
+    await type(editor, "と打鍵");
 
-    await act(async () => {
-      store().setBeats(SCENE, [beat("止まっている間の文")], "load");
-    });
+    await reload("古い文");
 
-    expect(editor.getText()).toBe("止まっている間の文");
+    expect(editor.getText()).toBe("古い文と打鍵");
+    await type(editor, "続き");
+    expect(storedText()).toBe("古い文と打鍵続き");
   });
 
-  it("残る制限：変換中に打つと、変換中に来た欄の外の変更は欄の文で上書きされる", async () => {
+  it("分割で保存前に相手の面が読み込んでも、相手の欄で打つと両方の文が残る", async () => {
+    const [left, right] = await renderFields(2);
+    await type(left, "と左");
+
+    await reload("古い文");
+    await type(right, "と右");
+
+    expect(storedText()).toBe("古い文と左と右");
+    expect(left.getText()).toBe("古い文と左と右");
+  });
+
+  it("打った後の保存の失敗の巻き戻しでは、欄の文は残る", async () => {
     const [editor] = await renderFields();
-    await act(async () => {
-      editor.view.dom.dispatchEvent(new Event("compositionstart"));
-      store().setBeats(SCENE, [beat("変換中に来た文")], "load");
-    });
+    const previous = store().getBeats(SCENE);
+    await type(editor, "と打鍵");
+
+    await act(async () => store().setBeats(SCENE, previous));
+
+    expect(editor.getText()).toBe("古い文と打鍵");
+  });
+
+  it("残る制限：読み直しの後も欄は前の文のままで、打つと読み直した内容を上書きする", async () => {
+    const [editor] = await renderFields();
+
+    await reload("外で書き換えた文");
+
+    expect(editor.getText()).toBe("古い文");
+    await type(editor, "と打鍵");
+    expect(storedText()).toBe("古い文と打鍵");
+  });
+
+  it("残る制限：編集の保存が失敗して巻き戻っても、欄には失敗した編集が残る", async () => {
+    const [editor] = await renderFields();
+    const previous = store().getBeats(SCENE);
+    await editOutside("保存できない編集");
+
+    await act(async () => store().setBeats(SCENE, previous));
+
+    expect(editor.getText()).toBe("保存できない編集");
+    expect(storedText()).toBe("古い文");
+  });
+});
+
+describe("UnplacedBeatItem — 日本語の変換中", () => {
+  it("変換中は差し替えず、打たずに変換が終わったら追いつく", async () => {
+    const [editor] = await renderFields();
+    await compose(editor, "start");
+    expect(editor.view.composing).toBe(true);
+
+    await editOutside("変換中の編集");
+    expect(editor.getText()).toBe("古い文");
+
+    await compose(editor, "end");
+    await wait(50);
+    expect(editor.getText()).toBe("変換中の編集");
+  });
+
+  it("残る制限：変換中に打つと、変換中に来た欄の外の編集は欄の文で上書きされる", async () => {
+    const [editor] = await renderFields();
+    await compose(editor, "start");
+    await editOutside("変換中の編集");
 
     await type(editor, "と変換");
 
     expect(storedText()).toBe("古い文と変換");
   });
 
-  it("日本語の変換中は欄を差し替えず、変換が終わってから比べ直す", async () => {
+  it("変換中に打った後で欄の外の編集が来て、そのまま確定しても、欄の文が残り置き場に戻る", async () => {
     const [editor] = await renderFields();
-    await act(async () => {
-      editor.view.dom.dispatchEvent(new Event("compositionstart"));
-    });
-    expect(editor.view.composing).toBe(true);
+    await compose(editor, "start");
+    await type(editor, "と変換");
+    await editOutside("変換中の編集");
 
-    await act(async () => {
-      store().setBeats(SCENE, [beat("変換中に来た文")], "load");
-    });
-    expect(editor.getText()).toBe("古い文");
+    await compose(editor, "end");
+    await wait(50);
 
-    await act(async () => {
-      editor.view.dom.dispatchEvent(new Event("compositionend"));
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    });
-    expect(editor.getText()).toBe("変換中に来た文");
+    expect(editor.getText()).toBe("古い文と変換");
+    expect(storedText()).toBe("古い文と変換");
   });
 });
