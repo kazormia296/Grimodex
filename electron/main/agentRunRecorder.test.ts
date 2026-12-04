@@ -2511,6 +2511,29 @@ describe("AgentRun recorder", () => {
 
   // Contract-level tests with a fake Native backend.
   describe("transaction admission during a workspace switch", () => {
+    it("切替の受付を閉じた時点で、解決済みの回を失効させる", async () => {
+      const { recorder, recordedRun } = fixture();
+      const first = await recordedRun();
+      expect(first.isCurrent()).toBe(true);
+      for (const key of [
+        { ...response, senderId: response.senderId + 1 },
+        { ...response, projectId: "別の作品" },
+        { ...response, executionId: "別の応答" },
+      ]) {
+        expect(recorder.resolveRun(key)).toEqual({ kind: "unrecorded" });
+      }
+      const switching = recorder.beginSwitch("workspace_switched");
+      expect(first.isCurrent()).toBe(false);
+      await (await switching).resume(true);
+      const second = await recordedRun({
+        ...response,
+        operationId: "切替後の回",
+        chatSessionId: "切替後の会話",
+      });
+      expect(second.isCurrent()).toBe(true);
+      expect(first.isCurrent()).toBe(false);
+    });
+
     it("drains an awaiting op before interrupting the Run", async () => {
       const { backend, recorder, recordedRun } = fixture();
       const { transact } = await recordedRun();
@@ -3078,6 +3101,41 @@ describe("AgentRun recorder", () => {
       userMessageComplete: false,
       assistantMessageComplete: false,
     });
+  });
+
+  it.each([
+    { capabilityState: "consumed" } as const,
+    { executionState: "committed" } as const,
+    { executionState: "failed" } as const,
+  ])("古い grant は同じ鍵の別の回を更新できない %o", async (update) => {
+    const { backend, recorder, recordedRun, rows } = fixture();
+    const key = {
+      executionId: response.executionId,
+      toolCallId: approval.toolCallId,
+    };
+    const first = await recordedRun();
+    await recorder.updateToolCall(first.runId, key, {
+      capabilityState: "issued",
+      mainOwnedProvenanceId: "old-provenance",
+    });
+    recorder.forgetAll();
+    rows.clear();
+    const second = await recordedRun();
+    await recorder.updateToolCall(second.runId, key, {
+      capabilityState: "issued",
+      mainOwnedProvenanceId: "new-provenance",
+    });
+    backend.agentRunUpdateToolCall.mockClear();
+    const stale = { ...update, expectedProvenanceId: "old-provenance" };
+    await expect(
+      recorder.updateToolCall(second.runId, key, stale),
+    ).rejects.toThrow();
+    expect(backend.agentRunUpdateToolCall).not.toHaveBeenCalled();
+    const current = { ...update, expectedProvenanceId: "new-provenance" };
+    await recorder.updateToolCall(second.runId, key, current);
+    expect(backend.agentRunUpdateToolCall).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ runId: second.runId, ...key, ...update }),
+    );
   });
 
   it("revokes interrupted execution handles for the same sender", async () => {
