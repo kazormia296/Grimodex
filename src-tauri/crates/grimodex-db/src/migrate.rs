@@ -2207,7 +2207,8 @@ impl Database {
                 sequence     INTEGER NOT NULL,
                 timestamp    INTEGER NOT NULL,
                 prev_hash    TEXT NOT NULL,
-                hash         TEXT NOT NULL
+                hash         TEXT NOT NULL,
+                scene_ref    TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_change_events_project_ts
                 ON change_events(project_id, timestamp);
@@ -2238,6 +2239,21 @@ impl Database {
                 ON state_snapshots(project_id, domain, entity_id, entity_type, anchor_sequence);",
         )?;
         Self::add_column_if_missing(&conn, "change_events", "event_uid", "TEXT")?;
+        Self::add_column_if_missing(&conn, "change_events", "scene_ref", "TEXT")?;
+        {
+            use grimodex_core::workspace_schema::{
+                has_change_events_scene_ref_capture_trigger, CHANGE_EVENTS_SCENE_REF_CAPTURE,
+                CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL,
+            };
+            if !has_change_events_scene_ref_capture_trigger(&conn)? {
+                let repair = conn.savepoint()?;
+                repair.execute_batch(&format!(
+                    "DROP TRIGGER IF EXISTS main.{CHANGE_EVENTS_SCENE_REF_CAPTURE};"
+                ))?;
+                repair.execute_batch(CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL)?;
+                repair.commit()?;
+            }
+        }
         // The unique index MUST be created here, AFTER add_column_if_missing.
         // On a pre-event_uid DB the column does not exist until that call, so an
         // in-batch `CREATE INDEX ... (event_uid)` would fail with "no such
@@ -10901,6 +10917,61 @@ mod tests {
         Arc,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn current_schema_migration_repairs_missing_scene_ref_and_missing_or_stale_trigger() {
+        use grimodex_core::workspace_schema::{
+            has_current_schema_checkpoint_invariants, CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL,
+        };
+
+        for (damage, missing_column) in [
+            (
+                "ALTER TABLE change_events DROP COLUMN scene_ref;".to_string(),
+                true,
+            ),
+            (String::new(), false),
+            (
+                CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL.replace("__grimodex_", "__GRIMODEX_"),
+                false,
+            ),
+        ] {
+            let db = crate::test_support::fresh_migrated_memory().expect("migrated schema");
+            db.with_conn_mut(|conn| {
+                assert!(has_current_schema_checkpoint_invariants(conn)?);
+                conn.execute_batch("DROP TRIGGER change_events_scene_ref_capture;")?;
+                conn.execute_batch(&damage)?;
+                assert!(!has_current_schema_checkpoint_invariants(conn)?);
+                if missing_column {
+                    let added_column = AtomicBool::new(false);
+                    conn.authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
+                        AuthAction::AlterTable {
+                            table_name: "change_events",
+                            ..
+                        } => {
+                            added_column.store(true, Ordering::Relaxed);
+                            Authorization::Allow
+                        }
+                        AuthAction::CreateTrigger {
+                            trigger_name: "change_events_scene_ref_capture",
+                            ..
+                        } if !added_column.load(Ordering::Relaxed) => Authorization::Deny,
+                        _ => Authorization::Allow,
+                    }))?;
+                }
+                Ok(())
+            })
+            .expect("create an incomplete current schema");
+
+            db.migrate()
+                .expect("full migration repairs the same schema version");
+            db.with_conn_mut(|conn| {
+                conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+                assert!(has_current_schema_checkpoint_invariants(conn)?);
+                Ok(())
+            })
+            .expect("converged checkpoint");
+        }
+    }
 
     fn temp_database_path(label: &str) -> std::path::PathBuf {
         let dir =

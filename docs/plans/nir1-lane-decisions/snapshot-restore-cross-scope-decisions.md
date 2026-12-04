@@ -156,6 +156,7 @@ in place の退避は、子の参照の列を `'__grimodex_restore_park_<snapsho
 - **検出**：`scene_id` は hash の入力（`change_events.rs` の `HashBody`）に含まれる。誤った値の書き込みは、hash の再計算（`src/features/timelapse/hashChain.ts` と、その試験）で検出できる。復元の後、戻した行の hash が合うことを、試験で確かめる（確認 115 の条件）。**実際に効く静的な守りは、`restore_links/tests.rs` の source scan の試験**（呼び手と、`change_events.rs` の UPDATE の代入列が `scene_id` だけであること）である。`validate-native-writer-ownership.mjs` の `DML_RE` は、`UPDATE <表>`（空白 1 個）を検出しない既存の隙があり（点検で実行して確かめた。この PR より前からある）、この文書の最初の版が挙げた「静的な検査が守る」は、`UPDATE` については成り立たない。正規表現を直すと既存の Rust に 20 件超の違反が出るので、**別の PR**で扱う（この PR は直さない）。
 - **追加で残る危険**：復元の transaction の中で、接頭辞つきの値が `change_events` に残る間（退避から戻しまで）、その行の hash は合わない。その間の読み取り（入れ直しの hook、`feed_after` の捕捉）が `change_events.scene_id` を読まないことを、実装で確かめる。commit の前の検査（接頭辞の残りの検査）で、残れば復元を失敗させる。復元は作者の操作でしか起きない。同一 process の悪意のある code は、この試験そのものも書き換えられるので、この守りが止めるのは、過失と単純な迂回まで。
 - **この判断を、NIR-1 の委任の外として扱う理由**：新しい書き込みの権限を足す（authority の拡大）ので、確認 115 の範囲に限り、委任には載せない。範囲を広げる要求（`change_events` の別の列、別の呼び手）が出たときは、ユーザーに伺う。
+- **HSR/1 の列の PR で変わった点（確認 131 の Q9）**：戻しの 2 本目は、場面が無くなる行の元の id（接頭辞を外した値）を `scene_ref` に書き、`scene_id` を NULL にする。上の「`scene_id` 以外の列」と「期待の 3 文の代入列」は、この 1 文の `scene_ref` が例外になる。呼び手と対象の行の選び方は変えない。残る制限は [HSR/1 の追補](hsr1-decisions.md) の DR-HSR-10。
 
 ### DR-SRX-10　件数の欄（`lossNotices`）の形
 
@@ -190,7 +191,7 @@ in place の退避は、子の参照の列を `'__grimodex_restore_park_<snapsho
 1. **Codex だけの復元が、`FOREIGN KEY constraint failed`（「復元できません」）で失敗する穴（確認 121）。** スナップショットの時点で Phase の起点にしていた場面を、その後に削除した作品。実際に動かして確かめた。canonical plan と renderer の plan を同時に変える別の PR になり、確認 103 の「退避して戻す」の外。**次の公開の前に、別の PR で直す**（時期は、ユーザーが main session で決める）。この PR の動きは今までどおり（該当する作品では、失敗する）。
 2. **地図だけの復元の穴（確認 121）。** `map_node_positions` の `snippet_id` が絞られない（読みのみ）。`snippet_id` を NULL に直すと「参照列がちょうど 1 つ」の CHECK に反する。**次の公開の前に、別の PR で直す。** この PR の動きは今までどおり。
 3. **復元で type が変わった Codex 項目が、視点人物・参加者に残る件（確認 122）。** 退避して戻す則は「同じ id なら戻す」で、type は見ない。この PR の実装は、この則のままにする。実際に動かして確かめ、結果（残るか、害があるか）を報告する。結果は、PR 本文と、この文書の追記に書く。害があると分かっても、動きは、ユーザーが決めるまで変えない（確認 124 で、残すと決定）。
-4. **通常の場面削除で、変更履歴の hash chain が壊れる（復元と無関係）。** 場面を削除するだけで `change_events.scene_id` が SET NULL になり、hash が合わなくなる設計の穴。この PR が直すのは、復元で「場面が残るのに壊れる」分だけ。復元で無くなる場面を指す `change_events` の `scene_id` は、親が無いので NULL のまま（通常の削除と同じ）。
+4. **通常の場面削除で、変更履歴の hash chain が壊れる（復元と無関係）。** 場面を削除するだけで `change_events.scene_id` が SET NULL になり、hash が合わなくなる設計の穴。この PR が直すのは、復元で「場面が残るのに壊れる」分だけ。復元で無くなる場面を指す `change_events` の `scene_id` は、親が無いので NULL のまま（通常の削除と同じ）。HSR/1 の列の PR の後は、削除する時に元の id が `scene_ref` に残る（予約の接頭辞で始まる id は除く。[HSR/1 の追補](hsr1-decisions.md) の DR-HSR-10）。すでに空の行の修復と、読み手の写像は、後の PR（[HSR/1 の追補](hsr1-decisions.md) の順番の 4・5）。
 5. **改稿履歴の一部が復元で消える動き（確認 116）、場面の適用範囲の設定が作り直される動き（確認 117）。** 変えない。
 6. **復元で Codex 項目の version が 0 に戻ることによる、古い画面の `baseVersion` との衝突**（DR-SRC-12 の既知の動き）。変えない。
 7. **元の本文に対する分析・baseline が、入れ替わった本文に付いたまま残り得ること。** 変えない（DR-SRX-8）。
@@ -267,6 +268,7 @@ in place の退避は、子の参照の列を `'__grimodex_restore_park_<snapsho
 - したがって、HSR/1 が入った後は、この PR の `RestoreSceneIdParking` の UPDATE も、同じ trigger を発火させる。退避（`scene_id` を接頭辞つきの値にする）は、`scene_id` が NULL にならないので写らない。**戻しの 2 本目**（復元の後に場面が無い行を NULL にする）は、`OLD.scene_id` が接頭辞つきの値なので、そのままでは**接頭辞つきの値が `scene_ref` に入る（黙った破損）**。
 - HSR/1 の PR は、(1) trigger に「接頭辞つきの値を写さない」条件（`NOT LIKE`）を足す、(2) 戻しの 2 本目を「接頭辞を外した値を `scene_ref` に書き、`scene_id` を NULL にする」1 文に直す、(3) 接頭辞（trigger の `LIKE` の文字列と `RESTORE_PARK_ROOT`）の二重管理を試験で固定する、(4) この PR の source scan の試験（`restore_links/tests.rs`。代入する列が `["scene_id"]` だけ）と `a_normal_scene_delete_still_breaks_the_hash_of_that_scenes_rows` を直す、必要がある。
 - (2) は `scene_id` 以外の列（`scene_ref`）を書く。DR-SRX-9（確認 115：`scene_id` だけを退避して戻す）の範囲を広げるので、**HSR/1 の確認で、ユーザーに伺う**（新しい書き込みの権限の拡大。委任の外）。
+- 追記（HSR/1 の列の PR）：(2) は確認 131 の Q9 で確認された。(1)〜(4) はこの PR で行った。(1) の条件は `LIKE` でなく範囲の比較（`ParkWindow::reserved_range()` と同じ範囲）にした。
 - 注記：退避は、その作品の `tree_nodes` の**全行**（場面・章・フォルダ。`change_events.scene_id` が指す id の全部）を対象にする（復元で消える場面だけではない）。HSR/1 の下書きの §2.1 は、この点を直す。
 
 ### DR-SRX-20　点検で見つかり、この PR で直したこと

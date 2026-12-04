@@ -13,7 +13,7 @@
 //! stated where it happens (`seed_rich`). Everything that is about the restore
 //! itself goes through the real `apply_project_snapshot_restore`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use grimodex_db::agent_writes::{
     agent_event_create_with_authority_impl, agent_event_update_with_authority_impl,
@@ -21,7 +21,8 @@ use grimodex_db::agent_writes::{
 };
 use grimodex_db::change_events::{append_change_events_in_tx, AppendChangeEvent};
 use grimodex_db::domain_writes::{
-    tree_node_create, tree_node_patch, TreeNodeCreatePayload, TreeNodePatchPayload,
+    tree_node_create, tree_node_delete, tree_node_patch, TreeNodeCreatePayload,
+    TreeNodeDeletePayload, TreeNodePatchPayload,
 };
 use grimodex_db::narrative_extraction::change_feed::NarrativeChangeOrigin;
 use grimodex_db::project_snapshots::{
@@ -1515,13 +1516,12 @@ struct HashInput<'a> {
     prev_hash: &'a str,
 }
 
-/// Recompute every row's hash from its stored columns (what the timelapse
-/// verifier does) and return the sequences that do not match.
+/// Recompute each row's hash using the original scene id, including after deletion.
 fn hash_mismatches(db: &Database) -> Vec<i64> {
     use sha2::{Digest, Sha256};
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT scene_id, domain, op_type, entity_type, entity_id, payload,
+            "SELECT COALESCE(scene_id, scene_ref), domain, op_type, entity_type, entity_id, payload,
                     session_id, sequence, timestamp, prev_hash, hash
                FROM change_events WHERE project_id = ?1 ORDER BY sequence",
         )?;
@@ -1543,6 +1543,7 @@ fn hash_mismatches(db: &Database) -> Vec<i64> {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut bad = Vec::new();
+        let mut previous = "0".repeat(64);
         for (scene, domain, op, et, eid, payload, session, seq, ts, prev, hash) in rows {
             let body = serde_json::to_vec(&HashInput {
                 project_id: P,
@@ -1557,9 +1558,10 @@ fn hash_mismatches(db: &Database) -> Vec<i64> {
                 timestamp: ts,
                 prev_hash: &prev,
             })?;
-            if hex::encode(Sha256::digest(body)) != hash {
+            if previous != prev || hex::encode(Sha256::digest(body)) != hash {
                 bad.push(seq);
             }
+            previous = hash;
         }
         Ok(bad)
     })
@@ -1567,12 +1569,12 @@ fn hash_mismatches(db: &Database) -> Vec<i64> {
 }
 
 #[test]
-fn a_body_restore_keeps_the_change_feed_hash_chain_valid_for_scenes_that_stay() {
+fn a_body_restore_keeps_the_whole_change_feed_hash_chain_valid() {
     let db = new_db();
     create_scene(&db, "w1");
     create_scene(&db, "w2");
     patch_scene(&db, "w1", "edit-w1-a", "a");
-    snapshot(&db, "S1");
+    snapshot(&db, "S__1");
     create_scene(&db, "w3");
     patch_scene(&db, "w2", "edit-w2", "b");
     let with_scene = scalar_i64(
@@ -1584,54 +1586,131 @@ fn a_body_restore_keeps_the_change_feed_hash_chain_valid_for_scenes_that_stay() 
         "the writers record the scene: {with_scene}"
     );
     assert_eq!(hash_mismatches(&db), Vec::<i64>::new(), "precondition");
-    let ids_before = dump_sql(
+    let surviving = "SELECT rowid, event_uid, scene_id, scene_ref FROM change_events
+                     WHERE scene_id IN ('w1','w2')";
+    let ids_before = dump_sql(&db, surviving);
+    let w3_count = scalar_i64(
         &db,
-        "SELECT rowid, event_uid, scene_id FROM change_events WHERE scene_id IN ('w1','w2')",
+        "SELECT COUNT(*) FROM change_events WHERE scene_id = 'w3'",
     );
-    restore(&db, "r1", "S1", &[RestoreScope::Body]);
-    let ids_after = dump_sql(
-        &db,
-        "SELECT rowid, event_uid, scene_id FROM change_events WHERE scene_id IN ('w1','w2')",
+    assert!(w3_count > 0);
+    restore(&db, "r1", "S__1", &[RestoreScope::Body]);
+    assert_eq!(
+        ids_before,
+        dump_sql(&db, surviving),
+        "rows of scenes that stay keep scene_id and leave scene_ref empty"
     );
     assert_eq!(
-        ids_before, ids_after,
-        "rows of scenes that stay keep scene_id"
+        scalar_i64(
+            &db,
+            "SELECT COUNT(*) FROM change_events
+                                WHERE scene_id IS NULL AND scene_ref = 'w3'"
+        ),
+        w3_count
     );
-    // The only rows that may not match are those about w3 (the scene the
-    // restore removed): its rows lose the scene exactly as a normal scene
-    // deletion does. Every other row is still valid.
-    let bad = hash_mismatches(&db);
-    let w3_rows: BTreeSet<i64> = db
-        .with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT sequence FROM change_events
-                  WHERE scene_id IS NULL AND entity_id = 'w3'",
-            )?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, i64>(0))?
-                .collect::<Result<BTreeSet<_>, _>>()?;
-            Ok(rows)
-        })
-        .expect("w3 rows");
-    for seq in &bad {
-        assert!(
-            w3_rows.contains(seq),
-            "sequence {seq} does not match its hash although its scene is still there"
-        );
-    }
+    assert!(hash_mismatches(&db).is_empty());
     assert_clean(&db, "hash chain");
 }
 
 #[test]
-fn a_normal_scene_delete_still_breaks_the_hash_of_that_scenes_rows() {
-    // 変えない動き（DR-SRX-13 の 4）: the restore does not repair this one.
+fn scene_chapter_and_parent_folder_deletes_keep_the_change_event_hashes() {
+    for recursive_triggers in [false, true] {
+        let db = new_db();
+        db.with_conn(|conn| {
+            conn.pragma_update(None, "recursive_triggers", recursive_triggers)?;
+            conn.execute(
+                "INSERT INTO tree_nodes (id, project_id, parent_id, node_type) VALUES
+                    ('solo', ?1, NULL, 'scene'),
+                    ('chapter', ?1, NULL, 'folder'), ('in-chapter', ?1, 'chapter', 'scene'),
+                    ('parent', ?1, NULL, 'folder'), ('child-chapter', ?1, 'parent', 'folder'),
+                    ('in-child', ?1, 'child-chapter', 'scene')",
+                [P],
+            )?;
+            Ok(())
+        })
+        .expect("seed scenes and chapter folders");
+        append_events(
+            &db,
+            &[Some("solo"), Some("in-chapter"), Some("in-child"), None],
+            "delete",
+        );
+        assert!(hash_mismatches(&db).is_empty());
+
+        for node in ["solo", "chapter"] {
+            tree_node_delete(&db, de::<TreeNodeDeletePayload>(json!({
+                "projectId": P, "nodeId": node, "origin": "human", "sessionId": SESSION,
+                "requestId": format!("delete-{node}"), "eventUid": format!("delete-event-{node}"),
+            })).expect("delete payload")).expect("delete through tree writer");
+        }
+        exec(
+            &db,
+            "BEGIN; PRAGMA defer_foreign_keys = ON;
+                   DELETE FROM tree_nodes WHERE id = 'parent';",
+        );
+        assert_eq!(
+            dump_sql(
+                &db,
+                "SELECT event_uid, scene_id, scene_ref FROM change_events
+                           WHERE event_uid GLOB 'uid-delete-*'"
+            ),
+            [
+                "uid-delete-0|∅|solo|",
+                "uid-delete-1|∅|in-chapter|",
+                "uid-delete-2|∅|in-child|",
+                "uid-delete-3|∅|∅|"
+            ],
+        );
+        assert!(hash_mismatches(&db).is_empty());
+        exec(&db, "COMMIT");
+    }
+}
+
+#[test]
+fn deleting_a_project_removes_its_change_events() {
+    let db = new_db();
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO tree_nodes (id, project_id, node_type)
+                        VALUES ('doomed', '{P}', 'scene')"
+        ),
+    );
+    append_events(&db, &[Some("doomed"), None], "project");
+    assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM change_events"), 2);
+    exec(&db, &format!("DELETE FROM projects WHERE id = '{P}'"));
+    assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM change_events"), 0);
+}
+
+#[test]
+fn scene_ref_is_ignored_for_live_scenes_and_kept_if_already_set_on_delete() {
     let db = new_db();
     create_scene(&db, "w1");
-    assert_eq!(hash_mismatches(&db), Vec::<i64>::new());
-    exec(&db, "DELETE FROM tree_nodes WHERE id = 'w1'");
+    let before = dump_sql(
+        &db,
+        "SELECT sequence FROM change_events WHERE scene_id = 'w1'",
+    );
+    assert_eq!(before.len(), 1);
+    exec(
+        &db,
+        "UPDATE change_events SET scene_ref = 'wrong' WHERE scene_id = 'w1'",
+    );
     assert!(
-        !hash_mismatches(&db).is_empty(),
-        "deleting a scene nulls change_events.scene_id and that is not repaired here"
+        hash_mismatches(&db).is_empty(),
+        "live scene_id takes precedence"
+    );
+    exec(&db, "DELETE FROM tree_nodes WHERE id = 'w1'");
+    assert_eq!(
+        dump_sql(
+            &db,
+            "SELECT sequence FROM change_events
+                              WHERE scene_id IS NULL AND scene_ref = 'wrong'"
+        ),
+        before
+    );
+    assert_eq!(
+        hash_mismatches(&db).len(),
+        1,
+        "the wrong backup is detected after deletion"
     );
 }
 
@@ -2137,7 +2216,13 @@ fn a_failed_body_restore_leaves_the_change_events_as_they_were() {
         seed_rich(&db);
         snapshot(&db, "S1");
         change_after_snapshot(&db, RestoreScope::Body);
-        let events = "SELECT rowid, event_uid, scene_id, hash FROM change_events";
+        // A scene the restore removes, so that the second UPDATE has a row to
+        // write into `scene_ref` before the later failure rolls it back.
+        create_scene(&db, "w-late");
+        let late_rows = "SELECT COUNT(*) FROM change_events WHERE scene_id = 'w-late'";
+        let late = scalar_i64(&db, late_rows);
+        assert!(late > 0, "the writer records the scene");
+        let events = "SELECT rowid, event_uid, scene_id, scene_ref, hash FROM change_events";
         let events_before = dump_sql(&db, events);
         let before = snapshot_all(&db);
         assert!(
@@ -2152,7 +2237,7 @@ fn a_failed_body_restore_leaves_the_change_events_as_they_were() {
         assert_eq!(
             events_before,
             dump_sql(&db, events),
-            "change_events (rowid, scene_id, hash) as they were after a failure at {target}"
+            "change_events (rowid, event_uid, scene_id, scene_ref, hash) after a failure at {target}"
         );
         assert_eq!(
             before,
@@ -2161,6 +2246,15 @@ fn a_failed_body_restore_leaves_the_change_events_as_they_were() {
         );
         let r = restore(&db, "r1", "S1", &[RestoreScope::Body]);
         assert!(!r.no_op, "the retry after a failure at {target}");
+        assert_eq!(
+            scalar_i64(
+                &db,
+                "SELECT COUNT(*) FROM change_events
+                  WHERE scene_id IS NULL AND scene_ref = 'w-late'"
+            ),
+            late,
+            "after the retry the removed scene is kept in scene_ref"
+        );
         assert_clean(&db, "after the retry");
     }
 }
