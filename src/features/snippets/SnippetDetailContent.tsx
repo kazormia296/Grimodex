@@ -88,6 +88,15 @@ import {
   type TimelapseOwnSaveCapture,
 } from "@/features/timelapse/documentCoverage";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
+import { useCenterBodyHandoff } from "@/features/codex/components/useCenterBodyHandoff";
+import {
+  isCenterBodyClaimed,
+  isCenterBodyTakenOver,
+  registerDetailBodySave,
+  subscribeCenterBodyClaims,
+} from "@/features/editor/centerBodyClaims";
+import { watchOpenedTabs } from "@/features/editor/centerOpenSaveFailure";
+import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 
 interface SnippetDetailContentProps {
   snippet: Snippet;
@@ -108,6 +117,9 @@ interface SnippetDetailContentProps {
 // Sentinel group index distinguishing this mini-editor from EditorPane (0/1)
 // and the Codex mini-editor (99) when broadcasting through sceneContentStore.
 const SNIPPET_MINI_GROUP = 98;
+
+/** 中央の後の読み直しで、手元の版より古い行を受けた時に読み直す回数。 */
+const MAX_BODY_RELOADS = 3;
 
 const SOURCE_ICON = {
   ai: Sparkles,
@@ -143,6 +155,13 @@ export function SnippetDetailContent({
   const editGenerationRef = useRef(0);
   const editorInstanceIdRef = useRef(createEditorInstanceId("snippet-mini"));
   const scheduleAutoSaveRef = useRef<() => void>(() => {});
+  /** 中央がこの本文を持つ間と、その後の読み直しまで true。受け渡しの hook が設定する。 */
+  const bodyBlockedRef = useRef(false);
+  /** 描画の値と、再描画の前の登録の両方を見る。 */
+  const isBodyBlockedNow = useCallback(
+    () => bodyBlockedRef.current || isCenterBodyClaimed("snippet", snippet.id),
+    [snippet.id],
+  );
   const documentKey = useMemo<DocumentKey>(
     () => ({ kind: "snippet", id: snippet.id }),
     [snippet.id],
@@ -313,7 +332,9 @@ export function SnippetDetailContent({
           transaction,
           authority: loadedTimelapseAuthorityRef.current,
           isApplyingExternalUpdate:
-            isApplyingExternalUpdate.current || unreadableRef.current,
+            isApplyingExternalUpdate.current ||
+            unreadableRef.current ||
+            isBodyBlockedNow(),
         });
       },
     },
@@ -389,12 +410,6 @@ export function SnippetDetailContent({
     loadedTimelapseInstanceKey === timelapseInstanceKey
       ? snippet.projectId
       : null;
-  useLicenseEditableSync(
-    editor,
-    unreadable,
-    loadedFenceDocumentKey,
-    loadedFenceProjectId,
-  );
   useCodexHighlight(editor, { skipMatchedIds: true });
   useTrashBinCapture(editor, { kind: "snippet", id: snippet.id });
 
@@ -430,7 +445,11 @@ export function SnippetDetailContent({
   useEffect(() => {
     if (!editor) return;
     const handleUpdate = () => {
-      if (isApplyingExternalUpdate.current || unreadableRef.current) {
+      if (
+        isApplyingExternalUpdate.current ||
+        unreadableRef.current ||
+        isBodyBlockedNow()
+      ) {
         return;
       }
       markDirty("content");
@@ -451,7 +470,14 @@ export function SnippetDetailContent({
     return () => {
       editor.off("update", handleUpdate);
     };
-  }, [documentKey, editor, unreadableRef, markDirty, snippet.id]);
+  }, [
+    documentKey,
+    editor,
+    unreadableRef,
+    markDirty,
+    snippet.id,
+    isBodyBlockedNow,
+  ]);
 
   // Receive live updates from the EditorPane snippet tab so typing there
   // shows up here in real time. Mirrors CodexContentEditor's pattern.
@@ -502,8 +528,11 @@ export function SnippetDetailContent({
       const saveGeneration = editGenerationRef.current;
       const saveTitle = titleDirtyRef.current;
       // 読めない本文の間は、editor の中身で原文を上書きしない。
+      // 中央が読んだ後は本文を書かない（中央が読む前の保存は通す）。
       const saveContent =
-        contentDirtyRef.current && !unreadableRef.current;
+        contentDirtyRef.current &&
+        !unreadableRef.current &&
+        !isCenterBodyTakenOver("snippet", snippetId);
       const titleSnapshot = titleRef.current.trim() || snippet.title;
       const data: Partial<{ title: string; content: string }> = {};
       if (saveTitle) data.title = titleSnapshot;
@@ -615,6 +644,85 @@ export function SnippetDetailContent({
   );
   scheduleAutoSaveRef.current = scheduleAutoSave;
 
+  /** 中央が DB を読む前の保存。本文が保存できなければ reject する。 */
+  const flushOwnDrafts = async () => {
+    try {
+      await flushAutoSave();
+    } catch (error) {
+      // 題だけの保存の失敗は、中央の本文を上書きしないので止めない。
+      if (contentDirtyRef.current) throw error;
+    }
+  };
+  const flushOwnDraftsRef = useRef(flushOwnDrafts);
+  flushOwnDraftsRef.current = flushOwnDrafts;
+  // 中央が読む前に待つ口。欄が外れた後の保存も、決着まで残る。useAutoSave より後に
+  // 宣言する（外れる時に、AutoSave の保存が先に始まる）。
+  useEffect(() => {
+    // この保存に失敗した中央が戻り方を決めるので、タブを開く操作を記録する。
+    watchOpenedTabs();
+    return registerDetailBodySave("snippet", snippet.id, () =>
+      flushOwnDraftsRef.current(),
+    );
+  }, [snippet.id]);
+
+  const { bodyReadOnly, openInCentralTab, bodyWriteBlocked } =
+    useCenterBodyHandoff({
+      kind: "snippet",
+      entryId: snippet.id,
+      center: "none",
+      reloadToken: externalReloadNonce,
+      flushOwnDrafts,
+      loadBodyAfterCenter: async () => {
+        // 手元の版より古い行は当てずに読み直す。
+        let latest: Awaited<ReturnType<typeof getSnippet>>;
+        for (let attempt = 1; ; attempt += 1) {
+          latest = await getSnippet(getCurrentProjectId(), snippet.id);
+          if (!latest || latest.version >= loadedVersionRef.current) break;
+          if (attempt === MAX_BODY_RELOADS) {
+            throw new Error("snippet stayed behind the editor version");
+          }
+        }
+        return () => {
+          // 書けていない本文の下書きがあれば残し、版も進めない（保存は衝突になる）。
+          if (!latest || !editor || editor.isDestroyed) return;
+          if (contentDirtyRef.current) return;
+          if (!titleDirtyRef.current) {
+            savedTitleRef.current = latest.title;
+            titleRef.current = latest.title;
+            setTitle(latest.title);
+            loadedVersionRef.current = latest.version;
+          } else if (latest.title === savedTitleRef.current) {
+            loadedVersionRef.current = latest.version;
+          }
+          reloadedContentRef.current = latest.content;
+          isApplyingExternalUpdate.current = true;
+          try {
+            applyDetailContent(editor, readDetailContent(latest.content));
+            resetEditorHistory(editor.view);
+          } finally {
+            isApplyingExternalUpdate.current = false;
+          }
+        };
+      },
+    });
+  bodyBlockedRef.current = bodyWriteBlocked;
+  useLicenseEditableSync(
+    editor,
+    unreadable || bodyReadOnly,
+    loadedFenceDocumentKey,
+    loadedFenceProjectId,
+  );
+  // 上の hook の反映は再描画の後。中央の登録は通知の中で入力を止める。戻すのは
+  // 描画の側（bodyReadOnly が外れて hook が同期する）で、ここでは戻さない。
+  useEffect(() => {
+    if (!editor) return;
+    return subscribeCenterBodyClaims(() => {
+      if (!editor.isDestroyed && isCenterBodyClaimed("snippet", snippet.id)) {
+        editor.setEditable(false, false);
+      }
+    });
+  }, [editor, snippet.id]);
+
   useEffect(() => {
     if (hasExternalConflict) pauseAutoSave();
     else resumeAutoSave();
@@ -630,7 +738,15 @@ export function SnippetDetailContent({
     resumeAutoSave();
     scheduleAutoSave();
     await flushAutoSave();
-  }, [flushAutoSave, resumeAutoSave, scheduleAutoSave, snippet.id]);
+    // 本文は中央が持つ。題を書き切った後に、中央に版を取り直させて保存させる。
+    if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+  }, [
+    documentKey,
+    flushAutoSave,
+    resumeAutoSave,
+    scheduleAutoSave,
+    snippet.id,
+  ]);
 
   const handleReload = useCallback(() => {
     cancelAutoSave();
@@ -852,6 +968,15 @@ export function SnippetDetailContent({
               {t("snippets.detail.openInEditor")}
             </button>
           </div>
+          {openInCentralTab && (
+            <p
+              role="status"
+              data-testid="snippet-body-center-notice"
+              className="mb-1 text-[11px] text-muted-foreground"
+            >
+              {t("codex.detail.bodyOpenInCentralEditor")}
+            </p>
+          )}
           <div
             className="rounded-md border border-input bg-background p-2"
             // contenteditable は spellcheck 属性を祖先から継承する

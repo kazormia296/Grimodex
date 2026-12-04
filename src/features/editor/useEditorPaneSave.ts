@@ -1,6 +1,8 @@
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
+import { getSnippet } from "@/features/snippets/api";
+import { getCodexEntry } from "@/features/codex/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEventVersion } from "@/features/chronicle/version";
 import { getSceneVersion } from "@/features/tree/api";
@@ -735,11 +737,13 @@ export function useEditorPaneSave({
     let persistedBinding = snapshot.binding;
     if (snapshot.binding.kind === "codex") {
       const binding = snapshot.binding;
+      // 一覧は検索や絞り込みで入れ替わる。無い時は保存先の版を読む。
       const version =
         binding.phaseId === null
-          ? useCodexStore
+          ? (useCodexStore
               .getState()
-              .entries.find((entry) => entry.id === binding.id)?.version
+              .entries.find((entry) => entry.id === binding.id)?.version ??
+            (await getCodexEntry(getCurrentProjectId(), binding.id))?.version)
           : usePhaseStore
               .getState()
               .phasesByEntry[
@@ -750,9 +754,13 @@ export function useEditorPaneSave({
       }
       persistedBinding = { ...binding, loadedVersion: version };
     } else if (snapshot.binding.kind === "snippet") {
-      const version = useSnippetStore
-        .getState()
-        .entries.find((entry) => entry.id === snapshot.binding.id)?.version;
+      // 断片パネルの絞り込みで一覧に無い時は、保存先の版を読む（詳細欄の帯の選択も
+      // ここへ届く）。
+      const version =
+        useSnippetStore
+          .getState()
+          .entries.find((entry) => entry.id === snapshot.binding.id)?.version ??
+        (await getSnippet(getCurrentProjectId(), snapshot.binding.id))?.version;
       if (version === undefined) {
         throw new Error(`Snippet '${snapshot.binding.id}' no longer exists`);
       }
@@ -781,12 +789,13 @@ export function useEditorPaneSave({
     schedule();
   }, [mutationGate, schedule, splitLineage]);
 
-  // Codex パネルの中央（standalone）と Codex のタブは、詳細欄の帯の選択も受ける。
+  // Codex パネルの中央（standalone）と Codex・断片のタブは、詳細欄の帯の選択も受ける。
   useEffect(() => {
     if (!activeLoadedDocumentKey) return;
     if (
       phaseIdOverride === undefined &&
-      activeLoadedDocumentKey.kind !== "codex"
+      activeLoadedDocumentKey.kind !== "codex" &&
+      activeLoadedDocumentKey.kind !== "snippet"
     ) {
       return;
     }

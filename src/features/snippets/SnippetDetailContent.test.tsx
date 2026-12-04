@@ -134,7 +134,11 @@ vi.mock("@/features/editor/editorStore", () => ({
 }));
 
 vi.mock("@/features/editor/tabStore", () => ({
-  useTabStore: { getState: () => ({ openSnippetTab: vi.fn() }) },
+  useTabStore: {
+    getState: () => ({ openSnippetTab: vi.fn() }),
+    // 中央を開くタブの記録（centerOpenSaveFailure）が購読する。
+    subscribe: () => () => {},
+  },
 }));
 
 vi.mock("@/features/tree/treeStore", () => ({
