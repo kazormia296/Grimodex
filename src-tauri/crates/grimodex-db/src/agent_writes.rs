@@ -871,7 +871,7 @@ fn validate_or_record_agent_field_authority_for_entity(
     paths: &[String],
     updated_at: &str,
     action: AgentFieldAuthorityAction,
-    exemption: Option<&EventWriteExemption<'_>>,
+    exemption: Option<&EventFieldOverride<'_>>,
 ) -> anyhow::Result<()> {
     let (check_legacy_value, record) = match action {
         AgentFieldAuthorityAction::Validate { check_legacy_value } => (check_legacy_value, false),
@@ -984,7 +984,7 @@ fn record_agent_field_authority(
     project_id: &str,
     event: &AppendChangeEvent,
     paths: &[String],
-    exemption: Option<&EventWriteExemption<'_>>,
+    exemption: Option<&EventFieldOverride<'_>>,
 ) -> anyhow::Result<()> {
     let Some(entity_type) = event.entity_type.as_deref() else {
         anyhow::ensure!(
@@ -1132,7 +1132,7 @@ fn append_agent_forward_change_result_in_tx(
     narrative_events: Option<Vec<NarrativeChangeEventInput>>,
     renderer_context: Option<&RendererCanonicalWriteContext>,
     author_paths: Option<&[String]>,
-    exemption: Option<&EventWriteExemption<'_>>,
+    exemption: Option<&EventFieldOverride<'_>>,
 ) -> anyhow::Result<AppendCanonicalNarrativeChangeResult> {
     let is_event_update = canonical_event.op_type == "event.update"
         && canonical_event.entity_type.as_deref() == Some("event");
@@ -1174,16 +1174,15 @@ fn append_agent_forward_change_result_in_tx(
         annotated
     } else if surface == Some("mcp") {
         // MCP is a standalone AI surface, so it cannot provide the renderer
-        // capability context. It still participates in field ownership: the
-        // preflight above protects human/locked fields and successful MCP
-        // writes must establish AI ownership for their changed paths.
+        // capability context. Record only the paths covered by the override
+        // as human-owned, including legacy paths without an authority row.
         let affected_authority_paths = affected_authority_paths();
         record_agent_field_authority(
             conn,
             project_id,
             canonical_event,
             &affected_authority_paths,
-            None,
+            exemption,
         )?;
         if matches!(
             canonical_event.op_type.as_str(),
@@ -1758,6 +1757,7 @@ fn event_create_request_hash(payload: &AgentEventCreatePayload) -> anyhow::Resul
         .as_deref()
         .map(normalize_prosemirror_for_idempotency);
     normalized.title = Some(normalized.title.unwrap_or_default());
+    // Keep the original fingerprint for requests saved before append-on-create.
     normalized.ordinal = Some(normalized.ordinal.unwrap_or_else(|| "a0".to_string()));
     normalized.precision = Some(normalized.precision.unwrap_or_else(|| "exact".to_string()));
     normalized.kind = Some(normalized.kind.unwrap_or_else(|| "generic".to_string()));
@@ -1945,10 +1945,12 @@ fn existing_request_result(
     request_id: &str,
     request_hash: &str,
     conflict_marker: &str,
+    surface: Option<&str>,
 ) -> anyhow::Result<Option<AgentWriteResult>> {
     let row = conn
         .query_row(
-            "SELECT uj.entity_id, uj.result_version, uj.change_event_uid, ce.payload
+            "SELECT uj.surface, uj.entity_id, uj.result_version,
+                    uj.change_event_uid, ce.payload
              FROM undo_journal uj
              LEFT JOIN change_events ce
                ON ce.project_id = uj.project_id
@@ -1958,16 +1960,20 @@ fn existing_request_result(
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((entity_id, version, change_event_uid, event_payload)) = row else {
+    let Some((journal_surface, entity_id, version, change_event_uid, event_payload)) = row else {
         return Ok(None);
     };
+    if surface == Some("mcp") && journal_surface != "mcp" {
+        anyhow::bail!("{conflict_marker}: request id reused with different payload");
+    }
     let stored_hash = event_payload
         .as_deref()
         .map(request_hash_from_change_payload)
@@ -1984,6 +1990,35 @@ fn existing_request_result(
         change_event_uid,
         undo_journal_id: request_id.to_string(),
     }))
+}
+
+fn ensure_mcp_replay_surface(
+    conn: &rusqlite::Connection,
+    response: &Value,
+    surface: Option<&str>,
+    conflict_marker: &str,
+) -> anyhow::Result<()> {
+    if surface != Some("mcp") {
+        return Ok(());
+    }
+    let conflict = || {
+        anyhow::anyhow!("{conflict_marker}: request id reused with different payload")
+    };
+    let Some(undo_journal_id) = response.get("undoJournalId").and_then(Value::as_str) else {
+        return Err(conflict());
+    };
+    let journal_surface = conn
+        .query_row(
+            "SELECT surface FROM undo_journal WHERE id = ?1",
+            rusqlite::params![undo_journal_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    anyhow::ensure!(
+        journal_surface.as_deref() == Some("mcp"),
+        "{conflict_marker}: request id reused with different payload"
+    );
+    Ok(())
 }
 
 const LANE_SUMMARY_MODEL: &str = "__lane_summary__";
@@ -2021,6 +2056,12 @@ fn merge_codex_authorship_spans(
         chat_msg_id,
         trace_id,
     } = merge;
+    for span in spans {
+        anyhow::ensure!(
+            0 <= span.from_pos && span.from_pos <= span.to_pos,
+            "codex authorship span must satisfy 0 <= fromPos <= toPos"
+        );
+    }
     if update_summary && update_content {
         conn.execute(
             "DELETE FROM authorship_spans WHERE codex_entry_id = ?1",
@@ -2170,6 +2211,7 @@ fn validate_codex_parent_in_project(
     project_id: &str,
     entry_id: &str,
     parent_id: Option<&str>,
+    current_parent_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let Some(parent_id) = parent_id else {
         return Ok(());
@@ -2187,6 +2229,29 @@ fn validate_codex_parent_in_project(
         found == 1,
         "codex parent '{parent_id}' is not found in project '{project_id}'"
     );
+    // Preserve edits to other fields when the existing parent link is unchanged.
+    if Some(parent_id) == current_parent_id {
+        return Ok(());
+    }
+
+    let mut next_parent =
+        conn.prepare_cached("SELECT parent_id FROM codex_entries WHERE id = ?1")?;
+    let mut visited = std::collections::HashSet::new();
+    let mut ancestor = Some(parent_id.to_owned());
+    while let Some(id) = ancestor {
+        anyhow::ensure!(
+            id != entry_id,
+            "codex parent '{parent_id}' would create a cycle for entry '{entry_id}'"
+        );
+        if visited.contains(&id) {
+            break;
+        }
+        ancestor = next_parent
+            .query_row([&id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        visited.insert(id);
+    }
     Ok(())
 }
 
@@ -2196,7 +2261,7 @@ pub(crate) fn apply_codex_entry_create_in_tx(
     input: CodexEntryCreateTxInput<'_>,
 ) -> anyhow::Result<CodexEntryCreateTxResult> {
     let parent_id = normalize_codex_parent_id(input.parent_id);
-    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, parent_id)?;
+    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, parent_id, None)?;
     conn.execute(
         "INSERT INTO codex_entries
          (id, project_id, type, name, aliases, excluded_aliases, readings,
@@ -2414,7 +2479,13 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
         Some(parent_id) => parent_id,
         None => current_parent_id,
     };
-    validate_codex_parent_in_project(conn, input.project_id, input.entry_id, effective_parent_id)?;
+    validate_codex_parent_in_project(
+        conn,
+        input.project_id,
+        input.entry_id,
+        effective_parent_id,
+        current_parent_id,
+    )?;
 
     let current_summary: Option<String> = conn.query_row(
         "SELECT summary FROM codex_entries WHERE id = ?1 AND project_id = ?2",
@@ -2640,6 +2711,12 @@ struct CodexDeleteCascadeSnapshot {
     details: Vec<Value>,
     tags: Vec<Value>,
     children: Vec<Value>,
+    /// 台帳（change feed）に出す phase の写し。`phase.create`／`phase.update` が台帳に残す形
+    /// （`collect_phase_snapshot`。`detailOverrides` を含む）。`phases` は journal のための写しで
+    /// `detailOverrides` を持たないため、台帳の before にそのまま使うと digest が食い違う。
+    /// journal には入れない（Undo が保存する内容は増やさない）。
+    #[serde(skip)]
+    phase_feed: Vec<Value>,
 }
 
 fn codex_delete_journal_snapshot(entry: Value, cascade: CodexDeleteCascadeSnapshot) -> Value {
@@ -2895,9 +2972,12 @@ fn codex_delete_cascade_restore_feed_events(
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Codex phase restore snapshot has no id"))?;
+        // 戻した行の実際の状態から作る。journal の写し（detailOverrides を持たない）の digest だと、
+        // 戻した後の最初の phase.update の before と食い違う。
+        let after = crate::narrative_extraction::collect_phase_snapshot(conn, id)?;
         events.push(restored_cascade_event(
             json!({ "kind": "codex-phase", "phaseId": id }),
-            phase,
+            &after,
             "metadata",
             vec!["/".to_string()],
         )?);
@@ -3061,12 +3141,23 @@ fn collect_codex_delete_cascade_snapshot(
         .into_iter()
         .map(|child_id| collect_codex_entry_snapshot(conn, &child_id))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let phase_feed = phases
+        .iter()
+        .map(|phase| {
+            let id = phase
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("Codex phase cascade snapshot has no id"))?;
+            crate::narrative_extraction::collect_phase_snapshot(conn, id)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     Ok(CodexDeleteCascadeSnapshot {
         relations,
         phases,
         details,
         tags,
         children,
+        phase_feed,
     })
 }
 
@@ -3111,7 +3202,13 @@ fn codex_delete_cascade_feed_events(
             vec!["/".to_string()],
         )?);
     }
-    for phase in &snapshot.phases {
+    // 台帳の before は、phase.create／phase.update が残した after と同じ形でなければ、
+    // 次の事象が NARRATIVE_CHANGE_FEED_DISCONTINUITY で拒否される。
+    anyhow::ensure!(
+        snapshot.phase_feed.len() == snapshot.phases.len(),
+        "Codex phase cascade snapshot has no feed form"
+    );
+    for phase in &snapshot.phase_feed {
         let id = phase
             .get("id")
             .and_then(Value::as_str)
@@ -3483,6 +3580,7 @@ fn agent_codex_create_internal(
                     request_id,
                     &request_hash,
                     "AGENT_CODEX_CREATE_IDEMPOTENCY_CONFLICT",
+                    surface.as_deref(),
                 )? {
                     return Ok(existing);
                 }
@@ -3684,6 +3782,12 @@ fn agent_codex_update_internal(
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
+                    ensure_mcp_replay_surface(
+                        conn,
+                        &existing,
+                        payload.surface.as_deref(),
+                        request.conflict_marker,
+                    )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
@@ -4279,6 +4383,7 @@ fn agent_snippet_create_with_surface_and_renderer_context(
                     request_id,
                     &request_hash,
                     "AGENT_SNIPPET_CREATE_IDEMPOTENCY_CONFLICT",
+                    Some(surface),
                 )? {
                     return Ok(existing);
                 }
@@ -6234,25 +6339,43 @@ fn deserialize_event_update_approval<'de, D: serde::Deserializer<'de>>(
     AgentEventUpdateApproval::deserialize(deserializer).map(Some)
 }
 
-enum EventWriteExemption<'a> {
+pub enum EventWriteExemption<'a> {
+    #[non_exhaustive]
     Approved(&'a AgentEventUpdateApproval),
+    McpNoApproval {
+        project_id: String,
+    },
 }
 
 impl EventWriteExemption<'_> {
-    fn applies_to(&self, operation: &str, entity_type: &str) -> bool {
-        let Self::Approved(approval) = self;
-        operation == approval.operation && entity_type == "event"
+    fn matches_mcp_project(&self, project_id: &str) -> bool {
+        matches!(self, Self::McpNoApproval { project_id: pinned } if pinned == project_id)
     }
+}
 
+struct EventFieldOverride<'a> {
+    exemption: &'a EventWriteExemption<'a>,
+    mcp_paths: &'a [String],
+}
+
+impl EventFieldOverride<'_> {
     fn covers(&self, project_id: &str, entity_type: &str, entity_id: &str, path: &str) -> bool {
-        let Self::Approved(approval) = self;
-        self.applies_to("event.update", entity_type)
-            && approval.project_id == project_id
-            && approval.event_id == entity_id
-            && approval
-                .approved_paths
-                .iter()
-                .any(|field| field.path == path)
+        entity_type == "event"
+            && match self.exemption {
+                EventWriteExemption::Approved(approved) => {
+                    approved.operation == "event.update"
+                        && approved.project_id == project_id
+                        && approved.event_id == entity_id
+                        && approved
+                            .approved_paths
+                            .iter()
+                            .any(|field| field.path == path)
+                }
+                exemption => {
+                    exemption.matches_mcp_project(project_id)
+                        && self.mcp_paths.iter().any(|field| field == path)
+                }
+            }
     }
 }
 
@@ -8016,6 +8139,10 @@ fn apply_event_redo_in_tx(
     }
 }
 
+fn codex_not_found_message(codex_id: &str, project_id: &str) -> String {
+    format!("codex entry '{codex_id}' not found in project '{project_id}'")
+}
+
 /// Verify a codex entry belongs to `project_id`; bail otherwise. Prevents a
 /// caller (AI agent / MCP / renderer) from planting a cross-project row in
 /// `event_participants` — a project-A event pointing at a project-B codex entry.
@@ -8032,21 +8159,47 @@ fn ensure_codex_in_project(
         |r| r.get(0),
     )?;
     if ok == 0 {
-        anyhow::bail!("codex entry '{codex_id}' not found in project '{project_id}'");
+        anyhow::bail!("{}", codex_not_found_message(codex_id, project_id));
     }
     Ok(())
 }
 
-/// Verify a scene tree-node belongs to `project_id`; bail otherwise. Prevents a
-/// caller from planting a cross-project row in `scene_events` — a project-A event
-/// linked to a project-B scene. Mirrors `agent_scene_event_mutate_impl`'s guard.
+fn ensure_codex_referenceable(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    codex_id: &str,
+    surface: Option<&str>,
+) -> anyhow::Result<()> {
+    ensure_codex_in_project(conn, project_id, codex_id)?;
+    if surface == Some("mcp") {
+        let hidden_sql = codex_entry_hidden_for_surface_sql(Some("mcp"));
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM codex_entries c WHERE c.id = ?1 AND c.project_id = ?2 AND ({hidden_sql}))"
+        );
+        let hidden: bool = conn.query_row(
+            &sql,
+            rusqlite::params![codex_id, project_id],
+            |row| row.get(0),
+        )?;
+        if hidden {
+            anyhow::bail!("{}", codex_not_found_message(codex_id, project_id));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `scene_id` is a scene tree-node (`node_type = 'scene'`) belonging to
+/// `project_id`; bail otherwise. Prevents a caller from planting a cross-project
+/// row in `scene_events` — a project-A event linked to a project-B scene — and
+/// from anchoring an event on a folder or other non-scene node of the same
+/// project. Mirrors `agent_scene_event_mutate_impl`'s guard.
 fn ensure_scene_in_project(
     conn: &rusqlite::Connection,
     project_id: &str,
     scene_id: &str,
 ) -> anyhow::Result<()> {
     let ok: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+        "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
         rusqlite::params![scene_id, project_id],
         |r| r.get(0),
     )?;
@@ -8145,10 +8298,10 @@ pub(crate) fn apply_event_create_in_tx(
         end: canonical_end,
     })?;
     if let Some(codex_id) = input.primary_codex_id {
-        ensure_codex_in_project(conn, input.project_id, codex_id)?;
+        ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
     }
     if let Some(codex_id) = input.location_codex_id {
-        ensure_codex_in_project(conn, input.project_id, codex_id)?;
+        ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
     }
     if let Some(scene_id) = input.reveal_scene_id {
         ensure_scene_in_project(conn, input.project_id, scene_id)?;
@@ -8189,10 +8342,11 @@ pub(crate) fn apply_event_create_in_tx(
         // Scope guard: reject participants from another project so the
         // event↔codex link can never cross the project boundary. The
         // transaction rolls back the already-inserted event row on bail.
-        ensure_codex_in_project(conn, input.project_id, codex_id)?;
+        ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
     }
     for scene_id in input.scene_ids {
-        // Scope guard: reject scenes from another project (see above).
+        // Scope guard: reject scenes from another project and non-scene nodes
+        // (see above).
         ensure_scene_in_project(conn, input.project_id, scene_id)?;
     }
     let participant_rows: Vec<(&str, Option<&str>)> = input
@@ -8297,7 +8451,6 @@ pub fn agent_event_create_with_authority_impl(
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     let title = payload.title.clone().unwrap_or_default();
-    let ordinal = payload.ordinal.clone().unwrap_or_else(|| "a0".to_string());
     let precision = payload
         .precision
         .clone()
@@ -8334,11 +8487,19 @@ pub fn agent_event_create_with_authority_impl(
                 &request_id,
                 &request_hash,
                 "AGENT_EVENT_CREATE_IDEMPOTENCY_CONFLICT",
+                payload.surface.as_deref(),
             )? {
                 return Ok(existing);
             }
             // 再送は保存済みの結果を返す。日時の必須化（CED/1 の N3）は新しい作成にだけ当てる。
             require_event_date(payload.start_time, &start_granularity)?;
+            let ordinal = match payload.ordinal.as_deref() {
+                Some(ordinal) => ordinal.to_string(),
+                None => crate::narrative_extraction::next_project_event_ordinal(
+                    conn,
+                    &payload.project_id,
+                )?,
+            };
 
             let created = apply_event_create_in_tx(
                 conn,
@@ -8419,18 +8580,33 @@ pub fn agent_event_create_with_authority_impl(
 }
 
 /// surface ごとの「AI から伏せる人物」の判定（WHERE 句の断片。`codex_entries c` を指す）。
-/// アプリ内の AI（`in-app-agent`・省略時＝旧経路）は、Phase が場面ごとに解決されるので base の
-/// `hidden` だけ。それ以外の AI の surface（MCP・未知の値）は、場面を解決できないので、
-/// MCP の読みと同じ「base が hidden、または hidden の Phase がある」（強い方）に倒す。
+/// - アプリ内の AI（`in-app-agent`・省略時＝旧経路）は、Phase が場面ごとに解決されるので base の
+///   `hidden` だけ。
+/// - MCP は、場面を解決できないので、MCP の読み（`grimodex-mcp` の `CODEX_VISIBLE_WITHOUT_SCENE`）と
+///   同じ条件の否定：base が許可値（always・mentioned・suppress）でない、または hidden でない
+///   不明な値の override を持つ Phase がある。hidden の Phase はその内容だけを隠し、項目は
+///   伏せない（DR-PHC-1・DR-PHC-5。MCP の読みで見える人物を、書き込みだけが伏せ続けない）。
+/// - 未知の surface は、この判定を持たないので、従来どおり強い方（base が hidden、または hidden の
+///   Phase がある）に倒す。
+///
 /// 作者の surface（`manual`・`import`）は、呼び出し側が判定しない。
 fn codex_entry_hidden_for_surface_sql(surface: Option<&str>) -> &'static str {
-    if matches!(surface, None | Some("in-app-agent")) {
-        "c.context_mode = 'hidden'"
-    } else {
-        "c.context_mode = 'hidden' OR EXISTS (
-            SELECT 1 FROM codex_entry_phases p
-            WHERE p.entry_id = c.id AND p.context_mode_override = 'hidden'
-        )"
+    match surface {
+        None | Some("in-app-agent") => "c.context_mode = 'hidden'",
+        Some("mcp") => {
+            "NOT COALESCE(c.context_mode IN ('always', 'mentioned', 'suppress'), 0) OR EXISTS (
+                SELECT 1 FROM codex_entry_phases p
+                WHERE p.entry_id = c.id
+                  AND p.context_mode_override IS NOT NULL
+                  AND p.context_mode_override NOT IN ('always', 'mentioned', 'suppress', 'hidden')
+            )"
+        }
+        Some(_) => {
+            "c.context_mode = 'hidden' OR EXISTS (
+                SELECT 1 FROM codex_entry_phases p
+                WHERE p.entry_id = c.id AND p.context_mode_override = 'hidden'
+            )"
+        }
     }
 }
 
@@ -8438,19 +8614,21 @@ pub fn agent_event_update_impl(
     db: &Database,
     payload: AgentEventUpdatePayload,
 ) -> anyhow::Result<Value> {
-    agent_event_update_with_request_impl(db, payload, None)
+    agent_event_update_with_request_impl(db, payload, None, None)
 }
 
 pub fn agent_event_update_with_request_impl(
     db: &Database,
     payload: AgentEventUpdatePayload,
     request_id: Option<&str>,
+    mcp_exemption: Option<&EventWriteExemption<'_>>,
 ) -> anyhow::Result<Value> {
     agent_event_update_with_request_and_authority_impl(
         db,
         payload,
         request_id,
         None,
+        mcp_exemption,
         AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,
     )
 }
@@ -8466,6 +8644,7 @@ pub fn agent_event_update_with_authority_impl(
         payload,
         Some(&request_id),
         Some(context),
+        None,
         AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED,
     )
 }
@@ -8862,12 +9041,22 @@ fn validate_event_update_references(
     // existing explicit "clear to NULL" convention.
     if let Some(codex_id) = payload.primary_codex_id.as_deref() {
         if !codex_id.is_empty() {
-            ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
+            ensure_codex_referenceable(
+                conn,
+                &payload.project_id,
+                codex_id,
+                payload.surface.as_deref(),
+            )?;
         }
     }
     if let Some(codex_id) = payload.location_codex_id.as_deref() {
         if !codex_id.is_empty() {
-            ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
+            ensure_codex_referenceable(
+                conn,
+                &payload.project_id,
+                codex_id,
+                payload.surface.as_deref(),
+            )?;
         }
     }
     if let Some(scene_id) = payload.reveal_scene_id.as_deref() {
@@ -8929,6 +9118,7 @@ fn agent_event_update_with_request_and_authority_impl(
     payload: AgentEventUpdatePayload,
     request_id: Option<&str>,
     renderer_context: Option<RendererCanonicalWriteContext>,
+    mcp_exemption: Option<&EventWriteExemption<'_>>,
     approval_enabled: bool,
 ) -> anyhow::Result<Value> {
     let approval = payload.human_approval.as_ref();
@@ -8947,6 +9137,12 @@ fn agent_event_update_with_request_and_authority_impl(
         .as_ref()
         .is_some_and(|context| context.authority_route == "interactive-agent-command");
     let is_mcp = renderer_context.is_none() && payload.surface.as_deref() == Some("mcp");
+    anyhow::ensure!(
+        mcp_exemption.is_none_or(|exemption| {
+            is_mcp && exemption.matches_mcp_project(&payload.project_id)
+        }),
+        "NEX_FIELD_AUTHORITY_DENIED: MCP event update exemption binding mismatch"
+    );
 
     let request_hash = request_id
         .map(|_| event_update_request_hash(&payload))
@@ -8992,6 +9188,12 @@ fn agent_event_update_with_request_and_authority_impl(
             }
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
+                    ensure_mcp_replay_surface(
+                        conn,
+                        &existing,
+                        payload.surface.as_deref(),
+                        request.conflict_marker,
+                    )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
@@ -9089,7 +9291,12 @@ fn agent_event_update_with_request_and_authority_impl(
                 );
                 anyhow::bail!("NEX_EVENT_UPDATE_NO_CHANGE: event update must change at least one field");
             }
-            let exemption = if is_interactive {
+            // An MCP call without an exemption (an all-projects connection) is refused on the
+            // same author fields, including the reveal Scene of an author event (F1, M2).
+            let (approved, mcp_override_paths) = if is_interactive
+                || mcp_exemption.is_some()
+                || payload.surface.as_deref() == Some("mcp")
+            {
                 let touched: Vec<_> = authority_paths
                     .iter()
                     .map(|path| AgentEventWriteProbeField {
@@ -9108,18 +9315,28 @@ fn agent_event_update_with_request_and_authority_impl(
                             && approval.approved_paths.iter().all(|field| touched.contains(field)),
                         "NEX_FIELD_AUTHORITY_DENIED: event update approval does not cover the required fields"
                     );
-                    Some(EventWriteExemption::Approved(approval))
+                    (Some(EventWriteExemption::Approved(approval)), Vec::new())
+                } else if mcp_exemption.is_some() {
+                    let paths = required.into_iter().map(|field| field.path).collect();
+                    (None, paths)
                 } else {
                     anyhow::ensure!(
                         required.is_empty(),
                         "NEX_FIELD_AUTHORITY_DENIED: event update touches a human-owned field"
                     );
-                    None
+                    (None, Vec::new())
                 }
             } else {
-                None
+                (None, Vec::new())
             };
-            if is_interactive {
+            let exemption = approved
+                .as_ref()
+                .or(mcp_exemption)
+                .map(|exemption| EventFieldOverride {
+                    exemption,
+                    mcp_paths: &mcp_override_paths,
+                });
+            if is_interactive || exemption.is_some() {
                 validate_or_record_agent_field_authority_for_entity(
                     conn, &payload.project_id, "event", &payload.event_id, &authority_paths,
                     &now, AgentFieldAuthorityAction::Validate { check_legacy_value: true },
@@ -9176,6 +9393,11 @@ fn agent_event_update_with_request_and_authority_impl(
                 },
             )?;
 
+            let mut canonical_payload = json!({ "fields": fields });
+            if !mcp_override_paths.is_empty() {
+                canonical_payload["humanFieldOverride"] = json!("mcp-no-approval");
+                canonical_payload["paths"] = json!(mcp_override_paths);
+            }
             let canonical_event = AppendChangeEvent {
                 event_uid: event_uid.clone(),
                 scene_id: None,
@@ -9183,7 +9405,7 @@ fn agent_event_update_with_request_and_authority_impl(
                 op_type: "event.update".to_string(),
                 entity_type: Some("event".to_string()),
                 entity_id: Some(payload.event_id.clone()),
-                payload: json!({ "fields": fields }).to_string(),
+                payload: canonical_payload.to_string(),
                 timestamp,
             };
             let append_change = || {
@@ -9202,8 +9424,8 @@ fn agent_event_update_with_request_and_authority_impl(
                     exemption.as_ref(),
                 )
             };
-            match (exemption.as_ref(), renderer_context.as_ref()) {
-                (Some(EventWriteExemption::Approved(approval)), Some(context)) => {
+            match (approval, renderer_context.as_ref()) {
+                (Some(approval), Some(context)) => {
                     // 検証を通った承認だけを、Native が文脈に足す。renderer の文脈は型を通すので、
                     // この欄を持ち込めない。変更記録の最後の段が authorityEvidence に写す（R1）。
                     let mut authority = serde_json::to_value(context)?;
@@ -9368,6 +9590,12 @@ fn agent_event_delete_with_request_and_authority_impl(
         let result = (|| -> anyhow::Result<AgentWriteResult> {
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
+                    ensure_mcp_replay_surface(
+                        conn,
+                        &existing,
+                        payload.surface.as_deref(),
+                        request.conflict_marker,
+                    )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
@@ -9643,6 +9871,12 @@ fn agent_event_set_participants_with_request_and_authority_impl(
 
             if let Some(request) = request.as_ref() {
                 if let Some(existing) = load_idempotent_response(conn, request)? {
+                    ensure_mcp_replay_surface(
+                        conn,
+                        &existing,
+                        payload.surface.as_deref(),
+                        request.conflict_marker,
+                    )?;
                     return serde_json::from_value(existing).map_err(Into::into);
                 }
             }
@@ -9749,7 +9983,12 @@ fn agent_event_set_participants_with_request_and_authority_impl(
                 // Scope guard: the event is already confirmed in this project
                 // above, but each participant must be too — otherwise a P1 event
                 // could be linked to a P2 codex entry. Bail rolls back the tx.
-                ensure_codex_in_project(conn, &payload.project_id, codex_id)?;
+                ensure_codex_referenceable(
+                    conn,
+                    &payload.project_id,
+                    codex_id,
+                    payload.surface.as_deref(),
+                )?;
             }
             let mut participant_rows: Vec<(&str, Option<&str>)> = payload
                 .codex_entry_ids
@@ -9905,6 +10144,7 @@ pub fn agent_scene_event_mutate_with_authority_impl(
                 &payload.request_id,
                 &request_hash,
                 "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+                payload.surface.as_deref(),
             )?;
             if existing_request.is_none() {
                 ensure_event_writable_for_surface(
@@ -9914,9 +10154,16 @@ pub fn agent_scene_event_mutate_with_authority_impl(
                     payload.surface.as_deref(),
                 )?;
             }
+            // A new link requires a scene. Unlinking only requires the project
+            // scope, so that associations with non-scene nodes written by
+            // earlier versions can still be removed. A replay of an applied
+            // request writes nothing and is checked against its stored result
+            // below.
+            let require_scene = link && existing_request.is_none();
             let scene_ok: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
-                rusqlite::params![payload.scene_id, payload.project_id],
+                "SELECT COUNT(*) FROM tree_nodes
+                 WHERE id = ?1 AND project_id = ?2 AND (node_type = 'scene' OR ?3)",
+                rusqlite::params![payload.scene_id, payload.project_id, !require_scene],
                 |r| r.get(0),
             )?;
             if scene_ok == 0 {
@@ -10182,6 +10429,7 @@ pub fn agent_scene_event_link_batch_with_authority_impl(
                 &payload.request_id,
                 &request_hash,
                 "AGENT_SCENE_EVENT_LINK_BATCH_IDEMPOTENCY_CONFLICT",
+                payload.surface.as_deref(),
             )?;
             if existing_request.is_none() {
                 ensure_event_writable_for_surface(
@@ -10406,6 +10654,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
                 &payload.request_id,
                 &request_hash,
                 "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+                payload.surface.as_deref(),
             )?;
             if payload.cause_event_id == payload.effect_event_id {
                 anyhow::bail!("self-loop event relation forbidden");
@@ -12869,6 +13118,319 @@ mod tests {
         context
     }
 
+    /// 通常の writer で作った phase の変更（台帳の連続性の試験で使う）。
+    fn writer_phase_mutation(
+        project_id: &str,
+        operation: &str,
+        request: &str,
+        phase_id: &str,
+        extra: Value,
+    ) -> crate::codex_writes::AgentCodexMutationPayload {
+        let mut fields = json!({
+            "operation": operation,
+            "projectId": project_id,
+            "requestId": request,
+            "sessionId": "writer-phase-session",
+            "eventUid": format!("{request}-event"),
+            "origin": "human",
+            "surface": "manual",
+            "phaseId": phase_id,
+        });
+        for (key, value) in extra.as_object().expect("extra fields") {
+            fields[key] = value.clone();
+        }
+        serde_json::from_value(fields).expect("phase mutation payload")
+    }
+
+    /// 項目に、hidden で、値（detailOverrides）を持つ phase を、writer（phase.create）で作る。
+    /// 台帳の before／after に値が入る形なので、「空の detailOverrides を足しただけ」の実装は通らない。
+    fn seed_hidden_writer_phase_with_value(
+        db: &Database,
+        project_id: &str,
+        entry_id: &str,
+        phase_id: &str,
+    ) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+                 VALUES (?1, ?2, 'character', 'Fact')",
+                rusqlite::params![format!("{phase_id}-definition"), project_id],
+            )?;
+            Ok(())
+        })
+        .expect("seed a detail definition");
+        crate::codex_writes::agent_codex_mutate_impl(
+            db,
+            writer_phase_mutation(
+                project_id,
+                "phase.create",
+                &format!("{phase_id}-create"),
+                phase_id,
+                json!({
+                    "entryId": entry_id,
+                    "label": "Before",
+                    "contextModeOverride": "hidden",
+                    "detailOverrides": [
+                        { "definitionId": format!("{phase_id}-definition"), "value": "secret" }
+                    ],
+                }),
+            ),
+        )
+        .expect("the writer creates a hidden phase with a value");
+    }
+
+    /// 通常の writer（phase.create）で作った phase を持つ項目の削除と、Undo での復元が、台帳の連続性を
+    /// 切らないこと。削除の before と、戻した後の after が、phase.create／phase.update が台帳に残す形
+    /// （detailOverrides を含む）と同じでなければ、次の事象が NARRATIVE_CHANGE_FEED_DISCONTINUITY で拒否される。
+    /// 上の試験は phase を SQL で直接入れるため、先行する台帳の事象が無く、この連続性の検査を欠いていた。
+    #[test]
+    fn codex_delete_and_undo_chain_with_a_phase_the_writer_created() {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "chain-root", "Root", 4);
+        grant_agent_codex_authority(&db, &project_id, "chain-root");
+        seed_hidden_writer_phase_with_value(&db, &project_id, "chain-root", "chain-phase");
+
+        let result = renderer_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: project_id.clone(),
+                session_id: "chain-delete-session".to_string(),
+                surface: Some("manual".to_string()),
+                entry_id: "chain-root".to_string(),
+                base_version: 1,
+            },
+            {
+                let mut context =
+                    renderer_agent_context("chain-delete-request", "chain-delete-event");
+                context.canonical_payload = Some(json!({ "name": "Root", "type": "character" }));
+                context
+            },
+        )
+        .expect("an entry with a writer-created phase must delete");
+        let transaction_id = result["maintenanceTransactionId"]
+            .as_str()
+            .expect("maintenance transaction id");
+        let delete_journal_id = result["undoJournalId"]
+            .as_str()
+            .expect("delete Undo Journal id")
+            .to_string();
+
+        let mut restore_payload =
+            tracked_codex_create_payload(&project_id, "chain-root", "stale renderer copy", 1);
+        restore_payload.request_id = None;
+        restore_payload.session_id = "chain-restore-session".to_string();
+        restore_payload.surface = Some("manual".to_string());
+        let restore_context = RendererCanonicalWriteContext {
+            request_id: "chain-restore-request".to_string(),
+            event_uid: "chain-restore-event".to_string(),
+            authority_session_id: None,
+            origin: NarrativeChangeOrigin::Undo,
+            authority_route: "history-replay".to_string(),
+            caller: "history-controller".to_string(),
+            controls: renderer_authority_fields("history-replay", "history-controller").2,
+            provenance: None,
+            writes_authority_protected_field: false,
+            original_transaction_id: Some(transaction_id.to_string()),
+            undo_journal_id: Some(delete_journal_id),
+            context_mode: None,
+            icon: None,
+            children_budget: None,
+            notes: None,
+            canonical_payload: None,
+        };
+        renderer_codex_create_impl(&db, restore_payload, restore_context)
+            .expect("restore the Codex delete cascade");
+
+        // 戻した phase の最初の更新が、台帳の連続性で拒否されない。
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project_id,
+                "phase.update",
+                "chain-update",
+                "chain-phase",
+                json!({ "baseVersion": 0, "label": "After" }),
+            ),
+        )
+        .expect("the restored phase must update without a feed discontinuity");
+        let state: (String, Option<String>, i64) = db
+            .with_conn(|conn| {
+                let phase: (String, Option<String>) = conn.query_row(
+                    "SELECT label, context_mode_override FROM codex_entry_phases
+                      WHERE id = 'chain-phase'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let values: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM codex_phase_detail_overrides
+                      WHERE phase_id = 'chain-phase'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((phase.0, phase.1, values))
+            })
+            .expect("read the restored phase");
+        assert_eq!(state.0, "After");
+        // hidden の印は Undo の復元でも保たれる。
+        assert_eq!(state.1.as_deref(), Some("hidden"));
+        // 既存の制限：Undo の journal は phase ごとの値を持たないので、値は戻らない（この修正の範囲外）。
+        assert_eq!(state.2, 0);
+    }
+
+    /// journal の undo／redo（AI の削除の取り消しと、やり直し）でも、writer で作った phase の台帳が切れない。
+    /// redo の before は、復元した行から集める。その復元の after が行の実際の状態と同じでなければ、
+    /// 2 回目の削除が DISCONTINUITY で拒否される。
+    #[test]
+    fn codex_journal_undo_and_redo_chain_with_a_phase_the_writer_created() {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "journal-root", "Root", 4);
+        seed_hidden_writer_phase_with_value(&db, &project_id, "journal-root", "journal-phase");
+        let deleted = agent_codex_delete_impl(
+            &db,
+            AgentCodexDeletePayload {
+                project_id: project_id.clone(),
+                session_id: "journal-session".to_string(),
+                surface: None,
+                entry_id: "journal-root".to_string(),
+                base_version: 1,
+            },
+        )
+        .expect("the Agent deletes an entry with a writer-created phase");
+        let journal = deleted["undoJournalId"]
+            .as_str()
+            .expect("delete journal")
+            .to_string();
+
+        agent_undo_journal_impl(&db, undo_payload(&project_id, &journal, "undo"))
+            .expect("undo the delete");
+        agent_undo_journal_impl(&db, undo_payload(&project_id, &journal, "redo"))
+            .expect("redo the delete, whose before chains from the restored phase");
+        agent_undo_journal_impl(&db, undo_payload(&project_id, &journal, "undo"))
+            .expect("undo the delete again");
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project_id,
+                "phase.update",
+                "journal-update",
+                "journal-phase",
+                json!({ "baseVersion": 0, "label": "After" }),
+            ),
+        )
+        .expect("the restored phase must update without a feed discontinuity");
+    }
+
+    /// 項目を renderer 経由で削除する（phase を持つ項目の削除が台帳の連続性で拒否されないことの確認用）。
+    fn delete_entry_through_the_renderer(
+        db: &Database,
+        project_id: &str,
+        entry_id: &str,
+        request: &str,
+    ) -> anyhow::Result<Value> {
+        let mut context = renderer_agent_context(request, &format!("{request}-event"));
+        context.canonical_payload = Some(json!({ "name": "Root", "type": "character" }));
+        renderer_codex_delete_impl(
+            db,
+            AgentCodexDeletePayload {
+                project_id: project_id.to_string(),
+                session_id: format!("{request}-session"),
+                surface: Some("manual".to_string()),
+                entry_id: entry_id.to_string(),
+                base_version: 1,
+            },
+            context,
+        )
+    }
+
+    /// 詳細定義の削除が phase の値を cascade で消した後でも、その phase を持つ項目を削除できること。
+    /// 削除の before は phase の live の写しで、台帳に残る前の after と食い違えば
+    /// NARRATIVE_CHANGE_FEED_DISCONTINUITY で拒否される。
+    #[test]
+    fn entry_with_a_phase_deletes_after_its_detail_definition_was_deleted() {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "cascade-def-root", "Root", 4);
+        grant_agent_codex_authority(&db, &project_id, "cascade-def-root");
+        seed_hidden_writer_phase_with_value(
+            &db,
+            &project_id,
+            "cascade-def-root",
+            "cascade-def-phase",
+        );
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project_id,
+                "detail.definition.delete",
+                "cascade-def-delete",
+                "cascade-def-phase",
+                json!({ "definitionId": "cascade-def-phase-definition" }),
+            ),
+        )
+        .expect("delete the detail definition");
+        delete_entry_through_the_renderer(
+            &db,
+            &project_id,
+            "cascade-def-root",
+            "cascade-def-entry",
+        )
+        .expect("the entry must delete after its phase lost a value");
+    }
+
+    /// シーンの削除が phase の anchor を NULL にした後でも、その phase を持つ項目を削除できること。
+    #[test]
+    fn entry_with_a_phase_deletes_after_its_anchor_scene_was_deleted() {
+        use crate::codex_writes::agent_codex_mutate_impl;
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "cascade-scene-root", "Root", 4);
+        grant_agent_codex_authority(&db, &project_id, "cascade-scene-root");
+        let scene_id = insert_scene(&db, &project_id);
+        agent_codex_mutate_impl(
+            &db,
+            writer_phase_mutation(
+                &project_id,
+                "phase.create",
+                "cascade-scene-create",
+                "cascade-scene-phase",
+                json!({
+                    "entryId": "cascade-scene-root",
+                    "anchorNodeId": scene_id,
+                    "label": "Anchored",
+                    "detailOverrides": [],
+                }),
+            ),
+        )
+        .expect("create the anchored phase");
+        crate::domain_writes::tree_node_delete(
+            &db,
+            crate::domain_writes::TreeNodeDeletePayload {
+                project_id: project_id.clone(),
+                request_id: uuid::Uuid::new_v4().to_string(),
+                session_id: "cascade-scene-session".to_string(),
+                event_uid: uuid::Uuid::new_v4().to_string(),
+                origin: NarrativeChangeOrigin::Human,
+                original_transaction_id: None,
+                undo_journal_id: None,
+                node_id: scene_id,
+                canonical_payload: None,
+            },
+        )
+        .expect("delete the anchor scene");
+        delete_entry_through_the_renderer(
+            &db,
+            &project_id,
+            "cascade-scene-root",
+            "cascade-scene-entry",
+        )
+        .expect("the entry must delete after its phase lost its anchor");
+    }
+
     #[test]
     fn renderer_codex_update_invalidates_linked_foreshadows_atomically_in_id_order() {
         let db = test_db();
@@ -13133,6 +13695,66 @@ mod tests {
                 trace_id: None,
             }],
         }
+    }
+
+    #[test]
+    fn invalid_codex_authorship_spans_roll_back_create_and_update() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry_id = "codex-span-validation";
+        let create = tracked_codex_create_payload(&project, entry_id, "before", 0);
+        for (from, to) in [(-1, 1), (0, -1), (5, 2)] {
+            let mut rejected = create.clone();
+            let mut span = rejected.authorship_spans[0].clone();
+            span.from_pos = from;
+            span.to_pos = to;
+            rejected.authorship_spans.push(span);
+            let error = agent_codex_create_impl(&db, rejected)
+                .expect_err("invalid span must roll back the whole creation");
+            assert!(
+                error.to_string().contains("codex authorship span"),
+                "{error}"
+            );
+            assert_eq!(table_count(&db, "codex_entries"), 0);
+            assert_eq!(table_count(&db, "authorship_spans"), 0);
+            assert!(codex_journal_tokens(&db, entry_id).is_empty());
+        }
+        agent_codex_create_impl(&db, create).expect("zero-width span must be accepted");
+        let before = codex_root_and_spans(&db, entry_id);
+        let journal = codex_journal_tokens(&db, entry_id);
+        let stored_range = || {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT from_pos, to_pos FROM authorship_spans WHERE codex_entry_id = ?1",
+                    [entry_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .expect("stored authorship range")
+        };
+        assert_eq!(stored_range(), (0, 0));
+        let update = tracked_codex_update_payload(&project, entry_id, 1, "after", 1);
+        for (from, to) in [(-1, 1), (0, -1), (5, 2)] {
+            let mut rejected = update.clone();
+            let spans = rejected.authorship_spans.as_mut().expect("spans");
+            let mut span = spans[0].clone();
+            span.from_pos = from;
+            span.to_pos = to;
+            spans.push(span);
+            let error = agent_codex_update_impl(&db, rejected)
+                .expect_err("invalid span must roll back the whole update");
+            assert!(
+                error.to_string().contains("codex authorship span"),
+                "{error}"
+            );
+            assert_eq!(codex_root_and_spans(&db, entry_id), before);
+            assert_eq!(stored_range(), (0, 0));
+            assert_eq!(codex_journal_tokens(&db, entry_id), journal);
+        }
+        let result = agent_codex_update_impl(&db, update).expect("ordered span is accepted");
+        assert_eq!(result["version"], 2);
+        assert_eq!(codex_root_and_spans(&db, entry_id)["name"], "after");
+        assert_eq!(stored_range(), (1, 1));
     }
 
     #[test]
@@ -13905,6 +14527,89 @@ mod tests {
     }
 
     #[test]
+    fn codex_parent_change_rejects_two_and_three_entry_cycles() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        tracked_codex_create(&db, &project_id, "a", "A", 5);
+        for (entry_id, parent_id) in [("b", "a"), ("c", "b")] {
+            let mut create = tracked_codex_create_payload(&project_id, entry_id, entry_id, 5);
+            create.parent_id = Some(parent_id.into());
+            agent_codex_create_impl(&db, create).expect("create a descendant");
+        }
+
+        let before = codex_root_and_spans(&db, "a");
+        let journals_before = table_count(&db, "undo_journal");
+        let changes_before = table_count(&db, "change_events");
+        for new_parent in ["b", "c"] {
+            let mut patch = tracked_codex_update_payload(&project_id, "a", 1, "A", 5);
+            patch.parent_id = Some(new_parent.into());
+            let error = agent_codex_update_impl(&db, patch).expect_err("reject the cycle");
+            assert!(
+                error.to_string().contains("would create a cycle"),
+                "{error:#}"
+            );
+            assert_eq!(codex_root_and_spans(&db, "a"), before);
+            assert_eq!(table_count(&db, "undo_journal"), journals_before);
+            assert_eq!(table_count(&db, "change_events"), changes_before);
+        }
+
+        let mut patch = tracked_codex_update_payload(&project_id, "b", 1, "B", 5);
+        patch.parent_id = Some(String::new());
+        agent_codex_update_impl(&db, patch).expect("remove the parent");
+        assert_eq!(codex_root_and_spans(&db, "b")["parentId"], Value::Null);
+
+        let mut patch = tracked_codex_update_payload(&project_id, "a", 1, "A", 5);
+        patch.parent_id = Some("c".into());
+        agent_codex_update_impl(&db, patch).expect("reattach under a disconnected entry");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "c");
+    }
+
+    #[test]
+    fn codex_parent_change_terminates_on_preexisting_cycles() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        db.with_conn(|conn| {
+            for id in ["a", "b", "c", "d", "outside"] {
+                conn.execute(
+                    "INSERT INTO codex_entries (id, project_id, type, name, version)
+                     VALUES (?1, ?2, 'character', ?1, 1)",
+                    rusqlite::params![id, project_id],
+                )?;
+            }
+            for (id, parent_id) in [("a", "b"), ("b", "a"), ("c", "d"), ("d", "c")] {
+                conn.execute(
+                    "UPDATE codex_entries SET parent_id = ?1 WHERE id = ?2",
+                    rusqlite::params![parent_id, id],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed two preexisting cycles");
+
+        agent_codex_update_impl(
+            &db,
+            tracked_codex_update_payload(&project_id, "a", 1, "Edited", 5),
+        )
+        .expect("allow an edit that preserves the old parent");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "b");
+
+        let mut create = tracked_codex_create_payload(&project_id, "new", "New", 5);
+        create.parent_id = Some("c".into());
+        agent_codex_create_impl(&db, create).expect("stop at a repeated ancestor");
+        assert_eq!(codex_root_and_spans(&db, "new")["parentId"], "c");
+
+        let mut patch = tracked_codex_update_payload(&project_id, "a", 2, "Edited", 5);
+        patch.parent_id = Some("outside".into());
+        agent_codex_update_impl(&db, patch).expect("move A outside its cycle");
+        assert_eq!(codex_root_and_spans(&db, "a")["parentId"], "outside");
+
+        let mut patch = tracked_codex_update_payload(&project_id, "c", 1, "C", 5);
+        patch.parent_id = Some(String::new());
+        agent_codex_update_impl(&db, patch).expect("detach a member of an existing cycle");
+        assert_eq!(codex_root_and_spans(&db, "c")["parentId"], Value::Null);
+    }
+
+    #[test]
     fn codex_legacy_null_summary_survives_name_update_undo_and_redo() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -14013,6 +14718,208 @@ mod tests {
             .to_string()
             .contains("AGENT_SNIPPET_CREATE_IDEMPOTENCY_CONFLICT"));
         assert_eq!(table_count(&db, "snippets"), 1);
+    }
+
+    #[test]
+    fn mcp_replay_rejects_non_mcp_undo_journal_receipts_without_writes() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let counts = || {
+            (
+                table_count(&db, "snippets"),
+                table_count(&db, "events"),
+                table_count(&db, "undo_journal"),
+                table_count(&db, "change_events"),
+            )
+        };
+        let assert_conflict = |result: anyhow::Result<Value>, marker: &str, before| {
+            let error = format!("{:#}", result.expect_err("cross-surface replay must conflict"));
+            assert!(
+                error.contains(&format!("{marker}: request id reused with different payload")),
+                "{error}"
+            );
+            assert_eq!(counts(), before);
+        };
+
+        let snippet = AgentSnippetCreatePayload {
+            request_id: Some("surface-snippet".to_string()),
+            snippet_id: None,
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            title: "Snippet".to_string(),
+            content: None,
+            scene_id: None,
+            source_chat_message_id: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+            authorship_spans: vec![],
+        };
+        agent_snippet_create_with_surface_impl(&db, snippet.clone(), "manual")
+            .expect("manual snippet create");
+        let before = counts();
+        assert_conflict(
+            agent_snippet_create_with_surface_impl(&db, snippet, "mcp"),
+            "AGENT_SNIPPET_CREATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+
+        let mut create = empty_create(&project_id, "MCP replay event");
+        create.request_id = "surface-event-create".to_string();
+        create.surface = Some("manual".to_string());
+        let created = agent_event_create_impl(&db, create.clone()).expect("manual event create");
+        let event_id = created["entityId"].as_str().expect("event id").to_string();
+        let before = counts();
+        create.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_create_impl(&db, create),
+            "AGENT_EVENT_CREATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &event_id), 1);
+
+        let scene_id = insert_scene(&db, &project_id);
+        let (linked_event_id, _) = create_event(&db, &project_id, "Stamp", vec![], vec![]);
+        let mut stamp = scene_payload(&project_id, &scene_id, &linked_event_id);
+        stamp.request_id = "surface-scene-stamp".to_string();
+        stamp.surface = Some("manual".to_string());
+        agent_scene_event_mutate_impl(&db, stamp.clone(), true).expect("manual scene stamp");
+        let before = counts();
+        let version = event_version(&db, &linked_event_id);
+        stamp.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_scene_event_mutate_impl(&db, stamp, true),
+            "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &linked_event_id), version);
+
+        let (unlinked_event_id, _) = create_event(&db, &project_id, "Unstamp", vec![], vec![]);
+        let mut seed_link = scene_payload(&project_id, &scene_id, &unlinked_event_id);
+        seed_link.request_id = "surface-unstamp-seed".to_string();
+        seed_link.surface = Some("manual".to_string());
+        agent_scene_event_mutate_impl(&db, seed_link, true).expect("seed scene link");
+        let mut unstamp = scene_payload(&project_id, &scene_id, &unlinked_event_id);
+        unstamp.request_id = "surface-scene-unstamp".to_string();
+        unstamp.surface = Some("manual".to_string());
+        agent_scene_event_mutate_impl(&db, unstamp.clone(), false).expect("manual scene unstamp");
+        let before = counts();
+        let version = event_version(&db, &unlinked_event_id);
+        unstamp.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_scene_event_mutate_impl(&db, unstamp, false),
+            "AGENT_SCENE_EVENT_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &unlinked_event_id), version);
+
+        let (cause, _) = create_event(&db, &project_id, "Cause", vec![], vec![]);
+        let (effect, _) = create_event(&db, &project_id, "Effect", vec![], vec![]);
+        let mut add = relation_payload(&project_id, &cause, &effect);
+        add.request_id = "surface-relation-add".to_string();
+        add.surface = Some("manual".to_string());
+        agent_event_relation_mutate_impl(&db, add.clone(), true).expect("manual relation add");
+        let before = counts();
+        let versions = (event_version(&db, &cause), event_version(&db, &effect));
+        add.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_relation_mutate_impl(&db, add, true),
+            "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(
+            (event_version(&db, &cause), event_version(&db, &effect)),
+            versions
+        );
+
+        let (remove_cause, _) = create_event(&db, &project_id, "Remove cause", vec![], vec![]);
+        let (remove_effect, _) = create_event(&db, &project_id, "Remove effect", vec![], vec![]);
+        let mut seed_relation = relation_payload(&project_id, &remove_cause, &remove_effect);
+        seed_relation.request_id = "surface-relation-remove-seed".to_string();
+        seed_relation.surface = Some("manual".to_string());
+        agent_event_relation_mutate_impl(&db, seed_relation, true).expect("seed relation");
+        let mut remove = relation_payload(&project_id, &remove_cause, &remove_effect);
+        remove.request_id = "surface-relation-remove".to_string();
+        remove.surface = Some("manual".to_string());
+        agent_event_relation_mutate_impl(&db, remove.clone(), false)
+            .expect("manual relation remove");
+        let before = counts();
+        let versions = (
+            event_version(&db, &remove_cause),
+            event_version(&db, &remove_effect),
+        );
+        remove.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_relation_mutate_impl(&db, remove, false),
+            "AGENT_EVENT_RELATION_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(
+            (
+                event_version(&db, &remove_cause),
+                event_version(&db, &remove_effect),
+            ),
+            versions
+        );
+
+        let (mcp_stamp_event, _) = create_event(&db, &project_id, "MCP stamp", vec![], vec![]);
+        let mut mcp_stamp = scene_payload(&project_id, &scene_id, &mcp_stamp_event);
+        mcp_stamp.request_id = "surface-mcp-scene-stamp".to_string();
+        mcp_stamp.surface = Some("mcp".to_string());
+        let first = agent_scene_event_mutate_impl(&db, mcp_stamp.clone(), true).expect("MCP stamp");
+        let before = counts();
+        let replay = agent_scene_event_mutate_impl(&db, mcp_stamp, true).expect("MCP stamp retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let (mcp_unstamp_event, _) = create_event(&db, &project_id, "MCP unstamp", vec![], vec![]);
+        let mut mcp_seed_link = scene_payload(&project_id, &scene_id, &mcp_unstamp_event);
+        mcp_seed_link.request_id = "surface-mcp-unstamp-seed".to_string();
+        mcp_seed_link.surface = Some("mcp".to_string());
+        agent_scene_event_mutate_impl(&db, mcp_seed_link, true).expect("seed MCP link");
+        let mut mcp_unstamp = scene_payload(&project_id, &scene_id, &mcp_unstamp_event);
+        mcp_unstamp.request_id = "surface-mcp-scene-unstamp".to_string();
+        mcp_unstamp.surface = Some("mcp".to_string());
+        let first = agent_scene_event_mutate_impl(&db, mcp_unstamp.clone(), false)
+            .expect("MCP unstamp");
+        let before = counts();
+        let replay = agent_scene_event_mutate_impl(&db, mcp_unstamp, false)
+            .expect("MCP unstamp retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let (mcp_cause, _) = create_event(&db, &project_id, "MCP cause", vec![], vec![]);
+        let (mcp_effect, _) = create_event(&db, &project_id, "MCP effect", vec![], vec![]);
+        let mut mcp_add = relation_payload(&project_id, &mcp_cause, &mcp_effect);
+        mcp_add.request_id = "surface-mcp-relation-add".to_string();
+        mcp_add.surface = Some("mcp".to_string());
+        let first = agent_event_relation_mutate_impl(&db, mcp_add.clone(), true)
+            .expect("MCP relation add");
+        let before = counts();
+        let replay = agent_event_relation_mutate_impl(&db, mcp_add, true)
+            .expect("MCP relation add retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let (mcp_remove_cause, _) =
+            create_event(&db, &project_id, "MCP remove cause", vec![], vec![]);
+        let (mcp_remove_effect, _) =
+            create_event(&db, &project_id, "MCP remove effect", vec![], vec![]);
+        let mut mcp_seed_relation =
+            relation_payload(&project_id, &mcp_remove_cause, &mcp_remove_effect);
+        mcp_seed_relation.request_id = "surface-mcp-relation-remove-seed".to_string();
+        mcp_seed_relation.surface = Some("mcp".to_string());
+        agent_event_relation_mutate_impl(&db, mcp_seed_relation, true).expect("seed MCP relation");
+        let mut mcp_remove = relation_payload(&project_id, &mcp_remove_cause, &mcp_remove_effect);
+        mcp_remove.request_id = "surface-mcp-relation-remove".to_string();
+        mcp_remove.surface = Some("mcp".to_string());
+        let first = agent_event_relation_mutate_impl(&db, mcp_remove.clone(), false)
+            .expect("MCP relation remove");
+        let before = counts();
+        let replay = agent_event_relation_mutate_impl(&db, mcp_remove, false)
+            .expect("MCP relation remove retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
     }
 
     #[test]
@@ -15402,6 +16309,93 @@ mod tests {
     }
 
     #[test]
+    fn agent_event_create_appends_after_legacy_ordinals_and_replays_the_saved_ordinal() {
+        for tail in ["a000000000000", "a000000000010"] {
+            let db = test_db();
+            let project = insert_project(&db);
+            let other_project = insert_project(&db);
+            let mut legacy = empty_create(&project, "Old event");
+            legacy.ordinal = Some(tail.to_string());
+            let legacy = agent_event_create_impl(&db, legacy).expect("save supplied ordinal");
+            let legacy_id = legacy["entityId"].as_str().unwrap();
+            let mut foreign = empty_create(&other_project, "Other project");
+            foreign.ordinal = Some("b00".to_string());
+            agent_event_create_impl(&db, foreign).expect("seed other project");
+
+            let payload = empty_create(&project, "Appended event");
+            let context = renderer_agent_context(&payload.request_id, "appended-agent-event");
+            let created =
+                agent_event_create_with_authority_impl(&db, payload.clone(), Some(context.clone()))
+                    .expect("agent create");
+            let event_id = created["entityId"].as_str().unwrap();
+            let journal_id = created["undoJournalId"].as_str().unwrap();
+            let snapshot_ordinal = |id| -> String {
+                db.with_conn(|conn| {
+                    Ok(collect_event_snapshot(conn, id)?["eventData"]["ordinal"]
+                        .as_str()
+                        .unwrap()
+                        .to_string())
+                })
+                .unwrap()
+            };
+            let ordinal = snapshot_ordinal(event_id);
+            assert_eq!(ordinal, "a1");
+            assert!(ordinal.as_str() > tail);
+            assert_eq!(snapshot_ordinal(legacy_id), tail);
+            db.with_conn(|conn| {
+                let journal_ordinal: String = conn.query_row(
+                    "SELECT json_extract(after_json, '$.eventData.ordinal') FROM undo_journal WHERE id = ?1",
+                    [journal_id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(journal_ordinal, ordinal);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                agent_event_create_with_authority_impl(&db, payload, Some(context))
+                    .expect("same request replays after tail advanced"),
+                created
+            );
+            assert_eq!(table_count(&db, "events"), 3);
+            let second = agent_event_create_impl(&db, empty_create(&project, "Second append"))
+                .expect("second append");
+            assert_eq!(
+                snapshot_ordinal(second["entityId"].as_str().unwrap()),
+                "a2"
+            );
+            agent_undo_journal_impl(&db, undo_payload(&project, journal_id, "undo")).unwrap();
+            let mut explicit = empty_create(&project, "Explicit ordinal");
+            explicit.ordinal = Some("a9".to_string());
+            agent_event_create_impl(&db, explicit).unwrap();
+            agent_undo_journal_impl(&db, undo_payload(&project, journal_id, "redo")).unwrap();
+            assert_eq!(snapshot_ordinal(event_id), ordinal);
+        }
+    }
+
+    #[test]
+    fn agent_event_create_succeeds_when_the_stored_tail_cannot_be_followed() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let mut unfollowable = empty_create(&project, "Old event");
+        unfollowable.ordinal = Some("zz".to_string());
+        agent_event_create_impl(&db, unfollowable).expect("save supplied ordinal");
+
+        let created = agent_event_create_impl(&db, empty_create(&project, "Appended event"))
+            .expect("create must not fail because of a stored key");
+        let ordinal: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT ordinal FROM events WHERE id = ?1",
+                    [created["entityId"].as_str().unwrap()],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(ordinal, "a0");
+    }
+
+    #[test]
     fn event_create_retries_return_original_result_and_conflict_on_payload_change() {
         let db = test_db();
         let project_id = insert_project(&db);
@@ -15611,7 +16605,7 @@ mod tests {
         first.surface = Some("mcp".to_string());
         first.title = Some("After".to_string());
         let request_id = "event-update-secret-retry";
-        agent_event_update_with_request_impl(&db, first.clone(), Some(request_id))
+        agent_event_update_with_request_impl(&db, first.clone(), Some(request_id), None)
             .expect("initial update without secret");
 
         let side_effect_counts = (
@@ -15620,7 +16614,7 @@ mod tests {
             table_count(&db, "undo_journal"),
         );
         first.secret = Some(true);
-        let error = agent_event_update_with_request_impl(&db, first, Some(request_id))
+        let error = agent_event_update_with_request_impl(&db, first, Some(request_id), None)
             .expect_err("secret-bearing retry must be rejected before replay lookup");
         assert_eq!(error.to_string(), SECRET_ERROR);
         assert_eq!(event_version(&db, &event_id), 2);
@@ -15659,6 +16653,7 @@ mod tests {
             &db,
             update,
             Some("mcp-secret-event-update"),
+            None,
         )
         .expect("MCP can update a secret event");
         let journal_id = updated["undoJournalId"].as_str().expect("update journal");
@@ -15691,7 +16686,7 @@ mod tests {
         update.surface = Some("mcp".to_string());
 
         let error =
-            agent_event_update_with_request_impl(&db, update, Some("mcp-empty-event-update"))
+            agent_event_update_with_request_impl(&db, update, Some("mcp-empty-event-update"), None)
                 .expect_err("MCP empty event updates must not create an ownership claim");
         assert!(error.to_string().contains("NEX_EVENT_UPDATE_NO_CHANGE"));
         assert_eq!(event_version(&db, &event_id), 1);
@@ -15779,6 +16774,31 @@ mod tests {
     }
 
     #[test]
+    fn event_update_mcp_surface_alone_does_not_grant_override() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let (event, _) = create_event(&db, &project, "Before", vec![], vec![]);
+        let mut payload = empty_update(&project, &event);
+        payload.surface = Some("mcp".into());
+        payload.title = Some("Denied".into());
+        let before = event_update_state(&db, &event);
+        for result in [
+            agent_event_update_impl(&db, payload.clone()),
+            agent_event_update_with_authority_impl(
+                &db,
+                payload,
+                renderer_agent_context("mcp-surface", "mcp-surface:event"),
+            ),
+        ] {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("NEX_FIELD_AUTHORITY_DENIED"));
+            assert_eq!(event_update_state(&db, &event), before);
+        }
+    }
+
+    #[test]
     fn event_update_legacy_date_repair_is_system_owned_and_excluded_from_approval() {
         let db = test_db();
         let project = insert_project(&db);
@@ -15814,6 +16834,7 @@ mod tests {
             payload,
             Some("repair-title"),
             Some(renderer_agent_context("repair-title", "repair-title:event")),
+            None,
             true,
         )
         .unwrap();
@@ -15872,6 +16893,7 @@ mod tests {
             payload,
             Some("approved"),
             Some(context),
+            None,
             true,
         )
         .unwrap();
@@ -15923,6 +16945,7 @@ mod tests {
             clear,
             Some("clear"),
             Some(context),
+            None,
             true,
         )
         .unwrap();
@@ -15984,6 +17007,7 @@ mod tests {
                 payload,
                 Some("approval-check"),
                 Some(context.clone()),
+                None,
                 true,
             )
             .unwrap_err();
@@ -16005,6 +17029,7 @@ mod tests {
             original,
             Some("approval-check"),
             Some(context),
+            None,
             true,
         )
         .unwrap_err()
@@ -16024,7 +17049,7 @@ mod tests {
             let write = |mut payload: AgentEventUpdatePayload, request_id: &str| {
                 if is_mcp {
                     payload.surface = Some("mcp".into());
-                    agent_event_update_with_request_impl(&db, payload, Some(request_id))
+                    agent_event_update_with_request_impl(&db, payload, Some(request_id), None)
                 } else {
                     let context = renderer_agent_context(request_id, request_id);
                     agent_event_update_with_authority_impl(&db, payload, context)
@@ -16128,14 +17153,22 @@ mod tests {
         let (update_event_id, _) = create_event(&db, &project_id, "Before", vec![], vec![]);
         let mut update = empty_update(&project_id, &update_event_id);
         update.title = Some("After".to_string());
-        let first_update =
-            agent_event_update_with_request_impl(&db, update.clone(), Some("event-update-retry"))
-                .expect("update");
+        let first_update = agent_event_update_with_request_impl(
+            &db,
+            update.clone(),
+            Some("event-update-retry"),
+            None,
+        )
+        .expect("update");
         let mut update_retry = update;
         update_retry.session_id = "session-after-restart".to_string();
-        let replay_update =
-            agent_event_update_with_request_impl(&db, update_retry, Some("event-update-retry"))
-                .expect("stale update retry");
+        let replay_update = agent_event_update_with_request_impl(
+            &db,
+            update_retry,
+            Some("event-update-retry"),
+            None,
+        )
+        .expect("stale update retry");
         assert_eq!(replay_update, first_update);
 
         let participants = AgentEventParticipantsPayload {
@@ -16199,6 +17232,275 @@ mod tests {
             Ok(())
         })
         .expect("inspect event retry receipts");
+    }
+
+    #[test]
+    fn mcp_replay_rejects_non_mcp_idempotent_receipts_without_writes() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let counts = || {
+            (
+                table_count(&db, "codex_entries"),
+                table_count(&db, "events"),
+                table_count(&db, "idempotency_requests"),
+                table_count(&db, "undo_journal"),
+                table_count(&db, "change_events"),
+            )
+        };
+        let assert_conflict = |result: anyhow::Result<Value>, marker: &str, before| {
+            let error = format!("{:#}", result.expect_err("cross-surface replay must conflict"));
+            assert!(
+                error.contains(&format!("{marker}: request id reused with different payload")),
+                "{error}"
+            );
+            assert_eq!(counts(), before);
+        };
+
+        let codex_id = "surface-codex-update";
+        tracked_codex_create(&db, &project_id, codex_id, "Before", 3);
+        let mut codex_update = tracked_codex_update_payload(&project_id, codex_id, 1, "After", 6);
+        codex_update.surface = Some("manual".to_string());
+        agent_codex_update_with_request_impl(
+            &db,
+            codex_update.clone(),
+            Some("surface-codex-update-request"),
+            None,
+        )
+        .expect("manual Codex update");
+        let before = counts();
+        let version = codex_root_and_spans(&db, codex_id)["version"].as_i64();
+        codex_update.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_codex_update_with_request_impl(
+                &db,
+                codex_update,
+                Some("surface-codex-update-request"),
+                None,
+            ),
+            "AGENT_CODEX_UPDATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(codex_root_and_spans(&db, codex_id)["version"].as_i64(), version);
+
+        let mut update_seed = empty_create(&project_id, "Update");
+        update_seed.surface = Some("manual".to_string());
+        let update_seed = agent_event_create_impl(&db, update_seed).expect("manual event create");
+        let update_event = update_seed["entityId"].as_str().expect("event id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_field_authority
+                    SET owner_kind = 'ai', explicit_lock = 0, updated_at = 'fixture'
+                  WHERE project_id = ?1 AND entity_kind = 'event'
+                    AND entity_id = ?2 AND field_path = '/title'",
+                rusqlite::params![project_id, update_event],
+            )?;
+            Ok(())
+        })
+        .expect("authorize the application AI title update");
+        let mut update = empty_update(&project_id, &update_event);
+        update.surface = Some("in-app-agent".to_string());
+        update.title = Some("After".to_string());
+        agent_event_update_with_request_impl(
+            &db,
+            update.clone(),
+            Some("surface-event-update"),
+            None,
+        )
+        .expect("in-app event update");
+        let before = counts();
+        let version = event_version(&db, &update_event);
+        update.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_update_with_request_impl(&db, update, Some("surface-event-update"), None),
+            "AGENT_EVENT_UPDATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &update_event), version);
+
+        let participant = insert_codex(&db, &project_id, "Participant");
+        let (participants_event, _) =
+            create_event(&db, &project_id, "Participants", vec![], vec![]);
+        let mut participants = AgentEventParticipantsPayload {
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            surface: Some("manual".to_string()),
+            event_id: participants_event.clone(),
+            base_version: 1,
+            codex_entry_ids: vec![participant],
+            participant_roles: None,
+        };
+        agent_event_set_participants_with_request_impl(
+            &db,
+            participants.clone(),
+            Some("surface-event-participants"),
+        )
+        .expect("manual participant update");
+        let before = counts();
+        let version = event_version(&db, &participants_event);
+        participants.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_set_participants_with_request_impl(
+                &db,
+                participants,
+                Some("surface-event-participants"),
+            ),
+            "AGENT_EVENT_PARTICIPANTS_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        assert_eq!(event_version(&db, &participants_event), version);
+
+        let participant = insert_codex(&db, &project_id, "MCP participant");
+        let (mcp_participants_event, _) =
+            create_event(&db, &project_id, "MCP participants", vec![], vec![]);
+        let mcp_participants = AgentEventParticipantsPayload {
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            surface: Some("mcp".to_string()),
+            event_id: mcp_participants_event.clone(),
+            base_version: 1,
+            codex_entry_ids: vec![participant],
+            participant_roles: None,
+        };
+        let first = agent_event_set_participants_with_request_impl(
+            &db,
+            mcp_participants.clone(),
+            Some("surface-mcp-event-participants"),
+        )
+        .expect("MCP participant update");
+        let before = counts();
+        let replay = agent_event_set_participants_with_request_impl(
+            &db,
+            mcp_participants,
+            Some("surface-mcp-event-participants"),
+        )
+        .expect("MCP participant retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let (delete_event, _) = create_event(&db, &project_id, "Delete", vec![], vec![]);
+        let mut delete = AgentEventIdPayload {
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            surface: Some("manual".to_string()),
+            event_id: delete_event.clone(),
+            base_version: 1,
+            expected: None,
+        };
+        agent_event_delete_with_request_impl(&db, delete.clone(), Some("surface-event-delete"))
+            .expect("manual event delete");
+        let before = counts();
+        delete.surface = Some("mcp".to_string());
+        assert_conflict(
+            agent_event_delete_with_request_impl(&db, delete, Some("surface-event-delete")),
+            "AGENT_EVENT_DELETE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
+        let deleted: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM events WHERE id = ?1",
+                    [&delete_event],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("check deleted event");
+        assert_eq!(deleted, 0);
+
+        let mut mcp_delete_seed = empty_create(&project_id, "MCP delete");
+        mcp_delete_seed.surface = Some("manual".to_string());
+        let mcp_delete_seed =
+            agent_event_create_impl(&db, mcp_delete_seed).expect("manual event create");
+        let mcp_delete_event = mcp_delete_seed["entityId"]
+            .as_str()
+            .expect("event id")
+            .to_string();
+        db.with_conn(|conn| {
+            let updated = conn.execute(
+                "UPDATE narrative_field_authority
+                    SET owner_kind = 'ai', explicit_lock = 0, updated_at = 'fixture'
+                  WHERE project_id = ?1 AND entity_kind = 'event' AND entity_id = ?2",
+                rusqlite::params![project_id, mcp_delete_event],
+            )?;
+            assert!(updated > 0, "manual event has field authority rows");
+            Ok(())
+        })
+        .expect("authorize MCP event delete");
+        let mcp_delete = AgentEventIdPayload {
+            project_id: project_id.clone(),
+            session_id: "session".to_string(),
+            surface: Some("mcp".to_string()),
+            event_id: mcp_delete_event,
+            base_version: 1,
+            expected: None,
+        };
+        let first = agent_event_delete_with_request_impl(
+            &db,
+            mcp_delete.clone(),
+            Some("surface-mcp-event-delete"),
+        )
+        .expect("MCP event delete");
+        let before = counts();
+        let replay = agent_event_delete_with_request_impl(
+            &db,
+            mcp_delete,
+            Some("surface-mcp-event-delete"),
+        )
+        .expect("MCP event delete retry");
+        assert_eq!(replay, first);
+        assert_eq!(counts(), before);
+
+        let mut pruned_seed = empty_create(&project_id, "Pruned");
+        pruned_seed.surface = Some("manual".to_string());
+        let pruned_seed = agent_event_create_impl(&db, pruned_seed).expect("manual event create");
+        let pruned_event = pruned_seed["entityId"].as_str().expect("event id").to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE narrative_field_authority
+                    SET owner_kind = 'ai', explicit_lock = 0, updated_at = 'fixture'
+                  WHERE project_id = ?1 AND entity_kind = 'event'
+                    AND entity_id = ?2 AND field_path = '/title'",
+                rusqlite::params![project_id, pruned_event],
+            )?;
+            Ok(())
+        })
+        .expect("authorize the MCP title update");
+        let mut pruned_update = empty_update(&project_id, &pruned_event);
+        pruned_update.surface = Some("mcp".to_string());
+        pruned_update.title = Some("Saved".to_string());
+        let receipt = agent_event_update_with_request_impl(
+            &db,
+            pruned_update.clone(),
+            Some("surface-pruned-journal"),
+            None,
+        )
+        .expect("MCP event update");
+        let same_mcp_replay = agent_event_update_with_request_impl(
+            &db,
+            pruned_update.clone(),
+            Some("surface-pruned-journal"),
+            None,
+        )
+        .expect("same-surface MCP event retry");
+        assert_eq!(same_mcp_replay, receipt);
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM undo_journal WHERE id = ?1",
+                [&receipt["undoJournalId"].as_str().expect("journal id")],
+            )?;
+            Ok(())
+        })
+        .expect("simulate a pruned undo journal");
+        let before = counts();
+        assert_conflict(
+            agent_event_update_with_request_impl(
+                &db,
+                pruned_update,
+                Some("surface-pruned-journal"),
+                None,
+            ),
+            "AGENT_EVENT_UPDATE_IDEMPOTENCY_CONFLICT",
+            before,
+        );
     }
 
     #[test]
@@ -18316,7 +19618,7 @@ mod tests {
             patch.title = Some("after".into());
             if surface == "mcp" {
                 patch.precision = Some("exact".into());
-                agent_event_update_with_request_impl(&db, patch, Some("update")).unwrap();
+                agent_event_update_with_request_impl(&db, patch, Some("update"), None).unwrap();
             } else {
                 let mut context = renderer_agent_context("update", "event-update");
                 if surface == "manual" {
@@ -18537,7 +19839,7 @@ mod tests {
                 AgentEventParticipantsPayload {
                     project_id: project_id.clone(),
                     session_id: "sess".to_string(),
-                    surface: Some(surface.to_string()),
+                    surface: Some("in-app-agent".to_string()),
                     event_id: event_id.clone(),
                     base_version: 1,
                     codex_entry_ids: vec![codex_a.clone(), hidden.clone()],
@@ -18545,6 +19847,7 @@ mod tests {
                 },
             )
             .expect("seed participants through the writer");
+            seed_mcp_event_authority(&db, &project_id, &event_id, &["/participants"]);
 
             let request_id = format!("set-hidden-{surface}");
             let result = agent_event_set_participants_with_request_impl(
@@ -18751,9 +20054,11 @@ mod tests {
     }
 
     #[test]
-    fn event_participants_preserve_phase_only_hidden_entries_only_for_mcp() {
+    fn event_participants_preserve_phase_only_hidden_entries_only_for_unknown_surfaces() {
+        // hidden の Phase だけを持つ項目は、MCP の読みで見える（Phase の内容だけを隠す。DR-PHC-1）。
+        // 参加者の置き換えでも、MCP は残さない。未知の surface だけが従来の強い判定のまま。
         for (surface, hidden_remains) in [
-            (Some("mcp"), true),
+            (Some("mcp"), false),
             (Some("future-ai-surface"), true),
             (Some("in-app-agent"), false),
             (None, false),
@@ -18821,6 +20126,478 @@ mod tests {
                     Some("ally"),
                     "surface {surface:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn event_participants_mcp_retains_unknown_override_entries() {
+        // MCP の読みは、hidden でない不明な値の override の Phase を持つ項目を閉じる（防御。DR-PHC-1）。
+        // 書き込みも同じ項目を「見えない」側として残す。アプリ内の Agent は base だけを見る。
+        for (surface, retained) in [(Some("mcp"), true), (Some("in-app-agent"), false)] {
+            let db = test_db();
+            let project_id = insert_project(&db);
+            let unknown_override = insert_codex(&db, &project_id, "Unknown override");
+            let requested = insert_codex(&db, &project_id, "Requested");
+            let (event_id, _) = create_event(&db, &project_id, "seed", vec![], vec![]);
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE codex_entries SET context_mode = 'mentioned' WHERE id = ?1",
+                    rusqlite::params![unknown_override],
+                )?;
+                // schema の CHECK は不明な値を通さない。防御の判定を試すので、この挿入の間だけ外す。
+                conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                conn.execute(
+                    "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                     VALUES ('phase-unknown', ?1, 'Unknown phase', 'unknown')",
+                    rusqlite::params![unknown_override],
+                )?;
+                conn.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                Ok(())
+            })
+            .expect("seed unknown override");
+
+            agent_event_set_participants_impl(
+                &db,
+                AgentEventParticipantsPayload {
+                    project_id: project_id.clone(),
+                    session_id: "sess".to_string(),
+                    surface: Some("in-app-agent".to_string()),
+                    event_id: event_id.clone(),
+                    base_version: 1,
+                    codex_entry_ids: vec![unknown_override.clone()],
+                    participant_roles: Some(vec![Some("ally".to_string())]),
+                },
+            )
+            .expect("seed unknown override participant through the writer");
+            seed_mcp_event_authority(&db, &project_id, &event_id, &["/participants"]);
+
+            agent_event_set_participants_impl(
+                &db,
+                AgentEventParticipantsPayload {
+                    project_id,
+                    session_id: "sess".to_string(),
+                    surface: surface.map(str::to_string),
+                    event_id: event_id.clone(),
+                    base_version: 2,
+                    codex_entry_ids: vec![requested.clone()],
+                    participant_roles: None,
+                },
+            )
+            .expect("replace participants");
+
+            assert!(participant_has(&db, &event_id, &requested));
+            assert_eq!(
+                participant_has(&db, &event_id, &unknown_override),
+                retained,
+                "surface {surface:?}"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EventCodexReferenceWrite {
+        CreatePrimary,
+        CreateLocation,
+        CreateParticipant,
+        UpdatePrimary,
+        UpdateLocation,
+        SetParticipants,
+    }
+
+    fn event_codex_reference_write(
+        db: &Database,
+        project_id: &str,
+        event_id: &str,
+        reference: EventCodexReferenceWrite,
+        codex_id: &str,
+        surface: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        match reference {
+            EventCodexReferenceWrite::CreatePrimary
+            | EventCodexReferenceWrite::CreateLocation
+            | EventCodexReferenceWrite::CreateParticipant => {
+                let mut payload = empty_create(project_id, "Referenced");
+                payload.event_id = Some(event_id.to_string());
+                payload.surface = surface.map(str::to_string);
+                match reference {
+                    EventCodexReferenceWrite::CreatePrimary => {
+                        payload.primary_codex_id = Some(codex_id.to_string());
+                    }
+                    EventCodexReferenceWrite::CreateLocation => {
+                        payload.location_codex_id = Some(codex_id.to_string());
+                    }
+                    EventCodexReferenceWrite::CreateParticipant => {
+                        payload.participant_codex_ids = Some(vec![codex_id.to_string()]);
+                    }
+                    _ => unreachable!(),
+                }
+                agent_event_create_impl(db, payload)
+            }
+            EventCodexReferenceWrite::UpdatePrimary | EventCodexReferenceWrite::UpdateLocation => {
+                let mut payload = empty_update(project_id, event_id);
+                payload.surface = surface.map(str::to_string);
+                payload.base_version = event_version(db, event_id);
+                set_event_codex_patch(&mut payload, match reference {
+                    EventCodexReferenceWrite::UpdatePrimary => "primaryCodexId",
+                    _ => "locationCodexId",
+                }, Some(codex_id.to_string()));
+                agent_event_update_impl(db, payload)
+            }
+            EventCodexReferenceWrite::SetParticipants => {
+                agent_event_set_participants_impl(
+                    db,
+                    AgentEventParticipantsPayload {
+                        project_id: project_id.to_string(),
+                        session_id: "sess".to_string(),
+                        surface: surface.map(str::to_string),
+                        event_id: event_id.to_string(),
+                        base_version: event_version(db, event_id),
+                        codex_entry_ids: vec![codex_id.to_string()],
+                        participant_roles: None,
+                    },
+                )
+            }
+        }
+    }
+
+    fn assert_event_codex_reference_written(
+        db: &Database,
+        event_id: &str,
+        reference: EventCodexReferenceWrite,
+        codex_id: &str,
+    ) {
+        match reference {
+            EventCodexReferenceWrite::CreatePrimary | EventCodexReferenceWrite::UpdatePrimary => {
+                assert_eq!(event_primary_codex(db, event_id).as_deref(), Some(codex_id));
+            }
+            EventCodexReferenceWrite::CreateLocation | EventCodexReferenceWrite::UpdateLocation => {
+                assert_eq!(event_scalar_references(db, event_id).1.as_deref(), Some(codex_id));
+            }
+            EventCodexReferenceWrite::CreateParticipant
+            | EventCodexReferenceWrite::SetParticipants => {
+                assert!(participant_has(db, event_id, codex_id));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum EventCodexVisibility {
+        BaseHidden,
+        UnknownOverride,
+        HiddenPhaseOnly,
+        Public,
+        Missing,
+    }
+
+    fn seed_event_reference_codex(
+        db: &Database,
+        project_id: &str,
+        visibility: EventCodexVisibility,
+    ) -> String {
+        if matches!(visibility, EventCodexVisibility::Missing) {
+            return "missing-codex".to_string();
+        }
+        let codex_id = insert_codex(db, project_id, "Reference target");
+        db.with_conn(|conn| {
+            match visibility {
+                EventCodexVisibility::BaseHidden => {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?1",
+                        rusqlite::params![codex_id],
+                    )?;
+                }
+                EventCodexVisibility::UnknownOverride => {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'mentioned' WHERE id = ?1",
+                        rusqlite::params![codex_id],
+                    )?;
+                    conn.execute_batch("PRAGMA ignore_check_constraints = ON")?;
+                    conn.execute(
+                        "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                         VALUES ('unknown-override-phase', ?1, 'Unknown override', 'future-mode')",
+                        rusqlite::params![codex_id],
+                    )?;
+                    conn.execute_batch("PRAGMA ignore_check_constraints = OFF")?;
+                }
+                EventCodexVisibility::HiddenPhaseOnly => {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'always' WHERE id = ?1",
+                        rusqlite::params![codex_id],
+                    )?;
+                    conn.execute(
+                        "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                         VALUES ('hidden-phase-only', ?1, 'Hidden phase', 'hidden')",
+                        rusqlite::params![codex_id],
+                    )?;
+                }
+                EventCodexVisibility::Public => {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'always' WHERE id = ?1",
+                        rusqlite::params![codex_id],
+                    )?;
+                }
+                EventCodexVisibility::Missing => unreachable!(),
+            }
+            Ok(())
+        })
+        .expect("seed event reference visibility");
+        codex_id
+    }
+
+    fn seed_mcp_event_reference_authority(
+        db: &Database,
+        project_id: &str,
+        event_id: &str,
+        reference: EventCodexReferenceWrite,
+    ) {
+        let field = match reference {
+            EventCodexReferenceWrite::UpdatePrimary => Some("/primaryCodexId"),
+            EventCodexReferenceWrite::UpdateLocation => Some("/locationCodexId"),
+            EventCodexReferenceWrite::SetParticipants => Some("/participants"),
+            _ => None,
+        };
+        if let Some(field) = field {
+            seed_mcp_event_authority(db, project_id, event_id, &[field]);
+        }
+    }
+
+    fn event_reference_effect_counts(db: &Database, event_id: &str) -> (i64, i64, i64) {
+        (
+            event_count(db, event_id),
+            scalar_count(
+                db,
+                "SELECT COUNT(*) FROM undo_journal WHERE entity_id = ?1",
+                event_id,
+                None,
+            ),
+            scalar_count(
+                db,
+                "SELECT COUNT(*) FROM change_events WHERE entity_id = ?1",
+                event_id,
+                None,
+            ),
+        )
+    }
+
+    fn assert_mcp_codex_reference_is_not_found(
+        db: &Database,
+        project_id: &str,
+        event_id: &str,
+        reference: EventCodexReferenceWrite,
+        codex_id: &str,
+    ) -> String {
+        let before_counts = event_reference_effect_counts(db, event_id);
+        let before_snapshot = if before_counts.0 == 0 {
+            None
+        } else {
+            Some(
+                db.with_conn(|conn| collect_event_snapshot(conn, event_id))
+                    .expect("snapshot before rejected reference"),
+            )
+        };
+        let message = event_codex_reference_write(
+            db,
+            project_id,
+            event_id,
+            reference,
+            codex_id,
+            Some("mcp"),
+        )
+        .expect_err("hidden or missing MCP Codex reference must be rejected")
+        .to_string();
+        assert_eq!(
+            message,
+            format!("codex entry '{codex_id}' not found in project '{project_id}'")
+        );
+        assert_eq!(event_reference_effect_counts(db, event_id), before_counts);
+        if let Some(before) = before_snapshot {
+            assert_eq!(
+                db.with_conn(|conn| collect_event_snapshot(conn, event_id))
+                    .expect("snapshot after rejected reference"),
+                before
+            );
+        }
+        message
+    }
+
+    fn normalize_reference_id(message: &str, codex_id: &str) -> String {
+        message.replace(codex_id, "<codex-id>")
+    }
+
+    #[test]
+    fn event_mcp_hidden_and_missing_codex_references_are_indistinguishable_and_atomic() {
+        for reference in [
+            EventCodexReferenceWrite::CreatePrimary,
+            EventCodexReferenceWrite::CreateLocation,
+            EventCodexReferenceWrite::CreateParticipant,
+            EventCodexReferenceWrite::UpdatePrimary,
+            EventCodexReferenceWrite::UpdateLocation,
+            EventCodexReferenceWrite::SetParticipants,
+        ] {
+            let db = test_db();
+            let project_id = insert_project(&db);
+            let hidden = seed_event_reference_codex(
+                &db,
+                &project_id,
+                EventCodexVisibility::BaseHidden,
+            );
+            let unknown_override = seed_event_reference_codex(
+                &db,
+                &project_id,
+                EventCodexVisibility::UnknownOverride,
+            );
+            let missing = seed_event_reference_codex(
+                &db,
+                &project_id,
+                EventCodexVisibility::Missing,
+            );
+            let is_create = matches!(
+                reference,
+                EventCodexReferenceWrite::CreatePrimary
+                    | EventCodexReferenceWrite::CreateLocation
+                    | EventCodexReferenceWrite::CreateParticipant
+            );
+            let event_id = if is_create {
+                "candidate-event".to_string()
+            } else {
+                create_event(&db, &project_id, "Seed", vec![], vec![]).0
+            };
+            seed_mcp_event_reference_authority(&db, &project_id, &event_id, reference);
+
+            let hidden_error = assert_mcp_codex_reference_is_not_found(
+                &db,
+                &project_id,
+                &event_id,
+                reference,
+                &hidden,
+            );
+            let unknown_error = assert_mcp_codex_reference_is_not_found(
+                &db,
+                &project_id,
+                &event_id,
+                reference,
+                &unknown_override,
+            );
+            let missing_error = assert_mcp_codex_reference_is_not_found(
+                &db,
+                &project_id,
+                &event_id,
+                reference,
+                &missing,
+            );
+            assert_eq!(
+                normalize_reference_id(&hidden_error, &hidden),
+                normalize_reference_id(&missing_error, &missing),
+                "base-hidden reference: {reference:?}"
+            );
+            assert_eq!(
+                normalize_reference_id(&unknown_error, &unknown_override),
+                normalize_reference_id(&missing_error, &missing),
+                "unknown override reference: {reference:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn event_mcp_can_reference_public_and_hidden_phase_only_codex() {
+        for visibility in [
+            EventCodexVisibility::Public,
+            EventCodexVisibility::HiddenPhaseOnly,
+        ] {
+            for reference in [
+                EventCodexReferenceWrite::CreatePrimary,
+                EventCodexReferenceWrite::CreateLocation,
+                EventCodexReferenceWrite::CreateParticipant,
+                EventCodexReferenceWrite::UpdatePrimary,
+                EventCodexReferenceWrite::UpdateLocation,
+                EventCodexReferenceWrite::SetParticipants,
+            ] {
+                let db = test_db();
+                let project_id = insert_project(&db);
+                let codex_id = seed_event_reference_codex(&db, &project_id, visibility);
+                let event_id = if matches!(
+                    reference,
+                    EventCodexReferenceWrite::CreatePrimary
+                        | EventCodexReferenceWrite::CreateLocation
+                        | EventCodexReferenceWrite::CreateParticipant
+                ) {
+                    "candidate-event".to_string()
+                } else {
+                    create_event(&db, &project_id, "Seed", vec![], vec![]).0
+                };
+                seed_mcp_event_reference_authority(&db, &project_id, &event_id, reference);
+
+                event_codex_reference_write(
+                    &db,
+                    &project_id,
+                    &event_id,
+                    reference,
+                    &codex_id,
+                    Some("mcp"),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("{visibility:?} reference {reference:?} must be allowed: {error}")
+                });
+                assert_event_codex_reference_written(&db, &event_id, reference, &codex_id);
+            }
+        }
+    }
+
+    #[test]
+    fn event_writes_do_not_add_hidden_codex_rejections_to_other_surfaces() {
+        for surface in [
+            Some("in-app-agent"),
+            Some("manual"),
+            Some("import"),
+            None,
+            Some("future-surface"),
+        ] {
+            for reference in [
+                EventCodexReferenceWrite::CreatePrimary,
+                EventCodexReferenceWrite::CreateLocation,
+                EventCodexReferenceWrite::CreateParticipant,
+                EventCodexReferenceWrite::UpdatePrimary,
+                EventCodexReferenceWrite::UpdateLocation,
+                EventCodexReferenceWrite::SetParticipants,
+            ] {
+                let db = test_db();
+                let project_id = insert_project(&db);
+                let hidden = insert_codex(&db, &project_id, "Hidden");
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?1",
+                        rusqlite::params![hidden],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed base-hidden Codex");
+
+                let event_id = if matches!(
+                    reference,
+                    EventCodexReferenceWrite::CreatePrimary
+                        | EventCodexReferenceWrite::CreateLocation
+                        | EventCodexReferenceWrite::CreateParticipant
+                ) {
+                    "candidate-event".to_string()
+                } else {
+                    create_event(&db, &project_id, "Seed", vec![], vec![]).0
+                };
+
+                let result = event_codex_reference_write(
+                    &db,
+                    &project_id,
+                    &event_id,
+                    reference,
+                    &hidden,
+                    surface,
+                );
+                result.unwrap_or_else(|error| {
+                    panic!(
+                        "surface {surface:?}, {reference:?} must retain current behavior: {error}"
+                    )
+                });
+                assert_event_codex_reference_written(&db, &event_id, reference, &hidden);
             }
         }
     }
@@ -19047,8 +20824,13 @@ mod tests {
             set_event_codex_patch(&mut same_value, field, Some(hidden.clone()));
             let unchanged = agent_event_update_impl(&db, same_value);
             let base_version = if surface == "mcp" {
-                let error = unchanged.expect_err("MCP must reject an unchanged hidden reference");
-                assert!(error.to_string().contains("NEX_EVENT_UPDATE_NO_CHANGE"));
+                let error = unchanged.expect_err("MCP must not expose a hidden reference id");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "codex entry '{hidden}' not found in project '{project_id}'"
+                    )
+                );
                 2
             } else {
                 assert_eq!(unchanged.unwrap()["version"], 3);
@@ -19089,8 +20871,10 @@ mod tests {
 
     #[test]
     fn event_update_applies_surface_specific_phase_hidden_guard() {
+        // hidden の Phase だけを持つ項目は、MCP の読みで見える（DR-PHC-1）ので、MCP も差し替えられる。
+        // 未知の surface だけが従来の強い判定のまま。
         for (surface, rejects) in [
-            (Some("mcp"), true),
+            (Some("mcp"), false),
             (Some("future-ai-surface"), true),
             (Some("in-app-agent"), false),
             (None, false),
@@ -19288,8 +21072,9 @@ mod tests {
         update.surface = Some("mcp".to_string());
         update.base_version = 2;
         update.primary_codex_id = Some(requested.clone());
-        let first = agent_event_update_with_request_impl(&db, update.clone(), Some("hidden-retry"))
-            .expect("first update");
+        let first =
+            agent_event_update_with_request_impl(&db, update.clone(), Some("hidden-retry"), None)
+                .expect("first update");
         db.with_conn(|conn| {
             conn.execute(
                 "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = ?1",
@@ -19305,7 +21090,7 @@ mod tests {
         agent_event_update_impl(&db, restore)
             .expect("make a different hidden reference current before retry");
 
-        let retry = agent_event_update_with_request_impl(&db, update, Some("hidden-retry"))
+        let retry = agent_event_update_with_request_impl(&db, update, Some("hidden-retry"), None)
             .expect("successful request retry replays before the hidden-reference check");
         assert_eq!(retry, first);
         assert_eq!(event_primary_codex(&db, &event_id), Some(initial));
@@ -20502,6 +22287,110 @@ mod tests {
         );
         assert!(participant_has(&db, &event_id, &local));
         assert!(!participant_has(&db, &event_id, &foreign));
+    }
+
+    #[test]
+    fn event_scene_references_reject_same_project_folders_atomically() {
+        let db = test_db();
+        let project_id = insert_project(&db);
+        let scene_id = insert_scene(&db, &project_id);
+        let next_scene_id = insert_scene(&db, &project_id);
+        let folder_id = "folder-1";
+        db.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+             VALUES (?, ?, 'folder', 'Folder', 'a1')",
+            &[json!(folder_id), json!(project_id)],
+            "run",
+        )
+        .expect("insert folder");
+        let expected_error = format!("scene '{folder_id}' not found in project '{project_id}'");
+
+        let mut create = empty_create(&project_id, "invalid sceneIds");
+        create.scene_ids = Some(vec![scene_id.clone(), folder_id.to_string()]);
+        let error = agent_event_create_impl(&db, create).expect_err("folder in sceneIds");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(table_count(&db, "events"), 0);
+        assert_eq!(table_count(&db, "scene_events"), 0);
+
+        let mut create = empty_create(&project_id, "invalid revealSceneId");
+        create.reveal_scene_id = Some(folder_id.to_string());
+        let error =
+            agent_event_create_impl(&db, create).expect_err("folder in create revealSceneId");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(table_count(&db, "events"), 0);
+        assert_eq!(table_count(&db, "scene_events"), 0);
+        assert_eq!(table_count(&db, "undo_journal"), 0);
+        assert_eq!(table_count(&db, "change_events"), 0);
+
+        let mut create = empty_create(&project_id, "valid scene references");
+        create.scene_ids = Some(vec![scene_id.clone()]);
+        create.reveal_scene_id = Some(scene_id.clone());
+        let created = agent_event_create_impl(&db, create).expect("create with a scene");
+        let event_id = created["entityId"].as_str().expect("entityId");
+        assert!(scene_link_has(&db, event_id, &scene_id));
+        assert_eq!(event_scalar_references(&db, event_id).2, Some(scene_id));
+        let before = event_update_state(&db, event_id);
+
+        let mut update = empty_update(&project_id, event_id);
+        update.reveal_scene_id = Some(folder_id.to_string());
+        let error =
+            agent_event_update_impl(&db, update).expect_err("folder in update revealSceneId");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(event_update_state(&db, event_id), before);
+
+        let error = agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, folder_id, event_id),
+            true,
+        )
+        .expect_err("folder in scene_event_link");
+        assert_eq!(error.to_string(), expected_error);
+        assert_eq!(event_update_state(&db, event_id), before);
+        assert_eq!(table_count(&db, "events"), 1);
+        assert_eq!(table_count(&db, "scene_events"), 1);
+
+        // An association with a non-scene node left by an earlier version can
+        // still be removed. Earlier versions wrote it through this same path,
+        // so link it as a scene first and then retype the node.
+        let legacy_id = insert_scene(&db, &project_id);
+        let legacy_link = scene_payload(&project_id, &legacy_id, event_id);
+        let legacy_request_id = legacy_link.request_id.clone();
+        let linked = agent_scene_event_mutate_impl(&db, legacy_link, true)
+            .expect("link before retyping");
+        db.execute(
+            "UPDATE tree_nodes SET node_type = 'folder' WHERE id = ?",
+            &[json!(legacy_id)],
+            "run",
+        )
+        .expect("retype the linked node");
+        let mut replay = scene_payload(&project_id, &legacy_id, event_id);
+        replay.request_id = legacy_request_id;
+        let replayed = agent_scene_event_mutate_impl(&db, replay, true)
+            .expect("replay the applied link request");
+        assert_eq!(replayed, linked);
+        agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, &legacy_id, event_id),
+            false,
+        )
+        .expect("unlink a legacy non-scene link");
+        assert!(!scene_link_has(&db, event_id, &legacy_id));
+        assert_eq!(table_count(&db, "scene_events"), 1);
+
+        let mut update = empty_update(&project_id, event_id);
+        update.reveal_scene_id = Some(next_scene_id.clone());
+        agent_event_update_impl(&db, update).expect("update revealSceneId with a scene");
+        assert_eq!(
+            event_scalar_references(&db, event_id).2,
+            Some(next_scene_id.clone())
+        );
+        agent_scene_event_mutate_impl(
+            &db,
+            scene_payload(&project_id, &next_scene_id, event_id),
+            true,
+        )
+        .expect("link a scene");
+        assert!(scene_link_has(&db, event_id, &next_scene_id));
     }
 
     #[test]

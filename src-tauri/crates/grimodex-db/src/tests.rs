@@ -1359,8 +1359,7 @@ fn test_search_fts_en_project_stems_query() {
 #[test]
 #[ignore = "measurement: run with --ignored to print trigram vs _en recall"]
 fn measure_en_fts_recall_trigram_vs_porter() {
-    let db = Database::new(Path::new(":memory:")).expect("open");
-    db.migrate().expect("migrate");
+    let db = current_schema_db();
     // A handful of scenes with inflected vocabulary, plus an en and a ja project.
     let scenes: &[(&str, &str)] = &[
         ("s1", "the soldiers were studying old maps by candlelight"),
@@ -2311,7 +2310,7 @@ fn test_delete_codex_entry_and_snippet_preserve_snapshot_versions() {
 
 #[test]
 fn test_integrity_check_clean_db() {
-    let db = test_db();
+    let db = current_schema_db();
     let report = db
         .integrity_check("default-project")
         .expect("integrity check");
@@ -2322,7 +2321,7 @@ fn test_integrity_check_clean_db() {
 
 #[test]
 fn test_integrity_check_detects_and_repairs_orphans() {
-    let db = test_db();
+    let db = current_schema_db();
 
     // source_chat_message_id now has a FK constraint; temporarily disable to simulate
     // corrupted/migrated data that integrity_check is designed to catch
@@ -3090,7 +3089,7 @@ fn insert_pe_run(db: &Database, id: &str, scope_target: Option<&str>, status: &s
 
 #[test]
 fn test_post_effect_tables_exist() {
-    let db = test_db();
+    let db = current_schema_db();
     let expected = [
         "post_effect_runs",
         "post_effect_annotations",
@@ -4004,7 +4003,7 @@ fn test_slim_fts_lists_cover_all_fts_tables() {
     // 新しい *_fts 表が追加されたのに SLIM_JA/EN_FTS_TABLES へ足し忘れると、slim
     // バックアップにその索引が残って容量を食う。schema の全 FTS5 表が slim リストで
     // カバーされることを parity gate する（seed_schema_parity と同じ流儀）。
-    let db = test_db();
+    let db = current_schema_db();
     let rows = db
         .execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND sql LIKE '%USING fts5%'",

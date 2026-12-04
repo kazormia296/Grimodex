@@ -3,18 +3,15 @@
  *
  * schema は中央のエディタと同じ配列（getEditorExtensions）から作る。別の一覧を持つと、
  * 中央にしか無い node／mark を含む本文が空になり、次の保存で上書きされる。除くのは
- * schema を持たない振る舞いだけ: 中央の画面（Toolbar、popover、余白、全体の store）を
- * 前提にするものと、打鍵の自動変換（Typography と約物の補完）。
+ * schema を持たない振る舞いのうち、中央の画面（Toolbar、popover、余白、全体の store）を
+ * 前提にするものだけ。打鍵の自動変換（Typography と約物の補完 autoPairBrackets）と
+ * 青空記法の入力規則は、中央と同じ設定で詳細欄にも効かせる。
  * 詳細欄の部品（遅延側）だけが import する。
  */
-import {
-  createDocument,
-  getSchema,
-  type Extensions,
-  type JSONContent,
-} from "@tiptap/core";
+import { getSchema, type Extensions, type JSONContent } from "@tiptap/core";
 import type { Schema } from "@tiptap/pm/model";
 import { getEditorExtensions } from "@/features/editor/extensions";
+import { readStoredBody } from "@/features/editor/document/readStoredBody";
 import { tiptapContentFromDb } from "@/lib/prosemirror";
 
 export const DETAIL_REMOVED_EXTENSIONS: ReadonlySet<string> = new Set([
@@ -31,9 +28,6 @@ export const DETAIL_REMOVED_EXTENSIONS: ReadonlySet<string> = new Set([
   "commentDecoration",
   "annotationDecoration",
   "gutterMarks",
-  "typography",
-  "typographySettings",
-  "autoPairBrackets",
 ]);
 
 let extensions: Extensions | null = null;
@@ -80,19 +74,15 @@ export function checkDetailDocument(content: object): DetailContent {
 }
 
 /**
- * DB の本文を詳細欄の本文にする。JSON でない文字列は schema の HTML として読む。
- * 文字列のまま editor に渡すと Markdown として解釈され、空行を含む code block が割れ、
- * 「[注]: …」の行が消える。
+ * DB の本文を詳細欄の本文にする。JSON でない文字列は中央と同じ読み方
+ * （readStoredBody。保存済みの HTML か、行ごとの段落にする平文）。
  */
 export function readDetailContent(
   raw: string | null | undefined,
 ): DetailContent {
   const content = tiptapContentFromDb(raw);
-  if (typeof content !== "string") return checkDetailDocument(content);
-  return {
-    readable: true,
-    content:
-      content &&
-      (createDocument(content, detailSchema()).toJSON() as JSONContent),
-  };
+  if (typeof content !== "string" && content.type === "doc") {
+    return checkDetailDocument(content);
+  }
+  return { readable: true, content: readStoredBody(raw) };
 }

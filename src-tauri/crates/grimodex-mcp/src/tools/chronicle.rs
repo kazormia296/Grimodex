@@ -730,7 +730,7 @@ pub struct CreateEventParams {
     #[serde(default)]
     #[schemars(skip)]
     pub secret: Option<bool>,
-    /// Optional scene id where readers learn of this event; chronicle read tools mark it so earlier scenes aren't written as if readers knew. It does not hide the event. Omit or pass empty for none.
+    /// Optional scene ID to save as the event's disclosure scene. Omit or pass an empty string to leave it unset.
     pub reveal_scene_id: Option<String>,
     /// Participant codex ids to attach (optional).
     pub participant_codex_ids: Option<Vec<String>>,
@@ -871,7 +871,7 @@ pub struct UpdateEventParams {
     #[serde(default)]
     #[schemars(skip)]
     pub secret: Option<bool>,
-    /// Optional scene id where readers learn of this event; chronicle read tools mark it so earlier scenes aren't written as if readers knew. It does not hide the event. Omit to leave unchanged; pass an empty string to clear.
+    /// Optional scene ID to save as the event's disclosure scene. Omit to leave unchanged or pass an empty string to clear.
     pub reveal_scene_id: Option<String>,
 }
 
@@ -979,6 +979,7 @@ pub async fn update_event(
             human_approval: None,
         },
         Some(request_id),
+        server.event_write_exemption(),
     )
     .map_err(|error| {
         use grimodex_core::chronicle_time::ChronicleDateRangeError;
@@ -1278,15 +1279,22 @@ mod tests {
     use super::*;
     use crate::db::tests::make_simple_db;
     use rusqlite::params;
+    use std::collections::HashSet;
+
+    const FULL_POLICY: &str = r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#;
 
     /// Writable (or readonly) server over the shared fixture with projects
     /// p1 (active) and p2 (the XPROJ "other" project) use an explicit full
     /// policy; licensing is off in tests.
     fn make_server(readonly: bool) -> GrimodexServer {
+        make_server_with_scope(readonly, false)
+    }
+
+    fn make_server_with_scope(readonly: bool, all_projects: bool) -> GrimodexServer {
         let conn = make_simple_db();
         conn.execute(
             "INSERT INTO projects (id, title, ai_policy) VALUES ('p1', 'Novel', ?1)",
-            [r#"{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}"#],
+            [FULL_POLICY],
         )
         .unwrap();
         conn.execute(
@@ -1300,7 +1308,7 @@ mod tests {
         GrimodexServer::new(
             conn,
             "p1".to_string(),
-            false,
+            all_projects,
             readonly,
             "sess-mcp".to_string(),
             policy,
@@ -1395,6 +1403,77 @@ mod tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap()
+    }
+
+    fn event_write_state(server: &GrimodexServer, event_id: &str) -> serde_json::Value {
+        let conn = server.conn.lock().unwrap();
+        let event: String = conn
+            .query_row(
+                "SELECT json_object(
+                    'id', id, 'title', title, 'version', version,
+                    'primaryCodexId', primary_codex_id,
+                    'locationCodexId', location_codex_id
+                 ) FROM events WHERE id = ?1",
+                params![event_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT codex_entry_id, role FROM event_participants
+                 WHERE event_id = ?1 ORDER BY codex_entry_id",
+            )
+            .unwrap();
+        let participants: Vec<(String, Option<String>)> = statement
+            .query_map(params![event_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        serde_json::json!({"event": event, "participants": participants})
+    }
+
+    fn seed_codex_reference_visibility(server: &GrimodexServer) {
+        for id in ["hidden-base", "unknown-override", "hidden-phase", "visible"] {
+            seed_codex(server, "p1", id);
+        }
+        let conn = server.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE codex_entries SET context_mode = 'hidden' WHERE id = 'hidden-base'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE codex_entries SET context_mode = 'mentioned' WHERE id = 'unknown-override'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE codex_entries SET context_mode = 'always'
+             WHERE id IN ('hidden-phase', 'visible')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+             VALUES ('hidden-phase-row', 'hidden-phase', '', 'hidden')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+             VALUES ('unknown-override-row', 'unknown-override', '', 'future-mode')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints = OFF")
+            .unwrap();
+    }
+
+    fn assert_same_mcp_error(actual: &ErrorData, missing: &ErrorData) {
+        assert_eq!(actual.code, missing.code);
+        assert_eq!(actual.message, missing.message);
     }
 
     fn set_secret(server: &GrimodexServer, id: &str) {
@@ -2424,6 +2503,50 @@ mod tests {
     // ── tracked write round-trip ─────────────────────────────────────────────
 
     #[tokio::test]
+    async fn create_event_appends_after_legacy_scan_ordinals() {
+        for tail in ["a000000000000", "a000000000010"] {
+            let server = make_server(false);
+            seed_event(&server, "p1", "legacy", "Old event", tail);
+            seed_event(&server, "p2", "foreign", "Other project", "b00");
+            let params = || {
+                serde_json::from_value::<CreateEventParams>(serde_json::json!({
+                    "request_id": "append-event",
+                    "title": "Appended",
+                    "start_time": 10,
+                    "precision": "exact"
+                }))
+                .unwrap()
+            };
+            let created = result_json(&create_event(&server, params()).await.unwrap());
+            assert_eq!(
+                result_json(&create_event(&server, params()).await.unwrap()),
+                created
+            );
+            let conn = server.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("SELECT id, ordinal FROM events WHERE project_id = 'p1' ORDER BY ordinal")
+                .unwrap();
+            let events = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                events,
+                [
+                    ("legacy".to_string(), tail.to_string()),
+                    (
+                        created["id"].as_str().unwrap().to_string(),
+                        "a1".to_string()
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn create_event_is_tracked_with_mcp_surface() {
         let server = make_server(false);
         let res = create_event(
@@ -2687,6 +2810,337 @@ mod tests {
             assert_eq!(snapshot["eventData"]["detail"], "rich-detail");
             assert_eq!(snapshot["eventData"]["laneGroup"], "lane-a");
         }
+    }
+
+    #[tokio::test]
+    async fn update_event_pinned_preserves_author_ownership_and_audits_only_overrides() {
+        use grimodex_db::agent_event_write_probe::{
+            agent_event_write_probe, AgentEventWriteProbeResult,
+        };
+        use serde_json::{json, Value};
+
+        let server = GrimodexServer::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+            "p1".into(),
+            false,
+            false,
+            "session".into(),
+            grimodex_core::policy::parse_policy_json(FULL_POLICY).toggles,
+        );
+        server.conn.migrate().unwrap();
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (id, ai_policy) VALUES ('p1', ?1)",
+                [FULL_POLICY],
+            )
+            .unwrap();
+        seed_scene(&server, "p1", "reveal");
+        seed_event(&server, "p1", "author", "Before", "a0");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET start_time = 5, start_granularity = 'day', secret = 1
+              WHERE id = 'author';
+             DELETE FROM narrative_field_authority WHERE entity_id = 'author'
+               AND field_path IN ('/title', '/revealSceneId');",
+            )
+            .unwrap();
+
+        for (input, path, version) in [
+            (
+                json!({
+                    "request_id": "set-reveal", "event_id": "author", "base_version": 0,
+                    "reveal_scene_id": "reveal",
+                }),
+                "/revealSceneId",
+                1,
+            ),
+            (
+                json!({
+                    "request_id": "author-update", "event_id": "author", "base_version": 1,
+                    "title": "After", "note": "AI note", "secret": false,
+                }),
+                "/title",
+                2,
+            ),
+        ] {
+            let updated = update_event(&server, serde_json::from_value(input).unwrap())
+                .await
+                .unwrap();
+            let result = result_json(&updated);
+            assert_eq!(result["version"], version);
+            let audit: String = server
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT payload FROM change_events WHERE event_uid = ?1",
+                    [result["changeEventUid"].as_str().unwrap()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let audit: Value = serde_json::from_str(&audit).unwrap();
+            assert_eq!(audit["humanFieldOverride"], "mcp-no-approval");
+            assert_eq!(audit["paths"], json!([path]));
+        }
+        {
+            let conn = server.conn.lock().unwrap();
+            let state: (String, String, i64) = conn
+                .query_row(
+                    "SELECT title, reveal_scene_id, secret FROM events WHERE id = 'author'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(state, ("After".to_owned(), "reveal".to_owned(), 1));
+            for (path, expected) in [
+                ("/title", "human"),
+                ("/revealSceneId", "human"),
+                ("/note", "ai"),
+            ] {
+                let owner: String = conn
+                    .query_row(
+                        "SELECT owner_kind FROM narrative_field_authority
+                      WHERE project_id = 'p1' AND entity_kind = 'event'
+                        AND entity_id = 'author' AND field_path = ?1",
+                        [path],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(owner, expected, "{path}");
+            }
+        }
+
+        assert!(matches!(
+            agent_event_write_probe(
+                &server.conn,
+                json!({
+                    "projectId": "p1", "eventId": "author", "tool": "update_event",
+                    "payload": {"title": "In-app edit"},
+                })
+            ),
+            AgentEventWriteProbeResult::NeedsApproval { .. }
+        ));
+        update_event(
+            &server,
+            serde_json::from_value(json!({
+                "request_id": "clear-reveal", "event_id": "author", "base_version": 2,
+                "reveal_scene_id": "",
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT reveal_scene_id IS NULL FROM events WHERE id = ?1",
+                "author"
+            ),
+            1
+        );
+        let before = event_write_counts(&server);
+        let error = delete_event(
+            &server,
+            EventIdParams {
+                request_id: "delete-author".into(),
+                event_id: "author".into(),
+                base_version: 3,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "internal error");
+        assert_eq!(event_write_counts(&server), before);
+    }
+
+    #[tokio::test]
+    async fn update_event_all_projects_never_gets_override_even_after_select() {
+        use serde_json::json;
+
+        let server = make_server_with_scope(false, true);
+        seed_event(&server, "p1", "author-1", "One", "a0");
+        seed_event(&server, "p2", "author-2", "Two", "a0");
+        server.conn.lock().unwrap().execute_batch(
+            "UPDATE projects SET ai_policy = (SELECT ai_policy FROM projects WHERE id = 'p1')
+              WHERE id = 'p2';
+             UPDATE events SET start_time = 5, start_granularity = 'day';
+             UPDATE narrative_field_authority SET owner_kind = 'human' WHERE field_path = '/title';",
+        ).unwrap();
+        let before = event_write_counts(&server);
+
+        for (project, event) in [("p1", "author-1"), ("p2", "author-2")] {
+            if project == "p2" {
+                crate::tools::project::select_project(
+                    &server,
+                    crate::tools::project::SelectProjectParams {
+                        project_id: project.into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(server.project_id(), project);
+            assert!(server.event_write_exemption().is_none());
+            let error = update_event(
+                &server,
+                serde_json::from_value(json!({
+                    "request_id": format!("update-{event}"), "event_id": event,
+                    "base_version": 0, "title": "Denied",
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.message, "internal error");
+            let error = delete_event(
+                &server,
+                EventIdParams {
+                    request_id: format!("delete-{event}"),
+                    event_id: event.into(),
+                    base_version: 0,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.message, "internal error");
+            assert_eq!(
+                scalar(&server, "SELECT version FROM events WHERE id = ?1", event),
+                0
+            );
+        }
+        assert_eq!(event_write_counts(&server), before);
+    }
+
+    #[tokio::test]
+    async fn update_event_all_projects_cannot_set_the_reveal_scene_of_an_author_event() {
+        use serde_json::json;
+
+        let server = make_server_with_scope(false, true);
+        seed_scene(&server, "p1", "reveal-scene");
+        seed_event(&server, "p1", "author-reveal", "Author", "a0");
+        seed_event(&server, "p1", "ai-reveal", "Generated", "a1");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET start_time = 5, start_granularity = 'day';
+             DELETE FROM narrative_field_authority WHERE field_path = '/revealSceneId';
+             UPDATE narrative_field_authority SET owner_kind = 'ai';
+             UPDATE narrative_field_authority SET owner_kind = 'human'
+              WHERE entity_id = 'author-reveal' AND field_path = '/title';",
+            )
+            .unwrap();
+        let before = event_write_counts(&server);
+        let input = |event: &str, request: &str| {
+            serde_json::from_value(json!({
+                "request_id": request, "event_id": event, "base_version": 0,
+                "reveal_scene_id": "reveal-scene",
+            }))
+            .unwrap()
+        };
+
+        let error = update_event(&server, input("author-reveal", "reveal-author"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "internal error");
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT version = 0 AND reveal_scene_id IS NULL FROM events WHERE id = ?1",
+                "author-reveal"
+            ),
+            1
+        );
+        assert_eq!(event_write_counts(&server), before);
+
+        // An event whose fields are all AI-owned is not an author event.
+        update_event(&server, input("ai-reveal", "reveal-ai"))
+            .await
+            .unwrap();
+        assert_eq!(
+            scalar(
+                &server,
+                "SELECT reveal_scene_id = 'reveal-scene' FROM events WHERE id = ?1",
+                "ai-reveal"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn update_event_pinned_override_is_project_bound_and_respects_locks() {
+        use grimodex_db::agent_writes::agent_event_update_with_request_impl;
+        use serde_json::json;
+
+        assert!(make_server(true).event_write_exemption().is_none());
+        let server = make_server(false);
+        seed_event(&server, "p1", "locked", "Locked", "a0");
+        seed_event(&server, "p2", "foreign", "Foreign", "a0");
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "UPDATE events SET start_time = 5, start_granularity = 'day';
+             UPDATE narrative_field_authority SET owner_kind = 'human',
+                explicit_lock = (entity_id = 'locked') WHERE field_path = '/title';",
+            )
+            .unwrap();
+        let before = event_write_counts(&server);
+        let params = |event| {
+            serde_json::from_value(json!({
+                "request_id": "denied", "event_id": event, "base_version": 0, "title": "Denied",
+            }))
+            .unwrap()
+        };
+        assert_eq!(
+            update_event(&server, params("locked"))
+                .await
+                .unwrap_err()
+                .message,
+            "internal error"
+        );
+        for event in ["foreign", "missing"] {
+            assert_eq!(
+                update_event(&server, params(event))
+                    .await
+                    .unwrap_err()
+                    .message,
+                "event not found"
+            );
+        }
+        let error = agent_event_update_with_request_impl(
+            &server.conn,
+            serde_json::from_value(json!({
+                "projectId": "p2", "sessionId": "session", "surface": "mcp",
+                "eventId": "foreign", "baseVersion": 0, "title": "Denied",
+            }))
+            .unwrap(),
+            Some("mismatched-override"),
+            server.event_write_exemption(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("exemption binding mismatch"));
+        let error = agent_event_update_with_request_impl(
+            &server.conn,
+            serde_json::from_value(json!({
+                "projectId": "p1", "sessionId": "session", "surface": "mcp",
+                "eventId": "foreign", "baseVersion": 0, "title": "Denied",
+            }))
+            .unwrap(),
+            Some("foreign-event"),
+            server.event_write_exemption(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("not found in project"));
+        assert_eq!(event_write_counts(&server), before);
     }
 
     #[tokio::test]
@@ -3729,7 +4183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chronicle_tools_omit_hidden_codex_ids_and_names() {
+    async fn chronicle_tools_keep_base_hidden_codex_hidden_and_expose_hidden_phase_entries() {
         let server = make_server(false);
         seed_scene(&server, "p1", "s1");
         for id in [
@@ -3858,7 +4312,14 @@ mod tests {
         );
         assert_eq!(detail["primaryCharacter"], serde_json::Value::Null);
         assert_eq!(detail["location"], serde_json::Value::Null);
-        assert!(detail["participants"].as_array().unwrap().is_empty());
+        assert_eq!(
+            detail["participants"],
+            serde_json::json!([{
+                "codexId": "hidden-phase",
+                "name": "Secret Phase Person",
+                "role": "supporting"
+            }])
+        );
 
         let hidden_timeline = result_json(
             &get_character_timeline(
@@ -3906,7 +4367,12 @@ mod tests {
         );
         assert!(hidden_timeline.is_null());
         assert_eq!(hidden_timeline, missing_timeline);
-        assert_eq!(hidden_phase_timeline, missing_timeline);
+        assert_eq!(hidden_phase_timeline["character"], "Secret Phase Person");
+        assert!(hidden_phase_timeline["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["id"] == "event-hidden-death"));
         assert_eq!(foreign_timeline, missing_timeline);
         let empty_timeline = result_json(
             &get_character_timeline(
@@ -3961,22 +4427,189 @@ mod tests {
         assert_eq!(characters[0]["codexId"], "hero");
         assert_eq!(characters[0]["location"], serde_json::Value::Null);
 
-        for output in [
-            &list,
-            &detail,
-            &hidden_timeline,
-            &hidden_phase_timeline,
-            &state,
-        ] {
+        let listed_hidden_phase_event = list["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["id"] == "event-hidden-death")
+            .unwrap();
+        assert_eq!(
+            listed_hidden_phase_event["primaryCharacter"],
+            "Secret Phase Person"
+        );
+
+        for output in [&list, &detail, &hidden_timeline, &state] {
             let json = output.to_string();
-            for hidden_id in ["hidden-base", "hidden-phase", "hidden-place"] {
+            for hidden_id in ["hidden-base", "hidden-place"] {
                 assert!(!json.contains(hidden_id), "{hidden_id} leaked in {json}");
             }
-            for hidden_name in ["Secret Base Person", "Secret Phase Person", "Secret Place"] {
+            for hidden_name in ["Secret Base Person", "Secret Place"] {
                 assert!(
                     !json.contains(hidden_name),
                     "{hidden_name} leaked in {json}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chronicle_tools_omit_codex_ids_and_names_with_unknown_context_modes() {
+        let server = make_server(false);
+        seed_scene(&server, "p1", "s1");
+        seed_event(&server, "p1", "event-base", "Event", "a0");
+        seed_event(&server, "p1", "event-phase", "Event", "a1");
+        seed_event(&server, "p1", "event-visible", "Event", "a2");
+        {
+            let conn = server.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO codex_entries (id, project_id, name, context_mode)
+                 VALUES ('unknown-base', 'p1', 'Unknown Base Person', 'future-mode'),
+                        ('unknown-phase', 'p1', 'Unknown Phase Person', 'mentioned'),
+                        ('hero', 'p1', 'Hero', 'always'),
+                        ('companion', 'p1', 'Companion', 'mentioned'),
+                        ('place', 'p1', 'Visible Place', 'suppress');
+                 INSERT INTO codex_entry_phases (id, entry_id, label, context_mode_override)
+                 VALUES ('unknown-phase-row', 'unknown-phase', '', 'future-mode'),
+                        ('place-phase-row', 'place', '', 'always');
+                 UPDATE events SET primary_codex_id = 'unknown-base',
+                     location_codex_id = 'unknown-phase', start_time = 1, start_granularity = 'day'
+                 WHERE id = 'event-base';
+                 UPDATE events SET primary_codex_id = 'unknown-phase',
+                     location_codex_id = 'unknown-base', start_time = 2, start_granularity = 'day'
+                 WHERE id = 'event-phase';
+                 UPDATE events SET primary_codex_id = 'hero',
+                     location_codex_id = 'place', start_time = 3, start_granularity = 'day'
+                 WHERE id = 'event-visible';
+                 INSERT INTO event_participants (event_id, codex_entry_id, role)
+                 VALUES ('event-base', 'unknown-phase', 'supporting'),
+                        ('event-phase', 'unknown-base', 'supporting'),
+                        ('event-visible', 'companion', 'supporting');
+                 INSERT INTO scene_events (scene_id, event_id) VALUES ('s1', 'event-visible');",
+            )
+            .unwrap();
+        }
+
+        let list = result_json(
+            &list_events(&server, ListEventsParams { kind: None, scene_id: None })
+                .await
+                .unwrap(),
+        );
+        let events = list["events"].as_array().unwrap();
+        let missing_timeline = result_json(
+            &get_character_timeline(
+                &server,
+                GetCharacterTimelineParams {
+                    codex_id: "missing-codex".into(),
+                    scene_id: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(missing_timeline.is_null());
+        let mut outputs = Vec::new();
+        for (event_id, codex_id) in [("event-base", "unknown-base"), ("event-phase", "unknown-phase")] {
+            let listed = events.iter().find(|event| event["id"] == event_id).unwrap();
+            assert_eq!(
+                listed["primaryCharacter"],
+                serde_json::Value::Null,
+                "{event_id}"
+            );
+
+            let detail = result_json(
+                &get_event_detail(
+                    &server,
+                    GetEventDetailParams {
+                        event_id: event_id.into(),
+                        scene_id: None,
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(detail["primaryCharacter"], serde_json::Value::Null);
+            assert_eq!(detail["location"], serde_json::Value::Null);
+            assert!(detail["participants"].as_array().unwrap().is_empty());
+
+            let timeline = result_json(
+                &get_character_timeline(
+                    &server,
+                    GetCharacterTimelineParams {
+                        codex_id: codex_id.into(),
+                        scene_id: None,
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(timeline, missing_timeline);
+            outputs.extend([detail, timeline]);
+        }
+
+        let listed = events
+            .iter()
+            .find(|event| event["id"] == "event-visible")
+            .unwrap();
+        assert_eq!(listed["primaryCharacter"], "Hero");
+        let detail = result_json(
+            &get_event_detail(
+                &server,
+                GetEventDetailParams {
+                    event_id: "event-visible".into(),
+                    scene_id: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(detail["primaryCharacter"], "Hero");
+        assert_eq!(detail["location"], "Visible Place");
+        assert_eq!(
+            detail["participants"],
+            serde_json::json!([{"codexId": "companion", "name": "Companion", "role": "supporting"}])
+        );
+        let timeline = result_json(
+            &get_character_timeline(
+                &server,
+                GetCharacterTimelineParams {
+                    codex_id: "hero".into(),
+                    scene_id: None,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(timeline["character"], "Hero");
+        assert_eq!(timeline["events"][0]["id"], "event-visible");
+
+        let state = result_json(
+            &get_chronicle_state(
+                &server,
+                GetChronicleStateParams {
+                    scene_id: Some("s1".into()),
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let characters = state["characters"].as_array().unwrap();
+        let hero = characters
+            .iter()
+            .find(|character| character["codexId"] == "hero")
+            .unwrap();
+        assert_eq!(hero["name"], "Hero");
+        assert_eq!(hero["location"], "Visible Place");
+
+        outputs.extend([list, detail, timeline, state]);
+        for output in outputs {
+            let json = output.to_string();
+            for hidden in [
+                "unknown-base",
+                "unknown-phase",
+                "Unknown Base Person",
+                "Unknown Phase Person",
+            ] {
+                assert!(!json.contains(hidden), "{hidden} leaked in {json}");
             }
         }
     }
@@ -3994,5 +4627,182 @@ mod tests {
         .await
         .unwrap();
         assert!(result_json(&res).is_null());
+    }
+
+    #[tokio::test]
+    async fn create_event_hidden_codex_errors_match_missing_and_write_nothing() {
+        let server = make_server(false);
+        seed_codex_reference_visibility(&server);
+        let before = event_write_counts(&server);
+        let params = |field: &str, codex_id: &str| CreateEventParams {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            title: "Event".to_string(),
+            note: None,
+            kind: None,
+            primary_codex_id: (field == "primary").then(|| codex_id.to_string()),
+            location_codex_id: (field == "location").then(|| codex_id.to_string()),
+            start_time: Some(0),
+            precision: Some("exact".to_string()),
+            end_time: None,
+            start_minute: None,
+            end_minute: None,
+            start_granularity: None,
+            end_granularity: None,
+            secret: None,
+            reveal_scene_id: None,
+            participant_codex_ids: (field == "participant")
+                .then(|| vec![codex_id.to_string()]),
+            scene_ids: None,
+        };
+
+        for field in ["primary", "location", "participant"] {
+            let missing = create_event(&server, params(field, "missing-codex"))
+                .await
+                .expect_err("missing Codex reference must fail");
+            assert_eq!(event_write_counts(&server), before);
+            for hidden_id in ["hidden-base", "unknown-override"] {
+                let error = create_event(&server, params(field, hidden_id))
+                    .await
+                    .expect_err("hidden Codex reference must fail");
+                assert_same_mcp_error(&error, &missing);
+                assert_eq!(event_write_counts(&server), before, "field {field}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn update_event_hidden_codex_errors_match_missing_and_write_nothing() {
+        let server = make_server(false);
+        seed_codex_reference_visibility(&server);
+        seed_event(&server, "p1", "e1", "Original", "a0");
+        let before_counts = event_write_counts(&server);
+        let before_state = event_write_state(&server, "e1");
+        let params = |field: &str, codex_id: &str| UpdateEventParams {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            event_id: "e1".to_string(),
+            base_version: 0,
+            title: None,
+            note: None,
+            kind: None,
+            primary_codex_id: (field == "primary").then(|| codex_id.to_string()),
+            location_codex_id: (field == "location").then(|| codex_id.to_string()),
+            start_time: None,
+            end_time: None,
+            start_minute: None,
+            end_minute: None,
+            start_granularity: None,
+            end_granularity: None,
+            precision: None,
+            secret: None,
+            reveal_scene_id: None,
+        };
+
+        for field in ["primary", "location"] {
+            let missing = update_event(&server, params(field, "missing-codex"))
+                .await
+                .expect_err("missing Codex reference must fail");
+            assert_eq!(event_write_counts(&server), before_counts);
+            for hidden_id in ["hidden-base", "unknown-override"] {
+                let error = update_event(&server, params(field, hidden_id))
+                    .await
+                    .expect_err("hidden Codex reference must fail");
+                assert_same_mcp_error(&error, &missing);
+                assert_eq!(event_write_counts(&server), before_counts, "field {field}");
+                assert_eq!(event_write_state(&server, "e1"), before_state);
+            }
+            assert_eq!(event_write_state(&server, "e1"), before_state);
+        }
+    }
+
+    #[tokio::test]
+    async fn set_participants_hidden_codex_errors_match_missing_and_write_nothing() {
+        let server = make_server(false);
+        seed_codex_reference_visibility(&server);
+        seed_event(&server, "p1", "e1", "Original", "a0");
+        let before_counts = event_write_counts(&server);
+        let before_state = event_write_state(&server, "e1");
+        let params = |codex_id: &str| SetParticipantsParams {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            event_id: "e1".to_string(),
+            base_version: 0,
+            codex_entry_ids: vec![codex_id.to_string()],
+        };
+        let missing = set_event_participants(&server, params("missing-codex"))
+            .await
+            .expect_err("missing Codex reference must fail");
+        assert_eq!(event_write_counts(&server), before_counts);
+        for hidden_id in ["hidden-base", "unknown-override"] {
+            let error = set_event_participants(&server, params(hidden_id))
+                .await
+                .expect_err("hidden Codex reference must fail");
+            assert_same_mcp_error(&error, &missing);
+            assert_eq!(event_write_counts(&server), before_counts);
+            assert_eq!(event_write_state(&server, "e1"), before_state);
+        }
+    }
+
+    #[tokio::test]
+    async fn set_participants_rejections_match_the_chronicle_read_hidden_set() {
+        let server = make_server(false);
+        seed_codex_reference_visibility(&server);
+        seed_event(&server, "p1", "e1", "Original", "a0");
+        let read_hidden = {
+            let conn = server.conn.lock().unwrap();
+            crate::db::chronicle_hidden_codex_ids(&conn, "p1").unwrap()
+        };
+        assert_eq!(
+            read_hidden,
+            HashSet::from(["hidden-base".to_string(), "unknown-override".to_string()])
+        );
+        let missing = set_event_participants(
+            &server,
+            SetParticipantsParams {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                event_id: "e1".to_string(),
+                base_version: 0,
+                codex_entry_ids: vec!["missing-codex".to_string()],
+            },
+        )
+        .await
+        .expect_err("missing Codex reference must fail");
+        let mut write_rejected = HashSet::new();
+
+        for codex_id in ["hidden-base", "unknown-override", "hidden-phase", "visible"] {
+            let before_counts = event_write_counts(&server);
+            let before_state = event_write_state(&server, "e1");
+            let base_version = scalar(&server, "SELECT version FROM events WHERE id = ?1", "e1");
+            let result = set_event_participants(
+                &server,
+                SetParticipantsParams {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    event_id: "e1".to_string(),
+                    base_version,
+                    codex_entry_ids: vec![codex_id.to_string()],
+                },
+            )
+            .await;
+            match result {
+                Err(error) => {
+                    assert_same_mcp_error(&error, &missing);
+                    write_rejected.insert(codex_id.to_string());
+                    assert_eq!(event_write_counts(&server), before_counts);
+                    assert_eq!(event_write_state(&server, "e1"), before_state);
+                }
+                Ok(_) => {
+                    assert!(!read_hidden.contains(codex_id));
+                    let conn = server.conn.lock().unwrap();
+                    let count: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM event_participants
+                             WHERE event_id = 'e1' AND codex_entry_id = ?1",
+                            params![codex_id],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(count, 1, "visible Codex reference must be persisted");
+                }
+            }
+        }
+        assert_eq!(write_rejected, read_hidden);
     }
 }

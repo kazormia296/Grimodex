@@ -31,6 +31,11 @@ import {
   pulseHighlight,
 } from "./gsap";
 
+type MotionSettings = Pick<
+  ReturnType<typeof useSettingsStore.getState>,
+  "getBoolean"
+>;
+
 function setMatchMedia(matches: boolean) {
   Object.defineProperty(window, "matchMedia", {
     writable: true,
@@ -41,10 +46,9 @@ function setMatchMedia(matches: boolean) {
 describe("gsap presets", () => {
   beforeEach(() => {
     setMatchMedia(false);
-    vi.mocked(useSettingsStore.getState).mockReturnValue({
-      getBoolean: (_k: string, def: boolean) => def,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    } as any);
+    vi.mocked<() => MotionSettings>(useSettingsStore.getState).mockReturnValue({
+      getBoolean: (_k: string, def) => def!,
+    });
     vi.mocked(gsap.timeline).mockClear();
     vi.mocked(gsap.fromTo).mockClear();
   });
@@ -58,10 +62,11 @@ describe("gsap presets", () => {
     });
 
     it("returns null when app reduceMotion is true", () => {
-      vi.mocked(useSettingsStore.getState).mockReturnValue({
+      vi.mocked<() => MotionSettings>(
+        useSettingsStore.getState,
+      ).mockReturnValue({
         getBoolean: () => true,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      } as any);
+      });
       const el = document.createElement("div");
       expect(celebrationBurst(el)).toBeNull();
     });

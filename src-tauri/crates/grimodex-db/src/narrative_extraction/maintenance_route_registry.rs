@@ -274,8 +274,7 @@ mod tests {
 
     #[test]
     fn unmarked_completed_dispatch_does_not_reacquire_busy_connection() {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate database");
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         let no_stop = || Ok(());
         let no_run = |_: &str| Ok(());
         let no_work = |_: &DesiredWork| Ok(());

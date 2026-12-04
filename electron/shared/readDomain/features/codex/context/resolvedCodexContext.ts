@@ -43,7 +43,7 @@ export interface ResolvedCodexContexts<TEntry> {
 }
 
 /**
- * Resolve every candidate at one temporal anchor before any visibility or
+ * Resolve every AI candidate at one temporal anchor before any visibility or
  * trigger policy is applied. Keeping the batch boundary here prevents callers
  * from accidentally selecting against Base rows and resolving only afterward.
  */
@@ -82,6 +82,7 @@ export function resolveCodexContexts<
         input.anchor,
         input.sceneTimeIndex,
         input.resolutionMode,
+        { foldForAi: true },
       ),
     );
   }

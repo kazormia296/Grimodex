@@ -4,7 +4,7 @@ import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { eq } from "drizzle-orm";
 import { db } from "@/db/client";
 import { codexDetailValues, codexDetailDefinitions } from "@/db/schema";
-import { invoke } from "@/lib/tauri";
+import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { flattenDocForCodex } from "@/features/editor/codexDocFlatten";
 import { countSceneBodyCharsFromJson } from "@/features/editor/charCountForBody";
@@ -20,11 +20,7 @@ import {
   registeredSaveHandlerIds,
 } from "@/features/editor/editorSaveRegistry";
 import { listNodes, loadSceneContents } from "@/features/tree/api";
-import {
-  listCodexEntries,
-  listCodexMatchTargets,
-  type CodexEntry,
-} from "../api";
+import { listCodexEntriesForRename, listCodexMatchTargets } from "../api";
 import { listCodexRelations } from "../codexRelationApi";
 import { useCodexStore } from "../codexStore";
 import { enqueueRescan } from "../mentionRescanQueue";
@@ -46,7 +42,11 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { getCurrentProjectId } from "@/features/project/projectStore";
 import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
+import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
+import { collectRenameWriteTargets } from "./renameWriteTargets";
 
 /**
  * Rename propagation engine (Item C apply layer).
@@ -69,6 +69,18 @@ import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode"
 // Sentinel source-group for setLiveContent: out of band of every real editor
 // group (panes use 0/1), so no open editor filters our resync out as "its own".
 const RESYNC_GROUP = -1;
+
+/**
+ * 適用が、準備時から対象の版が進んでいて拒否された（native の
+ * `CODEX_RENAME_VERSION_MISMATCH`。何も書き換わっていない）。コロンの有無は
+ * browser-mock と native で揺れるので message の包含で見る。
+ */
+export function isRenameVersionMismatch(error: unknown): boolean {
+  return (
+    error instanceof IpcInvokeError &&
+    error.message.includes("CODEX_RENAME_VERSION_MISMATCH")
+  );
+}
 
 let cachedSchema: Schema | null = null;
 function getDocSchema(): Schema {
@@ -168,8 +180,8 @@ export async function gatherRenameSources(
   }
 
   // --- codex entries: summary (plain), content & notes (PM docs) ---
-  const entries = await listCodexEntries(projectId);
-  for (const e of entries as CodexEntry[]) {
+  const entries = await listCodexEntriesForRename(projectId);
+  for (const e of entries) {
     if (e.summary) {
       sources.push({
         kind: "codex-summary",
@@ -408,6 +420,14 @@ export async function applyRenamePropagation(
 
   if (forward.length === 0) return { applied: 0 };
 
+  // 場面の面の DocumentKey は EditorPane と同じく、file-backed の場面だけ "file"。
+  const treeStorageOf = (id: string): "database" | "file" =>
+    isFileBackedNode(
+      useTreeStore.getState().nodes.find((node) => node.id === id)?.sourceUri,
+    )
+      ? "file"
+      : "database";
+
   const resync = async (
     live: Map<string, { key: DocumentKey; content: object }>,
   ) => {
@@ -421,8 +441,28 @@ export async function applyRenamePropagation(
     } catch (e) {
       console.error("[codexRename] codex reload failed (change committed)", e);
     }
+    // 書いた項目・場面の面（中央・詳細欄）へ知らせる。保存済みの面は DB を読み直して版を取り、
+    // 未保存の面は本文を保ったまま衝突の帯を出す（Agent の書込みと同じ契約）。この適用は
+    // 自分の recorder session の書込みで、外部書込みの feed に載らないので直接知らせる。
+    // forward／undo／redo は同じ行を書くので、対象は forward の更新から集めれば足りる。
+    const conflicted = new Set<string>();
+    if (getCurrentProjectId() === projectId) {
+      for (const { key, notification } of collectRenameWriteTargets(
+        forward,
+        treeStorageOf,
+      )) {
+        try {
+          const outcome = notifySameRendererDocumentWrite(key, notification);
+          if (outcome === "conflict") conflicted.add(encodeDocumentKey(key));
+        } catch (e) {
+          console.error("[codexRename] notify failed (change committed)", e);
+        }
+      }
+    }
     const setLive = useSceneContentStore.getState().setLiveContent;
-    for (const { key, content } of live.values()) {
+    for (const [encoded, { key, content }] of live) {
+      // 未保存の面に写しを当てると、打った文が適用後の本文に置き換わって消える。
+      if (conflicted.has(encoded)) continue;
       setLive(key, content, RESYNC_GROUP);
     }
     // Re-establish body-mention rows/highlights stripped by the rename commit's
@@ -484,13 +524,20 @@ export async function applyRenamePropagation(
           Number.isSafeInteger((item as { version: number }).version),
       )
     ) {
+      // Native numbers the versions in its own sort-key order but returns them
+      // by payload index, so an aggregate's last payload index is not
+      // necessarily its newest version.  One aggregate advances by exactly one
+      // per update, so its maximum is the version after the commit.
       const finalVersions = new Map<string, number>();
       for (let index = 0; index < inverseUpdates.length; index += 1) {
         const appliedUpdate = appliedUpdates[index];
         if (!appliedUpdate) continue;
+        const key = renameAggregateKey(appliedUpdate);
+        const version = (versions[index] as { version: number }).version;
+        const previous = finalVersions.get(key);
         finalVersions.set(
-          renameAggregateKey(appliedUpdate),
-          (versions[index] as { version: number }).version,
+          key,
+          previous === undefined ? version : Math.max(previous, version),
         );
       }
       for (const inverseUpdate of inverseUpdates) {

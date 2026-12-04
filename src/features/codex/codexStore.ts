@@ -26,6 +26,10 @@ import {
   cancelPendingTrash,
   captureCodexDeletion,
 } from "@/features/trash-bin/captureHooks";
+import {
+  readCodexPhasesForTrash,
+  type CodexPhaseSnapshot,
+} from "@/features/trash-bin/codexPhaseSnapshot";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { createInFlightTracker } from "@/lib/inFlightTracker";
 import { _clearCodexCrossMentionCaches } from "./codexCrossMentions";
@@ -285,6 +289,7 @@ function toCompletionTarget(entry: CodexEntry): CodexMatchRow {
     aliases: entry.aliases,
     excludedAliases: entry.excludedAliases,
     readings: entry.readings,
+    contextMode: entry.contextMode,
   };
 }
 
@@ -295,7 +300,8 @@ function sameCompletionTarget(a: CodexMatchRow, b: CodexMatchRow): boolean {
     a.type === b.type &&
     a.aliases === b.aliases &&
     a.excludedAliases === b.excludedAliases &&
-    a.readings === b.readings
+    a.readings === b.readings &&
+    a.contextMode === b.contextMode
   );
 }
 
@@ -996,8 +1002,11 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
     const stickies = createOwnerStickyMemory(getCurrentProjectId());
+    // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
+    let phases: CodexPhaseSnapshot | undefined;
     if (before && !useGlobalHistoryStore.getState().isReplaying) {
       await stickies.capture(id, codexStickyKeys(id));
+      phases = await readCodexPhasesForTrash(id);
     }
     let deletionReceipt: CanonicalWriteReceipt | undefined;
     try {
@@ -1026,6 +1035,8 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         categoryLabel: matchedType?.label ?? null,
         iconName: matchedType?.icon ?? null,
         tempId: trashTempId,
+        stickies: stickies.captured(id),
+        phases,
       });
       useGlobalHistoryStore.getState().push({
         kind: "codex",

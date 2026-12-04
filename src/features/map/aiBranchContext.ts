@@ -14,11 +14,13 @@ import {
   listPinnedSnippetEntries,
   listPinnedStickyEntries,
 } from "@/features/chat/chatApi";
-import { prosemirrorToText } from "@/lib/prosemirror";
+import { prosemirrorToText, tiptapContentFromDb } from "@/lib/prosemirror";
+// 断片の本文を読む口（登録は起動時。chat の文脈と同じ文字になる）。
+import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
 import { fetchProjectContext } from "@/features/project/contextAtoms";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { isCodexContextModeHiddenFromAi } from "@/features/codex/context/codexVisibilityPolicy";
-import { listCodexIdsHiddenFromAiInAnyPhase } from "@/features/codex/context/codexHiddenAnyPhase";
+import { listCodexIdsClosedForAiWithoutScene } from "@/features/codex/context/codexHiddenAnyPhase";
 import type { AiOperationAuthority } from "@/features/ai-audit/projectScope";
 import type { VsOptions } from "@/lib/verbalizedSampling";
 import { debugLog, errorDetail } from "@/lib/debugLog";
@@ -32,6 +34,17 @@ function clampBody(s: string): string {
   const t = s.trim();
   if (t.length <= SEED_BODY_LIMIT) return t;
   return t.slice(0, SEED_BODY_LIMIT) + "\n…(以下省略)";
+}
+
+/**
+ * 断片の本文の文字。JSON の doc だけ今までの `prosemirrorToText`（段落ごとの改行）で、
+ * 平文・HTML・doc でない JSON は `readSnippetBody`（HTML はタグを送らない）。
+ */
+function snippetBodyForAi(raw: string): string {
+  const content = tiptapContentFromDb(raw);
+  return typeof content !== "string" && content.type === "doc"
+    ? prosemirrorToText(raw)
+    : readSnippetBody(raw);
 }
 
 /**
@@ -99,7 +112,7 @@ export function collectAiBranchSeeds(
       const id = n.id.slice("snippet:".length);
       const snippet = snippets.find((s) => s.id === id);
       if (!snippet) continue;
-      const body = snippet.content ? prosemirrorToText(snippet.content) : "";
+      const body = snippet.content ? snippetBodyForAi(snippet.content) : "";
       seeds.push({
         type: "snippet",
         title: snippet.title || "(スニペット)",
@@ -157,7 +170,7 @@ export async function fetchAiBranchProjectContext(
  *  - chat session は project-scoped かつ複数存在しうるが、ここでは
  *    activeSessionId 一本だけを参照する。「ユーザーが今フォーカス
  *    している世界観」を流用するセマンティクス。
- *  - pin の本文は prosemirrorToText で plain 化、長文は 1500 字 clamp。
+ *  - pin の本文は plain 化（断片は snippetBodyForAi）、長文は 1500 字 clamp。
  *  - 失敗は silent (空配列フォールバック)。
  */
 export async function fetchActiveSessionSpotlight(): Promise<
@@ -190,7 +203,7 @@ export async function fetchActiveSessionSpotlight(): Promise<
     }
 
     for (const sn of snippetPins) {
-      const body = sn.content ? prosemirrorToText(sn.content).trim() : "";
+      const body = sn.content ? snippetBodyForAi(sn.content).trim() : "";
       out.push({
         type: "snippet",
         title: sn.title || "(スニペット)",
@@ -236,7 +249,7 @@ function stripSource(seed: AiBranchSeedSource): AiBranchSeed {
 /**
  * 「AI に送られない Codex」の判定の部品。送信の直前の判定（`prepareAiBranchSendContext`）と、
  * 確認ダイアログの注記（`listAiBranchCodexIdsNotSent`）が同じここを通る（規則を 2 か所に書かない）。
- * 規則の正本は `listCodexIdsHiddenFromAiInAnyPhase`（base が hidden、どれかの Phase で hidden、
+ * 規則の正本は `listCodexIdsClosedForAiWithoutScene`（base が hidden・不明、Phase に不明な override がある、
  * DB に無い・この project でない）。id が 1 件も無ければ DB を読まない。DB の読みの失敗は reject する。
  */
 async function findHiddenCodexIds(
@@ -244,7 +257,7 @@ async function findHiddenCodexIds(
   entryIds: ReadonlySet<string>,
 ): Promise<Set<string>> {
   if (entryIds.size === 0) return new Set<string>();
-  return listCodexIdsHiddenFromAiInAnyPhase({
+  return listCodexIdsClosedForAiWithoutScene({
     entryIds: [...entryIds],
     projectId,
   });
@@ -291,8 +304,8 @@ export function buildAiBranchSeedChipMeta(
 /**
  * 送信の直前に、種・Spotlight の Codex を DB で判定して hidden を除く。
  *
- * 地図は場面を持たないので、base が hidden、またはどれかの Phase で hidden（不明な mode を含む）、
- * DB に無い・この project でない Codex は送らない（`listCodexIdsHiddenFromAiInAnyPhase`。DR-MP4-43）。
+ * 地図は場面を持たないので、base が hidden・不明、Phase に不明な override がある、
+ * DB に無い・この project でない Codex は送らない（`listCodexIdsClosedForAiWithoutScene`。DR-MP4-43）。
  * 判定に失敗したら `AiBranchHiddenCheckFailedError` で reject し、何も送らない（fail-closed）。
  * Codex が 1 件も無いときは DB を読まず、失敗もしない。Codex 以外の種は無条件に残り、順序は保つ。
  */

@@ -203,7 +203,7 @@ beforeEach(() => {
     phase("ph-hide", "hide-later", "s2", "hidden"),
     // s3 は読む順で s2 の後ろ、物語時間では s2 の前。
     phase("ph-story", "story-hide", "s3", "hidden"),
-    // 同じ時刻・同じ場面：id の localeCompare で並ぶので、ph-tie-b が後に効いて hidden になる。
+    // 同じ時刻・同じ場面：後続の ph-tie-b は hidden なので ph-tie-a の解除が残る（N1）。
     phase("ph-tie-b", "tie", "s1", "hidden"),
     phase("ph-tie-a", "tie", "s1", "mentioned"),
     phase("ph-text", "plain-text", "s1", null, {
@@ -325,7 +325,7 @@ describe("renderer の resolveCodexForAi と read core の判定が一致する"
     );
   });
 
-  it("fixture が判定を区別している（全 sceneId で同じ結果の自明な比較になっていない）", async () => {
+  it("fixture が解除前後を区別し、同じ場面の後続 hidden Phase を飛ばす（N1）", async () => {
     usePhaseStore.setState({
       sceneTimeIndex: buildSceneTimeIndex([
         scene("s1", "a0", "a1"),
@@ -347,10 +347,9 @@ describe("renderer の resolveCodexForAi と read core の判定が一致する"
     const s1 = await at("s1");
     const s2 = await at("s2");
     expect(s1).not.toEqual(s2);
-    // 同順位の Phase は id の順で、後の ph-tie-b（hidden）が効く。
-    expect(s1).toContain("tie");
-    // s2 では解除された rel は公開、hide-later は hidden。
+    expect(s1).not.toContain("tie");
+    expect(s1).toContain("rel");
     expect(s2).not.toContain("rel");
-    expect(s2).toContain("hide-later");
+    expect(s2).not.toContain("hide-later");
   });
 });

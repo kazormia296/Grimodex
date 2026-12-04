@@ -8,6 +8,7 @@ import { toast } from "sonner";
 import {
   useAiSettingsStore,
   isRagCapableProvider,
+  whenAiSettingsSaveSettled,
 } from "@/features/chat/store";
 import { useChatStore } from "@/features/chat/chatStore";
 import { normalizeDomainList } from "@/features/chat/webSearchConfig";
@@ -594,6 +595,7 @@ export function AiCategory() {
               endpoints={getOpenaiCompatibleEndpoints(localSettings)}
               activeId={localSettings.activeOpenaiCompatibleEndpointId ?? null}
               onChange={handleEndpointsChange}
+              whenSettingsSaved={whenAiSettingsSaveSettled}
             />
           </div>
         )}

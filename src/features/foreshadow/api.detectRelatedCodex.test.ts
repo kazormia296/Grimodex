@@ -163,15 +163,23 @@ describe("detectRelatedCodex", () => {
       });
     });
 
-    it("base は mentioned でも、その場面の Phase で hidden になったものは渡さない", async () => {
-      setEntries([makeEntry({ id: "c-1", name: "朱音" })]);
-      h.phases = [phase("c-1", { contextModeOverride: "hidden" })];
-      await expect(
-        detectRelatedCodex("朱音が現れた。", { sceneIds: ["scene-1"] }),
-      ).resolves.toHaveLength(1);
-      await expect(
-        detectRelatedCodex("朱音が現れた。", { sceneIds: ["scene-2"] }),
-      ).resolves.toEqual([]);
+    const hiddenPhase = phase("c-1", {
+      contextModeOverride: "hidden",
+      label: "秘匿 Phase の名前",
+      summaryOverride: "秘匿 Phase の要約",
+      contentOverride: "秘匿 Phase の本文",
+    });
+
+    it("hidden の Phase が始まっても mentioned の base だけを渡す（N1）", async () => {
+      setEntries([makeEntry()]);
+      h.phases = [hiddenPhase];
+      for (const sceneId of ["scene-1", "scene-2"]) {
+        await expect(
+          detectRelatedCodex("朱音が現れた。", { sceneIds: [sceneId] }),
+        ).resolves.toEqual([
+          { id: "c-1", name: "朱音", summary: "主人公。雨を嫌う。" },
+        ]);
+      }
     });
 
     it("不明な mode のエントリは渡さない", async () => {
@@ -242,17 +250,26 @@ describe("detectRelatedCodex", () => {
       ).resolves.toEqual([]);
     });
 
-    it("複数の場面は、どれかで hidden（Phase 解決後）なら落とす", async () => {
-      setEntries([makeEntry({ id: "c-1", name: "朱音" })]);
-      h.phases = [phase("c-1", { contextModeOverride: "hidden" })];
+    it("複数場面で後続の hidden Phase を飛ばし、先行の公開 Phase の要約を渡す（N1）", async () => {
+      setEntries([
+        makeEntry({ contextMode: "hidden", summary: "秘匿された base" }),
+      ]);
+      h.phases = [
+        phase("c-1", {
+          id: "ph-public",
+          anchorNodeId: "scene-1",
+          contextModeOverride: "mentioned",
+          summaryOverride: "公開された要約",
+        }),
+        hiddenPhase,
+      ];
       await expect(
         detectRelatedCodex("朱音が現れた。", {
           sceneIds: ["scene-1", "scene-2"],
         }),
-      ).resolves.toEqual([]);
-      await expect(
-        detectRelatedCodex("朱音が現れた。", { sceneIds: ["scene-1"] }),
-      ).resolves.toHaveLength(1);
+      ).resolves.toEqual([
+        { id: "c-1", name: "朱音", summary: "公開された要約" },
+      ]);
     });
   });
 });

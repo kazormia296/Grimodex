@@ -399,8 +399,10 @@ async function makeCodexEntryExecutors(world: {
 }
 
 describe("共有 core（main の DB adapter の上）が、PR-0 の golden と同じ結果を返す", () => {
+  const tools = [...CORE_READ_TOOL_NAMES, "list_codex_tags"] as const;
+
   it("B1・B2 の 7 本、B3 の 2 本、B4 の 2 本（いずれも golden を持つ）を対象にしている", () => {
-    expect([...CORE_READ_TOOL_NAMES].sort()).toEqual(
+    expect([...tools].sort()).toEqual(
       [
         "get_chapter_summaries",
         "get_foreshadow_detail",
@@ -417,7 +419,7 @@ describe("共有 core（main の DB adapter の上）が、PR-0 の golden と�
     );
   });
 
-  for (const tool of CORE_READ_TOOL_NAMES) {
+  for (const tool of tools) {
     it(`${tool}：golden の全 case（world・params）で結果が一致する`, async () => {
       setLegacyReadWorkspaceIdentity();
       await seedLegacyReadFixture();
@@ -427,14 +429,18 @@ describe("共有 core（main の DB adapter の上）が、PR-0 の golden と�
       let noProject = 0;
       for (const golden of cases) {
         await setLegacyReadWorld(golden.world);
+        const run =
+          tool === "list_codex_tags"
+            ? (await makeCodexExecutors(golden.world)).list_codex_tags
+            : executors[tool];
         legacyReadInvokeBridge.reset();
         sent.length = 0;
         ftsSent.length = 0;
         foreshadowSent.length = 0;
         const label = `${tool} / ${golden.case}`;
-        let actual: Awaited<ReturnType<(typeof executors)[typeof tool]>>;
+        let actual: Awaited<ReturnType<typeof run>>;
         try {
-          actual = await executors[tool](golden.params);
+          actual = await run(golden.params);
         } catch (e) {
           // project が空で、引数の検査より後の case：core は何も読まずに止まる
           // （結果にするのは renderer の薄い層。golden 試験が固定する）。
@@ -818,15 +824,15 @@ function makeSearchExecutors(turn: Awaited<ReturnType<typeof searchTurn>>) {
 }
 
 describe("共有 core の search_events（main の DB adapter・turn の入力・typed read の上）が、PR-0 の golden と同じ結果を返す", () => {
-  it("対象は golden を持つ 1 本で、CORE_READ_TOOL_NAMES・CHRONICLE_READ_TOOL_NAMES とは別の表（3 つの表は互いに素で合計 16）", () => {
+  it("対象は golden を持つ 1 本で、CORE_READ_TOOL_NAMES・CHRONICLE_READ_TOOL_NAMES とは別の表（3 つの表は互いに素で合計 15）", () => {
     expect([...CHRONICLE_SEARCH_TOOL_NAMES]).toEqual(["search_events"]);
     const all = [
       ...CORE_READ_TOOL_NAMES,
       ...CHRONICLE_READ_TOOL_NAMES,
       ...CHRONICLE_SEARCH_TOOL_NAMES,
     ];
-    expect(all).toHaveLength(16);
-    expect(new Set(all).size).toBe(16);
+    expect(all).toHaveLength(15);
+    expect(new Set(all).size).toBe(15);
     expect(goldenOf("search_events").length).toBeGreaterThan(0);
   });
 
@@ -1267,12 +1273,8 @@ describe("Codex の hidden 判定（main の DB adapter と turn の入力の上
         );
       const main = await read.chronicle.listHiddenCodexIds("p-main", ids);
       expect([...main].sort()).toEqual([...legacy].sort());
-      expect([...main].sort()).toEqual([
-        "c-aria",
-        "c-secret",
-        "gone",
-        "x-c-aria",
-      ]);
+      // N1: c-aria の hidden Phase は base の可視性を変えない。
+      expect([...main].sort()).toEqual(["c-secret", "gone", "x-c-aria"]);
       expect(main.has("c-released")).toBe(false);
       expect(main.has("c-mage")).toBe(false);
 
@@ -1466,8 +1468,12 @@ async function makeCodexExecutors(world: LegacyReadGoldenCase["world"]) {
 }
 
 describe("共有 core の Codex の 4 本（main の DB adapter・turn の入力・typed read の上）が、PR-0 の golden と同じ結果を返す（PR-8b）", () => {
+  const toolsWithRecordedCalls = CODEX_READ_TOOL_NAMES.filter(
+    (tool) => tool !== "list_codex_tags",
+  );
+
   it("対象は golden を持つ 4 本で、CORE_READ_TOOL_NAMES・CHRONICLE_READ_TOOL_NAMES・CHRONICLE_SEARCH_TOOL_NAMES とは別の表（4 つの表は互いに素で合計 20）", () => {
-    expect([...CODEX_READ_TOOL_NAMES].sort()).toEqual(
+    expect([...toolsWithRecordedCalls].sort()).toEqual(
       [
         "find_related_entries",
         "list_codex_by_type",
@@ -1484,7 +1490,7 @@ describe("共有 core の Codex の 4 本（main の DB adapter・turn の入力
     expect(all).toHaveLength(20);
     expect(new Set(all).size).toBe(20);
     let goldenCases = 0;
-    for (const tool of CODEX_READ_TOOL_NAMES) {
+    for (const tool of toolsWithRecordedCalls) {
       expect(goldenOf(tool).length, tool).toBeGreaterThan(0);
       expect(Object.keys(CODEX_CALLS[tool] ?? {}), tool).toEqual(
         goldenOf(tool).map((c) => c.case),
@@ -1500,7 +1506,7 @@ describe("共有 core の Codex の 4 本（main の DB adapter・turn の入力
     );
   });
 
-  for (const tool of CODEX_READ_TOOL_NAMES) {
+  for (const tool of toolsWithRecordedCalls) {
     it(`${tool}：golden の全 case で結果が byte 一致し、送った呼出しの列（db_execute の sql・params・method、fts・dense の引数、その順）が legacy の fixture と一致する`, async () => {
       setLegacyReadWorkspaceIdentity();
       await seedLegacyReadFixture();
@@ -1782,6 +1788,7 @@ describe("共有 core の get_codex_entry（10b）", () => {
     }
   });
 
+  // N1・N6: released の本文は hidden Phase を飛ばした後の累積値。
   it("commit ① の4 caseを main adapter 上で golden と byte 一致させる", async () => {
     setLegacyReadWorkspaceIdentity();
     await seedLegacyReadFixture();
@@ -1927,7 +1934,7 @@ describe("共有 core の get_codex_entry（10b）", () => {
         id: "ge-released-old",
         sceneId: "n-s2",
         visible: true,
-        marker: "SECRET-PHASE-OLD",
+        marker: "SECRET-BASE", // N1・N6: 解除 Phase に本文がなければ base を継承する。
       },
       {
         label: "released の現在 Phase",
@@ -1937,22 +1944,25 @@ describe("共有 core の get_codex_entry（10b）", () => {
         marker: "SECRET-PHASE",
       },
       {
-        label: "解除後に再 hidden",
+        label: "解除を後続 hidden Phase が打ち消さない（N1）",
         id: "ge-released-old",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "SECRET-BASE",
       },
       {
-        label: "NULL 起点の orphan hidden Phase",
+        label: "NULL 起点の hidden Phase は既存の解除を閉じない（N5）",
         id: "ge-orphan-null-release",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "PUBLIC-ORPHAN-NULL-RELEASE",
       },
       {
-        label: "読む順に無い orphan hidden Phase",
+        label: "読む順に無い hidden Phase は既存の解除を閉じない（N5）",
         id: "ge-orphan-index-release",
         sceneId: "n-s3",
-        visible: false,
+        visible: true,
+        marker: "PUBLIC-ORPHAN-INDEX-RELEASE",
       },
       {
         label: "orphan の公開 Phase だけ",
@@ -1997,13 +2007,11 @@ describe("共有 core の get_codex_entry（10b）", () => {
           scenario.visible,
         );
         expect(
-          json.includes('"SECRET-BASE'),
+          json.match(/"SECRET-BASE[^"]*"/gu) ?? [],
           `${mode}: ${scenario.label}`,
-        ).toBe(false);
-        expect(
-          json.includes('"SECRET-PHASE-OLD"'),
-          `${mode}: ${scenario.label}`,
-        ).toBe(scenario.marker === "SECRET-PHASE-OLD");
+        ).toEqual(scenario.marker === "SECRET-BASE" ? ['"SECRET-BASE"'] : []);
+        expect(json).not.toContain("SECRET-PHASE-OLD");
+        expect(json).not.toContain("SECRET-PHASE-REHIDE");
         expect(
           json.includes('"SECRET-PHASE"'),
           `${mode}: ${scenario.label}`,

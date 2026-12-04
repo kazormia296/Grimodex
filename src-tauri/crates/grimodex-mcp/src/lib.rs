@@ -2,6 +2,8 @@ mod chronicle_snapshot;
 mod convert;
 mod db;
 mod license_gate;
+mod profile_gate;
+mod profile_state;
 mod sanitize;
 mod server;
 mod tools;
@@ -22,6 +24,12 @@ pub struct Cli {
         help = "Path to license.json (defaults to the legacy Grimodex app data directory)"
     )]
     pub license_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "ABSOLUTE_PATH",
+        help = "Path to profile-egress.json (the profile restriction state; written by the Grimodex app)"
+    )]
+    pub profile_egress_file: Option<PathBuf>,
     #[arg(short, long, help = "Project ID (defaults to first project in DB)")]
     pub project: Option<String>,
     #[arg(long, help = "Read-only mode (disables write tools)")]
@@ -57,6 +65,14 @@ fn startup_policy_snapshot(
 /// returns would skip the guard's `Drop` (and thus skip the final log flush)
 /// if it lived in their frame instead.
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    if cli
+        .profile_egress_file
+        .as_deref()
+        .is_some_and(|path| !path.is_absolute())
+    {
+        anyhow::bail!("--profile-egress-file must be an absolute path");
+    }
+
     // Logging: stderr (stdout is the MCP transport) plus a daily-rotated
     // file under `~/.grimodex/logs/lint-mcp-*.log`. The Linter design
     // doc requires Tauri and MCP to write to *separate* files because
@@ -73,6 +89,10 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     // historical app-data location. Resolve the optional main-process-owned
     // override once at startup; individual write calls still re-read the file
     // so activation changes take effect without restarting the MCP process.
+    let profile_paths = profile_gate::resolve_profile_paths(
+        cli.profile_egress_file.as_deref(),
+        cli.license_file.as_deref(),
+    );
     let license_file_path = license_gate::resolve_license_file_path(cli.license_file)?;
 
     // Validate workspace
@@ -142,6 +162,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         all_projects = cli.all_projects,
         session_id = %session_id,
         knowledge_write = policy.knowledge_write,
+        profile_paths_resolved = profile_paths.is_some(),
         "Starting Grimodex MCP server"
     );
 
@@ -154,7 +175,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         session_id,
         policy,
         license_file_path,
-    );
+    )
+    .with_profile_paths(profile_paths);
     let (stdin, stdout) = rmcp::transport::io::stdio();
     let service = rmcp::serve_server(handler, (stdin, stdout)).await?;
     service.waiting().await?;
@@ -179,6 +201,30 @@ pub fn run_blocking(cli: Cli) -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(run(cli))
+}
+
+#[cfg(test)]
+mod profile_gate_cli_tests {
+    use super::{run, Cli, Parser};
+
+    #[tokio::test]
+    async fn relative_profile_egress_file_is_rejected_before_startup() {
+        let cli = Cli::try_parse_from([
+            "grimodex-mcp",
+            "--workspace",
+            "unused",
+            "--profile-egress-file",
+            "relative/profile-egress.json",
+        ])
+        .expect("parse profile state flag");
+        let error = run(cli)
+            .await
+            .expect_err("relative profile state path must be rejected");
+        assert_eq!(
+            error.to_string(),
+            "--profile-egress-file must be an absolute path"
+        );
+    }
 }
 
 /// Daily-rotating file log under `~/.grimodex/logs/lint-mcp-*.log` plus

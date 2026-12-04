@@ -1,4 +1,9 @@
 import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
+import type { DocumentKey } from "../document/documentKey";
+import {
+  bindInlineAiPrompt,
+  InlineAiPhaseBodyBlockedError,
+} from "./inlineAiPhaseBody";
 import { sendInlineAiStream } from "./inlineAiStreamLoader";
 import { getPromptCatalog } from "@/prompts/index";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
@@ -36,6 +41,7 @@ export async function generateInlineAi(
   onChunk: (chunk: string) => void,
   signal?: AbortSignal,
   lang = "ja",
+  documentKey?: DocumentKey | null,
 ): Promise<{
   text: string;
   model: string;
@@ -46,6 +52,10 @@ export async function generateInlineAi(
     { role: "system", content: buildSystemPrompt(command, context, lang) },
     { role: "user", content: buildUserPrompt(command, context, lang) },
   ];
+
+  if (documentKey?.kind === "codex") {
+    bindInlineAiPrompt(messages, documentKey);
+  }
 
   // 機能別モデル: inline ロールが設定されていればそれを使い、未設定なら
   // 既定モデル（Rust が settings.model に解決）。未設定時 byte-identical。
@@ -120,9 +130,13 @@ export async function generateInlineAi(
             cost: info.cost ?? null,
           });
         },
-        onError: (message) => {
+        onError: (message, cause) => {
           signal?.removeEventListener("abort", onAbort);
-          rejectOnce(new Error(message));
+          rejectOnce(
+            cause instanceof InlineAiPhaseBodyBlockedError
+              ? cause
+              : new Error(message),
+          );
         },
       },
       {

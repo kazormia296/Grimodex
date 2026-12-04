@@ -86,6 +86,8 @@ export const projectRuntimeComposition: ProjectRuntimePort = {
     }
     if (phaseResolutionMode) {
       usePhaseStore.getState().setResolutionMode(phaseResolutionMode);
+    } else {
+      usePhaseStore.setState({ projectResolutionModeMissing: true });
     }
   },
   getFallbackLanguage: () => useSettingsStore.getState().projectLanguage,

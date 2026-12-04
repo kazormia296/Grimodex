@@ -30,8 +30,7 @@ import {
   readProjectCalendar,
   readSceneEventsForProject,
 } from "@/../electron/shared/readDomain/core/chronicleReaders";
-import { and, asc, eq, inArray } from "drizzle-orm";
-import { nextEventOrdinal } from "./chronicleTime";
+import { and, eq, inArray } from "drizzle-orm";
 // 暦復元の正本は chronicleTime（純粋モジュール）へ集約。ここでは後方互換の再エクスポート。
 export { calendarFromRow } from "./chronicleTime";
 import { useChronicleStore } from "./chronicleStore";
@@ -132,15 +131,6 @@ export async function createEvent(
   opts: ChronicleApiWriteOptions = {},
 ): Promise<EventRow> {
   const id = data.id ?? crypto.randomUUID();
-  let ordinal = data.ordinal;
-  if (ordinal === undefined) {
-    const existing = await db
-      .select()
-      .from(events)
-      .where(eq(events.projectId, data.projectId))
-      .orderBy(asc(events.ordinal), asc(events.id));
-    ordinal = nextEventOrdinal(existing.map((e) => normalizeEvent(e).ordinal));
-  }
   const writeOpts = manualApiWriteOpts(data.projectId, opts.origin);
   await agentCreateEvent(
     {
@@ -149,7 +139,7 @@ export async function createEvent(
       title: data.title ?? "",
       note: data.note ?? null,
       detail: data.detail ?? null,
-      ordinal,
+      ordinal: data.ordinal,
       primaryCodexId: data.primaryCodexId ?? null,
       locationCodexId: data.locationCodexId ?? null,
       startTime: data.startTime ?? null,
@@ -313,7 +303,13 @@ export async function linkSceneToEvent(
   const [scene] = await db
     .select({ id: treeNodes.id })
     .from(treeNodes)
-    .where(and(eq(treeNodes.id, sceneId), eq(treeNodes.projectId, projectId)));
+    .where(
+      and(
+        eq(treeNodes.id, sceneId),
+        eq(treeNodes.projectId, projectId),
+        eq(treeNodes.nodeType, "scene"),
+      ),
+    );
   if (!scene) return;
   const [event] = await db
     .select({ id: events.id })

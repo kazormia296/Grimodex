@@ -15,6 +15,8 @@ import type { Lineage } from "./splitLineage";
  */
 export type LiveMirrorVersionReader = (() => number | undefined) & {
   readonly lineage?: Lineage;
+  /** 発行時点の本文の出所。null は項目のベース、undefined は未記録。 */
+  readonly bodySourcePhaseId?: string | null;
 };
 
 type BindingSource = Pick<EditorMutationGate, "captureSave">;
@@ -35,6 +37,7 @@ function loadedKey(gate: BindingSource) {
 export function createSenderVersionReader(
   sender: BindingSource,
   lineage?: Lineage,
+  bodySourcePhaseId?: string | null,
 ): LiveMirrorVersionReader {
   const published = loadedKey(sender);
   const read = () => {
@@ -43,7 +46,7 @@ export function createSenderVersionReader(
       ? current.version
       : published?.version;
   };
-  return Object.assign(read, { lineage });
+  return Object.assign(read, { lineage, bodySourcePhaseId });
 }
 
 /** 送り手の版が受け手の版より古い写しは当てない。版を持たない送り手の写しは当てる。 */

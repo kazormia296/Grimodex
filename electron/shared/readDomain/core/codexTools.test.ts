@@ -30,6 +30,7 @@ import {
   searchCodexByTags,
 } from "./codexTools.js";
 import { createMainCodexVisibilityPorts } from "./codexMainContext.js";
+import { listCodexTags } from "./codexTagTools.js";
 import { createCoreReadDb } from "./readDb.js";
 import { buildReadInputs } from "./readInputs.js";
 import { CORE_READ_TOOL_NAMES } from "./readExecutors.js";
@@ -116,7 +117,7 @@ function seedPhases(sqlite: DatabaseSync): void {
   const insert = sqlite.prepare(
     "insert into codex_entry_phases (id, entry_id, anchor_node_id, label, summary_override, content_override, context_mode_override, created_at, updated_at) values (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
-  // `rel` is hidden at base and released by a phase at s3; `hide-later` is public and hidden from s2.
+  // `rel` is hidden at base and released at s3; `hide-later` has a hidden Phase at s2.
   insert.run(
     "ph-rel",
     "rel",
@@ -234,6 +235,43 @@ function harness(
 
 const ids = (result: { content: unknown }): string[] =>
   (result.content as Array<{ id: string }>).map((r) => r.id);
+
+describe("list_codex_tags", () => {
+  it.each([undefined, "char"])(
+    "counts only visible project entries and keeps zero-use tags (type=%s)",
+    async (type) => {
+      const h = harness({ scene: "s2" });
+      h.sqlite.exec(`
+      insert into codex_tags values
+        ('t-unused', 'p-a', 'unused', null, null, '${T}'),
+        ('t-location', 'p-a', 'location', null, '["location"]', '${T}'),
+        ('t-hidden', 'p-a', 'hidden-only', null, '["character"]', '${T}'),
+        ('t-hid-only', 'p-a', 'hid-only', null, null, '${T}');
+      insert into codex_entry_tags values
+        ('hid', 't-hidden'), ('hide-later', 't-hidden'), ('hid', 't-hid-only'),
+        ('b-pub', 't-hidden'), ('b-pub', 't-magic'), ('pub', 't-location');
+    `);
+      const result = await listCodexTags(h.ctx, { type });
+      // hide-later has a hidden Phase at s2: only that Phase's content is skipped (N1), so the entry is visible and counts.
+      // hid is hidden at base and b-pub is another project's: neither counts, and a tag used only by them stays at 0.
+      expect(result.content).toEqual([
+        { id: "t-magic", name: "magic", usageCount: 2 },
+        ...(type
+          ? []
+          : [{ id: "t-location", name: "location", usageCount: 1 }]),
+        { id: "t-hidden", name: "hidden-only", usageCount: 1 },
+        { id: "t-unused", name: "unused", usageCount: 0 },
+        { id: "t-hid-only", name: "hid-only", usageCount: 0 },
+      ]);
+      expect(
+        h.sent.filter(({ sql }) => sql.includes('from "codex_entries"')),
+      ).toHaveLength(1);
+      expect(
+        h.sent.filter(({ sql }) => sql.includes('from "codex_entry_phases"')),
+      ).toHaveLength(1);
+    },
+  );
+});
 
 describe("the order of the checks: arguments, then the project, then the reads", () => {
   it("an empty query, tag list or id is answered before the project is looked at (no tree read, nothing sent)", async () => {
@@ -405,14 +443,14 @@ describe("search_codex", () => {
           excerpt: "",
         })),
       dense: () => {
-        h.state.scene = "s2";
+        h.state.scene = "s3";
         return [];
       },
     });
     const result = await searchCodex(h.ctx, { query: "dragon" });
-    // s2: hide-later is hidden by its phase; hid and rel are hidden at base.
-    expect(ids(result)).toEqual(["pub"]);
-    expect(result.summary).toBe("1 entries found");
+    // At s3 rel releases, hide-later skips its hidden Phase (N1), and hid stays closed.
+    expect(ids(result)).toEqual(["rel", "hide-later", "pub"]);
+    expect(result.summary).toBe("3 entries found");
   });
 
   it("hidden entries take their places in the fusion and the cut, and are dropped after: 20 fts hits (3 hidden) and 5 dense hits give 17 rows, not 20 (dropping first would let more through)", async () => {
@@ -590,14 +628,14 @@ describe("search_codex", () => {
 });
 
 describe("the hidden decision in list_codex_by_type, search_codex_by_tags and find_related_entries", () => {
-  it("list_codex_by_type: the scene is read after the database read; hidden entries and entries that a phase hides at the scene are dropped; a released entry shows the phase's summary", async () => {
+  it("list_codex_by_type reads the scene after the database read and skips hidden Phases (N1)", async () => {
     const h = harness({ scene: "s1" });
     h.onSql.current = (sql) => {
       if (/"codex_entries"\."type" = \?/u.test(sql)) h.state.scene = "s3";
     };
     const result = await listCodexByType(h.ctx, { type: "character" });
-    // s3: rel is released; hide-later is hidden from s2; hid is hidden.
-    expect(ids(result).sort()).toEqual(["pub", "rel"]);
+    // s3: rel is released, hide-later stays visible, and hid stays closed.
+    expect(ids(result).sort()).toEqual(["hide-later", "pub", "rel"]);
     expect(
       (result.content as Array<{ id: string; summary: string }>).find(
         (r) => r.id === "rel",
@@ -605,21 +643,21 @@ describe("the hidden decision in list_codex_by_type, search_codex_by_tags and fi
     ).toBe("phase summary");
   });
 
-  it("no scene or a scene the reading order lacks: an entry that a phase hides is hidden (DR-MP4-41)", async () => {
+  it("no scene or a missing scene keeps the public base of a hidden Phase (N4)", async () => {
     for (const scene of [null, "", "s-missing"]) {
       const h = harness({ scene });
       expect(
         ids(await listCodexByType(h.ctx, { type: "character" })).sort(),
         String(scene),
-      ).toEqual(["pub"]);
+      ).toEqual(["hide-later", "pub"]);
     }
   });
 
-  it("search_codex_by_tags: hidden entries are dropped after the join", async () => {
+  it("search_codex_by_tags drops the hidden base and keeps the public base with a hidden Phase (N1)", async () => {
     const h = harness({ scene: "s2" });
-    expect(ids(await searchCodexByTags(h.ctx, { tags: ["magic"] }))).toEqual([
-      "pub",
-    ]);
+    expect(
+      ids(await searchCodexByTags(h.ctx, { tags: ["magic"] })).sort(),
+    ).toEqual(["hide-later", "pub"]);
   });
 
   it("nothing is cached: a second call reads the entries and the phases again", async () => {
@@ -760,6 +798,7 @@ describe("createCodexReadExecutors", () => {
     for (const [name, params] of [
       ["search_codex", { query: "" }],
       ["list_codex_by_type", { type: "character" }],
+      ["list_codex_tags", {}],
       ["search_codex_by_tags", { tags: ["magic"] }],
       ["find_related_entries", { id: "pub" }],
     ] as const) {

@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use super::{
     change_events::AppendChangeEvent,
+    editor_stickies,
     idempotency::{
         insert_idempotent_response, load_idempotent_response, load_row, payload_fingerprint,
         run_atomic_create, IdempotencyRequest,
@@ -26,6 +27,8 @@ use super::{
     },
     Database,
 };
+
+mod phases;
 
 /// `trash_bin_create` の引数 (FE は camelCase で送る — Tauri の引数
 /// deserialize と napi 側 `from_wire` の両方が serde の rename_all で受ける)。
@@ -174,6 +177,17 @@ pub fn create(db: &Database, payload: TrashBinCreatePayload) -> anyhow::Result<V
             conflict_marker: "TRASH_BIN_CREATE_IDEMPOTENCY_CONFLICT",
         },
         |conn| {
+            anyhow::ensure!(char_count >= 0, "charCount must be non-negative");
+            serde_json::from_str::<Value>(&item_payload)
+                .map_err(|error| anyhow::anyhow!("payload must be valid JSON: {error}"))?;
+            // List and prune compare timestamps as text. Keep the UTC forms
+            // used by the Native default and existing explicit timestamps.
+            anyhow::ensure!(
+                deleted_at.as_bytes().get(10) == Some(&b'T')
+                    && (deleted_at.ends_with('Z') || deleted_at.ends_with("+00:00"))
+                    && chrono::DateTime::parse_from_rfc3339(&deleted_at).is_ok(),
+                "deletedAt must be an RFC 3339 UTC timestamp"
+            );
             Database::execute_with_conn(
                 conn,
                 "INSERT INTO trash_items
@@ -289,6 +303,67 @@ struct RestoredStructure {
     change_kind: &'static str,
     snapshot: Value,
     scene_id: Option<String>,
+}
+
+fn restored_sticky_payload(
+    value: &Value,
+    item_id: &str,
+    index: usize,
+    project_id: &str,
+    document_key: &str,
+) -> Option<editor_stickies::CreatePayload> {
+    Some(editor_stickies::CreatePayload {
+        body: optional_string(value, "body")?,
+        palette_id: optional_string(value, "paletteId")?,
+        color_slot: optional_i64(value, "colorSlot")?,
+        inline_offset: value.get("inlineOffset")?.as_f64()?,
+        block_offset: value.get("blockOffset")?.as_f64()?,
+        z_index: optional_i64(value, "zIndex")?,
+        id: Some(format!("restored-sticky:{item_id}:{index:04}")),
+        project_id: project_id.to_string(),
+        document_key: document_key.to_string(),
+    })
+}
+
+fn restore_editor_stickies_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    item_id: &str,
+    sub_kind: &str,
+    item_payload: &Value,
+    restored: &mut RestoredStructure,
+) -> anyhow::Result<()> {
+    let (key_prefix, key_suffix) = match sub_kind {
+        "scene" => ("tree:database:", ""),
+        "codex-entry" => ("codex:", ":base"),
+        "snippet" => ("snippet:", ""),
+        _ => return Ok(()),
+    };
+    let stickies = match item_payload.get("stickies") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::Array(stickies)) => stickies,
+        Some(_) => {
+            restored.broken_links.push("stickies".to_string());
+            return Ok(());
+        }
+    };
+    let encoded_id = editor_stickies::encode_component(&restored.new_id);
+    let document_key = format!("{key_prefix}{encoded_id}{key_suffix}");
+    let mut has_broken_sticky = false;
+    for (index, value) in stickies.iter().enumerate() {
+        let Some(sticky) =
+            restored_sticky_payload(value, item_id, index, project_id, &document_key)
+                .filter(|sticky| editor_stickies::validate_create_content(sticky).is_ok())
+        else {
+            has_broken_sticky = true;
+            continue;
+        };
+        editor_stickies::create_with_conn(conn, sticky)?;
+    }
+    if has_broken_sticky {
+        restored.broken_links.push("stickies".to_string());
+    }
+    Ok(())
 }
 
 fn restore_scene_in_tx(
@@ -485,6 +560,7 @@ fn restore_codex_in_tx(
     project_id: &str,
     item_id: &str,
     payload: &Value,
+    phase_events: &mut Vec<NarrativeChangeEventInput>,
 ) -> anyhow::Result<RestoredStructure> {
     let new_id = restore_id("codex-entry", item_id);
     let mut broken_links = Vec::new();
@@ -514,6 +590,7 @@ fn restore_codex_in_tx(
         broken_links.push("category".to_string());
         "lore"
     };
+    let context_mode = phases::entry_context_mode(payload, &mut broken_links);
     conn.execute(
         "INSERT INTO codex_entries (
              id, project_id, parent_id, type, name, aliases, excluded_aliases,
@@ -530,16 +607,21 @@ fn restore_codex_in_tx(
             optional_string(payload, "summary"),
             payload.get("body").and_then(Value::as_str).unwrap_or("{}"),
             optional_string(payload, "icon"),
-            payload
-                .get("contextMode")
-                .and_then(Value::as_str)
-                .unwrap_or("mentioned"),
+            context_mode,
             payload
                 .get("childrenBudget")
                 .and_then(Value::as_str)
                 .unwrap_or("compact"),
             optional_string(payload, "notes"),
         ],
+    )?;
+    *phase_events = phases::restore_in_tx(
+        conn,
+        project_id,
+        item_id,
+        &new_id,
+        payload,
+        &mut broken_links,
     )?;
     let snapshot = Database::execute_with_conn(
         conn,
@@ -779,6 +861,28 @@ fn restore_foreshadow_in_tx(
     })
 }
 
+/// 復元の台帳の事象の after にする写し。通常の書き手と同じ object key を使う種類は、通常の
+/// 書き手と同じ正規の写しにする。行の `SELECT *` の写し（列名と欄が違う）のままだと、復元した物への
+/// 次の書き込みが `NARRATIVE_CHANGE_FEED_DISCONTINUITY` で拒否される。章と付箋は、通常の書き手と
+/// 別の key を使うので、行の写しのままにする。
+fn restored_feed_state(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    object_key: &Value,
+    restored: &RestoredStructure,
+) -> anyhow::Result<Value> {
+    if !matches!(
+        restored.entity_kind,
+        "scene" | "codex_entry" | "snippet" | "foreshadow"
+    ) {
+        return Ok(restored.snapshot.clone());
+    }
+    crate::canonical_feed_snapshots::canonical_snapshot_for_object_key(
+        conn, project_id, object_key,
+    )?
+    .ok_or_else(|| anyhow::anyhow!("restored {} was not persisted", restored.entity_kind))
+}
+
 /// Restore a structural Trash item and consume it in the same transaction as
 /// the canonical audit event and Narrative Change Feed append.
 pub fn restore(
@@ -833,7 +937,8 @@ pub fn restore(
             "text-fragment restore is editor-local and cannot use trash_bin_restore"
         );
         let item_payload: Value = serde_json::from_str(&trash_row.2)?;
-        let restored = match trash_row.1.as_str() {
+        let mut phase_events = Vec::new();
+        let mut restored = match trash_row.1.as_str() {
             "scene" => {
                 restore_scene_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
             }
@@ -843,9 +948,13 @@ pub fn restore(
                 &payload.item_id,
                 &item_payload,
             )?,
-            "codex-entry" => {
-                restore_codex_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
-            }
+            "codex-entry" => restore_codex_in_tx(
+                &tx,
+                &payload.project_id,
+                &payload.item_id,
+                &item_payload,
+                &mut phase_events,
+            )?,
             "snippet" => {
                 restore_snippet_in_tx(&tx, &payload.project_id, &payload.item_id, &item_payload)?
             }
@@ -861,6 +970,16 @@ pub fn restore(
             }
             other => anyhow::bail!("unsupported structural Trash subKind '{other}'"),
         };
+        restore_editor_stickies_in_tx(
+            &tx,
+            &payload.project_id,
+            &payload.item_id,
+            &trash_row.1,
+            &item_payload,
+            &mut restored,
+        )?;
+        let object_key = narrative_object_key(restored.entity_kind, &restored.new_id);
+        let feed_state = restored_feed_state(&tx, &payload.project_id, &object_key, &restored)?;
         let occurred_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let timestamp = Utc::now().timestamp_millis();
         let change_event_uid = uuid::Uuid::new_v4().to_string();
@@ -898,18 +1017,20 @@ pub fn restore(
                 undo_journal_id: None,
                 application_ids: Vec::new(),
                 occurred_at,
-                events: vec![NarrativeChangeEventInput {
-                    object_key: narrative_object_key(restored.entity_kind, &restored.new_id),
+                events: std::iter::once(NarrativeChangeEventInput {
+                    object_key,
                     change_kind: restored.change_kind.to_string(),
                     mutation_kind: "restore".to_string(),
                     before_version: None,
                     before_digest: None,
-                    after_version: restored.snapshot.get("version").and_then(Value::as_i64),
-                    after_digest: Some(narrative_snapshot_digest(&restored.snapshot)?),
+                    after_version: feed_state.get("version").and_then(Value::as_i64),
+                    after_digest: Some(narrative_snapshot_digest(&feed_state)?),
                     changed_paths: vec!["/".to_string()],
                     text_impact: None,
                     structural_impact: Some(json!({ "changedPaths": ["/"] })),
-                }],
+                })
+                .chain(phase_events)
+                .collect(),
             },
         )?;
         let deleted = tx.execute(
@@ -1015,6 +1136,9 @@ pub fn prune(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod phases;
+    mod stickies;
 
     fn test_db() -> Database {
         crate::test_support::current_schema_memory().expect("current-schema fixture")
@@ -1290,6 +1414,47 @@ mod tests {
             Ok(())
         })
         .expect("inspect rollback");
+    }
+
+    #[test]
+    fn create_rejects_invalid_values_without_persisting_rows_or_receipts() {
+        let db = test_db();
+        let mut valid = payload("消した文字屑", "2026-07-10T00:00:00.123Z");
+        valid.id = Some("trash-invalid-value-request".to_string());
+        let mut invalid_count = valid.clone();
+        invalid_count.char_count = -1;
+        let mut invalid_json = valid.clone();
+        invalid_json.payload = "{".to_string();
+        let mut invalid_date = valid.clone();
+        invalid_date.deleted_at = Some("2026-02-30T00:00:00Z".to_string());
+        let mut non_utc_date = valid.clone();
+        non_utc_date.deleted_at = Some("2026-07-10T09:00:00+09:00".to_string());
+
+        for (request, field) in [
+            (invalid_count, "charCount"),
+            (invalid_json, "payload"),
+            (invalid_date, "deletedAt"),
+            (non_utc_date, "deletedAt"),
+        ] {
+            let err = create(&db, request).expect_err("invalid create");
+            assert!(err.to_string().contains(field), "{err}");
+            assert!(list(&db, PROJECT.to_string(), None).unwrap().is_empty());
+            let receipts = db
+                .execute(
+                    "SELECT request_id FROM idempotency_requests WHERE domain = 'trash_bin_create'",
+                    &[],
+                    "all",
+                )
+                .expect("read ledger");
+            assert!(receipts.is_empty());
+        }
+
+        let created = create(&db, valid.clone()).expect("valid create");
+        assert_eq!(created["deleted_at"], "2026-07-10T00:00:00.123Z");
+        let retry = create(&db, valid).expect("retry valid create");
+        assert_eq!(retry["id"], created["id"]);
+        assert_eq!(retry["__idempotency"]["replayed"], true);
+        assert_eq!(list(&db, PROJECT.to_string(), None).unwrap().len(), 1);
     }
 
     #[test]

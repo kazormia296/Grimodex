@@ -319,8 +319,7 @@ fn admission_runs_in_the_authority_transaction_and_names_its_file() {
 /// mark and a typed error, never a silent fallback or a lost reservation.
 #[test]
 fn admission_marks_an_in_memory_database_and_the_reader_refuses_it() {
-    let db = Database::new(std::path::Path::new(":memory:")).expect("memory db");
-    db.migrate().expect("migrate");
+    let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
     db.with_conn(|conn| {
         conn.execute("INSERT INTO projects (id, title) VALUES ('p', 'P')", [])?;
         Ok(())

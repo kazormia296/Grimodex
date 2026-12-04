@@ -56,6 +56,7 @@ export async function launchProductJourneyMcpClient({
   binaryPath,
   workspacePath,
   projectId,
+  argsPrefix,
   spawnProcess = spawn,
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
@@ -65,6 +66,15 @@ export async function launchProductJourneyMcpClient({
   assertNonEmptyString(workspacePath, "workspacePath");
   if (projectId !== undefined) {
     assertNonEmptyString(projectId, "projectId");
+  }
+  if (
+    argsPrefix !== undefined &&
+    (!Array.isArray(argsPrefix) ||
+      Array.from(argsPrefix).some(
+        (argument) => typeof argument !== "string" || argument.trim() === "",
+      ))
+  ) {
+    throw new TypeError("argsPrefix must be an array of non-empty strings");
   }
   if (
     !Number.isFinite(requestTimeoutMs) ||
@@ -78,7 +88,7 @@ export async function launchProductJourneyMcpClient({
     throw new TypeError("onStderr must be a function");
   }
 
-  const args = ["--workspace", workspacePath];
+  const args = [...(argsPrefix ?? []), "--workspace", workspacePath];
   if (projectId !== undefined) {
     args.push("--project", projectId);
   }

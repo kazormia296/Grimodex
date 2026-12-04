@@ -164,14 +164,14 @@ describe("the table of the search tool", () => {
     }
   });
 
-  it("the three tables (11, 4 and 1 tools) share no name", () => {
+  it("the three tables (10, 4 and 1 tools) share no name", () => {
     const all = [
       ...CORE_READ_TOOL_NAMES,
       ...CHRONICLE_READ_TOOL_NAMES,
       ...CHRONICLE_SEARCH_TOOL_NAMES,
     ];
-    expect(all).toHaveLength(16);
-    expect(new Set(all).size).toBe(16);
+    expect(all).toHaveLength(15);
+    expect(new Set(all).size).toBe(15);
   });
 
   it("making the executor reads nothing from the ports", () => {

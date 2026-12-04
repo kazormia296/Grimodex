@@ -1,0 +1,195 @@
+import { expect, it } from "vitest";
+import {
+  buildInitialAgentRunCheckpoint,
+  ledgerCoveredByCheckpoint,
+} from "./agentRunCheckpoint.js";
+
+const input = {
+  userMessageId: "user",
+  userMessage: "  作者の本文 e\u0301\r\n",
+  assistantMessageId: "assistant",
+  w0: {
+    userCreatedAt: "2026-12-03T03:00:00.000Z",
+    assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+    turn: {
+      activeSceneId: "scene-1",
+      effectiveSceneId: null,
+      mentionedSceneIds: ["scene-2", "scene-1"],
+      mentionedCodexIds: ["codex"],
+      commandInstruction: "  指示  ",
+    },
+    limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+  },
+};
+
+const digest =
+  "7559816de35e84979c91fbd7d646c562814767b918a2510013bf95e8b7589421";
+
+it("チェックポイント v1 の JSON と digest を固定し、許可された欄だけを写す", () => {
+  const privateFields = {
+    systemPrompt: "対象外のシステム指示",
+    injectedContent: "対象外の注入本文",
+    tools: ["対象外のツール"],
+    routeSnapshot: { url: "対象外の URL" },
+    apiKey: "対象外のキー",
+    conversation: ["対象外の過去の会話"],
+    initialCodexRefs: [{ entryId: "対象外の設定資料", version: 7 }],
+  };
+  const result = buildInitialAgentRunCheckpoint({
+    ...input,
+    ...privateFields,
+    w0: {
+      ...input.w0,
+      ...privateFields,
+      turn: { ...input.w0.turn, ...privateFields },
+      limits: { ...input.w0.limits, ...privateFields },
+    },
+  });
+  const expected = {
+    v: 1,
+    route: "legacy",
+    origin: {
+      user: {
+        id: "user",
+        content: "  作者の本文 e\u0301\r\n",
+        createdAt: "2026-12-03T03:00:00.000Z",
+        mentionedSceneIds: ["scene-2", "scene-1"],
+      },
+      assistant: { id: "assistant", createdAt: "2026-12-03T03:00:00.001Z" },
+    },
+    turn: {
+      activeSceneId: "scene-1",
+      effectiveSceneId: null,
+      mentionedSceneIds: ["scene-2", "scene-1"],
+      mentionedCodexIds: ["codex"],
+      commandInstruction: "  指示  ",
+    },
+    limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+    counters: {
+      totalCalls: 0,
+      userQuestionCalls: 0,
+      totalTokens: 0,
+      limitMessageInserted: false,
+      limitReason: null,
+      research: { callCount: 0 },
+      uiOperations: { attempts: 0 },
+      ir: { calls: 0, chars: 0 },
+      tokensIn: null,
+      tokensOut: null,
+      cost: null,
+    },
+    conversation: [],
+    phase: "awaiting_response",
+    question: null,
+  };
+  expect(result?.checkpoint).toEqual(expected);
+  expect(result?.digest).toBe(digest);
+  expect(result?.checkpoint.origin.user.mentionedSceneIds).not.toBe(
+    result?.checkpoint.turn.mentionedSceneIds,
+  );
+});
+
+it("入力のキー順を変えても digest が一致する", () => {
+  const { turn, limits } = input.w0;
+  const reversed = {
+    ...input,
+    w0: {
+      limits: {
+        maxUserQuestions: limits.maxUserQuestions,
+        maxToolCalls: limits.maxToolCalls,
+        tokenBudget: limits.tokenBudget,
+      },
+      turn: {
+        commandInstruction: turn.commandInstruction,
+        mentionedCodexIds: turn.mentionedCodexIds,
+        mentionedSceneIds: turn.mentionedSceneIds,
+        effectiveSceneId: turn.effectiveSceneId,
+        activeSceneId: turn.activeSceneId,
+      },
+      assistantCreatedAt: input.w0.assistantCreatedAt,
+      userCreatedAt: input.w0.userCreatedAt,
+    },
+  };
+  expect(buildInitialAgentRunCheckpoint(reversed)?.digest).toBe(digest);
+});
+
+const w0 = buildInitialAgentRunCheckpoint(input)!.checkpoint;
+const entry = {
+  executionId: "batch",
+  text: "応答",
+  thinkingBlocks: [],
+  toolUseIds: ["tool"],
+  results: [],
+};
+const w1 = {
+  ...w0,
+  phase: "terminal",
+  conversation: [entry, { ...entry, executionId: "terminal", toolUseIds: [] }],
+};
+
+it.each([
+  ["台帳が空で有効な W0", [], w0, true],
+  ["実行中の batch", ["batch"], { ...w1, phase: "batch" }, true],
+  ["台帳の全 ID を含む", ["terminal", "batch", "batch"], w1, true],
+  ["台帳の一部の ID が欠ける", ["batch", "missing"], w1, false],
+  ["台帳の ID があるが応答が空", ["batch"], w0, false],
+  ["台帳もチェックポイントも空", [], undefined, false],
+  ["バージョンが異なる", ["batch"], { ...w1, v: 2 }, false],
+  ["経路が異なる", ["batch"], { ...w1, route: "mastra" }, false],
+  ["起点がない", ["batch"], { ...w1, origin: null }, false],
+  [
+    "起点のユーザー ID が空",
+    ["batch"],
+    { ...w1, origin: { ...w0.origin, user: { id: "" } } },
+    false,
+  ],
+  [
+    "起点のアシスタント ID が文字列でない",
+    ["batch"],
+    { ...w1, origin: { ...w0.origin, assistant: { id: 1 } } },
+    false,
+  ],
+  ["段階が認識できない", ["batch"], { ...w1, phase: "unknown" }, false],
+  ["応答一覧が配列でない", [], { ...w1, conversation: {} }, false],
+  [
+    "応答の ID が文字列でない",
+    [],
+    { ...w1, conversation: [{ ...entry, executionId: 1 }] },
+    false,
+  ],
+  [
+    "応答の形が異なる",
+    ["batch"],
+    { ...w1, conversation: [{ executionId: "batch" }] },
+    false,
+  ],
+  [
+    "思考の要素の形が異なる",
+    ["batch"],
+    { ...w1, conversation: [{ ...entry, thinkingBlocks: [{ type: "text" }] }] },
+    false,
+  ],
+  [
+    "ツール ID の要素が文字列でない",
+    ["batch"],
+    { ...w1, conversation: [{ ...entry, toolUseIds: [1] }] },
+    false,
+  ],
+  [
+    "ツール結果が配列でない",
+    ["batch"],
+    { ...w1, conversation: [{ ...entry, results: null }] },
+    false,
+  ],
+  [
+    "ツール結果の要素が object でない",
+    ["batch"],
+    { ...w1, conversation: [{ ...entry, results: [null] }] },
+    false,
+  ],
+] as const)(
+  "%s 場合の台帳との突合せ",
+  (_name, ledger, checkpoint, expected) => {
+    expect(ledgerCoveredByCheckpoint(ledger, checkpoint)).toBe(expected);
+  },
+);

@@ -450,6 +450,7 @@ fn polar_http_client() -> anyhow::Result<&'static reqwest::Client> {
             reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .timeout(std::time::Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok()
         })
@@ -726,6 +727,14 @@ pub async fn polar_activate_at(
     polar_activate_via(polar_http_client()?, base_url, organization_id, key).await
 }
 
+fn reject_polar_redirect(status: reqwest::StatusCode) -> anyhow::Result<u16> {
+    anyhow::ensure!(
+        !status.is_redirection(),
+        "HTTP {status}: ライセンスの接続先が別の場所への転送を返したため、通信を中止しました（転送先には何も送っていません）"
+    );
+    Ok(status.as_u16())
+}
+
 async fn polar_activate_via(
     client: &reqwest::Client,
     base_url: &str,
@@ -743,7 +752,7 @@ async fn polar_activate_via(
         .send()
         .await
         .map_err(|error| anyhow::anyhow!("ライセンスサーバーに接続できませんでした: {error}"))?;
-    match response.status().as_u16() {
+    match reject_polar_redirect(response.status())? {
         200 => {
             let parsed: ActivateResponse = response.json().await.map_err(|error| {
                 anyhow::anyhow!("ライセンスサーバーの応答を解釈できませんでした: {error}")
@@ -800,7 +809,7 @@ async fn polar_validate_via(
         .send()
         .await
         .map_err(|error| anyhow::anyhow!("ライセンスサーバーに接続できませんでした: {error}"))?;
-    match response.status().as_u16() {
+    match reject_polar_redirect(response.status())? {
         200 => {
             let parsed: ValidateResponse = response.json().await.map_err(|error| {
                 anyhow::anyhow!("ライセンスサーバーの応答を解釈できませんでした: {error}")
@@ -855,7 +864,7 @@ async fn polar_deactivate_via(
         .send()
         .await
         .map_err(|error| anyhow::anyhow!("ライセンスサーバーに接続できませんでした: {error}"))?;
-    match response.status().as_u16() {
+    match reject_polar_redirect(response.status())? {
         204 => Ok(()),
         404 => {
             tracing::warn!("license: deactivate got 404 (already deactivated server-side)");

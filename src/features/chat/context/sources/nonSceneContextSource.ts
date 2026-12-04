@@ -9,7 +9,6 @@ import type {
   CodexPhaseDetailOverride,
 } from "@/features/codex/phaseApi";
 import type {
-  PhaseResolutionMode,
   ResolvedCodexState,
   SceneTimeIndex,
   TemporalAnchor,
@@ -19,8 +18,8 @@ import {
   canExposeResolvedCodexIdentity,
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
-  resolveCodexContexts,
 } from "@/features/codex/context/resolvedCodexContext";
+import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import {
   closeResolvedCodexForUnresolvableScene,
@@ -48,6 +47,8 @@ import {
   type TreeNodeData,
 } from "@/features/tree/treeStore";
 import type { Snippet } from "@/features/snippets/api";
+// 断片の本文を読む口（登録は起動時。trash-bin の読み手と同じ文字になる）。
+import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,
@@ -125,7 +126,7 @@ export interface NonSceneContextSourceDeps {
   ) => Promise<CodexContextEntry[]>;
   getTemporalResolution: (projectId: string) => {
     sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: PhaseResolutionMode;
+    resolutionMode: unknown;
   };
   listPhases: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
   listPhaseDetailOverrides: (
@@ -348,7 +349,7 @@ async function resolveEntriesForContext(
   const { sceneTimeIndex, resolutionMode } = deps.getTemporalResolution(
     request.projectId,
   );
-  const resolved = resolveCodexContexts({
+  const resolved = resolveCodexContextsForAi({
     entries,
     phases,
     phaseDetailOverrides: overrides,
@@ -1088,7 +1089,7 @@ export async function collectNonSceneContext(
     pinnedSnippets = snippetItems.map((snippet) => ({
       id: snippet.id,
       title: snippet.title,
-      content: extractPlainText(snippet.content) || snippet.title,
+      content: readSnippetBody(snippet.content) || snippet.title,
     }));
   }
   if (snippetAnchor) {
@@ -1264,7 +1265,7 @@ export async function collectNonSceneContext(
         activeTabContent = {
           type: "snippet",
           title: snippet.title,
-          content: extractPlainText(snippet.content) || snippet.title,
+          content: readSnippetBody(snippet.content) || snippet.title,
         };
       } else {
         diagnostics.push({
@@ -1305,7 +1306,7 @@ export async function collectNonSceneContext(
     focusSubject = {
       kind: "snippet",
       name: snippetAnchor.title,
-      body: extractPlainText(snippetAnchor.content),
+      body: readSnippetBody(snippetAnchor.content),
     };
     scopeAnchor = {
       kind: "snippet",

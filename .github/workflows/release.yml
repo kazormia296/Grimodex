@@ -114,7 +114,7 @@ jobs:
           ref: ${{ inputs.candidate_ref }}
           path: candidate
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 20
 
@@ -260,7 +260,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
@@ -343,7 +343,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
@@ -352,7 +352,7 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           workspaces: |
             src-tauri
@@ -361,9 +361,11 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: 0.11.29
+          manifest-file: https://raw.githubusercontent.com/astral-sh/versions/6f1d48626210958814d2d3e0f5af317e0fab41ac/v1/uv.ndjson
+          prune-cache: true
           enable-cache: true
           cache-dependency-glob: experiments/lfm25-encoder-phase0/uv.lock
 
@@ -641,7 +643,7 @@ jobs:
           --metadata "release/electron/${{ matrix.updaterMetadata }}"
 
       - name: Upload host packages and electron-updater metadata
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -741,7 +743,7 @@ jobs:
           ls -l "${PACKAGES[0]}"
 
       - name: Upload Arch package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: electron-arch
           path: packaging/arch/*.pkg.tar.zst
@@ -778,7 +780,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
@@ -906,7 +908,7 @@ jobs:
             --output release-assets/latest.json
 
       - name: Preserve publish-debug evidence without mutating a release
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-publish-debug-${{ needs.release-gate.outputs.version }}-${{ github.run_id }}
           path: |
@@ -970,7 +972,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: pnpm
@@ -1283,7 +1285,7 @@ jobs:
 
       - name: Preserve bridge manifest as a workflow artifact
         if: needs.release-gate.outputs.prerelease == 'false'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tauri-v1-bridge-${{ needs.release-gate.outputs.version }}
           path: release-assets/latest.json

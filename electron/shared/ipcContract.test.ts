@@ -3,7 +3,11 @@
  * allowlist / envelope / 引数アダプタ）。node 環境（vitest.electron.config.ts）。
  */
 import { readFileSync } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import type {
+  AGENT_RUN_RESUME_COMMANDS,
+  AgentRunResumeResponses,
+} from "./agentRunResumeWire.js";
 
 import {
   BACKEND_EVENT_CHANNEL_ALLOWLIST,
@@ -31,7 +35,18 @@ import {
   TREE_NODE_RESTORE_STATE_KEYS,
   unimplementedError,
 } from "./ipcContract.js";
-import type { NapiBackendLike } from "./ipcContract.js";
+import type { NapiBackendLike, ShellCommandHandlers } from "./ipcContract.js";
+
+it("中断 Run の読み取りハンドラはコマンドごとの応答型を持つ", () => {
+  type Status = typeof AGENT_RUN_RESUME_COMMANDS.interruptedStatus;
+  type Content = typeof AGENT_RUN_RESUME_COMMANDS.interruptedContent;
+  expectTypeOf<
+    NonNullable<ShellCommandHandlers[Status]>
+  >().returns.toEqualTypeOf<Promise<AgentRunResumeResponses[Status]>>();
+  expectTypeOf<
+    NonNullable<ShellCommandHandlers[Content]>
+  >().returns.toEqualTypeOf<Promise<AgentRunResumeResponses[Content]>>();
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // フェイク Backend（呼び出し記録 + JSON 文字列返し = napi ワイヤと同形）
@@ -6302,6 +6317,50 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     },
   );
 
+  it("rejects invalid author controls and an absent Native implementation", async () => {
+    const scope = { expectedWorkspacePath: "/workspace", projectId: "p" };
+    const { backend } = fakeBackend();
+    for (const [command, args] of [
+      ["author_memory_settings_get", { ...scope, resourceId: "r" }],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "workingMemory", value: "yes" } },
+      ],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "authorConsent", value: true } },
+      ],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "memoryModel", value: " padded" } },
+      ],
+      [
+        "author_memory_setting_set",
+        { ...scope, change: { key: "memoryModel", value: "ok", extra: 1 } },
+      ],
+      ["author_memory_note_get", { projectId: "p" }],
+      ["author_memory_note_set", { ...scope, note: 234 }],
+      ["author_memory_note_set", scope],
+      ["author_memory_observations_clear", { ...scope, threadId: "" }],
+    ] as const) {
+      expect(
+        await dispatchInvoke(command, args, { backend, shell: noShell }),
+      ).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/invalid/i),
+      });
+    }
+    expect(
+      await dispatchInvoke("author_memory_settings_get", scope, {
+        backend,
+        shell: noShell,
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("authorMemorySettingsGet"),
+    });
+  });
+
   it("timelapse_history_purge: exact workspace/project maps to atomic Native command", async () => {
     const { backend, calls } = fakeBackend();
     const env = await dispatchInvoke(
@@ -7377,6 +7436,11 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "ai_audit_verify",
       "ai_tree_plan_apply",
       "ai_tree_plan_undo",
+      "author_memory_note_get",
+      "author_memory_note_set",
+      "author_memory_observations_clear",
+      "author_memory_setting_set",
+      "author_memory_settings_get",
       "authorship_replace_lane",
       "cancel_current_chat_input",
       "capture_current_chat_input",
@@ -11676,21 +11740,52 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(upd).toEqual({ ok: true, value: { id: "a1", status: "dismissed" } });
   });
 
-  it("reply_to_annotation: snake_case の {args} を渡し、返り値は opaque id に絞る", async () => {
+  it.each(["user", "ai", "system", "unknown"])(
+    "reply_to_annotation: author_role が %s でも user を渡し、opaque id を返す",
+    async (authorRole) => {
+      const { backend, calls } = fakeBackend();
+      const args = {
+        parent_id: "a1",
+        content: " 返信 ",
+        author_role: authorRole,
+        project_id: "p1",
+      };
+      const env = await dispatchInvoke(
+        "reply_to_annotation",
+        { args },
+        { backend, shell: noShell },
+      );
+      expect(calls).toEqual([
+        {
+          method: "replyToAnnotation",
+          args: [{ ...args, author_role: "user" }],
+        },
+      ]);
+      expect(env).toEqual({ ok: true, value: { id: "a2" } });
+    },
+  );
+
+  it.each([
+    { parent_id: 1 },
+    { project_id: null },
+    { content: ["返信"] },
+    { content: " \t\n　" },
+  ])("reply_to_annotation: 不正な項目 %j を拒否する", async (invalid) => {
     const { backend, calls } = fakeBackend();
-    const args = {
-      parent_id: "a1",
-      content: "返信",
-      author_role: "human",
-      project_id: "p1",
-    };
     const env = await dispatchInvoke(
       "reply_to_annotation",
-      { args },
+      {
+        args: {
+          parent_id: "a1",
+          project_id: "p1",
+          content: "返信",
+          ...invalid,
+        },
+      },
       { backend, shell: noShell },
     );
-    expect(calls).toEqual([{ method: "replyToAnnotation", args: [args] }]);
-    expect(env).toEqual({ ok: true, value: { id: "a2" } });
+    expect(env.ok).toBe(false);
+    expect(calls).toEqual([]);
   });
 
   it("save_post_effect_annotations: unit 返りは null（annotations 配列を素通し）", async () => {
@@ -12459,6 +12554,16 @@ describe("AI チャットコマンド", () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe("AI Phase 3b コマンド", () => {
+  const compatibleSettings = {
+    provider: "openai-compatible",
+    model: "local-model",
+    openaiCompatibleEndpoints: [
+      { id: "ep1", baseUrl: "http://first.invalid/v1" },
+      { id: "ep2", baseUrl: "http://second.invalid/v1" },
+    ],
+    activeOpenaiCompatibleEndpointId: "ep1",
+  };
+
   function makeBackend() {
     const base = fakeBackend();
     const methods = {
@@ -12490,6 +12595,78 @@ describe("AI Phase 3b コマンド", () => {
     };
   }
 
+  describe.each([
+    ["send_inline_ai_stream", "sendInlineAiStream"],
+    ["send_agent_message", "sendAgentMessage"],
+    ["list_ai_models", "listAiModels"],
+    ["test_ai_connection", "testAiConnection"],
+  ] as const)("%s の endpoint 照合", (command, method) => {
+    const request = {
+      messages: [{ role: "user", content: "continue" }],
+      tools: [],
+      model: "local-model",
+      streamId: nativeAiAuditContext.executionId,
+      auditContext: nativeAiAuditContext,
+    };
+
+    it("削除済みの互換 endpoint をキー解決と送信の前に拒否する", async () => {
+      const { backend, methods } = makeBackend();
+      vi.spyOn(backend, "getAiSettings").mockResolvedValue(
+        JSON.stringify(compatibleSettings),
+      );
+      const keyStore = secrets();
+      const env = await dispatchInvoke(
+        command,
+        { ...request, provider: "openai-compatible", endpointId: "removed" },
+        { backend, shell: noShell, secrets: keyStore },
+      );
+
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/endpoint.*configured/i),
+      });
+      expect(keyStore.resolveApiKeyForRequest).not.toHaveBeenCalled();
+      expect(keyStore.getApiKeyForRequest).not.toHaveBeenCalled();
+      expect(methods[method]).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { provider: "openai-compatible", endpointId: "ep2" },
+      { provider: "openai-compatible" },
+      { provider: "openai-compatible", endpointId: "" },
+      { provider: "openai-compatible", endpointId: "  " },
+      { provider: "openai", endpointId: "removed" },
+    ])("従来どおり許可する ($provider, $endpointId)", async (route) => {
+      const { backend, methods } = makeBackend();
+      vi.spyOn(backend, "getAiSettings").mockResolvedValue(
+        JSON.stringify(compatibleSettings),
+      );
+      const keyStore = secrets("sk-required", "sk-optional");
+      const args = { ...request, ...route };
+      const env = await dispatchInvoke(command, args, {
+        backend,
+        shell: noShell,
+        secrets: keyStore,
+      });
+
+      const listsModels = command === "list_ai_models";
+      const lookup = listsModels
+        ? keyStore.getApiKeyForRequest
+        : keyStore.resolveApiKeyForRequest;
+      expect(env.ok).toBe(true);
+      expect(lookup).toHaveBeenCalledExactlyOnceWith(
+        compatibleSettings,
+        route.provider,
+        route.endpointId,
+      );
+      expect(methods[method]).toHaveBeenCalledExactlyOnceWith(
+        args,
+        compatibleSettings,
+        listsModels ? "sk-optional" : "sk-required",
+      );
+    });
+  });
+
   it("save_ai_settings は渡された設定を保存し、secrets を要求しない", async () => {
     const { backend, methods } = makeBackend();
     const settings = { provider: "openai", model: "gpt-x" };
@@ -12515,7 +12692,10 @@ describe("AI Phase 3b コマンド", () => {
   });
 
   it("send_inline_ai_stream は1回の設定snapshotと必須キーを注入する", async () => {
-    const { backend, calls, methods } = makeBackend();
+    const { backend, methods } = makeBackend();
+    const getAiSettings = vi
+      .spyOn(backend, "getAiSettings")
+      .mockResolvedValue(JSON.stringify(compatibleSettings));
     const keyStore = secrets("sk-inline");
     const args = {
       messages: [{ role: "user", content: "continue" }],
@@ -12529,19 +12709,18 @@ describe("AI Phase 3b コマンド", () => {
       shell: noShell,
       secrets: keyStore,
     });
-    const settings = { provider: "openai", model: "gpt-x" };
     expect(env).toEqual({ ok: true, value: null });
     expect(keyStore.resolveApiKeyForRequest).toHaveBeenCalledWith(
-      settings,
+      compatibleSettings,
       "openai-compatible",
       "ep2",
     );
     expect(methods.sendInlineAiStream).toHaveBeenCalledWith(
       args,
-      settings,
+      compatibleSettings,
       "sk-inline",
     );
-    expect(calls.filter((c) => c.method === "getAiSettings")).toHaveLength(1);
+    expect(getAiSettings).toHaveBeenCalledTimes(1);
   });
 
   it("abort_inline_ai_stream は専用 backend メソッドを呼ぶ", async () => {
@@ -12690,6 +12869,9 @@ describe("AI Phase 3b コマンド", () => {
 
   it("test_ai_connection は必須キーを注入し、文字列をそのまま返す", async () => {
     const { backend, methods } = makeBackend();
+    vi.spyOn(backend, "getAiSettings").mockResolvedValue(
+      JSON.stringify(compatibleSettings),
+    );
     const keyStore = secrets("sk-test");
     const args = {
       provider: "openai-compatible",
@@ -12706,7 +12888,7 @@ describe("AI Phase 3b コマンド", () => {
     expect(env).toEqual({ ok: true, value: "Connection OK" });
     expect(methods.testAiConnection).toHaveBeenCalledWith(
       args,
-      { provider: "openai", model: "gpt-x" },
+      compatibleSettings,
       "sk-test",
     );
   });
@@ -13864,8 +14046,11 @@ describe("DA-2 profile activation contract (DR-DA2-9, DR-DA2-16)", () => {
     ).toEqual([]);
     // In the whole contract, the Main-only names appear only as optional
     // members of NapiBackendLike (`name?(`), never as a use.
+    // 共有 wire の import パスを Native メソッド名の検査から除く。
     const uses = [
-      ...source.matchAll(new RegExp(`\\b(?:${MAIN_ONLY})\\b(?!\\?\\()`, "g")),
+      ...source
+        .replace(/from "\.\/agentRun(?:Lifecycle|Resume)Wire\.js";/gu, "")
+        .matchAll(new RegExp(`\\b(?:${MAIN_ONLY})\\b(?!\\?\\()`, "g")),
     ].map((match) => match[0]);
     expect(uses).toEqual([]);
   });
@@ -13921,12 +14106,69 @@ describe("main-only AgentRun N-API (DR-A3-19)", () => {
     ].map((match) => match[1]);
     expect(registeredNames.sort()).toEqual(nativeNames.sort());
 
-    expect(
-      [...Object.keys(NAPI_COMMANDS), ...SHELL_COMMAND_NAMES].filter((name) =>
-        /^agent(?:_run_|Run[A-Z])/u.test(name),
-      ),
-    ).toEqual([]);
+    const isAgentRunCommand = (name: string) =>
+      /^agent(?:_run_|Run[A-Z])/u.test(name);
+    expect(Object.keys(NAPI_COMMANDS).filter(isAgentRunCommand)).toEqual([]);
+    expect(SHELL_COMMAND_NAMES.filter(isAgentRunCommand).sort()).toEqual([
+      "agent_run_close_after_preserve",
+      "agent_run_interrupted_content",
+      "agent_run_interrupted_status",
+      "agent_run_notify",
+      "agent_run_resume",
+    ]);
   });
+});
+
+describe("agent_run_notify shell contract", () => {
+  it("registers exactly one Main command and no Native entry", () => {
+    expect(
+      SHELL_COMMAND_NAMES.filter((name) => name === "agent_run_notify"),
+    ).toEqual(["agent_run_notify"]);
+    expect(Object.keys(NAPI_COMMANDS)).not.toContain("agent_run_notify");
+  });
+
+  it("returns the shell handler's value with no Native backend", async () => {
+    const request = {
+      event: "finalized",
+      projectId: "project",
+      operationId: "operation",
+      expectedWorkspacePath: "/workspace",
+    };
+    const handler = vi.fn(async () => ({ status: "recorded" }) as const);
+    await expect(
+      dispatchInvoke("agent_run_notify", request, {
+        backend: null,
+        shell: { agent_run_notify: handler },
+      }),
+    ).resolves.toEqual({ ok: true, value: { status: "recorded" } });
+    expect(handler).toHaveBeenCalledExactlyOnceWith(request);
+    await expect(
+      dispatchInvoke("agent_run_notify", request, {
+        backend: null,
+        shell: {},
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: expect.stringContaining("IPC_UNIMPLEMENTED"),
+    });
+  });
+});
+
+it.each([
+  "agent_run_interrupted_status",
+  "agent_run_interrupted_content",
+  "agent_run_close_after_preserve",
+  "agent_run_resume",
+] as const)("%s を Native なしで shell に渡す", async (command) => {
+  const request = { projectId: "project" };
+  const handler = vi.fn(async () => ({ status: "not_recording" }) as const);
+  await expect(
+    dispatchInvoke(command, request, {
+      backend: null,
+      shell: { [command]: handler },
+    }),
+  ).resolves.toEqual({ ok: true, value: { status: "not_recording" } });
+  expect(handler).toHaveBeenCalledExactlyOnceWith(request);
 });
 
 describe("model-capability snapshot contract (PR-C2, Q17)", () => {
@@ -14028,8 +14270,15 @@ describe("Mastra agent turn contract (MP-3b and MP-5a)", () => {
       "mastra_agent_turn_answer",
     ]);
     expect(
-      SHELL_COMMAND_NAMES.filter((name) => name.startsWith("mastra_")),
-    ).toHaveLength(3);
+      SHELL_COMMAND_NAMES.filter((name) => name.startsWith("mastra_")).sort(),
+    ).toEqual([
+      "mastra_agent_turn_answer",
+      "mastra_agent_turn_cancel",
+      "mastra_agent_turn_start",
+      "mastra_memory_consent_request",
+      "mastra_memory_consent_revoke",
+      "mastra_memory_consent_status",
+    ]);
   });
 
   it("dispatches to the Main handler and wraps its value; without a handler it is unimplemented", async () => {

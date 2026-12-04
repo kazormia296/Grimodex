@@ -272,13 +272,24 @@ test("AI／外部の command の判定は DENIED_COMMANDS の全 key と license
   const licenseNames = [...license[1].matchAll(/"([^"]+)"/gu)].map((m) => m[1]);
   assert.ok(licenseNames.length >= 3);
   assert.deepEqual(findAiCommands(licenseNames), [...licenseNames].sort());
-  // EXTERNAL_COMMANDS の各名は ipcContract に実在する（stale を拾う）。
+  // EXTERNAL_COMMANDS の各名は ipcContract の Native／Main コマンドに実在する。
   const contract = readFileSync(
     path.join(ROOT, "electron/shared/ipcContract.ts"),
     "utf8",
   );
+  const shell =
+    /const SHELL_COMMAND_NAMES: readonly string\[\] = \[([\s\S]*?)\];/u.exec(
+      contract,
+    );
+  assert.ok(shell, "SHELL_COMMAND_NAMES block not found");
+  const shellNames = new Set(
+    [...shell[1].matchAll(/"([^"]+)"/gu)].map((m) => m[1]),
+  );
   for (const name of EXTERNAL_COMMANDS)
-    assert.ok(contract.includes(`  ${name}: {`), `${name} not in ipcContract`);
+    assert.ok(
+      contract.includes(`  ${name}: {`) || shellNames.has(name),
+      `${name} not in ipcContract`,
+    );
   // 停止だけの abort_* と、AI でない通常の command は拾わない。
   assert.deepEqual(
     findAiCommands([

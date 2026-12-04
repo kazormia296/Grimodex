@@ -408,8 +408,10 @@ function codexEntrySeedStatements(): Array<{
 }
 
 describe("the read core on Main's adapter over the real Native addon gives the renderer's results (PR-0 golden)", () => {
+  const tools = [...CORE_READ_TOOL_NAMES, "list_codex_tags"] as const;
+
   it("covers exactly the eleven tools of groups B1, B2, B3 and B4, each with a golden", () => {
-    expect([...CORE_READ_TOOL_NAMES].sort()).toEqual(
+    expect([...tools].sort()).toEqual(
       [
         "get_chapter_summaries",
         "get_foreshadow_detail",
@@ -424,7 +426,7 @@ describe("the read core on Main's adapter over the real Native addon gives the r
         "search_snippets",
       ].sort(),
     );
-    for (const tool of CORE_READ_TOOL_NAMES) {
+    for (const tool of tools) {
       expect(goldenOf(tool).length, tool).toBeGreaterThan(0);
     }
   });
@@ -478,19 +480,40 @@ describe("the read core on Main's adapter over the real Native addon gives the r
 
     const compared: Record<string, number> = {};
     const ftsCases: Record<string, number> = {};
-    for (const tool of CORE_READ_TOOL_NAMES) {
+    for (const tool of tools) {
       const cases = goldenOf(tool);
       let done = 0;
       let noProject = 0;
       for (const golden of cases) {
         world = golden.world;
+        const run =
+          tool === "list_codex_tags"
+            ? createCodexReadExecutors(
+                createMainCodexReadContext({
+                  db: mainDb,
+                  inputs: world.projectId
+                    ? await readReadInputs(mainDb, {
+                        projectId: world.projectId,
+                        currentSceneId: world.activeSceneId ?? null,
+                      })
+                    : buildReadInputs({
+                        projectId: "",
+                        treeRows: [],
+                        project: null,
+                        currentSceneId: null,
+                      }),
+                  native: realReads,
+                  countTokens: ctx.countTokens,
+                }),
+              ).list_codex_tags
+            : executors[tool];
         ws.dbExecute.mockClear();
         ftsCalls.length = 0;
         foreshadowCalls.length = 0;
         const label = `${tool} / ${golden.case}`;
-        let actual: Awaited<ReturnType<(typeof executors)[typeof tool]>>;
+        let actual: Awaited<ReturnType<typeof run>>;
         try {
-          actual = await executors[tool](golden.params);
+          actual = await run(golden.params);
         } catch (error) {
           // An empty project: the core stops before it reads anything (the
           // renderer's thin layer makes the `No active project` result, which
@@ -603,9 +626,7 @@ describe("the read core on Main's adapter over the real Native addon gives the r
       expect(done, tool).toBeGreaterThan(0);
       compared[tool] = done;
     }
-    expect(Object.keys(compared).sort()).toEqual(
-      [...CORE_READ_TOOL_NAMES].sort(),
-    );
+    expect(Object.keys(compared).sort()).toEqual([...tools].sort());
     // The FTS-arm comparison above is not vacuous, per tool: the golden cases
     // that reach `fts` (search_scenes: アリア, 外部ファイル, 親フォルダ, 旅立ち,
     // 存在しない語, 他作品; search_snippets: 老魔術師, 存在しない語, 他作品).
@@ -1643,32 +1664,43 @@ describe("the Codex visibility decision of the read core (PR-8a) on Main's adapt
     ).rejects.toBeInstanceOf(CoreProjectRequiredError);
   });
 
-  it("two phases of one entry at one scene with the same created_at are ordered by id (K-4: the real database gives them in the order the resolver then fixes)", async () => {
-    // `c-mage` is public. `ph-tie-b` hides it and `ph-tie-a` shows it, both at n-s1
-    // with the same time: the resolver orders them by id, so the later id (b) wins.
+  it("same-time Phases are ordered by id (K-4) and the last hidden Phase is skipped for AI (N1)", async () => {
+    // At n-s1 the last public override (b) wins after the hidden Phase (c) is skipped.
     const phase = (id: string, mode: string) => ({
-      sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, context_mode_override, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      sql: "INSERT INTO codex_entry_phases (id, entry_id, anchor_node_id, label, summary_override, content_override, context_mode_override, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
       params: [
         id,
         "c-mage",
         "n-s1",
-        id,
+        mode === "hidden" ? "Hidden Phase label" : id,
+        mode === "hidden" ? "Hidden Phase summary" : null,
+        mode === "hidden" ? "Hidden Phase body" : null,
         mode,
         "2026-01-02T00:00:00.000Z",
         "2026-01-02T00:00:00.000Z",
       ],
     });
     const ws = await startSeededWorkspace([
-      phase("ph-tie-b", "hidden"),
-      phase("ph-tie-a", "mentioned"),
+      phase("ph-tie-c", "hidden"),
+      phase("ph-tie-b", "always"),
+      phase("ph-tie-a", "suppress"),
     ]);
     const { ports } = await visibilityPorts(ws, "p-main", "n-s1");
     const atS1 = await resolveCodexAiVisibility(ports, {
       projectId: "p-main",
       entryIds: ["c-mage"],
       sceneId: "n-s1",
+      withContent: true,
     });
-    expect([...atS1.hidden]).toEqual(["c-mage"]);
+    expect([...atS1.hidden]).toEqual([]);
+    const text = atS1.texts.get("c-mage");
+    expect(text).toEqual({
+      summary: "塔に住む魔術師",
+      content: expect.stringContaining("塔に住む老魔術師。"),
+      released: false,
+      mode: "always",
+    });
+    expect(JSON.stringify(text)).not.toContain("Hidden Phase");
   });
 });
 
@@ -1819,8 +1851,12 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
   const byId = (a: { id: string }, b: { id: string }) =>
     a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 
-  it("is the fourth table of names, disjoint from the other three (twenty tools), and each of the four has a golden and a recorded call sequence", () => {
-    expect([...CODEX_READ_TOOL_NAMES].sort()).toEqual(
+  const toolsWithRecordedCalls = CODEX_READ_TOOL_NAMES.filter(
+    (tool) => tool !== "list_codex_tags",
+  );
+
+  it("is the fourth table of names, disjoint from the other three (twenty tools), and each of the original four has a golden and a recorded call sequence", () => {
+    expect([...toolsWithRecordedCalls].sort()).toEqual(
       [
         "find_related_entries",
         "list_codex_by_type",
@@ -1840,7 +1876,7 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
       readFileSync(CODEX_CALLS_FIXTURE, "utf8"),
     ) as Record<string, Record<string, unknown[]>>;
     let cases = 0;
-    for (const tool of CODEX_READ_TOOL_NAMES) {
+    for (const tool of toolsWithRecordedCalls) {
       expect(Object.keys(calls[tool] ?? {}), tool).toEqual(
         goldenOf(tool).map((c) => c.case),
       );
@@ -1856,7 +1892,7 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
     ) as Record<string, Record<string, Array<Record<string, unknown>>>>;
     const compared: Record<string, number> = {};
     const ftsCases: Record<string, number> = {};
-    for (const tool of CODEX_READ_TOOL_NAMES) {
+    for (const tool of toolsWithRecordedCalls) {
       const cases = goldenOf(tool);
       let done = 0;
       for (const golden of cases) {
@@ -2030,7 +2066,7 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
       expect(done, tool).toBeGreaterThan(0);
     }
     expect(Object.keys(compared).sort()).toEqual(
-      [...CODEX_READ_TOOL_NAMES].sort(),
+      [...toolsWithRecordedCalls].sort(),
     );
     // The full-text comparison is not vacuous: the golden's `search_codex` cases that reach `fts` (老魔術師,
     // アリア trimmed, 存在しない語, 他作品 in the main project, アリア in the other project).

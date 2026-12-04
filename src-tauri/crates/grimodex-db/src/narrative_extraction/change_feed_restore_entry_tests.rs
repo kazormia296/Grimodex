@@ -15,8 +15,7 @@ fn digest(c: char) -> String {
 }
 
 fn new_db() -> Database {
-    let db = Database::new(std::path::Path::new(":memory:")).expect("open");
-    db.migrate().expect("migrate");
+    let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
     db.with_conn(|conn| {
         conn.execute_batch(&format!(
             "INSERT INTO projects (id, title) VALUES ('{P}', 'One');

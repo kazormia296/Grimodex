@@ -26,10 +26,19 @@ import path from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
+import type { publishCurrentProjectId } from "../../src/application/project/currentProjectAuthority.js";
+import type {
+  TrashItemData,
+  TrashItemInput,
+  TrashStickyPayload,
+} from "../../src/features/trash-bin/types.js";
+import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import { createCoreReadDb } from "../shared/readDomain/core/readDb.js";
 import { readReadInputs } from "../shared/readDomain/core/readInputsReader.js";
+import { createMainCodexVisibilityPorts } from "../shared/readDomain/core/codexMainContext.js";
+import { resolveCodexAiVisibility } from "../shared/readDomain/core/codexVisibility.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 
 const mocks = vi.hoisted(() => ({
@@ -70,6 +79,7 @@ vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
 }));
 vi.mock("@/features/semantic-search/scheduler", () => ({
   scheduleChatIndex: vi.fn(),
+  scheduleCodexIndex: vi.fn(),
 }));
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -81,12 +91,10 @@ const ADDON = path.join(
   "grimodex-node.node",
 );
 const require = createRequire(import.meta.url);
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type NativeBackendInstance = NapiBackendLike & Record<string, any>;
 const { Backend: NativeBackend } = require(ADDON) as {
-  Backend: new (appData: string) => NativeBackendInstance;
+  Backend: new (appData: string) => NapiBackendLike;
 };
-const backends: NativeBackendInstance[] = [];
+const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
 
 afterAll(async () => {
@@ -100,7 +108,7 @@ afterAll(async () => {
 
 interface Rig {
   route: (cmd: string, args?: Record<string, unknown>) => Promise<Envelope>;
-  backend: NativeBackendInstance;
+  backend: NapiBackendLike;
   /**
    * Issues Main's caller identity for the sender. It must be called after
    * `open_workspace`: the identity names the open workspace, and opening one
@@ -156,17 +164,203 @@ function ok<T>(envelope: Envelope): T {
  * `tsc -p electron/tsconfig.json` (Node types, no DOM, no alias) does not
  * type-check the renderer tree; the renderer's own `tsc` does.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type RendererModule = Record<string, any>;
-function renderer(specifier: string): Promise<RendererModule> {
-  return import(/* @vite-ignore */ specifier) as Promise<RendererModule>;
+type StickyDocumentKey =
+  | { kind: "tree"; id: string; storage: "database" | "file" }
+  | { kind: "codex"; id: string; phaseId: string | null }
+  | { kind: "snippet"; id: string };
+
+interface CodexEntryFixture {
+  id: string;
+  projectId: string;
+  type: string;
+  name: string;
+  summary: string;
+  content: string;
+  contextMode: string;
+  childrenBudget: string;
+}
+
+interface SnippetFixture {
+  id: string;
+  projectId: string;
+  title: string;
+  content: string;
+}
+
+interface StickyCapture {
+  projectId: string;
+  tempId: string;
+  stickies: readonly TrashStickyPayload[];
+}
+
+interface TrashStoreState {
+  resetForProject(projectId: string): void;
+  items: ReadonlyMap<string, TrashItemData>;
+}
+
+interface RendererModules {
+  "@/runtime/workspaceIdentity": {
+    setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
+  };
+  "@/application/project/currentProjectAuthority": {
+    publishCurrentProjectId: typeof publishCurrentProjectId;
+  };
+  "@/features/tree/api": TreeApiShape;
+  "@/features/editor/stickies/editorStickyApi": {
+    listEditorStickies(
+      projectId: string,
+      key: StickyDocumentKey,
+    ): Promise<TrashStickyPayload[]>;
+    createEditorSticky(
+      input: TrashStickyPayload & {
+        projectId: string;
+        documentKey: StickyDocumentKey;
+      },
+    ): Promise<TrashStickyPayload>;
+  };
+  "@/features/editor/stickies/ownerStickyMemory": {
+    createOwnerStickyMemory(projectId: string): {
+      capture(
+        ownerId: string,
+        keys: StickyDocumentKey[] | Promise<StickyDocumentKey[]>,
+      ): Promise<void>;
+      captured(ownerId: string): readonly TrashStickyPayload[];
+    };
+    treeStickyKeys(nodeId: string): StickyDocumentKey[];
+    snippetStickyKeys(snippetId: string): StickyDocumentKey[];
+  };
+  "@/features/trash-bin/captureHooks": {
+    captureSceneDeletion(
+      input: StickyCapture & {
+        node: {
+          id: string;
+          projectId: string;
+          title: string;
+          parentId: string | null;
+          nodeType: string;
+          synopsis: string | null;
+          status: string | null;
+          sortOrder: string;
+          storyTimeOrder: string | null;
+          storyTimeLabel: string | null;
+          povCharacterId: string | null;
+          locationId: string | null;
+          charCount: number;
+        };
+        content: string;
+        folderHintName: string | null;
+      },
+    ): void;
+    captureCodexDeletion(
+      input: StickyCapture & {
+        entry: CodexEntryFixture;
+        categoryLabel: string | null;
+        iconName: string | null;
+        /** 削除の前に読んだフェーズ（読めなかった時は "unreadable"）。 */
+        phases?: unknown;
+      },
+    ): void;
+    captureSnippetDeletion(
+      input: StickyCapture & { snippet: SnippetFixture },
+    ): void;
+  };
+  "@/features/trash-bin/trashBinStore": {
+    useTrashBinStore: { getState(): TrashStoreState };
+    flushPendingTrashItemsStrict(): Promise<void>;
+  };
+  "@/features/trash-bin/api": {
+    listTrashItems(projectId: string): Promise<TrashItemData[]>;
+    restoreStructuralTrashItem(
+      item: TrashItemData,
+    ): Promise<{ newId: string; brokenLinks: string[] }>;
+    createTrashItem(
+      input: TrashItemInput,
+      options: {
+        id: string;
+        charCount: number;
+        isInteresting: boolean;
+        deletedAt: string;
+      },
+    ): Promise<unknown>;
+  };
+  "@/features/codex/api": {
+    createCodexEntry(entry: CodexEntryFixture): Promise<unknown>;
+    deleteCodexEntry(projectId: string, id: string): Promise<void>;
+  };
+  "@/features/codex/codexStickyKeys": {
+    codexStickyKeys(entryId: string): Promise<StickyDocumentKey[]>;
+  };
+  "@/features/codex/phaseApi": {
+    createPhase(data: {
+      id: string;
+      entryId: string;
+      anchorNodeId?: string | null;
+      label: string;
+      summaryOverride?: string | null;
+      contentOverride?: string | null;
+      contextModeOverride?: string | null;
+    }): Promise<{ id: string; version: number }>;
+    upsertDetailOverride(
+      phaseId: string,
+      definitionId: string,
+      value: string | null,
+    ): Promise<unknown>;
+    updatePhase(
+      id: string,
+      data: { label?: string; contextModeOverride?: string | null },
+      opts: { baseVersion: number },
+    ): Promise<{ id: string; version: number } | undefined>;
+    deletePhase(id: string): Promise<boolean>;
+  };
+  "@/features/codex/detailApi": {
+    createDefinition(data: {
+      id: string;
+      projectId: string;
+      typeSlug: string;
+      name: string;
+    }): Promise<unknown>;
+  };
+  "@/features/trash-bin/codexPhaseSnapshot": {
+    readCodexPhasesForTrash(entryId: string): Promise<unknown>;
+  };
+  "@/features/snippets/api": {
+    createSnippet(snippet: SnippetFixture): Promise<unknown>;
+    deleteSnippet(projectId: string, id: string): Promise<void>;
+  };
+  "@/features/settings/settingsStore": {
+    useSettingsStore: {
+      getState(): { loadAll(projectId: string): Promise<void> };
+    };
+  };
+  "@/features/trash-bin/retention": {
+    scheduledTrashPrune(): Promise<void>;
+  };
+  "@/application/project/defaultProjectLifecycle": {
+    projectLifecycleParticipants: Array<{
+      id: string;
+      hydrateOptional?: (context: {
+        projectId: string;
+        workspaceOpenRevision: number;
+      }) => Promise<void>;
+    }>;
+  };
+  "@/application/lifecycle/quiescenceLease": {
+    acquireQuiescenceLease(reason: "project-load"): {
+      openTargetReadPhase(): void;
+      release(): void;
+    };
+  };
+}
+function renderer<K extends keyof RendererModules>(
+  specifier: K,
+): Promise<RendererModules[K]> {
+  return import(/* @vite-ignore */ specifier) as Promise<RendererModules[K]>;
 }
 
 /**
  * The part of the renderer's `src/features/tree/api.ts` this spec calls, with
- * the signatures that file declares (`renderer()` returns an untyped record, so
- * a wrong argument list is otherwise not caught by tsc and fails only at run
- * time). Keep it in step with the file: createNode(data, options),
+ * the signatures that file declares. Keep it in step with the file:
+ * createNode(data, options),
  * updateNode(id, data, options), updateTemporalScene(projectId, sceneId, patch,
  * options), getNode(id), deleteNode(id, projectId, options),
  * loadTreeNodeRestoreSnapshot(id), historyWriteContext(origin, receipt).
@@ -220,7 +414,7 @@ interface TreeApiShape {
   historyWriteContext(origin: "undo" | "redo", receipt: unknown): unknown;
 }
 async function treeApi(): Promise<TreeApiShape> {
-  return (await renderer("@/features/tree/api")) as unknown as TreeApiShape;
+  return await renderer("@/features/tree/api");
 }
 
 interface Workspace {
@@ -693,5 +887,827 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     expect(during.scheduledSceneCount).toBe(before.scheduledSceneCount - 1);
     await undoLikeTheStore(w, "undo-scene-5", deleted);
     expect(await read()).toEqual(before);
+  });
+});
+
+// A structure item restored from the Trash gets its Editor stickies back. The
+// calls are made in the order the stores make them: read the stickies before the
+// delete, delete, capture to the Trash, restore from the Trash, then list the
+// stickies by the key the Editor of the restored item uses.
+describe("Trash restore brings back the owner's stickies (real Main + Native)", () => {
+  interface StickyShape {
+    body: string;
+    paletteId: string;
+    colorSlot: number;
+    inlineOffset: number;
+    blockOffset: number;
+    zIndex: number;
+  }
+  const doc = (text: string): string =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+  const wanted = (text: string, zIndex: number): StickyShape => ({
+    body: doc(text),
+    paletteId: "post-it-playful",
+    colorSlot: 2,
+    inlineOffset: 12.5,
+    blockOffset: 40,
+    zIndex,
+  });
+  const shape = (sticky: StickyShape): StickyShape => ({
+    body: sticky.body,
+    paletteId: sticky.paletteId,
+    colorSlot: sticky.colorSlot,
+    inlineOffset: sticky.inlineOffset,
+    blockOffset: sticky.blockOffset,
+    zIndex: sticky.zIndex,
+  });
+
+  async function modules() {
+    const [stickyApi, memory, hooks, store, trash] = await Promise.all([
+      renderer("@/features/editor/stickies/editorStickyApi"),
+      renderer("@/features/editor/stickies/ownerStickyMemory"),
+      renderer("@/features/trash-bin/captureHooks"),
+      renderer("@/features/trash-bin/trashBinStore"),
+      renderer("@/features/trash-bin/api"),
+    ]);
+    return { stickyApi, memory, hooks, store, trash };
+  }
+
+  async function restoreFromTrash(
+    projectId: string,
+    originalId: string,
+  ): Promise<{ newId: string; brokenLinks: string[] }> {
+    const { store, trash } = await modules();
+    await store.flushPendingTrashItemsStrict();
+    const items = (await trash.listTrashItems(projectId)) as Array<
+      TrashItemData & { payload: { originalId?: string } }
+    >;
+    const item = items.find((it) => it.payload.originalId === originalId);
+    expect(item).toBeDefined();
+    return trash.restoreStructuralTrashItem(item!);
+  }
+
+  async function listShapes(
+    projectId: string,
+    key: StickyDocumentKey,
+  ): Promise<StickyShape[]> {
+    const { stickyApi } = await modules();
+    const rows = await stickyApi.listEditorStickies(projectId, key);
+    return rows.map(shape);
+  }
+
+  async function prepare() {
+    const w = await workspace();
+    const loaded = await modules();
+    loaded.store.useTrashBinStore.getState().resetForProject(w.projectId);
+    const add = async (
+      key: StickyDocumentKey,
+      sticky: StickyShape,
+    ): Promise<void> => {
+      await loaded.stickyApi.createEditorSticky({
+        projectId: w.projectId,
+        documentKey: key,
+        ...sticky,
+      });
+    };
+    return { w, add, ...loaded };
+  }
+
+  it("a Scene: database and file stickies come back on the restored Scene", async () => {
+    const { w, add, memory, hooks } = await prepare();
+    const api = await treeApi();
+    const id = "trash-sticky-scene";
+    await api.createNode({
+      id,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "付箋つきの場面",
+      content: doc("本文"),
+      sortOrder: "c1",
+    });
+    await add({ kind: "tree", id, storage: "database" }, wanted("一枚目", 1));
+    await add({ kind: "tree", id, storage: "database" }, wanted("二枚目", 2));
+    await add({ kind: "tree", id, storage: "file" }, wanted("三枚目", 3));
+
+    const stickies = memory.createOwnerStickyMemory(w.projectId);
+    await stickies.capture(id, memory.treeStickyKeys(id));
+    await api.deleteNode(id, w.projectId);
+    hooks.captureSceneDeletion({
+      projectId: w.projectId,
+      node: {
+        id,
+        projectId: w.projectId,
+        title: "付箋つきの場面",
+        parentId: null,
+        nodeType: "scene",
+        synopsis: null,
+        status: null,
+        sortOrder: "c1",
+        storyTimeOrder: null,
+        storyTimeLabel: null,
+        povCharacterId: null,
+        locationId: null,
+        charCount: 2,
+      },
+      content: doc("本文"),
+      folderHintName: null,
+      tempId: "trash-sticky-scene-item",
+      stickies: stickies.captured(id),
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).not.toContain("stickies");
+    expect(
+      await listShapes(w.projectId, {
+        kind: "tree",
+        id: restored.newId,
+        storage: "database",
+      }),
+    ).toEqual([wanted("一枚目", 1), wanted("二枚目", 2), wanted("三枚目", 3)]);
+  });
+
+  it("a Codex entry: the base sticky comes back on the restored entry", async () => {
+    const { w, add, memory, hooks } = await prepare();
+    const codex = await renderer("@/features/codex/api");
+    const { codexStickyKeys } = await renderer(
+      "@/features/codex/codexStickyKeys",
+    );
+    const id = "trash-sticky-codex";
+    const [{ slug }] = await w.rows<{ slug: string }>(
+      "SELECT slug FROM codex_types WHERE project_id = ? ORDER BY slug LIMIT 1",
+      [w.projectId],
+    );
+    const entry = {
+      id,
+      projectId: w.projectId,
+      type: slug,
+      name: "付箋つきの項目",
+      summary: "概要",
+      content: doc("本文"),
+      contextMode: "mentioned",
+      childrenBudget: "compact",
+    };
+    await codex.createCodexEntry(entry);
+    await add({ kind: "codex", id, phaseId: null }, wanted("項目の付箋", 1));
+
+    const stickies = memory.createOwnerStickyMemory(w.projectId);
+    await stickies.capture(id, codexStickyKeys(id));
+    await codex.deleteCodexEntry(w.projectId, id);
+    hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-sticky-codex-item",
+      stickies: stickies.captured(id),
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).not.toContain("stickies");
+    expect(
+      await listShapes(w.projectId, {
+        kind: "codex",
+        id: restored.newId,
+        phaseId: null,
+      }),
+    ).toEqual([wanted("項目の付箋", 1)]);
+  });
+
+  it("a Snippet: the sticky comes back on the restored Snippet", async () => {
+    const { w, add, memory, hooks } = await prepare();
+    const snippets = await renderer("@/features/snippets/api");
+    const id = "trash-sticky-snippet";
+    const snippet = {
+      id,
+      projectId: w.projectId,
+      title: "付箋つきの断片",
+      content: doc("本文"),
+    };
+    await snippets.createSnippet(snippet);
+    await add({ kind: "snippet", id }, wanted("断片の付箋", 1));
+
+    const stickies = memory.createOwnerStickyMemory(w.projectId);
+    await stickies.capture(id, memory.snippetStickyKeys(id));
+    await snippets.deleteSnippet(w.projectId, id);
+    hooks.captureSnippetDeletion({
+      projectId: w.projectId,
+      snippet,
+      tempId: "trash-sticky-snippet-item",
+      stickies: stickies.captured(id),
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).not.toContain("stickies");
+    expect(
+      await listShapes(w.projectId, { kind: "snippet", id: restored.newId }),
+    ).toEqual([wanted("断片の付箋", 1)]);
+  });
+});
+
+// Opening a Project prunes its expired Trash. The open holds a quiescence lease
+// while it loads, so the prune must run after writes are admitted again.
+describe("Opening a Project prunes the expired Trash (real Main + Native)", () => {
+  it("removes a record past the retention days and keeps a younger one", async () => {
+    const w = await workspace();
+    const trash = await renderer("@/features/trash-bin/api");
+    const { useTrashBinStore } = await renderer(
+      "@/features/trash-bin/trashBinStore",
+    );
+    const { useSettingsStore } = await renderer(
+      "@/features/settings/settingsStore",
+    );
+    const { scheduledTrashPrune } = await renderer(
+      "@/features/trash-bin/retention",
+    );
+    const { projectLifecycleParticipants } = await renderer(
+      "@/application/project/defaultProjectLifecycle",
+    );
+    const { acquireQuiescenceLease } = await renderer(
+      "@/application/lifecycle/quiescenceLease",
+    );
+    const daysAgo = (days: number): string =>
+      new Date(Date.now() - days * 86_400_000).toISOString();
+    const add = async (id: string, deletedAt: string): Promise<void> => {
+      await trash.createTrashItem(
+        {
+          projectId: w.projectId,
+          kind: "text-fragment",
+          subKind: "text-fragment",
+          originSceneId: null,
+          originCodexId: null,
+          previewText: id,
+          previewMeta: null,
+          payload: { text: id, spans: [] },
+        },
+        { id, charCount: id.length, isInteresting: false, deletedAt },
+      );
+    };
+    useTrashBinStore.getState().resetForProject(w.projectId);
+    await add("retention-expired", daysAgo(61));
+    await add("retention-young", daysAgo(1));
+    await useSettingsStore.getState().loadAll(w.projectId);
+
+    const left = async (): Promise<string[]> =>
+      (
+        await w.rows<{ id: string }>(
+          "SELECT id FROM trash_items WHERE id LIKE 'retention-%' ORDER BY id",
+        )
+      ).map((row) => row.id);
+    const trashLoad = projectLifecycleParticipants.find(
+      (participant) => participant.id === "trash-load",
+    )!;
+
+    const lease = acquireQuiescenceLease("project-load");
+    lease.openTargetReadPhase();
+    try {
+      await trashLoad.hydrateOptional!({
+        projectId: w.projectId,
+        workspaceOpenRevision: 1,
+      });
+      expect(await left()).toEqual(["retention-expired", "retention-young"]);
+    } finally {
+      lease.release();
+    }
+    await scheduledTrashPrune();
+
+    expect(await left()).toEqual(["retention-young"]);
+    const listed = useTrashBinStore.getState().items;
+    expect(listed.has("retention-young")).toBe(true);
+    expect(listed.has("retention-expired")).toBe(false);
+  });
+});
+
+// A Codex entry's phases (the hidden ones included) come back from the Trash with the
+// entry (DR-M2R-19, first stage). The calls are made in the order the store makes them:
+// read the phases before the delete, delete, capture to the Trash, restore from the Trash.
+describe("Trash restore brings back the Codex phases (real Main + Native)", () => {
+  interface PhaseRow {
+    id: string;
+    anchor_node_id: string | null;
+    label: string;
+    summary_override: string | null;
+    content_override: string | null;
+    context_mode_override: string | null;
+    version: number;
+  }
+  const doc = (text: string): string =>
+    JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+
+  async function modules() {
+    const [hooks, store, trash, codex, phases, details, snapshot] =
+      await Promise.all([
+        renderer("@/features/trash-bin/captureHooks"),
+        renderer("@/features/trash-bin/trashBinStore"),
+        renderer("@/features/trash-bin/api"),
+        renderer("@/features/codex/api"),
+        renderer("@/features/codex/phaseApi"),
+        renderer("@/features/codex/detailApi"),
+        renderer("@/features/trash-bin/codexPhaseSnapshot"),
+      ]);
+    return { hooks, store, trash, codex, phases, details, snapshot };
+  }
+
+  async function seed() {
+    const w = await workspace();
+    const m = await modules();
+    m.store.useTrashBinStore.getState().resetForProject(w.projectId);
+    const [{ slug }] = await w.rows<{ slug: string }>(
+      "SELECT slug FROM codex_types WHERE project_id = ? ORDER BY slug LIMIT 1",
+      [w.projectId],
+    );
+    const entryOf = (id: string, over: Partial<CodexEntryFixture> = {}) => ({
+      id,
+      projectId: w.projectId,
+      type: slug,
+      name: "フェーズつきの項目",
+      summary: "概要",
+      content: doc("本文"),
+      contextMode: "mentioned",
+      childrenBudget: "compact",
+      ...over,
+    });
+    return { w, m, slug, entryOf };
+  }
+
+  async function restoreFromTrash(
+    projectId: string,
+    originalId: string,
+  ): Promise<{ newId: string; brokenLinks: string[] }> {
+    const { store, trash } = await modules();
+    await store.flushPendingTrashItemsStrict();
+    const items = (await trash.listTrashItems(projectId)) as Array<
+      TrashItemData & { payload: { originalId?: string } }
+    >;
+    const item = items.find((it) => it.payload.originalId === originalId);
+    expect(item).toBeDefined();
+    return trash.restoreStructuralTrashItem(item!);
+  }
+
+  async function phaseRows(
+    w: Awaited<ReturnType<typeof workspace>>,
+    entryId: string,
+  ): Promise<PhaseRow[]> {
+    return w.rows<PhaseRow>(
+      `SELECT id, anchor_node_id, label, summary_override, content_override,
+              context_mode_override, version
+         FROM codex_entry_phases WHERE entry_id = ? ORDER BY label`,
+      [entryId],
+    );
+  }
+
+  async function entryMode(
+    w: Awaited<ReturnType<typeof workspace>>,
+    entryId: string,
+  ): Promise<string | undefined> {
+    const [row] = await w.rows<{ context_mode: string }>(
+      "SELECT context_mode FROM codex_entries WHERE id = ?",
+      [entryId],
+    );
+    return row?.context_mode;
+  }
+
+  /**
+   * What the AI is allowed to read of one entry at one scene, decided by the read core's own
+   * `resolveCodexAiVisibility` over the real database (the path Mastra and the main process use).
+   */
+  async function aiView(
+    w: Awaited<ReturnType<typeof workspace>>,
+    entryId: string,
+    sceneId: string | null,
+  ) {
+    const db = createCoreReadDb(
+      createMainReadDb({ backend: w.readBackend, identity: w.identity }),
+    );
+    const inputs = await readReadInputs(db, {
+      projectId: w.projectId,
+      currentSceneId: sceneId,
+    });
+    const result = await resolveCodexAiVisibility(
+      createMainCodexVisibilityPorts({ db, inputs }),
+      {
+        projectId: w.projectId,
+        entryIds: [entryId],
+        sceneId,
+        withContent: true,
+      },
+    );
+    const text = result.texts.get(entryId);
+    return {
+      hidden: result.hidden.has(entryId),
+      summary: text?.summary ?? null,
+      content: text?.content ?? null,
+      mode: text?.mode ?? null,
+    };
+  }
+
+  it("a visible entry with a hidden phase: both phases, the hidden mark, the values and the anchor come back", async () => {
+    const { w, m, slug, entryOf } = await seed();
+    const id = "trash-phase-entry";
+    const scene = "trash-phase-scene";
+    await (
+      await treeApi()
+    ).createNode({
+      id: scene,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "アンカーの場面",
+      content: doc("本文"),
+      sortOrder: "c11",
+    });
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.details.createDefinition({
+      id: "trash-phase-def",
+      projectId: w.projectId,
+      typeSlug: slug,
+      name: "段階の値",
+    });
+    await m.phases.createPhase({
+      id: "trash-phase-open",
+      entryId: id,
+      anchorNodeId: scene,
+      label: "前半",
+      summaryOverride: "前半の概要",
+      contextModeOverride: null,
+    });
+    await m.phases.createPhase({
+      id: "trash-phase-hidden",
+      entryId: id,
+      anchorNodeId: null,
+      label: "後半",
+      contentOverride: doc("後半だけの内容"),
+      contextModeOverride: "hidden",
+    });
+    await m.phases.upsertDetailOverride(
+      "trash-phase-hidden",
+      "trash-phase-def",
+      "後半の値",
+    );
+    const before = await phaseRows(w, id);
+    expect(before).toHaveLength(2);
+
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    expect(await phaseRows(w, id)).toHaveLength(0);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-entry-item",
+      stickies: [],
+      phases,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toEqual([]);
+    const after = await phaseRows(w, restored.newId);
+    expect(after).toHaveLength(2);
+    // Every copied column matches except the id (derived for the new entry).
+    const strip = (rows: PhaseRow[]) =>
+      rows.map(({ id: _id, ...rest }) => rest);
+    expect(strip(after)).toEqual(strip(before));
+    const hidden = after.find((row) => row.label === "後半")!;
+    expect(hidden.context_mode_override).toBe("hidden");
+    expect(
+      await w.rows(
+        "SELECT definition_id, value FROM codex_phase_detail_overrides WHERE phase_id = ?",
+        [hidden.id],
+      ),
+    ).toEqual([{ definition_id: "trash-phase-def", value: "後半の値" }]);
+    // The entry itself stays visible; only the phase's own content is hidden.
+    expect(await entryMode(w, restored.newId)).toBe("mentioned");
+    // `createPhase` marks the Impact baseline fail-closed before it makes a hidden
+    // phase. A restored entry has a new id and the old baseline went with the delete
+    // (ON DELETE CASCADE), so there is no row for the mark to land on (DR-M2R-19).
+    expect(
+      await w.rows(
+        "SELECT entry_id FROM impact_review_baselines WHERE entry_id IN (?, ?)",
+        [id, restored.newId],
+      ),
+    ).toEqual([]);
+  });
+
+  it("an anchor Scene deleted after the capture: the phase comes back with no anchor and is still hidden", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-anchor-entry";
+    const scene = "trash-phase-anchor-scene";
+    const tree = await treeApi();
+    await tree.createNode({
+      id: scene,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "消える場面",
+      content: doc("本文"),
+      sortOrder: "c12",
+    });
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-phase-anchor-phase",
+      entryId: id,
+      anchorNodeId: scene,
+      label: "後半",
+      contextModeOverride: "hidden",
+    });
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-anchor-item",
+      stickies: [],
+      phases,
+    });
+    await tree.deleteNode(scene, w.projectId);
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toContain("phaseAnchor");
+    const [row] = await phaseRows(w, restored.newId);
+    expect(row.anchor_node_id).toBeNull();
+    expect(row.context_mode_override).toBe("hidden");
+  });
+
+  it("phases the Renderer could not read: the entry comes back hidden and says so", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-unreadable";
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-unreadable-item",
+      stickies: [],
+      phases: "unreadable",
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toContain("entryHidden");
+    expect(await entryMode(w, restored.newId)).toBe("hidden");
+    // The AI cannot read it (it could read the entry before: its mode was "mentioned").
+    expect((await aiView(w, restored.newId, null)).hidden).toBe(true);
+  });
+
+  it("a Trash row from before phases were kept (no phases): restored as before, nothing hidden", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-legacy";
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    // No `phases` option: the payload has neither `phases` nor `phasesUnreadable`.
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-legacy-item",
+      stickies: [],
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toEqual([]);
+    expect(await phaseRows(w, restored.newId)).toHaveLength(0);
+    expect(await entryMode(w, restored.newId)).toBe("mentioned");
+  });
+
+  it("an entry hidden as a whole stays hidden, with its phase", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-whole-hidden";
+    const entry = entryOf(id, { contextMode: "hidden" });
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-phase-whole-hidden-phase",
+      entryId: id,
+      anchorNodeId: null,
+      label: "前半",
+      contextModeOverride: null,
+    });
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-whole-hidden-item",
+      stickies: [],
+      phases,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toEqual([]);
+    expect(await entryMode(w, restored.newId)).toBe("hidden");
+    expect(await phaseRows(w, restored.newId)).toHaveLength(1);
+  });
+
+  it("an entry with no text but a phase is kept in the Trash, and its phase comes back", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-text-less";
+    const entry = entryOf(id, { summary: "", content: "{}" });
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-phase-text-less-phase",
+      entryId: id,
+      anchorNodeId: null,
+      label: "後半",
+      contextModeOverride: "hidden",
+    });
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-text-less-item",
+      stickies: [],
+      phases,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    const [row] = await phaseRows(w, restored.newId);
+    expect(row.context_mode_override).toBe("hidden");
+  });
+
+  it("the restored phase can be updated and deleted by the real writers", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-phase-writers";
+    const entry = entryOf(id);
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-phase-writers-phase",
+      entryId: id,
+      anchorNodeId: null,
+      label: "後半",
+      contextModeOverride: "hidden",
+    });
+    const phases = await m.snapshot.readCodexPhasesForTrash(id);
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-phase-writers-item",
+      stickies: [],
+      phases,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    const [row] = await phaseRows(w, restored.newId);
+    // No NARRATIVE_CHANGE_FEED_DISCONTINUITY: the restored row looks like one the
+    // writers made themselves.
+    const updated = await m.phases.updatePhase(
+      row.id,
+      { label: "改名した後半" },
+      { baseVersion: row.version },
+    );
+    expect(updated?.id).toBe(row.id);
+    expect(await m.phases.deletePhase(row.id)).toBe(true);
+    expect(await phaseRows(w, restored.newId)).toHaveLength(0);
+  });
+
+  it("what the AI may read at each scene after the restore is what it could read before the delete (the hidden phase's text stays out)", async () => {
+    const { w, m, entryOf } = await seed();
+    const tree = await treeApi();
+    const scenes = ["trash-ai-s1", "trash-ai-s2", "trash-ai-s3"];
+    for (const [index, sceneId] of scenes.entries()) {
+      await tree.createNode({
+        id: sceneId,
+        projectId: w.projectId,
+        nodeType: "scene",
+        title: `場面${index + 1}`,
+        content: doc("本文"),
+        sortOrder: `c2${index + 1}`,
+      });
+    }
+    // Hidden as a whole, released from the first scene on by a phase. A later phase hides
+    // its own text: the AI folds over it and reads the released text. If the restore
+    // dropped the hidden mark, the later phase's text would be read from the second scene.
+    const entry = entryOf("trash-ai-entry", {
+      contextMode: "hidden",
+      summary: "基本の概要",
+      content: doc("基本の本文"),
+    });
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-ai-phase-releasing",
+      entryId: entry.id,
+      anchorNodeId: scenes[0],
+      label: "解禁",
+      summaryOverride: "解禁後の概要",
+      contentOverride: doc("解禁後の本文"),
+      contextModeOverride: "always",
+    });
+    await m.phases.createPhase({
+      id: "trash-ai-phase-hiding",
+      entryId: entry.id,
+      anchorNodeId: scenes[1],
+      label: "秘匿",
+      summaryOverride: "秘匿の概要",
+      contentOverride: doc("秘匿の本文"),
+      contextModeOverride: "hidden",
+    });
+
+    const queries: Array<string | null> = [null, ...scenes];
+    type View = Awaited<ReturnType<typeof aiView>>;
+    const read = async (entryId: string): Promise<Map<string | null, View>> => {
+      const views = new Map<string | null, View>();
+      for (const sceneId of queries)
+        views.set(sceneId, await aiView(w, entryId, sceneId));
+      return views;
+    };
+    const before = await read(entry.id);
+    // The fixture does exercise the phases: no scene reads nothing, the first scene reads
+    // the released text, and the hidden phase's text is never read.
+    expect(before.get(null)?.hidden).toBe(true);
+    expect(before.get(scenes[0])?.hidden).toBe(false);
+    expect(before.get(scenes[0])?.summary).toBe("解禁後の概要");
+    for (const view of before.values())
+      expect(JSON.stringify(view)).not.toContain("秘匿");
+
+    const phases = await m.snapshot.readCodexPhasesForTrash(entry.id);
+    await m.codex.deleteCodexEntry(w.projectId, entry.id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-ai-item",
+      stickies: [],
+      phases,
+    });
+    const restored = await restoreFromTrash(w.projectId, entry.id);
+    expect(restored.brokenLinks).toEqual([]);
+
+    const after = await read(restored.newId);
+    for (const sceneId of queries) {
+      expect(after.get(sceneId), String(sceneId)).toEqual(before.get(sceneId));
+      expect(JSON.stringify(after.get(sceneId))).not.toContain("秘匿");
+    }
+  });
+
+  it("a phase whose mode override is unknown: the entry comes back hidden at every scene, and says so", async () => {
+    const { w, m, entryOf } = await seed();
+    const id = "trash-ai-unknown-override";
+    const scene = "trash-ai-unknown-scene";
+    await (
+      await treeApi()
+    ).createNode({
+      id: scene,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "場面",
+      content: doc("本文"),
+      sortOrder: "c25",
+    });
+    const entry = entryOf(id, { contextMode: "always" });
+    await m.codex.createCodexEntry(entry);
+    await m.phases.createPhase({
+      id: "trash-ai-unknown-phase",
+      entryId: id,
+      anchorNodeId: scene,
+      label: "後半",
+      contextModeOverride: "hidden",
+    });
+    // The Renderer is not trusted: a record whose override is a value Native does not know
+    // (it may have been "hidden") must not bring the entry back readable.
+    const read = await m.snapshot.readCodexPhasesForTrash(id);
+    const tampered = (read as Array<Record<string, unknown>>).map((phase) => ({
+      ...phase,
+      contextModeOverride: "public",
+    }));
+    await m.codex.deleteCodexEntry(w.projectId, id);
+    m.hooks.captureCodexDeletion({
+      projectId: w.projectId,
+      entry,
+      categoryLabel: null,
+      iconName: null,
+      tempId: "trash-ai-unknown-item",
+      stickies: [],
+      phases: tampered,
+    });
+
+    const restored = await restoreFromTrash(w.projectId, id);
+    expect(restored.brokenLinks).toEqual(
+      expect.arrayContaining(["entryHidden", "phaseHidden"]),
+    );
+    expect(await entryMode(w, restored.newId)).toBe("hidden");
+    for (const sceneId of [null, scene])
+      expect(
+        (await aiView(w, restored.newId, sceneId)).hidden,
+        String(sceneId),
+      ).toBe(true);
   });
 });

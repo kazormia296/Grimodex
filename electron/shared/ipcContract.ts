@@ -27,6 +27,18 @@ import {
   containsAgentSettingKey,
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
+import {
+  AGENT_RUN_NOTIFY_COMMAND,
+  type AgentRunNotifyResponse,
+} from "./agentRunLifecycleWire.js";
+import type {
+  AgentRunResumeCommand,
+  AgentRunResumeResponses,
+} from "./agentRunResumeWire.js";
+import {
+  isAuthorMemorySettingChange,
+  type AuthorMemorySettingChange,
+} from "./authorMemorySettings.js";
 import { MODEL_CAPABILITY_SNAPSHOT_COMMAND } from "./modelCapabilitySnapshotWire.js";
 import {
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
@@ -704,6 +716,10 @@ export interface NapiBackendLike {
   agentRunListOwned?(payload: unknown): Promise<string>;
   agentRunListFinalizing?(payload: unknown): Promise<string>;
   agentRunGetStatus?(payload: unknown): Promise<string>;
+  agentRunGetRunView?(payload: unknown): Promise<string>;
+  agentRunReadResumeState?(payload: unknown): Promise<string>;
+  agentRunReadFinalizingOrigin?(payload: unknown): Promise<string>;
+  agentRunReadTurnPersistence?(payload: unknown): Promise<string>;
   agentRunGetUnfinishedForSession?(payload: unknown): Promise<string>;
   /** Main-only D2a startup barrier; never registered in renderer IPC. */
   initializeProfileEgress?(): Promise<string>;
@@ -905,6 +921,29 @@ export interface NapiBackendLike {
     expectedWorkspacePath: string,
     projectId: string,
   ): Promise<string>;
+  authorMemorySettingsGet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+  ): Promise<string>;
+  authorMemorySettingSet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    change: AuthorMemorySettingChange,
+  ): Promise<string>;
+  authorMemoryNoteGet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+  ): Promise<string>;
+  authorMemoryNoteSet?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    note: string | null,
+  ): Promise<string>;
+  authorMemoryObservationsClear?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    threadId: string,
+  ): Promise<string>;
   /** Set timelapse.enabled under the exact workspace binding. */
   timelapseEnabledSet?(
     expectedWorkspacePath: string,
@@ -917,6 +956,21 @@ export interface NapiBackendLike {
     projectId: string,
     payload: unknown,
     expectedAnchorSequence: number | null,
+  ): Promise<string>;
+  /** Main-only: no consent publication or background audit entry is exposed to the renderer. */
+  mastraMemoryConsentStatus?(role: string, selection: unknown): Promise<string>;
+  mastraMemoryConsentAccept?(
+    role: string,
+    selection: unknown,
+    displayed: unknown,
+  ): Promise<void>;
+  mastraMemoryConsentRevoke?(role: string): Promise<void>;
+  mastraMemoryAuthorizeSend?(role: string, selection: unknown): Promise<void>;
+  mastraMemoryAppendAuditBatch?(
+    expectedWorkspacePath: string,
+    projectId: string,
+    events: unknown,
+    selection: unknown,
   ): Promise<string>;
   aiAuditAppendBatch(
     expectedWorkspacePath: string,
@@ -3426,6 +3480,26 @@ function requireTimelapseHistoryPurgeArgs(args: CommandArgs): {
     );
   }
   return { expectedWorkspacePath, projectId };
+}
+
+function authorMemoryScope(
+  args: CommandArgs,
+  command: string,
+  extra?: string,
+): [string, string] {
+  const keys = extra
+    ? ["expectedWorkspacePath", "projectId", extra]
+    : ["expectedWorkspacePath", "projectId"];
+  if (
+    Object.keys(args).length !== keys.length ||
+    !keys.every((key) => Object.hasOwn(args, key))
+  ) {
+    throw new Error(`invalid args for command \`${command}\``);
+  }
+  return [
+    requireNonEmptyString(args, "expectedWorkspacePath", command),
+    requireNonEmptyString(args, "projectId", command),
+  ];
 }
 
 function requireTimelapseEnabledSetArgs(args: CommandArgs): {
@@ -10686,6 +10760,83 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       );
     },
   },
+  author_memory_settings_get: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_settings_get");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemorySettingsGet,
+          "authorMemorySettingsGet",
+        )(...scope),
+      );
+    },
+  },
+  author_memory_setting_set: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_setting_set", "change");
+      if (!isAuthorMemorySettingChange(a.change))
+        throw new Error("invalid author memory setting");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemorySettingSet,
+          "authorMemorySettingSet",
+        )(...scope, a.change),
+      );
+    },
+  },
+  author_memory_note_get: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_note_get");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemoryNoteGet,
+          "authorMemoryNoteGet",
+        )(...scope),
+      );
+    },
+  },
+  author_memory_note_set: {
+    run: async (b, a) => {
+      const scope = authorMemoryScope(a, "author_memory_note_set", "note");
+      if (a.note !== null && typeof a.note !== "string")
+        throw new Error("invalid author memory note");
+      return parseWire(
+        await requireNapiMethod(
+          b,
+          b.authorMemoryNoteSet,
+          "authorMemoryNoteSet",
+        )(...scope, a.note),
+      );
+    },
+  },
+  author_memory_observations_clear: {
+    run: async (b, a, d) => {
+      const scope = authorMemoryScope(
+        a,
+        "author_memory_observations_clear",
+        "threadId",
+      );
+      const threadId = requireNonEmptyString(
+        a,
+        "threadId",
+        "author_memory_observations_clear",
+      );
+      const clear = () =>
+        requireNapiMethod(
+          b,
+          b.authorMemoryObservationsClear,
+          "authorMemoryObservationsClear",
+        )(...scope, threadId);
+      return parseWire(
+        await (d.withObservationClear
+          ? d.withObservationClear(scope[1], threadId, clear)
+          : clear()),
+      );
+    },
+  },
   timelapse_enabled_set: {
     run: async (b, a) => {
       const input = requireTimelapseEnabledSetArgs(a);
@@ -12961,12 +13112,26 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     // FE は snake_case キーを `args` にネストして送る（ReplyToAnnotationArgs は
     // rename_all 無し）。Nativeのread-back rowは本文を含むため、返り値は
     // opaqueな生成済みIDだけに絞る。
-    run: async (b, a) =>
-      parseOpaqueReplyToAnnotation(
-        await b.replyToAnnotation(
-          requirePresent(a, "args", "reply_to_annotation"),
-        ),
-      ),
+    run: async (b, a) => {
+      const command = "reply_to_annotation";
+      const args = requireRecord(a, "args", command);
+      const parentId = requireString(args, "parent_id", command);
+      const projectId = requireString(args, "project_id", command);
+      const content = requireString(args, "content", command);
+      if (content.trim().length === 0) {
+        throw new Error(
+          "invalid args `content` for command `reply_to_annotation`: expected non-blank text",
+        );
+      }
+      return parseOpaqueReplyToAnnotation(
+        await b.replyToAnnotation({
+          parent_id: parentId,
+          project_id: projectId,
+          content,
+          author_role: "user",
+        }),
+      );
+    },
   },
   save_post_effect_annotations: {
     // unit 返り（annotations は raw snake_case 配列を素通し）
@@ -13337,6 +13502,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         a,
         d,
         "send_inline_ai_stream",
+        true,
       );
       await sendInlineAiStream(a, settings, apiKey);
       return null;
@@ -13382,6 +13548,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         a,
         d,
         "send_agent_message",
+        true,
       );
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
       let authorityArgs = a;
@@ -13432,6 +13599,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         a,
         d,
         "test_ai_connection",
+        true,
       );
       return testAiConnection(a, settings, apiKey);
     },
@@ -13629,6 +13797,7 @@ async function resolveOptionalAiKeyAndSettings(
     throw new Error(`IPC_SECRETS_UNAVAILABLE: ${cmd}`);
   }
   const settings = parseWire(await backend.getAiSettings());
+  assertExplicitOpenaiCompatibleEndpointConfigured(settings, args, cmd);
   const apiKey =
     getApiKey.call(deps.secrets, settings, args.provider, args.endpointId) ??
     "";
@@ -13663,7 +13832,15 @@ function restoreLintWireError(e: unknown): unknown {
  * （窓ハンドルへの束縛が要るため ipc ルーターが invoke ごとに組み立てる）。
  */
 export type ShellCommandHandlers = Readonly<
-  Record<string, (args: CommandArgs) => Promise<unknown>>
+  Record<string, (args: CommandArgs) => Promise<unknown>> & {
+    [AGENT_RUN_NOTIFY_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentRunNotifyResponse>;
+  } & {
+    [Command in AgentRunResumeCommand]?: (
+      args: unknown,
+    ) => Promise<AgentRunResumeResponses[Command]>;
+  }
 >;
 
 /**
@@ -13674,6 +13851,9 @@ export type ShellCommandHandlers = Readonly<
  * 到達不能だった旧 external_mount_list は両ランタイムから撤去済み。
  */
 export const SHELL_COMMAND_NAMES: readonly string[] = [
+  "mastra_memory_consent_status",
+  "mastra_memory_consent_request",
+  "mastra_memory_consent_revoke",
   "export_save_text",
   "export_save_bytes",
   "open_log_dir",
@@ -13739,6 +13919,11 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   // モデル能力の registry の写し（PR-C2、Q17）: 採用済みの写し（cache、無ければ同梱）を返す読み取り
   // 専用の 1 本。main の常駐 manager が持ち、Native へは行かない。取得を始める command は無い。
   MODEL_CAPABILITY_SNAPSHOT_COMMAND,
+  AGENT_RUN_NOTIFY_COMMAND,
+  "agent_run_interrupted_status" satisfies AgentRunResumeCommand,
+  "agent_run_interrupted_content" satisfies AgentRunResumeCommand,
+  "agent_run_close_after_preserve" satisfies AgentRunResumeCommand,
+  "agent_run_resume" satisfies AgentRunResumeCommand,
   // Mastra agent turn (MP-3b, DR-MP3-4): a start that settles when the turn
   // does, and its cancel. Both are Main-owned; the route is closed in every
   // product launch (`mastraAgentTurnGate.ts`) and never reaches Native.
@@ -13753,6 +13938,12 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface DispatchDeps {
+  /** Main's optional memory participant serializes a clear with this conversation's SDK turns. */
+  withObservationClear?: (
+    projectId: string,
+    threadId: string,
+    clear: () => Promise<string>,
+  ) => Promise<string>;
   /** .node ロード失敗時は null（fail-soft: 明示エラー envelope を返す）。 */
   backend: NapiBackendLike | null;
   shell: ShellCommandHandlers;

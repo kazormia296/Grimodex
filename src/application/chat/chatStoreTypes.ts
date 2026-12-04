@@ -22,6 +22,7 @@ import type {
 import type { AiProvider } from "@/features/chat/types";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { CodexContextEntry } from "@/features/codex/api";
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 
 /**
  * 回答待ちのユーザー質問。renderable なデータのみを store state に置き、
@@ -353,7 +354,7 @@ export interface ChatState {
         })
       | null,
   ) => void;
-  stopGeneration: () => void;
+  stopGeneration: (cause?: ChatStopCause) => void;
   deleteMessage: (messageId: string) => Promise<void>;
   editUserMessage: (messageId: string) => {
     content: string;

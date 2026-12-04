@@ -131,7 +131,7 @@ describe("createMainCodexVisibilityPorts", () => {
     expect(b.getPhaseState().sceneTimeIndex.readingOrder.has("s2")).toBe(false);
 
     // Interleaved: A's decision uses A's reading order, and B's request for A's project is refused.
-    const [hiddenA, refusedB] = await Promise.allSettled([
+    const [visibleA, refusedB] = await Promise.allSettled([
       resolveCodexAiVisibility(a, {
         projectId: "p-a",
         entryIds: ["e1"],
@@ -143,9 +143,10 @@ describe("createMainCodexVisibilityPorts", () => {
         sceneId: "s2",
       }),
     ]);
-    expect(hiddenA.status).toBe("fulfilled");
+    expect(visibleA.status).toBe("fulfilled");
+    // N1: the hidden Phase at s2 leaves the public base visible.
     expect(
-      hiddenA.status === "fulfilled" ? [...hiddenA.value.hidden] : [],
+      visibleA.status === "fulfilled" ? [...visibleA.value.texts.keys()] : [],
     ).toEqual(["e1"]);
     expect(refusedB.status).toBe("rejected");
   });

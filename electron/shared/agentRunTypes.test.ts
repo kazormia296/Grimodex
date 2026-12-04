@@ -214,7 +214,7 @@ describe("AgentRun vocabulary matches Rust and the migration", () => {
     },
   );
 
-  it("matches every AGENT_RUN marker in the DB and N-API sources", () => {
+  it("DB と N-API にあるすべての AGENT_RUN 符号と一致する", () => {
     const napi = readFileSync(
       new URL("../native/grimodex-node/src/agent_runs.rs", import.meta.url),
       "utf8",
@@ -223,6 +223,8 @@ describe("AgentRun vocabulary matches Rust and the migration", () => {
     expect(markers).toEqual(
       expect.arrayContaining([
         "AGENT_RUN_ASSISTANT_MESSAGE_ID_MISMATCH",
+        "AGENT_RUN_CHECKPOINT_TOO_LARGE",
+        "AGENT_RUN_LEDGER_TOO_LARGE",
         "AGENT_RUN_TOOL_CALL_MISMATCH",
       ]),
     );

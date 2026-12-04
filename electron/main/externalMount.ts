@@ -35,7 +35,7 @@
  * - `.md` ファイルのみ追跡（dir 変化は `unlinkDir`/`addDir` を購読しないことで無視。
  *   Rust でも dir-only イベントは FE 側で no-op になるため観測等価）。
  */
-import { realpath, stat } from "node:fs/promises";
+import { lstat, readlink, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 
 import { watch as chokidarWatch } from "chokidar";
@@ -57,6 +57,11 @@ import {
 import type { ScanResult } from "./externalMountFs.js";
 import { ProfileDataGuardError } from "./profileDataGuard.js";
 import type { ProfileDataGuard } from "./profileDataGuard.js";
+import {
+  classifyMountLocation,
+  createMountLocationChecker,
+} from "./externalMountNetwork.js";
+import type { MountLocation } from "./externalMountNetwork.js";
 
 /** watcher イベントを batch する debounce（Rust watch.rs `DEBOUNCE_MS`）。 */
 const DEBOUNCE_MS = 500;
@@ -117,6 +122,18 @@ const defaultWatcherFactory: WatcherFactory = (rootPath) =>
 /** restricted の間に `.md` 以外を拒否したときの typed な理由（path を含まない）。 */
 export const EXTERNAL_MOUNT_RESTRICTED_EXTENSION_CODE =
   "EXTERNAL_MOUNT_RESTRICTED_EXTENSION";
+export const EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE =
+  "EXTERNAL_MOUNT_RESTRICTED_NETWORK";
+
+/** 制限中に辿る symlink の上限（超えたら拒む）。 */
+const MAX_RESTRICTED_LINKS = 40;
+
+/** path と内容を含まない typed な拒否。 */
+function restrictedNetworkError(): Error {
+  return new Error(
+    `${EXTERNAL_MOUNT_RESTRICTED_NETWORK_CODE}: network locations are unavailable while the profile is restricted`,
+  );
+}
 
 /** 構成されていない guard は何も通さない（fail closed）。 */
 const FAIL_CLOSED_GUARD: ProfileDataGuard = {
@@ -139,6 +156,7 @@ export interface ExternalMountManagerOptions {
    * 読む）。true の間、read／write／mtime は `.md` だけを通す。省略は false。
    */
   isProfileRestricted?: () => boolean;
+  classifyLocation?: (absPath: string) => Promise<MountLocation>;
 }
 
 /**
@@ -158,6 +176,11 @@ export class ExternalMountManager {
   private readonly debounceMs: number;
   private readonly profileDataGuard: ProfileDataGuard;
   private readonly isProfileRestricted: () => boolean;
+  private readonly classifyLocation: (
+    absPath: string,
+  ) => Promise<MountLocation>;
+  private readonly eventChecks = new Map<string, Promise<void>>();
+  private readonly flushes = new Map<string, Promise<void>>();
 
   constructor(
     private readonly broadcast: (channel: string, payload: unknown) => void,
@@ -167,6 +190,7 @@ export class ExternalMountManager {
     this.debounceMs = options.debounceMs ?? DEBOUNCE_MS;
     this.profileDataGuard = options.profileDataGuard ?? FAIL_CLOSED_GUARD;
     this.isProfileRestricted = options.isProfileRestricted ?? (() => false);
+    this.classifyLocation = options.classifyLocation ?? classifyMountLocation;
   }
 
   // ── コマンド本体（Tauri external_mount_* の写像） ──────────────────────────
@@ -176,6 +200,10 @@ export class ExternalMountManager {
     mountPath: string,
     label: string,
   ): Promise<ScanResult> {
+    // 生の文字列（Windows の `\??\` など path.resolve が drive に畳む形を含む）を先に判定し、
+    // 次に正規化した path の各段を、lstat する前に判定する。
+    await this.assertNetworkAllowed(mountPath);
+    await this.assertPathStaysLocal(path.resolve(mountPath));
     // open_workspace と対称の defense-in-depth（PIO-1）。
     await rejectUnsafeMountPath(mountPath);
     const st = await stat(mountPath).catch(() => null);
@@ -185,9 +213,14 @@ export class ExternalMountManager {
     // SF-1: profile data directory と等しい、含む、含まれる root は、scan（内容を
     // renderer に返す）と registry への登録の前に拒否する。
     await this.profileDataGuard.assertNoOverlap(mountPath);
-    // scan は木を walk して全 .md を読むため、registry の同期区間の外で実行する。
-    const scan = await scanRoot(mountPath);
     const canonical = await realpath(mountPath);
+    const isAllowed = await this.createRestrictedPathFilter(canonical);
+    if (!isAllowed) await this.assertNetworkAllowed(canonical);
+    // scan は木を walk して全 .md を読むため、registry の同期区間の外で実行する。
+    const scan = await scanRoot(canonical, isAllowed);
+
+    // 登録の途中で制限が始まった場合に、監視を始める前にもう一度判定する。
+    await this.assertNetworkAllowed(canonical);
 
     // overlap check + insert は同期（Node イベントループは await 無しなら非割込 =
     // Rust の MutexGuard 相当の原子性）。
@@ -208,7 +241,9 @@ export class ExternalMountManager {
   }
 
   async readFile(rootId: string, relPath: string): Promise<string> {
-    const abs = await resolveUnderRoot(this.lookupCanonical(rootId), relPath);
+    const root = this.lookupCanonical(rootId);
+    await this.assertPathStaysLocal(path.join(root, relPath));
+    const abs = await resolveUnderRoot(root, relPath);
     await this.assertFileReachable(abs);
     return readTextFile(abs);
   }
@@ -218,20 +253,27 @@ export class ExternalMountManager {
     relPath: string,
     content: string,
   ): Promise<void> {
-    const abs = await resolveUnderRoot(this.lookupCanonical(rootId), relPath);
+    const root = this.lookupCanonical(rootId);
+    await this.assertPathStaysLocal(path.join(root, relPath));
+    const abs = await resolveUnderRoot(root, relPath);
     // SF-1: 書込みの直前に、解決した最終 path を検査する。
     await this.assertFileReachable(abs);
     await atomicWriteText(abs, content);
   }
 
   async fileMtime(rootId: string, relPath: string): Promise<string> {
-    const abs = await resolveUnderRoot(this.lookupCanonical(rootId), relPath);
+    const root = this.lookupCanonical(rootId);
+    await this.assertPathStaysLocal(path.join(root, relPath));
+    const abs = await resolveUnderRoot(root, relPath);
     await this.assertFileReachable(abs);
     return fileMtimeIso(abs);
   }
 
   async scan(rootId: string): Promise<ScanResult> {
-    return scanRoot(this.lookupCanonical(rootId));
+    const root = this.lookupCanonical(rootId);
+    const isAllowed = await this.createRestrictedPathFilter(root);
+    if (!isAllowed) await this.assertNetworkAllowed(root);
+    return scanRoot(root, isAllowed);
   }
 
   /** app 終了時のクリーンアップ（watcher / タイマー全停止）。 */
@@ -272,12 +314,106 @@ export class ExternalMountManager {
    * - SF-1: mode を問わず、profile data directory の中なら拒否する。
    */
   private async assertFileReachable(abs: string): Promise<void> {
+    await this.assertNetworkAllowed(abs);
     if (this.isProfileRestricted() && path.extname(abs) !== ".md") {
       throw new Error(
         `${EXTERNAL_MOUNT_RESTRICTED_EXTENSION_CODE}: only .md files are reachable while the profile is restricted`,
       );
     }
     await this.profileDataGuard.assertOutside(abs);
+  }
+
+  private async assertNetworkAllowed(
+    absPath: string,
+    classify = this.classifyLocation,
+  ): Promise<void> {
+    if (!this.isProfileRestricted()) return;
+    try {
+      if ((await classify(absPath)) === "local") return;
+    } catch {
+      // Classification failure is unknown and therefore denied while restricted.
+    }
+    throw restrictedNetworkError();
+  }
+
+  /**
+   * 制限中は、path の各段を判定してから lstat し、symlink（Windows の junction を含む）の先も
+   * 判定してから辿る。realpath・stat は network の場所へ名前を送るため、その前に通す。
+   * 存在しない段から先は辿らない（後段の操作が失敗する）。判定・lstat・readlink ができない
+   * ときは拒む。
+   */
+  private async assertPathStaysLocal(absPath: string): Promise<void> {
+    if (!this.isProfileRestricted()) return;
+    const classify = await this.createLocationChecker();
+    const split = (value: string) =>
+      value
+        .slice(path.parse(value).root.length)
+        .split(/[\\/]+/)
+        .filter(Boolean);
+    let current = path.parse(absPath).root;
+    let rest = split(absPath);
+    let links = 0;
+    await this.assertNetworkAllowed(current || absPath, classify);
+    while (rest.length > 0) {
+      const next = path.join(current, rest.shift() as string);
+      await this.assertNetworkAllowed(next, classify);
+      let info: Awaited<ReturnType<typeof lstat>>;
+      try {
+        info = await lstat(next);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") return;
+        throw restrictedNetworkError();
+      }
+      if (!info.isSymbolicLink()) {
+        current = next;
+        continue;
+      }
+      if (++links > MAX_RESTRICTED_LINKS) throw restrictedNetworkError();
+      // Windows の readlink が返す `\\?\C:\…` は drive の path として扱う。
+      const target = (
+        await readlink(next).catch(() => {
+          throw restrictedNetworkError();
+        })
+      ).replace(/^\\\\\?\\(?=[A-Za-z]:)/, "");
+      if (path.isAbsolute(target)) {
+        await this.assertNetworkAllowed(target, classify);
+      }
+      const resolved = path.resolve(current, target);
+      current = path.parse(resolved).root;
+      rest = [...split(resolved), ...rest];
+      await this.assertNetworkAllowed(current, classify);
+    }
+  }
+
+  private async isNetworkLocationAllowed(
+    absPath: string,
+    classify: (absPath: string) => Promise<MountLocation>,
+  ): Promise<boolean> {
+    if (!this.isProfileRestricted()) return true;
+    try {
+      return (await classify(absPath)) === "local";
+    } catch {
+      return false;
+    }
+  }
+
+  private async createLocationChecker(): Promise<
+    (absPath: string) => Promise<MountLocation>
+  > {
+    if (this.classifyLocation === classifyMountLocation) {
+      return createMountLocationChecker();
+    }
+    return (absPath) => this.classifyLocation(absPath);
+  }
+
+  private async createRestrictedPathFilter(
+    rootPath?: string,
+  ): Promise<((absPath: string) => Promise<boolean>) | undefined> {
+    if (!this.isProfileRestricted()) return undefined;
+    const classify = await this.createLocationChecker();
+    if (rootPath) await this.assertPathStaysLocal(rootPath);
+    return (absPath) => this.isNetworkLocationAllowed(absPath, classify);
   }
 
   private lookupCanonical(rootId: string): string {
@@ -291,13 +427,13 @@ export class ExternalMountManager {
     this.stopWatcher(rootId);
     const watcher = this.watcherFactory(canonicalRoot);
     watcher.on("add", (p: string) =>
-      this.onFsEvent(rootId, canonicalRoot, p, "added"),
+      this.onFsEvent(rootId, canonicalRoot, p, "added", watcher),
     );
     watcher.on("change", (p: string) =>
-      this.onFsEvent(rootId, canonicalRoot, p, "changed"),
+      this.onFsEvent(rootId, canonicalRoot, p, "changed", watcher),
     );
     watcher.on("unlink", (p: string) =>
-      this.onFsEvent(rootId, canonicalRoot, p, "removed"),
+      this.onFsEvent(rootId, canonicalRoot, p, "removed", watcher),
     );
     watcher.on("error", (e: unknown) => {
       console.warn(
@@ -327,11 +463,41 @@ export class ExternalMountManager {
     canonicalRoot: string,
     filePath: string,
     kind: FileEventKind,
+    source: MountWatcher,
   ): void {
     // should_track_path: `.md` のみ（dir イベントは購読していない）。
     if (path.extname(filePath) !== ".md") return;
-    const relPath = normalizeRelPath(path.relative(canonicalRoot, filePath));
-    this.queueEvent(rootId, { rootId, relPath, kind, oldRelPath: null });
+    const previous = this.eventChecks.get(rootId) ?? Promise.resolve();
+    const current = previous
+      .then(async () => {
+        if (
+          this.watchers.get(rootId) !== source ||
+          this.roots.get(rootId)?.canonical !== canonicalRoot
+        ) {
+          return;
+        }
+        try {
+          await this.assertNetworkAllowed(filePath);
+        } catch {
+          return;
+        }
+        if (this.watchers.get(rootId) !== source) return;
+        const relPath = normalizeRelPath(
+          path.relative(canonicalRoot, filePath),
+        );
+        this.queueEvent(rootId, {
+          rootId,
+          relPath,
+          kind,
+          oldRelPath: null,
+        });
+      })
+      .catch(() => {});
+    this.eventChecks.set(rootId, current);
+    void current.then(() => {
+      if (this.eventChecks.get(rootId) === current)
+        this.eventChecks.delete(rootId);
+    });
   }
 
   /** Rust WatchRegistry::queue_event: 最後のイベントから debounceMs 後に flush。 */
@@ -351,11 +517,36 @@ export class ExternalMountManager {
   }
 
   private flush(rootId: string): void {
+    const previous = this.flushes.get(rootId) ?? Promise.resolve();
+    const current = previous
+      .then(() => this.flushPending(rootId))
+      .catch(() => {});
+    this.flushes.set(rootId, current);
+    void current.then(() => {
+      if (this.flushes.get(rootId) === current) this.flushes.delete(rootId);
+    });
+  }
+
+  private async flushPending(rootId: string): Promise<void> {
     const batch = this.pending.get(rootId);
     if (!batch) return;
     this.pending.delete(rootId);
+    const root = this.roots.get(rootId);
+    if (!root) return;
+    const classify = this.isProfileRestricted()
+      ? await this.createLocationChecker()
+      : this.classifyLocation;
     // 挿入順を保持（rename 再構成のため removed が added より前に届く必要がある）。
     for (const ev of batch.events) {
+      try {
+        await this.assertNetworkAllowed(
+          path.resolve(root.canonical, ev.relPath),
+          classify,
+        );
+      } catch {
+        continue;
+      }
+      if (this.roots.get(rootId) !== root) return;
       this.broadcast(CHANNEL_BY_KIND[ev.kind], {
         rootId: ev.rootId,
         relPath: ev.relPath,

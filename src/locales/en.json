@@ -928,7 +928,8 @@
         "copyReadonly": "Read-only",
         "copyPolicy": "Per policy (writable)",
         "copySuccess": ".mcp.json copied to clipboard",
-        "copyFail": "Failed to get MCP config (is a workspace open?)"
+        "copyFail": "Failed to get MCP config (is a workspace open?)",
+        "authorEventNote": "An external AI connected to “This project” with “Per policy (writable)” can also overwrite what you wrote in Chronicle events, without asking you. An all-projects connection cannot overwrite what you wrote."
       },
       "provider": "Provider",
       "ollamaLocal": "Ollama (local)",
@@ -1147,7 +1148,8 @@
       "connectionSuccessToast": "Connected: {{version}}",
       "connectionFailedToast": "Connection failed: {{error}}",
       "connectionTestVersion": "Test connection (--version)",
-      "apiKeyDescOpenaiCompat": "Leave blank if the server (e.g. a local LLM) does not require an API key.",
+      "apiKeyDescOpenaiCompat": "Leave blank if the server (e.g. a local LLM) does not require an API key. The key is stored per destination (host and port) of the URL; enter it again after changing the destination.",
+      "apiKeyNeedsEndpointUrl": "Enter the URL first. The API key is stored for the destination of the URL.",
       "apiKeyDescAiNovelist": "Enter the API key issued at ai-novel.com/account_api.php.",
       "providerPinDesc": "Pin OpenRouter routing to a single provider so the Anthropic prompt cache hits more often. Fallbacks stay on, so it switches providers if one fails.",
       "providerPinNone": "Not specified (OpenRouter default)",
@@ -2332,7 +2334,7 @@
       "decisionTrimmed": "Trimmed by budget",
       "decisionExcluded": "Excluded by policy",
       "decisionMore": "and {{count}} more",
-      "policyHiddenHint": "An entry may not be sent to the AI because the entry itself is set to hidden, because a hiding Phase has lost its anchor scene, or because it is closed while the scene can't be resolved. Phases that lost their anchor scene can be checked in the Codex Timeline tab.",
+      "policyHiddenHint": "An entry may not be sent to the AI because the entry itself is set to hidden.",
       "heading": "Context"
     },
     "conversationSummary": "Conversation summary",
@@ -2799,7 +2801,7 @@
     },
     "timeline": {
       "noPhases": "No phases configured.",
-      "noPhasesDesc": "Phases record state changes you want the AI to remember after scenes scroll out of context. Temporary events are lighter in scene body or synopsis. Use suppress for records selected only when needed, or hidden for records AI must never see.",
+      "noPhasesDesc": "Phases record state changes you want the AI to remember after scenes scroll out of context. Temporary events are lighter in scene body or synopsis. Use suppress for records selected only when needed, or hidden to keep that Phase's content from the AI.",
       "currentSceneHere": "You are here: {{title}}",
       "noSceneContext": "No scene selected — applying Base",
       "orderModeReading": "Order: Reading",
@@ -2815,29 +2817,14 @@
       "exposureWikiCount": "Auto-excluded: {{count}}",
       "exposureAiChars": "(~{{chars}} chars)",
       "exposureTitle": "Phase AI exposure",
-      "exposureDesc": "always is injected continuously. mentioned is injected when detected in the current scene/current turn, explicitly selected via Spotlight/Codex scope, or open in the active tab. suppress is injected only through an explicit Spotlight/Codex-scope selection, while hidden never reaches AI through any path.",
-      "exposureCostWarning": "AI-visible summary is {{chars}} chars — a bit heavy. Trimming summaries or switching past phases to suppress / hidden will lighten normal-turn AI output.",
+      "exposureDesc": "always is injected continuously. mentioned is injected when detected in the current scene/current turn, explicitly selected via Spotlight/Codex scope, or open in the active tab. suppress is injected only through an explicit Spotlight/Codex-scope selection. A hidden Phase's content never reaches the AI through any path.",
+      "exposureCostWarning": "The AI-visible summary is {{chars}} characters long. Shortening long visible summaries reduces the context sent to the AI in normal turns.",
       "summaryQuoted": "\"{{value}}\"",
       "noAnchorScene": "No anchor scene set",
       "addPhase": "Add phase",
       "baseState": "Base state",
-      "orphanNotice": {
-        "title": "This Codex entry is not sent to the in-app AI (chat, agents, beats, etc.).",
-        "phaseName": "\"{{label}}\"",
-        "unnamedPhase": "Unnamed",
-        "join": ", ",
-        "more_one": " and {{count}} more",
-        "more_other": " and {{count}} more",
-        "bannerBody_one": "The Phase {{phases}} is set to hide it from the AI, but its anchor scene can't be found. Choose an anchor scene again and the hiding will apply from that scene on. Delete the Phase to go back to how it was without it.",
-        "bannerBody_other": "The Phases {{phases}} are set to hide it from the AI, but their anchor scenes can't be found. Choose an anchor scene again and the hiding will apply from that scene on. Delete the Phases to go back to how it was without them.",
-        "detailsBody_one": "The Phase {{phases}} is set to hide it from the AI, but its anchor scene can't be found. Choose an anchor scene again in the Timeline tab, or delete the Phase.",
-        "detailsBody_other": "The Phases {{phases}} are set to hide it from the AI, but their anchor scenes can't be found. Choose an anchor scene again in the Timeline tab, or delete the Phases.",
-        "openTimeline": "Open Timeline"
-      },
       "orphanRow": {
-        "nullHiding": "The anchor scene was cleared (for example, the scene was deleted; restoring the scene does not bring it back). Because this Phase hides the entry from the AI, the entry is not sent to the in-app AI.",
         "nullOther": "The anchor scene was cleared (restoring the scene does not bring it back). This Phase is not applied.",
-        "missingHiding": "The anchor scene can't be found (it may be archived; if so, unarchiving it brings the anchor scene back). Because this Phase hides the entry from the AI, the entry is not sent to the in-app AI.",
         "missingOther": "The anchor scene can't be found (it may be archived; if so, unarchiving it brings the anchor scene back). This Phase is not applied.",
         "recovery": "Pick a new anchor scene with the pencil, or delete the Phase with the trash button."
       }
@@ -2900,6 +2887,9 @@
       "selectedCount": "{{selected}} / {{total}} selected",
       "applyButton": "Apply {{count}}",
       "applying": "Applying…",
+      "applyStale": "The target was updated, so the rename was not applied (nothing was rewritten). Rename it to something else and back to get the candidates once more.",
+      "applyFailed": "Could not confirm the result of applying the rename. Text may or may not have been rewritten. Please check the content.",
+      "draftSaveFailed": "The name was changed, but unsaved content could not be saved, so the old name will not be replaced in the body or other text.",
       "kindSceneBody": "Body",
       "kindNodeTitle": "Title",
       "kindNodeSynopsis": "Synopsis",
@@ -3740,6 +3730,7 @@
     "pickupFailed": "Failed to pick up",
     "pickupSuccess": "Restored",
     "brokenLinkWarning": "Restored, but some links are broken",
+    "restoredHiddenWarning": "Some details could not be restored, so this was restored as \"Exclude from AI\". Please review it.",
     "noDropTarget": "No pickup target is open",
     "copyToClipboard": "Copy to clipboard",
     "copied": "Copied",
@@ -3778,6 +3769,8 @@
     "copied": "Copied",
     "copyFailed": "Copy failed",
     "inserted": "Inserted",
+    "insertUnreadable": "This snippet's text is in a format that can't be read, so it can't be inserted.",
+    "insertEmpty": "This snippet has no text, so nothing was inserted.",
     "extraction": {
       "title": "Save as Snippet",
       "titleLabel": "Title",
@@ -4354,6 +4347,11 @@
     "accept": "Accept",
     "reject": "Reject",
     "generateFailed": "Generation failed",
+    "entryBodyHidden": "The body of an entry whose base visibility is set to \"Exclude from AI\" (hidden) can't be sent to AI. To have AI revise it, temporarily turn off \"Exclude from AI\" in the entry settings.",
+    "entryVisibilityUnavailable": "The entry body can't be sent because its AI exposure setting couldn't be verified. The entry list may still be loading. Wait a moment or reopen the project.",
+    "phaseBodyHidden": "The body of a hidden Phase can't be sent to the AI. To let the AI edit it, turn off hidden temporarily.",
+    "phaseBodyInheritedHidden": "This Phase's body is inherited from a hidden Phase (or one whose AI exposure setting can't be verified), so it can't be sent to the AI. To have the AI revise it, temporarily turn hidden off on the Phase it inherits from.",
+    "phaseVisibilityUnavailable": "The Phase body can't be sent because its AI exposure setting couldn't be verified.",
     "splitStartFailed": {
       "changed": "The text, selection, or editor state changed. The AI diff could not start.",
       "busy": "Another AI diff is already in progress.",
@@ -4729,8 +4727,8 @@
     "aiExposureAlways": "Always inject (always)",
     "aiExposureMentioned": "Only when mentioned (mentioned)",
     "aiExposureSuppress": "Manual selection only (suppress)",
-    "aiExposureHidden": "Never show to AI (hidden)",
-    "aiExposureHint": "suppress is injected only when explicitly selected via Spotlight/Codex scope; hidden never reaches AI through any path. Both are excluded from normal automatic injection.",
+    "aiExposureHidden": "Hide this Phase's content from the AI (hidden)",
+    "aiExposureHint": "suppress is injected only when explicitly selected via Spotlight/Codex scope. A hidden Phase's content (summary, body, and detail overrides) never reaches the AI through any path. The entry itself and the content of non-hidden Phases reach the AI according to their settings.",
     "saving": "Saving...",
     "updateFailed": "Failed to update Phase",
     "deleteFailed": "Failed to delete Phase",
@@ -4895,7 +4893,8 @@
     "exportFailed": "Could not export the recovery file"
   },
   "sceneLoad": {
-    "failed": "Failed to load scene content (saving paused for this scene): {{reason}}"
+    "failed": "Failed to load content (saving paused for this document): {{reason}}",
+    "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen."
   },
   "debugLog": {
     "logCopied": "Logs copied",

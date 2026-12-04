@@ -352,7 +352,8 @@ mod tests {
         let _ = revalidate(&fixture.profile, &fixture.runtime, fixture.clients()).await;
         assert_eq!(fixture.reached(), ((0, 0, 0), (0, 1, 0)));
         // The synchronization point: stage 1 marks the reservation.
-        fixture.profile.mark_activation_reserved();
+        let lease = grimodex_db::profile_lease::try_acquire_exclusive(&fixture.root).expect("lease");
+        fixture.profile.mark_activation_reserved(lease);
         assert!(!fixture.profile.is_restricted());
         let _ = revalidate(&fixture.profile, &fixture.runtime, fixture.clients()).await;
         let _ = deactivate(&fixture.profile, &fixture.runtime, fixture.clients()).await;

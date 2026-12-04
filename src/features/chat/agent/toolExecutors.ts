@@ -690,7 +690,6 @@ const CORE_READ_EXECUTORS = createReadExecutors(LEGACY_READ_CONTEXT);
  * content は毎回新しく作る（呼び手が書き換えても次の結果に漏れない）。
  */
 const LEGACY_NO_PROJECT_CONTENT: Record<CoreReadToolName, () => unknown> = {
-  list_codex_tags: () => [],
   list_chapters: () => [],
   get_chapter_summaries: () => [],
   get_scene_timeline_neighbors: () => ({
@@ -728,11 +727,10 @@ function coreReadExecutor(name: CoreReadToolName): Executor {
 }
 
 // ---------------------------------------------------------------------------
-// Codex の hidden を通る read tool 4 本（MP-4b PR-8b、DR-MP4-40）。本体は共有 core
-// （`electron/shared/readDomain/core/codexTools.ts`）。renderer の ports は `codexReadContext.ts`。
+// Codex の可視性判定を通る read tools。本体は共有 core、renderer の ports は `codexReadContext.ts`。
 // ---------------------------------------------------------------------------
 
-/** scope が無いときの 4 本（load 時に 1 度作る。作るだけでは何も読まない）。 */
+/** scope が無いときの Codex read（load 時に 1 度作る。作るだけでは何も読まない）。 */
 const CORE_CODEX_EXECUTORS = createCodexReadExecutors(
   LEGACY_CODEX_READ_CONTEXT,
 );
@@ -747,12 +745,13 @@ const CORE_CODEX_ENTRY_EXECUTORS = createCodexEntryExecutors(
 const CODEX_NO_PROJECT_CONTENT: Record<CodexReadToolName, () => unknown> = {
   search_codex: () => [],
   list_codex_by_type: () => [],
+  list_codex_tags: () => [],
   search_codex_by_tags: () => [],
   find_related_entries: () => [],
 };
 
 /**
- * 4 本の executor。turn scene があればその値にした ctx を呼出しごとに作る
+ * Codex read の executor。turn scene があればその値にした ctx を呼出しごとに作る
  * （作るだけでは何も読まない）。projectId は今までどおり store から読む。
  * null・空・空白だけの scene は core が「場面を解決できない」として同じに扱う。
  */
@@ -849,7 +848,7 @@ export const READ_ONLY_EXECUTORS: Record<string, Executor> = {
   search_codex: codexReadExecutor("search_codex"),
   list_codex_by_type: codexReadExecutor("list_codex_by_type"),
   get_codex_entry: codexEntryExecutor(),
-  list_codex_tags: coreReadExecutor("list_codex_tags"),
+  list_codex_tags: codexReadExecutor("list_codex_tags"),
   search_codex_by_tags: codexReadExecutor("search_codex_by_tags"),
   find_related_entries: codexReadExecutor("find_related_entries"),
   list_chapters: coreReadExecutor("list_chapters"),

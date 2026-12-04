@@ -1,4 +1,7 @@
 import type { BrowserMock } from "./browser-mock";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type { AGENT_RUN_NOTIFY_COMMAND as SharedAgentRunNotifyCommand } from "@/../electron/shared/agentRunLifecycleWire";
+import type { AGENT_RUN_RESUME_COMMANDS } from "@/../electron/shared/agentRunResumeWire";
 import { enqueueIpc, enqueueTrackedMutationIpc } from "./ipcQueue";
 import { electronBridge, isElectron } from "./shell";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
@@ -7,6 +10,31 @@ import {
   IPC_TIMEOUT_MS,
 } from "@/../electron/shared/ipcCallerTimeouts";
 export type { BrowserMock };
+
+/**
+ * The lane check below only needs the command's name. Importing the shared
+ * wire module for a runtime value would keep its parser and word table in the
+ * startup graph even while the notify flag is closed, so mirror the literal and
+ * let `satisfies` fail the build if the shared name ever changes.
+ */
+const AGENT_RUN_NOTIFY_COMMAND =
+  "agent_run_notify" satisfies typeof SharedAgentRunNotifyCommand;
+const AGENT_RUN_INTERRUPTED_STATUS_COMMAND =
+  "agent_run_interrupted_status" satisfies typeof AGENT_RUN_RESUME_COMMANDS.interruptedStatus;
+const AGENT_RUN_INTERRUPTED_CONTENT_COMMAND =
+  "agent_run_interrupted_content" satisfies typeof AGENT_RUN_RESUME_COMMANDS.interruptedContent;
+const AGENT_RUN_CLOSE_AFTER_PRESERVE_COMMAND =
+  "agent_run_close_after_preserve" satisfies typeof AGENT_RUN_RESUME_COMMANDS.closeAfterPreserve;
+const AGENT_RUN_RESUME_COMMAND =
+  "agent_run_resume" satisfies typeof AGENT_RUN_RESUME_COMMANDS.resume;
+
+function isAgentRunTrackedMutation(command: string) {
+  return (
+    command === AGENT_RUN_NOTIFY_COMMAND ||
+    command === AGENT_RUN_CLOSE_AFTER_PRESERVE_COMMAND ||
+    command === AGENT_RUN_RESUME_COMMAND
+  );
+}
 
 /** Check at call time, not module-load time, to avoid race with Tauri bridge injection. */
 export function isTauri(): boolean {
@@ -227,13 +255,16 @@ function normalizeIpcFailure(command: string, error: unknown): unknown {
 }
 
 /**
- * Caller-side timeout is safe only for commands verified to be read-only.
+ * Caller-side timeouts default to commands verified to be read-only.
  * Mutating and unknown commands await their actual native result because a
  * timeout cannot cancel native work and retrying an unknown outcome can
  * duplicate a write or publish the wrong workspace authority.
  */
 const READ_ONLY_COMMAND_TIMEOUTS = new Map<string, number>([
   ["get_global_settings", IPC_TIMEOUT_MS],
+  ["author_memory_settings_get", IPC_TIMEOUT_MS],
+  ["author_memory_note_get", IPC_TIMEOUT_MS],
+  ["mastra_memory_consent_status", IPC_TIMEOUT_MS],
   // モデル能力の registry の写し（PR-C2）：main が file を読んで返すだけの読み取り専用。
   // 載せないと mutation 扱いになり、timeout が無く、workspace 切替・終了の静止を待たせる。
   ["get_model_capability_snapshot", IPC_TIMEOUT_MS],
@@ -389,6 +420,13 @@ function callerTimeoutForCommand(
   args?: Record<string, unknown>,
 ): number | null {
   if (command === "db_execute" && isReadOnlyDbExecute(args)) {
+    return IPC_TIMEOUT_MS;
+  }
+  if (
+    AGENT_RUN_NOTIFY_ENABLED &&
+    (command === AGENT_RUN_INTERRUPTED_STATUS_COMMAND ||
+      command === AGENT_RUN_INTERRUPTED_CONTENT_COMMAND)
+  ) {
     return IPC_TIMEOUT_MS;
   }
   return READ_ONLY_COMMAND_TIMEOUTS.get(command) ?? null;
@@ -612,6 +650,11 @@ function enqueueCommand<T>(
       : run;
     return enqueueIpc(cmd, dispatch, timeoutMs, category, pair);
   }
+  if (AGENT_RUN_NOTIFY_ENABLED && isAgentRunTrackedMutation(cmd)) {
+    // This idempotent mutation can ignore late replies. Give main's 5 s
+    // deadline time to settle before releasing the caller and drain at 10 s.
+    return enqueueTrackedMutationIpc(cmd, run, IPC_TIMEOUT_MS);
+  }
   if (
     cmd === "mastra_agent_turn_answer" ||
     cmd === "mastra_agent_turn_cancel"
@@ -639,8 +682,12 @@ async function invokeCommand<T = unknown>(
       throw new IpcInvokeError(cmd, classifyLegacyIpcError(refusal));
     }
   }
+  const agentRunTrackedMutation =
+    AGENT_RUN_NOTIFY_ENABLED && isAgentRunTrackedMutation(cmd);
+  urgentMutation ||= agentRunTrackedMutation;
   if (isTauri()) {
-    console.debug(`[tauri] invoke: ${cmd} (native)`);
+    if (!agentRunTrackedMutation)
+      console.debug(`[tauri] invoke: ${cmd} (native)`);
     const { invoke: tauriInvoke } = await import("@tauri-apps/api/core");
     const ms = callerTimeoutForCommand(cmd, args);
     try {
@@ -658,7 +705,8 @@ async function invokeCommand<T = unknown>(
     }
   }
   if (isElectron()) {
-    console.debug(`[tauri] invoke: ${cmd} (electron)`);
+    if (!agentRunTrackedMutation)
+      console.debug(`[tauri] invoke: ${cmd} (electron)`);
     const bridge = electronBridge();
     const ms = callerTimeoutForCommand(cmd, args);
     const lateBeginCleanup =

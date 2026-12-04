@@ -31,6 +31,7 @@ export interface PhaseState {
   sceneTimeIndex: SceneTimeIndex;
   resolvedStates: Record<string, ResolvedCodexState>; // entryId → resolved (キャッシュ)
   resolutionMode: PhaseResolutionMode;
+  projectResolutionModeMissing?: boolean;
   cachedNodes: TreeNodeData[];
 
   resetForProject(): void;
@@ -410,11 +411,12 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     if (useGlobalHistoryStore.getState().isReplaying) return updated;
 
     const undoPatch: Parameters<typeof phaseApi.updatePhase>[1] = {};
-    for (const key of Object.keys(data) as (keyof typeof data)[]) {
-      const v = (before as unknown as Record<string, unknown>)[key];
-      // @ts-expect-error narrow union not assignable here
-      undoPatch[key] = v ?? null;
-    }
+    const restoreField = <K extends keyof typeof undoPatch>(key: K) => {
+      const previous: (typeof undoPatch)[K] = before[key];
+      // 履歴では、保存前の行で欠けていた値も null として復元する。
+      undoPatch[key] = previous ?? (null as (typeof undoPatch)[K]);
+    };
+    (Object.keys(data) as (keyof typeof data)[]).forEach(restoreField);
     const cap = {
       id,
       before: { ...before },
@@ -1104,7 +1106,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
   },
 
   setResolutionMode(mode) {
-    set({ resolutionMode: mode });
+    set({ resolutionMode: mode, projectResolutionModeMissing: false });
     const order = linearizeSceneTimeIndex(get().sceneTimeIndex, mode);
     set({ globalSceneOrder: order });
   },

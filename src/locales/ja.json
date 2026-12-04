@@ -1146,7 +1146,8 @@
       "connectionSuccessToast": "接続成功: {{version}}",
       "connectionFailedToast": "接続失敗: {{error}}",
       "connectionTestVersion": "接続テスト (--version)",
-      "apiKeyDescOpenaiCompat": "ローカル LLM サーバ等で API キーが不要な場合は空欄で構いません",
+      "apiKeyDescOpenaiCompat": "ローカル LLM サーバ等で API キーが不要な場合は空欄で構いません。キーは URL の接続先（ホストとポート）ごとに保存されます。接続先を変えたときは入れ直してください",
+      "apiKeyNeedsEndpointUrl": "先に URL を入力してください。API キーは URL の接続先に結び付けて保存されます",
       "apiKeyDescAiNovelist": "ai-novel.com/account_api.php で発行した API キーを入力してください",
       "providerPinDesc": "OpenRouter のルーティングを 1 つの provider に固定し、Anthropic prompt cache を効きやすくする。fallbacks 有効なので落ちたら別 provider に逃げる。",
       "providerPinNone": "指定しない（OpenRouter デフォルト）",
@@ -2331,7 +2332,7 @@
       "decisionTrimmed": "予算により除外",
       "decisionExcluded": "ポリシーにより対象外",
       "decisionMore": "他 {{count}} 件",
-      "policyHiddenHint": "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のもの、起点の場面を失った『AI に見せない』Phase を持つもの、場面を解決できない間に閉じているものがあります。起点を失った Phase は、Codex の『タイムライン』タブで確認できます。",
+      "policyHiddenHint": "AI に渡らない Codex は、Codex 自身が『AI に見せない』設定のものです。",
       "heading": "コンテキスト"
     },
     "conversationSummary": "会話要約",
@@ -2793,7 +2794,7 @@
     },
     "timeline": {
       "noPhases": "フェーズが設定されていません。",
-      "noPhasesDesc": "Phase はシーンが流れた後も AI に覚えさせたい状態の変化を刻む場所です。一時的な出来事は本文や synopsis に書く方が軽く済みます。必要な時だけ明示選択する記録には suppress、AI に一切見せない記録には hidden を使えます。",
+      "noPhasesDesc": "Phase はシーンが流れた後も AI に覚えさせたい状態の変化を刻む場所です。一時的な出来事は本文や synopsis に書く方が軽く済みます。必要な時だけ明示選択する記録には suppress、AI に見せない内容には hidden を使えます（その Phase の内容だけが AI に渡りません）。",
       "currentSceneHere": "現在地: {{title}}",
       "noSceneContext": "シーン未選択 — Base を適用中",
       "orderModeReading": "順序: 読者順",
@@ -2809,26 +2810,14 @@
       "exposureWikiCount": "自動除外: {{count}}",
       "exposureAiChars": "(〜{{chars}} 文字)",
       "exposureTitle": "Phase の AI 露出",
-      "exposureDesc": "always は常時注入され、mentioned は現在シーン・現在ターンで検出された時、Spotlight / Codex スコープで明示選択した時、またはアクティブタブ表示時に注入されます。suppress は Spotlight / Codex スコープで明示選択した時だけ注入され、hidden はどの経路でも AI に渡りません。",
-      "exposureCostWarning": "AI 露出 summary が {{chars}} 文字と重めです。短く要点だけにするか、過去の Phase を suppress / hidden に切り替えると通常ターンの AI 出力が軽くなります。",
+      "exposureDesc": "always は常時注入され、mentioned は現在シーン・現在ターンで検出された時、Spotlight / Codex スコープで明示選択した時、またはアクティブタブ表示時に注入されます。suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容はどの経路でも AI に渡りません。",
+      "exposureCostWarning": "AI 露出 summary が {{chars}} 文字と重めです。長い公開要約を短くすると、通常ターンで AI に渡す文脈が軽くなります。",
       "summaryQuoted": "「{{value}}」",
       "noAnchorScene": "アンカーシーン未設定",
       "addPhase": "フェーズを追加",
       "baseState": "基本状態",
-      "orphanNotice": {
-        "title": "この Codex は、アプリ内の AI（チャット・エージェント・ビートなど）に渡りません。",
-        "phaseName": "「{{label}}」",
-        "unnamedPhase": "名称なし",
-        "join": "、",
-        "more_other": " ほか {{count}} 件",
-        "bannerBody_other": "『AI に見せない』設定の Phase {{phases}} の起点の場面が見つからないためです。起点の場面を選び直すと、その場面から『AI に見せない』が適用されます。Phase を削除すると、この Phase が無い状態に戻ります。",
-        "detailsBody_other": "『AI に見せない』設定の Phase {{phases}} の起点の場面が見つかりません。『タイムライン』タブで起点の場面を選び直すか、Phase を削除してください。",
-        "openTimeline": "タイムラインを開く"
-      },
       "orphanRow": {
-        "nullHiding": "起点の場面が外れています（場面の削除など。場面を戻しても自動では戻りません）。『AI に見せない』設定のため、この Codex はアプリ内の AI に渡りません。",
         "nullOther": "起点の場面が外れています（場面を戻しても自動では戻りません）。この Phase は適用されていません。",
-        "missingHiding": "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。『AI に見せない』設定のため、この Codex はアプリ内の AI に渡りません。",
         "missingOther": "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。この Phase は適用されていません。",
         "recovery": "鉛筆で起点の場面を選び直すか、ごみ箱で Phase を削除してください。"
       }
@@ -2891,6 +2880,9 @@
       "selectedCount": "{{selected}} / {{total}} 件を選択中",
       "applyButton": "{{count}} 件を反映",
       "applying": "反映中…",
+      "applyStale": "対象が更新されていたため、改名の反映は行われていません（何も書き換えていません）。名前をいったん別の名前に変えてから戻すと、もう一度候補を出せます。",
+      "applyFailed": "改名の反映の結果を確認できませんでした。本文などが書き換わっているかもしれません。内容を確認してください。",
+      "draftSaveFailed": "名前は変更しましたが、未保存の内容を保存できなかったため、本文などの旧名の置き換えは行いません。",
       "kindSceneBody": "本文",
       "kindNodeTitle": "タイトル",
       "kindNodeSynopsis": "あらすじ",
@@ -3731,6 +3723,7 @@
     "pickupFailed": "復元に失敗しました",
     "pickupSuccess": "復元しました",
     "brokenLinkWarning": "復元しましたが一部のリンクが切れています",
+    "restoredHiddenWarning": "一部の情報を戻せなかったため、「AI から除外」の設定で復元しました。内容を確認してください",
     "noDropTarget": "拾い上げ先が開いていません",
     "copyToClipboard": "クリップボードにコピー",
     "copied": "コピーしました",
@@ -3769,6 +3762,8 @@
     "copied": "コピーしました",
     "copyFailed": "コピーに失敗しました",
     "inserted": "挿入しました",
+    "insertUnreadable": "この断片の本文は読めない形式のため、本文に挿入できません",
+    "insertEmpty": "この断片は本文が空なので、挿入しませんでした。",
     "extraction": {
       "title": "Snippetとして保存",
       "titleLabel": "タイトル",
@@ -4344,6 +4339,11 @@
     "accept": "反映",
     "reject": "破棄",
     "generateFailed": "生成に失敗しました",
+    "entryBodyHidden": "基本設定が「AI から除外」（hidden）の項目の本文は AI に送れません。AI に直させたいときは、項目の設定で「AI から除外」を一時的に外してください。",
+    "entryVisibilityUnavailable": "項目の AI 露出設定を確認できないため、本文を送れません。項目一覧の読み込みが終わっていない可能性があります。少し待つか、プロジェクトを開き直してください。",
+    "phaseBodyHidden": "hidden の Phase の本文は AI に送れません。AI に直させたいときは、hidden を一時的に外してください。",
+    "phaseBodyInheritedHidden": "この Phase の本文は、hidden（または AI への露出設定を確認できない）Phase から引き継いでいるため、AI に送れません。AI に直させたいときは、引き継ぎ元の Phase の hidden を一時的に外してください。",
+    "phaseVisibilityUnavailable": "Phase の AI 露出設定を確認できないため、本文を送れません。",
     "splitStartFailed": {
       "changed": "本文や選択範囲、編集状態が変わったため、AIの差分を開始できませんでした",
       "busy": "別のAI差分が進行中のため、開始できませんでした",
@@ -4717,8 +4717,8 @@
     "aiExposureAlways": "常に AI に注入 (always)",
     "aiExposureMentioned": "言及時のみ注入 (mentioned)",
     "aiExposureSuppress": "手動選択時のみ注入 (suppress)",
-    "aiExposureHidden": "AI に一切見せない (hidden)",
-    "aiExposureHint": "suppress は Spotlight / Codex スコープで明示選択した時だけ注入され、hidden はどの経路でも AI に渡りません。どちらも通常の自動注入からは除外されます。",
+    "aiExposureHidden": "この Phase の内容を AI に見せない (hidden)",
+    "aiExposureHint": "suppress は Spotlight / Codex スコープで明示選択した時だけ注入されます。hidden にした Phase の内容（要約・本文・詳細の上書き）はどの経路でも AI に渡りません。項目そのものと、hidden でない Phase の内容は、設定どおり AI に渡ります。",
     "saving": "保存中...",
     "updateFailed": "Phaseの更新に失敗しました",
     "deleteFailed": "Phaseの削除に失敗しました",
@@ -4881,7 +4881,8 @@
     "exportFailed": "復旧用ファイルを書き出せませんでした"
   },
   "sceneLoad": {
-    "failed": "本文の読み込みに失敗しました（このシーンの保存は停止中）: {{reason}}"
+    "failed": "本文の読み込みに失敗しました（この本文の保存は停止中）: {{reason}}",
+    "failedNotice": "本文を読み込めませんでした。保存されている内容を守るため、この画面では本文の表示と編集、題名の変更を止めています。"
   },
   "debugLog": {
     "logCopied": "ログをコピーしました",

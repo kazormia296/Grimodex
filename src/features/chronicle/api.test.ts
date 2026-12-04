@@ -449,7 +449,6 @@ import {
   sceneEvents,
   treeNodes,
 } from "@/db/schema";
-import { cmpKeys } from "@/features/tree/fractionalIndex";
 import {
   normalizeEvent,
   listEvents,
@@ -707,24 +706,19 @@ describe("deleteEvent (fail-closed scoping)", () => {
 });
 
 describe("createEvent", () => {
-  it("連続生成で ordinal が単調増加する", async () => {
-    const a = await createEvent({ projectId: "p1" });
-    const b = await createEvent({ projectId: "p1" });
-    const c = await createEvent({ projectId: "p1" });
-    expect(cmpKeys(a.ordinal, b.ordinal)).toBeLessThan(0);
-    expect(cmpKeys(b.ordinal, c.ordinal)).toBeLessThan(0);
-    expect(new Set([a.ordinal, b.ordinal, c.ordinal]).size).toBe(3);
+  it("ordinal が省略されたら renderer で採番せず Native に委ねる", async () => {
+    await seed("existing", "p1", "a000000000010");
+    await createEvent({ projectId: "p1" });
+    const call = vi
+      .mocked(invokeTauri)
+      .mock.calls.find(([cmd]) => cmd === "event_create");
+    expect(call?.[1]?.payload).toBeDefined();
+    expect(call?.[1]?.payload).toHaveProperty("ordinal", undefined);
   });
 
   it("明示 ordinal はそのまま使う", async () => {
     const e = await createEvent({ projectId: "p1", ordinal: "z9" });
     expect(e.ordinal).toBe("z9");
-  });
-
-  it("ordinal 採番は projectId ごとに独立", async () => {
-    await seed("hi", "p2", "z0"); // p2 に大きい ordinal があっても p1 は影響なし
-    const e = await createEvent({ projectId: "p1" });
-    expect(e.ordinal).toBe("a0");
   });
 });
 
@@ -756,11 +750,15 @@ describe("addEventRelation", () => {
 });
 
 describe("linkSceneToEvent", () => {
-  async function seedScene(id: string, projectId: string): Promise<void> {
+  async function seedNode(
+    id: string,
+    projectId: string,
+    nodeType: "scene" | "folder" = "scene",
+  ): Promise<void> {
     await db.insert(treeNodes).values({
       id,
       projectId,
-      nodeType: "scene",
+      nodeType,
       title: id,
       sortOrder: "a0",
       content: "{}",
@@ -770,7 +768,7 @@ describe("linkSceneToEvent", () => {
   }
 
   it("scene と event が同じ project に属する場合だけ link する", async () => {
-    await seedScene("s1", "p1");
+    await seedNode("s1", "p1");
     await seed("e1", "p1", "a0");
 
     await linkSceneToEvent("p1", "s1", "e1");
@@ -781,12 +779,21 @@ describe("linkSceneToEvent", () => {
   });
 
   it("scene と event の project が不一致なら link しない", async () => {
-    await seedScene("s2", "p2");
+    await seedNode("s2", "p2");
     await seed("e1", "p1", "a0");
 
     await linkSceneToEvent("p1", "s2", "e1");
 
     expect(await listSceneEvents(["e1"])).toEqual([]);
+  });
+
+  it("同じ project のフォルダでも link を呼び出さない", async () => {
+    await seedNode("folder-1", "p1", "folder");
+    await seed("e1", "p1", "a0");
+
+    await linkSceneToEvent("p1", "folder-1", "e1");
+
+    expect(invokeTauri).not.toHaveBeenCalled();
   });
 });
 

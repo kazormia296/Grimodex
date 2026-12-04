@@ -4,10 +4,13 @@
  *
  * 文字屑 (text-fragment) は spans を順に挿入し authorship mark を再付与する。
  * 構造アイテム (scene/codex/snippet/etc) はテキスト化したうえで挿入する。
+ * 断片は contentSource を、ほかの構造アイテムは human を付ける。
  */
-import type { Editor } from "@tiptap/core";
+import type { Editor, JSONContent } from "@tiptap/core";
 import type { Transaction } from "@tiptap/pm/state";
+import type { AuthorshipSource } from "@/features/attribution/AuthorshipMark";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { snippetBodyText } from "./snippetBodyText";
 import type {
   CodexEntryPayload,
   ForeshadowPayload,
@@ -54,7 +57,10 @@ function spansToContent(spans: TrashSpan[]): InsertContent[] {
     }));
 }
 
-function humanContent(text: string): InsertContent {
+function authoredContent(
+  text: string,
+  source: AuthorshipSource = "human",
+): InsertContent {
   return {
     type: "text",
     text,
@@ -62,7 +68,7 @@ function humanContent(text: string): InsertContent {
       {
         type: "authorship",
         attrs: {
-          source: "human",
+          source,
           timestamp: null,
           model: null,
           chatMessageId: null,
@@ -71,6 +77,15 @@ function humanContent(text: string): InsertContent {
       },
     ],
   };
+}
+
+/** source を持たない項目と知らない値は human。 */
+function structureItemSource(item: TrashItemData): AuthorshipSource {
+  if (item.subKind !== "snippet") return "human";
+  const { contentSource } = item.payload as SnippetPayload;
+  return contentSource === "ai" || contentSource === "unknown"
+    ? contentSource
+    : "human";
 }
 
 /**
@@ -90,7 +105,7 @@ function structureItemToText(item: TrashItemData): string {
     }
     case "snippet": {
       const p = item.payload as SnippetPayload;
-      return extractPlainText(p.body ?? "");
+      return snippetBodyText(p.body);
     }
     case "map-sticky": {
       const p = item.payload as MapStickyPayload;
@@ -112,7 +127,8 @@ function structureItemToText(item: TrashItemData): string {
 /**
  * Trash item をエディタにテキスト挿入する。
  * - text-fragment: spans を authorship mark つきで挿入
- * - 構造アイテム: テキスト化して 1 つの paragraph に挿入 (authorship=human)
+ * - 構造アイテム: テキスト化して 1 つの paragraph に挿入。
+ *   平文・HTML の複数行の断片は、行ごとの paragraph
  *
  * 戻り値: 挿入できた文字数。0 = 何も挿入されなかった (空 payload など)。
  *
@@ -122,7 +138,7 @@ export function insertTrashItemIntoEditor(
   editor: Editor,
   item: TrashItemData,
 ): number {
-  const insert = (content: InsertContent[]) => {
+  const insert = (content: JSONContent[], length: number) => {
     // TipTap の run() は ProseMirror に拒否された transaction でも true を返し、
     // 拒否された transaction は通知されない。送ったものが適用されたかを通知で
     // 確かめる（同じ内容への置き換えは本文が変わらないので、本文では比べない）。
@@ -145,8 +161,12 @@ export function insertTrashItemIntoEditor(
       .run();
     editor.off("transaction", onTransaction);
     if (!ran || !applied) return 0;
-    return content.reduce((n, c) => n + [...c.text].length, 0);
+    return length;
   };
+  const lengthOf = (texts: string[]) =>
+    texts.reduce((n, text) => n + [...text].length, 0);
+  const insertInline = (content: InsertContent[]) =>
+    insert(content, lengthOf(content.map((c) => c.text)));
   if (item.kind === "text-fragment") {
     const payload = item.payload as TextFragmentPayload;
     const content = spansToContent(payload.spans ?? []);
@@ -154,13 +174,24 @@ export function insertTrashItemIntoEditor(
       // spans が空 (純テキスト保持のみ) → previewText を fallback で挿入
       const text = payload.text ?? item.previewText;
       if (!text) return 0;
-      content.push(humanContent(text));
+      content.push(authoredContent(text));
     }
-    return insert(content);
+    return insertInline(content);
   }
 
   // 構造アイテム → テキスト化
   const text = structureItemToText(item);
   if (!text) return 0;
-  return insert([humanContent(text)]);
+  const source = structureItemSource(item);
+  if (item.subKind === "snippet" && text.includes("\n")) {
+    const lines = text.split("\n");
+    return insert(
+      lines.map((line) => ({
+        type: "paragraph",
+        content: line ? [authoredContent(line, source)] : [],
+      })),
+      lengthOf(lines),
+    );
+  }
+  return insertInline([authoredContent(text, source)]);
 }

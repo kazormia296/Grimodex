@@ -21,11 +21,13 @@ mod body_declaration_entry;
 mod body_declaration_entry_tests;
 mod chat_ir;
 mod convert;
+mod entity_seeds;
 mod lifecycle_failure_diagnostics;
 #[cfg(feature = "legacy-keyring-migration")]
 mod legacy_keyring;
 mod license_mode;
 mod main_grant;
+mod mastra_background_consent;
 #[cfg(test)]
 mod mastra_memory_measurement;
 mod memory_task;
@@ -62,6 +64,7 @@ mod sqlite_compile_options_tests;
 mod typed_writers;
 mod workspace_lifecycle_view;
 use lifecycle_failure_diagnostics::{FailureClass, Producer};
+pub use entity_seeds::ExtractCodexEntitySeedsTask;
 use memory_task::{run_memory_operation, run_memory_payload};
 use nir1_graph_commit_gate::FreshnessAdmission;
 
@@ -4698,312 +4701,6 @@ where
     result
 }
 
-const ENTITY_SEED_MAX_SOURCES: u32 = 900;
-const ENTITY_SEED_MAX_REQUEST_UTF8_BYTES: usize = 8 * 1024 * 1024;
-const ENTITY_SEED_MAX_REF_UTF8_BYTES: usize = 1024;
-const ENTITY_SEED_MAX_LANGUAGE_UTF8_BYTES: usize = 64;
-const ENTITY_SEED_MAX_PROPERTY_NAME_UTF8_BYTES: usize = 64;
-
-fn invalid_entity_seed_request(message: impl std::fmt::Display) -> Error {
-    Error::from_reason(format!("invalid request: {message}"))
-}
-
-#[derive(Default)]
-struct EntitySeedJsStringBudget {
-    raw_utf8_bytes: usize,
-}
-
-impl EntitySeedJsStringBudget {
-    fn admit(
-        &mut self,
-        value: &napi::JsString,
-        label: &str,
-        field_max_utf8_bytes: Option<usize>,
-    ) -> Result<()> {
-        // V8 can expose the UTF-16 length without first allocating a Rust
-        // copy. Every valid scalar requires at least one UTF-8 byte per
-        // UTF-16 unit, so this rejects obviously oversized strings before the
-        // potentially expensive UTF-8 length scan as well.
-        let utf16_len = value
-            .utf16_len()
-            .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-        if let Some(field_max) = field_max_utf8_bytes {
-            if utf16_len > field_max {
-                return Err(invalid_entity_seed_request(format!(
-                    "{label} exceeds {field_max} UTF-8 bytes"
-                )));
-            }
-        }
-        let remaining = ENTITY_SEED_MAX_REQUEST_UTF8_BYTES
-            .checked_sub(self.raw_utf8_bytes)
-            .ok_or_else(|| {
-                invalid_entity_seed_request("entity seed request exceeds the 8 MiB wire budget")
-            })?;
-        if utf16_len > remaining {
-            return Err(invalid_entity_seed_request(
-                "entity seed request exceeds the 8 MiB wire budget",
-            ));
-        }
-
-        let utf8_len = value
-            .utf8_len()
-            .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-        if let Some(field_max) = field_max_utf8_bytes {
-            if utf8_len > field_max {
-                return Err(invalid_entity_seed_request(format!(
-                    "{label} exceeds {field_max} UTF-8 bytes"
-                )));
-            }
-        }
-        self.raw_utf8_bytes = self
-            .raw_utf8_bytes
-            .checked_add(utf8_len)
-            .filter(|total| *total <= ENTITY_SEED_MAX_REQUEST_UTF8_BYTES)
-            .ok_or_else(|| {
-                invalid_entity_seed_request("entity seed request exceeds the 8 MiB wire budget")
-            })?;
-        Ok(())
-    }
-}
-
-fn entity_seed_utf16_string(value: napi::JsString, label: &str) -> Result<String> {
-    let utf16 = value
-        .into_utf16()
-        .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-    utf16.as_str().map_err(|_| {
-        invalid_entity_seed_request(format!("{label} contains a lone UTF-16 surrogate"))
-    })
-}
-
-fn entity_seed_string_property(
-    object: &napi::JsObject,
-    name: &str,
-    label: &str,
-    budget: &mut EntitySeedJsStringBudget,
-    field_max_utf8_bytes: Option<usize>,
-) -> Result<String> {
-    let value: napi::JsString = object
-        .get_named_property(name)
-        .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-    budget.admit(&value, label, field_max_utf8_bytes)?;
-    entity_seed_utf16_string(value, label)
-}
-
-fn validate_entity_seed_object_keys(
-    object: &napi::JsObject,
-    label: &str,
-    expected: &[&str],
-) -> Result<()> {
-    let properties = object
-        .get_property_names()
-        .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-    let length = properties
-        .get_array_length()
-        .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-    let mut actual = Vec::with_capacity(length as usize);
-    for index in 0..length {
-        let key: napi::JsString = properties
-            .get_element(index)
-            .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-        let key_label = format!("{label} property name");
-        let key_utf16_len = key
-            .utf16_len()
-            .map_err(|error| invalid_entity_seed_request(format!("{key_label}: {error}")))?;
-        if key_utf16_len > ENTITY_SEED_MAX_PROPERTY_NAME_UTF8_BYTES {
-            return Err(invalid_entity_seed_request(format!(
-                "{key_label} exceeds {ENTITY_SEED_MAX_PROPERTY_NAME_UTF8_BYTES} UTF-8 bytes"
-            )));
-        }
-        let key_utf8_len = key
-            .utf8_len()
-            .map_err(|error| invalid_entity_seed_request(format!("{key_label}: {error}")))?;
-        if key_utf8_len > ENTITY_SEED_MAX_PROPERTY_NAME_UTF8_BYTES {
-            return Err(invalid_entity_seed_request(format!(
-                "{key_label} exceeds {ENTITY_SEED_MAX_PROPERTY_NAME_UTF8_BYTES} UTF-8 bytes"
-            )));
-        }
-        let key = entity_seed_utf16_string(key, &key_label)?;
-        if !expected.contains(&key.as_str()) {
-            return Err(invalid_entity_seed_request(format!(
-                "unknown field `{key}` in {label}"
-            )));
-        }
-        actual.push(key);
-    }
-    for required in expected {
-        if !actual.iter().any(|key| key == required) {
-            return Err(invalid_entity_seed_request(format!(
-                "missing field `{required}` in {label}"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn entity_seed_u32_property(object: &napi::JsObject, name: &str, label: &str) -> Result<u32> {
-    let value: f64 = object
-        .get_named_property(name)
-        .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-    if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > u32::MAX as f64 {
-        return Err(invalid_entity_seed_request(format!(
-            "{label} must be an unsigned 32-bit integer"
-        )));
-    }
-    Ok(value as u32)
-}
-
-fn entity_seed_object_property(
-    object: &napi::JsObject,
-    name: &str,
-    label: &str,
-) -> Result<napi::JsObject> {
-    object
-        .get_named_property(name)
-        .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))
-}
-
-fn entity_seed_request_from_js(
-    request: napi::JsObject,
-) -> Result<grimodex_semantic::entity_seeds::ExtractCodexEntitySeedsRequestV1> {
-    validate_entity_seed_object_keys(
-        &request,
-        "request",
-        &[
-            "schemaVersion",
-            "normalizerVersion",
-            "language",
-            "minimumOccurrenceCount",
-            "sources",
-        ],
-    )?;
-    let mut string_budget = EntitySeedJsStringBudget::default();
-    let schema_version =
-        entity_seed_u32_property(&request, "schemaVersion", "request.schemaVersion")?;
-    let normalizer_version = entity_seed_string_property(
-        &request,
-        "normalizerVersion",
-        "request.normalizerVersion",
-        &mut string_budget,
-        None,
-    )?;
-    let language = entity_seed_string_property(
-        &request,
-        "language",
-        "request.language",
-        &mut string_budget,
-        Some(ENTITY_SEED_MAX_LANGUAGE_UTF8_BYTES),
-    )?;
-    let minimum_occurrence_count = entity_seed_u32_property(
-        &request,
-        "minimumOccurrenceCount",
-        "request.minimumOccurrenceCount",
-    )?;
-    let sources_object = entity_seed_object_property(&request, "sources", "request.sources")?;
-    if !sources_object
-        .is_array()
-        .map_err(|error| invalid_entity_seed_request(format!("request.sources: {error}")))?
-    {
-        return Err(invalid_entity_seed_request(
-            "request.sources must be an array",
-        ));
-    }
-    let source_count = sources_object
-        .get_array_length()
-        .map_err(|error| invalid_entity_seed_request(format!("request.sources: {error}")))?;
-    if source_count > ENTITY_SEED_MAX_SOURCES {
-        return Err(invalid_entity_seed_request(format!(
-            "request.sources must contain at most {ENTITY_SEED_MAX_SOURCES} items"
-        )));
-    }
-
-    let mut sources = Vec::with_capacity(source_count as usize);
-    for index in 0..source_count {
-        let label = format!("request.sources[{index}]");
-        let source: napi::JsObject = sources_object
-            .get_element(index)
-            .map_err(|error| invalid_entity_seed_request(format!("{label}: {error}")))?;
-        validate_entity_seed_object_keys(
-            &source,
-            &label,
-            &["sourceRef", "documentRef", "documentRange", "text"],
-        )?;
-        let range_label = format!("{label}.documentRange");
-        let range = entity_seed_object_property(&source, "documentRange", &range_label)?;
-        validate_entity_seed_object_keys(&range, &range_label, &["start", "end"])?;
-        sources.push(
-            grimodex_semantic::entity_seeds::EntitySeedCanonicalSourceV1 {
-                source_ref: entity_seed_string_property(
-                    &source,
-                    "sourceRef",
-                    &format!("{label}.sourceRef"),
-                    &mut string_budget,
-                    Some(ENTITY_SEED_MAX_REF_UTF8_BYTES),
-                )?,
-                document_ref: entity_seed_string_property(
-                    &source,
-                    "documentRef",
-                    &format!("{label}.documentRef"),
-                    &mut string_budget,
-                    Some(ENTITY_SEED_MAX_REF_UTF8_BYTES),
-                )?,
-                document_range: grimodex_semantic::entity_seeds::CanonicalRangeV1 {
-                    start: entity_seed_u32_property(
-                        &range,
-                        "start",
-                        &format!("{range_label}.start"),
-                    )?,
-                    end: entity_seed_u32_property(&range, "end", &format!("{range_label}.end"))?,
-                },
-                text: entity_seed_string_property(
-                    &source,
-                    "text",
-                    &format!("{label}.text"),
-                    &mut string_budget,
-                    None,
-                )?,
-            },
-        );
-    }
-
-    Ok(
-        grimodex_semantic::entity_seeds::ExtractCodexEntitySeedsRequestV1 {
-            schema_version,
-            normalizer_version,
-            language,
-            minimum_occurrence_count,
-            sources,
-        },
-    )
-}
-
-pub struct ExtractCodexEntitySeedsTask {
-    request: std::result::Result<
-        grimodex_semantic::entity_seeds::ExtractCodexEntitySeedsRequestV1,
-        String,
-    >,
-}
-
-impl napi::Task for ExtractCodexEntitySeedsTask {
-    type Output = String;
-    type JsValue = String;
-
-    fn compute(&mut self) -> Result<Self::Output> {
-        let request = self
-            .request
-            .as_ref()
-            .map_err(|reason| Error::from_reason(reason.clone()))?;
-        let response = grimodex_semantic::entity_seeds::extract_codex_entity_seeds(request)
-            .map_err(|error| Error::from_reason(format!("{error:#}")))?;
-        serde_json::to_string(&response).map_err(|error| {
-            Error::from_reason(format!("failed to serialize entity seeds: {error}"))
-        })
-    }
-
-    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
-        Ok(output)
-    }
-}
-
 fn native_workspace_open_trace_enabled() -> bool {
     std::env::var("GRIMODEX_WORKSPACE_OPEN_TRACE")
         .as_deref()
@@ -6407,6 +6104,18 @@ impl grimodex_ai::HttpRetryObserver for NativeAiHttpAuditObserver {
 }
 
 fn pin_native_ai_audit_workspace(
+    state: &AppState,
+    context: &NativeAiAuditContext,
+) -> std::result::Result<ActiveWorkspaceSnapshot, AppError> {
+    if mastra_background_consent::Role::from_path(&context.path_id).is_some() {
+        return Err(AppError::Anyhow(anyhow::anyhow!(
+            "MASTRA_MEMORY_SINGLE_SHOT_REQUIRED"
+        )));
+    }
+    pin_chat_audit_workspace(state, context)
+}
+
+fn pin_chat_audit_workspace(
     state: &AppState,
     context: &NativeAiAuditContext,
 ) -> std::result::Result<ActiveWorkspaceSnapshot, AppError> {
@@ -11083,21 +10792,30 @@ impl Backend {
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
-    #[napi(ts_return_type = "Promise<string>")]
+    #[napi(
+        ts_args_type = "indexName: string, query: Array<number>, topK: number, scope?: { projectId: string, resourceId: string, currentThreadId: string, minScore: number }",
+        ts_return_type = "Promise<string>"
+    )]
     pub fn memory_vector_query(
         &self,
         env: Env,
         index_name: String,
         query: Vec<f64>,
         top_k: u32,
+        scope: Option<serde_json::Value>,
     ) -> Result<napi::JsObject> {
-        run_memory_operation(env, &self.state, move |db| {
-            let query = query
-                .into_iter()
-                .map(|value| value as f32)
-                .collect::<Vec<_>>();
-            memory::vector_query(db, &index_name, &query, top_k as usize)
-        })
+        run_memory_payload(
+            env,
+            &self.state,
+            scope.unwrap_or(serde_json::Value::Null),
+            move |db, scope: Option<memory::MemoryRecallQueryScope>| {
+                let query = query
+                    .into_iter()
+                    .map(|value| value as f32)
+                    .collect::<Vec<_>>();
+                memory::vector_query(db, &index_name, &query, top_k as usize, scope.as_ref())
+            },
+        )
     }
 
     /// Main-only typed Mastra memory access. This is intentionally absent from renderer IPC.
@@ -12901,6 +12619,93 @@ impl Backend {
         .await
     }
 
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_settings_get(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || Ok(memory::author::Command::GetSettings),
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_setting_set(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+        change: serde_json::Value,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || {
+                Ok(memory::author::Command::SetSetting(convert::from_wire(
+                    "change", change,
+                )?))
+            },
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_note_get(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || Ok(memory::author::Command::GetNote),
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_note_set(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+        note: Option<String>,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || Ok(memory::author::Command::SetNote(note)),
+        )
+    }
+
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn author_memory_observations_clear(
+        &self,
+        env: Env,
+        expected_workspace_path: String,
+        project_id: String,
+        thread_id: String,
+    ) -> Result<napi::JsObject> {
+        memory_task::run_author_memory(
+            env,
+            &self.state,
+            expected_workspace_path,
+            project_id,
+            move || Ok(memory::author::Command::ClearObservations { thread_id }),
+        )
+    }
+
     /// Set `timelapse.enabled` under the same exact workspace binding used by
     /// the protected timelapse writers. This prevents a switch from redirecting
     /// an enable/rollback to a project with the same id in another database.
@@ -12947,6 +12752,140 @@ impl Backend {
         .await
     }
 
+    /// Read the exact disclosure tuple for Main's author confirmation.
+    #[napi]
+    pub async fn mastra_memory_consent_status(
+        &self,
+        role: String,
+        selection: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+            let role = mastra_background_consent::require_role(&role)?;
+            let selection = from_wire("selection", selection)?;
+            let status = state.mastra_memory_consent.status(role, &selection)?;
+            permit.ensure_open()?;
+            Ok(serde_json::to_string(&status).map_err(anyhow::Error::from)?)
+        })
+        .await
+    }
+
+    /// Main-only: the renderer can request the author confirmation, but cannot publish a grant.
+    #[napi]
+    pub async fn mastra_memory_consent_accept(
+        &self,
+        role: String,
+        selection: serde_json::Value,
+        displayed: serde_json::Value,
+    ) -> Result<()> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+            let role = mastra_background_consent::require_role(&role)?;
+            let selection = from_wire("selection", selection)?;
+            let displayed = from_wire("displayed", displayed)?;
+            state
+                .mastra_memory_consent
+                .accept_if(role, &selection, &displayed, || permit.ensure_open())?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn mastra_memory_consent_revoke(&self, role: String) -> Result<()> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+            state
+                .mastra_memory_consent
+                .revoke(mastra_background_consent::require_role(&role)?)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn mastra_memory_authorize_send(
+        &self,
+        role: String,
+        selection: serde_json::Value,
+    ) -> Result<()> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+            let role = mastra_background_consent::require_role(&role)?;
+            let selection = from_wire("selection", selection)?;
+            state
+                .mastra_memory_consent
+                .when_authorized(role, &selection, None, |_, _| permit.ensure_open())?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Only Main's background sink uses this entry. A terminal event still closes an admitted attempt after consent is revoked.
+    #[napi]
+    pub async fn mastra_memory_append_audit_batch(
+        &self,
+        expected_workspace_path: String,
+        project_id: String,
+        events: serde_json::Value,
+        selection: serde_json::Value,
+    ) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let events: Vec<AppendAiAuditEvent> = from_wire("events", events)?;
+            let (first, _) = events
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("MASTRA_MEMORY_AUDIT_INVALID_BATCH"))?;
+            let role = mastra_background_consent::require_role(&first.path_id)?;
+            if !events.iter().all(|event| {
+                event.path_id == first.path_id && event.execution_id == first.execution_id
+            }) {
+                return Err(AppError::Anyhow(anyhow::anyhow!(
+                    "MASTRA_MEMORY_AUDIT_INVALID_BATCH"
+                )));
+            }
+            let workspace = active_workspace_snapshot(&state.ws)?;
+            validate_ai_audit_workspace(&workspace, &expected_workspace_path)?;
+            let append = || {
+                workspace
+                    .db()
+                    .append_mastra_background_audit_events(&project_id, &events)
+            };
+            let result = if events.iter().any(|event| {
+                matches!(
+                    event.event_type.as_str(),
+                    "execution.started" | "request.prepared" | "request.dispatched"
+                )
+            }) {
+                let permit = state.profile_egress.begin_legacy_provider_dispatch(None)?;
+                let selection = from_wire("selection", selection)?;
+                state
+                    .mastra_memory_consent
+                    .when_authorized(role, &selection, None, |_, effective| {
+                        let provider = effective.provider.to_string();
+                        for event in events.iter().filter(|e| e.event_type == "request.prepared") {
+                            let request = &event.payload["request"];
+                            anyhow::ensure!(
+                                request["provider"].as_str() == Some(provider.as_str())
+                                    && request["model"].as_str() == Some(effective.model.as_str()),
+                                "MASTRA_MEMORY_AUDIT_SELECTION_CHANGED"
+                            );
+                        }
+                        permit.ensure_open()?;
+                        append()
+                    })?
+            } else {
+                append()?
+            };
+            Ok(serde_json::to_string(&result).map_err(anyhow::Error::from)?)
+        })
+        .await
+    }
+
     /// Append a durable batch to the complete AI-use audit ledger. The
     /// renderer snapshots `expected_workspace_path` before dispatch; every
     /// subsequent event must still target that exact workspace. A workspace
@@ -12962,6 +12901,14 @@ impl Backend {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
             let events: Vec<AppendAiAuditEvent> = from_wire("events", events)?;
+            if events
+                .iter()
+                .any(|event| mastra_background_consent::Role::from_path(&event.path_id).is_some())
+            {
+                return Err(AppError::Anyhow(anyhow::anyhow!(
+                    "MASTRA_MEMORY_MAIN_AUDIT_REQUIRED"
+                )));
+            }
             let workspace = active_workspace_snapshot(&state.ws)?;
             validate_ai_audit_workspace(&workspace, &expected_workspace_path)?;
             // 外部送信の経路。`request.dispatched` を含む送信前の batch は WAL を fsync して
@@ -13566,8 +13513,7 @@ impl Backend {
         &self,
         request: napi::JsObject,
     ) -> Result<AsyncTask<ExtractCodexEntitySeedsTask>> {
-        let request = entity_seed_request_from_js(request).map_err(|error| error.reason);
-        Ok(AsyncTask::new(ExtractCodexEntitySeedsTask { request }))
+        Ok(AsyncTask::new(ExtractCodexEntitySeedsTask::from_js(request)))
     }
 
     /// 本文から未知の固有名詞候補を抽出する
@@ -14264,9 +14210,14 @@ impl Backend {
         serde_json::to_string(&status).map_err(|error| Error::from_reason(error.to_string()))
     }
 
-    /// Embed arbitrary bounded text locally for main-process memory adapters.
+    /// Embed bounded text locally after the scoped memory audit has been recorded.
     #[napi]
-    pub async fn memory_embed_texts(&self, language: String, texts: Vec<String>) -> Result<String> {
+    pub async fn memory_embed_texts(
+        &self,
+        language: String,
+        texts: Vec<String>,
+        audit: Option<serde_json::Value>,
+    ) -> Result<String> {
         if !(1..=64).contains(&texts.len())
             || texts
                 .iter()
@@ -14274,13 +14225,36 @@ impl Backend {
         {
             return Err(Error::from_reason("MEMORY_EMBED_INVALID_INPUT"));
         }
-        let semantic = Arc::clone(&self.state.semantic);
-        run_blocking(move || {
-            let response = semantic
-                .memory_embed_texts(&language, &texts)
-                .map_err(anyhow::Error::from)?;
-            Ok(serde_json::to_string(&response).map_err(anyhow::Error::from)?)
-        })
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct EmbeddingAudit {
+            expected_workspace_path: String,
+            project_id: String,
+            execution_id: String,
+            operation_id: String,
+            parent_execution_id: Option<String>,
+        }
+        let audit: EmbeddingAudit = serde_json::from_value(
+            audit.ok_or_else(|| Error::from_reason("MEMORY_EMBED_AUDIT_REQUIRED"))?,
+        )
+        .map_err(|_| Error::from_reason("MEMORY_EMBED_INVALID_AUDIT"))?;
+        run_scoped_semantic_wire(
+            Arc::clone(&self.state),
+            audit.expected_workspace_path,
+            move |runtime, request| {
+                request.db().claim_memory_embedding_ai_audit_dispatch(
+                    &audit.project_id,
+                    &audit.execution_id,
+                    &audit.operation_id,
+                    audit.parent_execution_id.as_deref(),
+                    &language,
+                    &texts,
+                )?;
+                runtime
+                    .memory_embed_texts(&language, &texts)
+                    .map_err(anyhow::Error::from)
+            },
+        )
         .await
     }
 
@@ -17409,11 +17383,14 @@ impl Backend {
     pub async fn save_ai_settings(&self, settings: serde_json::Value) -> Result<()> {
         let settings: grimodex_ai::AiSettings =
             from_wire("settings", settings).map_err(app_err_to_napi)?;
+        settings
+            .validate_openai_compatible_endpoint_ids()
+            .map_err(|error| app_err_to_napi(AppError::Anyhow(error)))?;
         let state = Arc::clone(&self.state);
         run_blocking(move || {
-            state.profile_egress.with_route_update(|| {
-                grimodex_ai::write_ai_settings(&state.ai_settings_path, &settings)
-            })?;
+            state
+                .mastra_memory_consent
+                .write_ai_settings(&settings, &state.profile_egress)?;
             Ok(())
         })
         .await
@@ -17435,8 +17412,16 @@ impl Backend {
         let req: ChatRequest = from_wire("args", args).map_err(app_err_to_napi)?;
         let dispatch = begin_profile_egress_dispatch(&self.state, req.caller_identity.as_ref())?;
         let audit_context = req.audit_context.clone();
+        let background = mastra_background_consent::Role::from_path(&audit_context.path_id);
+        let background_selection = mastra_background_consent::Selection {
+            provider: req.provider.clone(),
+            model: req.model.clone(),
+            endpoint_id: req.endpoint_id.clone(),
+            api_variant: req.api_variant.clone(),
+            expected_ollama_endpoint: req.expected_ollama_endpoint.clone(),
+        };
         let audit_workspace =
-            pin_native_ai_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
+            pin_chat_audit_workspace(&self.state, &audit_context).map_err(app_err_to_napi)?;
         let settings: grimodex_ai::AiSettings =
             from_wire("settings", settings).map_err(app_err_to_napi)?;
         let settings_for_call = grimodex_ai::apply_provider_override(
@@ -17453,9 +17438,44 @@ impl Backend {
         .map_err(native_ai_error_to_napi)?;
         let variant = req.api_variant.as_deref();
         let extra_body = grimodex_ai::build_ai_novelist_extra_body(&settings_for_call, variant);
-        let retry_429 = grimodex_ai::should_retry_429(&settings_for_call);
+        let retry_429 = background.is_none() && grimodex_ai::should_retry_429(&settings_for_call);
         let resolved_variant =
             grimodex_ai::resolve_api_variant(variant, &settings_for_call, &settings_for_call.model);
+        let background_changes = if let Some(role) = background {
+            let actual = mastra_background_consent::Identity::from_effective(
+                role,
+                &settings_for_call,
+                resolved_variant.as_deref(),
+            )
+            .map_err(native_ai_error_to_napi)?;
+            let project = audit_context
+                .project_id
+                .as_deref()
+                .ok_or_else(|| Error::from_reason("MASTRA_MEMORY_PROJECT_REQUIRED"))?;
+            let changes = self
+                .state
+                .mastra_memory_consent
+                .when_authorized(role, &background_selection, Some(&actual), |changes, effective| {
+                    anyhow::ensure!(
+                        effective.model == settings_for_call.model,
+                        "MASTRA_MEMORY_AUDIT_SELECTION_CHANGED"
+                    );
+                    audit_workspace.db().with_conn(|conn| {
+                        let policy = grimodex_core::policy::load_policy(conn, project)?;
+                        anyhow::ensure!(
+                            policy.state != grimodex_core::policy::AiPolicyState::Invalid
+                                && policy.toggles.chat,
+                            "MASTRA_MEMORY_PROJECT_POLICY_DENIED"
+                        );
+                        Ok(())
+                    })?;
+                    Ok(changes)
+                })
+                .map_err(native_ai_error_to_napi)?;
+            Some(changes)
+        } else {
+            None
+        };
         let mut params = grimodex_ai::build_chat_params(
             &settings_for_call,
             &api_key,
@@ -17486,8 +17506,19 @@ impl Backend {
         dispatch
             .ensure_open()
             .map_err(|error| Error::from_reason(format!("{error:#}")))?;
+        let transport = async {
+            if let Some(mut changes) = background_changes {
+                tokio::select! {
+                    biased;
+                    _ = changes.changed() => anyhow::bail!("MASTRA_MEMORY_CONSENT_REQUIRED"),
+                    response = grimodex_ai::send_background_memory_chat(&params, &msgs) => response,
+                }
+            } else {
+                grimodex_ai::send_chat(&params, &msgs).await
+            }
+        };
         let result = dispatch
-            .until_cancelled(grimodex_ai::send_chat(&params, &msgs))
+            .until_cancelled(transport)
             .await
             .map_err(|error| Error::from_reason(format!("{error:#}")))?
             .map_err(native_ai_error_to_napi)?;

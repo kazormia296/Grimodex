@@ -61,7 +61,7 @@ import {
   saveDismissedCandidateKeys,
 } from "@/features/codex/codexCandidateDismissals";
 import { judgeCandidates } from "@/features/codex/candidateJudgment";
-import { listCodexIdsHiddenFromAiInAnyPhase } from "@/features/codex/context/codexHiddenAnyPhase";
+import { listCodexIdsClosedForAiWithoutScene } from "@/features/codex/context/codexHiddenAnyPhase";
 import { listCodexIdsHiddenFromAi } from "@/features/codex/context/codexHiddenFromAi";
 import {
   MODEL_ROLES,
@@ -1402,7 +1402,7 @@ async function bProbeJudge() {
       useTreeStore.getState().projectId?.trim() === a.projectId,
     // 製品が送信の直前に使う hidden の判定（道具の guard が使う listCodexIdsHiddenFromAi とは別の関数）。
     hiddenAnyPhase: await stage(() =>
-      listCodexIdsHiddenFromAiInAnyPhase({
+      listCodexIdsClosedForAiWithoutScene({
         entryIds: b.entries.map((entry) => entry.id),
         projectId: a.projectId,
       }),

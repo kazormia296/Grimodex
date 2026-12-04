@@ -1,6 +1,6 @@
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::{atomic::Ordering, Arc};
@@ -23,6 +23,34 @@ pub use params::{
     apply_provider_override, build_ai_novelist_extra_body, build_chat_params,
     inline_effective_variant, should_retry_429, validate_expected_ollama_endpoint,
 };
+
+fn ai_http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+#[derive(Debug)]
+struct RedirectResponse(reqwest::StatusCode);
+
+impl std::fmt::Display for RedirectResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HTTP {}: the endpoint returned a redirect, so the request was stopped and nothing was sent to the redirect destination. If you set this endpoint URL yourself, check that it is correct",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for RedirectResponse {}
+
+fn reject_redirect(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
+    if response.status().is_redirection() {
+        return Err(RedirectResponse(response.status()).into());
+    }
+    Ok(response)
+}
 
 /// Supported AI providers.
 ///
@@ -193,6 +221,67 @@ impl AiProvider {
             }
             _ => self.base_url(ep),
         }
+    }
+
+    /// The endpoint used by single-shot chat. Keep the provider request and the
+    /// disclosure for an automatic memory send bound to the same URL.
+    fn chat_url(
+        &self,
+        endpoints: ProviderEndpoints<'_>,
+        model: &str,
+        variant: Option<&str>,
+    ) -> String {
+        if matches!(self, Self::AiNovelist) && !ai_novelist::is_v1_variant(variant, model) {
+            return self.base_url(endpoints);
+        }
+        if ai_responses::uses_responses_api(self, variant) {
+            return self.responses_url(endpoints);
+        }
+        if matches!(self, Self::Anthropic) {
+            return self.anthropic_messages_url(endpoints);
+        }
+        self.chat_completions_url(endpoints, variant)
+    }
+
+    fn chat_completions_url(
+        &self,
+        endpoints: ProviderEndpoints<'_>,
+        variant: Option<&str>,
+    ) -> String {
+        format!(
+            "{}/chat/completions",
+            self.openai_compat_base_url(endpoints, variant)
+        )
+    }
+
+    fn anthropic_messages_url(&self, endpoints: ProviderEndpoints<'_>) -> String {
+        format!("{}/messages", self.base_url(endpoints))
+    }
+
+    fn responses_url(&self, endpoints: ProviderEndpoints<'_>) -> String {
+        format!("{}/responses", self.base_url(endpoints))
+    }
+
+    pub fn disclosed_chat_destination(
+        &self,
+        endpoints: ProviderEndpoints<'_>,
+        model: &str,
+        variant: Option<&str>,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(!matches!(self, Self::Cli), "MEMORY_DESTINATION_UNAVAILABLE");
+        let raw = self.chat_url(endpoints, model, variant);
+        let url = reqwest::Url::parse(&raw)
+            .map_err(|_| anyhow::anyhow!("MEMORY_DESTINATION_UNAVAILABLE"))?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "https" | "http")
+                && url.host().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "MEMORY_DESTINATION_UNAVAILABLE"
+        );
+        Ok(url.to_string())
     }
 
     /// Models endpoint URL.
@@ -391,6 +480,28 @@ pub struct AiSettings {
 }
 
 impl AiSettings {
+    /// Validate endpoint IDs before persisting a settings update.
+    pub fn validate_openai_compatible_endpoint_ids(&self) -> anyhow::Result<()> {
+        let mut ids = BTreeSet::new();
+        for endpoint in &self.openai_compatible_endpoints {
+            anyhow::ensure!(
+                !endpoint.id.trim().is_empty(),
+                "openaiCompatibleEndpoints IDs must not be blank"
+            );
+            anyhow::ensure!(
+                ids.insert(endpoint.id.as_str()),
+                "openaiCompatibleEndpoints IDs must be unique"
+            );
+        }
+        if let Some(active_id) = self.active_openai_compatible_endpoint_id.as_deref() {
+            anyhow::ensure!(
+                ids.is_empty() || ids.contains(active_id),
+                "activeOpenaiCompatibleEndpointId must refer to a configured endpoint"
+            );
+        }
+        Ok(())
+    }
+
     pub fn endpoints(&self) -> ProviderEndpoints<'_> {
         ProviderEndpoints {
             ollama: &self.ollama_endpoint,
@@ -647,6 +758,7 @@ async fn fetch_anthropic_models(
             .timeout(ANTHROPIC_MODELS_REQUEST_TIMEOUT)
             .send()
             .await?;
+        let resp = reject_redirect(resp)?;
         let status = resp.status();
         if !status.is_success() {
             let body_text = resp.text().await.unwrap_or_default();
@@ -678,39 +790,39 @@ async fn fetch_anthropic_models(
 }
 
 /// 一覧の取得用 client。`x-api-key` は独自 header で redirect 越しに別 host へ転送され得る
-/// ので redirect は辿らない（3xx は失敗として予備へ戻る）。
-fn anthropic_models_client() -> reqwest::Client {
+/// ので redirect は辿らない。
+fn anthropic_models_client() -> reqwest::Result<reqwest::Client> {
     #[cfg(feature = "local-memory-measurement")]
     if let Ok(client) = MP10_LOCAL_CLIENT.try_with(Clone::clone) {
-        return client;
+        return Ok(client);
     }
     reqwest::Client::builder()
         .connect_timeout(ANTHROPIC_MODELS_CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// Anthropic の一覧。キー未登録（空白のみ含む）なら HTTP を呼ばずに、取得失敗・空応答なら
-/// warn を残して、固定の予備を返す。キーは trim して header に渡す。
+/// warn を残して、固定の予備を返す。3xx は呼び出し元に返す。キーは trim して header に渡す。
 async fn anthropic_models_or_fallback(
     client: &reqwest::Client,
     models_url: &str,
     api_key: &str,
-) -> Vec<AiModel> {
+) -> anyhow::Result<Vec<AiModel>> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
-        return anthropic_fallback_models();
+        return Ok(anthropic_fallback_models());
     }
     match fetch_anthropic_models(client, models_url, api_key).await {
-        Ok(models) if !models.is_empty() => models,
+        Ok(models) if !models.is_empty() => Ok(models),
         Ok(_) => {
             tracing::warn!("Anthropic /v1/models returned no usable models; using built-in list");
-            anthropic_fallback_models()
+            Ok(anthropic_fallback_models())
         }
+        Err(error) if error.is::<RedirectResponse>() => Err(error),
         Err(error) => {
             tracing::warn!("Anthropic /v1/models unavailable; using built-in list: {error:#}");
-            anthropic_fallback_models()
+            Ok(anthropic_fallback_models())
         }
     }
 }
@@ -945,23 +1057,24 @@ fn build_ollama_model(
 async fn fetch_ollama_runner_contexts(
     client: &reqwest::Client,
     endpoint: &str,
-) -> Vec<OllamaRunnerContext> {
+) -> anyhow::Result<Vec<OllamaRunnerContext>> {
     let url = format!("{}/api/ps", endpoint.trim_end_matches('/'));
     let result = async {
         let response = client
             .get(url)
             .timeout(OLLAMA_METADATA_REQUEST_TIMEOUT)
             .send()
-            .await?
-            .error_for_status()?;
-        response.json::<serde_json::Value>().await
+            .await?;
+        let response = reject_redirect(response)?.error_for_status()?;
+        Ok::<_, anyhow::Error>(response.json::<serde_json::Value>().await?)
     }
     .await;
     match result {
-        Ok(body) => parse_ollama_runner_contexts(&body),
+        Ok(body) => Ok(parse_ollama_runner_contexts(&body)),
+        Err(error) if error.is::<RedirectResponse>() => Err(error),
         Err(error) => {
             tracing::warn!("Ollama /api/ps metadata unavailable: {error}");
-            Vec::new()
+            Ok(Vec::new())
         }
     }
 }
@@ -970,7 +1083,7 @@ async fn fetch_ollama_show(
     client: &reqwest::Client,
     endpoint: &str,
     model: &str,
-) -> Option<serde_json::Value> {
+) -> anyhow::Result<Option<serde_json::Value>> {
     let url = format!("{}/api/show", endpoint.trim_end_matches('/'));
     let result = async {
         let response = client
@@ -978,16 +1091,17 @@ async fn fetch_ollama_show(
             .timeout(OLLAMA_METADATA_REQUEST_TIMEOUT)
             .json(&serde_json::json!({ "model": model, "verbose": false }))
             .send()
-            .await?
-            .error_for_status()?;
-        response.json::<serde_json::Value>().await
+            .await?;
+        let response = reject_redirect(response)?.error_for_status()?;
+        Ok::<_, anyhow::Error>(response.json::<serde_json::Value>().await?)
     }
     .await;
     match result {
-        Ok(body) => Some(body),
+        Ok(body) => Ok(Some(body)),
+        Err(error) if error.is::<RedirectResponse>() => Err(error),
         Err(error) => {
             tracing::warn!("Ollama /api/show metadata unavailable for model={model}: {error}");
-            None
+            Ok(None)
         }
     }
 }
@@ -1010,8 +1124,8 @@ async fn preload_ollama_model(
             "stream": false
         }))
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    let response = reject_redirect(response)?.error_for_status()?;
     // Empty generate returns a small terminal response after the runner is
     // ready. Consume it before re-reading `/api/ps`.
     let _ = response.bytes().await?;
@@ -1036,7 +1150,7 @@ async fn enrich_ollama_models(
             ollama_tag_matches_selected(tag, selected)
         })
         .collect::<Vec<_>>();
-    let mut runners = fetch_ollama_runner_contexts(client, endpoint).await;
+    let mut runners = fetch_ollama_runner_contexts(client, endpoint).await?;
     let endpoint = endpoint.to_string();
 
     if selected_model.is_some() {
@@ -1046,12 +1160,13 @@ async fn enrich_ollama_models(
         let Some(model) = ollama_model_name(&tag).map(str::to_string) else {
             return Ok(Vec::new());
         };
-        let show = fetch_ollama_show(client, &endpoint, &model).await;
+        let show = fetch_ollama_show(client, &endpoint, &model).await?;
         if find_ollama_runner_context(&tag, &runners).is_none() {
             match preload_ollama_model(client, &endpoint, &model).await {
                 Ok(()) => {
-                    runners = fetch_ollama_runner_contexts(client, &endpoint).await;
+                    runners = fetch_ollama_runner_contexts(client, &endpoint).await?;
                 }
+                Err(error) if error.is::<RedirectResponse>() => return Err(error),
                 Err(error) => {
                     tracing::warn!(
                         "Ollama selected-model preload unavailable for model={model}: {error}"
@@ -1071,14 +1186,14 @@ async fn enrich_ollama_models(
         let endpoint = endpoint.clone();
         let runners = Arc::clone(&runners);
         Some(async move {
-            let show = fetch_ollama_show(&client, &endpoint, &model).await;
-            build_ollama_model(&tag, show.as_ref(), runners.as_slice())
+            let show = fetch_ollama_show(&client, &endpoint, &model).await?;
+            Ok::<_, anyhow::Error>(build_ollama_model(&tag, show.as_ref(), runners.as_slice()))
         })
     }))
     .buffered(OLLAMA_METADATA_CONCURRENCY)
-    .filter_map(|model| async move { model })
-    .collect()
-    .await;
+    .filter_map(|model| async move { model.transpose() })
+    .try_collect()
+    .await?;
     Ok(models)
 }
 
@@ -1092,8 +1207,8 @@ async fn fetch_ollama_models(
         .get(url)
         .timeout(OLLAMA_METADATA_REQUEST_TIMEOUT)
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    let response = reject_redirect(response)?.error_for_status()?;
     let body = response.json::<serde_json::Value>().await?;
     enrich_ollama_models(client, endpoint, &body, selected_model).await
 }
@@ -1153,20 +1268,16 @@ pub fn merge_ainoverist_models(legacy: Vec<AiModel>, v1: Vec<AiModel>) -> Vec<Ai
     merged
 }
 
-async fn fetch_ainoverist_v1_models(api_key: &str) -> anyhow::Result<Vec<AiModel>> {
-    if api_key.is_empty() {
-        return Ok(ai_novelist::known_v1_models_static()
-            .into_iter()
-            .map(|(id, name)| v1_ainoverist_model(id, name))
-            .collect());
-    }
-    let client = reqwest::Client::new();
+async fn fetch_ainoverist_v1_models(
+    client: &reqwest::Client,
+    api_key: &str,
+) -> anyhow::Result<Vec<AiModel>> {
     let resp = client
         .get(ai_novelist::V1_MODELS_URL)
         .header("Authorization", format!("Bearer {api_key}"))
         .send()
-        .await?
-        .error_for_status()?;
+        .await?;
+    let resp = reject_redirect(resp)?.error_for_status()?;
     let body: serde_json::Value = resp.json().await?;
     let models = body["data"]
         .as_array()
@@ -1520,15 +1631,19 @@ pub async fn fetch_models_for(
     match provider {
         AiProvider::Anthropic => {
             let url = provider.models_url(endpoints, None);
-            return Ok(
-                anthropic_models_or_fallback(&anthropic_models_client(), &url, api_key).await,
-            );
+            return anthropic_models_or_fallback(&anthropic_models_client()?, &url, api_key).await;
         }
         AiProvider::AiNovelist => {
             let legacy = static_legacy_ainoverist_models();
-            let v1 = fetch_ainoverist_v1_models(api_key)
-                .await
-                .unwrap_or_else(|_| static_v1_ainoverist_models());
+            let v1 = if api_key.is_empty() {
+                static_v1_ainoverist_models()
+            } else {
+                match fetch_ainoverist_v1_models(&ai_http_client()?, api_key).await {
+                    Ok(models) => models,
+                    Err(error) if error.is::<RedirectResponse>() => return Err(error),
+                    Err(_) => static_v1_ainoverist_models(),
+                }
+            };
             return Ok(merge_ainoverist_models(legacy, v1));
         }
         _ => {}
@@ -1539,7 +1654,7 @@ pub async fn fetch_models_for(
         return Ok(vec![]);
     }
 
-    let client = reqwest::Client::new();
+    let client = ai_http_client()?;
     if matches!(provider, AiProvider::Ollama) {
         let deadline = if selected_model.is_some() {
             OLLAMA_SELECTED_METADATA_TIMEOUT
@@ -1574,7 +1689,7 @@ pub async fn fetch_models_for(
         }
     }
 
-    let resp = req.send().await?.error_for_status()?;
+    let resp = reject_redirect(req.send().await?)?.error_for_status()?;
     let body: serde_json::Value = resp.json().await?;
 
     let models = match provider {
@@ -1645,7 +1760,7 @@ pub async fn test_connection_with_observer(
     api_variant: Option<&str>,
     observer: Option<&dyn HttpRetryObserver>,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = ai_http_client()?;
 
     // AI のべりすと legacy: 独自エンドポイント (POST <base>) + text / length フィールド
     if matches!(provider, AiProvider::AiNovelist) && !ai_novelist::is_v1_variant(api_variant, model)
@@ -2679,7 +2794,7 @@ async fn send_with_429_retry_inner(
         notify_attempt_finished(observer, &finished)?;
 
         if !will_retry {
-            return Ok(Some(resp));
+            return reject_redirect(resp).map(Some);
         }
         let wait_ms = retry_delay_ms.ok_or_else(|| {
             anyhow::anyhow!("HTTP retry invariant failed: retry selected without a delay")
@@ -2888,28 +3003,53 @@ pub async fn send_chat(
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
 ) -> anyhow::Result<ChatResponse> {
-    let client = reqwest::Client::new();
+    let client = ai_http_client()?;
+    send_chat_using(&client, params, messages).await
+}
+
+/// Background memory may contact only the disclosed endpoint and may submit
+/// one request. Interactive chat retains its regular transport settings.
+pub async fn send_background_memory_chat(
+    params: &ChatParams<'_>,
+    messages: &[(&str, &str)],
+) -> anyhow::Result<ChatResponse> {
+    anyhow::ensure!(!params.retry_429, "background memory retry is not allowed");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?;
+    send_chat_using(&client, params, messages).await
+}
+
+async fn send_chat_using(
+    client: &reqwest::Client,
+    params: &ChatParams<'_>,
+    messages: &[(&str, &str)],
+) -> anyhow::Result<ChatResponse> {
     log_ai_route("send_chat", params, 0);
 
     // AI のべりすと legacy は独自フォーマット。v1 は OpenAI 互換分岐へ合流。
     if matches!(params.provider, AiProvider::AiNovelist) && !is_ainoverist_v1(params) {
-        return send_chat_ainoverist(&client, params, messages).await;
+        return send_chat_ainoverist(client, params, messages).await;
     }
 
     // OpenAI Responses API (/v1/responses) 経路。OpenAI 直 / 互換 gateway で
     // api_variant=="responses" のとき chat/completions ではなく Responses 形式で送る。
     if crate::ai_responses::uses_responses_api(params.provider, params.api_variant.as_deref()) {
-        return crate::ai_responses::send(params, messages).await;
+        return crate::ai_responses::send_using(client, params, messages).await;
     }
 
     match params.provider {
         AiProvider::Anthropic => {
             #[cfg(feature = "local-memory-measurement")]
-            let client = MP10_LOCAL_CLIENT.try_with(Clone::clone).unwrap_or(client);
+            let local_client = MP10_LOCAL_CLIENT.try_with(Clone::clone).ok();
+            #[cfg(feature = "local-memory-measurement")]
+            let client = local_client.as_ref().unwrap_or(client);
             let body = build_anthropic_chat_body(params, messages, false);
 
             let resp = anthropic_send(
-                anthropic_request(&client, params, &body),
+                anthropic_request(client, params, &body),
                 params.http_retry_observer.as_deref(),
             )
             .await?;
@@ -2956,7 +3096,7 @@ pub async fn send_chat(
                 params.fusion,
             );
 
-            let req = openai_compat_request(&client, params, &body);
+            let req = openai_compat_request(client, params, &body);
             let resp = send_with_429_retry(
                 req,
                 params.retry_429,
@@ -3869,7 +4009,7 @@ fn anthropic_request(
     params: &ChatParams<'_>,
     body: &serde_json::Value,
 ) -> reqwest::RequestBuilder {
-    let url = format!("{}/messages", params.provider.base_url(params.endpoints));
+    let url = params.provider.anthropic_messages_url(params.endpoints);
     let mut req = client
         .post(url)
         .header("x-api-key", params.api_key)
@@ -3918,12 +4058,9 @@ fn openai_compat_request(
     params: &ChatParams<'_>,
     body: &serde_json::Value,
 ) -> reqwest::RequestBuilder {
-    let url = format!(
-        "{}/chat/completions",
-        params
-            .provider
-            .openai_compat_base_url(params.endpoints, params.api_variant.as_deref())
-    );
+    let url = params
+        .provider
+        .chat_completions_url(params.endpoints, params.api_variant.as_deref());
     let mut req = client.post(url).header("content-type", "application/json");
     let needs_auth = match params.provider {
         AiProvider::Ollama => false,
@@ -4092,7 +4229,7 @@ pub async fn send_chat_with_tools(
     messages: &[AgentMessage],
     tools: &[AgentToolDef],
 ) -> anyhow::Result<ChatResponse> {
-    let client = reqwest::Client::new();
+    let client = ai_http_client()?;
     log_ai_route("send_chat_with_tools", params, tools.len());
 
     // AI のべりすと legacy は tool use 非対応。v1 は OpenAI 互換分岐へ合流。
@@ -4417,6 +4554,7 @@ async fn error_with_response_body(
     resp: reqwest::Response,
     url: &str,
 ) -> anyhow::Result<reqwest::Response> {
+    let resp = reject_redirect(resp)?;
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
@@ -4580,7 +4718,7 @@ pub async fn call_post_effect_api_prepared(
     api_key: &str,
     prepared: &PreparedPostEffectRequest,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = ai_http_client()?;
     let endpoints = settings.endpoints();
 
     tracing::info!(
@@ -4865,7 +5003,7 @@ pub async fn send_chat_stream(
         return Ok(());
     }
 
-    let client = reqwest::Client::new();
+    let client = ai_http_client()?;
     log_ai_route("send_chat_stream", params, 0);
 
     // AI のべりすと legacy: ストリーミング非対応なので非ストリーム版を呼んで結果を一括 emit
@@ -5307,6 +5445,90 @@ mod tests {
     // ── 複数 OpenAI 互換エンドポイント (Approach B) ──────────────────────────
 
     #[test]
+    fn validate_endpoint_ids_rejects_blank_ids() {
+        for id in ["", " \t\n"] {
+            let settings = AiSettings {
+                openai_compatible_endpoints: vec![OpenaiCompatibleEndpoint {
+                    id: id.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            assert_eq!(
+                settings
+                    .validate_openai_compatible_endpoint_ids()
+                    .unwrap_err()
+                    .to_string(),
+                "openaiCompatibleEndpoints IDs must not be blank"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_endpoint_ids_rejects_duplicates() {
+        let endpoint = OpenaiCompatibleEndpoint {
+            id: "same".into(),
+            ..Default::default()
+        };
+        let settings = AiSettings {
+            openai_compatible_endpoints: vec![endpoint.clone(), endpoint],
+            ..Default::default()
+        };
+        assert_eq!(
+            settings
+                .validate_openai_compatible_endpoint_ids()
+                .unwrap_err()
+                .to_string(),
+            "openaiCompatibleEndpoints IDs must be unique"
+        );
+    }
+
+    #[test]
+    fn validate_endpoint_ids_rejects_active_id_outside_nonempty_list() {
+        for active_id in ["missing", ""] {
+            let settings = AiSettings {
+                openai_compatible_endpoints: vec![OpenaiCompatibleEndpoint {
+                    id: "configured".into(),
+                    ..Default::default()
+                }],
+                active_openai_compatible_endpoint_id: Some(active_id.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                settings
+                    .validate_openai_compatible_endpoint_ids()
+                    .unwrap_err()
+                    .to_string(),
+                "activeOpenaiCompatibleEndpointId must refer to a configured endpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_endpoint_ids_accepts_valid_endpoint_lists() {
+        for (ids, active_id) in [
+            (&[][..], None),
+            (&[][..], Some("old-active")),
+            (&["a"][..], Some("a")),
+            (&["a"][..], None),
+            (&["a", "b"][..], Some("b")),
+        ] {
+            let settings = AiSettings {
+                openai_compatible_endpoints: ids
+                    .iter()
+                    .map(|&id| OpenaiCompatibleEndpoint {
+                        id: id.into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                active_openai_compatible_endpoint_id: active_id.map(str::to_owned),
+                ..Default::default()
+            };
+            assert!(settings.validate_openai_compatible_endpoint_ids().is_ok());
+        }
+    }
+
+    #[test]
     fn normalize_migrates_legacy_single_endpoint() {
         let mut s = AiSettings {
             openai_compatible: OpenaiCompatibleSettings {
@@ -5318,6 +5540,7 @@ mod tests {
             ..Default::default()
         };
         s.normalize_openai_compatible();
+        assert!(s.validate_openai_compatible_endpoint_ids().is_ok());
         assert_eq!(s.openai_compatible_endpoints.len(), 1);
         let ep = &s.openai_compatible_endpoints[0];
         assert_eq!(ep.id, LEGACY_OPENAI_COMPAT_ENDPOINT_ID);
@@ -8162,6 +8385,335 @@ mod tests {
         }
     }
 
+    async fn check_redirect<F, Fut>(
+        status: &str,
+        same_origin: bool,
+        expected_request: &str,
+        expected_header: Option<&str>,
+        send: F,
+    ) -> anyhow::Result<()>
+    where
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = anyhow::Result<()>>,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let destination = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let location = if same_origin {
+            format!("{base}/redirected")
+        } else {
+            format!("http://{}/redirected", destination.local_addr()?)
+        };
+
+        let status = status.to_string();
+        let expected_status = format!("HTTP {}", &status[..3]);
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            let request = read_test_http_head(&mut stream).await?;
+            assert!(request.starts_with(expected_request), "{request}");
+            if let Some(header) = expected_header {
+                assert!(request.to_ascii_lowercase().contains(header), "{request}");
+            }
+            write_test_http_response(&mut stream, &status, &[("Location", &location)], "").await
+        };
+
+        let (result, served) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(send(base), server)
+        })
+        .await?;
+        served?;
+        let error = result.expect_err("redirect must fail");
+        assert!(error.to_string().contains(&expected_status), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("nothing was sent to the redirect destination"),
+            "{error}"
+        );
+        let target = if same_origin { &listener } else { &destination };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), target.accept())
+                .await
+                .is_err(),
+            "redirect destination received a connection"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ai_client_refuses_all_redirect_statuses_and_same_origin() -> anyhow::Result<()> {
+        for (status, same_origin) in [
+            ("301 Moved Permanently", false),
+            ("302 Found", false),
+            ("303 See Other", false),
+            ("307 Temporary Redirect", false),
+            ("308 Permanent Redirect", false),
+            ("307 Temporary Redirect", true),
+        ] {
+            check_redirect(
+                status,
+                same_origin,
+                "POST /v1/test ",
+                Some("authorization: bearer test-key"),
+                |base| async move {
+                    let response = ai_http_client()?
+                        .post(format!("{base}/v1/test"))
+                        .bearer_auth("test-key")
+                        .json(&serde_json::json!({ "text": "test author content" }))
+                        .send()
+                        .await?;
+                    reject_redirect(response)?;
+                    Ok(())
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    struct RedirectTestEmitter;
+
+    impl emit::StreamEmitter for RedirectTestEmitter {
+        fn emit(&self, _: &str, _: serde_json::Value) {}
+    }
+
+    #[tokio::test]
+    async fn ai_send_routes_reject_redirects() -> anyhow::Result<()> {
+        for (route, request, header) in [
+            (
+                "chat",
+                "POST /v1/chat/completions ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "anthropic",
+                "POST /v1/messages ",
+                Some("x-api-key: test-key"),
+            ),
+            (
+                "stream",
+                "POST /v1/chat/completions ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "responses",
+                "POST /v1/responses ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "responses_stream",
+                "POST /v1/responses ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "responses_agent",
+                "POST /v1/responses ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "agent",
+                "POST /v1/chat/completions ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "connection",
+                "POST /v1/chat/completions ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "models",
+                "GET /v1/models ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "post_effect",
+                "POST /v1/chat/completions ",
+                Some("authorization: bearer test-key"),
+            ),
+            (
+                "post_effect_responses",
+                "POST /v1/responses ",
+                Some("authorization: bearer test-key"),
+            ),
+            ("ollama", "POST /v1/chat/completions ", None),
+            ("ollama_models", "GET /api/tags ", None),
+            ("ollama_metadata", "GET /api/ps ", None),
+        ] {
+            check_redirect(
+                "307 Temporary Redirect",
+                false,
+                request,
+                header,
+                |base| async move {
+                    let compatible_url = format!("{base}/v1");
+                    let mut settings = AiSettings {
+                        provider: match route {
+                            "anthropic" => AiProvider::Anthropic,
+                            "ollama" | "ollama_models" => AiProvider::Ollama,
+                            _ => AiProvider::OpenaiCompatible,
+                        },
+                        ollama_endpoint: base.clone(),
+                        ..Default::default()
+                    };
+                    settings.openai_compatible.base_url = compatible_url.clone();
+                    if route == "post_effect_responses" {
+                        settings
+                            .openai_compatible_endpoints
+                            .push(OpenaiCompatibleEndpoint {
+                                id: "test".into(),
+                                base_url: compatible_url.clone(),
+                                api_variant: Some("responses".into()),
+                                ..Default::default()
+                            });
+                        settings.active_openai_compatible_endpoint_id = Some("test".into());
+                    }
+                    let mut params = anthropic_audit_test_params(&settings, "test-model");
+                    params.provider = &settings.provider;
+                    params.api_key = "test-key";
+                    let messages = [("user", "test author content")];
+                    let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    match route {
+                        "chat" | "ollama" => send_chat(&params, &messages).await.map(|_| ()),
+                        "anthropic" => {
+                            // Anthropic’s production URL is fixed. Repoint its real request
+                            // to loopback before calling the normal Anthropic sender.
+                            let client = ai_http_client()?;
+                            let body = build_anthropic_chat_body(&params, &messages, false);
+                            let mut request = anthropic_request(&client, &params, &body).build()?;
+                            *request.url_mut() = format!("{compatible_url}/messages").parse()?;
+                            anthropic_send(
+                                reqwest::RequestBuilder::from_parts(client, request),
+                                None,
+                            )
+                            .await
+                            .map(|_| ())
+                        }
+                        "stream" | "responses_stream" => {
+                            if route == "responses_stream" {
+                                params.api_variant = Some("responses".to_string());
+                            }
+                            send_chat_stream(
+                                &params,
+                                &messages,
+                                abort,
+                                &RedirectTestEmitter,
+                                "chat",
+                            )
+                            .await
+                        }
+                        "responses" => ai_responses::send(&params, &messages).await.map(|_| ()),
+                        "agent" | "responses_agent" => {
+                            if route == "responses_agent" {
+                                params.api_variant = Some("responses".to_string());
+                            }
+                            send_chat_with_tools(&params, &[], &[]).await.map(|_| ())
+                        }
+                        "connection" => test_connection(
+                            &settings.provider,
+                            params.model,
+                            params.api_key,
+                            params.endpoints,
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        "models" | "ollama_models" => fetch_models_for(
+                            &settings.provider,
+                            params.api_key,
+                            params.endpoints,
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        "ollama_metadata" => enrich_ollama_models(
+                            &ai_http_client()?,
+                            &base,
+                            &serde_json::json!({ "models": [] }),
+                            None,
+                        )
+                        .await
+                        .map(|_| ()),
+                        "post_effect" | "post_effect_responses" => call_post_effect_api(
+                            &settings,
+                            params.api_key,
+                            "test system prompt",
+                            None,
+                            "test author content",
+                        )
+                        .await
+                        .map(|_| ()),
+                        _ => unreachable!(),
+                    }
+                },
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn product_http_clients_set_no_redirect_policy() -> anyhow::Result<()> {
+        // Tests (including inline cfg(test) modules and *_tests.rs) and derived
+        // target output are excluded. Semantic downloads intentionally follow redirects.
+        const INCLUDED_CRATES: &[&str] =
+            &["grimodex-ai", "grimodex-post-effect", "grimodex-license"];
+        const EXCLUDED_DIRS: &[&str] = &["tests", "target", "grimodex-semantic"];
+
+        fn scan_sources(dir: &Path) -> anyhow::Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if path.is_dir() && !EXCLUDED_DIRS.contains(&name) {
+                    scan_sources(&path)?;
+                } else if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+                    let file = fs::read_to_string(&path)?;
+                    let mut product = String::new();
+                    let mut lines = file.lines().peekable();
+                    while let Some(line) = lines.next() {
+                        // These crates keep inline test modules at the end of the file.
+                        if line.trim() == "#[cfg(test)]"
+                            && lines.peek().is_some_and(|next| {
+                                let next = next.trim();
+                                next.starts_with("mod ") && next.ends_with('{')
+                            })
+                        {
+                            break;
+                        }
+                        product.extend(
+                            line.split("//")
+                                .next()
+                                .unwrap_or_default()
+                                .chars()
+                                .filter(|c| !c.is_whitespace()),
+                        );
+                    }
+                    assert!(!product.contains("Client::new"), "{}", path.display());
+                    for constructor in product.split("Client::builder()").skip(1) {
+                        let statement = constructor.split(';').next().unwrap_or_default();
+                        let (chain, _) = statement.split_once(".build()").unwrap_or_else(|| {
+                            panic!("unrecognized builder in {}", path.display())
+                        });
+                        assert!(
+                            chain.contains(".redirect(reqwest::redirect::Policy::none())"),
+                            "missing no-redirect policy in {}",
+                            path.display(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for name in INCLUDED_CRATES {
+            scan_sources(&manifest.join("..").join(name).join("src"))?;
+        }
+        Ok(())
+    }
+
     fn assert_anthropic_request_observes_exact_body(
         params: &ChatParams<'_>,
         body: &serde_json::Value,
@@ -8613,7 +9165,7 @@ mod tests {
         let url = format!("http://{}/v1/models", listener.local_addr()?);
         for key in ["", "   ", "\n\t"] {
             let models =
-                super::anthropic_models_or_fallback(&reqwest::Client::new(), &url, key).await;
+                super::anthropic_models_or_fallback(&reqwest::Client::new(), &url, key).await?;
             assert_eq!(models.len(), super::anthropic_fallback_models().len());
             assert_eq!(models[0].id, "claude-fable-5-1");
         }
@@ -8636,7 +9188,7 @@ mod tests {
         .await?;
         let models =
             super::anthropic_models_or_fallback(&reqwest::Client::new(), &url, " sk-ant-test\n")
-                .await;
+                .await?;
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["claude-opus-9", "claude-sonnet-9"]);
         let heads = server.await?;
@@ -8665,7 +9217,7 @@ mod tests {
             let (url, server) = spawn_anthropic_models_server(vec![(status, body.clone())]).await?;
             let models =
                 super::anthropic_models_or_fallback(&reqwest::Client::new(), &url, "sk-ant-test")
-                    .await;
+                    .await?;
             server.await?;
             let ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
             let expected: Vec<String> = super::anthropic_fallback_models()
@@ -8679,7 +9231,8 @@ mod tests {
         let url = format!("http://{}/v1/models", listener.local_addr()?);
         drop(listener);
         let models =
-            super::anthropic_models_or_fallback(&super::anthropic_models_client(), &url, "k").await;
+            super::anthropic_models_or_fallback(&super::anthropic_models_client()?, &url, "k")
+                .await?;
         assert_eq!(models.len(), super::anthropic_fallback_models().len());
         Ok(())
     }
@@ -8732,11 +9285,12 @@ mod tests {
             .await
             .unwrap();
         });
-        let models =
-            super::anthropic_models_or_fallback(&super::anthropic_models_client(), &url, "sk-ant")
-                .await;
+        let error =
+            super::anthropic_models_or_fallback(&super::anthropic_models_client()?, &url, "sk-ant")
+                .await
+                .expect_err("redirect must fail");
         redirecting.await?;
-        assert_eq!(models.len(), super::anthropic_fallback_models().len());
+        assert!(error.to_string().contains("HTTP 302"));
         assert!(
             tokio::time::timeout(Duration::from_millis(200), other.accept())
                 .await

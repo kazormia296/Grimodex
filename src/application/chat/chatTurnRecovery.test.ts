@@ -3,6 +3,12 @@ import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
 import type { ChatState } from "./chatStoreTypes";
 import { createTurnRecovery } from "./chatTurnRecovery";
+import { createChatTurnRuntime } from "./chatTurnRuntime";
+import {
+  createTurnControl,
+  createTurnRequest,
+} from "@/features/chat/turn/turnCoordinator";
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 
 describe("createTurnRecovery", () => {
   it("persists the captured completed turn and retains its retry callback", async () => {
@@ -95,4 +101,322 @@ describe("createTurnRecovery", () => {
     });
     expect(retry).toHaveBeenCalledOnce();
   });
+});
+
+function setupAgentRunRecovery(recorded = true) {
+  const runtime = createChatTurnRuntime();
+  const sessionId = "session-1";
+  const userMessage = {
+    id: "user-1",
+    sessionId,
+    role: "user",
+    content: "hello",
+    createdAt: "1",
+  } as ChatMessage;
+  const assistantMessage = {
+    id: "assistant-1",
+    sessionId,
+    role: "assistant",
+    content: "answer",
+    createdAt: "2",
+  } as ChatMessage;
+  const events: string[] = [];
+  const agentRun = {
+    start: vi.fn(async () => {}),
+    recorded: vi.fn(() => recorded),
+    finalizing: vi.fn(async (word: string) => {
+      await Promise.resolve();
+      events.push(`finalizing:${word}`);
+    }),
+    finalized: vi.fn(async () => {
+      events.push("finalized");
+    }),
+    closed: vi.fn(async (word: string) => {
+      events.push(`closed:${word}`);
+    }),
+  };
+  const chatApi = {
+    addMessage: vi.fn(async () => {
+      events.push("save user");
+      return userMessage;
+    }),
+    getSessionForProject: vi.fn(),
+    generateSessionTitle: vi.fn(),
+    saveMessagePrompt: vi.fn(),
+    updateSessionTitleIfAutomatic: vi.fn(),
+  };
+  const get = vi.fn(
+    () =>
+      ({
+        sessions: [],
+        messages: [userMessage, assistantMessage],
+      }) as unknown as ChatState,
+  );
+  const set = vi.fn();
+  const getSessionId = () => sessionId;
+  const debugLog = { error: vi.fn(), warn: vi.fn() };
+  const assistantRow = {
+    reserved: true,
+    before: vi.fn(),
+    observeText: vi.fn(),
+    persist: vi.fn(async () => {
+      events.push("save assistant");
+    }),
+    finalizeAfterFailure: vi.fn(),
+    settleAbandoned: vi.fn(),
+  };
+  const recovery = createTurnRecovery({
+    runtime,
+    turnId: "turn-1",
+    workspaceIdentity: null,
+    projectId: "project-1",
+    userMessage,
+    content: userMessage.content,
+    chatApi,
+    get,
+    set,
+    getSessionId,
+    isCapturedWorkspaceCurrent: () => true,
+    isCapturedProjectCurrent: () => true,
+    isCurrentTurn: () => true,
+    isAborted: () => false,
+    transportStarted: () => true,
+    isAgentPath: true,
+    transport: "http",
+    chatScope: "project",
+    scopeAnchorId: null,
+    assistantMessage,
+    getObservedResponseText: () => assistantMessage.content,
+    model: "model-1",
+    routeModel: undefined,
+    isAiFeatureBlockedByPolicy: () => false,
+    isWriteRestrictedByLicense: () => false,
+    classifyError: () => "unknown",
+    aiFailureToastText: String,
+    toast: { error: vi.fn(), warning: vi.fn() },
+    i18next: { t: (key) => key },
+    debugLog,
+    errorDetail: String,
+    agentRun,
+  });
+  const persistCompletedTurn = vi.fn(recovery.persistCompletedTurn);
+  const sendControl = createTurnControl({
+    request: createTurnRequest({
+      requestId: "turn-1",
+      workspace: null,
+      projectId: "project-1",
+      sceneId: null,
+      sessionId,
+      scope: "project",
+      scopeAnchorId: null,
+      routeAuthorityKey: null,
+    }),
+    surface: "chat",
+    userMessageId: userMessage.id,
+    assistantMessageId: assistantMessage.id,
+    transport: "http",
+  });
+  const stoppedArgs = (stopCause: ChatStopCause | undefined) => ({
+    canFinalize: () => true,
+    get,
+    set,
+    assistantMessageId: assistantMessage.id,
+    getSessionId,
+    userMessage,
+    content: userMessage.content,
+    getPromptSnapshot: () => "",
+    getSystemPrompt: () => "",
+    getLayers: () => [],
+    getTokenCount: () => null,
+    getModel: () => "model-1",
+    route: null,
+    chatApi,
+    assistantRow,
+    persistCompletedTurn,
+    commitAssistantReplacement: vi.fn(async () => {}),
+    turnCoordinator: { transition: vi.fn(() => true) },
+    sendControl,
+    debugLog,
+    errorDetail: String,
+    agentRun,
+    getStopCause: () => stopCause,
+  });
+  return {
+    recovery,
+    runtime,
+    sessionId,
+    assistantMessage,
+    events,
+    agentRun,
+    assistantRow,
+    chatApi,
+    stoppedArgs,
+  };
+}
+
+describe("AgentRun recovery hooks", () => {
+  it("brackets completed agent persistence with finalizing and finalized", async () => {
+    const { recovery, sessionId, assistantMessage, assistantRow, events } =
+      setupAgentRunRecovery();
+    await recovery.persistAgentTurn({
+      sessionId,
+      assistantRow,
+      lastMessage: assistantMessage,
+      terminalWord: "completed",
+      promptSnapshot: "",
+      layers: [],
+      totalTokens: null,
+      model: null,
+      route: null,
+      agentModel: undefined,
+      agentTokensIn: null,
+      agentTokensOut: null,
+      metadata: "{}",
+      outputTruncated: false,
+      commitAssistantReplacement: async () => {},
+      finalize: async () => {},
+    });
+
+    expect(events).toEqual([
+      "finalizing:completed",
+      "save user",
+      "save assistant",
+      "finalized",
+    ]);
+  });
+
+  it("finalizes only after a retained retry saves successfully", async () => {
+    const { recovery, runtime, sessionId, events } = setupAgentRunRecovery();
+    const retry = vi.fn(async () => {
+      events.push("save");
+    });
+    retry.mockImplementationOnce(async () => {
+      events.push("save attempt");
+      throw new Error("storage unavailable");
+    });
+    await expect(
+      recovery.persistCompletedTurn({
+        retry,
+        sessionId,
+        terminalWord: "completed",
+      }),
+    ).rejects.toThrow("storage unavailable");
+    expect(events).toEqual(["finalizing:completed", "save attempt"]);
+    expect(runtime.hasPendingCompletedTurnPersistence()).toBe(true);
+
+    await runtime.retryPendingCompletedTurns();
+    expect(events).toEqual([
+      "finalizing:completed",
+      "save attempt",
+      "finalizing:completed",
+      "save",
+      "finalized",
+    ]);
+    expect(runtime.hasPendingCompletedTurnPersistence()).toBe(false);
+  });
+
+  it("persists when both save notifications reject", async () => {
+    const { recovery, runtime, sessionId, events, agentRun } =
+      setupAgentRunRecovery();
+    agentRun.finalizing.mockImplementationOnce(async (word) => {
+      events.push(`finalizing:${word}`);
+      throw new Error("notifier unavailable");
+    });
+    agentRun.finalized.mockImplementationOnce(async () => {
+      events.push("finalized");
+      throw new Error("notifier unavailable");
+    });
+
+    await recovery.persistCompletedTurn({
+      sessionId,
+      terminalWord: "completed",
+      retry: async () => {
+        events.push("save");
+      },
+    });
+    expect(events).toEqual(["finalizing:completed", "save", "finalized"]);
+    expect(runtime.hasPendingCompletedTurnPersistence()).toBe(false);
+  });
+
+  it("persists without a notification when the terminal word is absent", async () => {
+    const { recovery, sessionId, events } = setupAgentRunRecovery();
+    await recovery.persistCompletedTurn({
+      sessionId,
+      retry: async () => {
+        events.push("save");
+      },
+    });
+    expect(events).toEqual(["save"]);
+  });
+
+  const switching = [
+    "project_switch",
+    "workspace_switch",
+    "window_close",
+  ] as const;
+  it.each(switching)(
+    "closes a recorded %s without saving rows",
+    async (cause) => {
+      const { recovery, events, stoppedArgs } = setupAgentRunRecovery();
+      const args = stoppedArgs(cause);
+      expect(await recovery.finalizeStoppedAgentTurnAfterTransport(args)).toBe(
+        true,
+      );
+      expect(events).toEqual([`closed:${cause}`]);
+      expect(args.persistCompletedTurn).not.toHaveBeenCalled();
+      expect(args.assistantRow.persist).not.toHaveBeenCalled();
+      expect(args.commitAssistantReplacement).not.toHaveBeenCalled();
+      expect(args.get).not.toHaveBeenCalled();
+      expect(args.set).not.toHaveBeenCalled();
+      expect(args.turnCoordinator.transition).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps a recorded switch handled when closed rejects", async () => {
+    const { recovery, events, agentRun, stoppedArgs } = setupAgentRunRecovery();
+    agentRun.closed.mockRejectedValueOnce(new Error("notifier unavailable"));
+    const args = stoppedArgs("project_switch");
+    expect(await recovery.finalizeStoppedAgentTurnAfterTransport(args)).toBe(
+      true,
+    );
+    expect(agentRun.closed).toHaveBeenCalledWith("project_switch");
+    expect(events).toEqual([]);
+    expect(args.persistCompletedTurn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "author_stop",
+      ["finalizing:author_stop", "save user", "save assistant", "finalized"],
+    ],
+    [undefined, ["save user", "save assistant", "closed:abandoned"]],
+  ] as const)(
+    "停止理由が %s の回では既存の行を保存し、対応する通知を送る",
+    async (cause, expected) => {
+      const { recovery, events, stoppedArgs } = setupAgentRunRecovery();
+      expect(
+        await recovery.finalizeStoppedAgentTurnAfterTransport(
+          stoppedArgs(cause),
+        ),
+      ).toBe(true);
+      expect(events).toEqual(expected);
+    },
+  );
+
+  it.each(switching)(
+    "記録を確認できない %s の回では既存の行を保存し、切替の語で閉じる",
+    async (cause) => {
+      const { recovery, events, stoppedArgs } = setupAgentRunRecovery(false);
+      expect(
+        await recovery.finalizeStoppedAgentTurnAfterTransport(
+          stoppedArgs(cause),
+        ),
+      ).toBe(true);
+      expect(events).toEqual([
+        "save user",
+        "save assistant",
+        `closed:${cause}`,
+      ]);
+    },
+  );
 });

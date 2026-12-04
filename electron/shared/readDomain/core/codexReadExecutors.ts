@@ -1,4 +1,5 @@
 import type { CoreCodexReadContext } from "../../mastraRead/ports.js";
+import { listCodexTags } from "./codexTagTools.js";
 import {
   findRelatedEntries,
   listCodexByType,
@@ -17,6 +18,7 @@ import type { CoreReadExecutor } from "./toolResult.js";
 export const CODEX_READ_TOOL_NAMES = [
   "search_codex",
   "list_codex_by_type",
+  "list_codex_tags",
   "search_codex_by_tags",
   "find_related_entries",
 ] as const;
@@ -35,6 +37,7 @@ export function createCodexReadExecutors(
   return Object.freeze({
     search_codex: (params) => searchCodex(ctx, params),
     list_codex_by_type: (params) => listCodexByType(ctx, params),
+    list_codex_tags: (params) => listCodexTags(ctx, params),
     search_codex_by_tags: (params) => searchCodexByTags(ctx, params),
     find_related_entries: (params) => findRelatedEntries(ctx, params),
   });

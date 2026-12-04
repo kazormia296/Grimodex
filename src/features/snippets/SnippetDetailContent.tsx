@@ -136,6 +136,10 @@ export function SnippetDetailContent({
   const titleDirtyRef = useRef(false);
   const contentDirtyRef = useRef(false);
   const loadedVersionRef = useRef(snippet.version);
+  /** loadedVersionRef の版で保存されている題。 */
+  const savedTitleRef = useRef(snippet.title);
+  /** 保存された本文を詳細欄が持っているか。editor を作った後に設定する。 */
+  const holdsBodyRef = useRef<(content: string) => boolean>(() => false);
   const editGenerationRef = useRef(0);
   const editorInstanceIdRef = useRef(createEditorInstanceId("snippet-mini"));
   const scheduleAutoSaveRef = useRef<() => void>(() => {});
@@ -174,15 +178,28 @@ export function SnippetDetailContent({
     let active = true;
     const handlePeerSave = (binding: LoadedEditorBinding) => {
       if (binding.kind === "snippet" && binding.id === snippet.id) {
+        const latest = useSnippetStore
+          .getState()
+          .entries.find((candidate) => candidate.id === snippet.id);
         // A peer title save is not part of the rich-text live-content channel.
         // Adopt it only when this instance has no local title draft. If both
         // editors changed the title, retain our OCC base so the next save
         // conflicts instead of silently overwriting either value.
-        if (titleDirtyRef.current) return;
-        const latest = useSnippetStore
-          .getState()
-          .entries.find((candidate) => candidate.id === snippet.id);
+        if (titleDirtyRef.current) {
+          // 相手が 1 回保存しただけで題が同じなら、版だけを進める（中央の本文の保存）。
+          // 詳細欄が保存後の本文を持たない時は進めない。後の本文の保存が消すため。
+          if (
+            latest?.version === binding.loadedVersion &&
+            binding.loadedVersion === loadedVersionRef.current + 1 &&
+            latest.title === savedTitleRef.current &&
+            holdsBodyRef.current(latest.content)
+          ) {
+            loadedVersionRef.current = binding.loadedVersion;
+          }
+          return;
+        }
         if (latest && latest.version >= binding.loadedVersion) {
+          savedTitleRef.current = latest.title;
           titleRef.current = latest.title;
           setTitle(latest.title);
           loadedVersionRef.current = Math.max(
@@ -204,6 +221,7 @@ export function SnippetDetailContent({
             ) {
               return;
             }
+            savedTitleRef.current = persisted.title;
             titleRef.current = persisted.title;
             setTitle(persisted.title);
             loadedVersionRef.current = Math.max(
@@ -302,6 +320,13 @@ export function SnippetDetailContent({
     [timelapseInstanceKey],
   );
 
+  holdsBodyRef.current = (content) => {
+    const saved = readDetailContent(content);
+    if (!editor || editor.isDestroyed || !saved.readable) return false;
+    if (!saved.content) return editor.isEmpty;
+    return editor.state.doc.eq(editor.schema.nodeFromJSON(saved.content));
+  };
+
   useEffect(() => {
     if (seenExternalReloadRef.current === externalReloadNonce) return;
     seenExternalReloadRef.current = externalReloadNonce;
@@ -315,6 +340,7 @@ export function SnippetDetailContent({
         }
         if (cancelled) return;
         loadedVersionRef.current = latest.version;
+        savedTitleRef.current = latest.title;
         titleRef.current = latest.title;
         titleDirtyRef.current = false;
         contentDirtyRef.current = false;
@@ -383,6 +409,7 @@ export function SnippetDetailContent({
   // fires for in-place title/content prop refreshes.
   useEffect(() => {
     loadedVersionRef.current = snippet.version;
+    savedTitleRef.current = snippet.title;
     setTitle(snippet.title);
     isApplyingExternalUpdate.current = true;
     try {
@@ -496,9 +523,10 @@ export function SnippetDetailContent({
           })
         : undefined;
       let outcome: Awaited<ReturnType<typeof onSave>>;
+      const baseVersion = loadedVersionRef.current;
       try {
         outcome = await onSave(snippetId, data, {
-          baseVersion: loadedVersionRef.current,
+          baseVersion,
           ...(loadedTimelapseAuthorityRef.current?.document
             ? {
                 timelapseDocument:
@@ -523,7 +551,8 @@ export function SnippetDetailContent({
         kind: "snippet",
         id: snippetId,
         loadedVersion: outcome.version,
-      });
+      }, undefined, undefined, saveContent ? undefined : baseVersion);
+      if (saveTitle) savedTitleRef.current = titleSnapshot;
       if (saveTitle && titleRef.current.trim() === titleSnapshot) {
         titleDirtyRef.current = false;
       }
@@ -597,6 +626,7 @@ export function SnippetDetailContent({
       throw new Error(`Snippet '${snippet.id}' no longer exists`);
     }
     loadedVersionRef.current = latest.version;
+    savedTitleRef.current = latest.title;
     resumeAutoSave();
     scheduleAutoSave();
     await flushAutoSave();
@@ -617,7 +647,8 @@ export function SnippetDetailContent({
   function handleInsertAtCursor() {
     // 読めない原文は本文へ挿し込めない（文字のまま入ってしまう）。
     if (unreadableRef.current) return;
-    const content = editor?.getHTML() ?? snippet.content;
+    // 保存形式の HTML（<p> のタグ）ではなく doc の JSON を渡す。読むのは store 側。
+    const content = editor ? JSON.stringify(editor.getJSON()) : snippet.content;
     const source = (snippet.contentSource as "ai" | "human") ?? "human";
     const success = insertFromSnippet(
       snippet.id,

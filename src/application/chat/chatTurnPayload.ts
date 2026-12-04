@@ -9,6 +9,8 @@ import {
   TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
 } from "@/features/ai-context/finalizeTurnPayload";
 import {
+  contextWindowUsageFromError,
+  contextWindowUsageFromTurnPayloadUsage,
   createContextWindowUsage,
   type ContextWindowUsage,
 } from "@/features/ai-context/contextWindowUsage";
@@ -27,9 +29,17 @@ import {
   renderAgentConversationPayloads,
   renderAgentToolPayloads,
 } from "@/features/chat/turn/renderAgentPayload";
-import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import {
+  resolvedChatTurnRouteAuthorityKey,
+  type ResolvedChatTurnRoute,
+} from "@/features/chat/turn/resolveTurnRoute";
 
-export { TURN_PAYLOAD_SAFETY_MARGIN_TOKENS };
+export { buildAgentPayloadMessages } from "./chatAgentPayloadMessages";
+export {
+  contextWindowUsageFromError,
+  stripToolProtocol,
+  TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
+};
 
 /**
  * 会話履歴を CLI に渡す単一プロンプトに平坦化する。
@@ -241,6 +251,58 @@ export function materializeSystemDeliverySnapshot(
   return finalized.systemDelivery.kind === "plain"
     ? finalized.systemDelivery.text
     : finalized.systemDelivery.blocks.map((block) => block.text).join("");
+}
+
+export function finalizeConversationTurnPayload(input: {
+  route: ResolvedChatTurnRoute;
+  transport: ResolvedChatTurnRoute["transport"];
+  fallbackSystemPrompt: string;
+  cacheSegments?: string[];
+  volatileTail?: string;
+  messages: { role: string; content: string }[];
+}) {
+  const { route, transport, fallbackSystemPrompt, messages } = input;
+  return transport === "cli-exec"
+    ? finalizeTurnPayload(
+        {
+          route,
+          system: { fallback: "" },
+          messages: [],
+          renderedToolPayloads: [flattenMessagesForCli(messages)],
+          envelopeTokens: 0,
+          safetyMarginTokens: TURN_PAYLOAD_SAFETY_MARGIN_TOKENS,
+        },
+        countTokens,
+      )
+    : finalizeChatTurnPayload({
+        route,
+        fallbackSystemPrompt:
+          fallbackSystemPrompt ||
+          messages
+            .filter((message) => message.role === "system")
+            .map((message) => message.content)
+            .join("\n"),
+        cacheSegments: input.cacheSegments,
+        volatileTail: input.volatileTail,
+        messages,
+      });
+}
+
+export function finalizedChatTurnContextFields(
+  finalized: ReturnType<typeof finalizeChatTurnPayload>,
+  turnRoute: ResolvedChatTurnRoute | null,
+) {
+  return {
+    contextTokenCount: finalized.usage.inputTokens,
+    contextWindowUsage: contextWindowUsageFromTurnPayloadUsage(finalized.usage),
+    contextWindowSize: finalized.route.contextWindow,
+    contextModel: finalized.route.model,
+    contextProvider: finalized.route.provider,
+    contextRouteAuthorityKey: resolvedChatTurnRouteAuthorityKey(turnRoute),
+    ...(finalized.cacheDowngradeReason === "budget"
+      ? { cacheInvalidatedReason: "budget" as const }
+      : {}),
+  };
 }
 
 export function snapshotInputTokenRoute(

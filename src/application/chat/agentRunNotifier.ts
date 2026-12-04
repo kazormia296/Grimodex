@@ -1,0 +1,320 @@
+import {
+  parseAgentRunNotifyRequest,
+  type AgentRunNotifyRequest,
+  type AgentRunNotifyResponse,
+} from "@/../electron/shared/agentRunLifecycleWire";
+import {
+  AGENT_RUN_STOP_WORD_TABLE,
+  type AgentRunStopWord,
+} from "@/../electron/shared/agentRunStopReason";
+import { isAgentRunNotifyStatus } from "@/lib/agentRunNotifyApi";
+
+type StartRequest = Extract<AgentRunNotifyRequest, { event: "start" }>;
+type FinalizingWord = Extract<
+  AgentRunNotifyRequest,
+  { event: "finalizing" }
+>["word"];
+type Turn = Omit<StartRequest, "event" | "expectedWorkspacePath">;
+type Status = AgentRunNotifyResponse["status"];
+type Event = AgentRunNotifyRequest["event"];
+type Scope = Pick<
+  StartRequest,
+  "operationId" | "projectId" | "expectedWorkspacePath"
+>;
+type TerminalEvent = Exclude<Event, "start">;
+type TerminalFields = {
+  [Kind in TerminalEvent]: Omit<
+    Extract<AgentRunNotifyRequest, { event: Kind }>,
+    keyof Scope
+  >;
+}[TerminalEvent];
+
+// 暫定の待ち上限。開始・保存に見える遅延を測ってから確定する。
+const DEFAULT_WAIT_MS = { start: 2_000, terminal: 3_000 } as const;
+const TERMINAL_RETRY_TTL_MS = 5 * 60_000;
+
+type Deps = {
+  enabled: boolean;
+  notify(request: AgentRunNotifyRequest): Promise<Status | "error">;
+  workspacePath(): string;
+  waitMs?: { start: number; terminal: number };
+};
+
+export type TurnNotifier = {
+  recorded(): boolean;
+  finalizing(word: FinalizingWord): Promise<void>;
+  finalized(): Promise<void>;
+  closed(word: AgentRunStopWord): Promise<void>;
+};
+
+type PendingTerminal = {
+  expiresAt: number;
+  claimed: boolean;
+  retry(): Promise<void>;
+};
+
+type Session = {
+  tail?: Promise<void>;
+  startTail?: Promise<void>;
+  terminals: Set<PendingTerminal>;
+};
+
+const noop = async () => {};
+
+async function waitFor<T>(
+  task: Promise<T>,
+  ms: number,
+): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      task,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, ms, undefined);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function createAgentRunNotifier({
+  enabled,
+  notify,
+  workspacePath,
+  waitMs = DEFAULT_WAIT_MS,
+}: Deps) {
+  const sessions = new Map<string, Session>();
+
+  function forgetIdleSession(id: string, session: Session) {
+    if (
+      !session.tail &&
+      session.terminals.size === 0 &&
+      sessions.get(id) === session
+    ) {
+      sessions.delete(id);
+    }
+  }
+
+  function expireTerminals() {
+    const now = Date.now();
+    for (const [id, session] of sessions) {
+      for (const terminal of session.terminals) {
+        if (terminal.expiresAt <= now) session.terminals.delete(terminal);
+      }
+      forgetIdleSession(id, session);
+    }
+  }
+
+  async function send(
+    request: AgentRunNotifyRequest,
+  ): Promise<Status | undefined> {
+    try {
+      const status = await notify(request);
+      if (isAgentRunNotifyStatus(status)) return status;
+    } catch {
+      // An unknown outcome still allows the terminal notifications to run.
+    }
+  }
+
+  return {
+    forTurn(turn: Turn): TurnNotifier & {
+      start(): Promise<void>;
+      closeUnconfirmed(word?: AgentRunStopWord): Promise<void>;
+    } {
+      if (!enabled) {
+        return {
+          start: noop,
+          recorded: () => false,
+          finalizing: noop,
+          finalized: noop,
+          closed: noop,
+          closeUnconfirmed: noop,
+        };
+      }
+      expireTerminals();
+
+      const {
+        operationId,
+        projectId,
+        chatSessionId,
+        userMessageId,
+        userMessage,
+        w0,
+        assistantMessageId,
+        provider,
+        model,
+        endpointId,
+      } = turn;
+      const calls: Partial<Record<Event, Promise<void>>> = {};
+      let scope: Scope | undefined;
+      let startResult: Status | undefined;
+      let finalizingSent = false;
+      let stopped = false;
+      let turnTail: Promise<void> | undefined;
+
+      function getSession() {
+        const session = sessions.get(chatSessionId) ?? {
+          terminals: new Set<PendingTerminal>(),
+        };
+        sessions.set(chatSessionId, session);
+        return session;
+      }
+
+      function queue<T>(session: Session, event: Event, run: () => Promise<T>) {
+        const previous = session.tail;
+        const previousStart = session.startTail;
+        const previousForTurn = turnTail;
+        const beforeStart = event === "start" ? [...session.terminals] : [];
+        const task = Promise.resolve()
+          .then(async () => {
+            if (event === "start") {
+              await previousStart;
+              if (previous && previous !== previousStart) {
+                await waitFor(previous, waitMs.start);
+              }
+              const retained = beforeStart.filter((terminal) =>
+                session.terminals.has(terminal),
+              );
+              // Claim queued terminals before awaiting a retry so their initial queue jobs cannot overtake it.
+              for (const terminal of retained) terminal.claimed = true;
+              for (const terminal of retained) await terminal.retry();
+            } else {
+              await previous;
+              if (previousForTurn !== previous) await previousForTurn;
+            }
+            return run();
+          })
+          .catch(() => undefined);
+        const tail = task.then(() => {
+          if (session.startTail === tail) session.startTail = undefined;
+          if (session.tail === tail) session.tail = undefined;
+          forgetIdleSession(chatSessionId, session);
+        });
+        session.tail = turnTail = tail;
+        if (event === "start") session.startTail = tail;
+        return task;
+      }
+
+      function terminal(fields: TerminalFields): Promise<void> {
+        expireTerminals();
+        const { event } = fields;
+        if (
+          !calls.start ||
+          !scope ||
+          (event === "finalized" && !calls.finalizing)
+        ) {
+          return noop();
+        }
+        if (calls[event]) return calls[event];
+        const parsed = parseAgentRunNotifyRequest({ ...scope, ...fields });
+        if (!parsed.ok) return (calls[event] = noop());
+
+        const session = getSession();
+        const request = parsed.value;
+        let sent = false;
+        const pending: PendingTerminal = {
+          expiresAt: Date.now() + TERMINAL_RETRY_TTL_MS,
+          claimed: false,
+          retry: () => transmit(true),
+        };
+
+        async function transmit(replay: boolean) {
+          await calls.start;
+          if (replay ? !session.terminals.has(pending) : pending.claimed)
+            return;
+          if (stopped || (event === "finalized" && !finalizingSent)) {
+            session.terminals.delete(pending);
+            return;
+          }
+          const first = !sent;
+          sent = true;
+          if (event === "finalizing") finalizingSent = true;
+          const actual = send(request).then((status) => {
+            if (status !== undefined) session.terminals.delete(pending);
+            if (
+              first &&
+              event === "finalizing" &&
+              (status === "interrupted" || status === "unrecorded")
+            ) {
+              stopped = true;
+            }
+            forgetIdleSession(chatSessionId, session);
+          });
+          await waitFor(actual, replay ? waitMs.start : waitMs.terminal);
+        }
+
+        session.terminals.add(pending);
+        return (calls[event] = waitFor(
+          queue(session, event, () => transmit(false)),
+          waitMs.terminal,
+        ).then(() => undefined));
+      }
+
+      return {
+        start() {
+          expireTerminals();
+          if (calls.start) return calls.start;
+          try {
+            scope = {
+              operationId,
+              projectId,
+              expectedWorkspacePath: workspacePath(),
+            };
+          } catch {
+            return (calls.start = noop());
+          }
+          const request: StartRequest = {
+            ...scope,
+            event: "start",
+            chatSessionId,
+            userMessageId,
+            userMessage,
+            w0,
+            assistantMessageId,
+            ...(provider == null ? {} : { provider }),
+            ...(model == null ? {} : { model }),
+            ...(endpointId == null ? {} : { endpointId }),
+          };
+          return (calls.start = waitFor(
+            queue(getSession(), "start", async () => {
+              const parsed = parseAgentRunNotifyRequest(request);
+              if (!parsed.ok) {
+                stopped = true;
+                return;
+              }
+              const status = await waitFor(send(parsed.value), waitMs.start);
+              if (status !== undefined && status !== "recorded") stopped = true;
+              return status;
+            }),
+            waitMs.start,
+          ).then((status) => {
+            startResult = status;
+          }));
+        },
+        recorded: () => startResult === "recorded",
+        finalizing: (word) =>
+          terminal({
+            event: "finalizing",
+            assistantMessageId,
+            word,
+          }),
+        finalized: () => terminal({ event: "finalized" }),
+        closed: (word) => terminal({ event: "closed", word }),
+        closeUnconfirmed(word) {
+          // 保存・放棄の出口で終端を送った回は、その経路に再送も任せる。
+          if (
+            !word ||
+            AGENT_RUN_STOP_WORD_TABLE[word]?.kind !== "interrupt" ||
+            startResult !== undefined ||
+            calls.finalizing ||
+            calls.closed
+          ) {
+            return noop();
+          }
+          return terminal({ event: "closed", word });
+        },
+      };
+    },
+  };
+}

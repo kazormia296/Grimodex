@@ -16,7 +16,7 @@ export type CodexMatchRow = Pick<
   CodexEntry,
   "id" | "name" | "type" | "aliases" | "excludedAliases"
 > &
-  Partial<Pick<CodexEntry, "readings">>;
+  Partial<Pick<CodexEntry, "readings" | "contextMode">>;
 
 export async function listCodexMatchTargets(
   projectId: string,
@@ -31,6 +31,7 @@ export async function listCodexMatchTargets(
       aliases: codexEntries.aliases,
       excludedAliases: codexEntries.excludedAliases,
       readings: codexEntries.readings,
+      contextMode: codexEntries.contextMode,
     })
     .from(codexEntries)
     .where(type ? and(scope, eq(codexEntries.type, type)) : scope);

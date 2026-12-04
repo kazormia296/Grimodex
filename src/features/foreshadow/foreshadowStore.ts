@@ -394,11 +394,12 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
     const undoPatch: typeof patch = {};
-    for (const key of Object.keys(patch) as (keyof typeof patch)[]) {
-      const v = (before as unknown as Record<string, unknown>)[key];
-      // @ts-expect-error narrow union not assignable here
-      undoPatch[key] = v ?? null;
-    }
+    const restoreField = <K extends keyof typeof undoPatch>(key: K) => {
+      const previous: (typeof undoPatch)[K] = before[key];
+      // 履歴では、保存前の行で欠けていた値も null として復元する。
+      undoPatch[key] = previous ?? (null as (typeof undoPatch)[K]);
+    };
+    (Object.keys(patch) as (keyof typeof patch)[]).forEach(restoreField);
 
     let updated: ForeshadowRow;
     try {

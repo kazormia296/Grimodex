@@ -34,8 +34,22 @@ export interface TextFragmentPayload {
 
 // 設計書 §16.2: Scene 削除のスナップショット。
 // 復元時は新 ID を発行し、folderHintId が現存しない場合はルートに戻す。
+/**
+ * ゴミ箱の記録に残す Editor の付箋。持ち主を復元する時に、Native が新しい
+ * 持ち主の付箋として作り直す。どの持ち主のものかは記録そのものが決める。
+ */
+export interface TrashStickyPayload {
+  body: string;
+  paletteId: string;
+  colorSlot: number;
+  inlineOffset: number;
+  blockOffset: number;
+  zIndex: number;
+}
+
 export interface ScenePayload {
   originalId: string;
+  stickies?: TrashStickyPayload[];
   title: string;
   body: string; // ProseMirror JSON を JSON.stringify したもの
   /** unplacedBeatsDoc (JSON 配列) を生のまま保持 */
@@ -56,10 +70,41 @@ export interface ScenePayload {
   charCount: number;
 }
 
+/**
+ * 削除の前に読んだ Codex のフェーズ 1 件（DR-M2R-19 の先行段階）。
+ * `codex_entry_phases` の行を camelCase のまま全列写し、フェーズごとの値を足す。
+ * `contextModeOverride` は AI に渡す範囲を決める列なので、復元は落とさない。
+ * 列が足されても黙って落ちないよう、画面は行をそのまま写す（Native 側に列の網羅試験がある）。
+ */
+export interface TrashCodexPhasePayload {
+  id: string;
+  entryId: string;
+  anchorNodeId: string | null;
+  label: string;
+  summaryOverride: string | null;
+  contentOverride: string | null;
+  contextModeOverride: string | null;
+  createdAt: string;
+  updatedAt: string;
+  version: number;
+  detailOverrides: { definitionId: string; value: string | null }[];
+}
+
 // 設計書 §16.3: CodexEntry 削除のスナップショット。
 // fields/links は schema に存在しないため Phase 4 では取り扱わない (空配列)。
 export interface CodexEntryPayload {
   originalId: string;
+  stickies?: TrashStickyPayload[];
+  /**
+   * 削除の前に読んだフェーズ（hidden を含む全列）。読めて 0 件なら空配列。
+   * 旧い記録（この欄の追加前）には無く、復元は今まで通りフェーズなしで戻す。
+   */
+  phases?: TrashCodexPhasePayload[];
+  /**
+   * フェーズの読み出しに失敗した。状態を確定できないため、戻す時は項目ごと hidden
+   * （AI に渡さない）にして、利用者に知らせる。
+   */
+  phasesUnreadable?: true;
   name: string;
   /** schema 上の type カラム (Codex 種別 slug) */
   category: string;
@@ -81,6 +126,7 @@ export interface CodexEntryPayload {
 // 設計書 §16.4: Snippet 削除のスナップショット。
 export interface SnippetPayload {
   originalId: string;
+  stickies?: TrashStickyPayload[];
   title: string;
   body: string;
   /** schema の tagsCache (JSON 文字列) を生で保持 */

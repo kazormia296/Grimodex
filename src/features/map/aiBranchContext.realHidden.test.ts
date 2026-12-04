@@ -34,8 +34,8 @@ import * as hiddenFromAi from "@/features/codex/context/codexHiddenFromAi";
 // sql.js）で通す（DR-MP4-43）。mock するのは AI へ出る境界（invokeSingleShotChat）と、試験環境で
 // 無関係な gate・使用量の記録だけ。chatApi・phaseApi・codexStore の読みは実物。
 //
-// 地図は場面を持たないので、base が hidden の項目に加えて、どれかの Phase で hidden の項目
-// （base は公開）も送らない。判定に失敗したら送らない（fail-closed）。各試験は、DR-MP4-43 の
+// 地図は場面を持たないので、送れる項目の base から種と pin を作る。不明な Phase override は
+// 項目を閉じる。判定に失敗したら送らない（fail-closed）。各試験は、DR-MP4-43 の
 // owner／lifecycle の行列（L1〜L9）に対応する。
 
 const h = vi.hoisted(() => ({ send: vi.fn() }));
@@ -48,6 +48,7 @@ vi.mock("@/features/ai-policy/policyGuard", async (importOriginal) => ({
     typeof import("@/features/ai-policy/policyGuard")
   >()),
   blockIfPolicyOff: () => false,
+  aiPolicyStopText: () => null,
 }));
 vi.mock("@/features/license/gate", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/license/gate")>()),
@@ -139,6 +140,12 @@ const E = {
   },
 } satisfies Record<string, Fx>;
 
+const HIDDEN_PHASE = {
+  label: "伏せたフェーズの名メイア",
+  summary: "伏せたフェーズの概要オルネ",
+  body: "伏せたフェーズの本文ルヴィ",
+};
+
 const NON_CODEX: AiBranchSeedSource[] = [
   { type: "scene", title: "第一場の題", body: "第一場のあらすじ" },
   { type: "sticky", title: "付箋の題" },
@@ -176,7 +183,9 @@ async function putPhase(
     id,
     entryId,
     anchorNodeId: null,
-    label: id,
+    label: mode === "hidden" ? HIDDEN_PHASE.label : id,
+    summaryOverride: mode === "hidden" ? HIDDEN_PHASE.summary : null,
+    contentOverride: mode === "hidden" ? pm(HIDDEN_PHASE.body) : null,
     contextModeOverride: mode,
     createdAt: now,
     updatedAt: now,
@@ -296,7 +305,7 @@ async function putAll(): Promise<void> {
 }
 
 describe("L1 入口と判定：seed・Spotlight の hidden（実物の判定・実物の DB 層）", () => {
-  it("base が hidden・Phase でだけ hidden の項目は、seed にも pin にも載らず、公開・suppress だけの Phase の項目は載る", async () => {
+  it("seed と pin には公開 base が載り、hidden Phase の label・概要・本文は載らない", async () => {
     await putAll();
     const all = (Object.values(E) as Fx[]).filter((e) => !e.project);
     for (const [i, e] of all.entries()) await pin(e.id, `pin-${i}`);
@@ -310,22 +319,25 @@ describe("L1 入口と判定：seed・Spotlight の hidden（実物の判定・�
     // 空振りの緑を避けるため、送信が実際に 1 回あることを先に確かめる。
     expect(h.send).toHaveBeenCalledTimes(1);
     const sent = sentText();
-    for (const hidden of [
-      E.baseHidden,
-      E.phaseHidden,
-      E.phaseHiddenBody,
-      E.phaseReleased,
-    ]) {
+    for (const hidden of [E.baseHidden, E.phaseReleased]) {
       expect(sent).not.toContain(hidden.id);
       expect(sent).not.toContain(hidden.name);
       if (hidden.summary) expect(sent).not.toContain(hidden.summary);
       if (hidden.body) expect(sent).not.toContain(hidden.body);
     }
-    for (const visible of [E.open, E.suppressOnly]) {
+    for (const secret of Object.values(HIDDEN_PHASE)) {
+      expect(sent).not.toContain(secret);
+    }
+    for (const visible of [
+      E.phaseHidden,
+      E.phaseHiddenBody,
+      E.open,
+      E.suppressOnly,
+    ]) {
       // seed（ユーザープロンプト）と pin（システムプロンプト）の両方に載る。
       const occurrences = sent.split(visible.name).length - 1;
       expect(occurrences).toBe(2);
-      expect(sent).toContain(visible.summary);
+      expect(sent).toContain(visible.summary || visible.body);
     }
     for (const s of NON_CODEX) expect(sent).toContain(s.title);
   });
@@ -387,10 +399,17 @@ describe("L1 入口と判定：seed・Spotlight の hidden（実物の判定・�
     }
   });
 
-  it("H2（listCodexIdsHiddenFromAi）が空を返しても、Phase でだけ hidden の項目は落ちる（広く隠す側）", async () => {
+  it("H2（listCodexIdsHiddenFromAi）が空を返しても、不明な Phase override の項目は落ちる", async () => {
     await put(E.phaseHidden);
     await put(E.open);
     await putPhase(E.phaseHidden.id, "phase-hide-1", "hidden");
+    const listPhases = phaseApi.listPhasesByEntryIds;
+    vi.spyOn(phaseApi, "listPhasesByEntryIds").mockImplementation(async (ids) =>
+      (await listPhases(ids)).map((phase) => ({
+        ...phase,
+        contextModeOverride: "unknown" as typeof phase.contextModeOverride,
+      })),
+    );
     vi.spyOn(hiddenFromAi, "listCodexIdsHiddenFromAi").mockResolvedValue(
       new Set(),
     );
@@ -419,7 +438,7 @@ describe("L1 入口と判定：seed・Spotlight の hidden（実物の判定・�
       body: r.summary,
       codexEntryId: r.id,
     }));
-    const spy = vi.spyOn(anyPhase, "listCodexIdsHiddenFromAiInAnyPhase");
+    const spy = vi.spyOn(anyPhase, "listCodexIdsClosedForAiWithoutScene");
     await run(seeds);
     expect(spy).toHaveBeenCalledTimes(1);
     const sent = sentText();
@@ -433,24 +452,16 @@ describe("L1 入口と判定：seed・Spotlight の hidden（実物の判定・�
 describe("L2 全部の種が除かれる・Codex が無い", () => {
   it("選んだ種が全部除かれたら、種なしで送信 1 回（中止しない）", async () => {
     await put(E.baseHidden);
-    await put(E.phaseHidden);
-    await putPhase(E.phaseHidden.id, "phase-hide-1", "hidden");
-    setCodexStore([
-      storeEntry(E.baseHidden, "mentioned"),
-      storeEntry(E.phaseHidden),
-    ]);
+    setCodexStore([storeEntry(E.baseHidden, "mentioned")]);
     const spy = generateSpy();
-    await run(
-      collectAiBranchSeeds(codexNodes(E.baseHidden, E.phaseHidden), [], []),
-    );
+    await run(collectAiBranchSeeds(codexNodes(E.baseHidden), [], []));
     expect(h.send).toHaveBeenCalledTimes(1);
     expect(firstCall(spy)[2]).toEqual([]);
     expect(sentText()).not.toContain(E.baseHidden.name);
-    expect(sentText()).not.toContain(E.phaseHidden.name);
   });
 
   it("Codex が 0 件（seed も pin も）なら、判定を呼ばず、失敗もせず、非 Codex の seed は順序どおり全部残る", async () => {
-    const spy = vi.spyOn(anyPhase, "listCodexIdsHiddenFromAiInAnyPhase");
+    const spy = vi.spyOn(anyPhase, "listCodexIdsClosedForAiWithoutScene");
     const gen = generateSpy();
     await run(NON_CODEX);
     expect(spy).not.toHaveBeenCalled();
@@ -511,7 +522,7 @@ describe("L3 判定の失敗は送らず中止（fail-closed）", () => {
   it("pin だけが Codex のときの判定の失敗も、送信 0 回", async () => {
     await put(E.open);
     await pin(E.open.id, "pin-open");
-    vi.spyOn(anyPhase, "listCodexIdsHiddenFromAiInAnyPhase").mockRejectedValue(
+    vi.spyOn(anyPhase, "listCodexIdsClosedForAiWithoutScene").mockRejectedValue(
       new Error("boom"),
     );
     await expect(run(NON_CODEX)).rejects.toBeInstanceOf(
@@ -530,7 +541,7 @@ describe("L3 判定の失敗は送らず中止（fail-closed）", () => {
 
   it("projectId が空なら、何も読まず、送信 0 回で reject する", async () => {
     const pins = vi.spyOn(chatApi, "listPinnedCodexEntries");
-    const judge = vi.spyOn(anyPhase, "listCodexIdsHiddenFromAiInAnyPhase");
+    const judge = vi.spyOn(anyPhase, "listCodexIdsClosedForAiWithoutScene");
     for (const projectId of ["", "   "]) {
       await expect(
         run(NON_CODEX, { authority: { ...AUTHORITY, projectId } }),
@@ -547,14 +558,15 @@ describe("L4 admission の閉鎖：authority の検査は判定の後・送信�
     await put(E.open);
     await pin(E.open.id, "pin-open");
     const order: string[] = [];
-    const real = anyPhase.listCodexIdsHiddenFromAiInAnyPhase;
-    vi.spyOn(anyPhase, "listCodexIdsHiddenFromAiInAnyPhase").mockImplementation(
-      async (input) => {
-        const out = await real(input);
-        order.push("judge");
-        return out;
-      },
-    );
+    const real = anyPhase.listCodexIdsClosedForAiWithoutScene;
+    vi.spyOn(
+      anyPhase,
+      "listCodexIdsClosedForAiWithoutScene",
+    ).mockImplementation(async (input) => {
+      const out = await real(input);
+      order.push("judge");
+      return out;
+    });
     h.send.mockImplementation(async () => {
       order.push("send");
       return { blocks: [{ type: "text", content: "[]" }], stopReason: "x" };
@@ -585,7 +597,10 @@ describe("L5 再入：各実行は自分の判定の後にだけ送り、判定�
       input: { entryIds: readonly string[] };
       resolve: (v: Set<string>) => void;
     }> = [];
-    vi.spyOn(anyPhase, "listCodexIdsHiddenFromAiInAnyPhase").mockImplementation(
+    vi.spyOn(
+      anyPhase,
+      "listCodexIdsClosedForAiWithoutScene",
+    ).mockImplementation(
       (input) =>
         new Promise<Set<string>>((resolve) => {
           calls.push({ input, resolve });
@@ -631,14 +646,15 @@ describe("L6 project の切替：判定の最中に切り替わっても、切�
     await put(E.open);
     setCodexStore([storeEntry(E.open)]);
     let switched = false;
-    const real = anyPhase.listCodexIdsHiddenFromAiInAnyPhase;
-    vi.spyOn(anyPhase, "listCodexIdsHiddenFromAiInAnyPhase").mockImplementation(
-      async (input) => {
-        const out = await real(input);
-        switched = true; // 判定の最中に project が切り替わった
-        return out;
-      },
-    );
+    const real = anyPhase.listCodexIdsClosedForAiWithoutScene;
+    vi.spyOn(
+      anyPhase,
+      "listCodexIdsClosedForAiWithoutScene",
+    ).mockImplementation(async (input) => {
+      const out = await real(input);
+      switched = true; // 判定の最中に project が切り替わった
+      return out;
+    });
     await expect(
       run(collectAiBranchSeeds(codexNodes(E.open), [], []), {
         assertAuthority: () => {
@@ -727,21 +743,14 @@ describe("L14 確認ダイアログの注記の判定：送信の直前の判定
     GHOST_ID,
   ];
 
-  it("Phase でだけ hidden・base が hidden・解除の Phase・DB に無い id・別 project は「送られない」、公開と suppress だけの Phase の項目は含まない", async () => {
+  it("送信から外す注記は base hidden・DB に無い id・別 project に付き、hidden Phase だけでは付かない", async () => {
     await putFixtures();
     const notSent = await listAiBranchCodexIdsNotSent({
       projectId: P1,
       entryIds: ALL_IDS(),
     });
     expect([...notSent].sort()).toEqual(
-      [
-        E.baseHidden.id,
-        E.phaseHidden.id,
-        E.phaseHiddenBody.id,
-        E.phaseReleased.id,
-        E.otherProject.id,
-        GHOST_ID,
-      ].sort(),
+      [E.baseHidden.id, E.phaseReleased.id, E.otherProject.id, GHOST_ID].sort(),
     );
     expect(notSent.has(E.open.id)).toBe(false);
     expect(notSent.has(E.suppressOnly.id)).toBe(false);
@@ -790,7 +799,7 @@ describe("L14 確認ダイアログの注記の判定：送信の直前の判定
   });
 
   it("id が 0 件なら DB を読まず空、projectId が空なら reject、DB の読みの失敗は reject する", async () => {
-    const spy = vi.spyOn(anyPhase, "listCodexIdsHiddenFromAiInAnyPhase");
+    const spy = vi.spyOn(anyPhase, "listCodexIdsClosedForAiWithoutScene");
     expect(
       (await listAiBranchCodexIdsNotSent({ projectId: P1, entryIds: [] })).size,
     ).toBe(0);
@@ -806,26 +815,26 @@ describe("L14 確認ダイアログの注記の判定：送信の直前の判定
 
   it("注記の判定が失敗しても、送信の判定は独立に効く（hidden は送られない）", async () => {
     await putFixtures();
-    setCodexStore([storeEntry(E.phaseHidden), storeEntry(E.open)]);
+    setCodexStore([storeEntry(E.baseHidden, "mentioned"), storeEntry(E.open)]);
     const seeds = collectAiBranchSeeds(
-      codexNodes(E.phaseHidden, E.open),
+      codexNodes(E.baseHidden, E.open),
       [],
       [],
     );
     // 注記の判定だけが 1 回失敗する。
     vi.spyOn(
       anyPhase,
-      "listCodexIdsHiddenFromAiInAnyPhase",
+      "listCodexIdsClosedForAiWithoutScene",
     ).mockRejectedValueOnce(new Error("db down"));
     await expect(
       listAiBranchCodexIdsNotSent({
         projectId: P1,
-        entryIds: [E.phaseHidden.id],
+        entryIds: [E.baseHidden.id],
       }),
     ).rejects.toThrow("db down");
     await run(seeds);
     expect(h.send).toHaveBeenCalledTimes(1);
-    expect(sentText()).not.toContain(E.phaseHidden.name);
+    expect(sentText()).not.toContain(E.baseHidden.name);
     expect(sentText()).toContain(E.open.name);
   });
 });

@@ -925,7 +925,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
   assert.equal(workers.steps.length, 12);
   assert.deepEqual(workers.steps.slice(2, 4).map((step) => step.uses), [
     "dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8",
-    "Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae",
+    "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266",
   ]);
   assert.deepEqual(workers.steps[2].with, { toolchain: "stable" });
   assert.deepEqual(workers.steps[3].with, { workspaces: "src-tauri" });
@@ -1462,6 +1462,16 @@ test("C-query opt-in scripts fail closed and preserve the original default comma
     "native_region_bounds_request_and_frame",
     "q_s_origins_no_fallback_failed_realloc_and_zero_live_seal",
   ];
+  // The Native <-> MCP profile lease locks one file from two processes, and the lock call differs per
+  // OS. This job is the only one that runs on macOS and Windows, so the default path runs those tests
+  // (the test binary is already built) and requires the cross-process cases by name.
+  const leaseFilter = "profile_lease::";
+  const leaseCases = [
+    "an_exclusive_lease_in_another_process_blocks_every_other_lease",
+    "a_shared_lease_in_another_process_blocks_exclusive_but_not_shared",
+    "leases_held_by_this_process_are_busy_for_another_process",
+    "a_killed_process_releases_its_lease",
+  ];
   const cancellation = "native_worker_cancels_after_request_admission_and_retires_before_reloan";
   const startup = "native_worker_reports_canonical_registration_refusal_before_ready";
   const trailing = "native_worker_rejects_committed_q2_frame_with_trailing_data";
@@ -1527,6 +1537,12 @@ else if (args[0] === 'run') {
     }
   }
   // Real cargo prints this per test binary; a filter that matches nothing prints "0 passed".
+  if (args.includes('${leaseFilter}')) {
+    // Without \`--nocapture\` libtest prints one \`test <path> ... ok\` line per case.
+    for (const name of ${JSON.stringify(leaseCases)}) {
+      if (name !== process.env.MOCK_LEASE_MISSING) console.log('test profile_lease::tests::' + name + ' ... ok');
+    }
+  }
   console.log(process.env.MOCK_ZERO_TESTS === '1' ? 'test result: ok. 0 passed; 0 failed;' : 'test result: ok. 1 passed; 0 failed;');
 } else process.exit(96);
 `;
@@ -1567,7 +1583,7 @@ else if (args[0] === 'run') {
         const selectedCases = commands.filter((args) => args[0] === "test").map((args) => args[args.indexOf("--") - 1]);
         const practical = args[0] === "practical-retention";
         const frameLifecycle = args[0] === "frame-lifecycle";
-        assert.deepEqual(selectedCases, practical ? practicalCases : frameLifecycle ? [...frameLifecycleCases.slice(0, runnerOS === "Linux" ? 2 : 1), requestWriterPanic] : args.length ? [optInCases[args[0]]] : originalCases);
+        assert.deepEqual(selectedCases, practical ? practicalCases : frameLifecycle ? [...frameLifecycleCases.slice(0, runnerOS === "Linux" ? 2 : 1), requestWriterPanic] : args.length ? [optInCases[args[0]]] : [...originalCases, leaseFilter]);
         if (frameLifecycle) assert.deepEqual(commands.at(-1), ["test", "--locked", "--release", "--manifest-path", "src-tauri/Cargo.toml", "-p", "grimodex-db", "--lib", requestWriterPanic, "--", "--ignored", "--nocapture", "--test-threads=1"]);
         assert.deepEqual(commands.filter((args) => args[0] === "run").map((args) => args.at(-2)), practical ? ["Q512/R2/A3-eligible-shared"] : args.length ? ["Q2/R1/D0-local"] : ["Q2/R1/D0-local", "Q512/R2/A3-eligible-shared"]);
         assert.deepEqual(commands.filter((args) => args[0] === "build").map((args) => args.includes("--features") ? args[args.indexOf("--features") + 1] : "default"), args.length ? [practical || args[0] === "startup-registration-refusal" ? "default" : "nir1-c-query-test-seam"] : ["default", "nir1-c-query-test-seam"]);
@@ -1579,6 +1595,21 @@ else if (args[0] === 'run') {
       const failedTests = (await recorded()).filter(({ command, args }) => command === "cargo" && args[0] === "test");
       assert.deepEqual(failedTests.map(({ args }) => args[args.indexOf("--") - 1]), [...frameLifecycleCases.slice(0, runnerOS === "Linux" ? 2 : 1), requestWriterPanic]);
       assert.deepEqual(await readdir(fixtureRoot), [], "final panic-test failure must retain owned EXIT cleanup");
+    }
+    // The lease tests run last in the default path, in the same release profile, without the
+    // ignored-only real-worker environment, and every cross-process case must be named in the output.
+    for (const runnerOS of ["Linux", "macOS", "Windows"]) {
+      const platform = { MOCK_WINDOWS: runnerOS === "Windows" ? "1" : "0", MOCK_MACOS: runnerOS === "macOS" ? "1" : "0", RUNNER_OS: runnerOS };
+      await writeFile(calls, "");
+      await shell([], platform);
+      const last = (await recorded()).filter(({ command }) => command === "cargo").map(({ args }) => args).at(-1);
+      assert.deepEqual(last, ["test", "--locked", "--release", "--manifest-path", "src-tauri/Cargo.toml", "-p", "grimodex-db", "--lib", leaseFilter, "--", "--test-threads=1"], `${runnerOS} lease run`);
+      for (const missing of leaseCases) {
+        await writeFile(calls, "");
+        await assert.rejects(shell([], { ...platform, MOCK_LEASE_MISSING: missing }), (error) => error.code === 1, `${runnerOS} accepted a missing ${missing}`);
+        assert.deepEqual((await recorded()).filter(({ command }) => command === "cargo").map(({ args }) => args).at(-1).slice(-4, -2), ["--lib", leaseFilter]);
+        assert.deepEqual(await readdir(fixtureRoot), []);
+      }
     }
     // A name filter that matches no test makes cargo pass with "0 passed": the script must fail.
     for (const args of [[], ...optInArgs.map((arg) => [arg])]) {
@@ -2390,7 +2421,7 @@ test("native allocation connects only the existing compile consumer and preserve
     (r) => { r.stages["electron-native"].commands.push(r.stages["electron-native"].commands[0]); },
   ]) { const changed = structuredClone(registry); change(changed); assert.throws(() => nativePrerequisites(changed), /unchanged compile-only native Full tuple/u); }
   const ci = await readWorkflow(".github/workflows/ci.yml"), job = ci.jobs["electron-native"];
-  const cache = job.steps.find(({ uses }) => uses === "Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae");
+  const cache = job.steps.find(({ uses }) => uses === "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266");
   assert.deepEqual(cache.with, {
     workspaces: "src-tauri\nelectron/native/grimodex-node\n",
     key: "electron-native",

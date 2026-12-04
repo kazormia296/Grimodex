@@ -27,6 +27,8 @@ interface EditorConfigMock {
 
 // ----- TipTap mocks -----
 let editorHtml = "";
+let editorJson: object = {};
+const insertFromSnippetMock = vi.hoisted(() => vi.fn(() => true));
 const setContentMock = vi.fn();
 const onMock = vi.fn();
 const offMock = vi.fn();
@@ -52,7 +54,7 @@ const snippetStoreStateMock = vi.hoisted(() => ({
 // and resets the title state via setTitle(snippet.title).
 const stableEditor = {
   getHTML: () => editorHtml,
-  getJSON: () => ({}),
+  getJSON: () => editorJson,
   getText: () => "",
   // 写しと再読込は chain().setMeta().setContent().run() で当てる。
   chain: () => {
@@ -128,7 +130,7 @@ vi.mock("@/features/editor/sceneContentStore", () => ({
 vi.mock("@/features/editor/editorStore", () => ({
   useEditorStore: (
     selector: (s: { insertFromSnippet: () => boolean }) => unknown,
-  ) => selector({ insertFromSnippet: vi.fn(() => true) }),
+  ) => selector({ insertFromSnippet: insertFromSnippetMock }),
 }));
 
 vi.mock("@/features/editor/tabStore", () => ({
@@ -671,6 +673,65 @@ describe("SnippetDetailContent — コピー時の source 伝搬", () => {
     await waitFor(() =>
       expect(toast.error).toHaveBeenCalledWith("コピーに失敗しました"),
     );
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+});
+
+describe("SnippetDetailContent — 本文への挿入ボタン", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    editorHtml = "";
+    editorJson = {};
+  });
+
+  it("editor の getJSON を JSON 文字列にして渡す（getHTML の <p> タグは渡さない）", () => {
+    editorHtml = "<p>一段落目</p><p>二段落目</p>";
+    editorJson = {
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "一段落目" }] },
+        { type: "paragraph", content: [{ type: "text", text: "二段落目" }] },
+      ],
+    };
+    const { getByTestId } = render(
+      <SnippetDetailContent
+        snippet={fakeSnippet({
+          contentSource: "ai",
+          sourceChatMessageId: "msg-1",
+        })}
+        onSave={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(getByTestId("snippet-insert-at-cursor"));
+
+    expect(insertFromSnippetMock).toHaveBeenCalledTimes(1);
+    expect(insertFromSnippetMock).toHaveBeenCalledWith(
+      "snippet-1",
+      JSON.stringify(editorJson),
+      "ai",
+      null,
+      undefined,
+      "msg-1",
+    );
+    expect(toast.success).toHaveBeenCalledTimes(1);
+  });
+
+  it("挿入が拒まれた時（空・読めない）は成功の通知を出さない", () => {
+    insertFromSnippetMock.mockReturnValueOnce(false);
+    editorJson = { type: "doc", content: [{ type: "paragraph" }] };
+    const { getByTestId } = render(
+      <SnippetDetailContent
+        snippet={fakeSnippet()}
+        onSave={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(getByTestId("snippet-insert-at-cursor"));
+
+    expect(insertFromSnippetMock).toHaveBeenCalledTimes(1);
     expect(toast.success).not.toHaveBeenCalled();
   });
 });

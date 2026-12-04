@@ -1,0 +1,131 @@
+import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
+import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
+import { notifyAgentRun } from "@/lib/agentRunNotifyApi";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import { createAgentRunNotifier } from "./agentRunNotifier";
+import {
+  terminalWordForAgentLoop,
+  terminalWordForStop,
+} from "./agentRunTerminalWord";
+import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
+import type { ChatTurnPreflightResult } from "./chatTurnPreflight";
+
+type NotifierTurn = Parameters<
+  ReturnType<typeof createAgentRunNotifier>["forTurn"]
+>[0];
+type Overrides = Pick<NotifierTurn, "provider" | "model" | "endpointId">;
+type ResolvedOverrides = {
+  provider: string;
+  resolvedEndpointId: string | null;
+};
+type Mentions = { mentionedSceneIds?: string[]; mentionedCodexIds?: string[] };
+type Turn = Pick<NotifierTurn, "operationId" | "projectId"> & {
+  agentPath: boolean;
+  chatSessionId: string | null;
+  workspacePath?: string;
+  preflight: Pick<
+    ChatTurnPreflightResult,
+    "activeSceneId" | "effectiveSceneId" | "userMsg" | "assistantMsg"
+  >;
+  commandInstruction?: string;
+};
+export type StartAgentRun = (
+  overrides?: Overrides,
+  route?: ResolvedOverrides | null,
+) => Promise<void>;
+
+type TurnAgentRun = AgentRunTurnHooks & {
+  captureMentions(options?: Mentions): Mentions;
+  startFor(tokenBudget: number, maxToolCalls: number): StartAgentRun;
+  terminalWordForLoop: typeof terminalWordForAgentLoop;
+  abandoned(cause?: ChatStopCause): Promise<void> | undefined;
+  closeUnconfirmed(cause?: ChatStopCause): Promise<void>;
+};
+
+const noop = async () => {};
+
+export function createTurnAgentRunFactory(notify: typeof notifyAgentRun) {
+  let startingWorkspacePath = "";
+  const notifier = createAgentRunNotifier({
+    enabled: true,
+    notify,
+    workspacePath: () => startingWorkspacePath,
+  });
+  return (turn: Turn): TurnAgentRun | undefined => {
+    const { agentPath, chatSessionId, workspacePath, operationId, projectId } =
+      turn;
+    if (!agentPath || !chatSessionId || !workspacePath) return undefined;
+
+    let hooks: ReturnType<typeof notifier.forTurn> | undefined;
+    let mentions: Mentions | undefined;
+    return {
+      captureMentions(options) {
+        // 文脈準備と開始通知は同じ配列のスナップショットを参照する。
+        mentions = {
+          mentionedSceneIds: options?.mentionedSceneIds?.slice(),
+          mentionedCodexIds: options?.mentionedCodexIds?.slice(),
+        };
+        return mentions;
+      },
+      startFor(tokenBudget, maxToolCalls) {
+        return (overrides, route) => {
+          if (hooks) return hooks.start();
+          const { userMsg, assistantMsg, activeSceneId, effectiveSceneId } =
+            turn.preflight;
+          hooks = notifier.forTurn({
+            operationId,
+            projectId,
+            chatSessionId,
+            userMessageId: userMsg.id,
+            assistantMessageId: assistantMsg.id,
+            userMessage: userMsg.content,
+            w0: {
+              userCreatedAt: userMsg.createdAt,
+              assistantCreatedAt: assistantMsg.createdAt,
+              turn: {
+                activeSceneId: activeSceneId || null,
+                effectiveSceneId: effectiveSceneId || null,
+                mentionedSceneIds: mentions?.mentionedSceneIds ?? [],
+                mentionedCodexIds: mentions?.mentionedCodexIds ?? [],
+                commandInstruction: turn.commandInstruction ?? null,
+              },
+              limits: {
+                tokenBudget,
+                maxToolCalls,
+                maxUserQuestions: DEFAULT_MAX_USER_QUESTIONS,
+              },
+            },
+            model: overrides?.model,
+            provider: route?.provider ?? overrides?.provider,
+            endpointId: route?.resolvedEndpointId ?? overrides?.endpointId,
+          });
+          // キューに並ぶ前に start() がワークスペースを同期的に捕捉する。
+          startingWorkspacePath = workspacePath;
+          try {
+            return hooks.start();
+          } finally {
+            startingWorkspacePath = "";
+          }
+        };
+      },
+      recorded: () => hooks?.recorded() ?? false,
+      finalizing: (word) => hooks?.finalizing(word) ?? noop(),
+      finalized: () => hooks?.finalized() ?? noop(),
+      closed: (word) => hooks?.closed(word) ?? noop(),
+      terminalWordForLoop: terminalWordForAgentLoop,
+      abandoned: (cause) =>
+        hooks?.closed(
+          terminalWordForStop(cause === "author_stop" ? undefined : cause),
+        ),
+      closeUnconfirmed: (cause) => hooks?.closeUnconfirmed(cause) ?? noop(),
+    };
+  };
+}
+
+let forProductionTurn: ReturnType<typeof createTurnAgentRunFactory> | undefined;
+
+export function createTurnAgentRun(turn: Turn): TurnAgentRun | undefined {
+  if (!AGENT_RUN_NOTIFY_ENABLED) return undefined;
+  forProductionTurn ??= createTurnAgentRunFactory(notifyAgentRun);
+  return forProductionTurn(turn);
+}

@@ -7,6 +7,11 @@
  * - 送信元窓の解決（保存ダイアログなど窓単位コマンドへの束縛）
  * - fail-soft outcome の main 側ログ（A6 監査の集計ポイント）
  */
+import {
+  backgroundMemoryConsentHandlers,
+  rendererClaimsBackgroundMemory,
+  type ConfirmBackgroundMemory,
+} from "./mastraBackgroundConsent.js";
 import { app, BrowserWindow, ipcMain } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -20,6 +25,14 @@ import {
   isNir1LocalGenerationCommand,
   toErrorString,
 } from "../shared/ipcContract.js";
+import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
+import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
+import {
+  createAgentRunSwitchCoordinator,
+  type AgentRunSwitchHandle,
+  type WorkspaceSwitchCommand,
+} from "./agentRunSwitchCoordinator.js";
+import { classifyWorkspaceSwitchOutcome } from "./workspaceSwitchOutcome.js";
 import { classifyAiPolicy } from "../shared/aiPolicy/classifyAiPolicy.js";
 import {
   hasMastraAgentTurnForbiddenKey,
@@ -137,11 +150,11 @@ const MANUAL_LICENSE_COMMANDS = new Set([
   "deactivate_license",
 ]);
 
-const WORKSPACE_SWITCH_COMMANDS = new Set([
+const WORKSPACE_SWITCH_COMMANDS = new Set<string>([
   "open_workspace",
   "restore_backup",
   "restore_recovery_candidate",
-]);
+] satisfies WorkspaceSwitchCommand[]);
 
 const MANUAL_NARRATIVE_MAINTENANCE_COMMANDS = new Set([
   "verify_narrative_dependency_graph",
@@ -1287,7 +1300,11 @@ type LegacyReplyRecorder = Pick<
 
 export type LegacyRunRecording =
   | { readonly enabled: false }
-  | { readonly enabled: true; readonly recorder: LegacyReplyRecorder };
+  | {
+      readonly enabled: true;
+      readonly recorder: LegacyReplyRecorder;
+      readonly lifecycle?: AgentRunLifecycle;
+    };
 
 /** DR-A3-23: only the legacy provider loop passes through this hook. */
 export async function recordLegacyAgentResponse(
@@ -1326,8 +1343,13 @@ export async function recordLegacyAgentResponse(
     )
       return false;
     const toolUses = [];
+    const responseBlocks = [];
     for (const block of response.blocks) {
       if (!isRecord(block)) return false;
+      if (block.type === "text" || block.type === "thinking") {
+        responseBlocks.push(block);
+        continue;
+      }
       if (block.type !== "tool_use") continue;
       if (
         typeof block.id !== "string" ||
@@ -1343,6 +1365,7 @@ export async function recordLegacyAgentResponse(
         chatMessageId,
         model,
         toolUses,
+        responseBlocks,
       })) === "recorded"
     );
   } catch {
@@ -1994,7 +2017,14 @@ export function registerIpcRouter(
    */
   mastraTurnOwner?: MastraTurnOwner,
   legacyRunRecording: LegacyRunRecording = { enabled: false },
+  confirmBackgroundMemory?: (
+    win: BrowserWindow,
+    ...args: Parameters<ConfirmBackgroundMemory>
+  ) => Promise<boolean>,
 ): void {
+  const agentRunSwitchCoordinator = legacyRunRecording.enabled
+    ? createAgentRunSwitchCoordinator(() => legacyRunRecording.lifecycle)
+    : undefined;
   // NIR-1 local generation (DD-1b): Main's gate is open only when the journey
   // seam opened Native's gate at this registration (DR-DD1B-3, DR-DD1B-4).
   const nir1LocalGeneration = createNir1LocalGenerationRoute({
@@ -2055,6 +2085,7 @@ export function registerIpcRouter(
         ? performance.now()
         : null;
       let workspaceOpenResult: "success" | "failure" = "failure";
+      let agentRunSwitch: AgentRunSwitchHandle | undefined;
       let workspaceSwitchLeases: Array<
         | NarrativeMaintenanceQuiesceLease
         | NarrativeFreshnessQuiesceLease
@@ -2066,6 +2097,14 @@ export function registerIpcRouter(
             ok: false,
             error: "IPC_INVALID_REQUEST: command name must be a string",
           };
+        }
+        // Background memory transport is Main-owned. The same Native transport
+        // remains available to Main's model adapter through dispatchInvoke.
+        if (
+          cmd === "send_chat_message" &&
+          rendererClaimsBackgroundMemory(args)
+        ) {
+          return { ok: false, error: "MASTRA_MEMORY_MAIN_TRANSPORT_REQUIRED" };
         }
         // Main's gate of the local generation route comes first: while it is
         // closed nothing of the invoke (identity, D2a, key store, Native) is
@@ -2079,6 +2118,14 @@ export function registerIpcRouter(
         // the same reason, nothing of the invoke is reached while it is closed.
         const mastraAgentTurnRefusal = mastraAgentTurn.gateRefusal(cmd);
         if (mastraAgentTurnRefusal) return mastraAgentTurnRefusal;
+        const agentRunInvoke = dispatchAgentRunInvoke(
+          cmd,
+          args,
+          event,
+          legacyRunRecording,
+          profileEgress,
+        );
+        if (agentRunInvoke) return agentRunInvoke;
         if (
           cmd === "capture_current_chat_input" &&
           event.sender.isDestroyed()
@@ -2260,6 +2307,22 @@ export function registerIpcRouter(
               shell: {
                 ...buildShellCommandHandlers(win),
                 ...injectedHandlers,
+                ...(cmd.startsWith("mastra_memory_consent_")
+                  ? backgroundMemoryConsentHandlers(
+                      backend,
+                      () =>
+                        Boolean(
+                          win &&
+                          event.senderFrame &&
+                          event.senderFrame === event.sender.mainFrame &&
+                          !event.senderFrame.detached &&
+                          approvalOwnerIsCurrent(),
+                        ),
+                      win && confirmBackgroundMemory
+                        ? (identity) => confirmBackgroundMemory(win, identity)
+                        : undefined,
+                    )
+                  : {}),
                 ...(isMastraAgentTurnCommand(cmd) ||
                 cmd === MASTRA_AGENT_TURN_ANSWER_COMMAND
                   ? mastraAgentTurn.handlersFor({
@@ -2271,6 +2334,15 @@ export function registerIpcRouter(
               },
               secrets,
               broadcast,
+              withObservationClear: mastraTurnOwner?.withObservationClear
+                ? (projectId, threadId, clear) =>
+                    mastraTurnOwner.withObservationClear!(
+                      callerIdentity,
+                      projectId,
+                      threadId,
+                      clear,
+                    )
+                : undefined,
               recordLegacyAgentResponse: legacyRunRecording.enabled
                 ? (args, response, model) =>
                     recordLegacyAgentResponse(
@@ -2326,6 +2398,15 @@ export function registerIpcRouter(
               const mastraLease =
                 await mastraTurnOwner?.quiesceForWorkspaceSwitch?.();
               if (mastraLease) acquired.push(mastraLease);
+              if (agentRunSwitchCoordinator) {
+                agentRunSwitch =
+                  (await agentRunSwitchCoordinator.begin(
+                    cmd as WorkspaceSwitchCommand,
+                    (pending) => {
+                      agentRunSwitch = pending;
+                    },
+                  )) ?? agentRunSwitch;
+              }
               const maintenanceLease =
                 await narrativeMaintenance?.quiesceForWorkspaceSwitch?.();
               if (
@@ -2354,6 +2435,10 @@ export function registerIpcRouter(
               }
               workspaceSwitchLeases = acquired;
             } catch (error) {
+              if (agentRunSwitch) {
+                await agentRunSwitch.abort();
+                agentRunSwitch = undefined;
+              }
               await Promise.all(
                 acquired.map((lease) =>
                   Promise.resolve(lease.resume(false)).catch(() => undefined),
@@ -2511,21 +2596,38 @@ export function registerIpcRouter(
             }
           }
         }
-        if (cmd === "open_workspace" && envelope.ok && "path" in dispatchArgs) {
-          // Consume Native's exact terminal proof before renderer hydration;
-          // the nonblocking Opened/Ready callbacks may still be queued.
-          profileEgress?.observeWorkspaceOpenResult?.(
-            envelope.value,
-            dispatchArgs.path as string,
-          );
-        }
-        if (cmd === "restore_backup" && envelope.ok) {
-          // The renderer also consumes this operation-scoped result, but the
-          // main profile gate must see the trusted Native proof first.  A
-          // failed Restore may return `unchanged` without another
-          // `workspace:opened`; feed that proof into the same authorization
-          // owner before the next renderer invoke can mint a caller.
-          profileEgress?.observeWorkspaceLifecycleResult?.(envelope.value);
+        try {
+          if (
+            cmd === "open_workspace" &&
+            envelope.ok &&
+            "path" in dispatchArgs
+          ) {
+            // Consume Native's exact terminal proof before renderer hydration;
+            // the nonblocking Opened/Ready callbacks may still be queued.
+            profileEgress?.observeWorkspaceOpenResult?.(
+              envelope.value,
+              dispatchArgs.path as string,
+            );
+          }
+          if (cmd === "restore_backup" && envelope.ok) {
+            // The renderer also consumes this operation-scoped result, but the
+            // main profile gate must see the trusted Native proof first.  A
+            // failed Restore may return `unchanged` without another
+            // `workspace:opened`; feed that proof into the same authorization
+            // owner before the next renderer invoke can mint a caller.
+            profileEgress?.observeWorkspaceLifecycleResult?.(envelope.value);
+          }
+        } finally {
+          if (agentRunSwitch) {
+            const { command, before, readSnapshot } = agentRunSwitch;
+            const outcome = await classifyWorkspaceSwitchOutcome({
+              command,
+              envelope,
+              before,
+              readSnapshot,
+            });
+            await agentRunSwitch.settle(outcome, command);
+          }
         }
         if (
           manualMaintenanceAttemptId !== null &&

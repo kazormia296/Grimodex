@@ -145,6 +145,100 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
     expect(hasApiKey).toHaveBeenCalledTimes(1);
   });
 
+  it("URL の接続先が変わったら、設定の保存を待ってからその endpoint のキー有無を取り直す", async () => {
+    hasApiKey.mockResolvedValue(true);
+    const { rerender } = render(
+      <OpenaiCompatibleEndpointsManager
+        endpoints={[EP, EP2]}
+        activeId="default"
+        onChange={() => {}}
+      />,
+    );
+    await waitFor(() => expect(hasApiKey).toHaveBeenCalledTimes(2));
+    expect(screen.getAllByText("settings.ai.deleteKey")).toHaveLength(2);
+
+    // path だけの変更は接続先が同じなので取り直さない。
+    rerender(
+      <OpenaiCompatibleEndpointsManager
+        endpoints={[{ ...EP, baseUrl: `${EP.baseUrl}/extra` }, EP2]}
+        activeId="default"
+        onChange={() => {}}
+      />,
+    );
+    expect(hasApiKey).toHaveBeenCalledTimes(2);
+
+    // host の変更: main は新しい接続先のキーを持たない。保存が済むまで問い合わせない。
+    let settle: () => void = () => {};
+    const saved = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    hasApiKey.mockResolvedValue(false);
+    rerender(
+      <OpenaiCompatibleEndpointsManager
+        endpoints={[{ ...EP, baseUrl: "http://other.example:1234/v1" }, EP2]}
+        activeId="default"
+        onChange={() => {}}
+        whenSettingsSaved={() => saved}
+      />,
+    );
+    await Promise.resolve();
+    expect(hasApiKey).toHaveBeenCalledTimes(2);
+    settle();
+    await waitFor(() => expect(hasApiKey).toHaveBeenCalledTimes(3));
+    expect(hasApiKey).toHaveBeenLastCalledWith("openai-compatible", "default");
+    await waitFor(() =>
+      expect(screen.getAllByText("settings.ai.deleteKey")).toHaveLength(1),
+    );
+  });
+
+  it("キーの保存は、設定の保存が main に届いてから行う", async () => {
+    hasApiKey.mockResolvedValue(false);
+    saveApiKey.mockResolvedValue(undefined);
+    let settle: () => void = () => {};
+    let pending = false;
+    const whenSettingsSaved = (): Promise<void> =>
+      pending
+        ? new Promise<void>((resolve) => {
+            settle = resolve;
+          })
+        : Promise.resolve();
+    render(
+      <OpenaiCompatibleEndpointsManager
+        endpoints={[EP]}
+        activeId="default"
+        onChange={() => {}}
+        whenSettingsSaved={whenSettingsSaved}
+      />,
+    );
+    const input = await screen.findByPlaceholderText("sk-...");
+    pending = true;
+    fireEvent.change(input, { target: { value: "sk-test" } });
+    fireEvent.click(screen.getByText("settings.ai.saveKey"));
+    await Promise.resolve();
+    expect(saveApiKey).not.toHaveBeenCalled();
+    settle();
+    await screen.findByText("settings.ai.keySet");
+    expect(saveApiKey).toHaveBeenCalledTimes(1);
+  });
+
+  it("URL が接続先として読めない間は、キーを保存せずに理由を出す", async () => {
+    hasApiKey.mockResolvedValue(false);
+    render(
+      <OpenaiCompatibleEndpointsManager
+        endpoints={[{ ...EP, baseUrl: "" }]}
+        activeId="default"
+        onChange={() => {}}
+      />,
+    );
+    const input = await screen.findByPlaceholderText("sk-...");
+    fireEvent.change(input, { target: { value: "sk-test" } });
+    fireEvent.click(screen.getByText("settings.ai.saveKey"));
+    expect(
+      await screen.findByText("settings.ai.apiKeyNeedsEndpointUrl"),
+    ).toBeInTheDocument();
+    expect(saveApiKey).not.toHaveBeenCalled();
+  });
+
   it("キー削除の成功時は hasApiKey を撃ち直さずキー未設定表示へ戻す", async () => {
     hasApiKey.mockResolvedValue(true);
     deleteApiKey.mockResolvedValue(undefined);

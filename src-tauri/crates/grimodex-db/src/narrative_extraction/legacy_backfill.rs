@@ -1460,12 +1460,9 @@ mod tests {
     use crate::narrative_extraction::repository::cancel_run;
     use crate::narrative_extraction::semantic_epoch::list_epochs;
     use crate::Database;
-    use std::path::Path;
 
     fn test_db() -> Database {
-        let db = Database::new(Path::new(":memory:")).expect("open in-memory db");
-        db.migrate().expect("migrate");
-        db
+        crate::test_support::current_schema_memory().expect("current-schema fixture")
     }
 
     fn seed_project(conn: &Connection, project_id: &str) {

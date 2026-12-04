@@ -22,7 +22,7 @@ import type { CodexCandidate } from "./candidateExtractor";
 import i18next from "@/lib/i18n";
 import { requireAuditProjectId } from "@/features/ai-audit/projectScope";
 import { debugLog, errorDetail } from "@/lib/debugLog";
-import { listCodexIdsHiddenFromAiInAnyPhase } from "./context/codexHiddenAnyPhase";
+import { listCodexIdsClosedForAiWithoutScene } from "./context/codexHiddenAnyPhase";
 
 export type SuggestedType = "character" | "location" | "item" | "lore";
 
@@ -90,9 +90,9 @@ type EntryLike = { id: string; name: string | null; aliases: string | null };
  * policy off / 候補なしは空 Map。送信失敗・有効結果なしは reject し、UI が通知する。
  * いずれの場合も決定的な候補一覧自体は維持される。
  *
- * 作者が hidden（AI に秘匿）と印した Codex の id・名前・別名は送らない。この画面は場面を
- * 持たないので、base が hidden、またはどれかの Phase で hidden の項目を全部除く
- * （`listCodexIdsHiddenFromAiInAnyPhase`）。判定は送信の直前に DB で行い（呼び側の `entries` は
+ * この画面は場面を持たないので、base が hidden・不明な項目と、不明な Phase override を持つ
+ * 項目の id・名前・別名は送らない
+ * （`listCodexIdsClosedForAiWithoutScene`）。判定は送信の直前に DB で行い（呼び側の `entries` は
  * 古いことがある）、先頭 `MAX_ENTRIES` 件の窓は除いた後に数える。候補そのもの（surface・lemma）が
  * 除いた項目の名前・別名と同じなら、その候補も送らない。判定に失敗したら、または判定の間に
  * project が切り替わったら、fail-closed で何も送らず reject する。ADR 013。
@@ -122,7 +122,7 @@ export async function judgeCandidates(
   let sendableEntries: ReadonlyArray<EntryLike>;
   let hiddenEntries: ReadonlyArray<EntryLike>;
   try {
-    const hidden = await listCodexIdsHiddenFromAiInAnyPhase({
+    const hidden = await listCodexIdsClosedForAiWithoutScene({
       entryIds: entries.map((e) => e.id),
       projectId,
     });

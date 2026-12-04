@@ -13,6 +13,9 @@ import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
 import type { MapSticky, MapNodePosition } from "@/db/schema";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
+import type { EditorSticky } from "@/features/editor/stickies/editorStickyTypes";
+import type { CodexPhaseSnapshot } from "./codexPhaseSnapshot";
+import { readSnippetBody } from "./snippetBodyReader";
 import { useTrashBinStore } from "./trashBinStore";
 import type {
   CodexEntryPayload,
@@ -21,6 +24,7 @@ import type {
   MapStickyPayload,
   ScenePayload,
   SnippetPayload,
+  TrashStickyPayload,
 } from "./types";
 
 const PREVIEW_TEXT_MAX = 500;
@@ -34,6 +38,35 @@ const BODY_PREVIEW_MAX = 60;
  */
 export function cancelPendingTrash(tempId: string): boolean {
   return useTrashBinStore.getState().cancelPending({ tempId });
+}
+
+/** 復元に要る欄だけを残す。付箋が無ければ欄ごと足さない。 */
+function stickyField(stickies: readonly EditorSticky[] | undefined): {
+  stickies?: TrashStickyPayload[];
+} {
+  if (!stickies?.length) return {};
+  return {
+    stickies: stickies.map((sticky) => ({
+      body: sticky.body,
+      paletteId: sticky.paletteId,
+      colorSlot: sticky.colorSlot,
+      inlineOffset: sticky.inlineOffset,
+      blockOffset: sticky.blockOffset,
+      zIndex: sticky.zIndex,
+    })),
+  };
+}
+
+/**
+ * Codex のフェーズの欄。読めたら（0 件でも）`phases`、読めなかったら `phasesUnreadable`。
+ * 読んでいない呼び出し（undefined）は欄を足さない（旧い記録と同じ形）。
+ */
+function phaseFields(
+  phases: CodexPhaseSnapshot | undefined,
+): Pick<CodexEntryPayload, "phases" | "phasesUnreadable"> {
+  if (phases === undefined) return {};
+  if (phases === "unreadable") return { phasesUnreadable: true };
+  return { phases };
 }
 
 /**
@@ -81,6 +114,8 @@ export interface CaptureSceneOpts {
   /** 親フォルダの表示名 (削除時点の値、Tree から解決して渡す) */
   folderHintName: string | null;
   tempId: string;
+  /** 削除の直前に読んだ付箋 */
+  stickies?: readonly EditorSticky[];
 }
 
 export function captureSceneDeletion(opts: CaptureSceneOpts): void {
@@ -91,16 +126,19 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
   if (node.nodeType === "folder") return;
 
   const bodyText = extractPlainText(content);
+  const kept = stickyField(opts.stickies);
   // 本文が空のシーンは保存しない (デフォルト名の Scene が量産削除されるノイズ防止)。
   // タイトルはデフォルト名で常に埋まっているため判定に含めない。
-  if (allBlank(bodyText)) return;
+  // 付箋があれば、本文が空でも保存する (付箋ごと戻せるように)。
+  if (allBlank(bodyText) && !kept.stickies) return;
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
   const previewText = truncate(node.title || bodyPreview, PREVIEW_TEXT_MAX);
 
   const payload: ScenePayload = {
     originalId: node.id,
     title: node.title,
-    body: content,
+    // 本文が読めなかった時は空文字になる。空の本文でないと復元できない。
+    body: content || "{}",
     beats: beats ?? "[]",
     povCharacterId: node.povCharacterId ?? null,
     folderHintId: node.parentId ?? null,
@@ -115,6 +153,7 @@ export function captureSceneDeletion(opts: CaptureSceneOpts): void {
       storyTimeLabel: node.storyTimeLabel ?? null,
     },
     charCount: node.charCount,
+    ...kept,
   };
 
   useTrashBinStore.getState().enqueuePending(
@@ -187,14 +226,31 @@ export interface CaptureCodexOpts {
   /** Codex 種別のアイコン名 (Lucide) — meta 表示に使う */
   iconName: string | null;
   tempId: string;
+  /** 削除の直前に読んだ付箋 */
+  stickies?: readonly EditorSticky[];
+  /** 削除の直前に読んだフェーズ。読めなかった時は "unreadable"。 */
+  phases?: CodexPhaseSnapshot;
 }
 
 export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   const { projectId, entry, categoryLabel, iconName, tempId } = opts;
   const bodyText = extractPlainText(entry.content ?? "");
+  // フェーズの付箋の復元は今回の範囲外なので、base の付箋だけ残す。
+  const kept = stickyField(
+    opts.stickies?.filter(
+      (sticky) =>
+        sticky.documentKey.kind === "codex" &&
+        sticky.documentKey.phaseId === null,
+    ),
+  );
+  const phaseData = phaseFields(opts.phases);
+  const hasPhaseData =
+    phaseData.phasesUnreadable === true || (phaseData.phases?.length ?? 0) > 0;
   // 概要 + 本文の両方が空の Codex は保存しない。
   // 名前 (entry.name) はデフォルト名で常に埋まっているため判定に含めない。
-  if (allBlank(entry.summary, bodyText)) return;
+  // 付箋があれば保存する。フェーズがあれば（読めなかった時も）保存する。
+  if (allBlank(entry.summary, bodyText) && !kept.stickies && !hasPhaseData)
+    return;
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
   const previewText = truncate(
     entry.name || entry.summary || bodyPreview,
@@ -217,6 +273,8 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
     fields: [],
     links: [],
     imageRefs: [],
+    ...kept,
+    ...phaseData,
   };
 
   useTrashBinStore.getState().enqueuePending(
@@ -243,15 +301,22 @@ export interface CaptureSnippetOpts {
   projectId: string;
   snippet: Snippet;
   tempId: string;
+  /** 削除の直前に読んだ付箋 */
+  stickies?: readonly EditorSticky[];
 }
 
 export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
   const { projectId, snippet, tempId } = opts;
-  const bodyText = extractPlainText(snippet.content ?? "");
+  const bodyText = readSnippetBody(snippet.content);
+  const kept = stickyField(opts.stickies);
   // 本文が空の Snippet は保存しない。
   // タイトルはデフォルト名で常に埋まっているため判定に含めない。
-  if (allBlank(bodyText)) return;
-  const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
+  // 付箋があれば保存する。
+  if (allBlank(bodyText) && !kept.stickies) return;
+  const bodyPreview = truncate(
+    bodyText.replace(/\s+/g, " ").trim(),
+    BODY_PREVIEW_MAX,
+  );
   const previewText = truncate(snippet.title || bodyPreview, PREVIEW_TEXT_MAX);
 
   const payload: SnippetPayload = {
@@ -261,6 +326,7 @@ export function captureSnippetDeletion(opts: CaptureSnippetOpts): void {
     tags: snippet.tagsCache ?? null,
     contentSource: snippet.contentSource ?? null,
     sceneId: snippet.sceneId ?? null,
+    ...kept,
   };
 
   useTrashBinStore.getState().enqueuePending(

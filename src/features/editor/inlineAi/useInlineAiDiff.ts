@@ -8,6 +8,10 @@ import {
   createInlineAIDiffPlugin,
 } from "./InlineAIDiffPlugin";
 import { generateInlineAi } from "./inlineAiApi";
+import {
+  assertInlineAiPhaseBodyCanSend,
+  InlineAiPhaseBodyBlockedError,
+} from "./inlineAiPhaseBody";
 import type { InlineAiCommand, InlineAiContext } from "./inlineAiTypes";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getProject } from "@/features/project/api";
@@ -51,6 +55,7 @@ export interface InlineAiProjectionAuthority {
   keyRef: { current: string };
   readyRef: { current: boolean };
   writableRef?: { current: boolean };
+  documentKeyRef?: { current: DocumentKey | null };
 }
 
 function isProjectionCurrent(
@@ -240,6 +245,7 @@ export function useInlineAiDiff(
         return;
       }
       const projectionKey = projection?.keyRef.current ?? null;
+      const documentKey = projection?.documentKeyRef?.current;
       const sessionId = crypto.randomUUID();
       const traceId = crypto.randomUUID();
       const sceneNodeId =
@@ -325,6 +331,7 @@ export function useInlineAiDiff(
           // ignore
         }
         const lang = project?.language ?? "ja";
+        assertInlineAiPhaseBodyCanSend(documentKey);
         const result = await generateInlineAi(
           command,
           context,
@@ -359,6 +366,7 @@ export function useInlineAiDiff(
           },
           abortController.signal,
           lang,
+          documentKey,
         );
 
         // 成功した生成の実送信プロンプトを捕捉する (accept 時の generation log
@@ -403,6 +411,10 @@ export function useInlineAiDiff(
           dispatchDiffUpdate(editor);
         }
       } catch (err) {
+        if (err instanceof InlineAiPhaseBodyBlockedError) {
+          rollback(sessionId);
+          return;
+        }
         // AbortController.abort() 起因のキャンセルは generateInlineAi 内部で
         // onDone("stopped") に化けるため、ここには来ない想定。通信エラー等のみ。
         const stateAfterError = useInlineAiStore.getState();

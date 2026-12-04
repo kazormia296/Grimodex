@@ -12,6 +12,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
   install: () => Promise<void>;
 }> = [
   {
+    file: "application/chat/agentRunInterruptTranslations.ts",
+    install: async () =>
+      (
+        await import("@/application/chat/agentRunInterruptTranslations")
+      ).ensureAgentRunInterruptTranslations(),
+  },
+  {
     file: "features/import/chatImportNotice.ts",
     install: async () =>
       (
@@ -132,6 +139,9 @@ describe("英語の辞書と feature の追加翻訳の登録順", () => {
   it("辞書が先でも後でも、英語の文言は同じになる", async () => {
     const localeFirst = await englishResourcesAfter("locale-first");
     const featuresFirst = await englishResourcesAfter("features-first");
+    expect(localeFirst).toMatchObject({
+      agentRunInterrupt: { title: "This response was interrupted." },
+    });
     expect(featuresFirst).toEqual(localeFirst);
   });
 

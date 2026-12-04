@@ -1,11 +1,26 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
+import {
+  isAgentRunReadRecord,
+  isAgentRunReadVersion,
+} from "../shared/agentRunResumeWire.js";
 import {
   parseAgentRunErrorCode,
+  type AgentRunErrorCode,
   type AgentRunInterruptReason,
   type AgentRunStatus,
   type AgentRunTerminalReason,
 } from "../shared/agentRunTypes.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  buildAgentRunResponseCheckpoint,
+  buildInitialAgentRunCheckpoint,
+  type AgentRunCheckpointV1,
+} from "./agentRunCheckpoint.js";
+import {
+  AGENT_RUN_HEARTBEAT_INTERVAL_MS,
+  createAgentRunHeartbeat,
+} from "./agentRunHeartbeat.js";
 import type {
   AgentRunApprovalPort,
   AgentRunLedgerEntry,
@@ -16,7 +31,7 @@ import type {
 } from "./agentRunRecorderPort.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
-type Backend = Required<
+type RunBackend = Required<
   Pick<
     NapiBackendLike,
     | "agentRunStart"
@@ -37,11 +52,47 @@ type Backend = Required<
     | "agentRunUpdateToolCall"
   >
 >;
+type InterruptedReadBackend = Pick<
+  NapiBackendLike,
+  | "agentRunGetRunView"
+  | "agentRunReadResumeState"
+  | "agentRunReadTurnPersistence"
+  | "agentRunReadFinalizingOrigin"
+  | "agentRunGetUnfinishedForSession"
+>;
+
+interface InterruptedRunScope {
+  isCurrent(): boolean;
+  isDriving(runId: string, chatSessionId: string, turnId: string): boolean;
+  needsStopReplay(runId: string, version: number): boolean;
+  read(method: keyof InterruptedReadBackend, payload: unknown): Promise<string>;
+  assertCloseAdmission(): void;
+  enqueueClose<T>(runId: string, work: () => Promise<T>): Promise<T>;
+  close(
+    input: { runId: string; version: number } & (
+      | { status: "discarded" }
+      | { status: "cancelled"; minActivityAgeSecs?: number }
+    ),
+  ): Promise<"discarded" | "finished">;
+}
+
+type Backend = RunBackend &
+  InterruptedReadBackend &
+  Pick<
+    NapiBackendLike,
+    "agentRunTouchActivity" | "agentRunDiscard" | "agentRunWriteCheckpoint"
+  > &
+  Pick<
+    NapiBackendLike,
+    "agentRunListFinalizing" | "agentRunRecover" | "agentRunListOwned"
+  >;
 
 interface RunKey {
   senderId: number;
   operationId: string;
 }
+
+type LifecycleKey = RunKey & { projectId?: string };
 
 interface RunBinding extends RunKey {
   projectId: string;
@@ -53,6 +104,8 @@ interface StartInput extends RunBinding {
   /** Main marks only turns admitted to the Mastra memory route. */
   mastraMemoryTurn?: boolean;
   userMessageId: string;
+  userMessage?: string;
+  w0?: AgentRunStartW0;
   assistantMessageId: string;
   providerId: string;
   modelId: string;
@@ -69,6 +122,7 @@ interface ResponseInput extends ExecutionInput {
   chatMessageId: string;
   model: string;
   toolUses: readonly { id: string; name: string; input: unknown }[];
+  responseBlocks?: readonly Readonly<Record<string, unknown>>[];
 }
 
 type StartResult =
@@ -96,21 +150,65 @@ type StatusRead = AgentRunState & {
 };
 type Recovery = Pick<AgentRunState, "runId" | "version"> &
   (
-    | { outcome: "interrupted" | "needs_stop_message_replay" | "skipped" }
+    | { outcome: "interrupted" | "needs_stop_message_replay" }
     | { outcome: "finalized"; status: AgentRunStatus }
+    | { outcome: "skipped"; reason: string }
   );
+type OwnerRecovery =
+  | { outcome: "recovered"; results: Recovery[] }
+  | { outcome: "failed"; reason: string };
+type FinalizingRun = Pick<Recovery, "runId" | "version"> & {
+  originUserMessageId: string;
+  originAssistantMessageId: string;
+  ownedByCaller: boolean;
+};
+type OwnedRun = Pick<
+  StatusRead,
+  "runId" | "version" | "projectId" | "chatSessionId"
+> & {
+  turnId: string;
+  status:
+    | "running"
+    | "waiting_user"
+    | "waiting_approval"
+    | "finalizing"
+    | "interrupted";
+  originUserMessageId: string;
+  originAssistantMessageId?: string | null;
+};
+type WorkspaceRecovery =
+  | {
+      kind: "done";
+      results: Pick<Recovery, "runId" | "outcome">[];
+      // The switch coordinator also accepts recorder implementations without this field.
+      ownLeftovers?: Pick<Recovery, "runId" | "outcome">[];
+      ownerFailures: number;
+    }
+  | {
+      kind: "skipped";
+      reason: "not_recording" | "workspace_changed" | "quiescing";
+    }
+  | {
+      kind: "skipped";
+      reason: "native_error";
+      code: AgentRunErrorCode | "AGENT_RUN_RECOVERY_FAILED";
+    };
 
 interface TrackedRun {
   binding: RunBinding;
   mastraMemoryTurn: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
+  checkpoint?: { value: AgentRunCheckpointV1; step: number };
   dirty: boolean;
   pendingTransitions: number;
+  interruptRequested?: boolean;
 }
 
 interface Operation {
   binding: RunBinding;
+  startFingerprint: string;
+  assistantMessageId: string;
   ready: Promise<TrackedRun | undefined>;
   run?: TrackedRun;
 }
@@ -122,15 +220,18 @@ interface ExecutionBinding {
 
 interface Transaction {
   run: TrackedRun;
+  scope: Workspace;
   active: boolean;
   portCall?: Promise<unknown>;
 }
 
 class ExecutionCollisionError extends Error {
-  constructor() {
+  constructor(readonly beforeAppend: boolean) {
     super("AGENT_RUN_TOOL_CALL_EXECUTION_MISMATCH");
   }
 }
+
+class RunNotLiveError extends Error {}
 
 function createWorkspace() {
   return {
@@ -139,8 +240,11 @@ function createWorkspace() {
     executions: new Map<string, ExecutionBinding | null>(),
     tails: new Map<string, Promise<void>>(),
     pending: new Set<Promise<unknown>>(),
+    stopReplays: new Map<string, number>(),
     quiescing: false,
     switching: undefined as Promise<string[]> | undefined,
+    switchLeases: 0,
+    refused: new Set<TrackedRun | Operation>(),
   };
 }
 
@@ -154,27 +258,38 @@ export interface MastraMemoryRunLookup {
   ): string | undefined;
 }
 
+interface AgentRunSwitchLease {
+  readonly unsettled: readonly string[];
+  /** Consumed once. Pass true only after confirming Native accepted the new workspace. */
+  resume(success: boolean): Promise<void>;
+}
+
 interface AgentRunRecorder
   extends AgentRunApprovalPort, AgentRunResolver, MastraMemoryRunLookup {
   start(input: StartInput): Promise<StartResult>;
+  openInterruptedRun(): InterruptedRunScope;
+  recoverWorkspace(input: {
+    minActivityAgeSecs: number;
+  }): Promise<WorkspaceRecovery>;
   recordResponse(input: ResponseInput): Promise<ResponseResult>;
   recordSubagentExecution(input: ExecutionInput): Promise<void>;
   beginFinalizing(
-    key: RunKey,
+    key: LifecycleKey,
     target: AgentRunTerminalReason,
     assistantMessageId: string,
   ): Promise<AgentRunState | undefined>;
-  finishFinalizing(key: RunKey): Promise<AgentRunState | undefined>;
+  finishFinalizing(key: LifecycleKey): Promise<AgentRunState | undefined>;
   finishWithoutMessages(
-    key: RunKey,
+    key: LifecycleKey,
     target: AgentRunTerminalReason,
   ): Promise<AgentRunState | undefined>;
   interrupt(
-    key: RunKey,
+    key: LifecycleKey,
     reason: InterruptReason,
   ): Promise<AgentRunState | undefined>;
   interruptAll(reason: InterruptReason): Promise<string[]>;
   interruptSender(senderId: number, reason: InterruptReason): Promise<string[]>;
+  beginSwitch(reason: InterruptReason): Promise<AgentRunSwitchLease>;
   interruptForSwitch(reason: InterruptReason): Promise<string[]>;
   /** Drains admitted calls. Use interruptForSwitch before switching workspaces. */
   quiesce(): Promise<void>;
@@ -188,6 +303,7 @@ interface RecorderDeps {
   newRunId(): string;
   readTurnPersistence?(key: TurnPersistenceKey): Promise<TurnPersistence>;
   logger?: { warn(message: string): void };
+  heartbeatIntervalMs?: number;
 }
 
 const terminalStatuses = new Set<AgentRunStatus>([
@@ -214,20 +330,68 @@ export function createAgentRunRecorder({
   newRunId,
   readTurnPersistence,
   logger,
+  heartbeatIntervalMs = AGENT_RUN_HEARTBEAT_INTERVAL_MS,
 }: RecorderDeps): AgentRunRecorder {
   let workspace = createWorkspace();
   const transactions = new AsyncLocalStorage<Transaction>();
+  const heartbeat =
+    heartbeatIntervalMs > 0 && backend.agentRunTouchActivity
+      ? createAgentRunHeartbeat({
+          intervalMs: heartbeatIntervalMs,
+          listLiveRunIds,
+          async touch(runId) {
+            const scope = workspace;
+            try {
+              const pending = backend.agentRunTouchActivity?.({ runId });
+              if (pending) await track(scope, pending);
+            } catch (error) {
+              const code =
+                parseAgentRunErrorCode(error) ?? "AGENT_RUN_RECORDER_FAILED";
+              // eslint-disable-next-line preserve-caught-error -- Native の例外には本文が含まれうる。
+              throw new Error(code);
+            }
+          },
+          onError: (runId, error) =>
+            error instanceof Error && logger?.warn(`${runId} ${error.message}`),
+        })
+      : undefined;
+
+  function listLiveRunIds() {
+    if (!isEnabled() || workspace.quiescing) return [];
+    return [...workspace.runs.values()]
+      .filter((run) => {
+        if (run.pendingTransitions > 0 || run.interruptRequested) return false;
+        return activeStatuses.has(run.state.status);
+      })
+      .map(({ state }) => state.runId);
+  }
+
+  function ensureHeartbeat(scope: Workspace) {
+    if (scope === workspace && heartbeat && listLiveRunIds().length > 0) {
+      heartbeat.ensureStarted();
+    }
+  }
 
   function assertAvailable(scope: Workspace) {
     if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
     if (!isEnabled()) throw new Error("AGENT_RUN_NOT_RECORDING");
   }
 
-  function assertAdmission(scope: Workspace) {
+  function assertAdmission(scope: Workspace, run?: TrackedRun) {
     if (scope.quiescing && scope === workspace) {
+      if (run && isEnabled()) scope.refused.add(run);
       throw new Error("AGENT_RUN_QUIESCING");
     }
     assertAvailable(scope);
+  }
+
+  function assertPortAdmission(scope: Workspace, run?: TrackedRun) {
+    const tx = transactions.getStore();
+    if (tx && tx.scope === scope && tx.active && !tx.portCall) {
+      assertAvailable(scope);
+      return;
+    }
+    assertAdmission(scope, tx && tx.run !== run ? undefined : run);
   }
 
   function track<T>(scope: Workspace, promise: Promise<T>): Promise<T> {
@@ -239,22 +403,43 @@ export function createAgentRunRecorder({
 
   async function native<T>(
     scope: Workspace,
-    method: keyof Backend,
+    method: keyof RunBackend | "agentRunWriteCheckpoint",
     payload: unknown,
     id: string,
   ): Promise<T> {
     assertAvailable(scope);
     let result: T;
     try {
-      result = JSON.parse(await backend[method](payload)) as T;
+      const call = backend[method];
+      if (!call) throw new Error("AGENT_RUN_RECORDER_FAILED");
+      result = JSON.parse(await call.call(backend, payload)) as T;
     } catch (error) {
+      const message = error instanceof Error ? error.message : error;
+      if (
+        method === "agentRunWriteCheckpoint" &&
+        ((error instanceof Error && error.name === "AbortError") ||
+          message === "AGENT_RUN_CHECKPOINT_CANCELLED" ||
+          message === "No workspace is open" ||
+          message === "AGENT_RUN_WORKSPACE_CHANGED" ||
+          (typeof message === "string" &&
+            message.startsWith("WORKSPACE_SWITCHING:")))
+      ) {
+        // eslint-disable-next-line preserve-caught-error -- Native のエラー本文は公開しない。
+        throw new Error("AGENT_RUN_CHECKPOINT_CANCELLED");
+      }
       const code = parseAgentRunErrorCode(error) ?? "AGENT_RUN_RECORDER_FAILED";
       const logId = /^[A-Za-z0-9_-]{1,64}$/u.test(id) ? id : "invalid_id";
       logger?.warn(`${logId} ${code}`);
       // eslint-disable-next-line preserve-caught-error -- The Native error can contain payload data.
       throw new Error(code);
     }
-    if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
+    if (scope !== workspace) {
+      throw new Error(
+        method === "agentRunWriteCheckpoint"
+          ? "AGENT_RUN_CHECKPOINT_CANCELLED"
+          : "AGENT_RUN_WORKSPACE_CHANGED",
+      );
+    }
     return result;
   }
 
@@ -273,6 +458,7 @@ export function createAgentRunRecorder({
     }
     const { runId, version, status } = state;
     run.state = { runId, version, status };
+    if (!activeStatuses.has(status)) run.checkpoint = undefined;
     return state;
   }
 
@@ -352,6 +538,7 @@ export function createAgentRunRecorder({
     run.pendingTransitions += 1;
     return result.finally(() => {
       run.pendingTransitions -= 1;
+      ensureHeartbeat(scope);
     });
   }
 
@@ -381,7 +568,7 @@ export function createAgentRunRecorder({
   function writeState<T extends AgentRunState = AgentRunState>(
     scope: Workspace,
     run: TrackedRun,
-    method: keyof Backend,
+    method: keyof RunBackend,
     payload: unknown,
   ): Promise<T> {
     return mutate(run, async () =>
@@ -423,8 +610,8 @@ export function createAgentRunRecorder({
     access: RunOperation = "checked",
   ): Promise<T> {
     const scope = workspace;
-    assertAdmission(scope);
     const run = scope.runs.get(runId);
+    assertPortAdmission(scope, run);
     if (!run) throw new Error("AGENT_RUN_NOT_FOUND");
     return scheduleRun(scope, run, access, () => op(scope, run), queuePort);
   }
@@ -433,6 +620,7 @@ export function createAgentRunRecorder({
     scope: Workspace,
     input: StartInput,
     binding: RunBinding,
+    initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>,
   ): Promise<TrackedRun> {
     assertAvailable(scope);
     if (input.mastraMemoryTurn && input.route !== "mastra")
@@ -457,7 +645,7 @@ export function createAgentRunRecorder({
       state = await native<AgentRunState>(
         scope,
         "agentRunStart",
-        payload,
+        initialCheckpoint ? { ...payload, initialCheckpoint } : payload,
         runId,
       );
     } else {
@@ -489,7 +677,8 @@ export function createAgentRunRecorder({
         old ? mutate(old, () => supersede(oldRunId)) : supersede(oldRunId),
       );
     }
-    const run = {
+    if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
+    const run: TrackedRun = {
       binding,
       mastraMemoryTurn: input.mastraMemoryTurn === true,
       persistenceKey: {
@@ -499,10 +688,16 @@ export function createAgentRunRecorder({
         assistantMessageId: payload.originAssistantMessageId,
       },
       state,
+      checkpoint: initialCheckpoint && {
+        value: initialCheckpoint.checkpoint,
+        step: 1,
+      },
       dirty: false,
       pendingTransitions: 0,
     };
     scope.runs.set(runId, run);
+    if (scope === workspace && !scope.quiescing && isEnabled())
+      heartbeat?.ensureStarted();
     return run;
   }
 
@@ -511,6 +706,7 @@ export function createAgentRunRecorder({
     run: TrackedRun,
     entries: readonly AgentRunLedgerEntry[],
     publish = true,
+    requireLive = false,
   ) {
     const executionId = entries[0]?.executionId;
     const existing =
@@ -519,7 +715,7 @@ export function createAgentRunRecorder({
     if (executionId !== undefined) {
       if (existing === null || binding.run !== run) {
         scope.executions.set(executionId, null);
-        throw new ExecutionCollisionError();
+        throw new ExecutionCollisionError(true);
       }
       // Reserve before awaiting Native so another Run cannot append the same ID.
       scope.executions.set(executionId, binding);
@@ -530,7 +726,10 @@ export function createAgentRunRecorder({
         executionId !== undefined &&
         scope.executions.get(executionId) === null
       ) {
-        throw new ExecutionCollisionError();
+        throw new ExecutionCollisionError(true);
+      }
+      if (requireLive && !activeStatuses.has(run.state.status)) {
+        throw new RunNotLiveError();
       }
       const { runId } = run.state;
       await mutate(run, async () => {
@@ -545,7 +744,7 @@ export function createAgentRunRecorder({
         executionId !== undefined &&
         scope.executions.get(executionId) === null
       ) {
-        throw new ExecutionCollisionError();
+        throw new ExecutionCollisionError(false);
       }
       if (publish) binding.recorded = true;
       return binding;
@@ -573,12 +772,90 @@ export function createAgentRunRecorder({
     });
   }
 
+  async function writeResponseCheckpoint(
+    scope: Workspace,
+    run: TrackedRun,
+    input: ResponseInput,
+  ) {
+    const current = run.checkpoint;
+    const { runId, status } = run.state;
+    if (!current || scope !== workspace || !activeStatuses.has(status)) return;
+    const recorded = current.value.conversation.find(
+      ({ executionId }) => executionId === input.executionId,
+    );
+    // 同じ応答の再記録は何もしない。tool が違う再送は台帳だけが増えて会話が欠けるので、
+    // 書けなかった扱いにする。
+    if (
+      recorded &&
+      recorded.toolUseIds.length === input.toolUses.length &&
+      recorded.toolUseIds.every((id, index) => id === input.toolUses[index]?.id)
+    ) {
+      return;
+    }
+
+    // 応答が一つでも欠けたら、後続の応答で会話を上書きしない。
+    run.checkpoint = undefined;
+
+    let expectedStatus = status;
+    const step = current.step + 1;
+    try {
+      const next = recorded
+        ? undefined
+        : buildAgentRunResponseCheckpoint(current.value, input);
+      if (next) {
+        await native(
+          scope,
+          "agentRunWriteCheckpoint",
+          { runId, step, ...next },
+          runId,
+        );
+        run.checkpoint = { value: next.checkpoint, step };
+        return;
+      }
+    } catch (error) {
+      const code = error instanceof Error ? error.message : undefined;
+      if (
+        code === "AGENT_RUN_CHECKPOINT_CANCELLED" ||
+        code === "AGENT_RUN_TERMINAL"
+      )
+        return;
+      if (
+        code === "AGENT_RUN_VERSION_OR_STATUS_MISMATCH" ||
+        code === "AGENT_RUN_CHECKPOINT_STEP_MISMATCH"
+      ) {
+        const state = await readStatus(scope, runId).catch(() => undefined);
+        if (state && !activeStatuses.has(state.status)) return;
+        expectedStatus = state?.status ?? status;
+      }
+    }
+
+    // 再開可否だけを変える操作なので、失敗しても台帳と capability の判定を維持する。
+    await native(
+      scope,
+      "agentRunMarkNotResumable",
+      {
+        runId,
+        expectedStatus,
+        reason: "checkpoint_write_failed",
+      },
+      runId,
+    ).catch(() => undefined);
+  }
+
   async function lifecycle(
-    key: RunKey,
+    key: LifecycleKey,
     op: (scope: Workspace, run: TrackedRun) => Promise<AgentRunState>,
   ) {
     const scope = workspace;
     if (!scope.quiescing && !isEnabled()) return;
+    const operation = scope.operations.get(operationKey(key));
+    if (
+      operation &&
+      key.projectId !== undefined &&
+      operation.binding.projectId !== key.projectId
+    ) {
+      return;
+    }
     assertAdmission(scope);
     return byOperation(scope, key, (run) => op(scope, run), "transition");
   }
@@ -588,6 +865,7 @@ export function createAgentRunRecorder({
     run: TrackedRun,
     reason: InterruptReason,
   ) {
+    run.interruptRequested = true;
     const { runId, version, status } = run.state;
     if (status === "interrupted") return run.state;
     if (status !== "finalizing") {
@@ -625,6 +903,8 @@ export function createAgentRunRecorder({
             status: "interrupted",
           });
         case "needs_stop_message_replay":
+          // 回収と同じく、追跡中でも「流し直し待ち」として読めるようにする。
+          scope.stopReplays.set(run.state.runId, run.state.version);
           return run.state;
         case "finalized":
           return save(run, result);
@@ -678,12 +958,299 @@ export function createAgentRunRecorder({
 
   async function quiesce(scope: Workspace) {
     scope.quiescing = true;
+    heartbeat?.stop();
     while (scope.pending.size > 0) {
       await Promise.allSettled(scope.pending);
     }
   }
 
+  function interruptForSwitch(scope: Workspace, reason: InterruptReason) {
+    scope.switching ??= quiesce(scope)
+      .then(() => {
+        if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
+        return isEnabled() ? interruptKnown(scope, reason) : [];
+      })
+      .finally(() => {
+        scope.switching = undefined;
+      });
+    return scope.switching;
+  }
+
+  function forgetAll() {
+    heartbeat?.stop();
+    workspace.operations.clear();
+    workspace.runs.clear();
+    workspace.executions.clear();
+    workspace.refused.clear();
+    workspace = createWorkspace();
+  }
+
+  async function recoverWorkspace({
+    minActivityAgeSecs,
+  }: {
+    minActivityAgeSecs: number;
+  }): Promise<WorkspaceRecovery> {
+    if (!isEnabled()) return { kind: "skipped", reason: "not_recording" };
+    const scope = workspace;
+    if (scope.quiescing) return { kind: "skipped", reason: "quiescing" };
+
+    return track(scope, recover(scope, minActivityAgeSecs));
+  }
+
+  async function recover(
+    scope: Workspace,
+    minActivityAgeSecs: number,
+  ): Promise<WorkspaceRecovery> {
+    function recoverySkip() {
+      if (scope !== workspace)
+        return { kind: "skipped", reason: "workspace_changed" } as const;
+      if (scope.quiescing)
+        return { kind: "skipped", reason: "quiescing" } as const;
+      if (!isEnabled())
+        return { kind: "skipped", reason: "not_recording" } as const;
+    }
+
+    const fallback = "AGENT_RUN_RECOVERY_FAILED";
+    function recoveryErrorCode(error: unknown) {
+      const message = error instanceof Error ? error.message : error;
+      const leadingCode =
+        typeof message === "string"
+          ? /^AGENT_RUN_[A-Z0-9_]+\b/u.exec(message)?.[0]
+          : undefined;
+      return parseAgentRunErrorCode(leadingCode) ?? fallback;
+    }
+
+    if (!backend.agentRunListFinalizing || !backend.agentRunRecover) {
+      return { kind: "skipped", reason: "native_error", code: fallback };
+    }
+
+    try {
+      const listed = await backend.agentRunListFinalizing({});
+      let skipped = recoverySkip();
+      if (skipped) return skipped;
+      const finalizing = JSON.parse(listed) as FinalizingRun[];
+
+      const finalizingEvidence: (Pick<Recovery, "runId" | "version"> &
+        TurnPersistence)[] = [];
+      for (const run of finalizing) {
+        if (run.ownedByCaller) continue;
+        const { runId, version } = run;
+        const statusJson = await backend.agentRunGetStatus({ runId });
+        skipped = recoverySkip();
+        if (skipped) return skipped;
+        const status = JSON.parse(statusJson) as StatusRead | null;
+        if (!status || !readTurnPersistence) continue;
+
+        let persistence: TurnPersistence | undefined;
+        try {
+          persistence = await readTurnPersistence({
+            projectId: status.projectId,
+            chatSessionId: status.chatSessionId,
+            userMessageId: run.originUserMessageId,
+            assistantMessageId: run.originAssistantMessageId,
+          });
+        } catch {
+          // Leave unreadable Runs eligible for recovery on the next workspace open.
+        }
+        skipped = recoverySkip();
+        if (skipped) return skipped;
+        const { userMessageComplete, assistantMessageComplete } =
+          persistence ?? {};
+        if (
+          typeof userMessageComplete === "boolean" &&
+          typeof assistantMessageComplete === "boolean"
+        ) {
+          finalizingEvidence.push({
+            runId,
+            version,
+            userMessageComplete,
+            assistantMessageComplete,
+          });
+        }
+      }
+
+      const recovered = await backend.agentRunRecover({
+        minActivityAgeSecs,
+        finalizingEvidence,
+      });
+      skipped = recoverySkip();
+      if (skipped) return skipped;
+      const owners = JSON.parse(recovered) as OwnerRecovery[];
+
+      const results: Pick<Recovery, "runId" | "outcome">[] = [];
+      const stopReplays = new Map<string, number>();
+      let ownerFailures = 0;
+      for (const owner of owners) {
+        if (owner.outcome === "failed") ownerFailures++;
+        else {
+          for (const { runId, version, outcome } of owner.results) {
+            if (outcome === "needs_stop_message_replay")
+              stopReplays.set(runId, version);
+            results.push({ runId, outcome });
+          }
+        }
+      }
+      const listedOwned = await backend.agentRunListOwned?.({});
+      skipped = recoverySkip();
+      if (skipped) return skipped;
+      const ownRuns =
+        listedOwned === undefined
+          ? []
+          : (JSON.parse(listedOwned) as OwnedRun[]);
+      const ownLeftovers: Pick<Recovery, "runId" | "outcome">[] = [];
+      for (const run of ownRuns) {
+        const { runId, status, version } = run;
+        if (status === "interrupted") continue;
+        // Native can list a new Run before start registers its runId.
+        if (
+          scope.runs.has(runId) ||
+          [...scope.operations.values()].some(
+            ({ binding }) =>
+              binding.chatSessionId === run.chatSessionId &&
+              binding.operationId === run.turnId,
+          )
+        )
+          continue;
+
+        const write = { runId, version, reason: "workspace_switched" };
+        try {
+          let reply: string;
+          if (status === "finalizing") {
+            const assistantMessageId = run.originAssistantMessageId;
+            if (!readTurnPersistence || !assistantMessageId) continue;
+            const persistence = await readTurnPersistence({
+              projectId: run.projectId,
+              chatSessionId: run.chatSessionId,
+              userMessageId: run.originUserMessageId,
+              assistantMessageId,
+            });
+            skipped = recoverySkip();
+            if (skipped) return skipped;
+            const { userMessageComplete, assistantMessageComplete } =
+              persistence ?? {};
+            if (
+              typeof userMessageComplete !== "boolean" ||
+              typeof assistantMessageComplete !== "boolean"
+            )
+              continue;
+            reply = await backend.agentRunRecoverFinalizing({
+              ...write,
+              userMessageComplete,
+              assistantMessageComplete,
+            });
+          } else {
+            reply = await backend.agentRunInterrupt({
+              ...write,
+              expectedStatus: status,
+            });
+          }
+          skipped = recoverySkip();
+          if (skipped) return skipped;
+          const result =
+            status === "finalizing"
+              ? (JSON.parse(reply) as Recovery)
+              : undefined;
+          ownLeftovers.push({
+            runId,
+            outcome: result?.outcome ?? "interrupted",
+          });
+          if (
+            result?.outcome === "needs_stop_message_replay" &&
+            result.runId === runId &&
+            result.version === version
+          )
+            stopReplays.set(runId, version);
+        } catch (error) {
+          skipped = recoverySkip();
+          if (skipped) return skipped;
+          logger?.warn(recoveryErrorCode(error));
+        }
+      }
+      for (const [runId, version] of stopReplays)
+        scope.stopReplays.set(runId, version);
+      return { kind: "done", results, ownLeftovers, ownerFailures };
+    } catch (error) {
+      const skipped = recoverySkip();
+      if (skipped) return skipped;
+      return {
+        kind: "skipped",
+        reason: "native_error",
+        code: recoveryErrorCode(error),
+      };
+    }
+  }
+
   return {
+    openInterruptedRun() {
+      const scope = workspace;
+      return {
+        isCurrent: () => scope === workspace && !scope.quiescing && isEnabled(),
+        isDriving: (runId, chatSessionId, turnId) =>
+          scope.runs.has(runId) ||
+          [...scope.operations.values()].some(
+            ({ binding, ready }) =>
+              binding.chatSessionId === chatSessionId &&
+              binding.operationId === turnId &&
+              scope.pending.has(ready),
+          ),
+        needsStopReplay: (runId, version) =>
+          scope.stopReplays.get(runId) === version,
+        read(method, payload) {
+          assertAdmission(scope);
+          const read = backend[method];
+          if (!read) throw new Error("AGENT_RUN_READ_UNAVAILABLE");
+          return read.call(backend, payload);
+        },
+        assertCloseAdmission: () => assertAdmission(scope),
+        enqueueClose(runId, work) {
+          assertAdmission(scope);
+          return enqueue(scope, runId, work);
+        },
+        async close(input) {
+          assertAdmission(scope);
+          const { runId, version, status } = input;
+          const discard = status === "discarded";
+          const write = discard
+            ? backend.agentRunDiscard
+            : backend.agentRunFinishFinalizing;
+          if (!write) throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          const payload =
+            discard || input.minActivityAgeSecs === undefined
+              ? { runId, version }
+              : {
+                  runId,
+                  version,
+                  minActivityAgeSecs: input.minActivityAgeSecs,
+                };
+          const result: unknown = JSON.parse(
+            await write.call(backend, payload),
+          );
+          if (!isAgentRunReadRecord(result) || result.runId !== runId)
+            throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          if (
+            !discard &&
+            result.outcome === "skipped" &&
+            result.version === version &&
+            result.reason === "AGENT_RUN_ACTIVITY_TOO_RECENT"
+          )
+            throw new Error(result.reason);
+          if (
+            "outcome" in result ||
+            result.status !== status ||
+            !isAgentRunReadVersion(result.version) ||
+            result.version !== version + 1
+          )
+            throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          const run = scope.runs.get(runId);
+          if (run) save(run, { runId, version: result.version, status });
+          scope.stopReplays.delete(runId);
+          return discard ? "discarded" : "finished";
+        },
+      };
+    },
+
+    recoverWorkspace,
+
     resolveMastraMemoryRun(key, waiting) {
       if (!isEnabled() || workspace.quiescing) return undefined;
       const run = workspace.operations.get(operationKey(key))?.run;
@@ -703,18 +1270,64 @@ export function createAgentRunRecorder({
       const scope = workspace;
       if (scope.quiescing) return { kind: "unrecorded" };
       if (!isEnabled()) return { kind: "not_recording" };
+      const { w0, userMessage } = input;
+      let initialCheckpoint: ReturnType<typeof buildInitialAgentRunCheckpoint>;
+      if (w0 !== undefined) {
+        if (
+          input.route !== "legacy" ||
+          input.mastraMemoryTurn ||
+          input.supersede !== undefined ||
+          userMessage === undefined
+        ) {
+          return { kind: "unrecorded" };
+        }
+        initialCheckpoint = buildInitialAgentRunCheckpoint({
+          ...input,
+          w0,
+          userMessage,
+        });
+        if (!initialCheckpoint) return { kind: "unrecorded" };
+      }
       const { senderId, operationId, projectId, chatSessionId } = input;
+      const fields = {
+        projectId,
+        chatSessionId,
+        route: input.route,
+        mastraMemoryTurn: input.mastraMemoryTurn ?? false,
+        userMessageId: input.userMessageId,
+        assistantMessageId: input.assistantMessageId,
+        providerId: input.providerId,
+        modelId: input.modelId,
+        endpointHash: input.endpointHash,
+        supersede: input.supersede,
+      };
+      const startFingerprint = JSON.stringify({
+        ...fields,
+        // 従来の入力も JSON 化して照合し、単独のサロゲートを置換文字と区別する。
+        userMessage:
+          initialCheckpoint?.digest ??
+          (userMessage === undefined
+            ? undefined
+            : sha256Hex(JSON.stringify(userMessage))),
+      });
       const key = operationKey(input);
       let operation = scope.operations.get(key);
       if (!operation) {
         const binding = { senderId, operationId, projectId, chatSessionId };
         const pending: Operation = {
           binding,
+          startFingerprint,
+          assistantMessageId: fields.assistantMessageId,
           ready: track(
             scope,
             Promise.resolve()
               .then(async () => {
-                const run = await startRun(scope, input, binding);
+                const run = await startRun(
+                  scope,
+                  { senderId, operationId, ...fields },
+                  binding,
+                  initialCheckpoint,
+                );
                 pending.run = run;
                 return run;
               })
@@ -724,21 +1337,41 @@ export function createAgentRunRecorder({
         operation = pending;
         scope.operations.set(key, operation);
       }
+      if (operation.startFingerprint !== startFingerprint) {
+        return { kind: "unrecorded" };
+      }
+      // 開始待ちの通知は元の結果を共有し、確定済みの checkpoint 付き開始だけ再確認する。
+      const replay =
+        initialCheckpoint !== undefined && !scope.pending.has(operation.ready);
+      const run = await operation.ready;
       if (
-        operation.binding.projectId !== projectId ||
-        operation.binding.chatSessionId !== chatSessionId
+        !run ||
+        scope !== workspace ||
+        (replay &&
+          (scope.runs.get(run.state.runId) !== run ||
+            run.dirty ||
+            run.pendingTransitions > 0 ||
+            !activeStatuses.has(run.state.status)))
       ) {
         return { kind: "unrecorded" };
       }
-      const run = await operation.ready;
-      return run && scope === workspace
-        ? { kind: "recorded", runId: run.state.runId }
-        : { kind: "unrecorded" };
+      return { kind: "recorded", runId: run.state.runId };
     },
 
     async recordResponse(input) {
       const scope = workspace;
-      if (scope.quiescing) return "failed";
+      if (scope.quiescing) {
+        const operation = scope.operations.get(operationKey(input));
+        if (
+          operation &&
+          operation.binding.projectId === input.projectId &&
+          operation.assistantMessageId === input.chatMessageId &&
+          isEnabled()
+        ) {
+          scope.refused.add(operation.run ?? operation);
+        }
+        return "failed";
+      }
       if (!isEnabled()) return "not_recording";
       const { executionId, chatMessageId, model, toolUses } = input;
       try {
@@ -746,6 +1379,8 @@ export function createAgentRunRecorder({
           scope,
           input,
           async (run) => {
+            if (chatMessageId !== run.persistenceKey.assistantMessageId)
+              return "failed";
             const validToolUses = toolUses.filter(
               ({ id }) =>
                 typeof id === "string" && id !== "" && id === id.trim(),
@@ -777,25 +1412,41 @@ export function createAgentRunRecorder({
                     executionState: "pending",
                   }),
                 );
-                binding = await append(scope, run, entries, false);
+                binding = await append(scope, run, entries, false, true);
               }
             } catch (error) {
+              if (
+                error instanceof RunNotLiveError ||
+                (error instanceof ExecutionCollisionError &&
+                  !error.beforeAppend)
+              ) {
+                return "failed";
+              }
               result =
-                validToolUses.length === 0 ||
-                error instanceof ExecutionCollisionError
-                  ? "failed"
-                  : "marked_not_resumable";
+                validToolUses.length === 0 ? "failed" : "marked_not_resumable";
             }
             if (
               result === "marked_not_resumable" ||
               validToolUses.length !== toolUses.length
             ) {
               await prepare(scope, run);
+              if (
+                toolUses.length > 0 &&
+                !activeStatuses.has(run.state.status)
+              ) {
+                return "failed";
+              }
               await writeState(scope, run, "agentRunMarkNotResumable", {
                 runId: run.state.runId,
                 expectedStatus: run.state.status,
                 reason: "ledger_write_failed",
               });
+            }
+            if (
+              result !== "failed" &&
+              (!binding || scope.executions.get(executionId) === binding)
+            ) {
+              await writeResponseCheckpoint(scope, run, input);
             }
             if (binding) {
               if (scope.executions.get(executionId) !== binding)
@@ -876,30 +1527,63 @@ export function createAgentRunRecorder({
       return interruptAdmitted(reason, senderId);
     },
 
-    interruptForSwitch(reason) {
+    async beginSwitch(reason) {
       const scope = workspace;
-      scope.switching ??= quiesce(scope)
-        .then(() => {
-          if (scope !== workspace)
-            throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
-          return isEnabled() ? interruptKnown(scope, reason) : [];
-        })
-        .finally(() => {
-          scope.switching = undefined;
-        });
-      return scope.switching;
+      scope.switchLeases += 1;
+      let resumed = false;
+      const resume: AgentRunSwitchLease["resume"] = async (success) => {
+        if (resumed || scope !== workspace) return;
+        resumed = true;
+        scope.switchLeases -= 1;
+        if (success) {
+          forgetAll();
+          return;
+        }
+        if (scope.switchLeases !== 0) return;
+
+        const refused = new Set(
+          [...scope.refused]
+            .map((target) => ("ready" in target ? target.run : target))
+            .filter((run) => run !== undefined),
+        );
+        scope.refused.clear();
+        // Queue each mark before reopening so later writes on that Run wait for it.
+        const marks = [...refused].map((run) =>
+          enqueue(scope, run, async () => {
+            const { runId, status } = run.state;
+            if (!activeStatuses.has(status)) return;
+            await writeState(scope, run, "agentRunMarkNotResumable", {
+              runId,
+              expectedStatus: status,
+              reason: "ledger_write_failed",
+            });
+          }),
+        );
+        scope.quiescing = false;
+        ensureHeartbeat(scope);
+        // Native logs write errors, and mutate leaves the Run dirty for the next read.
+        await Promise.allSettled(marks);
+      };
+
+      try {
+        const unsettled = await interruptForSwitch(scope, reason);
+        if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
+        return { unsettled, resume };
+      } catch (error) {
+        await resume(false);
+        throw error;
+      }
+    },
+
+    interruptForSwitch(reason) {
+      return interruptForSwitch(workspace, reason);
     },
 
     quiesce() {
       return quiesce(workspace);
     },
 
-    forgetAll() {
-      workspace.operations.clear();
-      workspace.runs.clear();
-      workspace.executions.clear();
-      workspace = createWorkspace();
-    },
+    forgetAll,
 
     openApproval(input) {
       return fromPort(
@@ -957,7 +1641,7 @@ export function createAgentRunRecorder({
     async getPendingApproval(runId) {
       const scope = workspace;
       if (!scope.quiescing && !isEnabled()) return null;
-      assertAdmission(scope);
+      assertPortAdmission(scope, scope.runs.get(runId));
       const read = () =>
         native<
           | (Omit<PendingApproval, "version"> & { interactionVersion: number })
@@ -1019,7 +1703,7 @@ export function createAgentRunRecorder({
         kind: "recorded",
         runId: run.state.runId,
         async transact(op) {
-          assertAdmission(scope);
+          assertAdmission(scope, run);
           if (transactions.getStore()) {
             throw new Error("AGENT_RUN_REENTRANT_TRANSACTION");
           }
@@ -1028,7 +1712,7 @@ export function createAgentRunRecorder({
               throw new Error("AGENT_RUN_NOT_FOUND");
             }
             return mutate(run, async () => {
-              const transaction: Transaction = { run, active: true };
+              const transaction: Transaction = { run, scope, active: true };
               let state;
               try {
                 state = await transactions.run(transaction, () =>

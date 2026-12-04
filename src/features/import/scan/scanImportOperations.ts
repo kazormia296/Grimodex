@@ -269,10 +269,6 @@ async function importPhases(
   return result(imported);
 }
 
-function eventOrdinal(index: number): string {
-  return `a${String(index).padStart(12, "0")}`;
-}
-
 async function importEvents(
   projectId: string,
   events: readonly ScanEventImportPlan[],
@@ -301,7 +297,6 @@ async function importEvents(
         projectId,
         title: event.title,
         note: event.summary ?? null,
-        ordinal: eventOrdinal(index),
         primaryCodexId: event.entityIds[0] ?? null,
         startTime: nextDay + index,
         startGranularity: "day",

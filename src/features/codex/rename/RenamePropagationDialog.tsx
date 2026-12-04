@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import i18next from "i18next";
+import { toast } from "sonner";
 import {
   Dialog,
   DialogContent,
@@ -13,7 +14,10 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { useRenamePropagationStore } from "./renamePropagationStore";
-import { applyRenamePropagation } from "./renameEngine";
+import {
+  applyRenamePropagation,
+  isRenameVersionMismatch,
+} from "./renameEngine";
 import type { RenameOccurrence, RenameSourceKind } from "./detectOccurrences";
 
 const kindLabels = (): Record<RenameSourceKind, string> => ({
@@ -116,6 +120,15 @@ export function RenamePropagationDialog() {
       close();
     } catch (e) {
       console.error("[codexRename] apply failed", e);
+      if (isRenameVersionMismatch(e)) {
+        // 準備の後に対象の版が進んだ。何も書き換わっておらず、準備時の版が古いので、
+        // 押し直しても同じ失敗になる。閉じて、名前を変え直す（再準備）に任せる。
+        toast.error(t("codex.rename.applyStale"));
+        close();
+        return;
+      }
+      // commit の後の失敗（受領の欠け、通信の不明など）は、書き換わっているかもしれない。
+      toast.error(t("codex.rename.applyFailed"));
       setApplying(false);
     }
   };

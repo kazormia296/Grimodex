@@ -937,6 +937,7 @@ pub mod agent_writes;
 pub mod ai_audit;
 pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
+pub(crate) mod phase_cascade_feed;
 pub mod change_events;
 #[cfg(any(test, feature = "native-current-human-capture"))]
 pub mod chat_typed_writes;
@@ -999,6 +1000,7 @@ pub mod web_editor_handoff;
 pub mod write_clock;
 pub use write_clock::{read_db_clock, DbClock};
 pub mod workspace;
+pub mod profile_lease;
 pub mod workspace_lease;
 pub mod workspace_lifecycle;
 

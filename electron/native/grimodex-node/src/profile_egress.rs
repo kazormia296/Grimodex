@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context};
+use grimodex_db::profile_lease::ProfileLease;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -117,6 +118,8 @@ struct State {
     /// reservation). `license-control` then uses the restricted client
     /// (DR-DA2-4). Process-local and never cleared.
     activation_reserved: bool,
+    /// The exclusive MCP lease lives as long as the process-local reservation.
+    activation_lease: Option<ProfileLease>,
     /// Process-local, never persisted, never cleared (DR-DA2-8).
     unavailable: Option<ProfileEgressUnavailable>,
 }
@@ -338,10 +341,16 @@ impl ProfileEgressState {
         Ok(status_locked(&state))
     }
 
+    pub(crate) fn user_data_dir(&self) -> Option<&Path> {
+        self.path.parent()
+    }
+
     /// Stage 1 marks the reservation here, in the same synchronous call that
     /// consumed the grant (DR-DA2-4).
-    pub(crate) fn mark_activation_reserved(&self) {
-        self.lock().activation_reserved = true;
+    pub(crate) fn mark_activation_reserved(&self, lease: ProfileLease) {
+        let mut state = self.lock();
+        state.activation_reserved = true;
+        state.activation_lease = Some(lease);
     }
 
     /// `license-control` picks the restricted client once the profile is
@@ -971,7 +980,7 @@ impl ProfileEgressState {
 }
 
 #[cfg(unix)]
-fn sync_parent_directory(parent: &Path) -> anyhow::Result<()> {
+pub(crate) fn sync_parent_directory(parent: &Path) -> anyhow::Result<()> {
     // `Path::parent()` for a relative filename is an empty path.  The
     // profile path is normally absolute, but syncing `.` keeps the durability
     // contract intact for tests and direct embedders as well.
@@ -987,7 +996,7 @@ fn sync_parent_directory(parent: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_directory(_parent: &Path) -> anyhow::Result<()> {
+pub(crate) fn sync_parent_directory(_parent: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -1136,6 +1145,7 @@ impl State {
             workspace_id: None,
             registered_callers: HashMap::new(),
             activation_reserved: false,
+            activation_lease: None,
             unavailable: None,
         }
     }
@@ -1147,6 +1157,13 @@ mod tests {
 
     fn temp_path(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!("grimodex-d2a-{label}-{}.json", Uuid::new_v4()))
+    }
+
+    fn temp_activation_lease(label: &str) -> (PathBuf, ProfileLease) {
+        let dir = temp_path(label).with_extension("");
+        fs::create_dir(&dir).expect("lease directory");
+        let lease = grimodex_db::profile_lease::try_acquire_exclusive(&dir).expect("lease");
+        (dir, lease)
     }
 
     fn publication_identity(
@@ -1516,7 +1533,8 @@ mod tests {
     /// restricted), and the source holds a single assignment to the flag.
     #[test]
     fn no_operation_of_the_writer_releases_the_restriction() {
-        let path = temp_path("one-way");
+        let (dir, lease) = temp_activation_lease("one-way");
+        let path = dir.join("profile-egress.json");
         let state = ProfileEgressState::new(path.clone()).expect("state");
         state
             .activate_first_restricted_publication(
@@ -1539,7 +1557,7 @@ mod tests {
         // DA-2's operations (stage 1's mark, the unavailable reason, the
         // barrier's cancellation) and a real stage-4 token on a restricted
         // profile (refused) do not release it either.
-        state.mark_activation_reserved();
+        state.mark_activation_reserved(lease);
         state.mark_unavailable(ProfileEgressUnavailable::BarrierTimeout);
         state.cancel_legacy_dispatches();
         let real = crate::main_grant::ConsumedProfileActivation::bound_for_test(
@@ -1584,7 +1602,8 @@ mod tests {
             );
         }
         assert!(!production.contains("restricted = false"));
-        let _ = fs::remove_file(path);
+        drop(state);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

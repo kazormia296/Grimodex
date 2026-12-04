@@ -331,9 +331,12 @@ describe("listenMastraAgentTurnProgress", () => {
       expect.any(Function),
     );
     handlers[0]({ ...progressPayload(1), extra: true });
-    handlers[0](progressPayload(1, "5b2e3d4c-0a1b-42c3-8d4e-5f60718293a4"));
-    handlers[0](progressPayload(1));
-    expect(callback).toHaveBeenCalledExactlyOnceWith(progressPayload(1));
+    const event = { kind: "memory-degraded", source: "history" };
+    const own = { ...progressPayload(1), event };
+    handlers[0]({ ...own, event: { ...event, message: "private" } });
+    handlers[0]({ ...own, turnId: "5b2e3d4c-0a1b-42c3-8d4e-5f60718293a4" });
+    handlers[0](own);
+    expect(callback).toHaveBeenCalledExactlyOnceWith(own);
   });
 
   it.each([1, 3])(

@@ -50,7 +50,7 @@ const snap: CodexSnapshot = {
   aliases: ["アリー"],
   summary: "15歳。",
   contentPlain: "町に住む。",
-  details: [{ name: "年齢", value: "15" }],
+  details: [{ name: "年齢", value: "15", fieldType: "text" }],
 };
 
 const sourceRevision = {
@@ -85,7 +85,7 @@ describe("runImpactReview", () => {
   it("returns no-candidates and advances baseline when diff exists but no scenes match", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([]);
     const res = await runImpactReview("e1");
@@ -104,7 +104,7 @@ describe("runImpactReview", () => {
   it("passes the changed entry id so narrowing can load semantic-linked scenes", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([]);
 
@@ -122,7 +122,7 @@ describe("runImpactReview", () => {
   it("starts a run with impact_review payload when candidates exist", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },
@@ -157,7 +157,7 @@ describe("runImpactReview", () => {
   it("fetches scene texts in a single batched query, preserving candidate order", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },
@@ -178,7 +178,7 @@ describe("runImpactReview", () => {
   it("advances the baseline when the run completes (onDone wrapper)", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },
@@ -222,7 +222,7 @@ describe("runImpactReview", () => {
       .mockResolvedValueOnce(changed);
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },
@@ -270,7 +270,7 @@ describe("runImpactReview", () => {
       });
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },
@@ -291,7 +291,7 @@ describe("runImpactReview", () => {
   it("aborts when candidate membership changes before the final source guard", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes)
       .mockResolvedValueOnce([
@@ -320,13 +320,13 @@ describe("runImpactReview", () => {
   it("aborts when another review advances the baseline before dispatch", async () => {
     const initialBaseline = {
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     };
     vi.mocked(getBaseline)
       .mockResolvedValueOnce(initialBaseline)
       .mockResolvedValueOnce({
         ...initialBaseline,
-        details: [{ name: "年齢", value: "13" }],
+        details: [{ name: "年齢", value: "13", fieldType: "text" }],
       });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },
@@ -352,11 +352,11 @@ describe("runImpactReview", () => {
     );
     const initialBaseline = {
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     };
     const changedBaseline = {
       ...initialBaseline,
-      details: [{ name: "年齢", value: "13" }],
+      details: [{ name: "年齢", value: "13", fieldType: "text" }],
     };
     Object.defineProperty(initialBaseline, contentHashSymbol, {
       value: "deadbeef",
@@ -388,7 +388,7 @@ describe("runImpactReview", () => {
   it("does not advance a zero-candidate baseline when a semantic candidate appears", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes)
       .mockResolvedValueOnce([])
@@ -406,7 +406,7 @@ describe("runImpactReview", () => {
   it("aborts when a selected scene changed before the final source guard", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },
@@ -438,7 +438,7 @@ describe("runImpactReview", () => {
   it("maps an atomic backend source mismatch to retryable source-changed without advancing baseline", async () => {
     vi.mocked(getBaseline).mockResolvedValue({
       ...snap,
-      details: [{ name: "年齢", value: "12" }],
+      details: [{ name: "年齢", value: "12", fieldType: "text" }],
     });
     vi.mocked(narrowCandidateScenes).mockResolvedValue([
       { sceneId: "s1", score: 1, matchedBy: ["dense"] },

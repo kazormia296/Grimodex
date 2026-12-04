@@ -563,7 +563,7 @@ pub(crate) fn build_request(
     endpoints: ProviderEndpoints<'_>,
     body: &Value,
 ) -> reqwest::RequestBuilder {
-    let url = format!("{}/responses", provider.base_url(endpoints));
+    let url = provider.responses_url(endpoints);
     let mut req = client.post(url).header("content-type", "application/json");
     let needs_auth = match provider {
         AiProvider::OpenaiCompatible => !api_key.is_empty(),
@@ -586,7 +586,14 @@ pub async fn send(
     params: &ChatParams<'_>,
     messages: &[(&str, &str)],
 ) -> anyhow::Result<ChatResponse> {
-    let client = reqwest::Client::new();
+    send_using(&crate::ai_http_client()?, params, messages).await
+}
+
+pub(crate) async fn send_using(
+    client: &reqwest::Client,
+    params: &ChatParams<'_>,
+    messages: &[(&str, &str)],
+) -> anyhow::Result<ChatResponse> {
     let (instructions, input) = build_chat_input(messages);
     let mut body = base_body(params.model, &instructions, input, None);
     apply_reasoning(
@@ -603,7 +610,7 @@ pub async fn send(
         params.openrouter_provider_pin,
     );
 
-    let result = send_and_parse_json(&client, params, &body).await?;
+    let result = send_and_parse_json(client, params, &body).await?;
     parse_output(
         &result,
         &ParseResponsesOptions {
@@ -618,7 +625,7 @@ pub async fn send_with_tools(
     messages: &[AgentMessage],
     tools: &[AgentToolDef],
 ) -> anyhow::Result<ChatResponse> {
-    let client = reqwest::Client::new();
+    let client = crate::ai_http_client()?;
     let (instructions, input) = build_agent_input(messages);
     // 空 tools のとき `tools:[]` を送らない(一部互換 gateway が 400)。RAG 単独
     // ターン等でツール定義が空なら tools キー自体を省く。
@@ -757,7 +764,7 @@ pub async fn send_stream(
         return Ok(());
     }
 
-    let client = reqwest::Client::new();
+    let client = crate::ai_http_client()?;
     let (instructions, input) = build_chat_input(messages);
     let mut body = base_body(params.model, &instructions, input, None);
     body["stream"] = json!(true);
@@ -961,11 +968,11 @@ pub(crate) async fn post_effect_prepared(
     api_key: &str,
     body: &Value,
 ) -> anyhow::Result<String> {
-    let client = reqwest::Client::new();
+    let client = crate::ai_http_client()?;
     let endpoints = settings.endpoints();
 
     let req = build_request(&client, &settings.provider, api_key, endpoints, body);
-    let resp = req.send().await?.error_for_status()?;
+    let resp = crate::reject_redirect(req.send().await?)?.error_for_status()?;
     let result: Value = resp.json().await?;
     extract_first_output_text(&result)
 }

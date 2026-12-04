@@ -474,7 +474,7 @@ describe("AI path registry — completeness", () => {
 /**
  * Electron main の書き手の callsite を実ファイルの AST で確かめる（MP-3b）：
  * `pathConstant` が `pathId` の文字列 literal で宣言され、`auditProperty` の property が
- * その定数を指す。
+ * その定数を直接使うか、役割を指定しない場合の既定に使う。
  */
 function mainSourceCarriesAuditPath(input: {
   sourceText: string;
@@ -491,6 +491,21 @@ function mainSourceCarriesAuditPath(input: {
   );
   let declared = false;
   let used = false;
+  const usesPathConstant = (initializer: ts.Expression): boolean => {
+    if (
+      ts.isBinaryExpression(initializer) &&
+      initializer.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken &&
+      ts.isPropertyAccessExpression(initializer.left) &&
+      ts.isIdentifier(initializer.left.expression) &&
+      initializer.left.expression.text === "options" &&
+      initializer.left.name.text === input.auditProperty
+    ) {
+      initializer = initializer.right;
+    }
+    return (
+      ts.isIdentifier(initializer) && initializer.text === input.pathConstant
+    );
+  };
   const visit = (node: ts.Node): void => {
     if (
       ts.isVariableDeclaration(node) &&
@@ -504,8 +519,7 @@ function mainSourceCarriesAuditPath(input: {
     if (
       ts.isPropertyAssignment(node) &&
       node.name.getText(sourceFile) === input.auditProperty &&
-      ts.isIdentifier(node.initializer) &&
-      node.initializer.text === input.pathConstant
+      usesPathConstant(node.initializer)
     ) {
       used = true;
     }
@@ -566,30 +580,44 @@ describe("AI path registry — the main-agent audit owner (MP-3b, DR-MP3-23)", (
           auditProperty: callsite.auditProperty,
         }),
         `${callsite.sourceRef} に ${callsite.pathConstant} = "${callsite.pathId}" と ` +
-          `${callsite.auditProperty}: ${callsite.pathConstant} が無い`,
+          `${callsite.auditProperty} への定数の適用が無い`,
       ).toBe(true);
     },
   );
 
-  it("the callsite check fails for a source without the constant or its use (negative control)", () => {
+  it("the callsite check requires the declared path as the direct value or the default for the role option", () => {
     const input = {
       pathId: "chat_agent_main",
       pathConstant: "MAIN_AGENT_AUDIT_PATH_ID",
       auditProperty: "pathId",
     };
-    const good =
-      'export const MAIN_AGENT_AUDIT_PATH_ID = "chat_agent_main";\n' +
-      "const ctx = { pathId: MAIN_AGENT_AUDIT_PATH_ID };";
-    expect(mainSourceCarriesAuditPath({ ...input, sourceText: good })).toBe(
-      true,
-    );
+    const declared =
+      'export const MAIN_AGENT_AUDIT_PATH_ID = "chat_agent_main";\n';
+    for (const initializer of [
+      "MAIN_AGENT_AUDIT_PATH_ID",
+      "options.pathId ?? MAIN_AGENT_AUDIT_PATH_ID",
+    ]) {
+      expect(
+        mainSourceCarriesAuditPath({
+          ...input,
+          sourceText: `${declared}const c = { pathId: ${initializer} };`,
+        }),
+        initializer,
+      ).toBe(true);
+    }
     for (const sourceText of [
       // the constant names another path
       'export const MAIN_AGENT_AUDIT_PATH_ID = "other";\nconst c = { pathId: MAIN_AGENT_AUDIT_PATH_ID };',
       // declared but never used as the audit property
-      'export const MAIN_AGENT_AUDIT_PATH_ID = "chat_agent_main";',
-      // a literal in place of the constant
-      'export const MAIN_AGENT_AUDIT_PATH_ID = "chat_agent_main";\nconst c = { pathId: "chat_agent_main" };',
+      declared,
+      // the dynamic branch no longer uses the declared default
+      `${declared}const c = { pathId: options.pathId ?? "chat_agent_main" };`,
+      // an unrelated option must not select an audit path
+      `${declared}const c = { pathId: options.projectId ?? MAIN_AGENT_AUDIT_PATH_ID };`,
+      // the role can never be selected with the fallback first
+      `${declared}const c = { pathId: MAIN_AGENT_AUDIT_PATH_ID ?? options.pathId };`,
+      // a literal in place of the direct use of the constant
+      `${declared}const c = { pathId: "chat_agent_main" };`,
       // a mention in a comment only
       '// MAIN_AGENT_AUDIT_PATH_ID = "chat_agent_main"; pathId: MAIN_AGENT_AUDIT_PATH_ID',
     ]) {

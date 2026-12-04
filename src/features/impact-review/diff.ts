@@ -27,6 +27,12 @@ export interface ImpactChange {
   new: string;
 }
 
+export interface CodexSnapshotDetail {
+  name: string;
+  value: string;
+  fieldType?: string;
+}
+
 /**
  * フェーズ別オーバーライドのスナップショット。
  * 値は「上書き値」（null=ベース継承）。base content と同様 contentPlain は
@@ -37,7 +43,7 @@ export interface PhaseSnapshot {
   label: string;
   summary: string | null;
   contentPlain: string | null;
-  details: Array<{ name: string; value: string }>;
+  details: CodexSnapshotDetail[];
 }
 
 /**
@@ -50,7 +56,7 @@ export interface CodexSnapshot {
   aliases: string[];
   summary: string;
   contentPlain: string;
-  details: Array<{ name: string; value: string }>;
+  details: CodexSnapshotDetail[];
   phases?: PhaseSnapshot[];
   /** Writer-side visibility provenance format for safe Phase deletion diffs. */
   visibilityProvenanceVersion?: 1;

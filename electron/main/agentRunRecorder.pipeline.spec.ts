@@ -8,6 +8,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
 import {
+  AGENT_RUN_NOTIFY_COMMAND,
+  type AgentRunNotifyRequest,
+} from "../shared/agentRunLifecycleWire.js";
+import { IPC, type Envelope } from "../shared/ipcContract.js";
+import {
   bindCanonicalAuthorityContext,
   NAPI_COMMANDS,
   type NapiBackendLike,
@@ -32,11 +37,34 @@ import {
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
   recordLegacyAgentResponse,
+  registerIpcRouter,
 } from "./ipc.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 
-vi.mock("electron", () => ({ dialog: {} }));
+const ipc = vi.hoisted(() => ({
+  getWindow: vi.fn(),
+  handle:
+    vi.fn<
+      (
+        channel: string,
+        handler: (
+          event: { sender: unknown },
+          command: unknown,
+          args: unknown,
+        ) => Promise<Envelope>,
+      ) => void
+    >(),
+}));
+
+vi.mock("electron", () => ({
+  dialog: {},
+  ipcMain: { handle: ipc.handle, on: vi.fn() },
+}));
+vi.mock("./windows.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./windows.js")>()),
+  getWindow: ipc.getWindow,
+}));
 
 type NativeBackendInstance = NapiBackendLike &
   Parameters<typeof createAgentRunRecorder>[0]["backend"] &
@@ -83,10 +111,12 @@ async function openFixture({
   route = "legacy",
   readPersistence = false,
   toolInputDigest = () => fixtureDigest,
+  w0,
 }: {
   route?: TurnFixture["route"];
   readPersistence?: boolean;
   toolInputDigest?: typeof agentToolInputDigest;
+  w0?: TurnFixture["w0"];
 } = {}) {
   root = await mkdtemp(path.join(os.tmpdir(), "grimodex-agentrun-"));
   const appData = path.join(root, "app-data");
@@ -156,7 +186,9 @@ async function openFixture({
     return { turn: input, runId: started.runId };
   }
 
-  const { runId } = await startRun(turn);
+  const { runId } = await startRun(
+    w0 ? { ...turn, w0, userMessage: "依頼" } : turn,
+  );
   const status = async (): Promise<unknown> =>
     JSON.parse(await native.agentRunGetStatus({ runId }));
   return {
@@ -365,6 +397,193 @@ async function saveTurnMessages(
     );
   }
 }
+
+describe("agent_run_notify against the real Native addon", () => {
+  it.each([
+    {
+      word: "completed",
+      status: "completed",
+      terminalReason: "completed",
+      interruptReason: null,
+    },
+    {
+      word: "project_switch",
+      status: "interrupted",
+      terminalReason: null,
+      interruptReason: "workspace_switched",
+    },
+  ] as const)(
+    "main 経由で legacy Run を開始し、$word を処理する",
+    async (expected) => {
+      const { native, recorder, turn, openResult, workspacePath } =
+        await openFixture();
+      const profile = await createProfileEgressGate(native);
+      profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+      const sender = { id: turn.senderId, isDestroyed: () => false };
+      ipc.getWindow.mockReturnValue({
+        id: 1,
+        isDestroyed: () => false,
+        webContents: sender,
+      });
+      registerIpcRouter(
+        native,
+        {},
+        undefined,
+        undefined,
+        undefined,
+        profile,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          enabled: true,
+          recorder,
+          lifecycle: {
+            recorder,
+            workspaceMatches: (expectedPath) => workspacePath === expectedPath,
+            resolveStartBinding: async () => ({
+              providerId: turn.providerId,
+              modelId: turn.modelId,
+              endpointHash: turn.endpointHash,
+            }),
+          },
+        },
+      );
+      const registration = ipc.handle.mock.calls.findLast(
+        ([name]) => name === IPC.invoke,
+      );
+      if (!registration) throw new Error("grim:invoke was not registered");
+      const [, invoke] = registration;
+      const run = {
+        ...turn,
+        chatSessionId: "notify-chat",
+        operationId: "notify-operation",
+        userMessageId: "notify-user",
+        assistantMessageId: "notify-assistant",
+      };
+      await native.dbExecute(
+        "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+        [run.chatSessionId, run.projectId, "Notify Chat"],
+        "run",
+      );
+      const scope = {
+        projectId: run.projectId,
+        operationId: run.operationId,
+        expectedWorkspacePath: workspacePath,
+      };
+      const notify = async (request: AgentRunNotifyRequest) => {
+        expect(
+          await invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, request),
+        ).toEqual({
+          ok: true,
+          value: { status: "recorded" },
+        });
+      };
+      const start = {
+        ...scope,
+        event: "start",
+        chatSessionId: run.chatSessionId,
+        userMessageId: run.userMessageId,
+        assistantMessageId: run.assistantMessageId,
+        userMessage: "Fixture message",
+        w0: {
+          userCreatedAt: "2026-12-03T03:00:00.000Z",
+          assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+          turn: {
+            activeSceneId: null,
+            effectiveSceneId: null,
+            mentionedSceneIds: [],
+            mentionedCodexIds: [],
+            commandInstruction: null,
+          },
+          limits: {
+            tokenBudget: 19_200,
+            maxToolCalls: 12,
+            maxUserQuestions: 8,
+          },
+        },
+      } satisfies AgentRunNotifyRequest;
+      expect(
+        await invoke(
+          { sender: { ...sender, id: sender.id + 1 } },
+          AGENT_RUN_NOTIFY_COMMAND,
+          start,
+        ),
+      ).toEqual({
+        ok: true,
+        value: { status: "refused" },
+      });
+      expect(
+        await invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, {
+          ...start,
+          callerIdentity: {},
+        }),
+      ).toEqual({
+        ok: true,
+        value: { status: "invalid" },
+      });
+      await notify(start);
+      expect(ipc.getWindow).toHaveBeenCalledWith("main");
+      expect(
+        await invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, {
+          ...scope,
+          projectId: "other-project",
+          event: "closed",
+          word: "provider_error",
+        }),
+      ).toEqual({
+        ok: true,
+        value: { status: "unrecorded" },
+      });
+      if (expected.word === "completed") {
+        const finalizing = {
+          ...scope,
+          event: "finalizing",
+          word: expected.word,
+          assistantMessageId: run.assistantMessageId,
+        } as const;
+        await notify(finalizing);
+        await notify(finalizing);
+        await saveTurnMessages(native, run);
+        await notify({ ...scope, event: "finalized" });
+      } else {
+        await notify({ ...scope, event: "closed", word: expected.word });
+        // The real recorder rejects finalizing an interrupted Run, so the route returns unrecorded.
+        expect(
+          await invoke({ sender }, AGENT_RUN_NOTIFY_COMMAND, {
+            ...scope,
+            event: "finalizing",
+            word: "completed",
+            assistantMessageId: run.assistantMessageId,
+          }),
+        ).toEqual({
+          ok: true,
+          value: { status: "unrecorded" },
+        });
+      }
+
+      const { rows } = JSON.parse(
+        await native.dbExecute(
+          "SELECT status, terminal_reason, interrupt_reason FROM agent_runs WHERE project_id = ? AND chat_session_id = ? AND turn_id = ?",
+          [run.projectId, run.chatSessionId, run.operationId],
+          "all",
+        ),
+      ) as { rows: unknown[] };
+      expect(rows).toEqual([
+        {
+          status: expected.status,
+          terminal_reason: expected.terminalReason,
+          interrupt_reason: expected.interruptReason,
+        },
+      ]);
+    },
+  );
+});
 
 describe("AgentRun recorder against the real Native addon", () => {
   it("opens and decides a recorded tool call through the real approval exchange", async () => {
@@ -941,8 +1160,21 @@ describe("AgentRun recorder against the real Native addon", () => {
     }
   });
 
-  it("writes the observed legacy response and only a child research execution ID to the real ledger", async () => {
-    const { native, recorder, turn, runId } = await openFixture();
+  it("実 Native では親の応答を台帳とチェックポイントに書き、研究の枝は監査だけに残す", async () => {
+    const { native, recorder, turn, runId } = await openFixture({
+      w0: {
+        userCreatedAt: "2026-12-03T03:00:00.000Z",
+        assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+        turn: {
+          activeSceneId: null,
+          effectiveSceneId: null,
+          mentionedSceneIds: [],
+          mentionedCodexIds: [],
+          commandInstruction: null,
+        },
+        limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+      },
+    });
     const call = {
       type: "tool_use",
       id: "read",
@@ -955,8 +1187,9 @@ describe("AgentRun recorder against the real Native addon", () => {
       executionId: "primary",
       pathId: "chat_agent_main",
     };
+    const thinking = { type: "thinking", content: "思考", signature: "署名" };
     const reply = {
-      blocks: [{ type: "text", text: "assistant text" }, call],
+      blocks: [{ type: "text", content: "応答" }, thinking, call],
       stopReason: "tool_use",
     };
     expect(
@@ -995,7 +1228,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     expect(await readLedger(native, runId)).toHaveLength(1);
     const wire = JSON.parse(
       await native.dbExecute(
-        "SELECT audit_execution_ids FROM agent_runs WHERE run_id = ?",
+        "SELECT audit_execution_ids, checkpoint, checkpoint_step FROM agent_runs WHERE run_id = ?",
         [runId],
         "all",
       ),
@@ -1004,6 +1237,19 @@ describe("AgentRun recorder against the real Native addon", () => {
       "primary",
       "child",
     ]);
+    expect(wire.rows[0].checkpoint_step).toBe(2);
+    expect(JSON.parse(wire.rows[0].checkpoint)).toMatchObject({
+      phase: "batch",
+      conversation: [
+        {
+          executionId: "primary",
+          text: "応答",
+          thinkingBlocks: [thinking],
+          toolUseIds: ["read"],
+          results: [],
+        },
+      ],
+    });
   });
 
   it("records a response, approves its tool, updates the ledger and finalizes", async () => {

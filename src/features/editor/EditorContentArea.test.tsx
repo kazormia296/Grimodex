@@ -70,8 +70,16 @@ vi.mock("@/features/editor/FindScrollbarMarkers", () => ({
   ),
 }));
 vi.mock("@/features/editor/EditorContentSkeleton", () => ({
-  EditorBodyWithLoading: ({ children }: { children: React.ReactNode }) => (
-    <>{children}</>
+  EditorBodyWithLoading: ({
+    children,
+    hidden,
+  }: {
+    children: React.ReactNode;
+    hidden?: boolean;
+  }) => (
+    <div data-testid="editor-body-mock" hidden={hidden}>
+      {children}
+    </div>
   ),
 }));
 vi.mock("@/features/editor/EditorDropDiv", () => ({
@@ -149,6 +157,8 @@ function renderArea(
     findOpen?: boolean;
     isSceneContentLoading?: boolean;
     verticalMode?: boolean;
+    loadFailure?: { nodeId: string; hideBody: boolean } | null;
+    handleTitleEditStart?: () => void;
   } = {},
 ) {
   const settings = makeSettings(spellCheck);
@@ -177,7 +187,8 @@ function renderArea(
         setTitleDraft={() => {}}
         handleTitleSave={options.handleTitleSave ?? (() => Promise.resolve())}
         handleTitleCancel={() => {}}
-        handleTitleEditStart={() => {}}
+        handleTitleEditStart={options.handleTitleEditStart ?? (() => {})}
+        loadFailure={options.loadFailure}
         isSceneContentLoading={options.isSceneContentLoading ?? false}
         sceneId="scene-1"
         zenMode={zenMode}
@@ -291,6 +302,74 @@ describe("EditorContentArea find scrollbar markers", () => {
       "data-enabled",
       "false",
     );
+  });
+});
+
+describe("EditorContentArea load failure", () => {
+  it("別の文書の本文が残る失敗では、本文を隠して案内を出し、題名の入力を始めさせない", () => {
+    const handleTitleEditStart = vi.fn();
+    const view = renderArea(false, null, false, {
+      editorTitle: "題名",
+      loadFailure: { nodeId: "scene-1", hideBody: true },
+      findOpen: true,
+      editor: {} as Editor,
+      handleTitleEditStart,
+    });
+
+    expect(view.getByTestId("editor-body-mock")).not.toBeVisible();
+    expect(view.getByRole("alert").textContent).toContain(
+      "本文を読み込めませんでした",
+    );
+    expect(view.queryByRole("button", { name: "題名" })).toBeNull();
+    fireEvent.click(view.getByText("題名"));
+    fireEvent.keyDown(view.getByText("題名"), { key: "F2" });
+    expect(handleTitleEditStart).not.toHaveBeenCalled();
+    expect(view.getByTestId("find-scrollbar-markers-mock")).toHaveAttribute(
+      "data-enabled",
+      "false",
+    );
+  });
+
+  it("同じ文書の再読込の失敗では、前の本文を見せたまま、題名の入力を始めさせない", () => {
+    const handleTitleEditStart = vi.fn();
+    const view = renderArea(false, null, false, {
+      editorTitle: "題名",
+      loadFailure: { nodeId: "scene-1", hideBody: false },
+      findOpen: true,
+      editor: {} as Editor,
+      handleTitleEditStart,
+    });
+
+    expect(view.getByTestId("editor-body-mock")).toBeVisible();
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.queryByRole("button", { name: "題名" })).toBeNull();
+    fireEvent.click(view.getByText("題名"));
+    fireEvent.keyDown(view.getByText("題名"), { key: "F2" });
+    expect(handleTitleEditStart).not.toHaveBeenCalled();
+    expect(view.getByTestId("find-scrollbar-markers-mock")).toHaveAttribute(
+      "data-enabled",
+      "true",
+    );
+  });
+
+  it("失敗の画面では、入力欄が開いている状態を渡されても入力欄を出さない", () => {
+    const view = renderArea(false, null, false, {
+      editorTitle: "題名",
+      titleEditing: true,
+      titleDraft: "打った題名",
+      loadFailure: { nodeId: "scene-1", hideBody: true },
+    });
+
+    expect(view.queryByDisplayValue("打った題名")).toBeNull();
+    expect(view.getByText("題名")).toBeInTheDocument();
+  });
+
+  it("読込みに成功した画面は、本文と題名のボタンを出す", () => {
+    const view = renderArea(false, null, false, { editorTitle: "題名" });
+
+    expect(view.getByTestId("editor-body-mock")).toBeVisible();
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.getByRole("button", { name: "題名" })).toBeInTheDocument();
   });
 });
 

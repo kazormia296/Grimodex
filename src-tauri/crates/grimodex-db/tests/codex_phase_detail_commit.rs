@@ -911,3 +911,228 @@ fn undo_of_a_phase_commit_after_a_snapshot_restore_is_refused_and_changes_nothin
     assert_eq!(commit_status(&db, &applied_before), "applied");
     assert_eq!(commit_status(&db, &undone_before), "undone");
 }
+
+/// 既存の phase（SQL で入れた、version 2）を NIR の commit で patch し、その commit を Undo する。
+/// 返すのは、commit の id と、Undo の後の phase の live の version。
+fn patch_a_phase_by_commit_then_undo(
+    db: &Database,
+    tag: &str,
+    with_override: bool,
+) -> (String, i64) {
+    db.execute(
+        "INSERT INTO codex_entries
+            (id, project_id, type, name, aliases, summary, content, parent_id, version, created_at, updated_at)
+         VALUES ('entry-existing', 'project-1', 'character', 'Existing', '[]', '', '{}', NULL, 1, 't', 't')",
+        &[],
+        "run",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO codex_entry_phases
+            (id, entry_id, anchor_node_id, label, summary_override, content_override,
+             context_mode_override, version, created_at, updated_at)
+         VALUES ('phase-existing', 'entry-existing', NULL, '旧', NULL, NULL, NULL, 2, 't', 't')",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let overrides = if with_override {
+        seed_definition(db, "def-status", "状態");
+        db.execute(
+            "INSERT INTO codex_phase_detail_overrides (phase_id, definition_id, value)
+             VALUES ('phase-existing', 'def-status', '旧値')",
+            &[],
+            "run",
+        )
+        .unwrap();
+        json!([{ "definitionId": "def-status", "value": "新値" }])
+    } else {
+        json!([])
+    };
+    let patch = json!({
+        "phaseId": "phase-existing",
+        "baseVersion": 2,
+        "label": "更新ラベル",
+        "detailOverrides": overrides,
+    });
+    let pairs = seed_approved_proposals(
+        db,
+        &format!("run-{tag}"),
+        &format!("set-{tag}"),
+        &[("codex.phase.patch", patch.clone())],
+    );
+    let ops = vec![(
+        pairs[0].0.clone(),
+        pairs[0].1.clone(),
+        "codex.phase.patch".to_string(),
+        patch,
+    )];
+    let applied = prepare_and_apply(
+        db,
+        build_prepare(
+            &format!("req-{tag}"),
+            &format!("digest-{tag}"),
+            &format!("set-{tag}"),
+            &format!("run-{tag}"),
+            ops,
+            vec![],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    let commit_id = applied["commitId"].as_str().unwrap().to_string();
+    let undone = narrative_extraction::narrative_extraction_undo_commit(
+        db,
+        replay_payload(&commit_id, &format!("{tag}-undo")),
+    )
+    .expect("undo the phase patch commit");
+    assert_eq!(undone["status"], "undone");
+    let version = db
+        .with_conn(|conn| {
+            let (label, version): (String, i64) = conn.query_row(
+                "SELECT label, version FROM codex_entry_phases WHERE id = 'phase-existing'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(label, "旧", "the undo restores the label");
+            Ok(version)
+        })
+        .unwrap();
+    (commit_id, version)
+}
+
+fn phase_update_payload(
+    request: &str,
+    base_version: i64,
+) -> grimodex_db::codex_writes::AgentCodexMutationPayload {
+    serde_json::from_value(json!({
+        "operation": "phase.update",
+        "projectId": "project-1",
+        "requestId": request,
+        "sessionId": "sess-phase",
+        "eventUid": format!("{request}-event"),
+        "origin": "human",
+        "surface": "manual",
+        "phaseId": "phase-existing",
+        "baseVersion": base_version,
+        "label": "Edited after the undo",
+    }))
+    .expect("phase.update payload")
+}
+
+/// R1：NIR の commit で patch した phase を Undo した後、その phase を通常の書き手で更新できること。
+/// Undo の台帳の after が、戻した行の実際の状態（version と内容）と食い違えば、
+/// 次の事象が NARRATIVE_CHANGE_FEED_DISCONTINUITY で拒否される。
+#[test]
+fn phase_update_after_undoing_a_phase_patch_commit_keeps_the_change_feed_continuous() {
+    let db = migrated_db();
+    let (_, live_version) = patch_a_phase_by_commit_then_undo(&db, "r1-update", false);
+    grimodex_db::codex_writes::agent_codex_mutate_impl(
+        &db,
+        phase_update_payload("r1-update-after", live_version),
+    )
+    .expect("the phase must update after the undo without a feed discontinuity");
+}
+
+/// R1：詳細の値（detailOverrides）を持つ phase を patch した commit の Undo の後でも、phase の更新が台帳の不連続にならないこと。
+/// Undo は値も元に戻す（旧値に戻る）ので、台帳の after が値まで含む live と一致する必要がある。
+#[test]
+fn phase_update_after_undoing_a_phase_patch_commit_with_values_keeps_the_change_feed_continuous() {
+    let db = migrated_db();
+    let (_, live_version) = patch_a_phase_by_commit_then_undo(&db, "r1-values", true);
+    let restored: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT value FROM codex_phase_detail_overrides
+                  WHERE phase_id = 'phase-existing' AND definition_id = 'def-status'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(restored, "旧値", "the undo restores the phase value");
+    grimodex_db::codex_writes::agent_codex_mutate_impl(
+        &db,
+        phase_update_payload("r1-values-after", live_version),
+    )
+    .expect("the phase with values must update after the undo without a feed discontinuity");
+}
+
+fn delete_scene(db: &Database, scene_id: &str) {
+    grimodex_db::domain_writes::tree_node_delete(
+        db,
+        grimodex_db::domain_writes::TreeNodeDeletePayload {
+            project_id: "project-1".to_string(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            session_id: "sess-phase".to_string(),
+            event_uid: uuid::Uuid::new_v4().to_string(),
+            origin: grimodex_db::narrative_extraction::change_feed::NarrativeChangeOrigin::Human,
+            original_transaction_id: None,
+            undo_journal_id: None,
+            node_id: scene_id.to_string(),
+            canonical_payload: None,
+        },
+    )
+    .expect("delete the scene");
+}
+
+/// NIR の commit で作った、anchor つきの phase。その anchor のシーンを削除した後でも、commit を Undo できること。
+/// シーンの削除は phase の anchor を NULL にし、その事象を台帳に残す。Undo の事象の before が
+/// journal の写し（anchor あり）のままだと、台帳の head と食い違って Undo が拒否される。
+#[test]
+fn undo_of_a_phase_create_commit_after_its_anchor_scene_was_deleted() {
+    let db = migrated_db();
+    db.execute(
+        "INSERT INTO codex_entries
+            (id, project_id, type, name, aliases, summary, content, parent_id, version, created_at, updated_at)
+         VALUES ('entry-existing', 'project-1', 'character', 'Existing', '[]', '', '{}', NULL, 1, 't', 't')",
+        &[],
+        "run",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version)
+         VALUES ('scene-a', 'project-1', 'scene', 'Scene A', 'a0', 1)",
+        &[],
+        "run",
+    )
+    .unwrap();
+    let create = json!({
+        "phaseId": "phase-anchored",
+        "entryId": "entry-existing",
+        "anchorNodeId": "scene-a",
+        "label": "Anchored",
+        "detailOverrides": [],
+    });
+    let pairs = seed_approved_proposals(
+        &db,
+        "run-anchor",
+        "set-anchor",
+        &[("codex.phase.create", create.clone())],
+    );
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-anchor",
+            "digest-anchor",
+            "set-anchor",
+            "run-anchor",
+            vec![(
+                pairs[0].0.clone(),
+                pairs[0].1.clone(),
+                "codex.phase.create".to_string(),
+                create,
+            )],
+            vec![],
+        ),
+    );
+    assert_eq!(applied["status"], "applied");
+    let commit_id = applied["commitId"].as_str().unwrap().to_string();
+    delete_scene(&db, "scene-a");
+    let undone = narrative_extraction::narrative_extraction_undo_commit(
+        &db,
+        replay_payload(&commit_id, "anchor-undo"),
+    )
+    .expect("undo the phase create commit after its anchor scene was deleted");
+    assert_eq!(undone["status"], "undone");
+    assert_eq!(phase_rows(&db, "phase-anchored"), 0);
+}

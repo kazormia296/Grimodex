@@ -79,10 +79,10 @@ import {
   listDetailOverridesByPhaseIds,
   listPhasesByEntryIds,
 } from "@/features/codex/phaseApi";
+import { readAiPhaseModeValue } from "@/features/codex/context/aiPhaseResolution";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import {
   computeGlobalSceneOrder,
-  type PhaseResolutionMode,
   type SceneTimeIndex,
 } from "@/features/codex/phaseResolver";
 import { listCodexRelations } from "@/features/codex/codexRelationApi";
@@ -146,7 +146,7 @@ interface CapturedNonSceneContext {
   sourceSnapshot: NonSceneTurnContextRequest["sourceSnapshot"];
   temporalResolution: {
     sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: PhaseResolutionMode;
+    resolutionMode: unknown;
   };
 }
 
@@ -245,7 +245,7 @@ function cloneTemporalResolution(): CapturedNonSceneContext["temporalResolution"
         phaseState.sceneTimeIndex.inheritedStoryOrder,
       ),
     },
-    resolutionMode: phaseState.resolutionMode,
+    resolutionMode: readAiPhaseModeValue(phaseState),
   };
 }
 

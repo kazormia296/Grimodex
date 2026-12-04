@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { CodexEntry } from "../api";
 
 // i18n: return the key so we can assert on stable identifiers.
@@ -56,6 +57,9 @@ vi.mock("../codexRelationApi", () => ({
 }));
 
 import { RelationsTab } from "./RelationsTab";
+import { RelationSection } from "./RelationSection";
+import { setParentRelation } from "../relationApi";
+import { findMentionedEntriesAsync } from "../rustMatcher";
 
 function makeEntry(id: string, name: string): CodexEntry {
   return {
@@ -117,5 +121,75 @@ describe("RelationsTab", () => {
       budgetLabel.compareDocumentPosition(relationTitle) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
+  });
+});
+
+describe("RelationSection child candidates", () => {
+  it("excludes the parent and grandparent from both candidate lists", async () => {
+    const user = userEvent.setup();
+    const entry = { ...self, parentId: "parent" };
+    const grandparent = makeEntry("grandparent", "候補の祖父");
+    const parent = {
+      ...makeEntry("parent", "候補の親"),
+      parentId: "grandparent",
+    };
+    const sibling = {
+      ...makeEntry("sibling", "候補の兄弟"),
+      parentId: "parent",
+    };
+    const unrelated = makeEntry("unrelated", "候補の無関係");
+    entriesHolder.entries = [entry, grandparent, parent, sibling, unrelated];
+    vi.mocked(findMentionedEntriesAsync).mockResolvedValueOnce(
+      entriesHolder.entries,
+    );
+
+    render(<RelationSection entry={entry} />);
+
+    const heading = await screen.findByText("codex.relation.suggestions");
+    const suggestions = within(heading.parentElement!);
+    expect(suggestions.getAllByTitle("codex.relation.addAsChild")).toHaveLength(
+      2,
+    );
+    expect(suggestions.getByText(sibling.name)).toBeInTheDocument();
+    expect(suggestions.getByText(unrelated.name)).toBeInTheDocument();
+    expect(suggestions.queryByText(parent.name)).not.toBeInTheDocument();
+    expect(suggestions.queryByText(grandparent.name)).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "codex.relation.addChild" }),
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "codex.relation.searchPlaceholder" }),
+      "候補",
+    );
+    expect(
+      screen
+        .getAllByRole("button", { name: /候補の/ })
+        .map((button) => button.textContent),
+    ).toEqual([
+      expect.stringContaining(sibling.name),
+      expect.stringContaining(unrelated.name),
+    ]);
+  });
+
+  it("stops at a repeated ancestor and still lets the user detach a parent", async () => {
+    const user = userEvent.setup();
+    const entry = { ...self, parentId: "parent" };
+    const parent = { ...makeEntry("parent", "親"), parentId: "grandparent" };
+    const grandparent = {
+      ...makeEntry("grandparent", "祖父"),
+      parentId: "parent",
+    };
+    entriesHolder.entries = [entry, parent, grandparent];
+
+    const { rerender } = render(<RelationSection entry={entry} />);
+    expect(screen.getByText(parent.name)).toBeInTheDocument();
+
+    await user.click(screen.getByTitle("codex.relation.removeParent"));
+    expect(setParentRelation).toHaveBeenCalledWith(entry.id, null);
+
+    rerender(<RelationSection entry={parent} />);
+    await user.click(screen.getByTitle("codex.relation.removeParent"));
+    expect(setParentRelation).toHaveBeenCalledWith(parent.id, null);
   });
 });

@@ -10,11 +10,13 @@ import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
 import type { TreeNode } from "@/features/tree/api";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
+import type { EditorSticky } from "@/features/editor/stickies/editorStickyTypes";
 import type {
   CodexEntryPayload,
   ForeshadowPayload,
   ScenePayload,
   SnippetPayload,
+  TrashCodexPhasePayload,
 } from "./types";
 
 const enqueueSpy = vi.fn();
@@ -245,6 +247,43 @@ describe("captureSnippetDeletion", () => {
   });
 });
 
+describe("captureSnippetDeletion: 本文の読み手が未登録", () => {
+  it("HTML の本文は退避し、中身を失わない", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet({ content: "<p>本文</p>" }),
+      tempId: "tmp",
+    });
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect((enqueueSpy.mock.calls[0][0].payload as SnippetPayload).body).toBe(
+      "<p>本文</p>",
+    );
+  });
+
+  it("JSON の本文は、登録がある時と同じ文字を使う", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet({
+        content:
+          '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"JSON 本文"}]}]}',
+      }),
+      tempId: "tmp",
+    });
+    expect(enqueueSpy.mock.calls[0][0].previewMeta).toMatchObject({
+      bodyPreview: "JSON 本文",
+    });
+  });
+
+  it("空の doc は退避しない", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet({ content: '{"type":"doc","content":[]}' }),
+      tempId: "tmp",
+    });
+    expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+});
+
 describe("captureForeshadowDeletion", () => {
   it("restorable state axes and dirty timestamp are kept in the durable snapshot", () => {
     const foreshadow: ForeshadowRow = {
@@ -370,6 +409,235 @@ describe("空コンテンツのキャプチャは skip される", () => {
       folderHintName: null,
       tempId: "tmp",
     });
+    expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("ゴミ箱の記録に付箋を残す", () => {
+  const body = JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text: "本文" }] }],
+  });
+  function sticky(over: Partial<EditorSticky> = {}): EditorSticky {
+    return {
+      id: "sticky-1",
+      projectId: "p",
+      documentKey: { kind: "tree", id: "node-1", storage: "database" },
+      body,
+      paletteId: "post-it-playful",
+      colorSlot: 2,
+      inlineOffset: 12.5,
+      blockOffset: 40,
+      zIndex: 3,
+      version: 7,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      ...over,
+    };
+  }
+  const kept = {
+    body,
+    paletteId: "post-it-playful",
+    colorSlot: 2,
+    inlineOffset: 12.5,
+    blockOffset: 40,
+    zIndex: 3,
+  };
+  const payloadOf = () =>
+    enqueueSpy.mock.calls.at(-1)![0].payload as Record<string, unknown>;
+
+  it("scene: 本文・色・位置・重なり順だけを残す（database と file の両方）", () => {
+    captureSceneDeletion({
+      projectId: "p",
+      node: makeNode(),
+      content: body,
+      folderHintName: null,
+      tempId: "tmp-s",
+      stickies: [
+        sticky(),
+        sticky({
+          id: "sticky-2",
+          documentKey: { kind: "tree", id: "node-1", storage: "file" },
+        }),
+      ],
+    });
+    expect(payloadOf().stickies).toStrictEqual([kept, kept]);
+  });
+
+  it("codex: phase の付箋は残さない（付箋の復元は base だけが対象）", () => {
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex(),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-c",
+      stickies: [
+        sticky({
+          documentKey: { kind: "codex", id: "cx-1", phaseId: "phase-1" },
+        }),
+        sticky({
+          zIndex: 9,
+          documentKey: { kind: "codex", id: "cx-1", phaseId: null },
+        }),
+      ],
+    });
+    expect(payloadOf().stickies).toStrictEqual([{ ...kept, zIndex: 9 }]);
+  });
+
+  it("snippet: 付箋を残す", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet(),
+      tempId: "tmp-sn",
+      stickies: [sticky({ documentKey: { kind: "snippet", id: "sn-1" } })],
+    });
+    expect(payloadOf().stickies).toStrictEqual([kept]);
+  });
+
+  it("本文が空でも、付箋があれば保存する", () => {
+    captureSceneDeletion({
+      projectId: "p",
+      node: makeNode(),
+      content: "{}",
+      folderHintName: null,
+      tempId: "tmp-blank-s",
+      stickies: [sticky()],
+    });
+    expect(payloadOf().stickies).toStrictEqual([kept]);
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex({ summary: "", content: "{}" }),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-blank-c",
+      stickies: [
+        sticky({
+          documentKey: { kind: "codex", id: "cx-1", phaseId: null },
+        }),
+      ],
+    });
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet({ content: "{}" }),
+      tempId: "tmp-blank-sn",
+      stickies: [sticky({ documentKey: { kind: "snippet", id: "sn-1" } })],
+    });
+    expect(enqueueSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("本文が読めなかった場面は、復元できる空の本文で保存する", () => {
+    captureSceneDeletion({
+      projectId: "p",
+      node: makeNode(),
+      content: "",
+      folderHintName: null,
+      tempId: "tmp-unread",
+      stickies: [sticky()],
+    });
+    expect(payloadOf().body).toBe("{}");
+  });
+
+  it("本文が空の Codex に Phase の付箋しか無ければ、保存しない", () => {
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex({ summary: "", content: "{}" }),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-phase-only",
+      stickies: [
+        sticky({
+          documentKey: { kind: "codex", id: "cx-1", phaseId: "phase-1" },
+        }),
+      ],
+    });
+    expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+
+  it("付箋が無ければ欄を足さない", () => {
+    captureSnippetDeletion({
+      projectId: "p",
+      snippet: makeSnippet(),
+      tempId: "tmp-sn-2",
+      stickies: [],
+    });
+    expect(payloadOf()).not.toHaveProperty("stickies");
+  });
+});
+
+describe("ゴミ箱の記録に Codex のフェーズを残す", () => {
+  const payloadOf = () =>
+    enqueueSpy.mock.calls.at(-1)![0].payload as CodexEntryPayload;
+  function phase(
+    over: Partial<TrashCodexPhasePayload> = {},
+  ): TrashCodexPhasePayload {
+    return {
+      id: "phase-1",
+      entryId: "cx-1",
+      anchorNodeId: "scene-1",
+      label: "後半",
+      summaryOverride: null,
+      contentOverride: "{}",
+      contextModeOverride: "hidden",
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-02T00:00:00Z",
+      version: 3,
+      detailOverrides: [{ definitionId: "def-1", value: "値" }],
+      ...over,
+    };
+  }
+  const blank = () => makeCodex({ summary: "", content: "{}" });
+  const base = {
+    projectId: "p",
+    categoryLabel: null,
+    iconName: null,
+    tempId: "tmp-phase",
+  };
+
+  it("読んだフェーズを、hidden を含む全列のまま記録に入れる", () => {
+    const phases = [
+      phase(),
+      phase({ id: "phase-2", contextModeOverride: null }),
+    ];
+    captureCodexDeletion({ ...base, entry: makeCodex(), phases });
+    expect(payloadOf().phases).toStrictEqual(phases);
+    expect(payloadOf()).not.toHaveProperty("phasesUnreadable");
+  });
+
+  it("フェーズが 0 件でも、読めたなら phases: [] を入れる（旧い記録と区別できる）", () => {
+    captureCodexDeletion({ ...base, entry: makeCodex(), phases: [] });
+    expect(payloadOf().phases).toStrictEqual([]);
+  });
+
+  it("読めなかった時は phasesUnreadable を付け、phases は入れない", () => {
+    captureCodexDeletion({
+      ...base,
+      entry: makeCodex(),
+      phases: "unreadable",
+    });
+    expect(payloadOf().phasesUnreadable).toBe(true);
+    expect(payloadOf()).not.toHaveProperty("phases");
+  });
+
+  it("phases を渡さない呼び出しは欄を足さない（旧い記録と同じ形）", () => {
+    captureCodexDeletion({ ...base, entry: makeCodex() });
+    expect(payloadOf()).not.toHaveProperty("phases");
+    expect(payloadOf()).not.toHaveProperty("phasesUnreadable");
+  });
+
+  it("本文と概要が空でも、フェーズがあれば保存する", () => {
+    captureCodexDeletion({ ...base, entry: blank(), phases: [phase()] });
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect(payloadOf().phases).toHaveLength(1);
+  });
+
+  it("本文と概要が空でも、フェーズを読めなかったなら保存する", () => {
+    captureCodexDeletion({ ...base, entry: blank(), phases: "unreadable" });
+    expect(enqueueSpy).toHaveBeenCalledTimes(1);
+    expect(payloadOf().phasesUnreadable).toBe(true);
+  });
+
+  it("本文と概要が空で、フェーズが 0 件なら保存しない（今まで通り）", () => {
+    captureCodexDeletion({ ...base, entry: blank(), phases: [] });
     expect(enqueueSpy).not.toHaveBeenCalled();
   });
 });

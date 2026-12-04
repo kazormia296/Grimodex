@@ -19,6 +19,9 @@ use super::commit::{load_commit_by_id, CommitRow};
 use super::detail_operations::collect_detail_value_snapshot;
 use super::foreshadow_operations::collect_aggregate_snapshot;
 use super::models::UndoCommitPayload;
+use super::nir_feed_canonical::{
+    current_state, events_with_canonical_state, transitions_from_applied_states, FeedTransition,
+};
 use super::phase_operations::collect_phase_snapshot;
 use super::phase_undo::{
     reapply_detail_value_create_snapshot, reapply_phase_create_snapshot,
@@ -33,6 +36,7 @@ use super::plot_thread_undo::{
 };
 use super::repository::validate_current_chronicle_live_catalog;
 use super::semantic_bindings::collect_semantic_binding_snapshot;
+use super::temporal_projections::collect_projection_snapshot;
 use super::task_leases::with_immediate_transaction;
 use super::temporal_undo::{
     reapply_constraint_create_snapshot, reapply_node_ensure_snapshot,
@@ -167,6 +171,19 @@ fn mutate_commit(
                         preflight_undo_entity(conn, &payload.project_id, entity)?;
                     }
 
+                    // phase は commit の後に、詳細定義・シーンの削除で値・anchor が変わりうる
+                    // （version は上がらず、変更台帳には update の事象が残る）。Undo の事象の before を
+                    // journal の写しにすると、台帳の head と食い違って Undo が拒否される。
+                    // Undo の直前の live の写しを、事象の before に使う。
+                    let mut phase_before_undo = std::collections::BTreeMap::<String, Value>::new();
+                    for entity in &entities {
+                        if entity_kind(entity)? == "codex_phase" {
+                            let id = entity_id(entity)?;
+                            phase_before_undo
+                                .insert(id.to_string(), collect_phase_snapshot(conn, id)?);
+                        }
+                    }
+
                     // Legacy commits may not yet have their root Forward
                     // maintenance transaction. Materialize it while the
                     // post-apply objects are still live so Feed ownership
@@ -179,6 +196,14 @@ fn mutate_commit(
                         &entities,
                         &application_ids,
                         parsed_receipt.as_ref(),
+                    )?;
+                    // 写しの形が違う種類の Undo の事象の before は、適用の取引が記録した after。
+                    // 今の行にすると、台帳の連続性の検査が、適用の後の書き込みを止められなくなる。
+                    let mut feed_transitions = transitions_from_applied_states(
+                        conn,
+                        &payload.project_id,
+                        original_transaction_id.as_deref(),
+                        &entities,
                     )?;
 
                     // Reverse order: relations first, then entry delete/patch restore, then events.
@@ -250,6 +275,47 @@ fn mutate_commit(
                                 // aggregate is the OCC baseline for the next redo.
                                 obj.insert("beforeSnapshot".to_string(), live);
                             }
+                        } else if (kind == "codex_semantic_binding"
+                            || kind == "temporal_projection")
+                            && op_kind == "patch"
+                        {
+                            // 復元は版を進めるので、journal の古い写しは live と違う。通常の書き手は
+                            // 無いが、次の NIR の patch の before とつながるように live にする。
+                            let live = if kind == "codex_semantic_binding" {
+                                collect_semantic_binding_snapshot(conn, id)?
+                            } else {
+                                collect_projection_snapshot(conn, id)?
+                            };
+                            let live_version = live
+                                .get("version")
+                                .and_then(Value::as_i64)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("{kind} snapshot missing version after undo")
+                                })?;
+                            if let Some(obj) = row.as_object_mut() {
+                                obj.insert("version".to_string(), Value::from(live_version));
+                                // Keep `snapshot` as the post-apply (redo) target.
+                                obj.insert("beforeSnapshot".to_string(), live);
+                            }
+                        } else if kind == "codex_phase" && op_kind == "patch" {
+                            // restore_phase_patch advances the row's version, so the
+                            // journal's pre-commit snapshot (the old version) is no
+                            // longer the live state. The Undo's change-feed `after`
+                            // is this beforeSnapshot: without the live state here the
+                            // next write to the phase (or a delete of its entry)
+                            // fails with NARRATIVE_CHANGE_FEED_DISCONTINUITY.
+                            let live = collect_phase_snapshot(conn, id)?;
+                            let live_version = live
+                                .get("version")
+                                .and_then(Value::as_i64)
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!("phase snapshot missing version after undo")
+                                })?;
+                            if let Some(obj) = row.as_object_mut() {
+                                obj.insert("version".to_string(), Value::from(live_version));
+                                // Keep `snapshot` as the post-apply (redo) target.
+                                obj.insert("beforeSnapshot".to_string(), live);
+                            }
                         }
                         after_entities.push(row);
                     }
@@ -285,9 +351,29 @@ fn mutate_commit(
                         canonical_append.inserted_count == 1,
                         "NEX_CHANGE_EVENT_CORRELATION_FAILED: canonical undo event was not appended"
                     );
-                    let mut maintenance_events = events_from_journal_entities(
-                        &after_entities,
+                    // journal には redo の対象（`snapshot`）をそのまま残し、事象にだけ live の写しを使う。
+                    let mut event_entities = after_entities.clone();
+                    for row in &mut event_entities {
+                        if entity_kind(row)? != "codex_phase" {
+                            continue;
+                        }
+                        let id = entity_id(row)?.to_string();
+                        if let (Some(live), Some(obj)) =
+                            (phase_before_undo.get(&id), row.as_object_mut())
+                        {
+                            obj.insert("snapshot".to_string(), live.clone());
+                        }
+                    }
+                    record_canonical_states_after(
+                        conn,
+                        &payload.project_id,
+                        &entities,
+                        &mut feed_transitions,
+                    )?;
+                    let mut maintenance_events = events_with_canonical_state(
+                        &event_entities,
                         NarrativeChangeCauseKind::Undo,
+                        &feed_transitions,
                     )?;
                     maintenance_events.extend(scene_scope_refresh_events);
                     let maintenance_transaction = if maintenance_events.is_empty() {
@@ -1009,6 +1095,22 @@ fn mutate_commit(
             }
         })
     })
+}
+
+/// Undo の後の正規の状態を after に取る。Undo で消えた行は `None` のまま（事象にも after は無い）。
+fn record_canonical_states_after(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entities: &[Value],
+    transitions: &mut [Option<FeedTransition>],
+) -> anyhow::Result<()> {
+    for (entity, transition) in entities.iter().zip(transitions) {
+        if let Some(transition) = transition {
+            transition.after =
+                current_state(conn, project_id, entity_kind(entity)?, entity_id(entity)?)?;
+        }
+    }
+    Ok(())
 }
 
 fn preflight_undo_entity(

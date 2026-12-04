@@ -1001,11 +1001,16 @@ describe("computePhaseExposureBreakdown", () => {
     expect(result.wikiOnlyCount).toBe(2);
   });
 
-  it("中盤の contextMode override は以降の phases にも持ち越される", () => {
+  it("中盤の hidden Phase の mode と summary を以降に持ち越さない", () => {
     const phases = [
       makePhase({ id: "p1", entryId: "e1" }), // mentioned (継承)
-      makePhase({ id: "p2", entryId: "e1", contextModeOverride: "hidden" }),
-      makePhase({ id: "p3", entryId: "e1" }), // hidden (継承)
+      makePhase({
+        id: "p2",
+        entryId: "e1",
+        contextModeOverride: "hidden",
+        summaryOverride: "後続に継承させない長い要約",
+      }),
+      makePhase({ id: "p3", entryId: "e1" }), // mentioned (継承)
       makePhase({ id: "p4", entryId: "e1", contextModeOverride: "always" }),
     ];
     const result = computePhaseExposureBreakdown({
@@ -1013,20 +1018,22 @@ describe("computePhaseExposureBreakdown", () => {
       baseContextMode: "mentioned",
       phases,
     });
-    expect(result.aiVisibleCount).toBe(2); // p1 (mentioned), p4 (always)
-    expect(result.wikiOnlyCount).toBe(2); // p2 (hidden), p3 (hidden 継承)
+    expect(result.aiVisibleCount).toBe(3); // p1, p3 (mentioned), p4 (always)
+    expect(result.wikiOnlyCount).toBe(1); // p2 (hidden)
+    expect(result.maxAiVisibleSummaryChars).toBe(1);
   });
 
-  it("suppress も Wiki-only として扱う", () => {
+  it("suppress は後続に持ち越し Wiki-only として扱う", () => {
     const phases = [
       makePhase({ id: "p1", entryId: "e1", contextModeOverride: "suppress" }),
+      makePhase({ id: "p2", entryId: "e1" }),
     ];
     const result = computePhaseExposureBreakdown({
       baseSummary: "S",
       baseContextMode: "mentioned",
       phases,
     });
-    expect(result.wikiOnlyCount).toBe(1);
+    expect(result.wikiOnlyCount).toBe(2);
     expect(result.aiVisibleCount).toBe(0);
   });
 

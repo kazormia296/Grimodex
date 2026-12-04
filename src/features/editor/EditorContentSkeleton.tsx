@@ -58,6 +58,8 @@ export function EditorContentSkeleton({
 
 interface EditorBodyWithLoadingProps {
   isLoading: boolean;
+  /** 読込みに失敗した文書の本文を隠す（editor は外さない）。 */
+  hidden?: boolean;
   children: React.ReactNode;
 }
 
@@ -71,6 +73,7 @@ interface EditorBodyWithLoadingProps {
  */
 export function EditorBodyWithLoading({
   isLoading,
+  hidden,
   children,
 }: EditorBodyWithLoadingProps) {
   const reduced = useReducedMotion();
@@ -92,7 +95,7 @@ export function EditorBodyWithLoading({
   }, [isLoading, reduced]);
 
   return (
-    <div className="relative">
+    <div className="relative" hidden={hidden}>
       {isLoading && (
         <div className="absolute inset-0 z-10 bg-content-background">
           <EditorContentSkeleton />

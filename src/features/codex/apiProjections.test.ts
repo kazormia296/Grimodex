@@ -6,6 +6,8 @@ import {
   listCodexEntriesForContext,
   listCodexContextMetadata,
   listCodexEntriesForContextByIds,
+  listCodexEntriesForReadings,
+  listCodexEntriesForRename,
   listCodexContentsForBaseline,
 } from "./api";
 
@@ -63,18 +65,27 @@ beforeAll(async () => {
 });
 
 describe("listCodexMatchTargets", () => {
-  it("ローカル照合用の軽量列だけを返す (icon/notes/content を含まない)", async () => {
+  it("基本設定の露出モードを含む軽量列だけを返す", async () => {
     const rows = await listCodexMatchTargets(PROJECT_A);
     const alice = rows.find((r) => r.id === "m10-alice");
     expect(alice).toBeDefined();
     expect(Object.keys(alice!).sort()).toEqual(
-      ["aliases", "excludedAliases", "id", "name", "readings", "type"].sort(),
+      [
+        "aliases",
+        "contextMode",
+        "excludedAliases",
+        "id",
+        "name",
+        "readings",
+        "type",
+      ].sort(),
     );
     expect(alice!.name).toBe("アリス");
     expect(alice!.type).toBe("character");
     expect(alice!.aliases).toBe('["ありす"]');
     expect(alice!.excludedAliases).toBe('["蟻巣"]');
     expect(alice!.readings).toBe('{"アリス":["ありす"]}');
+    expect(alice).toHaveProperty("contextMode", "always");
   });
 
   it("project / type スコープが効く", async () => {
@@ -120,6 +131,32 @@ describe("listCodexEntriesForContext", () => {
 
     const b = await listCodexEntriesForContext(PROJECT_B);
     expect(b.map((r) => r.id)).toEqual(["m10-bob"]);
+  });
+});
+
+it("reads only the project's reading inputs, including base visibility", async () => {
+  const rows = await listCodexEntriesForReadings(PROJECT_A);
+  expect(rows.map((r) => r.id).sort()).toEqual(["m10-alice", "m10-forest"]);
+  expect(rows.find((r) => r.id === "m10-alice")).toEqual({
+    id: "m10-alice",
+    type: "character",
+    name: "アリス",
+    aliases: '["ありす"]',
+    readings: '{"アリス":["ありす"]}',
+    contextMode: "always",
+  });
+});
+
+it("reads only the project's versioned text fields for the rename preview", async () => {
+  const rows = await listCodexEntriesForRename(PROJECT_A);
+  expect(rows.map((r) => r.id).sort()).toEqual(["m10-alice", "m10-forest"]);
+  expect(rows.find((r) => r.id === "m10-alice")).toEqual({
+    id: "m10-alice",
+    name: "アリス",
+    version: expect.any(Number),
+    summary: "主人公",
+    content: CONTENT_A,
+    notes: NOTES_A,
   });
 });
 

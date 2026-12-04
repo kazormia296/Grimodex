@@ -1,0 +1,736 @@
+import { useEffect, useRef, useState } from "react";
+import type { useEditor } from "@tiptap/react";
+import type { Editor as TiptapEditor } from "@tiptap/core";
+import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
+import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
+import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  loadEditorDocument,
+  targetFromTab,
+} from "@/features/editor/document/loadEditorDocument";
+import { recordLoadedPhaseBodySource } from "./inlineAi/inlineAiPhaseBody";
+import {
+  applySceneSidecars,
+  loadSceneSidecars,
+} from "@/features/editor/document/sceneSidecars";
+import {
+  documentKeyFromBinding,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
+import { type EditorInputScopeKey } from "@/features/editor/editorInputReady";
+import {
+  createLoadedTimelapseDescriptor,
+  type LoadedTimelapseDescriptor,
+} from "@/features/editor/sceneEditorTransactionPipeline";
+import {
+  getLogicalScrollOffset,
+  setLogicalScrollOffset,
+} from "@/features/editor/editorLayout";
+import { useTabStore } from "@/features/editor/tabStore";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
+import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
+import {
+  isSameDocumentAsShown,
+  type DocumentLoadFailure,
+} from "./document/loadFailure";
+import { getDocText } from "@/features/editor/RubyNode";
+import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
+import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
+import { findChunkInDoc } from "@/features/semantic-search/findChunkInDoc";
+import { toast } from "sonner";
+import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
+import { markStart, markEnd } from "@/lib/perfLog";
+import i18next from "i18next";
+import type { GroupIndex, TabContentType } from "@/features/editor/tabStore";
+import { backfillPlacedBeatPreview } from "@/features/editor/placedBeatPreviewBackfill";
+import {
+  getFocusedEditor,
+  useFocusedContentEditorStore,
+} from "@/store/focusedContentEditorStore";
+import { hasPendingNir1EvidenceNavigation } from "@/features/related-scenes/nir1EvidenceNavigation";
+import { handlePreSwitchFlushFailure } from "@/features/editor/document/editorSwitchPolicy";
+import type { RefObject } from "react";
+import type { EditorInstanceId } from "./document/documentKey";
+import type { SplitLineage } from "./document/splitLineage";
+import type { PhaseResolutionMode } from "@/features/codex/phaseResolver";
+import type { SceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import type { DeferredPeerPersist } from "./useEditorPaneSave";
+import type { AutoSave } from "@/hooks/useAutoSave";
+import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
+
+export interface EditorCursorState {
+  from: number;
+  to: number;
+  /** Logical block-axis offset, or null if the writing mode changed. */
+  scrollOffset: number | null;
+}
+
+interface EditorPaneDocumentLoadOptions {
+  documentSession: Pick<
+    EditorDocumentSession,
+    "mutationGate" | "setDirtyRef" | "setLoadedPhaseId"
+  >;
+  editor: TiptapEditor | null;
+  nodeId: string;
+  groupIndex: GroupIndex;
+  contentType: TabContentType;
+  isFileBacked: boolean;
+  treeNodeType: "scene" | "note";
+  overridePhaseId: string | null;
+  phaseIdOverride: string | null | undefined;
+  codexPhaseStructureKey: string;
+  phaseResolutionSceneId: string | null;
+  phaseSceneTimeIndex: SceneTimeIndex | null;
+  phaseResolutionMode: PhaseResolutionMode | null;
+  activeDocumentStateKey: string | null;
+  externalReloadNonce: number;
+  inputTargetProjectionKey: string;
+  effectiveInputScopeKey: EditorInputScopeKey;
+  editorRef: RefObject<ReturnType<typeof useEditor> | null>;
+  editorContainerRef: RefObject<HTMLDivElement | null>;
+  editorInstanceIdRef: RefObject<EditorInstanceId>;
+  prevSceneIdRef: RefObject<string>;
+  saveSceneIdRef: RefObject<string>;
+  savedEditorStateRef: RefObject<Map<string, EditorCursorState>>;
+  pendingCursorRestoreRef: RefObject<EditorCursorState | null>;
+  wasEmptyRef: RefObject<boolean>;
+  isVerticalModeNow: () => boolean;
+  loadedDocumentKeyRef: RefObject<DocumentKey | null>;
+  loadedTimelapseDescriptorRef: RefObject<LoadedTimelapseDescriptor | null>;
+  deferredPeerPersistRef: RefObject<DeferredPeerPersist | null>;
+  splitLineage: SplitLineage;
+  flush: AutoSave["flush"];
+  cancel: AutoSave["cancel"];
+  beginApplyingExternalUpdate: () => () => void;
+  runProgrammaticProjectionUpdate: (update: () => void) => void;
+  setIsSceneContentLoading: (loading: boolean) => void;
+  setLoadedProjection: (
+    key: DocumentKey | null,
+    projectId: string | null,
+    projectionKey: string,
+    scopeKey: string,
+  ) => void;
+  setChronicleEventTitle: (title: string) => void;
+}
+
+export function useEditorPaneDocumentLoad({
+  documentSession,
+  editor,
+  nodeId,
+  groupIndex,
+  contentType,
+  isFileBacked,
+  treeNodeType,
+  overridePhaseId,
+  phaseIdOverride,
+  codexPhaseStructureKey,
+  phaseResolutionSceneId,
+  phaseSceneTimeIndex,
+  phaseResolutionMode,
+  activeDocumentStateKey,
+  externalReloadNonce,
+  inputTargetProjectionKey,
+  effectiveInputScopeKey,
+  editorRef,
+  editorContainerRef,
+  editorInstanceIdRef,
+  prevSceneIdRef,
+  saveSceneIdRef,
+  savedEditorStateRef,
+  pendingCursorRestoreRef,
+  wasEmptyRef,
+  isVerticalModeNow,
+  loadedDocumentKeyRef,
+  loadedTimelapseDescriptorRef,
+  deferredPeerPersistRef,
+  splitLineage,
+  flush,
+  cancel,
+  beginApplyingExternalUpdate,
+  runProgrammaticProjectionUpdate,
+  setIsSceneContentLoading,
+  setLoadedProjection,
+  setChronicleEventTitle,
+}: EditorPaneDocumentLoadOptions) {
+  const {
+    mutationGate,
+    setDirtyRef: setIsDirtyRef,
+    setLoadedPhaseId,
+  } = documentSession;
+  const isCodexMode = contentType === "codex";
+  const isEntryMode = contentType !== "scene";
+  const activeTreeProjectId = useTreeStore((state) => state.projectId);
+  const activeWorkspacePath = useWorkspaceStore(
+    (state) => state.activeWorkspacePath,
+  );
+  const workspaceOpenRevision = useWorkspaceStore(
+    (state) => state.workspaceOpenRevision,
+  );
+  const workspaceSwitchInProgress = useWorkspaceStore(
+    (state) => state.workspaceSwitchInProgress,
+  );
+
+  const preserveCurrentLoadedDocumentRef = useRef<string | null>(null);
+  // 失敗した文書の画面。editor に残る本文は、最後に読込みを確定した文書のもの。
+  const [failure, setFailure] = useState<DocumentLoadFailure | null>(null);
+  const shownRef = useRef<{ editor: TiptapEditor; key: DocumentKey } | null>(
+    null,
+  );
+  const loadedCodexTabOverrideRef = useRef<string | null>(null);
+  const externalReloadRef = useRef({
+    key: activeDocumentStateKey,
+    nonce: externalReloadNonce,
+  });
+  if (externalReloadRef.current.key !== activeDocumentStateKey) {
+    externalReloadRef.current = {
+      key: activeDocumentStateKey,
+      nonce: externalReloadNonce,
+    };
+  }
+
+  // Load content when nodeId changes
+  useEffect(() => {
+    if (!editor || !nodeId) return;
+
+    let cancelled = false;
+    setIsSceneContentLoading(true);
+    setFailure(null);
+    const loadWorkspacePath = activeWorkspacePath;
+    const loadWorkspaceRevision = workspaceOpenRevision;
+    const loadProjectId = activeTreeProjectId;
+    const isLoadStale = (): boolean => {
+      const workspace = useWorkspaceStore.getState();
+      const tree = useTreeStore.getState();
+      return (
+        cancelled ||
+        workspace.workspaceSwitchInProgress ||
+        workspace.activeWorkspacePath !== loadWorkspacePath ||
+        workspace.workspaceOpenRevision !== loadWorkspaceRevision ||
+        tree.projectId !== loadProjectId
+      );
+    };
+
+    // Let the post-switch render start the load against the new database. The
+    // dependency on workspaceSwitchInProgress guarantees this effect is
+    // retried once hydration has settled.
+    if (workspaceSwitchInProgress) {
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const target = targetFromTab(contentType, nodeId, {
+      tree: {
+        nodeType: treeNodeType,
+        storage: isFileBacked ? "file" : "database",
+      },
+      phaseIdOverride: overridePhaseId,
+      sceneId: phaseResolutionSceneId,
+    });
+
+    async function switchScene() {
+      markStart("editor.switchScene");
+      const prevId = prevSceneIdRef.current;
+      let loadStarted = false;
+      let attemptedKey: DocumentKey | null = null;
+      try {
+        if (preserveCurrentLoadedDocumentRef.current === nodeId) {
+          preserveCurrentLoadedDocumentRef.current = null;
+          setIsSceneContentLoading(false);
+          return;
+        }
+        // The render-time key reset above keeps this ref aligned with the
+        // currently loaded canonical document without making this load effect
+        // re-run merely because commitLoad published its key.
+        const currentDocumentStateKey = externalReloadRef.current.key;
+        const externalReloadRequested =
+          currentDocumentStateKey !== null &&
+          externalReloadRef.current.nonce !== externalReloadNonce;
+        externalReloadRef.current = {
+          key: currentDocumentStateKey,
+          nonce: externalReloadNonce,
+        };
+        if (externalReloadRequested) {
+          // The reload action chooses the persisted external version. Do not
+          // flush the stale local buffer immediately before replacing it.
+          cancel();
+        } else if (prevId && prevId !== nodeId) {
+          // Save current cursor/scroll state before leaving this scene
+          const ed = editorRef.current;
+          if (ed) {
+            const { from, to } = ed.view.state.selection;
+            savedEditorStateRef.current.set(prevId, {
+              from,
+              to,
+              scrollOffset: editorContainerRef.current
+                ? getLogicalScrollOffset(
+                    editorContainerRef.current,
+                    isVerticalModeNow(),
+                  )
+                : 0,
+            });
+          }
+          await flush();
+        } else if (prevId === nodeId) {
+          // Same node, phase override changed: flush unsaved changes before reloading
+          await flush();
+        }
+        if (isLoadStale()) return;
+        cancel();
+        saveSceneIdRef.current = nodeId;
+        // Invalidate the save binding before loading the next document. The
+        // old binding remains valid only until the pre-switch flush completes.
+        loadStarted = true;
+        mutationGate.beginLoad();
+        splitLineage.reset();
+        // 再ロードする doc は DB の現在の version を持つ。古い pending の
+        // baseVersion で巻き戻さない。変換中に届いた peer の通知も無効。
+        if (editorRef.current)
+          discardPendingForeshadowRefresh(editorRef.current);
+        deferredPeerPersistRef.current = null;
+        loadedTimelapseDescriptorRef.current = null;
+        setLoadedProjection(null, null, "", "");
+        if (getFocusedEditor() === editorRef.current) {
+          useFocusedContentEditorStore.getState().setCurrent(null, null);
+        }
+        // ここから新コンテンツの適用が成功するまで、エディタ内の doc は
+        // 保存禁止 (coreSave が skip)。途中失敗した doc を autosave が
+        // 書き戻すと本文消失になるため。
+
+        // Hold the external-update guard for the entire scene-switch sequence
+        // (setContent + authorship load + foreshadow load). Releasing it earlier
+        // lets a fast typist trigger autosave while marks are mid-load, which
+        // would persist a doc with no setup marks and orphan every setup row.
+        const finishExternalUpdate = beginApplyingExternalUpdate();
+        try {
+          const phaseContext =
+            target.kind !== "codex"
+              ? { mode: "base" as const }
+              : target.phase.mode === "base"
+                ? { mode: "base" as const }
+                : target.phase.mode === "explicit"
+                  ? { mode: "explicit" as const, phaseId: target.phase.phaseId }
+                  : { mode: "auto" as const, sceneId: target.phase.sceneId };
+          const loaded = await loadEditorDocument(target, {
+            codex: {
+              phase: phaseContext,
+              sceneTimeIndex: phaseSceneTimeIndex,
+              resolutionMode: phaseResolutionMode,
+            },
+          });
+          if (isLoadStale()) return;
+          attemptedKey = documentKeyFromBinding(loaded.binding);
+          let loadedBinding = loaded.binding;
+          if (loaded.title !== undefined) {
+            setChronicleEventTitle(loaded.title);
+          }
+          // どの種類も、schema で読めない本文は読込み失敗にする。失敗にしないと TipTap が
+          // 空の文書にし、打った後の自動保存が原文を上書きする。
+          mutationGate.runProgrammatic(() => {
+            markStart(`sceneLoad.setContent.${loaded.binding.kind}`);
+            editor!.commands.setContent(blankIfEmptyDoc(loaded.content), {
+              emitUpdate: false,
+              errorOnInvalidContent: true,
+            });
+            markEnd(`sceneLoad.setContent.${loaded.binding.kind}`);
+          });
+          // editor の本文が入れ替わったのはここ。後の段で失敗しても、残る本文はこの文書のもの。
+          shownRef.current = { editor: editor!, key: attemptedKey };
+          if (loaded.binding.kind === "tree") {
+            const contentLength =
+              typeof loaded.content === "string"
+                ? loaded.content.length
+                : JSON.stringify(loaded.content).length;
+            debugLog.info(
+              "EditorPane",
+              `load ${nodeId.slice(0, 8)}`,
+              JSON.stringify({
+                dbLen: contentLength,
+                docLen: getDocText(editor!.state.doc).length,
+                fileBacked: isFileBacked,
+              }),
+            );
+            try {
+              const beats = JSON.parse(loaded.unplacedBeatsDoc ?? "[]");
+              useUnplacedBeatsStore.getState().setBeats(nodeId, beats, "load");
+            } catch {
+              useUnplacedBeatsStore.getState().setBeats(nodeId, [], "load");
+            }
+            const curPreview = useTreeStore.getState().nodePreviews[nodeId];
+            if (curPreview?.placed == null) {
+              const preview = extractPlacedBeatPreview(editor!.getJSON());
+              if (preview !== "[]") {
+                loadedBinding = await backfillPlacedBeatPreview(
+                  loaded.binding,
+                  loaded.projectId ?? "",
+                  preview,
+                );
+                if (isLoadStale()) return;
+                announcePersistedBinding(
+                  documentKeyFromBinding(loadedBinding),
+                  editorInstanceIdRef.current,
+                  loadedBinding,
+                );
+                useTreeStore
+                  .getState()
+                  .setNodePreview(nodeId, { placed: preview });
+              }
+            }
+          }
+          if (!isEntryMode) {
+            if (isLoadStale()) return;
+            const sidecars = await loadSceneSidecars(
+              nodeId,
+              loaded.projectId ?? loadProjectId,
+            );
+            if (isLoadStale()) return;
+            mutationGate.runProgrammatic(() => {
+              runProgrammaticProjectionUpdate(() => {
+                applySceneSidecars(editor!, nodeId, sidecars, isLoadStale);
+              });
+            });
+          }
+
+          // Publish the canonical binding only after every awaited setup step
+          // has finished. Publishing it before sidecar loading lets the shared
+          // editable hook re-enable input while isApplyingExternalUpdate still
+          // suppresses dirty/autosave, making those keystrokes losable.
+          if (isLoadStale()) return;
+          setLoadedPhaseId(
+            loadedBinding.kind === "codex" ? loadedBinding.phaseId : null,
+          );
+          mutationGate.commitLoad(loadedBinding);
+          splitLineage.load(loadedBinding.kind);
+          const committedProjectId = loaded.projectId ?? loadProjectId;
+          loadedTimelapseDescriptorRef.current =
+            createLoadedTimelapseDescriptor(committedProjectId, loadedBinding);
+          if (isCodexMode && phaseIdOverride === undefined) {
+            loadedCodexTabOverrideRef.current = overridePhaseId ?? null;
+          }
+          const nextDocumentKey = documentKeyFromBinding(loadedBinding);
+          if (loadedBinding.kind === "codex") {
+            recordLoadedPhaseBodySource(
+              nextDocumentKey,
+              loaded.codexContentSourcePhaseId,
+            );
+          }
+          setLoadedProjection(
+            nextDocumentKey,
+            committedProjectId,
+            inputTargetProjectionKey,
+            effectiveInputScopeKey,
+          );
+          setIsSceneContentLoading(false);
+
+          // 表示用の count 系は EditorStatsFooter が isLoading の false 遷移で
+          // 再計算・tree 同期する。ここでは auto-draft 判定用の空判定だけ行う。
+          const count = getDocText(editor!.state.doc).length;
+          setIsDirtyRef.current(false);
+          wasEmptyRef.current = count === 0;
+        } finally {
+          finishExternalUpdate();
+        }
+
+        // シーン/Codex ロード完了後: 使い回しエディタの undo スタックを空にする。
+        // 残すと Ctrl+Z が前シーンの doc スナップショットを復元して本文が消える。
+        if (!isLoadStale() && mutationGate.captureSave() && editor) {
+          resetEditorHistory(editor.view);
+        }
+
+        // Reset scroll to the start edge after scene load; saved state will be
+        // restored below. Both axes so the reset is writing-mode independent.
+        if (editorContainerRef.current) {
+          editorContainerRef.current.scrollTop = 0;
+          editorContainerRef.current.scrollLeft = 0;
+        }
+
+        prevSceneIdRef.current = nodeId;
+
+        // Decide whether to focus the editor immediately.
+        // Tab clicks set the flag; Scenes-panel navigation does not.
+        const focusNow = useEditorSessionStore
+          .getState()
+          .consumeEditorFocusRequest(groupIndex);
+
+        // Clear any pending lazy restore from a previous scene switch so stale
+        // state is never applied if this new switch doesn't produce saved data.
+        pendingCursorRestoreRef.current = null;
+
+        // 伏線パネル / セマンティック検索からのジャンプ要求は saved cursor
+        // 復元より優先する。伏線が先 (両方が同 scene に立つことはほぼ無いが
+        // 念のため固定順)。両方の store から必ず consume する: そうしないと
+        // 敗者側 (例: fJump 採用時の semantic jump) が次の switchScene まで
+        // 残り、別シーンの呼び出しで余計な飛び先になる。
+        const fJump = useForeshadowNavStore.getState().consumeJump(nodeId);
+        const sJumpRaw = useSemanticNavStore.getState().consumeJump(nodeId);
+        const sJump = fJump ? null : sJumpRaw;
+        if (hasPendingNir1EvidenceNavigation(nodeId)) {
+          // The NIR consumer requalifies after this load commits. Do not queue
+          // a saved cursor or a Raw-prefix jump over its final selection.
+          pendingCursorRestoreRef.current = null;
+        } else if (fJump && !cancelled) {
+          requestAnimationFrame(() => {
+            if (cancelled) return;
+            const ed = editorRef.current;
+            if (!ed) return;
+            const docSize = ed.state.doc.content.size;
+            if (fJump.toPos > docSize) {
+              ed.chain().focus().scrollIntoView().run();
+              return;
+            }
+            const from = Math.min(fJump.fromPos, Math.max(0, docSize - 1));
+            const to = Math.min(fJump.toPos, Math.max(0, docSize - 1));
+            ed.chain()
+              .focus()
+              .setTextSelection({ from, to })
+              .scrollIntoView()
+              .run();
+          });
+        } else if (sJump && !cancelled) {
+          requestAnimationFrame(() => {
+            if (cancelled) return;
+            const ed = editorRef.current;
+            if (!ed) return;
+            const range = findChunkInDoc(ed.state.doc, sJump.chunkText);
+            if (!range) {
+              ed.chain().focus().run();
+              return;
+            }
+            const docSize = ed.state.doc.content.size;
+            const from = Math.min(range.from, Math.max(0, docSize - 1));
+            const to = Math.min(range.to, Math.max(0, docSize - 1));
+            ed.chain()
+              .focus()
+              .setTextSelection({ from, to })
+              .scrollIntoView()
+              .run();
+          });
+        } else {
+          // Restore cursor/scroll state if this node was previously visited.
+          const saved = savedEditorStateRef.current.get(nodeId);
+          if (saved && !cancelled) {
+            if (focusNow) {
+              // Tab click: focus the editor and restore cursor/scroll immediately.
+              requestAnimationFrame(() => {
+                if (cancelled) return;
+                const ed = editorRef.current;
+                if (ed) {
+                  const docSize = ed.state.doc.content.size;
+                  const from = Math.min(saved.from, Math.max(0, docSize - 1));
+                  const to = Math.min(saved.to, Math.max(0, docSize - 1));
+                  ed.chain().focus().setTextSelection({ from, to }).run();
+                }
+                if (editorContainerRef.current && saved.scrollOffset != null) {
+                  setLogicalScrollOffset(
+                    editorContainerRef.current,
+                    saved.scrollOffset,
+                    isVerticalModeNow(),
+                  );
+                }
+              });
+            } else {
+              // Scenes-panel navigation: defer restore until the editor is focused
+              // so keyboard navigation in the panel is not interrupted.
+              pendingCursorRestoreRef.current = {
+                from: saved.from,
+                to: saved.to,
+                scrollOffset: saved.scrollOffset,
+              };
+            }
+          } else if (focusNow && !cancelled) {
+            // A freshly created scene has no saved cursor state yet. Mobile
+            // bootstrap/navigation still requested explicit editing focus, so
+            // focus the loaded editor instead of leaving the bottom navigation
+            // (or the temporary preparing state) as the keyboard target.
+            requestAnimationFrame(() => {
+              if (!cancelled) editorRef.current?.chain().focus().run();
+            });
+          }
+        }
+        if (externalReloadRequested && loadedDocumentKeyRef.current) {
+          const reloadedDocumentKey = loadedDocumentKeyRef.current;
+          useEditorSessionStore
+            .getState()
+            .setDocumentDirty(
+              reloadedDocumentKey,
+              false,
+              editorInstanceIdRef.current,
+            );
+          useExternalWriteStore.getState().shiftConflict(reloadedDocumentKey);
+        }
+      } catch (err) {
+        if (!isLoadStale()) {
+          if (!loadStarted) {
+            // The old binding remains authoritative until the pre-switch
+            // flush succeeds. Restore the tab target and keep the live draft;
+            // invalidating the mutation gate here would strand that draft.
+            const handled = handlePreSwitchFlushFailure({
+              loadStarted,
+              previousId: prevId,
+              currentId: nodeId,
+              groupIndex,
+              // Do not use the normal guarded setters here. A failed flush can
+              // itself be caused by a pending inline-AI session, so those
+              // setters would reject the restoration and leave the new tab
+              // selected while the old document is still mounted.
+              restorePrimary: (id) => {
+                const state = useTabStore.getState();
+                if (state.activeTabId === nodeId) {
+                  useTabStore.setState({
+                    activeTabId: id,
+                    activeGroupIndex: 0,
+                  });
+                }
+              },
+              restoreSecondary: (id) => {
+                const state = useTabStore.getState();
+                if (state.secondaryActiveTabId === nodeId) {
+                  useTabStore.setState({ secondaryActiveTabId: id });
+                }
+              },
+              restoreDocumentProjection: () => {
+                if (
+                  !isCodexMode ||
+                  phaseIdOverride !== undefined ||
+                  prevId !== nodeId
+                ) {
+                  return;
+                }
+                const state = useTabStore.getState();
+                const failedOverride = overridePhaseId ?? null;
+                const previousOverride = loadedCodexTabOverrideRef.current;
+                const tabs =
+                  groupIndex === 0 ? state.tabs : state.secondaryTabs;
+                const activeId =
+                  groupIndex === 0
+                    ? state.activeTabId
+                    : state.secondaryActiveTabId;
+                const currentTab = tabs.find((tab) => tab.nodeId === nodeId);
+                if (
+                  activeId !== nodeId ||
+                  currentTab?.contentType !== "codex" ||
+                  (currentTab.overridePhaseId ?? null) !== failedOverride
+                ) {
+                  return;
+                }
+                const restoredTabs = tabs.map((tab) =>
+                  tab.nodeId === nodeId
+                    ? { ...tab, overridePhaseId: previousOverride }
+                    : tab,
+                );
+                if (groupIndex === 0) {
+                  useTabStore.setState({ tabs: restoredTabs });
+                } else {
+                  useTabStore.setState({ secondaryTabs: restoredTabs });
+                }
+              },
+            });
+            if (handled) {
+              // A same-id Phase restoration also changes this effect's
+              // dependency. Skip its second flush/load pass; the old document
+              // is still mounted and remains the authoritative draft.
+              preserveCurrentLoadedDocumentRef.current = prevId;
+            }
+            setIsSceneContentLoading(false);
+            debugLog.error(
+              "EditorPane",
+              `pre-switch save failed ${prevId.slice(0, 8)}`,
+              errorDetail(err),
+            );
+            return;
+          }
+          loadedTimelapseDescriptorRef.current = null;
+          mutationGate.failLoad();
+          setLoadedProjection(null, null, "", "");
+          if (getFocusedEditor() === editorRef.current) {
+            useFocusedContentEditorStore.getState().setCurrent(null, null);
+          }
+          setIsSceneContentLoading(false);
+          const shown = shownRef.current;
+          setFailure({
+            nodeId,
+            hideBody: !isSameDocumentAsShown(
+              shown?.editor === editor ? shown.key : null,
+              attemptedKey,
+              target,
+            ),
+          });
+          // mutation gate は未ロード状態のまま = この doc は保存されない。無言で
+          // rethrow すると「空のエディタが出て本文が消えた」ようにしか見えない
+          // ため、ログ + トーストで可視化する。
+          debugLog.error(
+            "EditorPane",
+            `switchScene failed ${nodeId.slice(0, 8)}`,
+            errorDetail(err),
+          );
+          toast.error(
+            i18next.t("sceneLoad.failed", { reason: rootCause(err) }),
+          );
+        }
+        throw err;
+      } finally {
+        markEnd("editor.switchScene");
+      }
+    }
+
+    // The load path already records and surfaces its terminal failure. Effect
+    // setup cannot await it, so explicitly terminate the rejection instead of
+    // leaking a global unhandled-rejection event.
+    void switchScene().catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    nodeId,
+    editor,
+    activeTreeProjectId,
+    activeWorkspacePath,
+    flush,
+    cancel,
+    isCodexMode,
+    isEntryMode,
+    isFileBacked,
+    treeNodeType,
+    contentType,
+    overridePhaseId,
+    phaseIdOverride,
+    groupIndex,
+    effectiveInputScopeKey,
+    externalReloadNonce,
+    inputTargetProjectionKey,
+    workspaceOpenRevision,
+    workspaceSwitchInProgress,
+    codexPhaseStructureKey,
+    phaseResolutionSceneId,
+    phaseSceneTimeIndex,
+    phaseResolutionMode,
+    beginApplyingExternalUpdate,
+    mutationGate,
+    runProgrammaticProjectionUpdate,
+    setIsDirtyRef,
+    setLoadedPhaseId,
+    splitLineage,
+    deferredPeerPersistRef,
+    editorContainerRef,
+    editorInstanceIdRef,
+    editorRef,
+    isVerticalModeNow,
+    loadedDocumentKeyRef,
+    loadedTimelapseDescriptorRef,
+    pendingCursorRestoreRef,
+    prevSceneIdRef,
+    saveSceneIdRef,
+    savedEditorStateRef,
+    setChronicleEventTitle,
+    setIsSceneContentLoading,
+    setLoadedProjection,
+    wasEmptyRef,
+  ]);
+
+  return failure?.nodeId === nodeId ? failure : null;
+}

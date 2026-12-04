@@ -43,6 +43,7 @@ import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { isRetryCompatibleMetadata } from "./chatMessageRetryCompat";
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 import type { AiAuditTransportContext } from "@/features/ai-audit/transportContext";
+import type { SingleShotAuditContext } from "./singleShotTransport";
 import type { AiAuditJsonObject } from "@/features/ai-audit/types";
 import {
   abortChatStream,
@@ -244,12 +245,11 @@ export async function sendAgentMessage(
 
 /**
  * Send a simple (non-tool) chat message with optional thinking params.
- * `model` は機能別モデル override（None/空なら Rust が settings.model に解決）。
- * 省略時は従来どおり既定モデルを使う＝後方互換。
+ * `model` は機能別の上書き。未指定または空なら Rust が `settings.model` を使う。
  */
 export async function sendChatMessageWithThinking(
   messages: { role: string; content: string }[],
-  auditContext: AiAuditTransportContext,
+  auditContext: SingleShotAuditContext,
   thinkingParams?: ThinkingParams,
   systemCacheSegments?: string[],
   apiVariant?: string | null,

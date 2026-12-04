@@ -1560,18 +1560,20 @@ const FEED_APPEND_CALLERS: [(&str, usize); 24] = [
 
 /// Files that can name a Scene feed object key, and why each can or cannot
 /// write a body-only transaction.
-const SCENE_KEY_BUILDER_FILES: [(&str, &str); 11] = [
+const SCENE_KEY_BUILDER_FILES: [(&str, &str); 13] = [
     ("chronicle_bulk.rs", "Chronicle date paths, outside P_body"),
     ("domain_writes.rs", "tree_node_patch and the Codex rename propagation: body-only for body fields (hook-tested); AI tree plan and folders name structural paths or component keys"),
     ("map_writes.rs", "promotes a sticky to a new Scene: mutation create"),
     ("narrative_extraction/application_contributions.rs", "an identity mapping of Application rows, not a feed writer"),
     ("narrative_extraction/change_feed.rs", "the generic key mapping and the append itself (the classification lives here)"),
     ("narrative_extraction/mod.rs", "temporal Scene patch: change kind calendar or order, never content"),
+    ("narrative_extraction/nir_feed_canonical.rs", "reads the canonical state for the NIR commit's events (temporal Scene kinds: calendar or order, never content); no append"),
     ("plot_threads.rs", "plot markers and branches: not Scene keys"),
     ("project_snapshots.rs", "snapshot restore: origin restore"),
     ("revision_restore.rs", "body version restore: origin restore"),
     ("scene_body.rs", "the body save: body-only (hook-tested)"),
     ("trash_bin.rs", "restore from the trash: mutation restore"),
+    ("trash_bin/phases.rs", "restore of a Codex entry's phases from the trash: codex_phase keys only, never a Scene key"),
 ];
 
 fn production_files() -> Vec<(String, String)> {

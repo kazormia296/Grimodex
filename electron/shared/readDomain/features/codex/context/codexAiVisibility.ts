@@ -61,8 +61,8 @@ export interface CodexAiVisibilityInput<
   readonly phases: readonly CodexEntryPhase[];
   /**
    * The current scene. Empty after trimming (or null, or undefined) means the base
-   * anchor, and the scene cannot be resolved: an entry that one of its phases
-   * hides is hidden (DR-MP4-41). Same for an id the reading order does not have.
+   * anchor, and the scene cannot be resolved: a Phase with an unknown override
+   * closes the entry (DR-MP4-41). Same for an id the reading order does not have.
    */
   readonly sceneId: string | null | undefined;
   readonly sceneTimeIndex: SceneTimeIndex;
@@ -73,9 +73,9 @@ export interface CodexAiVisibility<TEntry> {
   /**
    * Hidden and unknown modes; with `unresolved`, every entry. When the scene
    * cannot be resolved (no scene, or an id the reading order does not have), also
-   * every entry that has a phase one of which hides it (DR-MP4-41). An entry that
-   * has a hiding phase whose anchor scene the resolver cannot place (null, deleted,
-   * archived) is hidden whatever the scene is (DR-MP4-46).
+   * every entry with an unknown Phase mode override (DR-MP4-41). An entry with
+   * such a Phase whose anchor the resolver cannot place (null, deleted, archived)
+   * is hidden whatever the scene is (DR-MP4-46).
    */
   readonly hidden: Set<string>;
   /** The entries that are not hidden, with their text after phase resolution. */
@@ -90,8 +90,7 @@ export interface CodexAiVisibility<TEntry> {
  * The anchor is the current scene when there is one, else base. A scene that is
  * not in the reading order resolves like base (no phase applies; DR-MP4-1 for
  * Codex), and the base anchor applies none either. `decideCodexAiVisibility`
- * does not leave it at that for the visibility decision (DR-MP4-41, below):
- * neither "no scene" nor an unknown scene is read as "public".
+ * also checks for unknown Phase overrides in both cases (DR-MP4-41, below).
  */
 function anchorOf(sceneId: string | null | undefined): TemporalAnchor {
   const trimmed = sceneId?.trim();
@@ -100,7 +99,7 @@ function anchorOf(sceneId: string | null | undefined): TemporalAnchor {
 
 /**
  * The scene cannot be resolved (DR-MP4-41): no phase can be applied for it. Two
- * cases, both fail closed below:
+ * cases, both subject to the unknown-override check below:
  * - A scene id was given (non-empty after trimming) but the reading order does
  *   not have it. The id is archived, in the trash or deleted, the index was just
  *   reset, the id is another project's, or it is a note or a folder: selecting a
@@ -118,7 +117,7 @@ function anchorOf(sceneId: string | null | undefined): TemporalAnchor {
  * The scene id of a `scene` anchor is compared as it is (the resolver does not
  * trim it either): `anchorOf` trims before it builds the anchor, and a caller
  * that builds the anchor itself gets the resolver's reading of the id.
- * `latest` (every phase applied, whatever the scene) and `phase` (a preview of
+ * `latest` (every placeable Phase considered) and `phase` (a preview of
  * one phase) do not depend on a current scene and are not unresolvable here.
  */
 function isAnchorUnresolvable(
@@ -141,37 +140,25 @@ function isAnchorUnresolvable(
 }
 
 /**
- * DR-MP4-41 (fail closed): when the scene cannot be resolved, an entry that one
- * of its phases would hide is hidden. The phases were not applied, so base alone
- * must not be taken as "public" for it. An entry with no phase, or whose phases
- * hide nothing, is unchanged; an entry that is hidden at base stays hidden. A
- * phase whose anchor scene no longer exists (dangling) counts like any other:
- * which phases would apply cannot be told, so it errs on the hiding side.
- * (This reads no anchor. The other half, a hiding phase that lost its anchor while
- * the scene can be resolved, is `listEntryIdsWithOrphanedHiddenPhase`, DR-MP4-46.)
+ * Both Phase closure rules treat unknown overrides as fail closed.
+ * A known hidden override is handled by the AI fold.
  */
-function hasPhaseHiddenFromAi(
-  phases: readonly CodexEntryPhase[] | undefined,
-): boolean {
+export function isUnknownPhaseOverride(mode: string | null): mode is string {
   return (
-    phases?.some(
-      (phase) =>
-        phase.contextModeOverride !== null &&
-        isCodexContextModeHiddenFromAi(phase.contextModeOverride),
-    ) ?? false
+    mode !== null && mode !== "hidden" && isCodexContextModeHiddenFromAi(mode)
   );
 }
 
 /**
  * The ids of the entries that are closed because the scene cannot be resolved
- * (DR-MP4-41): the entries one of whose phases hides them. Empty when the anchor
+ * (DR-MP4-41): entries with an unknown Phase override. Empty when the anchor
  * can be resolved. It is the DR-MP4-41 half of `listEntryIdsClosedForAi`, which
  * `decideCodexAiVisibility` and the chat context sources ask (DR-MP4-46), so the
  * rule is written once. An entry that is already
  * hidden at base may also be named here (closing it changes nothing); do not read
- * this set as "the entries the unresolvable scene is the reason for". A hiding
- * phase that lost its anchor while the scene can be resolved is not named here;
- * see `listEntryIdsWithOrphanedHiddenPhase` and `listEntryIdsClosedForAi`.
+ * this set as "the entries the unresolvable scene is the reason for". For a
+ * resolvable scene, see `listEntryIdsWithOrphanedHiddenPhase` and
+ * `listEntryIdsClosedForAi`.
  */
 export function listEntryIdsClosedWhenSceneUnresolvable(input: {
   readonly anchor: TemporalAnchor;
@@ -181,7 +168,11 @@ export function listEntryIdsClosedWhenSceneUnresolvable(input: {
   const closed = new Set<string>();
   if (!isAnchorUnresolvable(input.anchor, input.sceneTimeIndex)) return closed;
   for (const [entryId, phases] of input.phasesByEntry) {
-    if (hasPhaseHiddenFromAi(phases)) closed.add(entryId);
+    if (
+      phases.some((phase) => isUnknownPhaseOverride(phase.contextModeOverride))
+    ) {
+      closed.add(entryId);
+    }
   }
   return closed;
 }
@@ -212,24 +203,21 @@ export function isPhaseAnchorOrphaned(
  */
 export type OrphanedPhaseCause = "anchor-null" | "anchor-not-in-reading-order";
 
-/** A Phase that hides its entry from the AI and that the resolver cannot place. */
+/** A Phase with an unknown mode override that the resolver cannot place. */
 export interface OrphanedHidingPhase {
   readonly id: string;
   readonly label: string;
-  /** The Phase's `contextModeOverride` (hidden, or a mode that is not known). */
+  /** The Phase's unknown `contextModeOverride`. */
   readonly mode: string;
   readonly cause: OrphanedPhaseCause;
 }
 
 /**
- * DR-MP4-46 (fail closed): the Phases that hide their entry from the AI (hidden,
- * or an unknown mode) and whose anchor the resolver cannot place
- * (`isPhaseAnchorOrphaned`), with the reason. It is the single source of "a hiding
- * Phase lost its anchor": `listEntryIdsWithOrphanedHiddenPhase` (the rule that
- * closes the entry) and every screen that tells the author about it are derived
- * from this function, so what is shown and what is excluded cannot drift apart.
- * A Phase that does not hide (suppress, mentioned, always, text only) is not named,
- * nor is a hiding Phase whose anchor the resolver can place.
+ * DR-MP4-46 (fail closed): Phases with an unknown mode override whose anchor
+ * the resolver cannot place (`isPhaseAnchorOrphaned`), with the reason.
+ * `listEntryIdsWithOrphanedHiddenPhase` and the author-facing warnings both
+ * use this list so the warning and closure criteria stay in sync.
+ * Known modes (including hidden), text-only Phases and placeable Phases are excluded.
  */
 export function listOrphanedHidingPhases(
   phases: readonly Pick<
@@ -241,7 +229,7 @@ export function listOrphanedHidingPhases(
   const out: OrphanedHidingPhase[] = [];
   for (const phase of phases) {
     const mode = phase.contextModeOverride;
-    if (mode === null || !isCodexContextModeHiddenFromAi(mode)) continue;
+    if (!isUnknownPhaseOverride(mode)) continue;
     if (!isPhaseAnchorOrphaned(phase, index)) continue;
     out.push({
       id: phase.id,
@@ -265,8 +253,8 @@ export function listOrphanedHidingPhases(
  * orphaned hiding Phase before it looks at a release (`closedIds` first, then
  * `isReleased`), so a hidden base with a placeable public Phase (always, mentioned,
  * suppress) IS closed by the orphan rule: this returns true for it. Conservative on
- * one side: a placeable public Phase that a later placeable hiding Phase on the same
- * anchor shadows still counts as one that could release.
+ * one side: a placeable public Phase that a later placeable unknown override on the
+ * same anchor shadows still counts as one that could release.
  */
 export function isEntryClosedByOrphanedHidingPhase(input: {
   readonly entryContextMode: string;
@@ -289,14 +277,12 @@ export function isEntryClosedByOrphanedHidingPhase(input: {
 }
 
 /**
- * DR-MP4-46 (fail closed): the ids of the entries that have a Phase which hides
- * them (hidden, or an unknown mode) and whose anchor the resolver cannot place
+ * DR-MP4-46 (fail closed): ids of entries with an unknown Phase override whose
+ * anchor the resolver cannot place
  * (`listOrphanedHidingPhases`). That Phase is skipped, so even where the current
  * scene can be resolved base alone would be read as "public". Whatever the anchor
- * kind and mode, and whether or not the current scene can be resolved. A Phase
- * that does not hide (suppress, mentioned, always, text only) is not named, and an
- * entry whose hiding Phases all have a placeable anchor is not named (the resolver
- * applies those).
+ * kind and mode, and whether or not the current scene can be resolved. Placeable
+ * unknown overrides are handled by Phase resolution.
  */
 export function listEntryIdsWithOrphanedHiddenPhase(input: {
   readonly sceneTimeIndex: SceneTimeIndex;
@@ -314,11 +300,10 @@ export function listEntryIdsWithOrphanedHiddenPhase(input: {
 /**
  * Every entry that is closed to the AI by a Phase rule: the union of
  * `listEntryIdsClosedWhenSceneUnresolvable` (DR-MP4-41: the current scene cannot
- * be resolved) and `listEntryIdsWithOrphanedHiddenPhase` (DR-MP4-46: a hiding
- * Phase lost its anchor scene). `decideCodexAiVisibility` and both chat context
- * sources ask this one function. The codex scope's `latest` is included in the
- * second rule (the user's answer Q-G1 of 2026-11-23): `latest` applies every
- * Phase the resolver can place, but never an orphaned one.
+ * be resolved) and `listEntryIdsWithOrphanedHiddenPhase` (DR-MP4-46: a Phase
+ * with an unknown override lost its anchor). `decideCodexAiVisibility` and both
+ * chat context sources ask this one function. The second rule includes the
+ * Codex scope's `latest` (Q-G1 of 2026-11-23). Its AI fold skips hidden Phases.
  */
 export function listEntryIdsClosedForAi(input: {
   readonly anchor: TemporalAnchor;
@@ -334,9 +319,9 @@ export function listEntryIdsClosedForAi(input: {
 
 /**
  * Hides the entries that `closedIds` names (`listEntryIdsClosedForAi`: the scene
- * cannot be resolved, DR-MP4-41, or a hiding phase lost its anchor, DR-MP4-46) by
- * replacing their resolved `contextMode` with `hidden` (a copy; the input map is
- * not changed). The name says "unresolvable scene" for the first reason only; it is
+ * cannot be resolved, DR-MP4-41, or an unknown override lost its anchor,
+ * DR-MP4-46) by replacing their resolved `contextMode` with `hidden` on a copy.
+ * The name says "unresolvable scene" for the first reason only; it is
  * kept so that the callers' diff stays small. Only the mode is replaced: every
  * consumer reads the mode before it reads a summary, a body or a detail value, so
  * the rest stays as resolved and is never shown.

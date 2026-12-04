@@ -151,7 +151,30 @@ pub(crate) fn generate_append_ordinals(
     after: Option<&str>,
     count: usize,
 ) -> anyhow::Result<Vec<String>> {
-    crate::domain_writes::generate_n_keys_between(after, None, count)
+    use crate::domain_writes::{generate_n_keys_between, validate_order_key};
+
+    // Legacy Scan keys (`a` + 12 digits) that end in `0` are not valid bounds. The key with one
+    // more nonzero digit is valid and sorts after them, so use it as the bound. Stored keys stay.
+    match after {
+        Some(tail) if count > 0 && validate_order_key(tail).is_err() => {
+            generate_n_keys_between(Some(&format!("{tail}1")), None, count)
+        }
+        _ => generate_n_keys_between(after, None, count),
+    }
+}
+
+/// Allocate an ordinal for a new event using its project's write transaction.
+/// A create must not fail because of a stored key, so a tail that cannot be followed
+/// falls back to the fixed key that every create used before.
+pub(crate) fn next_project_event_ordinal(
+    conn: &Connection,
+    project_id: &str,
+) -> anyhow::Result<String> {
+    let tail = project_tail_ordinal(conn, project_id)?;
+    Ok(generate_append_ordinals(tail.as_deref(), 1)
+        .ok()
+        .and_then(|mut keys| keys.pop())
+        .unwrap_or_else(|| "a0".to_string()))
 }
 
 pub(crate) struct ChronicleEventCreateContext<'a> {
@@ -279,9 +302,6 @@ mod unit_tests {
             assert_eq!(append(Some(tail), 1)?, [next]);
         }
         assert_eq!(append(Some("a5"), 3)?, ["a6", "a7", "a8"]);
-        for invalid in ["zz", "b0", "b000", "aé"] {
-            assert!(append(Some(invalid), 1).is_err(), "{invalid}");
-        }
         let keys = append(None, 2_000)?;
         assert_eq!(keys.len(), 2_000);
         assert_eq!(keys[61..63], ["az", "b00"]);
@@ -291,6 +311,12 @@ mod unit_tests {
 
     #[test]
     fn shared_keys_match_js_append_vectors() -> anyhow::Result<()> {
+        for invalid in ["zz", "b0", "b000", "aé", "a000000000000", "a000000000010"] {
+            assert!(
+                crate::domain_writes::generate_n_keys_between(Some(invalid), None, 1).is_err(),
+                "{invalid}"
+            );
+        }
         assert_js_append_vectors(|after, count| {
             crate::domain_writes::generate_n_keys_between(after, None, count)
         })
@@ -298,6 +324,24 @@ mod unit_tests {
 
     #[test]
     fn append_ordinals_match_js_append_vectors() -> anyhow::Result<()> {
-        assert_js_append_vectors(generate_append_ordinals)
+        assert_js_append_vectors(generate_append_ordinals)?;
+        let vectors: Vec<(Option<String>, Vec<String>)> = serde_json::from_str(include_str!(
+            "../../../../../src/features/chronicle/fixtures/event-append-ordinals.json"
+        ))?;
+        for (tail, expected) in vectors {
+            let keys = generate_append_ordinals(tail.as_deref(), expected.len())?;
+            assert_eq!(keys, expected, "{tail:?}");
+            for key in &keys {
+                crate::domain_writes::validate_order_key(key)?;
+            }
+            if let Some(tail) = tail {
+                assert!(keys[0] > tail);
+            }
+            assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+        for unfollowable in ["zz", "aé"] {
+            assert!(generate_append_ordinals(Some(unfollowable), 1).is_err());
+        }
+        Ok(())
     }
 }

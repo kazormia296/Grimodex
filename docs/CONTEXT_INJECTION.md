@@ -79,6 +79,8 @@ L4 のトークン予算超過時、**数値が小さいブロックほど先に
 | **story_time_label** | L3（現在シーン + story-time 直前シーン） | 読み順の直前シーンは従来どおり |
 | **Map User edge → Codex Relation** | L4 BFS | 両端が Codex であること |
 
+> **注記（2026-12-03、Phase hidden の直し）**：Codex 全体を除外する旧記述のうち、Phase が hidden の場合は、その Phase の内容だけを AI に出さない（DR-PHC-1、ADR 013 追補）。base と公開 Phase による項目の判定は変わらない。
+
 > **`focus_subject` は独立スロット（L0〜L6 の外）**：L3 の直後・L4 の前。trim では削られない。
 >
 > **注入順序**（プロンプト配列、`contextBuilder.ts` 1667–1681）:
@@ -112,8 +114,11 @@ L4 のトークン予算超過時、**数値が小さいブロックほど先に
 - ゴミ箱の内容
 - 他チャットセッションのタイトル
 - effective `hidden` の summary / content（注入だけでなく、chat の agent tool の Codex 読み出し、beat・インライン AI の Codex 要約、MCP の Codex 読み出しにも同じく渡さない。agent tool と MCP で hidden の id を指定した応答は、存在しない id と同じ「見つからない」。MCP の `get_codex_entry` の詳細は、hidden の Phase の行（と、同じ項目に hidden の Phase があるときの override が空の Phase）を `phases` に含めない（DR-MP4-45）。地図の AI Branch の種・Spotlight は、場面を持たないので、base が hidden、またはどれかの Phase で hidden のものを除く〔Phase が解除するものも送らない。判定に失敗したら送らない。確認ダイアログでは、送られない Codex の種の chip に「AI には送られません」の注記を出す〕。地図以外では、base が hidden でも現在の場面の Phase が解除したものは、base の文でなく Phase 解決後の summary・content を返す）
+  > **注記（2026-12-03、Phase hidden の直し）**：`effective hidden` のうち Phase に由来するものは項目全体を閉じず、その Phase の summary・content・詳細欄の上書きを適用しない（DR-PHC-1）。項目は公開 base と hidden でない Phase の解決に基づいて判定する（ADR 013 追補）。
 - effective `suppress` の自動注入（Spotlight / Codex スコープ、または `Pin with children` 直下子の明示選択時だけ許可）
 - 現在の場面を Phase が解決できないとき（場面なし、または場面が読む順に無い id。note・folder の選択中、archived・trash・削除済みの場面、index が空の間）は、Phase を適用できないので、いずれかの Phase が hidden にする項目（base が公開でも）を hidden として扱い、chat の通常の文脈（mention・pin・入力 pin・always・child・relation・active tab・POV 名）、agent tool、beat、インライン AI で渡さない（`docs/plans/mastra-mp4-decisions.md` の DR-MP4-41。判定は `codexAiVisibility.ts` の 1 か所）。base が hidden の項目は今までどおり hidden。Codex scope（`latest`＝全 Phase を適用した最終状態）はこの規則の対象外
+
+  > **注記（2026-12-03、Phase hidden の直し）**：場面が解決できないときも、base が公開なら、既知の hidden Phase だけを理由に項目全体を閉じず、Phase を適用しない（DR-PHC-1）。base hidden や不明値の fail-closed は DR-PHC-1（A4）に従う（ADR 013 追補）。
 
 ---
 

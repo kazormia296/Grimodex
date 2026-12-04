@@ -7141,14 +7141,7 @@ mod unit_tests {
     /// exercise a real Reconciliation Envelope's `sourceBasis` (which
     /// re-resolves Source revisions against real domain tables, e.g.
     /// `scene-body` against `tree_nodes`) or Dependency Edge recording need
-    /// the full real migration instead, matching every `tests/*.rs`
-    /// integration test's own `migrated_db()` helper.
-    fn full_migrated_db() -> Database {
-        let db = Database::new(std::path::Path::new(":memory:")).expect("open database");
-        db.migrate().expect("migrate");
-        seed_full_db(db)
-    }
-
+    /// the full current schema.
     fn current_schema_full_db() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
         seed_full_db(db)
@@ -8105,7 +8098,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_list_verified_completed_prefix_only() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         let snapshot_digest =
             seed_ready_observation_candidate(&db, "resume-ready-observation", &catalog);
@@ -8217,7 +8210,7 @@ mod unit_tests {
 
     #[test]
     fn live_catalog_drift_blocks_discovery_and_claim_without_ledger_mutation() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         seed_ready_observation_candidate(&db, "resume-live-catalog-drift", &catalog);
         let ready = list_task_resume_candidates(&db, "project-1")
@@ -8272,7 +8265,7 @@ mod unit_tests {
 
     #[test]
     fn live_catalog_drift_after_claim_rejects_finish_without_terminal_dml() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         seed_ready_observation_candidate(&db, "finish-live-catalog-drift", &catalog);
         let claimed = claim_task(
@@ -8331,7 +8324,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_exclude_review_foreign_and_legacy_runs() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO projects (id, title) VALUES ('project-2', 'Other Project')",
@@ -8378,7 +8371,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_classify_held_and_expired_next_lease() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         seed_ready_observation_candidate(&db, "resume-lease", &catalog);
         let claimed = claim_task(
@@ -8438,7 +8431,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_return_explicit_blocked_durable_inputs() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         create_run(
             &db,
@@ -8498,7 +8491,7 @@ mod unit_tests {
 
     #[test]
     fn snapshot_incomplete_candidate_prefers_live_lease_and_typed_discard_rechecks_it() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         seed_live_existing_events_catalog(&db, &catalog);
         create_run(
@@ -8714,7 +8707,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_fail_closed_on_topology_corruption() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         create_run(
             &db,
@@ -8742,7 +8735,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_fail_closed_on_malformed_current_spec() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         create_run(
             &db,
@@ -8775,7 +8768,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_fail_closed_on_artifact_corruption() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         seed_ready_observation_candidate(&db, "resume-bad-artifact", &catalog);
         db.with_conn(|conn| {
@@ -8798,7 +8791,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_fail_closed_on_catalog_drift() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Sealed title");
         let snapshot_digest =
             seed_ready_observation_candidate(&db, "resume-catalog-drift", &catalog);
@@ -8829,7 +8822,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_fail_closed_on_tampered_snapshot_internals() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         seed_ready_observation_candidate(&db, "resume-source-view-drift", &catalog);
         db.with_conn(|conn| {
@@ -8866,7 +8859,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_revalidate_snapshot_task_output_cas() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         seed_ready_observation_candidate(&db, "resume-snapshot-output-drift", &catalog);
         db.with_conn(|conn| {
@@ -8917,7 +8910,7 @@ mod unit_tests {
                 vec!["scene-1", "scene-2"],
             ),
         ] {
-            let db = full_migrated_db();
+            let db = current_schema_full_db();
             let catalog = test_existing_events_catalog("Existing event");
             let snapshot_payload = test_candidate_snapshot_payload_for_scenes(
                 "project-1",
@@ -8956,7 +8949,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_validate_every_row_before_limit() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let catalog = test_existing_events_catalog("Existing event");
         seed_ready_observation_candidate(&db, "resume-valid-before-limit", &catalog);
         create_run(
@@ -8995,7 +8988,7 @@ mod unit_tests {
 
     #[test]
     fn chronicle_task_resume_candidates_reject_noncanonical_request_coordinates() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         for payload in [
             super::super::models::ListChronicleTaskResumeCandidatesPayload {
                 project_id: " project-1".to_string(),
@@ -9587,7 +9580,7 @@ mod unit_tests {
 
     #[test]
     fn current_chronicle_prepare_rejects_live_catalog_drift_before_commit_dml() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         enable_manual_apply_for_test(&db);
         let run_id = "current-prepare-catalog-drift";
         let (proposal_set_id, proposal_id, revision_id) =
@@ -9645,7 +9638,7 @@ mod unit_tests {
 
     #[test]
     fn current_chronicle_apply_rechecks_live_catalog_before_domain_dml() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         enable_manual_apply_for_test(&db);
         let run_id = "current-apply-catalog-drift";
         let (proposal_set_id, proposal_id, revision_id) =
@@ -9762,7 +9755,7 @@ mod unit_tests {
 
     #[test]
     fn current_chronicle_already_applied_replay_ignores_post_apply_catalog_change() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let run_id = "current-applied-catalog-replay";
         let (proposal_set_id, _, _) = seed_terminal_current_chronicle_proposal(&db, run_id);
         let receipt = json!({
@@ -10006,7 +9999,7 @@ mod unit_tests {
 
     #[test]
     fn generic_task_api_rejects_every_runtime_owned_automatic_run_kind() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         for (index, run_kind) in [
             "freshness-evaluation",
             "backfill",
@@ -10050,7 +10043,7 @@ mod unit_tests {
 
     #[test]
     fn every_generic_public_task_api_rejects_runtime_owned_automatic_runs() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let assert_forbidden = |result: anyhow::Result<Value>| {
             let error = result.expect_err("automatic Run must be owned by its runtime");
             assert!(
@@ -10131,7 +10124,7 @@ mod unit_tests {
 
     #[test]
     fn automatic_owner_finalizer_wins_backfill_and_rebuild_interleaving() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let epoch_id = seed_epoch(&db, "project-1");
         for (index, (run_kind, work_key)) in [
             ("backfill", "backfill-phase-gap"),
@@ -10199,7 +10192,7 @@ mod unit_tests {
 
     #[test]
     fn generic_cancel_persists_millisecond_timestamp_for_resumable_ordering() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         create_run(
             &db,
             CreateRunPayload {
@@ -10239,7 +10232,7 @@ mod unit_tests {
 
     #[test]
     fn every_manual_run_lifecycle_route_stays_after_imported_future_authority() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let future = "2099-01-01T00:00:00.000Z";
         insert_imported_run_with_lifecycle(
             &db,
@@ -10415,7 +10408,7 @@ mod unit_tests {
         // allocation orders after it, so the allocator fails closed with
         // NEX_MAINTENANCE_RUN_TIMESTAMP_INVALID instead of silently ordering
         // new work past the broken row.
-        let malformed = full_migrated_db();
+        let malformed = current_schema_full_db();
         insert_imported_run_with_lifecycle(
             &malformed,
             "imported-malformed",
@@ -10444,7 +10437,7 @@ mod unit_tests {
             .to_string()
             .contains("NEX_MAINTENANCE_RUN_TIMESTAMP_INVALID"));
 
-        let overflow = full_migrated_db();
+        let overflow = current_schema_full_db();
         insert_imported_run_with_lifecycle(
             &overflow,
             "imported-overflow",
@@ -10476,7 +10469,7 @@ mod unit_tests {
 
     #[test]
     fn list_resumable_runs_orders_mixed_legacy_and_rfc3339_instants() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         db.with_conn(|conn| {
             for (run_id, status, created_at, started_at, completed_at) in [
                 (
@@ -10797,7 +10790,7 @@ mod unit_tests {
 
     #[test]
     fn create_system_run_writes_kind_epoch_and_work_key() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let epoch_id = seed_epoch(&db, "project-1");
 
         let created = create_system_run(
@@ -10835,7 +10828,7 @@ mod unit_tests {
 
     #[test]
     fn create_system_run_running_only_reuses_running_but_not_completed() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let epoch_id = seed_epoch(&db, "project-1");
         let spec = json!({});
 
@@ -10899,7 +10892,7 @@ mod unit_tests {
 
     #[test]
     fn create_system_run_running_and_completed_reuses_a_completed_run() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let epoch_id = seed_epoch(&db, "project-1");
         let spec = json!({});
 
@@ -10944,7 +10937,7 @@ mod unit_tests {
 
     #[test]
     fn create_system_run_none_reuse_never_dedups() {
-        let db = full_migrated_db();
+        let db = current_schema_full_db();
         let epoch_id = seed_epoch(&db, "project-1");
         let spec = json!({});
 

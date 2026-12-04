@@ -10,7 +10,6 @@ import type {
 } from "@/features/codex/phaseApi";
 import type { CodexRelationRow } from "@/features/codex/codexRelationApi";
 import type {
-  PhaseResolutionMode,
   ResolvedCodexState,
   SceneTimeIndex,
   TemporalAnchor,
@@ -24,8 +23,8 @@ import {
   canExposeResolvedCodexIdentity,
   canIncludeResolvedCodexContext,
   materializeResolvedCodexContext,
-  resolveCodexContexts,
 } from "@/features/codex/context/resolvedCodexContext";
+import { resolveCodexContextsForAi } from "@/features/codex/context/resolveCodexContextsForAi";
 import {
   closeResolvedCodexForUnresolvableScene,
   listEntryIdsClosedForAi,
@@ -56,6 +55,8 @@ import type {
 } from "@/features/foreshadow/api";
 import type { Label } from "@/features/labels/labelApi";
 import type { Snippet } from "@/features/snippets/api";
+// 断片の本文を読む口（登録は起動時。trash-bin の読み手と同じ文字になる）。
+import { readSnippetBody } from "@/features/trash-bin/snippetBodyReader";
 import type {
   PinnedCodexEntryWithData,
   PinnedSnippetEntryWithData,
@@ -112,7 +113,7 @@ export interface SceneContextSourceDeps {
   listTreeNodes: (projectId: string) => TreeNodeData[];
   getTemporalResolution: (projectId: string) => {
     sceneTimeIndex: SceneTimeIndex;
-    resolutionMode: PhaseResolutionMode;
+    resolutionMode: unknown;
   };
   listPhases: (entryIds: string[]) => Promise<CodexEntryPhase[]>;
   listPhaseDetailOverrides: (
@@ -359,7 +360,7 @@ async function resolveEntriesForContext(
   const { sceneTimeIndex, resolutionMode } = deps.getTemporalResolution(
     request.projectId,
   );
-  const result = resolveCodexContexts({
+  const result = resolveCodexContextsForAi({
     entries,
     phases,
     phaseDetailOverrides: overrides,
@@ -1106,7 +1107,7 @@ export async function collectSceneContext(
     pinnedSnippets = snippets.map((snippet) => ({
       id: snippet.id,
       title: snippet.title,
-      content: extractPlainText(snippet.content) || snippet.title,
+      content: readSnippetBody(snippet.content) || snippet.title,
     }));
 
     const stickies = appendOptionalDiagnostic(
@@ -1171,7 +1172,7 @@ export async function collectSceneContext(
         activeTabContent = {
           type: "snippet",
           title: snippet.title,
-          content: extractPlainText(snippet.content) || snippet.title,
+          content: readSnippetBody(snippet.content) || snippet.title,
         };
       }
     }

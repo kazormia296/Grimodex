@@ -25,6 +25,8 @@ MCP の一覧・詳細・人物の年表・状態の入力（`chronicle_list_eve
 
 ### DR-CSR-3　MCP の hidden の人物の除外（N8 (a) の MCP 側。確認 97・100・109）
 
+> **注記（2026-12-03、Phase hidden の直し）**：MCP の年表で hidden Phase だけを理由に人物・項目を除く扱いは、DR-PHC-10 により base の判定へ置き換わる。base hidden と不明な override の Phase を持つ項目は引き続き閉じる。
+
 - **hidden の集合は、`db.rs` の 1 か所**（`chronicle_hidden_codex_ids`）で作る。条件は 2 つだけ：base の `context_mode = 'hidden'`、またはその項目に `context_mode_override = 'hidden'` の Phase がある。作品（`project_id`）で絞る。MCP は Phase を場面ごとに解決しない（確認 109）。名前の表に無い id（孤児・別の作品）は、規則に足さない。
 - **入力の段で除く**：参加者は行ごと出さない。名前の表（`chronicle_codex_names`）から hidden の id を落とす。すると、主な人物・場所の名前は、既存の `name_or_null` で null になり、id は出ない。**出来事の `location_codex_id` は入力に残す**（`deriveLastKnownLocation` が、`locationCodexId` の無い出来事を飛ばして、より前の出来事の古い場所を返すのを防ぐ）。状態の道具は、選ぶ前の入力の**コピー**で、hidden の主な人物を `None` にする（元の行は変えない）。`chronicle_snapshot.rs`・TS の assemble／derive・共有 fixture は変えない（既定は除外なしで、TS と Rust の parity を保つ）。
 - **人物の年表は、hidden の id と、名前の表に無い id（存在しない id・別の作品の id・孤児・空の id）で、同じ「見つからない」（null）**。hidden と存在しないを区別しない（存在の oracle にしない）。名前の表にあり、hidden でなく、関与の無い id は、今のまま（`events: []`）。
@@ -58,6 +60,8 @@ MCP の一覧・詳細・人物の年表・状態の入力（`chronicle_list_eve
 起案の §5 の 2（読む側と hidden。N1・N8 (a)）を、3 本に分けて出す：**PR-1（この節。renderer の自動のまとめと、書く道具の存在の確認）**、PR-2（port の型と、renderer・main の 2 実装。動作は変わらない加算）、PR-3（core の読む道具 4 本・検索の判定の削除、golden と試験の反転、`isEventHiddenFromAi` などの削除）。分け方の根拠は、範囲の調査（file:line つき。read-only）：renderer と core が `electron/shared/readDomain/features/chronicle/` の純関数を共有するので、純関数は先の PR に置き、関数の削除は最後の PR に置く。**起案の「port は `getHiddenCodexIds(projectId, sceneId, entryIds)`」は採らない**：Mastra の DR-MP4-39f が `listHiddenCodexIds(projectId, ids)`（場面は引数に取らず、呼び出し時に ctx の現在地から読む）と決めている（PR-2・PR-3 で使う）。`codex_entry_phases` の allowlist は PR-8a が足し済みで、この lane は変更しない。
 
 ### DR-CSR-6　自動のまとめ：出来事の秘匿の判定を外し、hidden の人物を入力の段で除く（N1・N8 (a)）
+
+> **注記（2026-12-03、Phase hidden の直し）**：アプリ内の年表で hidden Phase だけを理由に人物・項目を除く扱いは、DR-PHC-1 により、その Phase の内容だけを除く扱いに置き換わる。base と公開 Phase による項目の判定は変わらない。
 
 - `assembleChronicleSnapshotText`（`chronicleSnapshot.ts`）から、`projectVisibleChronicle`（出来事の `secret` を、現在の場面の読む順で隠す判定）の呼び出しを外した。secret の出来事も、まとめに出る。`projectVisibleChronicle`・`isEventHiddenFromAi`・`chronicleSecrecy.ts` の関数は、core がまだ使うので、PR-3 まで消さない。
 - **hidden の人物は、選ぶ前の入力から除く**（選んだ後に消すと、hidden が枠を取ったまま消える）。新しい純関数 `chronicleHiddenCodex.ts`：候補（出来事の主な人物・場所、参加者、名前の表の key、シーンの人物、@mention）を集め、`listCodexIdsHiddenFromAi({ entryIds, projectId, sceneId })`（今の場面で Phase を解決する。DB に無い id も hidden に数える）の結果で、主な人物は **null にしたコピー**、参加者は行ごと除き、名前の表・シーンの人物・@mention から落とす。**出来事の `locationCodexId` は残す**（名前の表から落ちるので、名前は出ない。id を落とすと、より前の出来事の古い場所が「最後の所在」に戻る）。MCP の入力の段の除外（DR-CSR-3）と同じ形。
@@ -94,6 +98,8 @@ MCP の一覧・詳細・人物の年表・状態の入力（`chronicle_list_eve
 - 試験：Phase だけで hidden の参加者が、`mcp`・未知の surface では役割ごと残り、`in-app-agent`・省略時では消える。
 
 ### DR-CSR-10　AI の `update_event` は、現在の主な人物・場所が hidden の出来事で、その欄を変えられない（確認 155）
+
+> **注記（2026-12-03、Phase hidden の直し）**：MCP の surface の書き込み（event の主役・場所の差し替えの拒否、参加者の置き換えで伏せた人物を残す処理）の伏せ判定は、P-4（#1363）で、MCP の読みと同じ条件（base が許可値でない、または hidden でない不明な値の override の Phase がある）に揃える。hidden の Phase だけを持つ人物は伏せない（その Phase の内容だけを隠す。DR-PHC-1・5・10）。in-app-agent・surface 省略は変えず（base の hidden だけ）、未知の surface は従来の強い判定（base が hidden または hidden の Phase がある）のまま。
 
 - **対象**：surface が `manual`・`import` でない更新（`mcp`・`in-app-agent`・省略時・未知。画面の手動編集は `manual`）。`primaryCodexId` または `locationCodexId` を渡したとき、その出来事の**現在の**値が、DR-CSR-9 の関数の意味で hidden の人物なら、**要求の値が現在と違うとき**（空文字＝解除も違うものとして）拒否する。同じ値を渡す（変更なし）・現在が NULL か hidden でない人物・他の欄だけの更新は、これまでどおり成功する。
 - **拒否は、行・journal・change event を書く前**（検証の直後）。拒否のとき、`events` の行・`version`・`change_events`・`undo_journal` は変わらない。成功済みの同じ `request_id` の再送は、冪等性の検査が先なので、保存された返り値を返す。

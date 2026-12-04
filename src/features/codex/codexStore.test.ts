@@ -1,3 +1,4 @@
+import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCodexEditConflictHandler, useCodexStore } from "./codexStore";
 import type { CodexEntry, CodexEntryWriteResult, CodexMatchRow } from "./api";
@@ -82,6 +83,7 @@ vi.mock("./api", () => ({
 const stickyMemory = vi.hoisted(() => ({
   capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
   restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
+  captured: vi.fn((_id: string): unknown[] => []),
 }));
 vi.mock(
   "@/features/editor/stickies/ownerStickyMemory",
@@ -95,6 +97,20 @@ vi.mock("./codexStickyKeys", () => ({
     { kind: "codex", id, phaseId: null },
   ]),
 }));
+// フェーズの読み取り自体は codexPhaseSnapshot.test.ts。ここでは呼ぶ順序と渡し先だけを見る。
+const phaseSnapshot = vi.hoisted(() => ({
+  readCodexPhasesForTrash: vi.fn(async (_id: string): Promise<unknown> => []),
+}));
+vi.mock("@/features/trash-bin/codexPhaseSnapshot", () => phaseSnapshot);
+vi.mock("@/features/trash-bin/captureHooks", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/trash-bin/captureHooks")>();
+  return {
+    ...actual,
+    captureCodexDeletion: vi.fn(actual.captureCodexDeletion),
+  };
+});
+
 const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
   mock.mock.invocationCallOrder.at(-1)!;
 
@@ -151,6 +167,7 @@ function completionTarget(entry: CodexEntry): CodexMatchRow {
     aliases: entry.aliases,
     excludedAliases: entry.excludedAliases,
     readings: entry.readings,
+    contextMode: entry.contextMode,
   };
 }
 
@@ -740,20 +757,27 @@ describe("codexStore", () => {
       );
     });
 
-    it("updates contextMode via store", async () => {
-      const updated = { ...mockEntry, contextMode: "always" };
+    it("基本設定の露出モードだけを変更しても作品全体の補完候補に反映する", async () => {
+      useCodexStore.setState({
+        completionTargets: [completionTarget(mockEntry)],
+      });
+      const updated = { ...mockEntry, contextMode: "hidden" };
       mockUpdateCodexEntry.mockResolvedValue(updated);
 
       await useCodexStore
         .getState()
-        .update("codex-1", { contextMode: "always" });
+        .update("codex-1", { contextMode: "hidden" });
 
       expect(mockUpdateCodexEntry).toHaveBeenCalledWith(
         "default-project",
         "codex-1",
         {
-          contextMode: "always",
+          contextMode: "hidden",
         },
+      );
+      expect(useCodexStore.getState().completionTargets[0]).toHaveProperty(
+        "contextMode",
+        "hidden",
       );
     });
 
@@ -1298,6 +1322,30 @@ describe("codexStore", () => {
       );
     });
 
+    it("passes the stickies read before the delete to the Trash record", async () => {
+      const remembered = [
+        {
+          id: "sticky-1",
+          documentKey: { kind: "codex", id: "codex-1", phaseId: null },
+        },
+      ];
+      stickyMemory.captured.mockReturnValueOnce(remembered);
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+
+      await useCodexStore.getState().remove("codex-1");
+
+      expect(stickyMemory.captured).toHaveBeenLastCalledWith("codex-1");
+      // 読み終える前に取り出すと、付箋が空になる。
+      expect(order(stickyMemory.capture)).toBeLessThan(
+        order(stickyMemory.captured),
+      );
+      expect(captureCodexDeletion).toHaveBeenLastCalledWith(
+        expect.objectContaining({ stickies: remembered }),
+      );
+    });
+
     it("reads before a create is undone and restores after the redo", async () => {
       mockCreateCodexEntry.mockResolvedValue(mockEntry);
       mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
@@ -1317,6 +1365,58 @@ describe("codexStore", () => {
       expect(order(stickyMemory.restore)).toBeGreaterThan(
         order(mockCreateCodexEntry),
       );
+    });
+  });
+
+  describe("phases kept for the Trash record", () => {
+    it("reads the phases before the delete and passes them to the Trash record", async () => {
+      const phases = [{ id: "phase-1", contextModeOverride: "hidden" }];
+      phaseSnapshot.readCodexPhasesForTrash.mockResolvedValueOnce(phases);
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+
+      await useCodexStore.getState().remove("codex-1");
+
+      expect(phaseSnapshot.readCodexPhasesForTrash).toHaveBeenCalledWith(
+        "codex-1",
+      );
+      // 削除してからでは、フェーズ（hidden を含む）は CASCADE で消えている。
+      expect(order(phaseSnapshot.readCodexPhasesForTrash)).toBeLessThan(
+        order(mockDeleteCodexEntry),
+      );
+      expect(captureCodexDeletion).toHaveBeenLastCalledWith(
+        expect.objectContaining({ phases }),
+      );
+    });
+
+    it("passes 'unreadable' through, so the record can restore the entry as hidden", async () => {
+      phaseSnapshot.readCodexPhasesForTrash.mockResolvedValueOnce("unreadable");
+      useCodexStore.setState({ entries: [mockEntry] });
+      mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+      mockListCodexEntries.mockResolvedValue([]);
+
+      await useCodexStore.getState().remove("codex-1");
+
+      expect(captureCodexDeletion).toHaveBeenLastCalledWith(
+        expect.objectContaining({ phases: "unreadable" }),
+      );
+    });
+
+    it("does not read the phases while a history replay is running", async () => {
+      useGlobalHistoryStore.setState({ isReplaying: true });
+      try {
+        useCodexStore.setState({ entries: [mockEntry] });
+        mockDeleteCodexEntry.mockResolvedValue(TEST_WRITE_RECEIPT);
+        mockListCodexEntries.mockResolvedValue([]);
+
+        await useCodexStore.getState().remove("codex-1");
+
+        expect(phaseSnapshot.readCodexPhasesForTrash).not.toHaveBeenCalled();
+        expect(captureCodexDeletion).not.toHaveBeenCalled();
+      } finally {
+        useGlobalHistoryStore.setState({ isReplaying: false });
+      }
     });
   });
 

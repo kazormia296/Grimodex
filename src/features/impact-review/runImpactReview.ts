@@ -36,6 +36,15 @@ import {
 import { buildCodexSnapshot, type CodexSnapshotResult } from "./snapshot";
 import { getBaseline, saveBaseline } from "./baseline";
 import { narrowCandidateScenes, type SceneCandidate } from "./narrowing";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import {
+  readAiPhaseModeValue,
+  resolveAiPhaseMode,
+} from "@/features/codex/context/aiPhaseResolution";
+import {
+  filterImpactReferenceDetails,
+  resolveVisibleImpactReferences,
+} from "./impactReferenceVisibility";
 import { canIncludeResolvedCodexContext } from "@/features/codex/context/codexVisibilityPolicy";
 import {
   currentHasRestrictedPhases as resolveCurrentHasRestrictedPhases,
@@ -259,6 +268,13 @@ function baselineIsCurrent(
   );
 }
 
+function hasKnownPhaseMode(): boolean {
+  return (
+    resolveAiPhaseMode(readAiPhaseModeValue(usePhaseStore.getState())).kind ===
+    "resolved"
+  );
+}
+
 interface ImpactInputValidation {
   entryId: string;
   projectId: string;
@@ -267,6 +283,8 @@ interface ImpactInputValidation {
   baselineExpectedContentHash: BaselineHashExpectation;
   queryText: string;
   mentionTerms: string[];
+  referenceIds: readonly string[];
+  visibleReferences: ReadonlySet<string>;
   expectedScenes: readonly ImpactSceneSource[];
 }
 
@@ -278,12 +296,15 @@ async function captureValidatedImpactInputs({
   baselineExpectedContentHash,
   queryText,
   mentionTerms,
+  referenceIds,
+  visibleReferences,
   expectedScenes,
 }: ImpactInputValidation): Promise<SqliteSourceRevisionGuard | null> {
   // Capture the revision first. The backend (or guarded baseline write) rejects
   // any mutation that races the baseline/candidate/text reads below.
   const latest = await buildCodexSnapshot(entryId);
   if (
+    !hasKnownPhaseMode() ||
     !latest ||
     impactSourceFingerprint(latest) !== sourceFingerprint ||
     !canIncludeResolvedCodexContext(latest.contextMode, "current-mention") ||
@@ -303,6 +324,17 @@ async function captureValidatedImpactInputs({
     return null;
   }
 
+  const latestVisible = await resolveVisibleImpactReferences(
+    projectId,
+    referenceIds,
+  );
+  if (
+    latestVisible.size !== visibleReferences.size ||
+    [...latestVisible].some((id) => !visibleReferences.has(id))
+  ) {
+    return null;
+  }
+
   const latestCandidates = await narrowCandidateScenes(
     projectId,
     entryId,
@@ -314,7 +346,7 @@ async function captureValidatedImpactInputs({
     projectId,
     latestCandidates,
   );
-  return sameSceneSourceSet(expectedScenes, latestScenes)
+  return hasKnownPhaseMode() && sameSceneSourceSet(expectedScenes, latestScenes)
     ? latest.sourceRevision
     : null;
 }
@@ -395,10 +427,9 @@ export async function runImpactReview(
     snapshot,
     restrictedPhaseIds,
   ) as CodexSnapshot;
-  const changes = computeCodexDiff(safeBaseline, safeSnapshot);
-  const changeSummary = summarizeChanges(changes);
+  const localChanges = computeCodexDiff(safeBaseline, safeSnapshot);
 
-  if (changes.length === 0) {
+  if (localChanges.length === 0) {
     // Once a restricted phase has been safely deleted, discard its redacted
     // baseline body and tombstone without involving an AI provider.
     if (
@@ -433,15 +464,30 @@ export async function runImpactReview(
   // Impact review is not yet phase-resolved per candidate scene, so the
   // presence of even one restricted phase also fails closed for the whole run.
   const gate = evaluateImpactGate({ contextMode, currentHasRestrictedPhases });
-  if (gate.reason !== null) {
+  if (gate.reason !== null || !hasKnownPhaseMode()) {
     return {
       status: "no-candidates",
-      changeCount: changes.length,
-      changeSummary,
+      changeCount: localChanges.length,
+      changeSummary: summarizeChanges(localChanges),
       candidateSceneCount: 0,
     };
   }
 
+  const filtered = await filterImpactReferenceDetails(
+    projectId,
+    safeBaseline,
+    safeSnapshot,
+  );
+  const changes = computeCodexDiff(filtered.baseline, filtered.current);
+  const changeSummary = summarizeChanges(changes);
+  if (changes.length === 0) {
+    return {
+      status: "no-change",
+      changeCount: 0,
+      changeSummary,
+      candidateSceneCount: 0,
+    };
+  }
   const changeId = computeChangeId(entryId, changes);
 
   // stage-a: dense クエリ（名前＋旧新値）＋ sparse 言及（名前＋別名）で候補シーン絞り
@@ -457,6 +503,8 @@ export async function runImpactReview(
     baselineExpectedContentHash,
     queryText,
     mentionTerms,
+    referenceIds: filtered.referenceIds,
+    visibleReferences: filtered.visibleReferences,
   };
   const advanceBaselineIfInputsCurrent = async (
     expectedScenes: readonly ImpactSceneSource[],

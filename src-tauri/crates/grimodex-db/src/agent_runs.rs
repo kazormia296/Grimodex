@@ -1,11 +1,13 @@
 //! Native-owned durable AgentRun operations. No renderer SQL is accepted here.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    named_params, params, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -243,15 +245,37 @@ fn start_run_with_routes(
     run: &RunStart<'_>,
     routes: &ResumeRoutes,
 ) -> Result<RunState> {
+    immediate(db, |tx| start_run_in_tx(tx, run, routes))
+}
+
+pub fn start_run_with_checkpoint(
+    db: &Database,
+    run: &RunStart<'_>,
+    checkpoint: &Value,
+    digest: &str,
+) -> Result<RunState> {
     immediate(db, |tx| {
-        let unfinished: bool =
-            tx.query_row(UNFINISHED_RUN_EXISTS_SQL, [run.chat_session_id], |row| {
-                row.get(0)
-            })?;
-        ensure!(!unfinished, "AGENT_RUN_UNFINISHED_SESSION_EXISTS");
-        insert_run(tx, run, routes)?;
-        Ok(RunState::new(run.run_id, 0, "running"))
+        ensure!(!run.mastra_memory_turn, "AGENT_RUN_CHECKPOINT_INVALID");
+        let write =
+            prepare_checkpoint_write(run.run_id, run.execution_owner, 1, checkpoint, digest)?;
+        let state = start_run_in_tx(tx, run, &ResumeRoutes::Released)?;
+        write(tx)?;
+        Ok(state)
     })
+}
+
+fn start_run_in_tx(
+    tx: &Transaction<'_>,
+    run: &RunStart<'_>,
+    routes: &ResumeRoutes,
+) -> Result<RunState> {
+    let unfinished: bool =
+        tx.query_row(UNFINISHED_RUN_EXISTS_SQL, [run.chat_session_id], |row| {
+            row.get(0)
+        })?;
+    ensure!(!unfinished, "AGENT_RUN_UNFINISHED_SESSION_EXISTS");
+    insert_run(tx, run, routes)?;
+    Ok(RunState::new(run.run_id, 0, "running"))
 }
 
 fn immediate<T>(db: &Database, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
@@ -282,16 +306,14 @@ fn read_owned_state(conn: &Connection, run_id: &str) -> Result<Option<(String, R
         .optional()?)
 }
 
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled" | "discarded")
+}
+
 fn require_nonterminal_state(conn: &Connection, run_id: &str, owner: &str) -> Result<RunState> {
     let (actual_owner, state) = read_owned_state(conn, run_id)?.context("AGENT_RUN_NOT_FOUND")?;
     ensure!(actual_owner == owner, "AGENT_RUN_OWNER_MISMATCH");
-    ensure!(
-        !matches!(
-            state.status.as_str(),
-            "completed" | "failed" | "cancelled" | "discarded"
-        ),
-        "AGENT_RUN_TERMINAL"
-    );
+    ensure!(!is_terminal_status(&state.status), "AGENT_RUN_TERMINAL");
     Ok(state)
 }
 
@@ -454,11 +476,13 @@ pub fn list_finalizing(db: &Database) -> Result<Vec<FinalizingRun>> {
     })
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunStatus {
     pub run_id: String,
     pub project_id: String,
     pub chat_session_id: String,
+    #[serde(skip_serializing)]
     pub execution_owner: String,
     pub status: String,
     pub version: i64,
@@ -508,6 +532,396 @@ pub fn get_run_status(db: &Database, run_id: &str) -> Result<Option<RunStatus>> 
                 RunStatus::from_row,
             )
             .optional()?)
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingInteractionView {
+    kind: String,
+    interaction_id: String,
+    version: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunView {
+    #[serde(flatten)]
+    run: RunStatus,
+    owned_by_caller: bool,
+    turn_id: String,
+    route: String,
+    mastra_memory_turn: bool,
+    origin_user_message_id: String,
+    origin_assistant_message_id: Option<String>,
+    model_provider_id: String,
+    model_id: String,
+    endpoint_hash: String,
+    activity_at: String,
+    created_at: String,
+    finalizing_target_status: Option<String>,
+    checkpoint_step: i64,
+    checkpoint_bytes: i64,
+    ledger_entry_count: i64,
+    pending: Option<PendingInteractionView>,
+}
+
+pub fn get_run_view(db: &Database, run_id: &str, caller: Option<&str>) -> Result<Option<RunView>> {
+    db.with_conn(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT r.run_id,r.project_id,r.chat_session_id,r.execution_owner,r.status,
+                        r.version,r.resumable,r.terminal_reason,r.interrupt_reason,
+                        r.not_resumable_reason,r.resume_block_detail,r.finalizing_target_reason,
+                        r.route,r.turn_id,r.mastra_memory_turn,r.origin_user_message_id,
+                        r.origin_assistant_message_id,r.model_provider_id,r.model_id,r.endpoint_hash,
+                        r.activity_at,r.created_at,r.finalizing_target_status,r.checkpoint_step,
+                        COALESCE(length(CAST(r.checkpoint AS BLOB)),0),
+                        json_array_length(r.tool_call_ledger),i.interaction_id,i.kind,i.version
+                   FROM agent_runs r LEFT JOIN agent_run_interactions i
+                     ON i.run_id=r.run_id AND i.root_run_id=r.root_run_id AND i.status='pending'
+                  WHERE r.run_id=?1",
+                [run_id],
+                |row| {
+                    let run = RunStatus::from_row(row)?;
+                    let owned_by_caller = caller == Some(run.execution_owner.as_str());
+                    let pending = match row.get::<_, Option<String>>(26)? {
+                        Some(interaction_id) => Some(PendingInteractionView {
+                            kind: row.get(27)?,
+                            interaction_id,
+                            version: row.get(28)?,
+                        }),
+                        None => None,
+                    };
+                    Ok(RunView {
+                        run,
+                        owned_by_caller,
+                        turn_id: row.get(13)?,
+                        route: row.get(12)?,
+                        mastra_memory_turn: row.get(14)?,
+                        origin_user_message_id: row.get(15)?,
+                        origin_assistant_message_id: row.get(16)?,
+                        model_provider_id: row.get(17)?,
+                        model_id: row.get(18)?,
+                        endpoint_hash: row.get(19)?,
+                        activity_at: row.get(20)?,
+                        created_at: row.get(21)?,
+                        finalizing_target_status: row.get(22)?,
+                        checkpoint_step: row.get(23)?,
+                        checkpoint_bytes: row.get(24)?,
+                        ledger_entry_count: row.get(25)?,
+                        pending,
+                    })
+                },
+            )
+            .optional()?)
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeState {
+    run_id: String,
+    version: i64,
+    status: String,
+    owned_by_caller: bool,
+    checkpoint_step: i64,
+    checkpoint_digest: Option<String>,
+    checkpoint: Option<Value>,
+    ledger: Vec<LedgerEntry>,
+}
+
+/// 他 owner の finalizing は、回収（recover_finalizing）で interrupted になってから読める。
+pub fn read_resume_state(db: &Database, run_id: &str, caller: Option<&str>) -> Result<ResumeState> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT version,status,execution_owner,checkpoint_step,checkpoint_digest,route,
+                    not_resumable_reason,checkpoint,tool_call_ledger
+               FROM agent_runs WHERE run_id=?1",
+        )?;
+        let mut rows = stmt.query([run_id])?;
+        let row = rows.next()?.context("AGENT_RUN_NOT_FOUND")?;
+        let status: String = row.get(1)?;
+        let owner: String = row.get(2)?;
+        let owned_by_caller = caller == Some(owner.as_str());
+        ensure!(!is_terminal_status(&status), "AGENT_RUN_TERMINAL");
+        ensure!(
+            status == "interrupted" || owned_by_caller,
+            "AGENT_RUN_OWNER_MISMATCH"
+        );
+
+        let route: String = row.get(5)?;
+        let reason: Option<String> = row.get(6)?;
+        let (checkpoint, ledger) =
+            if route == RunRoute::Mastra.sql() || reason.as_deref() == Some("restored_from_copy") {
+                (None, Vec::new())
+            } else {
+                let checkpoint = row
+                    .get::<_, Option<String>>(7)
+                    .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
+                ensure!(
+                    checkpoint.as_ref().is_none_or(Value::is_object),
+                    "AGENT_RUN_CHECKPOINT_INVALID"
+                );
+                let ledger: String = row.get(8)?;
+                let ledger = serde_json::from_str(&ledger)
+                    .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
+                (checkpoint, ledger)
+            };
+        Ok(ResumeState {
+            run_id: run_id.into(),
+            version: row.get(0)?,
+            status,
+            owned_by_caller,
+            checkpoint_step: row.get(3)?,
+            checkpoint_digest: row.get(4)?,
+            checkpoint,
+            ledger,
+        })
+    })
+}
+
+#[derive(Deserialize, Serialize)]
+struct FinalizingOrigin {
+    user: OriginUserMessage,
+    assistant: OriginAssistantMessage,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OriginUserMessage {
+    id: String,
+    content: String,
+    created_at: String,
+    mentioned_scene_ids: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OriginAssistantMessage {
+    id: String,
+    created_at: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinalizingOriginState {
+    run_id: String,
+    version: i64,
+    origin: Option<FinalizingOrigin>,
+}
+
+const FINALIZING_ACTIVITY_OLD_ENOUGH_SQL: &str =
+    "COALESCE(:min_age IS NULL OR unixepoch(activity_at)<=unixepoch('now')-:min_age,0)";
+
+pub fn read_finalizing_origin(
+    db: &Database,
+    workspace: &Path,
+    run_id: &str,
+    caller: Option<&str>,
+    min_activity_age_secs: u32,
+) -> Result<FinalizingOriginState> {
+    read_finalizing_origin_with(db, workspace, run_id, caller, min_activity_age_secs, || {})
+}
+
+pub(super) fn read_finalizing_origin_with(
+    db: &Database,
+    workspace: &Path,
+    run_id: &str,
+    caller: Option<&str>,
+    min_activity_age_secs: u32,
+    after_lock: impl FnOnce(),
+) -> Result<FinalizingOriginState> {
+    let (owner, _) = db
+        .with_conn(|conn| read_owned_state(conn, run_id))?
+        .context("AGENT_RUN_NOT_FOUND")?;
+    let (min_age, _lock) = if caller == Some(owner.as_str()) {
+        (None, None)
+    } else {
+        // 書き手と同じ既存ファイルをロックし、読み取りのためにファイルは作らない。
+        let lock =
+            acquire_owner_lock(workspace, &owner, false)?.context("AGENT_RUN_OWNER_LOCK_BUSY")?;
+        (Some(min_activity_age_secs), Some(lock))
+    };
+    after_lock();
+    db.with_conn(|conn| {
+        // ロック取得前に変わりうる所有者と状態を、本文と同じ行から確認する。
+        let mut stmt = conn.prepare(&format!(
+            "SELECT execution_owner,status,finalizing_target_status,finalizing_target_reason,
+                    not_resumable_reason,{FINALIZING_ACTIVITY_OLD_ENOUGH_SQL},version,
+                    origin_user_message_id,origin_assistant_message_id,checkpoint
+               FROM agent_runs WHERE run_id=:run_id"
+        ))?;
+        let mut rows = stmt.query(named_params! { ":run_id": run_id, ":min_age": min_age })?;
+        let row = rows.next()?.context("AGENT_RUN_NOT_FOUND")?;
+        ensure!(
+            row.get::<_, String>(0)? == owner,
+            "AGENT_RUN_OWNER_MISMATCH"
+        );
+        let status: String = row.get(1)?;
+        ensure!(!is_terminal_status(&status), "AGENT_RUN_TERMINAL");
+        ensure!(
+            row.get::<_, Option<String>>(4)?.as_deref() != Some("restored_from_copy"),
+            "AGENT_RUN_NOT_RESUMABLE"
+        );
+        ensure!(
+            status == "finalizing"
+                && row.get::<_, Option<String>>(2)?.as_deref() == Some("cancelled")
+                && row.get::<_, Option<String>>(3)?.as_deref() == Some("user_stop"),
+            "AGENT_RUN_VERSION_OR_STATUS_MISMATCH"
+        );
+        ensure!(row.get::<_, bool>(5)?, "AGENT_RUN_ACTIVITY_TOO_RECENT");
+
+        let user_id: String = row.get(7)?;
+        let assistant_id: Option<String> = row.get(8)?;
+        let origin = row
+            .get_ref(9)?
+            .as_str()
+            .ok()
+            .and_then(|json| serde_json::from_str::<Value>(json).ok())
+            .and_then(|mut checkpoint| {
+                if checkpoint.get("v")?.as_u64()? != 1 {
+                    return None;
+                }
+                let origin = checkpoint.get_mut("origin")?.take();
+                if !origin.get("user")?.is_object() || !origin.get("assistant")?.is_object() {
+                    return None;
+                }
+                serde_json::from_value::<FinalizingOrigin>(origin).ok()
+            })
+            .filter(|origin| {
+                origin.user.id == user_id
+                    && assistant_id.as_deref() == Some(origin.assistant.id.as_str())
+            });
+        Ok(FinalizingOriginState {
+            run_id: run_id.into(),
+            version: row.get(6)?,
+            origin,
+        })
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(try_from = "BTreeMap<String, String>")]
+pub struct TurnPersistenceRequest {
+    project_id: String,
+    chat_session_id: String,
+    user_message_id: String,
+    assistant_message_id: String,
+    history_cut_message_id: Option<String>,
+    origin_user_created_at: Option<String>,
+}
+
+impl TryFrom<BTreeMap<String, String>> for TurnPersistenceRequest {
+    type Error = anyhow::Error;
+
+    fn try_from(mut fields: BTreeMap<String, String>) -> Result<Self> {
+        let mut id = |name| {
+            fields
+                .remove(name)
+                .filter(|value| !value.is_empty() && value.trim() == value)
+                .with_context(|| format!("{name} must be a non-empty, trimmed string"))
+        };
+        let request = Self {
+            project_id: id("projectId")?,
+            chat_session_id: id("chatSessionId")?,
+            user_message_id: id("userMessageId")?,
+            assistant_message_id: id("assistantMessageId")?,
+            history_cut_message_id: fields.remove("historyCutMessageId"),
+            origin_user_created_at: fields.remove("originUserCreatedAt"),
+        };
+        if let Some((name, _)) = fields.first_key_value() {
+            anyhow::bail!("unknown field `{name}`");
+        }
+        if let Some(message_id) = &request.history_cut_message_id {
+            ensure!(
+                !message_id.is_empty()
+                    && message_id.trim() == message_id
+                    && message_id.encode_utf16().count() <= 512,
+                "invalid historyCutMessageId"
+            );
+        }
+        if let Some(created_at) = &request.origin_user_created_at {
+            ensure!(
+                request.history_cut_message_id.is_some()
+                    && matches!(created_at.len(), 24 | 27)
+                    && chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%dT%H:%M:%S%.3fZ")
+                        .is_ok(),
+                "invalid originUserCreatedAt"
+            );
+        }
+        Ok(request)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnPersistence {
+    pub user_message_complete: bool,
+    pub assistant_message_complete: bool,
+    pub assistant_content_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_cut_allowed: Option<bool>,
+}
+
+pub fn read_turn_persistence(
+    db: &Database,
+    request: TurnPersistenceRequest,
+) -> Result<TurnPersistence> {
+    // 履歴の文字列順と時刻の前後が一致する場合だけ、別の発言を起点より前と認める。
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "WITH scoped_session AS (
+                 SELECT id FROM chat_sessions WHERE project_id=?1 AND id=?2
+             )
+             SELECT EXISTS(
+                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
+                 WHERE m.id=?3 AND m.role='user'
+             ), EXISTS(
+                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
+                 WHERE m.id=?4 AND m.role='assistant' AND (m.content<>'' OR m.metadata IS NOT NULL)
+             ), EXISTS(
+                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
+                 WHERE m.id=?4 AND m.role='assistant' AND m.content<>''
+             ), CASE WHEN ?5 IS NOT NULL THEN EXISTS(
+                 SELECT 1 FROM chat_messages cut
+                 JOIN (
+                     SELECT s.id, CASE
+                         WHEN origin.id IS NULL THEN ?6
+                         WHEN origin.session_id=s.id AND origin.role='user' THEN origin.created_at
+                     END AS created_at
+                     FROM scoped_session s LEFT JOIN chat_messages origin ON origin.id=?3
+                 ) origin ON origin.id=cut.session_id
+                 WHERE cut.id=?5 AND cut.role='user'
+                   AND (cut.id=?3 OR (
+                       cut.created_at < origin.created_at
+                       AND julianday(cut.created_at) < julianday(origin.created_at)
+                       AND (unixepoch(cut.created_at) <> unixepoch(origin.created_at)
+                           OR (instr(cut.created_at, '.') > 0 AND instr(origin.created_at, '.') > 0))
+                   ))
+             ) END",
+            params![
+                request.project_id,
+                request.chat_session_id,
+                request.user_message_id,
+                request.assistant_message_id,
+                request.history_cut_message_id,
+                // 未保存の起点には、会話の並びと保存に使う renderer の w0.userCreatedAt を使う。
+                request.origin_user_created_at,
+            ],
+            |row| {
+                Ok(TurnPersistence {
+                    user_message_complete: row.get(0)?,
+                    assistant_message_complete: row.get(1)?,
+                    assistant_content_present: row.get(2)?,
+                    history_cut_allowed: row.get(3)?,
+                })
+            },
+        )?)
     })
 }
 
@@ -803,6 +1217,9 @@ fn claim_run_with_routes(
         gate,
         answer,
     } = claim;
+    if let Some(answer) = answer {
+        validate_resolution(answer.resolution)?;
+    }
     match gate {
         ResumeGate::Blocked(detail) => {
             immediate(db, |tx| {
@@ -886,6 +1303,7 @@ fn claim_run_with_routes(
                 require_cas(tx, run_id, old_owner, tx.execute(
                     "UPDATE agent_runs SET status=?5,execution_owner=?1,
                             interrupt_reason=NULL,resume_block_detail=NULL,resume_blocked_at=NULL,version=version+1,
+                            finalizing_target_status=NULL,finalizing_target_reason=NULL,
                             activity_at=datetime('now'),updated_at=datetime('now')
                       WHERE run_id=?2 AND execution_owner=?3 AND status='interrupted'
                         AND version=?4 AND resumable=1",
@@ -942,6 +1360,9 @@ fn validate_tool_call_key(execution_id: &str, tool_call_id: &str) -> Result<()> 
     Ok(())
 }
 
+const MAX_LEDGER_ENTRY_ARGS_BYTES: usize = 256 * 1024;
+const MAX_LEDGER_BYTES: usize = 2 * 1024 * 1024;
+
 pub fn append_tool_calls(
     db: &Database,
     run_id: &str,
@@ -983,9 +1404,22 @@ pub fn append_tool_calls(
                 "AGENT_RUN_DUPLICATE_TOOL_CALL_ID"
             );
         }
+        // 監査 ID の上限の符号は従来どおり先に返す。後の台帳の拒否は同じ tx ごと取り消すので、
+        // 監査 ID だけが残ることは無い。
         add_audit_execution_id_in_tx(tx, run_id, owner, execution_id)?;
         ledger.extend(entries);
-        write_ledger(tx, run_id, owner, &ledger)
+        ensure!(
+            ledger.len() <= MAX_AUDIT_EXECUTION_IDS,
+            "AGENT_RUN_LEDGER_TOO_LARGE"
+        );
+        for entry in &ledger {
+            ensure!(
+                serde_json::to_string(&entry.canonical_args)?.len() <= MAX_LEDGER_ENTRY_ARGS_BYTES,
+                "AGENT_RUN_LEDGER_TOO_LARGE"
+            );
+        }
+        let ledger_json = serialize_ledger(&ledger)?;
+        write_ledger(tx, run_id, owner, &ledger_json)
     })
 }
 
@@ -1009,16 +1443,20 @@ fn read_ledger(
     Ok(serde_json::from_str(&ledger)?)
 }
 
-fn write_ledger(
-    tx: &Transaction<'_>,
-    run_id: &str,
-    owner: &str,
-    ledger: &[LedgerEntry],
-) -> Result<()> {
+fn serialize_ledger(ledger: &[LedgerEntry]) -> Result<String> {
+    let ledger_json = serde_json::to_string(ledger)?;
+    ensure!(
+        ledger_json.len() <= MAX_LEDGER_BYTES,
+        "AGENT_RUN_LEDGER_TOO_LARGE"
+    );
+    Ok(ledger_json)
+}
+
+fn write_ledger(tx: &Transaction<'_>, run_id: &str, owner: &str, ledger_json: &str) -> Result<()> {
     tx.execute(
         "UPDATE agent_runs SET tool_call_ledger=?1,activity_at=datetime('now')
           WHERE run_id=?2 AND execution_owner=?3",
-        params![serde_json::to_string(ledger)?, run_id, owner],
+        params![ledger_json, run_id, owner],
     )?;
     Ok(())
 }
@@ -1126,7 +1564,7 @@ pub fn update_tool_call(db: &Database, update: ToolCallUpdate<'_>) -> Result<()>
             );
             entry.execution_state = next;
         }
-        write_ledger(tx, run_id, owner, &ledger)
+        write_ledger(tx, run_id, owner, &serialize_ledger(&ledger)?)
     })
 }
 
@@ -1138,23 +1576,43 @@ pub fn write_checkpoint(
     checkpoint: &Value,
     digest: &str,
 ) -> Result<()> {
+    immediate(
+        db,
+        prepare_checkpoint_write(run_id, owner, step, checkpoint, digest)?,
+    )
+}
+
+const MAX_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CHECKPOINT_DIGEST_BYTES: usize = 256;
+
+fn prepare_checkpoint_write<'a>(
+    run_id: &'a str,
+    owner: &'a str,
+    step: i64,
+    checkpoint: &Value,
+    digest: &'a str,
+) -> Result<impl FnOnce(&Transaction<'_>) -> Result<()> + 'a> {
     ensure!(
-        step > 0 && checkpoint.is_object(),
+        step > 0
+            && checkpoint.is_object()
+            && !digest.is_empty()
+            && digest.len() <= MAX_CHECKPOINT_DIGEST_BYTES,
         "AGENT_RUN_CHECKPOINT_INVALID"
     );
-    immediate(db, |tx| {
+    let checkpoint_json = serde_json::to_string(checkpoint)?;
+    ensure!(
+        checkpoint_json.len() <= MAX_CHECKPOINT_BYTES,
+        "AGENT_RUN_CHECKPOINT_TOO_LARGE"
+    );
+    serde_json::from_str::<Value>(&checkpoint_json)
+        .map_err(|_| anyhow::anyhow!("AGENT_RUN_CHECKPOINT_INVALID"))?;
+    Ok(move |tx: &Transaction<'_>| {
         let changed = tx.execute(
             "UPDATE agent_runs SET checkpoint=?1,checkpoint_digest=?2,checkpoint_step=?3,
                     activity_at=datetime('now')
               WHERE run_id=?4 AND execution_owner=?5 AND mastra_memory_turn=0 AND checkpoint_step<?3 AND status IN
                 ('running','waiting_user','waiting_approval','finalizing','interrupted')",
-            params![
-                serde_json::to_string(checkpoint)?,
-                digest,
-                step,
-                run_id,
-                owner
-            ],
+            params![checkpoint_json, digest, step, run_id, owner],
         )?;
         if changed == 0 {
             require_nonterminal_state(tx, run_id, owner)?;
@@ -1631,6 +2089,14 @@ pub fn invalidate_approval(
     )
 }
 
+fn validate_resolution(resolution: &str) -> Result<()> {
+    ensure!(
+        resolution.len() <= MAX_INTERACTION_REQUEST_BYTES,
+        "AGENT_RUN_REQUEST_TOO_LARGE"
+    );
+    Ok(())
+}
+
 pub fn answer_live(
     db: &Database,
     run_id: &str,
@@ -1640,6 +2106,7 @@ pub fn answer_live(
     interaction_version: i64,
     resolution: &str,
 ) -> Result<RunState> {
+    validate_resolution(resolution)?;
     immediate(db, |tx| {
         require_cas(tx, run_id, owner, tx.execute(
             "UPDATE agent_run_interactions SET status='resolved',resolution=?1,version=version+1
@@ -1750,16 +2217,19 @@ pub fn recover_finalizing(
     immediate(db, |tx| {
         let target = tx
             .query_row(
-                "SELECT finalizing_target_status='cancelled',
-                        COALESCE(?4 IS NULL OR unixepoch(activity_at)<=unixepoch('now')-?4,0)
-                   FROM agent_runs
-                  WHERE run_id=?1 AND execution_owner=?2 AND status='finalizing' AND version=?3",
-                params![
-                    evidence.run_id,
-                    owner,
-                    evidence.version,
-                    min_activity_age_secs
-                ],
+                &format!(
+                    "SELECT finalizing_target_status='cancelled',
+                            {FINALIZING_ACTIVITY_OLD_ENOUGH_SQL}
+                       FROM agent_runs
+                      WHERE run_id=:run_id AND execution_owner=:owner
+                        AND status='finalizing' AND version=:version"
+                ),
+                named_params! {
+                    ":run_id": evidence.run_id,
+                    ":owner": owner,
+                    ":version": evidence.version,
+                    ":min_age": min_activity_age_secs,
+                },
                 |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?;
@@ -1792,7 +2262,7 @@ pub fn recover_owner(
     min_activity_age_secs: u32,
     finalizing_evidence: &[FinalizingEvidence<'_>],
 ) -> Result<Vec<RecoveryResult>> {
-    let Some(_lock) = acquire_owner_lock(workspace, owner)? else {
+    let Some(_lock) = acquire_owner_lock(workspace, owner, true)? else {
         return Ok(Vec::new());
     };
     immediate(db, |tx| {
@@ -1851,19 +2321,22 @@ fn owner_lock_path(workspace: &Path, owner: &str) -> Result<std::path::PathBuf> 
         .join(format!("{owner}.lock")))
 }
 
-fn open_owner_lock(workspace: &Path, owner: &str) -> Result<File> {
+fn acquire_owner_lock(workspace: &Path, owner: &str, create: bool) -> Result<Option<File>> {
     let path = owner_lock_path(workspace, owner)?;
-    std::fs::create_dir_all(path.parent().context("AGENT_RUN_LOCK_PATH_INVALID")?)?;
-    Ok(OpenOptions::new()
+    if create {
+        std::fs::create_dir_all(path.parent().context("AGENT_RUN_LOCK_PATH_INVALID")?)?;
+    }
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
-        .open(path)?)
-}
-
-fn acquire_owner_lock(workspace: &Path, owner: &str) -> Result<Option<File>> {
-    let file = open_owner_lock(workspace, owner)?;
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
@@ -1873,12 +2346,12 @@ fn acquire_owner_lock(workspace: &Path, owner: &str) -> Result<Option<File>> {
 
 /// The returned file is the lease. Keep it open until this owner's runs are interrupted.
 pub fn try_lock_owner(workspace: &Path, owner: &str) -> Result<File> {
-    acquire_owner_lock(workspace, owner)?.context("AGENT_RUN_OWNER_LOCK_BUSY")
+    acquire_owner_lock(workspace, owner, true)?.context("AGENT_RUN_OWNER_LOCK_BUSY")
 }
 
 /// An informational probe. Recovery acquires and holds its own lock.
 pub fn owner_lock_is_available(workspace: &Path, owner: &str) -> Result<bool> {
-    Ok(acquire_owner_lock(workspace, owner)?.is_some())
+    Ok(acquire_owner_lock(workspace, owner, true)?.is_some())
 }
 
 /// Scrub a disposable SQLite copy, removing it on failure so unsanitized data cannot be retained.

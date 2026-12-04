@@ -6,10 +6,6 @@ import type { CodexEntry } from "@/features/codex/api";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/treeStore";
-import {
-  decideCodexAiVisibility,
-  listEntryIdsWithOrphanedHiddenPhase,
-} from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 
 function scene(
   id: string,
@@ -447,7 +443,7 @@ describe("TimelineTab", () => {
       });
     });
 
-    it("Phase に hidden override があると Wiki 限定件数が反映される", async () => {
+    it("hidden Phase だけを自動除外として数え、その次の Phase は AI 露出に数える", async () => {
       mockPhaseState.globalSceneOrder = new Map([
         ["scene-1", 0],
         ["scene-2", 1],
@@ -462,9 +458,9 @@ describe("TimelineTab", () => {
       };
       render(<TimelineTab entry={mockEntry} />);
       await waitFor(() => {
-        expect(screen.getByTestId("phase-exposure-ai")).toHaveTextContent("1");
+        expect(screen.getByTestId("phase-exposure-ai")).toHaveTextContent("2");
         expect(screen.getByTestId("phase-exposure-wiki")).toHaveTextContent(
-          "2",
+          "1",
         );
       });
     });
@@ -481,7 +477,7 @@ describe("TimelineTab", () => {
     });
   });
 
-  describe("起点を失った「AI に見せない」Phase（DR-MP4-46、Q-G3）", () => {
+  describe("起点を失った Phase", () => {
     const makePhase = (
       id: string,
       label: string,
@@ -501,63 +497,36 @@ describe("TimelineTab", () => {
     });
     const BANNER = "orphaned-hiding-phase-notice-timeline";
 
-    it("null の起点の hidden Phase があると、先頭に role=status の警告帯が出て、Phase 名を挙げる", async () => {
-      mockPhaseState.phasesByEntry = {
-        "entry-1": [makePhase("p1", "正体の露見", null)],
-      };
-      render(<TimelineTab entry={mockEntry} />);
-      const banner = await screen.findByTestId(BANNER);
-      expect(banner).toHaveAttribute("role", "status");
-      expect(banner).toHaveTextContent(
-        "この Codex は、アプリ内の AI（チャット・エージェント・ビートなど）に渡りません。",
-      );
-      expect(banner).toHaveTextContent("「正体の露見」");
-      expect(banner).toHaveTextContent(
-        "起点の場面を選び直すと、その場面から『AI に見せない』が適用されます。Phase を削除すると、この Phase が無い状態に戻ります。",
-      );
-      // 閉じる・あとで・無視は付けない。
-      expect(banner.querySelector("button")).toBeNull();
-    });
+    it.each(["hidden", "unknown-mode"])(
+      "起点を失った %s の Phase に警告帯は出ず、行で未適用を知らせる",
+      async (mode) => {
+        mockPhaseState.phasesByEntry = {
+          "entry-1": [makePhase("p1", "正体の露見", null, mode)],
+        };
+        render(<TimelineTab entry={mockEntry} />);
+        await screen.findByText("正体の露見");
+        expect(screen.queryByTestId(BANNER)).not.toBeInTheDocument();
+        expect(
+          screen.getByTestId("orphaned-phase-row-reason"),
+        ).toHaveTextContent("この Phase は適用されていません。");
+      },
+    );
 
-    it("警告帯は 3 件まで名前を挙げ、超えた分は「ほか n 件」", async () => {
-      mockPhaseState.phasesByEntry = {
-        "entry-1": ["A", "B", "C", "D", "E"].map((l, i) =>
-          makePhase(`p${i}`, l, null),
-        ),
-      };
-      render(<TimelineTab entry={mockEntry} />);
-      const banner = await screen.findByTestId(BANNER);
-      expect(banner).toHaveTextContent("「A」、「B」、「C」 ほか 2 件");
-      expect(banner).not.toHaveTextContent("「D」");
-    });
-
-    it("起点が読む順に無い hidden Phase（archived・削除済み）でも警告帯が出る。placeable な hidden では出ない", async () => {
-      mockPhaseState.phasesByEntry = {
-        "entry-1": [makePhase("p1", "古い起点", "scene-archived")],
-      };
-      const { unmount } = render(<TimelineTab entry={mockEntry} />);
-      expect(await screen.findByTestId(BANNER)).toBeInTheDocument();
-      unmount();
-
-      mockPhaseState.phasesByEntry = {
-        "entry-1": [makePhase("p1", "有効", "scene-2")],
-      };
-      render(<TimelineTab entry={mockEntry} />);
-      await screen.findByText("有効");
-      expect(screen.queryByTestId(BANNER)).not.toBeInTheDocument();
-    });
-
-    it("起点の選び直しで読む順に戻れば警告帯が消える（同じ判定から出ている）", async () => {
+    it("起点の選び直しで読む順に戻れば行の未適用表示が消える", async () => {
       const orphan = makePhase("p1", "直す前", null);
       mockPhaseState.phasesByEntry = { "entry-1": [orphan] };
       const { rerender } = render(<TimelineTab entry={mockEntry} />);
-      expect(await screen.findByTestId(BANNER)).toBeInTheDocument();
+      expect(
+        await screen.findByTestId("orphaned-phase-row-reason"),
+      ).toBeInTheDocument();
       mockPhaseState.phasesByEntry = {
         "entry-1": [{ ...orphan, anchorNodeId: "scene-3" }],
       };
       rerender(<TimelineTab entry={mockEntry} />);
       await waitFor(() =>
-        expect(screen.queryByTestId(BANNER)).not.toBeInTheDocument(),
+        expect(
+          screen.queryByTestId("orphaned-phase-row-reason"),
+        ).not.toBeInTheDocument(),
       );
     });
 
@@ -584,7 +553,7 @@ describe("TimelineTab", () => {
         expect(r).not.toHaveTextContent("AI に渡りません");
     });
 
-    it("末尾の行は事実で 4 通りに分かれ、回復の 1 文が付く", async () => {
+    it("hidden と suppress の未適用表示は起点の状態で 2 通りに分かれ、編集・削除の案内が付く", async () => {
       mockPhaseState.phasesByEntry = {
         "entry-1": [
           makePhase("p1", "NH", null, "hidden"),
@@ -599,9 +568,9 @@ describe("TimelineTab", () => {
         .getAllByTestId("orphaned-phase-row-reason")
         .map((e) => e.textContent);
       expect(reasons).toEqual([
-        "起点の場面が外れています（場面の削除など。場面を戻しても自動では戻りません）。『AI に見せない』設定のため、この Codex はアプリ内の AI に渡りません。",
         "起点の場面が外れています（場面を戻しても自動では戻りません）。この Phase は適用されていません。",
-        "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。『AI に見せない』設定のため、この Codex はアプリ内の AI に渡りません。",
+        "起点の場面が外れています（場面を戻しても自動では戻りません）。この Phase は適用されていません。",
+        "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。この Phase は適用されていません。",
         "起点の場面が見つかりません（アーカイブ中の可能性があります。アーカイブ中なら、解除すると起点の場面が戻ります）。この Phase は適用されていません。",
       ]);
       expect(
@@ -611,28 +580,7 @@ describe("TimelineTab", () => {
       ).toHaveLength(4);
     });
 
-    it("警告帯が出る Codex では『AI 露出: n』バッジを出さない（出ない Codex では今までどおり出る）", async () => {
-      mockPhaseState.phasesByEntry = {
-        "entry-1": [
-          makePhase("ok", "有効", "scene-1", null),
-          makePhase("orphan", "孤児", null),
-        ],
-      };
-      const { unmount } = render(<TimelineTab entry={mockEntry} />);
-      await screen.findByTestId(BANNER);
-      expect(screen.queryByTestId("phase-exposure-ai")).not.toBeInTheDocument();
-      unmount();
-
-      mockPhaseState.phasesByEntry = {
-        "entry-1": [makePhase("ok", "有効", "scene-1", null)],
-      };
-      render(<TimelineTab entry={mockEntry} />);
-      expect(
-        await screen.findByTestId("phase-exposure-ai"),
-      ).toBeInTheDocument();
-    });
-
-    it("場面を解決できない間（index が空）は警告帯も『AI に渡りません』の行も出さず、従来の中立の文言のまま", async () => {
+    it("場面を解決できない間（index が空）はアンカーシーン未設定と表示する", async () => {
       mockPhaseState.sceneTimeIndex = buildSceneTimeIndex([]);
       mockPhaseState.phasesByEntry = {
         "entry-1": [makePhase("p1", "ロード中", null)],
@@ -644,149 +592,6 @@ describe("TimelineTab", () => {
         screen.queryByTestId("orphaned-phase-row-reason"),
       ).not.toBeInTheDocument();
       expect(screen.getByText("アンカーシーン未設定")).toBeInTheDocument();
-    });
-
-    it("Codex 自身が『AI に見せない』で、解除しうる公開の Phase が無ければ、孤児の Phase が理由でないので警告帯を出さない", async () => {
-      mockPhaseState.phasesByEntry = {
-        "entry-1": [
-          makePhase("p1", "孤児", null),
-          makePhase("p2", "有効な hidden", "scene-1"),
-        ],
-      };
-      render(<TimelineTab entry={{ ...mockEntry, contextMode: "hidden" }} />);
-      await screen.findByText("孤児");
-      expect(screen.queryByTestId(BANNER)).not.toBeInTheDocument();
-    });
-
-    it("Codex 自身が『AI に見せない』でも、有効な場面に公開（always）の Phase があれば、孤児の hidden の Phase がそれを止めているので警告帯を出し、『AI 露出: n』バッジは出さない", async () => {
-      mockPhaseState.phasesByEntry = {
-        "entry-1": [
-          makePhase("p1", "公開", "scene-1", "always"),
-          makePhase("p2", "孤児", null),
-        ],
-      };
-      render(<TimelineTab entry={{ ...mockEntry, contextMode: "hidden" }} />);
-      const banner = await screen.findByTestId(BANNER);
-      expect(banner).toHaveTextContent("「孤児」");
-      expect(screen.queryByTestId("phase-exposure-ai")).not.toBeInTheDocument();
-    });
-
-    it("警告帯の有無は、Codex の base が公開のとき、AI から閉じる規則（listEntryIdsWithOrphanedHiddenPhase）が項目を名指すかと一致する（8 通りの Phase の組）", async () => {
-      const cases: Array<[string, CodexEntryPhase[]]> = [
-        ["null×hidden", [makePhase("a", "a", null, "hidden")]],
-        ["null×不明な mode", [makePhase("a", "a", null, "wat")]],
-        ["missing×hidden", [makePhase("a", "a", "gone", "hidden")]],
-        ["missing×suppress", [makePhase("a", "a", "gone", "suppress")]],
-        ["missing×mentioned", [makePhase("a", "a", "gone", "mentioned")]],
-        ["placeable×hidden", [makePhase("a", "a", "scene-2", "hidden")]],
-        ["null×テキストのみ", [makePhase("a", "a", null, null)]],
-        [
-          "混在",
-          [
-            makePhase("a", "a", "scene-1", "hidden"),
-            makePhase("b", "b", "gone", "suppress"),
-          ],
-        ],
-      ];
-      for (const [name, phases] of cases) {
-        mockPhaseState.phasesByEntry = { "entry-1": phases };
-        const { unmount } = render(<TimelineTab entry={mockEntry} />);
-        await screen.findByText(phases[0].label);
-        const closed = listEntryIdsWithOrphanedHiddenPhase({
-          sceneTimeIndex: mockPhaseState.sceneTimeIndex,
-          phasesByEntry: new Map([["entry-1", phases]]),
-        }).has("entry-1");
-        expect(screen.queryByTestId(BANNER) !== null, name).toBe(closed);
-        unmount();
-      }
-    });
-
-    it("警告帯の有無は、base が公開でも hidden でも、実際の decideCodexAiVisibility で『孤児の hidden の Phase が閉じている（外せば見える場面がある）』かと一致する", async () => {
-      const cases: Array<[string, CodexEntryPhase[]]> = [
-        ["孤児だけ", [makePhase("o", "o", null, "hidden")]],
-        [
-          "孤児＋有効な always",
-          [
-            makePhase("o", "o", null, "hidden"),
-            makePhase("a", "a", "scene-2", "always"),
-          ],
-        ],
-        [
-          "孤児＋有効な suppress",
-          [
-            makePhase("o", "o", "gone", "hidden"),
-            makePhase("a", "a", "scene-1", "suppress"),
-          ],
-        ],
-        [
-          "孤児＋有効な hidden",
-          [
-            makePhase("o", "o", null, "hidden"),
-            makePhase("a", "a", "scene-2", "hidden"),
-          ],
-        ],
-        [
-          "孤児＋それ自身も孤児の always",
-          [
-            makePhase("o", "o", null, "hidden"),
-            makePhase("a", "a", "gone", "always"),
-          ],
-        ],
-        ["孤児の always だけ", [makePhase("a", "a", null, "always")]],
-        ["有効な always だけ", [makePhase("a", "a", "scene-1", "always")]],
-      ];
-      const scenes = ["scene-1", "scene-2", "scene-3"];
-      const decide = (contextMode: string, phases: CodexEntryPhase[]) =>
-        scenes.map((sceneId) =>
-          decideCodexAiVisibility({
-            entries: [
-              { id: "entry-1", summary: "s", content: "{}", contextMode },
-            ],
-            phases,
-            sceneId,
-            sceneTimeIndex: mockPhaseState.sceneTimeIndex,
-            resolutionMode: { kind: "resolved", mode: "auto" },
-          }).hidden.has("entry-1"),
-        );
-      for (const base of ["mentioned", "hidden"]) {
-        for (const [name, phases] of cases) {
-          const orphanIds = new Set(
-            listEntryIdsWithOrphanedHiddenPhase({
-              sceneTimeIndex: mockPhaseState.sceneTimeIndex,
-              phasesByEntry: new Map([["entry-1", phases]]),
-            }).has("entry-1")
-              ? phases
-                  .filter(
-                    (p) =>
-                      p.contextModeOverride === "hidden" &&
-                      !mockPhaseState.sceneTimeIndex.readingOrder.has(
-                        p.anchorNodeId ?? "",
-                      ),
-                  )
-                  .map((p) => p.id)
-              : [],
-          );
-          const withRule = decide(base, phases);
-          const withoutRule = decide(
-            base,
-            phases.filter((p) => !orphanIds.has(p.id)),
-          );
-          const expectBanner =
-            orphanIds.size > 0 &&
-            withRule.every(Boolean) &&
-            withoutRule.some((hidden) => !hidden);
-          mockPhaseState.phasesByEntry = { "entry-1": phases };
-          const { unmount } = render(
-            <TimelineTab entry={{ ...mockEntry, contextMode: base }} />,
-          );
-          await screen.findByText(phases[0].label);
-          expect(
-            screen.queryByTestId(BANNER) !== null,
-            `${base}: ${name}`,
-          ).toBe(expectBanner);
-          unmount();
-        }
-      }
     });
 
     it("鉛筆で開く PhaseDialog は、読む順にある場面だけを選べ、起点を失った Phase は場面の選び直しまで保存できない", async () => {

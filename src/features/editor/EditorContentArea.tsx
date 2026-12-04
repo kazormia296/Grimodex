@@ -31,6 +31,7 @@ import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext"
 import { EditorStickySurface } from "@/features/editor/stickies/EditorStickySurface";
 import { requestEditorStickyAtTarget } from "@/features/editor/stickies/editorStickySurfaceRegistry";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
+import type { DocumentLoadFailure } from "@/features/editor/document/loadFailure";
 
 export interface EditorContentAreaProps {
   editor: Editor | null;
@@ -55,10 +56,16 @@ export interface EditorContentAreaProps {
   handleTitleSave: () => Promise<void>;
   handleTitleCancel: () => void;
   handleTitleEditStart: () => void;
+  /**
+   * 読込みに失敗した文書。題名は読み取り専用にする。editor に残る本文が別の文書のもの
+   * （hideBody）なら、本文を隠して案内を出す。
+   */
+  loadFailure?: DocumentLoadFailure | null;
   isSceneContentLoading: boolean;
   sceneId: string;
   /** The exact loaded document identity, including file-backed/Codex phase. */
   documentKey?: DocumentKey | null;
+  isDocumentCurrent?: (key: DocumentKey | null) => boolean;
   /** DB-backed sceneでのみ、選択範囲からCodex明示リンクを編集できる。 */
   canEditCodexSemanticLink?: boolean;
   zenMode?: boolean;
@@ -95,15 +102,18 @@ export function EditorContentArea({
   handleTitleSave,
   handleTitleCancel,
   handleTitleEditStart,
+  loadFailure = null,
   isSceneContentLoading,
   sceneId,
   documentKey = null,
+  isDocumentCurrent,
   canEditCodexSemanticLink = false,
   zenMode = false,
   onInlineAiCommand,
 }: EditorContentAreaProps) {
   const backgroundEnabled = useZenBackgroundEnabled();
   const { t } = useTranslation();
+  const bodyHidden = loadFailure?.hideBody === true;
   const phoneWorkspace = useWorkspaceViewportProfile() === "phone";
   // 英語プロジェクトでは段落スタイルを英文組版 (first-line indent + 先頭段落
   // 例外) に切り替える。クラス付与方式 (editor-vertical と同じ流儀)。
@@ -114,7 +124,7 @@ export function EditorContentArea({
     <>
       <FindReplaceBar
         editor={editor}
-        open={findOpen}
+        open={findOpen && !bodyHidden}
         showReplace={findShowReplace}
         onClose={() => setFindOpen(false)}
       />
@@ -186,7 +196,7 @@ export function EditorContentArea({
                   fontSize: `${Math.round(editorSettings.fontSize * 1.6)}px`,
                 }}
               >
-                {titleEditing ? (
+                {titleEditing && !loadFailure ? (
                   <input
                     // eslint-disable-next-line jsx-a11y/no-autofocus
                     autoFocus
@@ -207,6 +217,10 @@ export function EditorContentArea({
                     className="w-full bg-transparent font-semibold text-content-foreground/60 outline-none placeholder:text-content-foreground/30"
                     style={{ fontFamily: "inherit", fontSize: "inherit" }}
                   />
+                ) : loadFailure ? (
+                  <div className="select-none font-semibold text-content-foreground/60">
+                    {editorTitle}
+                  </div>
                 ) : (
                   <div
                     role="button"
@@ -231,7 +245,15 @@ export function EditorContentArea({
                 )}
               </div>
             )}
-            <EditorBodyWithLoading isLoading={isSceneContentLoading}>
+            {bodyHidden && (
+              <p role="alert" className="text-sm text-destructive">
+                {t("sceneLoad.failedNotice")}
+              </p>
+            )}
+            <EditorBodyWithLoading
+              isLoading={isSceneContentLoading}
+              hidden={bodyHidden}
+            >
               <EditorStickySurface
                 editor={editor}
                 documentKey={documentKey}
@@ -239,7 +261,9 @@ export function EditorContentArea({
                 verticalMode={editorSettings.verticalMode}
                 visible={editorSettings.showStickies}
               >
-                <SceneBeatEditorContextProvider value={{ sceneId: sceneId }}>
+                <SceneBeatEditorContextProvider
+                  value={{ sceneId, documentKey, isDocumentCurrent }}
+                >
                   <EditorContent editor={editor} />
                 </SceneBeatEditorContextProvider>
                 <CodexPopover editor={editor} />
@@ -274,15 +298,17 @@ export function EditorContentArea({
                       containerRef={editorContainerRef}
                       sceneId={sceneId}
                     />
-                    <EditorContextMenu
-                      editor={editor}
-                      containerRef={editorContainerRef}
-                      toolbarActionsRef={toolbarActionsRef}
-                      canEditCodexSemanticLink={canEditCodexSemanticLink}
-                      onAddSticky={(x, y, target) => {
-                        requestEditorStickyAtTarget(target, x, y);
-                      }}
-                    />
+                    {!bodyHidden && (
+                      <EditorContextMenu
+                        editor={editor}
+                        containerRef={editorContainerRef}
+                        toolbarActionsRef={toolbarActionsRef}
+                        canEditCodexSemanticLink={canEditCodexSemanticLink}
+                        onAddSticky={(x, y, target) => {
+                          requestEditorStickyAtTarget(target, x, y);
+                        }}
+                      />
+                    )}
                   </>
                 )}
               </EditorStickySurface>
@@ -292,7 +318,7 @@ export function EditorContentArea({
         <FindScrollbarMarkers
           editor={editor}
           scrollContainerRef={editorContainerRef}
-          enabled={findOpen && !isSceneContentLoading}
+          enabled={findOpen && !isSceneContentLoading && !bodyHidden}
           verticalMode={editorSettings.verticalMode}
         />
       </div>

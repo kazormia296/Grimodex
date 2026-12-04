@@ -12,6 +12,7 @@ import {
 import type { CodexTextForAi } from "../features/codex/context/codexAiVisibility.js";
 import {
   dropHiddenCodexRows,
+  resolveCodexAiVisibility,
   resolveCodexAiVisibilityWithDetails,
 } from "./codexVisibility.js";
 import { requireCoreProjectId } from "./readContext.js";
@@ -143,10 +144,11 @@ export async function getCodexEntry(
   const [entry] = await db.select().from(codexEntries).where(entryScope);
   if (!entry) return entryNotFound();
 
+  const sceneId = ctx.getTreeState().activeSceneId;
   const { texts } = await resolveCodexAiVisibilityWithDetails(ctx, {
     entryIds: [id],
     projectId,
-    sceneId: ctx.getTreeState().activeSceneId,
+    sceneId,
     withContent: true,
   });
   const text = texts.get(id);
@@ -175,6 +177,28 @@ export async function getCodexEntry(
           )
         : eq(codexDetailValues.entryId, id),
     );
+  const references = new Map<string, string>();
+  for (const definition of definitions) {
+    if (
+      !definition.includeInContext ||
+      definition.fieldType !== "codex_reference"
+    )
+      continue;
+    const target = text.released
+      ? text.detailValues?.get(definition.id)
+      : values.find((value) => value.definitionId === definition.id)?.value;
+    if (target != null) references.set(definition.id, target);
+  }
+  const { texts: visibleReferences } = await resolveCodexAiVisibility(ctx, {
+    entryIds: [...new Set(references.values())],
+    projectId,
+    sceneId,
+  });
+  const visibleDefinitions = definitions.filter((definition) => {
+    if (definition.fieldType !== "codex_reference") return true;
+    const target = references.get(definition.id);
+    return target !== undefined && visibleReferences.has(target);
+  });
   const childRows = await db
     .select({
       id: codexEntries.id,
@@ -198,7 +222,7 @@ export async function getCodexEntry(
   return assembleCodexEntry(
     entry,
     text,
-    definitions,
+    visibleDefinitions,
     values,
     children,
     ctx,

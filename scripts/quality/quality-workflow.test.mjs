@@ -1176,14 +1176,14 @@ test("CI runs the diff gate with full history and selected light suites", async 
   assert.equal(uploads.length, 1);
   assert.equal(quality.steps.indexOf(uploads[0]), quality.steps.indexOf(impact) + 1);
   assert.equal(uploads[0].if, "always() && github.event_name == 'schedule'");
-  assert.equal(uploads[0].uses, "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a");
+  assert.equal(uploads[0].uses, "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9");
   assert.deepEqual(uploads[0].with, {
     name: "impact-report-${{ github.run_id }}-${{ github.run_attempt }}",
     path: "${{ runner.temp }}/impact-report.json",
     "if-no-files-found": "ignore",
     "retention-days": 14,
   });
-  assert.match(workflow, /actions\/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7\.0\.1\n {8}with:\n {10}name: impact-report-/);
+  assert.match(workflow, /actions\/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7\.0\.2\n {8}with:\n {10}name: impact-report-/);
   // Only the impact step runs cargo (pnpm verify:quality runs none: see the next test), so the Rust
   // toolchain and rust-cache steps follow the impact step. A pull request or master push job must not
   // save an empty rust-cache entry under the key the nightly run needs to save.
