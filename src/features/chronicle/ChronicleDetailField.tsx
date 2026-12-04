@@ -282,6 +282,7 @@ export function ChronicleDetailField({
     read: () => ({ value: contentRef.current, base: savedDetailRef.current }),
     canRestore: () =>
       reloadingRef.current === 0 &&
+      !bodyBlockedRef.current &&
       !isCenterBodyClaimed("chronicle-event", event.id),
     isEdited: () => editGenerationRef.current > 0,
     restore: (draft) => {

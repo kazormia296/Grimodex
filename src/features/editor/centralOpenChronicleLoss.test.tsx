@@ -952,5 +952,42 @@ describe(
         timeout: 8_000,
       });
     });
+
+    it("中央を閉じて読み直す間に失敗が決まった下書きは移さず、次の開き直しで戻す", async () => {
+      const first = openDetail(seed());
+      let failSave!: () => void;
+      h.gate = new Promise<void>((resolve) => (failSave = resolve));
+      h.failBody = true;
+      await type(first.editor, "[D]");
+      first.view.unmount();
+      await waitFor(() => expect(h.attempts).toContain("start.[D]"));
+      const second = openDetail(row());
+      let finishRead!: () => void;
+      h.readGate = new Promise<void>((resolve) => (finishRead = resolve));
+      // 中央が読んでから閉じた：詳細欄は読み直すまで書かない。
+      const claim = claimCenterBody("chronicle-event", EVENT_ID);
+      act(() => claim.takeOver());
+      act(() => claim.release());
+
+      const toasts = h.toasts.length;
+      await act(async () => failSave());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts));
+      h.gate = null;
+      h.failBody = false;
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 80)));
+      expect(saved()).toBe("start.");
+      expect(detailEditor(second.view).state.doc.textContent).toBe("start.");
+      h.readGate = null;
+      await act(async () => finishRead());
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 80)));
+      expect(saved()).toBe("start.");
+      second.view.unmount();
+
+      const third = openDetail(row());
+      await waitDetail(third.view, "start.[D]");
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+    });
   },
 );

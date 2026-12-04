@@ -1701,6 +1701,11 @@ describe(
           timeout: 8_000,
         });
 
+        await waitFor(
+          () => expect(shown(reopened, field)).toBe(draftText(field)),
+          { timeout: 8_000 },
+        );
+
         await act(async () => {
           fireEvent.click(banner(reopened, "reload")!);
         });
@@ -1901,5 +1906,59 @@ describe(
         });
       },
     );
+
+    it("メモ：下書きが無くても、外の変更の再読み込みは表示に出て、打っても古い文に戻らない", async () => {
+      const d = seed();
+      const view = await openField(d.a, "notes");
+      changeOutside(d.a, "notes", "outside.");
+
+      act(() =>
+        useExternalWriteStore
+          .getState()
+          .bumpReloadNonce({ kind: "codex", id: d.a, phaseId: null }),
+      );
+
+      await waitFor(() => expect(shown(view, "notes")).toBe("outside."), {
+        timeout: 8_000,
+      });
+      await type(noteEditor(view)!, "[N]");
+      await act(async () => flushAllAutoSaves());
+      expect(stored(d.a, "notes")).toBe("outside.[N]");
+    });
+
+    it("本文：中央を閉じて読み直す間に失敗が決まった下書きは移さず、次の開き直しで戻す", async () => {
+      const d = seed();
+      const first = await openField(d.a, "content");
+      const arrival = gate();
+      h.holdArrival = arrival.promise;
+      h.failBody = true;
+      await edit(first, "content");
+      first.unmount();
+      const second = await openField(d.a, "content");
+      const read = gate();
+      reads.hold = read.promise;
+      const claim = claimCenterBody("codex", d.a);
+      act(() => claim.takeOver());
+      act(() => claim.release());
+
+      const toasts = h.toasts.length;
+      await act(async () => arrival.open());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      h.failBody = false;
+      await sleep(80);
+      expect(shown(second, "content")).toBe("start.");
+      reads.hold = null;
+      await act(async () => read.open());
+      await sleep(80);
+      expect(stored(d.a, "content")).toBe("start.");
+      second.unmount();
+
+      await openField(d.a, "content");
+      await waitFor(() => expect(stored(d.a, "content")).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+    });
   },
 );
