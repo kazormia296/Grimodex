@@ -11,6 +11,7 @@ import {
 import { StrictMode } from "react";
 import type { Editor } from "@tiptap/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
   parseAgentRunResumeRequest,
   type AgentRunInterruptedStatus,
@@ -27,6 +28,12 @@ const mocks = vi.hoisted(() => ({
   loadPreview: vi.fn(),
   loadTranslations: vi.fn(),
   loadPreservation: vi.fn(),
+  loadResume: vi.fn(),
+  beforeLoadResume: vi.fn(),
+  resume:
+    vi.fn<
+      typeof import("@/application/chat/chatAgentResumeStoreActions").resumeAgentRun
+    >(),
   saveDocuments: vi.fn(),
 }));
 vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
@@ -103,6 +110,7 @@ const found: AgentRunInterruptedStatus = {
 const statusCommand = "agent_run_interrupted_status";
 const contentCommand = "agent_run_interrupted_content";
 const closeCommand = "agent_run_close_after_preserve";
+const resumeCommand = "agent_run_resume";
 const statusCalls = () =>
   mocks.invoke.mock.calls.filter(([command]) => command === statusCommand);
 const contentCalls = () =>
@@ -136,6 +144,13 @@ beforeEach(() => {
     });
   }
   mocks.enabled = true;
+  mocks.resume.mockReset();
+  mocks.beforeLoadResume.mockReset();
+  vi.doMock("@/application/chat/chatAgentResumeStoreActions", async () => {
+    mocks.loadResume();
+    await mocks.beforeLoadResume();
+    return { resumeAgentRun: mocks.resume };
+  });
   mocks.listMessages.mockReset().mockResolvedValue([]);
   mocks.ensureTokenizer.mockReset().mockResolvedValue(undefined);
   mocks.invoke
@@ -158,6 +173,7 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
   vi.unstubAllGlobals();
+  vi.doUnmock("@/application/chat/chatAgentResumeStoreActions");
   for (const [module] of lazyModules) vi.doUnmock(module);
 });
 
@@ -234,6 +250,8 @@ it("旗が閉じていると追加の IPC と遅延読込がなく、空会話�
   expect(mocks.loadPreview).not.toHaveBeenCalled();
   expect(mocks.loadTranslations).not.toHaveBeenCalled();
   expect(mocks.loadPreservation).not.toHaveBeenCalled();
+  expect(mocks.loadResume).not.toHaveBeenCalled();
+  expect(mocks.resume).not.toHaveBeenCalled();
 }, 15_000);
 
 async function enableChatSending() {
@@ -399,9 +417,12 @@ it.each([
     input.focus();
     const band = await region();
     expect(band).toHaveTextContent(label);
-    expect(
-      within(band).queryByRole("button", { name: "続きから再開" }),
-    ).toBeNull();
+    const resume = within(band).queryByRole("button", {
+      name: "続きから再開",
+    });
+    if (phase === "resumable") expect(resume).toBeEnabled();
+    else expect(resume).toBeNull();
+    expect(mocks.loadResume).not.toHaveBeenCalled();
     const discard = within(band).queryByRole("button", { name: "破棄" });
     if (phase === "waiting_for_save_replay") expect(discard).toBeNull();
     else expect(discard).toBeEnabled();
@@ -420,19 +441,311 @@ it.each([
   },
 );
 
-it("再開中は処理中の帯を表示する", async () => {
-  const { open, select } = await setup();
+it("二度押ししても同じ会話・回・版を一度だけ再開し、送信と破棄を止めて終了後に読み直す", async () => {
+  const finish = deferred<undefined>();
+  const reread = deferred<AgentRunInterruptedStatus>();
+  mocks.resume.mockImplementation(async ({ set }) => {
+    set({ isStreaming: true });
+    await finish.promise;
+    set({ isStreaming: false });
+  });
+  mocks.invoke.mockImplementation(async (command) =>
+    command === statusCommand
+      ? statusCalls().length === 1
+        ? found
+        : reread.promise
+      : otherIpcResponse(command),
+  );
+  const { ChatPanel, open, select, useChatStore } = await setup();
+  const { AgentRunDiscardConfirmHost } =
+    await import("./components/AgentRunDiscardConfirmHost");
+  await enableChatSending();
+  open(1);
+  await select("chat-a");
+  render(
+    <>
+      <ChatPanel />
+      <AgentRunDiscardConfirmHost />
+    </>,
+  );
+  const band = await region();
+  const resume = within(band).getByRole("button", { name: "続きから再開" });
+  const discard = within(band).getByRole("button", { name: "破棄" });
+  act(() => {
+    fireEvent.click(resume);
+    fireEvent.click(resume);
+    fireEvent.click(discard);
+  });
+  expect(band).toHaveAttribute("aria-busy", "true");
+  expect(resume).toBeDisabled();
+  expect(discard).toBeDisabled();
+  const onAccepted = vi.fn();
+  let sending: Promise<unknown> | undefined;
+  await act(async () => {
+    sending = useChatStore
+      .getState()
+      .sendMessage("通常の依頼", undefined, { _onAccepted: onAccepted });
+    await vi.dynamicImportSettled();
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await sending;
+  expect(onAccepted).not.toHaveBeenCalled();
+  expect(mocks.saveDocuments).not.toHaveBeenCalled();
+  expect(mocks.loadPreservation).not.toHaveBeenCalled();
+  expect(mocks.loadResume).toHaveBeenCalledOnce();
+  expect(mocks.resume).toHaveBeenCalledExactlyOnceWith(
+    expect.anything(),
+    expect.objectContaining({
+      request: {
+        projectId: "project-a",
+        chatSessionId: "chat-a",
+        expectedWorkspacePath: "/workspace-a",
+      },
+    }),
+    expect.objectContaining({ runId: "run-a", version: 2 }),
+    expect.any(Function),
+    expect.any(Function),
+  );
+  expect(useChatStore.getState().isStreaming).toBe(true);
+  expect(band).toBeInTheDocument();
+  expect(band).toHaveTextContent("再開しています…");
+  expect(resume).toBeDisabled();
+  expect(discard).toBeDisabled();
+  expect(statusCalls()).toHaveLength(1);
+
+  await act(async () => finish.resolve(undefined));
+  expect(statusCalls()).toHaveLength(2);
+  expect(statusCalls()[1]).toEqual(statusCalls()[0]);
+  expect(band).toHaveAttribute("aria-busy", "true");
+  await act(async () =>
+    reread.resolve({
+      ...found,
+      version: 3,
+      phase: "interrupted_during_save",
+      resumable: false,
+    }),
+  );
+  expect(band).toHaveAttribute("aria-busy", "false");
+  expect(band).toHaveTextContent("返答の保存中に止まりました。");
+  expect(resume).not.toBeInTheDocument();
+  expect(discard).toBeEnabled();
+}, 15_000);
+
+async function useActualResume() {
+  const { resumeAgentRun } = await vi.importActual<
+    typeof import("@/application/chat/chatAgentResumeStoreActions")
+  >("@/application/chat/chatAgentResumeStoreActions");
+  mocks.resume.mockImplementation(resumeAgentRun);
+}
+
+it.each(["再開", "破棄"])(
+  "再開チャンクの読み込みに失敗しても次の%sを受け付ける",
+  async (next) => {
+    const { toast } = await import("sonner");
+    const failure = vi.spyOn(toast, "error");
+    mocks.beforeLoadResume.mockRejectedValueOnce(new Error("読み込みに失敗"));
+    mocks.invoke.mockImplementation(async (command) =>
+      command === statusCommand ? found : otherIpcResponse(command),
+    );
+    const { ChatPanel, open, select } = await setup();
+    const { AgentRunDiscardConfirmHost } =
+      await import("./components/AgentRunDiscardConfirmHost");
+    open(1);
+    await select("chat-a");
+    render(
+      <>
+        <ChatPanel />
+        <AgentRunDiscardConfirmHost />
+      </>,
+    );
+    const band = await region();
+    const resume = within(band).getByRole("button", { name: "続きから再開" });
+    const discard = within(band).getByRole("button", { name: "破棄" });
+    fireEvent.click(resume);
+    await waitFor(() =>
+      expect(failure).toHaveBeenCalledWith(
+        "中断した実行を再開できませんでした。",
+      ),
+    );
+    expect(mocks.resume).not.toHaveBeenCalled();
+    expect(resume).toBeEnabled();
+    expect(discard).toBeEnabled();
+
+    if (next === "再開") {
+      // 次の読み込みが成功する環境を再現する。
+      vi.doMock("@/application/chat/chatAgentResumeStoreActions", () => ({
+        resumeAgentRun: mocks.resume.mockResolvedValue(undefined),
+      }));
+      fireEvent.click(resume);
+      await waitFor(() => expect(mocks.resume).toHaveBeenCalledOnce());
+    } else {
+      fireEvent.click(discard);
+      const cancel = await screen.findByTestId("agent-run-discard-cancel");
+      await act(async () => fireEvent.click(cancel));
+    }
+    failure.mockRestore();
+  },
+);
+
+it.each(["会話", "作業領域"])(
+  "再開の再照会中に%sを切り替えると元の帯を閉じ、移動先の送信を受け付ける",
+  async (scope) => {
+    await useActualResume();
+    await enableChatSending();
+    const { registerChatContextPreparation } =
+      await import("@/application/chat/chatContextPreparation");
+    const { chatContextPreparationComposition } =
+      await import("@/application/composition/chatContextPreparationComposition");
+    registerChatContextPreparation(chatContextPreparationComposition);
+    const claim = deferred<{ status: "unavailable" }>();
+    const reread = deferred<AgentRunInterruptedStatus>();
+    const resumeCalls = () =>
+      mocks.invoke.mock.calls.filter(([command]) => command === resumeCommand);
+    mocks.invoke.mockImplementation(async (command, { chatSessionId } = {}) => {
+      if (command === resumeCommand) return claim.promise;
+      if (command !== statusCommand) return otherIpcResponse(command);
+      if (chatSessionId !== "chat-a") return { status: "none" };
+      if (statusCalls().length === 1) return found;
+      return statusCalls().length === 2 ? reread.promise : { status: "none" };
+    });
+    const { ChatPanel, open, select, useChatStore } = await setup();
+    open(1);
+    await select("chat-a");
+    render(<ChatPanel />);
+    const band = await region();
+    fireEvent.click(within(band).getByRole("button", { name: "続きから再開" }));
+    await waitFor(() => expect(resumeCalls()).toHaveLength(1));
+    expect(useChatStore.getState().isStreaming).toBe(true);
+    await select("chat-b");
+    expect(useChatStore.getState().activeSessionId).toBe("chat-a");
+    expect(band).toBeInTheDocument();
+
+    await act(async () => claim.resolve({ status: "unavailable" }));
+    await waitFor(() => expect(statusCalls()).toHaveLength(2));
+    expect(useChatStore.getState().isStreaming).toBe(false);
+    expect(band).toHaveAttribute("aria-busy", "true");
+
+    if (scope === "会話") await select("chat-b");
+    else open(2);
+    expect(useChatStore.getState().activeSessionId).toBe(
+      scope === "会話" ? "chat-b" : "chat-a",
+    );
+    expect(band).not.toBeInTheDocument();
+    await waitFor(() => expect(statusCalls()).toHaveLength(3));
+
+    const tokenizerStarted = deferred<void>();
+    const stop = deferred<void>();
+    mocks.ensureTokenizer.mockImplementationOnce(async () => {
+      tokenizerStarted.resolve();
+      await stop.promise;
+      throw new Error("送信前に試験を終了");
+    });
+    try {
+      await act(async () => {
+        const completion = useChatStore.getState().sendMessage("移動先の依頼");
+        try {
+          await Promise.race([completion, tokenizerStarted.promise]);
+          expect(useChatStore.getState().isStreaming).toBe(true);
+        } finally {
+          stop.resolve();
+          await completion;
+        }
+      });
+      if (scope === "会話") {
+        await select("chat-a");
+        const originalBand = await region();
+        expect(originalBand).toHaveAttribute("aria-busy", "true");
+        expect(
+          within(originalBand).getByRole("button", { name: "破棄" }),
+        ).toBeDisabled();
+        const beforeAdmittedSend = vi.fn(async () => false);
+        const options: AgentRunSendOptions = { beforeAdmittedSend };
+        await useChatStore
+          .getState()
+          .sendMessage("元の会話への依頼", undefined, options);
+        expect(beforeAdmittedSend).not.toHaveBeenCalled();
+        await select("chat-b");
+      }
+    } finally {
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          reread.resolve(found);
+          await vi.advanceTimersByTimeAsync(15_001);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    expect(screen.queryByRole("region", { name: title })).toBeNull();
+    expect(resumeCalls()).toHaveLength(1);
+  },
+);
+
+it("再開に対応していない経路では再開を呼び出さず、帯に理由を表示する", async () => {
+  await useActualResume();
+  await enableChatSending();
+  const { DEFAULT_AI_SETTINGS, useAiSettingsStore } = await import("./store");
+  const { resolveCurrentPreflightRoute } =
+    await import("@/application/chat/chatTurnRouting");
   mocks.invoke.mockImplementation(async (command) =>
     command === statusCommand ? found : otherIpcResponse(command),
   );
+  const { ChatPanel, open, select } = await setup();
   open(1);
   await select("chat-a");
-  const { default: InterruptedRunBar } =
-    await import("./components/InterruptedRunBar");
-  render(<InterruptedRunBar isResuming />);
+  render(<ChatPanel />);
   const band = await region();
-  expect(band).toHaveAttribute("aria-busy", "true");
-  expect(band).toHaveTextContent("再開しています…");
+  act(() =>
+    useAiSettingsStore.setState({
+      settings: {
+        ...DEFAULT_AI_SETTINGS,
+        provider: "cli",
+        cli: { kind: "codex", model: "gpt-5" },
+      },
+    }),
+  );
+  expect(resolveCurrentPreflightRoute("agent")?.transport).toBe("cli-exec");
+  const resume = within(band).getByRole("button", { name: "続きから再開" });
+  fireEvent.click(resume);
+  expect(
+    await within(band).findByText(
+      "現在の AI 接続方法では、この返答を再開できません。",
+    ),
+  ).toBeInTheDocument();
+  expect(mocks.resume).toHaveBeenCalledOnce();
+  expect(
+    mocks.invoke.mock.calls.some(([command]) => command === resumeCommand),
+  ).toBe(false);
+  expect(resume).toBeEnabled();
+});
+
+it("ライセンスが制限されると再開を押せない理由を出し、読込も invoke もしない", async () => {
+  mocks.invoke.mockImplementation(async (command) =>
+    command === statusCommand ? found : otherIpcResponse(command),
+  );
+  const { ChatPanel, open, select } = await setup();
+  const { useLicenseStore } = await import("@/features/license/store");
+  open(1);
+  await select("chat-a");
+  render(<ChatPanel />);
+  const band = await region();
+  const resume = within(band).getByRole("button", { name: "続きから再開" });
+  expect(resume).toBeEnabled();
+  act(() =>
+    useLicenseStore.setState({ licensingEnabled: true, status: "revoked" }),
+  );
+  expect(resume).toBeDisabled();
+  expect(resume).toHaveAccessibleDescription(
+    "現在のライセンスでは再開できません。",
+  );
+  fireEvent.click(resume);
+  await vi.dynamicImportSettled();
+  expect(mocks.loadResume).not.toHaveBeenCalled();
+  expect(mocks.resume).not.toHaveBeenCalled();
+  expect(
+    mocks.invoke.mock.calls.some(([command]) => command === resumeCommand),
+  ).toBe(false);
 });
 
 it("回収待ちは状態を受け取っても帯を表示しない", async () => {
@@ -590,7 +903,7 @@ it("同じ会話の読取を共有し、依頼文は開いた間だけ表示す�
     within(band)
       .getAllByRole("button")
       .map((button) => button.textContent),
-  ).toEqual(["破棄", "依頼文を閉じる"]);
+  ).toEqual(["続きから再開", "破棄", "依頼文を閉じる"]);
   expect(contentCalls()).toEqual([
     [
       contentCommand,

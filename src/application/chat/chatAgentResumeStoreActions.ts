@@ -90,7 +90,7 @@ export async function resumeAgentRun(
   run: AgentRunInterruptedStatus,
   sameConversation: () => boolean,
   accepted: () => void,
-): Promise<"resume_unknown" | undefined> {
+): Promise<"resume_unknown" | "route_unsupported" | undefined> {
   const {
     aiFailureToastText,
     classifyError,
@@ -122,7 +122,7 @@ export async function resumeAgentRun(
     candidate.capabilities.supportsTools === false ||
     candidate.model === "openrouter/fusion"
   )
-    return;
+    return "route_unsupported";
   const route = {
     ...candidate,
     providerOverride: candidate.provider,
