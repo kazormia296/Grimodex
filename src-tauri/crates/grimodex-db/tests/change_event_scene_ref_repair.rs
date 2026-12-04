@@ -129,6 +129,9 @@ fn same_schema_open_repairs_all_candidate_sources_and_keeps_chain_evidence() -> 
         ("current-tree", None, "{}"),
         ("current-note", Some("current-note"), "{}"),
         ("foreign-live", Some("foreign-live"), "{}"),
+        ("published-root", None, "{}"),
+        ("published-child", None, "{}"),
+        ("published-scene", None, "{}"),
         ("missing", None, "malformed JSON"),
         ("foreign-pool", None, "{}"),
     ];
@@ -156,6 +159,29 @@ fn same_schema_open_repairs_all_candidate_sources_and_keeps_chain_evidence() -> 
                 None,
                 None,
                 r#"{"id":"delete-id","deletedIds":["delete-array"]}"#,
+            )
+        });
+        // Published releases (v0.4.6 to v2.0.10) named the deletion rows differently.
+        events.push(AppendChangeEvent {
+            domain: "grid".to_string(),
+            op_type: "node.delete".to_string(),
+            entity_type: Some("node".to_string()),
+            ..event(
+                "published-node-deletion",
+                None,
+                Some("published-root"),
+                r#"{"rootId":"published-root","deletedIds":["published-child"],"partialFailure":false,"prevActiveSceneId":""}"#,
+            )
+        });
+        events.push(AppendChangeEvent {
+            domain: "grid".to_string(),
+            op_type: "scene.delete".to_string(),
+            entity_type: Some("scene".to_string()),
+            ..event(
+                "published-scene-deletion",
+                None,
+                Some("published-scene"),
+                r#"{"id":"published-scene"}"#,
             )
         });
         // Core's historical writer allowed a scene FK owned by another project.
@@ -256,8 +282,8 @@ fn same_schema_open_repairs_all_candidate_sources_and_keeps_chain_evidence() -> 
         assert_ref(conn, "original-null", None, None)?;
         let total_changes = conn.total_changes();
         let unresolved = vec![
-            (Some("p".to_string()), Some(19)),
-            (Some("p".to_string()), Some(20)),
+            (Some("p".to_string()), Some(22)),
+            (Some("p".to_string()), Some(23)),
         ];
         assert_eq!(unresolved_change_event_scene_refs(conn)?, unresolved);
         assert_eq!(unresolved_change_event_scene_refs(conn)?, unresolved);

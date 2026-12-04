@@ -500,10 +500,14 @@ const SCENE_REF_UNDO_CANDIDATES: &str = "WITH journal AS MATERIALIZED (
       WHERE json_type(body, '$.nodes') = 'array'
         AND json_type(CASE WHEN n.type = 'object' THEN n.value END, '$.id') = 'text'";
 
+// `node.delete` and `scene.delete` are the names published releases wrote
+// (DR-HSR-14); `deletions` is materialized so the journal is scanned once.
 const SCENE_REF_PROJECT_POOL: &str =
-    "WITH deletions AS (
+    "WITH deletions AS MATERIALIZED (
          SELECT CASE WHEN json_valid(payload) THEN payload END AS body
-           FROM change_events WHERE project_id = ?1 AND op_type = 'tree.node.delete'
+           FROM change_events
+          WHERE project_id = ?1
+            AND op_type IN ('tree.node.delete', 'node.delete', 'scene.delete')
      ), trash AS (
          SELECT CASE WHEN json_valid(payload) THEN payload END AS body
            FROM trash_items WHERE project_id = ?1
@@ -521,6 +525,9 @@ const SCENE_REF_PROJECT_POOL: &str =
      SELECT DISTINCT source, candidate FROM (
          SELECT 'e' AS source, json_extract(body, '$.id') AS candidate
            FROM deletions WHERE json_type(body, '$.id') = 'text'
+         UNION ALL
+         SELECT 'e', json_extract(body, '$.rootId')
+           FROM deletions WHERE json_type(body, '$.rootId') = 'text'
          UNION ALL
          SELECT 'e', j.value FROM deletions, json_each(body, '$.deletedIds') j
           WHERE json_type(body, '$.deletedIds') = 'array' AND j.type = 'text'
