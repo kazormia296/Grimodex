@@ -253,8 +253,16 @@ export function useEditorPaneDocumentLoad({
         }
         // タブの中央がこの項目を持つことを、最初の await より前に登録する（詳細欄の
         // 本文はここから読むだけ）。広い表示の中央（phaseIdOverride）は別の受け渡し。
+        const claimKind =
+          phaseIdOverride !== undefined
+            ? null
+            : isCodexMode
+              ? "codex"
+              : contentType === "snippet"
+                ? "snippet"
+                : null;
         centerBody = beginCenterBody(
-          isCodexMode && phaseIdOverride === undefined ? nodeId : null,
+          claimKind === null ? null : { kind: claimKind, id: nodeId },
         );
         // The render-time key reset above keeps this ref aligned with the
         // currently loaded canonical document without making this load effect
@@ -293,7 +301,7 @@ export function useEditorPaneDocumentLoad({
           await flush();
         }
         if (isLoadStale()) return;
-        // 中央が DB を読む前に、詳細欄の未保存の本文を保存する。codex のタブ以外は
+        // 中央が DB を読む前に、詳細欄の未保存の本文を保存する。codex と断片のタブ以外は
         // ここで await しない。
         const detailSave = centerBody.saveDetailDrafts();
         if (detailSave) {
