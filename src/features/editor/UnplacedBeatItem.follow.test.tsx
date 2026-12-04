@@ -133,14 +133,33 @@ describe("UnplacedBeatItem — 欄の外の編集に追いつく", () => {
     expect(saves).toHaveBeenCalledTimes(1);
   });
 
-  it("読込みの後の編集にも追いつく", async () => {
+  it("打っていない欄は、読込みの後の編集に追いつく", async () => {
     const [editor] = await renderFields();
-    await type(editor, "と打鍵");
     await reload("読み直した文");
 
     await editOutside("Grid の文");
 
     expect(editor.getText()).toBe("Grid の文");
+  });
+
+  it("残る制限：先頭がリストになった欄は追いつかず、欄の形も壊さない", async () => {
+    const [editor] = await renderFields();
+    await run(editor, (e) => e.commands.toggleBulletList());
+
+    await editOutside("Grid の文");
+
+    expect(() => editor.state.doc.check()).not.toThrow();
+    expect(editor.getText()).toContain("古い文");
+    expect(editor.getText()).not.toContain("Grid の文");
+  });
+
+  it("相手の欄がリストになって置き場が読めない形でも、欄を壊さない", async () => {
+    const [left, right] = await renderFields(2);
+
+    await run(left, (e) => e.commands.toggleBulletList());
+
+    expect(() => right.state.doc.check()).not.toThrow();
+    expect(right.getText()).toBe("古い文");
   });
 
   it("追いついた後の undo で、前の文は戻らない", async () => {
@@ -266,6 +285,27 @@ describe("UnplacedBeatItem — 読込みと巻き戻しには追いつかない"
 
     expect(storedText()).toBe("古い文と左と右");
     expect(left.getText()).toBe("古い文と左と右");
+  });
+
+  it("打った文が読込みで置き場から消えた欄は、後の編集にも追いつかず文を残す", async () => {
+    const [editor] = await renderFields();
+    await type(editor, "と打鍵");
+    await reload("古い文");
+
+    await editOutside("Grid の文");
+
+    expect(editor.getText()).toBe("古い文と打鍵");
+  });
+
+  it("文を残した欄も、打って置き場に戻した後の編集には追いつく", async () => {
+    const [editor] = await renderFields();
+    await type(editor, "と打鍵");
+    await reload("古い文");
+    await type(editor, "続き");
+
+    await editOutside("Grid の文");
+
+    expect(editor.getText()).toBe("Grid の文");
   });
 
   it("打った後の保存の失敗の巻き戻しでは、欄の文は残る", async () => {

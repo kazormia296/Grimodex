@@ -28,12 +28,14 @@ const FOLLOW_STORE_META = "unplacedBeatFollowStore";
 /**
  * 欄の外の編集（Grid の編集、分割表示の相手の欄の打鍵）に欄を合わせる。合わせないと、次の打鍵が
  * 古い文で置き場を上書きして、その編集が消える。読込みや保存の失敗の巻き戻しで置き場が古い内容に
- * 戻っても合わせない（呼び手が除く）。合わせると、欄に打った文が消える。
+ * 戻った時は合わせない。打った文が置き場から消えた欄は、その文を含まない編集にも合わせない
+ * （呼び手が除く）。合わせると打った文が消える。
  *
  * - 置き場へは書き戻さない（emitUpdate: false）。
  * - undo の記録は切る。残すと、Ctrl+Z が前の文（消した文字も）を戻して置き場に書く。
  *   resetEditorHistory は plugin の状態を作り直すが、この欄には失って困る状態が無い。
- * - 差し替えるのは先頭の段落の中身だけ。置き場に無い 2 段落目は欄に残す。
+ * - 差し替えるのは先頭の段落の中身だけ。置き場に無い 2 段落目は欄に残す。先頭がリストなどで
+ *   中身を差し替えられない欄は触らない。
  * - 日本語の変換中は差し替えず false を返す。呼び手が変換の後にもう一度呼ぶ。
  */
 function followStoredContent(
@@ -45,7 +47,12 @@ function followStoredContent(
   // 読んでから比べる。
   const next = readBeatDoc(editor, content)?.firstChild;
   const shown = editor.state.doc.firstChild;
-  if (next && shown && !shown.content.eq(next.content)) {
+  if (
+    next &&
+    shown?.isTextblock &&
+    shown.type.validContent(next.content) &&
+    !shown.content.eq(next.content)
+  ) {
     const tr = editor.state.tr
       .replaceWith(1, 1 + shown.content.size, next.content)
       .setMeta(FOLLOW_STORE_META, true)
@@ -58,13 +65,22 @@ function followStoredContent(
   return true;
 }
 
-/** 読めない中身は欄に当てない（null）。 */
+/** 欄の schema で読めない中身（段落に入らないリストなど）は欄に当てない（null）。 */
 function readBeatDoc(editor: TiptapEditor, content: UnplacedBeat["content"]) {
   try {
-    return editor.schema.nodeFromJSON(toBeatDoc(content));
+    const doc = editor.schema.nodeFromJSON(toBeatDoc(content));
+    doc.check();
+    return doc;
   } catch {
     return null;
   }
+}
+
+/** 欄の先頭の段落と、置き場の content を欄の schema で読んだ段落。読めなければ null。 */
+function readPair(editor: TiptapEditor, content: UnplacedBeat["content"]) {
+  const next = readBeatDoc(editor, content)?.firstChild;
+  const shown = editor.state.doc.firstChild;
+  return next && shown ? { next, shown } : null;
 }
 
 function toBeatDoc(content: UnplacedBeat["content"]) {
@@ -103,8 +119,10 @@ export function UnplacedBeatItem({
 
   // 欄が見た最後の編集の順番。これより後の編集にだけ追いつく。
   const seenRevisionRef = useRef(unplacedBeatEditRevision(beat.content));
-  // 欄が最後に置き場へ書いた content。変換の後に、欄の外で変わったかを見る。
-  const writtenContentRef = useRef(beat.content);
+  // 欄が最後に置き場へ書いた content。変換の後に、欄の外で変わったかを見る。null は打っていない。
+  const writtenContentRef = useRef<UnplacedBeat["content"] | null>(null);
+  // 打った文が読込みや巻き戻しで置き場から消え、欄にだけ残っている。次に打つまで追いつかない。
+  const keepsOwnTextRef = useRef(false);
   // 今の変換で欄の文が変わったか。変わっていれば、確定の後は欄の文を残す。
   const typedInCompositionRef = useRef(false);
   const followRef = useRef<() => void>(() => {});
@@ -127,6 +145,7 @@ export function UnplacedBeatItem({
       const content = firstChild ? (firstChild.content.toJSON() ?? []) : [];
       const written = content as UnplacedBeat["content"];
       writtenContentRef.current = written;
+      keepsOwnTextRef.current = false;
       typedInCompositionRef.current = true;
       updateBeat(sceneId, beat.id, { content: written });
       seenRevisionRef.current = Math.max(
@@ -175,15 +194,38 @@ export function UnplacedBeatItem({
     settleCompositionRef.current = () => {
       if (!typedInCompositionRef.current) return followRef.current();
       // 変換中に欄の外で変わっていた：確定した欄の文を置き場へ戻す。
-      if (editor && beat.content !== writtenContentRef.current) {
+      if (
+        editor &&
+        !editor.isDestroyed &&
+        beat.content !== writtenContentRef.current
+      ) {
         handleUpdate({ editor });
       }
     };
     followRef.current = () => {
+      if (!editor || editor.isDestroyed) return;
       const revision = unplacedBeatEditRevision(beat.content);
-      if (!editor || revision <= seenRevisionRef.current) return;
+      const pair = readPair(editor, beat.content);
+      if (revision <= seenRevisionRef.current) {
+        // 自分の打鍵の戻り、読込み、巻き戻し。打った欄の文が置き場に無くなったら残す。
+        if (
+          writtenContentRef.current &&
+          !pair?.shown.content.eq(pair.next.content)
+        ) {
+          keepsOwnTextRef.current = true;
+        }
+        return;
+      }
+      // 残している欄は、欄の文がそのまま残る編集（分割の相手の欄の続きの打鍵）だけを受ける。
+      if (
+        keepsOwnTextRef.current &&
+        !pair?.next.textContent.includes(pair.shown.textContent)
+      ) {
+        return;
+      }
       if (followStoredContent(editor, beat.content)) {
         seenRevisionRef.current = revision;
+        keepsOwnTextRef.current = false;
       }
     };
     followRef.current();
