@@ -44,6 +44,10 @@ const h = Object.assign(paneMockState, {
   saves: [] as string[],
   failBody: false,
   failTitle: false,
+  /** 保存と読みを待たせる（保存の途中と、再読み込みの途中を作る）。 */
+  saveGate: null as Promise<void> | null,
+  readGate: null as Promise<void> | null,
+  attempts: 0,
 });
 
 function html(text: string) {
@@ -67,6 +71,7 @@ function installBridge() {
     ) => {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
+        if (/from "snippets"/.test(sql) && h.readGate) await h.readGate;
         if (/from "snippets"/.test(sql) && h.row) {
           const columns = getTableColumns(snippets);
           return {
@@ -90,6 +95,10 @@ function installBridge() {
       }
       if (cmd === "snippet_update") {
         const payload = args!.payload!;
+        h.attempts += 1;
+        const saveGate = h.saveGate;
+        h.saveGate = null;
+        if (saveGate) await saveGate;
         const row = h.row!;
         if (
           (h.failBody && payload.content !== undefined) ||
@@ -141,6 +150,9 @@ function seed() {
   __resetAnnouncerForTest();
   h.failBody = false;
   h.failTitle = false;
+  h.saveGate = null;
+  h.readGate = null;
+  h.attempts = 0;
   useSnippetStore.setState({
     entries: [row as unknown as Snippet],
     selectedSnippet: row as unknown as Snippet,
@@ -494,3 +506,271 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     );
   });
 });
+
+describe(
+  "保存できなかった断片の文を、開き直した詳細欄に戻す（問 90）",
+  { timeout: 35_000 },
+  () => {
+    type Field = "title" | "content";
+    type View = ReturnType<typeof render>;
+    const table = [
+      ["題", "title"],
+      ["本文", "content"],
+    ] as const;
+    const sleep = (ms: number) =>
+      act(async () => new Promise((resolve) => setTimeout(resolve, ms)));
+    const input = (view: View) =>
+      view.container.querySelector(
+        '[data-testid="snippet-detail-title"]',
+      ) as HTMLInputElement;
+    const button = (view: View, which: "keep" | "reload") =>
+      view.container.querySelector(
+        `[data-testid="external-edit-${which}"]`,
+      ) as HTMLButtonElement | null;
+    const shown = (view: View, field: Field) =>
+      field === "title"
+        ? input(view).value
+        : detailEditor(view).state.doc.textContent;
+    const stored = (field: Field) =>
+      field === "title" ? (h.row!.title as string) : savedText();
+    const before = (field: Field) =>
+      field === "title" ? "same snippet" : "start.";
+    const draft = (field: Field) =>
+      field === "title" ? "renamed" : "start.[D]";
+
+    async function edit(view: View, field: Field) {
+      if (field === "title") {
+        fireEvent.change(input(view), { target: { value: "renamed" } });
+      } else {
+        await type(detailEditor(view), "[D]");
+      }
+    }
+    async function typeMore(view: View, field: Field) {
+      if (field === "title") {
+        fireEvent.change(input(view), {
+          target: { value: `${input(view).value}[N]` },
+        });
+      } else {
+        await type(detailEditor(view), "[N]");
+      }
+    }
+    function setFailing(fields: readonly Field[], failing: boolean) {
+      h.failTitle = failing && fields.includes("title");
+      h.failBody = failing && fields.includes("content");
+    }
+    async function leaveFailedDraft(...fields: readonly Field[]) {
+      const view = await openDetail();
+      setFailing(fields, true);
+      for (const field of fields) await edit(view, field);
+      const toasts = h.toasts.length;
+      view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      setFailing(fields, false);
+    }
+    function reopen() {
+      return render(<Detail snippet={h.row as unknown as Snippet} />);
+    }
+    function changeOutside(field: Field, text: string) {
+      h.row = {
+        ...h.row!,
+        [field]: field === "title" ? text : html(text),
+        version: Number(h.row!.version) + 1,
+      };
+    }
+    async function waitShown(view: View, field: Field, text: string) {
+      await waitFor(() => expect(shown(view, field)).toBe(text), {
+        timeout: 8_000,
+      });
+    }
+    async function waitStored(field: Field, text: string) {
+      await waitFor(() => expect(stored(field)).toBe(text), { timeout: 8_000 });
+    }
+
+    it.each(table)(
+      "%s：開き直した欄に戻り、保存される。後は帯を出さずに続けて書ける",
+      async (_name, field) => {
+        await leaveFailedDraft(field);
+        expect(stored(field)).toBe(before(field));
+
+        const view = reopen();
+
+        await waitShown(view, field, draft(field));
+        await waitStored(field, draft(field));
+        await sleep(80);
+        await typeMore(view, field);
+        const typed = shown(view, field);
+        await act(async () => flushAllAutoSaves());
+        expect(stored(field)).toBe(typed);
+        expect(typed).toContain("[N]");
+        expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      },
+    );
+
+    it("題と本文の両方が失敗した時は、両方戻る", async () => {
+      await leaveFailedDraft("title", "content");
+
+      const view = reopen();
+
+      await waitShown(view, "title", "renamed");
+      await waitShown(view, "content", "start.[D]");
+      await waitStored("title", "renamed");
+      await waitStored("content", "start.[D]");
+    });
+
+    it.each(table)(
+      "%s：保存先が変わっていた時は帯を出し、「保持」で戻した文を保存する",
+      async (_name, field) => {
+        await leaveFailedDraft(field);
+        changeOutside(field, "outside.");
+
+        const view = reopen();
+
+        await waitShown(view, field, draft(field));
+        await waitFor(() => expect(button(view, "keep")).not.toBeNull());
+        expect(stored(field)).toBe("outside.");
+        await act(async () => {
+          fireEvent.click(button(view, "keep")!);
+        });
+        await waitStored(field, draft(field));
+      },
+    );
+
+    it.each(table)(
+      "%s：帯で「DB から再読み込み」を選ぶと、戻した文を捨てて保存先を出す",
+      async (_name, field) => {
+        await leaveFailedDraft(field);
+        changeOutside(field, "outside.");
+        const view = reopen();
+        await waitShown(view, field, draft(field));
+        await waitFor(() => expect(button(view, "reload")).not.toBeNull());
+
+        await act(async () => {
+          fireEvent.click(button(view, "reload")!);
+        });
+
+        await waitShown(view, field, "outside.");
+        await act(async () => flushAllAutoSaves());
+        expect(stored(field)).toBe("outside.");
+      },
+    );
+
+    it("中央のタブがその断片を持つ間は、本文は戻さず題は戻す", async () => {
+      await leaveFailedDraft("title", "content");
+      const claim = claimCenterBody("snippet", SNIPPET_ID);
+
+      const view = reopen();
+
+      await waitShown(view, "title", "renamed");
+      await sleep(80);
+      expect(shown(view, "content")).toBe("start.");
+      expect(stored("content")).toBe("start.");
+      act(() => claim.release());
+    });
+
+    it.each(table)(
+      "%s：開き直した欄で打った後に失敗が決まった下書きは、打った文に重ねない",
+      async (_name, field) => {
+        const first = await openDetail();
+        let settle!: () => void;
+        h.saveGate = new Promise<void>((resolve) => (settle = resolve));
+        setFailing([field], true);
+        await edit(first, field);
+        first.unmount();
+        await waitFor(() => expect(h.attempts).toBe(1), { timeout: 8_000 });
+        const view = reopen();
+        await typeMore(view, field);
+        const typed = shown(view, field);
+
+        const toasts = h.toasts.length;
+        await act(async () => settle());
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        setFailing([field], false);
+
+        await waitStored(field, typed);
+        expect(shown(view, field)).toBe(typed);
+        expect(typed).not.toContain("[D]");
+        expect(typed).not.toContain("renamed");
+      },
+    );
+
+    it.each(table)(
+      "%s：再読み込みを読んでいる間に失敗が決まった下書きは移さず、次の開き直しで戻す",
+      async (_name, field) => {
+        const first = await openDetail();
+        let settle!: () => void;
+        h.saveGate = new Promise<void>((resolve) => (settle = resolve));
+        setFailing([field], true);
+        await edit(first, field);
+        first.unmount();
+        await waitFor(() => expect(h.attempts).toBe(1), { timeout: 8_000 });
+        const view = reopen();
+        await waitShown(view, field, before(field));
+        let finishRead!: () => void;
+        h.readGate = new Promise<void>((resolve) => (finishRead = resolve));
+        act(() =>
+          useExternalWriteStore
+            .getState()
+            .bumpReloadNonce({ kind: "snippet", id: SNIPPET_ID }),
+        );
+
+        const toasts = h.toasts.length;
+        await act(async () => settle());
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        setFailing([field], false);
+        await sleep(80);
+        h.readGate = null;
+        await act(async () => finishRead());
+        await sleep(80);
+        expect(stored(field)).toBe(before(field));
+        expect(shown(view, field)).toBe(before(field));
+        view.unmount();
+
+        const third = reopen();
+        await waitShown(third, field, draft(field));
+        await waitStored(field, draft(field));
+      },
+    );
+
+    it("本文：中央を閉じて読み直す間に失敗が決まった下書きは移さず、次の開き直しで戻す", async () => {
+      const first = await openDetail();
+      let settle!: () => void;
+      h.saveGate = new Promise<void>((resolve) => (settle = resolve));
+      h.failBody = true;
+      await edit(first, "content");
+      first.unmount();
+      await waitFor(() => expect(h.attempts).toBe(1), { timeout: 8_000 });
+      const view = reopen();
+      await waitShown(view, "content", "start.");
+      let finishRead!: () => void;
+      h.readGate = new Promise<void>((resolve) => (finishRead = resolve));
+      // 中央が読んでから閉じた：詳細欄は読み直すまで書かない。
+      const claim = claimCenterBody("snippet", SNIPPET_ID);
+      act(() => claim.takeOver());
+      act(() => claim.release());
+
+      const toasts = h.toasts.length;
+      await act(async () => settle());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      h.failBody = false;
+      await sleep(80);
+      expect(shown(view, "content")).toBe("start.");
+      h.readGate = null;
+      await act(async () => finishRead());
+      await sleep(80);
+      expect(stored("content")).toBe("start.");
+      view.unmount();
+
+      const third = reopen();
+      await waitShown(third, "content", "start.[D]");
+      await waitStored("content", "start.[D]");
+    });
+  },
+);

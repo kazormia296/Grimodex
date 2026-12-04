@@ -64,6 +64,8 @@ export function useDetachedDraft<T>(
     /** 下書きを未保存の値として欄に入れる。 */
     restore: (draft: DetachedDraft<T>) => void;
   },
+  /** 欄の入れ物（editor）がまだ無い間は false。用意できた時に戻す。 */
+  ready = true,
 ): void {
   const autoSaveRef = useRef(autoSave);
   autoSaveRef.current = autoSave;
@@ -92,7 +94,7 @@ export function useDetachedDraft<T>(
       found.cancel();
       current.restore(draft);
     };
-    const found = [...(sources.get(key) ?? [])]
+    const found = [...(ready ? (sources.get(key) ?? []) : [])]
       .reverse()
       .find((held) => held.status() !== "clean") as Source<T> | undefined;
     // 保存の途中なら決着を待つ。書けていれば take は何もしない（帯で止まった欄の
@@ -107,5 +109,5 @@ export function useDetachedDraft<T>(
       active = false;
       hold(key, own);
     };
-  }, [key]);
+  }, [key, ready]);
 }
