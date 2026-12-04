@@ -54,14 +54,14 @@ vi.mock("@/hooks/useAutoSave", () => ({
   },
 }));
 
-vi.mock("./version", () => ({
-  getEventVersion: vi.fn(),
+vi.mock("./api", () => ({
+  getEvent: vi.fn(),
 }));
 
-import { getEventVersion } from "./version";
+import { getEvent } from "./api";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 
-const mockGetEventVersion = vi.mocked(getEventVersion);
+const mockGetEvent = vi.mocked(getEvent);
 
 function eventRow(): EventRow {
   return {
@@ -99,7 +99,7 @@ describe("ChronicleDetailField (label association)", () => {
     autoSaveHarness.resume.mockClear();
     autoSaveHarness.flush.mockClear();
     autoSaveHarness.flush.mockResolvedValue(undefined);
-    mockGetEventVersion.mockReset();
+    mockGetEvent.mockReset();
     useExternalWriteStore.getState().clear();
   });
 
@@ -160,7 +160,7 @@ describe("ChronicleDetailField (label association)", () => {
   });
 
   it("detail が clean の Keep は外部 detail を書き戻さず aggregate version だけ進める", async () => {
-    mockGetEventVersion.mockResolvedValue(7);
+    mockGetEvent.mockResolvedValue({ ...eventRow(), version: 7 });
     const onPatchDetail = vi.fn().mockResolvedValue({ version: 8 });
     const onResolveExternalVersion = vi.fn();
     const event = eventRow();

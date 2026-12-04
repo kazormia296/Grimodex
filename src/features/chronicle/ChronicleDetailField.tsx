@@ -29,7 +29,6 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
-import { getEventVersion } from "./version";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "./api";
 import { useCenterBodyHandoff } from "@/features/codex/components/useCenterBodyHandoff";
@@ -252,15 +251,12 @@ export function ChronicleDetailField({
   }, [hasExternalConflict, pause, resume]);
 
   const handleKeepMine = useCallback(async () => {
-    const latestVersion = await getEventVersion(
-      getCurrentProjectId(),
-      event.id,
-    );
-    if (latestVersion === null) {
-      throw new Error(`Event '${event.id}' no longer exists`);
-    }
-    loadedVersionRef.current = latestVersion;
-    onResolveExternalVersion?.(latestVersion);
+    const latest = await getEvent(getCurrentProjectId(), event.id);
+    if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
+    loadedVersionRef.current = latest.version;
+    // 保持を選んだ時の詳細を、外れた後の比較の土台にする。
+    savedDetailRef.current = latest.detail ?? "";
+    onResolveExternalVersion?.(latest.version);
     if (detailDirtyRef.current) {
       resume();
       schedule();

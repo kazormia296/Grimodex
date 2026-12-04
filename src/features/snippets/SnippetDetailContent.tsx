@@ -641,7 +641,11 @@ export function SnippetDetailContent({
       recordAutoRevision,
     ]),
     2000,
-    { detachedOwner: () => `snippet:${snippet.id}` },
+    // 題だけの下書きは、中央を止めない（流す時に評価される）。
+    {
+      detachedOwner: () =>
+        contentDirtyRef.current ? `snippet:${snippet.id}` : null,
+    },
   );
   scheduleAutoSaveRef.current = scheduleAutoSave;
 

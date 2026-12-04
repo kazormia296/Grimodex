@@ -238,8 +238,15 @@ export async function flushAllAutoSaves(
   await flushMatchingAutoSaves(() => true, options);
 }
 
-/** Retry only retired detail autosaves owned by one detail entity. */
-export function flushDetachedAutoSaves(owner: string): Promise<void> | null {
+/**
+ * Retry only retired detail autosaves owned by one detail entity.
+ * `after`（欄が出ている側の保存）があれば成功の後に流し、失敗した時は流さない。古い
+ * 下書きを、新しい文の保存と並行に書かないため。
+ */
+export function flushDetachedAutoSaves(
+  owner: string,
+  after?: Promise<unknown> | null,
+): Promise<void> | null {
   const instances = [...retiringAutoSaves.keys()].filter((instance) => {
     try {
       return autoSaveDetachedOwners.get(instance)?.() === owner;
@@ -248,18 +255,20 @@ export function flushDetachedAutoSaves(owner: string): Promise<void> | null {
     }
   });
   if (instances.length === 0) return null;
-  return Promise.allSettled(
-    instances.map(async (instance) => {
-      await instance.flush();
-      finalizeRetiringAutoSave(instance);
-    }),
-  ).then((results) => {
-    const failures = results.flatMap((result) =>
-      result.status === "rejected" ? [result.reason] : [],
-    );
-    if (failures.length)
-      throw new AggregateError(failures, "Detached AutoSave flush failed");
-  });
+  const retry = () =>
+    Promise.allSettled(
+      instances.map(async (instance) => {
+        await instance.flush();
+        finalizeRetiringAutoSave(instance);
+      }),
+    ).then((results) => {
+      const failures = results.flatMap((result) =>
+        result.status === "rejected" ? [result.reason] : [],
+      );
+      if (failures.length)
+        throw new AggregateError(failures, "Detached AutoSave flush failed");
+    });
+  return after ? after.then(retry) : retry();
 }
 
 /** Drain active and retiring AutoSaves for every variant of one entity. */

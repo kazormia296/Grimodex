@@ -151,6 +151,7 @@ const h = Object.assign(paneMockState, {
   holdArrival: null as null | Promise<void>,
   /** 本文を運ぶ保存を失敗させる。 */
   failBody: false,
+  failField: null as null | string,
   /** この項目の本文を運ぶ保存だけを失敗させる。 */
   failBodyFor: null as null | string,
   failPhase: false,
@@ -220,7 +221,11 @@ function installBridge() {
         args?.payload?.operation === "phase.update" &&
         h.phase
       ) {
-        if (h.failPhase) return { ok: false, error: "disk is full" };
+        if (
+          h.failPhase ||
+          (h.failField !== null && args.payload[h.failField] !== undefined)
+        )
+          return { ok: false, error: "disk is full" };
         const arrival = h.holdArrival;
         h.holdArrival = null;
         if (arrival) await arrival;
@@ -252,7 +257,9 @@ function installBridge() {
           (k) => payload[k] !== undefined,
         );
         const failed =
-          (h.failBody || h.failBodyFor === id) && payload.content !== undefined;
+          ((h.failBody || h.failBodyFor === id) &&
+            payload.content !== undefined) ||
+          (h.failField !== null && payload[h.failField] !== undefined);
         const ok = !failed && base === version;
         h.saves.push({
           fields,
@@ -359,7 +366,7 @@ function seed(centralDelay = 600_000) {
   return { a, b, key };
 }
 
-function CodexHost({ id }: { id: string }) {
+function CodexHost({ id, tab }: { id: string; tab?: string }) {
   // 製品の詳細欄は、検索で一覧から外れても選んでいる項目を出し続ける。
   const entry = useCodexStore(
     (s) =>
@@ -367,7 +374,12 @@ function CodexHost({ id }: { id: string }) {
       (s.selectedEntry?.id === id ? s.selectedEntry : undefined),
   );
   return entry ? (
-    <CodexDetailContent key={entry.id} entry={entry} onDelete={() => {}} />
+    <CodexDetailContent
+      key={entry.id}
+      entry={entry}
+      initialTab={tab}
+      onDelete={() => {}}
+    />
   ) : null;
 }
 
@@ -464,6 +476,7 @@ const bodySaves = () => h.saves.filter((s) => s.fields.includes("content"));
 afterEach(async () => {
   for (const open of opens.splice(0)) open();
   h.failBody = false;
+  h.failField = null;
   h.failBodyFor = null;
   h.failPhase = false;
   h.holdArrival = null;
@@ -763,6 +776,47 @@ describe(
       await act(async () => flushAllAutoSaves());
       expect(dbBody(d.a)).toBe("start.[D]");
     });
+
+    it.each([
+      ["要約", "summary", false],
+      ["メモ", "notes", false],
+      ["Phase の要約", "summaryOverride", true],
+    ])(
+      "%sだけの失敗した下書きは、中央を塞がない",
+      async (_name, field, phase) => {
+        const d = seed();
+        if (phase) seedPhase(d.a);
+        const text = phase ? "phase." : "start.";
+        const detail =
+          field === "notes"
+            ? render(<CodexHost id={d.a} tab="research" />)
+            : await openDetail(d.a, text);
+        h.failField = field;
+        if (field === "summary") changeSummary(detail, "meta");
+        if (field === "summaryOverride") {
+          const area = [...detail.container.querySelectorAll("textarea")].find(
+            (candidate) => candidate.value === "s0",
+          )!;
+          act(() => {
+            fireEvent.change(area, { target: { value: "meta" } });
+          });
+        }
+        if (field === "notes") {
+          const memo = await waitFor(() => {
+            const dom = detail.container.querySelector(".ProseMirror");
+            expect(dom).not.toBeNull();
+            return (dom as HTMLElement & { editor: TiptapEditor }).editor;
+          });
+          await type(memo, "meta");
+        }
+        detail.unmount();
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+        await openTab(d.a, text);
+
+        expect(centerNotices()).toHaveLength(0);
+      },
+    );
 
     it("外れた Phase 本文の失敗下書きを再保存してから中央を開く", async () => {
       const d = seed();

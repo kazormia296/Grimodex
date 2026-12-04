@@ -104,6 +104,7 @@ export function useCenterBodyPaneClaims(): (
         const registeredSave = saveDetailBodies(target.kind, target.id);
         const detachedSave = flushDetachedAutoSaves(
           `${target.kind}:${target.id}`,
+          registeredSave,
         );
         if (!registeredSave && !detachedSave) return null;
         return Promise.allSettled([registeredSave, detachedSave]).then(

@@ -49,6 +49,7 @@ type Row = Record<string, unknown>;
 const h = Object.assign(paneMockState, {
   row: null as Row | null,
   saves: [] as string[],
+  attempts: [] as string[],
   failBody: false,
   /** 本文の保存を待たせる。 */
   gate: null as Promise<void> | null,
@@ -99,6 +100,8 @@ function installBridge() {
       if (cmd === "event_update") {
         const payload = args!.payload!;
         const row = h.row!;
+        if (typeof payload.detail === "string")
+          h.attempts.push(plainText(payload.detail));
         if (h.gate && payload.detail !== undefined) await h.gate;
         if (h.failBody && payload.detail !== undefined)
           return { ok: false, error: "disk is full" };
@@ -152,6 +155,7 @@ function seed(): EventRow {
   } satisfies Row;
   h.row = row;
   h.saves.length = 0;
+  h.attempts.length = 0;
   h.failBody = false;
   h.gate = null;
   h.editors.length = 0;
@@ -559,6 +563,93 @@ describe(
       expect(editor()?.state.doc.textContent ?? "").toBe("");
       expect(detail.editor.state.doc.textContent).toBe("start.[D]");
       expect(saved()).toBe("outside.");
+      pane.unmount();
+    });
+
+    it("「自分の版を残す」の後の保存が失敗して外れた下書きは、後で保存できる", async () => {
+      const detail = openDetail(seed());
+      await type(detail.editor, "[D]");
+      pushOutsideWrite("outside.");
+      h.failBody = true;
+      await act(async () => {
+        fireEvent.click(
+          detail.view.container.querySelector(
+            '[data-testid="external-edit-keep"]',
+          ) as HTMLButtonElement,
+        );
+      });
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      detail.view.unmount();
+      await sleep(40);
+      h.failBody = false;
+
+      await flushAllAutoSaves();
+
+      expect(saved()).toBe("start.[D]");
+    });
+
+    it("未編集で「自分の版を残す」を選び、後で打って失敗した下書きも保存できる", async () => {
+      const detail = openDetail(seed());
+      pushOutsideWrite("outside.");
+      await act(async () => {
+        fireEvent.click(
+          detail.view.container.querySelector(
+            '[data-testid="external-edit-keep"]',
+          ) as HTMLButtonElement,
+        );
+      });
+      await waitFor(() =>
+        expect(useExternalWriteStore.getState().conflicts).toEqual([]),
+      );
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      h.failBody = false;
+
+      await flushAllAutoSaves();
+
+      expect(saved()).toBe("start.[D]");
+    });
+
+    async function failedThenRecreated() {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      const recreated = openDetail(h.row as unknown as EventRow);
+      await type(recreated.editor, "[E]");
+      h.attempts.length = 0;
+    }
+
+    it("開き直した欄の保存が済むまで、外れた下書きを保存し直さない", async () => {
+      await failedThenRecreated();
+      h.failBody = false;
+      let release!: () => void;
+      h.gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+
+      const { pane } = openCentral();
+      await waitFor(() => expect(h.attempts.length).toBeGreaterThan(0));
+      await sleep(80);
+      expect(h.attempts).toEqual(["start.[E]"]);
+
+      h.gate = null;
+      await act(async () => release());
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+      expect(saved()).toBe("start.[E]");
+      pane.unmount();
+    });
+
+    it("開き直した欄の保存が失敗した時は、外れた下書きを保存し直さない", async () => {
+      await failedThenRecreated();
+
+      const { pane } = openCentral();
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+
+      expect(h.attempts).toEqual(["start.[E]"]);
       pane.unmount();
     });
 

@@ -436,6 +436,23 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
       '[data-testid="snippet-detail-title"]',
     ) as HTMLInputElement;
 
+  it("題だけの失敗した下書きは、中央を塞がない", async () => {
+    const detail = await openDetail();
+    h.failTitle = true;
+    fireEvent.change(titleInput(detail), { target: { value: "renamed" } });
+    detail.unmount();
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.");
+
+    expect(h.toasts).not.toContain(
+      i18next.t("codex.detail.centerOpenSaveFailed"),
+    );
+    h.failTitle = false;
+    pane.unmount();
+  });
+
   it("題だけの保存の失敗では、中央を開くのを止めない", async () => {
     const detail = await openDetail();
     h.failTitle = true;
