@@ -2,13 +2,14 @@
 import {
   act,
   cleanup,
+  configure,
   fireEvent,
   render,
   screen,
   waitFor,
 } from "@testing-library/react";
 import type { Editor } from "@tiptap/core";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
 import { loadAgentRunInterruptionGate } from "@/application/chat/agentRunInterruptionEntry";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
@@ -46,6 +47,14 @@ vi.mock("./api", () => ({
 vi.mock("@/lib/agentRunResumeApi", () => ({
   invokeAgentRunInterruptedStatus: async () => "none",
 }));
+
+// 比較と採用は lazy の読み込みを挟む。遅い runner では既定の待ち（1 秒）を超える。
+configure({ asyncUtilTimeout: 5_000 });
+vi.setConfig({ testTimeout: 20_000, hookTimeout: 20_000 });
+afterAll(() => {
+  configure({ asyncUtilTimeout: 1_000 });
+  vi.resetConfig();
+});
 
 const projectId = "project-ab";
 const workspacePath = "/workspace-ab";
@@ -118,11 +127,9 @@ async function compare() {
   await waitFor(() => expect(open).toBeEnabled());
   fireEvent.click(open);
   fireEvent.click(await screen.findByRole("button", { name: "比較を実行" }));
-  const [adopt] = await screen.findAllByRole(
-    "button",
-    { name: "この枠を採用" },
-    { timeout: 3_000 },
-  );
+  const [adopt] = await screen.findAllByRole("button", {
+    name: "この枠を採用",
+  });
   return { adopt, editor, input, key };
 }
 
