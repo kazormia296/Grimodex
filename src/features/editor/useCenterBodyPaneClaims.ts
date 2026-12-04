@@ -5,9 +5,17 @@ import {
   claimCenterBody,
   saveDetailBodies,
   type CenterBodyClaim,
+  type CenterBodyKind,
 } from "./centerBodyClaims";
 
+/** 中央の pane が持つ項目。 */
+export interface CenterBodyTarget {
+  kind: CenterBodyKind;
+  id: string;
+}
+
 interface HeldClaim {
+  target: CenterBodyTarget;
   claim: CenterBodyClaim;
   /** pane がこの項目の読込みに進んだ（前の文書の binding を手放した）。 */
   committed: boolean;
@@ -38,16 +46,16 @@ export interface CenterBodyAttempt {
  * AutoSave が退いてから保存を待つ。
  */
 export function useCenterBodyPaneClaims(): (
-  codexEntryId: string | null,
+  target: CenterBodyTarget | null,
 ) => CenterBodyAttempt {
   const heldRef = useRef(new Map<string, HeldClaim>());
 
   useEffect(() => {
     const held = heldRef.current;
     return () => {
-      for (const [id, entry] of held) {
+      for (const entry of held.values()) {
         // 保存に失敗しても下ろす。失敗した下書きは AutoSave が持ち続ける。
-        void flushAutoSavesForEntity("codex", id)
+        void flushAutoSavesForEntity(entry.target.kind, entry.target.id)
           .catch((error: unknown) => {
             debugLog.warn(
               "CenterBodyClaims",
@@ -61,37 +69,37 @@ export function useCenterBodyPaneClaims(): (
     };
   }, []);
 
-  return useCallback((codexEntryId: string | null) => {
+  return useCallback((target: CenterBodyTarget | null) => {
     const held = heldRef.current;
     const attempt = {};
-    const drop = (id: string) => {
-      held.get(id)?.claim.release();
-      held.delete(id);
+    const key = target === null ? null : `${target.kind}:${target.id}`;
+    const drop = (heldKey: string) => {
+      held.get(heldKey)?.claim.release();
+      held.delete(heldKey);
     };
     let mine: HeldClaim | undefined;
-    if (codexEntryId !== null) {
-      mine = held.get(codexEntryId);
+    if (target !== null && key !== null) {
+      mine = held.get(key);
       if (mine) {
         mine.attempt = attempt;
       } else {
         mine = {
-          claim: claimCenterBody("codex", codexEntryId),
+          target,
+          claim: claimCenterBody(target.kind, target.id),
           committed: false,
           attempt,
         };
-        held.set(codexEntryId, mine);
+        held.set(key, mine);
       }
     }
     // この試行より後の試行が扱った登録には触らない。
     const owns = () =>
-      codexEntryId !== null &&
-      held.get(codexEntryId) === mine &&
-      mine?.attempt === attempt;
+      key !== null && held.get(key) === mine && mine?.attempt === attempt;
     return {
       saveDetailDrafts() {
-        if (codexEntryId === null) return null;
+        if (target === null) return null;
         return (
-          saveDetailBodies("codex", codexEntryId)?.then(
+          saveDetailBodies(target.kind, target.id)?.then(
             () => true,
             (error: unknown) => {
               debugLog.warn(
@@ -105,18 +113,18 @@ export function useCenterBodyPaneClaims(): (
         );
       },
       commit() {
-        for (const id of [...held.keys()]) {
-          if (id !== codexEntryId) drop(id);
+        for (const heldKey of [...held.keys()]) {
+          if (heldKey !== key) drop(heldKey);
         }
         if (!mine) return;
         mine.committed = true;
         mine.claim.takeOver();
       },
       abandon() {
-        if (owns() && !mine!.committed) drop(codexEntryId!);
+        if (owns() && !mine!.committed) drop(key!);
       },
       fail() {
-        if (owns()) drop(codexEntryId!);
+        if (owns()) drop(key!);
       },
     };
   }, []);

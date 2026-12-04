@@ -1433,6 +1433,32 @@ pub struct OpenMigrationInfo {
 }
 
 #[cfg(test)]
+#[cfg(any(unix, windows))]
+mod disk_budget_tests {
+    use super::*;
+
+    #[test]
+    fn inadequate_capacity_reports_insufficient_disk_space() {
+        let workspace = std::env::temp_dir();
+        let inspection = WorkspaceSchemaInspection {
+            current_schema_version: SCHEMA_VERSION,
+            target_schema_version: SCHEMA_VERSION,
+            database_size_bytes: u64::MAX,
+            wal_size_bytes: 0,
+            quick_check_ok: true,
+        };
+        let error = ensure_disk_budget(&workspace, &inspection, None)
+            .expect_err("the required capacity cannot be available");
+        assert!(
+            error
+                .to_string()
+                .contains("MIGRATION_INSUFFICIENT_DISK_SPACE"),
+            "{error}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod agent_runs_snapshot_tests {
     use super::*;
     use crate::agent_runs_schema_tests::{

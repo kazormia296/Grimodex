@@ -11,7 +11,7 @@
  */
 import { useSyncExternalStore } from "react";
 
-export type CenterBodyKind = "codex";
+export type CenterBodyKind = "codex" | "snippet";
 
 type DetailBodySave = () => Promise<void>;
 

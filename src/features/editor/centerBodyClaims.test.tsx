@@ -77,11 +77,12 @@ describe("詳細欄の保存の登録", () => {
 
 describe("pane の読込みの試行ごとの登録", () => {
   const claimsOf = () => renderHook(() => useCenterBodyPaneClaims());
+  const codex = (id: string) => ({ kind: "codex" as const, id });
 
   it("古い試行は、後の試行が扱った登録を下ろさない", () => {
     const hook = claimsOf();
-    const older = hook.result.current("same");
-    const newer = hook.result.current("same");
+    const older = hook.result.current(codex("same"));
+    const newer = hook.result.current(codex("same"));
     older.abandon();
     older.fail();
     expect(claimed("same")).toBe(true);
@@ -92,8 +93,8 @@ describe("pane の読込みの試行ごとの登録", () => {
 
   it("次の項目に進むまで前の項目を持ち、戻った試行は前の登録を残す", () => {
     const hook = claimsOf();
-    hook.result.current("previous").commit();
-    const next = hook.result.current("next");
+    hook.result.current(codex("previous")).commit();
+    const next = hook.result.current(codex("next"));
     expect(claimed("previous")).toBe(true);
     // 切替え前の保存が失敗した。
     next.abandon();
@@ -106,13 +107,13 @@ describe("pane の読込みの試行ごとの登録", () => {
 
   it("読み込まないと決めた時は戻り先の登録を残し、読込みの失敗では下ろす", () => {
     const hook = claimsOf();
-    hook.result.current("kept").commit();
+    hook.result.current(codex("kept")).commit();
     // 詳細欄を保存できず、commit せずに終わる試行。
-    const blocked = hook.result.current("blocked");
+    const blocked = hook.result.current(codex("blocked"));
     blocked.abandon();
     expect(claimed("kept")).toBe(true);
     expect(claimed("blocked")).toBe(false);
-    const broken = hook.result.current("broken");
+    const broken = hook.result.current(codex("broken"));
     broken.commit();
     broken.abandon();
     expect(claimed("broken")).toBe(true);
@@ -121,9 +122,21 @@ describe("pane の読込みの試行ごとの登録", () => {
     hook.unmount();
   });
 
+  it("種類が違えば、同じ id でも別の項目として持つ", () => {
+    const hook = claimsOf();
+    hook.result.current(codex("shared")).commit();
+    expect(isCenterBodyClaimed("snippet", "shared")).toBe(false);
+    hook.result.current({ kind: "snippet", id: "shared" }).commit();
+    expect(isCenterBodyClaimed("codex", "shared")).toBe(false);
+    expect(isCenterBodyClaimed("snippet", "shared")).toBe(true);
+    hook.result.current(null).commit();
+    expect(isCenterBodyClaimed("snippet", "shared")).toBe(false);
+    hook.unmount();
+  });
+
   it("pane が外れた時は、保存を待ってから下ろす", async () => {
     const hook = claimsOf();
-    hook.result.current("unmounted").commit();
+    hook.result.current(codex("unmounted")).commit();
     hook.unmount();
     expect(claimed("unmounted")).toBe(true);
     await act(settle);

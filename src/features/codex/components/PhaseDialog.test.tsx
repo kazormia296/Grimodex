@@ -9,6 +9,7 @@ const mockUpdatePhase = vi.fn().mockResolvedValue(undefined);
 const mockPhaseState = {
   createPhase: mockCreatePhase,
   updatePhase: mockUpdatePhase,
+  phasesByEntry: {} as Record<string, unknown[]>,
 };
 
 vi.mock("../phaseStore", () => ({
@@ -181,8 +182,6 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
         expect.objectContaining({
           label: "詳細のみ",
           anchorNodeId: "scene-1",
-          summaryOverride: null,
-          contentOverride: null,
           contextModeOverride: null,
         }),
       );
@@ -379,5 +378,84 @@ describe("PhaseDialog: 起点の場面を失った Phase の編集（DR-MP4-46�
         { id: "scene-1", title: "シーン1", nodeType: "scene" },
       ];
     }
+  });
+});
+
+describe("PhaseDialog: 開いている間に保存された文を戻さない", () => {
+  const phase = {
+    id: "p-keep",
+    entryId: "entry-1",
+    label: "P",
+    anchorNodeId: "scene-1",
+    summaryOverride: "summary at open" as string | null,
+    contentOverride: "content at open" as string | null,
+    contextModeOverride: null,
+    version: 0,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPhaseState.phasesByEntry = {};
+  });
+
+  const open = (over: Partial<typeof phase> = {}) =>
+    render(
+      <PhaseDialog
+        entryId="entry-1"
+        phase={{ ...phase, ...over }}
+        onClose={() => {}}
+        resolveCurrentContent={() => "seed"}
+      />,
+    );
+  const save = async () => {
+    fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
+    await waitFor(() => expect(mockUpdatePhase).toHaveBeenCalledOnce());
+    return mockUpdatePhase.mock.calls[0]![1] as Record<string, unknown>;
+  };
+  // 上書きのチェックは、概要・本文の順。
+  const toggle = (index: 0 | 1) =>
+    fireEvent.click(screen.getAllByRole("checkbox")[index]!);
+
+  it("本文と概要に触れなければ、どちらも送らない", async () => {
+    open();
+    const sent = await save();
+    expect(sent).not.toHaveProperty("summaryOverride");
+    expect(sent).not.toHaveProperty("contentOverride");
+  });
+
+  it("概要を直した時は概要だけを送る", async () => {
+    open();
+    fireEvent.change(screen.getByDisplayValue("summary at open"), {
+      target: { value: "edited" },
+    });
+    const sent = await save();
+    expect(sent.summaryOverride).toBe("edited");
+    expect(sent).not.toHaveProperty("contentOverride");
+  });
+
+  it.each([
+    [0, "summaryOverride"],
+    [1, "contentOverride"],
+  ] as const)("上書きを外すと null を送る（%s）", async (index, field) => {
+    open();
+    toggle(index);
+    expect((await save())[field]).toBeNull();
+  });
+
+  it("本文の上書きを足すと、起点の時点の本文を送る", async () => {
+    open({ contentOverride: null });
+    toggle(1);
+    expect((await save()).contentOverride).toBe("seed");
+  });
+
+  it("足す前に本文の上書きが保存されていれば、送らずに残す", async () => {
+    open({ contentOverride: null });
+    mockPhaseState.phasesByEntry = {
+      "entry-1": [{ ...phase, contentOverride: "typed elsewhere" }],
+    };
+    toggle(1);
+    expect(await save()).not.toHaveProperty("contentOverride");
   });
 });

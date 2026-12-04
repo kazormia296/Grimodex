@@ -1072,6 +1072,13 @@
           "default": null,
           "primaryKey": 0
         },
+        "scene_ref": {
+          "ordinal": 14,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
         "sequence": {
           "ordinal": 10,
           "declaredType": "INTEGER",
@@ -1117,7 +1124,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE change_events ( id INTEGER PRIMARY KEY AUTOINCREMENT, event_uid TEXT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, domain TEXT NOT NULL, op_type TEXT NOT NULL, entity_type TEXT, entity_id TEXT, payload TEXT NOT NULL, session_id TEXT NOT NULL, sequence INTEGER NOT NULL, timestamp INTEGER NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL )"
+      "createSql": "CREATE TABLE change_events ( id INTEGER PRIMARY KEY AUTOINCREMENT, event_uid TEXT, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, scene_id TEXT REFERENCES tree_nodes(id) ON DELETE SET NULL, domain TEXT NOT NULL, op_type TEXT NOT NULL, entity_type TEXT, entity_id TEXT, payload TEXT NOT NULL, session_id TEXT NOT NULL, sequence INTEGER NOT NULL, timestamp INTEGER NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL, scene_ref TEXT )"
     },
     "chat_message_chunks": {
       "kind": "table",
@@ -19530,6 +19537,7 @@
     }
   },
   "triggers": {
+    "change_events_scene_ref_capture": "CREATE TRIGGER change_events_scene_ref_capture AFTER UPDATE OF scene_id ON change_events WHEN OLD.scene_id IS NOT NULL AND NEW.scene_id IS NULL AND NEW.scene_ref IS NULL AND (OLD.scene_id < '__grimodex_restore_park_' OR OLD.scene_id >= '__grimodex_restore_park`') BEGIN UPDATE change_events SET scene_ref = OLD.scene_id WHERE id = OLD.id; END",
     "chat_message_source_provenance_delete": "CREATE TRIGGER chat_message_source_provenance_delete BEFORE DELETE ON chat_messages BEGIN UPDATE codex_entries SET source_chat_message_id = NULL WHERE source_chat_message_id = OLD.id; UPDATE snippets SET source_chat_message_id = NULL WHERE source_chat_message_id = OLD.id; END",
     "chat_messages_fts_ad": "CREATE TRIGGER chat_messages_fts_ad AFTER DELETE ON chat_messages BEGIN INSERT INTO chat_messages_fts(chat_messages_fts, rowid, content) VALUES ('delete', old.rowid, old.content); END",
     "chat_messages_fts_ai": "CREATE TRIGGER chat_messages_fts_ai AFTER INSERT ON chat_messages BEGIN INSERT INTO chat_messages_fts(rowid, content) VALUES (new.rowid, new.content); END",
