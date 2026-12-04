@@ -94,18 +94,38 @@ export function PhaseDialog({
       const data = {
         label: label.trim(),
         anchorNodeId,
-        summaryOverride: summaryEnabled ? summaryValue.trim() || "" : null,
-        contentOverride: contentEnabled
-          ? (phase?.contentOverride ??
-            resolveCurrentContent?.(anchorNodeId, phase?.id) ??
-            null)
-          : null,
         contextModeOverride: aiExposureValue === "" ? null : aiExposureValue,
       };
+      const summaryOverride = summaryEnabled ? summaryValue.trim() || "" : null;
+      const seedContent = () =>
+        resolveCurrentContent?.(anchorNodeId, phase?.id) ?? null;
       if (isEditing) {
-        await updatePhase(phase.id, data);
+        // `phase` は開いた時点の写し。本文と概要はここで変えた時だけ送り、開いて
+        // いる間に別の欄が保存した文を古い値で戻さない（無い欄は保存先が保つ）。
+        const summaryChanged =
+          summaryEnabled !== (phase.summaryOverride != null) ||
+          (summaryEnabled && summaryValue !== phase.summaryOverride);
+        const latest = usePhaseStore
+          .getState()
+          .phasesByEntry[phase.entryId]?.find((p) => p.id === phase.id);
+        // 本文の上書きを足す時も、先に誰かが書いていればそれを残す。
+        const contentChanged =
+          contentEnabled !== (phase.contentOverride != null) &&
+          !(contentEnabled && latest?.contentOverride != null);
+        await updatePhase(phase.id, {
+          ...data,
+          ...(summaryChanged ? { summaryOverride } : {}),
+          ...(contentChanged
+            ? { contentOverride: contentEnabled ? seedContent() : null }
+            : {}),
+        });
       } else {
-        await createPhase({ entryId, ...data });
+        await createPhase({
+          entryId,
+          ...data,
+          summaryOverride,
+          contentOverride: contentEnabled ? seedContent() : null,
+        });
       }
       onClose();
     } finally {
