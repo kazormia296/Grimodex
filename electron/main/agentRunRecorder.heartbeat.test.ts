@@ -245,6 +245,72 @@ it("完了・中断した Run を除外し、対象がなくなるとタイマ�
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it("同じ window の abandoned 通知で Run を中断し、heartbeat を止める", async () => {
+  const { recorder, backend, touch } = fixture();
+  const interrupt = vi.spyOn(recorder, "interrupt");
+  const sender = { id: turn.senderId, isDestroyed: () => false };
+  const win = { id: 1, isDestroyed: () => false, webContents: sender };
+  const callerIdentity = { senderId: sender.id };
+  const lifecycle = {
+    recorder,
+    workspaceMatches: (path: string) => path === "/workspace",
+    resolveStartBinding: async () => ({
+      providerId: turn.providerId,
+      modelId: turn.modelId,
+      endpointHash: turn.endpointHash,
+    }),
+  };
+  const scope = {
+    operationId: turn.operationId,
+    projectId: turn.projectId,
+    expectedWorkspacePath: "/workspace",
+  };
+  const notify = (event: object) =>
+    notifyAgentRun(
+      { ...scope, ...event },
+      lifecycle,
+      () => ({ sender, win, callerIdentity }),
+      {
+        isIssuedCallerIdentity: (value) => value === callerIdentity,
+        assertInvoke: vi.fn(),
+      },
+    );
+  await expect(
+    notify({
+      event: "start",
+      chatSessionId: turn.chatSessionId,
+      userMessageId: turn.userMessageId,
+      assistantMessageId: turn.assistantMessageId,
+      userMessage: checkpointTurn.userMessage,
+      w0: checkpointTurn.w0,
+    }),
+  ).resolves.toEqual({ status: "recorded" });
+  await tick();
+  expect(touch).toHaveBeenCalledExactlyOnceWith({ runId: "run-1" });
+
+  await expect(
+    notify({
+      event: "finalizing",
+      word: "abandoned",
+      assistantMessageId: turn.assistantMessageId,
+    }),
+  ).resolves.toEqual({ status: "invalid" });
+  const closed = { event: "closed", word: "abandoned" };
+  await expect(notify(closed)).resolves.toEqual({ status: "recorded" });
+  await expect(notify(closed)).resolves.toEqual({ status: "recorded" });
+  expect(interrupt).toHaveBeenCalledOnce();
+  await expect(interrupt.mock.results[0]?.value).resolves.toMatchObject({
+    status: "interrupted",
+  });
+  expect(backend.agentRunInterrupt).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ reason: "renderer_lost" }),
+  );
+  expect(backend.agentRunFinishWithoutMessages).not.toHaveBeenCalled();
+  await tick();
+  expect(touch).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("送信元喪失による中断の書き込みに失敗しても、その Run を以後更新しない", async () => {
   const { recorder, backend, touch } = fixture();
   await recorder.start(turn);

@@ -236,8 +236,12 @@ export function useMapPositionPersistence({
             return;
           }
           // For entity-backed nodes, rebuild the upsert args from the prefix.
-          const [prefix, rawId] = captured.nodeId.split(":", 2);
-          if (!prefix || !rawId) return;
+          // id 自体が `:` を含むことがある（ゴミ箱から戻した物は
+          // `restored-<種類>:<記録の id>`）ので、最初の `:` だけで分ける。
+          const separator = captured.nodeId.indexOf(":");
+          const prefix = captured.nodeId.slice(0, separator);
+          const rawId = captured.nodeId.slice(separator + 1);
+          if (separator <= 0 || !rawId) return;
           const args = (() => {
             switch (prefix) {
               case "scene":

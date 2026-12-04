@@ -1127,6 +1127,297 @@ it("回収待ちでも作者の行の保存証拠を返す", async () => {
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
 });
 
+const staleRunning = {
+  status: "running",
+  interruptReason: null,
+  activityAt: "2026-12-03 03:00:00",
+};
+const waitingForRecovery = value("found", { phase: "waiting_for_recovery" });
+
+function setRecoveryClock() {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-12-03T03:30:00Z"));
+}
+
+function completeRecovery(f: ReturnType<typeof fixture>) {
+  const recovered = { ...view, version: view.version + 1 };
+  f.backend.agentRunGetUnfinishedForSession.mockResolvedValue(
+    JSON.stringify(recovered),
+  );
+  f.backend.agentRunGetRunView.mockResolvedValue(JSON.stringify(recovered));
+  f.backend.agentRunReadResumeState.mockResolvedValue(
+    JSON.stringify({
+      ...f.readState,
+      status: recovered.status,
+      version: recovered.version,
+    }),
+  );
+  return "[]";
+}
+
+it.each([
+  ["running", {}],
+  [
+    "waiting_user",
+    {
+      pending: { kind: "user_question", interactionId: "question", version: 1 },
+    },
+  ],
+  [
+    "waiting_approval",
+    { pending: { kind: "approval", interactionId: "approval", version: 1 } },
+  ],
+  ["finalizing", stop],
+] as const)(
+  "下限に達した他 owner の %s を回収して状態を読み直す",
+  async (status, changes) => {
+    setRecoveryClock();
+    const f = fixture({ ...staleRunning, ...changes, status });
+    const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+    f.backend.agentRunRecover.mockImplementation(async () =>
+      completeRecovery(f),
+    );
+
+    await expect(f.invoke()).resolves.toMatchObject(
+      value("found", {
+        version: view.version + 1,
+        runStatus: "interrupted",
+        phase: "resumable",
+      }),
+    );
+    expect(retry).toHaveBeenCalledExactlyOnceWith({ minActivityAgeSecs: 1800 });
+    expect(f.backend.agentRunGetUnfinishedForSession).toHaveBeenCalledTimes(2);
+  },
+);
+
+it.each([
+  ["下限の 1 秒前", { activityAt: "2026-12-03 03:00:01" }, "found"],
+  ["活動時刻が不明", { activityAt: "不明" }, "found"],
+  ["自 owner", { ownedByCaller: true }, "found"],
+  ["終端済み", { status: "completed", terminalReason: "completed" }, "none"],
+  ["interrupted", { status: "interrupted" }, "found"],
+] as const)("%s の行からは回収を始めない", async (_name, changes, status) => {
+  setRecoveryClock();
+  const f = fixture({ ...staleRunning, ...changes });
+  const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+
+  await expect(f.invoke()).resolves.toMatchObject(value(status));
+  expect(retry).not.toHaveBeenCalled();
+});
+
+it("同じ束縛の再試行を間引き、開始から 5 分で再試行できる", async () => {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+  f.backend.agentRunRecover.mockResolvedValue("[]");
+
+  await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(299_999);
+  await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledTimes(2);
+});
+
+it("同じ path に戻っても新しい束縛に間引きを引き継がない", async () => {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+  f.backend.agentRunRecover.mockResolvedValue("[]");
+
+  await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledTimes(1);
+  f.recorder.forgetAll();
+  f.switchAwayAndBack();
+  await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledTimes(2);
+});
+
+it("並行する状態読みは回収を 1 回だけ共有して両方が読み直す", async () => {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+  const recovery = deferred<string>();
+  f.backend.agentRunRecover.mockReturnValue(recovery.promise);
+
+  const first = f.invoke();
+  await vi.advanceTimersByTimeAsync(0);
+  const second = f.invoke();
+  await vi.advanceTimersByTimeAsync(0);
+  expect.soft(retry).toHaveBeenCalledTimes(1);
+  recovery.resolve(completeRecovery(f));
+
+  for (const result of await Promise.all([first, second])) {
+    expect(result).toMatchObject(
+      value("found", { runStatus: "interrupted", phase: "resumable" }),
+    );
+  }
+});
+
+it("後続が古い Run を読んだ後に先行の回収が完了しても、1 回読み直して新しい版を返す", async () => {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+  const recovery = deferred<string>();
+  f.backend.agentRunRecover.mockReturnValue(recovery.promise);
+  const first = f.invoke();
+  await vi.advanceTimersByTimeAsync(0);
+
+  const persistence = deferred<string>();
+  f.backend.agentRunReadTurnPersistence.mockReturnValueOnce(
+    persistence.promise,
+  );
+  const second = f.invoke();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.backend.agentRunReadTurnPersistence).toHaveBeenCalledTimes(2);
+  expect(f.backend.agentRunGetRunView).toHaveBeenCalledTimes(3);
+
+  const recovered = value("found", {
+    version: view.version + 1,
+    runStatus: "interrupted",
+    phase: "resumable",
+  });
+  recovery.resolve(completeRecovery(f));
+  await expect(first).resolves.toMatchObject(recovered);
+  persistence.resolve(
+    '{"userMessageComplete":false,"assistantMessageComplete":false,"assistantContentPresent":false}',
+  );
+
+  await expect(second).resolves.toMatchObject(recovered);
+  expect(retry).toHaveBeenCalledTimes(1);
+  expect(f.backend.agentRunGetUnfinishedForSession).toHaveBeenCalledTimes(4);
+});
+
+it.each(["期限超過", "読取失敗"] as const)(
+  "期限直前に回収が成功しても読み直しが%sなら回収前の状態を返す",
+  async (failure) => {
+    setRecoveryClock();
+    const f = fixture(staleRunning);
+    const recovery = deferred<string>();
+    const reread = deferred<string>();
+    f.backend.agentRunRecover.mockReturnValue(recovery.promise);
+
+    const pending = f.invoke();
+    await vi.advanceTimersByTimeAsync(f.lifecycle.deadlineMs - 1);
+    expect(f.backend.agentRunRecover).toHaveBeenCalledTimes(1);
+    const result = completeRecovery(f);
+    f.backend.agentRunGetUnfinishedForSession.mockReturnValueOnce(
+      reread.promise,
+    );
+    recovery.resolve(result);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.backend.agentRunGetUnfinishedForSession).toHaveBeenCalledTimes(2);
+
+    if (failure === "期限超過") {
+      await vi.advanceTimersByTimeAsync(1);
+      reread.resolve("null");
+    } else {
+      reread.reject(new Error("読取失敗"));
+    }
+    await expect(pending).resolves.toMatchObject(
+      value("found", {
+        phase: "waiting_for_recovery",
+        version: view.version,
+        runStatus: "running",
+      }),
+    );
+  },
+);
+
+it.each(["identity", "workspace の束縛"] as const)(
+  "受付後に %s が失効したら回収を始めない",
+  async (revoked) => {
+    setRecoveryClock();
+    const f = fixture(staleRunning);
+    const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockImplementationOnce(() => {
+      // 回収の下限を判定した直後に失効を検出できるようにする。
+      if (revoked === "identity")
+        f.gate.isIssuedCallerIdentity.mockReturnValue(false);
+      else f.switchAwayAndBack();
+      return now;
+    });
+
+    await expect(f.invoke()).resolves.toEqual(value("refused"));
+    expect(retry).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["Native の失敗", "対象 owner の回収失敗", "recorder の例外"] as const)(
+  "%sでも回収前の状態を返す",
+  async (failure) => {
+    setRecoveryClock();
+    const f = fixture(staleRunning);
+    const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+    const error = new Error("秘密の作者本文");
+    if (failure === "Native の失敗")
+      f.backend.agentRunRecover.mockRejectedValue(error);
+    else if (failure === "対象 owner の回収失敗")
+      f.backend.agentRunRecover.mockResolvedValue('[{"outcome":"failed"}]');
+    else
+      retry.mockImplementation(() => {
+        throw error;
+      });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await expect(f.invoke()).resolves.toMatchObject(waitingForRecovery);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(f.backend.agentRunGetUnfinishedForSession).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+  },
+);
+
+it("回収の期限超過後も回収前の状態を返し、処理が残る間は再試行を重ねない", async () => {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+  const recovery = deferred<string>();
+  f.backend.agentRunRecover.mockReturnValue(recovery.promise);
+
+  const first = f.invoke();
+  await vi.advanceTimersByTimeAsync(f.lifecycle.deadlineMs);
+  await expect(first).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledTimes(1);
+
+  await vi.advanceTimersByTimeAsync(300_000);
+  const second = f.invoke();
+  await vi.advanceTimersByTimeAsync(f.lifecycle.deadlineMs);
+  await expect(second).resolves.toMatchObject(waitingForRecovery);
+  expect(retry).toHaveBeenCalledTimes(1);
+  recovery.resolve("[]");
+  await vi.advanceTimersByTimeAsync(0);
+});
+
+it("回収待ちの間に束縛が変わったら古い状態を返さない", async () => {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  const recovery = deferred<string>();
+  f.backend.agentRunRecover.mockReturnValue(recovery.promise);
+
+  const pending = f.invoke();
+  await vi.advanceTimersByTimeAsync(0);
+  expect.soft(f.backend.agentRunRecover).toHaveBeenCalledTimes(1);
+  f.recorder.forgetAll();
+  f.switchAwayAndBack();
+  recovery.resolve("[]");
+
+  await expect(pending).resolves.toEqual(value("refused"));
+});
+
+it("旗が閉じていれば下限に達した他 owner の行も回収しない", async () => {
+  setRecoveryClock();
+  const f = fixture(staleRunning);
+  const retry = vi.spyOn(f.recorder, "recoverWorkspace");
+
+  await expect(
+    f.invoke(statusCommand, scope, { enabled: false }),
+  ).resolves.toEqual(value("not_recording"));
+  expect(retry).not.toHaveBeenCalled();
+});
+
 it("再開は旗が開いていても殻の応答を返す", async () => {
   const f = fixture();
   await expect(
@@ -1171,6 +1462,107 @@ it.each([
     expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
   },
 );
+
+const historyCutRequest = { ...closeRequest, historyCutMessageId: "cut" };
+
+it.each([
+  { name: "未保存の起点", saved: false, allowed: true, status: "discarded" },
+  { name: "保存済みの起点", saved: true, allowed: true, status: "discarded" },
+  {
+    name: "対象の照合失敗",
+    saved: true,
+    allowed: false,
+    status: "needs_preserve",
+  },
+  {
+    name: "照合結果の欠落",
+    saved: true,
+    allowed: undefined,
+    status: "unavailable",
+  },
+  {
+    name: "照合結果の型違い",
+    saved: true,
+    allowed: "true",
+    status: "unavailable",
+  },
+])(
+  "履歴切断の close は $name で $status を返す",
+  async ({ saved, allowed, status }) => {
+    const f = fixture();
+    const persistence = {
+      userMessageComplete: saved,
+      assistantMessageComplete: false,
+      assistantContentPresent: false,
+    };
+    f.persistence(saved)
+      .mockResolvedValueOnce(JSON.stringify(persistence))
+      .mockResolvedValueOnce(
+        JSON.stringify({ ...persistence, historyCutAllowed: allowed }),
+      );
+
+    await expect(f.close(historyCutRequest)).resolves.toEqual(value(status));
+    expect(f.backend.agentRunReadTurnPersistence).toHaveBeenLastCalledWith({
+      projectId: scope.projectId,
+      chatSessionId: scope.chatSessionId,
+      userMessageId: user.id,
+      assistantMessageId: assistant.id,
+      historyCutMessageId: "cut",
+      originUserCreatedAt: user.createdAt,
+    });
+    if (status === "discarded") {
+      expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+        runId: target.runId,
+        version: target.expectedVersion,
+      });
+    } else {
+      expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    }
+    expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["保存の流し直し待ち", stop, true],
+  ["回収待ち", stop, false],
+  ["版ずれ", { version: 3 }, false],
+] as const)("履歴切断は%sなら書き込まない", async (_name, row, replay) => {
+  const f = fixture(row);
+  if (replay) await f.recover();
+  f.persistence(true, true);
+  await expect(f.close(historyCutRequest)).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunReadTurnPersistence).not.toHaveBeenCalledWith(
+    expect.objectContaining({ historyCutMessageId: "cut" }),
+  );
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("履歴切断の照合中に版が進めば破棄しない", async () => {
+  const f = fixture();
+  f.persistence(false)
+    .mockResolvedValueOnce(
+      '{"userMessageComplete":false,"assistantMessageComplete":false,"assistantContentPresent":false}',
+    )
+    .mockImplementationOnce(async () => {
+      f.backend.agentRunGetRunView.mockResolvedValue(
+        JSON.stringify({ ...view, version: view.version + 1 }),
+      );
+      return '{"userMessageComplete":false,"assistantMessageComplete":false,"assistantContentPresent":false,"historyCutAllowed":true}';
+    });
+  await expect(f.close(historyCutRequest)).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("旗が閉じていれば履歴切断の close も Native に触れない", async () => {
+  const f = fixture();
+  await expect(
+    f.invoke(closeCommand, historyCutRequest, { enabled: false }),
+  ).resolves.toEqual(value("not_recording"));
+  for (const spy of Object.values(f.backend))
+    expect(spy).not.toHaveBeenCalled();
+});
 
 it.each([
   ["checkpoint なし", { checkpointStep: 0, checkpointBytes: 0 }],

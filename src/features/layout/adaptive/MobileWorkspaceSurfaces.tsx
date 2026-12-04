@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import { toast } from "sonner";
 import { useAiGate } from "@/features/ai-policy/useAiGate";
 import type {
@@ -598,7 +599,12 @@ function ConnectedAiSurface({
       }
       hideComposer={chatGate.presentation === "hidden"}
       onOpenSettings={onOpenSettings}
-      onSend={(text) => void sendMessage(text)}
+      onSend={
+        AGENT_RUN_NOTIFY_ENABLED
+          ? (text, onAccepted) =>
+              void sendMessage(text, undefined, { _onAccepted: onAccepted })
+          : (text) => void sendMessage(text)
+      }
     />
   );
 }

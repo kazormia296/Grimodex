@@ -6,6 +6,7 @@ import type { MapNodePositionRecord } from "../types";
 import { DrizzleQueryError } from "drizzle-orm/errors";
 import { toast } from "sonner";
 import { rootCause } from "@/lib/debugLog";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useMapPositionPersistence } from "./useMapPositionPersistence";
 import { setNodePinned, updateFrame, upsertNodePosition } from "../mapApi";
 import {
@@ -164,6 +165,56 @@ describe("useMapPositionPersistence — position revision routing", () => {
     expect(input.setPositionCoordinates).toHaveBeenCalledOnce();
     expect(input.setPositions).not.toHaveBeenCalled();
   });
+
+  // ゴミ箱から戻した物の id は `restored-<種類>:<記録の id>` で、`:` を含む。
+  it.each([
+    ["scene:restored-scene:item-1", "treeNodeId", "restored-scene:item-1"],
+    [
+      "codex:restored-codex-entry:item-2",
+      "codexEntryId",
+      "restored-codex-entry:item-2",
+    ],
+    ["snippet:restored-snippet:item-3", "snippetId", "restored-snippet:item-3"],
+    [
+      "sticky:restored-sticky:item-4:0000",
+      "stickyId",
+      "restored-sticky:item-4:0000",
+    ],
+  ])(
+    "移動の元に戻す／やり直しは %s の id を切らずに保存へ渡す",
+    async (nodeId, idKey, id) => {
+      useGlobalHistoryStore.setState({
+        past: [],
+        future: [],
+        canUndo: false,
+        canRedo: false,
+        isReplaying: false,
+      });
+      vi.mocked(upsertNodePosition).mockResolvedValue(
+        position({ x: 30, y: 40 }),
+      );
+      const { result } = renderHook(() =>
+        useMapPositionPersistence(makeInput()),
+      );
+      await act(async () => {
+        await result.current.persistPosition(nodeId, 30, 40, { x: 10, y: 20 });
+      });
+      vi.mocked(upsertNodePosition).mockClear();
+
+      await act(async () => {
+        await useGlobalHistoryStore.getState().undo();
+      });
+      expect(upsertNodePosition).toHaveBeenLastCalledWith(
+        expect.objectContaining({ [idKey]: id, x: 10, y: 20 }),
+      );
+      await act(async () => {
+        await useGlobalHistoryStore.getState().redo();
+      });
+      expect(upsertNodePosition).toHaveBeenLastCalledWith(
+        expect.objectContaining({ [idKey]: id, x: 30, y: 40 }),
+      );
+    },
+  );
 
   it("unmount cleanup flushes the latest pending frame resize", async () => {
     vi.mocked(setNodePinned).mockResolvedValue(undefined);

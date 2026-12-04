@@ -3,6 +3,7 @@ import type { ChangeEvent } from "@/db/schema";
 import {
   pickRenderTarget,
   buildCompositeTimelapsePlan,
+  advanceCursorForTarget,
 } from "./compositeTimelapse";
 import { createReplayCursor } from "./replayEngine";
 import StarterKit from "@tiptap/starter-kit";
@@ -185,6 +186,87 @@ describe("buildCompositeTimelapsePlan", () => {
     expect(plan.cursors.size).toBe(3);
     expect(loadSnap).toHaveBeenCalledTimes(3);
     expect(maxInFlight).toBeGreaterThan(1);
+  });
+
+  // ゴミ箱から戻した物の id は `restored-<種類>:<記録の id>` で、`:` を含む。
+  it("loads baselines with the whole id when the id contains a colon", async () => {
+    const ids = {
+      editor: "restored-scene:item-1",
+      codex: "restored-codex-entry:item-2",
+      snippet: "restored-snippet:item-3",
+    };
+    loadSnap.mockImplementation(async ({ domain, entityId }) =>
+      domain === "editor" && entityId === ids.editor
+        ? {
+            domain,
+            entityType: "scene",
+            entityId,
+            anchorSequence: 0,
+            anchorTimestamp: 0,
+            payload: {
+              type: "doc",
+              content: [
+                {
+                  type: "paragraph",
+                  content: [{ type: "text", text: "復元時本文" }],
+                },
+              ],
+            },
+          }
+        : null,
+    );
+    load.mockResolvedValue([
+      ev({
+        sequence: 1,
+        domain: "editor",
+        opType: "doc.step",
+        sceneId: ids.editor,
+        // 位置 6 は土台の本文の末尾。土台を引けないと範囲外で再生が止まる。
+        payload: JSON.stringify({
+          steps: [
+            {
+              stepType: "replace",
+              from: 6,
+              to: 6,
+              slice: { content: [{ type: "text", text: "・編集" }] },
+            },
+          ],
+        }),
+      }),
+      ev({
+        sequence: 2,
+        domain: "codex",
+        opType: "doc.step",
+        entityId: ids.codex,
+        payload: '{"steps":[]}',
+      }),
+      ev({
+        sequence: 3,
+        domain: "snippet",
+        opType: "doc.step",
+        entityId: ids.snippet,
+        payload: '{"steps":[]}',
+      }),
+    ]);
+
+    const plan = await buildCompositeTimelapsePlan({
+      projectId: "p",
+      fps: 4,
+      targetDurationSec: 1,
+    });
+
+    for (const [domain, entityId] of Object.entries(ids)) {
+      expect(loadSnap).toHaveBeenCalledWith(
+        expect.objectContaining({ domain, entityId }),
+      );
+    }
+    const cursor = advanceCursorForTarget(
+      plan.cursors,
+      `scene:${ids.editor}`,
+      1,
+    );
+    expect(cursor?.failure).toBeNull();
+    expect(cursor?.doc.textContent).toBe("復元時本文・編集");
   });
 
   it("includes chrome captions in frameCaptions for chat events", async () => {

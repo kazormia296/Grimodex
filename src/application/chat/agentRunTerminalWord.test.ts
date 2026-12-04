@@ -13,12 +13,12 @@ const stopWords = {
   limit_calls: ["limit_calls", "output_truncated"],
   limit_questions: ["limit_questions", "output_truncated"],
   limit_tokens: ["limit_tokens", "output_truncated"],
-  aborted: [undefined, undefined],
+  aborted: ["abandoned", "abandoned"],
 } satisfies Record<AgentStoppedReason, [unknown, unknown]>;
 
 describe("AgentRun terminal words", () => {
   it.each(Object.entries(stopWords))(
-    "maps loop stop %s with and without truncated output",
+    "ループの %s を出力打切りの有無に応じた語に写す",
     (reason, [normal, truncated]) => {
       const stoppedReason = reason as AgentStoppedReason;
       expect(
@@ -37,8 +37,8 @@ describe("AgentRun terminal words", () => {
     "window_close",
     undefined,
   ] satisfies (ChatStopCause | undefined)[];
-  it.each(stopCauses)("maps stop cause %s", (cause) => {
-    expect(terminalWordForStop(cause)).toBe(cause ?? "author_stop");
+  it.each(stopCauses)("停止理由 %s を通知の語に写す", (cause) => {
+    expect(terminalWordForStop(cause)).toBe(cause ?? "abandoned");
   });
 
   it.each([

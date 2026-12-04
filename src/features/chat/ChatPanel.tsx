@@ -1,4 +1,6 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
   Suspense,
   lazy,
@@ -33,6 +35,10 @@ import type { ChatContextMenuState } from "./components/ChatDialogs";
 import { ChatDialogs } from "./components/ChatDialogs";
 import { ChatPanelHeader } from "./components/ChatPanelHeader";
 import { AccessibleChatTranscriptDialog } from "./components/AccessibleChatTranscriptDialog";
+import {
+  InterruptedRunEmptySlot,
+  InterruptedRunSlot,
+} from "./components/InterruptedRunSlot";
 import { ChatInput } from "./components/ChatInput";
 import { AgentProgressBar } from "./components/AgentProgressBar";
 import { UserQuestionCard } from "./components/UserQuestionCard";
@@ -445,14 +451,16 @@ function ChatMessageViewport({
         {isLoadingMessages ? (
           <MessageBubbleSkeletonList testId="chat-messages-loading" />
         ) : transcriptMessages.length === 0 ? (
-          <div className="mt-8 text-center">
-            <p className="text-sm text-muted-foreground">
-              {t("chat.noMessages")}
-            </p>
-            <p className="mt-2 text-[11px] leading-tight text-muted-foreground/70">
-              {t("chat.disclaimer")}
-            </p>
-          </div>
+          <InterruptedRunEmptySlot>
+            <div className="mt-8 text-center">
+              <p className="text-sm text-muted-foreground">
+                {t("chat.noMessages")}
+              </p>
+              <p className="mt-2 text-[11px] leading-tight text-muted-foreground/70">
+                {t("chat.disclaimer")}
+              </p>
+            </div>
+          </InterruptedRunEmptySlot>
         ) : (
           <>
             <div
@@ -972,10 +980,12 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
       // Flush the active scope document so prompt construction reads the
       // latest Scene, Codex, or Snippet content from persistence.
       try {
-        await saveChatScopeBeforeSend(chatScope, chatSceneId, scopeAnchorId);
-        if (!(await awaitChatComposerAuthority(authority))) {
-          toast.warning(t("chat.sendCancelledScopeChanged"));
-          return false;
+        if (!AGENT_RUN_NOTIFY_ENABLED) {
+          await saveChatScopeBeforeSend(chatScope, chatSceneId, scopeAnchorId);
+          if (!(await awaitChatComposerAuthority(authority))) {
+            toast.warning(t("chat.sendCancelledScopeChanged"));
+            return false;
+          }
         }
         type AcceptanceResult =
           | { accepted: true }
@@ -1001,7 +1011,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
                 sceneId: sendTarget.activeSceneId,
               }
             : null;
-        const send = sendMessage(trimmed, commandInstruction, {
+        const sendOptions: AgentRunSendOptions = {
           ...rest,
           _onAccepted: () => {
             settleAcceptance({ accepted: true });
@@ -1009,7 +1019,21 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
               nir1LocalAcceptedRef.current?.(nir1LocalSend);
             }
           },
-        });
+        };
+        if (AGENT_RUN_NOTIFY_ENABLED) {
+          // 中断した回の確認が通ってから、送信先の原稿を保存する。
+          sendOptions.beforeAdmittedSend = async () => {
+            await saveChatScopeBeforeSend(
+              chatScope,
+              chatSceneId,
+              scopeAnchorId,
+            );
+            if (await awaitChatComposerAuthority(authority)) return true;
+            toast.warning(t("chat.sendCancelledScopeChanged"));
+            return false;
+          };
+        }
+        const send = sendMessage(trimmed, commandInstruction, sendOptions);
         // Ollama selected-model preflight intentionally awaits before it can
         // publish placeholders. Wait for the explicit acceptance handshake,
         // not a same-tick isStreaming snapshot; a declined preflight resolves
@@ -1350,6 +1374,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
         onCodexApprovalDecision={handleCodexApprovalDecision}
         renderMessage={renderViewportMessage}
       />
+      <InterruptedRunSlot />
 
       {error && (
         <div className="border-t border-destructive bg-destructive/10 px-4 py-2">

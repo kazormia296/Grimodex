@@ -44,6 +44,14 @@ type RunScope = ReturnType<
   NonNullable<AgentRunLifecycle["recorder"]["openInterruptedRun"]>
 >;
 const READ_DEADLINE_MS = 5_000;
+// 暫定・旗の前に確定。
+const RECOVERY_RETRY_INTERVAL_MS = 5 * 60_000;
+
+type Recovery = ReturnType<AgentRunLifecycle["recorder"]["recoverWorkspace"]>;
+const recoveryRetries = new WeakMap<
+  AgentRunLifecycle,
+  { binding: string; startedAt: number; pending?: Recovery }
+>();
 
 const TERMINAL_REASONS = {
   completed: [
@@ -321,10 +329,13 @@ function readyRead(
     if (binding !== lifecycle.switching?.currentBindingToken())
       throw new ReadFailure("refused");
   };
-  const check = () => {
+  const checkCurrent = () => {
     checkBinding();
     if (command === closeAfterPreserve) port.assertCloseAdmission();
     else if (!port.isCurrent()) throw new ReadFailure("refused");
+  };
+  const check = () => {
+    checkCurrent();
     if (performance.now() >= deadlineAt) return unavailable();
   };
   const read = async (start: () => Promise<string>): Promise<unknown> => {
@@ -346,9 +357,9 @@ function readyRead(
     if (row === null) throw new ReadFailure("conflict");
     const view = parseRunView(row, request);
     if (view.runId !== runId) return unavailable();
-    return view;
+    return { view, activityAt: isRecord(row) ? row.activityAt : undefined };
   };
-  const waitForClose = async <T>(work: Promise<T>) => {
+  const waitBeforeDeadline = async <T>(work: Promise<T>) => {
     const result = await raceDeadline(
       work,
       deadlineAt - performance.now(),
@@ -358,12 +369,26 @@ function readyRead(
     if (result === TIMED_OUT) return unavailable();
     return result;
   };
-  return { port, check, checkBinding, native, readView, waitForClose };
+  return {
+    port,
+    binding,
+    check,
+    checkBinding,
+    checkCurrent,
+    native,
+    readView,
+    waitBeforeDeadline,
+  };
 }
 
 type Reader = ReturnType<typeof readyRead>;
 
-async function readPersistence(reader: Reader, request: Scope, row: RunView) {
+async function readPersistence(
+  reader: Reader,
+  request: Scope,
+  row: RunView,
+  historyCut?: { historyCutMessageId: string; originUserCreatedAt?: string },
+) {
   const {
     originUserMessageId: userMessageId,
     originAssistantMessageId: assistantMessageId,
@@ -375,19 +400,22 @@ async function readPersistence(reader: Reader, request: Scope, row: RunView) {
     chatSessionId,
     userMessageId,
     assistantMessageId,
+    ...historyCut,
   });
   if (
     !isRecord(result) ||
     typeof result.userMessageComplete !== "boolean" ||
     typeof result.assistantMessageComplete !== "boolean" ||
     typeof result.assistantContentPresent !== "boolean" ||
-    (result.assistantContentPresent && !result.assistantMessageComplete)
+    (result.assistantContentPresent && !result.assistantMessageComplete) ||
+    (historyCut && typeof result.historyCutAllowed !== "boolean")
   )
     return unavailable();
   return {
     userMessageComplete: result.userMessageComplete,
     assistantMessageComplete: result.assistantMessageComplete,
     assistantContentPresent: result.assistantContentPresent,
+    historyCutAllowed: result.historyCutAllowed === true,
   };
 }
 
@@ -589,12 +617,77 @@ async function classify(
 }
 
 async function checkUnchanged(reader: Reader, row: RunView) {
-  const current = await reader.readView(row.runId);
+  const { view: current } = await reader.readView(row.runId);
   if (current.version !== row.version || current.status !== row.status)
     throw new ReadFailure("conflict");
   // checkpoint・門・台帳の更新は Run の版を進めない場合がある。
   if (JSON.stringify(current) !== JSON.stringify(row)) return unavailable();
   reader.check();
+}
+
+async function discoverRun(reader: Reader, request: Scope) {
+  const discovered = await reader.native("agentRunGetUnfinishedForSession", {
+    chatSessionId: request.chatSessionId,
+  });
+  if (discovered === null) return;
+  const ref = requireReference(discovered, request);
+  if (terminal(ref.status)) return;
+  const run = await reader.readView(ref.runId);
+  if (run.view.version !== ref.version || run.view.status !== ref.status)
+    throw new ReadFailure("conflict");
+  return run;
+}
+
+async function projectStatus(
+  reader: Reader,
+  request: Scope,
+  row: RunView,
+): Promise<Status> {
+  const state = await classify(reader, request, row);
+  if (!state) {
+    reader.check();
+    return { status: "none" };
+  }
+  const userMessageComplete =
+    state.userMessageComplete ??
+    (await readPersistence(reader, request, row)).userMessageComplete;
+  await checkUnchanged(reader, row);
+  if (terminal(row.status)) return unavailable();
+  return {
+    status: "found",
+    runId: row.runId,
+    version: row.version,
+    runStatus: row.status,
+    phase: state.phase,
+    waitingFor: row.waitingFor,
+    resumable: state.phase === "resumable",
+    contentAvailable: state.plan !== "unavailable" && state.plan?.user != null,
+    savedPendingDiscard: state.phase === "saved_pending_discard",
+    userMessageComplete,
+    reason: state.reason,
+  };
+}
+
+function retryRecovery(lifecycle: AgentRunLifecycle, reader: Reader) {
+  const { binding } = reader;
+  const previous = recoveryRetries.get(lifecycle);
+  const now = performance.now();
+  if (previous?.binding === binding) {
+    if (previous.pending) return previous.pending;
+    if (now - previous.startedAt < RECOVERY_RETRY_INTERVAL_MS) return;
+  }
+
+  const recover = async () =>
+    lifecycle.recorder.recoverWorkspace({
+      minActivityAgeSecs: AGENT_RUN_TAKEOVER_STALE_SECS,
+    });
+  reader.check();
+  const attempt: NonNullable<typeof previous> = { binding, startedAt: now };
+  recoveryRetries.set(lifecycle, attempt);
+  attempt.pending = recover().finally(() => {
+    attempt.pending = undefined;
+  });
+  return attempt.pending;
 }
 
 export async function readInterruptedStatus(
@@ -611,41 +704,66 @@ export async function readInterruptedStatus(
       getContext,
       gate,
     );
-    const discovered = await reader.native("agentRunGetUnfinishedForSession", {
-      chatSessionId: request.chatSessionId,
-    });
-    reader.check();
-    if (discovered === null) return { status: "none" };
-    const ref = requireReference(discovered, request);
-    if (terminal(ref.status)) return { status: "none" };
-    const row = await reader.readView(ref.runId);
-    if (row.version !== ref.version || row.status !== ref.status)
-      return unavailable();
-    const state = await classify(reader, request, row);
-    if (!state) {
+    const initialRetry = recoveryRetries.get(lifecycle);
+    const initialPending = initialRetry?.pending;
+    let before: Status | undefined;
+    try {
+      const run = await discoverRun(reader, request);
       reader.check();
-      return { status: "none" };
+      if (!run) return { status: "none" };
+      const { view, activityAt } = run;
+      before = await projectStatus(reader, request, view);
+      reader.check();
+      // SQLite の datetime('now') は UTC。本当の下限は Native が書込み時に判定する。
+      const stale =
+        typeof activityAt === "string" &&
+        Date.parse(activityAt.replace(" ", "T") + "Z") <=
+          Date.now() - AGENT_RUN_TAKEOVER_STALE_SECS * 1_000;
+      if (view.ownedByCaller || view.status === "interrupted" || !stale)
+        return before;
+
+      const recovery = retryRecovery(lifecycle, reader);
+      if (!recovery) return before;
+      const result = await reader
+        .waitBeforeDeadline(recovery)
+        .catch(() => undefined);
+      reader.checkCurrent();
+      if (result?.kind !== "done") return before;
+      if (
+        result.ownerFailures > 0 &&
+        !result.results.some(({ runId }) => runId === view.runId)
+      )
+        return before;
+    } catch (error) {
+      const retry = recoveryRetries.get(lifecycle);
+      // 共有に届く前に回収が書き込むと、最初の読みで版の照合に失敗する。
+      if (
+        !(error instanceof ReadFailure) ||
+        error.status !== "conflict" ||
+        retry?.binding !== reader.binding ||
+        (retry === initialRetry && !initialPending)
+      )
+        throw error;
+      if (retry.pending)
+        await reader.waitBeforeDeadline(retry.pending).catch(() => undefined);
     }
-    const userMessageComplete =
-      state.userMessageComplete ??
-      (await readPersistence(reader, request, row)).userMessageComplete;
-    await checkUnchanged(reader, row);
-    reader.check();
-    if (terminal(row.status)) return unavailable();
-    return {
-      status: "found",
-      runId: row.runId,
-      version: row.version,
-      runStatus: row.status,
-      phase: state.phase,
-      waitingFor: row.waitingFor,
-      resumable: state.phase === "resumable",
-      contentAvailable:
-        state.plan !== "unavailable" && state.plan?.user != null,
-      savedPendingDiscard: state.phase === "saved_pending_discard",
-      userMessageComplete,
-      reason: state.reason,
-    };
+
+    try {
+      const refreshed = await discoverRun(reader, request);
+      const after = refreshed
+        ? await projectStatus(reader, request, refreshed.view)
+        : ({ status: "none" } as const);
+      reader.check();
+      return after;
+    } catch (error) {
+      reader.checkCurrent();
+      if (
+        !before ||
+        (error instanceof ReadFailure && error.status === "refused")
+      )
+        throw error;
+      return before;
+    }
   } catch (error) {
     const failure = failureValue(error, false);
     return failure.status === "conflict" ? { status: "unavailable" } : failure;
@@ -666,7 +784,7 @@ export async function readInterruptedContent(
       getContext,
       gate,
     );
-    const row = await reader.readView(request.runId);
+    const { view: row } = await reader.readView(request.runId);
     if (row.version !== request.expectedVersion) return { status: "conflict" };
     const state = await classify(reader, request, row);
     await checkUnchanged(reader, row);
@@ -712,10 +830,10 @@ export async function closeInterruptedAfterPreserve(
       getContext,
       gate,
     );
-    const { runId, expectedVersion } = request;
-    const result = await reader.waitForClose(
+    const { runId, expectedVersion, historyCutMessageId } = request;
+    const result = await reader.waitBeforeDeadline(
       reader.port.enqueueClose(runId, async (): Promise<Close> => {
-        const row = await reader.readView(runId);
+        const { view: row } = await reader.readView(runId);
         if (row.version !== expectedVersion) return { status: "conflict" };
         const state = await classify(reader, request, row);
         const plan = state?.plan;
@@ -723,21 +841,34 @@ export async function closeInterruptedAfterPreserve(
         if (!plan)
           return state?.recoveryBlocked ? blocked : { status: "conflict" };
 
-        await checkUnchanged(reader, row);
-        const { userMessageComplete, assistantMessageComplete } =
-          await readPersistence(reader, request, row);
         const replay = plan.next === "finish_replay";
+        if (historyCutMessageId !== undefined && replay)
+          return { status: "conflict" };
+        await checkUnchanged(reader, row);
+        const historyCut =
+          historyCutMessageId === undefined
+            ? undefined
+            : {
+                historyCutMessageId,
+                ...(plan.user
+                  ? { originUserCreatedAt: plan.user.createdAt }
+                  : {}),
+              };
+        const {
+          userMessageComplete,
+          assistantMessageComplete,
+          historyCutAllowed,
+        } = await readPersistence(reader, request, row, historyCut);
         const { scope } = preservationContent(plan);
         const preserved = replay
           ? userMessageComplete && assistantMessageComplete
           : scope === "none" || userMessageComplete;
-        if (!preserved) {
-          await checkUnchanged(reader, row);
-          return { status: "needs_preserve" };
-        }
+        const mayClose = historyCut ? historyCutAllowed : preserved;
+        if (historyCut || !mayClose) await checkUnchanged(reader, row);
+        if (!mayClose) return { status: "needs_preserve" };
 
         reader.check();
-        // 保存確認と終端は別トランザクションなので、確認直後に作者が行を削除する競合は許容する。
+        // 照合と終端は別トランザクションなので、照合直後に作者が行を削除する競合は許容する。
         const status = await reader.port.close({
           runId,
           version: row.version,

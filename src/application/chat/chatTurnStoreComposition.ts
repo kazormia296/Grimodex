@@ -42,6 +42,17 @@ import {
   type ChatTurnStoreActionCompositionPorts,
 } from "./chatTurnStoreActions";
 import type { ChatState } from "./chatStoreTypes";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import {
+  checkAgentRunEntry,
+  loadAgentRunInterruptionGate,
+  type AgentRunSendOptions,
+} from "./agentRunInterruptionEntry";
+import { regenerationSourceUser } from "@/features/chat/chatMessageRows";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 
 export function createConfiguredChatTurnStoreActions(
   ports: ChatTurnStoreActionCompositionPorts,
@@ -75,6 +86,87 @@ export function createConfiguredChatTurnStoreActions(
     toast,
     i18next,
   });
+  if (AGENT_RUN_NOTIFY_ENABLED) {
+    const interruptedRunRefresh = loadAgentRunInterruptionGate().then(
+      ({ observeInterruptedRuns }) => observeInterruptedRuns(ports),
+      () => null,
+    );
+    const sendMessage = withChatTurnAdmission(
+      actions.sendMessage,
+      ports.turnRuntime,
+    );
+    return {
+      ...actions,
+      sendMessage: (content, instruction, options?: AgentRunSendOptions) => {
+        const workspace = getCurrentWorkspaceIdentity();
+        const projectId = getLoadedProjectId();
+        const { interruptedContinuation, beforeAdmittedSend, ...sendOptions } =
+          options ?? {};
+        const admittedSend = () => {
+          const result = sendMessage(content, instruction, sendOptions);
+          // 終端の保存まで含む追跡 Promise が完了してから読み直す。
+          const refresh = async () => {
+            const refreshInterruptedRun = await interruptedRunRefresh;
+            if (
+              workspace &&
+              isCurrentWorkspaceIdentity(workspace) &&
+              projectId === getLoadedProjectId()
+            ) {
+              await refreshInterruptedRun?.();
+            }
+          };
+          void result.then(refresh, refresh);
+          return result;
+        };
+        const send = () =>
+          beforeAdmittedSend
+            ? beforeAdmittedSend().then((ready) => {
+                if (ready) return admittedSend();
+              })
+            : admittedSend();
+        const replacement = sendOptions._replaceAssistantMessageId;
+        if (!content.trim()) return send();
+        const messages = ports.get().messages;
+        const source = replacement
+          ? regenerationSourceUser(messages, replacement)
+          : null;
+        const target = replacement
+          ? messages.find(({ id }) => id === replacement)
+          : null;
+        const targetIsCurrent = () => {
+          if (interruptedContinuation) return interruptedContinuation();
+          if (!replacement) return true;
+          const { messages } = ports.get();
+          const currentSource = regenerationSourceUser(messages, replacement);
+          const currentTarget = messages.find(({ id }) => id === replacement);
+          return (
+            !!source &&
+            !!target &&
+            currentSource?.id === source.id &&
+            currentSource.content === content &&
+            currentSource.metadata === source.metadata &&
+            currentTarget?.role === "assistant" &&
+            currentTarget.content === target.content
+          );
+        };
+        const decision = checkAgentRunEntry(
+          interruptedContinuation
+            ? "continue"
+            : replacement
+              ? "regenerate"
+              : "send",
+          ports.get,
+          targetIsCurrent,
+        );
+        // 確認待ちには送信の admission を取らない。
+        return decision === true
+          ? send()
+          : decision.then((ok) => {
+              if (ok) return send();
+            });
+      },
+    };
+  }
   return {
     ...actions,
     sendMessage: withChatTurnAdmission(actions.sendMessage, ports.turnRuntime),

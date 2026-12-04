@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 
 export interface PhoneChatMessage {
   id: string;
@@ -22,7 +23,7 @@ interface Props {
   isCreatingSession?: boolean;
   onSelectSession?: (sessionId: string) => void;
   onCreateSession?: () => void;
-  onSend: (text: string) => void;
+  onSend: (text: string, onAccepted?: () => void) => void;
   disabled?: boolean;
   sendDisabled?: boolean;
   disabledHint?: string | null;
@@ -147,6 +148,15 @@ export function PhoneChatSurface({
             event.preventDefault();
             const text = draft.trim();
             if (!text || interactionDisabled || sendDisabled) return;
+            if (AGENT_RUN_NOTIFY_ENABLED) {
+              let accepted = false;
+              onSend(text, () => {
+                if (accepted) return;
+                accepted = true;
+                setDraft((current) => (current === draft ? "" : current));
+              });
+              return;
+            }
             onSend(text);
             setDraft("");
           }}
