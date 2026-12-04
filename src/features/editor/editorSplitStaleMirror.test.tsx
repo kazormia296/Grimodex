@@ -440,6 +440,8 @@ class StubResizeObserver {
 vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
 import { EditorPane } from "./EditorPane";
+import { UnplacedBeatItem } from "./UnplacedBeatItem";
+import { DndContext } from "@dnd-kit/core";
 import { handOffSceneVersion } from "./sceneVersionHandoff";
 import { isEditorComposing } from "./pendingForeshadowRefresh";
 import { placeBeatAtEnd, unplaceBeat } from "./beat/beatOperations";
@@ -902,7 +904,68 @@ function writeFromGrid(beats: UnplacedBeat[]) {
   });
 }
 
+const NO_BEATS: UnplacedBeat[] = [];
+/** 通常の表示の未配置ビートの欄（この土台では pane の中に描かれないので並べて描く）。 */
+function BeatFields() {
+  const beats = useUnplacedBeatsStore(
+    (state) => state.sceneBeats[SCENE_ID] ?? NO_BEATS,
+  );
+  return (
+    <DndContext>
+      {beats.map((item) => (
+        <UnplacedBeatItem
+          key={item.id}
+          sceneId={SCENE_ID}
+          beat={item}
+          mainEditor={null}
+          setMentionPopup={() => {}}
+        />
+      ))}
+    </DndContext>
+  );
+}
+
 describe("分割表示の同じ場面：版の古い側の live mirror", () => {
+  it("通常表示で開いた欄は Grid の編集に追いつき、欄と本文に打って保存しても Grid の分が残る", async () => {
+    harness.autoSaveDelay = 60_000;
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(gridBeats());
+    const { left } = await openSplit({ rightLater: true });
+    render(<BeatFields />);
+    await act(async () => {});
+    const field = harness.editors.at(-1)!;
+    expect(field.getText()).toBe("Grid");
+
+    // Grid の編集欄と同じ順：置き場を直し、DB に書き、版を引き継ぐ。
+    act(() => {
+      const store = useUnplacedBeatsStore.getState();
+      store.updateBeat(SCENE_ID, "grid-beat", {
+        content: [{ type: "text", text: "Grid の直し" }],
+      });
+      const doc = JSON.stringify(store.getBeats(SCENE_ID));
+      harness.rows[SCENE_ID]!.unplacedBeatsDoc = doc;
+      harness.rows[SCENE_ID]!.version = 1;
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: doc,
+      });
+    });
+    await act(async () => {
+      field.commands.focus("end");
+      field.commands.insertContent("と欄の打鍵");
+    });
+    await typeInSingle(left, "[body]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!();
+    });
+
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 1, ok: true });
+    expect(dbText()).toBe("start.[body]");
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toContain(
+      "Grid の直しと欄の打鍵",
+    );
+  }, 30_000);
+
   it("読み込み中に Grid が書くと古い読込みは版を進めず、DB の追加を保つ", async () => {
     let release!: () => void;
     harness.loadBarrier = new Promise<void>((resolve) => {
