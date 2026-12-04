@@ -340,6 +340,76 @@ describe("UnplacedBeatItem — 読込みと巻き戻しには追いつかない"
   });
 });
 
+describe("UnplacedBeatItem — 欄の状態と置き場の変化の組", () => {
+  it("追いついた編集の保存が失敗して巻き戻っても、次の編集には追いつく", async () => {
+    const [editor] = await renderFields();
+    await type(editor, "と打鍵");
+    const previous = store().getBeats(SCENE);
+    await editOutside("保存できない編集");
+    await act(async () => store().setBeats(SCENE, previous));
+
+    await editOutside("次の編集");
+
+    expect(editor.getText()).toBe("次の編集");
+  });
+
+  const states: Record<string, (editor: Editor) => Promise<unknown>> = {
+    打っていない: async () => {},
+    打って置き場と同じ: (editor) => type(editor, "と打鍵"),
+    打った文が置き場に無い: async (editor) => {
+      await type(editor, "と打鍵");
+      await reload("古い文");
+    },
+    追いついた後は打っていない: async (editor) => {
+      await type(editor, "と打鍵");
+      await editOutside("Grid の文");
+    },
+    先頭がリスト: (editor) => run(editor, (e) => e.commands.toggleBulletList()),
+  };
+  const changes: Record<
+    string,
+    (shown: string, initial: UnplacedBeat[]) => Promise<unknown>
+  > = {
+    欄の文に足した編集: (shown) => editOutside(`${shown}と相手`),
+    別の文への編集: () => editOutside("別の文"),
+    同じ中身の読込み: () =>
+      act(async () => {
+        const same = structuredClone(store().getBeats(SCENE));
+        store().setBeats(SCENE, same, "load");
+      }),
+    違う中身の読込み: () => reload("読み直した文"),
+    巻き戻し: (_shown, initial) =>
+      act(async () => store().setBeats(SCENE, initial)),
+  };
+  const follows = (state: string, change: string) =>
+    change.endsWith("編集") &&
+    state !== "先頭がリスト" &&
+    !(state === "打った文が置き場に無い" && change === "別の文への編集");
+  const cases = Object.keys(states).flatMap((state) =>
+    Object.keys(changes).map((change) => ({
+      state,
+      change,
+      outcome: follows(state, change) ? "追いつく" : "欄はそのまま",
+    })),
+  );
+
+  it.each(cases)(
+    "$state × $change → $outcome",
+    async ({ state, change, outcome }) => {
+      const initial = store().getBeats(SCENE);
+      const [editor] = await renderFields();
+      await states[state](editor);
+      const shown = () => editor.state.doc.firstChild?.textContent ?? "";
+      const before = shown();
+
+      await changes[change](before, initial);
+
+      expect(shown()).toBe(outcome === "追いつく" ? storedText() : before);
+      expect(() => editor.state.doc.check()).not.toThrow();
+    },
+  );
+});
+
 describe("UnplacedBeatItem — 日本語の変換中", () => {
   it("変換中は差し替えず、打たずに変換が終わったら追いつく", async () => {
     const [editor] = await renderFields();

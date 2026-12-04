@@ -76,11 +76,18 @@ function readBeatDoc(editor: TiptapEditor, content: UnplacedBeat["content"]) {
   }
 }
 
-/** 欄の先頭の段落と、置き場の content を欄の schema で読んだ段落。読めなければ null。 */
-function readPair(editor: TiptapEditor, content: UnplacedBeat["content"]) {
-  const next = readBeatDoc(editor, content)?.firstChild;
-  const shown = editor.state.doc.firstChild;
-  return next && shown ? { next, shown } : null;
+/**
+ * 置き場の content を欄の先頭の段落と比べる。same は同じ中身、insertsOnly は欄の中身を何も
+ * 消さない（足すだけ）。読めない content はどちらでもない。
+ */
+function compareShown(editor: TiptapEditor, content: UnplacedBeat["content"]) {
+  const next = readBeatDoc(editor, content)?.firstChild?.content;
+  const shown = editor.state.doc.firstChild?.content;
+  if (!next || !shown) return { same: false, insertsOnly: false };
+  const start = shown.findDiffStart(next);
+  if (start === null) return { same: true, insertsOnly: true };
+  const end = shown.findDiffEnd(next);
+  return { same: false, insertsOnly: !!end && end.a <= start };
 }
 
 function toBeatDoc(content: UnplacedBeat["content"]) {
@@ -119,9 +126,9 @@ export function UnplacedBeatItem({
 
   // 欄が見た最後の編集の順番。これより後の編集にだけ追いつく。
   const seenRevisionRef = useRef(unplacedBeatEditRevision(beat.content));
-  // 欄が最後に置き場へ書いた content。変換の後に、欄の外で変わったかを見る。null は打っていない。
+  // 欄が最後に置き場へ書いた content。null は、打っていないか、打った後に欄の外の編集に追いついた。
   const writtenContentRef = useRef<UnplacedBeat["content"] | null>(null);
-  // 打った文が読込みや巻き戻しで置き場から消え、欄にだけ残っている。次に打つまで追いつかない。
+  // 打った文が読込みや巻き戻しで置き場から消え、欄にだけ残っている。欄の文を消す編集は受けない。
   const keepsOwnTextRef = useRef(false);
   // 今の変換で欄の文が変わったか。変わっていれば、確定の後は欄の文を残す。
   const typedInCompositionRef = useRef(false);
@@ -205,26 +212,17 @@ export function UnplacedBeatItem({
     followRef.current = () => {
       if (!editor || editor.isDestroyed) return;
       const revision = unplacedBeatEditRevision(beat.content);
-      const pair = readPair(editor, beat.content);
+      const { same, insertsOnly } = compareShown(editor, beat.content);
       if (revision <= seenRevisionRef.current) {
-        // 自分の打鍵の戻り、読込み、巻き戻し。打った欄の文が置き場に無くなったら残す。
-        if (
-          writtenContentRef.current &&
-          !pair?.shown.content.eq(pair.next.content)
-        ) {
-          keepsOwnTextRef.current = true;
-        }
+        // 自分の打鍵の戻り、読込み、巻き戻し。打った欄の文が置き場に無い間は残す。
+        if (writtenContentRef.current) keepsOwnTextRef.current = !same;
         return;
       }
-      // 残している欄は、欄の文がそのまま残る編集（分割の相手の欄の続きの打鍵）だけを受ける。
-      if (
-        keepsOwnTextRef.current &&
-        !pair?.next.textContent.includes(pair.shown.textContent)
-      ) {
-        return;
-      }
+      if (keepsOwnTextRef.current && !insertsOnly) return;
       if (followStoredContent(editor, beat.content)) {
+        // 欄の中身は外の編集になった。打った文の控えは捨てる。
         seenRevisionRef.current = revision;
+        writtenContentRef.current = null;
         keepsOwnTextRef.current = false;
       }
     };
