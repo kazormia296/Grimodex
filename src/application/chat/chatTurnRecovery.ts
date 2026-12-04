@@ -46,6 +46,7 @@ export function createTurnRecovery(input: {
   workspaceIdentity: ImeWorkspaceIdentity | null;
   projectId: string;
   userMessage: ChatMessage;
+  userMessageAlreadySaved?: boolean;
   content: string;
   chatApi: Pick<
     ChatApi,
@@ -201,14 +202,18 @@ export function createTurnRecovery(input: {
         : {}),
       onRegister: () => {
         const reservation = reserveChatMessageAdds([
-          {
-            projectId,
-            sessionId: turn.sessionId,
-            messageId: userMessage.id,
-            role: "user",
-            text: content,
-            createdAt: userMessage.createdAt,
-          },
+          ...(input.userMessageAlreadySaved
+            ? []
+            : [
+                {
+                  projectId,
+                  sessionId: turn.sessionId,
+                  messageId: userMessage.id,
+                  role: "user",
+                  text: content,
+                  createdAt: userMessage.createdAt,
+                },
+              ]),
           ...(turn.assistantMessage
             ? [
                 {

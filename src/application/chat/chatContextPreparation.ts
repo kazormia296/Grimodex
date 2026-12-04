@@ -44,6 +44,7 @@ export interface ChatContextPreparationInput {
   route: ResolvedChatTurnRoute | null;
   budget: TurnContextBudget;
   messages: readonly ChatMessage[];
+  omitUnboundedConversationContext?: boolean;
   outgoingUserMessage: string;
   commandInstruction?: string;
   mentionedSceneIds: readonly string[];

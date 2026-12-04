@@ -82,9 +82,9 @@ export function resolveAgentRunBinding(
     model,
     endpointId,
   }: {
-    provider?: string | null;
-    model?: string | null;
-    endpointId?: string | null;
+    provider?: unknown;
+    model?: unknown;
+    endpointId?: unknown;
   },
 ) {
   if (!isRecord(settings)) return;

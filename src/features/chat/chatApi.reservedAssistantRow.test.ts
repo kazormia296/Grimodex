@@ -79,6 +79,22 @@ async function reserve(): Promise<void> {
   });
 }
 
+it("再開時に別の時刻の予約行を更新しない", async () => {
+  await reserve();
+  await expect(
+    addMessage(SESSION_ID, "assistant", "続き", {
+      id: ASSISTANT_ID,
+      createdAt: USER_AT,
+      recordTimelapse: false,
+      replaceReservedAssistant: true,
+      requireReservedAssistantCreatedAt: true,
+    }),
+  ).rejects.toThrow(/collision/);
+  await expect(listMessages(SESSION_ID)).resolves.toMatchObject([
+    { id: ASSISTANT_ID, content: "", createdAt: ASSISTANT_AT },
+  ]);
+});
+
 describe("assistant row reserved before a source-bearing write tool", () => {
   it("lets a snippet reference the reserved row as its source, and refuses an unsaved id", async () => {
     // 保存前の id は FK で拒否される（再現）。
