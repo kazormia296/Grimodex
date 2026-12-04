@@ -10,7 +10,8 @@ function sourceFiles(directory: string): string[] {
         ? []
         : sourceFiles(path);
     }
-    return /\.(ts|tsx|js|mjs|cjs|rs)$/.test(entry.name) ? [path] : [];
+    // Rust is left out: `scene_ref` is an ordinary field name in other crates.
+    return /\.(ts|tsx|js|mjs|cjs)$/.test(entry.name) ? [path] : [];
   });
 }
 
