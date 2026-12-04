@@ -717,6 +717,9 @@ export interface NapiBackendLike {
   agentRunListFinalizing?(payload: unknown): Promise<string>;
   agentRunGetStatus?(payload: unknown): Promise<string>;
   agentRunGetRunView?(payload: unknown): Promise<string>;
+  agentRunReadToolCommitEvidence?(
+    payload: unknown,
+  ): Promise<"committed" | "not_found" | "unknown">;
   agentRunReadResumeState?(payload: unknown): Promise<string>;
   agentRunReadFinalizingOrigin?(payload: unknown): Promise<string>;
   agentRunReadTurnPersistence?(payload: unknown): Promise<string>;

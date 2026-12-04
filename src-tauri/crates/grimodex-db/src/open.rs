@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::recovery::{OpenWorkspacePayload, WorkspaceOpenOutcome};
 use crate::state::{ActiveWorkspace, GlobalSettingsPath, WorkspaceAuthority, WorkspaceState};
+use crate::undo_journal::UNDO_JOURNAL_RETENTION_DAYS;
 use crate::workspace;
 use crate::{AppError, Database, WorkspaceLifecycleCompatibilityView};
 
@@ -720,8 +721,8 @@ fn spawn_workspace_maintenance_worker_with_return_hook(
                     let config = auto_backup_config(&settings, &maintenance_database);
                     on_started();
 
-                    if let Err(error) =
-                        maintenance_database.prune_old_logs_for_workspace_maintenance(90)
+                    if let Err(error) = maintenance_database
+                        .prune_old_logs_for_workspace_maintenance(UNDO_JOURNAL_RETENTION_DAYS)
                     {
                         tracing::warn!("prune_old_logs in workspace maintenance failed: {error}");
                     }

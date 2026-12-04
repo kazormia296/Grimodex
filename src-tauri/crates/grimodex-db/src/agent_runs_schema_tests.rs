@@ -253,6 +253,8 @@ fn 保存の読み取りは不正な入力を拒む() {
 
 const EXECUTION_ID: &str = "execution";
 
+mod commit_evidence;
+
 fn ledger_entry(id: &str) -> LedgerEntry {
     LedgerEntry {
         tool_call_id: id.into(),
