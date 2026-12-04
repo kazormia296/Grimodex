@@ -38,16 +38,22 @@ export interface InterruptedConversation {
   request: AgentRunResumeRequests["agent_run_interrupted_status"];
 }
 
+interface ResumingRun {
+  selection: InterruptedConversation;
+  run: AgentRunInterruptedStatus;
+}
+
 interface AgentRunInterruptionState {
   selection: InterruptedConversation | null;
   byConversation: ReadonlyMap<string, InterruptionStatus>;
   saving: boolean;
+  resuming: ReadonlyMap<string, ResumingRun>;
   refresh: () => Promise<InterruptionStatus | undefined> | undefined;
   isIdle: () => boolean;
   resume: (
     selection: InterruptedConversation,
     run: AgentRunInterruptedStatus,
-  ) => Promise<void>;
+  ) => Promise<"route_unsupported" | undefined>;
   retrySave: (
     selection: InterruptedConversation,
     run: AgentRunInterruptedStatus,
@@ -67,12 +73,22 @@ export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
     selection: null,
     byConversation: new Map(),
     saving: false,
+    resuming: new Map(),
     refresh: () => undefined,
     isIdle: () => false,
     resume: async () => {},
     retrySave: async () => undefined,
   }),
 );
+
+export function isInterruptedRunBusy(
+  state: AgentRunInterruptionState,
+  selection: InterruptedConversation | null,
+): boolean {
+  return (
+    state.saving || (selection !== null && state.resuming.has(selection.key))
+  );
+}
 
 export function observeInterruptedRuns(
   {
@@ -147,7 +163,10 @@ export function observeInterruptedRuns(
         run.phase === "resumable" &&
         isSelectedInterruptedRun(selection, run.runId, run.version);
       if (
-        useAgentRunInterruptionStore.getState().saving ||
+        isInterruptedRunBusy(
+          useAgentRunInterruptionStore.getState(),
+          selection,
+        ) ||
         !isIdle() ||
         !canClaim()
       )
@@ -156,7 +175,11 @@ export function observeInterruptedRuns(
       // 読込中の Stop も既存の送信準備の取消で拾う。
       const preflight = turnRuntime.claimSendPreflight(selection.key);
       if (!preflight) return;
-      useAgentRunInterruptionStore.setState({ saving: true });
+      // 送信開始で状態のキャッシュを消しても、再開中の帯は元の回を表示する。
+      const operation = { selection, run };
+      useAgentRunInterruptionStore.setState(({ resuming }) => ({
+        resuming: new Map(resuming).set(selection.key, operation),
+      }));
       const refreshCurrent = () => {
         if (!sameConversation()) return;
         inFlight = null;
@@ -165,11 +188,15 @@ export function observeInterruptedRuns(
       let attempted = false;
       try {
         const result = await resumePorts.admit(async (accepted) => {
-          const { resumeAgentRun } = await resumePorts.load();
+          // 読み込み失敗は書き込みを始めていないので、追跡には完了として返す。
+          const loaded = await resumePorts
+            .load()
+            .catch((error: unknown) => ({ error }));
+          if ("error" in loaded) return loaded;
           if (!turnRuntime.isSendPreflightCurrent(preflight) || !canClaim())
             return;
           attempted = true;
-          return resumeAgentRun(
+          return loaded.resumeAgentRun(
             {
               get,
               set,
@@ -184,6 +211,7 @@ export function observeInterruptedRuns(
             accepted,
           );
         });
+        if (typeof result === "object") throw result.error;
         if (attempted && sameConversation()) {
           const status = await refreshCurrent();
           if (
@@ -196,12 +224,18 @@ export function observeInterruptedRuns(
             await refreshCurrent();
           }
         }
+        return result === "route_unsupported" ? result : undefined;
       } catch (error) {
         if (attempted) await refreshCurrent();
         throw error;
       } finally {
         turnRuntime.releaseSendPreflight(preflight);
-        useAgentRunInterruptionStore.setState({ saving: false });
+        useAgentRunInterruptionStore.setState((state) => {
+          if (state.resuming.get(selection.key) !== operation) return state;
+          const resuming = new Map(state.resuming);
+          resuming.delete(selection.key);
+          return { resuming };
+        });
       }
     },
     async retrySave(selection, run, targetIsCurrent, cut) {
@@ -250,7 +284,10 @@ export function observeInterruptedRuns(
         );
       };
       if (
-        useAgentRunInterruptionStore.getState().saving ||
+        isInterruptedRunBusy(
+          useAgentRunInterruptionStore.getState(),
+          selection,
+        ) ||
         run.phase === "waiting_for_recovery" ||
         !isIdle() ||
         !canWrite()
@@ -375,6 +412,7 @@ export function observeInterruptedRuns(
     useAgentRunInterruptionStore.setState({
       selection: null,
       byConversation: new Map(),
+      resuming: new Map(),
     });
     observeSelection();
   });
