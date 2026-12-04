@@ -1930,6 +1930,7 @@ export function createMastraTurnOwner(
             if (!bound)
               throw new Error("MASTRA_AGENT_WRITE_CAPABILITY_INVALID");
             assertActionLive(turn);
+            if (win.isDestroyed()) throw new MastraTurnAborted("sender-gone");
             const content = await spec.run(
               backend,
               { payload: bound },
