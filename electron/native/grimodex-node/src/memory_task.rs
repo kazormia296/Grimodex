@@ -22,6 +22,21 @@ where
     P: Send + 'static,
     T: Serialize + Send + 'static,
 {
+    pending_workspace_work(state, decode, move |workspace, payload| {
+        let value = operation(workspace, payload)?;
+        Ok(serde_json::to_string(&value).map_err(anyhow::Error::from)?)
+    })
+}
+
+pub(super) fn pending_workspace_work<P, T>(
+    state: &Arc<AppState>,
+    decode: impl FnOnce() -> AppResult<P> + Send + 'static,
+    operation: impl FnOnce(&WorkspaceAuthority, P) -> AppResult<T> + Send + 'static,
+) -> impl Future<Output = Result<T>> + Send + 'static
+where
+    P: Send + 'static,
+    T: Send + 'static,
+{
     let expected = state.ws.lifecycle_core().queued_workspace_instance();
     let state = Arc::clone(state);
     run_blocking(move || {
@@ -32,8 +47,7 @@ where
         if Some(snapshot.authority.identity()) != expected {
             return Err(AppError::WorkspaceSwitching);
         }
-        let value = operation(&snapshot.authority, payload)?;
-        Ok(serde_json::to_string(&value).map_err(anyhow::Error::from)?)
+        operation(&snapshot.authority, payload)
     })
 }
 

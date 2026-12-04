@@ -1,5 +1,7 @@
 use rusqlite::{params, Connection};
 
+pub(crate) const UNDO_JOURNAL_RETENTION_DAYS: i64 = 90;
+
 #[derive(Debug, Clone)]
 pub struct UndoJournalInsert<'a> {
     pub id: &'a str,
