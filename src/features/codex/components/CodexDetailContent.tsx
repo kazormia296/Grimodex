@@ -646,6 +646,7 @@ export function CodexDetailContent({
       ],
     ),
     2000,
+    { detachedOwner: () => `codex:${entry.id}` },
   );
 
   // Auto-save: notes (2 second debounce)

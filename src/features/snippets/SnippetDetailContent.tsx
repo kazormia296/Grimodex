@@ -147,6 +147,7 @@ export function SnippetDetailContent({
   const titleRef = useRef(title);
   const titleDirtyRef = useRef(false);
   const contentDirtyRef = useRef(false);
+  const latestContentRef = useRef(snippet.content);
   const loadedVersionRef = useRef(snippet.version);
   /** loadedVersionRef の版で保存されている題。 */
   const savedTitleRef = useRef(snippet.title);
@@ -453,6 +454,7 @@ export function SnippetDetailContent({
         return;
       }
       markDirty("content");
+      latestContentRef.current = editor.getHTML();
       scheduleAutoSaveRef.current();
       try {
         useSceneContentStore
@@ -521,10 +523,9 @@ export function SnippetDetailContent({
       const snippetId = snippet.id;
       // The snippet's project and the workspace of this save (DR-DA2B-R3).
       const revisionScope = captureWorkspaceWriteScope(snippet.projectId);
-      // Falls back to snippet.content if the editor was already destroyed
-      // (defensive — flush should run before TipTap's cleanup, but keep the
-      // pre-existing fallback semantic).
-      const content = editor?.getHTML() ?? snippet.content;
+      const content = editor && !editor.isDestroyed
+        ? editor.getHTML()
+        : latestContentRef.current;
       const saveGeneration = editGenerationRef.current;
       const saveTitle = titleDirtyRef.current;
       // 読めない本文の間は、editor の中身で原文を上書きしない。
@@ -585,7 +586,7 @@ export function SnippetDetailContent({
       if (saveTitle && titleRef.current.trim() === titleSnapshot) {
         titleDirtyRef.current = false;
       }
-      if (saveContent && (editor?.getHTML() ?? snippet.content) === content) {
+      if (saveContent && content === (editor && !editor.isDestroyed ? editor.getHTML() : latestContentRef.current)) {
         contentDirtyRef.current = false;
       }
       if (
@@ -632,7 +633,6 @@ export function SnippetDetailContent({
       snippet.id,
       snippet.projectId,
       snippet.title,
-      snippet.content,
       editor,
       documentKey,
       unreadableRef,
@@ -641,6 +641,11 @@ export function SnippetDetailContent({
       recordAutoRevision,
     ]),
     2000,
+    // 題だけの下書きは、中央を止めない（流す時に評価される）。
+    {
+      detachedOwner: () =>
+        contentDirtyRef.current ? `snippet:${snippet.id}` : null,
+    },
   );
   scheduleAutoSaveRef.current = scheduleAutoSave;
 

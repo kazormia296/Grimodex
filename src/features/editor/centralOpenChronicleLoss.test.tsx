@@ -1,0 +1,689 @@
+// @vitest-environment happy-dom
+/**
+ * 年表の出来事の本文（detail）を詳細欄と中央タブで同時に開いても、打った文が消えない。
+ * 実際の pane と詳細欄を mount し、版の照合を模した保存先の境界だけを差し替える。
+ * 年表のパネル自体の保存の列は通さない。
+ */
+import { paneMockState } from "./editorPaneMocks.testSupport";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
+import i18next from "i18next";
+import type { Editor as TiptapEditor } from "@tiptap/core";
+import { getTableColumns } from "drizzle-orm";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { ChronicleDetailField } from "@/features/chronicle/ChronicleDetailField";
+import type { EventRow } from "@/features/chronicle/api";
+import { events } from "@/db/schema";
+import { patchChronicleItem } from "@/application/chronicle/chronicleCommands";
+import { uiUpdateEvent } from "@/features/agent-writes/event";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  __resetAnnouncerForTest,
+  getAnnouncerState,
+} from "@/lib/a11y/announcer";
+import { useEditorSessionStore } from "./editorSessionStore";
+import { useSceneContentStore } from "./sceneContentStore";
+import { useProjectStore } from "@/features/project/projectStore";
+import { useTreeStore } from "@/features/tree/treeStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
+import { EditorPane } from "./EditorPane";
+import { claimCenterBody } from "./centerBodyClaims";
+import {
+  announcePersistedBinding,
+  discardDocumentInGroup,
+} from "./editorSaveRegistry";
+import { createEditorInstanceId } from "./document/documentKey";
+
+const PROJECT_ID = "chronicle-loss-project";
+const EVENT_ID = "event-loss";
+type Row = Record<string, unknown>;
+const h = Object.assign(paneMockState, {
+  row: null as Row | null,
+  saves: [] as string[],
+  attempts: [] as string[],
+  failBody: false,
+  /** 本文の保存を待たせる。 */
+  gate: null as Promise<void> | null,
+});
+
+function doc(text: string) {
+  return JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+}
+
+function plainText(raw: string) {
+  const walk = (node: { text?: string; content?: unknown[] }): string =>
+    node.text ??
+    (node.content ?? []).map((child) => walk(child as never)).join("");
+  return walk(JSON.parse(raw));
+}
+
+function installBridge() {
+  const columns = getTableColumns(events);
+  (window as unknown as { grimodex: unknown }).grimodex = {
+    shell: "electron",
+    emit: async () => {},
+    listen: async () => () => {},
+    invoke: async (cmd: string, args?: { sql?: string; payload?: Row }) => {
+      if (cmd === "db_execute") {
+        const sql = args?.sql ?? "";
+        return {
+          ok: true,
+          value: {
+            rows:
+              /from "events"/.test(sql) && h.row
+                ? [
+                    Object.fromEntries(
+                      Object.entries(columns).map(([key, column]) => [
+                        column.name,
+                        key in h.row! ? h.row![key] : null,
+                      ]),
+                    ),
+                  ]
+                : [],
+          },
+        };
+      }
+      if (cmd === "event_get_version")
+        return { ok: true, value: h.row ? Number(h.row.version) : null };
+      if (cmd === "event_update") {
+        const payload = args!.payload!;
+        const row = h.row!;
+        if (typeof payload.detail === "string")
+          h.attempts.push(plainText(payload.detail));
+        if (h.gate && payload.detail !== undefined) await h.gate;
+        if (h.failBody && payload.detail !== undefined)
+          return { ok: false, error: "disk is full" };
+        if (Number(payload.baseVersion) !== Number(row.version))
+          return { ok: false, error: "version conflict" };
+        h.row = { ...row, ...payload, version: Number(row.version) + 1 };
+        if (typeof payload.detail === "string")
+          h.saves.push(plainText(payload.detail));
+        return {
+          ok: true,
+          value: {
+            entityId: EVENT_ID,
+            version: h.row.version,
+            changeEventUid: `event-${h.row.version}`,
+            maintenanceTransactionId: `tx-${h.row.version}`,
+            undoJournalId: `undo-${h.row.version}`,
+          },
+        };
+      }
+      if (cmd === "timelapse_append_batch")
+        return { ok: true, value: { tailSequence: 1 } };
+      return { ok: true, value: null };
+    },
+  };
+}
+
+function seed(): EventRow {
+  const row = {
+    id: EVENT_ID,
+    projectId: PROJECT_ID,
+    title: "事件",
+    note: null,
+    detail: doc("start."),
+    ordinal: "a0",
+    primaryCodexId: null,
+    laneGroup: null,
+    locationCodexId: null,
+    startTime: null,
+    endTime: null,
+    startMinute: null,
+    endMinute: null,
+    startGranularity: "none",
+    endGranularity: "none",
+    precision: "exact",
+    kind: "generic",
+    secret: false,
+    revealSceneId: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    version: 0,
+  } satisfies Row;
+  h.row = row;
+  h.saves.length = 0;
+  h.attempts.length = 0;
+  h.failBody = false;
+  h.gate = null;
+  h.editors.length = 0;
+  h.toasts.length = 0;
+  h.toastIds.length = 0;
+  __resetAnnouncerForTest();
+  publishCurrentProjectId(PROJECT_ID);
+  setCurrentWorkspaceIdentity({ path: "/test.gdx", openRevision: 1 });
+  useEditorSessionStore.getState().resetForProject();
+  useSceneContentStore.getState().resetForProject();
+  useExternalWriteStore.setState({ conflicts: [] });
+  useProjectStore.setState({ currentProjectId: PROJECT_ID });
+  useTreeStore.setState({ projectId: PROJECT_ID });
+  installBridge();
+  return row as unknown as EventRow;
+}
+
+// 年表のパネルの保存の列（ChroniclePanel の enqueueEventAggregateWrite）は、渡された
+// 版と一覧で知っている版の大きい方で書く。出たままのパネルは保存のたびに一覧を
+// 読み直すので、知っている版は保存先の版として模す。古い版の下書きは衝突で止まらない。
+const panelVersion = (suggested: number) =>
+  Math.max(Number(h.row!.version), suggested);
+
+function Detail({ event }: { event: EventRow }) {
+  return (
+    <ChronicleDetailField
+      event={event}
+      onPatchDetail={async (detail, baseVersion, options) => {
+        const result = await patchChronicleItem(
+          { kind: "event", id: EVENT_ID },
+          { detail },
+          {
+            event: {
+              create: async () => ({ id: EVENT_ID, title: "" }),
+              update: (input, opts) =>
+                uiUpdateEvent(input, {
+                  suppressDocumentNotification: true,
+                  ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
+                }),
+              delete: async () => ({ version: 0 }),
+              addRelation: async () => {},
+              removeRelation: async () => {},
+              setParticipants: async () => ({ version: 0 }),
+              linkScene: async () => {},
+              unlinkScene: async () => {},
+            },
+            scene: {
+              updateTitle: async () => {},
+              updateSynopsis: async () => {},
+              updatePov: async () => {},
+              updateLocation: async () => {},
+              updateDate: async () => {},
+            },
+          },
+          {
+            baseVersion: panelVersion(baseVersion),
+            ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
+          },
+        );
+        if (!result) throw new Error("event detail save returned no version");
+        return result;
+      }}
+    />
+  );
+}
+
+type View = ReturnType<typeof render>;
+function detailEditor(view: View): TiptapEditor {
+  const dom = view.container.querySelector(".ProseMirror") as
+    | (HTMLElement & { editor: TiptapEditor })
+    | null;
+  expect(dom).not.toBeNull();
+  return dom!.editor;
+}
+function openDetail(event: EventRow) {
+  const view = render(<Detail event={event} />);
+  return { view, editor: detailEditor(view) };
+}
+function openCentral() {
+  const before = h.editors.length;
+  const pane = render(
+    <EditorPane
+      nodeId={EVENT_ID}
+      contentType="chronicle_event"
+      groupIndex={0}
+      onFocus={() => {}}
+    />,
+  );
+  return { pane, editor: () => h.editors[before] as TiptapEditor | undefined };
+}
+async function type(editor: TiptapEditor, text: string) {
+  act(() => editor.view.dom.dispatchEvent(new FocusEvent("focus")));
+  act(() =>
+    editor.commands.insertContentAt(editor.state.doc.content.size - 1, text),
+  );
+}
+async function waitEditor(
+  editor: () => TiptapEditor | undefined,
+  text: string,
+) {
+  await waitFor(() => expect(editor()?.state.doc.textContent).toBe(text), {
+    timeout: 10_000,
+    interval: 10,
+  });
+}
+async function saveCentral() {
+  const { saveScene } = await import("./editorSaveRegistry");
+  await act(async () => saveScene(EVENT_ID));
+}
+const saved = () => plainText(h.row!.detail as string);
+const notice = (view: View) =>
+  view.container.querySelector('[data-testid="chronicle-body-center-notice"]');
+const centerFailed = () => i18next.t("codex.detail.centerOpenSaveFailed");
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+function pushOutsideWrite(text: string) {
+  h.row = { ...h.row!, detail: doc(text), version: Number(h.row!.version) + 1 };
+  act(() => {
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: { kind: "chronicle-event", id: EVENT_ID },
+      sceneId: EVENT_ID,
+      domain: "event",
+      opType: "update",
+      entityId: EVENT_ID,
+    });
+  });
+}
+
+afterEach(async () => {
+  discardAllAutoSaves();
+  cleanup();
+  await sleep(40);
+  _resetDocumentSaveCoordinatorForTests();
+  useEditorSessionStore.getState().resetForProject();
+});
+
+describe(
+  "年表の出来事を詳細欄と中央タブで同時に開く",
+  { timeout: 35_000 },
+  () => {
+    it("詳細欄で打ってすぐ中央を開いても、打った文を残す", async () => {
+      const detail = openDetail(seed());
+      await type(detail.editor, "[D]");
+      const { pane, editor } = openCentral();
+      // 中央は詳細欄の下書きを保存させてから読む。
+      await waitEditor(editor, "start.[D]");
+      await type(editor()!, "[C]");
+      await saveCentral();
+      await waitFor(() => expect(saved()).toBe("start.[D][C]"));
+      await waitEditor(() => detail.editor, "start.[D][C]");
+      expect(h.toasts).toEqual([]);
+      pane.unmount();
+    });
+
+    it("中央が詳細欄の保存を待つ間に欄が作り直されても、打った文を残す", async () => {
+      const stale = seed();
+      const first = openDetail(stale);
+      let open!: () => void;
+      h.gate = new Promise<void>((resolve) => (open = resolve));
+      await type(first.editor, "[D]");
+      const { pane, editor } = openCentral();
+      await sleep(100);
+      // 年表の一覧の読み直しで、待っている欄が外れて作り直される。
+      first.view.unmount();
+      const second = openDetail(stale);
+      expect(second.editor.isEditable).toBe(false);
+      await act(async () => {
+        open();
+      });
+      await waitEditor(editor, "start.[D]");
+      pane.unmount();
+      await waitFor(
+        () => expect(detailEditor(second.view).isEditable).toBe(true),
+        { timeout: 8_000 },
+      );
+      expect(detailEditor(second.view).state.doc.textContent).toBe("start.[D]");
+      expect(saved()).toBe("start.[D]");
+    });
+
+    it("中央で開いている間は、詳細欄の本文は読むだけで保存しない", async () => {
+      const detail = openDetail(seed());
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await waitFor(() => expect(detail.editor.isEditable).toBe(false));
+      expect(notice(detail.view)).not.toBeNull();
+      await type(editor()!, "[C]");
+      await waitEditor(() => detail.editor, "start.[C]");
+      // 読むだけの欄に別の経路で文が入っても、詳細欄は保存しない。
+      await type(detail.editor, "[X]");
+      await saveCentral();
+      await sleep(2_300);
+      expect(h.saves).toEqual(["start.[C]"]);
+      pane.unmount();
+    });
+
+    it("中央が登録した時点で、再描画を待たずに入力を止める", async () => {
+      const detail = openDetail(seed());
+      expect(detail.editor.isEditable).toBe(true);
+      const claim = claimCenterBody("chronicle-event", EVENT_ID);
+      expect(detail.editor.isEditable).toBe(false);
+      act(() => claim.release());
+      await waitFor(() => expect(detail.editor.isEditable).toBe(true));
+    });
+
+    it("中央で開いている間に題が保存されても、中央の本文の保存が通る", async () => {
+      openDetail(seed());
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "[C]");
+      // 年表のパネルは、本文を含まない保存を「本文なし」の版として知らせる。
+      const baseVersion = Number(h.row!.version);
+      const result = await uiUpdateEvent(
+        { eventId: EVENT_ID, title: "renamed", baseVersion },
+        { suppressDocumentNotification: true },
+      );
+      act(() => {
+        announcePersistedBinding(
+          { kind: "chronicle-event", id: EVENT_ID },
+          createEditorInstanceId("panel"),
+          {
+            kind: "chronicle-event",
+            id: EVENT_ID,
+            loadedVersion: result.version,
+          },
+          undefined,
+          undefined,
+          baseVersion,
+        );
+      });
+      await saveCentral();
+      await waitFor(() => expect(saved()).toBe("start.[C]"));
+      expect(h.row!.title).toBe("renamed");
+      pane.unmount();
+    });
+
+    it("中央を閉じた後は、保存先から読み直してから編集できる", async () => {
+      const detail = openDetail(seed());
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "[C]");
+      await saveCentral();
+      await waitFor(() => expect(saved()).toBe("start.[C]"));
+      pane.unmount();
+      await waitFor(
+        () => expect(detailEditor(detail.view).isEditable).toBe(true),
+        { timeout: 8_000 },
+      );
+      expect(notice(detail.view)).toBeNull();
+      expect(detailEditor(detail.view).state.doc.textContent).toBe("start.[C]");
+      await type(detailEditor(detail.view), "[D]");
+      await waitFor(() => expect(saved()).toBe("start.[C][D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it.each([
+      ["閉じる", false],
+      // 閉じる時の保存と通知が無いので、欄は読み直しだけで版を知る。
+      ["保存せずに閉じる", true],
+    ])(
+      "中央が開いている間に作り直された欄は、中央を%s後に保存先の本文と版を持つ",
+      async (_label, discard) => {
+        const stale = seed();
+        const { pane, editor } = openCentral();
+        await waitEditor(editor, "start.");
+        await type(editor()!, "[C]");
+        await saveCentral();
+        await waitFor(() => expect(saved()).toBe("start.[C]"));
+        // 残った自動保存が後から通知を出すと、版は通知で追いつく。出し切ってから。
+        await sleep(2_300);
+        // 年表の一覧の読み直しで欄が作り直される。渡る行は古いかもしれない。
+        const detail = openDetail(stale);
+        expect(detail.editor.isEditable).toBe(false);
+        if (discard) {
+          act(() => {
+            discardDocumentInGroup(EVENT_ID, 0);
+          });
+        }
+        pane.unmount();
+        await waitFor(
+          () => expect(detailEditor(detail.view).isEditable).toBe(true),
+          { timeout: 8_000 },
+        );
+        expect(detailEditor(detail.view).state.doc.textContent).toBe(
+          "start.[C]",
+        );
+        await type(detailEditor(detail.view), "[D]");
+        await waitFor(() => expect(saved()).toBe("start.[C][D]"), {
+          timeout: 8_000,
+        });
+      },
+    );
+
+    it("「保存せずに閉じる」で捨てた文は、詳細欄に残らず、保存もされない", async () => {
+      const detail = openDetail(seed());
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "[X]");
+      await waitEditor(() => detail.editor, "start.[X]");
+      act(() => {
+        discardDocumentInGroup(EVENT_ID, 0);
+      });
+      pane.unmount();
+      await waitFor(
+        () => expect(detailEditor(detail.view).isEditable).toBe(true),
+        { timeout: 8_000 },
+      );
+      expect(detailEditor(detail.view).state.doc.textContent).toBe("start.");
+      await type(detailEditor(detail.view), "[D]");
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+      expect(h.saves).toEqual(["start.[D]"]);
+    });
+
+    it("詳細欄の保存に失敗した時は、中央は読まず、打った文は詳細欄に残る", async () => {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      const { pane, editor } = openCentral();
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+      expect(editor()?.state.doc.textContent ?? "").toBe("");
+      await waitFor(() => expect(detail.editor.isEditable).toBe(true));
+      expect(detail.editor.state.doc.textContent).toBe("start.[D]");
+      expect(saved()).toBe("start.");
+      h.failBody = false;
+      pane.unmount();
+    });
+
+    it("外れた詳細欄の失敗下書きを再保存してから中央を開く", async () => {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      expect(saved()).toBe("start.");
+      h.failBody = false;
+
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.[D]");
+      expect(saved()).toBe("start.[D]");
+      pane.unmount();
+    });
+
+    it("失敗が続く間は中央を開かず通知し、回復の読み上げもしない", async () => {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+      const { pane, editor } = openCentral();
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+      expect(editor()?.state.doc.textContent ?? "").toBe("");
+      expect(getAnnouncerState().polite).not.toContain(
+        i18next.t("autoSave.recovered"),
+      );
+      expect(saved()).toBe("start.");
+      pane.unmount();
+    });
+
+    it("再作成された欄の新しい本文を残し、古い下書きの全 flush は拒否する", async () => {
+      const event = seed();
+      const detail = openDetail(event);
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+      h.failBody = false;
+      const recreated = openDetail(h.row as unknown as EventRow);
+      await type(recreated.editor, "[E]");
+      await waitFor(() => expect(saved()).toBe("start.[E]"), {
+        timeout: 8_000,
+      });
+      await expect(flushAllAutoSaves()).rejects.toThrow();
+      expect(saved()).toBe("start.[E]");
+    });
+
+    it("保存先の題だけ変わり版が進んだ場合は、外れた本文の下書きを保存する", async () => {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      expect(saved()).toBe("start.");
+
+      await uiUpdateEvent(
+        { eventId: EVENT_ID, title: "名前変更", baseVersion: 0 },
+        { suppressDocumentNotification: true },
+      );
+      expect(h.row!.version).toBe(1);
+      expect(saved()).toBe("start.");
+      h.failBody = false;
+      await flushAllAutoSaves();
+      expect(saved()).toBe("start.[D]");
+      expect(h.row!.title).toBe("名前変更");
+    });
+
+    it("外部編集の競合が残る下書きがある時は、中央は読まない", async () => {
+      const detail = openDetail(seed());
+      await type(detail.editor, "[D]");
+      pushOutsideWrite("outside.");
+      const { pane, editor } = openCentral();
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+      expect(editor()?.state.doc.textContent ?? "").toBe("");
+      expect(detail.editor.state.doc.textContent).toBe("start.[D]");
+      expect(saved()).toBe("outside.");
+      pane.unmount();
+    });
+
+    it("「自分の版を残す」の後の保存が失敗して外れた下書きは、後で保存できる", async () => {
+      const detail = openDetail(seed());
+      await type(detail.editor, "[D]");
+      pushOutsideWrite("outside.");
+      h.failBody = true;
+      await act(async () => {
+        fireEvent.click(
+          detail.view.container.querySelector(
+            '[data-testid="external-edit-keep"]',
+          ) as HTMLButtonElement,
+        );
+      });
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      detail.view.unmount();
+      await sleep(40);
+      h.failBody = false;
+
+      await flushAllAutoSaves();
+
+      expect(saved()).toBe("start.[D]");
+    });
+
+    it("未編集で「自分の版を残す」を選び、後で打って失敗した下書きも保存できる", async () => {
+      const detail = openDetail(seed());
+      pushOutsideWrite("outside.");
+      await act(async () => {
+        fireEvent.click(
+          detail.view.container.querySelector(
+            '[data-testid="external-edit-keep"]',
+          ) as HTMLButtonElement,
+        );
+      });
+      await waitFor(() =>
+        expect(useExternalWriteStore.getState().conflicts).toEqual([]),
+      );
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      h.failBody = false;
+
+      await flushAllAutoSaves();
+
+      expect(saved()).toBe("start.[D]");
+    });
+
+    async function failedThenRecreated() {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      const recreated = openDetail(h.row as unknown as EventRow);
+      await type(recreated.editor, "[E]");
+      h.attempts.length = 0;
+    }
+
+    it("開き直した欄の保存が済むまで、外れた下書きを保存し直さない", async () => {
+      await failedThenRecreated();
+      h.failBody = false;
+      let release!: () => void;
+      h.gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+
+      const { pane } = openCentral();
+      await waitFor(() => expect(h.attempts.length).toBeGreaterThan(0));
+      await sleep(80);
+      expect(h.attempts).toEqual(["start.[E]"]);
+
+      h.gate = null;
+      await act(async () => release());
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+      expect(saved()).toBe("start.[E]");
+      pane.unmount();
+    });
+
+    it("開き直した欄の保存が失敗した時は、外れた下書きを保存し直さない", async () => {
+      await failedThenRecreated();
+
+      const { pane } = openCentral();
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+
+      expect(h.attempts).toEqual(["start.[E]"]);
+      pane.unmount();
+    });
+
+    it("詳細欄の帯の「自分の版を残す」は、中央の本文を残す", async () => {
+      const detail = openDetail(seed());
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "[C]");
+      pushOutsideWrite("outside.");
+      const keep = detail.view.container.querySelector(
+        '[data-testid="external-edit-keep"]',
+      ) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(keep);
+      });
+      await waitFor(
+        () => expect(useExternalWriteStore.getState().conflicts).toEqual([]),
+        { timeout: 8_000 },
+      );
+      await saveCentral();
+      await waitFor(() => expect(saved()).toBe("start.[C]"), {
+        timeout: 8_000,
+      });
+      pane.unmount();
+    });
+
+    it("中央が読んだ後は、詳細欄に残った本文の予約を書かない", async () => {
+      const detail = openDetail(seed());
+      await type(detail.editor, "[D]");
+      const claim = claimCenterBody("chronicle-event", EVENT_ID);
+      act(() => claim.takeOver());
+      await sleep(2_400);
+      expect(h.saves).toEqual([]);
+      act(() => claim.release());
+    });
+  },
+);
