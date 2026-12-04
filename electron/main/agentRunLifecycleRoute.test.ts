@@ -591,7 +591,10 @@ describe("agent_run_notify route", () => {
     pending.resolve(undefined);
     await Promise.all([first, last]);
     await vi.advanceTimersByTimeAsync(0);
-    expect(deleteEntry).toHaveBeenCalledExactlyOnceWith(queueKey);
+    // Map の delete は試験の実行環境などの無関係な呼び出しも数えるので、この鍵の分だけを見る。
+    expect(
+      deleteEntry.mock.calls.filter(([entry]) => entry === queueKey),
+    ).toHaveLength(1);
   });
 
   it.each(["workspace", "caller"] as const)(
