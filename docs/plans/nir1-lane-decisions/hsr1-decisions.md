@@ -189,9 +189,12 @@ schema 47〜51 で増えた表に、場面の id が残りうる列がある（�
 
 - 事実：起案の戻す手がかり (e) は、削除の記録として `tree.node.delete` を指定している。変更の記録を持つ公開版
   （v0.4.6 から）は、domain `grid` の `node.delete`（`rootId`・`deletedIds`。フォルダを消した時は中の node の id も
-  `deletedIds` に入る）と `scene.delete`（`id`）を書き、`tree.node.delete` を書かない。v0.4.6、v0.5.0、v0.7.0、
-  v0.10.0、v0.10.4、v1.0.0、v2.0.1、v2.0.5、v2.0.10 の tag の source で確かめた。現行の書き手は
-  `tree.node.delete`（画面からの削除の payload は `id`）。
+  `deletedIds` に入る）と `scene.delete`（`id`）を書き、`tree.node.delete` を書かない。名前は v0.4.6 から v2.0.10 までの
+  24 の tag の source で、payload の key はそのうち v0.4.6、v0.5.0、v0.7.0、v0.10.0、v0.10.4、v1.0.0、v2.0.1、v2.0.5、
+  v2.0.10 で確かめた。現行の書き手は `tree.node.delete`（画面からの削除の payload は `id`）。
+- 事実：公開版の取り消しの記録（`undo_journal`）は、場面の削除では書かれない（v2.0.10 の書き手の対象は codex・出来事・
+  伏線・断片）。含めない場合、公開版で消した場面の id が残る手がかりは、行そのもの、ゴミ箱、スナップショット、
+  状態の控えになる。
 - 判断：起案の意図（削除の記録を手がかりにする）に当たるとして、3 つの名前を読み、`rootId` も候補にする。
   読むのは同じ作品の変更の記録だけで、保存済みの hash と一致した id だけを書く。書く列は増えない。
   記録を読む CTE は `MATERIALIZED` にして、走査を作品ごとに 1 回にする。

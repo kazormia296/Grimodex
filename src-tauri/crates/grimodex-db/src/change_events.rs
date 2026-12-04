@@ -501,7 +501,7 @@ const SCENE_REF_UNDO_CANDIDATES: &str = "WITH journal AS MATERIALIZED (
         AND json_type(CASE WHEN n.type = 'object' THEN n.value END, '$.id') = 'text'";
 
 // `node.delete` and `scene.delete` are the names published releases wrote
-// (DR-HSR-14); `deletions` is materialized so the journal is scanned once.
+// (DR-HSR-14); `deletions` is materialized so `change_events` is scanned once.
 const SCENE_REF_PROJECT_POOL: &str =
     "WITH deletions AS MATERIALIZED (
          SELECT CASE WHEN json_valid(payload) THEN payload END AS body
