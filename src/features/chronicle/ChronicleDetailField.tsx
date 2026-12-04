@@ -12,6 +12,8 @@ import { CodexContentEditor } from "@/features/codex/components/CodexContentEdit
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useAutoSave } from "@/hooks/useAutoSave";
+import { useDetachedDraft } from "@/hooks/detachedDrafts";
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import type { EventRow } from "./api";
 import {
   createEditorInstanceId,
@@ -33,6 +35,7 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "./api";
 import { useCenterBodyHandoff } from "@/features/codex/components/useCenterBodyHandoff";
 import {
+  isCenterBodyClaimed,
   isCenterBodyTakenOver,
   registerDetailBodySave,
 } from "@/features/editor/centerBodyClaims";
@@ -80,6 +83,8 @@ export function ChronicleDetailField({
   // 下書きの土台：読んだ詳細か、最後に保存した詳細。
   const savedDetailRef = useRef(event.detail ?? "");
   const retiredRef = useRef(false);
+  /** 戻した下書きを、まだ 1 回も保存していない（保存先と比べてから書く）。 */
+  const verifyBaseRef = useRef(false);
   const loadedVersionRef = useRef(event.version);
   const detailDirtyRef = useRef(false);
   const editGenerationRef = useRef(0);
@@ -110,6 +115,7 @@ export function ChronicleDetailField({
       contentRef.current = detail ?? "";
       savedDetailRef.current = detail ?? "";
       detailDirtyRef.current = false;
+      verifyBaseRef.current = false;
       setReloadToken((token) => token + 1);
       useEditorSessionStore
         .getState()
@@ -197,9 +203,10 @@ export function ChronicleDetailField({
       const saveGeneration = editGenerationRef.current;
       const detail = contentRef.current;
       const baseVersion = loadedVersionRef.current;
-      // 欄が外れた後のやり直しは、土台の詳細が変わっていたら書かない。パネルは版を
-      // 大きい方で書くので、版の衝突では新しい詳細への上書きが止まらない。
-      if (retiredRef.current) {
+      // 欄が外れた後のやり直しと、戻した下書きの最初の保存は、土台の詳細が変わって
+      // いたら書かない。パネルは版を大きい方で書くので、版の衝突では新しい詳細への
+      // 上書きが止まらない。
+      if (retiredRef.current || verifyBaseRef.current) {
         const latest = await getEvent(getCurrentProjectId(), event.id);
         if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
         const currentDetail = latest.detail ?? "";
@@ -207,8 +214,21 @@ export function ChronicleDetailField({
           currentDetail !== savedDetailRef.current &&
           currentDetail !== detail
         ) {
-          throw new Error(
-            "Chronicle detail changed while its editor was detached",
+          if (retiredRef.current) {
+            throw new Error(
+              "Chronicle detail changed while its editor was detached",
+            );
+          }
+          // 出ている欄は帯で選んでもらう。
+          useExternalWriteStore.getState().pushConflict({
+            documentKey,
+            sceneId: event.id,
+            domain: "event",
+            opType: "event.update",
+            entityId: event.id,
+          });
+          throw new AlreadyNotifiedSaveError(
+            "Chronicle detail changed before its restored draft was saved",
           );
         }
       }
@@ -220,6 +240,7 @@ export function ChronicleDetailField({
           : await onPatchDetail(detail, baseVersion);
       loadedVersionRef.current = result.version;
       savedDetailRef.current = detail;
+      verifyBaseRef.current = false;
       announcePersistedBinding(documentKey, editorInstanceIdRef.current, {
         kind: "chronicle-event",
         id: event.id,
@@ -235,7 +256,7 @@ export function ChronicleDetailField({
     [documentKey, event.id, onPatchDetail],
   );
 
-  const { schedule, cancel, pause, resume, flush } = useAutoSave(save, 2000, {
+  const autoSave = useAutoSave(save, 2000, {
     detachedOwner: () => `chronicle-event:${event.id}`,
     onActivate: () => {
       retiredRef.current = false;
@@ -244,11 +265,27 @@ export function ChronicleDetailField({
       retiredRef.current = true;
     },
   });
+  const { schedule, cancel, pause, resume, flush } = autoSave;
 
   useEffect(() => {
     if (hasExternalConflict) pause();
     else resume();
   }, [hasExternalConflict, pause, resume]);
+
+  useDetachedDraft<string>(`chronicle-event:${event.id}:detail`, autoSave, {
+    read: () => ({ value: contentRef.current, base: savedDetailRef.current }),
+    canRestore: () => !isCenterBodyClaimed("chronicle-event", event.id),
+    isEdited: () => editGenerationRef.current > 0,
+    restore: (draft) => {
+      contentRef.current = draft.value;
+      savedDetailRef.current = draft.base;
+      verifyBaseRef.current = true;
+      setReloadToken((token) => token + 1);
+      markDirty();
+      schedule();
+      void flush().catch(() => {});
+    },
+  });
 
   const handleKeepMine = useCallback(async () => {
     const latest = await getEvent(getCurrentProjectId(), event.id);
