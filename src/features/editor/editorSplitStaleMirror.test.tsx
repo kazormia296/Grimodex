@@ -926,6 +926,74 @@ function BeatFields() {
 }
 
 describe("分割表示の同じ場面：版の古い側の live mirror", () => {
+  it("分割の反対側が読み込んでいる間の Grid の書込みは版を引き継がず、保存は Grid の分を消さない", async () => {
+    harness.autoSaveDelay = 60_000;
+    const { left, openRight } = await openSplit({ rightLater: true });
+    let release!: () => void;
+    harness.loadBarrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const requests = harness.loadRequests;
+    const opened = openRight();
+    await waitFor(() => expect(harness.loadRequests).toBeGreaterThan(requests));
+    const beats = gridBeats();
+    act(() => writeFromGrid(beats));
+    await act(async () => release());
+    await opened;
+
+    await typeInSingle(left, "[after-grid]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
+      JSON.stringify(beats),
+    );
+  }, 30_000);
+
+  it("打った文を残して追いつかない欄がある間は版を引き継がず、欄の文で Grid の分を上書きしない", async () => {
+    harness.autoSaveDelay = 60_000;
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(gridBeats());
+    await openSplit({ rightLater: true });
+    render(<BeatFields />);
+    await act(async () => {});
+    const field = harness.editors.at(-1)!;
+    const typeInField = (value: string) =>
+      act(async () => {
+        field.commands.focus("end");
+        field.commands.insertContent(value);
+      });
+    await typeInField("と打鍵");
+    // 読込みで置き場が古い列に戻り、打った文は欄にだけ残る。
+    await act(async () => {
+      useUnplacedBeatsStore.getState().setBeats(SCENE_ID, gridBeats(), "load");
+    });
+    let doc = "";
+    act(() => {
+      const store = useUnplacedBeatsStore.getState();
+      store.updateBeat(SCENE_ID, "grid-beat", {
+        content: [{ type: "text", text: "Grid の直し" }],
+      });
+      doc = JSON.stringify(store.getBeats(SCENE_ID));
+      harness.rows[SCENE_ID]!.unplacedBeatsDoc = doc;
+      harness.rows[SCENE_ID]!.version = 1;
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: doc,
+      });
+    });
+
+    await typeInField("続き");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(doc);
+  }, 30_000);
+
   it("通常表示で開いた欄は Grid の編集に追いつき、欄と本文に打って保存しても Grid の分が残る", async () => {
     harness.autoSaveDelay = 60_000;
     harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(gridBeats());
