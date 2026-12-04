@@ -133,6 +133,7 @@ async function checkGates(
       return "provider_unavailable";
     return unavailable();
   }
+  return { providerId: row.modelProviderId, endpointHash: row.endpointHash };
 }
 
 async function hasResponseAudit(
@@ -283,7 +284,7 @@ export async function resumeInterruptedRun(
           return { status: "conflict" };
         const before = await beforeResponse(reader, request, current);
         if (!before) return { status: "not_resumable" };
-        const blocked = await checkGates(
+        const gateBeforeClaim = await checkGates(
           request,
           reader,
           current.raw,
@@ -291,16 +292,16 @@ export async function resumeInterruptedRun(
           deps,
         );
         check();
-        if (blocked) {
+        if (typeof gateBeforeClaim === "string") {
           if (!replay) {
             const result = await reader.port.claim(claim, {
               kind: "blocked",
-              detail: blocked,
+              detail: gateBeforeClaim,
             });
             check();
             if (result !== null) return unavailable();
           }
-          return { status: "blocked", reason: blocked };
+          return { status: "blocked", reason: gateBeforeClaim };
         }
         if (!deps.backend) return unavailable();
         if (await hasResponseAudit(reader, request, current, deps.backend))
@@ -335,15 +336,15 @@ export async function resumeInterruptedRun(
               return { status: "not_resumable" };
             if (before.step !== reread.step || before.digest !== reread.digest)
               return unavailable();
-            const blockedAfterClaim = await checkGates(
+            const gateAfterClaim = await checkGates(
               request,
               reader,
               after.raw,
               gate,
               deps,
             );
-            if (blockedAfterClaim)
-              return { status: "blocked", reason: blockedAfterClaim };
+            if (typeof gateAfterClaim === "string")
+              return { status: "blocked", reason: gateAfterClaim };
             if (await hasResponseAudit(reader, request, after, deps.backend))
               return { status: "not_resumable" };
             checkpoint = reread;
@@ -352,7 +353,13 @@ export async function resumeInterruptedRun(
               return { status: "blocked", reason: "profile_egress" };
             // 第 2 段は台帳が空の回だけなので、失効集合も空になる。
             revokeAgentRunCapabilities(deps.capabilities, new Set());
-            reader.port.adoptResume(adoption, fingerprint, checkpoint, claimAt);
+            reader.port.adoptResume(
+              adoption,
+              fingerprint,
+              checkpoint,
+              claimAt,
+              gateAfterClaim,
+            );
             adopted = true;
           }
           const { origin, turn } = checkpoint.value;

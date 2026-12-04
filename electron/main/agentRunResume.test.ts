@@ -2,16 +2,47 @@ import { EventEmitter } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
-import type { NapiBackendLike } from "../shared/ipcContract.js";
+import {
+  IPC,
+  type Envelope,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { revokeAgentRunCapabilities } from "./agentRunResume.js";
 import { createAgentRunRecording } from "./agentRunRecording.js";
 import { createAgentRunStartBindingResolver } from "./agentRunStartBinding.js";
+import { registerIpcRouter } from "./ipc.js";
 
-const { getWindow } = vi.hoisted(() => ({ getWindow: vi.fn() }));
-vi.mock("./windows.js", () => ({ getWindow }));
+const { getWindow, handle } = vi.hoisted(() => ({
+  getWindow: vi.fn(),
+  handle:
+    vi.fn<
+      (
+        channel: string,
+        invoke: (
+          event: { sender: unknown },
+          cmd: string,
+          args: unknown,
+        ) => Promise<Envelope>,
+      ) => void
+    >(),
+}));
+vi.mock("electron", () => ({
+  BrowserWindow: { fromWebContents: () => null },
+  ipcMain: { handle },
+}));
+vi.mock("./shellCommands.js", () => ({
+  buildShellCommandHandlers: () => ({}),
+  registerShellBridgeHandlers: () => {},
+}));
+vi.mock("./windows.js", () => ({
+  getWindow,
+  openPanelWindow: vi.fn(),
+  focusPanelWindow: vi.fn(),
+  hasPanelWindow: vi.fn(),
+}));
 
 const request = {
   projectId: "project",
@@ -43,7 +74,7 @@ const initial = buildInitialAgentRunCheckpoint({
 const blockedClaim = { status: "blocked", reason: "license_restricted" };
 const running = { runId: "run", status: "running", version: 5 };
 
-async function fixture() {
+async function fixture(settings = { provider: "openai", model: "model" }) {
   let binding = "workspace-1";
   const sender = Object.assign(new EventEmitter(), {
     id: 7,
@@ -60,7 +91,6 @@ async function fixture() {
     isIssuedCallerIdentity: vi.fn((value: unknown) => value === identity),
     assertInvoke: vi.fn((_cmd: string) => {}),
   };
-  const settings = { provider: "openai", model: "model" };
   const getAiSettings = vi.fn(async () => JSON.stringify(settings));
   const resolveStartBinding = createAgentRunStartBindingResolver({
     getAiSettings,
@@ -252,6 +282,90 @@ async function fixture() {
 }
 
 afterEach(() => vi.useRealTimers());
+
+it.each(["chat_agent_main", "agent_research_subagent"])(
+  "再開後に同じ ID の URL が変わると %s の Native 送信を拒む",
+  async (pathId) => {
+    const endpoint = { id: "endpoint", baseUrl: "https://initial.example/v1" };
+    const settings = {
+      provider: "openai-compatible",
+      model: "model",
+      openaiCompatibleEndpoints: [endpoint],
+      activeOpenaiCompatibleEndpointId: endpoint.id,
+    };
+    const f = await fixture(settings);
+    await expect(f.resume()).resolves.toMatchObject({ status: "claimed" });
+    await expect(f.notify("resume_ack")).resolves.toEqual({
+      status: "recorded",
+    });
+
+    const sendAgentMessage = vi.fn(async (_args: unknown, _settings: unknown) =>
+      JSON.stringify({ blocks: [], stopReason: "end_turn" }),
+    );
+    handle.mockClear();
+    registerIpcRouter(
+      { ...f.deps.backend, sendAgentMessage },
+      {},
+      { ...f.deps.secrets, getApiKeyForRequest: () => null },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { enabled: true, recorder: f.recorder, lifecycle: f.lifecycle },
+    );
+    const invoke = handle.mock.calls.find(
+      ([channel]) => channel === IPC.invoke,
+    )![1];
+    const send = (operationId = request.operationId) =>
+      invoke({ sender: f.sender }, "send_agent_message", {
+        provider: settings.provider,
+        model: settings.model,
+        endpointId: endpoint.id,
+        messages: [{ role: "user", content: "作者の依頼" }],
+        tools: [],
+        chatMessageId: "assistant",
+        auditContext: {
+          expectedWorkspacePath: request.expectedWorkspacePath,
+          projectId: request.projectId,
+          operationId,
+          executionId: "execution",
+          parentExecutionId: null,
+          pathId,
+        },
+      });
+    f.backend.getAiSettings.mockClear();
+    const initialUrl = endpoint.baseUrl;
+    f.deps.secrets.resolveApiKeyForRequest.mockImplementationOnce(() => {
+      endpoint.baseUrl = "https://changed.example/v1";
+      return "キー";
+    });
+    await expect(send()).resolves.toMatchObject({ ok: true });
+    expect(f.backend.getAiSettings).toHaveBeenCalledOnce();
+    expect(sendAgentMessage.mock.calls[0][1]).toMatchObject({
+      openaiCompatibleEndpoints: [{ id: endpoint.id, baseUrl: initialUrl }],
+    });
+    sendAgentMessage.mockClear();
+    await expect(send()).resolves.toMatchObject({ ok: false });
+    expect(sendAgentMessage).not.toHaveBeenCalled();
+    await expect(
+      f.notify("closed", { word: "provider_error" }),
+    ).resolves.toEqual({
+      status: "recorded",
+    });
+    expect(f.row.status).toBe("interrupted");
+    await expect(send("通常の回")).resolves.toMatchObject({ ok: true });
+    expect(sendAgentMessage.mock.calls[0][1]).toMatchObject({
+      openaiCompatibleEndpoints: [endpoint],
+    });
+  },
+);
 
 it("再開は旧 operation を退役させ、同じ requestId を同じ operation にだけ再生する", async () => {
   const f = await fixture();

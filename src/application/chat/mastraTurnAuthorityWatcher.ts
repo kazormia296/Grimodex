@@ -5,7 +5,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { subscribeCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { SubscribeChatState } from "./chatStoreActionPorts";
 
-/** Called only by a Mastra turn. Its captured authority decides whether to stop. */
+/** Mastra と再開した Agent が使う。停止の判定は各 turn の権限に従う。 */
 export function watchMastraTurnAuthority(
   check: () => void,
   subscribeChat: SubscribeChatState,

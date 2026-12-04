@@ -651,40 +651,40 @@ export function withChatTurnAdmission(
   sendMessage: ChatState["sendMessage"],
   turnRuntime: ChatTurnRuntime,
 ): ChatState["sendMessage"] {
-  return async (content, commandInstruction, options) => {
-    const navigationAdmission = tryAcquireChatTurnAdmissionLease();
-    if (!navigationAdmission) return;
-    let admissionReleased = false;
-    const releaseNavigationAdmission = (): void => {
-      if (admissionReleased) return;
-      admissionReleased = true;
-      navigationAdmission.release();
-    };
-    try {
-      if (!canScheduleQuiescenceMutation()) return;
-      // A completed turn owns the next persistence position until its retry
-      // succeeds. Keep this gate outside trackTurn: a failed admission retry
-      // must remain sticky in the registry, not become a second settled turn
-      // failure.
-      if (turnRuntime.hasPendingCompletedTurnPersistence()) {
-        await turnRuntime.retryPendingCompletedTurns();
-      }
-      if (!canScheduleQuiescenceMutation()) return;
-      const admittedOptions = {
+  return (content, commandInstruction, options) =>
+    withAdmittedChatTurn(turnRuntime, (accepted) =>
+      sendMessage(content, commandInstruction, {
         ...options,
         _onAccepted: () => {
-          // `notifyAccepted` runs after turn placeholders/finalizers exist
-          // and immediately before transport starts. From this point a Scene
-          // transition can stop the turn and persist to captured authority.
-          releaseNavigationAdmission();
+          accepted();
           options?._onAccepted?.();
         },
-      };
-      return await turnRuntime.trackTurn(
-        sendMessage(content, commandInstruction, admittedOptions),
-      );
-    } finally {
-      releaseNavigationAdmission();
-    }
+      }),
+    );
+}
+
+export async function withAdmittedChatTurn<T>(
+  turnRuntime: ChatTurnRuntime,
+  run: (accepted: () => void) => Promise<T>,
+): Promise<T | undefined> {
+  const navigationAdmission = tryAcquireChatTurnAdmissionLease();
+  if (!navigationAdmission) return;
+  let admissionReleased = false;
+  const releaseNavigationAdmission = (): void => {
+    if (admissionReleased) return;
+    admissionReleased = true;
+    navigationAdmission.release();
   };
+  try {
+    if (!canScheduleQuiescenceMutation()) return;
+    // 保存の再試行が成功するまで完了済みの回が次の保存位置を持つ。
+    // 再試行の失敗は registry が追跡するため、trackTurn の外で待つ。
+    if (turnRuntime.hasPendingCompletedTurnPersistence()) {
+      await turnRuntime.retryPendingCompletedTurns();
+    }
+    if (!canScheduleQuiescenceMutation()) return;
+    return await turnRuntime.trackTurn(run(releaseNavigationAdmission));
+  } finally {
+    releaseNavigationAdmission();
+  }
 }

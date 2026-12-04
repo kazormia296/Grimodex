@@ -13540,7 +13540,8 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "resolvedToolProtocol",
         "send_agent_message",
       );
-      requireNativeAiAuditContext(a, "send_agent_message");
+      const audit = requireNativeAiAuditContext(a, "send_agent_message");
+      const assertResumeEndpoint = d.prepareLegacyAgentSend?.(audit);
       const sendAgentMessage = requireNapiMethod(
         b,
         b.sendAgentMessage,
@@ -13553,6 +13554,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "send_agent_message",
         true,
       );
+      assertResumeEndpoint?.(settings, a);
       const response = parseWire(await sendAgentMessage(a, settings, apiKey));
       let authorityArgs = a;
       if (d.recordLegacyAgentResponse) {
@@ -13961,6 +13963,9 @@ export interface DispatchDeps {
    * 呼出元以外のZustand storeにも即時反映するために使う。
    */
   broadcast?: (channel: string, payload: unknown) => void;
+  prepareLegacyAgentSend?: (
+    audit: CommandArgs,
+  ) => ((settings: unknown, args: CommandArgs) => void) | undefined;
   /** Only the legacy send records before Main considers issuing tool capabilities. */
   recordLegacyAgentResponse?: (
     args: CommandArgs,
