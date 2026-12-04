@@ -186,6 +186,26 @@ describe("CW typed writers in the restricted generic-SQL shape", () => {
     ).toEqual([10_000, 45]);
   });
 
+  it("確認した履歴の削除を固定した workspace と会話に送る", async () => {
+    const payload = {
+      expectedWorkspacePath: WORKSPACE.path,
+      projectId: "default-project",
+      sessionId: "s1",
+      messageIds: ["m3", "m4"],
+    };
+    setCurrentWorkspaceIdentity({ path: "/workspaces/other", openRevision: 4 });
+    await deleteMessages(payload.messageIds, {
+      expectedWorkspacePath: payload.expectedWorkspacePath,
+      projectId: payload.projectId,
+      sessionId: payload.sessionId,
+    });
+    expect(invokeMock.mock.calls).toEqual([
+      ["chat_messages_delete", { payload }],
+    ]);
+    await legacySql("DELETE FROM chat_messages WHERE id IN ('m3', 'm4')");
+    expect(await dump(typed)).toEqual(await dump(legacy));
+  });
+
   it("deletes one message; an unknown id writes nothing, as the legacy DELETE matched nothing", async () => {
     await deleteMessage("m2");
     await deleteMessage("missing");

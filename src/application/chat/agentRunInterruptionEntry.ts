@@ -15,12 +15,14 @@ import {
   isSessionMutationAuthorityCurrent,
 } from "./chatSessionAuthority";
 import type { ChatState } from "./chatStoreTypes";
+import type { ChatMessage } from "@/features/chat/chatTypes";
 
 export type AgentRunEntry =
   | "send"
   | "regenerate"
   | "continue"
   | "deleteReply"
+  | "historyCut"
   | "adopt"
   | "discard";
 
@@ -65,6 +67,15 @@ export type AgentRunEntryAuthority = ReturnType<
   typeof captureAgentRunEntryAuthority
 >;
 
+export interface AgentRunHistoryCut {
+  messageId: string;
+  isCurrent: () => boolean;
+  canEdit?: () => Promise<boolean>;
+  prepareDraft?: () => boolean;
+  onReplayMessages: (messages: ChatMessage[]) => void;
+  proceed: () => Promise<void>;
+}
+
 let gate: typeof import("./agentRunInterruptionGate") | undefined;
 let loadingGate: Promise<NonNullable<typeof gate>> | undefined;
 
@@ -106,4 +117,13 @@ export function checkAgentRunDeletion(
       .catch(() => null);
   }
   return "";
+}
+
+export async function runAgentRunHistoryCut(
+  authority: AgentRunEntryAuthority,
+  cut: AgentRunHistoryCut,
+): Promise<void> {
+  const module =
+    gate ?? (await loadAgentRunInterruptionGate().catch(() => null));
+  await module?.checkSelectedRun("historyCut", authority, cut.isCurrent, cut);
 }

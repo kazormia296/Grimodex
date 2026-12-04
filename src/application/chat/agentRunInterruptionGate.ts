@@ -11,6 +11,7 @@ import { ensureAgentRunInterruptTranslations } from "./agentRunInterruptTranslat
 import type {
   AgentRunEntry,
   AgentRunEntryAuthority,
+  AgentRunHistoryCut,
 } from "./agentRunInterruptionEntry";
 import { useAgentRunInterruptionStore } from "./agentRunInterruptionStore";
 export { observeInterruptedRuns } from "./agentRunInterruptionStore";
@@ -22,14 +23,31 @@ export function checkSelectedRun(
   entry: AgentRunEntry,
   { isCurrent, projectId, sessionId, workspace }: AgentRunEntryAuthority,
   targetIsCurrent: () => boolean,
+  cut?: AgentRunHistoryCut,
 ): true | Promise<boolean> {
   const store = useAgentRunInterruptionStore;
   const { selection, byConversation, saving, isIdle } = store.getState();
   const canProceed = () => isCurrent() && targetIsCurrent();
   if (checking || saving || !canProceed()) return Promise.resolve(false);
-  if (!workspace || !projectId || !sessionId) {
-    return entry === "discard" ? Promise.resolve(false) : true;
-  }
+  const pass = (statusIsCurrent = () => true) => {
+    if (!cut) return entry === "discard" ? Promise.resolve(false) : true;
+    checking = true;
+    return (async () => {
+      if (cut.canEdit && !(await cut.canEdit())) return false;
+      if (
+        !canProceed() ||
+        !isIdle() ||
+        store.getState().saving ||
+        !statusIsCurrent()
+      )
+        return false;
+      await cut.proceed();
+      return true;
+    })().finally(() => {
+      checking = false;
+    });
+  };
+  if (!workspace || !projectId || !sessionId) return pass();
   if (
     !selection ||
     selection.request.projectId !== projectId ||
@@ -38,24 +56,39 @@ export function checkSelectedRun(
     return Promise.resolve(false);
   }
   const cached = byConversation.get(selection.key);
-  if (
-    cached === "none" ||
-    (typeof cached === "object" && cached.phase === "waiting_for_recovery")
-  ) {
-    return entry === "discard" ? Promise.resolve(false) : true;
-  }
+  const passKnownStatus = (status: typeof cached) => {
+    const selected = store.getState().selection;
+    return pass(
+      () =>
+        store.getState().selection === selected &&
+        store.getState().byConversation.get(selection.key) === status,
+    );
+  };
+  const waitingForRecovery =
+    typeof cached === "object" && cached.phase === "waiting_for_recovery";
+  if (cached === "none" || (waitingForRecovery && !cut))
+    return passKnownStatus(cached);
 
   const sameSelection = () =>
     store.getState().selection === selection && canProceed();
   checking = true;
   return (async () => {
     const run =
-      typeof cached === "object" ? cached : await store.getState().refresh();
+      typeof cached === "object" && !waitingForRecovery
+        ? cached
+        : await store.getState().refresh();
     if (!canProceed() || store.getState().selection?.key !== selection.key)
       return false;
     if (run === undefined && !sameSelection()) return false;
-    if (typeof run !== "object" || run.phase === "waiting_for_recovery")
-      return entry !== "discard";
+    if (typeof run !== "object" || run.phase === "waiting_for_recovery") {
+      if (!cut) return entry !== "discard";
+      if (run !== "none" && typeof run !== "object") {
+        ensureAgentRunInterruptTranslations();
+        toast.error(i18next.t("agentRunInterrupt.historyCutUnverified"));
+        return false;
+      }
+      return await passKnownStatus(run);
+    }
     if (!sameSelection() || !isIdle() || store.getState().saving) return false;
 
     const matchesRun = () => {
@@ -66,7 +99,8 @@ export function checkSelectedRun(
         current.runId === run.runId &&
         current.version === run.version &&
         current.phase === run.phase &&
-        current.contentAvailable === run.contentAvailable
+        current.contentAvailable === run.contentAvailable &&
+        (!cut || current.userMessageComplete === run.userMessageComplete)
       );
     };
     const savingStoppedTurn = run.phase === "waiting_for_save_replay";
@@ -74,6 +108,9 @@ export function checkSelectedRun(
       entry,
       savingStoppedTurn,
       savesRequest: run.contentAvailable,
+      ...(cut && !savingStoppedTurn
+        ? { losesRequest: run.userMessageComplete !== true }
+        : {}),
     });
     const { request } = getAgentRunDiscardConfirmStore().getState();
     const cancelIfStale = () => {
@@ -90,16 +127,30 @@ export function checkSelectedRun(
       unsubscribeLease();
     }
 
-    const result = await store.getState().retrySave(selection, run, canProceed);
-    if (result === "profile_restricted" || result === false) {
+    if (cut && (!matchesRun() || !isIdle())) return false;
+    const result = await store
+      .getState()
+      .retrySave(selection, run, canProceed, cut);
+    if (
+      result === "profile_restricted" ||
+      result === false ||
+      result === "cut_not_allowed" ||
+      result === "cut_conflict"
+    ) {
       ensureAgentRunInterruptTranslations();
       toast.error(
         i18next.t(
           result === "profile_restricted"
             ? "agentRunInterrupt.saveReplayProfileRestricted"
-            : savingStoppedTurn
-              ? "agentRunInterrupt.saveReplayFailed"
-              : "agentRunInterrupt.discardFailed",
+            : result === "cut_not_allowed"
+              ? "agentRunInterrupt.historyCutNotAllowed"
+              : result === "cut_conflict"
+                ? "agentRunInterrupt.historyCutConflict"
+                : savingStoppedTurn
+                  ? "agentRunInterrupt.saveReplayFailed"
+                  : cut
+                    ? "agentRunInterrupt.historyCutUnverified"
+                    : "agentRunInterrupt.discardFailed",
         ),
       );
     }
