@@ -219,14 +219,17 @@ schema 47〜51 で増えた表に、場面の id が残りうる列がある（�
 
 ### DR-HSR-15：場面の id の控えを読む所と、読まない所
 
-- 控えは `queryEvents.ts` の `hashedSceneId()`（`coalesce(scene_id, scene_ref)`）の中だけで読む。Drizzle には宣言しない（起案 H4 の (B)）。
+- 控えを読む式は `coalesce(scene_id, scene_ref)` で、`queryEvents.ts` の `hashedSceneId()` と、監査の書き出し（`legacyEvidence.ts`）の
+  2 か所に置く。Drizzle には宣言しない（起案 H4 の (B)）。2 か所の式が同じことは試験で固定する。
+- 起案 H4 の「1 つの関数に入れて読み手が使う」との差：監査の側が `queryEvents.ts` を読むと、その module が共有の chunk に分かれ、
+  起動時の依存の一覧が増える（`index.js` が raw +37 byte。CI の起動時 JS の上限を gzip で 31 byte 超えた）。Rollup は module を
+  複製しないので、式を 2 か所に書く。上限は変えない。
 - 使うのは、タイムラプスの読み込み（`loadProjectChangeEvents`。既定は `"hashed"`）と、AI の監査の書き出し（`change_events.jsonl` の `sceneId`）。
   キー名と順は変えず、控えの列は出さない。chain.json の組立ては変えず、渡す側が `"hashed"` の値を渡す。
 - `externalWriteFeed` の読みは写像しない（起案 H4）。`loadSceneChangeEvents` は呼び手が無いので変えない。呼び手を足す前に引き方を決める。
 - 画面の汎用の SQL で閉じているのは `change_events.payload` で、`scene_ref` は読める（Rust の試験
   `renderer_can_read_but_cannot_write_change_event_scene_ref`）。読みの振り分けの区分は変わらない。
 - Web 側の模擬の保存済み DB には、列と trigger を足す（DR-HSR-10 の残りの点）。既存の行は埋め戻さない。
-- 起動時 JS：`73cf1cca5` と比べて raw +37 byte、gzip −75 byte。上限内で、module は分けない。
 
 ### DR-HSR-16：再生が失敗した frame は、直前に描いた画面を保つ
 

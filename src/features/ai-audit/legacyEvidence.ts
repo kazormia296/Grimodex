@@ -10,7 +10,6 @@ import {
 import { alias } from "drizzle-orm/sqlite-core";
 
 import { db } from "@/db/client";
-import { hashedSceneId } from "@/features/timelapse/queryEvents";
 import {
   abComparisonRuns,
   abComparisons,
@@ -857,7 +856,12 @@ const DRIZZLE_LEGACY_EVIDENCE_QUERY_SOURCE: LegacyEvidenceQuerySource = {
         const rows = await db
           .select({
             ...getTableColumns(changeEvents),
-            sceneId: hashedSceneId(),
+            // Same expression as `hashedSceneId()` in timelapse/queryEvents.
+            // Importing it would split that module into a shared chunk and
+            // grow the startup graph.
+            sceneId: sql<
+              string | null
+            >`coalesce(${changeEvents.sceneId}, change_events.scene_ref)`,
           })
           .from(changeEvents)
           .where(eq(changeEvents.projectId, projectId));

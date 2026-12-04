@@ -27,8 +27,22 @@ describe("scene_ref source boundary", () => {
       .sort();
 
     expect(references).toEqual([
+      "src/features/ai-audit/legacyEvidence.ts",
       "src/features/timelapse/queryEvents.ts",
       "src/lib/browser-mock.ts",
     ]);
+  });
+
+  it("reads the hash input with the same expression in both readers", () => {
+    const expression =
+      /`coalesce\(\$\{changeEvents\.sceneId\}, change_events\.scene_ref\)`/;
+    for (const file of [
+      "src/features/ai-audit/legacyEvidence.ts",
+      "src/features/timelapse/queryEvents.ts",
+    ]) {
+      expect(readFileSync(join(process.cwd(), file), "utf8")).toMatch(
+        expression,
+      );
+    }
   });
 });
