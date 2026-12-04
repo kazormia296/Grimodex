@@ -17,6 +17,7 @@ import {
 import { hasPendingSessionMutations } from "./chatSessionAuthority";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
+import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import type { AgentRunHistoryCut } from "./agentRunInterruptionEntry";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -43,6 +44,10 @@ interface AgentRunInterruptionState {
   saving: boolean;
   refresh: () => Promise<InterruptionStatus | undefined> | undefined;
   isIdle: () => boolean;
+  resume: (
+    selection: InterruptedConversation,
+    run: AgentRunInterruptedStatus,
+  ) => Promise<void>;
   retrySave: (
     selection: InterruptedConversation,
     run: AgentRunInterruptedStatus,
@@ -64,16 +69,27 @@ export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
     saving: false,
     refresh: () => undefined,
     isIdle: () => false,
+    resume: async () => {},
     retrySave: async () => undefined,
   }),
 );
 
-export function observeInterruptedRuns({
-  get,
-  set,
-  subscribe,
-  turnRuntime,
-}: ChatTurnStorePorts & { turnRuntime: ChatTurnRuntime }) {
+export function observeInterruptedRuns(
+  {
+    get,
+    set,
+    subscribe,
+    turnRuntime,
+  }: ChatTurnStorePorts & { turnRuntime: ChatTurnRuntime },
+  resumePorts?: {
+    userQuestionRuntime: ChatUserQuestionRuntime;
+    dependencies: import("./chatAgentResumeStoreActions").ChatAgentResumeDependencies;
+    load: () => Promise<typeof import("./chatAgentResumeStoreActions")>;
+    admit: <T>(
+      run: (accepted: () => void) => Promise<T>,
+    ) => Promise<T | undefined>;
+  },
+) {
   let workspace = getCurrentWorkspaceIdentity();
   let inFlight: Promise<InterruptionStatus | undefined> | null = null;
   let stopReplay: (() => void) | undefined;
@@ -114,6 +130,80 @@ export function observeInterruptedRuns({
   useAgentRunInterruptionStore.setState({
     refresh,
     isIdle,
+    async resume(selection, run) {
+      if (!resumePorts) return;
+      const sameConversation = () =>
+        isCurrentWorkspaceIdentity(selection.workspace) &&
+        getLoadedProjectId() === selection.request.projectId &&
+        get().activeSessionId === selection.request.chatSessionId &&
+        !get().isLoadingMessages;
+      const canClaim = () =>
+        sameConversation() &&
+        !isWriteRestrictedByLicense() &&
+        canScheduleQuiescenceMutation() &&
+        !get().isStreaming &&
+        !turnRuntime.coordinator.current() &&
+        !hasPendingSessionMutations() &&
+        run.phase === "resumable" &&
+        isSelectedInterruptedRun(selection, run.runId, run.version);
+      if (
+        useAgentRunInterruptionStore.getState().saving ||
+        !isIdle() ||
+        !canClaim()
+      )
+        return;
+
+      // 読込中の Stop も既存の送信準備の取消で拾う。
+      const preflight = turnRuntime.claimSendPreflight(selection.key);
+      if (!preflight) return;
+      useAgentRunInterruptionStore.setState({ saving: true });
+      const refreshCurrent = () => {
+        if (!sameConversation()) return;
+        inFlight = null;
+        return refresh();
+      };
+      let attempted = false;
+      try {
+        const result = await resumePorts.admit(async (accepted) => {
+          const { resumeAgentRun } = await resumePorts.load();
+          if (!turnRuntime.isSendPreflightCurrent(preflight) || !canClaim())
+            return;
+          attempted = true;
+          return resumeAgentRun(
+            {
+              get,
+              set,
+              subscribe,
+              turnRuntime,
+              userQuestionRuntime: resumePorts.userQuestionRuntime,
+              dependencies: resumePorts.dependencies,
+            },
+            selection,
+            run,
+            sameConversation,
+            accepted,
+          );
+        });
+        if (attempted && sameConversation()) {
+          const status = await refreshCurrent();
+          if (
+            result === "resume_unknown" &&
+            (typeof status !== "object" ||
+              status.phase === "waiting_for_recovery")
+          ) {
+            // main の引き渡し期限が過ぎた後に、同じ選択を一度だけ読み直す。
+            await new Promise((resolve) => setTimeout(resolve, 15_001));
+            await refreshCurrent();
+          }
+        }
+      } catch (error) {
+        if (attempted) await refreshCurrent();
+        throw error;
+      } finally {
+        turnRuntime.releaseSendPreflight(preflight);
+        useAgentRunInterruptionStore.setState({ saving: false });
+      }
+    },
     async retrySave(selection, run, targetIsCurrent, cut) {
       const isCurrent = () =>
         useAgentRunInterruptionStore.getState().selection === selection &&

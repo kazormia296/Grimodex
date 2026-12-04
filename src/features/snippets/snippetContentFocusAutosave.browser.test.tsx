@@ -73,6 +73,7 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { claimCenterBody } from "@/features/editor/centerBodyClaims";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import {
   _inspectOwnSaveCapturesForTests,
@@ -296,4 +297,45 @@ describe("断片本文の autosave と editor focus（実 Chromium）", () => {
     await userEvent.keyboard("Z");
     expect(editor.state.doc.textContent).toBe("startABXYZ");
   }, 40_000);
+});
+
+describe("中央のタブが持つ断片の詳細欄（実 Chromium）", () => {
+  const noticeShown = () =>
+    document.querySelector('[data-testid="snippet-body-center-notice"]') !==
+    null;
+
+  it("中央が読まずに下ろした時は、本物の hook で入力が戻る", async () => {
+    installBridge();
+    const { editor } = await mountDetail();
+    const claim = claimCenterBody("snippet", SNIPPET_ID);
+    // 登録の通知の中で入力が止まる（再描画を待たない）。
+    expect(editor.isEditable).toBe(false);
+    await waitFor(() => expect(noticeShown()).toBe(true));
+    claim.release();
+    await waitFor(() => expect(editor.isEditable).toBe(true));
+    expect(noticeShown()).toBe(false);
+    expect(editor.state.doc.textContent).toBe("start");
+  }, 30_000);
+
+  it("中央が読んだ後は、保存先から読み直してから入力が戻る", async () => {
+    installBridge();
+    const { editor, pm } = await mountDetail();
+    const claim = claimCenterBody("snippet", SNIPPET_ID);
+    claim.takeOver();
+    await waitFor(() => expect(editor.isEditable).toBe(false));
+    // 中央の保存で DB が進む。
+    h.row = { ...h.row, content: "<p>from center</p>", version: 1 };
+    claim.release();
+    await waitFor(() => expect(editor.isEditable).toBe(true), {
+      timeout: 8_000,
+    });
+    expect(editor.state.doc.textContent).toBe("from center");
+    editor.commands.focus("end");
+    await nextFrame();
+    expect(document.activeElement).toBe(pm);
+    await userEvent.keyboard("!");
+    await waitFor(() => expect(h.saves).toHaveLength(1), { timeout: 8_000 });
+    expect(h.saves[0]!.content).toContain("from center!");
+    expect(h.saves[0]!.baseVersion).toBe(1);
+  }, 30_000);
 });

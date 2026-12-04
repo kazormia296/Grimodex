@@ -161,6 +161,7 @@ function setupAgentRunRecovery(recorded = true) {
     observeText: vi.fn(),
     persist: vi.fn(async () => {
       events.push("save assistant");
+      return assistantMessage;
     }),
     finalizeAfterFailure: vi.fn(),
     settleAbandoned: vi.fn(),

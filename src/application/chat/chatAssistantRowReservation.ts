@@ -70,14 +70,14 @@ export interface AssistantRowReservation {
       tokensOut?: number;
       metadata?: string;
     },
-  ): Promise<void>;
+  ): Promise<ChatMessage>;
   /** 失敗した turn の残り（その時点の内容）で行を確定する。保存の失敗は返さず記録する。 */
   finalizeAfterFailure(
     error: unknown,
     failure: string,
     model: string,
     agentRun?: AgentRunTurnHooks,
-  ): Promise<void>;
+  ): Promise<ChatMessage | undefined>;
   /**
    * 確定も失敗の確定もせずに turn を抜けるとき（停止の後に turn が current でない、
    * 完了時に turn の権限を失った等）、行を `stopped` で確定する。行を作っていない、
@@ -90,6 +90,7 @@ export function createAssistantRowReservation(deps: {
   chatApi: Pick<typeof chatApi, "addMessage" | "listMessages">;
   getSessionId: () => string | null;
   message: Pick<ChatMessage, "id" | "createdAt">;
+  resume?: { alreadyReserved: boolean };
   /** 失敗時の確定に、その時点の assistant の本文を読む。 */
   getMessages: () => readonly Pick<
     ChatMessage,
@@ -108,10 +109,10 @@ export function createAssistantRowReservation(deps: {
   errorDetail: (error: unknown) => string;
 }): AssistantRowReservation {
   let pending: Promise<void> | null = null;
-  let reserved = false;
+  let reserved = deps.resume?.alreadyReserved ?? false;
   // 予約の書込みを一度でも試みたか。試みた後は、行の有無の判定が外れても衝突しない
   // よう、確定は常に UPSERT（未確定の行だけ更新、無ければ INSERT）で書く。
-  let attempted = false;
+  let attempted = deps.resume !== undefined;
   let finalized = false;
   let observedText = "";
   let abandonmentNotification: Promise<void | undefined> | undefined;
@@ -128,25 +129,27 @@ export function createAssistantRowReservation(deps: {
       createdAt: message.createdAt,
       recordTimelapse: false,
       ...(replace ? { replaceReservedAssistant: true } : {}),
+      ...(deps.resume ? { requireReservedAssistantCreatedAt: true } : {}),
     });
   const persist: AssistantRowReservation["persist"] = async (
     sessionId,
     content,
     extra,
   ) => {
-    await write(sessionId, content, extra, reserved || attempted);
+    const saved = await write(sessionId, content, extra, reserved || attempted);
     finalized = true;
+    return saved;
   };
   /** 失敗・停止の残り（その時点の内容）で行を確定する。保存の失敗は返さず記録する。 */
   const settle = async (
     model: string,
     marker: Record<string, unknown>,
-  ): Promise<void> => {
+  ): Promise<ChatMessage | undefined> => {
     const sessionId = deps.getSessionId();
     if (!reserved || finalized || !sessionId) return;
     const current = deps.getMessages().find((m) => m.id === message.id);
     try {
-      await persist(sessionId, current?.content ?? observedText, {
+      return await persist(sessionId, current?.content ?? observedText, {
         ...(model ? { model } : {}),
         // 正規の停止と同じく、tool_calls など store の metadata に印を重ねる。
         metadata: JSON.stringify({
@@ -173,7 +176,7 @@ export function createAssistantRowReservation(deps: {
         return null;
       }
       attempted = true;
-      pending ??= write(sessionId, "", {}, false).then(
+      pending ??= write(sessionId, "", {}, deps.resume !== undefined).then(
         () => {
           reserved = true;
         },
@@ -210,7 +213,7 @@ export function createAssistantRowReservation(deps: {
     },
     async finalizeAfterFailure(error, failure, model, agentRun) {
       if (error instanceof ChatTurnPersistenceError) return;
-      await settle(model, { runtime_error: failure });
+      const saved = await settle(model, { runtime_error: failure });
       if (agentRun) {
         try {
           await agentRun.closed(failureWord(error));
@@ -218,6 +221,7 @@ export function createAssistantRowReservation(deps: {
           // The notification must not affect failure handling.
         }
       }
+      return saved;
     },
     async settleAbandoned(model) {
       const settlement = (async () => {

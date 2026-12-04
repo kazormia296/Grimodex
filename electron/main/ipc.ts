@@ -117,6 +117,11 @@ import type {
   NarrativeFreshnessScheduler,
 } from "./narrativeFreshness.js";
 import {
+  createAgentLedgerSettle,
+  type AgentLedgerCall,
+  type AgentLedgerIssuer,
+} from "./agentLedgerSettle.js";
+import {
   AGENT_TOOL_INPUT_DEFAULTS,
   applyMainOwnedAuthorshipMarks,
   agentToolInputDigest,
@@ -260,6 +265,7 @@ export interface AgentAuthorityCapabilityRecord {
   readonly mainOwnedProvenanceId: string;
   readonly origin?: "approval-exchange";
   readonly approvedTarget?: AgentApprovalApprovedTarget;
+  readonly ledgerCall?: AgentLedgerCall;
   readonly issuedAt: number;
   readonly expiresAt: number;
 }
@@ -493,7 +499,7 @@ export function prepareAgentAuthorityCapability(
   input: PrepareAgentAuthorityCapabilityInput,
 ): {
   readonly grant: AgentAuthorityCapabilityGrant;
-  activate(): void;
+  activate(ledgerCall?: AgentLedgerCall): void;
   revoke(): void;
 } | null {
   const definition = AGENT_TOOL_COMMANDS[input.toolName];
@@ -548,12 +554,13 @@ export function prepareAgentAuthorityCapability(
   let revoked = false;
   return {
     grant,
-    activate() {
+    activate(ledgerCall) {
       if (activated || revoked) return;
       const issuedAt = Date.now();
       pruneAgentAuthorityCapabilities(issuedAt);
       agentAuthorityCapabilities.set(token, {
         ...record,
+        ...(ledgerCall ? { ledgerCall } : {}),
         issuedAt,
         expiresAt: issuedAt + input.ttlMs,
       });
@@ -1302,7 +1309,8 @@ export type LegacyRunRecording =
   | { readonly enabled: false }
   | {
       readonly enabled: true;
-      readonly recorder: LegacyReplyRecorder;
+      readonly recorder: LegacyReplyRecorder &
+        Parameters<typeof createAgentLedgerSettle>[0];
       readonly lifecycle?: AgentRunLifecycle;
     };
 
@@ -1382,6 +1390,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   backend: NapiBackendLike | null,
   callerIdentity?: MainIssuedCallerIdentity,
   deferActivation?: (activate: () => void) => void,
+  ledger?: AgentLedgerIssuer,
 ): Promise<unknown> {
   if (!backend || !isRecord(args.auditContext)) return response;
   if (args.auditContext.pathId !== "chat_agent_main") return response;
@@ -1411,6 +1420,14 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     ) {
       continue;
     }
+    const ledgerCall = ledger?.settle.resolve({
+      senderId,
+      projectId,
+      executionId,
+      toolCallId,
+      toolName,
+    });
+    if (ledger && !ledgerCall) continue;
     if (
       !(await policyAllowsAgentTool(
         backend,
@@ -1437,8 +1454,18 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       ttlMs: AGENT_AUTHORITY_CAPABILITY_TTL_MS,
     });
     if (!prepared) continue;
-    if (deferActivation) deferActivation(prepared.activate);
-    else prepared.activate();
+    if (
+      ledger &&
+      ledgerCall &&
+      !(await ledgerCall.issue(
+        prepared.grant.mainOwnedProvenanceId,
+        ledger.ownerIsCurrent,
+      ))
+    ) {
+      continue;
+    }
+    if (deferActivation) deferActivation(() => prepared.activate(ledgerCall));
+    else prepared.activate(ledgerCall);
     issued[toolCallId] = prepared.grant;
   }
   if (Object.keys(issued).length === 0 || !isRecord(response)) return response;
@@ -1788,6 +1815,7 @@ export function bindRendererAuthorityForIpc(
   cmd: string,
   args: CommandArgs,
   senderId?: number,
+  onCapability?: (capability: AgentAuthorityCapabilityRecord) => void,
 ): CommandArgs {
   const directPayloadCommand = cmd === "foreshadow_setup_create_ai";
   const payloadKey =
@@ -1859,6 +1887,7 @@ export function bindRendererAuthorityForIpc(
           : { ...args, [payloadKey]: invalidPayload };
       }
       payloadForBinding = mainOwnedPayload;
+      onCapability?.(capability);
     }
     const authoritySession =
       rendererAuthoritySessions.get(senderId) ?? randomUUID();
@@ -2022,6 +2051,13 @@ export function registerIpcRouter(
     ...args: Parameters<ConfirmBackgroundMemory>
   ) => Promise<boolean>,
 ): void {
+  const agentLedgerSettle = legacyRunRecording.enabled
+    ? createAgentLedgerSettle(
+        legacyRunRecording.recorder,
+        AGENT_TOOL_COMMANDS,
+        () => backend?.getNarrativeMaintenanceWorkspaceBinding?.(),
+      )
+    : undefined;
   const agentRunResumeDeps = legacyRunRecording.enabled
     ? { backend, secrets, capabilities: agentAuthorityCapabilities }
     : undefined;
@@ -2178,10 +2214,15 @@ export function registerIpcRouter(
             );
           return { ok: false, error: "AGENT_TOOL_POLICY_DENIED" };
         }
+        const ledger = agentLedgerSettle?.beginInvoke(
+          cmd,
+          approvalOwnerIsCurrent,
+        );
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
           rawArgs,
           event.sender.id,
+          ledger?.bindCapability,
         );
         const boundArgs = relatedScenesAuthority.bind(
           cmd,
@@ -2249,9 +2290,13 @@ export function registerIpcRouter(
               : { status: "unavailable" },
           };
         }
-        try {
+        const assertInvoke = () =>
           profileEgress?.assertInvoke(cmd, dispatchArgs);
+        try {
+          ledger?.assertAdmitted(canonicalArgs);
+          assertInvoke();
         } catch (error) {
+          if (ledger) await ledger.failBeforeDispatch();
           return { ok: false, error: toErrorString(error) };
         }
         // `own-data-read` (K3/2): Main's own classification of a generic DB
@@ -2347,6 +2392,14 @@ export function registerIpcRouter(
                       clear,
                     )
                 : undefined,
+              prepareLegacyAgentSend: legacyRunRecording.enabled
+                ? ({ operationId, projectId }) =>
+                    isNonEmptyTrimmedString(operationId)
+                      ? legacyRunRecording.lifecycle?.recorder.prepareResumeSend?.(
+                          { senderId: event.sender.id, operationId, projectId },
+                        )
+                      : undefined
+                : undefined,
               recordLegacyAgentResponse: legacyRunRecording.enabled
                 ? (args, response, model) =>
                     recordLegacyAgentResponse(
@@ -2364,6 +2417,13 @@ export function registerIpcRouter(
                   response,
                   backend,
                   callerIdentity,
+                  undefined,
+                  agentLedgerSettle
+                    ? {
+                        settle: agentLedgerSettle,
+                        ownerIsCurrent: approvalOwnerIsCurrent,
+                      }
+                    : undefined,
                 ),
             });
           } finally {
@@ -2507,7 +2567,9 @@ export function registerIpcRouter(
             envelope =
               licenseValidation && MANUAL_LICENSE_COMMANDS.has(cmd)
                 ? await licenseValidation.runManualOperation(dispatch)
-                : await dispatch();
+                : ledger
+                  ? await ledger.dispatch(dispatchArgs, assertInvoke, dispatch)
+                  : await dispatch();
           }
         } catch (error) {
           envelope = { ok: false, error: toErrorString(error) };

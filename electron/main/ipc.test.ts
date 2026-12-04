@@ -32,8 +32,10 @@ import {
   createAgentApprovalExchange,
 } from "./agentApprovalExchange.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
+import * as agentLedgerSettle from "./agentLedgerSettle.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
+import type { AgentRunResolver } from "./agentRunRecorderPort.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 
 const mocks = vi.hoisted(() => ({
@@ -311,10 +313,676 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("legacy の台帳更新", () => {
+  const key = { executionId: "台帳の応答", toolCallId: "call-1" };
+  const defaultTool = "create_foreshadow";
+  const defaultInput = { title: "伏線" };
+  const treeInput = {
+    kind: "scaffold",
+    ops: [
+      {
+        op: "create",
+        tempId: "tmp:s",
+        parentRef: null,
+        nodeType: "scene",
+        title: "場面",
+      },
+    ],
+  };
+
+  function fixture(
+    toolName = defaultTool,
+    input: Record<string, unknown> = defaultInput,
+    nativeMethod = "agentForeshadowCreate",
+    enabled = true,
+  ) {
+    const calls: string[] = [];
+    const isCurrent = vi.fn(() => true);
+    const resolveRun = vi.fn<AgentRunResolver["resolveRun"]>(() => ({
+      kind: "recorded" as const,
+      runId: "run-ledger",
+      isCurrent,
+      transact: vi.fn(),
+    }));
+    const recorder = {
+      resolveRun,
+      recordResponse: vi.fn(async () => {
+        calls.push("recordResponse");
+        return "recorded" as const;
+      }),
+      recordSubagentExecution: vi.fn(async () => {}),
+      updateToolCall: vi.fn(
+        async (
+          _run: string,
+          _key: typeof key,
+          update: {
+            capabilityState?: string;
+            executionState?: string;
+            expectedProvenanceId?: string;
+          },
+        ) => {
+          calls.push(update.capabilityState ?? update.executionState!);
+        },
+      ),
+    };
+    const native = vi.fn(async (payload: Record<string, unknown>) => {
+      calls.push("dispatch");
+      if (toolName === "propose_scene_body") {
+        return JSON.stringify({
+          stagingId: "stage",
+          sceneId: payload.sceneId,
+          status: "proposed",
+        });
+      }
+      if (toolName === "apply_ai_tree_plan") {
+        return JSON.stringify({
+          versions: [],
+          changeEventUid: payload.requestId,
+          undoJournalId: payload.requestId,
+        });
+      }
+      return JSON.stringify({
+        entityId: "entity",
+        version: 1,
+        changeEventUid: payload.eventUid,
+        undoJournalId: "journal",
+      });
+    });
+    const evidence = vi.fn();
+    const dbExecute = vi.fn(async () => policyRow(true, true));
+    const workspaceBinding = vi.fn(() =>
+      JSON.stringify({ authorityId: "workspace", generation: 1 }),
+    );
+    const assertInvoke = vi.fn();
+    const assertPlaintextPublication = vi.fn();
+    const sender = { id: 715, isDestroyed: vi.fn(() => false) };
+    const recording = { enabled, recorder };
+    registerIpcRouter(
+      {
+        getAiSettings: async () =>
+          JSON.stringify({ provider: "openai", model: "gpt-test" }),
+        dbExecute,
+        getNarrativeMaintenanceWorkspaceBinding: workspaceBinding,
+        sendAgentMessage: async () =>
+          JSON.stringify({
+            blocks: [
+              { type: "tool_use", id: key.toolCallId, name: toolName, input },
+            ],
+          }),
+        [nativeMethod]: native,
+        agentRunReadToolCommitEvidence: evidence,
+      } as unknown as NapiBackendLike,
+      {},
+      {
+        resolveApiKeyForRequest: () => "test-key",
+        getApiKeyForRequest: () => null,
+      },
+      undefined,
+      undefined,
+      {
+        issueCallerIdentity: () => undefined,
+        isIssuedCallerIdentity: () => true,
+        assertInvoke,
+        assertPlaintextPublication,
+      } as unknown as Parameters<typeof registerIpcRouter>[5],
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      enabled
+        ? { ...recording, enabled: true }
+        : { ...recording, enabled: false },
+    );
+
+    const send = async () => {
+      const envelope = await invokeHandler()({ sender }, "send_agent_message", {
+        messages: [],
+        tools: [],
+        chatMessageId: "assistant-ledger",
+        auditContext: {
+          expectedWorkspacePath: "/tmp/workspace",
+          projectId: "p1",
+          operationId: "turn-ledger",
+          executionId: key.executionId,
+          parentExecutionId: null,
+          pathId: "chat_agent_main",
+        },
+      });
+      if (!envelope.ok) throw new Error(envelope.error);
+      const value = envelope.value as {
+        agentAuthorityCapabilities?: Record<
+          string,
+          Awaited<ReturnType<typeof issueAgentCapability>>
+        >;
+      };
+      const grant = value.agentAuthorityCapabilities?.[key.toolCallId];
+      return (
+        grant && {
+          ...grant,
+          requestId: agentAuthorityRequestId(toolName, "p1", key.toolCallId),
+        }
+      );
+    };
+    const command = AGENT_TOOL_COMMANDS[toolName]?.command ?? "db_execute";
+    const run = (
+      grant: Awaited<ReturnType<typeof send>>,
+      wire: Record<string, unknown> = input,
+      caller = sender,
+    ) =>
+      invokeHandler()({ sender: caller }, command, {
+        payload: {
+          ...agentCapabilityPayload(grant ?? { requestId: "missing" }, wire),
+          sessionId: "session-ledger",
+          ...(grant?.expectedEntityId && toolName === "create_foreshadow"
+            ? { foreshadowId: grant.expectedEntityId }
+            : {}),
+        },
+      });
+    return {
+      calls,
+      recorder,
+      native,
+      evidence,
+      dbExecute,
+      workspaceBinding,
+      assertInvoke,
+      assertPlaintextPublication,
+      sender,
+      isCurrent,
+      send,
+      run,
+    };
+  }
+
+  it.each([
+    [
+      "create_codex_entry",
+      "agentCodexCreate",
+      { type: "character", name: "名前" },
+    ],
+    [
+      "update_codex_entry",
+      "agentCodexUpdate",
+      { id: "entry", name: "名前" },
+      { entryId: "entry", name: "名前" },
+    ],
+    ["create_foreshadow", "agentForeshadowCreate", defaultInput],
+    [
+      "update_foreshadow",
+      "agentForeshadowUpdate",
+      { id: "f", baseVersion: 1, title: "伏線" },
+      { foreshadowId: "f", baseVersion: 1, title: "伏線" },
+    ],
+    ["create_snippet", "agentSnippetCreate", { title: "断片" }],
+    ["create_event", "agentEventCreate", { title: "出来事" }],
+    [
+      "update_event",
+      "agentEventUpdate",
+      { eventId: "e", title: "出来事" },
+      { eventId: "e", title: "出来事", baseVersion: 1 },
+    ],
+    [
+      "delete_event",
+      "agentEventDelete",
+      { eventId: "e" },
+      { eventId: "e", baseVersion: 1 },
+    ],
+    [
+      "stamp_scene_event",
+      "agentSceneEventLink",
+      { sceneId: "s", eventId: "e" },
+    ],
+    [
+      "unstamp_scene_event",
+      "agentSceneEventUnlink",
+      { sceneId: "s", eventId: "e" },
+    ],
+    [
+      "set_event_participants",
+      "agentEventSetParticipants",
+      { eventId: "e", codexEntryIds: ["entry"] },
+      { eventId: "e", codexEntryIds: ["entry"], baseVersion: 1 },
+    ],
+    [
+      "add_event_relation",
+      "agentEventRelationAdd",
+      { causeEventId: "e", effectEventId: "f" },
+    ],
+    [
+      "remove_event_relation",
+      "agentEventRelationRemove",
+      { causeEventId: "e", effectEventId: "f" },
+    ],
+    [
+      "apply_ai_tree_plan",
+      "aiTreePlanApply",
+      treeInput,
+      {
+        ...treeInput,
+        redo: false,
+        updatedAt: "2026-12-04T00:00:00.000Z",
+        creates: [
+          {
+            id: "s",
+            tempId: "tmp:s",
+            parentId: null,
+            synopsis: null,
+            nodeType: "scene",
+            title: "場面",
+            sortOrder: "a0",
+          },
+        ],
+        updates: [],
+      },
+    ],
+    [
+      "propose_scene_body",
+      "agentProposeSceneBody",
+      { sceneId: "s", text: "本文", mode: "append" },
+      { sceneId: "s", proposedContent: "本文", mode: "append" },
+    ],
+  ] satisfies ReadonlyArray<
+    [string, string, Record<string, unknown>, Record<string, unknown>?]
+  >)("%s の発行・消費・成功を順に書く", async (tool, method, input, wire?) => {
+    const f = fixture(tool, input, method);
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    expect(f.recorder.resolveRun).toHaveBeenCalledWith({
+      senderId: f.sender.id,
+      projectId: "p1",
+      executionId: key.executionId,
+    });
+    expect(f.recorder.updateToolCall.mock.calls).toEqual([
+      [
+        "run-ledger",
+        key,
+        {
+          capabilityState: "issued",
+          mainOwnedProvenanceId: grant?.mainOwnedProvenanceId,
+        },
+      ],
+    ]);
+    const result = await f.run(grant, wire);
+    if (!result.ok) throw new Error(result.error);
+    expect(f.recorder.updateToolCall.mock.calls.slice(1)).toEqual([
+      [
+        "run-ledger",
+        key,
+        {
+          capabilityState: "consumed",
+          expectedProvenanceId: grant?.mainOwnedProvenanceId,
+        },
+      ],
+      [
+        "run-ledger",
+        key,
+        {
+          executionState: "committed",
+          expectedProvenanceId: grant?.mainOwnedProvenanceId,
+        },
+      ],
+    ]);
+    expect(f.calls).toEqual([
+      "recordResponse",
+      "issued",
+      "consumed",
+      "dispatch",
+      "committed",
+    ]);
+    expect(f.evidence).not.toHaveBeenCalled();
+  });
+
+  it("旗が閉じていると発行・書換えを通しても台帳に触らない", async () => {
+    const createSettle = vi.spyOn(agentLedgerSettle, "createAgentLedgerSettle");
+    const f = fixture(
+      defaultTool,
+      defaultInput,
+      "agentForeshadowCreate",
+      false,
+    );
+    expect(await f.run(await f.send())).toMatchObject({ ok: true });
+    expect(f.calls).toEqual(["dispatch"]);
+    expect(f.recorder.resolveRun).not.toHaveBeenCalled();
+    expect(f.evidence).not.toHaveBeenCalled();
+    expect(createSettle).not.toHaveBeenCalled();
+  });
+
+  it("旗が閉じていると継承された名前でも方針照会の完了を待つ", async () => {
+    const f = fixture("constructor", {}, "agentForeshadowCreate", false);
+    let finishPolicy!: (row: string) => void;
+    const pendingPolicy = new Promise<string>((resolve) => {
+      finishPolicy = resolve;
+    });
+    f.dbExecute.mockReturnValueOnce(pendingPolicy);
+    const completed = vi.fn();
+    const sending = f.send().then(completed);
+    try {
+      await vi.waitFor(() =>
+        expect(f.dbExecute).toHaveBeenCalledExactlyOnceWith(
+          "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
+          ["p1"],
+          "get",
+        ),
+      );
+      expect(completed).not.toHaveBeenCalled();
+    } finally {
+      finishPolicy(policyRow(true, true));
+      await sending;
+    }
+    expect(completed).toHaveBeenCalledExactlyOnceWith(undefined);
+  });
+
+  it.each([
+    "get_scene",
+    "run_app_command",
+    "apply_layout_preset",
+    "propose_setting_change",
+  ])("%s では settle のための解決・更新・照会をしない", async (tool) => {
+    const f = fixture(tool, {});
+    expect(await f.send()).toBeUndefined();
+    expect(f.calls).toEqual(["recordResponse"]);
+    expect(f.recorder.resolveRun).not.toHaveBeenCalled();
+    expect(f.evidence).not.toHaveBeenCalled();
+  });
+
+  it("応答を記録した回が見つからなければ権限を発行しない", async () => {
+    const f = fixture();
+    f.recorder.resolveRun.mockReturnValueOnce({ kind: "unrecorded" });
+    expect(await f.send()).toBeUndefined();
+    expect(f.calls).toEqual(["recordResponse"]);
+    expect(f.evidence).not.toHaveBeenCalled();
+  });
+
+  it("発行の永続化に失敗した権限は dispatch できない", async () => {
+    const f = fixture();
+    f.recorder.updateToolCall.mockRejectedValueOnce(
+      new Error("発行の書込み失敗"),
+    );
+    const grant = await f.send();
+    expect(grant).toBeUndefined();
+    expect(await f.run(grant)).toMatchObject({ ok: false });
+    expect(f.native).not.toHaveBeenCalled();
+    expect(f.recorder.updateToolCall).toHaveBeenCalledOnce();
+  });
+
+  it("消費の永続化に失敗した権限は再試行でも dispatch できない", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    f.recorder.updateToolCall.mockRejectedValueOnce(
+      new Error("消費の書込み失敗"),
+    );
+    expect(await f.run(grant)).toMatchObject({ ok: false });
+    expect(await f.run(grant)).toMatchObject({ ok: false });
+    expect(f.native).not.toHaveBeenCalled();
+    expect(f.recorder.updateToolCall.mock.calls.slice(1)).toEqual([
+      [
+        "run-ledger",
+        key,
+        {
+          capabilityState: "consumed",
+          expectedProvenanceId: grant?.mainOwnedProvenanceId,
+        },
+      ],
+    ]);
+  });
+
+  it.each(["消費の書込み中", "最後の受付検査中"])(
+    "%sに Native の workspace が切り替わると同じ作品 ID でも dispatch しない",
+    async (phase) => {
+      const f = fixture();
+      const grant = await f.send();
+      const switchWorkspace = () => {
+        f.workspaceBinding.mockReturnValue(
+          JSON.stringify({ authorityId: "workspace", generation: 2 }),
+        );
+      };
+      if (phase === "消費の書込み中") {
+        f.recorder.updateToolCall.mockImplementationOnce(async () => {
+          await Promise.resolve();
+          switchWorkspace();
+        });
+      } else {
+        f.assertInvoke.mockImplementationOnce(() => {});
+        f.assertInvoke.mockImplementationOnce(switchWorkspace);
+      }
+      expect(await f.run(grant)).toMatchObject({
+        ok: false,
+        error: "AGENT_LEDGER_RUN_UNAVAILABLE",
+      });
+      expect(f.native).not.toHaveBeenCalled();
+      expect(f.recorder.updateToolCall).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("最後の workspace 照合と Native 呼出しの間に制御を返さない", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    const oldBinding = f.workspaceBinding();
+    const newBinding = JSON.stringify({
+      authorityId: "workspace",
+      generation: 2,
+    });
+    f.assertInvoke.mockImplementationOnce(() => {});
+    f.assertInvoke.mockImplementationOnce(() => {
+      f.workspaceBinding.mockImplementationOnce(() => {
+        queueMicrotask(() => f.workspaceBinding.mockReturnValue(newBinding));
+        return oldBinding;
+      });
+    });
+    const atDispatch = vi.fn();
+    f.native.mockImplementationOnce(async (payload) => {
+      atDispatch(f.workspaceBinding());
+      return JSON.stringify({ changeEventUid: payload.eventUid });
+    });
+    expect(await f.run(grant)).toMatchObject({ ok: true });
+    expect(atDispatch).toHaveBeenCalledExactlyOnceWith(oldBinding);
+    expect(f.calls).toEqual(["recordResponse", "issued", "consumed"]);
+  });
+
+  it("承認 grant の provenance を消費と結果の更新に渡す", async () => {
+    const f = fixture();
+    const grant = prepareApprovalCapability(
+      defaultTool,
+      defaultInput,
+      null,
+      f.sender.id,
+    );
+    expect(await f.run(grant)).toMatchObject({ ok: true });
+    const approvedKey = { ...key, executionId: grant.executionId };
+    expect(f.recorder.updateToolCall.mock.calls).toEqual([
+      [
+        "run-ledger",
+        approvedKey,
+        {
+          capabilityState: "consumed",
+          expectedProvenanceId: grant.mainOwnedProvenanceId,
+        },
+      ],
+      [
+        "run-ledger",
+        approvedKey,
+        {
+          executionState: "committed",
+          expectedProvenanceId: grant.mainOwnedProvenanceId,
+        },
+      ],
+    ]);
+  });
+
+  it("同じ権限を同時に送っても消費と dispatch は一度だけ", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    const results = await Promise.all([f.run(grant), f.run(grant)]);
+    expect(results.map(({ ok }) => ok)).toEqual([true, false]);
+    expect(f.calls).toEqual([
+      "recordResponse",
+      "issued",
+      "consumed",
+      "dispatch",
+      "committed",
+    ]);
+  });
+
+  it("別の sender から届いた権限では台帳を更新しない", async () => {
+    const f = fixture();
+    expect(
+      await f.run(await f.send(), defaultInput, { ...f.sender, id: 716 }),
+    ).toMatchObject({ ok: false });
+    expect(f.calls).toEqual(["recordResponse", "issued"]);
+  });
+
+  it("main が dispatch 前に拒否した場合だけ失敗を確定できる", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    f.assertInvoke.mockImplementationOnce(() => {
+      throw new Error("受付を拒否");
+    });
+    expect(await f.run(grant)).toMatchObject({ ok: false });
+    expect(f.calls).toEqual(["recordResponse", "issued", "failed"]);
+    expect(f.recorder.updateToolCall).toHaveBeenLastCalledWith(
+      "run-ledger",
+      key,
+      {
+        executionState: "failed",
+        expectedProvenanceId: grant?.mainOwnedProvenanceId,
+      },
+    );
+  });
+
+  it("Native の例外や応答の破損では pending のままにする", async () => {
+    for (const method of ["throw", "bad-json"]) {
+      const f = fixture();
+      const grant = await f.send();
+      if (method === "throw")
+        f.native.mockRejectedValueOnce(new Error("応答を受け取れない"));
+      else f.native.mockResolvedValueOnce("{");
+      expect(await f.run(grant)).toMatchObject({ ok: false });
+      expect(f.calls).toEqual(["recordResponse", "issued", "consumed"]);
+      expect(f.evidence).not.toHaveBeenCalled();
+    }
+  });
+
+  it("前の権限の成功応答を返す replay では pending のままにする", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    const oldEventUid = `${grant?.requestId}:event`;
+    f.native.mockResolvedValueOnce(
+      JSON.stringify({
+        entityId: "entity",
+        version: 1,
+        changeEventUid: oldEventUid,
+        undoJournalId: "journal",
+      }),
+    );
+    expect(await f.run(grant)).toMatchObject({ ok: true });
+    expect(f.native).toHaveBeenCalledWith(
+      expect.not.objectContaining({ eventUid: oldEventUid }),
+    );
+    expect(f.calls).toEqual(["recordResponse", "issued", "consumed"]);
+  });
+
+  it("公開を拒否する前に成功を確定する", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    f.assertPlaintextPublication.mockImplementationOnce(() => {
+      f.calls.push("publication");
+      throw new Error("公開を拒否");
+    });
+    expect(await f.run(grant)).toMatchObject({ ok: false });
+    expect(f.calls).toEqual([
+      "recordResponse",
+      "issued",
+      "consumed",
+      "dispatch",
+      "committed",
+      "publication",
+    ]);
+  });
+
+  it("成功の永続化に失敗しても Native の成功応答を返す", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    f.recorder.updateToolCall
+      .mockImplementationOnce(async () => {})
+      .mockRejectedValueOnce(new Error("確定の書込み失敗"));
+    expect(await f.run(grant)).toMatchObject({ ok: true });
+    expect(f.native).toHaveBeenCalledOnce();
+    expect(f.recorder.updateToolCall.mock.calls.slice(1)).toEqual([
+      [
+        "run-ledger",
+        key,
+        {
+          capabilityState: "consumed",
+          expectedProvenanceId: grant?.mainOwnedProvenanceId,
+        },
+      ],
+      [
+        "run-ledger",
+        key,
+        {
+          executionState: "committed",
+          expectedProvenanceId: grant?.mainOwnedProvenanceId,
+        },
+      ],
+    ]);
+    expect(f.evidence).not.toHaveBeenCalled();
+  });
+
+  it.each(["発行", "消費", "dispatch"])(
+    "%s の遅着を切替先に引き継がない",
+    async (phase) => {
+      const f = fixture();
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const entered = vi.fn();
+      const pause = async () => {
+        entered();
+        await waiting;
+      };
+      if (phase === "発行")
+        f.recorder.updateToolCall.mockImplementationOnce(pause);
+      const sending = f.send();
+      if (phase === "発行") {
+        await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce());
+        f.isCurrent.mockReturnValue(false);
+        release();
+        expect(await sending).toBeUndefined();
+      } else {
+        const grant = await sending;
+        if (phase === "消費")
+          f.recorder.updateToolCall.mockImplementationOnce(pause);
+        else
+          f.native.mockImplementationOnce(async (payload) => {
+            await pause();
+            return JSON.stringify({ changeEventUid: payload.eventUid });
+          });
+        const running = f.run(grant);
+        await vi.waitFor(() => expect(entered).toHaveBeenCalledOnce());
+        f.isCurrent.mockReturnValue(false);
+        release();
+        expect(await running).toMatchObject({ ok: phase === "dispatch" });
+      }
+      expect(f.native).toHaveBeenCalledTimes(phase === "dispatch" ? 1 : 0);
+      expect(f.recorder.updateToolCall).toHaveBeenCalledTimes(
+        phase === "発行" ? 1 : 2,
+      );
+      expect(f.evidence).not.toHaveBeenCalled();
+    },
+  );
+});
+
 describe("agent_run_notify IPC", () => {
   const recorder = {
     recordResponse: vi.fn(),
     recordSubagentExecution: vi.fn(),
+    resolveRun: vi.fn(),
+    updateToolCall: vi.fn(),
   };
 
   it.each([
@@ -2128,12 +2796,21 @@ describe("registerIpcRouter fail-soft logging", () => {
           >["recorder"]["recordResponse"]
         >(),
       recordSubagentExecution: vi.fn(async () => {}),
+      resolveRun: vi.fn(() => ({
+        kind: "recorded" as const,
+        runId: "run-a",
+        isCurrent: () => true,
+        transact: vi.fn(),
+      })),
+      updateToolCall: vi.fn(async () => {}),
     };
     const nativeRunCalls = vi.fn();
     const backend = new Proxy(
       {
         sendAgentMessage,
         dbExecute,
+        getNarrativeMaintenanceWorkspaceBinding: () =>
+          JSON.stringify({ authorityId: "workspace", generation: 1 }),
         getAiSettings: async () =>
           JSON.stringify({ provider: "openai", model: "settings-model" }),
       },
@@ -5190,6 +5867,8 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
     const recorder = {
       recordResponse: vi.fn(),
       recordSubagentExecution: vi.fn(),
+      resolveRun: vi.fn(),
+      updateToolCall: vi.fn(),
       start: vi.fn(),
       beginFinalizing: vi.fn(),
       finishFinalizing: vi.fn(),

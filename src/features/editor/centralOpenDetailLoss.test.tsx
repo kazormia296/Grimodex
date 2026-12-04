@@ -353,7 +353,12 @@ function seed(centralDelay = 600_000) {
 }
 
 function CodexHost({ id }: { id: string }) {
-  const entry = useCodexStore((s) => s.entries.find((e) => e.id === id));
+  // 製品の詳細欄は、検索で一覧から外れても選んでいる項目を出し続ける。
+  const entry = useCodexStore(
+    (s) =>
+      s.entries.find((e) => e.id === id) ??
+      (s.selectedEntry?.id === id ? s.selectedEntry : undefined),
+  );
   return entry ? (
     <CodexDetailContent key={entry.id} entry={entry} onDelete={() => {}} />
   ) : null;
@@ -785,20 +790,28 @@ describe(
       expect(bodySaves().map((s) => s.body)).toEqual(["start.[D]"]);
     });
 
-    it("詳細欄の帯の「自分の版を残す」は、タブの中央の本文を保存する", async () => {
-      const d = seed();
-      const detail = await openDetail(d.a);
-      const tab = await openTab(d.a);
-      await type(tab.editor, "[T]");
-      pushOutsideWrite(d);
-      await keepMineFrom(detail);
-      // 中央は版を取り直して保存を予約する（この試験の自動保存は発火しないので流す）。
-      // 届いていなければ、古い版の保存は拒まれる。
-      await act(async () => {
-        await saveScene(d.a);
-      });
-      expect(dbBody(d.a)).toBe("start.[T]");
-    });
+    it.each([
+      ["一覧にある", true],
+      // 検索や種別の絞り込みで、一覧に無い。
+      ["一覧に無い", false],
+    ])(
+      "詳細欄の帯の「自分の版を残す」は、タブの中央の本文を保存する（項目が%s）",
+      async (_label, listed) => {
+        const d = seed();
+        const detail = await openDetail(d.a);
+        const tab = await openTab(d.a);
+        await type(tab.editor, "[T]");
+        pushOutsideWrite(d);
+        if (!listed) act(() => useCodexStore.setState({ entries: [] }));
+        await keepMineFrom(detail);
+        // 中央は版を取り直して保存を予約する（この試験の自動保存は発火しないので流す）。
+        // 届いていなければ、古い版の保存は拒まれる。
+        await act(async () => {
+          await saveScene(d.a);
+        });
+        expect(dbBody(d.a)).toBe("start.[T]");
+      },
+    );
 
     it("詳細欄が外れた直後に中央を開いても、打った文を読む", async () => {
       const d = seed();

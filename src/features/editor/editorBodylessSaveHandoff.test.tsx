@@ -425,8 +425,8 @@ async function openTab(d: Doc, groupIndex: 0 | 1 = 0) {
 }
 
 /**
- * 詳細欄を開く。本文欄が編集できるかは呼び手が期待を渡す（中央のタブが持つ Codex
- * 項目では読むだけ。event には本文欄が無いので使わない）。
+ * 詳細欄を開く。本文欄が編集できるかは呼び手が期待を渡す（中央のタブが持つ Codex と
+ * 断片の項目では読むだけ。event には本文欄が無いので使わない）。
  */
 async function openDetail(d: Doc, { bodyEditable }: { bodyEditable: boolean }) {
   const before = h.editors.length;
@@ -943,7 +943,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
+      const detail = await openDetail(d, { bodyEditable: false });
       await type(tab, "[T1]");
       changeField(d, detail, "meta");
       await waitField(d, "meta");
@@ -1037,7 +1037,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
+      const detail = await openDetail(d, { bodyEditable: false });
       // 詳細欄に下書きがある間に、中央が保存する。
       changeField(d, detail, "meta");
       await type(tab, "[T1]");
@@ -1053,7 +1053,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
+      const detail = await openDetail(d, { bodyEditable: false });
       await type(tab, "[T1]");
       changeField(d, detail, "meta");
       await waitField(d, "meta");
@@ -1092,7 +1092,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
+      const detail = await openDetail(d, { bodyEditable: false });
       await type(tab, "[T1]");
       const detailReply = gate();
       h.holdReply = detailReply.promise;
@@ -1134,7 +1134,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
+      const detail = await openDetail(d, { bodyEditable: false });
       await type(tab, "[T1]");
       const reply = gate();
       h.holdReply = reply.promise;
@@ -1172,7 +1172,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
+      const detail = await openDetail(d, { bodyEditable: false });
       await type(tab, "[T1]");
       const arrival = gate();
       h.holdArrival = arrival.promise;
@@ -1208,7 +1208,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     async (kind) => {
       const d = seed(kind);
       const tab = await openTab(d);
-      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
+      const detail = await openDetail(d, { bodyEditable: false });
       await type(tab, "[T1]");
       const reply = gate();
       h.holdReply = reply.promise;
@@ -1248,7 +1248,7 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
       const d = seed(kind);
       const left = await openTab(d, 0);
       const right = await openTab(d, 1);
-      const detail = await openDetail(d, { bodyEditable: d.kind !== "codex" });
+      const detail = await openDetail(d, { bodyEditable: false });
       await type(left, "[L]");
       await sleep(80);
       await type(right, "[R]");

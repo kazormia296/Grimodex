@@ -765,7 +765,9 @@ pub(crate) fn repair_change_event_scene_refs(conn: &Connection) -> anyhow::Resul
 }
 
 /// Every value a project snapshot restore parks starts with this root; the
-/// rest is the snapshot id (`__grimodex_restore_park_<snapshotId>__<value>`).
+/// rest names the snapshot: its id
+/// (`__grimodex_restore_park_<snapshotId>__<value>`), or for
+/// `change_events.scene_id` a short mark of the id.
 pub(crate) const RESTORE_PARK_ROOT: &str = "__grimodex_restore_park_";
 
 /// The values a restore of one snapshot parks: a range of strings that all
@@ -773,7 +775,7 @@ pub(crate) const RESTORE_PARK_ROOT: &str = "__grimodex_restore_park_";
 /// parked" is a range test (`>= prefix AND < upper`, never LIKE), and
 /// `original_from` is where the original value starts (`substr`, 1-based,
 /// counted in characters like SQLite does). This is the one place that builds
-/// the window; the restore's other parked columns use it too.
+/// a window.
 pub(crate) struct ParkWindow {
     pub(crate) prefix: String,
     /// Smallest string above every string that starts with `prefix`.
@@ -782,8 +784,24 @@ pub(crate) struct ParkWindow {
 }
 
 impl ParkWindow {
+    /// The window of every parked column except `change_events.scene_id`.
     pub(crate) fn for_snapshot(snapshot_id: &str) -> Self {
-        let prefix = format!("{RESTORE_PARK_ROOT}{snapshot_id}__");
+        Self::with_prefix(format!("{RESTORE_PARK_ROOT}{snapshot_id}__"))
+    }
+
+    /// The window of `change_events.scene_id`. Every row of the history carries
+    /// the prefix for the length of a restore, so the snapshot id is replaced by
+    /// a short mark of it: the first eight hex characters of the SHA-256 of the
+    /// whole id (確認 147). The root is the same, so the refusal of reserved ids
+    /// and the capture trigger's range still cover it. Two snapshots may share a
+    /// mark; their restores never see each other's rows, because no parked value
+    /// outlives the transaction that made it.
+    fn for_change_events(snapshot_id: &str) -> Self {
+        let digest = hex::encode(Sha256::digest(snapshot_id.as_bytes()));
+        Self::with_prefix(format!("{RESTORE_PARK_ROOT}{}__", &digest[..8]))
+    }
+
+    fn with_prefix(prefix: String) -> Self {
         let upper = Self::upper_of(&prefix);
         let original_from = prefix.chars().count() as i64 + 1;
         Self {
@@ -830,7 +848,8 @@ impl ParkWindow {
 /// `scene_ref` is written only for those rows. No other column is read into a
 /// write, no value other than "the parked value, with or without the prefix"
 /// or NULL can be produced, and the caller never passes a string (the prefix
-/// is built here from the snapshot id). Rows are never inserted or deleted.
+/// is built here from the snapshot id, [`ParkWindow::for_change_events`]).
+/// Rows are never inserted or deleted.
 pub(crate) struct RestoreSceneIdParking {
     window: ParkWindow,
 }
@@ -838,7 +857,7 @@ pub(crate) struct RestoreSceneIdParking {
 impl RestoreSceneIdParking {
     pub(crate) fn for_snapshot(snapshot_id: &str) -> Self {
         Self {
-            window: ParkWindow::for_snapshot(snapshot_id),
+            window: ParkWindow::for_change_events(snapshot_id),
         }
     }
 
@@ -1236,6 +1255,97 @@ mod tests {
             Ok(())
         })
         .expect("exercise each parking update");
+    }
+
+    #[test]
+    fn the_change_events_window_is_a_short_mark_of_the_whole_snapshot_id() {
+        // Two ids that differ only in their last character (a long common head,
+        // as time-ordered ids have) get unrelated marks.
+        let first = "0190b2f4-7a11-7c3e-9f00-1d2e3f4a5b60";
+        let second = "0190b2f4-7a11-7c3e-9f00-1d2e3f4a5b61";
+        let window = ParkWindow::for_change_events(first);
+        let other = ParkWindow::for_change_events(second);
+        assert_ne!(window.prefix, other.prefix);
+        for window in [&window, &other] {
+            assert!(window.prefix.starts_with(RESTORE_PARK_ROOT));
+            assert!(window.prefix.ends_with("__"));
+            assert_eq!(window.prefix.len(), RESTORE_PARK_ROOT.len() + 8 + 2);
+            assert_eq!(window.original_from, window.prefix.len() as i64 + 1);
+        }
+        // The two windows do not overlap, and both lie inside the reserved root.
+        assert!(window.upper <= other.prefix || other.upper <= window.prefix);
+        let (root, upper) = ParkWindow::reserved_range();
+        assert!(window.prefix.as_str() >= root && window.upper <= upper);
+        // The other parked columns keep the whole id.
+        assert_eq!(
+            ParkWindow::for_snapshot(first).prefix,
+            format!("{RESTORE_PARK_ROOT}{first}__")
+        );
+    }
+
+    #[test]
+    fn a_parking_touches_only_its_own_rows_even_when_another_snapshot_shares_the_mark() {
+        // These two ids share a mark (found by search).
+        let (first, second) = ("snapshot-9070", "snapshot-54801");
+        assert_eq!(
+            ParkWindow::for_change_events(first).prefix,
+            ParkWindow::for_change_events(second).prefix
+        );
+        // A value another restore's window would hold. A healthy database never
+        // has one; it is written here to see that it is left alone.
+        let foreign = format!(
+            "{}elsewhere",
+            ParkWindow::for_change_events("another-snapshot").prefix
+        );
+
+        let db = crate::test_support::current_schema_memory().expect("migrated schema");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('p', 'One'), ('q', 'Two');
+                 INSERT INTO tree_nodes (id, project_id, node_type) VALUES
+                    ('here', 'p', 'scene'), ('there', 'q', 'scene');",
+            )?;
+            append_change_events(conn, "p", "s", &[event("here", Some("here"), 1)])?;
+            append_change_events(conn, "q", "s", &[event("there", Some("there"), 1)])?;
+            conn.execute_batch("PRAGMA foreign_keys = OFF")?;
+            conn.execute(
+                "INSERT INTO change_events (project_id, scene_id, domain, op_type, payload,
+                    session_id, sequence, timestamp, prev_hash, hash, event_uid)
+                 SELECT 'q', ?1, domain, op_type, payload, session_id, 2, timestamp,
+                        prev_hash, hash, 'orphan'
+                   FROM change_events WHERE event_uid = 'there'",
+                [&foreign],
+            )?;
+            conn.execute_batch("PRAGMA foreign_keys = ON")?;
+            let rows = |conn: &Connection| -> rusqlite::Result<Vec<(String, Option<String>)>> {
+                conn.prepare("SELECT event_uid, scene_id FROM change_events ORDER BY event_uid")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            };
+            let before = rows(conn)?;
+            for snapshot in [first, second] {
+                let parking = RestoreSceneIdParking::for_snapshot(snapshot);
+                let tx = conn.unchecked_transaction()?;
+                tx.pragma_update(None, "defer_foreign_keys", true)?;
+                assert_eq!(parking.park(&tx, "p")?, 1);
+                // The value the parking really writes: the shared mark, which
+                // is the first eight hex characters of SHA-256 of either id.
+                let parked: String = tx.query_row(
+                    "SELECT scene_id FROM change_events WHERE event_uid = 'here'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(parked, format!("{RESTORE_PARK_ROOT}03981b6c__here"));
+                assert_eq!(parking.remaining(&tx)?, 1);
+                assert_eq!(parking.restore(&tx)?, 0);
+                assert_eq!(parking.remaining(&tx)?, 0);
+                tx.commit()?;
+                assert_eq!(rows(conn)?, before, "restore of {snapshot}");
+            }
+            assert_chain_ok(conn, "p");
+            Ok(())
+        })
+        .expect("park and restore twice");
     }
 
     #[test]

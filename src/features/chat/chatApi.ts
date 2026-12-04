@@ -518,15 +518,12 @@ export async function addMessage(
     metadata?: string;
     /** Stable completion time captured before transport; retained on retry. */
     createdAt?: string;
-    /**
-     * Completed turns reserve their forward-only Chronicle events before the
-     * durable write. Their retries disable the legacy insert-time capture.
-     */
+    /** 保存を再試行するときは、先に予約したタイムラプスの記録を二重に取らない。 */
     recordTimelapse?: boolean;
-    /**
-     * 出典用に先に作った同じ session の未確定の assistant 行（空の本文、metadata なし）だけ更新する（無ければ INSERT。確定済みは下の照合へ）。
-     */
+    /** 同じ会話の未確定の出典行（空の本文、metadata なし）だけ更新する。 */
     replaceReservedAssistant?: boolean;
+    /** 再開の起点の時刻が一致するときだけ空の出典行を更新する。 */
+    requireReservedAssistantCreatedAt?: boolean;
   },
 ): Promise<ChatMessage> {
   const id = extra?.id ?? crypto.randomUUID();
@@ -561,6 +558,9 @@ export async function addMessage(
             eq(chatMessages.role, "assistant"),
             eq(chatMessages.content, ""),
             isNull(chatMessages.metadata),
+            extra.requireReservedAssistantCreatedAt
+              ? eq(chatMessages.createdAt, values.createdAt)
+              : undefined,
           ),
         })
       : insert.onConflictDoNothing({ target: chatMessages.id })

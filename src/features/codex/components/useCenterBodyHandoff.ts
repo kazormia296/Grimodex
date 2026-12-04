@@ -8,6 +8,7 @@ import {
   isCenterBodyTakenOver,
   useCenterBodyClaimed,
   useCenterBodyTakenOver,
+  type CenterBodyKind,
 } from "@/features/editor/centerBodyClaims";
 import { flushAutoSavesForEntity } from "@/hooks/useAutoSave";
 import { debugLog, errorDetail } from "@/lib/debugLog";
@@ -21,6 +22,8 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 export type CodexCenterState = "none" | "preparing" | "mounted";
 
 interface Options {
+  /** 項目の種類。断片には広い表示の中央が無い（center は常に none）。 */
+  kind?: CenterBodyKind;
   entryId: string;
   center: CodexCenterState;
   /** 本文の再読込（外部の版の採用）で、失敗した受け渡しをやり直す。 */
@@ -32,27 +35,34 @@ interface Options {
   onCenterReady?: () => void;
 }
 
-function hasCodexConflict(
+function countConflicts(
   conflicts: ReturnType<typeof useExternalWriteStore.getState>["conflicts"],
+  kind: CenterBodyKind,
   entryId: string,
 ): number {
   return conflicts.filter(
     (conflict) =>
-      conflict.documentKey?.kind === "codex" &&
+      conflict.documentKey?.kind === kind &&
       conflict.documentKey.id === entryId,
   ).length;
 }
+
+const LOAD_FAILED_KEY = {
+  codex: "codex.store.loadFailed",
+  snippet: "snippets.store.loadFailed",
+} as const;
 
 /**
  * 同じ本文を中央と詳細欄の 2 か所から書かないための受け渡し。欄は mount した
  * まま隠す（unmount の保存が古い本文を書き戻さないようにする）。
  *
- * 中央はもう 1 つあり得る。Codex のタブ（centerBodyClaims の登録）がこの項目を
+ * 中央はもう 1 つあり得る。中央のタブ（centerBodyClaims の登録）がこの項目を
  * 持つ間は、欄を隠さずに読むだけにする。中央が読んだ後は、どちらの場合も、本文を
  * 書くのは DB を読み直した後から。タブの中央が読まずに登録を下ろした時（詳細欄の
  * 保存の失敗など）は、読み直さずに欄の下書きを残す。
  */
 export function useCenterBodyHandoff({
+  kind = "codex",
   entryId,
   center,
   reloadToken,
@@ -60,8 +70,8 @@ export function useCenterBodyHandoff({
   loadBodyAfterCenter,
   onCenterReady,
 }: Options) {
-  const claimed = useCenterBodyClaimed("codex", entryId);
-  const takenOver = useCenterBodyTakenOver("codex", entryId);
+  const claimed = useCenterBodyClaimed(kind, entryId);
+  const takenOver = useCenterBodyTakenOver(kind, entryId);
   // 中央があった後は、DB を読み直すまで欄の本文は古いかもしれない。読み直すまで、
   // 広い表示の中央の後は欄を隠し、タブの中央の後は読むだけにする。
   const [staleAfter, setStaleAfter] = useState<"wide" | "tab" | null>(null);
@@ -75,15 +85,15 @@ export function useCenterBodyHandoff({
   useEffect(
     () =>
       subscribeCenterBodyClaims(() => {
-        if (isCenterBodyTakenOver("codex", entryId)) {
+        if (isCenterBodyTakenOver(kind, entryId)) {
           setStaleAfter((current) => current ?? "tab");
         }
       }),
-    [entryId],
+    [kind, entryId],
   );
 
   const conflictCount = useExternalWriteStore((state) =>
-    hasCodexConflict(state.conflicts, entryId),
+    countConflicts(state.conflicts, kind, entryId),
   );
   const [savedWhileBlocked, setSavedWhileBlocked] = useState(0);
   const attempt = `${conflictCount}:${reloadToken}:${savedWhileBlocked}`;
@@ -127,10 +137,10 @@ export function useCenterBodyHandoff({
     let cancelled = false;
     void (async () => {
       const warn = (step: string) => (error: unknown) => {
-        debugLog.warn("CodexDetail", step, errorDetail(error));
+        debugLog.warn("CenterBodyHandoff", step, errorDetail(error));
       };
       // 中央が外れる時の保存か破棄を待つ。失敗した下書きは AutoSave が持ち続ける。
-      await flushAutoSavesForEntity("codex", entryId).catch(
+      await flushAutoSavesForEntity(kind, entryId).catch(
         warn("center editor save failed"),
       );
       // 保存に失敗しても DB を読み直す。欄が写しを受けていない間があると、古い
@@ -142,18 +152,18 @@ export function useCenterBodyHandoff({
         // 読めない時は本文欄を隠して書かないままにする。再読込、幅の往復、
         // 項目の切替えでやり直す。
         warn("body reload failed")(error);
-        if (!cancelled) toast.error(i18next.t("codex.store.loadFailed"));
+        if (!cancelled) toast.error(i18next.t(LOAD_FAILED_KEY[kind]));
         return;
       }
       // 読む間に中央がまた開いたら、当てない（次に閉じた時に読み直す）。
-      if (cancelled || isCenterBodyClaimed("codex", entryId)) return;
+      if (cancelled || isCenterBodyClaimed(kind, entryId)) return;
       apply();
       setStaleAfter(null);
     })();
     return () => {
       cancelled = true;
     };
-  }, [stale, center, claimed, entryId, reloadToken]);
+  }, [stale, center, claimed, kind, entryId, reloadToken]);
 
   const notifyBodySaved = useCallback(() => {
     if (failedRef.current) setSavedWhileBlocked((count) => count + 1);

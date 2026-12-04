@@ -10,9 +10,11 @@ import {
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 import type { ChatTurnPreflightResult } from "./chatTurnPreflight";
 
-type NotifierTurn = Parameters<
-  ReturnType<typeof createAgentRunNotifier>["forTurn"]
->[0];
+type Notifier = ReturnType<typeof createAgentRunNotifier>;
+type NotifierTurn = Extract<
+  Parameters<Notifier["forTurn"]>[0],
+  { userMessageId: string }
+>;
 type Overrides = Pick<NotifierTurn, "provider" | "model" | "endpointId">;
 type ResolvedOverrides = {
   provider: string;
@@ -51,7 +53,7 @@ export function createTurnAgentRunFactory(notify: typeof notifyAgentRun) {
     notify,
     workspacePath: () => startingWorkspacePath,
   });
-  return (turn: Turn): TurnAgentRun | undefined => {
+  const create = (turn: Turn): TurnAgentRun | undefined => {
     const { agentPath, chatSessionId, workspacePath, operationId, projectId } =
       turn;
     if (!agentPath || !chatSessionId || !workspacePath) return undefined;
@@ -120,6 +122,7 @@ export function createTurnAgentRunFactory(notify: typeof notifyAgentRun) {
       closeUnconfirmed: (cause) => hooks?.closeUnconfirmed(cause) ?? noop(),
     };
   };
+  return Object.assign(create, { adopt: notifier.adopt });
 }
 
 let forProductionTurn: ReturnType<typeof createTurnAgentRunFactory> | undefined;
@@ -128,4 +131,11 @@ export function createTurnAgentRun(turn: Turn): TurnAgentRun | undefined {
   if (!AGENT_RUN_NOTIFY_ENABLED) return undefined;
   forProductionTurn ??= createTurnAgentRunFactory(notifyAgentRun);
   return forProductionTurn(turn);
+}
+
+export function adoptTurnAgentRun(
+  turn: Parameters<Notifier["adopt"]>[0],
+): AgentRunTurnHooks {
+  forProductionTurn ??= createTurnAgentRunFactory(notifyAgentRun);
+  return forProductionTurn.adopt(turn);
 }

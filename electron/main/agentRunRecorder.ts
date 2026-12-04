@@ -12,7 +12,7 @@ import {
   type AgentRunResumeBlockReason,
   type AgentRunTerminalReason,
 } from "../shared/agentRunTypes.js";
-import type { NapiBackendLike } from "../shared/ipcContract.js";
+import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
 import {
   buildAgentRunResponseCheckpoint,
   buildInitialAgentRunCheckpoint,
@@ -31,6 +31,7 @@ import type {
   PendingApproval,
 } from "./agentRunRecorderPort.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
+import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 
 type RunBackend = Required<
   Pick<
@@ -68,6 +69,7 @@ type ResumeClaim = {
   requestId: string;
 };
 type ResumeAdoption = RunBinding & ResumeClaim;
+type ResumeEndpoint = Pick<StartInput, "providerId" | "endpointHash">;
 type ResumeGate =
   | { kind: "allowed" }
   | { kind: "blocked"; detail: AgentRunResumeBlockReason };
@@ -96,6 +98,7 @@ interface InterruptedRunScope {
     fingerprint: string,
     checkpoint: NonNullable<TrackedRun["checkpoint"]>,
     claimAt: number,
+    endpoint: ResumeEndpoint,
   ): void;
   close(
     input: { runId: string; version: number } & (
@@ -232,6 +235,7 @@ interface TrackedRun {
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
   checkpoint?: { value: AgentRunCheckpointV1; step: number };
+  issuedProvenance: Map<string, string>;
   dirty: boolean;
   pendingTransitions: number;
   interruptRequested?: boolean;
@@ -244,6 +248,7 @@ interface Operation {
   assistantMessageId: string;
   ready: Promise<TrackedRun | undefined>;
   run?: TrackedRun;
+  resumeEndpoint?: ResumeEndpoint;
 }
 
 interface ExecutionBinding {
@@ -311,6 +316,9 @@ interface AgentRunRecorder
     providerAllowed: boolean,
   ): Promise<boolean>;
   hasPendingResume(): boolean;
+  prepareResumeSend(
+    key: RunKey & { projectId: unknown },
+  ): ((settings: unknown, args: CommandArgs) => void) | undefined;
   recoverWorkspace(input: {
     minActivityAgeSecs: number;
   }): Promise<WorkspaceRecovery>;
@@ -740,6 +748,7 @@ export function createAgentRunRecorder({
         value: initialCheckpoint.checkpoint,
         step: 1,
       },
+      issuedProvenance: new Map(),
       dirty: false,
       pendingTransitions: 0,
     };
@@ -1369,7 +1378,7 @@ export function createAgentRunRecorder({
             ? "replay"
             : "conflict";
         },
-        adoptResume(input, fingerprint, checkpoint, claimAt) {
+        adoptResume(input, fingerprint, checkpoint, claimAt, endpoint) {
           assertAdmission(scope);
           const {
             runId,
@@ -1409,6 +1418,7 @@ export function createAgentRunRecorder({
               assistantMessageId: assistant.id,
             },
             checkpoint,
+            issuedProvenance: new Map(),
             dirty: false,
             pendingTransitions: 0,
           };
@@ -1449,6 +1459,7 @@ export function createAgentRunRecorder({
             assistantMessageId: assistant.id,
             ready: Promise.resolve(run),
             run,
+            resumeEndpoint: endpoint,
           });
           ensureHeartbeat(scope);
         },
@@ -1504,6 +1515,41 @@ export function createAgentRunRecorder({
           status !== "interrupted" &&
           !terminalStatuses.has(status),
       ),
+
+    prepareResumeSend(key) {
+      const scope = workspace;
+      const operation = scope.operations.get(operationKey(key));
+      const endpoint = operation?.resumeEndpoint;
+      if (!endpoint) return;
+      return (settings, args) => {
+        const run = operation.run;
+        if (
+          scope !== workspace ||
+          scope.quiescing ||
+          !isEnabled() ||
+          run?.binding.projectId !== key.projectId ||
+          run?.state.status !== "running" ||
+          !run.resumeAck ||
+          run.resumeAck.timer !== undefined ||
+          run.interruptRequested ||
+          run.pendingTransitions > 0 ||
+          run.dirty
+        ) {
+          throw new Error("再開した回は送信できません");
+        }
+        const binding = resolveAgentRunBinding(settings, {
+          provider: args.provider,
+          model: args.model === "" ? undefined : args.model,
+          endpointId: args.endpointId === "" ? undefined : args.endpointId,
+        });
+        if (
+          binding?.providerId !== endpoint.providerId ||
+          binding?.endpointHash !== endpoint.endpointHash
+        ) {
+          throw new Error("再開した回の接続先が変わりました");
+        }
+      };
+    },
 
     async acknowledgeResume(key, providerAllowed) {
       if (!isEnabled() || workspace.quiescing) return false;
@@ -1963,10 +2009,22 @@ export function createAgentRunRecorder({
     updateToolCall(
       runId,
       { executionId, toolCallId },
-      { mainOwnedProvenanceId, capabilityState, executionState },
+      {
+        mainOwnedProvenanceId,
+        expectedProvenanceId,
+        capabilityState,
+        executionState,
+      },
     ) {
-      return fromPort(runId, (scope, run) =>
-        mutate(run, async () => {
+      return fromPort(runId, (scope, run) => {
+        const key = JSON.stringify([executionId, toolCallId]);
+        if (
+          expectedProvenanceId !== undefined &&
+          run.issuedProvenance.get(key) !== expectedProvenanceId
+        ) {
+          throw new Error("AGENT_LEDGER_PROVENANCE_MISMATCH");
+        }
+        return mutate(run, async () => {
           await native(
             scope,
             "agentRunUpdateToolCall",
@@ -1980,8 +2038,11 @@ export function createAgentRunRecorder({
             },
             runId,
           );
-        }),
-      );
+          if (mainOwnedProvenanceId && capabilityState === "issued") {
+            run.issuedProvenance.set(key, mainOwnedProvenanceId);
+          }
+        });
+      });
     },
 
     resolveRun({ senderId, projectId, executionId }): AgentRunResolution {
@@ -1989,25 +2050,32 @@ export function createAgentRunRecorder({
       if (scope.quiescing) return { kind: "unrecorded" };
       if (!isEnabled()) return { kind: "not_recording" };
       const execution = scope.executions.get(executionId);
-      const isCurrent = (run: TrackedRun) =>
+      const matchesExecution = (run: TrackedRun) =>
         scope.executions.get(executionId) === execution &&
         run.binding.senderId === senderId &&
         run.binding.projectId === projectId &&
         activeStatuses.has(run.state.status);
-      if (!execution?.recorded || !isCurrent(execution.run)) {
+      if (!execution?.recorded || !matchesExecution(execution.run)) {
         return { kind: "unrecorded" };
       }
       const { run } = execution;
       return {
         kind: "recorded",
         runId: run.state.runId,
+        isCurrent: () =>
+          scope === workspace &&
+          !scope.quiescing &&
+          isEnabled() &&
+          scope.runs.get(run.state.runId) === run &&
+          !run.interruptRequested &&
+          matchesExecution(run),
         async transact(op) {
           assertAdmission(scope, run);
           if (transactions.getStore()) {
             throw new Error("AGENT_RUN_REENTRANT_TRANSACTION");
           }
           return enqueue(scope, run, () => {
-            if (!isCurrent(run)) {
+            if (!matchesExecution(run)) {
               throw new Error("AGENT_RUN_NOT_FOUND");
             }
             return mutate(run, async () => {
