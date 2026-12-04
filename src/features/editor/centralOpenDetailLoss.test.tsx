@@ -2157,6 +2157,27 @@ describe(
         expect(stored(field)).toBe(typed);
         expect(typed).toContain("[N]");
         expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+        // 外れた欄の未保存の印も残らない。
+        expect(
+          useEditorSessionStore.getState().isDocumentDirty(phaseKey(d.a)),
+        ).toBe(false);
+      },
+    );
+
+    it.each(phaseTable)(
+      "%s：先に phase の出ない場面で開いた欄でも、その phase が出た時に戻る",
+      async (_name, field) => {
+        const d = await leaveFailedDraft(field);
+        act(() => useTreeStore.setState({ activeSceneId: undefined }));
+        const view = reopen(d.a);
+        await waitDetail(view, "start.", true);
+        await sleep(80);
+        expect(stored(field)).toBe(before(field));
+
+        act(() => useTreeStore.setState({ activeSceneId: "scene-1" }));
+
+        await waitShown(view, field, draft(field));
+        await waitStored(field, draft(field));
       },
     );
 
