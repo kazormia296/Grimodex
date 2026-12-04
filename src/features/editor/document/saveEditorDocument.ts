@@ -7,6 +7,7 @@ import {
 } from "@/features/editor/persistSceneBody";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
@@ -39,8 +40,11 @@ export interface EditorDocumentServices {
       timelapseDocumentIdentity?: TimelapseDocumentIdentity;
       preexistingDraft?: boolean;
       writer?: "editor-autosave";
+      unplacedBeatsDoc: string;
     },
   ) => Promise<PersistedSceneBody>;
+  /** 場面の保存が書き戻す未配置ビート。`persistSceneBody` を呼ぶ時点で読む。 */
+  readUnplacedBeatsDoc: (sceneId: string) => string;
   updateCodexPhase: (
     phaseId: string,
     data: { contentOverride: string },
@@ -121,6 +125,8 @@ export function serializeSnippet(doc: ProseMirrorNode): string {
 
 export const defaultEditorDocumentServices: EditorDocumentServices = {
   persistSceneBody,
+  readUnplacedBeatsDoc: (sceneId) =>
+    JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId)),
   updateCodexPhase: (phaseId, data, options) =>
     usePhaseStore.getState().updatePhase(phaseId, data, options),
   updateCodexText: (id, data, options) =>
@@ -159,6 +165,7 @@ export async function saveEditorDocument(
           // この関数の呼び手は作者自身の editor の autosave だけ（EAR-1）。
           // 外部の書き換えは persistSceneBody を直接呼び、既定の fence を使う。
           writer: "editor-autosave",
+          unplacedBeatsDoc: services.readUnplacedBeatsDoc(binding.id),
         },
       );
       return {
