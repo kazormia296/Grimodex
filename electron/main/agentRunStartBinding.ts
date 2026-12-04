@@ -63,45 +63,63 @@ export function createAgentRunStartBindingResolver(deps: {
         return undefined;
       }
 
-      const settings: unknown = JSON.parse(raw);
-      if (!isRecord(settings)) return undefined;
-      const providerId = provider ?? settings.provider;
-      const modelId = model ?? settings.model;
-      // Native は設定の読取・解析に失敗すると空 model の既定値を返す。
-      if (
-        typeof providerId !== "string" ||
-        !HTTP_PROVIDERS.has(providerId) ||
-        !isIdentifier(modelId)
-      )
-        return undefined;
-
-      let endpointUrl: string | null = null;
-      if (providerId === "ollama") {
-        if (typeof settings.ollamaEndpoint !== "string") return undefined;
-        endpointUrl = settings.ollamaEndpoint;
-      } else if (providerId === "openai-compatible") {
-        const endpoints = settings.openaiCompatibleEndpoints;
-        if (!Array.isArray(endpoints)) return undefined;
-        const preferredId =
-          endpointId ?? settings.activeOpenaiCompatibleEndpointId;
-        // Rust と同じ順序で接続先を選び、選んだ要素だけを検証する。
-        const matchingEndpoint: unknown =
-          typeof preferredId === "string" && preferredId.length > 0
-            ? endpoints.find(
-                (entry) => isRecord(entry) && entry.id === preferredId,
-              )
-            : undefined;
-        const endpoint =
-          matchingEndpoint ?? (endpointId == null ? endpoints[0] : undefined);
-        if (!isConfiguredEndpoint(endpoint)) return undefined;
-        endpointUrl = endpoint.baseUrl;
-      }
-
-      const endpointHash = computeEndpointHash({ providerId, endpointUrl });
-      if (!endpointHash || performance.now() >= deadlineAt) return undefined;
-      return { providerId, modelId, endpointHash };
+      const result = resolveAgentRunBinding(JSON.parse(raw), request);
+      return performance.now() < deadlineAt &&
+        result &&
+        result.reason === undefined
+        ? result
+        : undefined;
     } catch {
       return undefined;
     }
   };
+}
+
+export function resolveAgentRunBinding(
+  settings: unknown,
+  {
+    provider,
+    model,
+    endpointId,
+  }: {
+    provider?: string | null;
+    model?: string | null;
+    endpointId?: string | null;
+  },
+) {
+  if (!isRecord(settings)) return;
+  const providerId = provider ?? settings.provider;
+  const modelId = model ?? settings.model;
+  if (typeof providerId !== "string" || !HTTP_PROVIDERS.has(providerId))
+    return { reason: "provider_unavailable" } as const;
+  if (!isIdentifier(modelId)) return { reason: "model_unavailable" } as const;
+  if (endpointId != null && !isIdentifier(endpointId))
+    return { reason: "route_unavailable" } as const;
+
+  let endpointUrl: string | null = null;
+  if (providerId === "ollama") {
+    if (typeof settings.ollamaEndpoint !== "string")
+      return { reason: "route_unavailable" } as const;
+    endpointUrl = settings.ollamaEndpoint;
+  } else if (providerId === "openai-compatible") {
+    const endpoints = settings.openaiCompatibleEndpoints;
+    if (!Array.isArray(endpoints))
+      return { reason: "route_unavailable" } as const;
+    const preferredId = endpointId ?? settings.activeOpenaiCompatibleEndpointId;
+    // Native と同じ順序で接続先を選び、選んだ要素だけを検証する。
+    const matchingEndpoint: unknown =
+      typeof preferredId === "string" && preferredId.length > 0
+        ? endpoints.find((entry) => isRecord(entry) && entry.id === preferredId)
+        : undefined;
+    const endpoint =
+      matchingEndpoint ?? (endpointId == null ? endpoints[0] : undefined);
+    if (!isConfiguredEndpoint(endpoint))
+      return { reason: "route_unavailable" } as const;
+    endpointUrl = endpoint.baseUrl;
+  }
+
+  const endpointHash = computeEndpointHash({ providerId, endpointUrl });
+  return endpointHash
+    ? { providerId, modelId, endpointHash }
+    : ({ reason: "route_unavailable" } as const);
 }

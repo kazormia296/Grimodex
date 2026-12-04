@@ -1418,7 +1418,7 @@ it("旗が閉じていれば下限に達した他 owner の行も回収しない
   expect(retry).not.toHaveBeenCalled();
 });
 
-it("再開は旗が開いていても殻の応答を返す", async () => {
+it("再開の依存が無ければ sender や Native に触れず unavailable を返す", async () => {
   const f = fixture();
   await expect(
     f.invoke(resumeCommand, {
@@ -1426,7 +1426,7 @@ it("再開は旗が開いていても殻の応答を返す", async () => {
       operationId: "resume",
       requestId: "request",
     }),
-  ).resolves.toEqual(value("not_recording"));
+  ).resolves.toEqual(value("unavailable"));
   expect(f.eventSender).not.toHaveBeenCalled();
   for (const spy of Object.values(f.backend))
     expect(spy).not.toHaveBeenCalled();
