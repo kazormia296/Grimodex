@@ -633,7 +633,6 @@ export function SnippetDetailContent({
       snippet.id,
       snippet.projectId,
       snippet.title,
-      snippet.content,
       editor,
       documentKey,
       unreadableRef,

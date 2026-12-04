@@ -25,10 +25,7 @@ import type { Snippet } from "@/features/snippets/api";
 import { snippets } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import {
-  discardAllAutoSaves,
-  flushAllAutoSaves,
-} from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import {
   __resetAnnouncerForTest,
   getAnnouncerState,

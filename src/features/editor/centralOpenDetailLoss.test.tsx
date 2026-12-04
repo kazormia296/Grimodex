@@ -123,10 +123,7 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import {
-  discardAllAutoSaves,
-  flushAllAutoSaves,
-} from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import {
   __resetAnnouncerForTest,
   getAnnouncerState,
@@ -757,9 +754,7 @@ describe(
       detail.unmount();
       await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
       const tab = mountTab(d.a);
-      await waitFor(() =>
-        expect(centerNotices()).toHaveLength(1),
-      );
+      await waitFor(() => expect(centerNotices()).toHaveLength(1));
       expect(tab.editor()?.state.doc.textContent ?? "").toBe("");
       expect(getAnnouncerState().polite).not.toContain(
         i18next.t("autoSave.recovered"),

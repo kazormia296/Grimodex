@@ -24,10 +24,7 @@ import { patchChronicleItem } from "@/application/chronicle/chronicleCommands";
 import { uiUpdateEvent } from "@/features/agent-writes/event";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import {
-  discardAllAutoSaves,
-  flushAllAutoSaves,
-} from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import {
   __resetAnnouncerForTest,
   getAnnouncerState,
