@@ -28,6 +28,7 @@ import {
 } from "./tabMotion";
 import { UnsavedDialog } from "./UnsavedDialog";
 import { discardDocumentInGroup, saveScene } from "./editorSaveRegistry";
+import { moveTabAfterSave } from "./moveTabAfterSave";
 import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
 import type { GroupIndex, TabEntry } from "./tabStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
@@ -318,6 +319,12 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
     }
   }
 
+  function activateGroupScene(group: GroupIndex) {
+    const state = useTabStore.getState();
+    const id = group === 0 ? state.activeTabId : state.secondaryActiveTabId;
+    if (id) useTreeStore.getState().setActiveScene(id);
+  }
+
   function handleDrop(e: React.DragEvent, targetNodeId: string) {
     e.preventDefault();
     setDropTarget(null);
@@ -339,14 +346,15 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
       captureTabPositions();
       useTabStore.getState().reorderTab(srcIndex, insertIndex, dstGroup);
     } else {
-      useTabStore
-        .getState()
-        .moveTabBetweenGroups(srcId, srcGroup, dstGroup, insertIndex);
-      const newActiveId =
-        dstGroup === 0
-          ? useTabStore.getState().activeTabId
-          : useTabStore.getState().secondaryActiveTabId;
-      if (newActiveId) useTreeStore.getState().setActiveScene(newActiveId);
+      moveTabAfterSave(
+        {
+          nodeId: srcId,
+          fromGroup: srcGroup,
+          toGroup: dstGroup,
+          insertIndex,
+        },
+        () => activateGroupScene(dstGroup),
+      );
     }
   }
 
@@ -367,12 +375,10 @@ export function TabBar({ groupIndex = 0 }: TabBarProps) {
       captureTabPositions();
       useTabStore.getState().reorderTab(srcIndex, tabs.length, dstGroup);
     } else {
-      useTabStore.getState().moveTabBetweenGroups(srcId, srcGroup, dstGroup);
-      const newActiveId =
-        dstGroup === 0
-          ? useTabStore.getState().activeTabId
-          : useTabStore.getState().secondaryActiveTabId;
-      if (newActiveId) useTreeStore.getState().setActiveScene(newActiveId);
+      moveTabAfterSave(
+        { nodeId: srcId, fromGroup: srcGroup, toGroup: dstGroup },
+        () => activateGroupScene(dstGroup),
+      );
     }
   }
 

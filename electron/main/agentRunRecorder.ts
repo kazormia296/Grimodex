@@ -232,6 +232,7 @@ interface TrackedRun {
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
   checkpoint?: { value: AgentRunCheckpointV1; step: number };
+  issuedProvenance: Map<string, string>;
   dirty: boolean;
   pendingTransitions: number;
   interruptRequested?: boolean;
@@ -740,6 +741,7 @@ export function createAgentRunRecorder({
         value: initialCheckpoint.checkpoint,
         step: 1,
       },
+      issuedProvenance: new Map(),
       dirty: false,
       pendingTransitions: 0,
     };
@@ -1409,6 +1411,7 @@ export function createAgentRunRecorder({
               assistantMessageId: assistant.id,
             },
             checkpoint,
+            issuedProvenance: new Map(),
             dirty: false,
             pendingTransitions: 0,
           };
@@ -1963,10 +1966,22 @@ export function createAgentRunRecorder({
     updateToolCall(
       runId,
       { executionId, toolCallId },
-      { mainOwnedProvenanceId, capabilityState, executionState },
+      {
+        mainOwnedProvenanceId,
+        expectedProvenanceId,
+        capabilityState,
+        executionState,
+      },
     ) {
-      return fromPort(runId, (scope, run) =>
-        mutate(run, async () => {
+      return fromPort(runId, (scope, run) => {
+        const key = JSON.stringify([executionId, toolCallId]);
+        if (
+          expectedProvenanceId !== undefined &&
+          run.issuedProvenance.get(key) !== expectedProvenanceId
+        ) {
+          throw new Error("AGENT_LEDGER_PROVENANCE_MISMATCH");
+        }
+        return mutate(run, async () => {
           await native(
             scope,
             "agentRunUpdateToolCall",
@@ -1980,8 +1995,11 @@ export function createAgentRunRecorder({
             },
             runId,
           );
-        }),
-      );
+          if (mainOwnedProvenanceId && capabilityState === "issued") {
+            run.issuedProvenance.set(key, mainOwnedProvenanceId);
+          }
+        });
+      });
     },
 
     resolveRun({ senderId, projectId, executionId }): AgentRunResolution {
@@ -1989,25 +2007,32 @@ export function createAgentRunRecorder({
       if (scope.quiescing) return { kind: "unrecorded" };
       if (!isEnabled()) return { kind: "not_recording" };
       const execution = scope.executions.get(executionId);
-      const isCurrent = (run: TrackedRun) =>
+      const matchesExecution = (run: TrackedRun) =>
         scope.executions.get(executionId) === execution &&
         run.binding.senderId === senderId &&
         run.binding.projectId === projectId &&
         activeStatuses.has(run.state.status);
-      if (!execution?.recorded || !isCurrent(execution.run)) {
+      if (!execution?.recorded || !matchesExecution(execution.run)) {
         return { kind: "unrecorded" };
       }
       const { run } = execution;
       return {
         kind: "recorded",
         runId: run.state.runId,
+        isCurrent: () =>
+          scope === workspace &&
+          !scope.quiescing &&
+          isEnabled() &&
+          scope.runs.get(run.state.runId) === run &&
+          !run.interruptRequested &&
+          matchesExecution(run),
         async transact(op) {
           assertAdmission(scope, run);
           if (transactions.getStore()) {
             throw new Error("AGENT_RUN_REENTRANT_TRANSACTION");
           }
           return enqueue(scope, run, () => {
-            if (!isCurrent(run)) {
+            if (!matchesExecution(run)) {
               throw new Error("AGENT_RUN_NOT_FOUND");
             }
             return mutate(run, async () => {

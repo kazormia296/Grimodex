@@ -285,6 +285,34 @@ export function hasPendingOrFailedAutoSaveForDocument(
 }
 
 /**
+ * True when an active or retiring AutoSave for any variant of this entity still
+ * owns queued, in-flight, or failed persistence work. An editor that is in the
+ * middle of switching documents keeps this even after its dirty mark is gone.
+ */
+export function hasPendingOrFailedAutoSaveForEntity(
+  kind: DocumentKey["kind"],
+  documentId: string,
+): boolean {
+  const instances = new Set([
+    ...activeAutoSaves.keys(),
+    ...retiringAutoSaves.keys(),
+  ]);
+  return [...instances].some((autoSave) => {
+    let key: DocumentKey | null;
+    try {
+      key = autoSaveDocumentKeyProviders.get(autoSave)?.() ?? null;
+    } catch {
+      return false;
+    }
+    return (
+      key?.kind === kind &&
+      documentIdFromKey(key) === documentId &&
+      (autoSavePendingWorkChecks.get(autoSave)?.() ?? true)
+    );
+  });
+}
+
+/**
  * True when any active or retiring AutoSave still owns queued, in-flight, or
  * failed persistence work. Main asks this before it force-exits after a
  * native shutdown failure, so unsaved text is never dropped silently.

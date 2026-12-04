@@ -422,6 +422,16 @@ export function announcePersistedBinding(
   }
 }
 
+/** その項目の保存の口を登録している editor。詳細欄は口を持たないので含まない。 */
+export function registeredEditorInstances(nodeId: string): Set<string> {
+  const instances = new Set<string>();
+  for (const bucket of handlers.values()) {
+    if (bucket.documentId !== nodeId) continue;
+    for (const instanceId of bucket.handlers.keys()) instances.add(instanceId);
+  }
+  return instances;
+}
+
 /** Save every mounted editor for a raw entity id. No-op when none is open. */
 export async function saveScene(nodeId: string): Promise<void> {
   const pending: Promise<void>[] = [];
