@@ -54,6 +54,8 @@ const h = Object.assign(paneMockState, {
   failBody: false,
   /** 本文の保存を待たせる。 */
   gate: null as Promise<void> | null,
+  /** 出来事の読みを待たせる（再読み込みの途中を作る）。 */
+  readGate: null as Promise<void> | null,
 });
 
 function doc(text: string) {
@@ -79,6 +81,7 @@ function installBridge() {
     invoke: async (cmd: string, args?: { sql?: string; payload?: Row }) => {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
+        if (/from "events"/.test(sql) && h.readGate) await h.readGate;
         return {
           ok: true,
           value: {
@@ -908,6 +911,46 @@ describe(
       reopened.view.unmount();
       const next = openDetail(row());
       await waitDetail(next.view, "start.[D]");
+    });
+
+    it("再読み込みを読んでいる間に失敗が決まった下書きは移さず、次の開き直しで戻す", async () => {
+      const first = openDetail(seed());
+      let failSave!: () => void;
+      h.gate = new Promise<void>((resolve) => (failSave = resolve));
+      h.failBody = true;
+      await type(first.editor, "[D]");
+      first.view.unmount();
+      // 外れた側の保存が書込みで待つまで進める（読みを止める前に）。
+      await waitFor(() => expect(h.attempts).toContain("start.[D]"));
+      const second = openDetail(row());
+      let finishRead!: () => void;
+      h.readGate = new Promise<void>((resolve) => (finishRead = resolve));
+      act(() =>
+        useExternalWriteStore
+          .getState()
+          .bumpReloadNonce({ kind: "chronicle-event", id: EVENT_ID }),
+      );
+
+      const toasts = h.toasts.length;
+      await act(async () => failSave());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts));
+      h.gate = null;
+      h.failBody = false;
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 80)));
+      h.readGate = null;
+      await act(async () => finishRead());
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 80)));
+
+      // 表示と保存先は食い違わない。
+      expect(saved()).toBe("start.");
+      expect(detailEditor(second.view).state.doc.textContent).toBe("start.");
+      second.view.unmount();
+
+      const third = openDetail(row());
+      await waitDetail(third.view, "start.[D]");
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
     });
   },
 );

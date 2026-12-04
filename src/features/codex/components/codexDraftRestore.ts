@@ -32,6 +32,8 @@ export interface CodexDraftBase {
   edited: Set<CodexTextField>;
   /** 部品が外れた。帯は出せない。 */
   retired: boolean;
+  /** 保存先を読み直している数。読み直す間は下書きを移さない。 */
+  reloading: number;
   load: (latest: Texts, fields?: readonly CodexTextField[]) => void;
   wrote: (data: object) => void;
   assertStillBased: (data: Texts) => Promise<void>;
@@ -50,6 +52,7 @@ export function createCodexDraftBase(
     restored: new Set(),
     edited: new Set(),
     retired: false,
+    reloading: 0,
     load(latest, fields = FIELDS) {
       for (const field of fields) {
         base.saved[field] = textOf(latest, field);
@@ -108,7 +111,7 @@ export function useCodexFieldDraft(options: {
   const { entryId, field, base, autoSave, value, canRestore, show } = options;
   useDetachedDraft<string>(`codex:${entryId}:${field}`, autoSave, {
     read: () => ({ value: value.current, base: base.saved[field] }),
-    canRestore,
+    canRestore: () => base.reloading === 0 && canRestore(),
     isEdited: () => base.edited.has(field),
     restore: (draft) => {
       value.current = draft.value;

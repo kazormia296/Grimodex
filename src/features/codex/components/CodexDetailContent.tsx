@@ -429,6 +429,7 @@ export function CodexDetailContent({
     seenExternalReloadRef.current.nonce = externalReloadNonce;
 
     let cancelled = false;
+    draftBase.reloading += 1;
     void (async () => {
       try {
         // Let a structural write that was already dispatched settle before
@@ -453,6 +454,8 @@ export function CodexDetailContent({
       } catch (error) {
         if (cancelled) return;
         toast.error(i18next.t("autoSave.failed", { reason: rootCause(error) }));
+      } finally {
+        draftBase.reloading -= 1;
       }
     })();
 
@@ -462,6 +465,7 @@ export function CodexDetailContent({
   }, [
     documentKey,
     documentStateKey,
+    draftBase,
     entry.id,
     externalReloadNonce,
     replaceDraftFromEntry,

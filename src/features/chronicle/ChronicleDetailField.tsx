@@ -85,6 +85,8 @@ export function ChronicleDetailField({
   const retiredRef = useRef(false);
   /** 戻した下書きを、まだ 1 回も保存していない（保存先と比べてから書く）。 */
   const verifyBaseRef = useRef(false);
+  /** 保存先を読み直している数。読み直す間は下書きを移さない。 */
+  const reloadingRef = useRef(0);
   const loadedVersionRef = useRef(event.version);
   const detailDirtyRef = useRef(false);
   const editGenerationRef = useRef(0);
@@ -160,6 +162,7 @@ export function ChronicleDetailField({
     if (seenExternalReloadRef.current === externalReloadNonce) return;
     seenExternalReloadRef.current = externalReloadNonce;
     let cancelled = false;
+    reloadingRef.current += 1;
     void getEvent(getCurrentProjectId(), event.id)
       .then((latest) => {
         if (!latest) {
@@ -190,6 +193,9 @@ export function ChronicleDetailField({
             reason: error instanceof Error ? error.message : String(error),
           }),
         );
+      })
+      .finally(() => {
+        reloadingRef.current -= 1;
       });
     return () => {
       cancelled = true;
@@ -274,7 +280,9 @@ export function ChronicleDetailField({
 
   useDetachedDraft<string>(`chronicle-event:${event.id}:detail`, autoSave, {
     read: () => ({ value: contentRef.current, base: savedDetailRef.current }),
-    canRestore: () => !isCenterBodyClaimed("chronicle-event", event.id),
+    canRestore: () =>
+      reloadingRef.current === 0 &&
+      !isCenterBodyClaimed("chronicle-event", event.id),
     isEdited: () => editGenerationRef.current > 0,
     restore: (draft) => {
       contentRef.current = draft.value;

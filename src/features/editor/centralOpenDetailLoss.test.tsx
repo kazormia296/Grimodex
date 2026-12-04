@@ -52,6 +52,8 @@ vi.mock("./standaloneKeepMine", async (importOriginal) => {
 
 /** 項目の読みに、残り回数だけ古い行を返す。 */
 const oldEntry = vi.hoisted(() => ({ row: null as unknown, left: 0 }));
+/** 項目の読みを待たせる（再読み込みの途中を作る）。 */
+const reads = vi.hoisted(() => ({ hold: null as null | Promise<void> }));
 vi.mock("@/features/codex/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/features/codex/api")>();
   return {
@@ -60,6 +62,7 @@ vi.mock("@/features/codex/api", async (importOriginal) => {
       ...args: Parameters<typeof actual.getCodexEntry>
     ): ReturnType<typeof actual.getCodexEntry> => {
       const latest = await actual.getCodexEntry(...args);
+      if (reads.hold) await reads.hold;
       if (oldEntry.left === 0) return latest;
       oldEntry.left -= 1;
       return oldEntry.row as typeof latest;
@@ -325,6 +328,7 @@ function seed(centralDelay = 600_000) {
   h.editors.length = 0;
   h.titles.length = 0;
   h.saves.length = 0;
+  reads.hold = null;
   h.toasts.length = 0;
   h.toastIds.length = 0;
   __resetAnnouncerForTest();
@@ -1853,6 +1857,48 @@ describe(
         expect(stored(d.a, field)).toBe(typed);
         expect(typed).toContain("[N]");
         expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      },
+    );
+
+    it.each(fieldTable)(
+      "%s：再読み込みを読んでいる間に失敗が決まった下書きは移さず、次の開き直しで戻す",
+      async (_name, field) => {
+        const d = seed();
+        const first = await openField(d.a, field);
+        const arrival = gate();
+        h.holdArrival = arrival.promise;
+        setFailing([field], true);
+        await edit(first, field);
+        first.unmount();
+        const second = await openField(d.a, field);
+        const read = gate();
+        reads.hold = read.promise;
+        act(() =>
+          useExternalWriteStore
+            .getState()
+            .bumpReloadNonce({ kind: "codex", id: d.a, phaseId: null }),
+        );
+
+        const toasts = h.toasts.length;
+        await act(async () => arrival.open());
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        setFailing([field], false);
+        await sleep(80);
+        reads.hold = null;
+        await act(async () => read.open());
+        await sleep(80);
+
+        // 表示と保存先は食い違わない。
+        expect(stored(d.a, field)).toBe(beforeText(field));
+        expect(shown(second, field)).toBe(beforeText(field));
+        second.unmount();
+
+        await openField(d.a, field);
+        await waitFor(() => expect(stored(d.a, field)).toBe(draftText(field)), {
+          timeout: 8_000,
+        });
       },
     );
   },
