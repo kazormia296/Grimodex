@@ -1,4 +1,8 @@
 import type { IpcMainInvokeEvent } from "electron";
+import {
+  AGENT_RUN_CHECKPOINT_COMMAND,
+  parseAgentRunCheckpointRequest,
+} from "../shared/agentRunCheckpointWire.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_RESUME_COMMANDS,
@@ -33,6 +37,18 @@ const resumeCommands = new Set<string>(
 const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
 
+const checkpointShell: ShellCommandHandlers = {
+  [AGENT_RUN_CHECKPOINT_COMMAND]: async (raw) => {
+    try {
+      if (parseAgentRunCheckpointRequest(raw))
+        return { status: "not_recording" };
+    } catch {
+      // 入力の検査自体が失敗した場合も同じ応答にする。
+    }
+    return { status: "invalid" };
+  },
+};
+
 function readRequest<C extends AgentRunResumeCommand>(
   command: C,
   raw: unknown,
@@ -53,6 +69,12 @@ export function dispatchAgentRunInvoke(
   profileEgress: ProfileEgressGate | undefined,
   resumeDeps?: AgentRunResumeDeps,
 ): Promise<Envelope> | undefined {
+  if (cmd === AGENT_RUN_CHECKPOINT_COMMAND) {
+    return dispatchInvoke(cmd, args as CommandArgs, {
+      backend: null,
+      shell: checkpointShell,
+    });
+  }
   const getContext = () => {
     const { sender } = event;
     return {

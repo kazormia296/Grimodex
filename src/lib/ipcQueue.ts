@@ -1,3 +1,4 @@
+import type { AGENT_RUN_CHECKPOINT_COMMAND } from "@/../electron/shared/agentRunCheckpointWire";
 import type { AGENT_RUN_NOTIFY_COMMAND } from "@/../electron/shared/agentRunLifecycleWire";
 import type { AgentRunResumeWriteCommand } from "@/../electron/shared/agentRunResumeWire";
 import {
@@ -230,6 +231,7 @@ export function enqueueTrackedMutationIpc<T>(
     | "mastra_agent_turn_answer"
     | "mastra_agent_turn_cancel"
     | typeof AGENT_RUN_NOTIFY_COMMAND
+    | typeof AGENT_RUN_CHECKPOINT_COMMAND
     | AgentRunResumeWriteCommand,
   run: () => Promise<T>,
   timeoutMs?: number,
