@@ -95,9 +95,11 @@ export function useDetachedDraft<T>(
     const found = [...(sources.get(key) ?? [])]
       .reverse()
       .find((held) => held.status() !== "clean") as Source<T> | undefined;
-    // 保存の途中なら決着を待つ。通れば戻すものは無い。
+    // 保存の途中なら決着を待つ。書けていれば take は何もしない（帯で止まった欄の
+    // flush は、書かずに成功で返る）。
     if (found?.status() === "saving") {
-      found.flush().then(undefined, () => take(found));
+      const settled = () => take(found);
+      found.flush().then(settled, settled);
     } else if (found) {
       take(found);
     }

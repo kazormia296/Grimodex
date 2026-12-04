@@ -81,7 +81,11 @@ import {
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { watchOpenedTabs } from "@/features/editor/centerOpenSaveFailure";
-import { registerDetailBodySave } from "@/features/editor/centerBodyClaims";
+import {
+  isCenterBodyClaimed,
+  registerDetailBodySave,
+} from "@/features/editor/centerBodyClaims";
+import { createCodexDraftBase, useCodexFieldDraft } from "./codexDraftRestore";
 import { trackPendingEditorWrite } from "@/lib/editorQuiescence";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
 import {
@@ -236,6 +240,7 @@ export function CodexDetailContent({
   );
   const [contentReloadToken, setContentReloadToken] = useState(0);
   const [bodyReloadToken, setBodyReloadToken] = useState(0);
+  const [draftTokens, setDraftTokens] = useState({ content: 0, notes: 0 });
   // tab を移して外れた DetailsTab の、保存が走行中の分も待つ。
   const phaseBodyFlushesRef = useRef(new Set<() => Promise<void>>());
   const bodySavedRef = useRef<() => void>(() => {});
@@ -275,41 +280,52 @@ export function CodexDetailContent({
   const notesRef = useRef(emptyNotes ? "" : (entry.notes ?? ""));
   summaryRef.current = summary;
   notesRef.current = notes;
+  const [draftBase] = useState(() => createCodexDraftBase(entry, documentKey));
+  useEffect(() => {
+    draftBase.retired = false;
+    return () => {
+      draftBase.retired = true;
+    };
+  }, [draftBase]);
 
-  const replaceDraftFromEntry = useCallback((latest: CodexEntry) => {
-    loadedVersionRef.current = latest.version;
-    setType(latest.type as CodexEntryType);
-    nameDraftRef.current = false;
-    setName(latest.name);
-    setSummary(latest.summary ?? "");
-    summaryRef.current = latest.summary ?? "";
-    setContextMode(
-      (latest.contextMode as CodexContextMode | null) ?? "mentioned",
-    );
-    try {
-      setAliases(JSON.parse(latest.aliases ?? "[]") as string[]);
-    } catch {
-      setAliases([]);
-    }
-    try {
-      setExcludedAliases(
-        JSON.parse(latest.excludedAliases ?? "[]") as string[],
+  const replaceDraftFromEntry = useCallback(
+    (latest: CodexEntry) => {
+      loadedVersionRef.current = latest.version;
+      draftBase.load(latest);
+      setType(latest.type as CodexEntryType);
+      nameDraftRef.current = false;
+      setName(latest.name);
+      setSummary(latest.summary ?? "");
+      summaryRef.current = latest.summary ?? "";
+      setContextMode(
+        (latest.contextMode as CodexContextMode | null) ?? "mentioned",
       );
-    } catch {
-      setExcludedAliases([]);
-    }
-    setReadings(parseReadings(latest.readings));
-    setChildrenBudget(
-      (latest.childrenBudget as ChildrenBudgetPreset | null) ?? "compact",
-    );
-    setIcon((latest.icon as string | null) ?? null);
-    contentRef.current =
-      !latest.content || latest.content === "{}" ? "" : latest.content;
-    const latestNotes =
-      !latest.notes || latest.notes === "{}" ? "" : latest.notes;
-    notesRef.current = latestNotes;
-    setNotes(latestNotes);
-  }, []);
+      try {
+        setAliases(JSON.parse(latest.aliases ?? "[]") as string[]);
+      } catch {
+        setAliases([]);
+      }
+      try {
+        setExcludedAliases(
+          JSON.parse(latest.excludedAliases ?? "[]") as string[],
+        );
+      } catch {
+        setExcludedAliases([]);
+      }
+      setReadings(parseReadings(latest.readings));
+      setChildrenBudget(
+        (latest.childrenBudget as ChildrenBudgetPreset | null) ?? "compact",
+      );
+      setIcon((latest.icon as string | null) ?? null);
+      contentRef.current =
+        !latest.content || latest.content === "{}" ? "" : latest.content;
+      const latestNotes =
+        !latest.notes || latest.notes === "{}" ? "" : latest.notes;
+      notesRef.current = latestNotes;
+      setNotes(latestNotes);
+    },
+    [draftBase],
+  );
 
   const markDirty = useCallback(() => {
     editGenerationRef.current += 1;
@@ -474,7 +490,8 @@ export function CodexDetailContent({
       try {
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
-            return await updateText(entry.id, data, {
+            await draftBase.assertStillBased(data);
+            const result = await updateText(entry.id, data, {
               baseVersion,
               ...(data.content !== undefined && timelapseDocumentRef.current
                 ? { timelapseDocument: timelapseDocumentRef.current }
@@ -482,6 +499,8 @@ export function CodexDetailContent({
               ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
               ...(capture ? { ownSaveCapture: capture } : {}),
             });
+            if (result.persisted) draftBase.wrote(data);
+            return result;
           } finally {
             // api に届いた場合は内側で release 済み（冪等）。届かない経路
             // （store の早期 return、例外）の release の owner はここと下の finally。
@@ -499,7 +518,7 @@ export function CodexDetailContent({
         capture?.release();
       }
     },
-    [enqueueVersionedWrite, entry.id, entry.projectId, updateText],
+    [draftBase, enqueueVersionedWrite, entry.id, entry.projectId, updateText],
   );
 
   const persistStructuralPatch = useCallback(
@@ -519,6 +538,7 @@ export function CodexDetailContent({
       const write = enqueueVersionedWrite(async (baseVersion) => {
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
+          draftBase.wrote(patch);
           const pending = { ...pendingStructuralPatchRef.current };
           for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
             if (Object.is(pending[key], patch[key])) {
@@ -531,7 +551,7 @@ export function CodexDetailContent({
       }, writesBody);
       return trackPendingEditorWrite(write);
     },
-    [enqueueVersionedWrite, entry.id, markDirty, update],
+    [draftBase, enqueueVersionedWrite, entry.id, markDirty, update],
   );
 
   // A store refresh for the same id is commonly caused by one field finishing
@@ -567,13 +587,7 @@ export function CodexDetailContent({
   }, [entry.sourceChatMessageId]);
 
   // Auto-save: summary (1 second debounce)
-  const {
-    schedule: scheduleSummarySave,
-    cancel: cancelSummarySave,
-    pause: pauseSummarySave,
-    resume: resumeSummarySave,
-    flush: flushSummarySave,
-  } = useAutoSave(
+  const summaryAutoSave = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
         await persistTextPatch(
@@ -587,15 +601,16 @@ export function CodexDetailContent({
     ),
     1000,
   );
+  const {
+    schedule: scheduleSummarySave,
+    cancel: cancelSummarySave,
+    pause: pauseSummarySave,
+    resume: resumeSummarySave,
+    flush: flushSummarySave,
+  } = summaryAutoSave;
 
   // Auto-save: content (2 second debounce)
-  const {
-    schedule: scheduleContentSave,
-    cancel: cancelContentSave,
-    pause: pauseContentSave,
-    resume: resumeContentSave,
-    flush: flushContentSave,
-  } = useAutoSave(
+  const contentAutoSave = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
         const content = contentRef.current;
@@ -648,15 +663,16 @@ export function CodexDetailContent({
     2000,
     { detachedOwner: () => `codex:${entry.id}` },
   );
+  const {
+    schedule: scheduleContentSave,
+    cancel: cancelContentSave,
+    pause: pauseContentSave,
+    resume: resumeContentSave,
+    flush: flushContentSave,
+  } = contentAutoSave;
 
   // Auto-save: notes (2 second debounce)
-  const {
-    schedule: scheduleNotesSave,
-    cancel: cancelNotesSave,
-    pause: pauseNotesSave,
-    resume: resumeNotesSave,
-    flush: flushNotesSave,
-  } = useAutoSave(
+  const notesAutoSave = useAutoSave(
     useCallback(
       async (context?: QuiescenceProviderFlushOptions) => {
         await persistTextPatch({ notes: notesRef.current }, context);
@@ -665,6 +681,13 @@ export function CodexDetailContent({
     ),
     2000,
   );
+  const {
+    schedule: scheduleNotesSave,
+    cancel: cancelNotesSave,
+    pause: pauseNotesSave,
+    resume: resumeNotesSave,
+    flush: flushNotesSave,
+  } = notesAutoSave;
 
   useEffect(() => {
     if (hasExternalConflict) {
@@ -759,6 +782,7 @@ export function CodexDetailContent({
           // 欄を残して本文だけ替える。版は進めない（版は保存の通知で進む）。
           contentRef.current =
             !latest.content || latest.content === "{}" ? "" : latest.content;
+          draftBase.load(latest, ["content"]);
         } else {
           // 版だけ進めて、ほかの欄の古い下書きで上書きしない。
           replaceDraftFromEntry(latest);
@@ -770,12 +794,55 @@ export function CodexDetailContent({
   });
   bodySavedRef.current = notifyBodySaved;
 
+  // 保存できなかった下書きを、開き直した欄へ戻す（問 90）。
+  const draftField = { entryId: entry.id, base: draftBase };
+  useCodexFieldDraft({
+    ...draftField,
+    field: "summary",
+    autoSave: summaryAutoSave,
+    value: summaryRef,
+    canRestore: () => !readOnly,
+    show: (value) => {
+      setSummary(value);
+      markDirty();
+    },
+  });
+  useCodexFieldDraft({
+    ...draftField,
+    field: "content",
+    autoSave: contentAutoSave,
+    value: contentRef,
+    // 中央が本文を持つ間は戻さない。
+    canRestore: () =>
+      !readOnly &&
+      !bodyWriteBlockedRef.current &&
+      !isCenterBodyClaimed("codex", entry.id),
+    show: () => {
+      setDraftTokens((tokens) => ({ ...tokens, content: tokens.content + 1 }));
+      markDirty();
+    },
+  });
+  useCodexFieldDraft({
+    ...draftField,
+    field: "notes",
+    autoSave: notesAutoSave,
+    value: notesRef,
+    canRestore: () => !readOnly,
+    show: (value) => {
+      setNotes(value);
+      setDraftTokens((tokens) => ({ ...tokens, notes: tokens.notes + 1 }));
+      markDirty();
+    },
+  });
+
   const handleKeepMine = useCallback(async () => {
     const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
     if (!latest) {
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
     loadedVersionRef.current = latest.version;
+    // 手元の版を残すと選んだので、戻した欄も比べずに書く。
+    draftBase.restored.clear();
 
     const pendingStructuralPatch = {
       ...pendingStructuralPatchRef.current,
@@ -814,6 +881,7 @@ export function CodexDetailContent({
     cancelNotesSave,
     cancelSummarySave,
     documentKey,
+    draftBase,
     persistTextPatch,
     entry.id,
     markDirty,
@@ -1104,6 +1172,7 @@ export function CodexDetailContent({
   const handleSummaryChange = (value: string) => {
     setSummary(value);
     summaryRef.current = value;
+    draftBase.edited.add("summary");
     markDirty();
     scheduleSummarySave();
   };
@@ -1114,6 +1183,7 @@ export function CodexDetailContent({
   ) => {
     contentRef.current = content;
     timelapseDocumentRef.current = timelapseDocument;
+    draftBase.edited.add("content");
     markDirty();
     scheduleContentSave();
   };
@@ -1121,6 +1191,7 @@ export function CodexDetailContent({
   const handleNotesChange = (notes: string) => {
     setNotes(notes);
     notesRef.current = notes;
+    draftBase.edited.add("notes");
     markDirty();
     scheduleNotesSave();
   };
@@ -1266,7 +1337,7 @@ export function CodexDetailContent({
             onExternalSync={(content) => {
               contentRef.current = content;
             }}
-            contentReloadToken={contentReloadToken}
+            contentReloadToken={contentReloadToken + draftTokens.content}
             readOnly={readOnly}
             onOpenTimeline={() => handleTabChange("timeline")}
             bodyHidden={bodyHidden}
@@ -1310,6 +1381,7 @@ export function CodexDetailContent({
           <ResearchTab
             notes={notes}
             onNotesChange={handleNotesChange}
+            reloadToken={contentReloadToken + draftTokens.notes}
             readOnly={readOnly}
           />
         )}
