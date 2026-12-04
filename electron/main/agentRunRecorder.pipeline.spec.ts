@@ -1202,6 +1202,116 @@ describe("AgentRun recorder against the real Native addon", () => {
     }
   });
 
+  it("途中経過の質問・結果・計数を実 Native の同じ checkpoint に書き戻す", async () => {
+    const { native, recorder, turn, runId } = await openFixture({
+      w0: {
+        userCreatedAt: "2026-12-03T03:00:00.000Z",
+        assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+        turn: {
+          activeSceneId: null,
+          effectiveSceneId: null,
+          mentionedSceneIds: [],
+          mentionedCodexIds: [],
+          commandInstruction: null,
+        },
+        limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+      },
+    });
+    await expect(
+      recorder.recordResponse({
+        ...turn,
+        executionId: "execution",
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+        toolUses: [
+          { id: "ask", name: "ask_user", input: {} },
+          { id: "read", name: "get_scene", input: { sceneId: "scene" } },
+        ],
+      }),
+    ).resolves.toBe("recorded");
+    const question = {
+      toolUseId: "ask",
+      spec: {
+        questions: [
+          {
+            question: "質問",
+            kind: "text" as const,
+            options: [],
+            allowFreeText: true,
+          },
+        ],
+      },
+    };
+    const readCheckpoint = async () => {
+      const row = JSON.parse(await native.agentRunReadResumeState!({ runId }));
+      return { step: row.checkpointStep, checkpoint: row.checkpoint };
+    };
+    await expect(
+      recorder.recordCheckpointCut(turn, {
+        kind: "question",
+        ...question,
+      }),
+    ).resolves.toBe("recorded");
+    expect(await readCheckpoint()).toMatchObject({
+      step: 3,
+      checkpoint: { phase: "question", question },
+    });
+    const results = [
+      {
+        toolUseId: "ask",
+        content: "回答",
+        isError: false,
+        summary: "1 件",
+        tokensUsed: 1,
+      },
+      {
+        toolUseId: "read",
+        content: "場面の本文",
+        isError: false,
+        summary: "場面",
+        tokensUsed: 2,
+      },
+    ];
+    for (const result of results) {
+      await expect(
+        recorder.recordCheckpointCut(turn, {
+          kind: "tool_result",
+          ...result,
+        }),
+      ).resolves.toBe("recorded");
+    }
+    const counters = {
+      totalCalls: 1,
+      userQuestionCalls: 1,
+      totalTokens: 3,
+      limitMessageInserted: false,
+      limitReason: null,
+      research: { callCount: 0 },
+      uiOperations: { attempts: 0 },
+      ir: { calls: 0, chars: 0 },
+      tokensIn: 1,
+      tokensOut: 2,
+      cost: null,
+    };
+    await expect(
+      recorder.recordCheckpointCut(turn, {
+        kind: "counters",
+        counters,
+      }),
+    ).resolves.toBe("recorded");
+    expect(await readCheckpoint()).toMatchObject({
+      step: 6,
+      checkpoint: {
+        phase: "awaiting_response",
+        counters,
+        question: null,
+        conversation: [
+          { executionId: "execution", toolUseIds: ["ask", "read"], results },
+        ],
+      },
+    });
+  });
+
   it("実 Native では親の応答を台帳とチェックポイントに書き、研究の枝は監査だけに残す", async () => {
     const { native, recorder, turn, runId } = await openFixture({
       w0: {

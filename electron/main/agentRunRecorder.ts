@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { AgentRunCheckpointCut } from "../shared/agentRunCheckpointWire.js";
 import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
 import {
   isAgentRunReadRecord,
@@ -14,8 +15,10 @@ import {
 } from "../shared/agentRunTypes.js";
 import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  buildAgentRunCutCheckpoint,
   buildAgentRunResponseCheckpoint,
   buildInitialAgentRunCheckpoint,
+  type AgentRunCheckpointBatch,
   type AgentRunCheckpointV1,
 } from "./agentRunCheckpoint.js";
 import {
@@ -234,7 +237,11 @@ interface TrackedRun {
   mastraMemoryTurn: boolean;
   persistenceKey: TurnPersistenceKey;
   state: AgentRunState;
-  checkpoint?: { value: AgentRunCheckpointV1; step: number };
+  checkpoint?: {
+    value: AgentRunCheckpointV1;
+    step: number;
+    batch?: AgentRunCheckpointBatch;
+  };
   issuedProvenance: Map<string, string>;
   dirty: boolean;
   pendingTransitions: number;
@@ -323,6 +330,10 @@ interface AgentRunRecorder
     minActivityAgeSecs: number;
   }): Promise<WorkspaceRecovery>;
   recordResponse(input: ResponseInput): Promise<ResponseResult>;
+  recordCheckpointCut(
+    key: RunKey & { projectId: string },
+    cut: AgentRunCheckpointCut,
+  ): Promise<"recorded" | "unrecorded" | "not_recording">;
   recordSubagentExecution(input: ExecutionInput): Promise<void>;
   beginFinalizing(
     key: LifecycleKey,
@@ -835,7 +846,7 @@ export function createAgentRunRecorder({
     input: ResponseInput,
   ) {
     const current = run.checkpoint;
-    const { runId, status } = run.state;
+    const { status } = run.state;
     if (!current || scope !== workspace || !activeStatuses.has(status)) return;
     const recorded = current.value.conversation.find(
       ({ executionId }) => executionId === input.executionId,
@@ -850,15 +861,48 @@ export function createAgentRunRecorder({
       return;
     }
 
-    // 応答が一つでも欠けたら、後続の応答で会話を上書きしない。
-    run.checkpoint = undefined;
+    const tools: AgentRunCheckpointBatch["tools"] = new Map();
+    let userQuestionCalls = 0;
+    for (const { id, name } of input.toolUses) {
+      if (name === "ask_user") userQuestionCalls += 1;
+      // 同じ ID の tool が複数あれば、結果をどの呼出しに結ぶか確定できない。
+      tools.set(id, tools.has(id) || !name ? undefined : { name });
+    }
+    await writeCheckpoint(
+      scope,
+      run,
+      current.step,
+      () =>
+        recorded
+          ? undefined
+          : buildAgentRunResponseCheckpoint(current.value, input),
+      {
+        tools,
+        totalCalls:
+          (current.batch?.totalCalls ?? 0) +
+          input.toolUses.length -
+          userQuestionCalls,
+        userQuestionCalls:
+          (current.batch?.userQuestionCalls ?? 0) + userQuestionCalls,
+      },
+    );
+  }
 
+  async function writeCheckpoint(
+    scope: Workspace,
+    run: TrackedRun,
+    previousStep: number,
+    build: () => ReturnType<typeof buildAgentRunCutCheckpoint>,
+    batch: AgentRunCheckpointBatch | undefined,
+  ) {
+    const { runId, status } = run.state;
     let expectedStatus = status;
-    const step = current.step + 1;
+    const step = previousStep + 1;
     try {
-      const next = recorded
-        ? undefined
-        : buildAgentRunResponseCheckpoint(current.value, input);
+      const next = build();
+      if (next === null) return;
+      // 切れ目が一つでも欠けたら、後続の切れ目で上書きしない。
+      run.checkpoint = undefined;
       if (next) {
         await native(
           scope,
@@ -866,10 +910,11 @@ export function createAgentRunRecorder({
           { runId, step, ...next },
           runId,
         );
-        run.checkpoint = { value: next.checkpoint, step };
+        run.checkpoint = { value: next.checkpoint, step, batch };
         return;
       }
     } catch (error) {
+      run.checkpoint = undefined;
       const code = error instanceof Error ? error.message : undefined;
       if (
         code === "AGENT_RUN_CHECKPOINT_CANCELLED" ||
@@ -1792,6 +1837,47 @@ export function createAgentRunRecorder({
         );
       } catch {
         return "failed";
+      }
+    },
+
+    async recordCheckpointCut(key, cut) {
+      if (!isEnabled()) return "not_recording";
+      const scope = workspace;
+      if (scope.quiescing) return "unrecorded";
+      try {
+        return await byOperation(
+          scope,
+          key,
+          async (run) => {
+            if (
+              scope.quiescing ||
+              run.resumeAck?.timer !== undefined ||
+              !run.checkpoint ||
+              !activeStatuses.has(run.state.status)
+            )
+              return "unrecorded";
+            await prepare(scope, run);
+            const current = run.checkpoint;
+            if (
+              scope.quiescing ||
+              !current ||
+              !activeStatuses.has(run.state.status)
+            )
+              return "unrecorded";
+            await writeCheckpoint(
+              scope,
+              run,
+              current.step,
+              () =>
+                buildAgentRunCutCheckpoint(current.value, current.batch, cut),
+              current.batch,
+            );
+            return "recorded";
+          },
+          "unchecked",
+        );
+      } catch {
+        return "unrecorded";
       }
     },
 
