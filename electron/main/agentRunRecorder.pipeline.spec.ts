@@ -1,22 +1,29 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
 import {
   AGENT_RUN_NOTIFY_COMMAND,
   type AgentRunNotifyRequest,
 } from "../shared/agentRunLifecycleWire.js";
-import { IPC, type Envelope } from "../shared/ipcContract.js";
+import { IPC, type CommandArgs, type Envelope } from "../shared/ipcContract.js";
 import {
   bindCanonicalAuthorityContext,
   NAPI_COMMANDS,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import {
+  MASTRA_AGENT_TURN_START_COMMAND,
+  type MastraAgentTurnStartRequest,
+} from "../shared/mastraAgentTurnWire.js";
+import { createPerCodePointTokenizer } from "../shared/mastraRead/tokenizer.testSupport.js";
+import { deferred } from "../test-fixtures/deferred.js";
 import {
   AGENT_APPROVAL_CAPABILITY_TTL_MS,
   createAgentApprovalExchange,
@@ -35,15 +42,22 @@ import {
   bindRendererAuthorityForIpc,
   consumeAndBindAgentAuthorityCapability,
   isAgentToolPolicyAllowed,
+  issueAgentAuthorityCapabilitiesForSender,
   prepareAgentAuthorityCapability,
   recordLegacyAgentResponse,
   registerIpcRouter,
 } from "./ipc.js";
+import type {
+  AgentAuditRequest,
+  AgentWireResponse,
+} from "./mastra/agentWire.js";
 import { createMainReadDb } from "./mastraRead/db.js";
+import { createMastraTurnOwner } from "./mastraTurnOwner.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 
 const ipc = vi.hoisted(() => ({
   getWindow: vi.fn(),
+  fromWebContents: vi.fn(() => null as unknown),
   handle:
     vi.fn<
       (
@@ -58,6 +72,7 @@ const ipc = vi.hoisted(() => ({
 }));
 
 vi.mock("electron", () => ({
+  BrowserWindow: { fromWebContents: ipc.fromWebContents },
   dialog: {},
   ipcMain: { handle: ipc.handle, on: vi.fn() },
 }));
@@ -99,6 +114,7 @@ afterEach(async () => {
   try {
     await backend?.shutdownWorkspaceLifecycle();
   } finally {
+    ipc.fromWebContents.mockReset();
     if (root) await rm(root, { recursive: true, force: true });
     backend = undefined;
     root = undefined;
@@ -106,14 +122,18 @@ afterEach(async () => {
 });
 
 const fixtureDigest = "a".repeat(64);
+const fixtureAiPolicy =
+  '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}';
 
 async function openFixture({
   route = "legacy",
+  projectId: fixtureProjectId,
   readPersistence = false,
   toolInputDigest = () => fixtureDigest,
   w0,
 }: {
   route?: TurnFixture["route"];
+  projectId?: string;
   readPersistence?: boolean;
   toolInputDigest?: typeof agentToolInputDigest;
   w0?: TurnFixture["w0"];
@@ -123,13 +143,35 @@ async function openFixture({
   await mkdir(appData);
   const native = new Backend(appData);
   backend = native;
-  const { path: workspacePath, projectId } = JSON.parse(
-    await native.seedSampleWorkspace(
-      "ja",
-      '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
-    ),
+  const { path: workspacePath, projectId: sampleProjectId } = JSON.parse(
+    await native.seedSampleWorkspace("ja", fixtureAiPolicy),
   ) as { path: string; projectId: string };
   const openResult = await native.openWorkspace(workspacePath);
+  const projectId = fixtureProjectId ?? sampleProjectId;
+  if (fixtureProjectId) {
+    const createdAt = new Date().toISOString();
+    const writeContext = {
+      projectId,
+      sessionId: "a2-fixture",
+      origin: "human",
+    };
+    await native.projectCreate!({
+      ...writeContext,
+      requestId: "a2-project-create",
+      eventUid: "a2-project-create",
+      title: "承認試験用の作品",
+      createdAt,
+      updatedAt: createdAt,
+    });
+    await native.projectPatch!({
+      ...writeContext,
+      requestId: "a2-project-policy",
+      eventUid: "a2-project-policy",
+      baseUpdatedAt: createdAt,
+      updatedAt: new Date().toISOString(),
+      patch: { aiPolicy: fixtureAiPolicy },
+    });
+  }
   const turn = {
     senderId: 7,
     projectId,
@@ -1475,6 +1517,514 @@ describe("AgentRun recorder against the real Native addon", () => {
     });
   });
 });
+
+const productWriters = {
+  stamp_scene_event: ["agent_scene_event_link", "agentSceneEventLink"],
+  unstamp_scene_event: ["agent_scene_event_unlink", "agentSceneEventUnlink"],
+  add_event_relation: ["agent_event_relation_add", "agentEventRelationAdd"],
+  remove_event_relation: [
+    "agent_event_relation_remove",
+    "agentEventRelationRemove",
+  ],
+  delete_event: ["agent_event_delete", "agentEventDelete"],
+} as const;
+
+const approvalRoundTrips = [
+  { toolName: "stamp_scene_event", scenario: "承認" },
+  { toolName: "unstamp_scene_event", scenario: "承認" },
+  { toolName: "add_event_relation", scenario: "承認" },
+  { toolName: "remove_event_relation", scenario: "承認" },
+  { toolName: "delete_event", scenario: "承認" },
+  { toolName: "add_event_relation", scenario: "通常の grant" },
+  { toolName: "add_event_relation", scenario: "承認後の方針変更" },
+  {
+    toolName: "add_event_relation",
+    scenario: "方針の読み取り中に workspace 切替",
+  },
+] as const;
+
+it.each(
+  (["IPC", "Mastra"] as const).flatMap((entry) =>
+    approvalRoundTrips.map((testCase) => ({ entry, ...testCase })),
+  ),
+)(
+  "$entry の製品入口で $toolName を実行する（$scenario）",
+  async ({ entry, toolName, scenario }) => {
+    const fixture = await openFixture({
+      route: entry === "Mastra" ? "mastra" : "legacy",
+      // Mastra の開始はサンプルの default-project を拒む。
+      projectId: randomUUID(),
+      toolInputDigest: agentToolInputDigest,
+    });
+    const { native, recorder, turn, runId, workspacePath, openResult } =
+      fixture;
+    const { senderId, projectId } = turn;
+    const [command, writer] = productWriters[toolName];
+    const toolCallId = randomUUID();
+    const eventId = "approval-event";
+    const effectEventId = "approval-effect";
+    const seedWrite = (id: string) =>
+      bindCanonicalAuthorityContext(
+        {
+          projectId,
+          requestId: `agent-tool:seed-${id}`,
+          sessionId: "seed-session",
+          executionId: `seed-execution-${id}`,
+          mainOwnedProvenanceId: `seed-provenance-${id}`,
+        },
+        "interactive-agent-command",
+      );
+    for (const id of [eventId, effectEventId]) {
+      await native.agentEventCreate({
+        ...seedWrite(id),
+        eventId: id,
+        title: id,
+        startTime: 0,
+      });
+    }
+    const isSceneLink =
+      toolName === "stamp_scene_event" || toolName === "unstamp_scene_event";
+    const sceneId = "approval-scene";
+    if (isSceneLink) {
+      await native.treeNodeCreate(
+        bindCanonicalAuthorityContext(
+          {
+            projectId,
+            requestId: "a2-scene-create",
+            sessionId: "a2-fixture",
+            id: sceneId,
+            nodeType: "scene",
+            title: "承認試験用のシーン",
+            sortOrder: "a0",
+          },
+          "human-direct",
+        ),
+      );
+    }
+    const sceneInput = { sceneId, eventId };
+    const relationInput = { causeEventId: eventId, effectEventId };
+    let linkIncarnation: string | null = null;
+    if (toolName === "unstamp_scene_event") {
+      await native.agentSceneEventLink({
+        ...seedWrite("link"),
+        ...sceneInput,
+      });
+      const { rows: links } = JSON.parse(
+        await native.dbExecute(
+          "SELECT incarnation_token FROM scene_events WHERE scene_id = ? AND event_id = ?",
+          [sceneId, eventId],
+          "all",
+        ),
+      ) as { rows: { incarnation_token: string }[] };
+      linkIncarnation = links[0]!.incarnation_token;
+    }
+    if (toolName === "remove_event_relation") {
+      await native.agentEventRelationAdd({
+        ...seedWrite("relation"),
+        ...relationInput,
+      });
+    }
+    const modelInput = isSceneLink
+      ? sceneInput
+      : toolName === "delete_event"
+        ? { eventId }
+        : relationInput;
+    const expected = isSceneLink
+      ? { linkIncarnation, eventVersion: 1 }
+      : toolName === "delete_event"
+        ? {
+            participants: [],
+            sceneLinks: [],
+            causeEventIds: [],
+            effectEventIds: [],
+          }
+        : {
+            related: toolName === "remove_event_relation",
+            causeVersion: 1,
+            effectVersion: 1,
+          };
+
+    const profile = await createProfileEgressGate(native);
+    profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    const sender = Object.assign(new EventEmitter(), {
+      id: senderId,
+      isDestroyed: () => false,
+      send: vi.fn(),
+    });
+    const win = Object.assign(new EventEmitter(), {
+      id: 1,
+      isDestroyed: () => false,
+      webContents: sender,
+    });
+    ipc.getWindow.mockReturnValue(win);
+    ipc.fromWebContents.mockReturnValue(win);
+    const identity = profile.issueCallerIdentity(senderId);
+    const fromApproval = scenario !== "通常の grant";
+    const denied = scenario !== "承認" && fromApproval;
+    const response: AgentWireResponse = {
+      blocks: [
+        {
+          type: "tool_use",
+          id: toolCallId,
+          name: toolName,
+          input: modelInput,
+        },
+      ],
+      stopReason: "tool_use",
+    };
+    let dispatched = false;
+    const consumePolicyReads = vi.fn();
+    const dbExecute: NapiBackendLike["dbExecute"] = async (...args) => {
+      const result = await native.dbExecute(...args);
+      if (
+        dispatched &&
+        args[0] === "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1"
+      ) {
+        consumePolicyReads(args[1]);
+        if (scenario === "方針の読み取り中に workspace 切替") {
+          profile.observeBackendEvent?.("workspace:opened", {
+            path: path.join(workspacePath, "switched"),
+          });
+          expect(profile.isIssuedCallerIdentity(identity)).toBe(false);
+        }
+      }
+      return result;
+    };
+    const mutation = vi.fn((payload: CommandArgs) => native[writer](payload));
+    const writerBackend = new Proxy(native, {
+      get(target, key) {
+        if (key === writer) return mutation;
+        if (key === "dbExecute") return dbExecute;
+        if (key === "sendAgentMessage")
+          return async () => JSON.stringify(response);
+        const value = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const grantFor = async (executionId: string) => {
+      const call = {
+        senderId,
+        projectId,
+        executionId,
+        toolName,
+        toolCallId,
+        modelInput,
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+      };
+      if (!fromApproval) {
+        const issued = (await issueAgentAuthorityCapabilitiesForSender(
+          senderId,
+          {
+            ...call,
+            auditContext: {
+              projectId,
+              executionId,
+              pathId: "chat_agent_main",
+            },
+          },
+          response,
+          native,
+          identity,
+        )) as AgentWireResponse;
+        const grant = issued.agentAuthorityCapabilities?.[toolCallId];
+        if (!grant) throw new Error("通常の grant を発行できませんでした");
+        return grant;
+      }
+      await recordToolCall(fixture, call, modelInput);
+      const run = recorder.resolveRun(call);
+      if (run.kind !== "recorded")
+        throw new Error("記録済み Run が見つかりません");
+      const pending = deferred<AgentApprovalPendingInfo>();
+      const exchange = createMainAgentApprovalExchange(
+        { backend: native, profile, identity, sender, projectId },
+        {
+          port: recorder,
+          onPending: pending.resolve,
+          setTimer: () => () => {},
+          newId: randomUUID,
+        },
+      );
+      const openApproval = await exchange.observeResponse(call);
+      if (!openApproval) throw new Error("承認対象を読み取れませんでした");
+      const controller = new AbortController();
+      const outcome = openApproval(run, controller.signal);
+      onTestFinished(async () => {
+        controller.abort();
+        await outcome;
+      });
+      const opened = await Promise.race([pending.promise, outcome]);
+      if (!("toolName" in opened))
+        throw new Error(`承認を開けませんでした (${opened.kind})`);
+      expect(
+        exchange.resolve({
+          senderId,
+          projectId,
+          interactionId: opened.interactionId,
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      const approval = await outcome;
+      if (approval.kind !== "approved")
+        throw new Error(`承認が成立しませんでした (${approval.kind})`);
+      expect(await readLedger(native, runId)).toEqual([
+        expect.objectContaining({
+          executionId,
+          toolCallId,
+          capabilityState: "issued",
+          mainOwnedProvenanceId: approval.grant.mainOwnedProvenanceId,
+        }),
+      ]);
+      if (scenario === "承認後の方針変更") {
+        const { rows: projects } = JSON.parse(
+          await native.dbExecute(
+            "SELECT updated_at FROM projects WHERE id = ?",
+            [projectId],
+            "all",
+          ),
+        ) as { rows: { updated_at: string }[] };
+        await native.projectPatch!(
+          bindCanonicalAuthorityContext(
+            {
+              projectId,
+              requestId: "policy-change",
+              sessionId: "author",
+              writerSessionId: "author",
+              baseUpdatedAt: projects[0]!.updated_at,
+              updatedAt: new Date().toISOString(),
+              patch: {
+                aiPolicy: JSON.stringify({
+                  preset: "custom",
+                  toggles: {
+                    chat: true,
+                    bodyWrite: true,
+                    analysis: true,
+                    structureWrite: true,
+                    knowledgeWrite: false,
+                  },
+                }),
+              },
+            },
+            "human-direct",
+          ),
+        );
+      }
+      return approval.grant;
+    };
+
+    const forged = { ...modelInput, expected: { forged: true } };
+    const requestId = agentAuthorityRequestId(toolName, projectId, toolCallId);
+    const receipt = expect.objectContaining({ undoJournalId: requestId });
+    const owner =
+      entry === "Mastra"
+        ? createMastraTurnOwner({
+            open: true,
+            backend: writerBackend,
+            profile,
+            tokenizer: createPerCodePointTokenizer(),
+            secrets: { resolveApiKeyForRequest: () => "fixture" },
+            appVersion: "0.0.0-test",
+            sendWriteCompleted: () => true,
+            issueWriteCapabilities: async (_senderId, args, modelResponse) => ({
+              ...modelResponse,
+              agentAuthorityCapabilities: {
+                [toolCallId]: await grantFor(args.auditContext!.executionId),
+              },
+            }),
+            agentAuthorityRequestId,
+            bindWriteCapability: consumeAndBindAgentAuthorityCapability,
+            loadRuntime: async () => ({
+              createMastraAgentRuntime: () => ({
+                async runTurn(input) {
+                  const request = {
+                    messages: [
+                      { role: "system", content: input.instructions },
+                      ...input.messages,
+                    ],
+                    tools: input.toolDefinitions ?? [],
+                    ...input.route,
+                    systemCacheSegments: input.systemCacheSegments,
+                    systemVolatileTail: input.systemVolatileTail,
+                  } as AgentAuditRequest;
+                  const prepared = input.prepareSend!(request, {
+                    sendIndex: 0,
+                    previous: null,
+                  });
+                  await input.assertSendAllowed?.({
+                    sendIndex: 0,
+                    previous: null,
+                  });
+                  const handle = await input.audit.begin(prepared);
+                  await input.audit.dispatched(handle);
+                  const reply = await input.send(
+                    {
+                      ...prepared,
+                      chatMessageId: handle.chatMessageId!,
+                      auditContext: handle.auditContext,
+                    },
+                    { signal: input.signal },
+                  );
+                  await input.audit.complete(handle, {
+                    response: reply,
+                    usage: {
+                      inputTokens: null,
+                      outputTokens: null,
+                      cacheReadTokens: null,
+                      cacheWriteTokens: null,
+                      cost: null,
+                      stopReason: reply.stopReason,
+                    },
+                  });
+                  const binding = input.bindings?.find(
+                    (candidate) => candidate.name === toolName,
+                  );
+                  if (!binding)
+                    throw new Error("Mastra の書き込みツールが見つかりません");
+                  dispatched = true;
+                  const context = { toolCallId, signal: input.signal };
+                  const result = await binding.execute(forged, context);
+                  expect(JSON.parse(result.text)).toEqual(receipt);
+                  await expect(
+                    binding.execute(forged, context),
+                  ).rejects.toThrow(/WRITE_CAPABILITY_MISSING/);
+                },
+              }),
+            }),
+          })
+        : undefined;
+    registerIpcRouter(
+      writerBackend,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      profile,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      owner,
+    );
+    const registration = ipc.handle.mock.calls.findLast(
+      ([name]) => name === IPC.invoke,
+    );
+    if (!registration) throw new Error("IPC のハンドラーが登録されていません");
+    const [, invoke] = registration;
+    if (entry === "Mastra") {
+      const productJourney = "../scripts/mastra-agent-turn-product-journey.mjs";
+      const { startRequest } = (await import(productJourney)) as {
+        startRequest: (
+          changes: Partial<MastraAgentTurnStartRequest>,
+        ) => MastraAgentTurnStartRequest;
+      };
+      const result = await invoke(
+        { sender },
+        MASTRA_AGENT_TURN_START_COMMAND,
+        startRequest({
+          projectId,
+          chatSessionId: turn.chatSessionId,
+          chatMessageId: turn.assistantMessageId,
+          tools: [toolName],
+        }),
+      );
+      expect.soft(result).toMatchObject(
+        denied
+          ? {
+              ok: false,
+              error: expect.stringMatching(
+                scenario === "承認後の方針変更"
+                  ? /WRITE_CAPABILITY_INVALID/
+                  : /TURN_ABORTED: workspace-switch/,
+              ),
+            }
+          : { ok: true, value: { status: "completed" } },
+      );
+    } else {
+      const grant = await grantFor("ipc-execution");
+      const args = {
+        payload: {
+          ...forged,
+          projectId,
+          requestId,
+          sessionId: "writer-session",
+          eventUid: `${requestId}:event`,
+          origin: "ai-apply",
+          originalTransactionId: null,
+          undoJournalId: null,
+          toolCallId,
+          executionId: grant.executionId,
+          chatMessageId: grant.chatMessageId,
+          mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+          agentAuthorityCapability: grant.capability,
+        },
+      };
+      dispatched = true;
+      expect
+        .soft(await invoke({ sender }, command, args))
+        .toMatchObject(
+          denied
+            ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
+            : { ok: true, value: receipt },
+        );
+      if (!denied)
+        expect(await invoke({ sender }, command, args)).toMatchObject({
+          ok: false,
+        });
+    }
+
+    if (toolName === "add_event_relation") {
+      const { rows } = JSON.parse(
+        await native.dbExecute(
+          `SELECT (SELECT COUNT(*) FROM event_relations
+                    WHERE project_id = ?1 AND cause_event_id = ?2 AND effect_event_id = ?3) AS relationCount,
+                  (SELECT COUNT(*) FROM undo_journal
+                    WHERE project_id = ?1 AND id = ?4) AS journalCount`,
+          [projectId, eventId, effectEventId, requestId],
+          "all",
+        ),
+      ) as { rows: { relationCount: number; journalCount: number }[] };
+      expect(rows).toEqual([
+        { relationCount: denied ? 0 : 1, journalCount: denied ? 0 : 1 },
+      ]);
+    }
+    expect(consumePolicyReads).toHaveBeenCalledTimes(fromApproval ? 1 : 0);
+    if (fromApproval)
+      expect(consumePolicyReads).toHaveBeenCalledWith([projectId]);
+    expect(mutation).toHaveBeenCalledTimes(denied ? 0 : 1);
+    if (denied) return;
+    const [payload] = mutation.mock.calls[0]!;
+    expect(payload.requestId).toBe(requestId);
+    if (!fromApproval) {
+      expect(payload).not.toHaveProperty("expected");
+      return;
+    }
+    expect(payload.expected).toStrictEqual(expected);
+    const [issued] = await readLedger(native, runId);
+    expect(payload.provenance).toMatchObject({
+      requestId,
+      executionId: issued!.executionId,
+      mainOwnedProvenanceId: issued!.mainOwnedProvenanceId,
+    });
+    if (toolName === "delete_event") expect(payload.baseVersion).toBe(1);
+    // ワンショットの grant は再利用できないため、契約から下の再送には最初に通った値を使う。
+    const spec = NAPI_COMMANDS[command]!;
+    await expect(
+      spec.run(native, { payload }, { backend: native, shell: {} }),
+    ).resolves.toEqual(JSON.parse(await mutation.mock.results[0]!.value));
+    const { expected: _expected, ...withoutExpected } = payload;
+    await expect(
+      spec.run(
+        native,
+        { payload: withoutExpected },
+        { backend: native, shell: {} },
+      ),
+    ).rejects.toThrow(/IDEMPOTENCY_CONFLICT/);
+  },
+);
 
 describe("AgentRun approval port contract against Native", () => {
   it("stores a null resolution when an approval is superseded", async () => {
