@@ -1080,6 +1080,154 @@ mod failpoint_tests {
     use super::*;
 
     #[test]
+    fn repair_failpoints_roll_back_and_only_the_incomplete_marker_allows_open() -> anyhow::Result<()>
+    {
+        use grimodex_core::change_events::{append_change_events_in_tx, AppendChangeEvent};
+        use grimodex_core::workspace_schema::{
+            has_current_schema_checkpoint_invariants, CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL,
+            CHANGE_EVENTS_SCENE_REF_REPAIR_ID, CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID,
+            CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION,
+        };
+        use rusqlite::Connection;
+
+        let read_events = |conn: &Connection| -> anyhow::Result<Vec<_>> {
+            let mut stmt = conn.prepare(
+                "SELECT id, event_uid, sequence, prev_hash, hash, payload, scene_id, scene_ref
+                   FROM change_events ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        let read_markers = |conn: &Connection| -> anyhow::Result<Vec<(String, i64)>> {
+            let mut stmt = conn.prepare(
+                "SELECT migration_id, contract_version FROM schema_data_migrations
+                  WHERE migration_id IN (?1, ?2) ORDER BY migration_id",
+            )?;
+            let rows = stmt.query_map(
+                (
+                    CHANGE_EVENTS_SCENE_REF_REPAIR_ID,
+                    CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID,
+                ),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+
+        for failpoint in [
+            Failpoint::SceneRefRepairWrite,
+            Failpoint::SceneRefRepairIncompleteMarker,
+        ] {
+            let ws = temp_workspace("scene-ref-failpoint");
+            let path = ws.join("grimodex.db");
+            let before = {
+                let db = Database::new(&path)?;
+                db.migrate()?;
+                db.with_conn(|conn| {
+                    conn.execute_batch(
+                        "INSERT INTO projects(id, title) VALUES ('p', 'Synthetic');
+                         INSERT INTO tree_nodes(id, project_id, node_type)
+                         VALUES ('first', 'p', 'scene'), ('second', 'p', 'scene');
+                         DROP TRIGGER change_events_scene_ref_capture;",
+                    )?;
+                    let events = ["first", "second"].map(|scene| AppendChangeEvent {
+                        event_uid: scene.into(),
+                        scene_id: Some(scene.into()),
+                        domain: "editor".into(),
+                        op_type: "doc.step".into(),
+                        entity_type: None,
+                        entity_id: Some(scene.into()),
+                        payload: "{}".into(),
+                        timestamp: 42,
+                    });
+                    append_change_events_in_tx(conn, "p", "synthetic", &events)?;
+                    conn.execute_batch("DELETE FROM tree_nodes;")?;
+                    conn.execute_batch(CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL)?;
+                    conn.execute(
+                        "DELETE FROM schema_data_migrations WHERE migration_id = ?1",
+                        [CHANGE_EVENTS_SCENE_REF_REPAIR_ID],
+                    )?;
+                    assert!(!has_current_schema_checkpoint_invariants(conn)?);
+                    read_events(conn)
+                })?
+            };
+            migration_supervisor::seal_sqlite_image(&path)?;
+            let digest = sha256_file(&path);
+            let error = migration_supervisor::open_or_migrate_workspace_db_with_failpoint(
+                &ws,
+                Some(Failpoint::DiskFull),
+            )
+            .expect_err("marker-only migration must check disk budget");
+            assert!(matches!(
+                error,
+                migration_supervisor::MigrationSupervisorError::Failpoint(Failpoint::DiskFull)
+            ));
+            assert!(!ws.join("backups/migrations").exists());
+
+            let outcome = migration_supervisor::open_or_migrate_workspace_db_with_failpoint(
+                &ws,
+                Some(failpoint),
+            )?;
+            match (failpoint, outcome) {
+                (
+                    Failpoint::SceneRefRepairWrite,
+                    WorkspaceOpenDbOutcome::Migrated { opened, .. },
+                ) => {
+                    opened.database.with_conn(|conn| {
+                        assert!(has_current_schema_checkpoint_invariants(conn)?);
+                        assert_eq!(
+                            read_markers(conn)?,
+                            [(
+                                CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID.to_string(),
+                                CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION,
+                            )]
+                        );
+                        Ok(())
+                    })?;
+                    drop(opened);
+                    assert!(matches!(
+                        migration_supervisor::open_or_migrate_workspace_db(&ws)?,
+                        WorkspaceOpenDbOutcome::Ready { .. }
+                    ));
+                }
+                (
+                    Failpoint::SceneRefRepairIncompleteMarker,
+                    WorkspaceOpenDbOutcome::SafeMode {
+                        reason,
+                        available_backups,
+                    },
+                ) => {
+                    assert!(
+                        reason.contains("record change-event scene reference repair marker"),
+                        "{reason}"
+                    );
+                    assert_eq!(sha256_file(&path), digest);
+                    let backup = available_backups
+                        .iter()
+                        .find(|backup| backup.format == "migration-db")
+                        .expect("migration snapshot should be retained");
+                    let snapshot = Connection::open(ws.join("backups").join(&backup.file_name))?;
+                    assert_eq!(read_events(&snapshot)?, before);
+                    assert!(read_markers(&Connection::open(&path)?)?.is_empty());
+                }
+                (_, other) => panic!("unexpected migration outcome: {other:?}"),
+            }
+            assert_eq!(read_events(&Connection::open(&path)?)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failpoint_after_snapshot_enters_safe_mode_with_snapshot() {
         let ws = temp_workspace("fp-snapshot");
         let db_path = ws.join("grimodex.db");

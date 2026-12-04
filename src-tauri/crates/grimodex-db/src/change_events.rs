@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -351,6 +352,418 @@ pub fn append_change_events(
     }
 }
 
+struct SceneRefRepairRow {
+    project_id: String,
+    event_uid: Option<String>,
+    domain: String,
+    op_type: String,
+    entity_type: Option<String>,
+    entity_id: Option<String>,
+    payload: String,
+    session_id: String,
+    sequence: i64,
+    timestamp: i64,
+    prev_hash: String,
+    hash: String,
+}
+
+impl SceneRefRepairRow {
+    fn matches_hash(&self, scene_id: Option<&str>) -> anyhow::Result<bool> {
+        Ok(compute_event_hash_hex(HashInput {
+            project_id: &self.project_id,
+            scene_id,
+            domain: &self.domain,
+            op_type: &self.op_type,
+            entity_type: self.entity_type.as_deref(),
+            entity_id: self.entity_id.as_deref(),
+            payload: &self.payload,
+            session_id: &self.session_id,
+            sequence: self.sequence,
+            timestamp: self.timestamp,
+            prev_hash: &self.prev_hash,
+        })? == self.hash)
+    }
+}
+
+fn readable_scene_ref_value<T>(value: rusqlite::Result<T>) -> rusqlite::Result<Option<T>> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(
+            rusqlite::Error::Utf8Error(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::FromSqlConversionFailure(..),
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+type UnresolvedSceneRef = (Option<String>, Option<i64>);
+
+fn scan_missing_scene_refs(
+    conn: &Connection,
+    mut visit: impl FnMut(i64, Result<SceneRefRepairRow, UnresolvedSceneRef>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT id, project_id, event_uid, domain, op_type, entity_type,
+                entity_id, payload, session_id, sequence, timestamp, prev_hash, hash
+           FROM change_events NOT INDEXED
+          WHERE id >= ?1 AND scene_id IS NULL AND scene_ref IS NULL
+          ORDER BY id LIMIT 32",
+    )?;
+    let mut start = i64::MIN;
+    loop {
+        // Page by row ID and finish stepping the SELECT before writing its table.
+        let rows = statement
+            .query_map([start], |row| {
+                let id: i64 = row.get(0)?;
+                let decoded = readable_scene_ref_value((|| {
+                    Ok(SceneRefRepairRow {
+                        project_id: row.get(1)?,
+                        event_uid: row.get(2)?,
+                        domain: row.get(3)?,
+                        op_type: row.get(4)?,
+                        entity_type: row.get(5)?,
+                        entity_id: row.get(6)?,
+                        payload: row.get(7)?,
+                        session_id: row.get(8)?,
+                        sequence: row.get(9)?,
+                        timestamp: row.get(10)?,
+                        prev_hash: row.get(11)?,
+                        hash: row.get(12)?,
+                    })
+                })())?;
+                let decoded = match decoded {
+                    Some(decoded) => Ok(decoded),
+                    None => Err((
+                        readable_scene_ref_value(row.get(1))?,
+                        readable_scene_ref_value(row.get(9))?,
+                    )),
+                };
+                Ok((id, decoded))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next = rows.last().and_then(|(id, _)| id.checked_add(1));
+        for (id, row) in rows {
+            visit(id, row)?;
+        }
+        let Some(next) = next else {
+            return Ok(());
+        };
+        start = next;
+    }
+}
+
+/// Project IDs and sequences of rows that fail the NULL-scene hash or could
+/// not be decoded. Unreadable IDs or sequences are reported as `None`.
+/// The length is the unresolved count, in row-ID order from one read snapshot.
+pub fn unresolved_change_event_scene_refs(
+    conn: &Connection,
+) -> anyhow::Result<Vec<(Option<String>, Option<i64>)>> {
+    let read = conn
+        .is_autocommit()
+        .then(|| {
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)
+        })
+        .transpose()?;
+    let mut unresolved = Vec::new();
+    scan_missing_scene_refs(conn, |_, row| {
+        match row {
+            Ok(row) if !row.matches_hash(None)? => {
+                unresolved.push((Some(row.project_id), Some(row.sequence)));
+            }
+            Err(identity) => unresolved.push(identity),
+            Ok(_) => {}
+        }
+        Ok(())
+    })?;
+    if let Some(read) = read {
+        read.commit()?;
+    }
+    Ok(unresolved)
+}
+
+// (d)/(f) share one extraction of the project's journal.
+const SCENE_REF_UNDO_CANDIDATES: &str = "WITH journal AS MATERIALIZED (
+         SELECT change_event_uid, entity_id,
+                CASE WHEN json_valid(before_json) THEN before_json END AS body
+           FROM undo_journal
+          WHERE project_id = ?1
+     )
+     SELECT change_event_uid, entity_id FROM journal WHERE typeof(entity_id) = 'text'
+     UNION ALL
+     SELECT change_event_uid, json_extract(body, '$.rootId')
+       FROM journal WHERE json_type(body, '$.rootId') = 'text'
+     UNION ALL
+     SELECT change_event_uid, json_extract(CASE WHEN n.type = 'object' THEN n.value END, '$.id')
+       FROM journal, json_each(body, '$.nodes') n
+      WHERE json_type(body, '$.nodes') = 'array'
+        AND json_type(CASE WHEN n.type = 'object' THEN n.value END, '$.id') = 'text'";
+
+const SCENE_REF_PROJECT_POOL: &str =
+    "WITH deletions AS (
+         SELECT CASE WHEN json_valid(payload) THEN payload END AS body
+           FROM change_events WHERE project_id = ?1 AND op_type = 'tree.node.delete'
+     ), trash AS (
+         SELECT CASE WHEN json_valid(payload) THEN payload END AS body
+           FROM trash_items WHERE project_id = ?1
+     ), snapshots AS (
+         SELECT id FROM project_snapshots WHERE project_id = ?1
+     ), versions AS (
+         SELECT e.version_id FROM snapshots s JOIN project_snapshot_entries e ON e.snapshot_id = s.id
+         UNION
+         SELECT n.body_version_id FROM snapshots s JOIN project_snapshot_tree_nodes n ON n.snapshot_id = s.id
+         UNION
+         SELECT n.body_version_id FROM snapshots s JOIN project_snapshot_codex_entries n ON n.snapshot_id = s.id
+         UNION
+         SELECT n.body_version_id FROM snapshots s JOIN project_snapshot_snippets n ON n.snapshot_id = s.id
+     )
+     SELECT DISTINCT source, candidate FROM (
+         SELECT 'e' AS source, json_extract(body, '$.id') AS candidate
+           FROM deletions WHERE json_type(body, '$.id') = 'text'
+         UNION ALL
+         SELECT 'e', j.value FROM deletions, json_each(body, '$.deletedIds') j
+          WHERE json_type(body, '$.deletedIds') = 'array' AND j.type = 'text'
+         UNION ALL
+         SELECT 'g', json_extract(body, '$.originalId') FROM trash
+          WHERE json_type(body, '$.originalId') = 'text'
+         UNION ALL
+         SELECT 'h', n.node_id FROM snapshots s
+           JOIN project_snapshot_tree_nodes n ON n.snapshot_id = s.id
+         UNION ALL
+         SELECT 'h', n.scene_id FROM snapshots s
+           JOIN project_snapshot_snippets n ON n.snapshot_id = s.id
+         UNION ALL
+         SELECT 'h', v.entity_id FROM versions s
+           JOIN content_versions v ON v.id = s.version_id WHERE v.entity_type IN ('scene', 'note')
+         UNION ALL
+         SELECT 'i', entity_id FROM state_snapshots
+          WHERE project_id = ?1 AND domain = 'editor' AND entity_type = 'scene'
+         UNION ALL
+         SELECT 'j', scene_id FROM nir1_chat_input_captures WHERE project_id = ?1
+         UNION ALL
+         SELECT 'k', id FROM tree_nodes WHERE project_id = ?1
+     ) WHERE typeof(candidate) = 'text' ORDER BY source";
+
+type SceneRefUndoCandidates = HashMap<Option<String>, Vec<String>>;
+
+fn scene_ref_undo_candidates<'a>(
+    conn: &Connection,
+    cache: &'a mut HashMap<String, SceneRefUndoCandidates>,
+    project_id: &str,
+) -> anyhow::Result<&'a SceneRefUndoCandidates> {
+    use std::collections::hash_map::Entry;
+
+    match cache.entry(project_id.to_owned()) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let mut statement = conn.prepare_cached(SCENE_REF_UNDO_CANDIDATES)?;
+            let mut rows = statement.query([project_id])?;
+            let mut candidates = SceneRefUndoCandidates::new();
+            while let Some(row) = rows.next()? {
+                if let Some(candidate) = readable_scene_ref_value(row.get::<_, String>(1))? {
+                    // Candidates with no readable link still belong to the project pool.
+                    let uid = readable_scene_ref_value(row.get::<_, Option<String>>(0))?.flatten();
+                    candidates.entry(uid).or_default().push(candidate);
+                }
+            }
+            Ok(entry.insert(candidates))
+        }
+    }
+}
+
+fn load_scene_ref_pool(
+    conn: &Connection,
+    project_id: &str,
+    undo: &SceneRefUndoCandidates,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut pool = BTreeMap::new();
+    // Undo is collected first. Keep that attribution if another source has the same ID.
+    for candidate in undo.values().flatten() {
+        pool.entry(candidate.clone())
+            .or_insert_with(|| "f".to_owned());
+    }
+    let mut source_sizes = BTreeMap::from([("f".to_owned(), pool.len())]);
+    let mut statement = conn.prepare_cached(SCENE_REF_PROJECT_POOL)?;
+    let mut rows = statement.query([project_id])?;
+    while let Some(row) = rows.next()? {
+        if let Some(candidate) = readable_scene_ref_value(row.get::<_, String>(1))? {
+            let source: String = row.get(0)?;
+            *source_sizes.entry(source.clone()).or_default() += 1;
+            pool.entry(candidate).or_insert(source);
+        }
+    }
+    tracing::debug!(
+        target: "scene_ref_repair",
+        pool_size = pool.len(), ?source_sizes,
+        "collected scene-reference candidates for one project"
+    );
+    Ok(pool)
+}
+
+fn first_matching_scene_ref(
+    conn: &Connection,
+    row: &SceneRefRepairRow,
+    seen: &mut HashSet<String>,
+    undo_cache: &mut HashMap<String, SceneRefUndoCandidates>,
+) -> anyhow::Result<Option<(String, &'static str)>> {
+    let mut try_candidate = |candidate: &str, source: &'static str| -> anyhow::Result<_> {
+        if seen.contains(candidate) {
+            return Ok(None);
+        }
+        seen.insert(candidate.to_owned());
+        Ok(row
+            .matches_hash(Some(candidate))?
+            .then(|| (candidate.to_owned(), source)))
+    };
+    // (a) and (b): entity_id and every string value, including scalar payloads.
+    if let Some(candidate) = row.entity_id.as_deref() {
+        if let Some(matched) = try_candidate(candidate, "a")? {
+            return Ok(Some(matched));
+        }
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT atom FROM json_tree(CASE WHEN json_valid(?1) THEN ?1 END) WHERE type = 'text'",
+    )?;
+    let mut rows = statement.query([&row.payload])?;
+    while let Some(candidate) = rows.next()? {
+        let Some(candidate) = readable_scene_ref_value(candidate.get::<_, String>(0))? else {
+            continue;
+        };
+        if let Some(matched) = try_candidate(&candidate, "b")? {
+            return Ok(Some(matched));
+        }
+    }
+    let Some(uid) = row.event_uid.as_deref() else {
+        return Ok(None);
+    };
+    // (c) uses the UNIQUE index on (project_id, canonical_change_event_uid, event_ordinal).
+    let mut statement = conn.prepare_cached(
+        "WITH linked AS (
+             SELECT CASE WHEN json_valid(object_key_json) THEN object_key_json END AS body
+               FROM narrative_change_events
+              WHERE project_id = ?1 AND canonical_change_event_uid = ?2
+         )
+         SELECT json_extract(body, '$.sceneId') FROM linked
+          WHERE json_type(body, '$.sceneId') = 'text'",
+    )?;
+    let mut rows = statement.query((row.project_id.as_str(), uid))?;
+    while let Some(candidate) = rows.next()? {
+        let Some(candidate) = readable_scene_ref_value(candidate.get::<_, String>(0))? else {
+            continue;
+        };
+        if let Some(matched) = try_candidate(&candidate, "c")? {
+            return Ok(Some(matched));
+        }
+    }
+    // (d) reuses the project's journal, which has no index on change_event_uid.
+    let undo = scene_ref_undo_candidates(conn, undo_cache, &row.project_id)?;
+    if let Some(candidates) = undo.get(&row.event_uid) {
+        for candidate in candidates {
+            if let Some(matched) = try_candidate(candidate, "d")? {
+                return Ok(Some(matched));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Default)]
+struct SceneRefRepairCounts {
+    n0: usize,
+    n1: usize,
+    n2: usize,
+    by_row: usize,
+    by_pool: usize,
+    n2c: usize,
+    row_candidate_hashes: usize,
+    pool_candidate_hashes: usize,
+    scene_id: usize,
+    scene_ref: usize,
+}
+
+/// HSR/1 data repair. The migration owns rollback and the completion markers.
+pub(crate) fn repair_change_event_scene_refs(conn: &Connection) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let mut by_domain = BTreeMap::<String, SceneRefRepairCounts>::new();
+    let mut restored_by_source = BTreeMap::<String, usize>::new();
+    let mut unreadable_rows = 0;
+    let mut undo_cache = HashMap::new();
+    let mut pools = BTreeMap::new();
+    // The writer takes any node of the project as `scene_id` (a note too), so a
+    // reference goes back to the column under the same condition.
+    let mut live_scene =
+        conn.prepare("SELECT EXISTS(SELECT 1 FROM tree_nodes WHERE id = ?1 AND project_id = ?2)")?;
+    let mut update = conn.prepare(
+        "UPDATE change_events SET scene_id = ?2, scene_ref = ?3
+          WHERE id = ?1 AND scene_id IS NULL AND scene_ref IS NULL",
+    )?;
+    scan_missing_scene_refs(conn, |id, row| {
+        let Ok(row) = row else {
+            unreadable_rows += 1;
+            return Ok(());
+        };
+        let counts = by_domain.entry(row.domain.clone()).or_default();
+        counts.n0 += 1;
+        if row.matches_hash(None)? {
+            counts.n1 += 1;
+            return Ok(());
+        }
+        counts.n2 += 1;
+        let mut seen = HashSet::new();
+        let matched = first_matching_scene_ref(conn, &row, &mut seen, &mut undo_cache)?;
+        counts.row_candidate_hashes += seen.len();
+        let (candidate, source) = if let Some((candidate, source)) = matched {
+            counts.by_row += 1;
+            (candidate, source.to_owned())
+        } else {
+            let pool = match pools.entry(row.project_id.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let undo = scene_ref_undo_candidates(conn, &mut undo_cache, &row.project_id)?;
+                    entry.insert(load_scene_ref_pool(conn, &row.project_id, undo)?)
+                }
+            };
+            let mut matched = None;
+            for (candidate, source) in pool.iter().filter(|(id, _)| !seen.contains(*id)) {
+                counts.pool_candidate_hashes += 1;
+                if row.matches_hash(Some(candidate))? {
+                    matched = Some((candidate.clone(), source.clone()));
+                    break;
+                }
+            }
+            let Some(matched) = matched else {
+                counts.n2c += 1;
+                return Ok(());
+            };
+            counts.by_pool += 1;
+            matched
+        };
+        let is_live: bool = live_scene.query_row((&candidate, &row.project_id), |r| r.get(0))?;
+        let (scene_id, scene_ref) = if is_live {
+            counts.scene_id += 1;
+            (Some(candidate.as_str()), None)
+        } else {
+            counts.scene_ref += 1;
+            (None, Some(candidate.as_str()))
+        };
+        anyhow::ensure!(
+            update.execute((id, scene_id, scene_ref))? == 1,
+            "change event scene reference repair did not update the selected row"
+        );
+        *restored_by_source.entry(source).or_default() += 1;
+        Ok(())
+    })?;
+    let n2c = unreadable_rows + by_domain.values().map(|counts| counts.n2c).sum::<usize>();
+    tracing::debug!(
+        target: "scene_ref_repair",
+        repair_us = started.elapsed().as_micros() as u64, ?by_domain, n2c, unreadable_rows,
+        ?restored_by_source,
+        "finished scene-reference repair"
+    );
+    Ok(())
+}
+
 /// Every value a project snapshot restore parks starts with this root; the
 /// rest is the snapshot id (`__grimodex_restore_park_<snapshotId>__<value>`).
 pub(crate) const RESTORE_PARK_ROOT: &str = "__grimodex_restore_park_";
@@ -398,6 +811,7 @@ impl ParkWindow {
 }
 
 /// The `change_events` writes made by snapshot restore (DR-SRX-9, 確認 115・131).
+/// The schema migration separately repairs references lost before HSR/1.
 ///
 /// A project snapshot restore deletes the scenes of the Body scope and puts
 /// them back, and `change_events.scene_id` (`ON DELETE SET NULL`) would lose

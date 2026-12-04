@@ -47,6 +47,10 @@ pub enum Failpoint {
     SharedHandoffBusy,
     ChecksumMismatch,
     DiskFull,
+    #[cfg(feature = "test-failpoints")]
+    SceneRefRepairWrite,
+    #[cfg(feature = "test-failpoints")]
+    SceneRefRepairIncompleteMarker,
 }
 
 impl Failpoint {
@@ -61,6 +65,10 @@ impl Failpoint {
             Self::SharedHandoffBusy => "migration.shared_handoff_busy",
             Self::ChecksumMismatch => "migration.checksum_mismatch",
             Self::DiskFull => "migration.disk_full",
+            #[cfg(feature = "test-failpoints")]
+            Self::SceneRefRepairWrite => "migration.scene_ref_repair_write",
+            #[cfg(feature = "test-failpoints")]
+            Self::SceneRefRepairIncompleteMarker => "migration.scene_ref_repair_incomplete_marker",
         }
     }
 }
@@ -437,6 +445,8 @@ fn shadow_migrate(
 
     let migrate_result = (|| -> Result<InstalledImageToken, MigrationSupervisorError> {
         let db = Database::new(&staged)?;
+        #[cfg(feature = "test-failpoints")]
+        install_scene_ref_repair_failpoint(&db, failpoint)?;
         db.migrate_for_restore_preflight()?;
         // The staged copy replaces the live file, so it is a different database
         // for every reader of the commit sequence. Rotate unconditionally after
@@ -1173,6 +1183,41 @@ pub fn seal_sqlite_image(db_path: &Path) -> Result<(), MigrationSupervisorError>
         )
     })?;
     Ok(())
+}
+
+#[cfg(feature = "test-failpoints")]
+fn install_scene_ref_repair_failpoint(
+    db: &Database,
+    failpoint: Option<Failpoint>,
+) -> anyhow::Result<()> {
+    if !matches!(
+        failpoint,
+        Some(Failpoint::SceneRefRepairWrite | Failpoint::SceneRefRepairIncompleteMarker)
+    ) {
+        return Ok(());
+    }
+    db.with_conn(|conn| {
+        // The second repair can fail only after the first repair has written.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_scene_ref_repair_write
+             BEFORE UPDATE OF scene_id, scene_ref ON main.change_events
+             WHEN OLD.sequence = 2 AND EXISTS (
+                 SELECT 1 FROM change_events
+                  WHERE project_id = OLD.project_id AND sequence = 1 AND scene_ref IS NOT NULL
+             )
+             BEGIN SELECT RAISE(ABORT, 'migration.scene_ref_repair_write'); END;",
+        )?;
+        if failpoint == Some(Failpoint::SceneRefRepairIncompleteMarker) {
+            let marker =
+                grimodex_core::workspace_schema::CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID;
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_scene_ref_repair_marker
+                 BEFORE INSERT ON main.schema_data_migrations WHEN NEW.migration_id = '{marker}'
+                 BEGIN SELECT RAISE(ABORT, 'migration.scene_ref_repair_incomplete_marker'); END;"
+            ))?;
+        }
+        Ok(())
+    })
 }
 
 fn hit_failpoint(
