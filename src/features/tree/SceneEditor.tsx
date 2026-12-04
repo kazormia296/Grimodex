@@ -6,6 +6,7 @@ import { Breadcrumb } from "@/features/editor/Breadcrumb";
 import { SceneMetaChipRow } from "@/features/editor/SceneMetaChipRow";
 import { EditorPane } from "@/features/editor/EditorPane";
 import { useTabStore } from "@/features/editor/tabStore";
+import { moveTabAfterSave } from "@/features/editor/moveTabAfterSave";
 import { useRevisionStore } from "@/features/revision/revisionStore";
 import { AsciiSplash } from "@/features/editor/AsciiSplash";
 import { cn } from "@/lib/utils";
@@ -82,14 +83,17 @@ function FullAreaDropZone({ targetGroup }: { targetGroup: GroupIndex }) {
         if (!raw) return;
         const { nodeId, groupIndex: srcGroup } = JSON.parse(raw) as DragPayload;
         if (srcGroup === targetGroup) return;
-        useTabStore
-          .getState()
-          .moveTabBetweenGroups(nodeId, srcGroup, targetGroup);
-        const newActive =
-          targetGroup === 0
-            ? useTabStore.getState().activeTabId
-            : useTabStore.getState().secondaryActiveTabId;
-        if (newActive) useTreeStore.getState().setActiveScene(newActive);
+        moveTabAfterSave(
+          { nodeId, fromGroup: srcGroup, toGroup: targetGroup },
+          () => {
+            const state = useTabStore.getState();
+            const newActive =
+              targetGroup === 0
+                ? state.activeTabId
+                : state.secondaryActiveTabId;
+            if (newActive) useTreeStore.getState().setActiveScene(newActive);
+          },
+        );
       }}
     />
   );
@@ -125,10 +129,15 @@ function EdgeDropZones() {
         const raw = e.dataTransfer.getData(DRAG_DATA_KEY);
         if (!raw) return;
         const { nodeId, groupIndex: srcGroup } = JSON.parse(raw) as DragPayload;
-        useTabStore
-          .getState()
-          .moveTabBetweenGroups(nodeId, srcGroup, 1, undefined, direction);
-        useTreeStore.getState().setActiveScene(nodeId);
+        moveTabAfterSave(
+          {
+            nodeId,
+            fromGroup: srcGroup,
+            toGroup: 1,
+            createDirection: direction,
+          },
+          () => useTreeStore.getState().setActiveScene(nodeId),
+        );
       },
     };
   }
