@@ -61,6 +61,17 @@ interface UnplacedBeatsState {
   subscribe(sceneId: string, cb: () => void): () => void;
 }
 
+// 編集（updateBeat）で書かれた内容の順番。読込みで入った内容には付かず、巻き戻しで戻った内容は
+// 古い順番のまま。欄は、自分が見た後の編集にだけ追いつく。
+const editRevisions = new WeakMap<UnplacedBeat["content"], number>();
+let latestEditRevision = 0;
+
+export function unplacedBeatEditRevision(
+  content: UnplacedBeat["content"],
+): number {
+  return editRevisions.get(content) ?? 0;
+}
+
 // Subscribers stored outside Zustand state to avoid serialisation issues.
 const subscribers = new Map<string, Set<() => void>>();
 
@@ -127,6 +138,7 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
 
     updateBeat(sceneId, beatId, patch) {
       if (blockUnplacedBeatEditing(sceneId)) return;
+      if (patch.content) editRevisions.set(patch.content, ++latestEditRevision);
       set((state) => ({
         sceneBeats: {
           ...state.sceneBeats,
