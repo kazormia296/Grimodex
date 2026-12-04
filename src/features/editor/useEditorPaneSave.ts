@@ -781,14 +781,27 @@ export function useEditorPaneSave({
     schedule();
   }, [mutationGate, schedule, splitLineage]);
 
-  // Codex パネルの中央（standalone）は、詳細欄の帯の選択も受ける。
+  // Codex パネルの中央（standalone）と Codex のタブは、詳細欄の帯の選択も受ける。
   useEffect(() => {
-    if (phaseIdOverride === undefined || !activeLoadedDocumentKey) return;
+    if (!activeLoadedDocumentKey) return;
+    if (
+      phaseIdOverride === undefined &&
+      activeLoadedDocumentKey.kind !== "codex"
+    ) {
+      return;
+    }
     return registerStandaloneKeepMine(
       activeLoadedDocumentKey,
       handleKeepExternalEdit,
+      phaseIdOverride !== undefined,
+      () => isDirtyRef.current,
     );
-  }, [activeLoadedDocumentKey, handleKeepExternalEdit, phaseIdOverride]);
+  }, [
+    activeLoadedDocumentKey,
+    handleKeepExternalEdit,
+    isDirtyRef,
+    phaseIdOverride,
+  ]);
 
   const handleReloadExternalEdit = useCallback(() => {
     cancel();

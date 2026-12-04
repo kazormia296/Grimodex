@@ -2620,6 +2620,8 @@
       "summaryLabel": "Summary",
       "empty": "(empty)",
       "contentLabel": "Description",
+      "bodyOpenInCentralEditor": "The body is read-only here because it is open in the central editor.",
+      "centerOpenSaveFailed": "Not opened in the central editor because saving the details panel failed.",
       "customDetailsTitle": "Custom Details",
       "showBaseContent": "Show base description",
       "selectPlaceholder": "— Select —",
