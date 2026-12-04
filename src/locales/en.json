@@ -6194,7 +6194,8 @@
     "untitled": "Untitled event",
     "detail": {
       "label": "Detail",
-      "openInEditor": "Open in Editor"
+      "openInEditor": "Open in Editor",
+      "loadFailed": "Failed to load the event details"
     },
     "add": "Add",
     "delete": "Delete",

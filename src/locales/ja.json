@@ -6182,7 +6182,8 @@
     "untitled": "無題のイベント",
     "detail": {
       "label": "詳細",
-      "openInEditor": "エディタで開く"
+      "openInEditor": "エディタで開く",
+      "loadFailed": "出来事の詳細の読み込みに失敗しました"
     },
     "add": "追加",
     "delete": "削除",

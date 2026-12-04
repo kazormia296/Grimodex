@@ -260,7 +260,9 @@ export function useEditorPaneDocumentLoad({
               ? "codex"
               : contentType === "snippet"
                 ? "snippet"
-                : null;
+                : contentType === "chronicle_event"
+                  ? "chronicle-event"
+                  : null;
         centerBody = beginCenterBody(
           claimKind === null ? null : { kind: claimKind, id: nodeId },
         );

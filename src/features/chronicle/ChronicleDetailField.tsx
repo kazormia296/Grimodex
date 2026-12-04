@@ -32,6 +32,13 @@ import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConfli
 import { getEventVersion } from "./version";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "./api";
+import { useCenterBodyHandoff } from "@/features/codex/components/useCenterBodyHandoff";
+import {
+  isCenterBodyTakenOver,
+  registerDetailBodySave,
+} from "@/features/editor/centerBodyClaims";
+import { watchOpenedTabs } from "@/features/editor/centerOpenSaveFailure";
+import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { toast } from "sonner";
 import type { ChronicleWriteOptions } from "@/application/chronicle/chronicleCommands";
@@ -72,6 +79,8 @@ export function ChronicleDetailField({
   const detailDirtyRef = useRef(false);
   const editGenerationRef = useRef(0);
   const editorInstanceIdRef = useRef(createEditorInstanceId("event-mini"));
+  /** 中央がこの本文を持つ間と、その後の読み直しまで true。受け渡しの hook が設定する。 */
+  const bodyBlockedRef = useRef(false);
   const [reloadToken, setReloadToken] = useState(0);
   const documentKey = useMemo<DocumentKey>(
     () => ({ kind: "chronicle-event", id: event.id }),
@@ -177,6 +186,8 @@ export function ChronicleDetailField({
 
   const save = useCallback(
     async (options?: ChronicleWriteOptions) => {
+      // 中央が読んだ後は本文を書かない（中央が読む前の保存は通す）。
+      if (isCenterBodyTakenOver("chronicle-event", event.id)) return;
       const saveGeneration = editGenerationRef.current;
       const detail = contentRef.current;
       const baseVersion = loadedVersionRef.current;
@@ -219,11 +230,21 @@ export function ChronicleDetailField({
     }
     loadedVersionRef.current = latestVersion;
     onResolveExternalVersion?.(latestVersion);
-    if (!detailDirtyRef.current) return;
-    resume();
-    schedule();
-    await flush();
-  }, [event.id, flush, onResolveExternalVersion, resume, schedule]);
+    if (detailDirtyRef.current) {
+      resume();
+      schedule();
+      await flush();
+    }
+    // 本文は中央が持つ。中央に版を取り直させて保存させる。
+    if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+  }, [
+    documentKey,
+    event.id,
+    flush,
+    onResolveExternalVersion,
+    resume,
+    schedule,
+  ]);
 
   const handleReload = useCallback(() => {
     cancel();
@@ -237,6 +258,48 @@ export function ChronicleDetailField({
     },
     [markDirty, schedule],
   );
+
+  /** 中央が DB を読む前の保存。本文が保存できなければ reject する。 */
+  const flushOwnDrafts = async () => {
+    await flush();
+    if (detailDirtyRef.current) {
+      throw new Error("chronicle detail is still unsaved");
+    }
+  };
+  const flushOwnDraftsRef = useRef(flushOwnDrafts);
+  flushOwnDraftsRef.current = flushOwnDrafts;
+  // 中央が読む前に待つ口。欄が外れた後の保存も、決着まで残る。useAutoSave より後に
+  // 宣言する（外れる時に、AutoSave の保存が先に始まる）。
+  useEffect(() => {
+    // この保存に失敗した中央が戻り方を決めるので、タブを開く操作を記録する。
+    watchOpenedTabs();
+    return registerDetailBodySave("chronicle-event", event.id, () =>
+      flushOwnDraftsRef.current(),
+    );
+  }, [event.id]);
+
+  const { bodyReadOnly, openInCentralTab, bodyWriteBlocked } =
+    useCenterBodyHandoff({
+      kind: "chronicle-event",
+      entryId: event.id,
+      center: "none",
+      reloadToken: externalReloadNonce,
+      flushOwnDrafts,
+      loadBodyAfterCenter: async () => {
+        const latest = await getEvent(getCurrentProjectId(), event.id);
+        if (latest && latest.version < loadedVersionRef.current) {
+          throw new Error("chronicle event stayed behind the editor version");
+        }
+        return () => {
+          // 書けていない下書きがあれば残し、版も進めない（保存は衝突になる）。
+          if (!latest || detailDirtyRef.current) return;
+          loadedVersionRef.current = latest.version;
+          contentRef.current = latest.detail ?? "";
+          setReloadToken((token) => token + 1);
+        };
+      },
+    });
+  bodyBlockedRef.current = bodyWriteBlocked;
 
   // EditorPane タブ側の編集を contentRef に反映（次回 autosave での巻き戻し防止）。
   const handleExternalSync = useCallback((content: string) => {
@@ -285,6 +348,15 @@ export function ChronicleDetailField({
           {t("chronicle.detail.openInEditor", "エディタで開く")}
         </button>
       </div>
+      {openInCentralTab && (
+        <p
+          role="status"
+          data-testid="chronicle-body-center-notice"
+          className="text-[11px] text-muted-foreground"
+        >
+          {t("codex.detail.bodyOpenInCentralEditor")}
+        </p>
+      )}
       <CodexContentEditor
         key={`${event.id}-${reloadToken}`}
         content={contentRef.current}
@@ -292,6 +364,10 @@ export function ChronicleDetailField({
         entryId={event.id}
         entryKind="chronicle_event"
         onExternalSync={handleExternalSync}
+        readOnly={bodyReadOnly}
+        writeBlocked={bodyWriteBlocked}
+        centerClaimEntryId={event.id}
+        centerClaimKind="chronicle-event"
       />
     </div>
   );
