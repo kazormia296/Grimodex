@@ -28,6 +28,10 @@ import {
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
 import {
+  AGENT_RUN_CHECKPOINT_COMMAND,
+  type AgentRunCheckpointResponse,
+} from "./agentRunCheckpointWire.js";
+import {
   AGENT_RUN_NOTIFY_COMMAND,
   type AgentRunNotifyResponse,
 } from "./agentRunLifecycleWire.js";
@@ -13838,6 +13842,9 @@ function restoreLintWireError(e: unknown): unknown {
  */
 export type ShellCommandHandlers = Readonly<
   Record<string, (args: CommandArgs) => Promise<unknown>> & {
+    [AGENT_RUN_CHECKPOINT_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentRunCheckpointResponse>;
     [AGENT_RUN_NOTIFY_COMMAND]?: (
       args: unknown,
     ) => Promise<AgentRunNotifyResponse>;
@@ -13925,6 +13932,7 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   // 専用の 1 本。main の常駐 manager が持ち、Native へは行かない。取得を始める command は無い。
   MODEL_CAPABILITY_SNAPSHOT_COMMAND,
   AGENT_RUN_NOTIFY_COMMAND,
+  AGENT_RUN_CHECKPOINT_COMMAND,
   "agent_run_interrupted_status" satisfies AgentRunResumeCommand,
   "agent_run_interrupted_content" satisfies AgentRunResumeCommand,
   "agent_run_close_after_preserve" satisfies AgentRunResumeCommand,
