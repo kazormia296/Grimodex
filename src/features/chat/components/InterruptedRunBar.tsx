@@ -8,6 +8,8 @@ import {
   type InterruptedConversation,
 } from "@/application/chat/agentRunInterruptionStore";
 import { useInterruptedRun } from "../useInterruptedRun";
+import { checkAgentRunEntry } from "@/application/chat/agentRunInterruptionEntry";
+import { useChatStore } from "../chatStore";
 
 const InterruptedRunPreview = lazy(() => import("./InterruptedRunPreview"));
 ensureAgentRunInterruptTranslations();
@@ -64,7 +66,7 @@ export default function InterruptedRunBar({
     <section
       role="region"
       aria-labelledby={headingId}
-      aria-busy={isResuming || (waitingForSave && saving)}
+      aria-busy={isResuming || saving}
       className="min-w-0 shrink-0 border-t border-border bg-muted/30 px-4 py-2 text-sm"
     >
       <h3 id={headingId} className="font-medium">
@@ -92,6 +94,27 @@ export default function InterruptedRunBar({
           }}
         >
           {t("agentRunInterrupt.retrySave")}
+        </button>
+      )}
+      {!waitingForSave && !isResuming && (
+        <button
+          type="button"
+          disabled={saving}
+          className="mt-1 text-xs underline disabled:opacity-50"
+          onClick={() => {
+            void checkAgentRunEntry("discard", useChatStore.getState, () => {
+              const state = useAgentRunInterruptionStore.getState();
+              const current = state.byConversation.get(selection.key);
+              return (
+                state.selection === selection &&
+                typeof current === "object" &&
+                current.runId === run.runId &&
+                current.version === run.version
+              );
+            });
+          }}
+        >
+          {t("agentRunInterrupt.discard")}
         </button>
       )}
       {run.contentAvailable && !isResuming && (

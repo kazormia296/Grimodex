@@ -21,6 +21,11 @@ import type { Editor } from "@tiptap/core";
 import { Button } from "@/components/ui/button";
 import { useAiSettingsStore } from "../store";
 import { useChatStore } from "../chatStore";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import {
+  captureAgentRunEntryAuthority,
+  checkAgentRunEntry,
+} from "@/application/chat/agentRunInterruptionEntry";
 import {
   admitConversationEdit,
   isEditTargetCurrent,
@@ -345,6 +350,9 @@ export function ChatInput({
     userDraft: string;
     mentionedSceneIds: string[];
     projectId: string;
+    isConversationCurrent: () => boolean;
+    draftDoc: Editor["state"]["doc"];
+    commandId: string | null;
   } | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
   // モデルメニューは入力欄上部に開く。チャットパネル内の stacking context に
@@ -928,17 +936,26 @@ export function ChatInput({
     const markdown: string = markdownStorage.markdown?.getMarkdown?.() ?? text;
     const mentionedSceneIds = collectMentionedSceneIds();
     const mentionedCodexIds = collectMentionedCodexIds();
+    const projectId = getCurrentProjectId();
+    const { isConversationCurrent } = captureAgentRunEntryAuthority(
+      useChatStore.getState,
+    );
+    const draftDoc = editor.state.doc;
+    const commandId = pendingCommandRef.current;
     try {
       const prompt = await buildPromptForCopy(markdown, {
         mentionedSceneIds,
         mentionedCodexIds,
-        commandInstruction: buildPendingCommandInstruction(),
+        commandInstruction: buildPendingCommandInstruction(commandId),
       });
       setAbChat({
         basePrompt: prompt,
         userDraft: markdown,
         mentionedSceneIds: mentionedSceneIds ?? [],
-        projectId: getCurrentProjectId(),
+        projectId,
+        isConversationCurrent,
+        draftDoc,
+        commandId,
       });
     } catch {
       toast.error(t("abTest.buildPromptFailed"));
@@ -955,11 +972,14 @@ export function ChatInput({
 
   // A/B 採用: 採用列の応答を、そのチャットの会話履歴へ 1 往復として積む
   // (下書き = user / 採用応答 = assistant)。clipboard コピーの置き換え。
-  // 適用できたら下書きをクリアしてダイアログを閉じる。
+  // 保存を待つ間に入力し直した下書きや、別の会話の下書きは残す。
   const handleAdoptAb = useCallback(
     async ({ text, model }: { text: string; model: string | null }) => {
       const current = abChat;
       if (!current) return;
+      const { isConversationCurrent } = captureAgentRunEntryAuthority(
+        useChatStore.getState,
+      );
       const ok = await appendAdoptedAbTurn({
         userDraft: current.userDraft,
         basePrompt: current.basePrompt,
@@ -968,10 +988,18 @@ export function ChatInput({
         model,
       });
       if (!ok) return;
-      editor?.commands.clearContent();
-      draftPersistence.discardCurrent();
-      onHasTextChange?.(false);
-      setAbChat(null);
+      if (
+        editor &&
+        !editor.isDestroyed &&
+        isConversationCurrent() &&
+        editor.state.doc === current.draftDoc &&
+        pendingCommandRef.current === current.commandId
+      ) {
+        editor.commands.clearContent();
+        draftPersistence.discardCurrent();
+        onHasTextChange?.(false);
+      }
+      setAbChat((latest) => (latest === current ? null : latest));
       toast.success(t("abTest.adoptedToConversation"));
     },
     [abChat, appendAdoptedAbTurn, draftPersistence, editor, onHasTextChange, t],
@@ -1260,6 +1288,39 @@ export function ChatInput({
           }}
           projectId={abChat.projectId}
           basePrompt={abChat.basePrompt}
+          beforeAdopt={
+            AGENT_RUN_NOTIFY_ENABLED
+              ? (targetIsCurrent) => {
+                  if (!abChat.isConversationCurrent()) {
+                    // 文言は旗の裏の専用の訳に置き、起動時の辞書を太らせない。
+                    void import("@/application/chat/agentRunInterruptTranslations").then(
+                      ({ ensureAgentRunInterruptTranslations }) => {
+                        ensureAgentRunInterruptTranslations();
+                        toast.error(
+                          t("agentRunInterrupt.adoptConversationChanged"),
+                        );
+                      },
+                    );
+                    return {
+                      isCurrent: () => false,
+                      decision: Promise.resolve(false),
+                    };
+                  }
+                  const { isCurrent } = captureAgentRunEntryAuthority(
+                    useChatStore.getState,
+                  );
+                  const canAdopt = () => isCurrent() && targetIsCurrent();
+                  return {
+                    isCurrent: canAdopt,
+                    decision: checkAgentRunEntry(
+                      "adopt",
+                      useChatStore.getState,
+                      canAdopt,
+                    ),
+                  };
+                }
+              : undefined
+          }
           onAdopt={handleAdoptAb}
         />
       )}
