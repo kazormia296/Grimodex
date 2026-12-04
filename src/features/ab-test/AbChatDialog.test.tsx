@@ -149,7 +149,7 @@ it.each(["同じ会話で書き直す", "別の会話を開く", "下書きを�
     let expectedKey = key;
     if (change === "同じ会話で書き直す") {
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
-      expect(screen.queryByRole("dialog")).toBeNull();
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       act(() => {
         editor.commands.setContent("新しい下書き");
         fireEvent.blur(input);
@@ -170,7 +170,8 @@ it.each(["同じ会話で書き直す", "別の会話を開く", "下書きを�
     }
 
     await act(async () => finishSave(true));
-    expect(mocks.success).toHaveBeenCalledOnce();
+    // 保存の後の処理は複数の非同期の段を挟むので、成功の通知まで待つ。
+    await waitFor(() => expect(mocks.success).toHaveBeenCalledOnce());
     expect(editor.getText()).toBe(expected.text);
     expect(readChatInputDraft(expectedKey)).toEqual(expected.draft);
   },
@@ -181,9 +182,12 @@ it("比較の会話を切り替えた場合は理由を表示し、採用を進�
   mocks.append.mockResolvedValue(false);
   act(() => useChatStore.setState({ activeSessionId: "chat-b" }));
   await act(async () => fireEvent.click(adopt));
+  // 理由の通知は訳の lazy な読み込みの後に出る。出てから「何も呼ばれない」を確かめる。
+  await waitFor(() =>
+    expect(mocks.error).toHaveBeenCalledWith(
+      "比較を始めた会話が変わったため、採用できません。もとの会話を開いてください。",
+    ),
+  );
   expect(mocks.choose).not.toHaveBeenCalled();
   expect(mocks.append).not.toHaveBeenCalled();
-  expect(mocks.error).toHaveBeenCalledWith(
-    "比較を始めた会話が変わったため、採用できません。もとの会話を開いてください。",
-  );
 });
