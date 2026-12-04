@@ -241,6 +241,42 @@ describe("UnplacedBeatItem — 欄の外の書換えへの追従", () => {
     expect(popup).toHaveBeenLastCalledWith(null);
   });
 
+  it("変換中に打った後で欄の外の変更が来て、そのまま確定しても、欄の文が残り置き場に戻る", async () => {
+    const [editor] = await renderFields();
+    await act(async () => {
+      editor.view.dom.dispatchEvent(new Event("compositionstart"));
+    });
+    await type(editor, "と変換");
+    await act(async () => {
+      store().setBeats(SCENE, [beat("変換中に来た文")], "load");
+    });
+
+    await act(async () => {
+      editor.view.dom.dispatchEvent(new Event("compositionend"));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+
+    expect(editor.getText()).toBe("古い文と変換");
+    expect(storedText()).toBe("古い文と変換");
+  });
+
+  it("追いつく時に差し替えるのは先頭の段落だけで、欄の 2 段落目は消さない", async () => {
+    const [editor] = await renderFields();
+    await act(async () => {
+      editor.commands.focus("end");
+      editor.commands.splitBlock();
+      editor.commands.insertContent("二段落目");
+    });
+
+    await act(async () => {
+      store().updateBeat(SCENE, "u1", {
+        content: [{ type: "text", text: "Grid の文" }],
+      });
+    });
+
+    expect(editor.getText()).toBe("Grid の文\n\n二段落目");
+  });
+
   it("同じ場面の欄が 2 枚ある時、片方で打った後にもう片方で打っても両方の文が残る", async () => {
     const [left, right] = await renderFields(2);
 

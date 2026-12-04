@@ -1,7 +1,7 @@
 import { useRef, useState, useCallback, useEffect } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import { Extension } from "@tiptap/core";
-import { Plugin } from "@tiptap/pm/state";
+import { Plugin, Selection } from "@tiptap/pm/state";
 import { GripVertical, MoreVertical } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useSortable } from "@dnd-kit/sortable";
@@ -29,6 +29,7 @@ const FOLLOW_STORE_META = "unplacedBeatFollowStore";
  * - 置き場へは書き戻さない（emitUpdate: false）。
  * - undo の記録は切る。残すと、Ctrl+Z が前の文（消した文字も）を戻して置き場に書く。
  *   resetEditorHistory は plugin の状態を作り直すが、この欄には失って困る状態が無い。
+ * - 差し替えるのは先頭の段落の中身だけ。置き場に無い 2 段落目は欄に残す。
  * - 日本語の変換中は差し替えず false を返す。呼び手が変換の後にもう一度呼ぶ。
  */
 function followStoredContent(
@@ -38,16 +39,16 @@ function followStoredContent(
   if (editor.isDestroyed || editor.view.composing) return false;
   // 置き場に書くのは先頭の段落の中身だけ。省いた属性の違いで差し替えないよう、欄の schema で
   // 読んでから比べる。
-  const next = readBeatDoc(editor, content);
+  const next = readBeatDoc(editor, content)?.firstChild;
   const shown = editor.state.doc.firstChild;
-  if (next?.firstChild && !shown?.content.eq(next.firstChild.content)) {
-    const chain = editor
-      .chain()
+  if (next && shown && !shown.content.eq(next.content)) {
+    const tr = editor.state.tr
+      .replaceWith(1, 1 + shown.content.size, next.content)
       .setMeta(FOLLOW_STORE_META, true)
-      .setContent(toBeatDoc(content), { emitUpdate: false });
+      .setMeta("preventUpdate", true);
     // 打っていない欄は caret を先頭へ。末尾のままだと、文が @ で終わる時にこの面にも候補が開く。
-    if (!editor.isFocused) chain.setTextSelection(1);
-    chain.run();
+    if (!editor.isFocused) tr.setSelection(Selection.atStart(tr.doc));
+    editor.view.dispatch(tr);
     resetEditorHistory(editor.view);
   }
   return true;
@@ -98,7 +99,10 @@ export function UnplacedBeatItem({
 
   // 欄が今対応している置き場の content。自分の打鍵の戻りと、欄の外の変更を分ける。
   const syncedContentRef = useRef(beat.content);
+  // 今の変換で欄の文が変わったか。変わっていれば、確定の後は欄の文を残す。
+  const typedInCompositionRef = useRef(false);
   const followRef = useRef<() => void>(() => {});
+  const settleCompositionRef = useRef<() => void>(() => {});
 
   const handleUpdate = useCallback(
     ({
@@ -116,6 +120,7 @@ export function UnplacedBeatItem({
       // Fragment.toJSON() returns null when the fragment is empty; normalise to [].
       const content = firstChild ? (firstChild.content.toJSON() ?? []) : [];
       syncedContentRef.current = content as UnplacedBeat["content"];
+      typedInCompositionRef.current = true;
       updateBeat(sceneId, beat.id, { content: syncedContentRef.current });
     },
     [sceneId, beat.id, updateBeat],
@@ -142,9 +147,13 @@ export function UnplacedBeatItem({
     onUpdate: handleUpdate,
     editorProps: {
       handleDOMEvents: {
+        compositionstart: () => {
+          typedInCompositionRef.current = false;
+          return false;
+        },
         compositionend: () => {
           // ProseMirror が変換の結果を doc に当ててから比べる。
-          setTimeout(() => followRef.current(), 30);
+          setTimeout(() => settleCompositionRef.current(), 30);
           return false;
         },
       },
@@ -152,6 +161,13 @@ export function UnplacedBeatItem({
   });
 
   useEffect(() => {
+    settleCompositionRef.current = () => {
+      if (!typedInCompositionRef.current) return followRef.current();
+      // 変換中に欄の外で変わっていた：確定した欄の文を置き場へ戻す。
+      if (editor && beat.content !== syncedContentRef.current) {
+        handleUpdate({ editor });
+      }
+    };
     followRef.current = () => {
       if (!editor || beat.content === syncedContentRef.current) return;
       if (followStoredContent(editor, beat.content)) {
@@ -159,7 +175,7 @@ export function UnplacedBeatItem({
       }
     };
     followRef.current();
-  }, [editor, beat.content]);
+  }, [editor, beat.content, handleUpdate]);
 
   useLicenseEditableSync(editor, locked);
 
