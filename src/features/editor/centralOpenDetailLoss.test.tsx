@@ -2506,6 +2506,36 @@ describe(
       },
     );
 
+    it.each(phaseTable)(
+      "%s：phase を切り替えている間に保存先が変わった下書きは、帯なしで上書きしない",
+      async (_name, field) => {
+        const d = seed();
+        seedPhase(d.a);
+        const view = await openDetail(d.a, "phase.");
+        h.failPhase = true;
+        const toasts = h.toasts.length;
+        await edit(view, field);
+        await waitToast(toasts);
+        act(() => useTreeStore.setState({ activeSceneId: undefined }));
+        await waitDetail(view, "start.", true);
+        h.failPhase = false;
+        changeOutside(d.a, field, "outside.");
+
+        act(() => useTreeStore.setState({ activeSceneId: "scene-1" }));
+        await waitShown(view, field, draft(field));
+        await act(async () => {
+          await flushAllAutoSaves().catch(() => {});
+        });
+
+        expect(stored(field)).toBe("outside.");
+        await waitFor(() => expect(button(view, "keep")).not.toBeNull());
+        await act(async () => {
+          fireEvent.click(button(view, "keep")!);
+        });
+        await waitStored(field, draft(field));
+      },
+    );
+
     async function reloadOtherPhaseBanner(view: View, entryId: string) {
       act(() =>
         useExternalWriteStore.getState().pushConflict({

@@ -296,11 +296,20 @@ export function DetailsTab({
     [documentKeyForPhase],
   );
 
+  // 版を取り直すと版の検査で止まらなくなるので、残る下書きは書く前に値で比べる。
+  const adoptPhaseVersion = useCallback((phaseId: string, version: number) => {
+    phaseVersionsRef.current.set(phaseId, version);
+    for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
+      const draft = drafts.current.get(phaseId);
+      if (draft) draft.verify = true;
+    }
+  }, []);
+
   useEffect(() => {
     if (!activePhase || !activePhaseId) return;
     // Capture the version when this Phase editor session becomes active.
     // Same-id store refreshes must not advance the base under a stale buffer.
-    phaseVersionsRef.current.set(activePhaseId, activePhase.version ?? 0);
+    adoptPhaseVersion(activePhaseId, activePhase.version ?? 0);
     // intentional: reset only when the active Phase identity changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePhaseId]);
@@ -441,7 +450,7 @@ export function DetailsTab({
   useEffect(() => {
     if (!bodyReloadToken || !activePhase || !activePhaseId) return;
     if (pendingPhaseSummariesRef.current.has(activePhaseId)) return;
-    phaseVersionsRef.current.set(activePhaseId, activePhase.version ?? 0);
+    adoptPhaseVersion(activePhaseId, activePhase.version ?? 0);
     setPhaseSummaryLocal(activePhaseEditState?.summary ?? "");
     // intentional: only when the body was re-read
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -703,10 +712,10 @@ export function DetailsTab({
   const handlePhaseKeepMine = useCallback(async () => {
     if (!phaseSessionId) return;
     await refreshPhaseBinding(phaseSessionId);
-    // 手元の版を残すと選んだので、戻した下書きも比べずに書く。
+    // 手元の版を残すと選んだので、比べずに書く。
     for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
       const draft = drafts.current.get(phaseSessionId);
-      if (draft) draft.restored = false;
+      if (draft) draft.verify = false;
     }
     if (bodyWriteBlocked && phaseSessionDocumentKey) {
       // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
@@ -819,7 +828,7 @@ export function DetailsTab({
               activePhase,
               phaseVersionsRef.current.get(activePhase.id),
             ),
-        restored: prior?.restored,
+        verify: prior?.verify,
         initialVersion:
           phaseVersionsRef.current.get(activePhase.id) ??
           activePhase.version ??
@@ -850,7 +859,7 @@ export function DetailsTab({
               activePhase,
               phaseVersionsRef.current.get(activePhase.id),
             ),
-        restored: prior?.restored,
+        verify: prior?.verify,
         initialVersion:
           phaseVersionsRef.current.get(activePhase.id) ??
           activePhase.version ??

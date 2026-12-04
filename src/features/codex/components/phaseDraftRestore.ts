@@ -23,8 +23,11 @@ export interface PhaseDraft {
   initialVersion: number;
   /** 下書きの土台の override（無ければ null、分からなければ undefined）。 */
   base: string | null | undefined;
-  /** 戻した下書きで、まだ書けていない。書く前に保存先を読む。 */
-  restored?: boolean;
+  /**
+   * 版の検査で止まらない下書き（戻した下書き、版を取り直した後の下書き）。書く前に
+   * 保存先を読んで値で比べる。
+   */
+  verify?: boolean;
 }
 
 const FIELDS: readonly PhaseDraftField[] = ["summary", "content"];
@@ -51,14 +54,14 @@ export function phaseDraftBase(
   return phase[COLUMN[field]] ?? null;
 }
 
-/** 版は開き直した欄が取り直すので、戻した下書きは欄の値で比べる。 */
+/** 版を取り直した下書きは、欄の値で比べる。 */
 export async function assertPhaseStillBased(
   field: PhaseDraftField,
   phaseId: string,
   draft: PhaseDraft,
   view: { documentKey: DocumentKey; entryId: string; retired: boolean },
 ): Promise<void> {
-  if (!draft.restored) return;
+  if (!draft.verify) return;
   const latest = await getPhase(phaseId);
   const stored = latest?.[COLUMN[field]] ?? null;
   if (latest && (stored === draft.base || stored === draft.value)) return;
@@ -89,7 +92,7 @@ export function settlePhaseDraft(
     drafts.delete(phaseId);
   } else if (current) {
     current.base = written.value;
-    current.restored = false;
+    current.verify = false;
   }
 }
 
@@ -166,7 +169,7 @@ export function usePhaseDraftRestore(options: {
               value: value!,
               initialVersion: initialVersion(activePhaseId),
               base,
-              restored: true,
+              verify: true,
             });
             show(value!);
             markDirty(activePhaseId);
