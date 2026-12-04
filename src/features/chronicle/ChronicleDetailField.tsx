@@ -221,7 +221,9 @@ export function ChronicleDetailField({
           currentDetail !== detail
         ) {
           if (retiredRef.current) {
-            throw new Error(
+            // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
+            toast.error(t("codex.detail.editConflict"));
+            throw new AlreadyNotifiedSaveError(
               "Chronicle detail changed while its editor was detached",
             );
           }
@@ -259,7 +261,7 @@ export function ChronicleDetailField({
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
     },
-    [documentKey, event.id, onPatchDetail],
+    [documentKey, event.id, onPatchDetail, t],
   );
 
   const autoSave = useAutoSave(save, 2000, {

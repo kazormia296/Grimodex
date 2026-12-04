@@ -989,5 +989,35 @@ describe(
         timeout: 8_000,
       });
     });
+
+    it("戻した欄を外した後に保存先が変わると書かず、知らせは既存の日本語の文", async () => {
+      await leaveFailedDraft(seed());
+      h.failBody = true;
+      let toasts = h.toasts.length;
+      const reopened = openDetail(row());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      toasts = h.toasts.length;
+      reopened.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      h.failBody = false;
+      changeOutside("outside.");
+      h.toasts.length = 0;
+
+      await act(async () => {
+        await flushAllAutoSaves().catch(() => {});
+      });
+
+      expect(saved()).toBe("outside.");
+      expect(h.toasts).toContain(i18next.t("codex.detail.editConflict"));
+      expect(h.toasts.join()).not.toContain("detached");
+      // 下書きは残り、開き直すと欄に出て帯で選べる。
+      const third = openDetail(row());
+      await waitDetail(third.view, "start.[D]");
+      await waitFor(() => expect(keepButton(third.view)).not.toBeNull());
+    });
   },
 );

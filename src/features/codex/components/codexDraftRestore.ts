@@ -2,6 +2,8 @@
  * Codex の詳細欄の要約・本文・メモの、保存できなかった下書きの戻し（問 90、
  * DR-M4G-21〜27）。3 欄は 1 つの部品に同居するので、土台と印は欄ごとに持つ。
  */
+import i18next from "i18next";
+import { toast } from "sonner";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
 import {
   AlreadyNotifiedSaveError,
@@ -81,7 +83,11 @@ export function createCodexDraftBase(
         });
       if (!moved) return;
       const message = `codex entry changed since the draft: ${entry.id}`;
-      if (base.retired) throw new Error(message);
+      if (base.retired) {
+        // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
+        toast.error(i18next.t("codex.store.editConflict"));
+        throw new AlreadyNotifiedSaveError(message);
+      }
       useExternalWriteStore.getState().pushConflict({
         documentKey,
         sceneId: entry.id,
