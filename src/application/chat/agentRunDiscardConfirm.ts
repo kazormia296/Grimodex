@@ -5,6 +5,7 @@ export interface AgentRunDiscardConfirmRequest {
   entry: AgentRunEntry;
   savingStoppedTurn: boolean;
   savesRequest: boolean;
+  losesRequest?: boolean;
   answer: (accepted: boolean) => void;
 }
 

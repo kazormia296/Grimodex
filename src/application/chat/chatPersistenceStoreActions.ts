@@ -6,9 +6,15 @@ import i18next from "@/lib/i18n";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import { isWriteRestrictedByLicense } from "@/features/license/gate";
+import {
+  MESSAGE_DELETE_BATCH,
+  type ChatWriteScope,
+} from "@/features/chat/chatTypedWrites";
 import {
   captureAgentRunEntryAuthority,
   checkAgentRunEntry,
+  runAgentRunHistoryCut,
 } from "./agentRunInterruptionEntry";
 
 interface ChatPersistenceRepository {
@@ -31,7 +37,10 @@ interface ChatPersistenceRepository {
     },
   ) => Promise<void>;
   /** One session's messages, all-or-nothing in one typed call (CW). */
-  deleteMessages: (messageIds: string[]) => Promise<void>;
+  deleteMessages: (
+    messageIds: string[],
+    confirmedScope?: ChatWriteScope,
+  ) => Promise<void>;
 }
 
 interface ChatPersistenceRuntime {
@@ -170,12 +179,101 @@ export function createChatPersistenceStoreActions(
       }
     },
 
-    deleteMessage: async (messageId) => {
+    deleteMessage: async (messageId, edit) => {
       if (blockForPendingCompletedTurn()) return;
       let { activeSessionId, messages } = get();
       const index = messages.findIndex((message) => message.id === messageId);
       if (index === -1) return;
       const message = messages[index];
+      if (AGENT_RUN_NOTIFY_ENABLED && message.role === "user") {
+        const authority = captureAgentRunEntryAuthority(get);
+        if (!activeSessionId || !authority.workspace || !authority.projectId)
+          return;
+        const scope = {
+          expectedWorkspacePath: authority.workspace.path,
+          projectId: authority.projectId,
+          sessionId: activeSessionId,
+        };
+        const cutIndex = () => messages.indexOf(message);
+        const suffix = () =>
+          messages.slice(cutIndex()).filter(({ role }) => role !== "system");
+        const targetIsCurrent = () =>
+          cutIndex() !== -1 &&
+          message.sessionId === activeSessionId &&
+          get().messages === messages &&
+          authority.isCurrent() &&
+          !runtime.hasPendingCompletedTurnPersistence() &&
+          !isWriteRestrictedByLicense();
+        if (suffix().length > MESSAGE_DELETE_BATCH) {
+          runtime.notifyDeleteFailure();
+          return;
+        }
+        let draft: ReturnType<NonNullable<typeof edit>["stageDraft"]>;
+        let deleted = false;
+        const prepareDraft = () => {
+          if (!edit) return true;
+          try {
+            draft ??= edit.stageDraft(
+              message.content,
+              runtime.parseMentionedSceneIds(message.metadata) ?? [],
+            );
+          } catch {
+            // 下書きの内容をエラーに含めない。
+            runtime.notifySaveFailure();
+          }
+          return draft !== undefined;
+        };
+        try {
+          await runAgentRunHistoryCut(authority, {
+            messageId,
+            isCurrent: () => targetIsCurrent() && (edit?.isCurrent() ?? true),
+            canEdit: edit?.canEdit,
+            prepareDraft: edit ? prepareDraft : undefined,
+            onReplayMessages: (replayed) => {
+              messages = replayed;
+            },
+            proceed: async () => {
+              const toDelete = suffix();
+              if (toDelete.length > MESSAGE_DELETE_BATCH) {
+                runtime.notifyDeleteFailure();
+                return;
+              }
+              const kept = messages.slice(0, cutIndex());
+              if (
+                !prepareDraft() ||
+                !targetIsCurrent() ||
+                (edit && !edit.isCurrent())
+              )
+                return;
+              draft?.apply();
+              if (!targetIsCurrent()) return;
+              try {
+                await repository.deleteMessages(
+                  toDelete.map(({ id }) => id),
+                  scope,
+                );
+                deleted = true;
+              } catch (error) {
+                runtime.notifyDeleteFailure();
+                runtime.reportError("deleteMessage", error);
+                return;
+              }
+              if (
+                authority.isConversationCurrent() &&
+                get().messages === messages
+              )
+                set({ messages: kept });
+            },
+          });
+        } catch (error) {
+          runtime.notifyDeleteFailure();
+          runtime.reportError("deleteMessage", error);
+        } finally {
+          if (!deleted) draft?.rollback();
+        }
+        return;
+      }
+      if (AGENT_RUN_NOTIFY_ENABLED && edit) return;
       let isCurrent: (() => boolean) | undefined;
       if (AGENT_RUN_NOTIFY_ENABLED && message.role === "assistant") {
         ({ isCurrent } = captureAgentRunEntryAuthority(get));

@@ -17,6 +17,7 @@ import {
 import { hasPendingSessionMutations } from "./chatSessionAuthority";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
+import type { AgentRunHistoryCut } from "./agentRunInterruptionEntry";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { invokeAgentRunInterruptedStatus } from "@/lib/agentRunResumeApi";
@@ -46,7 +47,14 @@ interface AgentRunInterruptionState {
     selection: InterruptedConversation,
     run: AgentRunInterruptedStatus,
     targetIsCurrent?: () => boolean,
-  ) => Promise<boolean | "profile_restricted" | undefined>;
+    cut?: AgentRunHistoryCut,
+  ) => Promise<
+    | boolean
+    | "profile_restricted"
+    | "cut_not_allowed"
+    | "cut_conflict"
+    | undefined
+  >;
 }
 
 export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
@@ -106,7 +114,7 @@ export function observeInterruptedRuns({
   useAgentRunInterruptionStore.setState({
     refresh,
     isIdle,
-    async retrySave(selection, run, targetIsCurrent) {
+    async retrySave(selection, run, targetIsCurrent, cut) {
       const isCurrent = () =>
         useAgentRunInterruptionStore.getState().selection === selection &&
         isCurrentWorkspaceIdentity(selection.workspace) &&
@@ -144,6 +152,7 @@ export function observeInterruptedRuns({
         return (
           current?.phase === run.phase &&
           current.contentAvailable === run.contentAvailable &&
+          (!cut || current.userMessageComplete === run.userMessageComplete) &&
           (targetIsCurrent?.() ?? true) &&
           !isChatSceneTransitionBlocked() &&
           !isTreeNavigationLeaseActive() &&
@@ -177,31 +186,45 @@ export function observeInterruptedRuns({
             return false;
           }
           if (!canWrite()) return;
-          return await preservation.preserveInterruptedRun({
+          const historyCut = cut && run.phase !== "waiting_for_save_replay";
+          const result = await preservation.preserveInterruptedRun({
             request: selection.request,
             run,
+            ...(historyCut ? { historyCutMessageId: cut.messageId } : {}),
+            canEdit: cut?.canEdit,
+            prepareDraft: cut?.prepareDraft,
             confirmed: targetIsCurrent !== undefined,
             canWrite,
             canConfirmSavedUser: () => getCurrentRun() !== undefined,
             refresh: refreshCurrent,
             showMessages: (storedMessages, saved) => {
-              const persisted = storedMessages ?? saved;
+              // この操作が保存した行だけを、確認した削除範囲に追加する。
+              const persisted = cut ? saved : (storedMessages ?? saved);
               if (!storedMessages && saved.length === 0) return;
               const storedIds = new Set(persisted.map(({ id }) => id));
-              set(({ messages }) => ({
-                messages: [
-                  ...persisted,
-                  ...messages.filter(({ id }) => !storedIds.has(id)),
-                ].sort((left, right) =>
-                  left.createdAt < right.createdAt
-                    ? -1
-                    : left.createdAt > right.createdAt
-                      ? 1
-                      : 0,
-                ),
-              }));
+              const messages = [
+                ...persisted,
+                ...get().messages.filter(({ id }) => !storedIds.has(id)),
+              ].sort((left, right) =>
+                left.createdAt < right.createdAt
+                  ? -1
+                  : left.createdAt > right.createdAt
+                    ? 1
+                    : 0,
+              );
+              cut?.onReplayMessages(messages);
+              set({ messages });
             },
           });
+          if (cut && result === true) {
+            if (
+              cut.canEdit &&
+              (stopped || !targetIsCurrent?.() || !(await cut.canEdit()))
+            )
+              return;
+            if (!stopped && targetIsCurrent?.()) await cut.proceed();
+          }
+          return result;
         } catch (error) {
           return isD2aEgressDenied(error) ? "profile_restricted" : false;
         } finally {
@@ -209,7 +232,7 @@ export function observeInterruptedRuns({
           useAgentRunInterruptionStore.setState({ saving: false });
         }
       };
-      // 進行中の addMessage は drain で待ち、保存の再試行には登録しない。
+      // 書き込みの終了は drain で待つ。中断時の保存の再試行には登録しない。
       return turnRuntime.trackTurn(replay());
     },
   });
