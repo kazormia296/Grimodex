@@ -2,6 +2,7 @@ import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { getSnippet } from "@/features/snippets/api";
+import { getCodexEntry } from "@/features/codex/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEventVersion } from "@/features/chronicle/version";
 import { getSceneVersion } from "@/features/tree/api";
@@ -736,11 +737,13 @@ export function useEditorPaneSave({
     let persistedBinding = snapshot.binding;
     if (snapshot.binding.kind === "codex") {
       const binding = snapshot.binding;
+      // 一覧は検索や絞り込みで入れ替わる。無い時は保存先の版を読む。
       const version =
         binding.phaseId === null
-          ? useCodexStore
+          ? (useCodexStore
               .getState()
-              .entries.find((entry) => entry.id === binding.id)?.version
+              .entries.find((entry) => entry.id === binding.id)?.version ??
+            (await getCodexEntry(getCurrentProjectId(), binding.id))?.version)
           : usePhaseStore
               .getState()
               .phasesByEntry[
