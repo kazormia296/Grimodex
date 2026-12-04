@@ -243,6 +243,10 @@ fn previous_release_shaped_database_migrates_and_preserves_rows() {
         .expect("the public upgrade recorded the repaired event");
     assert!(repaired);
     assert!(grimodex_core::workspace_schema::has_chronicle_date_migration_marker(&live).unwrap());
+    assert!(
+        grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(&live)
+            .expect("the schema 2 fixture gains scene_ref and its trigger")
+    );
     assert_release_fixture_rows(&db_path);
     assert_release_scope_vocabulary_without_default(&db_path);
 }

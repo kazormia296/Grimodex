@@ -3384,6 +3384,20 @@ mod tests {
     }
 
     #[test]
+    fn renderer_can_read_but_cannot_write_change_event_scene_ref() {
+        let db = current_schema_db();
+        db.execute_renderer("SELECT scene_ref FROM change_events", &[], "all")
+            .expect("renderer can read scene_ref");
+        let error = db
+            .execute_renderer("UPDATE change_events SET scene_ref = 'forged'", &[], "run")
+            .expect_err("renderer cannot assign scene_ref");
+        assert!(
+            error.to_string().contains("PROTECTED_WRITER_SQL"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn renderer_rejects_active_protected_table_mutations_but_trusted_writer_passes() {
         let db = test_db();
         db.execute(

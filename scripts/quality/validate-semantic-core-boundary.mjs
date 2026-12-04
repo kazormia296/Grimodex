@@ -79,6 +79,8 @@ const REPO_ROOT = path.resolve(
 // SCHEMA_VERSION 50 adds two Native-closed AgentRun tables (DR-A3). They do
 // not add a semantic interpreter or a renderer write route.
 // SCHEMA_VERSION 51 extends the closed Mastra parts with Run-owned steps.
+// The in-version change adds change_events.scene_ref and its capture trigger.
+// The existing Native-owned change_events table keeps the same concern matrix.
 export const EXPECTED_SCHEMA_VERSION = 51;
 
 // The manifest may add narrower roots as the architecture evolves, but it

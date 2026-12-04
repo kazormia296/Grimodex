@@ -182,6 +182,13 @@ fn imports_a_browser_database_as_a_new_migrated_workspace() {
     assert!(workspace.join(".grimodex/workspace.json").is_file());
 
     let db = Database::new(&workspace.join("grimodex.db")).expect("open imported db");
+    // The import rebuilds schema objects from the generated contract. What it
+    // publishes must already pass the open checkpoint, before any migrate.
+    assert!(db
+        .with_conn(|conn| {
+            grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(conn)
+        })
+        .expect("checkpoint probe"));
     db.migrate().expect("import is current");
     let title = db
         .with_conn(|conn| {
