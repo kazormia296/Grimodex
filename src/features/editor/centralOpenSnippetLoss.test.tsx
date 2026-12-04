@@ -799,5 +799,38 @@ describe(
       await act(async () => flushAllAutoSaves());
       expect(useExternalWriteStore.getState().conflicts).toEqual([]);
     });
+
+    it.each(table)(
+      "%s：戻した欄を外した後に保存先が変わると書かず、知らせは既存の日本語の文",
+      async (_name, field) => {
+        await leaveFailedDraft(field);
+        setFailing([field], true);
+        let toasts = h.toasts.length;
+        const view = reopen();
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        toasts = h.toasts.length;
+        view.unmount();
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        setFailing([field], false);
+        changeOutside(field, "outside.");
+        h.toasts.length = 0;
+
+        await act(async () => {
+          await flushAllAutoSaves().catch(() => {});
+        });
+
+        expect(stored(field)).toBe("outside.");
+        expect(h.toasts).toContain(i18next.t("snippets.store.editConflict"));
+        expect(h.toasts.join()).not.toContain("changed since");
+        // 下書きは残り、開き直すと欄に出て帯で選べる。
+        const third = reopen();
+        await waitShown(third, field, draft(field));
+        await waitFor(() => expect(button(third, "keep")).not.toBeNull());
+      },
+    );
   },
 );

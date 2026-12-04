@@ -779,7 +779,6 @@ export function SnippetDetailContent({
     base: draftBase,
     autoSave,
     idle: () => !titleDirtyRef.current && !contentDirtyRef.current,
-    ready: editor !== null,
   };
   useSnippetFieldDraft({
     ...draftField,

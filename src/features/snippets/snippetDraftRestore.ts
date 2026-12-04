@@ -2,6 +2,8 @@
  * 断片の詳細欄の題と本文の、保存できなかった下書きの戻し（問 90、DR-M4G-21〜27）。
  * 2 欄は 1 つの AutoSave が持つので、預ける口は欄ごとの未保存の印で分ける。
  */
+import i18next from "i18next";
+import { toast } from "sonner";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
 import {
   AlreadyNotifiedSaveError,
@@ -65,7 +67,11 @@ export function createSnippetDraftBase(
         );
       if (!moved) return;
       const message = `snippet changed since the draft: ${snippet.id}`;
-      if (base.retired) throw new Error(message);
+      if (base.retired) {
+        // 帯は出せないので、版の衝突と同じ文で知らせる（内部の文は画面に出さない）。
+        toast.error(i18next.t("snippets.store.editConflict"));
+        throw new AlreadyNotifiedSaveError(message);
+      }
       useExternalWriteStore.getState().pushConflict({
         documentKey,
         sceneId: snippet.id,
@@ -93,7 +99,6 @@ export function useSnippetFieldDraft(options: {
   canRestore: () => boolean;
   /** 戻した値を欄に入れ、未保存の印を付ける。 */
   show: (value: string) => void;
-  ready: boolean;
 }): void {
   const { field, base, autoSave, dirty, value, canRestore, show } = options;
   useDetachedDraft<string>(
@@ -120,6 +125,5 @@ export function useSnippetFieldDraft(options: {
         void autoSave.flush().catch(() => {});
       },
     },
-    options.ready,
   );
 }
