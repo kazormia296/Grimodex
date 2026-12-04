@@ -501,7 +501,11 @@ describe("caller timeout policy（electron 分岐）", () => {
     }
   });
 
-  it.each(["agent_run_close_after_preserve", "agent_run_resume"])(
+  it.each([
+    "agent_run_close_after_preserve",
+    "agent_run_resume",
+    "agent_run_checkpoint",
+  ])(
     "%s は通常の枠が埋まっていても送信し、期限まで drain に残る",
     async (command) => {
       vi.useFakeTimers();

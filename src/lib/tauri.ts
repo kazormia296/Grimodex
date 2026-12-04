@@ -1,5 +1,6 @@
 import type { BrowserMock } from "./browser-mock";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type { AGENT_RUN_CHECKPOINT_COMMAND as SharedAgentRunCheckpointCommand } from "@/../electron/shared/agentRunCheckpointWire";
 import type { AGENT_RUN_NOTIFY_COMMAND as SharedAgentRunNotifyCommand } from "@/../electron/shared/agentRunLifecycleWire";
 import type { AGENT_RUN_RESUME_COMMANDS } from "@/../electron/shared/agentRunResumeWire";
 import { enqueueIpc, enqueueTrackedMutationIpc } from "./ipcQueue";
@@ -19,6 +20,8 @@ export type { BrowserMock };
  */
 const AGENT_RUN_NOTIFY_COMMAND =
   "agent_run_notify" satisfies typeof SharedAgentRunNotifyCommand;
+const AGENT_RUN_CHECKPOINT_COMMAND =
+  "agent_run_checkpoint" satisfies typeof SharedAgentRunCheckpointCommand;
 const AGENT_RUN_INTERRUPTED_STATUS_COMMAND =
   "agent_run_interrupted_status" satisfies typeof AGENT_RUN_RESUME_COMMANDS.interruptedStatus;
 const AGENT_RUN_INTERRUPTED_CONTENT_COMMAND =
@@ -31,6 +34,7 @@ const AGENT_RUN_RESUME_COMMAND =
 function isAgentRunTrackedMutation(command: string) {
   return (
     command === AGENT_RUN_NOTIFY_COMMAND ||
+    command === AGENT_RUN_CHECKPOINT_COMMAND ||
     command === AGENT_RUN_CLOSE_AFTER_PRESERVE_COMMAND ||
     command === AGENT_RUN_RESUME_COMMAND
   );

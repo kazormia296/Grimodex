@@ -1,3 +1,4 @@
+import type { AgentRunCheckpointCounters } from "../shared/agentRunCheckpointWire.js";
 import {
   parseAgentRunStartW0,
   type AgentRunStartW0,
@@ -31,19 +32,7 @@ export interface AgentRunCheckpointV1 {
   };
   turn: AgentRunStartW0["turn"];
   limits: AgentRunStartW0["limits"];
-  counters: {
-    totalCalls: number;
-    userQuestionCalls: number;
-    totalTokens: number;
-    limitMessageInserted: boolean;
-    limitReason: null;
-    research: { callCount: number };
-    uiOperations: { attempts: number };
-    ir: { calls: number; chars: number };
-    tokensIn: null;
-    tokensOut: null;
-    cost: null;
-  };
+  counters: AgentRunCheckpointCounters;
   conversation: AgentRunCheckpointResponse[];
   phase: "awaiting_response" | "batch" | "terminal";
   question: null;

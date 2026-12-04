@@ -376,6 +376,7 @@ const INTERNAL_COMMANDS = new Set([
   "agent_foreshadow_update",
   "agent_propose_scene_body",
   "agent_run_notify",
+  "agent_run_checkpoint",
   "agent_run_interrupted_status",
   "agent_run_interrupted_content",
   "agent_run_close_after_preserve",

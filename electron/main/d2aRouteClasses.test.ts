@@ -304,6 +304,7 @@ describe("own-data-read ledger (K3/2 区分の構成)", () => {
 
   it.each([
     "agent_run_notify",
+    "agent_run_checkpoint",
     "agent_run_interrupted_status",
     "agent_run_interrupted_content",
     "agent_run_close_after_preserve",

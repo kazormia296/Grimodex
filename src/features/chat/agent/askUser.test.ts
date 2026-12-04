@@ -1,4 +1,8 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, expectTypeOf, vi } from "vitest";
+import {
+  parseAgentRunCheckpointRequest,
+  type AgentRunCheckpointCut,
+} from "@/../electron/shared/agentRunCheckpointWire";
 
 vi.mock("../contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
@@ -10,9 +14,35 @@ import {
   dismissedAskUserResult,
   invalidAskUserResult,
 } from "./askUser";
-import type { AskUserContent } from "./agentTypes";
+import type { AskUserContent, AskUserSpec } from "./agentTypes";
 
 describe("normalizeAskUserSpec", () => {
+  it("matches the checkpoint wire and accepts normalized questions", () => {
+    expectTypeOf<AskUserSpec>().toEqualTypeOf<
+      Extract<AgentRunCheckpointCut, { kind: "question" }>["spec"]
+    >();
+    const spec = normalizeAskUserSpec({
+      questions: [
+        { question: " Pick one ", kind: "single", options: [" A ", "B"] },
+        {
+          question: "Pick several",
+          kind: "multi",
+          options: ["C"],
+          header: "H",
+        },
+        { question: "Free", kind: "text", options: ["D"] },
+        { question: "Fallback", kind: "single" },
+      ],
+    });
+    const request = {
+      operationId: "operation",
+      projectId: "project",
+      expectedWorkspacePath: "/workspace",
+      cut: { kind: "question", toolUseId: "tool", spec },
+    };
+    expect(parseAgentRunCheckpointRequest(request)).toStrictEqual(request);
+  });
+
   it("normalizes a valid multi-question payload", () => {
     const spec = normalizeAskUserSpec({
       questions: [
