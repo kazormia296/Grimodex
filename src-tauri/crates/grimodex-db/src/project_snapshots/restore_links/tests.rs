@@ -373,12 +373,12 @@ fn update_statements_on_change_events(normalized: &str) -> Vec<String> {
     found
 }
 
-/// The three statements the parking may run on `change_events`, exactly. The
-/// first two assign `scene_id` and nothing else; the third also saves the
-/// original id in `scene_ref`. A column added to a `SET` (a hash, a payload)
-/// or a fourth statement fails the comparison. The capture trigger is declared
-/// in grimodex-core, outside this source walk; it is pinned below.
-const EXPECTED_UPDATES: [&str; 3] = [
+/// The migration repair and the three parking statements, exactly. The
+/// capture trigger lives in grimodex-core and is pinned below.
+const EXPECTED_UPDATES: [&str; 4] = [
+    // HSR/1 migration writes a hash-matched id only into an empty row.
+    "update change_events set scene_id = ?2, scene_ref = ?3 \
+     where id = ?1 and scene_id is null and scene_ref is null",
     // Park this project's rows while the scene table is rebuilt.
     "update change_events set scene_id = ?1 || scene_id where project_id = ?2 \
      and scene_id in (select id from tree_nodes where project_id = ?2)",
@@ -450,7 +450,7 @@ fn only_the_restore_calls_the_scene_id_parking_and_it_writes_nothing_else() {
             );
         }
     }
-    // Within grimodex-db/src, compare the parking's three statements whole.
+    // Within grimodex-db/src, compare the full statements.
     let mut all: Vec<(String, String)> = Vec::new();
     for (name, source) in &files {
         for statement in update_statements_on_change_events(&normalized(source)) {
@@ -463,7 +463,7 @@ fn only_the_restore_calls_the_scene_id_parking_and_it_writes_nothing_else() {
         .collect();
     assert_eq!(
         all, expected,
-        "grimodex-db/src may only park, reattach or preserve the original scene id (DR-SRX-9)"
+        "grimodex-db/src may only restore parked scene IDs or repair missing references (DR-SRX-9, HSR/1)"
     );
 }
 

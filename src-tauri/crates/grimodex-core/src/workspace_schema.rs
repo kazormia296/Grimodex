@@ -915,7 +915,32 @@ pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Re
         && has_chronicle_date_migration_table(conn)?
         && has_v50_agent_run_storage(conn)?
         && has_v51_mastra_step_storage(conn)?
-        && has_change_events_scene_ref(conn)?)
+        && has_change_events_scene_ref(conn)?
+        && change_event_scene_ref_repair_settled(conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?)
+}
+
+pub const CHANGE_EVENTS_SCENE_REF_REPAIR_ID: &str = "change-events-scene-ref-repair";
+pub const CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID: &str =
+    "change-events-scene-ref-repair-incomplete";
+pub const CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION: i64 = 1;
+
+pub fn change_event_scene_ref_repair_settled(
+    conn: &Connection,
+    required: i64,
+) -> anyhow::Result<bool> {
+    if !table_exists(conn, "schema_data_migrations")? {
+        return Ok(false);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_data_migrations
+                        WHERE migration_id IN (?1, ?2) AND contract_version >= ?3)",
+        (
+            CHANGE_EVENTS_SCENE_REF_REPAIR_ID,
+            CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID,
+            required,
+        ),
+        |row| row.get(0),
+    )?)
 }
 
 pub const CHRONICLE_DATE_MIGRATION_ID: &str = "chronicle-event-date-v49";

@@ -119,6 +119,47 @@ describe("projectSnapshotApi", () => {
 
   afterEach(() => vi.restoreAllMocks());
 
+  it("passes folders, scenes, and notes in the project's snapshot treeRows", async () => {
+    const { db } = await import("@/db/client");
+    const { treeNodes } = await import("@/db/schema");
+    const now = new Date().toISOString();
+    await seedFolder("snapshot-folder", "Folder");
+    await seedScene("{}", { parentId: "snapshot-folder" });
+    await db.insert(treeNodes).values({
+      id: "snapshot-note",
+      projectId: PROJECT_ID,
+      parentId: "snapshot-folder",
+      nodeType: "note",
+      title: "Note",
+      sortOrder: "a1",
+      content: "{}",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const create = vi
+      .spyOn(snapshotNative, "createNativeProjectSnapshot")
+      .mockResolvedValueOnce(undefined);
+
+    await createProjectSnapshot({ name: "all-node-types" });
+
+    expect(create).toHaveBeenCalledOnce();
+    const treeRows = create.mock.calls[0]?.[0].treeRows;
+    expect(treeRows).toHaveLength(3);
+    expect(treeRows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          node_id: "snapshot-folder",
+          node_type: "folder",
+        }),
+        expect.objectContaining({ node_id: SCENE_ID, node_type: "scene" }),
+        expect.objectContaining({
+          node_id: "snapshot-note",
+          node_type: "note",
+        }),
+      ]),
+    );
+  });
+
   it("previews losses through the read-only context and defaults missing notices to empty", async () => {
     await seedScene('{"type":"doc","content":[]}');
     const snapshot = await createProjectSnapshot({ name: "preview-only" });
