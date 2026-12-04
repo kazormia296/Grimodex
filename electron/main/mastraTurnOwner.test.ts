@@ -267,6 +267,7 @@ function harness(
         | "agentForeshadowCreate"
         | "agentEventCreate"
         | "agentEventUpdate"
+        | "agentEventRelationAdd"
         | "eventGetVersion"
       >
     >;
@@ -6254,6 +6255,93 @@ describe("MP-5 main-owned question holds", () => {
     );
     expect(source).not.toMatch(/\b(?:resumeData|approved)\b/u);
   });
+
+  it.each([
+    { 状態: "窓が有効", destroyed: false },
+    { 状態: "窓が破棄済み", destroyed: true },
+  ])(
+    "Mastra の書き込み認可を待った後に $状態 のとき、窓の状態を再確認する",
+    async ({ destroyed }) => {
+      const toolName = "add_event_relation";
+      const toolCallId = "relation";
+      const modelInput = { causeEventId: "cause", effectEventId: "effect" };
+      const bindingStarted = deferred<void>();
+      const bindingReady = deferred<void>();
+      const agentEventRelationAdd = vi.fn(async (_payload: unknown) =>
+        JSON.stringify({ entityId: "effect", undoJournalId: "undo" }),
+      );
+      const h = harness({
+        responses: [
+          {
+            blocks: [
+              {
+                type: "tool_use",
+                id: toolCallId,
+                name: toolName,
+                input: modelInput,
+              },
+            ],
+            stopReason: "tool_use",
+          },
+        ],
+        nativeWriterMethods: { agentEventRelationAdd },
+        issueWriteCapabilities: (senderId, args, response, backend, identity) =>
+          issueAgentAuthorityCapabilitiesForSender(
+            senderId,
+            { ...args },
+            response,
+            backend,
+            identity as Parameters<
+              typeof issueAgentAuthorityCapabilitiesForSender
+            >[4],
+          ),
+        agentAuthorityRequestId,
+        bindWriteCapability: async (...args) => {
+          bindingStarted.resolve();
+          await bindingReady.promise;
+          return consumeAndBindAgentAuthorityCapability(...args);
+        },
+        sendWriteCompleted: () => true,
+        runTurn: async (input) => {
+          await sendPreparedRequest(input, auditRequestFor(input), 0);
+          const binding = input.bindings?.find(
+            (item) => item.name === toolName,
+          );
+          if (!binding) throw new Error("書き込みツールが見つかりません");
+          await binding.execute(
+            { ...modelInput, expected: { forged: true } },
+            {
+              toolCallId,
+              signal: input.signal,
+            },
+          );
+        },
+      });
+      const { context, win } = h.newContext();
+      const started = h.owner.start(
+        context,
+        startRequest(TURN_A, { tools: [toolName] }),
+      );
+      try {
+        await Promise.race([bindingStarted.promise, started]);
+        win.destroyed = destroyed;
+      } finally {
+        bindingReady.resolve();
+      }
+      if (destroyed) {
+        await expect(started).rejects.toThrow(
+          /MASTRA_AGENT_TURN_ABORTED: sender-gone/,
+        );
+        expect(agentEventRelationAdd).not.toHaveBeenCalled();
+      } else {
+        await expect(started).resolves.toMatchObject({ status: "completed" });
+        expect(agentEventRelationAdd).toHaveBeenCalledTimes(1);
+        expect(agentEventRelationAdd.mock.calls[0]?.[0]).not.toHaveProperty(
+          "expected",
+        );
+      }
+    },
+  );
 
   it("executes a one-shot foreshadow write before the next read and records its Native result", async () => {
     const order: string[] = [];
