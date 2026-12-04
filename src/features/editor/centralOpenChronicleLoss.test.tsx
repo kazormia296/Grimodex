@@ -37,6 +37,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import { EditorPane } from "./EditorPane";
 import { claimCenterBody } from "./centerBodyClaims";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import {
   announcePersistedBinding,
   discardDocumentInGroup,
@@ -875,6 +876,23 @@ describe(
       await waitDetail(fourth.view, "start.[D]");
       await waitFor(() => expect(keepButton(fourth.view)).not.toBeNull());
       expect(saved()).toBe("start.[E]");
+    });
+
+    it("切替などで予約が止まる間は移さず、下書きは残る", async () => {
+      await leaveFailedDraft(seed());
+      const lease = acquireQuiescenceLease("project-load");
+      const reopened = openDetail(row());
+      await sleep(80);
+      expect(reopened.editor.state.doc.textContent).toBe("start.");
+      reopened.view.unmount();
+      lease.release();
+
+      const next = openDetail(row());
+
+      await waitDetail(next.view, "start.[D]");
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
     });
 
     it("中央のタブがその本文を持つ間は戻さない", async () => {

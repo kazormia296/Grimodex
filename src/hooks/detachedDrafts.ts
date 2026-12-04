@@ -3,6 +3,7 @@
  * DR-M4G-21〜26）。下書きはメモリの中だけ。
  */
 import { useEffect, useRef } from "react";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import type { AutoSaveStatus } from "./useAutoSave";
 
 export interface DetachedDraft<T> {
@@ -82,6 +83,8 @@ export function useDetachedDraft<T>(
     const take = (found: Source<T>) => {
       const current = fieldRef.current;
       if (!active || found.status() !== "unsaved") return;
+      // 切替などの間は予約が通らない。移すと下書きがどこにも数えられなくなる。
+      if (!canScheduleQuiescenceMutation()) return;
       if (!current.canRestore() || current.isEdited()) return;
       const draft = found.read();
       // ここから下書きの持ち主はこの欄だけ。
