@@ -353,6 +353,46 @@ describe("UnplacedBeatItem — 欄の状態と置き場の変化の組", () => {
     expect(editor.getText()).toBe("次の編集");
   });
 
+  it.each([
+    ["！！", "古い文！"],
+    ["ああ", "古い文あ"],
+  ])(
+    "残した欄は、同じ字が続く所を消す編集にも追いつかない（%s → %s）",
+    async (typed, external) => {
+      const [editor] = await renderFields();
+      await type(editor, typed);
+      await reload("古い文");
+
+      await editOutside(external);
+
+      expect(editor.getText()).toBe(`古い文${typed}`);
+    },
+  );
+
+  it("打った文を含んで追いついた欄は、その後の読込みと消す編集で打った文を失わない", async () => {
+    const [editor] = await renderFields();
+    await type(editor, "と打鍵");
+    await editOutside("古い文と打鍵と相手");
+    await reload("古い文");
+
+    await editOutside("Grid の文");
+
+    expect(editor.getText()).toBe("古い文と打鍵と相手");
+  });
+
+  it("差し替えられない編集の後も、打った文を読込みと消す編集で失わない", async () => {
+    const [editor] = await renderFields();
+    await type(editor, "と打鍵");
+    await editOutside([
+      { type: "listItem", content: [{ type: "paragraph" }] },
+    ] as UnplacedBeat["content"]);
+    await reload("古い文");
+
+    await editOutside("Grid の文");
+
+    expect(editor.getText()).toBe("古い文と打鍵");
+  });
+
   const states: Record<string, (editor: Editor) => Promise<unknown>> = {
     打っていない: async () => {},
     打って置き場と同じ: (editor) => type(editor, "と打鍵"),

@@ -87,7 +87,11 @@ function compareShown(editor: TiptapEditor, content: UnplacedBeat["content"]) {
   const start = shown.findDiffStart(next);
   if (start === null) return { same: true, insertsOnly: true };
   const end = shown.findDiffEnd(next);
-  return { same: false, insertsOnly: !!end && end.a <= start };
+  // 同じ字が続く所を消すと、前後の一致が重なって end.a <= start になる。短くならないことも見る。
+  return {
+    same: false,
+    insertsOnly: next.size >= shown.size && !!end && end.a <= start,
+  };
 }
 
 function toBeatDoc(content: UnplacedBeat["content"]) {
@@ -126,7 +130,8 @@ export function UnplacedBeatItem({
 
   // 欄が見た最後の編集の順番。これより後の編集にだけ追いつく。
   const seenRevisionRef = useRef(unplacedBeatEditRevision(beat.content));
-  // 欄が最後に置き場へ書いた content。null は、打っていないか、打った後に欄の外の編集に追いついた。
+  // 欄が最後に置き場へ書いた content。null は、欄に打った文が無い（打っていないか、打った文を
+  // 消す追いつき方をした）。
   const writtenContentRef = useRef<UnplacedBeat["content"] | null>(null);
   // 打った文が読込みや巻き戻しで置き場から消え、欄にだけ残っている。欄の文を消す編集は受けない。
   const keepsOwnTextRef = useRef(false);
@@ -219,12 +224,13 @@ export function UnplacedBeatItem({
         return;
       }
       if (keepsOwnTextRef.current && !insertsOnly) return;
-      if (followStoredContent(editor, beat.content)) {
-        // 欄の中身は外の編集になった。打った文の控えは捨てる。
-        seenRevisionRef.current = revision;
-        writtenContentRef.current = null;
-        keepsOwnTextRef.current = false;
-      }
+      if (!followStoredContent(editor, beat.content)) return;
+      seenRevisionRef.current = revision;
+      // 差し替えられなかった欄は、打った文を持ったまま。
+      if (!compareShown(editor, beat.content).same) return;
+      keepsOwnTextRef.current = false;
+      // 足すだけの追いつき方なら打った文は欄に残るので、控えも残す。
+      if (!insertsOnly) writtenContentRef.current = null;
     };
     followRef.current();
   }, [editor, beat.content, handleUpdate]);
