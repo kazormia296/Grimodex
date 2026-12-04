@@ -4216,6 +4216,7 @@
       "splitBelow": "Split Below",
       "moveRight": "Move to Right Group",
       "moveBelow": "Move to Bottom Group",
+      "moveSaveFailed": "The tab was not moved because saving failed.",
       "movePrimary": "Move to Primary Group",
       "showInScenes": "Show in Scenes",
       "unsavedOne": "1 tab has unsaved changes. Save?",
