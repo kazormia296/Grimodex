@@ -20,7 +20,11 @@ vi.mock("@/features/codex/components/CodexContentEditor", () => ({
 }));
 
 vi.mock("@/features/editor/tabStore", () => ({
-  useTabStore: { getState: () => ({ openChronicleEventTab: vi.fn() }) },
+  useTabStore: {
+    getState: () => ({ openChronicleEventTab: vi.fn() }),
+    // 欄は、タブを開く操作の記録（watchOpenedTabs）を始める。
+    subscribe: () => () => {},
+  },
 }));
 
 const autoSaveHarness = vi.hoisted(() => ({
