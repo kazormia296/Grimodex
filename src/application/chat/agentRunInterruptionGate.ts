@@ -13,7 +13,10 @@ import type {
   AgentRunEntryAuthority,
   AgentRunHistoryCut,
 } from "./agentRunInterruptionEntry";
-import { useAgentRunInterruptionStore } from "./agentRunInterruptionStore";
+import {
+  isInterruptedRunBusy,
+  useAgentRunInterruptionStore,
+} from "./agentRunInterruptionStore";
 export { observeInterruptedRuns } from "./agentRunInterruptionStore";
 
 let checking = false;
@@ -26,20 +29,16 @@ export function checkSelectedRun(
   cut?: AgentRunHistoryCut,
 ): true | Promise<boolean> {
   const store = useAgentRunInterruptionStore;
-  const { selection, byConversation, saving, isIdle } = store.getState();
+  const { selection, byConversation, isIdle } = store.getState();
+  const isBusy = () => isInterruptedRunBusy(store.getState(), selection);
   const canProceed = () => isCurrent() && targetIsCurrent();
-  if (checking || saving || !canProceed()) return Promise.resolve(false);
+  if (checking || isBusy() || !canProceed()) return Promise.resolve(false);
   const pass = (statusIsCurrent = () => true) => {
     if (!cut) return entry === "discard" ? Promise.resolve(false) : true;
     checking = true;
     return (async () => {
       if (cut.canEdit && !(await cut.canEdit())) return false;
-      if (
-        !canProceed() ||
-        !isIdle() ||
-        store.getState().saving ||
-        !statusIsCurrent()
-      )
+      if (!canProceed() || !isIdle() || isBusy() || !statusIsCurrent())
         return false;
       await cut.proceed();
       return true;
@@ -89,7 +88,7 @@ export function checkSelectedRun(
       }
       return await passKnownStatus(run);
     }
-    if (!sameSelection() || !isIdle() || store.getState().saving) return false;
+    if (!sameSelection() || !isIdle() || isBusy()) return false;
 
     const matchesRun = () => {
       const current = store.getState().byConversation.get(selection.key);
@@ -114,7 +113,7 @@ export function checkSelectedRun(
     });
     const { request } = getAgentRunDiscardConfirmStore().getState();
     const cancelIfStale = () => {
-      if (!matchesRun() || !isIdle()) request?.answer(false);
+      if (!matchesRun() || !isIdle() || isBusy()) request?.answer(false);
     };
     const unsubscribeStore = store.subscribe(cancelIfStale);
     const unsubscribeLease = subscribeQuiescenceLease(({ active }) => {

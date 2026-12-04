@@ -5,6 +5,8 @@ const translations = {
   ja: {
     agentRunInterrupt: {
       title: "この返答は途中で止まりました",
+      // 利用者確認前の文言案。
+      resume: "続きから再開",
       discard: "破棄",
       confirmTitle: "中断した実行の確認",
       keepsRequest: "依頼文は会話に残します。",
@@ -56,6 +58,10 @@ const translations = {
       saveReplayProfileRestricted:
         "現在のプロファイルでは会話に保存できないため、この回はこのまま残ります。",
       resuming: "再開しています…",
+      resumeFailed: "中断した実行を再開できませんでした。",
+      // 利用者確認前の文言案。
+      resumeRouteUnsupported:
+        "現在の AI 接続方法では、この返答を再開できません。",
       stateUnavailable: "再開に必要な記録を確認できませんでした。",
       showRequest: "依頼文を表示",
       hideRequest: "依頼文を閉じる",
@@ -84,6 +90,8 @@ const translations = {
   en: {
     agentRunInterrupt: {
       title: "This response was interrupted.",
+      // 利用者確認前の文言案。
+      resume: "Resume",
       discard: "Discard",
       confirmTitle: "Interrupted run",
       keepsRequest: "Your request will remain in the conversation.",
@@ -144,6 +152,10 @@ const translations = {
       saveReplayProfileRestricted:
         "The current profile prevents saving this turn to the conversation, so the turn will remain here.",
       resuming: "Resuming…",
+      resumeFailed: "Could not resume the interrupted run.",
+      // 利用者確認前の文言案。
+      resumeRouteUnsupported:
+        "The current AI connection does not support resuming this response.",
       stateUnavailable:
         "The information needed to resume could not be verified.",
       showRequest: "Show request",
