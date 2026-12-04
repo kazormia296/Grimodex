@@ -21,10 +21,25 @@ const translations = {
         regenerate: "停止した回を会話に保存してから、返答を再生成します。",
         continue: "停止した回を会話に保存してから、続行します。",
         deleteReply: "停止した回を会話に保存してから、この返答を削除します。",
+        historyCut:
+          "停止した回を会話に保存してから、この発言以降の履歴を削除します。",
         adopt: "停止した回を会話に保存してから、選んだ返答を採用します。",
         discard: "停止した回を会話に保存します。",
       },
       discardFailed: "中断した実行の破棄を確認できませんでした。",
+      historyCut: "この発言以降の履歴を削除します。中断した返答も失われます",
+      historyCutWithRequest:
+        "この発言以降の履歴を削除します。中断した依頼と返答も失われます",
+      historyCutNotAllowed:
+        "この発言が中断した依頼と同じか、それより前にあると確認できなかったため、履歴を削除できませんでした。",
+      historyCutConflict:
+        "中断した回の状態が変わったため、履歴を削除できませんでした。",
+      historyCutUnverified:
+        "中断した回の状態や破棄の結果を確認できなかったため、履歴を削除できませんでした。",
+      historyCutDraftUnavailable: "元の発言を下書きに保存できませんでした。",
+      historyCutDraftTooLarge: "元の発言が下書きの保存容量を超えています。",
+      historyCutDraftMentionMissing:
+        "元の発言のメンションを下書きに復元できませんでした。",
       deleteNotice: "中断した実行は残しません。",
       // 状態を確認できない場合の文言案。
       deleteNoticeUnverified: "中断した実行がある場合は、それも残しません。",
@@ -89,12 +104,30 @@ const translations = {
           "Save the stopped turn to the conversation before continuing.",
         deleteReply:
           "Save the stopped turn to the conversation before deleting this response.",
+        historyCut:
+          "Save the stopped turn to the conversation before deleting this message and all later messages.",
         adopt:
           "Save the stopped turn to the conversation before keeping the selected response.",
         discard: "Save the stopped turn to the conversation.",
       },
       discardFailed:
         "Could not confirm that the interrupted run was discarded.",
+      historyCut:
+        "This message and all later messages will be deleted. The interrupted response will also be lost.",
+      historyCutWithRequest:
+        "This message and all later messages will be deleted. The interrupted request and response will also be lost.",
+      historyCutNotAllowed:
+        "The history could not be deleted because this message could not be verified as the interrupted request or an earlier message.",
+      historyCutConflict:
+        "The history could not be deleted because the interrupted run changed.",
+      historyCutUnverified:
+        "The history could not be deleted because the state or discard result of the interrupted run could not be confirmed.",
+      historyCutDraftUnavailable:
+        "Could not save the original message as a draft.",
+      historyCutDraftTooLarge:
+        "The original message exceeds the draft size limit.",
+      historyCutDraftMentionMissing:
+        "Could not restore the original message’s mentions in the draft.",
       deleteNotice: "The interrupted run will also be deleted.",
       deleteNoticeUnverified: "Any interrupted runs will also be deleted.",
       resumable:

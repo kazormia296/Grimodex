@@ -10,6 +10,7 @@ import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import {
   getCurrentWorkspaceIdentity,
   subscribeCurrentWorkspaceIdentity,
@@ -24,10 +25,26 @@ import {
   isChatInputDraftPurged,
   readChatInputDraft,
   removeChatInputDraft,
+  stageChatInputDraft,
   writeChatInputDraft,
   type ChatInputDraftTarget,
   type ChatInputDraftWriteResult,
 } from "../chatInputDraftStorage";
+
+const historyCutDraftWriters = new WeakMap<
+  Editor,
+  (doc: ProseMirrorNode) =>
+    | {
+        isStored: () => boolean;
+        apply: () => void;
+        rollback: () => void;
+      }
+    | ChatInputDraftWriteResult
+>();
+
+export function getHistoryCutDraftWriter(editor: Editor) {
+  return historyCutDraftWriters.get(editor);
+}
 
 /** 入力が止まってから保存するまでの待ち（ms）。 */
 export const CHAT_INPUT_DRAFT_DEBOUNCE_MS = 1000;
@@ -212,6 +229,70 @@ export function useChatInputDraftPersistence(
     clearTimer();
     timerRef.current = window.setTimeout(save, CHAT_INPUT_DRAFT_DEBOUNCE_MS);
   }, [clearTimer, save]);
+
+  useEffect(() => {
+    if (!AGENT_RUN_NOTIFY_ENABLED || !editor || !targetKey || !target) return;
+    historyCutDraftWriters.set(editor, (doc) => {
+      const binding = bindingRef.current;
+      const isBound = () =>
+        bindingRef.current === binding &&
+        getCurrentWorkspaceIdentity()?.path === target.workspacePath &&
+        getLoadedProjectId() === target.projectId &&
+        useChatStore.getState().activeSessionId === target.sessionId;
+      if (
+        !binding ||
+        binding.key !== targetKey ||
+        target.sessionId === null ||
+        !isBound() ||
+        isDraftDocEmpty(doc)
+      )
+        return "unavailable";
+      flush();
+      const previous = editor.state.doc;
+      const selection = editor.state.selection;
+      const previousBinding = { ...binding };
+      const commandId = pendingCommandRef.current;
+      const staged = stageChatInputDraft(binding, {
+        doc: doc.toJSON(),
+        commandId,
+      });
+      if (typeof staged === "string") return staged;
+      let applied: ProseMirrorNode | undefined;
+      return {
+        isStored: staged.isStored,
+        apply: () => {
+          editor.commands.setContent(doc.toJSON());
+          applied = editor.state.doc;
+          clearTimer();
+          binding.pending = false;
+          binding.protectStored = false;
+          binding.lastResult = "saved";
+          editor.commands.focus("end");
+        },
+        rollback: () => {
+          staged.rollback();
+          if (
+            editor.isDestroyed ||
+            !isBound() ||
+            editor.state.doc !== applied ||
+            pendingCommandRef.current !== commandId
+          )
+            return;
+          clearTimer();
+          editor.commands.setContent(previous.toJSON(), { emitUpdate: false });
+          editor.commands.setTextSelection({
+            from: selection.from,
+            to: selection.to,
+          });
+          latestDocRef.current = editor.state.doc;
+          Object.assign(binding, previousBinding);
+        },
+      };
+    });
+    return () => {
+      historyCutDraftWriters.delete(editor);
+    };
+  }, [editor, targetKey, target, pendingCommandRef, clearTimer, flush]);
 
   // 入力の変化と flush の契機。
   useEffect(() => {
