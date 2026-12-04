@@ -89,6 +89,11 @@ export interface AutoSaveLifecycle {
   onRetire?: () => void;
   /** Exact persistence target used by explicit per-document discard. */
   documentKey?: () => DocumentKey | null;
+  /**
+   * 外れた後も残る下書きの持ち主（`codex:<id>` など）。中央のタブがその項目を開く前に、
+   * この持ち主の下書きを保存し直す。
+   */
+  detachedOwner?: () => string | null;
 }
 
 /**
@@ -105,6 +110,7 @@ const autoSaveDocumentKeyProviders = new WeakMap<
   () => DocumentKey | null
 >();
 const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
+const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
 
@@ -230,6 +236,30 @@ export async function flushAllAutoSaves(
   options?: QuiescenceProviderFlushOptions,
 ): Promise<void> {
   await flushMatchingAutoSaves(() => true, options);
+}
+
+/** Retry only retired detail autosaves owned by one detail entity. */
+export function flushDetachedAutoSaves(owner: string): Promise<void> | null {
+  const instances = [...retiringAutoSaves.keys()].filter((instance) => {
+    try {
+      return autoSaveDetachedOwners.get(instance)?.() === owner;
+    } catch {
+      return false;
+    }
+  });
+  if (instances.length === 0) return null;
+  return Promise.allSettled(
+    instances.map(async (instance) => {
+      await instance.flush();
+      finalizeRetiringAutoSave(instance);
+    }),
+  ).then((results) => {
+    const failures = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (failures.length)
+      throw new AggregateError(failures, "Detached AutoSave flush failed");
+  });
 }
 
 /** Drain active and retiring AutoSaves for every variant of one entity. */
@@ -744,6 +774,10 @@ export function useAutoSave(
   autoSaveDocumentKeyProviders.set(
     autoSaveRef.current,
     () => lifecycleRef.current?.documentKey?.() ?? null,
+  );
+  autoSaveDetachedOwners.set(
+    autoSaveRef.current,
+    () => lifecycleRef.current?.detachedOwner?.() ?? null,
   );
 
   const schedule = useCallback((): boolean => {

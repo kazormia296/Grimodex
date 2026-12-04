@@ -464,6 +464,7 @@ export function DetailsTab({
       [clearPhaseDirtyIfSettled, persistPhasePatch],
     ),
     1000,
+    { detachedOwner: () => `codex:${entry.id}` },
   );
 
   // Phase content uses the same per-Phase write chain and loaded version as
@@ -497,6 +498,7 @@ export function DetailsTab({
       [clearPhaseDirtyIfSettled, onBodySaved, persistPhasePatch],
     ),
     2000,
+    { detachedOwner: () => `codex:${entry.id}` },
   );
 
   useEffect(() => {

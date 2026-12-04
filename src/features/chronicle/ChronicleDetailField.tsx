@@ -78,6 +78,9 @@ export function ChronicleDetailField({
   const labelId = useId();
   // 最新のシリアライズ済み content を保持し、autosave が stale を書かないようにする。
   const contentRef = useRef(event.detail ?? "");
+  // 下書きの土台：読んだ詳細か、最後に保存した詳細。
+  const savedDetailRef = useRef(event.detail ?? "");
+  const retiredRef = useRef(false);
   const loadedVersionRef = useRef(event.version);
   const detailDirtyRef = useRef(false);
   const editGenerationRef = useRef(0);
@@ -106,6 +109,7 @@ export function ChronicleDetailField({
     (version: number, detail: string | null) => {
       loadedVersionRef.current = version;
       contentRef.current = detail ?? "";
+      savedDetailRef.current = detail ?? "";
       detailDirtyRef.current = false;
       setReloadToken((token) => token + 1);
       useEditorSessionStore
@@ -194,6 +198,21 @@ export function ChronicleDetailField({
       const saveGeneration = editGenerationRef.current;
       const detail = contentRef.current;
       const baseVersion = loadedVersionRef.current;
+      // 欄が外れた後のやり直しは、土台の詳細が変わっていたら書かない。パネルは版を
+      // 大きい方で書くので、版の衝突では新しい詳細への上書きが止まらない。
+      if (retiredRef.current) {
+        const latest = await getEvent(getCurrentProjectId(), event.id);
+        if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
+        const currentDetail = latest.detail ?? "";
+        if (
+          currentDetail !== savedDetailRef.current &&
+          currentDetail !== detail
+        ) {
+          throw new Error(
+            "Chronicle detail changed while its editor was detached",
+          );
+        }
+      }
       const result =
         options?.preexistingDraft === true
           ? await onPatchDetail(detail, baseVersion, {
@@ -201,6 +220,7 @@ export function ChronicleDetailField({
             })
           : await onPatchDetail(detail, baseVersion);
       loadedVersionRef.current = result.version;
+      savedDetailRef.current = detail;
       announcePersistedBinding(documentKey, editorInstanceIdRef.current, {
         kind: "chronicle-event",
         id: event.id,
@@ -216,7 +236,15 @@ export function ChronicleDetailField({
     [documentKey, event.id, onPatchDetail],
   );
 
-  const { schedule, cancel, pause, resume, flush } = useAutoSave(save, 2000);
+  const { schedule, cancel, pause, resume, flush } = useAutoSave(save, 2000, {
+    detachedOwner: () => `chronicle-event:${event.id}`,
+    onActivate: () => {
+      retiredRef.current = false;
+    },
+    onRetire: () => {
+      retiredRef.current = true;
+    },
+  });
 
   useEffect(() => {
     if (hasExternalConflict) pause();
@@ -303,6 +331,7 @@ export function ChronicleDetailField({
           if (!latest || detailDirtyRef.current) return;
           loadedVersionRef.current = latest.version;
           contentRef.current = latest.detail ?? "";
+          savedDetailRef.current = latest.detail ?? "";
           setReloadToken((token) => token + 1);
         };
       },

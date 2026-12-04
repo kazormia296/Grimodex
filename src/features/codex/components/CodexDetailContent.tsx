@@ -586,6 +586,7 @@ export function CodexDetailContent({
       [persistTextPatch],
     ),
     1000,
+    { detachedOwner: () => `codex:${entry.id}` },
   );
 
   // Auto-save: content (2 second debounce)
@@ -646,6 +647,7 @@ export function CodexDetailContent({
       ],
     ),
     2000,
+    { detachedOwner: () => `codex:${entry.id}` },
   );
 
   // Auto-save: notes (2 second debounce)
@@ -663,6 +665,7 @@ export function CodexDetailContent({
       [persistTextPatch],
     ),
     2000,
+    { detachedOwner: () => `codex:${entry.id}` },
   );
 
   useEffect(() => {

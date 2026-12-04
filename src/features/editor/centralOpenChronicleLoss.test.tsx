@@ -24,7 +24,14 @@ import { patchChronicleItem } from "@/application/chronicle/chronicleCommands";
 import { uiUpdateEvent } from "@/features/agent-writes/event";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+} from "@/hooks/useAutoSave";
+import {
+  __resetAnnouncerForTest,
+  getAnnouncerState,
+} from "@/lib/a11y/announcer";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -153,6 +160,7 @@ function seed(): EventRow {
   h.editors.length = 0;
   h.toasts.length = 0;
   h.toastIds.length = 0;
+  __resetAnnouncerForTest();
   publishCurrentProjectId(PROJECT_ID);
   setCurrentWorkspaceIdentity({ path: "/test.gdx", openRevision: 1 });
   useEditorSessionStore.getState().resetForProject();
@@ -473,6 +481,76 @@ describe(
       expect(saved()).toBe("start.");
       h.failBody = false;
       pane.unmount();
+    });
+
+    it("外れた詳細欄の失敗下書きを再保存してから中央を開く", async () => {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      expect(saved()).toBe("start.");
+      h.failBody = false;
+
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.[D]");
+      expect(saved()).toBe("start.[D]");
+      pane.unmount();
+    });
+
+    it("失敗が続く間は中央を開かず通知し、回復の読み上げもしない", async () => {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+      const { pane, editor } = openCentral();
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+      expect(editor()?.state.doc.textContent ?? "").toBe("");
+      expect(getAnnouncerState().polite).not.toContain(
+        i18next.t("autoSave.recovered"),
+      );
+      expect(saved()).toBe("start.");
+      pane.unmount();
+    });
+
+    it("再作成された欄の新しい本文を残し、古い下書きの全 flush は拒否する", async () => {
+      const event = seed();
+      const detail = openDetail(event);
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+      h.failBody = false;
+      const recreated = openDetail(h.row as unknown as EventRow);
+      await type(recreated.editor, "[E]");
+      await waitFor(() => expect(saved()).toBe("start.[E]"), {
+        timeout: 8_000,
+      });
+      await expect(flushAllAutoSaves()).rejects.toThrow();
+      expect(saved()).toBe("start.[E]");
+    });
+
+    it("保存先の題だけ変わり版が進んだ場合は、外れた本文の下書きを保存する", async () => {
+      const detail = openDetail(seed());
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      expect(saved()).toBe("start.");
+
+      await uiUpdateEvent(
+        { eventId: EVENT_ID, title: "名前変更", baseVersion: 0 },
+        { suppressDocumentNotification: true },
+      );
+      expect(h.row!.version).toBe(1);
+      expect(saved()).toBe("start.");
+      h.failBody = false;
+      await flushAllAutoSaves();
+      expect(saved()).toBe("start.[D]");
+      expect(h.row!.title).toBe("名前変更");
     });
 
     it("外部編集の競合が残る下書きがある時は、中央は読まない", async () => {

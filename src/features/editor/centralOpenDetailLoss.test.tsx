@@ -123,7 +123,14 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+} from "@/hooks/useAutoSave";
+import {
+  __resetAnnouncerForTest,
+  getAnnouncerState,
+} from "@/lib/a11y/announcer";
 import {
   isCenterBodyClaimed,
   subscribeCenterBodyClaims,
@@ -149,6 +156,7 @@ const h = Object.assign(paneMockState, {
   failBody: false,
   /** この項目の本文を運ぶ保存だけを失敗させる。 */
   failBodyFor: null as null | string,
+  failPhase: false,
   saves: [] as Save[],
 });
 
@@ -215,6 +223,7 @@ function installBridge() {
         args?.payload?.operation === "phase.update" &&
         h.phase
       ) {
+        if (h.failPhase) return { ok: false, error: "disk is full" };
         const arrival = h.holdArrival;
         h.holdArrival = null;
         if (arrival) await arrival;
@@ -313,6 +322,7 @@ function seed(centralDelay = 600_000) {
   h.saves.length = 0;
   h.toasts.length = 0;
   h.toastIds.length = 0;
+  __resetAnnouncerForTest();
   lifecycle.order.length = 0;
   const row = (id: string, body: string): Row => ({
     id,
@@ -458,6 +468,7 @@ afterEach(async () => {
   for (const open of opens.splice(0)) open();
   h.failBody = false;
   h.failBodyFor = null;
+  h.failPhase = false;
   h.holdArrival = null;
   oldEntry.left = 0;
   await new Promise((resolve) => setTimeout(resolve, 80));
@@ -719,6 +730,59 @@ describe(
       });
       await waitTab(tab.editor, "phase.[D]");
       expect(plainText(h.phase!.contentOverride as string)).toBe("phase.[D]");
+    });
+
+    it("外れた本文の失敗下書きを再保存してから中央を開き、続けた入力も保存する", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      h.failBody = true;
+      await type(bodyEditor(detail), "[D]");
+      detail.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      expect(dbBody(d.a)).toBe("start.");
+      h.failBody = false;
+
+      const tab = await openTab(d.a, "start.[D]");
+      expect(dbBody(d.a)).toBe("start.[D]");
+      await type(tab.editor, "[E]");
+      await act(async () => saveScene(d.a));
+      expect(dbBody(d.a)).toBe("start.[D][E]");
+    });
+
+    it("失敗が続く間は中央を開かず通知し、回復後の全 flush で下書きを保存する", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      h.failBody = true;
+      await type(bodyEditor(detail), "[D]");
+      detail.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      const tab = mountTab(d.a);
+      await waitFor(() =>
+        expect(centerNotices()).toHaveLength(1),
+      );
+      expect(tab.editor()?.state.doc.textContent ?? "").toBe("");
+      expect(getAnnouncerState().polite).not.toContain(
+        i18next.t("autoSave.recovered"),
+      );
+      h.failBody = false;
+      await act(async () => flushAllAutoSaves());
+      expect(dbBody(d.a)).toBe("start.[D]");
+    });
+
+    it("外れた Phase 本文の失敗下書きを再保存してから中央を開く", async () => {
+      const d = seed();
+      seedPhase(d.a);
+      const detail = await openDetail(d.a, "phase.");
+      h.failPhase = true;
+      await type(bodyEditor(detail), "[D]");
+      detail.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      expect(plainText(h.phase!.contentOverride as string)).toBe("phase.");
+      h.failPhase = false;
+
+      const tab = await openTab(d.a, "phase.[D]");
+      expect(plainText(h.phase!.contentOverride as string)).toBe("phase.[D]");
+      expect(tab.editor.state.doc.textContent).toBe("phase.[D]");
     });
 
     it("広い表示の中央が本文欄を隠している間は、読むだけの表示を出さない", async () => {
