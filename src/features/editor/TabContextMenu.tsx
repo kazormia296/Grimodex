@@ -7,6 +7,7 @@ import { useEditorSessionStore } from "./editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { discardDocumentInGroup, saveScene } from "./editorSaveRegistry";
+import { moveTabAfterSave, type TabMove } from "./moveTabAfterSave";
 import { UnsavedDialog } from "./UnsavedDialog";
 import type { GroupIndex } from "./tabStore";
 
@@ -77,6 +78,15 @@ export function TabContextMenu({
     top: Math.min(y, window.innerHeight - 340),
     zIndex: 9999,
   };
+
+  // ---- Move helper ----
+
+  function moveTab(move: Omit<TabMove, "nodeId">) {
+    moveTabAfterSave({ nodeId, ...move }, () =>
+      useTreeStore.getState().setActiveScene(nodeId),
+    );
+    onClose();
+  }
 
   // ---- Close helpers ----
 
@@ -235,38 +245,32 @@ export function TabContextMenu({
                 useTabStore.getState().splitDirection === "below"
                   ? t("editor.tab.moveBelow")
                   : t("editor.tab.moveRight"),
-                () => {
-                  useTabStore.getState().moveTabBetweenGroups(nodeId, 0, 1);
-                  useTreeStore.getState().setActiveScene(nodeId);
-                  onClose();
-                },
+                () => moveTab({ fromGroup: 0, toGroup: 1 }),
               )
             ) : (
               // No secondary: create it with chosen direction and move the tab
               <>
-                {item(t("editor.tab.moveRight"), () => {
-                  useTabStore
-                    .getState()
-                    .moveTabBetweenGroups(nodeId, 0, 1, undefined, "right");
-                  useTreeStore.getState().setActiveScene(nodeId);
-                  onClose();
-                })}
-                {item(t("editor.tab.moveBelow"), () => {
-                  useTabStore
-                    .getState()
-                    .moveTabBetweenGroups(nodeId, 0, 1, undefined, "below");
-                  useTreeStore.getState().setActiveScene(nodeId);
-                  onClose();
-                })}
+                {item(t("editor.tab.moveRight"), () =>
+                  moveTab({
+                    fromGroup: 0,
+                    toGroup: 1,
+                    createDirection: "right",
+                  }),
+                )}
+                {item(t("editor.tab.moveBelow"), () =>
+                  moveTab({
+                    fromGroup: 0,
+                    toGroup: 1,
+                    createDirection: "below",
+                  }),
+                )}
               </>
             )
           ) : (
             // Secondary → Primary
-            item(t("editor.tab.movePrimary"), () => {
-              useTabStore.getState().moveTabBetweenGroups(nodeId, 1, 0);
-              useTreeStore.getState().setActiveScene(nodeId);
-              onClose();
-            })
+            item(t("editor.tab.movePrimary"), () =>
+              moveTab({ fromGroup: 1, toGroup: 0 }),
+            )
           )}
 
           {isScene && SEP}

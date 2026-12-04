@@ -98,6 +98,8 @@ export interface AgentRunApprovalPort {
     call: AgentRunToolCallKey,
     update: {
       readonly mainOwnedProvenanceId?: string;
+      /** 消費・結果の記録で、現在の回に発行済みであることを照合する。 */
+      readonly expectedProvenanceId?: string;
       readonly capabilityState?: AgentRunCapabilityState;
       readonly executionState?: Exclude<AgentRunExecutionState, "pending">;
     },
@@ -112,6 +114,8 @@ export type AgentRunResolution =
   | {
       readonly kind: "recorded";
       readonly runId: string;
+      /** 解決した回と workspace が引き続き台帳更新を受け付けるか。 */
+      isCurrent(): boolean;
       /**
        * 今の version を op に渡し、返った version を持つ。Run ごとに直列。
        * op は Native の呼出し 1 回にし、中で承認を待たない。再入しない。

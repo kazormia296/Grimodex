@@ -4208,6 +4208,7 @@
       "splitBelow": "下に分割",
       "moveRight": "右のグループに移動",
       "moveBelow": "下のグループに移動",
+      "moveSaveFailed": "保存に失敗したため、タブを移しませんでした。",
       "movePrimary": "プライマリグループに移動",
       "showInScenes": "Scenesで表示",
       "unsavedOne": "1個のタブに未保存の変更があります。保存しますか？",
