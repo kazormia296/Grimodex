@@ -1021,6 +1021,10 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
     - claim の前の突合せ（`ledgerCoveredByCheckpoint`。呼び手はまだ無い）は、最後以外の応答の tool_use がすべて結果を持つことも要求する。届かなかった切れ目、大きすぎて拒んだ切れ目、順序違いを、再開の前に閉じる。
     - Native の書込みの失敗は、W1 と同じく `runId` とコードだけを記録する。
     - **限界（旗を開ける前に扱いを確かめる）。** 受付の欄は tool の結果・計数・質問だけである。DR-A3-4 の中身のうち citations、toolCallRecords、画面の累積本文、parentAuditExecutionId、token の drift は欄が無く、chat IR の usedIds と設定の提案（settingProposal）も同じ。このままだと再開後の最終保存で中断前の分が落ちる。欄を足すか落とすかは 5-3b で呼び手を書く時に決める。DR-A3-4 の列挙に無いものを保存する場合は保存範囲の拡大になるので、利用者に伺う。
+    - **後の PR の合格条件。**
+      - 5-3e：計数の下限は counters の切れ目が届いた時にしか評価しない。claim の時に、結果がそろった応答の tool_use の合計が `totalCalls + userQuestionCalls` 以下であることを確かめる（届かないまま再開すると上限が緩む）。
+      - 第 3 段の adopt：checkpoint と step に加えて、台帳から tool の名前と計数の下限を作り直す。無いと、再開後の切れ目がすべて「書けなかった」になる。
+      - 5-3g：質問を持つ checkpoint は、今の分類では進んだ回と同じ `not_resumable`（依頼文だけの破棄）になる。再表示する時に分類と帯を変える。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 

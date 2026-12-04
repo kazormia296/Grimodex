@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentRunErrorCode } from "../shared/agentRunTypes.js";
+import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import {
   AGENT_RUN_NOTIFY_COMMAND,
   type AgentRunNotifyRequest,
@@ -594,6 +595,51 @@ describe("agent_run_notify against the real Native addon", () => {
         await saveTurnMessages(native, run);
         await notify({ ...scope, event: "finalized" });
       } else {
+        // 途中経過も実 main の router を通し、認可と区分を経て Native の行に書く。
+        await expect(
+          recorder.recordResponse({
+            ...run,
+            executionId: "notify-execution",
+            chatMessageId: run.assistantMessageId,
+            model: run.modelId,
+            toolUses: [
+              { id: "read", name: "get_scene", input: { sceneId: "scene" } },
+            ],
+          }),
+        ).resolves.toBe("recorded");
+        const result = {
+          toolUseId: "read",
+          content: "Fixture result",
+          isError: false,
+          summary: "1 scene",
+          tokensUsed: 2,
+        };
+        const checkpoint = {
+          ...scope,
+          cut: { kind: "tool_result", ...result },
+        };
+        expect(
+          await invoke(
+            { sender: { ...sender, id: sender.id + 1 } },
+            AGENT_RUN_CHECKPOINT_COMMAND,
+            checkpoint,
+          ),
+        ).toEqual({ ok: true, value: { status: "refused" } });
+        expect(
+          await invoke({ sender }, AGENT_RUN_CHECKPOINT_COMMAND, checkpoint),
+        ).toEqual({ ok: true, value: { status: "recorded" } });
+        const stored = JSON.parse(
+          await native.dbExecute(
+            "SELECT checkpoint FROM agent_runs WHERE project_id = ? AND chat_session_id = ? AND turn_id = ?",
+            [run.projectId, run.chatSessionId, run.operationId],
+            "all",
+          ),
+        ) as { rows: { checkpoint: string }[] };
+        expect(JSON.parse(stored.rows[0].checkpoint)).toMatchObject({
+          conversation: [
+            { executionId: "notify-execution", results: [result] },
+          ],
+        });
         await notify({ ...scope, event: "closed", word: expected.word });
         // The real recorder rejects finalizing an interrupted Run, so the route returns unrecorded.
         expect(
