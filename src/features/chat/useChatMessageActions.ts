@@ -16,6 +16,8 @@ import { toast } from "sonner";
 import i18next from "@/lib/i18n";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import { editChatHistoryCut } from "./chatEditHistoryCut";
 import {
   admitConversationEdit,
   isEditTargetCurrent,
@@ -267,6 +269,14 @@ export function useChatMessageActions({
     (messageId: string) => {
       if (PROFILE_ACTIVATION_UI_ENABLED && editClosed) {
         toast.info(i18next.t("profileEgress.chat.editClosed"));
+        return;
+      }
+      if (AGENT_RUN_NOTIFY_ENABLED) {
+        void editChatHistoryCut(
+          messageId,
+          () => chatEditorRef.current,
+          restoreSceneMentionChips,
+        );
         return;
       }
       // 再送が capture に入らない（場面の会話でない、または route が capture の外）

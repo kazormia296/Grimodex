@@ -10,8 +10,14 @@ import {
   subscribeQuiescenceLease,
 } from "@/application/lifecycle/quiescenceLease";
 import { getLoadedProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  isChatSceneTransitionBlocked,
+  isTreeNavigationLeaseActive,
+} from "@/lib/chatNavigationGuard";
+import { hasPendingSessionMutations } from "./chatSessionAuthority";
 import type { ChatTurnStorePorts } from "./chatStoreActionPorts";
 import type { ChatTurnRuntime } from "./chatTurnRuntime";
+import type { AgentRunHistoryCut } from "./agentRunInterruptionEntry";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { invokeAgentRunInterruptedStatus } from "@/lib/agentRunResumeApi";
@@ -35,10 +41,20 @@ interface AgentRunInterruptionState {
   selection: InterruptedConversation | null;
   byConversation: ReadonlyMap<string, InterruptionStatus>;
   saving: boolean;
+  refresh: () => Promise<InterruptionStatus | undefined> | undefined;
+  isIdle: () => boolean;
   retrySave: (
     selection: InterruptedConversation,
     run: AgentRunInterruptedStatus,
-  ) => Promise<boolean | "profile_restricted" | undefined>;
+    targetIsCurrent?: () => boolean,
+    cut?: AgentRunHistoryCut,
+  ) => Promise<
+    | boolean
+    | "profile_restricted"
+    | "cut_not_allowed"
+    | "cut_conflict"
+    | undefined
+  >;
 }
 
 export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
@@ -46,6 +62,8 @@ export const useAgentRunInterruptionStore = create<AgentRunInterruptionState>(
     selection: null,
     byConversation: new Map(),
     saving: false,
+    refresh: () => undefined,
+    isIdle: () => false,
     retrySave: async () => undefined,
   }),
 );
@@ -90,8 +108,13 @@ export function observeInterruptedRuns({
     return read;
   }
 
+  const isIdle = () =>
+    !turnRuntime.hasPendingTurns() && !turnRuntime.coordinator.current();
+
   useAgentRunInterruptionStore.setState({
-    async retrySave(selection, run) {
+    refresh,
+    isIdle,
+    async retrySave(selection, run, targetIsCurrent, cut) {
       const isCurrent = () =>
         useAgentRunInterruptionStore.getState().selection === selection &&
         isCurrentWorkspaceIdentity(selection.workspace) &&
@@ -124,11 +147,22 @@ export function observeInterruptedRuns({
         )
           return current;
       };
-      const canWrite = () =>
-        getCurrentRun()?.phase === "waiting_for_save_replay";
+      const canWrite = () => {
+        const current = getCurrentRun();
+        return (
+          current?.phase === run.phase &&
+          current.contentAvailable === run.contentAvailable &&
+          (!cut || current.userMessageComplete === run.userMessageComplete) &&
+          (targetIsCurrent?.() ?? true) &&
+          !isChatSceneTransitionBlocked() &&
+          !isTreeNavigationLeaseActive() &&
+          !hasPendingSessionMutations()
+        );
+      };
       if (
         useAgentRunInterruptionStore.getState().saving ||
-        run.phase !== "waiting_for_save_replay" ||
+        run.phase === "waiting_for_recovery" ||
+        !isIdle() ||
         !canWrite()
       )
         return;
@@ -152,28 +186,45 @@ export function observeInterruptedRuns({
             return false;
           }
           if (!canWrite()) return;
-          return await preservation.replayStoppedTurn({
+          const historyCut = cut && run.phase !== "waiting_for_save_replay";
+          const result = await preservation.preserveInterruptedRun({
             request: selection.request,
             run,
+            ...(historyCut ? { historyCutMessageId: cut.messageId } : {}),
+            canEdit: cut?.canEdit,
+            prepareDraft: cut?.prepareDraft,
+            confirmed: targetIsCurrent !== undefined,
             canWrite,
             canConfirmSavedUser: () => getCurrentRun() !== undefined,
             refresh: refreshCurrent,
-            showMessages: (storedMessages) => {
-              const storedIds = new Set(storedMessages.map(({ id }) => id));
-              set(({ messages }) => ({
-                messages: [
-                  ...storedMessages,
-                  ...messages.filter(({ id }) => !storedIds.has(id)),
-                ].sort((left, right) =>
-                  left.createdAt < right.createdAt
-                    ? -1
-                    : left.createdAt > right.createdAt
-                      ? 1
-                      : 0,
-                ),
-              }));
+            showMessages: (storedMessages, saved) => {
+              // この操作が保存した行だけを、確認した削除範囲に追加する。
+              const persisted = cut ? saved : (storedMessages ?? saved);
+              if (!storedMessages && saved.length === 0) return;
+              const storedIds = new Set(persisted.map(({ id }) => id));
+              const messages = [
+                ...persisted,
+                ...get().messages.filter(({ id }) => !storedIds.has(id)),
+              ].sort((left, right) =>
+                left.createdAt < right.createdAt
+                  ? -1
+                  : left.createdAt > right.createdAt
+                    ? 1
+                    : 0,
+              );
+              cut?.onReplayMessages(messages);
+              set({ messages });
             },
           });
+          if (cut && result === true) {
+            if (
+              cut.canEdit &&
+              (stopped || !targetIsCurrent?.() || !(await cut.canEdit()))
+            )
+              return;
+            if (!stopped && targetIsCurrent?.()) await cut.proceed();
+          }
+          return result;
         } catch (error) {
           return isD2aEgressDenied(error) ? "profile_restricted" : false;
         } finally {
@@ -181,7 +232,7 @@ export function observeInterruptedRuns({
           useAgentRunInterruptionStore.setState({ saving: false });
         }
       };
-      // 進行中の addMessage は drain で待ち、保存の再試行には登録しない。
+      // 書き込みの終了は drain で待つ。中断時の保存の再試行には登録しない。
       return turnRuntime.trackTurn(replay());
     },
   });

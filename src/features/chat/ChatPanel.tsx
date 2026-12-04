@@ -1,4 +1,6 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
   Suspense,
   lazy,
@@ -978,10 +980,12 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
       // Flush the active scope document so prompt construction reads the
       // latest Scene, Codex, or Snippet content from persistence.
       try {
-        await saveChatScopeBeforeSend(chatScope, chatSceneId, scopeAnchorId);
-        if (!(await awaitChatComposerAuthority(authority))) {
-          toast.warning(t("chat.sendCancelledScopeChanged"));
-          return false;
+        if (!AGENT_RUN_NOTIFY_ENABLED) {
+          await saveChatScopeBeforeSend(chatScope, chatSceneId, scopeAnchorId);
+          if (!(await awaitChatComposerAuthority(authority))) {
+            toast.warning(t("chat.sendCancelledScopeChanged"));
+            return false;
+          }
         }
         type AcceptanceResult =
           | { accepted: true }
@@ -1007,7 +1011,7 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
                 sceneId: sendTarget.activeSceneId,
               }
             : null;
-        const send = sendMessage(trimmed, commandInstruction, {
+        const sendOptions: AgentRunSendOptions = {
           ...rest,
           _onAccepted: () => {
             settleAcceptance({ accepted: true });
@@ -1015,7 +1019,21 @@ export function ChatPanel({ isActive = true }: SlotPanelProps = {}) {
               nir1LocalAcceptedRef.current?.(nir1LocalSend);
             }
           },
-        });
+        };
+        if (AGENT_RUN_NOTIFY_ENABLED) {
+          // 中断した回の確認が通ってから、送信先の原稿を保存する。
+          sendOptions.beforeAdmittedSend = async () => {
+            await saveChatScopeBeforeSend(
+              chatScope,
+              chatSceneId,
+              scopeAnchorId,
+            );
+            if (await awaitChatComposerAuthority(authority)) return true;
+            toast.warning(t("chat.sendCancelledScopeChanged"));
+            return false;
+          };
+        }
+        const send = sendMessage(trimmed, commandInstruction, sendOptions);
         // Ollama selected-model preflight intentionally awaits before it can
         // publish placeholders. Wait for the explicit acceptance handshake,
         // not a same-tick isStreaming snapshot; a declined preflight resolves

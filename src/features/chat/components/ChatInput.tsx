@@ -17,16 +17,22 @@ import {
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { useEditor, EditorContent, useEditorState } from "@tiptap/react";
-import type { Editor } from "@tiptap/core";
+import type { ChainedCommands, Editor } from "@tiptap/core";
 import { Button } from "@/components/ui/button";
 import { useAiSettingsStore } from "../store";
 import { useChatStore } from "../chatStore";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import {
+  captureAgentRunEntryAuthority,
+  checkAgentRunEntry,
+} from "@/application/chat/agentRunInterruptionEntry";
 import {
   admitConversationEdit,
   isEditTargetCurrent,
   registerPendingCommandReader,
   snapshotEditTarget,
 } from "../chatEgressClosure";
+import { editChatHistoryCut } from "../chatEditHistoryCut";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { resolveModelCapabilities } from "../agent/modelLimits";
 import {
@@ -156,41 +162,41 @@ export function readChatInputEditorState(editor: Editor): ChatInputEditorState {
 export function restoreSceneMentionChips(
   editor: Editor,
   sceneIds: string[],
+  chain?: ChainedCommands,
 ): void {
   const scenes = useTreeStore.getState().scenes;
   const idToTitle = new Map(scenes.map((s) => [s.id, s.title]));
   const mentionType = editor.schema.nodes.mention;
   if (!mentionType) return;
 
-  for (const id of sceneIds) {
-    const title = idToTitle.get(id);
-    if (!title) continue;
-    const needle = `@${title}`;
+  const restore = (chain ?? editor.chain()).command(({ tr, commands }) => {
+    for (const id of sceneIds) {
+      const title = idToTitle.get(id);
+      if (!title) continue;
+      const needle = `@${title}`;
 
-    // doc を走査して text ノードから needle を探す。見つかったらその範囲を
-    // mention ノード + 直後のスペースに置換する。
-    let replaced = false;
-    editor.state.doc.descendants((node, pos) => {
-      if (replaced) return false;
-      if (!node.isText || !node.text) return;
-      const idx = node.text.indexOf(needle);
-      if (idx < 0) return;
-      const from = pos + idx;
-      const to = from + needle.length;
-      editor
-        .chain()
-        .focus()
-        .insertContentAt({ from, to }, [
+      // 最初に見つかった範囲を、メンションと直後のスペースに置換する。
+      let replaced = false;
+      tr.doc.descendants((node, pos) => {
+        if (replaced || !node.isText || !node.text) return;
+        const idx = node.text.indexOf(needle);
+        if (idx < 0) return;
+        const from = pos + idx;
+        const to = from + needle.length;
+        if (!chain) commands.focus();
+        commands.insertContentAt({ from, to }, [
           {
             type: "mention",
             attrs: { id, label: title, kind: "scene", role: "mentioned" },
           },
           { type: "text", text: " " },
-        ])
-        .run();
-      replaced = true;
-    });
-  }
+        ]);
+        replaced = true;
+      });
+    }
+    return true;
+  });
+  if (!chain) restore.run();
 }
 
 export function ChatInput({
@@ -345,6 +351,9 @@ export function ChatInput({
     userDraft: string;
     mentionedSceneIds: string[];
     projectId: string;
+    isConversationCurrent: () => boolean;
+    draftDoc: Editor["state"]["doc"];
+    commandId: string | null;
   } | null>(null);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
   // モデルメニューは入力欄上部に開く。チャットパネル内の stacking context に
@@ -539,6 +548,15 @@ export function ChatInput({
       const userMessages = messages.filter((m) => m.role === "user");
       const last = userMessages[userMessages.length - 1];
       if (!last) return;
+      if (AGENT_RUN_NOTIFY_ENABLED) {
+        if (editor.isEmpty)
+          void editChatHistoryCut(
+            last.id,
+            () => editor,
+            restoreSceneMentionChips,
+          );
+        return;
+      }
       // 再送が capture に入らないときは、定数に依らず状態を読む（DR-DA2B-R17、R29）。
       const target = snapshotEditTarget(useChatStore.getState(), last.id, {
         // 保留中の slash command は再送に付く（R32）。
@@ -928,17 +946,26 @@ export function ChatInput({
     const markdown: string = markdownStorage.markdown?.getMarkdown?.() ?? text;
     const mentionedSceneIds = collectMentionedSceneIds();
     const mentionedCodexIds = collectMentionedCodexIds();
+    const projectId = getCurrentProjectId();
+    const { isConversationCurrent } = captureAgentRunEntryAuthority(
+      useChatStore.getState,
+    );
+    const draftDoc = editor.state.doc;
+    const commandId = pendingCommandRef.current;
     try {
       const prompt = await buildPromptForCopy(markdown, {
         mentionedSceneIds,
         mentionedCodexIds,
-        commandInstruction: buildPendingCommandInstruction(),
+        commandInstruction: buildPendingCommandInstruction(commandId),
       });
       setAbChat({
         basePrompt: prompt,
         userDraft: markdown,
         mentionedSceneIds: mentionedSceneIds ?? [],
-        projectId: getCurrentProjectId(),
+        projectId,
+        isConversationCurrent,
+        draftDoc,
+        commandId,
       });
     } catch {
       toast.error(t("abTest.buildPromptFailed"));
@@ -955,11 +982,14 @@ export function ChatInput({
 
   // A/B 採用: 採用列の応答を、そのチャットの会話履歴へ 1 往復として積む
   // (下書き = user / 採用応答 = assistant)。clipboard コピーの置き換え。
-  // 適用できたら下書きをクリアしてダイアログを閉じる。
+  // 保存を待つ間に入力し直した下書きや、別の会話の下書きは残す。
   const handleAdoptAb = useCallback(
     async ({ text, model }: { text: string; model: string | null }) => {
       const current = abChat;
       if (!current) return;
+      const { isConversationCurrent } = captureAgentRunEntryAuthority(
+        useChatStore.getState,
+      );
       const ok = await appendAdoptedAbTurn({
         userDraft: current.userDraft,
         basePrompt: current.basePrompt,
@@ -968,10 +998,18 @@ export function ChatInput({
         model,
       });
       if (!ok) return;
-      editor?.commands.clearContent();
-      draftPersistence.discardCurrent();
-      onHasTextChange?.(false);
-      setAbChat(null);
+      if (
+        editor &&
+        !editor.isDestroyed &&
+        isConversationCurrent() &&
+        editor.state.doc === current.draftDoc &&
+        pendingCommandRef.current === current.commandId
+      ) {
+        editor.commands.clearContent();
+        draftPersistence.discardCurrent();
+        onHasTextChange?.(false);
+      }
+      setAbChat((latest) => (latest === current ? null : latest));
       toast.success(t("abTest.adoptedToConversation"));
     },
     [abChat, appendAdoptedAbTurn, draftPersistence, editor, onHasTextChange, t],
@@ -1260,6 +1298,39 @@ export function ChatInput({
           }}
           projectId={abChat.projectId}
           basePrompt={abChat.basePrompt}
+          beforeAdopt={
+            AGENT_RUN_NOTIFY_ENABLED
+              ? (targetIsCurrent) => {
+                  if (!abChat.isConversationCurrent()) {
+                    // 文言は旗の裏の専用の訳に置き、起動時の辞書を太らせない。
+                    void import("@/application/chat/agentRunInterruptTranslations").then(
+                      ({ ensureAgentRunInterruptTranslations }) => {
+                        ensureAgentRunInterruptTranslations();
+                        toast.error(
+                          t("agentRunInterrupt.adoptConversationChanged"),
+                        );
+                      },
+                    );
+                    return {
+                      isCurrent: () => false,
+                      decision: Promise.resolve(false),
+                    };
+                  }
+                  const { isCurrent } = captureAgentRunEntryAuthority(
+                    useChatStore.getState,
+                  );
+                  const canAdopt = () => isCurrent() && targetIsCurrent();
+                  return {
+                    isCurrent: canAdopt,
+                    decision: checkAgentRunEntry(
+                      "adopt",
+                      useChatStore.getState,
+                      canAdopt,
+                    ),
+                  };
+                }
+              : undefined
+          }
           onAdopt={handleAdoptAb}
         />
       )}

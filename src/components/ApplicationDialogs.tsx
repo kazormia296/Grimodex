@@ -1,6 +1,8 @@
 import { lazy, Suspense } from "react";
 
 import { ChatStopConfirmHost } from "@/components/ChatStopConfirmHost";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import { AgentRunDiscardConfirmHost } from "@/features/chat/components/AgentRunDiscardConfirmHost";
 import { EulaConsentGate } from "@/features/legal/EulaConsentGate";
 import { ProfileEgressStatusSlot } from "@/features/profile-egress/ProfileEgressStatusSlot";
 import { useReleaseNotesStore } from "@/features/release-notes/releaseNotesStore";
@@ -56,6 +58,7 @@ export function ApplicationDialogs({
       )}
       <EulaConsentGate />
       <ChatStopConfirmHost />
+      {AGENT_RUN_NOTIFY_ENABLED && <AgentRunDiscardConfirmHost />}
       {releaseNotesOpen && (
         <Suspense fallback={null}>
           <ReleaseNotesDialog />

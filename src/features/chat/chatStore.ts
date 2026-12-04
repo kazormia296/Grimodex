@@ -310,7 +310,7 @@ export const useChatStore = create<ChatState>()((set, get, store) => ({
           : chatApi.addMessage(sessionId, role, content, extra),
       saveMessagePrompt: (messageId, snapshot) =>
         chatApi.saveMessagePrompt(messageId, snapshot),
-      deleteMessages: (messageIds) => chatApi.deleteMessages(messageIds),
+      deleteMessages: (...args) => chatApi.deleteMessages(...args),
     },
     runtime: {
       hasPendingCompletedTurnPersistence: () =>

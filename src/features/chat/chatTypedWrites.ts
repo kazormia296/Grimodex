@@ -74,7 +74,7 @@ export async function deleteMessage(messageId: string): Promise<void> {
  * The typed writer's per-call bound (Main and Native; 10,000 since the ST4-A
  * review fix, DR-DA2-54..61). It is not a K3/2 threshold.
  */
-const MESSAGE_DELETE_BATCH = 10_000;
+export const MESSAGE_DELETE_BATCH = 10_000;
 
 /**
  * Deletes messages of one session with the CW typed writer (DR-DA2B-R2). One
@@ -84,17 +84,22 @@ const MESSAGE_DELETE_BATCH = 10_000;
  * The session and project are read from the first row that still exists; ids
  * that are already gone are not counted, as the legacy DELETE matched nothing.
  */
-export async function deleteMessages(messageIds: string[]): Promise<void> {
+export async function deleteMessages(
+  messageIds: string[],
+  confirmedScope?: ChatWriteScope,
+): Promise<void> {
   for (const messageId of messageIds) {
     pendingCompletedTurnPersistence.assertNone({
       kind: "message-id",
       messageId,
     });
   }
-  let scope: ChatWriteScope | null = null;
-  for (const id of messageIds) {
-    scope = await messageWriteScope(id);
-    if (scope) break;
+  let scope = confirmedScope ?? null;
+  if (!scope) {
+    for (const id of messageIds) {
+      scope = await messageWriteScope(id);
+      if (scope) break;
+    }
   }
   for (let at = 0; at < messageIds.length; at += MESSAGE_DELETE_BATCH) {
     const batch = messageIds.slice(at, at + MESSAGE_DELETE_BATCH);

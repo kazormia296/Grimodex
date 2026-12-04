@@ -1,13 +1,20 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { openFolderDialog } from "@/lib/dialog";
 import { useWorkspaceStore } from "./store";
 import { TitleBar } from "@/components/TitleBar";
 import { GrimodexLogo } from "@/components/GrimodexLogo";
-import { PreflightCard } from "@/features/onboarding/PreflightCard";
 import { requestWebEditorHandoffImport } from "@/features/import/webEditorHandoffRequest";
 import { useRuntimeCapabilities } from "@/runtime/runtimeCapabilitiesContext";
 import { workspaceOpenErrorText } from "./workspaceOpenErrorText";
+
+// The preflight card is only shown on first run; keep it and its steps out of
+// the initial graph.
+const PreflightCard = lazy(() =>
+  import("@/features/onboarding/PreflightCard").then((module) => ({
+    default: module.PreflightCard,
+  })),
+);
 
 const LANGUAGE_OPTIONS = [
   { value: "ja", label: "日本語" },
@@ -24,7 +31,7 @@ export function WelcomeScreen() {
   // First-run: show interactive preflight instead of the folder-picker
   if (!hasSeenWelcome) {
     return (
-      <>
+      <Suspense fallback={<div className="h-screen bg-background" />}>
         <PreflightCard />
         {runtimeCapabilities.genericProjectTransfer && (
           <button
@@ -35,7 +42,7 @@ export function WelcomeScreen() {
             {t("hostedEditor.desktopImport.action")}
           </button>
         )}
-      </>
+      </Suspense>
     );
   }
 

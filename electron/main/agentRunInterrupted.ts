@@ -32,7 +32,7 @@ import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
 import { getWindow } from "./windows.js";
 import { raceDeadline, TIMED_OUT } from "./workspaceSwitchOutcome.js";
 
-const { interruptedStatus, interruptedContent, closeAfterPreserve } =
+const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
 type Scope = AgentRunResumeRequests[typeof interruptedStatus];
 type Target = AgentRunResumeRequests[typeof interruptedContent];
@@ -72,17 +72,17 @@ const TERMINAL_REASONS = {
   discarded: ["discarded_by_author", "superseded_by_new_turn"],
 } as const;
 
-class ReadFailure extends Error {
+export class ReadFailure extends Error {
   constructor(readonly status: "refused" | "conflict" | "unavailable") {
     super(status);
   }
 }
 
-function unavailable(): never {
+export function unavailable(): never {
   throw new ReadFailure("unavailable");
 }
 
-function failureValue(error: unknown, content: boolean) {
+export function failureValue(error: unknown, content: boolean) {
   if (error instanceof ReadFailure) return { status: error.status };
   if (
     content &&
@@ -100,7 +100,7 @@ function failureValue(error: unknown, content: boolean) {
   return { status: "unavailable" } as const;
 }
 
-function nativeErrorCode(error: unknown) {
+export function nativeErrorCode(error: unknown) {
   // 自由文に紛れた語を Native の判定に使わない。
   try {
     const code =
@@ -292,17 +292,18 @@ type Classification = {
   recoveryBlocked?: true;
 };
 
-function readyRead(
+export function readyRead<T extends MastraAgentTurnInvokeContext>(
   command:
     | typeof interruptedStatus
     | typeof interruptedContent
-    | typeof closeAfterPreserve,
+    | typeof closeAfterPreserve
+    | typeof resume,
   request: Scope,
   lifecycle: AgentRunLifecycle,
-  getContext: Context,
+  getContext: () => T,
   gate: CallerGate | undefined,
 ) {
-  let context: MastraAgentTurnInvokeContext;
+  let context: T;
   try {
     context = getContext();
   } catch {
@@ -324,6 +325,9 @@ function readyRead(
   const deadlineAt =
     performance.now() + (lifecycle.deadlineMs ?? READ_DEADLINE_MS);
 
+  const sameWorkspace = () =>
+    lifecycle.workspaceMatches(request.expectedWorkspacePath) &&
+    binding === lifecycle.switching?.currentBindingToken();
   const checkBinding = () => {
     checkCaller();
     if (binding !== lifecycle.switching?.currentBindingToken())
@@ -331,7 +335,8 @@ function readyRead(
   };
   const checkCurrent = () => {
     checkBinding();
-    if (command === closeAfterPreserve) port.assertCloseAdmission();
+    if (command === closeAfterPreserve || command === resume)
+      port.assertCloseAdmission();
     else if (!port.isCurrent()) throw new ReadFailure("refused");
   };
   const check = () => {
@@ -357,7 +362,11 @@ function readyRead(
     if (row === null) throw new ReadFailure("conflict");
     const view = parseRunView(row, request);
     if (view.runId !== runId) return unavailable();
-    return { view, activityAt: isRecord(row) ? row.activityAt : undefined };
+    return {
+      view,
+      raw: row,
+      activityAt: isRecord(row) ? row.activityAt : undefined,
+    };
   };
   const waitBeforeDeadline = async <T>(work: Promise<T>) => {
     const result = await raceDeadline(
@@ -371,11 +380,14 @@ function readyRead(
   };
   return {
     port,
+    context,
     binding,
     check,
     checkBinding,
+    sameWorkspace,
     checkCurrent,
     native,
+    read,
     readView,
     waitBeforeDeadline,
   };
@@ -383,7 +395,12 @@ function readyRead(
 
 type Reader = ReturnType<typeof readyRead>;
 
-async function readPersistence(reader: Reader, request: Scope, row: RunView) {
+export async function readPersistence(
+  reader: Reader,
+  request: Scope,
+  row: RunView,
+  historyCut?: { historyCutMessageId: string; originUserCreatedAt?: string },
+) {
   const {
     originUserMessageId: userMessageId,
     originAssistantMessageId: assistantMessageId,
@@ -395,19 +412,22 @@ async function readPersistence(reader: Reader, request: Scope, row: RunView) {
     chatSessionId,
     userMessageId,
     assistantMessageId,
+    ...historyCut,
   });
   if (
     !isRecord(result) ||
     typeof result.userMessageComplete !== "boolean" ||
     typeof result.assistantMessageComplete !== "boolean" ||
     typeof result.assistantContentPresent !== "boolean" ||
-    (result.assistantContentPresent && !result.assistantMessageComplete)
+    (result.assistantContentPresent && !result.assistantMessageComplete) ||
+    (historyCut && typeof result.historyCutAllowed !== "boolean")
   )
     return unavailable();
   return {
     userMessageComplete: result.userMessageComplete,
     assistantMessageComplete: result.assistantMessageComplete,
     assistantContentPresent: result.assistantContentPresent,
+    historyCutAllowed: result.historyCutAllowed === true,
   };
 }
 
@@ -418,7 +438,7 @@ const unverifiedOrigin = {
   missing: "checkpoint_invalid",
 } as const;
 
-async function readInterruptedOrigin(reader: Reader, row: RunView) {
+export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   if (row.checkpointStep === 0)
     return { missing: "checkpoint_missing" } as const;
 
@@ -474,6 +494,8 @@ async function readInterruptedOrigin(reader: Reader, row: RunView) {
     return { origin, missing: "checkpoint_invalid" } as const;
   return {
     origin,
+    checkpoint,
+    digest: result.checkpointDigest,
     beforeResponse:
       checkpoint.phase === "awaiting_response" &&
       checkpoint.conversation.length === 0 &&
@@ -822,7 +844,7 @@ export async function closeInterruptedAfterPreserve(
       getContext,
       gate,
     );
-    const { runId, expectedVersion } = request;
+    const { runId, expectedVersion, historyCutMessageId } = request;
     const result = await reader.waitBeforeDeadline(
       reader.port.enqueueClose(runId, async (): Promise<Close> => {
         const { view: row } = await reader.readView(runId);
@@ -833,21 +855,34 @@ export async function closeInterruptedAfterPreserve(
         if (!plan)
           return state?.recoveryBlocked ? blocked : { status: "conflict" };
 
-        await checkUnchanged(reader, row);
-        const { userMessageComplete, assistantMessageComplete } =
-          await readPersistence(reader, request, row);
         const replay = plan.next === "finish_replay";
+        if (historyCutMessageId !== undefined && replay)
+          return { status: "conflict" };
+        await checkUnchanged(reader, row);
+        const historyCut =
+          historyCutMessageId === undefined
+            ? undefined
+            : {
+                historyCutMessageId,
+                ...(plan.user
+                  ? { originUserCreatedAt: plan.user.createdAt }
+                  : {}),
+              };
+        const {
+          userMessageComplete,
+          assistantMessageComplete,
+          historyCutAllowed,
+        } = await readPersistence(reader, request, row, historyCut);
         const { scope } = preservationContent(plan);
         const preserved = replay
           ? userMessageComplete && assistantMessageComplete
           : scope === "none" || userMessageComplete;
-        if (!preserved) {
-          await checkUnchanged(reader, row);
-          return { status: "needs_preserve" };
-        }
+        const mayClose = historyCut ? historyCutAllowed : preserved;
+        if (historyCut || !mayClose) await checkUnchanged(reader, row);
+        if (!mayClose) return { status: "needs_preserve" };
 
         reader.check();
-        // 保存確認と終端は別トランザクションなので、確認直後に作者が行を削除する競合は許容する。
+        // 照合と終端は別トランザクションなので、照合直後に作者が行を削除する競合は許容する。
         const status = await reader.port.close({
           runId,
           version: row.version,

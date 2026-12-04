@@ -1418,7 +1418,7 @@ it("旗が閉じていれば下限に達した他 owner の行も回収しない
   expect(retry).not.toHaveBeenCalled();
 });
 
-it("再開は旗が開いていても殻の応答を返す", async () => {
+it("再開の依存が無ければ sender や Native に触れず unavailable を返す", async () => {
   const f = fixture();
   await expect(
     f.invoke(resumeCommand, {
@@ -1426,7 +1426,7 @@ it("再開は旗が開いていても殻の応答を返す", async () => {
       operationId: "resume",
       requestId: "request",
     }),
-  ).resolves.toEqual(value("not_recording"));
+  ).resolves.toEqual(value("unavailable"));
   expect(f.eventSender).not.toHaveBeenCalled();
   for (const spy of Object.values(f.backend))
     expect(spy).not.toHaveBeenCalled();
@@ -1462,6 +1462,107 @@ it.each([
     expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
   },
 );
+
+const historyCutRequest = { ...closeRequest, historyCutMessageId: "cut" };
+
+it.each([
+  { name: "未保存の起点", saved: false, allowed: true, status: "discarded" },
+  { name: "保存済みの起点", saved: true, allowed: true, status: "discarded" },
+  {
+    name: "対象の照合失敗",
+    saved: true,
+    allowed: false,
+    status: "needs_preserve",
+  },
+  {
+    name: "照合結果の欠落",
+    saved: true,
+    allowed: undefined,
+    status: "unavailable",
+  },
+  {
+    name: "照合結果の型違い",
+    saved: true,
+    allowed: "true",
+    status: "unavailable",
+  },
+])(
+  "履歴切断の close は $name で $status を返す",
+  async ({ saved, allowed, status }) => {
+    const f = fixture();
+    const persistence = {
+      userMessageComplete: saved,
+      assistantMessageComplete: false,
+      assistantContentPresent: false,
+    };
+    f.persistence(saved)
+      .mockResolvedValueOnce(JSON.stringify(persistence))
+      .mockResolvedValueOnce(
+        JSON.stringify({ ...persistence, historyCutAllowed: allowed }),
+      );
+
+    await expect(f.close(historyCutRequest)).resolves.toEqual(value(status));
+    expect(f.backend.agentRunReadTurnPersistence).toHaveBeenLastCalledWith({
+      projectId: scope.projectId,
+      chatSessionId: scope.chatSessionId,
+      userMessageId: user.id,
+      assistantMessageId: assistant.id,
+      historyCutMessageId: "cut",
+      originUserCreatedAt: user.createdAt,
+    });
+    if (status === "discarded") {
+      expect(f.backend.agentRunDiscard).toHaveBeenCalledExactlyOnceWith({
+        runId: target.runId,
+        version: target.expectedVersion,
+      });
+    } else {
+      expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+    }
+    expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["保存の流し直し待ち", stop, true],
+  ["回収待ち", stop, false],
+  ["版ずれ", { version: 3 }, false],
+] as const)("履歴切断は%sなら書き込まない", async (_name, row, replay) => {
+  const f = fixture(row);
+  if (replay) await f.recover();
+  f.persistence(true, true);
+  await expect(f.close(historyCutRequest)).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunReadTurnPersistence).not.toHaveBeenCalledWith(
+    expect.objectContaining({ historyCutMessageId: "cut" }),
+  );
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("履歴切断の照合中に版が進めば破棄しない", async () => {
+  const f = fixture();
+  f.persistence(false)
+    .mockResolvedValueOnce(
+      '{"userMessageComplete":false,"assistantMessageComplete":false,"assistantContentPresent":false}',
+    )
+    .mockImplementationOnce(async () => {
+      f.backend.agentRunGetRunView.mockResolvedValue(
+        JSON.stringify({ ...view, version: view.version + 1 }),
+      );
+      return '{"userMessageComplete":false,"assistantMessageComplete":false,"assistantContentPresent":false,"historyCutAllowed":true}';
+    });
+  await expect(f.close(historyCutRequest)).resolves.toEqual(value("conflict"));
+  expect(f.backend.agentRunDiscard).not.toHaveBeenCalled();
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("旗が閉じていれば履歴切断の close も Native に触れない", async () => {
+  const f = fixture();
+  await expect(
+    f.invoke(closeCommand, historyCutRequest, { enabled: false }),
+  ).resolves.toEqual(value("not_recording"));
+  for (const spy of Object.values(f.backend))
+    expect(spy).not.toHaveBeenCalled();
+});
 
 it.each([
   ["checkpoint なし", { checkpointStep: 0, checkpointBytes: 0 }],

@@ -11,6 +11,10 @@ import {
   subscribeLiveContentRafCoalesced,
 } from "@/features/editor/sceneContentStore";
 import { CodexPopover } from "@/features/editor/CodexPopover";
+import {
+  isCenterBodyClaimed,
+  subscribeCenterBodyClaims,
+} from "@/features/editor/centerBodyClaims";
 import { useTrashBinCapture } from "@/features/editor/useTrashBinCapture";
 import {
   getFocusedEditor,
@@ -68,6 +72,11 @@ interface CodexContentEditorProps {
   /** 中央がこの本文を持つ間は、保存・写し・ゴミ箱の挿入先の登録をしない。 */
   writeBlocked?: boolean;
   /**
+   * 本文の欄だけが渡す。タブの中央がこの Codex 項目を持つと登録した時点で、
+   * 再描画を待たずに入力と保存を止める。
+   */
+  centerClaimEntryId?: string;
+  /**
    * 中央の記法に対応しない素の欄（カスタム詳細の欄と調査メモ）。中央の本文が入る経路が
    * 無いので、拡張と本文の読み方を StarterKit と帰属だけのままにする。
    */
@@ -116,6 +125,7 @@ export function CodexContentEditor({
   readOnly = false,
   basic = false,
   writeBlocked = false,
+  centerClaimEntryId,
 }: CodexContentEditorProps) {
   const readContent = basic ? readBasicContent : readDetailContent;
   const isCodexEntry = entryKind === "codex";
@@ -139,6 +149,13 @@ export function CodexContentEditor({
   contentRef.current = content;
   const writeBlockedRef = useRef(writeBlocked);
   writeBlockedRef.current = writeBlocked;
+  const claimEntryIdRef = useRef(centerClaimEntryId);
+  claimEntryIdRef.current = centerClaimEntryId;
+  /** 描画の値と、再描画の前の登録の両方を見る。 */
+  const isWriteBlockedNow = () =>
+    writeBlockedRef.current ||
+    (claimEntryIdRef.current !== undefined &&
+      isCenterBodyClaimed("codex", claimEntryIdRef.current));
 
   const spellCheck = useSettingsStore((s) =>
     s.getBoolean("editor.spellCheck", false),
@@ -195,7 +212,7 @@ export function CodexContentEditor({
         if (
           isApplyingExternalUpdate.current ||
           unreadableRef.current ||
-          writeBlockedRef.current
+          isWriteBlockedNow()
         ) {
           return;
         }
@@ -223,7 +240,7 @@ export function CodexContentEditor({
           isApplyingExternalUpdate:
             isApplyingExternalUpdate.current ||
             unreadableRef.current ||
-            writeBlockedRef.current,
+            isWriteBlockedNow(),
         });
       },
     },
@@ -243,6 +260,19 @@ export function CodexContentEditor({
     loadedFenceDocumentKey,
     loadedFenceProjectId,
   );
+  // 上の hook の反映は再描画の後。中央の登録は通知の中で入力を止める。戻すのは
+  // 描画の側（呼び手の readOnly が外れて hook が同期する）で、ここでは戻さない。
+  useEffect(() => {
+    if (!editor || centerClaimEntryId === undefined) return;
+    return subscribeCenterBodyClaims(() => {
+      if (
+        !editor.isDestroyed &&
+        isCenterBodyClaimed("codex", centerClaimEntryId)
+      ) {
+        editor.setEditable(false, false);
+      }
+    });
+  }, [editor, centerClaimEntryId]);
   useCodexHighlight(editor, {
     excludeEntryIds: entryId ? [entryId] : [],
     skipMatchedIds: true,

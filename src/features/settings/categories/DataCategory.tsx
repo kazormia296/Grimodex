@@ -19,6 +19,11 @@ import {
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { CapabilityGate } from "@/runtime/runtimeCapabilitiesContext";
 import { useChatStore } from "@/features/chat/chatStore";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import {
+  captureAgentRunEntryAuthority,
+  checkAgentRunDeletion,
+} from "@/application/chat/agentRunInterruptionEntry";
 import { getProjectDataStats, type ProjectDataStats } from "../dataApi";
 import { useQuiescenceLeaseActive } from "@/application/lifecycle/useQuiescenceLeaseActive";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
@@ -53,7 +58,14 @@ export function DataCategory() {
   const [isVacuuming, setIsVacuuming] = useState(false);
   const [isClearingChat, setIsClearingChat] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmClear, setConfirmClear] = useState<
+    | boolean
+    | {
+        projectId: string;
+        isCurrent: () => boolean;
+        note: string;
+      }
+  >(false);
   const [mountDialogOpen, setMountDialogOpen] = useState(false);
   const rescanRunning = useRescanStore((s) => s.isRunning);
   const rescanProgress = useRescanStore((s) => s.progress);
@@ -119,14 +131,43 @@ export function DataCategory() {
   async function handleClearChatHistory() {
     if (lifecycleLocked) return;
     if (!confirmClear) {
+      if (AGENT_RUN_NOTIFY_ENABLED) {
+        if (isClearingChat) return;
+        const authority = captureAgentRunEntryAuthority(useChatStore.getState);
+        const { projectId, isCurrent } = authority;
+        if (!projectId || !isCurrent()) return;
+        setIsClearingChat(true);
+        try {
+          const note = await checkAgentRunDeletion(authority, projectId);
+          if (note === null || !isCurrent()) return;
+          const confirmation = { projectId, isCurrent, note };
+          setConfirmClear(confirmation);
+          setTimeout(() => {
+            setConfirmClear((current) =>
+              current === confirmation ? false : current,
+            );
+          }, 5000);
+        } finally {
+          setIsClearingChat(false);
+        }
+        return;
+      }
       setConfirmClear(true);
       setTimeout(() => setConfirmClear(false), 5000);
       return;
     }
     if (isClearingChat) return;
+    let projectId: string | undefined;
+    if (AGENT_RUN_NOTIFY_ENABLED && typeof confirmClear === "object") {
+      if (!confirmClear.isCurrent()) {
+        setConfirmClear(false);
+        return;
+      }
+      projectId = confirmClear.projectId;
+    }
     setIsClearingChat(true);
     try {
-      await clearProjectChatHistory(getCurrentProjectId());
+      await clearProjectChatHistory(projectId ?? getCurrentProjectId());
       toast.success(t("settings.data.clearChatSuccess"));
       setConfirmClear(false);
     } catch {
@@ -306,6 +347,9 @@ export function DataCategory() {
               {confirmClear
                 ? t("settings.data.clearChatConfirm")
                 : t("common.delete")}
+              {AGENT_RUN_NOTIFY_ENABLED &&
+                typeof confirmClear === "object" &&
+                confirmClear.note && <> {confirmClear.note}</>}
             </button>
           </div>
           <div className="flex items-center justify-between pt-2">

@@ -4,12 +4,15 @@ import {
   isBoundedText,
   isCanonicalDate,
   readMentionedIds,
+  parseAgentRunTurn,
+  type AgentRunStartW0,
 } from "./agentRunLifecycleWire.js";
 import { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "./agentRunLimits.js";
 import {
   AGENT_RUN_INTERRUPT_REASONS,
   AGENT_RUN_NOT_RESUMABLE_REASONS,
   AGENT_RUN_RESUME_BLOCK_REASONS,
+  type AgentRunResumeBlockReason,
 } from "./agentRunTypes.js";
 
 export const AGENT_RUN_RESUME_COMMANDS = {
@@ -36,7 +39,7 @@ type InterruptedOperation = InterruptedTarget & { operationId: string };
 export type AgentRunResumeRequests = {
   [interruptedStatus]: InterruptedScope;
   [interruptedContent]: InterruptedTarget;
-  [closeAfterPreserve]: InterruptedOperation;
+  [closeAfterPreserve]: InterruptedOperation & { historyCutMessageId?: string };
   [resume]: InterruptedOperation & {
     requestId: string;
     provider?: string | null;
@@ -150,7 +153,20 @@ export type AgentRunResumeResponses = {
     | InterruptedRecoveryConflict
     | AgentRunInterruptedContent;
   [closeAfterPreserve]: CloseAfterPreserveResponse;
-  [resume]: AgentRunResumeShellResponse;
+  [resume]:
+    | InterruptedReadFailure
+    | { status: "not_resumable" }
+    | { status: "blocked"; reason: AgentRunResumeBlockReason }
+    | {
+        status: "claimed";
+        runId: string;
+        version: number;
+        bundle: {
+          userMessage: InterruptedUserMessage;
+          assistantMessage: InterruptedMessageRef;
+          turn: AgentRunStartW0["turn"];
+        };
+      };
 };
 
 export function isAgentRunReadRecord(
@@ -293,6 +309,47 @@ function isContentResult(value: Record<string, unknown>): boolean {
   );
 }
 
+function isResumeResult(value: Record<string, unknown>): boolean {
+  if (
+    isAgentRunReadWord(
+      ["conflict", "unavailable", "not_resumable"],
+      value.status,
+    )
+  )
+    return exactKeys(value, ["status"]);
+  if (value.status === "blocked")
+    return (
+      exactKeys(value, ["status", "reason"]) &&
+      isAgentRunReadWord(AGENT_RUN_RESUME_BLOCK_REASONS, value.reason)
+    );
+
+  const { bundle } = value;
+  if (
+    value.status !== "claimed" ||
+    !exactKeys(value, ["status", "runId", "version", "bundle"]) ||
+    !isBoundedId(value.runId) ||
+    !isAgentRunReadVersion(value.version) ||
+    !isAgentRunReadRecord(bundle) ||
+    !exactKeys(bundle, ["userMessage", "assistantMessage", "turn"])
+  )
+    return false;
+  const { userMessage, assistantMessage, turn } = bundle;
+  return (
+    isAgentRunReadRecord(userMessage) &&
+    exactKeys(userMessage, [
+      "id",
+      "content",
+      "createdAt",
+      "mentionedSceneIds",
+    ]) &&
+    projectInterruptedUserMessage(userMessage) !== undefined &&
+    isAgentRunReadRecord(assistantMessage) &&
+    exactKeys(assistantMessage, ["id", "createdAt"]) &&
+    projectInterruptedMessageRef(assistantMessage) !== undefined &&
+    parseAgentRunTurn(turn) !== undefined
+  );
+}
+
 export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
   command: C,
   value: unknown,
@@ -300,6 +357,7 @@ export function isAgentRunResumeResponse<C extends AgentRunResumeCommand>(
   if (!isAgentRunReadRecord(value)) return false;
   if (isAgentRunReadWord(["invalid", "refused", "not_recording"], value.status))
     return exactKeys(value, ["status"]);
+  if (command === resume) return isResumeResult(value);
   if (command === closeAfterPreserve)
     return (
       (isAgentRunReadWord(
@@ -356,7 +414,12 @@ export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
   if (prototype !== Object.prototype && prototype !== null) return;
 
   const required = REQUIRED_KEYS[command];
-  const optional = command === resume ? OVERRIDE_KEYS : [];
+  const optional =
+    command === resume
+      ? OVERRIDE_KEYS
+      : command === closeAfterPreserve
+        ? ["historyCutMessageId"]
+        : [];
   const keys = [...required, ...optional];
   if (
     Reflect.ownKeys(value).some(
@@ -370,11 +433,16 @@ export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (descriptor && !Object.hasOwn(descriptor, "value")) return;
     const field: unknown = descriptor?.value;
-    if ((field === undefined || field === null) && optional.includes(key)) {
+    if (key === "historyCutMessageId") {
+      if (!descriptor) continue;
+      if (!isBoundedId(field)) return;
+    } else if (
+      (field === undefined || field === null) &&
+      optional.includes(key)
+    ) {
       if (field === null) request[key] = field;
       continue;
-    }
-    if (key === "expectedVersion") {
+    } else if (key === "expectedVersion") {
       if (
         typeof field !== "number" ||
         !Number.isSafeInteger(field) ||

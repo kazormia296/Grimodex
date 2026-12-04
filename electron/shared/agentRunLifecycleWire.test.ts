@@ -640,3 +640,17 @@ describe("start の w0", () => {
     ).toEqual({ ok: false });
   });
 });
+
+it("resume_ack は既存の照合欄だけを受け付け、本文や語を拒む", () => {
+  const ack = { ...scope, event: "resume_ack" };
+  expect(parseAgentRunNotifyRequest(ack)).toEqual({ ok: true, value: ack });
+  for (const extra of [
+    { userMessage: "本文" },
+    { w0: {} },
+    { word: "completed" },
+    { runId: "run" },
+  ])
+    expect(parseAgentRunNotifyRequest({ ...ack, ...extra })).toEqual({
+      ok: false,
+    });
+});

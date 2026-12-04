@@ -117,37 +117,37 @@ describe("createAgentRunRecording", () => {
 });
 
 describe("shutdown", () => {
-  it("does not request interruption with the flag closed", async () => {
+  it("旗が閉じていれば中断を依頼しない", async () => {
     const { backend, isEnabled, recorder, shutdown } = fixture({
       enabled: false,
     });
-    const interruptAll = vi.spyOn(recorder, "interruptAll");
+    const interruptForSwitch = vi.spyOn(recorder, "interruptForSwitch");
     const result = shutdown();
     isEnabled.mockReturnValue(true);
     await expect(result).resolves.toBeUndefined();
-    expect(interruptAll).not.toHaveBeenCalled();
+    expect(interruptForSwitch).not.toHaveBeenCalled();
     for (const method of Object.values(backend)) {
       expect(method).not.toHaveBeenCalled();
     }
   });
 
-  it("requests app shutdown once across concurrent calls and finalizer retries", async () => {
+  it("並行の終了要求と再試行で中断を一度だけ依頼する", async () => {
     const { recorder, shutdown, warn } = fixture();
-    const interruptAll = vi.spyOn(recorder, "interruptAll");
+    const interruptForSwitch = vi.spyOn(recorder, "interruptForSwitch");
     const result = shutdown();
     const concurrent = shutdown();
     await expect(result).resolves.toBeUndefined();
     const retry = shutdown();
     await expect(retry).resolves.toBeUndefined();
-    expect(interruptAll.mock.calls).toEqual([["app_shutdown"]]);
+    expect(interruptForSwitch.mock.calls).toEqual([["app_shutdown"]]);
     expect(concurrent).toBe(result);
     expect(retry).toBe(result);
     expect(warn).not.toHaveBeenCalled();
   });
 
-  it("warns with only the unsettled shutdown code", async () => {
+  it("未確定の終了を符号だけで記録する", async () => {
     const { recorder, shutdown, warn } = fixture();
-    vi.spyOn(recorder, "interruptAll").mockResolvedValue([
+    vi.spyOn(recorder, "interruptForSwitch").mockResolvedValue([
       "private-run",
       "other-private-run",
     ]);
@@ -155,9 +155,9 @@ describe("shutdown", () => {
     expect(warn.mock.calls).toEqual([["AGENT_RUN_SHUTDOWN_UNSETTLED"]]);
   });
 
-  it("does not warn for an empty shutdown result", async () => {
+  it("空の結果ではログを出さない", async () => {
     const { recorder, shutdown, warn } = fixture();
-    vi.spyOn(recorder, "interruptAll").mockResolvedValue([]);
+    vi.spyOn(recorder, "interruptForSwitch").mockResolvedValue([]);
     await shutdown();
     expect(warn).not.toHaveBeenCalled();
   });
@@ -166,16 +166,18 @@ describe("shutdown", () => {
     { shutdownDeadlineMs: undefined, deadline: 5_000 },
     { shutdownDeadlineMs: 25, deadline: 25 },
   ])(
-    "resolves at the $deadline ms deadline and absorbs a late rejection",
+    "$deadline ms の期限で返し、後着した失敗を処理する",
     async ({ shutdownDeadlineMs, deadline }) => {
       vi.useFakeTimers();
       const { recorder, shutdown, warn } = fixture({ shutdownDeadlineMs });
       let rejectInterrupt!: (error: Error) => void;
-      const interruptAll = vi.spyOn(recorder, "interruptAll").mockReturnValue(
-        new Promise<string[]>((_, reject) => {
-          rejectInterrupt = reject;
-        }),
-      );
+      const interruptForSwitch = vi
+        .spyOn(recorder, "interruptForSwitch")
+        .mockReturnValue(
+          new Promise<string[]>((_, reject) => {
+            rejectInterrupt = reject;
+          }),
+        );
 
       const result = shutdown();
       await vi.advanceTimersByTimeAsync(deadline - 1);
@@ -186,35 +188,35 @@ describe("shutdown", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(warn.mock.calls).toEqual([["AGENT_RUN_SHUTDOWN_TIMEOUT"]]);
       await expect(shutdown()).resolves.toBeUndefined();
-      expect(interruptAll).toHaveBeenCalledTimes(1);
+      expect(interruptForSwitch).toHaveBeenCalledTimes(1);
     },
   );
 
-  it("resolves after an exception and logs only the shutdown code", async () => {
+  it("例外でも終了を返し、符号だけを記録する", async () => {
     const { recorder, shutdown, warn } = fixture();
-    const interruptAll = vi
-      .spyOn(recorder, "interruptAll")
+    const interruptForSwitch = vi
+      .spyOn(recorder, "interruptForSwitch")
       .mockImplementation(() => {
         throw privateError;
       });
     await expect(shutdown()).resolves.toBeUndefined();
     await expect(shutdown()).resolves.toBeUndefined();
-    expect(interruptAll).toHaveBeenCalledTimes(1);
+    expect(interruptForSwitch).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls).toEqual([["AGENT_RUN_SHUTDOWN_FAILED"]]);
   });
 
-  it("resolves when a workspace switch holds the recorder lease", async () => {
+  it("workspace 切替の受付停止中も終了できる", async () => {
     const { recorder, shutdown, warn } = fixture();
     const lease = await recorder.beginSwitch("app_shutdown");
     try {
       await expect(shutdown()).resolves.toBeUndefined();
-      expect(warn.mock.calls).toEqual([["AGENT_RUN_SHUTDOWN_FAILED"]]);
+      expect(warn).not.toHaveBeenCalled();
     } finally {
       await lease.resume(false);
     }
   });
 
-  it("logs only codes when a Native interruption rejects", async () => {
+  it("Native の中断が失敗したときは符号だけを記録する", async () => {
     const { backend, recorder, shutdown, warn } = fixture();
     backend.agentRunInterrupt.mockRejectedValueOnce(privateError);
     await expect(recorder.start(turn)).resolves.toEqual({

@@ -355,7 +355,17 @@ export interface ChatState {
       | null,
   ) => void;
   stopGeneration: (cause?: ChatStopCause) => void;
-  deleteMessage: (messageId: string) => Promise<void>;
+  deleteMessage: (
+    messageId: string,
+    edit?: {
+      isCurrent: () => boolean;
+      canEdit: () => Promise<boolean>;
+      stageDraft: (
+        content: string,
+        mentionedSceneIds: string[],
+      ) => { apply: () => void; rollback: () => void } | undefined;
+    },
+  ) => Promise<void>;
   editUserMessage: (messageId: string) => {
     content: string;
     /** メッセージ送信時に渡されていた @scene mention の scene id 群。
