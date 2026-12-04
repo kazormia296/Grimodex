@@ -1,6 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
 import {
+  isAgentRunReadRecord,
+  isAgentRunReadVersion,
+} from "../shared/agentRunResumeWire.js";
+import {
   parseAgentRunErrorCode,
   type AgentRunErrorCode,
   type AgentRunInterruptReason,
@@ -48,8 +52,36 @@ type RunBackend = Required<
     | "agentRunUpdateToolCall"
   >
 >;
+type InterruptedReadBackend = Pick<
+  NapiBackendLike,
+  | "agentRunGetRunView"
+  | "agentRunReadResumeState"
+  | "agentRunReadTurnPersistence"
+  | "agentRunReadFinalizingOrigin"
+  | "agentRunGetUnfinishedForSession"
+>;
+
+interface InterruptedRunScope {
+  isCurrent(): boolean;
+  isDriving(runId: string, chatSessionId: string, turnId: string): boolean;
+  needsStopReplay(runId: string, version: number): boolean;
+  read(method: keyof InterruptedReadBackend, payload: unknown): Promise<string>;
+  assertCloseAdmission(): void;
+  enqueueClose<T>(runId: string, work: () => Promise<T>): Promise<T>;
+  close(
+    input: { runId: string; version: number } & (
+      | { status: "discarded" }
+      | { status: "cancelled"; minActivityAgeSecs?: number }
+    ),
+  ): Promise<"discarded" | "finished">;
+}
+
 type Backend = RunBackend &
-  Pick<NapiBackendLike, "agentRunTouchActivity" | "agentRunWriteCheckpoint"> &
+  InterruptedReadBackend &
+  Pick<
+    NapiBackendLike,
+    "agentRunTouchActivity" | "agentRunDiscard" | "agentRunWriteCheckpoint"
+  > &
   Pick<
     NapiBackendLike,
     "agentRunListFinalizing" | "agentRunRecover" | "agentRunListOwned"
@@ -208,6 +240,7 @@ function createWorkspace() {
     executions: new Map<string, ExecutionBinding | null>(),
     tails: new Map<string, Promise<void>>(),
     pending: new Set<Promise<unknown>>(),
+    stopReplays: new Map<string, number>(),
     quiescing: false,
     switching: undefined as Promise<string[]> | undefined,
     switchLeases: 0,
@@ -234,6 +267,7 @@ interface AgentRunSwitchLease {
 interface AgentRunRecorder
   extends AgentRunApprovalPort, AgentRunResolver, MastraMemoryRunLookup {
   start(input: StartInput): Promise<StartResult>;
+  openInterruptedRun(): InterruptedRunScope;
   recoverWorkspace(input: {
     minActivityAgeSecs: number;
   }): Promise<WorkspaceRecovery>;
@@ -869,6 +903,8 @@ export function createAgentRunRecorder({
             status: "interrupted",
           });
         case "needs_stop_message_replay":
+          // 回収と同じく、追跡中でも「流し直し待ち」として読めるようにする。
+          scope.stopReplays.set(run.state.runId, run.state.version);
           return run.state;
         case "finalized":
           return save(run, result);
@@ -1042,11 +1078,14 @@ export function createAgentRunRecorder({
       const owners = JSON.parse(recovered) as OwnerRecovery[];
 
       const results: Pick<Recovery, "runId" | "outcome">[] = [];
+      const stopReplays = new Map<string, number>();
       let ownerFailures = 0;
       for (const owner of owners) {
         if (owner.outcome === "failed") ownerFailures++;
         else {
-          for (const { runId, outcome } of owner.results) {
+          for (const { runId, version, outcome } of owner.results) {
+            if (outcome === "needs_stop_message_replay")
+              stopReplays.set(runId, version);
             results.push({ runId, outcome });
           }
         }
@@ -1107,17 +1146,28 @@ export function createAgentRunRecorder({
           }
           skipped = recoverySkip();
           if (skipped) return skipped;
-          const outcome =
+          const result =
             status === "finalizing"
-              ? (JSON.parse(reply) as Recovery).outcome
-              : "interrupted";
-          ownLeftovers.push({ runId, outcome });
+              ? (JSON.parse(reply) as Recovery)
+              : undefined;
+          ownLeftovers.push({
+            runId,
+            outcome: result?.outcome ?? "interrupted",
+          });
+          if (
+            result?.outcome === "needs_stop_message_replay" &&
+            result.runId === runId &&
+            result.version === version
+          )
+            stopReplays.set(runId, version);
         } catch (error) {
           skipped = recoverySkip();
           if (skipped) return skipped;
           logger?.warn(recoveryErrorCode(error));
         }
       }
+      for (const [runId, version] of stopReplays)
+        scope.stopReplays.set(runId, version);
       return { kind: "done", results, ownLeftovers, ownerFailures };
     } catch (error) {
       const skipped = recoverySkip();
@@ -1131,6 +1181,74 @@ export function createAgentRunRecorder({
   }
 
   return {
+    openInterruptedRun() {
+      const scope = workspace;
+      return {
+        isCurrent: () => scope === workspace && !scope.quiescing && isEnabled(),
+        isDriving: (runId, chatSessionId, turnId) =>
+          scope.runs.has(runId) ||
+          [...scope.operations.values()].some(
+            ({ binding, ready }) =>
+              binding.chatSessionId === chatSessionId &&
+              binding.operationId === turnId &&
+              scope.pending.has(ready),
+          ),
+        needsStopReplay: (runId, version) =>
+          scope.stopReplays.get(runId) === version,
+        read(method, payload) {
+          assertAdmission(scope);
+          const read = backend[method];
+          if (!read) throw new Error("AGENT_RUN_READ_UNAVAILABLE");
+          return read.call(backend, payload);
+        },
+        assertCloseAdmission: () => assertAdmission(scope),
+        enqueueClose(runId, work) {
+          assertAdmission(scope);
+          return enqueue(scope, runId, work);
+        },
+        async close(input) {
+          assertAdmission(scope);
+          const { runId, version, status } = input;
+          const discard = status === "discarded";
+          const write = discard
+            ? backend.agentRunDiscard
+            : backend.agentRunFinishFinalizing;
+          if (!write) throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          const payload =
+            discard || input.minActivityAgeSecs === undefined
+              ? { runId, version }
+              : {
+                  runId,
+                  version,
+                  minActivityAgeSecs: input.minActivityAgeSecs,
+                };
+          const result: unknown = JSON.parse(
+            await write.call(backend, payload),
+          );
+          if (!isAgentRunReadRecord(result) || result.runId !== runId)
+            throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          if (
+            !discard &&
+            result.outcome === "skipped" &&
+            result.version === version &&
+            result.reason === "AGENT_RUN_ACTIVITY_TOO_RECENT"
+          )
+            throw new Error(result.reason);
+          if (
+            "outcome" in result ||
+            result.status !== status ||
+            !isAgentRunReadVersion(result.version) ||
+            result.version !== version + 1
+          )
+            throw new Error("AGENT_RUN_CLOSE_UNAVAILABLE");
+          const run = scope.runs.get(runId);
+          if (run) save(run, { runId, version: result.version, status });
+          scope.stopReplays.delete(runId);
+          return discard ? "discarded" : "finished";
+        },
+      };
+    },
+
     recoverWorkspace,
 
     resolveMastraMemoryRun(key, waiting) {

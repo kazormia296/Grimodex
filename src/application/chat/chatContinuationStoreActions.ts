@@ -6,6 +6,8 @@ import {
 import type { SessionMutationAuthority } from "./chatSessionAuthority";
 import { regenerationSourceUser } from "@/features/chat/chatMessageRows";
 import { getPromptCatalog } from "@/prompts/index";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
+import type { AgentRunSendOptions } from "./agentRunInterruptionEntry";
 
 interface ChatComposerAuthoritySnapshot {
   activeSessionId: string | null;
@@ -56,6 +58,18 @@ export function createChatContinuationStoreActions(deps: {
       if (!(await deps.awaitWritableAuthority(authority))) return;
       if (get().agentContinuation !== cont) return;
       const continuePrompt = getPromptCatalog(lang).agentControl.continuePrompt;
+      if (AGENT_RUN_NOTIFY_ENABLED) {
+        const interruptedContinuation = () => get().agentContinuation === cont;
+        const options: AgentRunSendOptions = {
+          overrideAgentMode: true,
+          interruptedContinuation,
+          _onAccepted: () => {
+            if (interruptedContinuation()) set({ agentContinuation: null });
+          },
+        };
+        await get().sendMessage(continuePrompt, undefined, options);
+        return;
+      }
       // agent パスを強制（続行は常にエージェントターンの再開）。
       set({ agentContinuation: null });
       await get().sendMessage(continuePrompt, undefined, {

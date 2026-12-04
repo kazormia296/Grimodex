@@ -123,7 +123,7 @@ function readRequiredFields(value: unknown, keys: readonly string[]) {
   return fields;
 }
 
-function isBoundedId(value: unknown): value is string {
+export function isBoundedId(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value.length > 0 &&
@@ -133,7 +133,7 @@ function isBoundedId(value: unknown): value is string {
   );
 }
 
-function readMentionedIds(value: unknown): string[] | undefined {
+export function readMentionedIds(value: unknown): string[] | undefined {
   if (
     !Array.isArray(value) ||
     Object.getPrototypeOf(value) !== Array.prototype ||
@@ -153,14 +153,17 @@ function readMentionedIds(value: unknown): string[] | undefined {
   return ids;
 }
 
-function isCanonicalDate(value: unknown): value is string {
+export function isCanonicalDate(value: unknown): value is string {
   if (typeof value !== "string" || (value.length !== 24 && value.length !== 27))
     return false;
   const date = new Date(value);
   return Number.isFinite(date.getTime()) && date.toISOString() === value;
 }
 
-function isBoundedText(value: unknown, maxBytes: number): value is string {
+export function isBoundedText(
+  value: unknown,
+  maxBytes: number,
+): value is string {
   return (
     typeof value === "string" &&
     value.length <= maxBytes &&
@@ -178,7 +181,9 @@ function isBoundedLimit(value: unknown, max: number): value is number {
   );
 }
 
-function parseW0(value: unknown): AgentRunStartW0 | undefined {
+export function parseAgentRunStartW0(
+  value: unknown,
+): AgentRunStartW0 | undefined {
   const fields = readRequiredFields(value, W0_KEYS);
   if (!fields) return undefined;
   const { userCreatedAt, assistantCreatedAt } = fields;
@@ -266,7 +271,7 @@ export function parseAgentRunNotifyRequest(
     if (key === "w0") {
       if (!descriptor && key in value) return { ok: false };
       if (field === undefined) continue;
-      const w0 = parseW0(field);
+      const w0 = parseAgentRunStartW0(field);
       if (!w0) return { ok: false };
       request[key] = w0;
       continue;

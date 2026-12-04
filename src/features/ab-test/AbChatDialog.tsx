@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -35,6 +35,10 @@ interface AbChatDialogProps {
    * メッセージとして全枠へ並列送信する。
    */
   basePrompt: string;
+  beforeAdopt?: (targetIsCurrent: () => boolean) => {
+    decision: true | Promise<boolean>;
+    isCurrent: () => boolean;
+  };
   /**
    * 採用ハンドラ。採用枠のテキストと解決済みモデルを呼び出し側へ渡す。
    * clipboard コピーは廃止し、呼び出し側 (ChatInput) がそのチャットの会話履歴へ
@@ -58,6 +62,7 @@ export function AbChatDialog({
   onOpenChange,
   projectId,
   basePrompt,
+  beforeAdopt,
   onAdopt,
 }: AbChatDialogProps) {
   const { t } = useTranslation();
@@ -83,6 +88,15 @@ export function AbChatDialog({
     projectId,
     dispatch,
   });
+  const adoptionPending = useRef(false);
+  const currentResults = useRef<typeof state.results | null>(null);
+  useEffect(() => {
+    if (!beforeAdopt || !open) return;
+    currentResults.current = state.results;
+    return () => {
+      currentResults.current = null;
+    };
+  }, [beforeAdopt, open, state.results]);
 
   const runnable = canRunComparison(slots);
   const hasResult = Object.values(state.results).some((r) => r !== null);
@@ -134,15 +148,29 @@ export function AbChatDialog({
 
   const handleAdopt = useCallback(
     async (slotId: string) => {
-      const text = await adopt(slotId);
-      if (text === null) return;
-      const slot = slots.find((s) => s.id === slotId);
-      const cfg = slot?.config ?? {};
-      // 採用枠の実モデルを解決 (基準 / model 未指定なら defaultModel)。
-      const model = cfg.model?.trim() || defaultModel.trim() || null;
-      await onAdopt({ text, model });
+      if (beforeAdopt && adoptionPending.current) return;
+      if (beforeAdopt) adoptionPending.current = true;
+      try {
+        const result = state.results[slotId];
+        const pending = beforeAdopt?.(
+          () =>
+            result?.ok === true && currentResults.current?.[slotId] === result,
+        );
+        if (pending && pending.decision !== true && !(await pending.decision))
+          return;
+        if (pending && !pending.isCurrent()) return;
+        const text = await adopt(slotId);
+        if (text === null || (pending && !pending.isCurrent())) return;
+        const slot = slots.find((s) => s.id === slotId);
+        const cfg = slot?.config ?? {};
+        // 採用枠の実モデルを解決 (基準 / model 未指定なら defaultModel)。
+        const model = cfg.model?.trim() || defaultModel.trim() || null;
+        await onAdopt({ text, model });
+      } finally {
+        if (beforeAdopt) adoptionPending.current = false;
+      }
     },
-    [adopt, onAdopt, slots, defaultModel],
+    [adopt, beforeAdopt, onAdopt, slots, defaultModel, state.results],
   );
 
   const handleOpenChange = useCallback(

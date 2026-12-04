@@ -1,0 +1,154 @@
+import i18next from "@/lib/i18n";
+
+// 確定済みの見出し以外は利用者確認前の案。
+const translations = {
+  ja: {
+    agentRunInterrupt: {
+      title: "この返答は途中で止まりました",
+      discard: "破棄",
+      confirmTitle: "中断した実行の確認",
+      keepsRequest: "依頼文は会話に残します。",
+      confirmDiscard: {
+        send: "中断した実行を破棄してから、送信します。",
+        regenerate: "中断した実行を破棄してから、返答を再生成します。",
+        continue: "中断した実行を破棄してから、続行します。",
+        deleteReply: "中断した実行を破棄してから、この返答を削除します。",
+        adopt: "中断した実行を破棄してから、選んだ返答を採用します。",
+        discard: "中断した実行を破棄します。",
+      },
+      confirmReplay: {
+        send: "停止した回を会話に保存してから、送信します。",
+        regenerate: "停止した回を会話に保存してから、返答を再生成します。",
+        continue: "停止した回を会話に保存してから、続行します。",
+        deleteReply: "停止した回を会話に保存してから、この返答を削除します。",
+        adopt: "停止した回を会話に保存してから、選んだ返答を採用します。",
+        discard: "停止した回を会話に保存します。",
+      },
+      discardFailed: "中断した実行の破棄を確認できませんでした。",
+      deleteNotice: "中断した実行は残しません。",
+      // 状態を確認できない場合の文言案。
+      deleteNoticeUnverified: "中断した実行がある場合は、それも残しません。",
+      resumable:
+        "途中まで出ていた返答は生成し直します。AI に再送信し、費用がかかることがあります。",
+      interrupted_during_save: "返答の保存中に止まりました。",
+      saved_pending_discard: "内容は会話に残っています。",
+      waiting_for_save_replay: "停止した回は会話への保存を待っています。",
+      retrySave: "保存をやり直す",
+      adoptConversationChanged:
+        "比較を始めた会話が変わったため、採用できません。もとの会話を開いてください。",
+      savingStoppedTurn: "停止した回を保存しています…",
+      saveReplayFailed: "停止した回の保存を確認できませんでした。",
+      saveReplayProfileRestricted:
+        "現在のプロファイルでは会話に保存できないため、この回はこのまま残ります。",
+      resuming: "再開しています…",
+      stateUnavailable: "再開に必要な記録を確認できませんでした。",
+      showRequest: "依頼文を表示",
+      hideRequest: "依頼文を閉じる",
+      loadingRequest: "依頼文を読み込んでいます…",
+      requestUnavailable: "依頼文を読み込めませんでした。",
+      reason: {
+        license_restricted: "現在のライセンスでは再開できません。",
+        ai_policy: "現在の AI 利用設定では再開できません。",
+        profile_egress: "現在のプロファイルでは AI に送信できません。",
+        route_unavailable: "この実行で使った AI の利用方法は現在使えません。",
+        provider_unavailable: "この実行で使った AI 提供元を利用できません。",
+        model_unavailable: "この実行で使ったモデルを利用できません。",
+        endpoint_changed: "AI の接続先またはモデルが変わりました。",
+        hidden_source_read:
+          "後から非公開にした項目または Phase の内容を、この実行で AI に送っていたため再開できません。",
+        restored_from_copy: "コピーから復元した実行は再開できません。",
+        checkpoint_write_failed:
+          "途中経過を保存できなかったため再開できません。",
+        ledger_write_failed:
+          "AI の操作記録を保存できなかったため再開できません。",
+        route_unsupported:
+          "この実行で使った AI の利用方法は再開に対応していません。",
+      },
+    },
+  },
+  en: {
+    agentRunInterrupt: {
+      title: "This response was interrupted.",
+      discard: "Discard",
+      confirmTitle: "Interrupted run",
+      keepsRequest: "Your request will remain in the conversation.",
+      confirmDiscard: {
+        send: "Discard the interrupted run, then send your request.",
+        regenerate:
+          "Discard the interrupted run, then regenerate the response.",
+        continue: "Discard the interrupted run, then continue.",
+        deleteReply: "Discard the interrupted run, then delete this response.",
+        adopt: "Discard the interrupted run, then keep the selected response.",
+        discard: "Discard the interrupted run.",
+      },
+      confirmReplay: {
+        send: "Save the stopped turn to the conversation before sending your request.",
+        regenerate:
+          "Save the stopped turn to the conversation before regenerating the response.",
+        continue:
+          "Save the stopped turn to the conversation before continuing.",
+        deleteReply:
+          "Save the stopped turn to the conversation before deleting this response.",
+        adopt:
+          "Save the stopped turn to the conversation before keeping the selected response.",
+        discard: "Save the stopped turn to the conversation.",
+      },
+      discardFailed:
+        "Could not confirm that the interrupted run was discarded.",
+      deleteNotice: "The interrupted run will also be deleted.",
+      deleteNoticeUnverified: "Any interrupted runs will also be deleted.",
+      resumable:
+        "The partial response will be regenerated. Your request will be sent to the AI again and may incur a charge.",
+      interrupted_during_save: "Saving the response was interrupted.",
+      saved_pending_discard: "The saved content is in the conversation.",
+      waiting_for_save_replay:
+        "The stopped turn is waiting to be saved to the conversation.",
+      retrySave: "Retry saving",
+      adoptConversationChanged:
+        "The conversation changed. Open the original conversation to adopt this response.",
+      savingStoppedTurn: "Saving the stopped turn…",
+      saveReplayFailed: "Could not confirm that the stopped turn was saved.",
+      saveReplayProfileRestricted:
+        "The current profile prevents saving this turn to the conversation, so the turn will remain here.",
+      resuming: "Resuming…",
+      stateUnavailable:
+        "The information needed to resume could not be verified.",
+      showRequest: "Show request",
+      hideRequest: "Hide request",
+      loadingRequest: "Loading the request…",
+      requestUnavailable: "The request could not be loaded.",
+      reason: {
+        license_restricted:
+          "Your current license does not allow resuming this run.",
+        ai_policy: "Your AI settings currently prevent resuming this run.",
+        profile_egress:
+          "The current profile prevents sending requests to the AI.",
+        route_unavailable:
+          "The AI route used for this run is currently unavailable.",
+        provider_unavailable:
+          "The AI provider used for this run is unavailable.",
+        model_unavailable: "The model used for this run is unavailable.",
+        endpoint_changed: "The AI endpoint or model has changed.",
+        hidden_source_read:
+          "This run cannot resume because it sent the AI content from an item or phase that was later made private.",
+        restored_from_copy: "Runs restored from a copy cannot be resumed.",
+        checkpoint_write_failed:
+          "This run cannot resume because its progress could not be saved.",
+        ledger_write_failed:
+          "This run cannot resume because its tool activity could not be saved.",
+        route_unsupported:
+          "The AI route used for this run does not support resuming.",
+      },
+    },
+  },
+};
+
+let installed = false;
+
+export function ensureAgentRunInterruptTranslations(): void {
+  if (installed) return;
+  for (const [language, resources] of Object.entries(translations)) {
+    i18next.addResourceBundle(language, "translation", resources, true, false);
+  }
+  installed = true;
+}

@@ -103,6 +103,7 @@ export function createAssistantRowReservation(deps: {
    * （空の行は sendableHistory が送信から外す）。
    */
   writeGuards: readonly (() => boolean)[];
+  onAbandoned?: () => Promise<void> | undefined;
   debugLog: { warn: (scope: string, what: string, detail: string) => void };
   errorDetail: (error: unknown) => string;
 }): AssistantRowReservation {
@@ -113,6 +114,7 @@ export function createAssistantRowReservation(deps: {
   let attempted = false;
   let finalized = false;
   let observedText = "";
+  let abandonmentNotification: Promise<void | undefined> | undefined;
   const { message } = deps;
   const write = (
     sessionId: string,
@@ -218,12 +220,21 @@ export function createAssistantRowReservation(deps: {
       }
     },
     async settleAbandoned(model) {
-      const writable =
-        deps.writeGuards.every((guard) => guard()) &&
-        canScheduleQuiescenceMutation() &&
-        !isWriteRestrictedByLicense();
-      if (!writable) return;
-      await settle(model, { stopped: true });
+      const settlement = (async () => {
+        const writable =
+          deps.writeGuards.every((guard) => guard()) &&
+          canScheduleQuiescenceMutation() &&
+          !isWriteRestrictedByLicense();
+        if (writable) await settle(model, { stopped: true });
+      })();
+      // 期限のない書込みが止まっても、終端通知は送る。
+      abandonmentNotification ??= Promise.resolve().then(deps.onAbandoned);
+      const [saved, notified] = await Promise.allSettled([
+        settlement,
+        abandonmentNotification,
+      ]);
+      if (notified.status === "rejected") throw notified.reason;
+      if (saved.status === "rejected") throw saved.reason;
     },
   };
 }

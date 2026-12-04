@@ -37,6 +37,9 @@ export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
     Pick<
       ReturnType<typeof createAgentRunRecorder>,
       "beginSwitch" | "recoverWorkspace"
+    > &
+    Partial<
+      Pick<ReturnType<typeof createAgentRunRecorder>, "openInterruptedRun">
     >;
   readonly switching?: {
     currentBindingToken(): string | null;
@@ -48,7 +51,7 @@ export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
   };
 }
 
-type CallerGate = Pick<
+export type CallerGate = Pick<
   ProfileEgressGate,
   "isIssuedCallerIdentity" | "assertInvoke"
 >;
@@ -63,7 +66,8 @@ const notificationState = new WeakMap<
   }
 >();
 
-function admitsCaller(
+export function admitsCaller(
+  command: string,
   { sender, win, callerIdentity }: MastraAgentTurnInvokeContext,
   gate: CallerGate | undefined,
 ): boolean {
@@ -82,7 +86,7 @@ function admitsCaller(
     return false;
   }
   try {
-    gate.assertInvoke(AGENT_RUN_NOTIFY_COMMAND, { callerIdentity });
+    gate.assertInvoke(command, { callerIdentity });
     return true;
   } catch {
     return false;
@@ -98,7 +102,8 @@ export async function notifyAgentRun(
   if (!lifecycle) return { status: "not_recording" };
   try {
     const context = getContext();
-    if (!admitsCaller(context, gate)) return { status: "refused" };
+    if (!admitsCaller(AGENT_RUN_NOTIFY_COMMAND, context, gate))
+      return { status: "refused" };
     const parsed = parseAgentRunNotifyRequest(args);
     if (!parsed.ok) return { status: "invalid" };
 
@@ -146,7 +151,8 @@ export async function notifyAgentRun(
           ) {
             return "unrecorded";
           }
-          if (!admitsCaller(context, gate)) return "refused";
+          if (!admitsCaller(AGENT_RUN_NOTIFY_COMMAND, context, gate))
+            return "refused";
           // 直列化の順番がここへ回った時点で同じ操作の開始が残っていれば、先行は期限切れで、
           // この後に遅延 close（checkpoint を消す）が走り得る。その結果を再通知と共有しない。
           if (startsInFlight.has(operationKey)) return "unrecorded";
@@ -216,7 +222,8 @@ export async function notifyAgentRun(
         ) {
           return "unrecorded";
         }
-        if (!admitsCaller(context, gate)) return "refused";
+        if (!admitsCaller(AGENT_RUN_NOTIFY_COMMAND, context, gate))
+          return "refused";
       }
       if (request.event === "start") return run();
 

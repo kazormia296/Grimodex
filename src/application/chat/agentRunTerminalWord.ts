@@ -1,7 +1,12 @@
 import type { AgentStoppedReason } from "@/features/chat/agent/agentLoop";
+import type { TurnControl } from "@/features/chat/turn/turnCoordinator";
 import { contextWindowUsageFromError } from "@/features/ai-context/contextWindowUsage";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { IpcInvokeError } from "@/lib/tauri";
+import {
+  AGENT_RUN_STOP_WORD_TABLE,
+  type AgentRunStopWord,
+} from "@/../electron/shared/agentRunStopReason";
 import type { AgentRunTurnHooks } from "./agentRunTurnHooks";
 
 type FinalizingWord = Parameters<AgentRunTurnHooks["finalizing"]>[0];
@@ -12,31 +17,40 @@ const loopWords = {
   limit_calls: "limit_calls",
   limit_questions: "limit_questions",
   limit_tokens: "limit_tokens",
-  aborted: undefined,
-} satisfies Record<AgentStoppedReason, FinalizingWord | undefined>;
+} satisfies Record<Exclude<AgentStoppedReason, "aborted">, FinalizingWord>;
 
 export function terminalWordForAgentLoop(
   {
     stoppedReason,
     outputTruncated,
   }: { stoppedReason: AgentStoppedReason; outputTruncated: boolean },
-  savedStopCause?: ChatStopCause,
-): FinalizingWord | undefined {
-  const word = loopWords[stoppedReason];
-  if (word === undefined) {
-    return savedStopCause === "author_stop" ? "author_stop" : undefined;
+  control?: Pick<TurnControl, "aborted" | "stopCause">,
+): AgentRunStopWord {
+  if (control?.aborted || stoppedReason === "aborted") {
+    return terminalWordForStop(control?.stopCause);
   }
   // agentLoop は上限後の最終応答も打ち切りとして返す。停止した応答は対象外。
-  return outputTruncated ? "output_truncated" : word;
+  return outputTruncated ? "output_truncated" : loopWords[stoppedReason];
 }
 
-export function terminalWordForStop(
-  stopCause: ChatStopCause | undefined,
-): ChatStopCause {
-  return stopCause ?? "author_stop";
+export function terminalWordForStop(stopCause: ChatStopCause | undefined) {
+  return stopCause ?? "abandoned";
+}
+
+export function isFinalizingWord(
+  word: AgentRunStopWord,
+): word is FinalizingWord {
+  return AGENT_RUN_STOP_WORD_TABLE[word].savesRows;
+}
+
+export class AgentRunCancelledBeforeTransport extends Error {
+  constructor() {
+    super("CHAT_TURN_CANCELLED_BEFORE_TRANSPORT");
+  }
 }
 
 export function failureWord(error: unknown) {
+  if (error instanceof AgentRunCancelledBeforeTransport) return "abandoned";
   if (error instanceof IpcInvokeError && error.code === "IPC_TIMEOUT") {
     return "timeout";
   }

@@ -1,5 +1,12 @@
-import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
+import {
+  parseAgentRunStartW0,
+  type AgentRunStartW0,
+} from "../shared/agentRunLifecycleWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
+import {
+  isAgentRunReadRecord,
+  isAgentRunReadWord,
+} from "../shared/agentRunResumeWire.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
 interface AgentRunCheckpointResponse {
@@ -40,6 +47,28 @@ export interface AgentRunCheckpointV1 {
   conversation: AgentRunCheckpointResponse[];
   phase: "awaiting_response" | "batch" | "terminal";
   question: null;
+}
+
+export function hasAgentRunCheckpointV1State(
+  checkpoint: Record<string, unknown>,
+  origin: AgentRunCheckpointV1["origin"],
+): checkpoint is Record<string, unknown> & { conversation: unknown[] } {
+  return (
+    isAgentRunReadRecord(checkpoint.counters) &&
+    Array.isArray(checkpoint.conversation) &&
+    // AgentRunCheckpointV1["phase"] の全値と、待機状態の question／approval を受け付ける。
+    isAgentRunReadWord(
+      ["awaiting_response", "batch", "terminal", "question", "approval"],
+      checkpoint.phase,
+    ) &&
+    Object.hasOwn(checkpoint, "question") &&
+    parseAgentRunStartW0({
+      userCreatedAt: origin.user.createdAt,
+      assistantCreatedAt: origin.assistant.createdAt,
+      turn: checkpoint.turn,
+      limits: checkpoint.limits,
+    }) !== undefined
+  );
 }
 
 export function buildInitialAgentRunCheckpoint({

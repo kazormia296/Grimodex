@@ -6,6 +6,11 @@ import { toast } from "sonner";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { formatInstant } from "@/lib/time";
 import { useChatStore } from "@/features/chat/chatStore";
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import {
+  captureAgentRunEntryAuthority,
+  checkAgentRunDeletion,
+} from "@/application/chat/agentRunInterruptionEntry";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import {
   resolveScopeSessionKey,
@@ -378,12 +383,29 @@ export function SessionsPanel({
   const handleDelete = useCallback(
     async (sessionId: string) => {
       if (mutationsDisabled) return;
-      const confirmed = window.confirm(t("chat.sessionDeleteConfirm"));
+      let confirmation = t("chat.sessionDeleteConfirm");
+      const initialAuthority = AGENT_RUN_NOTIFY_ENABLED
+        ? capturePanelSessionScopeAuthority(chatScope, sessionKey)
+        : null;
+      const deletion = AGENT_RUN_NOTIFY_ENABLED
+        ? captureAgentRunEntryAuthority(useChatStore.getState)
+        : null;
+      if (AGENT_RUN_NOTIFY_ENABLED) {
+        if (!initialAuthority || !deletion) return;
+        const note = await checkAgentRunDeletion(
+          deletion,
+          initialAuthority.projectId,
+          sessionId,
+        );
+        if (note === null || !deletion.isCurrent()) return;
+        if (note) confirmation += `\n${note}`;
+      }
+      const confirmed = window.confirm(confirmation);
       if (!confirmed) return;
-      const authority = capturePanelSessionScopeAuthority(
-        chatScope,
-        sessionKey,
-      );
+      if (AGENT_RUN_NOTIFY_ENABLED && !deletion?.isCurrent()) return;
+      const authority =
+        initialAuthority ??
+        capturePanelSessionScopeAuthority(chatScope, sessionKey);
       if (!authority) return;
       try {
         await deleteSession(sessionId);

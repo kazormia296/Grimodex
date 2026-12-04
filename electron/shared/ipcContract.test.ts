@@ -3,7 +3,11 @@
  * allowlist / envelope / 引数アダプタ）。node 環境（vitest.electron.config.ts）。
  */
 import { readFileSync } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import type {
+  AGENT_RUN_RESUME_COMMANDS,
+  AgentRunResumeResponses,
+} from "./agentRunResumeWire.js";
 
 import {
   BACKEND_EVENT_CHANNEL_ALLOWLIST,
@@ -31,7 +35,18 @@ import {
   TREE_NODE_RESTORE_STATE_KEYS,
   unimplementedError,
 } from "./ipcContract.js";
-import type { NapiBackendLike } from "./ipcContract.js";
+import type { NapiBackendLike, ShellCommandHandlers } from "./ipcContract.js";
+
+it("中断 Run の読み取りハンドラはコマンドごとの応答型を持つ", () => {
+  type Status = typeof AGENT_RUN_RESUME_COMMANDS.interruptedStatus;
+  type Content = typeof AGENT_RUN_RESUME_COMMANDS.interruptedContent;
+  expectTypeOf<
+    NonNullable<ShellCommandHandlers[Status]>
+  >().returns.toEqualTypeOf<Promise<AgentRunResumeResponses[Status]>>();
+  expectTypeOf<
+    NonNullable<ShellCommandHandlers[Content]>
+  >().returns.toEqualTypeOf<Promise<AgentRunResumeResponses[Content]>>();
+});
 
 // ─────────────────────────────────────────────────────────────────────────────
 // フェイク Backend（呼び出し記録 + JSON 文字列返し = napi ワイヤと同形）
@@ -11741,7 +11756,10 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         { backend, shell: noShell },
       );
       expect(calls).toEqual([
-        { method: "replyToAnnotation", args: [{ ...args, author_role: "user" }] },
+        {
+          method: "replyToAnnotation",
+          args: [{ ...args, author_role: "user" }],
+        },
       ]);
       expect(env).toEqual({ ok: true, value: { id: "a2" } });
     },
@@ -11757,7 +11775,12 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     const env = await dispatchInvoke(
       "reply_to_annotation",
       {
-        args: { parent_id: "a1", project_id: "p1", content: "返信", ...invalid },
+        args: {
+          parent_id: "a1",
+          project_id: "p1",
+          content: "返信",
+          ...invalid,
+        },
       },
       { backend, shell: noShell },
     );

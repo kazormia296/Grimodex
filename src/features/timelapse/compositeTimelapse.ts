@@ -134,7 +134,11 @@ async function buildCursors(
   const entries = [...byKey.entries()];
   const snapshots = await Promise.all(
     entries.map(([key]) => {
-      const [kind, entityId] = key.split(":") as [string, string];
+      // id 自体が `:` を含むことがある（ゴミ箱から戻した物は
+      // `restored-<種類>:<記録の id>`）ので、最初の `:` だけで分ける。
+      const separator = key.indexOf(":");
+      const kind = key.slice(0, separator);
+      const entityId = key.slice(separator + 1);
       const domain = kind === "scene" ? "editor" : kind;
       return loadLatestSnapshot({ projectId, domain, entityId });
     }),
