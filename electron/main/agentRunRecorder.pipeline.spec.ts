@@ -1248,7 +1248,7 @@ describe("AgentRun recorder against the real Native addon", () => {
     }
   });
 
-  it("途中経過の質問・結果・計数を実 Native の同じ checkpoint に書き戻す", async () => {
+  it("途中経過の注入・質問・結果・計数を実 Native の同じ checkpoint に書き戻す", async () => {
     const { native, recorder, turn, runId } = await openFixture({
       w0: {
         userCreatedAt: "2026-12-03T03:00:00.000Z",
@@ -1263,6 +1263,26 @@ describe("AgentRun recorder against the real Native addon", () => {
         limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
       },
     });
+    const exposure = [
+      {
+        entryId: "entry",
+        entryVersion: 1,
+        appliedPhases: [{ phaseId: "phase", phaseVersion: 2 }],
+        released: true,
+      },
+    ];
+    const injection = { items: exposure, unrecorded: false };
+    const readCheckpoint = async () => {
+      const row = JSON.parse(await native.agentRunReadResumeState!({ runId }));
+      return { step: row.checkpointStep, checkpoint: row.checkpoint };
+    };
+    await expect(
+      recorder.recordCheckpointCut(turn, { kind: "injection", ...injection }),
+    ).resolves.toBe("recorded");
+    expect(await readCheckpoint()).toMatchObject({
+      step: 2,
+      checkpoint: { conversation: [], injection },
+    });
     await expect(
       recorder.recordResponse({
         ...turn,
@@ -1271,7 +1291,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         model: turn.modelId,
         toolUses: [
           { id: "ask", name: "ask_user", input: {} },
-          { id: "read", name: "get_scene", input: { sceneId: "scene" } },
+          { id: "read", name: "get_codex_entry", input: { id: "entry" } },
         ],
       }),
     ).resolves.toBe("recorded");
@@ -1288,10 +1308,6 @@ describe("AgentRun recorder against the real Native addon", () => {
         ],
       },
     };
-    const readCheckpoint = async () => {
-      const row = JSON.parse(await native.agentRunReadResumeState!({ runId }));
-      return { step: row.checkpointStep, checkpoint: row.checkpoint };
-    };
     await expect(
       recorder.recordCheckpointCut(turn, {
         kind: "question",
@@ -1299,7 +1315,7 @@ describe("AgentRun recorder against the real Native addon", () => {
       }),
     ).resolves.toBe("recorded");
     expect(await readCheckpoint()).toMatchObject({
-      step: 3,
+      step: 4,
       checkpoint: { phase: "question", question },
     });
     const results = [
@@ -1312,10 +1328,18 @@ describe("AgentRun recorder against the real Native addon", () => {
       },
       {
         toolUseId: "read",
-        content: "場面の本文",
+        content: "設定資料の本文",
         isError: false,
-        summary: "場面",
+        summary: "設定資料",
         tokensUsed: 2,
+        basis: [
+          {
+            sourceKind: "codex_entry" as const,
+            sourceId: "entry",
+            version: "1",
+          },
+        ],
+        exposure,
       },
     ];
     for (const result of results) {
@@ -1346,8 +1370,9 @@ describe("AgentRun recorder against the real Native addon", () => {
       }),
     ).resolves.toBe("recorded");
     expect(await readCheckpoint()).toMatchObject({
-      step: 6,
+      step: 7,
       checkpoint: {
+        injection,
         phase: "awaiting_response",
         counters,
         question: null,

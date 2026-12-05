@@ -15,6 +15,23 @@ const toolResult = {
   summary: "",
   tokensUsed: 0,
 };
+const basisEntry = {
+  sourceKind: "tree_node",
+  sourceId: "scene",
+  version: "0",
+};
+const phase = { phaseId: "phase", phaseVersion: 1 };
+const exposureItem = {
+  entryId: "entry",
+  entryVersion: 0,
+  appliedPhases: [phase],
+  released: true,
+};
+const injection = {
+  kind: "injection",
+  items: [exposureItem],
+  unrecorded: false,
+};
 const counters = {
   totalCalls: 1,
   userQuestionCalls: 0,
@@ -51,6 +68,83 @@ describe("agent_run_checkpoint の入力", () => {
       expect(parseCut(cut)).toStrictEqual({ ...scope, cut });
     },
   );
+
+  it("basis・露出・注入の許可された欄を受け付け、空の配列も残す", () => {
+    const basis = [
+      basisEntry,
+      ...["codex_entry", "codex_detail_definition", "codex_detail_value"].map(
+        (sourceKind) => ({
+          ...basisEntry,
+          sourceKind,
+          version: String(Number.MAX_SAFE_INTEGER),
+        }),
+      ),
+    ];
+    for (const cut of [
+      { ...toolResult, basis, exposure: [exposureItem] },
+      { ...toolResult, basis: [], exposure: [] },
+      injection,
+      { ...injection, items: [], unrecorded: true },
+    ]) {
+      expect(parseCut(cut)).toStrictEqual({ ...scope, cut });
+    }
+  });
+
+  it("basis の許可外の種類・キー・ID・版を拒む", () => {
+    for (const changes of [
+      { sourceKind: "phase" },
+      { contentHash: "abc" },
+      { name: "場面" },
+      { sourceId: " x" },
+      { sourceId: "x".repeat(513) },
+      ...["-1", "1.5", "1e1", " 1", "", "9007199254740992", 1].map(
+        (version) => ({ version }),
+      ),
+    ]) {
+      expect(
+        parseCut({ ...toolResult, basis: [{ ...basisEntry, ...changes }] }),
+      ).toBeUndefined();
+    }
+  });
+
+  it("露出・注入の許可外のキー・ID・版を拒む", () => {
+    for (const changes of [
+      { source: "tool" },
+      { toolCallId: "tool" },
+      { entryId: " x" },
+      { released: 1 },
+      ...[-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1"].flatMap((version) => [
+        { entryVersion: version },
+        { appliedPhases: [{ ...phase, phaseVersion: version }] },
+      ]),
+      { appliedPhases: [{ ...phase, phaseId: "" }] },
+      { appliedPhases: [{ ...phase, summary: "本文" }] },
+    ]) {
+      const items = [{ ...exposureItem, ...changes }];
+      expect(parseCut({ ...toolResult, exposure: items })).toBeUndefined();
+      expect(parseCut({ ...injection, items })).toBeUndefined();
+    }
+    expect(parseCut({ ...injection, complete: true })).toBeUndefined();
+    expect(parseCut({ ...injection, unrecorded: 0 })).toBeUndefined();
+    expect(parseCut({ ...toolResult, basis: undefined })).toBeUndefined();
+    expect(parseCut({ ...toolResult, exposure: undefined })).toBeUndefined();
+  });
+
+  it("basis・露出・注入・適用 Phase の件数に上限を設ける", () => {
+    for (const extra of [0, 1]) {
+      const basis = Array.from({ length: 512 + extra }, () => basisEntry);
+      const exposure = Array.from({ length: 256 + extra }, () => exposureItem);
+      const appliedPhases = Array.from({ length: 64 + extra }, () => phase);
+      for (const cut of [
+        { ...toolResult, basis },
+        { ...toolResult, exposure },
+        { ...injection, items: exposure },
+        { ...injection, items: [{ ...exposureItem, appliedPhases }] },
+      ]) {
+        expect(parseCut(cut) !== undefined).toBe(extra === 0);
+      }
+    }
+  });
 
   it("scope と toolUseId の長さと前後の空白を検証する", () => {
     for (const [key, limit] of [

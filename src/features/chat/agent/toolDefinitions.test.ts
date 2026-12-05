@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { AGENT_RUN_TOOL_EXPOSURE } from "@/../electron/shared/agentRunToolExposure";
 import {
   AGENT_TOOLS,
   getDeterministicAgentTools,
@@ -16,6 +17,12 @@ import {
 } from "./toolManifest";
 
 describe("toolDefinitions", () => {
+  it("legacy の全 tool が再開時の露出の分類表に載っている", () => {
+    expect(Object.keys(AGENT_RUN_TOOL_EXPOSURE).sort()).toEqual(
+      AGENT_TOOLS.map(({ name }) => name).sort(),
+    );
+  });
+
   it("requires a dated event with explicit precision and documents uncertainty handling", () => {
     const tools = new Map(AGENT_TOOLS.map((tool) => [tool.name, tool]));
     const create = tools.get("create_event")!;
