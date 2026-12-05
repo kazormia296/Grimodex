@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { IdentityCorrectionSurfaceResolution } from "../../../../electron/shared/ipcContract";
 import type { CodexStructureCatalogSnapshot } from "../codexStructureExtractionStore";
-import { groupIdentityCorrectionScenes } from "./identityCorrectionSceneGroups";
+import {
+  groupIdentityCorrectionScenes,
+  identityCorrectionScenesCoverOccurrences,
+} from "./identityCorrectionSceneGroups";
 
 const catalog: CodexStructureCatalogSnapshot = {
   entities: [
@@ -105,5 +108,25 @@ describe("groupIdentityCorrectionScenes", () => {
     expect(new Set(groupedIds)).toEqual(
       new Set(input.map(({ sceneId }) => sceneId)),
     );
+  });
+});
+
+describe("identityCorrectionScenesCoverOccurrences", () => {
+  it("同じ場面で複数回出た表記も全出現と規則の場面を対応づける", () => {
+    expect(
+      identityCorrectionScenesCoverOccurrences(
+        ["a", "a", "a", "b", "b"],
+        [none("a"), none("b")],
+      ),
+    ).toBe(true);
+  });
+
+  it("場面を特定できない出現があれば分割しない", () => {
+    expect(
+      identityCorrectionScenesCoverOccurrences(
+        ["a", null, "b"],
+        [none("a"), none("b")],
+      ),
+    ).toBe(false);
   });
 });
