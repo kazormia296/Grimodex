@@ -9,6 +9,8 @@ import {
   PRODUCT_JOURNEY_AI_ENV,
   PRODUCT_JOURNEY_AI_VERSION,
   PRODUCT_JOURNEY_CODEX_SWITCH_GATE,
+  PRODUCT_JOURNEY_FOLDER_SWITCH_GATE,
+  PRODUCT_JOURNEY_SNIPPET_SWITCH_GATE,
   PRODUCT_JOURNEY_STREAM_GATE_DIR_ENV,
   PRODUCT_JOURNEY_AGENT_PROJECT_SWITCH_OUTPUT,
   PRODUCT_JOURNEY_AGENT_WORKSPACE_SWITCH_OUTPUT,
@@ -383,7 +385,7 @@ describe("product journey AI backend", () => {
       },
     ]);
   });
-  describe("codex switch stream gate", () => {
+  describe("switch stream gates", () => {
     afterEach(() => {
       vi.unstubAllEnvs();
     });
@@ -481,5 +483,49 @@ describe("product journey AI backend", () => {
         await rm(gateDir, { recursive: true, force: true });
       }
     });
+
+    it.each([
+      ["FOLDER-CHAT-SWITCH-1", PRODUCT_JOURNEY_FOLDER_SWITCH_GATE],
+      ["SNIPPET-CHAT-SWITCH-1", PRODUCT_JOURNEY_SNIPPET_SWITCH_GATE],
+    ])(
+      "keeps the %s stream pending until its own gate file appears",
+      async (prompt, gateName) => {
+        const gateDir = await mkdtemp(path.join(os.tmpdir(), "stream-gate-"));
+        vi.stubEnv(PRODUCT_JOURNEY_STREAM_GATE_DIR_ENV, gateDir);
+        try {
+          const { backend } = backendStub();
+          const wrapped = wrapBackendForProductJourneyAi(backend, true)!;
+          wrapped.onEvent(() => {});
+          let settled = false;
+          const stream = wrapped
+            .sendChatMessageStream(
+              {
+                messages: [{ role: "user", content: prompt }],
+                streamId: "scope-gated",
+                auditContext: { executionId: "scope-gated" },
+              },
+              {},
+              "",
+            )
+            .then(() => {
+              settled = true;
+            });
+
+          // 4 秒の既定 delay を越えても、ほかの切替の合図があっても完了しない。
+          await writeFile(
+            path.join(gateDir, PRODUCT_JOURNEY_CODEX_SWITCH_GATE),
+            "release\n",
+          );
+          await new Promise((resolve) => setTimeout(resolve, 4_500));
+          expect(settled).toBe(false);
+          await writeFile(path.join(gateDir, gateName), "release\n");
+          await stream;
+          expect(settled).toBe(true);
+        } finally {
+          await rm(gateDir, { recursive: true, force: true });
+        }
+      },
+      15_000,
+    );
   });
 });

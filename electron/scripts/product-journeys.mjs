@@ -2021,6 +2021,16 @@ async function selectChatSnippet(harness, page, snippet) {
   }, `chat Snippet scope ${snippet.title}`);
 }
 
+// productJourneyAi の gate ファイル名（electron/main/productJourneyAi.ts）と揃える。
+const CODEX_SWITCH_STREAM_GATE_FILE = "release-codex-chat-switch";
+const FOLDER_SWITCH_STREAM_GATE_FILE = "release-folder-chat-switch";
+const SNIPPET_SWITCH_STREAM_GATE_FILE = "release-snippet-chat-switch";
+
+async function releaseSwitchStreamGate(harness, gateFile) {
+  await mkdir(harness.streamGateDir, { recursive: true });
+  await writeFile(path.join(harness.streamGateDir, gateFile), "release\n");
+}
+
 async function runFolderStreamSwitchJourney(harness, laneContext) {
   const workspace = harness.workspacePath("chat-stream-folder-switch");
   await configureWorkspace(harness, workspace, { deterministicAi: true });
@@ -2121,6 +2131,7 @@ async function runFolderStreamSwitchJourney(harness, laneContext) {
         "folder B did not become an isolated visible scope while folder A was pending",
       );
     }
+    await releaseSwitchStreamGate(harness, FOLDER_SWITCH_STREAM_GATE_FILE);
     harness.recordTimeline("folder-chat-scope-switched", {
       workspace,
       projectId: project.id,
@@ -2385,6 +2396,7 @@ async function runSnippetStreamSwitchJourney(harness, laneContext) {
         "snippet B did not become isolated while snippet A was pending",
       );
     }
+    await releaseSwitchStreamGate(harness, SNIPPET_SWITCH_STREAM_GATE_FILE);
     harness.recordTimeline("snippet-chat-scope-switched", {
       workspace,
       projectId: project.id,
@@ -2540,17 +2552,6 @@ async function runSnippetStreamSwitchJourney(harness, laneContext) {
   return { anchorScopeDiagnostics };
 }
 
-// productJourneyAi の gate ファイル名（electron/main/productJourneyAi.ts）と揃える。
-const CODEX_SWITCH_STREAM_GATE_FILE = "release-codex-chat-switch";
-
-async function releaseCodexSwitchStreamGate(harness) {
-  await mkdir(harness.streamGateDir, { recursive: true });
-  await writeFile(
-    path.join(harness.streamGateDir, CODEX_SWITCH_STREAM_GATE_FILE),
-    "release\n",
-  );
-}
-
 async function runCodexStreamSwitchJourney(harness, laneContext) {
   const journeyId = "chat-stream-codex-switch";
   const workspace = harness.workspacePath(journeyId);
@@ -2667,7 +2668,7 @@ async function runCodexStreamSwitchJourney(harness, laneContext) {
         "Codex A response.completed was already audited before the Codex B switch was confirmed (stream gate not honored)",
       );
     }
-    await releaseCodexSwitchStreamGate(harness);
+    await releaseSwitchStreamGate(harness, CODEX_SWITCH_STREAM_GATE_FILE);
     harness.recordTimeline("codex-chat-scope-switched", {
       workspace,
       projectId: project.id,
