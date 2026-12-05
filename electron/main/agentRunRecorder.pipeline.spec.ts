@@ -1489,9 +1489,10 @@ describe("AgentRun recorder against the real Native addon", () => {
         cut: { kind: "injection", ...injection },
       }),
     ).resolves.toEqual({ ok: true, value: { status: "recorded" } });
-    expect(await recorder.interruptSender(sender.id, "renderer_lost")).toEqual([
-      runId,
-    ]);
+    // 返るのは中断しきれなかった回だけ。成功は直後の状態で確かめる。
+    expect(await recorder.interruptSender(sender.id, "renderer_lost")).toEqual(
+      [],
+    );
     sender = createSender(8);
     expect(await readState()).toMatchObject({
       status: "interrupted",
