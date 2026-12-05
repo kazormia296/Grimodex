@@ -1,0 +1,382 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AgentApprovalBeginResult } from "../shared/agentApprovalWire.js";
+import {
+  AGENT_APPROVAL_CLOSED_RUN_LIMIT,
+  AGENT_APPROVAL_HELD_CALL_LIMIT,
+  AGENT_APPROVAL_OPEN_RUN_LIMIT,
+  createAgentApprovalRuns,
+} from "./agentApprovalRuns.js";
+
+const run = { senderId: 11, operationId: "operation", projectId: "project" };
+const call = {
+  senderId: run.senderId,
+  executionId: "execution",
+  toolCallId: "tool-call",
+};
+const change = {
+  senderId: run.senderId,
+  projectId: run.projectId,
+  interactionId: "interaction",
+};
+const unavailable = { kind: "refused", reason: "unavailable" } as const;
+const aborted = { kind: "aborted" } as const;
+const approved = {
+  kind: "approved",
+  interactionId: change.interactionId,
+  grant: {
+    capability: "capability",
+    executionId: call.executionId,
+    chatMessageId: "message",
+    mainOwnedProvenanceId: "provenance",
+  },
+} as const satisfies AgentApprovalBeginResult;
+
+function setup() {
+  return createAgentApprovalRuns({ onChanged: vi.fn() });
+}
+
+function deferredResult() {
+  let resolve!: (result: AgentApprovalBeginResult) => void;
+  const promise = new Promise<AgentApprovalBeginResult>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function waitForAbort(signal: AbortSignal): Promise<AgentApprovalBeginResult> {
+  return new Promise((resolve) => {
+    signal.addEventListener("abort", () => resolve(aborted), { once: true });
+  });
+}
+
+describe("agentApprovalRuns", () => {
+  it.each([
+    ["stopped", "cancelled"],
+    ["interrupted", "suspended"],
+    ["finished", undefined],
+  ] as const)(
+    "aborts a waiting call when closed as %s",
+    async (reason, state) => {
+      const runs = setup();
+      const open = vi.fn(waitForAbort);
+      expect(runs.hold(run, call, open)).toBe(true);
+      const result = runs.begin(call);
+      runs.opened({ ...call, interactionId: change.interactionId });
+
+      runs.close(run, reason);
+
+      expect(open.mock.calls[0]?.[0].aborted).toBe(true);
+      await expect(result).resolves.toEqual(aborted);
+      expect(runs.closedState(change)).toBe(state);
+    },
+  );
+
+  it("keeps the signal available to revoke an unused grant after begin resolves", async () => {
+    const runs = setup();
+    const revoke = vi.fn();
+    runs.hold(run, call, async (signal) => {
+      signal.addEventListener("abort", revoke, { once: true });
+      return approved;
+    });
+    await expect(runs.begin(call)).resolves.toEqual(approved);
+    expect(runs.closedState(change)).toBe("approved");
+    expect(revoke).not.toHaveBeenCalled();
+
+    runs.close(run, "stopped");
+
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(runs.closedState(change)).toBe("approved");
+  });
+
+  it("drops a grant returned after abort and uses its interaction ID", async () => {
+    const onChanged = vi.fn();
+    const runs = createAgentApprovalRuns({ onChanged });
+    const pending = deferredResult();
+    runs.hold(run, call, () => pending.promise);
+    const result = runs.begin(call);
+    runs.close(run, "interrupted");
+    pending.resolve(approved);
+
+    await expect(result).resolves.toEqual(aborted);
+    expect(runs.closedState(change)).toBe("suspended");
+    expect(onChanged).toHaveBeenCalledExactlyOnceWith(change);
+  });
+
+  it("drops a grant if the settlement notification synchronously closes its run", async () => {
+    const runs = createAgentApprovalRuns({
+      onChanged: () => runs.close(run, "stopped"),
+    });
+    runs.hold(run, call, async () => approved);
+    await expect(runs.begin(call)).resolves.toEqual(aborted);
+  });
+
+  it.each([true, false])(
+    "refuses calls after close (previously held: %s)",
+    async (held) => {
+      const runs = setup();
+      const open = vi.fn(async () => approved);
+      if (held) expect(runs.hold(run, call, open)).toBe(true);
+
+      runs.close(run, "stopped");
+
+      expect(runs.hold(run, call, open)).toBe(false);
+      expect(runs.hold(run, { ...call, toolCallId: "another" }, open)).toBe(
+        false,
+      );
+      await expect(runs.begin(call)).resolves.toEqual(unavailable);
+      expect(open).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the first close reason until finished clears the result", async () => {
+    const runs = setup();
+    runs.hold(run, call, waitForAbort);
+    const result = runs.begin(call);
+    runs.opened({ ...call, interactionId: change.interactionId });
+
+    runs.close(run, "stopped");
+    runs.close(run, "interrupted");
+    await expect(result).resolves.toEqual(aborted);
+    expect(runs.closedState(change)).toBe("cancelled");
+
+    runs.close(run, "finished");
+    expect(runs.closedState(change)).toBeUndefined();
+  });
+
+  it("does not restore a result when finished arrives before a pending call settles", async () => {
+    const runs = setup();
+    runs.hold(run, call, waitForAbort);
+    const result = runs.begin(call);
+    runs.opened({ ...call, interactionId: change.interactionId });
+    runs.close(run, "stopped");
+    runs.close(run, "finished");
+
+    await expect(result).resolves.toEqual(aborted);
+    expect(runs.closedState(change)).toBeUndefined();
+  });
+
+  it("refuses a duplicate hold and begin, and isolates calls by sender", async () => {
+    const runs = setup();
+    const pending = deferredResult();
+    const open = vi.fn(() => pending.promise);
+    expect(runs.hold(run, call, open)).toBe(true);
+    expect(runs.hold({ ...run, operationId: "other" }, call, open)).toBe(false);
+    await expect(runs.begin({ ...call, senderId: 12 })).resolves.toEqual(
+      unavailable,
+    );
+    const result = runs.begin(call);
+    await expect(runs.begin(call)).resolves.toEqual(unavailable);
+    expect(runs.hold(run, call, open)).toBe(false);
+    expect(open).toHaveBeenCalledTimes(1);
+
+    pending.resolve(approved);
+    await expect(result).resolves.toEqual(approved);
+    await expect(runs.begin(call)).resolves.toEqual(unavailable);
+  });
+
+  it("closes admission before abort listeners run", async () => {
+    const runs = setup();
+    const waitingCall = { ...call, toolCallId: "waiting" };
+    const waitingOpen = vi.fn(async () => approved);
+    let reentrantBegin: Promise<AgentApprovalBeginResult> | undefined;
+    let reentrantHold: boolean | undefined;
+    runs.hold(run, call, (signal) => {
+      signal.addEventListener("abort", () => {
+        reentrantBegin = runs.begin(waitingCall);
+        reentrantHold = runs.hold(
+          run,
+          { ...call, toolCallId: "new" },
+          waitingOpen,
+        );
+      });
+      return waitForAbort(signal);
+    });
+    runs.hold(run, waitingCall, waitingOpen);
+    const result = runs.begin(call);
+    runs.close(run, "stopped");
+
+    await expect(result).resolves.toEqual(aborted);
+    await expect(reentrantBegin).resolves.toEqual(unavailable);
+    expect(reentrantHold).toBe(false);
+    expect(waitingOpen).not.toHaveBeenCalled();
+  });
+
+  it("counts held and unsettled calls toward the limit even after abort", async () => {
+    const runs = setup();
+    const pending = deferredResult();
+    runs.hold(run, call, () => pending.promise);
+    const result = runs.begin(call);
+    const otherRun = { ...run, operationId: "other" };
+    const open = vi.fn(async () => approved);
+    for (let index = 1; index < AGENT_APPROVAL_HELD_CALL_LIMIT; index++) {
+      expect(
+        runs.hold(otherRun, { ...call, toolCallId: String(index) }, open),
+      ).toBe(true);
+    }
+    const extra = { ...call, toolCallId: "extra" };
+    expect(runs.hold(otherRun, extra, open)).toBe(false);
+    runs.close(run, "stopped");
+    expect(runs.hold(otherRun, extra, open)).toBe(false);
+
+    pending.resolve(aborted);
+    await expect(result).resolves.toEqual(aborted);
+    expect(runs.hold(otherRun, extra, open)).toBe(true);
+  });
+
+  it("limits open runs and keeps settled runs open until close", async () => {
+    const runs = setup();
+    const open = vi.fn(async () => approved);
+    runs.hold(run, call, open);
+    await runs.begin(call);
+    for (let index = 1; index < AGENT_APPROVAL_OPEN_RUN_LIMIT; index++) {
+      expect(
+        runs.hold(
+          { ...run, operationId: String(index) },
+          { ...call, toolCallId: String(index) },
+          open,
+        ),
+      ).toBe(true);
+    }
+    const extra = { ...run, operationId: "extra" };
+    expect(runs.hold(extra, call, open)).toBe(false);
+    expect(runs.hold(run, call, open)).toBe(true);
+
+    runs.close(run, "finished");
+    expect(runs.hold(extra, call, open)).toBe(true);
+  });
+
+  it("evicts the oldest closed run and its result when the limit is exceeded", async () => {
+    const runs = setup();
+    const open = vi.fn(async () => approved);
+    runs.hold(run, call, open);
+    await runs.begin(call);
+    runs.close(run, "stopped");
+    for (let index = 1; index < AGENT_APPROVAL_CLOSED_RUN_LIMIT; index++) {
+      runs.close({ ...run, operationId: String(index) }, "stopped");
+    }
+    runs.close(run, "interrupted");
+    expect(runs.closedState(change)).toBe("approved");
+    expect(runs.hold(run, call, open)).toBe(false);
+
+    runs.close({ ...run, operationId: "newest" }, "stopped");
+
+    expect(runs.closedState(change)).toBeUndefined();
+    expect(runs.hold({ ...run, operationId: "1" }, call, open)).toBe(false);
+    expect(runs.hold(run, call, open)).toBe(true);
+  });
+
+  it("notifies on opening and settlement even if notification delivery throws", async () => {
+    const onChanged = vi.fn(() => {
+      throw new Error("notification failed");
+    });
+    const runs = createAgentApprovalRuns({ onChanged });
+    const pending = deferredResult();
+    runs.hold(run, call, () => pending.promise);
+    runs.opened({ ...call, interactionId: "too-early" });
+    expect(onChanged).not.toHaveBeenCalled();
+    const result = runs.begin(call);
+    runs.opened({ ...call, interactionId: change.interactionId });
+    expect(onChanged).toHaveBeenCalledExactlyOnceWith(change);
+
+    pending.resolve({ kind: "rejected" });
+    await expect(result).resolves.toEqual({ kind: "rejected" });
+    runs.opened({ ...call, interactionId: "too-late" });
+    expect(onChanged.mock.calls).toEqual([[change], [change]]);
+    expect(runs.closedState(change)).toBe("rejected");
+    expect(runs.closedState({ ...change, senderId: 12 })).toBeUndefined();
+    expect(runs.closedState({ ...change, projectId: "other" })).toBeUndefined();
+  });
+
+  it.each([
+    [{ kind: "superseded" }, "superseded"],
+    [{ kind: "timeout" }, "suspended"],
+    [{ kind: "aborted" }, undefined],
+    [{ kind: "refused", reason: "policy" }, undefined],
+  ] as const)("maps a result of %j to %s", async (outcome, state) => {
+    const onChanged = vi.fn();
+    const runs = createAgentApprovalRuns({ onChanged });
+    runs.hold(run, call, async () => outcome);
+    const result = runs.begin(call);
+    runs.opened({ ...call, interactionId: change.interactionId });
+
+    await expect(result).resolves.toEqual(outcome);
+    expect(runs.closedState(change)).toBe(state);
+    expect(onChanged.mock.calls).toEqual([[change], [change]]);
+  });
+
+  it("retains only the last recorded result for each run", async () => {
+    const runs = setup();
+    runs.hold(run, call, async () => approved);
+    await runs.begin(call);
+    expect(runs.closedState(change)).toBe("approved");
+    const later = {
+      ...call,
+      toolCallId: "later",
+      interactionId: "later-interaction",
+    };
+    runs.hold(run, later, async () => ({ kind: "rejected" }));
+    const result = runs.begin(later);
+    runs.opened(later);
+
+    await result;
+    expect(
+      runs.closedState({ ...change, interactionId: later.interactionId }),
+    ).toBe("rejected");
+    expect(runs.closedState(change)).toBeUndefined();
+  });
+
+  it("refuses a synchronous throw and converts a rejection after close to aborted", async () => {
+    const runs = setup();
+    runs.hold(run, call, () => {
+      throw new Error("open failed");
+    });
+    await expect(runs.begin(call)).resolves.toEqual(unavailable);
+
+    runs.hold(
+      run,
+      call,
+      (signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("aborted")), {
+            once: true,
+          });
+        }),
+    );
+    const result = runs.begin(call);
+    runs.close(run, "stopped");
+    await expect(result).resolves.toEqual(aborted);
+  });
+
+  it("closes only the requested sender, then all remaining runs", async () => {
+    const runs = setup();
+    const otherRun = { ...run, senderId: 12 };
+    const otherCall = { ...call, senderId: otherRun.senderId };
+    const open = vi.fn(waitForAbort);
+    expect(runs.hold(run, call, open)).toBe(true);
+    expect(runs.hold(otherRun, otherCall, open)).toBe(true);
+    const result = runs.begin(call);
+    const otherResult = runs.begin(otherCall);
+    runs.opened({ ...call, interactionId: change.interactionId });
+    runs.opened({ ...otherCall, interactionId: change.interactionId });
+    const otherChange = { ...change, senderId: otherRun.senderId };
+
+    runs.closeSender(run.senderId);
+
+    expect(open.mock.calls.map(([signal]) => signal.aborted)).toEqual([
+      true,
+      false,
+    ]);
+    await expect(result).resolves.toEqual(aborted);
+    expect(runs.closedState(change)).toBe("suspended");
+    expect(runs.closedState(otherChange)).toBeUndefined();
+
+    runs.closeAll();
+
+    expect(open.mock.calls.map(([signal]) => signal.aborted)).toEqual([
+      true,
+      true,
+    ]);
+    await expect(otherResult).resolves.toEqual(aborted);
+    expect(runs.closedState(otherChange)).toBe("suspended");
+  });
+});
