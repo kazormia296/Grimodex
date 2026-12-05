@@ -2569,6 +2569,24 @@ fn validate_current_chronicle_apply_review(
                 .all(|key| match_by_proposal_key.contains_key(key)),
         "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: sealed plan match roster differs from the durable ProposalSet"
     );
+    // Per-proposal Apply can create one of two Proposals that share an eventId,
+    // and the relation index would then attach that Event to both.
+    let shared_event_id: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM narrative_proposals proposal
+              JOIN narrative_proposal_revisions revision
+                ON revision.id = proposal.current_revision_id
+             WHERE proposal.proposal_set_id = ?1
+             GROUP BY CASE WHEN json_valid(revision.payload_json)
+                           THEN json_extract(revision.payload_json, '$.eventId') END
+            HAVING COUNT(*) > 1)",
+        params![ctx.proposal_set_id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(
+        !shared_event_id,
+        "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: two Proposals of the ProposalSet share one eventId"
+    );
     let mut statement = conn.prepare(
         "SELECT proposal.proposal_key, proposal.status, decision.decision, decision.decision_json,
                 decision.actor_kind

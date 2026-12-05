@@ -3711,6 +3711,38 @@ fn current_chronicle_rejects_same_title_sibling_after_first_apply() {
         .starts_with("NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED:"));
 }
 
+#[test]
+fn current_chronicle_rejects_proposals_sharing_one_event_id() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run_id = "run-current-shared-event-id";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payloads = [
+        event_create_payload("event-shared", "Departure", "scene-1", 0),
+        event_create_payload("event-shared", "Arrival", "scene-1", 0),
+    ];
+    let mut pairs = seed_current_chronicle_proposals(&db, run_id, &set_id, &payloads);
+    seal_run_as_current_chronicle(&db, run_id);
+    decide_current_chronicle_proposal(&db, run_id, &mut pairs[0], &payloads[0], "approved");
+    enable_manual_apply(&db);
+
+    let plan = build_prepare(
+        "req-shared-event-id",
+        "ignored",
+        &set_id,
+        run_id,
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
+    );
+    let error = narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
+        .expect_err("one eventId must not name two Proposals");
+    assert!(
+        error
+            .to_string()
+            .contains("two Proposals of the ProposalSet share one eventId"),
+        "unexpected rejection: {error:#}"
+    );
+}
+
 fn seed_current_live_duplicate_plan(db: &Database) -> PrepareCommitPayload {
     insert_scene(db, "scene-1", 0);
     let run_id = "run-current-live-duplicate";
@@ -3769,9 +3801,17 @@ fn current_chronicle_apply_rechecks_duplicate_added_from_another_connection() {
             )?)
         })
         .expect("read the domain state from the separate connection");
+    let commit_status: String = writer
+        .with_conn(|conn| {
+            Ok(conn.query_row("SELECT status FROM narrative_apply_commits", [], |row| {
+                row.get(0)
+            })?)
+        })
+        .expect("read the rejected Commit status");
     drop(writer);
     drop(db);
     std::fs::remove_file(path).expect("remove file-backed test database");
+    assert_eq!(commit_status, "invalidated");
 
     let error = result.expect_err("Apply must recheck even when the live tail also changed");
     assert!(error
