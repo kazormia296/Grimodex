@@ -493,6 +493,35 @@ describe("UnplacedBeatItem — 本文から戻した中身（ルビと印）", (
     expect(marked("打鍵")).toBe(false);
   });
 
+  it.each([
+    ["末尾", "end"],
+    ["中", 3],
+  ] as const)(
+    "AI の文の%sで改行して打った文は AI の印を持たない",
+    async (_where, position) => {
+      store().setBeats(
+        SCENE,
+        [
+          {
+            ...beat(""),
+            content: [{ type: "text", text: "AI の文", marks: [ai] }],
+          },
+        ],
+        "load",
+      );
+      const [editor] = await renderFields();
+
+      await act(async () => {
+        editor.commands.focus(position);
+        editor.commands.setHardBreak();
+        editor.commands.insertContent("打鍵");
+      });
+
+      expect(marked("打鍵")).toBe(false);
+      expect(marked("AI")).toBe(true);
+    },
+  );
+
   it("欄の外の編集に追いつく時は、当てた中身の印を外さない", async () => {
     // 欄の全体が AI の文の時の差し替えは、AI の範囲の中への打ち直しに見える。
     store().setBeats(
