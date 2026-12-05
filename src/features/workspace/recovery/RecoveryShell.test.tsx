@@ -63,4 +63,43 @@ describe("RecoveryShell", () => {
 
     expect(restoreRecoveryCandidateMock).toHaveBeenCalledWith("rc_snapshot_1");
   });
+
+  it("adds the in-use guidance when a restore is refused because another app holds the database", async () => {
+    const user = userEvent.setup();
+    restoreRecoveryCandidateMock.mockRejectedValueOnce(
+      new Error(
+        "WORKSPACE_DATABASE_IN_USE: another process is using grimodex.db",
+      ),
+    );
+    render(
+      <RecoveryShell
+        recovery={{
+          mode: "recovery-required",
+          workspacePath: "/workspace/novel",
+          reason: "RECOVERY_REQUIRED: migration failed",
+          errorCode: "MIGRATION_REPLACE_FAILED",
+          snapshotId: "rc_snapshot_1",
+          candidates: [
+            {
+              id: "rc_snapshot_1",
+              kind: "migration-snapshot",
+              createdAt: "2026-08-10T12:00:00Z",
+              schemaVersion: 42,
+              appVersion: "0.7.0",
+              sizeBytes: 8192,
+              checksumStatus: "unverified",
+            },
+          ],
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "復元" }));
+
+    expect(
+      await screen.findByText(
+        /WORKSPACE_DATABASE_IN_USE.*別のアプリがこのワークスペースを使用中/,
+      ),
+    ).toBeInTheDocument();
+  });
 });
