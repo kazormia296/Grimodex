@@ -21,6 +21,7 @@ use super::change_feed::{
     journal_op_kind_wrote_nothing, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
     NarrativeChangeOrigin, JOURNAL_OP_KIND_BIND,
 };
+use super::chronicle_duplicate_recheck::{LiveChronicleTitles, DUPLICATE_REVIEW_REQUIRED};
 use super::chronicle_operations::{
     apply_chronicle_event_create, ensure_event_id_available, ensure_order_neighbor,
     ensure_scene_versions, generate_append_ordinals, parse_event_create_payload,
@@ -78,7 +79,7 @@ use super::repository::{
     current_chronicle_revision_requires_probable_duplicate_review,
     current_chronicle_run_spec_for_run, ensure_proposal_not_applied, ensure_run_project,
     load_current_chronicle_proposal_matches, load_verified_chronicle_revision_review_authority,
-    load_verified_chronicle_snapshot_for_apply, validate_current_chronicle_live_catalog,
+    load_verified_chronicle_snapshot_for_apply,
 };
 use super::semantic_bindings::{
     apply_semantic_binding_upsert_in_tx, parse_semantic_binding_upsert_payload,
@@ -249,17 +250,8 @@ pub fn narrative_extraction_prepare_commit_with_control(
                 expected_tail_ordinal: payload.expected_tail_ordinal.as_deref(),
                 entity_bindings: &payload.entity_bindings,
             };
+            // Recheck live title matches before sealing the prepared Commit.
             validate_current_chronicle_apply_review(conn, &validation_ctx)?;
-            // The Existing Event Catalog is an input to match/safety, but is
-            // not part of each Proposal's Source Basis. Recheck its Native
-            // authority in this same transaction before a prepared Commit row
-            // can make stale `noDuplicate` evidence durable. The selected
-            // revisions' review checks precede ordinary plan validation.
-            validate_current_chronicle_live_catalog(
-                conn,
-                &payload.project_id,
-                &payload.run_id,
-            )?;
             validate_commit_plan(conn, validation_ctx)?;
             let applications = application_pairs(&payload.applications);
             validate_narrative_apply_authority_in_tx(
@@ -1009,16 +1001,8 @@ pub fn narrative_extraction_apply_commit_with_control(
                 expected_tail_ordinal: sealed_plan.expected_tail_ordinal.as_deref(),
                 entity_bindings: &sealed_plan.entity_bindings,
             };
+            // Recheck live title matches under Apply's BEGIN IMMEDIATE, before plan DML.
             validate_current_chronicle_apply_review(conn, &validation_ctx)?;
-            // Close the Prepare -> Apply writer race. A prepared plan may
-            // still be byte-valid while its match-existing catalog is stale.
-            // This guard runs under the Apply BEGIN IMMEDIATE and precedes
-            // Event/Application/operation DML.
-            validate_current_chronicle_live_catalog(
-                conn,
-                &sealed_plan.project_id,
-                &sealed_plan.run_id,
-            )?;
             validate_commit_plan(conn, validation_ctx)?;
             let applications = application_pairs(&sealed_plan.applications);
             validate_narrative_apply_authority_in_tx(
@@ -2029,6 +2013,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 || message.contains("NEX_CHRONICLE_RESUME_TOPOLOGY_INVALID")
                 || message.contains("NEX_SCOPE_AUTHORITY_CORPUS_ARTIFACT_INVALID")
                 || message.contains("NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE")
+                || message.starts_with(DUPLICATE_REVIEW_REQUIRED)
                 || message.contains("NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH")
                 || message.contains("NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN")
                 || message.contains("NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT")
@@ -2585,7 +2570,8 @@ fn validate_current_chronicle_apply_review(
         "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: sealed plan match roster differs from the durable ProposalSet"
     );
     let mut statement = conn.prepare(
-        "SELECT proposal.proposal_key, proposal.status, decision.decision, decision.decision_json
+        "SELECT proposal.proposal_key, proposal.status, decision.decision, decision.decision_json,
+                decision.actor_kind
            FROM narrative_proposals proposal
            LEFT JOIN narrative_proposal_decisions decision ON decision.rowid = (
                 SELECT current_decision.rowid
@@ -2598,20 +2584,22 @@ fn validate_current_chronicle_apply_review(
           WHERE proposal.id = ?1 AND proposal.proposal_set_id = ?2
             AND proposal.current_revision_id = ?3",
     )?;
+    let live_titles = LiveChronicleTitles::load(conn, ctx.project_id)?;
     // Snapshot/catalog verification is O(snapshotBytes). Cache one verified
     // transaction-local authority and reuse it for every selected Proposal.
     let mut revision_review_authority = None;
     for op in ctx.operations {
         let proposal_id = &op.proposal_id;
         let revision_id = &op.revision_id;
-        let (proposal_key, status, current_decision, current_decision_json): (
+        let (proposal_key, status, current_decision, current_decision_json, actor_kind): (
             String,
             String,
+            Option<String>,
             Option<String>,
             Option<String>,
         ) = statement
             .query_row(params![proposal_id, ctx.proposal_set_id, revision_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             })
             .optional()?
             .ok_or_else(|| {
@@ -2679,6 +2667,14 @@ fn validate_current_chronicle_apply_review(
             !requires_probable_duplicate_choice || probable_duplicate_choice == Some("create-as-new"),
             "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: current-revision probable-duplicate Proposal '{proposal_id}' requires decisionJson.probableDuplicateChoice='create-as-new' before approval"
         );
+        ensure_proposal_not_applied(conn, proposal_id)?;
+        live_titles.validate_duplicate_review(
+            conn,
+            proposal_id,
+            revision_id,
+            actor_kind.as_deref() == Some("human")
+                && probable_duplicate_choice == Some("create-as-new"),
+        )?;
     }
     Ok(())
 }

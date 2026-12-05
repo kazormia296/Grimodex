@@ -30,7 +30,10 @@
 - 比べる相手は、抽出の一覧と同じ「その作品の年表の全部の出来事」。plan の中のどの DML よりも前の状態に対して判定する。
 - 「作者の選択がある」は、現行の版の最新の決定が、人の承認で `probableDuplicateChoice: "create-as-new"` を持つこと。行の選び方は、取り込みの今の承認の検査と同じにする。
 - 成功済みの要求の再送は、調べ直しより先に同じ結果を返す。
-- 拒む時の code は、提案と版の id を含める（段 6 で画面がそのカードに選択を出すため）。決定の書き手と保存の列は足さない。
+- 拒む時の code は `NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED`。提案と版の id を含め（段 6 で画面がそのカードに選択を出すため）、題と本文は含めない。実行で拒んだ時は、今の review の不備と同じに、準備済みの commit を無効にする。決定の書き手と保存の列は足さない。
+- 比べる題は、Native が保存している現行の版の題である（画面が渡す操作の題ではない）。
+- 実装は `narrative_extraction/chronicle_duplicate_recheck.rs`。共有の例は `src-tauri/crates/grimodex-db/tests/fixtures/chronicle_title_match_examples.json`。
+- NIR0-CERT には、年表の取り込みの分の追補を足し、過去の候補の検査記録は書き換えない。
 
 ## DR-SRA1-S1-3　組の単位の制限を外す所（D1・D5）
 

@@ -2170,10 +2170,8 @@ pub(crate) fn load_verified_chronicle_revision_review_authority(
 /// `none`.
 ///
 /// Any raw title change from the sealed plan is classified conservatively as
-/// probable-duplicate. Native deliberately does not reinterpret unchanged
-/// titles with a second Unicode normalizer: renderer/Native lowercasing cannot
-/// be assumed byte-for-byte equivalent, while the sealed plan already owns the
-/// unchanged title's match result.
+/// probable-duplicate. Unchanged titles retain the sealed match result here.
+/// Prepare and Apply separately check the live catalog for title matches.
 pub(crate) fn current_chronicle_revision_requires_probable_duplicate_review(
     conn: &Connection,
     authority: &VerifiedChronicleRevisionReviewAuthority,
@@ -7935,7 +7933,7 @@ mod unit_tests {
             snapshot_output,
         );
         let (task_id, attempt_id) = claim_current_plan(db, run_id);
-        let proposal = valid_chronicle_proposal("event:catalog-guard", "Catalog guard proposal");
+        let proposal = valid_chronicle_proposal("event:catalog-guard", "Café guard proposal");
         finish_task(
             db,
             current_plan_finish_payload(
@@ -7985,7 +7983,7 @@ mod unit_tests {
     ) -> PrepareCommitPayload {
         let operation = CommitOperation {
             kind: "chronicle.event.create".to_string(),
-            payload: valid_chronicle_proposal("event:catalog-guard", "Catalog guard proposal"),
+            payload: valid_chronicle_proposal("event:catalog-guard", "Café guard proposal"),
             proposal_id: proposal_id.to_string(),
             revision_id: revision_id.to_string(),
         };
@@ -8008,12 +8006,12 @@ mod unit_tests {
         }
     }
 
-    fn insert_live_catalog_drift_event(db: &Database, event_id: &str) {
+    fn insert_live_catalog_duplicate(db: &Database, event_id: &str) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO events (id, project_id, title, ordinal, version)
-                 VALUES (?1, 'project-1', '宿舎が砲撃される', 'a1', 0)",
-                params![event_id],
+                 VALUES (?1, 'project-1', ?2, 'a1', 0)",
+                params![event_id, "\u{feff}  CAFE\u{301} GUARD PROPOSAL\u{85}"],
             )?;
             Ok(())
         })
@@ -9551,7 +9549,7 @@ mod unit_tests {
             &revision_id,
             "request-prepare-catalog-drift",
         );
-        insert_live_catalog_drift_event(&db, "event:prepare-live-addition");
+        insert_live_catalog_duplicate(&db, "event:prepare-live-addition");
 
         let before: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9569,12 +9567,12 @@ mod unit_tests {
             })
             .expect("read pre-Prepare DML state");
         let error = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
-            .expect_err("stale match-existing catalog must block Prepare");
-        assert!(
-            error
-                .to_string()
-                .contains("NEX_CHRONICLE_RESUME_LIVE_CATALOG_DRIFT"),
-            "unexpected Prepare rejection: {error:#}"
+            .expect_err("a new title match must block Prepare");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED: Proposal '{proposal_id}' revision '{revision_id}' requires create-as-new approval"
+            ),
         );
         let after: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9592,7 +9590,7 @@ mod unit_tests {
             })
             .expect("read rejected Prepare DML state");
         assert_eq!(after, before);
-        assert_eq!(after.1, 0, "Prepare drift must not create a Commit row");
+        assert_eq!(after.1, 0, "duplicate review must precede Commit creation");
     }
 
     #[test]
@@ -9646,7 +9644,7 @@ mod unit_tests {
             Ok(())
         })
         .expect("seed a durable prepared Commit before catalog drift");
-        insert_live_catalog_drift_event(&db, "event:apply-live-addition");
+        insert_live_catalog_duplicate(&db, "event:apply-live-addition");
 
         let before: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9675,12 +9673,12 @@ mod unit_tests {
                 expected_version: Some(0),
             },
         )
-        .expect_err("catalog drift between Prepare and Apply must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("NEX_CHRONICLE_RESUME_LIVE_CATALOG_DRIFT"),
-            "unexpected Apply rejection: {error:#}"
+        .expect_err("a title match added between Prepare and Apply must be rejected");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED: Proposal '{proposal_id}' revision '{revision_id}' requires create-as-new approval"
+            ),
         );
         let after: (i64, i64, i64, String) = db
             .with_conn(|conn| {
@@ -9708,7 +9706,7 @@ mod unit_tests {
         assert_eq!((after.0, after.1, after.2), before);
         assert_eq!(
             after.3, "invalidated",
-            "catalog drift terminalizes only the Commit audit row"
+            "duplicate review failure terminalizes only the Commit audit row"
         );
     }
 
@@ -9741,10 +9739,9 @@ mod unit_tests {
             Ok(())
         })
         .expect("seed already-applied Chronicle Commit receipt");
-        // A successful Chronicle Apply normally changes the Event Catalog
-        // itself. Lost-response replay must return its sealed receipt instead
-        // of reinterpreting that expected post-Apply change as pre-Apply drift.
-        insert_live_catalog_drift_event(&db, "event:original-apply");
+        // The Event created by Apply can itself be a title match. Replay still
+        // returns the sealed receipt before any live duplicate review.
+        insert_live_catalog_duplicate(&db, "event:original-apply");
 
         let replay = super::super::commit::narrative_extraction_apply_commit(
             &db,

@@ -1,0 +1,32 @@
+[
+  {
+    "left": "\uFEFFDeparture\uFEFF",
+    "right": "Departure",
+    "rendererMatch": true
+  },
+  {
+    "left": "\u0085Departure\u0085",
+    "right": "Departure",
+    "rendererMatch": false,
+    "nativeOnly": true
+  },
+  {
+    "left": "\u0085\uFEFFDeparture\u0085\uFEFF",
+    "right": "Departure",
+    "rendererMatch": false,
+    "nativeOnly": true
+  },
+  { "left": "Café", "right": "Cafe\u0301", "rendererMatch": true },
+  { "left": "DÉPART", "right": "départ", "rendererMatch": true },
+  {
+    "left": " \tDeparture\u3000\n",
+    "right": "Departure",
+    "rendererMatch": true
+  },
+  { "left": "ＡＢＣ", "right": "ABC", "rendererMatch": false },
+  { "left": "ガ", "right": "ｶﾞ", "rendererMatch": false },
+  { "left": "ΟΣ", "right": "ος", "rendererMatch": true },
+  { "left": "ΟΣ", "right": "οσ", "rendererMatch": false },
+  { "left": "İ", "right": "i\u0307", "rendererMatch": true },
+  { "left": "De\uFEFFparture", "right": "Departure", "rendererMatch": false }
+]

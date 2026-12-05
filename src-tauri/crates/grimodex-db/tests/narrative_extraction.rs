@@ -2040,7 +2040,9 @@ fn current_chronicle_rejects_duplicate_entries_and_applies_all_approved() {
     let set_id = current_chronicle_proposal_set_id(run_id);
     let payloads = [
         event_create_payload("event-roster-a", "Roster A", "scene-1", 0),
-        event_create_payload("event-roster-b", "Roster B", "scene-1", 0),
+        // The recheck sees the catalog before the whole plan, including when
+        // two proposals in this plan share a title.
+        event_create_payload("event-roster-b", "Roster A", "scene-1", 0),
     ];
     let mut pairs = seed_current_chronicle_proposals(&db, run_id, &set_id, &payloads);
     seal_run_as_current_chronicle(&db, run_id);
@@ -3474,13 +3476,15 @@ fn current_chronicle_replays_apply_and_allows_review_of_unapplied_sibling() {
     decide_current_chronicle_proposal(&db, run_id, &mut pairs[0], &payloads[0], "approved");
     decide_proposal(&db, run_id, &pairs[1], "rejected");
     enable_manual_apply(&db);
-    let prepare = build_prepare(
+    insert_current_chronicle_catalog_event(&db, "event-unrelated-addition", "Unrelated");
+    let mut prepare = build_prepare(
         "req-current-approved-rejected",
         "ignored",
         &set_id,
         run_id,
         vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
     );
+    prepare.expected_tail_ordinal = Some("a0".to_string());
 
     let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, prepare.clone())
         .expect("prepare exact approved roster");
@@ -3492,8 +3496,9 @@ fn current_chronicle_replays_apply_and_allows_review_of_unapplied_sibling() {
         session_id: prepare.session_id.clone(),
         expected_version: prepared["version"].as_i64(),
     };
-    let first = narrative_extraction::narrative_extraction_apply_commit(&db, apply_payload.clone())
-        .expect("apply exact approved roster");
+    let mut first =
+        narrative_extraction::narrative_extraction_apply_commit(&db, apply_payload.clone())
+            .expect("apply exact approved roster");
     assert_eq!(first["status"], "applied");
 
     let replay_prepare =
@@ -3503,8 +3508,8 @@ fn current_chronicle_replays_apply_and_allows_review_of_unapplied_sibling() {
     assert_eq!(replay_prepare["idempotentReplay"], true);
     let replay_apply = narrative_extraction::narrative_extraction_apply_commit(&db, apply_payload)
         .expect("same prepared Apply must replay after its own catalog mutation");
-    assert_eq!(replay_apply["commitId"], first["commitId"]);
-    assert_eq!(replay_apply["idempotentReplay"], true);
+    first["idempotentReplay"] = json!(true);
+    assert_eq!(replay_apply, first);
 
     decide_proposal(&db, run_id, &pairs[1], "approved");
     decide_proposal(&db, run_id, &pairs[1], "held");
@@ -3555,7 +3560,7 @@ fn current_chronicle_replays_apply_and_allows_review_of_unapplied_sibling() {
             ))
         })
         .expect("read atomic Apply state");
-    assert_eq!((event_count, application_count), (1, 1));
+    assert_eq!((event_count, application_count), (2, 1));
 }
 
 #[test]
@@ -3602,32 +3607,32 @@ fn current_chronicle_applies_siblings_in_distinct_commits() {
     )
     .expect("a sibling's approval after Prepare must not invalidate the selected Proposal");
 
-    // Restore the empty sealed Event Catalog in this fixture, retaining the first
-    // Application. D2/D3 should remove this setup and leave both events live.
-    db.with_conn(|conn| {
-        assert_eq!(
-            conn.execute("DELETE FROM events WHERE id = 'event-apply-cas-a'", [])?,
-            1
-        );
-        Ok(())
-    })
-    .expect("restore the test's sealed Event Catalog");
-    let repeat = narrative_extraction::narrative_extraction_prepare_commit(
-        &db,
-        prepare("req-current-repeat-target", 0, &pairs),
-    )
-    .expect_err("a fresh request cannot apply the same Proposal again");
+    let tail: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT ordinal FROM events WHERE id = 'event-apply-cas-a'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("read the live append position");
+    let mut repeat_plan = prepare("req-current-repeat-target", 0, &pairs);
+    repeat_plan.expected_tail_ordinal = Some(tail.clone());
+    let repeat = narrative_extraction::narrative_extraction_prepare_commit(&db, repeat_plan)
+        .expect_err("a fresh request cannot apply the same Proposal again");
     assert!(
         repeat.to_string().contains("NEX_PROPOSAL_ALREADY_APPLIED"),
         "{repeat:#}"
     );
 
-    let second = prepare_and_apply(&db, prepare("req-current-second", 1, &pairs));
+    let mut second_plan = prepare("req-current-second", 1, &pairs);
+    second_plan.expected_tail_ordinal = Some(tail);
+    let second = prepare_and_apply(&db, second_plan);
     assert_eq!(first["status"], "applied");
     assert_eq!(second["status"], "applied");
     assert_ne!(first["commitId"], second["commitId"]);
     db.with_conn(|conn| {
-        for (pair, receipt) in pairs.iter().zip([first, second]) {
+        for (pair, receipt) in pairs.iter().zip([&first, &second]) {
             let application: (String, String) = conn.query_row(
                 "SELECT revision_id, commit_id FROM narrative_proposal_applications WHERE proposal_id = ?1",
                 [&pair.0],
@@ -3639,6 +3644,223 @@ fn current_chronicle_applies_siblings_in_distinct_commits() {
         Ok(())
     })
     .expect("both Applications record the selected revisions and their distinct Commits");
+
+    let undo = UndoCommitPayload {
+        project_id: "project-1".to_string(),
+        session_id: "sess-commit".to_string(),
+        commit_id: Some(second["commitId"].as_str().unwrap().to_string()),
+        request_id: Some("undo-current-second".to_string()),
+        surface: None,
+    };
+    narrative_extraction::narrative_extraction_undo_commit(&db, undo.clone())
+        .expect("undo B while A remains live");
+    let error = narrative_extraction::narrative_extraction_redo_commit(
+        &db,
+        UndoCommitPayload {
+            request_id: Some("redo-current-second".to_string()),
+            ..undo
+        },
+    )
+    .expect_err("A still differs from the catalog sealed before both sibling applies");
+    assert!(error
+        .to_string()
+        .starts_with("NEX_CHRONICLE_RESUME_LIVE_CATALOG_DRIFT:"));
+    db.with_conn(|conn| {
+        let events = conn
+            .prepare("SELECT id FROM events ORDER BY ordinal")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(events, ["event-apply-cas-a"]);
+        Ok(())
+    })
+    .expect("redo leaves only A live");
+}
+
+#[test]
+fn current_chronicle_rejects_same_title_sibling_after_first_apply() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run_id = "run-current-sibling-duplicate";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payloads = [
+        event_create_payload("event-duplicate-a", "Café", "scene-1", 0),
+        event_create_payload("event-duplicate-b", "CAFE\u{301}", "scene-1", 0),
+    ];
+    let mut pairs = seed_current_chronicle_proposals(&db, run_id, &set_id, &payloads);
+    seal_run_as_current_chronicle(&db, run_id);
+    for (pair, payload) in pairs.iter_mut().zip(&payloads) {
+        decide_current_chronicle_proposal(&db, run_id, pair, payload, "approved");
+    }
+    let plan = |index: usize, request: &str| {
+        let (proposal, revision) = &pairs[index];
+        build_prepare(
+            request,
+            "ignored",
+            &set_id,
+            run_id,
+            vec![(proposal.clone(), revision.clone(), payloads[index].clone())],
+        )
+    };
+    prepare_and_apply(&db, plan(0, "req-duplicate-a"));
+    let mut second = plan(1, "req-duplicate-b");
+    second.expected_tail_ordinal = Some("a0".to_string());
+    let error = narrative_extraction::narrative_extraction_prepare_commit(&db, second)
+        .expect_err("A's title now requires a duplicate choice for B");
+    assert!(error
+        .to_string()
+        .starts_with("NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED:"));
+}
+
+fn seed_current_live_duplicate_plan(db: &Database) -> PrepareCommitPayload {
+    insert_scene(db, "scene-1", 0);
+    let run_id = "run-current-live-duplicate";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payload = event_create_payload("event-proposed-duplicate", "Café", "scene-1", 0);
+    let mut pairs =
+        seed_current_chronicle_proposals(db, run_id, &set_id, std::slice::from_ref(&payload));
+    seal_run_as_current_chronicle(db, run_id);
+    decide_current_chronicle_proposal(db, run_id, &mut pairs[0], &payload, "approved");
+    enable_manual_apply(db);
+    build_prepare(
+        "req-current-live-duplicate",
+        "ignored",
+        &set_id,
+        run_id,
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), payload)],
+    )
+}
+
+#[test]
+fn current_chronicle_apply_rechecks_duplicate_added_from_another_connection() {
+    let path =
+        std::env::temp_dir().join(format!("chronicle-recheck-{}.sqlite", uuid::Uuid::new_v4()));
+    let db = Database::new(&path).expect("open file-backed database");
+    db.migrate().expect("migrate file-backed database");
+    db.execute(
+        "INSERT INTO projects (id, title) VALUES ('project-1', 'Project')",
+        &[],
+        "run",
+    )
+    .expect("seed project");
+
+    let plan = seed_current_live_duplicate_plan(&db);
+    let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, plan.clone())
+        .expect("prepare before the other connection writes");
+    let writer = Database::new(&path).expect("open a separate writer connection");
+    insert_current_chronicle_catalog_event(&writer, "event-other-connection", " CAFE\u{301} ");
+
+    let result = narrative_extraction::narrative_extraction_apply_commit(
+        &db,
+        ApplyCommitPayload {
+            project_id: plan.project_id,
+            prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().to_string(),
+            request_id: plan.request_id,
+            session_id: plan.session_id,
+            expected_version: prepared["version"].as_i64(),
+        },
+    );
+    let counts: (i64, i64) = writer
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM events),
+                        (SELECT COUNT(*) FROM narrative_proposal_applications)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .expect("read the domain state from the separate connection");
+    drop(writer);
+    drop(db);
+    std::fs::remove_file(path).expect("remove file-backed test database");
+
+    let error = result.expect_err("Apply must recheck even when the live tail also changed");
+    assert!(error
+        .to_string()
+        .starts_with("NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED:"));
+    assert_eq!(counts, (1, 0));
+}
+
+#[test]
+fn current_chronicle_requires_latest_create_as_new_approval_for_a_live_duplicate() {
+    for replace_choice in [false, true] {
+        let db = migrated_db();
+        let mut plan = seed_current_live_duplicate_plan(&db);
+        let target = &plan.operations[0];
+        let pair = (target.proposal_id.clone(), target.revision_id.clone());
+        insert_current_chronicle_catalog_event(&db, "event-existing-duplicate", " CAFE\u{301} ");
+        plan.expected_tail_ordinal = Some("a0".to_string());
+        append_decision(
+            &db,
+            &plan.run_id,
+            &pair,
+            "approved",
+            Some(json!({ "probableDuplicateChoice": "create-as-new" })),
+        )
+        .expect("approve the current revision with an explicit choice");
+
+        let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, plan.clone())
+            .expect("Prepare accepts the latest create-as-new approval");
+        if replace_choice {
+            decide_proposal(&db, &plan.run_id, &pair, "approved");
+            let mut fresh = plan.clone();
+            fresh.request_id.push_str("-fresh");
+            let error = narrative_extraction::narrative_extraction_prepare_commit(&db, fresh)
+                .expect_err("a new Prepare sees the latest bare approval");
+            assert!(error
+                .to_string()
+                .starts_with("NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED:"));
+        }
+
+        let result = narrative_extraction::narrative_extraction_apply_commit(
+            &db,
+            ApplyCommitPayload {
+                project_id: plan.project_id,
+                prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().to_string(),
+                request_id: plan.request_id,
+                session_id: plan.session_id,
+                expected_version: prepared["version"].as_i64(),
+            },
+        );
+        if replace_choice {
+            let error =
+                result.expect_err("Apply must re-read the latest current-revision approval");
+            assert!(error
+                .to_string()
+                .starts_with("NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED:"));
+        } else {
+            assert_eq!(
+                result.expect("Apply accepts explicit approval")["status"],
+                "applied"
+            );
+        }
+    }
+}
+
+#[test]
+fn current_chronicle_rejects_an_automated_create_as_new_choice() {
+    let db = migrated_db();
+    let mut plan = seed_current_live_duplicate_plan(&db);
+    insert_current_chronicle_catalog_event(&db, "event-existing-duplicate", "Café");
+    plan.expected_tail_ordinal = Some("a0".to_string());
+    let target = &plan.operations[0];
+    narrative_extraction::narrative_extraction_append_decision(
+        &db,
+        AppendDecisionPayload {
+            run_id: plan.run_id.clone(),
+            project_id: plan.project_id.clone(),
+            proposal_id: target.proposal_id.clone(),
+            revision_id: target.revision_id.clone(),
+            decision: "approved".to_string(),
+            decision_json: Some(json!({ "probableDuplicateChoice": "create-as-new" })),
+            created_by: Some("human".to_string()),
+        },
+    )
+    .expect("record an automated decision with a caller-supplied createdBy");
+    let error = narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
+        .expect_err("the latest automated approval cannot grant duplicate review authority");
+    assert!(error
+        .to_string()
+        .starts_with("NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED:"));
 }
 
 #[test]
@@ -3658,18 +3880,17 @@ fn legacy_chronicle_prepare_keeps_subset_apply_compatibility() {
     decide_proposal(&db, "run-legacy-partial-review", &pairs[0], "approved");
     enable_manual_apply(&db);
 
-    let prepared = narrative_extraction::narrative_extraction_prepare_commit(
-        &db,
-        build_prepare(
-            "req-legacy-partial-review",
-            "ignored",
-            "set-legacy-partial-review",
-            "run-legacy-partial-review",
-            vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
-        ),
-    )
-    .expect("legacy non-v2 Chronicle keeps subset-Apply compatibility");
-    assert_eq!(prepared["status"], "prepared");
+    insert_current_chronicle_catalog_event(&db, "event-legacy-existing", "Approved");
+    let mut plan = build_prepare(
+        "req-legacy-partial-review",
+        "ignored",
+        "set-legacy-partial-review",
+        "run-legacy-partial-review",
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
+    );
+    plan.expected_tail_ordinal = Some("a0".to_string());
+    let applied = prepare_and_apply(&db, plan);
+    assert_eq!(applied["status"], "applied");
 }
 
 #[test]
