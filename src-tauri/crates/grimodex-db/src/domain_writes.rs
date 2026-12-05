@@ -2152,12 +2152,20 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
                   JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
                   LEFT JOIN narrative_apply_commits c ON c.id = a.commit_id
                  WHERE s.project_id = ?1 AND c.id IS NULL
+                   -- Only when every record naming the lost commit is provably this project's.
                    AND NOT EXISTS (
-                     SELECT 1
-                       FROM narrative_proposal_applications o
-                       JOIN narrative_proposals op ON op.id = o.proposal_id
-                       JOIN narrative_proposal_sets os ON os.id = op.proposal_set_id
-                      WHERE o.commit_id = a.commit_id AND os.project_id <> ?1
+                     SELECT 1 FROM narrative_proposal_applications o
+                      WHERE o.commit_id = a.commit_id
+                        AND NOT EXISTS (
+                          SELECT 1
+                            FROM narrative_proposals op
+                            JOIN narrative_proposal_sets os ON os.id = op.proposal_set_id
+                           WHERE op.id = o.proposal_id AND os.project_id = ?1
+                        )
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM narrative_application_contributions k
+                      WHERE k.commit_id = a.commit_id AND k.project_id <> ?1
                    )
               )",
             rusqlite::params![payload.project_id],

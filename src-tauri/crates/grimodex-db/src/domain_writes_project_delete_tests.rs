@@ -457,7 +457,18 @@ fn srd_z_project_delete_keeps_operations_of_a_lost_commit_another_project_names(
                  ('target-shared', 'shared-lost', 'zdel-shared-proposal', 'zdel-shared-rev',
                   'event', 'event', 'now'),
                  ('keep-shared', 'shared-lost', 'keep-proposal', 'keep-rev', 'event', 'event',
-                  'now');",
+                  'now');
+             INSERT INTO narrative_apply_operations
+               (id, commit_id, operation_index, operation_kind, status, created_at)
+               VALUES ('unowned-op', 'unowned-lost', 0, 'test', 'applied', 'now');
+             INSERT INTO narrative_proposal_applications
+               (id, commit_id, proposal_id, revision_id, applied_entity_kind, applied_entity_id,
+                created_at)
+               VALUES
+                 ('target-unowned', 'unowned-lost', 'zdel-shared-proposal', 'zdel-shared-rev',
+                  'event', 'event', 'now'),
+                 ('stray-unowned', 'unowned-lost', 'missing-proposal', 'missing-rev', 'event',
+                  'event', 'now');",
         )?;
         Ok(())
     })?;
@@ -466,13 +477,14 @@ fn srd_z_project_delete_keeps_operations_of_a_lost_commit_another_project_names(
 
     db.with_conn(|conn| {
         let kept: (i64, i64) = conn.query_row(
-            "SELECT (SELECT count(*) FROM narrative_apply_operations WHERE id = 'shared-op'),
+            "SELECT (SELECT count(*) FROM narrative_apply_operations
+                      WHERE id IN ('shared-op', 'unowned-op')),
                     (SELECT count(*) FROM narrative_proposal_applications
                       WHERE id IN ('target-shared', 'keep-shared'))",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        assert_eq!(kept, (1, 1));
+        assert_eq!(kept, (2, 1));
         Ok(())
     })?;
     Ok(())
