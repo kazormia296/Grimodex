@@ -535,6 +535,41 @@ describe("AgentRun の開始から保存まで", () => {
       expect(activeOperation).toBeUndefined();
     },
   );
+
+  it("文脈の準備が返した露出の記録を、最初の途中経過として一度だけ送る", async () => {
+    const injectionExposure = {
+      items: [
+        {
+          entryId: "codex",
+          entryVersion: 1,
+          appliedPhases: [],
+          released: false,
+        },
+      ],
+      unrecorded: false,
+    };
+    refreshContextLayers.mockResolvedValue({
+      prompt: "system",
+      totalTokens: 1,
+      layers: [],
+      contextPlan: undefined as never,
+      fullyInjectedIds: [],
+      contextWindowUsage: null,
+      injectionExposure,
+    });
+    vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce(toolReply);
+    await useChatStore.getState().sendMessage("作者の発言");
+    expect(useChatStore.getState().error).toBeNull();
+    await vi.dynamicImportSettled();
+
+    const requests = invokeCheckpoint.mock.calls.flat();
+    const cuts = requests.map(
+      (request) => parseAgentRunCheckpointRequest(request)?.cut,
+    );
+    expect(cuts[0]).toEqual({ kind: "injection", ...injectionExposure });
+    expect(cuts.filter((cut) => cut?.kind === "injection")).toHaveLength(1);
+    expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("画面が回を手放すときの通知", () => {
