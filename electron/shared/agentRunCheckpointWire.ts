@@ -53,7 +53,7 @@ export type AgentRunCheckpointRequest = Pick<
 > & { cut: AgentRunCheckpointCut };
 
 export type AgentRunCheckpointResponse = {
-  status: "recorded" | "not_recording" | "invalid" | "refused";
+  status: "recorded" | "unrecorded" | "not_recording" | "invalid" | "refused";
 };
 
 const COUNTER_KEYS = [
