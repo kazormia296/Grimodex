@@ -40,7 +40,11 @@ vi.mock("@/features/editor/editorSaveRegistry", () => ({
 }));
 vi.mock("@/features/timelapse/recorder", () => recorderMock);
 
-import { restoreBackupWithWorkspaceAuthority } from "./backupRestoreAuthority";
+import {
+  isRestoreRefusedInUse,
+  isTerminalRestoreError,
+  restoreBackupWithWorkspaceAuthority,
+} from "./backupRestoreAuthority";
 
 function restoredOutcome(): WorkspaceRestoreOutcome {
   return {
@@ -273,5 +277,29 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     ).rejects.toThrow("NEX_WORKSPACE_RESTORE_AUTHORITY_UNAVAILABLE");
     expect(restoreMock).not.toHaveBeenCalled();
     expect(isRendererTeardownStarted()).toBe(false);
+  });
+
+  it("keeps Native's in-use reason on the error of a refused Restore", async () => {
+    restoreMock.mockResolvedValue({
+      status: "activated",
+      operationOutcome: "failed",
+      contentEffect: "retained",
+      lifecycle: {
+        schemaVersion: 1,
+        revision: 4,
+        status: "ready",
+        bindingToken: "reopened-token",
+        activation: "ready",
+      },
+      activation: "ready",
+      reasonCode: "restore-database-in-use",
+    });
+
+    const error = await restoreBackupWithWorkspaceAuthority(
+      "grimodex-A.db",
+    ).catch((reason: unknown) => reason);
+
+    expect(isRestoreRefusedInUse(error)).toBe(true);
+    expect(isTerminalRestoreError(error)).toBe(true);
   });
 });
