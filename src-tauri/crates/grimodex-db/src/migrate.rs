@@ -9634,10 +9634,12 @@ impl Database {
             .collect::<Vec<_>>()
             .join(", ");
         // 自動の index は sql が NULL で、仮の表の定義から作り直される。
+        // tbl_name は定義に書いた綴りのまま残るので、大文字小文字を区別せずに拾う。
         let dependents = conn
             .prepare(
                 "SELECT sql FROM sqlite_master
-                 WHERE tbl_name = ?1 AND type IN ('index','trigger') AND sql IS NOT NULL",
+                 WHERE tbl_name = ?1 COLLATE NOCASE
+                   AND type IN ('index','trigger') AND sql IS NOT NULL",
             )?
             .query_map([table], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -14099,7 +14101,7 @@ mod tests {
         let db = open_legacy_post_effect_db_defensive(
             "CREATE UNIQUE INDEX legacy_runs_uniq
                ON post_effect_runs(project_id, effect_type) WHERE status = 'running';
-             CREATE TRIGGER legacy_annotations_ad AFTER DELETE ON post_effect_annotations
+             CREATE TRIGGER legacy_annotations_ad AFTER DELETE ON \"POST_EFFECT_ANNOTATIONS\"
              BEGIN SELECT 1; END;",
         );
         db.with_conn(|conn| {
