@@ -213,6 +213,7 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
     ),
     agentRunAddAuditExecutionId: vi.fn(async () => "null"),
     agentRunWriteCheckpoint: vi.fn(async () => "null"),
+    agentRunMarkNotResumable: vi.fn(async () => "null"),
   };
   const native = backend as unknown as Parameters<
     typeof createAgentRunRecording
@@ -439,33 +440,72 @@ it("別窓・別会話・古い版は claim へ届かない", async () => {
   expect(f.backend.agentRunClaim).not.toHaveBeenCalled();
 });
 
-it.each(["会話", "台帳", "保存中", "保存済み", "質問待ち"])(
-  "%s の証拠があれば第 2 段の再開を拒む",
-  async (evidence) => {
-    const f = await fixture();
-    if (evidence === "会話") f.state.checkpoint.conversation = [{} as never];
-    if (evidence === "台帳") {
-      f.row.ledgerEntryCount = 1;
-      f.state.ledger = [{ executionId: "run-execution" }];
-    }
-    if (evidence === "保存中") {
-      f.row.finalizingTargetStatus = "cancelled";
-      f.row.finalizingTargetReason = "user_stop";
-    }
-    if (evidence === "保存済み") f.persistence.assistantMessageComplete = true;
-    if (evidence === "質問待ち")
-      f.row.pending = {
-        interactionId: "question",
-        version: 1,
-        kind: "user_question",
-      };
-    await expect(f.resume()).resolves.toMatchObject({
-      status: "not_resumable",
+it.each([
+  "会話",
+  "台帳",
+  "保存中",
+  "保存済み",
+  "質問待ち",
+  "結果と未解決の質問",
+])("%s の証拠があれば第 2 段の再開を拒む", async (evidence) => {
+  const f = await fixture();
+  if (evidence === "会話") f.state.checkpoint.conversation = [{} as never];
+  if (evidence === "結果と未解決の質問") {
+    Object.assign(f.state.checkpoint, {
+      phase: "question",
+      conversation: [
+        {
+          executionId: "execution",
+          text: "応答",
+          thinkingBlocks: [],
+          toolUseIds: ["tool", "ask"],
+          results: [
+            {
+              toolUseId: "tool",
+              content: "秘密の tool 結果",
+              summary: "要約",
+              isError: false,
+              tokensUsed: 1,
+            },
+          ],
+        },
+      ],
+      question: {
+        toolUseId: "ask",
+        spec: {
+          questions: [
+            {
+              question: "秘密の質問",
+              kind: "text",
+              options: [],
+              allowFreeText: true,
+            },
+          ],
+        },
+      },
     });
-    expect(f.backend.agentRunClaim).not.toHaveBeenCalled();
-    expect(f.tokens.has("other")).toBe(true);
-  },
-);
+  }
+  if (evidence === "台帳") {
+    f.row.ledgerEntryCount = 1;
+    f.state.ledger = [{ executionId: "run-execution" }];
+  }
+  if (evidence === "保存中") {
+    f.row.finalizingTargetStatus = "cancelled";
+    f.row.finalizingTargetReason = "user_stop";
+  }
+  if (evidence === "保存済み") f.persistence.assistantMessageComplete = true;
+  if (evidence === "質問待ち")
+    f.row.pending = {
+      interactionId: "question",
+      version: 1,
+      kind: "user_question",
+    };
+  await expect(f.resume()).resolves.toEqual({
+    status: "not_resumable",
+  });
+  expect(f.backend.agentRunClaim).not.toHaveBeenCalled();
+  expect(f.tokens.has("other")).toBe(true);
+});
 
 it.each(["trial_expired", "revoked"])(
   "Native の確定状態 %s は block detail だけを記録する",
@@ -961,6 +1001,25 @@ it("ack 前の応答・確定通知で引き渡し期限を飛ばせない", asy
       toolUses: [],
     }),
   ).resolves.toBe("failed");
+  await expect(
+    f.recorder.recordCheckpointCut(
+      {
+        senderId: f.sender.id,
+        projectId: request.projectId,
+        operationId: request.operationId,
+      },
+      {
+        kind: "tool_result",
+        toolUseId: "tool",
+        content: "早着した結果",
+        summary: "",
+        isError: false,
+        tokensUsed: 0,
+      },
+    ),
+  ).resolves.toBe("unrecorded");
+  expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+  expect(f.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
   await expect(
     f.notify("finalizing", {
       assistantMessageId: "assistant",

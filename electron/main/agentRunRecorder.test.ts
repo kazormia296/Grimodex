@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import type {
+  AgentRunCheckpointCounters,
+  AgentRunCheckpointCut,
+} from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
@@ -683,6 +687,404 @@ describe("応答直後のチェックポイント", () => {
         expectedStatus: "waiting_user",
         reason: "checkpoint_write_failed",
       });
+    },
+  );
+});
+
+describe("応答後の途中経過のチェックポイント", () => {
+  const batch = {
+    ...response,
+    toolUses: [
+      { id: "ask", name: "ask_user", input: {} },
+      { id: "search", name: "search_events", input: {} },
+      { id: "ask-next", name: "ask_user", input: {} },
+    ],
+  };
+  const question = {
+    kind: "question",
+    toolUseId: "ask",
+    spec: {
+      questions: [
+        { question: "質問", kind: "text", options: [], allowFreeText: true },
+      ],
+    },
+  } satisfies AgentRunCheckpointCut;
+  const answer = {
+    kind: "tool_result",
+    toolUseId: "ask",
+    content: "回答\ud800",
+    summary: "要約\udc00",
+    isError: false,
+    tokensUsed: 3,
+  } satisfies AgentRunCheckpointCut;
+  const search = {
+    ...answer,
+    toolUseId: "search",
+    content: JSON.stringify({
+      chronicleIr: {
+        items: [{ statement: "非保存の記述", quote: "非保存の引用" }],
+      },
+    }),
+    summary: "1 件",
+  };
+  const counters: AgentRunCheckpointCounters = {
+    totalCalls: 2,
+    userQuestionCalls: 3,
+    totalTokens: 10,
+    limitMessageInserted: true,
+    limitReason: "limit_calls",
+    research: { callCount: 5 },
+    uiOperations: { attempts: 6 },
+    ir: { calls: 7, chars: 8 },
+    tokensIn: 9,
+    tokensOut: 10,
+    cost: 11,
+  };
+  const count = (
+    changes: Partial<AgentRunCheckpointCounters> = {},
+  ): AgentRunCheckpointCut => ({
+    kind: "counters",
+    counters: { ...counters, ...changes },
+  });
+
+  async function startBatch() {
+    const f = fixture();
+    await f.recorder.start(checkpointTurn);
+    expect(await f.recorder.recordResponse(batch)).toBe("recorded");
+    return f;
+  }
+
+  it("W1 と同じ列で質問、回答、結果、計数を書き、再送では step を進めない", async () => {
+    const { recorder, backend } = fixture();
+    const w1 = defer();
+    backend.agentRunWriteCheckpoint.mockImplementationOnce(async () => {
+      await w1.promise;
+      return "null";
+    });
+    await recorder.start(checkpointTurn);
+    const recording = recorder.recordResponse(batch);
+    await vi.waitFor(() =>
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce(),
+    );
+    const pending = recorder.recordCheckpointCut(turn, question);
+    w1.release();
+    expect(await recording).toBe("recorded");
+    expect(await pending).toBe("recorded");
+    for (const cut of [
+      question,
+      {
+        ...question,
+        spec: {
+          questions: [{ ...question.spec.questions[0], header: undefined }],
+        },
+      },
+      search,
+      search,
+      answer,
+      answer,
+      question,
+      { ...answer, toolUseId: "ask-next" },
+      count(),
+    ]) {
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+    }
+    const writes = backend.agentRunWriteCheckpoint.mock.calls.map(
+      ([write]) => write,
+    );
+    expect(writes).toMatchObject([
+      { step: 2, checkpoint: { phase: "batch", question: null } },
+      {
+        step: 3,
+        checkpoint: {
+          phase: "question",
+          question: { toolUseId: question.toolUseId, spec: question.spec },
+        },
+      },
+      {
+        step: 4,
+        checkpoint: {
+          phase: "question",
+          question: { toolUseId: question.toolUseId, spec: question.spec },
+        },
+      },
+      { step: 5, checkpoint: { phase: "batch", question: null } },
+      { step: 6, checkpoint: { phase: "batch", question: null } },
+      {
+        step: 7,
+        checkpoint: {
+          phase: "awaiting_response",
+          question: null,
+          counters,
+          conversation: [
+            {
+              toolUseIds: ["ask", "search", "ask-next"],
+              results: [
+                {
+                  toolUseId: "search",
+                  contentOmitted: true,
+                  summary: "1 件",
+                  isError: false,
+                  tokensUsed: 3,
+                },
+                {
+                  toolUseId: "ask",
+                  content: "回答�",
+                  summary: "要約�",
+                  isError: false,
+                  tokensUsed: 3,
+                },
+                { toolUseId: "ask-next", content: "回答�" },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+    const payload = JSON.stringify(writes);
+    expect(payload).not.toContain("非保存の記述");
+    expect(payload).not.toContain("非保存の引用");
+    expect(payload).not.toContain("chronicleIr");
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it("次の応答で質問を消し、終端の計数を保存しても phase を維持する", async () => {
+    const { recorder, backend } = await startBatch();
+    expect(await recorder.recordCheckpointCut(turn, question)).toBe("recorded");
+    expect(
+      await recorder.recordResponse({
+        ...batch,
+        executionId: "last",
+        toolUses: [],
+      }),
+    ).toBe("recorded");
+    expect(await recorder.recordCheckpointCut(turn, count())).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step: 5,
+        checkpoint: expect.objectContaining({
+          phase: "terminal",
+          question: null,
+          counters,
+        }),
+      }),
+    );
+  });
+
+  const otherQuestion: AgentRunCheckpointCut = {
+    ...question,
+    spec: {
+      questions: [{ ...question.spec.questions[0], question: "別の質問" }],
+    },
+  };
+  it.each([
+    ["未知の結果 ID", [], { ...answer, toolUseId: "unknown" }],
+    ["内容が違う結果の再送", [answer], { ...answer, content: "別の回答" }],
+    [
+      "省いた本文が違う結果の再送",
+      [search],
+      { ...search, content: "別の本文" },
+    ],
+    ["未知の質問 ID", [], { ...question, toolUseId: "unknown" }],
+    ["質問を出さない tool", [], { ...question, toolUseId: "search" }],
+    ["別の質問", [question], { ...question, toolUseId: "ask-next" }],
+    ["同じ ID に異なる質問", [question], otherQuestion],
+    ["そろわない結果", [answer, search], count()],
+    [
+      "byte 上限を超えた結果",
+      [],
+      {
+        ...answer,
+        content: "x".repeat(
+          deriveCheckpointByteCap(checkpointTurn.w0.limits.tokenBudget),
+        ),
+      },
+    ],
+  ] as const)(
+    "%s では再開不可を記録し、後続の checkpoint を書かない",
+    async (_name, previous, cut) => {
+      const { recorder, backend } = await startBatch();
+      for (const item of previous) {
+        expect(await recorder.recordCheckpointCut(turn, item)).toBe("recorded");
+      }
+      backend.agentRunWriteCheckpoint.mockClear();
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+        runId: "run-1",
+        expectedStatus: "running",
+        reason: "checkpoint_write_failed",
+      });
+      expect(await recorder.recordCheckpointCut(turn, answer)).toBe(
+        "unrecorded",
+      );
+      expect(
+        await recorder.recordResponse({
+          ...batch,
+          executionId: "last",
+          toolUses: [],
+        }),
+      ).toBe("recorded");
+      expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["totalCalls", { totalCalls: 1 }],
+    ["userQuestionCalls", { userQuestionCalls: 2 }],
+    ["totalTokens", { totalTokens: 9 }],
+    ["limitMessageInserted", { limitMessageInserted: false }],
+    ["limitReason", { limitReason: null }],
+    ["research.callCount", { research: { callCount: 4 } }],
+    ["uiOperations.attempts", { uiOperations: { attempts: 5 } }],
+    ["ir.calls", { ir: { ...counters.ir, calls: 6 } }],
+    ["ir.chars", { ir: { ...counters.ir, chars: 7 } }],
+    ["tokensIn", { tokensIn: null }],
+    ["tokensOut", { tokensOut: 9 }],
+    ["cost", { cost: 10 }],
+  ] satisfies [string, Partial<AgentRunCheckpointCounters>][])(
+    "%s が減った計数は書かない",
+    async (_name, changes) => {
+      const { recorder, backend } = await startBatch();
+      for (const cut of [
+        answer,
+        search,
+        { ...answer, toolUseId: "ask-next" },
+        count(),
+      ]) {
+        expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+      }
+      backend.agentRunWriteCheckpoint.mockClear();
+      expect(await recorder.recordCheckpointCut(turn, count(changes))).toBe(
+        "recorded",
+      );
+      expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([{ totalCalls: 0 }, { userQuestionCalls: 1 }])(
+    "前の応答も含めた tool_use の数を下回る計数は書かない（%j）",
+    async (changes) => {
+      const { backend, recorder } = await startBatch();
+      for (const cut of [
+        answer,
+        search,
+        { ...answer, toolUseId: "ask-next" },
+      ]) {
+        expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+      }
+      expect(
+        await recorder.recordResponse({
+          ...batch,
+          executionId: "last",
+          toolUses: [],
+        }),
+      ).toBe("recorded");
+      backend.agentRunWriteCheckpoint.mockClear();
+      expect(await recorder.recordCheckpointCut(turn, count(changes))).toBe(
+        "recorded",
+      );
+      expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ["前の応答", "search"],
+    ["名前が曖昧な呼出し", "read"],
+  ])("%s の ID への本文は保存しない", async (_name, toolUseId) => {
+    const { recorder, backend } = await startBatch();
+    expect(
+      await recorder.recordResponse({
+        ...batch,
+        executionId: "next",
+        toolUses: [
+          { id: "read", name: "search_events", input: {} },
+          { id: "read", name: "get_scene", input: {} },
+        ],
+      }),
+    ).toBe("marked_not_resumable");
+    backend.agentRunMarkNotResumable.mockClear();
+    backend.agentRunWriteCheckpoint.mockClear();
+    expect(
+      await recorder.recordCheckpointCut(turn, { ...search, toolUseId }),
+    ).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    expect(backend.agentRunMarkNotResumable).toHaveBeenCalledExactlyOnceWith({
+      runId: "run-1",
+      expectedStatus: "running",
+      reason: "checkpoint_write_failed",
+    });
+  });
+
+  it("列に入った後で静止が始まれば、途中経過は書かない", async () => {
+    const { recorder, backend } = fixture();
+    const w1 = defer();
+    backend.agentRunWriteCheckpoint.mockImplementationOnce(async () => {
+      await w1.promise;
+      return "null";
+    });
+    await recorder.start(checkpointTurn);
+    const recording = recorder.recordResponse(batch);
+    await vi.waitFor(() =>
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce(),
+    );
+    const pending = recorder.recordCheckpointCut(turn, question);
+    const quiescing = recorder.quiesce();
+    w1.release();
+    expect(await recording).toBe("recorded");
+    expect(await pending).toBe("unrecorded");
+    await quiescing;
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["旗が閉じた", "not_recording"],
+    ["静止中", "unrecorded"],
+    ["Run がない", "unrecorded"],
+    ["project が違う", "unrecorded"],
+    ["終端済み", "unrecorded"],
+    ["checkpoint がない", "unrecorded"],
+  ] as const)("%s ときは Native に触れない", async (scenario, expected) => {
+    const { backend, recorder, disable } = fixture();
+    if (scenario !== "Run がない")
+      await recorder.start(
+        scenario === "checkpoint がない" ? turn : checkpointTurn,
+      );
+    if (scenario === "終端済み")
+      await recorder.finishWithoutMessages(turn, "user_stop");
+    if (scenario === "静止中") await recorder.quiesce();
+    if (scenario === "旗が閉じた") disable();
+    for (const method of Object.values(backend)) method.mockClear();
+    const key =
+      scenario === "project が違う" ? { ...turn, projectId: "other" } : turn;
+    expect(await recorder.recordCheckpointCut(key, question)).toBe(expected);
+    for (const method of Object.values(backend))
+      expect(method).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["AGENT_RUN_CHECKPOINT_CANCELLED", false, false],
+    ["AGENT_RUN_TERMINAL", false, false],
+    ["WORKSPACE_SWITCHING: private path", false, false],
+    ["AGENT_RUN_VERSION_OR_STATUS_MISMATCH", true, true],
+    ["AGENT_RUN_CHECKPOINT_STEP_MISMATCH", true, true],
+    ["AGENT_RUN_VERSION_OR_STATUS_MISMATCH", true, false, "interrupted"],
+    ["private Native failure", false, true],
+  ] as const)(
+    "途中経過の Native エラー %s は W1 と同じ扱いにする（照合 %s、印 %s、状態 %s）",
+    async (code, read, mark, status?: AgentRunState["status"]) => {
+      const { recorder, backend, rows, warn } = await startBatch();
+      rows.set("run-1", { ...rows.get("run-1")!, status: status ?? "running" });
+      backend.agentRunWriteCheckpoint.mockRejectedValueOnce(new Error(code));
+      expect(await recorder.recordCheckpointCut(turn, answer)).toBe("recorded");
+      expect(backend.agentRunGetStatus).toHaveBeenCalledTimes(Number(read));
+      expect(backend.agentRunMarkNotResumable).toHaveBeenCalledTimes(
+        Number(mark),
+      );
+      // W1 と同じく runId とコードだけを残し、Native の文言や本文は出さない。
+      for (const [line] of warn.mock.calls)
+        expect(line).toMatch(/^run-1 [A-Z_]+$/u);
     },
   );
 });
