@@ -181,6 +181,8 @@ pub enum SessionWorkError {
     InvalidInput,
     #[error("conflict")]
     Conflict,
+    #[error("receipt-missing")]
+    ReceiptMissing,
     #[error(transparent)]
     Database(anyhow::Error),
 }

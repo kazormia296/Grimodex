@@ -101,7 +101,7 @@ pub fn add_tasks(
         require_session(tx, project_id, chat_session_id)?;
         let mut existing = 0;
         let mut lookup = tx.prepare(
-            "SELECT t.project_id, p.chat_session_id, t.title, t.criterion
+            "SELECT t.project_id, p.chat_session_id, t.title, t.criterion, t.expects_write
              FROM session_work_tasks t
              LEFT JOIN session_work_plans p ON p.plan_id = t.plan_id AND p.project_id = t.project_id
              WHERE t.task_id = ?1",
@@ -114,13 +114,15 @@ pub fn add_tasks(
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, Option<String>>(3)?,
+                        row.get::<_, bool>(4)?,
                     ))
                 })
                 .optional()?;
-            if let Some((project, session, title, criterion)) = row {
+            if let Some((project, session, title, criterion, expects_write)) = row {
                 if project != project_id
                     || session.as_deref() != Some(chat_session_id)
                     || title != task.title
+                    || (task.expects_write && !expects_write)
                     || criterion.as_deref().filter(|text| !text.is_empty())
                         != task.criterion.filter(|text| !text.is_empty())
                 {
@@ -161,7 +163,13 @@ pub fn add_tasks(
                 require_plan(tx, project_id, plan_id)?
             }
         };
-        let position = append_position(tx, &plan, tasks.len())?;
+        let (count, last) = task_count_and_last_position(tx, &plan)?;
+        if tasks.len() > MAX_TASKS.saturating_sub(count)
+            || last.checked_add(tasks.len() as i64).is_none()
+        {
+            return Err(SessionWorkError::Limit);
+        }
+        let position = last + 1;
         let mut insert = tx.prepare(
             "INSERT INTO session_work_tasks
                (task_id, plan_id, project_id, position, title, criterion, expects_write, status)
@@ -182,7 +190,7 @@ pub fn add_tasks(
     })
 }
 
-fn append_position(tx: &Transaction<'_>, plan: &SessionPlan, added: usize) -> Result<i64> {
+fn task_count_and_last_position(tx: &Transaction<'_>, plan: &SessionPlan) -> Result<(usize, i64)> {
     let (count, last): (i64, i64) = tx.query_row(
         "SELECT count(*), coalesce(max(position), -1)
          FROM session_work_tasks WHERE plan_id = ?1 AND project_id = ?2",
@@ -190,10 +198,7 @@ fn append_position(tx: &Transaction<'_>, plan: &SessionPlan, added: usize) -> Re
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let count = usize::try_from(count).map_err(|_| SessionWorkError::Limit)?;
-    if added > MAX_TASKS.saturating_sub(count) || last.checked_add(added as i64).is_none() {
-        return Err(SessionWorkError::Limit);
-    }
-    Ok(last + 1)
+    Ok((count, last))
 }
 
 pub fn reorder_tasks(
@@ -212,7 +217,6 @@ pub fn reorder_tasks(
         let plan = require_plan(tx, project_id, plan_id)?;
         require_plan_chat(&plan, chat_session_id)?;
         require_active(&plan)?;
-        check_version(expected_plan_version, plan.version)?;
         let mut stmt = tx.prepare(
             "SELECT task_id FROM session_work_tasks WHERE plan_id = ?1 AND project_id = ?2
              ORDER BY position, task_id",
@@ -220,19 +224,21 @@ pub fn reorder_tasks(
         let current = stmt
             .query_map(params![plan_id, project_id], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if expected_plan_version <= plan.version
+            && current
+                .iter()
+                .map(String::as_str)
+                .eq(task_ids.iter().copied())
+        {
+            return Ok(());
+        }
+        check_version(expected_plan_version, plan.version)?;
         let ids: HashSet<_> = task_ids.iter().copied().collect();
         if ids.len() != task_ids.len()
             || ids.len() != current.len()
             || current.iter().any(|id| !ids.contains(id.as_str()))
         {
             return Err(SessionWorkError::InvalidInput);
-        }
-        if current
-            .iter()
-            .map(String::as_str)
-            .eq(task_ids.iter().copied())
-        {
-            return Ok(());
         }
 
         let mut update = tx.prepare(
@@ -523,7 +529,8 @@ fn reopen_task(
     status_reason: Option<&str>,
 ) -> Result<()> {
     if let Some(target) = active_plan(tx, &plan.project_id, &plan.chat_session_id)? {
-        let position = append_position(tx, &target, 1)?;
+        let (_, last) = task_count_and_last_position(tx, &target)?;
+        let position = last.checked_add(1).ok_or(SessionWorkError::Limit)?;
         tx.execute(
             "UPDATE session_work_tasks
              SET plan_id = ?1, position = ?2, status = 'ready', status_reason = ?3, done_by = NULL,

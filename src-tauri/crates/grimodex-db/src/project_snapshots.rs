@@ -3593,17 +3593,19 @@ mod tests {
             }],
         )
         .unwrap();
-        main_record_task_link(
-            &db,
-            "p1",
-            "session-work",
-            "task",
-            LinkKind::ToolCall,
-            "reference",
-            Some(ToolEffect::Mutate),
-            Some(LinkOutcome::Confirmed),
-        )
-        .unwrap();
+        for outcome in [LinkOutcome::Pending, LinkOutcome::Confirmed] {
+            main_record_task_link(
+                &db,
+                "p1",
+                "session-work",
+                "task",
+                LinkKind::ToolCall,
+                "reference",
+                Some(ToolEffect::Mutate),
+                Some(outcome),
+            )
+            .unwrap();
+        }
         let before = list_project_plans(&db, "p1").unwrap();
         assert_eq!(before[0].tasks[0].links.len(), 1);
 

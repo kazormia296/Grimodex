@@ -7,7 +7,7 @@ use super::write::{
 };
 use super::{
     evidence_from_links, is_valid_effect_outcome, transition, DoneBy, LinkKind, LinkOutcome,
-    PlanStatus, Result, SessionTask, SessionWorkError, ToolEffect, TransitionActor,
+    PlanStatus, Result, SessionPlan, SessionTask, SessionWorkError, ToolEffect, TransitionActor,
     WorkTaskCompletionEvidence, WorkTaskStatus,
 };
 use crate::Database;
@@ -44,7 +44,7 @@ pub fn main_record_task_link(
         return Err(SessionWorkError::InvalidInput);
     }
     immediate(db, |tx| {
-        let (task, plan) = require_task_and_plan(tx, project_id, task_id)?;
+        let (mut task, plan) = require_task_and_plan(tx, project_id, task_id)?;
         require_plan_chat(&plan, chat_session_id)?;
         if let Some((stored_effect, stored_outcome)) = find_link(tx, task_id, kind, ref_id)? {
             if stored_effect.as_deref() != effect_value {
@@ -61,6 +61,13 @@ pub fn main_record_task_link(
                 return Ok(LinkRecord::Unchanged);
             }
         } else {
+            if matches!(
+                effect,
+                Some(ToolEffect::Stage | ToolEffect::Mutate | ToolEffect::Destructive)
+            ) && matches!(outcome, Some(LinkOutcome::Confirmed | LinkOutcome::Applied))
+            {
+                return Err(SessionWorkError::ReceiptMissing);
+            }
             require_active(&plan)?;
             if is_finished(task.status) {
                 return Err(SessionWorkError::TaskFinished);
@@ -100,6 +107,10 @@ pub fn main_record_task_link(
             && !task.expects_write
         {
             raise_expects_write(tx, &task)?;
+            task.expects_write = true;
+        }
+        if outcome.is_some() {
+            complete_review_if_eligible(tx, &task, &plan)?;
         }
         Ok(LinkRecord::Recorded)
     })
@@ -129,21 +140,29 @@ pub fn main_complete_applied_proposal(
             Some(LinkOutcome::Applied),
         )?;
 
-        if plan.status == PlanStatus::Active
-            && task.status == WorkTaskStatus::Review
-            && completion_evidence(tx, task_id)?.permits_main_completion(&task)
-        {
-            finish_task(
-                tx,
-                &task,
-                &plan,
-                WorkTaskStatus::Done,
-                None,
-                Some(DoneBy::Main),
-            )?;
-        }
-        Ok(())
+        complete_review_if_eligible(tx, &task, &plan)
     })
+}
+
+fn complete_review_if_eligible(
+    tx: &Transaction<'_>,
+    task: &SessionTask,
+    plan: &SessionPlan,
+) -> Result<()> {
+    if plan.status == PlanStatus::Active
+        && task.status == WorkTaskStatus::Review
+        && completion_evidence(tx, &task.task_id)?.permits_main_completion(task)
+    {
+        finish_task(
+            tx,
+            task,
+            plan,
+            WorkTaskStatus::Done,
+            None,
+            Some(DoneBy::Main),
+        )?;
+    }
+    Ok(())
 }
 
 fn find_link(
@@ -170,7 +189,7 @@ fn update_outcome(
     stored: Option<&str>,
     outcome: Option<LinkOutcome>,
 ) -> Result<bool> {
-    use LinkOutcome::{Applied, Confirmed, Failed, Rejected};
+    use LinkOutcome::{Applied, Confirmed, Failed, Pending, PendingApproval, Proposed, Rejected};
 
     let next = outcome.map(LinkOutcome::as_str);
     if outcome.is_none() || stored == next {
@@ -180,7 +199,7 @@ fn update_outcome(
         stored.and_then(LinkOutcome::parse),
         Some(Confirmed | Rejected | Failed | Applied)
     ) {
-        if outcome == Some(LinkOutcome::Pending) {
+        if matches!(outcome, Some(Pending | PendingApproval | Proposed)) {
             return Ok(false);
         }
         return Err(SessionWorkError::Conflict);

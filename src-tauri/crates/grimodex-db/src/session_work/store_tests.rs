@@ -73,6 +73,32 @@ fn record(
 }
 
 #[test]
+fn add_tasks_replay_cannot_raise_write_expectation() {
+    let db = fixture();
+    add(&db, &["a", "b"]);
+    let initial = active(&db);
+    assert!(matches!(
+        add_tasks(
+            &db,
+            PROJECT,
+            CHAT,
+            PLAN,
+            &[NewTask {
+                expects_write: true,
+                ..new_task("a")
+            }],
+        ),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(active(&db), initial);
+
+    agent_raise_expects_write(&db, PROJECT, CHAT, "a", 0).unwrap();
+    let raised = active(&db);
+    add_tasks(&db, PROJECT, CHAT, PLAN, &[new_task("a")]).unwrap();
+    assert_eq!(active(&db), raised);
+}
+
+#[test]
 fn agent_cannot_remove_a_condition_or_cancel_restricted_tasks() {
     let db = fixture();
     add_tasks(
@@ -278,12 +304,16 @@ fn recorded_final_link_outcomes_ignore_replays_and_reject_conflicting_outcomes()
         let ref_id = terminal.as_str();
         if terminal == Outcome::Applied {
             record(&db, "task", ref_id, effect, Outcome::Proposed).unwrap();
-            main_complete_applied_proposal(&db, PROJECT, "task", ref_id).unwrap();
-        } else {
-            record(&db, "task", ref_id, effect, terminal).unwrap();
+        } else if terminal == Outcome::Confirmed {
+            record(&db, "task", ref_id, effect, Outcome::Pending).unwrap();
         }
+        record(&db, "task", ref_id, effect, terminal).unwrap();
         let before = active(&db);
-        for outcome in [None, Some(Outcome::Pending)] {
+        let mut replays = vec![None, Some(Outcome::Pending), Some(Outcome::PendingApproval)];
+        if effect == Effect::Stage {
+            replays.push(Some(Outcome::Proposed));
+        }
+        for outcome in replays {
             assert_eq!(
                 main_record_task_link(
                     &db,
@@ -385,6 +415,70 @@ fn only_main_completes_review_after_all_proposals_are_resolved() {
 }
 
 #[test]
+fn recording_a_rejected_proposal_completes_review_after_another_was_applied() {
+    let db = fixture();
+    add(&db, &["task"]);
+    for ref_id in ["x", "y"] {
+        record(&db, "task", ref_id, Effect::Stage, Outcome::Proposed).unwrap();
+    }
+    agent_set_task_status(&db, PROJECT, CHAT, "task", 0, Status::Review, None).unwrap();
+    main_complete_applied_proposal(&db, PROJECT, "task", "x").unwrap();
+    assert_eq!(active(&db).tasks[0].status, Status::Review);
+
+    assert_eq!(
+        record(&db, "task", "y", Effect::Stage, Outcome::Rejected).unwrap(),
+        LinkRecord::Recorded
+    );
+    let plan = stored_plan(&db, PLAN);
+    assert_eq!(plan.status, PlanStatus::Closed);
+    assert_eq!(plan.tasks[0].status, Status::Done);
+    assert_eq!(plan.tasks[0].done_by, Some(DoneBy::Main));
+    assert_eq!(
+        plan.tasks[0].links[1].outcome,
+        Some(StoredLinkValue::Known(Outcome::Rejected))
+    );
+}
+
+#[test]
+fn write_success_requires_a_receipt_for_the_current_task() {
+    let db = fixture();
+    add(&db, &["a"]);
+    record(&db, "a", "write", Effect::Mutate, Outcome::Pending).unwrap();
+    author_delete_task(&db, PROJECT, CHAT, "a", 1).unwrap();
+    add_tasks(
+        &db,
+        PROJECT,
+        CHAT,
+        "replacement-plan",
+        &[NewTask {
+            expects_write: true,
+            ..new_task("a")
+        }],
+    )
+    .unwrap();
+    let before = active(&db);
+    assert!(before.tasks[0].links.is_empty());
+    let error = record(&db, "a", "write", Effect::Mutate, Outcome::Confirmed).unwrap_err();
+    assert!(matches!(error, Error::ReceiptMissing));
+    assert_eq!(error.to_string(), "receipt-missing");
+    assert_eq!(active(&db), before);
+    assert!(matches!(
+        agent_set_task_status(&db, PROJECT, CHAT, "a", 0, Status::Done, None),
+        Err(Error::Transition(Rejection::WriteNotConfirmed))
+    ));
+    for (effect, outcome) in [
+        (Effect::Stage, Outcome::Applied),
+        (Effect::Destructive, Outcome::Confirmed),
+    ] {
+        assert!(matches!(
+            record(&db, "a", "unlinked", effect, outcome),
+            Err(Error::ReceiptMissing)
+        ));
+    }
+    assert_eq!(active(&db), before);
+}
+
+#[test]
 fn read_and_non_tool_links_share_a_cap_and_do_not_affect_completion_or_versions() {
     let db = fixture();
     add(&db, &["task"]);
@@ -455,9 +549,11 @@ fn completion_link_cap_blocks_agent_and_main_but_allows_authors() {
     for index in 0..499 {
         let id = format!("write-{index}");
         for task in ["agent", "main"] {
+            record(&db, task, &id, Effect::Mutate, Outcome::Pending).unwrap();
             record(&db, task, &id, Effect::Mutate, Outcome::Confirmed).unwrap();
         }
     }
+    record(&db, "agent", "last", Effect::Destructive, Outcome::Pending).unwrap();
     record(
         &db,
         "agent",
@@ -639,8 +735,14 @@ fn ownership_replays_and_ordered_updates_use_the_saved_versions() {
             .collect::<Vec<_>>(),
         [("c", 0, 1), ("b", 1, 0), ("a", 2, 1)]
     );
+    reorder_tasks(&db, PROJECT, CHAT, PLAN, 1, &["c", "b", "a"]).unwrap();
+    assert_eq!(active(&db), reordered);
     reorder_tasks(&db, PROJECT, CHAT, PLAN, 2, &["c", "b", "a"]).unwrap();
     assert_eq!(active(&db), reordered);
+    assert!(matches!(
+        reorder_tasks(&db, PROJECT, CHAT, PLAN, 3, &["c", "b", "a"]),
+        Err(Error::VersionConflict { current_version: 2 })
+    ));
 
     agent_set_task_status(
         &db,
@@ -696,17 +798,19 @@ fn ownership_replays_and_ordered_updates_use_the_saved_versions() {
     assert_eq!(appended.version, 3);
     assert_eq!(appended.tasks[3].position, 3);
     assert_eq!(appended.tasks[3].criterion, None);
-    add_tasks(
-        &db,
-        PROJECT,
-        CHAT,
-        PLAN,
-        &[NewTask {
-            expects_write: true,
-            ..new_task("last")
-        }],
-    )
-    .unwrap();
+    assert!(matches!(
+        add_tasks(
+            &db,
+            PROJECT,
+            CHAT,
+            PLAN,
+            &[NewTask {
+                expects_write: true,
+                ..new_task("last")
+            }],
+        ),
+        Err(Error::Conflict)
+    ));
     assert_eq!(active(&db), appended);
 }
 
@@ -826,6 +930,32 @@ fn plans_close_automatically_and_authors_can_reopen_or_move_finished_tasks() {
     assert_eq!(empty.version, 4);
     assert_eq!(empty.status, PlanStatus::Closed);
     assert!(empty.tasks.is_empty());
+}
+
+#[test]
+fn author_can_move_a_finished_task_into_a_full_active_plan() {
+    let db = fixture();
+    add(&db, &["a"]);
+    agent_set_task_status(&db, PROJECT, CHAT, "a", 0, Status::Done, None).unwrap();
+    assert_eq!(stored_plan(&db, PLAN).status, PlanStatus::Closed);
+
+    let ids: Vec<_> = (0..50).map(|index| format!("task-{index}")).collect();
+    let tasks: Vec<_> = ids.iter().map(|id| new_task(id)).collect();
+    add_tasks(&db, PROJECT, CHAT, "full-plan", &tasks).unwrap();
+    assert_eq!(active(&db).tasks.len(), 50);
+
+    author_set_task_status(&db, PROJECT, CHAT, "a", 1, Status::Ready, None).unwrap();
+    let reopened = active(&db);
+    assert_eq!(reopened.plan_id, "full-plan");
+    assert_eq!(reopened.tasks.len(), 51);
+    assert_eq!(reopened.tasks[50].task_id, "a");
+    assert_eq!(reopened.tasks[50].status, Status::Ready);
+    assert!(stored_plan(&db, PLAN).tasks.is_empty());
+    assert!(matches!(
+        add_tasks(&db, PROJECT, CHAT, "full-plan", &[new_task("extra")]),
+        Err(Error::Limit)
+    ));
+    assert_eq!(active(&db), reopened);
 }
 
 #[test]
@@ -1005,6 +1135,16 @@ fn untrusted_deletes_are_denied_before_typed_deletes_on_the_same_connection() {
     for task in ["delete-task", "delete-plan"] {
         record(&db, task, "reference", Effect::Read, Outcome::Confirmed).unwrap();
     }
+    let link_count = |task_id: &str| {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*) FROM session_work_task_links WHERE task_id = ?1",
+                [task_id],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+    };
     author_close_plan(&db, PROJECT, CHAT, PLAN, 1).unwrap();
     let before = stored_plan(&db, PLAN);
     for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
@@ -1031,11 +1171,15 @@ fn untrusted_deletes_are_denied_before_typed_deletes_on_the_same_connection() {
         author_delete_plan(&db, PROJECT, CHAT, PLAN, 1),
         Err(Error::VersionConflict { current_version: 2 })
     ));
+    assert_eq!(link_count("delete-task"), 1);
     author_delete_task(&db, PROJECT, CHAT, "delete-task", 0).unwrap();
+    assert_eq!(link_count("delete-task"), 0);
     let remaining = stored_plan(&db, PLAN);
     assert_eq!(remaining.tasks.len(), 1);
     assert_eq!(remaining.tasks[0].task_id, "delete-plan");
     assert_eq!(remaining.version, 3);
+    assert_eq!(link_count("delete-plan"), 1);
     author_delete_plan(&db, PROJECT, CHAT, PLAN, 3).unwrap();
+    assert_eq!(link_count("delete-plan"), 0);
     assert!(list_project_plans(&db, PROJECT).unwrap().is_empty());
 }
