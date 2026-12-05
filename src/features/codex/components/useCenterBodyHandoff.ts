@@ -22,7 +22,7 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 export type CodexCenterState = "none" | "preparing" | "mounted";
 
 interface Options {
-  /** 項目の種類。断片には広い表示の中央が無い（center は常に none）。 */
+  /** 項目の種類。断片と年表には広い表示の中央が無い（center は常に none）。 */
   kind?: CenterBodyKind;
   entryId: string;
   center: CodexCenterState;
@@ -50,6 +50,7 @@ function countConflicts(
 const LOAD_FAILED_KEY = {
   codex: "codex.store.loadFailed",
   snippet: "snippets.store.loadFailed",
+  "chronicle-event": "chronicle.detail.loadFailed",
 } as const;
 
 /**

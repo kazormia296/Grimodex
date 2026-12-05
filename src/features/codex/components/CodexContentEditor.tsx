@@ -14,6 +14,7 @@ import { CodexPopover } from "@/features/editor/CodexPopover";
 import {
   isCenterBodyClaimed,
   subscribeCenterBodyClaims,
+  type CenterBodyKind,
 } from "@/features/editor/centerBodyClaims";
 import { useTrashBinCapture } from "@/features/editor/useTrashBinCapture";
 import {
@@ -72,10 +73,12 @@ interface CodexContentEditorProps {
   /** 中央がこの本文を持つ間は、保存・写し・ゴミ箱の挿入先の登録をしない。 */
   writeBlocked?: boolean;
   /**
-   * 本文の欄だけが渡す。タブの中央がこの Codex 項目を持つと登録した時点で、
+   * 本文の欄だけが渡す。タブの中央がこの項目を持つと登録した時点で、
    * 再描画を待たずに入力と保存を止める。
    */
   centerClaimEntryId?: string;
+  /** `centerClaimEntryId` の項目の種類。 */
+  centerClaimKind?: CenterBodyKind;
   /**
    * 中央の記法に対応しない素の欄（カスタム詳細の欄と調査メモ）。中央の本文が入る経路が
    * 無いので、拡張と本文の読み方を StarterKit と帰属だけのままにする。
@@ -126,6 +129,7 @@ export function CodexContentEditor({
   basic = false,
   writeBlocked = false,
   centerClaimEntryId,
+  centerClaimKind = "codex",
 }: CodexContentEditorProps) {
   const readContent = basic ? readBasicContent : readDetailContent;
   const isCodexEntry = entryKind === "codex";
@@ -151,11 +155,13 @@ export function CodexContentEditor({
   writeBlockedRef.current = writeBlocked;
   const claimEntryIdRef = useRef(centerClaimEntryId);
   claimEntryIdRef.current = centerClaimEntryId;
+  const claimKindRef = useRef(centerClaimKind);
+  claimKindRef.current = centerClaimKind;
   /** 描画の値と、再描画の前の登録の両方を見る。 */
   const isWriteBlockedNow = () =>
     writeBlockedRef.current ||
     (claimEntryIdRef.current !== undefined &&
-      isCenterBodyClaimed("codex", claimEntryIdRef.current));
+      isCenterBodyClaimed(claimKindRef.current, claimEntryIdRef.current));
 
   const spellCheck = useSettingsStore((s) =>
     s.getBoolean("editor.spellCheck", false),
@@ -267,12 +273,12 @@ export function CodexContentEditor({
     return subscribeCenterBodyClaims(() => {
       if (
         !editor.isDestroyed &&
-        isCenterBodyClaimed("codex", centerClaimEntryId)
+        isCenterBodyClaimed(centerClaimKind, centerClaimEntryId)
       ) {
         editor.setEditable(false, false);
       }
     });
-  }, [editor, centerClaimEntryId]);
+  }, [editor, centerClaimEntryId, centerClaimKind]);
   useCodexHighlight(editor, {
     excludeEntryIds: entryId ? [entryId] : [],
     skipMatchedIds: true,

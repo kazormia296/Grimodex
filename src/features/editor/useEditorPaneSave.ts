@@ -789,13 +789,14 @@ export function useEditorPaneSave({
     schedule();
   }, [mutationGate, schedule, splitLineage]);
 
-  // Codex パネルの中央（standalone）と Codex・断片のタブは、詳細欄の帯の選択も受ける。
+  // Codex パネルの中央（standalone）と Codex・断片・年表のタブは、詳細欄の帯の選択も受ける。
   useEffect(() => {
     if (!activeLoadedDocumentKey) return;
     if (
       phaseIdOverride === undefined &&
       activeLoadedDocumentKey.kind !== "codex" &&
-      activeLoadedDocumentKey.kind !== "snippet"
+      activeLoadedDocumentKey.kind !== "snippet" &&
+      activeLoadedDocumentKey.kind !== "chronicle-event"
     ) {
       return;
     }

@@ -52,6 +52,8 @@ vi.mock("./standaloneKeepMine", async (importOriginal) => {
 
 /** 項目の読みに、残り回数だけ古い行を返す。 */
 const oldEntry = vi.hoisted(() => ({ row: null as unknown, left: 0 }));
+/** 項目の読みを待たせる（再読み込みの途中を作る）。 */
+const reads = vi.hoisted(() => ({ hold: null as null | Promise<void> }));
 vi.mock("@/features/codex/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/features/codex/api")>();
   return {
@@ -60,6 +62,7 @@ vi.mock("@/features/codex/api", async (importOriginal) => {
       ...args: Parameters<typeof actual.getCodexEntry>
     ): ReturnType<typeof actual.getCodexEntry> => {
       const latest = await actual.getCodexEntry(...args);
+      if (reads.hold) await reads.hold;
       if (oldEntry.left === 0) return latest;
       oldEntry.left -= 1;
       return oldEntry.row as typeof latest;
@@ -123,7 +126,12 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import { claimCenterBody } from "./centerBodyClaims";
+import {
+  __resetAnnouncerForTest,
+  getAnnouncerState,
+} from "@/lib/a11y/announcer";
 import {
   isCenterBodyClaimed,
   subscribeCenterBodyClaims,
@@ -147,8 +155,10 @@ const h = Object.assign(paneMockState, {
   holdArrival: null as null | Promise<void>,
   /** 本文を運ぶ保存を失敗させる。 */
   failBody: false,
+  failField: null as null | string,
   /** この項目の本文を運ぶ保存だけを失敗させる。 */
   failBodyFor: null as null | string,
+  failPhase: false,
   saves: [] as Save[],
 });
 
@@ -215,6 +225,11 @@ function installBridge() {
         args?.payload?.operation === "phase.update" &&
         h.phase
       ) {
+        if (
+          h.failPhase ||
+          (h.failField !== null && args.payload[h.failField] !== undefined)
+        )
+          return { ok: false, error: "disk is full" };
         const arrival = h.holdArrival;
         h.holdArrival = null;
         if (arrival) await arrival;
@@ -246,7 +261,9 @@ function installBridge() {
           (k) => payload[k] !== undefined,
         );
         const failed =
-          (h.failBody || h.failBodyFor === id) && payload.content !== undefined;
+          ((h.failBody || h.failBodyFor === id) &&
+            payload.content !== undefined) ||
+          (h.failField !== null && payload[h.failField] !== undefined);
         const ok = !failed && base === version;
         h.saves.push({
           fields,
@@ -311,8 +328,10 @@ function seed(centralDelay = 600_000) {
   h.editors.length = 0;
   h.titles.length = 0;
   h.saves.length = 0;
+  reads.hold = null;
   h.toasts.length = 0;
   h.toastIds.length = 0;
+  __resetAnnouncerForTest();
   lifecycle.order.length = 0;
   const row = (id: string, body: string): Row => ({
     id,
@@ -352,7 +371,7 @@ function seed(centralDelay = 600_000) {
   return { a, b, key };
 }
 
-function CodexHost({ id }: { id: string }) {
+function CodexHost({ id, tab }: { id: string; tab?: string }) {
   // 製品の詳細欄は、検索で一覧から外れても選んでいる項目を出し続ける。
   const entry = useCodexStore(
     (s) =>
@@ -360,7 +379,12 @@ function CodexHost({ id }: { id: string }) {
       (s.selectedEntry?.id === id ? s.selectedEntry : undefined),
   );
   return entry ? (
-    <CodexDetailContent key={entry.id} entry={entry} onDelete={() => {}} />
+    <CodexDetailContent
+      key={entry.id}
+      entry={entry}
+      initialTab={tab}
+      onDelete={() => {}}
+    />
   ) : null;
 }
 
@@ -457,7 +481,9 @@ const bodySaves = () => h.saves.filter((s) => s.fields.includes("content"));
 afterEach(async () => {
   for (const open of opens.splice(0)) open();
   h.failBody = false;
+  h.failField = null;
   h.failBodyFor = null;
+  h.failPhase = false;
   h.holdArrival = null;
   oldEntry.left = 0;
   await new Promise((resolve) => setTimeout(resolve, 80));
@@ -719,6 +745,98 @@ describe(
       });
       await waitTab(tab.editor, "phase.[D]");
       expect(plainText(h.phase!.contentOverride as string)).toBe("phase.[D]");
+    });
+
+    it("外れた本文の失敗下書きを再保存してから中央を開き、続けた入力も保存する", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      h.failBody = true;
+      await type(bodyEditor(detail), "[D]");
+      detail.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      expect(dbBody(d.a)).toBe("start.");
+      h.failBody = false;
+
+      const tab = await openTab(d.a, "start.[D]");
+      expect(dbBody(d.a)).toBe("start.[D]");
+      await type(tab.editor, "[E]");
+      await act(async () => saveScene(d.a));
+      expect(dbBody(d.a)).toBe("start.[D][E]");
+    });
+
+    it("失敗が続く間は中央を開かず通知し、回復後の全 flush で下書きを保存する", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      h.failBody = true;
+      await type(bodyEditor(detail), "[D]");
+      detail.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      const tab = mountTab(d.a);
+      await waitFor(() => expect(centerNotices()).toHaveLength(1));
+      expect(tab.editor()?.state.doc.textContent ?? "").toBe("");
+      expect(getAnnouncerState().polite).not.toContain(
+        i18next.t("autoSave.recovered"),
+      );
+      h.failBody = false;
+      await act(async () => flushAllAutoSaves());
+      expect(dbBody(d.a)).toBe("start.[D]");
+    });
+
+    it.each([
+      ["要約", "summary", false],
+      ["メモ", "notes", false],
+      ["Phase の要約", "summaryOverride", true],
+    ])(
+      "%sだけの失敗した下書きは、中央を塞がない",
+      async (_name, field, phase) => {
+        const d = seed();
+        if (phase) seedPhase(d.a);
+        const text = phase ? "phase." : "start.";
+        const detail =
+          field === "notes"
+            ? render(<CodexHost id={d.a} tab="research" />)
+            : await openDetail(d.a, text);
+        h.failField = field;
+        if (field === "summary") changeSummary(detail, "meta");
+        if (field === "summaryOverride") {
+          const area = [...detail.container.querySelectorAll("textarea")].find(
+            (candidate) => candidate.value === "s0",
+          )!;
+          act(() => {
+            fireEvent.change(area, { target: { value: "meta" } });
+          });
+        }
+        if (field === "notes") {
+          const memo = await waitFor(() => {
+            const dom = detail.container.querySelector(".ProseMirror");
+            expect(dom).not.toBeNull();
+            return (dom as HTMLElement & { editor: TiptapEditor }).editor;
+          });
+          await type(memo, "meta");
+        }
+        detail.unmount();
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+        await openTab(d.a, text);
+
+        expect(centerNotices()).toHaveLength(0);
+      },
+    );
+
+    it("外れた Phase 本文の失敗下書きを再保存してから中央を開く", async () => {
+      const d = seed();
+      seedPhase(d.a);
+      const detail = await openDetail(d.a, "phase.");
+      h.failPhase = true;
+      await type(bodyEditor(detail), "[D]");
+      detail.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      expect(plainText(h.phase!.contentOverride as string)).toBe("phase.");
+      h.failPhase = false;
+
+      const tab = await openTab(d.a, "phase.[D]");
+      expect(plainText(h.phase!.contentOverride as string)).toBe("phase.[D]");
+      expect(tab.editor.state.doc.textContent).toBe("phase.[D]");
     });
 
     it("広い表示の中央が本文欄を隠している間は、読むだけの表示を出さない", async () => {
@@ -1408,6 +1526,475 @@ describe(
         expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
         expect(dbBody(d.a)).toBe("outside.");
         expect(bodySaves()).toEqual([]);
+      },
+    );
+  },
+);
+
+type RestoreField = "summary" | "content" | "notes";
+
+describe(
+  "保存できなかった Codex の文を、開き直した詳細欄に戻す（問 90）",
+  { timeout: 35_000 },
+  () => {
+    const fieldTable = [
+      ["要約", "summary"],
+      ["本文", "content"],
+      ["メモ", "notes"],
+    ] as const;
+
+    const tabOf = (field: RestoreField) =>
+      field === "notes" ? "research" : undefined;
+
+    const noteEditor = (view: View) => {
+      const dom = view.container.querySelector(".ProseMirror") as
+        | (HTMLElement & { editor: TiptapEditor })
+        | null;
+      return dom?.editor;
+    };
+
+    async function openField(id: string, field: RestoreField) {
+      const view = render(<CodexHost id={id} tab={tabOf(field)} />);
+      await waitFor(
+        () => {
+          if (field === "notes") expect(noteEditor(view)).toBeDefined();
+          else expect(bodyEditor(view).isEditable).toBe(true);
+        },
+        { timeout: 10_000, interval: 10 },
+      );
+      await sleep(30);
+      return view;
+    }
+
+    const shown = (view: View, field: RestoreField) => {
+      if (field === "summary") {
+        return (
+          view.container.querySelector(
+            '[data-testid="codex-detail-summary"]',
+          ) as HTMLTextAreaElement
+        ).value;
+      }
+      const editor = field === "content" ? bodyEditor(view) : noteEditor(view);
+      return editor!.state.doc.textContent;
+    };
+
+    const stored = (id: string, field: RestoreField) => {
+      const value = (h.rows.get(id)![field] as string | undefined) ?? "";
+      if (field === "summary") return value;
+      return value ? plainText(value) : "";
+    };
+
+    /** 欄ごとの打った後の表示（本文は種の文に足す）。 */
+    const draftText = (field: RestoreField) =>
+      field === "content" ? "start.[D]" : "[D]";
+    const beforeText = (field: RestoreField) =>
+      field === "content" ? "start." : "";
+
+    async function edit(view: View, field: RestoreField) {
+      if (field === "summary") changeSummary(view, "[D]");
+      else {
+        await type(
+          field === "content" ? bodyEditor(view) : noteEditor(view)!,
+          "[D]",
+        );
+      }
+    }
+
+    /** 要約・メモの失敗は同時に 1 欄まで（harness の `failField`）。本文は別。 */
+    function setFailing(fields: readonly RestoreField[], failing: boolean) {
+      h.failBody = failing && fields.includes("content");
+      h.failField =
+        (failing && fields.find((field) => field !== "content")) || null;
+    }
+
+    async function leaveFailedDraft(
+      id: string,
+      ...fields: readonly RestoreField[]
+    ) {
+      const view = await openField(id, fields[0]!);
+      setFailing(fields, true);
+      for (const field of fields) await edit(view, field);
+      const toasts = h.toasts.length;
+      view.unmount();
+      await waitFor(
+        () =>
+          expect(h.toasts.length).toBeGreaterThanOrEqual(
+            toasts + fields.length,
+          ),
+        { timeout: 8_000 },
+      );
+      setFailing(fields, false);
+    }
+
+    function changeOutside(id: string, field: RestoreField, text: string) {
+      const row = h.rows.get(id)!;
+      h.rows.set(id, {
+        ...row,
+        [field]: field === "summary" ? text : pmDoc(text),
+        version: Number(row.version) + 1,
+      });
+      act(() =>
+        useCodexStore.setState({
+          entries: [...h.rows.values()] as unknown as CodexEntry[],
+        }),
+      );
+    }
+
+    const banner = (view: View, which: "keep" | "reload") =>
+      view.container.querySelector(
+        `[data-testid="external-edit-${which}"]`,
+      ) as HTMLButtonElement | null;
+
+    it.each(fieldTable)(
+      "%s：開き直した欄に戻り、保存される",
+      async (_name, field) => {
+        const d = seed();
+        await leaveFailedDraft(d.a, field);
+        expect(stored(d.a, field)).toBe(beforeText(field));
+
+        const reopened = await openField(d.a, field);
+
+        await waitFor(
+          () => expect(shown(reopened, field)).toBe(draftText(field)),
+          { timeout: 8_000 },
+        );
+        await waitFor(() => expect(stored(d.a, field)).toBe(draftText(field)), {
+          timeout: 8_000,
+        });
+        await act(async () => flushAllAutoSaves());
+        expect(stored(d.a, field)).toBe(draftText(field));
+      },
+    );
+
+    it.each(fieldTable)(
+      "%s：保存先が変わっていた時は帯を出し、「保持」で戻した文を保存する",
+      async (_name, field) => {
+        const d = seed();
+        await leaveFailedDraft(d.a, field);
+        changeOutside(d.a, field, "outside.");
+
+        const reopened = await openField(d.a, field);
+
+        await waitFor(
+          () => expect(shown(reopened, field)).toBe(draftText(field)),
+          { timeout: 8_000 },
+        );
+        await waitFor(() => expect(banner(reopened, "keep")).not.toBeNull());
+        expect(stored(d.a, field)).toBe("outside.");
+        await act(async () => {
+          fireEvent.click(banner(reopened, "keep")!);
+        });
+        await waitFor(() => expect(stored(d.a, field)).toBe(draftText(field)), {
+          timeout: 8_000,
+        });
+      },
+    );
+
+    it.each(fieldTable)(
+      "%s：帯で「DB から再読み込み」を選ぶと、戻した文を捨てる",
+      async (_name, field) => {
+        const d = seed();
+        await leaveFailedDraft(d.a, field);
+        changeOutside(d.a, field, "outside.");
+        const reopened = await openField(d.a, field);
+        await waitFor(() => expect(banner(reopened, "reload")).not.toBeNull(), {
+          timeout: 8_000,
+        });
+
+        await waitFor(
+          () => expect(shown(reopened, field)).toBe(draftText(field)),
+          { timeout: 8_000 },
+        );
+
+        await act(async () => {
+          fireEvent.click(banner(reopened, "reload")!);
+        });
+
+        await waitFor(
+          () => expect(useExternalWriteStore.getState().conflicts).toEqual([]),
+          { timeout: 8_000 },
+        );
+        // 表示も保存先の値になる（下書きが editor に残ると、打つと書き戻る）。
+        await waitFor(() => expect(shown(reopened, field)).toBe("outside."), {
+          timeout: 8_000,
+        });
+        await act(async () => flushAllAutoSaves());
+        expect(stored(d.a, field)).toBe("outside.");
+      },
+    );
+
+    it("中央のタブがその項目を持つ間は、本文は戻さず要約は戻す", async () => {
+      const d = seed();
+      await leaveFailedDraft(d.a, "content", "summary");
+      const claim = claimCenterBody("codex", d.a);
+
+      const reopened = render(<CodexHost id={d.a} />);
+
+      await waitFor(() => expect(shown(reopened, "summary")).toBe("[D]"), {
+        timeout: 8_000,
+      });
+      await sleep(80);
+      expect(shown(reopened, "content")).toBe("start.");
+      expect(stored(d.a, "content")).toBe("start.");
+      act(() => claim.release());
+    });
+
+    it("本文と要約の両方が失敗した時は、両方戻る", async () => {
+      const d = seed();
+      await leaveFailedDraft(d.a, "content", "summary");
+
+      const reopened = await openField(d.a, "content");
+
+      await waitFor(
+        () => {
+          expect(shown(reopened, "summary")).toBe("[D]");
+          expect(shown(reopened, "content")).toBe("start.[D]");
+          expect(stored(d.a, "summary")).toBe("[D]");
+          expect(stored(d.a, "content")).toBe("start.[D]");
+        },
+        { timeout: 8_000 },
+      );
+    });
+
+    it("ほかの欄が外で変わって版が進んでいても、帯を出さずに戻す", async () => {
+      const d = seed();
+      await leaveFailedDraft(d.a, "content");
+      changeOutside(d.a, "summary", "outside.");
+
+      const reopened = await openField(d.a, "content");
+
+      await waitFor(() => expect(stored(d.a, "content")).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+      expect(shown(reopened, "content")).toBe("start.[D]");
+      expect(stored(d.a, "summary")).toBe("outside.");
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    });
+
+    it.each(fieldTable)(
+      "%s：帯を出したまま閉じて開き直しても、戻した文と帯が残る",
+      async (_name, field) => {
+        const d = seed();
+        await leaveFailedDraft(d.a, field);
+        changeOutside(d.a, field, "outside.");
+        const first = await openField(d.a, field);
+        await waitFor(() => expect(banner(first, "keep")).not.toBeNull(), {
+          timeout: 8_000,
+        });
+        first.unmount();
+
+        const second = await openField(d.a, field);
+
+        await waitFor(
+          () => expect(shown(second, field)).toBe(draftText(field)),
+          { timeout: 8_000 },
+        );
+        expect(banner(second, "keep")).not.toBeNull();
+        expect(stored(d.a, field)).toBe("outside.");
+        await act(async () => {
+          fireEvent.click(banner(second, "keep")!);
+        });
+        await waitFor(() => expect(stored(d.a, field)).toBe(draftText(field)), {
+          timeout: 8_000,
+        });
+      },
+    );
+
+    it.each(fieldTable)(
+      "%s：開き直した欄で打った後に失敗が決まった下書きは、打った文に重ねない",
+      async (_name, field) => {
+        const d = seed();
+        const first = await openField(d.a, field);
+        const arrival = gate();
+        h.holdArrival = arrival.promise;
+        setFailing([field], true);
+        await edit(first, field);
+        first.unmount();
+
+        const second = await openField(d.a, field);
+        if (field === "summary") changeSummary(second, "[N]");
+        else {
+          await type(
+            field === "content" ? bodyEditor(second) : noteEditor(second)!,
+            "[N]",
+          );
+        }
+        const typed = shown(second, field);
+        const toasts = h.toasts.length;
+        await act(async () => {
+          arrival.open();
+        });
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        setFailing([field], false);
+
+        await waitFor(() => expect(stored(d.a, field)).toBe(typed), {
+          timeout: 8_000,
+        });
+        expect(shown(second, field)).toBe(typed);
+        expect(typed).toContain("[N]");
+        expect(typed).not.toContain("[D]");
+      },
+    );
+
+    it.each(fieldTable)(
+      "%s：戻して保存した後は、帯を出さずに続けて書ける",
+      async (_name, field) => {
+        const d = seed();
+        await leaveFailedDraft(d.a, field);
+        const reopened = await openField(d.a, field);
+        await waitFor(() => expect(stored(d.a, field)).toBe(draftText(field)), {
+          timeout: 8_000,
+        });
+        await sleep(80);
+
+        if (field === "summary") changeSummary(reopened, "[N]");
+        else {
+          await type(
+            field === "content" ? bodyEditor(reopened) : noteEditor(reopened)!,
+            "[N]",
+          );
+        }
+        const typed = shown(reopened, field);
+        await act(async () => flushAllAutoSaves());
+
+        expect(stored(d.a, field)).toBe(typed);
+        expect(typed).toContain("[N]");
+        expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      },
+    );
+
+    it.each(fieldTable)(
+      "%s：再読み込みを読んでいる間に失敗が決まった下書きは移さず、次の開き直しで戻す",
+      async (_name, field) => {
+        const d = seed();
+        const first = await openField(d.a, field);
+        const arrival = gate();
+        h.holdArrival = arrival.promise;
+        setFailing([field], true);
+        await edit(first, field);
+        first.unmount();
+        const second = await openField(d.a, field);
+        const read = gate();
+        reads.hold = read.promise;
+        act(() =>
+          useExternalWriteStore
+            .getState()
+            .bumpReloadNonce({ kind: "codex", id: d.a, phaseId: null }),
+        );
+
+        const toasts = h.toasts.length;
+        await act(async () => arrival.open());
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        setFailing([field], false);
+        await sleep(80);
+        reads.hold = null;
+        await act(async () => read.open());
+        await sleep(80);
+
+        // 表示と保存先は食い違わない。
+        expect(stored(d.a, field)).toBe(beforeText(field));
+        expect(shown(second, field)).toBe(beforeText(field));
+        second.unmount();
+
+        await openField(d.a, field);
+        await waitFor(() => expect(stored(d.a, field)).toBe(draftText(field)), {
+          timeout: 8_000,
+        });
+      },
+    );
+
+    it("メモ：下書きが無くても、外の変更の再読み込みは表示に出て、打っても古い文に戻らない", async () => {
+      const d = seed();
+      const view = await openField(d.a, "notes");
+      changeOutside(d.a, "notes", "outside.");
+
+      act(() =>
+        useExternalWriteStore
+          .getState()
+          .bumpReloadNonce({ kind: "codex", id: d.a, phaseId: null }),
+      );
+
+      await waitFor(() => expect(shown(view, "notes")).toBe("outside."), {
+        timeout: 8_000,
+      });
+      await type(noteEditor(view)!, "[N]");
+      await act(async () => flushAllAutoSaves());
+      expect(stored(d.a, "notes")).toBe("outside.[N]");
+    });
+
+    it("本文：中央を閉じて読み直す間に失敗が決まった下書きは移さず、次の開き直しで戻す", async () => {
+      const d = seed();
+      const first = await openField(d.a, "content");
+      const arrival = gate();
+      h.holdArrival = arrival.promise;
+      h.failBody = true;
+      await edit(first, "content");
+      first.unmount();
+      const second = await openField(d.a, "content");
+      const read = gate();
+      reads.hold = read.promise;
+      const claim = claimCenterBody("codex", d.a);
+      act(() => claim.takeOver());
+      act(() => claim.release());
+
+      const toasts = h.toasts.length;
+      await act(async () => arrival.open());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      h.failBody = false;
+      await sleep(80);
+      expect(shown(second, "content")).toBe("start.");
+      reads.hold = null;
+      await act(async () => read.open());
+      await sleep(80);
+      expect(stored(d.a, "content")).toBe("start.");
+      second.unmount();
+
+      await openField(d.a, "content");
+      await waitFor(() => expect(stored(d.a, "content")).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it.each(fieldTable)(
+      "%s：戻した欄を外した後に保存先が変わると書かず、知らせは既存の日本語の文",
+      async (_name, field) => {
+        const d = seed();
+        await leaveFailedDraft(d.a, field);
+        setFailing([field], true);
+        let toasts = h.toasts.length;
+        const view = await openField(d.a, field);
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        toasts = h.toasts.length;
+        view.unmount();
+        await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+          timeout: 8_000,
+        });
+        setFailing([field], false);
+        changeOutside(d.a, field, "outside.");
+        h.toasts.length = 0;
+
+        await act(async () => {
+          await flushAllAutoSaves().catch(() => {});
+        });
+
+        expect(stored(d.a, field)).toBe("outside.");
+        expect(h.toasts).toContain(i18next.t("codex.store.editConflict"));
+        expect(h.toasts.join()).not.toContain("changed since");
+        // 下書きは残り、開き直すと欄に出て帯で選べる。
+        const third = await openField(d.a, field);
+        await waitFor(
+          () => expect(shown(third, field)).toBe(draftText(field)),
+          { timeout: 8_000 },
+        );
+        await waitFor(() => expect(banner(third, "keep")).not.toBeNull());
       },
     );
   },

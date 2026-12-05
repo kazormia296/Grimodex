@@ -35,6 +35,55 @@ fn valid(f: &Fixture, batch: &NirQualifiedBatch) -> bool {
 }
 
 #[test]
+fn scene_ref_repair_advances_the_clock_and_keeps_canonical_freshness() -> anyhow::Result<()> {
+    use crate::change_events::{
+        append_change_events_in_tx, repair_change_event_scene_refs, AppendChangeEvent,
+    };
+    use grimodex_core::workspace_schema::CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL;
+
+    let (f, batch) = prepared();
+    f.db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects(id, title) VALUES ('hsr1-clock', 'Synthetic');
+             INSERT INTO tree_nodes(id, project_id, node_type)
+             VALUES ('hsr1-lost', 'hsr1-clock', 'scene');
+             DROP TRIGGER change_events_scene_ref_capture;",
+        )?;
+        append_change_events_in_tx(
+            conn,
+            "hsr1-clock",
+            "synthetic",
+            &[AppendChangeEvent {
+                event_uid: "hsr1-event".into(),
+                scene_id: Some("hsr1-lost".into()),
+                domain: "editor".into(),
+                op_type: "doc.step".into(),
+                entity_type: None,
+                entity_id: Some("hsr1-lost".into()),
+                payload: "{}".into(),
+                timestamp: 42,
+            }],
+        )?;
+        conn.execute_batch("DELETE FROM tree_nodes WHERE id = 'hsr1-lost';")?;
+        conn.execute_batch(CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL)?;
+        Ok(())
+    })?;
+    assert!(valid(&f, &batch));
+    f.db.with_conn(|conn| {
+        let before = crate::read_db_clock(conn)?;
+        conn.execute_batch("SAVEPOINT hsr1_clock")?;
+        repair_change_event_scene_refs(conn)?;
+        conn.execute_batch("RELEASE hsr1_clock")?;
+        let after = crate::read_db_clock(conn)?;
+        assert_eq!(before.lineage, after.lineage);
+        assert!(after.seq > before.seq);
+        Ok(())
+    })?;
+    assert!(valid(&f, &batch));
+    Ok(())
+}
+
+#[test]
 fn cached_read_cannot_survive_a_temporary_repair_rolled_back_with_a_reused_sequence() {
     for use_savepoint in [false, true] {
         let (f, batch) = prepared();

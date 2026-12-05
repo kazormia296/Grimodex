@@ -80,7 +80,11 @@ export interface AutoSave {
   resume: () => void;
   flush: (options?: AutoSaveFlushOptions) => Promise<void>;
   setDelay: (delayMs: number) => void;
+  status: () => AutoSaveStatus;
 }
+
+/** 保存の途中／保存できていない文がある／どちらでもない。 */
+export type AutoSaveStatus = "saving" | "unsaved" | "clean";
 
 export interface AutoSaveLifecycle {
   /** Effect setup, including React StrictMode's post-cleanup reactivation. */
@@ -89,6 +93,11 @@ export interface AutoSaveLifecycle {
   onRetire?: () => void;
   /** Exact persistence target used by explicit per-document discard. */
   documentKey?: () => DocumentKey | null;
+  /**
+   * 外れた後も残る下書きの持ち主（`codex:<id>` など）。中央のタブがその項目を開く前に、
+   * この持ち主の下書きを保存し直す。
+   */
+  detachedOwner?: () => string | null;
 }
 
 /**
@@ -105,6 +114,7 @@ const autoSaveDocumentKeyProviders = new WeakMap<
   () => DocumentKey | null
 >();
 const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
+const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
 
@@ -230,6 +240,39 @@ export async function flushAllAutoSaves(
   options?: QuiescenceProviderFlushOptions,
 ): Promise<void> {
   await flushMatchingAutoSaves(() => true, options);
+}
+
+/**
+ * Retry only retired detail autosaves owned by one detail entity.
+ * `after`（欄が出ている側の保存）があれば成功の後に流し、失敗した時は流さない。古い
+ * 下書きを、新しい文の保存と並行に書かないため。
+ */
+export function flushDetachedAutoSaves(
+  owner: string,
+  after?: Promise<unknown> | null,
+): Promise<void> | null {
+  const instances = [...retiringAutoSaves.keys()].filter((instance) => {
+    try {
+      return autoSaveDetachedOwners.get(instance)?.() === owner;
+    } catch {
+      return false;
+    }
+  });
+  if (instances.length === 0) return null;
+  const retry = () =>
+    Promise.allSettled(
+      instances.map(async (instance) => {
+        await instance.flush();
+        finalizeRetiringAutoSave(instance);
+      }),
+    ).then((results) => {
+      const failures = results.flatMap((result) =>
+        result.status === "rejected" ? [result.reason] : [],
+      );
+      if (failures.length)
+        throw new AggregateError(failures, "Detached AutoSave flush failed");
+    });
+  return after ? after.then(retry) : retry();
 }
 
 /** Drain active and retiring AutoSaves for every variant of one entity. */
@@ -716,7 +759,20 @@ export function createAutoSave(
     }
   }
 
-  const instance = { schedule, cancel, pause, resume, flush, setDelay };
+  function status(): AutoSaveStatus {
+    if (inFlight) return "saving";
+    return pending || lastFailed ? "unsaved" : "clean";
+  }
+
+  const instance = {
+    schedule,
+    cancel,
+    pause,
+    resume,
+    flush,
+    setDelay,
+    status,
+  };
   autoSavePendingWorkChecks.set(
     instance,
     () => pending || lastFailed || inFlight !== null || timerArmed,
@@ -745,6 +801,10 @@ export function useAutoSave(
     autoSaveRef.current,
     () => lifecycleRef.current?.documentKey?.() ?? null,
   );
+  autoSaveDetachedOwners.set(
+    autoSaveRef.current,
+    () => lifecycleRef.current?.detachedOwner?.() ?? null,
+  );
 
   const schedule = useCallback((): boolean => {
     return autoSaveRef.current?.schedule() ?? false;
@@ -769,6 +829,11 @@ export function useAutoSave(
   const setDelay = useCallback((nextDelayMs: number) => {
     autoSaveRef.current?.setDelay(nextDelayMs);
   }, []);
+
+  const status = useCallback(
+    (): AutoSaveStatus => autoSaveRef.current?.status() ?? "clean",
+    [],
+  );
 
   useEffect(() => {
     setDelay(delayMs);
@@ -810,5 +875,5 @@ export function useAutoSave(
     };
   }, []);
 
-  return { schedule, cancel, pause, resume, flush, setDelay };
+  return { schedule, cancel, pause, resume, flush, setDelay, status };
 }

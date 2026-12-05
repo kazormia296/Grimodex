@@ -497,6 +497,7 @@ export function DetailsTab({
       [clearPhaseDirtyIfSettled, onBodySaved, persistPhasePatch],
     ),
     2000,
+    { detachedOwner: () => `codex:${entry.id}` },
   );
 
   useEffect(() => {

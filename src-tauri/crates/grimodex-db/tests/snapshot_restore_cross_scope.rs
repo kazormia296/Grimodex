@@ -744,6 +744,43 @@ fn seed_rich(db: &Database) {
     append_events(db, &[Some("s1"), Some("s2"), None, Some("s1")], "seed");
 }
 
+#[test]
+fn snapshot_tree_covers_auxiliary_scene_references() {
+    let db = new_db();
+    seed_rich(&db);
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO tree_nodes(id, project_id, node_type)
+         VALUES ('folder', '{P}', 'folder'), ('note', '{P}', 'note');"
+        ),
+    );
+    snapshot(&db, "hsr1-aux-coverage");
+    assert_eq!(scalar_i64(&db,
+        "SELECT count(*) FROM project_snapshot_tree_nodes WHERE snapshot_id = 'hsr1-aux-coverage'"
+    ), 4);
+    let (references, missing) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(*), count(*) FILTER (WHERE n.node_id IS NULL)
+               FROM project_snapshot_aux a
+               JOIN json_each(a.payload_json, '$.rows') r
+               JOIN json_each(r.value) k
+               LEFT JOIN project_snapshot_tree_nodes n
+                 ON n.snapshot_id = a.snapshot_id AND n.node_id = k.value
+              WHERE a.snapshot_id = 'hsr1-aux-coverage'
+                AND k.type = 'text'
+                AND k.key IN ('scene_id', 'node_id', 'tree_node_id', 'anchor_node_id',
+                              'payoff_scene_id', 'reveal_scene_id')",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?)
+        })
+        .expect("compare captured references");
+    assert!(references > 0);
+    assert_eq!(missing, 0);
+}
+
 /// Real Change Feed rows (valid hashes) whose `scene_id` the restore must not lose.
 fn append_events(db: &Database, scenes: &[Option<&str>], tag: &str) {
     let events: Vec<AppendChangeEvent> = scenes
