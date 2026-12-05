@@ -1128,7 +1128,7 @@ jobs:
         run: pnpm exec playwright install-deps chromium
 
       - name: Download shared native module and production Electron app
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-build-${{ github.run_id }}
           path: ${{ runner.temp }}/product-journey-build
@@ -1458,13 +1458,13 @@ jobs:
         run: pnpm exec playwright install-deps chromium
 
       - name: Download product journey build outputs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-build-${{ github.run_id }}
           path: ${{ runner.temp }}/product-journey-build
 
       - name: Download C2-ZC evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-c2zc-${{ github.run_id }}
           path: ${{ runner.temp }}/c2zc-evidence
@@ -1547,19 +1547,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Download product journey build outputs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-build-${{ github.run_id }}
           path: ${{ runner.temp }}/product-journey-build
 
       - name: Download C2-ZC evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-c2zc-${{ github.run_id }}
           path: ${{ runner.temp }}/c2zc-evidence
 
       - name: Download product journey shard results
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: electron-product-journeys-shard-*-${{ github.run_id }}
           path: ${{ env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR }}
