@@ -8,7 +8,7 @@ use grimodex_db::migration_supervisor::{self, WorkspaceOpenDbOutcome};
 use grimodex_db::Database;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "test-failpoints")]
@@ -80,7 +80,7 @@ fn live_table_exists(ws: &Path, table: &str) -> bool {
 
 #[test]
 fn same_schema_opens_without_migration_snapshot() {
-    assert_eq!(SCHEMA_VERSION, 51);
+    assert_eq!(SCHEMA_VERSION, 52);
     let ws = temp_workspace("same");
     let db_path = ws.join("grimodex.db");
     // Create a fully migrated live DB first.
@@ -122,8 +122,8 @@ fn same_schema_opens_without_migration_snapshot() {
 #[test]
 fn schema_20_shadow_migrates_through_21_to_22_and_preserves_existing_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 51,
-        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 51 migrate on top"
+        SCHEMA_VERSION, 52,
+        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 52 migrate on top"
     );
     let ws = temp_workspace("schema-20-through-22");
     let db_path = ws.join("grimodex.db");
@@ -198,8 +198,8 @@ fn schema_20_shadow_migrates_through_21_to_22_and_preserves_existing_rows() {
 #[test]
 fn schema_21_shadow_migrates_to_22_and_backfills_transaction_origins() {
     assert_eq!(
-        SCHEMA_VERSION, 51,
-        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 51 migrate on top"
+        SCHEMA_VERSION, 52,
+        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 52 migrate on top"
     );
     let ws = temp_workspace("schema-21-to-22");
     let db_path = ws.join("grimodex.db");
@@ -410,6 +410,209 @@ fn legacy_schema_shadow_migrates_and_keeps_snapshot() {
     assert!(snaps >= 1, "migration snapshot must remain");
 }
 
+const HOLD_DATABASE_ENV: &str = "GRIMODEX_TEST_HOLD_DATABASE";
+const HOLD_WITHOUT_WRITING_ENV: &str = "GRIMODEX_TEST_HOLD_WITHOUT_WRITING";
+
+/// Not a test of its own: the other process of the tests below.
+#[test]
+fn database_holder_process() {
+    let Some(path) = std::env::var_os(HOLD_DATABASE_ENV) else {
+        return;
+    };
+    let conn = rusqlite::Connection::open(PathBuf::from(path)).expect("holder open");
+    // A table of its own would count as schema damage on a current database.
+    let sql = if std::env::var_os(HOLD_WITHOUT_WRITING_ENV).is_some() {
+        "SELECT count(*) FROM sqlite_master;"
+    } else {
+        "CREATE TABLE IF NOT EXISTS holder_marks(n); INSERT INTO holder_marks VALUES(1);"
+    };
+    let mark = || {
+        conn.execute_batch(sql).expect("holder statement");
+        println!("HOLDER_MARKED");
+        std::io::stdout().flush().expect("flush");
+    };
+    mark();
+    for line in std::io::stdin().lines() {
+        match line.expect("holder command").as_str() {
+            "mark" => mark(),
+            _ => break,
+        }
+    }
+}
+
+/// A separate process that keeps `grimodex.db` open, as a client that knows
+/// nothing about the workspace lease would.
+struct DatabaseHolder {
+    child: std::process::Child,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl DatabaseHolder {
+    fn writing(db_path: &Path) -> Self {
+        Self::start(db_path, false)
+    }
+
+    fn reading(db_path: &Path) -> Self {
+        Self::start(db_path, true)
+    }
+
+    fn start(db_path: &Path, read_only: bool) -> Self {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        if read_only {
+            command.env(HOLD_WITHOUT_WRITING_ENV, "1");
+        }
+        let mut child = command
+            .args([
+                "database_holder_process",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HOLD_DATABASE_ENV, db_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn holder");
+        let stdout = std::io::BufReader::new(child.stdout.take().expect("holder stdout"));
+        let mut holder = Self { child, stdout };
+        holder.wait_for_mark();
+        holder
+    }
+
+    fn wait_for_mark(&mut self) {
+        loop {
+            let mut line = String::new();
+            let read = self.stdout.read_line(&mut line).expect("holder output");
+            assert_ne!(read, 0, "holder process ended early");
+            if line.contains("HOLDER_MARKED") {
+                return;
+            }
+        }
+    }
+
+    fn mark(&mut self) {
+        let stdin = self.child.stdin.as_mut().expect("holder stdin");
+        writeln!(stdin, "mark").expect("ask holder to write");
+        self.wait_for_mark();
+    }
+
+    fn stop(mut self) {
+        drop(self.child.stdin.take());
+        let mut rest = String::new();
+        self.stdout
+            .read_to_string(&mut rest)
+            .expect("holder output");
+        assert!(self.child.wait().expect("holder exit").success(), "{rest}");
+    }
+}
+
+impl Drop for DatabaseHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_live(db_path: &Path, sql: &str) -> i64 {
+    rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open read only")
+        .query_row(sql, [], |row| row.get(0))
+        .expect("read live")
+}
+
+fn migration_artifacts(ws: &Path) -> Vec<String> {
+    let names = |dir: PathBuf| {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut found = names(ws.join("backups/migrations"));
+    found.extend(
+        names(ws.to_path_buf())
+            .into_iter()
+            .filter(|name| name.contains(".migration-")),
+    );
+    found
+}
+
+#[test]
+fn upgrade_waits_for_other_processes_to_close_the_database() {
+    let ws = temp_workspace("in-use");
+    let db_path = ws.join("grimodex.db");
+    seed_legacy_db(&db_path, 0);
+    let mut holder = DatabaseHolder::writing(&db_path);
+
+    let error = migration_supervisor::open_or_migrate_workspace_db(&ws)
+        .expect_err("upgrade must not start while the database is open elsewhere");
+    assert!(
+        error.to_string().contains("WORKSPACE_DATABASE_IN_USE"),
+        "{error}"
+    );
+    assert_eq!(read_live(&db_path, "PRAGMA user_version"), 0);
+    assert_eq!(migration_artifacts(&ws), Vec::<String>::new());
+    // The other process is not disturbed.
+    holder.mark();
+    holder.stop();
+
+    match migration_supervisor::open_or_migrate_workspace_db(&ws).expect("upgrade") {
+        WorkspaceOpenDbOutcome::Migrated { opened, .. } => drop(opened),
+        other => panic!("expected Migrated, got {other:?}"),
+    }
+    assert_eq!(live_user_version(&ws), SCHEMA_VERSION);
+    assert_eq!(read_live(&db_path, "SELECT count(*) FROM holder_marks"), 2);
+}
+
+#[test]
+fn current_schema_opens_while_another_process_has_the_database_open() {
+    let ws = temp_workspace("in-use-current");
+    let db_path = ws.join("grimodex.db");
+    Database::new(&db_path)
+        .expect("new")
+        .migrate()
+        .expect("migrate once");
+    let holder = DatabaseHolder::reading(&db_path);
+
+    match migration_supervisor::open_or_migrate_workspace_db(&ws).expect("open") {
+        WorkspaceOpenDbOutcome::Ready { opened, .. } => drop(opened),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+    holder.stop();
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn commit_by_another_connection_during_upgrade_stops_the_replacement() {
+    let ws = temp_workspace("commit-during-upgrade");
+    let db_path = ws.join("grimodex.db");
+    seed_legacy_db(&db_path, 0);
+
+    let error = migration_supervisor::open_or_migrate_workspace_db_with_failpoint(
+        &ws,
+        Some(Failpoint::ForeignCommitBeforeReplace),
+    )
+    .expect_err("the live database must not be replaced");
+    assert!(
+        error.to_string().contains("WORKSPACE_DATABASE_IN_USE"),
+        "{error}"
+    );
+    assert_eq!(read_live(&db_path, "PRAGMA user_version"), 0);
+    assert!(live_table_exists(&ws, "foreign_commit"));
+
+    match migration_supervisor::open_or_migrate_workspace_db(&ws).expect("upgrade") {
+        WorkspaceOpenDbOutcome::Migrated { opened, .. } => drop(opened),
+        other => panic!("expected Migrated, got {other:?}"),
+    }
+    assert!(live_table_exists(&ws, "foreign_commit"));
+}
+
 #[test]
 fn newer_schema_enters_safe_mode_without_touching_live() {
     let ws = temp_workspace("newer");
@@ -457,6 +660,69 @@ fn current_marker_missing_invariants_uses_shadow_path() {
 }
 
 #[test]
+fn session_work_missing_tables_shadow_migrate_from_51_or_repair_52() {
+    use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
+
+    for from_version in [51, 52] {
+        let ws = temp_workspace(&format!("missing-session-work-{from_version}"));
+        let db_path = ws.join("grimodex.db");
+        {
+            let db = Database::new(&db_path).expect("new database");
+            db.migrate().expect("create current schema");
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions(id, project_id) VALUES ('s', 'default-project');
+                     DROP TABLE session_work_task_links;
+                     DROP TABLE session_work_tasks;
+                     DROP TABLE session_work_plans;",
+                )?;
+                conn.pragma_update(None, "user_version", from_version)?;
+                assert!(!has_current_schema_checkpoint_invariants(conn)?);
+                Ok(())
+            })
+            .expect("prepare database with all three tables missing");
+        }
+
+        let outcome = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("migrate");
+        match outcome {
+            WorkspaceOpenDbOutcome::Migrated {
+                from_schema,
+                to_schema,
+                opened,
+                ..
+            } => {
+                assert_eq!((from_schema, to_schema), (from_version, 52));
+                drop(opened);
+            }
+            other => panic!(
+                "expected session work tables to be installed via shadow migration, got {other:?}"
+            ),
+        }
+
+        let reopened = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("reopen");
+        assert!(
+            matches!(reopened, WorkspaceOpenDbOutcome::Ready { .. }),
+            "{reopened:?}"
+        );
+        drop(reopened);
+        let db = Database::new(&db_path).expect("open live");
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            let session_count: i64 = conn.query_row(
+                "SELECT count(*) FROM chat_sessions WHERE id='s' AND project_id='default-project'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(session_count, 1);
+            Ok(())
+        })
+        .expect("verify current schema and existing chat session");
+        drop(db);
+        fs::remove_dir_all(ws).expect("remove test workspace");
+    }
+}
+
+#[test]
 fn current_schema_without_scene_ref_shadow_migrates_then_opens_on_fast_path() {
     use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
 
@@ -474,7 +740,7 @@ fn current_schema_without_scene_ref_shadow_migrates_then_opens_on_fast_path() {
             assert!(!has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })
-        .expect("shape pre-scene_ref schema 51");
+        .expect("remove scene_ref from current schema");
     }
     assert_eq!(live_user_version(&ws), SCHEMA_VERSION);
 
@@ -531,7 +797,7 @@ fn current_schema_without_scene_ref_shadow_migrates_then_opens_on_fast_path() {
 
     let before = sha256_file(&db_path);
     let reopened =
-        migration_supervisor::open_or_migrate_workspace_db(&ws).expect("reopen schema 51");
+        migration_supervisor::open_or_migrate_workspace_db(&ws).expect("reopen schema 52");
     assert!(
         matches!(reopened, WorkspaceOpenDbOutcome::Ready { .. }),
         "{reopened:?}"

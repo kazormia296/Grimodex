@@ -1,7 +1,7 @@
 import { renderPmDocToArchiveMarkdown } from "../exportEngine";
 import type { CodexEntry } from "@/features/codex/api";
 import type { ZipExportSettings } from "./types";
-import { resolveUniqueSlug } from "./slug";
+import { resolveUniqueSlug, slugifyTitle } from "./slug";
 
 function parseJsonArray(raw: string | null | undefined): string[] {
   if (!raw) return [];
@@ -56,7 +56,7 @@ export function serializeCodexEntries(
   const files: CodexFileEntry[] = [];
 
   for (const entry of entries) {
-    const typeSlug = entry.type || "misc";
+    const typeSlug = slugifyTitle(entry.type || "misc");
     const used = usedByDir.get(typeSlug) ?? new Set<string>();
     usedByDir.set(typeSlug, used);
     const nameSlug = resolveUniqueSlug(entry.name, used);

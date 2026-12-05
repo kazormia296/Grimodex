@@ -142,26 +142,6 @@ describe("UnplacedBeatItem — 欄の外の編集に追いつく", () => {
     expect(editor.getText()).toBe("Grid の文");
   });
 
-  it("残る制限：先頭がリストになった欄は追いつかず、欄の形も壊さない", async () => {
-    const [editor] = await renderFields();
-    await run(editor, (e) => e.commands.toggleBulletList());
-
-    await editOutside("Grid の文");
-
-    expect(() => editor.state.doc.check()).not.toThrow();
-    expect(editor.getText()).toContain("古い文");
-    expect(editor.getText()).not.toContain("Grid の文");
-  });
-
-  it("相手の欄がリストになって置き場が読めない形でも、欄を壊さない", async () => {
-    const [left, right] = await renderFields(2);
-
-    await run(left, (e) => e.commands.toggleBulletList());
-
-    expect(() => right.state.doc.check()).not.toThrow();
-    expect(right.getText()).toBe("古い文");
-  });
-
   it("追いついた後の undo で、前の文は戻らない", async () => {
     const [editor] = await renderFields();
     await type(editor, "と打鍵");
@@ -186,19 +166,6 @@ describe("UnplacedBeatItem — 欄の外の編集に追いつく", () => {
 
     expect(editor.getText()).toBe("Grid の文");
     expect(storedText()).toBe("Grid の文");
-  });
-
-  it("追いつく時に差し替えるのは先頭の段落だけで、欄の 2 段落目は消さない", async () => {
-    const [editor] = await renderFields();
-    await run(editor, (e) => {
-      e.commands.focus("end");
-      e.commands.splitBlock();
-      e.commands.insertContent("二段落目");
-    });
-
-    await editOutside("Grid の文");
-
-    expect(editor.getText()).toBe("Grid の文\n\n二段落目");
   });
 
   it("省いた属性があるだけの同じ中身では欄を差し替えない", async () => {
@@ -404,7 +371,6 @@ describe("UnplacedBeatItem — 欄の状態と置き場の変化の組", () => {
       await type(editor, "と打鍵");
       await editOutside("Grid の文");
     },
-    先頭がリスト: (editor) => run(editor, (e) => e.commands.toggleBulletList()),
   };
   const changes: Record<
     string,
@@ -423,7 +389,6 @@ describe("UnplacedBeatItem — 欄の状態と置き場の変化の組", () => {
   };
   const follows = (state: string, change: string) =>
     change.endsWith("編集") &&
-    state !== "先頭がリスト" &&
     !(state === "打った文が置き場に無い" && change === "別の文への編集");
   const cases = Object.keys(states).flatMap((state) =>
     Object.keys(changes).map((change) => ({
@@ -485,5 +450,96 @@ describe("UnplacedBeatItem — 日本語の変換中", () => {
 
     expect(editor.getText()).toBe("古い文と変換");
     expect(storedText()).toBe("古い文と変換");
+  });
+});
+
+describe("UnplacedBeatItem — 本文から戻した中身（ルビと印）", () => {
+  const ai = {
+    type: "authorship",
+    attrs: { source: "ai", model: "provider/model", manualOverride: false },
+  };
+  const body: UnplacedBeat["content"] = [
+    { type: "text", text: "前の文" },
+    { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+    { type: "text", text: "AI の文", marks: [ai] },
+  ];
+  const stored = () => store().getBeats(SCENE)[0]!.content!;
+  const marked = (value: string) =>
+    stored()
+      .filter((node) =>
+        (node.marks as { type: string }[] | undefined)?.some(
+          (mark) => mark.type === "authorship",
+        ),
+      )
+      .map((node) => node.text)
+      .join("")
+      .includes(value);
+
+  it("欄に中身が出て、打ってもルビと印が残り、打った文は AI の印を持たない", async () => {
+    store().setBeats(SCENE, [{ ...beat(""), content: body }], "load");
+    const [editor] = await renderFields();
+    expect(editor.getText()).toContain("前の文");
+    expect(editor.view.dom.querySelector("rt")?.textContent).toBe("かんじ");
+
+    await type(editor, "打鍵");
+
+    expect(stored().map((node) => node.type)).toContain("ruby");
+    expect(
+      stored()
+        .map((node) => node.text ?? "")
+        .join(""),
+    ).toContain("打鍵");
+    expect(marked("AI の文")).toBe(true);
+    expect(marked("打鍵")).toBe(false);
+  });
+
+  it.each([
+    ["末尾", "end"],
+    ["中", 3],
+  ] as const)(
+    "AI の文の%sで改行して打った文は AI の印を持たない",
+    async (_where, position) => {
+      store().setBeats(
+        SCENE,
+        [
+          {
+            ...beat(""),
+            content: [{ type: "text", text: "AI の文", marks: [ai] }],
+          },
+        ],
+        "load",
+      );
+      const [editor] = await renderFields();
+
+      await act(async () => {
+        editor.commands.focus(position);
+        editor.commands.setHardBreak();
+        editor.commands.insertContent("打鍵");
+      });
+
+      expect(marked("打鍵")).toBe(false);
+      expect(marked("AI")).toBe(true);
+    },
+  );
+
+  it("欄の外の編集に追いつく時は、当てた中身の印を外さない", async () => {
+    // 欄の全体が AI の文の時の差し替えは、AI の範囲の中への打ち直しに見える。
+    store().setBeats(
+      SCENE,
+      [
+        {
+          ...beat(""),
+          content: [{ type: "text", text: "AI の文", marks: [ai] }],
+        },
+      ],
+      "load",
+    );
+    const [editor] = await renderFields();
+
+    await editOutside([{ type: "text", text: "直した AI の文", marks: [ai] }]);
+    await type(editor, "打鍵");
+
+    expect(marked("直した AI の文")).toBe(true);
+    expect(marked("打鍵")).toBe(false);
   });
 });

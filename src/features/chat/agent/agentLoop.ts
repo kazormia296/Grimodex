@@ -15,7 +15,18 @@ import { isTruncatedStopReason } from "./agentTypes";
 import { ensureTokenizer, countTokens } from "../contextBuilder";
 import { beginAgentToolTurn } from "./toolTurnCache";
 import { DEFAULT_MAX_USER_QUESTIONS } from "./agentLoopDefaults";
+import {
+  ASK_USER_TOOL,
+  agentLoopAssistantMessage,
+  agentLoopLimitMessage,
+  agentLoopToolResultMessage,
+  formatAgentLoopToolResult,
+  getAgentLoopLimitReason,
+  type AgentLoopCut,
+  type AgentLoopResume,
+} from "./agentLoopResume";
 export { DEFAULT_MAX_USER_QUESTIONS } from "./agentLoopDefaults";
+export type { AgentLoopCut, AgentLoopResume } from "./agentLoopResume";
 
 /**
  * データ取得ツール呼び出しの既定上限。呼び出し元が maxToolCalls を渡さない
@@ -23,14 +34,6 @@ export { DEFAULT_MAX_USER_QUESTIONS } from "./agentLoopDefaults";
  * model-aware な getAgentToolCallBudget(model) を渡して上書きする。
  */
 const DEFAULT_MAX_TOOL_CALLS = 10;
-/**
- * 1 件の tool_result が会話に積めるトークン上限（tokenBudget に対する割合）。
- * budget 判定は結果追加後にしか走らないため、巨大な get_scene 一発で
- * 文脈窓を溢れさせない事前ガードとして個別結果を切り詰める。
- */
-const TOOL_RESULT_TOKEN_CAP_RATIO = 0.25;
-/** ユーザーへの質問ツール名（totalCalls から除外し別カウントする）。 */
-const ASK_USER_TOOL = "ask_user";
 
 export interface AgentLoopOptions {
   messages: AgentMessagePayload[];
@@ -48,6 +51,8 @@ export interface AgentLoopOptions {
   ) => Promise<ToolResult>;
   onProgress: (progress: AgentLoopProgress) => void;
   onToolComplete?: (record: ToolCallRecord) => void;
+  onCheckpoint?: (cut: AgentLoopCut) => void;
+  resume?: AgentLoopResume;
   onTextChunk: (text: string) => void;
   /**
    * 中断要求。ツール実行直後とループ先頭で参照し、true なら tool_result を
@@ -149,35 +154,40 @@ export async function runAgentLoop(
     executeTool,
     onProgress,
     onToolComplete,
+    onCheckpoint,
     onTextChunk,
+    resume,
   } = options;
   const maxToolCalls = options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
   const maxUserQuestions =
     options.maxUserQuestions ?? DEFAULT_MAX_USER_QUESTIONS;
+  const limits = { tokenBudget, maxToolCalls, maxUserQuestions };
 
   await ensureTokenizer();
 
   const conversation: AgentMessagePayload[] = [...options.messages];
-  const toolCallRecords: ToolCallRecord[] = [];
-  let totalCalls = 0;
-  let userQuestionCalls = 0;
-  let totalTokens = 0;
-  let limitMessageInserted = false;
+  const toolCallRecords = [...(resume?.toolCallRecords ?? [])];
+  let {
+    totalCalls = 0,
+    userQuestionCalls = 0,
+    totalTokens = 0,
+    limitMessageInserted = false,
+    limitReason = null,
+    cost = null,
+    tokensIn = null,
+    tokensOut = null,
+    batch: pendingBatch,
+  } = resume ?? {};
   // 終了理由。abort 経路で true、limit 到達で具体的な理由をセットする。
   let aborted = false;
-  let limitReason: Exclude<AgentStoppedReason, "completed" | "aborted"> | null =
-    null;
 
   // このターンで宣言した tool_use だけを dispatch する（security review F-2）。
   // 書き込みの Capability は、個々の呼び出しについて executeTool が別途検査する。
   const declaredToolNames = new Set(tools.map((t) => t.name));
 
   // Web 検索 (RAG) の引用・コスト・トークンを全レスポンスにまたがって蓄積する。
-  const citations: Citation[] = [];
-  let cost: number | null = null;
+  const citations = [...(resume?.citations ?? [])];
   // N4: ツールループの全ターンの input/output トークンを合算する。
-  let tokensIn: number | null = null;
-  let tokensOut: number | null = null;
   const accumulate = (resp: AgentLLMResponse) => {
     if (resp.citations) {
       for (const c of resp.citations) {
@@ -188,6 +198,13 @@ export async function runAgentLoop(
     if (resp.inputTokens != null) tokensIn = (tokensIn ?? 0) + resp.inputTokens;
     if (resp.outputTokens != null) {
       tokensOut = (tokensOut ?? 0) + resp.outputTokens;
+    }
+  };
+  const checkpoint = (cut: AgentLoopCut) => {
+    try {
+      onCheckpoint?.(cut);
+    } catch {
+      // 途中経過の通知で生成を止めない。
     }
   };
   const result = (
@@ -214,12 +231,14 @@ export async function runAgentLoop(
       return result("", []);
     }
 
-    const response = await sendToLLM(conversation, tools);
+    const batch = pendingBatch;
+    pendingBatch = undefined;
+    const response = batch?.response ?? (await sendToLLM(conversation, tools));
     accumulate(response);
 
     // Collect any text blocks from this response
     const textContent = extractText(response.blocks);
-    if (textContent) onTextChunk(textContent);
+    if (textContent && !batch) onTextChunk(textContent);
 
     const currentThinkingBlocks = extractThinkingBlocks(response.blocks);
 
@@ -249,19 +268,29 @@ export async function runAgentLoop(
       name: tu.name,
       input: tu.input,
     }));
-    const thinkingBlocks = extractThinkingBlocks(response.blocks);
-    conversation.push({
-      role: "assistant",
-      content: textContent,
-      toolUses: assistantToolUses,
-      ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),
-    });
+    conversation.push(
+      agentLoopAssistantMessage(
+        textContent,
+        assistantToolUses,
+        currentThinkingBlocks,
+      ),
+    );
 
     // Execute each tool. ターン内共有キャッシュ（toolTurnCache）はバッチ開始時に
     // 破棄し、同一バッチのツール間でのみデータロードを共有する（stale 防止）。
     beginAgentToolTurn();
-    const toolResults: ToolResult[] = [];
+    const toolResults: AgentMessagePayload[] = [];
+    const addToolResult = (result: ToolResult) => {
+      const cut = formatAgentLoopToolResult(result, tokenBudget, countTokens);
+      toolResults.push(agentLoopToolResultMessage(cut.toolUseId, cut));
+      checkpoint(cut);
+    };
     for (const tu of toolUses) {
+      const saved = batch?.done.get(tu.id);
+      if (saved) {
+        toolResults.push(agentLoopToolResultMessage(tu.id, saved));
+        continue;
+      }
       // ask_user はデータ取得予算 (maxToolCalls) を消費せず別枠でカウント。
       // 適応的な多段質問が data fetch 予算を食い潰さないようにするため。
       if (tu.name === ASK_USER_TOOL) {
@@ -291,7 +320,7 @@ export async function runAgentLoop(
         };
         toolCallRecords.push(record);
         onToolComplete?.(record);
-        toolResults.push(rejected);
+        addToolResult(rejected);
         continue;
       }
 
@@ -304,7 +333,9 @@ export async function runAgentLoop(
       });
 
       // helper `result()` と衝突しないよう ToolResult は toolRes 名で受ける。
-      const capability = response.agentAuthorityCapabilities?.[tu.id];
+      const capability = batch
+        ? undefined
+        : response.agentAuthorityCapabilities?.[tu.id];
       const authorization = capability ? { ...capability } : undefined;
       const toolRes = authorization
         ? await executeTool(tu.name, tu.id, tu.input, authorization)
@@ -332,41 +363,11 @@ export async function runAgentLoop(
       toolCallRecords.push(record);
       onToolComplete?.(record);
 
-      toolResults.push(toolRes);
+      addToolResult(toolRes);
     }
 
     // Append tool results to conversation
-    const toolResultTokenCap = Math.max(
-      1,
-      Math.floor(tokenBudget * TOOL_RESULT_TOKEN_CAP_RATIO),
-    );
-    for (const tr of toolResults) {
-      // not-found 系は content:null + summary に理由を載せて返ってくる。
-      // JSON.stringify(null) の literal "null" を LLM に渡さず summary を会話へ
-      // 格上げする（summary も空なら明示の not-found メッセージ）。
-      let content: string;
-      if (tr.error) {
-        content = `Error: ${tr.error}`;
-      } else if (tr.content == null) {
-        content = tr.summary || "No result (not found).";
-      } else {
-        content = JSON.stringify(tr.content);
-      }
-      const contentTokens = countTokens(content);
-      if (contentTokens > toolResultTokenCap) {
-        const keepChars = Math.max(
-          1,
-          Math.floor((content.length * toolResultTokenCap) / contentTokens),
-        );
-        content = `${content.slice(0, keepChars)}...[truncated: 元 ${contentTokens} tokens]`;
-      }
-      conversation.push({
-        role: "tool_result",
-        toolUseId: tr.toolCallId,
-        content,
-        isError: !!tr.error,
-      });
-    }
+    for (const message of toolResults) conversation.push(message);
 
     onProgress({
       totalCalls,
@@ -378,26 +379,29 @@ export async function runAgentLoop(
     // Check limits — insert system message then let LLM respond once more.
     // 最終 result() に伝える stoppedReason もここで確定する（質問上限 →
     // 呼び出し上限 → トークン予算 の優先順は制御メッセージの選択と揃える）。
-    if (
-      totalCalls >= maxToolCalls ||
-      totalTokens >= tokenBudget ||
-      userQuestionCalls >= maxUserQuestions
-    ) {
-      if (userQuestionCalls >= maxUserQuestions) {
-        limitReason = "limit_questions";
-      } else if (totalCalls >= maxToolCalls) {
-        limitReason = "limit_calls";
-      } else {
-        limitReason = "limit_tokens";
-      }
-      const limitMsg =
-        limitReason === "limit_questions"
-          ? (options.userQuestionLimitMessage ?? options.callLimitMessage)
-          : limitReason === "limit_calls"
-            ? options.callLimitMessage
-            : options.tokenBudgetMessage;
-      conversation.push({ role: "user", content: limitMsg });
+    const reachedLimit = getAgentLoopLimitReason(
+      { totalCalls, userQuestionCalls, totalTokens },
+      limits,
+    );
+    if (reachedLimit) {
+      limitReason = reachedLimit;
+      conversation.push(agentLoopLimitMessage(limitReason, options));
       limitMessageInserted = true;
+    }
+    if (onCheckpoint) {
+      checkpoint({
+        kind: "counters",
+        counters: {
+          totalCalls,
+          userQuestionCalls,
+          totalTokens,
+          limitMessageInserted,
+          limitReason,
+          cost,
+          tokensIn,
+          tokensOut,
+        },
+      });
     }
   }
 }

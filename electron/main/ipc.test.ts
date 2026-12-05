@@ -1139,7 +1139,8 @@ describe("AgentRun 再開・破棄の IPC", () => {
             ok: true,
             value: {
               status:
-                command === "agent_run_close_after_preserve"
+                command === "agent_run_close_after_preserve" ||
+                command === AGENT_RUN_CHECKPOINT_COMMAND
                   ? "not_recording"
                   : "invalid",
             },
@@ -1175,40 +1176,162 @@ describe("AgentRun 再開・破棄の IPC", () => {
     },
   );
 
-  it("agent_run_checkpoint は旗が開いていても依存を使わず記録しない", async () => {
-    const readDependency = vi.fn((): never => {
-      throw new Error("依存に触れた");
-    });
-    const event = {
-      get sender() {
-        return readDependency();
-      },
-    };
-    const recording: LegacyRunRecording = {
-      enabled: true,
-      get lifecycle() {
-        return readDependency();
-      },
-      get recorder() {
-        return readDependency();
-      },
-    };
-    for (const [request, status] of [
-      [checkpoint, "not_recording"],
-      [null, "invalid"],
-    ] as const) {
-      await expect(
-        dispatchAgentRunInvoke(
-          AGENT_RUN_CHECKPOINT_COMMAND,
-          request,
-          event,
-          recording,
-          undefined,
-        ),
-      ).resolves.toEqual({ ok: true, value: { status } });
-    }
-    expect(readDependency).not.toHaveBeenCalled();
-  });
+  it.each([
+    ["送信元が違う", "refused", ["window", "identity", "issued"]],
+    ["認可で拒否", "refused", ["window", "identity", "issued", "gate"]],
+    [
+      "入力が不正",
+      "invalid",
+      ["window", "identity", "issued", "gate", "parse"],
+    ],
+    [
+      "入力検査が失敗",
+      "invalid",
+      ["window", "identity", "issued", "gate", "parse"],
+    ],
+    [
+      "workspace が違う",
+      "unrecorded",
+      ["window", "identity", "issued", "gate", "parse", "workspace"],
+    ],
+    [
+      "Run がない",
+      "unrecorded",
+      [
+        "window",
+        "identity",
+        "issued",
+        "gate",
+        "parse",
+        "workspace",
+        "recorder",
+      ],
+    ],
+    [
+      "書込みを受け付ける",
+      "recorded",
+      [
+        "window",
+        "identity",
+        "issued",
+        "gate",
+        "parse",
+        "workspace",
+        "recorder",
+      ],
+    ],
+    [
+      "記録器が拒絶",
+      "unrecorded",
+      [
+        "window",
+        "identity",
+        "issued",
+        "gate",
+        "parse",
+        "workspace",
+        "recorder",
+      ],
+    ],
+  ] as const)(
+    "agent_run_checkpoint は %s とき %s を返す",
+    async (scenario, status, order) => {
+      const calls: string[] = [];
+      const sender = { id: 7, isDestroyed: () => false };
+      const identity = { senderId: sender.id };
+      mocks.getWindow.mockImplementation(() => {
+        calls.push("window");
+        return { webContents: sender, isDestroyed: () => false };
+      });
+      const gate = await createProfileEgressGate(null);
+      vi.spyOn(gate, "issueCallerIdentity").mockImplementation(() => {
+        calls.push("identity");
+        return identity as ReturnType<typeof gate.issueCallerIdentity>;
+      });
+      vi.spyOn(gate, "isIssuedCallerIdentity").mockImplementation(() => {
+        calls.push("issued");
+        return scenario !== "送信元が違う";
+      });
+      const assertInvoke = vi
+        .spyOn(gate, "assertInvoke")
+        .mockImplementation(() => {
+          calls.push("gate");
+          if (scenario === "認可で拒否") throw new Error("秘密の認可情報");
+        });
+      const request = new Proxy(
+        scenario === "入力が不正"
+          ? { ...checkpoint, extra: "秘密の本文" }
+          : checkpoint,
+        {
+          ownKeys(target) {
+            calls.push("parse");
+            if (scenario === "入力検査が失敗") throw new Error("秘密の本文");
+            return Reflect.ownKeys(target);
+          },
+        },
+      );
+      const workspaceMatches = vi.fn(() => {
+        calls.push("workspace");
+        return scenario !== "workspace が違う";
+      });
+      const recordCheckpointCut = vi.fn(async () => {
+        calls.push("recorder");
+        if (scenario === "記録器が拒絶")
+          throw new Error("秘密の本文・パス・ID");
+        return scenario === "Run がない" ? "unrecorded" : "recorded";
+      });
+      const logging = (["warn", "error", "log", "debug"] as const).map(
+        (level) => vi.spyOn(console, level).mockImplementation(() => {}),
+      );
+      const recording: LegacyRunRecording = {
+        enabled: true,
+        recorder: {} as Extract<
+          LegacyRunRecording,
+          { enabled: true }
+        >["recorder"],
+        lifecycle: {
+          workspaceMatches,
+          recorder: { recordCheckpointCut },
+        } as unknown as AgentRunLifecycle,
+      };
+      try {
+        await expect(
+          dispatchAgentRunInvoke(
+            AGENT_RUN_CHECKPOINT_COMMAND,
+            request,
+            { sender } as Parameters<typeof dispatchAgentRunInvoke>[2],
+            recording,
+            gate,
+          ),
+        ).resolves.toEqual({ ok: true, value: { status } });
+        expect(calls).toEqual(order);
+        if (calls.includes("gate")) {
+          expect(assertInvoke).toHaveBeenCalledExactlyOnceWith(
+            AGENT_RUN_CHECKPOINT_COMMAND,
+            { callerIdentity: identity },
+          );
+        }
+        if (calls.includes("workspace")) {
+          expect(workspaceMatches).toHaveBeenCalledExactlyOnceWith(
+            scope.expectedWorkspacePath,
+          );
+        }
+        if (calls.includes("recorder")) {
+          expect(recordCheckpointCut).toHaveBeenCalledExactlyOnceWith(
+            {
+              senderId: sender.id,
+              operationId: operation.operationId,
+              projectId: operation.projectId,
+            },
+            checkpoint.cut,
+          );
+        }
+        for (const spy of logging) expect(spy).not.toHaveBeenCalled();
+      } finally {
+        for (const spy of logging) spy.mockRestore();
+      }
+    },
+  );
 });
 
 describe("Agent approval capability exchange helpers", () => {

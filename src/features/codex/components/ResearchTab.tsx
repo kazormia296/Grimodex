@@ -4,6 +4,8 @@ import { CodexContentEditor } from "./CodexContentEditor";
 interface ResearchTabProps {
   notes: string;
   onNotesChange: (notes: string) => void;
+  /** 進むと、editor を `notes` から作り直す（再読み込みと下書きの戻し）。 */
+  reloadToken?: number;
   /** 別窓が同一 entry を編集中 → notes も read-only（advisory lock）。 */
   readOnly?: boolean;
 }
@@ -11,6 +13,7 @@ interface ResearchTabProps {
 export function ResearchTab({
   notes,
   onNotesChange,
+  reloadToken = 0,
   readOnly = false,
 }: ResearchTabProps) {
   const { t } = useTranslation();
@@ -24,6 +27,7 @@ export function ResearchTab({
           </span>
         </label>
         <CodexContentEditor
+          key={reloadToken}
           basic
           content={notes}
           onContentChange={onNotesChange}

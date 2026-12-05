@@ -1,3 +1,4 @@
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type {
   MapSticky,
   MapEdge,
@@ -25,6 +26,7 @@ export interface BuildMapContextInput {
    * lookup map を caller 側で組み立てて渡す。null を返すと endpoint 解決失敗。
    */
   resolveLabel: (position: MapNodePosition) => ResolvedLabel | null;
+  onCodexEdge?: () => void;
 }
 
 const KIND_LABEL: Record<NodeRefType, string> = {
@@ -204,6 +206,12 @@ export function buildMapContextMarkdown(input: BuildMapContextInput): string {
     if (!fromLabel || !toLabel) continue;
 
     edgeLines.push(renderEdge(edge, fromLabel, toLabel));
+    if (
+      AGENT_RUN_NOTIFY_ENABLED &&
+      (fromLabel.kind === "codex" || toLabel.kind === "codex")
+    ) {
+      input.onCodexEdge?.();
+    }
   }
   if (edgeLines.length > 0) {
     sections.push(["## Edges", ...edgeLines].join("\n"));

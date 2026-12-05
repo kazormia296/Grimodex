@@ -157,6 +157,9 @@ type BrowserPlotBranchTransition = {
 const RUST_ONLY_BROWSER_TABLES = new Set([
   "agent_run_interactions",
   "agent_runs",
+  "session_work_plans",
+  "session_work_tasks",
+  "session_work_task_links",
   "fts_meta",
   "codex_fts",
   "codex_fts_en",
@@ -1729,7 +1732,7 @@ const BROWSER_DOMAIN_MIGRATION_INDEXES = [
 
 function browserSchemaObjectExists(
   db: Database,
-  type: "table" | "index",
+  type: "table" | "index" | "trigger",
   name: string,
 ): boolean {
   const statement = db.prepare(
@@ -2128,6 +2131,24 @@ async function browserPayloadFingerprint(
 // database replays them on top of the canonical DDL; a persisted one runs
 // only the steps it is missing. `markDirty` fires once per applied step.
 function ensureBrowserSchema(db: Database, markDirty: () => void): void {
+  // HSR/1: a persisted database may predate the `scene_ref` column and its
+  // capture trigger. Existing rows are not backfilled here.
+  const changeEventColumns = browserTableColumns(db, "change_events");
+  if (changeEventColumns.length > 0) {
+    const contract = schemaContract as BrowserSchemaContract;
+    if (!changeEventColumns.includes("scene_ref")) {
+      const column = contract.tables.change_events.columns.scene_ref;
+      db.run(
+        `ALTER TABLE change_events ADD COLUMN scene_ref ${column.declaredType}`,
+      );
+      markDirty();
+    }
+    const trigger = "change_events_scene_ref_capture";
+    if (!browserSchemaObjectExists(db, "trigger", trigger)) {
+      db.run(contract.triggers[trigger]);
+      markDirty();
+    }
+  }
   const ledgerTableExists =
     db.exec(
       "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'idempotency_requests'",
