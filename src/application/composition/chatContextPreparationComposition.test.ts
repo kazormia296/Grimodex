@@ -1,6 +1,31 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type { EventRow } from "@/features/chronicle/api";
 import { debugLog } from "@/lib/debugLog";
+import {
+  ensureTokenizer,
+  getTokenEstimatorFamily,
+} from "@/features/chat/contextBuilder";
+import type { ChatContextPreparationInput } from "@/application/chat/chatContextPreparation";
+import type { CodexEntryPhase } from "@/db/schema";
+import type { CodexContextEntry } from "@/features/codex/api";
+import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useTabStore } from "@/features/editor/tabStore";
+import {
+  useUnplacedBeatsStore,
+  type UnplacedBeat,
+} from "@/features/editor/beat/unplacedBeatsStore";
+import { usePlotThreadStore } from "@/features/plot-threads/plotThreadStore";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 
 const m = vi.hoisted(() => ({
   getProjectCalendar: vi.fn(),
@@ -9,6 +34,17 @@ const m = vi.hoisted(() => ({
   listEvents: vi.fn(),
   listSceneEventsForProject: vi.fn(),
   listCodexIdsHiddenFromAi: vi.fn(),
+  enabled: false,
+  treeNode: vi.fn(),
+  sceneContent: vi.fn(),
+  scenesFull: vi.fn(),
+  entries: vi.fn(),
+  phases: vi.fn(),
+  details: vi.fn(),
+  relations: vi.fn(),
+  positions: vi.fn(),
+  pinned: vi.fn(),
+  edges: vi.fn(),
 }));
 
 vi.mock("@/features/chronicle/api", async (importOriginal) => ({
@@ -30,7 +66,86 @@ vi.mock(
   }),
 );
 
-import { buildChronicleSnapshotTextForScene } from "./chatContextPreparationComposition";
+vi.mock("@/application/chat/agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return m.enabled;
+  },
+}));
+vi.mock("@/features/tree/api", async (original) => ({
+  ...(await original()),
+  getNode: m.treeNode,
+  loadSceneContent: m.sceneContent,
+  loadScenesFull: m.scenesFull,
+}));
+vi.mock("@/features/project/contextAtoms", async (original) => ({
+  ...(await original()),
+  fetchProjectContext: async () => ({ title: "航海", language: "ja" }),
+}));
+vi.mock("@/features/codex/api", async (original) => ({
+  ...(await original()),
+  listCodexContextMetadata: m.entries,
+  listCodexEntriesForContextByIds: async (_project: string, ids: string[]) =>
+    (await m.entries()).filter((row: CodexContextEntry) =>
+      ids.includes(row.id),
+    ),
+}));
+vi.mock("@/features/codex/phaseApi", async (original) => ({
+  ...(await original()),
+  listPhasesByEntryIds: async (ids: string[]) =>
+    (await m.phases()).filter((phase: CodexEntryPhase) =>
+      ids.includes(phase.entryId),
+    ),
+  listDetailOverridesByPhaseIds: async () => [],
+}));
+vi.mock("@/features/codex/detailApi", async (original) => ({
+  ...(await original()),
+  listContextDetailsByEntryIds: m.details,
+  listRawDetailValuesByEntryIds: async () => [],
+}));
+vi.mock("@/features/codex/rustMatcher", async (original) => ({
+  ...(await original()),
+  findMentionedEntriesAsync: async (input: string, rows: CodexContextEntry[]) =>
+    rows.filter((row) => input.includes(row.name)),
+}));
+vi.mock("@/features/codex/codexRelationApi", async (original) => ({
+  ...(await original()),
+  listCodexRelations: m.relations,
+}));
+vi.mock("@/features/map/mapApi", async (original) => ({
+  ...(await original()),
+  getMapBoard: async () => ({ title: "航海図", projectId: "project-1" }),
+  listNodePositions: m.positions,
+  listUserEdges: m.edges,
+  listFrames: async () => [],
+  listStickies: async () => [],
+  listAiBranches: async () => [],
+}));
+vi.mock("@/features/labels/labelApi", async (original) => ({
+  ...(await original()),
+  listNodeLabels: async () => [],
+}));
+vi.mock("@/features/foreshadow/api", async (original) => ({
+  ...(await original()),
+  getSceneForeshadowContext: async () => ({ setups: [], payoffs: [] }),
+  listOpenForeshadowsForContext: async () => [],
+}));
+vi.mock("@/features/chat/chatApi", async (original) => ({
+  ...(await original()),
+  getSessionForProject: async () => ({ id: "session" }),
+  listPinnedCodexEntries: m.pinned,
+  listPinnedSnippetEntries: async () => [],
+  listPinnedStickyEntries: async () => [],
+  listSummaries: async () => [],
+}));
+vi.mock("@/features/chat/semanticRecall", async (original) => ({
+  ...(await original()),
+  fetchSemanticRecall: async () => [],
+}));
+
+import {
+  buildChronicleSnapshotTextForScene,
+  chatContextPreparationComposition,
+} from "./chatContextPreparationComposition";
 
 function event(overrides: Partial<EventRow> = {}): EventRow {
   return {
@@ -318,5 +433,603 @@ describe("buildChronicleSnapshotTextForScene", () => {
     );
 
     expect(m.listCodexIdsHiddenFromAi).not.toHaveBeenCalled();
+  });
+});
+
+const scene: TreeNodeData = {
+  id: "scene-1",
+  projectId: "project-1",
+  parentId: "folder",
+  nodeType: "scene",
+  title: "現在場面",
+  synopsis: null,
+  intent: null,
+  storyTimeOrder: null,
+  storyTimeLabel: null,
+  povCharacterId: null,
+  locationId: null,
+  sortOrder: "a1",
+  status: null,
+  charCount: 0,
+  createdAt: "",
+  updatedAt: "",
+};
+const folder: TreeNodeData = {
+  ...scene,
+  id: "folder",
+  parentId: null,
+  nodeType: "folder",
+  title: "章",
+  sortOrder: "a0",
+};
+const earlier: TreeNodeData = {
+  ...scene,
+  id: "earlier",
+  sortOrder: "a0",
+  title: "前の場面",
+};
+
+function codex(
+  id: string,
+  name: string,
+  props: Partial<CodexContextEntry> = {},
+): CodexContextEntry {
+  return {
+    id,
+    name,
+    projectId: "project-1",
+    type: "character",
+    parentId: null,
+    aliases: null,
+    excludedAliases: null,
+    summary: "要約",
+    content: "",
+    tagsCache: null,
+    contextMode: "mentioned",
+    childrenBudget: "compact",
+    sourceChatMessageId: null,
+    version: 7,
+    createdAt: "",
+    updatedAt: "",
+    ...props,
+  };
+}
+
+function prosemirror(text: string, marks?: unknown[]) {
+  return JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text, marks }] }],
+  });
+}
+
+function prepare(overrides: Partial<ChatContextPreparationInput> = {}) {
+  return chatContextPreparationComposition.prepare({
+    requestId: "test",
+    purpose: "send",
+    privacy: "private",
+    projectId: "project-1",
+    sessionId: null,
+    effectiveSceneId: scene.id,
+    activeSceneId: scene.id,
+    activeProjectId: "project-1",
+    chatScope: "scene",
+    scopeAnchorId: null,
+    threadFocus: null,
+    mode: "agent",
+    agentToolsAvailable: false,
+    route: null,
+    budget: { contextWindow: 16_384, deliveryMode: "cache" },
+    messages: [],
+    outgoingUserMessage: "",
+    mentionedSceneIds: [],
+    mentionedCodexIds: [],
+    inputPinnedEntryIds: [],
+    excludedAutoEntryIds: [],
+    sessionStableCodexIds: [],
+    sessionStableContextInitialized: false,
+    includeBodies: true,
+    includeMapBoard: false,
+    mapBoardId: null,
+    trackRecallPromote: false,
+    allowSceneRecallSeedFallback: false,
+    ...overrides,
+  });
+}
+
+function expectExposure(
+  result: Awaited<ReturnType<typeof prepare>>,
+  rows: CodexContextEntry[],
+  unrecorded: boolean,
+) {
+  const cache = [...(result.cacheSegments ?? []), result.volatileTail].join(
+    "\n",
+  );
+  for (const row of rows) {
+    expect(result.prompt).toContain(row.name);
+    expect(cache).toContain(row.name);
+    expect(
+      result.injectionExposure?.unrecorded ||
+        result.injectionExposure?.items.some((item) => item.entryId === row.id),
+      row.id,
+    ).toBe(true);
+  }
+  expect(result.injectionExposure?.unrecorded).toBe(unrecorded);
+}
+
+describe("最初の送信に採択された Codex の露出", () => {
+  beforeAll(async () => {
+    const wasm = readFileSync(
+      new URL(
+        "../../../node_modules/tiktoken/lite/tiktoken_bg.wasm",
+        import.meta.url,
+      ),
+    );
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(new Uint8Array(wasm), {
+          headers: { "Content-Type": "application/wasm" },
+        }),
+    );
+    await ensureTokenizer();
+    expect(getTokenEstimatorFamily()).toBe("o200k_base");
+  });
+  afterAll(() => vi.unstubAllGlobals());
+
+  beforeEach(() => {
+    m.enabled = true;
+    setChronicleRows([]);
+    m.treeNode.mockResolvedValue(scene);
+    m.sceneContent.mockResolvedValue(prosemirror("原稿。"));
+    m.scenesFull.mockResolvedValue(new Map());
+    for (const mock of [
+      m.entries,
+      m.phases,
+      m.details,
+      m.relations,
+      m.positions,
+      m.pinned,
+      m.edges,
+    ])
+      mock.mockResolvedValue([]);
+    useTreeStore.setState({ nodes: [folder, earlier, scene] });
+    usePhaseStore.setState({
+      resolutionMode: "reading",
+      projectResolutionModeMissing: false,
+      sceneTimeIndex: buildSceneTimeIndex([folder, earlier, scene]),
+    });
+    useTabStore.setState({ tabs: [], activeTabId: null, activeGroupIndex: 0 });
+    useUnplacedBeatsStore.setState({ sceneBeats: {} });
+    usePlotThreadStore.setState({ threads: [], links: [] });
+  });
+
+  it("言及・pin・常時・直下子を版つきで記録し、旗を閉じると送信結果だけ返す", async () => {
+    const mention = codex("mention", "海を渡る人");
+    const pin = codex("pin", "船を作る人");
+    const always = codex("always", "帆を張る人", { contextMode: "always" });
+    const child = codex("child", "舵を取る人", { parentId: pin.id });
+    m.entries.mockResolvedValue([mention, pin, always, child]);
+    m.pinned.mockResolvedValue([
+      { ...pin, pinSource: "manual", withChildren: true },
+    ]);
+    const args = { sessionId: "session", mentionedCodexIds: [mention.id] };
+    const withExposure = await prepare(args);
+    expectExposure(withExposure, [mention, pin, always, child], false);
+    expect(
+      withExposure.injectionExposure?.items.map(({ entryId }) => entryId),
+    ).toEqual(["always", "child", "mention", "pin"]);
+    m.enabled = false;
+    const withoutExposure = await prepare(args);
+    expect(withoutExposure).not.toHaveProperty("injectionExposure");
+    const { injectionExposure: _exposure, ...result } = withExposure;
+    expect(result).toEqual(withoutExposure);
+  });
+
+  it("Codex focus の年表と同じ読みから解除と全適用 Phase の版を記録する", async () => {
+    const focus = codex("focus", "航路を記す人", { contextMode: "hidden" });
+    m.entries.mockResolvedValue([focus]);
+    const phases: CodexEntryPhase[] = [
+      {
+        id: "release",
+        entryId: focus.id,
+        anchorNodeId: earlier.id,
+        label: "航路の発見",
+        contextModeOverride: "mentioned",
+        summaryOverride: null,
+        contentOverride: null,
+        version: 2,
+        createdAt: "",
+        updatedAt: "",
+      },
+      {
+        id: "later",
+        entryId: focus.id,
+        anchorNodeId: scene.id,
+        label: "航路の開拓",
+        contextModeOverride: null,
+        summaryOverride: "新しい航路",
+        contentOverride: null,
+        version: 3,
+        createdAt: "",
+        updatedAt: "",
+      },
+    ];
+    m.phases.mockResolvedValue(phases);
+    const result = await prepare({
+      effectiveSceneId: null,
+      chatScope: "codex",
+      scopeAnchorId: focus.id,
+    });
+    expectExposure(result, [focus], false);
+    expect(result.prompt).toContain("航路の発見");
+    expect(result.prompt).toContain("航路の開拓");
+    expect(result.injectionExposure?.items).toEqual([
+      {
+        entryId: focus.id,
+        entryVersion: 7,
+        released: true,
+        appliedPhases: [
+          { phaseId: "release", phaseVersion: 2 },
+          { phaseId: "later", phaseVersion: 3 },
+        ],
+      },
+    ]);
+  });
+
+  it.each(["plain", "cache"] as const)(
+    "%s の予算を振っても、送った Codex 名の版または未記録の印が残る",
+    async (deliveryMode) => {
+      const parent = codex("parent", "北天の航路図");
+      const child = codex("child", "北天の灯台", { parentId: parent.id });
+      const related = codex("related", "南洋の測量隊");
+      const tab = codex("tab", "右舷の船大工");
+      const pov = codex("pov", "朝番の見張り役");
+      const beatPov = codex("beat", "夜番の伝令役");
+      const map = codex("map", "西浜の停泊地");
+      const chronicle = codex("chronicle", "年表の観測者");
+      const rows = [parent, child, related, tab, pov, beatPov, map, chronicle];
+      m.entries.mockResolvedValue(rows);
+      useTreeStore.setState({
+        nodes: [
+          folder,
+          {
+            ...scene,
+            povCharacterId: pov.id,
+            chronicleStartTime: 100,
+            chronicleStartGranularity: "day",
+          },
+        ],
+      });
+      useTabStore.setState({
+        activeTabId: tab.id,
+        tabs: [{ nodeId: tab.id, contentType: "codex", isPreview: false }],
+      });
+      m.sceneContent.mockResolvedValue(
+        prosemirror("長い原稿の一節。".repeat(320)),
+      );
+      useUnplacedBeatsStore.setState({
+        sceneBeats: {
+          [scene.id]: [
+            {
+              id: "beat",
+              beatType: "free",
+              pov: beatPov.id,
+              collapsed: false,
+              content: [{ type: "text", text: "出港する" }],
+            },
+          ],
+        },
+      });
+      m.relations.mockResolvedValue([
+        {
+          fromCodexId: parent.id,
+          toCodexId: related.id,
+          label: "協力者",
+          directionality: "directed",
+        },
+      ]);
+      m.positions.mockResolvedValue([
+        { id: "start", nodeRefType: "codex", codexEntryId: map.id },
+        { id: "end", nodeRefType: "scene", treeNodeId: scene.id },
+      ]);
+      m.edges.mockResolvedValue([
+        {
+          fromPositionId: "start",
+          toPositionId: "end",
+          direction: "forward",
+        },
+      ]);
+      setChronicleRows([
+        event({
+          primaryCodexId: chronicle.id,
+          startTime: 10,
+          startGranularity: "day",
+        }),
+      ]);
+      m.listEventParticipantsForProject.mockResolvedValue([]);
+
+      for (const focus of [false, true]) {
+        const args: Partial<ChatContextPreparationInput> = {
+          ...(focus
+            ? {
+                effectiveSceneId: null,
+                chatScope: "codex",
+                scopeAnchorId: parent.id,
+              }
+            : { mentionedCodexIds: [parent.id] }),
+          includeMapBoard: true,
+          mapBoardId: "board",
+        };
+        let preparedWindows = 0;
+        for (const contextWindow of [
+          400, 650, 850, 1050, 1400, 1900, 2600, 4096, 8192, 16384, 65536,
+        ]) {
+          const input = {
+            ...args,
+            budget: { contextWindow, deliveryMode, maxOutputTokens: 100 },
+          };
+          const result = await prepare(input).catch((error: unknown) => {
+            // FOCUS の必須部分さえ収まらない窓では送信文字列が生成されない。
+            if (!focus || contextWindow === 65_536) throw error;
+            expect(error).toMatchObject({
+              message: "required focus context exceeds the available budget",
+            });
+            return null;
+          });
+          if (!result) continue;
+          preparedWindows += 1;
+          const sent =
+            deliveryMode === "plain"
+              ? result.prompt
+              : [
+                  ...(result.cacheSegments ?? []),
+                  result.volatileTail ?? "",
+                ].join("\n");
+          const exposure = result.injectionExposure;
+          expect(exposure).toBeDefined();
+          for (const row of rows) {
+            if (sent.includes(row.name)) {
+              expect(
+                exposure?.unrecorded ||
+                  exposure?.items.some(({ entryId }) => entryId === row.id),
+                `${row.id} / ${contextWindow} / focus=${focus}`,
+              ).toBe(true);
+            }
+          }
+          if (contextWindow === 65_536) {
+            for (const row of focus
+              ? [parent, child, related, tab, map]
+              : rows) {
+              expect(sent).toContain(row.name);
+            }
+            m.enabled = false;
+            const withoutExposure = await prepare(input);
+            m.enabled = true;
+            expect(withoutExposure).not.toHaveProperty("injectionExposure");
+            const { injectionExposure: _exposure, ...delivery } = result;
+            expect(delivery).toEqual(withoutExposure);
+          }
+        }
+        expect(preparedWindows).toBeGreaterThanOrEqual(3);
+      }
+    },
+  );
+
+  it("自動展開の子孫を実際に描画した階層から記録する", async () => {
+    const parent = codex("parent", "航海士の一族", {
+      childrenBudget: "compact",
+    });
+    const child = codex("child", "母の航海士", { parentId: parent.id });
+    const grandchild = codex("grandchild", "孫の航海士", {
+      parentId: child.id,
+    });
+    const overBudget = codex(
+      "over-budget",
+      "子の予算を超える名前".repeat(500),
+      {
+        parentId: grandchild.id,
+      },
+    );
+    m.entries.mockResolvedValue([parent, child, grandchild, overBudget]);
+    const result = await prepare({ mentionedCodexIds: [parent.id] });
+    expect(result.prompt).not.toContain(overBudget.name);
+    expect(
+      result.injectionExposure?.items.map(({ entryId }) => entryId),
+    ).toEqual([child.id, grandchild.id, parent.id]);
+    expectExposure(result, [parent, child, grandchild], false);
+  });
+
+  it("詳細参照の名前が出た場合に記録の欠けを示す", async () => {
+    const ref = codex("ref", "師匠の航海士");
+    const source = codex("source", "弟子の航海士", { contextMode: "always" });
+    m.entries.mockResolvedValue([source, ref]);
+    m.details.mockResolvedValue([
+      {
+        entryId: source.id,
+        definitionId: "mentor",
+        fieldName: "師匠",
+        fieldType: "codex_reference",
+        value: ref.id,
+      },
+    ]);
+    expectExposure(await prepare(), [ref], true);
+  });
+
+  it.each([false, true])(
+    "関係または相互言及の名前を出すと記録の欠けを示す（相互言及 %s）",
+    async (mutual) => {
+      const other = codex("other", "別航路にいる人");
+      const source = codex(
+        mutual ? "mutual-source" : "relation-source",
+        "船団を率いる人",
+        {
+          summary: mutual ? other.name : "要約",
+        },
+      );
+      m.entries.mockResolvedValue([source, other]);
+      if (!mutual)
+        m.relations.mockResolvedValue([
+          {
+            fromCodexId: source.id,
+            toCodexId: other.id,
+            label: "同僚",
+            directionality: "directed",
+          },
+        ]);
+      const result = await prepare({
+        effectiveSceneId: null,
+        chatScope: "codex",
+        scopeAnchorId: source.id,
+      });
+      expectExposure(result, [other], true);
+      expect(result.prompt).toContain(mutual ? "referenced from" : "同僚");
+    },
+  );
+
+  it("タブの Codex 項目の版を記録する", async () => {
+    const tab = codex("tab", "編集中の航海士");
+    m.entries.mockResolvedValue([tab]);
+    useTabStore.setState({
+      activeTabId: tab.id,
+      tabs: [{ nodeId: tab.id, contentType: "codex", isPreview: false }],
+    });
+    const prepared = prepare();
+    useTabStore.setState({ tabs: [], activeTabId: null });
+    expectExposure(await prepared, [tab], false);
+  });
+
+  it.each(["POV", "semantic link"])(
+    "%s の名前が出た場合に記録の欠けを示す",
+    async (kind) => {
+      const row = codex("identity", "見張り当番の人");
+      m.entries.mockResolvedValue([row]);
+      if (kind === "POV")
+        useTreeStore.setState({
+          nodes: [{ ...scene, povCharacterId: row.id }],
+        });
+      else
+        m.sceneContent.mockResolvedValue(
+          prosemirror("見張り", [
+            {
+              type: "codexSemanticLink",
+              attrs: { entryId: row.id, label: "旧名" },
+            },
+          ]),
+        );
+      expectExposure(await prepare(), [row], true);
+    },
+  );
+
+  it.each(["scene", "folder", "project", "thread"] as const)(
+    "%s の保留ビートに出た POV 名の記録の欠けを示す",
+    async (scope) => {
+      const row = codex("beat-pov", "次のビートの視点人物");
+      m.entries.mockResolvedValue([row]);
+      const beat: UnplacedBeat = {
+        id: "beat",
+        beatType: "free",
+        pov: row.id,
+        collapsed: false,
+        content: [{ type: "text", text: "出港する" }],
+      };
+      useUnplacedBeatsStore.setState({ sceneBeats: { [scene.id]: [beat] } });
+      m.scenesFull.mockResolvedValue(
+        new Map([
+          [scene.id, { content: "", unplacedBeatsDoc: JSON.stringify([beat]) }],
+        ]),
+      );
+      const threadFocus =
+        scope === "thread" ? { threadId: "thread", title: "航海の筋" } : null;
+      if (threadFocus) {
+        useTreeStore.setState({
+          nodes: [folder, { ...scene, charCount: 100_001 }],
+        });
+        usePlotThreadStore.setState({
+          threads: [{ id: threadFocus.threadId }] as ReturnType<
+            typeof usePlotThreadStore.getState
+          >["threads"],
+          links: [
+            { threadId: threadFocus.threadId, nodeId: scene.id },
+          ] as ReturnType<typeof usePlotThreadStore.getState>["links"],
+        });
+      }
+      expectExposure(
+        await prepare({
+          effectiveSceneId: scope === "scene" ? scene.id : null,
+          chatScope: scope === "thread" ? "project" : scope,
+          scopeAnchorId: scope === "folder" ? folder.id : null,
+          threadFocus,
+          includeBodies: scope === "scene",
+        }),
+        [row],
+        true,
+      );
+    },
+  );
+
+  it("Map で辺が成立したときだけ端点名の記録の欠けを示す", async () => {
+    const from = codex("from", "地図の出発地点");
+    const to = codex("to", "地図の到着地点");
+    m.entries.mockResolvedValue([from, to]);
+    m.positions.mockResolvedValue(
+      [from, to].map(({ id }) => ({
+        id,
+        nodeRefType: "codex",
+        codexEntryId: id,
+      })),
+    );
+    const args = { includeMapBoard: true, mapBoardId: "board" };
+    m.edges.mockResolvedValue([
+      {
+        fromPositionId: from.id,
+        toPositionId: "missing",
+        direction: "forward",
+      },
+    ]);
+    expect((await prepare(args)).injectionExposure).toEqual({
+      items: [],
+      unrecorded: false,
+    });
+    m.edges.mockResolvedValue([
+      { fromPositionId: from.id, toPositionId: to.id, direction: "forward" },
+    ]);
+    expectExposure(await prepare(args), [from, to], true);
+  });
+
+  it("Chronicle に描画された人物名と居場所名の記録の欠けを示す", async () => {
+    const person = codex("chronicle-person", "年表にいる人");
+    const place = codex("chronicle-place", "年表にある港");
+    const dated = {
+      ...scene,
+      chronicleStartTime: 100,
+      chronicleStartGranularity: "day" as const,
+    };
+    useTreeStore.setState({ nodes: [folder, dated] });
+    m.entries.mockResolvedValue([person, place]);
+    setChronicleRows([
+      event({
+        primaryCodexId: person.id,
+        locationCodexId: place.id,
+        startTime: 10,
+        startGranularity: "day",
+      }),
+    ]);
+    m.listEventParticipantsForProject.mockResolvedValue([]);
+    expectExposure(await prepare(), [person, place], true);
+    setChronicleRows([
+      event({
+        primaryCodexId: null,
+        locationCodexId: null,
+        startTime: 10,
+        startGranularity: "day",
+      }),
+    ]);
+    m.listEventParticipantsForProject.mockResolvedValue([]);
+    const withoutPeople = await prepare();
+    expect(withoutPeople.prompt).toContain("秘密の出来事");
+    expect(withoutPeople.injectionExposure).toEqual({
+      items: [],
+      unrecorded: false,
+    });
   });
 });
