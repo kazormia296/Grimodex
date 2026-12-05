@@ -1670,7 +1670,7 @@ impl Database {
             let repair = conn.savepoint()?;
             for &(parent, _, ddl) in grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES {
                 if Self::table_exists_for_v28(&repair, parent)? {
-                    Self::install_mastra_step_index(&repair, ddl)?;
+                    Self::create_index_if_missing(&repair, ddl)?;
                 }
             }
             repair.commit()?;
@@ -5028,6 +5028,16 @@ impl Database {
                     CREATE INDEX IF NOT EXISTS idx_agent_run_interactions_run_id ON agent_run_interactions(run_id);",
             )?;
             Self::install_mastra_step_storage(&conn)?;
+            for &(_, ddl) in grimodex_core::workspace_schema::SESSION_WORK_TABLES {
+                conn.execute_batch(&ddl.replacen(
+                    "CREATE TABLE ",
+                    "CREATE TABLE IF NOT EXISTS ",
+                    1,
+                ))?;
+            }
+            for &(_, ddl) in grimodex_core::workspace_schema::SESSION_WORK_INDEXES {
+                Self::create_index_if_missing(&conn, ddl)?;
+            }
             repair_change_event_scene_refs_if_due(&conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?;
             // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
             // per-table triggers. Idempotent and last, so every table the
@@ -6615,7 +6625,7 @@ impl Database {
         Ok(())
     }
 
-    fn install_mastra_step_index(conn: &Connection, ddl: &str) -> anyhow::Result<()> {
+    fn create_index_if_missing(conn: &Connection, ddl: &str) -> anyhow::Result<()> {
         conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
         Ok(())
     }
@@ -6656,7 +6666,7 @@ impl Database {
             .iter()
             .chain(MASTRA_STEP_PART_INDEXES)
         {
-            Self::install_mastra_step_index(conn, ddl)?;
+            Self::create_index_if_missing(conn, ddl)?;
         }
         if exists && !has_step {
             conn.execute_batch(

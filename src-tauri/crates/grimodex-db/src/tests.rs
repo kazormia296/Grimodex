@@ -1052,6 +1052,81 @@ fn test_cascade_delete_session_to_messages() {
 }
 
 #[test]
+fn typed_chat_and_project_deletes_cascade_through_plans_tasks_and_links() {
+    use crate::chat_typed_writes::{
+        clear_project_history, delete_session, ClearProjectHistoryRequest, DeleteSessionRequest,
+    };
+    use crate::domain_writes::{project_delete, ProjectDeletePayload};
+
+    let db = test_db();
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects(id) VALUES ('session-work-project');
+             INSERT INTO chat_sessions(id, project_id)
+                VALUES ('s1','default-project'), ('s2','default-project'), ('s3','default-project'),
+                       ('s4','session-work-project');
+             INSERT INTO session_work_plans(plan_id, project_id, chat_session_id, status)
+                SELECT id, project_id, id, 'active' FROM chat_sessions;
+             INSERT INTO session_work_tasks(task_id, plan_id, project_id, position, title, status)
+                SELECT plan_id, plan_id, project_id, 0, 'Task title', 'ready' FROM session_work_plans;
+             INSERT INTO session_work_task_links(task_id, kind, ref_id)
+                SELECT task_id, 'tool_call', task_id FROM session_work_tasks;",
+        )?;
+        Ok(())
+    })
+    .expect("seed plans, tasks and links");
+
+    let assert_ids = |expected: &[&str]| {
+        db.with_conn(|conn| {
+            for (table, id) in [
+                ("session_work_plans", "plan_id"),
+                ("session_work_tasks", "task_id"),
+                ("session_work_task_links", "task_id"),
+            ] {
+                let mut stmt = conn.prepare(&format!("SELECT {id} FROM {table} ORDER BY {id}"))?;
+                let actual = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(actual, expected, "{table}");
+            }
+            Ok(())
+        })
+        .expect("inspect session work rows");
+    };
+    assert_ids(&["s1", "s2", "s3", "s4"]);
+
+    let result = delete_session(
+        &db,
+        DeleteSessionRequest {
+            project_id: "default-project".into(),
+            session_id: "s1".into(),
+        },
+    )
+    .expect("delete session");
+    assert_eq!(result.deleted, 1);
+    assert_ids(&["s2", "s3", "s4"]);
+
+    let result = clear_project_history(
+        &db,
+        ClearProjectHistoryRequest {
+            project_id: "default-project".into(),
+        },
+    )
+    .expect("clear history");
+    assert_eq!(result.deleted_sessions, 2);
+    assert_ids(&["s4"]);
+
+    project_delete(
+        &db,
+        ProjectDeletePayload {
+            project_id: "session-work-project".into(),
+        },
+    )
+    .expect("delete project");
+    assert_ids(&[]);
+}
+
+#[test]
 fn test_crud_settings() {
     let db = current_schema_db();
 

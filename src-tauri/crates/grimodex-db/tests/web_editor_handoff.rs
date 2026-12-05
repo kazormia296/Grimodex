@@ -14,6 +14,9 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const RUST_ONLY_BROWSER_TABLES: &[&str] = &[
+    "session_work_task_links",
+    "session_work_tasks",
+    "session_work_plans",
     "chat_message_chunks",
     "event_chunks",
     "fts_meta",
@@ -669,6 +672,36 @@ fn rejects_native_mastra_turn_admission_and_private_steps_before_publishing() {
             "{error}"
         );
         assert!(error.contains(table), "{error}");
+        assert_eq!(unpublished_workspace_count(&root), 0);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rejects_rows_in_each_session_work_table_before_publishing() {
+    let root = temp_dir("native-session-work");
+    for (supplied, canonical) in [
+        ("session_work_plans", "session_work_plans"),
+        ("session_work_tasks", "session_work_tasks"),
+        ("SESSION_WORK_TASK_LINKS", "session_work_task_links"),
+    ] {
+        let source = mutate_browser_database(&root.join(supplied), "project", "Book", |conn| {
+            conn.execute_batch(&format!(
+                "CREATE TABLE {supplied}(payload TEXT);
+                 INSERT INTO {supplied} VALUES ('untrusted');"
+            ))
+        });
+        let error = import_web_editor_workspace(
+            &settings_path(&root),
+            &handoff_json(&source, "project", "Book"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("SESSION_WORK_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED")
+                && error.contains(canonical),
+            "{error}"
+        );
         assert_eq!(unpublished_workspace_count(&root), 0);
     }
     std::fs::remove_dir_all(root).unwrap();

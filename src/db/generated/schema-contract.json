@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 51,
+  "schemaVersion": 52,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -14816,6 +14816,252 @@
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE schema_data_migrations ( migration_id TEXT NOT NULL, contract_version INTEGER NOT NULL CHECK(contract_version > 0), applied_at TEXT NOT NULL, PRIMARY KEY(migration_id) )"
     },
+    "session_work_plans": {
+      "kind": "table",
+      "columns": {
+        "chat_session_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "created_at": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "plan_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "project_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "status": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "updated_at": {
+          "ordinal": 6,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 4,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "chat_sessions",
+          "from": "chat_session_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE session_work_plans ( plan_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, chat_session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, status TEXT NOT NULL CHECK(status IN ('active','closed')), version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')) )"
+    },
+    "session_work_task_links": {
+      "kind": "table",
+      "columns": {
+        "created_at": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "effect": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "kind": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "outcome": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "ref_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 3
+        },
+        "task_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "updated_at": {
+          "ordinal": 6,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "session_work_tasks",
+          "from": "task_id",
+          "to": "task_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE session_work_task_links ( task_id TEXT NOT NULL REFERENCES session_work_tasks(task_id) ON DELETE CASCADE, kind TEXT NOT NULL CHECK(kind IN ('agent_run','ai_audit_execution','chat_message','tool_call')), ref_id TEXT NOT NULL CHECK(length(ref_id) BETWEEN 1 AND 256), effect TEXT CHECK(effect IS NULL OR length(effect) <= 32), outcome TEXT CHECK(outcome IS NULL OR length(outcome) <= 32), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (task_id, kind, ref_id) )"
+    },
+    "session_work_tasks": {
+      "kind": "table",
+      "columns": {
+        "created_at": {
+          "ordinal": 11,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "criterion": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "done_by": {
+          "ordinal": 9,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "expects_write": {
+          "ordinal": 6,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        },
+        "plan_id": {
+          "ordinal": 1,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "position": {
+          "ordinal": 3,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "project_id": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "status": {
+          "ordinal": 7,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "status_reason": {
+          "ordinal": 8,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "task_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "title": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "updated_at": {
+          "ordinal": 12,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": "datetime('now')",
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 10,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": "0",
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "session_work_plans",
+          "from": "plan_id",
+          "to": "plan_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE session_work_tasks ( task_id TEXT PRIMARY KEY NOT NULL, plan_id TEXT NOT NULL REFERENCES session_work_plans(plan_id) ON DELETE CASCADE, project_id TEXT NOT NULL, position INTEGER NOT NULL CHECK(position >= 0), title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200), criterion TEXT CHECK(criterion IS NULL OR length(criterion) <= 500), expects_write INTEGER NOT NULL DEFAULT 0 CHECK(expects_write IN (0,1)), status TEXT NOT NULL CHECK(status IN ('ready','in_progress','blocked','review','done','cancelled')), status_reason TEXT CHECK(status_reason IS NULL OR length(status_reason) <= 200), done_by TEXT CHECK(done_by IS NULL OR done_by IN ('agent','author','main')), version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), CHECK ((status = 'done') = (done_by IS NOT NULL)) )"
+    },
     "snippet_entry_tags": {
       "kind": "table",
       "columns": {
@@ -18943,6 +19189,46 @@
       ],
       "createSql": "CREATE INDEX idx_scm_scene ON scene_codex_mentions(scene_id)"
     },
+    "idx_session_work_plans_chat_session_id": {
+      "table": "session_work_plans",
+      "unique": false,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "chat_session_id"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_session_work_plans_chat_session_id ON session_work_plans(chat_session_id)"
+    },
+    "idx_session_work_plans_one_active_session": {
+      "table": "session_work_plans",
+      "unique": true,
+      "partial": true,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "chat_session_id"
+        }
+      ],
+      "createSql": "CREATE UNIQUE INDEX idx_session_work_plans_one_active_session ON session_work_plans(chat_session_id) WHERE status = 'active'"
+    },
+    "idx_session_work_tasks_plan_position": {
+      "table": "session_work_tasks",
+      "unique": false,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "plan_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "position"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_session_work_tasks_plan_position ON session_work_tasks(plan_id, position)"
+    },
     "idx_snippet_entry_tags_tag_id": {
       "table": "snippet_entry_tags",
       "unique": false,
@@ -20017,6 +20303,15 @@
     "grimodex_clock_schema_data_migrations_ad": "CREATE TRIGGER \"grimodex_clock_schema_data_migrations_ad\" AFTER DELETE ON \"schema_data_migrations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_schema_data_migrations_ai": "CREATE TRIGGER \"grimodex_clock_schema_data_migrations_ai\" AFTER INSERT ON \"schema_data_migrations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_schema_data_migrations_au": "CREATE TRIGGER \"grimodex_clock_schema_data_migrations_au\" AFTER UPDATE ON \"schema_data_migrations\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_plans_ad": "CREATE TRIGGER \"grimodex_clock_session_work_plans_ad\" AFTER DELETE ON \"session_work_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_plans_ai": "CREATE TRIGGER \"grimodex_clock_session_work_plans_ai\" AFTER INSERT ON \"session_work_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_plans_au": "CREATE TRIGGER \"grimodex_clock_session_work_plans_au\" AFTER UPDATE ON \"session_work_plans\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_task_links_ad": "CREATE TRIGGER \"grimodex_clock_session_work_task_links_ad\" AFTER DELETE ON \"session_work_task_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_task_links_ai": "CREATE TRIGGER \"grimodex_clock_session_work_task_links_ai\" AFTER INSERT ON \"session_work_task_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_task_links_au": "CREATE TRIGGER \"grimodex_clock_session_work_task_links_au\" AFTER UPDATE ON \"session_work_task_links\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_tasks_ad": "CREATE TRIGGER \"grimodex_clock_session_work_tasks_ad\" AFTER DELETE ON \"session_work_tasks\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_tasks_ai": "CREATE TRIGGER \"grimodex_clock_session_work_tasks_ai\" AFTER INSERT ON \"session_work_tasks\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_session_work_tasks_au": "CREATE TRIGGER \"grimodex_clock_session_work_tasks_au\" AFTER UPDATE ON \"session_work_tasks\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_snippet_entry_tags_ad": "CREATE TRIGGER \"grimodex_clock_snippet_entry_tags_ad\" AFTER DELETE ON \"snippet_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_snippet_entry_tags_ai": "CREATE TRIGGER \"grimodex_clock_snippet_entry_tags_ai\" AFTER INSERT ON \"snippet_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_snippet_entry_tags_au": "CREATE TRIGGER \"grimodex_clock_snippet_entry_tags_au\" AFTER UPDATE ON \"snippet_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",

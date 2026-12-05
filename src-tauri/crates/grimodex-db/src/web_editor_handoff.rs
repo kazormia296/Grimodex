@@ -296,6 +296,28 @@ fn reject_native_mastra_turn_data(conn: &Connection) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn reject_native_session_work_rows(conn: &Connection) -> anyhow::Result<()> {
+    for &(table, _) in grimodex_core::workspace_schema::SESSION_WORK_TABLES {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE)",
+            [table],
+            |row| row.get(0),
+        )?;
+        if exists
+            && conn.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            anyhow::bail!(
+                "SESSION_WORK_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED: '{table}' contains Native-owned rows"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn validate_staged_sqlite(path: &Path) -> anyhow::Result<()> {
     let conn = Connection::open_with_flags(
         path,
@@ -304,6 +326,7 @@ fn validate_staged_sqlite(path: &Path) -> anyhow::Result<()> {
     harden_untrusted_connection(&conn)?;
     reject_untrusted_c2zc_boundary(&conn)?;
     reject_native_mastra_turn_data(&conn)?;
+    reject_native_session_work_rows(&conn)?;
     let quick_check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
     if quick_check != "ok" {
         anyhow::bail!("Web Editor SQLite integrity check failed: {quick_check}");

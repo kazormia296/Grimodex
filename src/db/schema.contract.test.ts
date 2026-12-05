@@ -53,6 +53,9 @@ type SchemaContract = {
 const RUST_ONLY_TABLES = new Set([
   "agent_run_interactions",
   "agent_runs",
+  "session_work_plans",
+  "session_work_tasks",
+  "session_work_task_links",
   "chronicle_date_migration_events",
   "fts_meta",
   "codex_fts",

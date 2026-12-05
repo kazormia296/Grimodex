@@ -117,7 +117,7 @@
     },
     {
       "path": "src/db/generated/schema-contract.json",
-      "sha256": "8e99aff7b5cc674e1de23579da5a0e4790699942d6966e02b79672e4f77aee1b"
+      "sha256": "32f26d54eea183dd3de3a749a0f88f8757d56c41dfdfd521545a450eaef8695c"
     },
     {
       "path": "docs/pr610-full-workload-risk.md",
