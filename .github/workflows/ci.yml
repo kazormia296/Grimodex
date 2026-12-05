@@ -2207,11 +2207,6 @@ jobs:
         shell: bash
         run: bash scripts/nir1-c-query-worker-ci.sh lifecycle
 
-      - name: Build private Q2/Q512 fixtures and run focused real-worker tests
-        if: "!inputs.canonical_profile || inputs.canonical_profile == 'c-query-workers'"
-        shell: bash
-        run: bash scripts/nir1-c-query-worker-ci.sh
-
       # SQLite locking differs by OS. Pull requests cover Linux and Windows in
       # their own jobs; this is the macOS leg (nightly, master push, dispatch).
       - name: Test database upgrades on macOS
@@ -2221,6 +2216,11 @@ jobs:
           set -euo pipefail
           cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --test workspace_migration_supervisor
           cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --lib live_db_watch
+
+      - name: Build private Q2/Q512 fixtures and run focused real-worker tests
+        if: "!inputs.canonical_profile || inputs.canonical_profile == 'c-query-workers'"
+        shell: bash
+        run: bash scripts/nir1-c-query-worker-ci.sh
 
   migration-recovery-gate:
     name: Migration recovery gate (Gate A2)

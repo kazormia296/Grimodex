@@ -922,7 +922,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
         [`${standalone.canonical_profile},${other}`, `${other},${standalone.canonical_profile}`]),
     ]) assert.deepEqual(admitted({ ...standalone, canonical_profile: profile }), ["canonical"]);
   }
-  assert.equal(workers.steps.length, 12);
+  assert.equal(workers.steps.length, 13);
   assert.deepEqual(workers.steps.slice(2, 4).map((step) => step.uses), [
     "dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8",
     "Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266",
@@ -964,7 +964,24 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
     if: "inputs.canonical_profile == 'c-query-lifecycle'",
     shell: "bash", run: "bash scripts/nir1-c-query-worker-ci.sh lifecycle",
   });
+  // Database upgrades depend on SQLite file locking, which differs by OS; this
+  // matrix is the only place macOS runs them.
   assert.deepEqual(workers.steps[11], {
+    name: "Test database upgrades on macOS",
+    if: "!inputs.canonical_profile && matrix.os == 'macos-latest'",
+    shell: "bash",
+    run: [
+      "set -euo pipefail",
+      "cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --test workspace_migration_supervisor",
+      "cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --lib live_db_watch",
+      "",
+    ].join("\n"),
+  });
+  const upgradeStepRuns = (inputs, os) => evaluateIf(workers.steps[11].if, { inputs, matrix: { os } });
+  assert.equal(upgradeStepRuns(defaults, "macos-latest"), true);
+  for (const os of ["ubuntu-latest", "windows-latest"]) assert.equal(upgradeStepRuns(defaults, os), false, os);
+  assert.equal(upgradeStepRuns(workerOnly, "macos-latest"), false);
+  assert.deepEqual(workers.steps[12], {
     name: "Build private Q2/Q512 fixtures and run focused real-worker tests",
     if: "!inputs.canonical_profile || inputs.canonical_profile == 'c-query-workers'",
     shell: "bash", run: "bash scripts/nir1-c-query-worker-ci.sh",
