@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { AGENT_RUN_TOOL_EXPOSURE } from "@/../electron/shared/agentRunToolExposure";
 import {
   AGENT_TOOLS,
   getDeterministicAgentTools,
@@ -7,6 +8,7 @@ import {
   READ_ONLY_TOOL_NAMES,
   RESEARCH_SUBAGENT_TOOL,
 } from "./toolDefinitions";
+import { CHAT_AGENT_IR_ENABLED } from "./chatAgentIrAvailability";
 import {
   AGENT_TOOL_MANIFEST,
   HERMES_ALLOWED_TOOL_NAMES,
@@ -16,6 +18,19 @@ import {
 } from "./toolManifest";
 
 describe("toolDefinitions", () => {
+  it("legacy の全 tool が再開時の露出の分類表に載っている", () => {
+    expect(Object.keys(AGENT_RUN_TOOL_EXPOSURE).sort()).toEqual(
+      AGENT_TOOLS.map(({ name }) => name).sort(),
+    );
+  });
+
+  it("原稿由来 IR を返す旗を開ける時は search_events の露出の分類を見直す", () => {
+    expect([
+      CHAT_AGENT_IR_ENABLED,
+      AGENT_RUN_TOOL_EXPOSURE.search_events,
+    ]).toEqual([false, "none"]);
+  });
+
   it("requires a dated event with explicit precision and documents uncertainty handling", () => {
     const tools = new Map(AGENT_TOOLS.map((tool) => [tool.name, tool]));
     const create = tools.get("create_event")!;
