@@ -2963,6 +2963,7 @@
       "convertToChapter": "新規章フォルダに変換"
     },
     "card": {
+      "beatHasRuby": "ルビを含む Beat は、本文の画面で直してください",
       "synopsisPlaceholder": "シノプシスを追加…",
       "expandSynopsis": "もっと見る",
       "empty": "空のシーン",
