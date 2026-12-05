@@ -8,6 +8,11 @@ import {
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import { createAgentRunNotifier } from "./agentRunNotifier";
 
+const sendCheckpoint = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("./agentRunCheckpointSend", () => ({
+  sendAgentRunCheckpoint: sendCheckpoint,
+}));
+
 type Deps = Parameters<typeof createAgentRunNotifier>[0];
 type Status = Awaited<ReturnType<Deps["notify"]>>;
 
@@ -554,4 +559,87 @@ describe("createAgentRunNotifier", () => {
     reply.resolve("recorded");
     retry.resolve("recorded");
   });
+});
+
+describe("途中経過を送る条件", () => {
+  const cut = {
+    kind: "tool_result",
+    toolUseId: "tool-1",
+    content: "{}",
+    isError: false,
+    summary: "読んだ",
+    tokensUsed: 1,
+  } as const;
+  afterEach(() => sendCheckpoint.mockClear());
+
+  it("開始が記録された回は、開始の後に送る", async () => {
+    const { turn } = setup();
+    await turn.start();
+    turn.checkpoint(cut);
+    await vi.waitFor(() =>
+      expect(sendCheckpoint).toHaveBeenCalledExactlyOnceWith(
+        scope,
+        cut,
+        undefined,
+      ),
+    );
+  });
+
+  it("開始の前は送らない", async () => {
+    const { turn } = setup();
+    turn.checkpoint(cut);
+    await vi.dynamicImportSettled();
+    expect(sendCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it.each(["not_recording", "unrecorded", "interrupted", "refused"] as const)(
+    "開始の結果が %s の回は送らない",
+    async (status) => {
+      const { turn, notify } = setup();
+      notify.mockResolvedValueOnce(status);
+      await turn.start();
+      turn.checkpoint(cut);
+      await turn.closed("provider_error");
+      await vi.dynamicImportSettled();
+      expect(sendCheckpoint).not.toHaveBeenCalled();
+    },
+  );
+
+  it("開始の結果が分からない回は送らない", async () => {
+    const { turn, notify } = setup();
+    notify.mockResolvedValueOnce("error");
+    await turn.start();
+    turn.checkpoint(cut);
+    await turn.closed("provider_error");
+    await vi.dynamicImportSettled();
+    expect(sendCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it("引き継いだ回は送らない", async () => {
+    const { forTurn } = setup();
+    const adopted = forTurn({
+      ...identity,
+      expectedWorkspacePath: scope.expectedWorkspacePath,
+    });
+    adopted.checkpoint(cut);
+    await adopted.closed("provider_error");
+    await vi.dynamicImportSettled();
+    expect(sendCheckpoint).not.toHaveBeenCalled();
+  });
+
+  it.each(["finalizing", "closed"] as const)(
+    "%s を呼んだ後は送らない",
+    async (event) => {
+      const { turn } = setup();
+      await turn.start();
+      const ending =
+        event === "closed"
+          ? turn.closed("provider_error")
+          : turn.finalizing("completed");
+      turn.checkpoint(cut);
+      await ending;
+      await vi.dynamicImportSettled();
+      expect(sendCheckpoint).not.toHaveBeenCalled();
+    },
+  );
 });
