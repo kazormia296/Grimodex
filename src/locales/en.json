@@ -423,9 +423,11 @@
     "delete": {
       "action": "Delete project",
       "confirmTitle": "Delete this project?",
-      "confirmBody": "\"{{title}}\" and all its manuscripts, Codex entries, and chat history will be permanently deleted. This cannot be undone.",
+      "confirmBody": "\"{{title}}\" and all its manuscripts, Codex entries, and chat history will be permanently deleted. This cannot be undone. If it has records of imported extraction results (the original proposals, approvals, and evidence behind events added to the Chronicle), they are deleted too and cannot be recovered. AI audit records are kept.",
       "success": "Project deleted",
       "failed": "Failed to delete project",
+      "failedKept": "Couldn't delete the project. \"{{title}}\" is still there.",
+      "failedKeptBusy": "Couldn't delete the project. \"{{title}}\" is still there. Try again after the current processing finishes.",
       "lastProject": "Cannot delete the last project in the workspace"
     }
   },

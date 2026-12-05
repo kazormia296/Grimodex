@@ -2113,52 +2113,86 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             "project '{}' has active lifecycle ownership; deletion is not admitted",
             payload.project_id
         );
-        let immutable_applications: i64 = tx.query_row(
-            "SELECT COUNT(*)
-               FROM narrative_proposal_applications a
-               INNER JOIN narrative_apply_commits c ON c.id = a.commit_id
-              WHERE c.project_id = ?1",
-            rusqlite::params![payload.project_id],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(
-            immutable_applications == 0,
-            "project '{}' has immutable Narrative applications; export or retain the project before deletion",
-            payload.project_id
-        );
-
-        // Several provenance tables intentionally have no FK to domain rows:
-        // immutable history must survive source deletion. A project delete is
-        // therefore allowed only before any immutable Application exists, and
-        // explicitly removes the remaining un-applied narrative graph so no
-        // run/task/revision rows are orphaned behind the root project row.
+        // The proposal set identifies the project when an Application has lost its commit.
+        let project_applications = "SELECT a.id
+              FROM narrative_proposal_applications a
+              JOIN narrative_apply_commits c ON c.id = a.commit_id
+             WHERE c.project_id = ?1
+             UNION ALL
+            SELECT a.id
+              FROM narrative_proposal_applications a
+              JOIN narrative_proposals p ON p.id = a.proposal_id
+              JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
+              LEFT JOIN narrative_apply_commits c ON c.id = a.commit_id
+             WHERE s.project_id = ?1 AND c.id IS NULL";
         tx.execute(
-            "DELETE FROM narrative_projection_freshness
-              WHERE application_id IN (
-                SELECT a.id
-                  FROM narrative_proposal_applications a
-                  INNER JOIN narrative_apply_commits c ON c.id = a.commit_id
-                 WHERE c.project_id = ?1
-              )",
+            &format!(
+                "DELETE FROM narrative_projection_freshness
+                  WHERE application_id IN ({project_applications})"
+            ),
             rusqlite::params![payload.project_id],
         )?;
         tx.execute(
-            "DELETE FROM narrative_projection_dependencies
-              WHERE application_id IN (
-                SELECT a.id
-                  FROM narrative_proposal_applications a
-                  INNER JOIN narrative_apply_commits c ON c.id = a.commit_id
-                 WHERE c.project_id = ?1
-              )",
+            &format!(
+                "DELETE FROM narrative_projection_dependencies
+                  WHERE application_id IN ({project_applications})"
+            ),
             rusqlite::params![payload.project_id],
         )?;
+        // Operations carry no project column. A lost commit's operations are reached only
+        // through the Applications that still name it, so this runs before those are deleted.
         tx.execute(
             "DELETE FROM narrative_apply_operations
               WHERE commit_id IN (
                 SELECT id FROM narrative_apply_commits WHERE project_id = ?1
+                 UNION
+                SELECT a.commit_id
+                  FROM narrative_proposal_applications a
+                  JOIN narrative_proposals p ON p.id = a.proposal_id
+                  JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
+                  LEFT JOIN narrative_apply_commits c ON c.id = a.commit_id
+                 WHERE s.project_id = ?1 AND c.id IS NULL
+                   -- Only when every record naming the lost commit is provably this project's.
+                   AND NOT EXISTS (
+                     SELECT 1 FROM narrative_proposal_applications o
+                      WHERE o.commit_id = a.commit_id
+                        AND NOT EXISTS (
+                          SELECT 1
+                            FROM narrative_proposals op
+                            JOIN narrative_proposal_sets os ON os.id = op.proposal_set_id
+                           WHERE op.id = o.proposal_id AND os.project_id = ?1
+                        )
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1 FROM narrative_application_contributions k
+                      WHERE k.commit_id = a.commit_id AND k.project_id <> ?1
+                   )
               )",
             rusqlite::params![payload.project_id],
         )?;
+        let has_applications: bool = tx.query_row(
+            &format!("SELECT EXISTS ({project_applications})"),
+            rusqlite::params![payload.project_id],
+            |row| row.get(0),
+        )?;
+        if has_applications {
+            // Keep the exact trigger definition installed in this workspace.
+            let trigger_sql: String = tx.query_row(
+                "SELECT sql FROM sqlite_master
+                  WHERE type = 'trigger' AND name = 'narrative_application_immutable_delete'",
+                [],
+                |row| row.get(0),
+            )?;
+            tx.execute_batch("DROP TRIGGER narrative_application_immutable_delete")?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM narrative_proposal_applications
+                      WHERE id IN ({project_applications})"
+                ),
+                rusqlite::params![payload.project_id],
+            )?;
+            tx.execute_batch(&trigger_sql)?;
+        }
         tx.execute(
             "DELETE FROM narrative_proposal_decisions
               WHERE proposal_id IN (
@@ -2244,10 +2278,6 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             "DELETE FROM narrative_proposal_sets WHERE project_id = ?1",
             rusqlite::params![payload.project_id],
         )?;
-        tx.execute(
-            "DELETE FROM narrative_extraction_runs WHERE project_id = ?1",
-            rusqlite::params![payload.project_id],
-        )?;
         // Upgraded workspaces may have received project_id through ALTER TABLE,
         // which cannot add the fresh-schema foreign key. Keep that legacy
         // cleanup inside the same trusted transaction as the root delete.
@@ -2255,11 +2285,18 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             "DELETE FROM lint_term_dictionary WHERE project_id = ?1",
             rusqlite::params![payload.project_id],
         )?;
+        // The project cascade deletes Runs with the change cursors that reference them.
         let deleted = tx.execute(
             "DELETE FROM projects WHERE id = ?1",
             rusqlite::params![payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "project '{}' not found", payload.project_id);
+        // Do not rely on that cascade alone: a Run table without the project foreign key would
+        // keep its rows. Deleting after the root row cannot trip a cursor's Run reference.
+        tx.execute(
+            "DELETE FROM narrative_extraction_runs WHERE project_id = ?1",
+            rusqlite::params![payload.project_id],
+        )?;
         tx.commit()?;
         Ok(())
     });
@@ -6730,6 +6767,10 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
         Ok(response)
     })
 }
+
+#[cfg(test)]
+#[path = "domain_writes_project_delete_tests.rs"]
+mod project_delete_tests;
 
 #[cfg(test)]
 mod tests {
