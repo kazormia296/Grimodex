@@ -440,6 +440,33 @@ fn recording_a_rejected_proposal_completes_review_after_another_was_applied() {
 }
 
 #[test]
+fn applying_a_proposal_requires_a_receipt_for_the_current_task() {
+    let db = fixture();
+    add(&db, &["a"]);
+    record(&db, "a", "proposal", Effect::Stage, Outcome::Proposed).unwrap();
+    author_delete_task(&db, PROJECT, CHAT, "a", 0).unwrap();
+    add_tasks(
+        &db,
+        PROJECT,
+        CHAT,
+        "replacement-plan",
+        &[NewTask {
+            expects_write: true,
+            ..new_task("a")
+        }],
+    )
+    .unwrap();
+    agent_set_task_status(&db, PROJECT, CHAT, "a", 0, Status::Review, None).unwrap();
+    let reviewing = active(&db);
+
+    assert!(matches!(
+        main_complete_applied_proposal(&db, PROJECT, "a", "proposal"),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(active(&db), reviewing);
+}
+
+#[test]
 fn write_success_requires_a_receipt_for_the_current_task() {
     let db = fixture();
     add(&db, &["a"]);
