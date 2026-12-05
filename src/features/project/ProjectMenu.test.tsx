@@ -11,6 +11,7 @@ import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm
 import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { resetPendingGuardThrottle } from "@/features/editor/inlineAi/pendingGuard";
+import { listProjects } from "./api";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -21,6 +22,11 @@ vi.mock("react-i18next", () => ({
 
 vi.mock("sonner", () => ({
   toast: { success: vi.fn(), error: vi.fn(), info: vi.fn() },
+}));
+
+vi.mock("./api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./api")>()),
+  listProjects: vi.fn(),
 }));
 
 vi.mock("./CreateProjectDialog", () => ({
@@ -353,5 +359,49 @@ describe("ProjectMenu (in the unified WorkspaceMenu)", () => {
       expect(screen.queryByRole("alertdialog")).toBeNull();
     });
     expect(trigger).toHaveFocus();
+  });
+
+  // 削除の失敗の表示（確認：問 113）。「残っています」は、読み直して確かめた時だけ。
+  it.each([
+    [
+      "NEX_PROJECT_DESTRUCTIVE_BUSY: project 'proj-b' has lifecycle ownership",
+      ["proj-b"],
+      "project.delete.failedKeptBusy:Novel B",
+    ],
+    [
+      "project 'proj-b' has active lifecycle ownership; deletion is not admitted",
+      ["proj-b"],
+      "project.delete.failedKeptBusy:Novel B",
+    ],
+    [
+      "FOREIGN KEY constraint failed",
+      ["proj-b"],
+      "project.delete.failedKept:Novel B",
+    ],
+    ["refresh failed after the delete", [], "project.delete.failed"],
+    ["FOREIGN KEY constraint failed", null, "project.delete.failed"],
+    [
+      "Cannot delete the last project in the workspace",
+      ["proj-b"],
+      "project.delete.lastProject",
+    ],
+  ])("削除の失敗「%s」（残り %j）の表示", async (reason, rows, expected) => {
+    vi.mocked(listProjects).mockImplementation(async () => {
+      if (rows === null) throw new Error("list failed");
+      return rows.map((id) => ({ id }) as never);
+    });
+    useProjectStore.setState({
+      deleteProjectById: vi.fn().mockRejectedValue(new Error(reason)),
+    });
+    render(<WorkspaceMenu />);
+
+    fireEvent.click(screen.getByTestId("workspace-menu-trigger"));
+    fireEvent.click(screen.getByTestId("project-delete-proj-b"));
+    fireEvent.click(await screen.findByTestId("project-delete-confirm-btn"));
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith(expected);
+    });
+    expect(toast.success).not.toHaveBeenCalled();
   });
 });

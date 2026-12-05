@@ -414,3 +414,25 @@ fn table_count(conn: &Connection, table: &str) -> Result<i64> {
         })?,
     )
 }
+
+/// The delete dialog tells "try again later" apart by these markers.
+#[test]
+fn srd_z_project_delete_refusal_keeps_the_marker_the_dialog_matches() -> Result<()> {
+    let db = seed_delete_fixture("zdel-busy")?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE narrative_extraction_runs SET status = 'running' WHERE project_id = 'zdel-busy'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    let error = delete(&db, "zdel-busy").expect_err("a running Run refuses the delete");
+    assert!(
+        error.to_string().contains("deletion is not admitted"),
+        "{error}"
+    );
+    assert!(fixture_rows(&db, "zdel-busy")?
+        .iter()
+        .all(|rows| !rows.is_empty()));
+    Ok(())
+}
