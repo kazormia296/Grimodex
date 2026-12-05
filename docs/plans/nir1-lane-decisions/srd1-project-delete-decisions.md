@@ -61,11 +61,21 @@ v51 の検査用スキーマをメモリへ複製し、終端 Run・Epoch・予�
 - **DR-SRD-Z-2** — Application があるときだけ、`sqlite_master.sql` を読み、削除 trigger 1 個を DROP → Application DELETE → 保存した SQL で再作成する。一般 SQL の保護と作品間の境界は commit 後も維持する。途中の失敗は SQLite の transaction で DML と DDL を巻き戻す。削除側には新たな権限、送信先、保存先を設けない。
 - **DR-SRD-Z-3** — カーソルと Run は同じ `DELETE FROM projects` の cascade で消す。先に作品の Run に属する FK のない子を手で消す。cascade の後に、作品の id で Run をもう一度消す（製品の定義では 0 件。試験専用の `ensure_test_schema` のように Run の表に作品の外部キーが無い形でも、行を残さない。表の定義に頼らないためで、この行だけの回帰試験は無い）。Change Feed、Epoch、IR の cache にも既存の cascade を使う。
 - **DR-SRD-Z-4** — 削除した作品の proof は、現行でないとして扱う。検索の途中で削除が commit すると、以前は proof の完全な確認が作品の言語の読み取りで失敗し、内部エラーになった（古い結果は返らない）。取り込みの記録がある作品の削除はこの変更で初めて通るので、`nir1_chronicle_index/canonical.rs` の読み取りを「行が無ければ現行でない」に直した。製品でこの確認を通るのは、関連シーン検索（開始・採点・再確認）と chat の IR 検索である。再構築の判定（`rebuild_requested`）は、もとから作品の実在を確かめて、削除した作品を作り直さない。削除した作品の proof は、runtime の状態が変わるか process が終わるまでメモリに残る（その作品の id を指定した検索だけが触り、どれも無効を返す）。全部の proof を照合し直す関数（`reconcile_chronicle_index_runtime`）には、製品の呼び手が無い。取り込みの記録が無い作品の削除でも proof があれば同じ失敗が起きていたかは、確かめていない。
+- **DR-SRD-Z-5** — Z7（AI と MCP は作品を削除できない）の固定は、アプリ内 AI の道具の定義 4 つを `electron/shared/projectDeleteNotExposed.static.test.ts` が見る。MCP は、道具名の一覧を固定する grimodex-mcp の `standalone_mcp_tool_names_are_pinned_without_identity_correction` が見る。共有 Rust の試験から renderer や electron の file を読むと CI の対象の選び方（`ci-change-scope`・`ci-cross-os-scope`）が崩れるので、Rust には置かない。
+- **DR-SRD-Z-6** — commit を失った Application が残る場合、その commit の操作の行（`narrative_apply_operations`。作品の列も外部キーも無い）も、Application を手がかりに消す（Z2）。commit も Application も失った操作の行は、どの作品の分かを辿れないので消せない。
 
 ## 起案との差と未確認事項
 
 - 現行の §5 の 3 は 387 行。失敗試験が指定する `BEFORE INSERT` は削除中には単独で発火しないため、試験専用の削除 trigger から検査用の INSERT を起こす。
 - 一時 fixture の WAL では、別接続から削除 commit 前に作品と元の trigger が見え、commit 後の読み取りで作品が消えた。IR の確認は commit をまたぐ問い合わせの再照合と削除後の maintenance の再発見を対象にする。別プロセスの MCP との同時実行、実環境での所要時間と schema cookie 変更の影響は未確認。
 - 既存 Native で製品経路由来の一時 fixture を取り込み、Freshness を 1 周期実行した。Application と Feed 内の Application 参照は各 2 件、Epoch 1 件、dependency edge と state は各 18 件、contribution は 36 件。複製で変更後の削除 SQL を実行するとそれらは消え、`foreign_key_check` は 0 件だった。監査 15 件は残り、`payload` の文字列に取り込み済みの出来事 ID・提案 ID・版 ID を含む行は 0 件だった。staging project は 0 件。実利用ワークスペースの監査内容と staging の件数は未確認。
-- trigger の複数行・1 行の復元と失敗時の巻き戻しは、v51 のスキーマを使う SQLite 検査で確認した。Native writer ownership、Change Feed writer、B2 ADR、Semantic Core／IR 契約の静的検査と、AI ツール一覧の Vitest 19 件は通過。Rust 試験の型・実行結果と、取り込み後に実際に IR を build した経路は呼び手の試験実行待ち。
+- trigger の複数行・1 行の復元と失敗時の巻き戻しは、v51 のスキーマを使う SQLite 検査で確認した。Native writer ownership、Change Feed writer、B2 ADR、Semantic Core／IR 契約の静的検査と、AI ツール一覧の Vitest 19 件は通過。取り込み後に IR を build した作品の削除は、Rust の通し試験（埋め込みは fixture）で確かめた。
 - 棚卸し後に `origin/master` は `3b72429fa` に進んだ。作業ブランチの基点は調査時のもの。
+
+## 別の目の点検で分かった残る制限（直していない）
+
+- **監査に残る文。** 索引を作る時の埋め込みは、AI の監査の記録の `input.rawText` に解釈の文を残す（`grimodex-semantic` の `runtime_nir1_documents.rs`・`runtime.rs`）。監査の記録は Z10 のとおり残すので、削除した作品の解釈の文も残る。上の監査 15 件の確認は、IR を build する前のもの。
+- **メモリに残る索引の状態。** 削除した作品の proof（解釈の文と埋め込みを持つ）は、process が終わるか索引の runtime の状態が変わるまで残る。照合は必ず無効を返し、作り直しも求めない。削除をまたいで終わった build が proof を登録することもあり得るが、同じく使われない。`nir1-binding-trace.md` の「project IR state を除く」は、DB の行（cascade）として満たす。
+- **削除の直前に確かめ終えた検索。** 関連シーン検索と根拠の表示は、DB の最後の照合の後に削除が commit すると、照合の時点の内容を返し得る（読んでから返すまでの間は、本文の変更でも同じ）。
+- **競合の試験の範囲。** 試験は、削除の前に作った snapshot と maintenance の予約が、削除の後に無効になることを確かめる。transaction が開いている間の別接続の読みと、別 process の MCP との同時実行は、Rust の試験にしていない。
+- **Z7 の試験の範囲。** アプリ内 AI の道具は 4 つの名前（`project_delete` など）の文字列を探すだけで、別の名前で足された道具は検出しない。

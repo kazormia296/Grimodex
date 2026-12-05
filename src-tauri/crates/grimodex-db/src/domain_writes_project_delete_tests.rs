@@ -118,6 +118,9 @@ fn seed_delete_fixture(target: &str) -> Result<Database> {
                 application_kind, compensates_application_id)
                SELECT id || '-compensation', commit_id, proposal_id, revision_id, 'event', 'event', 'now',
                       'compensation', id FROM narrative_proposal_applications;
+             INSERT INTO narrative_apply_operations
+               (id, commit_id, operation_index, operation_kind, status, created_at)
+               VALUES ('remove-orphan-op', 'missing-commit', 0, 'test', 'applied', 'now');
              INSERT INTO narrative_proposal_applications
                (id, commit_id, proposal_id, revision_id, applied_entity_kind, applied_entity_id, created_at)
                VALUES ('remove-orphan', 'missing-commit', 'remove-proposal', 'remove-rev', 'event', 'event', 'now');
@@ -410,40 +413,4 @@ fn table_count(conn: &Connection, table: &str) -> Result<i64> {
             row.get(0)
         })?,
     )
-}
-
-#[test]
-fn srd_z_project_delete_is_absent_from_ai_and_mcp_tool_catalogs() {
-    let catalogs = [
-        (
-            "chat tools",
-            include_str!("../../../../src/features/chat/agent/toolDefinitions.ts"),
-        ),
-        (
-            "agent read tools",
-            include_str!("../../../../electron/shared/agentReadToolDefinitions.ts"),
-        ),
-        (
-            "Mastra write tools",
-            include_str!("../../../../electron/shared/mastraWriteToolDefinitions.ts"),
-        ),
-        (
-            "Mastra UI tools",
-            include_str!("../../../../electron/shared/mastraUiToolDefinitions.ts"),
-        ),
-        (
-            "MCP router",
-            include_str!("../../grimodex-mcp/src/server.rs"),
-        ),
-    ];
-    for (surface, catalog) in catalogs {
-        for name in [
-            "project_delete",
-            "delete_project",
-            "projectDelete",
-            "deleteProject",
-        ] {
-            assert!(!catalog.contains(name), "{name} exposed in {surface}");
-        }
-    }
 }

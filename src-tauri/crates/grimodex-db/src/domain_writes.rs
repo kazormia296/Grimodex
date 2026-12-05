@@ -2139,10 +2139,19 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             ),
             rusqlite::params![payload.project_id],
         )?;
+        // Operations carry no project column. A lost commit's operations are reached only
+        // through the Applications that still name it, so this runs before those are deleted.
         tx.execute(
             "DELETE FROM narrative_apply_operations
               WHERE commit_id IN (
                 SELECT id FROM narrative_apply_commits WHERE project_id = ?1
+                 UNION
+                SELECT a.commit_id
+                  FROM narrative_proposal_applications a
+                  JOIN narrative_proposals p ON p.id = a.proposal_id
+                  JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
+                  LEFT JOIN narrative_apply_commits c ON c.id = a.commit_id
+                 WHERE s.project_id = ?1 AND c.id IS NULL
               )",
             rusqlite::params![payload.project_id],
         )?;
