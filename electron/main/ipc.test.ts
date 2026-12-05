@@ -5503,13 +5503,22 @@ describe("registerIpcRouter workspace-open main trace", () => {
       undefined,
       undefined,
       undefined,
-      { answerPanel, beginMainSwitch },
+      { answerPanel, beginMainSwitch, afterSettingsSaved: vi.fn() },
     );
+
+    const { BrowserWindow } = await import("electron");
+    const panelWindow = {} as InstanceType<typeof BrowserWindow>;
+    vi.mocked(BrowserWindow.fromWebContents).mockReturnValueOnce(panelWindow);
 
     await expect(
       invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
     ).resolves.toEqual({ ok: true, value: { status: "ready" } });
-    expect(answerPanel).toHaveBeenCalledOnce();
+    // The sender's own window decides, not anything the renderer sent.
+    expect(answerPanel).toHaveBeenCalledExactlyOnceWith(
+      "open_workspace",
+      expect.objectContaining({ path: "/target" }),
+      panelWindow,
+    );
     expect(beginMainSwitch).not.toHaveBeenCalled();
     expect(quiesceForWorkspaceSwitch).not.toHaveBeenCalled();
     expect(openWorkspace).not.toHaveBeenCalled();
@@ -5552,6 +5561,7 @@ describe("registerIpcRouter workspace-open main trace", () => {
           order.push("close-panels");
           return { settle };
         },
+        afterSettingsSaved: vi.fn(),
       },
     );
 
@@ -5595,6 +5605,7 @@ describe("registerIpcRouter workspace-open main trace", () => {
       {
         answerPanel: async () => null,
         beginMainSwitch: async () => ({ settle }),
+        afterSettingsSaved: vi.fn(),
       },
     );
 
@@ -5607,6 +5618,49 @@ describe("registerIpcRouter workspace-open main trace", () => {
       path: "/target",
       envelope: expect.objectContaining({ ok: false }),
     });
+  });
+
+  it("tells the panel follow after a successful settings save only", async () => {
+    const saveGlobalSettings = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("SAVE_FAILED"));
+    const afterSettingsSaved = vi.fn(async () => {});
+    registerIpcRouter(
+      {
+        getGlobalSettings: vi.fn(async () => JSON.stringify({})),
+        saveGlobalSettings,
+      } as unknown as NapiBackendLike,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        answerPanel: async () => null,
+        beginMainSwitch: vi.fn(),
+        afterSettingsSaved,
+      },
+    );
+    const save = () =>
+      invokeHandler()({ sender: {} }, "save_global_settings", {
+        settings: { trustedWorkspaces: ["/new"] },
+      });
+
+    await expect(save()).resolves.toMatchObject({ ok: true });
+    expect(afterSettingsSaved).toHaveBeenCalledOnce();
+    await expect(save()).resolves.toMatchObject({ ok: false });
+    expect(afterSettingsSaved).toHaveBeenCalledOnce();
   });
 
   it("waits for maintenance quiescence before swapping the native workspace", async () => {

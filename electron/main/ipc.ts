@@ -2469,7 +2469,8 @@ export function registerIpcRouter(
               );
             }
             // Before any lease: a panel may be saving, or asking the user.
-            mainSwitch = await panelWorkspace?.beginMainSwitch();
+            if (panelWorkspace)
+              mainSwitch = await panelWorkspace.beginMainSwitch();
             const acquired: Array<
               | NarrativeMaintenanceQuiesceLease
               | NarrativeFreshnessQuiesceLease
@@ -2725,13 +2726,17 @@ export function registerIpcRouter(
           } finally {
             // After the profile gate has seen the result: reopened panels use
             // it. A skipped settle would leave panel opens waiting forever.
-            await mainSwitch?.settle({
-              command: cmd,
-              path: "path" in dispatchArgs ? dispatchArgs.path : undefined,
-              envelope,
-            });
+            if (mainSwitch)
+              await mainSwitch.settle({
+                command: cmd,
+                path: "path" in dispatchArgs ? dispatchArgs.path : undefined,
+                envelope,
+              });
           }
         }
+        // DR-JF-14: panels held until a new workspace is trusted reopen now.
+        if (panelWorkspace && cmd === "save_global_settings" && envelope.ok)
+          await panelWorkspace.afterSettingsSaved();
         if (
           manualMaintenanceAttemptId !== null &&
           typeof narrativeMaintenance?.cancelNarrativeMaintenanceAttempt ===

@@ -4,6 +4,10 @@
  * 別窓は起動の時に `open_workspace` を呼ぶ。Native に渡すと同じ作品が開き直されて束縛が替わり、主窓が
  * launcher へ移る。そのため別窓の呼びには Main が主窓の open の応答で答え、主窓の切替の間は別窓を普通に
  * 閉じて、後で開き直す。
+ *
+ * 開き直すのは、切替がすべて終わり、直近の open の束縛が今も有効な時だけ。新しく作った作品（open が
+ * `isExisting: false`）は、主窓がその path の信頼を保存した後にする。先に起動した別窓は未信頼と判定して
+ * 確認を出すため。主窓の保存は open の応答の後なので、保存の成功のたびに確かめ直す。
  */
 import type { WorkspaceLifecycleView } from "./workspaceLifecycleView.js";
 
@@ -46,6 +50,8 @@ export interface PanelWorkspaceFollow {
   ): Promise<PanelWorkspaceEnvelope | null>;
   /** 主窓の切替の前に、別窓を閉じる。 */
   beginMainSwitch(): Promise<MainWorkspaceSwitch>;
+  /** 全体設定の保存が成功した後に呼ぶ。例外は投げない。 */
+  afterSettingsSaved(): Promise<void>;
 }
 
 interface RetainedOpen {
@@ -77,15 +83,37 @@ function retainedOpenFrom(path: unknown, value: unknown): RetainedOpen | null {
 export function createPanelWorkspaceFollow(options: {
   windows: PanelWindowControl;
   readLifecycle: () => Promise<WorkspaceLifecycleView | null>;
+  /** 全体設定の `trustedWorkspaces`。 */
+  readTrustedWorkspaces: () => Promise<readonly unknown[]>;
   closeTimeoutMs?: number;
 }): PanelWorkspaceFollow {
-  const { windows, readLifecycle } = options;
+  const { windows, readLifecycle, readTrustedWorkspaces } = options;
   const closeTimeoutMs = options.closeTimeoutMs ?? PANEL_CLOSE_TIMEOUT_MS;
   let retained: RetainedOpen | null = null;
   const closedLabels = new Set<string>();
   const switches = new Set<Promise<void>>();
-  // 重なった切替があれば、最後に終わる切替が開き直す。
-  let reopenRequested = false;
+  // 閉じる要求を出した別窓。起動中の open を待たせると、保存してから閉じる手順がその open の終わりを
+  // 待ったまま進まないので、待たせずに断る。切替がすべて終わるまで残す。
+  const closing = new Set<string>();
+  let announceClosing: () => void = () => {};
+  let nextClosing = new Promise<void>((resolve) => {
+    announceClosing = resolve;
+  });
+
+  const markClosing = (labels: readonly string[]): void => {
+    for (const label of labels) closing.add(label);
+    const wake = announceClosing;
+    nextClosing = new Promise<void>((resolve) => {
+      announceClosing = resolve;
+    });
+    wake();
+  };
+
+  const endSwitch = (running: Promise<void>, finish: () => void): void => {
+    switches.delete(running);
+    if (switches.size === 0) closing.clear();
+    finish();
+  };
 
   const readReadyView = async (): Promise<WorkspaceLifecycleView | null> => {
     try {
@@ -111,8 +139,37 @@ export function createPanelWorkspaceFollow(options: {
     }
   };
 
-  const answerOpen = async (args: unknown): Promise<PanelWorkspaceEnvelope> => {
-    while (switches.size > 0) await Promise.all(switches);
+  const isTrusted = async (path: string): Promise<boolean> => {
+    try {
+      return (await readTrustedWorkspaces()).includes(path);
+    } catch (error) {
+      console.warn("[panel-workspace] settings read failed", error);
+      return false;
+    }
+  };
+
+  const reopenIfReady = async (): Promise<void> => {
+    const target = retained;
+    if (!target || switches.size > 0 || closedLabels.size === 0) return;
+    if ((await readReadyView())?.bindingToken !== target.bindingToken) return;
+    if (
+      target.workspace.isExisting === false &&
+      !(await isTrusted(target.path))
+    )
+      return;
+    // A switch may have started while reading.
+    if (retained !== target || switches.size > 0) return;
+    reopenClosed();
+  };
+
+  const answerOpen = async (
+    label: string,
+    args: unknown,
+  ): Promise<PanelWorkspaceEnvelope> => {
+    while (switches.size > 0) {
+      if (closing.has(label)) return { ok: false, error: PANEL_OPEN_REFUSED };
+      await Promise.race([Promise.all(switches), nextClosing]);
+    }
     const candidate = retained;
     const view = candidate ? await readReadyView() : null;
     if (
@@ -142,10 +199,11 @@ export function createPanelWorkspaceFollow(options: {
 
   return {
     async answerPanel(command, args, win) {
-      if (windows.panelLabelOf(win) === null) return null;
+      const label = windows.panelLabelOf(win);
+      if (label === null) return null;
       if (command !== "open_workspace")
         return { ok: false, error: PANEL_COMMAND_REFUSED };
-      return answerOpen(args);
+      return answerOpen(label, args);
     },
 
     async beginMainSwitch() {
@@ -154,9 +212,11 @@ export function createPanelWorkspaceFollow(options: {
         finish = resolve;
       });
       switches.add(running);
-      const before = await readReadyView();
+      // 最初の await より前に印を付ける。
+      const targets = windows.openLabels();
+      markClosing(targets);
       await Promise.all(
-        windows.openLabels().map(async (label) => {
+        targets.map(async (label) => {
           try {
             if (await windows.close(label, closeTimeoutMs))
               closedLabels.add(label);
@@ -172,29 +232,17 @@ export function createPanelWorkspaceFollow(options: {
               command === "open_workspace" && envelope.ok
                 ? retainedOpenFrom(path, envelope.value)
                 : null;
-            let reopen = false;
-            if (opened) {
-              retained = opened;
-              reopen = true;
-            } else if (before) {
-              // Failed or not admitted: bring the panels back only when the
-              // old workspace is provably still the current one.
-              reopen =
-                (await readReadyView())?.bindingToken === before.bindingToken;
-            }
-            if (reopen) reopenRequested = true;
-            switches.delete(running);
-            finish();
-            if (reopenRequested && switches.size === 0) {
-              reopenRequested = false;
-              reopenClosed();
-            }
+            if (opened) retained = opened;
           } finally {
-            switches.delete(running);
-            finish();
+            endSwitch(running, finish);
           }
+          // Failed, not admitted or restored switches reopen only when the
+          // retained open's binding is still the current one.
+          await reopenIfReady();
         },
       };
     },
+
+    afterSettingsSaved: reopenIfReady,
   };
 }

@@ -23,7 +23,7 @@ function opened(token: string, extra: Record<string, unknown> = {}) {
     ok: true,
     value: {
       status: "ready",
-      workspace: { name: "w", workspaceId: "id-1", isExisting: false },
+      workspace: { name: "w", workspaceId: "id-1", isExisting: true },
       lifecycle: ready(token),
       ...extra,
     },
@@ -33,6 +33,7 @@ function opened(token: string, extra: Record<string, unknown> = {}) {
 function setup(panels: Record<string, boolean> = {}) {
   let view: WorkspaceLifecycleView | null = null;
   const open = new Set(Object.keys(panels));
+  const trusted: string[] = [];
   const windows: PanelWindowControl = {
     panelLabelOf: (win) => (win === PANEL ? "panel-codex" : null),
     openLabels: () => [...open],
@@ -48,6 +49,7 @@ function setup(panels: Record<string, boolean> = {}) {
   const follow = createPanelWorkspaceFollow({
     windows,
     readLifecycle: async () => view,
+    readTrustedWorkspaces: async () => trusted,
   });
   const switchTo = async (
     path: string,
@@ -65,6 +67,7 @@ function setup(panels: Record<string, boolean> = {}) {
   return {
     follow,
     windows,
+    trusted,
     switchTo,
     setView: (next: WorkspaceLifecycleView | null) => {
       view = next;
@@ -89,6 +92,7 @@ describe("panel windows ride the main window's workspace (DR-JF-14)", () => {
     const t = setup();
     await t.switchTo("/a", "token-a", {
       status: "migrated",
+      workspace: { name: "w", workspaceId: "id-1", isExisting: false },
       migration: { fromSchema: 1, toSchema: 2 },
     });
     t.setView(ready("token-a", 7));
@@ -178,7 +182,8 @@ describe("panel windows ride the main window's workspace (DR-JF-14)", () => {
 
   it("reopens after a failed switch that left the old workspace ready", async () => {
     const t = setup({ "panel-codex": true });
-    t.setView(ready("token-a"));
+    await t.switchTo("/a", "token-a");
+    vi.mocked(t.windows.reopen).mockClear();
     const run = await t.follow.beginMainSwitch();
     await run.settle({
       command: "open_workspace",
@@ -201,6 +206,110 @@ describe("panel windows ride the main window's workspace (DR-JF-14)", () => {
     expect(t.windows.reopen).not.toHaveBeenCalled();
 
     await t.switchTo("/a", "token-reloaded");
+    expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
+  });
+
+  it("keeps panels closed until the new workspace's trust is saved", async () => {
+    const t = setup({ "panel-codex": true });
+    const created = {
+      workspace: { name: "n", workspaceId: "id-2", isExisting: false },
+    };
+    await t.switchTo("/new", "token-new", created);
+    await t.follow.afterSettingsSaved();
+    expect(t.windows.reopen).not.toHaveBeenCalled();
+
+    t.trusted.push("/new");
+    await t.follow.afterSettingsSaved();
+    await t.follow.afterSettingsSaved();
+    expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
+  });
+
+  it("reopens at once when the new workspace's path is already trusted", async () => {
+    const t = setup({ "panel-codex": true });
+    t.trusted.push("/new");
+    await t.switchTo("/new", "token-new", {
+      workspace: { name: "n", workspaceId: "id-2", isExisting: false },
+    });
+    expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
+  });
+
+  it("does not reopen on a settings save when the binding has moved on", async () => {
+    const t = setup({ "panel-codex": true });
+    await t.switchTo("/new", "token-new", {
+      workspace: { name: "n", workspaceId: "id-2", isExisting: false },
+    });
+    t.trusted.push("/new");
+    t.setView(ready("token-restored"));
+    await t.follow.afterSettingsSaved();
+    expect(t.windows.reopen).not.toHaveBeenCalled();
+  });
+
+  it("refuses a closing panel at once, so its own close can go on", async () => {
+    let release: (closed: boolean) => void = () => {};
+    const t = setup({ "panel-codex": true });
+    t.setView(ready("token-a"));
+    vi.mocked(t.windows.close).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const begun = t.follow.beginMainSwitch();
+
+    // The panel's startup open holds the lease its close waits for.
+    await expect(t.ask("/a")).resolves.toMatchObject({ ok: false });
+
+    await vi.waitFor(() => expect(t.windows.close).toHaveBeenCalled());
+    release(true);
+    const run = await begun;
+    t.setView(ready("token-b"));
+    await run.settle({
+      command: "open_workspace",
+      path: "/b",
+      envelope: opened("token-b"),
+    });
+    expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
+    await expect(t.ask("/b")).resolves.toMatchObject({ ok: true });
+  });
+
+  it("lets go of a waiting panel when a later switch asks it to close", async () => {
+    const t = setup();
+    const first = await t.follow.beginMainSwitch();
+    const answer = t.ask("/a");
+    await Promise.resolve();
+    vi.spyOn(t.windows, "openLabels").mockReturnValueOnce(["panel-codex"]);
+    const second = await t.follow.beginMainSwitch();
+
+    await expect(answer).resolves.toMatchObject({ ok: false });
+    for (const run of [first, second])
+      await run.settle({
+        command: "open_workspace",
+        path: "/a",
+        envelope: { ok: false },
+      });
+  });
+
+  it("does not reopen when a restore overlaps an open, until the next open", async () => {
+    const t = setup({ "panel-codex": true });
+    t.setView(ready("token-a"));
+    const open = await t.follow.beginMainSwitch();
+    const restore = await t.follow.beginMainSwitch();
+
+    t.setView(ready("token-b"));
+    await open.settle({
+      command: "open_workspace",
+      path: "/b",
+      envelope: opened("token-b"),
+    });
+    t.setView(ready("token-restored"));
+    await restore.settle({
+      command: "restore_backup",
+      path: undefined,
+      envelope: { ok: true, value: { status: "restored" } },
+    });
+    expect(t.windows.reopen).not.toHaveBeenCalled();
+
+    await t.switchTo("/b", "token-reloaded");
     expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
   });
 

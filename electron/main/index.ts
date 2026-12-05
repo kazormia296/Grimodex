@@ -991,6 +991,13 @@ if (!gotSingleInstanceLock) {
           const raw = await backend?.getWorkspaceLifecycleView?.();
           return raw === undefined ? null : parseWorkspaceLifecycleView(raw);
         },
+        readTrustedWorkspaces: async () => {
+          const raw = await backend?.getGlobalSettings?.();
+          const settings: unknown = raw === undefined ? null : JSON.parse(raw);
+          const trusted = (settings as { trustedWorkspaces?: unknown } | null)
+            ?.trustedWorkspaces;
+          return Array.isArray(trusted) ? trusted : [];
+        },
       }),
     );
     // TSFn 配線（backend.onEvent → 全窓 broadcast）を含む（§7.1、S7）。
