@@ -3,8 +3,9 @@
 //! 表を作り直す。行・rowid・全文検索・子の表の行を失わないことを固定する。
 //!
 //! fixture (`support/legacy-post-effect-*.db.gz`) は各版の migrate の SQL を空の DB に流して
-//! 合成の行を入れたもの (版の build が作った DB ではない)。`v2010-failed-v080` は公開版
-//! v2.0.10 の移行が v0.8.0 の形で失敗した後の DB に、同じ行を足したもの。
+//! 合成の行を入れたもの (版の build が作った DB ではない)。`v2010-failed-*` は公開版
+//! v2.0.10 の `Database::new` → `migrate()` がその形で失敗した後の DB (途中までの定義の
+//! 追加が残る)。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -24,7 +25,7 @@ const TABLES: [&str; 4] = [
     "scene_lens_data",
 ];
 
-const LEGACY_SHAPES: [(&str, &[u8]); 4] = [
+const LEGACY_SHAPES: [(&str, &[u8]); 5] = [
     (
         "v041",
         include_bytes!("support/legacy-post-effect-v041.db.gz"),
@@ -36,6 +37,10 @@ const LEGACY_SHAPES: [(&str, &[u8]); 4] = [
     (
         "v090",
         include_bytes!("support/legacy-post-effect-v090.db.gz"),
+    ),
+    (
+        "v2010-failed-v041",
+        include_bytes!("support/legacy-post-effect-v2010-failed-v041.db.gz"),
     ),
     (
         "v2010-failed-v080",
