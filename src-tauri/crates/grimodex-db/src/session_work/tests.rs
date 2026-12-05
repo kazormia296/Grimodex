@@ -590,9 +590,6 @@ fn matches_typescript_rule_matrix() {
         }
     }
 
-    if let Some(path) = std::env::var_os("SESSION_WORK_PARITY_FILE") {
-        std::fs::write(path, &output).expect("write SessionTasks parity output");
-    }
     assert_eq!(output.lines().count(), 55_552);
     assert_eq!(hex::encode(Sha256::digest(output.as_bytes())), TS_SHA256);
 }

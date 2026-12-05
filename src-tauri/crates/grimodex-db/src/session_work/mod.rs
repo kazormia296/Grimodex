@@ -1,10 +1,24 @@
-//! Pure SessionTasks rules and their storage vocabulary.
+//! Native-owned SessionTasks storage and rules.
 
+mod links;
+mod read;
 mod rules;
 #[cfg(test)]
+mod store_tests;
+#[cfg(test)]
 mod tests;
+mod write;
 
+pub use links::{main_complete_applied_proposal, main_record_task_link, LinkRecord};
+pub use read::{
+    list_project_plans, read_session_plan, SessionPlan, SessionTask, StoredLinkValue, TaskLink,
+};
 pub use rules::{assess_completion, evidence_from_links, is_valid_effect_outcome, transition};
+pub use write::{
+    add_tasks, agent_raise_expects_write, agent_set_task_status, author_close_plan,
+    author_delete_plan, author_delete_task, author_edit_task, author_set_task_status,
+    reorder_tasks, NewTask,
+};
 
 macro_rules! string_enum {
     ($name:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
@@ -37,6 +51,17 @@ string_enum!(WorkTaskStatus {
     Review => "review",
     Done => "done",
     Cancelled => "cancelled",
+});
+
+string_enum!(PlanStatus {
+    Active => "active",
+    Closed => "closed",
+});
+
+string_enum!(DoneBy {
+    Agent => "agent",
+    Author => "author",
+    Main => "main",
 });
 
 string_enum!(TransitionActor {
@@ -137,3 +162,44 @@ string_enum!(WorkTaskTransitionRejectionReason {
     WriteNotConfirmed => "write-not-confirmed",
     ProposalUnresolved => "proposal-unresolved",
 });
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionWorkError {
+    #[error("{}", .0.as_str())]
+    Transition(WorkTaskTransitionRejectionReason),
+    #[error("not-found")]
+    NotFound,
+    #[error("version-conflict (current version: {current_version})")]
+    VersionConflict { current_version: i64 },
+    #[error("plan-closed")]
+    PlanClosed,
+    #[error("task-finished")]
+    TaskFinished,
+    #[error("limit")]
+    Limit,
+    #[error("invalid-input")]
+    InvalidInput,
+    #[error("conflict")]
+    Conflict,
+    #[error(transparent)]
+    Database(anyhow::Error),
+}
+
+impl From<rusqlite::Error> for SessionWorkError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+fn storage_error(error: anyhow::Error) -> SessionWorkError {
+    error.downcast().unwrap_or_else(SessionWorkError::Database)
+}
+
+fn reject_nul(value: &str) -> Result<()> {
+    if value.contains('\0') {
+        return Err(SessionWorkError::InvalidInput);
+    }
+    Ok(())
+}
+
+type Result<T> = std::result::Result<T, SessionWorkError>;
