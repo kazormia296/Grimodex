@@ -1,3 +1,5 @@
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
 import type {
   CodexContextEntry,
   CodexContextMetadataEntry,
@@ -115,6 +117,7 @@ export interface CodexScopeBlocks {
 }
 
 export interface NonSceneContextSourceDeps {
+  injectionExposure?: InjectionExposureEvidence;
   fetchProjectContext: (projectId: string) => Promise<ProjectContext | null>;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexContextMetadata: (
@@ -260,6 +263,8 @@ function buildChildrenCtxForEntry(
   l4Budget: number,
   excludeIds?: Set<string>,
   resolvedById?: ReadonlyMap<string, ResolvedCodexState>,
+  exposure?: InjectionExposureEvidence,
+  inFocus = false,
 ): string | undefined {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
@@ -267,6 +272,8 @@ function buildChildrenCtxForEntry(
   if (budget <= 0) return undefined;
   const lines: string[] = [];
   let usedTokens = 0;
+  const childIds =
+    AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
   for (const descendant of getDescendantsBFS(entry.id, allEntries)) {
     if (excludeIds?.has(descendant.id)) continue;
     const resolved = resolvedById?.get(descendant.id);
@@ -283,8 +290,13 @@ function buildChildrenCtxForEntry(
         : `  - ${descendant.name} (${descendant.type}; id: ${descendant.id})`;
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
+    if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
     lines.push(line);
     usedTokens += lineTokens;
+  }
+  if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
+    if (exposure && inFocus) exposure.focusChildren = childIds;
+    else exposure?.children.set(entry.id, childIds);
   }
   return lines.join("\n") || undefined;
 }
@@ -317,6 +329,9 @@ async function enrichWithCustomDetails<T extends CodexContext>(
         : detailValueToPlainText(effectiveValue);
     if (!value.trim()) continue;
     const values = byEntryId.get(detail.entryId) ?? [];
+    if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
+      deps.injectionExposure?.referenceDetails.add(detail.entryId);
+    }
     values.push({ fieldName: detail.fieldName, value });
     byEntryId.set(detail.entryId, values);
   }
@@ -450,6 +465,8 @@ async function buildResolvedCodexScopeBlocks(input: {
     60_000,
     new Set([selected.id]),
     resolvedById,
+    AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
+    true,
   );
   const aliases = parseAliases(selected.aliases);
   const tags = parseTags(selected.tagsCache);
@@ -639,6 +656,12 @@ export async function collectNonSceneContext(
     request,
     deps,
   );
+  if (AGENT_RUN_NOTIFY_ENABLED)
+    deps.injectionExposure?.read(
+      indexEntries,
+      resolvedIndexContexts.resolvedById,
+      resolvedIndexContexts.phasesByEntry,
+    );
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexContexts.resolvedById.get(entry.id);
@@ -744,6 +767,12 @@ export async function collectNonSceneContext(
       request,
       deps,
     );
+    if (AGENT_RUN_NOTIFY_ENABLED)
+      deps.injectionExposure?.read(
+        entries,
+        resolved.resolvedById,
+        resolved.phasesByEntry,
+      );
     const effective = entries.map((entry) => {
       const state = resolved.resolvedById.get(entry.id);
       return state ? materializeResolvedCodexContext(entry, state) : entry;
@@ -1053,6 +1082,7 @@ export async function collectNonSceneContext(
       l4Budget,
       automaticChildExclusions,
       resolvedContexts.resolvedById,
+      AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
     const aliases = parseAliases(entry.aliases);
     const tags = parseTags(entry.tagsCache);
@@ -1218,6 +1248,7 @@ export async function collectNonSceneContext(
       l4Budget,
       allPinnedIds,
       resolvedContexts.resolvedById,
+      AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
     return childrenContext ? { ...context, childrenContext } : context;
   });
@@ -1244,6 +1275,9 @@ export async function collectNonSceneContext(
     if (visibleActiveTabCodexId) {
       const entry = effectiveById.get(visibleActiveTabCodexId);
       if (entry) {
+        if (AGENT_RUN_NOTIFY_ENABLED && deps.injectionExposure) {
+          deps.injectionExposure.activeTabId = entry.id;
+        }
         activeTabContent = {
           type: "codex",
           title: entry.name,

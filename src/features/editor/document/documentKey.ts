@@ -14,8 +14,8 @@ export type DocumentKey =
       id: string;
       storage: "database" | "file";
     }
-  | { kind: "codex"; id: string; phaseId: string | null }
-  | { kind: "snippet"; id: string }
+  | { kind: "codex"; id: string; phaseId: string | null; draftOnly?: true }
+  | { kind: "snippet"; id: string; draftOnly?: true }
   | { kind: "chronicle-event"; id: string };
 
 export type EncodedDocumentKey = string & {
@@ -37,6 +37,21 @@ type DocumentKeySource =
 
 const encodePart = (value: string): string => encodeURIComponent(value);
 
+/**
+ * 戻した下書きを書く前の確かめで出す衝突を積む、詳細欄だけの鍵。中央の面の鍵と
+ * 別の文字列になるので、中央の帯、自動保存の一時停止、保存の門、再読み込みの合図は
+ * この衝突を読まない（項目の id で止める守りは効く）。
+ */
+export function detailDraftKey<K extends DetailDraftSource>(key: K) {
+  return { ...key, draftOnly: true as const };
+}
+
+/** 下書きの鍵を作れる文書。ほかの種類は、文字列が中央の鍵と同じになる。 */
+export type DetailDraftSource = Extract<
+  DocumentKey,
+  { kind: "codex" | "snippet" }
+>;
+
 /** Stable, collision-free string form used as an object/Map key. */
 export function encodeDocumentKey(key: DocumentKeySource): EncodedDocumentKey {
   switch (key.kind) {
@@ -45,9 +60,11 @@ export function encodeDocumentKey(key: DocumentKeySource): EncodedDocumentKey {
     case "codex":
       return `codex:${encodePart(key.id)}:${
         key.phaseId === null ? "base" : `phase:${encodePart(key.phaseId)}`
-      }` as EncodedDocumentKey;
+      }${key.draftOnly ? ":draft" : ""}` as EncodedDocumentKey;
     case "snippet":
-      return `snippet:${encodePart(key.id)}` as EncodedDocumentKey;
+      return `snippet:${encodePart(key.id)}${
+        key.draftOnly ? ":draft" : ""
+      }` as EncodedDocumentKey;
     case "chronicle-event":
       return `chronicle-event:${encodePart(key.id)}` as EncodedDocumentKey;
   }
