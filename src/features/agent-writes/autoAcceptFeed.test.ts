@@ -81,6 +81,8 @@ beforeEach(() => {
   h.state.bodyWriteOn = true;
   h.state.outcome = { applied: true };
   h.state.backlog = [];
+  // clearAllMocks は実装を戻さない。試験で差し替えた実装を持ち越さない。
+  h.autoApplyProseProposal.mockImplementation(async () => h.state.outcome);
   useProseStagingStore.getState().clear();
 });
 
