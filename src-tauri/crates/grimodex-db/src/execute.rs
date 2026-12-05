@@ -1,3 +1,4 @@
+use grimodex_core::workspace_schema::SESSION_WORK_TABLES;
 use rusqlite::{
     config::DbConfig,
     hooks::{AuthAction, AuthContext, Authorization},
@@ -88,6 +89,7 @@ impl SqlOrigin {
 thread_local! {
     static UNTRUSTED_SQL_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static PENDING_INSERT_COLUMNS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    static DENY_SESSION_WORK_DELETE: Cell<bool> = const { Cell::new(true) };
     /// Set only while the Electron Native D2a generic-DB adapter is running.
     /// The ordinary renderer policy remains backwards-compatible; D2a adds a
     /// publication guard on top of the same SQLite authorizer.
@@ -144,6 +146,8 @@ BEGIN
   SELECT RAISE(ABORT, 'PROTECTED_WRITER_SQL: denied mutation of reserved project setting');
 END;
 "#;
+
+const SESSION_WORK_MUTATION_REASON: &str = "mutation of protected session work table";
 
 fn drop_reserved_project_setting_guard(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(&format!(
@@ -505,6 +509,23 @@ fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
     };
     if mutates_ai_audit {
         return Some("mutation of ai_audit_events".to_string());
+    }
+
+    let session_work_target = match &ctx.action {
+        AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. } => {
+            Some(*table_name)
+        }
+        AuthAction::Delete { table_name } if DENY_SESSION_WORK_DELETE.with(Cell::get) => {
+            Some(*table_name)
+        }
+        _ => None,
+    };
+    if session_work_target.is_some_and(|name| {
+        SESSION_WORK_TABLES
+            .iter()
+            .any(|(table, _)| name.eq_ignore_ascii_case(table))
+    }) {
+        return Some(SESSION_WORK_MUTATION_REASON.to_string());
     }
 
     if let Some(reason) = renderer_typed_payload_read_rejection(&ctx) {
@@ -1000,12 +1021,23 @@ where
     result
 }
 
-fn prepare_untrusted_statement_context(sql: &str) {
+#[must_use]
+struct UntrustedStatementContext;
+
+impl Drop for UntrustedStatementContext {
+    fn drop(&mut self) {
+        DENY_SESSION_WORK_DELETE.with(|deny| deny.set(true));
+    }
+}
+
+fn prepare_untrusted_statement_context(sql: &str) -> UntrustedStatementContext {
     let insert_columns = UNTRUSTED_SQL_ACTIVE.with(|active| {
         if !active.get() {
             return None;
         }
         let lowered = sql.trim_start().to_ascii_lowercase();
+        // Parent cascades also report child DELETEs, so scope the denial to SQL naming session work.
+        DENY_SESSION_WORK_DELETE.with(|deny| deny.set(lowered.contains("session_work")));
         if lowered.starts_with("insert") {
             classify_insert_columns(sql)
         } else {
@@ -1015,6 +1047,7 @@ fn prepare_untrusted_statement_context(sql: &str) {
     PENDING_INSERT_COLUMNS.with(|columns| {
         *columns.borrow_mut() = insert_columns;
     });
+    UntrustedStatementContext
 }
 
 fn normalize_sql_identifier(token: &str) -> String {
@@ -1247,7 +1280,7 @@ impl Database {
         params: &[Value],
         method: &str,
     ) -> anyhow::Result<SqlExecutionResult> {
-        prepare_untrusted_statement_context(sql);
+        let _statement_context = prepare_untrusted_statement_context(sql);
         if renderer_indirect_ai_audit_cascade(conn, sql)? {
             return Err(anyhow::anyhow!(
                 "{RENDERER_SQL_SECURITY_ERROR}: denied mutation of ai_audit_events"
@@ -4729,6 +4762,462 @@ mod tests {
         }
     }
 
+    fn session_work_seeded_db() -> Database {
+        let db = current_schema_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id) VALUES ('work-project');
+                 INSERT INTO chat_sessions(id, project_id) VALUES ('work-session','work-project');
+                 INSERT INTO session_work_plans(plan_id, project_id, chat_session_id, status)
+                     VALUES ('plan','work-project','work-session','active');
+                 INSERT INTO session_work_tasks(task_id, plan_id, project_id, position, title, status)
+                     VALUES ('task','plan','work-project',0,'Original','ready');
+                 INSERT INTO session_work_task_links(task_id, kind, ref_id)
+                     VALUES ('task','tool_call','ref');",
+            )?;
+            Ok(())
+        })
+        .expect("seed session work rows");
+        db
+    }
+
+    fn run_session_work_generic_sql(
+        db: &Database,
+        origin: SqlOrigin,
+        restricted: bool,
+        batch: bool,
+        sql: &str,
+        method: &str,
+    ) -> anyhow::Result<Vec<serde_json::Map<String, Value>>> {
+        let execute = || {
+            if batch {
+                db.execute_batch_tx_untrusted(
+                    origin,
+                    &[BatchStatement {
+                        sql: sql.into(),
+                        params: vec![],
+                        method: method.into(),
+                    }],
+                )
+            } else {
+                db.execute_untrusted(origin, sql, &[], method)
+            }
+        };
+        if restricted {
+            with_profile_egress_sql(execute)
+        } else {
+            execute()
+        }
+    }
+
+    #[test]
+    fn session_work_generic_sql_protects_live_rows() {
+        let db = session_work_seeded_db();
+        for (table, columns, insert_values, conflict_values, update) in [
+            (
+                "session_work_plans",
+                "plan_id, project_id, chat_session_id, status",
+                "'new-plan','work-project','work-session','closed'",
+                "'plan','work-project','work-session','closed'",
+                "status = 'closed'",
+            ),
+            (
+                "session_work_tasks",
+                "task_id, plan_id, project_id, position, title, status",
+                "'new-task','plan','work-project',1,'Added','ready'",
+                "'task','plan','work-project',0,'Changed','ready'",
+                "title = 'Changed'",
+            ),
+            (
+                "session_work_task_links",
+                "task_id, kind, ref_id, effect",
+                "'task','tool_call','new-ref','added'",
+                "'task','tool_call','ref','changed'",
+                "effect = 'changed'",
+            ),
+        ] {
+            let select = format!("SELECT * FROM {table}");
+            let before = db.execute(&select, &[], "all").expect("read trusted seed");
+            assert_eq!(before.len(), 1, "{table}");
+            let attempts = [
+                format!("INSERT INTO {table} ({columns}) VALUES ({insert_values})"),
+                format!("UPDATE {table} SET {update}"),
+                format!("REPLACE INTO {table} ({columns}) VALUES ({conflict_values})"),
+                format!(
+                    "INSERT INTO {table} ({columns}) VALUES ({conflict_values})
+                     ON CONFLICT DO UPDATE SET {update}"
+                ),
+                format!("DELETE FROM {table}"),
+                format!("DELETE FROM \"{table}\""),
+                format!("DELETE FROM [{table}]"),
+                format!("DELETE FROM `{table}`"),
+                format!("DELETE FROM '{table}'"),
+                format!("DELETE FROM {}", table.to_ascii_uppercase()),
+                format!("DELETE FROM main.{table}"),
+                format!("WITH target AS (SELECT 1) DELETE FROM {table} WHERE EXISTS (SELECT 1 FROM target)"),
+            ];
+
+            for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+                for restricted in [false, true] {
+                    for batch in [false, true] {
+                        let run = |sql: &str, method: &str| {
+                            run_session_work_generic_sql(
+                                &db, origin, restricted, batch, sql, method,
+                            )
+                        };
+                        let read = run(&select, "all");
+                        if restricted {
+                            let error =
+                                read.expect_err("restricted reads of session work must fail");
+                            assert!(d2a_denied(&error), "{origin:?} {select}: {error}");
+                        } else {
+                            assert_eq!(
+                                read.expect("normal reads of session work stay open"),
+                                before
+                            );
+                        }
+                        for sql in &attempts {
+                            let error =
+                                run(sql, "run").expect_err("session work mutation must fail");
+                            if restricted {
+                                assert!(
+                                    d2a_denied(&error),
+                                    "{origin:?} batch={batch} {sql}: {error}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    error.to_string(),
+                                    format!("{PROTECTED_WRITER_SQL_ERROR}: denied {SESSION_WORK_MUTATION_REASON}"),
+                                    "{origin:?} batch={batch} {sql}"
+                                );
+                            }
+                        }
+                        assert_eq!(
+                            db.execute(&select, &[], "all")
+                                .expect("read after rejection"),
+                            before
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_work_generic_parent_deletes_keep_existing_policy() {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            for restricted in [false, true] {
+                for batch in [false, true] {
+                    let db = session_work_seeded_db();
+                    let run = |sql: &str| {
+                        run_session_work_generic_sql(&db, origin, restricted, batch, sql, "run")
+                    };
+                    let error = run("DELETE FROM projects WHERE id = 'work-project'")
+                        .expect_err("generic project deletion must stay denied");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("delete from protected shared table projects"),
+                        "{origin:?} restricted={restricted} batch={batch}: {error}"
+                    );
+
+                    let count = |table: &str| {
+                        db.execute(&format!("SELECT count(*) AS n FROM {table}"), &[], "get")
+                            .expect("inspect parent and child rows")[0]["n"]
+                            .clone()
+                    };
+                    assert_eq!(count("projects WHERE id = 'work-project'"), Value::from(1));
+                    assert_eq!(
+                        count("chat_sessions WHERE id = 'work-session'"),
+                        Value::from(1)
+                    );
+                    for &(table, _) in SESSION_WORK_TABLES {
+                        assert_eq!(count(table), Value::from(1), "{table}");
+                    }
+
+                    let result = run("DELETE FROM chat_sessions WHERE id = 'work-session'");
+                    let expected = if restricted {
+                        let error =
+                            result.expect_err("restricted chat session deletion stays denied");
+                        assert!(d2a_denied(&error), "{origin:?} batch={batch}: {error}");
+                        Value::from(1)
+                    } else {
+                        result.expect(
+                            "normal chat session deletion cascades through all three tables",
+                        );
+                        Value::from(0)
+                    };
+                    assert_eq!(count("chat_sessions WHERE id = 'work-session'"), expected);
+                    for &(table, _) in SESSION_WORK_TABLES {
+                        assert_eq!(count(table), expected, "{table}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_work_guard_cleanup_preserves_trusted_writes_after_failures() {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let db = session_work_seeded_db();
+            let missing_sql = "INSERT INTO missing_session_work_test_table VALUES (1)";
+            db.execute_untrusted(origin, missing_sql, &[], "run")
+                .expect_err("statement with missing target must fail");
+
+            for sql in ["DELETE FROM session_work_plans", missing_sql] {
+                db.execute_batch_tx_untrusted(
+                    origin,
+                    &[
+                        BatchStatement {
+                            sql: "INSERT INTO app_settings(key,value)
+                                  VALUES ('session-work-batch','temporary')"
+                                .into(),
+                            params: vec![],
+                            method: "run".into(),
+                        },
+                        BatchStatement {
+                            sql: sql.into(),
+                            params: vec![],
+                            method: "run".into(),
+                        },
+                    ],
+                )
+                .expect_err("failed batch must roll back its earlier write");
+                let rows = db
+                    .execute(
+                        "SELECT key FROM app_settings WHERE key = 'session-work-batch'",
+                        &[],
+                        "all",
+                    )
+                    .expect("inspect the earlier batch write");
+                assert!(rows.is_empty(), "{origin:?} {sql} left a partial batch");
+            }
+
+            for sql in [
+                "UPDATE session_work_tasks SET title = 'Trusted update'",
+                "DELETE FROM session_work_task_links",
+                "DELETE FROM session_work_tasks",
+                "DELETE FROM session_work_plans",
+            ] {
+                db.execute(sql, &[], "run")
+                    .expect("trusted mutation after failures");
+            }
+        }
+    }
+
+    #[test]
+    fn session_work_delete_is_denied_in_deferred_fk_batches() {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let db = session_work_seeded_db();
+            let statements = [
+                // The parent is absent between the two id updates, so a guard
+                // that only checks for the parent row would let the delete pass.
+                "PRAGMA defer_foreign_keys = ON",
+                "UPDATE chat_sessions SET id = 'moved-session' WHERE id = 'work-session'",
+                "DELETE FROM SESSION_WORK_PLANS WHERE plan_id = 'plan'",
+                "UPDATE chat_sessions SET id = 'work-session' WHERE id = 'moved-session'",
+            ]
+            .map(|sql| BatchStatement {
+                sql: sql.into(),
+                params: vec![],
+                method: "run".into(),
+            });
+            let error = db
+                .execute_batch_tx_untrusted(origin, &statements)
+                .expect_err("deferred foreign keys do not allow a direct session work delete");
+            assert_eq!(
+                error.to_string(),
+                format!("{PROTECTED_WRITER_SQL_ERROR}: denied {SESSION_WORK_MUTATION_REASON}"),
+                "{origin:?}"
+            );
+            let session = db
+                .execute(
+                    "SELECT title FROM chat_sessions WHERE id = 'work-session'",
+                    &[],
+                    "get",
+                )
+                .expect("inspect rolled-back session");
+            assert_eq!(session[0]["title"], Value::from("New session"));
+            for &(table, _) in SESSION_WORK_TABLES {
+                let rows = db
+                    .execute(&format!("SELECT count(*) AS n FROM {table}"), &[], "get")
+                    .expect("inspect preserved session work");
+                assert_eq!(rows[0]["n"], Value::from(1), "{origin:?} {table}");
+            }
+        }
+    }
+
+    #[test]
+    fn session_work_replace_of_chat_session_keeps_existing_cascade() {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let db = session_work_seeded_db();
+            db.execute_batch_tx_untrusted(
+                origin,
+                &[
+                    BatchStatement {
+                        sql: "SELECT plan_id FROM session_work_plans".into(),
+                        params: vec![],
+                        method: "all".into(),
+                    },
+                    BatchStatement {
+                        sql: "REPLACE INTO chat_sessions(id, project_id, title)
+                          VALUES ('work-session', 'work-project', 'Replacement')"
+                            .into(),
+                        params: vec![],
+                        method: "run".into(),
+                    },
+                ],
+            )
+            .expect("same-ID replacement cascades to session work");
+            let rows = db
+                .execute(
+                    "SELECT title FROM chat_sessions WHERE id = 'work-session'",
+                    &[],
+                    "get",
+                )
+                .expect("read replacement session");
+            assert_eq!(rows[0]["title"], Value::from("Replacement"));
+            for &(table, _) in SESSION_WORK_TABLES {
+                let rows = db
+                    .execute(&format!("SELECT count(*) AS n FROM {table}"), &[], "get")
+                    .expect("inspect session work after replacement");
+                assert_eq!(rows[0]["n"], Value::from(0), "{origin:?} {table}");
+            }
+        }
+    }
+
+    #[test]
+    fn session_work_project_cannot_drift_from_its_chat_session() {
+        // The composite key holds only while deferred violations stay counted,
+        // so both a commit and a padded pragma value must fail.
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let db = session_work_seeded_db();
+            db.execute(
+                "INSERT INTO projects(id) VALUES ('other-project')",
+                &[],
+                "run",
+            )
+            .expect("seed another project");
+            // Each case must fail for its own reason: the counted violation at
+            // commit, or the padded value at the authorizer.
+            for (last, reason) in [
+                (
+                    "PRAGMA defer_foreign_keys = ON",
+                    "FOREIGN KEY constraint failed",
+                ),
+                (
+                    "PRAGMA defer_foreign_keys = ' 1'",
+                    "denied PRAGMA defer_foreign_keys",
+                ),
+            ] {
+                let statements = [
+                    "PRAGMA defer_foreign_keys = ON",
+                    "UPDATE chat_sessions SET project_id = 'other-project'
+                        WHERE id = 'work-session'",
+                    last,
+                ]
+                .map(|sql| BatchStatement {
+                    sql: sql.into(),
+                    params: vec![],
+                    method: "run".into(),
+                });
+                let error = db
+                    .execute_batch_tx_untrusted(origin, &statements)
+                    .expect_err(last);
+                assert!(
+                    format!("{error:#}").contains(reason),
+                    "{origin:?} {last}: {error:#}"
+                );
+                let session = db
+                    .execute(
+                        "SELECT project_id FROM chat_sessions WHERE id = 'work-session'",
+                        &[],
+                        "get",
+                    )
+                    .expect("inspect the rolled-back session");
+                assert_eq!(
+                    session[0]["project_id"],
+                    Value::from("work-project"),
+                    "{origin:?} {last}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_work_guard_cannot_be_sidestepped_by_schema_statements() {
+        // A trigger body or a renamed table would not name session_work in the
+        // statement that deletes, so the schema statements must stay denied.
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let db = session_work_seeded_db();
+            for sql in [
+                "CREATE TEMP TRIGGER sidestep AFTER UPDATE ON chat_sessions
+                    BEGIN DELETE FROM session_work_plans; END",
+                "CREATE TRIGGER sidestep AFTER UPDATE ON chat_sessions
+                    BEGIN DELETE FROM session_work_plans; END",
+                "ALTER TABLE session_work_plans RENAME TO plans_elsewhere",
+                "ALTER TABLE session_work_tasks RENAME TO tasks_elsewhere",
+                "ALTER TABLE session_work_task_links RENAME TO links_elsewhere",
+                "CREATE TEMP VIEW plans_view AS SELECT * FROM session_work_plans",
+                "DROP TABLE session_work_task_links",
+            ] {
+                let error = db
+                    .execute_untrusted(origin, sql, &[], "run")
+                    .expect_err(sql);
+                assert!(
+                    error.to_string().contains("denied schema operation"),
+                    "{origin:?} {sql}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn session_work_delete_context_defaults_to_deny_between_statements() {
+        let db = session_work_seeded_db();
+        let mut conn = db.lock_conn().expect("lock test connection");
+        let error = with_untrusted_sql_policy(&mut conn, &db.clock_accessor_cache, false, |conn| {
+            Database::execute_with_conn_result(conn, "SELECT 1", &[], "all")?;
+            Ok(conn.execute("DELETE FROM session_work_plans", [])?)
+        })
+        .expect_err("a DELETE without statement context must be denied");
+        assert_eq!(
+            error.to_string(),
+            format!("{PROTECTED_WRITER_SQL_ERROR}: denied {SESSION_WORK_MUTATION_REASON}")
+        );
+    }
+
+    #[test]
+    fn session_work_guard_cleanup_after_failed_batch_commit() {
+        let db = session_work_seeded_db();
+        let error = db
+            .execute_batch_tx_renderer(&[
+                BatchStatement {
+                    sql: "PRAGMA defer_foreign_keys = ON".into(),
+                    params: vec![],
+                    method: "run".into(),
+                },
+                BatchStatement {
+                    sql: "INSERT INTO chat_sessions(id, project_id)
+                          VALUES ('orphan-session', 'missing-project')"
+                        .into(),
+                    params: vec![],
+                    method: "run".into(),
+                },
+            ])
+            .expect_err("deferred foreign key violation must fail at commit");
+        assert!(
+            error.to_string().contains("FOREIGN KEY constraint failed"),
+            "{error}"
+        );
+        assert!(db
+            .lock_conn()
+            .expect("lock test connection")
+            .is_autocommit());
+        db.execute("DELETE FROM session_work_plans", &[], "run")
+            .expect("trusted delete after the batch runner rolls back");
+    }
+
     // ---- D2a policy version 2 (K3/2 "表の台帳"): closed / read-open ----
 
     /// Runs `operation` with the read-open switch forced to `open` (the
@@ -4975,7 +5464,7 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (40, 58));
+        assert_eq!((closed, read_open), (43, 58));
         for name in [
             "agent_run_interactions",
             "agent_runs",
@@ -4986,6 +5475,9 @@ mod tests {
             "mastra_observational_memory",
             "mastra_memory_vectors",
             "mastra_memory_vector_indexes",
+            "session_work_plans",
+            "session_work_tasks",
+            "session_work_task_links",
         ] {
             assert!(is_closed_table(name), "{name}");
         }
