@@ -1027,6 +1027,75 @@ it("status は定義した欄だけを返し、content とログに別の本文�
   for (const log of logs) expect(log).not.toHaveBeenCalled();
 });
 
+it("結果と未解決の質問があっても、作者の発言だけを保存して破棄する", async () => {
+  const checkpointWithProgress = {
+    ...checkpoint,
+    phase: "question",
+    conversation: [
+      {
+        executionId: "execution",
+        text: "応答",
+        thinkingBlocks: [],
+        toolUseIds: ["tool", "ask"],
+        results: [
+          {
+            toolUseId: "tool",
+            content: "秘密の tool 結果",
+            summary: "要約",
+            isError: false,
+            tokensUsed: 1,
+          },
+        ],
+      },
+    ],
+    question: {
+      toolUseId: "ask",
+      spec: {
+        questions: [
+          {
+            question: "秘密の質問",
+            kind: "text",
+            options: [],
+            allowFreeText: true,
+          },
+        ],
+      },
+    },
+  };
+  const f = fixture({
+    checkpointStep: 4,
+    checkpointBytes: Buffer.byteLength(JSON.stringify(checkpointWithProgress)),
+  });
+  f.backend.agentRunReadResumeState.mockResolvedValue(
+    JSON.stringify({ ...f.readState, checkpoint: checkpointWithProgress }),
+  );
+  await expect(f.invoke()).resolves.toEqual(
+    value("found", {
+      runId: "run",
+      version: 2,
+      runStatus: "interrupted",
+      phase: "not_resumable",
+      waitingFor: null,
+      resumable: false,
+      contentAvailable: true,
+      savedPendingDiscard: false,
+      userMessageComplete: false,
+      reason: { kind: "interrupt", code: "app_shutdown" },
+    }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+    value("found", {
+      next: "discard",
+      scope: "user_only",
+      userMessage: user,
+      assistantMessage: null,
+    }),
+  );
+  await expect(f.close()).resolves.toEqual(value("needs_preserve"));
+  f.persistence(true);
+  await expect(f.close()).resolves.toEqual(value("discarded"));
+});
+
 it("同じ path の workspace を recorder が切り替えたら本文を読まない", async () => {
   const f = fixture();
   f.backend.agentRunGetRunView.mockImplementationOnce(async () => {

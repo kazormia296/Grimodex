@@ -54,9 +54,10 @@ describe("narrative maintenance Change Feed schema (SCHEMA 22)", () => {
     // cascade edges. SCHEMA 48 adds the closed immutable ERM tables
     // (DR-M3-39). SCHEMA 49 adds the closed chronicle_date_migration_events
     // table (CED/1 I5, DR-CED-22). SCHEMA 50 adds the closed AgentRun tables
-    // and their cascade edges (DR-A3-1). Keep this exact guard so each schema
-    // bump revisits the contract assertions below.
-    expect(contractJson.schemaVersion).toBe(51);
+    // and their cascade edges (DR-A3-1). SCHEMA 51 ties private Mastra steps
+    // to their Run, project and session. SCHEMA 52 adds SessionTasks storage.
+    // Keep this exact guard so each bump revisits the assertions below.
+    expect(contractJson.schemaVersion).toBe(52);
     expect(
       contractJson.tables.narrative_change_transactions.columns
         .source_change_event_uid,

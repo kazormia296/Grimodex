@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  AGENT_RUN_CHECKPOINT_COMMAND,
+  parseAgentRunCheckpointRequest,
+} from "@/../electron/shared/agentRunCheckpointWire";
+import {
   parseAgentRunNotifyRequest,
   type AgentRunNotifyRequest,
 } from "@/../electron/shared/agentRunLifecycleWire";
@@ -18,6 +22,9 @@ import { registerChatContextPreparation } from "./chatContextPreparation";
 import { pendingCompletedTurnPersistence } from "./pendingCompletedTurnPersistence";
 
 const gate = vi.hoisted(() => ({ enabled: true }));
+const invokeCheckpoint = vi.hoisted(() =>
+  vi.fn<(request: unknown) => Promise<unknown>>(),
+);
 vi.mock("./agentRunNotifyAvailability", () => ({
   get AGENT_RUN_NOTIFY_ENABLED() {
     return gate.enabled;
@@ -27,6 +34,16 @@ vi.mock("@/lib/agentRunNotifyApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/agentRunNotifyApi")>()),
   notifyAgentRun: vi.fn(),
 }));
+vi.mock("@/lib/tauri", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/tauri")>();
+  return {
+    ...actual,
+    invoke: (...args: Parameters<typeof actual.invoke>) =>
+      args[0] === AGENT_RUN_CHECKPOINT_COMMAND
+        ? invokeCheckpoint(args[1])
+        : actual.invoke(...args),
+  };
+});
 vi.mock("@/features/chat/agent/agentLoop", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/features/chat/agent/agentLoop")>();
@@ -82,6 +99,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   gate.enabled = true;
   notify.mockReset().mockResolvedValue("recorded");
+  invokeCheckpoint.mockReset().mockResolvedValue({ status: "recorded" });
   setCurrentImeWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
   useTreeStore.setState({ projectId: session.projectId });
   useAiSettingsStore.setState({
@@ -152,6 +170,159 @@ function deferred() {
 }
 
 describe("AgentRun の開始から保存まで", () => {
+  it("結果、質問、回答、計数を順に送り、遅い通知も次の送信より先に通す", async () => {
+    const firstCut = deferred();
+    invokeCheckpoint.mockImplementationOnce(() => firstCut.promise);
+    const transport = vi.mocked(chatApi.sendAgentMessage);
+    transport.mockResolvedValueOnce({
+      ...toolReply,
+      blocks: [
+        ...toolReply.blocks,
+        {
+          type: "tool_use",
+          id: "ask",
+          name: "ask_user",
+          input: { questions: [{ question: "  次は？  " }] },
+        },
+      ],
+    });
+    const sending = useChatStore.getState().sendMessage("作者の発言");
+    try {
+      await vi.waitFor(() =>
+        expect(useChatStore.getState().pendingUserQuestion?.toolCallId).toBe(
+          "ask",
+        ),
+      );
+      useChatStore.getState().dismissUserQuestion();
+      await vi.waitFor(() => expect(invokeCheckpoint).toHaveBeenCalledOnce());
+      expect(transport).toHaveBeenCalledOnce();
+    } finally {
+      firstCut.resolve();
+      useChatStore.getState().dismissUserQuestion();
+      await sending;
+    }
+    const requests = invokeCheckpoint.mock.calls.flat();
+    const parsed = requests.map(parseAgentRunCheckpointRequest);
+    expect(parsed).toEqual(requests);
+    expect(parsed).toMatchObject([
+      {
+        expectedWorkspacePath: "/workspace",
+        cut: { kind: "tool_result", toolUseId: "tool" },
+      },
+      {
+        cut: {
+          kind: "question",
+          toolUseId: "ask",
+          spec: {
+            questions: [
+              {
+                question: "次は？",
+                kind: "text",
+                options: [],
+                allowFreeText: false,
+              },
+            ],
+          },
+        },
+      },
+      { cut: { kind: "tool_result", toolUseId: "ask" } },
+      {
+        cut: {
+          kind: "counters",
+          counters: {
+            totalCalls: 1,
+            userQuestionCalls: 1,
+            research: { callCount: 0 },
+            uiOperations: { attempts: 0 },
+            ir: { calls: 0, chars: 0 },
+          },
+        },
+      },
+    ]);
+    expect(invokeCheckpoint.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      transport.mock.invocationCallOrder[1],
+    );
+    const late = parsed[0]?.cut;
+    if (late?.kind !== "tool_result") throw new Error("結果の cut がない");
+    vi.mocked(runAgentLoop).mock.lastCall?.[0].onCheckpoint?.(late);
+    await vi.dynamicImportSettled();
+    expect(invokeCheckpoint).toHaveBeenCalledTimes(4);
+  });
+
+  it("通知が返らなくても３秒で次の送信に進み、各通知の上限の後に closed を送る", async () => {
+    const transport = vi.mocked(chatApi.sendAgentMessage);
+    transport
+      .mockResolvedValueOnce(toolReply)
+      .mockRejectedValueOnce(new Error("通信失敗"));
+    const firstInvoke = deferred();
+    invokeCheckpoint.mockImplementation(() => {
+      firstInvoke.resolve();
+      return new Promise(() => {});
+    });
+    const originalLoop = vi.mocked(runAgentLoop).getMockImplementation()!;
+    vi.mocked(runAgentLoop).mockImplementationOnce((options) => {
+      vi.useFakeTimers();
+      return originalLoop(options);
+    });
+    const sending = useChatStore.getState().sendMessage("作者の発言");
+    try {
+      await firstInvoke.promise;
+      expect(invokeCheckpoint).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(transport).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport).toHaveBeenCalledTimes(2);
+      expect(invokeCheckpoint).toHaveBeenCalledTimes(2);
+      expect(notify.mock.calls.map(([request]) => request.event)).toEqual([
+        "start",
+      ]);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(notify.mock.calls.map(([request]) => request.event)).toEqual([
+        "start",
+        "closed",
+      ]);
+    } finally {
+      if (vi.isFakeTimers()) await vi.runAllTimersAsync();
+      await sending;
+    }
+  });
+
+  it.each(["invalid", "refused", "通信失敗"] as const)(
+    "途中経過の %s で再送せず、生成と保存を続ける",
+    async (failure) => {
+      invokeCheckpoint.mockImplementationOnce(() =>
+        failure === "通信失敗"
+          ? Promise.reject(new Error(failure))
+          : Promise.resolve({ status: failure }),
+      );
+      vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce(toolReply);
+      await useChatStore.getState().sendMessage("作者の発言");
+      expect(
+        invokeCheckpoint.mock.calls.map(
+          ([request]) => parseAgentRunCheckpointRequest(request)?.cut.kind,
+        ),
+      ).toEqual(["tool_result", "counters"]);
+      expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(2);
+      expect(savedRoles()).toEqual(["user", "assistant"]);
+    },
+  );
+
+  it("wire の検証を通らない途中経過を送らず、後続の計数は送る", async () => {
+    vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce({
+      ...toolReply,
+      blocks: toolReply.blocks.map((block) =>
+        block.type === "tool_use" ? { ...block, id: "" } : block,
+      ),
+    });
+    await useChatStore.getState().sendMessage("作者の発言");
+    expect(invokeCheckpoint).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        cut: expect.objectContaining({ kind: "counters" }),
+      }),
+    );
+    expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(2);
+  });
+
   it("preflight と文脈準備と実際のループの値を最初の送信の前に一度だけ通知する", async () => {
     const mentions = {
       mentionedSceneIds: ["scene-2"],
@@ -214,17 +385,22 @@ describe("AgentRun の開始から保存まで", () => {
           ? "猫".repeat(Math.floor(AGENT_RUN_START_COMMAND_MAX_BYTES / 3) + 1)
           : undefined;
       const mentionedSceneIds = ["scene-2"];
+      vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce(toolReply);
 
       await useChatStore
         .getState()
         .sendMessage("作者の発言", commandInstruction, { mentionedSceneIds });
 
-      expect(chatApi.sendAgentMessage).toHaveBeenCalledOnce();
+      expect(chatApi.sendAgentMessage).toHaveBeenCalledTimes(2);
       if (!gate.enabled) {
+        expect(
+          vi.mocked(runAgentLoop).mock.lastCall?.[0].onCheckpoint,
+        ).toBeUndefined();
         expect(refreshContextLayers.mock.lastCall?.[0]?.mentionedSceneIds).toBe(
           mentionedSceneIds,
         );
       }
+      expect(invokeCheckpoint).not.toHaveBeenCalled();
       expect(savedRoles()).toEqual(["user", "assistant"]);
       expect(vi.mocked(chatApi.addMessage).mock.calls[0]?.[2]).toBe(
         "作者の発言",

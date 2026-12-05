@@ -1,4 +1,9 @@
-import type { AgentRunCheckpointCounters } from "../shared/agentRunCheckpointWire.js";
+/// <reference lib="es2024.string" />
+
+import type {
+  AgentRunCheckpointCounters,
+  AgentRunCheckpointCut,
+} from "../shared/agentRunCheckpointWire.js";
 import {
   parseAgentRunStartW0,
   type AgentRunStartW0,
@@ -10,12 +15,37 @@ import {
 } from "../shared/agentRunResumeWire.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
+type AgentRunCheckpointResult = Omit<
+  Extract<AgentRunCheckpointCut, { kind: "tool_result" }>,
+  "kind" | "content"
+> &
+  (
+    | { content: string; contentOmitted?: never }
+    | { contentOmitted: true; content?: never }
+  );
+
+type AgentRunCheckpointQuestion = Omit<
+  Extract<AgentRunCheckpointCut, { kind: "question" }>,
+  "kind"
+>;
+
+type AgentRunCheckpointInjection = Omit<
+  Extract<AgentRunCheckpointCut, { kind: "injection" }>,
+  "kind"
+>;
+
+export interface AgentRunCheckpointBatch {
+  tools: Map<string, { name: string; cutDigest?: string } | undefined>;
+  totalCalls: number;
+  userQuestionCalls: number;
+}
+
 interface AgentRunCheckpointResponse {
   executionId: string;
   text: string;
   thinkingBlocks: Readonly<Record<string, unknown>>[];
   toolUseIds: string[];
-  results: [];
+  results: AgentRunCheckpointResult[];
 }
 
 export interface AgentRunCheckpointV1 {
@@ -34,8 +64,9 @@ export interface AgentRunCheckpointV1 {
   limits: AgentRunStartW0["limits"];
   counters: AgentRunCheckpointCounters;
   conversation: AgentRunCheckpointResponse[];
-  phase: "awaiting_response" | "batch" | "terminal";
-  question: null;
+  injection?: AgentRunCheckpointInjection;
+  phase: "awaiting_response" | "batch" | "terminal" | "question";
+  question: AgentRunCheckpointQuestion | null;
 }
 
 export function hasAgentRunCheckpointV1State(
@@ -45,7 +76,7 @@ export function hasAgentRunCheckpointV1State(
   return (
     isAgentRunReadRecord(checkpoint.counters) &&
     Array.isArray(checkpoint.conversation) &&
-    // AgentRunCheckpointV1["phase"] の全値と、待機状態の question／approval を受け付ける。
+    // AgentRunCheckpointV1["phase"] の全値と、待機状態の approval を受け付ける。
     isAgentRunReadWord(
       ["awaiting_response", "batch", "terminal", "question", "approval"],
       checkpoint.phase,
@@ -154,6 +185,7 @@ export function buildAgentRunResponseCheckpoint(
   return prepareAgentRunCheckpoint({
     ...checkpoint,
     phase: toolUseIds.length ? "batch" : "terminal",
+    question: null,
     conversation: [
       ...checkpoint.conversation,
       {
@@ -165,6 +197,139 @@ export function buildAgentRunResponseCheckpoint(
       },
     ],
   });
+}
+
+function countersCoverBatch(
+  next: AgentRunCheckpointCounters,
+  previous: AgentRunCheckpointCounters,
+  batch: AgentRunCheckpointBatch,
+): boolean {
+  return (
+    next.totalCalls >= Math.max(previous.totalCalls, batch.totalCalls) &&
+    next.userQuestionCalls >=
+      Math.max(previous.userQuestionCalls, batch.userQuestionCalls) &&
+    next.totalTokens >= previous.totalTokens &&
+    (next.limitMessageInserted || !previous.limitMessageInserted) &&
+    (next.limitReason !== null || previous.limitReason === null) &&
+    next.research.callCount >= previous.research.callCount &&
+    next.uiOperations.attempts >= previous.uiOperations.attempts &&
+    next.ir.calls >= previous.ir.calls &&
+    next.ir.chars >= previous.ir.chars &&
+    (next.tokensIn ?? -1) >= (previous.tokensIn ?? -1) &&
+    (next.tokensOut ?? -1) >= (previous.tokensOut ?? -1) &&
+    (next.cost ?? -1) >= (previous.cost ?? -1)
+  );
+}
+
+export function buildAgentRunCutCheckpoint(
+  checkpoint: AgentRunCheckpointV1,
+  batch: AgentRunCheckpointBatch | undefined,
+  cut: AgentRunCheckpointCut,
+) {
+  if (cut.kind === "injection") {
+    const previous = checkpoint.injection;
+    const items = new Map(
+      previous?.items.map((item) => [canonicalJson(item), item]),
+    );
+    for (const item of cut.items) items.set(canonicalJson(item), item);
+    const unrecorded = cut.unrecorded || (previous?.unrecorded ?? false);
+    if (
+      previous &&
+      items.size === previous.items.length &&
+      unrecorded === previous.unrecorded
+    )
+      return null;
+    return prepareAgentRunCheckpoint({
+      ...checkpoint,
+      injection: { items: [...items.values()], unrecorded },
+    });
+  }
+
+  const latest = checkpoint.conversation.at(-1);
+  if (!latest || !batch) return;
+  const resultIds = new Set(latest.results.map(({ toolUseId }) => toolUseId));
+  if (cut.kind === "counters") {
+    if (
+      !latest.toolUseIds.every((id) => resultIds.has(id)) ||
+      !countersCoverBatch(cut.counters, checkpoint.counters, batch)
+    )
+      return;
+    return prepareAgentRunCheckpoint({
+      ...checkpoint,
+      counters: cut.counters,
+      phase: latest.toolUseIds.length ? "awaiting_response" : checkpoint.phase,
+    });
+  }
+
+  const tool = batch.tools.get(cut.toolUseId);
+  if (!tool || !latest.toolUseIds.includes(cut.toolUseId)) return;
+  // 本文を省く結果も再送を照合できるよう、digest は main のメモリだけに持つ。
+  const cutDigest = sha256Hex(
+    canonicalJson(
+      cut.kind === "question"
+        ? cut.spec.questions.map(({ header, ...item }) => ({
+            ...item,
+            header: header ?? null,
+          }))
+        : cut,
+    ),
+  );
+  if (cut.kind === "question") {
+    if (tool.name !== "ask_user") return;
+    if (resultIds.has(cut.toolUseId)) return null;
+    if (checkpoint.question)
+      return checkpoint.question.toolUseId === cut.toolUseId &&
+        tool.cutDigest === cutDigest
+        ? null
+        : undefined;
+    const question = {
+      toolUseId: cut.toolUseId,
+      spec: {
+        questions: cut.spec.questions.map(
+          ({ question, header, options, kind, allowFreeText }) => ({
+            question: question.toWellFormed(),
+            ...(header === undefined ? {} : { header: header.toWellFormed() }),
+            kind,
+            options: options.map((option) => option.toWellFormed()),
+            allowFreeText,
+          }),
+        ),
+      },
+    };
+    const next = prepareAgentRunCheckpoint({
+      ...checkpoint,
+      phase: "question",
+      question,
+    });
+    if (next) tool.cutDigest = cutDigest;
+    return next;
+  }
+
+  if (resultIds.has(cut.toolUseId))
+    return tool.cutDigest === cutDigest ? null : undefined;
+  const result: AgentRunCheckpointResult = {
+    toolUseId: cut.toolUseId,
+    isError: cut.isError,
+    summary: cut.summary.toWellFormed(),
+    tokensUsed: cut.tokensUsed,
+    ...(cut.basis ? { basis: cut.basis } : {}),
+    ...(cut.exposure ? { exposure: cut.exposure } : {}),
+    ...(tool.name === "search_events"
+      ? { contentOmitted: true }
+      : { content: cut.content.toWellFormed() }),
+  };
+  const next = prepareAgentRunCheckpoint({
+    ...checkpoint,
+    ...(checkpoint.question?.toolUseId === cut.toolUseId
+      ? { question: null, phase: "batch" }
+      : {}),
+    conversation: [
+      ...checkpoint.conversation.slice(0, -1),
+      { ...latest, results: [...latest.results, result] },
+    ],
+  });
+  if (next) tool.cutDigest = cutDigest;
+  return next;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -190,13 +355,14 @@ export function ledgerCoveredByCheckpoint(
     !hasOriginId(checkpoint.origin.assistant) ||
     (checkpoint.phase !== "awaiting_response" &&
       checkpoint.phase !== "batch" &&
-      checkpoint.phase !== "terminal") ||
+      checkpoint.phase !== "terminal" &&
+      checkpoint.phase !== "question") ||
     !Array.isArray(checkpoint.conversation)
   )
     return false;
 
   const recordedIds = new Set<string>();
-  for (const response of checkpoint.conversation) {
+  for (const [index, response] of checkpoint.conversation.entries()) {
     if (
       !isRecord(response) ||
       typeof response.executionId !== "string" ||
@@ -212,6 +378,15 @@ export function ledgerCoveredByCheckpoint(
       !response.results.every((result: unknown) => isRecord(result))
     )
       return false;
+    if (index < checkpoint.conversation.length - 1) {
+      const resultIds = new Set(
+        response.results.map(
+          (result: Record<string, unknown>) => result.toolUseId,
+        ),
+      );
+      if (!response.toolUseIds.every((id: string) => resultIds.has(id)))
+        return false;
+    }
     recordedIds.add(response.executionId);
   }
   return ledgerExecutionIds.every((id) => recordedIds.has(id));

@@ -270,7 +270,7 @@
             "--runs",
             "1",
             "--max-workers",
-            "2",
+            "3",
             "--output",
             ".artifacts/browser-ci/browser.json"
           ],

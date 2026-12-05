@@ -3,11 +3,13 @@
 //! Workspace open never runs schema DDL on the live `grimodex.db` for upgrades.
 //! Instead it:
 //! 1. acquires a shared lease and inspects the live DB
-//! 2. on upgrade: drops shared, takes exclusive, re-inspects, seals WAL
+//! 2. on upgrade: drops shared, takes exclusive, re-inspects, and refuses while
+//!    another connection is attached to the live DB (`live_db_watch`)
 //! 3. creates a checksummed migration snapshot under `backups/migrations/`
 //! 4. migrates a staged copy, seals it, and records an installed-image digest
 //!    from that sealed staged file
-//! 5. atomically replaces the live DB; post-replace failures **while exclusive
+//! 5. takes the live DB exclusively (refusing if somebody else attached or
+//!    committed meanwhile) and atomically replaces it; post-replace failures **while exclusive
 //!    is still held** roll back from the verified snapshot and return
 //!    restore-only Safe Mode (no Database authority)
 //! 6. after a verified install, exclusive is dropped and shared is waited with
@@ -34,6 +36,9 @@ use crate::Database;
 use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
 use grimodex_core::SCHEMA_VERSION;
 
+pub(crate) mod live_db_watch;
+use live_db_watch::LiveDbWatch;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failpoint {
     AfterSnapshot,
@@ -51,6 +56,10 @@ pub enum Failpoint {
     SceneRefRepairWrite,
     #[cfg(feature = "test-failpoints")]
     SceneRefRepairIncompleteMarker,
+    /// Another connection commits to the live DB while the copy is migrated.
+    /// Does not fail by itself.
+    #[cfg(feature = "test-failpoints")]
+    ForeignCommitBeforeReplace,
 }
 
 impl Failpoint {
@@ -69,6 +78,8 @@ impl Failpoint {
             Self::SceneRefRepairWrite => "migration.scene_ref_repair_write",
             #[cfg(feature = "test-failpoints")]
             Self::SceneRefRepairIncompleteMarker => "migration.scene_ref_repair_incomplete_marker",
+            #[cfg(feature = "test-failpoints")]
+            Self::ForeignCommitBeforeReplace => "migration.foreign_commit_before_replace",
         }
     }
 }
@@ -91,6 +102,9 @@ pub enum MigrationSupervisorError {
     Failpoint(Failpoint),
     #[error("{0}")]
     Lease(#[from] workspace_lease::LeaseError),
+    /// The UI keys its "close the other app" hint on this code.
+    #[error("WORKSPACE_DATABASE_IN_USE: another process is using grimodex.db")]
+    DatabaseInUse,
     #[error(transparent)]
     Anyhow(#[from] anyhow::Error),
     #[error(transparent)]
@@ -401,7 +415,15 @@ fn shadow_migrate(
         return Err(error);
     }
 
-    let snapshot = match create_migration_snapshot(workspace, db_path, &inspection) {
+    let watch = match LiveDbWatch::start(db_path) {
+        Ok(watch) => watch,
+        Err(error) => {
+            drop(exclusive);
+            return disposition_pre_replace_failure(workspace, error);
+        }
+    };
+
+    let snapshot = match create_migration_snapshot(workspace, watch.connection(), &inspection) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             drop(exclusive);
@@ -478,9 +500,32 @@ fn shadow_migrate(
         return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
     }
 
+    #[cfg(feature = "test-failpoints")]
+    if failpoint == Some(Failpoint::ForeignCommitBeforeReplace) {
+        rusqlite::Connection::open(db_path)?.execute_batch("CREATE TABLE foreign_commit(x)")?;
+    }
+
     // Seal live image before any replacement. Rollback source is the verified
     // migration snapshot (not a raw main-file copy that can omit WAL frames).
-    if let Err(error) = seal_sqlite_image(db_path) {
+    let held = match watch.lock_for_replacement() {
+        Ok(held) => held,
+        Err(error) => {
+            drop(exclusive);
+            return match error {
+                MigrationSupervisorError::DatabaseInUse => Err(error),
+                error => safe_mode_after_snapshot(workspace, &snapshot, error.to_string()),
+            };
+        }
+    };
+    // Windows cannot delete or rename over a file this process has open, so the
+    // lock ends here there. Elsewhere it lasts until the new image is in place.
+    let held = if cfg!(windows) {
+        drop(held);
+        None
+    } else {
+        Some(held)
+    };
+    if let Err(error) = remove_db_sidecars(db_path) {
         drop(exclusive);
         return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
     }
@@ -490,6 +535,7 @@ fn shadow_migrate(
         return safe_mode_after_snapshot(workspace, &snapshot, error.to_string());
     }
     staged_cleanup.disarm();
+    drop(held);
 
     // --- LiveReplaced: failures while exclusive is still held roll back from
     // the verified snapshot. After exclusive→shared handoff, never blind-rollback.
@@ -536,6 +582,7 @@ fn safe_mode_after_snapshot(
 
 fn is_retryable_non_safe_mode_error(error: &MigrationSupervisorError) -> bool {
     match error {
+        MigrationSupervisorError::DatabaseInUse => true,
         MigrationSupervisorError::Lease(lease) => matches!(
             lease,
             crate::workspace_lease::LeaseError::Busy { .. }
@@ -912,7 +959,7 @@ struct SnapshotArtifacts {
 
 fn create_migration_snapshot(
     workspace: &Path,
-    db_path: &Path,
+    live: &rusqlite::Connection,
     inspection: &WorkspaceSchemaInspection,
 ) -> Result<SnapshotArtifacts, MigrationSupervisorError> {
     let migrations_dir = workspace.join("backups/migrations");
@@ -934,19 +981,8 @@ fn create_migration_snapshot(
 
     let pending = PendingSnapshot::create(&snap_path)?;
     // A pre-migration copy keeps derived tables that older schemas may lack.
-    let snapshot = {
-        let conn = rusqlite::Connection::open(db_path)?;
-        let (busy, _, _): (i64, i64, i64) =
-            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-        if busy != 0 {
-            return Err(MigrationSupervisorError::Message(format!(
-                "MIGRATION_WAL_SEAL_FAILED: snapshot checkpoint busy={busy}"
-            )));
-        }
-        crate::SnapshotCopy::capture(&conn)?
-    };
+    live_db_watch::checkpoint_truncate(live)?;
+    let snapshot = crate::SnapshotCopy::capture(live)?;
     snapshot.write_scrubbed(&pending.path)?;
     if let Some(error) = Database::new(&pending.path)?.quick_check()? {
         return Err(MigrationSupervisorError::Message(format!(
@@ -1255,7 +1291,12 @@ fn park_subprocess_failpoint_if_requested(
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    sha256_reader(&mut File::open(path)?)
+}
+
+/// For a caller that must keep the handle open: closing any handle to a live
+/// database releases SQLite's POSIX locks on it.
+pub(crate) fn sha256_reader(file: &mut File) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -1517,7 +1558,9 @@ mod agent_runs_snapshot_tests {
         let live = dir.join("grimodex.db");
         drop(seed_snapshot_contents(&live));
         let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
-        let snapshot = create_migration_snapshot(&dir, &live, &inspection).expect("snapshot");
+        let source = rusqlite::Connection::open(&live).expect("open live");
+        let snapshot = create_migration_snapshot(&dir, &source, &inspection).expect("snapshot");
+        drop(source);
 
         assert_scrubbed_snapshot(&snapshot.db_path);
         verify_snapshot_checksum(&snapshot).expect("checksum reflects scrubbed bytes");
@@ -1535,7 +1578,8 @@ mod agent_runs_snapshot_tests {
         drop(db);
 
         let inspection = inspect_workspace_schema(&dir, &live).expect("inspect live");
-        let Err(error) = create_migration_snapshot(&dir, &live, &inspection) else {
+        let source = rusqlite::Connection::open(&live).expect("open live");
+        let Err(error) = create_migration_snapshot(&dir, &source, &inspection) else {
             panic!("scrub must fail");
         };
         assert!(

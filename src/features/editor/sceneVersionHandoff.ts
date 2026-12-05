@@ -3,6 +3,7 @@
  * 開いている linear の画面に新しい版を引き継ぐ。引き継がないと、その画面の次の保存は古い版で
  * 拒まれ続ける。
  */
+import { toInlineBeats } from "@/features/editor/beat/inlineBeatContent";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 
 export interface SceneVersionHandoff {
@@ -48,7 +49,10 @@ export function handOffSceneVersion(
 
 function isSameBeats(beats: unknown, doc: string): boolean {
   try {
-    return JSON.stringify(beats) === JSON.stringify(JSON.parse(doc));
+    // 置き場は読込みで以前の欄の block を文字に直す。DB の列をそのまま運ぶ書き手（自動反映）の
+    // 列も、同じ形にしてから比べる。
+    const written = toInlineBeats(JSON.parse(doc));
+    return JSON.stringify(beats) === JSON.stringify(written);
   } catch {
     return false;
   }

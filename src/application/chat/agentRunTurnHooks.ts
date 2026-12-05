@@ -1,3 +1,3 @@
 import type { TurnNotifier } from "./agentRunNotifier";
 
-export type AgentRunTurnHooks = TurnNotifier;
+export type AgentRunTurnHooks = Omit<TurnNotifier, "checkpoint">;

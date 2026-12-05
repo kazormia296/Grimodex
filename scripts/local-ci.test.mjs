@@ -771,7 +771,7 @@ test("quick and full profiles resolve deterministic command plans", async () => 
       "--runs",
       "1",
       "--max-workers",
-      "2",
+      "3",
       "--output",
       ".artifacts/browser-ci/browser.json",
     ],
@@ -4850,7 +4850,7 @@ test("Full task plan preserves obligations across Cargo-native Rust shards", asy
   }
   const browserTask = plan.tasks.find(({ id }) => id === "browser.tests");
   const browserWorkerIndex = browserTask.command.args.indexOf("--max-workers");
-  assert.equal(browserTask.command.args[browserWorkerIndex + 1], "2");
+  assert.equal(browserTask.command.args[browserWorkerIndex + 1], "3");
   assert.equal(browserTask.slots, 2);
   assert.ok(
     plan.tasks
