@@ -5087,6 +5087,51 @@ mod tests {
     }
 
     #[test]
+    fn session_work_project_cannot_drift_from_its_chat_session() {
+        // The composite key holds only while deferred violations stay counted,
+        // so both a commit and a padded pragma value must fail.
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let db = session_work_seeded_db();
+            db.execute(
+                "INSERT INTO projects(id) VALUES ('other-project')",
+                &[],
+                "run",
+            )
+            .expect("seed another project");
+            for last in [
+                "PRAGMA defer_foreign_keys = ON",
+                "PRAGMA defer_foreign_keys = ' 1'",
+            ] {
+                let statements = [
+                    "PRAGMA defer_foreign_keys = ON",
+                    "UPDATE chat_sessions SET project_id = 'other-project'
+                        WHERE id = 'work-session'",
+                    last,
+                ]
+                .map(|sql| BatchStatement {
+                    sql: sql.into(),
+                    params: vec![],
+                    method: "run".into(),
+                });
+                db.execute_batch_tx_untrusted(origin, &statements)
+                    .expect_err(last);
+                let session = db
+                    .execute(
+                        "SELECT project_id FROM chat_sessions WHERE id = 'work-session'",
+                        &[],
+                        "get",
+                    )
+                    .expect("inspect the rolled-back session");
+                assert_eq!(
+                    session[0]["project_id"],
+                    Value::from("work-project"),
+                    "{origin:?} {last}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn session_work_guard_cannot_be_sidestepped_by_schema_statements() {
         // A trigger body or a renamed table would not name session_work in the
         // statement that deletes, so the schema statements must stay denied.
