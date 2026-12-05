@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { parseAgentRunCheckpointRequest } from "@/../electron/shared/agentRunCheckpointWire";
 import {
   afterAll,
   beforeAll,
@@ -674,6 +675,15 @@ describe("最初の送信に採択された Codex の露出", () => {
         ],
       },
     ]);
+    // 送り手は、parser を通らない要求を黙って捨てる。集めた値がそのまま通ることを固定する。
+    expect(
+      parseAgentRunCheckpointRequest({
+        operationId: "operation",
+        projectId: "project-1",
+        expectedWorkspacePath: "/workspace",
+        cut: { kind: "injection", ...result.injectionExposure! },
+      }),
+    ).toBeDefined();
   });
 
   it.each(["plain", "cache"] as const)(
