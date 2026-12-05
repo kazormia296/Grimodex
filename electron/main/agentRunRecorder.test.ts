@@ -771,6 +771,14 @@ describe("応答後の途中経過のチェックポイント", () => {
         cuts: (typeof loopCheckpoint.turns)[number]["cuts"],
       ) {
         for (const cut of cuts) {
+          if (
+            cut.kind === "tool_result" &&
+            cut.toolUseId === question.toolUseId
+          ) {
+            expect(await recorder.recordCheckpointCut(turn, question)).toBe(
+              "recorded",
+            );
+          }
           const request = parseAgentRunCheckpointRequest({
             operationId: turn.operationId,
             projectId: turn.projectId,
@@ -813,6 +821,7 @@ describe("応答後の途中経過のチェックポイント", () => {
           }),
         ).toBe("recorded");
         writes += 1 + item.cuts.length;
+        if (item.toolUses.some(({ id }) => id === question.toolUseId)) writes++;
         if (resume && index === loopCheckpoint.resumeAfter.turnIndex) {
           const { cutCount } = loopCheckpoint.resumeAfter;
           await recordCuts(item.cuts.slice(0, cutCount));

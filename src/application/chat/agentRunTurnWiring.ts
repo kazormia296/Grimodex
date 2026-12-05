@@ -1,8 +1,10 @@
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
+import type { AgentLoopCut } from "@/features/chat/agent/agentLoop";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { notifyAgentRun } from "@/lib/agentRunNotifyApi";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import { createAgentRunNotifier } from "./agentRunNotifier";
+import type { CheckpointCounts, QuestionCut } from "./agentRunCheckpointSend";
 import {
   terminalWordForAgentLoop,
   terminalWordForStop,
@@ -39,6 +41,12 @@ export type StartAgentRun = (
 type TurnAgentRun = AgentRunTurnHooks & {
   captureMentions(options?: Mentions): Mentions;
   startFor(tokenBudget: number, maxToolCalls: number): StartAgentRun;
+  checkpoint(cut: QuestionCut): void;
+  checkpointFor(
+    research: { callCount(): number },
+    ui: { attempts(): number },
+    tools: { irCounts(): CheckpointCounts[2] },
+  ): (cut: AgentLoopCut) => void;
   terminalWordForLoop: typeof terminalWordForAgentLoop;
   abandoned(cause?: ChatStopCause): Promise<void> | undefined;
   closeUnconfirmed(cause?: ChatStopCause): Promise<void>;
@@ -111,6 +119,14 @@ export function createTurnAgentRunFactory(notify: typeof notifyAgentRun) {
         };
       },
       recorded: () => hooks?.recorded() ?? false,
+      checkpoint: (cut) => hooks?.checkpoint(cut),
+      checkpointFor: (research, ui, tools) => (cut) =>
+        hooks?.checkpoint(
+          cut,
+          cut.kind === "counters"
+            ? [research.callCount(), ui.attempts(), tools.irCounts()]
+            : undefined,
+        ),
       finalizing: (word) => hooks?.finalizing(word) ?? noop(),
       finalized: () => hooks?.finalized() ?? noop(),
       closed: (word) => hooks?.closed(word) ?? noop(),
