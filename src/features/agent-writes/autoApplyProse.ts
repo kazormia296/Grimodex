@@ -111,7 +111,10 @@ function buildDoc(schema: Schema, raw: string): ProseMirrorNode | null {
 /** 版の食い違いで拒まれた時を含めて、本文を書く回数の上限。 */
 const WRITE_ATTEMPTS = 3;
 
-/** Core とブラウザの経路が、版の条件で本文の書込みを拒んだ時の error。 */
+/**
+ * Electron の Core が、版の条件で本文の書込みを拒んだ時の error（場面が無い時も
+ * 同じ文）。ブラウザの経路の拒み方は当たらず、当て直さずに失敗する。
+ */
 const isSceneContentConflict = (error: unknown) =>
   /scene content conflict/i.test(rootCause(error));
 
@@ -197,6 +200,8 @@ export async function autoApplyProseProposal(
   //    ポリシー「dirty なら conflict / clean なら自動反映」と同じ。
   //  - AI 適用自身も saveSceneContent 経由で bump するので、1 件目の適用前に
   //    propose された 2 件目は base が古くなりブロックされる。
+  //  - この比較は確定の前の 1 回だけ。比較の後に入った書込みで本文の書込みが
+  //    拒まれた時は、確定済みなので、読み直した本文に当て直す。
   // baseVersion の無い proposal (in-app 直接 enqueue = diff UI 専用) は比較
   // 不能なので従来動作を維持する。
   if (proposal.baseVersion !== undefined) {

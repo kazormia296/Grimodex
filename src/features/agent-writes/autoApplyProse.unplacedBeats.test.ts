@@ -424,6 +424,31 @@ describe("自動反映は、読んだ版を条件に書く", () => {
     expect(h.row.content).toBe(HELLO_DOC);
   });
 
+  it("当て直しの前の保存が失敗したら、何も書かずに投げる", async () => {
+    const key = documentKeyForEditor("scene", "scene-1");
+    const instanceId = createEditorInstanceId("auto-apply-flush-failure");
+    let dirty = false;
+    registerSaveHandler(
+      key,
+      instanceId,
+      dirtyGatedSaveHandler(
+        () => dirty,
+        async () => {
+          throw new Error("flush failed");
+        },
+      ),
+    );
+    writeAfterRead(() => {
+      dirty = true;
+    });
+
+    await expect(apply()).rejects.toThrow(/flush failed/);
+    unregisterSaveHandler(key, instanceId);
+
+    expect(h.saves).toBe(1);
+    expect(h.row.content).toBe(HELLO_DOC);
+  });
+
   it("版の食い違いでない失敗は、当て直さない", async () => {
     h.saveFailure = "disk I/O error";
 
