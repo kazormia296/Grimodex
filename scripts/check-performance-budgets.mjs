@@ -51,7 +51,13 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // いて raw +1,119 に増えたので採らなかった。実測 raw 3,913,232・gzip 1,234,660（ローカル。master の CI の実測 3,909,936 と
   // ローカルの値が一致する build）に 256 byte を足して新上限とする。上の「次に使い切ったら、緩める前に伺う」に沿って、
   // 緩める前にユーザーに伺い「最小限ゆるめる」の回答を得た（2026-11-27）。次に使い切ったら、また緩める前に伺う。
-  allowance: { rawBytes: 109_988, gzipBytes: 39_716 },
+  // 2026-12-05（版の前の必須の編集の直し）：gzip allowance を 39,716 → 41,503（+1,787）、absoluteMax を 1,234,916 → 1,236,703 に
+  // 上げた。raw は上限の内側なので変えない。詳細欄に戻す下書き（断片と Phase）、Grid の版の引継ぎ、未配置ビートの欄の直しが
+  // 初期 graph の snippets／codex／editor に入るため。直前の master の CI の実測は 7fd71edb4 で gzip 1,234,882（余り 34 byte、
+  // 揺れより小さい）。この 3 つを master 9249d17c5 に載せた CI の実測（ci.yml run 47475168411、raw 3,909,332・gzip 1,235,679。
+  // その間に入った #1446・#1451 の分を含む）に 1,024 byte を足して新上限とする。
+  // ユーザーに伺い、この載せ方の回答を得た（2026-12-05、問 94）。次に使い切ったら、また緩める前に伺う。
+  allowance: { rawBytes: 109_988, gzipBytes: 41_503 },
   // raw は 4_250_000 から 700 byte だけ上げた。チャット入力の書きかけを session／project の
   // 削除と一緒に消す処理（chatInputDraftPurge.ts）が初期 graph の store に入るため
   // （実測 raw 4,249,993 → 4,250,669 で +676、gzip 1,342,871 → 1,343,227 で +356）。
@@ -97,7 +103,7 @@ export const INITIAL_JS_GRAPH_BUDGET = {
   // 上限は旧上限より raw 379,400／gzip 123,200 低い。allowance は raw 32,768 → 98,304、
   // gzip 16,384 → 36,864 に広げた。機能を足すたびに数百 byte ずつ上限を上げる運用を
   // やめるためで、広げても実効の上限（baseline＋allowance）は旧上限よりずっと低い。
-  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_234_916 },
+  absoluteMax: { rawBytes: 3_913_488, gzipBytes: 1_236_703 },
 };
 // 既定フォント (Noto Serif JP / M PLUS 1) の CSS を含む。可変フォントに移行したため、
 // 従来の「japanese 全体を 1 face」から「約 120 の unicode-range slice」になり CSS は

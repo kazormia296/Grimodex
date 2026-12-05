@@ -1,8 +1,5 @@
 import type { IpcMainInvokeEvent } from "electron";
-import {
-  AGENT_RUN_CHECKPOINT_COMMAND,
-  parseAgentRunCheckpointRequest,
-} from "../shared/agentRunCheckpointWire.js";
+import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_RESUME_COMMANDS,
@@ -26,7 +23,10 @@ import {
   resumeInterruptedRun,
   type AgentRunResumeDeps,
 } from "./agentRunResume.js";
-import { notifyAgentRun } from "./agentRunLifecycleRoute.js";
+import {
+  notifyAgentRun,
+  recordAgentRunCheckpoint,
+} from "./agentRunLifecycleRoute.js";
 import type { LegacyRunRecording } from "./ipc.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
 import { getWindow } from "./windows.js";
@@ -36,18 +36,6 @@ const resumeCommands = new Set<string>(
 );
 const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
-
-const checkpointShell: ShellCommandHandlers = {
-  [AGENT_RUN_CHECKPOINT_COMMAND]: async (raw) => {
-    try {
-      if (parseAgentRunCheckpointRequest(raw))
-        return { status: "not_recording" };
-    } catch {
-      // 入力の検査自体が失敗した場合も同じ応答にする。
-    }
-    return { status: "invalid" };
-  },
-};
 
 function readRequest<C extends AgentRunResumeCommand>(
   command: C,
@@ -69,12 +57,6 @@ export function dispatchAgentRunInvoke(
   profileEgress: ProfileEgressGate | undefined,
   resumeDeps?: AgentRunResumeDeps,
 ): Promise<Envelope> | undefined {
-  if (cmd === AGENT_RUN_CHECKPOINT_COMMAND) {
-    return dispatchInvoke(cmd, args as CommandArgs, {
-      backend: null,
-      shell: checkpointShell,
-    });
-  }
   const getContext = () => {
     const { sender } = event;
     return {
@@ -124,10 +106,13 @@ export function dispatchAgentRunInvoke(
     } satisfies Required<Pick<ShellCommandHandlers, AgentRunResumeCommand>>;
     return dispatchInvoke(cmd, args as CommandArgs, { backend: null, shell });
   }
-  if (cmd !== AGENT_RUN_NOTIFY_COMMAND) return;
+  if (cmd !== AGENT_RUN_NOTIFY_COMMAND && cmd !== AGENT_RUN_CHECKPOINT_COMMAND)
+    return;
 
   // 元の payload を厳密な入力検証に渡し、記録が有効な場合だけ送信元を読む。
   const shell: ShellCommandHandlers = {
+    [AGENT_RUN_CHECKPOINT_COMMAND]: (raw) =>
+      recordAgentRunCheckpoint(raw, getLifecycle, getContext, profileEgress),
     [AGENT_RUN_NOTIFY_COMMAND]: (raw) =>
       notifyAgentRun(raw, getLifecycle(), getContext, profileEgress),
   };
