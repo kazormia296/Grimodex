@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { blockUnplacedBeatEditing } from "../inlineAi/inlineAiPeerGuard";
 import type { BeatType } from "./beatTypes";
+import { toInlineBeats } from "./inlineBeatContent";
 
 export interface UnplacedBeat {
   id: string;
@@ -104,8 +105,10 @@ export const useUnplacedBeatsStore = create<UnplacedBeatsState>()(
     },
 
     setBeats(sceneId, beats, source = "user") {
+      // 保存済みの中身は、読み込む所で欄の形に直す。
+      const next = source === "load" ? toInlineBeats(beats) : beats;
       set((state) => ({
-        sceneBeats: { ...state.sceneBeats, [sceneId]: beats },
+        sceneBeats: { ...state.sceneBeats, [sceneId]: next },
       }));
       if (source !== "load") {
         notify(sceneId);
