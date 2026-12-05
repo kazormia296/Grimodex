@@ -80,7 +80,7 @@ fn live_table_exists(ws: &Path, table: &str) -> bool {
 
 #[test]
 fn same_schema_opens_without_migration_snapshot() {
-    assert_eq!(SCHEMA_VERSION, 51);
+    assert_eq!(SCHEMA_VERSION, 52);
     let ws = temp_workspace("same");
     let db_path = ws.join("grimodex.db");
     // Create a fully migrated live DB first.
@@ -122,8 +122,8 @@ fn same_schema_opens_without_migration_snapshot() {
 #[test]
 fn schema_20_shadow_migrates_through_21_to_22_and_preserves_existing_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 51,
-        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 51 migrate on top"
+        SCHEMA_VERSION, 52,
+        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 52 migrate on top"
     );
     let ws = temp_workspace("schema-20-through-22");
     let db_path = ws.join("grimodex.db");
@@ -198,8 +198,8 @@ fn schema_20_shadow_migrates_through_21_to_22_and_preserves_existing_rows() {
 #[test]
 fn schema_21_shadow_migrates_to_22_and_backfills_transaction_origins() {
     assert_eq!(
-        SCHEMA_VERSION, 51,
-        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 51 migrate on top"
+        SCHEMA_VERSION, 52,
+        "Gate C1 owns the SCHEMA 21 -> 22 step exercised below; later schemas through 52 migrate on top"
     );
     let ws = temp_workspace("schema-21-to-22");
     let db_path = ws.join("grimodex.db");
@@ -660,6 +660,69 @@ fn current_marker_missing_invariants_uses_shadow_path() {
 }
 
 #[test]
+fn session_work_missing_tables_shadow_migrate_from_51_or_repair_52() {
+    use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
+
+    for from_version in [51, 52] {
+        let ws = temp_workspace(&format!("missing-session-work-{from_version}"));
+        let db_path = ws.join("grimodex.db");
+        {
+            let db = Database::new(&db_path).expect("new database");
+            db.migrate().expect("create current schema");
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO chat_sessions(id, project_id) VALUES ('s', 'default-project');
+                     DROP TABLE session_work_task_links;
+                     DROP TABLE session_work_tasks;
+                     DROP TABLE session_work_plans;",
+                )?;
+                conn.pragma_update(None, "user_version", from_version)?;
+                assert!(!has_current_schema_checkpoint_invariants(conn)?);
+                Ok(())
+            })
+            .expect("prepare database with all three tables missing");
+        }
+
+        let outcome = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("migrate");
+        match outcome {
+            WorkspaceOpenDbOutcome::Migrated {
+                from_schema,
+                to_schema,
+                opened,
+                ..
+            } => {
+                assert_eq!((from_schema, to_schema), (from_version, 52));
+                drop(opened);
+            }
+            other => panic!(
+                "expected session work tables to be installed via shadow migration, got {other:?}"
+            ),
+        }
+
+        let reopened = migration_supervisor::open_or_migrate_workspace_db(&ws).expect("reopen");
+        assert!(
+            matches!(reopened, WorkspaceOpenDbOutcome::Ready { .. }),
+            "{reopened:?}"
+        );
+        drop(reopened);
+        let db = Database::new(&db_path).expect("open live");
+        db.with_conn(|conn| {
+            assert!(has_current_schema_checkpoint_invariants(conn)?);
+            let session_count: i64 = conn.query_row(
+                "SELECT count(*) FROM chat_sessions WHERE id='s' AND project_id='default-project'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(session_count, 1);
+            Ok(())
+        })
+        .expect("verify current schema and existing chat session");
+        drop(db);
+        fs::remove_dir_all(ws).expect("remove test workspace");
+    }
+}
+
+#[test]
 fn current_schema_without_scene_ref_shadow_migrates_then_opens_on_fast_path() {
     use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
 
@@ -677,7 +740,7 @@ fn current_schema_without_scene_ref_shadow_migrates_then_opens_on_fast_path() {
             assert!(!has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })
-        .expect("shape pre-scene_ref schema 51");
+        .expect("remove scene_ref from current schema");
     }
     assert_eq!(live_user_version(&ws), SCHEMA_VERSION);
 
@@ -734,7 +797,7 @@ fn current_schema_without_scene_ref_shadow_migrates_then_opens_on_fast_path() {
 
     let before = sha256_file(&db_path);
     let reopened =
-        migration_supervisor::open_or_migrate_workspace_db(&ws).expect("reopen schema 51");
+        migration_supervisor::open_or_migrate_workspace_db(&ws).expect("reopen schema 52");
     assert!(
         matches!(reopened, WorkspaceOpenDbOutcome::Ready { .. }),
         "{reopened:?}"

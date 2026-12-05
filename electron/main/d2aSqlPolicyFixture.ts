@@ -44,6 +44,9 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "mastra_observational_memory",
   "mastra_resources",
   "mastra_thread_metadata",
+  "session_work_plans",
+  "session_work_tasks",
+  "session_work_task_links",
 ];
 
 export const NATIVE_READ_OPEN_TABLES: readonly string[] = [
