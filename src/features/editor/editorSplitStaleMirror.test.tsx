@@ -53,6 +53,8 @@ const harness = vi.hoisted(() => ({
   releases: [] as (() => void)[],
   requests: 0,
   autoSaveDelay: 200,
+  loadBarrier: null as Promise<void> | null,
+  loadRequests: 0,
   /** この回数目の保存の IPC だけを一時的な失敗にする（版は進めない）。 */
   failRequest: 0,
   /** pane ごとの「自分を残す」。リボンの mock が控える（editor instance の順）。 */
@@ -188,7 +190,9 @@ vi.mock("@/features/editor/document/loadEditorDocument", () => ({
       : { kind: "tree", id, nodeType: "scene", storage: "database" },
   loadEditorDocument: vi.fn(
     async (target: Extract<EditorDocumentTarget, { kind: "tree" }>) => {
-      const row = harness.rows[target.id]!;
+      const row = { ...harness.rows[target.id]! };
+      harness.loadRequests += 1;
+      if (harness.loadBarrier) await harness.loadBarrier;
       return {
         binding: { ...target, loadedVersion: row.version },
         content: JSON.parse(row.content),
@@ -436,11 +440,16 @@ class StubResizeObserver {
 vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
 import { EditorPane } from "./EditorPane";
+import { UnplacedBeatItem } from "./UnplacedBeatItem";
+import { DndContext } from "@dnd-kit/core";
+import { handOffSceneVersion } from "./sceneVersionHandoff";
+import { isEditorComposing } from "./pendingForeshadowRefresh";
 import { placeBeatAtEnd, unplaceBeat } from "./beat/beatOperations";
 import { createEditorInstanceId } from "./document/documentKey";
 import { isLineageWithin, type Lineage } from "./document/splitLineage";
 import { areSplitInlineAiDocumentsEqual } from "./inlineAi/prepareSplitInlineAi";
 import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import type { UnplacedBeat } from "./beat/unplacedBeatsStore";
 import { resetPendingGuardThrottle } from "./inlineAi/pendingGuard";
 import { TabBar } from "./TabBar";
 import { createEditorInputScopeKey } from "./editorInputReady";
@@ -831,6 +840,8 @@ beforeEach(() => {
   harness.requests = 0;
   harness.failRequest = 0;
   harness.autoSaveDelay = 200;
+  harness.loadBarrier = null;
+  harness.loadRequests = 0;
   harness.foreshadow = null;
   harness.gate = null;
   harness.manualSaves.clear();
@@ -871,7 +882,407 @@ afterEach(async () => {
   useTabStore.setState(useTabStore.getInitialState());
 });
 
+const gridBeats = (): UnplacedBeat[] => [
+  {
+    id: "grid-beat",
+    beatType: "free",
+    pov: null,
+    collapsed: false,
+    content: [{ type: "text", text: "Grid" }],
+  },
+];
+
+/** Grid の書込み：置き場と DB のビートを書き、版を 1 つ進めて引き継ぐ。 */
+function writeFromGrid(beats: UnplacedBeat[]) {
+  useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
+  harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(beats);
+  harness.rows[SCENE_ID]!.version = 1;
+  handOffSceneVersion(SCENE_ID, {
+    from: 0,
+    to: 1,
+    unplacedBeatsDoc: JSON.stringify(beats),
+  });
+}
+
+const NO_BEATS: UnplacedBeat[] = [];
+/** 通常の表示の未配置ビートの欄（この土台では pane の中に描かれないので並べて描く）。 */
+function BeatFields() {
+  const beats = useUnplacedBeatsStore(
+    (state) => state.sceneBeats[SCENE_ID] ?? NO_BEATS,
+  );
+  return (
+    <DndContext>
+      {beats.map((item) => (
+        <UnplacedBeatItem
+          key={item.id}
+          sceneId={SCENE_ID}
+          beat={item}
+          mainEditor={null}
+          setMentionPopup={() => {}}
+        />
+      ))}
+    </DndContext>
+  );
+}
+
 describe("分割表示の同じ場面：版の古い側の live mirror", () => {
+  it("分割の反対側が読み込んでいる間の Grid の書込みは版を引き継がず、保存は Grid の分を消さない", async () => {
+    harness.autoSaveDelay = 60_000;
+    const { left, openRight } = await openSplit({ rightLater: true });
+    let release!: () => void;
+    harness.loadBarrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const requests = harness.loadRequests;
+    const opened = openRight();
+    await waitFor(() => expect(harness.loadRequests).toBeGreaterThan(requests));
+    const beats = gridBeats();
+    act(() => writeFromGrid(beats));
+    await act(async () => release());
+    await opened;
+
+    await typeInSingle(left, "[after-grid]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
+      JSON.stringify(beats),
+    );
+  }, 30_000);
+
+  it("打った文を残して追いつかない欄がある間は版を引き継がず、欄の文で Grid の分を上書きしない", async () => {
+    harness.autoSaveDelay = 60_000;
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(gridBeats());
+    await openSplit({ rightLater: true });
+    render(<BeatFields />);
+    await act(async () => {});
+    const field = harness.editors.at(-1)!;
+    const typeInField = (value: string) =>
+      act(async () => {
+        field.commands.focus("end");
+        field.commands.insertContent(value);
+      });
+    await typeInField("と打鍵");
+    // 読込みで置き場が古い列に戻り、打った文は欄にだけ残る。
+    await act(async () => {
+      useUnplacedBeatsStore.getState().setBeats(SCENE_ID, gridBeats(), "load");
+    });
+    let doc = "";
+    act(() => {
+      const store = useUnplacedBeatsStore.getState();
+      store.updateBeat(SCENE_ID, "grid-beat", {
+        content: [{ type: "text", text: "Grid の直し" }],
+      });
+      doc = JSON.stringify(store.getBeats(SCENE_ID));
+      harness.rows[SCENE_ID]!.unplacedBeatsDoc = doc;
+      harness.rows[SCENE_ID]!.version = 1;
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: doc,
+      });
+    });
+
+    await typeInField("続き");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(doc);
+  }, 30_000);
+
+  it("通常表示で開いた欄は Grid の編集に追いつき、欄と本文に打って保存しても Grid の分が残る", async () => {
+    harness.autoSaveDelay = 60_000;
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(gridBeats());
+    const { left } = await openSplit({ rightLater: true });
+    render(<BeatFields />);
+    await act(async () => {});
+    const field = harness.editors.at(-1)!;
+    expect(field.getText()).toBe("Grid");
+
+    // Grid の編集欄と同じ順：置き場を直し、DB に書き、版を引き継ぐ。
+    act(() => {
+      const store = useUnplacedBeatsStore.getState();
+      store.updateBeat(SCENE_ID, "grid-beat", {
+        content: [{ type: "text", text: "Grid の直し" }],
+      });
+      const doc = JSON.stringify(store.getBeats(SCENE_ID));
+      harness.rows[SCENE_ID]!.unplacedBeatsDoc = doc;
+      harness.rows[SCENE_ID]!.version = 1;
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: doc,
+      });
+    });
+    await act(async () => {
+      field.commands.focus("end");
+      field.commands.insertContent("と欄の打鍵");
+    });
+    await typeInSingle(left, "[body]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!();
+    });
+
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 1, ok: true });
+    expect(dbText()).toBe("start.[body]");
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toContain(
+      "Grid の直しと欄の打鍵",
+    );
+  }, 30_000);
+
+  it("読み込み中に Grid が書くと古い読込みは版を進めず、DB の追加を保つ", async () => {
+    let release!: () => void;
+    harness.loadBarrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    useTabStore.setState({
+      tabs: [{ nodeId: SCENE_ID, contentType: "scene", isPreview: false }],
+      secondaryTabs: [
+        { nodeId: SCENE_ID, contentType: "scene", isPreview: false },
+      ],
+      activeTabId: SCENE_ID,
+      secondaryActiveTabId: SCENE_ID,
+      secondaryGroupOpen: false,
+    });
+    render(<SplitHarness />);
+    await waitFor(() => expect(harness.loadRequests).toBeGreaterThan(0));
+    const beats: UnplacedBeat[] = [
+      {
+        id: "grid-beat",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [{ type: "text", text: "Grid" }],
+      },
+    ];
+    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(beats);
+    harness.rows[SCENE_ID]!.version = 1;
+    act(() =>
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: JSON.stringify(beats),
+      }),
+    );
+    await act(async () => release());
+    await waitFor(() => expect(harness.editors[0]?.isEditable).toBe(true));
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE_ID)).toEqual([]);
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
+      JSON.stringify(beats),
+    );
+    await typeInSingle(harness.editors[0]!, "[after-grid]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
+      JSON.stringify(beats),
+    );
+  }, 30_000);
+
+  it("通常表示は Grid のビートだけの版更新を引き継いで次の本文を保存する", async () => {
+    harness.autoSaveDelay = 60_000;
+    const { left } = await openSplit();
+    const beats: UnplacedBeat[] = [
+      {
+        id: "grid-beat",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [{ type: "text", text: "Grid" }],
+      },
+    ];
+    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(beats);
+    harness.rows[SCENE_ID]!.version = 1;
+    act(() =>
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: JSON.stringify(beats),
+      }),
+    );
+    await typeInSingle(left, "[after-grid]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 1, ok: true });
+    expect(dbText()).toBe("start.[after-grid]");
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
+      JSON.stringify(beats),
+    );
+  }, 30_000);
+
+  it("通常表示に未保存の本文があっても版を引き継ぎ、本文と Grid の追加を保存する", async () => {
+    harness.autoSaveDelay = 60_000;
+    const { left } = await openSplit();
+    await typeInSingle(left, "[mine]");
+    const beats = gridBeats();
+    act(() => writeFromGrid(beats));
+    expect(left.state.doc.textContent).toBe("start.[mine]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!();
+    });
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 1, ok: true });
+    expect(dbText()).toBe("start.[mine]");
+    expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toContain("grid-beat");
+  }, 30_000);
+
+  it("画面より新しい本文の上に Grid が書いた版は引き継がず、その本文を上書きしない", async () => {
+    harness.autoSaveDelay = 60_000;
+    const { left } = await openSplit();
+    // 画面が知らない本文の書込み（版 1）の上に、Grid が書く（版 2）。
+    harness.rows[SCENE_ID]!.content = paragraphDoc("start.[other]");
+    const beats = gridBeats();
+    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(beats);
+    harness.rows[SCENE_ID]!.version = 2;
+    act(() =>
+      handOffSceneVersion(SCENE_ID, {
+        from: 1,
+        to: 2,
+        unplacedBeatsDoc: JSON.stringify(beats),
+      }),
+    );
+    await typeInSingle(left, "[mine]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+    expect(dbText()).toBe("start.[other]");
+  }, 30_000);
+
+  it("本文のある引継ぎ（AI の自動反映）は版を進めず、反映された本文を上書きしない", async () => {
+    harness.autoSaveDelay = 60_000;
+    const { left } = await openSplit();
+    const beats = gridBeats();
+    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
+    harness.rows[SCENE_ID]!.content = paragraphDoc("start.[ai]");
+    harness.rows[SCENE_ID]!.version = 1;
+    act(() =>
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        content: JSON.parse(paragraphDoc("start.[ai]")) as object,
+        unplacedBeatsDoc: JSON.stringify(beats),
+      }),
+    );
+    await typeInSingle(left, "[mine]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+    expect(dbText()).toBe("start.[ai]");
+  }, 30_000);
+
+  it("未配置ビート欄の未保存編集が Grid 通知で戻ったり、本文版を進めたりしない", async () => {
+    const { left } = await openSplit();
+    const local: UnplacedBeat[] = [
+      {
+        id: "beat",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [{ type: "text", text: "local" }],
+      },
+    ];
+    const grid: UnplacedBeat[] = [
+      {
+        id: "beat",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [{ type: "text", text: "grid" }],
+      },
+    ];
+    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, local, "user");
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(grid);
+    harness.rows[SCENE_ID]!.version = 1;
+    act(() =>
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: JSON.stringify(grid),
+      }),
+    );
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE_ID)).toEqual(local);
+    await typeInSingle(left, "[after-grid]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!().catch(() => {});
+    });
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+    expect(dbText()).toBe("start.");
+  }, 30_000);
+
+  it("IME 変換中でも本文を触らず版だけを引き継ぎ、変換確定後に保存できる", async () => {
+    harness.autoSaveDelay = 60_000;
+    const { left } = await openSplit();
+    fireEvent.compositionStart(left.view.dom);
+    expect(isEditorComposing(left)).toBe(true);
+    const beats: UnplacedBeat[] = [
+      {
+        id: "grid-beat",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [{ type: "text", text: "Grid" }],
+      },
+    ];
+    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(beats);
+    harness.rows[SCENE_ID]!.version = 1;
+    act(() =>
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: JSON.stringify(beats),
+      }),
+    );
+    fireEvent.compositionEnd(left.view.dom);
+    await typeInSingle(left, "[ime]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!();
+    });
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 1, ok: true });
+    expect(dbText()).toBe("start.[ime]");
+    expect(left.state.doc.textContent).toBe("start.[ime]");
+  }, 30_000);
+
+  it("同じ場面を開いた分割の両面が Grid の版通知を個別に引き継ぐ", async () => {
+    const { left, right } = await openSplit();
+    const beats: UnplacedBeat[] = [
+      {
+        id: "grid-beat",
+        beatType: "free",
+        pov: null,
+        collapsed: false,
+        content: [{ type: "text", text: "Grid" }],
+      },
+    ];
+    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
+    harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(beats);
+    harness.rows[SCENE_ID]!.version = 1;
+    act(() =>
+      handOffSceneVersion(SCENE_ID, {
+        from: 0,
+        to: 1,
+        unplacedBeatsDoc: JSON.stringify(beats),
+      }),
+    );
+    await typeInSingle(left, "[left]");
+    await act(async () => {
+      await harness.manualSaves.get(0)!();
+    });
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 1, ok: true });
+    expect(right.state.doc.textContent).toBe("start.[left]");
+    expect(left.state.doc.textContent).toBe("start.[left]");
+  }, 30_000);
+
   it("衝突の後に右で打っても、左の保存済みの文は画面からも DB からも消えない", async () => {
     const { left, right } = await reachConflict();
 

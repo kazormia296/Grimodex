@@ -17,6 +17,7 @@ import {
   readLoadedPhaseBodySource,
 } from "@/features/editor/inlineAi/inlineAiPhaseBody";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
+import { useEditorPaneSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import {
   useSceneContentStore,
   subscribeLiveContentRafCoalesced,
@@ -84,6 +85,10 @@ export function useEditorPaneLiveSync({
   beginApplyingExternalUpdate,
   runProgrammaticProjectionUpdate,
 }: EditorPaneLiveSyncOptions) {
+  useEditorPaneSceneVersionHandoff(
+    isEntryMode ? null : nodeId,
+    documentSession.mutationGate,
+  );
   const {
     mutationGate,
     isDirtyRef,

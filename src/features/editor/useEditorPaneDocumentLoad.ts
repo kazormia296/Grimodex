@@ -6,6 +6,7 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { discardPendingForeshadowRefresh } from "@/features/editor/pendingForeshadowRefresh";
 import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPreview";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import {
@@ -362,13 +363,15 @@ export function useEditorPaneDocumentLoad({
                 : target.phase.mode === "explicit"
                   ? { mode: "explicit" as const, phaseId: target.phase.phaseId }
                   : { mode: "auto" as const, sceneId: target.phase.sceneId };
+          // 読込みが走る間は版を引き継がせない。下の置き場への反映まで同期で進む。
+          const releaseVersionHold = holdSceneVersionHandoff(nodeId);
           const loaded = await loadEditorDocument(target, {
             codex: {
               phase: phaseContext,
               sceneTimeIndex: phaseSceneTimeIndex,
               resolutionMode: phaseResolutionMode,
             },
-          });
+          }).finally(releaseVersionHold);
           if (isLoadStale()) return;
           attemptedKey = documentKeyFromBinding(loaded.binding);
           let loadedBinding = loaded.binding;

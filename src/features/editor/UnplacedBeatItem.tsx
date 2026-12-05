@@ -21,6 +21,7 @@ import type { Editor as TiptapEditor } from "@tiptap/core";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
 import { blockUnplacedBeatEditing } from "./inlineAi/inlineAiPeerGuard";
 import { resetEditorHistory } from "./editorDocumentLoad";
+import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 
 /** 置き場に欄を合わせる transaction の印。利用者の編集ではないので、差し止めを通す。 */
 const FOLLOW_STORE_META = "unplacedBeatFollowStore";
@@ -236,6 +237,18 @@ export function UnplacedBeatItem({
   }, [editor, beat.content, handleUpdate]);
 
   useLicenseEditableSync(editor, locked);
+
+  // 欄が置き場と違う文を持っている間は、通常の表示へ版を引き継がせない（次の保存が拒まれる）。
+  useEffect(
+    () =>
+      holdSceneVersionHandoff(
+        sceneId,
+        () =>
+          keepsOwnTextRef.current ||
+          editor?.state.doc.firstChild?.isTextblock === false,
+      ),
+    [sceneId, editor],
+  );
 
   const handlePlaceAtEnd = useCallback(() => {
     if (mainEditor) placeBeatAtEnd(mainEditor, sceneId, beat);
