@@ -1,0 +1,112 @@
+{
+  "limits": { "tokenBudget": 200, "maxToolCalls": 4, "maxUserQuestions": 8 },
+  "resumeAfter": { "turnIndex": 1, "cutCount": 1 },
+  "turns": [
+    {
+      "text": "調べます",
+      "thinkingBlocks": [{ "thinking": "調査の順番", "signature": "署名==\n" }],
+      "toolUses": [
+        { "id": "long", "name": "search_codex", "input": { "query": "長文" } },
+        { "id": "error", "name": "search_codex", "input": { "query": "失敗" } },
+        {
+          "id": "ask",
+          "name": "ask_user",
+          "input": { "question": "どちら？" }
+        },
+        { "id": "blocked", "name": "hidden", "input": {} }
+      ],
+      "cuts": [
+        {
+          "kind": "tool_result",
+          "toolUseId": "long",
+          "content": "{\"text\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...[truncated: 元 71 tokens]",
+          "isError": false,
+          "summary": "長文",
+          "tokensUsed": 3
+        },
+        {
+          "kind": "tool_result",
+          "toolUseId": "error",
+          "content": "Error: 読込失敗",
+          "isError": true,
+          "summary": "エラー",
+          "tokensUsed": 2
+        },
+        {
+          "kind": "tool_result",
+          "toolUseId": "ask",
+          "content": "回答",
+          "isError": false,
+          "summary": "回答",
+          "tokensUsed": 4
+        },
+        {
+          "kind": "tool_result",
+          "toolUseId": "blocked",
+          "content": "Error: Tool not available this turn: hidden",
+          "isError": true,
+          "summary": "Tool not available this turn: hidden",
+          "tokensUsed": 0
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "totalCalls": 3,
+            "userQuestionCalls": 1,
+            "totalTokens": 9,
+            "limitMessageInserted": false,
+            "limitReason": null,
+            "cost": null,
+            "tokensIn": null,
+            "tokensOut": null
+          }
+        }
+      ]
+    },
+    {
+      "text": "もう一度調べます",
+      "thinkingBlocks": [],
+      "toolUses": [
+        { "id": "read", "name": "search_codex", "input": { "query": "続き" } },
+        { "id": "ask-next", "name": "ask_user", "input": {} }
+      ],
+      "cuts": [
+        {
+          "kind": "tool_result",
+          "toolUseId": "read",
+          "content": "{\"ok\":true}",
+          "isError": false,
+          "summary": "取得",
+          "tokensUsed": 5
+        },
+        {
+          "kind": "tool_result",
+          "toolUseId": "ask-next",
+          "content": "No result (not found).",
+          "isError": false,
+          "summary": "",
+          "tokensUsed": 0
+        },
+        {
+          "kind": "counters",
+          "counters": {
+            "totalCalls": 4,
+            "userQuestionCalls": 2,
+            "totalTokens": 14,
+            "limitMessageInserted": true,
+            "limitReason": "limit_calls",
+            "cost": null,
+            "tokensIn": null,
+            "tokensOut": null
+          }
+        }
+      ]
+    },
+    {
+      "text": "完了",
+      "thinkingBlocks": [],
+      "toolUses": [],
+      "cuts": []
+    }
+  ]
+}
