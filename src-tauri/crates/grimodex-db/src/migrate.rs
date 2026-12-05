@@ -9513,10 +9513,10 @@ impl Database {
     /// 既存 DB の post_effect_runs.effect_type / post_effect_annotations.category の
     /// CHECK 制約に `typo_detection` / `typo_anchor` を追加する。
     ///
-    /// CHECK を緩める方向 (許容値の追加) のみで既存データに矛盾は生じないため、
-    /// `writable_schema` で sqlite_master.sql を直接書き換える方式を採る
-    /// (テーブル再構築より影響範囲が小さく、FTS5/triggers/indexes/外部 FK の
-    /// 取り回しが要らない)。冪等性は CHECK 文字列の中に新値が含まれるかで判定。
+    /// CHECK を緩める方向 (許容値の追加) のみで既存データに矛盾は生じない。
+    /// 冪等性は CHECK 文字列の中に新値が含まれるかで判定し、書き換えは
+    /// `rebuild_post_effect_tables` の表の作り直しで行う (製品の接続は
+    /// `SQLITE_DBCONFIG_DEFENSIVE` なので sqlite_master は直接書き換えられない)。
     fn verify_post_effect_category_migration(
         conn: &Connection,
         checks: &[(&str, &str)],
@@ -9550,6 +9550,111 @@ impl Database {
         Ok(())
     }
 
+    /// post_effect の CHECK を広げる移行 4 本の書き込み。`rewrites` は
+    /// (表, 新しい CREATE TABLE 文)。全部を 1 つの savepoint で作り直し、
+    /// `checks` の確認まで通らなければ元の表のまま返す。
+    ///
+    /// 外部キーは作り直しの間だけ切る。有効なまま DROP TABLE すると子の行が
+    /// CASCADE／SET NULL で失われるので、切れたことを確かめてから進む
+    /// (`PRAGMA foreign_keys` は transaction の中では効かない)。
+    fn rebuild_post_effect_tables(
+        conn: &Connection,
+        rewrites: &[(&str, String)],
+        checks: &[(&str, &str)],
+        migration_name: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            conn.is_autocommit(),
+            "{migration_name}: table rebuild requires an autocommit connection"
+        );
+        let foreign_keys_enabled: bool =
+            conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        if foreign_keys_enabled {
+            conn.execute_batch("PRAGMA foreign_keys=OFF;")?;
+        }
+        let rebuild = (|| -> anyhow::Result<()> {
+            let still_enabled: bool =
+                conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+            anyhow::ensure!(
+                !still_enabled,
+                "{migration_name}: could not disable foreign keys for the table rebuild"
+            );
+            conn.execute_batch("SAVEPOINT post_effect_category_rebuild")?;
+            let applied = (|| -> anyhow::Result<()> {
+                for (table, create_sql) in rewrites {
+                    Self::rebuild_table_with_create_sql(conn, table, create_sql)?;
+                }
+                Self::verify_post_effect_category_migration(conn, checks, migration_name)?;
+                conn.execute_batch("RELEASE post_effect_category_rebuild")?;
+                Ok(())
+            })();
+            if applied.is_err() {
+                if let Err(unwind) = conn.execute_batch(
+                    "ROLLBACK TO post_effect_category_rebuild;
+                     RELEASE post_effect_category_rebuild;",
+                ) {
+                    tracing::error!(
+                        %unwind,
+                        "failed to unwind post_effect category table rebuild"
+                    );
+                }
+            }
+            applied
+        })();
+        let restore = if foreign_keys_enabled {
+            conn.execute_batch("PRAGMA foreign_keys=ON;")
+                .map_err(anyhow::Error::from)
+        } else {
+            Ok(())
+        };
+        rebuild.and(restore)
+    }
+
+    /// `table` を `create_sql` の定義で作り直す。呼び出し側が外部キーを切り、
+    /// transaction を張っていること。
+    ///
+    /// 仮の表を作って写し、元の表を消してから改名する (元の表を先に改名すると、
+    /// 子の表の REFERENCES が改名先に書き換わる)。rowid は external content の
+    /// FTS が参照するので値のまま写す。元の表の index と trigger は DROP で
+    /// 消えるので、控えて作り直す。
+    fn rebuild_table_with_create_sql(
+        conn: &Connection,
+        table: &str,
+        create_sql: &str,
+    ) -> anyhow::Result<()> {
+        let body_start = create_sql
+            .find('(')
+            .ok_or_else(|| anyhow::anyhow!("{table}: CREATE TABLE has no column list"))?;
+        let columns = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .map(|column| format!("\"{column}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // 自動の index は sql が NULL で、仮の表の定義から作り直される。
+        let dependents = conn
+            .prepare(
+                "SELECT sql FROM sqlite_master
+                 WHERE tbl_name = ?1 AND type IN ('index','trigger') AND sql IS NOT NULL",
+            )?
+            .query_map([table], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rebuilt = format!("{table}__check_rebuild");
+        conn.execute_batch(&format!(
+            "CREATE TABLE \"{rebuilt}\" {body};
+             INSERT INTO \"{rebuilt}\" (rowid, {columns}) SELECT rowid, {columns} FROM \"{table}\";
+             DROP TABLE \"{table}\";
+             ALTER TABLE \"{rebuilt}\" RENAME TO \"{table}\";",
+            body = &create_sql[body_start..],
+        ))?;
+        for sql in dependents {
+            conn.execute_batch(&sql)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn migrate_post_effect_typo_categories(conn: &Connection) -> anyhow::Result<()> {
         let runs_sql: Option<String> = conn
             .query_row(
@@ -9577,10 +9682,7 @@ impl Database {
             return Ok(());
         }
 
-        // schema_version を bump して次の statement で sqlite が schema を読み直すよう促す
-        let current_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-
-        conn.pragma_update(None, "writable_schema", true)?;
+        let mut rewrites = Vec::new();
 
         if runs_needs {
             if let Some(old) = runs_sql {
@@ -9589,11 +9691,7 @@ impl Database {
                     "'consistency','intra_scene_consistency','typo_detection')",
                 );
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_runs'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_runs", new));
                 } else {
                     tracing::warn!(
                         "post_effect_runs CHECK constraint not in expected form; skipping typo_detection migration"
@@ -9609,11 +9707,7 @@ impl Database {
                     "'foreshadow_anchor','theme_anchor','typo_anchor')",
                 );
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_annotations'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_annotations", new));
                 } else {
                     tracing::warn!(
                         "post_effect_annotations CHECK constraint not in expected form; skipping typo_anchor migration"
@@ -9622,9 +9716,6 @@ impl Database {
             }
         }
 
-        conn.pragma_update(None, "schema_version", current_version + 1)?;
-        conn.pragma_update(None, "writable_schema", false)?;
-
         let mut checks = Vec::new();
         if runs_needs {
             checks.push(("post_effect_runs", "typo_detection"));
@@ -9632,7 +9723,7 @@ impl Database {
         if anns_needs {
             checks.push(("post_effect_annotations", "typo_anchor"));
         }
-        Self::verify_post_effect_category_migration(conn, &checks, "typo CHECK widening")?;
+        Self::rebuild_post_effect_tables(conn, &rewrites, &checks, "typo CHECK widening")?;
 
         Ok(())
     }
@@ -9665,19 +9756,13 @@ impl Database {
             return Ok(());
         }
 
-        let current_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-
-        conn.pragma_update(None, "writable_schema", true)?;
+        let mut rewrites = Vec::new();
 
         if runs_needs {
             if let Some(old) = runs_sql {
                 let new = old.replace("'typo_detection')", "'typo_detection','intent_drift')");
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_runs'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_runs", new));
                 } else {
                     tracing::warn!(
                         "post_effect_runs CHECK constraint not in expected form; skipping intent_drift migration"
@@ -9690,11 +9775,7 @@ impl Database {
             if let Some(old) = anns_sql {
                 let new = old.replace("'typo_anchor')", "'typo_anchor','intent_anchor')");
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_annotations'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_annotations", new));
                 } else {
                     tracing::warn!(
                         "post_effect_annotations CHECK constraint not in expected form; skipping intent_anchor migration"
@@ -9703,9 +9784,6 @@ impl Database {
             }
         }
 
-        conn.pragma_update(None, "schema_version", current_version + 1)?;
-        conn.pragma_update(None, "writable_schema", false)?;
-
         let mut checks = Vec::new();
         if runs_needs {
             checks.push(("post_effect_runs", "intent_drift"));
@@ -9713,7 +9791,7 @@ impl Database {
         if anns_needs {
             checks.push(("post_effect_annotations", "intent_anchor"));
         }
-        Self::verify_post_effect_category_migration(conn, &checks, "intent CHECK widening")?;
+        Self::rebuild_post_effect_tables(conn, &rewrites, &checks, "intent CHECK widening")?;
 
         Ok(())
     }
@@ -9750,19 +9828,13 @@ impl Database {
             return Ok(());
         }
 
-        let current_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-
-        conn.pragma_update(None, "writable_schema", true)?;
+        let mut rewrites = Vec::new();
 
         if runs_needs {
             if let Some(old) = runs_sql {
                 let new = old.replace("'intent_drift')", "'intent_drift','timeline_consistency')");
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_runs'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_runs", new));
                 } else {
                     tracing::warn!(
                         "post_effect_runs CHECK constraint not in expected form; skipping timeline_consistency migration"
@@ -9775,11 +9847,7 @@ impl Database {
             if let Some(old) = anns_sql {
                 let new = old.replace("'intent_anchor')", "'intent_anchor','timeline_anchor')");
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_annotations'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_annotations", new));
                 } else {
                     tracing::warn!(
                         "post_effect_annotations CHECK constraint not in expected form; skipping timeline_anchor migration"
@@ -9788,9 +9856,6 @@ impl Database {
             }
         }
 
-        conn.pragma_update(None, "schema_version", current_version + 1)?;
-        conn.pragma_update(None, "writable_schema", false)?;
-
         let mut checks = Vec::new();
         if runs_needs {
             checks.push(("post_effect_runs", "timeline_consistency"));
@@ -9798,7 +9863,7 @@ impl Database {
         if anns_needs {
             checks.push(("post_effect_annotations", "timeline_anchor"));
         }
-        Self::verify_post_effect_category_migration(conn, &checks, "timeline CHECK widening")?;
+        Self::rebuild_post_effect_tables(conn, &rewrites, &checks, "timeline CHECK widening")?;
 
         Ok(())
     }
@@ -9837,9 +9902,7 @@ impl Database {
             return Ok(());
         }
 
-        let current_version: i64 = conn.query_row("PRAGMA schema_version", [], |row| row.get(0))?;
-
-        conn.pragma_update(None, "writable_schema", true)?;
+        let mut rewrites = Vec::new();
 
         if runs_needs {
             if let Some(old) = runs_sql {
@@ -9848,11 +9911,7 @@ impl Database {
                     "'timeline_consistency','impact_review')",
                 );
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_runs'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_runs", new));
                 } else {
                     tracing::warn!(
                         "post_effect_runs CHECK constraint not in expected form; skipping impact_review migration"
@@ -9868,11 +9927,7 @@ impl Database {
                     "'timeline_anchor','impact_review_anchor')",
                 );
                 if new != old {
-                    conn.execute(
-                        "UPDATE sqlite_master SET sql = ?1 \
-                         WHERE type = 'table' AND name = 'post_effect_annotations'",
-                        params![new],
-                    )?;
+                    rewrites.push(("post_effect_annotations", new));
                 } else {
                     tracing::warn!(
                         "post_effect_annotations CHECK constraint not in expected form; skipping impact_review_anchor migration"
@@ -9881,9 +9936,6 @@ impl Database {
             }
         }
 
-        conn.pragma_update(None, "schema_version", current_version + 1)?;
-        conn.pragma_update(None, "writable_schema", false)?;
-
         let mut checks = Vec::new();
         if runs_needs {
             checks.push(("post_effect_runs", "impact_review"));
@@ -9891,7 +9943,7 @@ impl Database {
         if anns_needs {
             checks.push(("post_effect_annotations", "impact_review_anchor"));
         }
-        Self::verify_post_effect_category_migration(conn, &checks, "impact_review CHECK widening")?;
+        Self::rebuild_post_effect_tables(conn, &rewrites, &checks, "impact_review CHECK widening")?;
 
         Ok(())
     }
@@ -13962,6 +14014,122 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    /// 製品と同じ防御設定の接続に、typo より前の形の post_effect の 2 表と 1 行ずつを置く。
+    fn open_legacy_post_effect_db_defensive(extra_sql: &str) -> Database {
+        let db = Database::new(std::path::Path::new(":memory:")).unwrap();
+        let legacy = open_legacy_post_effect_db();
+        let definitions: Vec<String> = legacy
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        db.with_conn(|conn| {
+            for definition in &definitions {
+                conn.execute_batch(definition)?;
+            }
+            conn.execute_batch(
+                "INSERT INTO post_effect_runs
+                   (id, project_id, effect_type, scope_type, model, prompt_version)
+                 VALUES ('r1','p1','review','project','m','v');
+                 INSERT INTO post_effect_annotations (id, project_id, run_id, category, content)
+                 VALUES ('a1','p1','r1','review','x');",
+            )?;
+            conn.execute_batch(extra_sql)?;
+            Ok(())
+        })
+        .unwrap();
+        db
+    }
+
+    fn post_effect_state(conn: &Connection) -> (Vec<String>, i64) {
+        let definitions = conn
+            .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap();
+        let rows = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM post_effect_runs)
+                      + (SELECT count(*) FROM post_effect_annotations)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (definitions, rows)
+    }
+
+    #[test]
+    fn post_effect_category_rebuild_rolls_back_when_verification_fails() {
+        // 親の無い子の行があると、作り直した後の foreign_key_check が失敗する。
+        let db = open_legacy_post_effect_db_defensive(
+            "CREATE TABLE parents (id TEXT PRIMARY KEY);
+             DROP TABLE post_effect_runs;
+             CREATE TABLE post_effect_runs (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES parents(id),
+                 effect_type TEXT NOT NULL
+                   CHECK(effect_type IN ('review','pseudo_comment','meta_structure','consistency','intra_scene_consistency'))
+             );
+             PRAGMA foreign_keys=OFF;
+             INSERT INTO post_effect_runs VALUES ('r1','missing','review');
+             PRAGMA foreign_keys=ON;",
+        );
+        db.with_conn(|conn| {
+            let before = post_effect_state(conn);
+            let error = Database::migrate_post_effect_typo_categories(conn).unwrap_err();
+            assert!(error.to_string().contains("foreign_key_check"), "{error}");
+            assert_eq!(post_effect_state(conn), before);
+            assert!(conn.is_autocommit());
+            let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+            assert_eq!(foreign_keys, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn post_effect_category_rebuild_refuses_an_open_transaction() {
+        // transaction の中では外部キーを切れないので、DROP の前に止める。
+        let db = open_legacy_post_effect_db_defensive(
+            "CREATE UNIQUE INDEX legacy_runs_uniq
+               ON post_effect_runs(project_id, effect_type) WHERE status = 'running';
+             CREATE TRIGGER legacy_annotations_ad AFTER DELETE ON post_effect_annotations
+             BEGIN SELECT 1; END;",
+        );
+        db.with_conn(|conn| {
+            let before = post_effect_state(conn);
+            let dependents = || -> rusqlite::Result<Vec<String>> {
+                conn.prepare(
+                    "SELECT sql FROM sqlite_master
+                     WHERE type IN ('index','trigger') AND sql IS NOT NULL ORDER BY name",
+                )?
+                .query_map([], |row| row.get(0))?
+                .collect()
+            };
+            let dependents_before = dependents()?;
+            assert_eq!(dependents_before.len(), 2);
+            conn.execute_batch("BEGIN")?;
+            let error = Database::migrate_post_effect_typo_categories(conn).unwrap_err();
+            assert!(error.to_string().contains("autocommit"), "{error}");
+            assert_eq!(post_effect_state(conn), before);
+            conn.execute_batch("ROLLBACK")?;
+
+            Database::migrate_post_effect_typo_categories(conn)?;
+            let (definitions, rows) = post_effect_state(conn);
+            assert!(definitions.iter().any(|sql| sql.contains("typo_detection")));
+            assert!(definitions.iter().any(|sql| sql.contains("typo_anchor")));
+            assert_eq!(rows, before.1);
+            // 作り直した表の index と trigger は、定義の文のまま戻る。
+            assert_eq!(dependents()?, dependents_before);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
