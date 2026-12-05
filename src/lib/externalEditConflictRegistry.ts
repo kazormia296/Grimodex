@@ -1,6 +1,8 @@
 interface ExternalEditConflictRegistration {
   documentId: string;
   documentKind: string | null;
+  /** 詳細欄だけの下書きの衝突。中央のタブは止めない。 */
+  detailOnly?: boolean;
 }
 
 const conflictsByStateKey = new Map<string, ExternalEditConflictRegistration>();
@@ -23,6 +25,16 @@ export function clearExternalEditConflictRegistry(): void {
 export function hasExternalEditConflictForId(documentId: string): boolean {
   for (const conflict of conflictsByStateKey.values()) {
     if (conflict.documentId === documentId) return true;
+  }
+  return false;
+}
+
+/** 中央のタブを止める衝突があるか（帯を出せない中央では、切替を止めない）。 */
+export function hasExternalEditConflictForCenterTab(
+  documentId: string,
+): boolean {
+  for (const conflict of conflictsByStateKey.values()) {
+    if (conflict.documentId === documentId && !conflict.detailOnly) return true;
   }
   return false;
 }

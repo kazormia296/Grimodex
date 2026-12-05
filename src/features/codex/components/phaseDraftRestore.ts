@@ -131,12 +131,6 @@ export function usePhaseDraftRestore(options: {
       for (const field of FIELDS) {
         const { drafts, autoSave } = fields[field];
         for (const phaseId of drafts.keys()) {
-          // 帯を出すのはこの欄だけ（戻し直す時にもう一度確かめる）。
-          useExternalWriteStore
-            .getState()
-            .shiftConflict(
-              detailDraftKey({ kind: "codex", id: entryId, phaseId }),
-            );
           holdDetachedDraft<PhaseDraft["base"]>(
             keyOf(entryId, phaseId, field),
             {

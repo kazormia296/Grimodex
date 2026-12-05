@@ -112,7 +112,12 @@ import {
   saveScene,
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
-import { useTabStore, type TabEntry } from "./tabStore";
+import {
+  activeDocumentHasExternalConflict,
+  useTabStore,
+  type TabEntry,
+} from "./tabStore";
+import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
@@ -1805,6 +1810,47 @@ describe(
       expect(stored(d.a, "content")).toBe("start.");
     });
 
+    const pushShared = (d: ReturnType<typeof seed>) =>
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: d.key,
+          sceneId: d.a,
+          domain: "codex",
+          opType: "update",
+          entityId: d.a,
+        }),
+      );
+
+    it("下書きの帯は中央のタブの切替を止めず、外の衝突は止める", async () => {
+      const { d } = await bannerBesideCenter("summary");
+      useTabStore.setState({
+        tabs: [codexTab(d.a)],
+        activeTabId: codexTab(d.a).nodeId,
+      });
+      const blocked = () =>
+        activeDocumentHasExternalConflict(useTabStore.getState(), 0);
+
+      expect(blocked()).toBe(false);
+      // 詳細欄の項目の切替は、今までどおり止める。
+      expect(hasExternalEditConflictForId(d.a)).toBe(true);
+      pushShared(d);
+      expect(blocked()).toBe(true);
+    });
+
+    it("外の衝突の帯で「保持」を選ぶと、下書きの衝突も残らない", async () => {
+      const { d, detail } = await bannerBesideCenter("summary");
+      pushShared(d);
+
+      await act(async () => {
+        fireEvent.click(banner(detail, "keep")!);
+      });
+
+      await noConflicts();
+      await waitFor(() => expect(stored(d.a, "summary")).toBe("[D]"), {
+        timeout: 8_000,
+      });
+    });
+
     it("下書きの再読み込みの途中に外の書込みの衝突が出たら、そちらは残す", async () => {
       const { d, detail } = await bannerBesideCenter("summary");
       const read = gate();
@@ -2683,6 +2729,116 @@ describe(
       await act(async () => flushAllAutoSaves());
       expect(stored("content")).toBe("phase.[C]");
       expect(stored("summary")).toBe("outside.");
+    });
+
+    /** 中央で同じ phase の本文を未保存にしてから、詳細欄に下書きの帯を出す。 */
+    async function phaseBannerBesideCenter() {
+      const d = await leaveFailedDraft("summary");
+      changeOutside(d.a, "summary", "outside.");
+      const first = h.editors.length;
+      render(
+        <EditorPane
+          nodeId={d.a}
+          contentType="codex"
+          groupIndex={0}
+          onFocus={() => {}}
+          phaseIdOverride="phase-1"
+        />,
+      );
+      await waitTab(() => h.editors[first] as TiptapEditor, "phase.");
+      const center = h.editors[first] as TiptapEditor;
+      await type(center, "[C]");
+      const view = reopen(d.a);
+      await waitFor(() => expect(button(view, "reload")).not.toBeNull(), {
+        timeout: 8_000,
+      });
+      return { d, center, view };
+    }
+    const pushOther = (id: string, phaseId: string) =>
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: { kind: "codex", id, phaseId },
+          sceneId: id,
+          domain: "codex",
+          opType: "codex.phase.update",
+          entityId: id,
+        }),
+      );
+    const conflictKeys = () =>
+      useExternalWriteStore
+        .getState()
+        .conflicts.map((conflict) => conflict.documentKey);
+
+    it("中央が同じ phase を持つ時に「保持」を選ぶと、戻した要約と中央の本文の両方が残る", async () => {
+      const { center, view } = await phaseBannerBesideCenter();
+
+      await act(async () => {
+        fireEvent.click(button(view, "keep")!);
+      });
+
+      await waitFor(() => expect(conflictKeys()).toEqual([]), {
+        timeout: 8_000,
+      });
+      await waitFor(() => expect(stored("summary")).toBe("s0[S]"), {
+        timeout: 8_000,
+      });
+      await act(async () => flushAllAutoSaves());
+      expect(center.state.doc.textContent).toBe("phase.[C]");
+      expect(stored("content")).toBe("phase.[C]");
+      expect(stored("summary")).toBe("s0[S]");
+    });
+
+    it("下書きの帯の再読み込みの途中に外の衝突が出たら、そちらは残す", async () => {
+      const { d, view } = await phaseBannerBesideCenter();
+      const read = gate();
+      h.phaseReadGate = read.promise;
+      await act(async () => {
+        fireEvent.click(button(view, "reload")!);
+      });
+
+      pushOther(d.a, "phase-1");
+      h.phaseReadGate = null;
+      read.open();
+
+      await waitShown(view, "summary", "outside.");
+      await sleep(80);
+      expect(conflictKeys()).toEqual([phaseKey(d.a)]);
+    });
+
+    it("ほかの phase の外の衝突があれば先に出し、解いた後も下書きの帯は出る", async () => {
+      const { d, view } = await phaseBannerBesideCenter();
+      pushOther(d.a, "phase-other");
+      await sleep(80);
+
+      await act(async () => {
+        fireEvent.click(button(view, "reload")!);
+      });
+
+      await waitFor(() =>
+        expect(conflictKeys()).toEqual([{ ...phaseKey(d.a), draftOnly: true }]),
+      );
+    });
+
+    it("欄を閉じると、ほかの phase の下書きの衝突も残らない", async () => {
+      const { d, view } = await phaseBannerBesideCenter();
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: {
+            kind: "codex",
+            id: d.a,
+            phaseId: "phase-other",
+            draftOnly: true,
+          },
+          sceneId: d.a,
+          domain: "codex",
+          opType: "codex.phase.update",
+          entityId: d.a,
+        }),
+      );
+
+      view.unmount();
+
+      await waitFor(() => expect(conflictKeys()).toEqual([]));
     });
 
     it.each(phaseTable)(

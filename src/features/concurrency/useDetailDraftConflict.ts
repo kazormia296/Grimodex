@@ -1,18 +1,33 @@
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo } from "react";
 import {
   detailDraftKey,
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import {
   externalDocumentStateKey,
+  isDraftConflict,
   useExternalWriteStore,
-  type ExternalEditConflict,
 } from "./externalWriteStore";
 
-/** 詳細欄だけの下書きの衝突か。 */
-export function isDraftConflict(conflict: ExternalEditConflict): boolean {
-  const key = conflict.documentKey;
-  return !!key && "draftOnly" in key && key.draftOnly === true;
+/** Phase の欄は項目の全 phase の下書きを持つので、外れる時にまとめて片付ける。 */
+export function useDropPhaseDraftConflicts(entryId: string): void {
+  useEffect(
+    () => () => {
+      const { conflicts, shiftConflict } = useExternalWriteStore.getState();
+      for (const conflict of conflicts) {
+        const key = conflict.documentKey;
+        if (
+          isDraftConflict(conflict) &&
+          key?.kind === "codex" &&
+          key.id === entryId &&
+          key.phaseId !== null
+        ) {
+          shiftConflict(key);
+        }
+      }
+    },
+    [entryId],
+  );
 }
 
 /**
@@ -35,9 +50,9 @@ export function useDetailDraftConflict(documentKey: DocumentKey | null) {
   const reloadNonce = useExternalWriteStore((state) =>
     stateKey ? (state.reloadNonce[stateKey] ?? 0) : 0,
   );
-  useEffect(() => {
-    if (!stateKey) return;
-    return () => useExternalWriteStore.getState().shiftConflict(stateKey);
+  const drop = useCallback(() => {
+    if (stateKey) useExternalWriteStore.getState().shiftConflict(stateKey);
   }, [stateKey]);
-  return { draftKey, conflicted, reloadNonce };
+  useEffect(() => drop, [drop]);
+  return { draftKey, conflicted, reloadNonce, drop };
 }

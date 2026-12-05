@@ -654,6 +654,42 @@ describe(
       expect(stored("title")).toBe("outside.");
     });
 
+    it("下書きの再読み込みの途中に外の書込みの衝突が出たら、そちらは残す", async () => {
+      await leaveFailedDraft("title");
+      changeOutside("title", "outside.");
+      const view = reopen();
+      await waitFor(() => expect(button(view, "reload")).not.toBeNull(), {
+        timeout: 8_000,
+      });
+      let open!: () => void;
+      h.readGate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      await act(async () => {
+        fireEvent.click(button(view, "reload")!);
+      });
+
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: { kind: "snippet", id: SNIPPET_ID },
+          sceneId: SNIPPET_ID,
+          domain: "snippet",
+          opType: "update",
+          entityId: SNIPPET_ID,
+        }),
+      );
+      h.readGate = null;
+      open();
+
+      await waitShown(view, "title", "outside.");
+      await sleep(80);
+      expect(
+        useExternalWriteStore
+          .getState()
+          .conflicts.map((conflict) => conflict.documentKey),
+      ).toEqual([{ kind: "snippet", id: SNIPPET_ID }]);
+    });
+
     it("題の帯が出ている間は、本文の保存も止める", async () => {
       await leaveFailedDraft("title");
       changeOutside("title", "outside.");

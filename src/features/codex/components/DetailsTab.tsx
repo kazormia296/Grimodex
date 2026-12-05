@@ -45,11 +45,12 @@ import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
+  isDraftConflict,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import {
-  isDraftConflict,
   useDetailDraftConflict,
+  useDropPhaseDraftConflicts,
 } from "@/features/concurrency/useDetailDraftConflict";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { rootCause } from "@/lib/debugLog";
@@ -268,6 +269,7 @@ export function DetailsTab({
       : 0,
   );
   const draft = useDetailDraftConflict(phaseSessionDocumentKey);
+  useDropPhaseDraftConflicts(entry.id);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
   const seenPhaseReloadRef = useRef({
     stateKey: phaseSessionDocumentStateKey,
@@ -932,7 +934,11 @@ export function DetailsTab({
               : phaseSessionDocumentKey
           }
           editorInstanceId={phaseEditorInstanceIdRef.current}
-          onKeepMine={handlePhaseKeepMine}
+          // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
+          onKeepMine={async () => {
+            await handlePhaseKeepMine();
+            draft.drop();
+          }}
           onReload={handlePhaseReload}
         />
       )}

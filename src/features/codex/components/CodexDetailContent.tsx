@@ -1277,7 +1277,11 @@ export function CodexDetailContent({
           draft.conflicted && !hasSharedConflict ? draft.draftKey : documentKey
         }
         editorInstanceId={editorInstanceIdRef.current}
-        onKeepMine={handleKeepMine}
+        // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
+        onKeepMine={async () => {
+          await handleKeepMine();
+          draft.drop();
+        }}
         onReload={handleReload}
       />
       {readOnly && <CodexEditLockBanner />}
