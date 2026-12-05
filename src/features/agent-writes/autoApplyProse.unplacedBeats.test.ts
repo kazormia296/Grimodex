@@ -19,6 +19,8 @@ const h = vi.hoisted(() => ({
   loadSceneContent: vi.fn(),
   getSceneVersion: vi.fn(),
   accept: vi.fn(async () => ({})),
+  saves: 0,
+  saveFailure: null as string | null,
 }));
 
 vi.mock("@/features/tree/api", async (importOriginal) => ({
@@ -94,6 +96,8 @@ function apply(over: Partial<PendingProseProposal> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  h.saves = 0;
+  h.saveFailure = null;
   h.row = {
     content: HELLO_DOC,
     unplacedBeatsDoc: beatsDoc("db-beat"),
@@ -134,7 +138,20 @@ beforeEach(() => {
           unplacedBeatsDoc: string;
           unplacedBeatPreview: string | null;
           updatedAt: string;
+          baseVersion?: number;
         };
+        h.saves += 1;
+        // Core と同じく、版の条件が合わなければ何も書かずに拒む。
+        if (
+          payload.baseVersion !== undefined &&
+          payload.baseVersion !== h.row.version
+        ) {
+          return {
+            ok: false,
+            error: "scene content conflict or scene not found in project",
+          };
+        }
+        if (h.saveFailure) return { ok: false, error: h.saveFailure };
         h.row.content = payload.contentJson;
         h.row.unplacedBeatsDoc = payload.unplacedBeatsDoc;
         h.row.unplacedBeatPreview = payload.unplacedBeatPreview;
@@ -264,5 +281,154 @@ describe("自動反映は未配置ビートを DB の値のまま残す", () => 
 
     expect(h.row.content).toContain("World");
     expect(h.row.unplacedBeatsDoc).toBe(raw);
+  });
+});
+
+describe("自動反映は、読んだ版を条件に書く", () => {
+  const paragraphs = (...texts: string[]) =>
+    JSON.stringify({
+      type: "doc",
+      content: texts.map((text) => ({
+        type: "paragraph",
+        content: [{ type: "text", text }],
+      })),
+    });
+  const texts = () =>
+    (
+      JSON.parse(h.row.content) as {
+        content: { content?: { text: string }[] }[];
+      }
+    ).content.map((p) => p.content?.map((t) => t.text).join("") ?? "");
+
+  /** 読みの直後に、ほかの書き手が行を直す（`times` 回の読みまで）。 */
+  function writeAfterRead(change: () => void, times = 1) {
+    let left = times;
+    h.loadSceneFull.mockImplementation(async () => {
+      const read = {
+        content: h.row.content,
+        unplacedBeatsDoc: h.row.unplacedBeatsDoc,
+        projectId: h.row.projectId,
+        version: h.row.version,
+      };
+      if (left > 0) {
+        left -= 1;
+        change();
+        h.row.version += 1;
+      }
+      return read;
+    });
+  }
+
+  it("読みの後に足されたビートと本文を残して、当て直す", async () => {
+    writeAfterRead(() => {
+      h.row.unplacedBeatsDoc = beatsDoc("db-beat", "grid-beat");
+      h.row.content = paragraphs("Hello", "Grid");
+    });
+
+    await expect(apply()).resolves.toEqual({ applied: true });
+
+    expect(h.row.unplacedBeatsDoc).toBe(beatsDoc("db-beat", "grid-beat"));
+    expect(texts()).toEqual(["Hello", "Grid", "World"]);
+    expect(h.accept).toHaveBeenCalledTimes(1);
+    expect(h.saves).toBe(2);
+  });
+
+  it("版つきの提案でも、確定した後の書込みは当て直す", async () => {
+    writeAfterRead(() => {
+      h.row.unplacedBeatsDoc = beatsDoc("db-beat", "grid-beat");
+    });
+
+    await expect(apply({ baseVersion: 3 })).resolves.toEqual({
+      applied: true,
+    });
+
+    expect(h.row.unplacedBeatsDoc).toBe(beatsDoc("db-beat", "grid-beat"));
+    expect(texts()).toEqual(["Hello", "World"]);
+  });
+
+  it("当て直す前に、開いている場面の未保存分を先に保存する", async () => {
+    const key = documentKeyForEditor("scene", "scene-1");
+    const instanceId = createEditorInstanceId("auto-apply-retry");
+    let dirty = false;
+    registerSaveHandler(
+      key,
+      instanceId,
+      dirtyGatedSaveHandler(
+        () => dirty,
+        async () => {
+          h.row.content = paragraphs("Hello", "typed");
+          h.row.version += 1;
+          dirty = false;
+        },
+      ),
+    );
+    writeAfterRead(() => {
+      dirty = true;
+    });
+
+    await expect(apply()).resolves.toEqual({ applied: true });
+    unregisterSaveHandler(key, instanceId);
+
+    expect(texts()).toEqual(["Hello", "typed", "World"]);
+  });
+
+  it("錨の段落が読み直しで無くなったら、書かない", async () => {
+    writeAfterRead(() => {
+      h.row.content = paragraphs("Changed");
+    });
+
+    await expect(
+      apply({ mode: "insert", anchorText: "Hello" }),
+    ).resolves.toEqual({ applied: false, reason: "anchor-not-found" });
+
+    expect(texts()).toEqual(["Changed"]);
+    expect(h.saves).toBe(1);
+  });
+
+  it("食い違いが続く時は、3 回で諦めて何も上書きしない", async () => {
+    let n = 0;
+    writeAfterRead(() => {
+      h.row.unplacedBeatsDoc = beatsDoc(`grid-${(n += 1)}`);
+    }, 99);
+
+    await expect(apply()).rejects.toThrow(/scene content conflict/);
+
+    expect(h.saves).toBe(3);
+    expect(h.row.content).toBe(HELLO_DOC);
+    expect(h.row.unplacedBeatsDoc).toBe(beatsDoc("grid-3"));
+  });
+
+  it("当て直しの読みの間に権限が失効したら、書かない", async () => {
+    let authoritative = true;
+    let reads = 0;
+    writeAfterRead(() => {});
+    const read = h.loadSceneFull.getMockImplementation()!;
+    h.loadSceneFull.mockImplementation(async () => {
+      if ((reads += 1) === 2) authoritative = false;
+      return read();
+    });
+
+    await expect(
+      autoApplyProseProposal(
+        {
+          stagingId: "stage-1",
+          sceneId: "scene-1",
+          text: "World",
+          mode: "append",
+        } as PendingProseProposal,
+        () => authoritative,
+      ),
+    ).resolves.toEqual({ applied: false, reason: "authority-changed" });
+
+    expect(h.saves).toBe(1);
+    expect(h.row.content).toBe(HELLO_DOC);
+  });
+
+  it("版の食い違いでない失敗は、当て直さない", async () => {
+    h.saveFailure = "disk I/O error";
+
+    await expect(apply()).rejects.toThrow(/disk I\/O error/);
+
+    expect(h.saves).toBe(1);
   });
 });
