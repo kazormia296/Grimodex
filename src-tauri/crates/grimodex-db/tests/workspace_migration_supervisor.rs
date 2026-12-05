@@ -8,7 +8,7 @@ use grimodex_db::migration_supervisor::{self, WorkspaceOpenDbOutcome};
 use grimodex_db::Database;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "test-failpoints")]
@@ -408,6 +408,209 @@ fn legacy_schema_shadow_migrates_and_keeps_snapshot() {
         .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("db"))
         .count();
     assert!(snaps >= 1, "migration snapshot must remain");
+}
+
+const HOLD_DATABASE_ENV: &str = "GRIMODEX_TEST_HOLD_DATABASE";
+const HOLD_WITHOUT_WRITING_ENV: &str = "GRIMODEX_TEST_HOLD_WITHOUT_WRITING";
+
+/// Not a test of its own: the other process of the tests below.
+#[test]
+fn database_holder_process() {
+    let Some(path) = std::env::var_os(HOLD_DATABASE_ENV) else {
+        return;
+    };
+    let conn = rusqlite::Connection::open(PathBuf::from(path)).expect("holder open");
+    // A table of its own would count as schema damage on a current database.
+    let sql = if std::env::var_os(HOLD_WITHOUT_WRITING_ENV).is_some() {
+        "SELECT count(*) FROM sqlite_master;"
+    } else {
+        "CREATE TABLE IF NOT EXISTS holder_marks(n); INSERT INTO holder_marks VALUES(1);"
+    };
+    let mark = || {
+        conn.execute_batch(sql).expect("holder statement");
+        println!("HOLDER_MARKED");
+        std::io::stdout().flush().expect("flush");
+    };
+    mark();
+    for line in std::io::stdin().lines() {
+        match line.expect("holder command").as_str() {
+            "mark" => mark(),
+            _ => break,
+        }
+    }
+}
+
+/// A separate process that keeps `grimodex.db` open, as a client that knows
+/// nothing about the workspace lease would.
+struct DatabaseHolder {
+    child: std::process::Child,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl DatabaseHolder {
+    fn writing(db_path: &Path) -> Self {
+        Self::start(db_path, false)
+    }
+
+    fn reading(db_path: &Path) -> Self {
+        Self::start(db_path, true)
+    }
+
+    fn start(db_path: &Path, read_only: bool) -> Self {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        if read_only {
+            command.env(HOLD_WITHOUT_WRITING_ENV, "1");
+        }
+        let mut child = command
+            .args([
+                "database_holder_process",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(HOLD_DATABASE_ENV, db_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn holder");
+        let stdout = std::io::BufReader::new(child.stdout.take().expect("holder stdout"));
+        let mut holder = Self { child, stdout };
+        holder.wait_for_mark();
+        holder
+    }
+
+    fn wait_for_mark(&mut self) {
+        loop {
+            let mut line = String::new();
+            let read = self.stdout.read_line(&mut line).expect("holder output");
+            assert_ne!(read, 0, "holder process ended early");
+            if line.contains("HOLDER_MARKED") {
+                return;
+            }
+        }
+    }
+
+    fn mark(&mut self) {
+        let stdin = self.child.stdin.as_mut().expect("holder stdin");
+        writeln!(stdin, "mark").expect("ask holder to write");
+        self.wait_for_mark();
+    }
+
+    fn stop(mut self) {
+        drop(self.child.stdin.take());
+        let mut rest = String::new();
+        self.stdout
+            .read_to_string(&mut rest)
+            .expect("holder output");
+        assert!(self.child.wait().expect("holder exit").success(), "{rest}");
+    }
+}
+
+impl Drop for DatabaseHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_live(db_path: &Path, sql: &str) -> i64 {
+    rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .expect("open read only")
+        .query_row(sql, [], |row| row.get(0))
+        .expect("read live")
+}
+
+fn migration_artifacts(ws: &Path) -> Vec<String> {
+    let names = |dir: PathBuf| {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut found = names(ws.join("backups/migrations"));
+    found.extend(
+        names(ws.to_path_buf())
+            .into_iter()
+            .filter(|name| name.contains(".migration-")),
+    );
+    found
+}
+
+#[test]
+fn upgrade_waits_for_other_processes_to_close_the_database() {
+    let ws = temp_workspace("in-use");
+    let db_path = ws.join("grimodex.db");
+    seed_legacy_db(&db_path, 0);
+    let mut holder = DatabaseHolder::writing(&db_path);
+
+    let error = migration_supervisor::open_or_migrate_workspace_db(&ws)
+        .expect_err("upgrade must not start while the database is open elsewhere");
+    assert!(
+        error.to_string().contains("WORKSPACE_DATABASE_IN_USE"),
+        "{error}"
+    );
+    assert_eq!(read_live(&db_path, "PRAGMA user_version"), 0);
+    assert_eq!(migration_artifacts(&ws), Vec::<String>::new());
+    // The other process is not disturbed.
+    holder.mark();
+    holder.stop();
+
+    match migration_supervisor::open_or_migrate_workspace_db(&ws).expect("upgrade") {
+        WorkspaceOpenDbOutcome::Migrated { opened, .. } => drop(opened),
+        other => panic!("expected Migrated, got {other:?}"),
+    }
+    assert_eq!(live_user_version(&ws), SCHEMA_VERSION);
+    assert_eq!(read_live(&db_path, "SELECT count(*) FROM holder_marks"), 2);
+}
+
+#[test]
+fn current_schema_opens_while_another_process_has_the_database_open() {
+    let ws = temp_workspace("in-use-current");
+    let db_path = ws.join("grimodex.db");
+    Database::new(&db_path)
+        .expect("new")
+        .migrate()
+        .expect("migrate once");
+    let holder = DatabaseHolder::reading(&db_path);
+
+    match migration_supervisor::open_or_migrate_workspace_db(&ws).expect("open") {
+        WorkspaceOpenDbOutcome::Ready { opened, .. } => drop(opened),
+        other => panic!("expected Ready, got {other:?}"),
+    }
+    holder.stop();
+}
+
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn commit_by_another_connection_during_upgrade_stops_the_replacement() {
+    let ws = temp_workspace("commit-during-upgrade");
+    let db_path = ws.join("grimodex.db");
+    seed_legacy_db(&db_path, 0);
+
+    let error = migration_supervisor::open_or_migrate_workspace_db_with_failpoint(
+        &ws,
+        Some(Failpoint::ForeignCommitBeforeReplace),
+    )
+    .expect_err("the live database must not be replaced");
+    assert!(
+        error.to_string().contains("WORKSPACE_DATABASE_IN_USE"),
+        "{error}"
+    );
+    assert_eq!(read_live(&db_path, "PRAGMA user_version"), 0);
+    assert!(live_table_exists(&ws, "foreign_commit"));
+
+    match migration_supervisor::open_or_migrate_workspace_db(&ws).expect("upgrade") {
+        WorkspaceOpenDbOutcome::Migrated { opened, .. } => drop(opened),
+        other => panic!("expected Migrated, got {other:?}"),
+    }
+    assert!(live_table_exists(&ws, "foreign_commit"));
 }
 
 #[test]

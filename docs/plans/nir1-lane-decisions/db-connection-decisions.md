@@ -1055,3 +1055,20 @@ S3 の 3 回目の確認（記録は `fusion-eval-data/db-stage1-pr3-2026-11-15/
   - Index metadata は 2 回とも開き直しの前後で同じ（b・chronicle とも generation 1、dirty なし、digest も同じ）で、`maintenance-quiesce` では止まらなかった。
   - **限界**：running の行が残った例は 1 回で、dev-shape の preview の fixture。凍結の G-03/frontier-exceeded では走らせていない。開き直しの session の中で Verify が完走しない場合に使い切って止まる経路と、will-quit の障壁を通る終わり方で running が残るかは実機で見ていない。記録は `setup-quiesce-dev.md`（前回の「dev の受領書は `assertCompleteSetupReceipt` を通らない」という書き方は、弾かれるとも読めて誤りだった。事実は、dev の受領書はこの検査の対象外で、`maintenanceQuiet` は frozen のときだけ当たる）。上の「dev の確認 1 回」の「開き直しの経路は実機では通っていない」は、この確認の前の記述。
 - **試験**：開き直しが Index の metadata を動かしたとき `[precheck] S1i maintenance-quiesce` で止まり cold DB を作らない試験（推奨 3）と、S2 の新しい読みの変異の試験を足した。
+
+## 版を上げる移行は、元の DB がほかで開かれていないことを確かめてから差し替える（2026-12-05。利用者の回答は contracts の統合者の問 102「版の前に直す」）
+
+### 判断
+
+1. 版を上げる移行（`shadow_migrate`）の差し替えは、元の DB がほかで使われていないことを前提にする。workspace の lease を使わない接続（公開済みの版、ほかの SQLite client）は lease では分からないので、SQLite 自身の lock で確かめる（`migration_supervisor/live_db_watch.rs`）。
+2. 手順：① 排他の lease の後、何も作る前に、別の接続で排他の lock が取れることを確かめる。② 見張りの接続を 1 本持ち、移行前の checkpoint と複製もこの接続で行う。③ 差し替えの直前に見張りの接続を排他に上げ、`PRAGMA data_version` が変わっていないことを確かめる。Windows 以外は差し替えが終わるまで lock を持つ。
+3. 使われていた場合は、再試行できる `Err`（`WORKSPACE_DATABASE_IN_USE`）にする。Safe Mode にしない。画面の案内は既存の `workspace.leaseTimeoutHint` を使い、文言は足さない。
+
+### 接続と信頼境界
+
+見張りの接続は、読み取りと checkpoint だけを行い、行を書かない。移行前の複製のためにこれまで開いていた接続の置き換えで、`WorkspaceAuthority` は通らない。新しい thread・subprocess・送信先・保存先は無い。
+
+### 範囲
+
+- 同じ版で開く経路、新規作成は変えない。
+- 確かめられるのは、WAL の DB を一度でも読んで開いたままの接続と、移行中の commit。開いただけで一度も読んでいない接続と、WAL でない DB の待機中の接続は分からない（Grimodex の本体と MCP は開く時に WAL にする）。

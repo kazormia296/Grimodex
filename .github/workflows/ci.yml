@@ -1662,6 +1662,11 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --test workspace_migration_supervisor
 
+      - name: Test the in-use check before a database upgrade on Windows
+        run: >-
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          -p grimodex-db --lib live_db_watch
+
       - name: Test Safe Mode / restore-by-id smoke on Windows
         run: >-
           cargo test --locked --manifest-path src-tauri/Cargo.toml
@@ -2206,6 +2211,16 @@ jobs:
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'c-query-workers'"
         shell: bash
         run: bash scripts/nir1-c-query-worker-ci.sh
+
+      # SQLite locking differs by OS. Pull requests cover Linux and Windows in
+      # their own jobs; this is the macOS leg (nightly, master push, dispatch).
+      - name: Test database upgrades on macOS
+        if: "!inputs.canonical_profile && matrix.os == 'macos-latest'"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --test workspace_migration_supervisor
+          cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --lib live_db_watch
 
   migration-recovery-gate:
     name: Migration recovery gate (Gate A2)
