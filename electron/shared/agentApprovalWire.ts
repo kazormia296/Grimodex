@@ -69,30 +69,42 @@ export interface AgentApprovalGetRequest {
   readonly interactionId: string;
 }
 
-export type AgentApprovalState =
-  | "awaiting"
+/**
+ * 回答待ちでない時の状態。`suspended` は、保存した承認は待ちのままだが
+ * main に待っている相手が無い（満了・切替・終了の後）。再開の判定を
+ * 通ると、同じ `interactionId` で回答待ちに戻る。
+ */
+export type AgentApprovalClosedState =
   | "approved"
   | "rejected"
   | "superseded"
-  | "timeout"
-  | "cancelled";
+  | "cancelled"
+  | "expired"
+  | "suspended";
 
 /**
- * `card` は main がカードを開いた時点で、照合の値と同じ読みから作る。
- * 待ちの間は変わらず、変わるのは `state` だけ。対象が変わったことは
- * 回答の時の照合で分かり、`superseded` になる。
+ * `card` は回答待ちの時だけ返す。main がカードを開いた時点で、照合の値と
+ * 同じ読みから作り、待ちの間は変えない。対象が変わったことは回答の時の
+ * 照合で分かり、`superseded` になる。
+ *
+ * 決着の後は、承認か却下かを main が読めないことがある。その場合の
+ * `unavailable` は通常の結果で、失敗ではない。
  */
 export type AgentApprovalGetResult =
   | {
-      readonly kind: "found";
+      readonly kind: "awaiting";
       readonly interactionId: string;
       readonly executionId: string;
       readonly chatMessageId: string;
       readonly toolCallId: string;
-      readonly state: AgentApprovalState;
       /** 待ちが切れる時刻（ISO 8601）。 */
-      readonly expiresAt: string | null;
+      readonly expiresAt: string;
       readonly card: AgentApprovalCard;
+    }
+  | {
+      readonly kind: "closed";
+      readonly interactionId: string;
+      readonly state: AgentApprovalClosedState;
     }
   | { readonly kind: "unavailable" };
 
@@ -103,8 +115,8 @@ export interface AgentApprovalAnswerRequest {
 }
 
 /**
- * `accepted` は待ちが回答を受け取ったことだけを表す。結果は `get` の
- * `state` で読む。grant は返さない。
+ * `accepted` は待ちが回答を受け取ったことだけを表す。その後の状態は
+ * `get` で読む。grant は返さない。
  */
 export type AgentApprovalAnswerResult = "accepted" | "unknown" | "mismatch";
 
