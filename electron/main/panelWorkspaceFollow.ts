@@ -151,12 +151,13 @@ export function createPanelWorkspaceFollow(options: {
   const reopenIfReady = async (): Promise<void> => {
     const target = retained;
     if (!target || switches.size > 0 || closedLabels.size === 0) return;
-    if ((await readReadyView())?.bindingToken !== target.bindingToken) return;
     if (
       target.workspace.isExisting === false &&
       !(await isTrusted(target.path))
     )
       return;
+    // The binding is checked last: a restore may finish during the settings read.
+    if ((await readReadyView())?.bindingToken !== target.bindingToken) return;
     // A switch may have started while reading.
     if (retained !== target || switches.size > 0) return;
     reopenClosed();

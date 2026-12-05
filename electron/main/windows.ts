@@ -413,7 +413,9 @@ export const panelWindowControl: PanelWindowControl = {
     });
   },
   reopen(label) {
-    if (!getWindow(label)) openPanelWindow(label, {}, true);
+    // 主窓が閉じた後に作ると、別窓だけが残って app が終わらない。
+    if (getWindow("main") && !getWindow(label))
+      openPanelWindow(label, {}, true);
   },
 };
 

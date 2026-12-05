@@ -382,6 +382,7 @@ describe("openPanelWindow / focusPanelWindow（§6.5）", () => {
   });
 
   it("切替の間の閉じ直し（DR-JF-14）: 閉じるまで待ち、閉じなければ残し、focus を奪わず開き直す", async () => {
+    createMainWindow();
     openPanelWindow("panel-map", {});
     const win = FakeBrowserWindow.instances.at(-1)!;
     expect(panelWindowControl.panelLabelOf(win)).toBe("panel-map");
@@ -438,5 +439,16 @@ describe("openPanelWindow / focusPanelWindow（§6.5）", () => {
     expect(panel.close).toHaveBeenCalled();
     expect(panel.destroyed).toBe(true);
     expect(focusPanelWindow("panel-codex")).toBe(false);
+  });
+
+  it("主窓が閉じた後は別窓を開き直さない（DR-JF-14）", () => {
+    const main = createMainWindow() as unknown as FakeBrowserWindow;
+    main.destroyed = true;
+    main.emit("closed");
+    const before = FakeBrowserWindow.instances.length;
+
+    panelWindowControl.reopen("panel-map");
+
+    expect(FakeBrowserWindow.instances).toHaveLength(before);
   });
 });

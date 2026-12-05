@@ -34,6 +34,7 @@ function setup(panels: Record<string, boolean> = {}) {
   let view: WorkspaceLifecycleView | null = null;
   const open = new Set(Object.keys(panels));
   const trusted: string[] = [];
+  let trustRead: () => void = () => {};
   const windows: PanelWindowControl = {
     panelLabelOf: (win) => (win === PANEL ? "panel-codex" : null),
     openLabels: () => [...open],
@@ -49,7 +50,10 @@ function setup(panels: Record<string, boolean> = {}) {
   const follow = createPanelWorkspaceFollow({
     windows,
     readLifecycle: async () => view,
-    readTrustedWorkspaces: async () => trusted,
+    readTrustedWorkspaces: async () => {
+      trustRead();
+      return trusted;
+    },
   });
   const switchTo = async (
     path: string,
@@ -68,6 +72,9 @@ function setup(panels: Record<string, boolean> = {}) {
     follow,
     windows,
     trusted,
+    onTrustRead: (hook: () => void) => {
+      trustRead = hook;
+    },
     switchTo,
     setView: (next: WorkspaceLifecycleView | null) => {
       view = next;
@@ -240,6 +247,18 @@ describe("panel windows ride the main window's workspace (DR-JF-14)", () => {
     });
     t.trusted.push("/new");
     t.setView(ready("token-restored"));
+    await t.follow.afterSettingsSaved();
+    expect(t.windows.reopen).not.toHaveBeenCalled();
+  });
+
+  it("does not reopen when the binding moves during the settings read", async () => {
+    const t = setup({ "panel-codex": true });
+    await t.switchTo("/new", "token-new", {
+      workspace: { name: "n", workspaceId: "id-2", isExisting: false },
+    });
+    t.trusted.push("/new");
+    t.onTrustRead(() => t.setView(ready("token-restored")));
+
     await t.follow.afterSettingsSaved();
     expect(t.windows.reopen).not.toHaveBeenCalled();
   });

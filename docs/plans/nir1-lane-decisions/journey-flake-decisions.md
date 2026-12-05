@@ -686,7 +686,8 @@ surface（`MobileWorkspaceSurfaces` と、その下の画面）を `lazy` にし
   だけ持ち、保存しない。
 - token の照合の目的は、古い応答で別窓を前の束縛に乗せないこと。悪意ある renderer は対象外。
 - Main が lifecycle を読んだ直後に Native が束縛を無効にした場合、古い応答が返り得る。renderer の投影は、見た
-  revision より古い観測と証明を採らない（`workspaceLifecycleProjection.ts` の revision の関門）。
+  revision より古い観測と証明を採らない（`workspaceLifecycleProjection.ts` の revision の関門）。別窓が Project の
+  読み込みを始めても、公開の前の確認で棄却する。
 - Main が全体設定を読む範囲は `trustedWorkspaces` の照合だけで、書き換えず、外へ出さない。
 
 ### owner／lifecycle の matrix（GDX-PRECHECK-001）
