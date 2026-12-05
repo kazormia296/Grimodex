@@ -4,7 +4,25 @@ import { Fragment, Slice, type Node as PMNode } from "@tiptap/pm/model";
 import { Plugin } from "@tiptap/pm/state";
 import type { CodexMentionPopupState } from "@/features/codex/CodexMentionExtension";
 import { createCodexMentionExtension } from "@/features/codex/CodexMentionExtension";
+import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { createAiEditedPlugin } from "@/features/attribution/AiEditedPlugin";
+import { CodexSemanticLinkMark } from "@/features/editor/CodexSemanticLinkMark";
+import { CommentMark } from "@/features/editor/CommentMark";
+import { EmphasisDotsMark } from "@/features/editor/EmphasisDotsMark";
+import { LintDisableMark } from "@/features/editor/LintDisableMark";
+import { RubyNode } from "@/features/editor/RubyNode";
+import { TcyMark } from "@/features/editor/TcyMark";
+import { ForeshadowPasteRule } from "@/features/foreshadow/marks/foreshadowPasteRule";
+import { ForeshadowPayoffMark } from "@/features/foreshadow/marks/ForeshadowPayoffMark";
+import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
+import { AnnotationMark } from "@/features/post-effect/AnnotationMark";
 import { BracketInstructionDecoration } from "./BracketInstructionDecoration";
+
+/** 打った文が直前の ai／unknown の印を引き継がないようにする（本文のエディタと同じ処理）。 */
+const UnplacedBeatAttribution = Extension.create({
+  name: "unplacedBeatAttribution",
+  addProseMirrorPlugins: () => [createAiEditedPlugin()],
+});
 
 /**
  * 欄の文書は段落 1 つだけ。置き場が持つのは先頭の段落の中身だけなので、2 つ目の段落や
@@ -60,9 +78,13 @@ const SingleParagraphInput = Extension.create({
 });
 
 /**
- * Unplaced beat の小型 TipTap editor 用の最小拡張セット。
+ * Unplaced beat の小型 TipTap editor 用の拡張セット。
  * beat の中身は inline node だけなので、block を作る拡張は入れない。行頭の `- ` や `> ` は
  * 文字のまま残る。
+ *
+ * 本文から戻したビートは本文の inline の node と印を持つ。欄の schema に無い型が 1 つでもあると、
+ * 欄は中身を何も表示せず、打つと中身が置き換わる。本文に inline の型を足したらここにも足す
+ * （createUnplacedBeatExtensions.test.ts が本文の schema と比べる）。印の順は本文に合わせる。
  */
 export function createUnplacedBeatExtensions(
   setMentionPopup: (state: CodexMentionPopupState | null) => void,
@@ -82,6 +104,20 @@ export function createUnplacedBeatExtensions(
       trailingNode: false,
     }),
     SingleParagraphInput,
+    // 改行の時に出どころの印を次の行へ持ち越さない。持ち越すと、打った文が AI の文になる。
+    AuthorshipMark.extend({ keepOnSplit: false }),
+    // 欄に傍点の操作は足さない（表示と保持だけ）。
+    EmphasisDotsMark.extend({ addKeyboardShortcuts: () => ({}) }),
+    CodexSemanticLinkMark,
+    TcyMark,
+    RubyNode,
+    LintDisableMark,
+    CommentMark,
+    ForeshadowSetupMark,
+    ForeshadowPayoffMark,
+    ForeshadowPasteRule,
+    AnnotationMark,
+    UnplacedBeatAttribution,
     createCodexMentionExtension(setMentionPopup),
     BracketInstructionDecoration,
   ];

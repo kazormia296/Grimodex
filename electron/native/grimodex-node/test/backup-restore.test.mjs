@@ -4,6 +4,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createRequire } from "node:module";
 import {
   mkdirSync,
@@ -460,4 +462,70 @@ test("migration非互換backupは適用前に拒否して現行DBを維持する
   assert.equal(result.operationOutcome, "failed");
   assert.equal(result.contentEffect, "none");
   assert.equal(await readVersion(fixture.backend), "live");
+});
+
+// A released build or any other SQLite client: it holds no workspace lease.
+// It runs in its own process, like the real one would.
+const HOLD_DATABASE = `
+  const { DatabaseSync } = require("node:sqlite");
+  const db = new DatabaseSync(process.argv[1]);
+  db.prepare("SELECT count(*) FROM app_settings").get();
+  process.stdin.on("end", () => db.close());
+  process.stdin.resume();
+  process.stdout.write("holding");
+`;
+
+test("restoreBackupは別のprocessがlive DBを開いている間は置き換えず理由を返す", async (t) => {
+  const fixture = makeFixture("in-use");
+  t.after(fixture.cleanup);
+  await fixture.backend.openWorkspace(fixture.workspace);
+  mkdirSync(fixture.backups, { recursive: true });
+
+  await seedVersion(fixture.backend, "v1");
+  const backupName = "grimodex-20260711-120000.db";
+  await writeBackupViaTrustedOpen(
+    fixture.backend,
+    fixture.workspace,
+    join(fixture.backups, backupName),
+  );
+  await seedVersion(fixture.backend, "v2");
+
+  const holder = spawn(
+    process.execPath,
+    [
+      "--no-warnings",
+      "-e",
+      HOLD_DATABASE,
+      join(fixture.workspace, "grimodex.db"),
+    ],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  t.after(() => holder.kill());
+  await once(holder.stdout, "data");
+
+  const refused = JSON.parse(await fixture.backend.restoreBackup(backupName));
+  assert.deepEqual(
+    {
+      status: refused.status,
+      operationOutcome: refused.operationOutcome,
+      contentEffect: refused.contentEffect,
+      activation: refused.activation,
+      reasonCode: refused.reasonCode,
+    },
+    {
+      status: "activated",
+      operationOutcome: "failed",
+      contentEffect: "retained",
+      activation: "ready",
+      reasonCode: "restore-database-in-use",
+    },
+  );
+  assert.equal(await readVersion(fixture.backend), "v2");
+
+  const exited = once(holder, "exit");
+  holder.stdin.end();
+  await exited;
+  const restored = JSON.parse(await fixture.backend.restoreBackup(backupName));
+  assert.equal(restored.status, "restored");
+  assert.equal(await readVersion(fixture.backend), "v1");
 });
