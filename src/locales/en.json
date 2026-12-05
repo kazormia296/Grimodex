@@ -423,9 +423,11 @@
     "delete": {
       "action": "Delete project",
       "confirmTitle": "Delete this project?",
-      "confirmBody": "\"{{title}}\" and all its manuscripts, Codex entries, and chat history will be permanently deleted. This cannot be undone.",
+      "confirmBody": "\"{{title}}\" and all its manuscripts, Codex entries, and chat history will be permanently deleted. This cannot be undone. If it has records of imported extraction results (the original proposals, approvals, and evidence behind events added to the Chronicle), they are deleted too and cannot be recovered. AI audit records are kept.",
       "success": "Project deleted",
       "failed": "Failed to delete project",
+      "failedKept": "Couldn't delete the project. \"{{title}}\" is still there.",
+      "failedKeptBusy": "Couldn't delete the project. \"{{title}}\" is still there. Try again after the current processing finishes.",
       "lastProject": "Cannot delete the last project in the workspace"
     }
   },
@@ -2523,7 +2525,9 @@
         "relationExists": "The same Relation is already registered (no import needed)",
         "entryAmbiguous": "Multiple existing Entry candidates were found, and the Binding is unresolved.",
         "detailUnmapped": "No Detail definition is assigned.",
-        "phaseAmbiguous": "Multiple existing Phase candidates were found."
+        "phaseAmbiguous": "Multiple existing Phase candidates were found.",
+        "relationSelf": "Both ends are the same Codex entry, so this Relation cannot be added.",
+        "relationEndpoints": "Approve the Entity proposals at both ends first."
       }
     },
     "candidates": {
