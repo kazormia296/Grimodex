@@ -8,9 +8,11 @@ import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { listBackups, type BackupInfo } from "../backupApi";
 import {
   isTerminalRestoreError,
+  isRestoreRefusedInUse,
   restoreBackupWithWorkspaceAuthority,
 } from "../backupRestoreAuthority";
 import { reloadRendererAfterReleasingGpuSurfaces } from "@/lib/rendererReload";
+import { leaveNoticeForReload } from "@/lib/noticeAfterReload";
 
 /** 復元に対応する形式（無圧縮 .db / gzip .db.gz）。 */
 function isSupportedFormat(format: string): boolean {
@@ -98,13 +100,26 @@ export function BackupRestoreSection() {
       void reloadRendererAfterReleasingGpuSurfaces();
     } catch (err) {
       debugLog.error("backup-restore", "restore failed", errorDetail(err));
-      toast.error(t("settings.data.restoreFail"));
+      const guidance = isRestoreRefusedInUse(err)
+        ? t("workspace.leaseTimeoutHint")
+        : null;
+      if (guidance) {
+        toast.error(t("settings.data.restoreFail"), { description: guidance });
+      } else {
+        toast.error(t("settings.data.restoreFail"));
+      }
       setRestoringFile(null);
       setConfirmFile(null);
       // Native authorityの公開後またはforensic recoveryへの移行後は、旧renderer
       // identityを再開せずbootstrap open_workspaceへ戻す。それ以外の事前失敗だけが
       // 旧セッションを継続できる。
       if (isTerminalRestoreError(err)) {
+        if (guidance) {
+          leaveNoticeForReload({
+            title: t("settings.data.restoreFail"),
+            description: guidance,
+          });
+        }
         void reloadRendererAfterReleasingGpuSurfaces();
       }
     }
