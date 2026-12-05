@@ -181,10 +181,13 @@ fn log_prefix(sql: &str) -> String {
 
 fn renderer_pragma_allowed(name: &str, value: Option<&str>) -> bool {
     if name.eq_ignore_ascii_case("defer_foreign_keys") {
+        // Match the value exactly. SQLite reads a padded value such as ' 1' as
+        // false, which drops the pending deferred foreign key violations and
+        // lets the transaction commit with them.
         return value.is_some_and(|value| {
             ["1", "on", "true"]
                 .iter()
-                .any(|allowed| value.trim().eq_ignore_ascii_case(allowed))
+                .any(|allowed| value.eq_ignore_ascii_case(allowed))
         });
     }
 
@@ -3381,6 +3384,61 @@ mod tests {
             },
         ])
         .expect("structural restore pragma remains available");
+    }
+
+    #[test]
+    fn untrusted_defer_foreign_keys_rejects_padded_values() {
+        for origin in [SqlOrigin::Renderer, SqlOrigin::McpGeneric] {
+            let db = test_db();
+            for sql in [
+                "CREATE TABLE pad_parent (id TEXT PRIMARY KEY)",
+                "CREATE TABLE pad_child (parent_id TEXT NOT NULL REFERENCES pad_parent(id))",
+                "INSERT INTO pad_parent VALUES ('a')",
+                "INSERT INTO pad_child VALUES ('a')",
+            ] {
+                db.execute(sql, &[], "run").expect("trusted schema setup");
+            }
+            let batch = |statements: [&str; 3]| {
+                db.execute_batch_tx_untrusted(
+                    origin,
+                    &statements.map(|sql| BatchStatement {
+                        sql: sql.into(),
+                        params: vec![],
+                        method: "run".into(),
+                    }),
+                )
+            };
+
+            for value in ["' 1'", "'on '", "' true'", "'\ton'", "'1\n'"] {
+                let padded = format!("PRAGMA defer_foreign_keys = {value}");
+                let error = batch([
+                    "PRAGMA defer_foreign_keys = ON",
+                    "UPDATE pad_parent SET id = 'b'",
+                    &padded,
+                ])
+                .expect_err("a padded value must not reach SQLite");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("denied PRAGMA defer_foreign_keys"),
+                    "{origin:?} {value:?}: {error}"
+                );
+                let rows = db
+                    .execute("SELECT id FROM pad_parent", &[], "all")
+                    .expect("inspect rolled-back parent");
+                assert_eq!(rows[0]["id"], Value::from("a"), "{origin:?} {value:?}");
+            }
+
+            for value in ["1", "ON", "True", "'on'"] {
+                let exact = format!("PRAGMA defer_foreign_keys = {value}");
+                batch([
+                    &exact,
+                    "UPDATE pad_parent SET id = 'b'",
+                    "UPDATE pad_parent SET id = 'a'",
+                ])
+                .unwrap_or_else(|error| panic!("{origin:?} {value:?}: {error}"));
+            }
+        }
     }
 
     #[test]
