@@ -50,7 +50,7 @@ jobs:
       # 取得先はこの定数だけ。redirect は辿らない（curl に -L を付けない）。
       MODELS_DEV_URL: https://models.dev/api.json
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           persist-credentials: false
 
@@ -129,7 +129,7 @@ jobs:
       MODEL_REGISTRY_CONFIGURED: ${{ vars.MODEL_REGISTRY_CONFIGURED }}
     steps:
       # 検証 module は master の版を使う。artifact の中の script は実行しない。
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
         with:
           ref: master
           persist-credentials: false
