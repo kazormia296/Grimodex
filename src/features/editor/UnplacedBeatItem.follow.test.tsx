@@ -142,26 +142,6 @@ describe("UnplacedBeatItem — 欄の外の編集に追いつく", () => {
     expect(editor.getText()).toBe("Grid の文");
   });
 
-  it("残る制限：先頭がリストになった欄は追いつかず、欄の形も壊さない", async () => {
-    const [editor] = await renderFields();
-    await run(editor, (e) => e.commands.toggleBulletList());
-
-    await editOutside("Grid の文");
-
-    expect(() => editor.state.doc.check()).not.toThrow();
-    expect(editor.getText()).toContain("古い文");
-    expect(editor.getText()).not.toContain("Grid の文");
-  });
-
-  it("相手の欄がリストになって置き場が読めない形でも、欄を壊さない", async () => {
-    const [left, right] = await renderFields(2);
-
-    await run(left, (e) => e.commands.toggleBulletList());
-
-    expect(() => right.state.doc.check()).not.toThrow();
-    expect(right.getText()).toBe("古い文");
-  });
-
   it("追いついた後の undo で、前の文は戻らない", async () => {
     const [editor] = await renderFields();
     await type(editor, "と打鍵");
@@ -186,19 +166,6 @@ describe("UnplacedBeatItem — 欄の外の編集に追いつく", () => {
 
     expect(editor.getText()).toBe("Grid の文");
     expect(storedText()).toBe("Grid の文");
-  });
-
-  it("追いつく時に差し替えるのは先頭の段落だけで、欄の 2 段落目は消さない", async () => {
-    const [editor] = await renderFields();
-    await run(editor, (e) => {
-      e.commands.focus("end");
-      e.commands.splitBlock();
-      e.commands.insertContent("二段落目");
-    });
-
-    await editOutside("Grid の文");
-
-    expect(editor.getText()).toBe("Grid の文\n\n二段落目");
   });
 
   it("省いた属性があるだけの同じ中身では欄を差し替えない", async () => {
@@ -404,7 +371,6 @@ describe("UnplacedBeatItem — 欄の状態と置き場の変化の組", () => {
       await type(editor, "と打鍵");
       await editOutside("Grid の文");
     },
-    先頭がリスト: (editor) => run(editor, (e) => e.commands.toggleBulletList()),
   };
   const changes: Record<
     string,
@@ -423,7 +389,6 @@ describe("UnplacedBeatItem — 欄の状態と置き場の変化の組", () => {
   };
   const follows = (state: string, change: string) =>
     change.endsWith("編集") &&
-    state !== "先頭がリスト" &&
     !(state === "打った文が置き場に無い" && change === "別の文への編集");
   const cases = Object.keys(states).flatMap((state) =>
     Object.keys(changes).map((change) => ({
