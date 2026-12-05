@@ -602,7 +602,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: 0.11.29
           manifest-file: https://raw.githubusercontent.com/astral-sh/versions/6f1d48626210958814d2d3e0f5af317e0fab41ac/v1/uv.ndjson
