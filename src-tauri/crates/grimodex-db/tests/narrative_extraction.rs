@@ -3743,6 +3743,61 @@ fn current_chronicle_rejects_proposals_sharing_one_event_id() {
     );
 }
 
+#[test]
+fn current_chronicle_does_not_count_missing_event_ids_as_shared() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run_id = "run-current-missing-event-id";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payloads = [
+        event_create_payload("event-kept", "Departure", "scene-1", 0),
+        event_create_payload("event-second", "Arrival", "scene-1", 0),
+        event_create_payload("event-third", "Return", "scene-1", 0),
+    ];
+    let mut pairs = seed_current_chronicle_proposals(&db, run_id, &set_id, &payloads);
+    seal_run_as_current_chronicle(&db, run_id);
+    decide_current_chronicle_proposal(&db, run_id, &mut pairs[0], &payloads[0], "approved");
+    // The product screen keeps eventId on revision, but Native does not require
+    // it. Two siblings without one must not stop the unrelated Apply.
+    for (pair, payload) in pairs.iter().zip(&payloads).skip(1) {
+        let mut stripped =
+            current_chronicle_plan_proposal_with_disclosure_secret(payload, json!(false));
+        stripped
+            .as_object_mut()
+            .expect("proposal payload object")
+            .remove("eventId");
+        narrative_extraction::narrative_extraction_append_revision(
+            &db,
+            AppendRevisionPayload {
+                run_id: run_id.to_string(),
+                project_id: "project-1".to_string(),
+                proposal_id: pair.0.clone(),
+                payload_json: stripped,
+                reconciliation_envelope: Some(current_chronicle_envelope(
+                    run_id,
+                    &format!("{run_id}-task"),
+                    payload,
+                )),
+                inherit_reconciliation_envelope: None,
+                expected_current_revision_id: pair.1.clone(),
+                created_by: Some("test".to_string()),
+            },
+        )
+        .expect("append a sibling revision without eventId");
+    }
+    enable_manual_apply(&db);
+
+    let plan = build_prepare(
+        "req-missing-event-id",
+        "ignored",
+        &set_id,
+        run_id,
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
+    );
+    narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
+        .expect("siblings without eventId do not share one");
+}
+
 fn seed_current_live_duplicate_plan(db: &Database) -> PrepareCommitPayload {
     insert_scene(db, "scene-1", 0);
     let run_id = "run-current-live-duplicate";

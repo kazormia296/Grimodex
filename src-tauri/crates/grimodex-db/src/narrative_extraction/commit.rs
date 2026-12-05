@@ -2571,14 +2571,18 @@ fn validate_current_chronicle_apply_review(
     );
     // Per-proposal Apply can create one of two Proposals that share an eventId,
     // and the relation index would then attach that Event to both.
+    // A revision without an eventId names no Event, so NULLs are not shared.
     let shared_event_id: bool = conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM narrative_proposals proposal
-              JOIN narrative_proposal_revisions revision
-                ON revision.id = proposal.current_revision_id
-             WHERE proposal.proposal_set_id = ?1
-             GROUP BY CASE WHEN json_valid(revision.payload_json)
-                           THEN json_extract(revision.payload_json, '$.eventId') END
+            SELECT 1 FROM (
+                SELECT CASE WHEN json_valid(revision.payload_json)
+                            THEN json_extract(revision.payload_json, '$.eventId') END AS named_event
+                  FROM narrative_proposals proposal
+                  JOIN narrative_proposal_revisions revision
+                    ON revision.id = proposal.current_revision_id
+                 WHERE proposal.proposal_set_id = ?1)
+             WHERE named_event IS NOT NULL
+             GROUP BY named_event
             HAVING COUNT(*) > 1)",
         params![ctx.proposal_set_id],
         |row| row.get(0),
