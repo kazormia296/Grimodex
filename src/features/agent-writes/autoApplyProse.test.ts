@@ -137,6 +137,7 @@ describe("autoApplyProseProposal — append", () => {
       origin: "ai-apply",
       timelapseSteps: expect.arrayContaining([expect.any(Object)]),
       unplacedBeatsDoc: "[]",
+      baseVersion: h.state.sceneVersion,
     });
     expect(doc.textContent).toContain("World");
     expect(doc.textContent).toContain("Hello");
