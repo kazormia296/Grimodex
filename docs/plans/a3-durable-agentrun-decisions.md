@@ -1090,7 +1090,7 @@ renderer は送り手で、申告は信頼境界の外にある。併合と保�
 
 Gate A2 の承認の待ちは、共通の main が memory に持つ（口は別の本。DR-A2W-10・12）。A3 の側は、停止と中断をその口へ届ける。口は省略できる依存で受け（`close`・`closeSender`・`closeAll`）、実体はここでは作らない。無ければ今と同じに動く。
 
-- **経路の通知。** `finalizing` と `closed` を受け付けた時に、直列の列へ積む前に `close` を呼ぶ。列の先行が詰まって通知が期限切れになっても、待ちは解く。理由は語の解決の結果で決める：中断の語は `interrupted`、`author_stop`（`user_stop`）は `stopped`、ほかの終端の語は `finished`。受け付けない要求（呼び手の拒否、workspace の不一致、形の誤り、`finalizing` に中断の語）では呼ばない。
+- **経路の通知。** `finalizing` と `closed` を受け付けた時に、直列の列へ積む前に `close` を呼ぶ。列の先行が詰まって通知が期限切れになっても、待ちは解く。理由は語の解決の結果で決める：中断の語は `interrupted`、`author_stop`（`user_stop`）は `stopped`、ほかの終端の語は `finished`。受け付けない要求（呼び手の拒否、workspace の不一致、形の誤り、`finalizing` が受けない語＝行を保存しない語と中断の語）では呼ばない。
 - **main 起点の中断。** 記録器の `interruptSender` は `closeSender`、`interruptAll` と切替・終了（`interruptForSwitch`、`beginSwitch`）は `closeAll` を、状態を変える前に呼ぶ。作業場所を替える命令（`open_workspace`・`restore_backup`・`restore_recovery_candidate`）はすべて `beginSwitch` を通る。
 - **理由と保存の結果。** Native の `begin_finalizing` は承認待ちの回も受け、中断に読み替えない。経路が `interrupted` を返すのは、main が先に中断した回で、その時は main 起点の呼びが先に理由を決めている。記録器が終端の語を中断に写すのは、再開の受け付けが済む前の失敗だけで、tool はまだ走らず、待ちは無い。
 - **口へ届けない経路と理由。** 遅れて記録できた start を閉じる処理（画面へは記録できていないと返しており、記録した回を前提にする承認は開かない）。回収（前の process や切替で閉じた回で、memory の待ちは残っていない）。承認の期限切れ（交換が自分で待ちを終える。開いた回の枠は、後の通知で解く）。再開の受け付けの期限切れと、中断した回の破棄・置き換え（tool が走っていない）。

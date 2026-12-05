@@ -60,6 +60,10 @@ export function createAgentRunRecording({
   });
   const lifecycle: AgentRunLifecycle = {
     ...lifecycleDeps,
+    // 経路の通知と記録器の中断が、同じ待ちの持ち主へ届くようにする。
+    ...(recorderDeps.approvalRuns && {
+      approvalRuns: recorderDeps.approvalRuns,
+    }),
     recorder,
     watchSender,
   };
