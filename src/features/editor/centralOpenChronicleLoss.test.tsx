@@ -37,6 +37,7 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import { EditorPane } from "./EditorPane";
 import { claimCenterBody } from "./centerBodyClaims";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import {
   announcePersistedBinding,
   discardDocumentInGroup,
@@ -53,6 +54,8 @@ const h = Object.assign(paneMockState, {
   failBody: false,
   /** 本文の保存を待たせる。 */
   gate: null as Promise<void> | null,
+  /** 出来事の読みを待たせる（再読み込みの途中を作る）。 */
+  readGate: null as Promise<void> | null,
 });
 
 function doc(text: string) {
@@ -78,6 +81,7 @@ function installBridge() {
     invoke: async (cmd: string, args?: { sql?: string; payload?: Row }) => {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
+        if (/from "events"/.test(sql) && h.readGate) await h.readGate;
         return {
           ok: true,
           value: {
@@ -517,20 +521,11 @@ describe(
     });
 
     it("再作成された欄の新しい本文を残し、古い下書きの全 flush は拒否する", async () => {
-      const event = seed();
-      const detail = openDetail(event);
-      h.failBody = true;
-      await type(detail.editor, "[D]");
-      detail.view.unmount();
-      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
-
+      await failedThenRecreated();
       h.failBody = false;
-      const recreated = openDetail(h.row as unknown as EventRow);
-      await type(recreated.editor, "[E]");
-      await waitFor(() => expect(saved()).toBe("start.[E]"), {
-        timeout: 8_000,
-      });
+
       await expect(flushAllAutoSaves()).rejects.toThrow();
+
       expect(saved()).toBe("start.[E]");
     });
 
@@ -612,14 +607,21 @@ describe(
       expect(saved()).toBe("start.[D]");
     });
 
+    /** 打って外した欄の失敗が、開き直した欄で打った後に決まる。 */
     async function failedThenRecreated() {
       const detail = openDetail(seed());
+      let release!: () => void;
+      h.gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
       h.failBody = true;
       await type(detail.editor, "[D]");
       detail.view.unmount();
-      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
       const recreated = openDetail(h.row as unknown as EventRow);
       await type(recreated.editor, "[E]");
+      h.gate = null;
+      await act(async () => release());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
       h.attempts.length = 0;
     }
 
@@ -684,6 +686,338 @@ describe(
       await sleep(2_400);
       expect(h.saves).toEqual([]);
       act(() => claim.release());
+    });
+  },
+);
+
+describe(
+  "保存できなかった詳細を、開き直した欄に戻す（問 90）",
+  { timeout: 35_000 },
+  () => {
+    const keepButton = (view: View) =>
+      view.container.querySelector(
+        '[data-testid="external-edit-keep"]',
+      ) as HTMLButtonElement | null;
+    const row = () => h.row as unknown as EventRow;
+    async function waitDetail(view: View, text: string) {
+      await waitFor(
+        () => expect(detailEditor(view).state.doc.textContent).toBe(text),
+        { timeout: 8_000, interval: 10 },
+      );
+    }
+    /** 打って、保存に失敗したまま欄を外す。 */
+    async function leaveFailedDraft(event: EventRow, text = "[D]") {
+      const detail = openDetail(event);
+      h.failBody = true;
+      await type(detail.editor, text);
+      const toasts = h.toasts.length;
+      detail.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts));
+      h.failBody = false;
+    }
+    function changeOutside(text: string) {
+      h.row = {
+        ...h.row!,
+        detail: doc(text),
+        version: Number(h.row!.version) + 1,
+      };
+    }
+
+    it("開き直した欄に戻り、保存される。後の全 flush も通る", async () => {
+      await leaveFailedDraft(seed());
+      expect(saved()).toBe("start.");
+
+      const reopened = openDetail(row());
+
+      await waitDetail(reopened.view, "start.[D]");
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+      await flushAllAutoSaves();
+      expect(saved()).toBe("start.[D]");
+    });
+
+    it("戻した後はそのまま続きを書ける", async () => {
+      await leaveFailedDraft(seed());
+      const reopened = openDetail(row());
+      await waitDetail(reopened.view, "start.[D]");
+
+      await type(detailEditor(reopened.view), "[E]");
+      await flushAllAutoSaves();
+
+      expect(saved()).toBe("start.[D][E]");
+    });
+
+    it("保存先が変わっていた時は帯を出し、「保持」で戻した文を保存する", async () => {
+      await leaveFailedDraft(seed());
+      changeOutside("outside.");
+
+      const reopened = openDetail(row());
+
+      await waitDetail(reopened.view, "start.[D]");
+      await waitFor(() => expect(keepButton(reopened.view)).not.toBeNull());
+      expect(saved()).toBe("outside.");
+      await act(async () => {
+        fireEvent.click(keepButton(reopened.view)!);
+      });
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it("帯で「DB から再読み込み」を選ぶと、戻した文を捨てて保存先を出す", async () => {
+      await leaveFailedDraft(seed());
+      changeOutside("outside.");
+      const reopened = openDetail(row());
+      await waitFor(() => expect(keepButton(reopened.view)).not.toBeNull());
+
+      await act(async () => {
+        fireEvent.click(
+          reopened.view.container.querySelector(
+            '[data-testid="external-edit-reload"]',
+          ) as HTMLButtonElement,
+        );
+      });
+
+      await waitDetail(reopened.view, "outside.");
+      await flushAllAutoSaves();
+      expect(saved()).toBe("outside.");
+    });
+
+    it("戻した直後の保存が失敗しても、後の保存は保存先と比べてから書く", async () => {
+      await leaveFailedDraft(seed());
+      h.failBody = true;
+      const toasts = h.toasts.length;
+      const reopened = openDetail(row());
+      await waitDetail(reopened.view, "start.[D]");
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts));
+      changeOutside("outside.");
+      h.failBody = false;
+
+      await expect(flushAllAutoSaves()).rejects.toThrow();
+
+      expect(saved()).toBe("outside.");
+      await waitFor(() => expect(keepButton(reopened.view)).not.toBeNull());
+    });
+
+    it("開き直した後で失敗が決まった下書きも、未編集の欄には戻る", async () => {
+      const detail = openDetail(seed());
+      let release!: () => void;
+      h.gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      const reopened = openDetail(row());
+      await waitDetail(reopened.view, "start.");
+
+      h.gate = null;
+      await act(async () => release());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      h.failBody = false;
+
+      await waitDetail(reopened.view, "start.[D]");
+      await act(async () => flushAllAutoSaves());
+      expect(saved()).toBe("start.[D]");
+    });
+
+    it("打ち始めた後で失敗が決まった下書きは、次に開き直した時に戻る", async () => {
+      const detail = openDetail(seed());
+      let release!: () => void;
+      h.gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      h.failBody = true;
+      await type(detail.editor, "[D]");
+      detail.view.unmount();
+      const second = openDetail(row());
+      await type(second.editor, "[E]");
+      h.gate = null;
+      await act(async () => release());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      h.failBody = false;
+      expect(second.editor.state.doc.textContent).toBe("start.[E]");
+      await act(async () => flushAllAutoSaves().catch(() => {}));
+      expect(saved()).toBe("start.[E]");
+      second.view.unmount();
+
+      const third = openDetail(row());
+
+      await waitDetail(third.view, "start.[D]");
+      await waitFor(() => expect(keepButton(third.view)).not.toBeNull());
+      expect(saved()).toBe("start.[E]");
+    });
+
+    it("同じ欄の下書きが 2 件残る時は新しい方を戻し、古い方は次の開き直しで戻る", async () => {
+      const first = openDetail(seed());
+      let release!: () => void;
+      h.gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      h.failBody = true;
+      await type(first.editor, "[D]");
+      first.view.unmount();
+      const second = openDetail(row());
+      await type(second.editor, "[E]");
+      h.gate = null;
+      await act(async () => release());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+      const toasts = h.toasts.length;
+      second.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts));
+      h.failBody = false;
+
+      const third = openDetail(row());
+      await waitDetail(third.view, "start.[E]");
+      await waitFor(() => expect(saved()).toBe("start.[E]"), {
+        timeout: 8_000,
+      });
+      third.view.unmount();
+      const fourth = openDetail(row());
+
+      await waitDetail(fourth.view, "start.[D]");
+      await waitFor(() => expect(keepButton(fourth.view)).not.toBeNull());
+      expect(saved()).toBe("start.[E]");
+    });
+
+    it("切替などで予約が止まる間は移さず、下書きは残る", async () => {
+      await leaveFailedDraft(seed());
+      const lease = acquireQuiescenceLease("project-load");
+      const reopened = openDetail(row());
+      await sleep(80);
+      expect(reopened.editor.state.doc.textContent).toBe("start.");
+      reopened.view.unmount();
+      lease.release();
+
+      const next = openDetail(row());
+
+      await waitDetail(next.view, "start.[D]");
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it("中央のタブがその本文を持つ間は戻さない", async () => {
+      await leaveFailedDraft(seed());
+      const claim = claimCenterBody("chronicle-event", EVENT_ID);
+
+      const reopened = openDetail(row());
+      await sleep(80);
+
+      expect(reopened.editor.state.doc.textContent).toBe("start.");
+      expect(saved()).toBe("start.");
+      act(() => claim.release());
+      reopened.view.unmount();
+      const next = openDetail(row());
+      await waitDetail(next.view, "start.[D]");
+    });
+
+    it("再読み込みを読んでいる間に失敗が決まった下書きは移さず、次の開き直しで戻す", async () => {
+      const first = openDetail(seed());
+      let failSave!: () => void;
+      h.gate = new Promise<void>((resolve) => (failSave = resolve));
+      h.failBody = true;
+      await type(first.editor, "[D]");
+      first.view.unmount();
+      // 外れた側の保存が書込みで待つまで進める（読みを止める前に）。
+      await waitFor(() => expect(h.attempts).toContain("start.[D]"));
+      const second = openDetail(row());
+      let finishRead!: () => void;
+      h.readGate = new Promise<void>((resolve) => (finishRead = resolve));
+      act(() =>
+        useExternalWriteStore
+          .getState()
+          .bumpReloadNonce({ kind: "chronicle-event", id: EVENT_ID }),
+      );
+
+      const toasts = h.toasts.length;
+      await act(async () => failSave());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts));
+      h.gate = null;
+      h.failBody = false;
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 80)));
+      h.readGate = null;
+      await act(async () => finishRead());
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 80)));
+
+      // 表示と保存先は食い違わない。
+      expect(saved()).toBe("start.");
+      expect(detailEditor(second.view).state.doc.textContent).toBe("start.");
+      second.view.unmount();
+
+      const third = openDetail(row());
+      await waitDetail(third.view, "start.[D]");
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it("中央を閉じて読み直す間に失敗が決まった下書きは移さず、次の開き直しで戻す", async () => {
+      const first = openDetail(seed());
+      let failSave!: () => void;
+      h.gate = new Promise<void>((resolve) => (failSave = resolve));
+      h.failBody = true;
+      await type(first.editor, "[D]");
+      first.view.unmount();
+      await waitFor(() => expect(h.attempts).toContain("start.[D]"));
+      const second = openDetail(row());
+      let finishRead!: () => void;
+      h.readGate = new Promise<void>((resolve) => (finishRead = resolve));
+      // 中央が読んでから閉じた：詳細欄は読み直すまで書かない。
+      const claim = claimCenterBody("chronicle-event", EVENT_ID);
+      act(() => claim.takeOver());
+      act(() => claim.release());
+
+      const toasts = h.toasts.length;
+      await act(async () => failSave());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts));
+      h.gate = null;
+      h.failBody = false;
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 80)));
+      expect(saved()).toBe("start.");
+      expect(detailEditor(second.view).state.doc.textContent).toBe("start.");
+      h.readGate = null;
+      await act(async () => finishRead());
+      await act(async () => new Promise((resolve) => setTimeout(resolve, 80)));
+      expect(saved()).toBe("start.");
+      second.view.unmount();
+
+      const third = openDetail(row());
+      await waitDetail(third.view, "start.[D]");
+      await waitFor(() => expect(saved()).toBe("start.[D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it("戻した欄を外した後に保存先が変わると書かず、知らせは既存の日本語の文", async () => {
+      await leaveFailedDraft(seed());
+      h.failBody = true;
+      let toasts = h.toasts.length;
+      const reopened = openDetail(row());
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      toasts = h.toasts.length;
+      reopened.view.unmount();
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      h.failBody = false;
+      changeOutside("outside.");
+      h.toasts.length = 0;
+
+      await act(async () => {
+        await flushAllAutoSaves().catch(() => {});
+      });
+
+      expect(saved()).toBe("outside.");
+      expect(h.toasts).toContain(i18next.t("codex.detail.editConflict"));
+      expect(h.toasts.join()).not.toContain("detached");
+      // 下書きは残り、開き直すと欄に出て帯で選べる。
+      const third = openDetail(row());
+      await waitDetail(third.view, "start.[D]");
+      await waitFor(() => expect(keepButton(third.view)).not.toBeNull());
     });
   },
 );
