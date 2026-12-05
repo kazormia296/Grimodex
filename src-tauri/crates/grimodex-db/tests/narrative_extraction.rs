@@ -3738,7 +3738,7 @@ fn current_chronicle_rejects_proposals_sharing_one_event_id() {
     assert!(
         error
             .to_string()
-            .contains("two Proposals of the ProposalSet share one eventId"),
+            .contains("shares its eventId"),
         "unexpected rejection: {error:#}"
     );
 }
@@ -3796,6 +3796,214 @@ fn current_chronicle_does_not_count_missing_event_ids_as_shared() {
     );
     narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
         .expect("siblings without eventId do not share one");
+}
+
+fn apply_prepared_payload(plan: &PrepareCommitPayload, prepared: &Value) -> ApplyCommitPayload {
+    ApplyCommitPayload {
+        project_id: plan.project_id.clone(),
+        prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().to_string(),
+        request_id: plan.request_id.clone(),
+        session_id: plan.session_id.clone(),
+        expected_version: prepared["version"].as_i64(),
+    }
+}
+
+#[test]
+fn current_chronicle_applies_a_proposal_when_only_its_siblings_share_an_event_id() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run_id = "run-current-sibling-twins";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payloads = [
+        event_create_payload("event-alone", "Departure", "scene-1", 0),
+        event_create_payload("event-twin", "Arrival", "scene-1", 0),
+        event_create_payload("event-twin", "Return", "scene-1", 0),
+    ];
+    let mut pairs = seed_current_chronicle_proposals(&db, run_id, &set_id, &payloads);
+    seal_run_as_current_chronicle(&db, run_id);
+    decide_current_chronicle_proposal(&db, run_id, &mut pairs[0], &payloads[0], "approved");
+    enable_manual_apply(&db);
+
+    let plan = build_prepare(
+        "req-sibling-twins",
+        "ignored",
+        &set_id,
+        run_id,
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
+    );
+    narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
+        .expect("a collision between other Proposals must not stop this one");
+}
+
+#[test]
+fn current_chronicle_apply_rejects_an_event_id_a_sibling_takes_after_prepare() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run_id = "run-current-taken-event-id";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payloads = [
+        event_create_payload("42", "Departure", "scene-1", 0),
+        event_create_payload("event-sibling", "Arrival", "scene-1", 0),
+    ];
+    let mut pairs = seed_current_chronicle_proposals(&db, run_id, &set_id, &payloads);
+    seal_run_as_current_chronicle(&db, run_id);
+    decide_current_chronicle_proposal(&db, run_id, &mut pairs[0], &payloads[0], "approved");
+    enable_manual_apply(&db);
+
+    let plan = build_prepare(
+        "req-taken-event-id",
+        "ignored",
+        &set_id,
+        run_id,
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
+    );
+    let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, plan.clone())
+        .expect("prepare while the ids differ");
+    // A number compares equal to the TEXT Event id in the relation index.
+    let mut taken =
+        current_chronicle_plan_proposal_with_disclosure_secret(&payloads[1], json!(false));
+    taken["eventId"] = json!(42);
+    narrative_extraction::narrative_extraction_append_revision(
+        &db,
+        AppendRevisionPayload {
+            run_id: run_id.to_string(),
+            project_id: "project-1".to_string(),
+            proposal_id: pairs[1].0.clone(),
+            payload_json: taken,
+            reconciliation_envelope: Some(current_chronicle_envelope(
+                run_id,
+                &format!("{run_id}-task"),
+                &payloads[1],
+            )),
+            inherit_reconciliation_envelope: None,
+            expected_current_revision_id: pairs[1].1.clone(),
+            created_by: Some("test".to_string()),
+        },
+    )
+    .expect("revise the sibling onto the selected eventId");
+
+    let error = narrative_extraction::narrative_extraction_apply_commit(
+        &db,
+        apply_prepared_payload(&plan, &prepared),
+    )
+    .expect_err("Apply must recheck the selected eventId");
+    assert!(
+        error.to_string().contains("shares its eventId"),
+        "unexpected rejection: {error:#}"
+    );
+    let status: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row("SELECT status FROM narrative_apply_commits", [], |row| {
+                row.get(0)
+            })?)
+        })
+        .expect("read the rejected Commit status");
+    assert_eq!(status, "invalidated");
+}
+
+#[test]
+fn current_chronicle_apply_ignores_an_unrelated_event_added_after_prepare() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    db.execute(
+        "INSERT INTO events (id, project_id, title, ordinal, version)
+         VALUES ('event-tail', 'project-1', 'Existing tail', 'b0', 0)",
+        &[],
+        "run",
+    )
+    .expect("seed the tail Event");
+    let run_id = "run-current-unrelated-drift";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payload = event_create_payload("event-new", "Departure", "scene-1", 0);
+    let mut pairs =
+        seed_current_chronicle_proposals(&db, run_id, &set_id, std::slice::from_ref(&payload));
+    seal_run_as_current_chronicle(&db, run_id);
+    decide_current_chronicle_proposal(&db, run_id, &mut pairs[0], &payload, "approved");
+    enable_manual_apply(&db);
+
+    let mut plan = build_prepare(
+        "req-unrelated-drift",
+        "ignored",
+        &set_id,
+        run_id,
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), payload)],
+    );
+    plan.expected_tail_ordinal = Some("b0".to_string());
+    let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, plan.clone())
+        .expect("prepare against the live tail");
+    // Sorts before the tail, so only the catalog changes.
+    insert_current_chronicle_catalog_event(&db, "event-unrelated", "Unrelated");
+
+    let applied = narrative_extraction::narrative_extraction_apply_commit(
+        &db,
+        apply_prepared_payload(&plan, &prepared),
+    )
+    .expect("catalog drift alone no longer stops Apply");
+    assert_eq!(applied["status"], "applied");
+}
+
+#[test]
+fn current_chronicle_apply_rejects_a_target_whose_approval_was_withdrawn_after_prepare() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run_id = "run-current-withdrawn-after-prepare";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payloads = [
+        event_create_payload("event-withdrawn", "Departure", "scene-1", 0),
+        event_create_payload("event-untouched", "Arrival", "scene-1", 0),
+    ];
+    let mut pairs = seed_current_chronicle_proposals(&db, run_id, &set_id, &payloads);
+    seal_run_as_current_chronicle(&db, run_id);
+    decide_current_chronicle_proposal(&db, run_id, &mut pairs[0], &payloads[0], "approved");
+    enable_manual_apply(&db);
+
+    let prepare = build_prepare(
+        "req-current-withdrawn",
+        "ignored",
+        &set_id,
+        run_id,
+        vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
+    );
+    let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, prepare.clone())
+        .expect("prepare the approved target");
+    decide_proposal(&db, run_id, &pairs[0], "rejected");
+
+    let error = narrative_extraction::narrative_extraction_apply_commit(
+        &db,
+        ApplyCommitPayload {
+            project_id: "project-1".to_string(),
+            prepared_commit_id: prepared["preparedCommitId"].as_str().unwrap().to_string(),
+            request_id: prepare.request_id,
+            session_id: prepare.session_id,
+            expected_version: prepared["version"].as_i64(),
+        },
+    )
+    .expect_err("Apply must recheck the target's own approval");
+    assert!(
+        error
+            .to_string()
+            .contains("NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE"),
+        "unexpected rejection: {error:#}"
+    );
+    let (event_count, application_count, commit_status): (i64, i64, String) = db
+        .with_conn(|conn| {
+            Ok((
+                conn.query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))?,
+                conn.query_row(
+                    "SELECT COUNT(*) FROM narrative_proposal_applications",
+                    [],
+                    |row| row.get(0),
+                )?,
+                conn.query_row(
+                    "SELECT status FROM narrative_apply_commits WHERE id = ?1",
+                    [&prepared["preparedCommitId"].as_str().unwrap()],
+                    |row| row.get(0),
+                )?,
+            ))
+        })
+        .expect("read rejected Apply state");
+    assert_eq!((event_count, application_count), (0, 0));
+    assert_eq!(commit_status, "invalidated");
 }
 
 fn seed_current_live_duplicate_plan(db: &Database) -> PrepareCommitPayload {

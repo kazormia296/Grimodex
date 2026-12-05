@@ -2570,27 +2570,26 @@ fn validate_current_chronicle_apply_review(
         "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: sealed plan match roster differs from the durable ProposalSet"
     );
     // Per-proposal Apply can create one of two Proposals that share an eventId,
-    // and the relation index would then attach that Event to both.
-    // A revision without an eventId names no Event, so NULLs are not shared.
-    let shared_event_id: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM (
-                SELECT CASE WHEN json_valid(revision.payload_json)
-                            THEN json_extract(revision.payload_json, '$.eventId') END AS named_event
+    // and the relation index would then attach that Event to both. Only a
+    // selected Proposal matters. TEXT matches how the index joins `events.id`,
+    // and a NULL (no eventId) never equals another.
+    let sharing_event_id: BTreeSet<String> = conn
+        .prepare(
+            "WITH named AS (
+                SELECT proposal.id AS proposal_id,
+                       CAST(CASE WHEN json_valid(revision.payload_json)
+                                 THEN json_extract(revision.payload_json, '$.eventId')
+                            END AS TEXT) AS named_event
                   FROM narrative_proposals proposal
                   JOIN narrative_proposal_revisions revision
                     ON revision.id = proposal.current_revision_id
                  WHERE proposal.proposal_set_id = ?1)
-             WHERE named_event IS NOT NULL
-             GROUP BY named_event
-            HAVING COUNT(*) > 1)",
-        params![ctx.proposal_set_id],
-        |row| row.get(0),
-    )?;
-    anyhow::ensure!(
-        !shared_event_id,
-        "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: two Proposals of the ProposalSet share one eventId"
-    );
+             SELECT proposal_id FROM named
+              WHERE named_event IN (SELECT named_event FROM named
+                                     GROUP BY named_event HAVING COUNT(*) > 1)",
+        )?
+        .query_map(params![ctx.proposal_set_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut statement = conn.prepare(
         "SELECT proposal.proposal_key, proposal.status, decision.decision, decision.decision_json,
                 decision.actor_kind
@@ -2690,6 +2689,10 @@ fn validate_current_chronicle_apply_review(
             "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: current-revision probable-duplicate Proposal '{proposal_id}' requires decisionJson.probableDuplicateChoice='create-as-new' before approval"
         );
         ensure_proposal_not_applied(conn, proposal_id)?;
+        anyhow::ensure!(
+            !sharing_event_id.contains(proposal_id),
+            "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: Proposal '{proposal_id}' shares its eventId with another Proposal of the ProposalSet"
+        );
         live_titles.validate_duplicate_review(
             conn,
             proposal_id,
