@@ -128,7 +128,7 @@ describe("agentApprovalRuns", () => {
     },
   );
 
-  it("keeps the first close reason until finished clears the result", async () => {
+  it("keeps the first close reason and its result across later closes", async () => {
     const runs = setup();
     runs.hold(run, call, waitForAbort);
     const result = runs.begin(call);
@@ -136,23 +136,21 @@ describe("agentApprovalRuns", () => {
 
     runs.close(run, "stopped");
     runs.close(run, "interrupted");
+    runs.close(run, "finished");
     await expect(result).resolves.toEqual(aborted);
     expect(runs.closedState(change)).toBe("cancelled");
-
-    runs.close(run, "finished");
-    expect(runs.closedState(change)).toBeUndefined();
   });
 
-  it("does not restore a result when finished arrives before a pending call settles", async () => {
+  it("keeps a recorded result when the run later finishes", async () => {
     const runs = setup();
-    runs.hold(run, call, waitForAbort);
+    runs.hold(run, call, async () => ({ kind: "timeout" }));
     const result = runs.begin(call);
     runs.opened({ ...call, interactionId: change.interactionId });
-    runs.close(run, "stopped");
-    runs.close(run, "finished");
+    await expect(result).resolves.toEqual({ kind: "timeout" });
 
-    await expect(result).resolves.toEqual(aborted);
-    expect(runs.closedState(change)).toBeUndefined();
+    runs.close(run, "finished");
+    runs.close(run, "stopped");
+    expect(runs.closedState(change)).toBe("suspended");
   });
 
   it("refuses a duplicate hold and begin, and isolates calls by sender", async () => {

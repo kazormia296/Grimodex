@@ -67,7 +67,6 @@ function resultState(
   result: AgentApprovalBeginResult,
   reason: AgentApprovalRunCloseReason | undefined,
 ): AgentApprovalClosedState | undefined {
-  if (reason === "finished") return undefined;
   switch (result.kind) {
     case "approved":
     case "rejected":
@@ -125,15 +124,9 @@ export function createAgentApprovalRuns(options: {
     const id = runId(key);
     const record: RunRecord = openRuns.get(id) ??
       closedRuns.get(id) ?? { key: { ...key } };
-    if (record.closeReason !== undefined) {
-      if (reason === "finished") {
-        record.closeReason = "finished";
-        delete record.latest;
-      }
-      return;
-    }
+    // 最初の理由が残る。停止の後に届く自然な終わりの通知で、結果を失わない。
+    if (record.closeReason !== undefined) return;
     record.closeReason = reason;
-    if (reason === "finished") delete record.latest;
     const { controller } = record;
     if (controller) {
       delete record.controller;
