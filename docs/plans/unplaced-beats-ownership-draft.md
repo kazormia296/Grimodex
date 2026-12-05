@@ -167,3 +167,19 @@ C の一番大きい費用は、画面ごとの保存の仕組み（`EditorPane.
 - 保存済みの block の中身は、置き場が読み込む時（`setBeats(…, "load")`）に文字へ直し、block の中の文は改行でつなぐ。DB は次に保存するまで変わらない。区切り線の後で保存されなかった文は戻らない。
 - 第 12 節の制限 4 のうち「先頭が箇条書き・引用になった欄」は起きなくなる。
 - 変えないもの：Grid の欄と preview は改行を落とす（前から。Shift+Enter でも同じ。利用者に伝えた）。AI へ渡す予定ビートの文も改行を落とし、前後の行がつながる（`extractBeatTextFromJson`、前から。利用者への問いには書いていない）。
+
+## 14. 最初の段の実装（2026-12-05、第 4 節）
+
+利用者の回答（追記 44）の「共通の最初の段」。保存の引数の受け渡しだけを変え、持ち主、保存の開始・再試行・取消し・終了は変えない。
+
+- DR-M4B-1：`persistSceneBody` は共有の置き場を読まない。`unplacedBeatsDoc`（列の値そのもの）を必須の引数にする。任意のままだと暗黙の読みが残る。
+- DR-M4B-2：置き場を読むのは editor を持つ書き手で、読む時点は今と同じ同期区間（`persistSceneBody` を呼ぶ式の中。間に `await` を置かない）。doc を取る所まで読みを上げるのは、書かれるビートが変わりうるので、この段に入れない。
+- DR-M4B-3：列の値と preview は、置き場の配列から作る今の式と同じになる。試験で固定する。
+
+| 書き手                      | 保存の入口                        | 置き場を読む所                                                             | 読みと呼び出しの間 |
+| --------------------------- | --------------------------------- | -------------------------------------------------------------------------- | ------------------ |
+| 通常の表示（editor の保存） | `coreSave` → `saveEditorDocument` | tree の分岐の `persistSceneBody` の引数（`services.readUnplacedBeatsDoc`） | `await` なし       |
+| linear の表示               | `LinearSceneBlock` の保存         | `persistSceneBody` の引数                                                  | `await` なし       |
+| AI の自動反映（画面なし）   | `autoApplyProse`                  | 置き場を読まない（DB の値、#1291）                                         | 変えない           |
+
+順の条件：追記 44 の順は Grid の直し（#1438）の後で、理由は EditorPane の衝突を避けること。#1438 が触る製品の file（`UnplacedBeatItem.tsx`、`useEditorPaneDocumentLoad.ts`、`useEditorPaneLiveSync.ts`、`useEditorPaneSceneVersionHandoff.ts`）は、この段の file と重ならないので、先に手元で進める。

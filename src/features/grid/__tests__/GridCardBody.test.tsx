@@ -6,8 +6,9 @@ const { mockEditUnplacedBeat, mockLoadBeatTextByIndex } = vi.hoisted(() => ({
   mockEditUnplacedBeat: vi.fn(),
   mockLoadBeatTextByIndex: vi.fn(),
 }));
-const { mockToastError } = vi.hoisted(() => ({
+const { mockToastError, mockToastInfo } = vi.hoisted(() => ({
   mockToastError: vi.fn(),
+  mockToastInfo: vi.fn(),
 }));
 
 vi.mock("@/features/editor/InlineSynopsisEditor", () => ({
@@ -24,7 +25,7 @@ vi.mock("@/features/editor/beat/editUnplacedBeatFromGrid", () => ({
   loadBeatTextByIndex: mockLoadBeatTextByIndex,
 }));
 vi.mock("sonner", () => ({
-  toast: { error: mockToastError },
+  toast: { error: mockToastError, info: mockToastInfo },
 }));
 
 import { GridCardBody } from "../GridCardBody";
@@ -406,6 +407,36 @@ describe("GridCardBody", () => {
     await waitFor(() => {
       expect(mockToastError).toHaveBeenCalledWith(
         "Beat を読み込めませんでした",
+      );
+    });
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(onEditingChange.mock.calls).toEqual([[true], [false]]);
+    expect(mockEditUnplacedBeat).not.toHaveBeenCalled();
+  });
+
+  it("ルビを含む Beat は Grid の欄を開かず、本文の画面で直すよう知らせる", async () => {
+    mockLoadBeatTextByIndex.mockResolvedValueOnce({
+      id: "beat-1",
+      text: "Beat A",
+      hasRuby: true,
+    });
+    const onEditingChange = vi.fn();
+    render(
+      <GridCardBody
+        nodeId="n1"
+        synopsis={null}
+        unplacedBeatPreview={JSON.stringify(["Beat A"])}
+        showSynopsis={false}
+        showBeats={true}
+        onEditingChange={onEditingChange}
+      />,
+    );
+
+    fireEvent.doubleClick(screen.getByText("Beat A"));
+
+    await waitFor(() => {
+      expect(mockToastInfo).toHaveBeenCalledWith(
+        "ルビを含む Beat は、本文の画面で直してください",
       );
     });
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();

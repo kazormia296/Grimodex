@@ -1579,7 +1579,7 @@ describe("読み直しと版の組", () => {
   );
 
   it(
-    "失敗した Phase の要約が残る間は本文の保存も拒否され、タブを移り直すと書ける",
+    "失敗した Phase の要約が残る間は本文の保存も拒否され、タブを移り直すと下書きが戻り、帯で選ぶと書ける",
     async () => {
       const s = await narrowWithRejectedPhaseSummary();
       const toastError = vi.spyOn(toast, "error");
@@ -1593,6 +1593,17 @@ describe("読み直しと版の組", () => {
       await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
       await sleep(1500);
       await userEvent.click(s.view.getByTestId("detail-tab-details"));
+      // 拒まれた下書きは欄に戻る（問 90）。保存先が変わっているので帯で選ぶ。
+      await waitFor(() => expect(phaseSummary(s).value).toBe("S1"), SAVED);
+      await s.detailReady("phase.(D1)");
+      const reload = () =>
+        s.view.container.querySelector<HTMLButtonElement>(
+          '[data-testid="external-edit-reload"]',
+        );
+      await waitFor(() => expect(reload()).not.toBeNull(), SAVED);
+      expect(h.phase!.summaryOverride).toBe("peer");
+      expect(textOf(h.phase!.contentOverride)).toBe("phase.");
+      await userEvent.click(reload()!);
       await waitFor(() => expect(phaseSummary(s).value).toBe("peer"), SAVED);
       await s.detailReady("phase.");
       await s.typeAtEnd(s.detail()!, "(D2)");
