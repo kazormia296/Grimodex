@@ -10,6 +10,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 
 use super::MigrationSupervisorError;
@@ -27,25 +28,38 @@ impl LiveDbWatch {
     /// Refuses at once when another connection is attached, then stays attached
     /// itself so that later commits can be told apart.
     pub(crate) fn start(db_path: &Path) -> Result<Self, MigrationSupervisorError> {
-        Self::start_waiting(db_path, WAIT_FOR_OTHERS)
+        Self::start_waiting(db_path, WAIT_FOR_OTHERS, false)
     }
 
-    /// Like [`Self::start`], but `Ok(None)` when SQLite cannot read the file at
-    /// all. A damaged workspace has to stay restorable, and nothing can be
-    /// learned about who else has such a file open.
-    pub(crate) fn start_if_readable(
+    /// Like [`Self::start`], for restoring over a workspace that may be
+    /// damaged. `Ok(None)` when SQLite cannot read the file at all: it has to
+    /// stay restorable, and nothing can be learned about who else has it open.
+    /// Closing these connections leaves the WAL as it is, because a damaged
+    /// image is copied for safekeeping only after this check.
+    pub(crate) fn start_for_restore(
         db_path: &Path,
     ) -> Result<Option<Self>, MigrationSupervisorError> {
-        match Self::start(db_path) {
+        match Self::start_waiting(db_path, WAIT_FOR_OTHERS, true) {
             Ok(watch) => Ok(Some(watch)),
             Err(error) if unreadable(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    fn start_waiting(db_path: &Path, wait: Duration) -> Result<Self, MigrationSupervisorError> {
-        drop(lock_exclusively(open(db_path, wait)?)?);
-        let connection = open(db_path, wait)?;
+    fn start_waiting(
+        db_path: &Path,
+        wait: Duration,
+        keep_wal: bool,
+    ) -> Result<Self, MigrationSupervisorError> {
+        let attach = || -> Result<Connection, MigrationSupervisorError> {
+            let connection = open(db_path, wait)?;
+            if keep_wal {
+                connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+            }
+            Ok(connection)
+        };
+        drop(lock_exclusively(attach()?)?);
+        let connection = attach()?;
         // `data_version` only reports commits made after this connection
         // attached, so read something before taking the baseline.
         connection
@@ -72,25 +86,18 @@ impl LiveDbWatch {
     /// While it is held, do not open the database file by other means: closing
     /// any other handle would release SQLite's POSIX locks.
     pub(crate) fn lock_for_replacement(self) -> Result<Connection, MigrationSupervisorError> {
-        let connection = self.lock_unchanged()?;
-        checkpoint_truncate(&connection)?;
-        Ok(connection)
-    }
-
-    /// [`Self::lock_for_replacement`] without writing the WAL back, for a
-    /// damaged image that is kept as it is.
-    pub(crate) fn lock_unchanged(self) -> Result<Connection, MigrationSupervisorError> {
         self.connection.busy_timeout(self.wait)?;
         let connection = lock_exclusively(self.connection)?;
         if data_version(&connection)? != self.data_version {
             return Err(MigrationSupervisorError::DatabaseInUse);
         }
+        checkpoint_truncate(&connection)?;
         Ok(connection)
     }
 }
 
 /// SQLite cannot read the file: it is damaged or not a database.
-pub(crate) fn unreadable(error: &MigrationSupervisorError) -> bool {
+fn unreadable(error: &MigrationSupervisorError) -> bool {
     matches!(
         error,
         MigrationSupervisorError::Sqlite(error)
@@ -174,7 +181,7 @@ mod tests {
     }
 
     fn start(path: &Path) -> Result<LiveDbWatch, MigrationSupervisorError> {
-        LiveDbWatch::start_waiting(path, NO_WAIT)
+        LiveDbWatch::start_waiting(path, NO_WAIT, false)
     }
 
     fn assert_in_use<T>(result: Result<T, MigrationSupervisorError>) {
@@ -282,7 +289,7 @@ mod tests {
         )
         .expect("write garbage");
 
-        assert!(LiveDbWatch::start_if_readable(&path)
+        assert!(LiveDbWatch::start_for_restore(&path)
             .expect("a damaged file must not block")
             .is_none());
         std::fs::remove_dir_all(root).ok();

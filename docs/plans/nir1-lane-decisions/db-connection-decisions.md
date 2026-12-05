@@ -1078,16 +1078,18 @@ S3 の 3 回目の確認（記録は `fusion-eval-data/db-stage1-pr3-2026-11-15/
 
 ### 判断
 
-1. 通常の復元と Safe Mode の復元が共通で通る `install_staged_workspace_db` で、移行と同じ `LiveDbWatch` を使う。① 排他の lease の後、安全用の複製の前に、ほかの接続がないことを確かめる。② 差し替えの直前に排他に上げ、`data_version` が変わっていないことを確かめる。読める DB はここで WAL を本体へ書き戻し、forensic の扱いの DB は書き戻さない。
-2. 差し替え前の live の digest は、排他の lock を持ったまま取り、開いた handle は lock を手放すまで閉じない（ほかの handle を閉じると SQLite の POSIX lock が外れる）。`abort_install` に進む前と Windows の差し替えの前には lock を手放す。
+1. 通常の復元と Safe Mode の復元が共通で通る `install_staged_workspace_db` で、移行と同じ `LiveDbWatch` を使う。① 排他の lease の後、安全用の複製の前に、ほかの接続がないことを確かめる。② 読める DB は、差し替えの直前に排他に上げ、`data_version` が変わっていないことを確かめて、WAL を本体へ書き戻す。復元で開く見張りの接続は、閉じる時には書き戻さない（`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`）。壊れた DB は、控える前の file を変えないため。
+   - 壊れていると確かめて file をそのまま控える（forensic）場合は、控える直前に見張りを手放す（file を直接開くと POSIX lock が外れるため）。この場合の確認は ① だけになる（残る制限）。
+2. 読める DB の差し替え前の digest は、排他の lock を持ったまま取り、開いた handle は lock を手放すまで閉じない（ほかの handle を閉じると SQLite の POSIX lock が外れる）。`abort_install` に進む前と Windows の差し替えの前には lock を手放す。
 3. SQLite が読めない DB（`SQLITE_NOTADB`・`SQLITE_CORRUPT`）は、今まで通り復元する。壊れた作品を戻せなくしないための技術判断で、この場合はほかの接続の有無を確かめない（残る制限）。
 4. 使われていて断った結果は、`reasonCode: "restore-database-in-use"` を載せる（lease の時間切れも同じ）。画面は既存の `workspace.leaseTimeoutHint` を足し、文言は足さない。権限を開き直した結果は画面が読み込み直されるので、案内は `sessionStorage` に置いて次の起動で 1 回だけ出す。
 
 ### 接続と信頼境界
 
-見張りの接続は読み取りと checkpoint だけを行う。新しい thread・subprocess・送信先は無い。`sessionStorage` に置くのは、画面に出す固定の文言だけ。
+見張りの接続は読み取りと checkpoint と排他の lock だけを行う。新しい thread・subprocess・送信先は無い。`sessionStorage` に置くのは、画面に出す固定の文言だけ。
 
 ### 範囲
 
 - 差し替えに失敗した後の巻き戻しの差し替えは変えない（直前に自分で置いた image の digest の照合がある）。
 - 確かめられる接続の範囲は、移行の節と同じ。
+- 断る場合も、その前に作る通常の復元の安全 backup（gzip）は残る。

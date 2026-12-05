@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::{AppError, AppResult};
-use crate::migration_supervisor::live_db_watch::{self, LiveDbWatch};
+use crate::migration_supervisor::live_db_watch::LiveDbWatch;
 use crate::narrative_extraction::ensure_restore_epochs_for_workspace;
 use crate::open::{claim_workspace_maintenance_exclusive, SwitchingGuard};
 use crate::state::{ActiveWorkspace, PinnedWorkspaceDb, WorkspaceAuthority, WorkspaceState};
@@ -476,6 +476,17 @@ pub fn create_persistent_live_safety_artifact(
     workspace: &Path,
     db_path: &Path,
 ) -> AppResult<LiveSafetyArtifact> {
+    live_safety_artifact(workspace, db_path, || {})
+}
+
+/// [`create_persistent_live_safety_artifact`] for a caller that holds SQLite
+/// locks on the live file: `before_raw_copy` runs before the files of a damaged
+/// image are opened directly, which would drop those locks.
+fn live_safety_artifact(
+    workspace: &Path,
+    db_path: &Path,
+    before_raw_copy: impl FnOnce(),
+) -> AppResult<LiveSafetyArtifact> {
     let backups_dir = workspace.join("backups");
     std::fs::create_dir_all(&backups_dir).map_err(anyhow::Error::from)?;
     let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%3f");
@@ -504,6 +515,7 @@ pub fn create_persistent_live_safety_artifact(
             );
             let dir = backups_dir.join(format!("grimodex-pre-restore-{stamp}.forensic"));
             std::fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
+            before_raw_copy();
             copy_raw_sqlite_forensic_bundle(db_path, &dir)?;
             Ok(LiveSafetyArtifact::ForensicBundle { dir })
         }
@@ -815,8 +827,8 @@ pub fn install_staged_workspace_db(
     // Replacing the file would leave every other connection working on the old
     // one, so refuse while somebody else uses the live database. The workspace
     // lease above does not cover released builds or other SQLite clients.
-    let live_watch = if live_exists {
-        match LiveDbWatch::start_if_readable(&db_path) {
+    let mut live_watch = if live_exists {
+        match LiveDbWatch::start_for_restore(&db_path) {
             Ok(watch) => watch,
             Err(error) => {
                 drop(exclusive_lease);
@@ -835,7 +847,7 @@ pub fn install_staged_workspace_db(
 
     // 2) Persistent WAL-preserving safety artifact (retained after success).
     let safety_artifact = if live_exists {
-        match create_persistent_live_safety_artifact(ws_path, &db_path) {
+        match live_safety_artifact(ws_path, &db_path, || drop(live_watch.take())) {
             Ok(artifact) => Some(artifact),
             Err(error) => {
                 drop(exclusive_lease);
@@ -943,19 +955,16 @@ pub fn install_staged_workspace_db(
         }
     }
 
-    // 5) Take the live image exclusively. A readable one has its WAL written
-    // back into the main file; a forensic one is left as it is.
-    let logical_live = matches!(
-        safety_artifact.as_ref(),
-        Some(LiveSafetyArtifact::LogicalDb { .. })
-    );
+    // 5) Take a readable live image exclusively and write its WAL back into
+    // the main file. A damaged image was copied raw, after the watch was let
+    // go, so only the check at the start covers it.
     let held = match live_watch {
-        Some(watch) if logical_live => watch.lock_for_replacement().map(Some),
-        Some(watch) => match watch.lock_unchanged() {
-            Err(error) if live_db_watch::unreadable(&error) => Ok(None),
-            locked => locked.map(Some),
-        },
-        None if logical_live => {
+        Some(watch) => watch.lock_for_replacement().map(Some),
+        None if matches!(
+            safety_artifact.as_ref(),
+            Some(LiveSafetyArtifact::LogicalDb { .. })
+        ) =>
+        {
             crate::migration_supervisor::seal_sqlite_image(&db_path).map(|()| None)
         }
         None => Ok(None),
@@ -2771,7 +2780,7 @@ mod tests {
         );
         assert_eq!(marker(&state), "v2");
         assert!(!state.switching.load(Ordering::SeqCst));
-        // Refused before any safety image of the live database was made.
+        // Refused before the mandatory safety copy was made.
         let safety: Vec<_> = std::fs::read_dir(dir.join("backups"))
             .expect("read backups")
             .flatten()
