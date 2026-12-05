@@ -579,6 +579,10 @@ owner は各 renderer の recorder（queue と予約）。束縛の有効・無�
   （コードと `workspaceLifecycleProjection.test.ts`）。隔離した Xvfb の実機（外への通信なし）でも、別窓を
   1 枚開くと主窓が launcher へ移ることを確かめた（2026-12-06）。#600 からの挙動で、本 DR では変えず、
   DR-JF-14 で扱う。
+- 番号の取得の口は maintenance の束縛の gate（`binding_for_authority`）を通る。開く処理は成功すると
+  `workspace:opened` を送る前に同じ gate を新しい authority で引く（`finish_workspace_open_success` の
+  `reopen_narrative_maintenance_admission`）。世代は authority の ID が変わった時だけ替わるので、画面の
+  取得は世代を回さず、DR-JF-11 の判断に影響しない（コードで確認）。
 
 ### 判断
 
