@@ -115,11 +115,13 @@ Catalog drift" half of the row above no longer applies. Native instead re-checks
 the title of each selected Proposal's current Revision against the current
 Events, inside the same transaction and before any domain DML, and fails closed
 on a match unless the latest Decision on that Revision is a Human approval that
-chose to create a new Event. A replay of an already applied request returns its
-recorded result without re-checking. A rejected Apply marks the prepared Commit
-`invalidated` in a separate transaction. Task claim and finish, resume discovery
-and Redo keep the drift rejection, and Workspace replacement is unchanged. The
-candidate ledger below predates this amendment.
+chose to create a new Event. A replayed request (a repeated Prepare, or an Apply
+that already succeeded) returns its recorded result without re-checking; the
+first Apply of a prepared Commit re-checks again. An Apply rejected by this
+re-check marks the prepared Commit `invalidated` in a separate transaction. Task
+claim and finish, resume discovery and Redo keep the drift rejection, and
+Workspace replacement is unchanged. The candidate ledger below predates this
+amendment.
 
 ## Candidate validation ledger
 

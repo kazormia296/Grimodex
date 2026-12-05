@@ -3831,8 +3831,14 @@ fn current_chronicle_applies_a_proposal_when_only_its_siblings_share_an_event_id
         run_id,
         vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
     );
-    narrative_extraction::narrative_extraction_prepare_commit(&db, plan)
+    let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, plan.clone())
         .expect("a collision between other Proposals must not stop this one");
+    let applied = narrative_extraction::narrative_extraction_apply_commit(
+        &db,
+        apply_prepared_payload(&plan, &prepared),
+    )
+    .expect("Apply must also ignore the collision between other Proposals");
+    assert_eq!(applied["status"], "applied");
 }
 
 #[test]
@@ -3907,7 +3913,7 @@ fn current_chronicle_apply_ignores_an_unrelated_event_added_after_prepare() {
     insert_scene(&db, "scene-1", 0);
     db.execute(
         "INSERT INTO events (id, project_id, title, ordinal, version)
-         VALUES ('event-tail', 'project-1', 'Existing tail', 'b0', 0)",
+         VALUES ('event-tail', 'project-1', 'Existing tail', 'a1', 0)",
         &[],
         "run",
     )
@@ -3928,7 +3934,7 @@ fn current_chronicle_apply_ignores_an_unrelated_event_added_after_prepare() {
         run_id,
         vec![(pairs[0].0.clone(), pairs[0].1.clone(), payload)],
     );
-    plan.expected_tail_ordinal = Some("b0".to_string());
+    plan.expected_tail_ordinal = Some("a1".to_string());
     let prepared = narrative_extraction::narrative_extraction_prepare_commit(&db, plan.clone())
         .expect("prepare against the live tail");
     // Sorts before the tail, so only the catalog changes.
