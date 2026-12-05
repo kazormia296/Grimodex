@@ -12223,7 +12223,7 @@ SOFTWARE.
 ```
 </details>
 
-### cross-spawn (7.1.0)
+### cross-spawn (7.1.2)
 
 - License: MIT
 - Repository: git@github.com:moxystudio/node-cross-spawn
