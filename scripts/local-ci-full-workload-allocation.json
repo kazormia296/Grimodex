@@ -1,6 +1,6 @@
 {
   "version": "full-workload-allocation/1",
-  "registryDigest": "sha256:4d7594c626640f164dc840cad20470fd87279bc248c98bcd3271537a0a316b2b",
+  "registryDigest": "sha256:6923280d0adcc901cdbe6d41b8b570def690c93a4b25efe1b0dd6d32de7a8669",
   "maxParallelTasks": 1,
   "sources": [
     {
@@ -9,7 +9,7 @@
     },
     {
       "path": "scripts/local-ci-registry.json",
-      "sha256": "466bb0483e84a7306736da8898c2c356523ea935f66497daef44e33260c97191"
+      "sha256": "cf6bd02e5b8f827b154c3559349bd08aecb70a44bee9f6d48b73bec322919cad"
     },
     {
       "path": "scripts/local-ci-full-admission.mjs",
