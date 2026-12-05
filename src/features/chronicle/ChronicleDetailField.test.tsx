@@ -20,7 +20,11 @@ vi.mock("@/features/codex/components/CodexContentEditor", () => ({
 }));
 
 vi.mock("@/features/editor/tabStore", () => ({
-  useTabStore: { getState: () => ({ openChronicleEventTab: vi.fn() }) },
+  useTabStore: {
+    getState: () => ({ openChronicleEventTab: vi.fn() }),
+    // 欄は、タブを開く操作の記録（watchOpenedTabs）を始める。
+    subscribe: () => () => {},
+  },
 }));
 
 const autoSaveHarness = vi.hoisted(() => ({
@@ -46,18 +50,19 @@ vi.mock("@/hooks/useAutoSave", () => ({
       resume: autoSaveHarness.resume,
       flush: autoSaveHarness.flush,
       setDelay: vi.fn(),
+      status: () => "clean" as const,
     };
   },
 }));
 
-vi.mock("./version", () => ({
-  getEventVersion: vi.fn(),
+vi.mock("./api", () => ({
+  getEvent: vi.fn(),
 }));
 
-import { getEventVersion } from "./version";
+import { getEvent } from "./api";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 
-const mockGetEventVersion = vi.mocked(getEventVersion);
+const mockGetEvent = vi.mocked(getEvent);
 
 function eventRow(): EventRow {
   return {
@@ -95,7 +100,7 @@ describe("ChronicleDetailField (label association)", () => {
     autoSaveHarness.resume.mockClear();
     autoSaveHarness.flush.mockClear();
     autoSaveHarness.flush.mockResolvedValue(undefined);
-    mockGetEventVersion.mockReset();
+    mockGetEvent.mockReset();
     useExternalWriteStore.getState().clear();
   });
 
@@ -156,7 +161,7 @@ describe("ChronicleDetailField (label association)", () => {
   });
 
   it("detail が clean の Keep は外部 detail を書き戻さず aggregate version だけ進める", async () => {
-    mockGetEventVersion.mockResolvedValue(7);
+    mockGetEvent.mockResolvedValue({ ...eventRow(), version: 7 });
     const onPatchDetail = vi.fn().mockResolvedValue({ version: 8 });
     const onResolveExternalVersion = vi.fn();
     const event = eventRow();

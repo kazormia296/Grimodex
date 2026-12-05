@@ -25,7 +25,11 @@ import type { Snippet } from "@/features/snippets/api";
 import { snippets } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  __resetAnnouncerForTest,
+  getAnnouncerState,
+} from "@/lib/a11y/announcer";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -134,6 +138,7 @@ function seed() {
   h.saves.length = 0;
   h.editors.length = 0;
   h.toasts.length = 0;
+  __resetAnnouncerForTest();
   h.failBody = false;
   h.failTitle = false;
   useSnippetStore.setState({
@@ -323,6 +328,66 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     pane.unmount();
   });
 
+  it("外れた詳細欄の失敗下書きを再保存してから中央を開く", async () => {
+    const detail = await openDetail();
+    h.failBody = true;
+    await type(detailEditor(detail), "[D]");
+    detail.unmount();
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+    expect(savedText()).toBe("start.");
+    h.failBody = false;
+
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.[D]");
+    expect(savedText()).toBe("start.[D]");
+    await type(editor()!, "[E]");
+    await saveCentral(SNIPPET_ID);
+    await waitFor(() => expect(savedText()).toBe("start.[D][E]"));
+    pane.unmount();
+  });
+
+  it("失敗が続く間は中央を開かず通知し、回復の読み上げもしない", async () => {
+    const detail = await openDetail();
+    h.failBody = true;
+    await type(detailEditor(detail), "[D]");
+    detail.unmount();
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+    const { pane, editor } = openCentral();
+    await waitFor(() =>
+      expect(h.toasts).toContain(
+        i18next.t("codex.detail.centerOpenSaveFailed"),
+      ),
+    );
+    expect(editor()?.state.doc.textContent ?? "").toBe("");
+    expect(getAnnouncerState().polite).not.toContain(
+      i18next.t("autoSave.recovered"),
+    );
+    expect(savedText()).toBe("start.");
+    pane.unmount();
+  });
+
+  it("欄が外れた後の全 flush は、本文と題の下書きを保存する", async () => {
+    const detail = await openDetail();
+    h.failBody = true;
+    h.failTitle = true;
+    await type(detailEditor(detail), "[D]");
+    const title = detail.container.querySelector(
+      '[data-testid="snippet-detail-title"]',
+    ) as HTMLInputElement;
+    fireEvent.change(title, { target: { value: "renamed" } });
+    detail.unmount();
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+    expect(savedText()).toBe("start.");
+    expect(h.row!.title).toBe("same snippet");
+
+    h.failBody = false;
+    h.failTitle = false;
+    await act(async () => flushAllAutoSaves());
+    expect(savedText()).toBe("start.[D]");
+    expect(h.row!.title).toBe("renamed");
+  });
+
   it.each([
     ["一覧にある", true],
     // 検索や絞り込みで、断片パネルの一覧に無い。
@@ -370,6 +435,23 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     view.container.querySelector(
       '[data-testid="snippet-detail-title"]',
     ) as HTMLInputElement;
+
+  it("題だけの失敗した下書きは、中央を塞がない", async () => {
+    const detail = await openDetail();
+    h.failTitle = true;
+    fireEvent.change(titleInput(detail), { target: { value: "renamed" } });
+    detail.unmount();
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.");
+
+    expect(h.toasts).not.toContain(
+      i18next.t("codex.detail.centerOpenSaveFailed"),
+    );
+    h.failTitle = false;
+    pane.unmount();
+  });
 
   it("題だけの保存の失敗では、中央を開くのを止めない", async () => {
     const detail = await openDetail();

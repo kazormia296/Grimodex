@@ -1,6 +1,6 @@
 {
   "version": "full-workload-allocation/1",
-  "registryDigest": "sha256:4d7594c626640f164dc840cad20470fd87279bc248c98bcd3271537a0a316b2b",
+  "registryDigest": "sha256:6923280d0adcc901cdbe6d41b8b570def690c93a4b25efe1b0dd6d32de7a8669",
   "maxParallelTasks": 1,
   "sources": [
     {
@@ -9,7 +9,7 @@
     },
     {
       "path": "scripts/local-ci-registry.json",
-      "sha256": "466bb0483e84a7306736da8898c2c356523ea935f66497daef44e33260c97191"
+      "sha256": "cf6bd02e5b8f827b154c3559349bd08aecb70a44bee9f6d48b73bec322919cad"
     },
     {
       "path": "scripts/local-ci-full-admission.mjs",
@@ -41,11 +41,11 @@
     },
     {
       "path": "package.json",
-      "sha256": "270e52e1a882c69a6d9e5a85083844746732a4d08350021684927f383ad8f572"
+      "sha256": "9fb0b71cd1541c91f8a5a9e2ebd7b093280095a39444ad105bdf80e1f5f38b68"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "b3d2bc8e10c9b137b5a355c7c5091f88c67c5150f7d9990ba117588d378ad63d"
+      "sha256": "5a8f924900186bf028179e75ae18c03f92c00c88b31cb32fc01304e5d75cc202"
     },
     {
       "path": "src-tauri/Cargo.toml",

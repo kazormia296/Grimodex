@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useRef } from "react";
-import { flushAutoSavesForEntity } from "@/hooks/useAutoSave";
+import {
+  flushAutoSavesForEntity,
+  flushDetachedAutoSaves,
+} from "@/hooks/useAutoSave";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
   claimCenterBody,
@@ -98,18 +101,25 @@ export function useCenterBodyPaneClaims(): (
     return {
       saveDetailDrafts() {
         if (target === null) return null;
-        return (
-          saveDetailBodies(target.kind, target.id)?.then(
-            () => true,
-            (error: unknown) => {
-              debugLog.warn(
-                "CenterBodyClaims",
-                "detail body save failed",
-                errorDetail(error),
-              );
-              return false;
-            },
-          ) ?? null
+        const registeredSave = saveDetailBodies(target.kind, target.id);
+        const detachedSave = flushDetachedAutoSaves(
+          `${target.kind}:${target.id}`,
+          registeredSave,
+        );
+        if (!registeredSave && !detachedSave) return null;
+        return Promise.allSettled([registeredSave, detachedSave]).then(
+          (results) => {
+            const failed = results.find(
+              (result) => result.status === "rejected",
+            );
+            if (!failed) return true;
+            debugLog.warn(
+              "CenterBodyClaims",
+              "detail body save failed",
+              errorDetail(failed.reason),
+            );
+            return false;
+          },
         );
       },
       commit() {

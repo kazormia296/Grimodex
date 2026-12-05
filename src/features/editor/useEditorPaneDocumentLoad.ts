@@ -261,7 +261,9 @@ export function useEditorPaneDocumentLoad({
               ? "codex"
               : contentType === "snippet"
                 ? "snippet"
-                : null;
+                : contentType === "chronicle_event"
+                  ? "chronicle-event"
+                  : null;
         centerBody = beginCenterBody(
           claimKind === null ? null : { kind: claimKind, id: nodeId },
         );
@@ -302,8 +304,8 @@ export function useEditorPaneDocumentLoad({
           await flush();
         }
         if (isLoadStale()) return;
-        // 中央が DB を読む前に、詳細欄の未保存の本文を保存する。codex と断片のタブ以外は
-        // ここで await しない。
+        // 中央が DB を読む前に、詳細欄の未保存の本文を保存する。codex・断片・年表のタブ
+        // 以外はここで await しない。
         const detailSave = centerBody.saveDetailDrafts();
         if (detailSave) {
           const saved = await detailSave;
