@@ -10,7 +10,10 @@ import {
   type useAutoSave,
 } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import type { DocumentKey } from "@/features/editor/document/documentKey";
+import {
+  detailDraftKey,
+  type DetailDraftSource,
+} from "@/features/editor/document/documentKey";
 import { getCodexEntry } from "../api";
 
 export type CodexTextField = "summary" | "content" | "notes";
@@ -43,7 +46,7 @@ export interface CodexDraftBase {
 
 export function createCodexDraftBase(
   entry: Texts & { id: string; projectId: string },
-  documentKey: DocumentKey,
+  documentKey: DetailDraftSource,
 ): CodexDraftBase {
   const base: CodexDraftBase = {
     saved: {
@@ -89,7 +92,7 @@ export function createCodexDraftBase(
         throw new AlreadyNotifiedSaveError(message);
       }
       useExternalWriteStore.getState().pushConflict({
-        documentKey,
+        documentKey: detailDraftKey(documentKey),
         sceneId: entry.id,
         domain: "codex",
         opType: "codex.update",

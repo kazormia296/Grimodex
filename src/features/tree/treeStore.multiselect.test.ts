@@ -163,6 +163,48 @@ describe("treeStore multi-selection", () => {
       expect(useTreeStore.getState().selectedIds).toEqual(["scene-1"]);
     });
 
+    it("中央に帯の出ない詳細欄の下書きの衝突は、場面の選択を止めない", () => {
+      const reset = () =>
+        useTreeStore.setState({
+          nodes: NODES,
+          activeSceneId: "scene-1",
+          selectedIds: ["scene-1"],
+        });
+      reset();
+      useTabStore.getState().openCodexTab("entry-1", "__base__");
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: {
+          kind: "codex",
+          id: "entry-1",
+          phaseId: null,
+          draftOnly: true,
+        },
+        sceneId: "entry-1",
+        domain: "codex",
+        opType: "update",
+        entityId: "entry-1",
+      });
+
+      useTreeStore.getState().selectNode("scene-2", false);
+      expect(useTreeStore.getState().activeSceneId).toBe("scene-2");
+      reset();
+      useTreeStore.getState().setActiveScene("scene-2");
+      expect(useTreeStore.getState().activeSceneId).toBe("scene-2");
+
+      // 中央と共有の衝突は、今までどおり止める。
+      reset();
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: { kind: "codex", id: "entry-1", phaseId: null },
+        sceneId: "entry-1",
+        domain: "codex",
+        opType: "update",
+        entityId: "entry-1",
+      });
+      useTreeStore.getState().selectNode("scene-2", false);
+      useTreeStore.getState().setActiveScene("scene-2");
+      expect(useTreeStore.getState().activeSceneId).toBe("scene-1");
+    });
+
     it("does not split Tree and Chat authority while Scene transition is blocked", () => {
       useTreeStore.setState({
         nodes: NODES,
