@@ -59,6 +59,10 @@ export type AgentApprovalBeginResult =
       readonly reason: AgentApprovalRefusalReason | "unavailable";
     };
 
+/**
+ * 承認を開いた時と、回答待ちでなくなった時に出す。配送は保証しないので、
+ * 画面は `get` で今の状態を確かめる。
+ */
 export interface AgentApprovalChangedEvent {
   readonly projectId: string;
   readonly interactionId: string;
@@ -79,7 +83,6 @@ export type AgentApprovalClosedState =
   | "rejected"
   | "superseded"
   | "cancelled"
-  | "expired"
   | "suspended";
 
 /**
@@ -87,8 +90,8 @@ export type AgentApprovalClosedState =
  * 同じ読みから作り、待ちの間は変えない。対象が変わったことは回答の時の
  * 照合で分かり、`superseded` になる。
  *
- * 決着の後は、承認か却下かを main が読めないことがある。その場合の
- * `unavailable` は通常の結果で、失敗ではない。
+ * 閉じた状態は、main が覚えている間だけ返す。覚えていなければ（再起動や
+ * 窓の再読込の後など）`unavailable`。これは通常の結果で、失敗ではない。
  */
 export type AgentApprovalGetResult =
   | {
@@ -120,7 +123,10 @@ export interface AgentApprovalAnswerRequest {
  */
 export type AgentApprovalAnswerResult = "accepted" | "unknown" | "mismatch";
 
-/** 対象や参照先。`label` は名前・題。読めない・無い場合は null。 */
+/**
+ * 対象や参照先。`label` は名前・題。読めない・無い場合は null、題が空の
+ * 項目は空の文字列。
+ */
 export interface AgentApprovalRef {
   readonly id: string;
   readonly label: string | null;
