@@ -439,6 +439,9 @@ function MountedSceneBlock({
           : {}),
         ...(context.preexistingDraft ? { preexistingDraft: true } : {}),
         writer: "editor-autosave",
+        unplacedBeatsDoc: JSON.stringify(
+          useUnplacedBeatsStore.getState().getBeats(sceneId),
+        ),
       });
       if (persisted.foreshadowRows.length > 0 && !ed.isDestroyed) {
         // 変換中でなければ従来どおり直ちに適用する。変換中なら pending に残し、
@@ -1111,8 +1114,8 @@ function MountedSceneBlock({
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
         const content = full.content;
-        // persistSceneBody が unplacedBeatsDoc を store から読んで書き戻す
-        // ため、保存前に必ず store へロードしておく (空のままだと beat 消失)。
+        // 保存は store の未配置ビートを渡して列を置き換えるため、保存前に必ず
+        // store へロードしておく (空のままだと beat 消失)。
         try {
           const beats = JSON.parse(full.unplacedBeatsDoc);
           useUnplacedBeatsStore.getState().setBeats(sceneId, beats, "load");

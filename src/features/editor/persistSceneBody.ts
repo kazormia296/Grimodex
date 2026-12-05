@@ -6,7 +6,6 @@ import {
   recordSerializedByteCounter,
 } from "@/lib/perfLog";
 import { countSceneBodyChars } from "@/features/editor/charCountForBody";
-import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import {
   saveSceneContentInner,
@@ -114,12 +113,11 @@ export interface PersistSceneBodyOptions {
    */
   writer?: "editor-autosave";
   /**
-   * 書き戻す未配置ビート（`tree_nodes.unplaced_beats_doc` の値そのもの）。画面を
-   * 持たない書き手が、本文と同じ読みで取った値を渡す。渡した時は画面の共有の
-   * 置き場を読まない（読み込んでいない場面の置き場は空で、列を丸ごと置き換えると
-   * 消える）。省略する editor の保存は置き場から取る。
+   * 書き戻す未配置ビート（`tree_nodes.unplaced_beats_doc` の値そのもの）。列を丸ごと
+   * 置き換えるので、呼び手が必ず渡す。editor の保存は呼ぶ時点の共有の置き場から、
+   * 画面を持たない書き手は本文と同じ読みから取る（読み込んでいない場面の置き場は空）。
    */
-  unplacedBeatsDoc?: string;
+  unplacedBeatsDoc: string;
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
@@ -390,13 +388,8 @@ registerQuiescenceProvider({
 export async function persistSceneBody(
   id: string,
   doc: ProseMirrorNode,
-  options: PersistSceneBodyOptions = {},
+  options: PersistSceneBodyOptions,
 ): Promise<PersistedSceneBody> {
-  const explicitBeatsDoc = options.unplacedBeatsDoc;
-  const beats =
-    explicitBeatsDoc === undefined
-      ? useUnplacedBeatsStore.getState().getBeats(id)
-      : [];
   const projectId = useTreeStore.getState().projectId;
   const workspaceIdentity = getCurrentWorkspaceIdentity();
 
@@ -413,11 +406,9 @@ export async function persistSceneBody(
   if (useNativeBundle) {
     markStart("editor.coreSave.deriveSnapshot");
     nativeSnapshot = {
-      ...deriveSceneBodySnapshot(doc, beats, !isFileBacked),
-      ...(explicitBeatsDoc !== undefined && {
-        unplacedBeatsDoc: explicitBeatsDoc,
-        unplacedBeatPreview: previewOfUnplacedBeatsDoc(explicitBeatsDoc),
-      }),
+      ...deriveSceneBodySnapshot(doc, [], !isFileBacked),
+      unplacedBeatsDoc: options.unplacedBeatsDoc,
+      unplacedBeatPreview: previewOfUnplacedBeatsDoc(options.unplacedBeatsDoc),
     };
     markEnd("editor.coreSave.deriveSnapshot");
     charCount = nativeSnapshot.charCount;
@@ -429,7 +420,7 @@ export async function persistSceneBody(
     markStart("editor.coreSave.countChars");
     charCount = countSceneBodyChars(doc);
     markEnd("editor.coreSave.countChars");
-    unplacedBeatsDoc = explicitBeatsDoc ?? JSON.stringify(beats);
+    unplacedBeatsDoc = options.unplacedBeatsDoc;
     markStart("editor.coreSave.getJSON");
     sceneJsonStr = JSON.stringify(doc.toJSON());
     markEnd("editor.coreSave.getJSON");
