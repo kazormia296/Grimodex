@@ -109,3 +109,26 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 - A4 の fail-closed policy parser と、A2 交換時の実 policy reread がつながった証跡。
 - 全ての既存対象種別について、要求表示時と承認時に同じ `version`／canonical `contentHash` を main が読める API。Codex／event 更新の一部に版読取りの証拠はあるが、15 tool の対象種別は全面確認していない。
 - 実接続、実機と runtime の検証は未実施（交換の service の単体の試験は #1232）。本書は A2 の実装の完了または A3／A4 の完了を主張しない。
+
+## 10. 実接続の分担で決めたこと（2026-12-06）
+
+担当の技術判断と、担当どうしの合意。利用者の回答ではない。第 6 節の境界は変えない。利用者の回答で決まっているのは、内部通信 4 本と区分、表示の差分を保存しないこと（contracts の問 111）。
+
+**分担**（統合者の決定）：共通の main と legacy は SessionTasks、Mastra の経路と中断後のカードの再表示は Mastra、承認カードと executor と loop は Pub-G Gap。
+
+**内部通信**（型は `electron/shared/agentApprovalWire.ts`）
+
+- **DR-A2W-1** begin は legacy の経路だけが使う。引数は `executionId` と `toolCallId`。main は応答の時点で、道具の引数と対象の読みを持つ「あとで承認を開く関数」（`createMainAgentApprovalExchange` の `observeResponse` の戻り）を memory に持ち、begin はそれを引く。持っていなければ拒む（`unavailable`）。画面の値から観測を作らず、観測を保存もしない。
+- **DR-A2W-2** begin は決着まで返らず、承認なら grant を呼び手に返す（今の応答で grant を返すのと同じ相手）。answer は受理の結果だけを返す。begin は画面の IPC の同時実行の枠の外で追跡し、get と answer は同じ枠を待たない。切替・quit の drain の前に待ちが必ず解けること、窓の再読込と消滅で宛先の無い grant が出ないことを、配線の spec で固定する。
+- **DR-A2W-3** Mastra の経路は begin を使わない。main が交換を直接呼び、画面は changed・get・answer の 3 本。上の待ちを解く条件は同じに満たす（Mastra の担当と合意）。
+- **DR-A2W-4** get のカードは、開いた時点で照合の値と同じ読みから main が作る（DR-A2-3）。待ちの間は変わらず、変わるのは状態だけ。対象の変化は回答の時の照合で分かり `superseded` になる。中断の後の出し直しは、保存した `target_basis` が今も合う時だけ作り直す。
+- **DR-A2W-5** answer の戻りは今の交換の 3 値のまま。二重の回答と失効は分けず、`get` の状態で読む。
+- **DR-A2W-6** カードの欄の名前は main の照合の許可キーから取る（退役した `secret` を除く）。AI の経路が残す hidden の参加者は、置き換え後の一覧に印を付けて出す。外れる参加者は、画面が計算し直さず main が書き込みと同じ判定で作る。
+
+**中断と結果**（Mastra の担当と合意）
+
+- **DR-A2W-7** 同じ応答に道具が複数ある回の再開は、中断後の再表示の担当が claim と台帳・待ちの照合を持ち、共通の main は待ちの結び直しとカードの作り直し、loop の担当が元の順で進める。claim は非公開の判定を通った後で、カードは通った回にだけ作る。応答の時点の観測が残らない未処理の書き換えは、固定の結果で提案し直させる。
+- **DR-A2W-8** 落ちた時：承認の記録の前は `pending` のままカードを出し直して回答を取り直す。承認の記録の後、使用の記録の前は、未実行の固定の結果にする。使用の記録の後で結果が無い時は main の commit の照会で判定し、不明は AI に「未実行」と返さず、止めて作者に見せる。台帳が `awaiting_approval` で Interaction の無い行は、未実行の固定の結果にする。
+- **DR-A2W-9** 実行の結果は main の `createAgentLedgerSettle` が確定する。内部通信は増やさない。Mastra の直接の書き込みをつなぐのは Mastra の担当。
+
+**まだ決めていない**：表示が大きすぎて開けない時の上限と見せ方、「結果が分からない」の表示と文言と持ち主、旗の名前と開ける順、AI に返す固定の文字列。画面に見える点は利用者の確認の対象。配線の前に、第 4 節の owner と lifecycle の表を、begin の待ちと memory の観測の分まで足す。
