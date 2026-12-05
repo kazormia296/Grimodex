@@ -8,6 +8,7 @@ import {
   BLOCKED_REASON_EVIDENCE_UNRESOLVED,
   BLOCKED_REASON_PHASE_AMBIGUOUS,
   BLOCKED_REASON_RELATION_EXISTS,
+  BLOCKED_REASON_RELATION_SELF,
   localizeBlockedReason,
 } from "./blockedReasons";
 
@@ -19,6 +20,10 @@ const reasons = [
   [
     BLOCKED_REASON_RELATION_EXISTS,
     "codex.structureReview.blockedReason.relationExists",
+  ],
+  [
+    BLOCKED_REASON_RELATION_SELF,
+    "codex.structureReview.blockedReason.relationSelf",
   ],
   [
     BLOCKED_REASON_ENTRY_AMBIGUOUS,
@@ -49,6 +54,7 @@ describe("Codex structure review blocked reasons", () => {
     expect(reasons.map(([reason]) => reason)).toEqual([
       "根拠が未解決です。再抽出して根拠を確認してください",
       "既に同じ関係が登録されています（適用不要）",
+      "両端が同じ Codex 項目のため、登録できません",
       "既存 Entry 候補が複数あり、Binding が未解決です",
       "Detail 定義が未割当です",
       "既存 Phase 候補が複数あります",

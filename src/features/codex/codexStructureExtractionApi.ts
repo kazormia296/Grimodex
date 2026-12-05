@@ -167,6 +167,7 @@ import {
   rematchCodexRelationProposals,
   relationEndpointsReady,
 } from "./extraction/relationApplicability";
+import { BLOCKED_REASON_RELATION_SELF } from "./extraction/blockedReasons";
 import {
   BULK_EXACT_BIND_DECISION_SOURCE,
   entitiesWithDependents,
@@ -4948,6 +4949,14 @@ export async function decideCodexStructureProposal(args: {
             });
             alreadySatisfiedLocal = rematched;
           } else {
+            if (
+              rematched.applicability === "blocked" &&
+              rematched.blockedReason === BLOCKED_REASON_RELATION_SELF
+            ) {
+              throw new Error(
+                `Cannot approve Relation ${args.proposalId}: ${rematched.blockedReason}`,
+              );
+            }
             if (!relationEndpointsReady(relation, projection.proposals)) {
               throw new Error(
                 `Cannot approve Relation ${args.proposalId}: 先に両端の Entity proposal を承認してください`,
