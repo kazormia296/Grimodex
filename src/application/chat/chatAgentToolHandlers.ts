@@ -1,4 +1,4 @@
-import { runAgentLoop } from "@/features/chat/agent/agentLoop";
+import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
 import { writeGrantFailure } from "@/features/chat/agent/toolWriteAuthorization";
 import {
   getResearchSubagentTools,
