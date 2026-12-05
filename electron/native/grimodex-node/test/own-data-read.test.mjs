@@ -73,7 +73,7 @@ test("the startup status publishes policy version 3 as closed / read-open / read
       "version",
     ]);
     assert.equal(policy.version, 3);
-    assert.equal(policy.closedTables.length, 40);
+    assert.equal(policy.closedTables.length, 43);
     assert.ok(policy.closedTables.includes("agent_run_interactions"));
     assert.ok(policy.closedTables.includes("agent_runs"));
     assert.ok(policy.closedTables.includes("chronicle_date_migration_events"));
@@ -91,6 +91,9 @@ test("the startup status publishes policy version 3 as closed / read-open / read
       "nir1_generation_attempts",
       "idempotency_requests",
       "messages",
+      "session_work_plans",
+      "session_work_tasks",
+      "session_work_task_links",
     ]) {
       assert.ok(closed.has(table), table);
     }

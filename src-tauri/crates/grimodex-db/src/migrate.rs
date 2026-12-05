@@ -1670,8 +1670,27 @@ impl Database {
             let repair = conn.savepoint()?;
             for &(parent, _, ddl) in grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES {
                 if Self::table_exists_for_v28(&repair, parent)? {
-                    Self::create_index_if_missing(&repair, ddl)?;
+                    Self::install_mastra_step_index(&repair, ddl)?;
                 }
+            }
+            repair.commit()?;
+        }
+
+        // The v52 composite foreign keys need their parent keys before those
+        // same checks. This does not depend on the Mastra tables above.
+        if Self::table_exists_for_v28(&conn, "session_work_plans")? {
+            let has_tasks = Self::table_exists_for_v28(&conn, "session_work_tasks")?;
+            let chat_scope = grimodex_core::workspace_schema::MASTRA_STEP_PARENT_INDEXES
+                .iter()
+                .filter(|(parent, _, _)| *parent == "chat_sessions")
+                .map(|&(_, _, ddl)| ddl);
+            let plan_scope = grimodex_core::workspace_schema::SESSION_WORK_INDEXES
+                .iter()
+                .filter(|(name, _)| has_tasks && *name == "idx_session_work_plans_scope")
+                .map(|&(_, ddl)| ddl);
+            let repair = conn.savepoint()?;
+            for ddl in chat_scope.chain(plan_scope) {
+                repair.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
             }
             repair.commit()?;
         }
@@ -5036,7 +5055,7 @@ impl Database {
                 ))?;
             }
             for &(_, ddl) in grimodex_core::workspace_schema::SESSION_WORK_INDEXES {
-                Self::create_index_if_missing(&conn, ddl)?;
+                conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
             }
             repair_change_event_scene_refs_if_due(&conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?;
             // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
@@ -6625,7 +6644,7 @@ impl Database {
         Ok(())
     }
 
-    fn create_index_if_missing(conn: &Connection, ddl: &str) -> anyhow::Result<()> {
+    fn install_mastra_step_index(conn: &Connection, ddl: &str) -> anyhow::Result<()> {
         conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
         Ok(())
     }
@@ -6666,7 +6685,7 @@ impl Database {
             .iter()
             .chain(MASTRA_STEP_PART_INDEXES)
         {
-            Self::create_index_if_missing(conn, ddl)?;
+            Self::install_mastra_step_index(conn, ddl)?;
         }
         if exists && !has_step {
             conn.execute_batch(

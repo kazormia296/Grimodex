@@ -12,12 +12,12 @@ fn count(conn: &Connection, sql: &str, value: &str) -> rusqlite::Result<i64> {
 }
 
 #[test]
-fn repairs_missing_mastra_tables_with_cascades_and_clock_triggers() {
+fn schema_46_upgrade_adds_closed_mastra_tables_with_cascades_and_clock_triggers() {
     let db = Database::new(Path::new(":memory:")).expect("open database");
     db.migrate().expect("create current schema");
 
-    // Simulate missing MP-7 storage: keep the fixture's old marker and clock,
-    // and remove all six MP-7 tables and their triggers.
+    // Turn the current database into the exact pre-MP-7 shape: the old marker
+    // and clock remain, while all six MP-7 tables and their triggers are gone.
     db.with_conn(|conn| {
         conn.execute_batch(
             "DROP TABLE mastra_memory_vectors;
@@ -30,8 +30,8 @@ fn repairs_missing_mastra_tables_with_cascades_and_clock_triggers() {
         conn.pragma_update(None, "user_version", 50)?;
         Ok(())
     })
-    .expect("prepare missing MP-7 storage fixture");
-    db.migrate().expect("restore MP-7 storage");
+    .expect("prepare schema 46 fixture");
+    db.migrate().expect("upgrade schema 46");
 
     db.with_conn(|conn| {
         let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -246,7 +246,10 @@ fn schema_51_upgrades_history_and_isolates_run_steps() {
     let history = r#"{"format":2,"parts":[{"type":"text","text":"original"}]}"#;
     db.with_conn(|conn| {
         conn.execute_batch(
-            "DROP TABLE mastra_message_parts;
+            "DROP TABLE session_work_task_links;
+             DROP TABLE session_work_tasks;
+             DROP TABLE session_work_plans;
+             DROP TABLE mastra_message_parts;
              DROP INDEX idx_agent_runs_step_scope;
              DROP INDEX idx_chat_sessions_step_scope;
              DROP TRIGGER mastra_memory_turn_immutable;
@@ -282,7 +285,7 @@ fn schema_51_upgrades_history_and_isolates_run_steps() {
             Ok(())
         })
         .unwrap();
-        db.migrate().expect("repair Mastra step FK parent key");
+        db.migrate().expect("repair v51 FK parent key");
         db.with_conn(|conn| {
             assert!(has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
@@ -290,7 +293,7 @@ fn schema_51_upgrades_history_and_isolates_run_steps() {
         .unwrap();
     }
     db.with_conn(|conn| {
-        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, 52);
+        assert_eq!(conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?, SCHEMA_VERSION);
         assert!(has_current_schema_checkpoint_invariants(conn)?);
         assert_eq!(conn.query_row(
             "SELECT parts_json FROM mastra_message_parts WHERE message_id='history' AND run_id IS NULL",

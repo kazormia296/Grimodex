@@ -567,6 +567,7 @@ fn import_web_editor_workspace_inner(
     validate_manifest_project(&database, &handoff.project_id, &handoff.title)?;
     // Check the rows on the schema and indexes that will actually be published.
     database.with_conn(reject_native_mastra_turn_data)?;
+    database.with_conn(reject_native_session_work_rows)?;
     drop(database);
 
     workspace::ensure_workspace_meta(

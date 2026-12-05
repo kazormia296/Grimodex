@@ -1176,18 +1176,20 @@ pub const SESSION_WORK_TABLES: &[(&str, &str)] = &[
         "CREATE TABLE session_work_plans (
             plan_id TEXT PRIMARY KEY NOT NULL,
             project_id TEXT NOT NULL,
-            chat_session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+            chat_session_id TEXT NOT NULL,
             status TEXT NOT NULL CHECK(status IN ('active','closed')),
             version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0),
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
-            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY(chat_session_id, project_id)
+                REFERENCES chat_sessions(id, project_id) ON DELETE CASCADE
         )",
     ),
     (
         "session_work_tasks",
         "CREATE TABLE session_work_tasks (
             task_id TEXT PRIMARY KEY NOT NULL,
-            plan_id TEXT NOT NULL REFERENCES session_work_plans(plan_id) ON DELETE CASCADE,
+            plan_id TEXT NOT NULL,
             project_id TEXT NOT NULL,
             position INTEGER NOT NULL CHECK(position >= 0),
             title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200),
@@ -1199,7 +1201,9 @@ pub const SESSION_WORK_TABLES: &[(&str, &str)] = &[
             version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0),
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-            CHECK ((status = 'done') = (done_by IS NOT NULL))
+            CHECK ((status = 'done') = (done_by IS NOT NULL)),
+            FOREIGN KEY(plan_id, project_id)
+                REFERENCES session_work_plans(plan_id, project_id) ON DELETE CASCADE
         )",
     ),
     (
@@ -1218,6 +1222,10 @@ pub const SESSION_WORK_TABLES: &[(&str, &str)] = &[
 ];
 
 pub const SESSION_WORK_INDEXES: &[(&str, &str)] = &[
+    (
+        "idx_session_work_plans_scope",
+        "CREATE UNIQUE INDEX idx_session_work_plans_scope ON session_work_plans(plan_id, project_id)",
+    ),
     (
         "idx_session_work_plans_one_active_session",
         "CREATE UNIQUE INDEX idx_session_work_plans_one_active_session

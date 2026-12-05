@@ -14879,10 +14879,20 @@
           "onUpdate": "NO ACTION",
           "onDelete": "CASCADE",
           "match": "NONE"
+        },
+        {
+          "id": 0,
+          "sequence": 1,
+          "table": "chat_sessions",
+          "from": "project_id",
+          "to": "project_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE session_work_plans ( plan_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, chat_session_id TEXT NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE, status TEXT NOT NULL CHECK(status IN ('active','closed')), version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')) )"
+      "createSql": "CREATE TABLE session_work_plans ( plan_id TEXT PRIMARY KEY NOT NULL, project_id TEXT NOT NULL, chat_session_id TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('active','closed')), version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), FOREIGN KEY(chat_session_id, project_id) REFERENCES chat_sessions(id, project_id) ON DELETE CASCADE )"
     },
     "session_work_task_links": {
       "kind": "table",
@@ -15057,10 +15067,20 @@
           "onUpdate": "NO ACTION",
           "onDelete": "CASCADE",
           "match": "NONE"
+        },
+        {
+          "id": 0,
+          "sequence": 1,
+          "table": "session_work_plans",
+          "from": "project_id",
+          "to": "project_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE session_work_tasks ( task_id TEXT PRIMARY KEY NOT NULL, plan_id TEXT NOT NULL REFERENCES session_work_plans(plan_id) ON DELETE CASCADE, project_id TEXT NOT NULL, position INTEGER NOT NULL CHECK(position >= 0), title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200), criterion TEXT CHECK(criterion IS NULL OR length(criterion) <= 500), expects_write INTEGER NOT NULL DEFAULT 0 CHECK(expects_write IN (0,1)), status TEXT NOT NULL CHECK(status IN ('ready','in_progress','blocked','review','done','cancelled')), status_reason TEXT CHECK(status_reason IS NULL OR length(status_reason) <= 200), done_by TEXT CHECK(done_by IS NULL OR done_by IN ('agent','author','main')), version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), CHECK ((status = 'done') = (done_by IS NOT NULL)) )"
+      "createSql": "CREATE TABLE session_work_tasks ( task_id TEXT PRIMARY KEY NOT NULL, plan_id TEXT NOT NULL, project_id TEXT NOT NULL, position INTEGER NOT NULL CHECK(position >= 0), title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200), criterion TEXT CHECK(criterion IS NULL OR length(criterion) <= 500), expects_write INTEGER NOT NULL DEFAULT 0 CHECK(expects_write IN (0,1)), status TEXT NOT NULL CHECK(status IN ('ready','in_progress','blocked','review','done','cancelled')), status_reason TEXT CHECK(status_reason IS NULL OR length(status_reason) <= 200), done_by TEXT CHECK(done_by IS NULL OR done_by IN ('agent','author','main')), version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0), created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), CHECK ((status = 'done') = (done_by IS NOT NULL)), FOREIGN KEY(plan_id, project_id) REFERENCES session_work_plans(plan_id, project_id) ON DELETE CASCADE )"
     },
     "snippet_entry_tags": {
       "kind": "table",
@@ -19212,6 +19232,22 @@
         }
       ],
       "createSql": "CREATE UNIQUE INDEX idx_session_work_plans_one_active_session ON session_work_plans(chat_session_id) WHERE status = 'active'"
+    },
+    "idx_session_work_plans_scope": {
+      "table": "session_work_plans",
+      "unique": true,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "plan_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "project_id"
+        }
+      ],
+      "createSql": "CREATE UNIQUE INDEX idx_session_work_plans_scope ON session_work_plans(plan_id, project_id)"
     },
     "idx_session_work_tasks_plan_position": {
       "table": "session_work_tasks",
