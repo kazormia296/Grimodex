@@ -35,8 +35,7 @@ const FOLLOW_STORE_META = "unplacedBeatFollowStore";
  * - 置き場へは書き戻さない（emitUpdate: false）。
  * - undo の記録は切る。残すと、Ctrl+Z が前の文（消した文字も）を戻して置き場に書く。
  *   resetEditorHistory は plugin の状態を作り直すが、この欄には失って困る状態が無い。
- * - 差し替えるのは先頭の段落の中身だけ。置き場に無い 2 段落目は欄に残す。先頭がリストなどで
- *   中身を差し替えられない欄は触らない。
+ * - 欄は段落 1 つ（createUnplacedBeatExtensions）。差し替えるのはその中身だけ。
  * - 日本語の変換中は差し替えず false を返す。呼び手が変換の後にもう一度呼ぶ。
  */
 function followStoredContent(
@@ -48,12 +47,7 @@ function followStoredContent(
   // 読んでから比べる。
   const next = readBeatDoc(editor, content)?.firstChild;
   const shown = editor.state.doc.firstChild;
-  if (
-    next &&
-    shown?.isTextblock &&
-    shown.type.validContent(next.content) &&
-    !shown.content.eq(next.content)
-  ) {
+  if (next && shown && !shown.content.eq(next.content)) {
     const tr = editor.state.tr
       .replaceWith(1, 1 + shown.content.size, next.content)
       .setMeta(FOLLOW_STORE_META, true)
@@ -66,7 +60,7 @@ function followStoredContent(
   return true;
 }
 
-/** 欄の schema で読めない中身（段落に入らないリストなど）は欄に当てない（null）。 */
+/** 欄の schema で読めない中身（知らない node など）は欄に当てない（null）。 */
 function readBeatDoc(editor: TiptapEditor, content: UnplacedBeat["content"]) {
   try {
     const doc = editor.schema.nodeFromJSON(toBeatDoc(content));
@@ -239,7 +233,7 @@ export function UnplacedBeatItem({
   useLicenseEditableSync(editor, locked);
 
   // 欄の先頭の段落が置き場の中身と違う間は、通常の表示へ版を引き継がせない（次の保存が拒まれる）。
-  // 変換中と確定の直後、打った文が置き場から消えた欄、段落で始まらない欄が当たる。引き継ぐと、
+  // 変換中と確定の直後、打った文が置き場から消えた欄が当たる。引き継ぐと、
   // 欄が後で置き場へ書く文が版の検査を通り、Grid の分を消す。欄の schema で読めない中身
   // （ルビなど）は Grid が書いた分ではない（Grid は文字だけを書く）ので、打った文が残る時だけ止める。
   useEffect(

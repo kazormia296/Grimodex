@@ -29,6 +29,11 @@ type AgentRunCheckpointQuestion = Omit<
   "kind"
 >;
 
+type AgentRunCheckpointInjection = Omit<
+  Extract<AgentRunCheckpointCut, { kind: "injection" }>,
+  "kind"
+>;
+
 export interface AgentRunCheckpointBatch {
   tools: Map<string, { name: string; cutDigest?: string } | undefined>;
   totalCalls: number;
@@ -59,6 +64,7 @@ export interface AgentRunCheckpointV1 {
   limits: AgentRunStartW0["limits"];
   counters: AgentRunCheckpointCounters;
   conversation: AgentRunCheckpointResponse[];
+  injection?: AgentRunCheckpointInjection;
   phase: "awaiting_response" | "batch" | "terminal" | "question";
   question: AgentRunCheckpointQuestion | null;
 }
@@ -220,6 +226,25 @@ export function buildAgentRunCutCheckpoint(
   batch: AgentRunCheckpointBatch | undefined,
   cut: AgentRunCheckpointCut,
 ) {
+  if (cut.kind === "injection") {
+    const previous = checkpoint.injection;
+    const items = new Map(
+      previous?.items.map((item) => [canonicalJson(item), item]),
+    );
+    for (const item of cut.items) items.set(canonicalJson(item), item);
+    const unrecorded = cut.unrecorded || (previous?.unrecorded ?? false);
+    if (
+      previous &&
+      items.size === previous.items.length &&
+      unrecorded === previous.unrecorded
+    )
+      return null;
+    return prepareAgentRunCheckpoint({
+      ...checkpoint,
+      injection: { items: [...items.values()], unrecorded },
+    });
+  }
+
   const latest = checkpoint.conversation.at(-1);
   if (!latest || !batch) return;
   const resultIds = new Set(latest.results.map(({ toolUseId }) => toolUseId));
@@ -287,6 +312,8 @@ export function buildAgentRunCutCheckpoint(
     isError: cut.isError,
     summary: cut.summary.toWellFormed(),
     tokensUsed: cut.tokensUsed,
+    ...(cut.basis ? { basis: cut.basis } : {}),
+    ...(cut.exposure ? { exposure: cut.exposure } : {}),
     ...(tool.name === "search_events"
       ? { contentOmitted: true }
       : { content: cut.content.toWellFormed() }),
