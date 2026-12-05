@@ -2524,7 +2524,8 @@
         "entryAmbiguous": "Multiple existing Entry candidates were found, and the Binding is unresolved.",
         "detailUnmapped": "No Detail definition is assigned.",
         "phaseAmbiguous": "Multiple existing Phase candidates were found.",
-        "relationSelf": "Both ends are the same Codex entry, so this Relation cannot be added."
+        "relationSelf": "Both ends are the same Codex entry, so this Relation cannot be added.",
+        "relationEndpoints": "Approve the Entity proposals at both ends first."
       }
     },
     "candidates": {

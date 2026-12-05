@@ -9,10 +9,13 @@ import type {
   CodexRelationReviewProposal,
   CodexStructureCatalogSnapshot,
 } from "../codexStructureExtractionStore";
-import { BLOCKED_REASON_RELATION_SELF } from "./blockedReasons";
+import {
+  BLOCKED_REASON_RELATION_ENDPOINTS,
+  BLOCKED_REASON_RELATION_SELF,
+} from "./blockedReasons";
 
 export const RELATION_ENDPOINT_BLOCKED_REASON =
-  "先に両端の Entity proposal を承認してください";
+  BLOCKED_REASON_RELATION_ENDPOINTS;
 export const RELATION_ALREADY_SATISFIED_REASON =
   "既に同じ関係が登録されています（適用不要）";
 
