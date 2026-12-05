@@ -858,6 +858,49 @@ pub(crate) fn verify_publish_reservation_in_tx(
     Ok(())
 }
 
+/// Whether the only clause of [`verify_publish_reservation_in_tx`] that fails
+/// is the current-Epoch one: the Run is still running and still holds this exact
+/// reservation, but the project's Semantic Epoch has rotated past it. Keep the
+/// clauses in step with that function (DR-JF-11).
+pub(crate) fn reservation_only_lost_current_epoch_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    run_id: &str,
+    consumer_id: &str,
+    semantic_epoch_id: &str,
+    through_sequence: i64,
+) -> anyhow::Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+              FROM narrative_extraction_runs r
+              JOIN narrative_change_cursors c ON c.project_id = r.project_id
+             WHERE r.id = ?1
+               AND r.project_id = ?2
+               AND r.semantic_epoch_id = ?3
+               AND r.status = 'running'
+               AND c.consumer_id = ?4
+               AND c.active_run_id = r.id
+               AND c.semantic_epoch_id = r.semantic_epoch_id
+               AND c.reserved_through_sequence = ?5
+               AND r.semantic_epoch_id != (
+                 SELECT id FROM narrative_semantic_epochs
+                  WHERE project_id = ?2
+                  ORDER BY epoch_number DESC
+                  LIMIT 1
+               )
+         )",
+        params![
+            run_id,
+            project_id,
+            semantic_epoch_id,
+            consumer_id,
+            through_sequence
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 /// Publish the outcome of one Freshness-evaluation Run for one Consumer,
 /// across every Edge that Run evaluated, as a single integrated write
 /// inside the caller's own transaction. In fixed order:
