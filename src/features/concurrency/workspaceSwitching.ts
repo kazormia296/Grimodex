@@ -5,8 +5,8 @@ import { hasIpcErrorCode } from "@/lib/ipcOutcome";
  * DB アクセス拒否エラーに含める安定マーカー。Rust 側リテラルと必ず一致させる
  * こと (変更するときは両方同時に)。
  *
- * 用途: timelapse recorder の切替拒否バッチの再送抑止 (C1) と、autosave
- * 失敗 toast の i18n 文言差し替え。
+ * 用途: timelapse recorder の切替拒否バッチの扱い (C1。timer では再送しない)
+ * と、autosave 失敗 toast の i18n 文言差し替え。
  */
 export const WORKSPACE_SWITCHING_MARKER = "WORKSPACE_SWITCHING";
 

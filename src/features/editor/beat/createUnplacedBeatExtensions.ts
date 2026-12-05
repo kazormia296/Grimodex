@@ -104,8 +104,7 @@ export function createUnplacedBeatExtensions(
       trailingNode: false,
     }),
     SingleParagraphInput,
-    // 改行の時に出どころの印を次の行へ持ち越さない。持ち越すと、打った文が AI の文になる。
-    AuthorshipMark.extend({ keepOnSplit: false }),
+    AuthorshipMark,
     // 欄に傍点の操作は足さない（表示と保持だけ）。
     EmphasisDotsMark.extend({ addKeyboardShortcuts: () => ({}) }),
     CodexSemanticLinkMark,

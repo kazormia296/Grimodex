@@ -2,6 +2,8 @@ import { lazy, Suspense, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useProjectStore, useCurrentProjectId } from "./projectStore";
+import { listProjects } from "./api";
+import { useWorkspaceStore } from "@/features/workspace/store";
 import { isLicenseRestrictedError } from "@/features/license/gate";
 import { ResponsiveAlertDialog } from "@/components/ui/responsive-alert-dialog";
 import { DialogFooter } from "@/components/ui/dialog";
@@ -73,17 +75,40 @@ export function ProjectMenuDialogs({
   async function handleConfirmDelete() {
     if (!pendingDeleteId) return;
     const id = pendingDeleteId;
+    const title = projects.find((project) => project.id === id)?.title ?? "";
+    const workspace = useWorkspaceStore.getState().activeWorkspacePath;
     cancelDelete();
     try {
       await deleteProjectById(id);
       toast.success(t("project.delete.success"));
     } catch (e) {
-      const message =
-        e instanceof Error && /last project/i.test(e.message)
-          ? t("project.delete.lastProject")
-          : t("project.delete.failed");
-      toast.error(message);
+      toast.error(await deleteFailureMessage(e, id, title, workspace));
     }
+  }
+
+  async function deleteFailureMessage(
+    error: unknown,
+    id: string,
+    title: string,
+    workspace: string | null,
+  ) {
+    const reason = error instanceof Error ? error.message : String(error);
+    if (/last project/i.test(reason)) return t("project.delete.lastProject");
+    // 作品で処理や保守が動いていて、内部の削除が断った場合。何も消えていない。
+    if (/NEX_PROJECT_DESTRUCTIVE_BUSY|deletion is not admitted/.test(reason)) {
+      return t("project.delete.failedKeptBusy", { title });
+    }
+    // 削除が確定した後の手順で失敗することもある。「残っています」は、
+    // 同じ workspace の一覧を読み直して確かめられた時だけ出す。
+    const remains = await listProjects().then(
+      (rows) =>
+        useWorkspaceStore.getState().activeWorkspacePath === workspace &&
+        rows.some((project) => project.id === id),
+      () => false,
+    );
+    return remains
+      ? t("project.delete.failedKept", { title })
+      : t("project.delete.failed");
   }
 
   return (

@@ -422,9 +422,11 @@
     "delete": {
       "action": "プロジェクトを削除",
       "confirmTitle": "プロジェクトを削除しますか？",
-      "confirmBody": "「{{title}}」とそのすべての原稿・Codex・チャット履歴が完全に削除されます。この操作は取り消せません。",
+      "confirmBody": "「{{title}}」とそのすべての原稿・Codex・チャット履歴が完全に削除されます。この操作は取り消せません。抽出の取り込みの記録（年表に入れた出来事の元の提案・承認・根拠）がある場合は、それも一緒に消えて戻せません。AI の監査の記録は残ります。",
       "success": "プロジェクトを削除しました",
       "failed": "プロジェクトの削除に失敗しました",
+      "failedKept": "削除できませんでした。「{{title}}」は残っています。",
+      "failedKeptBusy": "削除できませんでした。「{{title}}」は残っています。処理が終わってから、もう一度お試しください。",
       "lastProject": "ワークスペース内の最後のプロジェクトは削除できません"
     }
   },
@@ -2521,7 +2523,9 @@
         "relationExists": "既に同じ関係が登録されています（適用不要）",
         "entryAmbiguous": "既存 Entry 候補が複数あり、Binding が未解決です",
         "detailUnmapped": "Detail 定義が未割当です",
-        "phaseAmbiguous": "既存 Phase 候補が複数あります"
+        "phaseAmbiguous": "既存 Phase 候補が複数あります",
+        "relationSelf": "両端が同じ Codex 項目のため、登録できません",
+        "relationEndpoints": "先に両端の Entity proposal を承認してください"
       }
     },
     "candidates": {
@@ -2961,6 +2965,7 @@
       "convertToChapter": "新規章フォルダに変換"
     },
     "card": {
+      "beatHasRuby": "ルビを含む Beat は、本文の画面で直してください",
       "synopsisPlaceholder": "シノプシスを追加…",
       "expandSynopsis": "もっと見る",
       "empty": "空のシーン",
