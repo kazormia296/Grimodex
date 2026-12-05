@@ -17,7 +17,7 @@ use super::MigrationSupervisorError;
 /// How long an application that is still shutting down gets to let go.
 const WAIT_FOR_OTHERS: Duration = Duration::from_secs(5);
 
-pub(super) struct LiveDbWatch {
+pub(crate) struct LiveDbWatch {
     connection: Connection,
     data_version: i64,
     wait: Duration,
@@ -26,8 +26,21 @@ pub(super) struct LiveDbWatch {
 impl LiveDbWatch {
     /// Refuses at once when another connection is attached, then stays attached
     /// itself so that later commits can be told apart.
-    pub(super) fn start(db_path: &Path) -> Result<Self, MigrationSupervisorError> {
+    pub(crate) fn start(db_path: &Path) -> Result<Self, MigrationSupervisorError> {
         Self::start_waiting(db_path, WAIT_FOR_OTHERS)
+    }
+
+    /// Like [`Self::start`], but `Ok(None)` when SQLite cannot read the file at
+    /// all. A damaged workspace has to stay restorable, and nothing can be
+    /// learned about who else has such a file open.
+    pub(crate) fn start_if_readable(
+        db_path: &Path,
+    ) -> Result<Option<Self>, MigrationSupervisorError> {
+        match Self::start(db_path) {
+            Ok(watch) => Ok(Some(watch)),
+            Err(error) if unreadable(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn start_waiting(db_path: &Path, wait: Duration) -> Result<Self, MigrationSupervisorError> {
@@ -48,7 +61,7 @@ impl LiveDbWatch {
 
     /// The pre-migration copy has to be taken with this connection: a checkpoint
     /// by any other one would read as somebody else's change.
-    pub(super) fn connection(&self) -> &Connection {
+    pub(crate) fn connection(&self) -> &Connection {
         &self.connection
     }
 
@@ -58,20 +71,39 @@ impl LiveDbWatch {
     ///
     /// While it is held, do not open the database file by other means: closing
     /// any other handle would release SQLite's POSIX locks.
-    pub(super) fn lock_for_replacement(self) -> Result<Connection, MigrationSupervisorError> {
+    pub(crate) fn lock_for_replacement(self) -> Result<Connection, MigrationSupervisorError> {
+        let connection = self.lock_unchanged()?;
+        checkpoint_truncate(&connection)?;
+        Ok(connection)
+    }
+
+    /// [`Self::lock_for_replacement`] without writing the WAL back, for a
+    /// damaged image that is kept as it is.
+    pub(crate) fn lock_unchanged(self) -> Result<Connection, MigrationSupervisorError> {
         self.connection.busy_timeout(self.wait)?;
         let connection = lock_exclusively(self.connection)?;
         if data_version(&connection)? != self.data_version {
             return Err(MigrationSupervisorError::DatabaseInUse);
         }
-        checkpoint_truncate(&connection)?;
         Ok(connection)
     }
 }
 
+/// SQLite cannot read the file: it is damaged or not a database.
+pub(crate) fn unreadable(error: &MigrationSupervisorError) -> bool {
+    matches!(
+        error,
+        MigrationSupervisorError::Sqlite(error)
+            if matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+            )
+    )
+}
+
 /// Empties the WAL into the database file. A busy answer means somebody else is
 /// reading or writing it.
-pub(super) fn checkpoint_truncate(connection: &Connection) -> Result<(), MigrationSupervisorError> {
+pub(crate) fn checkpoint_truncate(connection: &Connection) -> Result<(), MigrationSupervisorError> {
     let busy: i64 = connection
         .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
         .map_err(in_use_if_busy)?;
@@ -238,6 +270,22 @@ mod tests {
         assert_eq!(count(&attached(&path)).expect("read"), 2);
         std::fs::remove_dir_all(root).ok();
         std::fs::remove_dir_all(replacement_root).ok();
+    }
+
+    #[test]
+    fn a_file_sqlite_cannot_read_is_not_watched() {
+        let (root, path) = database();
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::write(
+            &path,
+            b"not a database, long enough to be read as a header".repeat(40),
+        )
+        .expect("write garbage");
+
+        assert!(LiveDbWatch::start_if_readable(&path)
+            .expect("a damaged file must not block")
+            .is_none());
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

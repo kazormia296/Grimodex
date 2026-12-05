@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::{AppError, AppResult};
+use crate::migration_supervisor::live_db_watch::{self, LiveDbWatch};
 use crate::narrative_extraction::ensure_restore_epochs_for_workspace;
 use crate::open::{claim_workspace_maintenance_exclusive, SwitchingGuard};
 use crate::state::{ActiveWorkspace, PinnedWorkspaceDb, WorkspaceAuthority, WorkspaceState};
@@ -811,6 +812,27 @@ pub fn install_staged_workspace_db(
         }
     };
 
+    // Replacing the file would leave every other connection working on the old
+    // one, so refuse while somebody else uses the live database. The workspace
+    // lease above does not cover released builds or other SQLite clients.
+    let live_watch = if live_exists {
+        match LiveDbWatch::start_if_readable(&db_path) {
+            Ok(watch) => watch,
+            Err(error) => {
+                drop(exclusive_lease);
+                return Err(abort_install(
+                    ws_state,
+                    &db_path,
+                    ws_path,
+                    detached_active,
+                    anyhow::anyhow!("{error}"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     // 2) Persistent WAL-preserving safety artifact (retained after success).
     let safety_artifact = if live_exists {
         match create_persistent_live_safety_artifact(ws_path, &db_path) {
@@ -921,43 +943,40 @@ pub fn install_staged_workspace_db(
         }
     }
 
-    // 5) Seal readable live (checkpoint WAL into main) or fail-closed sidecar
-    // removal for forensic-only images.
-    if live_exists {
-        match safety_artifact.as_ref() {
-            Some(LiveSafetyArtifact::LogicalDb { .. }) => {
-                if let Err(error) = crate::migration_supervisor::seal_sqlite_image(&db_path)
-                    .map_err(|e| anyhow::anyhow!("RESTORE_LIVE_SEAL_FAILED: {e}"))
-                {
-                    drop(exclusive_lease);
-                    return Err(abort_install(
-                        ws_state,
-                        &db_path,
-                        ws_path,
-                        detached_active,
-                        error,
-                    ));
-                }
-            }
-            Some(LiveSafetyArtifact::ForensicBundle { .. }) | None => {
-                if let Err(error) = remove_db_sidecars(&db_path) {
-                    drop(exclusive_lease);
-                    return Err(abort_install(
-                        ws_state,
-                        &db_path,
-                        ws_path,
-                        detached_active,
-                        anyhow::anyhow!(
-                            "復元前のSQLite sidecar削除に失敗したため中止しました: {error}"
-                        ),
-                    ));
-                }
-            }
+    // 5) Take the live image exclusively. A readable one has its WAL written
+    // back into the main file; a forensic one is left as it is.
+    let logical_live = matches!(
+        safety_artifact.as_ref(),
+        Some(LiveSafetyArtifact::LogicalDb { .. })
+    );
+    let held = match live_watch {
+        Some(watch) if logical_live => watch.lock_for_replacement().map(Some),
+        Some(watch) => match watch.lock_unchanged() {
+            Err(error) if live_db_watch::unreadable(&error) => Ok(None),
+            locked => locked.map(Some),
+        },
+        None if logical_live => {
+            crate::migration_supervisor::seal_sqlite_image(&db_path).map(|()| None)
         }
-    }
+        None => Ok(None),
+    };
+    let held = match held {
+        Ok(held) => held,
+        Err(error) => {
+            drop(exclusive_lease);
+            return Err(abort_install(
+                ws_state,
+                &db_path,
+                ws_path,
+                detached_active,
+                anyhow::anyhow!("RESTORE_LIVE_SEAL_FAILED: {error}"),
+            ));
+        }
+    };
 
     #[cfg(feature = "test-failpoints")]
     if let Err(error) = hit_restore_failpoint(options.failpoint, RestoreFailpoint::AfterLiveSeal) {
+        drop(held);
         drop(exclusive_lease);
         return Err(abort_install(
             ws_state,
@@ -969,11 +988,18 @@ pub fn install_staged_workspace_db(
     }
 
     // Digest of sealed live *before* replace — used when replace fails so CAS
-    // compares against the pre-restore image, not the candidate digest.
+    // compares against the pre-restore image, not the candidate digest. The
+    // handle stays open as long as the lock: closing it would drop SQLite's
+    // POSIX locks.
+    let mut live_file = None;
     let pre_replace_live_digest = if live_exists {
-        match crate::migration_supervisor::digest_sha256_file(&db_path) {
+        let digest = File::open(&db_path)
+            .and_then(|file| crate::migration_supervisor::sha256_reader(live_file.insert(file)));
+        match digest {
             Ok(digest) => Some(digest),
             Err(error) => {
+                drop(held);
+                drop(live_file);
                 drop(exclusive_lease);
                 return Err(abort_install(
                     ws_state,
@@ -987,6 +1013,30 @@ pub fn install_staged_workspace_db(
     } else {
         None
     };
+
+    // Windows cannot replace a file that is still open; elsewhere the lock is
+    // kept until the new image has the name.
+    let (held, live_file) = if cfg!(windows) {
+        drop(held);
+        drop(live_file);
+        (None, None)
+    } else {
+        (held, live_file)
+    };
+    if live_exists {
+        if let Err(error) = remove_db_sidecars(&db_path) {
+            drop(held);
+            drop(live_file);
+            drop(exclusive_lease);
+            return Err(abort_install(
+                ws_state,
+                &db_path,
+                ws_path,
+                detached_active,
+                anyhow::anyhow!("復元前のSQLite sidecar削除に失敗したため中止しました: {error}"),
+            ));
+        }
+    }
 
     let replace_error = {
         #[cfg(feature = "test-failpoints")]
@@ -1003,6 +1053,9 @@ pub fn install_staged_workspace_db(
             atomic_replace(staged_plain, &db_path).err()
         }
     };
+    // Everything below opens the file again.
+    drop(held);
+    drop(live_file);
 
     if let Some(error) = replace_error {
         let primary_msg = format!("復元DBの適用に失敗しました: {error}");
@@ -2691,6 +2744,54 @@ mod tests {
         assert!(list_backups(&state).expect("list safety copies").len() >= 2);
         assert!(!dir.join("grimodex.db.restore-tmp").exists());
         assert_no_internal_restore_files(&dir);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn restore_refuses_while_another_connection_uses_the_live_database() {
+        let (dir, state) = fixture("in-use");
+        set_marker(&state, "v1");
+        let backup_name = "grimodex-20200101-000000.db";
+        backup_active(&state, &dir.join("backups").join(backup_name));
+        set_marker(&state, "v2");
+        let other = rusqlite::Connection::open(dir.join("grimodex.db")).expect("open other");
+        let _: i64 = other
+            .query_row("SELECT count(*) FROM app_settings", [], |row| row.get(0))
+            .expect("attach the other connection");
+
+        let error = restore_backup_core(&state, backup_name, || {
+            panic!("a refused restore must not publish")
+        })
+        .expect_err("restore must be refused");
+
+        assert!(
+            error.to_string().contains("WORKSPACE_DATABASE_IN_USE"),
+            "{error}"
+        );
+        assert_eq!(marker(&state), "v2");
+        assert!(!state.switching.load(Ordering::SeqCst));
+        // Refused before any safety image of the live database was made.
+        let safety: Vec<_> = std::fs::read_dir(dir.join("backups"))
+            .expect("read backups")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("grimodex-pre-restore-"))
+            .collect();
+        assert!(safety.is_empty(), "{safety:?}");
+        assert_no_internal_restore_files(&dir);
+        // The other connection still works on the same database as the app.
+        other
+            .execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('restore-test', 'v3')",
+                [],
+            )
+            .expect("write from the other connection");
+        assert_eq!(marker(&state), "v3");
+
+        drop(other);
+        restore_backup_core(&state, backup_name, || {}).expect("restore after it closed");
+        assert_eq!(marker(&state), "v1");
 
         let _ = std::fs::remove_dir_all(dir);
     }

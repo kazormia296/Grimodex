@@ -3291,6 +3291,14 @@ fn restore_activation_for_view(view: &WorkspaceLifecycleView) -> Option<&'static
     }
 }
 
+/// A restore refused because another app holds the workspace. The renderer adds
+/// its "another app is using this workspace" guidance for this reason.
+fn restore_in_use_reason(error: &str) -> Option<&'static str> {
+    (error.contains("WORKSPACE_DATABASE_IN_USE")
+        || error.contains("WORKSPACE_EXCLUSIVE_LEASE_TIMEOUT"))
+    .then_some("restore-database-in-use")
+}
+
 fn restore_not_admitted_outcome(state: &AppState, reason_code: &str) -> napi::Result<String> {
     let lifecycle = state
         .workspace_lifecycle
@@ -12323,18 +12331,27 @@ impl Backend {
             return outcome;
         }
 
+        let in_use = result
+            .as_ref()
+            .err()
+            .and_then(|error| restore_in_use_reason(&error.to_string()));
         match lifecycle.status {
             WorkspaceLifecycleStatus::Ready => match terminal_kind {
-                Some(LifecycleTerminalKind::Unchanged) => {
-                    serialize_restore_outcome("unchanged", "failed", "none", &lifecycle, None, None)
-                }
+                Some(LifecycleTerminalKind::Unchanged) => serialize_restore_outcome(
+                    "unchanged",
+                    "failed",
+                    "none",
+                    &lifecycle,
+                    None,
+                    in_use,
+                ),
                 Some(LifecycleTerminalKind::Activated) => serialize_restore_outcome(
                     "activated",
                     "failed",
                     "retained",
                     &lifecycle,
                     restore_activation_for_view(&lifecycle),
-                    Some("restore-failed-after-authority-activation"),
+                    Some(in_use.unwrap_or("restore-failed-after-authority-activation")),
                 ),
                 _ => Err(napi::Error::from_reason(
                     "restore failed without an unchanged or activated lifecycle proof",
