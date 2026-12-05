@@ -379,4 +379,32 @@ describe("agentApprovalRuns", () => {
     await expect(otherResult).resolves.toEqual(aborted);
     expect(runs.closedState(otherChange)).toBe("suspended");
   });
+
+  it.each(["closeSender", "closeAll"] as const)(
+    "refuses runs held by an abort listener during %s",
+    async (method) => {
+      const runs = setup();
+      const lateRun = { ...run, operationId: "late" };
+      const lateCall = { ...call, toolCallId: "late" };
+      const lateOpen = vi.fn(async () => approved);
+      let lateHold: boolean | undefined;
+      runs.hold(run, call, (signal) => {
+        signal.addEventListener("abort", () => {
+          lateHold = runs.hold(lateRun, lateCall, lateOpen);
+        });
+        return waitForAbort(signal);
+      });
+      const result = runs.begin(call);
+
+      if (method === "closeSender") runs.closeSender(run.senderId);
+      else runs.closeAll();
+
+      await expect(result).resolves.toEqual(aborted);
+      expect(lateHold).toBe(false);
+      await expect(runs.begin(lateCall)).resolves.toEqual(unavailable);
+      expect(lateOpen).not.toHaveBeenCalled();
+      // The bulk close only blocks admission while it runs.
+      expect(runs.hold(lateRun, lateCall, lateOpen)).toBe(true);
+    },
+  );
 });

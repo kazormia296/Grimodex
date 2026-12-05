@@ -104,6 +104,8 @@ export function createAgentApprovalRuns(options: {
   const openRuns = new Map<string, RunRecord>();
   const closedRuns = new Map<string, RunRecord>();
   const calls = new Map<string, HeldCall>();
+  // まとめて閉じる間に abort の listener が預けた回が、閉じ残らないようにする。
+  let closingMany = false;
 
   function notify(
     { senderId, projectId }: AgentApprovalRunKey,
@@ -148,12 +150,25 @@ export function createAgentApprovalRuns(options: {
     }
   }
 
+  function closeMany(matches: (key: AgentApprovalRunKey) => boolean): void {
+    const wasClosingMany = closingMany;
+    closingMany = true;
+    try {
+      for (const { key } of [...openRuns.values()]) {
+        if (matches(key)) close(key, "interrupted");
+      }
+    } finally {
+      closingMany = wasClosingMany;
+    }
+  }
+
   return {
     hold(key, call, open) {
       const id = runId(key);
       const heldId = callId({ ...call, senderId: key.senderId });
       let run = openRuns.get(id);
       if (
+        closingMany ||
         run?.closeReason !== undefined ||
         closedRuns.has(id) ||
         calls.has(heldId) ||
@@ -224,12 +239,10 @@ export function createAgentApprovalRuns(options: {
     },
     close,
     closeSender(senderId) {
-      for (const { key } of [...openRuns.values()]) {
-        if (key.senderId === senderId) close(key, "interrupted");
-      }
+      closeMany((key) => key.senderId === senderId);
     },
     closeAll() {
-      for (const { key } of [...openRuns.values()]) close(key, "interrupted");
+      closeMany(() => true);
     },
   };
 }
