@@ -687,6 +687,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     setRemovedApprovalsMounted(true);
     setRemovedApprovalsOpen(true);
   }, []);
+  // Approvals can change inside the extraction dialog, so re-count on close.
+  const handleExtractOpenChange = useCallback((open: boolean) => {
+    setExtractOpen(open);
+    if (!open) setApprovalsRevision((revision) => revision + 1);
+  }, []);
   // The list belongs to one project; a switch closes it instead of re-pointing.
   useEffect(() => setRemovedApprovalsOpen(false), [projectId]);
   // SRD/1 RA7 (4): the extraction review on screen re-reads after approvals.
@@ -2526,7 +2531,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         <Suspense fallback={null}>
           <ChronicleExtractDialog
             open={extractOpen}
-            onOpenChange={setExtractOpen}
+            onOpenChange={handleExtractOpenChange}
             onImported={refresh}
             scope={chronicleScope}
             isActive={isActive && workspaceReady}
