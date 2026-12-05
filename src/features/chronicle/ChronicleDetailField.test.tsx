@@ -50,6 +50,7 @@ vi.mock("@/hooks/useAutoSave", () => ({
       resume: autoSaveHarness.resume,
       flush: autoSaveHarness.flush,
       setDelay: vi.fn(),
+      status: () => "clean" as const,
     };
   },
 }));

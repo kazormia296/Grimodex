@@ -80,7 +80,11 @@ export interface AutoSave {
   resume: () => void;
   flush: (options?: AutoSaveFlushOptions) => Promise<void>;
   setDelay: (delayMs: number) => void;
+  status: () => AutoSaveStatus;
 }
+
+/** 保存の途中／保存できていない文がある／どちらでもない。 */
+export type AutoSaveStatus = "saving" | "unsaved" | "clean";
 
 export interface AutoSaveLifecycle {
   /** Effect setup, including React StrictMode's post-cleanup reactivation. */
@@ -755,7 +759,20 @@ export function createAutoSave(
     }
   }
 
-  const instance = { schedule, cancel, pause, resume, flush, setDelay };
+  function status(): AutoSaveStatus {
+    if (inFlight) return "saving";
+    return pending || lastFailed ? "unsaved" : "clean";
+  }
+
+  const instance = {
+    schedule,
+    cancel,
+    pause,
+    resume,
+    flush,
+    setDelay,
+    status,
+  };
   autoSavePendingWorkChecks.set(
     instance,
     () => pending || lastFailed || inFlight !== null || timerArmed,
@@ -813,6 +830,11 @@ export function useAutoSave(
     autoSaveRef.current?.setDelay(nextDelayMs);
   }, []);
 
+  const status = useCallback(
+    (): AutoSaveStatus => autoSaveRef.current?.status() ?? "clean",
+    [],
+  );
+
   useEffect(() => {
     setDelay(delayMs);
   }, [delayMs, setDelay]);
@@ -853,5 +875,5 @@ export function useAutoSave(
     };
   }, []);
 
-  return { schedule, cancel, pause, resume, flush, setDelay };
+  return { schedule, cancel, pause, resume, flush, setDelay, status };
 }
