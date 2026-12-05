@@ -94,10 +94,10 @@ const COUNTER_KEYS = [
   "cost",
 ] as const;
 const QUESTION_KEYS = ["question", "kind", "options", "allowFreeText"];
-// 一覧の版を残す余裕を取り、項目と適用 Phase の積も制限する。
-const MAX_BASIS_ENTRIES = 512;
-const MAX_EXPOSURE_ITEMS = 256;
-const MAX_APPLIED_PHASES = 64;
+// 章の一覧や型ごとの一覧は件数の上限が無いので、実質の制限は要求の byte 上限に任せる。
+const MAX_BASIS_ENTRIES = 8192;
+const MAX_EXPOSURE_ITEMS = 4096;
+const MAX_APPLIED_PHASES = 512;
 const utf8 = new TextEncoder();
 
 function isCount(value: unknown): value is number {

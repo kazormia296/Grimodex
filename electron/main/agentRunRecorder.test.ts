@@ -827,6 +827,15 @@ describe("途中経過のチェックポイント", () => {
         }),
       }),
     );
+    expect(await recorder.recordCheckpointCut(turn, search)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step: 7,
+        checkpoint: expect.objectContaining({
+          injection: { items: [exposureItem, ...variants], unrecorded: true },
+        }),
+      }),
+    );
     expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
   });
 

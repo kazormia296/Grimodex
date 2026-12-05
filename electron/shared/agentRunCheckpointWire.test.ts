@@ -132,9 +132,9 @@ describe("agent_run_checkpoint の入力", () => {
 
   it("basis・露出・注入・適用 Phase の件数に上限を設ける", () => {
     for (const extra of [0, 1]) {
-      const basis = Array.from({ length: 512 + extra }, () => basisEntry);
-      const exposure = Array.from({ length: 256 + extra }, () => exposureItem);
-      const appliedPhases = Array.from({ length: 64 + extra }, () => phase);
+      const basis = Array.from({ length: 8192 + extra }, () => basisEntry);
+      const exposure = Array.from({ length: 4096 + extra }, () => exposureItem);
+      const appliedPhases = Array.from({ length: 512 + extra }, () => phase);
       for (const cut of [
         { ...toolResult, basis },
         { ...toolResult, exposure },

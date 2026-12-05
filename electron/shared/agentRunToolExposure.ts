@@ -2,6 +2,7 @@
 export const AGENT_RUN_TOOL_EXPOSURE = Object.freeze({
   // dense の候補は索引の名前を優先し、その版を返さない。
   search_codex: "unsupported",
+  // 原稿由来 IR の旗（CHAT_AGENT_IR_ENABLED）が閉じている間の分類。
   search_events: "none",
   list_codex_by_type: "codex",
   get_codex_entry: "codex",
