@@ -688,7 +688,7 @@ jobs:
         run: pacman -Syu --noconfirm --needed pacman-contrib patchelf jq git
 
       - name: Download Electron Linux artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-linux
           path: packaging/arch
@@ -842,7 +842,7 @@ jobs:
           echo "Reusing successful host artifacts from run ${SOURCE_RUN_ID} at ${SOURCE_SHA}."
 
       - name: Download the successful Linux artifact from the source run
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-linux
           path: release-assets
@@ -851,7 +851,7 @@ jobs:
           run-id: ${{ needs.release-gate.outputs.source_run_id }}
 
       - name: Download the successful macOS artifact from the source run
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-mac
           path: release-assets
@@ -860,7 +860,7 @@ jobs:
           run-id: ${{ needs.release-gate.outputs.source_run_id }}
 
       - name: Download the successful Windows artifact from the source run
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-windows
           path: release-assets
@@ -995,7 +995,7 @@ jobs:
 
       - name: Download all host artifacts into one directory
         if: github.event_name == 'push'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: electron-*
           path: release-assets
@@ -1127,7 +1127,7 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' &&
           inputs.recover_draft == true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ steps.recovery-source.outputs.linux_artifact_id }}
           path: release-assets
@@ -1139,7 +1139,7 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' &&
           inputs.recover_draft == true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ steps.recovery-source.outputs.mac_artifact_id }}
           path: release-assets
@@ -1151,7 +1151,7 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' &&
           inputs.recover_draft == true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ steps.recovery-source.outputs.windows_artifact_id }}
           path: release-assets
@@ -1163,7 +1163,7 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' &&
           inputs.recover_draft == true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ steps.recovery-source.outputs.arch_artifact_id }}
           path: release-assets
