@@ -436,6 +436,15 @@ function BeatListItem({
       const loaded = await loadBeatTextByIndex(sceneId, unplacedIndex);
       if (!mountedRef.current) return;
       if (!loaded) return;
+      if (loaded.hasRuby) {
+        toast.info(
+          t(
+            "grid.card.beatHasRuby",
+            "ルビを含む Beat は、本文の画面で直してください",
+          ),
+        );
+        return;
+      }
       beatIdRef.current = loaded.id;
       draftController.reset(loaded.text);
       setDraft(loaded.text);

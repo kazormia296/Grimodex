@@ -2968,6 +2968,7 @@
       "convertToChapter": "Convert to chapter folder"
     },
     "card": {
+      "beatHasRuby": "This beat has ruby text. Edit it in the editor.",
       "synopsisPlaceholder": "Add synopsis…",
       "expandSynopsis": "Show more",
       "empty": "Empty scene",
