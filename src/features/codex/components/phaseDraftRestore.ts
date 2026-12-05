@@ -13,7 +13,10 @@ import {
 } from "@/hooks/detachedDrafts";
 import { AlreadyNotifiedSaveError } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import type { DocumentKey } from "@/features/editor/document/documentKey";
+import {
+  detailDraftKey,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
 import { getPhase } from "../phaseApi";
 
 export type PhaseDraftField = "summary" | "content";
@@ -72,7 +75,7 @@ export async function assertPhaseStillBased(
     throw new AlreadyNotifiedSaveError(message);
   }
   useExternalWriteStore.getState().pushConflict({
-    documentKey: view.documentKey,
+    documentKey: detailDraftKey(view.documentKey),
     sceneId: view.entryId,
     domain: "codex",
     opType: "phase.update",
@@ -128,6 +131,12 @@ export function usePhaseDraftRestore(options: {
       for (const field of FIELDS) {
         const { drafts, autoSave } = fields[field];
         for (const phaseId of drafts.keys()) {
+          // 帯を出すのはこの欄だけ（戻し直す時にもう一度確かめる）。
+          useExternalWriteStore
+            .getState()
+            .shiftConflict(
+              detailDraftKey({ kind: "codex", id: entryId, phaseId }),
+            );
           holdDetachedDraft<PhaseDraft["base"]>(
             keyOf(entryId, phaseId, field),
             {

@@ -47,6 +47,10 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
+import {
+  isDraftConflict,
+  useDetailDraftConflict,
+} from "@/features/concurrency/useDetailDraftConflict";
 import { keepMineInStandaloneEditor } from "@/features/editor/standaloneKeepMine";
 import { rootCause } from "@/lib/debugLog";
 import type { QuiescenceProviderFlushOptions } from "@/lib/quiescenceProviders";
@@ -225,21 +229,32 @@ export function DetailsTab({
         : null,
     [activePhaseId, entry.id],
   );
-  const entryPhaseConflict = useExternalWriteStore((state) =>
-    state.conflicts.find(
+  const entryPhaseConflict = useExternalWriteStore((state) => {
+    const found = state.conflicts.filter(
       (conflict) =>
         conflict.documentKey?.kind === "codex" &&
         conflict.documentKey.id === entry.id &&
         conflict.documentKey.phaseId !== null,
-    ),
+    );
+    // 外の書込みの衝突があれば、下書きの衝突より先に解く。
+    return found.find((conflict) => !isDraftConflict(conflict)) ?? found[0];
+  });
+  const conflictPhaseId =
+    entryPhaseConflict?.documentKey?.kind === "codex"
+      ? entryPhaseConflict.documentKey.phaseId
+      : null;
+  // 下書きの衝突の鍵（`draftOnly`）は帯だけに使い、保存の側には素の鍵を渡す。
+  const conflictSessionKey = useMemo<DocumentKey | null>(
+    () =>
+      conflictPhaseId
+        ? { kind: "codex", id: entry.id, phaseId: conflictPhaseId }
+        : null,
+    [conflictPhaseId, entry.id],
   );
   // Keep a conflict-staged Phase as the session owner even if scene/preview
   // navigation changes which Phase is currently rendered. Otherwise the old
   // paused drafts remain queued with no banner capable of resolving them.
-  const phaseSessionDocumentKey =
-    entryPhaseConflict?.documentKey?.kind === "codex"
-      ? entryPhaseConflict.documentKey
-      : activePhaseDocumentKey;
+  const phaseSessionDocumentKey = conflictSessionKey ?? activePhaseDocumentKey;
   const phaseSessionId =
     phaseSessionDocumentKey?.kind === "codex"
       ? phaseSessionDocumentKey.phaseId
@@ -252,10 +267,12 @@ export function DetailsTab({
       ? (state.reloadNonce[phaseSessionDocumentStateKey] ?? 0)
       : 0,
   );
+  const draft = useDetailDraftConflict(phaseSessionDocumentKey);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
   const seenPhaseReloadRef = useRef({
     stateKey: phaseSessionDocumentStateKey,
     nonce: phaseSessionReloadNonce,
+    draftNonce: draft.reloadNonce,
   });
 
   const documentKeyForPhase = useCallback(
@@ -649,16 +666,21 @@ export function DetailsTab({
   );
 
   useEffect(() => {
-    if (seenPhaseReloadRef.current.stateKey !== phaseSessionDocumentStateKey) {
+    const seen = seenPhaseReloadRef.current;
+    if (seen.stateKey !== phaseSessionDocumentStateKey) {
       seenPhaseReloadRef.current = {
         stateKey: phaseSessionDocumentStateKey,
         nonce: phaseSessionReloadNonce,
+        draftNonce: draft.reloadNonce,
       };
       return;
     }
     if (!phaseSessionDocumentKey || !phaseSessionId) return;
-    if (seenPhaseReloadRef.current.nonce === phaseSessionReloadNonce) return;
-    seenPhaseReloadRef.current.nonce = phaseSessionReloadNonce;
+    // 下書きの帯の再読み込みでは、中央と共有の衝突は片付けない。
+    const shared = seen.nonce !== phaseSessionReloadNonce;
+    if (!shared && seen.draftNonce === draft.reloadNonce) return;
+    seen.nonce = phaseSessionReloadNonce;
+    seen.draftNonce = draft.reloadNonce;
 
     let cancelled = false;
     phaseReloadingRef.current += 1;
@@ -687,7 +709,9 @@ export function DetailsTab({
             false,
             phaseEditorInstanceIdRef.current,
           );
-        useExternalWriteStore.getState().shiftConflict(phaseSessionDocumentKey);
+        const { shiftConflict } = useExternalWriteStore.getState();
+        if (shared) shiftConflict(phaseSessionDocumentKey);
+        shiftConflict(draft.draftKey!);
       } catch (error) {
         if (cancelled) return;
         toast.error(t("autoSave.failed", { reason: rootCause(error) }));
@@ -701,6 +725,8 @@ export function DetailsTab({
     };
   }, [
     activePhaseId,
+    draft.draftKey,
+    draft.reloadNonce,
     phaseSessionDocumentKey,
     phaseSessionDocumentStateKey,
     phaseSessionId,
@@ -900,7 +926,11 @@ export function DetailsTab({
       {phaseSessionDocumentKey && (
         <ExternalEditConflictBanner
           nodeId={entry.id}
-          documentKey={phaseSessionDocumentKey}
+          documentKey={
+            entryPhaseConflict && isDraftConflict(entryPhaseConflict)
+              ? draft.draftKey
+              : phaseSessionDocumentKey
+          }
           editorInstanceId={phaseEditorInstanceIdRef.current}
           onKeepMine={handlePhaseKeepMine}
           onReload={handlePhaseReload}
