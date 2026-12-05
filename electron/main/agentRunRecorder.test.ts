@@ -7,6 +7,7 @@ import type {
 import { parseAgentRunCheckpointRequest } from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import loopCheckpoint from "../shared/__fixtures__/agentLoopCheckpoint.json" with { type: "json" };
+import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunLedgerEntry,
@@ -693,7 +694,7 @@ describe("応答直後のチェックポイント", () => {
   );
 });
 
-describe("応答後の途中経過のチェックポイント", () => {
+describe("途中経過のチェックポイント", () => {
   const batch = {
     ...response,
     toolUses: [
@@ -719,6 +720,17 @@ describe("応答後の途中経過のチェックポイント", () => {
     isError: false,
     tokensUsed: 3,
   } satisfies AgentRunCheckpointCut;
+  const exposureItem = {
+    entryId: "entry",
+    entryVersion: 1,
+    appliedPhases: [{ phaseId: "phase", phaseVersion: 2 }],
+    released: false,
+  };
+  const injection = {
+    kind: "injection" as const,
+    items: [exposureItem],
+    unrecorded: false,
+  };
   const search = {
     ...answer,
     toolUseId: "search",
@@ -755,6 +767,110 @@ describe("応答後の途中経過のチェックポイント", () => {
     expect(await f.recorder.recordResponse(batch)).toBe("recorded");
     return f;
   }
+
+  it("応答前から注入の和集合と欠けた印を保存し、再送で step を進めない", async () => {
+    const { recorder, backend } = fixture();
+    await recorder.start(checkpointTurn);
+    const variants = [
+      { ...exposureItem, entryId: "other" },
+      { ...exposureItem, entryVersion: 2 },
+      { ...exposureItem, appliedPhases: [] },
+      { ...exposureItem, released: true },
+    ];
+    for (const cut of [
+      { ...injection, items: [] },
+      { ...injection, items: [exposureItem, exposureItem] },
+      { ...injection, items: [...variants, exposureItem] },
+      { ...injection, items: [], unrecorded: true },
+      { ...injection, items: [...variants].reverse() },
+    ]) {
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+    }
+    expect(
+      backend.agentRunWriteCheckpoint.mock.calls.map(([write]) => write),
+    ).toMatchObject([
+      {
+        step: 2,
+        checkpoint: {
+          conversation: [],
+          injection: { items: [], unrecorded: false },
+        },
+      },
+      {
+        step: 3,
+        checkpoint: {
+          conversation: [],
+          injection: { items: [exposureItem], unrecorded: false },
+        },
+      },
+      {
+        step: 4,
+        checkpoint: {
+          conversation: [],
+          injection: { items: [exposureItem, ...variants], unrecorded: false },
+        },
+      },
+      {
+        step: 5,
+        checkpoint: {
+          conversation: [],
+          injection: { items: [exposureItem, ...variants], unrecorded: true },
+        },
+      },
+    ]);
+    expect(await recorder.recordResponse(batch)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step: 6,
+        checkpoint: expect.objectContaining({
+          injection: { items: [exposureItem, ...variants], unrecorded: true },
+        }),
+      }),
+    );
+    expect(await recorder.recordCheckpointCut(turn, search)).toBe("recorded");
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        step: 7,
+        checkpoint: expect.objectContaining({
+          injection: { items: [exposureItem, ...variants], unrecorded: true },
+        }),
+      }),
+    );
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
+
+  it("結果の basis と露出の欄なし・空・ありを区別して保存する", async () => {
+    const { recorder, backend } = await startBatch();
+    const basis = [
+      { sourceKind: "codex_entry", sourceId: "entry", version: "1" },
+    ] as const;
+    const last = {
+      ...answer,
+      toolUseId: "ask-next",
+      basis: [...basis],
+      exposure: [exposureItem],
+    };
+    for (const cut of [
+      search,
+      { ...answer, basis: [], exposure: [] },
+      last,
+      last,
+    ]) {
+      expect(await recorder.recordCheckpointCut(turn, cut)).toBe("recorded");
+    }
+    expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(4);
+    const write = backend.agentRunWriteCheckpoint.mock.lastCall?.[0] as
+      | { checkpoint: AgentRunCheckpointV1 }
+      | undefined;
+    const saved = write?.checkpoint;
+    expect(saved).not.toHaveProperty("injection");
+    const results = saved?.conversation[0].results;
+    expect(results?.[0]).not.toHaveProperty("basis");
+    expect(results?.[0]).not.toHaveProperty("exposure");
+    expect(results?.[1]).toMatchObject({ basis: [], exposure: [] });
+    expect(results?.[2]).toMatchObject({ basis, exposure: [exposureItem] });
+    expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+  });
 
   it.each([
     { label: "中断なし", resume: false },
@@ -968,6 +1084,8 @@ describe("応答後の途中経過のチェックポイント", () => {
   it.each([
     ["未知の結果 ID", [], { ...answer, toolUseId: "unknown" }],
     ["内容が違う結果の再送", [answer], { ...answer, content: "別の回答" }],
+    ["basis が違う結果の再送", [answer], { ...answer, basis: [] }],
+    ["露出が違う結果の再送", [answer], { ...answer, exposure: [] }],
     [
       "省いた本文が違う結果の再送",
       [search],
@@ -1148,6 +1266,9 @@ describe("応答後の途中経過のチェックポイント", () => {
     const key =
       scenario === "project が違う" ? { ...turn, projectId: "other" } : turn;
     expect(await recorder.recordCheckpointCut(key, question)).toBe(expected);
+    expect(
+      await recorder.recordCheckpointCut(key, { ...injection, items: [] }),
+    ).toBe(expected);
     for (const method of Object.values(backend))
       expect(method).not.toHaveBeenCalled();
   });
