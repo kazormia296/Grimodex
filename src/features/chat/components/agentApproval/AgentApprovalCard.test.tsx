@@ -65,7 +65,7 @@ const DELETE: Card = {
     complete: true,
     participants: [{ entry: ref("c1", "灯台守"), role: "目撃者" }],
     scenes: [ref("s1", "")],
-    relations: [{ cause: ref("e1", "嵐の夜"), effect: ref("e2", null) }],
+    relations: [{ cause: ref("e1", "嵐の夜"), effect: ref("e2", "難破") }],
   },
 };
 
@@ -183,13 +183,13 @@ describe("AgentApprovalCard", () => {
     expect(screen.queryByTestId("agent-approval-card")).toBeNull();
   });
 
-  it("lists every deletion effect and names unreadable and untitled rows", async () => {
+  it("lists every deletion effect and names untitled rows", async () => {
     const { api } = fakeApi(awaiting(DELETE));
     await mount(api);
     const removals = screen.getByTestId("approval-removals");
     expect(removals).toHaveTextContent("灯台守（目撃者）");
     expect(removals).toHaveTextContent("common.untitled");
-    expect(removals).toHaveTextContent(`嵐の夜 → ${K}.unreadable`);
+    expect(removals).toHaveTextContent("嵐の夜 → 難破");
     expect(approveButton()).not.toBeNull();
   });
 
@@ -200,6 +200,31 @@ describe("AgentApprovalCard", () => {
         ...DELETE,
         removals: { ...DELETE.removals, complete: false },
       } as unknown as Card,
+      `${K}.incomplete`,
+    ],
+    [
+      "a deletion with an unreadable effect",
+      {
+        ...DELETE,
+        removals: {
+          complete: true,
+          participants: [],
+          scenes: [ref("s1", null)],
+          relations: [],
+        },
+      } as Card,
+      `${K}.incomplete`,
+    ],
+    [
+      "a replacement that removes an unreadable participant",
+      {
+        layout: "participants",
+        toolName: "set_event_participants",
+        event: ref("e1", "嵐の夜"),
+        complete: true,
+        before: [{ entry: ref("c1", null), role: null }],
+        after: [],
+      } as Card,
       `${K}.incomplete`,
     ],
     [
@@ -487,6 +512,9 @@ describe("AgentApprovalCard", () => {
     valueLines("abandoned", { kind: "flag", value: true }, context);
     valueLines("abandoned", { kind: "flag", value: false }, context);
     valueLines("notes", null, context);
+    expect(valueLines("loadBearing", null, context)).toEqual([
+      "foreshadow.loadBearing.unset",
+    ]);
 
     const link = {
       layout: "scene_link",
@@ -512,14 +540,19 @@ describe("AgentApprovalCard", () => {
           relations: [],
         },
       },
-      { ...link, toolName: "stamp_scene_event", linkedBefore: false },
+      {
+        ...link,
+        event: ref("e1", null),
+        toolName: "stamp_scene_event",
+        linkedBefore: false,
+      },
       { ...link, toolName: "unstamp_scene_event", linkedBefore: true },
       { ...relation, toolName: "add_event_relation", relatedBefore: false },
       { ...relation, toolName: "remove_event_relation", relatedBefore: true },
       {
         layout: "participants",
         toolName: "set_event_participants",
-        event: ref("e1", null),
+        event: ref("e1", "e"),
         complete: true,
         before: [],
         after: [{ entry: ref("c1", "c"), role: null, retained: true }],

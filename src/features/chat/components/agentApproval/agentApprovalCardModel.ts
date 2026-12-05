@@ -157,13 +157,9 @@ export function isDisplayableCard(card: AgentApprovalCard): boolean {
         isCreateTool(card.toolName) === (card.target === null)
       );
     case "delete":
-      return (
-        card.target !== null &&
-        areShownFields(card.fields) &&
-        card.removals?.complete === true
-      );
+      return areShownFields(card.fields) && !isIncompleteCard(card);
     case "participants":
-      return card.complete === true;
+      return !isIncompleteCard(card);
     case "tree":
       return (
         Array.isArray(card.changes) &&
@@ -187,11 +183,31 @@ function areShownFields(fields: readonly AgentApprovalFieldChange[]): boolean {
   );
 }
 
-/** 削除の影響か参加者の全件がそろっていないカードか。 */
+/**
+ * 削除と参加者の置き換えで、全件を示せないカードか。全件の印が無い場合と、
+ * 消える・入れ替わる相手に名前の読めない行がある場合（DR-A2-16）。
+ */
 export function isIncompleteCard(card: AgentApprovalCard): boolean {
-  if (card.layout === "delete") return card.removals?.complete !== true;
-  if (card.layout === "participants") return card.complete !== true;
-  return false;
+  let refs: readonly (AgentApprovalRef | null)[];
+  if (card.layout === "delete") {
+    if (card.removals?.complete !== true) return true;
+    const { participants, scenes, relations } = card.removals;
+    refs = [
+      card.target,
+      ...participants.map((participant) => participant.entry),
+      ...scenes,
+      ...relations.flatMap(({ cause, effect }) => [cause, effect]),
+    ];
+  } else if (card.layout === "participants") {
+    if (card.complete !== true) return true;
+    refs = [
+      card.event,
+      ...[...card.before, ...card.after].map(
+        (participant) => participant.entry,
+      ),
+    ];
+  } else return false;
+  return refs.some((ref) => !ref || ref.label === null);
 }
 
 export function cardNeedsCalendar(card: AgentApprovalCard): boolean {
@@ -256,7 +272,10 @@ export function valueLines(
   { t, lang, calendar }: ValueContext,
 ): readonly string[] {
   const empty = [t("chat.agentApproval.empty")];
-  if (value === null) return empty;
+  if (value === null)
+    return field === "loadBearing"
+      ? [t("foreshadow.loadBearing.unset")]
+      : empty;
   switch (value.kind) {
     case "text": {
       const key = CODE_LABEL_KEYS[field]?.[value.text];

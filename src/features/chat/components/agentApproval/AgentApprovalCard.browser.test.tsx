@@ -5,6 +5,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import type { AgentApprovalCard as Card } from "@/../electron/shared/agentApprovalWire";
+import { changeUiLanguage } from "@/lib/i18n";
 import AgentApprovalCard from "./AgentApprovalCard";
 import type { AgentApprovalCardApi } from "./useAgentApprovalCard";
 
@@ -74,6 +75,28 @@ function api(card: Card): AgentApprovalCardApi {
 }
 
 describe("AgentApprovalCard layout", () => {
+  it.each([
+    ["ja", "承認して実行"],
+    ["en", "Approve and apply"],
+  ])("resolves its strings in %s", async (language, approve) => {
+    await changeUiLanguage(language);
+    try {
+      render(
+        <AgentApprovalCard
+          projectId="p1"
+          interactionId="i1"
+          api={api(CARDS[1][1])}
+        />,
+      );
+      await screen.findByRole("button", { name: approve });
+      expect(screen.getByTestId("agent-approval-card").textContent).not.toMatch(
+        /chat\.agentApproval|common\.|\{\{/,
+      );
+    } finally {
+      await changeUiLanguage("ja");
+    }
+  });
+
   it.each(CARDS)(
     "keeps the %s card inside a narrow column",
     async (_name, card) => {
