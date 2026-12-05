@@ -11,6 +11,11 @@ import {
 } from "../shared/agentRunLifecycleWire.js";
 import { resolveAgentRunStopWord } from "../shared/agentRunStopReason.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
+import {
+  approvalCloseReason,
+  releaseApprovalWaits,
+  type AgentRunApprovalWaits,
+} from "./agentRunApprovalWaits.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
 import type { SenderLike } from "./agentRunRecording.js";
@@ -39,6 +44,8 @@ interface AgentRunNotificationLifecycle {
   >;
   workspaceMatches(expectedWorkspacePath: string): boolean;
   readonly deadlineMs?: number;
+  /** 承認の待ちを持つ側。渡されなければ何もしない。 */
+  readonly approvalRuns?: Pick<AgentRunApprovalWaits, "close">;
 }
 
 export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
@@ -216,6 +223,15 @@ export async function notifyAgentRun(
     const senderId = context.sender.id;
     const key = { senderId, operationId };
     const projectKey = { ...key, projectId };
+    // 承認の待ちは、直列の列へ積む前に解く。列の先行が詰まって期限切れになっても残さない。
+    if (request.event === "finalizing" || request.event === "closed") {
+      const stop = resolveAgentRunStopWord(request.word, { recorded: true });
+      if (stop && (request.event === "closed" || stop.kind === "terminal")) {
+        releaseApprovalWaits(() =>
+          lifecycle.approvalRuns?.close(projectKey, approvalCloseReason(stop)),
+        );
+      }
+    }
     const { recorder } = lifecycle;
     const { pending, recorded, startsInFlight } =
       notificationStateFor(lifecycle);

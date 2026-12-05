@@ -139,7 +139,9 @@ async function openFixture({
   toolInputDigest = () => fixtureDigest,
   w0,
   binding,
+  approvalRuns,
 }: {
+  approvalRuns?: Parameters<typeof createAgentRunRecorder>[0]["approvalRuns"];
   route?: TurnFixture["route"];
   projectId?: string;
   readPersistence?: boolean;
@@ -199,6 +201,7 @@ async function openFixture({
     isEnabled: () => true,
     toolInputDigest,
     newRunId: randomUUID,
+    approvalRuns,
     readTurnPersistence: readPersistence
       ? async ({
           projectId,
@@ -284,8 +287,11 @@ async function recordToolCall(
   ).toBe("recorded");
 }
 
-async function approvalFixture(record = true) {
-  const fixture = await openFixture();
+async function approvalFixture(
+  record = true,
+  options?: Parameters<typeof openFixture>[0],
+) {
+  const fixture = await openFixture(options);
   const { runId, digest, turn } = fixture;
   const entry: AgentRunLedgerEntry = {
     executionId: "execution",
@@ -2544,6 +2550,31 @@ describe("AgentRun approval port contract against Native", () => {
       version: 0,
     });
   });
+
+  // 停止（cancelled になる）は次の試験。中断は行が残るので、口の理由は interrupted。
+  it.each(["closeSender", "closeAll"] as const)(
+    "中断で待ちを解いても（%s）、承認の行は pending のまま残る",
+    async (release) => {
+      const approvalRuns = {
+        close: vi.fn(),
+        closeSender: vi.fn(),
+        closeAll: vi.fn(),
+      };
+      const { native, recorder, turn, approval } = await approvalFixture(true, {
+        approvalRuns,
+      });
+      await recorder.openApproval(approval);
+      const unsettled =
+        release === "closeSender"
+          ? await recorder.interruptSender(turn.senderId, "renderer_lost")
+          : await recorder.interruptForSwitch("workspace_switched");
+      expect(unsettled).toEqual([]);
+      expect(approvalRuns[release]).toHaveBeenCalled();
+      expect(
+        await readInteraction(native, approval.interactionId),
+      ).toMatchObject({ status: "pending", request: approval.request });
+    },
+  );
 
   it("cancels and scrubs a pending approval and ledger when the run stops", async () => {
     const { native, recorder, runId, turn, approval } = await approvalFixture();

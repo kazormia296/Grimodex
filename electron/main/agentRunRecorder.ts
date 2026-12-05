@@ -15,6 +15,10 @@ import {
 } from "../shared/agentRunTypes.js";
 import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  releaseApprovalWaits,
+  type AgentRunApprovalWaits,
+} from "./agentRunApprovalWaits.js";
+import {
   buildAgentRunCutCheckpoint,
   buildAgentRunResponseCheckpoint,
   buildInitialAgentRunCheckpoint,
@@ -366,6 +370,8 @@ interface RecorderDeps {
   readTurnPersistence?(key: TurnPersistenceKey): Promise<TurnPersistence>;
   logger?: { warn(message: string): void };
   heartbeatIntervalMs?: number;
+  /** 承認の待ちを持つ側。main 起点の中断で、状態を変える前に解く。 */
+  approvalRuns?: AgentRunApprovalWaits;
 }
 
 const terminalStatuses = new Set<AgentRunStatus>([
@@ -393,6 +399,7 @@ export function createAgentRunRecorder({
   readTurnPersistence,
   logger,
   heartbeatIntervalMs = AGENT_RUN_HEARTBEAT_INTERVAL_MS,
+  approvalRuns,
 }: RecorderDeps): AgentRunRecorder {
   let workspace = createWorkspace();
   const transactions = new AsyncLocalStorage<Transaction>();
@@ -1088,6 +1095,7 @@ export function createAgentRunRecorder({
   }
 
   function interruptForSwitch(scope: Workspace, reason: InterruptReason) {
+    releaseApprovalWaits(() => approvalRuns?.closeAll());
     scope.switching ??= quiesce(scope)
       .then(() => {
         if (scope !== workspace) throw new Error("AGENT_RUN_WORKSPACE_CHANGED");
@@ -1951,10 +1959,12 @@ export function createAgentRunRecorder({
     },
 
     interruptAll(reason) {
+      releaseApprovalWaits(() => approvalRuns?.closeAll());
       return interruptAdmitted(reason);
     },
 
     interruptSender(senderId, reason) {
+      releaseApprovalWaits(() => approvalRuns?.closeSender(senderId));
       return interruptAdmitted(reason, senderId);
     },
 
