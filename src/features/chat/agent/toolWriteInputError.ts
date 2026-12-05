@@ -18,11 +18,6 @@ export function unsupportedWriteToolInput(
   if (!isAgentForeshadowSecretInputSupported(name, params))
     return UNSUPPORTED_FORESHADOW_SECRET_ERROR;
 
-  // update_event advertises precision, but the current main grant does not
-  // accept it. Explain that refusal without changing the tool or grant schema.
-  if (name === "update_event" && Object.hasOwn(params, "precision"))
-    return "Omit precision when updating an event and try again.";
-
   const properties = TOOL_MAP.get(name)?.inputSchema.properties;
   if (!properties) return null;
   // These older calls can carry secret=false even though current schemas omit it.
