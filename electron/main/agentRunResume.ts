@@ -201,10 +201,12 @@ async function beforeResponse(
       assistantMessageId: origin.assistant.id,
       w0,
     });
-  // W0 だけを採用する。以後の切れ目や露出の根拠は 5-3d 以降が扱う。
+  // W0 だけを採用する。応答前の注入の記録は派生した内容が無いので、照合から外し引き継がない。
+  const w0Only: Record<string, unknown> = { ...checkpoint };
+  delete w0Only.injection;
   if (
     !initial ||
-    initial.digest !== digest ||
+    initial.digest !== sha256Hex(canonicalJson(w0Only)) ||
     sha256Hex(canonicalJson(checkpoint)) !== digest
   )
     return unavailable();

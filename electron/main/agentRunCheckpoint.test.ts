@@ -1,7 +1,10 @@
 import { expect, it } from "vitest";
 import {
+  buildAgentRunCutCheckpoint,
   buildInitialAgentRunCheckpoint,
+  hasAgentRunCheckpointV1State,
   ledgerCoveredByCheckpoint,
+  type AgentRunCheckpointV1,
 } from "./agentRunCheckpoint.js";
 
 const input = {
@@ -134,6 +137,35 @@ const w1 = {
   phase: "terminal",
   conversation: [{ ...entry, results: [result] }, terminal],
 };
+
+it("新しい欄を持たない v1 を読み、従来の計数を併合する", () => {
+  const checkpoint: AgentRunCheckpointV1 = JSON.parse(
+    JSON.stringify({
+      ...w0,
+      phase: "batch",
+      conversation: [{ ...entry, results: [result] }],
+    }),
+  );
+  expect(
+    hasAgentRunCheckpointV1State({ ...checkpoint }, checkpoint.origin),
+  ).toBe(true);
+  expect(ledgerCoveredByCheckpoint(["batch"], checkpoint)).toBe(true);
+  const counters = { ...checkpoint.counters, totalCalls: 1 };
+  const next = buildAgentRunCutCheckpoint(
+    checkpoint,
+    {
+      tools: new Map([["tool", { name: "search_events" }]]),
+      totalCalls: 1,
+      userQuestionCalls: 0,
+    },
+    { kind: "counters", counters },
+  );
+  expect(next?.checkpoint).toStrictEqual({
+    ...checkpoint,
+    counters,
+    phase: "awaiting_response",
+  });
+});
 
 it.each([
   ["台帳が空で有効な W0", [], w0, true],
