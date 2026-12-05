@@ -2521,7 +2521,9 @@
         "relationExists": "既に同じ関係が登録されています（適用不要）",
         "entryAmbiguous": "既存 Entry 候補が複数あり、Binding が未解決です",
         "detailUnmapped": "Detail 定義が未割当です",
-        "phaseAmbiguous": "既存 Phase 候補が複数あります"
+        "phaseAmbiguous": "既存 Phase 候補が複数あります",
+        "relationSelf": "両端が同じ Codex 項目のため、登録できません",
+        "relationEndpoints": "先に両端の Entity proposal を承認してください"
       }
     },
     "candidates": {
