@@ -452,3 +452,65 @@ describe("UnplacedBeatItem — 日本語の変換中", () => {
     expect(storedText()).toBe("古い文と変換");
   });
 });
+
+describe("UnplacedBeatItem — 本文から戻した中身（ルビと印）", () => {
+  const ai = {
+    type: "authorship",
+    attrs: { source: "ai", model: "provider/model", manualOverride: false },
+  };
+  const body: UnplacedBeat["content"] = [
+    { type: "text", text: "前の文" },
+    { type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } },
+    { type: "text", text: "AI の文", marks: [ai] },
+  ];
+  const stored = () => store().getBeats(SCENE)[0]!.content!;
+  const marked = (value: string) =>
+    stored()
+      .filter((node) =>
+        (node.marks as { type: string }[] | undefined)?.some(
+          (mark) => mark.type === "authorship",
+        ),
+      )
+      .map((node) => node.text)
+      .join("")
+      .includes(value);
+
+  it("欄に中身が出て、打ってもルビと印が残り、打った文は AI の印を持たない", async () => {
+    store().setBeats(SCENE, [{ ...beat(""), content: body }], "load");
+    const [editor] = await renderFields();
+    expect(editor.getText()).toContain("前の文");
+    expect(editor.view.dom.querySelector("rt")?.textContent).toBe("かんじ");
+
+    await type(editor, "打鍵");
+
+    expect(stored().map((node) => node.type)).toContain("ruby");
+    expect(
+      stored()
+        .map((node) => node.text ?? "")
+        .join(""),
+    ).toContain("打鍵");
+    expect(marked("AI の文")).toBe(true);
+    expect(marked("打鍵")).toBe(false);
+  });
+
+  it("欄の外の編集に追いつく時は、当てた中身の印を外さない", async () => {
+    // 欄の全体が AI の文の時の差し替えは、AI の範囲の中への打ち直しに見える。
+    store().setBeats(
+      SCENE,
+      [
+        {
+          ...beat(""),
+          content: [{ type: "text", text: "AI の文", marks: [ai] }],
+        },
+      ],
+      "load",
+    );
+    const [editor] = await renderFields();
+
+    await editOutside([{ type: "text", text: "直した AI の文", marks: [ai] }]);
+    await type(editor, "打鍵");
+
+    expect(marked("直した AI の文")).toBe(true);
+    expect(marked("打鍵")).toBe(false);
+  });
+});
