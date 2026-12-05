@@ -132,8 +132,8 @@ export const AGENT_APPROVAL_TRANSLATIONS = {
         relation: {
           cause: "Cause",
           effect: "Effect",
-          add: "Add relation",
-          remove: "Remove relation",
+          add: "Add",
+          remove: "Remove",
           related: "Now: related",
           notRelated: "Now: not related",
         },
