@@ -7,7 +7,7 @@ const holds = new Set<{ sceneId: string; active: () => boolean }>();
 /**
  * この場面の版を引き継がない条件を足す（戻り値で外す）。引き継ぐと、保存の拒否で DB に残って
  * いた Grid の分が上書きされる場合に使う：読込みが走っている（書込みの前の列を置き場に入れ
- * 得る）、未配置ビートの欄が打った文を残して追いついていない。
+ * 得る）、未配置ビートの欄の文が置き場と違う（後で欄の文が置き場へ戻り得る）。
  */
 export function holdSceneVersionHandoff(
   sceneId: string,

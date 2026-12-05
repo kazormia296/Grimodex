@@ -365,13 +365,18 @@ export function useEditorPaneDocumentLoad({
                   : { mode: "auto" as const, sceneId: target.phase.sceneId };
           // 読込みが走る間は版を引き継がせない。下の置き場への反映まで同期で進む。
           const releaseVersionHold = holdSceneVersionHandoff(nodeId);
+          // 解くのは続きの先頭で行う。finally で解くと、続きが走る前に隙間ができる。
           const loaded = await loadEditorDocument(target, {
             codex: {
               phase: phaseContext,
               sceneTimeIndex: phaseSceneTimeIndex,
               resolutionMode: phaseResolutionMode,
             },
-          }).finally(releaseVersionHold);
+          }).catch((error: unknown) => {
+            releaseVersionHold();
+            throw error;
+          });
+          releaseVersionHold();
           if (isLoadStale()) return;
           attemptedKey = documentKeyFromBinding(loaded.binding);
           let loadedBinding = loaded.binding;

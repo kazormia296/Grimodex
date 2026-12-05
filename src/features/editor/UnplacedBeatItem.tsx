@@ -238,16 +238,20 @@ export function UnplacedBeatItem({
 
   useLicenseEditableSync(editor, locked);
 
-  // 欄が置き場と違う文を持っている間は、通常の表示へ版を引き継がせない（次の保存が拒まれる）。
+  // 欄の先頭の段落が置き場の中身と同じと言えない間は、通常の表示へ版を引き継がせない（次の
+  // 保存が拒まれる）。変換中と確定の直後、打った文が置き場から消えた欄、段落で始まらない欄が
+  // 当たる。引き継ぐと、欄が後で置き場へ書く文が版の検査を通り、Grid の分を消す。
   useEffect(
     () =>
-      holdSceneVersionHandoff(
-        sceneId,
-        () =>
-          keepsOwnTextRef.current ||
-          editor?.state.doc.firstChild?.isTextblock === false,
-      ),
-    [sceneId, editor],
+      holdSceneVersionHandoff(sceneId, () => {
+        if (!editor || editor.isDestroyed) return false;
+        const stored = useUnplacedBeatsStore
+          .getState()
+          .getBeats(sceneId)
+          .find((item) => item.id === beat.id);
+        return !stored || !compareShown(editor, stored.content).same;
+      }),
+    [sceneId, beat.id, editor],
   );
 
   const handlePlaceAtEnd = useCallback(() => {
