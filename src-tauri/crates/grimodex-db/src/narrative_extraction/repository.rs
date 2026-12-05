@@ -399,43 +399,6 @@ pub(crate) fn ensure_proposal_not_applied(
     Ok(())
 }
 
-/// Reject mutations that could reopen a current Chronicle v2 ProposalSet
-/// after its atomic Apply. A rejected Decision is the sole exception and is
-/// handled by `append_decision_on_conn`: it lets workspaces produced by older
-/// partial-Apply builds terminalize their unapplied remainder instead of
-/// leaving a permanently resumable review.
-pub(crate) fn ensure_current_chronicle_proposal_set_unconsumed(
-    conn: &Connection,
-    proposal_id: &str,
-) -> anyhow::Result<()> {
-    let set_context: Option<(String, String, i64)> = conn
-        .query_row(
-            "SELECT proposal_set.run_id, proposal_set.project_id,
-                    (SELECT COUNT(*)
-                       FROM narrative_proposal_applications application
-                       JOIN narrative_proposals sibling
-                         ON sibling.id = application.proposal_id
-                      WHERE sibling.proposal_set_id = proposal.proposal_set_id)
-               FROM narrative_proposals proposal
-               JOIN narrative_proposal_sets proposal_set
-                 ON proposal_set.id = proposal.proposal_set_id
-              WHERE proposal.id = ?1",
-            params![proposal_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((run_id, project_id, set_application_count)) = set_context {
-        if set_application_count > 0
-            && current_chronicle_run_spec_for_run(conn, &project_id, &run_id)?
-        {
-            anyhow::bail!(
-                "NEX_CHRONICLE_APPLY_SET_CONSUMED: current Chronicle ProposalSet already owns {set_application_count} Application row(s)"
-            );
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn ensure_run_project(
     conn: &Connection,
     run_id: &str,
@@ -2142,8 +2105,8 @@ pub(crate) struct VerifiedChronicleRevisionReviewAuthority {
     run_id: String,
 }
 
-/// Verify the Snapshot/catalog authority once per Decision or Commit coverage
-/// transaction. Commit coverage may inspect many approved/rejected Proposals;
+/// Verify the Snapshot/catalog authority once per Decision or Commit review
+/// transaction. A Commit may select many approved Proposals;
 /// parsing and hashing the complete Snapshot for every row would hold the
 /// `BEGIN IMMEDIATE` lock for O(P * snapshotBytes).
 pub(crate) fn load_verified_chronicle_revision_review_authority(
@@ -5695,7 +5658,6 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
     catalog_tokens: Option<&mut CatalogTokenMemo>,
 ) -> anyhow::Result<Value> {
     ensure_proposal_not_applied(conn, &payload.proposal_id)?;
-    ensure_current_chronicle_proposal_set_unconsumed(conn, &payload.proposal_id)?;
     let payload_json = serde_json::to_string(&payload.payload_json)?;
     let revision_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -5986,9 +5948,6 @@ fn append_decision_on_conn_with_reuse(
     let proposal_status = map_decision_to_status(&payload.decision)?;
     ensure_nir1_entity_relation_decision_is_appendable(conn, payload)?;
     ensure_proposal_not_applied(conn, &payload.proposal_id)?;
-    if proposal_status != "rejected" {
-        ensure_current_chronicle_proposal_set_unconsumed(conn, &payload.proposal_id)?;
-    }
     let decision_value = payload
         .decision_json
         .clone()
