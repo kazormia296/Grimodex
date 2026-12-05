@@ -4243,6 +4243,40 @@ describe("relation approval duplicate serialization", () => {
     expect(sibling?.blockedReason).toBeUndefined();
   });
 
+  it("止めた行は却下でき、承認した側を却下すると承認できるようになる", async () => {
+    appendHumanDecisionMock.mockReset().mockResolvedValue(undefined);
+    showRelations([
+      relationRow("rel-b", "ne-left-a", "ne-right"),
+      relationRow("rel-a", "ne-left-b", "ne-right"),
+    ]);
+    const row = (id: string) =>
+      useCodexStructureExtractionStore
+        .getState()
+        .projection?.relationProposals.find(
+          ({ proposalId }) => proposalId === id,
+        );
+    const decide = (proposalId: string, status: "approved" | "rejected") =>
+      decideCodexStructureProposal({ proposalId, status, kind: "relation" });
+
+    await decide("rel-b", "approved");
+    await decide("rel-a", "rejected");
+    expect(row("rel-a")).toMatchObject({
+      status: "rejected",
+      applicability: "blocked",
+      blockedReason: "同じ内容の関係を承認済みです",
+    });
+    expect(appendHumanDecisionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ proposalId: "rel-a", decision: "rejected" }),
+    );
+
+    await decide("rel-b", "rejected");
+    expect(row("rel-a")).toMatchObject({
+      status: "rejected",
+      applicability: "applicable",
+    });
+    expect(row("rel-a")?.blockedReason).toBeUndefined();
+  });
+
   it("keeps the click order of one Relation while another approval is in flight", async () => {
     // 向きが逆の 2 本は別の内容なので、両方とも承認できる。
     showRelations([
