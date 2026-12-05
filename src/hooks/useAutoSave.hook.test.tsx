@@ -9,6 +9,8 @@ import {
   hasPendingOrFailedAutoSaveForDocument,
   registerAutoSaveForQuiesce,
   useAutoSave,
+  flushDetachedAutoSaves,
+  discardAllAutoSaves,
 } from "./useAutoSave";
 import { _resetEditorAnalysisSchedulerForTests } from "@/lib/editorAnalysisScheduler";
 
@@ -87,6 +89,56 @@ describe("useAutoSave callback freshness", () => {
     release();
     await quiescing;
     expect(quiesced).toBe(true);
+  });
+
+  it("flushes a detached draft only after the given save settles", async () => {
+    const save = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("disk full"))
+      .mockResolvedValue(undefined);
+    const { result, unmount } = renderHook(() =>
+      useAutoSave(save, 100, { detachedOwner: () => "owner" }),
+    );
+    act(() => result.current.schedule());
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    let release!: () => void;
+    const first = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const flushing = flushDetachedAutoSaves("owner", first);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(save).toHaveBeenCalledOnce();
+
+    release();
+    await flushing;
+    expect(save).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry a detached draft when the given save fails", async () => {
+    const save = vi.fn().mockRejectedValue(new Error("disk full"));
+    const { result, unmount } = renderHook(() =>
+      useAutoSave(save, 100, { detachedOwner: () => "owner-failed" }),
+    );
+    act(() => result.current.schedule());
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const failed = Promise.reject(new Error("newer save failed"));
+    failed.catch(() => {});
+
+    await expect(
+      flushDetachedAutoSaves("owner-failed", failed),
+    ).rejects.toThrow("newer save failed");
+
+    expect(save).toHaveBeenCalledOnce();
+    discardAllAutoSaves();
   });
 
   it("retains a failed unmount flush for the next global quiesce retry", async () => {

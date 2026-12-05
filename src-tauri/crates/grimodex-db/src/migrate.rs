@@ -13,6 +13,53 @@ enum ConvergedPreviousFinalize {
 
 type ForeignKeyViolation = (String, Option<i64>, String, i64);
 
+const CHANGE_EVENTS_SCENE_REF_REPAIR_ID: &str = "change-events-scene-ref-repair";
+const CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID: &str =
+    "change-events-scene-ref-repair-incomplete";
+const CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION: i64 = 1;
+
+fn repair_change_event_scene_refs_if_due(conn: &Connection, required: i64) -> anyhow::Result<()> {
+    if grimodex_core::workspace_schema::change_event_scene_ref_repair_settled(conn, required)? {
+        return Ok(());
+    }
+
+    conn.execute_batch("SAVEPOINT change_events_scene_ref_repair")?;
+    let repaired = crate::change_events::repair_change_event_scene_refs(conn).and_then(|()| {
+        conn.execute_batch("RELEASE change_events_scene_ref_repair")
+            .map_err(Into::into)
+    });
+    let marker = match repaired {
+        Ok(()) => CHANGE_EVENTS_SCENE_REF_REPAIR_ID,
+        Err(error) => {
+            conn.execute_batch(
+                "ROLLBACK TO change_events_scene_ref_repair; RELEASE change_events_scene_ref_repair",
+            )
+            .context("roll back change-event scene reference repair")?;
+            tracing::warn!(
+                target: "scene_ref_repair",
+                "scene-reference repair rolled back; recording incomplete marker"
+            );
+            tracing::debug!(target: "scene_ref_repair", %error, "scene-reference repair error");
+            CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID
+        }
+    };
+    conn.execute(
+        "INSERT INTO schema_data_migrations (migration_id, contract_version, applied_at)
+         VALUES (?1, ?2, datetime('now'))
+         ON CONFLICT(migration_id) DO UPDATE SET
+             contract_version = excluded.contract_version, applied_at = excluded.applied_at",
+        (marker, required),
+    )
+    .context("record change-event scene reference repair marker")?;
+    if marker == CHANGE_EVENTS_SCENE_REF_REPAIR_ID {
+        conn.execute(
+            "DELETE FROM schema_data_migrations WHERE migration_id = ?1",
+            [CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID],
+        )?;
+    }
+    Ok(())
+}
+
 impl Database {
     /// First workspace schema that owns the `schema_data_migrations` table.
     /// Restore compatibility may treat a missing table as provably
@@ -4981,6 +5028,7 @@ impl Database {
                     CREATE INDEX IF NOT EXISTS idx_agent_run_interactions_run_id ON agent_run_interactions(run_id);",
             )?;
             Self::install_mastra_step_storage(&conn)?;
+            repair_change_event_scene_refs_if_due(&conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?;
             // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
             // per-table triggers. Idempotent and last, so every table the
             // passes above created is covered; inside the same savepoint as
@@ -10917,6 +10965,125 @@ mod tests {
         Arc,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn scene_ref_markers_gate_forced_restore_migration_and_retry_at_a_new_contract(
+    ) -> anyhow::Result<()> {
+        use grimodex_core::workspace_schema as checkpoint;
+
+        assert_eq!(
+            CHANGE_EVENTS_SCENE_REF_REPAIR_ID,
+            checkpoint::CHANGE_EVENTS_SCENE_REF_REPAIR_ID
+        );
+        assert_eq!(
+            CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID,
+            checkpoint::CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID,
+        );
+        let required = CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION;
+        assert_eq!(required, checkpoint::CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION);
+
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects(id, title) VALUES ('hsr1', 'Synthetic');
+                 INSERT INTO tree_nodes(id, project_id, node_type) VALUES ('lost', 'hsr1', 'scene');
+                 DROP TRIGGER change_events_scene_ref_capture;",
+            )?;
+            append_change_events_in_tx(
+                conn,
+                "hsr1",
+                "synthetic",
+                &[AppendChangeEvent {
+                    event_uid: "event".into(),
+                    scene_id: Some("lost".into()),
+                    domain: "editor".into(),
+                    op_type: "doc.step".into(),
+                    entity_type: None,
+                    entity_id: Some("lost".into()),
+                    payload: "{}".into(),
+                    timestamp: 1,
+                }],
+            )?;
+            conn.execute_batch("DELETE FROM tree_nodes WHERE id = 'lost';")?;
+            conn.execute_batch(checkpoint::CHANGE_EVENTS_SCENE_REF_CAPTURE_SQL)?;
+            Ok(())
+        })?;
+        let unresolved = vec![(Some("hsr1".to_string()), Some(1))];
+        for marker in [
+            CHANGE_EVENTS_SCENE_REF_REPAIR_ID,
+            CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID,
+        ] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM schema_data_migrations WHERE migration_id IN (?1, ?2)",
+                    (
+                        CHANGE_EVENTS_SCENE_REF_REPAIR_ID,
+                        CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID,
+                    ),
+                )?;
+                conn.execute(
+                    "INSERT INTO schema_data_migrations (migration_id, contract_version, applied_at)
+                     VALUES (?1, ?2, datetime('now'))",
+                    (marker, required + 1),
+                )?;
+                assert!(checkpoint::has_current_schema_checkpoint_invariants(conn)?);
+                assert!(!checkpoint::change_event_scene_ref_repair_settled(
+                    conn,
+                    required + 2
+                )?);
+                Ok(())
+            })?;
+            db.migrate_for_restore_preflight()?;
+            assert_eq!(
+                db.with_conn(crate::change_events::unresolved_change_event_scene_refs)?,
+                unresolved
+            );
+        }
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM schema_data_migrations WHERE migration_id = ?1",
+                [CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID],
+            )?;
+            assert!(!checkpoint::has_current_schema_checkpoint_invariants(conn)?);
+            Ok(())
+        })?;
+        db.migrate_for_restore_preflight()?;
+        db.with_conn(|conn| {
+            assert!(checkpoint::has_current_schema_checkpoint_invariants(conn)?);
+            assert!(crate::change_events::unresolved_change_event_scene_refs(conn)?.is_empty());
+            conn.execute(
+                "INSERT INTO schema_data_migrations (migration_id, contract_version, applied_at)
+                 VALUES (?1, ?2, datetime('now'))",
+                (CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID, required),
+            )?;
+            conn.execute(
+                "UPDATE change_events SET scene_ref = NULL WHERE project_id = 'hsr1'",
+                [],
+            )?;
+            assert!(!checkpoint::change_event_scene_ref_repair_settled(
+                conn,
+                required + 1
+            )?);
+            // Run the production marker gate with the next build's required version.
+            conn.execute_batch("SAVEPOINT narrative_c2_schema_32")?;
+            repair_change_event_scene_refs_if_due(conn, required + 1)?;
+            conn.execute_batch("RELEASE narrative_c2_schema_32")?;
+            let actual: (i64, bool) = conn.query_row(
+                "SELECT contract_version,
+                        EXISTS(SELECT 1 FROM schema_data_migrations WHERE migration_id = ?2)
+                   FROM schema_data_migrations WHERE migration_id = ?1",
+                (
+                    CHANGE_EVENTS_SCENE_REF_REPAIR_ID,
+                    CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID,
+                ),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(actual, (required + 1, false));
+            assert!(crate::change_events::unresolved_change_event_scene_refs(conn)?.is_empty());
+            Ok(())
+        })
+    }
 
     #[test]
     fn current_schema_migration_repairs_missing_scene_ref_and_missing_or_stale_trigger() {
