@@ -5293,6 +5293,27 @@ mod tests {
     }
 
     #[test]
+    fn agent_record_guard_lists_every_agent_record_table_in_the_schema() {
+        // A table added later under these prefixes must join the guard.
+        let db = current_schema_db();
+        let mut schema = db
+            .execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'
+                    AND (name LIKE 'agent\\_run%' ESCAPE '\\' OR name LIKE 'mastra\\_%' ESCAPE '\\')",
+                &[],
+                "all",
+            )
+            .expect("list agent record tables")
+            .into_iter()
+            .map(|row| row["name"].as_str().expect("table name").to_string())
+            .collect::<Vec<_>>();
+        schema.sort();
+        let mut listed = AGENT_RECORD_TABLES.map(str::to_string).to_vec();
+        listed.sort();
+        assert_eq!(schema, listed);
+    }
+
+    #[test]
     fn agent_record_generic_sql_protects_live_rows() {
         let db = agent_record_seeded_db();
         for (table, column, insert) in [
