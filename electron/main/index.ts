@@ -123,9 +123,12 @@ import { createVivliostyleManager } from "./vivliostyle.js";
 import {
   createMainWindow,
   getWindow,
+  panelWindowControl,
   resetWindowTitles,
   setWindowTitleLock,
 } from "./windows.js";
+import { createPanelWorkspaceFollow } from "./panelWorkspaceFollow.js";
+import { parseWorkspaceLifecycleView } from "./workspaceLifecycleView.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import {
@@ -981,6 +984,14 @@ if (!gotSingleInstanceLock) {
       mastraTurnOwner,
       // DR-A3-23: keep recording closed until PR 5 and the author approves enabling it.
       { enabled: false },
+      undefined,
+      createPanelWorkspaceFollow({
+        windows: panelWindowControl,
+        readLifecycle: async () => {
+          const raw = await backend?.getWorkspaceLifecycleView?.();
+          return raw === undefined ? null : parseWorkspaceLifecycleView(raw);
+        },
+      }),
     );
     // TSFn 配線（backend.onEvent → 全窓 broadcast）を含む（§7.1、S7）。
     // 登録時に flush される backend:ready は窓生成前のため renderer には

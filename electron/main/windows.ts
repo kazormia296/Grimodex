@@ -18,6 +18,7 @@ import type { BrowserWindowConstructorOptions } from "electron";
 
 import { IPC } from "../shared/ipcContract.js";
 import { getDevRendererUrl } from "./devRendererUrl.js";
+import type { PanelWindowControl } from "./panelWorkspaceFollow.js";
 import { PROD_INDEX_URL } from "./protocol.js";
 import {
   applicationMenuPolicy,
@@ -249,13 +250,16 @@ function showWhenReady(
   win: BrowserWindow,
   options: BrowserWindowConstructorOptions,
   startMaximized: boolean,
+  inactive = false,
 ): void {
   let revealed = false;
   const reveal = (): void => {
     if (revealed || win.isDestroyed()) return;
     revealed = true;
     if (startMaximized) win.maximize();
-    win.show();
+    // maximize() already activates; otherwise keep focus where the user is.
+    if (inactive) win.showInactive();
+    else win.show();
     // map 後に WM が constructor の x/y を上書きする環境がある
     // （実測: XWayland + Mutter で同一 state から 0,0 化が非決定的に発生）。
     // 表示が落ち着いてから一度だけ復元位置を再適用する。Wayland では位置
@@ -342,6 +346,7 @@ export function createMainWindow(): BrowserWindow {
 export function openPanelWindow(
   label: string,
   requested: { width?: unknown; height?: unknown; title?: unknown },
+  inactive = false,
 ): void {
   if (!isValidPanelLabel(label)) {
     throw new Error(`invalid panel window label: ${String(label)}`);
@@ -371,10 +376,46 @@ export function openPanelWindow(
   });
   track(label, win);
   attachWindowChrome(label, win, store);
-  showWhenReady(win, options, startMaximized);
+  showWhenReady(win, options, startMaximized, inactive);
 
   void win.loadURL(buildPanelUrl(getDevRendererUrl(), label));
 }
+
+/** DR-JF-14: how a workspace switch closes and restores the panel windows. */
+export const panelWindowControl: PanelWindowControl = {
+  panelLabelOf(win) {
+    for (const [label, candidate] of registry) {
+      if (candidate === win && label.startsWith(PANEL_WINDOW_LABEL_PREFIX))
+        return label;
+    }
+    return null;
+  },
+  openLabels: () =>
+    [...registry.keys()].filter(
+      (label) =>
+        label.startsWith(PANEL_WINDOW_LABEL_PREFIX) && getWindow(label),
+    ),
+  close(label, timeoutMs) {
+    const win = getWindow(label);
+    if (!win) return Promise.resolve(false);
+    // The ordinary close: the renderer saves first, then closes itself.
+    return new Promise((resolve) => {
+      const onClosed = (): void => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        win.removeListener("closed", onClosed);
+        resolve(false);
+      }, timeoutMs);
+      win.once("closed", onClosed);
+      win.close();
+    });
+  },
+  reopen(label) {
+    if (!getWindow(label)) openPanelWindow(label, {}, true);
+  },
+};
 
 /**
  * label のパネル窓が生存していれば focus して true（`grim:panel-focus-by-label`

@@ -5476,6 +5476,139 @@ describe("registerIpcRouter workspace-open main trace", () => {
     );
   });
 
+  it("answers a panel window without Native, maintenance quiescence or the open observation", async () => {
+    const openWorkspace = vi.fn(async () =>
+      JSON.stringify({ status: "ready" }),
+    );
+    const quiesceForWorkspaceSwitch = vi.fn(async () => {});
+    const answerPanel = vi.fn(async () => ({
+      ok: true as const,
+      value: { status: "ready" },
+    }));
+    const beginMainSwitch = vi.fn();
+    registerIpcRouter(
+      backendWithOpenWorkspace(openWorkspace),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { quiesceForWorkspaceSwitch },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { answerPanel, beginMainSwitch },
+    );
+
+    await expect(
+      invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
+    ).resolves.toEqual({ ok: true, value: { status: "ready" } });
+    expect(answerPanel).toHaveBeenCalledOnce();
+    expect(beginMainSwitch).not.toHaveBeenCalled();
+    expect(quiesceForWorkspaceSwitch).not.toHaveBeenCalled();
+    expect(openWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("closes panels before any switch lease and settles them with Native's result", async () => {
+    const order: string[] = [];
+    const openWorkspace = vi.fn(async () => {
+      order.push("open");
+      return JSON.stringify({ status: "ready" });
+    });
+    const settle = vi.fn(async () => {
+      order.push("settle");
+    });
+    registerIpcRouter(
+      backendWithOpenWorkspace(openWorkspace),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        quiesceForWorkspaceSwitch: async () => {
+          order.push("quiesce");
+          return undefined as never;
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        answerPanel: async () => null,
+        beginMainSwitch: async () => {
+          order.push("close-panels");
+          return { settle };
+        },
+      },
+    );
+
+    await expect(
+      invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
+    ).resolves.toMatchObject({ ok: true });
+    expect(order).toEqual(["close-panels", "quiesce", "open", "settle"]);
+    expect(settle).toHaveBeenCalledExactlyOnceWith({
+      command: "open_workspace",
+      path: "/target",
+      envelope: expect.objectContaining({ ok: true }),
+    });
+  });
+
+  it("still settles the closed panels when a switch lease cannot be acquired", async () => {
+    const openWorkspace = vi.fn(async () =>
+      JSON.stringify({ status: "ready" }),
+    );
+    const settle = vi.fn(async () => {});
+    registerIpcRouter(
+      backendWithOpenWorkspace(openWorkspace),
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        quiesceForWorkspaceSwitch: async () => {
+          throw new Error("LEASE_FAILED");
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        answerPanel: async () => null,
+        beginMainSwitch: async () => ({ settle }),
+      },
+    );
+
+    await expect(
+      invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
+    ).resolves.toMatchObject({ ok: false });
+    expect(openWorkspace).not.toHaveBeenCalled();
+    expect(settle).toHaveBeenCalledExactlyOnceWith({
+      command: "open_workspace",
+      path: "/target",
+      envelope: expect.objectContaining({ ok: false }),
+    });
+  });
+
   it("waits for maintenance quiescence before swapping the native workspace", async () => {
     const order: string[] = [];
     let releaseQuiescence!: () => void;
