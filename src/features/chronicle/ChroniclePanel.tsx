@@ -111,11 +111,17 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import type { SlotPanelProps } from "@/features/layout/layoutTypes";
+import { useRemovedApprovalCount } from "./useRemovedApprovalCount";
 
 // 重いので、初めて開くときに読み込む。
 const ChronicleExtractDialog = lazy(() =>
   import("./ChronicleExtractDialog").then((module) => ({
     default: module.ChronicleExtractDialog,
+  })),
+);
+const ChronicleReapproveAllDialog = lazy(() =>
+  import("./ChronicleReapproveAllDialog").then((module) => ({
+    default: module.ChronicleReapproveAllDialog,
   })),
 );
 
@@ -445,6 +451,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   );
 
   const [reloadKey, setReloadKey] = useState(0);
+  const [approvalsRevision, setApprovalsRevision] = useState(0);
   const resetViewportForProjectRef = useRef<(projectId: string | null) => void>(
     () => undefined,
   );
@@ -512,6 +519,12 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     scopeKey !== null && snapshotScopeKey === scopeKey;
   const chronicleInteractive =
     isActive && chronicleSnapshotOwned && isSnapshotFresh;
+  const removedApprovalCount = useRemovedApprovalCount(
+    projectId,
+    chronicleInteractive,
+    events,
+    `${revisionCounter}:${reloadKey}:${approvalsRevision}`,
+  );
 
   const latestEventsRef = useRef<EventRow[]>(events);
   latestEventsRef.current = events;
@@ -607,6 +620,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   const [extractOpen, setExtractOpen] = useState(false);
   // 一度開いたら mount したままにする（閉じる動きと Run 投影の復元のため）。
   const [extractMounted, setExtractMounted] = useState(false);
+  const [removedApprovalsOpen, setRemovedApprovalsOpen] = useState(false);
+  const [removedApprovalsMounted, setRemovedApprovalsMounted] = useState(false);
   // インスペクタ高さ（上端グリップでリサイズ。選択をまたいで保持）。
   const [inspectorWidth, setInspectorWidth] = useState(360);
   // 「レーンを追加」で増やす空の未割当レーン群（id）。出来事を入れると laneGroup で永続。
@@ -668,6 +683,22 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
   }, [nodes]);
 
   const refresh = useCallback(() => setReloadKey((k) => k + 1), []);
+  const showRemovedApprovals = useCallback(() => {
+    setRemovedApprovalsMounted(true);
+    setRemovedApprovalsOpen(true);
+  }, []);
+  // The list belongs to one project; a switch closes it instead of re-pointing.
+  useEffect(() => setRemovedApprovalsOpen(false), [projectId]);
+  // SRD/1 RA7 (4): the extraction review on screen re-reads after approvals.
+  const handleReapproved = useCallback(() => {
+    setApprovalsRevision((revision) => revision + 1);
+    if (!extractMounted) return;
+    void import("./chronicleExtractionApi")
+      .then((api) => api.refreshChronicleRedecideState())
+      .catch((error) => {
+        console.warn("chronicle: redecide state refresh failed", error);
+      });
+  }, [extractMounted]);
 
   // codex レーン順を per-project でロード（projectSettings）。
   useEffect(() => {
@@ -2225,6 +2256,8 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           setExtractMounted(true);
           setExtractOpen(true);
         }}
+        onShowRemovedApprovals={showRemovedApprovals}
+        removedApprovalCount={removedApprovalCount}
         onSaveCalendar={saveCalendar}
         onToggleLock={toggleLock}
         onGotoConflict={handleGotoConflict}
@@ -2497,6 +2530,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             onImported={refresh}
             scope={chronicleScope}
             isActive={isActive && workspaceReady}
+            onShowRemovedApprovals={showRemovedApprovals}
+          />
+        </Suspense>
+      )}
+      {removedApprovalsMounted && (
+        <Suspense fallback={null}>
+          <ChronicleReapproveAllDialog
+            open={removedApprovalsOpen && isActive && workspaceReady}
+            onOpenChange={setRemovedApprovalsOpen}
+            projectId={projectId}
+            onApproved={handleReapproved}
           />
         </Suspense>
       )}
