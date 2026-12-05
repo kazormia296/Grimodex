@@ -815,6 +815,72 @@ describe("最初の送信に採択された Codex の露出", () => {
     },
   );
 
+  // 上の掃引は POV などで常に unrecorded になる。項目の側は印を立てる経路を外して確かめる。
+  it.each([false, true])(
+    "欠けの印を立てる経路が無い時も、予算を振って送った項目だけを記録する（focus=%s）",
+    async (focus) => {
+      const parent = codex("parent", "北天の航路図");
+      const child = codex("child", "北天の灯台", { parentId: parent.id });
+      const other = codex("other", "南洋の測量隊", {
+        summary: "長い要約。".repeat(120),
+      });
+      const tab = codex("tab", "右舷の船大工", {
+        content: prosemirror("船体の記録。".repeat(80)),
+      });
+      const rows = [parent, child, other, tab];
+      m.entries.mockResolvedValue(rows);
+      useTabStore.setState({
+        activeTabId: tab.id,
+        tabs: [{ nodeId: tab.id, contentType: "codex", isPreview: false }],
+      });
+      m.sceneContent.mockResolvedValue(
+        prosemirror("長い原稿の一節。".repeat(320)),
+      );
+
+      const reached = { complete: false, dropped: false, marked: false };
+      for (const contextWindow of [
+        400, 650, 850, 1050, 1400, 1900, 2600, 4096, 8192, 16384, 65536,
+      ]) {
+        const result = await prepare({
+          ...(focus
+            ? {
+                effectiveSceneId: null,
+                chatScope: "codex" as const,
+                scopeAnchorId: parent.id,
+                mentionedCodexIds: [other.id],
+              }
+            : { mentionedCodexIds: [parent.id, other.id] }),
+          budget: {
+            contextWindow,
+            deliveryMode: "plain",
+            maxOutputTokens: 100,
+          },
+        }).catch((error: unknown) => {
+          if (!focus || contextWindow === 65_536) throw error;
+          return null;
+        });
+        if (!result) continue;
+        const exposure = result.injectionExposure!;
+        const recorded = exposure.items.map(({ entryId }) => entryId);
+        for (const row of rows) {
+          const label = `${row.id} / ${contextWindow}`;
+          if (result.prompt.includes(row.name)) {
+            expect(
+              exposure.unrecorded || recorded.includes(row.id),
+              label,
+            ).toBe(true);
+          } else {
+            expect(recorded, label).not.toContain(row.id);
+            reached.dropped = true;
+          }
+        }
+        if (exposure.unrecorded) reached.marked = true;
+        else if (recorded.length > 0) reached.complete = true;
+      }
+      expect(reached).toEqual({ complete: true, dropped: true, marked: true });
+    },
+  );
+
   it("自動展開の子孫を実際に描画した階層から記録する", async () => {
     const parent = codex("parent", "航海士の一族", {
       childrenBudget: "compact",
