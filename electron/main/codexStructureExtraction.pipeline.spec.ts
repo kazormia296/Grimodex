@@ -162,6 +162,25 @@ async function readCarryoverSource(
   );
 }
 
+/** 解析し直す時に渡す、登録済みの関係の一覧（画面の呼び手と同じ形）。 */
+async function readExistingRelationCatalog(projectId: string) {
+  const { listCodexRelations } = await renderer(
+    "@/features/codex/codexRelationApi",
+  );
+  const { buildExistingRelationCatalog } = await renderer(
+    "@/features/codex/extraction/existingRelationMatcher",
+  );
+  return buildExistingRelationCatalog(
+    (await listCodexRelations(projectId)).map(
+      (row: { directionality: string }) => ({
+        ...row,
+        directionality:
+          row.directionality === "symmetric" ? "symmetric" : "directed",
+      }),
+    ),
+  );
+}
+
 function installRendererBridge(route: Route): void {
   (globalThis as Record<string, unknown>).window = {
     grimodex: {
@@ -1094,6 +1113,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     includeProjectRule: boolean,
     createNewSurface: boolean,
     withRelation = false,
+    aliasRelation?: "existing" | "create-new",
   ): Promise<Record<string, unknown>> {
     const root = mkdtempSync(
       path.join(os.tmpdir(), "grimodex-codex-rule-reapply-scenes-"),
@@ -1178,7 +1198,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     const sceneLabels = new Map(
       sceneIds.map((sceneId, index) => [sceneId, `scene-${index + 1}`]),
     );
-    const extract = async () => {
+    const extract = async (includeExistingRelations = false) => {
       const entries = await listCodexEntries(projectId);
       const catalogs = api.buildCodexStructureCatalogs({
         entries,
@@ -1195,18 +1215,267 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         useAi: false,
         existingEntries: catalogs.existingCatalog,
         typeCatalog: catalogs.typeCatalog,
-        existingRelations: [],
+        existingRelations: includeExistingRelations
+          ? await readExistingRelationCatalog(projectId)
+          : [],
       });
     };
 
     type Candidate = {
+      proposalId: string;
       displayTitle: string;
       evidence: { sceneId?: string }[];
-      proposal: { payload: { binding: { kind: string; entityRef?: string } } };
+      proposal: {
+        payload: {
+          narrativeEntityId: string;
+          binding: { kind: string; entityRef?: string };
+        };
+      };
     };
     // 規則が無い解析で、2 場面以上に根拠がある表記を選ぶ。サンプル作品の
     // 「新規作成」は 1 場面だけなので、その場面の本文を別の場面へ写して作る。
     let first = await extract();
+    if (aliasRelation) {
+      const entries = await listCodexEntries(projectId);
+      const subjectEntry = entries.find(
+        ({ id }: { id: string }) => id === "sample-codex-toma",
+      )!;
+      const subjectAliases = (
+        typeof subjectEntry.aliases === "string"
+          ? JSON.parse(subjectEntry.aliases)
+          : subjectEntry.aliases
+      ) as string[];
+      const subjectSurfaces = [
+        subjectAliases.find((surface) => subjectEntry.name.startsWith(surface)),
+        subjectAliases.find(
+          (surface) =>
+            surface !== subjectEntry.name &&
+            subjectEntry.name.endsWith(surface),
+        ),
+      ];
+      expect(subjectSurfaces.every(Boolean)).toBe(true);
+      const counterpart =
+        aliasRelation === "existing"
+          ? (first.proposals as Candidate[]).find(
+              (proposal) =>
+                proposal.proposal.payload.binding.kind === "bind-existing" &&
+                api.resolveCodexEntitySourceKey(
+                  proposal.proposal.payload.binding.entityRef,
+                  first.catalog,
+                ) !== subjectEntry.id,
+            )!
+          : (first.proposals as Candidate[]).find(
+              (proposal) =>
+                proposal.proposal.payload.binding.kind === "unresolved",
+            )!;
+      const counterpartSurface = (counterpart as Candidate).displayTitle;
+      const { BUILTIN_CODEX_RELATION_VOCABULARY } = await renderer(
+        "@/features/codex/extraction/relationVocabulary",
+      );
+      const friend = BUILTIN_CODEX_RELATION_VOCABULARY.find(
+        ({ ref }: { ref: string }) => ref === "builtin:friend",
+      )!;
+      const relationSceneIds = [
+        `csx-alias-relation-${aliasRelation}-1`,
+        `csx-alias-relation-${aliasRelation}-2`,
+      ];
+      const { createNode } = await renderer("@/features/tree/api");
+      for (const [index, sceneId] of relationSceneIds.entries()) {
+        await createNode({
+          id: sceneId,
+          projectId,
+          parentId: folderId,
+          nodeType: "scene",
+          title: sceneId,
+          sortOrder: `zz-alias-${index}`,
+          content: JSON.stringify({
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [
+                  {
+                    type: "text",
+                    text: `${subjectSurfaces[index]}と${counterpartSurface}は${friend.forwardLabel}だ。`,
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+        sceneIds.push(sceneId);
+      }
+      const extracted = await extract();
+      useCodexStructureExtractionStore.getState().setProjection(extracted);
+      const candidates = extracted.proposals as Candidate[];
+      const aliasProposals = candidates.filter((proposal) =>
+        subjectSurfaces.includes(proposal.displayTitle),
+      );
+      expect(aliasProposals).toHaveLength(2);
+      const subjectTargets = aliasProposals.map((proposal) =>
+        proposal.proposal.payload.binding.kind === "bind-existing"
+          ? api.resolveCodexEntitySourceKey(
+              proposal.proposal.payload.binding.entityRef,
+              extracted.catalog,
+            )
+          : null,
+      );
+      expect(subjectTargets).toEqual([subjectEntry.id, subjectEntry.id]);
+      const counterpartProposal = candidates.find(
+        (proposal) => proposal.displayTitle === counterpartSurface,
+      );
+      if (aliasRelation === "create-new") {
+        await api.resolveCodexStructureBinding({
+          proposalId: counterpartProposal!.proposalId,
+          resolution: { kind: "create-new" },
+        });
+      }
+      const counterpartRow = useCodexStructureExtractionStore
+        .getState()
+        .projection!.proposals.find(
+          ({ proposalId }: { proposalId: string }) =>
+            proposalId === counterpartProposal!.proposalId,
+        )!;
+      expect([
+        counterpartRow.proposal.payload.binding.kind,
+        counterpartRow.applicability,
+      ]).toEqual([
+        aliasRelation === "create-new" ? "create-new" : "bind-existing",
+        "applicable",
+      ]);
+      const relationCandidates = (
+        extracted.relationProposals as {
+          proposalId: string;
+          status: string;
+          displayTitle: string;
+          evidence: { sceneId?: string }[];
+          proposal: {
+            payload: { subjectEntityId: string; objectEntityId: string };
+          };
+        }[]
+      )
+        .filter((proposal) =>
+          proposal.evidence.some(({ sceneId }) =>
+            relationSceneIds.includes(sceneId ?? ""),
+          ),
+        )
+        .sort((a, b) => a.proposalId.localeCompare(b.proposalId));
+      expect(relationCandidates).toHaveLength(2);
+      const relationEndpointIds = new Set(
+        relationCandidates.flatMap(({ proposal }) => [
+          proposal.payload.subjectEntityId,
+          proposal.payload.objectEntityId,
+        ]),
+      );
+      const endpointProposals = candidates.filter((proposal) =>
+        relationEndpointIds.has(proposal.proposal.payload.narrativeEntityId),
+      );
+      expect(endpointProposals).toHaveLength(3);
+      // 2 本の関係は、どちらも同じ相手の提案を端点に持つ。
+      for (const { proposal } of relationCandidates) {
+        expect([
+          proposal.payload.subjectEntityId,
+          proposal.payload.objectEntityId,
+        ]).toContain(counterpartRow.proposal.payload.narrativeEntityId);
+      }
+      const entryInputs = entries.map(
+        (entry: {
+          id: string;
+          version: number;
+          aliases: string | null;
+          type: string;
+        }) => ({
+          id: entry.id,
+          version: entry.version,
+          aliases: entry.aliases,
+          type: entry.type,
+        }),
+      );
+      const approvalResults: Record<string, unknown>[] = [];
+      const recordDecision = async (
+        proposal: { proposalId: string; displayTitle: string },
+        kind: "entity" | "relation",
+      ) => {
+        try {
+          await api.decideCodexStructureProposal({
+            proposalId: proposal.proposalId,
+            status: "approved",
+            kind,
+            ...(kind === "entity" ? { entries: entryInputs } : {}),
+          });
+          const projection =
+            useCodexStructureExtractionStore.getState().projection;
+          const updated =
+            kind === "entity"
+              ? projection?.proposals.find(
+                  ({ proposalId }: { proposalId: string }) =>
+                    proposalId === proposal.proposalId,
+                )
+              : projection?.relationProposals.find(
+                  ({ proposalId }: { proposalId: string }) =>
+                    proposalId === proposal.proposalId,
+                );
+          approvalResults.push({ kind, result: updated?.status ?? "accepted" });
+        } catch (error) {
+          approvalResults.push({
+            kind,
+            result: error instanceof Error ? error.message : String(error),
+          });
+        }
+      };
+      for (const proposal of endpointProposals) {
+        await recordDecision(proposal, "entity");
+      }
+      for (const proposal of relationCandidates) {
+        await recordDecision(proposal, "relation");
+      }
+      const policy = ok<Record<string, unknown> & { version: number }>(
+        await route("narrative_runtime_policy_get", {}),
+      );
+      ok(
+        await route("narrative_runtime_policy_set", {
+          payload: {
+            expectedVersion: policy.version,
+            runtimeMode: "manual-apply",
+            maintenanceEnabled: policy.maintenanceEnabled,
+            genericImportEnabled: policy.genericImportEnabled,
+            backgroundAiEnabled: policy.backgroundAiEnabled,
+          },
+        }),
+      );
+      const before = {
+        relations: (
+          await rows<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM codex_relations WHERE project_id = ?",
+            [projectId],
+          )
+        )[0]!.n,
+        entries: entries.length,
+      };
+      const count = await api.applyCodexStructureExtractionReview({
+        projectId,
+        entries: entryInputs,
+      });
+      const after = {
+        relations: (
+          await rows<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM codex_relations WHERE project_id = ?",
+            [projectId],
+          )
+        )[0]!.n,
+        entries: (await listCodexEntries(projectId)).length,
+      };
+      return {
+        aliasRelation,
+        subjectTargets,
+        counterpartBinding: counterpartRow.proposal.payload.binding.kind,
+        approvals: approvalResults,
+        relatedProposalCount: relationCandidates.length,
+        apply: { ok: true, count },
+        entriesAdded: after.entries - before.entries,
+        relationsAdded: after.relations - before.relations,
+      };
+    }
     const multiScene = (proposal: Candidate) =>
       new Set(proposal.evidence.map(({ sceneId }) => sceneId)).size >= 2;
     let target: Candidate;
@@ -1547,7 +1816,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       (entry: { name: string }) => entry.name === surface,
     ).length;
     // 同じ本文をもう一度解析すると、その表記の提案は何件になるか。
-    const again = await extract();
+    const again = await extract(withRelation);
     const proposalsAfterReextract = (again.proposals as Candidate[]).filter(
       (proposal) => proposal.displayTitle === surface,
     ).length;
@@ -1659,7 +1928,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     });
   });
 
-  it("撤回で同じ項目に 2 件並んだ提案の同じ関係を両方承認すると、取り込み全体が失敗する", async () => {
+  it("撤回で同じ項目に 2 件並んだ提案の同じ関係は 1 件だけ承認でき、取り込みが成功する", async () => {
     const outcome = await collectRuleRetirementOutcome(true, false, true);
     expect(outcome).toMatchObject({
       bindingWithoutRules: "bind-existing",
@@ -1682,15 +1951,74 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         { kind: "entity", result: "approved" },
         { kind: "entity", result: "approved" },
         { kind: "relation", result: "approved" },
-        { kind: "relation", result: "approved" },
+        {
+          kind: "relation",
+          result: expect.stringContaining("同じ内容の関係を承認済みです"),
+        },
       ],
       relatedProposalCount: 2,
-      apply: { ok: false, code: "NEX_CODEX_RELATION_SEMANTIC_DUPLICATE" },
+      apply: { ok: true },
       entriesAdded: 0,
-      relationsAdded: 0,
+      relationsAdded: 1,
       sameNameEntryCount: 0,
       proposalsAfterReextract: 1,
     });
+  });
+
+  it("規則や分割がなくても同じ項目の名字と名前から同じ関係を重複承認できない", async () => {
+    const outcome = await collectRuleRetirementOutcome(
+      false,
+      false,
+      false,
+      "existing",
+    );
+    expect(outcome).toMatchObject({
+      aliasRelation: "existing",
+      subjectTargets: ["sample-codex-toma", "sample-codex-toma"],
+      counterpartBinding: "bind-existing",
+      relatedProposalCount: 2,
+      apply: { ok: true },
+      entriesAdded: 0,
+      relationsAdded: 1,
+    });
+    expect(outcome.approvals).toEqual([
+      { kind: "entity", result: "approved" },
+      { kind: "entity", result: "approved" },
+      { kind: "entity", result: "approved" },
+      { kind: "relation", result: "approved" },
+      {
+        kind: "relation",
+        result: expect.stringContaining("同じ内容の関係を承認済みです"),
+      },
+    ]);
+  });
+
+  it("同じ create-new endpoint を共有する別名の関係も 1 件だけ取り込む", async () => {
+    const outcome = await collectRuleRetirementOutcome(
+      false,
+      false,
+      false,
+      "create-new",
+    );
+    expect(outcome).toMatchObject({
+      aliasRelation: "create-new",
+      subjectTargets: ["sample-codex-toma", "sample-codex-toma"],
+      counterpartBinding: "create-new",
+      relatedProposalCount: 2,
+      apply: { ok: true },
+      entriesAdded: 1,
+      relationsAdded: 1,
+    });
+    expect(outcome.approvals).toEqual([
+      { kind: "entity", result: "approved" },
+      { kind: "entity", result: "approved" },
+      { kind: "entity", result: "approved" },
+      { kind: "relation", result: "approved" },
+      {
+        kind: "relation",
+        result: expect.stringContaining("同じ内容の関係を承認済みです"),
+      },
+    ]);
   });
 
   it("確認待ちの提案に、後から保存した規則を当て直し、撤回で戻る", async () => {

@@ -7,6 +7,7 @@ import {
   BLOCKED_REASON_ENTRY_AMBIGUOUS,
   BLOCKED_REASON_EVIDENCE_UNRESOLVED,
   BLOCKED_REASON_PHASE_AMBIGUOUS,
+  BLOCKED_REASON_RELATION_DUPLICATE,
   BLOCKED_REASON_RELATION_ENDPOINTS,
   BLOCKED_REASON_RELATION_EXISTS,
   BLOCKED_REASON_RELATION_SELF,
@@ -25,6 +26,10 @@ const reasons = [
   [
     BLOCKED_REASON_RELATION_SELF,
     "codex.structureReview.blockedReason.relationSelf",
+  ],
+  [
+    BLOCKED_REASON_RELATION_DUPLICATE,
+    "codex.structureReview.blockedReason.relationDuplicate",
   ],
   [
     BLOCKED_REASON_RELATION_ENDPOINTS,
@@ -60,6 +65,7 @@ describe("Codex structure review blocked reasons", () => {
       "根拠が未解決です。再抽出して根拠を確認してください",
       "既に同じ関係が登録されています（適用不要）",
       "両端が同じ Codex 項目のため、登録できません",
+      "同じ内容の関係を承認済みです",
       "先に両端の Entity proposal を承認してください",
       "既存 Entry 候補が複数あり、Binding が未解決です",
       "Detail 定義が未割当です",
@@ -85,6 +91,9 @@ describe("Codex structure review blocked reasons", () => {
     expect(
       localizeBlockedReason(BLOCKED_REASON_RELATION_ENDPOINTS, i18n.t),
     ).toBe("Approve the Entity proposals at both ends first.");
+    expect(
+      localizeBlockedReason(BLOCKED_REASON_RELATION_DUPLICATE, i18n.t),
+    ).toBe("A Relation with the same content is already approved.");
   });
 
   it("preserves unknown and missing reasons", () => {
