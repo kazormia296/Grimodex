@@ -1662,10 +1662,11 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --test workspace_migration_supervisor
 
-      - name: Test the in-use check before a database upgrade on Windows
+      - name: Test the in-use checks before a database upgrade or restore on Windows
         run: >-
           cargo test --locked --manifest-path src-tauri/Cargo.toml
-          -p grimodex-db --lib live_db_watch
+          -p grimodex-db --lib --
+          live_db_watch restore_refuses_while damaged_live_database_and_its_wal
 
       - name: Test Safe Mode / restore-by-id smoke on Windows
         run: >-
