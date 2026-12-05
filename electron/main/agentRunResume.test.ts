@@ -10,6 +10,7 @@ import {
 import { deferred } from "../test-fixtures/deferred.js";
 import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
+import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { revokeAgentRunCapabilities } from "./agentRunResume.js";
 import { createAgentRunRecording } from "./agentRunRecording.js";
 import { createAgentRunStartBindingResolver } from "./agentRunStartBinding.js";
@@ -367,6 +368,64 @@ it.each(["chat_agent_main", "agent_research_subagent"])(
     });
   },
 );
+
+it("応答前に注入の記録だけが届いた回も続けられ、次の書込みに古い注入を引き継がない", async () => {
+  const f = await fixture();
+  const checkpoint = {
+    ...initial.checkpoint,
+    injection: {
+      items: [
+        {
+          entryId: "entry",
+          entryVersion: 1,
+          appliedPhases: [],
+          released: false,
+        },
+      ],
+      unrecorded: false,
+    },
+  };
+  Object.assign(f.state, {
+    checkpoint,
+    checkpointDigest: sha256Hex(canonicalJson(checkpoint)),
+  });
+  f.row.checkpointStep = 2;
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: { turn: w0.turn },
+  });
+  await expect(f.notify("resume_ack")).resolves.toEqual({ status: "recorded" });
+  await expect(
+    f.recorder.recordResponse({
+      senderId: f.sender.id,
+      projectId: request.projectId,
+      operationId: request.operationId,
+      executionId: "new-execution",
+      chatMessageId: "assistant",
+      model: "model",
+      toolUses: [],
+    }),
+  ).resolves.toBe("recorded");
+  expect(f.backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+  expect(
+    JSON.stringify(vi.mocked(f.backend.agentRunWriteCheckpoint).mock.calls[0]),
+  ).not.toContain('"injection"');
+});
+
+it("注入のほかに W0 に無い欄がある checkpoint は続けない", async () => {
+  const f = await fixture();
+  const checkpoint = {
+    ...initial.checkpoint,
+    extra: true,
+    injection: { items: [], unrecorded: false },
+  };
+  Object.assign(f.state, {
+    checkpoint,
+    checkpointDigest: sha256Hex(canonicalJson(checkpoint)),
+  });
+  await expect(f.resume()).resolves.toEqual({ status: "unavailable" });
+  expect(f.backend.agentRunClaim).not.toHaveBeenCalled();
+});
 
 it("再開は旧 operation を退役させ、同じ requestId を同じ operation にだけ再生する", async () => {
   const f = await fixture();

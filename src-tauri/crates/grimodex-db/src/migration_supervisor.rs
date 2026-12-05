@@ -36,7 +36,7 @@ use crate::Database;
 use grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants;
 use grimodex_core::SCHEMA_VERSION;
 
-mod live_db_watch;
+pub(crate) mod live_db_watch;
 use live_db_watch::LiveDbWatch;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1291,7 +1291,12 @@ fn park_subprocess_failpoint_if_requested(
 }
 
 fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut file = File::open(path)?;
+    sha256_reader(&mut File::open(path)?)
+}
+
+/// For a caller that must keep the handle open: closing any handle to a live
+/// database releases SQLite's POSIX locks on it.
+pub(crate) fn sha256_reader(file: &mut File) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {

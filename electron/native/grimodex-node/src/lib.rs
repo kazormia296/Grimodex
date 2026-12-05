@@ -1365,6 +1365,84 @@ mod narrative_freshness_restore_lock_tests {
         assert!(!root.exists(), "fixture must clean up");
     }
 
+    #[tokio::test]
+    async fn freshness_epoch_rotation_race_requeues_without_recovery_or_switching() {
+        let (cleanup, root, state, authority) =
+            freshness_publish_race_workspace("epoch-publish-race");
+        let backend = Backend {
+            state: Arc::clone(&state),
+        };
+        let _race =
+            grimodex_db::narrative_extraction::incremental_freshness_publish_race_for_test::arm(
+                authority.db(),
+                |db| {
+                    db.with_conn(|conn| {
+                        conn.execute(
+                            "INSERT INTO narrative_semantic_epochs (id, project_id, epoch_number, reason, created_at)
+                         SELECT 'epoch-publish-race-restore', ?1, COALESCE(MAX(epoch_number), 0) + 1,
+                                'restore', '2026-12-05T00:00:00.000Z'
+                           FROM narrative_semantic_epochs WHERE project_id = ?1",
+                            [RACE_PROJECT_ID],
+                        )?;
+                        conn.execute(
+                            "UPDATE tree_nodes SET version = version + 1 WHERE id = ?1 AND project_id = ?2",
+                            [RACE_SCENE_ID, RACE_PROJECT_ID],
+                        )?;
+                        conn.execute(
+                            "INSERT INTO change_events
+                            (event_uid, project_id, scene_id, domain, op_type, entity_type, entity_id,
+                             payload, session_id, sequence, timestamp, prev_hash, hash)
+                         VALUES ('canonical-epoch-publish-race-2', ?1, ?2, 'scene', 'scene.update',
+                                 'scene', ?2, '{}', 'epoch-publish-race', 2, 1787078400002,
+                                 'fixture-prev-epoch', 'fixture-hash-epoch')",
+                            [RACE_PROJECT_ID, RACE_SCENE_ID],
+                        )?;
+                        Ok(())
+                    }).expect("rotate the epoch and append the restore Change Feed event");
+                },
+            );
+        let result = backend
+            .run_narrative_freshness_cycle()
+            .await
+            .expect("epoch race is not a scheduler failure")
+            .expect("requeued cycle result");
+        let result: serde_json::Value = serde_json::from_str(&result).expect("result JSON");
+        assert_eq!(result["requeued"], true, "{result}");
+        assert_eq!(result["hasMore"], true, "{result}");
+        assert!(
+            result.get("reason").is_none(),
+            "no recovery transfer: {result}"
+        );
+        assert!(matches!(
+            state
+                .workspace_lifecycle
+                .lifecycle_snapshot()
+                .expect("lifecycle")
+                .state,
+            LifecycleState::Ready(_)
+        ));
+        let snapshot = active_workspace_snapshot(&state.ws)
+            .expect("ordinary DB access succeeds after epoch race");
+        assert_eq!(snapshot.authority.identity(), authority.identity());
+        drop(snapshot);
+        assert_eq!(
+            race_cursor_and_attempt(&authority),
+            (
+                0,
+                Some("NEX_INCREMENTAL_FRESHNESS_RETRYABLE".to_owned()),
+                Some("retryable".to_owned()),
+            )
+        );
+
+        drop(authority);
+        let active = state.ws.inner.lock().expect("workspace state").take();
+        drop(active);
+        drop(backend);
+        drop(state);
+        drop(cleanup);
+        assert!(!root.exists(), "fixture must clean up");
+    }
+
     // ---- LP-GATE (DR-CQD-GATE-2, 5, 7, 9): the cycle at the Graph window gate ----
 
     /// Runs, Attempts and cursors: what a reservation or a publication writes.
@@ -3289,6 +3367,14 @@ fn restore_activation_for_view(view: &WorkspaceLifecycleView) -> Option<&'static
         }
         workspace_lifecycle_view::WorkspaceLifecycleActivation::None => None,
     }
+}
+
+/// A restore refused because another app holds the workspace. The renderer adds
+/// its "another app is using this workspace" guidance for this reason.
+fn restore_in_use_reason(error: &str) -> Option<&'static str> {
+    (error.contains("WORKSPACE_DATABASE_IN_USE")
+        || error.contains("WORKSPACE_EXCLUSIVE_LEASE_TIMEOUT"))
+    .then_some("restore-database-in-use")
 }
 
 fn restore_not_admitted_outcome(state: &AppState, reason_code: &str) -> napi::Result<String> {
@@ -6722,9 +6808,11 @@ fn run_narrative_freshness_cycle_body(
             // publication is expected concurrency. The shared crate returns
             // this type only after the Attempt was durably requeued as
             // retryable, so the authority is intact: release the permit
-            // normally (no retire, no recovery) and let the scheduler resume
-            // the same range at once. No liveness is minted for an
-            // incomplete cycle. Every other failure keeps the recovery path.
+            // normally (no retire, no recovery) and let the scheduler run the
+            // next cycle at once. That cycle resumes the same Run, except
+            // after a Semantic Epoch rotation, where it supersedes the Run
+            // (DR-JF-11). No liveness is minted for an incomplete cycle.
+            // Every other failure keeps the recovery path.
             //
             // This early return skips `revalidate_narrative_workspace_after_cycle`.
             // If a workspace switch overlaps, the result names the old
@@ -12323,18 +12411,27 @@ impl Backend {
             return outcome;
         }
 
+        let in_use = result
+            .as_ref()
+            .err()
+            .and_then(|error| restore_in_use_reason(&error.to_string()));
         match lifecycle.status {
             WorkspaceLifecycleStatus::Ready => match terminal_kind {
-                Some(LifecycleTerminalKind::Unchanged) => {
-                    serialize_restore_outcome("unchanged", "failed", "none", &lifecycle, None, None)
-                }
+                Some(LifecycleTerminalKind::Unchanged) => serialize_restore_outcome(
+                    "unchanged",
+                    "failed",
+                    "none",
+                    &lifecycle,
+                    None,
+                    in_use,
+                ),
                 Some(LifecycleTerminalKind::Activated) => serialize_restore_outcome(
                     "activated",
                     "failed",
                     "retained",
                     &lifecycle,
                     restore_activation_for_view(&lifecycle),
-                    Some("restore-failed-after-authority-activation"),
+                    Some(in_use.unwrap_or("restore-failed-after-authority-activation")),
                 ),
                 _ => Err(napi::Error::from_reason(
                     "restore failed without an unchanged or activated lifecycle proof",
