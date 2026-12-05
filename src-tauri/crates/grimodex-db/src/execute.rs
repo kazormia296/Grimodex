@@ -5098,9 +5098,17 @@ mod tests {
                 "run",
             )
             .expect("seed another project");
-            for last in [
-                "PRAGMA defer_foreign_keys = ON",
-                "PRAGMA defer_foreign_keys = ' 1'",
+            // Each case must fail for its own reason: the counted violation at
+            // commit, or the padded value at the authorizer.
+            for (last, reason) in [
+                (
+                    "PRAGMA defer_foreign_keys = ON",
+                    "FOREIGN KEY constraint failed",
+                ),
+                (
+                    "PRAGMA defer_foreign_keys = ' 1'",
+                    "denied PRAGMA defer_foreign_keys",
+                ),
             ] {
                 let statements = [
                     "PRAGMA defer_foreign_keys = ON",
@@ -5113,8 +5121,13 @@ mod tests {
                     params: vec![],
                     method: "run".into(),
                 });
-                db.execute_batch_tx_untrusted(origin, &statements)
+                let error = db
+                    .execute_batch_tx_untrusted(origin, &statements)
                     .expect_err(last);
+                assert!(
+                    format!("{error:#}").contains(reason),
+                    "{origin:?} {last}: {error:#}"
+                );
                 let session = db
                     .execute(
                         "SELECT project_id FROM chat_sessions WHERE id = 'work-session'",
