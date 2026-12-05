@@ -65,6 +65,11 @@ fn assert_general_delete_rejected(db: &Database, application: &str) -> Result<()
 /// `target` must be unique per test: destructive permits are process-wide, keyed by project id.
 fn seed_delete_fixture(target: &str) -> Result<Database> {
     let db = crate::test_support::current_schema_memory()?;
+    seed_delete_rows(&db, target)?;
+    Ok(db)
+}
+
+fn seed_delete_rows(db: &Database, target: &str) -> Result<()> {
     db.with_conn(|conn| {
         conn.execute_batch(
             &"INSERT INTO projects (id, title, created_at, updated_at)
@@ -146,8 +151,7 @@ fn seed_delete_fixture(target: &str) -> Result<Database> {
                 .replace("remove", target),
         )?;
         Ok(())
-    })?;
-    Ok(db)
+    })
 }
 
 fn fixture_rows(db: &Database, prefix: &str) -> Result<Vec<Vec<serde_json::Map<String, Value>>>> {
@@ -434,5 +438,104 @@ fn srd_z_project_delete_refusal_keeps_the_marker_the_dialog_matches() -> Result<
     assert!(fixture_rows(&db, "zdel-busy")?
         .iter()
         .all(|rows| !rows.is_empty()));
+    Ok(())
+}
+
+/// A lost commit id that another project also names: its operations are not ours to delete.
+#[test]
+fn srd_z_project_delete_keeps_operations_of_a_lost_commit_another_project_names() -> Result<()> {
+    let db = seed_delete_fixture("zdel-shared")?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO narrative_apply_operations
+               (id, commit_id, operation_index, operation_kind, status, created_at)
+               VALUES ('shared-op', 'shared-lost', 0, 'test', 'applied', 'now');
+             INSERT INTO narrative_proposal_applications
+               (id, commit_id, proposal_id, revision_id, applied_entity_kind, applied_entity_id,
+                created_at)
+               VALUES
+                 ('target-shared', 'shared-lost', 'zdel-shared-proposal', 'zdel-shared-rev',
+                  'event', 'event', 'now'),
+                 ('keep-shared', 'shared-lost', 'keep-proposal', 'keep-rev', 'event', 'event',
+                  'now');",
+        )?;
+        Ok(())
+    })?;
+
+    delete(&db, "zdel-shared")?;
+
+    db.with_conn(|conn| {
+        let kept: (i64, i64) = conn.query_row(
+            "SELECT (SELECT count(*) FROM narrative_apply_operations WHERE id = 'shared-op'),
+                    (SELECT count(*) FROM narrative_proposal_applications
+                      WHERE id IN ('target-shared', 'keep-shared'))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(kept, (1, 1));
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Z9 (b): another connection sees nothing of a delete that has not committed,
+/// including the moment the protective trigger is dropped.
+#[test]
+fn srd_z_project_delete_in_progress_is_invisible_to_another_connection() -> Result<()> {
+    let directory = std::env::temp_dir().join(format!("srd-z-delete-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join("workspace.db");
+    let db = Database::new(&path)?;
+    db.migrate()?;
+    seed_delete_rows(&db, "zdel-observed")?;
+
+    fn observe(conn: &rusqlite::Connection) -> rusqlite::Result<(i64, i64, i64)> {
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM projects WHERE id = 'zdel-observed'),
+                    (SELECT count(*) FROM narrative_proposal_applications),
+                    (SELECT count(*) FROM sqlite_master
+                      WHERE type = 'trigger' AND name = 'narrative_application_immutable_delete')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    }
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (observed, observed_path) = (std::sync::Arc::clone(&seen), path.clone());
+    db.with_conn(|conn| {
+        conn.create_scalar_function(
+            "srd_z_observe",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
+            move |_| {
+                let other = rusqlite::Connection::open(&observed_path)?;
+                observed
+                    .lock()
+                    .expect("observations")
+                    .push(observe(&other)?);
+                Ok(0)
+            },
+        )?;
+        conn.execute_batch(
+            "CREATE TRIGGER srd_z_observe_delete AFTER DELETE ON narrative_proposal_applications
+             BEGIN SELECT srd_z_observe(); END",
+        )?;
+        Ok(())
+    })?;
+    let other = rusqlite::Connection::open(&path)?;
+    let before = observe(&other)?;
+    assert_eq!((before.0, before.2), (1, 1));
+
+    delete(&db, "zdel-observed")?;
+
+    let during = seen.lock().expect("observations").clone();
+    assert!(!during.is_empty());
+    assert!(during.iter().all(|row| *row == before), "{during:?}");
+    let after = observe(&other)?;
+    assert_eq!((after.0, after.2), (0, 1));
+    assert!(after.1 < before.1);
+    drop(other);
+    drop(db);
+    std::fs::remove_dir_all(&directory)?;
     Ok(())
 }

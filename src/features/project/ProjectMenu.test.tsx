@@ -365,7 +365,7 @@ describe("ProjectMenu (in the unified WorkspaceMenu)", () => {
   it.each([
     [
       "NEX_PROJECT_DESTRUCTIVE_BUSY: project 'proj-b' has lifecycle ownership",
-      ["proj-b"],
+      null,
       "project.delete.failedKeptBusy:Novel B",
     ],
     [
@@ -403,5 +403,24 @@ describe("ProjectMenu (in the unified WorkspaceMenu)", () => {
       expect(toast.error).toHaveBeenCalledWith(expected);
     });
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("削除の失敗の後に workspace が替わっていたら、「残っています」とは言わない", async () => {
+    vi.mocked(listProjects).mockImplementation(async () => {
+      useWorkspaceStore.setState({ activeWorkspacePath: "/work/other" });
+      return [{ id: "proj-b" } as never];
+    });
+    useProjectStore.setState({
+      deleteProjectById: vi.fn().mockRejectedValue(new Error("boom")),
+    });
+    render(<WorkspaceMenu />);
+
+    fireEvent.click(screen.getByTestId("workspace-menu-trigger"));
+    fireEvent.click(screen.getByTestId("project-delete-proj-b"));
+    fireEvent.click(await screen.findByTestId("project-delete-confirm-btn"));
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith("project.delete.failed");
+    });
   });
 });

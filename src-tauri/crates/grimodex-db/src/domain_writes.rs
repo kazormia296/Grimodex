@@ -2152,6 +2152,13 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
                   JOIN narrative_proposal_sets s ON s.id = p.proposal_set_id
                   LEFT JOIN narrative_apply_commits c ON c.id = a.commit_id
                  WHERE s.project_id = ?1 AND c.id IS NULL
+                   AND NOT EXISTS (
+                     SELECT 1
+                       FROM narrative_proposal_applications o
+                       JOIN narrative_proposals op ON op.id = o.proposal_id
+                       JOIN narrative_proposal_sets os ON os.id = op.proposal_set_id
+                      WHERE o.commit_id = a.commit_id AND os.project_id <> ?1
+                   )
               )",
             rusqlite::params![payload.project_id],
         )?;
