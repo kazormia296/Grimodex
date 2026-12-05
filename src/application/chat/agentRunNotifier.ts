@@ -8,6 +8,7 @@ import {
   type AgentRunStopWord,
 } from "@/../electron/shared/agentRunStopReason";
 import { isAgentRunNotifyStatus } from "@/lib/agentRunNotifyApi";
+import type { AgentRunCut, CheckpointCounts } from "./agentRunCheckpointSend";
 
 type StartRequest = Extract<AgentRunNotifyRequest, { event: "start" }>;
 type FinalizingWord = Extract<
@@ -43,6 +44,7 @@ type Deps = {
 
 export type TurnNotifier = {
   recorded(): boolean;
+  checkpoint(cut: AgentRunCut, counts?: CheckpointCounts): void;
   finalizing(word: FinalizingWord): Promise<void>;
   finalized(): Promise<void>;
   closed(word: AgentRunStopWord): Promise<void>;
@@ -127,6 +129,7 @@ export function createAgentRunNotifier({
         return {
           start: noop,
           recorded: () => false,
+          checkpoint: () => {},
           finalizing: noop,
           finalized: noop,
           closed: noop,
@@ -148,6 +151,7 @@ export function createAgentRunNotifier({
         : undefined;
       let startResult: Status | undefined = adopted ? "recorded" : undefined;
       let finalizingSent = false;
+      let ending = false;
       let stopped = false;
       let turnTail: Promise<void> | undefined;
 
@@ -159,7 +163,11 @@ export function createAgentRunNotifier({
         return session;
       }
 
-      function queue<T>(session: Session, event: Event, run: () => Promise<T>) {
+      function queue<T>(
+        session: Session,
+        event: Event | "checkpoint",
+        run: () => Promise<T>,
+      ) {
         const previous = session.tail;
         const previousStart = session.startTail;
         const previousForTurn = turnTail;
@@ -195,6 +203,7 @@ export function createAgentRunNotifier({
       }
 
       function terminal(fields: TerminalFields): Promise<void> {
+        ending = true;
         expireTerminals();
         const { event } = fields;
         if (
@@ -261,7 +270,11 @@ export function createAgentRunNotifier({
             endpointId,
           } = turn;
           expireTerminals();
-          if (calls.start) return calls.start;
+          if (calls.start) {
+            return !ending && turnTail && startResult === "recorded"
+              ? waitFor(turnTail, waitMs.terminal)
+              : calls.start;
+          }
           try {
             scope = {
               operationId,
@@ -300,6 +313,26 @@ export function createAgentRunNotifier({
           }));
         },
         recorded: () => startResult === "recorded",
+        checkpoint(cut, counts) {
+          if (
+            !scope ||
+            adopted ||
+            ending ||
+            stopped ||
+            startResult !== "recorded"
+          )
+            return;
+          const captured = scope;
+          void queue(getSession(), "checkpoint", () =>
+            waitFor(
+              import("./agentRunCheckpointSend").then(
+                ({ sendAgentRunCheckpoint }) =>
+                  sendAgentRunCheckpoint(captured, cut, counts),
+              ),
+              waitMs.terminal,
+            ),
+          );
+        },
         finalizing: (word) =>
           terminal({
             event: "finalizing",

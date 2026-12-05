@@ -53,7 +53,11 @@ function response(turn: FixtureTurn): AgentLLMResponse {
   };
 }
 
-function script(overrides: Partial<AgentLoopOptions> = {}, index = 0) {
+function script(
+  overrides: Partial<AgentLoopOptions> = {},
+  index = 0,
+  lastResponse?: AgentLLMResponse,
+) {
   const sent: AgentMessagePayload[][] = [];
   const executeTool = vi.fn<AgentLoopOptions["executeTool"]>(
     async (name, toolCallId) => ({
@@ -72,7 +76,10 @@ function script(overrides: Partial<AgentLoopOptions> = {}, index = 0) {
     })),
     async sendToLLM(messages) {
       sent.push([...messages]);
-      return response(fixture.turns[index++]);
+      const turn = fixture.turns[index++];
+      return turn === fixture.turns.at(-1) && lastResponse
+        ? lastResponse
+        : response(turn);
     },
     executeTool,
     onTextChunk,
@@ -235,6 +242,97 @@ describe("agent loop の途中経過", () => {
 });
 
 describe("checkpoint からの agent loop の再開", () => {
+  it("応答を受けて結果が０件の切れ目では、全ツールを一度ずつ実行する", async () => {
+    const whole = script();
+    const result = await runAgentLoop(whole.options);
+    const cutoff = new Error("応答を受けた直後に中断");
+    const interrupted = script({
+      onTextChunk: () => {
+        throw cutoff;
+      },
+      onCheckpoint: vi.fn(),
+    });
+    await expect(runAgentLoop(interrupted.options)).rejects.toBe(cutoff);
+    expect(interrupted.executeTool).not.toHaveBeenCalled();
+    expect(interrupted.options.onCheckpoint).not.toHaveBeenCalled();
+    const restored = rebuildAgentLoopResume({
+      turns: [{ ...fixture.turns[0], results: [] }],
+      phase: "batch",
+      counters: initialCounters,
+      savedLimits: fixture.limits,
+      currentLimits: fixture.limits,
+      ...limitMessages,
+    });
+    const continuation = script(
+      { ...restored, messages: [origin, ...restored.messages] },
+      1,
+    );
+    expect(await runAgentLoop(continuation.options)).toEqual(result);
+    expect(continuation.sent).toEqual(whole.sent.slice(1));
+    expect(continuation.executeTool.mock.calls).toEqual(
+      whole.executeTool.mock.calls,
+    );
+    expect(continuation.executeTool.mock.calls.map(([, id]) => id)).toEqual([
+      "long",
+      "error",
+      "ask",
+      "read",
+      "ask-next",
+    ]);
+  });
+
+  it("上限の文を足した切れ目から再開し、最後の tool_use を実行せず終わる", async () => {
+    const lastResponse: AgentLLMResponse = {
+      blocks: [
+        { type: "text", content: "上限で終了" },
+        { type: "tool_use", id: "late", name: "search_codex", input: {} },
+      ],
+      stopReason: "tool_use",
+    };
+    const whole = script({}, 0, lastResponse);
+    const result = await runAgentLoop(whole.options);
+    const cuts: AgentLoopCut[] = [];
+    const interrupted = script(
+      {
+        shouldAbort: () => {
+          const latest = cuts.at(-1);
+          return (
+            latest?.kind === "counters" && latest.counters.limitMessageInserted
+          );
+        },
+        onCheckpoint: (cut) => cuts.push(cut),
+      },
+      0,
+      lastResponse,
+    );
+    expect((await runAgentLoop(interrupted.options)).stoppedReason).toBe(
+      "aborted",
+    );
+    expect(interrupted.sent).toEqual(whole.sent.slice(0, 2));
+    const restored = rebuildAgentLoopResume({
+      ...foldCuts(cuts),
+      savedLimits: fixture.limits,
+      currentLimits: fixture.limits,
+      ...limitMessages,
+    });
+    const continuation = script(
+      { ...restored, messages: [origin, ...restored.messages] },
+      2,
+      lastResponse,
+    );
+    expect(await runAgentLoop(continuation.options)).toEqual(result);
+    expect(result).toMatchObject({
+      finalText: "上限で終了",
+      stoppedReason: "limit_calls",
+    });
+    expect(continuation.sent).toEqual(whole.sent.slice(2));
+    expect(continuation.sent[0].at(-1)).toEqual({
+      role: "user",
+      content: limitMessages.callLimitMessage,
+    });
+    expect(continuation.executeTool).not.toHaveBeenCalled();
+  });
+
   it.each([
     { label: "上限未到達", maxToolCalls: 10 },
     { label: "上限到達", maxToolCalls: fixture.limits.maxToolCalls },

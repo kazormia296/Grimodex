@@ -1,0 +1,40 @@
+import {
+  parseAgentRunCheckpointRequest,
+  type AgentRunCheckpointCut,
+  type AgentRunCheckpointRequest,
+} from "@/../electron/shared/agentRunCheckpointWire";
+import type { AgentLoopCut } from "@/features/chat/agent/agentLoop";
+import { checkpointAgentRun } from "@/lib/agentRunCheckpointApi";
+
+export type QuestionCut = Extract<AgentRunCheckpointCut, { kind: "question" }>;
+export type AgentRunCut = AgentLoopCut | QuestionCut;
+export type CheckpointCounts = readonly [
+  researchCalls: number,
+  uiAttempts: number,
+  ir: { calls: number; chars: number },
+];
+
+export async function sendAgentRunCheckpoint(
+  scope: Omit<AgentRunCheckpointRequest, "cut">,
+  cut: AgentRunCut,
+  counts?: CheckpointCounts,
+): Promise<void> {
+  let wireCut: AgentRunCheckpointCut;
+  if (cut.kind === "counters") {
+    if (!counts) return;
+    const [callCount, attempts, ir] = counts;
+    wireCut = {
+      kind: cut.kind,
+      counters: {
+        ...cut.counters,
+        research: { callCount },
+        uiOperations: { attempts },
+        ir,
+      },
+    };
+  } else {
+    wireCut = cut;
+  }
+  const request = parseAgentRunCheckpointRequest({ ...scope, cut: wireCut });
+  if (request) await checkpointAgentRun(request);
+}
