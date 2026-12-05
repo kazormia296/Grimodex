@@ -12606,6 +12606,7 @@ impl Backend {
         project_id: String,
         session_id: String,
         events: serde_json::Value,
+        expected_authority_instance_id: String,
     ) -> Result<String> {
         let state = Arc::clone(&self.state);
         run_blocking(move || {
@@ -12613,6 +12614,15 @@ impl Backend {
             grimodex_db::state::with_db_state_diagnosed(
                 &state.ws,
                 |db| {
+                    let snapshot = active_workspace_snapshot(&state.ws)?;
+                    if !std::ptr::eq(snapshot.authority.db(), db)
+                        || snapshot.authority.identity().to_string()
+                            != expected_authority_instance_id
+                    {
+                        return Err(anyhow::anyhow!(
+                            "TIMELAPSE_APPEND_AUTHORITY_CHANGED: workspace authority changed"
+                        ));
+                    }
                     let result =
                         db.append_renderer_change_events(&project_id, &session_id, &events)?;
                     Ok(serde_json::to_string(&result)?)
@@ -20158,7 +20168,8 @@ mod narrative_maintenance_admission_unwind_tests {
         let descriptor = retain_maintenance_descriptor(&backend);
         let core = backend.state.ws.switching.core();
         let expected = core.snapshot().expect("fixed recovery state");
-        let refusal = backend.timelapse_append_batch("diagnostic-project".into(), "diagnostic-session".into(), event())
+        let instance_id = authority.identity().to_string();
+        let refusal = backend.timelapse_append_batch("diagnostic-project".into(), "diagnostic-session".into(), event(), instance_id.clone())
             .await.expect_err("append refused");
         assert!(refusal.to_string().contains("WORKSPACE_SWITCHING"));
         assert_eq!(core.snapshot().expect("unchanged by diagnosis"), expected);
@@ -20170,13 +20181,76 @@ mod narrative_maintenance_admission_unwind_tests {
         backend.reconcile_narrative_maintenance_recovery(None).await.expect("normal recovery");
         backend.ack_narrative_maintenance_recovery(descriptor.to_string()).expect("ACK");
         let append: serde_json::Value = serde_json::from_str(&backend.timelapse_append_batch(
-            "diagnostic-project".into(), "diagnostic-session".into(), event()
+            "diagnostic-project".into(), "diagnostic-session".into(), event(), instance_id.clone()
         ).await.expect("same event persists after normal recovery")).expect("append JSON");
         assert_eq!(append["insertedCount"], 1);
         core.request_shutdown().expect("shutdown");
-        let refusal = backend.timelapse_append_batch("diagnostic-project".into(), "diagnostic-session".into(), event())
+        let refusal = backend.timelapse_append_batch("diagnostic-project".into(), "diagnostic-session".into(), event(), instance_id)
             .await.expect_err("shutdown refusal");
         assert!(!refusal.to_string().contains("WORKSPACE_SWITCHING"));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn append_rejects_stale_workspace_instance_after_reopen() {
+        let (backend, root) = backend_with_active_workspace("append-authority-reopen");
+        let authority = active_database(&backend.state.ws).expect("active authority");
+        let expected = authority.identity().to_string();
+        authority.db().with_conn(|conn| {
+            conn.execute("INSERT INTO projects (id, title, language) VALUES ('append-project', 'Test', 'ja')", [])?;
+            Ok(())
+        }).expect("seed project");
+        let event = || {
+            serde_json::json!([{
+                "eventUid": "append-authority-event", "sceneId": null, "domain": "chronicle",
+                "opType": "test", "entityType": "event", "entityId": "append-entity",
+                "payload": "{}", "timestamp": 1
+            }])
+        };
+        let first = backend
+            .timelapse_append_batch(
+                "append-project".into(),
+                "append-session".into(),
+                event(),
+                expected.clone(),
+            )
+            .await
+            .expect("current authority append");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&first).unwrap()["insertedCount"],
+            1
+        );
+        drop(authority);
+        backend
+            .open_workspace(root.join("workspace").to_string_lossy().into_owned())
+            .await
+            .expect("reopen workspace");
+        let refusal = backend
+            .timelapse_append_batch(
+                "append-project".into(),
+                "append-session".into(),
+                event(),
+                expected,
+            )
+            .await
+            .expect_err("old authority rejected");
+        assert!(refusal
+            .to_string()
+            .contains("TIMELAPSE_APPEND_AUTHORITY_CHANGED"));
+        let current = active_database(&backend.state.ws).expect("reopened authority");
+        let count: i64 = current
+            .db()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM change_events WHERE event_uid = 'append-authority-event'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("count events");
+        assert_eq!(count, 1);
+        drop(current);
         drop(backend);
         let _ = std::fs::remove_dir_all(root);
     }

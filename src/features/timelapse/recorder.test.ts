@@ -1,9 +1,16 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { invokeMock, dbSelectMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(),
-  dbSelectMock: vi.fn(),
+const { invokeMock, dbSelectMock, captureAppendAuthorityMock } = vi.hoisted(
+  () => ({
+    invokeMock: vi.fn(),
+    dbSelectMock: vi.fn(),
+    captureAppendAuthorityMock: vi.fn(async () => "1"),
+  }),
+);
+
+vi.mock("./appendAuthority", () => ({
+  captureAppendAuthority: captureAppendAuthorityMock,
 }));
 
 vi.mock("@/lib/tauri", () => ({
@@ -72,7 +79,7 @@ async function initRecorderForProject(projectId: string): Promise<boolean> {
       openRevision: 1,
     });
   }
-  return initRecorderForProjectImpl(projectId);
+  return initRecorderForProjectImpl(projectId, "/workspace/recorder-test.gdx");
 }
 
 interface CommandEvent {
@@ -90,6 +97,7 @@ interface AppendArgs {
   projectId: string;
   sessionId: string;
   events: CommandEvent[];
+  expectedAuthorityInstanceId: string;
 }
 
 interface AppendResult {
@@ -698,9 +706,7 @@ describe("recorder", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
-  // 拒否された batch は残す。捨てるのは束縛が取り返せない形で退いた時だけ
-  // (切替の開始・無効化で queue の世代が進む)。追記の側は束縛を照合しないので、
-  // timer では送り直さない。
+  // 拒否された batch は残す。timer では送り直さない。
   it("WORKSPACE_SWITCHING で拒否された batch は残し、timer では送り直さない", async () => {
     const { rows } = setupAppendCommand();
     await initRecorderForProject("p-marker");
@@ -763,20 +769,101 @@ describe("recorder", () => {
     expect(invokeMock).toHaveBeenCalledTimes(1);
   });
 
-  it("切替を通知でしか知らない別窓は、拒否された batch を残さない", async () => {
+  it("DB の実体が替わった拒否では、後ろの分も捨てて error を返し、束縛し直すと新しい番号を送る", async () => {
+    const { rows } = setupAppendCommand();
+    captureAppendAuthorityMock
+      .mockResolvedValueOnce("41")
+      .mockResolvedValueOnce("42");
+    await initRecorderForProject("p-authority");
+    let rejectAppend!: (error: unknown) => void;
+    invokeMock.mockReturnValueOnce(
+      new Promise<never>((_resolve, reject) => {
+        rejectAppend = reject;
+      }),
+    );
+    recordStep(1);
+    const flush = flushNow();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledOnce());
+    expect(invokeMock).toHaveBeenCalledWith(
+      "timelapse_append_batch",
+      expect.objectContaining({ expectedAuthorityInstanceId: "41" }),
+    );
+    recordStep(2);
+    rejectAppend({ code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED" });
+    await expect(flush).rejects.toMatchObject({
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+    });
+
+    // 束縛し直すまで記録しない。
+    recordStep(3);
+    await flushNow();
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    await initRecorderForProject("p-authority");
+    recordStep(4);
+    await flushNow();
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      "timelapse_append_batch",
+      expect.objectContaining({ expectedAuthorityInstanceId: "42" }),
+    );
+    expect(rows.map((row) => row.payload)).toEqual(['{"i":4}']);
+  });
+
+  it("束縛の途中の記録は残し、番号が取れてから送る", async () => {
+    const { rows } = setupAppendCommand();
+    let resolveCapture!: (id: string) => void;
+    captureAppendAuthorityMock.mockReturnValueOnce(
+      new Promise<string>((resolve) => {
+        resolveCapture = resolve;
+      }),
+    );
+    const init = initRecorderForProject("p-slow-capture");
+    recordStep(1);
+    const flush = flushNow();
+    expect(invokeMock).not.toHaveBeenCalled();
+    resolveCapture("51");
+    await expect(init).resolves.toBe(true);
+    await flush;
+    expect(invokeMock).toHaveBeenCalledWith(
+      "timelapse_append_batch",
+      expect.objectContaining({ expectedAuthorityInstanceId: "51" }),
+    );
+    expect(rows.map((row) => row.payload)).toEqual(['{"i":1}']);
+  });
+
+  it("束縛の途中に一時停止があり、変更なしで再開した後も番号を送る", async () => {
+    const { rows } = setupAppendCommand();
+    let resolveCapture!: (id: string) => void;
+    captureAppendAuthorityMock.mockReturnValueOnce(
+      new Promise<string>((resolve) => {
+        resolveCapture = resolve;
+      }),
+    );
+    const init = initRecorderForProject("p-paused-init");
+    pauseWorkspaceBindingForLifecycle();
+    resolveCapture("52");
+    await expect(init).resolves.toBe(false);
+    expect(resumeWorkspaceBindingAfterLifecycleUnchanged()).toBe(true);
+    recordStep(1);
+    await flushNow();
+    expect(invokeMock).toHaveBeenCalledWith(
+      "timelapse_append_batch",
+      expect.objectContaining({ expectedAuthorityInstanceId: "52" }),
+    );
+    expect(rows).toHaveLength(1);
+  });
+
+  it("番号が取れなかった束縛は送らず、厳格な flush を失敗させ続けない", async () => {
     setupAppendCommand();
-    const search = window.location.search;
-    window.history.replaceState(null, "", "?window=panel&panel=codex");
-    try {
-      await initRecorderForProject("p-panel-window");
-      recordStep(1);
-      invokeMock.mockRejectedValueOnce(switchingRejection());
-      await expect(flushNow()).resolves.toBeUndefined();
-      await flushNow();
-      expect(invokeMock).toHaveBeenCalledTimes(1);
-    } finally {
-      window.history.replaceState(null, "", search || "?");
-    }
+    captureAppendAuthorityMock.mockRejectedValueOnce(
+      new Error("capture failed"),
+    );
+    const init = initRecorderForProject("p-no-authority");
+    recordStep(1);
+    await expect(init).rejects.toThrow("capture failed");
+    await expect(flushStrict()).rejects.toThrow("no append authority");
+    await expect(flushStrict()).resolves.toBeUndefined();
+    expect(invokeMock).not.toHaveBeenCalled();
   });
 
   it("送信中に一時停止と再開が済んでから拒否が返れば、残して予約し直す", async () => {
@@ -1054,6 +1141,7 @@ describe("recorder", () => {
     }));
 
     const initP = initRecorderForProject("p-slow"); // 旧 init (tail 未解決)
+    await vi.waitFor(() => expect(releaseTail).toBeTypeOf("function"));
     beginWorkspaceSwitch(); // 世代が進む
     endWorkspaceSwitch();
     releaseTail([{ sequence: 42 }]); // 旧 init が遅延 resolve
