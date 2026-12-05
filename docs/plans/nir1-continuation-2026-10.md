@@ -1076,3 +1076,4 @@ integrator の運用の記録で、契約の確認でも規則の変更でもな
 - 2026-11-30 追記（**DR-M2R-16**。引き継ぎの読み取りの上限の直し。記録先 [m2-remainder-decisions.md](nir1-lane-decisions/m2-remainder-decisions.md)）: 引き継ぎの写しを上限に数えると解析し直すだけで打ち切りになるので、作者の判断と直近の解析の分を数える。返す欄と上限の値は変えない。
 - 2026-12-03 追記（**DR-M2R-20**。NIR の適用と Undo の台帳の事象の写し。記録先 [m2-remainder-decisions.md](nir1-lane-decisions/m2-remainder-decisions.md)）: 通常の書き手と形の違う 5 種類の事象を正規の写しにする。Undo の before は適用の取引の after（守りを保つ）。復元を挟むと一括更新が戻る形は残る制限として記録（DR-SRC-12 は担当外で変えない）。
 - 2026-12-04 追記（**DR-M2R-21**。ゴミ箱の復元の台帳の after。記録先 [m2-remainder-decisions.md](nir1-lane-decisions/m2-remainder-decisions.md)）: 復元した場面・Codex 項目・snippet への通常の書き込みが台帳で拒否される不具合（DEF-3 を含む）を直す。master だけ。版を切る前の必須。
+- 2026-12-05 追記（**DR-JF-11**。freshness の公開が世代の回転と重なった時に recovery に移さない。利用者の回答「版の前に直す」問 106。記録先 [journey-flake-decisions.md](nir1-lane-decisions/journey-flake-decisions.md)）: 型を付けるのは「世代だけが回った」場合に限り、予約の置き換えと run が running でない場合は recovery に残す。schema・閾値・scheduler・Native の製品 code は変えない。
