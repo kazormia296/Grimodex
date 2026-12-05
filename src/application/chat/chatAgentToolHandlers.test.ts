@@ -14,10 +14,52 @@ vi.mock("@/features/chat/agent/chatAgentIrAvailability", () => ({
 }));
 
 import {
+  createAskUserToolHandler,
   createChatResearchSubagentHandler,
   createChatTurnToolContext,
   createGuardedExecuteTool,
+  withUiOperationLimit,
 } from "./chatAgentToolHandlers";
+
+it("正規化した質問を保留を開く前に積み、不正な質問は積まない", () => {
+  const checkpoint = vi.fn();
+  const set = vi.fn();
+  const runtime = { register: vi.fn(), resolve: vi.fn(), cancel: vi.fn() };
+  const input = {
+    set,
+    runtime,
+    getSessionId: () => "session",
+    dismissNote: "回答なし",
+    checkpoint,
+  };
+  const handle = createAskUserToolHandler(input);
+  expect(handle("ask_user", "invalid", {})).toMatchObject({
+    error: expect.any(String),
+  });
+  expect(checkpoint).not.toHaveBeenCalled();
+  expect(set).not.toHaveBeenCalled();
+  handle("ask_user", "ask", { questions: [{ question: " 質問 " }] });
+  expect(checkpoint).toHaveBeenCalledWith({
+    kind: "question",
+    toolUseId: "ask",
+    spec: set.mock.calls[0][0].pendingUserQuestion.spec,
+  });
+  expect(checkpoint.mock.invocationCallOrder[0]).toBeLessThan(
+    set.mock.invocationCallOrder[0],
+  );
+});
+
+it("UI 操作の試行だけを数え、上限を超えた試行も含める", async () => {
+  const execute = vi.fn(async (name: string, id: string) => result(name, id));
+  const guarded = withUiOperationLimit(execute);
+  await guarded("search_codex", "read");
+  expect(guarded.attempts()).toBe(0);
+  for (let index = 0; index < 11; index++) {
+    await guarded("run_app_command", String(index));
+  }
+  expect(guarded.attempts()).toBe(11);
+  expect(execute).toHaveBeenCalledTimes(11);
+});
 
 type ExecuteTool = Parameters<
   typeof createChatTurnToolContext
@@ -85,6 +127,7 @@ describe("createChatResearchSubagentHandler", () => {
     const refused = await run("run_research", "fifth", task);
     expect(refused?.error).toContain("limit reached");
     expect(send).toHaveBeenCalledTimes(4);
+    expect(run.callCount()).toBe(4);
 
     const nextTurn = createTurn();
     expect((await nextTurn("run_research", "next", task))?.content).toEqual({
@@ -309,6 +352,7 @@ describe("createChatTurnToolContext", () => {
     const record = { params: {} } as { params: object; usedIds?: unknown };
     context.attachUsedIds(record as never);
     expect(record.usedIds).toBeUndefined();
+    expect(context.irCounts()).toEqual({ calls: 0, chars: 0 });
   });
 
   it("passes only the pinned scene for a send that is not a private Agent's", async () => {
@@ -376,6 +420,13 @@ describe("createChatTurnToolContext", () => {
     const irA = executeTool.mock.calls[0]![4]!.ir!;
     const irB = executeTool.mock.calls[1]![4]!.ir!;
     expect(irA.counter).not.toBe(irB.counter);
+    irA.counter.calls = 1;
+    irA.counter.chars = 20;
+    const captured = a.irCounts();
+    irA.counter.chars += 5;
+    expect(captured).toEqual({ calls: 1, chars: 20 });
+    expect(a.irCounts()).toEqual({ calls: 1, chars: 25 });
+    expect(b.irCounts()).toEqual({ calls: 0, chars: 0 });
   });
 
   it("copies usedIds onto the record of the same params object only", async () => {

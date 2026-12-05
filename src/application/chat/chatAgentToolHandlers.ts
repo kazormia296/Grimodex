@@ -1,4 +1,4 @@
-import { runAgentLoop } from "@/features/chat/agent/agentLoop";
+import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
 import { writeGrantFailure } from "@/features/chat/agent/toolWriteAuthorization";
 import {
   getResearchSubagentTools,
@@ -18,6 +18,8 @@ import {
   type InputTokenRouteSnapshot,
 } from "@/features/ai-usage/inputTokenDrift";
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
+import type { resolveModelForPath } from "@/features/chat/modelRouting";
+import type { QuestionCut } from "./agentRunCheckpointSend";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import {
@@ -50,6 +52,35 @@ type ResearchTransportOverride = {
   provider?: string | null;
   endpointId?: string | null;
 };
+
+export function resolveResearchTransportOverride(
+  turnRoute: ResolvedChatTurnRoute | null,
+  xprov: ResearchTransportOverride | null,
+  agentRole: ResearchTransportOverride | undefined,
+  provider: Parameters<typeof resolveModelForPath>[2],
+  resolveModel: typeof resolveModelForPath,
+): ResearchTransportOverride {
+  return {
+    model:
+      turnRoute?.model ??
+      (xprov
+        ? xprov.model
+        : (agentRole?.model ??
+          resolveModel("agent_research_subagent", undefined, provider))),
+    provider: turnRoute
+      ? turnRoute.providerOverride
+      : (xprov?.provider ?? agentRole?.provider ?? null),
+    endpointId: turnRoute
+      ? turnRoute.endpointId
+      : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
+  };
+}
+
+type DispatchResearchSubagent = (
+  name: string,
+  toolCallId: string,
+  params: Record<string, unknown>,
+) => Promise<ToolResult> | null;
 
 interface ChatResearchSubagentOptions {
   set: ChatStoreSet;
@@ -271,12 +302,9 @@ export function createChatResearchSubagentHandler({
       tokensUsed: countTokens(JSON.stringify(content)),
     };
   };
-  return (
-    name: string,
-    toolCallId: string,
-    params: Record<string, unknown>,
-  ): Promise<ToolResult> | null =>
+  const dispatch: DispatchResearchSubagent = (name, toolCallId, params) =>
     name === RESEARCH_SUBAGENT_TOOL ? run(toolCallId, params) : null;
+  return Object.assign(dispatch, { callCount: () => callCount });
 }
 
 export function createAskUserToolHandler(input: {
@@ -284,6 +312,7 @@ export function createAskUserToolHandler(input: {
   runtime: ChatUserQuestionRuntime;
   getSessionId: () => string | null;
   dismissNote: string;
+  checkpoint?: (cut: QuestionCut) => void;
 }) {
   return (
     name: string,
@@ -298,6 +327,7 @@ export function createAskUserToolHandler(input: {
         "ask_user requires a non-empty questions[] array.",
       );
     }
+    input.checkpoint?.({ kind: "question", toolUseId: toolCallId, spec });
     return new Promise<ToolResult>((resolve) => {
       input.runtime.register(resolve);
       input.set({
@@ -343,7 +373,7 @@ export function createUiOperationLimitHandler(
   maxOperations: number = MAX_UI_OPERATIONS_PER_TURN,
 ) {
   let attempts = 0;
-  return (name: string, toolCallId: string): ToolResult | null => {
+  const limit = (name: string, toolCallId: string): ToolResult | null => {
     if (!UI_OPERATION_TOOL_NAMES.includes(name)) return null;
     attempts += 1;
     if (attempts <= maxOperations) return null;
@@ -357,6 +387,7 @@ export function createUiOperationLimitHandler(
       error: msg,
     };
   };
+  return Object.assign(limit, { attempts: () => attempts });
 }
 
 /**
@@ -369,14 +400,15 @@ export function withUiOperationLimit<
     toolCallId: string,
     ...rest: never[]
   ) => Promise<ToolResult>,
->(execute: Execute): Execute {
+>(execute: Execute) {
   const limit = createUiOperationLimitHandler();
-  return ((name: string, toolCallId: string, ...rest: never[]) => {
+  const guarded = (name: string, toolCallId: string, ...rest: never[]) => {
     const limited = limit(name, toolCallId);
     return limited
       ? Promise.resolve(limited)
       : execute(name, toolCallId, ...rest);
-  }) as Execute;
+  };
+  return Object.assign(guarded as Execute, { attempts: limit.attempts });
 }
 
 /**
@@ -395,7 +427,7 @@ export function createGuardedExecuteTool(input: {
   executeTool: ExecuteTool;
   assertTurnAuthority: () => void;
   handleAskUserTool: ReturnType<typeof createAskUserToolHandler>;
-  runResearchSubagent: ReturnType<typeof createChatResearchSubagentHandler>;
+  runResearchSubagent: DispatchResearchSubagent;
   /**
    * 実行の直前の段（出典に使う書き込み tool の assistant 行を確保する。#940）。
    * 結果を返したら、その結果で tool を終える（実行しない）。
@@ -480,6 +512,7 @@ export function createChatTurnToolContext(input: {
   executeTool: ExecuteTool;
   executeReadOnlyTool: ExecuteReadOnlyTool;
   attachUsedIds: (record: UsedIdsRecord) => void;
+  irCounts: () => ChatIrCapability["counter"];
 } {
   const currentSceneId = input.currentSceneId || null;
   if (!CHAT_AGENT_IR_ENABLED || !input.enabled) {
@@ -491,6 +524,7 @@ export function createChatTurnToolContext(input: {
       executeReadOnlyTool: (name, toolCallId, params) =>
         input.executeReadOnlyTool(name, toolCallId, params, { currentSceneId }),
       attachUsedIds: () => {},
+      irCounts: () => ({ calls: 0, chars: 0 }),
     };
   }
   const scope: ChatTurnToolScope = {
@@ -516,6 +550,7 @@ export function createChatTurnToolContext(input: {
   };
   const { executeTool, executeReadOnlyTool } = input;
   return {
+    irCounts: () => ({ ...ir.counter }),
     executeTool: (name, toolCallId, params, authorization) =>
       executeTool(name, toolCallId, params, authorization, {
         currentSceneId,

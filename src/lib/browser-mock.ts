@@ -157,6 +157,9 @@ type BrowserPlotBranchTransition = {
 const RUST_ONLY_BROWSER_TABLES = new Set([
   "agent_run_interactions",
   "agent_runs",
+  "session_work_plans",
+  "session_work_tasks",
+  "session_work_task_links",
   "fts_meta",
   "codex_fts",
   "codex_fts_en",

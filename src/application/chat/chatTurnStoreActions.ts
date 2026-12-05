@@ -37,6 +37,7 @@ import {
   createGuardedExecuteTool,
   withUiOperationLimit,
   createChatResearchSubagentHandler,
+  resolveResearchTransportOverride,
 } from "./chatAgentToolHandlers";
 import {
   isCapturedProjectCurrent,
@@ -66,7 +67,7 @@ import {
   getTokenEstimatorFamily,
 } from "@/features/chat/contextBuilder";
 import type { LayerBreakdown } from "@/features/chat/contextBuilder";
-import { runAgentLoop } from "@/features/chat/agent/agentLoop";
+import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
 import type {
   executeTool,
   executeReadOnlyTool,
@@ -896,24 +897,14 @@ export function createChatTurnStoreActions(
             shouldAbortTurn,
             signal: sendControl.abortController.signal,
             getParentAuditExecutionId: () => parentAuditExecutionId,
-            resolveTransportOverride: () => ({
-              model:
-                turnRoute?.model ??
-                (xprov
-                  ? xprov.model
-                  : (agentRole?.model ??
-                    resolveModelForPath(
-                      "agent_research_subagent",
-                      undefined,
-                      aiSettings?.provider,
-                    ))),
-              provider: turnRoute
-                ? turnRoute.providerOverride
-                : (xprov?.provider ?? agentRole?.provider ?? null),
-              endpointId: turnRoute
-                ? turnRoute.endpointId
-                : (xprov?.endpointId ?? agentRole?.endpointId ?? null),
-            }),
+            resolveTransportOverride: () =>
+              resolveResearchTransportOverride(
+                turnRoute,
+                xprov,
+                agentRole,
+                aiSettings?.provider,
+                resolveModelForPath,
+              ),
             turnRoute,
             turnProjectId,
             operationId: sendTurnId,
@@ -935,6 +926,7 @@ export function createChatTurnStoreActions(
             runtime: userQuestionRuntime,
             getSessionId: () => sessionIdForPersist ?? activeSessionId,
             dismissNote: agentControl.userDismissMessage,
+            checkpoint: agentRun?.checkpoint,
           });
           const guardedExecuteTool = createGuardedExecuteTool({
             executeTool: toolContext.executeTool,
@@ -1036,6 +1028,8 @@ export function createChatTurnStoreActions(
               outputTruncatedForContinuation =
                 mastraResult.outputTruncatedForContinuation;
             } else {
+              const executeWithUiLimit =
+                withUiOperationLimit(guardedExecuteTool);
               agentLoopResult = await runAgentLoop({
                 messages: agentMsgs,
                 tools: agentTools,
@@ -1093,7 +1087,12 @@ export function createChatTurnStoreActions(
                     parentInputTokenDrift = totals;
                   },
                 }),
-                executeTool: withUiOperationLimit(guardedExecuteTool),
+                executeTool: executeWithUiLimit,
+                onCheckpoint: agentRun?.checkpointFor(
+                  runResearchSubagent,
+                  executeWithUiLimit,
+                  toolContext,
+                ),
                 onProgress: (progress) => {
                   if (isCurrentTurn() && !sendControl.aborted) {
                     set({ agentProgress: progress });

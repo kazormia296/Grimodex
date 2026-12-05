@@ -839,8 +839,9 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// Version 49 records repaired Chronicle events and completion of the date migration.
 /// Version 50 adds the closed durable AgentRun and Interaction tables (DR-A3).
 /// Version 51 binds private Mastra step parts to their Run, project, and session.
+/// Version 52 adds the three session work tables (DR-RB-1).
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 51
+    Ok(SCHEMA_VERSION == 52
         && has_v3_physical_invariants(conn)?
         && has_v13_checkpoint_invariants(conn)?
         && table_exists(conn, "import_captures")?
@@ -915,6 +916,7 @@ pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Re
         && has_chronicle_date_migration_table(conn)?
         && has_v50_agent_run_storage(conn)?
         && has_v51_mastra_step_storage(conn)?
+        && has_v52_session_work_storage(conn)?
         && has_change_events_scene_ref(conn)?
         && change_event_scene_ref_repair_settled(conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?)
 }
@@ -1163,6 +1165,97 @@ fn has_v51_mastra_step_storage(conn: &Connection) -> anyhow::Result<bool> {
             .optional()?;
         if !sql.is_some_and(|sql| compact_sql(&sql) == compact_sql(ddl)) {
             return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub const SESSION_WORK_TABLES: &[(&str, &str)] = &[
+    (
+        "session_work_plans",
+        "CREATE TABLE session_work_plans (
+            plan_id TEXT PRIMARY KEY NOT NULL,
+            project_id TEXT NOT NULL,
+            chat_session_id TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('active','closed')),
+            version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY(chat_session_id, project_id)
+                REFERENCES chat_sessions(id, project_id) ON DELETE CASCADE
+        )",
+    ),
+    (
+        "session_work_tasks",
+        "CREATE TABLE session_work_tasks (
+            task_id TEXT PRIMARY KEY NOT NULL,
+            plan_id TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            position INTEGER NOT NULL CHECK(position >= 0),
+            title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND 200),
+            criterion TEXT CHECK(criterion IS NULL OR length(criterion) <= 500),
+            expects_write INTEGER NOT NULL DEFAULT 0 CHECK(expects_write IN (0,1)),
+            status TEXT NOT NULL CHECK(status IN ('ready','in_progress','blocked','review','done','cancelled')),
+            status_reason TEXT CHECK(status_reason IS NULL OR length(status_reason) <= 200),
+            done_by TEXT CHECK(done_by IS NULL OR done_by IN ('agent','author','main')),
+            version INTEGER NOT NULL DEFAULT 0 CHECK(version >= 0),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            CHECK ((status = 'done') = (done_by IS NOT NULL)),
+            FOREIGN KEY(plan_id, project_id)
+                REFERENCES session_work_plans(plan_id, project_id) ON DELETE CASCADE
+        )",
+    ),
+    (
+        "session_work_task_links",
+        "CREATE TABLE session_work_task_links (
+            task_id TEXT NOT NULL REFERENCES session_work_tasks(task_id) ON DELETE CASCADE,
+            kind TEXT NOT NULL CHECK(kind IN ('agent_run','ai_audit_execution','chat_message','tool_call')),
+            ref_id TEXT NOT NULL CHECK(length(ref_id) BETWEEN 1 AND 256),
+            effect TEXT CHECK(effect IS NULL OR length(effect) <= 32),
+            outcome TEXT CHECK(outcome IS NULL OR length(outcome) <= 32),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            PRIMARY KEY (task_id, kind, ref_id)
+        )",
+    ),
+];
+
+pub const SESSION_WORK_INDEXES: &[(&str, &str)] = &[
+    (
+        "idx_session_work_plans_scope",
+        "CREATE UNIQUE INDEX idx_session_work_plans_scope ON session_work_plans(plan_id, project_id)",
+    ),
+    (
+        "idx_session_work_plans_one_active_session",
+        "CREATE UNIQUE INDEX idx_session_work_plans_one_active_session
+            ON session_work_plans(chat_session_id) WHERE status = 'active'",
+    ),
+    (
+        "idx_session_work_plans_chat_session_id",
+        "CREATE INDEX idx_session_work_plans_chat_session_id ON session_work_plans(chat_session_id)",
+    ),
+    (
+        "idx_session_work_tasks_plan_position",
+        "CREATE INDEX idx_session_work_tasks_plan_position ON session_work_tasks(plan_id, position)",
+    ),
+];
+
+fn has_v52_session_work_storage(conn: &Connection) -> anyhow::Result<bool> {
+    let mut stmt = conn.prepare("SELECT sql FROM sqlite_master WHERE type=?1 AND name=?2")?;
+    for (kind, objects) in [
+        ("table", SESSION_WORK_TABLES),
+        ("index", SESSION_WORK_INDEXES),
+    ] {
+        for &(name, ddl) in objects {
+            let actual: Option<String> =
+                stmt.query_row([kind, name], |row| row.get(0)).optional()?;
+            if !actual.is_some_and(|sql| {
+                sql.split_ascii_whitespace()
+                    .eq(ddl.split_ascii_whitespace())
+            }) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

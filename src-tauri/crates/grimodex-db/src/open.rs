@@ -2106,6 +2106,11 @@ mod tests {
                      INSERT INTO open_wal_fixture (body)
                      SELECT zeroblob(4096) FROM seq;",
                 )?;
+                // As in the oversized case below: without clock triggers the next
+                // open would repair the schema instead of doing a plain cold open.
+                conn.execute_batch("SAVEPOINT fixture_clock")?;
+                crate::write_clock::install_write_clock_in_tx(conn)?;
+                conn.execute_batch("RELEASE fixture_clock")?;
                 let state = crate::open_wal::sqlite_wal_checkpoint(
                     conn,
                     crate::open_wal::OpenWalCheckpointMode::Noop,

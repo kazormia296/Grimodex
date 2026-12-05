@@ -4,7 +4,9 @@ import type {
   AgentRunCheckpointCounters,
   AgentRunCheckpointCut,
 } from "../shared/agentRunCheckpointWire.js";
+import { parseAgentRunCheckpointRequest } from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
+import loopCheckpoint from "../shared/__fixtures__/agentLoopCheckpoint.json" with { type: "json" };
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunLedgerEntry,
@@ -753,6 +755,93 @@ describe("応答後の途中経過のチェックポイント", () => {
     expect(await f.recorder.recordResponse(batch)).toBe("recorded");
     return f;
   }
+
+  it.each([
+    { label: "中断なし", resume: false },
+    { label: "バッチの途中から再開", resume: true },
+  ])(
+    "agent loop の応答と途中経過をすべて記録する ($label)",
+    async ({ resume }) => {
+      const { recorder, backend } = fixture();
+      await recorder.start({
+        ...checkpointTurn,
+        w0: { ...checkpointTurn.w0, limits: loopCheckpoint.limits },
+      });
+      async function recordCuts(
+        cuts: (typeof loopCheckpoint.turns)[number]["cuts"],
+      ) {
+        for (const cut of cuts) {
+          if (
+            cut.kind === "tool_result" &&
+            cut.toolUseId === question.toolUseId
+          ) {
+            expect(await recorder.recordCheckpointCut(turn, question)).toBe(
+              "recorded",
+            );
+          }
+          const request = parseAgentRunCheckpointRequest({
+            operationId: turn.operationId,
+            projectId: turn.projectId,
+            expectedWorkspacePath: "/workspace",
+            cut:
+              cut.kind === "counters"
+                ? {
+                    kind: cut.kind,
+                    counters: {
+                      ...cut.counters,
+                      research: { callCount: 0 },
+                      uiOperations: { attempts: 0 },
+                      ir: { calls: 0, chars: 0 },
+                    },
+                  }
+                : cut,
+          });
+          if (!request)
+            throw new Error("agent loop の cut が wire の形式に合わない");
+          expect(await recorder.recordCheckpointCut(turn, request.cut)).toBe(
+            "recorded",
+          );
+        }
+      }
+      let writes = 0;
+      for (const [index, item] of loopCheckpoint.turns.entries()) {
+        expect(
+          await recorder.recordResponse({
+            ...response,
+            executionId: `loop-${index}`,
+            toolUses: item.toolUses,
+            responseBlocks: [
+              { type: "text", content: item.text },
+              ...item.thinkingBlocks.map(({ thinking, signature }) => ({
+                type: "thinking",
+                content: thinking,
+                signature,
+              })),
+            ],
+          }),
+        ).toBe("recorded");
+        writes += 1 + item.cuts.length;
+        if (item.toolUses.some(({ id }) => id === question.toolUseId)) writes++;
+        if (resume && index === loopCheckpoint.resumeAfter.turnIndex) {
+          const { cutCount } = loopCheckpoint.resumeAfter;
+          await recordCuts(item.cuts.slice(0, cutCount));
+          expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(
+            writes - item.cuts.length + cutCount,
+          );
+          await recordCuts(item.cuts.slice(cutCount));
+        } else {
+          await recordCuts(item.cuts);
+        }
+      }
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(writes);
+      expect(backend.agentRunWriteCheckpoint).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          checkpoint: expect.objectContaining({ phase: "terminal" }),
+        }),
+      );
+      expect(backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+    },
+  );
 
   it("W1 と同じ列で質問、回答、結果、計数を書き、再送では step を進めない", async () => {
     const { recorder, backend } = fixture();

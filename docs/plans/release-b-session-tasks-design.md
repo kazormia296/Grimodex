@@ -6,6 +6,7 @@
 - 基点：`origin/master` `3a0505d5c`。この PR は文書だけを変える。
 - 根拠：[SessionTasks の判断記録](session-tasks-decisions-2026-11.md)（DR-ST-3〜12）、ADR 007・008・012・013、[A3 の判断記録](a3-durable-agentrun-decisions.md)、[Gate A の判断記録](gate-a-write-safety-decisions.md)、[Roadmap の Release B](agent-collaboration-roadmap.md#release-b--sessiontasks-minimal)。
 - 担当（DR-ST-11）：設計の起案まで。実装の担当は起案の後に決める。
+- 追補（2026-12-05）：利用者の回答（確認の記録の問 97・98・100、`origin/claude/nir1-contracts`）で、この担当が AI の道具まで実装する（旗は閉じたまま、画面は変えない）。段 1 の 1 本目で表（schema 52）と書き込みの守りを入れた（DR-RB-1 の「実装 1」）。上の「実装はしない」は起案の時点の記述。
 
 ## 1. 範囲
 
@@ -67,13 +68,30 @@
 
 - grimodex-db に表 3 本を置く。名前は仮。
   - `session_work_plans`：`plan_id`、`project_id`、`chat_session_id`、`status`（`active`｜`closed`）、`version`、時刻。
-  - `session_work_tasks`：`task_id`、`plan_id`、`project_id`、`position`、`title`、`criterion`（任意）、`expects_write`、`status`、`status_reason`、`done_by`（`agent`｜`author`）、`version`、時刻。
+  - `session_work_tasks`：`task_id`、`plan_id`、`project_id`、`position`、`title`、`criterion`（任意）、`expects_write`、`status`、`status_reason`、`done_by`（`agent`｜`author`｜`main`。`main` は追補 2026-12-05、問 100 の回答）、`version`、時刻。
   - `session_work_task_links`：`task_id`、`kind`（`agent_run`｜`ai_audit_execution`｜`chat_message`｜`tool_call`）、`ref_id`、`effect`、`outcome`、時刻。本文を持たない。
 - 唯一の正本は Native の SQLite（ADR 007 §2・§4）。会話の表への FK だけを持ち、作品の表への FK は持たない。書くのは typed N-API（main 専用）だけで、generic SQL は通さない（A3 の DR-A3-1 と同じ形）。Mastra の thread metadata には置かない。
 - 会話ごとに `active` な plan は 1 つ。単発の質問では plan を作らない。作るのは、複数の手順、受け入れ条件、複数の書き換え、承認待ち、サブエージェント、会話をまたぐ継続、作者の明示のどれかがあるとき（Write-Safety Roadmap の Gate C の引き継ぎ事項）。
 - Project 側の Work（ADR 012）はこの表に載せない。将来 Project 側の型を作るときに、型の対応を決める。
 - すべての手順が `done` か `cancelled` になった plan は、main が自動で閉じる。作者の片付けを要らなくするため。
 - 未完了の手順が残る plan は自動では閉じない。作者は 1 回の操作で plan ごと閉じられる。放置した plan に新しい依頼の手順が混ざることは残る（出口条件「恒常的な手作業の片付けを要らない」に対する残り）。
+
+**実装 1（2026-12-05、schema 52、呼び手なし）**
+
+- 表は上の 3 本。列と制約の正は `grimodex-core/src/workspace_schema.rs` の `SESSION_WORK_TABLES`・`SESSION_WORK_INDEXES`。
+- 長さの上限：題 200 字と条件 500 字は利用者に示した値。`status_reason` 200 字、`ref_id` 256 字、`effect`・`outcome` 32 字は担当の技術判断（利用者に数字は示していない。広げるには版上げが要る）。
+- `status = 'done'` と `done_by` の有無が一致することを表の CHECK で固定した（担当の技術判断）。
+- 上の「generic SQL は通さない」の実装の形。利用者が確認した守りは「保存先への書き込みは専用の通路だけ」（問 98）。
+  - 読み：通常モードの汎用 SQL では拒まない。制限モードは D2a の `closed`（A3 の表と同じ）。
+  - 追加・更新：画面と MCP の汎用 SQL では、authorizer で常に拒む。
+  - 削除：実行中の文の文面に `session_work` がある時、authorizer で拒む。会話を消した時の外部キーの連鎖は、文面に表の名前が出ないので通る。判定が未設定の時は拒む。
+- この形にした理由：今の製品は通常モードで動くので、D2a の `closed` だけでは書き込みを防げない。SQLite の authorizer は、外部キーの連鎖の削除と直接の削除を区別できない。「親の行が残る間だけ拒む一時トリガー」は、まとめ実行で会話の ID を一時的に書き換えると削除が通るので使わない（2026-12-05 に小さな DB で再現した）。
+- `session_work_plans` は会話へ `(chat_session_id, project_id)` の組で、`session_work_tasks` はまとまりへ `(plan_id, project_id)` の組で結ぶ（担当の技術判断）。手順がある間は、会話の ID と作品の ID を書き換えられない。会話を別の作品へ移す機能を作る時は、この結びを合わせて直す。
+- 上の組の結びが守られるのは、画面と MCP の汎用 SQL が `PRAGMA defer_foreign_keys` の値を厳密に照合する場合だけ。空白つきの値（`' 1'`）は、基点と v2.0.10 では許可を通り、SQLite は無効化と読んで、違反を残したまま確定できた。直しは別の PR で先に入れる（2026-12-05、担当の技術判断、統合の指示）。
+- 移行：組の外部キーの親の索引（`chat_sessions(id, project_id)` と `session_work_plans(plan_id, project_id)`）は、表が既にある場合は古い版の修復より前に作る。Web Editor の持ち込みは索引と trigger を全部落とすので、これが無いと移行が `foreign key mismatch` で止まる（試験で再現した）。
+- 残る性質：同じ ID で会話を置き換える（`REPLACE INTO chat_sessions`）と、会話の削除と同じく手順は消える。汎用 SQL で会話を消せる呼び手の権限と同じなので、直さない。製品の経路は見当たらない。
+- 信頼する側は Native の型のある書き手だけで、画面と MCP の汎用 SQL は信頼しない側。
+- Web Editor の持ち込みは、3 表のどれかに行があれば拒む。
 
 **保存する内容と削除**（保存の範囲の拡大。利用者の回答は第 10 節）
 
@@ -277,7 +295,7 @@
 - 実 API の測定の API キーの置き場所と費用の上限、旗 L を使う測定の順番（DR-ST-8、判断記録の第 9 節）。
 - Mastra の経路で `limit_tokens`・文脈の超過に当たったときの今の挙動。
 - tool を足すときの評価 fixture の入れ先。SessionTasks の case はまだ無い。
-- `title`・`criterion` に写った、後で hidden にした項目の名前の扱い。会話の履歴が同じ場合にどう扱っているかも、確かめていない。
+- `title`・`criterion` に写った、後で hidden にした項目の名前の扱い。会話の履歴が同じ場合にどう扱っているかも、確かめていない。（追補 2026-12-05：問 100 で回答。判定せず AI へ渡し、気になる手順は作者が書き直すか消す。過去の会話・要約に残る名前は公開の説明に書き、直し方は後で伺う。）
 - Release B を作った後の振り返り（Decision Gate A の問い）の時期と方法。
 - 自動の要約の歯止め：費用と時間の上限、進まないときに止める条件。閾値は実装の前に伺う。
 - 子の Run の形：起こし方、会話への結果の戻し方、中断と再開、DR-RB-8 の 1〜5。形が決まったら利用者に確認する。
