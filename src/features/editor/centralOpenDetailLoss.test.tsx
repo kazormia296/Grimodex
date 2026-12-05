@@ -118,6 +118,8 @@ import {
   type TabEntry,
 } from "./tabStore";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
+import { moveTabAfterSave } from "./moveTabAfterSave";
+import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
@@ -1837,6 +1839,50 @@ describe(
       expect(blocked()).toBe(true);
     });
 
+    it("下書きの帯の間も、中央のタブは面を移せて、下書きと帯は残る", async () => {
+      const { d, detail } = await bannerBesideCenter("summary");
+      useTabStore.setState({
+        tabs: [codexTab(d.a)],
+        activeTabId: codexTab(d.a).nodeId,
+        secondaryTabs: [],
+        secondaryActiveTabId: null,
+        secondaryGroupOpen: true,
+        isLinearMode: false,
+      });
+      const moved = vi.fn();
+      h.toasts.length = 0;
+
+      moveTabAfterSave({ nodeId: d.a, fromGroup: 0, toGroup: 1 }, moved);
+
+      await waitFor(() => expect(moved).toHaveBeenCalled());
+      expect(h.toasts).toEqual([]);
+      expect(stored(d.a, "summary")).toBe("outside.");
+      await act(async () => {
+        fireEvent.click(banner(detail, "keep")!);
+      });
+      await noConflicts();
+      await waitFor(() => expect(stored(d.a, "summary")).toBe("[D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it("下書きの帯の間も、linear 表示への切替は通る", async () => {
+      const { d } = await bannerBesideCenter("summary");
+      useTabStore.setState({
+        tabs: [codexTab(d.a)],
+        activeTabId: codexTab(d.a).nodeId,
+        secondaryTabs: [],
+        secondaryActiveTabId: null,
+        secondaryGroupOpen: true,
+        isLinearMode: false,
+      });
+
+      await act(async () => toggleLinearModeAfterSave());
+
+      expect(useTabStore.getState().isLinearMode).toBe(true);
+      expect(stored(d.a, "summary")).toBe("outside.");
+    });
+
     it("外の衝突の帯で「保持」を選ぶと、下書きの衝突も残らない", async () => {
       const { d, detail } = await bannerBesideCenter("summary");
       pushShared(d);
@@ -1896,6 +1942,42 @@ describe(
         });
         expect(shown(again, field)).toBe("[D]");
         expect(stored(d.a, field)).toBe("outside.");
+      },
+    );
+
+    it.each(
+      centerTable.flatMap(([name, field]) =>
+        (["keep", "reload"] as const).map(
+          (choice) => [name, field, choice] as const,
+        ),
+      ),
+    )(
+      "%s（%s）：帯の出た詳細欄を閉じて開き直し %s で解くと、閉じる前の止まった保存も残らない",
+      async (_name, field, choice) => {
+        const { d, detail, reopen } = await bannerBesideCenter(field);
+        detail.unmount();
+        // 開き直すまでは、終了と切替の前の保存が止まる。下書きは書かれない。
+        await expect(
+          flushAllAutoSaves({ preexistingDraft: true }),
+        ).rejects.toThrow();
+        expect(stored(d.a, field)).toBe("outside.");
+        const again = reopen();
+        await waitFor(() => expect(banner(again, choice)).not.toBeNull(), {
+          timeout: 8_000,
+        });
+
+        await act(async () => {
+          fireEvent.click(banner(again, choice)!);
+        });
+        await noConflicts();
+
+        await waitFor(
+          async () => {
+            await act(async () => flushAllAutoSaves());
+          },
+          { timeout: 8_000 },
+        );
+        expect(stored(d.a, field)).toBe(choice === "keep" ? "[D]" : "outside.");
       },
     );
 

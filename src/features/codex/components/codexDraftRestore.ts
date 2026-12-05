@@ -12,7 +12,7 @@ import {
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import {
   detailDraftKey,
-  type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import { getCodexEntry } from "../api";
 
@@ -46,7 +46,7 @@ export interface CodexDraftBase {
 
 export function createCodexDraftBase(
   entry: Texts & { id: string; projectId: string },
-  documentKey: DocumentKey,
+  documentKey: DetailDraftSource,
 ): CodexDraftBase {
   const base: CodexDraftBase = {
     saved: {

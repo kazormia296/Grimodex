@@ -12,7 +12,7 @@ import {
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import {
   detailDraftKey,
-  type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import { getSnippet } from "./api";
 
@@ -39,7 +39,7 @@ export interface SnippetDraftBase {
 
 export function createSnippetDraftBase(
   snippet: { id: string; projectId: string; title: string; content: string },
-  documentKey: DocumentKey,
+  documentKey: DetailDraftSource,
 ): SnippetDraftBase {
   const base: SnippetDraftBase = {
     saved: { title: snippet.title, content: snippet.content },

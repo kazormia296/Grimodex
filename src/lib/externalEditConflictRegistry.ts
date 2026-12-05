@@ -29,7 +29,7 @@ export function hasExternalEditConflictForId(documentId: string): boolean {
   return false;
 }
 
-/** 中央のタブを止める衝突があるか（帯を出せない中央では、切替を止めない）。 */
+/** 中央の文書を離れる操作を止める衝突があるか（帯を出せない中央では止めない）。 */
 export function hasExternalEditConflictForCenterTab(
   documentId: string,
 ): boolean {

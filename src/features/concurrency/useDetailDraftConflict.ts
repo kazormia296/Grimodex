@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo } from "react";
 import {
   detailDraftKey,
-  type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import {
   externalDocumentStateKey,
@@ -34,7 +34,7 @@ export function useDropPhaseDraftConflicts(entryId: string): void {
  * 詳細欄が自分の下書きの衝突（`detailDraftKey`）を読む。帯を出すのはこの欄だけ
  * なので、外れる時に片付ける（下書きは、戻し直す時にもう一度確かめる）。
  */
-export function useDetailDraftConflict(documentKey: DocumentKey | null) {
+export function useDetailDraftConflict(documentKey: DetailDraftSource | null) {
   const draftKey = useMemo(
     () => (documentKey ? detailDraftKey(documentKey) : null),
     [documentKey],

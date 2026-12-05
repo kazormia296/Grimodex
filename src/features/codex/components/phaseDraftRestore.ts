@@ -15,7 +15,7 @@ import { AlreadyNotifiedSaveError } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import {
   detailDraftKey,
-  type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import { getPhase } from "../phaseApi";
 
@@ -62,7 +62,7 @@ export async function assertPhaseStillBased(
   field: PhaseDraftField,
   phaseId: string,
   draft: PhaseDraft,
-  view: { documentKey: DocumentKey; entryId: string; retired: boolean },
+  view: { documentKey: DetailDraftSource; entryId: string; retired: boolean },
 ): Promise<void> {
   if (!draft.verify) return;
   const latest = await getPhase(phaseId);

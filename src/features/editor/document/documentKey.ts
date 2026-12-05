@@ -42,9 +42,15 @@ const encodePart = (value: string): string => encodeURIComponent(value);
  * 別の文字列になるので、中央の帯、自動保存の一時停止、保存の門、再読み込みの合図は
  * この衝突を読まない（項目の id で止める守りは効く）。
  */
-export function detailDraftKey<K extends DocumentKey>(key: K) {
+export function detailDraftKey<K extends DetailDraftSource>(key: K) {
   return { ...key, draftOnly: true as const };
 }
+
+/** 下書きの鍵を作れる文書。ほかの種類は、文字列が中央の鍵と同じになる。 */
+export type DetailDraftSource = Extract<
+  DocumentKey,
+  { kind: "codex" | "snippet" }
+>;
 
 /** Stable, collision-free string form used as an object/Map key. */
 export function encodeDocumentKey(key: DocumentKeySource): EncodedDocumentKey {

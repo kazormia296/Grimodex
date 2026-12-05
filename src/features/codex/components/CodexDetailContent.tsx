@@ -64,7 +64,7 @@ import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
 import {
   createEditorInstanceId,
   encodeDocumentKey,
-  type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import type { LoadedEditorBinding } from "@/features/editor/document/types";
 import {
@@ -256,7 +256,7 @@ export function CodexDetailContent({
   const pendingStructuralPatchRef = useRef<Parameters<typeof update>[1]>({});
   const previousEntryIdRef = useRef(entry.id);
   const editorInstanceIdRef = useRef(createEditorInstanceId("codex-mini"));
-  const documentKey = useMemo<DocumentKey>(
+  const documentKey = useMemo<DetailDraftSource>(
     () => ({ kind: "codex", id: entry.id, phaseId: null }),
     [entry.id],
   );

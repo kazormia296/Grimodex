@@ -34,6 +34,7 @@ import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors"
 import {
   createEditorInstanceId,
   type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import type { LoadedEditorBinding } from "@/features/editor/document/types";
 import {
@@ -223,7 +224,7 @@ export function DetailsTab({
   const activePhaseId = isActivePhaseContentMode
     ? (activePhase?.id ?? null)
     : null;
-  const activePhaseDocumentKey = useMemo<DocumentKey | null>(
+  const activePhaseDocumentKey = useMemo<DetailDraftSource | null>(
     () =>
       activePhaseId
         ? { kind: "codex", id: entry.id, phaseId: activePhaseId }
@@ -245,7 +246,7 @@ export function DetailsTab({
       ? entryPhaseConflict.documentKey.phaseId
       : null;
   // 下書きの衝突の鍵（`draftOnly`）は帯だけに使い、保存の側には素の鍵を渡す。
-  const conflictSessionKey = useMemo<DocumentKey | null>(
+  const conflictSessionKey = useMemo<DetailDraftSource | null>(
     () =>
       conflictPhaseId
         ? { kind: "codex", id: entry.id, phaseId: conflictPhaseId }
@@ -278,7 +279,7 @@ export function DetailsTab({
   });
 
   const documentKeyForPhase = useCallback(
-    (phaseId: string): DocumentKey => ({
+    (phaseId: string): DetailDraftSource => ({
       kind: "codex",
       id: entry.id,
       phaseId,

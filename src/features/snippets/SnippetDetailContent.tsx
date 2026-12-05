@@ -60,7 +60,7 @@ import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import {
   createEditorInstanceId,
-  type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import type { LoadedEditorBinding } from "@/features/editor/document/types";
 import {
@@ -168,7 +168,7 @@ export function SnippetDetailContent({
     () => bodyBlockedRef.current || isCenterBodyClaimed("snippet", snippet.id),
     [snippet.id],
   );
-  const documentKey = useMemo<DocumentKey>(
+  const documentKey = useMemo<DetailDraftSource>(
     () => ({ kind: "snippet", id: snippet.id }),
     [snippet.id],
   );
