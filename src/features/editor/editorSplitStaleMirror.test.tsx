@@ -211,6 +211,15 @@ vi.mock("@/features/editor/document/sceneSidecars", () => ({
   applySceneSidecars: vi.fn(),
 }));
 
+// Grid の本物の書込みを通す試験だけが、場面の読み書きを差し替える。
+vi.mock("@/features/tree/api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/features/tree/api")>();
+  return {
+    ...actual,
+    loadSceneFull: vi.fn(actual.loadSceneFull),
+    saveSceneBeatsOnly: vi.fn(actual.saveSceneBeatsOnly),
+  };
+});
 vi.mock("@/features/license/useLicenseEditableSync", () => ({
   useLicenseEditableSync: (
     editor: TiptapEditor | null,
@@ -443,6 +452,9 @@ import { EditorPane } from "./EditorPane";
 import { UnplacedBeatItem } from "./UnplacedBeatItem";
 import { DndContext } from "@dnd-kit/core";
 import { handOffSceneVersion } from "./sceneVersionHandoff";
+import { addUnplacedBeatFromGrid } from "./beat/addUnplacedBeatFromGrid";
+import { editUnplacedBeatFromGrid } from "./beat/editUnplacedBeatFromGrid";
+import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import { isEditorComposing } from "./pendingForeshadowRefresh";
 import { placeBeatAtEnd, unplaceBeat } from "./beat/beatOperations";
 import { createEditorInstanceId } from "./document/documentKey";
@@ -892,6 +904,17 @@ const gridBeats = (): UnplacedBeat[] => [
   },
 ];
 
+/** 本文から置き場へ戻したビートは、欄の schema に無いルビを持ち得る。 */
+const rubyBeats: UnplacedBeat[] = [
+  {
+    id: "ruby-beat",
+    beatType: "free",
+    pov: null,
+    collapsed: false,
+    content: [{ type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } }],
+  },
+];
+
 /** Grid の書込み：置き場と DB のビートを書き、版を 1 つ進めて引き継ぐ。 */
 function writeFromGrid(beats: UnplacedBeat[]) {
   useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
@@ -1089,6 +1112,77 @@ describe("分割表示の同じ場面：版の古い側の live mirror", () => {
       "Grid の直しと欄の打鍵",
     );
   }, 30_000);
+
+  it.each([
+    ["読める中身だけ", []],
+    ["欄が読めない中身（ルビ）のビートもある", rubyBeats],
+  ])(
+    "通常表示の欄（%s）を開いたまま Grid の本物の書込み（編集・追加・削除）を通すと、版を引き継いで保存できる",
+    async (_label, others) => {
+      harness.autoSaveDelay = 60_000;
+      harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify([
+        ...others,
+        ...gridBeats(),
+      ]);
+      const { left } = await openSplit({ rightLater: true });
+      render(<BeatFields />);
+      await act(async () => {});
+      const field = harness.editors.at(-1)!;
+      const load = vi.mocked(loadSceneFull).getMockImplementation()!;
+      const save = vi.mocked(saveSceneBeatsOnly).getMockImplementation()!;
+      vi.mocked(loadSceneFull).mockImplementation(async () => {
+        const row = harness.rows[SCENE_ID]!;
+        return {
+          content: row.content,
+          unplacedBeatsDoc: row.unplacedBeatsDoc!,
+          projectId: PROJECT_ID,
+          version: row.version,
+        };
+      });
+      vi.mocked(saveSceneBeatsOnly).mockImplementation(
+        async (_sceneId, payload) => {
+          // IPC の往復に当たる 1 task。欄が置き場に追いつく順は実物の React に任せる。
+          await sleep(0);
+          const row = harness.rows[SCENE_ID]!;
+          expect(payload.baseVersion).toBe(row.version);
+          row.unplacedBeatsDoc = payload.unplacedBeatsDoc;
+          row.version += 1;
+          return {
+            unplacedBeatPreview: null,
+            contentVersion: row.version,
+            contentUpdatedAt: "2026-01-01T00:00:00.000Z",
+          };
+        },
+      );
+      const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+      const actEnvironment = env.IS_REACT_ACT_ENVIRONMENT;
+      env.IS_REACT_ACT_ENVIRONMENT = false;
+      try {
+        await editUnplacedBeatFromGrid(SCENE_ID, "grid-beat", "Grid の直し");
+        expect(field.getText()).toBe("Grid の直し");
+        await addUnplacedBeatFromGrid(SCENE_ID, "足したビート");
+        await editUnplacedBeatFromGrid(SCENE_ID, "grid-beat", "");
+      } finally {
+        env.IS_REACT_ACT_ENVIRONMENT = actEnvironment;
+        vi.mocked(loadSceneFull).mockImplementation(load);
+        vi.mocked(saveSceneBeatsOnly).mockImplementation(save);
+      }
+
+      await typeInSingle(left, "[body]");
+      await act(async () => {
+        await harness.manualSaves.get(0)!();
+      });
+
+      expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 3, ok: true });
+      expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toContain(
+        "足したビート",
+      );
+      expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).not.toContain(
+        "Grid の直し",
+      );
+    },
+    30_000,
+  );
 
   it("読み込み中に Grid が書くと古い読込みは版を進めず、DB の追加を保つ", async () => {
     let release!: () => void;
