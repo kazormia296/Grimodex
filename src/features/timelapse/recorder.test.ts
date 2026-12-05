@@ -26,6 +26,7 @@ import {
   getRecorderChainHead,
   getRecorderSessionId,
   initRecorderForProject as initRecorderForProjectImpl,
+  invalidateWorkspaceBindingForLifecycle,
   pauseWorkspaceBindingForLifecycle,
   recordChangeEvent,
   resetRecorderChain,
@@ -197,6 +198,17 @@ function setupAppendCommand(
     return appendLikeRust(args, rows, tail);
   });
   return { rows, tail };
+}
+
+function switchingRejection(): Error {
+  return Object.assign(
+    new Error("workspace is switching; DB access is temporarily rejected"),
+    { code: "WORKSPACE_SWITCHING" },
+  );
+}
+
+function recordStep(i: number): void {
+  recordChangeEvent({ domain: "editor", opType: "step", payload: { i } });
 }
 
 function toVerifyEvents(rows: InsertedRow[]): EventForVerify[] {
@@ -686,28 +698,108 @@ describe("recorder", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
-  it("WORKSPACE_SWITCHING 拒否のバッチは re-queue しない (open 完了後の混入防止)", async () => {
-    setupTail({ value: null });
-    invokeMock.mockImplementation(() =>
-      Promise.reject(
-        Object.assign(
-          new Error(
-            "workspace is switching; DB access is temporarily rejected",
-          ),
-          { code: "WORKSPACE_SWITCHING" },
-        ),
-      ),
-    );
+  // 拒否された batch は残す。捨てるのは束縛が取り返せない形で退いた時だけ
+  // (切替の開始・無効化で queue の世代が進む)。追記の側は束縛を照合しないので、
+  // timer では送り直さない。
+  it("WORKSPACE_SWITCHING で拒否された batch は残し、timer では送り直さない", async () => {
+    const { rows } = setupAppendCommand();
     await initRecorderForProject("p-marker");
-    recordChangeEvent({ domain: "editor", opType: "step", payload: { i: 1 } });
+    vi.useFakeTimers();
+    try {
+      recordStep(1); // 100ms の予約が残ったまま拒否を受ける
+      invokeMock.mockRejectedValueOnce(switchingRejection());
+      await expect(flushNow()).rejects.toMatchObject({
+        code: "WORKSPACE_SWITCHING",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
 
-    // 通常の失敗と違い throw せず、バッチを破棄して静かに終わる
-    await expect(flushNow()).resolves.toBeUndefined();
-    expect(invokeMock).toHaveBeenCalledTimes(1);
-
-    // 破棄済みなので再 flush で再送されない
+      // 次の記録の予約で、残した分から順に送る。
+      recordStep(2);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
     await flushNow();
+    expect(rows.map((row) => row.payload)).toEqual(['{"i":1}', '{"i":2}']);
+  });
+
+  it("通知より先に拒否が返っても、Unchanged の再開で後の event より先に 1 回だけ送る", async () => {
+    const { rows } = setupAppendCommand();
+    await initRecorderForProject("p-reject-first");
+    recordStep(1);
+    invokeMock.mockRejectedValueOnce(switchingRejection());
+    await expect(flushNow()).rejects.toMatchObject({
+      code: "WORKSPACE_SWITCHING",
+    });
+
+    pauseWorkspaceBindingForLifecycle();
+    expect(resumeWorkspaceBindingAfterLifecycleUnchanged()).toBe(true);
+    recordStep(2);
+    await flushNow();
+
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(rows.map((row) => row.payload)).toEqual(['{"i":1}', '{"i":2}']);
+  });
+
+  it.each([
+    ["lifecycle の無効化", invalidateWorkspaceBindingForLifecycle],
+    ["workspace の切替の開始", beginWorkspaceSwitch],
+  ])("拒否の後に%sがあれば、残した batch は送らない", async (_name, retire) => {
+    setupAppendCommand();
+    await initRecorderForProject("p-retired-after-rejection");
+    recordStep(1);
+    invokeMock.mockRejectedValueOnce(switchingRejection());
+    await expect(flushNow()).rejects.toMatchObject({
+      code: "WORKSPACE_SWITCHING",
+    });
+
+    retire();
+    endWorkspaceSwitch();
+    await initRecorderForProject("p-retired-after-rejection");
+    await flushNow();
+
     expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("切替を通知でしか知らない別窓は、拒否された batch を残さない", async () => {
+    setupAppendCommand();
+    const search = window.location.search;
+    window.history.replaceState(null, "", "?window=panel&panel=codex");
+    try {
+      await initRecorderForProject("p-panel-window");
+      recordStep(1);
+      invokeMock.mockRejectedValueOnce(switchingRejection());
+      await expect(flushNow()).resolves.toBeUndefined();
+      await flushNow();
+      expect(invokeMock).toHaveBeenCalledTimes(1);
+    } finally {
+      window.history.replaceState(null, "", search || "?");
+    }
+  });
+
+  it("送信中に一時停止と再開が済んでから拒否が返れば、残して予約し直す", async () => {
+    const { rows } = setupAppendCommand();
+    await initRecorderForProject("p-late-rejection");
+    let rejectAppend!: (error: unknown) => void;
+    invokeMock.mockReturnValueOnce(
+      new Promise<never>((_resolve, reject) => {
+        rejectAppend = reject;
+      }),
+    );
+    recordStep(1);
+    const flush = flushNow();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledOnce());
+
+    pauseWorkspaceBindingForLifecycle();
+    expect(resumeWorkspaceBindingAfterLifecycleUnchanged()).toBe(true);
+    rejectAppend(switchingRejection());
+    await expect(flush).rejects.toMatchObject({ code: "WORKSPACE_SWITCHING" });
+
+    // 次の記録も明示の flush も無しで、予約した分が届く。
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    expect(invokeMock).toHaveBeenCalledTimes(2);
   });
 
   it("lifecycle Transition の reversible pause は queue を保持し、Unchanged 後に再開する", async () => {
