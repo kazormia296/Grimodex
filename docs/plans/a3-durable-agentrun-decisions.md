@@ -1025,6 +1025,12 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
       - 5-3e：計数の下限は counters の切れ目が届いた時にしか評価しない。claim の時に、結果がそろった応答の tool_use の合計が `totalCalls + userQuestionCalls` 以下であることを確かめる（届かないまま再開すると上限が緩む）。
       - 第 3 段の adopt：checkpoint と step に加えて、台帳から tool の名前と計数の下限を作り直す。無いと、再開後の切れ目がすべて「書けなかった」になる。
       - 5-3g：質問を持つ checkpoint は、今の分類では進んだ回と同じ `not_resumable`（依頼文だけの破棄）になる。再表示する時に分類と帯を変える。
+  - **5-3b の 1 本目：agent loop の通知と再開の入口（技術判断。呼び手はまだ無く、旗は閉じたまま）。** 起動時の JS の余りに合わせ、loop の本体は先に起動時の読み込みから外した（#1457）。
+    - `onCheckpoint` は待たず、投げても生成を止めない。tool の結果は 1 件ごと（宣言していない tool を拒んだ分を含み、中断で捨てた分は出さない）で、本文は provider へ渡す文字列と同じ。計数は上限の判定の後に出し、終端の応答の後には出さない。`research`・`uiOperations`・`ir` は呼び手が足す（2 本目）。
+    - `resume` の途中の batch は、結果のある tool を実行も計数もせず、保存した本文を同じ位置に置く。残りの tool だけを実行し、capability は付けない（保存していない）。画面への本文の通知は繰り返さない。
+    - 組み直し（`agentLoopResume.ts` の `rebuildAgentLoopResume`）の上限は保存値と今の値の小さい方。応答待ちの回で今の上限に達していれば、制御の文を足して tool を実行させない。
+    - **限界（旗の前に扱いを確かめる）。** 途中の batch の応答の `tokensIn`・`tokensOut`・`cost` は、保存した計数（前の batch の終わり）に入らない。citations は空、undoId と設定の提案は戻らない。
+    - **後の PR の合格条件。** 結果の無い tool は再開で実行される。実行したが結果が届かなかった書込みを二度実行しないことは、claim の前の台帳との突合せ（`ledgerCoveredByCheckpoint`）で閉じてから `resume` を呼ぶ（5-3e）。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 
