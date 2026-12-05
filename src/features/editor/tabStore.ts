@@ -19,7 +19,7 @@ import {
 } from "./tabPersistence";
 import { useEditorSessionStore } from "./editorSessionStore";
 import {
-  hasExternalEditConflictForId,
+  hasExternalEditConflictForCenterTab,
   hasExternalEditConflictForKind,
 } from "@/lib/externalEditConflictRegistry";
 
@@ -330,7 +330,7 @@ export function activeDocumentHasExternalConflict(
   group: GroupIndex,
 ): boolean {
   const activeId = group === 0 ? state.activeTabId : state.secondaryActiveTabId;
-  return activeId !== null && hasExternalEditConflictForId(activeId);
+  return activeId !== null && hasExternalEditConflictForCenterTab(activeId);
 }
 
 function hasAnyTreeExternalConflict(): boolean {
