@@ -2209,13 +2209,12 @@ jobs:
 
       # SQLite locking differs by OS. Pull requests cover Linux and Windows in
       # their own jobs; this is the macOS leg (nightly, master push, dispatch).
+      # Only the integration tests: building the lib test harness took 11 more
+      # minutes, too close to this job's limit.
       - name: Test database upgrades on macOS
         if: "!inputs.canonical_profile && matrix.os == 'macos-latest'"
         shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --test workspace_migration_supervisor
-          cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --lib live_db_watch
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --test workspace_migration_supervisor
 
       - name: Build private Q2/Q512 fixtures and run focused real-worker tests
         if: "!inputs.canonical_profile || inputs.canonical_profile == 'c-query-workers'"

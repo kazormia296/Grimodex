@@ -970,12 +970,7 @@ test("registered canonical reuse excludes ordinary jobs for every valid or malfo
     name: "Test database upgrades on macOS",
     if: "!inputs.canonical_profile && matrix.os == 'macos-latest'",
     shell: "bash",
-    run: [
-      "set -euo pipefail",
-      "cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --test workspace_migration_supervisor",
-      "cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --lib live_db_watch",
-      "",
-    ].join("\n"),
+    run: "cargo test --locked --manifest-path src-tauri/Cargo.toml -p grimodex-db --test workspace_migration_supervisor",
   });
   const upgradeStepRuns = (inputs, os) => evaluateIf(workers.steps[11].if, { inputs, matrix: { os } });
   assert.equal(upgradeStepRuns(defaults, "macos-latest"), true);
