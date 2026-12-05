@@ -36,7 +36,10 @@ import {
   deriveSceneAiRatio,
   deriveSceneBodySnapshot,
 } from "./sceneBodySnapshot";
-import { saveSceneBodyBundle } from "./sceneBodyBundleApi";
+import {
+  applyProseStageWithSceneBody,
+  saveSceneBodyBundle,
+} from "./sceneBodyBundleApi";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
 import { listCodexMatchTargets } from "@/features/codex/api";
 import { recordBodyMentionScans } from "@/features/codex/bodyMentionIndexState";
@@ -120,6 +123,11 @@ export interface PersistSceneBodyOptions {
    * 消える）。省略する editor の保存は置き場から取る。
    */
   unplacedBeatsDoc?: string;
+  /**
+   * この本文が当てた提案（`prose_staging`）の id。Electron の経路だけが見る。
+   * 渡すと、本文と提案の確定を同じ transaction で書く（`baseVersion` が要る）。
+   */
+  proseStagingId?: string;
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
@@ -459,7 +467,7 @@ export async function persistSceneBody(
       if (nativeSnapshot) {
         recordCounter("editor.coreSave.domainIpc");
         const requestId = crypto.randomUUID();
-        const bundledPreviews = await saveSceneBodyBundle({
+        const body = {
           ...nativeSnapshot,
           foreshadowBaseVersions: {
             ...getSceneForeshadowBaseVersions(id, doc),
@@ -480,7 +488,10 @@ export async function persistSceneBody(
           ...(options.baseVersion !== undefined && {
             baseVersion: options.baseVersion,
           }),
-        });
+        };
+        const bundledPreviews = options.proseStagingId
+          ? await applyProseStageWithSceneBody(options.proseStagingId, body)
+          : await saveSceneBodyBundle(body);
         recordCounter(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,

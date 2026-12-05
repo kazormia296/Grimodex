@@ -16,6 +16,7 @@ import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import type { PendingProseProposal } from "@/features/agent-writes/proseStagingStore";
 import { rootCause } from "@/lib/debugLog";
+import { isElectron } from "@/lib/shell";
 
 // Sentinel source-group for setLiveContent: out of band of every real editor
 // group (panes use 0/1), so no open editor filters our resync out as "its own".
@@ -30,6 +31,7 @@ export type AutoApplySkipReason =
   | "anchor-not-found"
   | "anchor-ambiguous"
   | "stale-base-version"
+  | "already-finalized"
   | "authority-changed";
 
 export interface AutoApplyOutcome {
@@ -118,6 +120,10 @@ const WRITE_ATTEMPTS = 3;
 const isSceneContentConflict = (error: unknown) =>
   /scene content conflict/i.test(rootCause(error));
 
+/** Core が、未確定でない提案の適用を拒んだ時の error。 */
+const isRowNotProposed = (error: unknown) =>
+  rootCause(error).includes("not in proposed status");
+
 /**
  * Apply a *proposed* prose-staging row to the scene body off-screen (no mounted
  * editor) and finalize the staging row. This is the headless analogue of the
@@ -133,11 +139,12 @@ const isSceneContentConflict = (error: unknown) =>
  * range) can't be reconstructed headlessly, so those rows are left `proposed`
  * for a human to review in the diff UI.
  *
- * Ordering note: the staging row is finalized (`accepted`) BEFORE the body
- * write. This trades a recoverable lost-write (write fails after the flip → the
- * agent can re-propose) against the far worse runaway duplication that a
- * write-first ordering would cause if the flip kept failing and the still-
- * `proposed` row were re-applied on every poll.
+ * Ordering note: in Electron the body write and the `accepted` flip are one
+ * transaction, so a row is `accepted` only when its body was written; any
+ * refusal or failure leaves it `proposed` for the manual diff review, and a row
+ * someone else finalized refuses the write (no double insert). The browser
+ * fallback has no such transaction and keeps finalizing BEFORE the write: a
+ * write-first order there would re-apply a still-`proposed` row.
  */
 export async function autoApplyProseProposal(
   proposal: PendingProseProposal,
@@ -275,11 +282,14 @@ export async function autoApplyProseProposal(
   let next = plan(read.content);
   if ("reason" in next) return { applied: false, reason: next.reason! };
 
-  // Finalize first (cross-poll dedup guard — see ordering note above).
-  if (!isAuthoritative()) {
-    return { applied: false, reason: "authority-changed" };
+  // Electron は本文と確定を同じ transaction で書く（see ordering note above）。
+  const atomic = isElectron();
+  if (!atomic) {
+    if (!isAuthoritative()) {
+      return { applied: false, reason: "authority-changed" };
+    }
+    await agentAcceptProseStage(stagingId);
   }
-  await agentAcceptProseStage(stagingId);
 
   if (!isAuthoritative()) {
     return { applied: false, reason: "authority-changed" };
@@ -288,8 +298,8 @@ export async function autoApplyProseProposal(
   // instead hands them to the Native body writer so body + canonical doc.step
   // + Narrative Change Feed are one atomic SQLite transaction.
   // 読んだ版を条件に書く。拒まれた時は何も書かれていないので、読み直して当て直す
-  // （条件を外すと、読みと書きの間の書込みが消える）。提案は確定済みなので、回数の
-  // 内で書けない時は、ほかの書込みの失敗と同じく「確定済みで未反映」になる。
+  // （条件を外すと、読みと書きの間の書込みが消える）。回数の内で書けない時と、
+  // ほかの失敗では、提案は未確定のまま残る。
   let persisted;
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -298,9 +308,14 @@ export async function autoApplyProseProposal(
         timelapseSteps: next.tr.steps.map((step) => step.toJSON()),
         unplacedBeatsDoc: read.unplacedBeatsDoc,
         baseVersion: read.version,
+        ...(atomic && { proseStagingId: stagingId }),
       });
       break;
     } catch (error) {
+      // ほかの適用や手動の採用・破棄が先に確定した。何も書かれていない。
+      if (atomic && isRowNotProposed(error)) {
+        return { applied: false, reason: "already-finalized" };
+      }
       if (attempt >= WRITE_ATTEMPTS || !isSceneContentConflict(error)) {
         throw error;
       }

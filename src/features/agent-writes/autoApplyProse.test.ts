@@ -36,6 +36,12 @@ const h = vi.hoisted(() => ({
   ),
   agentAcceptProseStage: vi.fn(async () => ({})),
   setLiveContent: vi.fn(),
+  electron: false,
+}));
+
+vi.mock("@/lib/shell", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/shell")>()),
+  isElectron: () => h.electron,
 }));
 
 vi.mock("@/features/tree/api", () => ({
@@ -123,6 +129,7 @@ beforeEach(() => {
   h.state.treeNodes = [{ id: "scene-1", sourceUri: undefined }];
   h.state.liveSubscribers = [];
   h.state.fileBacked = false;
+  h.electron = false;
   useExternalWriteStore.getState().clear();
 });
 
@@ -167,7 +174,21 @@ describe("autoApplyProseProposal — append", () => {
     expect(aiMarkedText(doc)).toBe("World");
   });
 
-  it("finalizes the staging row BEFORE writing the body (dedup ordering)", async () => {
+  it("Electron は確定を別に呼ばず、本文の書込みに提案を渡す", async () => {
+    h.electron = true;
+    h.state.sceneVersion = 4;
+    await expect(autoApplyProseProposal(proposal())).resolves.toEqual({
+      applied: true,
+    });
+    expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
+    expect(h.persistSceneBody.mock.calls[0][2]).toMatchObject({
+      origin: "ai-apply",
+      baseVersion: 4,
+      proseStagingId: "stage-1",
+    });
+  });
+
+  it("finalizes the staging row BEFORE writing the body (browser fallback)", async () => {
     const order: string[] = [];
     h.agentAcceptProseStage.mockImplementation(async () => {
       order.push("accept");
