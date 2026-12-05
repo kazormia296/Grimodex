@@ -9,9 +9,13 @@ import type {
   CodexRelationReviewProposal,
   CodexStructureCatalogSnapshot,
 } from "../codexStructureExtractionStore";
+import {
+  BLOCKED_REASON_RELATION_ENDPOINTS,
+  BLOCKED_REASON_RELATION_SELF,
+} from "./blockedReasons";
 
 export const RELATION_ENDPOINT_BLOCKED_REASON =
-  "先に両端の Entity proposal を承認してください";
+  BLOCKED_REASON_RELATION_ENDPOINTS;
 export const RELATION_ALREADY_SATISFIED_REASON =
   "既に同じ関係が登録されています（適用不要）";
 
@@ -145,6 +149,29 @@ export function evaluateCodexRelationApplicability(args: {
       blockedReason: RELATION_ALREADY_SATISFIED_REASON,
       // Terminal UI state — not Appropriable; Native decision recorded separately.
       status: "unreviewed",
+      compiledOperation: null,
+    };
+  }
+
+  const subject = entities.find(
+    (entity) =>
+      entity.proposal.payload.narrativeEntityId ===
+      relation.proposal.payload.subjectEntityId,
+  );
+  const object = entities.find(
+    (entity) =>
+      entity.proposal.payload.narrativeEntityId ===
+      relation.proposal.payload.objectEntityId,
+  );
+  const subjectEntryId = resolveEndpointEntryId(subject, args.catalog);
+  const objectEntryId = resolveEndpointEntryId(object, args.catalog);
+  if (subjectEntryId && subjectEntryId === objectEntryId) {
+    return {
+      ...relation,
+      applicability: "blocked",
+      existingRelationRef: undefined,
+      blockedReason: BLOCKED_REASON_RELATION_SELF,
+      status: relation.status === "approved" ? "unreviewed" : relation.status,
       compiledOperation: null,
     };
   }
