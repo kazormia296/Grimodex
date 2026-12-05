@@ -787,6 +787,13 @@ describe("最初の送信に採択された Codex の露出", () => {
                 ].join("\n");
           const exposure = result.injectionExposure;
           expect(exposure).toBeDefined();
+          for (const id of result.fullyInjectedIds) {
+            expect(
+              exposure?.unrecorded ||
+                exposure?.items.some(({ entryId }) => entryId === id),
+              `${id} / ${contextWindow} / focus=${focus}`,
+            ).toBe(true);
+          }
           for (const row of rows) {
             if (sent.includes(row.name)) {
               expect(
@@ -862,6 +869,12 @@ describe("最初の送信に採択された Codex の露出", () => {
         if (!result) continue;
         const exposure = result.injectionExposure!;
         const recorded = exposure.items.map(({ entryId }) => entryId);
+        for (const id of result.fullyInjectedIds) {
+          expect(
+            exposure.unrecorded || recorded.includes(id),
+            `${id} / ${contextWindow}`,
+          ).toBe(true);
+        }
         for (const row of rows) {
           const label = `${row.id} / ${contextWindow}`;
           if (result.prompt.includes(row.name)) {
