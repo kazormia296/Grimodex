@@ -13,7 +13,10 @@ import {
 } from "@/hooks/detachedDrafts";
 import { AlreadyNotifiedSaveError } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import type { DocumentKey } from "@/features/editor/document/documentKey";
+import {
+  detailDraftKey,
+  type DetailDraftSource,
+} from "@/features/editor/document/documentKey";
 import { getPhase } from "../phaseApi";
 
 export type PhaseDraftField = "summary" | "content";
@@ -59,7 +62,7 @@ export async function assertPhaseStillBased(
   field: PhaseDraftField,
   phaseId: string,
   draft: PhaseDraft,
-  view: { documentKey: DocumentKey; entryId: string; retired: boolean },
+  view: { documentKey: DetailDraftSource; entryId: string; retired: boolean },
 ): Promise<void> {
   if (!draft.verify) return;
   const latest = await getPhase(phaseId);
@@ -72,7 +75,7 @@ export async function assertPhaseStillBased(
     throw new AlreadyNotifiedSaveError(message);
   }
   useExternalWriteStore.getState().pushConflict({
-    documentKey: view.documentKey,
+    documentKey: detailDraftKey(view.documentKey),
     sceneId: view.entryId,
     domain: "codex",
     opType: "phase.update",
