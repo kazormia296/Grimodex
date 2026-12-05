@@ -121,15 +121,58 @@ const entry = {
   toolUseIds: ["tool"],
   results: [],
 };
+const result = {
+  toolUseId: "tool",
+  summary: "1 件",
+  isError: false,
+  tokensUsed: 0,
+  contentOmitted: true,
+};
+const terminal = { ...entry, executionId: "terminal", toolUseIds: [] };
 const w1 = {
   ...w0,
   phase: "terminal",
-  conversation: [entry, { ...entry, executionId: "terminal", toolUseIds: [] }],
+  conversation: [{ ...entry, results: [result] }, terminal],
 };
 
 it.each([
   ["台帳が空で有効な W0", [], w0, true],
-  ["実行中の batch", ["batch"], { ...w1, phase: "batch" }, true],
+  [
+    "実行中の batch",
+    ["batch"],
+    { ...w1, phase: "batch", conversation: [entry] },
+    true,
+  ],
+  [
+    "質問待ち",
+    ["batch"],
+    { ...w1, phase: "question", conversation: [entry] },
+    true,
+  ],
+  [
+    "前の応答に結果がない",
+    ["batch"],
+    { ...w1, conversation: [entry, terminal] },
+    false,
+  ],
+  [
+    "別の応答に結果がある",
+    ["batch"],
+    { ...w1, conversation: [entry, { ...terminal, results: [result] }] },
+    false,
+  ],
+  [
+    "前の応答の一部に結果がない",
+    ["batch"],
+    {
+      ...w1,
+      conversation: [
+        { ...entry, toolUseIds: ["tool", "other"], results: [result] },
+        terminal,
+      ],
+    },
+    false,
+  ],
   ["台帳の全 ID を含む", ["terminal", "batch", "batch"], w1, true],
   ["台帳の一部の ID が欠ける", ["batch", "missing"], w1, false],
   ["台帳の ID があるが応答が空", ["batch"], w0, false],

@@ -1013,6 +1013,24 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
     - main は直近の応答の tool_use の ID と照合する。同じ内容の再送は何もしない。内容の違う再送、照合できない ID、計数の減少は書けなかった扱いにする。
     - W1 と同じ列で直列化する。書けなかった時は生成を止めず `mark_not_resumable(checkpoint_write_failed)` だけを呼ぶ。取消・切替・終端は書けなかったに数えない。
   - **5-3a の chat IR との交差（技術判断。狭める向き。統合は異論なし）。** 台帳の tool 名が `search_events` の結果は、本文を保存せず「保存していない」という印だけを残す。chat IR の「tool の結果の本文は残さない」（2026-11-09 の確認 (c)）に合わせる。`search_events` は basis を持たず、再開では必ず外す結果なので、失うものはない。承認済みの要約と quote を tool の結果に載せる経路は `search_events` だけ（`selectChatAgentIr` の呼び手は main agent の executor の 1 か所で、sub-agent は IR の権限を持たない）。model 自身の応答や tool の引数に引用が混じる場合は、会話の通常の保存と同じ扱いで、この項の対象外。件数だけの summary は残す。
+  - **5-3a の併合の細部（技術判断）。**
+    - 書かなかった場合は `unrecorded` を返し、再開不可の印は付けない。静止中、引き渡し確認の前、対象の Run が無い・project が違う・終端、checkpoint が無い、workspace の不一致が当たる。`recorded` は「受けて処理した」で、書けなかった場合を含む（W1 と同じく生成を止めない）。
+    - tool の名前は main が W1 で受けた応答から引き、renderer の申告は使わない。台帳に追記できなかった回はすでに再開不可なので、DR-A3-4 の「tool_call_id が台帳にあることを確かめる」はこの照合で満たす。同じ応答に同じ ID が複数ある場合と名前が空の場合は、結び先が決まらないので書けなかった扱いにする。
+    - 計数は減少を拒むほか、main が記録した応答の tool_use の数を下限にする（`ask_user` はその数、それ以外は残り。agent loop は拒んだ呼出しも数える）。
+    - 本文を残さない結果の再送を照合する値は main のメモリだけに持ち、保存しない。
+    - claim の前の突合せ（`ledgerCoveredByCheckpoint`。呼び手はまだ無い）は、最後以外の応答の tool_use がすべて結果を持つことも要求する。届かなかった切れ目、大きすぎて拒んだ切れ目、順序違いを、再開の前に閉じる。
+    - Native の書込みの失敗は、W1 と同じく `runId` とコードだけを記録する。
+    - **限界（旗を開ける前に扱いを確かめる）。** 受付の欄は tool の結果・計数・質問だけである。DR-A3-4 の中身のうち citations、toolCallRecords、画面の累積本文、parentAuditExecutionId、token の drift は欄が無く、chat IR の usedIds と設定の提案（settingProposal）も同じ。このままだと再開後の最終保存で中断前の分が落ちる。欄を足すか落とすかは 5-3b で呼び手を書く時に決める。DR-A3-4 の列挙に無いものを保存する場合は保存範囲の拡大になるので、利用者に伺う。
+    - **後の PR の合格条件。**
+      - 5-3e：計数の下限は counters の切れ目が届いた時にしか評価しない。claim の時に、結果がそろった応答の tool_use の合計が `totalCalls + userQuestionCalls` 以下であることを確かめる（届かないまま再開すると上限が緩む）。
+      - 第 3 段の adopt：checkpoint と step に加えて、台帳から tool の名前と計数の下限を作り直す。無いと、再開後の切れ目がすべて「書けなかった」になる。
+      - 5-3g：質問を持つ checkpoint は、今の分類では進んだ回と同じ `not_resumable`（依頼文だけの破棄）になる。再表示する時に分類と帯を変える。
+  - **5-3b の 1 本目：agent loop の通知と再開の入口（技術判断。呼び手はまだ無く、旗は閉じたまま）。** 起動時の JS の余りに合わせ、loop の本体は先に起動時の読み込みから外した（#1457）。
+    - `onCheckpoint` は待たず、投げても生成を止めない。tool の結果は 1 件ごと（宣言していない tool を拒んだ分を含み、中断で捨てた分は出さない）で、本文は provider へ渡す文字列と同じ。計数は上限の判定の後に出し、終端の応答の後には出さない。`research`・`uiOperations`・`ir` は呼び手が足す（2 本目）。
+    - `resume` の途中の batch は、結果のある tool を実行も計数もせず、保存した本文を同じ位置に置く。残りの tool だけを実行し、capability は付けない（保存していない）。画面への本文の通知は繰り返さない。
+    - 組み直し（`agentLoopResume.ts` の `rebuildAgentLoopResume`）の上限は保存値と今の値の小さい方。応答待ちの回で今の上限に達していれば、制御の文を足して tool を実行させない。
+    - **限界（旗の前に扱いを確かめる）。** 途中の batch の応答の `tokensIn`・`tokensOut`・`cost` は、保存した計数（前の batch の終わり）に入らない。citations は空、undoId と設定の提案は戻らない。
+    - **後の PR の合格条件。** 結果の無い tool は再開で実行される。実行したが結果が届かなかった書込みを二度実行しないことは、claim の前の台帳との突合せ（`ledgerCoveredByCheckpoint`）で閉じてから `resume` を呼ぶ（5-3e）。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 

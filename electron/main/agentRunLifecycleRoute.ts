@@ -1,4 +1,9 @@
 import {
+  AGENT_RUN_CHECKPOINT_COMMAND,
+  parseAgentRunCheckpointRequest,
+  type AgentRunCheckpointResponse,
+} from "../shared/agentRunCheckpointWire.js";
+import {
   AGENT_RUN_NOTIFY_COMMAND,
   parseAgentRunNotifyRequest,
   type AgentRunNotifyRequest,
@@ -45,7 +50,10 @@ export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
     Partial<
       Pick<
         ReturnType<typeof createAgentRunRecorder>,
-        "openInterruptedRun" | "hasPendingResume" | "prepareResumeSend"
+        | "openInterruptedRun"
+        | "hasPendingResume"
+        | "prepareResumeSend"
+        | "recordCheckpointCut"
       >
     >;
   watchSender?(sender: SenderLike): () => boolean;
@@ -143,6 +151,40 @@ export function admitsCaller(
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function recordAgentRunCheckpoint(
+  args: unknown,
+  getLifecycle: () => AgentRunLifecycle | undefined,
+  getContext: () => MastraAgentTurnInvokeContext,
+  gate: CallerGate | undefined,
+): Promise<AgentRunCheckpointResponse> {
+  try {
+    const lifecycle = getLifecycle();
+    if (!lifecycle) return { status: "not_recording" };
+    const context = getContext();
+    if (!admitsCaller(AGENT_RUN_CHECKPOINT_COMMAND, context, gate))
+      return { status: "refused" };
+
+    let request;
+    try {
+      request = parseAgentRunCheckpointRequest(args);
+    } catch {
+      return { status: "invalid" };
+    }
+    if (!request) return { status: "invalid" };
+    const { expectedWorkspacePath, operationId, projectId, cut } = request;
+    if (!lifecycle.workspaceMatches(expectedWorkspacePath))
+      return { status: "unrecorded" };
+
+    const status = await lifecycle.recorder.recordCheckpointCut?.(
+      { senderId: context.sender.id, operationId, projectId },
+      cut,
+    );
+    return { status: status ?? "unrecorded" };
+  } catch {
+    return { status: "unrecorded" };
   }
 }
 
