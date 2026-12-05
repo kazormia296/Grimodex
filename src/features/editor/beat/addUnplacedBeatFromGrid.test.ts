@@ -18,6 +18,7 @@ vi.mock("@/features/tree/treeStore", () => ({
 
 import { loadSceneFull, saveSceneBeatsOnly } from "@/features/tree/api";
 import { addUnplacedBeatFromGrid } from "./addUnplacedBeatFromGrid";
+import { onSceneVersionHandoff } from "../sceneVersionHandoff";
 import { _resetGridBeatMutationQueueForTests } from "./gridBeatMutationQueue";
 
 const mockLoadSceneFull = vi.mocked(loadSceneFull);
@@ -164,5 +165,16 @@ describe("addUnplacedBeatFromGrid", () => {
     const beats = useUnplacedBeatsStore.getState().getBeats("s1");
     expect(beats).toHaveLength(1);
     expect(beats[0].id).toBe("b-existing");
+  });
+
+  it("DB 書き込み失敗時は版引継ぎを通知しない", async () => {
+    mockSaveSceneBeatsOnly.mockRejectedValueOnce(new Error("disk full"));
+    const received = vi.fn();
+    const unsubscribe = onSceneVersionHandoff("s1", received);
+    await expect(addUnplacedBeatFromGrid("s1", "失敗するbeat")).rejects.toThrow(
+      "disk full",
+    );
+    unsubscribe();
+    expect(received).not.toHaveBeenCalled();
   });
 });
