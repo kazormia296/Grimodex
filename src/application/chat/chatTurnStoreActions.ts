@@ -66,7 +66,7 @@ import {
   getTokenEstimatorFamily,
 } from "@/features/chat/contextBuilder";
 import type { LayerBreakdown } from "@/features/chat/contextBuilder";
-import { runAgentLoop } from "@/features/chat/agent/agentLoop";
+import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
 import type {
   executeTool,
   executeReadOnlyTool,
