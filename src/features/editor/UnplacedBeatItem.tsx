@@ -21,6 +21,7 @@ import type { Editor as TiptapEditor } from "@tiptap/core";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
 import { blockUnplacedBeatEditing } from "./inlineAi/inlineAiPeerGuard";
 import { resetEditorHistory } from "./editorDocumentLoad";
+import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 
 /** 置き場に欄を合わせる transaction の印。利用者の編集ではないので、差し止めを通す。 */
 const FOLLOW_STORE_META = "unplacedBeatFollowStore";
@@ -236,6 +237,26 @@ export function UnplacedBeatItem({
   }, [editor, beat.content, handleUpdate]);
 
   useLicenseEditableSync(editor, locked);
+
+  // 欄の先頭の段落が置き場の中身と違う間は、通常の表示へ版を引き継がせない（次の保存が拒まれる）。
+  // 変換中と確定の直後、打った文が置き場から消えた欄、段落で始まらない欄が当たる。引き継ぐと、
+  // 欄が後で置き場へ書く文が版の検査を通り、Grid の分を消す。欄の schema で読めない中身
+  // （ルビなど）は Grid が書いた分ではない（Grid は文字だけを書く）ので、打った文が残る時だけ止める。
+  useEffect(
+    () =>
+      holdSceneVersionHandoff(sceneId, () => {
+        if (!editor || editor.isDestroyed) return false;
+        const stored = useUnplacedBeatsStore
+          .getState()
+          .getBeats(sceneId)
+          .find((item) => item.id === beat.id);
+        if (!stored) return true;
+        if (!readBeatDoc(editor, stored.content))
+          return keepsOwnTextRef.current;
+        return !compareShown(editor, stored.content).same;
+      }),
+    [sceneId, beat.id, editor],
+  );
 
   const handlePlaceAtEnd = useCallback(() => {
     if (mainEditor) placeBeatAtEnd(mainEditor, sceneId, beat);
