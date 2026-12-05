@@ -2,6 +2,7 @@
  * 執筆タイムラプス 動画エクスポート orchestrator (P7.3 + P5 compositor).
  */
 
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { saveBinaryFile } from "@/lib/exportFile";
 import type { EditorRenderTheme } from "./renderers/editorRenderer";
 import {
@@ -75,6 +76,10 @@ export function makeCompositeDrawFrame(opts: {
   const { plan, ctx, width, height } = opts;
   const theme = opts.theme ?? resolveEditorTheme();
   let prevRenderKey: RenderTargetKey | null = null;
+  // The last document drawn. A replay that cannot apply a step (a deleted
+  // scene without a baseline, for example) keeps showing it.
+  let lastDrawn: { doc: ProseMirrorNode; focusPos: number | null } | null =
+    null;
   const warnedKeys = new Set<string>();
 
   return (frameIndex: number) => {
@@ -91,6 +96,7 @@ export function makeCompositeDrawFrame(opts: {
 
     if (cursor && renderKey && !cursor.failure) {
       prevRenderKey = renderKey;
+      lastDrawn = { doc: cursor.doc, focusPos: cursor.focusPos };
       renderDocToCanvas(ctx, cursor.doc, width, height, theme, cursor.focusPos);
     } else {
       if (cursor?.failure && renderKey && !warnedKeys.has(renderKey)) {
@@ -99,7 +105,12 @@ export function makeCompositeDrawFrame(opts: {
           `[timelapse] ${renderKey} replay halted at seq ${cursor.failure.failedAt}`,
         );
       }
-      renderEmptyFrame(ctx, width, height, theme);
+      if (lastDrawn) {
+        const { doc, focusPos } = lastDrawn;
+        renderDocToCanvas(ctx, doc, width, height, theme, focusPos);
+      } else {
+        renderEmptyFrame(ctx, width, height, theme);
+      }
     }
 
     const captions = plan.frameCaptions[frameIndex] ?? [];
