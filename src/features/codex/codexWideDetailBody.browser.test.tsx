@@ -69,6 +69,7 @@ import type { CodexEntry } from "./api";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { usePhaseStore } from "./phaseStore";
 import { useTabStore } from "@/features/editor/tabStore";
+import { isCenterBodyClaimed } from "@/features/editor/centerBodyClaims";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -425,6 +426,14 @@ afterEach(async () => {
   _resetRetainedEditorRecoveryDraftsForTests();
   useExternalWriteStore.setState({ conflicts: [] });
   useCodexStore.setState({ entries: [], selectedEntry: null });
+  useTabStore.setState({
+    tabs: [],
+    activeTabId: null,
+    secondaryTabs: [],
+    secondaryActiveTabId: null,
+    secondaryGroupOpen: false,
+    activeGroupIndex: 0,
+  });
   usePhaseStore.getState().resetForProject();
   useTreeStore.setState({ activeSceneId: undefined });
   useFocusedContentEditorStore.getState().setCurrent(null, null);
@@ -436,6 +445,150 @@ afterEach(async () => {
 const T = 40_000;
 /** 自動保存（本文は 2 秒）を待つ上限。 */
 const SAVED = { timeout: 15_000 };
+
+describe("広い表示と中央の Codex タブ", () => {
+  it.each([
+    { title: "左の前面", group: 0, background: false },
+    { title: "右の前面", group: 1, background: false },
+    { title: "右の裏", group: 1, background: true },
+  ] as const)(
+    "$title に同じ項目のタブがあると本文欄を案内に替える",
+    async ({ group, background }) => {
+      const s = await setup(1200);
+      await s.centralReady("start.");
+      expect(s.view.queryByTestId("codex-wide-in-center-notice")).toBeNull();
+
+      act(() => {
+        const tabs = useTabStore.getState();
+        tabs.openCodexTab(s.id);
+        if (group === 1) tabs.moveTabBetweenGroups(s.id, 0, 1);
+        if (background) tabs.openInSecondaryGroup("other");
+      });
+
+      expect(s.view.getByTestId("codex-wide-in-center-notice")).toBeVisible();
+      expect(s.view.getByTestId("codex-wide-bring-to-front")).toBeVisible();
+      expect(s.central()).toBeUndefined();
+      expect(s.detailVisible()).toBe(false);
+      expect(isCenterBodyClaimed("codex", s.id)).toBe(false);
+    },
+    T,
+  );
+
+  it.each([
+    ["左", 0],
+    ["右", 1],
+  ] as const)(
+    "%s の裏にあるタブを前に出してもタブは一つのまま",
+    async (_side, group) => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      act(() => {
+        const tabs = useTabStore.getState();
+        tabs.openCodexTab(s.id, "__base__");
+        if (group === 0) {
+          tabs.openPinned("other");
+        } else {
+          tabs.moveTabBetweenGroups(s.id, 0, 1);
+          tabs.openInSecondaryGroup("other");
+        }
+        tabs.setActiveGroup(group === 0 ? 1 : 0);
+      });
+
+      await userEvent.click(s.view.getByTestId("codex-wide-bring-to-front"));
+
+      const {
+        activeTabId,
+        secondaryActiveTabId,
+        activeGroupIndex,
+        tabs,
+        secondaryTabs,
+      } = useTabStore.getState();
+      expect(activeGroupIndex).toBe(group);
+      expect(group === 0 ? activeTabId : secondaryActiveTabId).toBe(s.id);
+      expect(
+        [...tabs, ...secondaryTabs].filter((tab) => tab.nodeId === s.id),
+      ).toEqual([
+        expect.objectContaining({
+          contentType: "codex",
+          overridePhaseId: "__base__",
+        }),
+      ]);
+    },
+    T,
+  );
+
+  it(
+    "中央のタブを閉じても保存と claim の解除を待ってから本文欄を戻す",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      const wideBody = () =>
+        s.view.container.querySelector("[data-editor-target-document-id]");
+      const tab = render(
+        <div style={{ width: 600, height: 500 }}>
+          <CentralTab />
+        </div>,
+      );
+      act(() => useTabStore.getState().openCodexTab(s.id));
+      expect(wideBody()).toBeNull();
+      await s.centralReady("start.");
+
+      let release!: () => void;
+      h.hold = new Promise<void>((resolve) => (release = resolve));
+      try {
+        await s.typeAtEnd(s.central()!, "(T1)");
+        expect(s.contentSaves()).toEqual([]);
+        await act(async () => useTabStore.getState().closeTab(s.id));
+        expect(useTabStore.getState().tabs).toEqual([]);
+        expect(
+          tab.container.querySelector("[data-editor-target-document-id]"),
+        ).toBeNull();
+        expect(isCenterBodyClaimed("codex", s.id)).toBe(true);
+        expect(s.view.getByTestId("codex-wide-in-center-notice")).toBeVisible();
+        expect(s.view.getByTestId("codex-wide-bring-to-front")).toBeDisabled();
+        expect(wideBody()).toBeNull();
+        expect(dbText()).toBe("start.");
+      } finally {
+        h.hold = null;
+        release();
+      }
+
+      await s.centralReady("start.(T1)");
+      expect(isCenterBodyClaimed("codex", s.id)).toBe(false);
+      expect(s.view.queryByTestId("codex-wide-in-center-notice")).toBeNull();
+      expect(wideBody()).toBeInTheDocument();
+      expect(dbText()).toBe("start.(T1)");
+    },
+    T,
+  );
+
+  it(
+    "広い本文欄の未保存の入力は、中央のタブを開くと表示され DB にも保存される",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      const wideEditor = s.central()!;
+      await s.typeAtEnd(wideEditor, "(W1)");
+      expect(wideEditor.state.doc.textContent).toBe("start.(W1)");
+      expect(s.contentSaves()).toEqual([]);
+
+      const tab = render(
+        <div style={{ width: 600, height: 500 }}>
+          <CentralTab />
+        </div>,
+      );
+      act(() => useTabStore.getState().openCodexTab(s.id));
+      expect(s.view.getByTestId("codex-wide-in-center-notice")).toBeVisible();
+      expect(wideEditor.view.dom.isConnected).toBe(false);
+
+      await s.centralReady("start.(W1)");
+      expect(tab.container.contains(s.central()!.view.dom)).toBe(true);
+      expect(dbText()).toBe("start.(W1)");
+      expect(s.contentSaves()).toEqual([{ content: "start.(W1)", ok: true }]);
+    },
+    T,
+  );
+});
 
 describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
   it(
