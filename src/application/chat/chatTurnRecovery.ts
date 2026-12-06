@@ -474,6 +474,8 @@ export function createTurnRecovery(input: {
     const latestAssistant = args
       .get()
       .messages.find((message) => message.id === args.assistantMessageId);
+    const hasReplacement =
+      Boolean(latestAssistant?.content) || args.assistantRow.reserved;
     const recoverableStoppedAssistant =
       latestAssistant?.role === "assistant" &&
       (latestAssistant.content || approvalTimedOut) &&
@@ -514,10 +516,7 @@ export function createTurnRecovery(input: {
             );
         }
       },
-      ...(sessionId &&
-      (latestAssistant?.content ||
-        args.assistantRow.reserved ||
-        approvalTimedOut)
+      ...(sessionId && (hasReplacement || approvalTimedOut)
         ? {
             persistAssistant: async () => {
               await args.assistantRow.persist(
@@ -528,7 +527,8 @@ export function createTurnRecovery(input: {
                   metadata: stoppedMetadata,
                 },
               );
-              await args.commitAssistantReplacement();
+              // 満了の理由だけを残すときは元の返答を保つ。
+              if (hasReplacement) await args.commitAssistantReplacement();
             },
           }
         : {}),

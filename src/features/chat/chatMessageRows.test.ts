@@ -111,12 +111,15 @@ describe("isBlankAssistantRow / visibleChatRows", () => {
     expect(visibleChatRows(rows, false).map((r) => r.id)).toEqual(["u1"]);
   });
 
-  it("空の停止行でも文字列の停止理由があれば一覧に残す", () => {
+  it("空の停止行は承認満了のときだけ一覧に残す", () => {
     const timedOut = row("timeout", "assistant", "", {
       stopped: true,
       stop_reason: "approval_timeout",
     });
-    const stopped = row("stop", "assistant", "", { stopped: true });
+    const stopped = row("stop", "assistant", "", {
+      stopped: true,
+      stop_reason: "stopped",
+    });
     const invalid = row("invalid", "assistant", "", {
       stopped: true,
       stop_reason: true,

@@ -315,6 +315,72 @@ it("本文なしで承認が満了すると、理由の印だけを保存して�
   }
 });
 
+it.each([
+  { label: "本文なし", text: "" },
+  { label: "本文あり", text: textBeforeApproval },
+])(
+  "$label で満了した再生成は本文があるときだけ元の返答を消す",
+  async ({ text }) => {
+    const user = {
+      id: "original-user",
+      sessionId: session.id,
+      role: "user",
+      content: "人物の設定を更新して",
+      createdAt: session.createdAt,
+    } as const;
+    const original = {
+      ...user,
+      id: "original-assistant",
+      role: "assistant",
+      content: "元の返答",
+    } as const;
+    useChatStore.setState({ messages: [user, original] });
+    const deleteMessage = vi
+      .spyOn(chatApi, "deleteMessage")
+      .mockResolvedValue(undefined);
+    if (!text) {
+      vi.mocked(chatApi.sendAgentMessage)
+        .mockReset()
+        .mockResolvedValueOnce({ blocks: [toolCall], stopReason: "tool_use" });
+    }
+    const { decide } = deferApproval();
+    const regenerating = useChatStore.getState().regenerate(original.id);
+    try {
+      if (text) await waitForApproval();
+      else await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
+      decide({ kind: "timeout" });
+      await regenerating;
+
+      const saved = vi
+        .mocked(chatApi.addMessage)
+        .mock.calls.filter(([, role]) => role === "assistant");
+      expect(saved).toEqual([
+        [
+          session.id,
+          "assistant",
+          text,
+          expect.objectContaining({
+            metadata: expect.stringContaining(
+              '"stop_reason":"approval_timeout"',
+            ),
+          }),
+        ],
+      ]);
+      const messages = useChatStore.getState().messages;
+      if (text) {
+        expect(deleteMessage).toHaveBeenCalledExactlyOnceWith(original.id);
+        expect(messages).not.toContainEqual(original);
+      } else {
+        expect(deleteMessage).not.toHaveBeenCalled();
+        expect(messages).toContainEqual(original);
+      }
+    } finally {
+      decide({ kind: "aborted" });
+      await regenerating;
+    }
+  },
+);
+
 it("承認待ちを画面と同じ会話と作品で参照でき、満了すると消える", async () => {
   vi.useFakeTimers();
   useChatStore.setState({ activeSessionId: null, sessions: [] });
