@@ -205,7 +205,7 @@ function fieldChange(
       };
 }
 
-function valueChars(value: AgentApprovalValue | null): number {
+export function valueChars(value: AgentApprovalValue | null): number {
   switch (value?.kind) {
     case "text":
       return value.text.length;
