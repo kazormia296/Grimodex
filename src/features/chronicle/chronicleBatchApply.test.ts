@@ -324,10 +324,10 @@ describe("Chronicle batch apply", () => {
     const ja = chronicleBatchApplyResultText(i18next.getFixedT("ja"), result);
     const en = chronicleBatchApplyResultText(i18next.getFixedT("en"), result);
     expect(ja).toBe(
-      "1 件を年表に追加、1 件はすでに取り込み済み、1 件は選択待ち、1 件は提案の状態が変化、1 件は取り込みに失敗、1 件は確認待ち、1 件は設定で取り込み待ち、1 件は現在取り込み不可。",
+      "1 件を年表に追加、1 件はすでに取り込み済み、1 件は選択待ち、1 件は提案の状態が変化、1 件は取り込みに失敗、1 件は確認待ち、1 件は承認済み・年表への取り込みは設定で止まっています、1 件は現在取り込み不可。",
     );
     expect(en).toBe(
-      "Added 1 to the timeline, 1 already in the timeline, 1 awaiting a choice, 1 changed since loading, 1 could not be added, 1 awaiting confirmation, 1 blocked by timeline import settings, 1 currently unavailable to import.",
+      "Added 1 to the timeline, 1 already in the timeline, 1 awaiting a choice, 1 changed since loading, 1 could not be added, 1 awaiting confirmation, 1 approved and waiting for timeline import to be enabled in settings, 1 currently unavailable to import.",
     );
     expect(`${ja} ${en}`).not.toMatch(/\b(?:NIR|IR|Revision|NEX_RAW_ERROR)\b/u);
   });

@@ -33,6 +33,7 @@ const reapprove = vi.fn();
 const approve = vi.fn();
 const decide = vi.fn();
 const apply = vi.fn();
+const readApplyOrder = vi.fn();
 const resolveDuplicate = vi.fn();
 
 vi.mock(
@@ -53,6 +54,8 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
   recordChronicleProposalRejectionOrHold: (...args: unknown[]) =>
     decide(...args),
   retryChronicleProposalApply: (...args: unknown[]) => apply(...args),
+  getChronicleProposalApplyOrder: (...args: unknown[]) =>
+    readApplyOrder(...args),
   resolveChronicleProposalDuplicate: (...args: unknown[]) =>
     resolveDuplicate(...args),
 }));
@@ -166,6 +169,195 @@ function deferred<T>() {
   });
   return { promise, finish };
 }
+
+describe("Scene interpretation batch import", () => {
+  const button = () =>
+    screen.getByRole("button", {
+      name: "承認済みをまとめて年表に入れる",
+    });
+  const p1 = item({ reviewState: "approved" });
+  const p2 = item({
+    reviewState: "approved",
+    proposalId: "p2",
+    revisionId: "r2",
+  });
+  const p1Applied = { ...p1, chronicleState: "applied" } as const;
+  const props = { projectId: "proj", sceneId: "s1", sceneTitleOf };
+
+  beforeEach(() => {
+    readApplyOrder.mockResolvedValue({
+      createdAt: "2026-08-26",
+      proposalSetId: "set1",
+      indexByProposalId: new Map([
+        ["p1", 0],
+        ["p2", 1],
+      ]),
+    });
+  });
+
+  it("shows no batch button once the loaded list has no eligible or unread proposals", async () => {
+    list.mockResolvedValue(page([p1Applied, item({ proposalId: "waiting" })]));
+    renderSection();
+    await openSection();
+    await screen.findAllByTestId("scene-interpretation-card");
+    expect(
+      screen.queryByRole("button", {
+        name: "承認済みをまとめて年表に入れる",
+      }),
+    ).toBeNull();
+  });
+
+  it("offers the button with only unread candidates and scans all pages once before applying unique targets", async () => {
+    const first = page([item({ proposalId: "waiting" })], "next");
+    list
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(page([p2], "last"))
+      .mockResolvedValueOnce(
+        page([
+          p2,
+          p1,
+          item({
+            ...p1Applied,
+            proposalId: "already",
+          }),
+        ]),
+      )
+      .mockResolvedValueOnce(first);
+    apply.mockResolvedValue(imported);
+    renderSection();
+    await openSection();
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "承認済みをまとめて年表に入れる",
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+        "2 件を年表に追加",
+      ),
+    );
+    expect(apply.mock.calls).toEqual([
+      [ref],
+      [{ ...ref, proposalId: "p2", revisionId: "r2" }],
+    ]);
+    expect(list.mock.calls).toEqual([
+      [{ projectId: "proj", sceneId: "s1" }],
+      [{ projectId: "proj", sceneId: "s1" }],
+      [{ projectId: "proj", sceneId: "s1", cursor: "next" }],
+      [{ projectId: "proj", sceneId: "s1", cursor: "last" }],
+      [{ projectId: "proj", sceneId: "s1" }],
+    ]);
+  });
+
+  it("keeps shown pages and guides a refresh when a later batch page fails", async () => {
+    const first = page([p1], "next");
+    list
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(first)
+      .mockRejectedValueOnce(new Error("PRIVATE_ERROR"))
+      .mockResolvedValueOnce(page([p1]));
+    renderSection();
+    await openSection();
+    await card();
+    fireEvent.click(button());
+    const notice = await screen.findByText(/対象を確認できませんでした/);
+    expect(notice).not.toHaveTextContent("PRIVATE_ERROR");
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
+    await waitFor(() => expect(notice).not.toBeInTheDocument());
+    expect(list).toHaveBeenCalledTimes(4);
+  });
+
+  it("lets the author stop during the scan without sending any writes", async () => {
+    const checking = deferred<SceneProposalPage>();
+    list
+      .mockResolvedValueOnce(page([p1]))
+      .mockReturnValueOnce(checking.promise);
+    renderSection();
+    await openSection();
+    await card();
+    fireEvent.click(button());
+    const stopButton = await screen.findByRole("button", {
+      name: "次の件から止める",
+    });
+    expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+      "対象を確認しています",
+    );
+    fireEvent.click(stopButton);
+    await act(async () => checking.finish(page([p1], "next")));
+    expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+      "対象の確認を停止しました",
+    );
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("stops on collapse, retains displayed page count and shows the completed and remaining rows when reopened", async () => {
+    const first = page([p1], "next");
+    list
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(page([p2]))
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(page([p2]))
+      .mockResolvedValueOnce(page([p1Applied], "next"))
+      .mockResolvedValueOnce(page([p2]));
+    const pending = deferred<typeof imported>();
+    apply.mockReturnValueOnce(pending.promise);
+    renderSection();
+    await openSection();
+    await card();
+    fireEvent.click(screen.getByRole("button", { name: "続きを読み込む" }));
+    await waitFor(() =>
+      expect(screen.getAllByTestId("scene-interpretation-card")).toHaveLength(
+        2,
+      ),
+    );
+    fireEvent.click(button());
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+    const toggle = screen.getByRole("button", { name: /この場面の解釈/ });
+    fireEvent.click(toggle);
+    expect(tryAcquireChronicleAction("proj")).toBeNull();
+    await act(async () => pending.finish(imported));
+    fireEvent.click(toggle);
+    expect(
+      await screen.findByTestId("chronicle-batch-status"),
+    ).toHaveTextContent("1 件を年表に追加、1 件は停止で未処理");
+    expect(
+      screen.getByRole("button", { name: "年表に入れる" }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByTestId("scene-interpretation-card")).toHaveLength(2);
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledTimes(6);
+  });
+
+  it.each(["sceneId", "projectId", "unmount"] as const)(
+    "ends the original batch for a change of %s even if the original scope returns",
+    async (scope) => {
+      list.mockResolvedValue(page([p1, p2]));
+      const pending = deferred<typeof imported>();
+      apply.mockReturnValueOnce(pending.promise);
+      const view = render(<SceneInterpretationSection {...props} />);
+      await openSection();
+      await screen.findAllByTestId("scene-interpretation-card");
+      fireEvent.click(button());
+      await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+      if (scope === "unmount") {
+        view.unmount();
+      } else {
+        if (scope === "projectId") publishCurrentProjectId("other");
+        view.rerender(
+          <SceneInterpretationSection {...props} {...{ [scope]: "other" }} />,
+        );
+        publishCurrentProjectId("proj");
+        view.rerender(<SceneInterpretationSection {...props} />);
+      }
+      await act(async () => pending.finish(imported));
+      expect(apply).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId("chronicle-batch-status")).toBeNull();
+    },
+  );
+});
 
 describe("Scene interpretation card operations", () => {
   it.each([

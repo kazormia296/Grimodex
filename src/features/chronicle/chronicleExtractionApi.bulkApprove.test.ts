@@ -501,6 +501,18 @@ describe("Chronicle bulk approve (BAO/1)", () => {
       expect(outcome).toMatchObject({
         runId: "run-1",
         approved: 2,
+        approvedRows: [
+          {
+            proposalId: "a",
+            revisionId: "rev-a-child",
+            decisionId: expect.any(String),
+          },
+          {
+            proposalId: "d",
+            revisionId: "rev-d-child",
+            decisionId: expect.any(String),
+          },
+        ],
         skipped: [],
         failed: [],
         stopped: false,

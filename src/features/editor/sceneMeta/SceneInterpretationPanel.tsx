@@ -4,6 +4,11 @@ import { Loader2 } from "lucide-react";
 import type { SceneProposalItem } from "@/application/narrative-extraction/nativeApi";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { tryAcquireChronicleAction } from "@/features/chronicle/chronicleActionLock";
+import { applyChronicleBatch } from "@/features/chronicle/chronicleBatchApply";
+import {
+  ChronicleBatchApplyStatus,
+  type ChronicleBatchStatus,
+} from "@/features/chronicle/ChronicleBatchApplyStatus";
 import {
   chronicleActionResultText,
   ensureChronicleActionResultTranslations,
@@ -26,6 +31,10 @@ import {
   isCurrentMutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import { CollapsibleSection } from "@/features/layout/CollapsibleSection";
+import {
+  getAllProjectScenesInOrder,
+  useTreeStore,
+} from "@/features/tree/treeStore";
 import {
   chronicleStateText,
   currentSceneCardResult,
@@ -70,6 +79,12 @@ type ReapproveState =
     }
   | { readonly kind: "failed" };
 
+function isApprovedUnapplied(item: SceneProposalItem) {
+  return (
+    item.reviewState === "approved" && item.chronicleState === "not-applied"
+  );
+}
+
 /**
  * SRA/1 段 6 PR 2: the section 「この場面の解釈」 of the Scene detail pane.
  *
@@ -96,6 +111,9 @@ export function SceneInterpretationPanel({
   });
   const [reapprove, setReapprove] = useState<ReapproveState>({ kind: "idle" });
   const [busy, setBusy] = useState(false);
+  const [batch, setBatch] = useState<ChronicleBatchStatus | null>(null);
+  const stopRequested = useRef(false);
+  const [stopping, setStopping] = useState(false);
   const [results, setResults] = useState<ReadonlyMap<string, SceneCardResult>>(
     new Map(),
   );
@@ -106,6 +124,8 @@ export function SceneInterpretationPanel({
     generation.current = Symbol();
     setReapprove({ kind: "idle" });
     setBusy(false);
+    setBatch(null);
+    setStopping(false);
     setResults(new Map());
     return () => {
       generation.current = null;
@@ -121,6 +141,7 @@ export function SceneInterpretationPanel({
     t(key, fallback, values);
   const { items, status, hasMore, loadingMore, error } = proposals;
   const targets = reapprovalTargets(items);
+  const canApply = hasMore || items.some(isApprovedUnapplied);
 
   const countText =
     status === "ready" || items.length > 0
@@ -130,7 +151,7 @@ export function SceneInterpretationPanel({
       : null;
 
   const run = async (
-    operation: (isCurrent: () => boolean) => Promise<void>,
+    operation: (isCurrent: () => boolean, release: () => void) => Promise<void>,
     trigger?: HTMLButtonElement,
   ) => {
     if (!open) return;
@@ -149,12 +170,72 @@ export function SceneInterpretationPanel({
       }
       if (!isCurrent()) return;
       setBusy(true);
-      await operation(isCurrent);
+      await operation(isCurrent, release);
     } finally {
       if (generation.current === started) setBusy(false);
       release();
     }
   };
+
+  const stopBatch = () => {
+    stopRequested.current = true;
+    setStopping(true);
+  };
+
+  const applyApproved = () =>
+    void run(async (isCurrent, release) => {
+      stopRequested.current = false;
+      setStopping(false);
+      setBatch({ kind: "checking" });
+      const shouldStop = () => stopRequested.current || !isCurrent();
+      const sceneIdsInReadingOrder = getAllProjectScenesInOrder(
+        useTreeStore
+          .getState()
+          .nodes.filter((node) => node.projectId === projectId),
+      ).map(({ id }) => id);
+      let all: readonly SceneProposalItem[] | null;
+      try {
+        all = await proposals.collectAll(shouldStop);
+      } catch {
+        if (isCurrent())
+          setBatch({ kind: shouldStop() ? "scanStopped" : "scanFailed" });
+        return;
+      }
+      if (!isCurrent()) return;
+      if (!all || shouldStop()) {
+        setBatch({ kind: "scanStopped" });
+        return;
+      }
+      const targets = all.filter(isApprovedUnapplied).map((item) => ({
+        ref: {
+          projectId,
+          runId: item.runId,
+          proposalId: item.proposalId,
+          revisionId: item.revisionId,
+        },
+        evidenceSceneIds: [sceneId, ...item.otherSceneIds],
+      }));
+      if (targets.length > 0)
+        setBatch({ kind: "progress", index: 1, total: targets.length });
+      const result = await applyChronicleBatch({
+        projectId,
+        targets,
+        sceneIdsInReadingOrder,
+        release,
+        shouldStop,
+        onProgress: ({ index, total }) => {
+          if (isCurrent())
+            setBatch({
+              kind: "progress",
+              index: Math.min(index + 1, total),
+              total,
+            });
+        },
+      });
+      if (!isCurrent()) return;
+      await proposals.reload(true);
+      if (isCurrent()) setBatch({ kind: "done", result });
+    });
 
   const press = () =>
     void run(async (isCurrent) => {
@@ -233,7 +314,10 @@ export function SceneInterpretationPanel({
     <CollapsibleSection
       title={t(`${PREFIX}.title`, "この場面の解釈")}
       open={open}
-      onToggle={() => setOpen((value) => !value)}
+      onToggle={() => {
+        if (open) stopBatch();
+        setOpen(!open);
+      }}
       actions={
         status === "loading" && items.length === 0 ? (
           <Loader2
@@ -340,12 +424,47 @@ export function SceneInterpretationPanel({
           <div className="px-3 py-1">
             <button
               type="button"
-              disabled={loadingMore}
+              disabled={loadingMore || busy}
               className={BUTTON_CLASS}
               onClick={() => void proposals.loadMore()}
             >
               {t(`${PREFIX}.loadMore`, "続きを読み込む")}
             </button>
+          </div>
+        )}
+        {(canApply || batch) && (
+          <div className="min-w-0 space-y-1 border-t border-border px-3 py-2">
+            {canApply && (
+              <button
+                type="button"
+                disabled={busy || loadingMore}
+                className={BUTTON_CLASS}
+                onClick={applyApproved}
+              >
+                {t("chronicle.actionResult.batch.button")}
+              </button>
+            )}
+            <ChronicleBatchApplyStatus
+              status={batch}
+              stopping={stopping}
+              onStop={stopBatch}
+              sceneTitleOf={sceneTitleOf}
+            />
+            {batch?.kind === "scanFailed" && (
+              <button
+                type="button"
+                className={BUTTON_CLASS}
+                disabled={busy}
+                onClick={() => {
+                  void proposals.reload().then((refreshed) => {
+                    if (refreshed)
+                      setBatch((value) => (value === batch ? null : value));
+                  });
+                }}
+              >
+                {t("chronicle.actionResult.reload")}
+              </button>
+            )}
           </div>
         )}
         {targets.length > 0 && (

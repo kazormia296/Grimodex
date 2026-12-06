@@ -19,6 +19,9 @@ export interface UseSceneProposalsResult {
   readonly error: unknown | null;
   readonly loadMore: () => Promise<void>;
   readonly reload: (whileClosed?: boolean) => Promise<boolean>;
+  readonly collectAll: (
+    shouldStop: () => boolean,
+  ) => Promise<readonly SceneProposalItem[] | null>;
 }
 
 interface View {
@@ -52,12 +55,41 @@ interface SceneRead extends SceneIdentity {
   publish: (view: View) => void;
 }
 
+async function collectPages(
+  { projectId, sceneId }: SceneIdentity,
+  cursor: string | null,
+  items: readonly SceneProposalItem[],
+  limit: number,
+  shouldStop: () => boolean,
+) {
+  const byId = new Map(items.map((item) => [item.proposalId, item]));
+  const cursors = new Set<string>();
+  let read = 0;
+  do {
+    if (shouldStop()) return null;
+    if (cursor !== null) {
+      if (cursors.has(cursor)) throw new Error("Repeated proposal cursor");
+      cursors.add(cursor);
+    }
+    const page = await narrativeExtractionListSceneProposals(
+      cursor === null ? { projectId, sceneId } : { projectId, sceneId, cursor },
+    );
+    if (shouldStop()) return null;
+    for (const item of page.items) {
+      if (!byId.has(item.proposalId)) byId.set(item.proposalId, item);
+    }
+    cursor = page.nextCursor;
+    read++;
+  } while (cursor !== null && read < limit);
+  return { items: [...byId.values()], nextCursor: cursor, read };
+}
+
 async function readPages(
   scene: SceneRead,
   more: boolean,
   isCurrent: () => boolean,
 ) {
-  const { projectId, sceneId, view: previous } = scene;
+  const { view: previous } = scene;
   const status = previous.status === "ready" ? "ready" : "loading";
   const publish = (view: View) => {
     scene.view = view;
@@ -73,32 +105,20 @@ async function readPages(
       publish(previous);
       return false;
     }
-    const items = more ? [...previous.items] : [];
-    const seen = new Set(items.map((item) => item.proposalId));
-    const pageCount = more ? 1 : Math.max(1, scene.pages);
-    let cursor = more ? previous.nextCursor : null;
-    let read = 0;
-    do {
-      const page = await narrativeExtractionListSceneProposals(
-        cursor === null
-          ? { projectId, sceneId }
-          : { projectId, sceneId, cursor },
-      );
-      if (!isCurrent()) return false;
-      for (const item of page.items) {
-        if (seen.has(item.proposalId)) continue;
-        seen.add(item.proposalId);
-        items.push(item);
-      }
-      cursor = page.nextCursor;
-      read++;
-    } while (cursor !== null && read < pageCount);
-
+    const result = await collectPages(
+      scene,
+      more ? previous.nextCursor : null,
+      more ? previous.items : [],
+      more ? 1 : Math.max(1, scene.pages),
+      () => !isCurrent(),
+    );
+    if (!result || !isCurrent()) return false;
+    const { items, nextCursor, read } = result;
     scene.pages = more ? scene.pages + read : read;
     publish({
       status: "ready",
       items,
-      nextCursor: cursor,
+      nextCursor,
       loadingMore: false,
       error: null,
     });
@@ -207,5 +227,16 @@ export function useSceneProposals({
     },
     reload: (whileClosed = false) =>
       scene?.enabled || whileClosed ? read(false) : Promise.resolve(false),
+    collectAll: async (shouldStop) => {
+      if (!scene || !scene.enabled || scene !== active.current) return null;
+      const result = await collectPages(
+        scene,
+        null,
+        [],
+        Infinity,
+        () => scene !== active.current || shouldStop(),
+      );
+      return result?.items ?? null;
+    },
   };
 }

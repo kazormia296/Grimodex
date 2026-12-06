@@ -40,6 +40,7 @@ import {
   narrativeExtractionIsRunResumableForReview,
   type ChronicleBlockedDiscardExpectation,
   type ChronicleBulkApproval,
+  type ChronicleBulkApproveResult,
   type ChronicleTaskResumeCandidate,
   type GetRunReviewBundleResult,
   type RedecideStatus,
@@ -2252,6 +2253,7 @@ export interface ChronicleBulkApproveOutcome {
   readonly runId: string;
   /** Proposals approved with a Human-derived (unsealed) child revision. */
   readonly approved: number;
+  readonly approvedRows: ChronicleBulkApproveResult["approved"];
   /** Not (or no longer) targets, by Native's reason codes. */
   readonly skipped: readonly {
     readonly proposalId: string;
@@ -2369,6 +2371,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
     return {
       runId: identity.runId,
       approved: 0,
+      approvedRows: [],
       skipped: [],
       failed: [],
       stopped: false,
@@ -2408,6 +2411,7 @@ export async function bulkApproveChronicleProposals(): Promise<ChronicleBulkAppr
   return {
     runId: identity.runId,
     approved: result.approved.length,
+    approvedRows: result.approved,
     skipped: result.skipped.map((item) => ({
       proposalId: item.proposalId,
       reasons: [...item.reasons],

@@ -22,6 +22,7 @@ import type { CreateChronicleEventProposalPayloadV1 } from "@/features/narrative
 const approveMock = vi.hoisted(() => vi.fn());
 const decideMock = vi.hoisted(() => vi.fn());
 const retryApplyMock = vi.hoisted(() => vi.fn());
+const readApplyOrder = vi.hoisted(() => vi.fn());
 const refreshReviewMock = vi.hoisted(() => vi.fn());
 
 vi.mock("./extraction/chronicleProposalActions", () => ({
@@ -29,6 +30,7 @@ vi.mock("./extraction/chronicleProposalActions", () => ({
   recordChronicleProposalRejectionOrHold: decideMock,
   resolveChronicleProposalDuplicate: decideDuplicateMock,
   retryChronicleProposalApply: retryApplyMock,
+  getChronicleProposalApplyOrder: readApplyOrder,
 }));
 const decideDuplicateMock = vi.hoisted(() => vi.fn());
 const reviseMock = vi.hoisted(() => vi.fn());
@@ -737,6 +739,11 @@ function bulkOutcome(
   overrides: Partial<{
     runId: string;
     approved: number;
+    approvedRows: {
+      proposalId: string;
+      revisionId: string;
+      decisionId: string;
+    }[];
     skipped: { proposalId: string; reasons: string[] }[];
     failed: { proposalId: string; code: string }[];
     stopped: boolean;
@@ -748,6 +755,7 @@ function bulkOutcome(
   return {
     runId: "run-1",
     approved: 0,
+    approvedRows: [],
     skipped: [],
     failed: [],
     stopped: false,
@@ -763,7 +771,118 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     resetChronicleExtractionStoreForTests();
     vi.clearAllMocks();
     bulkMock.mockResolvedValue(bulkOutcome());
+    retryApplyMock.mockReset();
+    refreshReviewMock.mockReset().mockResolvedValue("applied");
+    readApplyOrder.mockReset().mockResolvedValue({
+      createdAt: "2026-08-26",
+      proposalSetId: projection([]).proposalSetId,
+      indexByProposalId: new Map([
+        ["proposal-1", 0],
+        ["prior", 1],
+        ["skipped", 2],
+        ["failed", 3],
+      ]),
+    });
   });
+
+  const child = {
+    proposalId: "proposal-1",
+    revisionId: "child-revision",
+    decisionId: "decision",
+  };
+
+  it("holds the operation slot from approval into review-only import and uses only Native's approved child", async () => {
+    useChronicleExtractionStore
+      .getState()
+      .setProjection(
+        projection([
+          proposal({ bulkApproval: ELIGIBLE }),
+          proposal({ proposalId: "prior", status: "approved" }),
+          proposal({ proposalId: "skipped", bulkApproval: ELIGIBLE }),
+          proposal({ proposalId: "failed", bulkApproval: ELIGIBLE }),
+        ]),
+      );
+    bulkMock.mockResolvedValue(
+      bulkOutcome({
+        approved: 1,
+        approvedRows: [child],
+        skipped: [{ proposalId: "skipped", reasons: ["revision-changed"] }],
+        failed: [{ proposalId: "failed", code: "NEX_TEST" }],
+      }),
+    );
+    retryApplyMock.mockImplementation(async (ref) => {
+      expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(
+        1,
+      );
+      expect(
+        useChronicleExtractionStore.getState().tryBeginApplyMutation(),
+      ).toBe(false);
+      return {
+        kind: "approved-not-applied",
+        ref,
+        reason: "review-only",
+        approvalRecorded: true,
+        applied: false,
+      };
+    });
+    const onImported = vi.fn();
+    render(<ChronicleProposalReview onImported={onImported} />);
+    fireEvent.click(screen.getByTestId("chronicle-bulk-approve-safe"));
+    const note = await screen.findByTestId("chronicle-bulk-approve-result");
+    expect(note).toHaveTextContent("1 件を承認しました");
+    expect(note).toHaveTextContent("承認の対象外 1 件");
+    expect(note).toHaveTextContent("承認の失敗 1 件");
+    expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+      "1 件は承認済み・年表への取り込みは設定で止まっています",
+    );
+    expect(retryApplyMock).toHaveBeenCalledExactlyOnceWith({
+      ...ref,
+      revisionId: child.revisionId,
+    });
+    expect(refreshReviewMock).toHaveBeenCalledTimes(1);
+    expect(onImported).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["stopped", "unknown"])(
+    "leaves newly approved rows for E2 when approval is %s",
+    async (state) => {
+      useChronicleExtractionStore
+        .getState()
+        .setProjection(projection([proposal({ bulkApproval: ELIGIBLE })]));
+      const reflectApproval = () =>
+        useChronicleExtractionStore
+          .getState()
+          .updateProposalStatus(child.proposalId, "approved");
+      bulkMock.mockImplementation(async () => {
+        if (state === "stopped") {
+          reflectApproval();
+          return bulkOutcome({
+            approved: 1,
+            approvedRows: [child],
+            stopped: true,
+          });
+        }
+        throw new Error("UNKNOWN");
+      });
+      refreshReviewMock.mockImplementation(async () => {
+        reflectApproval();
+        return "applied";
+      });
+      render(<ChronicleProposalReview renderFooter={(button) => button} />);
+      fireEvent.click(screen.getByTestId("chronicle-bulk-approve-safe"));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", {
+            name: "承認済みをまとめて年表に入れる",
+          }),
+        ).toBeEnabled(),
+      );
+      expect(retryApplyMock).not.toHaveBeenCalled();
+      expect(refreshReviewMock).toHaveBeenCalledTimes(
+        state === "unknown" ? 1 : 0,
+      );
+    },
+  );
 
   it("counts, marks and enables by Native's judgement only", () => {
     useChronicleExtractionStore.getState().setProjection(
@@ -888,7 +1007,7 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     );
   });
 
-  it("says the list was not re-read when an unknown exception is thrown", async () => {
+  it("re-reads the list after an unexpected approval error", async () => {
     useChronicleExtractionStore
       .getState()
       .setProjection(projection([proposal({ bulkApproval: ELIGIBLE })]));
@@ -896,7 +1015,8 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     render(<ChronicleProposalReview />);
     fireEvent.click(screen.getByTestId("chronicle-bulk-approve-safe"));
     const error = await screen.findByTestId("chronicle-proposal-persist-error");
-    expect(error).toHaveTextContent("一覧も読み直せませんでした");
+    expect(error).toHaveTextContent("一覧を読み直しました");
+    expect(refreshReviewMock).toHaveBeenCalledTimes(1);
   });
 
   it("shows 'checking' while the first judgement read is in flight, not 'reopen'", () => {
@@ -963,7 +1083,8 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     });
     const result = await screen.findByTestId("chronicle-bulk-approve-result");
     expect(result).toHaveTextContent("3 件を承認しました。");
-    expect(result).toHaveTextContent("3 件は飛ばしました（");
+    expect(result).toHaveTextContent("承認の対象外 2 件");
+    expect(result).toHaveTextContent("承認の失敗 1 件");
     expect(result).toHaveTextContent("承認の前に提案が変わりました");
     expect(result).toHaveTextContent("個別に決める提案が 5 件残っています。");
     expect(result).not.toHaveTextContent("途中で止まりました");

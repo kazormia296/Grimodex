@@ -1,4 +1,10 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { ChronicleEvidencePane } from "./ChronicleEvidencePane";
 import { appliedState, ChronicleProposalCard } from "./ChronicleProposalCard";
@@ -19,11 +25,20 @@ import {
   isBulkApprovalTarget,
   useChronicleExtractionStore,
   type ChronicleReviewEvidenceQuote,
+  type ChronicleExtractionReviewProjection,
   type ChronicleReviewProposal,
   type ProbableDuplicateChoice,
 } from "./chronicleExtractionStore";
 
 import { tryAcquireChronicleAction } from "./chronicleActionLock";
+import {
+  applyChronicleBatch,
+  type ChronicleBatchApplyTarget,
+} from "./chronicleBatchApply";
+import {
+  ChronicleBatchApplyStatus,
+  type ChronicleBatchStatus,
+} from "./ChronicleBatchApplyStatus";
 import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
 import {
   approveAndApplyChronicleProposal,
@@ -38,6 +53,10 @@ import {
   isCurrentMutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  getAllProjectScenesInOrder,
+  useTreeStore,
+} from "@/features/tree/treeStore";
 import { IpcInvokeError } from "@/lib/tauri";
 
 type DuplicateReview = Extract<
@@ -65,9 +84,21 @@ export interface ChronicleProposalReviewProps {
   /** When true, reads/writes the chronicleExtractionStore. */
   readonly boundToStore?: boolean;
   readonly onImported?: () => void;
+  readonly renderFooter?: (applyButton: ReactNode) => ReactNode;
+  readonly writesDisabled?: boolean;
 }
 
 const EMPTY_PROPOSALS: readonly ChronicleReviewProposal[] = [];
+
+function approvedUnapplied({ proposals }: ChronicleExtractionReviewProjection) {
+  return proposals.filter(
+    (row) =>
+      row.applicability === "applicable" &&
+      row.status === "approved" &&
+      row.application === null &&
+      row.revisionId !== null,
+  );
+}
 
 /**
  * Proposal list + detail split layout (spec §16).
@@ -80,6 +111,8 @@ export function ChronicleProposalReview({
   onEvidenceClick,
   boundToStore = true,
   onImported,
+  renderFooter,
+  writesDisabled = false,
 }: ChronicleProposalReviewProps) {
   const storeProjection = useChronicleExtractionStore((s) => s.projection);
   const storeSelected = useChronicleExtractionStore(
@@ -153,6 +186,9 @@ export function ChronicleProposalReview({
     });
   const [bulkOutcome, setBulkOutcome] =
     useState<ChronicleBulkApproveOutcome | null>(null);
+  const [batch, setBatch] = useState<ChronicleBatchStatus | null>(null);
+  const stopRequested = useRef(false);
+  const [stopping, setStopping] = useState(false);
   const [reapproveOutcome, setReapproveOutcome] = useState<{
     readonly runId: string | undefined;
     readonly outcome: ChronicleReapprovalOutcome;
@@ -174,10 +210,12 @@ export function ChronicleProposalReview({
     action: (
       canReport: () => boolean,
       isCurrent: () => boolean,
+      release: () => void,
     ) => Promise<void>,
     reload = false,
   ) => {
-    if (!boundToStore || !storeProjection) return;
+    if (!boundToStore || !storeProjection || writesDisabled || !mounted.current)
+      return;
     const state = useChronicleExtractionStore.getState();
     const { projectId } = storeProjection;
     const authority = captureMutationAuthority(projectId, getCurrentProjectId);
@@ -195,12 +233,15 @@ export function ChronicleProposalReview({
     const canReport = () => mounted.current && isCurrent();
     setPersistError(null);
     try {
-      await action(canReport, isCurrent);
+      await action(canReport, isCurrent, release);
     } catch {
       if (isCurrent()) await refreshChronicleReview(isCurrent);
-      if (canReport())
+      if (canReport()) {
+        setBatch(null);
         setPersistError(t("chronicle.actionResult.refreshFailed"));
+      }
     } finally {
+      if (mounted.current && !isCurrent()) setBatch(null);
       state.endReviewMutation();
       release();
     }
@@ -344,7 +385,7 @@ export function ChronicleProposalReview({
     (state) => state.bulkJudgementReads > 0,
   );
   const busy = reviewMutationInFlight || applyMutationInFlight;
-  const reviewControlsDisabled = busy || reviewNeedsReload;
+  const reviewControlsDisabled = busy || reviewNeedsReload || writesDisabled;
   const selectedResult = selected && cards?.get(selected.proposalId)?.result;
   const editDisabled =
     reviewControlsDisabled ||
@@ -394,35 +435,115 @@ export function ChronicleProposalReview({
     });
   };
 
-  const handleBulkApprove = () => {
-    if (!boundToStore) return;
-    void runPersist(async (isCurrent) => {
+  const applyCandidates = storeProjection
+    ? approvedUnapplied(storeProjection)
+    : [];
+  const handleBatch = (approveFirst: boolean) => {
+    if (!storeProjection) return;
+    const { projectId, runId, proposalSetId } = storeProjection;
+    const rows = new Map(
+      storeProjection.proposals.map((row) => [row.proposalId, row]),
+    );
+    const target = (
+      proposalId: string,
+      revisionId: string,
+    ): ChronicleBatchApplyTarget => ({
+      ref: {
+        projectId,
+        runId,
+        proposalSetId: proposalSetId ?? undefined,
+        proposalId,
+        revisionId,
+      },
+      evidenceSceneIds:
+        rows
+          .get(proposalId)
+          ?.evidence.flatMap(({ sceneId }) => sceneId ?? []) ?? [],
+    });
+    void runPersist(async (canReport, isCurrent, release) => {
+      stopRequested.current = false;
+      setStopping(false);
       setBulkOutcome(null);
-      try {
-        const outcome = await bulkApproveChronicleProposals();
-        if (isCurrent()) setBulkOutcome(outcome);
-      } catch (error) {
-        // An unknown exception did not re-read anything.
-        const listRefreshed =
-          error instanceof ChronicleBulkApproveCommandError &&
-          error.listRefreshed;
-        if (!isCurrent()) return;
-        setPersistError(
-          listRefreshed
-            ? t(
-                "chronicle.extract.bulkApproveFailed",
-                "まとめて承認に失敗しました。一覧を読み直しました。もう一度試してください。",
-              )
-            : t(
-                "chronicle.extract.bulkApproveFailedNoRefresh",
-                "まとめて承認に失敗しました。一覧も読み直せませんでした。画面を開き直してください。",
-              ),
+      let approval: ChronicleBulkApproveOutcome | undefined;
+      let targets: ChronicleBatchApplyTarget[];
+      if (approveFirst) {
+        setBatch({ kind: "approving" });
+        try {
+          approval = await bulkApproveChronicleProposals();
+        } catch (error) {
+          const listRefreshed =
+            error instanceof ChronicleBulkApproveCommandError
+              ? error.listRefreshed
+              : isCurrent() &&
+                (await refreshChronicleReview(isCurrent)) !== "failed";
+          if (!canReport()) return;
+          setBatch(null);
+          setPersistError(
+            t(
+              listRefreshed
+                ? "chronicle.extract.bulkApproveFailed"
+                : "chronicle.extract.bulkApproveFailedNoRefresh",
+            ),
+          );
+          return;
+        }
+        if (!canReport()) return;
+        if (approval.stopped || approval.approvedRows.length === 0) {
+          setBatch(null);
+          setBulkOutcome(approval);
+          return;
+        }
+        targets = approval.approvedRows.map(({ proposalId, revisionId }) =>
+          target(proposalId, revisionId),
         );
+      } else {
+        targets = applyCandidates.flatMap(({ proposalId, revisionId }) =>
+          revisionId ? [target(proposalId, revisionId)] : [],
+        );
+        if (targets.length === 0) return;
       }
+      const sceneIdsInReadingOrder = getAllProjectScenesInOrder(
+        useTreeStore
+          .getState()
+          .nodes.filter((node) => node.projectId === projectId),
+      ).map(({ id }) => id);
+      setBatch({ kind: "progress", index: 1, total: targets.length });
+      const result = await applyChronicleBatch({
+        projectId,
+        targets,
+        sceneIdsInReadingOrder,
+        release,
+        shouldStop: () => stopRequested.current || !canReport(),
+        onProgress: ({ index, total }) => {
+          if (canReport())
+            setBatch({
+              kind: "progress",
+              index: Math.min(index + 1, total),
+              total,
+            });
+        },
+      });
+      if (!isCurrent()) return;
+      const refreshed = await refreshChronicleReview(isCurrent);
+      if (!isCurrent()) return;
+      onImported?.();
+      if (!canReport()) return;
+      const projection = useChronicleExtractionStore.getState().projection;
+      if (approval) setBulkOutcome(approval);
+      setBatch({
+        kind: "done",
+        result,
+        remaining:
+          refreshed === "applied" && projection
+            ? approvedUnapplied(projection).length
+            : undefined,
+      });
+      if (refreshed === "failed")
+        setPersistError(t("chronicle.actionResult.refreshFailed"));
     });
   };
 
-  return (
+  const review = (
     <div
       className="grid min-h-[220px] grid-cols-1 gap-2 overflow-hidden rounded border border-border md:grid-cols-[minmax(180px,38%)_1fr]"
       data-testid="chronicle-proposal-review"
@@ -438,7 +559,7 @@ export function ChronicleProposalReview({
                 type="button"
                 className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-40"
                 disabled={bulkTargetCount === 0 || reviewControlsDisabled}
-                onClick={handleBulkApprove}
+                onClick={() => handleBatch(true)}
                 data-testid="chronicle-bulk-approve-safe"
               >
                 {t(
@@ -508,7 +629,8 @@ export function ChronicleProposalReview({
                 "chronicle.extract.bulkApproveDescription",
                 "見せる理由の無い提案 {{count}} 件の秘密の印を外して承認します。場面の Scope が設定されていれば、根拠の本文が、後の場面の関連場面に出るようになります。年表に入れたいだけの提案は、1 件ずつ承認してください。",
                 { count: bulkTargetCount },
-              )}
+              )}{" "}
+              {t("chronicle.actionResult.batch.approveDescription")}
             </p>
           )}
           {boundToStore &&
@@ -769,5 +891,39 @@ export function ChronicleProposalReview({
         )}
       </div>
     </div>
+  );
+
+  return (
+    <>
+      {review}
+      <ChronicleBatchApplyStatus
+        status={batch}
+        stopping={stopping}
+        onStop={() => {
+          stopRequested.current = true;
+          setStopping(true);
+        }}
+        sceneTitleOf={(id) =>
+          useTreeStore
+            .getState()
+            .nodes.find(
+              (node) =>
+                node.id === id && node.projectId === storeProjection?.projectId,
+            )?.title ?? null
+        }
+      />
+      {renderFooter?.(
+        boundToStore && applyCandidates.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => handleBatch(false)}
+            disabled={reviewControlsDisabled}
+            className="max-w-full whitespace-normal rounded bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground [overflow-wrap:anywhere] hover:bg-primary/90 disabled:opacity-50"
+          >
+            {t("chronicle.actionResult.batch.button")}
+          </button>
+        ) : null,
+      )}
+    </>
   );
 }

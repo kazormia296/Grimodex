@@ -22,11 +22,15 @@ import type {
   SceneProposalPage,
 } from "@/application/narrative-extraction/nativeApi";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
-import type { ChronicleProposalActionRef } from "@/features/chronicle/extraction/chronicleProposalActions";
+import type {
+  ChronicleProposalActionRef,
+  ChronicleProposalActionResult,
+} from "@/features/chronicle/extraction/chronicleProposalActions";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
 
 const list = vi.fn();
 const approve = vi.fn();
+const apply = vi.fn();
 
 vi.mock(
   "@/application/narrative-extraction/nativeApi",
@@ -42,13 +46,19 @@ vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
   approveAndApplyChronicleProposal: (ref: ChronicleProposalActionRef) =>
     approve(ref),
   recordChronicleProposalRejectionOrHold: vi.fn(),
-  retryChronicleProposalApply: vi.fn(),
+  retryChronicleProposalApply: (ref: ChronicleProposalActionRef) => apply(ref),
+  getChronicleProposalApplyOrder: vi.fn(async () => ({
+    createdAt: "2026-12-06",
+    proposalSetId: "set1",
+    indexByProposalId: new Map([["p3", 0]]),
+  })),
   resolveChronicleProposalDuplicate: vi.fn(),
 }));
 
 beforeEach(() => {
   list.mockReset();
   approve.mockReset();
+  apply.mockReset();
   publishCurrentProjectId("proj");
 });
 afterEach(async () => {
@@ -242,7 +252,61 @@ describe("SceneInterpretationSection — 狭い幅での収まり (幾何 invari
               : "Approve and add to timeline",
         }),
       );
-      expect(await screen.findByRole("status")).toHaveTextContent(LONG_WORD);
+      const cardStatus = await within(
+        screen.getAllByTestId("scene-interpretation-card")[1],
+      ).findByRole("status");
+      expect(cardStatus).toHaveTextContent(LONG_WORD);
+      expectFits();
+
+      list.mockImplementation(async ({ cursor }) =>
+        cursor === "more"
+          ? {
+              ...PAGE,
+              items: [{ ...longItem("p3"), reviewState: "approved" }],
+              nextCursor: null,
+            }
+          : PAGE,
+      );
+      let completeApply!: (result: ChronicleProposalActionResult) => void;
+      apply.mockReturnValue(
+        new Promise((resolve) => {
+          completeApply = resolve;
+        }),
+      );
+      const batch = screen.getByRole("button", {
+        name:
+          language === "ja"
+            ? "承認済みをまとめて年表に入れる"
+            : "Add approved proposals to the timeline",
+      });
+      expect(batch).toBeVisible();
+      const focused = screen.getByRole("button", { expanded: true });
+      focused.focus();
+      fireEvent.click(batch);
+      await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+      const status = screen.getByTestId("chronicle-batch-status");
+      expect(status).toHaveTextContent(
+        language === "ja" ? "1/1 件目" : "Adding 1 of 1",
+      );
+      expect(focused).toHaveFocus();
+      expectFits();
+      await act(async () =>
+        completeApply({
+          kind: "failed",
+          ref: apply.mock.calls[0][0],
+          stage: "apply",
+          code: "RAW_ERROR",
+          applied: false,
+          approvalRecorded: true,
+          retry: "reextract-or-reject",
+          evidenceChanged: true,
+          changedSceneIds: ["s2"],
+        }),
+      );
+      expect(status).toHaveTextContent(
+        language === "ja" ? "1 件は取り込みに失敗" : "1 could not be added",
+      );
+      expect(focused).toHaveFocus();
       expectFits();
     },
   );
