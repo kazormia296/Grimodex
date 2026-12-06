@@ -61,9 +61,10 @@ import {
 } from "./chronicle-extraction-product-journey.mjs";
 import { setMainLineSceneScopeDefault } from "./chronicle-current-scene-product-journey.mjs";
 import {
-  assertExplicitChildApproval,
+  approveChronicleReviewOnlyChild,
+  readChronicleReviewOnlyPolicy,
   assertInitialProposals,
-  assertUnreviewedChild,
+  assertColdReviewBundle,
 } from "./nir1-reviewed-child-evidence.mjs";
 
 const root = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -364,6 +365,7 @@ try {
   }
 
   const runs = {};
+  const approvedBundles = new Map();
   const reviewed = await harness.launch("nir1-multi-window/extract-and-review");
   try {
     await waitForChronicleFixtureWorkspace(harness, reviewed.page, {
@@ -427,6 +429,10 @@ try {
         directory: output,
         failOnStartNotices: true,
       });
+      const reviewPolicy = await readChronicleReviewOnlyPolicy(
+        harness,
+        reviewed.page,
+      );
       const initial = await bundleOf(reviewed.page, identity);
       assertInitialProposals(initial.proposals, 2);
       const sealed = assertShape(initial, {
@@ -439,48 +445,25 @@ try {
       await save(`${shape.name}-initial.json`, initial);
       const proposals = [];
       for (const parent of initial.proposals) {
-        const card = dialog.getByTestId(
-          `chronicle-proposal-card-${parent.proposalId}`,
-        );
-        await card.getByRole("button").first().click();
-        const checkbox = dialog.getByTestId("chronicle-proposal-secret-input");
-        assert.equal(await checkbox.isChecked(), true);
-        // A controlled checkbox settles only after Native persists the child.
-        await checkbox.click();
-        const child = await harness.waitUntil(async () => {
-          const row = (await bundleOf(reviewed.page, identity)).proposals.find(
-            (entry) => entry.proposalId === parent.proposalId,
-          );
-          return (
-            row?.currentRevisionId !== parent.currentRevisionId &&
-            row?.payloadJson.disclosure.secret === false &&
-            row
-          );
-        }, "nonsecret current child saved");
-        await harness.waitUntil(
-          async () => !(await checkbox.isChecked()),
-          "nonsecret checkbox settled",
-        );
-        assertUnreviewedChild(parent, child);
-        await card.getByRole("button", { name: "承認", exact: true }).click();
-        const approved = await harness.waitUntil(async () => {
-          const row = (await bundleOf(reviewed.page, identity)).proposals.find(
-            (entry) => entry.proposalId === parent.proposalId,
-          );
-          return row?.latestDecision?.decision === "approved" && row;
-        }, "current child's explicit own Decision");
-        assertExplicitChildApproval(child, approved, projectId);
+        const approved = await approveChronicleReviewOnlyChild({
+          harness,
+          dialog,
+          parent,
+          projectId,
+          readBundle: () => bundleOf(reviewed.page, identity),
+        });
         proposals.push({
           proposalId: parent.proposalId,
           title: parent.payloadJson.title,
           rootRevisionId: parent.currentRevisionId,
-          revisionId: child.currentRevisionId,
+          revisionId: approved.currentRevisionId,
           decisionId: approved.latestDecision.decisionId,
         });
       }
       const after = await bundleOf(reviewed.page, identity);
       assert.deepEqual(after.artifacts, initial.artifacts);
       assert.deepEqual(after.stageReceipts, initial.stageReceipts);
+      approvedBundles.set(shape.name, after);
       // The independent golden: everything the TypeScript builders need to
       // rebuild every persisted request of this Run, copied from the sealed
       // artifacts and receipts the normal path persisted.
@@ -541,15 +524,20 @@ try {
         rootEnvelope,
       };
       const goldenText = JSON.stringify(golden, null, 2) + "\n";
-      await writeFile(path.join(output, `${shape.name}-golden.json`), goldenText);
+      await writeFile(
+        path.join(output, `${shape.name}-golden.json`),
+        goldenText,
+      );
       runs[shape.name] = {
         ...(COMMITTED_GOLDENS[name]?.[shape.name]
           ? { goldenFile: COMMITTED_GOLDENS[name][shape.name] }
           : {}),
         goldenSha256: sha(goldenText),
+        goldenRootRevisionId: goldenProposal.rootRevisionId,
         ...identity,
         folderId: shape.folderId,
         sealed,
+        reviewPolicy,
         proposals,
       };
       process.stdout.write(
@@ -570,18 +558,40 @@ try {
       projectId,
       sceneId: IDS.after,
     });
-    for (const run of Object.values(runs)) {
+    for (const [shape, run] of Object.entries(runs)) {
       const reopened = await bundleOf(cold.page, {
         projectId,
         runId: run.runId,
       });
-      for (const proposal of run.proposals) {
-        const row = reopened.proposals.find(
-          (p) => p.proposalId === proposal.proposalId,
+      assertColdReviewBundle(approvedBundles.get(shape), reopened);
+      const text = await readFile(
+        path.join(output, `${shape}-golden.json`),
+        "utf8",
+      );
+      assert.equal(sha(text), run.goldenSha256);
+      const golden = JSON.parse(text);
+      for (const [kind, expected] of [
+        ["source.snapshot@1", golden.snapshot],
+        ["source.window-plan@1", golden.plan],
+      ]) {
+        const artifact = reopened.artifacts.find(
+          (row) => row.artifactKind === kind,
         );
-        assert.equal(row.currentRevisionId, proposal.revisionId);
-        assert.equal(row.latestDecision.decisionId, proposal.decisionId);
+        assert.deepEqual(artifact?.payloadJson, expected);
       }
+      const companion = await readChronicleSynthesisCompanion(
+        harness,
+        cold.page,
+        reopened,
+      );
+      assert.deepEqual(companion.payloadJson.outputs, golden.outputs);
+      assert.deepEqual(reopened.stageReceipts, golden.receipts);
+      const [{ envelope }] = await readWorkspaceRowsReadOnly(
+        workspace,
+        "SELECT reconciliation_envelope_json AS envelope FROM narrative_proposal_revisions WHERE id = ?",
+        [run.goldenRootRevisionId],
+      );
+      assert.deepEqual(JSON.parse(envelope), golden.rootEnvelope);
     }
   } finally {
     await harness.close(cold.app, cold.page, "nir1-multi-window/cold-reopen");

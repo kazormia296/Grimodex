@@ -146,13 +146,17 @@ const policyFlags = [
   "backgroundAiEnabled",
 ];
 function assertFixtureApplyPolicy(policy, expected) {
-  assert.equal(policy.runtimeMode, "manual-apply");
-  assert.equal(policy.effectiveMode, "manual-apply");
+  assert.equal(policy.runtimeMode, expected.runtimeMode);
+  assert.equal(policy.effectiveMode, expected.runtimeMode);
   assert.equal(policy.version, expected.version);
   assert.equal(typeof policy.maintenancePreviewAllowed, "boolean");
   for (const flag of policyFlags) assert.equal(policy[flag], expected[flag]);
 }
-export async function setupChronicleFixtureApplyPolicy(harness, page) {
+export async function setupChronicleFixtureApplyPolicy(
+  harness,
+  page,
+  runtimeMode = "manual-apply",
+) {
   const before = await harness.invokeOk(
     page,
     "narrative_runtime_policy_get",
@@ -162,7 +166,7 @@ export async function setupChronicleFixtureApplyPolicy(harness, page) {
   for (const flag of policyFlags) assert.equal(typeof before[flag], "boolean");
   const requested = {
     expectedVersion: before.version,
-    runtimeMode: "manual-apply",
+    runtimeMode,
     maintenanceEnabled: before.maintenanceEnabled,
     genericImportEnabled: before.genericImportEnabled,
     backgroundAiEnabled: before.backgroundAiEnabled,
@@ -174,7 +178,7 @@ export async function setupChronicleFixtureApplyPolicy(harness, page) {
       payload: requested,
     },
   );
-  const expected = { ...before, version: before.version + 1 };
+  const expected = { ...before, runtimeMode, version: before.version + 1 };
   assertFixtureApplyPolicy(setResult, expected);
   const after = await harness.invokeOk(
     page,
@@ -689,19 +693,27 @@ async function inspectNative(harness, page, bundle, sceneId, workspace) {
     ? await rows(
         harness,
         page,
-        "SELECT id, status, receipt_json AS receiptJson FROM narrative_apply_commits WHERE id = ?",
-        [commitIds[0]],
+        `SELECT id, status, receipt_json AS receiptJson FROM narrative_apply_commits WHERE id IN (${commitIds.map(() => "?").join(", ")}) ORDER BY id`,
+        commitIds,
       )
     : [];
   const journals = commitIds.length
     ? await rows(
         harness,
         page,
-        "SELECT id, commit_id AS commitId, after_json AS afterJson FROM narrative_commit_journals WHERE commit_id = ?",
-        [commitIds[0]],
+        `SELECT id, commit_id AS commitId, after_json AS afterJson FROM narrative_commit_journals WHERE commit_id IN (${commitIds.map(() => "?").join(", ")}) ORDER BY commit_id, id`,
+        commitIds,
       )
     : [];
   return { envelopes, events, sceneLinks, applications, commits, journals };
+}
+export function assertProposalCommits(state, count) {
+  assert.equal(state.applications.length, count);
+  const commitIds = state.applications.map((row) => row.commitId).sort();
+  assert.equal(new Set(commitIds).size, count);
+  assert.deepEqual(state.commits.map((row) => row.id).sort(), commitIds);
+  assert.ok(state.commits.every((row) => row.status === "applied"));
+  assert.deepEqual(state.journals.map((row) => row.commitId).sort(), commitIds);
 }
 export function assertChronicleApplied(state, bundle, sceneId) {
   assert.equal(state.events.length, 2);
@@ -709,11 +721,7 @@ export function assertChronicleApplied(state, bundle, sceneId) {
     state.events.map((row) => row.title).sort(),
     ["門が開いた", "鐘が鳴った"].sort(),
   );
-  assert.equal(state.applications.length, 2);
-  assert.equal(new Set(state.applications.map((row) => row.commitId)).size, 1);
-  assert.equal(state.commits.length, 1);
-  assert.equal(state.commits[0].status, "applied");
-  assert.equal(state.journals.length, 1);
+  assertProposalCommits(state, 2);
   assert.deepEqual(
     state.applications.map((row) => row.appliedEntityId).sort(),
     state.events.map((row) => row.id).sort(),
@@ -899,67 +907,49 @@ export function createChronicleExtractionJourney({
             !(await quotePane.textContent()).includes("断片（適用不可）"),
           );
           await card.getByRole("button", { name: "承認", exact: true }).click();
-          await harness.waitUntil(
-            async () =>
-              (
-                await reviewBundle(harness, review.page, identity)
-              ).proposals.find((row) => row.proposalId === proposal.proposalId)
-                ?.latestDecision?.decision === "approved",
-            "durable human approval",
+          await card
+            .getByText("年表に取り込みました", { exact: true })
+            .waitFor();
+          const progress = await reviewBundle(harness, review.page, identity);
+          const recorded = progress.proposals.find(
+            (row) => row.proposalId === proposal.proposalId,
           );
+          assert.notEqual(
+            recorded.currentRevisionId,
+            proposal.currentRevisionId,
+          );
+          assert.equal(
+            recorded.application?.revisionId,
+            recorded.currentRevisionId,
+          );
+          assert.equal(
+            recorded.latestDecision?.revisionId,
+            recorded.currentRevisionId,
+          );
+          assert.equal(
+            recorded.latestDecision?.actorId,
+            "electron:human-review",
+          );
+          for (const pending of initial.proposals.slice(
+            initial.proposals.indexOf(proposal) + 1,
+          )) {
+            await dialog
+              .getByTestId(`chronicle-proposal-card-${pending.proposalId}`)
+              .getByRole("button", { name: "承認", exact: true })
+              .waitFor();
+            const remaining = progress.proposals.find(
+              (row) => row.proposalId === pending.proposalId,
+            );
+            assert.equal(
+              remaining.currentRevisionId,
+              pending.currentRevisionId,
+            );
+            assert.equal(remaining.status, pending.status);
+            assert.equal(remaining.latestDecision, null);
+            assert.equal(remaining.application, null);
+          }
         }
-        const approved = await reviewBundle(harness, review.page, identity);
-        const approvedNative = await inspectNative(
-          harness,
-          review.page,
-          approved,
-          sceneId,
-          workspace,
-        );
-        assert.equal(approvedNative.events.length, 0);
-        assert.equal(approvedNative.applications.length, 0);
-        assert.ok(
-          approved.proposals.every(
-            (row) => row.latestDecision?.actorKind === "human",
-          ),
-        );
-        const approvedSynthesisCompanion =
-          await readChronicleSynthesisCompanion(harness, review.page, approved);
-        assert.deepEqual(approvedSynthesisCompanion, initialSynthesisCompanion);
-        harness.recordTimeline(`${ID}/approved`, {
-          ...identity,
-          evidence: await saveEvidence(directory, "approved", {
-            bundle: approved,
-            persistedSynthesisCompanion: approvedSynthesisCompanion,
-            native: approvedNative,
-          }),
-        });
-        const applyPolicy = await readFixtureApplyPolicy(
-          harness,
-          review.page,
-          fixtureApplyPolicy.after,
-        );
-        harness.recordTimeline(`${ID}/fixture-policy-before-apply`, {
-          diagnosticFixtureConfiguration: true,
-          evidence: await saveEvidence(
-            directory,
-            "fixture-policy-before-apply",
-            applyPolicy,
-          ),
-        });
-        await dialog
-          .getByRole("button", { name: "取り込む", exact: true })
-          .click();
-        const applied = await harness.waitUntil(
-          async () => {
-            const bundle = await reviewBundle(harness, review.page, identity);
-            return bundle.proposals.every((row) => row.application)
-              ? bundle
-              : null;
-          },
-          "real Native Prepare/Apply committed",
-          60_000,
-        );
+        const applied = await reviewBundle(harness, review.page, identity);
         appliedSnapshot = await inspectNative(
           harness,
           review.page,
@@ -1072,7 +1062,7 @@ export function createChronicleExtractionJourney({
           ...identity,
           eventCount: 2,
           applicationCount: 2,
-          commitCount: 1,
+          commitCount: restored.commits.length,
           duplicateCount: 0,
           evidence: await saveEvidence(directory, "reopened", {
             bundle,
