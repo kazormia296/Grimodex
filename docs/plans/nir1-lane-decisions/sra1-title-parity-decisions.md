@@ -25,7 +25,7 @@
 ## DR-SRA1-G-2　全文字の一致を段ごとの digest で固定する
 
 - 比べるのは、題の比べ方の段ごと：前後の空白（trim）、NFC、小文字化、全体（pipeline）。段ごとに分けるのは、版がずれた時に、どの部品か分かるようにするため。
-- 全部の Unicode スカラー値（孤立 surrogate を除く）を、単独と、前後の空白・結合文字・ハングル字母・終語尾のシグマの文脈つきの入力で試す。入力の形（`{c}` を 1 文字に置き換える雛形）は共有の fixture が持つので、Rust と画面は同じ入力を使う。
+- Unicode 17.0 が割り当てている全部のスカラー値（集合は DR-SRA1-G-3。孤立 surrogate を除く）を、単独と、前後の空白・結合文字・ハングル字母・終語尾のシグマの文脈つきの入力で試す。入力の形（`{c}` を 1 文字に置き換える雛形）は共有の fixture が持つので、Rust と画面は同じ入力を使う。
 - コードポイントを 4,096 ごとの範囲（272 個。サロゲートを含む範囲のスカラー値は 2,048 個）に分け、段・範囲ごとに、出力の長さ付き連結の SHA-256 の先頭 16 桁を fixture に固定する。
 - Native 側は `grimodex-db` の単体試験（`chronicle_duplicate_recheck/parity.rs`）。画面側は `electron/shared/chronicleTitleParity.test.ts`。画面側は、製品と同じ V8・ICU で動かすため、Electron の実行ファイルを `ELECTRON_RUN_AS_NODE=1` で起動し、その中で製品の TS（`existingEventMatcher.ts`）を読んで計算する。窓も通信も出ない。vitest の Node や Playwright の Chromium は ICU の版が違いうる。
 - 両方が同じ fixture を再現すれば、列挙した入力で両側の結果が一致する。
@@ -35,10 +35,19 @@
 - Electron のバイナリは、試験が `scripts/ensure-electron-binary.mjs`（冪等）を先に呼んでそろえる。workflow と registry は変えない。
 - 製品に表は持たせない。製品コードの変更は、段ごとの関数に分けることと、画面の空白の集合だけ。起動時の JS の増分はごく小さい（段ごとの関数の分）。
 
+## DR-SRA1-G-3　比べる文字の集合を、画面の実行環境が割り当てている Unicode 17.0 に固定する（hosted CI の赤から）
+
+- 起きたこと：#1519 の hosted CI（ci.yml、Rust の道具 1.100.0）で Native の試験が赤くなった。Rust 1.100.0 の標準ライブラリは Unicode 18.0 で、小文字化に新しい 20 字（U+A7DD、U+A7E2、U+AB6C、U+AB6D、U+1DF40 台の 16 字）が増える。Electron 43.8.3 の ICU は Unicode 17.0 で、この 20 字を知らない。最初の記録は手元の Rust 1.96.1（Unicode 17.0）で行ったため、手元では通っていた。試験は期待どおりに「ずれ」を見つけた。ただしこのずれは比べ方の誤りではなく、2 つの実行環境が知っている Unicode の版の違い。
+- 判断：fixture に `scalarSet`（Unicode 17.0 が割り当てているスカラー値の昇順の範囲、Electron の `\p{Assigned}` から取る）を持たせ、両側ともその集合の文字だけを比べて digest を作る。集合から外れるのは Unicode 17.0 で未割り当ての値だけで、17.0 の環境ではどれも写像されない（そのまま）。新しい版がこれらに写像を足した時だけ版の間でずれるので、17.0 までの保証は狭まらない。手元の Rust 1.96.1（Unicode 17.0）・CI の Rust 1.100.0（Unicode 18.0）・Electron の 3 つが同じ digest を再現することを確認した。
+- 代案：Rust の道具を 17.0 の版に固定する。CI と手元と配布の道具をすべて縛り、道具の更新のたびに別の理由で止まるので採らない。両側が 18.0 を知るまで試験を外す。保証が空くので採らない。
+- 守り：Electron 側の試験は、集合の全値がその Electron で割り当て済みであることを確かめる（足りなければ失敗）。集合が空・壊れている fixture は、両側とも失敗する。基準を新しい版に移す手順（`--print-assigned` の出力を貼り、digest を再記録）は fixture の `note` に書いた。
+- 残る制限：Native の Rust が Unicode 18.0 以上になり、Electron がまだ 17.0 の間は、上の 20 字を含む題だけ、Native が「同じ題」と見て、画面は「別の題」と見うる。向きは必ず「画面が疑いを見逃す」側で、取り込みの直前に Native が重複の確認を求める（`NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED`）ため、重複した出来事が黙って入ることはない。Electron が 18.0 に上がった時、この試験が基準を移すよう求める。
+- 新しい権限・送信先・保存は増えない。製品のコードは変えない（試験と fixture と試験用の script だけ）。
+
 ## 残る制限
 
 - 保証は、fixture が列挙した入力まで。任意の文字列、列挙していない文脈（例：離れた位置の結合文字）の一致は保証しない。
-- 依存や道具の更新（Electron の ICU、Rust の標準ライブラリ、`unicode-normalization`）で、試験が赤くなることがある。これは「ずれを見つけた」という意味で、不安定な試験ではない。CI の Rust は `stable` 指定なので、標準ライブラリの Unicode の版は CI の都合で動きうる。
+- 依存や道具の更新（Electron の ICU、Rust の標準ライブラリ、`unicode-normalization`）で、試験が赤くなることがある。これは「ずれを見つけた」という意味で、不安定な試験ではない。CI の Rust の版は手元と違いうる（DR-SRA1-G-3：実際に Unicode の版の違いで一度赤くなり、比べる集合を Unicode 17.0 に固定した）。
 - 孤立 surrogate は対象外。JavaScript の文字列は持てるが、Rust の `&str` では表せない。IPC・N-API を通った時の扱い（拒否か変換か）は、この PR では確かめていない。
 - 全角と半角の同一視、case folding、互換正規化は、今まで通り行わない。
 - ICU と Rust で扱いが違う文字が見つかった時の判断（どちらかを直すか、除外するか）は、見つかった時点で記録する。

@@ -7,8 +7,11 @@
 //! renderer side under the Electron runtime. When both pass, the two sides give
 //! the same result for every input listed in the fixture.
 //!
-//! The guarantee covers the listed inputs (every Unicode scalar value alone and
-//! in the listed contexts), not arbitrary strings. The product carries no table.
+//! The guarantee covers the listed inputs (every scalar value that Unicode 17.0
+//! assigns, alone and in the listed contexts), not arbitrary strings. Values a
+//! newer Unicode version added are left out on purpose: the two sides know them
+//! at different times, and that is a difference between Unicode versions, not
+//! between the comparisons. The product carries no table.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,6 +28,8 @@ const WRITE_ENV: &str = "GRIMODEX_TITLE_PARITY_WRITE";
 const SCHEMA: &str = "chronicle-title-parity/1";
 const RANGE_SIZE: u32 = 4096;
 const SCALAR_LIMIT: u32 = 0x11_0000;
+const SURROGATE_FIRST: u32 = 0xD800;
+const SURROGATE_LAST: u32 = 0xDFFF;
 const RANGE_COUNT: u32 = SCALAR_LIMIT.div_ceil(RANGE_SIZE);
 const PLACEHOLDER: &str = "{c}";
 
@@ -46,9 +51,57 @@ struct Fixture {
     schema: String,
     #[serde(rename = "rangeSize")]
     range_size: u32,
+    #[serde(rename = "scalarSet")]
+    scalar_set: ScalarSet,
     #[serde(rename = "recordedWith")]
     recorded_with: Value,
     stages: HashMap<String, StageFixture>,
+}
+
+#[derive(Deserialize)]
+struct ScalarSet {
+    #[serde(rename = "assignedRanges")]
+    assigned_ranges: String,
+}
+
+/// The scalar values the fixture compares, as ascending inclusive ranges. A set
+/// that is empty or malformed is an error, so that an emptied set cannot make
+/// the check compare nothing.
+fn parse_scalar_set(text: &str) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for part in text.split(',') {
+        let (low, high) = part
+            .split_once('-')
+            .unwrap_or_else(|| panic!("bad scalar range {part:?}"));
+        let low =
+            u32::from_str_radix(low, 16).unwrap_or_else(|_| panic!("bad scalar range {part:?}"));
+        let high =
+            u32::from_str_radix(high, 16).unwrap_or_else(|_| panic!("bad scalar range {part:?}"));
+        assert!(
+            low <= high
+                && high < SCALAR_LIMIT
+                && !(low <= SURROGATE_LAST && high >= SURROGATE_FIRST),
+            "scalar range {part:?} is empty, out of range or holds surrogates"
+        );
+        if let Some(&(_, previous_high)) = ranges.last() {
+            assert!(low > previous_high, "scalar ranges must ascend: {part:?}");
+        }
+        ranges.push((low, high));
+    }
+    ranges
+}
+
+fn in_scalar_set(set: &[(u32, u32)], value: u32) -> bool {
+    set.binary_search_by(|&(low, high)| {
+        if high < value {
+            std::cmp::Ordering::Less
+        } else if low > value {
+            std::cmp::Ordering::Greater
+        } else {
+            std::cmp::Ordering::Equal
+        }
+    })
+    .is_ok()
 }
 
 #[derive(Deserialize)]
@@ -79,13 +132,17 @@ fn split_forms<'a>(stage: &str, forms: &'a [String]) -> Vec<(&'a str, &'a str)> 
         .collect()
 }
 
-fn range_digest(stage: Stage, forms: &[(&str, &str)], range: u32) -> String {
+fn range_digest(stage: Stage, forms: &[(&str, &str)], set: &[(u32, u32)], range: u32) -> String {
     let start = range * RANGE_SIZE;
     let end = (start + RANGE_SIZE).min(SCALAR_LIMIT);
     let mut hasher = Sha256::new();
     let mut input = String::new();
     for value in start..end {
-        // Surrogates are not scalar values and cannot be a Rust `char`.
+        // Only the fixture's scalar set (surrogates are never in it and cannot
+        // be a Rust `char`).
+        if !in_scalar_set(set, value) {
+            continue;
+        }
         let Some(scalar) = char::from_u32(value) else {
             continue;
         };
@@ -103,7 +160,7 @@ fn range_digest(stage: Stage, forms: &[(&str, &str)], range: u32) -> String {
     hex::encode(&hasher.finalize()[..8])
 }
 
-fn stage_digests(stage: Stage, forms: &[(&str, &str)]) -> Vec<String> {
+fn stage_digests(stage: Stage, forms: &[(&str, &str)], set: &[(u32, u32)]) -> Vec<String> {
     let workers = std::thread::available_parallelism()
         .map_or(4, usize::from)
         .min(16);
@@ -119,7 +176,7 @@ fn stage_digests(stage: Stage, forms: &[(&str, &str)]) -> Vec<String> {
                         if range >= RANGE_COUNT {
                             return done;
                         }
-                        done.push((range, range_digest(stage, forms, range)));
+                        done.push((range, range_digest(stage, forms, set, range)));
                     }
                 })
             })
@@ -164,9 +221,10 @@ fn failure_message(differences: &[String], recorded_with: &Value) -> String {
 fn write_fixture() {
     let mut fixture: Value = serde_json::from_str(FIXTURE).expect("parity fixture");
     let typed: Fixture = serde_json::from_str(FIXTURE).expect("parity fixture");
+    let set = parse_scalar_set(&typed.scalar_set.assigned_ranges);
     for (name, stage) in STAGES {
         let forms = split_forms(name, &typed.stages[name].forms);
-        fixture["stages"][name]["digests"] = json!(stage_digests(stage, &forms));
+        fixture["stages"][name]["digests"] = json!(stage_digests(stage, &forms, &set));
     }
     fixture["recordedWith"]["rust"] = native_versions();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_FILE);
@@ -191,6 +249,7 @@ fn native_title_stages_reproduce_the_shared_digests_for_every_scalar_value() {
         STAGES.len(),
         "unknown stage in fixture"
     );
+    let set = parse_scalar_set(&fixture.scalar_set.assigned_ranges);
     let mut differences = Vec::new();
     for (name, stage) in STAGES {
         let recorded = fixture
@@ -202,7 +261,7 @@ fn native_title_stages_reproduce_the_shared_digests_for_every_scalar_value() {
             RANGE_COUNT as usize,
             "stage {name:?} must record {RANGE_COUNT} ranges"
         );
-        let actual = stage_digests(stage, &split_forms(name, &recorded.forms));
+        let actual = stage_digests(stage, &split_forms(name, &recorded.forms), &set);
         let differing: Vec<usize> = (0..actual.len())
             .filter(|&range| actual[range] != recorded.digests[range])
             .collect();

@@ -16,7 +16,10 @@ import { expect, it } from "vitest";
  * stages are computed under Electron's own Node, so they run on the product's V8
  * and ICU (the vitest Node and a Playwright Chromium carry other ICU builds).
  * When both sides pass, they agree on every input in the fixture. The guarantee
- * covers those inputs, not arbitrary strings.
+ * covers those inputs, not arbitrary strings, and only the scalar values in the
+ * fixture's `scalarSet` (the values Unicode 17.0 assigns): a runtime that knows a
+ * newer Unicode version maps the values added since differently, which is a
+ * difference between Unicode versions and not between the two comparisons.
  */
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -32,6 +35,10 @@ const childPath = path.resolve(
 interface ParityFixture {
   readonly schema: string;
   readonly rangeSize: number;
+  readonly scalarSet: {
+    readonly unicode: string;
+    readonly assignedRanges: string;
+  };
   readonly recordedWith: unknown;
   readonly stages: Record<
     string,
@@ -41,7 +48,34 @@ interface ParityFixture {
 
 interface ChildOutput {
   readonly versions: Record<string, string | undefined>;
+  readonly assignedRanges: string;
   readonly stages: Record<string, string[]>;
+}
+
+/** "LOW-HIGH,LOW-HIGH,..." (hex) as [low, high] pairs. */
+function parseRanges(text: string): [number, number][] {
+  return text.split(",").map((part) => {
+    const match = /^([0-9A-F]{4,6})-([0-9A-F]{4,6})$/.exec(part);
+    if (!match) throw new Error(`bad scalar range ${JSON.stringify(part)}`);
+    return [Number.parseInt(match[1], 16), Number.parseInt(match[2], 16)];
+  });
+}
+
+/** The first value of `inner` that `outer` does not cover, or null. */
+function firstUncovered(
+  inner: readonly [number, number][],
+  outer: readonly [number, number][],
+): number | null {
+  let at = 0;
+  for (const [low, high] of inner) {
+    let next = low;
+    while (next <= high) {
+      while (at < outer.length && outer[at][1] < next) at += 1;
+      if (at >= outer.length || outer[at][0] > next) return next;
+      next = outer[at][1] + 1;
+    }
+  }
+  return null;
 }
 
 const SCALAR_LIMIT = 0x110000;
@@ -118,6 +152,18 @@ it("the renderer title stages reproduce the shared digests for every scalar valu
   const actual = runUnderElectron();
   // This must be the product's runtime, not a stand-in Node.
   expect(actual.versions.electron).toBeTruthy();
+  // The runtime must know every scalar value the fixture compares; otherwise
+  // the check would stand on values this runtime treats as unassigned.
+  const fixtureSet = parseRanges(fixture.scalarSet.assignedRanges);
+  expect(fixtureSet.length, "the fixture's scalar set").toBeGreaterThan(100);
+  const uncovered = firstUncovered(
+    fixtureSet,
+    parseRanges(actual.assignedRanges),
+  );
+  expect(
+    uncovered,
+    `U+${(uncovered ?? 0).toString(16).toUpperCase()} is in the fixture's scalar set (Unicode ${fixture.scalarSet.unicode}) but unassigned under this Electron (${JSON.stringify(actual.versions)})`,
+  ).toBeNull();
 
   const differences: string[] = [];
   for (const name of STAGE_NAMES) {
