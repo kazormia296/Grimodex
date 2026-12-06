@@ -316,6 +316,26 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     extractionMocks.restoreChronicleExtractionReview.mockResolvedValue(null);
   });
 
+  it("作品全体の承認が外れた提案の入口は、結果が無くても押せる", async () => {
+    const onShowRemovedApprovals = vi.fn();
+    render(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={vi.fn()}
+        onShowRemovedApprovals={onShowRemovedApprovals}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "作品全体の承認が外れた提案を見る",
+      }),
+    );
+    expect(onShowRemovedApprovals).toHaveBeenCalledTimes(1);
+  });
+
   it("分析時に固定したProjectへ取り込み、現在Projectを取り直さない", async () => {
     const onOpenChange = vi.fn();
     render(
