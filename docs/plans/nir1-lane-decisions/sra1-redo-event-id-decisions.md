@@ -32,14 +32,15 @@
 ## DR-SRA1-F-2　汎用の改版で `eventId` の変更を拒む
 
 - 年表の抽出の ProposalSet（`chronicle.extract.review@1`）の提案に限る。
-- `append_revision_on_conn_with_catalog_tokens` の中で、同じ transaction で、現行の版と新しい版の `$.eventId` を比べる。比べる値は、関係の索引と同じく TEXT に変換した値。「無い」と「有る」の入れ替えも拒む。JSON の `null` は「無い」と同じに扱う。
+- `append_revision_on_conn_with_catalog_tokens` の中で、同じ transaction で、現行の版と新しい版の `$.eventId` を比べる。比べるのは JSON の型と値の両方で、文字列の "42" と数値の 42 も違う値として拒む（索引の引き方は向きによって型を区別するため）。「無い」と「有る」の入れ替えも拒む。JSON の `null` は「無い」と同じに扱う。
 - 拒む code は `NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED`。
 - この関数は、`append_revision`、`revise_and_decide`、`revise_and_decide_as_human` の 3 つの入口が通る。型付きの派生は、`/eventId` の差分を今も拒む。
-- 抽出の最初の版どうしの重なりは、段 1 の取り込みの検査が引き続き拒む。
+- 同じ ProposalSet の中の、最初の版どうしの重なりは、段 1 の取り込みの検査が引き続き拒む。別の ProposalSet との重なりは、どちらの検査も見ない。
 
 ## 残る制限
 
 - 同じ題の出来事がある時の redo は拒まれる。元の取り込みで「別の出来事」を選んでいても同じ。
 - undo の後に、戻す出来事と同じ位置（普通は末尾）に出来事を足すと、redo は拒まれる。
 - redo は、承認の状態と、同じ `eventId` の重なりを見ない（今と同じ）。
+- redo は元の並び順キーに戻す。元が末尾でも、後から足した出来事より手前に入ることがある。
 - 年表の取り込みの undo・redo を呼ぶ入口は、画面にも AI の道具にも無い（IPC の命令はある）。

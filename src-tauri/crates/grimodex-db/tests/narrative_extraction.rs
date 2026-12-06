@@ -3827,6 +3827,78 @@ fn current_chronicle_applies_a_proposal_when_only_its_siblings_share_an_event_id
     assert_eq!(applied["status"], "applied");
 }
 
+#[test]
+fn current_chronicle_redo_rejects_a_title_conflict_at_a_free_order_key_and_can_retry() {
+    let db = migrated_db();
+    insert_scene(&db, "scene-1", 0);
+    let run_id = "run-current-redo-title-only";
+    let set_id = current_chronicle_proposal_set_id(run_id);
+    let payloads = [event_create_payload(
+        "event-redo-title",
+        "Departure",
+        "scene-1",
+        0,
+    )];
+    let mut pairs = seed_current_chronicle_proposals(&db, run_id, &set_id, &payloads);
+    seal_run_as_current_chronicle(&db, run_id);
+    decide_current_chronicle_proposal(&db, run_id, &mut pairs[0], &payloads[0], "approved");
+    let applied = prepare_and_apply(
+        &db,
+        build_prepare(
+            "req-redo-title-only",
+            "ignored",
+            &set_id,
+            run_id,
+            vec![(pairs[0].0.clone(), pairs[0].1.clone(), payloads[0].clone())],
+        ),
+    );
+    let undo = UndoCommitPayload {
+        project_id: "project-1".to_string(),
+        session_id: "sess-current-redo-title-only".to_string(),
+        surface: None,
+        commit_id: Some(applied["commitId"].as_str().expect("commit id").to_string()),
+        request_id: Some("undo-current-redo-title-only".to_string()),
+    };
+    narrative_extraction::narrative_extraction_undo_commit(&db, undo.clone()).expect("undo");
+    db.execute(
+        "INSERT INTO events (id, project_id, title, ordinal, version)
+         VALUES ('event-same-title', 'project-1', 'departure', 'Zz', 0)",
+        &[],
+        "run",
+    )
+    .expect("add a same-title Event at another order key");
+    let redo = UndoCommitPayload {
+        request_id: Some("redo-current-redo-title-only".to_string()),
+        ..undo
+    };
+
+    let error = narrative_extraction::narrative_extraction_redo_commit(&db, redo.clone())
+        .expect_err("the title alone must block Redo");
+    assert!(error
+        .to_string()
+        .starts_with("NEX_CHRONICLE_REDO_DUPLICATE_EVENT:"));
+
+    db.execute(
+        "DELETE FROM events WHERE id = 'event-same-title'",
+        &[],
+        "run",
+    )
+    .expect("remove the same-title Event");
+    narrative_extraction::narrative_extraction_redo_commit(&db, redo)
+        .expect("the rejected request left no receipt and can run again");
+    let restored: (String, String) = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT title, ordinal FROM events WHERE id = 'event-redo-title'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .expect("read the restored Event");
+    assert_eq!(restored.0, "Departure");
+    assert_ne!(restored.1, "Zz");
+}
+
 fn seed_historical_chronicle_revision(db: &Database, pair: &(String, String), payload: &Value) {
     let revision = format!("{}-historical-revision", pair.0);
     db.with_conn(|conn| {
@@ -5282,10 +5354,10 @@ fn chronicle_generic_revision_writers_reject_changed_removed_or_added_event_id()
 }
 
 #[test]
-fn chronicle_generic_revision_compares_event_ids_as_sqlite_text() {
+fn chronicle_generic_revision_rejects_an_event_id_type_change() {
     let db = migrated_db();
     let run_id = "run-rev-event-id-text";
-    let (proposal_id, mut revision_id) = seed_proposals(
+    let (proposal_id, revision_id) = seed_proposals(
         &db,
         run_id,
         "set-rev-event-id-text",
@@ -5293,24 +5365,29 @@ fn chronicle_generic_revision_compares_event_ids_as_sqlite_text() {
     )
     .pop()
     .unwrap();
-    for event_id in [json!(42), json!("42")] {
-        let revised = narrative_extraction::narrative_extraction_append_revision(
+    let revise = |event_id: serde_json::Value, expected: String| {
+        narrative_extraction::narrative_extraction_append_revision(
             &db,
             AppendRevisionPayload {
                 run_id: run_id.to_string(),
                 project_id: "project-1".to_string(),
                 proposal_id: proposal_id.clone(),
                 payload_json: json!({ "eventId": event_id, "title": "Revised" }),
-                expected_current_revision_id: revision_id,
+                expected_current_revision_id: expected,
                 created_by: None,
                 reconciliation_envelope: None,
                 inherit_reconciliation_envelope: None,
             },
         )
-        .expect("number 42 and text 42 name the same Event");
-        revision_id = revised["revisionId"].as_str().unwrap().to_string();
-    }
-    assert_eq!(count_revisions(&db, &proposal_id), 3);
+    };
+    let error = revise(json!(42), revision_id.clone())
+        .expect_err("the text and the number are looked up as different Events");
+    assert!(error
+        .to_string()
+        .starts_with("NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED:"));
+    assert_eq!(count_revisions(&db, &proposal_id), 1);
+    revise(json!("42"), revision_id).expect("the same text keeps the same Event");
+    assert_eq!(count_revisions(&db, &proposal_id), 2);
 }
 
 #[test]
