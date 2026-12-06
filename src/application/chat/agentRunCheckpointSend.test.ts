@@ -1,5 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import type { AgentRunCheckpointCut } from "@/../electron/shared/agentRunCheckpointWire";
+import { AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES } from "@/../electron/shared/agentRunLimits";
 import { checkpointAgentRun } from "@/lib/agentRunCheckpointApi";
 import { sendAgentRunCheckpoint } from "./agentRunCheckpointSend";
 
@@ -26,6 +27,12 @@ const entry = {
   sourceId: "scene",
   version: "4",
 } as const;
+const exposed = {
+  entryId: "項目",
+  entryVersion: 4,
+  released: false,
+  appliedPhases: [],
+};
 
 beforeEach(() => vi.clearAllMocks());
 
@@ -52,3 +59,68 @@ it("受理できる版は本文と一緒に送る", async () => {
     cut: withBasis,
   });
 });
+
+it.each([{ exposure: [] }, { exposure: [exposed] }])(
+  "版を先に落とし、収まる露出を本文と送る（%j）",
+  async ({ exposure }) => {
+    const body = {
+      ...cut,
+      content: "x".repeat(AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES - 2048),
+    };
+    const basis = ["場", "面"].map((char) => ({
+      ...entry,
+      sourceId: char.repeat(512),
+    }));
+    await sendAgentRunCheckpoint(scope, { ...body, basis, exposure });
+    expect(checkpointAgentRun).toHaveBeenCalledExactlyOnceWith({
+      ...scope,
+      cut: { ...body, exposure },
+    });
+  },
+);
+
+it("版を落としても byte 上限を超える露出は欄ごと省く", async () => {
+  const body = {
+    ...cut,
+    content: "x".repeat(AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES - 2048),
+  };
+  const exposure = ["場", "面"].map((char) => ({
+    ...exposed,
+    entryId: char.repeat(512),
+  }));
+  await sendAgentRunCheckpoint(scope, { ...body, basis: [entry], exposure });
+  expect(checkpointAgentRun).toHaveBeenCalledExactlyOnceWith({
+    ...scope,
+    cut: body,
+  });
+});
+
+it.each([
+  [
+    Array.from({ length: 4097 }, (_, i) => ({
+      ...exposed,
+      entryId: String(i),
+    })),
+  ],
+  [
+    [
+      {
+        ...exposed,
+        released: true,
+        appliedPhases: Array.from({ length: 513 }, (_, i) => ({
+          phaseId: String(i),
+          phaseVersion: 1,
+        })),
+      },
+    ],
+  ],
+])(
+  "項目か Phase の件数が上限を超える露出は欄ごと省く（%#）",
+  async (exposure) => {
+    await sendAgentRunCheckpoint(scope, { ...cut, exposure });
+    expect(checkpointAgentRun).toHaveBeenCalledExactlyOnceWith({
+      ...scope,
+      cut,
+    });
+  },
+);

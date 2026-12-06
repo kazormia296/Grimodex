@@ -781,7 +781,11 @@ function codexReadExecutor(name: CodexReadToolName): Executor {
         : CORE_CODEX_EXECUTORS
     )[name];
     try {
-      return await run(params);
+      return await run(
+        params,
+        context?.includeSourceBasis,
+        context?.includeSourceBasis,
+      );
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {
@@ -815,7 +819,11 @@ function codexEntryExecutor(): Executor {
           }).get_codex_entry
         : CORE_CODEX_ENTRY_EXECUTORS.get_codex_entry;
     try {
-      return await run(params, context?.includeSourceBasis);
+      return await run(
+        params,
+        context?.includeSourceBasis,
+        context?.includeSourceBasis,
+      );
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {

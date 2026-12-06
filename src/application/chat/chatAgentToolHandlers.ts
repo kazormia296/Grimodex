@@ -361,6 +361,7 @@ export function alreadyInjectedCodexEntryResult(
     content,
     summary: "Already injected (short-circuited)",
     tokensUsed: countTokens(JSON.stringify(content)),
+    ...(AGENT_RUN_NOTIFY_ENABLED ? { exposure: [] } : {}),
   };
 }
 

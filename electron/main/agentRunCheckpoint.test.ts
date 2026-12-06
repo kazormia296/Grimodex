@@ -140,16 +140,21 @@ const w1 = {
   conversation: [{ ...entry, results: [result] }, terminal],
 };
 
-it.each([false, true])(
-  "保存上限を超えた時は版だけ落とす（本文だけで超過: %s）",
-  (bodyTooLarge) => {
+it.each([
+  { bodyTooLarge: false, exposureTooLarge: false, empty: false },
+  { bodyTooLarge: false, exposureTooLarge: false, empty: true },
+  { bodyTooLarge: false, exposureTooLarge: true, empty: false },
+  { bodyTooLarge: true, exposureTooLarge: true, empty: false },
+])(
+  "保存上限を超えたときに版、露出の順に落とす（%j）",
+  ({ bodyTooLarge, exposureTooLarge, empty }) => {
     const checkpoint: AgentRunCheckpointV1 = {
       ...w0,
       phase: "batch",
       conversation: [entry],
     };
     const batch: AgentRunCheckpointBatch = {
-      tools: new Map([["tool", { name: "get_scene" }]]),
+      tools: new Map([["tool", { name: "get_codex_entry" }]]),
       totalCalls: 1,
       userQuestionCalls: 0,
     };
@@ -162,8 +167,15 @@ it.each([false, true])(
       tokensUsed: 5,
       content: "a".repeat(bodyTooLarge ? cap : cap - 2048),
     } as const;
+    const exposure = (empty ? [] : ["場", "面"]).map((char) => ({
+      entryId: char.repeat(exposureTooLarge ? 512 : 1),
+      entryVersion: 1,
+      released: false,
+      appliedPhases: [],
+    }));
     const cut = {
       ...withoutBasis,
+      exposure,
       basis: ["場", "面"].map((char) => ({
         sourceKind: "tree_node" as const,
         sourceId: char.repeat(512),
@@ -178,7 +190,7 @@ it.each([false, true])(
       expect(next).toBeDefined();
       const { kind: _kind, ...savedResult } = withoutBasis;
       expect(next?.checkpoint.conversation.at(-1)?.results).toStrictEqual([
-        savedResult,
+        exposureTooLarge ? savedResult : { ...savedResult, exposure },
       ]);
       expect(
         buildAgentRunCutCheckpoint(next!.checkpoint, batch, cut),
