@@ -514,3 +514,100 @@ describe("承認の待ちの解除", () => {
     warning.mockRestore();
   });
 });
+
+describe("interruptForProfile", () => {
+  it("旗が閉じていれば中断を依頼せず、Native も呼ばない", async () => {
+    const { backend, isEnabled, recorder, interruptForProfile } = fixture({
+      enabled: false,
+    });
+    const interruptAll = vi.spyOn(recorder, "interruptAll");
+    const result = interruptForProfile();
+    isEnabled.mockReturnValue(true);
+    await expect(result).resolves.toBeUndefined();
+    expect(interruptAll).not.toHaveBeenCalled();
+    for (const method of Object.values(backend)) {
+      expect(method).not.toHaveBeenCalled();
+    }
+  });
+
+  it("記録済みの回を profile_switched で中断し、承認の待ちを先に解く", async () => {
+    const waits = approvalWaits();
+    const { backend, interruptForProfile, warn } = await recordedFixture(waits);
+    await expect(interruptForProfile()).resolves.toBeUndefined();
+    expect(backend.agentRunInterrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reason: "profile_switched" }),
+    );
+    expect(waits.closeAll).toHaveBeenCalledTimes(1);
+    expect(waits.closeAll.mock.invocationCallOrder[0]).toBeLessThan(
+      backend.agentRunInterrupt.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("同時の呼びと forceStop の再呼びで、中断は一度だけ", async () => {
+    const { recorder, interruptForProfile, warn } = fixture();
+    const interruptAll = vi.spyOn(recorder, "interruptAll");
+    const result = interruptForProfile();
+    const concurrent = interruptForProfile();
+    await expect(result).resolves.toBeUndefined();
+    const retry = interruptForProfile();
+    await expect(retry).resolves.toBeUndefined();
+    expect(interruptAll.mock.calls).toEqual([["profile_switched"]]);
+    expect(concurrent).toBe(result);
+    expect(retry).toBe(result);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("未確定の中断を符号だけで記録する", async () => {
+    const { recorder, interruptForProfile, warn } = fixture();
+    vi.spyOn(recorder, "interruptAll").mockResolvedValue(["private-run"]);
+    await interruptForProfile();
+    expect(warn.mock.calls).toEqual([
+      ["AGENT_RUN_PROFILE_INTERRUPT_UNSETTLED"],
+    ]);
+  });
+
+  it("期限で返し、後着した失敗は処理して符号だけを記録する", async () => {
+    vi.useFakeTimers();
+    const { recorder, interruptForProfile, warn } = fixture({
+      shutdownDeadlineMs: 25,
+    });
+    let rejectInterrupt!: (error: Error) => void;
+    const interruptAll = vi.spyOn(recorder, "interruptAll").mockReturnValue(
+      new Promise<string[]>((_, reject) => {
+        rejectInterrupt = reject;
+      }),
+    );
+    const result = interruptForProfile();
+    await vi.advanceTimersByTimeAsync(24);
+    expect(warn).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(result).resolves.toBeUndefined();
+    rejectInterrupt(privateError);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(warn.mock.calls).toEqual([["AGENT_RUN_PROFILE_INTERRUPT_TIMEOUT"]]);
+    await expect(interruptForProfile()).resolves.toBeUndefined();
+    expect(interruptAll).toHaveBeenCalledTimes(1);
+  });
+
+  it("例外でも返し、符号だけを記録する", async () => {
+    const { recorder, interruptForProfile, warn } = fixture();
+    vi.spyOn(recorder, "interruptAll").mockImplementation(() => {
+      throw privateError;
+    });
+    await expect(interruptForProfile()).resolves.toBeUndefined();
+    expect(warn.mock.calls).toEqual([["AGENT_RUN_PROFILE_INTERRUPT_FAILED"]]);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
+  });
+
+  it("workspace 切替の受付停止中は、中断を断られても返し、符号だけを記録する", async () => {
+    const { recorder, interruptForProfile, warn } = fixture();
+    const lease = await recorder.beginSwitch("workspace_switched");
+    try {
+      await expect(interruptForProfile()).resolves.toBeUndefined();
+      expect(warn.mock.calls).toEqual([["AGENT_RUN_PROFILE_INTERRUPT_FAILED"]]);
+    } finally {
+      await lease.resume(false);
+    }
+  });
+});
