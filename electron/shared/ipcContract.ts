@@ -28,6 +28,17 @@ import {
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
 import {
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_CHANGED_EVENT,
+  AGENT_APPROVAL_GET_COMMAND,
+} from "./agentApprovalChannel.js";
+import type {
+  AgentApprovalAnswerResult,
+  AgentApprovalBeginResult,
+  AgentApprovalGetResult,
+} from "./agentApprovalWire.js";
+import {
   AGENT_RUN_CHECKPOINT_COMMAND,
   type AgentRunCheckpointResponse,
 } from "./agentRunCheckpointWire.js";
@@ -63,6 +74,7 @@ import { parseWorkspaceRestoreOutcome } from "./workspaceRestoreOutcome.js";
 
 export type IpcErrorCode =
   | "WORKSPACE_SWITCHING"
+  | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
   | "WORKSPACE_SAFE_MODE"
   | "NO_WORKSPACE_OPEN"
@@ -224,6 +236,13 @@ export function classifyKnownIpcError(
   };
   if (message.includes("WORKSPACE_SWITCHING")) {
     return { ...base, code: "WORKSPACE_SWITCHING", retryable: true };
+  }
+  if (message.includes("TIMELAPSE_APPEND_AUTHORITY_CHANGED")) {
+    return {
+      ...base,
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+      retryable: false,
+    };
   }
   // Held until restart: retrying cannot clear it, unlike a workspace switch.
   if (message.includes("WORKSPACE_QUARANTINED")) {
@@ -426,6 +445,7 @@ export function parseMastraAgentWriteCompletedEvent(
 }
 
 export const MAIN_EVENT_CHANNEL_ALLOWLIST = [
+  AGENT_APPROVAL_CHANGED_EVENT,
   MASTRA_AGENT_TURN_QUESTION_EVENT,
   MASTRA_AGENT_WRITE_COMPLETED_EVENT,
   // Mastra agent turn progress is a numeric / identifier-only main event.
@@ -902,6 +922,7 @@ export interface NapiBackendLike {
     projectId: string,
     sessionId: string,
     events: unknown,
+    expectedAuthorityInstanceId: string,
   ): Promise<string>;
   /** Optional so a stale native binding reports an explicit version-skew error. */
   timelapseGenesisBaselinesAppend?(
@@ -1706,6 +1727,20 @@ function requireString(args: CommandArgs, key: string, cmd: string): string {
   if (typeof value !== "string") {
     throw new Error(
       `invalid args \`${key}\` for command \`${cmd}\`: expected a string`,
+    );
+  }
+  return value;
+}
+
+function requireCanonicalPositiveDecimalString(
+  args: CommandArgs,
+  key: string,
+  cmd: string,
+): string {
+  const value = requireNonEmptyString(args, key, cmd);
+  if (!/^[1-9][0-9]*$/u.test(value)) {
+    throw new Error(
+      `invalid args \`${key}\` for command \`${cmd}\`: expected a canonical positive decimal integer`,
     );
   }
   return value;
@@ -10717,6 +10752,11 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           requireString(a, "projectId", "timelapse_append_batch"),
           requireString(a, "sessionId", "timelapse_append_batch"),
           requirePublicTimelapseAppendEvents(a, "timelapse_append_batch"),
+          requireCanonicalPositiveDecimalString(
+            a,
+            "expectedAuthorityInstanceId",
+            "timelapse_append_batch",
+          ),
         ),
       ),
   },
@@ -13842,6 +13882,15 @@ function restoreLintWireError(e: unknown): unknown {
  */
 export type ShellCommandHandlers = Readonly<
   Record<string, (args: CommandArgs) => Promise<unknown>> & {
+    [AGENT_APPROVAL_BEGIN_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalBeginResult>;
+    [AGENT_APPROVAL_ANSWER_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalAnswerResult>;
+    [AGENT_APPROVAL_GET_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalGetResult>;
     [AGENT_RUN_CHECKPOINT_COMMAND]?: (
       args: unknown,
     ) => Promise<AgentRunCheckpointResponse>;
@@ -13937,6 +13986,9 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   "agent_run_interrupted_content" satisfies AgentRunResumeCommand,
   "agent_run_close_after_preserve" satisfies AgentRunResumeCommand,
   "agent_run_resume" satisfies AgentRunResumeCommand,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
   // Mastra agent turn (MP-3b, DR-MP3-4): a start that settles when the turn
   // does, and its cancel. Both are Main-owned; the route is closed in every
   // product launch (`mastraAgentTurnGate.ts`) and never reaches Native.

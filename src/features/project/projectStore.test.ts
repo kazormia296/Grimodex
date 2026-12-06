@@ -223,6 +223,7 @@ describe("useProjectStore", () => {
 
       expect(backgroundH.initRecorderForProject).toHaveBeenCalledWith(
         PROJECT_ID,
+        "/same-workspace",
       );
       expect(backgroundH.startExternalWriteFeed).toHaveBeenCalledWith(
         PROJECT_ID,
@@ -245,6 +246,7 @@ describe("useProjectStore", () => {
 
       expect(backgroundH.initRecorderForProject).toHaveBeenCalledWith(
         PROJECT_ID,
+        "/new-workspace",
       );
       expect(backgroundH.startExternalWriteFeed).toHaveBeenCalledWith(
         PROJECT_ID,
@@ -368,6 +370,7 @@ describe("useProjectStore", () => {
       expect(backgroundH.setRecorderEnabled).toHaveBeenCalledWith(true);
       expect(backgroundH.initRecorderForProject).toHaveBeenCalledWith(
         PROJECT_ID,
+        "/workspace/project-store-test",
       );
     });
   });

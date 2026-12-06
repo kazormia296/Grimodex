@@ -465,6 +465,7 @@ describe("LinearSceneBlock: 本文消失ガード", () => {
             storage: "database",
           },
           writer: "editor-autosave",
+          unplacedBeatsDoc: "[]",
         },
       );
     });
@@ -748,6 +749,7 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
         storage: "database",
       },
       writer: "editor-autosave",
+      unplacedBeatsDoc: "[]",
     });
 
     unmount();
@@ -1292,14 +1294,14 @@ describe("LinearSceneBlock: 未配置ビートだけの変更", () => {
   const addBeat = (id = "beat-1") =>
     act(() => store().addBeat(SCENE_ID, beat(id)));
 
-  /** persistSceneBody と同じく、呼ばれた時点の置き場の値を「保存した値」にする。 */
+  /** persistSceneBody に渡った値を「保存した値」にする。 */
   let savedBeatsDocs: string[] = [];
 
   beforeEach(() => {
     store().resetForProject();
     savedBeatsDocs = [];
-    mockPersist.mockImplementation(async (sceneId: string) => {
-      savedBeatsDocs.push(JSON.stringify(store().getBeats(sceneId)));
+    mockPersist.mockImplementation(async (_sceneId, _doc, options) => {
+      savedBeatsDocs.push(options.unplacedBeatsDoc);
       return {
         placedBeatPreview: null,
         unplacedBeatPreview: null,
@@ -1680,9 +1682,7 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
           throw new Error(`scene content conflict: ${sceneId}`);
         }
         db.content = JSON.stringify(doc.toJSON());
-        db.unplacedBeatsDoc =
-          options.unplacedBeatsDoc ??
-          JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId));
+        db.unplacedBeatsDoc = options.unplacedBeatsDoc!;
         db.version += 1;
         return {
           placedBeatPreview: null,

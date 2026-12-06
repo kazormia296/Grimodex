@@ -51,7 +51,7 @@ import {
   isCurrentWorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import {
-  hasExternalEditConflictForId,
+  hasExternalEditConflictForCenterTab,
   hasExternalEditConflictForKind,
 } from "@/lib/externalEditConflictRegistry";
 import {
@@ -80,7 +80,7 @@ function activeEditorHasExternalConflict(): boolean {
     return hasExternalEditConflictForKind("tree", { includeLegacy: true });
   }
   return [tabs.activeTabId, tabs.secondaryActiveTabId].some(
-    (id) => id !== null && hasExternalEditConflictForId(id),
+    (id) => id !== null && hasExternalEditConflictForCenterTab(id),
   );
 }
 

@@ -16,6 +16,20 @@ export function beatToPlainText(beat: UnplacedBeat): string {
     .join("");
 }
 
+/**
+ * Grid の欄は文字だけを扱う。ルビを含むビートを書き換えると親文字と読みの両方が消えるので、
+ * Grid では編集させない（問 105）。以前の欄の block の中も見る。
+ */
+function containsRuby(nodes: unknown): boolean {
+  return (
+    Array.isArray(nodes) &&
+    nodes.some(
+      (node: { type?: string; content?: unknown } | null) =>
+        node?.type === "ruby" || containsRuby(node?.content),
+    )
+  );
+}
+
 async function hydrateIfEmpty(
   sceneId: string,
 ): Promise<{ beats: UnplacedBeat[]; writeSnapshot: GridBeatWriteSnapshot }> {
@@ -33,11 +47,16 @@ async function hydrateIfEmpty(
 export async function loadBeatTextByIndex(
   sceneId: string,
   index: number,
-): Promise<{ id: string; text: string } | null> {
+): Promise<{ id: string; text: string; hasRuby: boolean } | null> {
   const { beats } = await hydrateIfEmpty(sceneId);
-  const target = beats[index];
+  // 一覧の番号は、文字の無いビートを飛ばして数える（extractUnplacedBeatPreview）。
+  const target = beats.filter((beat) => beatToPlainText(beat).trim())[index];
   if (!target) return null;
-  return { id: target.id, text: beatToPlainText(target) };
+  return {
+    id: target.id,
+    text: beatToPlainText(target),
+    hasRuby: containsRuby(target.content),
+  };
 }
 
 /**
@@ -64,6 +83,9 @@ export async function editUnplacedBeatFromGrid(
     const target = prevBeats.find((b) => b.id === beatId);
     if (!target) {
       throw new Error(`Grid Beat edit target is unavailable: ${beatId}`);
+    }
+    if (containsRuby(target.content)) {
+      throw new Error(`Grid cannot edit a Beat with ruby: ${beatId}`);
     }
 
     if (!trimmed) {

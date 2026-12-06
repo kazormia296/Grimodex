@@ -94,6 +94,31 @@ export function patchBindCodexEntityPayload(
   return next;
 }
 
+/**
+ * 既存の項目に結んだ提案の結び先を、別の既存の項目へ選び直す（規則で結んだ提案の選び直し）。
+ * 表記・型・別名はそのまま。結び先の別名・要約の指定は、前の結び先へ足すものなので運ばない
+ * （規則で結んだ版も運んでいない）。既存の項目に結んでいない、または同じ結び先なら null。
+ */
+export function rebindBindCodexEntityPayload(
+  payload: BindCodexEntityPayload,
+  entityRef: string,
+): BindCodexEntityPayload | null {
+  if (
+    payload.binding.kind !== "bind-existing" ||
+    payload.binding.entityRef === entityRef
+  ) {
+    return null;
+  }
+  return {
+    ...payload,
+    binding: {
+      kind: "bind-existing",
+      entityRef,
+      enrichment: { aliasesToAdd: [], summary: { kind: "leave" } },
+    },
+  };
+}
+
 export function resolveBindCodexEntityPayload(
   proposal: BindCodexEntityProposal,
   resolution:

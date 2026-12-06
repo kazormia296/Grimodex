@@ -73,6 +73,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureBodyDeclarationTranslations(),
   },
   {
+    file: "features/editor/sceneMeta/sceneInterpretationTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/editor/sceneMeta/sceneInterpretationTranslations")
+      ).ensureSceneInterpretationTranslations(),
+  },
+  {
     file: "features/chat/outputTruncationTranslations.ts",
     install: async () =>
       (
@@ -80,11 +87,32 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureOutputTruncationTranslations(),
   },
   {
+    file: "features/codex/identityCorrection/learnedRulesTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/identityCorrection/learnedRulesTranslations")
+      ).ensureLearnedRulesTranslations(),
+  },
+  {
     file: "application/lifecycle/chatStopConfirmTranslations.ts",
     install: async () =>
       (
         await import("@/application/lifecycle/chatStopConfirmTranslations")
       ).ensureChatStopConfirmTranslations(),
+  },
+  {
+    file: "features/chat/components/agentApproval/agentApprovalTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chat/components/agentApproval/agentApprovalTranslations")
+      ).ensureAgentApprovalTranslations(),
+  },
+  {
+    file: "features/chat/components/messageStopReasonTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chat/components/messageStopReasonTranslations")
+      ).ensureMessageStopReasonTranslations(),
   },
 ];
 

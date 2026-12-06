@@ -198,6 +198,8 @@ describe("DetailsTab Phase preview", () => {
   afterEach(async () => {
     useExternalWriteStore.getState().clear();
     await flushAllAutoSaves().catch(() => {});
+    // 保存できなかった下書きは次の表示へ戻るので、試験どうしでは破棄する。
+    discardAllAutoSaves();
     useEditorSessionStore.getState().resetForProject();
   });
 

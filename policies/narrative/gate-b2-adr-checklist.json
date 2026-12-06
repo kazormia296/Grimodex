@@ -80,6 +80,11 @@
           "kind": "test",
           "path": "src-tauri/crates/grimodex-db/src/execute.rs",
           "name": "typed_project_delete_cascades_protected_rows_and_retains_ai_audit_events"
+        },
+        {
+          "kind": "test",
+          "path": "src-tauri/crates/grimodex-db/src/domain_writes_project_delete_tests.rs",
+          "name": "srd_z_project_delete_removes_only_the_target_and_preserves_trigger_sql"
         }
       ]
     },

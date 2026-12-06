@@ -18,9 +18,11 @@ import {
   rematchCodexRelationProposals,
   relationEndpointsReady,
 } from "./extraction/relationApplicability";
+import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { refreshEntityBindSafety } from "./extraction/entityBulkSafety";
 import {
   patchBindCodexEntityPayload,
+  rebindBindCodexEntityPayload,
   resolveBindCodexEntityPayload,
   type BindCodexEntityPayloadPatch,
 } from "./extraction/reviewEditPayload";
@@ -164,6 +166,22 @@ export interface CodexEntityReviewProposal {
    * 前の解析の読み取り（Native）から付け直す。
    */
   readonly carriedOver?: boolean;
+  /**
+   * 覚えた訂正の規則が変わった（Native の読み取り）。開き直しで付く。扱いは
+   * `isLearnedRuleChangeBlocked`。
+   */
+  readonly learnedRuleChanged?: boolean;
+  /**
+   * 同じ表記に、違う項目を指す覚えた規則が 2 つ以上当たり、規則を使わずに出している。
+   * 解析した直後は規則の読み取りの結果から、開き直した時は規則を読み直して付く。
+   * 表示だけで、承認は止めない。扱いは `isLearnedRuleConflictShown`。
+   */
+  readonly learnedRuleConflict?: boolean;
+  /**
+   * 今の版の結び先は、作者の訂正の規則で決まった（Native の読み取り。作者が結び先を選び直した版では
+   * 外れる）。解析した直後と開き直した時に付く。
+   */
+  readonly learnedRuleBound?: boolean;
 }
 
 export interface CodexRelationReviewProposal {
@@ -531,6 +549,8 @@ interface CodexStructureExtractionState {
       | { readonly kind: "create-new" }
       | { readonly kind: "bind-existing"; readonly entityRef: string },
   ) => void;
+  /** 規則で結んだ提案の結び先を、別の既存の項目へ選び直す（画面の反映。Native への保存は Api）。 */
+  rebindProposal: (proposalId: string, entityRef: string) => void;
   reviseProposalFields: (
     proposalId: string,
     patch: BindCodexEntityPayloadPatch,
@@ -875,13 +895,18 @@ export const useCodexStructureExtractionStore =
         proposalId,
         { ...current, status },
       );
+      const rematchedRelations = reevaluateRelationProposals(
+        projection,
+        projection.proposals,
+        relationProposals,
+      );
       set({
         projection: {
           ...projection,
-          relationProposals,
+          relationProposals: rematchedRelations,
           ...recount(
             projection.proposals,
-            relationProposals,
+            rematchedRelations,
             projection.baseDetailProposals,
             projection.phaseProposals,
           ),
@@ -936,6 +961,71 @@ export const useCodexStructureExtractionStore =
         carriedOver: false,
         safety: buildCodexEntityProposalSafetyFlags({
           bindingKind: nextProposal.payload.binding.kind,
+          typeStatus: nextProposal.payload.typeResolution.status,
+          evidenceMethods: current.evidence.map((item) => item.method),
+          hasExistingCandidates: false,
+          hasProperNameMention: current.safety.explicitProperName,
+          aliasesAllExplicit: current.safety.explicitAliasesOnly,
+          hasRelationDeps: !current.safety.noRelationDeps,
+        }),
+      });
+      const relationProposals = reevaluateRelationProposals(
+        projection,
+        proposals,
+        projection.relationProposals,
+      );
+      set({
+        projection: {
+          ...refreshEntityBindSafety({
+            ...projection,
+            proposals,
+            relationProposals,
+          }),
+          ...recount(
+            proposals,
+            relationProposals,
+            projection.baseDetailProposals,
+            projection.phaseProposals,
+          ),
+        },
+      });
+    },
+
+    rebindProposal: (proposalId, entityRef) => {
+      const projection = get().projection;
+      if (!projection) return;
+      const current = projection.proposals.find(
+        (proposal) => proposal.proposalId === proposalId,
+      );
+      if (!current || current.application) return;
+      const payload = rebindBindCodexEntityPayload(
+        current.proposal.payload,
+        entityRef,
+      );
+      if (!payload) return;
+      const nextProposal: BindCodexEntityProposal = {
+        ...current.proposal,
+        target: { kind: "existing", entityRef },
+        payload,
+      };
+      const proposals = replaceProposal(projection.proposals, proposalId, {
+        ...current,
+        proposal: nextProposal,
+        applicability: "applicable",
+        blockedReason: undefined,
+        revisionId: current.revisionId,
+        status: "unreviewed",
+        // 作者が選び直した版は、規則で結んだ版ではない。承認前へ戻すので、一括で通した印・
+        // 承認前へ戻された印・引き継いだ印は持ち越さない。
+        learnedRuleBound: false,
+        learnedRuleChanged: false,
+        learnedRuleConflict: false,
+        bulkApprovedExactBind: false,
+        staleBind: false,
+        staleBindCause: undefined,
+        carriedOver: false,
+        safety: buildCodexEntityProposalSafetyFlags({
+          bindingKind: "bind-existing",
           typeStatus: nextProposal.payload.typeResolution.status,
           evidenceMethods: current.evidence.map((item) => item.method),
           hasExistingCandidates: false,
@@ -1436,6 +1526,7 @@ export const useCodexStructureExtractionStore =
         if (
           proposal.applicability !== "applicable" ||
           proposal.status !== "unreviewed" ||
+          isLearnedRuleChangeBlocked(proposal) ||
           // 完全一致の結び付けは、今の Codex での再検査と Native の revision・decision・op の固定を
           // 通る bulkApproveSafeCodexStructureProposals だけが承認する（ここでは対象にしない）。
           !isSafeCreateNewForCodexEntityBulkApprove(proposal.safety)

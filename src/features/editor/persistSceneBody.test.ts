@@ -106,9 +106,6 @@ vi.mock("@/lib/debugLog", () => ({
 vi.mock("@/features/editor/charCountForBody", () => ({
   countSceneBodyChars: () => 42,
 }));
-vi.mock("@/features/editor/beat/unplacedBeatsStore", () => ({
-  useUnplacedBeatsStore: { getState: () => ({ getBeats: () => [] }) },
-}));
 // persistSceneBody はチェーン単位の内側で非チェーンの saveSceneContentInner を
 // 呼ぶ (公開 saveSceneContent だと自己 await デッドロック)。mock fn の名前は
 // 既存 assertion 互換のため h.saveSceneContent のまま。pendingSceneWrites は
@@ -243,10 +240,17 @@ vi.mock("@/lib/treeNodeMutationRegistry", () => ({
 
 import {
   _resetBodyMentionScanSchedulerForTests,
-  persistSceneBody,
+  persistSceneBody as persistSceneBodyWithBeats,
 } from "@/features/editor/persistSceneBody";
 import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+
+/** 未配置ビートを対象にしない試験は、空の列を渡す。 */
+const persistSceneBody = (
+  id: string,
+  doc: ProseMirrorNode,
+  options: Partial<Parameters<typeof persistSceneBodyWithBeats>[2]> = {},
+) => persistSceneBodyWithBeats(id, doc, { unplacedBeatsDoc: "[]", ...options });
 
 const DOC_JSON = { type: "doc", content: [] };
 const fakeDoc = { toJSON: () => DOC_JSON } as unknown as ProseMirrorNode;
@@ -316,6 +320,28 @@ describe("persistSceneBody — committed-body publication", () => {
 });
 
 describe("persistSceneBody — DB-native scene", () => {
+  it.each([
+    ["本文のあるビート", "展開の案", '["展開の案"]'],
+    ["空のビート", "", null],
+  ])(
+    "渡した未配置ビートを列の値のまま書き、preview を作る（%s）",
+    async (_name, text, preview) => {
+      h.state.electron = true;
+      const unplacedBeatsDoc = JSON.stringify([
+        { id: "beat-1", content: [{ type: "text", text }] },
+      ]);
+
+      await persistSceneBodyWithBeats("scene-1", fakeDoc, { unplacedBeatsDoc });
+
+      expect(h.saveSceneBodyBundle).toHaveBeenCalledWith(
+        expect.objectContaining({
+          unplacedBeatsDoc,
+          unplacedBeatPreview: preview,
+        }),
+      );
+    },
+  );
+
   it("serializes an Electron tree save once and returns that exact durable snapshot", async () => {
     h.state.electron = true;
     const toJSON = vi.fn(() => DOC_JSON);

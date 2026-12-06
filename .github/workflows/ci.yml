@@ -127,7 +127,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: inputs.canonical_profile == 'os-contracts'
         with:
           node-version: 22
@@ -217,7 +217,7 @@ jobs:
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         continue-on-error: true
         timeout-minutes: 2
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -378,7 +378,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -533,7 +533,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -579,7 +579,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -602,7 +602,7 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: 0.11.29
           manifest-file: https://raw.githubusercontent.com/astral-sh/versions/6f1d48626210958814d2d3e0f5af317e0fab41ac/v1/uv.ndjson
@@ -635,7 +635,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -688,7 +688,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -744,7 +744,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -794,7 +794,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -829,7 +829,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -1111,7 +1111,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -1128,7 +1128,7 @@ jobs:
         run: pnpm exec playwright install-deps chromium
 
       - name: Download shared native module and production Electron app
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-build-${{ github.run_id }}
           path: ${{ runner.temp }}/product-journey-build
@@ -1237,7 +1237,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.product-journey-impact.outputs.should_run == 'true'
         with:
           node-version: 22
@@ -1346,7 +1346,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -1444,7 +1444,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -1458,13 +1458,13 @@ jobs:
         run: pnpm exec playwright install-deps chromium
 
       - name: Download product journey build outputs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-build-${{ github.run_id }}
           path: ${{ runner.temp }}/product-journey-build
 
       - name: Download C2-ZC evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-c2zc-${{ github.run_id }}
           path: ${{ runner.temp }}/c2zc-evidence
@@ -1539,7 +1539,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -1547,19 +1547,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Download product journey build outputs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-build-${{ github.run_id }}
           path: ${{ runner.temp }}/product-journey-build
 
       - name: Download C2-ZC evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: electron-product-journeys-c2zc-${{ github.run_id }}
           path: ${{ runner.temp }}/c2zc-evidence
 
       - name: Download product journey shard results
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: electron-product-journeys-shard-*-${{ github.run_id }}
           path: ${{ env.GRIMODEX_PRODUCT_JOURNEY_ARTIFACT_DIR }}
@@ -1623,7 +1623,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -1662,10 +1662,11 @@ jobs:
           cargo test --locked --manifest-path src-tauri/Cargo.toml
           -p grimodex-db --test workspace_migration_supervisor
 
-      - name: Test the in-use check before a database upgrade on Windows
+      - name: Test the in-use checks before a database upgrade or restore on Windows
         run: >-
           cargo test --locked --manifest-path src-tauri/Cargo.toml
-          -p grimodex-db --lib live_db_watch
+          -p grimodex-db --lib --
+          live_db_watch restore_refuses_while damaged_live_database_and_its_wal
 
       - name: Test Safe Mode / restore-by-id smoke on Windows
         run: >-
@@ -1781,7 +1782,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
@@ -2270,7 +2271,7 @@ jobs:
         with:
           version: 10.33.0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm

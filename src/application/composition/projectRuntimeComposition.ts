@@ -29,7 +29,10 @@ async function initializeTimelapse({
 
   recorder.setRecorderEnabled(enabled);
   if (!isMutationCurrent()) return;
-  const bound = await recorder.initRecorderForProject(projectId);
+  const bound = await recorder.initRecorderForProject(
+    projectId,
+    expectedWorkspacePath,
+  );
   if (!isMutationCurrent()) return;
 
   if (!enabled || !bound) return;
