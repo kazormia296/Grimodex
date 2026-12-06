@@ -86,6 +86,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
         await import("@/application/lifecycle/chatStopConfirmTranslations")
       ).ensureChatStopConfirmTranslations(),
   },
+  {
+    file: "features/chat/components/agentApproval/agentApprovalTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chat/components/agentApproval/agentApprovalTranslations")
+      ).ensureAgentApprovalTranslations(),
+  },
 ];
 
 const SRC_ROOT = path.resolve(__dirname, "..");
