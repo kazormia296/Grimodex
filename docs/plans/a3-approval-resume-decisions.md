@@ -36,7 +36,7 @@
   1. Run が `interrupted`（中断の語は問わない。`interrupted` は終端でなく、承認の記録は残る）、route が legacy、`resumable=1`。
   2. pending の Interaction が 0 件か 1 件。1 件なら承認で、第 5 節の「出し直し」の行に当たる。
   3. checkpoint の局面が `batch` か `awaiting_response` で、`ledgerCoveredByCheckpoint`（5-3e）が真。`terminal`（応答だけで終わった）と `question`（Q10・5-3g）はここに含めない。
-  4. 台帳の全行が第 5 節の表で「再開できる」行に当たる。当たらない行が 1 つでもあれば `not_resumable`（I3）。
+  4. 台帳の全行が第 5 節の表で「再開できる」行に当たる。当たらない行が 1 つでもあれば `not_resumable`（I3）。**この判定は claim の前に決まる行だけで行う**（commit 証跡の照会は現在の owner に限られ、claim の前は読めない。第 12 節の DR-A3R-6）。
   5. 起点の user 行が保存済み。assistant 行は「無い」か「部分保存」（第 7 節）。**完全保存なら `not_resumable`**（今の「内容は会話に残っています」の帯のまま。DR-A3-31 の 7）。
   6. **5-3d の「記録がそろっている」の判定を通る。** 未対応の道具（`search_codex`・Chronicle の読み 4 本・`run_research`・Codex の作成更新の応答。A3 DR の 5-3d の「未対応」の項）を手前で呼んだ回や、表に無い道具を呼んだ回は、続けられない。この条件で、問 122・127 の「続ける」が実際に届く範囲が決まる（第 9 節の V7）。
 - 既存の gate（`checkGates`：provider・license・AI 方針・接続先の変化・鍵）はそのまま通す。「作者の Stop・権限が変わった回」を変えない（問 127 の範囲）。
@@ -48,26 +48,26 @@
 
 1. 作者が「続ける」を押す（4c、新しい操作 ID）。
 2. main が第 3 節の判定を通し、台帳を第 5 節の表で突き合わせる（`reconcileApprovalLedger`、純関数）。
-3. 通れば claim。pending があれば `waiting_approval`、無ければ `running`。通らなければ `not_resumable`（帯は破棄だけ）。
-4. 突き合わせの結果に従い、道具ごとに：カードの出し直し、固定の結果、commit 照会、止めて見せる、のどれか。
+3. 通れば claim。pending があれば `waiting_approval`、無ければ `running`。通らなければ `not_resumable`（帯は破棄だけ）。main は claim 後の状態として `waiting_approval` も受ける（第 12 節の DR-A3R-9）。
+4. 突き合わせの結果に従い、道具ごとに：カードの出し直し、固定の結果、止めて見せる、のどれか。**commit 照会はこの段では行わない**（claim の後の別の段。第 12 節の DR-A3R-6）。
 5. 作者の回答は Gate A の交換へ（I1）。承認なら capability が出て、loop が元の順で実行する。
 
 ## 5. 台帳と承認の突き合わせ（DR-A3R-2）
 
 道具 1 件ごとに、Interaction の状態を主に、capability と実行の状態を従に見る（capability は `not_issued → awaiting_approval → issued → consumed`、実行は `pending → committed／failed`）。順は checkpoint の最後の応答の順。**表の全行は `batch_resume` で届く**（pending が無い行では claim は `running`）。
 
-| Interaction                                     | capability／実行                                       | 動作                                                                                                       | 出典・理由                                                                                                                                 |
-| ----------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| なし                                            | `not_issued`／`pending`                                | 通常どおり実行へ（承認が要る道具は関門が新しく開く）。結果が checkpoint にある道具は実行しない             | 5-3b の `resume` の規則                                                                                                                    |
-| なし                                            | `awaiting_approval`／`pending`                         | 未実行の固定結果                                                                                           | DR-A2W-8 の末文                                                                                                                            |
-| なし                                            | `issued`・`consumed`                                   | 止めて見せる                                                                                               | 起きない形。I3                                                                                                                             |
-| `pending`                                       | `not_issued` か `awaiting_approval`／`pending`         | **カードの出し直し**（第 6 節）                                                                            | DR-A2W-4・8。`open_approval` は台帳の capability を動かさないので `not_issued` も起きる（承認の交換の多段の窓、DR-A3-26、A3 DR の 707 行） |
-| `pending`                                       | `issued`・`consumed`                                   | 止めて見せる                                                                                               | 承認の記録の前に許可は出ない。I3                                                                                                           |
-| `resolved`（approved）                          | `not_issued`・`awaiting_approval`・`issued`／`pending` | 未実行の固定結果。承認は再利用しない                                                                       | DR-A2W-8。I1                                                                                                                               |
-| `resolved`（approved）                          | `consumed`／`pending`                                  | main の commit 照会：commit 済みなら実行済みとして返す、無ければ未実行の固定結果、**不明なら止めて見せる** | DR-A3-6、DR-A2W-8、I4                                                                                                                      |
-| `resolved`（approved）                          | 実行が `committed`／`failed`                           | 台帳の状態から固定の結果（commit 済みは本文なしの「実行済み」、失敗は失敗）                                | DR-A3-6。checkpoint に結果が無い場合                                                                                                       |
-| `resolved`（rejected）・`superseded`・`expired` | `pending`                                              | その語の固定文を返す（実行していないことが決まっている）                                                   | DR-A3-15 の「落ちた後の再開」（A3 DR の 495–497 行）。文言は A2                                                                            |
-| 上のどれにも当たらない（`cancelled` を含む）    |                                                        | 止めて見せる                                                                                               | I3                                                                                                                                         |
+| Interaction                                     | capability／実行                                       | 動作                                                                                                                   | 出典・理由                                                                                                                                 |
+| ----------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| なし                                            | `not_issued`／`pending`                                | 通常どおり実行へ（承認が要る道具は関門が新しく開く）。結果が checkpoint にある道具は実行しない                         | 5-3b の `resume` の規則                                                                                                                    |
+| なし                                            | `awaiting_approval`／`pending`                         | 未実行の固定結果                                                                                                       | DR-A2W-8 の末文                                                                                                                            |
+| なし                                            | `issued`・`consumed`                                   | 止めて見せる                                                                                                           | 起きない形。I3                                                                                                                             |
+| `pending`                                       | `not_issued` か `awaiting_approval`／`pending`         | **カードの出し直し**（第 6 節）                                                                                        | DR-A2W-4・8。`open_approval` は台帳の capability を動かさないので `not_issued` も起きる（承認の交換の多段の窓、DR-A3-26、A3 DR の 707 行） |
+| `pending`                                       | `issued`・`consumed`                                   | 止めて見せる                                                                                                           | 承認の記録の前に許可は出ない。I3                                                                                                           |
+| `resolved`（approved）                          | `not_issued`・`awaiting_approval`・`issued`／`pending` | 未実行の固定結果。承認は再利用しない                                                                                   | DR-A2W-8。I1                                                                                                                               |
+| `resolved`（approved）                          | `consumed`／`pending`                                  | **止めて見せる**（claim の前は commit 証跡を読めない。claim 後の照会で「実行済み」「未実行」を分ける段は別、DR-A3R-6） | DR-A3-6、DR-A2W-8、I4                                                                                                                      |
+| `resolved`（approved）                          | 実行が `committed`／`failed`                           | 台帳の状態から固定の結果（commit 済みは本文なしの「実行済み」、失敗は失敗）                                            | DR-A3-6。checkpoint に結果が無い場合                                                                                                       |
+| `resolved`（rejected）・`superseded`・`expired` | `pending`                                              | その語の固定文を返す（実行していないことが決まっている）                                                               | DR-A3-15 の「落ちた後の再開」（A3 DR の 495–497 行）。文言は A2                                                                            |
+| 上のどれにも当たらない（`cancelled` を含む）    |                                                        | 止めて見せる                                                                                                           | I3                                                                                                                                         |
 
 **DR-A3-26（A3 DR の 707 行）との読み替え（DR-A3R-3）。** 707 行の「承認が完了していない台帳は、実行せずに承認を出し直す」は、`resolved` の行にも当たる読みだった。DR-A2W-8（承認の記録の後、使用の記録の前は未実行の固定結果）を採り、707 行の「出し直す」は **Interaction が `pending` の行にだけ**当てる。理由：`resolved` の行を出し直すと保存した承認の再利用に近づく（I1）。作者が承認していたのに、AI が提案し直すまで何も起きない見え方（「もう一度聞かれる」）は、V2 として利用者が確認済み（問 137、残る制限として公開の説明に書く）。
 
@@ -110,18 +110,23 @@
 
 ## 8. 継ぎ目と PR の分け方
 
-| 順  | 内容                                                                                                                                                                          | 担当                   | 備考                                     |
-| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | ---------------------------------------- |
-| 1   | この DR（docs だけ）                                                                                                                                                          | Mastra                 | 先に SessionTasks・Pub-G Gap・統合へ送る |
-| 2   | Native：`assistant_partial` の足しと `assistant_message_complete` の狭め（Rust と試験）、TS の R2・R5（`agentRunInterrupted.ts`・5-4b-2 の reader）、実 Native の spec の足し | Mastra                 | 印の無い行の意味は変えない               |
-| 3   | 5-3d の判定の入口、5-3e（`ledgerCoveredByCheckpoint` の呼び手、計数の下限）、第 3 段の adopt（台帳から道具名・計数の下限を作り直す）                                          | Mastra                 | ④の前提。claim の前の突き合わせ          |
-| 4   | main：`batch_resume` の分類、`reconcileApprovalLedger`（第 5 節の表を総当たりで試験）、`resumeKind` の wire                                                                   | Mastra                 | wire の語の足しは統合へ                  |
-| 5   | 待ちの結び直しとカードの作り直し（第 6 節の `opened`／`superseded`／`unavailable`）                                                                                           | SessionTasks           | 実 main の往復は第 3 段                  |
-| 6   | `validAssistant` の緩和、`resuming` の印の書き込み・破棄時の除去、最終の保存で metadata を置き換える、loop の再開の結果の受け取り                                             | Pub-G Gap              | PR-2b。#1529 の後                        |
-| 7   | 実 Native の往復の spec：中断（承認 pending）→ claim → 出し直し → 回答 → capability → 実行が 1 回                                                                             | Mastra と SessionTasks | 旗は閉じたまま。実機は旗の前             |
+実装前の調査（Codex の read-only、2026-12-07。第 12 節）で、当初の 3・4 を次のとおり組み直した。順は依存の順。
 
-- 起動時 JS（renderer の gzip）は、2・3・4 では増えない（main と Native）。6 は Pub-G Gap の PR で、遅延読み込みの chunk に置く。
-- main.cjs の byte は、4 で純関数と分類を足す分だけ増える。実装の PR ごとに前後を測って書く。
+| 順  | 内容                                                                                                                                                                                                            | 担当                   | 備考                                                                                         |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------- |
+| 1   | この DR（docs だけ）                                                                                                                                                                                            | Mastra                 | #1534 で merge 済み                                                                          |
+| 2   | Native：`assistant_partial` の足しと `assistant_message_complete` の狭め、TS の R2・R4・R5、実 Native の spec                                                                                                   | Mastra                 | #1537。帯は部分保存の回を claim と同じ判定にそろえる                                         |
+| 3   | **判定の準備（5-3d／5-3e）**：`ledgerCoveredByCheckpoint` の呼び手、claim 時の計数の下限（結果がそろった応答の `tool_use` 合計 ≤ `totalCalls + userQuestionCalls`）、注入の判定の入口（欠落は「判定できない」） | Mastra                 | 第 12 節の DR-A3R-7・8。`agentRunCheckpoint`・`agentRunInterrupted`・`agentRunResume` と試験 |
+| 4   | **wire の先行：`resumeKind` の型と検証だけ**（main は当面 `before_response` か `null` だけを返す）、renderer の fixture（`exactKeys` に依存する試験）                                                           | Mastra                 | Pub-G Gap の PR-2b がこの型を待つ。renderer の gzip を前後で測る（第 12 節の DR-A3R-10）     |
+| 5   | **第 3 段の adopt**：台帳から道具名・計数の下限・応答を作り直す、`waiting_approval` の受理、`hasResponseAudit` の置き換え（DR-A3R-7・9）、claim の世代の扱い（V8 の回答の後）                                   | Mastra                 | `agentRunRecorder`・`agentRunResume`・`agentRunCheckpoint`。3 に依存                         |
+| 6   | **突き合わせ**：Interaction の読み、`reconcileApprovalLedger`（第 5 節の表を、道具の種別の軸を足して総当たり。commit 照会は含めない）                                                                           | Mastra                 | 3・5 に依存                                                                                  |
+| 7   | **両入口の接続**：`classify` と `beforeResponse` に `batch_resume` を足し、`resumeKind` を `batch_resume` まで返す                                                                                              | Mastra                 | 4・6 に依存                                                                                  |
+| 8   | 待ちの結び直しとカードの作り直し（第 6 節の `opened`／`superseded`／`unavailable`）                                                                                                                             | SessionTasks           | 実 main の往復は第 3 段                                                                      |
+| 9   | `validAssistant` の緩和、`resuming` の印の書き込み・破棄時の除去、最終の保存で metadata を置き換える、loop の再開の結果の受け取り                                                                               | Pub-G Gap              | PR-2b。4 の型の後                                                                            |
+| 10  | 実 Native の往復の spec：中断（承認 pending）→ claim → 出し直し → 回答 → capability → 実行が 1 回                                                                                                               | Mastra と SessionTasks | 旗は閉じたまま。実機は旗の前                                                                 |
+
+- 起動時 JS（renderer の gzip）：2・3・5・6・7 は main と Native なので増えない。**4 は `agentRunResumeWire.ts`（`electron/shared`）を変えるが、renderer（`src/lib/agentRunResumeApi.ts`・`src/lib/tauri.ts`・`ipcQueue.ts`・`src/application/chat/*`）も import しているので増えうる。** 前後を測り、余りが 500 を切るなら先に統合へ相談する（第 12 節の DR-A3R-10）。9 は Pub-G Gap の PR で、遅延読み込みの chunk に置く。
+- main.cjs の byte は、3・5・6・7 で純関数と分類を足す分だけ増える。実装の PR ごとに前後を測って書く。
 - GDX-PRECHECK-001：新しい送信先・保存範囲の拡大・閾値の変更は無い。記録は既存の `agent_runs`・`agent_run_interactions` の範囲で、`assistant_partial` は既存の行を読む欄の足しだけ。A3 は NIR-1 の委任の外。wire の語の足し（`resumeKind`）は main と renderer の間の内部の語で、送信先・保存範囲・認可を広げず、技術判断として統合が了承した（2026-12-07）。画面に見える点は V0〜V6 が確認済み。
 
 ## 9. 画面に見える点（V0〜V6 は確認済み、V7 は測定）
@@ -135,11 +140,13 @@
 - **V4 出し直したカードの期限は、新しい 30 分（確認済み）。** 前のカードの満了は引き継がない。
 - **V5 止まってからの期間に上限は置かない（確認済み）。** 止まった回が残っている限り続けられる。古さによる事故は、対象の版の照合ともう一度の承認で防ぐ。
 - **V6 同じ会話に別の動いている回がある時は、続けられない（確認済み）。** 「続ける」は押せず、「別の回が実行中のため続けられません。終わってから続けられます」と出す（claim は `AGENT_RUN_ACTIVE_SESSION_EXISTS` で拒まれる。帯の文言は 4c が持つ）。
+- **V8 一度続けた回が再び止まった時に、また続けられるか（未確認。統合経由で伺う）。** 注入の保存値に claim の世代が無く、続けた回（adopt 済み）は注入を送らないので、そのままでは 2 回目の中断で注入の到着を確かめられず続けられない。何度でも続けられるようにするには、続けた回の注入の到着に claim の世代を記録し、adopt した回の通知を許す別の PR が要る。V4（再び満了すれば同じ形でもう一度中断する）と問 127 の「両方できるように作る」に関わる。第 12 節の DR-A3R-8。下書きは `handoff/a3-resume-twice-user-question-20261207.md`。
 - **V7 続けられない回の範囲。** 承認待ちで止まった回でも、手前で `search_codex` などの未対応の道具を呼んでいた回は続けられない（第 3 節の 6）。書き換えの前に `search_codex` を呼ぶ回は多いので、「続ける」が届く範囲が狭い恐れがある。旗の前に、合成会話の代表的な書き換えの回で、未対応の道具が手前にある割合を測り、狭ければ 5-3d の対応の優先順位を統合と決める。
 
 ## 10. 試験の合格条件（実装の PR で満たす）
 
 - 第 5 節の表の全行（Interaction の 7 状態〔なし・`pending`・approved・rejected・`superseded`・`expired`・`cancelled`〕×capability の 4 状態×実行の 3 状態の直積）を `reconcileApprovalLedger` の試験で総当たりにし、表に無い組が「止めて見せる」になる。
+- `reconcileApprovalLedger` の総当たりに、**道具の種別の軸**を足す（台帳に載る書き換え 14 種・`propose_scene_body`・`ask_user`・画面状態の道具〔`run_app_command`・`apply_layout_preset`〕・読み取りの道具。第 12 節の DR-A3R-9）。
 - `batch_resume` の分類：第 3 節の 1〜6 の各条件を 1 つずつ外した時に `not_resumable` になる（変異で確かめる）。
 - 実 Native：中断（承認 pending）→ claim → `waiting_approval` → 出し直し → 回答 → 承認 → 実行が 1 回。古い owner のカードへの回答は拒まれる。製品の記録器を通した回で `resumable` が 1 のまま残る。
 - `assistant_partial`：満了の印・`resuming`・印なし・metadata が JSON でない・assistant 行なしの 5 通りを実 Native で。印の無い行の `assistant_message_complete` の値は変わらない。部分保存の行の `finalizing` の回収が終端にならない（R1）。
@@ -151,4 +158,40 @@
 - `updateToolCall` による capability の更新と `open_approval` の順（第 5 節の `pending`／`not_issued` の窓を実 main で再現できるか）。
 - 台帳の `committed`／`failed` で checkpoint に結果が無い行を、固定の結果にする文言の持ち主（A2 と相談）。
 - 問 118・122・125 の回答の原文との照合。この起案で読んだのは問 127 だけ。
+- 第 12 節の調査は静的な読み取りで、クラッシュ注入・実機の再々開は実行していない（旗は閉じている）。DR-A3R-7 の不変条件は、第 10 節の実 Native の spec で（監査だけが先行した回・研究の子の監査・台帳追記の失敗の 3 つを）確かめる。
 - 第 3 節の 6 の入口で足りない道具が見つかれば、V7 の測定の結果と一緒に統合へ知らせる（5-3d の 4 本は merge 済み）。
+
+## 12. 追補（2026-12-07）：実装前の調査で分かったこと（DR-A3R-6〜10）
+
+advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`codex-jobs/a3-5-3e-survey.out.md`・`a3-batch-resume-facts.out.md`。静的な読み取りで、試験は未実行）で、第 3・4・5・8 節を直した。判断の ID と根拠は次のとおり。
+
+### DR-A3R-6 commit 照会は claim の後の別の段（この段では「止めて見せる」）
+
+- 事実：`agent_run_read_tool_commit_evidence`（N-API）は owner に**現在の process の owner**を使い、`read_tool_commit_evidence`（`commit_evidence.rs:90–129`）は `execution_owner = ?` で行を絞る。再起動の後に他 owner の中断回を claim の前に読むと、常に `unknown` になる。
+- 決定：台帳の `consumed`／`pending`（承認済み・使用済みで書込みの結果が不明）の行は、この段では**claim の前に決まる行として「止めて見せる」**（V1 の文言。利用者が確認済み）。commit 照会で「実行済み」「未実行」を分ける段は、claim の後・loop の再開の前の別の PR とする。その段で `unknown` だった時の出口（再び中断し、「続ける」が二度と出ない印）は、既存の `notResumableReason` の語（`checkpoint_write_failed`・`ledger_write_failed`・`hidden_source_read`・`route_unsupported`・`restored_from_copy`）では表せないので、**語の追加（wire・DB の語彙）として統合へ伝えてから**実装する。
+- 影響：旗の前の一覧の「問 127 (c)」の範囲で、この窓（使用の記録の後・実行の記録の前）の回は破棄だけになる。窓は狭い（書込みの commit から台帳の `committed` までの間に落ちた時だけ）。
+- `propose_scene_body` は `writer()` の照会対象外（`commit_evidence.rs`）で、承認カードの対象 14 種にも含まれないが、main の capability は必要で、`consumed` の後に `prose_staging` に提案行を書く。`consumed`／`pending` の行は、照会の段が入っても「照会対象外」として「止めて見せる」。
+
+### DR-A3R-7 監査 ID の守りの置き換え（`batch_resume` だけ。`before_response` は変えない）
+
+- 事実：`hasResponseAudit`（`agentRunResume.ts`）は、監査 ID（`audit_execution_ids`）が 1 件でもあれば応答前の再開を拒む。台帳のある回は必ず監査があるので、`batch_resume` ではこの守りを外す。代わりに「監査の件数と checkpoint の応答数の一致」を不変条件にすることは**できない**。反例：(1) 監査 ID の commit の後・checkpoint の commit の前に落ちると、監査だけが先行する。(2) 台帳の追記が失敗すると監査 ID もロールバックされるのに、`ledger_write_failed` を付けて応答の checkpoint は書かれる。(3) **クラッシュ不要**：研究サブエージェントの応答は監査 ID だけを足す（既存の試験が、監査 2 件〔親・子〕・checkpoint の応答 1 件を期待している。`agentRunRecorder.pipeline.spec.ts`）。
+- 決定：`batch_resume` の不変条件は、**台帳と checkpoint の被覆**で置く。(a) `ledgerCoveredByCheckpoint` が真（台帳の `executionId` が全て checkpoint の応答に記録され、最後より前の応答の各 `tool_use` に結果がある）。(b) 台帳に無い監査 ID は許す（本文だけの応答・研究の子の応答。再実行しても副作用が無く、費用だけが再発生する）。(c) 有効な `tool_use` を含む応答の監査 ID は、同じ transaction で台帳の行も書かれる（`agent_runs.rs`）ので、checkpoint に無い台帳の `executionId` があれば (a) が偽になって止まる。
+- 試験：第 10 節の実 Native の spec に、監査だけが先行した回・研究の子の監査がある回・台帳の追記が失敗した回を足す。
+
+### DR-A3R-8 注入の到着と、一度続けた回の再中断（V8）
+
+- 事実：注入の保存値（`checkpoint.injection` の `{items, unrecorded}`）に claim の世代（Run の version・step・応答の番号・到着順）は無く、`operationId` も残らない（`agentRunCheckpoint.ts:229`）。続けた回（adopt 済み）は注入の通知を送らない（`agentRunNotifier.ts:316`。A3 DR の 1098・1112 行）。
+- 帰結：A3 DR の 5-3e の前提（「claim で main だけが立てる印を足してから判定する」）は、印をメモリだけに持つと、claim の commit の後・印の書込みの前に落ちた時に閉じる側（判定できない）へ倒れない。印を保存するには保存の形（checkpoint の注入の各到着に claim の世代）を足す必要がある。また、続けた回が再び止まった時に、続けた後の注入の到着を確かめられないので、そのままでは**2 回目の再開は出ない**。
+- 決定：(1) 第 3 節の条件 6 の注入の判定は、到着を確かめられない回を「判定できない」（続けられない）側に倒す（安全側）。(2) 一度続けた回を何度でも続けられるようにするかは画面に見える動きなので V8 として統合経由で伺う（下書き：`handoff/a3-resume-twice-user-question-20261207.md`）。何度でも続ける場合は、注入の各到着に claim の世代（claim の後の Run の version）を記録し、adopt した回の通知を許す別の PR を、第 8 節の 5 の中で組む（保存の形の足しなので統合へ伝える）。回答が出るまでは、第 8 節の 5 は「1 回だけ」の形で実装でき、V8 で「何度でも」が選ばれた時に足す。
+
+### DR-A3R-9 claim 後の状態と、道具の種別
+
+- 事実：Native の claim は、pending の承認があれば Run を `waiting_approval` にする（`agent_runs.rs:1280–1300`）が、main の再開（`agentRunResume.ts` の claim 後の検査）は `running` だけを受け、未 adopt なら中断に戻す。
+- 決定：`batch_resume` の claim は `waiting_approval` も受ける。adopt が済んでから、SessionTasks の結び直し（第 6 節）でカードを開く。adopt に失敗した時の戻し先は、既存の `interruptClaim` とする。Native の `interrupt_run` は `waiting_approval` からも中断へ移せる（`agent_runs.rs` の状態集合）。TS の `interruptClaim` が同じ口を通ることは、第 8 節の 5 の試験で確かめる（未確認）。`hasResponseAudit` の claim 前後の 2 か所は DR-A3R-7 の被覆の判定に置き換える。
+- 道具の種別（第 5 節の表の 1 行目「Interaction なし・`not_issued`・`pending` は通常どおり実行へ」の前提）：台帳に載る書き換え 14 種は、書込みの前に capability の発行と `consumed` を必ず通る（`ipc.ts`・`agentLedgerSettle.ts`。`not_issued`／`awaiting_approval` のまま作品の本文・項目を書く経路は見つからなかった）。通らない道具は `ask_user`（質問の表示。checkpoint の `question`）、画面状態の道具（`run_app_command` のパネル切替・`apply_layout_preset`。レイアウトの設定を保存する）、読み取りの道具で、台帳の行は `not_issued`／`pending` のまま実行が起きうる。これらの再実行は作者の作品の本文・項目を書き換えないので、「通常どおり実行」でよい（画面状態の道具は冪等。質問は Q10 に従って再表示する）。ただし**道具の種別の軸を第 10 節の総当たりに足す**。
+- 未確認：`create_codex_entry`・`create_snippet` は、grant を受けた後・消費の前に、出典用の空の assistant 行を別経路で予約する。再実行が同じ行を更新するか（`replaceReservedAssistant`）は、第 8 節の 6 の試験で確かめる。`apply_layout_preset` がゴミ箱パネルを新規に mount し、パネルの effect が期限切れの行を削除する別 IPC を走らせうる（調査の推測）。保持期限の規則の範囲内の動きで、④の安全の範囲外だが、画面状態の道具の再実行で起きうるので、第 8 節の 6 の試験で確かめる。
+
+### DR-A3R-10 wire の先行と起動時 JS
+
+- Pub-G Gap の PR-2b が待つのは `resumeKind` の型だけなので、型と検証（`isStatusResult` の `exactKeys`、`waitingFor` の条件の緩め方、renderer の fixture）だけを先に 1 本で出す（第 8 節の 4）。main は当面 `before_response` か `null` だけを返し、`batch_resume` は 7 で返す。
+- `agentRunResumeWire.ts` は renderer も import する（`src/lib/agentRunResumeApi.ts`・`src/lib/tauri.ts`・`src/lib/ipcQueue.ts`・`src/application/chat/*`）ので、第 8 節の「増えない」は誤りだった。renderer の試験が `exactKeys` に依存する fixture（`chatAgentResumeStoreActions`・`agentRunInterruptionEntry`・`ChatPanel.interruption`・`ChatHistoryCut`）を持つので、同じ PR で直す。起動時 JS の余りは僅少（2026-12-04 の問 94 の緩和〔#1454〕の後の上限は gzip 1,236,703。余りは PR の時点の master で測り直す）なので、前後を測って PR に書き、余りが 500 を切るなら先に統合へ相談する。
