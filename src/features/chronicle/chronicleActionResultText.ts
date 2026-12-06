@@ -5,6 +5,7 @@ import type { ChronicleProposalActionResult } from "./extraction/chroniclePropos
 
 const translations = {
   ja: {
+    busy: "別の操作が進行中です。終わってからもう一度押してください。",
     sceneSeparator: "、",
     applied: "年表に取り込みました",
     "already-applied": "すでに年表に入っています",
@@ -80,6 +81,7 @@ const translations = {
     },
   },
   en: {
+    busy: "Another operation is in progress. Try again when it finishes.",
     sceneSeparator: ", ",
     applied: "Added to the timeline.",
     "already-applied": "Already in the timeline.",

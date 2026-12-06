@@ -1,9 +1,6 @@
 import { useTranslation } from "react-i18next";
 import type { ChronicleBatchApplyResult } from "./chronicleBatchApply";
-import {
-  chronicleActionResultText,
-  chronicleBatchApplyResultText,
-} from "./chronicleActionResultText";
+import { chronicleBatchApplyResultText } from "./chronicleActionResultText";
 
 export type ChronicleBatchStatus =
   | { kind: "approving" | "checking" | "scanStopped" | "scanFailed" }
@@ -18,7 +15,6 @@ interface ChronicleBatchApplyStatusProps {
   readonly status: ChronicleBatchStatus | null;
   readonly stopping: boolean;
   readonly onStop: () => void;
-  readonly sceneTitleOf?: (id: string) => string | null;
 }
 
 const PREFIX = "chronicle.actionResult.batch";
@@ -27,7 +23,6 @@ export function ChronicleBatchApplyStatus({
   status,
   stopping,
   onStop,
-  sceneTitleOf,
 }: ChronicleBatchApplyStatusProps) {
   const { t } = useTranslation();
   const canStop = status?.kind === "checking" || status?.kind === "progress";
@@ -67,23 +62,6 @@ export function ChronicleBatchApplyStatus({
         >
           {t(`${PREFIX}.stop`)}
         </button>
-      )}
-      {status?.kind === "done" && status.result.counts.failed > 0 && (
-        <ul className="max-h-28 space-y-1 overflow-y-auto">
-          {status.result.items.map(({ ref, result }) =>
-            result.kind === "failed" ? (
-              <li key={ref.proposalId}>
-                {chronicleActionResultText(
-                  t,
-                  result,
-                  result.changedSceneIds.flatMap(
-                    (id) => sceneTitleOf?.(id) || [],
-                  ),
-                )}
-              </li>
-            ) : null,
-          )}
-        </ul>
       )}
     </div>
   );

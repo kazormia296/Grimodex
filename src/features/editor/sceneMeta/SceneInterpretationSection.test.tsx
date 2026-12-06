@@ -35,6 +35,7 @@ const decide = vi.fn();
 const apply = vi.fn();
 const readApplyOrder = vi.fn();
 const resolveDuplicate = vi.fn();
+const refreshReview = vi.fn();
 
 vi.mock(
   "@/application/narrative-extraction/nativeApi",
@@ -48,6 +49,9 @@ vi.mock(
 );
 vi.mock("@/features/chronicle/chronicleReapproveAll", () => ({
   reapproveInChunks: (...args: unknown[]) => reapprove(...args),
+}));
+vi.mock("@/features/chronicle/chronicleExtractionApi", () => ({
+  refreshChronicleReview: (...args: unknown[]) => refreshReview(...args),
 }));
 vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
   approveAndApplyChronicleProposal: (...args: unknown[]) => approve(...args),
@@ -122,6 +126,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
+  useChronicleExtractionStore.getState().clearProjection();
   publishCurrentProjectId(null);
   await i18next.changeLanguage("ja");
 });
@@ -183,6 +188,12 @@ describe("Scene interpretation batch import", () => {
   });
   const p1Applied = { ...p1, chronicleState: "applied" } as const;
   const props = { projectId: "proj", sceneId: "s1", sceneTitleOf };
+  const applyFailure = {
+    ...failed,
+    stage: "apply",
+    approvalRecorded: true,
+    retry: "apply-only",
+  } as const;
 
   beforeEach(() => {
     readApplyOrder.mockResolvedValue({
@@ -194,6 +205,186 @@ describe("Scene interpretation batch import", () => {
       ]),
     });
   });
+
+  it.each(["card", "reapprove", "batch"] as const)(
+    "refreshes only the affected dialog Run after a scene %s write",
+    async (operation) => {
+      const label =
+        operation === "card"
+          ? "承認して年表に入れる"
+          : "承認済みをまとめて年表に入れる";
+      const row =
+        operation === "card"
+          ? item()
+          : operation === "batch"
+            ? p1
+            : item({
+                rejectedBy: "event-removed",
+                reapproval: { available: true, reason: null },
+              });
+      list.mockResolvedValue(page([row]));
+      approve.mockResolvedValue(imported);
+      reapprove.mockRejectedValue(new Error("write rejected"));
+      apply.mockResolvedValue({
+        ...applyFailure,
+        applied: "unknown",
+        retry: "reload",
+      });
+      refreshReview.mockResolvedValue("superseded");
+      for (const scope of [
+        null,
+        { projectId: "other", runId: "run1" },
+        { projectId: "proj", runId: "other" },
+        { projectId: "proj", runId: "run1" },
+      ]) {
+        if (scope)
+          useChronicleExtractionStore.getState().setProjection({
+            ...scope,
+            workspacePath: null,
+            openRevision: null,
+            proposalSetId: "set1",
+            status: "completed",
+            coverage: {},
+            taskCounts: {
+              queued: 0,
+              running: 0,
+              completed: 1,
+              failed: 0,
+              cancelled: 0,
+            },
+            proposals: [],
+          });
+        list.mockClear();
+        refreshReview.mockClear();
+        const view = renderSection();
+        await openSection();
+        await card();
+        fireEvent.click(
+          operation === "reapprove"
+            ? screen.getByTestId("scene-interpretation-reapprove")
+            : screen.getByRole("button", { name: label }),
+        );
+        await waitFor(() =>
+          expect(list).toHaveBeenCalledTimes(operation === "batch" ? 3 : 2),
+        );
+        expect(refreshReview).toHaveBeenCalledTimes(
+          scope?.projectId === "proj" && scope.runId === "run1" ? 1 : 0,
+        );
+        view.unmount();
+      }
+    },
+  );
+
+  it("shows each batch outcome on the corresponding scene card and does not resend an unconfirmed import", async () => {
+    const outcomes = [
+      {
+        result: { ...duplicate, origin: "apply", approvalRecorded: true },
+        message: "承認済み・取り込み待ちです",
+        buttons: ["別の出来事として入れる", "同じものとして入れない", "保留"],
+      },
+      {
+        result: applyFailure,
+        message: "年表に入れられませんでした",
+        buttons: ["取り込みだけやり直す"],
+      },
+      {
+        result: {
+          kind: "approved-not-applied",
+          ref: bound,
+          reason: "review-only",
+          approvalRecorded: true,
+          applied: false,
+        },
+        message: "承認済み・年表への取り込みは設定で止まっています",
+        buttons: ["年表に入れる"],
+      },
+      {
+        result: { ...applyFailure, applied: "unknown", retry: "reload" },
+        message: "取り込みを確認できません",
+        buttons: ["再読み込み"],
+      },
+      {
+        result: { kind: "stale", ref: bound },
+        message: "この提案の状態が変わりました",
+        buttons: ["再読み込み"],
+      },
+    ] satisfies {
+      result: ChronicleProposalActionResult;
+      message: string;
+      buttons: string[];
+    }[];
+    const rows = outcomes.map((_, index) =>
+      item({
+        reviewState: "approved",
+        proposalId: `p${index}`,
+        title: `提案 ${index}`,
+      }),
+    );
+    const indices = new Map(
+      rows.map(({ proposalId }, index) => [proposalId, index]),
+    );
+    readApplyOrder.mockResolvedValue({
+      createdAt: "2026-12-06",
+      proposalSetId: "set1",
+      indexByProposalId: indices,
+    });
+    list.mockResolvedValue(page(rows));
+    apply.mockImplementation(async (actionRef: typeof ref) => ({
+      ...outcomes[indices.get(actionRef.proposalId) ?? -1]?.result,
+      ref: { ...actionRef, proposalSetId: bound.proposalSetId },
+    }));
+    renderSection();
+    await openSection();
+    await screen.findAllByTestId("scene-interpretation-card");
+    fireEvent.click(button());
+    await waitFor(() =>
+      expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+        "1 件は確認待ち",
+      ),
+    );
+    const cards = screen.getAllByTestId("scene-interpretation-card");
+    outcomes.forEach(({ message, buttons }, index) => {
+      expect(cards[index]).toHaveTextContent(message);
+      for (const name of buttons)
+        expect(
+          within(cards[index]!).getByRole("button", { name }),
+        ).toBeEnabled();
+    });
+    fireEvent.click(button());
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(9));
+    expect(
+      apply.mock.calls.filter(([target]) => target.proposalId === "p3"),
+    ).toHaveLength(1);
+  });
+
+  it.each(["applied", "already-applied", "observed"] as const)(
+    "drops a previous card failure after %s",
+    async (kind) => {
+      list.mockResolvedValue(page([p1]));
+      apply.mockResolvedValueOnce(applyFailure);
+      const view = renderSection();
+      await openSection();
+      fireEvent.click(
+        within(await card()).getByRole("button", { name: "年表に入れる" }),
+      );
+      expect(
+        await within(await card()).findByText(/年表に入れられませんでした/),
+      ).toBeVisible();
+      if (kind === "observed") {
+        list.mockResolvedValue(page([p1Applied]));
+        view.rerender(<SceneInterpretationSection {...props} refreshKey={1} />);
+        await within(await card()).findByText("取り込み済み");
+      } else {
+        apply.mockResolvedValueOnce({ ...imported, kind });
+        fireEvent.click(button());
+      }
+      await waitFor(async () =>
+        expect(await card()).not.toHaveTextContent(
+          "年表に入れられませんでした",
+        ),
+      );
+    },
+  );
 
   it("shows no batch button once the loaded list has no eligible or unread proposals", async () => {
     list.mockResolvedValue(page([p1Applied, item({ proposalId: "waiting" })]));
@@ -822,6 +1013,22 @@ it("keeps the section shell's static imports light", () => {
     "@/features/layout/CollapsibleSection",
   ]);
   expect(source).toContain('import("./SceneInterpretationPanel")');
+});
+
+it("loads the extraction review API only through the post-write loader", () => {
+  const panel = readFileSync(
+    "src/features/editor/sceneMeta/SceneInterpretationPanel.tsx",
+    "utf8",
+  );
+  const loader = readFileSync(
+    "src/features/chronicle/refreshChronicleReviewAfterSceneWrite.ts",
+    "utf8",
+  );
+  expect(panel).not.toContain("chronicleExtractionApi");
+  expect(loader).not.toMatch(
+    /^import\b[^;]*?from "[^"]*chronicleExtractionApi";/m,
+  );
+  expect(loader).toContain('import("./chronicleExtractionApi")');
 });
 
 it("refreshes the mounted section on extraction, completed dialog writes, timeline changes, external import and window focus", async () => {

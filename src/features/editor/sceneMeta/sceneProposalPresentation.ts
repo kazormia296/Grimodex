@@ -186,12 +186,11 @@ export function relatedUseNote(
  * approved again. The count shown before the press is this list's length.
  * Native judges again before it writes.
  */
-export function reapprovalTargets(
-  items: readonly SceneProposalItem[],
-): readonly { readonly proposalId: string; readonly revisionId: string }[] {
+export function reapprovalTargets(items: readonly SceneProposalItem[]) {
   return items
     .filter((item) => item.reapproval.available)
     .map((item) => ({
+      runId: item.runId,
       proposalId: item.proposalId,
       revisionId: item.revisionId,
     }));

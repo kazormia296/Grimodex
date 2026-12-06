@@ -36,6 +36,11 @@ import {
   type ChronicleBatchApplyTarget,
 } from "./chronicleBatchApply";
 import {
+  discardAppliedChronicleCardResults,
+  isChronicleImportUnconfirmed,
+  rememberChronicleBatchResults,
+} from "./chronicleCardFeedback";
+import {
   ChronicleBatchApplyStatus,
   type ChronicleBatchStatus,
 } from "./ChronicleBatchApplyStatus";
@@ -175,14 +180,36 @@ export function ChronicleProposalReview({
   }>({ generation: reviewGeneration, cards: new Map() });
   const cards =
     feedback.generation === reviewGeneration ? feedback.cards : null;
-  const rememberResult = (proposalId: string, next: CardFeedback | null) =>
-    setFeedback((previous) => {
-      const cards = new Map(
-        previous.generation === reviewGeneration ? previous.cards : [],
+  useLayoutEffect(() => {
+    if (!cards?.size) return;
+    const next = discardAppliedChronicleCardResults(
+      cards,
+      proposals
+        .filter((row) => row.application !== null)
+        .map((row) => row.proposalId),
+    );
+    if (next !== cards)
+      setFeedback((current) =>
+        current === feedback ? { ...current, cards: next } : current,
       );
+  }, [cards, feedback, proposals]);
+  const rememberResults = (
+    update: (
+      cards: ReadonlyMap<string, CardFeedback>,
+    ) => ReadonlyMap<string, CardFeedback>,
+  ) =>
+    setFeedback((previous) => ({
+      generation: reviewGeneration,
+      cards: update(
+        previous.generation === reviewGeneration ? previous.cards : new Map(),
+      ),
+    }));
+  const rememberResult = (proposalId: string, next: CardFeedback | null) =>
+    rememberResults((previous) => {
+      const cards = new Map(previous);
       if (next) cards.set(proposalId, next);
       else cards.delete(proposalId);
-      return { generation: reviewGeneration, cards };
+      return cards;
     });
   const [bulkOutcome, setBulkOutcome] =
     useState<ChronicleBulkApproveOutcome | null>(null);
@@ -436,7 +463,9 @@ export function ChronicleProposalReview({
   };
 
   const applyCandidates = storeProjection
-    ? approvedUnapplied(storeProjection)
+    ? approvedUnapplied(storeProjection).filter(
+        (row) => !isChronicleImportUnconfirmed(cards?.get(row.proposalId)),
+      )
     : [];
   const handleBatch = (approveFirst: boolean) => {
     if (!storeProjection) return;
@@ -493,8 +522,10 @@ export function ChronicleProposalReview({
           setBulkOutcome(approval);
           return;
         }
-        targets = approval.approvedRows.map(({ proposalId, revisionId }) =>
-          target(proposalId, revisionId),
+        targets = approval.approvedRows.flatMap(({ proposalId, revisionId }) =>
+          isChronicleImportUnconfirmed(cards?.get(proposalId))
+            ? []
+            : [target(proposalId, revisionId)],
         );
       } else {
         targets = applyCandidates.flatMap(({ proposalId, revisionId }) =>
@@ -529,6 +560,11 @@ export function ChronicleProposalReview({
       onImported?.();
       if (!canReport()) return;
       const projection = useChronicleExtractionStore.getState().projection;
+      rememberResults((previous) =>
+        rememberChronicleBatchResults(previous, result, {
+          kind: "retry-apply",
+        }),
+      );
       if (approval) setBulkOutcome(approval);
       setBatch({
         kind: "done",
@@ -903,14 +939,6 @@ export function ChronicleProposalReview({
           stopRequested.current = true;
           setStopping(true);
         }}
-        sceneTitleOf={(id) =>
-          useTreeStore
-            .getState()
-            .nodes.find(
-              (node) =>
-                node.id === id && node.projectId === storeProjection?.projectId,
-            )?.title ?? null
-        }
       />
       {renderFooter?.(
         boundToStore && applyCandidates.length > 0 ? (

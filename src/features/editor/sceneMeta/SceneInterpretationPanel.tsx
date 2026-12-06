@@ -6,6 +6,11 @@ import { getCurrentProjectId } from "@/application/project/currentProjectAuthori
 import { tryAcquireChronicleAction } from "@/features/chronicle/chronicleActionLock";
 import { applyChronicleBatch } from "@/features/chronicle/chronicleBatchApply";
 import {
+  discardAppliedChronicleCardResults,
+  isChronicleImportUnconfirmed,
+  rememberChronicleBatchResults,
+} from "@/features/chronicle/chronicleCardFeedback";
+import {
   ChronicleBatchApplyStatus,
   type ChronicleBatchStatus,
 } from "@/features/chronicle/ChronicleBatchApplyStatus";
@@ -14,6 +19,7 @@ import {
   ensureChronicleActionResultTranslations,
 } from "@/features/chronicle/chronicleActionResultText";
 import { reapproveInChunks } from "@/features/chronicle/chronicleReapproveAll";
+import { refreshChronicleReviewAfterSceneWrite } from "@/features/chronicle/refreshChronicleReviewAfterSceneWrite";
 import {
   describeReapprovalReason,
   describeRemoval,
@@ -134,14 +140,28 @@ export function SceneInterpretationPanel({
   useEffect(() => {
     onMountedRef.current?.();
   }, []);
+  const { items, status, hasMore, loadingMore, error } = proposals;
+  useLayoutEffect(() => {
+    if (!results.size) return;
+    const next = discardAppliedChronicleCardResults(
+      results,
+      items
+        .filter((item) => item.chronicleState === "applied")
+        .map((item) => item.proposalId),
+    );
+    if (next !== results)
+      setResults((current) => (current === results ? next : current));
+  }, [items, results]);
 
   if (!projectId || !sceneId) return null;
 
   const text: InterpretationTranslate = (key, fallback, values) =>
     t(key, fallback, values);
-  const { items, status, hasMore, loadingMore, error } = proposals;
   const targets = reapprovalTargets(items);
-  const canApply = hasMore || items.some(isApprovedUnapplied);
+  const canApplyItem = (item: SceneProposalItem) =>
+    isApprovedUnapplied(item) &&
+    !isChronicleImportUnconfirmed(results.get(item.proposalId));
+  const canApply = hasMore || items.some(canApplyItem);
 
   const countText =
     status === "ready" || items.length > 0
@@ -206,7 +226,7 @@ export function SceneInterpretationPanel({
         setBatch({ kind: "scanStopped" });
         return;
       }
-      const targets = all.filter(isApprovedUnapplied).map((item) => ({
+      const targets = all.filter(canApplyItem).map((item) => ({
         ref: {
           projectId,
           runId: item.runId,
@@ -217,13 +237,15 @@ export function SceneInterpretationPanel({
       }));
       if (targets.length > 0)
         setBatch({ kind: "progress", index: 1, total: targets.length });
+      const affectedRunIds = new Set<string>();
       const result = await applyChronicleBatch({
         projectId,
         targets,
         sceneIdsInReadingOrder,
         release,
         shouldStop,
-        onProgress: ({ index, total }) => {
+        onProgress: ({ ref, index, total }) => {
+          affectedRunIds.add(ref.runId);
           if (isCurrent())
             setBatch({
               kind: "progress",
@@ -231,10 +253,17 @@ export function SceneInterpretationPanel({
               total,
             });
         },
-      });
+      }).finally(() =>
+        refreshChronicleReviewAfterSceneWrite(projectId, [...affectedRunIds]),
+      );
       if (!isCurrent()) return;
       await proposals.reload(true);
-      if (isCurrent()) setBatch({ kind: "done", result });
+      if (isCurrent()) {
+        setResults((previous) =>
+          rememberChronicleBatchResults(previous, result, { kind: "apply" }),
+        );
+        setBatch({ kind: "done", result });
+      }
     });
 
   const press = () =>
@@ -242,7 +271,14 @@ export function SceneInterpretationPanel({
       if (targets.length === 0) return;
       setReapprove({ kind: "running" });
       try {
-        const result = await reapproveInChunks(projectId, targets, isCurrent);
+        const result = await reapproveInChunks(
+          projectId,
+          targets.map(({ proposalId, revisionId }) => ({
+            proposalId,
+            revisionId,
+          })),
+          isCurrent,
+        );
         if (!isCurrent()) return;
         setReapprove(
           "error" in result
@@ -257,6 +293,11 @@ export function SceneInterpretationPanel({
         );
       } catch {
         if (isCurrent()) setReapprove({ kind: "failed" });
+      } finally {
+        await refreshChronicleReviewAfterSceneWrite(
+          projectId,
+          targets.map(({ runId }) => runId),
+        );
       }
       if (isCurrent()) await proposals.reload(true);
     });
@@ -301,6 +342,8 @@ export function SceneInterpretationPanel({
           evidenceChanged: false,
           changedSceneIds: [],
         };
+      } finally {
+        await refreshChronicleReviewAfterSceneWrite(projectId, [runId]);
       }
       if (!isCurrent()) return;
       await proposals.reload(true);
@@ -448,7 +491,6 @@ export function SceneInterpretationPanel({
               status={batch}
               stopping={stopping}
               onStop={stopBatch}
-              sceneTitleOf={sceneTitleOf}
             />
             {batch?.kind === "scanFailed" && (
               <button

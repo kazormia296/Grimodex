@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CHRONICLE_EXTRACT_ARTIFACT_KINDS as kinds } from "@/application/narrative-extraction/extractionContract";
@@ -39,6 +40,8 @@ const reapproveMock = vi.hoisted(() => vi.fn());
 const bundleMock = vi.hoisted(() => vi.fn());
 const recordRevisionMock = vi.hoisted(() => vi.fn());
 const recordDecisionMock = vi.hoisted(() => vi.fn());
+const redecidableMock = vi.hoisted(() => vi.fn());
+const reapproveAppliedMock = vi.hoisted(() => vi.fn());
 
 vi.mock(
   "@/application/narrative-extraction/nativeApi",
@@ -47,6 +50,8 @@ vi.mock(
       typeof import("@/application/narrative-extraction/nativeApi")
     >()),
     narrativeExtractionGetRunReviewBundle: bundleMock,
+    narrativeExtractionListRedecidableProposals: redecidableMock,
+    narrativeExtractionReapproveAppliedProposals: reapproveAppliedMock,
   }),
 );
 vi.mock("./extraction/compiler", () => ({
@@ -89,6 +94,7 @@ import {
   ensureChronicleActionResultTranslations,
 } from "./chronicleActionResultText";
 import { ChronicleProposalReview } from "./ChronicleProposalReview";
+import { ChronicleReapproveAllDialog } from "./ChronicleReapproveAllDialog";
 import { ChronicleBulkApproveCommandError } from "./chronicleExtractionApi";
 
 const ref = {
@@ -791,6 +797,247 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     decisionId: "decision",
   };
 
+  const batchButton = () =>
+    screen.getByRole("button", { name: "承認済みをまとめて年表に入れる" });
+  const renderFooter = (button: React.ReactNode) => button;
+  const batchFailure = {
+    kind: "failed",
+    ref,
+    stage: "apply",
+    code: "NEX_TEST",
+    applied: false,
+    approvalRecorded: true,
+    retry: "apply-only",
+    evidenceChanged: false,
+    changedSceneIds: [],
+  } as const;
+
+  it.each(["completion", "exception"])(
+    "blocks project reapproval until E2 releases its slot after %s",
+    async (ending) => {
+      useChronicleExtractionStore
+        .getState()
+        .setProjection(projection([proposal({ status: "approved" })]));
+      let finish!: (value: ChronicleProposalActionResult) => void;
+      retryApplyMock.mockReturnValueOnce(
+        new Promise<ChronicleProposalActionResult>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      redecidableMock.mockResolvedValue({
+        items: [
+          {
+            proposalId: "removed",
+            revisionId: "r-removed",
+            title: "年表の提案",
+            evidenceSceneIds: [],
+            evidenceSceneIdsTruncated: false,
+            rejectedAt: "2026-12-06T00:00:00Z",
+            removedVia: null,
+          },
+        ],
+        total: 1,
+        limit: 50,
+        nextCursor: null,
+      });
+      reapproveAppliedMock.mockResolvedValue({
+        approved: [{ proposalId: "removed" }],
+        skipped: [],
+        failed: [],
+        stopped: false,
+      });
+      const onImported = () => {
+        if (ending === "exception") throw new Error("E2 completion failed");
+      };
+      const tree = (open: boolean) => (
+        <>
+          <ChronicleProposalReview
+            renderFooter={renderFooter}
+            onImported={onImported}
+          />
+          <ChronicleReapproveAllDialog
+            projectId={ref.projectId}
+            open={open}
+            onOpenChange={vi.fn()}
+          />
+        </>
+      );
+      const view = render(tree(false));
+      fireEvent.click(batchButton());
+      await waitFor(() => expect(retryApplyMock).toHaveBeenCalledTimes(1));
+      view.rerender(tree(true));
+      const reapproveButton = await screen.findByRole("button", {
+        name: "「年表の提案」を承認し直す",
+      });
+      fireEvent.click(reapproveButton);
+      expect(
+        await screen.findByText(
+          "別の操作が進行中です。終わってからもう一度押してください。",
+        ),
+      ).toBeVisible();
+      expect(reapproveAppliedMock).not.toHaveBeenCalled();
+      await act(async () =>
+        finish({ kind: "applied", ref, commitId: "c1", applied: true }),
+      );
+      fireEvent.click(reapproveButton);
+      expect(await screen.findByText("1 件を承認し直しました。")).toBeVisible();
+      expect(reapproveAppliedMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["E2", "E3"])(
+    "shows each %s result on its proposal card with the individual actions",
+    async (mode) => {
+      const outcomes = [
+        {
+          proposalId: "proposal-1",
+          result: {
+            kind: "duplicate-review-required",
+            ref,
+            origin: "apply",
+            approvalRecorded: true,
+            applied: false,
+          },
+          message: "承認済み・取り込み待ちです",
+          buttons: ["別の出来事として入れる", "同じものとして入れない", "保留"],
+        },
+        {
+          proposalId: "prior",
+          result: batchFailure,
+          message: "年表に入れられませんでした",
+          buttons: ["取り込みだけやり直す"],
+        },
+        {
+          proposalId: "skipped",
+          result: {
+            kind: "approved-not-applied",
+            ref,
+            approvalRecorded: true,
+            applied: false,
+            reason: "review-only",
+          },
+          message: "承認済み・年表への取り込みは設定で止まっています",
+          buttons: ["年表に入れる"],
+        },
+        {
+          proposalId: "failed",
+          result: {
+            ...batchFailure,
+            code: "IPC_TIMEOUT",
+            stage: "prepare",
+            retry: "reload",
+          },
+          message: "取り込みを確認できません",
+          buttons: ["再読み込み"],
+        },
+        {
+          proposalId: "stale",
+          result: { kind: "stale", ref },
+          message: "この提案の状態が変わりました",
+          buttons: ["再読み込み"],
+        },
+      ] satisfies {
+        proposalId: string;
+        result: ChronicleProposalActionResult;
+        message: string;
+        buttons: string[];
+      }[];
+      const rows = outcomes.map(({ proposalId }) =>
+        proposal({ proposalId, status: "approved" }),
+      );
+      const state = useChronicleExtractionStore.getState();
+      const current = projection(rows);
+      if (mode === "E3") {
+        state.setProjection(
+          projection(
+            rows.map((row) => ({
+              ...row,
+              status: "unreviewed",
+              bulkApproval: ELIGIBLE,
+            })),
+          ),
+        );
+        bulkMock.mockImplementation(async () => {
+          useChronicleExtractionStore.setState({ projection: current });
+          return bulkOutcome({
+            approved: rows.length,
+            approvedRows: rows.map(({ proposalId }) => ({
+              proposalId,
+              revisionId: ref.revisionId,
+              decisionId: "decision",
+            })),
+          });
+        });
+      } else {
+        state.setProjection(current);
+      }
+      readApplyOrder.mockResolvedValue({
+        createdAt: "2026-12-06",
+        proposalSetId: ref.proposalSetId,
+        indexByProposalId: new Map(
+          rows.map(({ proposalId }, index) => [proposalId, index]),
+        ),
+      });
+      retryApplyMock.mockImplementation(async (actionRef: typeof ref) => ({
+        ...outcomes.find(
+          ({ proposalId }) => proposalId === actionRef.proposalId,
+        )?.result,
+        ref: actionRef,
+      }));
+      render(<ChronicleProposalReview renderFooter={renderFooter} />);
+      fireEvent.click(
+        mode === "E2"
+          ? batchButton()
+          : screen.getByTestId("chronicle-bulk-approve-safe"),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+          "1 件は確認待ち",
+        ),
+      );
+      for (const { proposalId, message, buttons } of outcomes) {
+        const card = within(
+          screen.getByTestId(`chronicle-proposal-card-${proposalId}`),
+        );
+        expect(
+          card.getByTestId(`chronicle-action-result-${proposalId}`),
+        ).toHaveTextContent(message);
+        for (const name of buttons)
+          expect(card.getByRole("button", { name })).toBeEnabled();
+      }
+      fireEvent.click(batchButton());
+      await waitFor(() => expect(retryApplyMock).toHaveBeenCalledTimes(9));
+      expect(
+        retryApplyMock.mock.calls.filter(
+          ([target]) => target.proposalId === "failed",
+        ),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each(["applied", "already-applied"] as const)(
+    "clears an earlier card failure after an E2 %s result",
+    async (kind) => {
+      useChronicleExtractionStore
+        .getState()
+        .setProjection(projection([proposal({ status: "approved" })]));
+      retryApplyMock
+        .mockResolvedValueOnce(batchFailure)
+        .mockResolvedValueOnce({ kind, ref, commitId: "c1", applied: true });
+      render(<ChronicleProposalReview renderFooter={renderFooter} />);
+      fireEvent.click(screen.getByRole("button", { name: "年表に入れる" }));
+      expect(
+        await screen.findByTestId("chronicle-action-result-proposal-1"),
+      ).toHaveTextContent("年表に入れられませんでした");
+      fireEvent.click(batchButton());
+      await waitFor(() =>
+        expect(
+          screen.queryByTestId("chronicle-action-result-proposal-1"),
+        ).toBeNull(),
+      );
+    },
+  );
+
   it("holds the operation slot from approval into review-only import and uses only Native's approved child", async () => {
     useChronicleExtractionStore
       .getState()
@@ -1361,6 +1608,38 @@ describe("ChronicleProposalReview: approve again (SRD/1 RA7)", () => {
     expect(
       screen.queryByTestId("chronicle-reapprove-all"),
     ).not.toBeInTheDocument();
+  });
+
+  it("drops a previous failure when a reread observes the same proposal has been imported", async () => {
+    const row = proposal({ status: "approved" });
+    useChronicleExtractionStore.getState().setProjection(projection([row]));
+    retryApplyMock.mockResolvedValueOnce({
+      kind: "failed",
+      ref,
+      stage: "apply",
+      code: "NEX_TEST",
+      applied: false,
+      approvalRecorded: true,
+      retry: "apply-only",
+      evidenceChanged: false,
+      changedSceneIds: [],
+    });
+    render(<ChronicleProposalReview />);
+    fireEvent.click(screen.getByRole("button", { name: "年表に入れる" }));
+    expect(
+      await screen.findByTestId("chronicle-action-result-proposal-1"),
+    ).toHaveTextContent("年表に入れられませんでした");
+    act(() =>
+      useChronicleExtractionStore.setState({
+        projection: projection([{ ...row, application: APPLICATION }]),
+      }),
+    );
+    expect(
+      screen.getByTestId("chronicle-proposal-card-proposal-1"),
+    ).toHaveTextContent("取り込み済み（再適用しません）");
+    expect(
+      screen.queryByTestId("chronicle-action-result-proposal-1"),
+    ).toBeNull();
   });
 
   it("disables the button and says why when Native says it cannot be approved again", () => {
