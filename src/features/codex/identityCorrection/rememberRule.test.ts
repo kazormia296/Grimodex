@@ -40,7 +40,7 @@ function bindProposal(
     evidence: [
       {
         anchorId: "a-1",
-        quote: "引用（架空）",
+        quote: `${surface}は来た（架空）`,
         documentRef: "D000001",
         sceneId: "scene-1",
         sceneTitle: "第1章",
@@ -48,7 +48,7 @@ function bindProposal(
       },
       {
         anchorId: "a-2",
-        quote: "引用（架空）",
+        quote: `${surface}は来た（架空）`,
         documentRef: "D000002",
         sceneId: "scene-2",
         sceneTitle: "第2章",
@@ -56,7 +56,7 @@ function bindProposal(
       },
       {
         anchorId: "a-3",
-        quote: "引用（架空）",
+        quote: `${surface}は来た（架空）`,
         documentRef: "D000003",
         sceneId: "scene-2",
         sceneTitle: "第2章",
@@ -199,6 +199,28 @@ describe("rememberRuleTarget", () => {
         catalog(),
       ),
     ).toBeNull();
+  });
+
+  it("名前を直して、根拠の引用に無い表記になった提案には出さない（引用は表記が本文のまま入るものだけを数える）", () => {
+    const edited = bindProposal({ surface: "ミラ" });
+    const renamed = { ...edited, displayTitle: "ミラ改" };
+    expect(rememberRuleTarget(renamed, catalog())).toBeNull();
+    // 引用が「正確な一致」でなければ、表記があっても数えない。
+    const fragmented = {
+      ...edited,
+      evidence: edited.evidence.map((row) => ({
+        ...row,
+        method: "fragmented" as const,
+      })),
+    };
+    expect(rememberRuleTarget(fragmented, catalog())).toBeNull();
+    // 大小・正規化の違いは同じ表記。
+    const ascii = bindProposal({ surface: "mira" });
+    const upper = {
+      ...ascii,
+      evidence: ascii.evidence.map((row) => ({ ...row, quote: "MIRA came" })),
+    };
+    expect(rememberRuleTarget(upper, catalog())).not.toBeNull();
   });
 
   it("表記が空の提案には出さない", () => {

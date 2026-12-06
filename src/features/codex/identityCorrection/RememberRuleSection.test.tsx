@@ -84,7 +84,7 @@ function proposal(
     evidence: [
       {
         anchorId: "a-1",
-        quote: "引用（架空）",
+        quote: "ミラは来た（架空）",
         documentRef: "D000001",
         sceneId: "scene-1",
         sceneTitle: "第1章",

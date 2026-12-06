@@ -23,7 +23,8 @@ export interface RememberRuleTarget {
 /**
  * 「次からも覚える」を出せる提案か。既存の項目に結んである提案で、その表記が結び先の名前・別名の
  * どちらでもないものだけ（名前か別名と同じ表記は、覚えなくても次の解析で結ばれる）。
- * 取り込み済み、拒否した提案、覚えた規則が変わった／食い違う提案には出さない。
+ * 取り込み済み、拒否した提案、覚えた規則が変わった／食い違う提案、名前を直して本文に無い表記に
+ * なった提案には出さない。
  */
 export function rememberRuleTarget(
   proposal: CodexEntityReviewProposal,
@@ -42,6 +43,17 @@ export function rememberRuleTarget(
   if (binding.kind !== "bind-existing") return null;
   const surfaceKey = candidateKey(proposal.displayTitle);
   if (surfaceKey === "") return null;
+  // 作者が名前を直した提案は、表示名が本文の表記ではない。その表記を覚えても次の解析は引かないので、
+  // 根拠の引用（表記が本文のまま入る）に表記がある提案だけに出す。
+  if (
+    !proposal.evidence.some(
+      (row) =>
+        (row.method === "exact" || row.method === "exact-with-context") &&
+        candidateKey(row.quote).includes(surfaceKey),
+    )
+  ) {
+    return null;
+  }
   const target = catalog.entities.find(
     (entity) => entity.ref === binding.entityRef,
   );

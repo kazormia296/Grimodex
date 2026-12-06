@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
+import { useReapplyLedgerStore } from "./identityCorrection/reapplyLedgerStore";
 import {
   buildCodexEntityProposalSafetyFlags,
   resetCodexStructureExtractionStoreForTests,
@@ -11,17 +12,29 @@ import {
   type CodexStructureExtractionReviewProjection,
 } from "./codexStructureExtractionStore";
 
-const mocks = vi.hoisted(() => ({ list: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  list: vi.fn(),
+  create: vi.fn(),
+  reapply: vi.fn(),
+  refresh: vi.fn(),
+  ledgerList: vi.fn(),
+}));
+vi.mock("./identityCorrection/pendingReapply", () => ({
+  listPendingReapply: mocks.ledgerList,
+  addPendingReapply: vi.fn(async () => {}),
+  removePendingReapply: vi.fn(async () => {}),
+}));
 vi.mock("./identityCorrectionApi", () => ({
   listIdentityCorrectionRules: mocks.list,
-  createIdentityCorrectionRule: vi.fn(),
+  createIdentityCorrectionRule: mocks.create,
   supersedeIdentityCorrectionRule: vi.fn(),
-  reapplyIdentityCorrectionRule: vi.fn(),
+  reapplyIdentityCorrectionRule: mocks.reapply,
 }));
 vi.mock("./codexStructureExtractionApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./codexStructureExtractionApi")>()),
   decideCodexStructureProposal: vi.fn(async () => {}),
   reviseCodexStructureProposal: vi.fn(async () => {}),
+  refreshCodexStructureReviewAfterRuleReapply: mocks.refresh,
 }));
 
 function bindProposal(surface: string): CodexEntityReviewProposal {
@@ -50,7 +63,7 @@ function bindProposal(surface: string): CodexEntityReviewProposal {
     evidence: [
       {
         anchorId: "a-1",
-        quote: "引用（架空）",
+        quote: "ミラは来た（架空）",
         documentRef: "D000001",
         sceneId: "scene-1",
         sceneTitle: "第1章",
@@ -125,6 +138,26 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
   beforeEach(() => {
     resetCodexStructureExtractionStoreForTests();
     mocks.list.mockReset().mockResolvedValue([]);
+    mocks.create.mockReset().mockResolvedValue({ id: "new-rev-1" });
+    mocks.reapply.mockReset().mockResolvedValue({
+      counts: {
+        bound: 1,
+        restored: 0,
+        unchanged: 0,
+        conflict: 0,
+        sceneSplit: 0,
+        stale: 0,
+        authorEdited: 0,
+        heldByAuthor: 0,
+        approved: 0,
+        relatedDecided: 0,
+        entryUnavailable: 0,
+        unsupported: 0,
+      },
+    });
+    mocks.refresh.mockReset().mockResolvedValue(undefined);
+    mocks.ledgerList.mockReset().mockResolvedValue([]);
+    useReapplyLedgerStore.setState({ busy: {}, pending: {} });
   });
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -150,5 +183,60 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
       ),
     ).toHaveTextContent("次の解析から「ミラ」を「ミラ・ホーク」に結びます");
     await waitFor(() => expect(mocks.list).toHaveBeenCalledWith("project-a"));
+  });
+  it("覚えた後に読み直しが成功しても、選択は変わらず、確認画面の本体に結果の知らせが残る", async () => {
+    vi.stubEnv("VITE_CODEX_IDENTITY_CORRECTION_UI", "true");
+    publish();
+    // 読み直しは、確認画面の store を Native の最新の版に差し替える（提案の ID は変わらない）。
+    mocks.refresh.mockImplementation(async () => {
+      const store = useCodexStructureExtractionStore.getState();
+      const projection = store.projection!;
+      store.setProjection({
+        ...projection,
+        proposals: [...projection.proposals],
+      });
+    });
+    render(<CodexEntityProposalReview />);
+    fireEvent.click(
+      await screen.findByTestId(
+        "codex-remember-rule-button",
+        {},
+        { timeout: 10_000 },
+      ),
+    );
+    expect(
+      await screen.findByTestId("codex-remember-rule-done"),
+    ).toHaveTextContent("覚えました");
+    expect(mocks.refresh).toHaveBeenCalledTimes(1);
+    expect(useCodexStructureExtractionStore.getState().selectedProposalId).toBe(
+      "p1",
+    );
+    expect(screen.getByTestId("codex-entity-name-input")).toHaveValue("ミラ");
+  });
+
+  it("読み直しに失敗すると、古い結び先を残さないよう画面の控えを捨てる（そのとき区画の知らせも画面ごと消える）", async () => {
+    vi.stubEnv("VITE_CODEX_IDENTITY_CORRECTION_UI", "true");
+    publish();
+    mocks.refresh.mockRejectedValue(new Error("read failed"));
+    render(<CodexEntityProposalReview />);
+    fireEvent.click(
+      await screen.findByTestId(
+        "codex-remember-rule-button",
+        {},
+        { timeout: 10_000 },
+      ),
+    );
+    await waitFor(() =>
+      expect(useCodexStructureExtractionStore.getState().projection).toBeNull(),
+    );
+    // 当て直しは済んでいて、控えは残っていない（「もう一度反映する」は出ない）。
+    expect(mocks.reapply).toHaveBeenCalledTimes(1);
+    expect(useReapplyLedgerStore.getState().pending["project-a"]).toEqual([]);
+    expect(
+      screen.queryByTestId("codex-remember-rule-failed"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("codex-remember-rule-done"),
+    ).not.toBeInTheDocument();
   });
 });
