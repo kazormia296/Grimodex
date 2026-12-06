@@ -1233,13 +1233,9 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(afterRebind.entry).toBe("csx-rebind-b");
     expect(afterRebind.bound).toBe(false);
     expect(afterRebind.changed).toBe(false);
-    expect(afterRebind.row.revisionId).toBe(
-      useCodexStructureExtractionStore
-        .getState()
-        .projection?.proposals.find(
-          (p: { proposalId: string }) => p.proposalId === proposalId,
-        )?.revisionId ?? afterRebind.row.revisionId,
-    );
+    // store に反映した版の ID は、Native に記録された新しい版の ID と同じ（元の版のままでない）。
+    expect(inSession.row.revisionId).not.toBe(ruled.row.revisionId);
+    expect(afterRebind.row.revisionId).toBe(inSession.row.revisionId);
 
     // ③ 承認して解析し直すと、規則の結び先（A）に戻り、承認は写らない（選んでいない結び先が
     //    承認済みにならない）。

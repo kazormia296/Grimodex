@@ -70,6 +70,10 @@ export default function RebindRuleSection({
   >(null);
   const [done, setDone] = useState<Done | null>(null);
   const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
+  // 「この提案だけ」の保存中（当て直しの実行中の印とは別。保存の応答前に押し直せないようにする）。
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const locked = busy || saving;
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -117,9 +121,20 @@ export default function RebindRuleSection({
         ? "proposal"
         : mode;
 
+  // 今、画面に見えている規則の形（送信時に読み直した形と比べる）。
+  const shown =
+    effectiveMode === "whole"
+      ? whole
+      : effectiveMode === "scene"
+        ? scene
+        : null;
+
   const submit = useCallback(async () => {
     if (!target || !candidate) return;
     if (effectiveMode === "proposal") {
+      if (savingRef.current) return;
+      savingRef.current = true;
+      setSaving(true);
       try {
         await rebindCodexStructureProposal({
           proposalId: proposal.proposalId,
@@ -130,6 +145,9 @@ export default function RebindRuleSection({
         toast.error(
           t("codex.structureReview.entityReview.resolveBindingFailed"),
         );
+      } finally {
+        savingRef.current = false;
+        if (mounted.current) setSaving(false);
       }
       return;
     }
@@ -151,8 +169,16 @@ export default function RebindRuleSection({
               existingEntryIds,
             )
           : rebindSceneChoice(fresh, target, candidate.entryId, sceneId);
-      if (!choice) {
-        // 表示中の形と違う。黙って別の規則を書かず、選べる形を更新するだけにする。
+      if (
+        !choice ||
+        !shown ||
+        choice.previousRevisionId !== shown.previousRevisionId ||
+        ("immediate" in choice &&
+          "immediate" in shown &&
+          choice.immediate !== shown.immediate)
+      ) {
+        // 表示中の形と違う（作る↔置き換える、置き換え先の版、すぐ結び直すか）。黙って別の規則を書かず、
+        // 選べる形を更新するだけにする。
         if (mounted.current) setRules(fresh);
         ledger.setBusy(projectId, false);
         return;
@@ -210,6 +236,7 @@ export default function RebindRuleSection({
     projectId,
     proposal.proposalId,
     sceneId,
+    shown,
     t,
     target,
   ]);
@@ -237,7 +264,7 @@ export default function RebindRuleSection({
             <button
               type="button"
               className="rounded border border-input px-2 py-1 hover:bg-muted disabled:opacity-40"
-              disabled={busy}
+              disabled={locked}
               onClick={openForm}
               data-testid="codex-rebind-rule-open"
             >
@@ -255,7 +282,7 @@ export default function RebindRuleSection({
             <select
               className="rounded border border-input bg-background px-1.5 py-1"
               value={newRef}
-              disabled={busy}
+              disabled={locked}
               onChange={(event) => setNewRef(event.target.value)}
               data-testid="codex-rebind-rule-select"
             >
@@ -273,7 +300,7 @@ export default function RebindRuleSection({
                   type="radio"
                   name={`rebind-mode-${proposal.proposalId}`}
                   checked={effectiveMode === "proposal"}
-                  disabled={busy}
+                  disabled={locked}
                   onChange={() => setMode("proposal")}
                   data-testid="codex-rebind-rule-mode-proposal"
                 />
@@ -291,7 +318,7 @@ export default function RebindRuleSection({
                   type="radio"
                   name={`rebind-mode-${proposal.proposalId}`}
                   checked={effectiveMode === "whole"}
-                  disabled={busy}
+                  disabled={locked}
                   onChange={() => setMode("whole")}
                   data-testid="codex-rebind-rule-mode-whole"
                 />
@@ -304,7 +331,7 @@ export default function RebindRuleSection({
                   type="radio"
                   name={`rebind-mode-${proposal.proposalId}`}
                   checked={effectiveMode === "scene"}
-                  disabled={busy}
+                  disabled={locked}
                   onChange={() => setMode("scene")}
                   data-testid="codex-rebind-rule-mode-scene"
                 />
@@ -312,7 +339,7 @@ export default function RebindRuleSection({
                 <select
                   className="rounded border border-input bg-background px-1.5 py-0.5"
                   value={sceneId}
-                  disabled={busy}
+                  disabled={locked}
                   onChange={(event) => {
                     setSceneId(event.target.value);
                     setMode("scene");
@@ -332,7 +359,7 @@ export default function RebindRuleSection({
             <button
               type="button"
               className="rounded border border-input px-2 py-1 hover:bg-muted disabled:opacity-40"
-              disabled={busy || !candidate}
+              disabled={locked || !candidate}
               onClick={() => void submit()}
               data-testid="codex-rebind-rule-submit"
             >
@@ -341,7 +368,7 @@ export default function RebindRuleSection({
             <button
               type="button"
               className="rounded px-2 py-1 text-muted-foreground hover:bg-muted disabled:opacity-40"
-              disabled={busy}
+              disabled={locked}
               onClick={closeForm}
               data-testid="codex-rebind-rule-cancel"
             >

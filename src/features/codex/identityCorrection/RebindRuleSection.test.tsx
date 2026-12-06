@@ -367,6 +367,71 @@ describe("RebindRuleSection", () => {
     expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false);
   });
 
+  it("場面の例外：開いた時と押した時で「作る」が「置き換える」に変わっていたら、何も書かずに形を更新し、次に押した時に置き換える", async () => {
+    renderSection();
+    await openForm();
+    fireEvent.change(
+      await screen.findByTestId("codex-rebind-rule-scene-select"),
+      { target: { value: "scene-2" } },
+    );
+    // 開いてから、同じ場面に例外が別の画面で作られた（表示中は「作る」だった）。
+    mocks.list.mockResolvedValue([
+      ANY_RULE,
+      ruleRow({
+        id: "rev-scene-2",
+        scope_kind: "exact",
+        scope_scene_id: "scene-2",
+        entry_id: "entry-hawk",
+      }),
+    ]);
+    fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(useReapplyLedgerStore.getState().busy["project-1"]).toBe(false),
+    );
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.supersede).not.toHaveBeenCalled();
+    // 形を更新した後の押下は、見えている形（置き換える）で書く。
+    await waitFor(() =>
+      expect(screen.getByTestId("codex-rebind-rule-submit")).not.toBeDisabled(),
+    );
+    fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
+    await waitFor(() =>
+      expect(mocks.supersede).toHaveBeenCalledWith("project-1", "rev-scene-2", {
+        kind: "must-link-surface",
+        scopeKind: "exact",
+        scopeSceneId: "scene-2",
+        surfaceText: "ミラ",
+        entryId: "entry-thorn",
+      }),
+    );
+    expect(mocks.create).not.toHaveBeenCalled();
+  });
+
+  it("この提案だけの保存中は、押し直しても選び直しを重ねて呼ばない", async () => {
+    let finish: () => void = () => undefined;
+    mocks.rebind.mockReturnValue(
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    renderSection();
+    await openForm();
+    fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
+    await waitFor(() => expect(mocks.rebind).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("codex-rebind-rule-submit")).toBeDisabled();
+    expect(screen.getByTestId("codex-rebind-rule-select")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
+    expect(mocks.rebind).toHaveBeenCalledTimes(1);
+    finish();
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("codex-rebind-rule-form"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(mocks.rebind).toHaveBeenCalledTimes(1);
+  });
+
   it("実行中は二重に押せず、［やめる］でフォームを閉じられる", async () => {
     renderSection();
     await openForm();
