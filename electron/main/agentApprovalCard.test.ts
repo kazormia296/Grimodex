@@ -142,7 +142,7 @@ describe("buildAgentApprovalFieldsCard", () => {
         toolName: "update_codex_entry",
         target: { id: "entry", label: "旧名" },
         fields: [
-          { field: "name", before: text("旧名"), after: text("新名") },
+          { field: "name", before: text("旧名"), after: text(" 新名 ") },
           { field: "summary", before: text("概要"), after: text("") },
           {
             field: "content",
@@ -161,7 +161,7 @@ describe("buildAgentApprovalFieldsCard", () => {
         "update_codex_entry",
         {
           id: "entry",
-          name: " 旧名 ",
+          name: "旧名",
           summary: "概要",
           content: "本文",
           aliases: [" 別名 ", "", "別名"],
@@ -252,7 +252,7 @@ describe("buildAgentApprovalFieldsCard", () => {
         toolName: "update_foreshadow",
         target: { id: "foreshadow", label: "旧題" },
         fields: [
-          { field: "title", before: text("旧題"), after: text("新題") },
+          { field: "title", before: text("旧題"), after: text(" 新題 ") },
           { field: "intent", before: null, after: text("") },
           { field: "notes", before: text("補足"), after: text("") },
           { field: "loadBearing", before: null, after: text("optional") },
@@ -270,7 +270,7 @@ describe("buildAgentApprovalFieldsCard", () => {
         {
           id: "foreshadow",
           baseVersion: 2,
-          title: " 旧題 ",
+          title: "旧題",
           notes: "補足",
           payoffConfirmed: false,
           abandoned: true,
@@ -286,6 +286,37 @@ describe("buildAgentApprovalFieldsCard", () => {
         fields: [],
       },
     });
+  });
+
+  it("shows an update name and title as the raw value that will be saved, but refuses a blank one", () => {
+    const raw = buildAgentApprovalFieldsCard(
+      "update_codex_entry",
+      { id: "entry", name: " 旧名 " },
+      facts,
+    );
+    expect(raw).toMatchObject({
+      kind: "card",
+      card: { fields: [{ field: "name", after: text(" 旧名 ") }] },
+    });
+    expect(
+      buildAgentApprovalFieldsCard(
+        "update_foreshadow",
+        { id: "foreshadow", baseVersion: 2, title: " 旧題 " },
+        facts,
+      ),
+    ).toMatchObject({
+      kind: "card",
+      card: { fields: [{ field: "title", after: text(" 旧題 ") }] },
+    });
+    for (const blank of ["", " ", "\t\n"]) {
+      expect(
+        buildAgentApprovalFieldsCard(
+          "update_codex_entry",
+          { id: "entry", name: blank },
+          facts,
+        ),
+      ).toEqual(unsupported);
+    }
   });
 
   it.each([

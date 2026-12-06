@@ -77,6 +77,12 @@ function canonicalNonEmptyString(field: string, value: unknown): string {
   return text;
 }
 
+function rawNonBlankString(value: unknown): string {
+  const text = readString(value);
+  if (text.trim() === "") throw new Error("Expected a non-blank string");
+  return text;
+}
+
 function parseAliases(value: unknown): string[] {
   const aliases: unknown = JSON.parse(readString(value));
   if (
@@ -157,7 +163,11 @@ function fieldChange(
     case "type":
     case "name":
     case "title":
-      after = canonicalNonEmptyString(field, value);
+      // 作成は照合の正準形（trim）で出す。更新は legacy の executor も Mastra も
+      // trim せずに保存するので、保存値と同じ生の値で出す（空白だけは断る）。
+      after = previous
+        ? rawNonBlankString(value)
+        : canonicalNonEmptyString(field, value);
       break;
     case "summary":
     case "intent":
