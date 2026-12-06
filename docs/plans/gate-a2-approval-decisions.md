@@ -169,3 +169,72 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 - **DR-A2W-15** 画面の `get` が返すカードは、`layout` と `toolName` の組が 14 本のどれかであることまで検査し、内側は検査しない（main が作った値）。知らない組のカードには承認のボタンを出さない。
 - **DR-A2W-16** `get` は、`{ projectId, interactionId }` に加えて `{ projectId, executionId, toolCallId }`（呼び出しで引く形）を受ける（Pub-G Gap の質問への担当の判断。通信は 4 本のままで、利用者が決めた区分は変えない）。`changed` が届かない時（購読の前に開いた、窓の読み込み中）に、画面が begin の途中で `interactionId` を引き直すため。戻りは今の `AgentApprovalGetResult` のまま（`awaiting` が `interactionId` を含むので、以後の `answer` に使える）。`changed` の payload は `interactionId` の形だけで変えない。実体は第 3 段で、送り元の窓が自分で `hold` した呼び出しだけを引け、別の窓・見つからない・制限中・有効化中は `unavailable`（カードを返さない）。
 - **DR-A2W-17** 承認の対象 14 本の道具名は `electron/shared/agentApprovalChannel.ts` の `AGENT_APPROVAL_PROTECTED_TOOL_NAMES` を唯一の定義にする。`AgentApprovalCard` の union と layout の表（`CARD_LAYOUTS`）のキーに一致することを型で固定し、main の `AGENT_APPROVAL_PROTECTED_TOOLS` はそこから作る。「発行を止める集合＝交換が守る集合＝カードの `toolName`」を 1 つの定義にして、食い違いを作れなくする。
+
+## 12. カードの値と照合（配線の第 2 段）（2026-12-06）
+
+担当の技術判断と事実。利用者の回答ではない。第 6 節の境界は変えない。この段は呼び手が無く、旗は閉じたまま、画面も保存も変わらない。「断る」か「制限つきで出す」かが分かれる点（12.4）は、統合の返事を待ってから実装する。
+
+### 12.1 前提（確かめた事実。静的調査）
+
+- カードは main が、`exchange.request` の開始時の再読と照合の直後、`updateToolCall` の前に作る。入力は main が持つ記録済みの道具の引数（model 射影）。begin の引数は `executionId` と `toolCallId` だけで、画面の値からカードを作らない（DR-A2W-1）。
+- **書込みの IPC は、承認時の入力と renderer の引数を照合してから通す**（`ipc.ts` の `bindMainOwnedAgentMutation`・`agentMutationProjectionMatches`、`agentToolInputDigest.ts`）。能力（capability）が持つ model 射影の入力を正とし、renderer の引数は正準形で比べる：`type`・`name`・`title`・`id` と aliases は **trim して比べる**（前後の空白だけの違いは同じと扱う）。model が値を持つ欄を renderer が省略すると**照合で落ちる**（既定値で補えるのは model も省略した欄だけ）。content は main が model の Markdown から作り直し、renderer の出典 mark は使わない。保存されるのは、通った renderer の引数（main が上書きする欄を除く）。
+- **経路で書込み前の処理が違う**。Mastra は共有の `normalizeMastraAgentWriteInput` までで、型・名前・題を trim せず、`sceneId: ""` は参照検査で拒否される。legacy の renderer の executor（`toolExecutors.ts`）は、書込みの前に `type`・`name`・`title` を trim して空を拒否し、`summary`・`parentId`・`sceneId`（伏線は `intent`・`notes`）の空文字を省略に変え、content を ProseMirror JSON にしてから書込みの IPC に渡す。**legacy では、model が空文字を送った optional 欄は、executor が省略するので承認の後の照合で拒否される**（今もそう。カードの有無に関わらない）。trim は照合が吸収するので、legacy は trim した値、Mastra は trim しない値が保存される（前後の空白だけの違い）。
+- 保存値を作るのは Native（Rust）で、共有 TS（`agentWriteNormalization.ts`）が決めるのは aliases の整形・content の変換・`typeSlug` への改名まで。日時の正規化・粒度の推定・参加者の保持は Native だけにあり、共有 TS には無い。第 2 の実装は作らない。
+- `set_event_participants` の Native の書込みは `events.version` を +1 し、書込み前に base_version と照合する。`codex_entries.context_mode` の切替と Codex の削除（FK cascade）は `events.version` を上げない。Native が書込みの時に見るのは `baseVersions` と `expected` だけ。
+- `target_basis` は保存される（`agent_run_interactions.target_basis`、JSON 配列 1〜64 件、`sourceKind` 1〜64 byte、`sourceId`・revision 各 1〜256 byte、全体 32 KiB 以下）。`sourceKind` は任意の文字列なので、`contentHash` の種別を 1 つ足すだけなら Rust・保存の schema は変わらない（`event_delete_children`・`tree_node_set` と同形）。
+
+### 12.2 表示する値と守る照合
+
+凡例：**出どころ**＝入力（model 射影）／共有 TS／開始時の読み。**守る照合**＝書込みの前に再観測して一致を確かめるもの（版・hash）。**表示専用**＝名前・題。守らない（作者に見せるだけで、開いた後に変わりうる）。**一致**＝(a) 入力のまま保存／(b) 共有 TS が保存値を決める／(c) 入力と開始時の読みだけでは保存値を確定できない。
+
+| 道具                                      | 欄                                                                           | 出どころ                                                                    | 守る照合                                         | 一致                                                                                                                           |
+| ----------------------------------------- | ---------------------------------------------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| create_codex_entry                        | type・name・summary                                                          | 入力                                                                        | なし（対象が無い）                               | (a)。legacy は type・name を trim                                                                                              |
+| 同                                        | content                                                                      | 入力の Markdown を `text` で                                                | なし                                             | 文書としての同値は `canonicalModelRichText` の水準（出典 mark を除く）まで。保存 JSON 文字列の一致は主張しない                 |
+| 同                                        | aliases                                                                      | 共有 TS の整形後（trim・空を除く・順序と重複は維持、100 件・64,000 byte）   | なし                                             | (b)                                                                                                                            |
+| 同                                        | parentId                                                                     | 入力の非空 ID を ref に。空文字・省略は「なし」                             | なし。名前は表示専用                             | (a)。存在・同一 project・循環は Native が書込みで検査（承認の後に失敗しうる）                                                  |
+| update_codex_entry                        | name・summary・content・aliases                                              | before＝開始時の読み、after＝入力。省略した欄は出さない                     | 版（今のまま）                                   | 上と同じ                                                                                                                       |
+| create_foreshadow／update_foreshadow      | title・intent・notes・loadBearing・payoffConfirmed・abandoned                | 作成は入力、更新は before＝読み／after＝入力                                | 更新は版                                         | (a)。作成の `payoffConfirmed`・`abandoned` は false 固定でカードに出さない。legacy は title を trim、空の intent・notes を省略 |
+| create_snippet                            | title・content・sceneId                                                      | 入力。sceneId は ref                                                        | なし。名前は表示専用                             | (a)。legacy は `sceneId: ""` を省略、Mastra は拒否                                                                             |
+| create_event／update_event                | title・note・kind・precision・primaryCodexId・locationCodexId・revealSceneId | 入力（更新は before＝読み）                                                 | 更新は版                                         | (a)。参照の名前は表示専用                                                                                                      |
+| 同                                        | startTime・endTime・startMinute・endMinute・startGranularity・endGranularity | 入力。更新の before＝読み                                                   | 更新は版（日時・粒度は版と同じ SELECT から読む） | **(c)**（12.4 の①）                                                                                                            |
+| delete_event                              | before・removals                                                             | 既存の読み                                                                  | 版＋`event_delete_children` の hash（今のまま）  | 既存                                                                                                                           |
+| stamp_scene_event／unstamp_scene_event    | scene・event・linkedBefore                                                   | 既存の読み                                                                  | 既存（`scene_link`）                             | 既存                                                                                                                           |
+| add_event_relation／remove_event_relation | cause・effect・relatedBefore                                                 | 既存の読み                                                                  | 既存（`event_relation`）                         | 既存                                                                                                                           |
+| set_event_participants                    | before・after（retained の印を含む）                                         | before＝開始時の読み、after＝要求の集合＋「要求外で今 hidden の既存参加者」 | 版＋**新しい hash**（12.3）                      | **(c)**（12.4 の②）                                                                                                            |
+| apply_ai_tree_plan                        | changes                                                                      | 入力と既存の読み                                                            | 既存（`tree_node_set`）                          | (a)                                                                                                                            |
+
+- `ref.label`（名前・題）は、読めない時は `null`、題が空の項目は空文字（wire の定義のとおり）。切り詰めない。
+- 上限：問 118 で決まっている（承認を開かずに断り、文言も確定）。値の案はカード全体で 20 万字（text・texts・`ref.label`・role・tree の題と synopsis を UTF-16 の `.length` で数える）で、仮の値。画面につなぐ時に実測し、変えるなら統合へ。配列は件数にも上限を置く（aliases は 100 件、参加者は 64 件）。**超えても切り詰めず `request_too_large` で開かない。**
+
+### 12.3 観測の足し方
+
+- `update_event` の読みは、版に加えて日時・粒度・`precision`・`kind`・参照を**同じ SELECT** から取る（版と表示値が別の読みにならないこと）。
+- `set_event_participants` の読みは、参加者（ID・role）と各 Codex の base hidden を同じ読みで取り、カードと照合の hash を**その 1 回の読みから**作る。hash は `codex_entry_id` 昇順の `(id, role, hidden)` の列で、イベントごとに 1 件の `contentHash`（`sourceKind` は新しい種別）。名前は入れない（`target_basis` は保存される）。base hidden は Native と同じ判定（in-app-agent の `c.context_mode = 'hidden'` だけ。Phase だけの hidden と作者の surface は残さない）。
+- この hash は `target_basis` に入る**値の種類を 1 つ増やす**（保存の schema と上限は変えない）。**統合の判断 DR-INT-A2H-1（2026-12-06、問 111 の範囲、利用者の回答ではない）で了承された**。理由：①hidden の Codex の ID は既存の `event_delete_children` の hash の入力にすでに入っていて、増えるのは hidden かどうかの 1 bit だけ。②出力は hex だけ。③保存先は `agent_run_interactions.target_basis`（D2a の closed の表）で、読む所は main の中だけ（model・画面・MCP・ログへ出る経路は無い）。④Run の終端で NULL にされ、バックアップ・スナップショットの複製も `scrub_snapshot_copy` で NULL にされる。**条件**：(1) 段 1b の ZIP 書き出しに `agent_run_interactions` を含めないことを確かめる（段 1b の側で）。(2) 例外のログに `target_basis` の値（hash を含む）を入れない。
+
+### 12.4 カードが保存値と確定できない点（統合の判断 2026-12-06 を反映）
+
+規則：**カードは、保存で変わる値を全部出すか、出せない入力は断る**（変更を実際より小さく見せない）。固定の注記だけで通す形は採らない（承認の境界を弱めるので、採るなら利用者に伺う）。断る時は `input_unsupported`（問 122 ②で「許可が無い」の案内に流れる。AI は理由を知らされない）。
+
+1. **日時（create_event／update_event）**：粒度を省略した時の推定が現値に依存し、通常の日時変更は**両端**を正規化するので、頼んでいない終了側の古い分が消えうる（`endGranularity: "none"` は終了日と分も消す）。旧データの修復（現在の開始日が無効、または開始日なしで `precision` を変えるなど）は、他のイベント・シーンの日付に依存する仮日付を置く。決定：**Native と同じ code で、正規化後の値を読み取りだけで返す口（書かない、同じ関数を通す）を作る**。「断る」は**第 2 段の間のつなぎだけ**（日時を動かす入力を断る。日時の欄が無い・現値と同じ update_event は日時を触らないので出せる）。create_event は開始日が必須なので、口が入るまでは A2 が開いていると AI がイベントを作れない。これは旗を開ける前の状態として受け入れられない（統合の判断）ので、口は旗の前の必須。口が入った後は、仮日付も口が出せるなら断らず出す（出せない形だけ断る）。口の規模（Codex の read-only 調査 3、静的調査・概算）：日時（A）と参加者（B）は Rust の書込みの処理から読み取りだけで保存予定値を出せ、書込み取引の組み替えは要らない。規模は A・B とも「中」（変更 6〜8 file、実装 80〜180 行＋Rust 試験 70〜150 行、Rust 共有計算→`#[napi]`→main の 3 層）。既存の `agent_event_write_probe`（`agent_event_write_probe.rs`）が update_event／delete_event 用に、書込みと同じ `derive_interactive_event_update` を通す読み取り口として既にあり、1 回の Native 呼び出しの `with_read_transaction` で版・before・after・参照を同じ時点で取れる。今のプローブは修復の欄を除いた後の差分でカードを作るので、仮日付の保存値は除く前の値を返す拡張が要る。create_event の共有ヘルパーは narrative commit も呼ぶので回帰の試験が要る。(C) は入力だけで決まる固定値なので Rust の口は作らず、main の定数で再現し、実 Native の pipeline spec（CI のみ）で保存値との一致を固定する。仮日付の根拠（他のイベント・ライブシーンの日付）と hidden の判定は版・指紋に入らないので、承認の後の厳密な一致には書込みの取引内の再計算・照合が別に要る（新しい契約。作らず、12.5 の窓に含める。**旧データの修復（仮日付）は、口が読み取りだけで保存値を出せるなら断らずにカードに出す**（統合の判断 12-06）。承認から書込みまでの間に他の行が変わる窓は、12.5 の窓と同じく新しい契約を作らない窓として残す。口で出せない形が見つかった時だけ、その形を断る）。
+2. **参加者（set_event_participants）**：公開引数に role が無いので、要求に入れた既存参加者の role は `NULL` になる。要求外の可視の既存参加者は消える。要求外の hidden は旧 role ごと残る。要求に hidden の ID を入れると `retained: false` で role は `NULL`。決定（統合了承）：before と after に role と retained を必ず出す。hidden の判定が読めない時は開かない（`input_unsupported`）。
+3. **Rust だけの変換と経路の差**：`parentId: ""`→`NULL`、作成時の summary 省略→`""`、content 省略→`"{}"`、aliases 省略→`NULL`は、入力から決まるのでカードに「なし」「空」と出せる。経路の差は 2 つ：(i) 前後の空白（type・name・title）：カードは照合の正準形と同じ **trim した値**を出す。保存は legacy が trim、Mastra は trim しない（空白だけの差。Mastra が `normalizeMastraAgentWriteInput` で trim するなら揃う。Mastra の session の判断で、保存値が変わる）。(ii) model が送った空文字の optional 欄（summary・parentId・sceneId、伏線の intent・notes）：legacy は承認の**後**に照合で必ず拒否される。既定：承認を取った後に必ず拒否される入力は開く前に断る（legacy の経路だけ `input_unsupported`）。AI に理由が伝わらず同じ入力を繰り返す懸念は、固定の拒否の文字列（第 10 節の「まだ決めていない」）で決める。頻度は未確認。
+   決定（統合）：書込み前の整形を共有の正規化（`agentWriteNormalization.ts`）へ寄せることは**しない**。理由は、書込みの照合が trim した正準形で比べること、寄せると Mastra の保存値（trim しない、`sceneId: ""` は拒否）が変わること、digest の入力（model の生の入力）と書込みの入力（正規化後）を同時に変えると A3 の記録と承認の突き合わせが影響を受けること（Mastra の指摘）。前後の空白は、カードに**trim した値**を出す。`input_unsupported` の文言は「許可が無い」の案内のまま。旗の前の一覧に「空文字で断る件数を実際の AI の出力で見て、AI がやり直せない文言が問題になるなら専用の文言を利用者に伺う」を足した。
+4. **content**：欄が `text` のカードは、保存 JSON との一致を主張しない（上の表）。
+
+### 12.5 残る窓
+
+- **仮日付**（旧データの修復で置く日）の根拠は、同じ project の他のイベントの開始・終了とライブシーンの日付で、版・指紋に入らない。承認から書込みまでの間にそれらが変わると、書き込まれる日がカードと違いうる（読み取りの口は承認時の値を返し、書込みで再計算される）。塞ぐ契約は作らない。
+- Native が書込みの時に見るのは `events.version` だけ。main の再観測から書込みの取引までの間に起きる hidden の切替と Codex の削除（cascade）は拾えない。起きると、書き込まれる参加者がカードの retained の一覧と違いうる（hidden の既存行が残る・外れるだけで、新しいデータは出ない）。塞ぐには書込みの取引内で参加者・hidden を照合する契約が Native に要る。**新しい契約なので作らない（統合が了承）。** 残る制限として、release notes の草稿 §④ と旗の前の一覧の ### A2 に記録した。
+- 名前・題（`ref.label`）は表示専用で、開いた後に変わりうる。参照の存在・同一 project・種別は Native が書込みの時に検査するので、承認の後に拒否で終わりうる。
+- 同じ応答で同じ対象を 2 回書き換えると 2 件目は拒まれる（第 10 節）。
+
+### 12.6 実装の順（呼び手なし）
+
+1. (a)(b) だけで埋まる layout（Codex・伏線・スニペット）の純関数（`agentApprovalCard.ts`、layout ごとの試験、上限ちょうど・超過は切り詰めず `request_too_large`）。
+2. 読みの拡張（道具ごとに `readDb` 1 回、LIMIT+1。更新は版と表示値を同じ SELECT から取る）。観測（`target_basis`）を変える commit は分けて独立レビュー。
+3. Native の口 A（update_event を先、次に create_event の日時）と口 B（参加者の集合）。Rust の変更なので cargo-fast.sh と heavy-build.lock で包み、crate 全件の試験・clippy（rustc 1.100.0）・d.ts を確かめ、書込みの関数を割る PR は独立の受入れレビューを付ける。`agent_writes.rs`・`agent_event_write_probe.rs` は M3 の `m3-a2-delete-check` と重なりうるので、組む前に M3 へ知らせる。口が入るまでは日時を動かす入力と参加者を断る（12.4）。
+4. event 2 本と参加者の layout。
+
+カードの中身（hidden の名前を含む）が台帳 summary・AI への結果・記録に入らないことは第 3 段の spec で固定する。実 Native の保存値との一致は pipeline spec（CI のみ）で固定する。この表の `update_event`・`set_event_participants` は、書込みの許可の経路（承認後の `humanApproval` の flag が今の Native の更新側で false）を第 3 段で確かめる。
