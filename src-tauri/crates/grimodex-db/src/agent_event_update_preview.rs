@@ -58,6 +58,8 @@ pub enum AgentEventUpdatePreviewResult {
         touched_fields: Vec<AgentEventWriteProbeField>,
         event_version: i64,
         event_fingerprint: String,
+        /// The stored title, for the card's target label (the plan only lists changed fields).
+        event_title: Option<String>,
         planned_state: AgentEventUpdatePlannedState,
     },
     NoChange,
@@ -148,6 +150,7 @@ fn preview_in_snapshot(
         touched_fields,
         event_version: serde_json::from_value(event["version"].clone())?,
         event_fingerprint: event_snapshot_fingerprint(&snapshot)?,
+        event_title: event["title"].as_str().map(str::to_owned),
         planned_state: AgentEventUpdatePlannedState { fields },
     })
 }
@@ -268,6 +271,7 @@ mod tests {
             "{patch}"
         );
         assert_eq!(result["eventVersion"], version);
+        assert_eq!(result["eventTitle"], before.0["eventData"]["title"]);
         assert_eq!(
             result["eventFingerprint"],
             event_snapshot_fingerprint(&before.0).expect("snapshot fingerprint")
