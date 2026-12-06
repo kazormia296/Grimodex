@@ -2527,6 +2527,7 @@
         "detailUnmapped": "No Detail definition is assigned.",
         "phaseAmbiguous": "Multiple existing Phase candidates were found.",
         "relationSelf": "Both ends are the same Codex entry, so this Relation cannot be added.",
+        "relationDuplicate": "A Relation with the same content is already approved.",
         "relationEndpoints": "Approve the Entity proposals at both ends first."
       }
     },
