@@ -340,6 +340,7 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
       version,
       runStatus: "interrupted",
       phase: "resumable",
+      resumeKind: "before_response",
       userMessageComplete: savedBeforeInterrupt,
     });
     await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
@@ -493,6 +494,7 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
         runStatus: "interrupted",
         phase,
         resumable: phase === "resumable",
+        resumeKind: phase === "resumable" ? "before_response" : null,
         savedPendingDiscard: phase === "saved_pending_discard",
         userMessageComplete: true,
       }),

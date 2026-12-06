@@ -686,6 +686,7 @@ async function projectStatus(
     phase: state.phase,
     waitingFor: row.waitingFor,
     resumable: state.phase === "resumable",
+    resumeKind: state.phase === "resumable" ? "before_response" : null,
     contentAvailable: state.plan !== "unavailable" && state.plan?.user != null,
     savedPendingDiscard: state.phase === "saved_pending_discard",
     userMessageComplete,
