@@ -23,6 +23,7 @@ import {
 import { assertProposalPayload } from "@/features/narrative-extraction/proposals/chronicleSceneEventAdapter";
 import type { NarrativeCorpusSnapshot } from "@/features/narrative-extraction/source/types";
 import type { ResolvedEvidenceAnchor } from "@/features/narrative-extraction/evidence/types";
+import { getCurrentProjectId } from "@/features/project/projectStore";
 import { loadProjectNarrativeSourceRows } from "@/features/tree/api";
 import { IpcInvokeError } from "@/lib/tauri";
 import { listEvents } from "../api";
@@ -119,7 +120,11 @@ function failure(
 ): ActionFailure {
   const code = nativeCode(error);
   const message = String(error);
+  const missingSceneId = /scene '([^']+)' not found in project '/u.exec(
+    message,
+  )?.[1];
   const evidenceChanged =
+    missingSceneId !== undefined ||
     code === "NEX_SCENE_VERSION_MISMATCH" ||
     code === "NEX_SOURCE_BASIS_STALE" ||
     code === "NEX_READ_SET_STALE" ||
@@ -136,7 +141,7 @@ function failure(
   const sourceScene = snapshot?.documents.find(
     (document) => document.sourceKey === sourceKey,
   )?.origin.nodeId;
-  const changedScene = sceneId ?? sourceScene;
+  const changedScene = sceneId ?? missingSceneId ?? sourceScene;
   const unknown =
     error instanceof IpcInvokeError && error.outcome === "unknown";
   return {
@@ -195,8 +200,9 @@ export async function getChronicleProposalActionTarget(
 > {
   const authority = captureMutationAuthority(
     ref.projectId,
-    () => ref.projectId,
+    getCurrentProjectId,
   );
+  if (!isCurrentMutationAuthority(authority)) return { kind: "stale", ref };
   let bundle: GetRunReviewBundleResult;
   try {
     bundle = await narrativeExtractionGetRunReviewBundle({
@@ -205,6 +211,7 @@ export async function getChronicleProposalActionTarget(
     });
   } catch (error) {
     if (
+      !isCurrentMutationAuthority(authority) ||
       /narrative extraction run (?:not found|project mismatch)$/u.test(
         String(error),
       )
@@ -344,7 +351,7 @@ async function runAction(
 ): Promise<ChronicleProposalActionResult> {
   const authority = captureMutationAuthority(
     ref.projectId,
-    () => ref.projectId,
+    getCurrentProjectId,
   );
   const outcome = await runAuthoritativeMutation(authority, async () => {
     const loaded = await getChronicleProposalActionTarget(ref);
@@ -449,6 +456,8 @@ async function actOnTarget(
       ref = { ...ref, revisionId: revision.revisionId };
       approvalRecorded = false;
     } catch (error) {
+      if (nativeCode(error) === "NEX_PROPOSAL_ALREADY_APPLIED")
+        return { kind: "stale", ref };
       return failure(
         ref,
         "revision",
@@ -469,6 +478,8 @@ async function actOnTarget(
       ...(choice ? { decisionJson: { probableDuplicateChoice: choice } } : {}),
     });
   } catch (error) {
+    if (nativeCode(error) === "NEX_PROPOSAL_ALREADY_APPLIED")
+      return { kind: "stale", ref };
     const retry = choice
       ? "duplicate-choice"
       : decision === "approved"

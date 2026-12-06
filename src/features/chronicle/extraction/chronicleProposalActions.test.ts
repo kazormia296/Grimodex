@@ -5,18 +5,22 @@ import {
   CHRONICLE_EVENT_PROPOSAL_KIND,
   type CreateChronicleEventProposalPayloadV1,
 } from "@/features/narrative-extraction/proposals/chronicleEventProposal";
+import { IpcInvokeError } from "@/lib/tauri";
 
-const { invoke, listEvents, loadProjectNarrativeSourceRows } = vi.hoisted(
-  () => ({
+const { currentProject, invoke, listEvents, loadProjectNarrativeSourceRows } =
+  vi.hoisted(() => ({
+    currentProject: { value: "" },
     invoke: vi.fn(),
     listEvents: vi.fn(),
     loadProjectNarrativeSourceRows: vi.fn(),
-  }),
-);
+  }));
 
 vi.mock("@/lib/tauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/tauri")>()),
   invoke,
+}));
+vi.mock("@/features/project/projectStore", () => ({
+  getCurrentProjectId: () => currentProject.value,
 }));
 vi.mock("../api", () => ({ listEvents }));
 vi.mock("@/features/tree/api", async (importOriginal) => ({
@@ -167,6 +171,7 @@ const duplicateRequired = new Error(
 );
 
 beforeEach(() => {
+  currentProject.value = ref.projectId;
   for (const mock of [
     invoke,
     listEvents,
@@ -213,6 +218,38 @@ beforeEach(() => {
 });
 
 describe("single Chronicle proposal", () => {
+  it("returns stale before calling Native for a card from another project", async () => {
+    currentProject.value = "other-project";
+    const stale = { kind: "stale", ref };
+    await expect(getChronicleProposalActionTarget(ref)).resolves.toEqual(stale);
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toEqual(stale);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("returns stale without writing if the project changes during the bundle read", async () => {
+    readBundle.mockImplementationOnce(async () => {
+      currentProject.value = "other-project";
+      return bundle({ secret: true });
+    });
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toEqual({
+      kind: "stale",
+      ref,
+    });
+    expect(timeline).toEqual([commands.bundle]);
+  });
+
+  it("reports a successful apply if the project changes as it completes", async () => {
+    apply.mockImplementationOnce(async () => {
+      currentProject.value = "other-project";
+      return { commitId: "commit", status: "applied" };
+    });
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "applied",
+      commitId: "commit",
+      applied: true,
+    });
+  });
+
   it("binds the target to the specified project, run, set and current revision", async () => {
     await expect(getChronicleProposalActionTarget(ref)).resolves.toMatchObject({
       kind: "target",
@@ -465,6 +502,75 @@ describe("single Chronicle proposal", () => {
     });
   });
 
+  it("identifies a deleted evidence scene when Native returns no error code", async () => {
+    prepare.mockRejectedValueOnce(
+      new Error("scene 'scene-2' not found in project 'project'"),
+    );
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "failed",
+      stage: "prepare",
+      evidenceChanged: true,
+      changedSceneIds: ["scene-2"],
+      applied: false,
+      approvalRecorded: true,
+      retry: "reextract-or-reject",
+    });
+  });
+
+  it.each([
+    {
+      stage: "decision",
+      command: commands.decide,
+      mock: decide,
+      applied: false,
+      approvalRecorded: "unknown",
+    },
+    {
+      stage: "prepare",
+      command: commands.prepare,
+      mock: prepare,
+      applied: false,
+      approvalRecorded: true,
+    },
+    {
+      stage: "apply",
+      command: commands.apply,
+      mock: apply,
+      applied: "unknown",
+      approvalRecorded: true,
+    },
+  ])(
+    "requires reload after an unknown $stage outcome",
+    async ({ stage, command, mock, applied, approvalRecorded }) => {
+      mock.mockRejectedValueOnce(
+        new IpcInvokeError(command, {
+          code: "IPC_TIMEOUT",
+          message: "native outcome is unknown",
+          retryable: false,
+          outcome: "unknown",
+        }),
+      );
+      await expect(
+        approveAndApplyChronicleProposal(ref),
+      ).resolves.toMatchObject({
+        kind: "failed",
+        stage,
+        code: "IPC_TIMEOUT",
+        applied,
+        approvalRecorded,
+        retry: "reload",
+      });
+      const steps = [
+        commands.bundle,
+        commands.decide,
+        "list-events",
+        commands.prepare,
+        commands.apply,
+      ];
+      expect(timeline).toEqual(steps.slice(0, steps.indexOf(command) + 1));
+    },
+  );
+
   it("returns the child id when its approval fails, and does not apply", async () => {
     readBundle.mockResolvedValue(bundle({ secret: true }));
     decide.mockRejectedValueOnce(new Error("decision failed"));
@@ -524,6 +630,29 @@ describe("single Chronicle proposal", () => {
     });
     expect(timeline).toEqual([commands.bundle, commands.revise]);
   });
+
+  it.each([
+    {
+      stage: "decision",
+      mock: decide,
+      secret: false,
+      command: commands.decide,
+    },
+    { stage: "revision", mock: revise, secret: true, command: commands.revise },
+  ])(
+    "returns stale when Native reports an application during $stage",
+    async ({ mock, secret, command }) => {
+      readBundle.mockResolvedValue(bundle({ secret }));
+      mock.mockRejectedValueOnce(
+        new Error("NEX_PROPOSAL_ALREADY_APPLIED: proposal 'p1'"),
+      );
+      await expect(approveAndApplyChronicleProposal(ref)).resolves.toEqual({
+        kind: "stale",
+        ref: bound,
+      });
+      expect(timeline).toEqual([commands.bundle, command]);
+    },
+  );
 
   it.each(["rejected", "held"] as const)(
     "only records the author decision for %s",
