@@ -8,7 +8,7 @@
 
 - **対象は legacy 経路だけ。** Mastra 経路はこの DR では決めない。今は `resumable=false`（DR-A3-8、DR-A3-15 の「Mastra の経路」の項、A3 DR の 501 行）で、承認待ちの出し直しと生成途中からの再開は、旗 L の条件として [移行計画](mastra-migration-plan.md) の 13a「再入の実装と実証」が持つ。ここで「破棄だけ」とは決めない。
 - 旗（A3 の記録・A2 の承認・4c の再開）は閉じたまま。実装は各旗の内側に置き、旗を開けるのは利用者に伺ってから。
-- 前提の PR：#1529（PR-2a：満了の回の行と理由の印）、A3 の 5-3d（記録がそろっているかの判定）・5-3e（`ledgerCoveredByCheckpoint` の呼び手）と第 3 段の adopt、SessionTasks の第 3 段（実 main の往復）。
+- 前提の PR：#1529（PR-2a：満了の回の行と理由の印）、A3 の 5-3d（記録がそろっているかの判定。4 本とも merge 済み：#1465、#1486・#1490、#1502、#1511）・5-3e（`ledgerCoveredByCheckpoint` の呼び手）と第 3 段の adopt、SessionTasks の第 3 段（実 main の往復）。
 - 担当：再開の判定・突き合わせ・Native の読み＝Mastra（A3）。待ちの結び直しとカードの作り直し＝SessionTasks（共通の main）。loop の再開と本文の保存の分岐＝Pub-G Gap（承認 DR の分担、130 行）。
 
 ## 1. 不変条件
@@ -40,7 +40,7 @@
   5. 起点の user 行が保存済み。assistant 行は「無い」か「部分保存」（第 7 節）。**完全保存なら `not_resumable`**（今の「内容は会話に残っています」の帯のまま。DR-A3-31 の 7）。
   6. **5-3d の「記録がそろっている」の判定を通る。** 未対応の道具（`search_codex`・Chronicle の読み 4 本・`run_research`・Codex の作成更新の応答。A3 DR の 5-3d の「未対応」の項）を手前で呼んだ回や、表に無い道具を呼んだ回は、続けられない。この条件で、問 122・127 の「続ける」が実際に届く範囲が決まる（第 9 節の V7）。
 - 既存の gate（`checkGates`：provider・license・AI 方針・接続先の変化・鍵）はそのまま通す。「作者の Stop・権限が変わった回」を変えない（問 127 の範囲）。
-- 結果は帯の状態の `resumeKind`（`before_response`／`batch_resume`）として返す。wire の語が 1 つ増えるので、契約の足しとして統合に伝える（第 8 節）。
+- 結果は帯の状態の `resumeKind`（`before_response`／`batch_resume`）として返す。wire の語が 1 つ増える。**技術判断（2026-12-07、統合が了承）：** main と renderer の間の内部の語で、送信先・保存範囲・認可を広げず、新しい authority にならない。`resumeKind` は main が導いた値を返すだけで、再開の IPC は main が判定し直し、renderer が渡す値は受けない。承認・実行の可否は変えない（変えるなら PR の前に統合へ知らせる）。
 
 ## 4. 再開の流れ（legacy）
 
@@ -142,4 +142,4 @@
 - `updateToolCall` による capability の更新と `open_approval` の順（第 5 節の `pending`／`not_issued` の窓を実 main で再現できるか）。
 - 台帳の `committed`／`failed` で checkpoint に結果が無い行を、固定の結果にする文言の持ち主（A2 と相談）。
 - 問 118・122・125 の回答の原文との照合。この起案で読んだのは問 127 だけ。
-- 5-3d の 4 本の PR のうち、merge 済みの範囲（第 3 節の 6 の入口をどこまで使えるか）。
+- 第 3 節の 6 の入口で足りない道具が見つかれば、V7 の測定の結果と一緒に統合へ知らせる（5-3d の 4 本は merge 済み）。
