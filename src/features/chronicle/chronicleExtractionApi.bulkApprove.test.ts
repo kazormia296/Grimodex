@@ -653,13 +653,23 @@ describe("Chronicle bulk approve (BAO/1)", () => {
   });
 
   describe("judgement re-read after one-at-a-time operations", () => {
-    it("re-reads once after a decision and updates every proposal's judgement", async () => {
+    it("re-reads every judgement after a decision in a partially applied set", async () => {
+      const application = {
+        commitId: "commit-c",
+        revisionId: "rev-c",
+        appliedEntityKind: "event",
+        appliedEntityId: "event-c",
+        createdAt: "2026-11-12T00:00:00.000Z",
+        applicationKind: "normal",
+        compensatesApplicationId: null,
+      } as const;
       useChronicleExtractionStore
         .getState()
         .setProjection(
           projection([
             proposal("a", { bulkApproval: ELIGIBLE }),
-            proposal("b", { bulkApproval: ELIGIBLE }),
+            proposal("b"),
+            proposal("c", { status: "approved", application }),
           ]),
         );
       useChronicleExtractionStore.getState().selectProposal("b");
@@ -670,8 +680,11 @@ describe("Chronicle bulk approve (BAO/1)", () => {
             status: "rejected",
             bulkApproval: { eligible: false, reasons: ["rejected"] },
           }),
-          nativeRow("b", {
-            bulkApproval: { eligible: false, reasons: ["set-applied"] },
+          nativeRow("b", { bulkApproval: ELIGIBLE }),
+          nativeRow("c", {
+            status: "approved",
+            application,
+            bulkApproval: { eligible: false, reasons: ["approved", "applied"] },
           }),
         ]),
       );
@@ -679,10 +692,15 @@ describe("Chronicle bulk approve (BAO/1)", () => {
       expect(appendHumanDecisionMock).toHaveBeenCalledTimes(1);
       expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1);
       const rows = rowsInStore();
-      expect(rows.map((row) => row.status)).toEqual(["rejected", "unreviewed"]);
-      expect(rows.map((row) => row.bulkApproval?.reasons)).toEqual([
-        ["rejected"],
-        ["set-applied"],
+      expect(rows.map((row) => row.status)).toEqual([
+        "rejected",
+        "unreviewed",
+        "approved",
+      ]);
+      expect(rows.map((row) => row.bulkApproval)).toEqual([
+        { eligible: false, reasons: ["rejected"] },
+        ELIGIBLE,
+        { eligible: false, reasons: ["approved", "applied"] },
       ]);
       expect(useChronicleExtractionStore.getState().selectedProposalId).toBe(
         "b",
