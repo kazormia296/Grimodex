@@ -2,6 +2,11 @@ import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
 import { CollapsibleSection } from "@/features/layout/CollapsibleSection";
+import { ensureSceneInterpretationTranslations } from "./sceneInterpretationTranslations";
+
+// The strings are in this section's lazy chunk, not in the startup dictionary.
+// The shell itself is loaded lazily by its caller, so nothing here is startup JS.
+ensureSceneInterpretationTranslations();
 
 const Panel = lazy(() =>
   import("./SceneInterpretationPanel").then((m) => ({

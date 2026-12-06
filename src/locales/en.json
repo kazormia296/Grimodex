@@ -4263,10 +4263,6 @@
       "review": "This paragraph has review issues"
     },
     "sceneDetail": {
-      "interpretation": {
-        "title": "Interpretations of this scene",
-        "loading": "Loading…"
-      },
       "title": "Scene Details",
       "pov": "POV",
       "location": "Location",
