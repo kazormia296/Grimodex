@@ -88,6 +88,11 @@ export default function RememberRuleSection({
     };
   }, []);
 
+  // 反映できていない「覚える」の控えを、作品設定から 1 回だけ読む（アプリを閉じても残る）。
+  useEffect(() => {
+    void useReapplyLedgerStore.getState().hydrate(projectId);
+  }, [projectId]);
+
   const targetKey = target ? `${target.surface}\u0000${target.entryId}` : null;
   const load = useCallback(async () => {
     if (targetKey === null) return;

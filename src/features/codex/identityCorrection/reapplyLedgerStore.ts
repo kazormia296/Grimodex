@@ -3,23 +3,18 @@ import {
   addPendingReapply,
   listPendingReapply,
   removePendingReapply,
+  type PendingReapply,
+  type PendingReapplyKind,
 } from "./pendingReapply";
 
-/** 当て直しが必要になった操作。失敗の知らせの文（撤回しました／覚えました）を分ける。 */
-export type PendingReapplyKind = "retire" | "learn";
-
-export interface PendingReapply {
-  readonly id: string;
-  readonly kind: PendingReapplyKind;
-}
+export type { PendingReapply, PendingReapplyKind };
 
 /**
  * 撤回のあとの当て直しの、画面をまたぐ状態。
  * - `busy`：当て直しの実行中（作品ごと）。項目の詳細のタブを離れて戻っても、実行中の表示と
  *   押せない状態が続くように、部品の外に置く。
- * - `pending`：当て直しが済んでいない規則の版の ID と種類（作品ごと）。撤回の分だけ作品設定にも
- *   書き、アプリを閉じても残す（書けなくても、このアプリの間は覚えておく）。覚えるの分は、
- *   このアプリの間だけ覚える（アプリを閉じても残すかは、まだ伺っていない）。
+ * - `pending`：当て直しが済んでいない規則の版の ID と種類（作品ごと）。作品設定にも書き、アプリを
+ *   閉じても残す。書けなくても、このアプリの間は覚えておく。
  */
 interface ReapplyLedgerState {
   readonly busy: Readonly<Record<string, boolean>>;
@@ -63,10 +58,7 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
       const task = (async () => {
         let stored: PendingReapply[] = [];
         try {
-          stored = (await listPendingReapply(projectId)).map((id) => ({
-            id,
-            kind: "retire" as const,
-          }));
+          stored = await listPendingReapply(projectId);
         } catch {
           // 読めない時は空として扱う（撤回や当て直しは止めない）。
         }
@@ -90,17 +82,13 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
           ]),
         },
       }));
-      if (kind !== "retire") return;
       try {
-        await addPendingReapply(projectId, revisionId);
+        await addPendingReapply(projectId, revisionId, kind);
       } catch {
         // 控えを書けなくても当て直しは続ける（このアプリの間は覚えている）。
       }
     },
     remove: async (projectId, revisionId) => {
-      const kind = get().pending[projectId]?.find(
-        (entry) => entry.id === revisionId,
-      )?.kind;
       set((state) => ({
         pending: {
           ...state.pending,
@@ -109,7 +97,6 @@ export const useReapplyLedgerStore = create<ReapplyLedgerState>()(
           ),
         },
       }));
-      if (kind === "learn") return;
       try {
         await removePendingReapply(projectId, revisionId);
       } catch {

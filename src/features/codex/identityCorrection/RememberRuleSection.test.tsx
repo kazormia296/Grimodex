@@ -323,7 +323,7 @@ describe("RememberRuleSection", () => {
     );
   });
 
-  it("当て直しに失敗したら「覚えましたが、確認待ちへの反映に失敗しました」と［もう一度反映する］を出し、押すと当て直す（作品設定には書かない）", async () => {
+  it("当て直しに失敗したら「覚えましたが、確認待ちへの反映に失敗しました」と［もう一度反映する］を出し、押すと当て直す（控えは種類つきで作品設定に書き、成功したら消す）", async () => {
     mocks.reapply.mockRejectedValueOnce(new Error("timeout"));
     renderSection();
     fireEvent.click(await learnButton());
@@ -331,16 +331,41 @@ describe("RememberRuleSection", () => {
     expect(failed).toHaveTextContent(
       "覚えましたが、確認待ちへの反映に失敗しました",
     );
-    expect(mocks.ledgerAdd).not.toHaveBeenCalled();
+    expect(mocks.ledgerAdd).toHaveBeenCalledWith(
+      "project-1",
+      "new-rev-1",
+      "learn",
+    );
+    expect(mocks.ledgerRemove).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
     expect(
       await screen.findByTestId("codex-remember-rule-done"),
     ).toHaveTextContent("覚えました。確認待ち 2 件の結び先を直しました。");
     expect(mocks.reapply).toHaveBeenCalledTimes(2);
     expect(mocks.reapply).toHaveBeenLastCalledWith("project-1", "new-rev-1");
+    expect(mocks.ledgerRemove).toHaveBeenCalledWith("project-1", "new-rev-1");
     expect(
       screen.queryByTestId("codex-remember-rule-failed"),
     ).not.toBeInTheDocument();
+  });
+
+  it("アプリを閉じて開き直しても（控えを作品設定から読み直すと）、区画を出さない提案にも失敗の知らせを出し、押すと当て直して控えを消す", async () => {
+    mocks.ledgerList.mockResolvedValue([
+      { id: "learned-9", kind: "learn" },
+      { id: "retired-9", kind: "retire" },
+    ]);
+    renderSection(proposal({ displayTitle: "ミラ・ホーク" }));
+    expect(
+      await screen.findByTestId("codex-remember-rule-failed"),
+    ).toHaveTextContent("覚えましたが、確認待ちへの反映に失敗しました");
+    fireEvent.click(screen.getByRole("button", { name: "もう一度反映する" }));
+    expect(
+      await screen.findByTestId("codex-remember-rule-done"),
+    ).toHaveTextContent("覚えました。");
+    // 撤回の控えは、この区画では当て直さない。
+    expect(mocks.reapply).toHaveBeenCalledTimes(1);
+    expect(mocks.reapply).toHaveBeenCalledWith("project-1", "learned-9");
+    expect(mocks.ledgerRemove).toHaveBeenCalledWith("project-1", "learned-9");
   });
 
   it("撤回の失敗の控えは、この区画には出さない", async () => {

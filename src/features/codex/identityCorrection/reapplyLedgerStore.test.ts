@@ -24,7 +24,7 @@ describe("reapplyLedgerStore", () => {
   });
 
   it("作品設定から 1 回だけ読み、同時に呼んでも読みは 1 回で、読んだ後は読み直さない", async () => {
-    mocks.list.mockResolvedValue(["rev-1"]);
+    mocks.list.mockResolvedValue([{ id: "rev-1", kind: "retire" }]);
     await Promise.all([state().hydrate("p1"), state().hydrate("p1")]);
     await state().hydrate("p1");
     expect(mocks.list).toHaveBeenCalledTimes(1);
@@ -32,15 +32,19 @@ describe("reapplyLedgerStore", () => {
   });
 
   it("読む間に足された ID を消さず、同じ ID は 1 つにする", async () => {
-    let resolveList: (ids: string[]) => void = () => {};
+    type Stored = { id: string; kind: "retire" | "learn" }[];
+    let resolveList: (ids: Stored) => void = () => {};
     mocks.list.mockReturnValue(
-      new Promise<string[]>((resolve) => {
+      new Promise<Stored>((resolve) => {
         resolveList = resolve;
       }),
     );
     const hydrating = state().hydrate("p1");
     await state().add("p1", "rev-new", "retire");
-    resolveList(["rev-old", "rev-new"]);
+    resolveList([
+      { id: "rev-old", kind: "retire" },
+      { id: "rev-new", kind: "retire" },
+    ]);
     await hydrating;
     expect(state().pending.p1).toEqual([
       { id: "rev-old", kind: "retire" },
@@ -63,20 +67,25 @@ describe("reapplyLedgerStore", () => {
     expect(state().pending.p1).toEqual([]);
   });
 
-  it("覚えるの分は作品設定に書かず（アプリの間だけ覚える）、消す時も作品設定に触らない", async () => {
+  it("覚えるの分も、種類つきで作品設定に書き、消す時も作品設定から消す", async () => {
     await state().add("p1", "rev-learn", "learn");
     expect(state().pending.p1).toEqual([{ id: "rev-learn", kind: "learn" }]);
-    expect(mocks.add).not.toHaveBeenCalled();
+    expect(mocks.add).toHaveBeenCalledWith("p1", "rev-learn", "learn");
     await state().remove("p1", "rev-learn");
     expect(state().pending.p1).toEqual([]);
-    expect(mocks.remove).not.toHaveBeenCalled();
+    expect(mocks.remove).toHaveBeenCalledWith("p1", "rev-learn");
   });
 
-  it("撤回と覚えるが混ざっても、撤回の分だけを作品設定に書く", async () => {
-    await state().add("p1", "rev-retire", "retire");
-    await state().add("p1", "rev-learn", "learn");
-    expect(mocks.add).toHaveBeenCalledTimes(1);
-    expect(mocks.add).toHaveBeenCalledWith("p1", "rev-retire");
+  it("撤回と覚えるが混ざっても、それぞれの種類のまま読み直せる", async () => {
+    mocks.list.mockResolvedValue([
+      { id: "rev-a", kind: "retire" },
+      { id: "rev-b", kind: "learn" },
+    ]);
+    await state().hydrate("p1");
+    expect(state().pending.p1).toEqual([
+      { id: "rev-a", kind: "retire" },
+      { id: "rev-b", kind: "learn" },
+    ]);
   });
 
   it("実行中の印は作品ごとで、別の作品に影響しない", () => {
