@@ -26,7 +26,7 @@
 
 ## DR-SRA1-S1-2　重複の調べ直し（D3）
 
-- 題の比べ方は画面の `sameChronicleEventTitle`（trim → NFC → 小文字）と同じにする。全角と半角の同一視などは足さない。前後の空白は、JavaScript と Rust のどちらかが落とす字を両方とも落とす（疑いを出す側）。同じ例の file を、Rust と画面の両方の試験が読む。Unicode の版の差には仕組みが無い（残る制限）。
+- 題の比べ方は画面の `sameChronicleEventTitle`（trim → NFC → 小文字）と同じにする。全角と半角の同一視などは足さない。前後の空白は、Rust の `char::is_whitespace` と U+FEFF（ECMAScript の集合に Rust だけが落とす U+0085 を足した和集合）を、画面と Native の両方で落とす（疑いを出す側）。段 1 の時点では画面が U+0085 を落とさずずれていたので、`sra1-title-parity-decisions.md`（③）で画面に足した。同じ例の file を、Rust と画面の両方の試験が読む。Unicode の版の差には仕組みが無い（残る制限）。
 - 比べる相手は、抽出の一覧と同じ「その作品の年表の全部の出来事」。plan の中のどの DML よりも前の状態に対して判定する。
 - 「作者の選択がある」は、現行の版の最新の決定が、人の承認で `probableDuplicateChoice: "create-as-new"` を持つこと。行の選び方は、取り込みの今の承認の検査と同じにする。
 - 成功済みの要求の再送は、調べ直しより先に同じ結果を返す。
