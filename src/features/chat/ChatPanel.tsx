@@ -43,6 +43,7 @@ import {
 import { ChatInput } from "./components/ChatInput";
 import { AgentProgressBar } from "./components/AgentProgressBar";
 import { UserQuestionCard } from "./components/UserQuestionCard";
+import AgentApprovalSlot from "./components/agentApproval/AgentApprovalSlot";
 import { CodexApprovalCard } from "./components/CodexApprovalCard";
 import { QuickActionStrip } from "./components/QuickActionStrip";
 import { ChatRecallPromoteBanner } from "./components/ChatRecallPromoteBanner";
@@ -112,12 +113,6 @@ const ProfileEgressChatClosureProbe = /* @__PURE__ */ lazy(() =>
   import("@/features/profile-egress/ProfileEgressChatClosureProbe").catch(
     () => ({ default: () => null }),
   ),
-);
-
-// AI の書き換えの承認カード（A2）。起動時の graph には入らず、旗が閉じている間は
-// 読み込まれない。待ちの持ち主は承認の関門で、ここは登録簿を読む部品を出すだけ。
-const AgentApprovalHost = /* @__PURE__ */ lazy(
-  () => import("./components/agentApproval/AgentApprovalHost"),
 );
 
 /**
@@ -519,12 +514,10 @@ function ChatMessageViewport({
               />
             )}
             {AGENT_APPROVAL_ENABLED && activeSessionId && activeProjectId && (
-              <Suspense fallback={null}>
-                <AgentApprovalHost
-                  conversationId={activeSessionId}
-                  projectId={activeProjectId}
-                />
-              </Suspense>
+              <AgentApprovalSlot
+                conversationId={activeSessionId}
+                projectId={activeProjectId}
+              />
             )}
             {pendingUserQuestion &&
               pendingUserQuestion.sessionId === activeSessionId && (
