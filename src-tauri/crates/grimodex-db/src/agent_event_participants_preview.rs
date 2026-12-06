@@ -397,8 +397,11 @@ mod tests {
     fn preview_matches_writer_for_empty_and_roleless_requests() {
         let db = fixture();
         let empty = assert_writer_matches_preview(&db, "ai", json!({"codexEntryIds": []}), "allow");
+        // 保持される hidden の並びは writer の SELECT（ORDER BY なし）に従うので、順序に頼らず比べる。
+        let mut retained = empty["after"].as_array().unwrap().clone();
+        retained.sort_by_key(|row| row["codexEntryId"].as_str().unwrap().to_owned());
         assert_eq!(
-            empty["after"],
+            Value::Array(retained),
             json!([
                 after_row(row("secret-a", "Secret A", Some("witness"), true), true),
                 after_row(row("secret-b", "Secret B", Some("guard"), true), true),
@@ -514,6 +517,12 @@ mod tests {
             request("ai", &json!({"codexEntryIds": [], "unknown": true})),
             request("ai", &json!({"codexEntryIds": [], "projectId": "p"})),
             request("ai", &json!({"codexEntryIds": [], "surface": "mcp"})),
+            request("ai", &json!({"codexEntryIds": [], "surface": "manual"})),
+            request("ai", &json!({"codexEntryIds": [], "surface": "import"})),
+            request(
+                "ai",
+                &json!({"codexEntryIds": [], "surface": "unknown-surface"}),
+            ),
             request("ai", &json!({"participantRoles": []})),
             request("ai", &json!({"codexEntryIds": [false]})),
         ] {
