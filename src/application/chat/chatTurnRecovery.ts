@@ -35,10 +35,44 @@ type CompletedTurn = {
   retry: () => Promise<void>;
   sessionId: string;
   userMetadata?: string;
+  recordUserTimelapse?: false;
   assistantMessage?: ChatMessage;
   terminalWord?: FinalizingWord;
   closedWord?: ClosingWord;
 };
+
+function stoppedAgentMetadata(
+  metadata: ChatMessage["metadata"],
+  approvalTimedOut: boolean,
+): string {
+  return JSON.stringify({
+    ...parseMetadataRecord(metadata),
+    stopped: true,
+    ...(approvalTimedOut ? { stop_reason: "approval_timeout" } : {}),
+  });
+}
+
+async function persistStoppedAgentTurn(
+  deps: {
+    persistCompletedTurn: (turn: CompletedTurn) => Promise<void>;
+    debugLog: {
+      warn: (scope: string, operation: string, detail: string) => void;
+    };
+    errorDetail: (error: unknown) => string;
+  },
+  turn: CompletedTurn,
+): Promise<void> {
+  try {
+    await deps.persistCompletedTurn(turn);
+  } catch (error) {
+    deps.debugLog.warn(
+      "ChatStore",
+      "persist stopped agent turn",
+      deps.errorDetail(error),
+    );
+    throw error;
+  }
+}
 
 export function createTurnRecovery(input: {
   runtime: ChatTurnRuntime;
@@ -131,6 +165,11 @@ export function createTurnRecovery(input: {
     titleLanguage: string;
   }) => void;
   persistCompletedTurn: (input: CompletedTurn) => Promise<void>;
+  persistApprovalTimedOutReply: (input: {
+    assistantRow: AssistantRowReservation;
+    canPersist: () => boolean;
+    showReply: (message: ChatMessage) => void;
+  }) => Promise<void>;
   preserveFailedAnchoredTurn: (error: unknown) => Promise<boolean>;
   hasManualSessionTitleInStore: (sessionId: string) => boolean;
   hasManualSessionTitle: (
@@ -202,7 +241,8 @@ export function createTurnRecovery(input: {
         : {}),
       onRegister: () => {
         const reservation = reserveChatMessageAdds([
-          ...(input.userMessageAlreadySaved
+          ...(input.userMessageAlreadySaved ||
+          turn.recordUserTimelapse === false
             ? []
             : [
                 {
@@ -450,11 +490,10 @@ export function createTurnRecovery(input: {
       .get()
       .messages.find((message) => message.id === args.assistantMessageId);
     const approvalTimedOut = args.sendControl.stopReason === "approval_timeout";
-    const stoppedMetadata = JSON.stringify({
-      ...parseMetadataRecord(assistant?.metadata),
-      stopped: true,
-      ...(approvalTimedOut ? { stop_reason: "approval_timeout" } : {}),
-    });
+    const stoppedMetadata = stoppedAgentMetadata(
+      assistant?.metadata,
+      approvalTimedOut,
+    );
     args.set((state) => ({
       messages: state.messages.map((message) =>
         message.id === args.assistantMessageId
@@ -533,30 +572,64 @@ export function createTurnRecovery(input: {
           }
         : {}),
     });
-    try {
-      await args.persistCompletedTurn({
-        retry,
-        sessionId: sessionId!,
-        ...(word === "author_stop"
-          ? { terminalWord: word }
-          : { closedWord: word }),
-        ...(userMetadata ? { userMetadata } : {}),
-        ...(recoverableStoppedAssistant
-          ? { assistantMessage: recoverableStoppedAssistant }
-          : {}),
-      });
-    } catch (error) {
-      args.debugLog.warn(
-        "ChatStore",
-        "persist stopped agent turn",
-        args.errorDetail(error),
-      );
-      throw error;
-    }
+    await persistStoppedAgentTurn(args, {
+      retry,
+      sessionId: sessionId!,
+      ...(word === "author_stop"
+        ? { terminalWord: word }
+        : { closedWord: word }),
+      ...(userMetadata ? { userMetadata } : {}),
+      ...(recoverableStoppedAssistant
+        ? { assistantMessage: recoverableStoppedAssistant }
+        : {}),
+    });
     return true;
   };
 
   return {
+    async persistApprovalTimedOutReply({
+      assistantRow,
+      canPersist,
+      showReply,
+    }) {
+      const metadata = stoppedAgentMetadata(
+        input.assistantMessage.metadata,
+        true,
+      );
+      const assistantMessage = {
+        ...input.assistantMessage,
+        content: input.getObservedResponseText(),
+        model: input.routeModel,
+        metadata,
+      };
+      const { sessionId } = assistantMessage;
+      try {
+        showReply(assistantMessage);
+        await persistStoppedAgentTurn(
+          {
+            persistCompletedTurn,
+            debugLog: input.debugLog,
+            errorDetail: input.errorDetail,
+          },
+          {
+            sessionId,
+            assistantMessage,
+            recordUserTimelapse: false,
+            retry: async () => {
+              if (!canPersist())
+                throw new Error("再開した回の権限が変わりました");
+              await assistantRow.persist(sessionId, assistantMessage.content, {
+                model: assistantMessage.model,
+                metadata,
+              });
+            },
+          },
+        );
+      } finally {
+        // 保存を再試行する場合にも終了通知は最初の一度に限る。
+        await agentRun?.closed("abandoned").catch(() => {});
+      }
+    },
     persistAgentTurn(turn) {
       const savesAssistant =
         turn.sessionId &&
