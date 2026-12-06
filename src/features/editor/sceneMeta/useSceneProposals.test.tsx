@@ -25,6 +25,7 @@ function proposal(
 ): SceneProposalItem {
   return {
     proposalId,
+    runId: "run-1",
     revisionId: `revision-${proposalId}`,
     title: "門が開いた",
     evidence: [{ sceneId, quote: "門が開いた。" }],
