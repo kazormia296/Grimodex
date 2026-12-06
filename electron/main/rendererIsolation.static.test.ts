@@ -750,7 +750,7 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
       // The request controller and the router.
       "createProfileActivationController({ backend, gate: profileEgress, inFlight: mainGrantInFlight, confirm: profileActivationCiSeam?.confirm, });",
       // DR-JF-14: the panel follow is the router's last argument.
-      "mainGrant, profileActivation, aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, { enabled: false }, undefined, createPanelWorkspaceFollow({",
+      "mainGrant, profileActivation, aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, agentRunRecording.legacyRunRecording, undefined, createPanelWorkspaceFollow({",
       // R-3: the seam refuses the ordinary data directories.
       "defaultUserDataDirs: defaultUserDataDirectoriesForApp(app),",
     ]) {

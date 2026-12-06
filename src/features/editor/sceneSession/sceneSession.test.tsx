@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { createEditorMutationGate } from "@/features/editor/document/mutationGate";
 import type { LoadedEditorBinding } from "@/features/editor/document/types";
 import { useEditorDocumentSession } from "@/features/editor/document/useEditorDocumentSession";
 import { createSceneSession } from "./sceneSession";
@@ -16,8 +17,8 @@ const binding = (loadedVersion: number): LoadedEditorBinding => ({
 describe("createSceneSession", () => {
   it("同じ session の gate は版と編集世代を共有し、書き換え中の深さは画面ごと", () => {
     const session = createSceneSession();
-    const left = session.createGate();
-    const right = session.createGate();
+    const left = createEditorMutationGate(session.shared);
+    const right = createEditorMutationGate(session.shared);
 
     left.commitLoad(binding(1));
     expect(right.captureSave()).toEqual({
@@ -41,8 +42,8 @@ describe("createSceneSession", () => {
   });
 
   it("別の session とは何も共有しない", () => {
-    const one = createSceneSession().createGate();
-    const other = createSceneSession().createGate();
+    const one = createEditorMutationGate(createSceneSession().shared);
+    const other = createEditorMutationGate(createSceneSession().shared);
     one.commitLoad(binding(1));
     one.markEdited();
     expect(other.captureSave()).toBeNull();
