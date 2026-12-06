@@ -81,7 +81,12 @@ export function createNativeTurnPersistenceReader(
       typeof value.userMessageComplete !== "boolean" ||
       typeof value.assistantMessageComplete !== "boolean" ||
       typeof value.assistantContentPresent !== "boolean" ||
-      (value.assistantContentPresent && !value.assistantMessageComplete)
+      (value.assistantPartial !== undefined &&
+        typeof value.assistantPartial !== "boolean") ||
+      (value.assistantPartial && value.assistantMessageComplete) ||
+      (value.assistantContentPresent &&
+        !value.assistantMessageComplete &&
+        !value.assistantPartial)
     ) {
       throw new Error("AGENT_RUN_PERSISTENCE_UNAVAILABLE");
     }
