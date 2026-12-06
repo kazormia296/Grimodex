@@ -1,5 +1,6 @@
 import i18next from "@/lib/i18n";
 import type { TFunction } from "i18next";
+import type { ChronicleBatchApplyResult } from "./chronicleBatchApply";
 import type { ChronicleProposalActionResult } from "./extraction/chronicleProposalActions";
 
 const translations = {
@@ -45,6 +46,19 @@ const translations = {
     retryDecision: "同じ判断を記録する",
     retryApply: "取り込みだけやり直す",
     retryDuplicate: "重複の判断を選び直す",
+    batch: {
+      applied: "{{count}} 件を年表に追加",
+      "already-applied": "{{count}} 件はすでに取り込み済み",
+      "review-only": "{{count}} 件は設定で取り込み待ち",
+      "engine-disabled": "{{count}} 件は現在取り込み不可",
+      "duplicate-review-required": "{{count}} 件は選択待ち",
+      stale: "{{count}} 件は提案の状態が変化",
+      failed: "{{count}} 件は取り込みに失敗",
+      "confirmation-pending": "{{count}} 件は確認待ち",
+      stopped: "{{count}} 件は停止で未処理",
+      separator: "、",
+      end: "。",
+    },
     choices: {
       "create-as-new": "別の出来事として入れる",
       "skip-as-same": "同じものとして入れない",
@@ -94,6 +108,19 @@ const translations = {
     retryDecision: "Record the same decision",
     retryApply: "Retry timeline import",
     retryDuplicate: "Choose how to handle the possible match again",
+    batch: {
+      applied: "Added {{count}} to the timeline",
+      "already-applied": "{{count}} already in the timeline",
+      "review-only": "{{count}} blocked by timeline import settings",
+      "engine-disabled": "{{count}} currently unavailable to import",
+      "duplicate-review-required": "{{count}} awaiting a choice",
+      stale: "{{count}} changed since loading",
+      failed: "{{count}} could not be added",
+      "confirmation-pending": "{{count}} awaiting confirmation",
+      stopped: "{{count}} left unprocessed after stopping",
+      separator: ", ",
+      end: ".",
+    },
     choices: {
       "create-as-new": "Add as a separate event",
       "skip-as-same": "Skip as the same event",
@@ -161,4 +188,24 @@ export function chronicleActionResultText(
         .filter(Boolean)
         .join(" ");
   }
+}
+
+export function chronicleBatchApplyResultText(
+  t: TFunction,
+  { counts, items }: ChronicleBatchApplyResult,
+): string {
+  const reasons = { "review-only": 0, "engine-disabled": 0 };
+  for (const { result } of items) {
+    if (result.kind === "approved-not-applied") reasons[result.reason] += 1;
+  }
+  const { "approved-not-applied": _approvedNotApplied, ...otherCounts } =
+    counts;
+  const phrases = Object.entries({ ...otherCounts, ...reasons }).flatMap(
+    ([kind, count]) =>
+      count > 0 ? [t(`chronicle.actionResult.batch.${kind}`, { count })] : [],
+  );
+  return phrases.length > 0
+    ? phrases.join(t("chronicle.actionResult.batch.separator")) +
+        t("chronicle.actionResult.batch.end")
+    : "";
 }

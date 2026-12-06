@@ -188,6 +188,70 @@ function inlineArtifact<T>(
     )?.payloadJson as T | undefined;
 }
 
+function proposalPlan(bundle: GetRunReviewBundleResult) {
+  return inlineArtifact<{
+    readonly proposalSetId?: string;
+    readonly planned: readonly PlannedProposal[];
+  }>(bundle, CHRONICLE_EXTRACT_ARTIFACT_KINDS.proposals);
+}
+
+export async function getChronicleProposalApplyOrder({
+  projectId,
+  runId,
+}: Pick<ChronicleProposalActionRef, "projectId" | "runId">) {
+  let bundle: GetRunReviewBundleResult;
+  try {
+    bundle = await narrativeExtractionGetRunReviewBundle({ projectId, runId });
+  } catch (error) {
+    if (isMissingRun(error)) return null;
+    throw error;
+  }
+  const set = bundle.proposalSet;
+  if (
+    bundle.projectId !== projectId ||
+    bundle.runId !== runId ||
+    !set ||
+    set.projectId !== projectId ||
+    set.runId !== runId ||
+    set.setKind !== "chronicle.extract.review@1"
+  ) {
+    return null;
+  }
+  const plan = proposalPlan(bundle);
+  if (
+    !plan?.planned ||
+    (plan.proposalSetId !== undefined &&
+      plan.proposalSetId !== set.proposalSetId)
+  ) {
+    throw new Error("NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT:");
+  }
+  const indexByKey = new Map(
+    plan.planned.map((row, index) => [plannedProposalKey(row, index), index]),
+  );
+  const indexByProposalId = new Map<string, number>();
+  for (const row of bundle.proposals) {
+    if (
+      row.proposalSetId !== set.proposalSetId ||
+      row.kind !== CHRONICLE_EVENT_PROPOSAL_KIND
+    ) {
+      continue;
+    }
+    const index = indexByKey.get(row.proposalKey);
+    if (index !== undefined) indexByProposalId.set(row.proposalId, index);
+  }
+  return {
+    createdAt: set.createdAt,
+    proposalSetId: set.proposalSetId,
+    indexByProposalId,
+  };
+}
+
+function isMissingRun(error: unknown): boolean {
+  return /narrative extraction run (?:not found|project mismatch)$/u.test(
+    String(error),
+  );
+}
+
 function currentApproval(proposal: ReviewBundleProposal, ref: BoundRef) {
   const latest = proposal.latestDecision;
   return proposal.status === "approved" &&
@@ -217,12 +281,7 @@ export async function getChronicleProposalActionTarget(
       runId: ref.runId,
     });
   } catch (error) {
-    if (
-      !isCurrentMutationAuthority(authority) ||
-      /narrative extraction run (?:not found|project mismatch)$/u.test(
-        String(error),
-      )
-    ) {
+    if (!isCurrentMutationAuthority(authority) || isMissingRun(error)) {
       return { kind: "stale", ref };
     }
     return failure(ref, "target", error, "unknown", "reload");
@@ -253,10 +312,7 @@ export async function getChronicleProposalActionTarget(
   const bound = { ...ref, proposalSetId: set.proposalSetId };
   try {
     const kinds = CHRONICLE_EXTRACT_ARTIFACT_KINDS;
-    const plan = inlineArtifact<{
-      readonly proposalSetId?: string;
-      readonly planned: readonly PlannedProposal[];
-    }>(bundle, kinds.proposals);
+    const plan = proposalPlan(bundle);
     const planned = plan?.planned?.find(
       (row, index) => plannedProposalKey(row, index) === proposal.proposalKey,
     );
