@@ -170,6 +170,12 @@ export interface CodexEntityReviewProposal {
    * `isLearnedRuleChangeBlocked`。
    */
   readonly learnedRuleChanged?: boolean;
+  /**
+   * 同じ表記に、違う項目を指す覚えた規則が 2 つ以上当たり、規則を使わずに出している。
+   * 解析した直後は規則の読み取りの結果から、開き直した時は規則を読み直して付く。
+   * 表示だけで、承認は止めない。扱いは `isLearnedRuleConflictShown`。
+   */
+  readonly learnedRuleConflict?: boolean;
 }
 
 export interface CodexRelationReviewProposal {
