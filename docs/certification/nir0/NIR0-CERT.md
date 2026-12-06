@@ -109,6 +109,20 @@ Projection execution state.
 | Workspace replacement or live Event Catalog drift | fail before Run/Artifact/Proposal/Application DML at every guarded boundary |
 | explicit Run cancellation | Run/active Tasks cancel and all running Attempts terminalize with `NEX_RUN_CANCELLED` in one transaction |
 
+Amendment (2026-12-06, SRA/1 D2/D3, user confirmation 50): for the Prepare and
+Apply of a current-format Chronicle extraction import only, the "live Event
+Catalog drift" half of the row above no longer applies. Native instead re-checks
+the title of each selected Proposal's current Revision against the current
+Events, inside the same transaction and before any domain DML, and fails closed
+on a match unless the latest Decision on that Revision is a Human approval that
+chose to create a new Event. A replayed request (a repeated Prepare, or an Apply
+that already succeeded) returns its recorded result without re-checking; the
+first Apply of a prepared Commit re-checks again. An Apply rejected by this
+re-check marks the prepared Commit `invalidated` in a separate transaction. Task
+claim and finish, resume discovery and Redo keep the drift rejection, and
+Workspace replacement is unchanged. The candidate ledger below predates this
+amendment.
+
 ## Candidate validation ledger
 
 The following results belong to candidate

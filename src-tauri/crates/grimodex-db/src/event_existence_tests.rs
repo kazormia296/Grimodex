@@ -388,7 +388,7 @@ fn only_the_native_existence_writer_can_append_after_apply() {
         + start;
     assert_eq!(
         hex::encode(Sha256::digest(&source.as_bytes()[start..end])),
-        "a47bd72dc0a5d379a248eccaff9fafe3493b481f366f985fc1b3c410ea4e2b4a"
+        "814a147386205edc0a3b004d39ffcfbc2d40bb670098a31f45226b968ad1f707"
     );
     // Which production functions append decisions at all is pinned by
     // `proposal_decision_writer_inventory` (narrative_scope_storage_authority).
@@ -405,7 +405,6 @@ fn only_the_native_existence_writer_can_append_after_apply() {
     assert_eq!(writer.matches(insertion).count(), 1);
     for check in [
         "ensure_proposal_not_applied",
-        "ensure_current_chronicle_proposal_set_unconsumed",
         "validate_current_chronicle_decision_against_plan",
     ] {
         assert!(source[start..end].contains(check));
