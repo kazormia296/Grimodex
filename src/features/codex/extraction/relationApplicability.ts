@@ -10,6 +10,7 @@ import type {
   CodexStructureCatalogSnapshot,
 } from "../codexStructureExtractionStore";
 import {
+  BLOCKED_REASON_RELATION_DUPLICATE,
   BLOCKED_REASON_RELATION_ENDPOINTS,
   BLOCKED_REASON_RELATION_SELF,
 } from "./blockedReasons";
@@ -44,6 +45,41 @@ function findEntityForEndpoint(
   );
 }
 
+function resolveRelationEndpointEntities(args: {
+  readonly relation: CreateCodexRelationProposal;
+  readonly entities: readonly CodexEntityReviewProposal[];
+}): {
+  readonly subject: CodexEntityReviewProposal | undefined;
+  readonly object: CodexEntityReviewProposal | undefined;
+} {
+  const deps = args.relation.dependencies.map((dep) => dep.proposalId);
+  return {
+    subject: findEntityForEndpoint(
+      args.entities,
+      args.relation.payload.subjectEntityId,
+      deps,
+    ),
+    object: findEntityForEndpoint(
+      args.entities,
+      args.relation.payload.objectEntityId,
+      deps,
+    ),
+  };
+}
+
+function resolveRelationEndpointSemanticId(
+  entity: CodexEntityReviewProposal | undefined,
+  catalog: CodexStructureCatalogSnapshot | null | undefined,
+): string | null {
+  if (!entity) return null;
+  const binding = entity.proposal.payload.binding;
+  if (binding.kind === "bind-existing") {
+    return resolveEndpointEntryId(entity, catalog);
+  }
+  if (binding.kind === "create-new") return `new:${entity.proposalId}`;
+  return null;
+}
+
 /**
  * Resolve Codex entry IDs for Relation endpoints when both are bind-existing.
  */
@@ -52,17 +88,7 @@ export function resolveRelationEndpointEntryIds(args: {
   readonly entities: readonly CodexEntityReviewProposal[];
   readonly catalog: CodexStructureCatalogSnapshot | null | undefined;
 }): { readonly fromCodexId: string; readonly toCodexId: string } | null {
-  const deps = args.relation.dependencies.map((dep) => dep.proposalId);
-  const subject = findEntityForEndpoint(
-    args.entities,
-    args.relation.payload.subjectEntityId,
-    deps,
-  );
-  const object = findEntityForEndpoint(
-    args.entities,
-    args.relation.payload.objectEntityId,
-    deps,
-  );
+  const { subject, object } = resolveRelationEndpointEntities(args);
   const fromCodexId = resolveEndpointEntryId(subject, args.catalog);
   const toCodexId = resolveEndpointEntryId(object, args.catalog);
   if (!fromCodexId || !toCodexId) return null;
@@ -82,6 +108,28 @@ export function buildRelationSemanticKeyForReview(args: {
     projectId: args.projectId,
     fromCodexId: endpoints.fromCodexId,
     toCodexId: endpoints.toCodexId,
+    relationType: relation.relationType,
+    directionality: relation.directionality,
+    forwardLabel: relation.forwardLabel,
+    inverseLabel: relation.inverseLabel,
+  });
+}
+
+function buildRelationSemanticKeyForDuplicateCheck(args: {
+  readonly projectId: string;
+  readonly relation: CreateCodexRelationProposal;
+  readonly entities: readonly CodexEntityReviewProposal[];
+  readonly catalog: CodexStructureCatalogSnapshot | null | undefined;
+}): string | null {
+  const { subject, object } = resolveRelationEndpointEntities(args);
+  const fromCodexId = resolveRelationEndpointSemanticId(subject, args.catalog);
+  const toCodexId = resolveRelationEndpointSemanticId(object, args.catalog);
+  if (!fromCodexId || !toCodexId) return null;
+  const { relation } = args.relation.payload;
+  return buildCodexRelationSemanticKey({
+    projectId: args.projectId,
+    fromCodexId,
+    toCodexId,
     relationType: relation.relationType,
     directionality: relation.directionality,
     forwardLabel: relation.forwardLabel,
@@ -201,7 +249,7 @@ export function rematchCodexRelationProposals(args: {
   readonly existingRelations: readonly ExistingRelationCatalogRecord[];
   readonly catalog: CodexStructureCatalogSnapshot | null | undefined;
 }): readonly CodexRelationReviewProposal[] {
-  return args.relations.map((relation) =>
+  const evaluated = args.relations.map((relation) =>
     evaluateCodexRelationApplicability({
       relation,
       entities: args.entities,
@@ -210,4 +258,56 @@ export function rematchCodexRelationProposals(args: {
       catalog: args.catalog,
     }),
   );
+  const owners = new Map<string, CodexRelationReviewProposal>();
+  for (const relation of evaluated) {
+    const key = buildRelationSemanticKeyForDuplicateCheck({
+      projectId: args.projectId,
+      relation: relation.proposal,
+      entities: args.entities,
+      catalog: args.catalog,
+    });
+    if (!key) continue;
+    if (
+      !relation.application &&
+      !(
+        relation.applicability === "applicable" &&
+        relation.status === "approved"
+      )
+    ) {
+      continue;
+    }
+    const owner = owners.get(key);
+    if (
+      !owner ||
+      (relation.application && !owner.application) ||
+      (Boolean(relation.application) === Boolean(owner.application) &&
+        relation.proposalId < owner.proposalId)
+    ) {
+      owners.set(key, relation);
+    }
+  }
+  return evaluated.map((relation) => {
+    const key = buildRelationSemanticKeyForDuplicateCheck({
+      projectId: args.projectId,
+      relation: relation.proposal,
+      entities: args.entities,
+      catalog: args.catalog,
+    });
+    const owner = key ? owners.get(key) : undefined;
+    if (
+      !owner ||
+      owner.proposalId === relation.proposalId ||
+      relation.application ||
+      relation.applicability !== "applicable"
+    ) {
+      return relation;
+    }
+    return {
+      ...relation,
+      applicability: "blocked" as const,
+      blockedReason: BLOCKED_REASON_RELATION_DUPLICATE,
+      status: relation.status === "approved" ? "unreviewed" : relation.status,
+      compiledOperation: null,
+    };
+  });
 }
