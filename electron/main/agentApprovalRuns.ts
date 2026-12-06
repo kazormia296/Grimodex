@@ -181,7 +181,8 @@ export function createAgentApprovalRuns(options: {
       const id = callId(key);
       const call = calls.get(id);
       const signal = call?.run.controller?.signal;
-      if (!call || call.started || !signal) {
+      // まとめて閉じる間は、まだ閉じていない回の開始も通さない。
+      if (!call || call.started || !signal || closingMany) {
         return { kind: "refused", reason: "unavailable" };
       }
       call.started = true;

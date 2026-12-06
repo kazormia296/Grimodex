@@ -405,4 +405,30 @@ describe("agentApprovalRuns", () => {
       expect(runs.hold(lateRun, lateCall, lateOpen)).toBe(true);
     },
   );
+
+  it.each(["closeSender", "closeAll"] as const)(
+    "does not start a held run from an abort listener during %s",
+    async (method) => {
+      const runs = setup();
+      const nextRun = { ...run, operationId: "next" };
+      const nextCall = { ...call, toolCallId: "next" };
+      const nextOpen = vi.fn(async () => approved);
+      let nextResult: Promise<AgentApprovalBeginResult> | undefined;
+      runs.hold(run, call, (signal) => {
+        signal.addEventListener("abort", () => {
+          nextResult = runs.begin(nextCall);
+        });
+        return waitForAbort(signal);
+      });
+      runs.hold(nextRun, nextCall, nextOpen);
+      const result = runs.begin(call);
+
+      if (method === "closeSender") runs.closeSender(run.senderId);
+      else runs.closeAll();
+
+      await expect(result).resolves.toEqual(aborted);
+      await expect(nextResult).resolves.toEqual(unavailable);
+      expect(nextOpen).not.toHaveBeenCalled();
+    },
+  );
 });
