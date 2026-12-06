@@ -54,6 +54,7 @@ async function openValidatedWorkspace(
     if (outcome !== "opened") return outcome;
 
     // Trust only a Workspace that actually became the hydrated authority.
+    // Main reopens panel windows for it once this save succeeds (DR-JF-14).
     const currentTrusted = get().globalSettings?.trustedWorkspaces ?? [];
     if (!currentTrusted.includes(path)) {
       await get().updateGlobalSettings({

@@ -313,12 +313,14 @@ export function buildAgentRunCutCheckpoint(
     summary: cut.summary.toWellFormed(),
     tokensUsed: cut.tokensUsed,
     ...(cut.basis ? { basis: cut.basis } : {}),
-    ...(cut.exposure ? { exposure: cut.exposure } : {}),
+    ...(!cut.isError && cut.exposure !== undefined
+      ? { exposure: cut.exposure }
+      : {}),
     ...(tool.name === "search_events"
       ? { contentOmitted: true }
       : { content: cut.content.toWellFormed() }),
   };
-  const next = prepareAgentRunCheckpoint({
+  const candidate: AgentRunCheckpointV1 = {
     ...checkpoint,
     ...(checkpoint.question?.toolUseId === cut.toolUseId
       ? { question: null, phase: "batch" }
@@ -327,7 +329,16 @@ export function buildAgentRunCutCheckpoint(
       ...checkpoint.conversation.slice(0, -1),
       { ...latest, results: [...latest.results, result] },
     ],
-  });
+  };
+  let next = prepareAgentRunCheckpoint(candidate);
+  if (!next && result.basis) {
+    delete result.basis;
+    next = prepareAgentRunCheckpoint(candidate);
+  }
+  if (!next && result.exposure) {
+    delete result.exposure;
+    next = prepareAgentRunCheckpoint(candidate);
+  }
   if (next) tool.cutDigest = cutDigest;
   return next;
 }

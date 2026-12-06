@@ -2,6 +2,9 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
+import { BLOCKED_REASON_LEARNED_RULE_CHANGED } from "./extraction/blockedReasons";
+import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
+import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
 import { CodexEntityProposalCard } from "./CodexEntityProposalCard";
 import { CodexEntityResolutionPicker } from "./CodexEntityResolutionPicker";
 import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
@@ -91,6 +94,11 @@ export function CodexEntityProposalReview({
     [proposals, selectedProposalId],
   );
 
+  const sceneNotes = useMemo(
+    () => computeProposalSceneNotes(proposals),
+    [proposals],
+  );
+
   const [draftName, setDraftName] = useState<string | null>(null);
   const [draftSummary, setDraftSummary] = useState<string | null>(null);
   const [bulkApproving, setBulkApproving] = useState(false);
@@ -125,6 +133,7 @@ export function CodexEntityProposalReview({
     (proposal) =>
       proposal.applicability === "applicable" &&
       proposal.status === "unreviewed" &&
+      !isLearnedRuleChangeBlocked(proposal) &&
       isSafeForCodexEntityBulkApprove(proposal.safety),
   );
   const safeCount = safeProposals.length;
@@ -365,6 +374,7 @@ export function CodexEntityProposalReview({
                 proposal={proposal}
                 selected={proposal.proposalId === selectedProposalId}
                 targetName={targetNameOf(proposal)}
+                sceneNote={sceneNotes.get(proposal.proposalId)}
                 onSelect={() => handleSelect(proposal.proposalId)}
                 onDecide={(status) => {
                   if (!boundToStore) return;
@@ -654,7 +664,14 @@ export function CodexEntityProposalReview({
               ))}
 
             <CodexExtractionEvidencePane
-              proposal={selected}
+              proposal={
+                isLearnedRuleChangeBlocked(selected)
+                  ? {
+                      ...selected,
+                      blockedReason: BLOCKED_REASON_LEARNED_RULE_CHANGED,
+                    }
+                  : selected
+              }
               bindingLabels={{
                 entityName: (() => {
                   const binding = selected.proposal.payload.binding;

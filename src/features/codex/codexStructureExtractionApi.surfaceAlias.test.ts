@@ -46,6 +46,7 @@ vi.mock("./api", async (importOriginal) => {
 });
 
 import { bindExistingCodexEntityProposal } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
+import { createCodexRelationProposalFromHypothesis } from "@/features/narrative-extraction/proposals/createCodexRelationProposal";
 import {
   applyCodexStructureExtractionReview,
   CodexStructureApplyBlockedError,
@@ -476,6 +477,85 @@ describe("reviseCodexStructureProposal: 同じ抽出の同じ Entry", () => {
 });
 
 describe("decideCodexStructureProposal: 印のある提案の承認", () => {
+  it("同じ Codex 項目への Relation は Native 書き込み前に拒否する", async () => {
+    publish([
+      bindRow("left", "左", {
+        entityRef: "K0003",
+        status: "approved",
+        compiledKind: "codex.entity.bind-existing",
+      }),
+      bindRow("right", "右", {
+        entityRef: "K0003",
+        status: "approved",
+        compiledKind: "codex.entity.bind-existing",
+      }),
+    ]);
+    const proposal = createCodexRelationProposalFromHypothesis({
+      hypothesis: {
+        hypothesisId: "hyp-rel",
+        observationRefs: [],
+        subjectResolved: true,
+        objectResolved: true,
+        payload: {
+          subjectEntityId: "ne-left",
+          objectEntityId: "ne-right",
+          predicate: "knows",
+          family: "social",
+          validity: "current",
+          directionality: "directed",
+          forwardLabelSuggestion: "知人",
+          inverseLabelSuggestion: "知られる",
+        },
+        epistemic: {
+          polarity: "affirmed",
+          commitment: "story-fact",
+          support: "direct",
+          narrativeFrame: "primary",
+        },
+      },
+      gate: { kind: "proposal", validity: "current" },
+      logicalRef: "rel",
+      relation: {
+        relationType: "knows",
+        directionality: "directed",
+        forwardLabel: "知人",
+        inverseLabel: "知られる",
+      },
+      dependencyProposalIds: ["left", "right"],
+      createId: () => "rel",
+    })!;
+    const current = useCodexStructureExtractionStore.getState().projection!;
+    useCodexStructureExtractionStore.getState().setProjection({
+      ...current,
+      relationProposals: [
+        {
+          proposalId: "rel",
+          revisionId: "rev-rel",
+          proposalKey: "rel",
+          status: "approved",
+          applicability: "applicable",
+          displayTitle: "知人",
+          proposal,
+          evidence: [],
+          subjectLabel: "左",
+          objectLabel: "右",
+          compiledOperation: { kind: "codex.relation.create", payload: {} },
+        },
+      ],
+    });
+
+    await expect(
+      decideCodexStructureProposal({
+        proposalId: "rel",
+        kind: "relation",
+        status: "approved",
+      }),
+    ).rejects.toThrow("両端が同じ Codex 項目のため、登録できません");
+    expect(appendRevisionMock).not.toHaveBeenCalled();
+    expect(appendHumanDecisionMock).not.toHaveBeenCalled();
+    expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+  });
+
   it("今の Codex で別の Entry が同じ表記を別名に持っていれば CodexSurfaceAliasNotAllowedError（exact-other）で、decision を書かない", async () => {
     publish([bindRow("s1", "リクさん", { aliasesToAdd: ["リクさん"] })]);
     const error = await decideCodexStructureProposal({

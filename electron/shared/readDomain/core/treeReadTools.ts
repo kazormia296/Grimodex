@@ -318,28 +318,32 @@ export async function getScene(
     };
   }
 
+  const scene =
+    includeSourceBasis && node.version === undefined
+      ? ((await ctx.body.readSceneWithVersion?.(id)) ?? node)
+      : node;
   const rawContent =
-    node.version === undefined
+    scene.version === undefined
       ? await ctx.body.readSceneBody(id)
-      : (node.content ?? "");
+      : (scene.content ?? "");
   const markdown = prosemirrorToText(rawContent);
-  const content = { id, title: node.title, content: markdown };
+  const content = { id, title: scene.title, content: markdown };
   const json = JSON.stringify(content);
   return {
     name: "get_scene",
     content,
-    ...(node.version === undefined
+    ...(scene.version === undefined
       ? {}
       : {
           sourceBasis: [
             {
               sourceKind: "tree_node",
               sourceId: node.id,
-              version: String(node.version),
+              version: String(scene.version),
             },
           ],
         }),
-    summary: `Scene '${node.title}' (${markdown.length} chars)`,
+    summary: `Scene '${scene.title}' (${markdown.length} chars)`,
     tokensUsed: ctx.countTokens(json),
   };
 }

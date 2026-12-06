@@ -1,9 +1,11 @@
 import { expect, it } from "vitest";
+import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import {
   buildAgentRunCutCheckpoint,
   buildInitialAgentRunCheckpoint,
   hasAgentRunCheckpointV1State,
   ledgerCoveredByCheckpoint,
+  type AgentRunCheckpointBatch,
   type AgentRunCheckpointV1,
 } from "./agentRunCheckpoint.js";
 
@@ -137,6 +139,68 @@ const w1 = {
   phase: "terminal",
   conversation: [{ ...entry, results: [result] }, terminal],
 };
+
+it.each([
+  { bodyTooLarge: false, exposureTooLarge: false, empty: false },
+  { bodyTooLarge: false, exposureTooLarge: false, empty: true },
+  { bodyTooLarge: false, exposureTooLarge: true, empty: false },
+  { bodyTooLarge: true, exposureTooLarge: true, empty: false },
+])(
+  "保存上限を超えたときに版、露出の順に落とす（%j）",
+  ({ bodyTooLarge, exposureTooLarge, empty }) => {
+    const checkpoint: AgentRunCheckpointV1 = {
+      ...w0,
+      phase: "batch",
+      conversation: [entry],
+    };
+    const batch: AgentRunCheckpointBatch = {
+      tools: new Map([["tool", { name: "get_codex_entry" }]]),
+      totalCalls: 1,
+      userQuestionCalls: 0,
+    };
+    const cap = deriveCheckpointByteCap(checkpoint.limits.tokenBudget);
+    const withoutBasis = {
+      kind: "tool_result",
+      toolUseId: "tool",
+      isError: false,
+      summary: "場面",
+      tokensUsed: 5,
+      content: "a".repeat(bodyTooLarge ? cap : cap - 2048),
+    } as const;
+    const exposure = (empty ? [] : ["場", "面"]).map((char) => ({
+      entryId: char.repeat(exposureTooLarge ? 512 : 1),
+      entryVersion: 1,
+      released: false,
+      appliedPhases: [],
+    }));
+    const cut = {
+      ...withoutBasis,
+      exposure,
+      basis: ["場", "面"].map((char) => ({
+        sourceKind: "tree_node" as const,
+        sourceId: char.repeat(512),
+        version: "10",
+      })),
+    };
+    const next = buildAgentRunCutCheckpoint(checkpoint, batch, cut);
+    if (bodyTooLarge) {
+      expect(next).toBeUndefined();
+      expect(batch.tools.get("tool")).not.toHaveProperty("cutDigest");
+    } else {
+      expect(next).toBeDefined();
+      const { kind: _kind, ...savedResult } = withoutBasis;
+      expect(next?.checkpoint.conversation.at(-1)?.results).toStrictEqual([
+        exposureTooLarge ? savedResult : { ...savedResult, exposure },
+      ]);
+      expect(
+        buildAgentRunCutCheckpoint(next!.checkpoint, batch, cut),
+      ).toBeNull();
+      expect(
+        buildAgentRunCutCheckpoint(next!.checkpoint, batch, withoutBasis),
+      ).toBeUndefined();
+    }
+  },
+);
 
 it("新しい欄を持たない v1 を読み、従来の計数を併合する", () => {
   const checkpoint: AgentRunCheckpointV1 = JSON.parse(

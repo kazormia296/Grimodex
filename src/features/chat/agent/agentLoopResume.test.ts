@@ -6,6 +6,8 @@ import {
   type AgentLoopOptions,
 } from "./agentLoop";
 import {
+  agentLoopToolResultMessage,
+  formatAgentLoopToolResult,
   rebuildAgentLoopResume,
   type AgentLoopCheckpointTurn,
   type AgentLoopCounters,
@@ -157,6 +159,36 @@ function foldCuts(cuts: AgentLoopCut[]) {
 }
 
 describe("agent loop の途中経過", () => {
+  it("成功の版は切れ目だけに載せ、エラーと空の版は省く", () => {
+    const basis = [
+      { sourceKind: "tree_node", sourceId: "scene", version: "8" },
+    ];
+    const result = {
+      name: "get_scene",
+      toolCallId: "tool",
+      content: "本文",
+      summary: "場面",
+      tokensUsed: 2,
+      sourceBasis: basis,
+    };
+    const cut = formatAgentLoopToolResult(result, 100, (text) => text.length);
+    expect(cut.basis).toEqual(basis);
+    expect(agentLoopToolResultMessage(cut.toolUseId, cut)).toStrictEqual({
+      role: "tool_result",
+      toolUseId: "tool",
+      content: JSON.stringify(result.content),
+      isError: false,
+    });
+    for (const other of [
+      { ...result, error: "失敗" },
+      { ...result, sourceBasis: [] },
+    ]) {
+      expect(
+        formatAgentLoopToolResult(other, 100, (text) => text.length),
+      ).not.toHaveProperty("basis");
+    }
+  });
+
   it("途中経過の通知と再開を省略しても、整形済みの会話と実行結果を保つ", async () => {
     const { options, sent } = script();
     const first = expectedBatch(fixture.turns[0]);

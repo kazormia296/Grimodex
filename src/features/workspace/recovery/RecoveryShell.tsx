@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { workspaceOpenErrorText } from "../workspaceOpenErrorText";
 import { toast } from "sonner";
 import { GrimodexLogo } from "@/components/GrimodexLogo";
 import { TitleBar } from "@/components/TitleBar";
@@ -70,7 +71,10 @@ export function RecoveryShell({
     try {
       return await work();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = workspaceOpenErrorText(
+        error instanceof Error ? error.message : String(error),
+        t,
+      );
       toast.error(message);
       setNotice(message);
       return null;

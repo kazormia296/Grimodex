@@ -58,6 +58,11 @@ vi.mock(
 vi.mock("@/features/timelapse/recorder", () => ({
   getRecorderSessionId: vi.fn(() => "t-session"),
   recordChangeEvent: vi.fn(),
+  acquireTimelapseReplacementFence: vi.fn(() => ({
+    commit: vi.fn(),
+    release: vi.fn(),
+  })),
+  flushStrict: vi.fn(async () => {}),
 }));
 
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -154,6 +159,25 @@ async function readCarryoverSource(
       workspaceBinding:
         await captureNarrativeExtractionWorkspaceBinding(workspacePath),
     }),
+  );
+}
+
+/** 解析し直す時に渡す、登録済みの関係の一覧（画面の呼び手と同じ形）。 */
+async function readExistingRelationCatalog(projectId: string) {
+  const { listCodexRelations } = await renderer(
+    "@/features/codex/codexRelationApi",
+  );
+  const { buildExistingRelationCatalog } = await renderer(
+    "@/features/codex/extraction/existingRelationMatcher",
+  );
+  return buildExistingRelationCatalog(
+    (await listCodexRelations(projectId)).map(
+      (row: { directionality: string }) => ({
+        ...row,
+        directionality:
+          row.directionality === "symmetric" ? "symmetric" : "directed",
+      }),
+    ),
   );
 }
 
@@ -746,8 +770,8 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     );
     expect(restoredCorrected.applicability).toBe(corrected.applicability);
 
-    // 抽出の時に規則が当たった提案も引き継ぎの読み取りに出る。鍵は規則の前の最初の版で、
-    // 規則の版の差は直しに数えない。
+    // 抽出の時に規則が当たった提案も引き継ぎの読み取りに出る。鍵の結び先は、作者の直しの前に
+    // 規則の版があればその版のもの（判断は同じ中身にだけ写す）。規則の版の差は直しに数えない。
     useCodexStructureExtractionStore.getState().setProjection(restored);
     await api.reviseCodexStructureProposal({
       proposalId: corrected.proposalId,
@@ -768,7 +792,10 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         (j) => j.source.proposalId === corrected.proposalId,
       ),
     ).toMatchObject({
-      key: { surface: target.displayTitle, binding: { kind: "create-new" } },
+      key: {
+        surface: target.displayTitle,
+        binding: { kind: "bind-existing", entryId: "csx-rule-target" },
+      },
       decision: "rejected",
       edits: { summary: "規則の後に作者が足した要約（架空）" },
     });
@@ -788,11 +815,1437 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     );
     await retireIdentityCorrectionRule(projectId, next.id);
     const afterRetire = await extract();
+    const afterRetireProposal = (
+      afterRetire.proposals as (Proposal & { status: string })[]
+    ).find((proposal) => proposal.displayTitle === target.displayTitle)!;
+    expect(afterRetireProposal.proposal.payload.binding.kind).toBe(
+      "create-new",
+    );
+    // 規則の結び先に下した却下は、結び先の違う「新規作成」の提案には写らない。
+    expect(afterRetireProposal.status).toBe("unreviewed");
+  });
+
+  it("場面ごとに結び先が分かれる提案を実 Native で保存・復元・承認・取り込む", async () => {
+    const root = mkdtempSync(
+      path.join(os.tmpdir(), "grimodex-codex-scene-rules-"),
+    );
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    const rows = async <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> =>
+      ok<{ rows: T[] }>(
+        await route("db_execute", { sql, params, method: "all" }),
+      ).rows;
+
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries, createCodexEntry } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const { createIdentityCorrectionRule } = await renderer(
+      "@/features/codex/identityCorrectionApi",
+    );
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+
+    const nodes = await rows<{
+      id: string;
+      parentId: string | null;
+      nodeType: string;
+    }>(
+      `SELECT id, parent_id AS parentId, node_type AS nodeType
+         FROM tree_nodes
+        WHERE project_id = ? AND archived_at IS NULL`,
+      [projectId],
+    );
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+    expect(sceneIds.length).toBeGreaterThanOrEqual(2);
+    const entryA = await createCodexEntry({
+      id: "csx-scene-rule-a",
+      projectId,
+      type: "character",
+      name: "規則の結び先A（架空）",
+    });
+    const entryB = await createCodexEntry({
+      id: "csx-scene-rule-b",
+      projectId,
+      type: "character",
+      name: "規則の結び先B（架空）",
+    });
+    const extract = async () => {
+      const current = await listCodexEntries(projectId);
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries: current,
+        projectTypes: await listCodexTypes(projectId),
+      });
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.startCodexStructureExtraction({
+        projectId,
+        folderId,
+        sceneIds,
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: [],
+      });
+    };
+    // 規則が無い解析で、2 場面以上に根拠がある表記を選ぶ。
+    const first = await extract();
+    const target = (
+      first.proposals as {
+        displayTitle: string;
+        evidence: { sceneId?: string }[];
+      }[]
+    ).find(
+      (proposal) =>
+        proposal.evidence.every((row) => row.sceneId) &&
+        new Set(proposal.evidence.map((row) => row.sceneId)).size >= 2,
+    )!;
     expect(
-      (afterRetire.proposals as Proposal[]).find(
-        (proposal) => proposal.displayTitle === target.displayTitle,
-      )!.proposal.payload.binding.kind,
-    ).toBe("create-new");
+      target,
+      JSON.stringify(
+        (first.proposals as { evidence: { sceneId?: string }[] }[]).map(
+          (proposal) => proposal.evidence.map((row) => row.sceneId ?? null),
+        ),
+      ),
+    ).toBeTruthy();
+    const surface = target.displayTitle;
+    const sceneB = target.evidence[0]!.sceneId!;
+    const ruleA = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: entryA.id,
+    });
+    const ruleB = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "exact",
+      scopeSceneId: sceneB,
+      surfaceText: surface,
+      entryId: entryB.id,
+    });
+
+    const live = await extract();
+    type Proposal = {
+      proposalId: string;
+      revisionId: string;
+      displayTitle: string;
+      applicability: string;
+      evidence: { sceneId?: string }[];
+      proposal: { payload: { binding: { kind: string; entityRef?: string } } };
+    };
+    const proposals = (live.proposals as Proposal[]).filter(
+      (proposal) => proposal.displayTitle === surface,
+    );
+    expect(proposals).toHaveLength(2);
+    const onlySceneB = (proposal: Proposal) =>
+      proposal.evidence.every(({ sceneId }) => sceneId === sceneB);
+    const proposalB = proposals.find(onlySceneB)!;
+    const proposalA = proposals.find((proposal) => !onlySceneB(proposal))!;
+    expect(proposalA.evidence.length).toBeGreaterThan(0);
+    expect(proposalA.evidence.some(({ sceneId }) => sceneId === sceneB)).toBe(
+      false,
+    );
+    expect(proposalA.proposal.payload.binding.kind).toBe("bind-existing");
+    expect(proposalB.proposal.payload.binding.kind).toBe("bind-existing");
+    expect(
+      api.resolveCodexEntitySourceKey(
+        proposalA.proposal.payload.binding.entityRef,
+        live.catalog,
+      ),
+    ).toBe(entryA.id);
+    expect(
+      api.resolveCodexEntitySourceKey(
+        proposalB.proposal.payload.binding.entityRef,
+        live.catalog,
+      ),
+    ).toBe(entryB.id);
+
+    const tasks = await rows<{ output: string | null }>(
+      `SELECT output_json AS output FROM narrative_extraction_tasks WHERE run_id = ?`,
+      [live.runId],
+    );
+    const correctionRules = tasks
+      .map((task) => JSON.parse(task.output ?? "null")?.correctionRules)
+      .find(Boolean);
+    expect(correctionRules).toMatchObject({ applied: 2, stale: 0, failed: 0 });
+    const applications = await rows<{
+      ruleRevisionId: string;
+      outputRevisionId: string | null;
+    }>(
+      `SELECT rule_revision_id AS ruleRevisionId,
+              output_proposal_revision_id AS outputRevisionId
+         FROM identity_correction_applications
+        WHERE output_proposal_revision_id IN (?, ?)`,
+      [proposalA.revisionId, proposalB.revisionId],
+    );
+    expect(applications).toEqual(
+      expect.arrayContaining([
+        { ruleRevisionId: ruleA.id, outputRevisionId: proposalA.revisionId },
+        { ruleRevisionId: ruleB.id, outputRevisionId: proposalB.revisionId },
+      ]),
+    );
+
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const restored = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    expect(restored.runId).toBe(live.runId);
+    for (const proposal of proposals) {
+      const restoredProposal = (restored.proposals as Proposal[]).find(
+        ({ proposalId }) => proposalId === proposal.proposalId,
+      )!;
+      expect(restoredProposal).toMatchObject({
+        revisionId: proposal.revisionId,
+        displayTitle: proposal.displayTitle,
+        applicability: proposal.applicability,
+        proposal: proposal.proposal,
+      });
+      // 復元した根拠は欄の形が少し違うので、根拠の ID と場面で比べる。
+      const located = (row: Proposal) =>
+        (row.evidence as { anchorId?: string; sceneId?: string }[]).map(
+          ({ anchorId, sceneId }) => [anchorId, sceneId],
+        );
+      expect(located(restoredProposal)).toEqual(located(proposal));
+    }
+
+    useCodexStructureExtractionStore.getState().setProjection(restored);
+    await api.decideCodexStructureProposal({
+      proposalId: proposalA.proposalId,
+      status: "approved",
+      kind: "entity",
+    });
+    await api.decideCodexStructureProposal({
+      proposalId: proposalB.proposalId,
+      status: "approved",
+      kind: "entity",
+    });
+    const policy = ok<Record<string, unknown> & { version: number }>(
+      await route("narrative_runtime_policy_get", {}),
+    );
+    ok(
+      await route("narrative_runtime_policy_set", {
+        payload: {
+          expectedVersion: policy.version,
+          runtimeMode: "manual-apply",
+          maintenanceEnabled: policy.maintenanceEnabled,
+          genericImportEnabled: policy.genericImportEnabled,
+          backgroundAiEnabled: policy.backgroundAiEnabled,
+        },
+      }),
+    );
+    const applied = await api.applyCodexStructureExtractionReview({
+      projectId,
+      entries: (await listCodexEntries(projectId)).map(
+        (entry: {
+          id: string;
+          version: number;
+          aliases: string | null;
+          type: string;
+        }) => ({
+          id: entry.id,
+          version: entry.version,
+          aliases: entry.aliases,
+          type: entry.type,
+        }),
+      ),
+    });
+    expect(applied).toBe(2);
+    expect(
+      (await listCodexEntries(projectId)).map(
+        (entry: { id: string }) => entry.id,
+      ),
+    ).toEqual(expect.arrayContaining([entryA.id, entryB.id]));
+  });
+
+  it("覚えた規則が食い違う表記の提案は、解析した直後も開き直しても印が付き、規則を撤回すると消える", async () => {
+    const root = mkdtempSync(
+      path.join(os.tmpdir(), "grimodex-codex-rule-conflict-"),
+    );
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    const rows = async <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> =>
+      ok<{ rows: T[] }>(
+        await route("db_execute", { sql, params, method: "all" }),
+      ).rows;
+
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries, createCodexEntry } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const { createIdentityCorrectionRule, retireIdentityCorrectionRule } =
+      await renderer("@/features/codex/identityCorrectionApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+
+    const nodes = await rows<{
+      id: string;
+      parentId: string | null;
+      nodeType: string;
+    }>(
+      `SELECT id, parent_id AS parentId, node_type AS nodeType
+         FROM tree_nodes
+        WHERE project_id = ? AND archived_at IS NULL`,
+      [projectId],
+    );
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+    const entryA = await createCodexEntry({
+      id: "csx-rule-conflict-a",
+      projectId,
+      type: "character",
+      name: "規則の結び先C（架空）",
+    });
+    const entryB = await createCodexEntry({
+      id: "csx-rule-conflict-b",
+      projectId,
+      type: "character",
+      name: "規則の結び先D（架空）",
+    });
+    type Proposal = {
+      proposalId: string;
+      displayTitle: string;
+      learnedRuleConflict?: boolean;
+      evidence: { sceneId?: string }[];
+    };
+    const extract = async () => {
+      const current = await listCodexEntries(projectId);
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries: current,
+        projectTypes: await listCodexTypes(projectId),
+      });
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.startCodexStructureExtraction({
+        projectId,
+        folderId,
+        sceneIds,
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: [],
+      });
+    };
+    const reopen = async () => {
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.restoreCodexStructureExtractionReview({
+        projectId,
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        folderId,
+      });
+    };
+    const flagged = (review: { proposals: unknown }, surface: string) =>
+      (review.proposals as Proposal[])
+        .filter((proposal) => proposal.displayTitle === surface)
+        .map((proposal) => proposal.learnedRuleConflict === true);
+
+    // 規則が無い解析で、根拠の場面がそろっている表記を選ぶ。
+    const first = await extract();
+    const target = (first.proposals as Proposal[]).find(
+      (proposal) =>
+        proposal.evidence.length > 0 &&
+        proposal.evidence.every((row) => row.sceneId),
+    )!;
+    expect(target).toBeTruthy();
+    const surface = target.displayTitle;
+    expect(flagged(first, surface)).toEqual([false]);
+
+    // 同じ表記に、違う項目を指す規則が 2 つ当たる。
+    await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: entryA.id,
+    });
+    const ruleB = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: entryB.id,
+    });
+    const live = await extract();
+    expect(flagged(live, surface)).toEqual([true]);
+    // ほかの表記には付かない。
+    expect(
+      (live.proposals as Proposal[]).filter(
+        (proposal) =>
+          proposal.displayTitle !== surface &&
+          proposal.learnedRuleConflict === true,
+      ),
+    ).toEqual([]);
+    expect(flagged(await reopen(), surface)).toEqual([true]);
+
+    // 規則を 1 つ撤回すると、開き直しの読み直しでは食い違いが無くなり、印が消える。
+    await retireIdentityCorrectionRule(projectId, ruleB.id);
+    expect(flagged(await reopen(), surface)).toEqual([false]);
+
+    // 決めた後の提案は読み直さず、印も付けない。
+    await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: entryB.id,
+    });
+    const again = await reopen();
+    expect(flagged(again, surface)).toEqual([true]);
+    useCodexStructureExtractionStore.getState().setProjection(again);
+    const decided = (again.proposals as Proposal[]).find(
+      (proposal) => proposal.displayTitle === surface,
+    )!;
+    await api.decideCodexStructureProposal({
+      proposalId: decided.proposalId,
+      status: "rejected",
+      kind: "entity",
+    });
+    expect(flagged(await reopen(), surface)).toEqual([false]);
+  });
+
+  async function collectRuleRetirementOutcome(
+    includeProjectRule: boolean,
+    createNewSurface: boolean,
+    withRelation = false,
+    aliasRelation?: "existing" | "create-new",
+  ): Promise<Record<string, unknown>> {
+    const root = mkdtempSync(
+      path.join(os.tmpdir(), "grimodex-codex-rule-reapply-scenes-"),
+    );
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    const rows = async <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> =>
+      ok<{ rows: T[] }>(
+        await route("db_execute", { sql, params, method: "all" }),
+      ).rows;
+
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries, createCodexEntry } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const {
+      createIdentityCorrectionRule,
+      retireIdentityCorrectionRule,
+      reapplyIdentityCorrectionRule,
+    } = await renderer("@/features/codex/identityCorrectionApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+    const nodes = await rows<{
+      id: string;
+      parentId: string | null;
+      nodeType: string;
+    }>(
+      `SELECT id, parent_id AS parentId, node_type AS nodeType
+         FROM tree_nodes
+        WHERE project_id = ? AND archived_at IS NULL
+        ORDER BY sort_order, id`,
+      [projectId],
+    );
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+    const sceneLabels = new Map(
+      sceneIds.map((sceneId, index) => [sceneId, `scene-${index + 1}`]),
+    );
+    const extract = async (includeExistingRelations = false) => {
+      const entries = await listCodexEntries(projectId);
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries,
+        projectTypes: await listCodexTypes(projectId),
+      });
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.startCodexStructureExtraction({
+        projectId,
+        folderId,
+        sceneIds,
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: includeExistingRelations
+          ? await readExistingRelationCatalog(projectId)
+          : [],
+      });
+    };
+
+    type Candidate = {
+      proposalId: string;
+      displayTitle: string;
+      evidence: { sceneId?: string }[];
+      proposal: {
+        payload: {
+          narrativeEntityId: string;
+          binding: { kind: string; entityRef?: string };
+        };
+      };
+    };
+    // 規則が無い解析で、2 場面以上に根拠がある表記を選ぶ。サンプル作品の
+    // 「新規作成」は 1 場面だけなので、その場面の本文を別の場面へ写して作る。
+    let first = await extract();
+    if (aliasRelation) {
+      const entries = await listCodexEntries(projectId);
+      const subjectEntry = entries.find(
+        ({ id }: { id: string }) => id === "sample-codex-toma",
+      )!;
+      const subjectAliases = (
+        typeof subjectEntry.aliases === "string"
+          ? JSON.parse(subjectEntry.aliases)
+          : subjectEntry.aliases
+      ) as string[];
+      const subjectSurfaces = [
+        subjectAliases.find((surface) => subjectEntry.name.startsWith(surface)),
+        subjectAliases.find(
+          (surface) =>
+            surface !== subjectEntry.name &&
+            subjectEntry.name.endsWith(surface),
+        ),
+      ];
+      expect(subjectSurfaces.every(Boolean)).toBe(true);
+      const counterpart =
+        aliasRelation === "existing"
+          ? (first.proposals as Candidate[]).find(
+              (proposal) =>
+                proposal.proposal.payload.binding.kind === "bind-existing" &&
+                api.resolveCodexEntitySourceKey(
+                  proposal.proposal.payload.binding.entityRef,
+                  first.catalog,
+                ) !== subjectEntry.id,
+            )!
+          : (first.proposals as Candidate[]).find(
+              (proposal) =>
+                proposal.proposal.payload.binding.kind === "unresolved",
+            )!;
+      const counterpartSurface = (counterpart as Candidate).displayTitle;
+      const { BUILTIN_CODEX_RELATION_VOCABULARY } = await renderer(
+        "@/features/codex/extraction/relationVocabulary",
+      );
+      const friend = BUILTIN_CODEX_RELATION_VOCABULARY.find(
+        ({ ref }: { ref: string }) => ref === "builtin:friend",
+      )!;
+      const relationSceneIds = [
+        `csx-alias-relation-${aliasRelation}-1`,
+        `csx-alias-relation-${aliasRelation}-2`,
+      ];
+      const { createNode } = await renderer("@/features/tree/api");
+      for (const [index, sceneId] of relationSceneIds.entries()) {
+        await createNode({
+          id: sceneId,
+          projectId,
+          parentId: folderId,
+          nodeType: "scene",
+          title: sceneId,
+          sortOrder: `zz-alias-${index}`,
+          content: JSON.stringify({
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [
+                  {
+                    type: "text",
+                    text: `${subjectSurfaces[index]}と${counterpartSurface}は${friend.forwardLabel}だ。`,
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+        sceneIds.push(sceneId);
+      }
+      const extracted = await extract();
+      useCodexStructureExtractionStore.getState().setProjection(extracted);
+      const candidates = extracted.proposals as Candidate[];
+      const aliasProposals = candidates.filter((proposal) =>
+        subjectSurfaces.includes(proposal.displayTitle),
+      );
+      expect(aliasProposals).toHaveLength(2);
+      const subjectTargets = aliasProposals.map((proposal) =>
+        proposal.proposal.payload.binding.kind === "bind-existing"
+          ? api.resolveCodexEntitySourceKey(
+              proposal.proposal.payload.binding.entityRef,
+              extracted.catalog,
+            )
+          : null,
+      );
+      expect(subjectTargets).toEqual([subjectEntry.id, subjectEntry.id]);
+      const counterpartProposal = candidates.find(
+        (proposal) => proposal.displayTitle === counterpartSurface,
+      );
+      if (aliasRelation === "create-new") {
+        await api.resolveCodexStructureBinding({
+          proposalId: counterpartProposal!.proposalId,
+          resolution: { kind: "create-new" },
+        });
+      }
+      const counterpartRow = useCodexStructureExtractionStore
+        .getState()
+        .projection!.proposals.find(
+          ({ proposalId }: { proposalId: string }) =>
+            proposalId === counterpartProposal!.proposalId,
+        )!;
+      expect([
+        counterpartRow.proposal.payload.binding.kind,
+        counterpartRow.applicability,
+      ]).toEqual([
+        aliasRelation === "create-new" ? "create-new" : "bind-existing",
+        "applicable",
+      ]);
+      const relationCandidates = (
+        extracted.relationProposals as {
+          proposalId: string;
+          status: string;
+          displayTitle: string;
+          evidence: { sceneId?: string }[];
+          proposal: {
+            payload: { subjectEntityId: string; objectEntityId: string };
+          };
+        }[]
+      )
+        .filter((proposal) =>
+          proposal.evidence.some(({ sceneId }) =>
+            relationSceneIds.includes(sceneId ?? ""),
+          ),
+        )
+        .sort((a, b) => a.proposalId.localeCompare(b.proposalId));
+      expect(relationCandidates).toHaveLength(2);
+      const relationEndpointIds = new Set(
+        relationCandidates.flatMap(({ proposal }) => [
+          proposal.payload.subjectEntityId,
+          proposal.payload.objectEntityId,
+        ]),
+      );
+      const endpointProposals = candidates.filter((proposal) =>
+        relationEndpointIds.has(proposal.proposal.payload.narrativeEntityId),
+      );
+      expect(endpointProposals).toHaveLength(3);
+      // 2 本の関係は、どちらも同じ相手の提案を端点に持つ。
+      for (const { proposal } of relationCandidates) {
+        expect([
+          proposal.payload.subjectEntityId,
+          proposal.payload.objectEntityId,
+        ]).toContain(counterpartRow.proposal.payload.narrativeEntityId);
+      }
+      const entryInputs = entries.map(
+        (entry: {
+          id: string;
+          version: number;
+          aliases: string | null;
+          type: string;
+        }) => ({
+          id: entry.id,
+          version: entry.version,
+          aliases: entry.aliases,
+          type: entry.type,
+        }),
+      );
+      const approvalResults: Record<string, unknown>[] = [];
+      const recordDecision = async (
+        proposal: { proposalId: string; displayTitle: string },
+        kind: "entity" | "relation",
+      ) => {
+        try {
+          await api.decideCodexStructureProposal({
+            proposalId: proposal.proposalId,
+            status: "approved",
+            kind,
+            ...(kind === "entity" ? { entries: entryInputs } : {}),
+          });
+          const projection =
+            useCodexStructureExtractionStore.getState().projection;
+          const updated =
+            kind === "entity"
+              ? projection?.proposals.find(
+                  ({ proposalId }: { proposalId: string }) =>
+                    proposalId === proposal.proposalId,
+                )
+              : projection?.relationProposals.find(
+                  ({ proposalId }: { proposalId: string }) =>
+                    proposalId === proposal.proposalId,
+                );
+          approvalResults.push({ kind, result: updated?.status ?? "accepted" });
+        } catch (error) {
+          approvalResults.push({
+            kind,
+            result: error instanceof Error ? error.message : String(error),
+          });
+        }
+      };
+      for (const proposal of endpointProposals) {
+        await recordDecision(proposal, "entity");
+      }
+      for (const proposal of relationCandidates) {
+        await recordDecision(proposal, "relation");
+      }
+      const policy = ok<Record<string, unknown> & { version: number }>(
+        await route("narrative_runtime_policy_get", {}),
+      );
+      ok(
+        await route("narrative_runtime_policy_set", {
+          payload: {
+            expectedVersion: policy.version,
+            runtimeMode: "manual-apply",
+            maintenanceEnabled: policy.maintenanceEnabled,
+            genericImportEnabled: policy.genericImportEnabled,
+            backgroundAiEnabled: policy.backgroundAiEnabled,
+          },
+        }),
+      );
+      const before = {
+        relations: (
+          await rows<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM codex_relations WHERE project_id = ?",
+            [projectId],
+          )
+        )[0]!.n,
+        entries: entries.length,
+      };
+      const count = await api.applyCodexStructureExtractionReview({
+        projectId,
+        entries: entryInputs,
+      });
+      const after = {
+        relations: (
+          await rows<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM codex_relations WHERE project_id = ?",
+            [projectId],
+          )
+        )[0]!.n,
+        entries: (await listCodexEntries(projectId)).length,
+      };
+      return {
+        aliasRelation,
+        subjectTargets,
+        counterpartBinding: counterpartRow.proposal.payload.binding.kind,
+        approvals: approvalResults,
+        relatedProposalCount: relationCandidates.length,
+        apply: { ok: true, count },
+        entriesAdded: after.entries - before.entries,
+        relationsAdded: after.relations - before.relations,
+      };
+    }
+    const multiScene = (proposal: Candidate) =>
+      new Set(proposal.evidence.map(({ sceneId }) => sceneId)).size >= 2;
+    let target: Candidate;
+    if (createNewSurface) {
+      const source = (first.proposals as Candidate[]).find(
+        (proposal) => proposal.proposal.payload.binding.kind === "create-new",
+      )!;
+      const sourceScene = source.evidence[0]!.sceneId!;
+      const [row] = await rows<{ content: string }>(
+        "SELECT content FROM tree_nodes WHERE id = ?",
+        [sourceScene],
+      );
+      const { createNode } = await renderer("@/features/tree/api");
+      await createNode({
+        id: "csx-reapply-copy-scene",
+        projectId,
+        parentId: folderId,
+        nodeType: "scene",
+        title: "写しの場面",
+        sortOrder: "zz",
+        content: row!.content,
+      });
+      sceneIds.push("csx-reapply-copy-scene");
+      sceneLabels.set("csx-reapply-copy-scene", "scene-copy");
+      first = await extract();
+      target = (first.proposals as Candidate[]).find(
+        (proposal) => proposal.displayTitle === source.displayTitle,
+      )!;
+      expect(target.proposal.payload.binding.kind).toBe("create-new");
+      expect(multiScene(target)).toBe(true);
+    } else {
+      target = (first.proposals as Candidate[]).find(
+        (proposal) =>
+          proposal.proposal.payload.binding.kind === "bind-existing" &&
+          multiScene(proposal),
+      )!;
+    }
+    expect(target).toBeTruthy();
+    const surface = target.displayTitle;
+    if (withRelation) {
+      const other = (first.proposals as Candidate[]).find(
+        (proposal) =>
+          proposal.displayTitle !== surface &&
+          proposal.proposal.payload.binding.kind === "bind-existing",
+      )!;
+      const { createNode } = await renderer("@/features/tree/api");
+      for (const [index, id] of ["csx-rel-1", "csx-rel-2"].entries()) {
+        await createNode({
+          id,
+          projectId,
+          parentId: folderId,
+          nodeType: "scene",
+          title: `関係の場面 ${index + 1}`,
+          sortOrder: `zz${index}`,
+          content: JSON.stringify({
+            type: "doc",
+            content: [
+              {
+                type: "paragraph",
+                content: [
+                  {
+                    type: "text",
+                    text: `${surface}と${other.displayTitle}は友人だ。`,
+                  },
+                ],
+              },
+            ],
+          }),
+        });
+        sceneIds.push(id);
+        sceneLabels.set(id, `rel-${index + 1}`);
+      }
+      first = await extract();
+      target = (first.proposals as Candidate[]).find(
+        (proposal) => proposal.displayTitle === surface,
+      )!;
+    }
+    const bindingWithoutRules = target?.proposal.payload.binding.kind ?? null;
+    const sceneB = withRelation
+      ? "csx-rel-2"
+      : target.evidence.find(({ sceneId }) => sceneId)!.sceneId!;
+    const entryA = await createCodexEntry({
+      id: "csx-reapply-target-a",
+      projectId,
+      type: "character",
+      name: "撤回観測先 A",
+    });
+    const entryB = await createCodexEntry({
+      id: "csx-reapply-target-b",
+      projectId,
+      type: "character",
+      name: "撤回観測先 B",
+    });
+    const projectRule = includeProjectRule
+      ? await createIdentityCorrectionRule(projectId, {
+          kind: "must-link-surface",
+          scopeKind: "any",
+          surfaceText: surface,
+          entryId: entryA.id,
+        })
+      : null;
+    const sceneRule = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "exact",
+      scopeSceneId: sceneB,
+      surfaceText: surface,
+      entryId: entryB.id,
+    });
+    const split = await extract();
+    const splitProposals = (
+      split.proposals as {
+        displayTitle: string;
+        evidence: { sceneId?: string }[];
+        proposal: {
+          payload: { binding: { kind: string; entityRef?: string } };
+        };
+      }[]
+    ).filter((proposal) => proposal.displayTitle === surface);
+    expect(splitProposals).toHaveLength(2);
+    const splitAtSceneB = splitProposals.find(
+      (proposal) =>
+        proposal.evidence.length > 0 &&
+        proposal.evidence.every(({ sceneId }) => sceneId === sceneB),
+    )!;
+    expect(
+      api.resolveCodexEntitySourceKey(
+        splitAtSceneB.proposal.payload.binding.entityRef,
+        split.catalog,
+      ),
+    ).toBe(entryB.id);
+    for (const proposal of splitProposals.filter(
+      (item) => item !== splitAtSceneB,
+    )) {
+      expect(proposal.evidence.some(({ sceneId }) => sceneId === sceneB)).toBe(
+        false,
+      );
+      if (projectRule) {
+        expect(
+          api.resolveCodexEntitySourceKey(
+            proposal.proposal.payload.binding.entityRef,
+            split.catalog,
+          ),
+        ).toBe(entryA.id);
+      } else {
+        expect(proposal.proposal.payload.binding.kind).toBe(
+          bindingWithoutRules,
+        );
+      }
+    }
+
+    const retiredRule = await retireIdentityCorrectionRule(
+      projectId,
+      sceneRule.id,
+    );
+    const reapply = await reapplyIdentityCorrectionRule(
+      projectId,
+      retiredRule.id,
+    );
+    // 撤回が確認待ちに届いたこと（戻したか、残る規則へ結び直した）。
+    expect(reapply.counts.restored + reapply.counts.bound).toBeGreaterThan(0);
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const restored = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    const targetProposals = (
+      restored.proposals as {
+        proposalId: string;
+        revisionId: string | null;
+        displayTitle: string;
+        status: string;
+        learnedRuleChanged?: boolean;
+        proposal: {
+          payload: {
+            narrativeEntityId: string;
+            binding: { kind: string; entityRef?: string };
+          };
+        };
+        evidence: { sceneId?: string }[];
+      }[]
+    ).filter((proposal) => proposal.displayTitle === surface);
+    const labelForTarget = (entityId: string | undefined) => {
+      if (!entityId) return null;
+      if (entityId === entryA.id) return "A";
+      if (entityId === entryB.id) return "B";
+      return "existing";
+    };
+    const targetDetails = targetProposals.map((proposal) => {
+      const binding = proposal.proposal.payload.binding;
+      const sourceKey =
+        binding.kind === "bind-existing"
+          ? api.resolveCodexEntitySourceKey(binding.entityRef, restored.catalog)
+          : undefined;
+      return {
+        proposalId: proposal.proposalId,
+        binding: binding.kind,
+        target: labelForTarget(sourceKey),
+        status: proposal.status,
+        learnedRuleChanged: proposal.learnedRuleChanged === true,
+        evidenceScenes: [
+          ...new Set(
+            proposal.evidence.map(
+              ({ sceneId }) => sceneLabels.get(sceneId ?? "") ?? "other-scene",
+            ),
+          ),
+        ],
+      };
+    });
+
+    useCodexStructureExtractionStore.getState().setProjection(restored);
+    const entryInputs = (await listCodexEntries(projectId)).map(
+      (entry: {
+        id: string;
+        version: number;
+        aliases: string | null;
+        type: string;
+      }) => ({
+        id: entry.id,
+        version: entry.version,
+        aliases: entry.aliases,
+        type: entry.type,
+      }),
+    );
+    const approvalResults: Record<string, unknown>[] = [];
+    const recordDecision = async (
+      proposal: { proposalId: string; displayTitle: string; status: string },
+      kind: "entity" | "relation",
+    ) => {
+      try {
+        await api.decideCodexStructureProposal({
+          proposalId: proposal.proposalId,
+          status: "approved",
+          kind,
+          ...(kind === "entity" ? { entries: entryInputs } : {}),
+        });
+        const projection =
+          useCodexStructureExtractionStore.getState().projection;
+        const updated =
+          kind === "entity"
+            ? projection?.proposals.find(
+                ({ proposalId }: { proposalId: string }) =>
+                  proposalId === proposal.proposalId,
+              )
+            : projection?.relationProposals.find(
+                ({ proposalId }: { proposalId: string }) =>
+                  proposalId === proposal.proposalId,
+              );
+        approvalResults.push({
+          kind,
+          proposalId: proposal.proposalId,
+          result: updated?.status ?? "accepted",
+        });
+      } catch (error) {
+        approvalResults.push({
+          kind,
+          proposalId: proposal.proposalId,
+          result: error instanceof Error ? error.message : String(error),
+        });
+      }
+    };
+    for (const proposal of targetProposals) {
+      await recordDecision(proposal, "entity");
+    }
+    const targetEntityIds = new Set(
+      targetProposals.map(({ proposal }) => proposal.payload.narrativeEntityId),
+    );
+    const related = (
+      restored.relationProposals as {
+        proposalId: string;
+        displayTitle: string;
+        status: string;
+        proposal: {
+          payload: { subjectEntityId: string; objectEntityId: string };
+        };
+      }[]
+    ).filter(({ proposal }) =>
+      [proposal.payload.subjectEntityId, proposal.payload.objectEntityId].some(
+        (entityId) => targetEntityIds.has(entityId),
+      ),
+    );
+    const relatedEntityIds = new Set(
+      related.flatMap(({ proposal }) => [
+        proposal.payload.subjectEntityId,
+        proposal.payload.objectEntityId,
+      ]),
+    );
+    const entityById = new Map(
+      (
+        restored.proposals as {
+          proposalId: string;
+          displayTitle: string;
+          status: string;
+          proposal: { payload: { narrativeEntityId: string } };
+        }[]
+      ).map((proposal) => [
+        proposal.proposal.payload.narrativeEntityId,
+        proposal,
+      ]),
+    );
+    for (const entityId of relatedEntityIds) {
+      if (targetEntityIds.has(entityId)) continue;
+      const counterpart = entityById.get(entityId);
+      if (counterpart) await recordDecision(counterpart, "entity");
+    }
+    for (const proposal of related) await recordDecision(proposal, "relation");
+
+    const policy = ok<Record<string, unknown> & { version: number }>(
+      await route("narrative_runtime_policy_get", {}),
+    );
+    ok(
+      await route("narrative_runtime_policy_set", {
+        payload: {
+          expectedVersion: policy.version,
+          runtimeMode: "manual-apply",
+          maintenanceEnabled: policy.maintenanceEnabled,
+          genericImportEnabled: policy.genericImportEnabled,
+          backgroundAiEnabled: policy.backgroundAiEnabled,
+        },
+      }),
+    );
+    const writtenCounts = async () => ({
+      relations: (
+        await rows<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM codex_relations WHERE project_id = ?",
+          [projectId],
+        )
+      )[0]!.n,
+      entries: (await listCodexEntries(projectId)).length,
+    });
+    const beforeApply = await writtenCounts();
+    let applyResult: Record<string, unknown>;
+    try {
+      const count = await api.applyCodexStructureExtractionReview({
+        projectId,
+        entries: entryInputs,
+      });
+      applyResult = { ok: true, count };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      applyResult = { ok: false, code: message.match(/^NEX_[A-Z0-9_]+/)?.[0] };
+    }
+    const afterApply = await writtenCounts();
+    const sameNameCount = (await listCodexEntries(projectId)).filter(
+      (entry: { name: string }) => entry.name === surface,
+    ).length;
+    // 同じ本文をもう一度解析すると、その表記の提案は何件になるか。
+    const again = await extract(withRelation);
+    const proposalsAfterReextract = (again.proposals as Candidate[]).filter(
+      (proposal) => proposal.displayTitle === surface,
+    ).length;
+    return {
+      bindingWithoutRules,
+      proposalsAfterReextract,
+      proposals: [...targetDetails].sort((a, b) =>
+        a.evidenceScenes.join().localeCompare(b.evidenceScenes.join()),
+      ),
+      approvals: approvalResults,
+      relatedProposalCount: related.length,
+      apply: applyResult,
+      entriesAdded: afterApply.entries - beforeApply.entries,
+      relationsAdded: afterApply.relations - beforeApply.relations,
+      sameNameEntryCount: sameNameCount,
+    };
+  }
+
+  it("場面の規則を撤回して当て直すと、同じ項目への提案が 2 件並び両方取り込める", async () => {
+    const outcome = await collectRuleRetirementOutcome(false, false);
+    expect(outcome).toMatchObject({
+      bindingWithoutRules: "bind-existing",
+      proposals: [
+        {
+          binding: "bind-existing",
+          target: "existing",
+          status: "unreviewed",
+          evidenceScenes: ["scene-1"],
+          learnedRuleChanged: false,
+        },
+        {
+          binding: "bind-existing",
+          target: "existing",
+          status: "unreviewed",
+          evidenceScenes: ["scene-2", "scene-3"],
+          learnedRuleChanged: false,
+        },
+      ],
+      approvals: [
+        { kind: "entity", result: "approved" },
+        { kind: "entity", result: "approved" },
+      ],
+      relatedProposalCount: 0,
+      apply: { ok: true, count: 2 },
+      entriesAdded: 0,
+      relationsAdded: 0,
+      sameNameEntryCount: 0,
+      proposalsAfterReextract: 1,
+    });
+  });
+
+  it("場面の規則を撤回して当て直すと新規作成が 2 件並び、戻した方だけ承認できず、同じ名前の項目は 1 つになる", async () => {
+    const outcome = await collectRuleRetirementOutcome(false, true);
+    expect(outcome).toMatchObject({
+      bindingWithoutRules: "create-new",
+      proposals: [
+        {
+          binding: "create-new",
+          target: null,
+          status: "unreviewed",
+          evidenceScenes: ["scene-2"],
+          learnedRuleChanged: true,
+        },
+        {
+          binding: "create-new",
+          target: null,
+          status: "unreviewed",
+          evidenceScenes: ["scene-copy"],
+          learnedRuleChanged: false,
+        },
+      ],
+      relatedProposalCount: 0,
+      apply: { ok: true, count: 1 },
+      entriesAdded: 1,
+      relationsAdded: 0,
+      sameNameEntryCount: 1,
+      proposalsAfterReextract: 1,
+    });
+    // 印が付いた提案だけ承認が拒まれ、もう片方は承認できる。
+    const proposals = outcome.proposals as {
+      proposalId: string;
+      learnedRuleChanged: boolean;
+    }[];
+    const approvals = new Map(
+      (outcome.approvals as { proposalId: string; result: string }[]).map(
+        (approval) => [approval.proposalId, approval.result],
+      ),
+    );
+    expect(
+      proposals.map((proposal) => [
+        proposal.learnedRuleChanged,
+        approvals.get(proposal.proposalId),
+      ]),
+    ).toEqual([
+      [
+        true,
+        expect.stringContaining(
+          "覚えた規則が変わっています。もう一度解析してください",
+        ),
+      ],
+      [false, "approved"],
+    ]);
+  });
+
+  it("全体の規則を残して場面の規則を撤回すると、規則の項目への提案が 2 件並ぶ", async () => {
+    const outcome = await collectRuleRetirementOutcome(true, false);
+    expect(outcome).toMatchObject({
+      bindingWithoutRules: "bind-existing",
+      proposals: [
+        {
+          binding: "bind-existing",
+          target: "A",
+          status: "unreviewed",
+          evidenceScenes: ["scene-1"],
+          learnedRuleChanged: false,
+        },
+        {
+          binding: "bind-existing",
+          target: "A",
+          status: "unreviewed",
+          evidenceScenes: ["scene-2", "scene-3"],
+          learnedRuleChanged: false,
+        },
+      ],
+      approvals: [
+        { kind: "entity", result: "approved" },
+        { kind: "entity", result: "approved" },
+      ],
+      relatedProposalCount: 0,
+      apply: { ok: true, count: 2 },
+      entriesAdded: 0,
+      relationsAdded: 0,
+      sameNameEntryCount: 0,
+      proposalsAfterReextract: 1,
+    });
+  });
+
+  it("撤回で同じ項目に 2 件並んだ提案の同じ関係は 1 件だけ承認でき、取り込みが成功する", async () => {
+    const outcome = await collectRuleRetirementOutcome(true, false, true);
+    expect(outcome).toMatchObject({
+      bindingWithoutRules: "bind-existing",
+      proposals: [
+        {
+          binding: "bind-existing",
+          target: "A",
+          status: "unreviewed",
+          evidenceScenes: ["rel-2"],
+          learnedRuleChanged: false,
+        },
+        {
+          binding: "bind-existing",
+          target: "A",
+          status: "unreviewed",
+          evidenceScenes: ["scene-1", "scene-2", "scene-3", "rel-1"],
+          learnedRuleChanged: false,
+        },
+      ],
+      approvals: [
+        { kind: "entity", result: "approved" },
+        { kind: "entity", result: "approved" },
+        { kind: "entity", result: "approved" },
+        { kind: "relation", result: "approved" },
+        {
+          kind: "relation",
+          result: expect.stringContaining("同じ内容の関係を承認済みです"),
+        },
+      ],
+      relatedProposalCount: 2,
+      apply: { ok: true },
+      entriesAdded: 0,
+      relationsAdded: 1,
+      sameNameEntryCount: 0,
+      proposalsAfterReextract: 1,
+    });
+  });
+
+  it("規則や分割がなくても同じ項目の名字と名前から同じ関係を重複承認できない", async () => {
+    const outcome = await collectRuleRetirementOutcome(
+      false,
+      false,
+      false,
+      "existing",
+    );
+    expect(outcome).toMatchObject({
+      aliasRelation: "existing",
+      subjectTargets: ["sample-codex-toma", "sample-codex-toma"],
+      counterpartBinding: "bind-existing",
+      relatedProposalCount: 2,
+      apply: { ok: true },
+      entriesAdded: 0,
+      relationsAdded: 1,
+    });
+    expect(outcome.approvals).toEqual([
+      { kind: "entity", result: "approved" },
+      { kind: "entity", result: "approved" },
+      { kind: "entity", result: "approved" },
+      { kind: "relation", result: "approved" },
+      {
+        kind: "relation",
+        result: expect.stringContaining("同じ内容の関係を承認済みです"),
+      },
+    ]);
+  });
+
+  it("同じ create-new endpoint を共有する別名の関係も 1 件だけ取り込む", async () => {
+    const outcome = await collectRuleRetirementOutcome(
+      false,
+      false,
+      false,
+      "create-new",
+    );
+    expect(outcome).toMatchObject({
+      aliasRelation: "create-new",
+      subjectTargets: ["sample-codex-toma", "sample-codex-toma"],
+      counterpartBinding: "create-new",
+      relatedProposalCount: 2,
+      apply: { ok: true },
+      entriesAdded: 1,
+      relationsAdded: 1,
+    });
+    expect(outcome.approvals).toEqual([
+      { kind: "entity", result: "approved" },
+      { kind: "entity", result: "approved" },
+      { kind: "entity", result: "approved" },
+      { kind: "relation", result: "approved" },
+      {
+        kind: "relation",
+        result: expect.stringContaining("同じ内容の関係を承認済みです"),
+      },
+    ]);
   });
 
   it("確認待ちの提案に、後から保存した規則を当て直し、撤回で戻る", async () => {
@@ -889,6 +2342,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       applicability: string;
       evidence: { method: string; blocked: boolean }[];
       proposal: { payload: { binding: { kind: string; entityRef?: string } } };
+      learnedRuleChanged?: boolean;
     };
     const target = (live.proposals as Proposal[]).find(
       (proposal) =>
@@ -926,6 +2380,26 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       unsupported: 0,
     });
     const targetName = existingEntry.name;
+    const { narrativeExtractionGetRunReviewBundle } = await renderer(
+      "@/application/narrative-extraction/nativeApi",
+    );
+    const identityFlags = async (runId: string) => {
+      const bundle = await narrativeExtractionGetRunReviewBundle({
+        runId,
+        projectId,
+      });
+      const row = (
+        bundle.proposals as {
+          proposalId: string;
+          identityRuleBound?: boolean;
+          identityRuleChanged?: boolean;
+        }[]
+      ).find((proposal) => proposal.proposalId === target.proposalId);
+      return {
+        bound: row?.identityRuleBound,
+        changed: row?.identityRuleChanged,
+      };
+    };
     expect(JSON.stringify(bound.counts)).not.toContain(target.displayTitle);
     expect(JSON.stringify(bound.counts)).not.toContain(targetName);
 
@@ -940,17 +2414,58 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       (proposal) => proposal.proposalId === target.proposalId,
     )!;
     expect(boundProposal.status).toBe("unreviewed");
-    expect(boundProposal.proposal.payload.binding.kind).toBe(
-      "bind-existing",
-    );
+    expect(boundProposal.proposal.payload.binding.kind).toBe("bind-existing");
     expect(
       api.resolveCodexEntitySourceKey(
         boundProposal.proposal.payload.binding.entityRef,
         boundReview.catalog,
       ),
     ).toBe(existingEntry.sourceKey);
+    expect(await identityFlags(boundReview.runId)).toEqual({
+      bound: true,
+      changed: false,
+    });
+    expect(boundProposal.learnedRuleChanged).toBeUndefined();
 
     const retired = await retireIdentityCorrectionRule(projectId, rule.id);
+    // 撤回して当て直す前：覚えた規則が変わった印が付き、承認できない。
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const staleReview = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    expect(await identityFlags(staleReview.runId)).toEqual({
+      bound: true,
+      changed: true,
+    });
+    expect(
+      (staleReview.proposals as Proposal[]).find(
+        (proposal) => proposal.proposalId === target.proposalId,
+      )!.learnedRuleChanged,
+    ).toBe(true);
+    useCodexStructureExtractionStore.getState().setProjection(staleReview);
+    await expect(
+      api.decideCodexStructureProposal({
+        proposalId: target.proposalId,
+        status: "approved",
+        kind: "entity",
+        entries: entries.map(
+          (entry: {
+            id: string;
+            version: number;
+            aliases: string | null;
+            type: string;
+          }) => ({
+            id: entry.id,
+            version: entry.version,
+            aliases: entry.aliases,
+            type: entry.type,
+          }),
+        ),
+      }),
+    ).rejects.toThrow("覚えた規則が変わっています。もう一度解析してください");
     const restored = await reapplyIdentityCorrectionRule(projectId, retired.id);
     expect(restored.counts).toEqual({
       bound: 0,
@@ -981,6 +2496,11 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     )!;
     expect(restoredProposal.status).toBe("unreviewed");
     expect(restoredProposal.proposal.payload.binding).toEqual(originalBinding);
+    expect(await identityFlags(restoredReview.runId)).toEqual({
+      bound: false,
+      changed: false,
+    });
+    expect(restoredProposal.learnedRuleChanged).toBeUndefined();
 
     // 当て直しの版が 2 つ積まれた提案も読める。規則の版の差は直しに数えない。
     useCodexStructureExtractionStore.getState().setProjection(restoredReview);

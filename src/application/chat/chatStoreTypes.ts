@@ -1,6 +1,7 @@
 import type {
   ChatContextPreparationInput,
   ChatContextPreparationSnapshot,
+  PreparedChatContext,
 } from "./chatContextPreparation";
 import type { ContextWindowUsage } from "@/features/ai-context/contextWindowUsage";
 import type { RecallPromoteSuggestion } from "@/features/chat/chatRecallPromote";
@@ -425,6 +426,7 @@ export interface ChatState {
     cacheSegments?: string[];
     volatileTail?: string;
     fullyInjectedIds: string[];
+    injectionExposure?: PreparedChatContext["injectionExposure"];
     contextWindowUsage: ContextWindowUsage | null;
   } | null>;
   clearMessages: () => void;
