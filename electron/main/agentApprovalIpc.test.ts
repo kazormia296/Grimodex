@@ -3,11 +3,13 @@ import {
   AGENT_APPROVAL_ANSWER_COMMAND,
   AGENT_APPROVAL_BEGIN_COMMAND,
   AGENT_APPROVAL_GET_COMMAND,
+  AGENT_APPROVAL_PROTECTED_TOOL_NAMES,
 } from "../shared/agentApprovalChannel.js";
 import {
   dispatchAgentApprovalInvoke,
   type AgentApprovalIpcWiring,
 } from "./agentApprovalIpc.js";
+import { AGENT_APPROVAL_PROTECTED_TOOLS } from "./agentApprovalProtectedTools.js";
 import { d2aRouteLedgersForTest } from "./profileEgress.js";
 
 const scope = { projectId: "project", interactionId: "interaction" };
@@ -168,6 +170,49 @@ describe.each([
       }),
     ).resolves.toEqual({ ok: true, value: result });
   });
+});
+
+it("passes the by-call get request and sender ID to the wiring", async () => {
+  const { event, sender, wiring } = fixture();
+  const args = {
+    projectId: scope.projectId,
+    executionId: "execution",
+    toolCallId: "call",
+  };
+  await expect(
+    dispatchAgentApprovalInvoke(
+      AGENT_APPROVAL_GET_COMMAND,
+      args,
+      event,
+      wiring,
+    ),
+  ).resolves.toEqual({ ok: true, value: closed });
+  expect(wiring.get).toHaveBeenCalledExactlyOnceWith({
+    ...args,
+    senderId: sender.id,
+  });
+});
+
+it.each([{ executionId: "execution" }, { toolCallId: "call" }])(
+  "closes get without both call IDs (%j)",
+  async (partialCall) => {
+    const { event, wiring } = fixture();
+    await expect(
+      dispatchAgentApprovalInvoke(
+        AGENT_APPROVAL_GET_COMMAND,
+        { projectId: scope.projectId, ...partialCall },
+        event,
+        wiring,
+      ),
+    ).resolves.toEqual({ ok: true, value: { kind: "unavailable" } });
+    expect(wiring.get).not.toHaveBeenCalled();
+  },
+);
+
+it("uses the shared protected tool names in main", () => {
+  expect(AGENT_APPROVAL_PROTECTED_TOOLS).toEqual(
+    new Set(AGENT_APPROVAL_PROTECTED_TOOL_NAMES),
+  );
 });
 
 it("closes if the sender is destroyed before a pending begin completes", async () => {

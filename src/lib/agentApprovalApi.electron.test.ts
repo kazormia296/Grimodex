@@ -229,6 +229,21 @@ it.each<AgentApprovalGetResult>([
   expect(invoke.mock.calls[0][1]).toBe(getRequest);
 });
 
+it("passes the by-call get request through preload unchanged", async () => {
+  const request = { projectId: getRequest.projectId, ...beginRequest };
+  const value = {
+    kind: "closed",
+    interactionId: "interaction",
+    state: "rejected",
+  };
+  const invoke = vi.fn().mockResolvedValue({ ok: true, value });
+  installBridge({ invoke });
+
+  await expect(getAgentApproval(request)).resolves.toEqual(value);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("agent_approval_get", request);
+  expect(invoke.mock.calls[0][1]).toBe(request);
+});
+
 it("delivers valid changed events and passes back the preload unsubscribe", () => {
   const unsubscribe = vi.fn();
   const listen = vi

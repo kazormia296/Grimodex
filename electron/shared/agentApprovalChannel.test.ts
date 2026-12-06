@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import {
   AGENT_APPROVAL_ID_MAX_LENGTH,
+  AGENT_APPROVAL_PROTECTED_TOOL_NAMES,
+  CARD_LAYOUTS,
   parseAgentApprovalAnswerRequest,
   parseAgentApprovalAnswerResult,
   parseAgentApprovalBeginRequest,
@@ -12,6 +14,7 @@ import {
 
 const begin = { executionId: "execution", toolCallId: "tool-call" };
 const scope = { projectId: "project", interactionId: "interaction" };
+const byCall = { projectId: scope.projectId, ...begin };
 
 describe.each([
   {
@@ -28,6 +31,11 @@ describe.each([
     parse: parseAgentApprovalGetRequest,
     request: scope,
     idKey: "interactionId",
+  },
+  {
+    parse: parseAgentApprovalGetRequest,
+    request: byCall,
+    idKey: "executionId",
   },
   {
     parse: parseAgentApprovalChangedEvent,
@@ -74,6 +82,34 @@ describe.each([
     });
     expect(parse(accessor)).toBeNull();
   });
+});
+
+it("rejects mixed and incomplete get requests", () => {
+  expect(parseAgentApprovalGetRequest({ ...scope, ...begin })).toBeNull();
+  expect(
+    parseAgentApprovalGetRequest({ ...scope, executionId: begin.executionId }),
+  ).toBeNull();
+  expect(parseAgentApprovalGetRequest(begin)).toBeNull();
+  expect(
+    parseAgentApprovalGetRequest({
+      projectId: byCall.projectId,
+      executionId: byCall.executionId,
+    }),
+  ).toBeNull();
+});
+
+it("rejects by-call requests as changed events", () => {
+  expect(parseAgentApprovalChangedEvent(byCall)).toBeNull();
+});
+
+it("lists all 14 card tools exactly once", () => {
+  expectTypeOf<
+    (typeof AGENT_APPROVAL_PROTECTED_TOOL_NAMES)[number]
+  >().toEqualTypeOf<keyof typeof CARD_LAYOUTS>();
+  expect(AGENT_APPROVAL_PROTECTED_TOOL_NAMES).toHaveLength(14);
+  const names = new Set(AGENT_APPROVAL_PROTECTED_TOOL_NAMES);
+  expect(names.size).toBe(14);
+  expect(names).toEqual(new Set(Object.keys(CARD_LAYOUTS)));
 });
 
 it("accepts the approval resolutions and rejects unknown decisions", () => {

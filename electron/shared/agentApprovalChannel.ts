@@ -6,6 +6,7 @@ import type {
   AgentApprovalCard,
   AgentApprovalChangedEvent,
   AgentApprovalClosedState,
+  AgentApprovalGetByInteraction,
   AgentApprovalGetRequest,
   AgentApprovalGetResult,
   AgentApprovalGrant,
@@ -26,6 +27,7 @@ export const AGENT_APPROVAL_CHANGED_EVENT = "agent-approval:changed";
 export const AGENT_APPROVAL_ID_MAX_LENGTH = AGENT_RUN_ID_MAX_LENGTH;
 
 const INTERACTION_KEYS = ["projectId", "interactionId"] as const;
+const CALL_KEYS = ["projectId", "executionId", "toolCallId"] as const;
 const GRANT_KEYS = [
   "capability",
   "executionId",
@@ -56,7 +58,7 @@ const CLOSED_STATES = [
   "suspended",
 ] as const satisfies readonly AgentApprovalClosedState[];
 
-const CARD_LAYOUTS = {
+export const CARD_LAYOUTS = {
   create_codex_entry: "fields",
   update_codex_entry: "fields",
   create_foreshadow: "fields",
@@ -74,6 +76,33 @@ const CARD_LAYOUTS = {
 } as const satisfies {
   [Card in AgentApprovalCard as Card["toolName"]]: Card["layout"];
 };
+
+export const AGENT_APPROVAL_PROTECTED_TOOL_NAMES = [
+  "create_codex_entry",
+  "update_codex_entry",
+  "create_foreshadow",
+  "update_foreshadow",
+  "create_snippet",
+  "create_event",
+  "update_event",
+  "delete_event",
+  "stamp_scene_event",
+  "unstamp_scene_event",
+  "set_event_participants",
+  "add_event_relation",
+  "remove_event_relation",
+  "apply_ai_tree_plan",
+] as const satisfies readonly (keyof typeof CARD_LAYOUTS)[];
+
+// 一覧がカードの layout の表の全キーを含むことを型で固定する（欠ければ tsc が落ちる）。
+type MissingProtectedToolName = Exclude<
+  keyof typeof CARD_LAYOUTS,
+  (typeof AGENT_APPROVAL_PROTECTED_TOOL_NAMES)[number]
+>;
+const protectedToolNamesAreComplete: [MissingProtectedToolName] extends [never]
+  ? true
+  : never = true;
+void protectedToolNamesAreComplete;
 
 const isId = isBoundedId;
 
@@ -115,14 +144,27 @@ export function parseAgentApprovalAnswerRequest(
     : null;
 }
 
-export function parseAgentApprovalGetRequest(
+function parseInteractionScope(
   value: unknown,
-): AgentApprovalGetRequest | null {
+): AgentApprovalGetByInteraction | null {
   const fields = readRequiredFields(value, INTERACTION_KEYS);
   if (!fields) return null;
   const { projectId, interactionId } = fields;
   return isId(projectId) && isId(interactionId)
     ? { projectId, interactionId }
+    : null;
+}
+
+export function parseAgentApprovalGetRequest(
+  value: unknown,
+): AgentApprovalGetRequest | null {
+  const interaction = parseInteractionScope(value);
+  if (interaction) return interaction;
+  const fields = readRequiredFields(value, CALL_KEYS);
+  if (!fields) return null;
+  const { projectId, executionId, toolCallId } = fields;
+  return isId(projectId) && isId(executionId) && isId(toolCallId)
+    ? { projectId, executionId, toolCallId }
     : null;
 }
 
@@ -274,5 +316,5 @@ export function parseAgentApprovalGetResult(
 export function parseAgentApprovalChangedEvent(
   value: unknown,
 ): AgentApprovalChangedEvent | null {
-  return parseAgentApprovalGetRequest(value);
+  return parseInteractionScope(value);
 }
