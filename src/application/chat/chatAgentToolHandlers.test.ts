@@ -1,15 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import type { ChatIrUsedIds } from "@/features/chat/agent/chatTurnToolScope";
+import { formatAgentLoopToolResult } from "@/features/chat/agent/agentLoopResume";
 import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
   alreadyInjectedCodexEntryContent,
 } from "@/../electron/shared/readDomain/features/codex/alreadyInjectedEntry";
 
-const gate = vi.hoisted(() => ({ enabled: false }));
+const gate = vi.hoisted(() => ({ enabled: false, notify: false }));
 vi.mock("@/features/chat/agent/chatAgentIrAvailability", () => ({
   get CHAT_AGENT_IR_ENABLED() {
     return gate.enabled;
+  },
+}));
+vi.mock("./agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return gate.notify;
   },
 }));
 
@@ -251,15 +257,33 @@ describe("createGuardedExecuteTool", () => {
     expect(s.executeTool).not.toHaveBeenCalled();
   });
 
-  it("short-circuits an entry that is already injected", async () => {
-    const s = setup();
-    const out = await s.guarded("get_codex_entry", "t1", { id: "injected-1" });
-    // Main's Mastra path answers from the shared helper; this file keeps its own literals
-    // so the startup graph does not grow. Hold the two together here.
-    expect(out.content).toEqual(alreadyInjectedCodexEntryContent("injected-1"));
-    expect(out.summary).toBe(ALREADY_INJECTED_CODEX_ENTRY_SUMMARY);
-    expect(s.executeTool).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    "注入済みの結果は通知が有効なときだけ空の露出を載せる（%s）",
+    async (notify) => {
+      gate.notify = notify;
+      try {
+        const s = setup();
+        const out = await s.guarded("get_codex_entry", "t1", {
+          id: "injected-1",
+        });
+        // Main の Mastra の応答と同じ本文に揃える。
+        expect(out.content).toEqual(
+          alreadyInjectedCodexEntryContent("injected-1"),
+        );
+        expect(out.summary).toBe(ALREADY_INJECTED_CODEX_ENTRY_SUMMARY);
+        expect(s.executeTool).not.toHaveBeenCalled();
+        const cut = formatAgentLoopToolResult(
+          out,
+          20_000,
+          (text) => text.length,
+        );
+        if (notify) expect(cut.exposure).toEqual([]);
+        else expect(cut).not.toHaveProperty("exposure");
+      } finally {
+        gate.notify = false;
+      }
+    },
+  );
 
   it("runs beforeExecute only for a call that reaches executeTool, right before it (#940)", async () => {
     const s = setup();
@@ -334,8 +358,27 @@ describe("createChatTurnToolContext", () => {
 
   beforeEach(() => {
     gate.enabled = false;
+    gate.notify = false;
     vi.clearAllMocks();
   });
+
+  it.each([false, true])(
+    "旗を開くと主のツールだけに版を求める（IR: %s）",
+    async (irEnabled) => {
+      gate.enabled = irEnabled;
+      gate.notify = true;
+      const context = createChatTurnToolContext(input);
+      await context.executeTool("get_scene", "t1", {});
+      await context.executeReadOnlyTool("get_scene", "t2", {});
+      expect(executeTool.mock.calls[0]![4]).toHaveProperty(
+        "includeSourceBasis",
+        true,
+      );
+      expect(executeReadOnlyTool.mock.calls[0]![3]).not.toHaveProperty(
+        "includeSourceBasis",
+      );
+    },
+  );
 
   it("passes only the pinned scene while the IR gate is false", async () => {
     const turn = { ...input };
@@ -377,6 +420,7 @@ describe("createChatTurnToolContext", () => {
     await context.executeTool("search_events", "t1", params, authorization);
     const [, , , auth, main] = executeTool.mock.calls[0]!;
     expect(auth).toBe(authorization);
+    expect(main).not.toHaveProperty("includeSourceBasis");
     expect(main?.currentSceneId).toBe("scene-1");
     expect(main?.scope).toEqual({ projectId: "p1", currentSceneId: "scene-1" });
     expect(main?.ir).toMatchObject({

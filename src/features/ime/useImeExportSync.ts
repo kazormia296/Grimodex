@@ -237,9 +237,9 @@ export function useImeExportSync(): void {
           }
           return;
         }
-        // Opening a panel reuses the shared Backend and performs a same-path
-        // native reopen. The swap barrier deliberately deactivates state.json;
-        // the main renderer must restore its current pointer afterward.
+        // A same-path native reopen deliberately deactivates state.json at the
+        // swap barrier; the main renderer must restore its current pointer
+        // afterward. (Panel windows no longer reopen Native: DR-JF-14.)
         if (
           payload?.reason !== "restore" &&
           payload?.path === workspacePath &&

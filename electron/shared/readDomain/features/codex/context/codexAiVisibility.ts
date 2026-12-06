@@ -33,6 +33,8 @@ export interface CodexTextForAi {
    * （hidden でない項目の文は今までどおり base のまま返す）。
    */
   released: boolean;
+  /** 記録を求めたときに、解除の判定で適用した Phase の ID。 */
+  appliedPhaseIds?: readonly string[];
   /** Phase 解決後の mode（解決結果が無ければ base）。 */
   mode: string;
   /**
@@ -67,6 +69,7 @@ export interface CodexAiVisibilityInput<
   readonly sceneId: string | null | undefined;
   readonly sceneTimeIndex: SceneTimeIndex;
   readonly resolutionMode: CodexResolutionState;
+  readonly includeExposure?: boolean;
 }
 
 export interface CodexAiVisibility<TEntry> {
@@ -344,6 +347,17 @@ export function closeResolvedCodexForUnresolvableScene<
   return closed;
 }
 
+/** 基本設定で非公開の項目を、Phase 解決によって公開したか。 */
+export function releasedCodexResolution<
+  T extends { readonly contextMode: string },
+>(baseMode: string, resolved: T | undefined): T | undefined {
+  return resolved !== undefined &&
+    isCodexContextModeHiddenFromAi(baseMode) &&
+    !isCodexContextModeHiddenFromAi(resolved.contextMode)
+    ? resolved
+    : undefined;
+}
+
 export function decideCodexAiVisibility<
   TEntry extends ResolvableCodexContextEntry,
 >(input: CodexAiVisibilityInput<TEntry>): CodexAiVisibility<TEntry> {
@@ -378,16 +392,20 @@ export function decideCodexAiVisibility<
       hidden.add(entry.id);
       continue;
     }
-    // 置き換えは「base が hidden（または不明）で、解決後が hidden でない」項目だけ。
-    const isReleased =
-      resolved !== undefined &&
-      isCodexContextModeHiddenFromAi(entry.contextMode);
-    if (isReleased) released.push(entry);
+    const releasedResolution = releasedCodexResolution(
+      entry.contextMode,
+      resolved,
+    );
+    if (releasedResolution) released.push(entry);
     texts.set(entry.id, {
-      summary: isReleased ? resolved.summary : entry.summary,
-      content: isReleased ? resolved.content : entry.content,
-      released: isReleased,
+      summary: releasedResolution ? releasedResolution.summary : entry.summary,
+      content: releasedResolution ? releasedResolution.content : entry.content,
+      released: releasedResolution !== undefined,
       mode,
+      ...(input.includeExposure &&
+        releasedResolution && {
+          appliedPhaseIds: releasedResolution.appliedPhaseIds,
+        }),
     });
   }
   return { hidden, texts, released, anchor };

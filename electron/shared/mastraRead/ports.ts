@@ -129,6 +129,13 @@ export interface CoreBodyReader {
   /** The body as stored (the editor's JSON text), or `""` when there is none. */
   readSceneBody(sceneId: string): Promise<string>;
   /**
+   * Title, body and version from one row, read after pending writes. Only a read
+   * that records its source version uses it; a port without it gives no version.
+   */
+  readSceneWithVersion?(
+    sceneId: string,
+  ): Promise<{ title: string; content: string; version: number } | undefined>;
+  /**
    * The bodies of several scenes: an id to its body. An id with no row is not in
    * the map. The batch is one port call (the renderer reads it in statements of
    * at most 500 ids), so a failure of the whole batch is one rejection.

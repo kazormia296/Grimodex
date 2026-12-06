@@ -148,6 +148,9 @@ function installBridge() {
         }
         return { ok: true, value: { rows: [] } };
       }
+      if (cmd === "narrative_extraction_capture_workspace_binding") {
+        return { ok: true, value: { authorityInstanceId: "1" } };
+      }
       if (cmd === "timelapse_append_batch") {
         for (const _event of args?.events ?? []) h.seq += 1;
         return { ok: true, value: { tailSequence: h.seq } };
@@ -244,7 +247,7 @@ describe("断片本文の autosave と editor focus（実 Chromium）", () => {
   it("保存の間も editor は writable のまま focus が残り、保存中に打った文字は本文に入って追従保存で保存される", async () => {
     installBridge();
     setRecorderEnabled(true);
-    await initRecorderForProject(PROJECT_ID);
+    await initRecorderForProject(PROJECT_ID, "/workspace/browser-test.gdx");
     let release!: () => void;
     h.holdUpdate = {
       release: () => release(),

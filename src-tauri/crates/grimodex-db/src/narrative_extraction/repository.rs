@@ -399,43 +399,6 @@ pub(crate) fn ensure_proposal_not_applied(
     Ok(())
 }
 
-/// Reject mutations that could reopen a current Chronicle v2 ProposalSet
-/// after its atomic Apply. A rejected Decision is the sole exception and is
-/// handled by `append_decision_on_conn`: it lets workspaces produced by older
-/// partial-Apply builds terminalize their unapplied remainder instead of
-/// leaving a permanently resumable review.
-pub(crate) fn ensure_current_chronicle_proposal_set_unconsumed(
-    conn: &Connection,
-    proposal_id: &str,
-) -> anyhow::Result<()> {
-    let set_context: Option<(String, String, i64)> = conn
-        .query_row(
-            "SELECT proposal_set.run_id, proposal_set.project_id,
-                    (SELECT COUNT(*)
-                       FROM narrative_proposal_applications application
-                       JOIN narrative_proposals sibling
-                         ON sibling.id = application.proposal_id
-                      WHERE sibling.proposal_set_id = proposal.proposal_set_id)
-               FROM narrative_proposals proposal
-               JOIN narrative_proposal_sets proposal_set
-                 ON proposal_set.id = proposal.proposal_set_id
-              WHERE proposal.id = ?1",
-            params![proposal_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    if let Some((run_id, project_id, set_application_count)) = set_context {
-        if set_application_count > 0
-            && current_chronicle_run_spec_for_run(conn, &project_id, &run_id)?
-        {
-            anyhow::bail!(
-                "NEX_CHRONICLE_APPLY_SET_CONSUMED: current Chronicle ProposalSet already owns {set_application_count} Application row(s)"
-            );
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn ensure_run_project(
     conn: &Connection,
     run_id: &str,
@@ -2142,8 +2105,8 @@ pub(crate) struct VerifiedChronicleRevisionReviewAuthority {
     run_id: String,
 }
 
-/// Verify the Snapshot/catalog authority once per Decision or Commit coverage
-/// transaction. Commit coverage may inspect many approved/rejected Proposals;
+/// Verify the Snapshot/catalog authority once per Decision or Commit review
+/// transaction. A Commit may select many approved Proposals;
 /// parsing and hashing the complete Snapshot for every row would hold the
 /// `BEGIN IMMEDIATE` lock for O(P * snapshotBytes).
 pub(crate) fn load_verified_chronicle_revision_review_authority(
@@ -2207,10 +2170,8 @@ pub(crate) fn load_verified_chronicle_revision_review_authority(
 /// `none`.
 ///
 /// Any raw title change from the sealed plan is classified conservatively as
-/// probable-duplicate. Native deliberately does not reinterpret unchanged
-/// titles with a second Unicode normalizer: renderer/Native lowercasing cannot
-/// be assumed byte-for-byte equivalent, while the sealed plan already owns the
-/// unchanged title's match result.
+/// probable-duplicate. Unchanged titles retain the sealed match result here.
+/// Prepare and Apply separately check the live catalog for title matches.
 pub(crate) fn current_chronicle_revision_requires_probable_duplicate_review(
     conn: &Connection,
     authority: &VerifiedChronicleRevisionReviewAuthority,
@@ -4878,7 +4839,7 @@ pub fn get_run_review_bundle(
                   ORDER BY p.created_at ASC, p.id ASC"
             };
             let mut proposal_stmt = conn.prepare(proposal_query)?;
-            let rows: Vec<Value> = proposal_stmt
+            let mut rows: Vec<Value> = proposal_stmt
                 .query_map(params![proposal_set_id], row_to_proposal_value)?
                 .collect::<Result<_, _>>()?;
 
@@ -4910,6 +4871,13 @@ pub fn get_run_review_bundle(
                     })?;
                 }
             }
+
+            super::identity_correction_review_flags::attach_identity_correction_review_flags(
+                conn,
+                &project_id,
+                proposal_set_id,
+                &mut rows,
+            )?;
 
             for mut proposal in rows {
                 let proposal_id = proposal
@@ -5695,7 +5663,6 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
     catalog_tokens: Option<&mut CatalogTokenMemo>,
 ) -> anyhow::Result<Value> {
     ensure_proposal_not_applied(conn, &payload.proposal_id)?;
-    ensure_current_chronicle_proposal_set_unconsumed(conn, &payload.proposal_id)?;
     let payload_json = serde_json::to_string(&payload.payload_json)?;
     let revision_id = Uuid::new_v4().to_string();
     let created_at = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
@@ -5706,13 +5673,13 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
 
     ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
     let (
-        proposal_set_id,
+        set_kind,
         current_revision_id,
         current_origin_kind,
         current_envelope_json,
         current_envelope_digest,
     ): (String, String, String, Option<String>, Option<String>) = conn.query_row(
-        "SELECT p.proposal_set_id, p.current_revision_id,
+        "SELECT s.set_kind, p.current_revision_id,
                 r.origin_kind, r.reconciliation_envelope_json,
                 r.reconciliation_envelope_digest
            FROM narrative_proposals p
@@ -5732,13 +5699,36 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
             ))
         },
     )?;
-    let _ = proposal_set_id;
     anyhow::ensure!(
         current_revision_id == payload.expected_current_revision_id,
         "NEX_PROPOSAL_REVISION_CONFLICT: expected current revision '{}', found '{}'",
         payload.expected_current_revision_id,
         current_revision_id
     );
+    if set_kind == CHRONICLE_PROPOSAL_SET_KIND {
+        // The Event lookups read the stored JSON through SQLite, so compare what they
+        // read: the JSON type and the `json_extract` value, which keeps object key
+        // order. `null` and a missing key are the same.
+        let same_event_id: bool = conn.query_row(
+            "WITH body AS (
+               SELECT CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END
+                        AS old_body,
+                      ?1 AS new_body
+                 FROM narrative_proposal_revisions
+                WHERE id = ?2 AND proposal_id = ?3)
+             SELECT COALESCE(json_type(old_body, '$.eventId'), 'null')
+                      = COALESCE(json_type(new_body, '$.eventId'), 'null')
+                AND json_extract(old_body, '$.eventId') IS json_extract(new_body, '$.eventId')
+               FROM body",
+            params![payload_json, current_revision_id, payload.proposal_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            same_event_id,
+            "NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED: proposal '{}' must keep its eventId",
+            payload.proposal_id
+        );
+    }
 
     let current_is_v2 = current_origin_kind == ORIGIN_ENVELOPED
         && current_envelope_json
@@ -5986,9 +5976,6 @@ fn append_decision_on_conn_with_reuse(
     let proposal_status = map_decision_to_status(&payload.decision)?;
     ensure_nir1_entity_relation_decision_is_appendable(conn, payload)?;
     ensure_proposal_not_applied(conn, &payload.proposal_id)?;
-    if proposal_status != "rejected" {
-        ensure_current_chronicle_proposal_set_unconsumed(conn, &payload.proposal_id)?;
-    }
     let decision_value = payload
         .decision_json
         .clone()
@@ -7976,7 +7963,7 @@ mod unit_tests {
             snapshot_output,
         );
         let (task_id, attempt_id) = claim_current_plan(db, run_id);
-        let proposal = valid_chronicle_proposal("event:catalog-guard", "Catalog guard proposal");
+        let proposal = valid_chronicle_proposal("event:catalog-guard", "Café guard proposal");
         finish_task(
             db,
             current_plan_finish_payload(
@@ -8026,7 +8013,7 @@ mod unit_tests {
     ) -> PrepareCommitPayload {
         let operation = CommitOperation {
             kind: "chronicle.event.create".to_string(),
-            payload: valid_chronicle_proposal("event:catalog-guard", "Catalog guard proposal"),
+            payload: valid_chronicle_proposal("event:catalog-guard", "Café guard proposal"),
             proposal_id: proposal_id.to_string(),
             revision_id: revision_id.to_string(),
         };
@@ -8049,12 +8036,12 @@ mod unit_tests {
         }
     }
 
-    fn insert_live_catalog_drift_event(db: &Database, event_id: &str) {
+    fn insert_live_catalog_duplicate(db: &Database, event_id: &str) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO events (id, project_id, title, ordinal, version)
-                 VALUES (?1, 'project-1', '宿舎が砲撃される', 'a1', 0)",
-                params![event_id],
+                 VALUES (?1, 'project-1', ?2, 'a1', 0)",
+                params![event_id, "\u{feff}  CAFE\u{301} GUARD PROPOSAL\u{85}"],
             )?;
             Ok(())
         })
@@ -9592,7 +9579,7 @@ mod unit_tests {
             &revision_id,
             "request-prepare-catalog-drift",
         );
-        insert_live_catalog_drift_event(&db, "event:prepare-live-addition");
+        insert_live_catalog_duplicate(&db, "event:prepare-live-addition");
 
         let before: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9610,12 +9597,12 @@ mod unit_tests {
             })
             .expect("read pre-Prepare DML state");
         let error = super::super::commit::narrative_extraction_prepare_commit(&db, prepare)
-            .expect_err("stale match-existing catalog must block Prepare");
-        assert!(
-            error
-                .to_string()
-                .contains("NEX_CHRONICLE_RESUME_LIVE_CATALOG_DRIFT"),
-            "unexpected Prepare rejection: {error:#}"
+            .expect_err("a new title match must block Prepare");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED: Proposal '{proposal_id}' revision '{revision_id}' requires create-as-new approval"
+            ),
         );
         let after: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9633,7 +9620,7 @@ mod unit_tests {
             })
             .expect("read rejected Prepare DML state");
         assert_eq!(after, before);
-        assert_eq!(after.1, 0, "Prepare drift must not create a Commit row");
+        assert_eq!(after.1, 0, "duplicate review must precede Commit creation");
     }
 
     #[test]
@@ -9687,7 +9674,7 @@ mod unit_tests {
             Ok(())
         })
         .expect("seed a durable prepared Commit before catalog drift");
-        insert_live_catalog_drift_event(&db, "event:apply-live-addition");
+        insert_live_catalog_duplicate(&db, "event:apply-live-addition");
 
         let before: (i64, i64, i64) = db
             .with_conn(|conn| {
@@ -9716,12 +9703,12 @@ mod unit_tests {
                 expected_version: Some(0),
             },
         )
-        .expect_err("catalog drift between Prepare and Apply must fail closed");
-        assert!(
-            error
-                .to_string()
-                .contains("NEX_CHRONICLE_RESUME_LIVE_CATALOG_DRIFT"),
-            "unexpected Apply rejection: {error:#}"
+        .expect_err("a title match added between Prepare and Apply must be rejected");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED: Proposal '{proposal_id}' revision '{revision_id}' requires create-as-new approval"
+            ),
         );
         let after: (i64, i64, i64, String) = db
             .with_conn(|conn| {
@@ -9749,7 +9736,7 @@ mod unit_tests {
         assert_eq!((after.0, after.1, after.2), before);
         assert_eq!(
             after.3, "invalidated",
-            "catalog drift terminalizes only the Commit audit row"
+            "duplicate review failure terminalizes only the Commit audit row"
         );
     }
 
@@ -9782,10 +9769,9 @@ mod unit_tests {
             Ok(())
         })
         .expect("seed already-applied Chronicle Commit receipt");
-        // A successful Chronicle Apply normally changes the Event Catalog
-        // itself. Lost-response replay must return its sealed receipt instead
-        // of reinterpreting that expected post-Apply change as pre-Apply drift.
-        insert_live_catalog_drift_event(&db, "event:original-apply");
+        // The Event created by Apply can itself be a title match. Replay still
+        // returns the sealed receipt before any live duplicate review.
+        insert_live_catalog_duplicate(&db, "event:original-apply");
 
         let replay = super::super::commit::narrative_extraction_apply_commit(
             &db,

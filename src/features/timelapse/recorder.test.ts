@@ -1,9 +1,16 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { invokeMock, dbSelectMock } = vi.hoisted(() => ({
-  invokeMock: vi.fn(),
-  dbSelectMock: vi.fn(),
+const { invokeMock, dbSelectMock, captureAppendAuthorityMock } = vi.hoisted(
+  () => ({
+    invokeMock: vi.fn(),
+    dbSelectMock: vi.fn(),
+    captureAppendAuthorityMock: vi.fn(async () => "1"),
+  }),
+);
+
+vi.mock("./appendAuthority", () => ({
+  captureAppendAuthority: captureAppendAuthorityMock,
 }));
 
 vi.mock("@/lib/tauri", () => ({
@@ -26,6 +33,7 @@ import {
   getRecorderChainHead,
   getRecorderSessionId,
   initRecorderForProject as initRecorderForProjectImpl,
+  invalidateWorkspaceBindingForLifecycle,
   pauseWorkspaceBindingForLifecycle,
   recordChangeEvent,
   resetRecorderChain,
@@ -71,7 +79,7 @@ async function initRecorderForProject(projectId: string): Promise<boolean> {
       openRevision: 1,
     });
   }
-  return initRecorderForProjectImpl(projectId);
+  return initRecorderForProjectImpl(projectId, "/workspace/recorder-test.gdx");
 }
 
 interface CommandEvent {
@@ -89,6 +97,7 @@ interface AppendArgs {
   projectId: string;
   sessionId: string;
   events: CommandEvent[];
+  expectedAuthorityInstanceId: string;
 }
 
 interface AppendResult {
@@ -197,6 +206,17 @@ function setupAppendCommand(
     return appendLikeRust(args, rows, tail);
   });
   return { rows, tail };
+}
+
+function switchingRejection(): Error {
+  return Object.assign(
+    new Error("workspace is switching; DB access is temporarily rejected"),
+    { code: "WORKSPACE_SWITCHING" },
+  );
+}
+
+function recordStep(i: number): void {
+  recordChangeEvent({ domain: "editor", opType: "step", payload: { i } });
 }
 
 function toVerifyEvents(rows: InsertedRow[]): EventForVerify[] {
@@ -686,28 +706,187 @@ describe("recorder", () => {
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
-  it("WORKSPACE_SWITCHING 拒否のバッチは re-queue しない (open 完了後の混入防止)", async () => {
-    setupTail({ value: null });
-    invokeMock.mockImplementation(() =>
-      Promise.reject(
-        Object.assign(
-          new Error(
-            "workspace is switching; DB access is temporarily rejected",
-          ),
-          { code: "WORKSPACE_SWITCHING" },
-        ),
-      ),
-    );
+  // 拒否された batch は残す。timer では送り直さない。
+  it("WORKSPACE_SWITCHING で拒否された batch は残し、timer では送り直さない", async () => {
+    const { rows } = setupAppendCommand();
     await initRecorderForProject("p-marker");
-    recordChangeEvent({ domain: "editor", opType: "step", payload: { i: 1 } });
+    vi.useFakeTimers();
+    try {
+      recordStep(1); // 100ms の予約が残ったまま拒否を受ける
+      invokeMock.mockRejectedValueOnce(switchingRejection());
+      await expect(flushNow()).rejects.toMatchObject({
+        code: "WORKSPACE_SWITCHING",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(invokeMock).toHaveBeenCalledTimes(1);
 
-    // 通常の失敗と違い throw せず、バッチを破棄して静かに終わる
-    await expect(flushNow()).resolves.toBeUndefined();
+      // 次の記録の予約で、残した分から順に送る。
+      recordStep(2);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+    await flushNow();
+    expect(rows.map((row) => row.payload)).toEqual(['{"i":1}', '{"i":2}']);
+  });
+
+  it("通知より先に拒否が返っても、Unchanged の再開で後の event より先に 1 回だけ送る", async () => {
+    const { rows } = setupAppendCommand();
+    await initRecorderForProject("p-reject-first");
+    recordStep(1);
+    invokeMock.mockRejectedValueOnce(switchingRejection());
+    await expect(flushNow()).rejects.toMatchObject({
+      code: "WORKSPACE_SWITCHING",
+    });
+
+    pauseWorkspaceBindingForLifecycle();
+    expect(resumeWorkspaceBindingAfterLifecycleUnchanged()).toBe(true);
+    recordStep(2);
+    await flushNow();
+
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(rows.map((row) => row.payload)).toEqual(['{"i":1}', '{"i":2}']);
+  });
+
+  it.each([
+    ["lifecycle の無効化", invalidateWorkspaceBindingForLifecycle],
+    ["workspace の切替の開始", beginWorkspaceSwitch],
+  ])("拒否の後に%sがあれば、残した batch は送らない", async (_name, retire) => {
+    setupAppendCommand();
+    await initRecorderForProject("p-retired-after-rejection");
+    recordStep(1);
+    invokeMock.mockRejectedValueOnce(switchingRejection());
+    await expect(flushNow()).rejects.toMatchObject({
+      code: "WORKSPACE_SWITCHING",
+    });
+
+    retire();
+    endWorkspaceSwitch();
+    await initRecorderForProject("p-retired-after-rejection");
+    await flushNow();
+
     expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
 
-    // 破棄済みなので再 flush で再送されない
+  it("DB の実体が替わった拒否では、後ろの分も捨てて error を返し、束縛し直すと新しい番号を送る", async () => {
+    const { rows } = setupAppendCommand();
+    captureAppendAuthorityMock
+      .mockResolvedValueOnce("41")
+      .mockResolvedValueOnce("42");
+    await initRecorderForProject("p-authority");
+    let rejectAppend!: (error: unknown) => void;
+    invokeMock.mockReturnValueOnce(
+      new Promise<never>((_resolve, reject) => {
+        rejectAppend = reject;
+      }),
+    );
+    recordStep(1);
+    const flush = flushNow();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledOnce());
+    expect(invokeMock).toHaveBeenCalledWith(
+      "timelapse_append_batch",
+      expect.objectContaining({ expectedAuthorityInstanceId: "41" }),
+    );
+    recordStep(2);
+    rejectAppend({ code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED" });
+    await expect(flush).rejects.toMatchObject({
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+    });
+
+    // 束縛し直すまで記録しない。
+    recordStep(3);
     await flushNow();
     expect(invokeMock).toHaveBeenCalledTimes(1);
+
+    await initRecorderForProject("p-authority");
+    recordStep(4);
+    await flushNow();
+    expect(invokeMock).toHaveBeenLastCalledWith(
+      "timelapse_append_batch",
+      expect.objectContaining({ expectedAuthorityInstanceId: "42" }),
+    );
+    expect(rows.map((row) => row.payload)).toEqual(['{"i":4}']);
+  });
+
+  it("束縛の途中の記録は残し、番号が取れてから送る", async () => {
+    const { rows } = setupAppendCommand();
+    let resolveCapture!: (id: string) => void;
+    captureAppendAuthorityMock.mockReturnValueOnce(
+      new Promise<string>((resolve) => {
+        resolveCapture = resolve;
+      }),
+    );
+    const init = initRecorderForProject("p-slow-capture");
+    recordStep(1);
+    const flush = flushNow();
+    expect(invokeMock).not.toHaveBeenCalled();
+    resolveCapture("51");
+    await expect(init).resolves.toBe(true);
+    await flush;
+    expect(invokeMock).toHaveBeenCalledWith(
+      "timelapse_append_batch",
+      expect.objectContaining({ expectedAuthorityInstanceId: "51" }),
+    );
+    expect(rows.map((row) => row.payload)).toEqual(['{"i":1}']);
+  });
+
+  it("束縛の途中に一時停止があり、変更なしで再開した後も番号を送る", async () => {
+    const { rows } = setupAppendCommand();
+    let resolveCapture!: (id: string) => void;
+    captureAppendAuthorityMock.mockReturnValueOnce(
+      new Promise<string>((resolve) => {
+        resolveCapture = resolve;
+      }),
+    );
+    const init = initRecorderForProject("p-paused-init");
+    pauseWorkspaceBindingForLifecycle();
+    resolveCapture("52");
+    await expect(init).resolves.toBe(false);
+    expect(resumeWorkspaceBindingAfterLifecycleUnchanged()).toBe(true);
+    recordStep(1);
+    await flushNow();
+    expect(invokeMock).toHaveBeenCalledWith(
+      "timelapse_append_batch",
+      expect.objectContaining({ expectedAuthorityInstanceId: "52" }),
+    );
+    expect(rows).toHaveLength(1);
+  });
+
+  it("番号が取れなかった束縛は送らず、厳格な flush を失敗させ続けない", async () => {
+    setupAppendCommand();
+    captureAppendAuthorityMock.mockRejectedValueOnce(
+      new Error("capture failed"),
+    );
+    const init = initRecorderForProject("p-no-authority");
+    recordStep(1);
+    await expect(init).rejects.toThrow("capture failed");
+    await expect(flushStrict()).rejects.toThrow("no append authority");
+    await expect(flushStrict()).resolves.toBeUndefined();
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("送信中に一時停止と再開が済んでから拒否が返れば、残して予約し直す", async () => {
+    const { rows } = setupAppendCommand();
+    await initRecorderForProject("p-late-rejection");
+    let rejectAppend!: (error: unknown) => void;
+    invokeMock.mockReturnValueOnce(
+      new Promise<never>((_resolve, reject) => {
+        rejectAppend = reject;
+      }),
+    );
+    recordStep(1);
+    const flush = flushNow();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledOnce());
+
+    pauseWorkspaceBindingForLifecycle();
+    expect(resumeWorkspaceBindingAfterLifecycleUnchanged()).toBe(true);
+    rejectAppend(switchingRejection());
+    await expect(flush).rejects.toMatchObject({ code: "WORKSPACE_SWITCHING" });
+
+    // 次の記録も明示の flush も無しで、予約した分が届く。
+    await vi.waitFor(() => expect(rows).toHaveLength(1));
+    expect(invokeMock).toHaveBeenCalledTimes(2);
   });
 
   it("lifecycle Transition の reversible pause は queue を保持し、Unchanged 後に再開する", async () => {
@@ -962,6 +1141,7 @@ describe("recorder", () => {
     }));
 
     const initP = initRecorderForProject("p-slow"); // 旧 init (tail 未解決)
+    await vi.waitFor(() => expect(releaseTail).toBeTypeOf("function"));
     beginWorkspaceSwitch(); // 世代が進む
     endWorkspaceSwitch();
     releaseTail([{ sequence: 42 }]); // 旧 init が遅延 resolve

@@ -931,6 +931,7 @@ impl Database {
     }
 }
 
+pub mod agent_event_update_preview;
 pub mod agent_event_write_probe;
 pub mod agent_runs;
 pub mod agent_writes;
@@ -984,6 +985,7 @@ pub mod runtime_threads;
 pub mod sample_seed;
 pub mod scene_body;
 pub mod schema_contract;
+pub mod session_work;
 pub mod snippet_writes;
 pub mod timelapse;
 pub mod trash_bin;

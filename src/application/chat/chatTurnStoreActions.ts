@@ -26,6 +26,7 @@ import {
   finalizedChatTurnContextFields,
   flattenMessagesForCli,
   materializeSystemDeliverySnapshot,
+  resolveConversationTurnModelAndBudget,
   snapshotInputTokenRoute,
   stripToolProtocol,
 } from "./chatTurnPayload";
@@ -779,6 +780,7 @@ export function createChatTurnStoreActions(
             strict: true,
           });
           if (cancelBeforeTransport()) return;
+          agentRun?.captureInjection(prepared?.injectionExposure);
           systemPromptForAgent = prepared?.prompt ?? "";
           const systemCacheSegmentsForAgent = prepared?.cacheSegments;
           const systemVolatileTailForAgent = prepared?.volatileTail;
@@ -787,7 +789,6 @@ export function createChatTurnStoreActions(
           }));
           sentAgentContextTokenCount = prepared?.totalTokens ?? null;
           const fullyInjectedIds = new Set(prepared?.fullyInjectedIds ?? []);
-
           const agentMsgs = buildAgentPayloadMessages({
             systemPrompt: systemPromptForAgent,
             history: summarizedAgentHistory,
@@ -937,6 +938,13 @@ export function createChatTurnStoreActions(
               assistantRow.before(name, toolCallId, authorized),
             fullyInjectedIds,
             chatMessageId: assistantMsg.id,
+            approval: {
+              projectId: turnProjectId,
+              getConversationId: () => sessionIdForPersist ?? activeSessionId,
+              getExecutionId: () => parentAuditExecutionId,
+              getSignal: () => sendControl.abortController.signal,
+              abortTurn: (why) => void turnCoordinator.abort(sendControl, why),
+            },
           });
           // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
           const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];
@@ -1380,60 +1388,22 @@ export function createChatTurnStoreActions(
         const projectCtx = await fetchRequiredProjectContext(turnProjectId);
         if (cancelBeforeTransport()) return;
 
-        const aiSettings = useAiSettingsStore.getState().settings;
-        // チャットパネルで一時選択したモデル(あれば)。role 未設定時に既定より優先する。
-        const chatModelOverride =
-          useAiSettingsStore.getState().chatModelOverride;
-        // conversation ロールの override を実モデルとして解決し、API variant / コンテキスト
-        // 予算 / thinking パラメータ / 記録を実モデルから導出する（transport に渡す
-        // override と一致。未設定なら既定モデル = byte-identical）。
-        // conversation ロールの横断割り当て（別プロバイダ/別エンドポイント）。provider
-        // 未設定なら従来どおり model のみ（active provider）。composer の一時 override
-        // (xprov) が最優先。
-        const convRole = resolveRolePathConfig(
-          "chat_stream_non_agent",
-          undefined,
-          aiSettings?.provider,
-        );
-        const chatModel =
-          turnRoute?.model ??
-          (xprov
-            ? xprov.model
-            : (convRole?.model ??
-              chatModelOverride ??
-              aiSettings?.model ??
-              ""));
-        const chatProvider =
-          turnRoute?.provider ??
-          xprov?.provider ??
-          convRole?.provider ??
-          aiSettings?.provider ??
-          "unknown";
-        const chatUsageRoute = turnRoute
-          ? snapshotInputTokenRoute(turnRoute)
-          : null;
-        const tokenEstimatorFamily = getTokenEstimatorFamily();
-        const chatApiVariant = turnRoute
-          ? turnRoute.apiVariant
-          : xprov
-            ? xprov.variant
-            : convRole?.provider
-              ? convRole.variant
-              : getChatApiVariant(chatModel);
-        const fallbackCaps = resolveModelCapabilities(
-          chatModel,
+        const {
           aiSettings,
+          chatModelOverride,
+          convRole,
+          chatModel,
+          chatProvider,
+          chatUsageRoute,
+          tokenEstimatorFamily,
           chatApiVariant,
-        );
-        const contextWindow =
-          turnRoute?.contextWindow ?? fallbackCaps.contextWindow;
-        const maxOutputTokens =
-          turnRoute?.capabilities.maxOutputTokens ??
-          fallbackCaps.maxOutputTokens;
-        const budgets = allocateLayerBudgets(contextWindow, {
-          maxOutputTokens,
-          responseReservationTokens:
-            turnRoute?.outputBudget.responseReservationTokens,
+          budgets,
+        } = resolveConversationTurnModelAndBudget({
+          useAiSettingsStore,
+          resolveRolePathConfig,
+          getChatApiVariant,
+          turnRoute,
+          xprov,
         });
 
         let currentMessages = prevMessages;

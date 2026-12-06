@@ -17,7 +17,9 @@ import {
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
 import { isWorkspaceSwitchingError } from "@/features/concurrency/workspaceSwitching";
+import { hasIpcErrorCode } from "@/lib/ipcOutcome";
 import { canCaptureTimelapseChangeEvent } from "@/application/lifecycle/quiescenceLease";
+import { captureAppendAuthority } from "./appendAuthority";
 import {
   acquireExclusiveDocumentMutationLease,
   type ExclusiveDocumentMutationLease,
@@ -332,6 +334,8 @@ interface RecorderState {
   sessionId: string;
   /** Last allocated sequence for the current project (monotone). */
   lastSequence: number;
+  /** Native workspace instance captured with the chain tail. */
+  expectedAuthorityInstanceId: string | null;
   /**
    * Generation of the in-memory queue authority. Lifecycle teardown advances
    * it before clearing the queue so an older in-flight Native append cannot
@@ -388,6 +392,7 @@ const state: RecorderState = {
   projectId: null,
   sessionId: newSessionId(),
   lastSequence: 0,
+  expectedAuthorityInstanceId: null,
   queueGeneration: 0,
   queue: [],
   flushTimer: null,
@@ -406,6 +411,8 @@ const state: RecorderState = {
  * that later proves the exact old LiveBinding Unchanged. A normal workspace
  * replacement uses invalidateWorkspaceBindingForLifecycle instead. */
 let lifecyclePauseEpoch: number | null = null;
+/** Pauses so far: an append sent before one must be rescheduled by itself. */
+let lifecyclePauses = 0;
 const lifecycleResumeWaiters = new Set<() => void>();
 
 function resolveLifecycleResumeWaiters(): void {
@@ -1483,6 +1490,7 @@ export function invalidateWorkspaceBindingForLifecycle(): void {
 export function pauseWorkspaceBindingForLifecycle(): void {
   if (lifecyclePauseEpoch !== null) return;
   lifecyclePauseEpoch = state.switchEpoch;
+  lifecyclePauses += 1;
   state.switchInProgress = true;
   state.bindingInvalidated = true;
   if (state.flushTimer) {
@@ -1547,6 +1555,7 @@ export function resumeWorkspaceBindingAfterExplicitOpen(): boolean {
  */
 export async function initRecorderForProject(
   projectId: string,
+  workspacePath: string,
 ): Promise<boolean> {
   // 切替中の bystander init は束縛を書かない。切替が終われば正規 rebind
   // (loadProject) が改めて init する。
@@ -1570,6 +1579,7 @@ export async function initRecorderForProject(
     // disabled でも束縛自体は書けたことにする (記録可否は enabled 側が閉じる)。
     // これで後から toggle-ON → init される流れでも invalidated が残らない。
     state.bindingInvalidated = false;
+    state.expectedAuthorityInstanceId = null;
     // 過去の enabled init の promise を残すと、後の enabled init が複合キー
     // 一致で stale promise を short-circuit し、旧 workspace の tail を束縛に
     // 使い続ける理論穴がある (r5 Minor-3)。disabled バインドは tail を読まない
@@ -1607,12 +1617,19 @@ export async function initRecorderForProject(
   state.projectId = projectId;
   state.initEpoch = state.switchEpoch;
   state.sessionId = newSessionId();
+  state.expectedAuthorityInstanceId = null;
   rebindDocumentCoverageSession(projectId);
 
   // 自己参照用ホルダー: IIFE の最初の await より後で読むため、下の代入は
   // 必ず完了している (TS の use-before-assign を避けるため let + null 初期化)。
   let self: Promise<boolean> | null = null;
   const init = (async (): Promise<boolean> => {
+    const authorityInstanceId = await captureAppendAuthority(workspacePath);
+    // Keep it even when a reversible pause abandons the rest of this init:
+    // Native compares it on every append, so it can only reject, never reroute.
+    if (state.initPromise === self && state.switchEpoch === entryEpoch) {
+      state.expectedAuthorityInstanceId = authorityInstanceId;
+    }
     const head = await readChainTail(projectId);
     // 自分が現行 init でなければ state を書かない — 旧 init の遅延 resolve が
     // 新 init の lastSequence を clobber するのを防ぐ (r5 Minor-2)。
@@ -1984,6 +2001,17 @@ export async function flushNow(): Promise<void> {
       );
     }
 
+    const expectedAuthorityInstanceId = state.expectedAuthorityInstanceId;
+    if (expectedAuthorityInstanceId === null) {
+      // The binding never learned its destination. Keeping the queue would
+      // fail every later strict flush, so retire the binding instead.
+      const dropped = state.queue.length;
+      invalidateWorkspaceBindingForLifecycle();
+      throw new Error(
+        `Timelapse recorder has no append authority; dropped ${dropped} event(s)`,
+      );
+    }
+
     const firstReservedIndex = state.queue.findIndex(
       (event) => event.status === "reserved",
     );
@@ -2019,6 +2047,7 @@ export async function flushNow(): Promise<void> {
       throw error;
     }
 
+    const pausesAtSend = lifecyclePauses;
     try {
       const result = await invoke<TimelapseAppendResult>(
         "timelapse_append_batch",
@@ -2026,6 +2055,7 @@ export async function flushNow(): Promise<void> {
           projectId,
           sessionId: state.sessionId,
           events,
+          expectedAuthorityInstanceId,
         },
       );
       state.lastSequence = result.tailSequence;
@@ -2055,24 +2085,34 @@ export async function flushNow(): Promise<void> {
       // the append itself, if it completed, remains durable audit history.
       if (state.queueGeneration !== queueGeneration) return;
       if (isWorkspaceSwitchingError(err)) {
-        // The lifecycle may have paused the binding after this flush removed
-        // its batch from the queue. Keep that in-flight batch until the exact
-        // old binding is proven Unchanged; only an irreversible invalidation
-        // (which clears `lifecyclePauseEpoch` and advances queueGeneration)
-        // may discard it.
-        if (state.strictFlushWaiters > 0 || lifecyclePauseEpoch !== null) {
-          state.queue = batch.concat(state.queue);
-          debugLog.warn(
-            "timelapse",
-            `workspace switching: retaining ${batch.length} event(s) for strict lifecycle recovery`,
-          );
-          throw err;
+        // Keep the batch in every window: if the workspace was replaced,
+        // Native rejects it later by its instance id. Never retry on a timer;
+        // the next event, strict flush or resume sends it.
+        state.queue = batch.concat(state.queue);
+        if (state.flushTimer) {
+          clearTimeout(state.flushTimer);
+          state.flushTimer = null;
         }
+        // A pause and resume during this append missed the batch (this is a
+        // no-op while still paused).
+        if (pausesAtSend !== lifecyclePauses) scheduleFlush();
         debugLog.warn(
           "timelapse",
-          `workspace switching: dropping ${batch.length} event(s) instead of re-queueing`,
+          `workspace switching: retaining ${batch.length} event(s)`,
         );
-        return;
+        throw err;
+      }
+      if (hasIpcErrorCode(err, "TIMELAPSE_APPEND_AUTHORITY_CHANGED")) {
+        // Native proved the workspace instance this binding was built for is
+        // gone. The batch and anything queued behind it belong to it: drop
+        // them and wait for a proper rebind. Throw so a strict flush does not
+        // report them as persisted.
+        debugLog.warn(
+          "timelapse",
+          `authority changed: dropping ${batch.length + state.queue.length} event(s)`,
+        );
+        invalidateWorkspaceBindingForLifecycle();
+        throw err;
       }
       state.flushRetries += 1;
       if (state.flushRetries > MAX_FLUSH_RETRIES) {
@@ -2130,9 +2170,8 @@ export async function flushStrict(): Promise<void> {
     throw new Error("Timelapse recorder did not reach quiescence");
   } finally {
     state.strictFlushWaiters = Math.max(0, state.strictFlushWaiters - 1);
-    // Preserve strict recovery material until an explicit retry. Otherwise an
-    // older debounce/backoff timer could wake after this waiter releases and
-    // apply the automatic WORKSPACE_SWITCHING drop policy to the retained batch.
+    // Preserve strict recovery material until an explicit retry: an older
+    // debounce/backoff timer must not resend it after this waiter releases.
     if (!completed && state.flushTimer) {
       clearTimeout(state.flushTimer);
       state.flushTimer = null;

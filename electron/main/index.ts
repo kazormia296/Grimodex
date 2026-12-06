@@ -123,9 +123,20 @@ import { createVivliostyleManager } from "./vivliostyle.js";
 import {
   createMainWindow,
   getWindow,
+  panelWindowControl,
   resetWindowTitles,
   setWindowTitleLock,
 } from "./windows.js";
+import {
+  createAgentApprovalRuns,
+  type AgentApprovalRunsChange,
+} from "./agentApprovalRuns.js";
+import {
+  createProductAgentRunRecording,
+  type ProductAgentRunRecording,
+} from "./agentRunRecordingFactory.js";
+import { createPanelWorkspaceFollow } from "./panelWorkspaceFollow.js";
+import { parseWorkspaceLifecycleView } from "./workspaceLifecycleView.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 import type { MainIssuedCallerIdentity } from "./profileEgress.js";
 import {
@@ -702,6 +713,34 @@ if (!gotSingleInstanceLock) {
         () => vivliostyle.disposeAll(),
       );
     }
+    // DR-A3-23 / DR 5-4b-2: the recording of agent runs stays closed until the
+    // author approves enabling it together with the other flags of the release
+    // candidate. Closed, no recorder, egress participant or timer is created
+    // and the shutdown step below does nothing.
+    const AGENT_RUN_RECORDING_ENABLED = false;
+    // Gate A2's approval waits: one instance, shared by the recording and the
+    // approval wiring. The change sink is plugged in by the wiring; until then
+    // the waits are empty and nothing is reported.
+    const agentApprovalChangedSink: {
+      current?: (change: AgentApprovalRunsChange) => void;
+    } = {};
+    const agentApprovalRuns = createAgentApprovalRuns({
+      onChanged: (change) => agentApprovalChangedSink.current?.(change),
+    });
+    // The flag is decided here, not inside the factory: closed, the factory is
+    // never called. The modules stay in the bundle (the bundler does not fold
+    // the constant); DR 5-4b-2 records the main.cjs byte count.
+    const agentRunRecording: ProductAgentRunRecording =
+      AGENT_RUN_RECORDING_ENABLED
+        ? createProductAgentRunRecording({
+            backend,
+            profile: profileEgress,
+            approvalRuns: agentApprovalRuns,
+          })
+        : {
+            legacyRunRecording: { enabled: false },
+            shutdown: async () => undefined,
+          };
     // DA-2 (DR-DA2-17, DR-DA2-18): the activation's notices. Stage 2 resets
     // every window title to the product name and ends the streams in flight
     // with a typed terminal; every change reaches every window as a closed
@@ -822,6 +861,11 @@ if (!gotSingleInstanceLock) {
           freshnessResult,
           mastraResult,
         ])
+          // The recorded runs end after the renderer and the Mastra turns have
+          // finished their notices and before Native shuts down (DR 5-4b-2).
+          // Bounded, idempotent, never rejects. It is not in `complete`: that
+          // starts at once, in parallel, and would end the runs too early.
+          .then(() => agentRunRecording.shutdown())
           .then(() => backend?.shutdownWorkspaceLifecycle?.())
           .then(
             () => undefined,
@@ -979,8 +1023,22 @@ if (!gotSingleInstanceLock) {
       aiStreamTerminals,
       mastraAgentTurnLaunch,
       mastraTurnOwner,
-      // DR-A3-23: keep recording closed until PR 5 and the author approves enabling it.
-      { enabled: false },
+      agentRunRecording.legacyRunRecording,
+      undefined,
+      createPanelWorkspaceFollow({
+        windows: panelWindowControl,
+        readLifecycle: async () => {
+          const raw = await backend?.getWorkspaceLifecycleView?.();
+          return raw === undefined ? null : parseWorkspaceLifecycleView(raw);
+        },
+        readTrustedWorkspaces: async () => {
+          const raw = await backend?.getGlobalSettings?.();
+          const settings: unknown = raw === undefined ? null : JSON.parse(raw);
+          const trusted = (settings as { trustedWorkspaces?: unknown } | null)
+            ?.trustedWorkspaces;
+          return Array.isArray(trusted) ? trusted : [];
+        },
+      }),
     );
     // TSFn 配線（backend.onEvent → 全窓 broadcast）を含む（§7.1、S7）。
     // 登録時に flush される backend:ready は窓生成前のため renderer には

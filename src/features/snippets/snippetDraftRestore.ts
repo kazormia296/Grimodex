@@ -10,7 +10,10 @@ import {
   type useAutoSave,
 } from "@/hooks/useAutoSave";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
-import type { DocumentKey } from "@/features/editor/document/documentKey";
+import {
+  detailDraftKey,
+  type DetailDraftSource,
+} from "@/features/editor/document/documentKey";
 import { getSnippet } from "./api";
 
 export type SnippetField = "title" | "content";
@@ -36,7 +39,7 @@ export interface SnippetDraftBase {
 
 export function createSnippetDraftBase(
   snippet: { id: string; projectId: string; title: string; content: string },
-  documentKey: DocumentKey,
+  documentKey: DetailDraftSource,
 ): SnippetDraftBase {
   const base: SnippetDraftBase = {
     saved: { title: snippet.title, content: snippet.content },
@@ -73,7 +76,7 @@ export function createSnippetDraftBase(
         throw new AlreadyNotifiedSaveError(message);
       }
       useExternalWriteStore.getState().pushConflict({
-        documentKey,
+        documentKey: detailDraftKey(documentKey),
         sceneId: snippet.id,
         domain: "snippet",
         opType: "snippet.update",

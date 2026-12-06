@@ -8667,6 +8667,7 @@ struct EventUpdateFields {
     fields: Vec<&'static str>,
     authority_paths: Vec<String>,
     changed_values: Vec<Value>,
+    planned: Vec<(String, Value)>,
 }
 
 fn derive_event_update_fields(
@@ -8844,6 +8845,16 @@ fn derive_event_update_fields_with_snapshot(
                 })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    // Date repairs still write these values after removing them from authority checks.
+    let planned = if stored.is_some() {
+        authority_paths
+            .iter()
+            .cloned()
+            .zip(changed_values.iter().cloned())
+            .collect()
+    } else {
+        Vec::new()
+    };
     if repair.is_some() {
         let is_authority_path =
             |path: &String| !crate::narrative_extraction::TEMPORAL_FIELD_PATHS.contains(&path.as_str());
@@ -8862,6 +8873,7 @@ fn derive_event_update_fields_with_snapshot(
         fields,
         authority_paths,
         changed_values,
+        planned,
     })
 }
 
@@ -8988,6 +9000,30 @@ pub(crate) fn derive_changed_event_update_fields(
         .into_iter()
         .zip(derived.changed_values)
         .collect())
+}
+
+pub(crate) struct EventUpdatePreviewDerivation {
+    pub(crate) authority_changes: Vec<(String, Value)>,
+    pub(crate) planned: Vec<(String, Value)>,
+}
+
+pub(crate) fn derive_event_update_preview(
+    conn: &rusqlite::Connection,
+    payload: &AgentEventUpdatePayload,
+    stored: &Value,
+) -> anyhow::Result<EventUpdatePreviewDerivation> {
+    let current = load_current_chronicle_range(conn, &payload.project_id, &payload.event_id)?
+        .ok_or_else(|| anyhow::anyhow!("event update snapshot has no event row"))?;
+    validate_event_update_references(conn, payload)?;
+    let (derived, _, _) = derive_interactive_event_update(conn, payload, &current, stored)?;
+    Ok(EventUpdatePreviewDerivation {
+        authority_changes: derived
+            .authority_paths
+            .into_iter()
+            .zip(derived.changed_values)
+            .collect(),
+        planned: derived.planned,
+    })
 }
 
 fn derive_interactive_event_update<'a>(
@@ -10910,7 +10946,7 @@ pub fn agent_event_relation_mutate_with_authority_impl(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::Database;
 
@@ -16710,7 +16746,10 @@ mod tests {
         );
     }
 
-    fn event_update_state(db: &Database, event_id: &str) -> (Value, Vec<String>, [i64; 4]) {
+    pub(crate) fn event_update_state(
+        db: &Database,
+        event_id: &str,
+    ) -> (Value, Vec<String>, [i64; 4]) {
         let (event, authority) = db
             .with_conn(|conn| {
                 let mut stmt = conn.prepare(
@@ -16732,6 +16771,22 @@ mod tests {
         ]
         .map(|table| table_count(db, table));
         (event, authority, counts)
+    }
+
+    pub(crate) fn write_event_update_for_preview_test(
+        db: &Database,
+        payload: AgentEventUpdatePayload,
+        request_id: &str,
+        approval_enabled: bool,
+    ) -> anyhow::Result<Value> {
+        agent_event_update_with_request_and_authority_impl(
+            db,
+            payload,
+            Some(request_id),
+            Some(renderer_agent_context(request_id, "preview-test:event")),
+            None,
+            approval_enabled,
+        )
     }
 
     fn update_with_probe_approval(

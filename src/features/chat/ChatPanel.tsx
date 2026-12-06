@@ -1,4 +1,5 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import { AGENT_APPROVAL_ENABLED } from "@/application/chat/agentApprovalAvailability";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
@@ -42,6 +43,7 @@ import {
 import { ChatInput } from "./components/ChatInput";
 import { AgentProgressBar } from "./components/AgentProgressBar";
 import { UserQuestionCard } from "./components/UserQuestionCard";
+import AgentApprovalSlot from "./components/agentApproval/AgentApprovalSlot";
 import { CodexApprovalCard } from "./components/CodexApprovalCard";
 import { QuickActionStrip } from "./components/QuickActionStrip";
 import { ChatRecallPromoteBanner } from "./components/ChatRecallPromoteBanner";
@@ -401,6 +403,7 @@ function ChatMessageViewport({
   const pendingUserQuestion = useChatStore(
     (state) => state.pendingUserQuestion,
   );
+  const activeProjectId = useChatStore((state) => state.activeProjectId);
   const resolveUserQuestion = useChatStore(
     (state) => state.resolveUserQuestion,
   );
@@ -508,6 +511,12 @@ function ChatMessageViewport({
                 key={codexApprovalKey(codexApproval)}
                 request={codexApproval.request}
                 onDecision={onCodexApprovalDecision}
+              />
+            )}
+            {AGENT_APPROVAL_ENABLED && activeSessionId && activeProjectId && (
+              <AgentApprovalSlot
+                conversationId={activeSessionId}
+                projectId={activeProjectId}
               />
             )}
             {pendingUserQuestion &&

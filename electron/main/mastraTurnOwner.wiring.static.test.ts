@@ -50,7 +50,7 @@ describe("index.ts: the owner is an egress participant, a quit step and an event
       /const mastraResult = Promise\.resolve\(\)\.then\(\(\) => mastraTurnOwner\.shutdown\(\),? \);/,
     );
     expect(INDEX).toMatch(
-      /const nativeResult = Promise\.all\(\[ rendererTeardown, coordinatorResult, schedulerResult, freshnessResult, mastraResult, \]\)\s*\.then\(\(\) => backend\?\.shutdownWorkspaceLifecycle\?\.\(\)\)/,
+      /const nativeResult = Promise\.all\(\[ rendererTeardown, coordinatorResult, schedulerResult, freshnessResult, mastraResult, \]\)\s*\.then\(\(\) => agentRunRecording\.shutdown\(\)\)\s*\.then\(\(\) => backend\?\.shutdownWorkspaceLifecycle\?\.\(\)\)/,
     );
     // complete: the same call, in the list of independent cleanups.
     expect(INDEX).toMatch(
@@ -85,7 +85,7 @@ describe("index.ts: the owner is an egress participant, a quit step and an event
       /loadReadBindings: \(\) => import\("\.\/mastraTurnReadBindings\.js"\),/,
     );
     expect(INDEX).toMatch(
-      /aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, \{ enabled: false \}, \);/,
+      /aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, agentRunRecording\.legacyRunRecording, undefined, createPanelWorkspaceFollow\(\{/,
     );
     // One owner and one loader in the whole product.
     for (const file of fs.readdirSync(path.join(repoRoot, "electron/main"))) {

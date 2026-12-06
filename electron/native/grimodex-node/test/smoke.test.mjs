@@ -268,6 +268,10 @@ test("vacuumDatabase は path 引数なしで通常の workspace DB を compact 
 });
 
 test("timelapseAppendBatch が監査チェーンへ append し冪等再送をスキップする", async () => {
+  const binding = JSON.parse(
+    await backend.narrativeExtractionCaptureWorkspaceBinding(wsDir),
+  );
+  const expectedAuthorityInstanceId = binding.authorityInstanceId;
   const makeEvent = (uid) => ({
     eventUid: uid,
     sceneId: null,
@@ -279,10 +283,12 @@ test("timelapseAppendBatch が監査チェーンへ append し冪等再送をス
     timestamp: Date.now(),
   });
   const first = JSON.parse(
-    await backend.timelapseAppendBatch("p1", "session-1", [
-      makeEvent("uid-1"),
-      makeEvent("uid-2"),
-    ]),
+    await backend.timelapseAppendBatch(
+      "p1",
+      "session-1",
+      [makeEvent("uid-1"), makeEvent("uid-2")],
+      expectedAuthorityInstanceId,
+    ),
   );
   assert.equal(first.insertedCount, 2);
   assert.equal(first.tailSequence, 3);
@@ -290,7 +296,12 @@ test("timelapseAppendBatch が監査チェーンへ append し冪等再送をス
 
   // 冪等再送 (コミット済み batch の再送) は 1 行も増えない。
   const resend = JSON.parse(
-    await backend.timelapseAppendBatch("p1", "session-1", [makeEvent("uid-1")]),
+    await backend.timelapseAppendBatch(
+      "p1",
+      "session-1",
+      [makeEvent("uid-1")],
+      expectedAuthorityInstanceId,
+    ),
   );
   assert.equal(resend.insertedCount, 0);
   assert.equal(resend.tailSequence, 3);

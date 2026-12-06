@@ -87,7 +87,7 @@ describe("loadBeatTextByIndex", () => {
     });
 
     const result = await loadBeatTextByIndex("s1", 0);
-    expect(result).toEqual({ id: "b1", text: "first" });
+    expect(result).toEqual({ id: "b1", text: "first", hasRuby: false });
   });
 
   it("index が範囲外なら null", async () => {
@@ -199,4 +199,69 @@ describe("editUnplacedBeatFromGrid", () => {
       { type: "text", text: "latest" },
     ]);
   });
+});
+
+describe("ルビを含むビートは Grid で編集させない（問 105）", () => {
+  const ruby = {
+    type: "ruby",
+    attrs: { base: "漢字", annotation: "かんじ" },
+  };
+  const stored = (content: UnplacedBeat["content"]) =>
+    mockLoadSceneFull.mockResolvedValue({
+      content: "",
+      unplacedBeatsDoc: JSON.stringify([makeBeat("b1", content)]),
+      projectId: "project-1",
+      version: 0,
+    });
+
+  // 一覧は文字の無いビートを出さないので、どの形にも文字を入れる。
+  it.each([
+    ["ルビがある", [{ type: "text", text: "前" }, ruby], true],
+    [
+      "以前の欄の箇条書きの中のルビ",
+      [
+        { type: "listItem", content: [ruby] },
+        { type: "text", text: "後" },
+      ],
+      true,
+    ],
+    ["ルビが無い", [{ type: "text", text: "前" }], false],
+  ])("読み込みは%sかどうかを返す", async (_name, content, hasRuby) => {
+    stored(content);
+
+    await expect(loadBeatTextByIndex("s1", 0)).resolves.toMatchObject({
+      hasRuby,
+    });
+  });
+
+  it("一覧が飛ばす文字の無いビートは、番号に数えない", async () => {
+    mockLoadSceneFull.mockResolvedValue({
+      content: "",
+      unplacedBeatsDoc: JSON.stringify([
+        makeBeat("ruby-only", [ruby]),
+        makeBeat("empty", []),
+        makeBeat("b", [{ type: "text", text: "次の行" }]),
+      ]),
+      projectId: "project-1",
+      version: 0,
+    });
+
+    await expect(loadBeatTextByIndex("s1", 0)).resolves.toMatchObject({
+      id: "b",
+      hasRuby: false,
+    });
+  });
+
+  it.each(["直した文", ""])(
+    "ルビを含むビートの書き換え「%s」は書かずに拒む",
+    async (next) => {
+      stored([{ type: "text", text: "前" }, ruby]);
+
+      await expect(
+        editUnplacedBeatFromGrid("s1", "b1", next),
+      ).rejects.toThrow();
+
+      expect(mockSaveSceneBeatsOnly).not.toHaveBeenCalled();
+    },
+  );
 });

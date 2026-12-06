@@ -31,6 +31,13 @@ export const RESTORE_NOT_ADMITTED = "NEX_WORKSPACE_RESTORE_NOT_ADMITTED";
 /** Native proved that the exact previous LiveBinding survived this Restore. */
 export const RESTORE_UNCHANGED = "NEX_WORKSPACE_RESTORE_UNCHANGED";
 
+/** Native's reason when it refused because another app holds the workspace. */
+export const RESTORE_DATABASE_IN_USE_REASON = "restore-database-in-use";
+
+export function isRestoreRefusedInUse(error: unknown): boolean {
+  return String(error).includes(RESTORE_DATABASE_IN_USE_REASON);
+}
+
 /** Errors that leave Native replaced or unpublished must tear down the UI. */
 export function isTerminalRestoreError(error: unknown): boolean {
   const message = String(error);
@@ -136,6 +143,7 @@ export async function restoreBackupWithWorkspaceAuthority(
     lease.sealReadsForAuthorityCommit();
     try {
       const outcome = await restoreBackup(fileName);
+      const reason = outcome.reasonCode ? ` (${outcome.reasonCode})` : "";
       if (
         outcome.status === "restored" &&
         outcome.operationOutcome === "succeeded" &&
@@ -165,7 +173,7 @@ export async function restoreBackupWithWorkspaceAuthority(
         }
         rendererUnchangedProof = true;
         throw new Error(
-          `${RESTORE_UNCHANGED}: restore left the exact binding unchanged`,
+          `${RESTORE_UNCHANGED}: restore left the exact binding unchanged${reason}`,
         );
       } else if (outcome.status === "not-admitted") {
         rendererNotAdmitted = true;
@@ -183,12 +191,12 @@ export async function restoreBackupWithWorkspaceAuthority(
         // the old renderer binding is invalid and must be torn down.
         rendererTerminal = true;
         throw new Error(
-          `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: restore activated a replacement after failure`,
+          `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: restore activated a replacement after failure${reason}`,
         );
       } else {
         rendererTerminal = true;
         throw new Error(
-          `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: restore did not prove a resumable lifecycle outcome`,
+          `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: restore did not prove a resumable lifecycle outcome${reason}`,
         );
       }
     } catch (error) {

@@ -11,6 +11,7 @@ import { codepointLength, tokenizeFtsQuery } from "../lib/fts.js";
 import {
   dropHiddenCodexRows,
   resolveCodexAiVisibility,
+  type CodexExposureContext,
 } from "./codexVisibility.js";
 import { requireCoreProjectId } from "./readContext.js";
 import {
@@ -218,7 +219,7 @@ export async function searchCodex(
 }
 
 export async function listCodexByType(
-  ctx: CoreCodexReadContext,
+  ctx: CoreCodexReadContext & CodexExposureContext,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   // `type` is not checked: a missing one is the empty string.
@@ -231,6 +232,7 @@ export async function listCodexByType(
       name: codexEntries.name,
       summary: codexEntries.summary,
       tagsCache: codexEntries.tagsCache,
+      ...(ctx.exposure && { version: codexEntries.version }),
     })
     .from(codexEntries)
     .where(
@@ -258,7 +260,7 @@ export async function listCodexByType(
 }
 
 export async function searchCodexByTags(
-  ctx: CoreCodexReadContext,
+  ctx: CoreCodexReadContext & CodexExposureContext,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   const tags = Array.isArray(params["tags"])
@@ -281,6 +283,7 @@ export async function searchCodexByTags(
       name: codexEntries.name,
       type: codexEntries.type,
       summary: codexEntries.summary,
+      ...(ctx.exposure && { version: codexEntries.version }),
     })
     .from(codexEntries)
     .innerJoin(codexEntryTags, eq(codexEntries.id, codexEntryTags.entryId))
@@ -314,7 +317,7 @@ export async function searchCodexByTags(
  * a relation finder for "what relates to X". Can be narrowed by type.
  */
 export async function findRelatedEntries(
-  ctx: CoreCodexReadContext,
+  ctx: CoreCodexReadContext & CodexExposureContext,
   params: Record<string, unknown>,
 ): Promise<CoreToolResult> {
   const id = String(params["id"] ?? "").trim();
@@ -333,6 +336,7 @@ export async function findRelatedEntries(
     .select()
     .from(codexEntries)
     .where(and(eq(codexEntries.id, id), eq(codexEntries.projectId, projectId)));
+  if (source) ctx.exposure?.read([source]);
   // A source that is hidden gets the same answer as an id that does not exist (its existence is not told).
   // `!source` short-circuits: with no source entry, neither the scene nor the decision's statements are read.
   if (
@@ -385,6 +389,7 @@ export async function findRelatedEntries(
       name: codexEntries.name,
       type: codexEntries.type,
       summary: codexEntries.summary,
+      ...(ctx.exposure && { version: codexEntries.version }),
     })
     .from(codexEntries)
     .where(
