@@ -44,6 +44,20 @@ export const LEARNED_RULES_TRANSLATIONS = {
         failed: "覚えましたが、確認待ちへの反映に失敗しました",
         retry: "もう一度反映する",
       },
+      rebindRule: {
+        badge: "規則で結んだ",
+        target: "結び先　{{name}}",
+        reselect: "結び先を選び直す",
+        newTarget: "新しい結び先",
+        onlyThis: "この提案だけ",
+        onlyThisHint: "次の解析では、規則の結び先に戻ります。",
+        whole: "覚えた規則も直す（作品全体）",
+        scene: "この場面だけ例外にする",
+        submit: "選び直す",
+        cancel: "やめる",
+        nextAnalysis:
+          "次の解析から、この場面だけ「{{name}}」に結びます（今の確認待ちは変わりません）。",
+      },
     },
   },
   en: {
@@ -87,6 +101,20 @@ export const LEARNED_RULES_TRANSLATIONS = {
         failed:
           "Remembered, but updating the proposals waiting for review failed",
         retry: "Update again",
+      },
+      rebindRule: {
+        badge: "Bound by a rule",
+        target: "Linked to  {{name}}",
+        reselect: "Choose another entry",
+        newTarget: "New entry",
+        onlyThis: "This proposal only",
+        onlyThisHint: "The next analysis links it to the rule's entry again.",
+        whole: "Also fix the remembered rule (whole project)",
+        scene: "Make an exception for this scene only",
+        submit: "Choose",
+        cancel: "Cancel",
+        nextAnalysis:
+          "From the next analysis, only this scene will be linked to “{{name}}” (the proposals waiting for review do not change).",
       },
     },
   },

@@ -34,9 +34,10 @@ import {
   type CodexReviewEvidenceQuote,
 } from "./codexStructureExtractionStore";
 
-// 「次からも覚える」は旗（既定で閉じる）の裏で、開いた時だけ要るので遅延 chunk にする。
-const RememberRuleSection = lazy(
-  () => import("./identityCorrection/RememberRuleSection"),
+// 結び先の選び直しと「次からも覚える」は旗（既定で閉じる）の裏で、開いた時だけ要るので、1 つの
+// 遅延 chunk にする。
+const ProposalRuleSections = lazy(
+  () => import("./identityCorrection/ProposalRuleSections"),
 );
 
 export interface CodexEntityProposalReviewProps {
@@ -673,7 +674,7 @@ export function CodexEntityProposalReview({
               storeProjection &&
               isCodexIdentityCorrectionUiEnabled() && (
                 <Suspense fallback={null}>
-                  <RememberRuleSection
+                  <ProposalRuleSections
                     key={selected.proposalId}
                     proposal={selected}
                     catalog={storeProjection.catalog}

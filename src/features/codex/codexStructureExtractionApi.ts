@@ -191,6 +191,7 @@ import {
 import {
   patchBindCodexEntityPayload,
   patchCreateCodexRelationPayload,
+  rebindBindCodexEntityPayload,
   resolveBindCodexEntityPayload,
   swapCreateCodexRelationEndpoints,
   type BindCodexEntityPayloadPatch,
@@ -2638,6 +2639,14 @@ export async function startCodexStructureExtraction(
             const entityRef = identityCorrectionByHypothesisId.get(
               proposal.proposalKey,
             )?.entityRef;
+            // すでに規則の結び先だった提案（適用の記録は「すでに結んである」）にも印を付ける。
+            if (
+              applied?.outcome === "unchanged" &&
+              entityRef &&
+              isBoundToRef(proposal.proposal.payload, entityRef)
+            ) {
+              return { ...proposal, learnedRuleBound: true };
+            }
             if (applied?.outcome !== "applied" || !entityRef) return proposal;
 
             const payload = bindPayloadToRuleEntry(
@@ -2677,6 +2686,8 @@ export async function startCodexStructureExtraction(
               }),
               compiledOperation: null,
               application: null,
+              // 規則が結び先を決めた提案（開き直した時は Native の読み取りから付く）。
+              learnedRuleBound: true,
             };
           });
         } catch {
@@ -3497,6 +3508,9 @@ function rebuildEntityFromNative(args: {
     ...bindDecisionMarksFromNative(args.native),
     ...(args.native.identityRuleChanged === true
       ? { learnedRuleChanged: true }
+      : {}),
+    ...(args.native.identityRuleBound === true
+      ? { learnedRuleBound: true }
       : {}),
   };
 }
@@ -5688,6 +5702,78 @@ export async function resolveCodexStructureBinding(args: {
     if (!reviewEditScopeMatches(latest, scope) || !latest) return;
     const before = latest;
     store.resolveBinding(args.proposalId, args.resolution);
+    const mid = useCodexStructureExtractionStore.getState().projection;
+    if (!reviewEditScopeMatches(mid, scope) || !mid) return;
+    useCodexStructureExtractionStore.getState().setProjection({
+      ...mid,
+      proposals: mid.proposals.map((proposal) =>
+        proposal.proposalId === args.proposalId
+          ? { ...proposal, revisionId: result.revisionId, status: "unreviewed" }
+          : proposal,
+      ),
+    });
+    const after = useCodexStructureExtractionStore.getState().projection;
+    if (after && reviewEditScopeMatches(after, scope)) {
+      await persistNewlySatisfiedRelationDecisions(before, after);
+    }
+  });
+}
+
+/**
+ * 規則で結んだ提案の結び先を、別の既存の項目へ選び直す（この提案だけ）。作者の版を足すので、規則は
+ * 変えない（次の解析では規則の結び先に戻る）。Native は結び先の違う版を受け付け、規則の印は
+ * 外れる。結び先が変わると関係の「すでに満たされている」判定も変わるので、画面で組み直す。
+ */
+export async function rebindCodexStructureProposal(args: {
+  readonly proposalId: string;
+  readonly entityRef: string;
+}): Promise<void> {
+  return enqueueProposalEdit(args.proposalId, async () => {
+    const store = useCodexStructureExtractionStore.getState();
+    const projection = store.projection;
+    if (!projection)
+      throw new Error("No active codex structure extraction review");
+    const scope = captureReviewEditScope(projection);
+    const current = projection.proposals.find(
+      (item) => item.proposalId === args.proposalId,
+    );
+    if (!current?.revisionId) {
+      throw new Error(`Proposal ${args.proposalId} missing revisionId`);
+    }
+    assertProposalNotApplied(current, "rebind");
+    const nextPayload = rebindBindCodexEntityPayload(
+      current.proposal.payload,
+      args.entityRef,
+    );
+    if (!nextPayload) {
+      throw new Error(`Proposal ${args.proposalId} cannot be rebound`);
+    }
+    let result: { revisionId: string };
+    try {
+      result = await appendRevision({
+        runId: projection.runId,
+        projectId: projection.projectId,
+        proposalId: args.proposalId,
+        expectedCurrentRevisionId: current.revisionId,
+        payloadJson: buildCodexReviewRevisionEnvelope({
+          reviewPayload: nextPayload,
+        }) as unknown as Readonly<Record<string, unknown>>,
+        inheritReconciliationEnvelope: current.reconciliationEnvelopeDigest
+          ? {
+              parentRevisionId: current.revisionId,
+              expectedEnvelopeDigest: current.reconciliationEnvelopeDigest,
+            }
+          : undefined,
+        createdBy: CODEX_STRUCTURE_LEASE_OWNER,
+      });
+    } catch (error) {
+      await resyncReviewAfterEditFailure(scope);
+      throw error;
+    }
+    const latest = useCodexStructureExtractionStore.getState().projection;
+    if (!reviewEditScopeMatches(latest, scope) || !latest) return;
+    const before = latest;
+    store.rebindProposal(args.proposalId, args.entityRef);
     const mid = useCodexStructureExtractionStore.getState().projection;
     if (!reviewEditScopeMatches(mid, scope) || !mid) return;
     useCodexStructureExtractionStore.getState().setProjection({
