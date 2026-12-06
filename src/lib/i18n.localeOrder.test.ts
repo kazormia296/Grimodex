@@ -73,6 +73,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureBodyDeclarationTranslations(),
   },
   {
+    file: "features/editor/sceneMeta/sceneInterpretationTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/editor/sceneMeta/sceneInterpretationTranslations")
+      ).ensureSceneInterpretationTranslations(),
+  },
+  {
     file: "features/chat/outputTruncationTranslations.ts",
     install: async () =>
       (
