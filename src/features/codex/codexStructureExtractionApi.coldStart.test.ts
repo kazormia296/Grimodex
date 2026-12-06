@@ -244,6 +244,7 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
           proposalKey: "ne-1",
           kind: CODEX_ENTITY_BIND_PROPOSAL_KIND,
           status: "approved",
+          identityRuleChanged: true,
           payloadJson: buildCodexReviewRevisionEnvelope({
             reviewPayload: entity.payload,
             compiledOperation: {
@@ -300,6 +301,11 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
     expect(useCodexStructureExtractionStore.getState().projection).toBeNull();
     expect(restored.proposalSetId).toBe("set-cold-1");
     expect(restored.folderId).toBe("folder-cold");
+    // 読み取りの欄は項目の提案にだけ付く。
+    expect(restored.proposals[0]?.learnedRuleChanged).toBe(true);
+    expect(restored.relationProposals[0]).not.toHaveProperty(
+      "learnedRuleChanged",
+    );
     expect(restored.proposals[0]?.compiledOperation?.kind).toBe(
       "codex.entry.create",
     );

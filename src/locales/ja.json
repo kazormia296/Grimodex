@@ -2526,6 +2526,7 @@
         "phaseAmbiguous": "既存 Phase 候補が複数あります",
         "relationSelf": "両端が同じ Codex 項目のため、登録できません",
         "relationDuplicate": "同じ内容の関係を承認済みです",
+        "learnedRuleChanged": "覚えた規則が変わっています。もう一度解析してください",
         "relationEndpoints": "先に両端の Entity proposal を承認してください"
       }
     },

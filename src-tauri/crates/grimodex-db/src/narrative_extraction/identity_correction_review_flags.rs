@@ -1,0 +1,951 @@
+use rusqlite::{params, Connection};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+const ENTITY_BIND_KIND: &str = "codex.entity.bind";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum EventKind {
+    Bound,
+    Unbound,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BindingTarget {
+    kind: String,
+    entity_ref: Option<String>,
+}
+
+#[derive(Debug)]
+struct ApplicationRow {
+    proposal_id: String,
+    input_revision_id: String,
+    output_revision_id: Option<String>,
+    rule_revision_id: String,
+    batch_id: String,
+    route: String,
+    reason_code: String,
+    revision_number: i64,
+    created_at: String,
+    rowid: i64,
+    kind: Option<EventKind>,
+    version_target: Option<BindingTarget>,
+    output_target: Option<BindingTarget>,
+}
+
+pub(super) fn attach_identity_correction_review_flags(
+    conn: &Connection,
+    project_id: &str,
+    proposal_set_id: &str,
+    proposals: &mut [Value],
+) -> anyhow::Result<()> {
+    let mut proposals_by_id = HashMap::new();
+    let mut create_new_names = HashMap::<String, usize>::new();
+    for (index, proposal) in proposals.iter().enumerate() {
+        if proposal.get("kind").and_then(Value::as_str) != Some(ENTITY_BIND_KIND) {
+            continue;
+        }
+        let Some(proposal_id) = proposal.get("proposalId").and_then(Value::as_str) else {
+            continue;
+        };
+        let payload = proposal.get("payloadJson");
+        let target = payload.and_then(binding_target);
+        let name = payload
+            .and_then(|payload| {
+                payload
+                    .pointer("/reviewPayload/canonicalName")
+                    .and_then(Value::as_str)
+            })
+            .map(crate::identity_correction_resolve::normalize_surface);
+        if target
+            .as_ref()
+            .is_some_and(|target| target.kind == "create-new")
+        {
+            if let Some(name) = name.as_ref() {
+                *create_new_names.entry(name.clone()).or_default() += 1;
+            }
+        }
+        proposals_by_id.insert(proposal_id.to_owned(), (index, target, name));
+    }
+    if proposals_by_id.is_empty() {
+        return Ok(());
+    }
+
+    let mut records = load_application_rows(conn, project_id, proposal_set_id)?;
+    let current_rule_revisions = if records.is_empty() {
+        HashSet::new()
+    } else {
+        crate::identity_correction::list_current_rule_revisions(conn, project_id)?
+            .into_iter()
+            .filter_map(|revision| {
+                revision
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+    records.sort_by(|left, right| {
+        left.proposal_id
+            .cmp(&right.proposal_id)
+            .then_with(|| left.revision_number.cmp(&right.revision_number))
+            .then_with(|| left.created_at.cmp(&right.created_at))
+            .then_with(|| left.rowid.cmp(&right.rowid))
+    });
+
+    let mut records_by_proposal = HashMap::<String, Vec<ApplicationRow>>::new();
+    for record in records {
+        records_by_proposal
+            .entry(record.proposal_id.clone())
+            .or_default()
+            .push(record);
+    }
+
+    for (proposal_id, (index, current_target, name)) in proposals_by_id {
+        let history = records_by_proposal.remove(&proposal_id).unwrap_or_default();
+        let last = history.iter().rev().find(|record| record.kind.is_some());
+        let identity_rule_bound = last.is_some_and(|event| {
+            event.kind == Some(EventKind::Bound)
+                && event
+                    .version_target
+                    .as_ref()
+                    .is_some_and(|target| current_target.as_ref() == Some(target))
+        });
+        let changed_rule_version = identity_rule_bound
+            && last.is_some_and(|event| {
+                history
+                    .iter()
+                    .filter(|record| same_application_group(record, event))
+                    .any(|record| !current_rule_revisions.contains(&record.rule_revision_id))
+            });
+        let restored_new_with_duplicate = last.is_some_and(|event| {
+            is_restored_reason(&event.reason_code)
+                && event.route == "reapply"
+                && event.output_revision_id.is_some()
+                && event.output_target.as_ref().is_some_and(|target| {
+                    target.kind == "create-new" && current_target.as_ref() == Some(target)
+                })
+                && name
+                    .as_ref()
+                    .and_then(|name| create_new_names.get(name))
+                    .is_some_and(|count| *count > 1)
+        });
+        let identity_rule_changed = changed_rule_version || restored_new_with_duplicate;
+
+        let proposal = proposals
+            .get_mut(index)
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| anyhow::anyhow!("identity correction proposal is not an object"))?;
+        proposal.insert(
+            "identityRuleBound".to_string(),
+            Value::Bool(identity_rule_bound),
+        );
+        proposal.insert(
+            "identityRuleChanged".to_string(),
+            Value::Bool(identity_rule_changed),
+        );
+    }
+
+    Ok(())
+}
+
+fn load_application_rows(
+    conn: &Connection,
+    project_id: &str,
+    proposal_set_id: &str,
+) -> anyhow::Result<Vec<ApplicationRow>> {
+    let mut statement = conn.prepare(
+        "WITH run_revisions AS (
+             SELECT revision.id
+               FROM narrative_proposals proposal
+               JOIN narrative_proposal_revisions revision
+                 ON revision.proposal_id = proposal.id
+              WHERE proposal.proposal_set_id = ?1
+                AND proposal.kind = ?2
+         )
+         SELECT proposal.id,
+                application.input_proposal_revision_id,
+                application.output_proposal_revision_id,
+                application.rule_revision_id,
+                application.reapply_batch_id,
+                application.route,
+                application.reason_code,
+                COALESCE(output.revision_number, input.revision_number),
+                application.created_at,
+                application.rowid,
+                input.payload_json,
+                output.payload_json
+           FROM identity_correction_applications application
+                INDEXED BY idx_identity_correction_applications_input_revision
+           JOIN narrative_proposal_revisions input
+             ON input.id = application.input_proposal_revision_id
+           JOIN narrative_proposals proposal
+             ON proposal.id = input.proposal_id
+           LEFT JOIN narrative_proposal_revisions output
+             ON output.id = application.output_proposal_revision_id
+            AND output.proposal_id = proposal.id
+          WHERE application.project_id = ?3
+            AND application.input_proposal_revision_id IN (SELECT id FROM run_revisions)",
+    )?;
+    let rows = statement.query_map(
+        params![proposal_set_id, ENTITY_BIND_KIND, project_id],
+        |row| {
+            let route: String = row.get(5)?;
+            let reason_code: String = row.get(6)?;
+            let input_payload: String = row.get(10)?;
+            let output_payload: Option<String> = row.get(11)?;
+            let input_target = serde_json::from_str::<Value>(&input_payload)
+                .ok()
+                .and_then(|payload| binding_target(&payload));
+            let output_target = output_payload
+                .as_deref()
+                .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
+                .and_then(|payload| binding_target(&payload));
+            let kind = event_kind(&route, &reason_code);
+            let version_target = match reason_code.as_str() {
+                "rule-bound" => output_target.as_ref(),
+                "already-bound" => input_target.as_ref(),
+                _ => None,
+            }
+            .cloned();
+            Ok(ApplicationRow {
+                proposal_id: row.get(0)?,
+                input_revision_id: row.get(1)?,
+                output_revision_id: row.get(2)?,
+                rule_revision_id: row.get(3)?,
+                batch_id: row.get(4)?,
+                route,
+                reason_code,
+                revision_number: row.get(7)?,
+                created_at: row.get(8)?,
+                rowid: row.get(9)?,
+                kind,
+                version_target,
+                output_target,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn event_kind(route: &str, reason_code: &str) -> Option<EventKind> {
+    match reason_code {
+        "rule-bound" | "already-bound" => Some(EventKind::Bound),
+        "restored-no-rule"
+        | "restored-conflict"
+        | "restored-scene-split"
+        | "restored-entry-unavailable"
+        | "no-rule"
+        | "entry-unavailable"
+        | "rule-conflict"
+        | "scene-split"
+            if route == "reapply" =>
+        {
+            Some(EventKind::Unbound)
+        }
+        _ => None,
+    }
+}
+
+fn is_restored_reason(reason_code: &str) -> bool {
+    matches!(
+        reason_code,
+        "restored-no-rule"
+            | "restored-conflict"
+            | "restored-scene-split"
+            | "restored-entry-unavailable"
+    )
+}
+
+fn same_application_group(left: &ApplicationRow, right: &ApplicationRow) -> bool {
+    left.proposal_id == right.proposal_id
+        && left.batch_id == right.batch_id
+        && left.input_revision_id == right.input_revision_id
+}
+
+fn binding_target(payload: &Value) -> Option<BindingTarget> {
+    let binding = payload.pointer("/reviewPayload/binding")?;
+    let kind = binding.get("kind")?.as_str()?.to_owned();
+    let entity_ref = if kind == "bind-existing" {
+        Some(binding.get("entityRef")?.as_str()?.to_owned())
+    } else {
+        None
+    };
+    Some(BindingTarget { kind, entity_ref })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+    use rusqlite::params;
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    const PROJECT_ID: &str = "identity-correction-reapply-project";
+    const RUN_ID: &str = "identity-correction-reapply-run-one";
+    const SET_ID: &str = "identity-correction-reapply-run-one-set";
+    const NOW: &str = "2026-01-01T00:00:00.000Z";
+
+    fn entity_payload(surface: &str, binding: Value) -> Value {
+        json!({
+            "version": 1,
+            "reviewPayload": {
+                "narrativeEntityId": "entity-1",
+                "canonicalName": surface,
+                "binding": binding,
+            },
+            "compiledOperation": null,
+        })
+    }
+
+    fn create_new(surface: &str) -> Value {
+        entity_payload(
+            surface,
+            json!({
+                "kind": "create-new",
+                "entry": {"name": surface, "aliases": [], "summary": null},
+            }),
+        )
+    }
+
+    fn bound_to(surface: &str, entity_ref: &str) -> Value {
+        entity_payload(
+            surface,
+            json!({
+                "kind": "bind-existing",
+                "entityRef": entity_ref,
+                "enrichment": {"aliasesToAdd": [], "summary": {"kind": "leave"}},
+            }),
+        )
+    }
+
+    fn fixture() -> Database {
+        let db = crate::test_support::current_schema_memory().expect("current-schema fixture");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, title) VALUES (?1, 'Identity correction reapply')",
+                [PROJECT_ID],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_extraction_runs
+                    (id, project_id, surface_path_id, scope_json, spec_json, spec_digest,
+                     status, created_at)
+                 VALUES (?1, ?2, 'codex/structure-extract', '{}', '{}', 'test', 'running', ?3)",
+                params![RUN_ID, PROJECT_ID, NOW],
+            )?;
+            conn.execute(
+                "INSERT INTO narrative_proposal_sets
+                    (id, run_id, project_id, set_kind, summary_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'test', '{}', ?4, ?4)",
+                params![SET_ID, RUN_ID, PROJECT_ID, NOW],
+            )?;
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name)
+                 VALUES ('entry-2', ?1, 'character', 'Mira')",
+                [PROJECT_ID],
+            )?;
+            insert_rule(conn, "rule-current", "rule-current", 1, None)?;
+            Ok(())
+        })
+        .expect("seed fixture");
+        db
+    }
+
+    fn insert_rule(
+        conn: &Connection,
+        revision_id: &str,
+        rule_id: &str,
+        revision_number: i64,
+        supersedes: Option<&str>,
+    ) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO identity_correction_rule_revisions
+                (id, project_id, rule_id, revision_no, supersedes_revision_id, state, kind,
+                 scope_kind, surface_text, entry_id, reason, provenance_kind, actor_id,
+                 created_at, request_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'active', 'must-link-surface', 'any', 'Mira',
+                     'entry-2', 'PRIVATE RULE TEXT', 'test', 'test', ?6, ?1)",
+            params![
+                revision_id,
+                PROJECT_ID,
+                rule_id,
+                revision_number,
+                supersedes,
+                NOW
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn insert_proposal(
+        conn: &Connection,
+        proposal_id: &str,
+        kind: &str,
+        status: &str,
+        payload: &Value,
+    ) -> anyhow::Result<String> {
+        let revision_id = format!("{proposal_id}-r1");
+        conn.execute(
+            "INSERT INTO narrative_proposals
+                (id, proposal_set_id, proposal_key, kind, status, payload_json,
+                 current_revision_id, created_at, updated_at)
+             VALUES (?1, ?2, ?1, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                proposal_id,
+                SET_ID,
+                kind,
+                status,
+                payload.to_string(),
+                revision_id,
+                NOW
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id, proposal_id, revision_number, payload_json, origin_kind, created_at,
+                 created_by)
+             VALUES (?1, ?2, 1, ?3, 'legacy-unbound', ?4, 'test')",
+            params![revision_id, proposal_id, payload.to_string(), NOW],
+        )?;
+        Ok(revision_id)
+    }
+
+    fn append_revision(
+        conn: &Connection,
+        proposal_id: &str,
+        revision_id: &str,
+        revision_number: i64,
+        payload: &Value,
+    ) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO narrative_proposal_revisions
+                (id, proposal_id, revision_number, payload_json, origin_kind, created_at,
+                 created_by)
+             VALUES (?1, ?2, ?3, ?4, 'legacy-unbound', ?5, 'test')",
+            params![
+                revision_id,
+                proposal_id,
+                revision_number,
+                payload.to_string(),
+                NOW
+            ],
+        )?;
+        conn.execute(
+            "UPDATE narrative_proposals
+                SET payload_json = ?1, current_revision_id = ?2, updated_at = ?3
+              WHERE id = ?4",
+            params![payload.to_string(), revision_id, NOW, proposal_id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)] // Application rows have several independent persisted fields.
+    fn insert_application(
+        conn: &Connection,
+        application_id: &str,
+        input_revision_id: &str,
+        output_revision_id: Option<&str>,
+        rule_revision_id: &str,
+        route: &str,
+        reason_code: &str,
+        batch_id: &str,
+    ) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO identity_correction_applications
+                (id, project_id, origin_proposal_revision_id, input_proposal_revision_id,
+                 output_proposal_revision_id, rule_revision_id, route, outcome, reason_code,
+                 reapply_batch_id, created_at)
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                application_id,
+                PROJECT_ID,
+                input_revision_id,
+                output_revision_id,
+                rule_revision_id,
+                route,
+                if output_revision_id.is_some() {
+                    "applied"
+                } else {
+                    "unchanged"
+                },
+                reason_code,
+                batch_id,
+                NOW,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn bundle_proposals(db: &Database) -> anyhow::Result<Vec<Value>> {
+        let bundle = super::super::repository::get_run_review_bundle(
+            db,
+            RUN_ID.to_string(),
+            PROJECT_ID.to_string(),
+        )?;
+        Ok(bundle["proposals"]
+            .as_array()
+            .expect("proposal bundle array")
+            .clone())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // Keep the multi-step contract scenario in one reviewable test.
+    fn review_flags_follow_binding_history_and_rule_currentness() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            let already_bound = bound_to("Mira", "K0001");
+            let already_bound_revision = insert_proposal(
+                conn,
+                "already-bound",
+                ENTITY_BIND_KIND,
+                "approved",
+                &already_bound,
+            )?;
+            insert_application(
+                conn,
+                "already-bound-application",
+                &already_bound_revision,
+                None,
+                "rule-current",
+                "extraction",
+                "already-bound",
+                "already-bound-batch",
+            )?;
+
+            let restored_bound = bound_to("Ren", "K0001");
+            let restored_input = insert_proposal(
+                conn,
+                "restored-bound",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &restored_bound,
+            )?;
+            let restored_output = "restored-bound-r2";
+            append_revision(conn, "restored-bound", restored_output, 2, &restored_bound)?;
+            insert_application(
+                conn,
+                "restored-bound-application",
+                &restored_input,
+                Some(restored_output),
+                "rule-current",
+                "reapply",
+                "restored-no-rule",
+                "restored-bound-batch",
+            )?;
+
+            let create_new_payload = create_new("Mira");
+            let bound_input = insert_proposal(
+                conn,
+                "rule-bound",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &create_new_payload,
+            )?;
+            let bound_output = "rule-bound-r2";
+            let bound_payload = bound_to("Mira", "K0001");
+            append_revision(conn, "rule-bound", bound_output, 2, &bound_payload)?;
+            insert_application(
+                conn,
+                "rule-bound-application",
+                &bound_input,
+                Some(bound_output),
+                "rule-current",
+                "extraction",
+                "rule-bound",
+                "rule-bound-batch",
+            )?;
+            let mut edited_payload = bound_to("Mira", "K0001");
+            edited_payload["reviewPayload"]["canonicalName"] = json!("Ren");
+            edited_payload["reviewPayload"]["binding"]["enrichment"]["aliasesToAdd"] =
+                json!(["Mira"]);
+            append_revision(conn, "rule-bound", "rule-bound-r3", 3, &edited_payload)?;
+
+            let changed_input = insert_proposal(
+                conn,
+                "changed-binding",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &create_new_payload,
+            )?;
+            let changed_output = "changed-binding-r2";
+            append_revision(conn, "changed-binding", changed_output, 2, &bound_payload)?;
+            insert_application(
+                conn,
+                "changed-binding-application",
+                &changed_input,
+                Some(changed_output),
+                "rule-current",
+                "extraction",
+                "rule-bound",
+                "changed-binding-batch",
+            )?;
+            append_revision(
+                conn,
+                "changed-binding",
+                "changed-binding-r3",
+                3,
+                &bound_to("Mira", "K0002"),
+            )?;
+
+            Ok(())
+        })
+        .expect("seed application history");
+
+        let initial_proposals = bundle_proposals(&db).expect("read review bundle");
+        let initial_flags = initial_proposals
+            .iter()
+            .map(|proposal| {
+                (
+                    proposal["proposalId"].as_str().expect("proposal id"),
+                    (
+                        proposal["identityRuleBound"].as_bool().expect("bound flag"),
+                        proposal["identityRuleChanged"]
+                            .as_bool()
+                            .expect("changed flag"),
+                    ),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(initial_flags["already-bound"], (true, false));
+        assert_eq!(initial_flags["restored-bound"], (false, false));
+        assert_eq!(initial_flags["rule-bound"], (true, false));
+        assert_eq!(initial_flags["changed-binding"], (false, false));
+
+        db.with_conn(|conn| {
+            insert_rule(conn, "rule-next", "rule-current", 2, Some("rule-current"))
+        })
+        .expect("supersede rule revision");
+        let proposals = bundle_proposals(&db).expect("read review bundle after supersede");
+        let flags = proposals
+            .iter()
+            .map(|proposal| {
+                (
+                    proposal["proposalId"].as_str().expect("proposal id"),
+                    (
+                        proposal["identityRuleBound"].as_bool().expect("bound flag"),
+                        proposal["identityRuleChanged"]
+                            .as_bool()
+                            .expect("changed flag"),
+                    ),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(flags["already-bound"], (true, true));
+        assert_eq!(flags["restored-bound"], (false, false));
+        assert_eq!(flags["rule-bound"], (true, true));
+        assert_eq!(flags["changed-binding"], (false, false));
+    }
+
+    #[test]
+    fn review_flags_mark_only_one_restored_same_name_create_new_proposal() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            let bound = bound_to("Mira", "K0001");
+            let input = insert_proposal(
+                conn,
+                "restored-create-new",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &bound,
+            )?;
+            let output = "restored-create-new-r2";
+            let create_new_payload = create_new("Mira");
+            append_revision(conn, "restored-create-new", output, 2, &create_new_payload)?;
+            insert_application(
+                conn,
+                "restored-create-new-application",
+                &input,
+                Some(output),
+                "rule-current",
+                "reapply",
+                "restored-no-rule",
+                "restored-create-new-batch",
+            )?;
+            insert_proposal(
+                conn,
+                "same-name-create-new",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &create_new("MIRA"),
+            )?;
+            Ok(())
+        })
+        .expect("seed same-name proposals");
+
+        let proposals = bundle_proposals(&db).expect("read restored proposals");
+        let changed = proposals
+            .iter()
+            .filter(|proposal| proposal["identityRuleChanged"].as_bool() == Some(true))
+            .map(|proposal| proposal["proposalId"].as_str().expect("proposal id"))
+            .collect::<Vec<_>>();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0], "restored-create-new");
+
+        db.with_conn(|conn| {
+            let input = "restored-create-new-r2";
+            let output = "restored-create-new-r3";
+            let bound = bound_to("Mira", "K0001");
+            append_revision(conn, "restored-create-new", output, 3, &bound)?;
+            insert_application(
+                conn,
+                "restored-create-new-rule-bound-application",
+                input,
+                Some(output),
+                "rule-current",
+                "reapply",
+                "rule-bound",
+                "restored-create-new-rebound-batch",
+            )?;
+            Ok(())
+        })
+        .expect("rebind restored proposal");
+        let proposals = bundle_proposals(&db).expect("read rebound proposals");
+        let changed_count = proposals
+            .iter()
+            .filter(|proposal| proposal["identityRuleChanged"].as_bool() == Some(true))
+            .count();
+        assert_eq!(changed_count, 0);
+        assert!(proposals.iter().any(|proposal| {
+            proposal["proposalId"] == "restored-create-new"
+                && proposal["identityRuleBound"].as_bool() == Some(true)
+        }));
+    }
+
+    #[test]
+    fn review_flags_are_only_added_to_entity_bind_proposals() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            insert_proposal(
+                conn,
+                "entity-bind",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &create_new("Mira"),
+            )?;
+            insert_proposal(
+                conn,
+                "entry-create",
+                "codex.entry.create",
+                "unreviewed",
+                &create_new("Mira"),
+            )?;
+            Ok(())
+        })
+        .expect("seed proposals");
+
+        let proposals = bundle_proposals(&db).expect("read review bundle");
+        let expected_base_keys = [
+            "application",
+            "createdAt",
+            "currentRevisionId",
+            "kind",
+            "latestDecision",
+            "originKind",
+            "payloadJson",
+            "proposalId",
+            "proposalKey",
+            "proposalSetId",
+            "reconciliationEnvelopeDigest",
+            "reconciliationEnvelopeSchemaVersion",
+            "status",
+            "updatedAt",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+        let mut bind_keys = expected_base_keys.clone();
+        bind_keys.insert("identityRuleBound".to_string());
+        bind_keys.insert("identityRuleChanged".to_string());
+        for proposal in proposals {
+            let keys = proposal
+                .as_object()
+                .expect("proposal object")
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            match proposal["proposalId"].as_str() {
+                Some("entity-bind") => {
+                    assert_eq!(keys, bind_keys);
+                    assert_eq!(proposal["identityRuleBound"].as_bool(), Some(false));
+                    assert_eq!(proposal["identityRuleChanged"].as_bool(), Some(false));
+                }
+                Some("entry-create") => assert_eq!(keys, expected_base_keys),
+                other => panic!("unexpected proposal id: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn review_flags_use_the_latest_event_and_every_rule_of_that_application() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            insert_rule(conn, "rule-other", "rule-other", 1, None)?;
+            let bound = bound_to("Mira", "K0001");
+            // 同じ版の出来事は記録した順で、後の出来事が勝つ。
+            let released = insert_proposal(
+                conn,
+                "released-later",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &bound,
+            )?;
+            insert_application(
+                conn,
+                "released-1",
+                &released,
+                None,
+                "rule-current",
+                "extraction",
+                "already-bound",
+                "released-batch-1",
+            )?;
+            insert_application(
+                conn,
+                "released-2",
+                &released,
+                None,
+                "rule-current",
+                "reapply",
+                "rule-conflict",
+                "released-batch-2",
+            )?;
+            // 抽出の経路の「当たらない」理由は、外した出来事に数えない。
+            let ignored = insert_proposal(
+                conn,
+                "extraction-conflict",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &bound,
+            )?;
+            insert_application(
+                conn,
+                "ignored-1",
+                &ignored,
+                None,
+                "rule-current",
+                "extraction",
+                "already-bound",
+                "ignored-batch-1",
+            )?;
+            insert_application(
+                conn,
+                "ignored-2",
+                &ignored,
+                None,
+                "rule-current",
+                "extraction",
+                "rule-conflict",
+                "ignored-batch-2",
+            )?;
+            // 1 回の適用の規則が 2 つで、片方だけが古くなる。
+            let two_rules =
+                insert_proposal(conn, "two-rules", ENTITY_BIND_KIND, "unreviewed", &bound)?;
+            insert_application(
+                conn,
+                "two-1",
+                &two_rules,
+                None,
+                "rule-current",
+                "extraction",
+                "already-bound",
+                "two-batch",
+            )?;
+            insert_application(
+                conn,
+                "two-2",
+                &two_rules,
+                None,
+                "rule-other",
+                "extraction",
+                "already-bound",
+                "two-batch",
+            )?;
+            insert_rule(conn, "rule-other-next", "rule-other", 2, Some("rule-other"))?;
+            // 戻して新規作成になっても、同じ名前の相手がいなければ印を付けない。
+            let alone = insert_proposal(
+                conn,
+                "restored-alone",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &bound_to("Solo", "K0001"),
+            )?;
+            append_revision(
+                conn,
+                "restored-alone",
+                "restored-alone-r2",
+                2,
+                &create_new("Solo"),
+            )?;
+            insert_application(
+                conn,
+                "alone-1",
+                &alone,
+                Some("restored-alone-r2"),
+                "rule-current",
+                "reapply",
+                "restored-no-rule",
+                "alone-batch",
+            )?;
+            // 版の id の並びが版の順と逆でも、版の順で後の出来事を使う。
+            let ordered = insert_proposal(
+                conn,
+                "ordered",
+                ENTITY_BIND_KIND,
+                "unreviewed",
+                &bound_to("Order", "K0001"),
+            )?;
+            append_revision(conn, "ordered", "a-ordered-r2", 2, &create_new("Order"))?;
+            append_revision(
+                conn,
+                "ordered",
+                "ordered-r3",
+                3,
+                &bound_to("Order", "K0001"),
+            )?;
+            insert_application(
+                conn,
+                "ordered-1",
+                &ordered,
+                Some("a-ordered-r2"),
+                "rule-current",
+                "reapply",
+                "restored-no-rule",
+                "ordered-batch-1",
+            )?;
+            insert_application(
+                conn,
+                "ordered-2",
+                "a-ordered-r2",
+                Some("ordered-r3"),
+                "rule-current",
+                "reapply",
+                "rule-bound",
+                "ordered-batch-2",
+            )?;
+            Ok(())
+        })
+        .expect("seed latest-event cases");
+
+        let proposals = bundle_proposals(&db).expect("read review bundle");
+        let flags = proposals
+            .iter()
+            .map(|proposal| {
+                (
+                    proposal["proposalId"].as_str().expect("proposal id"),
+                    (
+                        proposal["identityRuleBound"].as_bool().expect("bound flag"),
+                        proposal["identityRuleChanged"]
+                            .as_bool()
+                            .expect("changed flag"),
+                    ),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(flags["released-later"], (false, false));
+        assert_eq!(flags["extraction-conflict"], (true, false));
+        assert_eq!(flags["two-rules"], (true, true));
+        assert_eq!(flags["restored-alone"], (false, false));
+        assert_eq!(flags["ordered"], (true, false));
+    }
+}

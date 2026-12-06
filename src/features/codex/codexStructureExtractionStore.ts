@@ -18,6 +18,7 @@ import {
   rematchCodexRelationProposals,
   relationEndpointsReady,
 } from "./extraction/relationApplicability";
+import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { refreshEntityBindSafety } from "./extraction/entityBulkSafety";
 import {
   patchBindCodexEntityPayload,
@@ -164,6 +165,11 @@ export interface CodexEntityReviewProposal {
    * 前の解析の読み取り（Native）から付け直す。
    */
   readonly carriedOver?: boolean;
+  /**
+   * 覚えた訂正の規則が変わった（Native の読み取り）。開き直しで付く。扱いは
+   * `isLearnedRuleChangeBlocked`。
+   */
+  readonly learnedRuleChanged?: boolean;
 }
 
 export interface CodexRelationReviewProposal {
@@ -1441,6 +1447,7 @@ export const useCodexStructureExtractionStore =
         if (
           proposal.applicability !== "applicable" ||
           proposal.status !== "unreviewed" ||
+          isLearnedRuleChangeBlocked(proposal) ||
           // 完全一致の結び付けは、今の Codex での再検査と Native の revision・decision・op の固定を
           // 通る bulkApproveSafeCodexStructureProposals だけが承認する（ここでは対象にしない）。
           !isSafeCreateNewForCodexEntityBulkApprove(proposal.safety)

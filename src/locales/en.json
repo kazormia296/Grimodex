@@ -2528,6 +2528,7 @@
         "phaseAmbiguous": "Multiple existing Phase candidates were found.",
         "relationSelf": "Both ends are the same Codex entry, so this Relation cannot be added.",
         "relationDuplicate": "A Relation with the same content is already approved.",
+        "learnedRuleChanged": "A learned rule has changed. Run Analyze again.",
         "relationEndpoints": "Approve the Entity proposals at both ends first."
       }
     },

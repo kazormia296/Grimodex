@@ -4839,7 +4839,7 @@ pub fn get_run_review_bundle(
                   ORDER BY p.created_at ASC, p.id ASC"
             };
             let mut proposal_stmt = conn.prepare(proposal_query)?;
-            let rows: Vec<Value> = proposal_stmt
+            let mut rows: Vec<Value> = proposal_stmt
                 .query_map(params![proposal_set_id], row_to_proposal_value)?
                 .collect::<Result<_, _>>()?;
 
@@ -4871,6 +4871,13 @@ pub fn get_run_review_bundle(
                     })?;
                 }
             }
+
+            super::identity_correction_review_flags::attach_identity_correction_review_flags(
+                conn,
+                &project_id,
+                proposal_set_id,
+                &mut rows,
+            )?;
 
             for mut proposal in rows {
                 let proposal_id = proposal
