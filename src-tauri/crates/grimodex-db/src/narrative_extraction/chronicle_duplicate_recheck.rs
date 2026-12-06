@@ -58,14 +58,30 @@ impl LiveChronicleTitles {
     }
 }
 
-fn normalize_title(title: &str) -> String {
-    // Union of Rust and ECMAScript trim sets; str lowercasing handles final sigma.
-    title
-        .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
-        .nfc()
-        .collect::<String>()
-        .to_lowercase()
+// The three stages are separate so that the parity test can say which one drifted.
+// The renderer runs the same stages in the same order (existingEventMatcher.ts).
+
+/// Edge space: Rust `char::is_whitespace` plus U+FEFF, which only ECMAScript trims.
+/// The renderer adds U+0085, which only Rust trims, so both sides use the same set.
+fn trim_title_edges(title: &str) -> &str {
+    title.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
 }
+
+fn nfc_title(title: &str) -> String {
+    title.nfc().collect()
+}
+
+/// `str::to_lowercase` handles the final sigma, which depends on its neighbors.
+fn lowercase_title(title: &str) -> String {
+    title.to_lowercase()
+}
+
+fn normalize_title(title: &str) -> String {
+    lowercase_title(&nfc_title(trim_title_edges(title)))
+}
+
+#[cfg(test)]
+mod parity;
 
 #[cfg(test)]
 mod tests {
@@ -78,8 +94,6 @@ mod tests {
         left: String,
         right: String,
         renderer_match: bool,
-        #[serde(default)]
-        native_only: bool,
     }
 
     #[test]
@@ -91,7 +105,7 @@ mod tests {
         for example in examples {
             assert_eq!(
                 normalize_title(&example.left) == normalize_title(&example.right),
-                example.renderer_match || example.native_only,
+                example.renderer_match,
                 "{:?} vs {:?}",
                 example.left,
                 example.right

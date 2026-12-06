@@ -7,14 +7,12 @@
   {
     "left": "\u0085Departure\u0085",
     "right": "Departure",
-    "rendererMatch": false,
-    "nativeOnly": true
+    "rendererMatch": true
   },
   {
     "left": "\u0085\uFEFFDeparture\u0085\uFEFF",
     "right": "Departure",
-    "rendererMatch": false,
-    "nativeOnly": true
+    "rendererMatch": true
   },
   { "left": "Café", "right": "Cafe\u0301", "rendererMatch": true },
   { "left": "DÉPART", "right": "départ", "rendererMatch": true },
