@@ -213,7 +213,7 @@ export function createPanelWorkspaceFollow(options: {
         finish = resolve;
       });
       switches.add(running);
-      // 最初の await より前に印を付ける。
+      // 印は、最初の await へ進む前に付ける。
       const targets = windows.openLabels();
       markClosing(targets);
       await Promise.all(
