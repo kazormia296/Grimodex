@@ -528,6 +528,12 @@ describe("legacy の台帳更新", () => {
       { eventId: "e", title: "出来事", baseVersion: 1 },
     ],
     [
+      "update_event",
+      "agentEventUpdate",
+      { eventId: "e", precision: "approx" },
+      { eventId: "e", precision: "approx", baseVersion: 1 },
+    ],
+    [
       "delete_event",
       "agentEventDelete",
       { eventId: "e" },
@@ -814,6 +820,26 @@ describe("legacy の台帳更新", () => {
       ],
     ]);
   });
+
+  it.each([
+    ["値を変えた", { precision: "approx" }, { precision: "exact" }],
+    ["落とした", { precision: "approx" }, {}],
+    ["足した", {}, { precision: "exact" }],
+  ])(
+    "update_event の precision を%s書込みは dispatch しない",
+    async (_how, requested, sent) => {
+      const f = fixture(
+        "update_event",
+        { eventId: "e", title: "出来事", ...requested },
+        "agentEventUpdate",
+      );
+      const grant = await f.send();
+      expect(grant?.capability).toEqual(expect.any(String));
+      const wire = { eventId: "e", title: "出来事", baseVersion: 1, ...sent };
+      expect(await f.run(grant, wire)).toMatchObject({ ok: false });
+      expect(f.calls).toEqual(["recordResponse", "issued"]);
+    },
+  );
 
   it("同じ権限を同時に送っても消費と dispatch は一度だけ", async () => {
     const f = fixture();

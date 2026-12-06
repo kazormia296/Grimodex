@@ -5,6 +5,10 @@ import { createCodexRelationProposalFromHypothesis } from "@/features/narrative-
 import type { CodexRelationHypothesis } from "@/features/narrative-extraction/ir/inferences/codexRelationHypothesis";
 import { CodexRelationProposalCard } from "./CodexRelationProposalCard";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
+import {
+  BLOCKED_REASON_RELATION_DUPLICATE,
+  BLOCKED_REASON_RELATION_SELF,
+} from "./extraction/blockedReasons";
 import type { CodexRelationReviewProposal } from "./codexStructureExtractionStore";
 
 const hypothesis: CodexRelationHypothesis = {
@@ -85,6 +89,59 @@ describe("CodexRelationProposalCard", () => {
       screen.getByTestId("codex-relation-approve-rel-proposal-1"),
     );
     expect(decisions).toEqual(["approved"]);
+  });
+
+  it("重複で止めた行は承認だけを押せず、却下と保留はできる", () => {
+    const decisions: string[] = [];
+    const blocked: CodexRelationReviewProposal = {
+      ...relationReview(),
+      applicability: "blocked",
+      blockedReason: BLOCKED_REASON_RELATION_DUPLICATE,
+    };
+    const { rerender } = render(
+      <CodexRelationProposalCard
+        proposal={blocked}
+        onDecide={(status) => decisions.push(status)}
+      />,
+    );
+    const approve = screen.getByTestId("codex-relation-approve-rel-proposal-1");
+    expect(approve).toBeDisabled();
+    fireEvent.click(approve);
+    fireEvent.click(screen.getByRole("button", { name: "拒否" }));
+    fireEvent.click(screen.getByRole("button", { name: "保留" }));
+    expect(decisions).toEqual(["rejected", "deferred"]);
+    expect(screen.getByText("⊘")).toBeInTheDocument();
+
+    rerender(
+      <CodexRelationProposalCard
+        proposal={{ ...blocked, status: "rejected" }}
+      />,
+    );
+    expect(screen.getByText("☒")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "拒否" })).toBeDisabled();
+    expect(
+      screen.getByTestId("codex-relation-approve-rel-proposal-1"),
+    ).toBeDisabled();
+  });
+
+  it("ほかの理由で止まる行は、今までどおり判断のボタンを出さない", () => {
+    render(
+      <CodexRelationProposalCard
+        proposal={{
+          ...relationReview(),
+          applicability: "blocked",
+          blockedReason: BLOCKED_REASON_RELATION_SELF,
+          status: "rejected",
+        }}
+      />,
+    );
+    expect(
+      screen.queryByTestId("codex-relation-approve-rel-proposal-1"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "拒否" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("⊘")).toBeInTheDocument();
   });
 });
 
