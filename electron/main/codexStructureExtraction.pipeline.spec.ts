@@ -1109,6 +1109,197 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     ).toEqual(expect.arrayContaining([entryA.id, entryB.id]));
   });
 
+  it("覚えた規則が食い違う表記の提案は、解析した直後も開き直しても印が付き、規則を撤回すると消える", async () => {
+    const root = mkdtempSync(
+      path.join(os.tmpdir(), "grimodex-codex-rule-conflict-"),
+    );
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    const rows = async <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> =>
+      ok<{ rows: T[] }>(
+        await route("db_execute", { sql, params, method: "all" }),
+      ).rows;
+
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries, createCodexEntry } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const { createIdentityCorrectionRule, retireIdentityCorrectionRule } =
+      await renderer("@/features/codex/identityCorrectionApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+
+    const nodes = await rows<{
+      id: string;
+      parentId: string | null;
+      nodeType: string;
+    }>(
+      `SELECT id, parent_id AS parentId, node_type AS nodeType
+         FROM tree_nodes
+        WHERE project_id = ? AND archived_at IS NULL`,
+      [projectId],
+    );
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+    const entryA = await createCodexEntry({
+      id: "csx-rule-conflict-a",
+      projectId,
+      type: "character",
+      name: "規則の結び先C（架空）",
+    });
+    const entryB = await createCodexEntry({
+      id: "csx-rule-conflict-b",
+      projectId,
+      type: "character",
+      name: "規則の結び先D（架空）",
+    });
+    type Proposal = {
+      proposalId: string;
+      displayTitle: string;
+      learnedRuleConflict?: boolean;
+      evidence: { sceneId?: string }[];
+    };
+    const extract = async () => {
+      const current = await listCodexEntries(projectId);
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries: current,
+        projectTypes: await listCodexTypes(projectId),
+      });
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.startCodexStructureExtraction({
+        projectId,
+        folderId,
+        sceneIds,
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: [],
+      });
+    };
+    const reopen = async () => {
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.restoreCodexStructureExtractionReview({
+        projectId,
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        folderId,
+      });
+    };
+    const flagged = (review: { proposals: unknown }, surface: string) =>
+      (review.proposals as Proposal[])
+        .filter((proposal) => proposal.displayTitle === surface)
+        .map((proposal) => proposal.learnedRuleConflict === true);
+
+    // 規則が無い解析で、根拠の場面がそろっている表記を選ぶ。
+    const first = await extract();
+    const target = (first.proposals as Proposal[]).find(
+      (proposal) =>
+        proposal.evidence.length > 0 &&
+        proposal.evidence.every((row) => row.sceneId),
+    )!;
+    expect(target).toBeTruthy();
+    const surface = target.displayTitle;
+    expect(flagged(first, surface)).toEqual([false]);
+
+    // 同じ表記に、違う項目を指す規則が 2 つ当たる。
+    await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: entryA.id,
+    });
+    const ruleB = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: entryB.id,
+    });
+    const live = await extract();
+    expect(flagged(live, surface)).toEqual([true]);
+    // ほかの表記には付かない。
+    expect(
+      (live.proposals as Proposal[]).filter(
+        (proposal) =>
+          proposal.displayTitle !== surface &&
+          proposal.learnedRuleConflict === true,
+      ),
+    ).toEqual([]);
+    expect(flagged(await reopen(), surface)).toEqual([true]);
+
+    // 規則を 1 つ撤回すると、開き直しの読み直しでは食い違いが無くなり、印が消える。
+    await retireIdentityCorrectionRule(projectId, ruleB.id);
+    expect(flagged(await reopen(), surface)).toEqual([false]);
+
+    // 決めた後の提案は読み直さず、印も付けない。
+    await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: entryB.id,
+    });
+    const again = await reopen();
+    expect(flagged(again, surface)).toEqual([true]);
+    useCodexStructureExtractionStore.getState().setProjection(again);
+    const decided = (again.proposals as Proposal[]).find(
+      (proposal) => proposal.displayTitle === surface,
+    )!;
+    await api.decideCodexStructureProposal({
+      proposalId: decided.proposalId,
+      status: "rejected",
+      kind: "entity",
+    });
+    expect(flagged(await reopen(), surface)).toEqual([false]);
+  });
+
   async function collectRuleRetirementOutcome(
     includeProjectRule: boolean,
     createNewSurface: boolean,

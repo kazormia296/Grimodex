@@ -6,7 +6,10 @@ import {
   BLOCKED_REASON_LEARNED_RULE_CHANGED,
   localizeBlockedReason,
 } from "./extraction/blockedReasons";
-import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
+import {
+  isLearnedRuleChangeBlocked,
+  isLearnedRuleConflictShown,
+} from "./extraction/learnedRuleChange";
 
 export interface CodexEntityProposalCardProps {
   readonly proposal: CodexEntityReviewProposal;
@@ -63,6 +66,7 @@ export function CodexEntityProposalCard({
   const blocked = proposal.applicability === "blocked";
   const applied = Boolean(proposal.application);
   const ruleChanged = isLearnedRuleChangeBlocked(proposal);
+  const ruleConflict = isLearnedRuleConflictShown(proposal);
   const safeHint =
     !ruleChanged &&
     !blocked &&
@@ -111,6 +115,14 @@ export function CodexEntityProposalCard({
               data-testid="codex-entity-rule-changed-note"
             >
               {localizeBlockedReason(BLOCKED_REASON_LEARNED_RULE_CHANGED, t)}
+            </span>
+          )}
+          {ruleConflict && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-rule-conflict-note"
+            >
+              {t("codex.structureReview.entityCard.ruleConflict")}
             </span>
           )}
           {applied && (

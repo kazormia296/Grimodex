@@ -314,6 +314,40 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
     ).not.toBeInTheDocument();
   });
 
+  it("覚えた規則が食い違う提案には、決めていない間だけ理由と直し方を出し、承認は止めない", () => {
+    publish([
+      reviewProposal({ proposalId: "conflict-a", learnedRuleConflict: true }),
+      reviewProposal({
+        proposalId: "conflict-b",
+        displayTitle: "ベルカ",
+        learnedRuleConflict: true,
+        status: "approved",
+      }),
+      reviewProposal({
+        proposalId: "conflict-c",
+        displayTitle: "リク",
+        learnedRuleConflict: true,
+        learnedRuleChanged: true,
+      }),
+      reviewProposal({ proposalId: "plain", displayTitle: "ソラ" }),
+    ]);
+    render(<CodexEntityProposalReview />);
+    const card = screen.getByTestId("codex-entity-proposal-card-conflict-a");
+    expect(
+      within(card).getByTestId("codex-entity-rule-conflict-note"),
+    ).toHaveTextContent(
+      "覚えた規則が食い違っているため、規則を使わずに出しています。項目の詳細で、どれかを撤回してください",
+    );
+    expect(within(card).getByRole("button", { name: "承認" })).toBeEnabled();
+    for (const id of ["conflict-b", "conflict-c", "plain"]) {
+      expect(
+        within(
+          screen.getByTestId(`codex-entity-proposal-card-${id}`),
+        ).queryByTestId("codex-entity-rule-conflict-note"),
+      ).not.toBeInTheDocument();
+    }
+  });
+
   it("カードに不透明な ref でなく結び先の名前を出し、一括の件数を新規作成と結び付けに分けて出す", () => {
     publish([reviewProposal(), bindProposal()]);
     render(<CodexEntityProposalReview />);
