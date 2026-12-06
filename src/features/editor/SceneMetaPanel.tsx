@@ -18,6 +18,15 @@ const SceneScopeEditor = lazy(() =>
   })),
 );
 
+// The section 「この場面の解釈」 renders only in Electron. Its connection is a lazy
+// chunk too, so the startup graph carries nothing of it (the SceneScopeEditor
+// precedent, DR-SDEF-32 (6)).
+const SceneInterpretationMount = lazy(() =>
+  import("@/features/editor/sceneMeta/SceneInterpretationMount").then((m) => ({
+    default: m.SceneInterpretationMount,
+  })),
+);
+
 interface SceneMetaPanelProps {
   sceneId: string;
   editor: Editor | null;
@@ -85,6 +94,14 @@ export function SceneMetaPanel({
         editor={editor}
         setMentionPopup={setMentionPopup}
       />
+      {isScene && node && isElectron() && (
+        <Suspense fallback={null}>
+          <SceneInterpretationMount
+            projectId={node.projectId}
+            sceneId={node.id}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }
