@@ -2481,6 +2481,8 @@
         "unresolved": "Unresolved",
         "needsResolution": "Needs resolution",
         "appliedReadonly": "Applied (read-only)",
+        "sceneOne": "Scene: {{title}}",
+        "sceneMore": "Scene: {{title}} and {{count}} more",
         "approve": "Approve",
         "reject": "Reject",
         "defer": "Defer"

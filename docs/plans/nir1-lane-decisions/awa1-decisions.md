@@ -96,6 +96,36 @@ AWA/1 の起案（確認 141・142）の後に、次が確定した。起案の�
 - 信頼境界：actor・送信先・保存する内容は増やさない。AWA/1 の脅威モデルの H1 (k)「却下・時間切れ・中止は、一般の文だけを AI に返す」は、一般の文を返すのは作者が却下した時だけになり、時間切れと中止（Stop・切替・終了）では AI に何も返さない（AI に渡るものは減る向き）。この読み替えは、確認した差分の D3・§6 の文（D3 の【技術】の項目。問 86 の問いでは技術判断として伝えた）による。時間切れや切替の後に残る承認の記録は、問 22・23・29 で確認した範囲（対象の要約と版と作者の判断。本文なし。Run の終端で中身を消す）。保存した承認は認可に使わない。
 - この PR は文書だけで、製品の挙動を変えない。
 
+## DR-AWA-10　4 本目（結線）の設計：A2 の承認の交換で、AWA/1 の承認を運ぶ（2026-12-06、技術判断）
+
+範囲は文書だけ。4 本目の分け方と、A2 との境界を決める。製品の挙動は変えない。DR-AWA-3 の未決 4（「AWA/1 を A2 の交換と A3 の記録に合わせる PR」は年表の持ち分）に当たる。統合の了承（2026-12-06）：順番は「この記録 → 4a（口 A と A2② の内部通信が master に入った後）→ 4b」で、結線が着手できる状態になったら SRA/1 の残りより先にする。
+
+### 確かめた事実（master `c7a7bc510`。実行はしていない。grep と該当行の読み）
+
+1. 更新の旗 `AI_AUTHOR_EVENT_UPDATE_APPROVAL_ENABLED = false`（`agent_writes.rs:9114`）が閉じている間、Native は `humanApproval` を持つ更新を拒む（`:9124-9128`）。削除の旗 `AI_AUTHOR_EVENT_DELETE_ENABLED = false`（`agent_event_write_probe.rs:12`）も閉じている。
+2. TypeScript（`electron`・`src`）に `humanApproval` を扱う箇所は 0 件。つまり今、renderer が payload に `humanApproval` を入れても、止めているのは Native の旗だけである。A8 (3) の「main が renderer の持ち込みを拒む」は未実装。旗を開ける前に入っていなければならない。
+3. 承認の欄 `AgentEventUpdateApproval`（`agent_writes.rs:6323`、`deny_unknown_fields`）は、`approvalId`・`operation`・`projectId`・`eventId`・`approvedPaths`・`eventVersion`・`eventFingerprint`・`toolCallId`・`approvedAt`（main の時計、Unix ms）。Native の検証は「必要な欄 ⊆ approvedPaths ⊆ 触る欄」（`:9314-9315`）。承認があると、書き込みは `EventWriteExemption::Approved` として扱われ、監査に `humanApproval` が残る（`:16917` の試験）。
+4. `agentEventWriteProbe` の製品の呼び手は無い（N-API の export と Rust の試験だけ）。
+5. A2 の承認の交換は、`agent_approval_begin`・`agent_approval_answer`・`agent_approval_get` と通知 `agent-approval:changed`（`electron/shared/agentApprovalChannel.ts:22-25`。#1518 で契約と `profileEgress` に登録済み。DR-A2W-1〜5）。AWA/1 の起案が使う `agent_approval_describe`・`agent_approval_decide`（A5・A6）は、どこにも登録されていない。
+6. `set_event_participants` ほかの道具は、AWA/1 の対象外（proposal の M6。作者のものへの書き込みは拒まれる）。
+
+### 決めたこと
+
+- **DR-AWA-10-1　二つ目の承認の仕組みを作らない（差分 D8 の読み替え）。** AWA/1 は A2 の交換（begin・answer・get・changed）を使う。D8 が「残す」と書いた `agent_approval_describe`・`agent_approval_decide` の名前は、A2 の名前に読み替える（describe の役は get、decide の役は answer）。名前を変える必要が出たら差分を改める、と D8 が書いているので、4a の PR で D8 の文を直す。カードの内容（A12）・AI に返す文（A13）・承認の数（A14）は、差分の「変えないもの」のまま。
+- **DR-AWA-10-2　`humanApproval` は main が作り、renderer からは受けない（A8 (2)(3)）。** A2 の executor が承認の grant を使う時に、main が `AgentEventUpdateApproval` を組み立てて Native に渡す。組み立ては、年表側が 1 つの関数（main）に置き、executor（Pub-G Gap の担当）がそれを呼ぶ。`approvalId` は A2 の承認の ID、`toolCallId` は承認した呼び出し、`approvedAt` は main の時計、`eventVersion`・`eventFingerprint`・`approvedPaths` は、カードを出した時の口 A（`agentEventUpdatePreview`）の戻りから取る。A10 のとおり、カードに見せていない欄は `approvedPaths` に入れない。renderer が payload に持ち込んだ `humanApproval` は、承認つきでない呼び出しも含め、すべての命令で検証の段階で拒む（黙って捨てない）。命令の一覧は `ipcContract.ts` に書き、試験は全命令を回す。
+- **DR-AWA-10-3　`humanApproval` を付けるのは、口 A の `classification` が `needs-approval` の時だけ。** `allow` の時は付けない。付けると、承認が要らなかった書き込みに「人が承認した」という監査の記録が残る（事実 3。私の読みで、4a の試験で固定する）。`locked` は「承認しても通らない」ので、A2 はカードを出さない。
+- **DR-AWA-10-4　本体は 2 本に分ける。** 4a：旗を閉じたままの結線（DR-AWA-10-1〜3、renderer の持ち込みの拒みと全命令の試験、manifest の欄〔確認 86、GDX-TOOL-001〕、試験だけが開いた形で通る往復）。4b：更新の旗を開ける 1 点。4b は、A2 の実接続・A3 の記録と画面・旗を開ける順（統合が A2・A3・L・M の旗をまとめて版の前に計画し、一覧を利用者に見せてから開ける。利用者は問 110・112 で「旗も全部開けて版を出す」と決めている）の後。旗を開けること自体に個別の確認は要らない、と統合が確認した。削除の旗は、さらに別の 1 本（確認 74・77）。
+- **DR-AWA-10-5　依存と順番。** 4a は、A2② の口 A（`agentEventUpdatePreview`。SessionTasks が出す）と、A2② の内部通信（`ipcContract.ts`・`ipc.ts`・`profileEgress.ts`）が master に入った後に着手する。同じ file を触るので、先に出さない。executor の側（A2 の承認を grant にして update を呼ぶ）は、4a が入るまで `humanApproval` を付けない形で作られる（SessionTasks と合意）。
+
+### 受入れ（4a で固定する）
+
+- 旗が閉じている間、renderer・main のどの経路から `humanApproval` を持ち込んでも拒まれる（全命令を回す）。試験だけが旗を開けた形では、`needs-approval` の更新が承認つきで通り、`allow` の更新に承認が付かない。
+- `approvedPaths` は、カードに見せた欄だけ。見せていない欄に触れる呼び出しは、承認があっても拒まれる（A10）。
+
+### 信頼境界
+
+actor・送信先・保存する内容は増やさない。承認の記録の中身（対象の要約・版・作者の判断。本文なし）は DR-AWA-9 のまま。AI に返す文は A13 の固定の文だけ（口 A の `plannedState` は作者のカードだけに渡し、AI の tool result に載せない）。この記録は文書だけで、製品の挙動を変えない。
+
 ## 信頼境界
 
 この PR は文書と方針の JSON だけで、製品の挙動を変えない。承認の仕組みの実装（Native の probe、main の承認の状態、renderer のカード）は PR 2〜6、AI の削除を開ける旗（O1）は PR 7（SRD/1 の X の後）。
