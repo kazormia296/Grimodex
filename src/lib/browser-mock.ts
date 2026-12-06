@@ -28240,6 +28240,9 @@ export async function createBrowserMock(
       }
       case "narrative_extraction_reapprove_applied_proposals":
         return reapproveMockRows(args) as T;
+      case "narrative_extraction_list_redecidable_proposals":
+        // The browser mock keeps no applied proposals to approve again.
+        return { items: [], total: 0, nextCursor: null, limit: 20 } as T;
       case "get_global_settings":
         return handleGetGlobalSettings() as T;
       case "save_global_settings":

@@ -3563,6 +3563,65 @@ mod tests {
         }
     }
 
+    #[test]
+    fn session_work_survives_all_project_snapshot_restore_scopes() {
+        use crate::session_work::{
+            add_tasks, list_project_plans, main_record_task_link, LinkKind, LinkOutcome, NewTask,
+            ToolEffect,
+        };
+
+        let db = fixture();
+        create_project_snapshot(&db, empty_snapshot("s-session-work")).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO chat_sessions(id, project_id) VALUES ('session-work', 'p1')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        add_tasks(
+            &db,
+            "p1",
+            "session-work",
+            "plan",
+            &[NewTask {
+                task_id: "task",
+                title: "Task created after the snapshot",
+                criterion: Some("Keep the task"),
+                expects_write: false,
+            }],
+        )
+        .unwrap();
+        for outcome in [LinkOutcome::Pending, LinkOutcome::Confirmed] {
+            main_record_task_link(
+                &db,
+                "p1",
+                "session-work",
+                "task",
+                LinkKind::ToolCall,
+                "reference",
+                Some(ToolEffect::Mutate),
+                Some(outcome),
+            )
+            .unwrap();
+        }
+        let before = list_project_plans(&db, "p1").unwrap();
+        assert_eq!(before[0].tasks[0].links.len(), 1);
+
+        apply_project_snapshot_restore(
+            &db,
+            canonical_restore_payload(
+                &db,
+                "restore-session-work",
+                "s-session-work",
+                restore_test_support::ALL_SCOPES.to_vec(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(list_project_plans(&db, "p1").unwrap(), before);
+    }
+
     fn seed_referenced_character(db: &Database) {
         db.with_conn(|conn| {
             conn.execute(
