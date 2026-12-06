@@ -5388,6 +5388,40 @@ fn chronicle_generic_revision_rejects_an_event_id_type_change() {
     assert_eq!(count_revisions(&db, &proposal_id), 1);
     revise(json!("42"), revision_id).expect("the same text keeps the same Event");
     assert_eq!(count_revisions(&db, &proposal_id), 2);
+
+    // The lookups join on the stored text, so key order is part of an object value.
+    let object_pair = seed_proposals(
+        &db,
+        "run-rev-event-id-object",
+        "set-rev-event-id-object",
+        &[json!({ "eventId": "seed", "title": "Rev1" })],
+    )
+    .pop()
+    .unwrap();
+    seed_historical_chronicle_revision(
+        &db,
+        &object_pair,
+        &json!({ "eventId": { "b": 2, "a": 1 }, "title": "Rev1" }),
+    );
+    let object_proposal = object_pair.0;
+    let error = narrative_extraction::narrative_extraction_append_revision(
+        &db,
+        AppendRevisionPayload {
+            run_id: "run-rev-event-id-object".to_string(),
+            project_id: "project-1".to_string(),
+            proposal_id: object_proposal.clone(),
+            payload_json: json!({ "eventId": { "a": 1, "b": 2 }, "title": "Revised" }),
+            expected_current_revision_id: format!("{object_proposal}-historical-revision"),
+            created_by: None,
+            reconciliation_envelope: None,
+            inherit_reconciliation_envelope: None,
+        },
+    )
+    .expect_err("a reordered object is stored as another value");
+    assert!(error
+        .to_string()
+        .starts_with("NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED:"));
+    assert_eq!(count_revisions(&db, &object_proposal), 2);
 }
 
 #[test]

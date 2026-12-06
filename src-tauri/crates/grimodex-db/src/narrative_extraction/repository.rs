@@ -5699,20 +5699,25 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
         current_revision_id
     );
     if set_kind == CHRONICLE_PROPOSAL_SET_KIND {
-        // The Event lookups join on the stored value, so a generic Revision must keep
-        // its JSON type as well as its value. `null` and a missing key are the same.
-        let event_id = |body: &Value| -> Option<Value> {
-            body.get("eventId").filter(|id| !id.is_null()).cloned()
-        };
-        let current: String = conn.query_row(
-            "SELECT payload_json FROM narrative_proposal_revisions
-              WHERE id = ?1 AND proposal_id = ?2",
-            params![current_revision_id, payload.proposal_id],
+        // The Event lookups read the stored JSON through SQLite, so compare what they
+        // read: the JSON type and the `json_extract` value, which keeps object key
+        // order. `null` and a missing key are the same.
+        let same_event_id: bool = conn.query_row(
+            "WITH body AS (
+               SELECT CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END
+                        AS old_body,
+                      ?1 AS new_body
+                 FROM narrative_proposal_revisions
+                WHERE id = ?2 AND proposal_id = ?3)
+             SELECT COALESCE(json_type(old_body, '$.eventId'), 'null')
+                      = COALESCE(json_type(new_body, '$.eventId'), 'null')
+                AND json_extract(old_body, '$.eventId') IS json_extract(new_body, '$.eventId')
+               FROM body",
+            params![payload_json, current_revision_id, payload.proposal_id],
             |row| row.get(0),
         )?;
-        let current = serde_json::from_str::<Value>(&current).ok();
         anyhow::ensure!(
-            current.as_ref().and_then(event_id) == event_id(&payload.payload_json),
+            same_event_id,
             "NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED: proposal '{}' must keep its eventId",
             payload.proposal_id
         );

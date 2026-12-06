@@ -32,10 +32,10 @@
 ## DR-SRA1-F-2　汎用の改版で `eventId` の変更を拒む
 
 - 年表の抽出の ProposalSet（`chronicle.extract.review@1`）の提案に限る。
-- `append_revision_on_conn_with_catalog_tokens` の中で、同じ transaction で、現行の版と新しい版の `$.eventId` を比べる。比べるのは JSON の型と値の両方で、文字列の "42" と数値の 42 も違う値として拒む（索引の引き方は向きによって型を区別するため）。「無い」と「有る」の入れ替えも拒む。JSON の `null` は「無い」と同じに扱う。
+- `append_revision_on_conn_with_catalog_tokens` の中で、同じ transaction で、現行の版と新しい版の `$.eventId` を比べる。比べるのは、関係の索引が読むのと同じ形（保存する JSON の型と、SQLite の `json_extract` の値）。文字列の "42" と数値の 42、キーの順が違う object も、違う値として拒む（索引の引き方は向きによって型を区別し、保存した文字列で結ぶため）。「無い」と「有る」の入れ替えも拒む。JSON の `null` は「無い」と同じに扱う。
 - 拒む code は `NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED`。
 - この関数は、`append_revision`、`revise_and_decide`、`revise_and_decide_as_human` の 3 つの入口が通る。型付きの派生は、`/eventId` の差分を今も拒む。
-- 同じ ProposalSet の中の、最初の版どうしの重なりは、段 1 の取り込みの検査が引き続き拒む。別の ProposalSet との重なりは、どちらの検査も見ない。
+- 取り込む提案と、同じ ProposalSet の別の提案の現行版が同じ `eventId` を持つ場合は、段 1 の取り込みの検査が引き続き拒む。取り込む提案に関わらない重なりと、別の ProposalSet との重なりは、どちらの検査も見ない。
 
 ## 残る制限
 
