@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
@@ -7,6 +7,7 @@ import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
 import { CodexEntityProposalCard } from "./CodexEntityProposalCard";
 import { CodexEntityResolutionPicker } from "./CodexEntityResolutionPicker";
+import { isCodexIdentityCorrectionUiEnabled } from "./identityCorrection/codexIdentityCorrectionUiFlag";
 import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
 import {
   catalogEntityDisplayName,
@@ -32,6 +33,11 @@ import {
   type CodexEntityReviewProposal,
   type CodexReviewEvidenceQuote,
 } from "./codexStructureExtractionStore";
+
+// 「次からも覚える」は旗（既定で閉じる）の裏で、開いた時だけ要るので遅延 chunk にする。
+const RememberRuleSection = lazy(
+  () => import("./identityCorrection/RememberRuleSection"),
+);
 
 export interface CodexEntityProposalReviewProps {
   readonly proposals?: readonly CodexEntityReviewProposal[];
@@ -662,6 +668,19 @@ export function CodexEntityProposalReview({
                   )}
                 </p>
               ))}
+
+            {boundToStore &&
+              storeProjection &&
+              isCodexIdentityCorrectionUiEnabled() && (
+                <Suspense fallback={null}>
+                  <RememberRuleSection
+                    key={selected.proposalId}
+                    proposal={selected}
+                    catalog={storeProjection.catalog}
+                    projectId={storeProjection.projectId}
+                  />
+                </Suspense>
+              )}
 
             <CodexExtractionEvidencePane
               proposal={
