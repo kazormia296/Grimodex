@@ -984,6 +984,7 @@ pub mod runtime_threads;
 pub mod sample_seed;
 pub mod scene_body;
 pub mod schema_contract;
+pub mod session_work;
 pub mod snippet_writes;
 pub mod timelapse;
 pub mod trash_bin;

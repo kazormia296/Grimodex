@@ -225,19 +225,38 @@ vi.mock("./ChronicleToolbar", () => ({
     onNew,
     disabled,
     creating,
+    onShowRemovedApprovals,
   }: {
     onNew: () => void;
     disabled?: boolean;
     creating?: boolean;
+    onShowRemovedApprovals: () => void;
   }) => (
-    <button
-      data-testid="toolbar-new"
-      disabled={disabled || creating}
-      onClick={onNew}
-    >
-      new
-    </button>
+    <>
+      <button
+        data-testid="toolbar-new"
+        disabled={disabled || creating}
+        onClick={onNew}
+      >
+        new
+      </button>
+      <button
+        data-testid="toolbar-removed-approvals"
+        onClick={onShowRemovedApprovals}
+      >
+        removed
+      </button>
+    </>
   ),
+}));
+vi.mock("./ChronicleReapproveAllDialog", () => ({
+  ChronicleReapproveAllDialog: ({
+    open,
+    projectId,
+  }: {
+    open: boolean;
+    projectId: string | null;
+  }) => (open ? <div data-testid="reapprove-all-open">{projectId}</div> : null),
 }));
 vi.mock("./ChronicleInspector", () => ({
   ChronicleInspector: ({
@@ -502,6 +521,22 @@ beforeEach(() => {
 });
 
 describe("ChroniclePanel keepalive activity", () => {
+  it("opens the removed-approvals list for the current project and closes it on a switch", async () => {
+    apiMocks.listEvents.mockResolvedValue([makeEvent()]);
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+
+    fireEvent.click(await screen.findByTestId("toolbar-removed-approvals"));
+    expect((await screen.findByTestId("reapprove-all-open")).textContent).toBe(
+      "p1",
+    );
+
+    act(() => useProjectStore.setState({ currentProjectId: "p2" }));
+    await waitFor(() =>
+      expect(screen.queryByTestId("reapprove-all-open")).toBeNull(),
+    );
+  });
+
   it("通常表示の塗りをトップレベルの一面へ集約する", async () => {
     apiMocks.listEvents.mockResolvedValue([makeEvent()]);
     useProjectStore.setState({ currentProjectId: "p1" });

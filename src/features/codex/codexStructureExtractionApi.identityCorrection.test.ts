@@ -244,6 +244,7 @@ async function runExtraction(options: {
     typeof startCodexStructureExtraction
   >[0]["existingRelations"];
   readonly coMentionContext?: boolean;
+  readonly sceneIds?: readonly string[];
   readonly persist?: boolean;
   readonly omitEnvelopeDigest?: boolean;
   readonly heuristicSeeds?: Parameters<
@@ -252,40 +253,39 @@ async function runExtraction(options: {
 }) {
   const { buildNarrativeCorpusSnapshot } =
     await import("@/features/narrative-extraction/source/buildSnapshot");
+  const sceneIds = options.sceneIds ?? ["s1"];
   const snapshotResult = await buildNarrativeCorpusSnapshot({
     snapshotId: "snapshot-identity-correction",
     language: "ja",
     origin: { kind: "grimodex-project", projectId: "p1" },
     omissions: [],
     createdAt: "2026-08-10T00:01:00.000Z",
-    documents: [
-      {
-        sourceKey: "project:scene:s1",
-        parentSourceKey: null,
-        title: "Scene",
-        orderIndex: 0,
-        proseMirrorJson: JSON.stringify({
-          type: "doc",
-          content: [
-            {
-              type: "paragraph",
-              content: [{ type: "text", text: options.text }],
-            },
-          ],
-        }),
-        origin: {
-          kind: "project-node",
-          projectId: "p1",
-          nodeId: "s1",
-          sourceVersion: 1,
-          sourceUpdatedAt: "2026-08-10T00:00:00.000Z",
-          sourceUri: null,
-        },
+    documents: sceneIds.map((nodeId, orderIndex) => ({
+      sourceKey: `project:scene:${nodeId}`,
+      parentSourceKey: null,
+      title: "Scene",
+      orderIndex,
+      proseMirrorJson: JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [{ type: "text", text: options.text }],
+          },
+        ],
+      }),
+      origin: {
+        kind: "project-node" as const,
+        projectId: "p1",
+        nodeId,
+        sourceVersion: 1,
+        sourceUpdatedAt: "2026-08-10T00:00:00.000Z",
+        sourceUri: null,
       },
-    ],
+    })),
   });
   if (!snapshotResult.ok) throw new Error("snapshot build failed in test");
-  const documentRef = snapshotResult.snapshot.documents[0]!.ref;
+  const documents = snapshotResult.snapshot.documents;
   buildSnapshotMock.mockResolvedValue({
     ok: true,
     snapshot: snapshotResult.snapshot,
@@ -307,29 +307,31 @@ async function runExtraction(options: {
         surface,
         normalizedSurface: surface,
         features: {
-          occurrenceCount: starts.length,
+          occurrenceCount: starts.length * documents.length,
           appearsAsProperName: true,
           appearsInDialogue: false,
           appearsInNarration: true,
         },
-        occurrences: starts.map((start, index) => ({
-          sourceRef: "S0001",
-          documentRef,
-          quote: surface,
-          canonicalRange: { start, end: start + surface.length },
-          context: options.coMentionContext
-            ? {
-                prefix: options.text.slice(0, start),
-                suffix: options.text.slice(start + surface.length),
-              }
-            : { prefix: "", suffix: "" },
-          evidence: {
-            id: `ea-${surface}-${index}`,
+        occurrences: documents.flatMap((document, documentIndex) =>
+          starts.map((start, index) => ({
+            sourceRef: `S${documentIndex + 1}`,
+            documentRef: document.ref,
             quote: surface,
-            documentRef,
-            method: "exact",
-          },
-        })),
+            canonicalRange: { start, end: start + surface.length },
+            context: options.coMentionContext
+              ? {
+                  prefix: options.text.slice(0, start),
+                  suffix: options.text.slice(start + surface.length),
+                }
+              : { prefix: "", suffix: "" },
+            evidence: {
+              id: `ea-${surface}-${documentIndex}-${index}`,
+              quote: surface,
+              documentRef: document.ref,
+              method: "exact",
+            },
+          })),
+        ),
       };
     }),
     rejections: [],
@@ -342,7 +344,7 @@ async function runExtraction(options: {
   return startCodexStructureExtraction({
     projectId: "p1",
     folderId: "f1",
-    sceneIds: ["s1"],
+    sceneIds,
     authority: {
       projectId: "p1",
       currentProjectId: () => "p1",
@@ -613,6 +615,100 @@ describe("startCodexStructureExtraction: identity corrections", () => {
       { surface: "ライカ", key: "ライカ" },
     ]);
     expect(projection.identityCorrectionRulesWithoutCatalogEntry).toBe(2);
+  });
+
+  it("分割後は scene／project rule ごとに proposal と apply の sceneIds を分ける", async () => {
+    resolveIdentityCorrectionSurfacesMock.mockImplementation(
+      async (
+        _projectId: string,
+        inputs: readonly IdentityCorrectionSurfaceInput[],
+      ) => ({
+        resolutions: inputs.map(({ surface, sceneIds }) => ({
+          byScene: sceneIds.map((sceneId) => ({
+            sceneId,
+            outcome:
+              surface !== "羅紗"
+                ? { kind: "none" as const }
+                : sceneId === "s1"
+                  ? bound("db:x", "scene-rule")
+                  : bound("db:y", "project-rule"),
+          })),
+        })),
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+      }),
+    );
+    applyIdentityCorrectionExtractionMock.mockImplementation(
+      async (
+        _projectId: string,
+        _runId: string,
+        items: readonly { proposalId: string }[],
+      ) => ({
+        items: items.map((item, index) => ({
+          proposalId: item.proposalId,
+          outcome: "applied",
+          revisionId: `corrected-${index + 1}`,
+          reconciliationEnvelopeDigest:
+            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        })),
+        outcomeCounts: {
+          applied: items.length,
+          unchanged: 0,
+          conflict: 0,
+          "scene-split": 0,
+          stale: 0,
+        },
+      }),
+    );
+    const projection = await runExtraction({
+      text: "羅紗と蓮は友人だ",
+      surfaces: ["羅紗", "蓮"],
+      sceneIds: ["s1", "s2"],
+      existingEntries: [
+        { ...existingEntry("項目X"), ref: "K0001", sourceKey: "db:x" },
+        { ...existingEntry("項目Y"), ref: "K0002", sourceKey: "db:y" },
+      ],
+      persist: true,
+    });
+    const sameName = projection.proposals.filter(
+      (proposal) => proposal.displayTitle === "羅紗",
+    );
+    expect(
+      sameName.map((proposal) => proposal.evidence.map((row) => row.sceneId)),
+    ).toEqual([["s1"], ["s2"]]);
+    expect(
+      sameName.map((proposal) => proposal.proposal.payload.binding),
+    ).toEqual([
+      expect.objectContaining({ kind: "bind-existing", entityRef: "K0001" }),
+      expect.objectContaining({ kind: "bind-existing", entityRef: "K0002" }),
+    ]);
+    const items = applyIdentityCorrectionExtractionMock.mock
+      .calls[0]?.[2] as readonly {
+      proposalId: string;
+      surface: string;
+      sceneIds: readonly string[];
+      ruleRevisionIds: readonly string[];
+    }[];
+    expect(
+      items.map(({ proposalId, surface, sceneIds, ruleRevisionIds }) => ({
+        proposalId,
+        surface,
+        sceneIds,
+        ruleRevisionIds,
+      })),
+    ).toEqual([
+      {
+        proposalId: sameName[0]!.proposalId,
+        surface: "羅紗",
+        sceneIds: ["s1"],
+        ruleRevisionIds: ["scene-rule"],
+      },
+      {
+        proposalId: sameName[1]!.proposalId,
+        surface: "羅紗",
+        sceneIds: ["s2"],
+        ruleRevisionIds: ["project-rule"],
+      },
+    ]);
   });
 
   it("applied は binding だけを継承し、関係を引き直して decision を書く", async () => {

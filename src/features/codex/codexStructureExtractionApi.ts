@@ -151,8 +151,11 @@ import {
   bindPayloadToRuleEntry,
   isBoundToRef,
   summarizeRuleOutcome,
-  type IdentityCorrectionRuleSummary,
 } from "./extraction/identityCorrectionBinding";
+import {
+  splitIdentityCorrectionSeedGroups,
+  type IdentityCorrectionSeedBinding,
+} from "./extraction/identityCorrectionSceneGroups";
 import {
   BUILTIN_CODEX_RELATION_VOCABULARY,
   buildCodexRelationSemanticKey,
@@ -163,10 +166,13 @@ import {
   parseCodexReviewRevisionEnvelope,
 } from "./extraction/reviewRevisionEnvelope";
 import {
-  evaluateCodexRelationApplicability,
   rematchCodexRelationProposals,
   relationEndpointsReady,
 } from "./extraction/relationApplicability";
+import {
+  BLOCKED_REASON_RELATION_DUPLICATE,
+  BLOCKED_REASON_RELATION_SELF,
+} from "./extraction/blockedReasons";
 import {
   BULK_EXACT_BIND_DECISION_SOURCE,
   entitiesWithDependents,
@@ -1447,6 +1453,7 @@ function buildApplyPlanFingerprint(
 
 /** Per-proposal edit queue so blur saves never race on the same revision. */
 const proposalEditQueues = new Map<string, Promise<unknown>>();
+let relationApprovalQueue: Promise<unknown> = Promise.resolve();
 
 type ReviewEditScope = {
   readonly runId: string;
@@ -1494,6 +1501,15 @@ function enqueueProposalEdit<T>(
       () => undefined,
       () => undefined,
     ),
+  );
+  return next;
+}
+
+function enqueueRelationApproval<T>(work: () => Promise<T>): Promise<T> {
+  const next = relationApprovalQueue.catch(() => undefined).then(work);
+  relationApprovalQueue = next.then(
+    () => undefined,
+    () => undefined,
   );
   return next;
 }
@@ -1576,6 +1592,7 @@ export function resetCodexStructureExtractionApiCachesForTests(): void {
   lastRunId = null;
   applyRequestIdByPlanFingerprint.clear();
   proposalEditQueues.clear();
+  relationApprovalQueue = Promise.resolve();
 }
 
 /**
@@ -1608,6 +1625,7 @@ export async function startCodexStructureExtraction(
 
   let seeds = request.heuristicSeeds ? [...request.heuristicSeeds] : null;
   const evidenceBySurface = new Map<string, CodexReviewEvidenceQuote[]>();
+  const evidenceByHypothesisId = new Map<string, CodexReviewEvidenceQuote[]>();
   /** Relation seeding windows (context), separate from Entity surface Evidence. */
   const relationEvidenceBySurface = new Map<
     string,
@@ -1623,12 +1641,7 @@ export async function startCodexStructureExtraction(
   let dismissalsUnavailable = false;
   let identityCorrectionsUnavailable = false;
   let identityCorrectionRulesWithoutCatalogEntry = 0;
-  const seedIdentityCorrectionBindings: {
-    readonly summary: IdentityCorrectionRuleSummary | null;
-    readonly entityRef: string | null;
-    /** 規則を読んだときの場面（適用で Native が解き直すのに使う）。 */
-    readonly sceneIds: readonly string[];
-  }[] = [];
+  const seedIdentityCorrectionBindings: IdentityCorrectionSeedBinding[] = [];
   let coverageDocumentCount = request.sceneIds.length;
   let coverageWindowCount = Math.max(1, request.sceneIds.length);
   let snapshotDigest: string | null = null;
@@ -1748,13 +1761,14 @@ export async function startCodexStructureExtraction(
       const identityCorrectionBindingsBySeed = prepass.seeds.map(
         (_seed, index) => {
           const sceneIds = identityCorrectionInputs[index]!.sceneIds;
+          const byScene = identityCorrectionsUnavailable
+            ? []
+            : (identityCorrectionResolutions[index]?.byScene ?? []);
           const summary = identityCorrectionsUnavailable
             ? null
-            : summarizeRuleOutcome(
-                identityCorrectionResolutions[index]?.byScene ?? [],
-              );
+            : summarizeRuleOutcome(byScene);
           if (summary?.kind !== "rule") {
-            return { summary, entityRef: null, sceneIds };
+            return { summary, entityRef: null, sceneIds, byScene };
           }
           const entityRef = catalogRefForEntry(
             catalogSnapshot,
@@ -1762,9 +1776,9 @@ export async function startCodexStructureExtraction(
           );
           if (!entityRef) {
             identityCorrectionRulesWithoutCatalogEntry += 1;
-            return { summary: null, entityRef: null, sceneIds };
+            return { summary: null, entityRef: null, sceneIds, byScene };
           }
-          return { summary, entityRef, sceneIds };
+          return { summary, entityRef, sceneIds, byScene };
         },
       );
 
@@ -1861,6 +1875,25 @@ export async function startCodexStructureExtraction(
     }
   }
 
+  const seedGroups = splitIdentityCorrectionSeedGroups(
+    (seeds ?? []).map((seed, index) => ({
+      seed,
+      binding: seedIdentityCorrectionBindings[index]!,
+      relationEvidence: relationEvidenceBySurface.get(seed.surface),
+    })),
+    catalogSnapshot,
+  );
+  seeds = seedGroups.map(({ seed }) => seed);
+  seedIdentityCorrectionBindings.splice(
+    0,
+    seedIdentityCorrectionBindings.length,
+    ...seedGroups.map(({ binding }) => binding),
+  );
+  const relationEvidenceByHypothesisId = new Map<
+    string,
+    CodexReviewEvidenceQuote[]
+  >();
+
   // Injected seeds are a test seam, but a production persistence attempt still
   // needs an immutable source revision token. Build the source snapshot here
   // rather than deriving a placeholder token from the run id.
@@ -1891,6 +1924,23 @@ export async function startCodexStructureExtraction(
   const hypotheses = (seeds ?? []).map((seed, index) =>
     buildHeuristicEntityHypothesis(seed, index, createId),
   );
+  const seedByHypothesisId = new Map<
+    string,
+    CodexStructureExtractionHeuristicSeed
+  >();
+  hypotheses.forEach((hypothesis, index) => {
+    seedByHypothesisId.set(hypothesis.hypothesisId, seeds![index]!);
+    const evidence = seeds?.[index]?.evidence;
+    if (evidence?.length) {
+      evidenceByHypothesisId.set(hypothesis.hypothesisId, [...evidence]);
+    }
+    const relationEvidence = seedGroups[index]?.relationEvidence;
+    if (relationEvidence) {
+      relationEvidenceByHypothesisId.set(hypothesis.hypothesisId, [
+        ...relationEvidence,
+      ]);
+    }
+  });
   const identityCorrectionByHypothesisId = new Map<
     string,
     (typeof seedIdentityCorrectionBindings)[number]
@@ -1911,9 +1961,9 @@ export async function startCodexStructureExtraction(
     createId,
   });
 
-  const proposals: CodexEntityReviewProposal[] = planned.map((item, index) => {
+  const proposals: CodexEntityReviewProposal[] = planned.map((item) => {
     const binding = item.proposal.payload.binding;
-    const seed = seeds[Math.min(index, seeds.length - 1)];
+    const seed = seedByHypothesisId.get(item.hypothesisId);
     const hasProperName = (seed?.form ?? "proper-name") === "proper-name";
     const aliasesAllExplicit = item.proposal.payload.aliases.every(
       (alias) => alias.status === "explicit",
@@ -1929,9 +1979,7 @@ export async function startCodexStructureExtraction(
       displayTitle: item.proposal.payload.canonicalName,
       proposal: item.proposal,
       evidence: (() => {
-        const quotes = evidenceBySurface.get(
-          item.proposal.payload.canonicalName,
-        );
+        const quotes = evidenceByHypothesisId.get(item.hypothesisId);
         if (quotes?.length) return quotes;
         return [
           {
@@ -1947,9 +1995,7 @@ export async function startCodexStructureExtraction(
         bindingKind: binding.kind,
         typeStatus: item.proposal.payload.typeResolution.status,
         evidenceMethods: (() => {
-          const quotes = evidenceBySurface.get(
-            item.proposal.payload.canonicalName,
-          );
+          const quotes = evidenceByHypothesisId.get(item.hypothesisId);
           return quotes?.length
             ? quotes.map((row) => row.method)
             : (["unknown"] as const);
@@ -1979,7 +2025,7 @@ export async function startCodexStructureExtraction(
         displayTitle: proposal.displayTitle,
         narrativeEntityId: proposal.proposal.payload.narrativeEntityId,
         evidence:
-          relationEvidenceBySurface.get(proposal.displayTitle) ??
+          relationEvidenceByHypothesisId.get(proposal.proposalKey) ??
           proposal.evidence,
       })),
       documentTexts: documentTextsByRef,
@@ -4820,7 +4866,7 @@ export async function decideCodexStructureProposal(args: {
   /** 一括承認で通した完全一致の結び付け。decision の記録（decisionJson）に印を残す。 */
   readonly bulkExactBind?: boolean;
 }): Promise<void> {
-  return enqueueProposalEdit(args.proposalId, async () => {
+  const decide = async (): Promise<void> => {
     const projection = useCodexStructureExtractionStore.getState().projection;
     if (!projection)
       throw new Error("No active codex structure extraction review");
@@ -4864,6 +4910,7 @@ export async function decideCodexStructureProposal(args: {
     let revisionId = startedRevisionId;
     let compiledOperation: CodexCompiledDomainOperation | null = null;
     let alreadySatisfiedLocal: CodexRelationReviewProposal | null = null;
+    let relationApplicability: CodexRelationReviewProposal | null = null;
 
     // 一括の結び付けは、編集キューの中の最新の提案にもう一度条件をかける（一括の再検査の後に
     // 1 件ずつの編集が先にキューへ入っていても、編集後の内容をそのまま通さない）。Native には
@@ -4899,6 +4946,27 @@ export async function decideCodexStructureProposal(args: {
             ? "held"
             : "deferred";
 
+    if (args.status === "approved" && kind === "relation") {
+      relationApplicability =
+        rematchCodexRelationProposals({
+          entities: projection.proposals,
+          relations: projection.relationProposals,
+          projectId: projection.projectId,
+          existingRelations: projection.existingRelations ?? [],
+          catalog: projection.catalog,
+        }).find((item) => item.proposalId === args.proposalId) ?? null;
+      if (
+        relationApplicability?.applicability === "blocked" &&
+        (relationApplicability.blockedReason === BLOCKED_REASON_RELATION_SELF ||
+          relationApplicability.blockedReason ===
+            BLOCKED_REASON_RELATION_DUPLICATE)
+      ) {
+        throw new Error(
+          `Cannot approve Relation ${args.proposalId}: ${relationApplicability.blockedReason}`,
+        );
+      }
+    }
+
     try {
       if (args.status === "approved") {
         if (kind === "entity") {
@@ -4921,13 +4989,7 @@ export async function decideCodexStructureProposal(args: {
           };
         } else {
           const relation = proposal as CodexRelationReviewProposal;
-          const rematched = evaluateCodexRelationApplicability({
-            relation,
-            entities: projection.proposals,
-            projectId: projection.projectId,
-            existingRelations: projection.existingRelations ?? [],
-            catalog: projection.catalog,
-          });
+          const rematched = relationApplicability ?? relation;
           if (rematched.applicability === "already-satisfied") {
             if (!rematched.revisionId) {
               throw new Error(
@@ -5122,7 +5184,14 @@ export async function decideCodexStructureProposal(args: {
         ),
       });
     }
-  });
+  };
+  // 提案ごとの順番を外側に置き、同じ提案への後の操作が追い越さないようにする。関係の承認は
+  // その中で承認全体の順番にも入り、前の承認が store に反映された後に判定する。
+  return enqueueProposalEdit(args.proposalId, () =>
+    args.kind === "relation" && args.status === "approved"
+      ? enqueueRelationApproval(decide)
+      : decide(),
+  );
 }
 
 export interface BulkApproveSafeCodexStructureResult {

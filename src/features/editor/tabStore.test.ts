@@ -229,6 +229,32 @@ describe("tabStore", () => {
     });
   });
 
+  it("詳細欄だけの下書きの衝突は、タブの切替と閉じるを止めない", () => {
+    useTabStore.getState().openCodexTab("entry-1", "__base__");
+    useTabStore.getState().openPinned("scene-2");
+    useTabStore.getState().setActiveTab("entry-1");
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: {
+        kind: "codex",
+        id: "entry-1",
+        phaseId: null,
+        draftOnly: true,
+      },
+      sceneId: "entry-1",
+      domain: "codex",
+      opType: "update",
+      entityId: "entry-1",
+    });
+
+    useTabStore.getState().setActiveTab("scene-2");
+    expect(useTabStore.getState().activeTabId).toBe("scene-2");
+    useTabStore.getState().setActiveTab("entry-1");
+    useTabStore.getState().closeTab("entry-1");
+    expect(useTabStore.getState().tabs.map((tab) => tab.nodeId)).toEqual([
+      "scene-2",
+    ]);
+  });
+
   it("does not close the active tab while its external conflict is unresolved", () => {
     useTabStore.getState().openPinned("scene-1");
     useExternalWriteStore.getState().pushConflict({

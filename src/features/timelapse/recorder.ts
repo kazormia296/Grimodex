@@ -17,6 +17,7 @@ import {
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
 import { isWorkspaceSwitchingError } from "@/features/concurrency/workspaceSwitching";
+import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
 import { canCaptureTimelapseChangeEvent } from "@/application/lifecycle/quiescenceLease";
 import {
   acquireExclusiveDocumentMutationLease,
@@ -406,6 +407,8 @@ const state: RecorderState = {
  * that later proves the exact old LiveBinding Unchanged. A normal workspace
  * replacement uses invalidateWorkspaceBindingForLifecycle instead. */
 let lifecyclePauseEpoch: number | null = null;
+/** Pauses so far: an append sent before one must be rescheduled by itself. */
+let lifecyclePauses = 0;
 const lifecycleResumeWaiters = new Set<() => void>();
 
 function resolveLifecycleResumeWaiters(): void {
@@ -1483,6 +1486,7 @@ export function invalidateWorkspaceBindingForLifecycle(): void {
 export function pauseWorkspaceBindingForLifecycle(): void {
   if (lifecyclePauseEpoch !== null) return;
   lifecyclePauseEpoch = state.switchEpoch;
+  lifecyclePauses += 1;
   state.switchInProgress = true;
   state.bindingInvalidated = true;
   if (state.flushTimer) {
@@ -2019,6 +2023,7 @@ export async function flushNow(): Promise<void> {
       throw error;
     }
 
+    const pausesAtSend = lifecyclePauses;
     try {
       const result = await invoke<TimelapseAppendResult>(
         "timelapse_append_batch",
@@ -2055,24 +2060,36 @@ export async function flushNow(): Promise<void> {
       // the append itself, if it completed, remains durable audit history.
       if (state.queueGeneration !== queueGeneration) return;
       if (isWorkspaceSwitchingError(err)) {
-        // The lifecycle may have paused the binding after this flush removed
-        // its batch from the queue. Keep that in-flight batch until the exact
-        // old binding is proven Unchanged; only an irreversible invalidation
-        // (which clears `lifecyclePauseEpoch` and advances queueGeneration)
-        // may discard it.
-        if (state.strictFlushWaiters > 0 || lifecyclePauseEpoch !== null) {
-          state.queue = batch.concat(state.queue);
+        // Native does not verify the binding on append. A panel window hears
+        // of a swap only through the lifecycle broadcast, so it does not keep
+        // a batch that neither a pause nor a strict flush is holding.
+        if (
+          isPanelWindow() &&
+          state.strictFlushWaiters === 0 &&
+          lifecyclePauseEpoch === null
+        ) {
           debugLog.warn(
             "timelapse",
-            `workspace switching: retaining ${batch.length} event(s) for strict lifecycle recovery`,
+            `workspace switching: dropping ${batch.length} event(s) instead of re-queueing`,
           );
-          throw err;
+          return;
         }
+        // Otherwise keep it: the main window makes its own swaps and the
+        // generation check above has already filtered them out. Never retry on
+        // a timer; the next event, strict flush or resume sends it.
+        state.queue = batch.concat(state.queue);
+        if (state.flushTimer) {
+          clearTimeout(state.flushTimer);
+          state.flushTimer = null;
+        }
+        // A pause and resume during this append missed the batch (this is a
+        // no-op while still paused).
+        if (pausesAtSend !== lifecyclePauses) scheduleFlush();
         debugLog.warn(
           "timelapse",
-          `workspace switching: dropping ${batch.length} event(s) instead of re-queueing`,
+          `workspace switching: retaining ${batch.length} event(s)`,
         );
-        return;
+        throw err;
       }
       state.flushRetries += 1;
       if (state.flushRetries > MAX_FLUSH_RETRIES) {
@@ -2130,9 +2147,8 @@ export async function flushStrict(): Promise<void> {
     throw new Error("Timelapse recorder did not reach quiescence");
   } finally {
     state.strictFlushWaiters = Math.max(0, state.strictFlushWaiters - 1);
-    // Preserve strict recovery material until an explicit retry. Otherwise an
-    // older debounce/backoff timer could wake after this waiter releases and
-    // apply the automatic WORKSPACE_SWITCHING drop policy to the retained batch.
+    // Preserve strict recovery material until an explicit retry: an older
+    // debounce/backoff timer must not resend it after this waiter releases.
     if (!completed && state.flushTimer) {
       clearTimeout(state.flushTimer);
       state.flushTimer = null;

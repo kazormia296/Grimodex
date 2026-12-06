@@ -317,6 +317,8 @@ Dependency propagation.
 
 本文の「適用済み Proposal Revision／Application は **監査履歴として不変**である」（「Semantic retraction と Undo の分離」の節。Iron Law 6 の前半）に、**作品の削除（「プロジェクトを削除」）に限る例外**を足す。取り込みの記録がある作品も削除でき、取り込みの記録（Application・版・決定）も作品ごと消え、戻せない。
 
+- Native の `project_delete` は、作品 ID で対象を絞り、freshness・dependencies・操作の後、決定・根拠・版より先に Application を消す。同じ transaction 内で Application の削除を守る trigger だけを外し、保存していた SQL で復元する。途中で失敗した場合は作品の行と trigger がともに元に戻る。
+- この例外の入口は Native の作品削除だけである。一般の SQL での Application 削除は引き続き拒否される。AI・MCP のツール一覧に作品の削除は含まれない。
 - 例外は、個別の記録の削除、場面や根拠の削除に連動する削除、取り込みの取り消しに連動する削除には広げない。
 - Source／Evidence の失効・削除から Domain への cascade delete を禁じる文（Iron Law 11 と、「Provenance／依存伝播」の節）は、変えない。作品の削除は、Source／Evidence の削除に連動しない。
 - 削除の後も残るもの：AI の監査の記録（ハッシュ鎖を壊さないため）、送信の鍵の表、古いバックアップ。削除の記録は作らない。残る AI の監査の記録に、削除した作品の年表・取り込みの何が入りうるかは、実データで未確認である（実装の前の検査で確かめる）。

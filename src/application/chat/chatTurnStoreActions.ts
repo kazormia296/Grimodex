@@ -779,6 +779,7 @@ export function createChatTurnStoreActions(
             strict: true,
           });
           if (cancelBeforeTransport()) return;
+          agentRun?.captureInjection(prepared?.injectionExposure);
           systemPromptForAgent = prepared?.prompt ?? "";
           const systemCacheSegmentsForAgent = prepared?.cacheSegments;
           const systemVolatileTailForAgent = prepared?.volatileTail;
@@ -787,7 +788,6 @@ export function createChatTurnStoreActions(
           }));
           sentAgentContextTokenCount = prepared?.totalTokens ?? null;
           const fullyInjectedIds = new Set(prepared?.fullyInjectedIds ?? []);
-
           const agentMsgs = buildAgentPayloadMessages({
             systemPrompt: systemPromptForAgent,
             history: summarizedAgentHistory,

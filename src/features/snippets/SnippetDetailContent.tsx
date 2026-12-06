@@ -60,7 +60,7 @@ import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import {
   createEditorInstanceId,
-  type DocumentKey,
+  type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import type { LoadedEditorBinding } from "@/features/editor/document/types";
 import {
@@ -74,6 +74,7 @@ import {
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
+import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
 import { getSnippet } from "./api";
 import {
@@ -167,7 +168,7 @@ export function SnippetDetailContent({
     () => bodyBlockedRef.current || isCenterBodyClaimed("snippet", snippet.id),
     [snippet.id],
   );
-  const documentKey = useMemo<DocumentKey>(
+  const documentKey = useMemo<DetailDraftSource>(
     () => ({ kind: "snippet", id: snippet.id }),
     [snippet.id],
   );
@@ -175,14 +176,19 @@ export function SnippetDetailContent({
   const externalReloadNonce = useExternalWriteStore(
     (state) => state.reloadNonce[documentStateKey] ?? 0,
   );
-  const hasExternalConflict = useExternalWriteStore((state) =>
+  const hasSharedConflict = useExternalWriteStore((state) =>
     state.conflicts.some(
       (conflict) =>
         externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId) ===
         documentStateKey,
     ),
   );
-  const seenExternalReloadRef = useRef(externalReloadNonce);
+  const draft = useDetailDraftConflict(documentKey);
+  const hasExternalConflict = hasSharedConflict || draft.conflicted;
+  const seenExternalReloadRef = useRef({
+    nonce: externalReloadNonce,
+    draftNonce: draft.reloadNonce,
+  });
   titleRef.current = title;
   const [draftBase] = useState(() =>
     createSnippetDraftBase(snippet, documentKey),
@@ -365,8 +371,14 @@ export function SnippetDetailContent({
   };
 
   useEffect(() => {
-    if (seenExternalReloadRef.current === externalReloadNonce) return;
-    seenExternalReloadRef.current = externalReloadNonce;
+    const seen = seenExternalReloadRef.current;
+    // 下書きの帯の再読み込みでは、中央と共有の衝突は片付けない。
+    const shared = seen.nonce !== externalReloadNonce;
+    if (!shared && seen.draftNonce === draft.reloadNonce) return;
+    seenExternalReloadRef.current = {
+      nonce: externalReloadNonce,
+      draftNonce: draft.reloadNonce,
+    };
     if (!editor) return;
     let cancelled = false;
     draftBase.reloading += 1;
@@ -395,7 +407,9 @@ export function SnippetDetailContent({
         useEditorSessionStore
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
-        useExternalWriteStore.getState().shiftConflict(documentKey);
+        const { shiftConflict } = useExternalWriteStore.getState();
+        if (shared) shiftConflict(documentKey);
+        shiftConflict(draft.draftKey!);
       } catch (error) {
         debugLog.warn(
           "SnippetDetail",
@@ -416,6 +430,8 @@ export function SnippetDetailContent({
     };
   }, [
     documentKey,
+    draft.draftKey,
+    draft.reloadNonce,
     draftBase,
     editor,
     externalReloadNonce,
@@ -904,9 +920,15 @@ export function SnippetDetailContent({
     <div data-testid="snippet-detail-content" className="flex h-full flex-col">
       <ExternalEditConflictBanner
         nodeId={snippet.id}
-        documentKey={documentKey}
+        documentKey={
+          draft.conflicted && !hasSharedConflict ? draft.draftKey : documentKey
+        }
         editorInstanceId={editorInstanceIdRef.current}
-        onKeepMine={handleKeepMine}
+        // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
+        onKeepMine={async () => {
+          await handleKeepMine();
+          draft.drop();
+        }}
         onReload={handleReload}
       />
       {/* ===== Header (Codex-aligned) ===== */}
