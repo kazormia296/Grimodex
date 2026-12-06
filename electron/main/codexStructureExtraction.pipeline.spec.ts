@@ -1272,6 +1272,218 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(afterRule.entry).toBe("csx-rebind-b");
     expect(afterRule.bound).toBe(true);
     expect(afterRule.changed).toBe(false);
+
+    // ⑤ この場面だけ例外（根拠の場面が 1 つの提案）：その場面の例外の規則を作って当て直すと、
+    //    すぐ例外の結び先（A）に結び直る（規則で結んだ印は残る）。
+    const sceneId = (afterRule.row.evidence as { sceneId?: string }[]).find(
+      (row) => row.sceneId,
+    )!.sceneId!;
+    const exception = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "exact",
+      scopeSceneId: sceneId,
+      surfaceText: surface,
+      entryId: "csx-rebind-a",
+    });
+    const exceptionResult = await reapplyIdentityCorrectionRule(
+      projectId,
+      exception.id,
+    );
+    expect(exceptionResult.counts.bound).toBeGreaterThan(0);
+    await api.refreshCodexStructureReviewAfterRuleReapply();
+    const afterException = find(
+      useCodexStructureExtractionStore.getState().projection!,
+    );
+    expect(afterException.entry).toBe("csx-rebind-a");
+    expect(afterException.bound).toBe(true);
+  });
+
+  it("複数の場面に出る提案の「この場面だけ例外」は、当て直さなければ今の提案を変えず、次の解析で場面ごとに分かれる", async () => {
+    const root = mkdtempSync(
+      path.join(os.tmpdir(), "grimodex-codex-rebind-scene-"),
+    );
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    const rows = async <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> =>
+      ok<{ rows: T[] }>(
+        await route("db_execute", { sql, params, method: "all" }),
+      ).rows;
+
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries, createCodexEntry } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const { createIdentityCorrectionRule } = await renderer(
+      "@/features/codex/identityCorrectionApi",
+    );
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+
+    const nodes = await rows<{
+      id: string;
+      parentId: string | null;
+      nodeType: string;
+    }>(
+      `SELECT id, parent_id AS parentId, node_type AS nodeType
+         FROM tree_nodes
+        WHERE project_id = ? AND archived_at IS NULL`,
+      [projectId],
+    );
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+
+    const extract = async () => {
+      const entries = await listCodexEntries(projectId);
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries,
+        projectTypes: await listCodexTypes(projectId),
+      });
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.startCodexStructureExtraction({
+        projectId,
+        folderId,
+        sceneIds,
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: [],
+      });
+    };
+
+    type Proposal = {
+      proposalId: string;
+      revisionId: string;
+      displayTitle: string;
+      applicability: string;
+      evidence: { method: string; blocked: boolean }[];
+      proposal: {
+        payload: { binding: { kind: string; entityRef?: string } };
+      };
+    };
+    for (const [id, name] of [
+      ["csx-rebind-a", "選び直し観測先 A（架空）"],
+      ["csx-rebind-b", "選び直し観測先 B（架空）"],
+    ] as const) {
+      await createCodexEntry({ id, projectId, type: "character", name });
+    }
+    type Row = Omit<Proposal, "evidence"> & {
+      status: string;
+      learnedRuleBound?: boolean;
+      evidence: { sceneId?: string }[];
+    };
+    const scenesOf = (row: Row) =>
+      [
+        ...new Set(row.evidence.map((e) => e.sceneId).filter(Boolean)),
+      ] as string[];
+    const first = await extract();
+    // サンプル作品で、2 場面以上に根拠がある提案。
+    const target = (first.proposals as Row[]).find(
+      (proposal) => scenesOf(proposal).length >= 2,
+    )!;
+    expect(target).toBeTruthy();
+    const surface = target.displayTitle;
+    const view = (result: { proposals: unknown; catalog: unknown }) =>
+      (result.proposals as Row[])
+        .filter((proposal) => proposal.displayTitle === surface)
+        .map((proposal) => ({
+          entry: api.resolveCodexEntitySourceKey(
+            proposal.proposal.payload.binding.entityRef,
+            result.catalog,
+          ),
+          scenes: scenesOf(proposal),
+          bound: proposal.learnedRuleBound === true,
+        }));
+    await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: "csx-rebind-a",
+    });
+    const live = await extract();
+    const [ruled] = view(live);
+    expect(view(live)).toHaveLength(1);
+    expect(ruled!.entry).toBe("csx-rebind-a");
+    expect(ruled!.bound).toBe(true);
+
+    // 例外の規則だけ作る（当て直さない）。今の確認待ちは Native から読み直しても変わらない。
+    const sceneId = scenesOf(target)[1]!;
+    await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "exact",
+      scopeSceneId: sceneId,
+      surfaceText: surface,
+      entryId: "csx-rebind-b",
+    });
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const restored = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    expect(view(restored)).toEqual(view(live));
+
+    // 次の解析では、その場面だけ例外の結び先に分かれる。
+    const next = view(await extract());
+    expect(next).toHaveLength(2);
+    expect(next.find((row) => row.scenes.includes(sceneId))).toMatchObject({
+      entry: "csx-rebind-b",
+      scenes: [sceneId],
+      bound: true,
+    });
+    expect(next.find((row) => !row.scenes.includes(sceneId))).toMatchObject({
+      entry: "csx-rebind-a",
+      bound: true,
+    });
   });
 
   it("場面ごとに結び先が分かれる提案を実 Native で保存・復元・承認・取り込む", async () => {
