@@ -48,6 +48,24 @@
 - **作品の照合の補足。** 書き込みの前後は、現在の選択作品（`getCurrentProjectId`）と作業場の識別で確かめる。切り替えた後の古い参照は何も書かずに「古い」を返す。完了時に古いと判定されても、書けた結果があればそれを返す（書いた事実を報告する）。
 - **競合の制限。** 承認の記録の後、取り込みの準備の前に、別ウィンドウが同じ版を保留すると、Native は現行の承認が無いとして拒む。結果は「取り込みだけやり直す」を案内するが、再試行は保留を読んで「古い」で終わる（1 回余分で、誤って入ることはない）。
 
+## DR-SRA1-S6-4　PR 2：場面の節（技術判断）
+
+範囲：`SceneInterpretationSection`（軽い殻）、`SceneInterpretationPanel`（遅延する本体）、`useSceneProposals`（読み込み）、`sceneProposalPresentation`（状態の文言）、翻訳 module、共有部品 `CollapsibleSection` の `min-w-0`。`SceneMetaPanel` には接続しない（呼び手なし、利用者に見える変更なし）。
+
+- **S1。** 既定で閉じ、開くまで IPC を呼ばない（試験で固定）。一度読んだ後に閉じても、結果は保つ。
+- **S2。** 要求した場面を根拠に持つ提案（既存の `narrativeExtractionListSceneProposals`）。複数の場面にまたがる提案は、根拠のある各場面の節に出て、ほかの場面名を示す。
+- **S3。** 3 つの状態は「確認／参照元／年表」の語つきの別の印にし、色に頼らない。引用は 2 件まで、残りは「ほかにも引用があります」と言う。場面名はツリーの題（呼び元が `sceneTitleOf` で渡す）。
+- **S4。** Native の理由コードを文言にするだけで、画面で計算しない。「まだ承認されていません」だけが理由の時は出さない（承認前の通常の状態で、承認すれば変わる）。ほかの理由が 1 つでもあれば、理由をすべて並べる。
+- **S5。** 到着の合図は `refreshKey` の変化。一度読んだ場面だけを、静かに取り直す（`status` は ready のまま）。節を開かない・通知しない・フォーカスを動かさない（試験で固定）。閉じた後でも、読んだ場面は件数を更新する。合図の出どころは PR 3 で決める（未接続）。別ウィンドウの到着の検知は確かめていない（残る制限）。
+- **S6。** 画面の語に NIR・IR・Revision を出さない。ja と en で、全部の理由と状態を描画して検査する。
+- **U1／RA7。** 「この場面の分を承認し直す（対象 N 件）」。N は、節が読み込んだ分のうち Native が `reapproval.available` とした件数で、押す前に出す（問 128）。続きのページがある時は「読み込んだ分だけが対象」と言う。押すと、既存の `reapproveInChunks`（既存の命令 `narrative_extraction_reapprove_applied_proposals`）にその組を送る。Native が書く直前に再判定する。新しい命令・権限・保存は増えない。
+- **殻と本体（起動時 JS）。** 節は、閉じた見出しだけの殻と、遅延する本体に分ける。殻が静的に import するのは react・react-i18next・lucide-react の `Loader2`・`CollapsibleSection`・翻訳 module だけで、hook・Native の呼び出し・カード・翻訳は本体の chunk に閉じる。最初のクリックで殻が本体に入れ替わり、以後は保つ（本体が hook を持つので、閉じても読み込み済みの場面の件数を静かに更新できる。`CollapsibleSection` は閉じると子を unmount するため、hook は `CollapsibleSection` の外の本体に置く）。
+- **文言の置き場。** 辞書 JSON（`src/locales/*.json`）には何も足さない。題・読み込み中を含む全文言は翻訳 module（`sceneInterpretationTranslations.ts`。`bodyDeclaration` と同じ方式で、`i18next.addResourceBundle` で遅延登録）に置く。節は呼び手（PR 3 の `SceneMetaPanel`）が遅延 import するので、殻と翻訳 module も起動時 JS には入らない。全部を辞書 JSON に入れると ja だけで gzip 約 +800 になり、起動時の余りを使うため。`i18n.localeOrder.test.ts` の登録表に追加した。
+- **focus。** 殻から本体への入れ替えで、根の要素の種類が変わると押した見出しのボタンが作り直され、キーボード利用者の focus が document の先頭へ落ちる。殻は常に同じ根の div を返し、開く直前に見出しに focus があった時だけ、読み込み中と本体の mount 後に見出しへ戻す（focus が無かった時は奪わない）。実 Chromium で、見出しに focus → Enter → 本体の表示後も focus が残ることを固定した（復元を無効にすると単体・実 Chromium の両方の試験が落ちることを確認）。
+- **共有部品の修正。** `CollapsibleSection` の見出しのボタンに `min-w-0` を足した。題が縮まず、右端の操作（件数）が幅の外へ出ていた（実 Chromium の 82px・130px で確認）。他の利用箇所（関連シーン、シーンコンテキスト）の unit・browser 試験は通る。
+- **幅。** 82・130・200・320px で、カード・印・ボタン・見出しが幅の外へはみ出さないことを実 Chromium で固定した。ペイン幅の既定は変えない（実測後に判断、問 128）。
+- **残る制限。** 82〜130px でカードが読みやすいかは、PR 3 で接続した実際の画面で見て判断する。
+
 ## 残る制限
 
 - 問 128 の 2 件（上のとおり）。画面に出し、release notes の草稿に足した。
