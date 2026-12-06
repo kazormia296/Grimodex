@@ -188,7 +188,10 @@ describe("setTimelapseEnabled", () => {
     });
     expect(recorderMock.resetRecorderChain).toHaveBeenCalled();
     expect(recorderMock.setRecorderEnabled).toHaveBeenCalledWith(true);
-    expect(recorderMock.initRecorderForProject).toHaveBeenCalledWith("p1");
+    expect(recorderMock.initRecorderForProject).toHaveBeenCalledWith(
+      "p1",
+      "/workspace/novel.gdx",
+    );
     // Re-arm baselines are anchored at the authoritative post-purge tail;
     // Native resolves the trusted body bytes from identity-only targets.
     expect(snapshotsMock.appendBodyBaselines).toHaveBeenCalledWith(

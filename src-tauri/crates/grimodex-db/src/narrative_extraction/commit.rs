@@ -21,6 +21,7 @@ use super::change_feed::{
     journal_op_kind_wrote_nothing, AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind,
     NarrativeChangeOrigin, JOURNAL_OP_KIND_BIND,
 };
+use super::chronicle_duplicate_recheck::{LiveChronicleTitles, DUPLICATE_REVIEW_REQUIRED};
 use super::chronicle_operations::{
     apply_chronicle_event_create, ensure_event_id_available, ensure_order_neighbor,
     ensure_scene_versions, generate_append_ordinals, parse_event_create_payload,
@@ -78,7 +79,7 @@ use super::repository::{
     current_chronicle_revision_requires_probable_duplicate_review,
     current_chronicle_run_spec_for_run, ensure_proposal_not_applied, ensure_run_project,
     load_current_chronicle_proposal_matches, load_verified_chronicle_revision_review_authority,
-    load_verified_chronicle_snapshot_for_apply, validate_current_chronicle_live_catalog,
+    load_verified_chronicle_snapshot_for_apply,
 };
 use super::semantic_bindings::{
     apply_semantic_binding_upsert_in_tx, parse_semantic_binding_upsert_payload,
@@ -112,6 +113,10 @@ use crate::narrative_runtime_policy::{
     validate_narrative_apply_authority_in_tx,
 };
 use crate::Database;
+
+#[cfg(test)]
+#[path = "per_proposal_tests.rs"]
+mod per_proposal_tests;
 
 const STATUS_PREPARED: &str = "prepared";
 const STATUS_APPLIED: &str = "applied";
@@ -245,19 +250,8 @@ pub fn narrative_extraction_prepare_commit_with_control(
                 expected_tail_ordinal: payload.expected_tail_ordinal.as_deref(),
                 entity_bindings: &payload.entity_bindings,
             };
-            validate_current_chronicle_apply_coverage(conn, &validation_ctx)?;
-            // The Existing Event Catalog is an input to match/safety, but is
-            // not part of each Proposal's Source Basis. Recheck its Native
-            // authority in this same transaction before a prepared Commit row
-            // can make stale `noDuplicate` evidence durable. Only the exact-set
-            // review/coverage gate intentionally precedes this check so a
-            // legacy partial Apply is reported as an unusable partial set;
-            // ordinary plan validation retains catalog-drift precedence.
-            validate_current_chronicle_live_catalog(
-                conn,
-                &payload.project_id,
-                &payload.run_id,
-            )?;
+            // Recheck live title matches before sealing the prepared Commit.
+            validate_current_chronicle_apply_review(conn, &validation_ctx)?;
             validate_commit_plan(conn, validation_ctx)?;
             let applications = application_pairs(&payload.applications);
             validate_narrative_apply_authority_in_tx(
@@ -1007,16 +1001,8 @@ pub fn narrative_extraction_apply_commit_with_control(
                 expected_tail_ordinal: sealed_plan.expected_tail_ordinal.as_deref(),
                 entity_bindings: &sealed_plan.entity_bindings,
             };
-            validate_current_chronicle_apply_coverage(conn, &validation_ctx)?;
-            // Close the Prepare -> Apply writer race. A prepared plan may
-            // still be byte-valid while its match-existing catalog is stale.
-            // This guard runs under the Apply BEGIN IMMEDIATE and precedes
-            // Event/Application/operation DML.
-            validate_current_chronicle_live_catalog(
-                conn,
-                &sealed_plan.project_id,
-                &sealed_plan.run_id,
-            )?;
+            // Recheck live title matches under Apply's BEGIN IMMEDIATE, before plan DML.
+            validate_current_chronicle_apply_review(conn, &validation_ctx)?;
             validate_commit_plan(conn, validation_ctx)?;
             let applications = application_pairs(&sealed_plan.applications);
             validate_narrative_apply_authority_in_tx(
@@ -2027,6 +2013,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 || message.contains("NEX_CHRONICLE_RESUME_TOPOLOGY_INVALID")
                 || message.contains("NEX_SCOPE_AUTHORITY_CORPUS_ARTIFACT_INVALID")
                 || message.contains("NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE")
+                || message.starts_with(DUPLICATE_REVIEW_REQUIRED)
                 || message.contains("NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH")
                 || message.contains("NEX_CHRONICLE_APPLY_SECRET_FORBIDDEN")
                 || message.contains("NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT")
@@ -2537,16 +2524,9 @@ fn validate_commit_plan(
     Ok(())
 }
 
-/// Current Chronicle v2 deliberately exposes one atomic review boundary per
-/// ProposalSet. A renderer must not select only the approved subset while
-/// leaving another actionable Proposal unresolved: the first Apply would
-/// mutate the live Event Catalog and permanently stale the remainder.
-///
-/// This common Prepare/Apply validator runs under the caller's
-/// `BEGIN IMMEDIATE`. Same-request Prepare replay and terminal Apply replay
-/// return before this function, while every new mutation attempt must own the
-/// exact, duplicate-free roster of approved current revisions.
-fn validate_current_chronicle_apply_coverage(
+/// Verify review authority for the selected current Chronicle revisions under
+/// the Prepare/Apply transaction. The sealed plan still binds the ProposalSet.
+fn validate_current_chronicle_apply_review(
     conn: &Connection,
     ctx: &CommitPlanValidationContext<'_>,
 ) -> anyhow::Result<()> {
@@ -2554,73 +2534,105 @@ fn validate_current_chronicle_apply_coverage(
         return Ok(());
     }
 
-    let existing_application_count: i64 = conn.query_row(
-        "SELECT COUNT(*)
-           FROM narrative_proposal_applications application
-           JOIN narrative_proposals proposal ON proposal.id = application.proposal_id
-          WHERE proposal.proposal_set_id = ?1",
-        params![ctx.proposal_set_id],
-        |row| row.get(0),
-    )?;
+    let unique_operations: BTreeSet<_> = ctx
+        .operations
+        .iter()
+        .map(|op| (&op.proposal_id, &op.revision_id))
+        .collect();
+    let unique_applications: BTreeSet<_> = ctx
+        .applications
+        .iter()
+        .map(|application| (&application.proposal_id, &application.revision_id))
+        .collect();
     anyhow::ensure!(
-        existing_application_count == 0,
-        "NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH: current Chronicle ProposalSet already contains {existing_application_count} Application row(s); only the original idempotent request may replay an atomic Apply"
+        unique_operations.len() == ctx.operations.len()
+            && unique_applications.len() == ctx.applications.len(),
+        "NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH: operation/application roster contains a duplicate Proposal revision"
     );
 
-    let mut match_by_proposal_key = load_current_chronicle_proposal_matches(
+    let match_by_proposal_key = load_current_chronicle_proposal_matches(
         conn,
         ctx.project_id,
         ctx.run_id,
         ctx.proposal_set_id,
     )?;
+    // The sealed plan and the durable ProposalSet must still name the same
+    // Proposals, whichever of them this Commit selects.
+    let durable_keys: BTreeSet<String> = conn
+        .prepare("SELECT proposal_key FROM narrative_proposals WHERE proposal_set_id = ?1")?
+        .query_map(params![ctx.proposal_set_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    anyhow::ensure!(
+        durable_keys.len() == match_by_proposal_key.len()
+            && durable_keys
+                .iter()
+                .all(|key| match_by_proposal_key.contains_key(key)),
+        "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: sealed plan match roster differs from the durable ProposalSet"
+    );
+    // Per-proposal Apply can create one of two Proposals that share an eventId,
+    // and the relation index would then attach that Event to both. Only a
+    // selected Proposal matters. TEXT matches how the index joins `events.id`,
+    // and a NULL (no eventId) never equals another.
+    let sharing_event_id: BTreeSet<String> = conn
+        .prepare(
+            "WITH named AS (
+                SELECT proposal.id AS proposal_id,
+                       CAST(CASE WHEN json_valid(revision.payload_json)
+                                 THEN json_extract(revision.payload_json, '$.eventId')
+                            END AS TEXT) AS named_event
+                  FROM narrative_proposals proposal
+                  JOIN narrative_proposal_revisions revision
+                    ON revision.id = proposal.current_revision_id
+                 WHERE proposal.proposal_set_id = ?1)
+             SELECT proposal_id FROM named
+              WHERE named_event IN (SELECT named_event FROM named
+                                     GROUP BY named_event HAVING COUNT(*) > 1)",
+        )?
+        .query_map(params![ctx.proposal_set_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut statement = conn.prepare(
-        "SELECT proposal.id, proposal.proposal_key, proposal.status,
-                proposal.current_revision_id,
-                (SELECT decision.decision
-                   FROM narrative_proposal_decisions decision
-                  WHERE decision.proposal_id = proposal.id
-                    AND decision.revision_id = proposal.current_revision_id
-                  ORDER BY decision.rowid DESC
-                  LIMIT 1) AS current_decision,
-                (SELECT decision.decision_json
-                   FROM narrative_proposal_decisions decision
-                  WHERE decision.proposal_id = proposal.id
-                    AND decision.revision_id = proposal.current_revision_id
-                  ORDER BY decision.rowid DESC
-                  LIMIT 1) AS current_decision_json
+        "SELECT proposal.proposal_key, proposal.status, decision.decision, decision.decision_json,
+                decision.actor_kind
            FROM narrative_proposals proposal
-          WHERE proposal.proposal_set_id = ?1
-          ORDER BY proposal.id ASC",
+           LEFT JOIN narrative_proposal_decisions decision ON decision.rowid = (
+                SELECT current_decision.rowid
+                  FROM narrative_proposal_decisions current_decision
+                 WHERE current_decision.proposal_id = proposal.id
+                   AND current_decision.revision_id = proposal.current_revision_id
+                 ORDER BY current_decision.rowid DESC
+                 LIMIT 1
+           )
+          WHERE proposal.id = ?1 AND proposal.proposal_set_id = ?2
+            AND proposal.current_revision_id = ?3",
     )?;
-    let proposals = statement
-        .query_map(params![ctx.proposal_set_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut expected_approved = Vec::new();
+    let live_titles = LiveChronicleTitles::load(conn, ctx.project_id)?;
     // Snapshot/catalog verification is O(snapshotBytes). Cache one verified
-    // transaction-local authority and reuse it for every terminal Proposal;
-    // per-Proposal work below remains a current-revision row lookup + raw
-    // title comparison.
+    // transaction-local authority and reuse it for every selected Proposal.
     let mut revision_review_authority = None;
-    for (
-        proposal_id,
-        proposal_key,
-        status,
-        current_revision_id,
-        current_decision,
-        current_decision_json,
-    ) in proposals
-    {
-        let plan_authority = match_by_proposal_key.remove(&proposal_key).ok_or_else(|| {
+    for op in ctx.operations {
+        let proposal_id = &op.proposal_id;
+        let revision_id = &op.revision_id;
+        let (proposal_key, status, current_decision, current_decision_json, actor_kind): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = statement
+            .query_row(params![proposal_id, ctx.proposal_set_id, revision_id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })
+            .optional()?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "NEX_PROPOSAL_REVISION_MISMATCH: proposal '{proposal_id}' does not own current revision '{revision_id}' in the ProposalSet"
+                )
+            })?;
+        anyhow::ensure!(
+            status == "approved" && current_decision.as_deref() == Some("approved"),
+            "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: Proposal '{proposal_id}' has status '{status}' and requires a matching current-revision approval"
+        );
+        let plan_authority = match_by_proposal_key.get(&proposal_key).ok_or_else(|| {
             anyhow::anyhow!(
                 "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: Proposal '{proposal_id}' has no sealed plan match metadata"
             )
@@ -2651,130 +2663,44 @@ fn validate_current_chronicle_apply_coverage(
             .as_ref()
             .and_then(|value| value.get("probableDuplicateChoice"))
             .and_then(Value::as_str);
-        let decision_matches_status = current_decision.as_deref() == Some(status.as_str());
-        match status.as_str() {
-            "approved" => {
-                anyhow::ensure!(
-                    decision_matches_status,
-                    "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: approved Proposal '{proposal_id}' has no matching current-revision Decision"
-                );
-                let revision_id = current_revision_id.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: approved Proposal '{proposal_id}' has no current revision"
-                    )
-                })?;
-                if revision_review_authority.is_none() {
-                    revision_review_authority =
-                        Some(load_verified_chronicle_revision_review_authority(
-                            conn,
-                            ctx.project_id,
-                            ctx.run_id,
-                        )?);
-                }
-                let revision_review_authority = revision_review_authority.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "NEX_CHRONICLE_REVISION_REVIEW_AUTHORITY_MISSING: verified Snapshot/catalog authority was not retained"
-                    )
-                })?;
-                let requires_probable_duplicate_choice = match_status == "probable-duplicate"
-                    || current_chronicle_revision_requires_probable_duplicate_review(
-                        conn,
-                        revision_review_authority,
-                        ctx.proposal_set_id,
-                        &proposal_id,
-                        revision_id,
-                        &plan_authority.planned_title,
-                    )?;
-                anyhow::ensure!(
-                    !requires_probable_duplicate_choice
-                        || probable_duplicate_choice == Some("create-as-new"),
-                    "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: current-revision probable-duplicate Proposal '{proposal_id}' requires decisionJson.probableDuplicateChoice='create-as-new' before approval"
-                );
-                expected_approved.push((proposal_id, revision_id.to_string()));
-            }
-            "rejected" => {
-                let revision_id = current_revision_id.as_deref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: rejected Proposal '{proposal_id}' has no current revision"
-                    )
-                })?;
-                anyhow::ensure!(
-                    decision_matches_status,
-                    "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: rejected Proposal '{proposal_id}' has no matching current-revision Decision"
-                );
-                if revision_review_authority.is_none() {
-                    revision_review_authority =
-                        Some(load_verified_chronicle_revision_review_authority(
-                            conn,
-                            ctx.project_id,
-                            ctx.run_id,
-                        )?);
-                }
-                let revision_review_authority = revision_review_authority.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "NEX_CHRONICLE_REVISION_REVIEW_AUTHORITY_MISSING: verified Snapshot/catalog authority was not retained"
-                    )
-                })?;
-                let requires_probable_duplicate_choice = match_status == "probable-duplicate"
-                    || current_chronicle_revision_requires_probable_duplicate_review(
-                        conn,
-                        revision_review_authority,
-                        ctx.proposal_set_id,
-                        &proposal_id,
-                        revision_id,
-                        &plan_authority.planned_title,
-                    )?;
-                anyhow::ensure!(
-                    !requires_probable_duplicate_choice
-                        || probable_duplicate_choice == Some("skip-as-same"),
-                    "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: rejected current-revision probable-duplicate Proposal '{proposal_id}' requires decisionJson.probableDuplicateChoice='skip-as-same'"
-                );
-            }
-            "unreviewed" | "held" | "deferred" => anyhow::bail!(
-                "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: Proposal '{proposal_id}' remains '{status}'"
-            ),
-            other => anyhow::bail!(
-                "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: Proposal '{proposal_id}' has unsupported status '{other}'"
-            ),
+        if revision_review_authority.is_none() {
+            revision_review_authority = Some(load_verified_chronicle_revision_review_authority(
+                conn,
+                ctx.project_id,
+                ctx.run_id,
+            )?);
         }
-    }
-    anyhow::ensure!(
-        match_by_proposal_key.is_empty(),
-        "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: sealed plan match roster contains a Proposal absent from the durable ProposalSet"
-    );
-
-    let operation_roster: Vec<(String, String)> = ctx
-        .operations
-        .iter()
-        .map(|operation| (operation.proposal_id.clone(), operation.revision_id.clone()))
-        .collect();
-    let application_roster: Vec<(String, String)> = ctx
-        .applications
-        .iter()
-        .map(|application| {
-            (
-                application.proposal_id.clone(),
-                application.revision_id.clone(),
+        let revision_review_authority = revision_review_authority.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "NEX_CHRONICLE_REVISION_REVIEW_AUTHORITY_MISSING: verified Snapshot/catalog authority was not retained"
             )
-        })
-        .collect();
-    let unique_operations: BTreeSet<_> = operation_roster.iter().cloned().collect();
-    let unique_applications: BTreeSet<_> = application_roster.iter().cloned().collect();
-    anyhow::ensure!(
-        unique_operations.len() == operation_roster.len()
-            && unique_applications.len() == application_roster.len(),
-        "NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH: operation/application roster contains a duplicate Proposal revision"
-    );
-
-    expected_approved.sort();
-    let mut actual_operations = operation_roster;
-    actual_operations.sort();
-    let mut actual_applications = application_roster;
-    actual_applications.sort();
-    anyhow::ensure!(
-        actual_operations == expected_approved && actual_applications == expected_approved,
-        "NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH: operation/application roster does not exactly cover every approved current Proposal revision"
-    );
+        })?;
+        let requires_probable_duplicate_choice = match_status == "probable-duplicate"
+            || current_chronicle_revision_requires_probable_duplicate_review(
+                conn,
+                revision_review_authority,
+                ctx.proposal_set_id,
+                proposal_id,
+                revision_id,
+                &plan_authority.planned_title,
+            )?;
+        anyhow::ensure!(
+            !requires_probable_duplicate_choice || probable_duplicate_choice == Some("create-as-new"),
+            "NEX_CHRONICLE_APPLY_REVIEW_INCOMPLETE: current-revision probable-duplicate Proposal '{proposal_id}' requires decisionJson.probableDuplicateChoice='create-as-new' before approval"
+        );
+        ensure_proposal_not_applied(conn, proposal_id)?;
+        anyhow::ensure!(
+            !sharing_event_id.contains(proposal_id),
+            "NEX_CHRONICLE_PLAN_PROPOSAL_SET_INCONSISTENT: Proposal '{proposal_id}' shares its eventId with another Proposal of the ProposalSet"
+        );
+        live_titles.validate_duplicate_review(
+            conn,
+            proposal_id,
+            revision_id,
+            actor_kind.as_deref() == Some("human")
+                && probable_duplicate_choice == Some("create-as-new"),
+        )?;
+    }
     Ok(())
 }
 

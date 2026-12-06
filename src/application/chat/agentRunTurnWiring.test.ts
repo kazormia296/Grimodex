@@ -1,12 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { parseAgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
+import { checkpointAgentRun } from "@/lib/agentRunCheckpointApi";
 import { notifyAgentRun } from "@/lib/agentRunNotifyApi";
+import type { QuestionCut } from "./agentRunCheckpointSend";
 import {
   createTurnAgentRun,
   createTurnAgentRunFactory,
 } from "./agentRunTurnWiring";
 
+vi.mock("@/lib/agentRunCheckpointApi", () => ({ checkpointAgentRun: vi.fn() }));
 vi.mock("@/lib/agentRunNotifyApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/agentRunNotifyApi")>()),
   notifyAgentRun: vi.fn(),
@@ -39,8 +42,23 @@ const turn = {
   commandInstruction: "  命令\n",
   workspacePath: "/workspace",
 };
+const checkpoint = vi.mocked(checkpointAgentRun);
+const emptyExposure = { items: [], unrecorded: false };
+const injectionCut = { kind: "injection", ...emptyExposure } as const;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 describe("AgentRun のターン配線", () => {
+  beforeEach(() => {
+    checkpoint.mockReset();
+  });
+
   it("製品の旗が閉じていれば開始入力を読まず通知もしない", () => {
     const readPreflight = vi.fn(() => preflight);
     const input = Object.defineProperty({ ...turn }, "preflight", {
@@ -169,5 +187,130 @@ describe("AgentRun のターン配線", () => {
     for (const [request] of notify.mock.calls) {
       expect(parseAgentRunNotifyRequest(request).ok).toBe(true);
     }
+  });
+
+  it("開始の記録後に注入を一度だけ送り、後続の切れ目が続く", async () => {
+    const startReply = deferred<"recorded">();
+    const notify = vi.fn(() => startReply.promise);
+    const run = createTurnAgentRunFactory(notify)(turn)!;
+    const exposure = {
+      items: [
+        {
+          entryId: "codex",
+          entryVersion: 1,
+          appliedPhases: [],
+          released: true,
+        },
+      ],
+      unrecorded: true,
+    };
+    const question: QuestionCut = {
+      kind: "question",
+      toolUseId: "ask",
+      spec: {
+        questions: [
+          { question: "質問", kind: "text", options: [], allowFreeText: true },
+        ],
+      },
+    };
+    run.captureInjection(exposure);
+    const startAgentRun = run.startFor(37_000, 16);
+    const started = startAgentRun();
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+    expect(run.recorded()).toBe(false);
+    expect(checkpoint).not.toHaveBeenCalled();
+    startReply.resolve("recorded");
+    await started;
+    expect(run.recorded()).toBe(true);
+    run.checkpoint(question);
+    await startAgentRun();
+    await startAgentRun();
+    await run.closed("project_switch");
+    expect(checkpoint.mock.calls.map(([request]) => request.cut)).toEqual([
+      { kind: "injection", ...exposure },
+      question,
+    ]);
+  });
+
+  it("空の注入記録も送り、返事が来る前に最初の開始が解決する", async () => {
+    const sent = deferred<void>();
+    checkpoint.mockReturnValue(sent.promise);
+    const run = createTurnAgentRunFactory(async () => "recorded")(turn)!;
+    run.captureInjection(emptyExposure);
+    const finished = vi.fn();
+    const started = run.startFor(37_000, 16)().then(finished);
+    try {
+      await vi.waitFor(() => expect(checkpoint).toHaveBeenCalledOnce());
+      expect(finished).toHaveBeenCalledOnce();
+      expect(checkpoint).toHaveBeenCalledWith({
+        operationId: turn.operationId,
+        projectId: turn.projectId,
+        expectedWorkspacePath: turn.workspacePath,
+        cut: injectionCut,
+      });
+    } finally {
+      sent.resolve();
+      await started;
+      await run.closed("project_switch");
+    }
+  });
+
+  it.each([
+    ["開始が未記録", "unrecorded", emptyExposure],
+    ["捕捉した値が無い", "recorded", undefined],
+  ] as const)("%s ときは注入を送らない", async (_, reply, exposure) => {
+    const run = createTurnAgentRunFactory(async () => reply)(turn)!;
+    run.captureInjection(exposure);
+    await run.startFor(37_000, 16)();
+    await run.closed("project_switch");
+    expect(checkpoint).not.toHaveBeenCalled();
+  });
+
+  it("開始が時間切れなら、後から記録の返事が来ても注入を送らない", async () => {
+    vi.useFakeTimers();
+    try {
+      const startReply = deferred<"recorded">();
+      const notify = vi
+        .fn<typeof notifyAgentRun>()
+        .mockReturnValueOnce(startReply.promise)
+        .mockResolvedValue("recorded");
+      const run = createTurnAgentRunFactory(notify)(turn)!;
+      run.captureInjection(emptyExposure);
+      const started = run.startFor(37_000, 16)();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await started;
+      expect(run.recorded()).toBe(false);
+      startReply.resolve("recorded");
+      await run.closed("project_switch");
+      expect(checkpoint).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("開始が解決する前に終端を呼んだ回は注入を送らない", async () => {
+    const startReply = deferred<"recorded">();
+    const run = createTurnAgentRunFactory(() => startReply.promise)(turn)!;
+    run.captureInjection(emptyExposure);
+    const started = run.startFor(37_000, 16)();
+    const closed = run.closed("project_switch");
+    startReply.resolve("recorded");
+    await Promise.all([started, closed]);
+    expect(run.recorded()).toBe(true);
+    expect(checkpoint).not.toHaveBeenCalled();
+  });
+
+  it("引き継いだ回は注入の切れ目を受けても送らない", async () => {
+    const forTurn = createTurnAgentRunFactory(async () => "recorded");
+    const adopted = forTurn.adopt({
+      operationId: turn.operationId,
+      projectId: turn.projectId,
+      chatSessionId: turn.chatSessionId,
+      assistantMessageId: preflight.assistantMsg.id,
+      expectedWorkspacePath: turn.workspacePath,
+    });
+    adopted.checkpoint(injectionCut);
+    await adopted.closed("project_switch");
+    expect(checkpoint).not.toHaveBeenCalled();
   });
 });

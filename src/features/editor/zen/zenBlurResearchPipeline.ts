@@ -761,9 +761,26 @@ vec2 zenRoundedRectOutwardNormal(
       scaledCornerVector *
       inversesqrt(dot(scaledCornerVector, scaledCornerVector));
   }
-  return distanceFromStraightEdges.x > distanceFromStraightEdges.y
-    ? vec2(pointSign.x, 0.0)
-    : vec2(0.0, pointSign.y);
+  // Inside the inner rectangle the nearest edge changes along the diagonal.
+  // Picking one axis there flips the normal across a 45 degree line, which
+  // shows up as a seam in the refraction at every rounded corner. Weight each
+  // axis by its distance to the *other* edge instead: the weight of an edge
+  // normal vanishes exactly on the opposite edge's line, so this still equals
+  // the picked axis normal on the boundary of the corner arc zone, but turns
+  // continuously (through the diagonal) in between.
+  vec2 distanceToEdge = max(-distanceFromStraightEdges, vec2(0.0));
+  float edgeScale = max(distanceToEdge.x, distanceToEdge.y);
+  if (edgeScale <= 0.0001) {
+    return distanceFromStraightEdges.x > distanceFromStraightEdges.y
+      ? vec2(pointSign.x, 0.0)
+      : vec2(0.0, pointSign.y);
+  }
+  vec2 edgeRatio = distanceToEdge / edgeScale;
+  vec2 axisWeight = vec2(
+    edgeRatio.y * edgeRatio.y,
+    edgeRatio.x * edgeRatio.x
+  );
+  return pointSign * axisWeight * inversesqrt(dot(axisWeight, axisWeight));
 }
 
 vec2 zenGlassRegion(
@@ -808,9 +825,17 @@ vec2 zenGlassRegion(
       u_zenGlassEnabled >= 0.5 &&
       u_zenGlassRefraction > 0.00001
     ) {
+      // Facing edges must never both refract the same pixel. The outward
+      // normal flips across the medial axis, so any refraction left there
+      // becomes a visible seam on a thin Stripe. Cap the depth at the
+      // half-thickness so the displacement reaches zero (with zero slope)
+      // exactly on the axis instead of jumping across it.
       refractionDepth = min(
-        48.0 * max(u_pixelRatio, 0.0001),
-        max(size.x, size.y) * 0.25
+        min(
+          48.0 * max(u_pixelRatio, 0.0001),
+          max(size.x, size.y) * 0.25
+        ),
+        min(halfSize.x, halfSize.y)
       );
       interiorRequiredDepth = max(
         interiorRequiredDepth,
@@ -858,8 +883,18 @@ vec2 zenGlassRegion(
     max(0.75, 1.5 * u_pixelRatio),
     insideDistance
   );
+  // The outward normal turns through 90 degrees around the centre of each
+  // corner arc, so its direction is undefined at that one point. Let the
+  // displacement reach zero there (over 8 px, so the fade itself stays a
+  // gentle slope); otherwise neighbouring pixels sample positions several
+  // pixels apart and leave a visible speck.
+  float cornerFade = smoothstep(
+    0.0,
+    max(1.0, 8.0 * u_pixelRatio),
+    length(abs(point) - max(halfSize - vec2(radius), vec2(0.0)))
+  );
   float displacement =
-    distortion * u_zenGlassRefraction * u_pixelRatio * boundaryFade;
+    distortion * u_zenGlassRefraction * u_pixelRatio * boundaryFade * cornerFade;
   displacement = min(displacement, max(0.75, insideDistance * 0.5));
   return -outwardNormal * displacement;
 }

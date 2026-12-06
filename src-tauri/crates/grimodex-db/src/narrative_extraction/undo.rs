@@ -1,5 +1,7 @@
 //! Atomic undo / redo for narrative apply commits (Chronicle + Codex).
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
@@ -10,6 +12,7 @@ use super::change_feed::{
     events_from_journal_entities, journal_op_kind_is_bind, transaction_id_for_source_event,
     AppendNarrativeChangeTransactionInput, NarrativeChangeCauseKind, NarrativeChangeOrigin,
 };
+use super::chronicle_duplicate_recheck::LiveChronicleTitles;
 use super::codex_undo::{
     delete_codex_relation_checked, ensure_patch_pre_redo_matches_before,
     reapply_codex_entry_create_snapshot, reapply_codex_relation_snapshot,
@@ -34,7 +37,7 @@ use super::plot_thread_undo::{
     reapply_plot_thread_create_snapshot, restore_plot_thread_patch, undo_created_plot_branch,
     undo_created_plot_marker, undo_created_plot_thread,
 };
-use super::repository::validate_current_chronicle_live_catalog;
+use super::repository::current_chronicle_run_spec_for_run;
 use super::semantic_bindings::collect_semantic_binding_snapshot;
 use super::temporal_projections::collect_projection_snapshot;
 use super::task_leases::with_immediate_transaction;
@@ -431,25 +434,15 @@ fn mutate_commit(
                         commit.status
                     );
 
-                    // Undo removes Event creates made by the original
-                    // Chronicle Apply, so an unchanged workspace is once
-                    // again byte-identical to the Run's sealed match catalog.
-                    // Recheck that catalog under this Redo transaction before
-                    // restoring any journal entity. This blocks a different-id
-                    // duplicate added after Undo while preserving a legitimate
-                    // Redo of the original Event.
-                    if let Some(run_id) = commit.run_id.as_deref() {
-                        validate_current_chronicle_live_catalog(
-                            conn,
-                            &payload.project_id,
-                            run_id,
-                        )?;
-                    }
-
                     // Preflight: current state must still match the post-Undo expectation
                     // before we re-apply after-snapshots (especially patch summary/aliases).
                     for entity in &entities {
                         preflight_redo_entity(conn, &payload.project_id, entity)?;
+                    }
+                    if let Some(run_id) = commit.run_id.as_deref() {
+                        if current_chronicle_run_spec_for_run(conn, &payload.project_id, run_id)? {
+                            preflight_chronicle_redo_events(conn, &payload.project_id, &entities)?;
+                        }
                     }
 
                     let mut restored = Vec::new();
@@ -1396,6 +1389,52 @@ fn preflight_undo_entity(
             )?;
         }
         other => anyhow::bail!("unsupported journal entity kind '{other}'"),
+    }
+    Ok(())
+}
+
+fn preflight_chronicle_redo_events(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entities: &[Value],
+) -> anyhow::Result<()> {
+    let events: Vec<_> = entities
+        .iter()
+        .filter(|entity| entity["entityKind"].as_str() == Some("event"))
+        .collect();
+    if events.is_empty() {
+        return Ok(());
+    }
+    let mut titles = LiveChronicleTitles::default();
+    let mut ordinals = HashSet::new();
+    let mut statement = conn.prepare("SELECT title, ordinal FROM events WHERE project_id = ?1")?;
+    let mut rows = statement.query([project_id])?;
+    while let Some(row) = rows.next()? {
+        titles.insert(&row.get::<_, String>(0)?);
+        ordinals.insert(row.get::<_, String>(1)?);
+    }
+
+    // Match the defaults in apply_event_snapshot.
+    for entity in &events {
+        let title = entity["snapshot"]["eventData"]["title"]
+            .as_str()
+            .unwrap_or("");
+        anyhow::ensure!(
+            !titles.contains(title),
+            "NEX_CHRONICLE_REDO_DUPLICATE_EVENT: event '{}' matches a live title",
+            entity_id(entity)?
+        );
+    }
+    // The preceding per-entity preflight already ruled out the same ID.
+    for entity in events {
+        let ordinal = entity["snapshot"]["eventData"]["ordinal"]
+            .as_str()
+            .unwrap_or("a0");
+        anyhow::ensure!(
+            !ordinals.contains(ordinal),
+            "NEX_ORDER_NEIGHBOR_CHANGED: event '{}' has an occupied ordinal",
+            entity_id(entity)?
+        );
     }
     Ok(())
 }

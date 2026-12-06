@@ -29,6 +29,12 @@ export interface ExternalEditConflict {
   entityId: string | null;
 }
 
+/** 詳細欄だけの下書きの衝突（`detailDraftKey`）か。 */
+export function isDraftConflict(conflict: ExternalEditConflict): boolean {
+  const key = conflict.documentKey;
+  return !!key && "draftOnly" in key && key.draftOnly === true;
+}
+
 interface ExternalWriteState {
   conflicts: ExternalEditConflict[];
   /** sceneId → monotonic nonce; EditorPane watches to reload clean buffers. */
@@ -57,6 +63,7 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
     registerExternalEditConflict(key, {
       documentId: conflict.documentKey?.id ?? conflict.sceneId,
       documentKind: conflict.documentKey?.kind ?? null,
+      ...(isDraftConflict(conflict) && { detailOnly: true }),
     });
   },
 

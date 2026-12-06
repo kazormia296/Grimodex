@@ -80,11 +80,25 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureOutputTruncationTranslations(),
   },
   {
+    file: "features/codex/identityCorrection/learnedRulesTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/codex/identityCorrection/learnedRulesTranslations")
+      ).ensureLearnedRulesTranslations(),
+  },
+  {
     file: "application/lifecycle/chatStopConfirmTranslations.ts",
     install: async () =>
       (
         await import("@/application/lifecycle/chatStopConfirmTranslations")
       ).ensureChatStopConfirmTranslations(),
+  },
+  {
+    file: "features/chat/components/agentApproval/agentApprovalTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chat/components/agentApproval/agentApprovalTranslations")
+      ).ensureAgentApprovalTranslations(),
   },
 ];
 

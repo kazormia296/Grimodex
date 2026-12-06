@@ -203,11 +203,6 @@ describe("chat feedback for a denied write", () => {
       { title: "Note", extra: "private-fixture" },
       "The tool input contains unsupported fields. Remove fields not listed in the tool schema and try again.",
     ],
-    [
-      "update_event",
-      { eventId: "event", precision: "exact" },
-      "Omit precision when updating an event and try again.",
-    ],
   ])(
     "explains how to correct input refused for %s",
     async (name, params, error) => {

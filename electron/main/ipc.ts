@@ -25,6 +25,10 @@ import {
   isNir1LocalGenerationCommand,
   toErrorString,
 } from "../shared/ipcContract.js";
+import {
+  dispatchAgentApprovalInvoke,
+  type AgentApprovalIpcWiring,
+} from "./agentApprovalIpc.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
@@ -52,6 +56,10 @@ import {
   buildShellCommandHandlers,
   registerShellBridgeHandlers,
 } from "./shellCommands.js";
+import type {
+  MainWorkspaceSwitch,
+  PanelWorkspaceFollow,
+} from "./panelWorkspaceFollow.js";
 import {
   focusPanelWindow,
   hasPanelWindow,
@@ -2050,6 +2058,9 @@ export function registerIpcRouter(
     win: BrowserWindow,
     ...args: Parameters<ConfirmBackgroundMemory>
   ) => Promise<boolean>,
+  /** DR-JF-14: panel windows ride the main window's workspace. */
+  panelWorkspace?: PanelWorkspaceFollow,
+  agentApprovalWiring?: AgentApprovalIpcWiring,
 ): void {
   const agentLedgerSettle = legacyRunRecording.enabled
     ? createAgentLedgerSettle(
@@ -2166,6 +2177,14 @@ export function registerIpcRouter(
           agentRunResumeDeps,
         );
         if (agentRunInvoke) return agentRunInvoke;
+        const agentApprovalInvoke = dispatchAgentApprovalInvoke(
+          cmd,
+          args,
+          event,
+          agentApprovalWiring,
+          profileEgress,
+        );
+        if (agentApprovalInvoke) return agentApprovalInvoke;
         if (
           cmd === "capture_current_chat_input" &&
           event.sender.isDestroyed()
@@ -2298,6 +2317,19 @@ export function registerIpcRouter(
         } catch (error) {
           if (ledger) await ledger.failBeforeDispatch();
           return { ok: false, error: toErrorString(error) };
+        }
+        // DR-JF-14: a panel window never switches the workspace itself. Main
+        // answers it before any lease, capture or lifecycle observation.
+        if (panelWorkspace && WORKSPACE_SWITCH_COMMANDS.has(cmd)) {
+          const answer = await panelWorkspace.answerPanel(
+            cmd,
+            dispatchArgs,
+            win,
+          );
+          if (answer) {
+            if (ledger) await ledger.failBeforeDispatch();
+            return answer;
+          }
         }
         // `own-data-read` (K3/2): Main's own classification of a generic DB
         // statement travels to Native as a non-enumerable, symbol-keyed
@@ -2432,6 +2464,7 @@ export function registerIpcRouter(
         };
         let envelope: Envelope;
         let manualMaintenanceAttemptId: string | null = null;
+        let mainSwitch: MainWorkspaceSwitch | undefined;
         try {
           if (WORKSPACE_SWITCH_COMMANDS.has(cmd)) {
             const requestedWorkspacePath =
@@ -2448,6 +2481,9 @@ export function registerIpcRouter(
                 "invalid args `path` for command `open_workspace`: expected a non-empty path",
               );
             }
+            // Before any lease: a panel may be saving, or asking the user.
+            if (panelWorkspace)
+              mainSwitch = await panelWorkspace.beginMainSwitch();
             const acquired: Array<
               | NarrativeMaintenanceQuiesceLease
               | NarrativeFreshnessQuiesceLease
@@ -2689,17 +2725,31 @@ export function registerIpcRouter(
             profileEgress?.observeWorkspaceLifecycleResult?.(envelope.value);
           }
         } finally {
-          if (agentRunSwitch) {
-            const { command, before, readSnapshot } = agentRunSwitch;
-            const outcome = await classifyWorkspaceSwitchOutcome({
-              command,
-              envelope,
-              before,
-              readSnapshot,
-            });
-            await agentRunSwitch.settle(outcome, command);
+          try {
+            if (agentRunSwitch) {
+              const { command, before, readSnapshot } = agentRunSwitch;
+              const outcome = await classifyWorkspaceSwitchOutcome({
+                command,
+                envelope,
+                before,
+                readSnapshot,
+              });
+              await agentRunSwitch.settle(outcome, command);
+            }
+          } finally {
+            // After the profile gate has seen the result: reopened panels use
+            // it. A skipped settle would leave panel opens waiting forever.
+            if (mainSwitch)
+              await mainSwitch.settle({
+                command: cmd,
+                path: "path" in dispatchArgs ? dispatchArgs.path : undefined,
+                envelope,
+              });
           }
         }
+        // DR-JF-14: panels held until a new workspace is trusted reopen now.
+        if (panelWorkspace && cmd === "save_global_settings" && envelope.ok)
+          await panelWorkspace.afterSettingsSaved();
         if (
           manualMaintenanceAttemptId !== null &&
           typeof narrativeMaintenance?.cancelNarrativeMaintenanceAttempt ===

@@ -2,13 +2,23 @@ import { useTranslation } from "react-i18next";
 import type { CodexEntityReviewProposal } from "./codexStructureExtractionStore";
 import { isSafeForCodexEntityBulkApprove } from "./codexStructureExtractionStore";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
-import { localizeBlockedReason } from "./extraction/blockedReasons";
+import {
+  BLOCKED_REASON_LEARNED_RULE_CHANGED,
+  localizeBlockedReason,
+} from "./extraction/blockedReasons";
+import {
+  isLearnedRuleChangeBlocked,
+  isLearnedRuleConflictShown,
+} from "./extraction/learnedRuleChange";
+import type { ProposalSceneNote } from "./extraction/proposalSceneNotes";
 
 export interface CodexEntityProposalCardProps {
   readonly proposal: CodexEntityReviewProposal;
   readonly selected?: boolean;
   /** 結び先 Entry の名前（既存への結び付けのとき）。無ければ不透明な ref を出す。 */
   readonly targetName?: string;
+  /** 同じ名前の提案が複数ある時の、場面の注記（一覧の行で見分けるため）。 */
+  readonly sceneNote?: ProposalSceneNote;
   readonly onSelect?: () => void;
   readonly onDecide?: (
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
@@ -17,6 +27,13 @@ export interface CodexEntityProposalCardProps {
 
 function statusGlyph(proposal: CodexEntityReviewProposal): string {
   if (proposal.applicability === "blocked") return "⊘";
+  // 覚えた規則が変わった提案は、作者が拒否・保留した後はその判断の印を出す。
+  if (
+    isLearnedRuleChangeBlocked(proposal) &&
+    proposal.status === "unreviewed"
+  ) {
+    return "⊘";
+  }
   if (proposal.status === "approved") return "☑";
   if (proposal.status === "rejected") return "☒";
   if (proposal.status === "deferred" || proposal.status === "held") return "…";
@@ -45,13 +62,17 @@ export function CodexEntityProposalCard({
   proposal,
   selected = false,
   targetName,
+  sceneNote,
   onSelect,
   onDecide,
 }: CodexEntityProposalCardProps) {
   const { t } = useTranslation();
   const blocked = proposal.applicability === "blocked";
   const applied = Boolean(proposal.application);
+  const ruleChanged = isLearnedRuleChangeBlocked(proposal);
+  const ruleConflict = isLearnedRuleConflictShown(proposal);
   const safeHint =
+    !ruleChanged &&
     !blocked &&
     !applied &&
     proposal.status === "unreviewed" &&
@@ -86,10 +107,41 @@ export function CodexEntityProposalCard({
               t("codex.structureReview.entityCard.unresolved"),
             )}
           </span>
+          {sceneNote && (
+            <span
+              className="block truncate text-[10px] text-muted-foreground"
+              data-testid="codex-entity-scene-note"
+            >
+              {sceneNote.more > 0
+                ? t("codex.structureReview.entityCard.sceneMore", {
+                    title: sceneNote.title,
+                    count: sceneNote.more,
+                  })
+                : t("codex.structureReview.entityCard.sceneOne", {
+                    title: sceneNote.title,
+                  })}
+            </span>
+          )}
           {blocked && (
             <span className="block text-[10px] text-amber-700 dark:text-amber-400">
               {localizeBlockedReason(proposal.blockedReason, t) ??
                 t("codex.structureReview.entityCard.needsResolution")}
+            </span>
+          )}
+          {ruleChanged && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-rule-changed-note"
+            >
+              {localizeBlockedReason(BLOCKED_REASON_LEARNED_RULE_CHANGED, t)}
+            </span>
+          )}
+          {ruleConflict && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-rule-conflict-note"
+            >
+              {t("codex.structureReview.entityCard.ruleConflict")}
             </span>
           )}
           {applied && (
@@ -130,7 +182,7 @@ export function CodexEntityProposalCard({
           <button
             type="button"
             className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-            disabled={proposal.status === "approved"}
+            disabled={ruleChanged || proposal.status === "approved"}
             onClick={() => onDecide?.("approved")}
           >
             {t("codex.structureReview.entityCard.approve")}

@@ -1,3 +1,5 @@
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
 import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type {
   CodexContextEntry,
@@ -102,6 +104,7 @@ import {
 } from "./codexContextIndex";
 
 export interface SceneContextSourceDeps {
+  injectionExposure?: InjectionExposureEvidence;
   listCodexEntries: (projectId: string) => Promise<CodexContextEntry[]>;
   listCodexContextMetadata: (
     projectId: string,
@@ -190,6 +193,7 @@ export interface SceneContextSourceDeps {
   loadMapBoardMarkdown: (
     request: SceneTurnContextRequest,
     entries: CodexNameLookupEntry[],
+    exposure?: InjectionExposureEvidence,
   ) => Promise<string | undefined>;
   buildChronicleSnapshot: (input: {
     request: SceneTurnContextRequest;
@@ -197,6 +201,7 @@ export interface SceneContextSourceDeps {
     codexNames: Map<string, string>;
     sceneCodexIds: string[];
     mentionedCodexIds: string[];
+    exposure?: InjectionExposureEvidence;
   }) => Promise<string | undefined>;
   buildPlotThreadScenes: (
     projectId: string,
@@ -422,6 +427,9 @@ async function enrichWithCustomDetails<T extends CodexContext>(
     }
     if (!value.trim()) continue;
     const values = byEntry.get(detail.entryId) ?? [];
+    if (AGENT_RUN_NOTIFY_ENABLED && detail.fieldType === "codex_reference") {
+      deps.injectionExposure?.referenceDetails.add(detail.entryId);
+    }
     values.push({ fieldName: detail.fieldName, value });
     byEntry.set(detail.entryId, values);
   }
@@ -440,6 +448,7 @@ function buildChildrenContextForEntry(
     string,
     { summary: string | null; content: string; contextMode: string }
   >,
+  exposure?: InjectionExposureEvidence,
 ): string | undefined {
   const preset = entry.childrenBudget ?? "compact";
   if (preset === "none") return undefined;
@@ -447,6 +456,8 @@ function buildChildrenContextForEntry(
   if (budget <= 0) return undefined;
   const lines: string[] = [];
   let usedTokens = 0;
+  const childIds =
+    AGENT_RUN_NOTIFY_ENABLED && exposure ? ([] as string[]) : undefined;
   for (const descendant of getDescendantsBFS(entry.id, allEntries)) {
     if (excludeIds?.has(descendant.id)) continue;
     const resolved = resolvedById?.get(descendant.id);
@@ -463,8 +474,12 @@ function buildChildrenContextForEntry(
         : `  - ${descendant.name} (${descendant.type}; id: ${descendant.id})`;
     const lineTokens = countTokens(line);
     if (usedTokens + lineTokens > budget) break;
+    if (AGENT_RUN_NOTIFY_ENABLED) childIds?.push(descendant.id);
     lines.push(line);
     usedTokens += lineTokens;
+  }
+  if (AGENT_RUN_NOTIFY_ENABLED && childIds?.length) {
+    exposure?.children.set(entry.id, childIds);
   }
   return lines.join("\n") || undefined;
 }
@@ -482,7 +497,10 @@ function stableSortEntries<T extends { id: string }>(entries: T[]): T[] {
 export async function collectSceneContext(
   request: SceneTurnContextRequest,
   deps: SceneContextSourceDeps,
+  exposure?: InjectionExposureEvidence,
 ): Promise<RequiredSceneContext> {
+  if (AGENT_RUN_NOTIFY_ENABLED && exposure)
+    deps = { ...deps, injectionExposure: exposure };
   const diagnostics: ContextDiagnostic[] = [];
   const snapshot = request.sourceSnapshot;
   const scene = {
@@ -521,12 +539,10 @@ export async function collectSceneContext(
   >;
   const contextTemporal: TemporalMetadata = { asOfSceneId: request.sceneId };
   const indexEntries = toCodexContextIndexEntries(allMetadata);
-  const { resolved: resolvedIndexById } = await resolveEntriesForContext(
-    indexEntries,
-    temporalAnchor,
-    request,
-    deps,
-  );
+  const { resolved: resolvedIndexById, phases: indexPhases } =
+    await resolveEntriesForContext(indexEntries, temporalAnchor, request, deps);
+  if (AGENT_RUN_NOTIFY_ENABLED)
+    deps.injectionExposure?.read(indexEntries, resolvedIndexById, indexPhases);
   const effectiveIndexEntries: CodexContextIndexEntry[] = indexEntries.map(
     (entry) => {
       const resolved = resolvedIndexById.get(entry.id);
@@ -835,6 +851,8 @@ export async function collectSceneContext(
       request,
       deps,
     );
+  if (AGENT_RUN_NOTIFY_ENABLED)
+    deps.injectionExposure?.read(loadedEntries, resolvedById, phasesByEntry);
   const effectiveEntries = loadedEntries.map((entry) => {
     const resolved = resolvedById.get(entry.id);
     return resolved ? materializeResolvedCodexContext(entry, resolved) : entry;
@@ -882,6 +900,7 @@ export async function collectSceneContext(
       l4Budget,
       allPinnedIds,
       resolvedById,
+      AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
     return childrenContext ? { ...context, childrenContext } : context;
   });
@@ -945,6 +964,7 @@ export async function collectSceneContext(
       l4Budget,
       automaticChildExclusions,
       resolvedById,
+      AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
     );
     const aliases = parseAliases(entry.aliases);
     const tags = parseTags(entry.tagsCache);
@@ -1137,7 +1157,12 @@ export async function collectSceneContext(
         code: "MAP_CONTEXT_UNAVAILABLE",
         message: "Map context is unavailable; continuing without it.",
       },
-      () => deps.loadMapBoardMarkdown(request, mapIdentityEligibleIndexEntries),
+      () =>
+        deps.loadMapBoardMarkdown(
+          request,
+          mapIdentityEligibleIndexEntries,
+          AGENT_RUN_NOTIFY_ENABLED ? deps.injectionExposure : undefined,
+        ),
       undefined,
     ),
   );
@@ -1157,6 +1182,9 @@ export async function collectSceneContext(
           !excludedAutoIds.has(request.activeTab.nodeId)) &&
         canIncludeResolvedCodexContext(entry.contextMode, reason)
       ) {
+        if (AGENT_RUN_NOTIFY_ENABLED && deps.injectionExposure) {
+          deps.injectionExposure.activeTabId = entry.id;
+        }
         activeTabContent = {
           type: "codex",
           title: entry.name,
@@ -1230,10 +1258,15 @@ export async function collectSceneContext(
       pendingBeatsSection = buildPendingBeatsSection({
         sceneDocJson,
         unplacedBeats: deps.getUnplacedBeats(scene.id),
-        resolveCharacterName: (id) =>
-          contextEligibleIds.has(id)
+        resolveCharacterName: (id) => {
+          const name = contextEligibleIds.has(id)
             ? (effectiveIndexById.get(id)?.name ?? null)
-            : null,
+            : null;
+          if (AGENT_RUN_NOTIFY_ENABLED && name && deps.injectionExposure) {
+            deps.injectionExposure.beatHasPov = true;
+          }
+          return name;
+        },
         currentBeatId: null,
         scenePovCharacterId: currentScene?.povCharacterId ?? null,
       });
@@ -1457,6 +1490,9 @@ export async function collectSceneContext(
         () =>
           deps.buildChronicleSnapshot({
             request,
+            ...(AGENT_RUN_NOTIFY_ENABLED
+              ? { exposure: deps.injectionExposure }
+              : {}),
             language: project?.language ?? "ja",
             codexNames: new Map(
               relationTraversalEntries.map(

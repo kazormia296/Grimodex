@@ -688,6 +688,15 @@ struct TrackedEdits {
 }
 
 impl TrackedEdits {
+    fn has_any(&self) -> bool {
+        self.canonical_name.is_some()
+            || self.summary.is_some()
+            || self.type_resolution.is_some()
+            || self.aliases.is_some()
+            || self.add_surface_alias.is_some()
+            || self.binding.is_some()
+    }
+
     fn compare(&mut self, previous: &RevisionFields, next: &RevisionFields, created_by: &str) {
         let name_changed = previous.canonical_name != next.canonical_name;
         let reset_surface_alias = name_changed
@@ -743,9 +752,10 @@ fn read_revisions(
     history: Vec<StoredRevision>,
     catalog: &Catalog,
 ) -> Option<(JudgmentKey, TrackedEdits)> {
-    let mut key = None;
+    let mut key: Option<JudgmentKey> = None;
     let mut previous: Option<RevisionFields> = None;
     let mut edits = TrackedEdits::default();
+    let mut edit_recorded = false;
     for revision in history {
         // A revision without a readable envelope drops the whole Proposal.
         let payload: ReviewPayload =
@@ -753,6 +763,20 @@ fn read_revisions(
         let fields = RevisionFields::from_payload(payload, catalog);
         if let Some(previous) = &previous {
             edits.compare(previous, &fields, &revision.created_by);
+            edit_recorded |= edits.has_any();
+            if !edit_recorded
+                && revision.revision_number > 1
+                && matches!(
+                    revision.created_by.as_str(),
+                    "identity-correction-extraction" | "identity-correction-reapply"
+                )
+            {
+                if let (Some(key), Some(binding)) =
+                    (key.as_mut(), fields.binding.clone().into_resolved())
+                {
+                    key.binding = binding;
+                }
+            }
         } else if revision.revision_number == 1 {
             key = Some(JudgmentKey {
                 surface: fields.canonical_name.clone(),

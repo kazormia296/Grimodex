@@ -21,7 +21,11 @@ import type {
   WebSearchConfig,
 } from "@/features/chat/agent/agentTypes";
 import { resolveModelCapabilities } from "@/features/chat/agent/modelLimits";
-import { countTokens } from "@/features/chat/contextBuilder";
+import {
+  allocateLayerBudgets,
+  countTokens,
+  getTokenEstimatorFamily,
+} from "@/features/chat/contextBuilder";
 import { resolveRolePathConfig } from "@/features/chat/modelRouting";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { stripToolProtocol } from "@/features/chat/toolProtocol";
@@ -302,6 +306,80 @@ export function finalizedChatTurnContextFields(
     ...(finalized.cacheDowngradeReason === "budget"
       ? { cacheInvalidatedReason: "budget" as const }
       : {}),
+  };
+}
+
+export function resolveConversationTurnModelAndBudget(input: {
+  useAiSettingsStore: typeof useAiSettingsStore;
+  resolveRolePathConfig: typeof resolveRolePathConfig;
+  getChatApiVariant: typeof getChatApiVariant;
+  turnRoute: ResolvedChatTurnRoute | null;
+  xprov: ReturnType<typeof getCrossProviderChatOverride>;
+}) {
+  const {
+    useAiSettingsStore,
+    resolveRolePathConfig,
+    getChatApiVariant,
+    turnRoute,
+    xprov,
+  } = input;
+  const aiSettings = useAiSettingsStore.getState().settings;
+  // チャットパネルで一時選択したモデル(あれば)。role 未設定時に既定より優先する。
+  const chatModelOverride = useAiSettingsStore.getState().chatModelOverride;
+  // conversation ロールの override を実モデルとして解決し、API variant / コンテキスト
+  // 予算 / thinking パラメータ / 記録を実モデルから導出する（transport に渡す
+  // override と一致。未設定なら既定モデル = byte-identical）。
+  // conversation ロールの横断割り当て（別プロバイダ/別エンドポイント）。provider
+  // 未設定なら従来どおり model のみ（active provider）。composer の一時 override
+  // (xprov) が最優先。
+  const convRole = resolveRolePathConfig(
+    "chat_stream_non_agent",
+    undefined,
+    aiSettings?.provider,
+  );
+  const chatModel =
+    turnRoute?.model ??
+    (xprov
+      ? xprov.model
+      : (convRole?.model ?? chatModelOverride ?? aiSettings?.model ?? ""));
+  const chatProvider =
+    turnRoute?.provider ??
+    xprov?.provider ??
+    convRole?.provider ??
+    aiSettings?.provider ??
+    "unknown";
+  const chatUsageRoute = turnRoute ? snapshotInputTokenRoute(turnRoute) : null;
+  const tokenEstimatorFamily = getTokenEstimatorFamily();
+  const chatApiVariant = turnRoute
+    ? turnRoute.apiVariant
+    : xprov
+      ? xprov.variant
+      : convRole?.provider
+        ? convRole.variant
+        : getChatApiVariant(chatModel);
+  const fallbackCaps = resolveModelCapabilities(
+    chatModel,
+    aiSettings,
+    chatApiVariant,
+  );
+  const contextWindow = turnRoute?.contextWindow ?? fallbackCaps.contextWindow;
+  const maxOutputTokens =
+    turnRoute?.capabilities.maxOutputTokens ?? fallbackCaps.maxOutputTokens;
+  const budgets = allocateLayerBudgets(contextWindow, {
+    maxOutputTokens,
+    responseReservationTokens:
+      turnRoute?.outputBudget.responseReservationTokens,
+  });
+  return {
+    aiSettings,
+    chatModelOverride,
+    convRole,
+    chatModel,
+    chatProvider,
+    chatUsageRoute,
+    tokenEstimatorFamily,
+    chatApiVariant,
+    budgets,
   };
 }
 
