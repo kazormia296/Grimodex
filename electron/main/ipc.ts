@@ -2176,6 +2176,7 @@ export function registerIpcRouter(
           args,
           event,
           agentApprovalWiring,
+          profileEgress,
         );
         if (agentApprovalInvoke) return agentApprovalInvoke;
         if (

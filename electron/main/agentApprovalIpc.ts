@@ -24,6 +24,7 @@ import {
   type Envelope,
   type ShellCommandHandlers,
 } from "../shared/ipcContract.js";
+import type { ProfileEgressGate } from "./profileEgress.js";
 
 type Sender = { senderId: number };
 
@@ -39,11 +40,30 @@ export interface AgentApprovalIpcWiring {
   ): AgentApprovalGetResult | Promise<AgentApprovalGetResult>;
 }
 
+/**
+ * profile の分類では内部の命令は制限中も通る。承認のカードは制限中・有効化中・
+ * 利用不能の間は出さないので、入口で閉じた結果にする（実体は見ない）。
+ */
+function profileClosed(
+  gate:
+    | Pick<ProfileEgressGate, "restricted" | "unavailable" | "activating">
+    | undefined,
+): boolean {
+  return (
+    gate !== undefined &&
+    (gate.restricted || gate.unavailable || gate.activating === true)
+  );
+}
+
 export function dispatchAgentApprovalInvoke(
   cmd: string,
   args: unknown,
   event: Pick<IpcMainInvokeEvent, "sender">,
   wiring: AgentApprovalIpcWiring | undefined,
+  profileEgress?: Pick<
+    ProfileEgressGate,
+    "restricted" | "unavailable" | "activating"
+  >,
 ): Promise<Envelope> | undefined {
   if (
     cmd !== AGENT_APPROVAL_BEGIN_COMMAND &&
@@ -65,7 +85,7 @@ export function dispatchAgentApprovalInvoke(
     ) =>
     async (raw: unknown): Promise<Result> => {
       try {
-        if (!wiring) return fallback;
+        if (!wiring || profileClosed(profileEgress)) return fallback;
         const request = parseRequest(raw);
         if (!request) return fallback;
         const { sender } = event;

@@ -36,7 +36,9 @@ function fixture(destroyed = false) {
     get: vi.fn<AgentApprovalIpcWiring["get"]>().mockReturnValue(closed),
   };
   const sender = { id: 42, isDestroyed: vi.fn(() => destroyed) };
-  const event = { sender } as Parameters<typeof dispatchAgentApprovalInvoke>[2];
+  const event = { sender } as unknown as Parameters<
+    typeof dispatchAgentApprovalInvoke
+  >[2];
   return { event, sender, wiring };
 }
 
@@ -139,6 +141,32 @@ describe.each([
       dispatchAgentApprovalInvoke(command, args, event, wiring),
     ).resolves.toEqual(closedEnvelope);
     expect(wiring[method]).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { restricted: true, unavailable: false, activating: false },
+    { restricted: false, unavailable: true, activating: false },
+    { restricted: false, unavailable: false, activating: true },
+  ])(
+    "closes before the wiring while the profile gate is not open (%j)",
+    async (gate) => {
+      const { event, wiring } = fixture();
+      await expect(
+        dispatchAgentApprovalInvoke(command, args, event, wiring, gate),
+      ).resolves.toEqual(closedEnvelope);
+      expect(wiring[method]).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reaches the wiring while the profile gate is open", async () => {
+    const { event, wiring } = fixture();
+    await expect(
+      dispatchAgentApprovalInvoke(command, args, event, wiring, {
+        restricted: false,
+        unavailable: false,
+        activating: false,
+      }),
+    ).resolves.toEqual({ ok: true, value: result });
   });
 });
 
