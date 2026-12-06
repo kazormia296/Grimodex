@@ -704,7 +704,7 @@ N-API の owner と lock を Fable（read-only、effort high）が読んだ。me
 - **受付済みの `transact` は、最初の 1 回の port 呼出しまで通す**：切替の開始前に受け付けた `transact` の、最初の 1 回の port 呼出し（`fromPort`・`getPendingApproval`）は、quiesce 中も通し、drain の中で終える。新しい `transact`、`transact` の外の port 呼出し、同じ `transact` の 2 回目、op の後の継続は拒む。旗が閉じたとき・workspace が変わったときの拒否は変えない。
   - 合格条件：op が port 呼出しの前に待っている間・別の `transact` の後ろで待っている間・状態の読みの間に切替が始まっても、その port 呼出しが通り、Native の呼出し順が「port の呼出し → 中断」になる。上の拒む 4 つの形は拒まれる。旗が閉じたときは `AGENT_RUN_NOT_RECORDING`。
   - 「最初の 1 回」を使うのは、`transact` の op の本体から直接呼ぶ port 呼出しとする。op が切り離した非同期の処理（`setTimeout`・待たない Promise）から呼ぶ形は契約の外（DR-A3-24 の「`transact` の中で列を通らない port の呼出しは 1 回だけ」）。
-  - 承認の交換 service の多段の流れ（`updateToolCall` → `transact` → 通知）の途中で切替が始まる窓は、recorder だけでは閉じない。結合試験が終状態を固定している：request・期限切れの最中は interaction が `pending`、承認の確定の最中は interaction が `resolved` のまま capability が `awaiting_approval`、いずれも Run は `interrupted`。**再開の処理（PR 5）は、この台帳を「承認が完了していない」ものとして扱い、実行せずに承認を出し直す**（DR-A3-21 の「承認待ちを記録して出し直す」）。4c の受入れ：承認の signal の abort を記録の中断より先にする。切替の drain の後に、旧 workspace の承認カードを出さない。
+  - 承認の交換 service の多段の流れ（`updateToolCall` → `transact` → 通知）の途中で切替が始まる窓は、recorder だけでは閉じない。結合試験が終状態を固定している：request・期限切れの最中は interaction が `pending`、承認の確定の最中は interaction が `resolved` のまま capability が `awaiting_approval`、いずれも Run は `interrupted`。**再開の処理（PR 5）は、この台帳を「承認が完了していない」ものとして扱い、実行せずに承認を出し直す**（DR-A3-21 の「承認待ちを記録して出し直す」）。**読み替え（2026-12-07、[④の決定記録](a3-approval-resume-decisions.md) の DR-A3R-3）：「出し直す」は Interaction が `pending` の行だけに当てる。`resolved`（approved）で capability が未使用の行は、DR-A2W-8 のとおり未実行の固定結果にする（保存した承認を認可に使わない）。**4c の受入れ：承認の signal の abort を記録の中断より先にする。切替の drain の後に、旧 workspace の承認カードを出さない。
 - **切替の lease**：呼び手は `beginSwitch(reason)` で、受付を閉じて非終端の Run を中断し、中断できなかった Run の ID（`unsettled`）と `resume(success)` を持つ lease を受け取る（DR-A3-24 の「`interruptForSwitch` → `forgetAll`」を置き換える形。既存の 2 つは互換のために残す）。
   - `resume(true)`：Native が新しい workspace を受け入れたことを呼び手が確かめてから渡す（`open_workspace` は未許可でも ok を返すことがある）。旧 workspace の対応を捨てる。
   - `resume(false)`：切替が取りやめ・失敗になった。対応（operations・runs・executions）を保持したまま受付を戻す。重なった切替が残る間は閉じたままにする。
@@ -948,7 +948,7 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
   6. 担当の案（利用者の確認前）：編集再送・user 行の削除では、途中の返答は会話に残らない。
   7. 保存の後・破棄の前に落ちると「内容は会話に残っています」の帯が出る。
   8. CLI・Codex App の回は帯が出ず、「記録だけ」の行は設けない（確認済み、問 78-2(f)）。
-  9. 承認カードの再表示は A2 の実接続で扱う。`ask_user` の質問は Q10 に従って再表示する。
+  9. 承認カードの再表示は A2 の実接続で扱う（再開の分類・台帳との突き合わせ・出し直しの流れは [④の決定記録](a3-approval-resume-decisions.md)）。`ask_user` の質問は Q10 に従って再表示する。
   10. mobile の帯は PR 5 の範囲外（確認済み、問 78-2(g)、Q14）。
   11. 切替・close の確認文は、記録された回では保存しないため変わる（DR-A3-29）。
   12. lock file が owner ごとに増える。同期フォルダでは他の端末へ同期される。片付けは未決。
