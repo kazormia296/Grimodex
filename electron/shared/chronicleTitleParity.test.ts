@@ -164,6 +164,15 @@ it("the renderer title stages reproduce the shared digests for every scalar valu
     uncovered,
     `U+${(uncovered ?? 0).toString(16).toUpperCase()} is in the fixture's scalar set (Unicode ${fixture.scalarSet.unicode}) but unassigned under this Electron (${JSON.stringify(actual.versions)})`,
   ).toBeNull();
+  // Not a failure: a different Unicode version in this Electron is the cue to
+  // move the baseline (DR-SRA1-G-3). It goes to stderr directly: vitest hides
+  // the console output of a passing test, and this line is meant to be seen in
+  // the CI log.
+  if (actual.versions.unicode !== fixture.scalarSet.unicode) {
+    process.stderr.write(
+      `[title-parity] note (not a failure): the fixture compares the values Unicode ${fixture.scalarSet.unicode} assigns; this Electron knows Unicode ${String(actual.versions.unicode)}. Once Native and Electron both know the newer version, move the baseline (see the fixture's note).\n`,
+    );
+  }
 
   const differences: string[] = [];
   for (const name of STAGE_NAMES) {

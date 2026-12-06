@@ -41,7 +41,7 @@
 - 判断：fixture に `scalarSet`（Unicode 17.0 が割り当てているスカラー値の昇順の範囲、Electron の `\p{Assigned}` から取る）を持たせ、両側ともその集合の文字だけを比べて digest を作る。集合から外れるのは Unicode 17.0 で未割り当ての値だけで、17.0 の環境ではどれも写像されない（そのまま）。新しい版がこれらに写像を足した時だけ版の間でずれるので、17.0 までの保証は狭まらない。手元の Rust 1.96.1（Unicode 17.0）・CI の Rust 1.100.0（Unicode 18.0）・Electron の 3 つが同じ digest を再現することを確認した。
 - 代案：Rust の道具を 17.0 の版に固定する。CI と手元と配布の道具をすべて縛り、道具の更新のたびに別の理由で止まるので採らない。両側が 18.0 を知るまで試験を外す。保証が空くので採らない。
 - 守り：Electron 側の試験は、集合の全値がその Electron で割り当て済みであることを確かめる（足りなければ失敗）。集合が空・壊れている fixture は、両側とも失敗する。基準を新しい版に移す手順（`--print-assigned` の出力を貼り、digest を再記録）は fixture の `note` に書いた。
-- 残る制限：Native の Rust が Unicode 18.0 以上になり、Electron がまだ 17.0 の間は、上の 20 字を含む題だけ、Native が「同じ題」と見て、画面は「別の題」と見うる。向きは必ず「画面が疑いを見逃す」側で、取り込みの直前に Native が重複の確認を求める（`NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED`）ため、重複した出来事が黙って入ることはない。Electron が 18.0 に上がった時、この試験が基準を移すよう求める。
+- 残る制限：Native の Rust が Unicode 18.0 以上になり、Electron がまだ 17.0 の間は、上の 20 字を含む題だけ、Native が「同じ題」と見て、画面は「別の題」と見うる。向きは必ず「画面が疑いを見逃す」側で、取り込みの直前に Native が重複の確認を求める（`NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED`）ため、重複した出来事が黙って入ることはない。版の差が黙って隠れないよう、fixture の版（`scalarSet.unicode`）と実際の Unicode の版が食い違う時は、両側の試験が落とさずに 1 行の注意を出す（Rust は標準ライブラリと `unicode-normalization`、Electron は `process.versions.unicode`。Rust 側は stderr に直接書き、通った試験でも CI の log に残る）。Electron が 18.0 に上がるとその注意が出て、基準を移す合図になる（Rust の標準が 18.0 の間は Rust 側にも常に出る）。この制限は作者に見える害が小さいので、release notes には載せない。
 - 新しい権限・送信先・保存は増えない。製品のコードは変えない（試験と fixture と試験用の script だけ）。
 
 ## 残る制限

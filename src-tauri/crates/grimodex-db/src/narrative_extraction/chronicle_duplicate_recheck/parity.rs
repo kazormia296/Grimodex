@@ -14,6 +14,7 @@
 //! between the comparisons. The product carries no table.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use serde::Deserialize;
@@ -60,6 +61,8 @@ struct Fixture {
 
 #[derive(Deserialize)]
 struct ScalarSet {
+    /// The Unicode version whose assigned values the set holds ("17.0").
+    unicode: String,
     #[serde(rename = "assignedRanges")]
     assigned_ranges: String,
 }
@@ -194,6 +197,36 @@ fn version_text(version: (u8, u8, u8)) -> String {
     format!("{}.{}.{}", version.0, version.1, version.2)
 }
 
+/// Says, without failing, that this build knows a Unicode version other than the
+/// one the fixture's scalar set was taken from (DR-SRA1-G-3). It is the signal
+/// that the baseline can move once both sides know the newer version. It writes
+/// to stderr directly: the test harness hides what a passing test prints with
+/// `print!`, and this line is meant to be seen in the CI log.
+fn note_unicode_version_drift(fixture_unicode: &str) {
+    let known = [
+        ("Rust std", char::UNICODE_VERSION),
+        (
+            "unicode-normalization",
+            unicode_normalization::UNICODE_VERSION,
+        ),
+    ];
+    let differing: Vec<String> = known
+        .iter()
+        .filter(|(_, version)| format!("{}.{}", version.0, version.1) != fixture_unicode)
+        .map(|(name, version)| format!("{name} {}", version_text(*version)))
+        .collect();
+    if differing.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        std::io::stderr(),
+        "[title-parity] note (not a failure): the fixture compares the values Unicode {fixture_unicode} \
+         assigns; this build knows {}. Once Native and Electron both know the newer version, \
+         move the baseline (see the fixture's note).",
+        differing.join(", ")
+    );
+}
+
 fn native_versions() -> Value {
     json!({
         "std": version_text(char::UNICODE_VERSION),
@@ -250,6 +283,7 @@ fn native_title_stages_reproduce_the_shared_digests_for_every_scalar_value() {
         "unknown stage in fixture"
     );
     let set = parse_scalar_set(&fixture.scalar_set.assigned_ranges);
+    note_unicode_version_drift(&fixture.scalar_set.unicode);
     let mut differences = Vec::new();
     for (name, stage) in STAGES {
         let recorded = fixture
