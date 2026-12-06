@@ -123,6 +123,16 @@ claim and finish, resume discovery and Redo keep the drift rejection, and
 Workspace replacement is unchanged. The candidate ledger below predates this
 amendment.
 
+Amendment (2026-12-06, SRA/1 follow-up, user answer to integrator question 116):
+for Redo of a current-format Chronicle extraction import, the preceding
+amendment's "Redo keeps the drift rejection" no longer applies. Inside the Redo
+transaction and before any restore DML, Native instead fails closed when a
+restored Event's title matches a current Event, or when a restored order key is
+held by another current Event. No earlier create-as-new Decision is consulted.
+The existing rejection of a restore over an Event with the same id is unchanged,
+and Task claim and finish and resume discovery keep the drift rejection. The
+candidate ledger below predates this amendment.
+
 ## Candidate validation ledger
 
 The following results belong to candidate
