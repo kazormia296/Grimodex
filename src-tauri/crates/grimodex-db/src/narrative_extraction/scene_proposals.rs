@@ -163,6 +163,7 @@ pub struct SceneProposalRelatedUse {
 #[serde(rename_all = "camelCase")]
 pub struct SceneProposalItem {
     pub proposal_id: String,
+    pub run_id: String,
     pub revision_id: String,
     pub title: Option<String>,
     /// The evidence of this Scene, as sealed in the revision (at most
@@ -480,6 +481,7 @@ fn read_scene_proposals(
                 .ok_or_else(|| anyhow::anyhow!("missing scene proposal facts"))?
                 .clone(),
             proposal_id: row.proposal_id.clone(),
+            run_id: row.run_id.clone(),
             revision_id: row.revision_id.clone(),
             title,
             evidence,

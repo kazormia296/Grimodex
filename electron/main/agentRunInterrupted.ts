@@ -419,7 +419,12 @@ export async function readPersistence(
     typeof result.userMessageComplete !== "boolean" ||
     typeof result.assistantMessageComplete !== "boolean" ||
     typeof result.assistantContentPresent !== "boolean" ||
-    (result.assistantContentPresent && !result.assistantMessageComplete) ||
+    (result.assistantPartial !== undefined &&
+      typeof result.assistantPartial !== "boolean") ||
+    (result.assistantPartial && result.assistantMessageComplete) ||
+    (result.assistantContentPresent &&
+      !result.assistantMessageComplete &&
+      !result.assistantPartial) ||
     (historyCut && typeof result.historyCutAllowed !== "boolean")
   )
     return unavailable();
@@ -427,6 +432,7 @@ export async function readPersistence(
     userMessageComplete: result.userMessageComplete,
     assistantMessageComplete: result.assistantMessageComplete,
     assistantContentPresent: result.assistantContentPresent,
+    assistantPartial: result.assistantPartial ?? false,
     historyCutAllowed: result.historyCutAllowed === true,
   };
 }
@@ -574,7 +580,8 @@ async function classify(
   }
 
   const evidence = await readPersistence(reader, request, row);
-  const { userMessageComplete, assistantContentPresent } = evidence;
+  const { userMessageComplete, assistantContentPresent, assistantPartial } =
+    evidence;
   const checkpoint =
     row.notResumableReason === "restored_from_copy"
       ? null
@@ -605,7 +612,7 @@ async function classify(
     ? ({ kind: "interrupt", code: row.interruptReason } as const)
     : null;
 
-  if (assistantContentPresent)
+  if (assistantContentPresent && !assistantPartial)
     return discard("saved_pending_discard", interrupted, user);
   if (row.finalizingTargetStatus !== null)
     return discard("interrupted_during_save", interrupted, user);
@@ -623,8 +630,12 @@ async function classify(
       { kind: "blocked", code: row.resumeBlockDetail },
       user,
     );
+  // 部分保存の行は応答前の再開に使わない（claim の `beforeResponse` と同じ判定にそろえる。
+  // 台帳のある回の再開は `batch_resume` が別に扱う）。
   return discard(
-    checkpoint.beforeResponse ? "resumable" : "not_resumable",
+    checkpoint.beforeResponse && !assistantPartial
+      ? "resumable"
+      : "not_resumable",
     interrupted,
     user,
   );

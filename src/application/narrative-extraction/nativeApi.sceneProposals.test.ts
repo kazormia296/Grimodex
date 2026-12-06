@@ -21,6 +21,7 @@ describe("narrativeExtractionListSceneProposals", () => {
       items: [
         {
           proposalId: "p1",
+          runId: "run-1",
           revisionId: "r1",
           title: "門が開いた",
           evidence: [{ sceneId: "scene-1", quote: "門が開いた。" }],

@@ -794,6 +794,7 @@ fn wire_shape_is_camel_case_with_kebab_states() {
     let item = &wire["items"][0];
     for key in [
         "proposalId",
+        "runId",
         "revisionId",
         "title",
         "evidence",
@@ -808,19 +809,52 @@ fn wire_shape_is_camel_case_with_kebab_states() {
         assert!(item.get(key).is_some(), "missing {key}: {item}");
     }
     assert_eq!(item["reviewState"], "approved");
+    assert_eq!(item["runId"], fixture.run_id());
     assert_eq!(item["sourceState"], "fresh");
     assert_eq!(item["chronicleState"], "not-applied");
     assert_eq!(item["probableDuplicate"], "none");
     assert_eq!(item["relatedUse"]["likely"], true);
     assert_eq!(item["evidence"][0]["sceneId"], fixture.s1());
     assert!(item["evidence"][0]["quote"].is_string());
-    // Only the fields SRA/1 DR-SRA-3 names are returned (H4).
-    for key in ["proposalSetId", "runId"] {
-        assert!(item.get(key).is_none(), "{key} is not part of the answer");
-    }
+    assert!(item.get("proposalSetId").is_none());
     assert!(item["evidence"][0].get("evidenceRef").is_none());
     // No scene body, only the sealed quotes and ids.
     assert!(item.get("content").is_none() && item.get("body").is_none());
+}
+
+#[test]
+fn a_scene_page_returns_the_run_of_each_proposal_across_sets() {
+    let fixture = Fixture::multi_window();
+    let db = fixture.db();
+    let (proposal, _) = proposal_titled(&db, "Harbour bell at dusk");
+    let (other_proposal, _) = proposal_titled(&db, "Signal fire on the quay");
+    // Put one of the scene's two indexed proposals in the other fixture run.
+    db.with_conn(|conn| {
+        let updated = conn.execute(
+            "UPDATE narrative_proposals SET proposal_set_id =
+                (SELECT proposal_set_id FROM narrative_proposals WHERE id = ?1)
+              WHERE id = ?2",
+            [&other_proposal, &proposal],
+        )?;
+        assert_eq!(updated, 1);
+        Ok(())
+    })
+    .expect("seed a scene page spanning two sets");
+
+    let page = list(&db, fixture.project(), "mw-long-scene", None, None);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(
+        item_titled(&page, "Harbour bell at dusk").run_id,
+        fixture.manifest["runs"]["three"]["runId"]
+            .as_str()
+            .expect("three-scene run")
+    );
+    assert_eq!(
+        item_titled(&page, "Ledger seals at the gate").run_id,
+        fixture.manifest["runs"]["long"]["runId"]
+            .as_str()
+            .expect("long-scene run")
+    );
 }
 
 /// Rewrite one Scene's Scope row with `edit` (the Native writer; the marker may

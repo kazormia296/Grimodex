@@ -1,0 +1,69 @@
+// @vitest-environment happy-dom
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { afterEach, expect, it } from "vitest";
+import i18next from "@/lib/i18n";
+import type { ChatMessage } from "../chatTypes";
+import { AccessibleChatTranscriptDialog } from "./AccessibleChatTranscriptDialog";
+
+afterEach(async () => {
+  cleanup();
+  await i18next.changeLanguage("ja");
+});
+
+it.each([
+  {
+    language: "ja",
+    open: "会話全文を読む",
+    reason: "承認の返事が 30 分無かったため中断しました",
+  },
+  {
+    language: "en",
+    open: "Read full transcript",
+    reason:
+      "Stopped because there was no reply to the approval for 30 minutes.",
+  },
+])(
+  "$language の会話全文では本文の後ろか本文の代わりに承認満了の理由を表示する",
+  async ({ language, open, reason }) => {
+    await i18next.changeLanguage(language);
+    const empty: ChatMessage = {
+      id: "empty",
+      role: "assistant",
+      sessionId: "session",
+      createdAt: "2026-12-06T00:00:00Z",
+      content: "",
+      metadata: JSON.stringify({
+        stopped: true,
+        stop_reason: "approval_timeout",
+      }),
+    };
+    render(
+      <AccessibleChatTranscriptDialog
+        messages={[
+          empty,
+          { ...empty, id: "body", content: "途中までの返答" },
+          {
+            ...empty,
+            id: "stopped",
+            content: "作者が止めた返答",
+            metadata: JSON.stringify({ stopped: true, stop_reason: "stopped" }),
+          },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: open }));
+    const items = within(screen.getByRole("dialog")).getAllByRole("listitem");
+    expect(within(items[0]!).getByText(reason)).toBeInTheDocument();
+    expect(
+      within(items[1]!).getByText(`途中までの返答 ${reason}`),
+    ).toBeInTheDocument();
+    expect(within(items[2]!).getByText("作者が止めた返答")).toBeInTheDocument();
+  },
+);

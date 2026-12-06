@@ -288,7 +288,7 @@ function assertCurrentChronicleProposalPayload(
   }
 }
 
-function plannedProposalKey(
+export function plannedProposalKey(
   planned: PlannedProposalArtifactRow,
   index: number,
 ): string {
