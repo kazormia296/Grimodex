@@ -588,6 +588,42 @@ describe("広い表示と中央の Codex タブ", () => {
     },
     T,
   );
+
+  it(
+    "広い本文欄の保存が遅れていても、中央のタブは保存の後の文を出し、古い文を書き戻さない",
+    async () => {
+      const s = await setup(WIDE);
+      await s.centralReady("start.");
+      await s.typeAtEnd(s.central()!, "(W2)");
+      expect(s.contentSaves()).toEqual([]);
+
+      // 広い本文欄が外れる時の保存を、DB に届く前で止める。
+      let release!: () => void;
+      h.hold = new Promise<void>((resolve) => (release = resolve));
+      const tab = render(
+        <div style={{ width: 600, height: 500 }}>
+          <CentralTab />
+        </div>,
+      );
+      try {
+        act(() => useTabStore.getState().openCodexTab(s.id));
+        expect(s.view.getByTestId("codex-wide-in-center-notice")).toBeVisible();
+        // 保存が届く前の DB は古いまま。タブはその間に書かない。
+        await sleep(500);
+        expect(dbText()).toBe("start.");
+        expect(s.contentSaves()).toEqual([]);
+      } finally {
+        h.hold = null;
+        release();
+      }
+
+      await s.centralReady("start.(W2)");
+      expect(tab.container.contains(s.central()!.view.dom)).toBe(true);
+      expect(dbText()).toBe("start.(W2)");
+      expect(s.contentSaves()).toEqual([{ content: "start.(W2)", ok: true }]);
+    },
+    T,
+  );
 });
 
 describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
