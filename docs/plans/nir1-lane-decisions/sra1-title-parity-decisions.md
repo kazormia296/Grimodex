@@ -26,11 +26,13 @@
 
 - 比べるのは、題の比べ方の段ごと：前後の空白（trim）、NFC、小文字化、全体（pipeline）。段ごとに分けるのは、版がずれた時に、どの部品か分かるようにするため。
 - 全部の Unicode スカラー値（孤立 surrogate を除く）を、単独と、前後の空白・結合文字・ハングル字母・終語尾のシグマの文脈つきの入力で試す。入力の形（`{c}` を 1 文字に置き換える雛形）は共有の fixture が持つので、Rust と画面は同じ入力を使う。
-- スカラー値を 4,096 ごとの範囲（272 個）に分け、段・範囲ごとに、出力の長さ付き連結の SHA-256 の先頭 16 桁を fixture に固定する。
+- コードポイントを 4,096 ごとの範囲（272 個。サロゲートを含む範囲のスカラー値は 2,048 個）に分け、段・範囲ごとに、出力の長さ付き連結の SHA-256 の先頭 16 桁を fixture に固定する。
 - Native 側は `grimodex-db` の単体試験（`chronicle_duplicate_recheck/parity.rs`）。画面側は `electron/shared/chronicleTitleParity.test.ts`。画面側は、製品と同じ V8・ICU で動かすため、Electron の実行ファイルを `ELECTRON_RUN_AS_NODE=1` で起動し、その中で製品の TS（`existingEventMatcher.ts`）を読んで計算する。窓も通信も出ない。vitest の Node や Playwright の Chromium は ICU の版が違いうる。
 - 両方が同じ fixture を再現すれば、列挙した入力で両側の結果が一致する。
 - 失敗の文は、ずれた段、最初の範囲（U+xxxx..U+yyyy）、記録時と手元の版を出す。手元の版は、Native は Rust 標準の `char::UNICODE_VERSION` と `unicode-normalization` の `UNICODE_VERSION`、画面は Electron の `process.versions`（electron・unicode・icu ほか）。
-- 再記録は、一致しない原因を直した後だけ。手順は fixture の `note` に書く。
+- 再記録は、先に両側を意図して一致させた後だけ（誤っている側を直す、または意図した変更を両側に入れる）。そのうえで Rust の試験を `GRIMODEX_TITLE_PARITY_WRITE=1` で流して digest を書き直し、環境変数なしで Rust と Electron の両方の試験を流し直す。手順は fixture の `note` に書く。
+- 各段は、スカラー値だけの入力（`{c}`）を必ず持つ。持たない fixture は両側が失敗する（何も試さずに通ることを防ぐ）。
+- Electron のバイナリは、試験が `scripts/ensure-electron-binary.mjs`（冪等）を先に呼んでそろえる。workflow と registry は変えない。
 - 製品に表は持たせない。製品コードの変更は、段ごとの関数に分けることと、画面の空白の集合だけ。起動時の JS の増分はごく小さい（段ごとの関数の分）。
 
 ## 残る制限

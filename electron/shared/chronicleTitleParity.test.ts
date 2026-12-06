@@ -45,6 +45,7 @@ interface ChildOutput {
 }
 
 const SCALAR_LIMIT = 0x110000;
+const RANGE_SIZE = 4096;
 const STAGE_NAMES = ["trim", "nfc", "lowercase", "pipeline"] as const;
 
 function electronBinary(): string {
@@ -56,7 +57,25 @@ function electronBinary(): string {
   return binary;
 }
 
+function ensureElectronBinary(): void {
+  // The install step may leave the binary out; this script is a no-op when it is
+  // already the pinned one (the canonical bootstrap runs the same script).
+  const result = spawnSync(
+    process.execPath,
+    [path.resolve(here, "../../scripts/ensure-electron-binary.mjs")],
+    { encoding: "utf8", timeout: 240_000 },
+  );
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `the pinned Electron binary is not available (status ${String(result.status)}): ${
+        result.error?.message ?? result.stderr
+      }`,
+    );
+  }
+}
+
 function runUnderElectron(): ChildOutput {
+  ensureElectronBinary();
   const env: NodeJS.ProcessEnv = { ...process.env, ELECTRON_RUN_AS_NODE: "1" };
   // Node mode opens no window; still keep the desktop session out of it.
   for (const name of [
@@ -88,8 +107,13 @@ it("the renderer title stages reproduce the shared digests for every scalar valu
     readFileSync(fixturePath, "utf8"),
   ) as ParityFixture;
   expect(fixture.schema).toBe("chronicle-title-parity/1");
-  const rangeCount = Math.ceil(SCALAR_LIMIT / fixture.rangeSize);
+  expect(fixture.rangeSize).toBe(RANGE_SIZE);
+  const rangeCount = Math.ceil(SCALAR_LIMIT / RANGE_SIZE);
   expect(Object.keys(fixture.stages).sort()).toEqual([...STAGE_NAMES].sort());
+  for (const name of STAGE_NAMES) {
+    // The bare form is the scalar value alone; a stage needs at least that input.
+    expect(fixture.stages[name].forms, `stage ${name} forms`).toContain("{c}");
+  }
 
   const actual = runUnderElectron();
   // This must be the product's runtime, not a stand-in Node.
@@ -102,6 +126,9 @@ it("the renderer title stages reproduce the shared digests for every scalar valu
       rangeCount,
     );
     const digests = actual.stages[name];
+    expect(digests, `stage ${name} computed under Electron`).toHaveLength(
+      rangeCount,
+    );
     const differing = digests.flatMap((digest, range) =>
       digest === recorded[range] ? [] : [range],
     );

@@ -36,7 +36,12 @@ const stageFunctions = {
   pipeline: matcher.normalizeTitle,
 };
 
-function splitForms(forms) {
+function splitForms(stage, forms) {
+  // The bare form is the scalar value alone. Without it a stage could be
+  // recorded over no input at all and both sides would pass.
+  if (!forms.includes(PLACEHOLDER)) {
+    throw new Error(`stage ${stage} needs the bare ${PLACEHOLDER} form`);
+  }
   return forms.map((form) => {
     const at = form.indexOf(PLACEHOLDER);
     if (at < 0 || form.indexOf(PLACEHOLDER, at + 1) >= 0) {
@@ -71,7 +76,7 @@ const stages = {};
 for (const [name, stage] of Object.entries(stageFunctions)) {
   const recorded = fixture.stages[name];
   if (!recorded) throw new Error(`stage ${name} is missing from the fixture`);
-  const forms = splitForms(recorded.forms);
+  const forms = splitForms(name, recorded.forms);
   stages[name] = Array.from({ length: rangeCount }, (_, range) =>
     rangeDigest(stage, forms, range),
   );

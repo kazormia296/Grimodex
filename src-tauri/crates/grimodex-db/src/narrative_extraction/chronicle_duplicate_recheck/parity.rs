@@ -57,7 +57,13 @@ struct StageFixture {
     digests: Vec<String>,
 }
 
-fn split_forms(forms: &[String]) -> Vec<(&str, &str)> {
+fn split_forms<'a>(stage: &str, forms: &'a [String]) -> Vec<(&'a str, &'a str)> {
+    // The bare form is the scalar value alone. Without it a stage could be
+    // recorded over no input at all and both sides would pass.
+    assert!(
+        forms.iter().any(|form| form == PLACEHOLDER),
+        "stage {stage:?} needs the bare {PLACEHOLDER} form"
+    );
     forms
         .iter()
         .map(|form| {
@@ -159,7 +165,7 @@ fn write_fixture() {
     let mut fixture: Value = serde_json::from_str(FIXTURE).expect("parity fixture");
     let typed: Fixture = serde_json::from_str(FIXTURE).expect("parity fixture");
     for (name, stage) in STAGES {
-        let forms = split_forms(&typed.stages[name].forms);
+        let forms = split_forms(name, &typed.stages[name].forms);
         fixture["stages"][name]["digests"] = json!(stage_digests(stage, &forms));
     }
     fixture["recordedWith"]["rust"] = native_versions();
@@ -173,7 +179,7 @@ fn write_fixture() {
 
 #[test]
 fn native_title_stages_reproduce_the_shared_digests_for_every_scalar_value() {
-    if std::env::var_os(WRITE_ENV).is_some() {
+    if std::env::var(WRITE_ENV).as_deref() == Ok("1") {
         write_fixture();
         return;
     }
@@ -196,7 +202,7 @@ fn native_title_stages_reproduce_the_shared_digests_for_every_scalar_value() {
             RANGE_COUNT as usize,
             "stage {name:?} must record {RANGE_COUNT} ranges"
         );
-        let actual = stage_digests(stage, &split_forms(&recorded.forms));
+        let actual = stage_digests(stage, &split_forms(name, &recorded.forms));
         let differing: Vec<usize> = (0..actual.len())
             .filter(|&range| actual[range] != recorded.digests[range])
             .collect();
