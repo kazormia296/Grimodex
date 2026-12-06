@@ -6,6 +6,7 @@ export const BLOCKED_REASON_RELATION_EXISTS =
   "既に同じ関係が登録されています（適用不要）";
 export const BLOCKED_REASON_RELATION_SELF =
   "両端が同じ Codex 項目のため、登録できません";
+export const BLOCKED_REASON_RELATION_DUPLICATE = "同じ内容の関係を承認済みです";
 export const BLOCKED_REASON_RELATION_ENDPOINTS =
   "先に両端の Entity proposal を承認してください";
 export const BLOCKED_REASON_ENTRY_AMBIGUOUS =
@@ -17,6 +18,7 @@ const BLOCKED_REASON_KEYS = {
   [BLOCKED_REASON_EVIDENCE_UNRESOLVED]: "evidenceUnresolved",
   [BLOCKED_REASON_RELATION_EXISTS]: "relationExists",
   [BLOCKED_REASON_RELATION_SELF]: "relationSelf",
+  [BLOCKED_REASON_RELATION_DUPLICATE]: "relationDuplicate",
   [BLOCKED_REASON_RELATION_ENDPOINTS]: "relationEndpoints",
   [BLOCKED_REASON_ENTRY_AMBIGUOUS]: "entryAmbiguous",
   [BLOCKED_REASON_DETAIL_UNMAPPED]: "detailUnmapped",

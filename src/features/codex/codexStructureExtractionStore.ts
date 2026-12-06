@@ -875,13 +875,18 @@ export const useCodexStructureExtractionStore =
         proposalId,
         { ...current, status },
       );
+      const rematchedRelations = reevaluateRelationProposals(
+        projection,
+        projection.proposals,
+        relationProposals,
+      );
       set({
         projection: {
           ...projection,
-          relationProposals,
+          relationProposals: rematchedRelations,
           ...recount(
             projection.proposals,
-            relationProposals,
+            rematchedRelations,
             projection.baseDetailProposals,
             projection.phaseProposals,
           ),

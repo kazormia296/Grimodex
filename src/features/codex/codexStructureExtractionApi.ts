@@ -166,11 +166,13 @@ import {
   parseCodexReviewRevisionEnvelope,
 } from "./extraction/reviewRevisionEnvelope";
 import {
-  evaluateCodexRelationApplicability,
   rematchCodexRelationProposals,
   relationEndpointsReady,
 } from "./extraction/relationApplicability";
-import { BLOCKED_REASON_RELATION_SELF } from "./extraction/blockedReasons";
+import {
+  BLOCKED_REASON_RELATION_DUPLICATE,
+  BLOCKED_REASON_RELATION_SELF,
+} from "./extraction/blockedReasons";
 import {
   BULK_EXACT_BIND_DECISION_SOURCE,
   entitiesWithDependents,
@@ -1451,6 +1453,7 @@ function buildApplyPlanFingerprint(
 
 /** Per-proposal edit queue so blur saves never race on the same revision. */
 const proposalEditQueues = new Map<string, Promise<unknown>>();
+let relationApprovalQueue: Promise<unknown> = Promise.resolve();
 
 type ReviewEditScope = {
   readonly runId: string;
@@ -1498,6 +1501,15 @@ function enqueueProposalEdit<T>(
       () => undefined,
       () => undefined,
     ),
+  );
+  return next;
+}
+
+function enqueueRelationApproval<T>(work: () => Promise<T>): Promise<T> {
+  const next = relationApprovalQueue.catch(() => undefined).then(work);
+  relationApprovalQueue = next.then(
+    () => undefined,
+    () => undefined,
   );
   return next;
 }
@@ -1580,6 +1592,7 @@ export function resetCodexStructureExtractionApiCachesForTests(): void {
   lastRunId = null;
   applyRequestIdByPlanFingerprint.clear();
   proposalEditQueues.clear();
+  relationApprovalQueue = Promise.resolve();
 }
 
 /**
@@ -4853,7 +4866,7 @@ export async function decideCodexStructureProposal(args: {
   /** 一括承認で通した完全一致の結び付け。decision の記録（decisionJson）に印を残す。 */
   readonly bulkExactBind?: boolean;
 }): Promise<void> {
-  return enqueueProposalEdit(args.proposalId, async () => {
+  const decide = async (): Promise<void> => {
     const projection = useCodexStructureExtractionStore.getState().projection;
     if (!projection)
       throw new Error("No active codex structure extraction review");
@@ -4897,6 +4910,7 @@ export async function decideCodexStructureProposal(args: {
     let revisionId = startedRevisionId;
     let compiledOperation: CodexCompiledDomainOperation | null = null;
     let alreadySatisfiedLocal: CodexRelationReviewProposal | null = null;
+    let relationApplicability: CodexRelationReviewProposal | null = null;
 
     // 一括の結び付けは、編集キューの中の最新の提案にもう一度条件をかける（一括の再検査の後に
     // 1 件ずつの編集が先にキューへ入っていても、編集後の内容をそのまま通さない）。Native には
@@ -4932,6 +4946,27 @@ export async function decideCodexStructureProposal(args: {
             ? "held"
             : "deferred";
 
+    if (args.status === "approved" && kind === "relation") {
+      relationApplicability =
+        rematchCodexRelationProposals({
+          entities: projection.proposals,
+          relations: projection.relationProposals,
+          projectId: projection.projectId,
+          existingRelations: projection.existingRelations ?? [],
+          catalog: projection.catalog,
+        }).find((item) => item.proposalId === args.proposalId) ?? null;
+      if (
+        relationApplicability?.applicability === "blocked" &&
+        (relationApplicability.blockedReason === BLOCKED_REASON_RELATION_SELF ||
+          relationApplicability.blockedReason ===
+            BLOCKED_REASON_RELATION_DUPLICATE)
+      ) {
+        throw new Error(
+          `Cannot approve Relation ${args.proposalId}: ${relationApplicability.blockedReason}`,
+        );
+      }
+    }
+
     try {
       if (args.status === "approved") {
         if (kind === "entity") {
@@ -4954,13 +4989,7 @@ export async function decideCodexStructureProposal(args: {
           };
         } else {
           const relation = proposal as CodexRelationReviewProposal;
-          const rematched = evaluateCodexRelationApplicability({
-            relation,
-            entities: projection.proposals,
-            projectId: projection.projectId,
-            existingRelations: projection.existingRelations ?? [],
-            catalog: projection.catalog,
-          });
+          const rematched = relationApplicability ?? relation;
           if (rematched.applicability === "already-satisfied") {
             if (!rematched.revisionId) {
               throw new Error(
@@ -4981,14 +5010,6 @@ export async function decideCodexStructureProposal(args: {
             });
             alreadySatisfiedLocal = rematched;
           } else {
-            if (
-              rematched.applicability === "blocked" &&
-              rematched.blockedReason === BLOCKED_REASON_RELATION_SELF
-            ) {
-              throw new Error(
-                `Cannot approve Relation ${args.proposalId}: ${rematched.blockedReason}`,
-              );
-            }
             if (!relationEndpointsReady(relation, projection.proposals)) {
               throw new Error(
                 `Cannot approve Relation ${args.proposalId}: 先に両端の Entity proposal を承認してください`,
@@ -5163,7 +5184,14 @@ export async function decideCodexStructureProposal(args: {
         ),
       });
     }
-  });
+  };
+  // 提案ごとの順番を外側に置き、同じ提案への後の操作が追い越さないようにする。関係の承認は
+  // その中で承認全体の順番にも入り、前の承認が store に反映された後に判定する。
+  return enqueueProposalEdit(args.proposalId, () =>
+    args.kind === "relation" && args.status === "approved"
+      ? enqueueRelationApproval(decide)
+      : decide(),
+  );
 }
 
 export interface BulkApproveSafeCodexStructureResult {
