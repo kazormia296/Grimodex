@@ -28,6 +28,7 @@ export async function recordCodexToolExposure<
   ctx: T,
   run: CodexExposureTool<T>,
   params: Record<string, unknown>,
+  includeSourceBasis: boolean | undefined,
   projectId: string,
   epoch: number | undefined,
 ): Promise<CoreToolResult> {
@@ -37,9 +38,9 @@ export async function recordCodexToolExposure<
   ) {
     throw new CoreProjectRequiredError();
   }
-  if (!projectId?.trim()) return run(ctx, params, true);
+  if (!projectId?.trim()) return run(ctx, params, includeSourceBasis);
   const exposure = createCodexToolExposure();
-  const result = await run({ ...ctx, exposure }, params, true);
+  const result = await run({ ...ctx, exposure }, params, includeSourceBasis);
   return { ...result, ...exposure.finish() };
 }
 

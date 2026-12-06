@@ -30,13 +30,20 @@ export type { CodexExposureContext } from "./codexToolExposure.js";
 export function codexExposureExecutor<
   T extends CoreCodexVisibilityPorts & { getTreeState(): CoreTreeState },
 >(ctx: T, run: CodexExposureTool<T>): CoreReadExecutor {
-  return async (params, includeSourceBasis) => {
-    if (includeSourceBasis) {
+  return async (params, includeSourceBasis, includeExposure) => {
+    if (includeExposure) {
       const { projectId } = ctx.getTreeState();
       const epoch = ctx.getProjectEpoch?.();
       const { recordCodexToolExposure } =
         await import("./codexToolExposure.js");
-      return recordCodexToolExposure(ctx, run, params, projectId, epoch);
+      return recordCodexToolExposure(
+        ctx,
+        run,
+        params,
+        includeSourceBasis,
+        projectId,
+        epoch,
+      );
     }
     return run(ctx, params, includeSourceBasis);
   };

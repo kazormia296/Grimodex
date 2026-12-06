@@ -25,4 +25,6 @@ export interface CoreToolResult {
 export type CoreReadExecutor = (
   params: Record<string, unknown>,
   includeSourceBasis?: boolean,
+  /** Codex の露出を求める。記録する主の loop だけが真にする（Mastra は渡さない）。 */
+  includeExposure?: boolean,
 ) => Promise<CoreToolResult>;

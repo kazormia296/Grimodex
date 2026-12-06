@@ -299,6 +299,35 @@ it.each([
   ).not.toHaveProperty("exposure");
 });
 
+it("get_codex_entry も解除した項目の適用 Phase を全件記録し、解除を担った Phase の非公開化で止める", async () => {
+  const cut = formatAgentLoopToolResult(
+    await run("get_codex_entry", { id: "c-released" }),
+    20_000,
+    countTokens,
+  );
+  expect(cut.exposure).toContainEqual({
+    entryId: "c-released",
+    entryVersion: 0,
+    released: true,
+    appliedPhases: [
+      { phaseId: "ph-released-text", phaseVersion: 5 },
+      { phaseId: "ph-released", phaseVersion: 0 },
+    ],
+  });
+  expect(await judge(cut)).toEqual({ kind: "continue" });
+  const setPhase = (contextModeOverride: string) =>
+    db
+      .update(codexEntryPhases)
+      .set({ contextModeOverride })
+      .where(eq(codexEntryPhases.id, "ph-released"));
+  try {
+    await setPhase("hidden");
+    expect(await judge(cut)).toEqual({ kind: "blocked_hidden" });
+  } finally {
+    await setPhase("mentioned");
+  }
+});
+
 it("プロジェクトが無いときは露出を記録しない", async () => {
   await setLegacyReadWorld({ projectId: "" });
   expect(await run("get_codex_entry", { id: "c-tower" })).not.toHaveProperty(
