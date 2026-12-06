@@ -2483,7 +2483,8 @@
         "sceneMore": "場面：{{title}} ほか {{count}} 件",
         "approve": "承認",
         "reject": "拒否",
-        "defer": "保留"
+        "defer": "保留",
+        "ruleConflict": "覚えた規則が食い違っているため、規則を使わずに出しています。項目の詳細で、どれかを撤回してください"
       },
       "relationReview": {
         "title": "Relation Proposal",

@@ -1058,6 +1058,12 @@ describe("startCodexStructureExtraction: identity corrections", () => {
     ).toEqual(
       expect.objectContaining({ unchanged: 1, conflict: 1, sceneSplit: 1 }),
     );
+    // 食い違う規則が当たった表記だけに、知らせの印が付く。
+    expect(
+      projection.proposals
+        .filter((row) => row.learnedRuleConflict === true)
+        .map((row) => row.displayTitle),
+    ).toEqual(["レイ"]);
   });
 
   it("correction writer は 2,000 件ごとに分けて呼ぶ", async () => {
