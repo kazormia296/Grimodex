@@ -1140,6 +1140,7 @@ export declare class Backend {
   agentEventCreate(payload: any): Promise<string>
   agentEventUpdate(payload: any): Promise<string>
   agentEventWriteProbe(payload: any): Promise<string>
+  agentEventUpdatePreview(payload: any): Promise<string>
   agentEventDelete(payload: any): Promise<string>
   agentChronicleBulkMutate(payload: any): Promise<string>
   agentEventSetParticipants(payload: any): Promise<string>
