@@ -123,12 +123,15 @@ export function ChronicleExtractDialog({
   onImported,
   scope,
   isActive = true,
+  onShowRemovedApprovals,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onImported?: () => void;
   scope: ChronicleScope | null;
   isActive?: boolean;
+  /** SRD/1 RD3: open the whole-project list on top of this dialog. */
+  onShowRemovedApprovals?: () => void;
 }) {
   const { t } = useTranslation();
   const nodes = useTreeStore((s) => s.nodes);
@@ -1138,6 +1141,19 @@ export function ChronicleExtractDialog({
         </div>
 
         <DialogFooter>
+          {onShowRemovedApprovals && (
+            <button
+              type="button"
+              data-testid="chronicle-extract-removed-approvals"
+              onClick={onShowRemovedApprovals}
+              className="rounded px-2.5 py-1 text-xs text-muted-foreground underline underline-offset-2 hover:bg-accent sm:mr-auto"
+            >
+              {t(
+                "chronicle.reapproveAll.entryFromExtract",
+                "作品全体の承認が外れた提案を見る",
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => handleDialogOpenChange(false)}
