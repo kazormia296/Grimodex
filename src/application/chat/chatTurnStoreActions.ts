@@ -938,6 +938,13 @@ export function createChatTurnStoreActions(
               assistantRow.before(name, toolCallId, authorized),
             fullyInjectedIds,
             chatMessageId: assistantMsg.id,
+            approval: {
+              projectId: turnProjectId,
+              getConversationId: () => sessionIdForPersist ?? activeSessionId,
+              getExecutionId: () => parentAuditExecutionId,
+              getSignal: () => sendControl.abortController.signal,
+              abortTurn: () => void turnCoordinator.abort(sendControl),
+            },
           });
           // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
           const agentTools = agentModeForThisSend ? turnAgentToolsSnapshot : [];

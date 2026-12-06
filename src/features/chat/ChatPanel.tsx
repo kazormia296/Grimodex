@@ -1,4 +1,5 @@
 import { d2aFailureText } from "@/lib/d2aFailureText";
+import { AGENT_APPROVAL_ENABLED } from "@/application/chat/agentApprovalAvailability";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { AgentRunSendOptions } from "@/application/chat/agentRunInterruptionEntry";
 import {
@@ -111,6 +112,12 @@ const ProfileEgressChatClosureProbe = /* @__PURE__ */ lazy(() =>
   import("@/features/profile-egress/ProfileEgressChatClosureProbe").catch(
     () => ({ default: () => null }),
   ),
+);
+
+// AI の書き換えの承認カード（A2）。起動時の graph には入らず、旗が閉じている間は
+// 読み込まれない。待ちの持ち主は承認の関門で、ここは登録簿を読む部品を出すだけ。
+const AgentApprovalHost = /* @__PURE__ */ lazy(
+  () => import("./components/agentApproval/AgentApprovalHost"),
 );
 
 /**
@@ -401,6 +408,7 @@ function ChatMessageViewport({
   const pendingUserQuestion = useChatStore(
     (state) => state.pendingUserQuestion,
   );
+  const activeProjectId = useChatStore((state) => state.activeProjectId);
   const resolveUserQuestion = useChatStore(
     (state) => state.resolveUserQuestion,
   );
@@ -509,6 +517,14 @@ function ChatMessageViewport({
                 request={codexApproval.request}
                 onDecision={onCodexApprovalDecision}
               />
+            )}
+            {AGENT_APPROVAL_ENABLED && activeSessionId && activeProjectId && (
+              <Suspense fallback={null}>
+                <AgentApprovalHost
+                  conversationId={activeSessionId}
+                  projectId={activeProjectId}
+                />
+              </Suspense>
             )}
             {pendingUserQuestion &&
               pendingUserQuestion.sessionId === activeSessionId && (
