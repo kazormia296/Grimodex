@@ -189,14 +189,37 @@ export const AGENT_APPROVAL_TRANSLATIONS = {
   },
 } as const;
 
+const GATE_TRANSLATIONS = {
+  ja: {
+    tooLarge: "変更の内容が大きすぎて表示できないため、実行していません。",
+    notOpened: "承認を開けなかったため実行していません",
+    notChecked: "承認を確かめられなかったため実行していません",
+    notExecuted:
+      "この書き換えは実行していません。必要なら、もう一度提案してください。",
+    rejected: "作者が拒否したため、この書き換えは実行していません。",
+  },
+  en: {
+    tooLarge: "This change is too large to show, so nothing was changed.",
+    notOpened: "The approval could not be opened, so nothing was changed.",
+    notChecked: "The approval could not be checked, so nothing was changed.",
+    notExecuted:
+      "This change was not applied. If it is still needed, propose it again.",
+    rejected: "The author rejected this change, so nothing was changed.",
+  },
+} as const;
+
 let installed = false;
 
 /** Register the strings in both locales without replacing other resources. */
 export function ensureAgentApprovalTranslations(): void {
   if (installed) return;
-  for (const [language, resources] of Object.entries(
-    AGENT_APPROVAL_TRANSLATIONS,
-  )) {
+  for (const language of ["ja", "en"] as const) {
+    const { agentApproval } = AGENT_APPROVAL_TRANSLATIONS[language].chat;
+    const resources = {
+      chat: {
+        agentApproval: { ...agentApproval, gate: GATE_TRANSLATIONS[language] },
+      },
+    };
     i18next.addResourceBundle(language, "translation", resources, true, false);
   }
   installed = true;

@@ -1,11 +1,15 @@
 import { runAgentLoop } from "@/features/chat/agent/runAgentLoopLazy";
-import { writeGrantFailure } from "@/features/chat/agent/toolWriteAuthorization";
+import {
+  PROTECTED_TOOLS,
+  writeGrantFailure,
+} from "@/features/chat/agent/toolWriteAuthorization";
 import {
   getResearchSubagentTools,
   RESEARCH_SUBAGENT_TOOL,
 } from "@/features/chat/agent/toolDefinitions";
 import type {
   AgentMessagePayload,
+  AgentToolAuthorization,
   ToolResult,
 } from "@/features/chat/agent/agentTypes";
 import type { ThinkingParams } from "@/features/chat/agent/modelLimits";
@@ -20,6 +24,11 @@ import {
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { resolveModelForPath } from "@/features/chat/modelRouting";
 import type { QuestionCut } from "./agentRunCheckpointSend";
+import { AGENT_APPROVAL_ENABLED } from "./agentApprovalAvailability";
+import type {
+  ApprovalGateOutcome,
+  ApprovalGateTurn,
+} from "./agentApprovalGate";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
@@ -421,6 +430,22 @@ export function withUiOperationLimit<
 const AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO = 0.25;
 
 /**
+ * 承認の関門は、旗が開いていて承認の対象の書き換えが来た時にだけ読み込む。読み込めなければ
+ * 許可なしで通し、今の「許可が無い」案内で断る（書き換えは行わない）。
+ */
+async function runApprovalGateLazily(
+  input: Parameters<typeof import("./agentApprovalGate").runApprovalGate>[0],
+): Promise<ApprovalGateOutcome> {
+  let gate: typeof import("./agentApprovalGate");
+  try {
+    gate = await import("./agentApprovalGate");
+  } catch {
+    return { kind: "pass" };
+  }
+  return gate.runApprovalGate(input);
+}
+
+/**
  * ターンの `executeTool`。authority を最初に確かめ、ask_user・run_research・既に
  * system prompt へ全文を入れた Codex entry の 3 つをここで横取りし、残りを注入された
  * `executeTool` へ渡す。書き込みの権限がこの turn の assistant message に結び付いているか、行の予約前に確かめる。
@@ -441,6 +466,8 @@ export function createGuardedExecuteTool(input: {
   ) => Promise<ToolResult | null>;
   fullyInjectedIds: ReadonlySet<string>;
   chatMessageId: string;
+  /** 承認の関門が使う turn の値。渡さなければ関門は動かない。 */
+  approval?: Omit<ApprovalGateTurn, "assertTurnAuthority">;
 }): ExecuteTool {
   const {
     executeTool,
@@ -450,6 +477,7 @@ export function createGuardedExecuteTool(input: {
     beforeExecute,
     fullyInjectedIds,
     chatMessageId,
+    approval,
   } = input;
   return async (name, toolCallId, params, authorization) => {
     assertTurnAuthority();
@@ -464,17 +492,32 @@ export function createGuardedExecuteTool(input: {
       fullyInjectedIds,
     );
     if (injectedEntryResult) return injectedEntryResult;
+    // AI の書き換えは、作者が承認カードで承認した後にだけ許可を得て実行する（A2）。
+    // 旗が閉じている間と、応答に許可が付いている呼び出しは、何もせず今の経路を通る。
+    let grant: AgentToolAuthorization | undefined = authorization;
+    if (
+      AGENT_APPROVAL_ENABLED &&
+      approval &&
+      !authorization &&
+      PROTECTED_TOOLS.has(name)
+    ) {
+      const outcome = await runApprovalGateLazily({
+        name,
+        toolCallId,
+        turn: { ...approval, assertTurnAuthority },
+      });
+      if (outcome.kind === "result") return outcome.result;
+      if (outcome.kind === "granted") grant = outcome.authorization;
+    }
     const denied = writeGrantFailure(
       name,
       toolCallId,
       params,
-      authorization,
+      grant,
       chatMessageId,
     );
     if (denied) return denied;
-    const boundAuthorization = authorization
-      ? { ...authorization, chatMessageId }
-      : undefined;
+    const boundAuthorization = grant ? { ...grant, chatMessageId } : undefined;
     const failed = await beforeExecute(name, toolCallId, !!boundAuthorization);
     if (failed) return failed;
     return boundAuthorization

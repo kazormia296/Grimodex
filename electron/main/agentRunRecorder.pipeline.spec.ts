@@ -1918,6 +1918,59 @@ describe("AgentRun recorder against the real Native addon", () => {
       version: 2,
     });
   });
+
+  it("profile の制限の有効化の中断（5-4a）は、profile_switched の理由で実 Native に残る", async () => {
+    const { native, recorder, turn, status } = await openFixture();
+    expect(await recorder.interruptAll("profile_switched")).toEqual([]);
+    expect(await status()).toMatchObject({ status: "interrupted" });
+    const { rows } = JSON.parse(
+      await native.dbExecute(
+        "SELECT status, interrupt_reason FROM agent_runs WHERE project_id = ? AND chat_session_id = ? AND turn_id = ?",
+        [turn.projectId, turn.chatSessionId, turn.operationId],
+        "all",
+      ),
+    ) as { rows: unknown[] };
+    expect(rows).toEqual([
+      { status: "interrupted", interrupt_reason: "profile_switched" },
+    ]);
+  });
+});
+
+describe("profileEgress の信頼済み束縛の読み取り口（5-4b-1）", () => {
+  it("Ready の間だけ open した path と Native の束縛 token を返し、閉じると null に戻る", async () => {
+    const { native, openResult, workspacePath } = await openFixture();
+    const profile = await createProfileEgressGate(native);
+    expect(profile.readTrustedWorkspaceBinding).toBeTypeOf("function");
+    expect(profile.readTrustedWorkspaceBinding?.()).toBeNull();
+
+    profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    // Open の結果だけが届いた窓（Opened／Ready の通知はまだ）でも、結果の束縛の token を返す。
+    const opened = JSON.parse(openResult) as {
+      lifecycle: { bindingToken: string };
+    };
+    expect(profile.readTrustedWorkspaceBinding?.()).toEqual({
+      workspaceId: workspacePath,
+      bindingToken: opened.lifecycle.bindingToken,
+    });
+    const view = JSON.parse(await native.getWorkspaceLifecycleView!()) as {
+      status: string;
+      bindingToken: string;
+    };
+    profile.observeBackendEvent?.("workspace:lifecycle-state", view);
+    expect(view.status).toBe("ready");
+    // 切替の coordinator が `before` に取る値と、後で Native から直接読む値は、同じ値域でなければならない。
+    expect(profile.readTrustedWorkspaceBinding?.()).toEqual({
+      workspaceId: workspacePath,
+      bindingToken: view.bindingToken,
+    });
+
+    await native.shutdownWorkspaceLifecycle();
+    profile.observeBackendEvent?.(
+      "workspace:lifecycle-state",
+      JSON.parse(await native.getWorkspaceLifecycleView!()),
+    );
+    expect(profile.readTrustedWorkspaceBinding?.()).toBeNull();
+  });
 });
 
 const productWriters = {

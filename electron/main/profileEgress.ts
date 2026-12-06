@@ -1050,6 +1050,17 @@ export interface ProfileEgressGate {
   observeWorkspaceLifecycleResult?(payload: unknown): void;
   /** Trusted successful Native Open result plus the main-validated target. */
   observeWorkspaceOpenResult?(payload: unknown, workspacePath: string): void;
+  /**
+   * Main-only: the Ready workspace the gate already trusts, read synchronously
+   * for the AgentRun recording (A3 5-4b). Never exposed to the renderer.
+   */
+  readTrustedWorkspaceBinding?(): TrustedWorkspaceBinding | null;
+}
+
+/** The Ready workspace target and Native binding token the gate trusts. */
+export interface TrustedWorkspaceBinding {
+  readonly workspaceId: string;
+  readonly bindingToken: string;
 }
 
 /**
@@ -1067,6 +1078,7 @@ export interface ProductProfileEgressGate extends ProfileEgressGate {
     consumed: ConsumedProfileActivation,
   ): Promise<ProfileEgressStatusView>;
   noteAppQuitting(): void;
+  readTrustedWorkspaceBinding(): TrustedWorkspaceBinding | null;
 }
 
 interface ReadyWorkspaceBinding {
@@ -1145,6 +1157,32 @@ class NativeBoundProfileEgressGate implements ProductProfileEgressGate {
   private pendingOpenedWorkspaceBinding: ReadyWorkspaceBinding | null = null;
   private readonly identities = new Map<number, MainIssuedCallerIdentity>();
   private readonly registrationErrors = new Map<number, string>();
+
+  /**
+   * Non-null only at a terminal Ready observation whose binding token and
+   * target agree with the last Ready proof. Transition, recovery-required,
+   * closed and a restore that has not been proven unchanged return null, so a
+   * caller that compares against it fails closed.
+   */
+  readTrustedWorkspaceBinding(): TrustedWorkspaceBinding | null {
+    const ready = this.lastReadyWorkspaceBinding;
+    if (
+      ready === null ||
+      this.workspaceId === null ||
+      this.recoveryWorkspaceId !== null ||
+      this.lifecycleStatus !== "ready" ||
+      this.lifecycleActivation !== "ready" ||
+      this.lifecycleBindingToken === null ||
+      ready.bindingToken !== this.lifecycleBindingToken ||
+      ready.workspaceId !== this.workspaceId
+    ) {
+      return null;
+    }
+    return {
+      workspaceId: this.workspaceId,
+      bindingToken: this.lifecycleBindingToken,
+    };
+  }
 
   get restricted(): boolean {
     return this._restricted;
