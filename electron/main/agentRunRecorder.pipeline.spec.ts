@@ -1936,6 +1936,35 @@ describe("AgentRun recorder against the real Native addon", () => {
   });
 });
 
+describe("profileEgress の信頼済み束縛の読み取り口（5-4b-1）", () => {
+  it("Ready の間だけ open した path と Native の束縛 token を返し、閉じると null に戻る", async () => {
+    const { native, openResult, workspacePath } = await openFixture();
+    const profile = await createProfileEgressGate(native);
+    expect(profile.readTrustedWorkspaceBinding).toBeTypeOf("function");
+    expect(profile.readTrustedWorkspaceBinding?.()).toBeNull();
+
+    profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    const view = JSON.parse(await native.getWorkspaceLifecycleView!()) as {
+      status: string;
+      bindingToken: string;
+    };
+    profile.observeBackendEvent?.("workspace:lifecycle-state", view);
+    expect(view.status).toBe("ready");
+    // 切替の coordinator が `before` に取る値と、後で Native から直接読む値は、同じ値域でなければならない。
+    expect(profile.readTrustedWorkspaceBinding?.()).toEqual({
+      workspaceId: workspacePath,
+      bindingToken: view.bindingToken,
+    });
+
+    await native.shutdownWorkspaceLifecycle();
+    profile.observeBackendEvent?.(
+      "workspace:lifecycle-state",
+      JSON.parse(await native.getWorkspaceLifecycleView!()),
+    );
+    expect(profile.readTrustedWorkspaceBinding?.()).toBeNull();
+  });
+});
+
 const productWriters = {
   stamp_scene_event: ["agent_scene_event_link", "agentSceneEventLink"],
   unstamp_scene_event: ["agent_scene_event_unlink", "agentSceneEventUnlink"],
