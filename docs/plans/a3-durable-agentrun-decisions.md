@@ -1073,6 +1073,7 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
     - **空の露出。** 4 tool の error でない結果は、露出の欄を必ず持つ。0 件・見つからない・「注入済み」の stub は空にする。error、project が無い、版が読めない行がある結果は欄を持たない。欄の無い error の結果を持つ回をどう扱うかは 5-3e で決める。
     - **上限を超える時。** 送り手も main も、先に basis の欄を落とし、それでも超える時に露出の欄も落とす。basis が無い結果はその結果が外れるだけだが、露出の欄が無いと回が判定できなくなるため。結果の本文は残す。
     - **代償。** 参照先や元の項目の版が上がっただけでも、その結果は再開で外れる。owner と待ちは 5-3b の送りのままで、新しい経路は無い。
+    - **求める引数（実装の確認で直した点）。** Mastra の durable run も版のために `includeSourceBasis` を真で渡す（`agentRuntime.ts` の `onSourceBasis`）ので、露出を同じ引数で求めると、記録の旗が閉じていても Mastra で露出の計算が走る。露出は executor の 3 つ目の引数 `includeExposure` で求め、renderer の主の loop だけが真にする。**残る制限：Mastra の経路は露出を記録しない**（binding が欄を写さず、Mastra 側の「注入済み」の応答にも欄が無い）。Mastra で記録する本（A3 の②Mastra）で、同じ欄を写す形を決める。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 
