@@ -38,11 +38,12 @@
 
 - **場面一覧の応答に `runId` を足す（DR-SRA-3 の「返すもの」への加算）。** 書き込み用の対象（組・現行の版・取り込み用データ）は、既存の Run bundle の取得（`projectId` と `runId` を要求し、Native が project の一致を確かめる）から取る。場面一覧の応答は `proposalId` と `revisionId` しか持たず、`runId` が無いと bundle を引けない。代案の「提案 id から run を引く新しい命令」は、自分のデータを読む命令の一覧を増やすので採らない。応答に足す欄は同じ project の Run の id だけで、H4 の防御（project の束縛を Native が確かめる、ページと上限、返すのは引用まで）は変わらない。`proposalSetId` は引き続き返さない（試験で固定）。新しい権限・送信先・保存は増えない。
 - **対象の照合。** Run bundle の組・提案・現行の版が、呼び手の `projectId`・`runId`・`proposalId`・`revisionId` と一致しなければ「古い」を返す（組の種類は `chronicle.extract.review@1`、版は提案の現行の版）。作品の切替は、変更の権威（`mutationAuthority`）で、書き込みの前と後に確かめる。
+- **承認済み・未取り込みを `approved-not-applied` で返す。** 既定は `review-only` で、承認後に設定で取り込みが拒まれても、承認は正常に記録されている。画面は PR 3 で「承認済み・年表への取り込みは設定で止まっています」と伝える。
 - **D9。** 取り込みの準備の直前ごとに、作品の年表の末尾の並びの値を `listEvents(projectId)` の最後の行から読む（空なら `null`）。`listEvents` の並びは `ordinal`、`id` の昇順で、Native の末尾の問い（`ORDER BY ordinal DESC, id DESC LIMIT 1`、`chronicle_operations.rs`）と同じ行を指す。`NEX_ORDER_NEIGHBOR_CHANGED` の時だけ、読み直して 1 回だけ準備し直し、2 回目の拒みは失敗として返す。操作の `afterOrdinal: null` は、Native が版から組み立て直す形（`placement: append-tail`、`commit.rs`）と同じ。
 - **A1。** 印の付いた現行の版だけ、`secret: false` の子の版を作り（既存の `recordChronicleProposalRevision`）、その版に作者の承認を記録し（既存の `recordChronicleProposalDecision`）、その 1 件を取り込む。印が無ければ改版しない。既存の関数の名前・引数・意味は変えない（`plannedProposalKey` の export を足しただけ）。組のほかの提案が未決・保留でも取り込める（D1・D5）。
 - **A4。** 拒否と保留は、既存の作者の決定を記録するだけ。
 - **A5。** 抽出の時点で付いた疑い（`probable-duplicate`）と、題を直した版は、承認の前に選択（別の出来事として入れる／同じものとして入れない／保留）を求める。題を直した版は、疑いの有無にかかわらず常に選択が要る。これは Native の規則（`current_chronicle_revision_requires_probable_duplicate_review`：現行の版の題が、計画の時点で封をした題と違えば選択が必要）と、既存の画面の再照合（`rematchHumanTitleRevision`：題を直した版は候補が無くても `probable-duplicate` 扱い）に合わせたもので、画面だけで省くと Native が承認を拒む。取り込みの時点で Native が新しく見つけた疑い（`NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED`）は「選択が要る」として返し、選択つきの決定を足して続ける。画面の判定は事前のもので、最終は Native が決める。
-- **A6。** 結果は判別付きの型：取り込み済み／選択が要る／決定の記録だけ／古い／失敗。失敗は、段（対象・改版・決定・準備・取り込み）、承認の記録の有無（不明を含む）、取り込みの有無（不明を含む）、再試行の方法、根拠の場面が変わったか、を持つ。承認の記録は取り消さず、取り込みだけやり直せる。結果の不明（IPC の outcome が unknown）は、年表に入ったと断定せず、再読み込みを勧める側に倒す。
+- **A6。** 結果は判別付きの型：取り込み済み／承認済み・未取り込み／選択が要る／決定の記録だけ／古い／失敗。失敗は、段（対象・改版・決定・準備・取り込み）、承認の記録の有無（不明を含む）、取り込みの有無（不明を含む）、再試行の方法、根拠の場面が変わったか、を持つ。承認の記録は取り消さず、取り込みだけやり直せる。結果の不明（IPC の outcome が unknown）は、年表に入ったと断定せず、再読み込みを勧める側に倒す。
 - 失敗の文言は作らない（PR 3）。呼び手も無い。
 - **作品の照合の補足。** 書き込みの前後は、現在の選択作品（`getCurrentProjectId`）と作業場の識別で確かめる。切り替えた後の古い参照は何も書かずに「古い」を返す。完了時に古いと判定されても、書けた結果があればそれを返す（書いた事実を報告する）。
 - **競合の制限。** 承認の記録の後、取り込みの準備の前に、別ウィンドウが同じ版を保留すると、Native は現行の承認が無いとして拒む。結果は「取り込みだけやり直す」を案内するが、再試行は保留を読んで「古い」で終わる（1 回余分で、誤って入ることはない）。

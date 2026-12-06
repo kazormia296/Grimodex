@@ -169,6 +169,9 @@ const neighborChanged = new Error("NEX_ORDER_NEIGHBOR_CHANGED: tail moved");
 const duplicateRequired = new Error(
   "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED: Proposal 'p1' revision 'r1' requires create-as-new approval",
 );
+const reviewOnly = new Error(
+  "NARRATIVE_REVIEW_ONLY: domain apply requires manual-apply or automatic runtime mode",
+);
 
 beforeEach(() => {
   currentProject.value = ref.projectId;
@@ -392,6 +395,99 @@ describe("single Chronicle proposal", () => {
         applications: [{ proposalId: "p1", revisionId: "r1" }],
       }),
     );
+  });
+
+  it.each([
+    { stage: "prepare", error: reviewOnly, reason: "review-only" },
+    { stage: "apply", error: reviewOnly, reason: "review-only" },
+    {
+      stage: "prepare",
+      error: new Error(
+        "NARRATIVE_ENGINE_DISABLED: narrative engine hard-disabled",
+      ),
+      reason: "engine-disabled",
+    },
+  ] as const)(
+    "reports approval without applying when $reason is enforced at $stage",
+    async ({ stage, error, reason }) => {
+      (stage === "prepare" ? prepare : apply).mockRejectedValueOnce(
+        new IpcInvokeError(commands[stage], {
+          code: "UNKNOWN",
+          message: error.message,
+          retryable: false,
+          outcome: "failed",
+        }),
+      );
+      await expect(approveAndApplyChronicleProposal(ref)).resolves.toEqual({
+        kind: "approved-not-applied",
+        ref: bound,
+        reason,
+        applied: false,
+        approvalRecorded: true,
+      });
+      expect(timeline).toEqual([
+        commands.bundle,
+        commands.decide,
+        "list-events",
+        commands.prepare,
+        ...(stage === "apply" ? [commands.apply] : []),
+      ]);
+    },
+  );
+
+  it("reports an existing approval when a retry is refused in review-only mode", async () => {
+    readBundle.mockResolvedValue(bundle({ approved: true }));
+    prepare.mockRejectedValueOnce(reviewOnly);
+
+    await expect(retryChronicleProposalApply(ref)).resolves.toEqual({
+      kind: "approved-not-applied",
+      ref: bound,
+      reason: "review-only",
+      applied: false,
+      approvalRecorded: true,
+    });
+    expect(timeline).toEqual([
+      commands.bundle,
+      "list-events",
+      commands.prepare,
+    ]);
+  });
+
+  it.each(["NARRATIVE_APPROVAL_REQUIRED", "NARRATIVE_RUNTIME_POLICY_CONFLICT"])(
+    "reports %s as a failure after approval",
+    async (code) => {
+      prepare.mockRejectedValueOnce(new Error(`${code}: refused`));
+      await expect(
+        approveAndApplyChronicleProposal(ref),
+      ).resolves.toMatchObject({
+        kind: "failed",
+        stage: "prepare",
+        code,
+        applied: false,
+        approvalRecorded: true,
+        retry: "apply-only",
+      });
+      expect(timeline).toEqual([
+        commands.bundle,
+        commands.decide,
+        "list-events",
+        commands.prepare,
+      ]);
+    },
+  );
+
+  it("reports failure when a review-only refusal prevents recording approval", async () => {
+    decide.mockRejectedValueOnce(reviewOnly);
+
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "failed",
+      stage: "decision",
+      code: "NARRATIVE_REVIEW_ONLY",
+      applied: false,
+      approvalRecorded: false,
+      retry: "approve",
+    });
+    expect(timeline).toEqual([commands.bundle, commands.decide]);
   });
 
   it.each(["prepare", "apply"] as const)(
@@ -749,6 +845,32 @@ describe("single Chronicle proposal", () => {
       });
     },
   );
+
+  it("reports approval when duplicate resolution cannot apply in review-only mode", async () => {
+    readBundle.mockResolvedValue(bundle({ probable: true }));
+    const review = await approveAndApplyChronicleProposal(ref);
+    if (review.kind !== "duplicate-review-required")
+      throw new Error("expected duplicate prompt");
+    apply.mockRejectedValueOnce(reviewOnly);
+
+    await expect(
+      resolveChronicleProposalDuplicate(review, "create-as-new"),
+    ).resolves.toEqual({
+      kind: "approved-not-applied",
+      ref: bound,
+      reason: "review-only",
+      applied: false,
+      approvalRecorded: true,
+    });
+    expect(timeline).toEqual([
+      commands.bundle,
+      commands.bundle,
+      commands.decide,
+      "list-events",
+      commands.prepare,
+      commands.apply,
+    ]);
+  });
 
   it.each([
     ["skip-as-same", "rejected"],

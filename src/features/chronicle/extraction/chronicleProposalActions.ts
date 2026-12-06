@@ -97,6 +97,13 @@ export type ChronicleProposalActionResult =
       readonly applied: true;
     }
   | {
+      readonly kind: "approved-not-applied";
+      readonly ref: BoundRef;
+      readonly reason: "review-only" | "engine-disabled";
+      readonly applied: false;
+      readonly approvalRecorded: true;
+    }
+  | {
       readonly kind: "decision-recorded";
       readonly ref: BoundRef;
       readonly decision: "rejected" | "held";
@@ -105,7 +112,7 @@ export type ChronicleProposalActionResult =
 
 function nativeCode(error: unknown): string {
   return (
-    String(error).match(/\bNEX_[A-Z0-9_]+(?=:)/u)?.[0] ??
+    String(error).match(/\b(?:NEX|NARRATIVE)_[A-Z0-9_]+(?=:)/u)?.[0] ??
     (error instanceof IpcInvokeError ? error.code : "UNKNOWN")
   );
 }
@@ -533,8 +540,24 @@ async function applyTarget(
           commitId: applied.commitId,
         };
       } catch (error) {
-        if (attempt !== 0 || nativeCode(error) !== "NEX_ORDER_NEIGHBOR_CHANGED")
-          throw error;
+        const code = nativeCode(error);
+        if (
+          (code === "NARRATIVE_REVIEW_ONLY" ||
+            code === "NARRATIVE_ENGINE_DISABLED") &&
+          !(error instanceof IpcInvokeError && error.outcome === "unknown")
+        ) {
+          return {
+            kind: "approved-not-applied",
+            ref,
+            reason:
+              code === "NARRATIVE_REVIEW_ONLY"
+                ? "review-only"
+                : "engine-disabled",
+            applied: false,
+            approvalRecorded: true,
+          };
+        }
+        if (attempt !== 0 || code !== "NEX_ORDER_NEIGHBOR_CHANGED") throw error;
       }
     }
   } catch (error) {
