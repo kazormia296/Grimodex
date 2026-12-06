@@ -2009,6 +2009,10 @@ export async function startCodexStructureExtraction(
       }),
       blockedReason: item.blockedReason,
       hypothesisId: item.hypothesisId,
+      ...(identityCorrectionByHypothesisId.get(item.hypothesisId)?.summary
+        ?.kind === "conflict"
+        ? { learnedRuleConflict: true }
+        : {}),
     };
   });
 
@@ -3481,6 +3485,54 @@ function rebuildEntityFromNative(args: {
   };
 }
 
+/**
+ * 開き直した時に、覚えた規則が食い違う表記の提案へ印を付ける。解析の時と同じ入力（表記と、根拠の
+ * 場面）で規則を読み直す。まだ決めていない提案だけを読み、読み取りが失敗しても開き直しは止めない。
+ */
+async function markLearnedRuleConflicts(
+  projectId: string,
+  proposals: readonly CodexEntityReviewProposal[],
+): Promise<CodexEntityReviewProposal[]> {
+  const targets = proposals.filter(
+    (proposal) =>
+      !proposal.application &&
+      (proposal.status === "unreviewed" ||
+        proposal.status === "deferred" ||
+        proposal.status === "held"),
+  );
+  if (targets.length === 0) return [...proposals];
+  const inputs = targets.map((proposal) => ({
+    surface: proposal.displayTitle,
+    sceneIds: [
+      ...new Set(
+        proposal.evidence.flatMap(({ sceneId }) => (sceneId ? [sceneId] : [])),
+      ),
+    ],
+  }));
+  const conflicted = new Set<string>();
+  try {
+    // 読み取りの IPC は 1 回 2,000 表記まで（ipcContract.ts）。
+    for (let at = 0; at < inputs.length; at += 2_000) {
+      const batch = await resolveIdentityCorrectionSurfaces(
+        projectId,
+        inputs.slice(at, at + 2_000),
+      );
+      batch.resolutions.forEach((resolution, offset) => {
+        if (summarizeRuleOutcome(resolution.byScene)?.kind === "conflict") {
+          conflicted.add(targets[at + offset]!.proposalId);
+        }
+      });
+    }
+  } catch {
+    return [...proposals];
+  }
+  return proposals.map((proposal) =>
+    conflicted.has(proposal.proposalId)
+      ? { ...proposal, learnedRuleConflict: true }
+      : proposal,
+  );
+}
+
 /** decision の記録（decisionJson）から、一括で通した印と、承認前へ戻された印を復元する。 */
 function bindDecisionMarksFromNative(
   native: ReviewBundleProposal,
@@ -3837,13 +3889,16 @@ export async function getCodexStructureExtractionReview(
     evidenceByProposalId: artifact.evidenceByProposalId,
   });
 
-  const proposals = entityNatives.flatMap((native) => {
-    const row = rebuildEntityFromNative({
-      native,
-      evidence: artifact.evidenceByProposalId.get(native.proposalId) ?? [],
-    });
-    return row ? [row] : [];
-  });
+  const proposals = await markLearnedRuleConflicts(
+    scope.projectId,
+    entityNatives.flatMap((native) => {
+      const row = rebuildEntityFromNative({
+        native,
+        evidence: artifact.evidenceByProposalId.get(native.proposalId) ?? [],
+      });
+      return row ? [row] : [];
+    }),
+  );
   if (proposals.length === 0 && entityNatives.length > 0) {
     throw new Error(
       `Codex structure extraction run ${runId} missing review payloads for entities`,
