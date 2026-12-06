@@ -6,7 +6,7 @@
 
 - 利用者の回答の原文は `claude/nir1-contracts` の commit `116dae809`。選択肢の文は「①やり直しも重複の調べ直しに替える、② ID の変更を拒む」。段 5（既定を開ける）より前に直す（時期の置き方は担当と統合の読み）。
 - 起案：`nir1-chronicle-scene-review-apply-proposal/1`（確認 50）の D2 は「redo の検査は変えない」。①はこれを改める。SHA-256 で固定した起案の本文は書き換えず、この記録と NIR0-CERT の追補に残す。
-- 基点：`5bf3d5231`（段 1 の merge）。枝は `claude/sra1-redo-event-id`。候補の base・head・tree と検査の受領は PR 本文に残す。
+- 基点：`5bf3d5231`（段 1 の merge）。枝は `claude/sra1-redo-eventid`。候補の base・head・tree と検査の受領は PR 本文に残す。
 
 ## 信頼境界
 
