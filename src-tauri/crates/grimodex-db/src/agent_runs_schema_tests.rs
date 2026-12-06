@@ -107,6 +107,63 @@ fn 保存の証拠と返答本文の有無を読み取り専用で区別する()
 }
 
 #[test]
+fn 部分保存の印がある返答は完全保存に数えない() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s"]);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO chat_messages (id,session_id,role,content,metadata) VALUES
+                ('timeout-body','s','assistant','answer','{\"stopped\":true,\"stop_reason\":\"approval_timeout\"}'),
+                ('timeout-empty','s','assistant','','{\"stopped\":true,\"stop_reason\":\"approval_timeout\"}'),
+                ('resuming','s','assistant','','{\"resuming\":true}'),
+                ('stopped','s','assistant','','{\"stopped\":true}'),
+                ('invalid-json','s','assistant','','not json'),
+                ('array','s','assistant','','[1]'),
+                ('not-resuming','s','assistant','','{\"resuming\":false}'),
+                ('user-stop','s','assistant','','{\"stop_reason\":\"user_stop\"}');",
+        )?;
+        Ok(())
+    })
+    .expect("seed messages");
+    let before = 読み取り前後の状態(&db);
+
+    for (assistant, complete, content, partial) in [
+        ("timeout-body", false, true, true),
+        ("timeout-empty", false, false, true),
+        ("resuming", false, false, true),
+        ("stopped", true, false, false),
+        ("invalid-json", true, false, false),
+        ("array", true, false, false),
+        ("not-resuming", true, false, false),
+        ("user-stop", true, false, false),
+        ("missing", false, false, false),
+    ] {
+        let request = serde_json::from_value(json!({
+            "projectId": "p",
+            "chatSessionId": "s",
+            "userMessageId": "missing-user",
+            "assistantMessageId": assistant,
+        }))
+        .expect("valid request");
+        let actual = agent_runs::read_turn_persistence(&db, request).expect("read persistence");
+        let mut expected = json!({
+            "userMessageComplete": false,
+            "assistantMessageComplete": complete,
+            "assistantContentPresent": content,
+        });
+        if partial {
+            expected["assistantPartial"] = json!(true);
+        }
+        assert_eq!(
+            serde_json::to_value(actual).expect("serialize persistence"),
+            expected,
+            "{assistant}"
+        );
+    }
+    assert!(読み取り前後の状態(&db) == before);
+}
+
+#[test]
 fn 履歴切断は同じ会話の作者行と起点以前の順序を照合する() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["s", "other"]);

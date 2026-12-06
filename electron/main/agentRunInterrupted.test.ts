@@ -385,6 +385,25 @@ it.each([
     false,
   ],
   [
+    "部分保存で本文あり",
+    {},
+    { assistantContentPresent: true, assistantPartial: true },
+    "resumable",
+    true,
+    true,
+  ],
+  [
+    "保存中の部分保存で本文あり",
+    {
+      finalizingTargetStatus: "completed",
+      finalizingTargetReason: "completed",
+    },
+    { assistantContentPresent: true, assistantPartial: true },
+    "interrupted_during_save",
+    true,
+    false,
+  ],
+  [
     "空の停止行だけでは a'' にならない",
     {
       finalizingTargetStatus: "cancelled",
@@ -957,6 +976,25 @@ it.each([
     '{"userMessageComplete":false,"assistantMessageComplete":false,"assistantContentPresent":false}',
   );
   await vi.advanceTimersByTimeAsync(0);
+  expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["真偽でない部分保存", false, "true"],
+  ["部分保存と完全保存が同時", true, true],
+])("%s を unavailable にする", async (_name, complete, partial) => {
+  const f = fixture();
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: false,
+      assistantMessageComplete: complete,
+      assistantContentPresent: false,
+      assistantPartial: partial,
+    }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+    value("unavailable"),
+  );
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
 });
 
@@ -1735,6 +1773,21 @@ it("流し直しの保存範囲が none でも終端直前に作者行が欠け�
   await f.recover();
   f.persistence(false, true).mockResolvedValueOnce(
     '{"userMessageComplete":true,"assistantMessageComplete":true,"assistantContentPresent":false}',
+  );
+  await expect(f.close()).resolves.toEqual(value("needs_preserve"));
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("流し直しで作者行が保存済みでも返答が部分保存なら閉じない", async () => {
+  const f = fixture(stop);
+  await f.recover();
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: true,
+      assistantMessageComplete: false,
+      assistantContentPresent: true,
+      assistantPartial: true,
+    }),
   );
   await expect(f.close()).resolves.toEqual(value("needs_preserve"));
   expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
