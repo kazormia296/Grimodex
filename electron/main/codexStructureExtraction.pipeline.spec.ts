@@ -601,7 +601,16 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
   // 訂正の規則（ERM PR 3、DR-M3-41）：Native は申告を解き直し、版の根拠の場面・
   // 保存名簿・payload の形を照合する。Native を mock した単体の試験では形の食い違いが
   // 見えないので、実 Native で適用まで通す。
-  it("訂正の規則で結んだ版を実 Native が受け付け、復元と一致する", async () => {
+  it.each([
+    {
+      name: "訂正の規則で結んだ版を実 Native が受け付け、復元と一致する",
+      exclude: false,
+    },
+    {
+      name: "別人の規則で完全一致を除外し、実 Native に適用履歴を残す",
+      exclude: true,
+    },
+  ])("$name", async ({ exclude }) => {
     const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-rule-"));
     roots.push(root);
     const appData = path.join(realpathSync(root), "app-data");
@@ -724,8 +733,47 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       id: "csx-rule-target",
       projectId,
       type: "character",
-      name: "規則の結び先（架空）",
+      name: exclude ? target.displayTitle : "規則の結び先（架空）",
     });
+    if (exclude) {
+      const beforeRule = await extract();
+      const beforeBinding = (beforeRule.proposals as Proposal[]).find(
+        (proposal) => proposal.displayTitle === target.displayTitle,
+      )!.proposal.payload.binding;
+      expect(beforeBinding.kind).toBe("bind-existing");
+      expect(
+        api.resolveCodexEntitySourceKey(
+          beforeBinding.entityRef,
+          beforeRule.catalog,
+        ),
+      ).toBe("csx-rule-target");
+
+      const exclusion = await createIdentityCorrectionRule(projectId, {
+        kind: "cannot-link-surface",
+        scopeKind: "any",
+        surfaceText: target.displayTitle,
+        entryId: "csx-rule-target",
+      });
+      const afterRule = await extract();
+      const proposal = (afterRule.proposals as Proposal[]).find(
+        (row) => row.displayTitle === target.displayTitle,
+      )!;
+      expect(proposal.proposal.payload.binding.kind).toBe("create-new");
+      const history = await rows(
+        `SELECT outcome, reason_code AS reasonCode, output_proposal_revision_id AS outputRevisionId
+           FROM identity_correction_applications
+          WHERE input_proposal_revision_id = ? AND rule_revision_id = ?`,
+        [proposal.revisionId, exclusion.id],
+      );
+      expect(history).toEqual([
+        {
+          outcome: "unchanged",
+          reasonCode: "surface-entry-excluded",
+          outputRevisionId: null,
+        },
+      ]);
+      return;
+    }
     const ruleFields = {
       kind: "must-link-surface",
       scopeKind: "any",

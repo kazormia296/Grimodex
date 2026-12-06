@@ -28955,6 +28955,7 @@ export async function createBrowserMock(
         return "" as T;
       case "external_mount_scan":
         return { dirs: [], files: [] } as T;
+      // The browser cannot resolve or record project rules. Keep the read-failure fallback.
       case "identity_correction_rules_list":
       case "identity_correction_resolve_surfaces":
       case "identity_correction_extraction_apply":
