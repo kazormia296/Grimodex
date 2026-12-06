@@ -206,6 +206,7 @@ describe("getChronicleExtractionReview cold-start restore", () => {
         ],
         proposalSet: {
           proposalSetId: "set-satisfied",
+          projectId: "project-cold",
           runId,
           setKind: "chronicle.extract.review@1",
         },
@@ -515,7 +516,7 @@ describe("getChronicleExtractionReview cold-start restore", () => {
         cancelled: 0,
       },
     });
-    getRunReviewBundleMock.mockResolvedValue({
+    const initialBundle = {
       runId: "run-cold-current-revision",
       projectId: "project-cold",
       artifacts: [
@@ -613,7 +614,8 @@ describe("getChronicleExtractionReview cold-start restore", () => {
           },
         },
       ],
-    });
+    };
+    getRunReviewBundleMock.mockResolvedValue(initialBundle);
 
     const restored = await getChronicleExtractionReview(
       "run-cold-current-revision",
@@ -649,6 +651,15 @@ describe("getChronicleExtractionReview cold-start restore", () => {
     createHumanDerivedRevisionMock.mockResolvedValue({
       revisionId: "revision-3-reverted",
       reconciliationEnvelopeDigest: `sha256:${"e".repeat(64)}`,
+    });
+    getRunReviewBundleMock.mockResolvedValue({
+      ...initialBundle,
+      proposals: initialBundle.proposals.map((proposal) => ({
+        ...proposal,
+        currentRevisionId: "revision-3-reverted",
+        payloadJson: { ...currentPayload, title: plannedPayload.title },
+        reconciliationEnvelopeDigest: `sha256:${"e".repeat(64)}`,
+      })),
     });
     await reviseChronicleProposal({
       proposalId: "prop-current-revision",
@@ -875,6 +886,141 @@ describe("restoreChronicleExtractionReview candidate fallback", () => {
     getRunReviewBundleMock.mockReset();
     getRunMock.mockReset();
     listResumableRunsMock.mockReset();
+  });
+
+  it("cold resumes a partially applied run with approved, held and untouched proposals", async () => {
+    const runId = "run-partial";
+    const scope = {
+      projectId: "project-cold",
+      workspacePath: "/ws/cold",
+      openRevision: 3,
+    };
+    const run = {
+      runId,
+      projectId: scope.projectId,
+      surfacePathId: "chronicle.extract",
+      status: "completed",
+    };
+    listResumableRunsMock.mockResolvedValue([{ run }]);
+    getRunMock.mockResolvedValue({
+      run: { ...run, coverageJson: {} },
+      taskCounts: {},
+    });
+    const statuses = ["approved", "approved", "held", "unreviewed"] as const;
+    const bodies = statuses.map((_, i) =>
+      sampleProposal({ eventId: `event-${i}`, title: `出来事 ${i}` }),
+    );
+    const bundle = {
+      runId,
+      projectId: scope.projectId,
+      proposalSet: {
+        proposalSetId: "set-partial",
+        runId,
+        projectId: scope.projectId,
+        setKind: "chronicle.extract.review@1",
+      },
+      artifacts: [
+        ...supportArtifacts(runId, "hyp"),
+        {
+          artifactId: "partial-plan",
+          runId,
+          taskId: "plan",
+          attemptId: "plan-attempt",
+          artifactKind: CHRONICLE_EXTRACT_ARTIFACT_KINDS.proposals,
+          payloadStorage: "inline-json",
+          payloadJson: {
+            proposals: bodies,
+            planned: bodies.map((proposal) => ({
+              proposal,
+              hypothesisId: "hyp",
+              match: { status: "none" },
+            })),
+          },
+        },
+      ],
+      proposals: bodies.map((payloadJson, i) => ({
+        proposalId: `p-${i}`,
+        proposalSetId: "set-partial",
+        proposalKey: `event-${i}:${i}`,
+        kind: "chronicle.create-event@1",
+        status: statuses[i],
+        payloadJson,
+        currentRevisionId: `r-${i}`,
+        latestDecision:
+          i === 3
+            ? null
+            : {
+                proposalId: `p-${i}`,
+                revisionId: `r-${i}`,
+                decision: statuses[i],
+                decisionJson:
+                  i === 2 ? { probableDuplicateChoice: "hold" } : {},
+              },
+        application:
+          i === 0
+            ? {
+                commitId: "commit-first",
+                revisionId: "r-0",
+                applicationKind: "normal",
+                appliedEntityKind: "chronicle-event",
+                appliedEntityId: "event-0",
+              }
+            : null,
+        bulkApproval: {
+          eligible: i === 3,
+          reasons: i === 3 ? [] : [i === 0 ? "applied" : statuses[i]],
+        },
+      })),
+    };
+    getRunReviewBundleMock.mockResolvedValue(bundle);
+
+    const restored = await restoreChronicleExtractionReview(scope);
+    expect(restored?.proposals).toMatchObject([
+      {
+        proposalId: "p-0",
+        revisionId: "r-0",
+        status: "approved",
+        application: { commitId: "commit-first" },
+      },
+      {
+        proposalId: "p-1",
+        revisionId: "r-1",
+        status: "approved",
+        application: null,
+      },
+      {
+        proposalId: "p-2",
+        status: "held",
+        application: null,
+        probableDuplicateChoice: "hold",
+      },
+      {
+        proposalId: "p-3",
+        status: "unreviewed",
+        application: null,
+        bulkApproval: { eligible: true },
+      },
+    ]);
+    expect(listResumableRunsMock).toHaveBeenCalledWith({
+      projectId: scope.projectId,
+      surfacePathId: run.surfacePathId,
+      limit: 5,
+    });
+
+    resetChronicleExtractionStoreForTests();
+    let release!: (value: typeof bundle) => void;
+    getRunReviewBundleMock.mockImplementationOnce(
+      () =>
+        new Promise<typeof bundle>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const pending = restoreChronicleExtractionReview(scope);
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    setCurrentWorkspaceIdentity({ path: "/ws/new", openRevision: 4 });
+    release(bundle);
+    expect(await pending).toBeNull();
+    expect(useChronicleExtractionStore.getState().projection).toBeNull();
   });
 
   it.each(["actual", "planned"] as const)(

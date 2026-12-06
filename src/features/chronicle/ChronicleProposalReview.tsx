@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChronicleEvidencePane } from "./ChronicleEvidencePane";
 import { appliedState, ChronicleProposalCard } from "./ChronicleProposalCard";
@@ -9,8 +9,7 @@ import { orderProposalsForReview } from "./chronicleBulkApprovalReasons";
 import {
   bulkApproveChronicleProposals,
   ChronicleBulkApproveCommandError,
-  decideChronicleProbableDuplicate,
-  decideChronicleProposal,
+  refreshChronicleReview,
   reapproveChronicleProposals,
   reviseChronicleProposal,
   type ChronicleBulkApproveOutcome,
@@ -24,6 +23,40 @@ import {
   type ProbableDuplicateChoice,
 } from "./chronicleExtractionStore";
 
+import { tryAcquireChronicleAction } from "./chronicleActionLock";
+import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
+import {
+  approveAndApplyChronicleProposal,
+  recordChronicleProposalRejectionOrHold,
+  resolveChronicleProposalDuplicate,
+  retryChronicleProposalApply,
+  type ChronicleProposalActionRef,
+  type ChronicleProposalActionResult,
+} from "./extraction/chronicleProposalActions";
+import {
+  captureMutationAuthority,
+  isCurrentMutationAuthority,
+} from "@/features/concurrency/mutationAuthority";
+import { getCurrentProjectId } from "@/features/project/projectStore";
+import { IpcInvokeError } from "@/lib/tauri";
+
+type DuplicateReview = Extract<
+  ChronicleProposalActionResult,
+  { kind: "duplicate-review-required" }
+>;
+type CardAction =
+  | { kind: "approve" | "retry-apply" }
+  | { kind: "decide"; decision: "rejected" | "held" }
+  | {
+      kind: "resolve";
+      review: DuplicateReview;
+      choice: ProbableDuplicateChoice;
+    };
+type CardFeedback = {
+  result: ChronicleProposalActionResult;
+  action: CardAction;
+};
+
 export interface ChronicleProposalReviewProps {
   readonly proposals?: readonly ChronicleReviewProposal[];
   readonly selectedProposalId?: string | null;
@@ -31,6 +64,7 @@ export interface ChronicleProposalReviewProps {
   readonly onEvidenceClick?: (evidence: ChronicleReviewEvidenceQuote) => void;
   /** When true, reads/writes the chronicleExtractionStore. */
   readonly boundToStore?: boolean;
+  readonly onImported?: () => void;
 }
 
 const EMPTY_PROPOSALS: readonly ChronicleReviewProposal[] = [];
@@ -45,22 +79,27 @@ export function ChronicleProposalReview({
   onSelectProposal,
   onEvidenceClick,
   boundToStore = true,
+  onImported,
 }: ChronicleProposalReviewProps) {
   const storeProjection = useChronicleExtractionStore((s) => s.projection);
   const storeSelected = useChronicleExtractionStore(
     (s) => s.selectedProposalId,
   );
   const selectProposal = useChronicleExtractionStore((s) => s.selectProposal);
-  const tryBeginReviewMutation = useChronicleExtractionStore(
-    (s) => s.tryBeginReviewMutation,
+  const reviewGeneration = useChronicleExtractionStore(
+    (s) => s.reviewGeneration,
   );
-  const endReviewMutation = useChronicleExtractionStore(
-    (s) => s.endReviewMutation,
+  const reviewNeedsReload = useChronicleExtractionStore(
+    (s) => s.reviewNeedsReload,
+  );
+  const reviewMutationInFlight = useChronicleExtractionStore(
+    (s) => s.reviewMutationCount > 0,
   );
   const applyMutationInFlight = useChronicleExtractionStore(
     (s) => s.applyMutationInFlight,
   );
 
+  ensureChronicleActionResultTranslations();
   const { t } = useTranslation();
   const proposals = useMemo(
     () => proposalsProp ?? storeProjection?.proposals ?? EMPTY_PROPOSALS,
@@ -90,8 +129,28 @@ export function ChronicleProposalReview({
   const [draftTitle, setDraftTitle] = useState<string | null>(null);
   const [draftNote, setDraftNote] = useState<string | null>(null);
   const [persistError, setPersistError] = useState<string | null>(null);
-  const [persisting, setPersisting] = useState(false);
-  const persistingRef = useRef(false);
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const [feedback, setFeedback] = useState<{
+    generation: number;
+    cards: ReadonlyMap<string, CardFeedback>;
+  }>({ generation: reviewGeneration, cards: new Map() });
+  const cards =
+    feedback.generation === reviewGeneration ? feedback.cards : null;
+  const rememberResult = (proposalId: string, next: CardFeedback | null) =>
+    setFeedback((previous) => {
+      const cards = new Map(
+        previous.generation === reviewGeneration ? previous.cards : [],
+      );
+      if (next) cards.set(proposalId, next);
+      else cards.delete(proposalId);
+      return { generation: reviewGeneration, cards };
+    });
   const [bulkOutcome, setBulkOutcome] =
     useState<ChronicleBulkApproveOutcome | null>(null);
   const [reapproveOutcome, setReapproveOutcome] = useState<{
@@ -111,57 +170,161 @@ export function ChronicleProposalReview({
     else if (boundToStore) selectProposal(proposalId);
   };
 
-  const runPersist = async (action: () => Promise<unknown>) => {
-    if (persistingRef.current || !tryBeginReviewMutation()) return;
-    persistingRef.current = true;
-    setPersisting(true);
+  const runPersist = async (
+    action: (
+      canReport: () => boolean,
+      isCurrent: () => boolean,
+    ) => Promise<void>,
+    reload = false,
+  ) => {
+    if (!boundToStore || !storeProjection) return;
+    const state = useChronicleExtractionStore.getState();
+    const { projectId } = storeProjection;
+    const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+    const isCurrent = () =>
+      isCurrentMutationAuthority(authority) &&
+      useChronicleExtractionStore.getState().reviewGeneration ===
+        reviewGeneration;
+    if (!isCurrent() || (!reload && state.reviewNeedsReload)) return;
+    const release = tryAcquireChronicleAction(projectId);
+    if (!release) return;
+    if (!state.tryBeginReviewMutation()) {
+      release();
+      return;
+    }
+    const canReport = () => mounted.current && isCurrent();
     setPersistError(null);
     try {
-      await action();
-    } catch (error) {
-      setPersistError(
-        error instanceof Error ? error.message : "提案の保存に失敗しました",
-      );
+      await action(canReport, isCurrent);
+    } catch {
+      if (isCurrent()) await refreshChronicleReview(isCurrent);
+      if (canReport())
+        setPersistError(t("chronicle.actionResult.refreshFailed"));
     } finally {
-      persistingRef.current = false;
-      endReviewMutation();
-      setPersisting(false);
+      state.endReviewMutation();
+      release();
     }
   };
 
-  const handleDecide = (
-    proposalId: string,
-    status: ChronicleReviewProposal["status"],
+  const handleCardAction = (
+    proposal: ChronicleReviewProposal,
+    action: CardAction,
   ) => {
-    if (!boundToStore) return;
-    void runPersist(async () => {
-      await decideChronicleProposal({ proposalId, status });
-      setBulkOutcome(null);
+    const { proposalId, revisionId } = proposal;
+    if (!storeProjection || !revisionId) return;
+    const { projectId, runId, proposalSetId } = storeProjection;
+    const ref: ChronicleProposalActionRef = {
+      projectId,
+      runId,
+      proposalSetId: proposalSetId ?? undefined,
+      proposalId,
+      revisionId,
+    };
+    void runPersist(async (canReport, isCurrent) => {
+      let result: ChronicleProposalActionResult;
+      try {
+        result = await (action.kind === "resolve"
+          ? resolveChronicleProposalDuplicate(action.review, action.choice)
+          : action.kind === "decide"
+            ? recordChronicleProposalRejectionOrHold(ref, action.decision)
+            : action.kind === "retry-apply"
+              ? retryChronicleProposalApply(ref)
+              : approveAndApplyChronicleProposal(ref));
+      } catch {
+        result = {
+          kind: "failed",
+          ref,
+          stage: "target",
+          code: "UNKNOWN",
+          applied: "unknown",
+          approvalRecorded: "unknown",
+          retry: "reload",
+          evidenceChanged: false,
+          changedSceneIds: [],
+        };
+      }
+      if (!isCurrent()) return;
+      await refreshChronicleReview(isCurrent);
+      if (!isCurrent()) return;
+      if (canReport()) {
+        setBulkOutcome(null);
+        rememberResult(proposalId, { result, action });
+      }
+      const observed = useChronicleExtractionStore
+        .getState()
+        .projection?.proposals.find((row) => row.proposalId === proposalId);
+      if (
+        result.kind === "applied" ||
+        result.kind === "already-applied" ||
+        observed?.application
+      )
+        onImported?.();
     });
   };
 
-  const handleDuplicateChoice = (
-    proposalId: string,
-    choice: ProbableDuplicateChoice,
-  ) => {
-    if (!boundToStore) return;
-    void runPersist(async () => {
-      await decideChronicleProbableDuplicate({ proposalId, choice });
-      setBulkOutcome(null);
-    });
+  const handleReload = (proposalId?: string) => {
+    void runPersist(async (canReport, isCurrent) => {
+      const alreadyObserved = new Set(
+        storeProjection?.proposals
+          .filter((row) => row.application)
+          .map((row) => row.proposalId),
+      );
+      const outcome = await refreshChronicleReview(isCurrent);
+      if (!isCurrent() || outcome !== "applied") return;
+      if (
+        useChronicleExtractionStore
+          .getState()
+          .projection?.proposals.some(
+            (row) => row.application && !alreadyObserved.has(row.proposalId),
+          )
+      )
+        onImported?.();
+      if (canReport()) {
+        if (proposalId) rememberResult(proposalId, null);
+        else {
+          setFeedback((state) => ({
+            ...state,
+            cards: new Map(
+              [...state.cards].filter(
+                ([, entry]) =>
+                  entry.result.kind !== "stale" &&
+                  !(
+                    entry.result.kind === "failed" &&
+                    entry.result.retry === "reload"
+                  ),
+              ),
+            ),
+          }));
+        }
+      }
+    }, true);
   };
 
   const handleRevise = (
     proposalId: string,
-    patch: {
-      title?: string;
-      note?: string | null;
-      secret?: boolean;
-    },
+    patch: { title?: string; note?: string | null },
+    clearDraft: () => void,
   ) => {
-    if (!boundToStore) return;
-    void runPersist(async () => {
-      await reviseChronicleProposal({ proposalId, patch });
+    void runPersist(async (canReport, isCurrent) => {
+      try {
+        await reviseChronicleProposal({ proposalId, patch });
+      } catch (error) {
+        if (isCurrent()) {
+          await refreshChronicleReview(isCurrent);
+          if (canReport())
+            setPersistError(
+              t(
+                error instanceof IpcInvokeError && error.outcome === "unknown"
+                  ? "chronicle.actionResult.editUnknown"
+                  : "chronicle.actionResult.failure.revision",
+              ),
+            );
+        }
+        return;
+      }
+      if (!canReport()) return;
+      clearDraft();
+      rememberResult(proposalId, null);
       setBulkOutcome(null);
     });
   };
@@ -180,7 +343,15 @@ export function ChronicleProposalReview({
   const bulkJudgementLoading = useChronicleExtractionStore(
     (state) => state.bulkJudgementReads > 0,
   );
-  const reviewControlsDisabled = persisting || applyMutationInFlight;
+  const busy = reviewMutationInFlight || applyMutationInFlight;
+  const reviewControlsDisabled = busy || reviewNeedsReload;
+  const selectedResult = selected && cards?.get(selected.proposalId)?.result;
+  const editDisabled =
+    reviewControlsDisabled ||
+    selectedResult?.kind === "stale" ||
+    (selectedResult?.kind === "failed" &&
+      (selectedResult.retry === "reload" ||
+        selectedResult.ref.revisionId !== selected?.revisionId));
 
   // SRD/1 RA7: Native's RD1/RD2 only; the screen never decides.
   const removedCount = proposals.filter(
@@ -197,16 +368,18 @@ export function ChronicleProposalReview({
   const handleReapprove = (proposalIds?: readonly string[]) => {
     if (!boundToStore) return;
     const runId = storeProjection?.runId;
-    void runPersist(async () => {
+    void runPersist(async (isCurrent) => {
       try {
         const outcome = await reapproveChronicleProposals(proposalIds);
+        if (!isCurrent()) return;
         setBulkOutcome(null);
         setReapproveOutcome({ runId, outcome });
       } catch (error) {
         const listRefreshed =
           error instanceof ChronicleBulkApproveCommandError &&
           error.listRefreshed;
-        throw new Error(
+        if (!isCurrent()) return;
+        setPersistError(
           listRefreshed
             ? t(
                 "chronicle.extract.reapproveFailed",
@@ -216,7 +389,6 @@ export function ChronicleProposalReview({
                 "chronicle.extract.reapproveFailedNoRefresh",
                 "承認し直しに失敗しました。一覧も読み直せませんでした。画面を開き直してください。",
               ),
-          { cause: error },
         );
       }
     });
@@ -224,16 +396,18 @@ export function ChronicleProposalReview({
 
   const handleBulkApprove = () => {
     if (!boundToStore) return;
-    setBulkOutcome(null);
-    void runPersist(async () => {
+    void runPersist(async (isCurrent) => {
+      setBulkOutcome(null);
       try {
-        setBulkOutcome(await bulkApproveChronicleProposals());
+        const outcome = await bulkApproveChronicleProposals();
+        if (isCurrent()) setBulkOutcome(outcome);
       } catch (error) {
         // An unknown exception did not re-read anything.
         const listRefreshed =
           error instanceof ChronicleBulkApproveCommandError &&
           error.listRefreshed;
-        throw new Error(
+        if (!isCurrent()) return;
+        setPersistError(
           listRefreshed
             ? t(
                 "chronicle.extract.bulkApproveFailed",
@@ -243,7 +417,6 @@ export function ChronicleProposalReview({
                 "chronicle.extract.bulkApproveFailedNoRefresh",
                 "まとめて承認に失敗しました。一覧も読み直せませんでした。画面を開き直してください。",
               ),
-          { cause: error },
         );
       }
     });
@@ -357,25 +530,138 @@ export function ChronicleProposalReview({
               抽出できるイベントが見つかりませんでした。
             </p>
           ) : (
-            displayProposals.map((proposal) => (
-              <ChronicleProposalCard
-                key={proposal.proposalId}
-                proposal={proposal}
-                selected={proposal.proposalId === selectedProposalId}
-                onSelect={() => handleSelect(proposal.proposalId)}
-                onDecide={(status) => handleDecide(proposal.proposalId, status)}
-                onDuplicateChoice={(choice) =>
-                  handleDuplicateChoice(proposal.proposalId, choice)
+            displayProposals.map((proposal) => {
+              const entry = cards?.get(proposal.proposalId);
+              const previousResult = entry?.result;
+              const matches =
+                previousResult?.ref.revisionId === proposal.revisionId;
+              const result: ChronicleProposalActionResult | undefined =
+                previousResult?.kind === "failed" &&
+                previousResult.retry !== "reload" &&
+                !matches
+                  ? { kind: "stale", ref: previousResult.ref }
+                  : previousResult;
+              const duplicate =
+                result?.kind === "duplicate-review-required" && matches
+                  ? result
+                  : null;
+              const reload =
+                result?.kind === "stale" ||
+                (result?.kind === "failed" && result.retry === "reload");
+              const blocked = reload || reviewControlsDisabled || !boundToStore;
+              const action = (next: CardAction) =>
+                handleCardAction(proposal, next);
+              const choice = (choice: ProbableDuplicateChoice) => {
+                const { proposalId, revisionId } = proposal;
+                if (!revisionId || !storeProjection) return;
+                const { projectId, runId, proposalSetId } = storeProjection;
+                if (!proposalSetId) return;
+                action({
+                  kind: "resolve",
+                  choice,
+                  review: duplicate ?? {
+                    kind: "duplicate-review-required",
+                    origin: "review",
+                    ref: {
+                      projectId,
+                      runId,
+                      proposalSetId,
+                      proposalId,
+                      revisionId,
+                    },
+                    applied: false,
+                    approvalRecorded: proposal.status === "approved",
+                  },
+                });
+              };
+              const failedAction = entry?.action;
+              const recovery = () => {
+                if (reload) return () => handleReload(proposal.proposalId);
+                if (
+                  result?.kind !== "failed" ||
+                  proposal.application ||
+                  !failedAction
+                )
+                  return;
+                switch (result.retry) {
+                  case "approve":
+                    return () => action({ kind: "approve" });
+                  case "apply-only":
+                    if (proposal.status === "approved")
+                      return () => action({ kind: "retry-apply" });
+                    return;
+                  case "record-decision":
+                    if (failedAction.kind === "decide")
+                      return () => action(failedAction);
+                    return;
+                  case "duplicate-choice":
+                    if (failedAction.kind === "resolve")
+                      return () =>
+                        rememberResult(proposal.proposalId, {
+                          result: {
+                            ...failedAction.review,
+                            ref: {
+                              ...failedAction.review.ref,
+                              revisionId: result.ref.revisionId,
+                            },
+                            approvalRecorded: result.approvalRecorded === true,
+                          },
+                          action: failedAction,
+                        });
+                    return;
                 }
-                onReapprove={() => handleReapprove([proposal.proposalId])}
-                disabled={reviewControlsDisabled}
-              />
-            ))
+              };
+              const candidateRef =
+                proposal.match.status === "probable-duplicate"
+                  ? proposal.match.candidates[0]
+                  : undefined;
+              const candidateName =
+                storeProjection?.existingEventsCatalog?.find(
+                  (event) => event.ref === candidateRef,
+                )?.title;
+              return (
+                <ChronicleProposalCard
+                  key={proposal.proposalId}
+                  proposal={proposal}
+                  selected={proposal.proposalId === selectedProposalId}
+                  onSelect={() => handleSelect(proposal.proposalId)}
+                  onDecide={(decision) =>
+                    action(
+                      decision === "approved"
+                        ? { kind: "approve" }
+                        : { kind: "decide", decision },
+                    )
+                  }
+                  onRetryApply={() => action({ kind: "retry-apply" })}
+                  onDuplicateChoice={choice}
+                  onReapprove={() => handleReapprove([proposal.proposalId])}
+                  onRecover={recovery()}
+                  duplicateCandidateName={candidateName}
+                  result={result}
+                  duplicate={duplicate}
+                  disabled={blocked}
+                  reloadDisabled={busy || !boundToStore}
+                />
+              );
+            })
           )}
         </div>
       </div>
 
       <div className="flex max-h-80 min-w-0 flex-col gap-3 overflow-y-auto px-3 py-2">
+        {reviewNeedsReload && (
+          <div role="status" className="text-xs text-destructive">
+            <p>{t("chronicle.actionResult.refreshFailed")}</p>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => handleReload()}
+              className="underline"
+            >
+              {t("chronicle.actionResult.reload")}
+            </button>
+          </div>
+        )}
         <span className="text-xs font-medium text-foreground">詳細</span>
         {persistError ? (
           <p
@@ -436,13 +722,20 @@ export function ChronicleProposalReview({
               <input
                 className="rounded border border-border bg-background px-2 py-1 text-sm focus:outline-none"
                 value={titleValue}
-                disabled={!boundToStore || reviewControlsDisabled}
+                disabled={!boundToStore || editDisabled}
                 onChange={(event) => setDraftTitle(event.target.value)}
                 onBlur={() => {
                   if (!boundToStore || draftTitle === null) return;
                   const title = draftTitle;
-                  setDraftTitle(null);
-                  handleRevise(selected.proposalId, { title });
+                  handleRevise(selected.proposalId, { title }, () => {
+                    if (
+                      useChronicleExtractionStore.getState()
+                        .selectedProposalId === selected.proposalId
+                    )
+                      setDraftTitle((draft) =>
+                        draft === title ? null : draft,
+                      );
+                  });
                 }}
                 data-testid="chronicle-proposal-title-input"
               />
@@ -452,35 +745,22 @@ export function ChronicleProposalReview({
               <textarea
                 className="min-h-[52px] rounded border border-border bg-background px-2 py-1 text-sm focus:outline-none"
                 value={noteValue}
-                disabled={!boundToStore || reviewControlsDisabled}
+                disabled={!boundToStore || editDisabled}
                 onChange={(event) => setDraftNote(event.target.value)}
                 onBlur={() => {
                   if (!boundToStore || draftNote === null) return;
                   const note = draftNote;
-                  setDraftNote(null);
-                  handleRevise(selected.proposalId, { note });
+                  handleRevise(selected.proposalId, { note }, () => {
+                    if (
+                      useChronicleExtractionStore.getState()
+                        .selectedProposalId === selected.proposalId
+                    )
+                      setDraftNote((draft) => (draft === note ? null : draft));
+                  });
                 }}
                 data-testid="chronicle-proposal-note-input"
               />
             </label>
-            {selected.payload && (
-              <div className="flex flex-wrap items-center gap-3 text-xs">
-                <label className="inline-flex items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={selected.payload.disclosure.secret}
-                    disabled={!boundToStore || reviewControlsDisabled}
-                    onChange={(event) =>
-                      handleRevise(selected.proposalId, {
-                        secret: event.target.checked,
-                      })
-                    }
-                    data-testid="chronicle-proposal-secret-input"
-                  />
-                  <span className="text-muted-foreground">secret</span>
-                </label>
-              </div>
-            )}
             <ChronicleEvidencePane
               proposal={selected}
               onEvidenceClick={onEvidenceClick}

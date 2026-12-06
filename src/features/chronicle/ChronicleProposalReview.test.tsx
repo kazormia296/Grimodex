@@ -6,7 +6,9 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { CHRONICLE_EXTRACT_ARTIFACT_KINDS as kinds } from "@/application/narrative-extraction/extractionContract";
+import { CHRONICLE_EVENT_PROPOSAL_KIND } from "@/features/narrative-extraction/proposals/chronicleEventProposal";
 import { ChronicleExtractionProgress } from "./ChronicleExtractionProgress";
 import {
   buildProposalSafetyFlags,
@@ -17,11 +19,49 @@ import {
 } from "./chronicleExtractionStore";
 import type { CreateChronicleEventProposalPayloadV1 } from "@/features/narrative-extraction/proposals/chronicleEventProposal";
 
+const approveMock = vi.hoisted(() => vi.fn());
 const decideMock = vi.hoisted(() => vi.fn());
+const retryApplyMock = vi.hoisted(() => vi.fn());
+const refreshReviewMock = vi.hoisted(() => vi.fn());
+
+vi.mock("./extraction/chronicleProposalActions", () => ({
+  approveAndApplyChronicleProposal: approveMock,
+  recordChronicleProposalRejectionOrHold: decideMock,
+  resolveChronicleProposalDuplicate: decideDuplicateMock,
+  retryChronicleProposalApply: retryApplyMock,
+}));
 const decideDuplicateMock = vi.hoisted(() => vi.fn());
 const reviseMock = vi.hoisted(() => vi.fn());
 const bulkMock = vi.hoisted(() => vi.fn());
 const reapproveMock = vi.hoisted(() => vi.fn());
+const bundleMock = vi.hoisted(() => vi.fn());
+const recordRevisionMock = vi.hoisted(() => vi.fn());
+const recordDecisionMock = vi.hoisted(() => vi.fn());
+
+vi.mock(
+  "@/application/narrative-extraction/nativeApi",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/application/narrative-extraction/nativeApi")
+    >()),
+    narrativeExtractionGetRunReviewBundle: bundleMock,
+  }),
+);
+vi.mock("./extraction/compiler", () => ({
+  compileCreateChronicleEventOperation: vi.fn(),
+}));
+vi.mock("./api", () => ({ listEvents: vi.fn().mockResolvedValue([]) }));
+vi.mock(
+  "@/application/narrative-extraction/commitCoordinator",
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import("@/application/narrative-extraction/commitCoordinator")
+    >()),
+    prepareChronicleCommit: vi
+      .fn()
+      .mockRejectedValue(new Error("NARRATIVE_REVIEW_ONLY: settings")),
+  }),
+);
 
 vi.mock("./chronicleExtractionApi", async () => {
   const actual = await vi.importActual<
@@ -29,16 +69,33 @@ vi.mock("./chronicleExtractionApi", async () => {
   >("./chronicleExtractionApi");
   return {
     ...actual,
-    decideChronicleProposal: decideMock,
-    decideChronicleProbableDuplicate: decideDuplicateMock,
+    refreshChronicleReview: refreshReviewMock,
+    recordChronicleProposalRevision: recordRevisionMock,
+    recordChronicleProposalDecision: recordDecisionMock,
     reviseChronicleProposal: reviseMock,
     bulkApproveChronicleProposals: bulkMock,
     reapproveChronicleProposals: reapproveMock,
   };
 });
 
+import i18next from "@/lib/i18n";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import type { ChronicleProposalActionResult } from "./extraction/chronicleProposalActions";
+import {
+  chronicleActionResultText,
+  ensureChronicleActionResultTranslations,
+} from "./chronicleActionResultText";
 import { ChronicleProposalReview } from "./ChronicleProposalReview";
 import { ChronicleBulkApproveCommandError } from "./chronicleExtractionApi";
+
+const ref = {
+  projectId: "project-a",
+  runId: "run-1",
+  proposalSetId: "proposal-set-1",
+  proposalId: "proposal-1",
+  revisionId: "rev-1",
+};
 
 function payload(
   overrides: Partial<CreateChronicleEventProposalPayloadV1> = {},
@@ -153,33 +210,88 @@ describe("ChronicleExtractionProgress", () => {
   });
 });
 
+beforeEach(() => {
+  publishCurrentProjectId("project-a");
+  setCurrentWorkspaceIdentity({ path: "/workspace-a", openRevision: 1 });
+});
+afterEach(() => {
+  publishCurrentProjectId(null);
+  setCurrentWorkspaceIdentity(null);
+});
+
 describe("ChronicleProposalReview", () => {
   beforeEach(() => {
     resetChronicleExtractionStoreForTests();
+    publishCurrentProjectId("project-a");
     vi.clearAllMocks();
-    decideMock.mockImplementation(
-      async (args: { proposalId: string; status: string }) => {
-        useChronicleExtractionStore
-          .getState()
-          .updateProposalStatus(args.proposalId, args.status as never);
-      },
-    );
-    decideDuplicateMock.mockImplementation(
-      async (args: { proposalId: string; choice: string }) => {
-        const status =
-          args.choice === "hold"
-            ? "held"
-            : args.choice === "skip-as-same"
-              ? "rejected"
-              : "approved";
-        useChronicleExtractionStore
-          .getState()
-          .updateProposalStatus(args.proposalId, status as never);
-        useChronicleExtractionStore
-          .getState()
-          .setProbableDuplicateChoice(args.proposalId, args.choice as never);
-      },
-    );
+    publishCurrentProjectId("project-a");
+    setCurrentWorkspaceIdentity({ path: "/workspace-a", openRevision: 1 });
+    refreshReviewMock.mockReset().mockResolvedValue("applied");
+    approveMock
+      .mockReset()
+      .mockImplementation(async (actionRef: typeof ref) => {
+        const state = useChronicleExtractionStore.getState();
+        state.reviseProposalFields(
+          actionRef.proposalId,
+          "rev-child",
+          null,
+          { status: "none" },
+          { secret: false },
+        );
+        state.updateProposalStatus(actionRef.proposalId, "approved");
+        return {
+          kind: "approved-not-applied",
+          ref: { ...actionRef, revisionId: "rev-child" },
+          reason: "review-only",
+          applied: false,
+          approvalRecorded: true,
+        };
+      });
+    decideMock
+      .mockReset()
+      .mockImplementation(
+        async (actionRef: typeof ref, decision: "held" | "rejected") => {
+          useChronicleExtractionStore
+            .getState()
+            .updateProposalStatus(actionRef.proposalId, decision);
+          return {
+            kind: "decision-recorded",
+            ref: actionRef,
+            decision,
+            applied: false,
+          };
+        },
+      );
+    retryApplyMock.mockReset();
+    decideDuplicateMock
+      .mockReset()
+      .mockImplementation(
+        async (
+          review: Extract<
+            ChronicleProposalActionResult,
+            { kind: "duplicate-review-required" }
+          >,
+          choice: "hold" | "skip-as-same" | "create-as-new",
+        ) => {
+          useChronicleExtractionStore
+            .getState()
+            .setProbableDuplicateChoice(review.ref.proposalId, choice);
+          return choice === "create-as-new"
+            ? {
+                kind: "approved-not-applied",
+                ref: review.ref,
+                reason: "review-only",
+                applied: false,
+                approvalRecorded: true,
+              }
+            : {
+                kind: "decision-recorded",
+                ref: review.ref,
+                decision: choice === "hold" ? "held" : "rejected",
+                applied: false,
+              };
+        },
+      );
     reviseMock.mockImplementation(
       async (args: {
         proposalId: string;
@@ -233,7 +345,7 @@ describe("ChronicleProposalReview", () => {
     expect(
       screen.queryByTestId("chronicle-proposal-reveal-input"),
     ).not.toBeInTheDocument();
-    expect(screen.getByTestId("chronicle-proposal-secret-input")).toBeChecked();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
     expect(screen.getByText("Proposal一覧")).toBeInTheDocument();
     expect(screen.getByText("詳細")).toBeInTheDocument();
     expect(screen.getByDisplayValue("教会への砲撃")).toBeInTheDocument();
@@ -247,28 +359,220 @@ describe("ChronicleProposalReview", () => {
     expect(screen.getByText(/場所: 教会/)).toBeInTheDocument();
   });
 
-  it("approves from card", async () => {
+  it("delegates approval of a marked proposal to PR 1 and records the decision on its child", async () => {
+    const parent = payload();
+    const child = {
+      ...parent,
+      disclosure: { ...parent.disclosure, secret: false },
+    };
+    const artifact = (artifactKind: string, payloadJson: unknown) => ({
+      runId: ref.runId,
+      artifactKind,
+      payloadJson,
+      payloadStorage: "inline-json",
+    });
+    bundleMock.mockResolvedValueOnce({
+      ...ref,
+      proposalSet: { ...ref, setKind: "chronicle.extract.review@1" },
+      proposals: [
+        {
+          ...ref,
+          kind: CHRONICLE_EVENT_PROPOSAL_KIND,
+          proposalKey: "event-1:0",
+          currentRevisionId: ref.revisionId,
+          status: "unreviewed",
+          payloadJson: parent,
+        },
+      ],
+      artifacts: [
+        artifact(kinds.proposals, {
+          planned: [{ proposal: parent, match: { status: "none" } }],
+        }),
+        artifact(kinds.snapshot, { snapshot: { documents: [] } }),
+        artifact(kinds.resolvedEvidence, { anchors: [] }),
+      ],
+    });
+    recordRevisionMock.mockResolvedValueOnce({ revisionId: "rev-child" });
+    recordDecisionMock.mockResolvedValueOnce(undefined);
+    const actual = await vi.importActual<
+      typeof import("./extraction/chronicleProposalActions")
+    >("./extraction/chronicleProposalActions");
+    approveMock.mockImplementationOnce(actual.approveAndApplyChronicleProposal);
+    refreshReviewMock.mockImplementationOnce(async () => {
+      const state = useChronicleExtractionStore.getState();
+      state.applyNativeReviewRows(
+        { ...ref, workspacePath: "/workspace-a", openRevision: 1 },
+        [
+          {
+            proposalId: ref.proposalId,
+            bulkApproval: null,
+            sync: {
+              revisionId: "rev-child",
+              payload: child,
+              status: "approved",
+              reconciliationEnvelopeDigest: null,
+              reconciliationEnvelopeSchemaVersion: null,
+              match: { status: "none" },
+              redecide: null,
+              application: null,
+              probableDuplicateChoice: null,
+            },
+          },
+        ],
+      );
+      return "applied";
+    });
+    useChronicleExtractionStore.getState().setProjection(
+      projection([
+        proposal({
+          bulkApproval: { eligible: false, reasons: ["r3-significance"] },
+        }),
+      ]),
+    );
+    render(<ChronicleProposalReview />);
+    fireEvent.click(screen.getByRole("button", { name: "承認" }));
+    expect(
+      await screen.findByText(
+        "承認済み・年表への取り込みは設定で止まっています",
+      ),
+    ).toBeVisible();
+    expect(approveMock).toHaveBeenCalledWith(ref);
+    expect(reviseMock).not.toHaveBeenCalled();
+    expect(recordRevisionMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        expectedCurrentRevisionId: ref.revisionId,
+        payload: child,
+      }),
+    );
+    expect(recordDecisionMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        proposalId: ref.proposalId,
+        revisionId: "rev-child",
+        decision: "approved",
+      }),
+    );
+  });
+
+  it.each([
+    ["create-as-new", "別の出来事として入れる"],
+    ["skip-as-same", "同じものとして入れない"],
+    ["hold", "保留"],
+  ] as const)(
+    "sends %s from both duplicate origins without a candidate name",
+    async (choice, label) => {
+      const state = useChronicleExtractionStore.getState();
+      const known = proposal({
+        match: {
+          status: "probable-duplicate",
+          candidates: [],
+          reasons: ["human-title-revision"],
+        },
+      });
+      state.setProjection(projection([known]));
+      const view = render(<ChronicleProposalReview key="review" />);
+      fireEvent.click(screen.getByRole("button", { name: label }));
+      await waitFor(() =>
+        expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(
+          0,
+        ),
+      );
+      expect(decideDuplicateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ ref, origin: "review" }),
+        choice,
+      );
+
+      const duplicate = {
+        kind: "duplicate-review-required",
+        ref,
+        origin: "apply",
+        approvalRecorded: true,
+        applied: false,
+      } as const;
+      retryApplyMock.mockResolvedValueOnce(duplicate);
+      act(() =>
+        state.setProjection(projection([proposal({ status: "approved" })])),
+      );
+      view.rerender(<ChronicleProposalReview key="apply" />);
+      fireEvent.click(screen.getByRole("button", { name: "年表に入れる" }));
+      expect(
+        await screen.findByText(/承認済み・取り込み待ちです/),
+      ).toBeVisible();
+      fireEvent.click(screen.getByRole("button", { name: label }));
+      expect(decideDuplicateMock).toHaveBeenLastCalledWith(duplicate, choice);
+    },
+  );
+
+  it.each(["project", "run"] as const)(
+    "drops a pending result after a %s switch and keeps a second click out",
+    async (switchKind) => {
+      let finish!: (result: ChronicleProposalActionResult) => void;
+      approveMock.mockReturnValueOnce(
+        new Promise<ChronicleProposalActionResult>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const state = useChronicleExtractionStore.getState();
+      const start = projection([proposal()]);
+      state.setProjection(start);
+      const onImported = vi.fn();
+      render(<ChronicleProposalReview onImported={onImported} />);
+      const approve = screen.getByRole("button", { name: "承認" });
+      act(() => {
+        approve.click();
+        approve.click();
+      });
+      expect(approveMock).toHaveBeenCalledTimes(1);
+      act(() => {
+        if (switchKind === "project") publishCurrentProjectId("project-b");
+        state.setProjection(
+          switchKind === "project"
+            ? { ...start, projectId: "project-b" }
+            : { ...start, runId: "run-2" },
+        );
+      });
+      await act(async () =>
+        finish({ kind: "applied", ref, commitId: "commit-1", applied: true }),
+      );
+      expect(
+        screen.queryByText("年表に取り込みました"),
+      ).not.toBeInTheDocument();
+      expect(refreshReviewMock).not.toHaveBeenCalled();
+      expect(onImported).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requires a confirmed refresh before a write with an unknown outcome can be sent again", async () => {
+    approveMock.mockResolvedValueOnce({
+      kind: "failed",
+      ref,
+      stage: "apply",
+      code: "NIR IR Revision",
+      approvalRecorded: true,
+      applied: "unknown",
+      retry: "reload",
+      evidenceChanged: false,
+      changedSceneIds: [],
+    });
+    refreshReviewMock.mockResolvedValueOnce("failed");
     useChronicleExtractionStore
       .getState()
       .setProjection(projection([proposal()]));
     render(<ChronicleProposalReview />);
-
     fireEvent.click(screen.getByRole("button", { name: "承認" }));
-    await waitFor(() => {
-      expect(
-        useChronicleExtractionStore.getState().projection?.proposals[0]?.status,
-      ).toBe("approved");
-    });
-    expect(decideMock).toHaveBeenCalledWith({
-      proposalId: "proposal-1",
-      status: "approved",
-    });
+    expect(await screen.findByText(/取り込みを確認できません/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "承認" })).toBeDisabled();
+    expect(approveMock).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "再読み込み" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "承認" })).toBeEnabled(),
+    );
+    expect(refreshReviewMock).toHaveBeenCalledTimes(2);
   });
 
   it("publishes decision persistence as a shared Apply interlock", async () => {
-    let resolveDecision!: () => void;
-    decideMock.mockReturnValueOnce(
-      new Promise<void>((resolve) => {
+    let resolveDecision!: (result: ChronicleProposalActionResult) => void;
+    approveMock.mockReturnValueOnce(
+      new Promise<ChronicleProposalActionResult>((resolve) => {
         resolveDecision = resolve;
       }),
     );
@@ -283,10 +587,10 @@ describe("ChronicleProposalReview", () => {
         1,
       ),
     );
-    expect(screen.getByRole("button", { name: "拒否" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "却下" })).toBeDisabled();
 
     await act(async () => {
-      resolveDecision();
+      resolveDecision({ kind: "stale", ref });
       await Promise.resolve();
     });
     expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(0);
@@ -338,7 +642,7 @@ describe("ChronicleProposalReview", () => {
       screen.queryByRole("button", { name: "承認" }),
     ).not.toBeInTheDocument();
     fireEvent.click(
-      screen.getByRole("button", { name: "同じものとしてスキップ" }),
+      screen.getByRole("button", { name: "同じものとして入れない" }),
     );
     await waitFor(() => {
       expect(
@@ -349,63 +653,10 @@ describe("ChronicleProposalReview", () => {
     expect(
       useChronicleExtractionStore.getState().projection?.proposals[0]?.status,
     ).toBe("rejected");
-    expect(decideDuplicateMock).toHaveBeenCalledWith({
-      proposalId: "proposal-1",
-      choice: "skip-as-same",
-    });
-  });
-
-  it("create-as-new immediately marks approved so import is enabled", async () => {
-    useChronicleExtractionStore.getState().setProjection(
-      projection([
-        proposal({
-          match: {
-            status: "probable-duplicate",
-            candidates: ["教会砲撃"],
-            reasons: ["title"],
-          },
-          safety: buildProposalSafetyFlags({
-            match: {
-              status: "probable-duplicate",
-              candidates: ["教会砲撃"],
-              reasons: ["title"],
-            },
-            actuality: "actual",
-            evidenceMethods: ["exact"],
-          }),
-        }),
-      ]),
+    expect(decideDuplicateMock).toHaveBeenCalledWith(
+      expect.objectContaining({ ref, origin: "review" }),
+      "skip-as-same",
     );
-    // Exercise the real decideChronicleProbableDuplicate → store mapping.
-    decideDuplicateMock.mockImplementation(
-      async (args: { proposalId: string; choice: string }) => {
-        const actual = await vi.importActual<
-          typeof import("./chronicleExtractionApi")
-        >("./chronicleExtractionApi");
-        // Bypass Native decide by stubbing decideChronicleProposal path via store mirror.
-        const status =
-          args.choice === "hold"
-            ? ("held" as const)
-            : args.choice === "skip-as-same"
-              ? ("rejected" as const)
-              : ("approved" as const);
-        useChronicleExtractionStore
-          .getState()
-          .updateProposalStatus(args.proposalId, status);
-        useChronicleExtractionStore
-          .getState()
-          .setProbableDuplicateChoice(args.proposalId, args.choice as never);
-        return actual;
-      },
-    );
-    render(<ChronicleProposalReview />);
-    fireEvent.click(screen.getByRole("button", { name: "別Eventとして作成" }));
-    await waitFor(() => {
-      const row =
-        useChronicleExtractionStore.getState().projection?.proposals[0];
-      expect(row?.probableDuplicateChoice).toBe("create-as-new");
-      expect(row?.status).toBe("approved");
-    });
   });
 
   it("restores ordinary review controls after an exact sealed-title revert", async () => {
@@ -435,18 +686,25 @@ describe("ChronicleProposalReview", () => {
       screen.queryByRole("button", { name: "承認" }),
     ).not.toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "同じものとしてスキップ" }),
+      screen.getByRole("button", { name: "同じものとして入れない" }),
     ).toBeEnabled();
     expect(
-      screen.getByRole("button", { name: "別Eventとして作成" }),
+      screen.getByRole("button", { name: "別の出来事として入れる" }),
     ).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "別Eventとして作成" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "別の出来事として入れる" }),
+    );
     await waitFor(() => {
       expect(
         useChronicleExtractionStore.getState().projection?.proposals[0]
           ?.probableDuplicateChoice,
       ).toBe("create-as-new");
     });
+
+    expect(screen.getByRole("button", { name: "年表に入れる" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "同じものとして入れない" }),
+    ).toBeEnabled();
 
     const revertedInput = screen.getByTestId("chronicle-proposal-title-input");
     fireEvent.change(revertedInput, {
@@ -465,10 +723,10 @@ describe("ChronicleProposalReview", () => {
     expect(reverted?.match).toEqual({ status: "none" });
     expect(reverted?.probableDuplicateChoice).toBeNull();
     expect(
-      screen.queryByRole("button", { name: "別Eventとして作成" }),
+      screen.queryByRole("button", { name: "別の出来事として入れる" }),
     ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "承認" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "拒否" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "却下" })).toBeEnabled();
     expect(reviseMock).toHaveBeenCalledTimes(2);
   });
 });
@@ -607,7 +865,7 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     render(<ChronicleProposalReview />);
     fireEvent.click(screen.getByTestId("chronicle-bulk-approve-safe"));
     await screen.findByTestId("chronicle-bulk-approve-result");
-    fireEvent.click(screen.getByRole("button", { name: "拒否" }));
+    fireEvent.click(screen.getByRole("button", { name: "却下" }));
     await waitFor(() =>
       expect(
         screen.queryByTestId("chronicle-bulk-approve-result"),
@@ -823,7 +1081,7 @@ describe("ChronicleProposalReview: bulk approve (BAO/1)", () => {
     );
     render(<ChronicleProposalReview />);
     expect(
-      screen.getByText("既存Eventと同一の可能性があります"),
+      screen.getByText("同じ出来事が年表にあるかもしれません"),
     ).toBeInTheDocument();
     expect(
       screen.queryByTestId("chronicle-proposal-reasons-proposal-1"),
@@ -951,7 +1209,7 @@ describe("ChronicleProposalReview: approve again (SRD/1 RA7)", () => {
       screen.getByTestId("chronicle-proposal-reapprove-proposal-1"),
     ).toBeEnabled();
     // Approve, reject and hold stay hidden for an applied proposal.
-    expect(card).not.toHaveTextContent("拒否");
+    expect(card).not.toHaveTextContent("却下しました");
     expect(
       screen.getByTestId("chronicle-proposal-applied-detail"),
     ).toHaveTextContent("この提案の承認は外れています");
@@ -1152,4 +1410,156 @@ describe("ChronicleProposalReview: approve again (SRD/1 RA7)", () => {
       await screen.findByTestId("chronicle-proposal-persist-error"),
     ).toHaveTextContent("一覧も読み直せませんでした");
   });
+});
+
+describe("shared author-facing action results", () => {
+  const failure = {
+    kind: "failed",
+    ref,
+    stage: "apply",
+    applied: false,
+    approvalRecorded: true,
+    code: "NIR IR Revision NEX_RAW_ERROR",
+    retry: "apply-only",
+    evidenceChanged: false,
+    changedSceneIds: [],
+  } as const;
+  const cases = [
+    [
+      { kind: "applied", ref, commitId: "c", applied: true },
+      "年表に取り込みました",
+      "Added to the timeline.",
+    ],
+    [
+      { kind: "already-applied", ref, commitId: "c", applied: true },
+      "すでに年表に入っています",
+      "Already in the timeline.",
+    ],
+    [
+      {
+        kind: "approved-not-applied",
+        ref,
+        reason: "review-only",
+        applied: false,
+        approvalRecorded: true,
+      },
+      "承認済み・年表への取り込みは設定で止まっています",
+      "Approved. Timeline import is turned off in settings.",
+    ],
+    [
+      {
+        kind: "approved-not-applied",
+        ref,
+        reason: "engine-disabled",
+        applied: false,
+        approvalRecorded: true,
+      },
+      "承認済み・現在は年表への取り込みを利用できません",
+      "Approved. Timeline import is currently unavailable.",
+    ],
+    [
+      { kind: "decision-recorded", ref, decision: "rejected", applied: false },
+      "却下しました",
+      "Rejected.",
+    ],
+    [
+      { kind: "decision-recorded", ref, decision: "held", applied: false },
+      "保留しました",
+      "Put on hold.",
+    ],
+    [
+      { kind: "stale", ref },
+      "この提案の状態が変わりました。一覧を読み直してください",
+      "This proposal has changed. Refresh the list.",
+    ],
+    [
+      {
+        kind: "duplicate-review-required",
+        ref,
+        origin: "review",
+        approvalRecorded: false,
+        applied: false,
+      },
+      "同じ出来事が年表にあるかもしれません 承認する前に選んでください",
+      "A matching event may already be in the timeline. Choose how to proceed before approving.",
+    ],
+    [
+      {
+        kind: "duplicate-review-required",
+        ref,
+        origin: "apply",
+        approvalRecorded: true,
+        applied: false,
+      },
+      "同じ出来事が年表にあるかもしれません 承認済み・取り込み待ちです",
+      "A matching event may already be in the timeline. Approved and waiting to be added to the timeline.",
+    ],
+    [
+      { ...failure, stage: "target", approvalRecorded: "unknown" },
+      "提案を読み込めませんでした 承認を確認できません",
+      "Could not load the proposal. Approval could not be confirmed.",
+    ],
+    [
+      { ...failure, stage: "revision", approvalRecorded: false },
+      "編集内容を保存できませんでした 承認は未記録",
+      "Could not save the changes. Approval was not recorded.",
+    ],
+    [
+      { ...failure, stage: "decision", approvalRecorded: false },
+      "判断を記録できませんでした 承認は未記録",
+      "Could not record the decision. Approval was not recorded.",
+    ],
+    [
+      { ...failure, stage: "prepare" },
+      "取り込みを準備できませんでした 承認済み",
+      "Could not prepare the import. Approved.",
+    ],
+    [
+      { ...failure, applied: "unknown" },
+      "年表に入れられませんでした 承認済み 取り込みを確認できません。一覧を読み直してください",
+      "Could not add to the timeline. Approved. Could not confirm the import. Refresh the list.",
+    ],
+  ] as const satisfies readonly (readonly [
+    ChronicleProposalActionResult,
+    string,
+    string,
+  ])[];
+
+  it.each(cases)(
+    "localizes $0.kind in both languages without internal terms",
+    (result, ja, en) => {
+      ensureChronicleActionResultTranslations();
+      for (const [lang, expected] of [
+        ["ja", ja],
+        ["en", en],
+      ] as const) {
+        const text = chronicleActionResultText(i18next.getFixedT(lang), result);
+        expect(text).toBe(expected);
+        expect(text).not.toMatch(/\b(?:NIR|IR|Revision)\b|NEX_RAW_ERROR/u);
+      }
+    },
+  );
+
+  it.each([
+    [
+      "ja",
+      "根拠の場面が変わりました（教会、広場）",
+      "根拠の場面が変わりました。",
+    ],
+    [
+      "en",
+      "Evidence changed in 教会, 広場.",
+      "The evidence scenes have changed.",
+    ],
+  ] as const)(
+    "uses scene names for evidence changes in %s, with a fallback",
+    (lang, named, fallback) => {
+      const t = i18next.getFixedT(lang);
+      const result = { ...failure, evidenceChanged: true };
+      expect(chronicleActionResultText(t, result, ["教会", "広場"])).toContain(
+        named,
+      );
+      expect(chronicleActionResultText(t, result)).toContain(fallback);
+    },
+  );
 });

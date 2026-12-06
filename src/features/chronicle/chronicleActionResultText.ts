@@ -1,0 +1,162 @@
+import i18next from "@/lib/i18n";
+import type { TFunction } from "i18next";
+import type { ChronicleProposalActionResult } from "./extraction/chronicleProposalActions";
+
+const translations = {
+  ja: {
+    sceneSeparator: "、",
+    applied: "年表に取り込みました",
+    "already-applied": "すでに年表に入っています",
+    "review-only": "承認済み・年表への取り込みは設定で止まっています",
+    "engine-disabled": "承認済み・現在は年表への取り込みを利用できません",
+    rejected: "却下しました",
+    held: "保留しました",
+    stale: "この提案の状態が変わりました。一覧を読み直してください",
+    duplicate: "同じ出来事が年表にあるかもしれません",
+    duplicateReview: "承認する前に選んでください",
+    duplicateApply: "承認済み・取り込み待ちです",
+    duplicateCandidate: "重複候補：{{name}}",
+    failure: {
+      target: "提案を読み込めませんでした",
+      revision: "編集内容を保存できませんでした",
+      decision: "判断を記録できませんでした",
+      prepare: "取り込みを準備できませんでした",
+      apply: "年表に入れられませんでした",
+    },
+    approval: {
+      yes: "承認済み",
+      no: "承認は未記録",
+      unknown: "承認を確認できません",
+    },
+    editUnknown: "編集が保存されたか確認できません",
+    importUnknown: "取り込みを確認できません。一覧を読み直してください",
+    refreshFailed: "提案の最新の状態を確認できません。一覧を読み直してください",
+    evidenceChanged:
+      "根拠の場面が変わりました。抽出し直すか、この提案を却下してください",
+    evidenceChangedNamed:
+      "根拠の場面が変わりました（{{scenes}}）。抽出し直すか、この提案を却下してください",
+    approve: "承認",
+    reject: "却下",
+    hold: "保留",
+    add: "年表に入れる",
+    reload: "再読み込み",
+    retryApprove: "もう一度承認する",
+    retryDecision: "同じ判断を記録する",
+    retryApply: "取り込みだけやり直す",
+    retryDuplicate: "重複の判断を選び直す",
+    choices: {
+      "create-as-new": "別の出来事として入れる",
+      "skip-as-same": "同じものとして入れない",
+      hold: "保留",
+    },
+  },
+  en: {
+    sceneSeparator: ", ",
+    applied: "Added to the timeline.",
+    "already-applied": "Already in the timeline.",
+    "review-only": "Approved. Timeline import is turned off in settings.",
+    "engine-disabled": "Approved. Timeline import is currently unavailable.",
+    rejected: "Rejected.",
+    held: "Put on hold.",
+    stale: "This proposal has changed. Refresh the list.",
+    duplicate: "A matching event may already be in the timeline.",
+    duplicateReview: "Choose how to proceed before approving.",
+    duplicateApply: "Approved and waiting to be added to the timeline.",
+    duplicateCandidate: "Possible match: {{name}}",
+    failure: {
+      target: "Could not load the proposal.",
+      revision: "Could not save the changes.",
+      decision: "Could not record the decision.",
+      prepare: "Could not prepare the import.",
+      apply: "Could not add to the timeline.",
+    },
+    approval: {
+      yes: "Approved.",
+      no: "Approval was not recorded.",
+      unknown: "Approval could not be confirmed.",
+    },
+    editUnknown: "Could not confirm that the changes were saved.",
+    importUnknown: "Could not confirm the import. Refresh the list.",
+    refreshFailed:
+      "Could not confirm the latest proposal status. Refresh the list.",
+    evidenceChanged:
+      "The evidence scenes have changed. Extract again or reject this proposal.",
+    evidenceChangedNamed:
+      "Evidence changed in {{scenes}}. Extract again or reject this proposal.",
+    approve: "Approve",
+    reject: "Reject",
+    hold: "Put on hold",
+    add: "Add to timeline",
+    reload: "Refresh list",
+    retryApprove: "Approve again",
+    retryDecision: "Record the same decision",
+    retryApply: "Retry timeline import",
+    retryDuplicate: "Choose how to handle the possible match again",
+    choices: {
+      "create-as-new": "Add as a separate event",
+      "skip-as-same": "Skip as the same event",
+      hold: "Put on hold",
+    },
+  },
+};
+
+let installed = false;
+
+export function ensureChronicleActionResultTranslations() {
+  if (installed) return;
+  for (const [lang, value] of Object.entries(translations)) {
+    i18next.addResourceBundle(
+      lang,
+      "translation",
+      { chronicle: { actionResult: value } },
+      true,
+      true,
+    );
+  }
+  installed = true;
+}
+
+export function chronicleActionResultText(
+  t: TFunction,
+  result: ChronicleProposalActionResult,
+  sceneNames: readonly string[] = [],
+): string {
+  switch (result.kind) {
+    case "applied":
+    case "already-applied":
+    case "stale":
+      return t(`chronicle.actionResult.${result.kind}`);
+    case "approved-not-applied":
+      return t(`chronicle.actionResult.${result.reason}`);
+    case "decision-recorded":
+      return t(`chronicle.actionResult.${result.decision}`);
+    case "duplicate-review-required":
+      return [
+        t("chronicle.actionResult.duplicate"),
+        t(
+          result.approvalRecorded
+            ? "chronicle.actionResult.duplicateApply"
+            : "chronicle.actionResult.duplicateReview",
+        ),
+      ].join(" ");
+    case "failed":
+      return [
+        t(`chronicle.actionResult.failure.${result.stage}`),
+        t(
+          `chronicle.actionResult.approval.${result.approvalRecorded === "unknown" ? "unknown" : result.approvalRecorded ? "yes" : "no"}`,
+        ),
+        result.applied === "unknown" &&
+          t("chronicle.actionResult.importUnknown"),
+        result.evidenceChanged &&
+          (sceneNames.length > 0
+            ? t("chronicle.actionResult.evidenceChangedNamed", {
+                scenes: sceneNames.join(
+                  t("chronicle.actionResult.sceneSeparator"),
+                ),
+              })
+            : t("chronicle.actionResult.evidenceChanged")),
+      ]
+        .filter(Boolean)
+        .join(" ");
+  }
+}

@@ -22,7 +22,6 @@ const extractionMocks = vi.hoisted(() => ({
   applyChronicleExtractionReview: vi.fn(),
   abandonChroniclePartialReview: vi.fn(),
   restoreChronicleExtractionReview: vi.fn().mockResolvedValue(null),
-  refreshChronicleRedecideState: vi.fn().mockResolvedValue(true),
 }));
 vi.mock("./extractEventsApi", () => extractionMocks);
 
@@ -50,9 +49,20 @@ vi.mock(
 );
 
 const sameSceneMocks = vi.hoisted(() => ({ read: vi.fn() }));
+const refreshChronicleReview = vi.hoisted(() =>
+  vi.fn().mockResolvedValue("applied"),
+);
+const approveMock = vi.hoisted(() => vi.fn());
+vi.mock("./extraction/chronicleProposalActions", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("./extraction/chronicleProposalActions")
+  >()),
+  approveAndApplyChronicleProposal: approveMock,
+}));
 vi.mock("./chronicleExtractionApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./chronicleExtractionApi")>()),
   hasApprovedUnappliedProposalForScene: sameSceneMocks.read,
+  refreshChronicleReview,
 }));
 
 const toastMocks = vi.hoisted(() => ({
@@ -361,7 +371,98 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       ),
     );
     expect(toastMocks.success).toHaveBeenCalled();
-    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(useChronicleExtractionStore.getState().projection?.runId).toBe(
+      "run-1",
+    );
+  });
+
+  it("keeps the dialog, run, selection and active draft after another card is imported", async () => {
+    seedProjection({ status: "unreviewed" });
+    const store = useChronicleExtractionStore.getState();
+    const current = store.projection!;
+    const other = {
+      ...current.proposals[0]!,
+      proposalId: "proposal-other",
+      revisionId: "rev-other",
+      displayTitle: "別の提案",
+    };
+    store.setProjection({
+      ...current,
+      proposals: [...current.proposals, other],
+    });
+    store.selectProposal(other.proposalId);
+    const onOpenChange = vi.fn();
+    const onImported = vi.fn();
+    const ref = {
+      runId: current.runId,
+      projectId: current.projectId,
+      proposalSetId: current.proposalSetId,
+      proposalId: current.proposals[0]!.proposalId,
+      revisionId: current.proposals[0]!.revisionId,
+    };
+    approveMock.mockResolvedValueOnce({
+      kind: "applied",
+      ref,
+      commitId: "commit-a",
+      applied: true,
+    });
+    render(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        onOpenChange={onOpenChange}
+        onImported={onImported}
+      />,
+    );
+    await waitFor(() =>
+      expect(refreshChronicleReview).toHaveBeenCalledTimes(1),
+    );
+    refreshChronicleReview.mockImplementationOnce(async () => {
+      const state = useChronicleExtractionStore.getState();
+      const row = current.proposals[0]!;
+      state.applyNativeReviewRows(current, [
+        {
+          proposalId: row.proposalId,
+          bulkApproval: null,
+          sync: {
+            revisionId: row.revisionId!,
+            payload: row.payload!,
+            status: "approved",
+            application: {
+              commitId: "commit-a",
+              revisionId: row.revisionId!,
+              applicationKind: "normal",
+              appliedEntityKind: "chronicle-event",
+              appliedEntityId: "event-1",
+              createdAt: "2026-12-06T00:00:00Z",
+              compensatesApplicationId: null,
+            },
+            reconciliationEnvelopeDigest: null,
+            reconciliationEnvelopeSchemaVersion: null,
+            match: row.match,
+            redecide: null,
+            probableDuplicateChoice: null,
+          },
+        },
+      ]);
+      return "applied";
+    });
+    const draft = screen.getByTestId("chronicle-proposal-title-input");
+    fireEvent.change(draft, { target: { value: "編集中の題" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "承認" })[0]!);
+    expect(await screen.findByText("年表に取り込みました")).toBeVisible();
+    expect(onImported).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(useChronicleExtractionStore.getState().projection?.runId).toBe(
+      current.runId,
+    );
+    expect(useChronicleExtractionStore.getState().selectedProposalId).toBe(
+      other.proposalId,
+    );
+    expect(screen.getByTestId("chronicle-proposal-title-input")).toHaveValue(
+      "編集中の題",
+    );
   });
 
   it("未判断Proposalが残る間は部分Applyを開始しない", async () => {
@@ -648,7 +749,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     expect(
       useChronicleExtractionStore.getState().tryBeginReviewMutation(),
     ).toBe(false);
-    expect(screen.getByRole("button", { name: "拒否" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "却下" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "保留" })).toBeDisabled();
     expect(screen.getByDisplayValue("抽出候補")).toBeDisabled();
     expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(0);
@@ -752,7 +853,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
 
   it("投影が残っていても、開くと取り込み済みの提案の状態を読み直す（SRD/1 RA7）", async () => {
     seedProjection();
-    extractionMocks.refreshChronicleRedecideState.mockClear();
+    refreshChronicleReview.mockClear();
     render(
       <ChronicleExtractDialog
         open
@@ -762,9 +863,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       />,
     );
     await waitFor(() =>
-      expect(
-        extractionMocks.refreshChronicleRedecideState,
-      ).toHaveBeenCalledTimes(1),
+      expect(refreshChronicleReview).toHaveBeenCalledTimes(1),
     );
     expect(
       extractionMocks.restoreChronicleExtractionReview,
@@ -784,7 +883,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
         compensatesApplicationId: null,
       },
     });
-    const refresh = extractionMocks.refreshChronicleRedecideState;
+    const refresh = refreshChronicleReview;
     refresh.mockClear();
     const { rerender } = render(
       <ChronicleExtractDialog
@@ -823,7 +922,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
           },
         })),
       });
-      return true;
+      return "applied";
     });
     rerender(
       <ChronicleExtractDialog
@@ -841,7 +940,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
   });
 
   it("投影が無ければ復元し、読み直しは復元に任せる（SRD/1 RA7）", async () => {
-    extractionMocks.refreshChronicleRedecideState.mockClear();
+    refreshChronicleReview.mockClear();
     render(
       <ChronicleExtractDialog
         open
@@ -855,9 +954,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
         extractionMocks.restoreChronicleExtractionReview,
       ).toHaveBeenCalled(),
     );
-    expect(
-      extractionMocks.refreshChronicleRedecideState,
-    ).not.toHaveBeenCalled();
+    expect(refreshChronicleReview).not.toHaveBeenCalled();
   });
 
   it("保存済み候補の実在性不整合を再解析案内として通知する", async () => {
