@@ -191,16 +191,10 @@ export function SceneInterpretationPanel({
     );
   let batchDetails;
   if (batch?.status.kind === "done") {
-    const loaded = new Map(items.map((item) => [item.proposalId, item]));
+    const loaded = new Set(items.map((item) => item.proposalId));
     batchDetails = batch.status.result.items.flatMap(({ ref, result }) => {
-      if (result.kind !== "failed") return [];
-      const item = loaded.get(ref.proposalId);
-      const entry = results.get(ref.proposalId);
-      return item &&
-        entry &&
-        currentSceneCardResult(item, entry.result) === result
-        ? []
-        : [{ id: ref.proposalId, text: resultText(result) }];
+      if (result.kind !== "failed" || loaded.has(ref.proposalId)) return [];
+      return [{ id: ref.proposalId, text: resultText(result) }];
     });
   }
   const targets = reapprovalTargets(items);

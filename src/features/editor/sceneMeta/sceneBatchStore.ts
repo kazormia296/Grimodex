@@ -39,8 +39,13 @@ function writeBatch(key: string, batch?: SceneBatch): void {
       ([, entry]) => !isSceneBatchActive(entry),
     );
     if (finished.length > 32) {
-      finished.sort(([, a], [, b]) => a.version - b.version);
-      for (const [oldKey] of finished.slice(0, finished.length - 32))
+      const removable = finished.filter(
+        ([, { status }]) =>
+          status.kind !== "done" ||
+          status.result.counts["confirmation-pending"] === 0,
+      );
+      removable.sort(([, a], [, b]) => a.version - b.version);
+      for (const [oldKey] of removable.slice(0, finished.length - 32))
         batches.delete(oldKey);
     }
   }
@@ -115,8 +120,13 @@ export async function runSceneBatch({
         sceneIdsInReadingOrder,
         release,
         shouldStop,
-        onProgress: ({ ref, index, total }) => {
-          affectedRunIds.add(ref.runId);
+        onProgress: ({ ref, result, index, total }) => {
+          if (
+            result.kind !== "stale" &&
+            result.kind !== "stopped" &&
+            !(result.kind === "failed" && result.stage === "target")
+          )
+            affectedRunIds.add(ref.runId);
           publish({
             kind: "progress",
             index: Math.min(index + 1, total),

@@ -19,6 +19,7 @@ import { registerExternalWriteProjectors } from "@/application/externalWrites/ex
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { tryAcquireChronicleAction } from "@/features/chronicle/chronicleActionLock";
 import { useChronicleExtractionStore } from "@/features/chronicle/chronicleExtractionStore";
+import { getChronicleSceneWriteEpoch } from "@/features/chronicle/chronicleSceneWriteEpoch";
 import { useChronicleStore } from "@/features/chronicle/chronicleStore";
 import type { ChronicleProposalActionResult } from "@/features/chronicle/extraction/chronicleProposalActions";
 import {
@@ -205,6 +206,17 @@ describe("Scene interpretation batch import", () => {
   const toggle = () => screen.getByRole("button", { name: /この場面の解釈/ });
   const stop = () => screen.getByRole("button", { name: "次の件から止める" });
   const progress = () => screen.getByTestId("chronicle-batch-status");
+  const key = (sceneId: string) =>
+    sceneBatchKey(workspacePath, props.projectId, sceneId);
+  const start = (sceneId: string) =>
+    runSceneBatch({
+      projectId: props.projectId,
+      sceneId,
+      sceneIdsInReadingOrder: [],
+      canApplyItem: () => true,
+      isProjectCurrent: () => true,
+      release: () => {},
+    });
   const applyFailure = {
     ...failed,
     stage: "apply",
@@ -418,7 +430,7 @@ describe("Scene interpretation batch import", () => {
     },
   );
 
-  it("shows a failure in the batch details whenever its card lacks the reason", async () => {
+  it("shows batch failure details only until the corresponding cards are loaded", async () => {
     const rows = Array.from({ length: 25 }, (_, i) =>
       item({
         proposalId: `p${i + 1}`,
@@ -455,7 +467,7 @@ describe("Scene interpretation batch import", () => {
         return {
           ...applyFailure,
           ref: resultRef,
-          retry: target.proposalId === "p21" ? "reload" : "apply-only",
+          retry: target.proposalId === "p1" ? "reload" : "apply-only",
           evidenceChanged: true,
           changedSceneIds: [target.proposalId === "p1" ? "s1" : "s2"],
         };
@@ -500,20 +512,42 @@ describe("Scene interpretation batch import", () => {
     expect(batchStatus.queryByRole("listitem")).toBeNull();
 
     fireEvent.click(
-      within(cards[20]!).getByRole("button", { name: "再読み込み" }),
+      within(cards[0]!).getByRole("button", { name: "再読み込み" }),
     );
-    await waitFor(() =>
-      expect(batchStatus.getByRole("listitem")).toHaveTextContent(laterReason),
-    );
-    expect(cards[20]).not.toHaveTextContent(laterReason);
+    await waitFor(() => expect(cards[0]).not.toHaveTextContent(firstReason));
+    expect(batchStatus.queryByRole("listitem")).toBeNull();
     fireEvent.click(toggle());
     fireEvent.click(toggle());
     expect(
-      within(progress().parentElement!.parentElement!).getByRole("listitem"),
-    ).toHaveTextContent(laterReason);
-    expect(
-      screen.getAllByTestId("scene-interpretation-card")[20],
-    ).not.toHaveTextContent(laterReason);
+      within(progress().parentElement!.parentElement!).queryByRole("listitem"),
+    ).toBeNull();
+    const reopenedCards = screen.getAllByTestId("scene-interpretation-card");
+    expect(reopenedCards[0]).not.toHaveTextContent(firstReason);
+
+    const laterRef = { ...ref, proposalId: "p21" };
+    const retry = () =>
+      fireEvent.click(
+        within(reopenedCards[20]!).getByRole("button", {
+          name: "取り込みだけやり直す",
+        }),
+      );
+    await act(async () => retry());
+    expect(apply).toHaveBeenCalledTimes(26);
+    expect(apply).toHaveBeenLastCalledWith(laterRef);
+    expect(reopenedCards[20]).toHaveTextContent(laterReason);
+    expect(screen.getAllByText(laterReason, { exact: false })).toHaveLength(1);
+
+    apply.mockImplementationOnce(async () => {
+      appliedIds.add(laterRef.proposalId);
+      return { ...imported, ref: { ...bound, ...laterRef } };
+    });
+    await act(async () => retry());
+    expect(apply).toHaveBeenCalledTimes(27);
+    expect(reopenedCards[20]).toHaveTextContent("取り込み済み");
+    expect(screen.queryByText(laterReason, { exact: false })).toBeNull();
+    expect(progress()).toHaveTextContent(
+      "23 件を年表に追加、2 件は取り込みに失敗",
+    );
   });
 
   it("scopes completed results to the workspace path even when project and scene IDs match", async () => {
@@ -582,17 +616,6 @@ describe("Scene interpretation batch import", () => {
   it("evicts the oldest terminal batch on the 33rd completion and keeps checking batches", async () => {
     const pending = deferred<SceneProposalPage>();
     list.mockReturnValueOnce(pending.promise).mockResolvedValue(page([]));
-    const start = (sceneId: string) =>
-      runSceneBatch({
-        projectId: props.projectId,
-        sceneId,
-        sceneIdsInReadingOrder: [],
-        canApplyItem: () => true,
-        isProjectCurrent: () => true,
-        release: () => {},
-      });
-    const key = (sceneId: string) =>
-      sceneBatchKey(workspacePath, props.projectId, sceneId);
     const active = start("active");
     for (let index = 1; index <= 32; index++) await start(`s${index}`);
     expect(useSceneBatchStore.getState().batches.size).toBe(33);
@@ -614,6 +637,60 @@ describe("Scene interpretation batch import", () => {
     );
     expect(useSceneBatchStore.getState().batches.size).toBe(32);
   });
+
+  it.each([1, 33])(
+    "keeps all %i confirmation-pending batches across the completion limit",
+    async (pendingCount) => {
+      list.mockResolvedValue(page([p1]));
+      apply.mockResolvedValue({ ...applyFailure, applied: "unknown" });
+      for (let index = 1; index <= pendingCount; index++)
+        await start(`s${index}`);
+      list.mockResolvedValue(page([]));
+      for (let index = pendingCount + 1; index <= 33; index++)
+        await start(`s${index}`);
+
+      const { batches } = useSceneBatchStore.getState();
+      for (let index = 1; index <= pendingCount; index++)
+        expect(batches.get(key(`s${index}`))?.status).toMatchObject({
+          kind: "done",
+          result: { counts: { "confirmation-pending": 1 } },
+        });
+      expect(batches.size).toBe(Math.max(32, pendingCount));
+      if (pendingCount === 1) {
+        expect(batches.has(key("s2"))).toBe(false);
+        expect(batches.get(key("s3"))?.status.kind).toBe("done");
+        expect(batches.get(key("s33"))?.status.kind).toBe("done");
+      }
+    },
+  );
+
+  it.each([
+    { outcome: "stale", writes: 0 },
+    { outcome: "order-failed", writes: 0 },
+    { outcome: "write-failed", writes: 1 },
+  ])(
+    "advances the scene write epoch for $outcome only if a write was called",
+    async ({ outcome, writes }) => {
+      list.mockResolvedValue(
+        page([outcome === "stale" ? { ...p1, proposalId: "unplanned" } : p1]),
+      );
+      if (outcome === "order-failed")
+        readApplyOrder.mockRejectedValue(new Error("order unavailable"));
+      apply.mockResolvedValue(applyFailure);
+      const epoch = getChronicleSceneWriteEpoch();
+
+      await start(props.sceneId);
+
+      expect(
+        useSceneBatchStore.getState().batches.get(key(props.sceneId))?.status,
+      ).toMatchObject({
+        kind: "done",
+        result: { counts: { [outcome === "stale" ? "stale" : "failed"]: 1 } },
+      });
+      expect(apply).toHaveBeenCalledTimes(writes);
+      expect(getChronicleSceneWriteEpoch()).toBe(epoch + writes);
+    },
+  );
 
   it.each(["applied", "already-applied", "observed"] as const)(
     "drops a previous card failure after %s",
