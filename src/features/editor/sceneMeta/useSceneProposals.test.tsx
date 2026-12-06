@@ -7,6 +7,7 @@ import {
   type SceneProposalPage,
 } from "@/application/narrative-extraction/nativeApi";
 import {
+  collectSceneProposals,
   useSceneProposals,
   type UseSceneProposalsArgs,
 } from "./useSceneProposals";
@@ -71,6 +72,33 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+describe("collectSceneProposals", () => {
+  it("reads all pages for the given scene and keeps the first revision of each proposal", async () => {
+    const first = proposal("p1");
+    const second = proposal("p2");
+    list.mockResolvedValueOnce(page([first], "next"));
+    list.mockResolvedValueOnce(
+      page([{ ...first, revisionId: "repeat" }, second]),
+    );
+    await expect(collectSceneProposals(query, () => false)).resolves.toEqual([
+      first,
+      second,
+    ]);
+    expect(list.mock.calls).toEqual([[query], [{ ...query, cursor: "next" }]]);
+  });
+
+  it("stops before requesting another page when stopped during a read", async () => {
+    const pending = deferredPage();
+    list.mockReturnValueOnce(pending.promise);
+    let stop = false;
+    const scan = collectSceneProposals(query, () => stop);
+    stop = true;
+    pending.resolve(page([proposal("p1")], "next"));
+    await expect(scan).resolves.toBeNull();
+    expect(list).toHaveBeenCalledExactlyOnceWith(query);
+  });
 });
 
 describe("useSceneProposals", () => {

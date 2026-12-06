@@ -4,16 +4,11 @@ import { Loader2 } from "lucide-react";
 import type { SceneProposalItem } from "@/application/narrative-extraction/nativeApi";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { tryAcquireChronicleAction } from "@/features/chronicle/chronicleActionLock";
-import { applyChronicleBatch } from "@/features/chronicle/chronicleBatchApply";
 import {
   discardAppliedChronicleCardResults,
   isChronicleImportUnconfirmed,
-  rememberChronicleBatchResults,
 } from "@/features/chronicle/chronicleCardFeedback";
-import {
-  ChronicleBatchApplyStatus,
-  type ChronicleBatchStatus,
-} from "@/features/chronicle/ChronicleBatchApplyStatus";
+import { ChronicleBatchApplyStatus } from "@/features/chronicle/ChronicleBatchApplyStatus";
 import {
   chronicleActionResultText,
   ensureChronicleActionResultTranslations,
@@ -37,10 +32,12 @@ import {
   isCurrentMutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import { CollapsibleSection } from "@/features/layout/CollapsibleSection";
+import { useProjectStore } from "@/features/project/projectStore";
 import {
   getAllProjectScenesInOrder,
   useTreeStore,
 } from "@/features/tree/treeStore";
+import { subscribeCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import {
   chronicleStateText,
   currentSceneCardResult,
@@ -55,6 +52,12 @@ import {
   type SceneCardResult,
 } from "./sceneProposalPresentation";
 import { useSceneProposals } from "./useSceneProposals";
+import { useSceneBatch } from "./useSceneBatch";
+import {
+  clearSceneBatch,
+  runSceneBatch,
+  stopSceneBatch,
+} from "./sceneBatchStore";
 import { ensureSceneInterpretationTranslations } from "./sceneInterpretationTranslations";
 import type { SceneInterpretationSectionProps } from "./SceneInterpretationSection";
 
@@ -109,20 +112,28 @@ export function SceneInterpretationPanel({
 }: SceneInterpretationPanelProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(initialOpen ?? false);
+  const [results, setResults] = useState<ReadonlyMap<string, SceneCardResult>>(
+    new Map(),
+  );
+  const { key, batch, anotherBatch, batchActive } = useSceneBatch(
+    projectId,
+    sceneId,
+    open,
+    setResults,
+  );
   const proposals = useSceneProposals({
     projectId,
     sceneId,
     enabled: open,
     refreshKey,
+    completedBatchVersion:
+      batch?.status.kind === "done" && projectId === getCurrentProjectId()
+        ? batch.version
+        : undefined,
   });
   const [reapprove, setReapprove] = useState<ReapproveState>({ kind: "idle" });
   const [busy, setBusy] = useState(false);
-  const [batch, setBatch] = useState<ChronicleBatchStatus | null>(null);
-  const stopRequested = useRef(false);
-  const [stopping, setStopping] = useState(false);
-  const [results, setResults] = useState<ReadonlyMap<string, SceneCardResult>>(
-    new Map(),
-  );
+  const writesDisabled = busy || batchActive || anotherBatch;
   const generation = useRef<symbol | null>(null);
   const onMountedRef = useRef(onMounted);
   onMountedRef.current = onMounted;
@@ -130,8 +141,6 @@ export function SceneInterpretationPanel({
     generation.current = Symbol();
     setReapprove({ kind: "idle" });
     setBusy(false);
-    setBatch(null);
-    setStopping(false);
     setResults(new Map());
     return () => {
       generation.current = null;
@@ -153,10 +162,27 @@ export function SceneInterpretationPanel({
       setResults((current) => (current === results ? next : current));
   }, [items, results]);
 
-  if (!projectId || !sceneId) return null;
+  if (!projectId || !sceneId || !key) return null;
 
   const text: InterpretationTranslate = (key, fallback, values) =>
     t(key, fallback, values);
+  const resultText = (result: ChronicleProposalActionResult) =>
+    chronicleActionResultText(
+      t,
+      result,
+      result.kind === "failed" && result.evidenceChanged
+        ? result.changedSceneIds.flatMap((id) => sceneTitleOf(id) || [])
+        : [],
+    );
+  let batchDetails;
+  if (batch?.status.kind === "done") {
+    const loadedIds = new Set(items.map(({ proposalId }) => proposalId));
+    batchDetails = batch.status.result.items.flatMap(({ ref, result }) =>
+      result.kind === "failed" && !loadedIds.has(ref.proposalId)
+        ? [{ id: ref.proposalId, text: resultText(result) }]
+        : [],
+    );
+  }
   const targets = reapprovalTargets(items);
   const canApplyItem = (item: SceneProposalItem) =>
     isApprovedUnapplied(item) &&
@@ -171,16 +197,19 @@ export function SceneInterpretationPanel({
       : null;
 
   const run = async (
-    operation: (isCurrent: () => boolean, release: () => void) => Promise<void>,
+    operation: (
+      isCurrent: () => boolean,
+      release: () => void,
+      isProjectCurrent: () => boolean,
+    ) => Promise<void>,
     trigger?: HTMLButtonElement,
   ) => {
     if (!open) return;
     const started = generation.current;
     const authority = captureMutationAuthority(projectId, getCurrentProjectId);
+    const isProjectCurrent = () => isCurrentMutationAuthority(authority);
     const isCurrent = () =>
-      started !== null &&
-      generation.current === started &&
-      isCurrentMutationAuthority(authority);
+      started !== null && generation.current === started && isProjectCurrent();
     if (!isCurrent()) return;
     const release = tryAcquireChronicleAction(projectId);
     if (!release) return;
@@ -190,79 +219,39 @@ export function SceneInterpretationPanel({
       }
       if (!isCurrent()) return;
       setBusy(true);
-      await operation(isCurrent, release);
+      await operation(isCurrent, release, isProjectCurrent);
     } finally {
       if (generation.current === started) setBusy(false);
       release();
     }
   };
 
-  const stopBatch = () => {
-    stopRequested.current = true;
-    setStopping(true);
-  };
-
   const applyApproved = () =>
-    void run(async (isCurrent, release) => {
-      stopRequested.current = false;
-      setStopping(false);
-      setBatch({ kind: "checking" });
-      const shouldStop = () => stopRequested.current || !isCurrent();
-      const sceneIdsInReadingOrder = getAllProjectScenesInOrder(
-        useTreeStore
-          .getState()
-          .nodes.filter((node) => node.projectId === projectId),
-      ).map(({ id }) => id);
-      let all: readonly SceneProposalItem[] | null;
+    void run(async (_, release, isProjectCurrent) => {
+      // Reopening the original project must not resume a batch that lost authority.
+      let authorityLost = false;
+      const checkAuthority = () => {
+        authorityLost ||= !isProjectCurrent();
+      };
+      const stopProjectWatch = useProjectStore.subscribe(checkAuthority);
+      const stopWorkspaceWatch =
+        subscribeCurrentWorkspaceIdentity(checkAuthority);
       try {
-        all = await proposals.collectAll(shouldStop);
-      } catch {
-        if (isCurrent())
-          setBatch({ kind: shouldStop() ? "scanStopped" : "scanFailed" });
-        return;
-      }
-      if (!isCurrent()) return;
-      if (!all || shouldStop()) {
-        setBatch({ kind: "scanStopped" });
-        return;
-      }
-      const targets = all.filter(canApplyItem).map((item) => ({
-        ref: {
+        await runSceneBatch({
           projectId,
-          runId: item.runId,
-          proposalId: item.proposalId,
-          revisionId: item.revisionId,
-        },
-        evidenceSceneIds: [sceneId, ...item.otherSceneIds],
-      }));
-      if (targets.length > 0)
-        setBatch({ kind: "progress", index: 1, total: targets.length });
-      const affectedRunIds = new Set<string>();
-      const result = await applyChronicleBatch({
-        projectId,
-        targets,
-        sceneIdsInReadingOrder,
-        release,
-        shouldStop,
-        onProgress: ({ ref, index, total }) => {
-          affectedRunIds.add(ref.runId);
-          if (isCurrent())
-            setBatch({
-              kind: "progress",
-              index: Math.min(index + 1, total),
-              total,
-            });
-        },
-      }).finally(() =>
-        refreshChronicleReviewAfterSceneWrite(projectId, [...affectedRunIds]),
-      );
-      if (!isCurrent()) return;
-      await proposals.reload(true);
-      if (isCurrent()) {
-        setResults((previous) =>
-          rememberChronicleBatchResults(previous, result, { kind: "apply" }),
-        );
-        setBatch({ kind: "done", result });
+          sceneId,
+          sceneIdsInReadingOrder: getAllProjectScenesInOrder(
+            useTreeStore
+              .getState()
+              .nodes.filter((node) => node.projectId === projectId),
+          ).map(({ id }) => id),
+          canApplyItem,
+          isProjectCurrent: () => !authorityLost && isProjectCurrent(),
+          release,
+        });
+      } finally {
+        stopProjectWatch();
+        stopWorkspaceWatch();
       }
     });
 
@@ -357,10 +346,7 @@ export function SceneInterpretationPanel({
     <CollapsibleSection
       title={t(`${PREFIX}.title`, "この場面の解釈")}
       open={open}
-      onToggle={() => {
-        if (open) stopBatch();
-        setOpen(!open);
-      }}
+      onToggle={() => setOpen(!open)}
       actions={
         status === "loading" && items.length === 0 ? (
           <Loader2
@@ -378,6 +364,14 @@ export function SceneInterpretationPanel({
       }
     >
       <div className="min-w-0 py-1 text-[11px] [overflow-wrap:anywhere]">
+        {anotherBatch && (
+          <p role="status" className="px-3 py-1 text-muted-foreground">
+            {t(
+              `${PREFIX}.anotherBatch`,
+              "別の場面のまとめて取り込みが進行中です",
+            )}
+          </p>
+        )}
         {status === "loading" && items.length === 0 && (
           <p className="px-3 py-2 text-muted-foreground">
             {t(`${PREFIX}.loading`, "読み込み中…")}
@@ -409,12 +403,6 @@ export function SceneInterpretationPanel({
               const result =
                 entry && currentSceneCardResult(item, entry.result);
               const buttons = sceneCardButtons(item, entry);
-              const sceneNames =
-                result?.kind === "failed" && result.evidenceChanged
-                  ? result.changedSceneIds.flatMap(
-                      (id) => sceneTitleOf(id) || [],
-                    )
-                  : [];
               return (
                 <SceneProposalCard
                   key={item.proposalId}
@@ -427,7 +415,7 @@ export function SceneInterpretationPanel({
                 >
                   {result && (
                     <p role="status" className="text-muted-foreground">
-                      {chronicleActionResultText(t, result, sceneNames)}
+                      {resultText(result)}
                       {result.kind === "failed" &&
                         result.retry === "duplicate-choice" &&
                         ` ${t("chronicle.actionResult.retryDuplicate")}`}
@@ -439,7 +427,7 @@ export function SceneInterpretationPanel({
                         <button
                           key={label}
                           type="button"
-                          disabled={busy}
+                          disabled={writesDisabled}
                           className={BUTTON_CLASS}
                           onClick={(event) =>
                             handleCardAction(item, action, event.currentTarget)
@@ -467,7 +455,7 @@ export function SceneInterpretationPanel({
           <div className="px-3 py-1">
             <button
               type="button"
-              disabled={loadingMore || busy}
+              disabled={loadingMore || busy || batchActive}
               className={BUTTON_CLASS}
               onClick={() => void proposals.loadMore()}
             >
@@ -480,7 +468,7 @@ export function SceneInterpretationPanel({
             {canApply && (
               <button
                 type="button"
-                disabled={busy || loadingMore}
+                disabled={writesDisabled || loadingMore}
                 className={BUTTON_CLASS}
                 onClick={applyApproved}
               >
@@ -488,19 +476,19 @@ export function SceneInterpretationPanel({
               </button>
             )}
             <ChronicleBatchApplyStatus
-              status={batch}
-              stopping={stopping}
-              onStop={stopBatch}
+              status={batch?.status ?? null}
+              stopping={batch?.stopping ?? false}
+              onStop={() => batch && stopSceneBatch(key, batch.version)}
+              details={batchDetails}
             />
-            {batch?.kind === "scanFailed" && (
+            {batch?.status.kind === "scanFailed" && (
               <button
                 type="button"
                 className={BUTTON_CLASS}
-                disabled={busy}
+                disabled={writesDisabled}
                 onClick={() => {
                   void proposals.reload().then((refreshed) => {
-                    if (refreshed)
-                      setBatch((value) => (value === batch ? null : value));
+                    if (refreshed) clearSceneBatch(key, batch.version);
                   });
                 }}
               >
@@ -514,7 +502,7 @@ export function SceneInterpretationPanel({
             <button
               type="button"
               data-testid="scene-interpretation-reapprove"
-              disabled={busy}
+              disabled={writesDisabled}
               className={BUTTON_CLASS}
               onClick={press}
             >

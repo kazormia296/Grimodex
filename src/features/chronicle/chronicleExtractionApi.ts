@@ -92,6 +92,7 @@ import {
   type StartChronicleExtractionRequest,
 } from "./chronicleExtractionStore";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
+import { getChronicleSceneWriteEpoch } from "./chronicleSceneWriteEpoch";
 
 export type { StartChronicleExtractionRequest };
 
@@ -1525,8 +1526,29 @@ export async function restoreChronicleExtractionReview(
   },
   dialogIsCurrent: () => boolean = () => true,
 ): Promise<ChronicleExtractionReviewProjection | null> {
+  const sceneWriteEpoch = getChronicleSceneWriteEpoch();
   const scopeIsCurrent = captureChronicleReviewScope(scope);
-  const isCurrent = () => scopeIsCurrent() && dialogIsCurrent();
+  const restored = await restoreChronicleReviewForScope(
+    scope,
+    () => scopeIsCurrent() && dialogIsCurrent(),
+  );
+  // Installing the restored projection advances the review generation.
+  if (
+    restored &&
+    sceneWriteEpoch !== getChronicleSceneWriteEpoch() &&
+    useChronicleExtractionStore.getState().projection === restored &&
+    dialogIsCurrent() &&
+    captureChronicleReviewScope(scope)()
+  ) {
+    await refreshChronicleReview(dialogIsCurrent);
+  }
+  return restored;
+}
+
+async function restoreChronicleReviewForScope(
+  scope: Parameters<typeof restoreChronicleExtractionReview>[0],
+  isCurrent: () => boolean,
+): Promise<ChronicleExtractionReviewProjection | null> {
   const current = useChronicleExtractionStore.getState().projection;
   if (
     current &&
@@ -1535,7 +1557,7 @@ export async function restoreChronicleExtractionReview(
     current.openRevision === scope.openRevision
   ) {
     await refreshChronicleReview(isCurrent);
-    return dialogIsCurrent() && scopeIsCurrent()
+    return isCurrent()
       ? useChronicleExtractionStore.getState().projection
       : null;
   }

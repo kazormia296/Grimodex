@@ -9,6 +9,7 @@ export interface UseSceneProposalsArgs {
   readonly sceneId: string | null;
   readonly enabled: boolean;
   readonly refreshKey?: unknown;
+  readonly completedBatchVersion?: number;
 }
 
 export interface UseSceneProposalsResult {
@@ -19,9 +20,6 @@ export interface UseSceneProposalsResult {
   readonly error: unknown | null;
   readonly loadMore: () => Promise<void>;
   readonly reload: (whileClosed?: boolean) => Promise<boolean>;
-  readonly collectAll: (
-    shouldStop: () => boolean,
-  ) => Promise<readonly SceneProposalItem[] | null>;
 }
 
 interface View {
@@ -48,6 +46,7 @@ interface SceneIdentity {
 interface SceneRead extends SceneIdentity {
   enabled: boolean;
   refreshKey: unknown;
+  completedBatchVersion?: number;
   pages: number;
   pending: Promise<boolean> | null;
   queuedRefresh: Promise<boolean> | null;
@@ -82,6 +81,14 @@ async function collectPages(
     read++;
   } while (cursor !== null && read < limit);
   return { items: [...byId.values()], nextCursor: cursor, read };
+}
+
+export async function collectSceneProposals(
+  scene: SceneIdentity,
+  shouldStop: () => boolean,
+): Promise<readonly SceneProposalItem[] | null> {
+  const result = await collectPages(scene, null, [], Infinity, shouldStop);
+  return result?.items ?? null;
 }
 
 async function readPages(
@@ -170,6 +177,7 @@ export function useSceneProposals({
   sceneId,
   enabled,
   refreshKey,
+  completedBatchVersion,
 }: UseSceneProposalsArgs): UseSceneProposalsResult {
   const active = useRef<SceneRead | null>(null);
   const [snapshot, setSnapshot] = useState<(SceneIdentity & View) | null>(null);
@@ -197,15 +205,21 @@ export function useSceneProposals({
     const scene = active.current;
     if (!scene) return;
     const refresh = !Object.is(refreshKey, scene.refreshKey);
+    const batchCompleted =
+      enabled &&
+      completedBatchVersion !== undefined &&
+      completedBatchVersion !== scene.completedBatchVersion;
     scene.enabled = enabled;
     scene.refreshKey = refreshKey;
+    if (enabled) scene.completedBatchVersion = completedBatchVersion;
     if (
       (enabled && scene.view.status === "idle") ||
+      batchCompleted ||
       (refresh && scene.view.status !== "idle")
     ) {
       void request(scene, false, () => active.current === scene);
     }
-  }, [projectId, sceneId, enabled, refreshKey]);
+  }, [projectId, sceneId, enabled, refreshKey, completedBatchVersion]);
 
   const view =
     snapshot?.projectId === projectId && snapshot.sceneId === sceneId
@@ -227,16 +241,5 @@ export function useSceneProposals({
     },
     reload: (whileClosed = false) =>
       scene?.enabled || whileClosed ? read(false) : Promise.resolve(false),
-    collectAll: async (shouldStop) => {
-      if (!scene || !scene.enabled || scene !== active.current) return null;
-      const result = await collectPages(
-        scene,
-        null,
-        [],
-        Infinity,
-        () => scene !== active.current || shouldStop(),
-      );
-      return result?.items ?? null;
-    },
   };
 }

@@ -424,6 +424,24 @@ async function runAction(
   return outcome.value ?? { kind: "stale", ref };
 }
 
+function alreadyAppliedResult(
+  ref: BoundRef,
+  application: ReviewBundleProposal["application"],
+): ChronicleProposalActionResult {
+  if (
+    application?.revisionId !== ref.revisionId ||
+    application.applicationKind !== "normal"
+  ) {
+    return { kind: "stale", ref };
+  }
+  return {
+    kind: "already-applied",
+    ref,
+    applied: true,
+    commitId: application.commitId,
+  };
+}
+
 async function actOnTarget(
   target: ActionTarget,
   action: Action,
@@ -433,20 +451,8 @@ async function actOnTarget(
   const approval = currentApproval(proposal, ref);
   let approvalRecorded = approval !== null;
 
-  if (proposal.application) {
-    if (
-      proposal.application.revisionId !== ref.revisionId ||
-      proposal.application.applicationKind !== "normal"
-    ) {
-      return { kind: "stale", ref };
-    }
-    return {
-      kind: "already-applied",
-      ref,
-      applied: true,
-      commitId: proposal.application.commitId,
-    };
-  }
+  if (proposal.application)
+    return alreadyAppliedResult(ref, proposal.application);
   if (action.kind === "retry-apply") {
     return approvalRecorded ? applyTarget(target) : { kind: "stale", ref };
   }
@@ -630,8 +636,24 @@ async function applyTarget(
         applied: false,
       };
     }
-    if (nativeCode(error) === "NEX_PROPOSAL_ALREADY_APPLIED")
-      return { kind: "stale", ref };
+    if (nativeCode(error) === "NEX_PROPOSAL_ALREADY_APPLIED") {
+      try {
+        const bundle = await narrativeExtractionGetRunReviewBundle({
+          projectId: ref.projectId,
+          runId: ref.runId,
+        });
+        if (bundle.projectId !== ref.projectId || bundle.runId !== ref.runId)
+          return { kind: "stale", ref };
+        const proposal = bundle.proposals.find(
+          (row) =>
+            row.proposalId === ref.proposalId &&
+            row.proposalSetId === ref.proposalSetId,
+        );
+        return alreadyAppliedResult(ref, proposal?.application);
+      } catch {
+        return { kind: "stale", ref };
+      }
+    }
     const result = failure(ref, stage, error, true, "apply-only", snapshot);
     if (
       !String(error).includes("NEX_READ_SET_STALE: V2 material source changed")

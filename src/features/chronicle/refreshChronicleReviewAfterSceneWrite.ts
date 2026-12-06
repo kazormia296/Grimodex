@@ -1,9 +1,11 @@
 import { useChronicleExtractionStore } from "./chronicleExtractionStore";
+import { noteChronicleSceneWrite } from "./chronicleSceneWriteEpoch";
 
 export async function refreshChronicleReviewAfterSceneWrite(
   projectId: string,
   runIds: readonly string[],
 ): Promise<void> {
+  noteChronicleSceneWrite();
   const isAffected = () => {
     const { projection } = useChronicleExtractionStore.getState();
     return (

@@ -15,6 +15,7 @@ interface ChronicleBatchApplyStatusProps {
   readonly status: ChronicleBatchStatus | null;
   readonly stopping: boolean;
   readonly onStop: () => void;
+  readonly details?: readonly { readonly id: string; readonly text: string }[];
 }
 
 const PREFIX = "chronicle.actionResult.batch";
@@ -23,6 +24,7 @@ export function ChronicleBatchApplyStatus({
   status,
   stopping,
   onStop,
+  details,
 }: ChronicleBatchApplyStatusProps) {
   const { t } = useTranslation();
   const canStop = status?.kind === "checking" || status?.kind === "progress";
@@ -53,6 +55,13 @@ export function ChronicleBatchApplyStatus({
           </p>
         )}
       </div>
+      {status?.kind === "done" && details && details.length > 0 && (
+        <ul className="max-h-28 space-y-1 overflow-y-auto [overflow-wrap:anywhere]">
+          {details.map(({ id, text }) => (
+            <li key={id}>{text}</li>
+          ))}
+        </ul>
+      )}
       {canStop && (
         <button
           type="button"

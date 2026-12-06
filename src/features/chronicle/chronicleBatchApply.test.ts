@@ -313,6 +313,11 @@ describe("Chronicle batch apply", () => {
       kind: "confirmation-pending",
       failure: { applied: "unknown", retry: "reload" },
     });
+    expect(result.items[5].result).toMatchObject({
+      kind: "already-applied",
+      applied: true,
+      commitId: "old",
+    });
     expect(result.items[6].result).toMatchObject({ reason: "engine-disabled" });
     expect(onProgress.mock.calls).toEqual(
       result.items.map((item, index) => [

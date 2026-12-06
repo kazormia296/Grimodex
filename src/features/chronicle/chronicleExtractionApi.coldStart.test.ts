@@ -63,6 +63,7 @@ import {
   resetChronicleExtractionStoreForTests,
   useChronicleExtractionStore,
 } from "./chronicleExtractionStore";
+import { refreshChronicleReviewAfterSceneWrite } from "./refreshChronicleReviewAfterSceneWrite";
 
 function sampleProposal(
   overrides?: Partial<CreateChronicleEventProposalPayloadV1>,
@@ -1006,21 +1007,81 @@ describe("restoreChronicleExtractionReview candidate fallback", () => {
       surfacePathId: run.surfacePathId,
       limit: 5,
     });
+    expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1);
+
+    const restoreWithPendingRead = (dialogIsCurrent?: () => boolean) => {
+      getRunReviewBundleMock.mockClear();
+      let release!: (value: typeof bundle) => void;
+      getRunReviewBundleMock.mockImplementationOnce(
+        () =>
+          new Promise<typeof bundle>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const pending = restoreChronicleExtractionReview(scope, dialogIsCurrent);
+      return { pending, release: () => release(bundle) };
+    };
+    const store = useChronicleExtractionStore;
+    const latestBundle = {
+      ...bundle,
+      proposals: bundle.proposals.map((proposal) =>
+        proposal.proposalId === "p-1"
+          ? {
+              ...proposal,
+              application: {
+                ...bundle.proposals[0].application!,
+                commitId: "commit-second",
+                revisionId: "r-1",
+                appliedEntityId: "event-1",
+              },
+              bulkApproval: { eligible: false, reasons: ["applied"] },
+            }
+          : proposal,
+      ),
+    };
+    resetChronicleExtractionStoreForTests();
+    getRunReviewBundleMock.mockResolvedValue(latestBundle);
+    const written = restoreWithPendingRead();
+    await vi.waitFor(() =>
+      expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1),
+    );
+    await refreshChronicleReviewAfterSceneWrite(scope.projectId, [runId]);
+    written.release();
+    expect((await written.pending)?.proposals[1].application).toBeNull();
+    expect(getRunReviewBundleMock).toHaveBeenCalledTimes(2);
+    expect(
+      store.getState().projection?.proposals[1].application?.commitId,
+    ).toBe("commit-second");
 
     resetChronicleExtractionStoreForTests();
-    let release!: (value: typeof bundle) => void;
-    getRunReviewBundleMock.mockImplementationOnce(
-      () =>
-        new Promise<typeof bundle>((resolve) => {
-          release = resolve;
-        }),
+    let dialogOpen = true;
+    const unsubscribe = store.subscribe(({ projection }) => {
+      if (projection) dialogOpen = false;
+    });
+    try {
+      const closed = restoreWithPendingRead(() => dialogOpen);
+      await vi.waitFor(() =>
+        expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1),
+      );
+      await refreshChronicleReviewAfterSceneWrite(scope.projectId, [runId]);
+      closed.release();
+      expect(await closed.pending).not.toBeNull();
+      expect(dialogOpen).toBe(false);
+      expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1);
+    } finally {
+      unsubscribe();
+    }
+
+    resetChronicleExtractionStoreForTests();
+    const switched = restoreWithPendingRead();
+    await vi.waitFor(() =>
+      expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1),
     );
-    const pending = restoreChronicleExtractionReview(scope);
-    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
     setCurrentWorkspaceIdentity({ path: "/ws/new", openRevision: 4 });
-    release(bundle);
-    expect(await pending).toBeNull();
-    expect(useChronicleExtractionStore.getState().projection).toBeNull();
+    switched.release();
+    expect(await switched.pending).toBeNull();
+    expect(getRunReviewBundleMock).toHaveBeenCalledTimes(1);
+    expect(store.getState().projection).toBeNull();
   });
 
   it.each(["actual", "planned"] as const)(

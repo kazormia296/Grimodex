@@ -823,6 +823,32 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     expect(extractionMocks.startChronicleExtraction).not.toHaveBeenCalled();
   });
 
+  it("復元した投影を保存しても、開いているダイアログは再読込できる", async () => {
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={onOpenChange}
+      />,
+    );
+    const restore = extractionMocks.restoreChronicleExtractionReview;
+    await waitFor(() => expect(restore).toHaveBeenCalled());
+    const dialogIsCurrent = restore.mock.lastCall?.[1] as () => boolean;
+    act(() => seedProjection());
+    expect(dialogIsCurrent()).toBe(true);
+    rerender(
+      <ChronicleExtractDialog
+        open={false}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={onOpenChange}
+      />,
+    );
+    expect(dialogIsCurrent()).toBe(false);
+  });
+
   it.each(["closed", "scope-changed"] as const)(
     "失効した%sダイアログへの遅延復元エラーは通知しない",
     async (invalidation) => {

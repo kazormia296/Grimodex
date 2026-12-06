@@ -217,8 +217,6 @@ export function ChronicleExtractDialog({
       if (restoringRef.current) return;
       restoringRef.current = true;
       const generation = generationRef.current;
-      const reviewGeneration =
-        useChronicleExtractionStore.getState().reviewGeneration;
       const scopeKey = chronicleScopeKey(scope);
       const authority = captureMutationAuthority(
         scope.projectId,
@@ -230,13 +228,7 @@ export function ChronicleExtractDialog({
         isActiveRef.current &&
         currentScopeKeyRef.current === scopeKey &&
         isCurrentMutationAuthority(authority);
-      void restoreChronicleExtractionReview(
-        scope,
-        () =>
-          isCurrent() &&
-          useChronicleExtractionStore.getState().reviewGeneration ===
-            reviewGeneration,
-      )
+      void restoreChronicleExtractionReview(scope, isCurrent)
         .then(() => {
           if (isCurrent()) setRestoreFailed(false);
         })
