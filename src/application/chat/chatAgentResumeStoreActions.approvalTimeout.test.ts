@@ -34,6 +34,7 @@ const status: AgentRunInterruptedStatus = {
   phase: "resumable",
   waitingFor: null,
   resumable: true,
+  resumeKind: "before_response",
   contentAvailable: true,
   savedPendingDiscard: false,
   userMessageComplete: false,

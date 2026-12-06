@@ -361,7 +361,7 @@ it.each(["projectId", "chatSessionId"])(
 );
 
 it.each([
-  ["a", {}, {}, "resumable", true, true],
+  ["a", {}, {}, "resumable", true, true, "before_response"],
   [
     "a' 保存予定あり",
     {
@@ -372,6 +372,7 @@ it.each([
     "interrupted_during_save",
     true,
     false,
+    null,
   ],
   [
     "a'' 返答本文あり、作者の行が未保存",
@@ -383,6 +384,7 @@ it.each([
     "saved_pending_discard",
     true,
     false,
+    null,
   ],
   [
     "部分保存で本文あり",
@@ -391,6 +393,7 @@ it.each([
     "not_resumable",
     true,
     false,
+    null,
   ],
   [
     "保存中の部分保存で本文あり",
@@ -402,6 +405,7 @@ it.each([
     "interrupted_during_save",
     true,
     false,
+    null,
   ],
   [
     "空の停止行だけでは a'' にならない",
@@ -413,6 +417,7 @@ it.each([
     "interrupted_during_save",
     true,
     false,
+    null,
   ],
   [
     "作者の行だけ保存",
@@ -421,6 +426,7 @@ it.each([
     "resumable",
     true,
     true,
+    "before_response",
   ],
   [
     "復元が保存予定に優先",
@@ -434,6 +440,7 @@ it.each([
     "not_resumable",
     false,
     false,
+    null,
   ],
   [
     "旧 step=0",
@@ -442,6 +449,7 @@ it.each([
     "not_resumable",
     false,
     false,
+    null,
   ],
   [
     "再開不可でも作者本文は残る",
@@ -450,6 +458,7 @@ it.each([
     "not_resumable",
     true,
     false,
+    null,
   ],
   [
     "d 門の印",
@@ -458,6 +467,7 @@ it.each([
     "blocked",
     true,
     false,
+    null,
   ],
   [
     "質問 pending",
@@ -468,6 +478,7 @@ it.each([
     "not_resumable",
     true,
     false,
+    null,
   ],
   [
     "承認 pending",
@@ -476,6 +487,7 @@ it.each([
     "not_resumable",
     true,
     false,
+    null,
   ],
   [
     "他 owner の非終端",
@@ -484,11 +496,20 @@ it.each([
     "waiting_for_recovery",
     false,
     false,
+    null,
   ],
-  ["未回収の停止保存", stop, {}, "waiting_for_recovery", false, false],
+  ["未回収の停止保存", stop, {}, "waiting_for_recovery", false, false, null],
 ] as const)(
   "%s を分類する",
-  async (_name, row, persistence, phase, contentAvailable, resumable) => {
+  async (
+    _name,
+    row,
+    persistence,
+    phase,
+    contentAvailable,
+    resumable,
+    resumeKind,
+  ) => {
     const f = fixture(row);
     f.backend.agentRunReadTurnPersistence.mockResolvedValue(
       JSON.stringify({
@@ -503,6 +524,7 @@ it.each([
         phase,
         contentAvailable,
         resumable,
+        resumeKind,
         savedPendingDiscard: phase === "saved_pending_discard",
         waitingFor: "pending" in row ? row.pending.kind : null,
         userMessageComplete: "userMessageComplete" in persistence,
@@ -1033,6 +1055,7 @@ it("status は定義した欄だけを返し、content とログに別の本文�
       phase: "not_resumable",
       waitingFor: "user_question",
       resumable: false,
+      resumeKind: null,
       contentAvailable: true,
       savedPendingDiscard: false,
       userMessageComplete: false,
@@ -1116,6 +1139,7 @@ it("結果と未解決の質問があっても、作者の発言だけを保存�
       phase: "not_resumable",
       waitingFor: null,
       resumable: false,
+      resumeKind: null,
       contentAvailable: true,
       savedPendingDiscard: false,
       userMessageComplete: false,
