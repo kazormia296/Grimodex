@@ -358,6 +358,7 @@ describe("イベント多重化（§7.2 — grim:event 1 本）", () => {
     "license:state_changed",
     "backend:ready",
     "updater:download-progress",
+    "agent-approval:changed",
   ])("renderer は %s を emit できない", async (channel) => {
     const bridge = await loadPreload();
     expect(() => bridge.emit(channel)).toThrow("EVENT_CHANNEL_NOT_ALLOWED");
@@ -386,6 +387,19 @@ describe("イベント多重化（§7.2 — grim:event 1 本）", () => {
     expect(progressCb).toHaveBeenCalledWith(
       expect.objectContaining({ sequence: 1 }),
     );
+  });
+
+  it("listen は Gate A2 の変更通知を受信できる", async () => {
+    const bridge = await loadPreload();
+    const listener = vi.fn();
+    const channel = "agent-approval:changed";
+    const payload = { projectId: "project", interactionId: "interaction" };
+    const unlisten = bridge.listen(channel, listener);
+    fire(IPC.event, channel, payload);
+    expect(listener).toHaveBeenCalledExactlyOnceWith(payload);
+    unlisten();
+    fire(IPC.event, channel, payload);
+    expect(listener).toHaveBeenCalledOnce();
   });
 
   it("keeps event reception on the existing preload methods", async () => {

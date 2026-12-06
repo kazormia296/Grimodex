@@ -28,6 +28,17 @@ import {
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
 import {
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_CHANGED_EVENT,
+  AGENT_APPROVAL_GET_COMMAND,
+} from "./agentApprovalChannel.js";
+import type {
+  AgentApprovalAnswerResult,
+  AgentApprovalBeginResult,
+  AgentApprovalGetResult,
+} from "./agentApprovalWire.js";
+import {
   AGENT_RUN_CHECKPOINT_COMMAND,
   type AgentRunCheckpointResponse,
 } from "./agentRunCheckpointWire.js";
@@ -434,6 +445,7 @@ export function parseMastraAgentWriteCompletedEvent(
 }
 
 export const MAIN_EVENT_CHANNEL_ALLOWLIST = [
+  AGENT_APPROVAL_CHANGED_EVENT,
   MASTRA_AGENT_TURN_QUESTION_EVENT,
   MASTRA_AGENT_WRITE_COMPLETED_EVENT,
   // Mastra agent turn progress is a numeric / identifier-only main event.
@@ -13870,6 +13882,15 @@ function restoreLintWireError(e: unknown): unknown {
  */
 export type ShellCommandHandlers = Readonly<
   Record<string, (args: CommandArgs) => Promise<unknown>> & {
+    [AGENT_APPROVAL_BEGIN_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalBeginResult>;
+    [AGENT_APPROVAL_ANSWER_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalAnswerResult>;
+    [AGENT_APPROVAL_GET_COMMAND]?: (
+      args: unknown,
+    ) => Promise<AgentApprovalGetResult>;
     [AGENT_RUN_CHECKPOINT_COMMAND]?: (
       args: unknown,
     ) => Promise<AgentRunCheckpointResponse>;
@@ -13965,6 +13986,9 @@ export const SHELL_COMMAND_NAMES: readonly string[] = [
   "agent_run_interrupted_content" satisfies AgentRunResumeCommand,
   "agent_run_close_after_preserve" satisfies AgentRunResumeCommand,
   "agent_run_resume" satisfies AgentRunResumeCommand,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
   // Mastra agent turn (MP-3b, DR-MP3-4): a start that settles when the turn
   // does, and its cancel. Both are Main-owned; the route is closed in every
   // product launch (`mastraAgentTurnGate.ts`) and never reaches Native.
