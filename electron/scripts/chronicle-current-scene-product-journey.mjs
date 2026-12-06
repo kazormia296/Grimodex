@@ -610,8 +610,24 @@ export function createChronicleCurrentSceneJourney({
           .getByRole("button", { name: "キャンセル", exact: true })
           .click();
         const { page } = review;
+        // The window starts at 800x600: with the Chronicle panel open the
+        // editor column has no height left, so the Scene panel cannot be seen.
+        // This journey needs both panels (it removes an event on the timeline
+        // and reads the section), so give the window room.
+        await review.app.evaluate(({ BrowserWindow }) => {
+          BrowserWindow.getAllWindows()[0]?.setSize(1600, 1000);
+        });
+        await page.waitForFunction(() => window.innerHeight >= 900);
         const metaPanel = page.getByTestId("scene-meta-panel");
-        if (!(await metaPanel.isVisible()))
+        // The panel is open by default: wait for it. A toggle pressed on an
+        // immediate isVisible() answer would close it.
+        const panelShown = await metaPanel
+          .waitFor({ state: "visible", timeout: 10_000 })
+          .then(
+            () => true,
+            () => false,
+          );
+        if (!panelShown)
           await page
             .getByRole("button", { name: "シーン情報パネル", exact: true })
             .click();

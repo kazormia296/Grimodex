@@ -615,15 +615,29 @@ async function inspectNative(harness, page, bundle, sceneId, workspace) {
   const proposalIds = bundle.proposals.map((row) => row.proposalId);
   const revisionRows = await readWorkspaceRowsReadOnly(
     workspace,
-    "SELECT id, proposal_id AS proposalId, reconciliation_envelope_json AS envelopeJson, reconciliation_envelope_digest AS envelopeDigest FROM narrative_proposal_revisions WHERE proposal_id IN (?, ?) ORDER BY proposal_id, id",
+    "SELECT id, proposal_id AS proposalId, revision_number AS revisionNumber, reconciliation_envelope_json AS envelopeJson, reconciliation_envelope_digest AS envelopeDigest FROM narrative_proposal_revisions WHERE proposal_id IN (?, ?) ORDER BY proposal_id, revision_number",
     proposalIds,
   );
-  const envelopes = revisionRows.map((row) => ({
+  const allRevisions = revisionRows.map((row) => ({
     ...row,
     envelope: JSON.parse(row.envelopeJson),
   }));
+  // The sealed first revision carries the synthesis basis. Approval adds a
+  // native-human child that derives from it and becomes the current revision.
+  const originals = allRevisions.filter((row) => row.revisionNumber === 1);
+  const envelopes = allRevisions.filter((row) =>
+    bundle.proposals.some((proposal) => proposal.currentRevisionId === row.id),
+  );
+  assert.equal(originals.length, 2);
   assert.equal(envelopes.length, 2);
-  const mixed = envelopes.find(
+  for (const row of envelopes.filter((row) => row.revisionNumber > 1)) {
+    const parent = originals.find(
+      (original) => original.proposalId === row.proposalId,
+    );
+    assert.equal(row.envelope.revisionBasis.parentRevisionId, parent.id);
+    assert.equal(row.envelope.revisionBasis.revisionActor.kind, "human");
+  }
+  const mixed = originals.find(
     (row) =>
       row.envelope.revisionBasis.contextSet.filter((context) =>
         context.inputRef.startsWith("observation:"),
