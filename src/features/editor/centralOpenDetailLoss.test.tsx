@@ -118,7 +118,7 @@ import {
   type TabEntry,
 } from "./tabStore";
 import { hasExternalEditConflictForId } from "@/lib/externalEditConflictRegistry";
-import { moveTabAfterSave } from "./moveTabAfterSave";
+import { moveTabAfterSave, openInSecondaryAfterSave } from "./moveTabAfterSave";
 import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -1453,6 +1453,32 @@ describe(
       expect(tabs().secondaryGroupOpen).toBe(true);
       expect(primary()).toEqual({ ids: [d.b], active: d.b });
       await waitTab(left, "other.");
+      expect(centerNotices()).toHaveLength(1);
+      await expectDetailKept(detail, d);
+    });
+
+    // 残る制限：詳細欄の未保存は、移す前の保存の対象にならない（詳細欄の保存の口は
+    // 中央の面の外）。保存が失敗すると、右の面が開く時に中央では開かず、タブは
+    // 左右どちらにも残らない（下書きと通知は残る）。master の移動（ドラッグ）と同じ。
+    it("画面の入口（右へ移す操作）で詳細欄の保存が失敗した時は、タブは閉じ、詳細欄の下書きと通知は残る（既存の移動と同じ）", async () => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      act(() =>
+        useTabStore.setState({
+          tabs: [codexTab(d.a), codexTab(d.b)],
+          activeTabId: d.b,
+        }),
+      );
+      const left = mountPane(0);
+      mountPane(1);
+      await waitTab(left, "other.");
+      await type(bodyEditor(detail), "[D]");
+      h.failBody = true;
+      h.toasts.length = 0;
+      const opened = vi.fn();
+      await openAndFail(() => openInSecondaryAfterSave(d.a, undefined, opened));
+      expect(primary()).toEqual({ ids: [d.b], active: d.b });
+      expect(secondary()).toEqual({ ids: [], active: null });
       expect(centerNotices()).toHaveLength(1);
       await expectDetailKept(detail, d);
     });
