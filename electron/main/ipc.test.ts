@@ -1045,6 +1045,7 @@ describe("Gate A2 IPC router", () => {
       undefined,
       undefined,
       undefined,
+      undefined,
       {
         begin: async () => ({ kind: "refused", reason: "unavailable" }),
         answer: () => "unknown",
