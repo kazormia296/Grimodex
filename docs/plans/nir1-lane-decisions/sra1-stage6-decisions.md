@@ -92,6 +92,15 @@ PR 1 の処理と PR 2 の節を、利用者の画面につなぐ。実装の計
 - **旧経路。** ダイアログのフッターの「全件決着が前提で、一部だけの取り込みを拒む」旧経路と、その拒否に付随する破棄の案内は画面から外す（atomic の API と契約の試験は残す）。通常の閉じる操作と、別用途の再開候補の破棄は維持する。
 - **試験。** 2a は ChronicleProposalReview・ChronicleExtractDialog・store・冷再開の試験、2b は節の試験と実 Chromium（狭い幅での ja/en の操作・進捗・誤りの折り返し、キーボード操作、ボタンが消えた後のフォーカス、静かな更新でフォーカスが動かない）、2c は直列処理の新設の試験（同時 1 件・失敗後の続行・停止・結果不明・`review-only`・A→B→A の切り替え）。承認の記録の後の拒否（`approved-not-applied`）と E3 の承認→取り込みは、PR 3 の独立の点検（Codex 読み取り専用）に載せる（PR 1 の注記のとおり）。
 
+## DR-SRA1-S6-7　PR 3：実機の手順（journey）と digest の追従（技術判断）
+
+画面の接続（DR-SRA1-S6-6）で、旧画面の操作（カードの `secret` チェック、全件が決着してからの一括取り込み、1 回の commit に全部入る前提）に依存していた実機の手順が合わなくなる。手順を新しい画面に追従させる。判定の基準・合格の線は変えない。
+
+- **①〜⑤（製品の journey と fixture）。** ①抽出：個別承認の直後に取り込み記録ができ、残りのカードが残り、再起動後も重複しないことを確かめる。②編集：題の編集・重複の選択・部分成功・残りの再試行を確かめ、「1 回の commit」の期待を提案単位に改める。③現在の場面：1 場面だけ抽出し、節から承認する。削除→復元→対象件数つきの再承認を通す。④reviewed child・⑤複数窓：旧チェックで子の版を作る操作を、新しい承認操作（子の版と作者の決定を作る）に置き換える。各 script の期待値と、`electron/scripts/product-journey-catalog.mjs` の説明を同期し、`PRODUCT_JOURNEY_CATALOG_DIGEST` は自動の再計算に任せ、`scripts/local-ci-full-workload-allocation.json` の該当 source の sha256 を更新する。
+- **⑥⑦（評価の setup）：確認 128 の案 A。** 凍結済みの定義の文と SHA（`manifest.json`・`recovery-workload.json`・`acceptance-policy-v2.json` と freeze）は編集しない。setup は新しい承認操作で子の版と作者の決定を作るようになるので、凍結済みの文（旧チェックで子の版を作ってから承認）と食い違う。この食い違い、実際の runtime mode、取り込み記録の有無を、PR 本文と各 setup の受領書（`receipt.json`／`setup.json`）に記録する。閾値・合格の線・Gold は変えない。評価の正式 run は凍結（CP-4）の時に 1 回で、この PR では回さない。
+- **走らせる範囲。** 手元では ①〜③ の選択実行（`GRIMODEX_PRODUCT_JOURNEY_IDS`、Xvfb 経由）と、④⑤ の fixture 生成の試験を、実ビルド（`pnpm napi:build`・`pnpm electron:build`）の上で行う。⑥⑦ の setup は重いので手元では回さず、script の静的な整合（引数・受領書の項目）と、hosted の ci.yml／Full に任せる。回さなかった事実は PR 本文に書く。
+- **新しい authority・送信先・保存は足さない。**
+
 ## 残る制限
 
 - 問 128 の 2 件（上のとおり）。画面に出し、release notes の草稿に足した。
