@@ -127,6 +127,8 @@ fn preview_in_snapshot(
                     "primaryCodexId" | "laneGroup" | "locationCodexId" | "revealSceneId",
                     Some(Value::String(value)),
                 ) if value.is_empty() => Some(&Value::Null),
+                // JSON null deserializes to None, so the writer ignores it like an absent key.
+                (_, Some(Value::Null)) => None,
                 (_, value) => value,
             };
             // Repair fields are system-owned even when the payload explicitly sends null.
@@ -525,6 +527,24 @@ mod tests {
         assert_eq!(result["touchedFields"], fields_for("author", &paths));
         assert!(result["plannedState"]["fields"][1]["after"].is_null());
         assert!(result["plannedState"]["fields"][2]["after"].is_null());
+
+        // An explicit JSON null is ignored by the writer, so the cleared end side stays derived.
+        let db = fixture();
+        seed(
+            &db,
+            "UPDATE events SET end_time = 15, end_minute = 30 WHERE id = 'author'",
+        );
+        assert_writer_matches_preview(
+            &db,
+            "author",
+            json!({"startTime": 11, "endTime": null, "endMinute": null}),
+            &paths,
+            &[
+                ("/startTime", false),
+                ("/endTime", true),
+                ("/endMinute", true),
+            ],
+        );
 
         let db = fixture();
         seed(
