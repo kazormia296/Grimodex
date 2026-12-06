@@ -1,8 +1,4 @@
-import {
-  createEditorMutationGate,
-  createSharedGateState,
-  type EditorMutationGate,
-} from "@/features/editor/document/mutationGate";
+import { createSharedGateState } from "@/features/editor/document/mutationGate";
 
 /** 画面の描画に使う、場面の session の状態。 */
 export interface SceneSessionState {
@@ -35,8 +31,11 @@ export function createSceneSession() {
   };
 
   return {
-    /** 画面ごとの gate。版・編集世代は共有し、書き換え中の深さは画面ごと。 */
-    createGate: (): EditorMutationGate => createEditorMutationGate(shared),
+    /**
+     * 版・編集世代・読込み済みの印。画面ごとの gate（`createEditorMutationGate(session.shared)`）が
+     * これを読み書きする。書き換え中の深さは gate（画面）ごと。
+     */
+    shared,
     getState: (): SceneSessionState => state,
     subscribe(listener: () => void) {
       listeners.add(listener);
