@@ -1755,6 +1755,50 @@ describe("useWorkspaceStore", () => {
       ).not.toContain(path);
     });
 
+    // Panel windows are reopened for a new Workspace only once Main sees this
+    // save (DR-JF-14); the order is part of that contract.
+    it("saves a new workspace's trust after its Native open", async () => {
+      const path = "D:\\Novels\\New";
+      useWorkspaceStore.setState({
+        globalSettings: {
+          recentWorkspaces: [],
+          lastActiveWorkspace: null,
+          theme: "system",
+          uiLanguage: "ja",
+          uiScale: 1,
+          showLauncherOnStartup: false,
+          trustedWorkspaces: [],
+        },
+      });
+      mockInvoke.mockImplementation(async (command: string) => {
+        if (command === "validate_workspace_path") return false;
+        if (command === "open_workspace") {
+          return { name: "New", isExisting: false };
+        }
+        if (command === "get_global_settings") {
+          return useWorkspaceStore.getState().globalSettings;
+        }
+        if (command === "db_execute") return { rows: [] };
+        return undefined;
+      });
+
+      await useWorkspaceStore.getState().requestOpenWorkspace(path);
+
+      const calls = mockInvoke.mock.calls;
+      const opened = calls.findIndex(
+        ([command]) => command === "open_workspace",
+      );
+      const trusted = calls.findIndex(
+        ([command, args]) =>
+          command === "save_global_settings" &&
+          (
+            args as { settings: { trustedWorkspaces?: string[] } }
+          ).settings.trustedWorkspaces?.includes(path) === true,
+      );
+      expect(opened).toBeGreaterThanOrEqual(0);
+      expect(trusted).toBeGreaterThan(opened);
+    });
+
     it("releases request admission after path validation fails", async () => {
       const failedPath = "D:\\Novels\\Unavailable";
       const nextPath = "D:\\Novels\\Available";

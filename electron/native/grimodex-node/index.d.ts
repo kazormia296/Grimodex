@@ -573,7 +573,7 @@ export declare class Backend {
    * 返り値: `AppendResult` (`{"insertedCount":…,"tailSequence":…,"tailHash":…}`)
    * の JSON 文字列。
    */
-  timelapseAppendBatch(projectId: string, sessionId: string, events: any): Promise<string>
+  timelapseAppendBatch(projectId: string, sessionId: string, events: any, expectedAuthorityInstanceId: string): Promise<string>
   /**
    * Append missing genesis editor-body baselines in one native transaction.
    * Any existing same-entity snapshot (including a later rebaseline) makes
