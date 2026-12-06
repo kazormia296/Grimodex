@@ -348,8 +348,8 @@ fn measure_scene_ref_repair_open_paths() -> anyhow::Result<()> {
         "A repair increment ms={:.3}",
         (repair.as_secs_f64() - baseline.as_secs_f64()) * 1000.0
     );
-    measure("B schema 52, missing marker", &current, false)?;
-    measure("C schema 52, settled fast path", &current, true)?;
+    measure("B current schema, missing marker", &current, false)?;
+    measure("C current schema, settled fast path", &current, true)?;
 
     let worst_rows = size("HSR1_BENCH_WORST_ROWS", 12);
     for width in [pool, size("HSR1_BENCH_WIDE_POOL", 64)] {

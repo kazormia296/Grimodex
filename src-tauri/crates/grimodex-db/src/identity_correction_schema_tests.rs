@@ -26,7 +26,7 @@ impl<'a> Rule<'a> {
     fn valid(id: &'a str, kind: &'a str, request_id: &'a str) -> Self {
         let (surface_text, entry_id, other_entry_id, canonical_name, keep_previous_as_alias) =
             match kind {
-                "must-link-surface" | "preferred-binding" => {
+                "must-link-surface" | "cannot-link-surface" | "preferred-binding" => {
                     (Some("Name"), Some("entry-a"), None, None, None)
                 }
                 "cannot-link-entries" | "suppressed-merge-candidate" => {
@@ -211,6 +211,257 @@ fn seed_all_erm_rows(db: &Database) {
         Ok(())
     })
     .expect("seed ERM rows");
+}
+
+fn seed_physical_v52_rules(db: &Database, marker: i32, ddl: &str) {
+    db.migrate().expect("install unchanged workspace tables");
+    db.with_conn(|conn| {
+        let dependents = conn.prepare(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'identity_correction_rule_revisions'
+               AND type IN ('index', 'trigger') AND sql IS NOT NULL",
+        )?.query_map([], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        conn.execute("DROP TABLE identity_correction_rule_revisions", [])?;
+        conn.execute_batch(ddl)?;
+        for sql in dependents {
+            conn.execute_batch(&sql)?;
+        }
+        conn.pragma_update(None, "user_version", marker)?;
+        Ok(())
+    })
+    .expect("install the historical rule CHECKs");
+    seed_all_erm_rows(db);
+    db.with_conn(|conn| {
+        insert_rule(
+            conn,
+            Rule::valid("deleted-rule", "must-link-surface", "deleted-request"),
+        )?;
+        let mut successor = Rule::valid("rule-r2", "must-link-surface", "successor-request");
+        successor.rule_id = "rule-r1";
+        successor.revision_no = 2;
+        successor.supersedes = Some("rule-r1");
+        successor.surface_text = Some("Successor");
+        insert_rule(conn, successor)?;
+        insert_rule(
+            conn,
+            Rule {
+                id: "rule-r3",
+                revision_no: 3,
+                supersedes: Some("rule-r2"),
+                state: "retired",
+                request_id: "retire-request",
+                ..successor
+            },
+        )?;
+        conn.execute(
+            "DELETE FROM identity_correction_rule_revisions WHERE id = 'deleted-rule'",
+            [],
+        )?;
+        insert_application(
+            conn,
+            "application-2",
+            "rule-r2",
+            "reapply",
+            "applied",
+            Some("proposal-r2"),
+            Some("reapply-batch-1"),
+        )?;
+        assert!(insert_rule(
+            conn,
+            Rule::valid("too-soon", "cannot-link-surface", "too-soon")
+        )
+        .is_err());
+        Ok(())
+    })
+    .expect("seed complete revision lineage and applications under the old CHECKs");
+}
+
+const RULES_V52_DDL: &str = include_str!("../tests/fixtures/identity_correction_rules_v52.sql");
+
+fn authority_rows(conn: &Connection) -> anyhow::Result<Vec<Vec<rusqlite::types::Value>>> {
+    let mut rows = Vec::new();
+    for table in [
+        "identity_correction_rule_revisions",
+        "identity_correction_applications",
+    ] {
+        let mut statement =
+            conn.prepare(&format!("SELECT rowid, * FROM {table} ORDER BY rowid"))?;
+        let columns = statement.column_count();
+        for row in statement.query_map([], |row| {
+            (0..columns)
+                .map(|index| row.get(index))
+                .collect::<rusqlite::Result<_>>()
+        })? {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
+}
+
+#[test]
+fn v53_workspace_open_preserves_history_and_repairs_old_checks_even_with_current_marker() {
+    use crate::{
+        migration_supervisor::{open_or_migrate_workspace_db, WorkspaceOpenDbOutcome},
+        write_clock::read_db_clock,
+    };
+    use grimodex_core::workspace_schema::is_previous_workspace_schema_write_compatible;
+
+    let fresh = current_schema_memory().expect("fresh schema");
+    let rules_definition = |conn: &Connection| -> anyhow::Result<String> {
+        let sql: String = conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'identity_correction_rule_revisions'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(sql
+            .split_once('(')
+            .expect("table body")
+            .1
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "))
+    };
+    let fresh_definition = fresh
+        .with_conn(rules_definition)
+        .expect("fresh physical definition");
+    // A marker plus the new kind name also falls short when the fields CHECK is old.
+    let incomplete = RULES_V52_DDL.replace(
+        "'must-link-surface',\n",
+        "'must-link-surface',\n        'cannot-link-surface',\n",
+    );
+    for (marker, ddl) in [
+        (52, RULES_V52_DDL),
+        (53, RULES_V52_DDL),
+        (53, incomplete.as_str()),
+    ] {
+        let dir = std::env::temp_dir().join(format!("grimodex-rules-v53-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("create workspace");
+        let db = Database::new(&dir.join("grimodex.db")).expect("open v52 fixture");
+        seed_physical_v52_rules(&db, marker, ddl);
+        let rows_before = db.with_conn(authority_rows).expect("read historical rows");
+        assert_eq!(rows_before.len(), 5);
+        let clock_before = db.with_conn(read_db_clock).expect("read source DB clock");
+        assert!(!db
+            .with_conn(is_previous_workspace_schema_write_compatible)
+            .unwrap());
+        drop(db);
+
+        let result = open_or_migrate_workspace_db(&dir).expect("open workspace");
+        let WorkspaceOpenDbOutcome::Migrated {
+            from_schema,
+            to_schema,
+            opened,
+            ..
+        } = result
+        else {
+            panic!("expected migration of the physical rule table, got {result:?}");
+        };
+        assert_eq!((from_schema, to_schema), (marker, 53));
+        assert_eq!(
+            opened.database.with_conn(authority_rows).unwrap(),
+            rows_before
+        );
+        assert_eq!(
+            opened.database.with_conn(rules_definition).unwrap(),
+            fresh_definition
+        );
+        let clock_after = opened.database.with_conn(read_db_clock).unwrap();
+        assert_ne!(
+            clock_after.lineage, clock_before.lineage,
+            "staged database lineage rotates"
+        );
+        assert!(
+            clock_after.seq >= clock_before.seq,
+            "the clock must not go backward"
+        );
+        drop(opened);
+
+        let result = open_or_migrate_workspace_db(&dir).expect("open current workspace again");
+        let WorkspaceOpenDbOutcome::Ready { opened, .. } = result else {
+            panic!("expected current workspace, got {result:?}");
+        };
+        assert_eq!(
+            opened.database.with_conn(authority_rows).unwrap(),
+            rows_before
+        );
+        assert_eq!(
+            opened.database.with_conn(read_db_clock).unwrap(),
+            clock_after
+        );
+        opened.database.with_conn(|conn| {
+            assert!(!conn.prepare("PRAGMA foreign_key_check")?.exists([])?);
+            let rule = Rule::valid("negative", "cannot-link-surface", "negative-request");
+            for invalid in [
+                Rule { surface_text: None, ..rule },
+                Rule { entry_id: None, ..rule },
+                Rule { scope_kind: "exact", scope_scene_id: Some("scene-a"), ..rule },
+                Rule { scope_scene_id: Some("scene-a"), ..rule },
+                Rule { other_entry_id: Some("entry-b"), ..rule },
+                Rule { canonical_name: Some("Name"), ..rule },
+                Rule { keep_previous_as_alias: Some(0), ..rule },
+            ] {
+                assert!(insert_rule(conn, invalid).is_err());
+            }
+            insert_rule(conn, rule)?;
+            assert_eq!(read_db_clock(conn)?.seq, clock_after.seq + 1);
+            let immutable = conn.execute(
+                "UPDATE identity_correction_rule_revisions SET reason = 'changed' WHERE id = 'negative'", [],
+            ).unwrap_err();
+            assert!(immutable.to_string().contains("ERM_IDENTITY_RULE_REVISION_IMMUTABLE"));
+            conn.execute("DELETE FROM identity_correction_rule_revisions WHERE id = 'rule-r1'", [])?;
+            let remaining = authority_rows(conn)?;
+            assert_eq!(remaining.len(), 1, "the rule and application cascades still fire");
+            assert_eq!(remaining[0][1], rusqlite::types::Value::Text("negative".into()));
+            Ok(())
+        }).expect("verify constraints and the write clock on the opened DB");
+        drop(opened);
+        std::fs::remove_dir_all(dir).expect("remove test workspace");
+    }
+}
+
+#[test]
+fn v53_rule_rebuild_rolls_back_after_drop_and_can_retry() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let db = Database::new(Path::new(":memory:")).expect("open fixture");
+    seed_physical_v52_rules(&db, 52, RULES_V52_DDL);
+    let before = db.with_conn(authority_rows).expect("read fixture");
+    let denied = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observe = denied.clone();
+    use std::sync::atomic::Ordering::SeqCst;
+    db.with_conn_mut(|conn| {
+        conn.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::AlterTable {
+                table_name: "identity_correction_rule_revisions_v53",
+                ..
+            } => {
+                observe.store(true, SeqCst);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }))?;
+        Ok(())
+    })
+    .expect("deny rename after DROP");
+    db.migrate().expect_err("v53 fails after DROP");
+    assert!(
+        denied.load(SeqCst),
+        "migration reached the rename after DROP"
+    );
+    db.with_conn_mut(|conn| {
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        assert_eq!(authority_rows(conn)?, before);
+        assert!(conn.is_autocommit());
+        assert!(conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))?);
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?,
+            52
+        );
+        assert!(!grimodex_core::workspace_schema::has_v53_identity_correction_rule_checks(conn)?);
+        Ok(())
+    })
+    .expect("old table and children survived, connection settings restored");
+    db.migrate().expect("retry without injected failure");
+    assert_eq!(db.with_conn(authority_rows).unwrap(), before);
 }
 
 #[test]
