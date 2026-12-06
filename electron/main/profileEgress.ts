@@ -1078,6 +1078,7 @@ export interface ProductProfileEgressGate extends ProfileEgressGate {
     consumed: ConsumedProfileActivation,
   ): Promise<ProfileEgressStatusView>;
   noteAppQuitting(): void;
+  readTrustedWorkspaceBinding(): TrustedWorkspaceBinding | null;
 }
 
 interface ReadyWorkspaceBinding {

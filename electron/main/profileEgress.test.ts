@@ -624,11 +624,15 @@ describe("D2a profile egress gate", () => {
           gate.observeBackendEvent?.("workspace:lifecycle-state", ready);
         }
         gate.observeWorkspaceOpenResult?.(JSON.stringify(result), "/target");
-        gate.observeBackendEvent?.("workspace:lifecycle-state", ready);
         const expected = {
           workspaceId: "/target",
           bindingToken: "opened-binding",
         };
+        // Open の結果は届いたが、遅れて来る Opened／Ready の通知はまだ、の窓。
+        // 結果の観測が同期で束縛するので、gate が新しい target の caller を出す時点で口も値を返す。
+        expect(gate.issueCallerIdentity(11).workspaceId).toBe("/target");
+        expect(gate.readTrustedWorkspaceBinding?.()).toEqual(expected);
+        gate.observeBackendEvent?.("workspace:lifecycle-state", ready);
         expect(gate.readTrustedWorkspaceBinding?.()).toEqual(expected);
 
         // revision だけが進む通知は、束縛を変えないので値も変えない。

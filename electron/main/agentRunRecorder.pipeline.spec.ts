@@ -1944,6 +1944,14 @@ describe("profileEgress の信頼済み束縛の読み取り口（5-4b-1）", ()
     expect(profile.readTrustedWorkspaceBinding?.()).toBeNull();
 
     profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    // Open の結果だけが届いた窓（Opened／Ready の通知はまだ）でも、結果の束縛の token を返す。
+    const opened = JSON.parse(openResult) as {
+      lifecycle: { bindingToken: string };
+    };
+    expect(profile.readTrustedWorkspaceBinding?.()).toEqual({
+      workspaceId: workspacePath,
+      bindingToken: opened.lifecycle.bindingToken,
+    });
     const view = JSON.parse(await native.getWorkspaceLifecycleView!()) as {
       status: string;
       bindingToken: string;
