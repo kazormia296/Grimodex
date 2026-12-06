@@ -39,30 +39,48 @@ function sameBinding(
 }
 
 /**
+ * The part of the gate that belongs to the document rather than to one pane:
+ * the loaded version, whether a load completed, and the edit generation.
+ * `programmaticDepth` stays per gate (per pane) so one pane's own
+ * programmatic write never hides another pane's keystroke.
+ */
+export interface SharedGateState {
+  binding: LoadedEditorBinding | null;
+  loadReady: boolean;
+  editGeneration: number;
+}
+
+export function createSharedGateState(): SharedGateState {
+  return { binding: null, loadReady: false, editGeneration: 0 };
+}
+
+/**
  * Owns the invariants shared by loading, TipTap programmatic updates, and
  * autosave. It intentionally has no React dependency so the transition rules
  * can be tested without mounting the editor.
+ *
+ * Gates created from the same `SharedGateState` see one version and one edit
+ * generation. Without an argument a gate owns its state (one pane, one gate).
  */
-export function createEditorMutationGate(): EditorMutationGate {
-  let binding: LoadedEditorBinding | null = null;
-  let loadReady = false;
-  let editGeneration = 0;
+export function createEditorMutationGate(
+  shared: SharedGateState = createSharedGateState(),
+): EditorMutationGate {
   let programmaticDepth = 0;
 
   return {
     beginLoad() {
-      binding = null;
-      loadReady = false;
+      shared.binding = null;
+      shared.loadReady = false;
     },
 
     commitLoad(nextBinding) {
-      binding = nextBinding;
-      loadReady = true;
+      shared.binding = nextBinding;
+      shared.loadReady = true;
     },
 
     failLoad() {
-      binding = null;
-      loadReady = false;
+      shared.binding = null;
+      shared.loadReady = false;
     },
 
     runProgrammatic<T>(fn: () => T): T {
@@ -79,37 +97,41 @@ export function createEditorMutationGate(): EditorMutationGate {
     },
 
     markEdited() {
-      if (!loadReady || programmaticDepth > 0) return;
-      editGeneration++;
+      if (!shared.loadReady || programmaticDepth > 0) return;
+      shared.editGeneration++;
     },
 
     captureSave() {
-      if (!loadReady || !binding) return null;
-      return { binding, editGeneration };
+      if (!shared.loadReady || !shared.binding) return null;
+      return { binding: shared.binding, editGeneration: shared.editGeneration };
     },
 
     mayClearDirty(snapshot) {
       return (
-        loadReady &&
-        binding !== null &&
-        sameBinding(binding, snapshot.binding) &&
-        editGeneration === snapshot.editGeneration
+        shared.loadReady &&
+        shared.binding !== null &&
+        sameBinding(shared.binding, snapshot.binding) &&
+        shared.editGeneration === snapshot.editGeneration
       );
     },
 
     commitSave(snapshot, persistedBinding) {
-      if (!loadReady || binding !== snapshot.binding) return false;
+      const binding = shared.binding;
+      if (!shared.loadReady || !binding || binding !== snapshot.binding) {
+        return false;
+      }
       const currentKey = encodeDocumentKey(documentKeyFromBinding(binding));
       const persistedKey = encodeDocumentKey(
         documentKeyFromBinding(persistedBinding),
       );
       if (currentKey !== persistedKey) return false;
-      binding = persistedBinding;
-      return editGeneration === snapshot.editGeneration;
+      shared.binding = persistedBinding;
+      return shared.editGeneration === snapshot.editGeneration;
     },
 
     advancePeerSave(persistedBinding) {
-      if (!loadReady || !binding) return false;
+      const binding = shared.binding;
+      if (!shared.loadReady || !binding) return false;
       const currentKey = encodeDocumentKey(documentKeyFromBinding(binding));
       const persistedKey = encodeDocumentKey(
         documentKeyFromBinding(persistedBinding),
@@ -122,7 +144,7 @@ export function createEditorMutationGate(): EditorMutationGate {
       ) {
         return false;
       }
-      binding = persistedBinding;
+      shared.binding = persistedBinding;
       return true;
     },
   };
