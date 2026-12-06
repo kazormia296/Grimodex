@@ -1,4 +1,5 @@
 import type { GroupIndex, TabEntry } from "./tabStore";
+import { normalizeTabGroups } from "./tabGroupInvariant";
 
 export const TAB_STATE_KEY = "editor.tabState";
 
@@ -67,15 +68,18 @@ export function parseTabPersistence(
   )
     ? (parsed.secondaryActiveTabId ?? null)
     : (secondaryTabs[0]?.nodeId ?? null);
+  const activeGroupIndex = parsed.activeGroupIndex === 1 ? 1 : 0;
+  const groups = normalizeTabGroups(
+    { tabs, activeTabId, secondaryTabs, secondaryActiveTabId },
+    () => activeGroupIndex,
+  );
   const secondaryGroupOpen =
-    parsed.secondaryGroupOpen ?? secondaryTabs.length > 0;
+    (parsed.secondaryGroupOpen ?? secondaryTabs.length > 0) &&
+    (secondaryTabs.length === 0 || groups.secondaryTabs.length > 0);
   return {
-    tabs,
-    activeTabId,
-    secondaryTabs,
-    secondaryActiveTabId,
+    ...groups,
     secondaryGroupOpen,
-    activeGroupIndex: secondaryGroupOpen ? (parsed.activeGroupIndex ?? 0) : 0,
+    activeGroupIndex: secondaryGroupOpen ? activeGroupIndex : 0,
     splitDirection: parsed.splitDirection ?? "right",
     isLinearMode: parsed.isLinearMode ?? false,
   };

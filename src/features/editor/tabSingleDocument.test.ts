@@ -199,6 +199,21 @@ describe("tabStore：同じ文書は 1 つの group だけ", () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
+  it("重複が無い更新は、配列に無い前面の id（保存失敗で元の文書へ戻す印）を直さない", () => {
+    // pre-switch の保存が失敗した時、置き換えられたプレビューの id を前面へ戻す。
+    // その tab は配列に無いが、保存できなかった下書きを持つ画面を残すための印なので、
+    // 不変条件の網は触らない（触ると、同じ切替を繰り返して下書きを取り残す）。
+    const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
+    useTabStore.setState({ tabs: [scene("Q")], activeTabId: "P" });
+    expect(state().activeTabId).toBe("P");
+    useTabStore.setState({
+      secondaryTabs: [scene("R")],
+      secondaryActiveTabId: "S",
+    });
+    expect(state().secondaryActiveTabId).toBe("S");
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it("重複が無い更新は、記録を残さない", () => {
     const warn = vi.spyOn(debugLog, "warn").mockImplementation(() => {});
     useTabStore.setState({ tabs: [scene("A")], activeTabId: "A" });
