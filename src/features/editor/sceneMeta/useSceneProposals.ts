@@ -5,6 +5,7 @@ import {
 } from "@/application/narrative-extraction/nativeApi";
 
 export interface UseSceneProposalsArgs {
+  readonly workspacePath?: string | null;
   readonly projectId: string | null;
   readonly sceneId: string | null;
   readonly enabled: boolean;
@@ -39,6 +40,7 @@ const INITIAL_VIEW: View = {
 };
 
 interface SceneIdentity {
+  readonly workspacePath?: string | null;
   readonly projectId: string;
   readonly sceneId: string;
 }
@@ -173,6 +175,7 @@ function request(
 }
 
 export function useSceneProposals({
+  workspacePath,
   projectId,
   sceneId,
   enabled,
@@ -186,6 +189,7 @@ export function useSceneProposals({
     setSnapshot(null);
     if (projectId === null || sceneId === null) return;
     active.current = {
+      workspacePath,
       projectId,
       sceneId,
       enabled: false,
@@ -194,12 +198,13 @@ export function useSceneProposals({
       pending: null,
       queuedRefresh: null,
       view: INITIAL_VIEW,
-      publish: (view) => setSnapshot({ projectId, sceneId, ...view }),
+      publish: (view) =>
+        setSnapshot({ workspacePath, projectId, sceneId, ...view }),
     };
     return () => {
       active.current = null;
     };
-  }, [projectId, sceneId]);
+  }, [workspacePath, projectId, sceneId]);
 
   useLayoutEffect(() => {
     const scene = active.current;
@@ -219,15 +224,28 @@ export function useSceneProposals({
     ) {
       void request(scene, false, () => active.current === scene);
     }
-  }, [projectId, sceneId, enabled, refreshKey, completedBatchVersion]);
+  }, [
+    workspacePath,
+    projectId,
+    sceneId,
+    enabled,
+    refreshKey,
+    completedBatchVersion,
+  ]);
 
   const view =
-    snapshot?.projectId === projectId && snapshot.sceneId === sceneId
+    snapshot &&
+    snapshot.workspacePath === workspacePath &&
+    snapshot.projectId === projectId &&
+    snapshot.sceneId === sceneId
       ? snapshot
       : INITIAL_VIEW;
   const scene = active.current;
   const read = (more: boolean) =>
-    scene && scene.projectId === projectId && scene.sceneId === sceneId
+    scene &&
+    scene.workspacePath === workspacePath &&
+    scene.projectId === projectId &&
+    scene.sceneId === sceneId
       ? request(scene, more, () => active.current === scene)
       : Promise.resolve(false);
   return {

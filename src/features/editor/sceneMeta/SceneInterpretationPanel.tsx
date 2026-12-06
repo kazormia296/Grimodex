@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
 import type { SceneProposalItem } from "@/application/narrative-extraction/nativeApi";
@@ -37,7 +43,10 @@ import {
   getAllProjectScenesInOrder,
   useTreeStore,
 } from "@/features/tree/treeStore";
-import { subscribeCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  getCurrentWorkspaceIdentity,
+  subscribeCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import {
   chronicleStateText,
   currentSceneCardResult,
@@ -62,6 +71,7 @@ import { ensureSceneInterpretationTranslations } from "./sceneInterpretationTran
 import type { SceneInterpretationSectionProps } from "./SceneInterpretationSection";
 
 const PREFIX = "editor.sceneDetail.interpretation";
+const getWorkspacePath = () => getCurrentWorkspaceIdentity()?.path ?? null;
 
 // Install the translations for the panel body when its chunk loads.
 ensureSceneInterpretationTranslations();
@@ -115,13 +125,19 @@ export function SceneInterpretationPanel({
   const [results, setResults] = useState<ReadonlyMap<string, SceneCardResult>>(
     new Map(),
   );
+  const workspacePath = useSyncExternalStore(
+    subscribeCurrentWorkspaceIdentity,
+    getWorkspacePath,
+  );
   const { key, batch, anotherBatch, batchActive } = useSceneBatch(
+    workspacePath,
     projectId,
     sceneId,
     open,
     setResults,
   );
   const proposals = useSceneProposals({
+    workspacePath,
     projectId,
     sceneId,
     enabled: open,
@@ -141,11 +157,10 @@ export function SceneInterpretationPanel({
     generation.current = Symbol();
     setReapprove({ kind: "idle" });
     setBusy(false);
-    setResults(new Map());
     return () => {
       generation.current = null;
     };
-  }, [projectId, sceneId]);
+  }, [workspacePath, projectId, sceneId]);
   useEffect(() => {
     onMountedRef.current?.();
   }, []);
@@ -162,7 +177,7 @@ export function SceneInterpretationPanel({
       setResults((current) => (current === results ? next : current));
   }, [items, results]);
 
-  if (!projectId || !sceneId || !key) return null;
+  if (!projectId || !sceneId) return null;
 
   const text: InterpretationTranslate = (key, fallback, values) =>
     t(key, fallback, values);
@@ -176,12 +191,17 @@ export function SceneInterpretationPanel({
     );
   let batchDetails;
   if (batch?.status.kind === "done") {
-    const loadedIds = new Set(items.map(({ proposalId }) => proposalId));
-    batchDetails = batch.status.result.items.flatMap(({ ref, result }) =>
-      result.kind === "failed" && !loadedIds.has(ref.proposalId)
-        ? [{ id: ref.proposalId, text: resultText(result) }]
-        : [],
-    );
+    const loaded = new Map(items.map((item) => [item.proposalId, item]));
+    batchDetails = batch.status.result.items.flatMap(({ ref, result }) => {
+      if (result.kind !== "failed") return [];
+      const item = loaded.get(ref.proposalId);
+      const entry = results.get(ref.proposalId);
+      return item &&
+        entry &&
+        currentSceneCardResult(item, entry.result) === result
+        ? []
+        : [{ id: ref.proposalId, text: resultText(result) }];
+    });
   }
   const targets = reapprovalTargets(items);
   const canApplyItem = (item: SceneProposalItem) =>
@@ -468,7 +488,7 @@ export function SceneInterpretationPanel({
             {canApply && (
               <button
                 type="button"
-                disabled={writesDisabled || loadingMore}
+                disabled={!key || writesDisabled || loadingMore}
                 className={BUTTON_CLASS}
                 onClick={applyApproved}
               >
@@ -478,10 +498,10 @@ export function SceneInterpretationPanel({
             <ChronicleBatchApplyStatus
               status={batch?.status ?? null}
               stopping={batch?.stopping ?? false}
-              onStop={() => batch && stopSceneBatch(key, batch.version)}
+              onStop={() => key && batch && stopSceneBatch(key, batch.version)}
               details={batchDetails}
             />
-            {batch?.status.kind === "scanFailed" && (
+            {key && batch?.status.kind === "scanFailed" && (
               <button
                 type="button"
                 className={BUTTON_CLASS}

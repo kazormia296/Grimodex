@@ -5,6 +5,7 @@ export async function refreshChronicleReviewAfterSceneWrite(
   projectId: string,
   runIds: readonly string[],
 ): Promise<void> {
+  if (runIds.length === 0) return;
   noteChronicleSceneWrite();
   const isAffected = () => {
     const { projection } = useChronicleExtractionStore.getState();

@@ -26,6 +26,7 @@ import type {
   ChronicleProposalActionRef,
   ChronicleProposalActionResult,
 } from "@/features/chronicle/extraction/chronicleProposalActions";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
 
 const list = vi.fn();
@@ -60,9 +61,11 @@ beforeEach(() => {
   approve.mockReset();
   apply.mockReset();
   publishCurrentProjectId("proj");
+  setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
 });
 afterEach(async () => {
   cleanup();
+  setCurrentWorkspaceIdentity(null);
   publishCurrentProjectId(null);
   await i18next.changeLanguage("ja");
 });

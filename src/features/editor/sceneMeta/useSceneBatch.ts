@@ -15,18 +15,22 @@ import {
 } from "./sceneBatchStore";
 
 export function useSceneBatch(
+  workspacePath: string | null,
   projectId: string | null,
   sceneId: string | null,
   open: boolean,
   setResults: Dispatch<SetStateAction<ReadonlyMap<string, SceneCardResult>>>,
 ) {
-  const key = projectId && sceneId ? sceneBatchKey(projectId, sceneId) : null;
+  const key =
+    workspacePath && projectId && sceneId
+      ? sceneBatchKey(workspacePath, projectId, sceneId)
+      : null;
   const batch = useSceneBatchStore((state) =>
     key ? state.batches.get(key) : undefined,
   );
   const anotherBatch = useSceneBatchStore(({ batches }) => {
-    if (!key) return false;
-    const prefix = `${projectId}\u0000`;
+    if (!key || !workspacePath || !projectId) return false;
+    const prefix = sceneBatchKey(workspacePath, projectId, "");
     for (const [otherKey, otherBatch] of batches) {
       if (
         otherKey !== key &&
@@ -37,35 +41,44 @@ export function useSceneBatch(
     }
     return false;
   });
-  const seen = useRef<{ key: string; version: number } | null>(null);
+  const seen = useRef<{
+    key: string;
+    workspacePath: string | null;
+    version: number;
+  } | null>(null);
+  const reflectedVersion = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    reflectedVersion.current = null;
+    setResults(new Map());
+  }, [workspacePath, projectId, sceneId, setResults]);
 
   useLayoutEffect(() => {
     if (seen.current && seen.current.key !== key) {
-      clearSceneBatch(seen.current.key, seen.current.version);
+      if (seen.current.workspacePath === workspacePath)
+        clearSceneBatch(seen.current.key, seen.current.version);
       seen.current = null;
     }
-    if (key && open && batch && !isSceneBatchActive(batch)) {
-      seen.current = { key, version: batch.version };
-    }
-  }, [key, open, batch]);
-
-  useLayoutEffect(() => {
-    if (!key || !open) return;
-    // Only a panel displaying the scene at completion receives card feedback.
-    return useSceneBatchStore.subscribe((state, previous) => {
-      const entry = state.batches.get(key);
-      if (
-        entry?.status.kind !== "done" ||
-        entry === previous.batches.get(key) ||
-        projectId !== getCurrentProjectId()
-      )
-        return;
-      const { result } = entry.status;
+    if (
+      !key ||
+      !open ||
+      !batch ||
+      isSceneBatchActive(batch) ||
+      projectId !== getCurrentProjectId()
+    )
+      return;
+    seen.current = { key, workspacePath, version: batch.version };
+    if (
+      batch.status.kind === "done" &&
+      reflectedVersion.current !== batch.version
+    ) {
+      reflectedVersion.current = batch.version;
+      const { result } = batch.status;
       setResults((current) =>
         rememberChronicleBatchResults(current, result, { kind: "apply" }),
       );
-    });
-  }, [key, open, projectId, setResults]);
+    }
+  }, [key, workspacePath, open, batch, projectId, setResults]);
 
   return { key, batch, anotherBatch, batchActive: isSceneBatchActive(batch) };
 }

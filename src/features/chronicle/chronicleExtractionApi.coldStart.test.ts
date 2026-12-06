@@ -63,7 +63,16 @@ import {
   resetChronicleExtractionStoreForTests,
   useChronicleExtractionStore,
 } from "./chronicleExtractionStore";
+import { getChronicleSceneWriteEpoch } from "./chronicleSceneWriteEpoch";
 import { refreshChronicleReviewAfterSceneWrite } from "./refreshChronicleReviewAfterSceneWrite";
+
+it("advances the scene write epoch only when a Run was affected", async () => {
+  const epoch = getChronicleSceneWriteEpoch();
+  await refreshChronicleReviewAfterSceneWrite("proj", []);
+  expect(getChronicleSceneWriteEpoch()).toBe(epoch);
+  await refreshChronicleReviewAfterSceneWrite("proj", ["run1"]);
+  expect(getChronicleSceneWriteEpoch()).toBe(epoch + 1);
+});
 
 function sampleProposal(
   overrides?: Partial<CreateChronicleEventProposalPayloadV1>,

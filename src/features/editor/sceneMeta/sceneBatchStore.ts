@@ -3,6 +3,7 @@ import type { SceneProposalItem } from "@/application/narrative-extraction/nativ
 import type { ChronicleBatchStatus } from "@/features/chronicle/ChronicleBatchApplyStatus";
 import { applyChronicleBatch } from "@/features/chronicle/chronicleBatchApply";
 import { refreshChronicleReviewAfterSceneWrite } from "@/features/chronicle/refreshChronicleReviewAfterSceneWrite";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { collectSceneProposals } from "./useSceneProposals";
 
 interface SceneBatch {
@@ -17,8 +18,12 @@ export const useSceneBatchStore = create<{
 
 let nextVersion = 0;
 
-export function sceneBatchKey(projectId: string, sceneId: string): string {
-  return `${projectId}\u0000${sceneId}`;
+export function sceneBatchKey(
+  workspacePath: string,
+  projectId: string,
+  sceneId: string,
+): string {
+  return `${workspacePath}\u0000${projectId}\u0000${sceneId}`;
 }
 
 export function isSceneBatchActive(batch: SceneBatch | undefined): boolean {
@@ -29,6 +34,16 @@ function writeBatch(key: string, batch?: SceneBatch): void {
   const batches = new Map(useSceneBatchStore.getState().batches);
   if (batch) batches.set(key, batch);
   else batches.delete(key);
+  if (batch && !isSceneBatchActive(batch)) {
+    const finished = [...batches].filter(
+      ([, entry]) => !isSceneBatchActive(entry),
+    );
+    if (finished.length > 32) {
+      finished.sort(([, a], [, b]) => a.version - b.version);
+      for (const [oldKey] of finished.slice(0, finished.length - 32))
+        batches.delete(oldKey);
+    }
+  }
   useSceneBatchStore.setState({ batches });
 }
 
@@ -62,7 +77,9 @@ export async function runSceneBatch({
   readonly isProjectCurrent: () => boolean;
   readonly release: () => void;
 }): Promise<void> {
-  const key = sceneBatchKey(projectId, sceneId);
+  const workspacePath = getCurrentWorkspaceIdentity()?.path;
+  if (!workspacePath) return;
+  const key = sceneBatchKey(workspacePath, projectId, sceneId);
   const version = ++nextVersion;
   const getBatch = () => useSceneBatchStore.getState().batches.get(key);
   const shouldStop = () => getBatch()?.stopping === true || !isProjectCurrent();

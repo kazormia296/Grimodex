@@ -26,9 +26,17 @@ import {
   stopExternalWriteFeed,
 } from "@/features/concurrency/externalWriteFeed";
 import { useProjectStore } from "@/features/project/projectStore";
+import {
+  getCurrentWorkspaceIdentity,
+  setCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { SceneInterpretationMount } from "./SceneInterpretationMount";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
-import { useSceneBatchStore } from "./sceneBatchStore";
+import {
+  runSceneBatch,
+  sceneBatchKey,
+  useSceneBatchStore,
+} from "./sceneBatchStore";
 import { currentSceneCardResult } from "./sceneProposalPresentation";
 
 const list = vi.fn();
@@ -129,6 +137,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   cleanup();
+  setCurrentWorkspaceIdentity(null);
   useChronicleExtractionStore.getState().clearProjection();
   publishCurrentProjectId(null);
   await i18next.changeLanguage("ja");
@@ -192,6 +201,7 @@ describe("Scene interpretation batch import", () => {
   const p1Applied = { ...p1, chronicleState: "applied" } as const;
   const p2Ref = { ...ref, proposalId: "p2", revisionId: "r2" };
   const props = { projectId: "proj", sceneId: "s1", sceneTitleOf };
+  const workspacePath = "/workspace-a";
   const toggle = () => screen.getByRole("button", { name: /この場面の解釈/ });
   const stop = () => screen.getByRole("button", { name: "次の件から止める" });
   const progress = () => screen.getByTestId("chronicle-batch-status");
@@ -203,6 +213,7 @@ describe("Scene interpretation batch import", () => {
   } as const;
 
   beforeEach(() => {
+    setCurrentWorkspaceIdentity({ path: workspacePath, openRevision: 1 });
     useSceneBatchStore.setState({ batches: new Map() });
     readApplyOrder.mockResolvedValue({
       createdAt: "2026-08-26",
@@ -264,6 +275,7 @@ describe("Scene interpretation batch import", () => {
           });
         list.mockClear();
         refreshReview.mockClear();
+        useSceneBatchStore.setState({ batches: new Map() });
         const view = renderSection();
         await openSection();
         await card();
@@ -365,7 +377,48 @@ describe("Scene interpretation batch import", () => {
     ).toHaveLength(1);
   });
 
-  it("shows an unloaded proposal failure in the batch status until its card is loaded", async () => {
+  it.each(["collapsed", "another scene"] as const)(
+    "does not resend an unconfirmed import that completes while showing %s",
+    async (away) => {
+      list.mockImplementation(async ({ sceneId }) =>
+        page(sceneId === "s1" ? [p1, p2] : []),
+      );
+      const unconfirmed = {
+        ...applyFailure,
+        applied: "unknown",
+        retry: "reload",
+      } as const;
+      const pending = deferred<typeof unconfirmed>();
+      apply.mockReturnValueOnce(pending.promise).mockResolvedValue({
+        ...applyFailure,
+        ref: { ...p2Ref, proposalSetId: bound.proposalSetId },
+      });
+      const view = render(<SceneInterpretationSection {...props} />);
+      await openSection();
+      fireEvent.click(button());
+      await waitFor(() => expect(apply).toHaveBeenCalledExactlyOnceWith(ref));
+      if (away === "collapsed") fireEvent.click(toggle());
+      else
+        view.rerender(<SceneInterpretationSection {...props} sceneId="s2" />);
+      await act(async () => pending.finish(unconfirmed));
+      expect(screen.queryByText(/1 件は確認待ち/)).toBeNull();
+      if (away === "collapsed") fireEvent.click(toggle());
+      else view.rerender(<SceneInterpretationSection {...props} />);
+
+      expect(progress()).toHaveTextContent("1 件は確認待ち");
+      await waitFor(() =>
+        expect(
+          screen.getAllByTestId("scene-interpretation-card")[0],
+        ).toHaveTextContent("取り込みを確認できません"),
+      );
+      fireEvent.click(button());
+      await waitFor(() =>
+        expect(apply.mock.calls).toEqual([[ref], [p2Ref], [p2Ref]]),
+      );
+    },
+  );
+
+  it("shows a failure in the batch details whenever its card lacks the reason", async () => {
     const rows = Array.from({ length: 25 }, (_, i) =>
       item({
         proposalId: `p${i + 1}`,
@@ -394,12 +447,15 @@ describe("Scene interpretation batch import", () => {
         rows.map(({ proposalId }, i) => [proposalId, i]),
       ),
     });
+    const firstApply = deferred<void>();
     apply.mockImplementation(async (target: typeof ref) => {
       const resultRef = { ...target, proposalSetId: bound.proposalSetId };
+      if (target.proposalId === "p1") await firstApply.promise;
       if (target.proposalId === "p1" || target.proposalId === "p21") {
         return {
           ...applyFailure,
           ref: resultRef,
+          retry: target.proposalId === "p21" ? "reload" : "apply-only",
           evidenceChanged: true,
           changedSceneIds: [target.proposalId === "p1" ? "s1" : "s2"],
         };
@@ -413,6 +469,11 @@ describe("Scene interpretation batch import", () => {
       await screen.findAllByTestId("scene-interpretation-card"),
     ).toHaveLength(20);
     fireEvent.click(button());
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+    fireEvent.click(toggle());
+    await act(async () => firstApply.finish());
+    expect(apply).toHaveBeenCalledTimes(25);
+    fireEvent.click(toggle());
     await waitFor(() =>
       expect(progress()).toHaveTextContent(
         "23 件を年表に追加、2 件は取り込みに失敗",
@@ -437,6 +498,121 @@ describe("Scene interpretation batch import", () => {
     expect(cards).toHaveLength(25);
     expect(cards[20]).toHaveTextContent(laterReason);
     expect(batchStatus.queryByRole("listitem")).toBeNull();
+
+    fireEvent.click(
+      within(cards[20]!).getByRole("button", { name: "再読み込み" }),
+    );
+    await waitFor(() =>
+      expect(batchStatus.getByRole("listitem")).toHaveTextContent(laterReason),
+    );
+    expect(cards[20]).not.toHaveTextContent(laterReason);
+    fireEvent.click(toggle());
+    fireEvent.click(toggle());
+    expect(
+      within(progress().parentElement!.parentElement!).getByRole("listitem"),
+    ).toHaveTextContent(laterReason);
+    expect(
+      screen.getAllByTestId("scene-interpretation-card")[20],
+    ).not.toHaveTextContent(laterReason);
+  });
+
+  it("scopes completed results to the workspace path even when project and scene IDs match", async () => {
+    const fallbackProps = { ...props, projectId: "default-project" };
+    publishCurrentProjectId(fallbackProps.projectId);
+    list.mockImplementation(async () =>
+      page(
+        getCurrentWorkspaceIdentity()?.path === workspacePath
+          ? [p1]
+          : [p1Applied],
+      ),
+    );
+    apply.mockImplementation(async (target: typeof ref) => ({
+      ...applyFailure,
+      ref: { ...target, proposalSetId: bound.proposalSetId },
+      applied: "unknown",
+      retry: "reload",
+    }));
+    render(<SceneInterpretationSection {...fallbackProps} />, {
+      reactStrictMode: true,
+    });
+    await openSection();
+    await card();
+    fireEvent.click(button());
+    await waitFor(() => expect(progress()).toHaveTextContent("1 件は確認待ち"));
+
+    act(() =>
+      setCurrentWorkspaceIdentity({ path: "/workspace-b", openRevision: 2 }),
+    );
+    expect(screen.queryByTestId("chronicle-batch-status")).toBeNull();
+    expect(await card()).toHaveTextContent("取り込み済み");
+    expect(await card()).not.toHaveTextContent("取り込みを確認できません");
+
+    act(() =>
+      setCurrentWorkspaceIdentity({ path: workspacePath, openRevision: 3 }),
+    );
+    expect(progress()).toHaveTextContent("1 件は確認待ち");
+    expect(await card()).toHaveTextContent("取り込みを確認できません");
+    expect(
+      screen.queryByRole("button", { name: "承認済みをまとめて年表に入れる" }),
+    ).toBeNull();
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start a batch without a workspace path", async () => {
+    setCurrentWorkspaceIdentity(null);
+    list.mockResolvedValue(page([p1]));
+    renderSection();
+    await openSection();
+    await card();
+    expect(button()).toBeDisabled();
+    fireEvent.click(button());
+    await runSceneBatch({
+      projectId: props.projectId,
+      sceneId: props.sceneId,
+      sceneIdsInReadingOrder: [],
+      canApplyItem: () => true,
+      isProjectCurrent: () => true,
+      release: () => {},
+    });
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(apply).not.toHaveBeenCalled();
+    expect(useSceneBatchStore.getState().batches.size).toBe(0);
+  });
+
+  it("evicts the oldest terminal batch on the 33rd completion and keeps checking batches", async () => {
+    const pending = deferred<SceneProposalPage>();
+    list.mockReturnValueOnce(pending.promise).mockResolvedValue(page([]));
+    const start = (sceneId: string) =>
+      runSceneBatch({
+        projectId: props.projectId,
+        sceneId,
+        sceneIdsInReadingOrder: [],
+        canApplyItem: () => true,
+        isProjectCurrent: () => true,
+        release: () => {},
+      });
+    const key = (sceneId: string) =>
+      sceneBatchKey(workspacePath, props.projectId, sceneId);
+    const active = start("active");
+    for (let index = 1; index <= 32; index++) await start(`s${index}`);
+    expect(useSceneBatchStore.getState().batches.size).toBe(33);
+    expect(
+      useSceneBatchStore.getState().batches.get(key("s1"))?.status.kind,
+    ).toBe("done");
+    await start("s33");
+    const { batches } = useSceneBatchStore.getState();
+    expect(batches.size).toBe(33);
+    expect(batches.get(key("active"))?.status.kind).toBe("checking");
+    expect(batches.has(key("s1"))).toBe(false);
+    expect(batches.get(key("s2"))?.status.kind).toBe("done");
+    expect(batches.get(key("s33"))?.status.kind).toBe("done");
+
+    pending.finish(page([]));
+    await active;
+    expect(useSceneBatchStore.getState().batches.has(key("active"))).toBe(
+      false,
+    );
+    expect(useSceneBatchStore.getState().batches.size).toBe(32);
   });
 
   it.each(["applied", "already-applied", "observed"] as const)(
@@ -671,7 +847,11 @@ describe("Scene interpretation batch import", () => {
       "1 件を年表に追加、1 件は取り込みに失敗",
     );
     await screen.findAllByText(p1.title!);
-    expect(screen.queryByText(/年表に入れられませんでした/)).toBeNull();
+    expect(
+      await within(
+        screen.getAllByTestId("scene-interpretation-card")[0]!,
+      ).findByText(/年表に入れられませんでした/),
+    ).toBeVisible();
     expect(list).toHaveBeenCalledTimes(4);
     view.rerender(otherScene);
     view.rerender(<SceneInterpretationSection {...props} />);
