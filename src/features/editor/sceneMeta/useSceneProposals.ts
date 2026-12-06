@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   narrativeExtractionListSceneProposals,
   type SceneProposalItem,
@@ -18,7 +18,7 @@ export interface UseSceneProposalsResult {
   readonly loadingMore: boolean;
   readonly error: unknown | null;
   readonly loadMore: () => Promise<void>;
-  readonly reload: () => Promise<void>;
+  readonly reload: (whileClosed?: boolean) => Promise<boolean>;
 }
 
 interface View {
@@ -45,9 +45,104 @@ interface SceneIdentity {
 interface SceneRead extends SceneIdentity {
   enabled: boolean;
   refreshKey: unknown;
-  generation: number;
-  pending: boolean;
+  pages: number;
+  pending: Promise<boolean> | null;
+  queuedRefresh: Promise<boolean> | null;
   view: View;
+  publish: (view: View) => void;
+}
+
+async function readPages(
+  scene: SceneRead,
+  more: boolean,
+  isCurrent: () => boolean,
+) {
+  const { projectId, sceneId, view: previous } = scene;
+  const status = previous.status === "ready" ? "ready" : "loading";
+  const publish = (view: View) => {
+    scene.view = view;
+    scene.publish(view);
+  };
+  publish({ ...previous, status, loadingMore: more });
+
+  // StrictMode may discard the initial setup before it can start a read.
+  await Promise.resolve();
+  try {
+    if (!isCurrent()) return false;
+    if (!scene.enabled && previous.status === "idle") {
+      publish(previous);
+      return false;
+    }
+    const items = more ? [...previous.items] : [];
+    const seen = new Set(items.map((item) => item.proposalId));
+    const pageCount = more ? 1 : Math.max(1, scene.pages);
+    let cursor = more ? previous.nextCursor : null;
+    let read = 0;
+    do {
+      const page = await narrativeExtractionListSceneProposals(
+        cursor === null
+          ? { projectId, sceneId }
+          : { projectId, sceneId, cursor },
+      );
+      if (!isCurrent()) return false;
+      for (const item of page.items) {
+        if (seen.has(item.proposalId)) continue;
+        seen.add(item.proposalId);
+        items.push(item);
+      }
+      cursor = page.nextCursor;
+      read++;
+    } while (cursor !== null && read < pageCount);
+
+    scene.pages = more ? scene.pages + read : read;
+    publish({
+      status: "ready",
+      items,
+      nextCursor: cursor,
+      loadingMore: false,
+      error: null,
+    });
+    return true;
+  } catch (error) {
+    if (isCurrent()) {
+      publish({
+        ...previous,
+        status: status === "ready" ? "ready" : "error",
+        loadingMore: false,
+        error,
+      });
+    }
+    return false;
+  } finally {
+    scene.pending = null;
+  }
+}
+
+function request(
+  scene: SceneRead,
+  more: boolean,
+  isCurrent: () => boolean,
+): Promise<boolean> {
+  if (!isCurrent() || (!scene.enabled && scene.view.status === "idle")) {
+    return Promise.resolve(false);
+  }
+  if (
+    more &&
+    (scene.pending || scene.queuedRefresh || scene.view.nextCursor === null)
+  ) {
+    return Promise.resolve(false);
+  }
+  if (!scene.pending) {
+    scene.pending = readPages(scene, more, isCurrent);
+    return scene.pending;
+  }
+  // The current read may have started before the write. Keep one trailing
+  // refresh for any signals received during that read.
+  scene.queuedRefresh ??= scene.pending.then(() => {
+    scene.queuedRefresh = null;
+    return request(scene, false, isCurrent);
+  });
+  return scene.queuedRefresh;
 }
 
 export function useSceneProposals({
@@ -59,72 +154,6 @@ export function useSceneProposals({
   const active = useRef<SceneRead | null>(null);
   const [snapshot, setSnapshot] = useState<(SceneIdentity & View) | null>(null);
 
-  const readPage = useCallback(
-    async (scene: SceneRead, cursor: string | null) => {
-      const generation = ++scene.generation;
-      const isCurrent = () =>
-        active.current === scene && scene.generation === generation;
-      const { projectId, sceneId, view: previous } = scene;
-      const publish = (view: View) => {
-        scene.view = view;
-        setSnapshot({ projectId, sceneId, ...view });
-      };
-
-      scene.pending = true;
-      const loadingMore = cursor !== null;
-      const status = previous.status === "ready" ? "ready" : "loading";
-      if (status !== previous.status || loadingMore !== previous.loadingMore) {
-        publish({ ...previous, status, loadingMore });
-      }
-
-      if (previous.status === "idle") {
-        // StrictMode can discard the first effect setup before its read starts.
-        await Promise.resolve();
-        if (!isCurrent()) return;
-        if (!scene.enabled) {
-          scene.pending = false;
-          publish(previous);
-          return;
-        }
-      }
-
-      try {
-        const page = await narrativeExtractionListSceneProposals(
-          cursor === null
-            ? { projectId, sceneId }
-            : { projectId, sceneId, cursor },
-        );
-        if (!isCurrent()) return;
-
-        const items = loadingMore ? [...previous.items] : [];
-        const seen = new Set(items.map((item) => item.proposalId));
-        for (const item of page.items) {
-          if (seen.has(item.proposalId)) continue;
-          seen.add(item.proposalId);
-          items.push(item);
-        }
-        publish({
-          status: "ready",
-          items,
-          nextCursor: page.nextCursor,
-          loadingMore: false,
-          error: null,
-        });
-      } catch (error) {
-        if (!isCurrent()) return;
-        publish({
-          ...previous,
-          status: status === "ready" ? "ready" : "error",
-          loadingMore: false,
-          error,
-        });
-      } finally {
-        if (isCurrent()) scene.pending = false;
-      }
-    },
-    [],
-  );
-
   useLayoutEffect(() => {
     setSnapshot(null);
     if (projectId === null || sceneId === null) return;
@@ -133,9 +162,11 @@ export function useSceneProposals({
       sceneId,
       enabled: false,
       refreshKey: undefined,
-      generation: 0,
-      pending: false,
+      pages: 0,
+      pending: null,
+      queuedRefresh: null,
       view: INITIAL_VIEW,
+      publish: (view) => setSnapshot({ projectId, sceneId, ...view }),
     };
     return () => {
       active.current = null;
@@ -150,39 +181,31 @@ export function useSceneProposals({
     scene.refreshKey = refreshKey;
     if (
       (enabled && scene.view.status === "idle") ||
-      (refresh && scene.view.status === "ready")
+      (refresh && scene.view.status !== "idle")
     ) {
-      void readPage(scene, null);
+      void request(scene, false, () => active.current === scene);
     }
-  }, [projectId, sceneId, enabled, refreshKey, readPage]);
-
-  const actions = useMemo(() => {
-    const request = async (more: boolean) => {
-      const scene = active.current;
-      if (
-        !enabled ||
-        !scene?.enabled ||
-        scene.projectId !== projectId ||
-        scene.sceneId !== sceneId
-      )
-        return;
-      const { nextCursor } = scene.view;
-      if (more && (scene.pending || nextCursor === null)) return;
-      await readPage(scene, more ? nextCursor : null);
-    };
-    return { loadMore: () => request(true), reload: () => request(false) };
-  }, [enabled, projectId, sceneId, readPage]);
+  }, [projectId, sceneId, enabled, refreshKey]);
 
   const view =
     snapshot?.projectId === projectId && snapshot.sceneId === sceneId
       ? snapshot
       : INITIAL_VIEW;
+  const scene = active.current;
+  const read = (more: boolean) =>
+    scene && scene.projectId === projectId && scene.sceneId === sceneId
+      ? request(scene, more, () => active.current === scene)
+      : Promise.resolve(false);
   return {
     status: enabled ? view.status : "idle",
     items: view.items,
     hasMore: view.nextCursor !== null,
     loadingMore: view.loadingMore,
     error: view.error,
-    ...actions,
+    loadMore: async () => {
+      if (scene?.enabled) await read(true);
+    },
+    reload: (whileClosed = false) =>
+      scene?.enabled || whileClosed ? read(false) : Promise.resolve(false),
   };
 }

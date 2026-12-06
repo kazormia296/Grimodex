@@ -36,6 +36,7 @@ const translations = {
     evidenceChangedNamed:
       "根拠の場面が変わりました（{{scenes}}）。抽出し直すか、この提案を却下してください",
     approve: "承認",
+    approveAndApply: "承認して年表に入れる",
     reject: "却下",
     hold: "保留",
     add: "年表に入れる",
@@ -84,6 +85,7 @@ const translations = {
     evidenceChangedNamed:
       "Evidence changed in {{scenes}}. Extract again or reject this proposal.",
     approve: "Approve",
+    approveAndApply: "Approve and add to timeline",
     reject: "Reject",
     hold: "Put on hold",
     add: "Add to timeline",

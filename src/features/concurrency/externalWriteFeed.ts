@@ -425,9 +425,16 @@ async function fanOut(
   // なままだった。各ドメインの再ロード権威に合わせて反映する。再ロードは
   // application-owned projector boundary に委譲し、この transport が各 feature
   // store を直接 import しないようにする。
-  if (domains.has("event")) {
+  if (
+    domains.has("event") ||
+    events.some(
+      (event) =>
+        event.domain === "narrative" &&
+        event.opType === "narrative.commit.apply",
+    )
+  ) {
     // Chronicle は revisionCounter を購読して listEvents を再クエリするため
-    // bumpRevision が再ロードのトリガ（ChroniclePanel useEffect deps）。
+    // bumpRevision が年表と場面の提案一覧の再ロードを起動する。
     if (!isAuthoritative()) return;
     projectors.bumpChronicleRevision();
   }

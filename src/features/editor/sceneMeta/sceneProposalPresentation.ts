@@ -7,6 +7,8 @@ import type {
   SceneProposalReviewState,
   SceneProposalSourceState,
 } from "@/application/narrative-extraction/nativeApi";
+import type { ProbableDuplicateChoice } from "@/features/chronicle/chronicleExtractionStore";
+import type { ChronicleProposalActionResult } from "@/features/chronicle/extraction/chronicleProposalActions";
 
 /** `t(key, defaultValue, values)` from react-i18next. */
 export type InterpretationTranslate = (
@@ -193,4 +195,125 @@ export function reapprovalTargets(
       proposalId: item.proposalId,
       revisionId: item.revisionId,
     }));
+}
+
+type DuplicateReview = Extract<
+  ChronicleProposalActionResult,
+  { kind: "duplicate-review-required" }
+>;
+
+export type SceneCardAction =
+  | { readonly kind: "approve" | "apply" | "reload" }
+  | { readonly kind: "decide"; readonly decision: "rejected" | "held" }
+  | {
+      readonly kind: "resolve";
+      readonly review: DuplicateReview;
+      readonly choice: ProbableDuplicateChoice;
+    };
+
+export interface SceneCardResult {
+  readonly action: SceneCardAction;
+  readonly result: ChronicleProposalActionResult;
+}
+
+interface SceneCardButton {
+  readonly label: string;
+  readonly action: SceneCardAction;
+}
+
+export function currentSceneCardResult(
+  item: SceneProposalItem,
+  result: ChronicleProposalActionResult,
+): ChronicleProposalActionResult {
+  if (
+    (result.kind === "duplicate-review-required" ||
+      (result.kind === "failed" && result.retry !== "reload")) &&
+    (result.ref.revisionId !== item.revisionId ||
+      result.ref.runId !== item.runId)
+  ) {
+    return { kind: "stale", ref: result.ref };
+  }
+  return result;
+}
+
+function duplicateButtons(review: DuplicateReview): SceneCardButton[] {
+  return (["create-as-new", "skip-as-same", "hold"] as const).map((choice) => ({
+    label: `choices.${choice}`,
+    action: { kind: "resolve", review, choice },
+  }));
+}
+
+export function sceneCardButtons(
+  item: SceneProposalItem,
+  entry: SceneCardResult | undefined,
+): SceneCardButton[] {
+  if (
+    item.chronicleState !== "not-applied" ||
+    item.rejectedBy === "event-removed" ||
+    item.reapproval.available ||
+    item.reviewState === "other"
+  )
+    return [];
+
+  const result = entry && currentSceneCardResult(item, entry.result);
+  if (result?.kind === "duplicate-review-required")
+    return duplicateButtons(result);
+  if (result?.kind === "stale")
+    return [{ label: "reload", action: { kind: "reload" } }];
+  if (entry && result?.kind === "failed") {
+    switch (result.retry) {
+      case "reload":
+        return [{ label: "reload", action: { kind: "reload" } }];
+      case "approve":
+        return [{ label: "retryApprove", action: { kind: "approve" } }];
+      case "apply-only":
+        return item.reviewState === "approved"
+          ? [{ label: "retryApply", action: { kind: "apply" } }]
+          : [{ label: "reload", action: { kind: "reload" } }];
+      case "record-decision":
+        return entry.action.kind === "decide"
+          ? [{ label: "retryDecision", action: entry.action }]
+          : [];
+      case "duplicate-choice":
+        if (entry.action.kind !== "resolve") return [];
+        return duplicateButtons({
+          ...entry.action.review,
+          ref: {
+            ...entry.action.review.ref,
+            revisionId: result.ref.revisionId,
+          },
+          approvalRecorded: result.approvalRecorded === true,
+        });
+      case "reextract-or-reject":
+        return item.reviewState === "rejected"
+          ? []
+          : [
+              {
+                label: "reject",
+                action: { kind: "decide", decision: "rejected" },
+              },
+            ];
+    }
+  }
+  if (item.reviewState === "approved") {
+    return [{ label: "add", action: { kind: "apply" } }];
+  }
+  const buttons: SceneCardButton[] = [
+    { label: "approveAndApply", action: { kind: "approve" } },
+  ];
+  // The approval path returns a review bound to the proposal set.
+  if (item.probableDuplicate === "probable") return buttons;
+  if (item.reviewState !== "rejected") {
+    buttons.push({
+      label: "reject",
+      action: { kind: "decide", decision: "rejected" },
+    });
+  }
+  if (item.reviewState !== "held" && item.reviewState !== "deferred") {
+    buttons.push({
+      label: "hold",
+      action: { kind: "decide", decision: "held" },
+    });
+  }
+  return buttons;
 }

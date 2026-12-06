@@ -1,4 +1,6 @@
-import { useMemo } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
+import { useChronicleExtractionStore } from "@/features/chronicle/chronicleExtractionStore";
+import { useChronicleStore } from "@/features/chronicle/chronicleStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
 
@@ -18,15 +20,43 @@ export function SceneInterpretationMount({
   sceneId,
 }: SceneInterpretationMountProps) {
   const nodes = useTreeStore((state) => state.nodes);
+  const chronicleRevision = useChronicleStore((state) => state.revisionCounter);
+  const [refresh, setRefresh] = useState(0);
+  useLayoutEffect(() => {
+    const signal = () => setRefresh((value) => value + 1);
+    const unsubscribe = useChronicleExtractionStore.subscribe(
+      (state, previous) => {
+        if (
+          state.projection?.projectId === projectId &&
+          (state.projection.runId !== previous.projection?.runId ||
+            state.reviewMutationCount < previous.reviewMutationCount)
+        ) {
+          signal();
+        }
+      },
+    );
+    window.addEventListener("focus", signal);
+    return () => {
+      window.removeEventListener("focus", signal);
+      unsubscribe();
+    };
+  }, [projectId]);
   const sceneTitleOf = useMemo(() => {
-    const titles = new Map(nodes.map((node) => [node.id, node.title]));
+    const titles = new Map(
+      nodes
+        .filter(
+          (node) => node.projectId === projectId && node.nodeType === "scene",
+        )
+        .map((node) => [node.id, node.title]),
+    );
     return (id: string): string | null => titles.get(id) || null;
-  }, [nodes]);
+  }, [nodes, projectId]);
   return (
     <SceneInterpretationSection
       projectId={projectId}
       sceneId={sceneId}
       sceneTitleOf={sceneTitleOf}
+      refreshKey={`${chronicleRevision}:${refresh}`}
     />
   );
 }
