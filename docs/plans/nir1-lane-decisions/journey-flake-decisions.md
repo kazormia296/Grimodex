@@ -629,3 +629,10 @@ owner は各 renderer の recorder（queue と予約）。束縛の有効・無�
   本 DR の前から）。その挙動を直す時に画面を保つなら、記録の束縛も取り直す必要がある（取り直さないと、次の
   追記が拒否されて束縛が無効になる）。
 - lifecycle が recovery-required になる場合などに queue が空になる点は、DR-JF-12 のまま。
+
+### 起動時 JS の相殺（同じ PR の別の commit）
+
+この直しで起動時 JS（gzip）が約 630 byte 増え、上限までの余りが約 100 byte になるため、phone の幅でだけ描く
+surface（`MobileWorkspaceSurfaces` と、その下の画面）を `lazy` にした。上限と build の設定は変えていない。
+描くのは `AdaptiveWorkspaceShell` の profile が phone の時だけで、`MobileWorkspaceSurfaces.tsx` の中身は変えない。
+実測（2026-12-06、基点 `aa9def30b`）：基点 1,235,969、相殺の前 1,236,601、相殺の後 1,232,266（上限 1,236,703）。
