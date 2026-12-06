@@ -61,24 +61,31 @@ export function createSharedGateState(): SharedGateState {
  *
  * Gates created from the same `SharedGateState` see one version and one edit
  * generation. Without an argument a gate owns its state (one pane, one gate).
+ * Pass a function to re-point the gate at another state later (a pane that
+ * moves to another scene's session keeps the same gate object); the function
+ * is read on every call.
  */
 export function createEditorMutationGate(
-  shared: SharedGateState = createSharedGateState(),
+  source: SharedGateState | (() => SharedGateState) = createSharedGateState(),
 ): EditorMutationGate {
   let programmaticDepth = 0;
+  const read = typeof source === "function" ? source : () => source;
 
   return {
     beginLoad() {
+      const shared = read();
       shared.binding = null;
       shared.loadReady = false;
     },
 
     commitLoad(nextBinding) {
+      const shared = read();
       shared.binding = nextBinding;
       shared.loadReady = true;
     },
 
     failLoad() {
+      const shared = read();
       shared.binding = null;
       shared.loadReady = false;
     },
@@ -97,16 +104,19 @@ export function createEditorMutationGate(
     },
 
     markEdited() {
+      const shared = read();
       if (!shared.loadReady || programmaticDepth > 0) return;
       shared.editGeneration++;
     },
 
     captureSave() {
+      const shared = read();
       if (!shared.loadReady || !shared.binding) return null;
       return { binding: shared.binding, editGeneration: shared.editGeneration };
     },
 
     mayClearDirty(snapshot) {
+      const shared = read();
       return (
         shared.loadReady &&
         shared.binding !== null &&
@@ -116,6 +126,7 @@ export function createEditorMutationGate(
     },
 
     commitSave(snapshot, persistedBinding) {
+      const shared = read();
       const binding = shared.binding;
       if (!shared.loadReady || !binding || binding !== snapshot.binding) {
         return false;
@@ -130,6 +141,7 @@ export function createEditorMutationGate(
     },
 
     advancePeerSave(persistedBinding) {
+      const shared = read();
       const binding = shared.binding;
       if (!shared.loadReady || !binding) return false;
       const currentKey = encodeDocumentKey(documentKeyFromBinding(binding));
