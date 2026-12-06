@@ -60,7 +60,8 @@ const DISPLAYED_METADATA_LISTS = [
 export function isBlankAssistantRow(message: RowLike): boolean {
   if (message.role !== "assistant" || message.content.trim()) return false;
   const metadata = parseRecord(message.metadata);
-  if ("summary_id" in metadata) return false;
+  if ("summary_id" in metadata || typeof metadata.stop_reason === "string")
+    return false;
   const hasDisplayed = DISPLAYED_METADATA_LISTS.some((key) => {
     const value = metadata[key];
     return Array.isArray(value) && value.length > 0;

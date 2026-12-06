@@ -27,7 +27,7 @@ export interface ApprovalGateTurn {
   getConversationId(): string | null;
   getExecutionId(): string | null;
   getSignal(): AbortSignal;
-  abortTurn(): void;
+  abortTurn(why: "approval_timeout"): void;
   assertTurnAuthority(): void;
 }
 
@@ -174,7 +174,7 @@ export async function runApprovalGate(
     case "superseded":
       return failure("notExecuted");
     case "timeout":
-      turn.abortTurn();
+      turn.abortTurn("approval_timeout");
       return aborted();
     case "aborted":
       return aborted();

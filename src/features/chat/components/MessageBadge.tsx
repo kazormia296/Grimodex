@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { BookOpen, Bookmark, StopCircle } from "lucide-react";
+import { BookOpen, Bookmark, Clock, StopCircle } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import type { CodexEntry } from "@/features/codex/api";
 import { listCodexEntriesByMessageId } from "@/features/codex/api";
@@ -14,10 +14,12 @@ import { useLayoutStore } from "@/features/layout/layoutStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import { DURATIONS, EASINGS, useReducedMotion } from "@/lib/animation";
+import "./messageStopReasonTranslations";
 
 interface MessageBadgeProps {
   messageId: string;
   stopped?: boolean;
+  stopReason?: "approval_timeout";
 }
 
 interface BadgeData {
@@ -62,7 +64,11 @@ function openSnippetEntry(id: string) {
   useSnippetStore.getState().requestSelectEntry(id);
 }
 
-export function MessageBadge({ messageId, stopped }: MessageBadgeProps) {
+export function MessageBadge({
+  messageId,
+  stopped,
+  stopReason,
+}: MessageBadgeProps) {
   const { t } = useTranslation();
   const reduced = useReducedMotion();
   const [data, setData] = useState<BadgeData | null>(null);
@@ -193,24 +199,32 @@ export function MessageBadge({ messageId, stopped }: MessageBadgeProps) {
           label: s.title,
         }));
 
-  if (!data && !stopped) return null;
+  if (!data && !stopped && !stopReason) return null;
 
   return (
     <>
       <div className="mt-1 flex flex-wrap gap-1">
         <AnimatePresence>
-          {stopped && (
+          {(stopped || stopReason) && (
             <motion.span
-              key="stopped"
-              data-testid={`badge-stopped-${messageId}`}
+              key={stopReason ?? "stopped"}
+              data-testid={`badge-${stopReason ? "stop-reason" : "stopped"}-${messageId}`}
               className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] text-amber-700 dark:bg-amber-900 dark:text-amber-300"
               initial={{ opacity: 0, scale: 0.85 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.85 }}
               transition={transition}
             >
-              <StopCircle className="h-2.5 w-2.5" />{" "}
-              {t("chat.messageBadge.stopped")}
+              {stopReason ? (
+                <Clock className="h-2.5 w-2.5 shrink-0" aria-hidden />
+              ) : (
+                <StopCircle className="h-2.5 w-2.5" />
+              )}{" "}
+              {t(
+                stopReason
+                  ? "chat.messageBadge.approvalTimeout"
+                  : "chat.messageBadge.stopped",
+              )}
             </motion.span>
           )}
           {data && data.codexEntries.length > 0 && (

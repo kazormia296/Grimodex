@@ -63,6 +63,7 @@ const { chatContextPreparationComposition } =
   await import("@/application/composition/chatContextPreparationComposition");
 const agentLoop = await import("@/features/chat/agent/runAgentLoopLazy");
 const chatApi = await import("@/features/chat/chatApi");
+const { sendableHistory } = await import("./chatAssistantRowReservation");
 const { DEFAULT_AI_SETTINGS, useAiSettingsStore } =
   await import("@/features/chat/store");
 const { useTreeStore } = await import("@/features/tree/treeStore");
@@ -253,6 +254,7 @@ it("承認が満了すると本文を停止済みで保存し、中断の通知�
     ]);
     expect(JSON.parse(saved[0]![3]!.metadata!)).toMatchObject({
       stopped: true,
+      stop_reason: "approval_timeout",
     });
     expect(useChatStore.getState().isStreaming).toBe(false);
   } finally {
@@ -261,7 +263,7 @@ it("承認が満了すると本文を停止済みで保存し、中断の通知�
   }
 });
 
-it("本文なしで承認が満了すると、書き換えも応答の保存もせずに閉じる", async () => {
+it("本文なしで承認が満了すると、理由の印だけを保存して閉じる", async () => {
   vi.mocked(chatApi.sendAgentMessage)
     .mockReset()
     .mockResolvedValueOnce({ blocks: [toolCall], stopReason: "tool_use" })
@@ -282,10 +284,31 @@ it("本文なしで承認が満了すると、書き換えも応答の保存も�
     expect(finalizing).not.toHaveBeenCalled();
     expect(checkpoint).not.toHaveBeenCalled();
     expect(executeTool).not.toHaveBeenCalled();
-    // 今は保存されない。理由の印を付ける別の仕事で変える。
-    expect(
-      vi.mocked(chatApi.addMessage).mock.calls.map(([, role]) => role),
-    ).not.toContain("assistant");
+    // 再読込でも理由を表示できるよう、空の応答を確定する。
+    const saved = vi
+      .mocked(chatApi.addMessage)
+      .mock.calls.filter(([, role]) => role === "assistant");
+    expect(saved).toEqual([
+      [
+        session.id,
+        "assistant",
+        "",
+        expect.objectContaining({ metadata: expect.any(String) }),
+      ],
+    ]);
+    expect(JSON.parse(saved[0]![3]!.metadata!)).toEqual({
+      stopped: true,
+      stop_reason: "approval_timeout",
+    });
+    const messages = useChatStore.getState().messages;
+    expect(messages).toContainEqual(
+      expect.objectContaining({
+        id: saved[0]![3]!.id,
+        content: "",
+        metadata: saved[0]![3]!.metadata,
+      }),
+    );
+    expect(sendableHistory(messages).map(({ role }) => role)).toEqual(["user"]);
   } finally {
     decide({ kind: "aborted" });
     await sending;
@@ -359,6 +382,11 @@ it("承認待ちに作者が止めると承認待機も中断し、作者の停�
   ]);
   expect(chatApi.sendAgentMessage).toHaveBeenCalledOnce();
   expect(executeTool).not.toHaveBeenCalled();
+  const saved = vi
+    .mocked(chatApi.addMessage)
+    .mock.calls.find(([, role]) => role === "assistant");
+  expect(JSON.parse(saved![3]!.metadata!)).toMatchObject({ stopped: true });
+  expect(JSON.parse(saved![3]!.metadata!)).not.toHaveProperty("stop_reason");
 });
 
 it("承認が返った直後に作者が止めると書き換えを実行しない", async () => {

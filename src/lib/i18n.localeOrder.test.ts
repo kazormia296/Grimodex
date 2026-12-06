@@ -93,6 +93,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
         await import("@/features/chat/components/agentApproval/agentApprovalTranslations")
       ).ensureAgentApprovalTranslations(),
   },
+  {
+    file: "features/chat/components/messageStopReasonTranslations.ts",
+    install: async () =>
+      (
+        await import("@/features/chat/components/messageStopReasonTranslations")
+      ).ensureMessageStopReasonTranslations(),
+  },
 ];
 
 const SRC_ROOT = path.resolve(__dirname, "..");

@@ -449,9 +449,11 @@ export function createTurnRecovery(input: {
     const assistant = args
       .get()
       .messages.find((message) => message.id === args.assistantMessageId);
+    const approvalTimedOut = args.sendControl.stopReason === "approval_timeout";
     const stoppedMetadata = JSON.stringify({
       ...parseMetadataRecord(assistant?.metadata),
       stopped: true,
+      ...(approvalTimedOut ? { stop_reason: "approval_timeout" } : {}),
     });
     args.set((state) => ({
       messages: state.messages.map((message) =>
@@ -474,7 +476,7 @@ export function createTurnRecovery(input: {
       .messages.find((message) => message.id === args.assistantMessageId);
     const recoverableStoppedAssistant =
       latestAssistant?.role === "assistant" &&
-      latestAssistant.content &&
+      (latestAssistant.content || approvalTimedOut) &&
       sessionId
         ? {
             ...latestAssistant,
@@ -512,7 +514,10 @@ export function createTurnRecovery(input: {
             );
         }
       },
-      ...(sessionId && (latestAssistant?.content || args.assistantRow.reserved)
+      ...(sessionId &&
+      (latestAssistant?.content ||
+        args.assistantRow.reserved ||
+        approvalTimedOut)
         ? {
             persistAssistant: async () => {
               await args.assistantRow.persist(
