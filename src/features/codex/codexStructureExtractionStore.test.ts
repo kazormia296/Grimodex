@@ -706,6 +706,83 @@ describe("完全一致の既存への結び付けの一括承認（旗と store�
     expect(isSafeForCodexEntityBulkApprove(currentRow().safety)).toBe(true);
   });
 
+  it("規則で結んだ提案の結び先を選び直すと、結び先だけが変わり、承認前に戻り、規則の印と引き継ぎの印は外れる", () => {
+    const ruleBound = exactBindProposal({
+      status: "approved",
+      learnedRuleBound: true,
+      carriedOver: true,
+      bulkApprovedExactBind: true,
+    });
+    useCodexStructureExtractionStore.getState().setProjection({
+      ...projection([ruleBound]),
+      catalog: {
+        ...catalog,
+        entities: [
+          ...catalog.entities,
+          {
+            ref: "K0004",
+            sourceKey: "entry-sora",
+            name: "ソラ",
+            typeRef: "T0001",
+            expectedVersion: 1,
+            aliases: [] as string[],
+          },
+        ],
+      },
+    });
+    useCodexStructureExtractionStore
+      .getState()
+      .rebindProposal("bind-1", "K0004");
+    const row = currentRow();
+    const binding = row.proposal.payload.binding;
+    expect(binding.kind).toBe("bind-existing");
+    expect(binding.kind === "bind-existing" && binding.entityRef).toBe("K0004");
+    expect(row.proposal.target).toEqual({
+      kind: "existing",
+      entityRef: "K0004",
+    });
+    expect(row.proposal.payload.canonicalName).toBe("リク");
+    expect(row.status).toBe("unreviewed");
+    expect(row.learnedRuleBound).toBe(false);
+    expect(row.carriedOver).toBe(false);
+    expect(row.bulkApprovedExactBind).toBe(false);
+
+    // 同じ結び先・取り込み済みの提案・結び付けでない提案は変えない。
+    const before = currentRow();
+    useCodexStructureExtractionStore
+      .getState()
+      .rebindProposal("bind-1", "K0004");
+    expect(currentRow()).toBe(before);
+  });
+
+  it("結び先を選び直せない提案（新規作成・取り込み済み）は何も変えない", () => {
+    useCodexStructureExtractionStore.getState().setProjection({
+      ...projection([
+        safeCreateProposal(),
+        exactBindProposal({
+          proposalId: "bind-2",
+          application: {
+            revisionId: "rev-x",
+            appliedEntityKind: "entry",
+            appliedEntityId: "entry-riku",
+          },
+        }),
+      ]),
+      catalog,
+    });
+    const rows =
+      useCodexStructureExtractionStore.getState().projection!.proposals;
+    useCodexStructureExtractionStore
+      .getState()
+      .rebindProposal(rows[0]!.proposalId, "K0003");
+    useCodexStructureExtractionStore
+      .getState()
+      .rebindProposal("bind-2", "K0009");
+    expect(
+      useCodexStructureExtractionStore.getState().projection!.proposals,
+    ).toEqual(rows);
+  });
+
   it("編集で要約を足した結び付け・名前を変えた結び付けは、編集の後は一括の対象外", () => {
     useCodexStructureExtractionStore
       .getState()
