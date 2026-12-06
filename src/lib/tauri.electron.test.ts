@@ -162,6 +162,29 @@ describe("envelope 解封 = typed error + legacy wire compatibility", () => {
     expect(String(caught)).not.toContain("WORKSPACE_SWITCHING");
   });
 
+  it("timelapse authority change is a non-retryable typed IPC failure", async () => {
+    installBridge({
+      invoke: vi.fn().mockResolvedValue({
+        ok: false,
+        error:
+          "TIMELAPSE_APPEND_AUTHORITY_CHANGED: workspace authority changed",
+        errorInfo: {
+          code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+          message:
+            "TIMELAPSE_APPEND_AUTHORITY_CHANGED: workspace authority changed",
+          retryable: false,
+          outcome: "failed",
+        },
+      }),
+    });
+    const { invoke } = await import("./tauri");
+    await expect(invoke("timelapse_append_batch", {})).rejects.toMatchObject({
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+      retryable: false,
+      outcome: "failed",
+    });
+  });
+
   it("NEX_EXISTENCE_SYNC_FAILED は Native が付ける符号と同じ文字列（SRD/1 HK2）", () => {
     const native = readFileSync(
       path.resolve(

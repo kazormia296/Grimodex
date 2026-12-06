@@ -37,7 +37,6 @@ import {
   captureNarrativeExtractionWorkspaceBinding,
   narrativeExtractionChronicleBulkApprove,
   narrativeExtractionGetRunReviewBundle,
-  narrativeExtractionReapproveAppliedProposals,
   narrativeExtractionIsRunResumableForReview,
   type ChronicleBlockedDiscardExpectation,
   type ChronicleBulkApproval,
@@ -48,6 +47,11 @@ import {
   type ReviewBundleProposal,
   type ReviewBundleProposalApplication,
 } from "@/application/narrative-extraction/nativeApi";
+import {
+  CHRONICLE_BULK_APPROVE_MAX_TARGETS,
+  reapproveInChunks,
+  type ReapproveInChunksResult,
+} from "./chronicleReapproveAll";
 import {
   isCurrentMutationAuthority,
   runAuthoritativeMutation,
@@ -284,7 +288,7 @@ function assertCurrentChronicleProposalPayload(
   }
 }
 
-function plannedProposalKey(
+export function plannedProposalKey(
   planned: PlannedProposalArtifactRow,
   index: number,
 ): string {
@@ -2182,8 +2186,7 @@ export async function reviseChronicleProposal(args: {
   await refreshChronicleBulkApprovalJudgements();
 }
 
-/** The command takes 1..4096 targets (Native: `BULK_APPROVE_MAX_TARGETS`). */
-export const CHRONICLE_BULK_APPROVE_MAX_TARGETS = 4096;
+export { CHRONICLE_BULK_APPROVE_MAX_TARGETS };
 
 export interface ChronicleBulkApproveOutcome {
   /** The Run the result belongs to; a different active Run must not show it. */
@@ -2263,38 +2266,10 @@ export async function reapproveChronicleProposals(
     .filter(isChronicleReapprovalTarget)
     .filter(({ proposalId }) => !requested || requested.has(proposalId))
     .map(({ proposalId, revisionId }) => ({ proposalId, revisionId }));
-  let approved = 0;
-  let stopped = false;
-  const skipped: ChronicleReapprovalOutcome["skipped"][number][] = [];
-  const failed: ChronicleReapprovalOutcome["failed"][number][] = [];
+  let outcome: ReapproveInChunksResult;
   try {
-    for (
-      let i = 0;
-      i < targets.length;
-      i += CHRONICLE_BULK_APPROVE_MAX_TARGETS
-    ) {
-      if (!isCurrent()) {
-        stopped = true;
-        break;
-      }
-      const result = await narrativeExtractionReapproveAppliedProposals({
-        projectId: identity.projectId,
-        targets: targets.slice(i, i + CHRONICLE_BULK_APPROVE_MAX_TARGETS),
-      });
-      approved += result.approved.length;
-      for (const { proposalId, reasons } of result.skipped) {
-        if (reasons.includes("already-approved")) {
-          approved++;
-        } else {
-          for (const reason of reasons) skipped.push({ proposalId, reason });
-        }
-      }
-      failed.push(...result.failed);
-      if (result.stopped) {
-        stopped = true;
-        break;
-      }
-    }
+    outcome = await reapproveInChunks(identity.projectId, targets, isCurrent);
+    if ("error" in outcome) throw outcome.error;
   } catch (error) {
     throw new ChronicleBulkApproveCommandError(
       error,
@@ -2302,6 +2277,7 @@ export async function reapproveChronicleProposals(
     );
   }
   const refreshed = await refreshChronicleRedecideState();
+  const { approved, skipped, failed, stopped } = outcome;
   return { approved, skipped, failed, stopped, refreshed };
 }
 

@@ -141,6 +141,71 @@ type Case = (
 
 /// 18-17, 18-18 and 18-19. Each row shape and its classification, through
 /// the classification and through the hook.
+/// The hook reads the classification only while an Index is left to dirty. A
+/// temp table of the same name hides `narrative_proposals`, so reading the
+/// classification fails and not reading it succeeds.
+#[test]
+fn x15_the_hook_reads_nothing_once_no_index_is_left_to_dirty() {
+    let db = memory();
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE narrative_proposals (hidden INTEGER)")?;
+        let hook = || suspend_current_revision_in_tx(&tx, PROJECT, "proposal-revision", "rev");
+        for (chronicle, graph, read) in [(0, 0, true), (1, 0, true), (0, 1, true), (1, 1, false)] {
+            for (key, flag) in [(CHRONICLE_INDEX_KEY, chronicle), (GRAPH_INDEX_KEY, graph)] {
+                tx.execute(
+                    "UPDATE narrative_semantic_index_metadata SET dirty_cache_flag = ?3
+                      WHERE project_id = ?1 AND index_key = ?2",
+                    params![PROJECT, key, flag],
+                )?;
+            }
+            assert_eq!(hook().is_err(), read, "flags ({chronicle}, {graph})");
+            assert_eq!(flags(&tx), (chronicle, graph));
+        }
+        tx.execute(
+            "DELETE FROM narrative_semantic_index_metadata WHERE project_id = ?1",
+            [PROJECT],
+        )?;
+        hook().expect("a project without an Index reads nothing");
+        tx.execute_batch("DROP TABLE temp.narrative_proposals")?;
+        Ok(())
+    })
+    .expect("hook skip");
+}
+
+/// Outside a transaction the hook keeps the full path: with both Indexes
+/// already dirty, a current Revision still reaches the writer's requirement.
+#[test]
+fn x15_the_hook_outside_a_transaction_still_requires_one() {
+    let db = memory();
+    db.with_conn(|conn| {
+        proposal(
+            conn,
+            PROJECT,
+            "outside",
+            text("x15"),
+            Surface::NoRun,
+            "approved",
+            "rev-outside",
+        )?;
+        conn.execute(
+            "UPDATE narrative_semantic_index_metadata SET dirty_cache_flag = 1
+              WHERE project_id = ?1",
+            [PROJECT],
+        )?;
+        assert!(conn.is_autocommit());
+        let error =
+            suspend_current_revision_in_tx(conn, PROJECT, "proposal-revision", "rev-outside")
+                .expect_err("outside a transaction");
+        assert!(
+            error.to_string().contains("require a transaction"),
+            "{error}"
+        );
+        Ok(())
+    })
+    .expect("hook outside a transaction");
+}
+
 #[test]
 fn x15_freshness_classification_is_a_closed_list_of_known_non_graph_revisions() {
     let db = memory();

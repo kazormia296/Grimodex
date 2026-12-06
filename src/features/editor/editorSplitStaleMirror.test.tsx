@@ -904,14 +904,14 @@ const gridBeats = (): UnplacedBeat[] => [
   },
 ];
 
-/** 本文から置き場へ戻したビートは、欄の schema に無いルビを持ち得る。 */
-const rubyBeats: UnplacedBeat[] = [
+/** 欄の schema に無い型を持つ中身は、欄で読めない。 */
+const unreadableBeats: UnplacedBeat[] = [
   {
-    id: "ruby-beat",
+    id: "unreadable-beat",
     beatType: "free",
     pov: null,
     collapsed: false,
-    content: [{ type: "ruby", attrs: { base: "漢字", annotation: "かんじ" } }],
+    content: [{ type: "unknownInline" }],
   },
 ];
 
@@ -1115,7 +1115,7 @@ describe("分割表示の同じ場面：版の古い側の live mirror", () => {
 
   it.each([
     ["読める中身だけ", []],
-    ["欄が読めない中身（ルビ）のビートもある", rubyBeats],
+    ["欄が読めない中身のビートもある", unreadableBeats],
   ])(
     "通常表示の欄（%s）を開いたまま Grid の本物の書込み（編集・追加・削除）を通すと、版を引き継いで保存できる",
     async (_label, others) => {

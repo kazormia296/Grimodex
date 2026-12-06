@@ -154,6 +154,7 @@ test("一括承認可の条件：道具の 3 条件は製品の画面（safeProp
     [
       'proposal.applicability==="applicable"',
       'proposal.status==="unreviewed"',
+      "!isLearnedRuleChangeBlocked(proposal)",
       "isSafeForCodexEntityBulkApprove(proposal.safety)",
     ],
   );
@@ -167,8 +168,17 @@ test("一括承認可の条件：道具の 3 条件は製品の画面（safeProp
     'proposal.applicability==="applicable"',
     'proposal.status==="unreviewed"',
     "!proposal.application",
+    "!isLearnedRuleChangeBlocked(proposal)",
     "isSafeForCodexEntityBulkApprove(proposal.safety)",
   ]);
+  // 覚えた規則が変わった欄は、開き直し（Native の読み取りからの組み直し）だけが付ける。
+  // A は構造抽出の直後の projection を読むので付かず、道具の条件に影響しない。
+  assert.equal(api.split("learnedRuleChanged: true").length, 2);
+  assert.ok(
+    functionBody(api, "rebuildEntityFromNative").includes(
+      "learnedRuleChanged: true",
+    ),
+  );
   // 道具の写し。renderer の行は application を持たない（A は決定を入れず、構造抽出の直後の projection を読む）。
   const lib = tool("lib.mjs");
   assert.deepEqual(returnConjuncts(functionBody(lib, "isBulkApprovableRow")), [

@@ -898,6 +898,21 @@ describe(
       });
     });
 
+    it("戻した下書きの帯が出ている間は、中央は本文を読まない", async () => {
+      await leaveFailedDraft(seed());
+      changeOutside("outside.");
+      const reopened = openDetail(row());
+      await waitFor(() => expect(keepButton(reopened.view)).not.toBeNull());
+
+      const { pane, editor } = openCentral();
+
+      await waitFor(() => expect(h.toasts).toContain(centerFailed()));
+      expect(editor()?.state.doc.textContent ?? "").toBe("");
+      expect(reopened.editor.state.doc.textContent).toBe("start.[D]");
+      expect(saved()).toBe("outside.");
+      pane.unmount();
+    });
+
     it("中央のタブがその本文を持つ間は戻さない", async () => {
       await leaveFailedDraft(seed());
       const claim = claimCenterBody("chronicle-event", EVENT_ID);

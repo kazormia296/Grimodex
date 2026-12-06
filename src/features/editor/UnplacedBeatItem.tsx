@@ -51,6 +51,8 @@ function followStoredContent(
     const tr = editor.state.tr
       .replaceWith(1, 1 + shown.content.size, next.content)
       .setMeta(FOLLOW_STORE_META, true)
+      // 当てる中身の ai／unknown の印は、打鍵の引継ぎとして外させない。
+      .setMeta("programmaticInsert", true)
       .setMeta("preventUpdate", true);
     // 打っていない欄は caret を先頭へ。末尾のままだと、文が @ で終わる時にこの面にも候補が開く。
     if (!editor.isFocused) tr.setSelection(Selection.atStart(tr.doc));
@@ -235,7 +237,7 @@ export function UnplacedBeatItem({
   // 欄の先頭の段落が置き場の中身と違う間は、通常の表示へ版を引き継がせない（次の保存が拒まれる）。
   // 変換中と確定の直後、打った文が置き場から消えた欄が当たる。引き継ぐと、
   // 欄が後で置き場へ書く文が版の検査を通り、Grid の分を消す。欄の schema で読めない中身
-  // （ルビなど）は Grid が書いた分ではない（Grid は文字だけを書く）ので、打った文が残る時だけ止める。
+  // （欄に無い型など）は Grid が書いた分ではない（Grid は文字だけを書く）ので、打った文が残る時だけ止める。
   useEffect(
     () =>
       holdSceneVersionHandoff(sceneId, () => {

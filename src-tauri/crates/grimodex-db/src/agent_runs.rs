@@ -866,6 +866,8 @@ pub struct TurnPersistence {
     pub user_message_complete: bool,
     pub assistant_message_complete: bool,
     pub assistant_content_present: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub assistant_partial: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_cut_allowed: Option<bool>,
 }
@@ -879,16 +881,25 @@ pub fn read_turn_persistence(
         Ok(conn.query_row(
             "WITH scoped_session AS (
                  SELECT id FROM chat_sessions WHERE project_id=?1 AND id=?2
+             ), scoped_assistant AS (
+                 SELECT m.content, m.metadata,
+                        CASE WHEN json_valid(m.metadata) THEN COALESCE(
+                            json_extract(m.metadata,'$.stop_reason') = 'approval_timeout'
+                            OR json_extract(m.metadata,'$.resuming') = 1, 0
+                        ) ELSE 0 END AS partial
+                 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
+                 WHERE m.id=?4 AND m.role='assistant'
              )
              SELECT EXISTS(
                  SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
                  WHERE m.id=?3 AND m.role='user'
              ), EXISTS(
-                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
-                 WHERE m.id=?4 AND m.role='assistant' AND (m.content<>'' OR m.metadata IS NOT NULL)
+                 SELECT 1 FROM scoped_assistant
+                 WHERE (content<>'' OR metadata IS NOT NULL) AND NOT partial
              ), EXISTS(
-                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
-                 WHERE m.id=?4 AND m.role='assistant' AND m.content<>''
+                 SELECT 1 FROM scoped_assistant WHERE content<>''
+             ), EXISTS(
+                 SELECT 1 FROM scoped_assistant WHERE partial
              ), CASE WHEN ?5 IS NOT NULL THEN EXISTS(
                  SELECT 1 FROM chat_messages cut
                  JOIN (
@@ -920,7 +931,8 @@ pub fn read_turn_persistence(
                     user_message_complete: row.get(0)?,
                     assistant_message_complete: row.get(1)?,
                     assistant_content_present: row.get(2)?,
-                    history_cut_allowed: row.get(3)?,
+                    assistant_partial: row.get(3)?,
+                    history_cut_allowed: row.get(4)?,
                 })
             },
         )?)

@@ -503,6 +503,13 @@ export async function resumeAgentRun(
           beforeExecute: assistantRow.before,
           fullyInjectedIds: new Set(prepared.fullyInjectedIds),
           chatMessageId: reply.id,
+          approval: {
+            projectId,
+            getConversationId: () => chatSessionId,
+            getExecutionId: () => parentAuditExecutionId,
+            getSignal: () => control.abortController.signal,
+            abortTurn: (why) => void coordinator.abort(control, why),
+          },
         });
         const prompt = prepared.prompt;
         result = await runAgentLoop({

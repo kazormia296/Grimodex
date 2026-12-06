@@ -12,6 +12,9 @@ const { invokeMock, dbSelectMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   dbSelectMock: vi.fn(),
 }));
+vi.mock("./appendAuthority", () => ({
+  captureAppendAuthority: vi.fn(async () => "1"),
+}));
 
 vi.mock("@/lib/tauri", () => ({
   invoke: invokeMock,
@@ -80,7 +83,7 @@ async function initRecorderForProject(projectId: string): Promise<boolean> {
     path: "/workspace/own-save-t1.gdx",
     openRevision: 1,
   });
-  return initRecorderForProjectImpl(projectId);
+  return initRecorderForProjectImpl(projectId, "/workspace/own-save-t1.gdx");
 }
 
 interface StoredEvent {

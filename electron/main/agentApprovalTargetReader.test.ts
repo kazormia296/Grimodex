@@ -30,11 +30,13 @@ function makeDb() {
   sqlite.exec(`
     CREATE TABLE codex_entries (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, name TEXT NOT NULL,
-      version INTEGER NOT NULL
+      version INTEGER NOT NULL, summary TEXT, content TEXT NOT NULL DEFAULT '{}',
+      aliases TEXT
     );
     CREATE TABLE foreshadows (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
-      version INTEGER NOT NULL
+      version INTEGER NOT NULL, intent TEXT, notes TEXT, load_bearing TEXT,
+      payoff_confirmed INTEGER NOT NULL DEFAULT 0, abandoned INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE events (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
@@ -42,7 +44,7 @@ function makeDb() {
     );
     CREATE TABLE tree_nodes (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
-      version INTEGER NOT NULL
+      version INTEGER NOT NULL, node_type TEXT NOT NULL DEFAULT 'scene'
     );
     CREATE TABLE event_participants (
       event_id TEXT NOT NULL, codex_entry_id TEXT NOT NULL, role TEXT,
@@ -59,14 +61,14 @@ function makeDb() {
     );
   `);
   sqlite.exec(`
-    INSERT INTO codex_entries VALUES ('entry-1', 'p1', 'Character', 3);
-    INSERT INTO codex_entries VALUES ('entry-other', 'p2', 'Other character', 3);
-    INSERT INTO foreshadows VALUES ('foreshadow-1', 'p1', 'Foreshadow', 4);
+    INSERT INTO codex_entries (id, project_id, name, version) VALUES ('entry-1', 'p1', 'Character', 3);
+    INSERT INTO codex_entries (id, project_id, name, version) VALUES ('entry-other', 'p2', 'Other character', 3);
+    INSERT INTO foreshadows (id, project_id, title, version) VALUES ('foreshadow-1', 'p1', 'Foreshadow', 4);
     INSERT INTO events VALUES ('event-1', 'p1', 'First event', 7);
     INSERT INTO events VALUES ('event-2', 'p1', 'Second event', 8);
     INSERT INTO events VALUES ('event-other', 'p2', 'Other event', 9);
-    INSERT INTO tree_nodes VALUES ('scene-1', 'p1', 'Scene one', 5);
-    INSERT INTO tree_nodes VALUES ('scene-other', 'p2', 'Other scene', 6);
+    INSERT INTO tree_nodes (id, project_id, title, version) VALUES ('scene-1', 'p1', 'Scene one', 5);
+    INSERT INTO tree_nodes (id, project_id, title, version) VALUES ('scene-other', 'p2', 'Other scene', 6);
   `);
   const statements: string[] = [];
   const readDb: CoreReadDbClient = async (sql, params, method) => {
@@ -143,7 +145,7 @@ describe("createAgentApprovalTargetReader", () => {
         requestFor("p1", "delete_event", { eventId: "event-1" }),
       );
     sqlite.exec(`
-      INSERT INTO codex_entries VALUES ('entry-2', 'p1', 'Second', 1);
+      INSERT INTO codex_entries (id, project_id, name, version) VALUES ('entry-2', 'p1', 'Second', 1);
       INSERT INTO event_participants VALUES ('event-1', 'entry-2', NULL), ('event-1', 'entry-1', 'private role');
       INSERT INTO scene_events VALUES ('scene-1', 'event-1', '');
       INSERT INTO events VALUES ('event-3', 'p1', 'Third', 1);
@@ -228,7 +230,9 @@ describe("createAgentApprovalTargetReader", () => {
     for (let i = 0; i < 65; i++) {
       const id = `participant-${i}`;
       sqlite
-        .prepare("INSERT INTO codex_entries VALUES (?, 'p1', '', 1)")
+        .prepare(
+          "INSERT INTO codex_entries (id, project_id, name, version) VALUES (?, 'p1', '', 1)",
+        )
         .run(id);
       sqlite
         .prepare("INSERT INTO event_participants VALUES ('event-1', ?, NULL)")
@@ -249,7 +253,9 @@ describe("createAgentApprovalTargetReader", () => {
     ).toBeNull();
     const oversizedId = "é".repeat(129);
     sqlite
-      .prepare("INSERT INTO codex_entries VALUES (?, 'p1', '', 1)")
+      .prepare(
+        "INSERT INTO codex_entries (id, project_id, name, version) VALUES (?, 'p1', '', 1)",
+      )
       .run(oversizedId);
     sqlite
       .prepare("INSERT INTO event_participants VALUES ('event-1', ?, NULL)")
@@ -271,6 +277,231 @@ describe("createAgentApprovalTargetReader", () => {
     expect(
       db.statements.every((sql) => checkReadSql(sql, MAIN_READ_TABLE_SET).ok),
     ).toBe(true);
+  });
+
+  it("reads the Codex card's before values and version in one checked SELECT", async () => {
+    const { sqlite, readDb, statements } = makeDb();
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    const request = requestFor("p1", "update_codex_entry", { id: "entry-1" });
+    const observation = {
+      summary:
+        '{"v":1,"tool":"update_codex_entry","count":1,"targets":[{"kind":"codex_entry","id":"entry-1"}]}',
+      basis: [{ sourceKind: "codex_entry", sourceId: "entry-1", version: "3" }],
+      baseVersions: [{ id: "entry-1", version: 3 }],
+      expected: null,
+    };
+    await expect(readTarget(request)).resolves.toEqual({
+      ...observation,
+      cardFacts: {
+        refLabels: new Map(),
+        codexBefore: {
+          id: "entry-1",
+          name: "Character",
+          summary: "",
+          content: "{}",
+          aliases: "[]",
+        },
+      },
+    });
+    expect(statements).toHaveLength(1);
+
+    sqlite.exec(`
+      UPDATE codex_entries SET summary = 'Stored summary', content = '{"type":"doc"}',
+        aliases = '["Alias"]' WHERE id = 'entry-1';
+    `);
+    await expect(readTarget(request)).resolves.toEqual({
+      ...observation,
+      cardFacts: {
+        refLabels: new Map(),
+        codexBefore: {
+          id: "entry-1",
+          name: "Character",
+          summary: "Stored summary",
+          content: '{"type":"doc"}',
+          aliases: '["Alias"]',
+        },
+      },
+    });
+    expect(statements).toHaveLength(2);
+  });
+
+  it("reads the foreshadow card's before values and version in one checked SELECT", async () => {
+    const { sqlite, readDb, statements } = makeDb();
+    sqlite.exec(
+      "UPDATE foreshadows SET abandoned = 1 WHERE id = 'foreshadow-1'",
+    );
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    const request = requestFor("p1", "update_foreshadow", {
+      id: "foreshadow-1",
+    });
+    const observation = {
+      summary:
+        '{"v":1,"tool":"update_foreshadow","count":1,"targets":[{"kind":"foreshadow","id":"foreshadow-1"}]}',
+      basis: [
+        { sourceKind: "foreshadow", sourceId: "foreshadow-1", version: "4" },
+      ],
+      baseVersions: [{ id: "foreshadow-1", version: 4 }],
+      expected: null,
+    };
+    await expect(readTarget(request)).resolves.toEqual({
+      ...observation,
+      cardFacts: {
+        refLabels: new Map(),
+        foreshadowBefore: {
+          id: "foreshadow-1",
+          title: "Foreshadow",
+          intent: null,
+          notes: null,
+          loadBearing: null,
+          payoffConfirmed: false,
+          abandoned: true,
+        },
+      },
+    });
+    expect(statements).toHaveLength(1);
+
+    sqlite.exec(`
+      UPDATE foreshadows SET intent = 'Intent', notes = 'Notes', load_bearing = 'critical',
+        payoff_confirmed = 1, abandoned = 0 WHERE id = 'foreshadow-1';
+    `);
+    await expect(readTarget(request)).resolves.toEqual({
+      ...observation,
+      cardFacts: {
+        refLabels: new Map(),
+        foreshadowBefore: {
+          id: "foreshadow-1",
+          title: "Foreshadow",
+          intent: "Intent",
+          notes: "Notes",
+          loadBearing: "critical",
+          payoffConfirmed: true,
+          abandoned: false,
+        },
+      },
+    });
+    expect(statements).toHaveLength(2);
+  });
+
+  it.each(["name", "summary", "content", "aliases"])(
+    "refuses to update Codex when %s is unreadable",
+    async (column) => {
+      const { sqlite, readDb } = makeDb();
+      sqlite.exec(`UPDATE codex_entries SET ${column} = X'00'`);
+      const readTarget = createAgentApprovalTargetReader({ readDb });
+      await expect(
+        readTarget(requestFor("p1", "update_codex_entry", { id: "entry-1" })),
+      ).resolves.toBeNull();
+    },
+  );
+
+  it.each([
+    "title = X'00'",
+    "intent = X'00'",
+    "notes = X'00'",
+    "load_bearing = X'00'",
+    "payoff_confirmed = 2",
+    "abandoned = -1",
+  ])("refuses to update a foreshadow when %s", async (assignment) => {
+    const { sqlite, readDb } = makeDb();
+    sqlite.exec(`UPDATE foreshadows SET ${assignment}`);
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    await expect(
+      readTarget(requestFor("p1", "update_foreshadow", { id: "foreshadow-1" })),
+    ).resolves.toBeNull();
+  });
+
+  it.each([
+    {
+      tool: "create_codex_entry",
+      field: "parentId",
+      id: "entry-1",
+      label: "Character",
+      otherId: "entry-other",
+      corrupt: "UPDATE codex_entries SET name = X'00' WHERE id = 'entry-1'",
+    },
+    {
+      tool: "create_snippet",
+      field: "sceneId",
+      id: "scene-1",
+      label: "Scene one",
+      otherId: "scene-other",
+      corrupt: "UPDATE tree_nodes SET title = X'00' WHERE id = 'scene-1'",
+    },
+  ])("looks up display-only reference labels for $tool", async (test) => {
+    const { sqlite, readDb } = makeDb();
+    const query = vi.fn(readDb);
+    const readTarget = createAgentApprovalTargetReader({ readDb: query });
+    const request = (id: unknown) =>
+      requestFor("p1", test.tool, { [test.field]: id });
+    const observation = {
+      summary: JSON.stringify({ v: 1, tool: test.tool, count: 0, targets: [] }),
+      basis: null,
+      baseVersions: null,
+      expected: null,
+    };
+
+    for (const invalidId of [undefined, "", 42, "é".repeat(129)]) {
+      await expect(readTarget(request(invalidId))).resolves.toEqual({
+        ...observation,
+        cardFacts: { refLabels: new Map() },
+      });
+    }
+    expect(query).not.toHaveBeenCalled();
+
+    for (const [id, label] of [
+      [test.id, test.label],
+      ["missing", null],
+      [test.otherId, null],
+    ]) {
+      query.mockClear();
+      await expect(readTarget(request(id))).resolves.toEqual({
+        ...observation,
+        cardFacts: { refLabels: new Map([[id, label]]) },
+      });
+      expect(query).toHaveBeenCalledTimes(1);
+    }
+
+    sqlite.exec(test.corrupt);
+    const unreadable = {
+      ...observation,
+      cardFacts: { refLabels: new Map([[test.id, null]]) },
+    };
+    await expect(readTarget(request(test.id))).resolves.toEqual(unreadable);
+    query.mockRejectedValueOnce(new Error("read failed"));
+    await expect(readTarget(request(test.id))).resolves.toEqual(unreadable);
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not resolve a folder as a snippet's scene", async () => {
+    const { sqlite, readDb, statements } = makeDb();
+    sqlite.exec(
+      "UPDATE tree_nodes SET node_type = 'folder' WHERE id = 'scene-1'",
+    );
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    const result = await readTarget(
+      requestFor("p1", "create_snippet", { sceneId: "scene-1" }),
+    );
+    expect(result?.cardFacts).toEqual({
+      refLabels: new Map([["scene-1", null]]),
+    });
+    expect(statements).toHaveLength(1);
+  });
+
+  it("creates a foreshadow's card facts without reading", async () => {
+    const readDb = vi.fn(makeDb().readDb);
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    await expect(
+      readTarget(
+        requestFor("p1", "create_foreshadow", inputFor("create_foreshadow")),
+      ),
+    ).resolves.toEqual({
+      summary: '{"v":1,"tool":"create_foreshadow","count":0,"targets":[]}',
+      basis: null,
+      baseVersions: null,
+      expected: null,
+      cardFacts: { refLabels: new Map() },
+    });
+    expect(readDb).not.toHaveBeenCalled();
   });
 
   it("returns the same observation twice and changes basis when the target changes", async () => {
@@ -519,7 +750,10 @@ describe("createAgentApprovalTargetReader", () => {
         requestFor("p1", toolName, inputFor(toolName)),
       );
       expect(result, toolName).not.toBeNull();
-      expect(JSON.stringify(result), toolName).not.toContain("zz-stored-name");
+      expect(
+        JSON.stringify({ ...result, cardFacts: undefined }),
+        toolName,
+      ).not.toContain("zz-stored-name");
     }
   });
 

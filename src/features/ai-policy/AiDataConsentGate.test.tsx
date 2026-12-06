@@ -67,8 +67,13 @@ describe("AiDataConsentGate", () => {
       pending = requestAiDataConsent(disclosure);
     });
 
+    // dialog は要求が出た時に読み込むので、現れるまで待つ（初回の読み込みは遅い時がある）。
     expect(
-      screen.getByRole("dialog", { name: "AIで処理する前に確認" }),
+      await screen.findByRole(
+        "dialog",
+        { name: "AIで処理する前に確認" },
+        { timeout: 5_000 },
+      ),
     ).toBeTruthy();
     act(() => declineActiveAiDataConsent());
     await expect(pending).rejects.toThrow("ai-data-consent-required");

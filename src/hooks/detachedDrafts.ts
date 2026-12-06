@@ -12,32 +12,45 @@ export interface DetachedDraft<T> {
   base: T;
 }
 
-interface AutoSaveHandle {
+export interface AutoSaveHandle {
   status: () => AutoSaveStatus;
   flush: () => Promise<void>;
   cancel: () => void;
 }
 
-interface Source<T> extends AutoSaveHandle {
+export interface DetachedSource<T> extends AutoSaveHandle {
   read: () => DetachedDraft<T>;
 }
 
-/** 鍵ごとの外れた欄。後ろほど新しい。 */
-const sources = new Map<string, Source<unknown>[]>();
+export interface DetachedTarget<T> {
+  /** 今この欄に戻せるか（中央が本文を持つ間は戻さない）。 */
+  canRestore: () => boolean;
+  /** この欄が、開いた後に編集されたか。 */
+  isEdited: () => boolean;
+  /** 下書きを未保存の値として欄に入れる。 */
+  restore: (draft: DetachedDraft<T>) => void;
+}
 
-function keep(key: string, list: Source<unknown>[]): void {
+/** 鍵ごとの外れた欄。後ろほど新しい。 */
+const sources = new Map<string, DetachedSource<unknown>[]>();
+
+function keep(key: string, list: DetachedSource<unknown>[]): void {
   if (list.length > 0) sources.set(key, list);
   else sources.delete(key);
 }
 
-function remove(key: string, source: Source<unknown>): void {
+function remove(key: string, source: DetachedSource<unknown>): void {
   keep(
     key,
     (sources.get(key) ?? []).filter((held) => held !== source),
   );
 }
 
-function hold(key: string, source: Source<unknown>): void {
+/** 外れた欄の下書きを鍵で預かる。 */
+export function holdDetachedDraft<T>(
+  key: string,
+  source: DetachedSource<T>,
+): void {
   // 保存し終えた欄は持ち続けない。
   for (const [heldKey, list] of sources) {
     keep(
@@ -45,7 +58,44 @@ function hold(key: string, source: Source<unknown>): void {
       list.filter((held) => held.status() !== "clean"),
     );
   }
-  sources.set(key, [...(sources.get(key) ?? []), source]);
+  sources.set(key, [
+    ...(sources.get(key) ?? []),
+    source as DetachedSource<unknown>,
+  ]);
+}
+
+/**
+ * 預かった下書きのうち最も新しいものを欄へ移す。`isActive` は、待った後も同じ欄が
+ * 出ているかを返す。
+ */
+export function takeDetachedDraft<T>(
+  key: string,
+  target: () => DetachedTarget<T>,
+  isActive: () => boolean,
+): void {
+  const take = (found: DetachedSource<T>) => {
+    const current = target();
+    if (!isActive() || found.status() !== "unsaved") return;
+    // 切替などの間は予約が通らない。移すと下書きがどこにも数えられなくなる。
+    if (!canScheduleQuiescenceMutation()) return;
+    if (!current.canRestore() || current.isEdited()) return;
+    const draft = found.read();
+    // ここから下書きの持ち主はこの欄だけ。
+    remove(key, found as DetachedSource<unknown>);
+    found.cancel();
+    current.restore(draft);
+  };
+  const found = [...(sources.get(key) ?? [])]
+    .reverse()
+    .find((held) => held.status() !== "clean") as DetachedSource<T> | undefined;
+  // 保存の途中なら決着を待つ。書けていれば take は何もしない（帯で止まった欄の
+  // flush は、書かずに成功で返る）。
+  if (found?.status() === "saving") {
+    const settled = () => take(found);
+    found.flush().then(settled, settled);
+  } else if (found) {
+    take(found);
+  }
 }
 
 /**
@@ -55,21 +105,13 @@ function hold(key: string, source: Source<unknown>): void {
 export function useDetachedDraft<T>(
   key: string,
   autoSave: AutoSaveHandle,
-  field: {
-    read: () => DetachedDraft<T>;
-    /** 今この欄に戻せるか（中央が本文を持つ間は戻さない）。 */
-    canRestore: () => boolean;
-    /** この欄が、開いた後に編集されたか。 */
-    isEdited: () => boolean;
-    /** 下書きを未保存の値として欄に入れる。 */
-    restore: (draft: DetachedDraft<T>) => void;
-  },
+  field: DetachedTarget<T> & { read: () => DetachedDraft<T> },
 ): void {
   const autoSaveRef = useRef(autoSave);
   autoSaveRef.current = autoSave;
   const fieldRef = useRef(field);
   fieldRef.current = field;
-  const sourceRef = useRef<Source<T> | null>(null);
+  const sourceRef = useRef<DetachedSource<T> | null>(null);
 
   useEffect(() => {
     const own = (sourceRef.current ??= {
@@ -78,34 +120,16 @@ export function useDetachedDraft<T>(
       flush: () => autoSaveRef.current.flush(),
       cancel: () => autoSaveRef.current.cancel(),
     });
-    remove(key, own);
+    remove(key, own as DetachedSource<unknown>);
     let active = true;
-    const take = (found: Source<T>) => {
-      const current = fieldRef.current;
-      if (!active || found.status() !== "unsaved") return;
-      // 切替などの間は予約が通らない。移すと下書きがどこにも数えられなくなる。
-      if (!canScheduleQuiescenceMutation()) return;
-      if (!current.canRestore() || current.isEdited()) return;
-      const draft = found.read();
-      // ここから下書きの持ち主はこの欄だけ。
-      remove(key, found);
-      found.cancel();
-      current.restore(draft);
-    };
-    const found = [...(sources.get(key) ?? [])]
-      .reverse()
-      .find((held) => held.status() !== "clean") as Source<T> | undefined;
-    // 保存の途中なら決着を待つ。書けていれば take は何もしない（帯で止まった欄の
-    // flush は、書かずに成功で返る）。
-    if (found?.status() === "saving") {
-      const settled = () => take(found);
-      found.flush().then(settled, settled);
-    } else if (found) {
-      take(found);
-    }
+    takeDetachedDraft(
+      key,
+      () => fieldRef.current,
+      () => active,
+    );
     return () => {
       active = false;
-      hold(key, own);
+      holdDetachedDraft(key, own);
     };
   }, [key]);
 }

@@ -1,9 +1,13 @@
-import { useMemo, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
+import { BLOCKED_REASON_LEARNED_RULE_CHANGED } from "./extraction/blockedReasons";
+import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
+import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
 import { CodexEntityProposalCard } from "./CodexEntityProposalCard";
 import { CodexEntityResolutionPicker } from "./CodexEntityResolutionPicker";
+import { isCodexIdentityCorrectionUiEnabled } from "./identityCorrection/codexIdentityCorrectionUiFlag";
 import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
 import {
   catalogEntityDisplayName,
@@ -29,6 +33,11 @@ import {
   type CodexEntityReviewProposal,
   type CodexReviewEvidenceQuote,
 } from "./codexStructureExtractionStore";
+
+// 「次からも覚える」は旗（既定で閉じる）の裏で、開いた時だけ要るので遅延 chunk にする。
+const RememberRuleSection = lazy(
+  () => import("./identityCorrection/RememberRuleSection"),
+);
 
 export interface CodexEntityProposalReviewProps {
   readonly proposals?: readonly CodexEntityReviewProposal[];
@@ -91,6 +100,11 @@ export function CodexEntityProposalReview({
     [proposals, selectedProposalId],
   );
 
+  const sceneNotes = useMemo(
+    () => computeProposalSceneNotes(proposals),
+    [proposals],
+  );
+
   const [draftName, setDraftName] = useState<string | null>(null);
   const [draftSummary, setDraftSummary] = useState<string | null>(null);
   const [bulkApproving, setBulkApproving] = useState(false);
@@ -125,6 +139,7 @@ export function CodexEntityProposalReview({
     (proposal) =>
       proposal.applicability === "applicable" &&
       proposal.status === "unreviewed" &&
+      !isLearnedRuleChangeBlocked(proposal) &&
       isSafeForCodexEntityBulkApprove(proposal.safety),
   );
   const safeCount = safeProposals.length;
@@ -365,6 +380,7 @@ export function CodexEntityProposalReview({
                 proposal={proposal}
                 selected={proposal.proposalId === selectedProposalId}
                 targetName={targetNameOf(proposal)}
+                sceneNote={sceneNotes.get(proposal.proposalId)}
                 onSelect={() => handleSelect(proposal.proposalId)}
                 onDecide={(status) => {
                   if (!boundToStore) return;
@@ -653,8 +669,28 @@ export function CodexEntityProposalReview({
                 </p>
               ))}
 
+            {boundToStore &&
+              storeProjection &&
+              isCodexIdentityCorrectionUiEnabled() && (
+                <Suspense fallback={null}>
+                  <RememberRuleSection
+                    key={selected.proposalId}
+                    proposal={selected}
+                    catalog={storeProjection.catalog}
+                    projectId={storeProjection.projectId}
+                  />
+                </Suspense>
+              )}
+
             <CodexExtractionEvidencePane
-              proposal={selected}
+              proposal={
+                isLearnedRuleChangeBlocked(selected)
+                  ? {
+                      ...selected,
+                      blockedReason: BLOCKED_REASON_LEARNED_RULE_CHANGED,
+                    }
+                  : selected
+              }
               bindingLabels={{
                 entityName: (() => {
                   const binding = selected.proposal.payload.binding;

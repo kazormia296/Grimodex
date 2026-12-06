@@ -573,7 +573,7 @@ export declare class Backend {
    * 返り値: `AppendResult` (`{"insertedCount":…,"tailSequence":…,"tailHash":…}`)
    * の JSON 文字列。
    */
-  timelapseAppendBatch(projectId: string, sessionId: string, events: any): Promise<string>
+  timelapseAppendBatch(projectId: string, sessionId: string, events: any, expectedAuthorityInstanceId: string): Promise<string>
   /**
    * Append missing genesis editor-body baselines in one native transaction.
    * Any existing same-entity snapshot (including a later rebaseline) makes
@@ -1140,6 +1140,7 @@ export declare class Backend {
   agentEventCreate(payload: any): Promise<string>
   agentEventUpdate(payload: any): Promise<string>
   agentEventWriteProbe(payload: any): Promise<string>
+  agentEventUpdatePreview(payload: any): Promise<string>
   agentEventDelete(payload: any): Promise<string>
   agentChronicleBulkMutate(payload: any): Promise<string>
   agentEventSetParticipants(payload: any): Promise<string>

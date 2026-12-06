@@ -197,9 +197,17 @@ describe("codexStructureExtractionStore", () => {
       }),
     });
 
-    useCodexStructureExtractionStore
-      .getState()
-      .setProjection(projection([safe, existing, unresolved]));
+    useCodexStructureExtractionStore.getState().setProjection(
+      projection([
+        safe,
+        existing,
+        unresolved,
+        safeCreateProposal({
+          proposalId: "rule-changed",
+          learnedRuleChanged: true,
+        }),
+      ]),
+    );
     const count = useCodexStructureExtractionStore.getState().bulkApproveSafe();
     expect(count).toBe(1);
     const statuses = useCodexStructureExtractionStore
@@ -209,6 +217,7 @@ describe("codexStructureExtractionStore", () => {
       ["safe", "approved"],
       ["existing", "unreviewed"],
       ["unresolved", "unreviewed"],
+      ["rule-changed", "unreviewed"],
     ]);
   });
 
