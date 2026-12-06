@@ -1,5 +1,10 @@
 import { invoke } from "@/lib/tauri";
-import { loadSceneContent, loadSceneContents } from "@/features/tree/api";
+import {
+  getNode,
+  loadSceneContent,
+  loadSceneContents,
+} from "@/features/tree/api";
+import { awaitPendingSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import { db } from "@/db/client";
 import {
   createReadExecutors,
@@ -664,6 +669,11 @@ const LEGACY_READ_CONTEXT: CoreReadContext = {
   body: {
     barrier: "pending-writes-awaited",
     readSceneBody: (sceneId) => loadSceneContent(sceneId),
+    readSceneWithVersion: async (sceneId) => {
+      await awaitPendingSceneContentWrite(sceneId);
+      const row = await getNode(sceneId);
+      return row && { ...row, content: row.content ?? "" };
+    },
     // 一括読みの失敗は空の Map に握る（移す前の `loadSceneContents(...).catch(...)` と同じ。
     // get_thread_scenes は空の excerpt で成功する）。握るのは legacy の port の側で、
     // core は port の error をそのまま伝える（DR-MP4-32b。main の port は握らない）。
@@ -709,9 +719,10 @@ const LEGACY_NO_PROJECT_CONTENT: Record<CoreReadToolName, () => unknown> = {
 
 function coreReadExecutor(name: CoreReadToolName): Executor {
   const run = CORE_READ_EXECUTORS[name];
-  return async (params) => {
+  return async (params, _requestId, _authorization, context) => {
     try {
-      return await run(params);
+      // 版を返さない tool の executor は、2 つ目の引数を受けない。
+      return await run(params, context?.includeSourceBasis);
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {
@@ -804,7 +815,7 @@ function codexEntryExecutor(): Executor {
           }).get_codex_entry
         : CORE_CODEX_ENTRY_EXECUTORS.get_codex_entry;
     try {
-      return await run(params);
+      return await run(params, context?.includeSourceBasis);
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {

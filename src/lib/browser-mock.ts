@@ -28220,6 +28220,12 @@ export async function createBrowserMock(
     args: Record<string, unknown> = {},
   ): Promise<T> {
     switch (cmd) {
+      case "narrative_extraction_capture_workspace_binding":
+        return {
+          authorityId: "browser-mock-authority",
+          generation: 1,
+          authorityInstanceId: "1",
+        } as T;
       case "narrative_extraction_codex_carryover_source":
         // Native-less preview には前の解析の判断が無い。
         return { latestRunId: null, judgments: [], truncated: false } as T;

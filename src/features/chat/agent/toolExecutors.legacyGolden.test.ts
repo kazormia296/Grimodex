@@ -43,6 +43,7 @@ vi.mock("../contextBuilder", () => ({
 }));
 
 import { invoke } from "@/lib/tauri";
+import { trackSceneContentWrite } from "@/features/tree/pendingSceneWrites";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { executeTool } from "./toolExecutors";
 import {
@@ -944,5 +945,109 @@ describe("store の読取り位置の固定（legacy は await の後で読む�
       expect(switched, tool).toBe(true);
       expect(JSON.stringify(result), tool).toBe(JSON.stringify(baseline));
     }
+  });
+});
+
+describe("画面の読み取り元の版（実 sql.js）", () => {
+  beforeAll(async () => {
+    setLegacyReadWorkspaceIdentity();
+    await seedLegacyReadFixture();
+    await setLegacyReadWorld(MAIN_S1);
+    await invoke("db_execute", {
+      sql: "UPDATE tree_nodes SET version = rowid + 10 WHERE project_id = ?",
+      params: [MAIN_S1.projectId],
+      method: "run",
+    });
+    legacyReadInvokeBridge.reset();
+  });
+
+  it.each([
+    ["list_chapters", {}],
+    ["get_chapter_summaries", {}],
+    ["get_scene", { id: "n-s1" }],
+    ["search_scenes", { query: "魔法" }],
+  ] as const)(
+    "%s は本文の JSON を保ち、読んだ行の版を返す",
+    async (tool, params) => {
+      const legacy = await executeTool(tool, "c", params);
+      const recorded = await executeTool(tool, "c", params, undefined, {
+        includeSourceBasis: true,
+      });
+      expect(legacy.error).toBeUndefined();
+      expect(recorded.error).toBeUndefined();
+      expect(legacy).not.toHaveProperty("sourceBasis");
+      expect(JSON.stringify(recorded.content)).toBe(
+        JSON.stringify(legacy.content),
+      );
+
+      const items = (
+        Array.isArray(legacy.content) ? legacy.content : [legacy.content]
+      ) as { id: string; scenes?: { id: string }[] }[];
+      const ids = items.flatMap(({ id, scenes }) => [
+        id,
+        ...(scenes ?? []).map((scene) => scene.id),
+      ]);
+      expect(ids.length).toBeGreaterThan(0);
+      const { rows } = await invoke<{
+        rows: { id: string; version: number }[];
+      }>("db_execute", {
+        sql: "SELECT id, version FROM tree_nodes WHERE project_id = ?",
+        params: [MAIN_S1.projectId],
+        method: "all",
+      });
+      const versions = new Map(rows.map(({ id, version }) => [id, version]));
+      expect(recorded.sourceBasis).toEqual(
+        ids.map((id) => {
+          const version = versions.get(id);
+          expect(version).toBeGreaterThan(0);
+          return {
+            sourceKind: "tree_node",
+            sourceId: id,
+            version: String(version),
+          };
+        }),
+      );
+    },
+  );
+
+  it("get_scene は未着の書込みを待ち、題名・本文・版を同じ行から読む", async () => {
+    legacyReadInvokeBridge.reset();
+    const id = "n-s1";
+    const title = "書込み後の題名";
+    const body = "書込み後の本文";
+    const version = 101;
+    const content = JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text: body }] }],
+    });
+    let releaseWrite!: () => void;
+    const write = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    }).then(() =>
+      invoke("db_execute", {
+        sql: "UPDATE tree_nodes SET title = ?, content = ?, version = ? WHERE id = ?",
+        params: [title, content, version, id],
+        method: "run",
+      }),
+    );
+    trackSceneContentWrite(id, write);
+
+    const reading = executeTool("get_scene", "c", { id }, undefined, {
+      includeSourceBasis: true,
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(legacyReadInvokeBridge.calls("db_execute")).toHaveLength(1);
+      });
+    } finally {
+      releaseWrite();
+      await write;
+    }
+    const result = await reading;
+    expect(result.error).toBeUndefined();
+    expect(result.content).toEqual({ id, title, content: `${body}\n` });
+    expect(result.sourceBasis).toEqual([
+      { sourceKind: "tree_node", sourceId: id, version: String(version) },
+    ]);
   });
 });

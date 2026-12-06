@@ -6,10 +6,15 @@ import {
   alreadyInjectedCodexEntryContent,
 } from "@/../electron/shared/readDomain/features/codex/alreadyInjectedEntry";
 
-const gate = vi.hoisted(() => ({ enabled: false }));
+const gate = vi.hoisted(() => ({ enabled: false, notify: false }));
 vi.mock("@/features/chat/agent/chatAgentIrAvailability", () => ({
   get CHAT_AGENT_IR_ENABLED() {
     return gate.enabled;
+  },
+}));
+vi.mock("./agentRunNotifyAvailability", () => ({
+  get AGENT_RUN_NOTIFY_ENABLED() {
+    return gate.notify;
   },
 }));
 
@@ -334,8 +339,27 @@ describe("createChatTurnToolContext", () => {
 
   beforeEach(() => {
     gate.enabled = false;
+    gate.notify = false;
     vi.clearAllMocks();
   });
+
+  it.each([false, true])(
+    "旗を開くと主のツールだけに版を求める（IR: %s）",
+    async (irEnabled) => {
+      gate.enabled = irEnabled;
+      gate.notify = true;
+      const context = createChatTurnToolContext(input);
+      await context.executeTool("get_scene", "t1", {});
+      await context.executeReadOnlyTool("get_scene", "t2", {});
+      expect(executeTool.mock.calls[0]![4]).toHaveProperty(
+        "includeSourceBasis",
+        true,
+      );
+      expect(executeReadOnlyTool.mock.calls[0]![3]).not.toHaveProperty(
+        "includeSourceBasis",
+      );
+    },
+  );
 
   it("passes only the pinned scene while the IR gate is false", async () => {
     const turn = { ...input };
@@ -377,6 +401,7 @@ describe("createChatTurnToolContext", () => {
     await context.executeTool("search_events", "t1", params, authorization);
     const [, , , auth, main] = executeTool.mock.calls[0]!;
     expect(auth).toBe(authorization);
+    expect(main).not.toHaveProperty("includeSourceBasis");
     expect(main?.currentSceneId).toBe("scene-1");
     expect(main?.scope).toEqual({ projectId: "p1", currentSceneId: "scene-1" });
     expect(main?.ir).toMatchObject({

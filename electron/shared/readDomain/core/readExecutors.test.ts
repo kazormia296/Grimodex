@@ -391,6 +391,25 @@ describe("createReadExecutors", () => {
     expect(captured[0]!.sql).toContain('"tree_nodes"."archived_at" is null');
   });
 
+  it.each([false, true])(
+    "版を読めない本文の口は従来の読みを使う（method あり: %s）",
+    async (hasMethod) => {
+      const { ctx, readSceneBody } = makeCtx({
+        answers: { tree_nodes: [["n1", "Scene 1", "scene"]] },
+      });
+      const result = await createReadExecutors({
+        ...ctx,
+        body: {
+          ...ctx.body,
+          barrier: "pending-writes-awaited",
+          ...(hasMethod && { readSceneWithVersion: async () => undefined }),
+        },
+      }).get_scene({ id: "n1" }, true);
+      expect(readSceneBody).toHaveBeenCalledWith("n1");
+      expect(result).not.toHaveProperty("sourceBasis");
+    },
+  );
+
   it("get_scene: an archived or non-scene node is not found and its body is not read", async () => {
     const { ctx, readSceneBody } = makeCtx({
       answers: { tree_nodes: [["n1", "Folder", "folder"]] },

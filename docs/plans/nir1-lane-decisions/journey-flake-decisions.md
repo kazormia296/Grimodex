@@ -566,3 +566,73 @@ owner は各 renderer の recorder（queue と予約）。束縛の有効・無�
 - lifecycle が recovery-required になる、または別の束縛の Ready が来ると、無効化が queue を空にする。まだ送れて
   いない記録は残らない（従来どおり）。DR-JF-11 はそのうち世代の回転が原因の回復処理を無くした。
 - 残した batch を送る前に app が終了処理を通らずに落ちれば、memory の分は失われる（ほかの失敗と同じ）。
+
+## DR-JF-13 追記は束縛の時の DB の実体の番号を照合し、どの窓でも切替の拒否の分を残す（2026-12-06。DR-JF-12 の判断 4・5 を改める。問 112、contracts `71b2470d1`）
+
+### 事実（確認の方法）
+
+- DB の実体の番号（`authority.identity()`）は、同じ path を開き直しても替わる（Native の試験
+  `append_rejects_stale_workspace_instance_after_reopen` と、実の Backend を使う往復の
+  `timelapseAppendAuthority.pipeline.spec.ts`）。
+- パネル別窓は起動時に同じ作品を開き直し、`transition` と新しい束縛の `ready` が配られる（実の Backend で通知を
+  記録して確認）。明示の Open をしていない窓は、投影の分岐で launcher へ移り、記録の束縛を無効にする
+  （コードと `workspaceLifecycleProjection.test.ts`）。隔離した Xvfb の実機（外への通信なし）でも、別窓を
+  1 枚開くと主窓が launcher へ移ることを確かめた（2026-12-06）。#600 からの挙動で、本 DR では変えず、
+  DR-JF-14 で扱う。
+- 番号の取得の口は maintenance の束縛の gate（`binding_for_authority`）を通る。開く処理は成功すると
+  `workspace:opened` を送る前に同じ gate を新しい authority で引く（`finish_workspace_open_success` の
+  `reopen_narrative_maintenance_admission`）。世代は authority の ID が変わった時だけ替わるので、画面の
+  取得は世代を回さず、DR-JF-11 の判断に影響しない（コードで確認）。
+
+### 判断
+
+1. `timelapse_append_batch` に必須の引数 `expectedAuthorityInstanceId` を足す。Native は書き込み先として固定した
+   DB の実体の番号と比べ、違えば `TIMELAPSE_APPEND_AUTHORITY_CHANGED` で何も書かない。作品の path は比べない
+   （同じ path の開き直しや復元を区別できない）。
+2. 番号は記録の束縛（`initRecorderForProject`）の時に、既存の `narrative_extraction_capture_workspace_binding`
+   の `authorityInstanceId` を取って持つ。送る時に取り直さない。束縛の途中で一時停止が入っても、取れた番号は
+   持つ（Native が毎回比べるので、古い番号は拒否にしかならない）。
+3. `WORKSPACE_SWITCHING` の拒否は、すべての窓で batch を残す（DR-JF-12 の判断 4 を改める）。timer で送り直さない
+   点は変えない（切替中の再送は拒否が続くだけで、次の記録、厳格な flush、再開で送れる）。
+4. 番号の不一致の拒否では、その batch と後ろに積んだ分を捨て、束縛を無効にして
+   （`invalidateWorkspaceBindingForLifecycle`）、error を返す。厳格な flush の呼び手は、保存できたとは扱わない。
+   記録を再開するのは束縛し直した後。
+5. 番号が取れていない束縛（取得の失敗）も 4 と同じに扱う。残すと、厳格な flush が失敗し続けて作品の切替や
+   終了を止め得る。
+6. 採らない：拒否の後に番号を取り直して同じ batch を送る形（別の DB に書き得る）、投影の `bindingToken` との
+   比較（固定した DB と同じ区間で比べられない）、DB file の識別子（Native の外に出さない値）、専用の内部通信
+   （既存の取得の口で足りる）。
+
+### 信頼境界（脅威モデルの改訂は無い）
+
+- 問 112 で確認した範囲は、追記の内部通信に確かめる引数を足し、別窓でも記録を捨てないこと。新しい command、
+  送信先、保存範囲の拡大、閾値の緩和、authority は無い。schema と hash の鎖に触れない。
+- 引数は renderer が渡す値で、Native の中で比べるだけ。保存しない。偽の値は追記の拒否になる。現在の番号は
+  取得の口で取れるので、比較は利用者の画面の取り違えを防ぐもので、悪意のある renderer への防御ではない。
+- 取得の command は既存の内部の区分のままで、main の区分は変えない。取得は maintenance の gate に今の作品の
+  束縛を尋ねる（作品が替わった時に世代を進める既存の挙動が、記録の束縛の時点でも起こる）。
+
+### owner／lifecycle の matrix（GDX-PRECHECK-001。窓の種類で分けない）
+
+| 状況                                 | batch                      | 束縛           |
+| ------------------------------------ | -------------------------- | -------------- |
+| `WORKSPACE_SWITCHING`、世代が同じ    | 残す                       | そのまま       |
+| 番号の不一致、世代が同じ             | 捨てる（後ろの分も）       | 無効にする     |
+| 応答の前に切替・無効化で世代が進んだ | 戻さない（従来どおり）     | 呼び手が決める |
+| 番号が取れていない                   | 捨てる                     | 無効にする     |
+| 束縛の途中の記録                     | 残し、番号が取れてから送る | —              |
+| 束縛の途中に一時停止、変更なしで再開 | 取れた番号で送る           | そのまま       |
+
+### 残る制限
+
+- 別の窓が作品を開き直すと、ほかの窓は launcher へ移り、まだ送れていない記録は残らない（上の事実の 2 つめ。
+  本 DR の前から）。その挙動を直す時に画面を保つなら、記録の束縛も取り直す必要がある（取り直さないと、次の
+  追記が拒否されて束縛が無効になる）。
+- lifecycle が recovery-required になる場合などに queue が空になる点は、DR-JF-12 のまま。
+
+### 起動時 JS の相殺（同じ PR の別の commit）
+
+この直しで起動時 JS（gzip）が約 630 byte 増え、上限までの余りが約 100 byte になるため、phone の幅でだけ描く
+surface（`MobileWorkspaceSurfaces` と、その下の画面）を `lazy` にした。上限と build の設定は変えていない。
+描くのは `AdaptiveWorkspaceShell` の profile が phone の時だけで、`MobileWorkspaceSurfaces.tsx` の中身は変えない。
+実測（2026-12-06、基点 `aa9def30b`）：基点 1,235,969、相殺の前 1,236,601、相殺の後 1,232,266（上限 1,236,703）。

@@ -12,7 +12,6 @@ import { LayoutShell } from "@/features/layout/LayoutShell";
 import { ZenModeController } from "@/features/editor/ZenModeController";
 import { BackgroundStudioHost } from "@/features/editor/background/BackgroundStudioHost";
 import { AdaptiveWorkspaceShell } from "@/features/layout/adaptive/AdaptiveWorkspaceShell";
-import { ConnectedMobileWorkspaceSurface } from "@/features/layout/adaptive/MobileWorkspaceSurfaces";
 import { EditorWorkspaceDialogs } from "@/features/editor/EditorWorkspaceDialogs";
 import { EditorWorkspaceHeader } from "@/features/editor/EditorWorkspaceHeader";
 import { EditorWorkspaceProviders } from "@/features/editor/EditorWorkspaceProviders";
@@ -20,6 +19,12 @@ import { isWorkLayerAvailable } from "@/features/editor/workLayerAvailability";
 import { WorkLayerSurfaceHost } from "@/features/work-layer/WorkLayerSurfaceHost";
 import { CodexStructureReviewHost } from "@/features/codex/CodexStructureReviewHost";
 
+// 狭い画面（phone の幅）でだけ描くので、起動時には読まない。
+const ConnectedMobileWorkspaceSurface = lazy(() =>
+  import("@/features/layout/adaptive/MobileWorkspaceSurfaces").then(
+    (module) => ({ default: module.ConnectedMobileWorkspaceSurface }),
+  ),
+);
 const ZenAmbientBackdrop = lazy(() =>
   import("@/features/editor/ZenAmbientBackdrop").then((module) => ({
     default: module.ZenAmbientBackdrop,
@@ -178,44 +183,49 @@ export function EditorWorkspaceShell({
                   />
                 }
                 renderMobileSurface={(surface) => (
-                  <ConnectedMobileWorkspaceSurface
-                    surface={surface}
-                    onOpenSettings={() => onOpenSettings("project")}
-                    onOpenAiSettings={() => onOpenSettings("ai")}
-                    onOpenImport={
-                      runtimeCapabilities.localFileImport
-                        ? () => onOpenTransfer("import")
-                        : undefined
-                    }
-                    onOpenExport={
-                      runtimeCapabilities.genericProjectTransfer
-                        ? onToggleExport
-                        : undefined
-                    }
-                    onContinueInGrimodex={
-                      !runtimeCapabilities.genericProjectTransfer &&
-                      runtimeCapabilities.browserDirectAi
-                        ? () => onSetHostedHandoff(true)
-                        : undefined
-                    }
-                    workspaceControls={
-                      <div data-phone-workspace-controls className="grid gap-2">
-                        <WorkspaceMenu
-                          onOpenImport={
-                            runtimeCapabilities.localFileImport
-                              ? () => onOpenTransfer("import")
-                              : undefined
-                          }
-                          onOpenExport={
-                            runtimeCapabilities.genericProjectTransfer
-                              ? () => onOpenTransfer("zip")
-                              : undefined
-                          }
-                          onOpenSnapshot={onOpenSnapshot}
-                        />
-                      </div>
-                    }
-                  />
+                  <Suspense fallback={null}>
+                    <ConnectedMobileWorkspaceSurface
+                      surface={surface}
+                      onOpenSettings={() => onOpenSettings("project")}
+                      onOpenAiSettings={() => onOpenSettings("ai")}
+                      onOpenImport={
+                        runtimeCapabilities.localFileImport
+                          ? () => onOpenTransfer("import")
+                          : undefined
+                      }
+                      onOpenExport={
+                        runtimeCapabilities.genericProjectTransfer
+                          ? onToggleExport
+                          : undefined
+                      }
+                      onContinueInGrimodex={
+                        !runtimeCapabilities.genericProjectTransfer &&
+                        runtimeCapabilities.browserDirectAi
+                          ? () => onSetHostedHandoff(true)
+                          : undefined
+                      }
+                      workspaceControls={
+                        <div
+                          data-phone-workspace-controls
+                          className="grid gap-2"
+                        >
+                          <WorkspaceMenu
+                            onOpenImport={
+                              runtimeCapabilities.localFileImport
+                                ? () => onOpenTransfer("import")
+                                : undefined
+                            }
+                            onOpenExport={
+                              runtimeCapabilities.genericProjectTransfer
+                                ? () => onOpenTransfer("zip")
+                                : undefined
+                            }
+                            onOpenSnapshot={onOpenSnapshot}
+                          />
+                        </div>
+                      }
+                    />
+                  </Suspense>
                 )}
               />
             ) : (

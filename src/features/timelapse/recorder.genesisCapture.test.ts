@@ -7,6 +7,9 @@ const { invokeMock, dbSelectMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   dbSelectMock: vi.fn(),
 }));
+vi.mock("./appendAuthority", () => ({
+  captureAppendAuthority: vi.fn(async () => "1"),
+}));
 
 vi.mock("@/lib/tauri", () => ({ invoke: invokeMock }));
 vi.mock("@/db/client", () => ({
@@ -93,7 +96,10 @@ async function initRecorderForProject(projectId: string): Promise<boolean> {
       openRevision: 1,
     });
   }
-  return initRecorderForProjectImpl(projectId);
+  return initRecorderForProjectImpl(
+    projectId,
+    "/workspace/recorder-genesis-test.gdx",
+  );
 }
 
 beforeEach(async () => {
