@@ -24,7 +24,7 @@ use grimodex_db::revision_writes::{self, ProjectSnapshotWriteRefusal, RevisionWr
 use grimodex_db::state::{active_workspace_snapshot, with_db_state};
 use grimodex_db::{AppError, Database};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::convert::normalize_integer_numbers;
@@ -144,11 +144,21 @@ pub(crate) fn chat_message_metadata_record(
     payload: Value,
     caller_identity: Option<String>,
 ) -> Result<String, AppError> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Request {
+        Patch(chat_typed_writes::RecordMessageMetadataRequest),
+        ResumeMark(chat_typed_writes::ResumeMarkRequest),
+    }
+
     run_chat_writer(
         state,
         payload,
         caller_identity,
-        chat_typed_writes::record_message_metadata,
+        |db, request| match request {
+            Request::Patch(request) => chat_typed_writes::record_message_metadata(db, request),
+            Request::ResumeMark(request) => chat_typed_writes::record_resume_mark(db, request),
+        },
     )
 }
 

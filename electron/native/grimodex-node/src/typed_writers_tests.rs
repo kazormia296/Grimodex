@@ -75,7 +75,9 @@ impl Rig {
                      INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order, version)
                        VALUES ('scene-1', 'p1', 'scene', 'Scene', 'a0', 0);
                      INSERT INTO chat_sessions (id, project_id, title) VALUES ('s1', 'p1', 'First'), ('s2', 'p1', 'Second');
-                     INSERT INTO chat_messages (id, session_id, role, content) VALUES ('m1', 's1', 'user', 'q');
+                     INSERT INTO chat_messages (id, session_id, role, content, metadata)
+                       VALUES ('m1', 's1', 'user', 'q', NULL),
+                              ('m2', 's1', 'assistant', 'a', '{\"stop_reason\":\"approval_timeout\"}');
                      INSERT INTO project_snapshots (id, project_id, name) VALUES ('snap-1', 'p1', 'S');",
                 )?;
                 Ok(())
@@ -156,7 +158,7 @@ impl Rig {
             self.backend
                 .chat_message_metadata_record(
                     self.cw(serde_json::json!({ "messageId": "m1", "patch": { "insertedToEditor": true } })),
-                    identity,
+                    identity.clone(),
                 )
                 .await
                 .unwrap_err(),
@@ -165,7 +167,40 @@ impl Rig {
             assert!(refusal.reason.contains(MARKER), "{}", refusal.reason);
             assert!(refusal.reason.contains(QUIESCENCE), "{}", refusal.reason);
         }
+        for kind in ["beginResume", "clearResuming"] {
+            let refusal = self
+                .backend
+                .chat_message_metadata_record(
+                    self.cw(
+                        serde_json::json!({"kind": kind, "sessionId": "s1", "messageId": "m2"}),
+                    ),
+                    identity.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert!(refusal.reason.contains(MARKER), "{}", refusal.reason);
+            assert!(refusal.reason.contains(QUIESCENCE), "{}", refusal.reason);
+        }
+        assert_eq!(
+            self.resume_metadata(),
+            r#"{"stop_reason":"approval_timeout"}"#
+        );
         assert_eq!(self.rows(), before, "a refused CW call writes nothing");
+    }
+
+    fn resume_metadata(&self) -> String {
+        active_workspace_snapshot(&self.state().ws)
+            .unwrap()
+            .authority
+            .db()
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT metadata FROM chat_messages WHERE id = 'm2'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap()
     }
 
     /// M and T keep writing (they do not take the caller admission).
@@ -200,6 +235,48 @@ impl Rig {
         .unwrap();
         assert_eq!(pruned["deleted"], 0);
     }
+}
+
+#[tokio::test]
+async fn resume_marks_require_a_closed_native_payload() {
+    let rig = Rig::new("resume-marks", None).await;
+    for extra in [
+        serde_json::json!({"kind": "replace", "sessionId": "s1", "messageId": "m2"}),
+        serde_json::json!({"kind": null, "sessionId": "s1", "messageId": "m2"}),
+        serde_json::json!({"kind": "beginResume", "sessionId": "s1", "messageId": "m2", "patch": {"insertedToEditor": true}}),
+        serde_json::json!({"kind": "clearResuming", "sessionId": "s1", "messageId": "m2", "resuming": false}),
+        serde_json::json!({"kind": "beginResume", "messageId": "m2"}),
+        serde_json::json!({"kind": "beginResume", "sessionId": 1, "messageId": "m2"}),
+        serde_json::json!({"kind": "beginResume", "sessionId": "" , "messageId": "m2"}),
+        serde_json::json!({"kind": "beginResume", "sessionId": "s1", "messageId": "😀".repeat(129)}),
+    ] {
+        let error = rig
+            .backend
+            .chat_message_metadata_record(rig.cw(extra), None)
+            .await
+            .unwrap_err();
+        assert!(
+            error.reason.contains("CHAT_WRITE_REFUSED:invalid-request"),
+            "{}",
+            error.reason
+        );
+    }
+    assert_eq!(
+        rig.resume_metadata(),
+        r#"{"stop_reason":"approval_timeout"}"#
+    );
+    for kind in ["beginResume", "clearResuming"] {
+        let result = rig
+            .backend
+            .chat_message_metadata_record(
+                rig.cw(serde_json::json!({"kind": kind, "sessionId": "s1", "messageId": "m2"})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, r#"{"updated":1}"#);
+    }
+    assert_eq!(rig.resume_metadata(), "{}");
 }
 
 // Stage 4 persisted, stage 5 not yet confirmed (an activation in flight from

@@ -369,7 +369,7 @@ export declare class Backend {
   chatProjectHistoryClear(payload: any, callerIdentity?: string | undefined | null): Promise<string>
   /** DA-2b CW: the manual rename (title, title_manual, updated_at only). */
   chatSessionRename(payload: any, callerIdentity?: string | undefined | null): Promise<string>
-  /** DA-2b CW: the extraction / insertion record (three metadata keys only). */
+  /** DA-2b CW の抽出・挿入記録と、DR-INT-A2M-1 の再開印の遷移。 */
   chatMessageMetadataRecord(payload: any, callerIdentity?: string | undefined | null): Promise<string>
   /**
    * DA-2b M (DR-DA2-51): record a content version unless the latest one
