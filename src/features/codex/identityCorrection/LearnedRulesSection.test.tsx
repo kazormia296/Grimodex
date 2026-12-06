@@ -429,9 +429,21 @@ describe("LearnedRulesSection", () => {
     expect(mocks.stored).toEqual([]);
   });
 
+  it("覚えるの失敗の控えは、追跡タブには出さない（確認画面に出す）", async () => {
+    useReapplyLedgerStore.setState({
+      pending: { "project-1": [{ id: "learned-rev-1", kind: "learn" }] },
+    });
+    mocks.list.mockResolvedValue([]);
+    const { container } = render(
+      <LearnedRulesSection projectId="project-1" entryId="entry-9" />,
+    );
+    await waitFor(() => expect(mocks.list).toHaveBeenCalled());
+    expect(container).toBeEmptyDOMElement();
+  });
+
   it("別の作品の控えは出さない", async () => {
     useReapplyLedgerStore.setState({
-      pending: { "project-2": ["retired-rev-9"] },
+      pending: { "project-2": [{ id: "retired-rev-9", kind: "retire" }] },
     });
     mocks.list.mockResolvedValue([]);
     const { container } = render(

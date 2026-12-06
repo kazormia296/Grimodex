@@ -28,7 +28,7 @@ describe("reapplyLedgerStore", () => {
     await Promise.all([state().hydrate("p1"), state().hydrate("p1")]);
     await state().hydrate("p1");
     expect(mocks.list).toHaveBeenCalledTimes(1);
-    expect(state().pending.p1).toEqual(["rev-1"]);
+    expect(state().pending.p1).toEqual([{ id: "rev-1", kind: "retire" }]);
   });
 
   it("読む間に足された ID を消さず、同じ ID は 1 つにする", async () => {
@@ -39,10 +39,13 @@ describe("reapplyLedgerStore", () => {
       }),
     );
     const hydrating = state().hydrate("p1");
-    await state().add("p1", "rev-new");
+    await state().add("p1", "rev-new", "retire");
     resolveList(["rev-old", "rev-new"]);
     await hydrating;
-    expect(state().pending.p1).toEqual(["rev-old", "rev-new"]);
+    expect(state().pending.p1).toEqual([
+      { id: "rev-old", kind: "retire" },
+      { id: "rev-new", kind: "retire" },
+    ]);
   });
 
   it("読めなくても空として続ける", async () => {
@@ -54,10 +57,26 @@ describe("reapplyLedgerStore", () => {
   it("作品設定に書けなくても、このアプリの間は覚えている", async () => {
     mocks.add.mockRejectedValue(new Error("disk"));
     mocks.remove.mockRejectedValue(new Error("disk"));
-    await state().add("p1", "rev-1");
-    expect(state().pending.p1).toEqual(["rev-1"]);
+    await state().add("p1", "rev-1", "retire");
+    expect(state().pending.p1).toEqual([{ id: "rev-1", kind: "retire" }]);
     await state().remove("p1", "rev-1");
     expect(state().pending.p1).toEqual([]);
+  });
+
+  it("覚えるの分は作品設定に書かず（アプリの間だけ覚える）、消す時も作品設定に触らない", async () => {
+    await state().add("p1", "rev-learn", "learn");
+    expect(state().pending.p1).toEqual([{ id: "rev-learn", kind: "learn" }]);
+    expect(mocks.add).not.toHaveBeenCalled();
+    await state().remove("p1", "rev-learn");
+    expect(state().pending.p1).toEqual([]);
+    expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it("撤回と覚えるが混ざっても、撤回の分だけを作品設定に書く", async () => {
+    await state().add("p1", "rev-retire", "retire");
+    await state().add("p1", "rev-learn", "learn");
+    expect(mocks.add).toHaveBeenCalledTimes(1);
+    expect(mocks.add).toHaveBeenCalledWith("p1", "rev-retire");
   });
 
   it("実行中の印は作品ごとで、別の作品に影響しない", () => {
