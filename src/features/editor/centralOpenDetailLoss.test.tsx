@@ -1430,7 +1430,7 @@ describe(
       await expectDetailKept(detail, d);
     });
 
-    it("分割の 2 面目を openInSecondaryGroup で開いて失敗した時は、そのタブを閉じる（面は残る）", async () => {
+    it("別の項目を右へ移す時に詳細欄の保存が失敗したら、そのタブを閉じる（面は残る）", async () => {
       const d = seed();
       const detail = await openDetail(d.a);
       act(() =>
@@ -1444,10 +1444,14 @@ describe(
       await waitTab(left, "other.");
       await type(bodyEditor(detail), "[D]");
       h.failBody = true;
-      await openAndFail(() => tabs().openInSecondaryGroup(d.a));
+      await openAndFail(() => {
+        tabs().openInSecondaryGroup(d.a);
+        expect(primary()).toEqual({ ids: [d.b], active: d.b });
+        expect(secondary()).toEqual({ ids: [d.a], active: d.a });
+      });
       expect(secondary()).toEqual({ ids: [], active: null });
       expect(tabs().secondaryGroupOpen).toBe(true);
-      expect(primary()).toEqual({ ids: [d.a, d.b], active: d.b });
+      expect(primary()).toEqual({ ids: [d.b], active: d.b });
       await waitTab(left, "other.");
       expect(centerNotices()).toHaveLength(1);
       await expectDetailKept(detail, d);
