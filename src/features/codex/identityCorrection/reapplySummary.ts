@@ -44,3 +44,36 @@ export function summarizeReapply(
     notFixed: rows.filter((row) => row.count > 0),
   };
 }
+
+/**
+ * 複数の撤回をまとめて当て直した時の知らせを 1 つにする（直した件数と、理由ごとの件数を足す）。
+ * 理由の並びは単独の時と同じ（`summarizeReapply` の順）。
+ */
+export function mergeReapplySummaries(
+  summaries: readonly ReapplySummary[],
+): ReapplySummary {
+  const order: readonly NotFixedReason[] = [
+    "approved",
+    "held",
+    "authorEdited",
+    "stale",
+    "relatedDecided",
+    "conflict",
+    "unavailable",
+  ];
+  const totals = new Map<NotFixedReason, number>();
+  let fixed = 0;
+  for (const summary of summaries) {
+    fixed += summary.fixed;
+    for (const { reason, count } of summary.notFixed) {
+      totals.set(reason, (totals.get(reason) ?? 0) + count);
+    }
+  }
+  return {
+    fixed,
+    notFixed: order.flatMap((reason) => {
+      const count = totals.get(reason) ?? 0;
+      return count > 0 ? [{ reason, count }] : [];
+    }),
+  };
+}

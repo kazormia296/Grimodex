@@ -13,11 +13,14 @@ import {
 } from "../identityCorrectionApi";
 import { mustLinkRulesForEntry } from "./currentRules";
 import "./learnedRulesTranslations";
-import { summarizeReapply, type ReapplySummary } from "./reapplySummary";
+import { useReapplyLedgerStore } from "./reapplyLedgerStore";
+import {
+  mergeReapplySummaries,
+  summarizeReapply,
+  type ReapplySummary,
+} from "./reapplySummary";
 
-type Notice =
-  | { readonly kind: "done"; readonly summary: ReapplySummary }
-  | { readonly kind: "failed"; readonly revisionId: string };
+const NO_PENDING: readonly string[] = [];
 
 export interface LearnedRulesSectionProps {
   readonly projectId: string;
@@ -27,7 +30,8 @@ export interface LearnedRulesSectionProps {
 /**
  * Codex 項目の詳細（追跡タブ）の、覚えた規則の一覧と［撤回］。撤回の前に確認を挟み、撤回の
  * 直後に確認待ちの提案を当て直して、結果を理由ごとに知らせる。当て直しが失敗しても規則は
- * 撤回済みなので、［もう一度反映する］で同じ引数で呼び直せる。
+ * 撤回済みなので、反映できていない撤回の ID を作品設定に控え（アプリを閉じても残る）、
+ * ［もう一度反映する］で全部まとめて呼び直せる。実行中は、タブを離れて戻っても表示が続く。
  */
 export default function LearnedRulesSection({
   projectId,
@@ -35,11 +39,15 @@ export default function LearnedRulesSection({
 }: LearnedRulesSectionProps) {
   const { t } = useTranslation();
   const scenes = useTreeStore((state) => state.scenes);
+  const treeProjectId = useTreeStore((state) => state.hydratedProjectId);
   const [rules, setRules] = useState<IdentityCorrectionRuleRevisionRow[]>([]);
   const [confirming, setConfirming] =
     useState<IdentityCorrectionRuleRevisionRow | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<Notice | null>(null);
+  const [done, setDone] = useState<ReapplySummary | null>(null);
+  const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
+  const pending = useReapplyLedgerStore(
+    (state) => state.pending[projectId] ?? NO_PENDING,
+  );
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -60,24 +68,46 @@ export default function LearnedRulesSection({
     void load();
   }, [load]);
 
-  const reapply = useCallback(
-    async (revisionId: string) => {
-      setBusy(true);
+  // 反映できていない撤回の控えを、作品設定から 1 回だけ読む。
+  useEffect(() => {
+    void useReapplyLedgerStore.getState().hydrate(projectId);
+  }, [projectId]);
+  // 当て直しが終わったら（別のタブで動いていた分も）一覧を読み直す。
+  const wasBusy = useRef(false);
+  useEffect(() => {
+    if (wasBusy.current && !busy) void load();
+    wasBusy.current = busy;
+  }, [busy, load]);
+
+  /** 渡した版の当て直しを 1 本ずつ行う。成功した版は控えから消し、失敗した版は残す。 */
+  const reapplyAll = useCallback(
+    async (revisionIds: readonly string[]) => {
+      const ledger = useReapplyLedgerStore.getState();
+      ledger.setBusy(projectId, true);
+      setDone(null);
+      const summaries: ReapplySummary[] = [];
+      let failed = false;
       try {
-        const result = await reapplyIdentityCorrectionRule(
-          projectId,
-          revisionId,
-        );
-        if (mounted.current) {
-          setNotice({ kind: "done", summary: summarizeReapply(result.counts) });
+        for (const revisionId of revisionIds) {
+          try {
+            const result = await reapplyIdentityCorrectionRule(
+              projectId,
+              revisionId,
+            );
+            summaries.push(summarizeReapply(result.counts));
+            await ledger.remove(projectId, revisionId);
+          } catch {
+            failed = true;
+          }
         }
-      } catch {
-        if (mounted.current) setNotice({ kind: "failed", revisionId });
       } finally {
         // 開いたままの確認画面の控えは、成功しても失敗しても捨てる。捨てないと、撤回した結び先の
         // ままの提案を承認できてしまう（次に開く時に読み直される）。
         useCodexStructureExtractionStore.getState().clearProjection();
-        if (mounted.current) setBusy(false);
+        ledger.setBusy(projectId, false);
+      }
+      if (!failed && mounted.current) {
+        setDone(mergeReapplySummaries(summaries));
       }
     },
     [projectId],
@@ -86,8 +116,10 @@ export default function LearnedRulesSection({
   const retire = useCallback(
     async (rule: IdentityCorrectionRuleRevisionRow) => {
       setConfirming(null);
-      setBusy(true);
-      setNotice(null);
+      const ledger = useReapplyLedgerStore.getState();
+      if (ledger.busy[projectId]) return;
+      ledger.setBusy(projectId, true);
+      setDone(null);
       let retiredId: string;
       try {
         retiredId = (await retireIdentityCorrectionRule(projectId, rule.id)).id;
@@ -96,29 +128,30 @@ export default function LearnedRulesSection({
         // 時間切れなどで結果が分からないまま、Native 側では撤回が成立していることがある。
         // その時に古い控えが残らないよう、失敗でも捨てる。
         useCodexStructureExtractionStore.getState().clearProjection();
-        if (mounted.current) setBusy(false);
-        void load();
+        ledger.setBusy(projectId, false);
         return;
       }
-      void load();
-      await reapply(retiredId);
+      // 当て直しの前に控える（途中でアプリが閉じても、次に開いた時に呼び直せる）。
+      await ledger.add(projectId, retiredId);
+      await reapplyAll([retiredId]);
     },
-    [load, projectId, reapply, t],
+    [projectId, reapplyAll, t],
   );
 
   const sceneLabel = (rule: IdentityCorrectionRuleRevisionRow): string => {
     if (rule.scope_kind !== "exact") return t("codex.learnedRules.scopeAny");
-    const title = scenes.find(
-      (scene) => scene.id === rule.scope_scene_id,
-    )?.title;
+    const scene = scenes.find((item) => item.id === rule.scope_scene_id);
+    // 木を読み込んだ作品に無い場面は、題が空の場面と分けて出す（規則そのものは撤回できる）。
+    if (!scene && treeProjectId === projectId) {
+      return t("codex.learnedRules.scopeSceneMissing");
+    }
     return t("codex.learnedRules.scopeScene", {
-      scene: title || t("common.untitled"),
+      scene: scene?.title || t("common.untitled"),
     });
   };
 
-  if (rules.length === 0 && !notice) return null;
-  // 反映の失敗の知らせが出ている間は、別の規則を撤回しない（知らせと［もう一度反映する］が消えるため）。
-  const retireDisabled = busy || notice?.kind === "failed";
+  const showFailed = !busy && pending.length > 0;
+  if (rules.length === 0 && !done && !busy && !showFailed) return null;
 
   return (
     <section
@@ -146,7 +179,7 @@ export default function LearnedRulesSection({
               <button
                 type="button"
                 className="shrink-0 rounded px-1.5 py-0.5 text-destructive hover:bg-destructive/10 disabled:opacity-40"
-                disabled={retireDisabled}
+                disabled={busy}
                 onClick={() => setConfirming(rule)}
               >
                 {t("codex.learnedRules.retire")}
@@ -155,20 +188,29 @@ export default function LearnedRulesSection({
           ))}
         </ul>
       )}
-      {notice?.kind === "done" && (
+      {busy && (
+        <p
+          role="status"
+          className="rounded border border-border px-2 py-1.5 text-xs text-muted-foreground"
+          data-testid="codex-learned-rules-busy"
+        >
+          {t("codex.learnedRules.busy")}
+        </p>
+      )}
+      {!busy && done && (
         <div
           role="status"
           className="space-y-1 rounded border border-border px-2 py-1.5 text-xs"
           data-testid="codex-learned-rules-done"
         >
-          <p>{t("codex.learnedRules.done", { count: notice.summary.fixed })}</p>
-          {notice.summary.notFixed.length > 0 && (
+          <p>{t("codex.learnedRules.done", { count: done.fixed })}</p>
+          {done.notFixed.length > 0 && (
             <div>
               <p className="text-muted-foreground">
                 {t("codex.learnedRules.notFixedTitle")}
               </p>
               <ul>
-                {notice.summary.notFixed.map(({ reason, count }) => (
+                {done.notFixed.map(({ reason, count }) => (
                   <li
                     key={reason}
                     className="flex justify-between gap-2"
@@ -183,7 +225,7 @@ export default function LearnedRulesSection({
           )}
         </div>
       )}
-      {notice?.kind === "failed" && (
+      {showFailed && (
         <div
           role="alert"
           className="flex items-center justify-between gap-2 rounded border border-border px-2 py-1.5 text-xs"
@@ -194,7 +236,7 @@ export default function LearnedRulesSection({
             type="button"
             className="shrink-0 rounded px-1.5 py-0.5 text-primary hover:bg-primary/10 disabled:opacity-40"
             disabled={busy}
-            onClick={() => void reapply(notice.revisionId)}
+            onClick={() => void reapplyAll(pending)}
           >
             {t("codex.learnedRules.retry")}
           </button>

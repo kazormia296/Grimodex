@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { summarizeReapply } from "./reapplySummary";
+import { mergeReapplySummaries, summarizeReapply } from "./reapplySummary";
 
 const ZERO = {
   bound: 0,
@@ -58,5 +58,36 @@ describe("summarizeReapply", () => {
         { reason: "unavailable", count: 2 },
       ],
     });
+  });
+});
+
+describe("mergeReapplySummaries", () => {
+  it("直した件数と、理由ごとの件数を足し、理由の並びは単独の時と同じにする", () => {
+    const first = summarizeReapply({
+      ...ZERO,
+      bound: 1,
+      stale: 2,
+      approved: 1,
+    });
+    const second = summarizeReapply({
+      ...ZERO,
+      restored: 2,
+      approved: 2,
+      unsupported: 1,
+    });
+    expect(mergeReapplySummaries([first, second])).toEqual({
+      fixed: 3,
+      notFixed: [
+        { reason: "approved", count: 3 },
+        { reason: "stale", count: 2 },
+        { reason: "unavailable", count: 1 },
+      ],
+    });
+  });
+
+  it("1 件だけならそのまま、0 件なら何も直さず理由も無い", () => {
+    const only = summarizeReapply({ ...ZERO, bound: 2 });
+    expect(mergeReapplySummaries([only])).toEqual(only);
+    expect(mergeReapplySummaries([])).toEqual({ fixed: 0, notFixed: [] });
   });
 });

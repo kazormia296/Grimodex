@@ -12,6 +12,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
         rule: "「{{surface}}」→ この項目",
         scopeAny: "作品全体",
         scopeScene: "{{scene}}だけ",
+        scopeSceneMissing: "見つからない場面だけ",
         retire: "撤回",
         confirmTitle: "この規則を撤回しますか？",
         confirmBody:
@@ -29,6 +30,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
           conflict: "規則どうしが食い違う／場面で分かれる",
           unavailable: "直せない",
         },
+        busy: "確認待ちの結び先を直しています",
         failed: "撤回しましたが、確認待ちへの反映に失敗しました",
         retry: "もう一度反映する",
       },
@@ -41,6 +43,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
         rule: "“{{surface}}” → this entry",
         scopeAny: "Whole project",
         scopeScene: "{{scene}} only",
+        scopeSceneMissing: "Scene not found only",
         retire: "Retract",
         confirmTitle: "Retract this rule?",
         confirmBody:
@@ -59,6 +62,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
           conflict: "Rules conflict / split by scene",
           unavailable: "Cannot be re-bound",
         },
+        busy: "Re-binding the proposals waiting for review",
         failed:
           "Retracted, but updating the proposals waiting for review failed",
         retry: "Update again",
