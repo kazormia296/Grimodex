@@ -1454,7 +1454,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(ruled!.entry).toBe("csx-rebind-a");
     expect(ruled!.bound).toBe(true);
 
-    // 例外の規則だけ作る（当て直さない）。今の確認待ちは Native から読み直しても変わらない。
+    // 例外の規則だけを作り、当て直しは呼ばない。確認待ちの提案は、Native から読み直しても同じ結び先のまま。
     const sceneId = scenesOf(target)[1]!;
     await createIdentityCorrectionRule(projectId, {
       kind: "must-link-surface",
