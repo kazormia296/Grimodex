@@ -1155,6 +1155,7 @@ export interface RedecideStatus {
 
 export interface SceneProposalItem extends RedecideStatus {
   readonly proposalId: string;
+  readonly runId: string;
   /** The proposal's current revision. */
   readonly revisionId: string;
   readonly title: string | null;
