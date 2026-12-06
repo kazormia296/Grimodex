@@ -113,7 +113,7 @@ export function formatAgentLoopToolResult(
   tokenBudget: number,
   countTokens: (content: string) => number,
 ): ToolResultCut {
-  const { toolCallId, error, summary, tokensUsed } = result;
+  const { toolCallId, error, summary, tokensUsed, exposure } = result;
   // not-found 系は content:null + summary に理由を載せて返ってくる。
   // JSON.stringify(null) の literal "null" を LLM に渡さず summary を会話へ
   // 格上げする（summary も空なら明示の not-found メッセージ）。
@@ -144,6 +144,7 @@ export function formatAgentLoopToolResult(
     ...(!error && result.sourceBasis?.length
       ? { basis: result.sourceBasis as ToolResultCut["basis"] }
       : {}),
+    ...(!error && exposure !== undefined ? { exposure } : {}),
   };
 }
 

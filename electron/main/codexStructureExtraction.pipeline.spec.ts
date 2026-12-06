@@ -1649,6 +1649,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         revisionId: string | null;
         displayTitle: string;
         status: string;
+        learnedRuleChanged?: boolean;
         proposal: {
           payload: {
             narrativeEntityId: string;
@@ -1671,9 +1672,11 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
           ? api.resolveCodexEntitySourceKey(binding.entityRef, restored.catalog)
           : undefined;
       return {
+        proposalId: proposal.proposalId,
         binding: binding.kind,
         target: labelForTarget(sourceKey),
         status: proposal.status,
+        learnedRuleChanged: proposal.learnedRuleChanged === true,
         evidenceScenes: [
           ...new Set(
             proposal.evidence.map(
@@ -1722,10 +1725,15 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
                 ({ proposalId }: { proposalId: string }) =>
                   proposalId === proposal.proposalId,
               );
-        approvalResults.push({ kind, result: updated?.status ?? "accepted" });
+        approvalResults.push({
+          kind,
+          proposalId: proposal.proposalId,
+          result: updated?.status ?? "accepted",
+        });
       } catch (error) {
         approvalResults.push({
           kind,
+          proposalId: proposal.proposalId,
           result: error instanceof Error ? error.message : String(error),
         });
       }
@@ -1845,12 +1853,14 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
           target: "existing",
           status: "unreviewed",
           evidenceScenes: ["scene-1"],
+          learnedRuleChanged: false,
         },
         {
           binding: "bind-existing",
           target: "existing",
           status: "unreviewed",
           evidenceScenes: ["scene-2", "scene-3"],
+          learnedRuleChanged: false,
         },
       ],
       approvals: [
@@ -1866,7 +1876,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     });
   });
 
-  it("場面の規則を撤回して当て直すと新規作成が 2 件並び、同じ名前の項目が 2 つできる", async () => {
+  it("場面の規則を撤回して当て直すと新規作成が 2 件並び、戻した方だけ承認できず、同じ名前の項目は 1 つになる", async () => {
     const outcome = await collectRuleRetirementOutcome(false, true);
     expect(outcome).toMatchObject({
       bindingWithoutRules: "create-new",
@@ -1876,25 +1886,47 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
           target: null,
           status: "unreviewed",
           evidenceScenes: ["scene-2"],
+          learnedRuleChanged: true,
         },
         {
           binding: "create-new",
           target: null,
           status: "unreviewed",
           evidenceScenes: ["scene-copy"],
+          learnedRuleChanged: false,
         },
       ],
-      approvals: [
-        { kind: "entity", result: "approved" },
-        { kind: "entity", result: "approved" },
-      ],
       relatedProposalCount: 0,
-      apply: { ok: true, count: 2 },
-      entriesAdded: 2,
+      apply: { ok: true, count: 1 },
+      entriesAdded: 1,
       relationsAdded: 0,
-      sameNameEntryCount: 2,
+      sameNameEntryCount: 1,
       proposalsAfterReextract: 1,
     });
+    // 印が付いた提案だけ承認が拒まれ、もう片方は承認できる。
+    const proposals = outcome.proposals as {
+      proposalId: string;
+      learnedRuleChanged: boolean;
+    }[];
+    const approvals = new Map(
+      (outcome.approvals as { proposalId: string; result: string }[]).map(
+        (approval) => [approval.proposalId, approval.result],
+      ),
+    );
+    expect(
+      proposals.map((proposal) => [
+        proposal.learnedRuleChanged,
+        approvals.get(proposal.proposalId),
+      ]),
+    ).toEqual([
+      [
+        true,
+        expect.stringContaining(
+          "覚えた規則が変わっています。もう一度解析してください",
+        ),
+      ],
+      [false, "approved"],
+    ]);
   });
 
   it("全体の規則を残して場面の規則を撤回すると、規則の項目への提案が 2 件並ぶ", async () => {
@@ -1907,12 +1939,14 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
           target: "A",
           status: "unreviewed",
           evidenceScenes: ["scene-1"],
+          learnedRuleChanged: false,
         },
         {
           binding: "bind-existing",
           target: "A",
           status: "unreviewed",
           evidenceScenes: ["scene-2", "scene-3"],
+          learnedRuleChanged: false,
         },
       ],
       approvals: [
@@ -1938,12 +1972,14 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
           target: "A",
           status: "unreviewed",
           evidenceScenes: ["rel-2"],
+          learnedRuleChanged: false,
         },
         {
           binding: "bind-existing",
           target: "A",
           status: "unreviewed",
           evidenceScenes: ["scene-1", "scene-2", "scene-3", "rel-1"],
+          learnedRuleChanged: false,
         },
       ],
       approvals: [
@@ -2115,6 +2151,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       applicability: string;
       evidence: { method: string; blocked: boolean }[];
       proposal: { payload: { binding: { kind: string; entityRef?: string } } };
+      learnedRuleChanged?: boolean;
     };
     const target = (live.proposals as Proposal[]).find(
       (proposal) =>
@@ -2152,6 +2189,26 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       unsupported: 0,
     });
     const targetName = existingEntry.name;
+    const { narrativeExtractionGetRunReviewBundle } = await renderer(
+      "@/application/narrative-extraction/nativeApi",
+    );
+    const identityFlags = async (runId: string) => {
+      const bundle = await narrativeExtractionGetRunReviewBundle({
+        runId,
+        projectId,
+      });
+      const row = (
+        bundle.proposals as {
+          proposalId: string;
+          identityRuleBound?: boolean;
+          identityRuleChanged?: boolean;
+        }[]
+      ).find((proposal) => proposal.proposalId === target.proposalId);
+      return {
+        bound: row?.identityRuleBound,
+        changed: row?.identityRuleChanged,
+      };
+    };
     expect(JSON.stringify(bound.counts)).not.toContain(target.displayTitle);
     expect(JSON.stringify(bound.counts)).not.toContain(targetName);
 
@@ -2173,8 +2230,51 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         boundReview.catalog,
       ),
     ).toBe(existingEntry.sourceKey);
+    expect(await identityFlags(boundReview.runId)).toEqual({
+      bound: true,
+      changed: false,
+    });
+    expect(boundProposal.learnedRuleChanged).toBeUndefined();
 
     const retired = await retireIdentityCorrectionRule(projectId, rule.id);
+    // 撤回して当て直す前：覚えた規則が変わった印が付き、承認できない。
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const staleReview = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    expect(await identityFlags(staleReview.runId)).toEqual({
+      bound: true,
+      changed: true,
+    });
+    expect(
+      (staleReview.proposals as Proposal[]).find(
+        (proposal) => proposal.proposalId === target.proposalId,
+      )!.learnedRuleChanged,
+    ).toBe(true);
+    useCodexStructureExtractionStore.getState().setProjection(staleReview);
+    await expect(
+      api.decideCodexStructureProposal({
+        proposalId: target.proposalId,
+        status: "approved",
+        kind: "entity",
+        entries: entries.map(
+          (entry: {
+            id: string;
+            version: number;
+            aliases: string | null;
+            type: string;
+          }) => ({
+            id: entry.id,
+            version: entry.version,
+            aliases: entry.aliases,
+            type: entry.type,
+          }),
+        ),
+      }),
+    ).rejects.toThrow("覚えた規則が変わっています。もう一度解析してください");
     const restored = await reapplyIdentityCorrectionRule(projectId, retired.id);
     expect(restored.counts).toEqual({
       bound: 0,
@@ -2205,6 +2305,11 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     )!;
     expect(restoredProposal.status).toBe("unreviewed");
     expect(restoredProposal.proposal.payload.binding).toEqual(originalBinding);
+    expect(await identityFlags(restoredReview.runId)).toEqual({
+      bound: false,
+      changed: false,
+    });
+    expect(restoredProposal.learnedRuleChanged).toBeUndefined();
 
     // 当て直しの版が 2 つ積まれた提案も読める。規則の版の差は直しに数えない。
     useCodexStructureExtractionStore.getState().setProjection(restoredReview);

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
 import type { ChatIrUsedIds } from "@/features/chat/agent/chatTurnToolScope";
+import { formatAgentLoopToolResult } from "@/features/chat/agent/agentLoopResume";
 import {
   ALREADY_INJECTED_CODEX_ENTRY_SUMMARY,
   alreadyInjectedCodexEntryContent,
@@ -256,15 +257,33 @@ describe("createGuardedExecuteTool", () => {
     expect(s.executeTool).not.toHaveBeenCalled();
   });
 
-  it("short-circuits an entry that is already injected", async () => {
-    const s = setup();
-    const out = await s.guarded("get_codex_entry", "t1", { id: "injected-1" });
-    // Main's Mastra path answers from the shared helper; this file keeps its own literals
-    // so the startup graph does not grow. Hold the two together here.
-    expect(out.content).toEqual(alreadyInjectedCodexEntryContent("injected-1"));
-    expect(out.summary).toBe(ALREADY_INJECTED_CODEX_ENTRY_SUMMARY);
-    expect(s.executeTool).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    "注入済みの結果は通知が有効なときだけ空の露出を載せる（%s）",
+    async (notify) => {
+      gate.notify = notify;
+      try {
+        const s = setup();
+        const out = await s.guarded("get_codex_entry", "t1", {
+          id: "injected-1",
+        });
+        // Main の Mastra の応答と同じ本文に揃える。
+        expect(out.content).toEqual(
+          alreadyInjectedCodexEntryContent("injected-1"),
+        );
+        expect(out.summary).toBe(ALREADY_INJECTED_CODEX_ENTRY_SUMMARY);
+        expect(s.executeTool).not.toHaveBeenCalled();
+        const cut = formatAgentLoopToolResult(
+          out,
+          20_000,
+          (text) => text.length,
+        );
+        if (notify) expect(cut.exposure).toEqual([]);
+        else expect(cut).not.toHaveProperty("exposure");
+      } finally {
+        gate.notify = false;
+      }
+    },
+  );
 
   it("runs beforeExecute only for a call that reaches executeTool, right before it (#940)", async () => {
     const s = setup();
