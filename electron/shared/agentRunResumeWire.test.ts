@@ -111,6 +111,98 @@ it("読み取りの operationId と再開以外の requestId を拒む", () => {
   ).toBeUndefined();
 });
 
+it("再開の入力では resumeKind を拒む", () => {
+  expect(
+    parseAgentRunResumeRequest("agent_run_resume", {
+      ...resume,
+      resumeKind: "batch_resume",
+    }),
+  ).toBeUndefined();
+});
+
+describe("中断状態の resumeKind", () => {
+  const status = {
+    status: "found",
+    runId: "run",
+    version: 0,
+    runStatus: "interrupted",
+    phase: "resumable",
+    waitingFor: null,
+    resumable: true,
+    contentAvailable: true,
+    savedPendingDiscard: false,
+    userMessageComplete: false,
+    reason: null,
+  };
+  const notResumable = { phase: "not_resumable", resumable: false };
+
+  it.each([
+    ["応答前", { resumeKind: "before_response" }, true],
+    [
+      "応答前・承認待ち",
+      { resumeKind: "before_response", waitingFor: "approval" },
+      false,
+    ],
+    [
+      "応答前・本文なし",
+      { resumeKind: "before_response", contentAvailable: false },
+      false,
+    ],
+    ["バッチ再開", { resumeKind: "batch_resume" }, true],
+    [
+      "バッチ再開・承認待ち",
+      { resumeKind: "batch_resume", waitingFor: "approval" },
+      true,
+    ],
+    [
+      "バッチ再開・質問待ち",
+      { resumeKind: "batch_resume", waitingFor: "user_question" },
+      false,
+    ],
+    [
+      "バッチ再開・本文なし",
+      { resumeKind: "batch_resume", contentAvailable: false },
+      false,
+    ],
+    ["再開不可", { ...notResumable, resumeKind: null }, true],
+    [
+      "再開不可・承認待ち",
+      { ...notResumable, resumeKind: null, waitingFor: "approval" },
+      true,
+    ],
+    [
+      "再開不可・質問待ち",
+      { ...notResumable, resumeKind: null, waitingFor: "user_question" },
+      true,
+    ],
+    [
+      "再開不可・応答前",
+      { ...notResumable, resumeKind: "before_response" },
+      false,
+    ],
+    [
+      "再開不可・バッチ再開",
+      { ...notResumable, resumeKind: "batch_resume" },
+      false,
+    ],
+    ["再開可能なのに null", { resumeKind: null }, false],
+    [
+      "resumable と phase が不一致",
+      { resumable: false, resumeKind: "before_response" },
+      false,
+    ],
+    ["resumeKind が欠落", {}, false],
+    ["resumeKind が未知の語", { resumeKind: "unknown" }, false],
+  ] as const)("%s", (_name, fields, accepted) => {
+    expect(
+      isAgentRunResumeResponse("agent_run_interrupted_status", {
+        ...status,
+        ...fields,
+      }),
+    ).toBe(accepted);
+  });
+});
+
 it("履歴切断の対象 ID は close に限って省略または有効な文字列を受け付ける", () => {
   const command = "agent_run_close_after_preserve";
   const input = { ...operation, historyCutMessageId: "x".repeat(512) };
