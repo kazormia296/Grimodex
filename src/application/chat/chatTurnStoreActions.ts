@@ -943,7 +943,7 @@ export function createChatTurnStoreActions(
               getConversationId: () => sessionIdForPersist ?? activeSessionId,
               getExecutionId: () => parentAuditExecutionId,
               getSignal: () => sendControl.abortController.signal,
-              abortTurn: () => void turnCoordinator.abort(sendControl),
+              abortTurn: (why) => void turnCoordinator.abort(sendControl, why),
             },
           });
           // client tool は private Agent だけ。Public RAG は tools=[] の Web 検索のみ。
