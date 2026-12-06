@@ -45,7 +45,7 @@ function fixture(destroyed = false) {
 it("leaves unrelated commands to the router", () => {
   const { event, wiring } = fixture();
   expect(
-    dispatchAgentApprovalInvoke("agent_run_notify", {}, event, wiring),
+    dispatchAgentApprovalInvoke("get_profile_egress_status", {}, event, wiring),
   ).toBeUndefined();
 });
 

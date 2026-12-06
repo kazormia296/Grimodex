@@ -5,7 +5,6 @@ import type {
   AgentApprovalBeginResult,
   AgentApprovalGetResult,
 } from "@/../electron/shared/agentApprovalWire";
-import type { GrimodexInvokeEnvelope } from "@/types/grimodex-bridge";
 import {
   answerAgentApproval,
   beginAgentApproval,
@@ -13,6 +12,11 @@ import {
   onAgentApprovalChanged,
 } from "./agentApprovalApi";
 import { invoke as queuedInvoke } from "./tauri";
+
+// bridge の `invoke` の戻り。`@/types` の import は scope の walker が解決できないので、ここで写す。
+type GrimodexInvokeEnvelope =
+  | { ok: true; value: unknown }
+  | { ok: false; error: string };
 
 vi.mock("@/application/chat/agentApprovalAvailability", () => ({
   AGENT_APPROVAL_ENABLED: true,
