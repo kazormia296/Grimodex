@@ -141,6 +141,9 @@ export function formatAgentLoopToolResult(
     isError: !!error,
     summary,
     tokensUsed,
+    ...(!error && result.sourceBasis?.length
+      ? { basis: result.sourceBasis as ToolResultCut["basis"] }
+      : {}),
   };
 }
 
