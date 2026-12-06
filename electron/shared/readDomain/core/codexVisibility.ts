@@ -3,6 +3,7 @@ import {
   type CoreCodexDetailData,
   type CoreCodexVisibilityPorts,
   type CorePhaseState,
+  type CoreTreeState,
 } from "../../mastraRead/ports.js";
 import type {
   CodexEntryPhase,
@@ -18,6 +19,28 @@ import {
   type ResolvableCodexContextEntry,
 } from "../features/codex/context/resolvedCodexContext.js";
 import { readCodexVisibilityEntries } from "./codexReaders.js";
+import type {
+  CodexExposureContext,
+  CodexExposureTool,
+} from "./codexToolExposure.js";
+import type { CoreReadExecutor } from "./toolResult.js";
+
+export type { CodexExposureContext } from "./codexToolExposure.js";
+
+export function codexExposureExecutor<
+  T extends CoreCodexVisibilityPorts & { getTreeState(): CoreTreeState },
+>(ctx: T, run: CodexExposureTool<T>): CoreReadExecutor {
+  return async (params, includeSourceBasis) => {
+    if (includeSourceBasis) {
+      const { projectId } = ctx.getTreeState();
+      const epoch = ctx.getProjectEpoch?.();
+      const { recordCodexToolExposure } =
+        await import("./codexToolExposure.js");
+      return recordCodexToolExposure(ctx, run, params, projectId, epoch);
+    }
+    return run(ctx, params, includeSourceBasis);
+  };
+}
 
 /**
  * Which Codex entries the AI may see, over the read core's ports (Mastra
@@ -86,7 +109,7 @@ interface CoreResolution extends CodexAiVisibilityResult {
  * order and mode.
  */
 async function resolveCore(
-  deps: CoreCodexVisibilityPorts,
+  deps: CoreCodexVisibilityPorts & CodexExposureContext,
   request: CodexAiVisibilityRequest,
 ): Promise<CoreResolution> {
   assertCoreProjectId(request.projectId);
@@ -107,7 +130,9 @@ async function resolveCore(
       request.projectId,
       chunk,
       request.withContent === true,
+      !!deps.exposure,
     );
+    deps.exposure?.read(rows);
     for (const row of rows) {
       found.add(row.id);
       entries.push({
@@ -141,7 +166,9 @@ async function resolveCore(
     sceneId: request.sceneId,
     sceneTimeIndex: state.sceneTimeIndex,
     resolutionMode: state.resolutionMode,
+    includeExposure: !!deps.exposure,
   });
+  deps.exposure?.visible(decision.texts, phases);
   for (const id of decision.hidden) hidden.add(id);
   for (const [id, text] of decision.texts) texts.set(id, text);
   return { hidden, texts, phases, state, decision };
@@ -235,7 +262,7 @@ export async function listHiddenCodexIds(
  * author hid. Nothing is read for an empty list.
  */
 export async function dropHiddenCodexRows<T extends { id: string }>(
-  deps: CoreCodexVisibilityPorts,
+  deps: CoreCodexVisibilityPorts & CodexExposureContext,
   rows: readonly T[],
   options: {
     readonly projectId: string;
@@ -243,6 +270,7 @@ export async function dropHiddenCodexRows<T extends { id: string }>(
   },
 ): Promise<T[]> {
   if (rows.length === 0) return [];
+  deps.exposure?.read(rows);
   const { hidden, texts } = await resolveCodexAiVisibility(deps, {
     entryIds: rows.map((row) => row.id),
     projectId: options.projectId,

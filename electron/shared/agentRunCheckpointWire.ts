@@ -5,7 +5,11 @@ import {
   readRequiredFields,
   type AgentRunNotifyRequest,
 } from "./agentRunLifecycleWire.js";
-import { AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES } from "./agentRunLimits.js";
+import {
+  AGENT_RUN_CHECKPOINT_REQUEST_MAX_BYTES,
+  MAX_APPLIED_PHASES,
+  MAX_EXPOSURE_ITEMS,
+} from "./agentRunLimits.js";
 import type { ResumeExposureItem } from "./agentRunResumeJudge.js";
 import type { AnalysisReadBasisEntryV1 } from "./agentRunTypes.js";
 
@@ -46,7 +50,10 @@ type CheckpointBasisEntry = Extract<
 > & {
   sourceKind: BasisSourceKind;
 };
-type CheckpointExposureItem = Omit<ResumeExposureItem, "source" | "toolCallId">;
+export type CheckpointExposureItem = Omit<
+  ResumeExposureItem,
+  "source" | "toolCallId"
+>;
 
 export type AgentRunCheckpointCut =
   | {
@@ -96,8 +103,6 @@ const COUNTER_KEYS = [
 const QUESTION_KEYS = ["question", "kind", "options", "allowFreeText"];
 // 章の一覧や型ごとの一覧は件数の上限が無いので、実質の制限は要求の byte 上限に任せる。
 const MAX_BASIS_ENTRIES = 8192;
-const MAX_EXPOSURE_ITEMS = 4096;
-const MAX_APPLIED_PHASES = 512;
 const utf8 = new TextEncoder();
 
 function isCount(value: unknown): value is number {

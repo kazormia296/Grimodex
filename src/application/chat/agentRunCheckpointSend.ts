@@ -39,13 +39,15 @@ export async function sendAgentRunCheckpoint(
     wireCut = cut;
   }
   let request = parseAgentRunCheckpointRequest({ ...scope, cut: wireCut });
-  if (
-    !request &&
-    wireCut.kind === "tool_result" &&
-    Object.hasOwn(wireCut, "basis")
-  ) {
+  if (!request && wireCut.kind === "tool_result") {
     const { basis: _basis, ...withoutBasis } = wireCut;
-    request = parseAgentRunCheckpointRequest({ ...scope, cut: withoutBasis });
+    if (Object.hasOwn(wireCut, "basis")) {
+      request = parseAgentRunCheckpointRequest({ ...scope, cut: withoutBasis });
+    }
+    if (!request && Object.hasOwn(wireCut, "exposure")) {
+      const { exposure: _exposure, ...body } = withoutBasis;
+      request = parseAgentRunCheckpointRequest({ ...scope, cut: body });
+    }
   }
   if (request) await checkpointAgentRun(request);
 }

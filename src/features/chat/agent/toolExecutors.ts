@@ -781,7 +781,7 @@ function codexReadExecutor(name: CodexReadToolName): Executor {
         : CORE_CODEX_EXECUTORS
     )[name];
     try {
-      return await run(params);
+      return await run(params, context?.includeSourceBasis);
     } catch (e) {
       if (e instanceof CoreProjectRequiredError) {
         return {

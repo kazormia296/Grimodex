@@ -1,4 +1,5 @@
 import type { AnalysisReadBasisEntryV1 } from "../../agentRunTypes.js";
+import type { CheckpointExposureItem } from "../../agentRunCheckpointWire.js";
 
 /**
  * What a read executor of the shared core returns (Mastra migration MP-4b,
@@ -17,6 +18,7 @@ export interface CoreToolResult {
   readonly tokensUsed: number;
   /** Native row versions observed while producing this result for an M step. */
   readonly sourceBasis?: readonly AnalysisReadBasisEntryV1[];
+  readonly exposure?: readonly CheckpointExposureItem[];
 }
 
 /** A read executor: the model's parameters in, one result out. */

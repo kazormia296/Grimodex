@@ -1,4 +1,5 @@
 import type { AnalysisReadBasisEntryV1 } from "@/../electron/shared/agentRunTypes";
+import type { CheckpointExposureItem } from "@/../electron/shared/agentRunCheckpointWire";
 
 // LLMに送るツールパラメータスキーマ (JSON Schema サブセット)
 // items / properties で再帰でき、ネストした array<object> を表現できる。
@@ -169,6 +170,8 @@ export interface ToolResult {
   error?: string;
   /** 途中経過の通知にだけ使う読み取り元の版。 */
   sourceBasis?: readonly AnalysisReadBasisEntryV1[];
+  /** 途中経過の通知にだけ使う Codex の露出。 */
+  exposure?: readonly CheckpointExposureItem[];
   /** UI 操作ツールが、操作の直前の表示状態を退避した id（「元に戻す」の鍵）。 */
   undoId?: string;
   /** propose_setting_change が成功したときだけ付く、検証済みの提案（モデルには返さない）。 */
