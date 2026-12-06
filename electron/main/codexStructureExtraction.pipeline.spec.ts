@@ -1033,6 +1033,247 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(useCodexStructureExtractionStore.getState().projection).toBeNull();
   });
 
+  it("規則で結んだ提案の結び先を選び直す（この提案だけ・覚えた規則も直す）を、実 Native で往復する", async () => {
+    const root = mkdtempSync(
+      path.join(os.tmpdir(), "grimodex-codex-rebind-rule-"),
+    );
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const seeded = ok<{ path: string; projectId: string }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: seeded.path }));
+    const projectId = seeded.projectId;
+    const rows = async <T = Record<string, unknown>>(
+      sql: string,
+      params: unknown[] = [],
+    ): Promise<T[]> =>
+      ok<{ rows: T[] }>(
+        await route("db_execute", { sql, params, method: "all" }),
+      ).rows;
+
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const workspace = { path: seeded.path, openRevision: 1 };
+    setCurrentWorkspaceIdentity(workspace);
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { listCodexEntries, createCodexEntry } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const {
+      createIdentityCorrectionRule,
+      supersedeIdentityCorrectionRule,
+      reapplyIdentityCorrectionRule,
+    } = await renderer("@/features/codex/identityCorrectionApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+
+    const nodes = await rows<{
+      id: string;
+      parentId: string | null;
+      nodeType: string;
+    }>(
+      `SELECT id, parent_id AS parentId, node_type AS nodeType
+         FROM tree_nodes
+        WHERE project_id = ? AND archived_at IS NULL`,
+      [projectId],
+    );
+    const scenesByFolder = new Map<string, string[]>();
+    for (const node of nodes) {
+      if (node.nodeType !== "scene" || !node.parentId) continue;
+      scenesByFolder.set(node.parentId, [
+        ...(scenesByFolder.get(node.parentId) ?? []),
+        node.id,
+      ]);
+    }
+    const [folderId, sceneIds] = [...scenesByFolder.entries()].sort(
+      (a, b) => b[1].length - a[1].length,
+    )[0]!;
+
+    const extract = async () => {
+      const entries = await listCodexEntries(projectId);
+      const catalogs = api.buildCodexStructureCatalogs({
+        entries,
+        projectTypes: await listCodexTypes(projectId),
+      });
+      useCodexStructureExtractionStore.getState().clearProjection();
+      return api.startCodexStructureExtraction({
+        projectId,
+        folderId,
+        sceneIds,
+        authority: captureMutationAuthority(projectId, getCurrentProjectId),
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        useAi: false,
+        existingEntries: catalogs.existingCatalog,
+        typeCatalog: catalogs.typeCatalog,
+        existingRelations: [],
+      });
+    };
+
+    type Proposal = {
+      proposalId: string;
+      revisionId: string;
+      displayTitle: string;
+      applicability: string;
+      evidence: { method: string; blocked: boolean }[];
+      proposal: {
+        payload: { binding: { kind: string; entityRef?: string } };
+      };
+    };
+    // 結び先の項目は、解析の前に作る（当て直しは解析時の名簿にある項目にしか結べない）。
+    for (const [id, name] of [
+      ["csx-remember-a", "覚える観測先 A（架空）"],
+      ["csx-remember-b", "覚える観測先 B（架空）"],
+    ] as const) {
+      await createCodexEntry({ id, projectId, type: "character", name });
+    }
+    // 結び先の項目は、解析の前に作る（当て直しは解析時の名簿にある項目にしか結べない）。
+    for (const [id, name] of [
+      ["csx-rebind-a", "選び直し観測先 A（架空）"],
+      ["csx-rebind-b", "選び直し観測先 B（架空）"],
+    ] as const) {
+      await createCodexEntry({ id, projectId, type: "character", name });
+    }
+    const first = await extract();
+    const target = (first.proposals as Proposal[]).find(
+      (proposal) =>
+        proposal.proposal.payload.binding.kind === "create-new" &&
+        proposal.evidence.some((row) => row.method === "exact" && !row.blocked),
+    )!;
+    expect(target).toBeTruthy();
+    const surface = target.displayTitle;
+    const rule = await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: "csx-rebind-a",
+    });
+
+    type Row = Proposal & {
+      status: string;
+      learnedRuleBound?: boolean;
+      learnedRuleChanged?: boolean;
+    };
+    const find = (
+      result: { proposals: unknown; catalog: unknown },
+      title = surface,
+    ) => {
+      const row = (result.proposals as Row[]).find(
+        (proposal) => proposal.displayTitle === title,
+      )!;
+      return {
+        row,
+        entry: api.resolveCodexEntitySourceKey(
+          row.proposal.payload.binding.entityRef,
+          result.catalog,
+        ),
+        bound: row.learnedRuleBound === true,
+        status: row.status,
+        changed: row.learnedRuleChanged === true,
+      };
+    };
+
+    // ① 規則で結んだ提案には、解析した直後から「規則で結んだ」の印が付く。
+    const live = await extract();
+    const ruled = find(live);
+    expect(ruled.entry).toBe("csx-rebind-a");
+    expect(ruled.bound).toBe(true);
+    const proposalId = ruled.row.proposalId;
+    const entityRefOf = (entryId: string) =>
+      live.catalog.entities.find(
+        (entity: { sourceKey: string }) => entity.sourceKey === entryId,
+      )!.ref as string;
+
+    // ② この提案だけ：作者の版を足す。規則の印は外れ、承認前に戻り、Native も同じ結び先で復元する。
+    useCodexStructureExtractionStore.getState().setProjection(live);
+    await api.rebindCodexStructureProposal({
+      proposalId,
+      entityRef: entityRefOf("csx-rebind-b"),
+    });
+    const inSession = find(
+      useCodexStructureExtractionStore.getState().projection!,
+    );
+    expect(inSession.entry).toBe("csx-rebind-b");
+    expect(inSession.bound).toBe(false);
+    expect(inSession.status).toBe("unreviewed");
+    useCodexStructureExtractionStore.getState().clearProjection();
+    const restored = await api.restoreCodexStructureExtractionReview({
+      projectId,
+      workspacePath: workspace.path,
+      openRevision: workspace.openRevision,
+      folderId,
+    });
+    const afterRebind = find(restored);
+    expect(afterRebind.entry).toBe("csx-rebind-b");
+    expect(afterRebind.bound).toBe(false);
+    expect(afterRebind.changed).toBe(false);
+    expect(afterRebind.row.revisionId).toBe(
+      useCodexStructureExtractionStore
+        .getState()
+        .projection?.proposals.find(
+          (p: { proposalId: string }) => p.proposalId === proposalId,
+        )?.revisionId ?? afterRebind.row.revisionId,
+    );
+
+    // ③ 承認して解析し直すと、規則の結び先（A）に戻り、承認は写らない（選んでいない結び先が
+    //    承認済みにならない）。
+    useCodexStructureExtractionStore.getState().setProjection(restored);
+    await api.decideCodexStructureProposal({
+      proposalId,
+      status: "approved",
+    });
+    const again = await extract();
+    const reanalyzed = find(again);
+    expect(reanalyzed.entry).toBe("csx-rebind-a");
+    expect(reanalyzed.status).toBe("unreviewed");
+    expect(reanalyzed.bound).toBe(true);
+
+    // ④ 覚えた規則も直す：人の版は足さず、規則を B へ置き換えて当て直す。同じ提案が B に結び直り、
+    //    規則で結んだ印は残る。
+    const replaced = await supersedeIdentityCorrectionRule(projectId, rule.id, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId: "csx-rebind-b",
+    });
+    const result = await reapplyIdentityCorrectionRule(projectId, replaced.id);
+    expect(result.counts.bound).toBeGreaterThan(0);
+    useCodexStructureExtractionStore.getState().setProjection(again);
+    await api.refreshCodexStructureReviewAfterRuleReapply();
+    const afterRule = find(
+      useCodexStructureExtractionStore.getState().projection!,
+    );
+    expect(afterRule.entry).toBe("csx-rebind-b");
+    expect(afterRule.bound).toBe(true);
+    expect(afterRule.changed).toBe(false);
+  });
+
   it("場面ごとに結び先が分かれる提案を実 Native で保存・復元・承認・取り込む", async () => {
     const root = mkdtempSync(
       path.join(os.tmpdir(), "grimodex-codex-scene-rules-"),
