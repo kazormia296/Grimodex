@@ -1518,6 +1518,7 @@ function enqueueRelationApproval<T>(work: () => Promise<T>): Promise<T> {
 
 async function resyncReviewAfterEditFailure(
   scope: ReviewEditScope,
+  options?: { readonly throwOnError?: boolean },
 ): Promise<void> {
   if (
     !reviewEditScopeMatches(
@@ -1585,9 +1586,24 @@ async function resyncReviewAfterEditFailure(
           }
         : {}),
     });
-  } catch {
+  } catch (error) {
     // Leave local state untouched; do not resurrect a cleared/foreign projection.
+    if (options?.throwOnError) throw error;
   }
+}
+
+/**
+ * 訂正の規則の当て直しの後に、開いたままの確認画面を Native から読み直して差し替える。当て直しは
+ * 確認待ちの提案に新しい版を足すので、古い版のままだと次の承認が落ちる。進行中の編集が終わってから
+ * 読み、読めなければ投げる（呼び手が「反映に失敗」として扱う）。確認画面が開いていなければ何もしない
+ * （次に開く時に読み直される）。
+ */
+export async function refreshCodexStructureReviewAfterRuleReapply(): Promise<void> {
+  const projection = useCodexStructureExtractionStore.getState().projection;
+  if (!projection) return;
+  const scope = captureReviewEditScope(projection);
+  await Promise.all([...proposalEditQueues.values()]);
+  await resyncReviewAfterEditFailure(scope, { throwOnError: true });
 }
 
 export function resetCodexStructureExtractionApiCachesForTests(): void {
