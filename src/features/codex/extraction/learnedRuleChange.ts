@@ -15,3 +15,23 @@ export function isLearnedRuleChangeBlocked(proposal: {
     !proposal.application
   );
 }
+
+/**
+ * 覚えた規則の食い違いを知らせる提案かどうか。作者がまだ決めていない提案（未確認・保留）だけに出す。
+ * 覚えた規則が変わった提案には、そちらの知らせだけを出す。
+ */
+export function isLearnedRuleConflictShown(proposal: {
+  readonly learnedRuleConflict?: boolean;
+  readonly learnedRuleChanged?: boolean;
+  readonly status: NarrativeProposalStatus;
+  readonly application?: unknown;
+}): boolean {
+  return (
+    proposal.learnedRuleConflict === true &&
+    proposal.learnedRuleChanged !== true &&
+    (proposal.status === "unreviewed" ||
+      proposal.status === "deferred" ||
+      proposal.status === "held") &&
+    !proposal.application
+  );
+}

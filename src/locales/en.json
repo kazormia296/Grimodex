@@ -2485,7 +2485,8 @@
         "sceneMore": "Scene: {{title}} and {{count}} more",
         "approve": "Approve",
         "reject": "Reject",
-        "defer": "Defer"
+        "defer": "Defer",
+        "ruleConflict": "Learned rules conflict, so this proposal was made without them. Retract one of them in the entry details."
       },
       "relationReview": {
         "title": "Relation proposals",
