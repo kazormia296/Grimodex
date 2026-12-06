@@ -29,6 +29,16 @@ export interface ExternalEditConflict {
   entityId: string | null;
 }
 
+/** 別ウィンドウの年表への取り込み（Native の `narrative.commit.apply`）か。 */
+export function isNarrativeApply(event: {
+  domain: string;
+  opType: string;
+}): boolean {
+  return (
+    event.domain === "narrative" && event.opType === "narrative.commit.apply"
+  );
+}
+
 /** 詳細欄だけの下書きの衝突（`detailDraftKey`）か。 */
 export function isDraftConflict(conflict: ExternalEditConflict): boolean {
   const key = conflict.documentKey;
