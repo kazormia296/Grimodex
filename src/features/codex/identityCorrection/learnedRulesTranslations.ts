@@ -34,6 +34,16 @@ export const LEARNED_RULES_TRANSLATIONS = {
         failed: "撤回しましたが、確認待ちへの反映に失敗しました",
         retry: "もう一度反映する",
       },
+      rememberRule: {
+        title: "次からも覚える",
+        body: "次の解析から「{{surface}}」を「{{name}}」に結びます（作品全体）。Codex は書き換えません。",
+        learn: "覚える",
+        replaceBody: "「{{surface}}」は「{{previous}}」と覚えています。",
+        replace: "置き換えて覚える",
+        done: "覚えました。確認待ち {{count}} 件の結び先を直しました。",
+        failed: "覚えましたが、確認待ちへの反映に失敗しました",
+        retry: "もう一度反映する",
+      },
     },
   },
   en: {
@@ -65,6 +75,17 @@ export const LEARNED_RULES_TRANSLATIONS = {
         busy: "Re-binding the proposals waiting for review",
         failed:
           "Retracted, but updating the proposals waiting for review failed",
+        retry: "Update again",
+      },
+      rememberRule: {
+        title: "Remember for next time",
+        body: "From the next analysis, “{{surface}}” will be linked to “{{name}}” (whole project). Codex is not modified.",
+        learn: "Remember",
+        replaceBody: "“{{surface}}” is remembered as “{{previous}}”.",
+        replace: "Replace and remember",
+        done: "Remembered. Re-bound {{count}} proposals waiting for review.",
+        failed:
+          "Remembered, but updating the proposals waiting for review failed",
         retry: "Update again",
       },
     },

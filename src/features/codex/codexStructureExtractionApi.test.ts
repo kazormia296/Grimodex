@@ -113,6 +113,7 @@ import {
   CODEX_STRUCTURE_PROPOSAL_SET_KIND,
   CODEX_STRUCTURE_REVIEW_ARTIFACT_KIND,
   decideCodexStructureProposal,
+  refreshCodexStructureReviewAfterRuleReapply,
   resetCodexStructureExtractionApiCachesForTests,
   resolveCodexStructureBinding,
   reviseCodexStructureProposal,
@@ -2204,6 +2205,169 @@ describe("reviseCodexStructureProposal concurrency", () => {
       useCodexStructureExtractionStore.getState().projection
         ?.skippedRelationalTerms,
     ).toEqual([{ surface: "姉ちゃん", kind: "kinship" }]);
+  });
+
+  describe("refreshCodexStructureReviewAfterRuleReapply", () => {
+    /** Native が提案の版 `revisionId` を返す状態にする（seedEditableEntity の提案と同じ run）。 */
+    function nativeReviewAt(revisionId: string) {
+      const payload = createNewBindCodexEntityProposal(
+        {
+          narrativeEntityId: "ne-1",
+          canonicalName: "ライカ",
+          aliases: [],
+          coarseClass: "person",
+          typeResolution: { status: "resolved", typeRef: "T0001" },
+          binding: {
+            kind: "create-new",
+            entry: { name: "ライカ", aliases: [], summary: null },
+          },
+        },
+        { proposalId: "prop-edit" },
+      ).payload;
+      getRunMock.mockResolvedValue({
+        run: {
+          runId: "run-edit",
+          projectId: "p1",
+          surfacePathId: CODEX_STRUCTURE_EXTRACT_SURFACE_PATH,
+          scopeJson: { folderId: "folder-a" },
+          status: "completed",
+          coverageJson: {},
+          outcomeSummaryJson: null,
+          createdAt: "t",
+          startedAt: null,
+          completedAt: null,
+          version: 0,
+        },
+        tasks: [],
+        taskCounts: {
+          queued: 0,
+          running: 0,
+          completed: 1,
+          failed: 0,
+          cancelled: 0,
+        },
+      });
+      getRunReviewBundleMock.mockResolvedValue({
+        runId: "run-edit",
+        projectId: "p1",
+        artifacts: [
+          {
+            artifactId: "art-refresh",
+            runId: "run-edit",
+            taskId: "t1",
+            attemptId: "a1",
+            artifactKind: CODEX_STRUCTURE_REVIEW_ARTIFACT_KIND,
+            payloadStorage: "inline-json",
+            payloadJson: {
+              proposalSetId: "ps-1",
+              evidenceByProposalId: {
+                "prop-edit": [
+                  {
+                    anchorId: "a1",
+                    quote: "ライカ",
+                    documentRef: "D1",
+                    method: "exact",
+                  },
+                ],
+              },
+            },
+            payloadRef: null,
+            payloadDigest: null,
+            createdAt: "t",
+          },
+        ],
+        proposalSet: {
+          proposalSetId: "ps-1",
+          runId: "run-edit",
+          projectId: "p1",
+          setKind: CODEX_STRUCTURE_PROPOSAL_SET_KIND,
+          status: "draft",
+          summaryJson: {
+            proposalCount: 1,
+            catalog: { entities: [], types: [] },
+            existingRelations: [],
+            relationDependencies: {},
+          },
+          createdAt: "t",
+          updatedAt: "t",
+          version: 0,
+        },
+        proposals: [
+          {
+            proposalId: "prop-edit",
+            proposalSetId: "ps-1",
+            proposalKey: "ne-1",
+            kind: CODEX_ENTITY_BIND_PROPOSAL_KIND,
+            status: "unreviewed",
+            payloadJson: buildCodexReviewRevisionEnvelope({
+              reviewPayload: payload,
+            }) as unknown as Record<string, unknown>,
+            currentRevisionId: revisionId,
+            createdAt: "t",
+            updatedAt: "t",
+            latestDecision: null,
+          },
+        ],
+      });
+    }
+
+    beforeEach(() => {
+      resetNarrativeArtifactIndexForTests();
+      getRunReviewBundleMock.mockReset();
+    });
+
+    it("確認画面が開いていなければ、Native を読まない", async () => {
+      await expect(
+        refreshCodexStructureReviewAfterRuleReapply(),
+      ).resolves.toBeUndefined();
+      expect(getRunReviewBundleMock).not.toHaveBeenCalled();
+    });
+
+    it("開いている確認画面を、閉じずに Native の今の版へ差し替える", async () => {
+      seedEditableEntity();
+      nativeReviewAt("rev-2");
+      await refreshCodexStructureReviewAfterRuleReapply();
+      const state = useCodexStructureExtractionStore.getState();
+      expect(state.projection?.runId).toBe("run-edit");
+      expect(state.projection?.proposals[0]?.revisionId).toBe("rev-2");
+    });
+
+    it("読み直せなければ呼び手に投げ、今の画面はそのままにする", async () => {
+      seedEditableEntity();
+      getRunMock.mockRejectedValue(new Error("native down"));
+      await expect(
+        refreshCodexStructureReviewAfterRuleReapply(),
+      ).rejects.toThrow("native down");
+      expect(
+        useCodexStructureExtractionStore.getState().projection?.proposals[0]
+          ?.revisionId,
+      ).toBe("rev-1");
+    });
+
+    it("進行中の提案の編集が終わってから読む（古い版を読まない）", async () => {
+      seedEditableEntity();
+      nativeReviewAt("rev-2");
+      let release: (() => void) | undefined;
+      appendHumanDecisionMock.mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const deciding = decideCodexStructureProposal({
+        proposalId: "prop-edit",
+        status: "rejected",
+        kind: "entity",
+      });
+      await vi.waitFor(() => expect(release).toEqual(expect.any(Function)));
+      const refreshing = refreshCodexStructureReviewAfterRuleReapply();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(getRunReviewBundleMock).not.toHaveBeenCalled();
+      release!();
+      await deciding;
+      await refreshing;
+      expect(getRunReviewBundleMock).toHaveBeenCalled();
+    });
   });
 
   it("serializes decide and revise on the same proposal queue", async () => {

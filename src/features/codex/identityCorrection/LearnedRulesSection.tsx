@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { DialogFooter } from "@/components/ui/dialog";
@@ -7,20 +7,20 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useCodexStructureExtractionStore } from "../codexStructureExtractionStore";
 import {
   listIdentityCorrectionRules,
-  reapplyIdentityCorrectionRule,
   retireIdentityCorrectionRule,
   type IdentityCorrectionRuleRevisionRow,
 } from "../identityCorrectionApi";
 import { mustLinkRulesForEntry } from "./currentRules";
 import "./learnedRulesTranslations";
-import { useReapplyLedgerStore } from "./reapplyLedgerStore";
 import {
-  mergeReapplySummaries,
-  summarizeReapply,
-  type ReapplySummary,
-} from "./reapplySummary";
+  useReapplyLedgerStore,
+  type PendingReapply,
+} from "./reapplyLedgerStore";
+import { ReapplyResult } from "./ReapplyResult";
+import { reapplyRuleRevisions } from "./reapplyRuleRevisions";
+import type { ReapplySummary } from "./reapplySummary";
 
-const NO_PENDING: readonly string[] = [];
+const NO_PENDING: readonly PendingReapply[] = [];
 
 export interface LearnedRulesSectionProps {
   readonly projectId: string;
@@ -45,8 +45,13 @@ export default function LearnedRulesSection({
     useState<IdentityCorrectionRuleRevisionRow | null>(null);
   const [done, setDone] = useState<ReapplySummary | null>(null);
   const busy = useReapplyLedgerStore((state) => state.busy[projectId] === true);
-  const pending = useReapplyLedgerStore(
+  const allPending = useReapplyLedgerStore(
     (state) => state.pending[projectId] ?? NO_PENDING,
+  );
+  // 撤回の失敗の知らせはここ。覚えるの失敗は、確認画面に出す。
+  const pending = useMemo(
+    () => allPending.filter(({ kind }) => kind === "retire"),
+    [allPending],
   );
   const mounted = useRef(true);
   useEffect(() => {
@@ -81,33 +86,14 @@ export default function LearnedRulesSection({
 
   /** 渡した版の当て直しを 1 本ずつ行う。成功した版は控えから消し、失敗した版は残す。 */
   const reapplyAll = useCallback(
-    async (revisionIds: readonly string[]) => {
-      const ledger = useReapplyLedgerStore.getState();
-      ledger.setBusy(projectId, true);
+    async (entries: readonly PendingReapply[]) => {
       setDone(null);
-      const summaries: ReapplySummary[] = [];
-      let failed = false;
-      try {
-        for (const revisionId of revisionIds) {
-          try {
-            const result = await reapplyIdentityCorrectionRule(
-              projectId,
-              revisionId,
-            );
-            summaries.push(summarizeReapply(result.counts));
-            await ledger.remove(projectId, revisionId);
-          } catch {
-            failed = true;
-          }
-        }
-      } finally {
-        // 開いたままの確認画面の控えは、成功しても失敗しても捨てる。捨てないと、撤回した結び先の
-        // ままの提案を承認できてしまう（次に開く時に読み直される）。
-        useCodexStructureExtractionStore.getState().clearProjection();
-        ledger.setBusy(projectId, false);
-      }
-      if (!failed && mounted.current) {
-        setDone(mergeReapplySummaries(summaries));
+      const { summaries, failed } = await reapplyRuleRevisions(
+        projectId,
+        entries,
+      );
+      if (!failed && summaries.retire && mounted.current) {
+        setDone(summaries.retire);
       }
     },
     [projectId],
@@ -132,8 +118,8 @@ export default function LearnedRulesSection({
         return;
       }
       // 当て直しの前に控える（途中でアプリが閉じても、次に開いた時に呼び直せる）。
-      await ledger.add(projectId, retiredId);
-      await reapplyAll([retiredId]);
+      await ledger.add(projectId, retiredId, "retire");
+      await reapplyAll([{ id: retiredId, kind: "retire" }]);
     },
     [projectId, reapplyAll, t],
   );
@@ -198,32 +184,12 @@ export default function LearnedRulesSection({
         </p>
       )}
       {!busy && done && (
-        <div
-          role="status"
-          className="space-y-1 rounded border border-border px-2 py-1.5 text-xs"
-          data-testid="codex-learned-rules-done"
-        >
-          <p>{t("codex.learnedRules.done", { count: done.fixed })}</p>
-          {done.notFixed.length > 0 && (
-            <div>
-              <p className="text-muted-foreground">
-                {t("codex.learnedRules.notFixedTitle")}
-              </p>
-              <ul>
-                {done.notFixed.map(({ reason, count }) => (
-                  <li
-                    key={reason}
-                    className="flex justify-between gap-2"
-                    data-testid={`codex-learned-rules-not-fixed-${reason}`}
-                  >
-                    <span>{t(`codex.learnedRules.reason.${reason}`)}</span>
-                    <span>{count}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
+        <ReapplyResult
+          summary={done}
+          doneKey="codex.learnedRules.done"
+          testId="codex-learned-rules-done"
+          reasonTestIdPrefix="codex-learned-rules-not-fixed-"
+        />
       )}
       {showFailed && (
         <div
