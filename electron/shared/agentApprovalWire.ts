@@ -68,10 +68,20 @@ export interface AgentApprovalChangedEvent {
   readonly interactionId: string;
 }
 
-export interface AgentApprovalGetRequest {
+export interface AgentApprovalGetByInteraction {
   readonly projectId: string;
   readonly interactionId: string;
 }
+
+export interface AgentApprovalGetByCall {
+  readonly projectId: string;
+  readonly executionId: string;
+  readonly toolCallId: string;
+}
+
+export type AgentApprovalGetRequest =
+  | AgentApprovalGetByInteraction
+  | AgentApprovalGetByCall;
 
 /**
  * 回答待ちでない時の状態。`suspended` は、保存した承認は待ちのままだが

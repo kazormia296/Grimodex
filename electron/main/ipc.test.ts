@@ -8,6 +8,8 @@ import StarterKit from "@tiptap/starter-kit";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { IPC } from "../shared/ipcContract.js";
+import { AGENT_APPROVAL_GET_COMMAND } from "../shared/agentApprovalChannel.js";
+import type { AgentApprovalIpcWiring } from "./agentApprovalIpc.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   createNarrativeMaintenanceScheduler,
@@ -1003,6 +1005,61 @@ describe("legacy の台帳更新", () => {
       expect(f.evidence).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("Gate A2 IPC router", () => {
+  const args = { projectId: "project", interactionId: "interaction" };
+  const event = { sender: { id: 27, isDestroyed: () => false } };
+
+  it("returns a closed result without wiring", async () => {
+    registerIpcRouter(null);
+    await expect(
+      invokeHandler()(event, AGENT_APPROVAL_GET_COMMAND, args),
+    ).resolves.toEqual({
+      ok: true,
+      value: { kind: "unavailable" },
+    });
+  });
+
+  it("round-trips a get through the injected wiring", async () => {
+    const value = {
+      kind: "closed",
+      interactionId: args.interactionId,
+      state: "rejected",
+    } as const;
+    const get = vi.fn<AgentApprovalIpcWiring["get"]>().mockResolvedValue(value);
+    registerIpcRouter(
+      null,
+      {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        begin: async () => ({ kind: "refused", reason: "unavailable" }),
+        answer: () => "unknown",
+        get,
+      },
+    );
+    await expect(
+      invokeHandler()(event, AGENT_APPROVAL_GET_COMMAND, args),
+    ).resolves.toEqual({ ok: true, value });
+    expect(get).toHaveBeenCalledExactlyOnceWith({
+      ...args,
+      senderId: event.sender.id,
+    });
+  });
 });
 
 describe("agent_run_notify IPC", () => {
