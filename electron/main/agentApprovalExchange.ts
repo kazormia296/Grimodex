@@ -3,6 +3,7 @@ import type {
   AgentRunResolution,
   AgentRunState,
 } from "./agentRunRecorderPort.js";
+import type { AgentApprovalRefusalReason } from "../shared/agentApprovalWire.js";
 import type {
   AgentRunExecutionState,
   AnalysisReadBasisEntryV1,
@@ -101,17 +102,7 @@ export type AgentApprovalExchangeOutcome<TGrant> =
   | { readonly kind: "aborted" }
   | {
       readonly kind: "refused";
-      readonly reason:
-        | "not_protected"
-        | "duplicate"
-        | "policy"
-        | "input_unsupported"
-        | "target_unreadable"
-        | "target_changed"
-        | "model_version_mismatch"
-        | "version_missing"
-        | "request_too_large"
-        | "port_failed";
+      readonly reason: AgentApprovalRefusalReason;
     };
 
 type Settlement =
