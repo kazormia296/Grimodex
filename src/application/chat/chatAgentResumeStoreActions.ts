@@ -508,7 +508,7 @@ export async function resumeAgentRun(
             getConversationId: () => chatSessionId,
             getExecutionId: () => parentAuditExecutionId,
             getSignal: () => control.abortController.signal,
-            abortTurn: () => void coordinator.abort(control),
+            abortTurn: (why) => void coordinator.abort(control, why),
           },
         });
         const prompt = prepared.prompt;

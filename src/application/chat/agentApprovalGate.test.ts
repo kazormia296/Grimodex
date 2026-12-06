@@ -229,6 +229,9 @@ describe("書き換えの承認関門", () => {
       deps.begin.mockResolvedValue({ kind });
       await expect(start()).resolves.toEqual(aborted);
       expect(turn.abortTurn).toHaveBeenCalledTimes(calls);
+      if (kind === "timeout") {
+        expect(turn.abortTurn).toHaveBeenCalledWith("approval_timeout");
+      }
     },
   );
 
