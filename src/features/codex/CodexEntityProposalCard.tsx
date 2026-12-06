@@ -6,13 +6,19 @@ import {
   BLOCKED_REASON_LEARNED_RULE_CHANGED,
   localizeBlockedReason,
 } from "./extraction/blockedReasons";
-import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
+import {
+  isLearnedRuleChangeBlocked,
+  isLearnedRuleConflictShown,
+} from "./extraction/learnedRuleChange";
+import type { ProposalSceneNote } from "./extraction/proposalSceneNotes";
 
 export interface CodexEntityProposalCardProps {
   readonly proposal: CodexEntityReviewProposal;
   readonly selected?: boolean;
   /** 結び先 Entry の名前（既存への結び付けのとき）。無ければ不透明な ref を出す。 */
   readonly targetName?: string;
+  /** 同じ名前の提案が複数ある時の、場面の注記（一覧の行で見分けるため）。 */
+  readonly sceneNote?: ProposalSceneNote;
   readonly onSelect?: () => void;
   readonly onDecide?: (
     status: Exclude<NarrativeProposalStatus, "unreviewed">,
@@ -56,6 +62,7 @@ export function CodexEntityProposalCard({
   proposal,
   selected = false,
   targetName,
+  sceneNote,
   onSelect,
   onDecide,
 }: CodexEntityProposalCardProps) {
@@ -63,6 +70,7 @@ export function CodexEntityProposalCard({
   const blocked = proposal.applicability === "blocked";
   const applied = Boolean(proposal.application);
   const ruleChanged = isLearnedRuleChangeBlocked(proposal);
+  const ruleConflict = isLearnedRuleConflictShown(proposal);
   const safeHint =
     !ruleChanged &&
     !blocked &&
@@ -99,6 +107,21 @@ export function CodexEntityProposalCard({
               t("codex.structureReview.entityCard.unresolved"),
             )}
           </span>
+          {sceneNote && (
+            <span
+              className="block truncate text-[10px] text-muted-foreground"
+              data-testid="codex-entity-scene-note"
+            >
+              {sceneNote.more > 0
+                ? t("codex.structureReview.entityCard.sceneMore", {
+                    title: sceneNote.title,
+                    count: sceneNote.more,
+                  })
+                : t("codex.structureReview.entityCard.sceneOne", {
+                    title: sceneNote.title,
+                  })}
+            </span>
+          )}
           {blocked && (
             <span className="block text-[10px] text-amber-700 dark:text-amber-400">
               {localizeBlockedReason(proposal.blockedReason, t) ??
@@ -111,6 +134,14 @@ export function CodexEntityProposalCard({
               data-testid="codex-entity-rule-changed-note"
             >
               {localizeBlockedReason(BLOCKED_REASON_LEARNED_RULE_CHANGED, t)}
+            </span>
+          )}
+          {ruleConflict && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-rule-conflict-note"
+            >
+              {t("codex.structureReview.entityCard.ruleConflict")}
             </span>
           )}
           {applied && (

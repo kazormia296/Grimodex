@@ -314,6 +314,96 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
     ).not.toBeInTheDocument();
   });
 
+  it("覚えた規則が食い違う提案には、決めていない間だけ理由と直し方を出し、承認は止めない", () => {
+    publish([
+      reviewProposal({ proposalId: "conflict-a", learnedRuleConflict: true }),
+      reviewProposal({
+        proposalId: "conflict-b",
+        displayTitle: "ベルカ",
+        learnedRuleConflict: true,
+        status: "approved",
+      }),
+      reviewProposal({
+        proposalId: "conflict-c",
+        displayTitle: "リク",
+        learnedRuleConflict: true,
+        learnedRuleChanged: true,
+      }),
+      reviewProposal({ proposalId: "plain", displayTitle: "ソラ" }),
+    ]);
+    render(<CodexEntityProposalReview />);
+    const card = screen.getByTestId("codex-entity-proposal-card-conflict-a");
+    expect(
+      within(card).getByTestId("codex-entity-rule-conflict-note"),
+    ).toHaveTextContent(
+      "覚えた規則が食い違っているため、規則を使わずに出しています。項目の詳細で、どれかを撤回してください",
+    );
+    expect(within(card).getByRole("button", { name: "承認" })).toBeEnabled();
+    for (const id of ["conflict-b", "conflict-c", "plain"]) {
+      expect(
+        within(
+          screen.getByTestId(`codex-entity-proposal-card-${id}`),
+        ).queryByTestId("codex-entity-rule-conflict-note"),
+      ).not.toBeInTheDocument();
+    }
+  });
+
+  it("同じ名前の提案が複数ある時だけ、一覧の行に場面を出す（最初の場面名と残りの件数）", () => {
+    const evidence = (
+      anchorId: string,
+      sceneId: string,
+      sceneTitle: string,
+    ) => ({
+      anchorId,
+      quote: "ライカは槍を構えた",
+      documentRef: "D000001",
+      sceneId,
+      sceneTitle,
+      method: "exact" as const,
+    });
+    publish([
+      reviewProposal({
+        proposalId: "split-a",
+        evidence: [
+          evidence("a1", "scene-1", "教会籠城"),
+          evidence("a2", "scene-2", "雪原の追跡"),
+          evidence("a3", "scene-1", "教会籠城"),
+          evidence("a4", "scene-3", "港の夜"),
+        ],
+      }),
+      reviewProposal({
+        proposalId: "split-b",
+        evidence: [evidence("b1", "scene-4", "峠の朝")],
+      }),
+      reviewProposal({
+        proposalId: "alone",
+        displayTitle: "リク",
+        evidence: [evidence("c1", "scene-5", "森の入口")],
+      }),
+    ]);
+    render(<CodexEntityProposalReview />);
+    expect(
+      within(
+        screen.getByTestId("codex-entity-proposal-card-split-a"),
+      ).getByTestId("codex-entity-scene-note"),
+    ).toHaveTextContent("場面：教会籠城 ほか 2 件");
+    expect(
+      within(
+        screen.getByTestId("codex-entity-proposal-card-split-b"),
+      ).getByTestId("codex-entity-scene-note"),
+    ).toHaveTextContent("場面：峠の朝");
+    expect(
+      within(
+        screen.getByTestId("codex-entity-proposal-card-split-b"),
+      ).getByTestId("codex-entity-scene-note"),
+    ).not.toHaveTextContent("ほか");
+    expect(
+      within(
+        screen.getByTestId("codex-entity-proposal-card-alone"),
+      ).queryByTestId("codex-entity-scene-note"),
+    ).not.toBeInTheDocument();
+  });
+
   it("カードに不透明な ref でなく結び先の名前を出し、一括の件数を新規作成と結び付けに分けて出す", () => {
     publish([reviewProposal(), bindProposal()]);
     render(<CodexEntityProposalReview />);
