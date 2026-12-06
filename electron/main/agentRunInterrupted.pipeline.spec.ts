@@ -409,16 +409,16 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
 
   it.each([
     {
-      name: "承認の満了の印がある返答は、本文があっても保存済みで破棄待ちにしない",
+      name: "承認の満了の印がある返答は、本文があっても保存済みで破棄待ちにせず、応答前の再開にも使わない",
       content: "調べます。",
       metadata: '{"stopped":true,"stop_reason":"approval_timeout"}',
-      phase: "resumable",
+      phase: "not_resumable",
     },
     {
-      name: "再開中の印がある本文なしの返答は、保存済みで破棄待ちにしない",
+      name: "再開中の印がある本文なしの返答は、応答前の再開にも使わない",
       content: "",
       metadata: '{"resuming":true}',
-      phase: "resumable",
+      phase: "not_resumable",
     },
     {
       name: "印の無い本文は、今までどおり保存済みで破棄待ちにする",

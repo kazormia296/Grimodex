@@ -630,8 +630,12 @@ async function classify(
       { kind: "blocked", code: row.resumeBlockDetail },
       user,
     );
+  // 部分保存の行は応答前の再開に使わない（claim の `beforeResponse` と同じ判定にそろえる。
+  // 台帳のある回の再開は `batch_resume` が別に扱う）。
   return discard(
-    checkpoint.beforeResponse ? "resumable" : "not_resumable",
+    checkpoint.beforeResponse && !assistantPartial
+      ? "resumable"
+      : "not_resumable",
     interrupted,
     user,
   );

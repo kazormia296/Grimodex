@@ -388,9 +388,9 @@ it.each([
     "部分保存で本文あり",
     {},
     { assistantContentPresent: true, assistantPartial: true },
-    "resumable",
+    "not_resumable",
     true,
-    true,
+    false,
   ],
   [
     "保存中の部分保存で本文あり",
