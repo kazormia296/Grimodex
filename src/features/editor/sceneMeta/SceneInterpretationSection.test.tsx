@@ -105,13 +105,49 @@ describe("SceneInterpretationSection", () => {
     expect(list).not.toHaveBeenCalled();
     expect(screen.queryByTestId("scene-interpretation-card")).toBeNull();
 
-    await openSection();
+    fireEvent.click(screen.getByRole("button", { name: /この場面の解釈/ }));
+    expect(
+      screen.getByRole("button", { name: /この場面の解釈/ }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByLabelText("読み込み中…")).toBeTruthy();
+    expect(list).not.toHaveBeenCalled();
+
+    expect(await screen.findByTestId("scene-interpretation-card")).toBeTruthy();
+    expect(screen.getByTestId("scene-interpretation-section")).toBeTruthy();
     expect(list).toHaveBeenCalledTimes(1);
     expect(list.mock.calls[0][0]).toMatchObject({
       projectId: "proj",
       sceneId: "s1",
     });
-    expect(await screen.findByTestId("scene-interpretation-card")).toBeTruthy();
+  });
+
+  it("reuses the loaded proposals when reopened and stays open when the scene changes", async () => {
+    list
+      .mockResolvedValueOnce(page([item()]))
+      .mockResolvedValueOnce(page([item({ title: "屋上で会う" })]));
+    const view = renderSection();
+    await openSection();
+    await screen.findByTestId("scene-interpretation-card");
+
+    const toggle = screen.getByRole("button", { name: /この場面の解釈/ });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByText("転校生が来る")).toBeTruthy();
+    expect(list).toHaveBeenCalledTimes(1);
+
+    view.rerender(
+      <SceneInterpretationSection
+        projectId="proj"
+        sceneId="s2"
+        sceneTitleOf={sceneTitleOf}
+      />,
+    );
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByText("屋上で会う")).toBeTruthy();
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenLastCalledWith({ projectId: "proj", sceneId: "s2" });
   });
 
   it("renders nothing without a project or a scene", () => {
@@ -289,6 +325,25 @@ describe("SceneInterpretationSection", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(document.activeElement).toBe(toggle);
     expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent.click(toggle);
+    list.mockResolvedValue(page([item()]));
+    view.rerender(
+      <SceneInterpretationSection
+        projectId="proj"
+        sceneId="s1"
+        sceneTitleOf={sceneTitleOf}
+        refreshKey={4}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByTestId("scene-interpretation-count"),
+      ).toHaveTextContent("1 件"),
+    );
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(document.activeElement).toBe(toggle);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("shows the number to approve again before pressing, then approves exactly those (RA7)", async () => {
@@ -403,7 +458,10 @@ describe("SceneInterpretationSection", () => {
       const view = renderSection();
       fireEvent.click(
         screen.getByRole("button", {
-          name: language === "ja" ? /この場面の解釈/ : /Interpretations/,
+          name:
+            language === "ja"
+              ? "この場面の解釈"
+              : "Interpretations of this scene",
         }),
       );
       await screen.findByTestId("scene-interpretation-card");

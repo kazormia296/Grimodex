@@ -10,10 +10,8 @@ import i18next from "@/lib/i18n";
  */
 export const SCENE_INTERPRETATION_TRANSLATIONS = {
   ja: {
-    title: "この場面の解釈",
     count: "{{count}} 件",
     countMore: "{{count}} 件以上",
-    loading: "読み込み中…",
     empty: "この場面を根拠にする提案はありません",
     loadFailed: "提案を読み込めませんでした",
     refreshFailed: "最新の状態を読み込めませんでした。表示は前に読んだものです",
@@ -73,10 +71,8 @@ export const SCENE_INTERPRETATION_TRANSLATIONS = {
     },
   },
   en: {
-    title: "Interpretations of this scene",
     count: "{{count}}",
     countMore: "{{count}}+",
-    loading: "Loading…",
     empty: "No proposals are based on this scene",
     loadFailed: "Could not load the proposals",
     refreshFailed:

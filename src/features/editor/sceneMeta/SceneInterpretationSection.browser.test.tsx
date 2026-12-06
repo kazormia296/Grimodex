@@ -81,7 +81,7 @@ describe("SceneInterpretationSection — 狭い幅での収まり (幾何 invari
       );
       fireEvent.click(screen.getByRole("button", { name: /この場面の解釈/ }));
       await screen.findAllByTestId("scene-interpretation-card");
-      screen.getByTestId("scene-interpretation-reapprove");
+      await screen.findByTestId("scene-interpretation-reapprove");
       const box = screen.getByTestId("box");
       // 開く動き（高さと不透明度）が終わってから測る。
       await waitFor(() => {
