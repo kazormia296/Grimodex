@@ -56,8 +56,9 @@ describe("narrative maintenance Change Feed schema (SCHEMA 22)", () => {
     // table (CED/1 I5, DR-CED-22). SCHEMA 50 adds the closed AgentRun tables
     // and their cascade edges (DR-A3-1). SCHEMA 51 ties private Mastra steps
     // to their Run, project and session. SCHEMA 52 adds SessionTasks storage.
+    // SCHEMA 53 extends the identity rule CHECKs (DR-M3-50).
     // Keep this exact guard so each bump revisits the assertions below.
-    expect(contractJson.schemaVersion).toBe(52);
+    expect(contractJson.schemaVersion).toBe(53);
     expect(
       contractJson.tables.narrative_change_transactions.columns
         .source_change_event_uid,
