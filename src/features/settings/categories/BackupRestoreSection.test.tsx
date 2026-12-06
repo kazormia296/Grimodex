@@ -23,6 +23,8 @@ const guardMock = vi.hoisted(() => ({ pending: false }));
 
 vi.mock("../backupApi", () => apiMock);
 vi.mock("../backupRestoreAuthority", () => ({
+  isRestoreRefusedInUse: (error: unknown) =>
+    String(error).includes("restore-database-in-use"),
   isTerminalRestoreError: (error: unknown) =>
     String(error).includes("RESTORE_SESSION_LOST") ||
     String(error).includes("RESTORE_SESSION_MARKER_FINALIZE_FAILED") ||
@@ -41,6 +43,7 @@ vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
 }));
 
 import { BackupRestoreSection } from "./BackupRestoreSection";
+import { takeNoticeLeftForReload } from "@/lib/noticeAfterReload";
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -271,5 +274,38 @@ describe("BackupRestoreSection", () => {
     // 復元ボタンが戻る（再試行可能）＝ reload していない。
     await screen.findByRole("button", { name: "復元" });
     expect(reloadSpy).not.toHaveBeenCalled();
+  });
+
+  it("ほかのアプリが使っていて断られたら案内を添え、reload の後にも出せるように残す", async () => {
+    const reloadSpy = vi
+      .spyOn(window.location, "reload")
+      .mockImplementation(() => {});
+    window.sessionStorage.clear();
+    apiMock.restoreBackupWithWorkspaceAuthority.mockRejectedValue(
+      "RESTORE_FORENSIC_RECOVERY_REQUIRED: restore activated a replacement after failure (restore-database-in-use)",
+    );
+    apiMock.listBackups.mockResolvedValue([
+      {
+        fileName: "grimodex-A.db",
+        sizeBytes: 100,
+        modifiedMs: 1,
+        format: "db",
+      },
+    ]);
+    render(<BackupRestoreSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "復元" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "全体を置換して復元" }),
+    );
+    await waitFor(() => expect(reloadSpy).toHaveBeenCalled());
+
+    const guidance = expect.stringContaining("別のアプリ");
+    expect(toastMock.error).toHaveBeenCalledWith("復元に失敗しました", {
+      description: guidance,
+    });
+    expect(takeNoticeLeftForReload()).toEqual({
+      title: "復元に失敗しました",
+      description: guidance,
+    });
   });
 });

@@ -99,6 +99,7 @@ const CHAT_AGENT_IR_TIMEOUT_MS = 20_000;
 
 export type IpcInvokeErrorCode =
   | "WORKSPACE_SWITCHING"
+  | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
   | "NO_WORKSPACE_OPEN"
   | "RERANKER_BUSY"
@@ -192,6 +193,13 @@ function classifyLegacyIpcError(message: string): IpcInvokeFailureInfo {
   const base = { message, outcome: "failed" as const };
   if (message.includes("WORKSPACE_SWITCHING")) {
     return { ...base, code: "WORKSPACE_SWITCHING", retryable: true };
+  }
+  if (message.includes("TIMELAPSE_APPEND_AUTHORITY_CHANGED")) {
+    return {
+      ...base,
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+      retryable: false,
+    };
   }
   if (message.includes("WORKSPACE_QUARANTINED")) {
     return { ...base, code: "WORKSPACE_QUARANTINED", retryable: false };

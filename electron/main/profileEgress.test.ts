@@ -611,6 +611,66 @@ describe("D2a profile egress gate", () => {
       },
     );
 
+    it.each(["result-first", "opened-first", "events-first"])(
+      "信頼済み束縛の読み取り口は、%s の到着順でも Ready の後だけ target と token を返す",
+      async (order) => {
+        const gate = await createProfileEgressGate(backend());
+        expect(gate.readTrustedWorkspaceBinding).toBeTypeOf("function");
+        expect(gate.readTrustedWorkspaceBinding?.()).toBeNull();
+        if (order !== "result-first") {
+          gate.observeBackendEvent?.("workspace:opened", { path: "/target" });
+        }
+        if (order === "events-first") {
+          gate.observeBackendEvent?.("workspace:lifecycle-state", ready);
+        }
+        gate.observeWorkspaceOpenResult?.(JSON.stringify(result), "/target");
+        const expected = {
+          workspaceId: "/target",
+          bindingToken: "opened-binding",
+        };
+        // Open の結果は届いたが、遅れて来る Opened／Ready の通知はまだ、の窓。
+        // 結果の観測が同期で束縛するので、gate が新しい target の caller を出す時点で口も値を返す。
+        expect(gate.issueCallerIdentity(11).workspaceId).toBe("/target");
+        expect(gate.readTrustedWorkspaceBinding?.()).toEqual(expected);
+        gate.observeBackendEvent?.("workspace:lifecycle-state", ready);
+        expect(gate.readTrustedWorkspaceBinding?.()).toEqual(expected);
+
+        // revision だけが進む通知は、束縛を変えないので値も変えない。
+        gate.observeBackendEvent?.("workspace:lifecycle-state", {
+          ...ready,
+          revision: 7,
+        });
+        expect(gate.readTrustedWorkspaceBinding?.()).toEqual(expected);
+
+        // 切替の途中と、閉じた後は、古い束縛を返さない。
+        gate.observeBackendEvent?.("workspace:lifecycle-state", {
+          ...ready,
+          revision: 8,
+          status: "transition",
+          activation: "none",
+        });
+        expect(gate.readTrustedWorkspaceBinding?.()).toBeNull();
+        gate.observeBackendEvent?.("workspace:lifecycle-state", {
+          ...ready,
+          revision: 9,
+          status: "closed",
+          bindingToken: null,
+          activation: "none",
+        });
+        expect(gate.readTrustedWorkspaceBinding?.()).toBeNull();
+      },
+    );
+
+    it("信頼済み束縛の読み取り口は、Open の結果が Ready でない時は null のまま", async () => {
+      const gate = await createProfileEgressGate(backend());
+      gate.observeWorkspaceOpenResult?.(
+        { ...result, lifecycle: { ...ready, activation: "requires-open" } },
+        "/target",
+      );
+      gate.observeBackendEvent?.("workspace:opened", { path: "/target" });
+      expect(gate.readTrustedWorkspaceBinding?.()).toBeNull();
+    });
+
     it.each([
       { ...result, status: "recovery-required" },
       { ...result, lifecycle: { ...ready, revision: -1 } },
@@ -676,6 +736,37 @@ describe("D2a profile egress gate", () => {
     expect(gate.issueCallerIdentity(11).workspaceId).toBe(
       "/workspace-recovery",
     );
+  });
+
+  it("信頼済み束縛の読み取り口は、Safe Mode の recovery の間は target が残っていても null を返す", async () => {
+    const gate = await createProfileEgressGate(backend());
+    gate.observeBackendEvent?.("workspace:opened", {
+      path: "/workspace-recovery",
+      restoreOnly: true,
+    });
+    gate.observeBackendEvent?.("workspace:lifecycle-state", {
+      schemaVersion: 1,
+      revision: 5,
+      status: "recovery-required",
+      bindingToken: "bnd-recovery-1",
+      activation: "requires-open",
+    });
+    // 制限の target は残る（復旧の命令に必要）が、記録は受け付けない。
+    expect(gate.issueCallerIdentity(11).workspaceId).toBe(
+      "/workspace-recovery",
+    );
+    expect(gate.readTrustedWorkspaceBinding?.()).toBeNull();
+    gate.observeBackendEvent?.("workspace:lifecycle-state", {
+      schemaVersion: 1,
+      revision: 6,
+      status: "transition",
+      bindingToken: "bnd-recovery-transition",
+      activation: "none",
+    });
+    expect(gate.issueCallerIdentity(11).workspaceId).toBe(
+      "/workspace-recovery",
+    );
+    expect(gate.readTrustedWorkspaceBinding?.()).toBeNull();
   });
 
   it("retains the Safe Mode recovery binding across restore Transition and explicit Open", async () => {
@@ -1222,10 +1313,7 @@ describe("D2a profile egress gate", () => {
       { sqlPolicy: nativeSqlPolicyV3({ version: 1 }) },
       "the previous policy version",
     ],
-    [
-      { sqlPolicy: nativeSqlPolicyV3({ version: 2 }) },
-      "policy version 2",
-    ],
+    [{ sqlPolicy: nativeSqlPolicyV3({ version: 2 }) }, "policy version 2"],
     [{ sqlPolicy: undefined }, "missing table inventory"],
     [
       { sqlPolicy: nativeSqlPolicyV3({ extraSet: ["chat_messages"] }) },

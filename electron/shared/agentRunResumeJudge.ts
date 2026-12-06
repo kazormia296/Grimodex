@@ -12,7 +12,8 @@ export type ResumeExposureItem = {
   entryId: string;
   entryVersion: number;
   /**
-   * 記録を作る側（5-3d）が、露出した内容の畳み込みで適用された Phase の全件（resolveCodexState の appliedPhaseIds）を入れる。
+   * released の項目だけ、判定で適用された Phase の全件（resolveCodexState の appliedPhaseIds）を入れる。
+   * released でない項目は空の配列。
    * モードだけを公開に上書きして項目を解除した Phase など、要約・本文・詳細に寄与しない Phase も含める。
    * 解除を担った Phase が後で hidden になると、その解除が外れ、基本設定の内容を露出した回かどうかの判定が変わるため。
    */

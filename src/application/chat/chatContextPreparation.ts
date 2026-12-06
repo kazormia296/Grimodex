@@ -1,3 +1,4 @@
+import type { AgentRunInjectionExposure } from "@/features/chat/context/agentRunInjectionExposure";
 import type { CodexContextEntry } from "@/features/codex/api";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ChatScope } from "@/features/chat/chatScope";
@@ -89,6 +90,7 @@ export interface ChatContextPreparationAuthority {
 }
 
 export interface PreparedChatContext {
+  injectionExposure?: AgentRunInjectionExposure;
   privacy: ChatContextPrivacy;
   prompt: string;
   totalTokens: number;

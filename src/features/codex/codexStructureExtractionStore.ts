@@ -18,6 +18,7 @@ import {
   rematchCodexRelationProposals,
   relationEndpointsReady,
 } from "./extraction/relationApplicability";
+import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { refreshEntityBindSafety } from "./extraction/entityBulkSafety";
 import {
   patchBindCodexEntityPayload,
@@ -164,6 +165,17 @@ export interface CodexEntityReviewProposal {
    * 前の解析の読み取り（Native）から付け直す。
    */
   readonly carriedOver?: boolean;
+  /**
+   * 覚えた訂正の規則が変わった（Native の読み取り）。開き直しで付く。扱いは
+   * `isLearnedRuleChangeBlocked`。
+   */
+  readonly learnedRuleChanged?: boolean;
+  /**
+   * 同じ表記に、違う項目を指す覚えた規則が 2 つ以上当たり、規則を使わずに出している。
+   * 解析した直後は規則の読み取りの結果から、開き直した時は規則を読み直して付く。
+   * 表示だけで、承認は止めない。扱いは `isLearnedRuleConflictShown`。
+   */
+  readonly learnedRuleConflict?: boolean;
 }
 
 export interface CodexRelationReviewProposal {
@@ -875,13 +887,18 @@ export const useCodexStructureExtractionStore =
         proposalId,
         { ...current, status },
       );
+      const rematchedRelations = reevaluateRelationProposals(
+        projection,
+        projection.proposals,
+        relationProposals,
+      );
       set({
         projection: {
           ...projection,
-          relationProposals,
+          relationProposals: rematchedRelations,
           ...recount(
             projection.proposals,
-            relationProposals,
+            rematchedRelations,
             projection.baseDetailProposals,
             projection.phaseProposals,
           ),
@@ -1436,6 +1453,7 @@ export const useCodexStructureExtractionStore =
         if (
           proposal.applicability !== "applicable" ||
           proposal.status !== "unreviewed" ||
+          isLearnedRuleChangeBlocked(proposal) ||
           // 完全一致の結び付けは、今の Codex での再検査と Native の revision・decision・op の固定を
           // 通る bulkApproveSafeCodexStructureProposals だけが承認する（ここでは対象にしない）。
           !isSafeCreateNewForCodexEntityBulkApprove(proposal.safety)

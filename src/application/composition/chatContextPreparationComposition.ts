@@ -1,3 +1,9 @@
+import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import type {
+  InjectionExposureEvidence,
+  InjectionPromptRender,
+} from "@/features/chat/context/agentRunInjectionExposure";
+import { releasedCodexResolution } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
 import i18next from "@/lib/i18n";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { markEnd, markStart } from "@/lib/perfLog";
@@ -420,6 +426,7 @@ async function prepareCapturedScene(
   input: ChatContextPreparationInput,
   captured: CapturedSceneContext,
   authority: ChatContextPreparationAuthority,
+  exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   const sceneId = input.effectiveSceneId;
   if (!sceneId) throw new Error("scene context authority mismatch");
@@ -472,6 +479,9 @@ async function prepareCapturedScene(
     request,
     {
       scene: createDefaultContextPlannerDeps({
+        ...(AGENT_RUN_NOTIFY_ENABLED && exposure
+          ? { renderPrompt: exposure.renderPrompt }
+          : {}),
         collectRequiredSceneContext: (sourceRequest) =>
           collectSceneContext(
             sourceRequest,
@@ -482,6 +492,7 @@ async function prepareCapturedScene(
                   fetchChatRecall: async () => [],
                 }
               : captured.sourceDeps,
+            AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
           ),
       }),
     },
@@ -497,6 +508,7 @@ async function prepareCapturedNonScene(
   input: ChatContextPreparationInput,
   captured: CapturedNonSceneContext,
   authority: ChatContextPreparationAuthority,
+  exposure?: TrackedInjection,
 ): Promise<PreparedChatContext> {
   await assertSessionProject(input);
   const request = createNonSceneTurnContextRequest({
@@ -534,10 +546,13 @@ async function prepareCapturedNonScene(
     {
       nonScene: createNonSceneContextPlannerDeps({
         ensureTokenizer,
-        renderPrompt: buildSystemPrompt,
+        renderPrompt:
+          (AGENT_RUN_NOTIFY_ENABLED && exposure?.renderPrompt) ||
+          buildSystemPrompt,
         source: createProductionNonSceneSourceDeps(
           request,
           captured.temporalResolution,
+          AGENT_RUN_NOTIFY_ENABLED ? exposure?.evidence : undefined,
         ),
       }),
     },
@@ -707,6 +722,7 @@ async function buildAggregatedScene(input: {
   allNodes?: TreeNodeData[];
   injectBeats: boolean;
   agentMode: boolean;
+  exposure?: InjectionExposureEvidence;
 }): Promise<{
   aggregatedScene: { id: string; title: string; content: string };
   aggregatedDetected: CodexContextEntry[];
@@ -833,8 +849,13 @@ async function buildAggregatedScene(input: {
       ).catch(
         () => new Map<string, { content: string; unplacedBeatsDoc: string }>(),
       );
-      const resolveCharacterName = (id: string): string | null =>
-        allEntries.find((entry) => entry.id === id)?.name ?? null;
+      const resolveCharacterName = (id: string): string | null => {
+        const name = allEntries.find((entry) => entry.id === id)?.name ?? null;
+        if (AGENT_RUN_NOTIFY_ENABLED && name && input.exposure) {
+          input.exposure.aggregateBeatHasPov = true;
+        }
+        return name;
+      };
       for (const scene of descendants) {
         const { content, unplacedBeatsDoc } = loaded.get(scene.id) ?? {
           content: "",
@@ -902,6 +923,7 @@ async function loadMapBoardMarkdown(
     projectId: string;
     treeNodes: readonly TreeNodeData[];
   },
+  exposure?: InjectionExposureEvidence,
 ): Promise<string | undefined> {
   if (!selection.enabled) return undefined;
   const boardId = selection.boardId ?? selection.activeBoardId;
@@ -983,6 +1005,13 @@ async function loadMapBoardMarkdown(
       frames,
       positions,
       resolveLabel,
+      ...(AGENT_RUN_NOTIFY_ENABLED && exposure
+        ? {
+            onCodexEdge: () => {
+              exposure.mapHasCodex = true;
+            },
+          }
+        : {}),
     });
   } catch {
     return undefined;
@@ -998,6 +1027,7 @@ export async function buildChronicleSnapshotTextForScene(
   sceneCodexIds: string[],
   mentionedCodexIds: string[],
   enabled: boolean,
+  exposure?: InjectionExposureEvidence,
 ): Promise<string | undefined> {
   if (!enabled) return undefined;
   const events = await listEvents(projectId);
@@ -1053,9 +1083,17 @@ export async function buildChronicleSnapshotTextForScene(
       return undefined;
     }
   }
-  return assembleChronicleSnapshotText(
-    dropHiddenCodexFromChronicleInput(args, hidden),
-  );
+  const visible = dropHiddenCodexFromChronicleInput(args, hidden);
+  if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
+    // 人物選定で落ちる候補も含めて、Codex が出た可能性を残す。
+    exposure.chronicleHasCodex = Boolean(
+      visible.sceneCodexIds?.length ||
+      visible.mentionedCodexIds?.length ||
+      visible.participants.length ||
+      visible.events.some((event) => event.primaryCodexId),
+    );
+  }
+  return assembleChronicleSnapshotText(visible);
 }
 
 function snapshotPlotThreadScenes(
@@ -1161,20 +1199,25 @@ function createProductionSceneSourceDeps(input: {
         ? loadMentionedScenes([...ids], currentSceneId, input.treeNodes)
         : Promise.resolve([]),
     listCodexRelations,
-    loadMapBoardMarkdown: (request, entries) =>
-      loadMapBoardMarkdown(entries, {
-        enabled: request.map.enabled,
-        boardId: request.map.boardId,
-        activeBoardId: request.map.activeBoardId,
-        projectId: request.projectId,
-        treeNodes: input.treeNodes,
-      }),
+    loadMapBoardMarkdown: (request, entries, exposure) =>
+      loadMapBoardMarkdown(
+        entries,
+        {
+          enabled: request.map.enabled,
+          boardId: request.map.boardId,
+          activeBoardId: request.map.activeBoardId,
+          projectId: request.projectId,
+          treeNodes: input.treeNodes,
+        },
+        exposure,
+      ),
     buildChronicleSnapshot: ({
       request,
       language,
       codexNames,
       sceneCodexIds,
       mentionedCodexIds,
+      exposure,
     }) =>
       buildChronicleSnapshotTextForScene(
         request.projectId,
@@ -1185,6 +1228,7 @@ function createProductionSceneSourceDeps(input: {
         sceneCodexIds,
         mentionedCodexIds,
         request.settings.chronicleEnabled,
+        exposure,
       ),
     buildPlotThreadScenes: (projectId, sceneId) =>
       projectId === input.projectId && sceneId === input.sceneId
@@ -1230,8 +1274,12 @@ function captureSceneContext(
 function createProductionNonSceneSourceDeps(
   request: NonSceneTurnContextRequest,
   temporalResolution: CapturedNonSceneContext["temporalResolution"],
+  exposure?: InjectionExposureEvidence,
 ): NonSceneContextSourceDeps {
   return createNonSceneContextSourceDeps({
+    ...(AGENT_RUN_NOTIFY_ENABLED && exposure
+      ? { injectionExposure: exposure }
+      : {}),
     fetchProjectContext: fetchRequiredProjectContext,
     listCodexEntries: listCodexEntriesForContext,
     listCodexContextMetadata,
@@ -1258,18 +1306,25 @@ function createProductionNonSceneSourceDeps(
       );
     },
     getSnippet,
-    buildAggregatedScene,
+    buildAggregatedScene:
+      AGENT_RUN_NOTIFY_ENABLED && exposure
+        ? (input) => buildAggregatedScene({ ...input, exposure })
+        : buildAggregatedScene,
     listPinnedCodex: chatApi.listPinnedCodexEntries,
     listPinnedSnippets: chatApi.listPinnedSnippetEntries,
     listContextDetails: listContextDetailsByEntryIds,
     loadMapBoardMarkdown: (sourceRequest, entries) =>
-      loadMapBoardMarkdown(entries, {
-        enabled: sourceRequest.map.enabled,
-        boardId: sourceRequest.map.boardId,
-        activeBoardId: sourceRequest.map.activeBoardId,
-        projectId: sourceRequest.projectId,
-        treeNodes: sourceRequest.sourceSnapshot.treeNodes,
-      }),
+      loadMapBoardMarkdown(
+        entries,
+        {
+          enabled: sourceRequest.map.enabled,
+          boardId: sourceRequest.map.boardId,
+          activeBoardId: sourceRequest.map.activeBoardId,
+          projectId: sourceRequest.projectId,
+          treeNodes: sourceRequest.sourceSnapshot.treeNodes,
+        },
+        exposure,
+      ),
   });
 }
 
@@ -1380,6 +1435,45 @@ function resolveCapturedSnapshot(
   return resolved;
 }
 
+type TrackedInjection = {
+  evidence: InjectionExposureEvidence;
+  renderPrompt: typeof buildSystemPrompt;
+  lastRender?: InjectionPromptRender;
+};
+
+function trackInjection(): TrackedInjection {
+  const evidence: InjectionExposureEvidence = {
+    basis: new Map(),
+    children: new Map(),
+    referenceDetails: new Set(),
+    read(entries, resolved, phases) {
+      for (const entry of entries) {
+        const state = resolved.get(entry.id);
+        evidence.basis.set(entry.id, {
+          entryVersion: entry.version,
+          released:
+            releasedCodexResolution(entry.contextMode, state) !== undefined,
+          appliedPhases: (state?.appliedPhaseIds ?? []).map((phaseId) => ({
+            phaseId,
+            phaseVersion: phases
+              .get(entry.id)
+              ?.find((phase) => phase.id === phaseId)?.version,
+          })),
+        });
+      }
+    },
+  };
+  const tracked: TrackedInjection = {
+    evidence,
+    renderPrompt(input) {
+      const result = buildSystemPrompt(input);
+      tracked.lastRender = { input, result };
+      return result;
+    },
+  };
+  return tracked;
+}
+
 export const chatContextPreparationComposition: ChatContextPreparationPort = {
   capture: capturePreparationSnapshot,
   prepare(input, snapshot) {
@@ -1387,14 +1481,45 @@ export const chatContextPreparationComposition: ChatContextPreparationPort = {
     if (captured.kind === "public-web") {
       return preparePublicWebContext(input, captured.authority);
     }
-    if (captured.kind === "scene") {
-      return prepareCapturedScene(input, captured.captured, captured.authority);
+    const exposure =
+      AGENT_RUN_NOTIFY_ENABLED && input.purpose === "send"
+        ? trackInjection()
+        : undefined;
+    const prepared =
+      captured.kind === "scene"
+        ? prepareCapturedScene(
+            input,
+            captured.captured,
+            captured.authority,
+            exposure,
+          )
+        : prepareCapturedNonScene(
+            input,
+            captured.captured,
+            captured.authority,
+            exposure,
+          );
+    if (AGENT_RUN_NOTIFY_ENABLED && exposure) {
+      return prepared.then(async (result) => {
+        try {
+          const { collectInjectionExposure } =
+            await import("@/features/chat/context/agentRunInjectionExposure");
+          return {
+            ...result,
+            injectionExposure: collectInjectionExposure(
+              exposure.evidence,
+              exposure.lastRender,
+            ),
+          };
+        } catch {
+          return {
+            ...result,
+            injectionExposure: { items: [], unrecorded: true },
+          };
+        }
+      });
     }
-    return prepareCapturedNonScene(
-      input,
-      captured.captured,
-      captured.authority,
-    );
+    return prepared;
   },
   isAuthorityCurrent,
 };

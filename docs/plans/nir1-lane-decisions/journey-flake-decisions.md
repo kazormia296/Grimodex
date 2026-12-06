@@ -438,3 +438,279 @@ dead-letter を作らなくしたが、すでに `NEX_INCREMENTAL_FRESHNESS_RETR
 
 - `chat-stream-folder-switch`／`project-switch`／`workspace-switch` と agent 系の journey は同じ 4 s の時間依存を持つ。
   この flake の報告は Codex 切替えだけなので、gate は広げていない。同じ失敗が出たら同じ gate を使える。
+
+## DR-JF-11 世代の回転と重なった公開は、recovery に移さず次の周期でやり直す（2026-12-05。利用者の回答「版の前に直す」問 106 と、NIR-1 の freshness／lifecycle の委任の範囲）
+
+### 不具合（確認済みの事実）
+
+- master の Full 47505989250（`d4c3052d4`、shard 6）の `nir1-scene-scope-projection-acceptance`。診断の artifact と
+  DB の断面（時刻は UTC 10:21）：
+  - 46.678 freshness の attempt が始まる。
+  - 46.794 スナップショットの復元が Semantic Epoch を回す（`reason = restore`）。
+  - 46.797 attempt が `NEX_INCREMENTAL_FRESHNESS_RETRYABLE`、文言は `NEX_PUBLISH_RUNTIME_STALE_RESERVATION`。
+  - 46.819 `[workspace-lifecycle-diag]` が freshness／E／handoff／recovery-required。journey の `db_execute` が
+    `WORKSPACE_SWITCHING` で拒否される。
+  - 47.835 次の run が始まり、旧 run を `superseded` にして完了する。
+- 仕組み：`publish_batch_in_tx_with_control` は、4 つの guard より前に `verify_publish_reservation_in_tx`（型の無い
+  error）を呼ぶ。回転で変わるのは世代だけで、run・cursor・task は元のままなので、検査のうち世代を比べる条件だけが偽になる。requeue は
+  retryable で記録されるが、型が無いので DR-JF-4 の「他の publish の失敗」の行（retire → recovery）に落ちる。
+- 利用者の復元でも同じ窓が開く（約 1 秒、通常の DB command が全部拒否される）。公開版 v2.0.10 に当たるかは未確認。
+
+### 判断
+
+1. 「世代だけが回った」予約の検査の失敗は、既存の型 `PublishGuardConflict` にする（5 つ目の guard）。条件は、検査が
+   失敗した後に同じ publish の transaction で読み直して、次の 3 つが全部成り立つ時だけ。(a) run がその project のもので
+   `running`、世代は batch の世代。(b) cursor の予約がその run・その世代・同じ `through` のまま。(c) project の現在の
+   世代が batch の世代と違う。1 つでも成り立たなければ型の無い error のまま。
+   SQL そのものの error（割り込み、I/O）で検査が落ちた時は分類しない。文言は変えない。
+2. `verify_publish_reservation_in_tx` の SQL と、もう 1 つの呼び手（`publish_runtime` の統合 publish）の挙動は変えない。
+3. 新しい公開型は作らない。Native の扱い（permit を通常どおり release、heartbeat／cutover はしない、`hasMore: true`）は
+   この場合も正しい。違うのは次の周期の中身だけで、旧 run を再開せず、`reserve_or_resume_batch_in_tx` の既存の分岐が
+   旧 run を `superseded` にして予約を解放し、現在の世代で新しい run を作る。型の doc comment をこの形に直す。
+   新しい run は Change Feed に未処理の event がある時に作る。製品の回転（復元と修復）は同じ transaction で Feed を
+   書くので、この形になる。
+4. 「予約が置き換わった」「run が running でない」は型を付けず、recovery に残す。freshness の周期は
+   `CYCLE_SERIALIZER` で process 内で直列で、評価中に freshness の予約を置き換える製品の経路が見当たらない（正当な
+   競合として説明できない）。型を付けても、requeue の cursor の照合（run・世代・`through` の一致）が失敗して
+   `NEX_INCREMENTAL_FRESHNESS_LEASE_LOST` になる。この照合は緩めない。
+5. 上限の回（`MAX_ATTEMPTS_PER_BATCH`）で世代が回った時は、DR-JF-9 の判定をそのまま使う。Change Feed の head が
+   claim の時より進んでいれば、run を `NEX_INCREMENTAL_FRESHNESS_PUBLISH_CONTENDED` で閉じて予約を返す。進んで
+   いなければ、従来どおり dead-letter と recovery。idle checkpoint の batch は DR-JF-9 の判定の対象外なので、head が
+   進んでいても dead-letter と recovery。
+6. 採らない：journey の `db_execute` の再試行や、失敗の許可の追加（DR-JF-1 の B と同じく欠陥を隠す）。
+
+### 信頼境界（脅威モデルの改訂は無い）
+
+- 新しい送信先、保存範囲の拡大、閾値の緩和、新しい契約・authority は無い。schema、`MAX_ATTEMPTS_PER_BATCH`、
+  scheduler の間隔は変えない。
+- 公開と ack をしない条件はそのまま。検査は書く前に返り、transaction は rollback される。旧い世代の観測は
+  書かれない。
+- 分類の根拠は、同じ transaction の中の肯定的な読み直しだけ（文言の照合をしない）。型は最外層に作る。
+  `NEX_DB_TRANSACTION_CLEANUP_UNPROVEN` などで包まれた時は、従来どおり recovery に移る（DR-JF-8 の P3-1）。
+- Native の製品 code、renderer の入力、IPC、preload、Main の契約には触れない。
+
+### owner／lifecycle の matrix（GDX-PRECHECK-001。変わるのは DR-JF-4 の「他の publish の失敗」のうち世代の回転だけ）
+
+entry の経路は DR-JF-9 と同じ（Native の freshness の周期。scheduler は single-flight）。
+
+| 状況                                                       | crate の返り値                   | permit                     | authority | lifecycle        | 通常の DB |
+| ---------------------------------------------------------- | -------------------------------- | -------------------------- | --------- | ---------------- | --------- |
+| 世代だけが回った、requeue が `Retryable`（**変わる**）     | `IncrementalFreshnessCycleRequeued`  | `release`              | 維持      | Ready            | 可        |
+| 世代だけが回った、通常の batch の上限の回で head が進んだ（**変わる**） | `IncrementalFreshnessCycleContended` | `release`              | 維持      | Ready            | 可        |
+| 世代だけが回った、上限の回で head が進まないか idle checkpoint | 元の `Err`                       | retire → recovery          | retire    | RecoveryRequired | 拒否      |
+| 予約の置き換え、run が running でない、読み直しの失敗      | 元の `Err`                       | retire → recovery          | retire    | RecoveryRequired | 拒否      |
+
+- 終了の証拠：requeue の transaction の commit（attempt は failed／retryable、task は queued、cursor は lease を外して
+  予約を保つ）。型付きの `Err` は commit の後にだけ作る。
+- 永続の再起動の状態：旧い世代の予約が残る。`select_next_project` は旧い世代の予約を持つ project を選ぶので、次の
+  tick（再起動の後も）が旧 run を `superseded` にして予約を解放する。
+
+### 続き
+
+- 執筆の記録の flush が `WORKSPACE_SWITCHING` を受けた時に送りかけの記録を捨てる点
+  （`src/features/timelapse/recorder.ts`）は、別の PR で扱う（版の前の必須、2026-12-05 の統合の判断）。
+
+## DR-JF-12 主窓は `WORKSPACE_SWITCHING` で拒否された執筆の記録を残し、timer では送り直さない（2026-12-05。DR-JF-11 の続き。問 106 と、2026-12-05 の統合の「版の前の必須」の判断）
+
+### 不具合（コードの読みで確認。実際に捨てられた記録は未確認）
+
+- `recorder.ts` の `flushNow` は、追記が `WORKSPACE_SWITCHING` で拒否され、厳格な flush の待ちも lifecycle の
+  一時停止も無い時、送りかけの batch を捨てて成功で返っていた（#237 から）。
+- この分岐に入る順序（読み）：(a) 拒否が lifecycle の Transition の通知より先に届く。(b) 送信中に一時停止と
+  Unchanged の再開が済み、その後で拒否が届く。(c) lifecycle の通知を伴わない一時的な拒否。
+- Full 47505989250 の run の中で記録が失われたかどうかは、調べていない。公開版 v2.0.10 に当たるかも未確認。
+
+### 判断
+
+1. 主窓では、queue の世代が送信の時から変わっていなければ、batch を queue の先頭に戻し、`flushNow` はその error を返す。
+   ほかの失敗と同じ形で、呼び手（rebaseline、履歴の消去、記録の停止）は先へ進まない。
+2. 捨てるのは queue の世代が進む場合だけ（workspace の切替の開始、lifecycle の無効化、chain の reset、
+   quiescence の discard）。#237 が防いでいた「開き終えた後の新しい workspace への混入」は、開く前に呼ぶ
+   `beginWorkspaceSwitch` が世代を進めて queue を空にすることで防ぐ。
+3. 拒否を受けたら、待っている予約も消し、timer では送り直さない。追記（`timelapse_append_batch`）は束縛を
+   照合しないので、同じ束縛のままだと言えるのは lifecycle の投影だけである。送るのは、次の記録、厳格な flush、
+   lifecycle の再開の時。送信中に一時停止と再開が済んでいた場合は、再開側の予約がこの batch を見ていないので、
+   1 回だけ予約する。
+4. パネル別窓は変えない（一時停止も厳格な flush も無い拒否は、従来どおり捨てる）。別窓は DB の入れ替えを
+   自分では行わず、lifecycle の通知でしか知らない。残すと、通知を適用する前の次の記録で、入れ替わった DB に
+   書き得る（独立レビューの指摘）。主窓は、開く前と復元の前に自分で `beginWorkspaceSwitch` を呼ぶので、
+   世代の確認で分かる。復旧候補の復元は、無効化で queue が空になった画面から行う。
+5. 採らない：通常の失敗と同じ backoff の再送（照合なしの自動の再送になる）。追記の IPC に束縛の照合の引数を
+   足す案（新しい契約になるので、利用者に伺ってから）。
+
+### 信頼境界（脅威モデルの改訂は無い）
+
+- 新しい送信先、保存範囲の拡大、閾値の緩和、新しい契約・authority は無い。IPC、preload、Main、Native、schema に
+  触れない。残した batch は renderer の memory にあるだけで、行き先は元の追記と同じ。二重の追記は `eventUid` で
+  弾かれる（既存）。
+- 残る限界：主窓が行っていない入れ替え（例：別窓の起動時の open が、主窓と違う path を開く順序）があれば、
+  主窓も通知でしか知らず、残した batch は後の記録と一緒に送られる。後の記録が今も受けている扱いと同じで、
+  そうした順序の存在は確認していない。通知は Main が全部の窓に配り、無効化は queue を空にする。
+
+### owner／lifecycle の matrix（GDX-PRECHECK-001。変わるのは拒否の応答を受けた時の扱い）
+
+owner は各 renderer の recorder（queue と予約）。束縛の有効・無効を決めるのは lifecycle の投影と切替の呼び手。下の表は主窓で、別窓は
+1 行目と 4 行目が「捨てる」（従来どおり）。
+
+| 拒否を受けた時の状況                         | batch                        | 次に送る時                         |
+| -------------------------------------------- | ---------------------------- | ---------------------------------- |
+| 世代が同じ、一時停止も厳格な待ちも無い（**変わる**） | 残す                         | 次の記録、厳格な flush、再開       |
+| 世代が同じ、一時停止中                       | 残す（従来どおり）           | Unchanged の再開                   |
+| 世代が同じ、厳格な flush の中                | 残す（従来どおり）           | 次の明示の flush、次の記録         |
+| 送信中に一時停止と再開が済んだ（**変わる**） | 残す                         | その場で予約する                   |
+| 切替の開始・無効化で世代が進んだ             | 戻さない（従来どおり）       | 送らない                           |
+
+### 残る制限（この PR では変えない）
+
+- パネル別窓では、拒否された送りかけの記録は従来どおり失われる（判断 4）。
+- lifecycle が recovery-required になる、または別の束縛の Ready が来ると、無効化が queue を空にする。まだ送れて
+  いない記録は残らない（従来どおり）。DR-JF-11 はそのうち世代の回転が原因の回復処理を無くした。
+- 残した batch を送る前に app が終了処理を通らずに落ちれば、memory の分は失われる（ほかの失敗と同じ）。
+
+## DR-JF-13 追記は束縛の時の DB の実体の番号を照合し、どの窓でも切替の拒否の分を残す（2026-12-06。DR-JF-12 の判断 4・5 を改める。問 112、contracts `71b2470d1`）
+
+### 事実（確認の方法）
+
+- DB の実体の番号（`authority.identity()`）は、同じ path を開き直しても替わる（Native の試験
+  `append_rejects_stale_workspace_instance_after_reopen` と、実の Backend を使う往復の
+  `timelapseAppendAuthority.pipeline.spec.ts`）。
+- パネル別窓は起動時に同じ作品を開き直し、`transition` と新しい束縛の `ready` が配られる（実の Backend で通知を
+  記録して確認）。明示の Open をしていない窓は、投影の分岐で launcher へ移り、記録の束縛を無効にする
+  （コードと `workspaceLifecycleProjection.test.ts`）。隔離した Xvfb の実機（外への通信なし）でも、別窓を
+  1 枚開くと主窓が launcher へ移ることを確かめた（2026-12-06）。#600 からの挙動で、本 DR では変えず、
+  DR-JF-14 で扱う。
+- 番号の取得の口は maintenance の束縛の gate（`binding_for_authority`）を通る。開く処理は成功すると
+  `workspace:opened` を送る前に同じ gate を新しい authority で引く（`finish_workspace_open_success` の
+  `reopen_narrative_maintenance_admission`）。世代は authority の ID が変わった時だけ替わるので、画面の
+  取得は世代を回さず、DR-JF-11 の判断に影響しない（コードで確認）。
+
+### 判断
+
+1. `timelapse_append_batch` に必須の引数 `expectedAuthorityInstanceId` を足す。Native は書き込み先として固定した
+   DB の実体の番号と比べ、違えば `TIMELAPSE_APPEND_AUTHORITY_CHANGED` で何も書かない。作品の path は比べない
+   （同じ path の開き直しや復元を区別できない）。
+2. 番号は記録の束縛（`initRecorderForProject`）の時に、既存の `narrative_extraction_capture_workspace_binding`
+   の `authorityInstanceId` を取って持つ。送る時に取り直さない。束縛の途中で一時停止が入っても、取れた番号は
+   持つ（Native が毎回比べるので、古い番号は拒否にしかならない）。
+3. `WORKSPACE_SWITCHING` の拒否は、すべての窓で batch を残す（DR-JF-12 の判断 4 を改める）。timer で送り直さない
+   点は変えない（切替中の再送は拒否が続くだけで、次の記録、厳格な flush、再開で送れる）。
+4. 番号の不一致の拒否では、その batch と後ろに積んだ分を捨て、束縛を無効にして
+   （`invalidateWorkspaceBindingForLifecycle`）、error を返す。厳格な flush の呼び手は、保存できたとは扱わない。
+   記録を再開するのは束縛し直した後。
+5. 番号が取れていない束縛（取得の失敗）も 4 と同じに扱う。残すと、厳格な flush が失敗し続けて作品の切替や
+   終了を止め得る。
+6. 採らない：拒否の後に番号を取り直して同じ batch を送る形（別の DB に書き得る）、投影の `bindingToken` との
+   比較（固定した DB と同じ区間で比べられない）、DB file の識別子（Native の外に出さない値）、専用の内部通信
+   （既存の取得の口で足りる）。
+
+### 信頼境界（脅威モデルの改訂は無い）
+
+- 問 112 で確認した範囲は、追記の内部通信に確かめる引数を足し、別窓でも記録を捨てないこと。新しい command、
+  送信先、保存範囲の拡大、閾値の緩和、authority は無い。schema と hash の鎖に触れない。
+- 引数は renderer が渡す値で、Native の中で比べるだけ。保存しない。偽の値は追記の拒否になる。現在の番号は
+  取得の口で取れるので、比較は利用者の画面の取り違えを防ぐもので、悪意のある renderer への防御ではない。
+- 取得の command は既存の内部の区分のままで、main の区分は変えない。取得は maintenance の gate に今の作品の
+  束縛を尋ねる（作品が替わった時に世代を進める既存の挙動が、記録の束縛の時点でも起こる）。
+
+### owner／lifecycle の matrix（GDX-PRECHECK-001。窓の種類で分けない）
+
+| 状況                                 | batch                      | 束縛           |
+| ------------------------------------ | -------------------------- | -------------- |
+| `WORKSPACE_SWITCHING`、世代が同じ    | 残す                       | そのまま       |
+| 番号の不一致、世代が同じ             | 捨てる（後ろの分も）       | 無効にする     |
+| 応答の前に切替・無効化で世代が進んだ | 戻さない（従来どおり）     | 呼び手が決める |
+| 番号が取れていない                   | 捨てる                     | 無効にする     |
+| 束縛の途中の記録                     | 残し、番号が取れてから送る | —              |
+| 束縛の途中に一時停止、変更なしで再開 | 取れた番号で送る           | そのまま       |
+
+### 残る制限
+
+- 別の窓が作品を開き直すと、ほかの窓は launcher へ移り、まだ送れていない記録は残らない（上の事実の 2 つめ。
+  本 DR の前から）。その挙動を直す時に画面を保つなら、記録の束縛も取り直す必要がある（取り直さないと、次の
+  追記が拒否されて束縛が無効になる）。
+- lifecycle が recovery-required になる場合などに queue が空になる点は、DR-JF-12 のまま。
+
+### 起動時 JS の相殺（同じ PR の別の commit）
+
+この直しで起動時 JS（gzip）が約 630 byte 増え、上限までの余りが約 100 byte になるため、phone の幅でだけ描く
+surface（`MobileWorkspaceSurfaces` と、その下の画面）を `lazy` にした。上限と build の設定は変えていない。
+描くのは `AdaptiveWorkspaceShell` の profile が phone の時だけで、`MobileWorkspaceSurfaces.tsx` の中身は変えない。
+実測（2026-12-06、基点 `aa9def30b`）：基点 1,235,969、相殺の前 1,236,601、相殺の後 1,232,266（上限 1,236,703）。
+
+## DR-JF-14 パネル別窓は主窓の作品に乗る。主窓の切替の前に閉じ、後で開き直す（2026-12-06。問 115 の利用者の回答と、同日の統合の了承）
+
+### 不具合（2026-12-06 に通信の無い namespace の実機で確認）
+
+- パネルを別窓に出すと、別窓の起動の `open_workspace` が Native で同じ作品を開き直し、束縛の token が替わる。
+  主窓の lifecycle の投影は、明示の Open の無い Ready を本当の入れ替えと扱い（#600）、launcher へ移る。
+- 公開版 v2.0.10 の別窓も起動の時に open を呼ぶが、v2.0.10 に lifecycle の投影は無い。
+- 主窓が作品を切り替えると、開いている別窓は launcher になる。
+
+### 判断
+
+利用者の回答（問 115）は「主の窓の切り替えにも別窓を付いて行かせる」。形は統合の了承した Main だけの直し。
+
+1. 別窓かどうかは、Main の窓の登録（`panel-*`）で決める。renderer の申告は使わない。
+2. 別窓の `open_workspace` は Native を呼ばない。Main が持つ「主窓の直近の成功した open」を返す。返すのは、
+   (a) 持っている、(b) 要求の path が同じ、(c) Native の今の lifecycle が ready で、token がその open の証明と同じ、
+   の全部が揃う時だけ。ほかは error。返す応答は `status: "ready"`、`isExisting: true`（別窓で新規の初期化を
+   走らせない）、移行の情報なし、証明の revision は今の値。進行中の切替があれば、終わるまで待ってから判定する。
+   ただし、その切替が閉じる要求を出した別窓は待たせずに断る。起動中の別窓は `workspace-open` の lease を持ったまま
+   応答を待ち、閉じる手順はその lease の解放を待つので、待たせると互いに止まる。
+3. 別窓の `restore_backup` と `restore_recovery_candidate` は断る。
+4. 主窓の切替系の 3 command は、静止の lease を取る前に、開いている別窓へ普通の「閉じる」を要求する（画面が
+   保存を終えてから自分で閉じる既存の手順）。閉じ終わりを知る手段は `closed` だけのため、10 秒を上限に待つ。
+   切れた窓は残して、切替へ進む。lease より前に置くのは、別窓の確認や保存の間、agent の回の停止などを
+   持ったままにしないため。
+5. 上限の内に閉じた別窓の名前を Main が持ち、focus を奪わずに開き直す（位置と大きさは窓の状態の保存から戻る）。
+   条件は 1 つで、切替がすべて終わり、Native の今の lifecycle の token が直近の成功した open の証明と同じこと。
+   - `open_workspace` の成功（ready／migrated で証明あり）は直近の open を置き換えるので、この条件を満たす。
+   - 失敗や不受理で旧作品が残れば満たす。復元の成功は token が替わるので満たさず、主窓の reload の後の open で
+     開き直る。主窓が launcher の間は閉じたまま。
+6. 直近の open が新しく作った作品（`isExisting: false`）の場合は、主窓がその path を `trustedWorkspaces` に保存した
+   後に開き直す（2026-12-06 の統合の決定）。主窓の保存は open の応答と project の読み込みの後なので、先に起動した
+   別窓は未信頼と判定して信頼の確認を出す。Main は `save_global_settings` の成功のたびに全体設定を読み直して判定する
+   （renderer の引数は使わない）。すでに入っている path は待たない。主窓の保存の順は
+   `src/features/workspace/store.test.ts` の試験で固定する。
+7. 別窓から作品を切り替える操作は残さない。残すには主窓へ依頼を回す通信が要り、直接開くと主窓の保存を通らない。
+
+採らない：別窓の画面が lifecycle を見て開き直す形（別窓の未保存分が失われ得る。起動時 JS が増える）。
+新しい読み取りの command を足す形。別窓の起動の信頼の確認を外す形（確認を 1 つ減らす）。新しく作った作品の時は
+開き直さない形（問 115 の「付いて行く」が効かない場面ができる）。
+
+### 信頼境界（脅威モデルの改訂は無い）
+
+- 新しい IPC command、event、引数、保存、送信先、schema は無い。意味が変わるのは、別窓からの切替系 3 command の
+  応答だけで、できることは減る。
+- 返す応答は、同じ app の主窓が受けた open の応答の写し（作品の名前と ID、lifecycle の証明）。Main の memory に
+  だけ持ち、保存しない。
+- token の照合の目的は、古い応答で別窓を前の束縛に乗せないこと。悪意ある renderer は対象外。
+- Main が lifecycle を読んだ直後に Native が束縛を無効にした場合、古い応答が返り得る。renderer の投影は、見た
+  revision より古い観測と証明を採らない（`workspaceLifecycleProjection.ts` の revision の関門）。別窓が Project の
+  読み込みを始めても、公開の前の確認で棄却する。
+- Main が全体設定を読む範囲は `trustedWorkspaces` の照合だけで、書き換えず、外へ出さない。
+
+### owner／lifecycle の matrix（GDX-PRECHECK-001）
+
+owner は Main の 1 つの状態（直近の open、閉じた別窓の名前、進行中の切替、閉じる要求を出した別窓）。process の
+終了で消える。
+
+| 出来事                              | 直近の open                              | 閉じた別窓の名前                       |
+| ----------------------------------- | ---------------------------------------- | -------------------------------------- |
+| 主窓の切替の開始                    | 変えない                                 | 上限の内に閉じた分を足す               |
+| `open_workspace` の成功（証明あり） | 置き換える                               | 条件を満たせば全部を開き直して空にする |
+| 失敗・不受理で、同じ token の ready | 変えない                                 | 同上                                   |
+| 復元の成功、束縛の無効化            | 変えない（token が合わないので返さない） | 持ち続ける                             |
+| 新しく作った作品で、信頼の保存の前  | 置き換えた後                             | 持ち続け、保存の成功で開き直す         |
+| app の終了、主窓の閉じ              | 消える                                   | 消える                                 |
+
+### 残る制限
+
+- 上限の内に閉じなかった別窓（保存の失敗、生成中の確認、時間切れ）は残り、切替の後は launcher になる。後で
+  閉じても自動では開き直さない。
+- そういう窓の保存が切替の後まで続けば、入れ替わった DB に向き得る（今と同じ。切替は別窓の保存を待たなかった）。
+- 切替の間、別窓は一度消える。
+- global settings の更新に失敗した open の後は、別窓の要求の path が合わず断られる。
+- 新しく作った作品で、信頼の保存が失敗した場合や主窓の読み込みが失敗した場合、閉じた別窓は次の切替の成功まで
+  閉じたまま。
+- 別窓の設定画面や復旧の画面から復元を実行すると、断られて error になる（主窓で行う）。

@@ -1,10 +1,35 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { EventHypothesis } from "@/features/narrative-extraction/ir/inferences/eventHypothesis";
 import {
   matchChronicleEventTitleAgainstCatalog,
   matchExistingChronicleEvent,
+  sameChronicleEventTitle,
   type ExistingChronicleEventCatalogRecord,
 } from "./existingEventMatcher";
+
+it("matches the shared Chronicle title examples", () => {
+  const examples: {
+    left: string;
+    right: string;
+    rendererMatch: boolean;
+  }[] = JSON.parse(
+    readFileSync(
+      join(
+        __dirname,
+        "../../../../src-tauri/crates/grimodex-db/tests/fixtures/chronicle_title_match_examples.json",
+      ),
+      "utf8",
+    ),
+  );
+  for (const { left, right, rendererMatch } of examples) {
+    expect(
+      sameChronicleEventTitle(left, right),
+      JSON.stringify([left, right]),
+    ).toBe(rendererMatch);
+  }
+});
 
 function hypothesis(overrides: Partial<EventHypothesis> = {}): EventHypothesis {
   return {

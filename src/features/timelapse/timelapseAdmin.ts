@@ -254,7 +254,7 @@ async function rearmFromGenesis(
   expectedWorkspacePath: string,
 ): Promise<void> {
   setRecorderEnabled(true);
-  await initRecorderForProject(projectId); // re-reads now-empty tail -> genesis
+  await initRecorderForProject(projectId, expectedWorkspacePath); // re-reads now-empty tail -> genesis
   const anchorSequence = await readAuthoritativeChainTail(projectId);
   await stampEntityBaselines(projectId, expectedWorkspacePath, anchorSequence);
   // Seed the workspace layout snapshot so forward layout events have an initial

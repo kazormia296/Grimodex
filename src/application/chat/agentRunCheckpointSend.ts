@@ -7,7 +7,10 @@ import type { AgentLoopCut } from "@/features/chat/agent/agentLoop";
 import { checkpointAgentRun } from "@/lib/agentRunCheckpointApi";
 
 export type QuestionCut = Extract<AgentRunCheckpointCut, { kind: "question" }>;
-export type AgentRunCut = AgentLoopCut | QuestionCut;
+export type AgentRunCut =
+  | AgentLoopCut
+  | QuestionCut
+  | Extract<AgentRunCheckpointCut, { kind: "injection" }>;
 export type CheckpointCounts = readonly [
   researchCalls: number,
   uiAttempts: number,
@@ -35,6 +38,16 @@ export async function sendAgentRunCheckpoint(
   } else {
     wireCut = cut;
   }
-  const request = parseAgentRunCheckpointRequest({ ...scope, cut: wireCut });
+  let request = parseAgentRunCheckpointRequest({ ...scope, cut: wireCut });
+  if (!request && wireCut.kind === "tool_result") {
+    const { basis: _basis, ...withoutBasis } = wireCut;
+    if (Object.hasOwn(wireCut, "basis")) {
+      request = parseAgentRunCheckpointRequest({ ...scope, cut: withoutBasis });
+    }
+    if (!request && Object.hasOwn(wireCut, "exposure")) {
+      const { exposure: _exposure, ...body } = withoutBasis;
+      request = parseAgentRunCheckpointRequest({ ...scope, cut: body });
+    }
+  }
   if (request) await checkpointAgentRun(request);
 }

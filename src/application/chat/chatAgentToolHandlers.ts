@@ -20,6 +20,7 @@ import {
 import type { ResolvedChatTurnRoute } from "@/features/chat/turn/resolveTurnRoute";
 import type { resolveModelForPath } from "@/features/chat/modelRouting";
 import type { QuestionCut } from "./agentRunCheckpointSend";
+import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
 import type { ChatStoreSet } from "./chatStoreActionPorts";
 import type { ChatUserQuestionRuntime } from "./chatUserQuestionRuntime";
 import {
@@ -360,6 +361,7 @@ export function alreadyInjectedCodexEntryResult(
     content,
     summary: "Already injected (short-circuited)",
     tokensUsed: countTokens(JSON.stringify(content)),
+    ...(AGENT_RUN_NOTIFY_ENABLED ? { exposure: [] } : {}),
   };
 }
 
@@ -520,6 +522,7 @@ export function createChatTurnToolContext(input: {
       executeTool: (name, toolCallId, params, authorization) =>
         input.executeTool(name, toolCallId, params, authorization, {
           currentSceneId,
+          ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
         }),
       executeReadOnlyTool: (name, toolCallId, params) =>
         input.executeReadOnlyTool(name, toolCallId, params, { currentSceneId }),
@@ -556,6 +559,7 @@ export function createChatTurnToolContext(input: {
         currentSceneId,
         scope,
         ir,
+        ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
       }),
     executeReadOnlyTool: (name, toolCallId, params) =>
       executeReadOnlyTool(name, toolCallId, params, { currentSceneId, scope }),

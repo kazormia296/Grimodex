@@ -37,6 +37,26 @@ import {
 } from "./ipcContract.js";
 import type { NapiBackendLike, ShellCommandHandlers } from "./ipcContract.js";
 
+describe("Gate A2 IPC contract", () => {
+  it.each([
+    "agent_approval_begin",
+    "agent_approval_answer",
+    "agent_approval_get",
+  ])("registers %s once as a shell command", (command) => {
+    expect(SHELL_COMMAND_NAMES.filter((name) => name === command)).toEqual([
+      command,
+    ]);
+    expect(Object.hasOwn(NAPI_COMMANDS, command)).toBe(false);
+  });
+
+  it("allows the approval change event from main", () => {
+    const channel = "agent-approval:changed";
+    expect(MAIN_EVENT_CHANNEL_ALLOWLIST).toContain(channel);
+    expect(isAllowedBackendEventChannel(channel)).toBe(false);
+    expect(isAllowedRendererEventChannel(channel)).toBe(false);
+  });
+});
+
 it("中断 Run の読み取りハンドラはコマンドごとの応答型を持つ", () => {
   type Status = typeof AGENT_RUN_RESUME_COMMANDS.interruptedStatus;
   type Content = typeof AGENT_RUN_RESUME_COMMANDS.interruptedContent;
@@ -6051,11 +6071,16 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     const events = [{ kind: "insert" }];
     const env = await dispatchInvoke(
       "timelapse_append_batch",
-      { projectId: "p1", sessionId: "s1", events },
+      {
+        projectId: "p1",
+        sessionId: "s1",
+        events,
+        expectedAuthorityInstanceId: "7",
+      },
       { backend, shell: noShell },
     );
     expect(calls).toEqual([
-      { method: "timelapseAppendBatch", args: ["p1", "s1", events] },
+      { method: "timelapseAppendBatch", args: ["p1", "s1", events, "7"] },
     ]);
     expect(env).toEqual({
       ok: true,
@@ -6082,6 +6107,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
             }),
           },
         ],
+        expectedAuthorityInstanceId: "7",
       },
       { backend, shell: noShell },
     );
@@ -14247,6 +14273,15 @@ describe("PUB-G #36 unsaved-edits guard contract (DR-PUBG-36-1)", () => {
         "WORKSPACE_SWITCHING: workspace is switching; DB access is temporarily rejected",
       )?.code,
     ).toBe("WORKSPACE_SWITCHING");
+    expect(
+      classifyKnownIpcError(
+        "TIMELAPSE_APPEND_AUTHORITY_CHANGED: workspace authority changed",
+      ),
+    ).toMatchObject({
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+      retryable: false,
+      outcome: "failed",
+    });
   });
 });
 

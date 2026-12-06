@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AGENT_RUN_STOP_WORDS,
+  type AgentRunStopWord,
+} from "../shared/agentRunStopReason.js";
+import type { AgentRunApprovalCloseReason } from "./agentRunApprovalWaits.js";
+import {
   notifyAgentRun,
   type AgentRunLifecycle,
 } from "./agentRunLifecycleRoute.js";
@@ -756,4 +761,123 @@ describe("agent_run_notify route", () => {
       );
     },
   );
+});
+
+describe("通知で承認の待ちを解く", () => {
+  // 理由は、その語で承認の行がどうなるかに合わせる。語が増えるとここが型で落ちる。
+  const reasons: Record<AgentRunStopWord, AgentRunApprovalCloseReason> = {
+    completed: "finished",
+    limit_calls: "finished",
+    limit_questions: "finished",
+    limit_tokens: "finished",
+    output_truncated: "finished",
+    context_window_exceeded: "finished",
+    provider_error: "finished",
+    record_failed: "finished",
+    timeout: "finished",
+    author_stop: "stopped",
+    project_switch: "interrupted",
+    workspace_switch: "interrupted",
+    window_close: "interrupted",
+    abandoned: "interrupted",
+  };
+  const runKey = {
+    senderId: 7,
+    operationId: "operation",
+    projectId: "project",
+  };
+
+  function approvalFixture() {
+    const built = fixture();
+    const close = vi.fn();
+    const lifecycle = { ...built.lifecycle, approvalRuns: { close } };
+    return {
+      ...built,
+      lifecycle,
+      close,
+      notify: (request: unknown) =>
+        notifyAgentRun(request, lifecycle, built.getContext, built.profile),
+    };
+  }
+
+  it.each(AGENT_RUN_STOP_WORDS)("closed の %s", async (word) => {
+    const { notify, close } = approvalFixture();
+    await notify({ ...closed, word });
+    expect(close).toHaveBeenCalledExactlyOnceWith(runKey, reasons[word]);
+  });
+
+  // finalizing は会話の行を保存する語だけを受ける。ほかは形の誤りで、解かない。
+  const finalizingWords: readonly AgentRunStopWord[] = [
+    "completed",
+    "limit_calls",
+    "limit_questions",
+    "limit_tokens",
+    "output_truncated",
+    "author_stop",
+  ];
+
+  it.each(AGENT_RUN_STOP_WORDS)("finalizing の %s", async (word) => {
+    const { notify, close } = approvalFixture();
+    const result = await notify({ ...finalizing, word });
+    if (!finalizingWords.includes(word)) {
+      expect(result).toEqual({ status: "invalid" });
+      expect(close).not.toHaveBeenCalled();
+      return;
+    }
+    expect(result).toEqual({ status: "recorded" });
+    expect(close).toHaveBeenCalledExactlyOnceWith(runKey, reasons[word]);
+  });
+
+  it("記録の状態を変える前に解く", async () => {
+    const { notify, close, recorder } = approvalFixture();
+    await notify(finalizing);
+    await notify(closed);
+    expect(close.mock.invocationCallOrder[0]).toBeLessThan(
+      recorder.beginFinalizing.mock.invocationCallOrder[0]!,
+    );
+    expect(close.mock.invocationCallOrder[1]).toBeLessThan(
+      recorder.finishWithoutMessages.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("列の先行が返らなくても、待ちはすぐ解く", async () => {
+    vi.useFakeTimers();
+    const { notify, close, lifecycle, recorder } = approvalFixture();
+    lifecycle.resolveStartBinding.mockReturnValue(new Promise(() => {}));
+    const started = notify(start);
+    const stopped = notify(finalizing);
+    expect(close).toHaveBeenCalledExactlyOnceWith(runKey, "stopped");
+    expect(recorder.beginFinalizing).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(lifecycle.deadlineMs);
+    await expect(started).resolves.toEqual({ status: "unrecorded" });
+    await expect(stopped).resolves.toEqual({ status: "unrecorded" });
+  });
+
+  it("start・finalized と、受け付けない要求では解かない", async () => {
+    const { notify, close, context, profile } = approvalFixture();
+    await notify(start);
+    await notify(finalized);
+    await notify({ ...closed, expectedWorkspacePath: "/other" });
+    await notify({ ...closed, word: "unknown-word" });
+    profile.assertInvoke.mockImplementation(() => {
+      throw new Error("refused");
+    });
+    await expect(notify(closed)).resolves.toEqual({ status: "refused" });
+    context.sender.isDestroyed.mockReturnValue(true);
+    await expect(notify(closed)).resolves.toEqual({ status: "refused" });
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("口が投げても、記録は続ける", async () => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { notify, close, recorder } = approvalFixture();
+    close.mockImplementation(() => {
+      throw new Error("private");
+    });
+    await expect(notify(finalizing)).resolves.toEqual({ status: "recorded" });
+    expect(recorder.beginFinalizing).toHaveBeenCalledTimes(1);
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      "AGENT_RUN_APPROVAL_RELEASE_FAILED",
+    );
+  });
 });
