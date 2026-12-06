@@ -559,6 +559,7 @@ it.each([
     );
     const statusResult = await f.invoke();
     const contentResult = await f.invoke(contentCommand, target);
+    expect(statusResult).not.toHaveProperty("value.ledger");
     expect(statusResult).toMatchObject(
       value("found", {
         phase: "not_resumable",
