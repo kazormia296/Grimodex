@@ -33,6 +33,8 @@ export interface CodexTextForAi {
    * （hidden でない項目の文は今までどおり base のまま返す）。
    */
   released: boolean;
+  /** 記録を求めたときに、解除の判定で適用した Phase の ID。 */
+  appliedPhaseIds?: readonly string[];
   /** Phase 解決後の mode（解決結果が無ければ base）。 */
   mode: string;
   /**
@@ -67,6 +69,7 @@ export interface CodexAiVisibilityInput<
   readonly sceneId: string | null | undefined;
   readonly sceneTimeIndex: SceneTimeIndex;
   readonly resolutionMode: CodexResolutionState;
+  readonly includeExposure?: boolean;
 }
 
 export interface CodexAiVisibility<TEntry> {
@@ -399,6 +402,10 @@ export function decideCodexAiVisibility<
       content: releasedResolution ? releasedResolution.content : entry.content,
       released: releasedResolution !== undefined,
       mode,
+      ...(input.includeExposure &&
+        releasedResolution && {
+          appliedPhaseIds: releasedResolution.appliedPhaseIds,
+        }),
     });
   }
   return { hidden, texts, released, anchor };

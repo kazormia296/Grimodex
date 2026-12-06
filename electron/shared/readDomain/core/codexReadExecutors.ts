@@ -7,6 +7,7 @@ import {
   searchCodexByTags,
 } from "./codexTools.js";
 import type { CoreReadExecutor } from "./toolResult.js";
+import { codexExposureExecutor } from "./codexVisibility.js";
 
 /**
  * The Codex read tools that pass through the author's hidden marking, which the shared core implements
@@ -36,9 +37,9 @@ export function createCodexReadExecutors(
 ): Readonly<Record<CodexReadToolName, CoreReadExecutor>> {
   return Object.freeze({
     search_codex: (params) => searchCodex(ctx, params),
-    list_codex_by_type: (params) => listCodexByType(ctx, params),
+    list_codex_by_type: codexExposureExecutor(ctx, listCodexByType),
     list_codex_tags: (params) => listCodexTags(ctx, params),
-    search_codex_by_tags: (params) => searchCodexByTags(ctx, params),
-    find_related_entries: (params) => findRelatedEntries(ctx, params),
+    search_codex_by_tags: codexExposureExecutor(ctx, searchCodexByTags),
+    find_related_entries: codexExposureExecutor(ctx, findRelatedEntries),
   });
 }
