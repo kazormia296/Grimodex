@@ -75,7 +75,12 @@
 - **作るのは共通の main（SessionTasks）。** ④が渡す：`{ runId, interaction, ledgerEntry }`。返り値は `opened`（カードと期限）／`superseded`／`unavailable`。
 - **照合：** 保存した `target_basis` を今の対象の読みと比べる。合わなければ `invalidate_approval(superseded)` で Interaction を閉じ、固定文を返す（DR-A2W-4）。合えば同じ Interaction のカードを新しい待ちとして開く。
 - **期限：** 出し直したカードは新しい 30 分。前のカードの満了は引き継がない。再び満了すれば、同じ形でもう一度中断する（問 127：再開した回の 2 回目の放置の印の置き場）。
-- **古いカード：** 前の process・前の owner のカードへの回答は、owner と version の違いで拒まれる（Native の `close_approval` の CAS）。
+- **古いカード：** 前の process・前の owner のカードへの回答は拒まれる。`close_approval`（`agent_runs.rs`）の CAS は、Interaction の行（`interaction_id`・`run_id`・`kind='approval'`・`status='pending'`・Interaction の version）と、Run の行（`execution_owner`・`status='waiting_approval'`・**Run の version**）を比べる。Interaction に owner の列は無い。`claim_run` は Run の owner を新 owner にして Run の version を +1 するので、古いカードは同じ process でも Run の version の違いで拒まれる。一方 Interaction の version は claim で動かない（`user_question` に回答を載せる時だけ動く）。
+  - 出し直したカードに持たせる値：Run の version＝claim の返り値（`ClaimResult`）の version、Interaction の version＝claim 後の `get_pending_approval` の version、owner＝新 owner。Run の version に Interaction の version を入れると必ず拒まれる。
+  - 承認待ちの間に Run の version は動かない（`touch_activity` は上げない）。`decide_approval`・`invalidate_approval` は同じ引数で、閉じると Run は `running` に戻って version が +1 され、返り値の `RunState` を loop へ渡す。
+  - `superseded` の判定（共通 main）は返すところまで。`invalidate_approval(superseded)` の呼び出しは claim を持つ④（A3）が行う（共通 main は Run の claim を持たない。SessionTasks の提案、2026-12-07）。
+  - カードの材料は台帳の `canonical_args` だけ（モデルが再送した args は使わない）。`canonical_args` から `args_digest` を再計算し、Interaction と台帳の両方と合わなければ `unavailable`（整合が崩れた扱い）。`target_basis` が今の対象と合わない時だけ `superseded`。対象が読めない時は `unavailable`。
+  - 期限は main 側のタイマーだけ（`agent_run_interactions` に期限の列は無い）。出し直しは「既存の Interaction ID と version を待ちの Map に登録し、タイマーを 30 分で始め直す」で足り、Native の口は増えず、`open_approval` も呼ばない（pending は 1 件で重複して開けない）。
 - **複数の道具：** 1 本ずつ元の順で（DR-A2L-7）。出し直しの対象は最初の `pending` の 1 件で、続きは回答の後に進める。
 - **claim の前にカードを作らない。** カードは claim を通った回にだけ作る（DR-A2W-7）。
 
