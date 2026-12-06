@@ -1,3 +1,4 @@
+import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
 import type {
   AgentRunApprovalPort,
   AgentRunResolution,
@@ -45,6 +46,7 @@ export interface AgentApprovalRequest {
 export interface AgentApprovalTarget extends AgentApprovalObservation {
   readonly summary: string;
   readonly expected: AgentApprovalExpected | null;
+  readonly cardFacts?: AgentApprovalCardFacts;
 }
 
 export interface AgentApprovalPendingInfo {

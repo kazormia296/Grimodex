@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 
+import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
 import type {
   AgentApprovalRequest,
   AgentApprovalTarget,
@@ -54,6 +55,10 @@ function isVersion(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
 function compareCodeUnits(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
@@ -90,12 +95,14 @@ function target(
     | readonly { readonly id: string; readonly version: number }[]
     | null,
   expected: AgentApprovalExpected | null = null,
+  cardFacts?: AgentApprovalCardFacts,
 ): AgentApprovalTarget {
   return {
     summary: summarize(toolName, targets),
     basis,
     baseVersions,
     expected,
+    ...(cardFacts && { cardFacts }),
   };
 }
 
@@ -108,6 +115,7 @@ function versionedTarget(
   kind: string,
   id: unknown,
   version: unknown,
+  cardFacts?: AgentApprovalCardFacts,
 ): AgentApprovalTarget | null {
   if (!isId(id) || !isVersion(version)) return null;
   return target(
@@ -115,11 +123,31 @@ function versionedTarget(
     [{ kind, id }],
     [{ sourceKind: kind, sourceId: id, version: String(version) }],
     [{ id, version }],
+    null,
+    cardFacts,
   );
 }
 
 function firstRow(rows: unknown[][]): unknown[] | null {
   return rows.length === 1 ? rows[0]! : null;
+}
+
+async function readRefLabels(
+  readDb: CoreReadDbClient,
+  sql: string,
+  projectId: string,
+  id: unknown,
+): Promise<AgentApprovalCardFacts["refLabels"]> {
+  if (!isId(id)) return new Map();
+  let label: string | null = null;
+  try {
+    const { rows } = await readDb(sql, [projectId, id], "all");
+    const row = firstRow(rows);
+    if (row?.[0] === id && typeof row[1] === "string") label = row[1];
+  } catch {
+    // The label is display-only, so a failed lookup does not refuse the target.
+  }
+  return new Map([[id, label]]);
 }
 
 async function readEventDeleteTarget(
@@ -234,13 +262,30 @@ export function createAgentApprovalTargetReader({
       return null;
     }
 
-    if (
-      toolName === "create_codex_entry" ||
-      toolName === "create_foreshadow" ||
-      toolName === "create_snippet" ||
-      toolName === "create_event"
-    ) {
+    if (toolName === "create_event") {
       return target(toolName, [], null, null);
+    }
+
+    if (toolName === "create_foreshadow") {
+      return target(toolName, [], null, null, null, { refLabels: new Map() });
+    }
+
+    if (toolName === "create_codex_entry" || toolName === "create_snippet") {
+      const refLabels =
+        toolName === "create_codex_entry"
+          ? await readRefLabels(
+              readDb,
+              "SELECT id, name FROM codex_entries WHERE project_id = ? AND id = ? LIMIT 1",
+              projectId,
+              modelInput.parentId,
+            )
+          : await readRefLabels(
+              readDb,
+              "SELECT id, title FROM tree_nodes WHERE project_id = ? AND id = ? AND node_type = 'scene' LIMIT 1",
+              projectId,
+              modelInput.sceneId,
+            );
+      return target(toolName, [], null, null, null, { refLabels });
     }
 
     try {
@@ -248,28 +293,74 @@ export function createAgentApprovalTargetReader({
         const id = modelInput.id;
         if (!isId(id)) return null;
         const { rows } = await readDb(
-          "SELECT id, version FROM codex_entries WHERE project_id = ? AND id = ? LIMIT 1",
+          "SELECT id, version, name, summary, content, aliases FROM codex_entries WHERE project_id = ? AND id = ? LIMIT 1",
           [projectId, id],
           "all",
         );
-        const row = firstRow(rows);
-        return row
-          ? versionedTarget(toolName, "codex_entry", row[0], row[1])
-          : null;
+        const [rowId, version, name, summary, content, aliases] =
+          firstRow(rows) ?? [];
+        if (
+          !isId(rowId) ||
+          typeof name !== "string" ||
+          !isNullableString(summary) ||
+          typeof content !== "string" ||
+          !isNullableString(aliases)
+        ) {
+          return null;
+        }
+        return versionedTarget(toolName, "codex_entry", rowId, version, {
+          refLabels: new Map(),
+          codexBefore: {
+            id: rowId,
+            name,
+            summary: summary ?? "",
+            content,
+            aliases: aliases ?? "[]",
+          },
+        });
       }
 
       if (toolName === "update_foreshadow") {
         const id = modelInput.id;
         if (!isId(id)) return null;
         const { rows } = await readDb(
-          "SELECT id, version FROM foreshadows WHERE project_id = ? AND id = ? LIMIT 1",
+          "SELECT id, version, title, intent, notes, load_bearing, payoff_confirmed, abandoned FROM foreshadows WHERE project_id = ? AND id = ? LIMIT 1",
           [projectId, id],
           "all",
         );
-        const row = firstRow(rows);
-        return row
-          ? versionedTarget(toolName, "foreshadow", row[0], row[1])
-          : null;
+        const [
+          rowId,
+          version,
+          title,
+          intent,
+          notes,
+          loadBearing,
+          payoffConfirmed,
+          abandoned,
+        ] = firstRow(rows) ?? [];
+        if (
+          !isId(rowId) ||
+          typeof title !== "string" ||
+          !isNullableString(intent) ||
+          !isNullableString(notes) ||
+          !isNullableString(loadBearing) ||
+          (payoffConfirmed !== 0 && payoffConfirmed !== 1) ||
+          (abandoned !== 0 && abandoned !== 1)
+        ) {
+          return null;
+        }
+        return versionedTarget(toolName, "foreshadow", rowId, version, {
+          refLabels: new Map(),
+          foreshadowBefore: {
+            id: rowId,
+            title,
+            intent,
+            notes,
+            loadBearing,
+            payoffConfirmed: payoffConfirmed === 1,
+            abandoned: abandoned === 1,
+          },
+        });
       }
 
       if (toolName === "delete_event") {
