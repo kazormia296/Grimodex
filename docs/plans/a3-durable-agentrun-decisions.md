@@ -1074,6 +1074,13 @@ Mastra 担当の Claude の技術判断を、要件と合格条件の形で記�
     - **上限を超える時。** 送り手も main も、先に basis の欄を落とし、それでも超える時に露出の欄も落とす。basis が無い結果はその結果が外れるだけだが、露出の欄が無いと回が判定できなくなるため。結果の本文は残す。
     - **代償。** 参照先や元の項目の版が上がっただけでも、その結果は再開で外れる。owner と待ちは 5-3b の送りのままで、新しい経路は無い。
     - **求める引数（実装の確認で直した点）。** Mastra の durable run も版のために `includeSourceBasis` を真で渡す（`agentRuntime.ts` の `onSourceBasis`）ので、露出を同じ引数で求めると、記録の旗が閉じていても Mastra で露出の計算が走る。露出は executor の 3 つ目の引数 `includeExposure` で求め、renderer の主の loop だけが真にする。**残る制限：Mastra の経路は露出を記録しない**（binding が欄を写さず、Mastra 側の「注入済み」の応答にも欄が無い）。Mastra で記録する本（A3 の②Mastra）で、同じ欄を写す形を決める。
+  - **5-4a：profile の制限の有効化で記録の回を中断する（技術判断。2026-12-06、旗は閉じたまま、呼び手は組み立ての本まで置かない）。**
+    - **経緯。** profile の制限の有効化（`profileEgress` の stage 2〜3）で `profile_switched` の語を出す呼び手が製品に無い。語は `AGENT_RUN_INTERRUPT_REASONS` にあるが、中断の呼び手は `shutdown`（`app_shutdown`）・`watchSender`（`renderer_lost`）・切替の lease（`workspace_switched`）だけ。SessionTasks の指摘（12-06）：承認の待ちは `interruptAll` が先頭で解くので、呼ばれないと待ちが解けず回も中断にならない。
+    - **形：記録の組み立て（`createAgentRunRecording`）に `interruptForProfile()` を足す。** egress の参加者（`registerMainEgressParticipant`）の `quiesce` と `forceStop` の両方へ、組み立ての本が同じ関数を渡す。参加者は stage 3 で他の参加者（Mastra・CLI・Codex・Vivliostyle）と並列に実行され、1 つの失敗・時間切れが他を止めないため、「transport の停止の確認が失敗・時間切れでも `interruptAll` が呼ばれる」を満たす。`quiesce` は stage 3 の上限（`participantBoundMs`）の内側で終わる必要があるので、`shutdown` と同じ上限（暫定 5 秒。`shutdownDeadlineMs`）で待つ。
+    - **振る舞い。** 旗が閉じている（`isEnabled()` が偽）なら Native を呼ばず終わる。開いていれば `recorder.interruptAll("profile_switched")` を呼ぶ（承認の待ちは `interruptAll` が先頭で解く）。**reject しない**：記録は外へ送る経路ではないので、記録の失敗・時間切れで profile の有効化を fail closed にしない（`shutdown` と同じ）。時間切れ・未確定・例外は符号だけを log（`AGENT_RUN_PROFILE_INTERRUPT_TIMEOUT`・`_UNSETTLED`・`_FAILED`。ID・件数・error 文は出さない）。同時の呼びと `forceStop` の再呼びは同じ結果を返す（冪等）。
+    - **`interruptForSwitch` を使わない理由。** `interruptForSwitch` は新しい受付を止めて（quiesce）から中断するが、切替の lease と `resume` で受付を戻す前提の道具。profile の有効化には戻す操作が無く（成功しても失敗しても元の状態には戻らない）、`agent_run_notify` は INTERNAL_COMMANDS で制限中も通る。受付を止めると、その後の `start` が `AGENT_RUN_QUIESCING` で断られるが、制限中は送信が断られるので止める利得が無い。`interruptAll` は受付済みの回だけを中断する。制限の後に始まった回は、送信が断られて loop が `provider_error` などで閉じる通常の経路に乗る。
+    - **残る制限。** 有効化が途中で失敗しても（stage 2〜3 の失敗で fail closed）、中断された回は戻らない（再開は新しい操作）。制限が続く間、中断した回を再開しても送信は断られる。組み立ての本（index.ts への登録）が入るまで、この関数に製品の呼び手は無い。workspace の切替の最中（quiescing）は `interruptAll` が `AGENT_RUN_QUIESCING` で断られ、`_FAILED` の符号が出る（切替が同じ回を `workspace_switched` で中断するので、回は残らない）。
+    - **合格条件。** 旗が閉じた間は Native の呼出し 0 回。開いた間は中断の語が `profile_switched` で、承認の待ちの口の `closeAll` が先に呼ばれる。同時の呼びと再呼びで中断は 1 回。上限超過（5 秒）・例外でも resolve し、log に ID・件数・error 文が無い。
 
 ## 4. owner／lifecycle の表（GDX-PRECHECK-001）
 

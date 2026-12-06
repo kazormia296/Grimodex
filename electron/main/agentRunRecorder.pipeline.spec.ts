@@ -1918,6 +1918,22 @@ describe("AgentRun recorder against the real Native addon", () => {
       version: 2,
     });
   });
+
+  it("profile の制限の有効化の中断（5-4a）は、profile_switched の理由で実 Native に残る", async () => {
+    const { native, recorder, turn, status } = await openFixture();
+    expect(await recorder.interruptAll("profile_switched")).toEqual([]);
+    expect(await status()).toMatchObject({ status: "interrupted" });
+    const { rows } = JSON.parse(
+      await native.dbExecute(
+        "SELECT status, interrupt_reason FROM agent_runs WHERE project_id = ? AND chat_session_id = ? AND turn_id = ?",
+        [turn.projectId, turn.chatSessionId, turn.operationId],
+        "all",
+      ),
+    ) as { rows: unknown[] };
+    expect(rows).toEqual([
+      { status: "interrupted", interrupt_reason: "profile_switched" },
+    ]);
+  });
 });
 
 const productWriters = {
