@@ -25,6 +25,10 @@ import {
   isNir1LocalGenerationCommand,
   toErrorString,
 } from "../shared/ipcContract.js";
+import {
+  dispatchAgentApprovalInvoke,
+  type AgentApprovalIpcWiring,
+} from "./agentApprovalIpc.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
@@ -2056,6 +2060,7 @@ export function registerIpcRouter(
   ) => Promise<boolean>,
   /** DR-JF-14: panel windows ride the main window's workspace. */
   panelWorkspace?: PanelWorkspaceFollow,
+  agentApprovalWiring?: AgentApprovalIpcWiring,
 ): void {
   const agentLedgerSettle = legacyRunRecording.enabled
     ? createAgentLedgerSettle(
@@ -2172,6 +2177,14 @@ export function registerIpcRouter(
           agentRunResumeDeps,
         );
         if (agentRunInvoke) return agentRunInvoke;
+        const agentApprovalInvoke = dispatchAgentApprovalInvoke(
+          cmd,
+          args,
+          event,
+          agentApprovalWiring,
+          profileEgress,
+        );
+        if (agentApprovalInvoke) return agentApprovalInvoke;
         if (
           cmd === "capture_current_chat_input" &&
           event.sender.isDestroyed()

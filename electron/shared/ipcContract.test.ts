@@ -37,6 +37,26 @@ import {
 } from "./ipcContract.js";
 import type { NapiBackendLike, ShellCommandHandlers } from "./ipcContract.js";
 
+describe("Gate A2 IPC contract", () => {
+  it.each([
+    "agent_approval_begin",
+    "agent_approval_answer",
+    "agent_approval_get",
+  ])("registers %s once as a shell command", (command) => {
+    expect(SHELL_COMMAND_NAMES.filter((name) => name === command)).toEqual([
+      command,
+    ]);
+    expect(Object.hasOwn(NAPI_COMMANDS, command)).toBe(false);
+  });
+
+  it("allows the approval change event from main", () => {
+    const channel = "agent-approval:changed";
+    expect(MAIN_EVENT_CHANNEL_ALLOWLIST).toContain(channel);
+    expect(isAllowedBackendEventChannel(channel)).toBe(false);
+    expect(isAllowedRendererEventChannel(channel)).toBe(false);
+  });
+});
+
 it("中断 Run の読み取りハンドラはコマンドごとの応答型を持つ", () => {
   type Status = typeof AGENT_RUN_RESUME_COMMANDS.interruptedStatus;
   type Content = typeof AGENT_RUN_RESUME_COMMANDS.interruptedContent;

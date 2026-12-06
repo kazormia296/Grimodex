@@ -2479,6 +2479,8 @@
         "unresolved": "未解決",
         "needsResolution": "要解決",
         "appliedReadonly": "適用済み（編集不可）",
+        "sceneOne": "場面：{{title}}",
+        "sceneMore": "場面：{{title}} ほか {{count}} 件",
         "approve": "承認",
         "reject": "拒否",
         "defer": "保留"

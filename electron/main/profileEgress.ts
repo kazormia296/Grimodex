@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 
 import {
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
+} from "../shared/agentApprovalChannel.js";
+import {
   NAPI_COMMANDS,
   type CommandArgs,
   type NapiBackendLike,
@@ -359,6 +364,9 @@ const INTERNAL_COMMANDS = new Set([
   "abort_inline_ai_stream",
   "abort_post_effect_run",
   "agent_accept_prose_stage",
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
   "agent_apply_undo_journal",
   "agent_chronicle_bulk_mutate",
   "agent_codex_create",

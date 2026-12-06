@@ -6,7 +6,8 @@ use unicode_normalization::UnicodeNormalization;
 
 pub(super) const DUPLICATE_REVIEW_REQUIRED: &str = "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED:";
 
-/// Live titles read before any plan writes in the Prepare or Apply transaction.
+/// Normalized live titles read before any Prepare, Apply, or Redo writes.
+#[derive(Default)]
 pub(super) struct LiveChronicleTitles(HashSet<String>);
 
 impl LiveChronicleTitles {
@@ -17,6 +18,14 @@ impl LiveChronicleTitles {
             .map(|row| row.map(|title| normalize_title(&title)))
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self(titles))
+    }
+
+    pub(super) fn insert(&mut self, title: &str) {
+        self.0.insert(normalize_title(title));
+    }
+
+    pub(super) fn contains(&self, title: &str) -> bool {
+        self.0.contains(&normalize_title(title))
     }
 
     pub(super) fn validate_duplicate_review(
@@ -42,7 +51,7 @@ impl LiveChronicleTitles {
             )
         })?;
         anyhow::ensure!(
-            !self.0.contains(&normalize_title(title)) || human_chose_create_as_new,
+            !self.contains(title) || human_chose_create_as_new,
             "{DUPLICATE_REVIEW_REQUIRED} Proposal '{proposal_id}' revision '{revision_id}' requires create-as-new approval"
         );
         Ok(())

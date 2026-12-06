@@ -1,22 +1,9 @@
+import { AGENT_APPROVAL_PROTECTED_TOOL_NAMES } from "../shared/agentApprovalChannel.js";
 import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
 
 /** Main-owned list; renderer tool classifications never authorize this set. */
-export const AGENT_APPROVAL_PROTECTED_TOOLS: ReadonlySet<string> = new Set([
-  "create_codex_entry",
-  "update_codex_entry",
-  "create_foreshadow",
-  "update_foreshadow",
-  "create_snippet",
-  "create_event",
-  "update_event",
-  "delete_event",
-  "stamp_scene_event",
-  "unstamp_scene_event",
-  "set_event_participants",
-  "add_event_relation",
-  "remove_event_relation",
-  "apply_ai_tree_plan",
-]);
+export const AGENT_APPROVAL_PROTECTED_TOOLS: ReadonlySet<string> =
+  new Set<string>(AGENT_APPROVAL_PROTECTED_TOOL_NAMES);
 
 export const AGENT_APPROVAL_VERSIONED_TOOLS: ReadonlySet<string> = new Set([
   "update_codex_entry",

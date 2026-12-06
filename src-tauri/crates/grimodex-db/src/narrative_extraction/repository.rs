@@ -5673,13 +5673,13 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
 
     ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
     let (
-        proposal_set_id,
+        set_kind,
         current_revision_id,
         current_origin_kind,
         current_envelope_json,
         current_envelope_digest,
     ): (String, String, String, Option<String>, Option<String>) = conn.query_row(
-        "SELECT p.proposal_set_id, p.current_revision_id,
+        "SELECT s.set_kind, p.current_revision_id,
                 r.origin_kind, r.reconciliation_envelope_json,
                 r.reconciliation_envelope_digest
            FROM narrative_proposals p
@@ -5699,13 +5699,36 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
             ))
         },
     )?;
-    let _ = proposal_set_id;
     anyhow::ensure!(
         current_revision_id == payload.expected_current_revision_id,
         "NEX_PROPOSAL_REVISION_CONFLICT: expected current revision '{}', found '{}'",
         payload.expected_current_revision_id,
         current_revision_id
     );
+    if set_kind == CHRONICLE_PROPOSAL_SET_KIND {
+        // The Event lookups read the stored JSON through SQLite, so compare what they
+        // read: the JSON type and the `json_extract` value, which keeps object key
+        // order. `null` and a missing key are the same.
+        let same_event_id: bool = conn.query_row(
+            "WITH body AS (
+               SELECT CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END
+                        AS old_body,
+                      ?1 AS new_body
+                 FROM narrative_proposal_revisions
+                WHERE id = ?2 AND proposal_id = ?3)
+             SELECT COALESCE(json_type(old_body, '$.eventId'), 'null')
+                      = COALESCE(json_type(new_body, '$.eventId'), 'null')
+                AND json_extract(old_body, '$.eventId') IS json_extract(new_body, '$.eventId')
+               FROM body",
+            params![payload_json, current_revision_id, payload.proposal_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            same_event_id,
+            "NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED: proposal '{}' must keep its eventId",
+            payload.proposal_id
+        );
+    }
 
     let current_is_v2 = current_origin_kind == ORIGIN_ENVELOPED
         && current_envelope_json
