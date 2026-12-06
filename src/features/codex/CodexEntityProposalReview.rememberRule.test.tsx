@@ -81,7 +81,7 @@ function bindProposal(surface: string): CodexEntityReviewProposal {
   };
 }
 
-function publish() {
+function publish(overrides: Partial<CodexEntityReviewProposal> = {}) {
   const projection: CodexStructureExtractionReviewProjection = {
     runId: "run-1",
     projectId: "project-a",
@@ -97,7 +97,7 @@ function publish() {
       failed: 0,
       cancelled: 0,
     },
-    proposals: [bindProposal("ミラ")],
+    proposals: [{ ...bindProposal("ミラ"), ...overrides }],
     relationProposals: [],
     baseDetailProposals: [],
     phaseProposals: [],
@@ -113,6 +113,14 @@ function publish() {
           ref: "K0001",
           sourceKey: "entry-hawk",
           name: "ミラ・ホーク",
+          typeRef: "T0001",
+          expectedVersion: 1,
+          aliases: [],
+        },
+        {
+          ref: "K0002",
+          sourceKey: "entry-thorn",
+          name: "ミラ・ソーン",
           typeRef: "T0001",
           expectedVersion: 1,
           aliases: [],
@@ -184,6 +192,37 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     ).toHaveTextContent("次の解析から「ミラ」を「ミラ・ホーク」に結びます");
     await waitFor(() => expect(mocks.list).toHaveBeenCalledWith("project-a"));
   });
+  it("旗を開くと、規則で結んだ提案に「規則で結んだ」と選び直しを出す（旗が閉じている間と、規則で結んでいない提案には出さない）", async () => {
+    publish({ learnedRuleBound: true });
+    const closed = render(<CodexEntityProposalReview />);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByTestId("codex-rebind-rule")).not.toBeInTheDocument();
+    closed.unmount();
+
+    vi.stubEnv("VITE_CODEX_IDENTITY_CORRECTION_UI", "true");
+    const open = render(<CodexEntityProposalReview />);
+    expect(
+      await screen.findByTestId(
+        "codex-rebind-rule-badge",
+        {},
+        { timeout: 10_000 },
+      ),
+    ).toHaveTextContent("規則で結んだ");
+    expect(screen.getByTestId("codex-rebind-rule-target")).toHaveTextContent(
+      "ミラ・ホーク",
+    );
+    open.unmount();
+
+    publish({ learnedRuleBound: false });
+    render(<CodexEntityProposalReview />);
+    await screen.findByTestId(
+      "codex-remember-rule-offer",
+      {},
+      { timeout: 10_000 },
+    );
+    expect(screen.queryByTestId("codex-rebind-rule")).not.toBeInTheDocument();
+  });
+
   it("覚えた後に読み直しが成功しても、選択は変わらず、確認画面の本体に結果の知らせが残る", async () => {
     vi.stubEnv("VITE_CODEX_IDENTITY_CORRECTION_UI", "true");
     publish();
