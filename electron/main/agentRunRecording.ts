@@ -70,6 +70,31 @@ export function createAgentRunRecording({
   const watchedSenders = new Map<number, () => () => boolean>();
   const destroyedSenders = new WeakSet<SenderLike>();
   let shutdownResult: Promise<void> | undefined;
+  let profileResult: Promise<void> | undefined;
+
+  /**
+   * profile の制限の有効化（DR 5-4a）。egress の参加者の quiesce と forceStop が
+   * 同じ関数を呼ぶ。記録は外へ送らないので、失敗・時間切れでも有効化を失敗させない。
+   */
+  function interruptForProfile(): Promise<void> {
+    profileResult ??= (async () => {
+      try {
+        if (!recorderDeps.isEnabled()) return;
+        const result = await raceDeadline(
+          Promise.resolve().then(() =>
+            recorder.interruptAll("profile_switched"),
+          ),
+          shutdownDeadlineMs,
+        );
+        if (result === TIMED_OUT) warn("AGENT_RUN_PROFILE_INTERRUPT_TIMEOUT");
+        else if (result.length > 0)
+          warn("AGENT_RUN_PROFILE_INTERRUPT_UNSETTLED");
+      } catch {
+        warn("AGENT_RUN_PROFILE_INTERRUPT_FAILED");
+      }
+    })();
+    return profileResult;
+  }
 
   function shutdown(): Promise<void> {
     shutdownResult ??= (async () => {
@@ -158,5 +183,5 @@ export function createAgentRunRecording({
     return capture();
   }
 
-  return { recorder, lifecycle, shutdown, watchSender };
+  return { recorder, lifecycle, shutdown, interruptForProfile, watchSender };
 }

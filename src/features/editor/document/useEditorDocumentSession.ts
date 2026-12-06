@@ -1,5 +1,6 @@
-import { useState, useSyncExternalStore } from "react";
-import { createSceneSession } from "@/features/editor/sceneSession/sceneSession";
+import { useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { createPaneSessionBinding } from "@/features/editor/sceneSession/paneSessionBinding";
+import { acquireSceneSession } from "@/features/editor/sceneSession/sceneSessionRegistry";
 import type { EditorMutationGate } from "./mutationGate";
 
 export interface EditorDocumentSession {
@@ -17,38 +18,39 @@ export interface EditorDocumentSession {
  * React-facing view of the editor's session. The state lives in a non-React
  * scene session (`sceneSession.ts`) and the mutation rules in the
  * EditorMutationGate, so async save/load behavior stays directly testable.
- * This hook only subscribes to the session and hands out stable handles.
- * Today every pane owns one session; the callers do not depend on that.
+ *
+ * The pane hands out one set of handles for its whole life. `sharedKey` picks
+ * which scene session they point at: panes that pass the same key share one
+ * session (version, edit generation, unsaved, saving), and `null` keeps the
+ * pane's own session. No caller passes a key yet, so each pane still has its
+ * own session.
  */
-export function useEditorDocumentSession(): EditorDocumentSession {
-  const [handles] = useState(() => {
-    const session = createSceneSession();
-    const mutationGate = session.createGate();
-    return {
-      session,
-      mutationGate,
-      setDirtyRef: {
-        current: (dirty: boolean) => {
-          if (dirty) mutationGate.markEdited();
-          session.setDirty(dirty);
-        },
-      },
+export function useEditorDocumentSession(
+  sharedKey: string | null = null,
+): EditorDocumentSession {
+  const [pane] = useState(createPaneSessionBinding);
+  useLayoutEffect(() => {
+    if (sharedKey === null) return;
+    const lease = acquireSceneSession(sharedKey);
+    pane.bind(lease.session);
+    return () => {
+      pane.bindPrivate();
+      lease.release();
     };
-  });
-  const { session, mutationGate, setDirtyRef } = handles;
+  }, [pane, sharedKey]);
   const { isDirty, isSaving, loadedPhaseId } = useSyncExternalStore(
-    session.subscribe,
-    session.getState,
+    pane.subscribe,
+    pane.getState,
   );
 
   return {
-    mutationGate,
+    mutationGate: pane.mutationGate,
     isDirty,
     isSaving,
     loadedPhaseId,
-    isDirtyRef: session.isDirtyRef,
-    setDirtyRef,
-    setSaving: session.setSaving,
-    setLoadedPhaseId: session.setLoadedPhaseId,
+    isDirtyRef: pane.isDirtyRef,
+    setDirtyRef: pane.setDirtyRef,
+    setSaving: pane.setSaving,
+    setLoadedPhaseId: pane.setLoadedPhaseId,
   };
 }
