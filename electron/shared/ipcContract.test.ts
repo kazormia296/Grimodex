@@ -6051,11 +6051,16 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     const events = [{ kind: "insert" }];
     const env = await dispatchInvoke(
       "timelapse_append_batch",
-      { projectId: "p1", sessionId: "s1", events },
+      {
+        projectId: "p1",
+        sessionId: "s1",
+        events,
+        expectedAuthorityInstanceId: "7",
+      },
       { backend, shell: noShell },
     );
     expect(calls).toEqual([
-      { method: "timelapseAppendBatch", args: ["p1", "s1", events] },
+      { method: "timelapseAppendBatch", args: ["p1", "s1", events, "7"] },
     ]);
     expect(env).toEqual({
       ok: true,
@@ -6082,6 +6087,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
             }),
           },
         ],
+        expectedAuthorityInstanceId: "7",
       },
       { backend, shell: noShell },
     );
@@ -14247,6 +14253,15 @@ describe("PUB-G #36 unsaved-edits guard contract (DR-PUBG-36-1)", () => {
         "WORKSPACE_SWITCHING: workspace is switching; DB access is temporarily rejected",
       )?.code,
     ).toBe("WORKSPACE_SWITCHING");
+    expect(
+      classifyKnownIpcError(
+        "TIMELAPSE_APPEND_AUTHORITY_CHANGED: workspace authority changed",
+      ),
+    ).toMatchObject({
+      code: "TIMELAPSE_APPEND_AUTHORITY_CHANGED",
+      retryable: false,
+      outcome: "failed",
+    });
   });
 });
 
