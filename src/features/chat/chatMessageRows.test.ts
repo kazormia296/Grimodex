@@ -111,6 +111,26 @@ describe("isBlankAssistantRow / visibleChatRows", () => {
     expect(visibleChatRows(rows, false).map((r) => r.id)).toEqual(["u1"]);
   });
 
+  it("空の停止行は承認満了のときだけ一覧に残す", () => {
+    const timedOut = row("timeout", "assistant", "", {
+      stopped: true,
+      stop_reason: "approval_timeout",
+    });
+    const stopped = row("stop", "assistant", "", {
+      stopped: true,
+      stop_reason: "stopped",
+    });
+    const invalid = row("invalid", "assistant", "", {
+      stopped: true,
+      stop_reason: true,
+    });
+    expect(isBlankAssistantRow(timedOut)).toBe(false);
+    expect(isBlankAssistantRow(stopped)).toBe(true);
+    expect(visibleChatRows([timedOut, stopped, invalid], false)).toEqual([
+      timedOut,
+    ]);
+  });
+
   it("hides blank rows and system rows from the list but keeps a trailing one while streaming", () => {
     const rows = [
       row("s", "system", "sys"),
