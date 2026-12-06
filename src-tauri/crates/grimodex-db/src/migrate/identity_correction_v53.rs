@@ -68,12 +68,19 @@ fn rebuild(conn: &Connection) -> anyhow::Result<()> {
     )?;
     ensure!(!different, "v53 rule rebuild changed rule data or rowids");
 
+    let legacy_alter_table: bool =
+        conn.pragma_query_value(None, "legacy_alter_table", |row| row.get(0))?;
+    // Skip schema validation while views and other tables' triggers reference the dropped table.
+    conn.pragma_update(None, "legacy_alter_table", true)?;
     // Keep the original name until DROP so SQLite leaves child REFERENCES intact.
-    conn.execute_batch(
+    let result = conn.execute_batch(
         "DROP TABLE identity_correction_rule_revisions;
          ALTER TABLE identity_correction_rule_revisions_v53
          RENAME TO identity_correction_rule_revisions;",
-    )?;
+    );
+    conn.pragma_update(None, "legacy_alter_table", legacy_alter_table)
+        .context("restore legacy_alter_table after v53 rule rename")?;
+    result?;
     for sql in &dependents {
         conn.execute_batch(sql)?;
     }

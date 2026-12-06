@@ -419,6 +419,92 @@ fn v53_workspace_open_preserves_history_and_repairs_old_checks_even_with_current
 }
 
 #[test]
+fn v53_workspace_open_preserves_external_rule_view_and_trigger() {
+    use crate::migration_supervisor::{open_or_migrate_workspace_db, WorkspaceOpenDbOutcome};
+
+    let dir = std::env::temp_dir().join(format!("grimodex-rules-v53-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).expect("create workspace");
+    let db = Database::new(&dir.join("grimodex.db")).expect("open v52 fixture");
+    seed_physical_v52_rules(&db, 52, RULES_V52_DDL);
+    let dependent_sql = |conn: &Connection| -> anyhow::Result<Vec<String>> {
+        Ok(conn
+            .prepare(
+                "SELECT sql FROM sqlite_master
+                 WHERE name IN ('test_rule_view', 'test_application_trigger') ORDER BY name",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let (sql_before, rows_before) = db
+        .with_conn(|conn| {
+            assert!(!conn.pragma_query_value(None, "legacy_alter_table", |row| row.get::<_, bool>(0))?);
+            conn.execute_batch(
+                "CREATE VIEW test_rule_view AS SELECT id FROM identity_correction_rule_revisions;
+                 CREATE TRIGGER test_application_trigger BEFORE INSERT ON identity_correction_applications
+                 BEGIN
+                     SELECT RAISE(ABORT, 'TEST_RULE_TRIGGER_FIRED')
+                     FROM identity_correction_rule_revisions WHERE id = NEW.rule_revision_id;
+                 END;",
+            )?;
+            Ok((dependent_sql(conn)?, authority_rows(conn)?))
+        })
+        .expect("add rule dependents outside the rebuilt table");
+    assert_eq!(sql_before.len(), 2);
+    assert_eq!(rows_before.len(), 5);
+    drop(db);
+
+    let result = open_or_migrate_workspace_db(&dir).expect("open workspace");
+    let WorkspaceOpenDbOutcome::Migrated {
+        from_schema,
+        to_schema,
+        opened,
+        ..
+    } = result
+    else {
+        panic!("expected migration with a rule view and trigger, got {result:?}");
+    };
+    assert_eq!((from_schema, to_schema), (52, 53));
+    opened
+        .database
+        .with_conn(|conn| {
+            assert_eq!(dependent_sql(conn)?, sql_before);
+            assert_eq!(authority_rows(conn)?, rows_before);
+            assert!(
+                grimodex_core::workspace_schema::has_identity_correction_application_rule_fk(conn)?
+            );
+            assert!(!conn
+                .prepare("PRAGMA foreign_key_check('identity_correction_applications')")?
+                .exists([])?);
+            assert!(!conn
+                .pragma_query_value(None, "legacy_alter_table", |row| row.get::<_, bool>(0))?);
+            let rule_id: String = conn.query_row(
+                "SELECT id FROM test_rule_view WHERE id = 'rule-r1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(rule_id, "rule-r1");
+            let error = insert_application(
+                conn,
+                "test-application",
+                &rule_id,
+                "extraction",
+                "conflict",
+                None,
+                Some("test-batch"),
+            )
+            .expect_err("the application trigger aborts the insert");
+            assert!(
+                error.to_string().contains("TEST_RULE_TRIGGER_FIRED"),
+                "{error}"
+            );
+            Ok(())
+        })
+        .expect("verify dependent SQL, history and behavior after migration");
+    drop(opened);
+    std::fs::remove_dir_all(dir).expect("remove test workspace");
+}
+
+#[test]
 fn v53_rule_rebuild_rolls_back_after_drop_and_can_retry() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
@@ -452,6 +538,7 @@ fn v53_rule_rebuild_rolls_back_after_drop_and_can_retry() {
         assert_eq!(authority_rows(conn)?, before);
         assert!(conn.is_autocommit());
         assert!(conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))?);
+        assert!(!conn.pragma_query_value(None, "legacy_alter_table", |row| row.get::<_, bool>(0))?);
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?,
             52
@@ -461,7 +548,12 @@ fn v53_rule_rebuild_rolls_back_after_drop_and_can_retry() {
     })
     .expect("old table and children survived, connection settings restored");
     db.migrate().expect("retry without injected failure");
-    assert_eq!(db.with_conn(authority_rows).unwrap(), before);
+    db.with_conn(|conn| {
+        assert_eq!(authority_rows(conn)?, before);
+        assert!(!conn.pragma_query_value(None, "legacy_alter_table", |row| row.get::<_, bool>(0))?);
+        Ok(())
+    })
+    .expect("retry preserves history and restores connection settings");
 }
 
 #[test]
