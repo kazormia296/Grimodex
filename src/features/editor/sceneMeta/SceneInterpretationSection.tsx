@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
 import { CollapsibleSection } from "@/features/layout/CollapsibleSection";
@@ -27,46 +27,63 @@ export function SceneInterpretationSection(
 ) {
   const { t } = useTranslation();
   const [loaded, setLoaded] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const restoreFocus = useRef(false);
+
+  useLayoutEffect(() => {
+    if (loaded && restoreFocus.current) {
+      rootRef.current
+        ?.querySelector<HTMLButtonElement>("button[aria-expanded]")
+        ?.focus({ preventScroll: true });
+    }
+  }, [loaded]);
 
   if (!props.projectId || !props.sceneId) return null;
 
   const title = t("editor.sceneDetail.interpretation.title", "この場面の解釈");
-  const load = () => setLoaded(true);
+  const load = () => {
+    restoreFocus.current =
+      rootRef.current?.contains(document.activeElement) ?? false;
+    setLoaded(true);
+  };
+  const onPanelMounted = () => {
+    if (!restoreFocus.current) return;
+    rootRef.current
+      ?.querySelector<HTMLButtonElement>("button[aria-expanded]")
+      ?.focus({ preventScroll: true });
+    restoreFocus.current = false;
+  };
 
-  if (!loaded) {
-    return (
-      <div data-testid="scene-interpretation-section">
+  return (
+    <div ref={rootRef} data-testid="scene-interpretation-section">
+      {loaded ? (
+        <Suspense
+          fallback={
+            <CollapsibleSection
+              title={title}
+              open
+              onToggle={() => {}}
+              actions={
+                <Loader2
+                  className="h-3 w-3 animate-spin text-muted-foreground"
+                  aria-label={t(
+                    "editor.sceneDetail.interpretation.loading",
+                    "読み込み中…",
+                  )}
+                />
+              }
+            >
+              {null}
+            </CollapsibleSection>
+          }
+        >
+          <Panel {...props} initialOpen onMounted={onPanelMounted} />
+        </Suspense>
+      ) : (
         <CollapsibleSection title={title} open={false} onToggle={load}>
           {null}
         </CollapsibleSection>
-      </div>
-    );
-  }
-
-  return (
-    <Suspense
-      fallback={
-        <div>
-          <CollapsibleSection
-            title={title}
-            open
-            onToggle={load}
-            actions={
-              <Loader2
-                className="h-3 w-3 animate-spin text-muted-foreground"
-                aria-label={t(
-                  "editor.sceneDetail.interpretation.loading",
-                  "読み込み中…",
-                )}
-              />
-            }
-          >
-            {null}
-          </CollapsibleSection>
-        </div>
-      }
-    >
-      <Panel {...props} initialOpen />
-    </Suspense>
+      )}
+    </div>
   );
 }

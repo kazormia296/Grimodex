@@ -31,6 +31,7 @@ const QUOTES_SHOWN = 2;
 
 interface SceneInterpretationPanelProps extends SceneInterpretationSectionProps {
   readonly initialOpen?: boolean;
+  readonly onMounted?: () => void;
 }
 
 type ReapproveState =
@@ -62,6 +63,7 @@ export function SceneInterpretationPanel({
   sceneTitleOf,
   refreshKey,
   initialOpen,
+  onMounted,
 }: SceneInterpretationPanelProps) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(initialOpen ?? false);
@@ -76,9 +78,14 @@ export function SceneInterpretationPanel({
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const pressing = useRef(false);
+  const onMountedRef = useRef(onMounted);
+  onMountedRef.current = onMounted;
   useEffect(() => {
     setReapprove({ kind: "idle" });
   }, [scope]);
+  useEffect(() => {
+    onMountedRef.current?.();
+  }, []);
 
   if (!projectId || !sceneId) return null;
 
@@ -124,113 +131,111 @@ export function SceneInterpretationPanel({
   };
 
   return (
-    <div data-testid="scene-interpretation-section">
-      <CollapsibleSection
-        title={t(`${PREFIX}.title`, "この場面の解釈")}
-        open={open}
-        onToggle={() => setOpen((value) => !value)}
-        actions={
-          status === "loading" && items.length === 0 ? (
-            <Loader2
-              className="h-3 w-3 animate-spin text-muted-foreground"
-              aria-label={t(`${PREFIX}.loading`, "読み込み中…")}
-            />
-          ) : countText ? (
-            <span
-              data-testid="scene-interpretation-count"
-              className="text-[10px] text-muted-foreground"
+    <CollapsibleSection
+      title={t(`${PREFIX}.title`, "この場面の解釈")}
+      open={open}
+      onToggle={() => setOpen((value) => !value)}
+      actions={
+        status === "loading" && items.length === 0 ? (
+          <Loader2
+            className="h-3 w-3 animate-spin text-muted-foreground"
+            aria-label={t(`${PREFIX}.loading`, "読み込み中…")}
+          />
+        ) : countText ? (
+          <span
+            data-testid="scene-interpretation-count"
+            className="text-[10px] text-muted-foreground"
+          >
+            {countText}
+          </span>
+        ) : null
+      }
+    >
+      <div className="min-w-0 py-1 text-[11px]">
+        {status === "loading" && items.length === 0 && (
+          <p className="px-3 py-2 text-muted-foreground">
+            {t(`${PREFIX}.loading`, "読み込み中…")}
+          </p>
+        )}
+        {status === "error" && (
+          <div role="alert" className="px-3 py-2">
+            <p className="text-destructive">
+              {t(`${PREFIX}.loadFailed`, "提案を読み込めませんでした")}
+            </p>
+            <button
+              type="button"
+              className="mt-1 rounded border border-border px-2 py-0.5 hover:bg-muted"
+              onClick={() => void proposals.reload()}
             >
-              {countText}
-            </span>
-          ) : null
-        }
-      >
-        <div className="min-w-0 py-1 text-[11px]">
-          {status === "loading" && items.length === 0 && (
-            <p className="px-3 py-2 text-muted-foreground">
-              {t(`${PREFIX}.loading`, "読み込み中…")}
-            </p>
-          )}
-          {status === "error" && (
-            <div role="alert" className="px-3 py-2">
-              <p className="text-destructive">
-                {t(`${PREFIX}.loadFailed`, "提案を読み込めませんでした")}
-              </p>
-              <button
-                type="button"
-                className="mt-1 rounded border border-border px-2 py-0.5 hover:bg-muted"
-                onClick={() => void proposals.reload()}
-              >
-                {t(`${PREFIX}.retry`, "再読み込み")}
-              </button>
-            </div>
-          )}
-          {status === "ready" && items.length === 0 && (
-            <p className="px-3 py-2 text-muted-foreground">
-              {t(`${PREFIX}.empty`, "この場面を根拠にする提案はありません")}
-            </p>
-          )}
-          {items.length > 0 && (
-            <ul>
-              {items.map((item) => (
-                <SceneProposalCard
-                  key={item.proposalId}
-                  item={item}
-                  sceneTitleOf={sceneTitleOf}
-                  text={text}
-                />
-              ))}
-            </ul>
-          )}
-          {status === "ready" && error != null && (
-            <p role="status" className="px-3 py-1 text-muted-foreground">
+              {t(`${PREFIX}.retry`, "再読み込み")}
+            </button>
+          </div>
+        )}
+        {status === "ready" && items.length === 0 && (
+          <p className="px-3 py-2 text-muted-foreground">
+            {t(`${PREFIX}.empty`, "この場面を根拠にする提案はありません")}
+          </p>
+        )}
+        {items.length > 0 && (
+          <ul>
+            {items.map((item) => (
+              <SceneProposalCard
+                key={item.proposalId}
+                item={item}
+                sceneTitleOf={sceneTitleOf}
+                text={text}
+              />
+            ))}
+          </ul>
+        )}
+        {status === "ready" && error != null && (
+          <p role="status" className="px-3 py-1 text-muted-foreground">
+            {t(
+              `${PREFIX}.refreshFailed`,
+              "最新の状態を読み込めませんでした。表示は前に読んだものです",
+            )}
+          </p>
+        )}
+        {hasMore && (
+          <div className="px-3 py-1">
+            <button
+              type="button"
+              disabled={loadingMore}
+              className="rounded border border-border px-2 py-0.5 hover:bg-muted disabled:opacity-50"
+              onClick={() => void proposals.loadMore()}
+            >
+              {t(`${PREFIX}.loadMore`, "続きを読み込む")}
+            </button>
+          </div>
+        )}
+        {targets.length > 0 && (
+          <div className="border-t border-border px-3 py-2">
+            <button
+              type="button"
+              data-testid="scene-interpretation-reapprove"
+              disabled={reapprove.kind === "running"}
+              className="rounded border border-border px-2 py-0.5 text-left hover:bg-muted disabled:opacity-50"
+              onClick={() => void press()}
+            >
               {t(
-                `${PREFIX}.refreshFailed`,
-                "最新の状態を読み込めませんでした。表示は前に読んだものです",
+                `${PREFIX}.reapprove.button`,
+                "この場面の分を承認し直す（対象 {{count}} 件）",
+                { count: targets.length },
               )}
-            </p>
-          )}
-          {hasMore && (
-            <div className="px-3 py-1">
-              <button
-                type="button"
-                disabled={loadingMore}
-                className="rounded border border-border px-2 py-0.5 hover:bg-muted disabled:opacity-50"
-                onClick={() => void proposals.loadMore()}
-              >
-                {t(`${PREFIX}.loadMore`, "続きを読み込む")}
-              </button>
-            </div>
-          )}
-          {targets.length > 0 && (
-            <div className="border-t border-border px-3 py-2">
-              <button
-                type="button"
-                data-testid="scene-interpretation-reapprove"
-                disabled={reapprove.kind === "running"}
-                className="rounded border border-border px-2 py-0.5 text-left hover:bg-muted disabled:opacity-50"
-                onClick={() => void press()}
-              >
+            </button>
+            {hasMore && (
+              <p className="mt-1 text-muted-foreground">
                 {t(
-                  `${PREFIX}.reapprove.button`,
-                  "この場面の分を承認し直す（対象 {{count}} 件）",
-                  { count: targets.length },
+                  `${PREFIX}.reapprove.partial`,
+                  "読み込んだ分だけが対象です。続きを読み込むと、対象が増えることがあります。",
                 )}
-              </button>
-              {hasMore && (
-                <p className="mt-1 text-muted-foreground">
-                  {t(
-                    `${PREFIX}.reapprove.partial`,
-                    "読み込んだ分だけが対象です。続きを読み込むと、対象が増えることがあります。",
-                  )}
-                </p>
-              )}
-            </div>
-          )}
-          <ReapproveNote state={reapprove} text={text} />
-        </div>
-      </CollapsibleSection>
-    </div>
+              </p>
+            )}
+          </div>
+        )}
+        <ReapproveNote state={reapprove} text={text} />
+      </div>
+    </CollapsibleSection>
   );
 }
 

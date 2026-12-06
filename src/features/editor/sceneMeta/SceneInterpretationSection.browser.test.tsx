@@ -7,6 +7,7 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type {
   SceneProposalItem,
   SceneProposalPage,
@@ -64,6 +65,27 @@ const PAGE: SceneProposalPage = {
 
 const sceneTitleOf = (id: string) =>
   id === "s1" ? "朝の教室" : `${LONG_WORD}-${id}`;
+
+it("keeps focus on the expanded heading when opened with Enter", async () => {
+  list.mockResolvedValue(PAGE);
+  const user = userEvent.setup();
+  render(
+    <SceneInterpretationSection
+      projectId="proj"
+      sceneId="s1"
+      sceneTitleOf={sceneTitleOf}
+    />,
+  );
+  const toggle = screen.getByRole("button", { name: /この場面の解釈/ });
+  toggle.focus();
+  expect(document.activeElement).toBe(toggle);
+  await user.keyboard("{Enter}");
+
+  await screen.findAllByTestId("scene-interpretation-card");
+  expect(document.activeElement).toBe(
+    screen.getByRole("button", { name: /この場面の解釈/, expanded: true }),
+  );
+});
 
 describe("SceneInterpretationSection — 狭い幅での収まり (幾何 invariant)", () => {
   it.each([82, 130, 200, 320])(

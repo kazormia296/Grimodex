@@ -99,26 +99,55 @@ describe("SceneInterpretationSection", () => {
   it("is closed by default and reads nothing until it is opened (S1)", async () => {
     list.mockResolvedValue(page([item()]));
     renderSection();
-    expect(
-      screen.getByRole("button", { name: /この場面の解釈/ }),
-    ).toHaveAttribute("aria-expanded", "false");
+    const section = screen.getByTestId("scene-interpretation-section");
+    const toggle = screen.getByRole("button", { name: /この場面の解釈/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(list).not.toHaveBeenCalled();
     expect(screen.queryByTestId("scene-interpretation-card")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /この場面の解釈/ }));
-    expect(
-      screen.getByRole("button", { name: /この場面の解釈/ }),
-    ).toHaveAttribute("aria-expanded", "true");
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: /この場面の解釈/, expanded: true }),
+    );
     expect(screen.getByLabelText("読み込み中…")).toBeTruthy();
+    expect(screen.getByTestId("scene-interpretation-section")).toBe(section);
     expect(list).not.toHaveBeenCalled();
 
     expect(await screen.findByTestId("scene-interpretation-card")).toBeTruthy();
-    expect(screen.getByTestId("scene-interpretation-section")).toBeTruthy();
+    expect(screen.getByTestId("scene-interpretation-section")).toBe(section);
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: /この場面の解釈/, expanded: true }),
+    );
     expect(list).toHaveBeenCalledTimes(1);
     expect(list.mock.calls[0][0]).toMatchObject({
       projectId: "proj",
       sceneId: "s1",
     });
+  });
+
+  it("keeps focus on the expanded heading when opened with focus", async () => {
+    list.mockResolvedValue(page([item()]));
+    renderSection();
+    const toggle = screen.getByRole("button", { name: /この場面の解釈/ });
+    toggle.focus();
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.click(toggle);
+
+    await screen.findByTestId("scene-interpretation-card");
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: /この場面の解釈/, expanded: true }),
+    );
+  });
+
+  it("does not take focus when opened without focus", async () => {
+    list.mockResolvedValue(page([item()]));
+    renderSection();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.click(screen.getByRole("button", { name: /この場面の解釈/ }));
+
+    await screen.findByTestId("scene-interpretation-card");
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("reuses the loaded proposals when reopened and stays open when the scene changes", async () => {
