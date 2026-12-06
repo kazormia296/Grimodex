@@ -366,8 +366,18 @@ describe("記録の製品の組み立て（実 Native・実 gate、DR 5-4b-2）"
     });
     if (started.kind !== "recorded") throw new Error("expected a recorded Run");
 
-    // gate の有効化の stage 3 が、登録された参加者を呼ぶ（確定は対象外なので失敗してよい）。
-    await activateGateForTest(gate).catch(() => undefined);
+    // gate の有効化の stage 3 が、登録された参加者を呼ぶ（確定は対象外なので、有効化自体は
+    // 閉じる側に倒れてよい）。その時の gate の警告は、この試験の出力に出さない
+    // （electron-native の wrapper 試験は出力の中の失敗の語を禁じる）。
+    const gateLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await activateGateForTest(gate).catch(() => undefined);
+      expect(gateLog).toHaveBeenCalledWith(
+        expect.stringContaining("D2a profile activation"),
+      );
+    } finally {
+      gateLog.mockRestore();
+    }
     const { rows } = JSON.parse(
       await native.dbExecute(
         "SELECT status, interrupt_reason FROM agent_runs WHERE run_id = ?",
