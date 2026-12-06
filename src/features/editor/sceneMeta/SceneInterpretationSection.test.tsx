@@ -27,6 +27,7 @@ import {
 } from "@/features/concurrency/externalWriteFeed";
 import { SceneInterpretationMount } from "./SceneInterpretationMount";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
+import { currentSceneCardResult } from "./sceneProposalPresentation";
 
 const list = vi.fn();
 const reapprove = vi.fn();
@@ -882,7 +883,14 @@ describe("Scene interpretation card operations", () => {
   ] satisfies [string, ChronicleProposalActionResult, string, string][])(
     "renders %s in ja and en and refreshes",
     async (_kind, result, ja, en) => {
-      list.mockResolvedValue(page([item()]));
+      // Native lists the proposal as approved once the approval is recorded.
+      const refreshed =
+        result.kind === "approved-not-applied"
+          ? item({ reviewState: "approved" })
+          : item();
+      list
+        .mockResolvedValueOnce(page([item()]))
+        .mockResolvedValue(page([refreshed]));
       approve.mockResolvedValue(result);
       renderSection();
       await openSection();
@@ -1520,5 +1528,36 @@ describe("SceneInterpretationSection", () => {
       );
       view.unmount();
     }
+  });
+});
+
+describe("currentSceneCardResult — 承認済み・設定待ちの結果", () => {
+  const notApplied = {
+    kind: "approved-not-applied",
+    ref: bound,
+    reason: "review-only",
+    applied: false,
+    approvalRecorded: true,
+  } as const;
+
+  it("承認済み・未取り込みの間だけ残す（承認で版が替わっても残る）", () => {
+    const current = item({ reviewState: "approved" });
+    expect(currentSceneCardResult(current, notApplied)).toBe(notApplied);
+    expect(
+      currentSceneCardResult(
+        item({ reviewState: "approved", revisionId: "r2" }),
+        notApplied,
+      ),
+    ).toBe(notApplied);
+  });
+
+  it.each([
+    ["ダイアログで保留された", { reviewState: "held" }],
+    [
+      "年表に取り込まれた",
+      { reviewState: "approved", chronicleState: "applied" },
+    ],
+  ])("%s提案では外す", (_name, over) => {
+    expect(currentSceneCardResult(item(over), notApplied)).toBeNull();
   });
 });

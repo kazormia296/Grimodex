@@ -223,7 +223,16 @@ interface SceneCardButton {
 export function currentSceneCardResult(
   item: SceneProposalItem,
   result: ChronicleProposalActionResult,
-): ChronicleProposalActionResult {
+): ChronicleProposalActionResult | null {
+  // "Approved, import waits on settings" holds while Native still lists the
+  // proposal as approved and not imported. Once it is decided otherwise (the
+  // dialog held it) the card's own states already say what holds. The
+  // revision is not compared: approval itself moves a proposal to a child one.
+  if (
+    result.kind === "approved-not-applied" &&
+    (item.reviewState !== "approved" || item.chronicleState !== "not-applied")
+  )
+    return null;
   if (
     (result.kind === "duplicate-review-required" ||
       (result.kind === "failed" && result.retry !== "reload")) &&
