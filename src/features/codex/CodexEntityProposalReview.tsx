@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
 import { BLOCKED_REASON_LEARNED_RULE_CHANGED } from "./extraction/blockedReasons";
 import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
+import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
 import { CodexEntityProposalCard } from "./CodexEntityProposalCard";
 import { CodexEntityResolutionPicker } from "./CodexEntityResolutionPicker";
 import { isCodexStructureSourceStale } from "./codexStructureSaveFailure";
@@ -91,6 +92,11 @@ export function CodexEntityProposalReview({
         (proposal) => proposal.proposalId === selectedProposalId,
       ) ?? null,
     [proposals, selectedProposalId],
+  );
+
+  const sceneNotes = useMemo(
+    () => computeProposalSceneNotes(proposals),
+    [proposals],
   );
 
   const [draftName, setDraftName] = useState<string | null>(null);
@@ -368,6 +374,7 @@ export function CodexEntityProposalReview({
                 proposal={proposal}
                 selected={proposal.proposalId === selectedProposalId}
                 targetName={targetNameOf(proposal)}
+                sceneNote={sceneNotes.get(proposal.proposalId)}
                 onSelect={() => handleSelect(proposal.proposalId)}
                 onDecide={(status) => {
                   if (!boundToStore) return;
