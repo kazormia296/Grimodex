@@ -85,7 +85,7 @@ describe("index.ts: the owner is an egress participant, a quit step and an event
       /loadReadBindings: \(\) => import\("\.\/mastraTurnReadBindings\.js"\),/,
     );
     expect(INDEX).toMatch(
-      /aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, \{ enabled: false \}, \);/,
+      /aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, \{ enabled: false \}, undefined, createPanelWorkspaceFollow\(\{/,
     );
     // One owner and one loader in the whole product.
     for (const file of fs.readdirSync(path.join(repoRoot, "electron/main"))) {

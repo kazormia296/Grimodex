@@ -32,6 +32,7 @@ class FakeBrowserWindow {
 
   focus = vi.fn();
   show = vi.fn();
+  showInactive = vi.fn();
   maximize = vi.fn();
   setFullScreen = vi.fn((active: boolean) => {
     this.fullScreen = active;
@@ -71,6 +72,16 @@ class FakeBrowserWindow {
     const list = this.onceHandlers.get(event) ?? [];
     list.push(fn);
     this.onceHandlers.set(event, list);
+    return this;
+  }
+
+  removeListener(event: string, fn: Handler): this {
+    for (const map of [this.handlers, this.onceHandlers]) {
+      map.set(
+        event,
+        (map.get(event) ?? []).filter((candidate) => candidate !== fn),
+      );
+    }
     return this;
   }
 
@@ -134,8 +145,13 @@ vi.mock("electron", () => ({
   },
 }));
 
-const { createMainWindow, focusPanelWindow, hasPanelWindow, openPanelWindow } =
-  await import("./windows.js");
+const {
+  createMainWindow,
+  focusPanelWindow,
+  hasPanelWindow,
+  openPanelWindow,
+  panelWindowControl,
+} = await import("./windows.js");
 
 const savedRendererUrl = process.env.ELECTRON_RENDERER_URL;
 
@@ -365,6 +381,51 @@ describe("openPanelWindow / focusPanelWindow（§6.5）", () => {
     expect(win.setFullScreen).not.toHaveBeenCalled();
   });
 
+  it("切替の間の閉じ直し（DR-JF-14）: 閉じるまで待ち、閉じなければ残し、focus を奪わず開き直す", async () => {
+    createMainWindow();
+    openPanelWindow("panel-map", {});
+    const win = FakeBrowserWindow.instances.at(-1)!;
+    expect(panelWindowControl.panelLabelOf(win)).toBe("panel-map");
+    expect(panelWindowControl.openLabels()).toContain("panel-map");
+
+    // 画面が閉じない（保存の失敗や確認中）窓は、上限で false。窓は残る。
+    let refusing = true;
+    win.on("close", (event) => {
+      if (refusing) (event as { preventDefault(): void }).preventDefault();
+    });
+    vi.useFakeTimers();
+    try {
+      const waiting = panelWindowControl.close("panel-map", 50);
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(waiting).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(hasPanelWindow("panel-map")).toBe(true);
+
+    refusing = false;
+    await expect(panelWindowControl.close("panel-map", 50)).resolves.toBe(true);
+    expect(hasPanelWindow("panel-map")).toBe(false);
+    expect(panelWindowControl.panelLabelOf(win)).toBeNull();
+
+    panelWindowControl.reopen("panel-map");
+    const reopened = FakeBrowserWindow.instances.at(-1)!;
+    expect(reopened).not.toBe(win);
+    reopened.emit("ready-to-show");
+    expect(reopened.showInactive).toHaveBeenCalledTimes(1);
+    expect(reopened.show).not.toHaveBeenCalled();
+    // 既にある窓は触らない。
+    panelWindowControl.reopen("panel-map");
+    expect(reopened.focus).not.toHaveBeenCalled();
+  });
+
+  it("主窓は別窓として扱わない（DR-JF-14）", () => {
+    const main = createMainWindow() as unknown as FakeBrowserWindow;
+    expect(panelWindowControl.panelLabelOf(main)).toBeNull();
+    expect(panelWindowControl.panelLabelOf(null)).toBeNull();
+    expect(panelWindowControl.openLabels()).not.toContain("main");
+  });
+
   it("メイン窓 closed で全パネル窓へ close が伝播し、registry から消える", () => {
     const main = createMainWindow() as unknown as FakeBrowserWindow;
     const panel = panelInstances()[0];
@@ -378,5 +439,16 @@ describe("openPanelWindow / focusPanelWindow（§6.5）", () => {
     expect(panel.close).toHaveBeenCalled();
     expect(panel.destroyed).toBe(true);
     expect(focusPanelWindow("panel-codex")).toBe(false);
+  });
+
+  it("主窓が閉じた後は別窓を開き直さない（DR-JF-14）", () => {
+    const main = createMainWindow() as unknown as FakeBrowserWindow;
+    main.destroyed = true;
+    main.emit("closed");
+    const before = FakeBrowserWindow.instances.length;
+
+    panelWindowControl.reopen("panel-map");
+
+    expect(FakeBrowserWindow.instances).toHaveLength(before);
   });
 });
