@@ -91,6 +91,10 @@ const earlierMessage = {
 };
 const operationId = "chat-turn";
 const userRole = "user";
+const assistantMessage = {
+  id: "assistant-message",
+  createdAt: "2026-12-03T03:00:00.001Z",
+};
 
 let root: string | undefined;
 let backend: NativeBackend | undefined;
@@ -230,6 +234,42 @@ async function saveUserMessage(
   });
 }
 
+async function saveAssistantMessage(
+  invoke: Awaited<ReturnType<typeof openFixture>>["invoke"],
+  chatSessionId: string,
+  content: string,
+  metadata?: string,
+) {
+  vi.stubGlobal("window", { grimodex: { invoke } });
+  const chatApi = "@/features/chat/chatApi";
+  const { addMessage } = (await import(/* @vite-ignore */ chatApi)) as {
+    addMessage(
+      sessionId: string,
+      role: "assistant",
+      content: string,
+      extra: {
+        id: string;
+        createdAt: string;
+        recordTimelapse: boolean;
+        metadata?: string;
+      },
+    ): Promise<unknown>;
+  };
+  await expect(
+    addMessage(chatSessionId, "assistant", content, {
+      id: assistantMessage.id,
+      createdAt: assistantMessage.createdAt,
+      recordTimelapse: false,
+      ...(metadata === undefined ? {} : { metadata }),
+    }),
+  ).resolves.toMatchObject({
+    id: assistantMessage.id,
+    sessionId: chatSessionId,
+    role: "assistant",
+    content,
+  });
+}
+
 describe("実 Native と main IPC での中断回の保存と破棄", () => {
   it.each([
     {
@@ -363,6 +403,98 @@ describe("実 Native と main IPC での中断回の保存と破棄", () => {
             created_at: remaining.createdAt,
           },
         ],
+      }),
+    );
+  });
+
+  it.each([
+    {
+      name: "承認の満了の印がある返答は、本文があっても保存済みで破棄待ちにせず、応答前の再開にも使わない",
+      content: "調べます。",
+      metadata: '{"stopped":true,"stop_reason":"approval_timeout"}',
+      phase: "not_resumable",
+    },
+    {
+      name: "再開中の印がある本文なしの返答は、応答前の再開にも使わない",
+      content: "",
+      metadata: '{"resuming":true}',
+      phase: "not_resumable",
+    },
+    {
+      name: "印の無い本文は、今までどおり保存済みで破棄待ちにする",
+      content: "調べます。",
+      metadata: undefined,
+      phase: "saved_pending_discard",
+    },
+    {
+      name: "作者の Stop の印（理由なし）の本文は、保存済みで破棄待ちにする",
+      content: "調べます。",
+      metadata: '{"stopped":true}',
+      phase: "saved_pending_discard",
+    },
+    {
+      name: "JSON でない metadata の本文は、保存済みで破棄待ちにする",
+      content: "調べます。",
+      metadata: "not json",
+      phase: "saved_pending_discard",
+    },
+  ])("$name", async ({ content, metadata, phase }) => {
+    const { invoke, scope, runId } = await openFixture(true);
+    const { projectId, chatSessionId, expectedWorkspacePath } = scope;
+    await expect(
+      invoke("db_execute", {
+        sql: "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+        params: [chatSessionId, projectId, "中断する会話"],
+        method: "run",
+      }),
+    ).resolves.toEqual(ok({ rows: [] }));
+    const notification = { projectId, expectedWorkspacePath, operationId };
+    await expect(
+      invoke(AGENT_RUN_NOTIFY_COMMAND, {
+        ...notification,
+        event: "start",
+        chatSessionId,
+        userMessageId: userMessage.id,
+        assistantMessageId: assistantMessage.id,
+        userMessage: userMessage.content,
+        w0: {
+          userCreatedAt: userMessage.createdAt,
+          assistantCreatedAt: assistantMessage.createdAt,
+          turn: {
+            activeSceneId: null,
+            effectiveSceneId: null,
+            mentionedSceneIds: [],
+            mentionedCodexIds: [],
+            commandInstruction: null,
+          },
+          limits: {
+            tokenBudget: 19_200,
+            maxToolCalls: 12,
+            maxUserQuestions: 8,
+          },
+        },
+      } satisfies AgentRunNotifyRequest),
+    ).resolves.toEqual(ok({ status: "recorded" }));
+    await saveUserMessage(invoke, chatSessionId);
+    await saveAssistantMessage(invoke, chatSessionId, content, metadata);
+    await expect(
+      invoke(AGENT_RUN_NOTIFY_COMMAND, {
+        ...notification,
+        event: "closed",
+        word: "project_switch",
+      } satisfies AgentRunNotifyRequest),
+    ).resolves.toEqual(ok({ status: "recorded" }));
+
+    await expect(invoke(interruptedStatus, scope)).resolves.toMatchObject(
+      ok({
+        status: "found",
+        runId,
+        version: 1,
+        runStatus: "interrupted",
+        phase,
+        resumable: phase === "resumable",
+        savedPendingDiscard: phase === "saved_pending_discard",
+        userMessageComplete: true,
       }),
     );
   });
