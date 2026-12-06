@@ -5666,13 +5666,13 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
 
     ensure_run_project(conn, &payload.run_id, &payload.project_id)?;
     let (
-        proposal_set_id,
+        set_kind,
         current_revision_id,
         current_origin_kind,
         current_envelope_json,
         current_envelope_digest,
     ): (String, String, String, Option<String>, Option<String>) = conn.query_row(
-        "SELECT p.proposal_set_id, p.current_revision_id,
+        "SELECT s.set_kind, p.current_revision_id,
                 r.origin_kind, r.reconciliation_envelope_json,
                 r.reconciliation_envelope_digest
            FROM narrative_proposals p
@@ -5692,13 +5692,29 @@ pub(super) fn append_revision_on_conn_with_catalog_tokens(
             ))
         },
     )?;
-    let _ = proposal_set_id;
     anyhow::ensure!(
         current_revision_id == payload.expected_current_revision_id,
         "NEX_PROPOSAL_REVISION_CONFLICT: expected current revision '{}', found '{}'",
         payload.expected_current_revision_id,
         current_revision_id
     );
+    if set_kind == CHRONICLE_PROPOSAL_SET_KIND {
+        let same_event_id: bool = conn.query_row(
+            "SELECT CAST(CASE WHEN json_valid(payload_json)
+                              THEN json_extract(payload_json, '$.eventId')
+                         END AS TEXT)
+                    IS CAST(json_extract(?1, '$.eventId') AS TEXT)
+               FROM narrative_proposal_revisions
+              WHERE id = ?2 AND proposal_id = ?3",
+            params![payload_json, current_revision_id, payload.proposal_id],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(
+            same_event_id,
+            "NEX_CHRONICLE_REVISION_EVENT_ID_CHANGED: proposal '{}' must keep its eventId",
+            payload.proposal_id
+        );
+    }
 
     let current_is_v2 = current_origin_kind == ORIGIN_ENVELOPED
         && current_envelope_json
