@@ -45,6 +45,7 @@ mod inbox_read_model;
 mod incremental_freshness;
 mod identity_correction_apply;
 mod identity_correction_reapply;
+mod identity_correction_review_flags;
 mod legacy_backfill;
 pub mod maintenance_contracts;
 mod maintenance_lifecycle;

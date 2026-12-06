@@ -1682,7 +1682,9 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
     }
 
     function publish(
-      proposals: ReturnType<typeof bindRow | typeof createRow>[],
+      proposals: (ReturnType<typeof bindRow | typeof createRow> & {
+        learnedRuleChanged?: boolean;
+      })[],
     ) {
       useCodexStructureExtractionStore.getState().setProjection({
         runId: "run-1",
@@ -1758,6 +1760,24 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
       });
       expect(stored("b1")?.bulkApprovedExactBind).toBe(true);
       expect(stored("c1")?.bulkApprovedExactBind).toBe(false);
+    });
+
+    it("覚えた規則が変わった提案は、新規作成も結び付けも対象にしない", async () => {
+      publish([
+        { ...createRow("c1", "ミナ"), learnedRuleChanged: true },
+        {
+          ...bindRow("b1", "リク", "K0003", "ne-b1"),
+          learnedRuleChanged: true,
+        },
+        bindRow("b2", "ソラ", "K0005", "ne-b2"),
+      ]);
+      const result = await bulkApproveSafeCodexStructureProposals({
+        entries: LIVE_ENTRIES,
+      });
+      expect(result).toMatchObject({ approved: 1, excluded: [], failed: [] });
+      expect(stored("b2")?.status).toBe("approved");
+      expect(stored("c1")?.status).toBe("unreviewed");
+      expect(stored("b1")?.status).toBe("unreviewed");
     });
 
     it("run の後に同名の別 Entry が足されていたら結び付けを外して報告し、新規作成は通す", async () => {
@@ -4241,6 +4261,42 @@ describe("relation approval duplicate serialization", () => {
       );
     expect(sibling).toMatchObject({ applicability: "applicable" });
     expect(sibling?.blockedReason).toBeUndefined();
+  });
+
+  it("覚えた規則が変わった項目の提案は承認できず、拒否はできる", async () => {
+    appendHumanDecisionMock.mockReset().mockResolvedValue(undefined);
+    showRelations([]);
+    const store = useCodexStructureExtractionStore.getState();
+    store.setProjection({
+      ...store.projection!,
+      proposals: store.projection!.proposals.map((proposal) =>
+        proposal.proposalId === "left-a"
+          ? {
+              ...proposal,
+              status: "unreviewed" as const,
+              learnedRuleChanged: true,
+            }
+          : proposal,
+      ),
+    });
+
+    await expect(
+      decideCodexStructureProposal({
+        proposalId: "left-a",
+        status: "approved",
+      }),
+    ).rejects.toThrow(
+      "Cannot approve Entity left-a: 覚えた規則が変わっています。もう一度解析してください",
+    );
+    expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+
+    await decideCodexStructureProposal({
+      proposalId: "left-a",
+      status: "rejected",
+    });
+    expect(appendHumanDecisionMock).toHaveBeenCalledWith(
+      expect.objectContaining({ proposalId: "left-a", decision: "rejected" }),
+    );
   });
 
   it("止めた行は却下でき、承認した側を却下すると承認できるようになる", async () => {

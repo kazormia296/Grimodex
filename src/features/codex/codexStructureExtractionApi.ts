@@ -170,9 +170,11 @@ import {
   relationEndpointsReady,
 } from "./extraction/relationApplicability";
 import {
+  BLOCKED_REASON_LEARNED_RULE_CHANGED,
   BLOCKED_REASON_RELATION_DUPLICATE,
   BLOCKED_REASON_RELATION_SELF,
 } from "./extraction/blockedReasons";
+import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import {
   BULK_EXACT_BIND_DECISION_SOURCE,
   entitiesWithDependents,
@@ -3473,6 +3475,9 @@ function rebuildEntityFromNative(args: {
     compiledOperation,
     application: applicationFromNative(args.native),
     ...bindDecisionMarksFromNative(args.native),
+    ...(args.native.identityRuleChanged === true
+      ? { learnedRuleChanged: true }
+      : {}),
   };
 }
 
@@ -4946,6 +4951,16 @@ export async function decideCodexStructureProposal(args: {
             ? "held"
             : "deferred";
 
+    if (
+      args.status === "approved" &&
+      kind === "entity" &&
+      isLearnedRuleChangeBlocked(proposal as CodexEntityReviewProposal)
+    ) {
+      throw new Error(
+        `Cannot approve Entity ${args.proposalId}: ${BLOCKED_REASON_LEARNED_RULE_CHANGED}`,
+      );
+    }
+
     if (args.status === "approved" && kind === "relation") {
       relationApplicability =
         rematchCodexRelationProposals({
@@ -5265,6 +5280,7 @@ export async function bulkApproveSafeCodexStructureProposals(
     proposal.applicability === "applicable" &&
     proposal.status === "unreviewed" &&
     !proposal.application &&
+    !isLearnedRuleChangeBlocked(proposal) &&
     isSafeForCodexEntityBulkApprove(proposal.safety);
   const targets = projection.proposals.filter(isTarget);
   const bindsExist = targets.some(
