@@ -1,0 +1,658 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CHRONICLE_EXTRACT_ARTIFACT_KINDS as kinds } from "@/application/narrative-extraction/extractionContract";
+import type { PrepareCommitPayload } from "@/application/narrative-extraction/nativeApi";
+import {
+  CHRONICLE_EVENT_PROPOSAL_KIND,
+  type CreateChronicleEventProposalPayloadV1,
+} from "@/features/narrative-extraction/proposals/chronicleEventProposal";
+
+const { invoke, listEvents, loadProjectNarrativeSourceRows } = vi.hoisted(
+  () => ({
+    invoke: vi.fn(),
+    listEvents: vi.fn(),
+    loadProjectNarrativeSourceRows: vi.fn(),
+  }),
+);
+
+vi.mock("@/lib/tauri", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tauri")>()),
+  invoke,
+}));
+vi.mock("../api", () => ({ listEvents }));
+vi.mock("@/features/tree/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/tree/api")>()),
+  loadProjectNarrativeSourceRows,
+}));
+
+import {
+  approveAndApplyChronicleProposal,
+  getChronicleProposalActionTarget,
+  recordChronicleProposalRejectionOrHold,
+  resolveChronicleProposalDuplicate,
+  retryChronicleProposalApply,
+} from "./chronicleProposalActions";
+
+const ref = {
+  projectId: "project",
+  runId: "run",
+  proposalId: "p1",
+  revisionId: "r1",
+};
+const bound = { ...ref, proposalSetId: "set" };
+const commands = {
+  bundle: "narrative_extraction_get_run_review_bundle",
+  revise: "narrative_extraction_create_human_derived_revision",
+  decide: "narrative_extraction_append_human_decision",
+  prepare: "narrative_extraction_prepare_commit",
+  apply: "narrative_extraction_apply_commit",
+};
+const proposalPayload: CreateChronicleEventProposalPayloadV1 = {
+  eventId: "event-1",
+  title: "The gate opens",
+  note: null,
+  actuality: "actual",
+  significance: "scene-level",
+  evidenceAnchorIds: ["anchor-1", "anchor-2", "anchor-3"],
+  evidenceDocumentRefs: ["D1", "D2"],
+  disclosure: { secret: false, revealDocumentRef: "D1" },
+  unresolvedMetadata: {
+    participantSurfaces: [],
+    locationSurface: null,
+    temporalExpressions: [],
+  },
+};
+const timeline: string[] = [];
+const readBundle = vi.fn();
+const revise = vi.fn();
+const decide = vi.fn();
+const prepare = vi.fn<(payload: PrepareCommitPayload) => Promise<unknown>>();
+const apply = vi.fn();
+
+function bundle({
+  secret = false,
+  revisionId = ref.revisionId,
+  title = proposalPayload.title,
+  probable = false,
+  approved = false,
+  proposalSetId = "set",
+}: {
+  secret?: boolean;
+  revisionId?: string;
+  title?: string;
+  probable?: boolean;
+  approved?: boolean;
+  proposalSetId?: string;
+} = {}) {
+  const artifact = (artifactKind: string, payloadJson: object) => ({
+    runId: ref.runId,
+    artifactKind,
+    payloadJson,
+    payloadStorage: "inline-json",
+  });
+  return {
+    projectId: ref.projectId,
+    runId: ref.runId,
+    proposalSet: {
+      proposalSetId: "set",
+      projectId: ref.projectId,
+      runId: ref.runId,
+      setKind: "chronicle.extract.review@1",
+    },
+    proposals: [
+      {
+        proposalId: ref.proposalId,
+        proposalSetId,
+        currentRevisionId: revisionId,
+        kind: CHRONICLE_EVENT_PROPOSAL_KIND,
+        proposalKey: "event-1:0",
+        payloadJson: {
+          ...proposalPayload,
+          title,
+          disclosure: { ...proposalPayload.disclosure, secret },
+        },
+        reconciliationEnvelopeSchemaVersion: 2,
+        reconciliationEnvelopeDigest: "parent-envelope",
+        status: approved ? "approved" : "unreviewed",
+        latestDecision: approved
+          ? {
+              revisionId,
+              proposalId: ref.proposalId,
+              decision: "approved",
+              actorKind: "human",
+              decisionJson: {},
+            }
+          : null,
+      },
+      { proposalId: "undecided-sibling", status: "unreviewed" },
+      { proposalId: "held-sibling", status: "held" },
+    ],
+    artifacts: [
+      artifact(kinds.proposals, {
+        proposalSetId: "set",
+        planned: [
+          {
+            proposal: proposalPayload,
+            match: { status: probable ? "probable-duplicate" : "none" },
+          },
+        ],
+      }),
+      artifact(kinds.snapshot, {
+        snapshot: {
+          documents: ["D1", "D2"].map((doc, i) => ({
+            ref: doc,
+            sourceKey: `project:scene:scene-${i + 1}`,
+            origin: {
+              kind: "project-node",
+              nodeId: `scene-${i + 1}`,
+              sourceVersion: i + 5,
+              sourceUpdatedAt: "before",
+            },
+          })),
+        },
+      }),
+      artifact(kinds.resolvedEvidence, {
+        anchors: [
+          { id: "anchor-1", documentRef: "D1" },
+          { id: "anchor-2", documentRef: "D1" },
+          { id: "anchor-3", documentRef: "D2" },
+        ],
+      }),
+    ],
+  };
+}
+
+const neighborChanged = new Error("NEX_ORDER_NEIGHBOR_CHANGED: tail moved");
+const duplicateRequired = new Error(
+  "NEX_CHRONICLE_APPLY_DUPLICATE_REVIEW_REQUIRED: Proposal 'p1' revision 'r1' requires create-as-new approval",
+);
+
+beforeEach(() => {
+  for (const mock of [
+    invoke,
+    listEvents,
+    loadProjectNarrativeSourceRows,
+    readBundle,
+    revise,
+    decide,
+    prepare,
+    apply,
+  ])
+    mock.mockReset();
+  timeline.length = 0;
+  const handlers = {
+    [commands.bundle]: readBundle,
+    [commands.revise]: revise,
+    [commands.decide]: decide,
+    [commands.prepare]: prepare,
+    [commands.apply]: apply,
+  };
+  invoke.mockImplementation(
+    (command: string, { payload }: { payload: unknown }) => {
+      timeline.push(command);
+      const handler = handlers[command];
+      if (!handler) throw new Error(`Unexpected command ${command}`);
+      return handler(payload as PrepareCommitPayload);
+    },
+  );
+  listEvents.mockImplementation(async () => {
+    timeline.push("list-events");
+    return [];
+  });
+  readBundle.mockResolvedValue(bundle());
+  revise.mockResolvedValue({
+    revisionId: "r2",
+    reconciliationEnvelopeDigest: "child-envelope",
+  });
+  decide.mockResolvedValue({});
+  prepare.mockResolvedValue({
+    ok: true,
+    preparedCommitId: "prepared",
+    version: 7,
+  });
+  apply.mockResolvedValue({ commitId: "commit", status: "applied" });
+});
+
+describe("single Chronicle proposal", () => {
+  it("binds the target to the specified project, run, set and current revision", async () => {
+    await expect(getChronicleProposalActionTarget(ref)).resolves.toMatchObject({
+      kind: "target",
+      target: { ref: bound, payload: proposalPayload },
+    });
+    expect(readBundle).toHaveBeenCalledExactlyOnceWith({
+      projectId: "project",
+      runId: "run",
+    });
+  });
+
+  it.each([
+    { requested: { ...ref, revisionId: "old" }, returned: bundle() },
+    { requested: { ...ref, runId: "other" }, returned: bundle() },
+    { requested: { ...ref, proposalSetId: "other" }, returned: bundle() },
+    { requested: ref, returned: bundle({ proposalSetId: "other" }) },
+    { requested: { ...ref, proposalId: "missing" }, returned: bundle() },
+  ])(
+    "returns stale without writing for $requested",
+    async ({ requested, returned }) => {
+      readBundle.mockResolvedValue(returned);
+      await expect(
+        approveAndApplyChronicleProposal(requested),
+      ).resolves.toEqual({ kind: "stale", ref: requested });
+      expect(timeline).toEqual([commands.bundle]);
+    },
+  );
+
+  it("revises secret, approves the returned child and applies only that child", async () => {
+    readBundle.mockResolvedValue(bundle({ secret: true }));
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "applied",
+      ref: { ...bound, revisionId: "r2" },
+      commitId: "commit",
+    });
+    expect(timeline).toEqual([
+      commands.bundle,
+      commands.revise,
+      commands.decide,
+      "list-events",
+      commands.prepare,
+      commands.apply,
+    ]);
+    expect(revise).toHaveBeenCalledExactlyOnceWith({
+      projectId: "project",
+      request: {
+        proposalId: "p1",
+        expectedCurrentRevisionId: "r1",
+        parentRevisionId: "r1",
+        expectedParentEnvelopeDigest: "parent-envelope",
+        proposalPayload,
+        adapter: { id: "chronicle.scene-event", version: "1" },
+        surfaceId: "chronicle-review",
+      },
+    });
+    expect(decide).toHaveBeenCalledExactlyOnceWith({
+      ...ref,
+      revisionId: "r2",
+      decision: "approved",
+      decisionJson: undefined,
+      createdBy: "chronicle-extract-dialog",
+    });
+    expect(prepare).toHaveBeenCalledExactlyOnceWith({
+      projectId: "project",
+      runId: "run",
+      proposalSetId: "set",
+      expectedTailOrdinal: null,
+      requestId: expect.any(String),
+      sessionId: expect.any(String),
+      planDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+      surface: "chronicle.extract",
+      applications: [{ proposalId: "p1", revisionId: "r2" }],
+      operations: [
+        {
+          kind: "chronicle.event.create",
+          proposalId: "p1",
+          revisionId: "r2",
+          payload: {
+            eventId: "event-1",
+            title: proposalPayload.title,
+            note: null,
+            kind: "generic",
+            precision: "unknown",
+            placement: { mode: "append-tail", afterOrdinal: null },
+            secret: false,
+            revealSceneId: null,
+            evidenceSceneLinks: [
+              {
+                sceneId: "scene-1",
+                expectedSceneVersion: 5,
+                evidenceAnchorIds: ["anchor-1", "anchor-2"],
+              },
+              {
+                sceneId: "scene-2",
+                expectedSceneVersion: 6,
+                evidenceAnchorIds: ["anchor-3"],
+              },
+            ],
+            detail: null,
+            primaryCodexId: null,
+            locationCodexId: null,
+            participants: [],
+            startTime: null,
+            endTime: null,
+            startGranularity: "none",
+            endGranularity: "none",
+          },
+        },
+      ],
+    });
+    const prepared = prepare.mock.calls[0][0];
+    expect(apply).toHaveBeenCalledExactlyOnceWith({
+      projectId: "project",
+      preparedCommitId: "prepared",
+      requestId: prepared.requestId,
+      sessionId: prepared.sessionId,
+      expectedVersion: 7,
+    });
+  });
+
+  it("skips revision for an unmarked proposal and uses the project's maximum ordinal", async () => {
+    listEvents.mockImplementationOnce(async () => {
+      timeline.push("list-events");
+      return [{ ordinal: "a1" }, { ordinal: "a9" }, { ordinal: "b0" }];
+    });
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "applied",
+    });
+    expect(timeline).toEqual([
+      commands.bundle,
+      commands.decide,
+      "list-events",
+      commands.prepare,
+      commands.apply,
+    ]);
+    expect(listEvents).toHaveBeenCalledExactlyOnceWith("project");
+    expect(prepare).toHaveBeenCalledWith(
+      expect.objectContaining({
+        expectedTailOrdinal: "b0",
+        applications: [{ proposalId: "p1", revisionId: "r1" }],
+      }),
+    );
+  });
+
+  it.each(["prepare", "apply"] as const)(
+    "re-reads the tail once after a refusal at %s",
+    async (stage) => {
+      listEvents.mockImplementationOnce(async () => {
+        timeline.push("list-events");
+        return [];
+      });
+      listEvents.mockImplementationOnce(async () => {
+        timeline.push("list-events");
+        return [{ ordinal: "a0" }];
+      });
+      (stage === "prepare" ? prepare : apply).mockRejectedValueOnce(
+        neighborChanged,
+      );
+      await expect(
+        approveAndApplyChronicleProposal(ref),
+      ).resolves.toMatchObject({ kind: "applied" });
+      expect(timeline).toEqual([
+        commands.bundle,
+        commands.decide,
+        "list-events",
+        commands.prepare,
+        ...(stage === "apply" ? [commands.apply] : []),
+        "list-events",
+        commands.prepare,
+        commands.apply,
+      ]);
+      const [first, second] = prepare.mock.calls.map(([payload]) => payload);
+      expect(first.expectedTailOrdinal).toBeNull();
+      expect(second.expectedTailOrdinal).toBe("a0");
+      expect(second.requestId).not.toBe(first.requestId);
+      expect(second.sessionId).toBe(first.sessionId);
+      expect(second.planDigest).not.toBe(first.planDigest);
+      expect(second.operations).toEqual(first.operations);
+    },
+  );
+
+  it("returns the second tail refusal without attempting a third prepare", async () => {
+    apply.mockRejectedValueOnce(neighborChanged);
+    prepare
+      .mockResolvedValueOnce({ ok: true })
+      .mockRejectedValueOnce(neighborChanged);
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "failed",
+      stage: "prepare",
+      code: "NEX_ORDER_NEIGHBOR_CHANGED",
+      approvalRecorded: true,
+      applied: false,
+      retry: "apply-only",
+    });
+    expect(listEvents).toHaveBeenCalledTimes(2);
+    expect(prepare).toHaveBeenCalledTimes(2);
+    expect(decide).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves approval after Apply fails and retries only the commit", async () => {
+    apply.mockRejectedValueOnce(new Error("NEX_COMMIT_INVALIDATED: refused"));
+    const result = await approveAndApplyChronicleProposal(ref);
+    expect(result).toMatchObject({
+      kind: "failed",
+      ref: bound,
+      stage: "apply",
+      applied: false,
+      approvalRecorded: true,
+      retry: "apply-only",
+    });
+    expect(listEvents).toHaveBeenCalledTimes(1);
+    readBundle.mockResolvedValue(bundle({ approved: true }));
+    timeline.length = 0;
+    await expect(
+      retryChronicleProposalApply(result.ref),
+    ).resolves.toMatchObject({ kind: "applied" });
+    expect(timeline).toEqual([
+      commands.bundle,
+      "list-events",
+      commands.prepare,
+      commands.apply,
+    ]);
+  });
+
+  it("identifies the evidence scene named by a source or scene version refusal", async () => {
+    prepare.mockRejectedValueOnce(
+      new Error(
+        "NEX_SOURCE_BASIS_STALE: source 'project:scene:scene-2' expected 'old' but found 'new'",
+      ),
+    );
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "failed",
+      stage: "prepare",
+      applied: false,
+      approvalRecorded: true,
+      retry: "reextract-or-reject",
+      evidenceChanged: true,
+      changedSceneIds: ["scene-2"],
+    });
+    apply.mockRejectedValueOnce(
+      new Error(
+        "NEX_SCENE_VERSION_MISMATCH: scene 'scene-1' expected version 5, found 6",
+      ),
+    );
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "failed",
+      stage: "apply",
+      evidenceChanged: true,
+      changedSceneIds: ["scene-1"],
+    });
+  });
+
+  it("returns the child id when its approval fails, and does not apply", async () => {
+    readBundle.mockResolvedValue(bundle({ secret: true }));
+    decide.mockRejectedValueOnce(new Error("decision failed"));
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "failed",
+      ref: { ...bound, revisionId: "r2" },
+      stage: "decision",
+      applied: false,
+      approvalRecorded: false,
+      retry: "approve",
+    });
+    expect(timeline).toEqual([
+      commands.bundle,
+      commands.revise,
+      commands.decide,
+    ]);
+    readBundle.mockResolvedValue(bundle({ revisionId: "r2" }));
+    await expect(
+      approveAndApplyChronicleProposal({ ...ref, revisionId: "r2" }),
+    ).resolves.toMatchObject({ kind: "applied" });
+    expect(revise).toHaveBeenCalledTimes(1);
+  });
+
+  it("compares evidence scene freshness when Native does not name the changed source", async () => {
+    prepare.mockRejectedValueOnce(
+      new Error("NEX_READ_SET_STALE: V2 material source changed"),
+    );
+    loadProjectNarrativeSourceRows.mockResolvedValueOnce([
+      { nodeId: "scene-1", version: 5, updatedAt: "before" },
+      { nodeId: "scene-2", version: 6, updatedAt: "after" },
+    ]);
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "failed",
+      stage: "prepare",
+      evidenceChanged: true,
+      changedSceneIds: ["scene-2"],
+      applied: false,
+      approvalRecorded: true,
+    });
+    expect(loadProjectNarrativeSourceRows).toHaveBeenCalledExactlyOnceWith(
+      "project",
+      ["scene-1", "scene-2"],
+    );
+    expect(prepare).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns a revision conflict without deciding or applying", async () => {
+    readBundle.mockResolvedValue(bundle({ secret: true }));
+    revise.mockRejectedValue(
+      new Error("NEX_PROPOSAL_REVISION_CONFLICT: expected r1"),
+    );
+    await expect(approveAndApplyChronicleProposal(ref)).resolves.toMatchObject({
+      kind: "failed",
+      stage: "revision",
+      approvalRecorded: false,
+      retry: "reload",
+    });
+    expect(timeline).toEqual([commands.bundle, commands.revise]);
+  });
+
+  it.each(["rejected", "held"] as const)(
+    "only records the author decision for %s",
+    async (decision) => {
+      readBundle.mockResolvedValue(bundle({ secret: true }));
+      await expect(
+        recordChronicleProposalRejectionOrHold(ref, decision),
+      ).resolves.toMatchObject({
+        kind: "decision-recorded",
+        decision,
+        applied: false,
+      });
+      expect(timeline).toEqual([commands.bundle, commands.decide]);
+      expect(decide).toHaveBeenCalledExactlyOnceWith({
+        ...ref,
+        decision,
+        decisionJson: undefined,
+        createdBy: "chronicle-extract-dialog",
+      });
+    },
+  );
+
+  it.each([{ probable: true }, { title: "An edited title" }])(
+    "requires duplicate choice before revising or approving ($probable $title)",
+    async (options) => {
+      readBundle.mockResolvedValue(bundle({ ...options, secret: true }));
+      const result = await approveAndApplyChronicleProposal(ref);
+      expect(result).toEqual({
+        kind: "duplicate-review-required",
+        ref: bound,
+        origin: "review",
+        applied: false,
+        approvalRecorded: false,
+      });
+      expect(timeline).toEqual([commands.bundle]);
+      if (result.kind !== "duplicate-review-required")
+        throw new Error("expected duplicate prompt");
+      await expect(
+        resolveChronicleProposalDuplicate(result, "create-as-new"),
+      ).resolves.toMatchObject({ kind: "applied" });
+      expect(decide).toHaveBeenCalledExactlyOnceWith({
+        ...ref,
+        revisionId: "r2",
+        decision: "approved",
+        decisionJson: { probableDuplicateChoice: "create-as-new" },
+        createdBy: "chronicle-extract-dialog",
+      });
+      expect(timeline).toEqual([
+        commands.bundle,
+        commands.bundle,
+        commands.revise,
+        commands.decide,
+        "list-events",
+        commands.prepare,
+        commands.apply,
+      ]);
+    },
+  );
+
+  it.each(["prepare", "apply"] as const)(
+    "continues on the same approved revision after a new duplicate at %s",
+    async (stage) => {
+      (stage === "prepare" ? prepare : apply).mockRejectedValueOnce(
+        duplicateRequired,
+      );
+      const result = await approveAndApplyChronicleProposal(ref);
+      expect(result).toEqual({
+        kind: "duplicate-review-required",
+        ref: bound,
+        origin: "apply",
+        applied: false,
+        approvalRecorded: true,
+      });
+      expect(listEvents).toHaveBeenCalledTimes(1);
+      if (result.kind !== "duplicate-review-required")
+        throw new Error("expected duplicate prompt");
+      readBundle.mockResolvedValue(bundle({ approved: true }));
+      timeline.length = 0;
+      await expect(
+        resolveChronicleProposalDuplicate(result, "create-as-new"),
+      ).resolves.toMatchObject({ kind: "applied" });
+      expect(timeline).toEqual([
+        commands.bundle,
+        commands.decide,
+        "list-events",
+        commands.prepare,
+        commands.apply,
+      ]);
+      expect(decide).toHaveBeenLastCalledWith({
+        ...ref,
+        decision: "approved",
+        createdBy: "chronicle-extract-dialog",
+        decisionJson: { probableDuplicateChoice: "create-as-new" },
+      });
+    },
+  );
+
+  it.each([
+    ["skip-as-same", "rejected"],
+    ["hold", "held"],
+  ] as const)("records %s without applying", async (choice, decision) => {
+    prepare.mockRejectedValueOnce(duplicateRequired);
+    const result = await approveAndApplyChronicleProposal(ref);
+    if (result.kind !== "duplicate-review-required")
+      throw new Error("expected duplicate prompt");
+    readBundle.mockResolvedValue(bundle({ approved: true }));
+    await expect(
+      resolveChronicleProposalDuplicate(result, choice),
+    ).resolves.toMatchObject({ kind: "decision-recorded", decision });
+    expect(decide).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        decision,
+        decisionJson: { probableDuplicateChoice: choice },
+      }),
+    );
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("will not resolve a duplicate after the displayed revision changes", async () => {
+    apply.mockRejectedValueOnce(duplicateRequired);
+    const result = await approveAndApplyChronicleProposal(ref);
+    if (result.kind !== "duplicate-review-required")
+      throw new Error("expected duplicate prompt");
+    readBundle.mockResolvedValue(bundle({ approved: true, revisionId: "r2" }));
+    await expect(
+      resolveChronicleProposalDuplicate(result, "create-as-new"),
+    ).resolves.toMatchObject({ kind: "stale" });
+    expect(decide).toHaveBeenCalledTimes(1);
+    expect(prepare).toHaveBeenCalledTimes(1);
+  });
+});
