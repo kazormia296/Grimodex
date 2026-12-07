@@ -31,7 +31,9 @@ function renderTab(ids: { projectId?: string; entryId?: string } = {}) {
 
 describe("TrackingTab の覚えた規則の区画", () => {
   beforeEach(() => {
-    mocks.list.mockReset().mockResolvedValue([ruleRow()]);
+    mocks.list
+      .mockReset()
+      .mockResolvedValue([ruleRow({ kind: "cannot-link-surface" })]);
   });
   afterEach(() => {
     vi.unstubAllEnvs();
@@ -56,6 +58,7 @@ describe("TrackingTab の覚えた規則の区画", () => {
     expect(
       await screen.findByTestId("codex-learned-rules", {}, { timeout: 10_000 }),
     ).toBeVisible();
+    expect(screen.getByText("「ミラ」× この項目")).toBeVisible();
     await waitFor(() => expect(mocks.list).toHaveBeenCalledWith("project-1"));
   });
 });

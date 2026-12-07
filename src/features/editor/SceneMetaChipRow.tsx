@@ -74,8 +74,7 @@ function Chip({
  * （パネルと同じ共有ピッカー）。ビートチップはパネルを開く。
  *
  * groupIndex 指定時は「そのグループのアクティブタブ = アクティブシーン」の
- * ときだけ描画する（split view で各グループのタブバー直下に置くためのゲート。
- * 同一シーンが両グループで開いている場合はフォーカス中のグループを優先）。
+ * ときだけ描画する。
  */
 export function SceneMetaChipRow({ groupIndex }: { groupIndex?: 0 | 1 } = {}) {
   const { t, i18n } = useTranslation();
@@ -92,7 +91,6 @@ export function SceneMetaChipRow({ groupIndex }: { groupIndex?: 0 | 1 } = {}) {
   const sceneId = node?.nodeType === "scene" ? node.id : null;
 
   const secondaryTabId = useTabStore((s) => s.secondaryActiveTabId);
-  const activeGroupIndex = useTabStore((s) => s.activeGroupIndex);
 
   const { value: panelOpen } = useSettingBoolean(
     "editor.sceneMetaPanelOpen",
@@ -131,13 +129,6 @@ export function SceneMetaChipRow({ groupIndex }: { groupIndex?: 0 | 1 } = {}) {
   if (groupIndex !== undefined) {
     const groupTabId = groupIndex === 0 ? primaryTabId : secondaryTabId;
     if (groupTabId !== sceneId) return null;
-    // 同一シーンを両グループで開いているときはフォーカス中のグループにだけ出す
-    if (
-      primaryTabId === sceneId &&
-      secondaryTabId === sceneId &&
-      groupIndex !== activeGroupIndex
-    )
-      return null;
   }
 
   const pov = entries.find((e) => e.id === node.povCharacterId) ?? null;

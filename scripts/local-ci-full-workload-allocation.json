@@ -5,7 +5,7 @@
   "sources": [
     {
       "path": ".github/workflows/canonical-ci.yml",
-      "sha256": "cce7210744128edda023a5ef12e2dc5823a586bb7bc6d7042b75a1f02b9c4c7d"
+      "sha256": "ebf999a5bacf46690829f01c4a1f4b728467eff91af6462ed5866ff535e7bd2d"
     },
     {
       "path": "scripts/local-ci-registry.json",
@@ -53,7 +53,7 @@
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "e77b501449378158bdffc2c8a4d3968c759746fe511565c56b1d03967654e39c"
+      "sha256": "2fcdb1f424480363fa206237059c0d9b623c8359a8e60cad1d19bfc4cac33298"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
@@ -61,7 +61,7 @@
     },
     {
       "path": "electron/native/grimodex-node/Cargo.lock",
-      "sha256": "3594c7c3028558dd0f5838cb299ba6f54b0208561a934da7a2a14ce01313b989"
+      "sha256": "62f69497bbac04f52bee51cabf14b42a33ab934eb4fe00794cf776e425a722b2"
     },
     {
       "path": "electron/native/grimodex-node/package.json",
@@ -105,7 +105,7 @@
     },
     {
       "path": "electron/scripts/product-journey-catalog.mjs",
-      "sha256": "9ac292266ab5432e5a05964f07c246a9e870aea07ce4518d50fff3217e0283a6"
+      "sha256": "e6e41639f1b274c7ed074631370896bb4c93d49ca0c86a2687c898d4c81ddd12"
     },
     {
       "path": "src/features/chat/chatScopeRegistry.json",

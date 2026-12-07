@@ -583,6 +583,13 @@ export function CodexDetailContent({
     replaceDraftFromEntry(entry);
   }, [controlledActiveTab, entry.id, entry, initialTab, replaceDraftFromEntry]);
 
+  // AI への出し方は他の場所の変更に追従する。DB が hidden なのに別の値を見せない。
+  useEffect(() => {
+    if (pendingStructuralPatchRef.current.contextMode === undefined) {
+      setContextMode((entry.contextMode as CodexContextMode) ?? "mentioned");
+    }
+  }, [entry.contextMode]);
+
   useEffect(() => {
     setTagsLoading(true);
     listEntryTags(entry.id)

@@ -1,4 +1,5 @@
 import type { GroupIndex, TabEntry } from "./tabStore";
+import { activeTabAfterRemoval } from "./tabGroupInvariant";
 
 export interface TabReducerState {
   tabs: TabEntry[];
@@ -18,19 +19,9 @@ export type TabAction =
   | { type: "chronicle-event/open"; eventId: string; label?: string }
   | { type: "secondary/open"; nodeId: string; direction?: "right" | "below" };
 
-function secondaryEntryFor(state: TabReducerState, nodeId: string): TabEntry {
-  const source =
-    state.tabs.find((tab) => tab.nodeId === nodeId) ??
-    state.secondaryTabs.find((tab) => tab.nodeId === nodeId);
-  return {
-    nodeId,
-    isPreview: false,
-    contentType: source?.contentType ?? "scene",
-    ...(source?.label !== undefined ? { label: source.label } : {}),
-    ...(source?.overridePhaseId !== undefined
-      ? { overridePhaseId: source.overridePhaseId }
-      : {}),
-  };
+function pin(tab: TabEntry): TabEntry {
+  const { animateIn: _animateIn, ...rest } = tab;
+  return { ...rest, isPreview: false };
 }
 
 /** Pure tab identity/group transition. Guards and persistence live outside. */
@@ -38,6 +29,38 @@ export function reduceTabState(
   state: TabReducerState,
   action: TabAction,
 ): TabReducerState {
+  const nodeId =
+    action.type === "codex/open"
+      ? action.entryId
+      : action.type === "snippet/open"
+        ? action.snippetId
+        : action.type === "chronicle-event/open"
+          ? action.eventId
+          : action.nodeId;
+  const rightTab = state.secondaryTabs.find((tab) => tab.nodeId === nodeId);
+  if (rightTab && action.type !== "secondary/open") {
+    let updated = rightTab;
+    if (action.type === "codex/open") {
+      updated = { ...rightTab, overridePhaseId: action.phaseId ?? null };
+    } else if (action.type === "chronicle-event/open") {
+      updated = { ...rightTab, label: action.label };
+    } else if (action.type === "pinned/open" && rightTab.isPreview) {
+      updated = pin(rightTab);
+    }
+    return {
+      ...state,
+      secondaryTabs:
+        updated === rightTab
+          ? state.secondaryTabs
+          : state.secondaryTabs.map((tab) =>
+              tab === rightTab ? updated : tab,
+            ),
+      secondaryActiveTabId: nodeId,
+      secondaryGroupOpen: true,
+      activeGroupIndex: 1,
+    };
+  }
+
   switch (action.type) {
     case "preview/open": {
       const existing = state.tabs.find((tab) => tab.nodeId === action.nodeId);
@@ -75,12 +98,7 @@ export function reduceTabState(
           ...state,
           tabs: existing.isPreview
             ? state.tabs.map((tab) =>
-                tab.nodeId === action.nodeId
-                  ? (() => {
-                      const { animateIn: _animateIn, ...rest } = tab;
-                      return { ...rest, isPreview: false };
-                    })()
-                  : tab,
+                tab.nodeId === action.nodeId ? pin(tab) : tab,
               )
             : state.tabs,
           activeTabId: action.nodeId,
@@ -170,15 +188,23 @@ export function reduceTabState(
       };
     }
     case "secondary/open": {
-      const existing = state.secondaryTabs.some(
-        (tab) => tab.nodeId === action.nodeId,
-      );
+      const leftTab = state.tabs.find((tab) => tab.nodeId === nodeId);
+      const tabs = leftTab
+        ? state.tabs.filter((tab) => tab !== leftTab)
+        : state.tabs;
       return {
         ...state,
-        secondaryTabs: existing
+        tabs,
+        activeTabId: activeTabAfterRemoval(state.tabs, tabs, state.activeTabId),
+        secondaryTabs: rightTab
           ? state.secondaryTabs
-          : [...state.secondaryTabs, secondaryEntryFor(state, action.nodeId)],
-        secondaryActiveTabId: action.nodeId,
+          : [
+              ...state.secondaryTabs,
+              leftTab
+                ? pin(leftTab)
+                : { nodeId, isPreview: false, contentType: "scene" },
+            ],
+        secondaryActiveTabId: nodeId,
         secondaryGroupOpen: true,
         activeGroupIndex: 1,
         ...(action.direction ? { splitDirection: action.direction } : {}),

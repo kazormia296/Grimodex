@@ -187,11 +187,13 @@ vi.mock("./CodexEditLockBanner", () => ({
 vi.mock("./RelationsTab", () => ({ RelationsTab: () => null }));
 vi.mock("./TrackingTab", () => ({
   TrackingTab: (props: {
+    contextMode: string;
     onEstimateReadings: () => void;
     estimateBlockedHidden?: boolean;
     estimatingReadings?: boolean;
   }) => (
     <button
+      data-context-mode={props.contextMode}
       data-testid="estimate-readings"
       data-estimating={String(props.estimatingReadings ?? false)}
       data-blocked-hidden={String(props.estimateBlockedHidden ?? false)}
@@ -554,6 +556,27 @@ describe("CodexDetailContent draft integrity", () => {
       "initial-content",
     );
     expect(hasUnresolvedEditorChanges()).toBe(true);
+  });
+
+  it("AI への出し方の表示は、他の場所の変更に追従する", () => {
+    const view = render(
+      <CodexDetailContent
+        entry={INITIAL_ENTRY}
+        onDelete={vi.fn()}
+        initialTab="tracking"
+      />,
+    );
+    const shown = () =>
+      screen.getByTestId("estimate-readings").getAttribute("data-context-mode");
+    expect(shown()).toBe("mentioned");
+    view.rerender(
+      <CodexDetailContent
+        entry={{ ...INITIAL_ENTRY, contextMode: "hidden", version: 2 }}
+        onDelete={vi.fn()}
+        initialTab="tracking"
+      />,
+    );
+    expect(shown()).toBe("hidden");
   });
 
   it("initializes a fresh draft when the document identity changes", async () => {

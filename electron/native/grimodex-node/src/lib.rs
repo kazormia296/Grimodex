@@ -11031,7 +11031,7 @@ impl Backend {
             .await
     }
 
-    /// DA-2b CW: the extraction / insertion record (three metadata keys only).
+    /// DA-2b CW の抽出・挿入記録と、DR-INT-A2M-1 の再開印の遷移。
     #[napi]
     pub async fn chat_message_metadata_record(
         &self,
@@ -15721,6 +15721,30 @@ impl Backend {
                 .unwrap_or(AgentEventUpdatePreviewResult::Denied {
                     reason: AgentEventWriteDenial::InvalidInput,
                 });
+            serde_json::to_string(&result).map_err(|error| AppError::Anyhow(error.into()))
+        })
+        .await
+    }
+
+    // Read-only final participant set for the author's approval card (author-only: it names hidden entries).
+    #[napi]
+    pub async fn agent_event_participants_preview(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        use grimodex_db::agent_event_participants_preview::{
+            agent_event_participants_preview, AgentEventParticipantsPreviewResult,
+        };
+        use grimodex_db::agent_event_write_probe::AgentEventWriteDenial;
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let result = with_db_state(&state.ws, |db| {
+                Ok(agent_event_participants_preview(db, payload))
+            })
+            .unwrap_or(AgentEventParticipantsPreviewResult::Denied {
+                reason: AgentEventWriteDenial::InvalidInput,
+            });
             serde_json::to_string(&result).map_err(|error| AppError::Anyhow(error.into()))
         })
         .await

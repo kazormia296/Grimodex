@@ -104,7 +104,6 @@ const REASONS: Readonly<Record<string, ReasonEntry>> = {
   deferred: { kind: "state", key: "", text: "" },
   "status-other": { kind: "state", key: "", text: "" },
   applied: { kind: "state", key: "", text: "" },
-  "set-applied": { kind: "state", key: "", text: "" },
   "proposal-not-found": {
     kind: "command",
     key: "chronicle.extract.bulkReason.proposalNotFound",
@@ -135,7 +134,6 @@ const DECIDED_CODES: ReadonlySet<string> = new Set([
   "approved",
   "rejected",
   "applied",
-  "set-applied",
   "status-other",
 ]);
 
@@ -161,7 +159,7 @@ export function hasReviewReason(
 
 /**
  * Sentences for the card of a proposal that is not a target. If Native reports
- * any decided/apply state (approved, rejected, applied, set-applied, status-other)
+ * any decided/apply state (approved, rejected, applied, status-other)
  * the proposal is already decided: the card shows that state, and the other codes
  * would describe the decided revision (an approved bulk-approved child is
  * "edited"), so no line is given. An unknown code gets one generic sentence. `omitDuplicate`: the card already has its own duplicate

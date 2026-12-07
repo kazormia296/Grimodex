@@ -3548,10 +3548,9 @@ fn bulk_approve_with_another_runs_plan_artifact_before_the_command_stops_at_the_
     );
 }
 
-/// 一括の途中（提案と提案の間）で、別の書き手が組を消費（取り込み）すると、次の提案は、今と同じ理由
-/// （`set-applied`）で止まり、書かれない。消費の見張りは、提案ごとに、その提案の transaction の中で読む。
+/// 一括の途中で 1 件目が取り込まれても、同じ組の未取り込みの 2 件目は対象のまま承認される。
 #[test]
-fn bulk_approve_stops_the_next_proposal_when_the_set_is_consumed_between_proposals() {
+fn bulk_approve_continues_when_a_sibling_is_applied_between_proposals() {
     let (fixture, db) = bulk_two_window_two_targets();
     let both = [TWO_WINDOW_FIRST_PROPOSAL, TWO_WINDOW_SECOND_PROPOSAL];
     let targets = bulk_targets(&db, &both);
@@ -3566,31 +3565,38 @@ fn bulk_approve_stops_the_next_proposal_when_the_set_is_consumed_between_proposa
         &mut || {
             asked += 1;
             if asked == 2 {
-                // Another writer consumes the set after the first proposal was approved.
+                // Another writer applies the first proposal after it was approved.
                 db.with_conn(|conn| {
                     conn.execute(
                         "INSERT INTO narrative_proposal_applications
                             (id, commit_id, proposal_id, revision_id, applied_entity_kind, applied_entity_id, created_at)
-                         SELECT 'bao-consumed', 'bao-commit', ?1, current_revision_id, 'event', 'bao-event', datetime('now')
+                         SELECT 'bao-applied', 'bao-commit', ?1, current_revision_id, 'event', 'bao-event', datetime('now')
                            FROM narrative_proposals WHERE id = ?1",
                         [TWO_WINDOW_FIRST_PROPOSAL],
                     )?;
                     Ok(())
                 })
-                .expect("consume the set");
+                .expect("apply the first proposal");
+                let read = read_bulk_approvals(&db, &fixture, TWO_WINDOW_RUN);
+                let first = &read[TWO_WINDOW_FIRST_PROPOSAL];
+                assert_eq!(first["eligible"], false, "{first}");
+                assert!(reasons_of(first).iter().any(|r| r == "applied"), "{first}");
+                assert_eq!(
+                    read[TWO_WINDOW_SECOND_PROPOSAL],
+                    json!({ "eligible": true, "reasons": [] }),
+                    "{read:?}"
+                );
             }
             false
         },
     )
     .expect("bulk approve");
     let approved = result["approved"].as_array().expect("approved");
-    assert_eq!(approved.len(), 1, "{result}");
+    assert_eq!(approved.len(), 2, "{result}");
     assert_eq!(approved[0]["proposalId"], TWO_WINDOW_FIRST_PROPOSAL);
+    assert_eq!(approved[1]["proposalId"], TWO_WINDOW_SECOND_PROPOSAL);
     assert_eq!(result["failed"], json!([]), "{result}");
-    let skipped = result["skipped"].as_array().expect("skipped");
-    assert_eq!(skipped.len(), 1, "{result}");
-    assert_eq!(skipped[0]["proposalId"], TWO_WINDOW_SECOND_PROPOSAL);
-    assert!(reasons_of(&skipped[0]).iter().any(|r| r == "set-applied"), "{result}");
+    assert_eq!(result["skipped"], json!([]), "{result}");
     db.with_conn(|conn| {
         let (status, revisions): (String, i64) = conn.query_row(
             "SELECT p.status, (SELECT COUNT(*) FROM narrative_proposal_revisions WHERE proposal_id = p.id)
@@ -3598,10 +3604,20 @@ fn bulk_approve_stops_the_next_proposal_when_the_set_is_consumed_between_proposa
             [TWO_WINDOW_SECOND_PROPOSAL],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        assert_eq!((status.as_str(), revisions), ("unreviewed", 2), "the stopped proposal is untouched");
+        assert_eq!((status.as_str(), revisions), ("approved", 3));
         Ok(())
     })
-    .expect("the stopped proposal");
+    .expect("the second proposal is approved");
+
+    let before = bulk_state(&db);
+    let retry = bulk_approve_targets(&db, &fixture, TWO_WINDOW_RUN, bulk_targets(&db, &both));
+    assert_eq!(retry["approved"], json!([]), "{retry}");
+    assert_eq!(retry["failed"], json!([]), "{retry}");
+    let skipped = retry["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 2, "{retry}");
+    assert_eq!(skipped[0]["proposalId"], TWO_WINDOW_FIRST_PROPOSAL);
+    assert!(reasons_of(&skipped[0]).iter().any(|r| r == "applied"), "{retry}");
+    assert_eq!(bulk_state(&db), before, "retrying writes nothing");
 }
 
 /// 一括を 2 件で走らせ、1 件目を承認した後・2 件目の前（「止めるか」を聞かれる所）で、別の接続が
@@ -3925,26 +3941,29 @@ fn bulk_approve_writes_the_unsealed_child_and_its_human_approval() {
     let event = event_row_of(&db, &child);
     assert_eq!(event.0, 0, "the Chronicle Event is unmarked");
     assert_eq!(event.1, None, "the Chronicle Event has no reveal Scene");
-    // 取り込み済みの組は、対象にならない（読み出しも、command も）。
+    // 取り込み済みの各提案は、読み出しでも command でも applied で対象外。
     let again = read_bulk_approvals(&db, &fixture, TWO_WINDOW_RUN);
-    for proposal in [TWO_WINDOW_FIRST_PROPOSAL, TWO_WINDOW_SECOND_PROPOSAL] {
-        let reasons = reasons_of(&again[proposal]);
-        assert!(reasons.iter().any(|r| r == "applied") && reasons.iter().any(|r| r == "set-applied"), "{reasons:?}");
-    }
+    let both = [TWO_WINDOW_FIRST_PROPOSAL, TWO_WINDOW_SECOND_PROPOSAL];
     let before = bulk_state(&db);
-    let consumed = bulk_approve_targets(
+    let applied = bulk_approve_targets(
         &db,
         &fixture,
         TWO_WINDOW_RUN,
-        bulk_targets(&db, &[TWO_WINDOW_FIRST_PROPOSAL, TWO_WINDOW_SECOND_PROPOSAL]),
+        bulk_targets(&db, &both),
     );
-    assert_eq!(consumed["approved"], json!([]), "{consumed}");
-    for skipped in consumed["skipped"].as_array().expect("skipped") {
-        let reasons = reasons_of(skipped);
-        assert!(reasons.iter().any(|r| r == "set-applied"), "{reasons:?}");
+    assert_eq!(applied["approved"], json!([]), "{applied}");
+    assert_eq!(applied["failed"], json!([]), "{applied}");
+    let skipped = applied["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), both.len(), "{applied}");
+    for (proposal, skipped) in both.into_iter().zip(skipped) {
+        let judged = &again[proposal];
+        assert_eq!(judged["eligible"], false, "{judged}");
+        let reasons = reasons_of(judged);
+        assert!(reasons.iter().any(|r| r == "applied"), "{reasons:?}");
+        assert_eq!(skipped["proposalId"], proposal);
+        assert_eq!(reasons_of(skipped), reasons);
     }
-    assert_eq!(consumed["skipped"].as_array().expect("skipped").len(), 2);
-    assert_eq!(bulk_state(&db), before, "a consumed set is never written to");
+    assert_eq!(bulk_state(&db), before, "applied proposals are never written to");
 }
 
 const TWO_WINDOW_FIRST_EVENT: &str = "fbe1f4a3-bd22-4dd4-a6d1-87456eb7fc08";

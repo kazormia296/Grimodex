@@ -10,15 +10,24 @@ import type {
   ProbableDuplicateChoice,
 } from "./chronicleExtractionStore";
 import { isBulkApprovalTarget } from "./chronicleExtractionStore";
-import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
+import { useTreeStore } from "@/features/tree/treeStore";
+import type { ChronicleProposalActionResult } from "./extraction/chronicleProposalActions";
+import { chronicleActionResultText } from "./chronicleActionResultText";
 
 export interface ChronicleProposalCardProps {
   readonly proposal: ChronicleReviewProposal;
   readonly selected?: boolean;
   readonly onSelect?: () => void;
-  readonly onDecide?: (
-    status: Exclude<NarrativeProposalStatus, "unreviewed">,
-  ) => void;
+  readonly onDecide?: (status: "approved" | "rejected" | "held") => void;
+  readonly onRetryApply?: () => void;
+  readonly onRecover?: () => void;
+  readonly result?: ChronicleProposalActionResult;
+  readonly duplicate?: Extract<
+    ChronicleProposalActionResult,
+    { kind: "duplicate-review-required" }
+  > | null;
+  readonly reloadDisabled?: boolean;
+  readonly duplicateCandidateName?: string;
   readonly onDuplicateChoice?: (choice: ProbableDuplicateChoice) => void;
   /** SRD/1 RA7: re-approve this one proposal (Native decides if it can). */
   readonly onReapprove?: () => void;
@@ -55,18 +64,57 @@ function statusGlyph(proposal: ChronicleReviewProposal): string {
 }
 
 /**
- * Compact list-row card with approve/reject/defer and probable-duplicate choices.
+ * Compact list-row card with review actions and their results.
  */
 export function ChronicleProposalCard({
   proposal,
   selected = false,
   onSelect,
   onDecide,
+  onRetryApply,
+  onRecover,
+  result,
+  duplicate,
+  reloadDisabled,
+  duplicateCandidateName,
   onDuplicateChoice,
   onReapprove,
   disabled = false,
 }: ChronicleProposalCardProps) {
   const { t } = useTranslation();
+  const nodes = useTreeStore((state) =>
+    result?.kind === "failed" && result.changedSceneIds.length > 0
+      ? state.nodes
+      : undefined,
+  );
+  const resultText =
+    result &&
+    chronicleActionResultText(
+      t,
+      result,
+      result.kind === "failed" && result.evidenceChanged
+        ? result.changedSceneIds.flatMap((id) => {
+            const name = nodes?.find(
+              (node) =>
+                node.id === id &&
+                node.projectId === result.ref.projectId &&
+                node.nodeType === "scene",
+            )?.title;
+            return name ? [name] : [];
+          })
+        : [],
+    );
+  const retry = result?.kind === "failed" ? result.retry : null;
+  const reload = retry === "reload" || result?.kind === "stale";
+  const recoveryLabel = reload
+    ? "reload"
+    : retry === "approve"
+      ? "retryApprove"
+      : retry === "record-decision"
+        ? "retryDecision"
+        : retry === "apply-only"
+          ? "retryApply"
+          : "retryDuplicate";
   const alreadySatisfied = proposal.applicability === "already-satisfied";
   const applied = proposal.application !== null;
   const appliedNow = appliedState(proposal);
@@ -91,6 +139,10 @@ export function ChronicleProposalCard({
   // Native's judgement only (BAO/1, B3): the card never computes it.
   const bulkTarget =
     !alreadySatisfied && !applied && isBulkApprovalTarget(proposal);
+  const approved = proposal.status === "approved";
+  const actionable = !alreadySatisfied && !applied;
+  const showDuplicateChoices =
+    actionable && (duplicate || (probable && !retry && !reload));
   const reasonSentences =
     alreadySatisfied || applied || bulkTarget
       ? []
@@ -154,11 +206,17 @@ export function ChronicleProposalCard({
               )}
             </span>
           )}
-          {probable && (
+          {probable && actionable && !duplicate && (
             <span className="block text-[10px] text-amber-700 dark:text-amber-400">
-              既存Eventと同一の可能性があります
+              {t("chronicle.actionResult.duplicate")}
             </span>
           )}
+          {actionable &&
+            (proposal.status === "deferred" || proposal.status === "held") && (
+              <span className="block text-[10px] text-muted-foreground">
+                {t("chronicle.actionResult.hold")}
+              </span>
+            )}
           {bulkTarget && (
             <span
               className="block text-[10px] text-emerald-700 dark:text-emerald-400"
@@ -200,69 +258,108 @@ export function ChronicleProposalCard({
         </div>
       )}
 
-      {!alreadySatisfied && !applied && !probable && (
-        <div className="flex flex-wrap gap-1 pl-6">
+      {resultText && (
+        <p
+          role="status"
+          className="break-words pl-6 text-[11px] text-muted-foreground"
+          data-testid={`chronicle-action-result-${proposal.proposalId}`}
+        >
+          {resultText}
+        </p>
+      )}
+      {onRecover && (
+        <div className="pl-6">
           <button
             type="button"
-            className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-            disabled={disabled || proposal.status === "approved"}
-            onClick={() => onDecide?.("approved")}
+            className="rounded px-1.5 py-0.5 text-[10px] text-primary underline disabled:opacity-40"
+            onClick={onRecover}
+            disabled={reload ? reloadDisabled : disabled}
           >
-            承認
-          </button>
-          <button
-            type="button"
-            className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
-            disabled={disabled || proposal.status === "rejected"}
-            onClick={() => onDecide?.("rejected")}
-          >
-            拒否
-          </button>
-          <button
-            type="button"
-            className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
-            disabled={
-              disabled ||
-              proposal.status === "deferred" ||
-              proposal.status === "held"
-            }
-            onClick={() => onDecide?.("deferred")}
-          >
-            保留
+            {t(`chronicle.actionResult.${recoveryLabel}`)}
           </button>
         </div>
       )}
 
-      {!applied && probable && (
+      {actionable && (!showDuplicateChoices || (approved && !duplicate)) && (
+        <div className="flex flex-wrap gap-1 pl-6">
+          {(!retry || retry === "reload") && (
+            <button
+              type="button"
+              className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
+              disabled={disabled}
+              onClick={() =>
+                approved ? onRetryApply?.() : onDecide?.("approved")
+              }
+            >
+              {t(
+                approved
+                  ? "chronicle.actionResult.add"
+                  : "chronicle.actionResult.approve",
+              )}
+            </button>
+          )}
+          {!showDuplicateChoices && (
+            <>
+              <button
+                type="button"
+                className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+                disabled={
+                  disabled ||
+                  proposal.status === "rejected" ||
+                  (probable !== null && retry !== "reextract-or-reject")
+                }
+                onClick={() => onDecide?.("rejected")}
+              >
+                {t("chronicle.actionResult.reject")}
+              </button>
+              <button
+                type="button"
+                className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"
+                disabled={
+                  disabled ||
+                  proposal.status === "deferred" ||
+                  proposal.status === "held" ||
+                  probable !== null
+                }
+                onClick={() => onDecide?.("held")}
+              >
+                {t("chronicle.actionResult.hold")}
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {showDuplicateChoices && (
         <div
           className="flex flex-col gap-1 pl-6"
           data-testid={`chronicle-duplicate-choices-${proposal.proposalId}`}
         >
-          <p className="text-[10px] text-muted-foreground">
-            既存Event「{probable.candidates[0] ?? "不明"}」との重複候補
-          </p>
+          {duplicateCandidateName && (
+            <p className="text-[10px] text-muted-foreground">
+              {t("chronicle.actionResult.duplicateCandidate", {
+                name: duplicateCandidateName,
+              })}
+            </p>
+          )}
           <div className="flex flex-wrap gap-1">
-            {(
-              [
-                ["skip-as-same", "同じものとしてスキップ"],
-                ["create-as-new", "別Eventとして作成"],
-                ["hold", "保留"],
-              ] as const
-            ).map(([choice, label]) => (
-              <button
-                key={choice}
-                type="button"
-                className={`rounded border px-1.5 py-0.5 text-[10px] ${
-                  proposal.probableDuplicateChoice === choice
-                    ? "border-primary bg-primary/10 text-primary"
-                    : "border-border text-muted-foreground hover:bg-accent"
-                }`}
-                onClick={() => onDuplicateChoice?.(choice)}
-                disabled={disabled}
-              >
-                {label}
-              </button>
-            ))}
+            {(["create-as-new", "skip-as-same", "hold"] as const).map(
+              (choice) => (
+                <button
+                  key={choice}
+                  type="button"
+                  className={`rounded border px-1.5 py-0.5 text-[10px] ${
+                    proposal.probableDuplicateChoice === choice
+                      ? "border-primary bg-primary/10 text-primary"
+                      : "border-border text-muted-foreground hover:bg-accent"
+                  }`}
+                  onClick={() => onDuplicateChoice?.(choice)}
+                  disabled={disabled}
+                >
+                  {t(`chronicle.actionResult.choices.${choice}`)}
+                </button>
+              ),
+            )}
           </div>
         </div>
       )}

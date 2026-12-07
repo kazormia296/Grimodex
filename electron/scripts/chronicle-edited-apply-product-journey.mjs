@@ -1,10 +1,5 @@
-// Chronicle extraction -> "bulk approve" of the proposals with no review reason
-// (BAO/1) -> human edit of the remaining proposal (secret off) -> approve it ->
-// apply -> restart. Same fixed provider response and workspace as
-// chronicle-extract-review-apply-reopen. Native records both the bulk approval
-// and the edit as human-derived child revisions (ERA/1, DR-ERA-12; BAO/1).
-// The fixed response gives the bell event ordinary significance (the bulk
-// approval target) and keeps the gate event major (r3-significance).
+// Bulk approval incorporates one proposal. A title edit requires an explicit
+// duplicate choice, and review-only leaves the approved edit available to retry.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -18,6 +13,7 @@ import {
 } from "./chronicle-current-scene-product-journey.mjs";
 import {
   analyzeChronicleAndWaitForProposals,
+  assertProposalCommits,
   createChronicleFixtureNode,
   observeChronicleBeforeReview,
   queryChronicleFixtureRows,
@@ -40,19 +36,20 @@ const fixture = JSON.parse(
 export const CHRONICLE_EDITED_APPLY_JOURNEY_ID =
   "chronicle-extract-edit-approve-apply-reopen";
 const ID = CHRONICLE_EDITED_APPLY_JOURNEY_ID;
-// The proposal whose secret mark the journey clears in the review UI.
+// The major proposal stays open for an individual title edit and review.
 export const EDITED_PROPOSAL_TITLE = "門が開いた";
 // The proposal the bulk approval must approve (its fixture row has ordinary
 // significance); the edited proposal above keeps r3-significance.
 export const BULK_APPROVED_PROPOSAL_TITLE = "鐘が鳴った";
-const TITLES = ["門が開いた", "鐘が鳴った"];
+export const REVISED_TITLE = "城門が開いた";
+const TITLES = [REVISED_TITLE, BULK_APPROVED_PROPOSAL_TITLE];
 export const BULK_APPROVE_BUTTON_TESTID = "chronicle-bulk-approve-safe";
 export const BULK_APPROVE_RESULT_TESTID = "chronicle-bulk-approve-result";
 const HUMAN_REVIEW_ACTOR_ID = "electron:human-review";
 
 /**
  * The edited proposal must have gained exactly one human-derived child that
- * differs from its parent only in /disclosure/secret and is still unreviewed.
+ * differs from its parent only in /title and is still unreviewed.
  */
 export function assertEditedChild(parent, child) {
   assert.equal(child.proposalId, parent.proposalId);
@@ -62,9 +59,8 @@ export function assertEditedChild(parent, child) {
     "editing must create a new revision",
   );
   assert.equal(parent.payloadJson.disclosure.secret, true);
-  assert.equal(child.payloadJson.disclosure.secret, false);
   const expected = globalThis.structuredClone(parent.payloadJson);
-  expected.disclosure.secret = false;
+  expected.title = REVISED_TITLE;
   assert.deepEqual(child.payloadJson, expected);
   assert.equal(child.status, "unreviewed");
   assert.equal(
@@ -75,40 +71,40 @@ export function assertEditedChild(parent, child) {
 }
 
 /** Lineage of the edited revision as Native stored it. */
-export function assertHumanDerivedLineage(root, child) {
-  assert.notEqual(child.revisionId, root.revisionId);
-  assert.notEqual(child.envelopeDigest, root.envelopeDigest);
+export function assertHumanDerivedLineage(
+  parent,
+  child,
+  { root = parent, titleEdit = false } = {},
+) {
+  assert.notEqual(child.revisionId, parent.revisionId);
+  assert.notEqual(child.envelopeDigest, parent.envelopeDigest);
   assert.equal(root.envelope.revisionBasis.kind, "interpretation");
   const basis = child.envelope.revisionBasis;
   assert.equal(basis.kind, "human-derived");
-  assert.equal(basis.parentRevisionId, root.revisionId);
-  assert.equal(basis.expectedParentEnvelopeDigest, root.envelopeDigest);
+  assert.equal(basis.parentRevisionId, parent.revisionId);
+  assert.equal(basis.expectedParentEnvelopeDigest, parent.envelopeDigest);
   assert.equal(basis.rootInterpretationRevisionId, root.revisionId);
-  assert.equal(basis.derivation.kind, "scope-override");
+  assert.equal(
+    basis.derivation.kind,
+    titleEdit ? "projection-only" : "scope-override",
+  );
   assert.deepEqual(basis.derivation.proposalPayloadChangedPaths, [
-    "/disclosure/secret",
+    titleEdit ? "/title" : "/disclosure/secret",
   ]);
   assert.equal(basis.revisionActor.kind, "human");
 }
 
-/**
- * Applied state of the edited journey. `state.revisions` holds every stored
- * revision of every proposal; the applied revision of each proposal is the one
- * its application points at. `bulkApproved` lists the proposals that the bulk
- * approval turned into a human-derived child ({ proposalId, rootRevisionId });
- * like the edited one they are applied from that child, secret-free.
- */
+/** Verify each proposal's committed Event and the exact revision chain it used. */
 export function assertEditedChronicleApplied(
   state,
   bundle,
-  { sceneId, editedProposalId, rootRevisionId, bulkApproved = [] },
+  { sceneId, lineage, titles },
 ) {
-  const proposalCount = bundle.proposals.length;
-  assert.equal(proposalCount, 2);
-  assert.equal(state.events.length, proposalCount);
+  assert.equal(bundle.proposals.length, 2);
+  assert.equal(state.events.length, 2);
   assert.deepEqual(
     state.events.map((row) => row.title).sort(),
-    [...TITLES].sort(),
+    [...titles].sort(),
   );
   // N6: extraction applies never mark Events secret or attach a reveal scene.
   assert.ok(
@@ -117,11 +113,7 @@ export function assertEditedChronicleApplied(
     ),
     "every created Chronicle Event is unmarked and has no reveal scene (N6)",
   );
-  assert.equal(state.applications.length, proposalCount);
-  assert.equal(new Set(state.applications.map((row) => row.commitId)).size, 1);
-  assert.equal(state.commits.length, 1);
-  assert.equal(state.commits[0].status, "applied");
-  assert.equal(state.journals.length, 1);
+  assertProposalCommits(state, 2);
   assert.deepEqual(
     state.applications.map((row) => row.appliedEntityId).sort(),
     state.events.map((row) => row.id).sort(),
@@ -144,30 +136,31 @@ export function assertEditedChronicleApplied(
     );
     assert.ok(appliedRevision, "the applied revision is stored");
     assert.equal(appliedRevision.proposalId, proposal.proposalId);
-    const derivedRootRevisionId =
-      proposal.proposalId === editedProposalId
-        ? rootRevisionId
-        : bulkApproved.find((row) => row.proposalId === proposal.proposalId)
-            ?.rootRevisionId;
-    if (derivedRootRevisionId !== undefined) {
-      assert.notEqual(proposal.currentRevisionId, derivedRootRevisionId);
-      assert.equal(
-        appliedRevision.envelope.revisionBasis.kind,
-        "human-derived",
+    const expected = lineage.find(
+      (row) => row.proposalId === proposal.proposalId,
+    );
+    assert.ok(expected, "the applied proposal has expected lineage");
+    assert.equal(proposal.currentRevisionId, expected.childRevisionId);
+    assert.equal(proposal.payloadJson.disclosure.secret, false);
+    const root = state.revisions.find(
+      (row) => row.revisionId === expected.rootRevisionId,
+    );
+    assert.ok(root, "the root revision is stored");
+    let parent = root;
+    if (expected.editedRevisionId) {
+      parent = state.revisions.find(
+        (row) => row.revisionId === expected.editedRevisionId,
       );
-      assert.equal(proposal.payloadJson.disclosure.secret, false);
-      const root = state.revisions.find(
-        (row) => row.revisionId === derivedRootRevisionId,
-      );
-      assert.ok(root, "the derived proposal's root revision is stored");
-      assertHumanDerivedLineage(root, appliedRevision);
-    } else {
-      assert.equal(
-        appliedRevision.envelope.revisionBasis.kind,
-        "interpretation",
-      );
-      assert.equal(proposal.payloadJson.disclosure.secret, true);
+      assert.ok(parent, "the title revision is stored");
+      assertHumanDerivedLineage(root, parent, { titleEdit: true });
     }
+    assertHumanDerivedLineage(parent, appliedRevision, { root });
+    assert.equal(
+      state.events.find(
+        (row) => row.id === proposal.application.appliedEntityId,
+      )?.title,
+      proposal.payloadJson.title,
+    );
   }
 }
 
@@ -229,7 +222,7 @@ export function assertBulkApprovedChild(parent, child) {
     child.currentRevisionId,
     "the approval is on the child revision",
   );
-  assert.ok(!child.application, "bulk approval does not apply");
+  assert.equal(child.application?.revisionId, child.currentRevisionId);
 }
 
 /** A proposal outside the bulk approval keeps its first revision and no decision. */
@@ -331,7 +324,7 @@ export async function assertBulkApproveButtonIdle({ harness, dialog }) {
  * stored the human-derived child. The controlled checkbox settles only after
  * the child is persisted, so the wait reads the review bundle, not the DOM.
  */
-export async function clearProposalSecretInReview({
+export async function editProposalTitleInReview({
   harness,
   dialog,
   parent,
@@ -341,41 +334,37 @@ export async function clearProposalSecretInReview({
     `chronicle-proposal-card-${parent.proposalId}`,
   );
   await card.getByRole("button").first().click();
-  const checkbox = dialog.getByTestId("chronicle-proposal-secret-input");
-  await checkbox.waitFor({ state: "visible" });
-  assert.equal(await checkbox.isChecked(), true, "secret starts checked");
-  await checkbox.click();
+  const input = dialog.getByTestId("chronicle-proposal-title-input");
+  assert.equal(await input.inputValue(), parent.payloadJson.title);
+  await input.fill(REVISED_TITLE);
+  await input.blur();
   const child = await harness.waitUntil(async () => {
     const row = (await readBundle()).proposals.find(
       (entry) => entry.proposalId === parent.proposalId,
     );
     return (
       row?.currentRevisionId !== parent.currentRevisionId &&
-      row?.payloadJson.disclosure.secret === false &&
+      row?.payloadJson.title === REVISED_TITLE &&
       row
     );
-  }, "the UI records a human-derived child without secret");
-  await harness.waitUntil(
-    async () => !(await checkbox.isChecked()),
-    "the review checkbox reflects the saved child",
-  );
+  }, "the title edit saves its own current revision");
   assertEditedChild(parent, child);
+  await card.getByText(REVISED_TITLE, { exact: true }).waitFor();
   return child;
 }
 
-/**
- * The apply button must be enabled for a set that contains an edited
- * revision (E8). A disabled button fails the journey instead of being forced.
- */
 export async function clickEnabledApplyButton({ harness, dialog }) {
-  const button = dialog.getByRole("button", { name: "取り込む", exact: true });
+  const button = dialog.getByRole("button", {
+    name: "承認済みをまとめて年表に入れる",
+    exact: true,
+  });
   await button.waitFor({ state: "visible" });
   await harness.waitUntil(
     async () => button.isEnabled(),
-    "the apply button is enabled for approved edited revisions",
+    "the batch apply button is enabled for approved proposals",
     15_000,
   );
-  assert.equal(await button.isEnabled(), true, "apply button is enabled");
+  assert.equal(await button.isEnabled(), true, "batch apply is enabled");
   await button.click();
 }
 
@@ -423,16 +412,16 @@ export async function inspectEditedNative(
     ? await queryChronicleFixtureRows(
         harness,
         page,
-        "SELECT id, status FROM narrative_apply_commits WHERE id = ?",
-        [commitIds[0]],
+        `SELECT id, status FROM narrative_apply_commits WHERE id IN (${commitIds.map(() => "?").join(", ")}) ORDER BY id`,
+        commitIds,
       )
     : [];
   const journals = commitIds.length
     ? await queryChronicleFixtureRows(
         harness,
         page,
-        "SELECT id, commit_id AS commitId, after_json AS afterJson FROM narrative_commit_journals WHERE commit_id = ?",
-        [commitIds[0]],
+        `SELECT id, commit_id AS commitId, after_json AS afterJson FROM narrative_commit_journals WHERE commit_id IN (${commitIds.map(() => "?").join(", ")}) ORDER BY commit_id, id`,
+        commitIds,
       )
     : [];
   return { revisions, events, sceneLinks, applications, commits, journals };
@@ -626,11 +615,15 @@ export function createChronicleEditedApplyJourney({
           expectedCount: 1,
         });
         assertBulkApproveResultText(resultText, { approved: 1, remaining: 1 });
+        await dialog
+          .getByTestId("chronicle-batch-status")
+          .getByText("1 件を年表に追加。", { exact: true })
+          .waitFor();
         const bulkChild = await harness.waitUntil(async () => {
           const row = (await bundleNow()).proposals.find(
             (entry) => entry.proposalId === bulkParent.proposalId,
           );
-          return row?.status === "approved" && row;
+          return row?.application && row;
         }, "Native records the bulk approval");
         assertBulkApprovedChild(bulkParent, bulkChild);
         const afterBulk = await bundleNow();
@@ -642,8 +635,8 @@ export function createChronicleEditedApplyJourney({
           workspace,
         );
         assert.equal(afterBulkNative.revisions.length, 3);
-        assert.equal(afterBulkNative.events.length, 0);
-        assert.equal(afterBulkNative.applications.length, 0);
+        assert.equal(afterBulkNative.events.length, 1);
+        assertProposalCommits(afterBulkNative, 1);
         assertHumanDerivedLineage(
           afterBulkNative.revisions.find(
             (row) => row.revisionId === bulkRootRevisionId,
@@ -719,92 +712,78 @@ export function createChronicleEditedApplyJourney({
           }),
         });
 
-        // Step 3: edit the proposal that stays (secret off) in the review UI.
-        const child = await clearProposalSecretInReview({
+        const titleRevision = await editProposalTitleInReview({
           harness,
           dialog,
           parent,
           readBundle: bundleNow,
         });
-        const afterEdit = await bundleNow();
-        const afterEditNative = await inspectEditedNative(
+        const card = dialog.getByTestId(
+          `chronicle-proposal-card-${parent.proposalId}`,
+        );
+        const quotePane = dialog.getByTestId("chronicle-evidence-pane");
+        const expectedQuote = fixture.rows.find(
+          (row) => row.title === parent.payloadJson.title,
+        ).text;
+        await quotePane.getByText(expectedQuote, { exact: false }).waitFor();
+
+        const reviewOnly = await setupChronicleFixtureApplyPolicy(
           harness,
           review.page,
-          afterEdit,
-          sceneId,
-          workspace,
+          "review-only",
         );
-        assert.equal(afterEditNative.revisions.length, 4);
-        assert.equal(afterEditNative.events.length, 0);
-        assert.equal(afterEditNative.applications.length, 0);
-        assertHumanDerivedLineage(
-          afterEditNative.revisions.find(
-            (row) => row.revisionId === rootRevisionId,
-          ),
-          afterEditNative.revisions.find(
-            (row) => row.revisionId === child.currentRevisionId,
-          ),
+        const duplicateChoices = card.getByTestId(
+          `chronicle-duplicate-choices-${parent.proposalId}`,
         );
-        // The edit did not touch the bulk-approved proposal.
-        const bulkAfterEdit = afterEdit.proposals.find(
-          (row) => row.proposalId === bulkParent.proposalId,
-        );
-        assert.equal(
-          bulkAfterEdit.currentRevisionId,
-          bulkChild.currentRevisionId,
-        );
-        assert.equal(bulkAfterEdit.status, "approved");
-        assert.equal(
-          afterEdit.proposals.find(
+        await duplicateChoices.waitFor({ state: "visible" });
+        const beforeChoice = await bundleNow();
+        assert.deepEqual(
+          beforeChoice.proposals.find(
             (row) => row.proposalId === parent.proposalId,
-          ).status,
-          "unreviewed",
+          ),
+          titleRevision,
         );
+        await duplicateChoices
+          .getByRole("button", {
+            name: "別の出来事として入れる",
+            exact: true,
+          })
+          .click();
+        await card
+          .getByText("承認済み・年表への取り込みは設定で止まっています", {
+            exact: true,
+          })
+          .waitFor();
+        const approved = await bundleNow();
+        const approvedChild = approved.proposals.find(
+          (row) => row.proposalId === parent.proposalId,
+        );
+        assert.notEqual(
+          approvedChild.currentRevisionId,
+          titleRevision.currentRevisionId,
+        );
+        const expectedPayload = globalThis.structuredClone(
+          titleRevision.payloadJson,
+        );
+        expectedPayload.disclosure.secret = false;
+        assert.deepEqual(approvedChild.payloadJson, expectedPayload);
         assert.equal(
-          afterEdit.proposals.find(
-            (row) => row.proposalId === parent.proposalId,
-          ).latestDecision,
-          null,
+          approvedChild.latestDecision?.decisionJson.probableDuplicateChoice,
+          "create-as-new",
+        );
+        assert.equal(approvedChild.application, null);
+        assert.deepEqual(
+          approved.proposals.find(
+            (row) => row.proposalId === bulkParent.proposalId,
+          ).application,
+          bulkChild.application,
         );
         edited = {
           proposalId: parent.proposalId,
           rootRevisionId,
-          childRevisionId: child.currentRevisionId,
+          editedRevisionId: titleRevision.currentRevisionId,
+          childRevisionId: approvedChild.currentRevisionId,
         };
-        harness.recordTimeline(`${ID}/edited`, {
-          ...identity,
-          ...edited,
-          evidence: await saveChronicleEvidence(directory, "edited", {
-            bundle: afterEdit,
-            native: afterEditNative,
-            edited,
-          }),
-        });
-
-        // Step 4: approve the edited proposal on its child revision, one by
-        // one. The bulk-approved proposal is already approved: no button.
-        for (const proposal of afterEdit.proposals) {
-          if (proposal.proposalId === bulkParent.proposalId) continue;
-          const card = dialog.getByTestId(
-            `chronicle-proposal-card-${proposal.proposalId}`,
-          );
-          await card.getByRole("button").first().click();
-          const quotePane = dialog.getByTestId("chronicle-evidence-pane");
-          await quotePane.waitFor({ state: "visible" });
-          const expectedQuote = fixture.rows.find(
-            (row) => row.title === proposal.payloadJson.title,
-          ).text;
-          assert.ok((await quotePane.textContent()).includes(expectedQuote));
-          await card.getByRole("button", { name: "承認", exact: true }).click();
-          await harness.waitUntil(
-            async () =>
-              (await bundleNow()).proposals.find(
-                (row) => row.proposalId === proposal.proposalId,
-              )?.latestDecision?.decision === "approved",
-            "durable human approval",
-          );
-        }
-        const approved = await bundleNow();
         const approvedNative = await inspectEditedNative(
           harness,
           review.page,
@@ -812,28 +791,9 @@ export function createChronicleEditedApplyJourney({
           sceneId,
           workspace,
         );
-        assert.equal(approvedNative.events.length, 0);
-        assert.equal(approvedNative.applications.length, 0);
-        assert.equal(approvedNative.revisions.length, 4);
-        for (const proposal of approved.proposals) {
-          const decision = proposal.latestDecision;
-          assert.equal(decision?.decision, "approved");
-          assert.equal(decision.actorKind, "human");
-          assert.equal(decision.revisionId, proposal.currentRevisionId);
-        }
-        assert.equal(
-          approved.proposals.find((row) => row.proposalId === edited.proposalId)
-            .currentRevisionId,
-          edited.childRevisionId,
-          "approval did not move the edited proposal off its child revision",
-        );
-        assert.equal(
-          approved.proposals.find(
-            (row) => row.proposalId === bulkParent.proposalId,
-          ).currentRevisionId,
-          bulkChild.currentRevisionId,
-          "nothing moved the bulk-approved proposal off its child revision",
-        );
+        assert.equal(approvedNative.revisions.length, 5);
+        assert.deepEqual(approvedNative.events, afterBulkNative.events);
+        assertProposalCommits(approvedNative, 1);
         // Both approvals (bulk and one by one) carry the same author actor, and
         // both revisions are secret-free and approved: every readable IR
         // precondition holds for both.
@@ -869,6 +829,8 @@ export function createChronicleEditedApplyJourney({
           ...identity,
           evidence: await saveChronicleEvidence(directory, "approved", {
             bundle: approved,
+            titleRevision,
+            reviewOnly,
             persistedSynthesisCompanion: approvedCompanion,
             native: approvedNative,
             decisions: approvedState.decisions,
@@ -876,13 +838,11 @@ export function createChronicleEditedApplyJourney({
           }),
         });
 
-        // Step 5: the apply button must be open for a set that contains an
-        // edited (human-derived) revision (E8); then apply.
-        const policy = await readChronicleFixtureApplyPolicy(
+        fixtureApplyPolicy = await setupChronicleFixtureApplyPolicy(
           harness,
           review.page,
-          fixtureApplyPolicy.after,
         );
+        const policy = fixtureApplyPolicy.after;
         harness.recordTimeline(`${ID}/fixture-policy-before-apply`, {
           diagnosticFixtureConfiguration: true,
           evidence: await saveChronicleEvidence(
@@ -909,11 +869,20 @@ export function createChronicleEditedApplyJourney({
           sceneId,
           workspace,
         );
+        assert.deepEqual(
+          applied.proposals.map((row) => row.latestDecision),
+          approved.proposals.map((row) => row.latestDecision),
+        );
+        assert.deepEqual(
+          applied.proposals.find(
+            (row) => row.proposalId === bulkParent.proposalId,
+          ).application,
+          bulkChild.application,
+        );
         assertEditedChronicleApplied(appliedSnapshot, applied, {
           sceneId,
-          editedProposalId: edited.proposalId,
-          rootRevisionId: edited.rootRevisionId,
-          bulkApproved,
+          lineage: [edited, ...bulkApproved],
+          titles: TITLES,
         });
         const appliedCompanion = await readChronicleSynthesisCompanion(
           harness,
@@ -982,9 +951,8 @@ export function createChronicleEditedApplyJourney({
         );
         assertEditedChronicleApplied(restored, bundle, {
           sceneId,
-          editedProposalId: edited.proposalId,
-          rootRevisionId: edited.rootRevisionId,
-          bulkApproved,
+          lineage: [edited, ...bulkApproved],
+          titles: TITLES,
         });
         assert.deepEqual(restored.events, appliedSnapshot.events);
         assert.deepEqual(restored.applications, appliedSnapshot.applications);
@@ -1031,7 +999,7 @@ export function createChronicleEditedApplyJourney({
           ...identity,
           eventCount: 2,
           applicationCount: 2,
-          commitCount: 1,
+          commitCount: restored.commits.length,
           duplicateCount: 0,
           evidence: await saveChronicleEvidence(directory, "reopened", {
             bundle,

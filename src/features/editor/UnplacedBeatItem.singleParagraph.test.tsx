@@ -80,6 +80,25 @@ const plain = (content: UnplacedBeat["content"]) =>
     .map((node) => (node.type === "hardBreak" ? "\n" : (node.text ?? "")))
     .join("");
 
+const paste = (editor: Editor, text: string | undefined, html?: string) =>
+  act(async () => {
+    const clipboardData = new DataTransfer();
+    if (text !== undefined) clipboardData.setData("text/plain", text);
+    if (html) clipboardData.setData("text/html", html);
+    editor.view.dom.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+
+const authorship = (attrs: Record<string, unknown>) => ({
+  type: "authorship",
+  attrs: expect.objectContaining(attrs),
+});
+
 describe("UnplacedBeatItem — 段落は 1 つだけ", () => {
   beforeEach(() => {
     store().resetForProject();
@@ -150,6 +169,118 @@ describe("UnplacedBeatItem — 段落は 1 つだけ", () => {
 
     expect(editor.state.doc.childCount).toBe(1);
     expect(plain(storedContent())).toBe("甲\n乙");
+  });
+
+  it.each([
+    ["plain text", "甲\n乙", undefined],
+    ["HTML のみ", undefined, "<p>甲</p><p>乙</p>"],
+    ["plain と HTML", "甲\n乙", "<p>別の文</p>"],
+  ])("外部の貼り付け（%s）は unknown の印が付く", async (_, text, html) => {
+    load([]);
+    const { editor } = await openField();
+    await paste(editor, text, html);
+
+    expect(editor.state.doc.childCount).toBe(1);
+    expect(storedContent()).toMatchObject([
+      { type: "text", text: "甲", marks: [authorship({ source: "unknown" })] },
+      { type: "hardBreak" },
+      { type: "text", text: "乙", marks: [authorship({ source: "unknown" })] },
+    ]);
+  });
+
+  it("内部コピーを別の AI 区間の途中へ貼っても ai と unknown の印が残る", async () => {
+    const ai = { source: "ai", chatMessageId: "copy", model: "provider/model" };
+    const unknown = { source: "unknown", traceId: "copy-trace" };
+    const target = { source: "ai", chatMessageId: "target" };
+    load([
+      { type: "text", text: "甲", marks: [{ type: "authorship", attrs: ai }] },
+      {
+        type: "text",
+        text: "乙",
+        marks: [{ type: "authorship", attrs: unknown }],
+      },
+      {
+        type: "text",
+        text: "前後",
+        marks: [{ type: "authorship", attrs: target }],
+      },
+    ]);
+    const { editor } = await openField();
+    const { dom, text } = editor.view.serializeForClipboard(
+      editor.state.doc.slice(1, 3, true),
+    );
+    expect(dom.firstElementChild?.hasAttribute("data-pm-slice")).toBe(true);
+    await act(async () => void editor.commands.setTextSelection(4));
+    await paste(editor, text, dom.innerHTML);
+
+    expect(storedContent().slice(2)).toMatchObject([
+      { text: "前", marks: [authorship(target)] },
+      { text: "甲", marks: [authorship(ai)] },
+      { text: "乙", marks: [authorship(unknown)] },
+      { text: "後", marks: [authorship(target)] },
+    ]);
+  });
+
+  it("内部コピーは伏線の印を除き、傍点・ルビ・Codex メンションを保持する", async () => {
+    const ruby = { base: "漢字", annotation: "かんじ" };
+    const mention = { id: "codex-1", label: "人物", role: "actor" };
+    load([
+      {
+        type: "text",
+        text: "伏線",
+        marks: [
+          { type: "emphasisDots" },
+          { type: "foreshadowSetup", attrs: { setupId: "setup-1" } },
+          { type: "foreshadowPayoff", attrs: { foreshadowId: "payoff-1" } },
+        ],
+      },
+      { type: "ruby", attrs: ruby },
+      { type: "mention", attrs: mention },
+    ]);
+    const { editor } = await openField();
+    await act(async () => void editor.commands.selectAll());
+    const { dom, text } = editor.view.serializeForClipboard(
+      editor.state.selection.content(),
+    );
+    expect(dom.querySelector("[data-foreshadow-setup]")).not.toBeNull();
+    expect(dom.querySelector("[data-foreshadow-payoff]")).not.toBeNull();
+    await paste(editor, text, dom.innerHTML);
+
+    expect(storedContent()).toMatchObject([
+      { type: "text", text: "伏線", marks: [{ type: "emphasisDots" }] },
+      { type: "ruby", attrs: ruby },
+      { type: "mention", attrs: mention },
+    ]);
+  });
+
+  it("チャットの回答のコピー（専用 HTML）は ai と ID・モデルが付く", async () => {
+    load([]);
+    const { editor } = await openField();
+    await paste(
+      editor,
+      "回答\n続き",
+      '<span data-grimodex-source="ai" data-message-id="msg-1" data-model="provider/model">回答\n続き</span>',
+    );
+
+    const attrs = {
+      source: "ai",
+      chatMessageId: "msg-1",
+      model: "provider/model",
+    };
+    expect(storedContent()).toMatchObject([
+      { text: "回答", marks: [authorship(attrs)] },
+      { type: "hardBreak" },
+      { text: "続き", marks: [authorship(attrs)] },
+    ]);
+  });
+
+  it("読み取り専用の間は貼り付けない", async () => {
+    const { editor } = await openField();
+    await act(async () => editor.setEditable(false, false));
+    await paste(editor, "追加");
+
+    expect(editor.getText()).toBe("一行目");
+    expect(plain(storedContent())).toBe("一行目");
   });
 
   it("@ の候補が開いている間の Enter は、改行を入れない", async () => {

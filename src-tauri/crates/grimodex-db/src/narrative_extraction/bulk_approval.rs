@@ -66,7 +66,6 @@ pub enum BulkApprovalReason {
     Deferred,
     StatusOther,
     Applied,
-    SetApplied,
     // (b) the current revision is not the AI interpretation root
     Edited,
     // (c) sealed duplicate judgement
@@ -100,7 +99,6 @@ impl BulkApprovalReason {
             Self::Deferred => "deferred",
             Self::StatusOther => "status-other",
             Self::Applied => "applied",
-            Self::SetApplied => "set-applied",
             Self::Edited => "edited",
             Self::ProbableDuplicate => "probable-duplicate",
             Self::PlanUnavailable => "plan-unavailable",
@@ -501,31 +499,11 @@ pub(crate) struct ProposalFacts {
     /// `revision_number` of the current Revision row.
     revision_number: Option<i64>,
     application_count: i64,
-    /// Some Proposal of the same ProposalSet already has an Application.
-    set_applied: bool,
 }
 
-/// Whether any Proposal of the set has an Application. One bounded probe.
-fn set_has_application(conn: &Connection, proposal_set_id: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1
-              FROM narrative_proposal_applications application
-              JOIN narrative_proposals sibling ON sibling.id = application.proposal_id
-             WHERE sibling.proposal_set_id = ?1)",
-        params![proposal_set_id],
-        |row| row.get(0),
-    )
-}
-
-/// `shared_set_applied`: the answer of [`set_has_application`] the caller
-/// already read once for `(proposal_set_id, applied)` in the same transaction.
-/// The write path passes `None` and reads it inside every per-proposal
-/// transaction.
 pub(crate) fn load_facts(
     conn: &Connection,
     proposal_id: &str,
-    shared_set_applied: Option<(&str, bool)>,
 ) -> anyhow::Result<Option<ProposalFacts>> {
     #[allow(clippy::type_complexity)]
     let row: Option<(
@@ -594,10 +572,6 @@ pub(crate) fn load_facts(
     else {
         return Ok(None);
     };
-    let set_applied = match shared_set_applied {
-        Some((set_id, applied)) if set_id == proposal_set_id => applied,
-        _ => set_has_application(conn, &proposal_set_id)?,
-    };
     Ok(Some(ProposalFacts {
         proposal_id: proposal_id.to_owned(),
         proposal_set_id,
@@ -613,7 +587,6 @@ pub(crate) fn load_facts(
         envelope: envelope.and_then(|text| serde_json::from_str(&text).ok()),
         revision_number,
         application_count,
-        set_applied,
     }))
 }
 
@@ -746,7 +719,7 @@ pub(crate) fn evaluate(
 ) -> BulkApprovalVerdict {
     let mut reasons = BTreeSet::new();
 
-    // (a) review state; no Application, and the set is not consumed.
+    // (a) review state; this Proposal has no Application.
     match facts.status.as_str() {
         "unreviewed" => {}
         "approved" => {
@@ -767,9 +740,6 @@ pub(crate) fn evaluate(
     }
     if facts.application_count > 0 {
         reasons.insert(BulkApprovalReason::Applied);
-    }
-    if facts.set_applied {
-        reasons.insert(BulkApprovalReason::SetApplied);
     }
     if facts.kind != CHRONICLE_EVENT_PROPOSAL_KIND
         || facts.project_id != ctx.project_id
@@ -939,8 +909,7 @@ fn child_prerequisites(
 /// `verified_plan` is the (Task, Attempt) pair whose Plan binding the bundle has
 /// just verified. Run-level material is read the first time a judgement needs
 /// it (the Snapshot documents, Scope authority and Semantic Epoch only when a
-/// proposal passes every earlier condition), and the set-wide Application probe
-/// runs once for the whole set.
+/// proposal passes every earlier condition).
 pub(crate) fn attach_bulk_approval(
     conn: &Connection,
     project_id: &str,
@@ -970,20 +939,11 @@ pub(crate) fn attach_bulk_approval(
         None => PlanSource::Verify,
     };
     let ctx = BulkApprovalContext::new(project_id, run_id, proposal_set_id, plan_source);
-    let set_applied = set_has_application(&tx, proposal_set_id).ok();
     for proposal in proposals {
         let verdict = proposal
             .get("proposalId")
             .and_then(Value::as_str)
-            .and_then(|proposal_id| {
-                load_facts(
-                    &tx,
-                    proposal_id,
-                    set_applied.map(|applied| (proposal_set_id, applied)),
-                )
-                .ok()
-                .flatten()
-            })
+            .and_then(|proposal_id| load_facts(&tx, proposal_id).ok().flatten())
             .map(|facts| evaluate(&tx, &ctx, &facts))
             .unwrap_or_else(unavailable);
         if let Some(object) = proposal.as_object_mut() {
@@ -1052,7 +1012,7 @@ fn approve_one(
     target: &ChronicleBulkApproveTarget,
 ) -> anyhow::Result<Outcome> {
     require_narrative_extraction_allowed(conn)?;
-    let Some(facts) = load_facts(conn, &target.proposal_id, None)? else {
+    let Some(facts) = load_facts(conn, &target.proposal_id)? else {
         return Ok(Outcome::Skipped(vec![BulkApprovalReason::ProposalNotFound]));
     };
     if facts.project_id != ctx.project_id
@@ -1111,8 +1071,8 @@ fn approve_one(
     // The sealed plan roster and Snapshot proof were verified in full when the
     // run-level material was warmed. The writer still reads, for this
     // proposal and inside this transaction, everything that can change between
-    // two proposals (set consumption, Applications, Run spec, current Revision
-    // and status, the child's title).
+    // two proposals (this Proposal's Applications, the Run spec, current
+    // Revision and status, and the child's title).
     let reuse = if reusable {
         ctx.decision_reuse(conn)
     } else {

@@ -26,6 +26,9 @@ export function ReapplyResult({
       data-testid={testId}
     >
       <p>{t(doneKey, { count: summary.fixed })}</p>
+      {summary.unbound > 0 && (
+        <p>{t("codex.learnedRules.unbound", { count: summary.unbound })}</p>
+      )}
       {summary.notFixed.length > 0 && (
         <div>
           <p className="text-muted-foreground">

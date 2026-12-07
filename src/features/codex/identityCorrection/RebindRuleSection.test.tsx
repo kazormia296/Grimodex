@@ -44,6 +44,7 @@ vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }));
 
 const COUNTS = {
   bound: 1,
+  unbound: 0,
   restored: 0,
   unchanged: 0,
   conflict: 0,
@@ -239,6 +240,33 @@ describe("RebindRuleSection", () => {
     await waitFor(() => expect(mocks.toastError).toHaveBeenCalledTimes(1));
     expect(screen.getByTestId("codex-rebind-rule-form")).toBeInTheDocument();
   });
+
+  it.each([true, false])(
+    "選び直して覚える際、負の規則との競合を読み直しで検出できたか (%s) によらず撤回を案内する",
+    async (visible) => {
+      renderSection();
+      await openForm();
+      fireEvent.click(screen.getByTestId("codex-rebind-rule-mode-whole"));
+      if (visible) {
+        mocks.list.mockResolvedValue([
+          ANY_RULE,
+          ruleRow({ kind: "cannot-link-surface", entry_id: "entry-thorn" }),
+        ]);
+      } else {
+        mocks.supersede.mockRejectedValueOnce(
+          new Error("IDENTITY_CORRECTION_SURFACE_LINK_CONFLICT"),
+        );
+      }
+      fireEvent.click(screen.getByTestId("codex-rebind-rule-submit"));
+      await waitFor(() =>
+        expect(mocks.toastError).toHaveBeenCalledWith(
+          "この表記をこの項目に結ばない規則があります。先に項目の［追跡］で撤回してください。",
+        ),
+      );
+      expect(mocks.supersede).toHaveBeenCalledTimes(visible ? 0 : 1);
+      expect(mocks.reapply).not.toHaveBeenCalled();
+    },
+  );
 
   it("覚えた規則も直す：作品全体の規則を新しい結び先へ置き換え、当て直して確認画面を読み直し、結果を出す", async () => {
     renderSection();

@@ -1,6 +1,5 @@
 import StarterKit from "@tiptap/starter-kit";
 import { Extension, Node, type Extensions } from "@tiptap/core";
-import { Fragment, Slice, type Node as PMNode } from "@tiptap/pm/model";
 import { Plugin } from "@tiptap/pm/state";
 import type { CodexMentionPopupState } from "@/features/codex/CodexMentionExtension";
 import { createCodexMentionExtension } from "@/features/codex/CodexMentionExtension";
@@ -17,6 +16,7 @@ import { ForeshadowPayoffMark } from "@/features/foreshadow/marks/ForeshadowPayo
 import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import { AnnotationMark } from "@/features/post-effect/AnnotationMark";
 import { BracketInstructionDecoration } from "./BracketInstructionDecoration";
+import { beatFieldPasteProps } from "./beatFieldPaste";
 
 /** 打った文が直前の ai／unknown の印を引き継がないようにする（本文のエディタと同じ処理）。 */
 const UnplacedBeatAttribution = Extension.create({
@@ -34,22 +34,6 @@ const SingleParagraphDocument = Node.create({
   content: "paragraph",
 });
 
-/** 貼り付けやドロップの段落を、改行でつないだ inline の並びにする。 */
-function toSingleLine(slice: Slice, hardBreak: () => PMNode): Slice {
-  const inline: PMNode[] = [];
-  let lines = 0;
-  const visit = (node: PMNode) => {
-    if (node.isInline) {
-      inline.push(node);
-      return;
-    }
-    if (node.isTextblock && lines++ > 0) inline.push(hardBreak());
-    node.forEach(visit);
-  };
-  slice.content.forEach(visit);
-  return new Slice(Fragment.from(inline), 0, 0);
-}
-
 const SingleParagraphInput = Extension.create({
   name: "unplacedBeatSingleParagraph",
   // @ の候補が開いている間の Enter が先に効くように、後ろに置く。
@@ -63,18 +47,7 @@ const SingleParagraphInput = Extension.create({
       },
     };
   },
-  addProseMirrorPlugins() {
-    return [
-      new Plugin({
-        props: {
-          transformPasted: (slice, view) =>
-            toSingleLine(slice, () =>
-              view.state.schema.nodes.hardBreak.create(),
-            ),
-        },
-      }),
-    ];
-  },
+  addProseMirrorPlugins: () => [new Plugin({ props: beatFieldPasteProps })],
 });
 
 /**
