@@ -840,8 +840,9 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// Version 50 adds the closed durable AgentRun and Interaction tables (DR-A3).
 /// Version 51 binds private Mastra step parts to their Run, project, and session.
 /// Version 52 adds the three session work tables (DR-RB-1).
+/// Version 53 extends the immutable identity rule CHECKs (DR-M3-50).
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 52
+    Ok(SCHEMA_VERSION == 53
         && has_v3_physical_invariants(conn)?
         && has_v13_checkpoint_invariants(conn)?
         && table_exists(conn, "import_captures")?
@@ -917,6 +918,8 @@ pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Re
         && has_v50_agent_run_storage(conn)?
         && has_v51_mastra_step_storage(conn)?
         && has_v52_session_work_storage(conn)?
+        && has_v53_identity_correction_rule_checks(conn)?
+        && has_identity_correction_application_rule_fk(conn)?
         && has_change_events_scene_ref(conn)?
         && change_event_scene_ref_repair_settled(conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?)
 }
@@ -1404,6 +1407,52 @@ fn has_v47_mastra_memory_storage(conn: &Connection) -> anyhow::Result<bool> {
             .contains("check(json_valid(metadata_json)andjson_type(metadata_json)='object')")
         && message_vector_index_exists
         && index_columns(conn, "idx_mastra_memory_vectors_message")?.as_slice() == ["message_id"])
+}
+
+pub const IDENTITY_CORRECTION_RULES_V53_DDL: &str =
+    include_str!("identity_correction_rules_v53.sql");
+
+pub fn has_v53_identity_correction_rule_checks(conn: &Connection) -> anyhow::Result<bool> {
+    fn normalized_definition(sql: &str) -> Option<String> {
+        let (_, definition) = sql.split_once('(')?;
+        // SQLite quotes the table name on RENAME. The definition excludes that
+        // name, and normalization preserves the case and spaces of CHECK literals.
+        Some(
+            definition
+                .split('\'')
+                .enumerate()
+                .map(|(index, part)| {
+                    if index % 2 == 0 {
+                        compact_sql(part)
+                    } else {
+                        part.to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("'"),
+        )
+    }
+
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master
+              WHERE type = 'table' AND name = 'identity_correction_rule_revisions'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(sql.as_deref().and_then(normalized_definition)
+        == normalized_definition(IDENTITY_CORRECTION_RULES_V53_DDL))
+}
+
+pub fn has_identity_correction_application_rule_fk(conn: &Connection) -> anyhow::Result<bool> {
+    foreign_key_matches(
+        conn,
+        "identity_correction_applications",
+        "rule_revision_id",
+        "identity_correction_rule_revisions",
+        "id",
+    )
 }
 
 fn has_v48_identity_correction_storage(conn: &Connection) -> anyhow::Result<bool> {

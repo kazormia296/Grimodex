@@ -271,7 +271,12 @@ function fixed(
 }
 
 type Plan =
-  | { next: "discard"; user: InterruptedUserMessage | null }
+  | {
+      next: "discard";
+      user: InterruptedUserMessage | null;
+      // 部分保存の assistant 行の参照。無ければ null（DR-A3R-12）。
+      assistant: InterruptedMessageRef | null;
+    }
   | {
       next: "finish_replay";
       user: InterruptedUserMessage | null;
@@ -419,7 +424,12 @@ export async function readPersistence(
     typeof result.userMessageComplete !== "boolean" ||
     typeof result.assistantMessageComplete !== "boolean" ||
     typeof result.assistantContentPresent !== "boolean" ||
-    (result.assistantContentPresent && !result.assistantMessageComplete) ||
+    (result.assistantPartial !== undefined &&
+      typeof result.assistantPartial !== "boolean") ||
+    (result.assistantPartial && result.assistantMessageComplete) ||
+    (result.assistantContentPresent &&
+      !result.assistantMessageComplete &&
+      !result.assistantPartial) ||
     (historyCut && typeof result.historyCutAllowed !== "boolean")
   )
     return unavailable();
@@ -427,6 +437,7 @@ export async function readPersistence(
     userMessageComplete: result.userMessageComplete,
     assistantMessageComplete: result.assistantMessageComplete,
     assistantContentPresent: result.assistantContentPresent,
+    assistantPartial: result.assistantPartial ?? false,
     historyCutAllowed: result.historyCutAllowed === true,
   };
 }
@@ -474,6 +485,7 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   )
     return unavailable();
   const { checkpoint } = result;
+  const ledger: readonly unknown[] = result.ledger;
   if (checkpoint.v !== 1) {
     if (isVersion(checkpoint.v)) return unavailable();
     return { ...unverifiedOrigin };
@@ -495,12 +507,13 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   return {
     origin,
     checkpoint,
+    ledger,
     digest: result.checkpointDigest,
     beforeResponse:
       checkpoint.phase === "awaiting_response" &&
       checkpoint.conversation.length === 0 &&
       checkpoint.question === null &&
-      result.ledger.length === 0 &&
+      ledger.length === 0 &&
       row.waitingFor === null,
   } as const;
 }
@@ -574,7 +587,8 @@ async function classify(
   }
 
   const evidence = await readPersistence(reader, request, row);
-  const { userMessageComplete, assistantContentPresent } = evidence;
+  const { userMessageComplete, assistantContentPresent, assistantPartial } =
+    evidence;
   const checkpoint =
     row.notResumableReason === "restored_from_copy"
       ? null
@@ -590,7 +604,13 @@ async function classify(
     plan:
       checkpoint && "originUnavailable" in checkpoint
         ? "unavailable"
-        : { next: "discard", user },
+        : {
+            next: "discard",
+            user,
+            assistant: assistantPartial
+              ? (checkpoint?.origin?.assistant ?? null)
+              : null,
+          },
   });
 
   if (!checkpoint)
@@ -605,7 +625,7 @@ async function classify(
     ? ({ kind: "interrupt", code: row.interruptReason } as const)
     : null;
 
-  if (assistantContentPresent)
+  if (assistantContentPresent && !assistantPartial)
     return discard("saved_pending_discard", interrupted, user);
   if (row.finalizingTargetStatus !== null)
     return discard("interrupted_during_save", interrupted, user);
@@ -623,8 +643,12 @@ async function classify(
       { kind: "blocked", code: row.resumeBlockDetail },
       user,
     );
+  // 部分保存の行は応答前の再開に使わない（claim の `beforeResponse` と同じ判定にそろえる。
+  // 台帳のある回の再開は `batch_resume` が別に扱う）。
   return discard(
-    checkpoint.beforeResponse ? "resumable" : "not_resumable",
+    checkpoint.beforeResponse && !assistantPartial
+      ? "resumable"
+      : "not_resumable",
     interrupted,
     user,
   );
@@ -675,6 +699,7 @@ async function projectStatus(
     phase: state.phase,
     waitingFor: row.waitingFor,
     resumable: state.phase === "resumable",
+    resumeKind: state.phase === "resumable" ? "before_response" : null,
     contentAvailable: state.plan !== "unavailable" && state.plan?.user != null,
     savedPendingDiscard: state.phase === "saved_pending_discard",
     userMessageComplete,
@@ -813,7 +838,12 @@ export async function readInterruptedContent(
     const { plan } = state;
     const message = preservationContent(plan);
     return plan.next === "discard"
-      ? { status: "found", next: "discard", assistantMessage: null, ...message }
+      ? {
+          status: "found",
+          next: "discard",
+          assistantMessage: plan.assistant,
+          ...message,
+        }
       : {
           status: "found",
           next: "finish_replay",

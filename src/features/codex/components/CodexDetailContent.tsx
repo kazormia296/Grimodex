@@ -1389,6 +1389,8 @@ export function CodexDetailContent({
             estimatingReadings={estimatingReadings}
             estimateBlockedHidden={estimateBlockedHidden}
             showReadings={showReadings}
+            projectId={entry.projectId}
+            entryId={entry.id}
           />
         )}
         {activeTab === "mentions" && (

@@ -27,6 +27,9 @@ use super::{
     with_immediate_transaction,
 };
 
+#[path = "identity_correction_reapply_unbind.rs"]
+pub(super) mod unbind;
+
 const MAX_RULE_SURFACES: usize = 16;
 const APPEND_SAVEPOINT: &str = "identity_correction_reapply_item";
 const APPLICATION_ROUTE: &str = "reapply";
@@ -44,6 +47,7 @@ pub struct IdentityCorrectionRuleReapplyPayload {
 #[serde(rename_all = "camelCase")]
 pub struct IdentityCorrectionRuleReapplyCounts {
     pub bound: usize,
+    pub unbound: usize,
     pub restored: usize,
     pub unchanged: usize,
     pub conflict: usize,
@@ -154,6 +158,9 @@ impl RestoreReason {
 
 #[derive(Debug)]
 enum Target {
+    Unbind {
+        rule_revision_id: String,
+    },
     Bound {
         entity_ref: String,
         rule_revision_ids: Vec<String>,
@@ -162,6 +169,13 @@ enum Target {
         reason: RestoreReason,
         rule_revision_ids: Vec<String>,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Rewrite {
+    Bind,
+    Restore(RestoreReason),
+    Unbind,
 }
 
 pub fn identity_correction_rule_reapply(
@@ -187,8 +201,19 @@ pub fn identity_correction_rule_reapply_with_control(
             require_narrative_extraction_allowed(conn)?;
             control.check(GraphWorkStage::Source)?;
 
-            let target_surfaces =
-                trigger_rule_surfaces(conn, &payload.project_id, &payload.rule_revision_id)?;
+            let (target_surfaces, exclusion) =
+                match unbind::load_trigger(conn, &payload.project_id, &payload.rule_revision_id)? {
+                    unbind::Trigger::SurfaceLineage(rule_id) => (
+                        trigger_rule_surfaces(conn, &payload.project_id, &rule_id)?,
+                        None,
+                    ),
+                    unbind::Trigger::Exclusion(Some(pair)) => {
+                        (vec![pair.surface_key.clone()], Some(pair))
+                    }
+                    unbind::Trigger::Exclusion(None) => {
+                        return to_value(IdentityCorrectionRuleReapplyCounts::default());
+                    }
+                };
             if target_surfaces.is_empty() {
                 return to_value(IdentityCorrectionRuleReapplyCounts::default());
             }
@@ -221,12 +246,23 @@ pub fn identity_correction_rule_reapply_with_control(
                 if candidate.is_applied || candidate.status == "rejected" {
                     continue;
                 }
+                if let Some(pair) = &exclusion {
+                    let summary = cached_summary(conn, &mut summaries, &candidate.proposal_set_id)?;
+                    if candidate
+                        .current_payload
+                        .pointer("/reviewPayload/binding")
+                        .and_then(|binding| unbind::bound_entry(summary, binding))
+                        != Some(pair.entry_id.as_str())
+                    {
+                        continue;
+                    }
+                }
                 if candidate.status == "approved" {
                     counts.approved += 1;
                     continue;
                 }
                 if matches!(candidate.status.as_str(), "held" | "deferred")
-                    && !candidate.current_is_rule_bound_output
+                    && (exclusion.is_some() || !candidate.current_is_rule_bound_output)
                 {
                     counts.held_by_author += 1;
                     continue;
@@ -289,16 +325,39 @@ pub fn identity_correction_rule_reapply_with_control(
                         scene_ids: scene_ids.clone(),
                     }],
                 )?;
-                let summary = if let Some(summary) = summaries.get(&candidate.proposal_set_id) {
-                    summary
+                let summary = cached_summary(conn, &mut summaries, &candidate.proposal_set_id)?;
+                let excluded_entries = &resolution.resolutions[0].excluded_entries;
+                let target = if exclusion.is_some() {
+                    Target::Unbind {
+                        rule_revision_id: payload.rule_revision_id.clone(),
+                    }
                 } else {
-                    let summary = proposal_set_summary(conn, &candidate.proposal_set_id)?;
-                    summaries.insert(candidate.proposal_set_id.clone(), summary);
-                    &summaries[&candidate.proposal_set_id]
+                    // A positive rule's fallback must still honor a current exclusion.
+                    let excluded_origin = unbind::bound_entry(summary, &origin_binding)
+                        .and_then(|entry_id| {
+                            excluded_entries.iter().find(|entry| entry.entry_id == entry_id)
+                        });
+                    match (resolve_target(&resolution, summary), excluded_origin) {
+                        (Target::Restore { .. }, Some(entry)) => Target::Unbind {
+                            rule_revision_id: entry.rule_revision_id.clone(),
+                        },
+                        (target, _) => target,
+                    }
                 };
-                let target = resolve_target(&resolution, summary);
-                let (desired_binding, desired_payload, rule_revision_ids, restore_reason) =
+                let (desired_binding, desired_payload, rule_revision_ids, rewrite) =
                     match target {
+                        Target::Unbind { rule_revision_id } => {
+                            let Some(binding) =
+                                unbind::unresolved_binding(summary, &origin_binding, excluded_entries)
+                            else {
+                                counts.unsupported += 1;
+                                continue;
+                            };
+                            let mut next = candidate.current_payload.clone();
+                            next["reviewPayload"]["binding"] = binding.clone();
+                            next["compiledOperation"] = Value::Null;
+                            (binding, next, vec![rule_revision_id], Rewrite::Unbind)
+                        }
                         Target::Bound {
                             entity_ref,
                             rule_revision_ids,
@@ -315,20 +374,31 @@ pub fn identity_correction_rule_reapply_with_control(
                                 counts.unsupported += 1;
                                 continue;
                             };
-                            (binding, next, rule_revision_ids, None)
+                            (binding, next, rule_revision_ids, Rewrite::Bind)
                         }
                         Target::Restore {
                             reason,
                             rule_revision_ids,
                         } => {
+                            let binding = if !excluded_entries.is_empty()
+                                && origin_binding.get("kind").and_then(Value::as_str)
+                                    == Some("unresolved")
+                            {
+                                let Some(binding) = unbind::unresolved_binding(
+                                    summary,
+                                    &origin_binding,
+                                    excluded_entries,
+                                ) else {
+                                    counts.unsupported += 1;
+                                    continue;
+                                };
+                                binding
+                            } else {
+                                origin_binding
+                            };
                             let mut next = candidate.current_payload.clone();
-                            next["reviewPayload"]["binding"] = origin_binding.clone();
-                            (
-                                origin_binding.clone(),
-                                next,
-                                rule_revision_ids,
-                                Some(reason),
-                            )
+                            next["reviewPayload"]["binding"] = binding.clone();
+                            (binding, next, rule_revision_ids, Rewrite::Restore(reason))
                         }
                     };
                 let rule_revision_ids = if rule_revision_ids.is_empty() {
@@ -338,21 +408,21 @@ pub fn identity_correction_rule_reapply_with_control(
                 };
 
                 if current_binding == desired_binding {
-                    let (kind, outcome, reason) = match restore_reason {
-                        None => ("unchanged", Outcome::Unchanged, Outcome::Unchanged.reason_code()),
+                    let (kind, outcome, reason) = match rewrite {
+                        Rewrite::Bind | Rewrite::Unbind => ("unchanged", Outcome::Unchanged, Outcome::Unchanged.reason_code()),
                         // 版を足さない行は、2 本目の語に無い理由だけ固定の語で書く。
-                        Some(RestoreReason::NoRule) => ("unchanged", Outcome::Unchanged, "no-rule"),
-                        Some(RestoreReason::Conflict) => (
+                        Rewrite::Restore(RestoreReason::NoRule) => ("unchanged", Outcome::Unchanged, "no-rule"),
+                        Rewrite::Restore(RestoreReason::Conflict) => (
                             "conflict",
                             Outcome::Conflict,
                             Outcome::Conflict.reason_code(),
                         ),
-                        Some(RestoreReason::SceneSplit) => (
+                        Rewrite::Restore(RestoreReason::SceneSplit) => (
                             "scene_split",
                             Outcome::SceneSplit,
                             Outcome::SceneSplit.reason_code(),
                         ),
-                        Some(RestoreReason::EntryUnavailable) => (
+                        Rewrite::Restore(RestoreReason::EntryUnavailable) => (
                             "entry_unavailable",
                             Outcome::Unchanged,
                             "entry-unavailable",
@@ -371,20 +441,7 @@ pub fn identity_correction_rule_reapply_with_control(
                     continue;
                 }
 
-                let summary = if let Some(summary) = summaries.get(&candidate.proposal_set_id) {
-                    summary
-                } else {
-                    let summary = proposal_set_summary(conn, &candidate.proposal_set_id)?;
-                    summaries.insert(candidate.proposal_set_id.clone(), summary);
-                    &summaries[&candidate.proposal_set_id]
-                };
-                let related = related_proposals(
-                    conn,
-                    &candidate.run_id,
-                    &candidate.proposal_set_id,
-                    &candidate.proposal_id,
-                    summary,
-                )?;
+                let related = related_proposals(conn, &candidate, summary, rewrite)?;
                 let related = match related {
                     RelatedProposals::Decided => {
                         counts.related_decided += 1;
@@ -409,9 +466,10 @@ pub fn identity_correction_rule_reapply_with_control(
                 );
                 match appended {
                     Ok(output_revision_ids) => {
-                        let (reason_code, count_kind) = match restore_reason {
-                            Some(reason) => (reason.reason_code(), "restored"),
-                            None => (Outcome::Applied.reason_code(), "bound"),
+                        let (reason_code, count_kind) = match rewrite {
+                            Rewrite::Bind => (Outcome::Applied.reason_code(), "bound"),
+                            Rewrite::Restore(reason) => (reason.reason_code(), "restored"),
+                            Rewrite::Unbind => ("rule-unbound", "unbound"),
                         };
                         let mut new_application_ids = record_revision_outputs(
                             conn,
@@ -429,7 +487,12 @@ pub fn identity_correction_rule_reapply_with_control(
                             .append(&mut new_application_ids);
                         increment_count(&mut counts, count_kind);
                     }
-                    Err(error) if is_stale_append_error(&error) => {
+                    Err(error)
+                        if is_stale_append_error(&error)
+                            || error.chain().any(|cause| {
+                                cause.to_string().starts_with("NEX_SOURCE_MISSING:")
+                            }) =>
+                    {
                         conn.execute_batch(&format!(
                             "ROLLBACK TO SAVEPOINT {APPEND_SAVEPOINT}; RELEASE SAVEPOINT {APPEND_SAVEPOINT}"
                         ))?;
@@ -489,17 +552,8 @@ fn to_value(counts: IdentityCorrectionRuleReapplyCounts) -> anyhow::Result<Value
 fn trigger_rule_surfaces(
     conn: &Connection,
     project_id: &str,
-    rule_revision_id: &str,
+    rule_id: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let rule_id: Option<String> = conn
-        .query_row(
-            "SELECT rule_id FROM identity_correction_rule_revisions
-              WHERE id = ?1 AND project_id = ?2",
-            params![rule_revision_id, project_id],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let rule_id = rule_id.context("identity correction rule revision is unavailable")?;
     let mut statement = conn.prepare(
         "SELECT surface_text FROM identity_correction_rule_revisions
           WHERE project_id = ?1 AND rule_id = ?2 AND kind = 'must-link-surface'
@@ -702,44 +756,63 @@ fn resolve_target(
     }
 }
 
+fn cached_summary<'a>(
+    conn: &Connection,
+    summaries: &'a mut HashMap<String, Value>,
+    proposal_set_id: &str,
+) -> anyhow::Result<&'a Value> {
+    match summaries.entry(proposal_set_id.to_owned()) {
+        std::collections::hash_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            Ok(entry.insert(proposal_set_summary(conn, proposal_set_id)?))
+        }
+    }
+}
+
 fn related_proposals(
     conn: &Connection,
-    run_id: &str,
-    proposal_set_id: &str,
-    proposal_id: &str,
+    candidate: &Candidate,
     summary: &Value,
+    rewrite: Rewrite,
 ) -> anyhow::Result<RelatedProposals> {
-    let Some(dependencies) = summary
+    let mut relation_ids = summary
         .get("relationDependencies")
         .and_then(Value::as_object)
-    else {
-        return Ok(RelatedProposals::AutoSatisfied(Vec::new()));
-    };
-    let mut relation_ids = dependencies
-        .iter()
+        .into_iter()
+        .flatten()
         .filter_map(|(relation_id, values)| {
             values.as_array().and_then(|values| {
                 values
                     .iter()
                     .any(|dependency| {
-                        dependency.get("proposalId").and_then(Value::as_str) == Some(proposal_id)
+                        dependency.get("proposalId").and_then(Value::as_str)
+                            == Some(candidate.proposal_id.as_str())
                     })
                     .then(|| relation_id.clone())
             })
         })
-        .collect::<Vec<_>>();
-    relation_ids.sort();
-    relation_ids.dedup();
+        .collect::<BTreeSet<_>>();
+    let is_unbind = matches!(rewrite, Rewrite::Unbind);
+    if is_unbind {
+        if let Some(entity_id) = candidate
+            .current_payload
+            .pointer("/reviewPayload/narrativeEntityId")
+            .and_then(Value::as_str)
+        {
+            relation_ids.extend(unbind::endpoint_relation_ids(
+                conn,
+                &candidate.proposal_set_id,
+                entity_id,
+            )?);
+        }
+    }
     let mut auto_satisfied = Vec::new();
     for relation_id in relation_ids {
         let row: Option<RelatedRow> = conn
             .query_row(
                 "SELECT p.status, p.current_revision_id, current_revision.payload_json,
                         origin_revision.id, current_revision.reconciliation_envelope_digest,
-                        (SELECT d.decision_json FROM narrative_proposal_decisions d
-                          WHERE d.proposal_id = p.id
-                            AND d.revision_id = p.current_revision_id
-                          ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1),
+                        decision.decision_json,
                         EXISTS(SELECT 1 FROM narrative_proposal_applications a
                                 WHERE a.proposal_id = p.id),
                         current_revision.origin_kind
@@ -751,9 +824,14 @@ fn related_proposals(
                    LEFT JOIN narrative_proposal_revisions origin_revision
                      ON origin_revision.proposal_id = p.id
                     AND origin_revision.revision_number = 1
+                   LEFT JOIN narrative_proposal_decisions decision ON decision.rowid = (
+                       SELECT d.rowid FROM narrative_proposal_decisions d
+                        WHERE d.proposal_id = p.id AND d.revision_id = p.current_revision_id
+                        ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1
+                   )
                   WHERE p.id = ?1 AND p.proposal_set_id = ?2
                     AND ps.run_id = ?3 AND p.kind = 'codex.relation.create'",
-                params![relation_id, proposal_set_id, run_id],
+                params![relation_id, candidate.proposal_set_id, candidate.run_id],
                 |row| {
                     Ok(RelatedRow {
                         status: row.get(0)?,
@@ -806,11 +884,18 @@ fn related_proposals(
             if origin_kind.as_deref() != Some("enveloped") {
                 return Ok(RelatedProposals::Unsupported);
             }
+            let mut current_payload: Value = serde_json::from_str(&payload_json)
+                .context("related proposal revision payload is invalid")?;
+            if is_unbind {
+                let Some(object) = current_payload.as_object_mut() else {
+                    return Ok(RelatedProposals::Unsupported);
+                };
+                object.insert("compiledOperation".to_owned(), Value::Null);
+            }
             auto_satisfied.push(ReapplyRelation {
                 proposal_id: relation_id,
                 current_revision_id,
-                current_payload: serde_json::from_str(&payload_json)
-                    .context("related proposal revision payload is invalid")?,
+                current_payload,
                 origin_revision_id,
                 current_envelope_digest,
             });
@@ -973,6 +1058,7 @@ fn record_revision_outputs(
 fn increment_count(counts: &mut IdentityCorrectionRuleReapplyCounts, kind: &str) {
     match kind {
         "bound" => counts.bound += 1,
+        "unbound" => counts.unbound += 1,
         "restored" => counts.restored += 1,
         "unchanged" => counts.unchanged += 1,
         "conflict" => counts.conflict += 1,
@@ -2314,6 +2400,587 @@ mod tests {
             params![revision_id, payload, proposal_id],
         )?;
         Ok(())
+    }
+
+    mod negative {
+        use super::*;
+        use super::super::super::{
+            narrative_extraction_append_human_decision, AppendDecisionPayload,
+        };
+
+        fn rule(
+            conn: &Connection,
+            revision: &str,
+            previous: Option<&str>,
+            state: &str,
+            surface: &str,
+            entry: &str,
+        ) -> anyhow::Result<()> {
+            conn.execute(
+                "INSERT INTO identity_correction_rule_revisions
+                    (id, project_id, rule_id, revision_no, supersedes_revision_id, state,
+                     kind, scope_kind, surface_text, entry_id, reason, provenance_kind,
+                     actor_id, created_at, request_id)
+                 SELECT ?1, ?2, COALESCE(previous.rule_id, ?1),
+                        COALESCE(previous.revision_no + 1, 1), previous.id, ?4,
+                        'cannot-link-surface', 'any', ?5, ?6, 'test', 'test', 'test', ?7, ?1
+                   FROM (SELECT 1) LEFT JOIN identity_correction_rule_revisions previous
+                     ON previous.id = ?3",
+                params![revision, PROJECT_ID, previous, state, surface, entry, NOW],
+            )?;
+            Ok(())
+        }
+
+        fn insert_bound(
+            conn: &Connection,
+            id: &str,
+            surface: &str,
+            status: &str,
+            reference: &str,
+        ) -> anyhow::Result<()> {
+            insert_entity(
+                conn,
+                RUN_ONE,
+                id,
+                surface,
+                status,
+                bound_to(surface, reference)["reviewPayload"]["binding"].clone(),
+                Value::Null,
+                1,
+                false,
+                "enveloped",
+                &["scene-1"],
+            )?;
+            Ok(())
+        }
+
+        fn unresolved(candidates: &[Value], allow_create_new: bool) -> Value {
+            json!({
+                "kind": "unresolved",
+                "candidates": candidates,
+                "allowCreateNew": allow_create_new,
+            })
+        }
+
+        #[test]
+        fn unbinds_only_the_matching_pair_and_records_the_child() {
+            let db = fixture();
+            db.with_conn(|conn| {
+                rule(conn, "negative", None, "active", "Ren", "entry-1")?;
+                insert_bound(conn, "match", " REN ", "unreviewed", "K0001")?;
+                insert_bound(conn, "other-entry", "Ren", "unreviewed", "K0002")?;
+                insert_bound(conn, "other-name", "Sol", "unreviewed", "K0001")?;
+                conn.execute(
+                    "UPDATE narrative_proposal_revisions
+                        SET payload_json = json_set(payload_json, '$.compiledOperation', json(?1))
+                      WHERE id = 'match-r1'",
+                    [json!({"kind": "codex.entity.bind-existing", "payload": {}}).to_string()],
+                )?;
+                Ok(())
+            })
+            .expect("seed matching and nonmatching pairs");
+
+            let result = reapply(&db, "negative").expect("unbind matching proposal");
+            let state = proposal_state(&db, "match");
+            assert_eq!(state.3["reviewPayload"]["binding"], unresolved(&[], false));
+            assert_eq!(result["counts"]["unbound"], 1);
+            assert_eq!(total_counts(&result), 1);
+            assert_eq!(state.0, "unreviewed");
+            assert_eq!(state.2, 2);
+            assert!(state.3["compiledOperation"].is_null());
+            assert_eq!(proposal_state(&db, "other-entry").1, "other-entry-r1");
+            assert_eq!(proposal_state(&db, "other-name").1, "other-name-r1");
+            db.with_conn(|conn| {
+                let history = conn.query_row(
+                    "SELECT a.outcome, a.reason_code, a.rule_revision_id,
+                            a.input_proposal_revision_id, a.output_proposal_revision_id,
+                            input.reconciliation_envelope_digest = output.reconciliation_envelope_digest
+                       FROM identity_correction_applications a
+                       JOIN narrative_proposal_revisions input ON input.id = a.input_proposal_revision_id
+                       JOIN narrative_proposal_revisions output ON output.id = a.output_proposal_revision_id
+                      WHERE a.route = 'reapply'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                )?;
+                assert_eq!(history, (
+                    "applied".to_owned(), "rule-unbound".to_owned(), "negative".to_owned(),
+                    "match-r1".to_owned(), state.1.clone(), true,
+                ));
+                Ok(())
+            })
+            .expect("check history and inherited envelope");
+            assert_eq!(total_counts(&reapply(&db, "negative").unwrap()), 0);
+            assert_eq!(proposal_state(&db, "match"), state);
+        }
+
+        #[test]
+        fn keeps_initial_candidates_with_saved_refs_and_respects_create_evidence() {
+            let db = fixture();
+            let keep = json!({"ref": "K0002", "score": 1.0, "methods": ["exact-name"]});
+            db.with_conn(|conn| {
+                rule(conn, "negative", None, "active", "Ren", "entry-1")?;
+                let initial = [
+                    json!({"ref": "K0001", "score": 1.0, "methods": ["exact-name"]}),
+                    keep.clone(),
+                    json!({"ref": "K9999", "score": 1.0, "methods": ["exact-name"]}),
+                ];
+                insert_entity(
+                    conn,
+                    RUN_ONE,
+                    "from-candidates",
+                    "Ren",
+                    "unreviewed",
+                    unresolved(&initial, true),
+                    bound_to("Ren", "K0001")["reviewPayload"]["binding"].clone(),
+                    2,
+                    true,
+                    "enveloped",
+                    &["scene-1"],
+                )?;
+                Ok(())
+            })
+            .expect("seed initial candidates and rule-bound output");
+
+            reapply(&db, "negative").expect("unbind with initial candidates");
+            assert_eq!(
+                proposal_state(&db, "from-candidates").3["reviewPayload"]["binding"],
+                unresolved(&[keep], true)
+            );
+        }
+
+        #[test]
+        fn counts_protected_pairs_and_skips_rejected_and_applied() {
+            let db = fixture();
+            let unchanged = [
+                "approved",
+                "edited",
+                "held",
+                "related",
+                "related-approved",
+                "related-held",
+                "related-rejected",
+                "rejected",
+                "applied",
+                "other-held",
+            ];
+            db.with_conn(|conn| {
+                rule(conn, "negative", None, "active", "Ren", "entry-1")?;
+                for (id, status, reference) in [
+                    ("approved", "approved", "K0001"),
+                    ("held", "held", "K0001"),
+                    ("related", "unreviewed", "K0001"),
+                    ("related-human", "unreviewed", "K0001"),
+                    ("rejected", "rejected", "K0001"),
+                    ("applied", "unreviewed", "K0001"),
+                    ("other-held", "held", "K0002"),
+                ] {
+                    insert_bound(conn, id, "Ren", status, reference)?;
+                }
+                mark_applied(conn, "applied")?;
+                insert_entity(
+                    conn,
+                    RUN_ONE,
+                    "edited",
+                    "Ren",
+                    "unreviewed",
+                    unresolved(&[], false),
+                    bound_to("Ren", "K0001")["reviewPayload"]["binding"].clone(),
+                    2,
+                    false,
+                    "enveloped",
+                    &["scene-1"],
+                )?;
+                insert_relation(conn, RUN_ONE, "decided-relation", "deferred", Some("author"))?;
+                add_relation_dependency(conn, RUN_ONE, "decided-relation", "related")?;
+                for status in ["approved", "held", "rejected"] {
+                    let endpoint = format!("related-{status}");
+                    let relation = format!("relation-{status}");
+                    insert_bound(conn, &endpoint, "Ren", "unreviewed", "K0001")?;
+                    insert_relation(conn, RUN_ONE, &relation, status, None)?;
+                    add_relation_dependency(conn, RUN_ONE, &relation, &endpoint)?;
+                }
+                let human_revision = insert_relation(
+                    conn, RUN_ONE, "human-relation", "deferred", Some("already-satisfied"),
+                )?;
+                conn.execute(
+                    "UPDATE narrative_proposal_decisions SET actor_kind = 'human' WHERE revision_id = ?1",
+                    [&human_revision],
+                )?;
+                add_relation_dependency(conn, RUN_ONE, "human-relation", "related-human")?;
+                Ok(())
+            })
+            .expect("seed protected proposals and a decided relation");
+            let before = unchanged.map(|id| proposal_state(&db, id));
+            let relations = [
+                "decided-relation",
+                "relation-approved",
+                "relation-held",
+                "relation-rejected",
+            ];
+            let relation_states = relations.map(|id| proposal_state(&db, id));
+
+            let result = reapply(&db, "negative").expect("count protected proposals");
+            for reason in ["approved", "authorEdited", "heldByAuthor"] {
+                assert_eq!(result["counts"][reason], 1, "{reason}");
+            }
+            assert_eq!(result["counts"]["relatedDecided"], 4);
+            // 承認時の自動再照合は human の経路で保存されるため、already-satisfied は解除する。
+            assert_eq!(result["counts"]["unbound"], 1);
+            assert_eq!(
+                proposal_state(&db, "related-human").3["reviewPayload"]["binding"],
+                unresolved(&[], false)
+            );
+            let human_relation = proposal_state(&db, "human-relation");
+            assert_eq!(human_relation.0, "unreviewed");
+            assert_eq!(human_relation.2, 2);
+            assert_eq!(total_counts(&result), 8);
+            assert_eq!(unchanged.map(|id| proposal_state(&db, id)), before);
+            assert_eq!(relations.map(|id| proposal_state(&db, id)), relation_states);
+        }
+
+        #[test]
+        fn reopens_auto_satisfied_relations_via_dependencies_and_payload_endpoints() {
+            let db = fixture();
+            db.with_conn(|conn| {
+                rule(conn, "negative", None, "active", "Ren", "entry-1")?;
+                insert_bound(conn, "endpoint", "Ren", "unreviewed", "K0001")?;
+                insert_relation(
+                    conn,
+                    RUN_ONE,
+                    "by-dependency",
+                    "deferred",
+                    Some("already-satisfied"),
+                )?;
+                add_relation_dependency(conn, RUN_ONE, "by-dependency", "endpoint")?;
+                let revision = insert_relation(
+                    conn,
+                    RUN_ONE,
+                    "by-payload",
+                    "deferred",
+                    Some("already-satisfied"),
+                )?;
+                conn.execute(
+                    "UPDATE narrative_proposal_decisions SET actor_kind = 'ai'
+                      WHERE proposal_id IN ('by-dependency', 'by-payload')",
+                    [],
+                )?;
+                let payload = json!({
+                    "version": 1,
+                    "reviewPayload": {"subjectEntityId": "entity-1", "objectEntityId": "entity-2"},
+                    "compiledOperation": null,
+                });
+                conn.execute(
+                    "UPDATE narrative_proposal_revisions SET payload_json = ?1 WHERE id = ?2",
+                    params![payload.to_string(), revision],
+                )?;
+                conn.execute(
+                    "UPDATE narrative_proposals SET payload_json = ?1 WHERE id = 'by-payload'",
+                    [payload.to_string()],
+                )?;
+                Ok(())
+            })
+            .expect("seed two kinds of links to the endpoint");
+
+            let result = reapply(&db, "negative").expect("reapply and reopen relations");
+            for id in ["by-dependency", "by-payload"] {
+                let state = proposal_state(&db, id);
+                assert_eq!(state.0, "unreviewed");
+                assert_eq!(state.2, 2);
+                assert!(state.3["compiledOperation"].is_null());
+            }
+            assert_eq!(result["counts"]["unbound"], 1);
+            assert_eq!(reapply_application_count(&db), 3);
+        }
+
+        #[test]
+        fn replaces_and_retires_without_restoring_former_pairs() {
+            let db = fixture();
+            db.with_conn(|conn| {
+                rule(conn, "negative", None, "active", "Ren", "entry-1")?;
+                insert_bound(conn, "old-pair", "Ren", "unreviewed", "K0001")?;
+                insert_bound(conn, "new-pair", "Ren", "unreviewed", "K0002")?;
+                Ok(())
+            })
+            .expect("seed two pairs");
+
+            reapply(&db, "negative").expect("unbind the first pair");
+            let old = proposal_state(&db, "old-pair");
+            assert_eq!(old.3["reviewPayload"]["binding"], unresolved(&[], false));
+            db.with_conn(|conn| {
+                rule(
+                    conn,
+                    "negative-r2",
+                    Some("negative"),
+                    "active",
+                    "Ren",
+                    "entry-2",
+                )?;
+                insert_bound(conn, "later-old-pair", "Ren", "unreviewed", "K0001")?;
+                Ok(())
+            })
+            .expect("replace the rule");
+            assert_eq!(total_counts(&reapply(&db, "negative").unwrap()), 0);
+            assert_eq!(reapply(&db, "negative-r2").unwrap()["counts"]["unbound"], 1);
+            assert_eq!(proposal_state(&db, "old-pair"), old);
+            assert_eq!(proposal_state(&db, "later-old-pair").1, "later-old-pair-r1");
+            let new = proposal_state(&db, "new-pair");
+            assert_eq!(new.3["reviewPayload"]["binding"], unresolved(&[], false));
+
+            db.with_conn(|conn| {
+                rule(
+                    conn,
+                    "negative-r3",
+                    Some("negative-r2"),
+                    "retired",
+                    "Ren",
+                    "entry-2",
+                )
+            })
+            .expect("retire the rule");
+            assert_eq!(total_counts(&reapply(&db, "negative-r3").unwrap()), 0);
+            assert_eq!(proposal_state(&db, "new-pair"), new);
+        }
+
+        #[test]
+        fn records_a_stale_source_without_unbinding() {
+            let db = fixture();
+            db.with_conn(|conn| {
+                rule(conn, "negative", None, "active", "Ren", "entry-1")?;
+                insert_bound(conn, "old-source", "Ren", "unreviewed", "K0001")?;
+                conn.execute(
+                    "UPDATE tree_nodes SET version = version + 1 WHERE id = 'scene-1'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .expect("seed a proposal whose source has changed");
+
+            let result = reapply(&db, "negative").expect("report stale source");
+            assert_eq!(result["counts"]["stale"], 1);
+            assert_eq!(result["counts"]["unbound"], 0);
+            assert_eq!(proposal_state(&db, "old-source").1, "old-source-r1");
+            assert_eq!(reapply_application_count(&db), 1);
+        }
+
+        #[test]
+        fn deleted_source_is_stale_and_other_proposals_are_reapplied() {
+            for (surface, revision, count, expected) in [
+                ("Ren", "negative", "unbound", "unresolved"),
+                ("Mira", "rule-current", "bound", "bind-existing"),
+            ] {
+                let db = fixture();
+                db.with_conn(|conn| {
+                    rule(conn, "negative", None, "active", "Ren", "entry-1")?;
+                    let binding = if count == "unbound" {
+                        bound_to(surface, "K0001")["reviewPayload"]["binding"].clone()
+                    } else {
+                        create_new(surface)["reviewPayload"]["binding"].clone()
+                    };
+                    for (id, scene) in [("a-live", "scene-1"), ("z-deleted", "scene-2")] {
+                        insert_entity(
+                            conn,
+                            RUN_ONE,
+                            id,
+                            surface,
+                            "unreviewed",
+                            binding.clone(),
+                            Value::Null,
+                            1,
+                            false,
+                            "enveloped",
+                            &[scene],
+                        )?;
+                    }
+                    conn.execute("DELETE FROM tree_nodes WHERE id = 'scene-2'", [])?;
+                    Ok(())
+                })
+                .expect("seed proposals and delete one source scene");
+                let before = proposal_state(&db, "z-deleted");
+
+                let result = reapply(&db, revision).expect("reapply with one deleted source");
+                assert_eq!(result["counts"][count], 1);
+                assert_eq!(result["counts"]["stale"], 1);
+                assert_eq!(total_counts(&result), 2);
+                let live = proposal_state(&db, "a-live");
+                assert_eq!(live.2, 2);
+                assert_eq!(live.3["reviewPayload"]["binding"]["kind"], expected);
+                assert_eq!(proposal_state(&db, "z-deleted"), before);
+                let history: Vec<(String, String, Option<String>)> = db
+                    .with_conn(|conn| {
+                        let mut statement = conn.prepare(
+                            "SELECT outcome, reason_code, output_proposal_revision_id
+                               FROM identity_correction_applications
+                              WHERE route = 'reapply' AND input_proposal_revision_id = ?1",
+                        )?;
+                        let rows = statement.query_map([&before.1], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })?;
+                        Ok(rows.collect::<rusqlite::Result<_>>()?)
+                    })
+                    .expect("read history for the deleted source");
+                assert_eq!(
+                    history,
+                    vec![("stale".into(), "revision-stale".into(), None)]
+                );
+            }
+        }
+
+        #[test]
+        fn positive_restore_filters_current_exclusions_from_initial_candidates() {
+            let excluded = json!({"ref": "K0001", "score": 1.0, "methods": ["exact-name"]});
+            let kept = json!({"ref": "K0003", "score": 1.0, "methods": ["exact-name"]});
+            let initial = unresolved(&[excluded, kept.clone()], true);
+            for (exclude, expected) in [(true, unresolved(&[kept], true)), (false, initial.clone())]
+            {
+                let db = fixture();
+                db.with_conn(|conn| {
+                    conn.execute(
+                        "INSERT INTO codex_entries (id, project_id, type, name)
+                         VALUES ('entry-3', ?1, 'character', 'Ivo')",
+                        [PROJECT_ID],
+                    )?;
+                    conn.execute(
+                        "UPDATE narrative_proposal_sets
+                            SET summary_json = json_insert(summary_json, '$.catalog.entities[#]',
+                                json_object('ref', 'K0003', 'sourceKey', 'entry-3'))
+                          WHERE run_id = ?1",
+                        [RUN_ONE],
+                    )?;
+                    if exclude {
+                        rule(conn, "negative", None, "active", "Mira", "entry-1")?;
+                    }
+                    insert_entity(
+                        conn,
+                        RUN_ONE,
+                        "restore-candidates",
+                        "Mira",
+                        "unreviewed",
+                        initial.clone(),
+                        Value::Null,
+                        1,
+                        false,
+                        "enveloped",
+                        &["scene-1"],
+                    )?;
+                    Ok(())
+                })
+                .expect("seed initial candidates");
+                let applied =
+                    reapply(&db, "rule-current").expect("bind to the positive rule target");
+                assert_eq!(applied["counts"]["bound"], 1);
+                assert_eq!(
+                    proposal_state(&db, "restore-candidates").3["reviewPayload"]["binding"]
+                        ["entityRef"],
+                    "K0002"
+                );
+                db.with_conn(|conn| {
+                    insert_rule(
+                        conn,
+                        "positive-retired",
+                        "rule-current",
+                        2,
+                        Some("rule-current"),
+                        "retired",
+                        "any",
+                        None,
+                        "Mira",
+                        "entry-2",
+                    )
+                })
+                .expect("retire the positive rule");
+
+                let restored =
+                    reapply(&db, "positive-retired").expect("restore initial candidates");
+                assert_eq!(restored["counts"]["restored"], 1);
+                assert_eq!(restored["counts"]["unbound"], 0);
+                assert_eq!(
+                    proposal_state(&db, "restore-candidates").3["reviewPayload"]["binding"],
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn reopens_automatic_relation_recorded_by_the_human_decision_endpoint() {
+            let db = fixture();
+            let revision_id = db
+                .with_conn(|conn| {
+                    rule(conn, "negative", None, "active", "Ren", "entry-1")?;
+                    insert_bound(conn, "endpoint", "Ren", "unreviewed", "K0001")?;
+                    add_relation_dependency(conn, RUN_ONE, "relation-satisfied", "endpoint")?;
+                    insert_relation(conn, RUN_ONE, "relation-satisfied", "unreviewed", None)
+                })
+                .expect("seed related proposal");
+            narrative_extraction_append_human_decision(
+                &db,
+                AppendDecisionPayload {
+                    run_id: RUN_ONE.to_owned(),
+                    project_id: PROJECT_ID.to_owned(),
+                    proposal_id: "relation-satisfied".to_owned(),
+                    revision_id,
+                    decision: "deferred".to_owned(),
+                    decision_json: Some(
+                        json!({"reason": "already-satisfied", "existingRelationRef": null}),
+                    ),
+                    created_by: Some("codex-structure-extract".to_owned()),
+                },
+            )
+            .expect("record approval-time rematch through the human endpoint");
+            assert_eq!(proposal_state(&db, "relation-satisfied").0, "deferred");
+
+            let result =
+                reapply(&db, "negative").expect("unbind and reopen the automatic relation");
+            assert_eq!(result["counts"]["unbound"], 1);
+            assert_eq!(result["counts"]["relatedDecided"], 0);
+            assert_eq!(
+                proposal_state(&db, "endpoint").3["reviewPayload"]["binding"],
+                unresolved(&[], false)
+            );
+            let relation = proposal_state(&db, "relation-satisfied");
+            assert_eq!(relation.0, "unreviewed");
+            assert_eq!(relation.2, 2);
+            assert_eq!(reapply_application_count(&db), 2);
+        }
+
+        #[test]
+        fn positive_restore_cannot_restore_an_excluded_initial_entry() {
+            let db = fixture();
+            db.with_conn(|conn| {
+                rule(conn, "negative", None, "active", "Mira", "entry-1")?;
+                insert_entity(
+                    conn,
+                    RUN_ONE,
+                    "previously-rebound",
+                    "Mira",
+                    "unreviewed",
+                    bound_to("Mira", "K0001")["reviewPayload"]["binding"].clone(),
+                    bound_to("Mira", "K0002")["reviewPayload"]["binding"].clone(),
+                    2,
+                    true,
+                    "enveloped",
+                    &["scene-1"],
+                )?;
+                insert_rule(
+                    conn,
+                    "positive-retired",
+                    "rule-current",
+                    2,
+                    Some("rule-current"),
+                    "retired",
+                    "any",
+                    None,
+                    "Mira",
+                    "entry-2",
+                )
+            })
+            .expect("seed an excluded origin and a retired positive rule");
+
+            reapply(&db, "positive-retired").expect("guard origin restoration");
+            assert_eq!(
+                proposal_state(&db, "previously-rebound").3["reviewPayload"]["binding"],
+                unresolved(&[], false)
+            );
+        }
     }
 
     #[test]

@@ -39,8 +39,33 @@ export interface MatchExistingEventInput {
   readonly provenanceKeys?: readonly string[];
 }
 
-function normalizeTitle(title: string): string {
-  return title.trim().normalize("NFC").toLocaleLowerCase("und");
+// The three stages are separate so that the parity test can say which one drifted.
+// Native runs the same stages in the same order (chronicle_duplicate_recheck.rs).
+
+function isTitleEdgeSpace(unit: string): boolean {
+  // ECMAScript trims its WhiteSpace and LineTerminator sets. Rust also trims
+  // U+0085, so the renderer does too, and both sides use the same set.
+  return unit === "\u0085" || unit.trim() === "";
+}
+
+export function trimTitleEdges(title: string): string {
+  let start = 0;
+  let end = title.length;
+  while (start < end && isTitleEdgeSpace(title.charAt(start))) start += 1;
+  while (end > start && isTitleEdgeSpace(title.charAt(end - 1))) end -= 1;
+  return title.slice(start, end);
+}
+
+export function nfcTitle(title: string): string {
+  return title.normalize("NFC");
+}
+
+export function lowercaseTitle(title: string): string {
+  return title.toLocaleLowerCase("und");
+}
+
+export function normalizeTitle(title: string): string {
+  return lowercaseTitle(nfcTitle(trimTitleEdges(title)));
 }
 
 export function sameChronicleEventTitle(left: string, right: string): boolean {

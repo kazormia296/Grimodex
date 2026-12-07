@@ -566,6 +566,20 @@ it.each([
   expect(f.tokens.has("other")).toBe(true);
 });
 
+it("返答が部分保存なら応答前の再開を拒む", async () => {
+  const f = await fixture();
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      ...f.persistence,
+      assistantContentPresent: true,
+      assistantPartial: true,
+    }),
+  );
+  await expect(f.resume()).resolves.toEqual({ status: "not_resumable" });
+  expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+  expect(f.backend.agentRunClaim).not.toHaveBeenCalled();
+});
+
 it.each(["trial_expired", "revoked"])(
   "Native の確定状態 %s は block detail だけを記録する",
   async (status) => {

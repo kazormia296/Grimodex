@@ -180,7 +180,7 @@ async function beforeResponse(
   )
     return;
   const saved = await readPersistence(reader, request, view);
-  if (saved.assistantMessageComplete) return;
+  if (saved.assistantMessageComplete || saved.assistantPartial) return;
   const state = await readInterruptedOrigin(reader, view);
   if (!state.beforeResponse) {
     if (state.missing) return unavailable();

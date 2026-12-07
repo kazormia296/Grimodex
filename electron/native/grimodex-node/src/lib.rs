@@ -11031,7 +11031,7 @@ impl Backend {
             .await
     }
 
-    /// DA-2b CW: the extraction / insertion record (three metadata keys only).
+    /// DA-2b CW の抽出・挿入記録と、DR-INT-A2M-1 の再開印の遷移。
     #[napi]
     pub async fn chat_message_metadata_record(
         &self,

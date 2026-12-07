@@ -22,6 +22,7 @@ import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { refreshEntityBindSafety } from "./extraction/entityBulkSafety";
 import {
   patchBindCodexEntityPayload,
+  rebindBindCodexEntityPayload,
   resolveBindCodexEntityPayload,
   type BindCodexEntityPayloadPatch,
 } from "./extraction/reviewEditPayload";
@@ -67,6 +68,7 @@ export interface CodexStructureExtractionCoverage {
  * 今の Codex での再検査を通る）だけ。この store の `bulkApproveSafe` は新規作成だけを反転する。
  */
 export interface CodexEntityProposalSafetyFlags {
+  readonly identityRuleExclusionApplied?: boolean;
   readonly evidenceExact: boolean;
   readonly typeResolved: boolean;
   readonly noExistingCandidates: boolean;
@@ -136,6 +138,8 @@ export interface CodexEntityReviewProposal {
   readonly status: NarrativeProposalStatus;
   readonly applicability: "applicable" | "blocked";
   readonly displayTitle: string;
+  /** The surface passed to identity resolution before any author edits. */
+  readonly originSurface?: string;
   readonly proposal: BindCodexEntityProposal;
   readonly evidence: readonly CodexReviewEvidenceQuote[];
   readonly safety: CodexEntityProposalSafetyFlags;
@@ -170,12 +174,21 @@ export interface CodexEntityReviewProposal {
    * `isLearnedRuleChangeBlocked`。
    */
   readonly learnedRuleChanged?: boolean;
+  /** 現行の負の規則が、今の表記と既存項目の結び付けを除外する。 */
+  readonly identityRuleExcluded?: boolean;
+  /** 照合時に負の規則で候補が除外され、個別の確認が必要。 */
+  readonly identityRuleExclusionApplied?: boolean;
   /**
    * 同じ表記に、違う項目を指す覚えた規則が 2 つ以上当たり、規則を使わずに出している。
    * 解析した直後は規則の読み取りの結果から、開き直した時は規則を読み直して付く。
    * 表示だけで、承認は止めない。扱いは `isLearnedRuleConflictShown`。
    */
   readonly learnedRuleConflict?: boolean;
+  /**
+   * 今の版の結び先は、作者の訂正の規則で決まった（Native の読み取り。作者が結び先を選び直した版では
+   * 外れる）。解析した直後と開き直した時に付く。
+   */
+  readonly learnedRuleBound?: boolean;
 }
 
 export interface CodexRelationReviewProposal {
@@ -359,6 +372,7 @@ export function isSafeCreateNewForCodexEntityBulkApprove(
   flags: CodexEntityProposalSafetyFlags,
 ): boolean {
   return (
+    !flags.identityRuleExclusionApplied &&
     flags.evidenceExact &&
     flags.typeResolved &&
     flags.noExistingCandidates &&
@@ -377,6 +391,7 @@ export function isSafeExistingExactBindForCodexEntityBulkApprove(
   flags: CodexEntityProposalSafetyFlags,
 ): boolean {
   return (
+    !flags.identityRuleExclusionApplied &&
     flags.existingExactBind &&
     flags.evidenceExact &&
     flags.existingBindNoDependents
@@ -469,6 +484,7 @@ export function buildCodexEntityProposalSafetyFlags(args: {
   readonly hasProperNameMention: boolean;
   readonly aliasesAllExplicit: boolean;
   readonly hasRelationDeps?: boolean;
+  readonly identityRuleExclusionApplied?: boolean;
 }): CodexEntityProposalSafetyFlags {
   // existingExactBind／existingBindNoDependents は catalog と projection 全体が要るので、
   // ここでは保守側の既定値にし、refreshEntityBindSafety（setProjection・各 action・
@@ -479,6 +495,8 @@ export function buildCodexEntityProposalSafetyFlags(args: {
       (method) => method === "exact" || method === "exact-with-context",
     );
   return {
+    identityRuleExclusionApplied:
+      args.identityRuleExclusionApplied || undefined,
     evidenceExact,
     typeResolved: args.typeStatus === "resolved",
     noExistingCandidates: !args.hasExistingCandidates,
@@ -543,6 +561,8 @@ interface CodexStructureExtractionState {
       | { readonly kind: "create-new" }
       | { readonly kind: "bind-existing"; readonly entityRef: string },
   ) => void;
+  /** 規則で結んだ提案の結び先を、別の既存の項目へ選び直す（画面の反映。Native への保存は Api）。 */
+  rebindProposal: (proposalId: string, entityRef: string) => void;
   reviseProposalFields: (
     proposalId: string,
     patch: BindCodexEntityPayloadPatch,
@@ -953,6 +973,74 @@ export const useCodexStructureExtractionStore =
         carriedOver: false,
         safety: buildCodexEntityProposalSafetyFlags({
           bindingKind: nextProposal.payload.binding.kind,
+          identityRuleExclusionApplied: current.identityRuleExclusionApplied,
+          typeStatus: nextProposal.payload.typeResolution.status,
+          evidenceMethods: current.evidence.map((item) => item.method),
+          hasExistingCandidates: false,
+          hasProperNameMention: current.safety.explicitProperName,
+          aliasesAllExplicit: current.safety.explicitAliasesOnly,
+          hasRelationDeps: !current.safety.noRelationDeps,
+        }),
+      });
+      const relationProposals = reevaluateRelationProposals(
+        projection,
+        proposals,
+        projection.relationProposals,
+      );
+      set({
+        projection: {
+          ...refreshEntityBindSafety({
+            ...projection,
+            proposals,
+            relationProposals,
+          }),
+          ...recount(
+            proposals,
+            relationProposals,
+            projection.baseDetailProposals,
+            projection.phaseProposals,
+          ),
+        },
+      });
+    },
+
+    rebindProposal: (proposalId, entityRef) => {
+      const projection = get().projection;
+      if (!projection) return;
+      const current = projection.proposals.find(
+        (proposal) => proposal.proposalId === proposalId,
+      );
+      if (!current || current.application) return;
+      const payload = rebindBindCodexEntityPayload(
+        current.proposal.payload,
+        entityRef,
+      );
+      if (!payload) return;
+      const nextProposal: BindCodexEntityProposal = {
+        ...current.proposal,
+        target: { kind: "existing", entityRef },
+        payload,
+      };
+      const proposals = replaceProposal(projection.proposals, proposalId, {
+        ...current,
+        proposal: nextProposal,
+        applicability: "applicable",
+        blockedReason: undefined,
+        revisionId: current.revisionId,
+        status: "unreviewed",
+        // 作者が選び直した版は、規則で結んだ版ではない。承認前へ戻すので、一括で通した印・
+        // 承認前へ戻された印・引き継いだ印は持ち越さない。
+        learnedRuleBound: false,
+        learnedRuleChanged: false,
+        identityRuleExcluded: false,
+        learnedRuleConflict: false,
+        bulkApprovedExactBind: false,
+        staleBind: false,
+        staleBindCause: undefined,
+        carriedOver: false,
+        safety: buildCodexEntityProposalSafetyFlags({
+          bindingKind: "bind-existing",
+          identityRuleExclusionApplied: current.identityRuleExclusionApplied,
           typeStatus: nextProposal.payload.typeResolution.status,
           evidenceMethods: current.evidence.map((item) => item.method),
           hasExistingCandidates: false,
@@ -996,6 +1084,14 @@ export const useCodexStructureExtractionStore =
         payload: patchBindCodexEntityPayload(current.proposal.payload, patch),
       };
       const nextType = nextProposal.payload.typeResolution;
+      const previousPayload = current.proposal.payload;
+      const previousBinding = previousPayload.binding;
+      const nextBinding = nextProposal.payload.binding;
+      const sameExcludedPair =
+        previousBinding.kind === "bind-existing" &&
+        nextBinding.kind === "bind-existing" &&
+        previousBinding.entityRef === nextBinding.entityRef &&
+        previousPayload.canonicalName === nextProposal.payload.canonicalName;
 
       const typeResolved = nextType.status === "resolved";
       const applicability =
@@ -1014,6 +1110,9 @@ export const useCodexStructureExtractionStore =
         staleBind: false,
         staleBindCause: undefined,
         carriedOver: false,
+        identityRuleExcluded: sameExcludedPair
+          ? current.identityRuleExcluded
+          : false,
         applicability,
         blockedReason:
           applicability === "blocked"
@@ -1023,6 +1122,7 @@ export const useCodexStructureExtractionStore =
             : undefined,
         safety: buildCodexEntityProposalSafetyFlags({
           bindingKind: nextProposal.payload.binding.kind,
+          identityRuleExclusionApplied: current.identityRuleExclusionApplied,
           typeStatus: nextType.status,
           evidenceMethods: current.evidence.map((item) => item.method),
           hasExistingCandidates:

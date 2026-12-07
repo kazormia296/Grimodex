@@ -107,6 +107,202 @@ fn 保存の証拠と返答本文の有無を読み取り専用で区別する()
 }
 
 #[test]
+fn run_interactions_are_scoped_and_only_expose_approval_state() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s", "other-session"]);
+    agent_runs::start_run(&db, &start("other-run", "s", "owner")).expect("start other run");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO projects (id) VALUES ('other-project');
+             UPDATE agent_runs SET status='completed',terminal_reason='completed'
+              WHERE run_id='other-run';
+             INSERT INTO agent_run_interactions
+               (interaction_id,run_id,root_run_id,chat_session_id,kind,tool_call_id,tool_name,
+                args_digest,request,status)
+             VALUES ('a-other','other-run','other-run','s','approval','other-tool','write',
+                     'digest','private request','expired');",
+        )?;
+        Ok(())
+    })
+    .expect("seed other run interaction");
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("start run");
+
+    let read = |project, session, run| {
+        let request = serde_json::from_value(json!({
+            "projectId": project, "chatSessionId": session, "runId": run,
+        }))
+        .expect("valid request");
+        agent_runs::read_run_interactions(&db, request)
+    };
+    assert!(read("p", "s", "r").expect("read empty run").is_empty());
+
+    let cases = [
+        ("a", "approval", "pending", None, 0),
+        ("b", "approval", "resolved", Some("approved"), 1),
+        ("c", "approval", "resolved", Some("rejected"), 1),
+        ("d", "approval", "superseded", None, 2),
+        ("e", "approval", "expired", None, 2),
+        ("f", "approval", "cancelled", Some(""), 2),
+        ("g", "user_question", "resolved", Some("private answer"), 1),
+    ];
+    db.with_conn(|conn| {
+        for (id, kind, status, resolution, version) in cases.into_iter().rev() {
+            conn.execute(
+                "INSERT INTO agent_run_interactions
+                   (interaction_id,run_id,root_run_id,chat_session_id,kind,tool_call_id,tool_name,
+                    args_digest,request,target_basis,status,resolution,version)
+                 VALUES (?1,'r','r','s',?2,'tool-' || ?1,'private tool','private digest',
+                         'private request','[]',?3,?4,?5)",
+                rusqlite::params![id, kind, status, resolution, version],
+            )?;
+        }
+        Ok(())
+    })
+    .expect("seed run interactions");
+
+    let rows = read("p", "s", "r").expect("read run interactions");
+    let expected = cases.map(|(id, kind, status, _, version)| {
+        let resolution = match id {
+            "b" => Some("approved"),
+            "c" => Some("rejected"),
+            _ => None,
+        };
+        json!({"interactionId": id, "toolCallId": format!("tool-{id}"), "kind": kind,
+               "status": status, "resolution": resolution, "version": version})
+    });
+    assert_eq!(
+        serde_json::to_value(rows).expect("serialize"),
+        json!(expected)
+    );
+    for (project, session, run) in [
+        ("other-project", "s", "r"),
+        ("p", "other-session", "r"),
+        ("p", "s", "missing"),
+    ] {
+        assert_eq!(
+            read(project, session, run)
+                .expect_err("out of scope")
+                .to_string(),
+            "AGENT_RUN_NOT_FOUND"
+        );
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE agent_run_interactions SET resolution='private answer' WHERE interaction_id='b'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed malformed approval resolution");
+    assert_eq!(
+        read("p", "s", "r")
+            .expect_err("invalid resolution")
+            .to_string(),
+        "AGENT_RUN_INTERACTION_RESOLUTION_INVALID"
+    );
+}
+
+#[test]
+fn run_interaction_read_errors_above_the_row_limit() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("start run");
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM ids WHERE n<256)
+             INSERT INTO agent_run_interactions
+               (interaction_id,run_id,root_run_id,chat_session_id,kind,tool_call_id,tool_name,
+                args_digest,request,status)
+             SELECT 'interaction-' || n,'r','r','s','approval','tool-' || n,'write',
+                    'digest','','expired' FROM ids;",
+        )?;
+        Ok(())
+    })
+    .expect("seed interactions up to the limit");
+
+    let read = || {
+        let request = serde_json::from_value(json!({
+            "projectId": "p", "chatSessionId": "s", "runId": "r",
+        }))
+        .expect("valid request");
+        agent_runs::read_run_interactions(&db, request)
+    };
+    assert_eq!(read().expect("read at the limit").len(), 256);
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO agent_run_interactions
+               (interaction_id,run_id,root_run_id,chat_session_id,kind,tool_call_id,tool_name,
+                args_digest,request,status)
+             VALUES ('interaction-257','r','r','s','approval','tool-257','write','digest','','expired')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("add one interaction above the limit");
+    assert_eq!(
+        read().expect_err("overflow").to_string(),
+        "AGENT_RUN_INTERACTION_LIMIT"
+    );
+}
+
+#[test]
+fn 部分保存の印がある返答は完全保存に数えない() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s"]);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO chat_messages (id,session_id,role,content,metadata) VALUES
+                ('timeout-body','s','assistant','answer','{\"stopped\":true,\"stop_reason\":\"approval_timeout\"}'),
+                ('timeout-empty','s','assistant','','{\"stopped\":true,\"stop_reason\":\"approval_timeout\"}'),
+                ('resuming','s','assistant','','{\"resuming\":true}'),
+                ('stopped','s','assistant','','{\"stopped\":true}'),
+                ('invalid-json','s','assistant','','not json'),
+                ('array','s','assistant','','[1]'),
+                ('not-resuming','s','assistant','','{\"resuming\":false}'),
+                ('user-stop','s','assistant','','{\"stop_reason\":\"user_stop\"}');",
+        )?;
+        Ok(())
+    })
+    .expect("seed messages");
+    let before = 読み取り前後の状態(&db);
+
+    for (assistant, complete, content, partial) in [
+        ("timeout-body", false, true, true),
+        ("timeout-empty", false, false, true),
+        ("resuming", false, false, true),
+        ("stopped", true, false, false),
+        ("invalid-json", true, false, false),
+        ("array", true, false, false),
+        ("not-resuming", true, false, false),
+        ("user-stop", true, false, false),
+        ("missing", false, false, false),
+    ] {
+        let request = serde_json::from_value(json!({
+            "projectId": "p",
+            "chatSessionId": "s",
+            "userMessageId": "missing-user",
+            "assistantMessageId": assistant,
+        }))
+        .expect("valid request");
+        let actual = agent_runs::read_turn_persistence(&db, request).expect("read persistence");
+        let mut expected = json!({
+            "userMessageComplete": false,
+            "assistantMessageComplete": complete,
+            "assistantContentPresent": content,
+        });
+        if partial {
+            expected["assistantPartial"] = json!(true);
+        }
+        assert_eq!(
+            serde_json::to_value(actual).expect("serialize persistence"),
+            expected,
+            "{assistant}"
+        );
+    }
+    assert!(読み取り前後の状態(&db) == before);
+}
+
+#[test]
 fn 履歴切断は同じ会話の作者行と起点以前の順序を照合する() {
     let db = current_schema_memory().expect("schema");
     seed(&db, &["s", "other"]);

@@ -1,0 +1,252 @@
+# A3 ④：承認待ちの回の中断後の再開と、承認カードの出し直し（決定記録・案）
+
+2026-12-07、Mastra の担当の起案。状態は**案**で、コードは変えない（docs だけの PR）。画面に見える点 V0〜V6 は**利用者が確認済み**（問 137・138、2026-12-07、contracts `f007b0705`。全て推奨の選択肢）。残る確認は V7 の測定だけ（第 9 節）。
+関連：[A3 の決定記録](a3-durable-agentrun-decisions.md)（DR-A3-6・8・15・21・26・31、5-3 系、PR 5）、[A2 の承認](gate-a2-approval-decisions.md)（DR-A2W-4・7・8・12）、[A2 の loop 配線](gate-a2-loop-wiring-decisions.md)（DR-A2L-7・9）、[A2 のカード](gate-a2-card-decisions.md)。
+問 127 の回答（「両方できるように作る」）は `docs/plans/nir1-pubg-records/user-confirmation-2026-11-26-integrator-s11-leftovers.md` の「問 127」に記録がある（commit `9d0409c15`）。
+
+## 0. 範囲と前提
+
+- **対象は legacy 経路だけ。** Mastra 経路はこの DR では決めない。今は `resumable=false`（DR-A3-8、DR-A3-15 の「Mastra の経路」の項、A3 DR の 501 行）で、承認待ちの出し直しと生成途中からの再開は、旗 L の条件として [移行計画](mastra-migration-plan.md) の 13a「再入の実装と実証」が持つ。ここで「破棄だけ」とは決めない。
+- 旗（A3 の記録・A2 の承認・4c の再開）は閉じたまま。実装は各旗の内側に置き、旗を開けるのは利用者に伺ってから。
+- 前提の PR：#1529（PR-2a：満了の回の行と理由の印）、A3 の 5-3d（記録がそろっているかの判定。4 本とも merge 済み：#1465、#1486・#1490、#1502、#1511）・5-3e（`ledgerCoveredByCheckpoint` の呼び手）と第 3 段の adopt、SessionTasks の第 3 段（実 main の往復）。
+- 担当：再開の判定・突き合わせ・Native の読み＝Mastra（A3）。待ちの結び直しとカードの作り直し＝SessionTasks（共通の main）。loop の再開と本文の保存の分岐＝Pub-G Gap（承認 DR の分担、130 行）。
+
+## 1. 不変条件
+
+- **I1 保存した承認は認可に使わない。** 再表示したカードへの作者の回答は、Gate A の交換（main が対象を読み直して照合し、一回限りの capability を memory に出す）を通る。
+- **I2 再開の入口は claim（`claim_run`）だけ。** claim は pending の承認があれば Run を `waiting_approval` に、無ければ `running` に戻す。Interaction は触らない。承認の回答を claim に載せることは拒まれる（`AGENT_RUN_APPROVAL_ANSWER_NOT_ALLOWED`）。
+- **I3 突き合わせで決められない状態は「止めて作者に見せる」。** 再開せず、破棄の道は残す。AI に「未実行」を返して先へ進めない（DR-A2W-8）。
+- **I4 実行したか分からない書き換えを二度実行しない。** claim の前に台帳と checkpoint を突き合わせ（`ledgerCoveredByCheckpoint`）、必要なら main の commit 照会で閉じてから `resume` を呼ぶ（5-3b・5-3e）。
+- **I5 行の metadata は助言で、権限ではない。** renderer が書く行の印は、再開の権限の根拠にしない。権限は Run の行（status・owner・version・`resumable`）と Gate A だけが持つ。行の印は「この行は途中の保存か」を読むためだけに使い、誤っても再開は gate・台帳・claim を通らなければ起きない。
+
+## 2. 既に決まっていること・実際に確かめたこと
+
+- 分担と再表示の持ち主：承認 DR 130 行。DR-A2W-7（claim と台帳・待ちの照合は Mastra、カードの作り直しは共通の main、loop が元の順で進める）、DR-A2W-8（落ちた時の 4 つの場合）、DR-A2W-4（待つ相手が無い状態 `suspended`。保存した `target_basis` が今も合う時だけ作り直す）、DR-A2L-9（30 分満了は `abandoned` を 1 回だけ送り、pending を残す）。
+- **Native に新しい取引は要らない（`claim_run`・`decide_approval`・`invalidate_approval` の確認）。** `claim_run`（`agent_runs.rs`）は pending の承認があると Run を `waiting_approval` に、無ければ `running` にし、`interrupt_reason` を消し、`execution_owner` を新 owner にして `version` を 1 つ進める。`decide_approval`・`invalidate_approval` は新 owner と新 version で通る。`request`・`target_basis` を空にするのは終端の遷移だけ（`CLEAR_TERMINAL_INTERACTIONS_SQL`）で、`interrupted` では残る。Rust の試験が「中断（承認 pending）→ 回答つき claim は拒否 → claim → claim 後の承認／失効」まで固定している（`agent_runs_schema_tests.rs`）。この確認は **Native の関数に限る**（試験は素の `start_run`）。
+- **製品の記録器は、承認待ちの回を `resumable=1` のまま残す。** `agentRunMarkNotResumable` の呼び手は 4 つで、理由は `checkpoint_write_failed`・`hidden_source_read`・`ledger_write_failed` の 3 つだけ（`agentRunRecorder.ts`）。製品の通しは第 10 節の実 Native の spec で確かめる。
+- 再開の今の判定：`agentRunResume.ts` の `beforeResponse` は、台帳が 0 件・`waitingFor` が無い・`checkpointStep ≥ 1`・route が legacy・`resumable`・保存済みの assistant 行が完全でない、の全部を求める。台帳のある回は `not_resumable` になる。
+- カードの作り直しの入力は checkpoint でなく**台帳と Interaction**にある：台帳の行（`canonical_args`・`args_digest`・`name`・`execution_id`）と、`get_pending_approval` の戻り（`interaction_id`・`version`・`execution_id`・`tool_call_id`・`tool_name`・`args_digest`・`target_basis`）。Interaction の行には `request`（要約）も残るが、`get_pending_approval` は返さない。checkpoint の応答は `toolUseIds` だけを持つ。phase `approval` は検証が受理するが書き手が無く、型にも無い。④は使わない（局面は `batch`／`awaiting_response`）。
+
+## 3. 再開の分類（DR-A3R-1）
+
+`agentRunResume.ts` の判定を 2 種にする。
+
+- `before_response`：今のまま。
+- `batch_resume`（新）：台帳のある回の再開。承認待ちの回はこの一部（pending が 1 件ある場合）で、pending が無い場合（承認が済んだ後・使用の途中・結果待ちの途中）も同じ分類で届く。次の**すべて**を満たす回。
+  1. Run が `interrupted`（中断の語は問わない。`interrupted` は終端でなく、承認の記録は残る）、route が legacy、`resumable=1`。
+  2. pending の Interaction が 0 件か 1 件。1 件なら承認で、第 5 節の「出し直し」の行に当たる。
+  3. checkpoint の局面が `batch` か `awaiting_response` で、`ledgerCoveredByCheckpoint`（5-3e）が真。`terminal`（応答だけで終わった）と `question`（Q10・5-3g）はここに含めない。
+  4. 台帳の全行が第 5 節の表で「再開できる」行に当たる。当たらない行が 1 つでもあれば `not_resumable`（I3）。**この判定は claim の前に決まる行だけで行う**（commit 証跡の照会は現在の owner に限られ、claim の前は読めない。第 12 節の DR-A3R-6）。
+  5. 起点の user 行が保存済み。assistant 行は「無い」か「部分保存」（第 7 節）。**完全保存なら `not_resumable`**（今の「内容は会話に残っています」の帯のまま。DR-A3-31 の 7）。
+  6. **5-3d の「記録がそろっている」の判定を通る。** 未対応の道具（`search_codex`・Chronicle の読み 4 本・`run_research`・Codex の作成更新の応答。A3 DR の 5-3d の「未対応」の項）を手前で呼んだ回や、表に無い道具を呼んだ回は、続けられない。この条件で、問 122・127 の「続ける」が実際に届く範囲が決まる（第 9 節の V7）。
+- 既存の gate（`checkGates`：provider・license・AI 方針・接続先の変化・鍵）はそのまま通す。「作者の Stop・権限が変わった回」を変えない（問 127 の範囲）。
+- **帯の分類は 2 か所にある。** 帯の分類（`agentRunInterrupted.ts` の `classify`。`checkpoint.beforeResponse` なら phase `resumable`）と、再開の判定（`agentRunResume.ts` の `beforeResponse`）。`batch_resume` は**両方**に足し、同じ判定を共有する（片方だけ通ると「続ける」が出て押すと拒まれる、または出ない）。
+- **wire の形（実装の PR 4 で足す）：** 帯の状態（`agentRunResumeWire.ts` の `isStatusResult`。キーは `exactKeys` で固定）に `resumeKind: "before_response" | "batch_resume" | null` を足し、`resumable` の時だけ語、それ以外は `null`。phase は増やさない（`resumable === (phase === "resumable")` の不変条件は保つ）。今の検証は `resumable` に `waitingFor === null` を求めるので、`batch_resume` の時だけ `waitingFor` が `null` か `"approval"` を許し（`user_question`〔Q10・5-3g〕は含めない）、`before_response` は今のまま `null` を求める。`contentAvailable === true` は両方で求める。
+- 結果は帯の状態の `resumeKind`（`before_response`／`batch_resume`）として返す。wire の語が 1 つ増える。**技術判断（2026-12-07、統合が了承）：** main と renderer の間の内部の語で、送信先・保存範囲・認可を広げず、新しい authority にならない。`resumeKind` は main が導いた値を返すだけで、再開の IPC は main が判定し直し、renderer が渡す値は受けない。承認・実行の可否は変えない（変えるなら PR の前に統合へ知らせる）。
+
+## 4. 再開の流れ（legacy）
+
+1. 作者が「続ける」を押す（4c、新しい操作 ID）。
+2. main が第 3 節の判定を通し、台帳を第 5 節の表で突き合わせる（`reconcileApprovalLedger`、純関数）。
+3. 通れば claim。pending があれば `waiting_approval`、無ければ `running`。通らなければ `not_resumable`（帯は破棄だけ）。main は claim 後の状態として `waiting_approval` も受ける（第 12 節の DR-A3R-9）。
+4. 突き合わせの結果に従い、道具ごとに：カードの出し直し、固定の結果、止めて見せる、のどれか。**commit 照会はこの段では行わない**（claim の後の別の段。第 12 節の DR-A3R-6）。
+5. 作者の回答は Gate A の交換へ（I1）。承認なら capability が出て、loop が元の順で実行する。
+
+## 5. 台帳と承認の突き合わせ（DR-A3R-2）
+
+道具 1 件ごとに、Interaction の状態を主に、capability と実行の状態を従に見る（capability は `not_issued → awaiting_approval → issued → consumed`、実行は `pending → committed／failed`）。順は checkpoint の最後の応答の順。**表の全行は `batch_resume` で届く**（pending が無い行では claim は `running`）。
+
+| Interaction                                     | capability／実行                                       | 動作                                                                                                                   | 出典・理由                                                                                                                                 |
+| ----------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| なし                                            | `not_issued`／`pending`                                | 通常どおり実行へ（承認が要る道具は関門が新しく開く）。結果が checkpoint にある道具は実行しない                         | 5-3b の `resume` の規則                                                                                                                    |
+| なし                                            | `awaiting_approval`／`pending`                         | 未実行の固定結果                                                                                                       | DR-A2W-8 の末文                                                                                                                            |
+| なし                                            | `issued`・`consumed`                                   | 止めて見せる                                                                                                           | 起きない形。I3                                                                                                                             |
+| `pending`                                       | `not_issued` か `awaiting_approval`／`pending`         | **カードの出し直し**（第 6 節）                                                                                        | DR-A2W-4・8。`open_approval` は台帳の capability を動かさないので `not_issued` も起きる（承認の交換の多段の窓、DR-A3-26、A3 DR の 707 行） |
+| `pending`                                       | `issued`・`consumed`                                   | 止めて見せる                                                                                                           | 承認の記録の前に許可は出ない。I3                                                                                                           |
+| `resolved`（approved）                          | `not_issued`・`awaiting_approval`・`issued`／`pending` | 未実行の固定結果。承認は再利用しない                                                                                   | DR-A2W-8。I1                                                                                                                               |
+| `resolved`（approved）                          | `consumed`／`pending`                                  | **止めて見せる**（claim の前は commit 証跡を読めない。claim 後の照会で「実行済み」「未実行」を分ける段は別、DR-A3R-6） | DR-A3-6、DR-A2W-8、I4                                                                                                                      |
+| `resolved`（approved）                          | 実行が `committed`／`failed`                           | 台帳の状態から固定の結果（commit 済みは本文なしの「実行済み」、失敗は失敗）                                            | DR-A3-6。checkpoint に結果が無い場合                                                                                                       |
+| `resolved`（rejected）・`superseded`・`expired` | `pending`                                              | その語の固定文を返す（実行していないことが決まっている）                                                               | DR-A3-15 の「落ちた後の再開」（A3 DR の 495–497 行）。文言は A2                                                                            |
+| 上のどれにも当たらない（`cancelled` を含む）    |                                                        | 止めて見せる                                                                                                           | I3                                                                                                                                         |
+
+**DR-A3-26（A3 DR の 707 行）との読み替え（DR-A3R-3）。** 707 行の「承認が完了していない台帳は、実行せずに承認を出し直す」は、`resolved` の行にも当たる読みだった。DR-A2W-8（承認の記録の後、使用の記録の前は未実行の固定結果）を採り、707 行の「出し直す」は **Interaction が `pending` の行にだけ**当てる。理由：`resolved` の行を出し直すと保存した承認の再利用に近づく（I1）。作者が承認していたのに、AI が提案し直すまで何も起きない見え方（「もう一度聞かれる」）は、V2 として利用者が確認済み（問 137、残る制限として公開の説明に書く）。
+
+## 6. カードの出し直し（DR-A3R-4）
+
+- **入力：** claim 後の `get_pending_approval`（第 2 節の欄）と、台帳の行。
+- **作るのは共通の main（SessionTasks）。** ④が渡す：`{ runId, interaction, ledgerEntry }`。返り値は `opened`（カードと期限）／`superseded`／`unavailable`。
+- **照合：** 保存した `target_basis` を今の対象の読みと比べる。合わなければ `invalidate_approval(superseded)` で Interaction を閉じ、固定文を返す（DR-A2W-4）。合えば同じ Interaction のカードを新しい待ちとして開く。
+- **期限：** 出し直したカードは新しい 30 分。前のカードの満了は引き継がない。再び満了すれば、同じ形でもう一度中断する（問 127：再開した回の 2 回目の放置の印の置き場）。
+- **古いカード：** 前の process・前の owner のカードへの回答は拒まれる。`close_approval`（`agent_runs.rs`）の CAS は、Interaction の行（`interaction_id`・`run_id`・`kind='approval'`・`status='pending'`・Interaction の version）と、Run の行（`execution_owner`・`status='waiting_approval'`・**Run の version**）を比べる。Interaction に owner の列は無い。`claim_run` は Run の owner を新 owner にして Run の version を +1 するので、古いカードは同じ process でも Run の version の違いで拒まれる。一方 Interaction の version は claim で動かない（`user_question` に回答を載せる時だけ動く）。
+  - 出し直したカードに持たせる値：Run の version＝claim の返り値（`ClaimResult`）の version、Interaction の version＝claim 後の `get_pending_approval` の version、owner＝新 owner。Run の version に Interaction の version を入れると必ず拒まれる。
+  - 承認待ちの間に Run の version は動かない（`touch_activity` は上げない）。`decide_approval`・`invalidate_approval` は同じ引数で、閉じると Run は `running` に戻って version が +1 され、返り値の `RunState` を loop へ渡す。
+  - `superseded` の判定（共通 main）は返すところまで。`invalidate_approval(superseded)` の呼び出しは claim を持つ④（A3）が行う（共通 main は Run の claim を持たない。SessionTasks の提案、2026-12-07）。
+  - カードの材料は台帳の `canonical_args` だけ（モデルが再送した args は使わない）。`canonical_args` から `args_digest` を再計算し、Interaction と台帳の両方と合わなければ `unavailable`（整合が崩れた扱い）。`target_basis` が今の対象と合わない時だけ `superseded`。対象が読めない時は `unavailable`。
+  - 期限は main 側のタイマーだけ（`agent_run_interactions` に期限の列は無い）。出し直しは「既存の Interaction ID と version を待ちの Map に登録し、タイマーを 30 分で始め直す」で足り、Native の口は増えず、`open_approval` も呼ばない（pending は 1 件で重複して開けない）。
+- **複数の道具：** 1 本ずつ元の順で（DR-A2L-7）。出し直しの対象は最初の `pending` の 1 件で、続きは回答の後に進める。
+- **claim の前にカードを作らない。** カードは claim を通った回にだけ作る（DR-A2W-7）。
+
+## 7. 本文を残した再開（問 127 (c)、DR-A3R-5）
+
+- 満了の回は、#1529 により assistant 行が**部分保存**（本文＋`stopped: true`・`stop_reason: "approval_timeout"`）される。今は、保存済みの行を見ると再開させない読み手が複数ある。**既存の意味のまま足すだけでは、再開した回の取りこぼしが残る**ので、読み手を洗い出して決める。
+- **部分保存の定義。** assistant 行があり、metadata が JSON として読め、`stop_reason == "approval_timeout"` または `resuming == true`。
+- **読み手と、部分保存の行での結果**（`assistant_message_complete` は今「本文あり、または metadata あり」）：
+
+| 読み手                 | 場所                                                                                                     | 今                                                                            | 部分保存の行で要る結果                                                                                                                                                        |
+| ---------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R1 `finalizing` の回収 | Rust `recover_run_in_tx`（`FinalizingEvidence`）。記録器の中断（`readTurnPersistence`）と他 owner の回収 | user と assistant が完全保存なら終端（finalized）にする                       | **終端にしない。** 再開した回が `finalizing` で落ち、最終の保存の前だと、途中の本文だけで回を完了にしてしまう                                                                 |
+| R2 帯の分類            | `agentRunInterrupted.ts` の `assistantContentPresent`（`saved_pending_discard`）                         | 本文があれば「保存済みで破棄待ち」                                            | 部分保存なら「保存済み」にしない。応答前の再開の帯（`resumable`）にも使わず `not_resumable`（claim の `beforeResponse` と同じ判定。台帳のある回は `batch_resume` が別に扱う） |
+| R3 閉じる前の照合      | 同 `readPersistence` の `finish_replay`（`userMessageComplete && assistantMessageComplete`）             | 完全保存なら閉じてよい                                                        | 部分保存は閉じない                                                                                                                                                            |
+| R4 再開の判定          | `agentRunResume.ts` の `beforeResponse`（`saved.assistantMessageComplete`）                              | 完全保存なら再開しない                                                        | `before_response` は変えない。`batch_resume` は部分保存を許す                                                                                                                 |
+| R5 TS の検査           | `agentRunInterrupted.ts` の `readPersistence`、5-4b-2 の `createNativeTurnPersistenceReader`             | `assistantContentPresent && !assistantMessageComplete` は不正な形として投げる | 部分保存なら有効（欄 `assistantPartial` を見て通す）                                                                                                                          |
+
+- **決定：** Native の `read_turn_persistence` で、**`assistant_message_complete` から部分保存の行を外し**（部分保存は「完全保存ではない」）、**欄 `assistant_partial` を足す**。R1・R3 は欄を変えるだけで正しく動く。R2 は `assistantContentPresent && !assistantPartial` に、R5 は不正な形の条件を `… && !assistantPartial` に直す。印の無い行（本文なし＋metadata の行を完全保存と数える）の意味は変わらず、5-4b-2 の実 Native の spec は通り続ける。
+- **`resuming` の印。** 再開の claim が通った後、renderer が同じ行（同じ ID）の metadata から満了の印を外して `resuming` を付ける（帯の「中断しました」を消すため）。claim と印の書き込みの間で落ちても、満了の印が残るので部分保存のまま。最終の保存は metadata を**置き換え**（混ぜない）、印は消えて完全保存になる。
+- **後始末：** 再開した回が承認待ち以外の形で落ち、作者が破棄を選んだ時は、破棄の経路（Pub-G Gap の PR-2b）が `resuming` を外す。
+- **残る穴：** 最終の保存が済み、Run の終端の通知が届く前に落ちると、Run は `interrupted`・行は完全保存で、再開できない（今の「内容は会話に残っています」と同じ。二重実行を避ける向き）。
+- **renderer の `validAssistant`：** 緩めるのは Pub-G Gap の PR-2b。根拠は main の分類（`resumeKind === "batch_resume"`）で、行の metadata ではない（I5）。
+- 作者の Stop（`cancelled`）と権限が変わった回は対象外のまま（問 127 の範囲）。
+- **以前の案との違い：** 旗の前の一覧の問 127 (c) の行と loop DR の 75 行は「A3 は既存の保存済みの条件で足りる」と読める書き方だった。上の R1・R2 の穴があるので、**Native の狭めと欄の足しを A3 の Rust で行う**に改める。Pub-G Gap には変更として明示する。
+
+## 8. 継ぎ目と PR の分け方
+
+実装前の調査（Codex の read-only、2026-12-07。第 12 節）で、当初の 3・4 を次のとおり組み直した。順は依存の順。
+
+| 順  | 内容                                                                                                                                                                                                                                                                              | 担当                          | 備考                                                                                                    |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------- |
+| 1   | この DR（docs だけ）                                                                                                                                                                                                                                                              | Mastra                        | #1534 で merge 済み                                                                                     |
+| 2   | Native：`assistant_partial` の足しと `assistant_message_complete` の狭め、TS の R2・R4・R5、実 Native の spec                                                                                                                                                                     | Mastra                        | #1537。帯は部分保存の回を claim と同じ判定にそろえる                                                    |
+| 3   | **判定の準備（5-3d／5-3e）**：`ledgerCoveredByCheckpoint` の呼び手、claim 時の計数の下限（結果がそろった応答の `tool_use` 合計 ≤ `totalCalls + userQuestionCalls`）、注入の判定の入口（欠落は「判定できない」）                                                                   | Mastra                        | 第 12 節の DR-A3R-7・8。`agentRunCheckpoint`・`agentRunInterrupted`・`agentRunResume` と試験            |
+| 4   | **wire の先行：`resumeKind` の型と検証だけ**（main は当面 `before_response` か `null` だけを返す）、renderer の fixture（`exactKeys` に依存する試験）                                                                                                                             | Mastra                        | Pub-G Gap の PR-2b がこの型を待つ。renderer の gzip を前後で測る（第 12 節の DR-A3R-10）                |
+| 5   | **第 3 段の adopt**：台帳から道具名・計数の下限を作り直す（#1548 で merge 済み。呼び手は 7）。claim の世代の扱いは 5b                                                                                                                                                             | Mastra                        | `agentRunRecorder`・`agentRunAdoptBatch`。3 に依存                                                      |
+| 5b  | **注入の記録に「何回目の再開か」を足す**：checkpoint の注入の各到着に claim の世代を記録し、adopt した回の通知を許す（V8 の A）。保存は `agent_runs` の行の中の 1 欄                                                                                                              | Mastra（main と通知の送り手） | 5 に依存、7 の前。保存の形がそれを超えるなら先に統合へ（DR-A3R-8）                                      |
+| 6   | **突き合わせ**：Interaction の読み、`reconcileApprovalLedger`（第 5 節の表を、道具の種別の軸を足して総当たり。commit 照会は含めない）                                                                                                                                             | Mastra                        | 3・5 に依存                                                                                             |
+| 6b  | **claim の結果に保存済みバッチを載せる**（DR-A3R-11・13）。**6b-1** main 内の純関数（checkpoint・台帳・突き合わせ・判定から `batch` を畳む。wire なし）、**6b-2** wire の足し（`batch` は省略可。gzip を前後で測る）、**6b-3** claim への接続（claim に成功した持ち主にだけ返す） | Mastra（main）                | 3・5・6 に依存、5b と 7 の前。条件 4 つを PR 本文に書く。`canonicalArgs` の往復は 10 の spec で確かめる |
+| 7   | **両入口の接続**：`classify` と `beforeResponse` に `batch_resume` を足し、`resumeKind` を `batch_resume` まで返す。`waiting_approval` の受理、`hasResponseAudit` の置き換え（DR-A3R-7・9）、`readInterruptedOrigin` から adopt への台帳の受け渡しもここ                          | Mastra                        | 4・5b・6b に依存。5b が間に合わない時は「2 回目の再開は止める」守りを入れる                             |
+| 8   | 待ちの結び直しとカードの作り直し（第 6 節の `opened`／`superseded`／`unavailable`）                                                                                                                                                                                               | SessionTasks                  | 実 main の往復は第 3 段                                                                                 |
+| 9   | `validAssistant` の緩和、`resuming` の印の書き込み・破棄時の除去、最終の保存で metadata を置き換える、loop の再開の結果の受け取り                                                                                                                                                 | Pub-G Gap                     | PR-2b。4 の型の後                                                                                       |
+| 9b  | **破棄の時の行の特定**：main の Run close が、計画に assistant 行の参照（Run の `originAssistantMessageId`）を入れる。`resuming` の除去の対象を renderer の推測に頼らない（DR-A3R-12）                                                                                            | Mastra（main）                | 9 の前提。9 は Pub-G Gap（PR-2b）がこの参照を使う                                                       |
+| 10  | 実 Native の往復の spec：中断（承認 pending）→ claim → 出し直し → 回答 → capability → 実行が 1 回                                                                                                                                                                                 | Mastra と SessionTasks        | 旗は閉じたまま。実機は旗の前                                                                            |
+
+- 起動時 JS（renderer の gzip）：2・3・5・6・7 は main と Native なので増えない。**4 は `agentRunResumeWire.ts`（`electron/shared`）を変えるが、renderer（`src/lib/agentRunResumeApi.ts`・`src/lib/tauri.ts`・`ipcQueue.ts`・`src/application/chat/*`）も import しているので増えうる。** 前後を測り、余りが 500 を切るなら先に統合へ相談する（第 12 節の DR-A3R-10）。9 は Pub-G Gap の PR で、遅延読み込みの chunk に置く。
+- main.cjs の byte は、3・5・6・7 で純関数と分類を足す分だけ増える。実装の PR ごとに前後を測って書く。
+- GDX-PRECHECK-001：新しい送信先・保存範囲の拡大・閾値の変更は無い。記録は既存の `agent_runs`・`agent_run_interactions` の範囲で、`assistant_partial` は既存の行を読む欄の足しだけ。A3 は NIR-1 の委任の外。wire の語の足し（`resumeKind`）は main と renderer の間の内部の語で、送信先・保存範囲・認可を広げず、技術判断として統合が了承した（2026-12-07）。画面に見える点は V0〜V6 が確認済み。
+
+## 9. 画面に見える点（V0〜V6・V8 は確認済み、V7 は測定）
+
+問 137（V0〜V4）と問 138（V5・V6）は、2026-12-07 01:24〜01:26 に利用者が全て推奨の選択肢を選んだ（原文は contracts `f007b0705` の `user-confirmation-2026-11-26-integrator-s11-leftovers.md`。統合者が会話記録から機械的に取り出した）。確認の範囲は legacy 経路の再開の見え方だけで、旗を開けるかは範囲外。
+
+- **V0 再起動・切替・窓閉じの後も出し直す（確認済み）。** 止まった会話に「続ける」が出て、押すと承認カードがもう一度出る。承認すれば変更は 1 回だけ実行される。承認は使い回さない。A3 DR の表 5・14 の「旗の前に提示する」は、この問で提示済み。
+- **V1 実行できたか分からない時は、詳しい文言で止める（確認済み）。** カードは出さず、AI にも続けさせない。「この変更を実行できたか確認できませんでした。対象を開いて確かめてから、必要ならもう一度頼んでください。」（承認 DR 154 行の未決を、この文言で閉じる。持ち主は④）。
+- **V2 承認の後に落ちた回は、AI に未実行と返す（確認済み）。** AI が提案し直したら新しいカードが出る。「承認したのにもう一度聞かれる」ことがある。これは**残る制限として公開の説明に書く**（release notes の草稿 ④ に 1 行足した）。「同じカードをすぐ出す」（承認の記録の取引の変更を含む）は選ばれていないので、**承認の取引は変えない**。
+- **V3 対象が変わっていたら、カードを出さない（確認済み）。** 「対象が変わったため、この変更は実行しませんでした。」と出す。
+- **V4 出し直したカードの期限は、新しい 30 分（確認済み）。** 前のカードの満了は引き継がない。
+- **V5 止まってからの期間に上限は置かない（確認済み）。** 止まった回が残っている限り続けられる。古さによる事故は、対象の版の照合ともう一度の承認で防ぐ。
+- **V6 同じ会話に別の動いている回がある時は、続けられない（確認済み）。** 「続ける」は押せず、「別の回が実行中のため続けられません。終わってから続けられます」と出す（claim は `AGENT_RUN_ACTIVE_SESSION_EXISTS` で拒まれる。帯の文言は 4c が持つ）。
+- **V8 一度続けた回が再び止まった時に、また続けられるか（確認済み：問 141、2026-12-07、contracts `028704daf`。回答 A「何度でも続けられる」）。** 注入の保存値に claim の世代が無く、続けた回（adopt 済み）は注入を送らないので、そのままでは 2 回目の中断で注入の到着を確かめられず続けられない。何度でも続けられるように、注入の記録に「何回目の再開か」を足す PR を第 8 節の 5b に置く。保存の形の足しは `agent_runs` の行の中の 1 欄で、送信先・保存範囲は変えない、という読みで記録された。**それを超える形（新しい列・表・保存先）になるなら、先に統合へ知らせる。** V4（再び満了すれば同じ形でもう一度中断する）と問 127 の「両方できるように作る」に合う。第 12 節の DR-A3R-8。
+- **V7 続けられない回の範囲。** 承認待ちで止まった回でも、手前で `search_codex` などの未対応の道具を呼んでいた回は続けられない（第 3 節の 6）。書き換えの前に `search_codex` を呼ぶ回は多いので、「続ける」が届く範囲が狭い恐れがある。旗の前に、合成会話の代表的な書き換えの回で、未対応の道具が手前にある割合を測り、狭ければ 5-3d の対応の優先順位を統合と決める。
+
+## 10. 試験の合格条件（実装の PR で満たす）
+
+- 第 5 節の表の全行（Interaction の 7 状態〔なし・`pending`・approved・rejected・`superseded`・`expired`・`cancelled`〕×capability の 4 状態×実行の 3 状態の直積）を `reconcileApprovalLedger` の試験で総当たりにし、表に無い組が「止めて見せる」になる。
+- `reconcileApprovalLedger` の総当たりに、**道具の種別の軸**を足す（台帳に載る書き換え 14 種・`propose_scene_body`・`ask_user`・画面状態の道具〔`run_app_command`・`apply_layout_preset`〕・読み取りの道具。第 12 節の DR-A3R-9）。
+- `batch_resume` の分類：第 3 節の 1〜6 の各条件を 1 つずつ外した時に `not_resumable` になる（変異で確かめる）。
+- 実 Native：中断（承認 pending）→ claim → `waiting_approval` → 出し直し → 回答 → 承認 → 実行が 1 回。古い owner のカードへの回答は拒まれる。製品の記録器を通した回で `resumable` が 1 のまま残る。
+- `assistant_partial`：満了の印・`resuming`・印なし・metadata が JSON でない・assistant 行なしの 5 通りを実 Native で。印の無い行の `assistant_message_complete` の値は変わらない。部分保存の行の `finalizing` の回収が終端にならない（R1）。
+- 5-3e の合格条件（計数の下限、ledger の被覆）は A3 DR の 5-3a の項のとおり。
+
+## 11. 未確認（実装の前に確かめる）
+
+- #1529 が書く metadata の欄名（`stopped`・`stop_reason`）と、PR 本文の記述が一致すること（PR は未 merge）。
+- `updateToolCall` による capability の更新と `open_approval` の順（第 5 節の `pending`／`not_issued` の窓を実 main で再現できるか）。
+- 台帳の `committed`／`failed` で checkpoint に結果が無い行を、固定の結果にする文言の持ち主（A2 と相談）。
+- 問 118・122・125 の回答の原文との照合。この起案で読んだのは問 127 だけ。
+- 第 12 節の調査は静的な読み取りで、クラッシュ注入・実機の再々開は実行していない（旗は閉じている）。DR-A3R-7 の不変条件は、第 10 節の実 Native の spec で（監査だけが先行した回・研究の子の監査・台帳追記の失敗の 3 つを）確かめる。
+- 第 3 節の 6 の入口で足りない道具が見つかれば、V7 の測定の結果と一緒に統合へ知らせる（5-3d の 4 本は merge 済み）。
+
+## 12. 追補（2026-12-07）：実装前の調査で分かったこと（DR-A3R-6〜10）
+
+advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`codex-jobs/a3-5-3e-survey.out.md`・`a3-batch-resume-facts.out.md`。静的な読み取りで、試験は未実行）で、第 3・4・5・8 節を直した。判断の ID と根拠は次のとおり。
+
+### DR-A3R-6 commit 照会は claim の後の別の段（この段では「止めて見せる」）
+
+- 事実：`agent_run_read_tool_commit_evidence`（N-API）は owner に**現在の process の owner**を使い、`read_tool_commit_evidence`（`commit_evidence.rs:90–129`）は `execution_owner = ?` で行を絞る。再起動の後に他 owner の中断回を claim の前に読むと、常に `unknown` になる。
+- 決定：台帳の `consumed`／`pending`（承認済み・使用済みで書込みの結果が不明）の行は、この段では**claim の前に決まる行として「止めて見せる」**（V1 の文言。利用者が確認済み）。commit 照会で「実行済み」「未実行」を分ける段は、claim の後・loop の再開の前の別の PR とする。その段で `unknown` だった時の出口（再び中断し、「続ける」が二度と出ない印）は、既存の `notResumableReason` の語（`checkpoint_write_failed`・`ledger_write_failed`・`hidden_source_read`・`route_unsupported`・`restored_from_copy`）では表せないので、**語の追加（wire・DB の語彙）として統合へ伝えてから**実装する。
+- 影響：旗の前の一覧の「問 127 (c)」の範囲で、この窓（使用の記録の後・実行の記録の前）の回は破棄だけになる。窓は狭い（書込みの commit から台帳の `committed` までの間に落ちた時だけ）。
+- `propose_scene_body` は `writer()` の照会対象外（`commit_evidence.rs`）で、承認カードの対象 14 種にも含まれないが、main の capability は必要で、`consumed` の後に `prose_staging` に提案行を書く。`consumed`／`pending` の行は、照会の段が入っても「照会対象外」として「止めて見せる」。
+
+### DR-A3R-7 監査 ID の守りの置き換え（`batch_resume` だけ。`before_response` は変えない）
+
+- 事実：`hasResponseAudit`（`agentRunResume.ts`）は、監査 ID（`audit_execution_ids`）が 1 件でもあれば応答前の再開を拒む。台帳のある回は必ず監査があるので、`batch_resume` ではこの守りを外す。代わりに「監査の件数と checkpoint の応答数の一致」を不変条件にすることは**できない**。反例：(1) 監査 ID の commit の後・checkpoint の commit の前に落ちると、監査だけが先行する。(2) 台帳の追記が失敗すると監査 ID もロールバックされるのに、`ledger_write_failed` を付けて応答の checkpoint は書かれる。(3) **クラッシュ不要**：研究サブエージェントの応答は監査 ID だけを足す（既存の試験が、監査 2 件〔親・子〕・checkpoint の応答 1 件を期待している。`agentRunRecorder.pipeline.spec.ts`）。
+- 決定：`batch_resume` の不変条件は、**台帳と checkpoint の被覆**で置く。(a) `ledgerCoveredByCheckpoint` が真（台帳の `executionId` が全て checkpoint の応答に記録され、最後より前の応答の各 `tool_use` に結果がある）。(b) 台帳に無い監査 ID は許す（本文だけの応答・研究の子の応答。再実行しても副作用が無く、費用だけが再発生する）。(c) 有効な `tool_use` を含む応答の監査 ID は、同じ transaction で台帳の行も書かれる（`agent_runs.rs`）ので、checkpoint に無い台帳の `executionId` があれば (a) が偽になって止まる。
+- 試験：第 10 節の実 Native の spec に、監査だけが先行した回・研究の子の監査がある回・台帳の追記が失敗した回を足す。
+
+### DR-A3R-8 注入の到着と、一度続けた回の再中断（V8）
+
+- 事実：注入の保存値（`checkpoint.injection` の `{items, unrecorded}`）に claim の世代（Run の version・step・応答の番号・到着順）は無く、`operationId` も残らない（`agentRunCheckpoint.ts:229`）。続けた回（adopt 済み）は注入の通知を送らない（`agentRunNotifier.ts:316`。A3 DR の 1098・1112 行）。
+- 帰結：A3 DR の 5-3e の前提（「claim で main だけが立てる印を足してから判定する」）は、印をメモリだけに持つと、claim の commit の後・印の書込みの前に落ちた時に閉じる側（判定できない）へ倒れない。印を保存するには保存の形（checkpoint の注入の各到着に claim の世代）を足す必要がある。また、続けた回が再び止まった時に、続けた後の注入の到着を確かめられないので、そのままでは**2 回目の再開は出ない**。
+- 決定：(1) 第 3 節の条件 6 の注入の判定は、到着を確かめられない回を「判定できない」（続けられない）側に倒す（安全側）。(2) 一度続けた回は**何度でも続けられる**（V8、問 141 で A が確認された）。注入の各到着に claim の世代（何回目の再開か。claim の後の Run の version か、再開の回数かは PR で決める）を記録し、adopt した回の通知を許す。claim の時に main だけが立てる印は、メモリだけに持たず、この記録の世代で判定する（claim の commit の後・印の書込みの前に落ちても、世代の合う到着が無い回は「判定できない」側に倒れる）。保存は `agent_runs` の行の中の 1 欄（checkpoint の注入の欄の中）に収める。**列・表・保存先を増やす形になるなら、実装の前に統合へ知らせる。** PR は第 8 節の 5b。
+
+### DR-A3R-9 claim 後の状態と、道具の種別
+
+- 事実：Native の claim は、pending の承認があれば Run を `waiting_approval` にする（`agent_runs.rs:1280–1300`）が、main の再開（`agentRunResume.ts` の claim 後の検査）は `running` だけを受け、未 adopt なら中断に戻す。
+- 決定：`batch_resume` の claim は `waiting_approval` も受ける。adopt が済んでから、SessionTasks の結び直し（第 6 節）でカードを開く。adopt に失敗した時の戻し先は、既存の `interruptClaim` とする。Native の `interrupt_run` は `waiting_approval` からも中断へ移せる（`agent_runs.rs` の状態集合）。TS の `interruptClaim` が同じ口を通ることは、第 8 節の 5 の試験で確かめる（未確認）。`hasResponseAudit` の claim 前後の 2 か所は DR-A3R-7 の被覆の判定に置き換える。
+- 道具の種別（第 5 節の表の 1 行目「Interaction なし・`not_issued`・`pending` は通常どおり実行へ」の前提）：台帳に載る書き換え 14 種は、書込みの前に capability の発行と `consumed` を必ず通る（`ipc.ts`・`agentLedgerSettle.ts`。`not_issued`／`awaiting_approval` のまま作品の本文・項目を書く経路は見つからなかった）。通らない道具は `ask_user`（質問の表示。checkpoint の `question`）、画面状態の道具（`run_app_command` のパネル切替・`apply_layout_preset`。レイアウトの設定を保存する）、読み取りの道具で、台帳の行は `not_issued`／`pending` のまま実行が起きうる。これらの再実行は作者の作品の本文・項目を書き換えないので、「通常どおり実行」でよい（画面状態の道具は冪等。質問は Q10 に従って再表示する）。ただし**道具の種別の軸を第 10 節の総当たりに足す**。
+- 未確認：`create_codex_entry`・`create_snippet` は、grant を受けた後・消費の前に、出典用の空の assistant 行を別経路で予約する。再実行が同じ行を更新するか（`replaceReservedAssistant`）は、第 8 節の 6 の試験で確かめる。`apply_layout_preset` がゴミ箱パネルを新規に mount し、パネルの effect が期限切れの行を削除する別 IPC を走らせうる（調査の推測）。保持期限の規則の範囲内の動きで、④の安全の範囲外だが、画面状態の道具の再実行で起きうるので、第 8 節の 6 の試験で確かめる。
+
+### DR-A3R-10 wire の先行と起動時 JS
+
+- Pub-G Gap の PR-2b が待つのは `resumeKind` の型だけなので、型と検証（`isStatusResult` の `exactKeys`、`waitingFor` の条件の緩め方、renderer の fixture）だけを先に 1 本で出す（第 8 節の 4）。main は当面 `before_response` か `null` だけを返し、`batch_resume` は 7 で返す。
+- `agentRunResumeWire.ts` は renderer も import する（`src/lib/agentRunResumeApi.ts`・`src/lib/tauri.ts`・`src/lib/ipcQueue.ts`・`src/application/chat/*`）ので、第 8 節の「増えない」は誤りだった。renderer の試験が `exactKeys` に依存する fixture（`chatAgentResumeStoreActions`・`agentRunInterruptionEntry`・`ChatPanel.interruption`・`ChatHistoryCut`）を持つので、同じ PR で直す。起動時 JS の余りは僅少（2026-12-04 の問 94 の緩和〔#1454〕の後の上限は gzip 1,236,703。余りは PR の時点の master で測り直す）なので、前後を測って PR に書き、余りが 500 を切るなら先に統合へ相談する。
+
+### DR-A3R-11 claim の結果に保存済みバッチを載せる（DR-INT-A3B-1）
+
+- 事実（Pub-G Gap の下調べを Mastra が確認、2026-12-07）：claim の結果の bundle は `{ userMessage, assistantMessage, turn }`（`agentRunResumeWire.ts` の `isClaimResult`、`exactKeys`）で、loop の再開（`rebuildAgentLoopResume`）が要る `turns`・`counters`・`phase`・`savedLimits` は無い。checkpoint は `toolUseIds` だけを持ち、道具名は台帳、引数は台帳の `canonicalArgs`（元の `input` と同じ値かは未確認）。
+- 決定（技術判断、統合、DR-INT-A3B-1）：**main が checkpoint と台帳から `batch` を組み、claim の結果に載せる。** 理由：legacy の loop は renderer で動き、保存済みの tool の結果は元々 renderer が作って main に預けたもの。同じ回の同じ持ち主に返すだけで、新しい送信先・保存範囲・認可にならない。判定（5-3d／5-3e の `judgeResume`、`judgeBatchResumeRecords`）は main に一本化し、renderer は判定しない。
+- **条件（PR 本文にも書く）**：(1) claim に成功した持ち主（同じ owner）にだけ返す。(2) 同じ project・session・run のものだけを返す。(3) main で形と大きさを検証する（上限を置く）。(4) API key などの秘密や、hidden の本文を新たに含めない（保存済みの結果に元からある範囲を超えない。版が古い結果は判定で外す。露出済みの項目や適用 Phase が hidden になった場合は、結果を外すのでなく回全体を止める。DR-A3R-13 の 2）。
+- 載せるのは `batch_resume` の時だけ（`before_response` の bundle は変えない）。`isClaimResult` の `exactKeys` に `batch`（省略可）を足し、`resumeKind` と同じく main が導いた値を返すだけにする。`batch` の中身は DR-A3R-13 で `{ turns, counters, phase, savedLimits }` に絞る（道具ごとの突き合わせの動作は載せない）。
+
+### DR-A3R-12 破棄の時に `resuming` を外す行の特定
+
+- 事実（Pub-G Gap の下調べ、Mastra が確認）：破棄の経路の計画は `assistantMessage: null`（`agentRunPreservation.ts`）で、`preserveInterruptedRun` は assistant 行に触れない。一方、Run の行（`RunView`）は `originUserMessageId` と `originAssistantMessageId` を持つ（`agentRunInterrupted.ts:406`。Native の `TurnPersistence` もこの id で行を読む）。
+- 決定（統合、2026-12-07）：**main の Run close が、計画に assistant 行の参照を入れる。** 行の特定を renderer の推測（「その会話の最新の部分保存の行」）に頼らない。担当は Mastra の main。第 8 節の 9b。Pub-G Gap の PR-2b（第 8 節の 9）が、この参照を使って `resuming` を外す。契約（行の metadata の限定的な書き換え）の追加は Pub-G Gap が統合を通して担当する。
+
+### DR-A3R-13 `batch` の畳み込みと DR-A3R-11 の訂正（2026-12-07、6b の調査から）
+
+- 事実：loop の再開（`rebuildAgentLoopResume`、`runAgentLoop`）は、最後の途中バッチの `done` に無い道具を実行する。だから突き合わせの動作（`reconcileApprovalLedger`）をそのまま renderer に渡すと、却下済み・実行済みの書き換えが再実行の候補になる。`judgeResume` は、版の不一致を `strip`（その結果だけ外す）、露出済みの項目や適用 Phase の hidden 化を `blocked_hidden`（回全体を止める）と返す（`agentRunResumeJudge.ts:193-240`）。
+- 決定（Mastra の起案。DR-INT-A3B-1 の中身を安全側に絞るので統合へ通知する）：
+  1. **突き合わせの動作は main で畳み、renderer に渡さない。** `batch` は `{ turns, counters, phase, savedLimits }` だけ。`reuse_result` は保存した結果、`fixed_*` は固定結果を `done` に入れ、`execute`・`reissue_card` は `done` に入れない（loop が通常どおり実行し、書き換えは capability と承認を新しく通る）。外した結果も固定結果で tool_use との対を保つ。
+  2. **`stop_and_show` が 1 件でもあれば `batch` を返さない。** `judgeResume` の `blocked_hidden`・`unverifiable`・`unavailable` も同じ。DR-A3R-11 の条件 4 の「Phase が hidden になった結果は判定で外す」は誤りで、露出済みなら回全体を止める。
+  3. **組み立てと形・byte の検証は claim の前に行い、返すのは claim 成功後（既存の step／digest の再照合を通った時）だけ。** 上限は `deriveCheckpointByteCap` と台帳の上限に合わせ、超えたら既存の語で止める。新しい語が要るなら先に統合へ知らせる。
+  4. **再利用しない結果の扱い：** 本文を保存しない結果（`search_events`）は、`fold` が必ず外す（最後の応答なら `done` に入れず loop が再実行、完了済みの応答なら tool_use との対を保って固定文に置き換える。A3 DR-A3-6）。露出の欄が無い Codex の結果は「判定できない」ので止める（`agentRunBatchResumeRecords` と同じ）。**basis が無い・版が古い結果の `toolCallId` を `strip` に足すのは、判定の入力を作る段（6b-3）。** `fold` は `strip` の ID を外すだけで、basis の欠落（検索の該当が 0 件で元から無い場合と、容量超過で落ちた場合）は結果の形から区別できないため、ここでは判定しない。
+  5. **解決済みの `ask_user` が最後の応答にある回は、この段では止めて見せる**（Interaction の `user_question` 行を `cancelled` に写すので、突き合わせの「Interaction なし」を満たさない）。残る制限として公開の説明に書く。応答をまたいで同じ `toolCallId` がある場合も止める側。
+  6. **固定結果の文言は A2 の担当の決定に従う**（第 5 節）。6b-1 は文言を引数で受け、仮の文言を置かない。
+  7. **`canonicalArgs` の往復**：`serde_json` は `preserve_order`（`grimodex-db`・`src-tauri` の `Cargo.toml`）なので、台帳の引数のキー順は保たれる見込み（ソースの確認。実測は 10 の実 Native の spec で、元の `input` と深い等価を確かめる）。照合に args のキー順を使わない。
+- 順番：6b-1（純関数）→ 6b-2（wire）→ 6b-3（claim への接続）。5b は 7 の前。wire の PR の前に renderer の gzip を測る（DR-A3R-10）。
+
+### DR-A3R-14 6b-3② 現在値の読み口と信頼境界（2026-12-07、6b-3 の調査から）
+
+- 事実（Codex の調査と GDX-PRECHECK-001 の確認）：`batch_resume` は露出（結果・注入）を持つので、`judgeResume` の入力 `now`（項目の版と `context_mode`、Phase、シーン順、解決モード）と、結果の basis の現在の版を、main が**今の DB から**読む必要がある。今の `before_response` は露出が空なので現在値を読まない。再利用できる Mastra 経路の読み（`createMainReadDb` ほか）は表単位の許可で全 project・全列を読めて旗 L の後ろにあり、判定に本文は要らない（`decideCodexAiVisibility` は本文を通すだけで、可視性は `context_mode`・Phase の上書きの印・アンカー・順序だけで決まる。`codexAiVisibility.ts:361-409`）。
+- 決定（Mastra の起案。DR-INT-A3B-1 の 4 条件の範囲内。新しい送信先・保存・閾値の変更・契約・authority を足さないので GDX-PRECHECK-001 の前提確認は不要。統合へ通知する）：
+  1. **読み手は照合済みの Run の持ち主の main だけ。** project・session・run・workspace の束縛は既存の `reader`（`readyRead`）の内側で行い、renderer は `runId`／`expectedVersion` 以外を渡さない。読みは `checkGates` と同じ形（`reader.read(() => backend.dbExecute(sql, params, mode, identity))`）で、各読みの前後に束縛を確かめる。
+  2. **読みは列を明示した SQL で行い、本文・要約・上書き本文を取り出さない。** 項目は `id`・`version`・`context_mode`、Phase は `id`・`entry_id`・`anchor_node_id`・`version`・`context_mode_override`・`created_at` と、上書き欄の**有無だけ**（`CASE WHEN … IS NULL THEN NULL ELSE '' END`。本文は DB の外へ出さない）。`judgeResume` へは中立値（本文 `""`）を渡す。中立値で判定が変わらないことは、本物の値と中立値の両方で同じ判定表を回す試験で固定する。
+  3. **全ての読みに project 条件を付ける。** 項目は `project_id = ? AND id IN (…)`（露出の項目 ID だけ）、Phase は**project 条件で読めた項目の ID だけ**から `entry_id IN (…)`（`codex_entry_phases` に `project_id` が無いため。その項目の現在の全件を読む。保存済みの Phase ID だけでは `story` のフォールバックが変わる）、シーン順は `tree_nodes` の `project_id = ? AND archived_at IS NULL` と `projects.id = ?` の解決モード。basis の版は `tree_nodes`（`project_id`・`archived_at IS NULL`）、`codex_entries`（項目と同じ読み）、`codex_detail_definitions`（`project_id`）、`codex_detail_values`（親の `codex_entries.project_id` を結合）。Phase・詳細値を、別 project の項目の ID で引かない。
+  4. **件数の上限は読む前に課す。** 露出の項目 ID の異なり数と basis の異なり数が上限（`MAX_EXPOSURE_ITEMS` 4096 を目安。実装で定数にする）を超える回は、読まずに「判定できない」（止める）。IN の ID は 500 個ごとに分ける。外側の期限は既存の 5 秒に従う。
+  5. **失敗は止める側。** 読みの失敗（SQL の例外・行の形の不正・重複）と件数超過・未知の basis 種別は `unverifiable`。project 条件で**見つからない**（消えた）項目・basis は失敗ではなく「無い」として扱う（項目は `entries` に入れず `judgeResume` が tool 結果を外す。basis の版は `null` で `collectBasisStrips` が外す）。束縛の変化は握りつぶさず投げ直す：`ReadFailure` と、reader の close admission が投げる素の `Error`（`AGENT_RUN_QUIESCING`・`AGENT_RUN_WORKSPACE_CHANGED`・`AGENT_RUN_NOT_RECORDING`。呼び手が `conflict` などに写す）。値はログに出さない。
+  6. **読みの結果は main の中だけで使う。** `judgeResume` と `collectBasisStrips` の入力にして捨て、renderer には畳み込み済みの `batch` だけを返す（DR-A3R-13）。保存しない。
+  7. **claim の前後の読みは一時点の像でない**（別々の SELECT）。接続の段（6b-3③）は、claim 後に読み直した判定が、`strip` の集合まで同じでなければ中断へ戻す。
+- 残る制限：複数の SELECT は一時点の DB 像を保証しない。claim 後から loop の初回送信までの変化は、既存の step／digest の再照合と、送信前の再照合の範囲を超えて確かめない。
+- 順番：6b-3①（純関数、#1560）→ **6b-3②（この読み口。呼び手なし）** → 6b-3③（claim への接続。利用者に見える段なので、出す前に統合へ知らせる）。
+
+### DR-A3R-15 ゴミ箱に入った hidden の項目は止める（2026-12-07、統合の技術判断）
+
+- 事実：露出した Codex 項目が削除されると、現在値の読み（DR-A3R-14）では「見つからない」になり、`judgeResume` は tool の結果を外すだけで、注入は `continue` になる（DR-A3-6「消えた source は外す」）。DR-A3-6 が hidden で止める理由に挙げる「結果を外しても assistant の文に内容が写っている」は、項目がゴミ箱にあっても当てはまる。
+- 決定：**露出した項目が `codex_entries` に無く、ゴミ箱（`trash_items`、`sub_kind='codex-entry'`、`payload.originalId`）で隠されていれば `blocked_hidden`。** ゴミ箱にも無い（完全に消えた）項目は今のまま（tool の結果は外し、注入は続ける）。消える前に hidden だったかを確かめる手段が無いため。
+- 隠されているとする条件（同じ項目の行のどれか 1 つでも当てはまれば止める）：基本の `contextMode` が欠落・非文字列・`hidden`・未知の値／`phasesUnreadable` があって `false` でない（復元と同じ条件）／Phase の上書きのどれかが `hidden` か未知の値／`phases` の形が不正。ゴミ箱の項目は適用中の Phase を解決できないので、露出時の `released` にかかわらず止める（止める側に倒す）。
+- 信頼境界（DR-A3R-14 の追加の読み）：読むのは見つからない露出の項目がある時だけ。`project_id` と `sub_kind` で絞り、DB の外へ出すのは元の項目 ID と、基本の mode・`phasesUnreadable` の有無・Phase の上書きの mode だけ（32 byte を超える値は未知の値に置き換える）。本文・要約・名前・プレビューは取り出さない。壊れた JSON の行は照合できないので無視する。
+- **画面の削除は必ずゴミ箱を通るわけではない**（2026-12-07 の静的な調査）。次の場合は行が無く、tool の結果は外し、注入は続ける。旗を開ける前に利用者へ見せる「残る制限」の候補にする。
+  - 概要と本文が空で、付箋も Phase も無い項目（名前や hidden の指定だけでは保存されない）。
+  - AI の道具・MCP・削除の IPC の直接の呼び出し、作成の Undo／削除の Redo、取り込み失敗の後始末、スナップショットの復元。
+  - ゴミ箱への書き込みは削除とは別の取引（通常 1.5 秒後）で、失敗・停止中・キャプチャ OFF なら行ができない。
+  - 完全削除・期限切れの掃除（既定 60 日、10,500 件超）の後。ゴミ箱からの復元は新しい ID になり、元の ID の行は消える。
+- 残る制限：画面の削除の Undo や再削除で同じ項目の古い行が残ると、後で隠すのをやめた項目でも止まることがある（止める側）。同じキーが重複する `payload`（画面は作らない。保存の IPC へ直接書いた時だけ）は、SQLite が最初の値を読むので、後の値を使う復元の判定と食い違うことがある。

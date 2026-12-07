@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   createTurnControl,
@@ -84,8 +84,27 @@ describe("turn coordinator", () => {
     expect(turn.aborted).toBe(true);
     expect(turn.abortController.signal.aborted).toBe(true);
     expect(turn.phase).toBe("aborted");
+    expect(turn.stopReason).toBeUndefined();
+    expect(turn.stopCause).toBeUndefined();
     expect(coordinator.isCurrent(turn)).toBe(true);
     expect(coordinator.release(turn)).toBe(true);
     expect(coordinator.current()).toBeNull();
+  });
+
+  it("承認満了の理由を中断の通知より先に立て、停止原因は付けない", () => {
+    const coordinator = createTurnCoordinator();
+    const turn = control();
+    coordinator.claim(turn);
+    const onAbort = vi.fn();
+    turn.abortController.signal.addEventListener("abort", () =>
+      onAbort(turn.stopReason, turn.stopCause),
+    );
+    expect(coordinator.abort(turn, "approval_timeout")).toBe(true);
+    expect(onAbort).toHaveBeenCalledExactlyOnceWith(
+      "approval_timeout",
+      undefined,
+    );
+    expect(turn.stopReason).toBe("approval_timeout");
+    expect(turn.stopCause).toBeUndefined();
   });
 });

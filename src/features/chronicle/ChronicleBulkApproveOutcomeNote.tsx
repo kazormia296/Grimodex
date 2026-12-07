@@ -18,7 +18,6 @@ export function ChronicleBulkApproveOutcomeNote({
   outcome,
 }: ChronicleBulkApproveOutcomeNoteProps) {
   const { t } = useTranslation();
-  const notApproved = outcome.skipped.length + outcome.failed.length;
   const reasonCounts = new Map<string, number>();
   for (const item of outcome.skipped) {
     for (const code of new Set(item.reasons)) {
@@ -27,13 +26,6 @@ export function ChronicleBulkApproveOutcomeNote({
       );
       reasonCounts.set(text, (reasonCounts.get(text) ?? 0) + 1);
     }
-  }
-  if (outcome.failed.length > 0) {
-    const text = t(
-      "chronicle.extract.bulkReason.failed",
-      "保存でエラーになりました",
-    );
-    reasonCounts.set(text, outcome.failed.length);
   }
   const mainReasons = [...reasonCounts.entries()]
     .sort((left, right) => right[1] - left[1])
@@ -51,14 +43,22 @@ export function ChronicleBulkApproveOutcomeNote({
           "{{count}} 件を承認しました。",
           { count: outcome.approved },
         )}
-        {notApproved > 0
-          ? ` ${t(
-              "chronicle.extract.bulkResultSkipped",
-              "{{count}} 件は飛ばしました（{{reasons}}）。",
-              { count: notApproved, reasons: mainReasons.join("、") },
-            )}`
-          : ""}
       </p>
+      {outcome.skipped.length > 0 && (
+        <p>
+          {t("chronicle.actionResult.batch.approvalSkipped", {
+            count: outcome.skipped.length,
+          })}
+          {mainReasons.length > 0 && ` (${mainReasons.join(", ")})`}
+        </p>
+      )}
+      {outcome.failed.length > 0 && (
+        <p>
+          {t("chronicle.actionResult.batch.approvalFailed", {
+            count: outcome.failed.length,
+          })}
+        </p>
+      )}
       <p>
         {t(
           "chronicle.extract.bulkResultRemaining",

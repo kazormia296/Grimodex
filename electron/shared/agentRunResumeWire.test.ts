@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  AGENT_RUN_LEDGER_MAX_ENTRIES,
+  AGENT_RUN_START_LIMIT_CEILINGS,
+} from "./agentRunLimits.js";
+import {
   isAgentRunResumeResponse,
   parseAgentRunResumeRequest,
+  type AgentRunFixedTexts,
+  type AgentRunResumeBatch,
 } from "./agentRunResumeWire.js";
 
 const scope = {
@@ -111,6 +117,197 @@ it("読み取りの operationId と再開以外の requestId を拒む", () => {
   ).toBeUndefined();
 });
 
+it("再開の入力では resumeKind を拒む", () => {
+  expect(
+    parseAgentRunResumeRequest("agent_run_resume", {
+      ...resume,
+      resumeKind: "batch_resume",
+    }),
+  ).toBeUndefined();
+});
+
+describe("再開の fixedTexts", () => {
+  const fixedTexts = {
+    alreadyExecuted: "実行済み",
+    executionFailed: "実行失敗",
+    rejected: "拒否",
+    notExecuted: "未実行",
+    staleResult: "古い結果",
+  } satisfies AgentRunFixedTexts;
+  const command = "agent_run_resume";
+  const parse = (value: unknown) =>
+    parseAgentRunResumeRequest(command, { ...resume, fixedTexts: value });
+
+  it("5 キーの訳文を入力を書き換えずに読み取る", () => {
+    const input = Object.freeze({
+      ...resume,
+      fixedTexts: Object.freeze({ ...fixedTexts }),
+    });
+    const parsed = parseAgentRunResumeRequest(command, input);
+    expect(parsed).toEqual({ ...resume, fixedTexts });
+    expect(input).toEqual({ ...resume, fixedTexts });
+    expect(parsed?.fixedTexts).not.toBe(input.fixedTexts);
+    expect(parse({ __proto__: null, ...fixedTexts })).toEqual({
+      ...resume,
+      fixedTexts,
+    });
+  });
+
+  it("省略と undefined では従来の要求を返す", () => {
+    expect(parseAgentRunResumeRequest(command, resume)).toStrictEqual(
+      parse(undefined),
+    );
+    expect(parse(undefined)).toEqual(resume);
+    expect(parse(undefined)).not.toHaveProperty("fixedTexts");
+  });
+
+  it.each([
+    ["単 byte", "x".repeat(1_024)],
+    ["多 byte", "あ".repeat(341) + "x"],
+  ])("UTF-8 の上限を適用する（%s）", (_name, boundary) => {
+    const texts = { ...fixedTexts, staleResult: boundary };
+    expect(parse(texts)).toEqual({ ...resume, fixedTexts: texts });
+    expect(parse({ ...texts, staleResult: boundary + "x" })).toBeUndefined();
+  });
+
+  it.each(Object.keys(fixedTexts))("%s の欠落や不正な値を拒む", (key) => {
+    const missing: Record<string, unknown> = { ...fixedTexts };
+    delete missing[key];
+    expect(parse(missing)).toBeUndefined();
+    expect(parse({ ...missing, extra: "余分" })).toBeUndefined();
+    for (const value of ["", 1, null, undefined, ["訳文"]]) {
+      expect(parse({ ...fixedTexts, [key]: value })).toBeUndefined();
+    }
+  });
+
+  it.each([
+    ["余分なキー", { ...fixedTexts, extra: "余分" }],
+    ["symbol キー", { ...fixedTexts, [Symbol("extra")]: "余分" }],
+    [
+      "列挙できない余分なキー",
+      Object.defineProperty({ ...fixedTexts }, "extra", { value: "余分" }),
+    ],
+    ["独自の prototype", { __proto__: {}, ...fixedTexts }],
+    ["配列", Object.assign([], fixedTexts)],
+    ["null", null],
+  ])("%s を拒む", (_name, value) => {
+    expect(parse(value)).toBeUndefined();
+  });
+
+  it("fixedTexts とその訳文の getter を呼ばずに拒む", () => {
+    const readTexts = vi.fn(() => fixedTexts);
+    const readText = vi.fn(() => fixedTexts.rejected);
+    expect(
+      parseAgentRunResumeRequest(
+        command,
+        Object.defineProperty({ ...resume }, "fixedTexts", { get: readTexts }),
+      ),
+    ).toBeUndefined();
+    expect(
+      parse(
+        Object.defineProperty({ ...fixedTexts }, "rejected", { get: readText }),
+      ),
+    ).toBeUndefined();
+    expect(readTexts).not.toHaveBeenCalled();
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["agent_run_interrupted_status", scope],
+    ["agent_run_interrupted_content", target],
+    ["agent_run_close_after_preserve", operation],
+  ] as const)("%s では fixedTexts を拒む", (other, request) => {
+    for (const value of [fixedTexts, undefined]) {
+      expect(
+        parseAgentRunResumeRequest(other, { ...request, fixedTexts: value }),
+      ).toBeUndefined();
+    }
+  });
+});
+
+describe("中断状態の resumeKind", () => {
+  const status = {
+    status: "found",
+    runId: "run",
+    version: 0,
+    runStatus: "interrupted",
+    phase: "resumable",
+    waitingFor: null,
+    resumable: true,
+    contentAvailable: true,
+    savedPendingDiscard: false,
+    userMessageComplete: false,
+    reason: null,
+  };
+  const notResumable = { phase: "not_resumable", resumable: false };
+
+  it.each([
+    ["応答前", { resumeKind: "before_response" }, true],
+    [
+      "応答前・承認待ち",
+      { resumeKind: "before_response", waitingFor: "approval" },
+      false,
+    ],
+    [
+      "応答前・本文なし",
+      { resumeKind: "before_response", contentAvailable: false },
+      false,
+    ],
+    ["バッチ再開", { resumeKind: "batch_resume" }, true],
+    [
+      "バッチ再開・承認待ち",
+      { resumeKind: "batch_resume", waitingFor: "approval" },
+      true,
+    ],
+    [
+      "バッチ再開・質問待ち",
+      { resumeKind: "batch_resume", waitingFor: "user_question" },
+      false,
+    ],
+    [
+      "バッチ再開・本文なし",
+      { resumeKind: "batch_resume", contentAvailable: false },
+      false,
+    ],
+    ["再開不可", { ...notResumable, resumeKind: null }, true],
+    [
+      "再開不可・承認待ち",
+      { ...notResumable, resumeKind: null, waitingFor: "approval" },
+      true,
+    ],
+    [
+      "再開不可・質問待ち",
+      { ...notResumable, resumeKind: null, waitingFor: "user_question" },
+      true,
+    ],
+    [
+      "再開不可・応答前",
+      { ...notResumable, resumeKind: "before_response" },
+      false,
+    ],
+    [
+      "再開不可・バッチ再開",
+      { ...notResumable, resumeKind: "batch_resume" },
+      false,
+    ],
+    ["再開可能なのに null", { resumeKind: null }, false],
+    [
+      "resumable と phase が不一致",
+      { resumable: false, resumeKind: "before_response" },
+      false,
+    ],
+    ["resumeKind が欠落", {}, false],
+    ["resumeKind が未知の語", { resumeKind: "unknown" }, false],
+  ] as const)("%s", (_name, fields, accepted) => {
+    expect(
+      isAgentRunResumeResponse("agent_run_interrupted_status", {
+        ...status,
+        ...fields,
+      }),
+    ).toBe(accepted);
+  });
+});
+
 it("履歴切断の対象 ID は close に限って省略または有効な文字列を受け付ける", () => {
   const command = "agent_run_close_after_preserve";
   const input = { ...operation, historyCutMessageId: "x".repeat(512) };
@@ -203,4 +400,238 @@ it("再開応答には閉じた理由語と、起点・turn の引数だけを�
       bundle: { ...bundle, turn: { ...bundle.turn, endpoint: "内部の URL" } },
     }),
   ).toBe(false);
+});
+
+describe("claimed の保存済み batch", () => {
+  const ref = { id: "message", createdAt: "2026-12-04T00:00:00.000Z" };
+  const bundle = {
+    userMessage: { ...ref, content: "作者の依頼", mentionedSceneIds: [] },
+    assistantMessage: ref,
+    turn: {
+      activeSceneId: null,
+      effectiveSceneId: null,
+      mentionedSceneIds: [],
+      mentionedCodexIds: [],
+      commandInstruction: null,
+    },
+  };
+  const valid = (bundle: unknown) =>
+    isAgentRunResumeResponse("agent_run_resume", {
+      status: "claimed",
+      runId: "run",
+      version: 2,
+      bundle,
+    });
+  const batch: AgentRunResumeBatch = {
+    turns: [],
+    counters: {
+      totalCalls: 0,
+      userQuestionCalls: 0,
+      totalTokens: 0,
+      limitMessageInserted: false,
+      limitReason: null,
+      research: { callCount: 0 },
+      uiOperations: { attempts: 0 },
+      ir: { calls: 0, chars: 0 },
+      tokensIn: null,
+      tokensOut: null,
+      cost: null,
+    },
+    phase: "awaiting_response",
+    savedLimits: { tokenBudget: 1, maxToolCalls: 1, maxUserQuestions: 1 },
+  };
+  const thinking = { thinking: "考え", signature: "署名" };
+  const tool = { id: "call-1", name: "search", input: { query: ["名前"] } };
+  const result = {
+    toolUseId: tool.id,
+    content: "本文",
+    isError: false,
+    summary: "概要",
+    tokensUsed: 0,
+  };
+  const turn = {
+    executionId: "response-1",
+    text: "",
+    thinkingBlocks: [thinking],
+    toolUses: [tool],
+    results: [result],
+  };
+  const withTurn = (turn: unknown) => ({ ...batch, turns: [turn] });
+
+  it("最小の batch と複数の turn・思考・結果を持つ batch を受理する", () => {
+    expect(valid({ ...bundle, batch })).toBe(true);
+    const second = { ...tool, id: "call-2" };
+    const third = { ...tool, id: "call-3" };
+    expect(
+      valid({
+        ...bundle,
+        batch: {
+          ...batch,
+          turns: [
+            {
+              ...turn,
+              thinkingBlocks: [thinking, { ...thinking, signature: "署名2" }],
+              toolUses: [tool, second],
+              results: [
+                result,
+                { ...result, toolUseId: second.id, tokensUsed: 2 },
+              ],
+            },
+            { ...turn, toolUses: [third], results: [] },
+          ],
+          phase: "batch",
+          savedLimits: AGENT_RUN_START_LIMIT_CEILINGS,
+        },
+      }),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["batch 付き bundle の未知キー", { ...bundle, batch, extra: true }],
+    ["bundle の必須キー欠落", { batch }],
+    ["null の batch", { ...bundle, batch: null }],
+    ["undefined の batch", { ...bundle, batch: undefined }],
+  ])("%s を拒否する", (_label, candidate) => {
+    expect(valid(candidate)).toBe(false);
+  });
+
+  it.each([
+    ["batch の未知キー", { ...batch, extra: true }],
+    ["turn の未知キー", withTurn({ ...turn, extra: true })],
+    ["turn の executionId 欠け", withTurn({ ...turn, executionId: undefined })],
+    ["turn の executionId が空", withTurn({ ...turn, executionId: "" })],
+    [
+      "turn の executionId が文字列でない",
+      withTurn({ ...turn, executionId: 1 }),
+    ],
+    [
+      "thinking の未知キー",
+      withTurn({ ...turn, thinkingBlocks: [{ ...thinking, extra: true }] }),
+    ],
+    [
+      "toolUse の未知キー",
+      withTurn({ ...turn, toolUses: [{ ...tool, extra: true }] }),
+    ],
+    [
+      "result の未知キー",
+      withTurn({ ...turn, results: [{ ...result, extra: true }] }),
+    ],
+    [
+      "counters の未知キー",
+      { ...batch, counters: { ...batch.counters, extra: true } },
+    ],
+    [
+      "savedLimits の未知キー",
+      { ...batch, savedLimits: { ...batch.savedLimits, extra: true } },
+    ],
+    [
+      "空の署名",
+      withTurn({ ...turn, thinkingBlocks: [{ ...thinking, signature: "" }] }),
+    ],
+    ["空の toolUse ID", withTurn({ ...turn, toolUses: [{ ...tool, id: "" }] })],
+    [
+      "空の toolUse 名",
+      withTurn({ ...turn, toolUses: [{ ...tool, name: "" }] }),
+    ],
+    [
+      "不正な counters の入れ子",
+      {
+        ...batch,
+        counters: {
+          ...batch.counters,
+          ir: { ...batch.counters.ir, extra: true },
+        },
+      },
+    ],
+    [
+      "counters の負数",
+      { ...batch, counters: { ...batch.counters, totalTokens: -1 } },
+    ],
+    ["counters の欠落", { ...batch, counters: { totalCalls: 0 } }],
+    [
+      "counters の型違い",
+      { ...batch, counters: { ...batch.counters, totalCalls: "0" } },
+    ],
+    ["配列以外の turns", { ...batch, turns: {} }],
+    ["穴のある配列", { ...batch, turns: Array<unknown>(1) }],
+  ])("%s を拒否する", (_label, candidate) => {
+    expect(valid({ ...bundle, batch: candidate })).toBe(false);
+  });
+
+  it.each(["basis", "exposure", "contentOmitted"])(
+    "result に %s がある batch を拒否する",
+    (key) => {
+      const candidate = withTurn({
+        ...turn,
+        results: [{ ...result, [key]: [] }],
+      });
+      expect(valid({ ...bundle, batch: candidate })).toBe(false);
+    },
+  );
+
+  it.each([[[]], [null], [42]])(
+    "toolUses の input が %j の batch を拒否する",
+    (input) => {
+      const candidate = withTurn({ ...turn, toolUses: [{ ...tool, input }] });
+      expect(valid({ ...bundle, batch: candidate })).toBe(false);
+    },
+  );
+
+  it.each(["question", "terminal", "unknown"])(
+    "phase が %s の batch を拒否する",
+    (phase) => {
+      expect(valid({ ...bundle, batch: { ...batch, phase } })).toBe(false);
+    },
+  );
+
+  it.each(Object.entries(AGENT_RUN_START_LIMIT_CEILINGS))(
+    "savedLimits の %s の上限超過・0・非整数を拒否する",
+    (key, ceiling) => {
+      for (const value of [ceiling + 1, 0, 0.5]) {
+        const savedLimits = { ...batch.savedLimits, [key]: value };
+        expect(valid({ ...bundle, batch: { ...batch, savedLimits } })).toBe(
+          false,
+        );
+      }
+    },
+  );
+
+  it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
+    "tokensUsed が %s の batch を拒否する",
+    (tokensUsed) => {
+      const candidate = withTurn({
+        ...turn,
+        results: [{ ...result, tokensUsed }],
+      });
+      expect(valid({ ...bundle, batch: candidate })).toBe(false);
+    },
+  );
+
+  it("turns と各 turn の toolUses は台帳の件数上限まで受理する", () => {
+    const turns = Array.from({ length: AGENT_RUN_LEDGER_MAX_ENTRIES }, () => ({
+      ...turn,
+      toolUses: [],
+      results: [],
+    }));
+    const toolUses = Array.from(
+      { length: AGENT_RUN_LEDGER_MAX_ENTRIES },
+      (_, index) => ({
+        ...tool,
+        id: `call-${index + 1}`,
+      }),
+    );
+    expect(valid({ ...bundle, batch: { ...batch, turns } })).toBe(true);
+    expect(valid({ ...bundle, batch: withTurn({ ...turn, toolUses }) })).toBe(
+      true,
+    );
+    expect(
+      valid({ ...bundle, batch: { ...batch, turns: [...turns, turn] } }),
+    ).toBe(false);
+    expect(
+      valid({
+        ...bundle,
+        batch: withTurn({ ...turn, toolUses: [...toolUses, tool] }),
+      }),
+    ).toBe(false);
+  });
 });

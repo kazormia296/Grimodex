@@ -866,6 +866,8 @@ pub struct TurnPersistence {
     pub user_message_complete: bool,
     pub assistant_message_complete: bool,
     pub assistant_content_present: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub assistant_partial: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_cut_allowed: Option<bool>,
 }
@@ -879,16 +881,25 @@ pub fn read_turn_persistence(
         Ok(conn.query_row(
             "WITH scoped_session AS (
                  SELECT id FROM chat_sessions WHERE project_id=?1 AND id=?2
+             ), scoped_assistant AS (
+                 SELECT m.content, m.metadata,
+                        CASE WHEN json_valid(m.metadata) THEN COALESCE(
+                            json_extract(m.metadata,'$.stop_reason') = 'approval_timeout'
+                            OR json_extract(m.metadata,'$.resuming') = 1, 0
+                        ) ELSE 0 END AS partial
+                 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
+                 WHERE m.id=?4 AND m.role='assistant'
              )
              SELECT EXISTS(
                  SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
                  WHERE m.id=?3 AND m.role='user'
              ), EXISTS(
-                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
-                 WHERE m.id=?4 AND m.role='assistant' AND (m.content<>'' OR m.metadata IS NOT NULL)
+                 SELECT 1 FROM scoped_assistant
+                 WHERE (content<>'' OR metadata IS NOT NULL) AND NOT partial
              ), EXISTS(
-                 SELECT 1 FROM chat_messages m JOIN scoped_session s ON s.id=m.session_id
-                 WHERE m.id=?4 AND m.role='assistant' AND m.content<>''
+                 SELECT 1 FROM scoped_assistant WHERE content<>''
+             ), EXISTS(
+                 SELECT 1 FROM scoped_assistant WHERE partial
              ), CASE WHEN ?5 IS NOT NULL THEN EXISTS(
                  SELECT 1 FROM chat_messages cut
                  JOIN (
@@ -920,10 +931,88 @@ pub fn read_turn_persistence(
                     user_message_complete: row.get(0)?,
                     assistant_message_complete: row.get(1)?,
                     assistant_content_present: row.get(2)?,
-                    history_cut_allowed: row.get(3)?,
+                    assistant_partial: row.get(3)?,
+                    history_cut_allowed: row.get(4)?,
                 })
             },
         )?)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunInteractionsRequest {
+    project_id: String,
+    chat_session_id: String,
+    run_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInteraction {
+    interaction_id: String,
+    tool_call_id: String,
+    kind: String,
+    status: String,
+    resolution: Option<String>,
+    version: i64,
+}
+
+const MAX_RUN_INTERACTIONS: usize = 256;
+
+pub fn read_run_interactions(
+    db: &Database,
+    request: RunInteractionsRequest,
+) -> Result<Vec<RunInteraction>> {
+    let ids = [
+        &request.project_id,
+        &request.chat_session_id,
+        &request.run_id,
+    ];
+    ensure!(
+        ids.into_iter()
+            .all(|id| !id.is_empty() && id.trim() == id.as_str()),
+        "AGENT_RUN_INTERACTION_SCOPE_INVALID"
+    );
+    db.with_conn(|conn| {
+        // user_question の resolution は回答本文。空文字は消去済みの値。
+        let mut stmt = conn.prepare(
+            "SELECT i.interaction_id,i.tool_call_id,i.kind,i.status,
+                    CASE WHEN i.kind='approval' THEN NULLIF(i.resolution,'') END,i.version
+               FROM agent_runs r LEFT JOIN agent_run_interactions i ON i.run_id=r.run_id
+              WHERE r.project_id=?1 AND r.chat_session_id=?2 AND r.run_id=?3
+              ORDER BY i.interaction_id LIMIT ?4",
+        )?;
+        let mut rows = stmt.query(params![
+            request.project_id,
+            request.chat_session_id,
+            request.run_id,
+            (MAX_RUN_INTERACTIONS + 1) as i64,
+        ])?;
+        let mut row = rows.next()?.context("AGENT_RUN_NOT_FOUND")?;
+        let mut interactions = Vec::new();
+        while let Some(interaction_id) = row.get::<_, Option<String>>(0)? {
+            ensure!(
+                interactions.len() < MAX_RUN_INTERACTIONS,
+                "AGENT_RUN_INTERACTION_LIMIT"
+            );
+            let resolution: Option<String> = row.get(4)?;
+            ensure!(
+                matches!(resolution.as_deref(), None | Some("approved" | "rejected")),
+                "AGENT_RUN_INTERACTION_RESOLUTION_INVALID"
+            );
+            interactions.push(RunInteraction {
+                interaction_id,
+                tool_call_id: row.get(1)?,
+                kind: row.get(2)?,
+                status: row.get(3)?,
+                resolution,
+                version: row.get(5)?,
+            });
+            let Some(next) = rows.next()? else { break };
+            row = next;
+        }
+        Ok(interactions)
     })
 }
 

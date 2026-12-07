@@ -50,12 +50,12 @@ jobs:
       # 取得先はこの定数だけ。redirect は辿らない（curl に -L を付けない）。
       MODELS_DEV_URL: https://models.dev/api.json
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       # .ts の検証 module は Node 22.18 以降の型の除去で直接 import する。依存の install は要らない。
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -129,17 +129,17 @@ jobs:
       MODEL_REGISTRY_CONFIGURED: ${{ vars.MODEL_REGISTRY_CONFIGURED }}
     steps:
       # 検証 module は master の版を使う。artifact の中の script は実行しない。
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: master
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
       - name: Download the candidate snapshot
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: model-capabilities-candidate-${{ github.run_id }}
           path: ${{ runner.temp }}/candidate
@@ -181,7 +181,7 @@ jobs:
       - name: Create the GitHub App token
         id: app-token
         if: ${{ env.APP_SECRETS_CONFIGURED == 'true' }}
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.MODEL_REGISTRY_APP_CLIENT_ID }}
           private-key: ${{ secrets.MODEL_REGISTRY_APP_PRIVATE_KEY }}

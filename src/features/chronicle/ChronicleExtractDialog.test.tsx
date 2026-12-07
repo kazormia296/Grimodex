@@ -20,9 +20,7 @@ const extractionMocks = vi.hoisted(() => ({
   startChronicleExtraction: vi.fn(),
   resumeChronicleExtraction: vi.fn(),
   applyChronicleExtractionReview: vi.fn(),
-  abandonChroniclePartialReview: vi.fn(),
   restoreChronicleExtractionReview: vi.fn().mockResolvedValue(null),
-  refreshChronicleRedecideState: vi.fn().mockResolvedValue(true),
 }));
 vi.mock("./extractEventsApi", () => extractionMocks);
 
@@ -50,9 +48,24 @@ vi.mock(
 );
 
 const sameSceneMocks = vi.hoisted(() => ({ read: vi.fn() }));
+const refreshChronicleReview = vi.hoisted(() =>
+  vi.fn().mockResolvedValue("applied"),
+);
+const approveMock = vi.hoisted(() => vi.fn());
+const retryApply = vi.hoisted(() => vi.fn());
+const readOrder = vi.hoisted(() => vi.fn());
+vi.mock("./extraction/chronicleProposalActions", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("./extraction/chronicleProposalActions")
+  >()),
+  approveAndApplyChronicleProposal: approveMock,
+  retryChronicleProposalApply: retryApply,
+  getChronicleProposalApplyOrder: readOrder,
+}));
 vi.mock("./chronicleExtractionApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./chronicleExtractionApi")>()),
   hasApprovedUnappliedProposalForScene: sameSceneMocks.read,
+  refreshChronicleReview,
 }));
 
 const toastMocks = vi.hoisted(() => ({
@@ -63,6 +76,7 @@ const toastMocks = vi.hoisted(() => ({
 vi.mock("sonner", () => ({ toast: toastMocks }));
 
 import { ChronicleExtractDialog } from "./ChronicleExtractDialog";
+import type { ChronicleProposalActionRef } from "./extraction/chronicleProposalActions";
 import { chronicleCurrentSceneOptionValue } from "./chronicleExtractScene";
 import { SceneBodyLengthError } from "@/application/narrative-extraction/sceneBodyLength";
 import type { ChronicleScope } from "./chronicleScope";
@@ -312,7 +326,6 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     });
     extractionMocks.resumeChronicleExtraction.mockReset();
     extractionMocks.applyChronicleExtractionReview.mockResolvedValue(1);
-    extractionMocks.abandonChroniclePartialReview.mockReset();
     extractionMocks.restoreChronicleExtractionReview.mockResolvedValue(null);
   });
 
@@ -336,355 +349,289 @@ describe("ChronicleExtractDialog run-path cutover", () => {
     expect(onShowRemovedApprovals).toHaveBeenCalledTimes(1);
   });
 
-  it("分析時に固定したProjectへ取り込み、現在Projectを取り直さない", async () => {
+  it("keeps the dialog, run, selection and active draft after another card is imported", async () => {
+    seedProjection({ status: "unreviewed" });
+    const store = useChronicleExtractionStore.getState();
+    const current = store.projection!;
+    const other = {
+      ...current.proposals[0]!,
+      proposalId: "proposal-other",
+      revisionId: "rev-other",
+      displayTitle: "別の提案",
+    };
+    store.setProjection({
+      ...current,
+      proposals: [...current.proposals, other],
+    });
+    store.selectProposal(other.proposalId);
     const onOpenChange = vi.fn();
+    const onImported = vi.fn();
+    const ref = {
+      runId: current.runId,
+      projectId: current.projectId,
+      proposalSetId: current.proposalSetId,
+      proposalId: current.proposals[0]!.proposalId,
+      revisionId: current.proposals[0]!.revisionId,
+    };
+    approveMock.mockResolvedValueOnce({
+      kind: "applied",
+      ref,
+      commitId: "commit-a",
+      applied: true,
+    });
     render(
       <ChronicleExtractDialog
         open
         scope={SCOPE_A}
-        isActive
         onOpenChange={onOpenChange}
+        onImported={onImported}
       />,
     );
-
-    await analyze();
-    expect(await screen.findByText("抽出候補")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "取り込む" }));
-
     await waitFor(() =>
-      expect(
-        extractionMocks.applyChronicleExtractionReview,
-      ).toHaveBeenCalledWith(
-        expect.objectContaining({
-          projectId: "project-a",
-        }),
-      ),
+      expect(refreshChronicleReview).toHaveBeenCalledTimes(1),
     );
-    expect(toastMocks.success).toHaveBeenCalled();
-    expect(onOpenChange).toHaveBeenCalledWith(false);
-  });
-
-  it("未判断Proposalが残る間は部分Applyを開始しない", async () => {
-    seedProjection();
-    const current = useChronicleExtractionStore.getState().projection;
-    if (!current) throw new Error("expected seeded projection");
-    const approved = current.proposals[0];
-    if (!approved) throw new Error("expected seeded proposal");
-    useChronicleExtractionStore.getState().setProjection({
-      ...current,
-      proposals: [
-        approved,
+    refreshChronicleReview.mockImplementationOnce(async () => {
+      const state = useChronicleExtractionStore.getState();
+      const row = current.proposals[0]!;
+      state.applyNativeReviewRows(current, [
         {
-          ...approved,
-          proposalId: "proposal-2",
-          revisionId: "rev-2",
-          proposalKey: "key-2",
-          status: "unreviewed",
-          displayTitle: "未判断候補",
-          payload: approved.payload
-            ? {
-                ...approved.payload,
-                eventId: "event-2",
-                title: "未判断候補",
-              }
-            : null,
+          proposalId: row.proposalId,
+          bulkApproval: null,
+          sync: {
+            revisionId: row.revisionId!,
+            payload: row.payload!,
+            status: "approved",
+            application: {
+              commitId: "commit-a",
+              revisionId: row.revisionId!,
+              applicationKind: "normal",
+              appliedEntityKind: "chronicle-event",
+              appliedEntityId: "event-1",
+              createdAt: "2026-12-06T00:00:00Z",
+              compensatesApplicationId: null,
+            },
+            reconciliationEnvelopeDigest: null,
+            reconciliationEnvelopeSchemaVersion: null,
+            match: row.match,
+            redecide: null,
+            probableDuplicateChoice: null,
+          },
         },
-      ],
+      ]);
+      return "applied";
     });
-
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={vi.fn()}
-      />,
+    const draft = screen.getByTestId("chronicle-proposal-title-input");
+    fireEvent.change(draft, { target: { value: "編集中の題" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "承認" })[0]!);
+    expect(await screen.findByText("年表に取り込みました")).toBeVisible();
+    expect(onImported).toHaveBeenCalledTimes(1);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(useChronicleExtractionStore.getState().projection?.runId).toBe(
+      current.runId,
     );
-
-    const importButton = screen.getByRole("button", { name: "取り込む" });
-    expect(importButton).toBeDisabled();
-    fireEvent.click(importButton);
-    expect(
-      extractionMocks.applyChronicleExtractionReview,
-    ).not.toHaveBeenCalled();
-
-    act(() => {
-      useChronicleExtractionStore
-        .getState()
-        .updateProposalStatus("proposal-2", "rejected");
-    });
-    expect(importButton).toBeEnabled();
-    fireEvent.click(importButton);
-    await waitFor(() =>
-      expect(
-        extractionMocks.applyChronicleExtractionReview,
-      ).toHaveBeenCalledWith(
-        expect.objectContaining({
-          projectId: "project-a",
-          proposals: expect.arrayContaining([
-            expect.objectContaining({
-              proposalId: "proposal-1",
-              status: "approved",
-            }),
-            expect.objectContaining({
-              proposalId: "proposal-2",
-              status: "rejected",
-            }),
-          ]),
-        }),
-      ),
+    expect(useChronicleExtractionStore.getState().selectedProposalId).toBe(
+      other.proposalId,
+    );
+    expect(screen.getByTestId("chronicle-proposal-title-input")).toHaveValue(
+      "編集中の題",
     );
   });
 
-  it("部分Apply済みのcold restoreは再適用を禁止し再解析を案内する", () => {
+  const batchLabel = "承認済みをまとめて年表に入れる";
+  const batchButton = () => screen.getByRole("button", { name: batchLabel });
+
+  function seedBatch() {
     seedProjection();
-    const current = useChronicleExtractionStore.getState().projection;
-    if (!current) throw new Error("expected seeded projection");
-    const first = current.proposals[0];
-    if (!first?.revisionId) throw new Error("expected seeded revision");
+    const projection = useChronicleExtractionStore.getState().projection!;
+    const first = projection.proposals[0];
     useChronicleExtractionStore.getState().setProjection({
-      ...current,
+      ...projection,
       proposals: [
+        first,
+        { ...first, proposalId: "p2", revisionId: "r2", proposalKey: "k2" },
+        { ...first, proposalId: "p3", revisionId: "r3", proposalKey: "k3" },
+        { ...first, proposalId: "waiting", status: "unreviewed" },
         {
           ...first,
+          proposalId: "imported",
           application: {
-            commitId: "commit-partial",
-            revisionId: first.revisionId,
+            commitId: "commit-existing",
+            revisionId: first.revisionId!,
             appliedEntityKind: "chronicle-event",
-            appliedEntityId: "event-1",
+            appliedEntityId: "event-existing",
             createdAt: "2026-08-26T00:00:00.000Z",
             applicationKind: "normal",
             compensatesApplicationId: null,
           },
         },
-        {
-          ...first,
-          proposalId: "proposal-2",
-          revisionId: "rev-2",
-          proposalKey: "key-2",
-          status: "unreviewed",
-          displayTitle: "未適用候補",
-          payload: first.payload
-            ? {
-                ...first.payload,
-                eventId: "event-2",
-                title: "未適用候補",
-              }
-            : null,
-          application: null,
-        },
       ],
     });
+    readOrder.mockResolvedValue({
+      createdAt: "2026-08-26",
+      proposalSetId: projection.proposalSetId,
+      indexByProposalId: new Map([
+        ["proposal-1", 0],
+        ["p2", 1],
+        ["p3", 2],
+      ]),
+    });
+    return projection;
+  }
 
+  function pendingApply() {
+    let resolve!: (result: unknown) => void;
+    const promise = new Promise((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  }
+
+  const applied = (ref: ChronicleProposalActionRef) => ({
+    kind: "applied",
+    ref,
+    commitId: "new-commit",
+    applied: true,
+  });
+  const renderBatch = (onImported = vi.fn()) =>
     render(
       <ChronicleExtractDialog
         open
         scope={SCOPE_A}
-        isActive
         onOpenChange={vi.fn()}
+        onImported={onImported}
       />,
     );
 
-    expect(
-      screen.getByTestId("chronicle-partial-apply-blocked"),
-    ).toHaveTextContent("一部取り込み済み");
-    expect(screen.getByText("取り込み済み（再適用しません）")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "取り込む" })).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "未適用の提案を破棄" }),
-    ).toBeEnabled();
+  it("shows no batch action with zero approved and unapplied proposals", () => {
+    seedProjection({ status: "unreviewed" });
+    renderBatch();
+    expect(screen.queryByRole("button", { name: batchLabel })).toBeNull();
   });
 
-  it("historical partialをdurableに破棄した後だけ新しい解析を許可する", async () => {
-    let releaseAbandon!: () => void;
-    const abandonGate = new Promise<void>((resolve) => {
-      releaseAbandon = resolve;
-    });
-    seedProjection();
-    const current = useChronicleExtractionStore.getState().projection;
-    if (!current) throw new Error("expected seeded projection");
-    const applied = current.proposals[0];
-    if (!applied?.revisionId) throw new Error("expected seeded revision");
-    useChronicleExtractionStore.getState().setProjection({
-      ...current,
-      proposals: [
-        {
-          ...applied,
-          application: {
-            commitId: "commit-partial",
-            revisionId: applied.revisionId,
-            appliedEntityKind: "chronicle-event",
-            appliedEntityId: "event-1",
-            createdAt: "2026-08-26T00:00:00.000Z",
-            applicationKind: "normal",
-            compensatesApplicationId: null,
-          },
-        },
-        {
-          ...applied,
-          proposalId: "proposal-2",
-          revisionId: "rev-2",
-          proposalKey: "key-2",
-          status: "unreviewed",
-          displayTitle: "未適用候補",
-          payload: applied.payload
-            ? {
-                ...applied.payload,
-                eventId: "event-2",
-                title: "未適用候補",
-              }
-            : null,
-          application: null,
-        },
-      ],
-    });
-    extractionMocks.abandonChroniclePartialReview.mockImplementationOnce(
-      async ({ runId, projectId }) => {
-        expect({ runId, projectId }).toEqual({
-          runId: "run-1",
-          projectId: "project-a",
-        });
-        await abandonGate;
-        useChronicleExtractionStore.getState().clearProjection();
-        return { runId, terminalizedProposalCount: 1 };
-      },
-    );
-
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={vi.fn()}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "未適用の提案を破棄" }));
-    await waitFor(() =>
-      expect(
-        extractionMocks.abandonChroniclePartialReview,
-      ).toHaveBeenCalledTimes(1),
-    );
-    expect(screen.getByRole("button", { name: "キャンセル" })).toBeDisabled();
-    expect(screen.getByRole("combobox")).toBeDisabled();
-    expect(extractionMocks.startChronicleExtraction).not.toHaveBeenCalled();
-
-    releaseAbandon();
-    await waitFor(() =>
-      expect(useChronicleExtractionStore.getState().projection).toBeNull(),
-    );
-    expect(extractionMocks.startChronicleExtraction).not.toHaveBeenCalled();
+  it("imports a partially settled Run serially, keeps the lock and continues after failure", async () => {
+    seedBatch();
+    const pending = pendingApply();
+    retryApply
+      .mockReset()
+      .mockReturnValueOnce(pending.promise)
+      .mockImplementation(applied);
+    const onImported = vi.fn();
+    renderBatch(onImported);
     expect(screen.queryByTestId("chronicle-partial-apply-blocked")).toBeNull();
-    expect(screen.getByRole("combobox")).toBeEnabled();
-
-    fireEvent.change(screen.getByRole("combobox"), {
-      target: { value: "folder-a" },
-    });
-    const analyzeButton = screen.getByRole("button", { name: "解析" });
-    expect(analyzeButton).toBeEnabled();
-    fireEvent.click(analyzeButton);
-    await waitFor(() =>
-      expect(extractionMocks.startChronicleExtraction).toHaveBeenCalledTimes(1),
-    );
-  });
-
-  it("Proposal判断の永続化中はApplyを開始しない", () => {
-    seedProjection();
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={vi.fn()}
-      />,
-    );
-    const importButton = screen.getByRole("button", { name: "取り込む" });
-    expect(importButton).toBeEnabled();
-
-    act(() => {
-      expect(
-        useChronicleExtractionStore.getState().tryBeginReviewMutation(),
-      ).toBe(true);
-    });
-    expect(importButton).toBeDisabled();
-    fireEvent.click(importButton);
     expect(
-      extractionMocks.applyChronicleExtractionReview,
-    ).not.toHaveBeenCalled();
+      screen.queryByRole("button", { name: "未適用の提案を破棄" }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "キャンセル" })).toBeEnabled();
+    expect(screen.getByText("取り込み済み（再適用しません）")).toBeTruthy();
 
     act(() => {
-      useChronicleExtractionStore.getState().endReviewMutation();
+      fireEvent.click(batchButton());
+      fireEvent.click(batchButton());
     });
-    expect(importButton).toBeEnabled();
-  });
-
-  it("Apply中は新しいProposal判断・編集を開始しない", async () => {
-    let resolveApply!: (count: number) => void;
-    extractionMocks.applyChronicleExtractionReview.mockReturnValueOnce(
-      new Promise<number>((resolve) => {
-        resolveApply = resolve;
+    await waitFor(() => expect(retryApply).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+      "1/3 件目",
+    );
+    expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(1);
+    for (const button of screen.getAllByRole("button", { name: "却下" })) {
+      expect(button).toBeDisabled();
+    }
+    expect(screen.getByDisplayValue("抽出候補")).toBeDisabled();
+    expect(useChronicleExtractionStore.getState().tryBeginApplyMutation()).toBe(
+      false,
+    );
+    await act(async () =>
+      pending.resolve({
+        kind: "failed",
+        ref: retryApply.mock.calls[0][0],
+        stage: "apply",
+        code: "TEST_FAILURE",
+        applied: false,
+        approvalRecorded: true,
+        retry: "apply-only",
+        evidenceChanged: false,
+        changedSceneIds: [],
       }),
     );
-    seedProjection();
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={vi.fn()}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "取り込む" }));
-    await waitFor(() =>
-      expect(
-        extractionMocks.applyChronicleExtractionReview,
-      ).toHaveBeenCalledTimes(1),
-    );
-
-    expect(useChronicleExtractionStore.getState().applyMutationInFlight).toBe(
-      true,
+    expect(retryApply.mock.calls.map(([ref]) => ref.proposalId)).toEqual([
+      "proposal-1",
+      "p2",
+      "p3",
+    ]);
+    expect(retryApply.mock.calls[0][0]).toMatchObject({
+      projectId: SCOPE_A.projectId,
+      runId: "run-1",
+    });
+    expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+      "2 件を年表に追加、1 件は取り込みに失敗",
     );
     expect(
-      useChronicleExtractionStore.getState().tryBeginReviewMutation(),
-    ).toBe(false);
-    expect(screen.getByRole("button", { name: "拒否" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "保留" })).toBeDisabled();
-    expect(screen.getByDisplayValue("抽出候補")).toBeDisabled();
-    expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(0);
-
-    await act(async () => {
-      resolveApply(1);
-      await Promise.resolve();
-    });
-    await waitFor(() =>
-      expect(useChronicleExtractionStore.getState().applyMutationInFlight).toBe(
-        false,
-      ),
-    );
-  });
-
-  it("候補表示後にProject authorityが変わるとimport直前に拒否する", async () => {
-    const onOpenChange = vi.fn();
-    render(
-      <ChronicleExtractDialog
-        open
-        scope={SCOPE_A}
-        isActive
-        onOpenChange={onOpenChange}
-      />,
-    );
-
-    await analyze();
-    expect(await screen.findByText("抽出候補")).toBeTruthy();
-    publishScope(SCOPE_B);
-    fireEvent.click(screen.getByRole("button", { name: "取り込む" }));
-
-    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      screen.getByText(/年表に入れられませんでした.*承認済み/),
+    ).toBeInTheDocument();
     expect(
       extractionMocks.applyChronicleExtractionReview,
     ).not.toHaveBeenCalled();
-    expect(toastMocks.success).not.toHaveBeenCalled();
+    expect(refreshChronicleReview).toHaveBeenCalledTimes(2);
+    expect(onImported).toHaveBeenCalledTimes(1);
+    expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(0);
+  });
+
+  it.each(["stop", "project", "run", "unmount"] as const)(
+    "stops between proposals on %s and keeps the lock until the first call settles",
+    async (stop) => {
+      const projection = seedBatch();
+      const pending = pendingApply();
+      retryApply.mockReset().mockReturnValueOnce(pending.promise);
+      const onImported = vi.fn();
+      const view = renderBatch(onImported);
+      fireEvent.click(batchButton());
+      await waitFor(() => expect(retryApply).toHaveBeenCalledTimes(1));
+
+      if (stop === "stop")
+        fireEvent.click(
+          screen.getByRole("button", { name: "次の件から止める" }),
+        );
+      if (stop === "project") act(() => publishScope(SCOPE_B));
+      if (stop === "run")
+        act(() => {
+          useChronicleExtractionStore
+            .getState()
+            .setProjection({ ...projection, runId: "run-2" });
+          useChronicleExtractionStore.getState().setProjection(projection);
+        });
+      if (stop === "unmount") view.unmount();
+      expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(
+        1,
+      );
+      await act(async () =>
+        pending.resolve(applied(retryApply.mock.calls[0][0])),
+      );
+      expect(retryApply).toHaveBeenCalledTimes(1);
+      expect(useChronicleExtractionStore.getState().reviewMutationCount).toBe(
+        0,
+      );
+      if (stop === "stop") {
+        expect(screen.getByTestId("chronicle-batch-status")).toHaveTextContent(
+          "2 件は停止で未処理",
+        );
+      } else {
+        expect(screen.queryByTestId("chronicle-batch-status")).toBeNull();
+      }
+    },
+  );
+
+  it("disables batch apply while another review mutation is in flight", () => {
+    seedProjection();
+    renderBatch();
+    expect(batchButton()).toBeEnabled();
+    act(() => {
+      useChronicleExtractionStore.getState().tryBeginReviewMutation();
+    });
+    expect(batchButton()).toBeDisabled();
+    fireEvent.click(batchButton());
+    expect(retryApply).not.toHaveBeenCalled();
+    act(() => useChronicleExtractionStore.getState().endReviewMutation());
+    expect(batchButton()).toBeEnabled();
   });
 
   it("LLM待機中にscopeが変わると候補を破棄してDialogを閉じる", async () => {
@@ -752,7 +699,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
 
   it("投影が残っていても、開くと取り込み済みの提案の状態を読み直す（SRD/1 RA7）", async () => {
     seedProjection();
-    extractionMocks.refreshChronicleRedecideState.mockClear();
+    refreshChronicleReview.mockClear();
     render(
       <ChronicleExtractDialog
         open
@@ -762,9 +709,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       />,
     );
     await waitFor(() =>
-      expect(
-        extractionMocks.refreshChronicleRedecideState,
-      ).toHaveBeenCalledTimes(1),
+      expect(refreshChronicleReview).toHaveBeenCalledTimes(1),
     );
     expect(
       extractionMocks.restoreChronicleExtractionReview,
@@ -784,7 +729,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
         compensatesApplicationId: null,
       },
     });
-    const refresh = extractionMocks.refreshChronicleRedecideState;
+    const refresh = refreshChronicleReview;
     refresh.mockClear();
     const { rerender } = render(
       <ChronicleExtractDialog
@@ -823,7 +768,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
           },
         })),
       });
-      return true;
+      return "applied";
     });
     rerender(
       <ChronicleExtractDialog
@@ -841,7 +786,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
   });
 
   it("投影が無ければ復元し、読み直しは復元に任せる（SRD/1 RA7）", async () => {
-    extractionMocks.refreshChronicleRedecideState.mockClear();
+    refreshChronicleReview.mockClear();
     render(
       <ChronicleExtractDialog
         open
@@ -855,9 +800,7 @@ describe("ChronicleExtractDialog run-path cutover", () => {
         extractionMocks.restoreChronicleExtractionReview,
       ).toHaveBeenCalled(),
     );
-    expect(
-      extractionMocks.refreshChronicleRedecideState,
-    ).not.toHaveBeenCalled();
+    expect(refreshChronicleReview).not.toHaveBeenCalled();
   });
 
   it("保存済み候補の実在性不整合を再解析案内として通知する", async () => {
@@ -878,6 +821,32 @@ describe("ChronicleExtractDialog run-path cutover", () => {
       ),
     );
     expect(extractionMocks.startChronicleExtraction).not.toHaveBeenCalled();
+  });
+
+  it("復元した投影を保存しても、開いているダイアログは再読込できる", async () => {
+    const onOpenChange = vi.fn();
+    const { rerender } = render(
+      <ChronicleExtractDialog
+        open
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={onOpenChange}
+      />,
+    );
+    const restore = extractionMocks.restoreChronicleExtractionReview;
+    await waitFor(() => expect(restore).toHaveBeenCalled());
+    const dialogIsCurrent = restore.mock.lastCall?.[1] as () => boolean;
+    act(() => seedProjection());
+    expect(dialogIsCurrent()).toBe(true);
+    rerender(
+      <ChronicleExtractDialog
+        open={false}
+        scope={SCOPE_A}
+        isActive
+        onOpenChange={onOpenChange}
+      />,
+    );
+    expect(dialogIsCurrent()).toBe(false);
   });
 
   it.each(["closed", "scope-changed"] as const)(

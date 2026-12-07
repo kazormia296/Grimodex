@@ -58,6 +58,7 @@ const run: AgentRunInterruptedStatus = {
   phase: "resumable",
   waitingFor: null,
   resumable: true,
+  resumeKind: "before_response",
   contentAvailable: true,
   savedPendingDiscard: false,
   userMessageComplete: false,
@@ -365,6 +366,7 @@ it("採用の対象を閉じても、同じ回に保存された依頼文は Chr
         ...run,
         phase: "saved_pending_discard",
         resumable: false,
+        resumeKind: null,
         savedPendingDiscard: true,
         contentAvailable: false,
         userMessageComplete: true,
@@ -402,6 +404,7 @@ it.each(entries)(
       phase: "waiting_for_save_replay",
       runStatus: "finalizing",
       resumable: false,
+      resumeKind: null,
     });
     const { start, operation } = await setup();
     const decision = start(kind);
@@ -432,6 +435,7 @@ it("回収待ちは確認も保存もせず通る", async () => {
     phase: "waiting_for_recovery",
     runStatus: "running",
     resumable: false,
+    resumeKind: null,
     contentAvailable: false,
   });
   const { start, operation } = await setup();
@@ -544,6 +548,7 @@ it("全履歴の注記は選択していない会話でも付き、回収待ち�
     phase: "waiting_for_recovery",
     runStatus: "running",
     resumable: false,
+    resumeKind: null,
     contentAvailable: false,
   };
   mocks.invoke.mockImplementation(async (_, args) =>

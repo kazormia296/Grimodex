@@ -30,8 +30,8 @@ const splitDocumentIds = (state: TabSnapshot) =>
 export async function toggleLinearModeAfterSave(): Promise<void> {
   if (saving) return;
   const state = useTabStore.getState();
-  // AI の差分が pending の間の挙動は変えない。外部競合の間は保存せず、
-  // toggleLinearMode の守りに任せる。
+  // AI の差分が pending の間と外部競合の間は保存せず、toggleLinearMode の
+  // 守りに任せる（pending なら切り替えずに知らせる）。
   if (
     state.isLinearMode ||
     !state.secondaryGroupOpen ||

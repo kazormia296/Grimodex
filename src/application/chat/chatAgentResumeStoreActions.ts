@@ -166,9 +166,9 @@ export async function resumeAgentRun(
         state.threadFocusOverride?.threadId
     );
   };
-  const canContinue = () =>
+  const canContinue = (preexistingDraft = false) =>
     sameProjection() &&
-    canScheduleQuiescenceMutation() &&
+    canScheduleQuiescenceMutation({ preexistingDraft }) &&
     !isWriteRestrictedByLicense() &&
     getAiFeatureBlockReason("chat", { refreshMissingProject: false }) ===
       null &&
@@ -306,6 +306,7 @@ export async function resumeAgentRun(
       control.stopCause === "author_stop" &&
       coordinator.isCurrent(control) &&
       canContinue();
+    const approvalTimedOut = () => control.stopReason === "approval_timeout";
     if (shouldAbortTurn() && !canSaveAuthorStop()) {
       await agentRun.closed(interruptWord());
       return;
@@ -508,7 +509,7 @@ export async function resumeAgentRun(
             getConversationId: () => chatSessionId,
             getExecutionId: () => parentAuditExecutionId,
             getSignal: () => control.abortController.signal,
-            abortTurn: () => void coordinator.abort(control),
+            abortTurn: (why) => void coordinator.abort(control, why),
           },
         });
         const prompt = prepared.prompt;
@@ -583,7 +584,7 @@ export async function resumeAgentRun(
         });
       }
     } catch (error) {
-      if (!canSaveAuthorStop()) {
+      if (!canSaveAuthorStop() && !approvalTimedOut()) {
         if (!shouldAbortTurn() && observedText) {
           batcher.flush();
           savedPartialReply = await assistantRow.finalizeAfterFailure(
@@ -600,6 +601,57 @@ export async function resumeAgentRun(
       turnRuntime.clearPendingDeltaFlusherIf(batcher.flush);
     }
 
+    const createRecovery = () =>
+      createTurnRecovery({
+        runtime: turnRuntime,
+        turnId: operationId,
+        workspaceIdentity: selection.workspace,
+        projectId,
+        userMessage,
+        userMessageAlreadySaved: storedUser !== undefined,
+        content: origin.content,
+        chatApi,
+        get,
+        set,
+        isCapturedWorkspaceCurrent: sameConversation,
+        isCapturedProjectCurrent: sameConversation,
+        isCurrentTurn: () => coordinator.isCurrent(control),
+        isAborted: () => control.aborted,
+        transportStarted: () => control.transportStarted,
+        isAgentPath: true,
+        transport: "http",
+        getSessionId: () => chatSessionId,
+        chatScope: state.chatScope,
+        scopeAnchorId: state.scopeAnchorId,
+        assistantMessage,
+        getObservedResponseText: () => observedText,
+        model: route.model,
+        routeModel: route.model,
+        isAiFeatureBlockedByPolicy,
+        isWriteRestrictedByLicense,
+        classifyError,
+        aiFailureToastText,
+        toast,
+        i18next,
+        debugLog,
+        errorDetail,
+        agentRun,
+      });
+
+    if (approvalTimedOut() && coordinator.isCurrent(control) && canContinue()) {
+      const recovery = createRecovery();
+      saving = true;
+      await recovery.persistApprovalTimedOutReply({
+        assistantRow,
+        // 登録済みの保存は lifecycle 中も元の会話の権限で再試行できる。
+        canPersist: () => canContinue(true),
+        showReply: (message) => {
+          savedPartialReply = message;
+          restoreRows?.();
+        },
+      });
+      return;
+    }
     const word = canSaveAuthorStop()
       ? "author_stop"
       : shouldAbortTurn() || !result
@@ -634,41 +686,7 @@ export async function resumeAgentRun(
         : [userMessage],
     );
     coordinator.transition(control, "persisting");
-    const recovery = createTurnRecovery({
-      runtime: turnRuntime,
-      turnId: operationId,
-      workspaceIdentity: selection.workspace,
-      projectId,
-      userMessage,
-      userMessageAlreadySaved: storedUser !== undefined,
-      content: origin.content,
-      chatApi,
-      get,
-      set,
-      isCapturedWorkspaceCurrent: sameConversation,
-      isCapturedProjectCurrent: sameConversation,
-      isCurrentTurn: () => coordinator.isCurrent(control),
-      isAborted: () => control.aborted,
-      transportStarted: () => control.transportStarted,
-      isAgentPath: true,
-      transport: "http",
-      getSessionId: () => chatSessionId,
-      chatScope: state.chatScope,
-      scopeAnchorId: state.scopeAnchorId,
-      assistantMessage,
-      getObservedResponseText: () => observedText,
-      model: route.model,
-      routeModel: route.model,
-      isAiFeatureBlockedByPolicy,
-      isWriteRestrictedByLicense,
-      classifyError,
-      aiFailureToastText,
-      toast,
-      i18next,
-      debugLog,
-      errorDetail,
-      agentRun,
-    });
+    const recovery = createRecovery();
     saving = true;
     await recovery.persistAgentTurn({
       sessionId: chatSessionId,

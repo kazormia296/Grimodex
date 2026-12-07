@@ -10,6 +10,7 @@ import type {
 
 export type IdentityCorrectionRuleKind =
   | "must-link-surface"
+  | "cannot-link-surface"
   | "cannot-link-entries"
   | "preferred-binding"
   | "preferred-canonical-name"
@@ -50,6 +51,7 @@ export interface IdentityCorrectionRuleRevisionRow {
   request_id: string;
 }
 
+/** Reads scene bindings and any project-wide entry exclusions for each surface. */
 export function resolveIdentityCorrectionSurfaces(
   projectId: string,
   inputs: readonly IdentityCorrectionSurfaceInput[],

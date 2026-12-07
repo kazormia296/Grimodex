@@ -17,6 +17,8 @@ import {
   MODEL_TOOL_INPUT_SPECS,
   stableCanonicalJson,
 } from "./agentToolInputDigest.js";
+import type { AgentApprovalEventDeleteCardFacts } from "./agentApprovalEventDeleteCard.js";
+import type { AgentApprovalTreePlanCardFacts } from "./agentApprovalTreePlanCard.js";
 
 export const AGENT_APPROVAL_CARD_MAX_CHARS = 200_000;
 
@@ -53,6 +55,14 @@ export type AgentApprovalCardFacts = {
   readonly refLabels: AgentApprovalRefLabels;
   readonly codexBefore?: AgentApprovalCodexBefore;
   readonly foreshadowBefore?: AgentApprovalForeshadowBefore;
+  readonly eventPreview?: unknown;
+  readonly eventDelete?: Omit<
+    AgentApprovalEventDeleteCardFacts,
+    "eventId" | "refLabels"
+  >;
+  readonly linkedBefore?: boolean;
+  readonly relatedBefore?: boolean;
+  readonly treeNodes?: AgentApprovalTreePlanCardFacts["nodes"];
 };
 
 export type AgentApprovalCardResult =
@@ -205,7 +215,7 @@ function fieldChange(
       };
 }
 
-function valueChars(value: AgentApprovalValue | null): number {
+export function valueChars(value: AgentApprovalValue | null): number {
   switch (value?.kind) {
     case "text":
       return value.text.length;
