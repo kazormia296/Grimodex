@@ -21,6 +21,7 @@ import { createEditorInputScopeKey } from "@/features/editor/editorInputReady";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useWorkspaceViewportProfile } from "@/runtime/workspaceViewportContext";
+import { debugLog } from "@/lib/debugLog";
 import { PhoneEmptySceneBootstrap } from "./PhoneEmptySceneBootstrap";
 import { useEditorSplitReveal } from "./editorSplitMotion";
 
@@ -45,6 +46,28 @@ function EmptyGroupPlaceholder({ groupIndex }: { groupIndex: GroupIndex }) {
       onClick={() => useTabStore.getState().setActiveGroup(groupIndex)}
     />
   );
+}
+
+/**
+ * 同じ文書を左右の pane に同時に出さない（PR 1 の不変条件）の最後の網。
+ *
+ * タブの配列では同じ文書が左右に並ばない。しかし phone 投影では、Inline AI の差分の
+ * 持ち主の pane が tree の active 文書を出すので、tree の active が書き換わると、
+ * もう片側の前面タブと同じ文書になりうる。前面でない側にはその文書の pane を出さず、
+ * 空の枠にする（その側は phone 投影では隠れていて、操作できない）。
+ */
+function DuplicateDocumentPlaceholder({
+  groupIndex,
+}: {
+  groupIndex: GroupIndex;
+}) {
+  useEffect(() => {
+    debugLog.warn(
+      "SceneEditor",
+      "Did not mount a second pane for a document already shown in the other group",
+    );
+  }, []);
+  return <EmptyGroupPlaceholder groupIndex={groupIndex} />;
 }
 
 /**
@@ -393,6 +416,15 @@ export function SceneEditor() {
   const secondarySceneId = secondaryOwnsPhoneProjection
     ? activePhoneDocument?.id
     : secondaryActiveTabId;
+  // 左右の pane が同じ文書を出す形になる時は、前面でない側を空の枠にする。
+  const sameDocumentInBothGroups =
+    secondaryGroupOpen &&
+    Boolean(primarySceneId) &&
+    primarySceneId === secondarySceneId;
+  const primaryIsDuplicate =
+    sameDocumentInBothGroups && projectedActiveGroup !== 0;
+  const secondaryIsDuplicate =
+    sameDocumentInBothGroups && projectedActiveGroup !== 1;
   const splitClass = singleGroupProjection
     ? "flex flex-1 overflow-hidden"
     : secondaryGroupOpen && splitDirection === "below"
@@ -439,7 +471,9 @@ export function SceneEditor() {
               アクティブシーンを表示しているグループにだけ出る */}
           {!zenMode && !phoneProjection && <SceneMetaChipRow groupIndex={0} />}
           <div className="relative flex flex-1 flex-col overflow-hidden">
-            {primarySceneId ? (
+            {primarySceneId && primaryIsDuplicate ? (
+              <DuplicateDocumentPlaceholder groupIndex={0} />
+            ) : primarySceneId ? (
               <EditorPane
                 nodeId={primarySceneId}
                 contentType={
@@ -504,7 +538,9 @@ export function SceneEditor() {
               <SceneMetaChipRow groupIndex={1} />
             )}
             <div className="relative flex flex-1 flex-col overflow-hidden">
-              {secondarySceneId ? (
+              {secondarySceneId && secondaryIsDuplicate ? (
+                <DuplicateDocumentPlaceholder groupIndex={1} />
+              ) : secondarySceneId ? (
                 <EditorPane
                   nodeId={secondarySceneId}
                   contentType={
