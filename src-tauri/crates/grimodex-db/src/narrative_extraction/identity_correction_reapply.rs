@@ -28,7 +28,7 @@ use super::{
 };
 
 #[path = "identity_correction_reapply_unbind.rs"]
-mod unbind;
+pub(super) mod unbind;
 
 const MAX_RULE_SURFACES: usize = 16;
 const APPEND_SAVEPOINT: &str = "identity_correction_reapply_item";
