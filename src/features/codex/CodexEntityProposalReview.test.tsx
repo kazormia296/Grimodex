@@ -290,29 +290,37 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
       .setProjection({ ...projection(proposals), catalog });
   }
 
-  it("覚えた規則が変わった提案は、まとめて承認の件数に入れず、承認だけを押せない", () => {
-    publish([reviewProposal(), bindProposal({ learnedRuleChanged: true })]);
-    render(<CodexEntityProposalReview />);
-    expect(screen.getByTestId("codex-bulk-approve-safe")).toHaveTextContent(
-      "(1)",
-    );
-    const card = screen.getByTestId("codex-entity-proposal-card-bind-1");
-    expect(
-      within(card).getByTestId("codex-entity-rule-changed-note"),
-    ).toHaveTextContent("覚えた規則が変わっています。もう一度解析してください");
-    expect(within(card).getByText("⊘")).toBeInTheDocument();
-    expect(within(card).getByRole("button", { name: "承認" })).toBeDisabled();
-    expect(within(card).getByRole("button", { name: "拒否" })).toBeEnabled();
-    expect(within(card).getByRole("button", { name: "保留" })).toBeEnabled();
-  });
+  it.each([{ learnedRuleChanged: true }, { identityRuleExcluded: true }])(
+    "規則で止まった提案 %j は、まとめて承認の件数に入れず、承認だけを押せない",
+    (flag) => {
+      publish([reviewProposal(), bindProposal(flag)]);
+      render(<CodexEntityProposalReview />);
+      expect(screen.getByTestId("codex-bulk-approve-safe")).toHaveTextContent(
+        "(1)",
+      );
+      const card = screen.getByTestId("codex-entity-proposal-card-bind-1");
+      expect(
+        within(card).getByTestId("codex-entity-rule-changed-note"),
+      ).toHaveTextContent(
+        "覚えた規則が変わっています。もう一度解析してください",
+      );
+      expect(within(card).getByText("⊘")).toBeInTheDocument();
+      expect(within(card).getByRole("button", { name: "承認" })).toBeDisabled();
+      expect(within(card).getByRole("button", { name: "拒否" })).toBeEnabled();
+      expect(within(card).getByRole("button", { name: "保留" })).toBeEnabled();
+    },
+  );
 
-  it("承認済みの提案には、覚えた規則が変わった表示を出さない", () => {
-    publish([bindProposal({ learnedRuleChanged: true, status: "approved" })]);
-    render(<CodexEntityProposalReview />);
-    expect(
-      screen.queryByTestId("codex-entity-rule-changed-note"),
-    ).not.toBeInTheDocument();
-  });
+  it.each([{ learnedRuleChanged: true }, { identityRuleExcluded: true }])(
+    "承認済みの提案 %j には、規則による承認停止の表示を出さない",
+    (flag) => {
+      publish([bindProposal({ ...flag, status: "approved" })]);
+      render(<CodexEntityProposalReview />);
+      expect(
+        screen.queryByTestId("codex-entity-rule-changed-note"),
+      ).not.toBeInTheDocument();
+    },
+  );
 
   it("覚えた規則が食い違う提案には、決めていない間だけ理由と直し方を出し、承認は止めない", () => {
     publish([
