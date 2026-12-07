@@ -745,5 +745,10 @@ describe("legacy approval hold in the IPC router", () => {
     expect(f.provider).toHaveBeenCalledOnce();
     expect(f.recorder.recordResponse).toHaveBeenCalledOnce();
     expect(f.approvalHold).not.toHaveBeenCalled();
+
+    // 登録が途中で投げた窓は、次の送信でも監視を頼らず、預からない。
+    await expect(f.invoke()).resolves.toEqual({ ok: true, value: f.reply });
+    expect(f.watchSender).toHaveBeenCalledOnce();
+    expect(f.approvalHold).not.toHaveBeenCalled();
   });
 });

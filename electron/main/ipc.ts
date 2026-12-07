@@ -2064,6 +2064,8 @@ export function registerIpcRouter(
   panelWorkspace?: PanelWorkspaceFollow,
   agentApprovalWiring?: AgentApprovalIpcWiring,
 ): void {
+  // 監視の登録が途中で投げた窓は、再読込を見落とし得るので、以後の承認も預からない。
+  const unwatchableSenders = new WeakSet<object>();
   const agentLedgerSettle = legacyRunRecording.enabled
     ? createAgentLedgerSettle(
         legacyRunRecording.recorder,
@@ -2384,13 +2386,18 @@ export function registerIpcRouter(
             ? legacyRunRecording.approvalHold
             : undefined;
         let senderIsCurrent: (() => boolean) | undefined;
-        if (approvalHold && legacyRunRecording.enabled) {
+        if (
+          approvalHold &&
+          legacyRunRecording.enabled &&
+          !unwatchableSenders.has(event.sender)
+        ) {
           try {
             senderIsCurrent = legacyRunRecording.lifecycle?.watchSender?.(
               event.sender,
             );
           } catch {
             // 送信元の世代を確認できないため、この応答の承認は預からない。
+            unwatchableSenders.add(event.sender);
           }
         }
         const recordLegacyResponse = legacyRunRecording.enabled
