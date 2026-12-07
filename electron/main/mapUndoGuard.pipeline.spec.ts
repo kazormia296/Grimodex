@@ -232,7 +232,11 @@ beforeAll(async () => {
   };
   route = (command, args = {}) => handle(event, command, args);
   const seeded = ok<{ path: string; projectId: string }>(
-    await route("seed_sample_workspace", { language: "ja" }),
+    await route("seed_sample_workspace", {
+      language: "ja",
+      aiPolicy:
+        '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+    }),
   );
   projectId = seeded.projectId;
   ok(await route("open_workspace", { path: seeded.path }));
