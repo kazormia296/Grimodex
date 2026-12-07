@@ -1933,6 +1933,59 @@ describe("AgentRun recorder", () => {
       expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
     });
 
+    it("skips a resuming Run through claim cleanup and recovers it afterward", async () => {
+      const setup = fixture();
+      const { backend, recorder, rows } = setup;
+      const run = owned("resuming");
+      const other = owned("leftover");
+      listOwned(setup, run, other);
+      const port = recorder.openInterruptedRun();
+      const cleaning = defer();
+      const releaseCleanup = defer();
+      backend.agentRunGetStatus.mockImplementationOnce(async () => {
+        cleaning.release();
+        await releaseCleanup.promise;
+        return JSON.stringify(rows.get(run.runId));
+      });
+      const work = port.enqueueResume(run.runId, async () => {
+        try {
+          throw new Error("resume failed");
+        } finally {
+          // A newer version leaves the Run for recovery to interrupt.
+          await port.interruptClaim(
+            {
+              runId: run.runId,
+              projectId: run.projectId,
+              chatSessionId: run.chatSessionId,
+              operationId: run.turnId,
+              requestId: "resume-request",
+              expectedVersion: run.version - 2,
+              senderId: turn.senderId,
+            },
+            () => true,
+          );
+        }
+      });
+      const rejected = expect(work).rejects.toThrow("resume failed");
+      await cleaning.promise;
+      try {
+        await expect(recorder.recoverWorkspace(input)).resolves.toMatchObject({
+          kind: "done",
+          ownLeftovers: [{ runId: other.runId, outcome: "interrupted" }],
+        });
+      } finally {
+        releaseCleanup.release();
+        await rejected;
+      }
+
+      listOwned(setup, run);
+      await expect(recorder.recoverWorkspace(input)).resolves.toMatchObject({
+        kind: "done",
+        ownLeftovers: [{ runId: run.runId, outcome: "interrupted" }],
+      });
+      expect(rows.get(run.runId)?.status).toBe("interrupted");
+    });
+
     it("leaves an owned Run with a tracked runId untouched", async () => {
       const setup = fixture();
       const { backend, recorder } = setup;

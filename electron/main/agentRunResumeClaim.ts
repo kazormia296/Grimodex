@@ -228,6 +228,14 @@ export async function claimBatchResume({
     check();
     if (typeof gateAfterClaim === "string")
       return { status: "blocked", reason: gateAfterClaim };
+    const latest = await reader.readView(runId);
+    check();
+    if (
+      !latest.view.ownedByCaller ||
+      latest.view.version !== state.version ||
+      latest.view.status !== state.status
+    )
+      throw new ReadFailure("conflict");
     if (!allowsAgentRunProvider(gate, reader.context.callerIdentity))
       return { status: "blocked", reason: "profile_egress" };
 

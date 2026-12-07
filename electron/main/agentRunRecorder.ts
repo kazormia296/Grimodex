@@ -295,6 +295,7 @@ function createWorkspace() {
     tails: new Map<string, Promise<void>>(),
     pending: new Set<Promise<unknown>>(),
     pendingResumes: 0,
+    resumingRuns: new Set<string>(),
     resumeCleanup: new Map<
       string,
       { senderId: number; retry(): Promise<void> }
@@ -1242,6 +1243,7 @@ export function createAgentRunRecorder({
         // Native can list a new Run before start registers its runId.
         if (
           scope.runs.has(runId) ||
+          scope.resumingRuns.has(runId) ||
           [...scope.operations.values()].some(
             ({ binding }) =>
               binding.chatSessionId === run.chatSessionId &&
@@ -1347,7 +1349,14 @@ export function createAgentRunRecorder({
         enqueueResume(runId, work) {
           assertAdmission(scope);
           scope.pendingResumes++;
-          return enqueue(scope, runId, work).finally(() => {
+          return enqueue(scope, runId, async () => {
+            scope.resumingRuns.add(runId);
+            try {
+              return await work();
+            } finally {
+              scope.resumingRuns.delete(runId);
+            }
+          }).finally(() => {
             scope.pendingResumes--;
           });
         },

@@ -72,6 +72,7 @@ type NativeBackend = NapiBackendLike &
       | "seedSampleWorkspace"
       | "openWorkspace"
       | "shutdownWorkspaceLifecycle"
+      | "getLicenseState"
       | "agentRunClaim"
       | "agentRunGetRunView"
       | "agentRunReadResumeState"
@@ -236,10 +237,12 @@ async function openMain(
 }
 
 async function openFixture({
+  withLedger = true,
   pending = false,
   exposeEntry = false,
   unrecorded = false,
 }: {
+  withLedger?: boolean;
   pending?: boolean;
   exposeEntry?: boolean;
   unrecorded?: boolean;
@@ -334,52 +337,54 @@ async function openFixture({
       unrecorded,
     }),
   ).resolves.toBe("recorded");
-  await expect(
-    recorder.recordResponse({
-      ...turn,
-      executionId,
-      chatMessageId: turn.assistantMessageId,
-      model: turn.modelId,
-      toolUses: [writeTool, readTool],
-    }),
-  ).resolves.toBe("recorded");
+  if (withLedger) {
+    await expect(
+      recorder.recordResponse({
+        ...turn,
+        executionId,
+        chatMessageId: turn.assistantMessageId,
+        model: turn.modelId,
+        toolUses: [writeTool, readTool],
+      }),
+    ).resolves.toBe("recorded");
 
-  const call = { executionId, toolCallId: writeTool.id };
-  const digest = agentToolInputDigest(writeTool.name, writeTool.input);
-  const resolution = recorder.resolveRun({ ...turn, executionId });
-  if (!digest || resolution.kind !== "recorded")
-    throw new Error("承認対象を解決できません");
-  const interactionId = "approval";
-  const approval = await resolution.transact((expectedVersion) =>
-    recorder.openApproval({
-      ...call,
-      runId,
-      expectedVersion,
-      interactionId,
-      toolName: writeTool.name,
-      argsDigest: digest,
-      request: "伏線を更新する",
-      targetBasis: null,
-    }),
-  );
-  if (!pending) {
-    await resolution.transact((expectedVersion) =>
-      recorder.decideApproval({
+    const call = { executionId, toolCallId: writeTool.id };
+    const digest = agentToolInputDigest(writeTool.name, writeTool.input);
+    const resolution = recorder.resolveRun({ ...turn, executionId });
+    if (!digest || resolution.kind !== "recorded")
+      throw new Error("承認対象を解決できません");
+    const interactionId = "approval";
+    const approval = await resolution.transact((expectedVersion) =>
+      recorder.openApproval({
+        ...call,
         runId,
         expectedVersion,
         interactionId,
-        interactionVersion: approval.interactionVersion,
-        decision: "approved",
+        toolName: writeTool.name,
+        argsDigest: digest,
+        request: "伏線を更新する",
+        targetBasis: null,
       }),
     );
-    await recorder.updateToolCall(runId, call, {
-      mainOwnedProvenanceId: "committed-provenance",
-      capabilityState: "issued",
-    });
-    await recorder.updateToolCall(runId, call, {
-      capabilityState: "consumed",
-      executionState: "committed",
-    });
+    if (!pending) {
+      await resolution.transact((expectedVersion) =>
+        recorder.decideApproval({
+          runId,
+          expectedVersion,
+          interactionId,
+          interactionVersion: approval.interactionVersion,
+          decision: "approved",
+        }),
+      );
+      await recorder.updateToolCall(runId, call, {
+        mainOwnedProvenanceId: "committed-provenance",
+        capabilityState: "issued",
+      });
+      await recorder.updateToolCall(runId, call, {
+        capabilityState: "consumed",
+        executionState: "committed",
+      });
+    }
   }
   await expect(
     recorder.interruptSender(turn.senderId, "renderer_lost"),
@@ -668,6 +673,39 @@ it("4 正常な claim の前後で候補の比較欄が一致する", async () =
     throw new Error("claim の前後で候補を読めません");
   expect(isSameBatchCandidate(before, after)).toBe(true);
 });
+
+it.each([
+  { route: "台帳付き", withLedger: true },
+  { route: "台帳が空", withLedger: false },
+])(
+  "$route の Run は claim 後の門の読みで回収しても中断しない",
+  async ({ withLedger }) => {
+    const f = await openFixture({ withLedger });
+    // DB に保存された中断 Run から再開し、元の開始操作による回収除外を避ける。
+    f.recorder.forgetAll();
+    const readLicense = f.native.getLicenseState.bind(f.native);
+    const license = vi
+      .spyOn(f.native, "getLicenseState")
+      .mockImplementationOnce(readLicense)
+      .mockImplementationOnce(async () => {
+        expect(f.snapshot().run.status).toBe("running");
+        await expect(
+          f.recorder.recoverWorkspace({ minActivityAgeSecs: 0 }),
+        ).resolves.toMatchObject({ kind: "done" });
+        return readLicense();
+      });
+
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: { status: "claimed", version: f.request.expectedVersion + 1 },
+    });
+    expect(license).toHaveBeenCalledTimes(2);
+    expect(f.snapshot().run).toMatchObject({
+      status: "running",
+      version: f.request.expectedVersion + 1,
+    });
+  },
+);
 
 it("5 claim 後に有効な候補の台帳が変わったら、adopt せず中断に戻す", async () => {
   const f = await openFixture();

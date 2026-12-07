@@ -811,6 +811,25 @@ it.each(["interrupted", "running"] as const)(
   },
 );
 
+it("候補の読みの途中で sender の世代が変わると書き込まない", async () => {
+  const f = await batchFixture();
+  f.hideEntry();
+  const readState = f.backend.agentRunReadResumeState.getMockImplementation()!;
+  f.backend.agentRunReadResumeState.mockImplementationOnce(async () => {
+    f.sender.emit("render-process-gone");
+    return readState();
+  });
+
+  await expect(f.resume()).resolves.toEqual({ status: "refused" });
+  await expect(f.readCandidate.mock.results[0].value).resolves.toMatchObject({
+    kind: "stop",
+    markHidden: true,
+  });
+  expect(f.markHidden).not.toHaveBeenCalled();
+  expect(f.claim).not.toHaveBeenCalled();
+  expect(f.adoptResume).not.toHaveBeenCalled();
+});
+
 it("台帳付きの候補を読んだ後で門が拒否すると claim(blocked) する", async () => {
   const f = await batchFixture();
   f.license.status = "revoked";
@@ -847,7 +866,9 @@ it.each(["license_restricted", "profile_egress"])(
       "claim",
       "view",
       ...candidateReads,
-      ...(reason === "license_restricted" ? ["license"] : gateReads),
+      ...(reason === "license_restricted"
+        ? ["license"]
+        : [...gateReads, "view"]),
       "interruptClaim",
     ]);
     expect(f.claim).toHaveBeenCalledExactlyOnceWith(claimRequest, {
@@ -908,6 +929,25 @@ it.each(["台帳", "batch", "digest", "pending"])(
   },
 );
 
+it("claim 後の門の読みで版が進んだら、失効も採用もせず後始末に進む", async () => {
+  const f = await batchFixture();
+  f.tokens.set("old", { executionId: "execution" });
+  const readLicense = f.backend.getLicenseState.getMockImplementation()!;
+  f.backend.getLicenseState
+    .mockImplementationOnce(readLicense)
+    .mockImplementationOnce(() => {
+      f.row.version++;
+      return readLicense();
+    });
+
+  await expect(f.resume()).resolves.toEqual({ status: "conflict" });
+  expect(f.order().slice(-5)).toEqual([...gateReads, "view", "interruptClaim"]);
+  expect(f.adoptResume).not.toHaveBeenCalled();
+  expect(f.tokens.has("old")).toBe(true);
+  expect(f.backend.agentRunInterrupt).not.toHaveBeenCalled();
+  expect(f.row).toMatchObject({ status: "running", version: 6 });
+});
+
 it("台帳付きの claim は batch 全応答の許可を失効し、再読した候補を採用して返す", async () => {
   const f = await batchFixture();
   const other = f.tokens.get("other");
@@ -929,6 +969,7 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
     "view",
     ...candidateReads,
     ...gateReads,
+    "view",
     "adoptResume",
   ]);
   expect(f.claim).toHaveBeenCalledExactlyOnceWith(claimRequest, {
