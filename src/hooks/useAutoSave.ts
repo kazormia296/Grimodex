@@ -117,6 +117,21 @@ const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
 const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
+/** 保存か flush の実行中、または自動の再試行の予定がある。失敗して止まった分は含めない。 */
+const autoSaveWriteChecks = new WeakMap<AutoSave, () => boolean>();
+
+/**
+ * 閉じた画面がこの文書を今書いているか、これから書く予定がある。保存は起こさない。
+ * 偽に変わる時は subscribeAutoSaveUnsavedState の購読に通知が届く。
+ */
+export function hasRetiringSave(documentKey: DocumentKey): boolean {
+  const target = encodeDocumentKey(documentKey);
+  return [...retiringAutoSaves.keys()].some(
+    (instance) =>
+      autoSaveTargetsDocument(instance, target) &&
+      autoSaveWriteChecks.get(instance)?.(),
+  );
+}
 
 const unsavedStateListeners = new Set<(hasUnsaved: boolean) => void>();
 
@@ -677,6 +692,7 @@ export function createAutoSave(
   function pause() {
     paused = true;
     clearTimer();
+    notifyAutoSaveUnsavedState();
   }
 
   function resume() {
@@ -703,7 +719,10 @@ export function createAutoSave(
     if (timerArmed && pending && !inFlight) armTimer();
   }
 
+  /** 実行中の flush の数。drain の合間に書き直すことがあるので、待つ側が数える。 */
+  let flushing = 0;
   async function flush(options?: AutoSaveFlushOptions) {
+    flushing++;
     const singlePass = options?.editorStaysOpen === true;
     if (options?.preexistingDraft === true) {
       // A provider flush may arrive after a background drain has started. Keep
@@ -756,6 +775,8 @@ export function createAutoSave(
     } finally {
       // Do not let a lifecycle-only permit authorize a later ordinary save.
       if (!inFlight) preexistingDraftPermit = false;
+      flushing--;
+      notifyAutoSaveUnsavedState();
     }
   }
 
@@ -776,6 +797,10 @@ export function createAutoSave(
   autoSavePendingWorkChecks.set(
     instance,
     () => pending || lastFailed || inFlight !== null || timerArmed,
+  );
+  autoSaveWriteChecks.set(
+    instance,
+    () => flushing > 0 || inFlight !== null || (pending && timerArmed),
   );
   return instance;
 }
