@@ -135,17 +135,51 @@ fn marks_without_a_version_save_as_earlier_releases_did() {
 }
 
 #[test]
-fn a_stale_mark_of_a_released_payoff_leaves_it_released() {
+fn a_mark_with_an_old_version_attaches_an_unset_payoff() {
     let db = test_db();
+    // Another scene's save advanced the version after the mark was placed.
     run(&db, "UPDATE foreshadows SET version = 2 WHERE id = 'f2'");
 
-    let result = save_scene_body_bundle(&db, marks(vec![], vec![payoff("f2", Some(0), 6)]))
-        .expect("save with a stale payoff mark");
+    save_scene_body_bundle(&db, marks(vec![], vec![payoff("f2", Some(0), 6)]))
+        .expect("save with an old payoff mark");
 
-    assert_eq!(result.content_version, 1);
-    assert!(result.foreshadow_rows.is_empty());
-    assert!(root(&db, "f2")["payoff_scene_id"].is_null());
-    assert_eq!(root(&db, "f2")["version"], 2);
+    assert_eq!(root(&db, "f2")["payoff_scene_id"], "s1");
+    assert_eq!(root(&db, "f2")["version"], 3);
+}
+
+#[test]
+fn a_newly_placed_mark_moves_the_payoff_here_even_with_an_old_version() {
+    let db = test_db();
+    run(
+        &db,
+        "INSERT INTO tree_nodes (id, project_id, node_type, title, content)
+         VALUES ('s2', 'p1', 'scene', 'Other Scene', '{}')",
+    );
+    run(
+        &db,
+        "UPDATE foreshadows
+            SET payoff_scene_id = 's2', payoff_from_pos = 1, payoff_to_pos = 3,
+                version = 2
+          WHERE id = 'f2'",
+    );
+
+    // The stored body of s1 has no mark yet: the author just placed it.
+    save_scene_body_bundle(&db, marks(vec![], vec![payoff("f2", Some(0), 6)]))
+        .expect("move the payoff here");
+
+    assert_eq!(root(&db, "f2")["payoff_scene_id"], "s1");
+}
+
+#[test]
+fn a_setup_and_a_payoff_of_one_foreshadow_advance_it_once() {
+    let db = test_db();
+    save_scene_body_bundle(
+        &db,
+        marks(vec![setup("both", "f2", 2)], vec![payoff("f2", None, 6)]),
+    )
+    .expect("setup and payoff in one save");
+
+    assert_eq!(root(&db, "f2")["version"], 1);
 }
 
 #[test]

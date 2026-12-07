@@ -77,6 +77,21 @@ fn foreshadow_feed_snapshot(
         .map(Some)
 }
 
+/// Whether the stored body already carried a payoff mark of this foreshadow.
+fn had_payoff_mark(content_json: &str, foreshadow_id: &str) -> bool {
+    fn walk(node: &Value, id: &str) -> bool {
+        let here = node["marks"].as_array().is_some_and(|marks| {
+            marks.iter().any(|mark| {
+                mark["type"] == "foreshadowPayoff" && mark["attrs"]["foreshadowId"] == id
+            })
+        });
+        here || node["content"]
+            .as_array()
+            .is_some_and(|children| children.iter().any(|child| walk(child, id)))
+    }
+    serde_json::from_str::<Value>(content_json).is_ok_and(|doc| walk(&doc, foreshadow_id))
+}
+
 fn snapshot_version(snapshot: Option<&Value>) -> Option<i64> {
     snapshot
         .and_then(|value| value.get("version"))
@@ -492,6 +507,16 @@ pub fn save_scene_body_bundle(
             }
             let mut changed_roots = BTreeSet::new();
             let mut authoritative_foreshadows = Vec::new();
+            // Read before the update: it tells a newly placed payoff mark from
+            // one left behind in the stored body.
+            let stored_content: Option<String> = conn
+                .query_row(
+                    "SELECT content FROM tree_nodes WHERE id = ?1 AND project_id = ?2",
+                    params![payload.scene_id, payload.project_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
             let updated = conn
                 .query_row(
                     "UPDATE tree_nodes
@@ -677,16 +702,21 @@ pub fn save_scene_body_bundle(
                         && current_from == Some(payoff.from_pos)
                         && current_to == Some(payoff.to_pos);
                     if !unchanged {
-                        // Only attaching the payoff to this scene consults the
-                        // mark's token: a stale mark of a released or moved
-                        // payoff leaves the row as it is. Marks saved by earlier
-                        // releases carry none and attach as they did then.
-                        let attaching =
-                            current_scene_id.as_deref() != Some(payload.scene_id.as_str());
-                        if attaching
+                        // A mark token is consulted in one case: the payoff now
+                        // sits in another scene and the mark was already in the
+                        // stored body, so it is left over from before the move.
+                        // An unset payoff, a newly placed mark and a mark saved
+                        // by earlier releases attach without a token check.
+                        let moved_away = current_scene_id
+                            .as_deref()
+                            .is_some_and(|scene| scene != payload.scene_id);
+                        if moved_away
                             && payoff
                                 .base_version
                                 .is_some_and(|version| version != current_version)
+                            && stored_content.as_deref().is_some_and(|content| {
+                                had_payoff_mark(content, &payoff.foreshadow_id)
+                            })
                         {
                             continue;
                         }
@@ -1672,6 +1702,22 @@ mod tests {
             "simulate other window payoff move",
         )
         .expect("simulate other window payoff move");
+        db.execute(
+            "UPDATE tree_nodes SET content = ?1 WHERE id = 's1'",
+            &[Value::String(
+                serde_json::json!({
+                    "type": "doc",
+                    "content": [{ "type": "paragraph", "content": [{
+                        "type": "text", "text": "left over",
+                        "marks": [{ "type": "foreshadowPayoff",
+                                    "attrs": { "foreshadowId": "f2", "baseVersion": 0 } }],
+                    }]}],
+                })
+                .to_string(),
+            )],
+            "run",
+        )
+        .expect("the mark was already in the stored body");
 
         let saved = save_scene_body_bundle(&db, payload()).expect("stale payoff mark");
         assert_eq!(saved.content_version, 1);
