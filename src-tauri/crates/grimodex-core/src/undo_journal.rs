@@ -1,8 +1,9 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::snapshots::{
-    attach_codex_spans, attach_snippet_spans, restore_codex_authorship_spans,
-    restore_snippet_authorship_spans,
+    attach_codex_spans, attach_snippet_spans, codex_snapshot_spans_usable,
+    restore_codex_authorship_spans, restore_snippet_authorship_spans,
+    restore_unknown_codex_authorship_spans,
 };
 
 #[derive(Debug, Clone)]
@@ -119,6 +120,18 @@ fn restore_codex_entry_fields(
     let context_mode = snap["contextMode"].as_str().unwrap_or("mentioned");
     let children_budget = snap["childrenBudget"].as_str().unwrap_or("compact");
     let notes = snap["notes"].as_str();
+    let spans_usable = codex_snapshot_spans_usable(conn, entity_id, snap)?;
+    let live_text: Option<(Option<String>, String)> = if !spans_usable {
+        conn.query_row(
+            "SELECT summary, content FROM codex_entries
+             WHERE id = ?1 AND project_id = ?2 AND version = ?3",
+            params![entity_id, project_id, expected_current_version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+    } else {
+        None
+    };
     let updated = conn.execute(
         "UPDATE codex_entries SET type = COALESCE(?1, type), name = ?2,
          summary = ?3, content = ?4, aliases = ?5, excluded_aliases = ?6,
@@ -153,7 +166,18 @@ fn restore_codex_entry_fields(
             expected_current_version
         );
     }
-    restore_codex_authorship_spans(conn, entity_id, snap)?;
+    if let Some((live_summary, live_content)) = live_text {
+        let same_content = live_content == content
+            || serde_json::from_str::<serde_json::Value>(content).is_ok_and(|doc| {
+                serde_json::from_str::<serde_json::Value>(&live_content)
+                    .is_ok_and(|live| live == doc)
+            });
+        if live_summary.as_deref() != summary || !same_content {
+            restore_unknown_codex_authorship_spans(conn, entity_id, summary, Some(content))?;
+        }
+    } else {
+        restore_codex_authorship_spans(conn, entity_id, snap)?;
+    }
     Ok(())
 }
 
@@ -883,6 +907,14 @@ pub fn apply_undo_journal_in_tx(
                 let snap: serde_json::Value = serde_json::from_str(after)?;
                 let replay_version = next_codex_replay_version(row.result_version, "redo create")?;
                 insert_codex_from_snap(conn, &snap, &row.entity_id, project_id, replay_version)?;
+                if snap.get("authorshipSpans").is_none() {
+                    restore_unknown_codex_authorship_spans(
+                        conn,
+                        &row.entity_id,
+                        snap["summary"].as_str(),
+                        snap["content"].as_str(),
+                    )?;
+                }
                 advance_codex_journal_state_token(
                     conn,
                     project_id,
@@ -1147,6 +1179,7 @@ mod tests {
              CREATE TABLE authorship_spans (
                 id TEXT PRIMARY KEY,
                 codex_entry_id TEXT REFERENCES codex_entries(id) ON DELETE CASCADE,
+                phase_id TEXT,
                 snippet_id TEXT REFERENCES snippets(id) ON DELETE CASCADE,
                 from_pos INTEGER NOT NULL,
                 to_pos INTEGER NOT NULL,

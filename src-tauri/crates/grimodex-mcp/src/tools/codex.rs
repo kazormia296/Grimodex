@@ -759,6 +759,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_span_journal_mcp_update_round_trips_through_native_history() {
+        use grimodex_db::agent_writes::{agent_undo_journal_impl, AgentUndoJournalPayload};
+        use serde_json::json;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let server = GrimodexServer::new(
+            conn,
+            "p1".to_string(),
+            false,
+            false,
+            "sess-mcp".to_string(),
+            grimodex_core::policy::parse_policy_json(FULL_POLICY).toggles,
+        );
+        server.conn.migrate().unwrap();
+        server
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (id, title, ai_policy) VALUES ('p1', 'Novel', ?1)",
+                [FULL_POLICY],
+            )
+            .unwrap();
+        create_codex_entry(
+            &server,
+            CreateCodexEntryParams {
+                request_id: "mcp-span-create".to_string(),
+                type_slug: "character".to_string(),
+                name: "Alice".to_string(),
+                aliases: None,
+                summary: Some("前".to_string()),
+                content: Some("前の本文".to_string()),
+                tags: None,
+            },
+        )
+        .await
+        .unwrap();
+        let entry: String = server
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM codex_entries WHERE project_id = 'p1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let spans = || {
+            let conn = server.conn.lock().unwrap();
+            let mut statement = conn
+                .prepare(
+                    "SELECT from_pos, to_pos, source, model, chat_msg_id, trace_id
+                   FROM authorship_spans WHERE codex_entry_id = ?1
+                  ORDER BY from_pos, to_pos, source, model, chat_msg_id, trace_id",
+                )
+                .unwrap();
+            let rows = statement
+                .query_map([&entry], |row| {
+                    Ok(json!([
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                    ]))
+                })
+                .unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+
+        let before = spans();
+        assert_eq!(before.len(), 2);
+        update_codex_entry(
+            &server,
+            UpdateCodexEntryParams {
+                request_id: "mcp-span-update".to_string(),
+                entry_id: entry.clone(),
+                base_version: 1,
+                name: None,
+                aliases: None,
+                summary: Some("𠮷後".to_string()),
+                content: Some("𠮷本文".to_string()),
+                tags: None,
+            },
+        )
+        .await
+        .unwrap();
+        let after = spans();
+        assert_eq!(
+            after,
+            vec![
+                json!([0, 3, "ai", "__lane_summary__", null, null]),
+                json!([0, 4, "ai", "__lane_content__", null, null]),
+            ]
+        );
+        let journal: String = server.conn.lock().unwrap().query_row(
+            "SELECT id FROM undo_journal WHERE entity_id = ?1 AND op_kind = 'update' AND surface = 'mcp'",
+            [&entry],
+            |row| row.get(0),
+        ).unwrap();
+        for (direction, expected) in [("undo", before), ("redo", after)] {
+            let payload: AgentUndoJournalPayload = serde_json::from_value(json!({
+                "requestId": format!("mcp-span-{direction}"),
+                "projectId": "p1",
+                "sessionId": "native-history",
+                "journalId": journal,
+                "direction": direction,
+                "authorityRoute": "history-replay",
+                "origin": direction,
+                "caller": "undo-redo-command",
+                "controls": ["original-transaction", "journal-lineage", "typed-writer",
+                    "occ", "change-event", "change-feed"],
+            }))
+            .unwrap();
+            agent_undo_journal_impl(&server.conn, payload).unwrap();
+            assert_eq!(spans(), expected, "{direction}");
+        }
+    }
+
+    #[tokio::test]
     async fn update_codex_entry_uses_client_occ_and_deduplicates_retry() {
         let server = make_writable_server();
         create_codex_entry(
