@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 mod note_body_save;
 
 #[cfg(test)]
-#[path = "scene_body/tests_note_save.rs"]
-mod tests_note_save;
+#[path = "scene_body/note_save_tests.rs"]
+mod note_save_tests;
 
 use crate::{
     change_events::AppendChangeEvent,
