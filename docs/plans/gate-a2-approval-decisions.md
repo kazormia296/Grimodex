@@ -129,6 +129,15 @@ legacy の送信（`send_agent_message`）で、応答の記録が成功した�
 - **残り**：Mastra の回から画面への委譲を経た往復の試験は無い（発行元の指定は静的な試験、指定のある record が通ることは router の試験）。実 Electron での再読込・profile 切替は 3-5。A3 の記録の旗が開いていると、Mastra の画面への委譲 2 つは台帳の文脈が無いので拒まれる（直しは Mastra の担当。記録の旗を開ける前の項目）。
 - **画面の旗との関係**：画面の旗だけ開くと承認が飛ばされ、main の旗だけ開くと保護の書き換えが全部使えない。2 つは同じ PR で同時に開け、値の一致を静的な試験で固定する（2026-12-07 の統合の技術判断。利用者の回答ではない）。開ける順は版の前の旗の計画に置き、開ける前に利用者に伺う。
 
+### 実 main の往復の spec（A2 の実接続 3-5、1 回目）
+
+`electron/main/agentApprovalLegacy.pipeline.spec.ts` は、実の Native・router・profile の gate・記録の組み立て・承認の部品を通す（差し替えは electron の module、provider の応答、API key だけ）。旗は閉じたままで、spec の中で開いた時の配線を組む。
+
+- 固定したこと：伏線の作成と版つきの更新が、承認の後に実の DB に書かれ台帳が `committed` になる／カードを出した後の作者の変更は `superseded`／拒否は書かない／保護の呼び出しに旧い許可が付かない／回答前の手動の Stop（`finalizing` → `finalized`）は Run と Interaction が `cancelled`／作品の切替の語は Run が `interrupted` で Interaction が `pending` のまま／承認の後の Stop と再読込は書かない／終わった・知らない承認の `answer` と `get` は閉じた結果。
+- この spec は、router の直前の検査を単独では固定しない（同じ状況を台帳も拒む）。直前の検査は単体の試験の変異で固定する。
+- 残り：quit、workspace と profile の切替、再起動の後の `begin`、年表などほかの版つきの対象（reader の接続の後）、`begin` と記録の書込みの競合、画面を通した往復。
+- 待ちの回に `closed` の終端の語を送ると記録されない（Native の終端は `running` からだけ）。今の画面の手動の Stop はこの順を送らない。A3 の担当に 2026-12-07 に伝えた。
+
 DR-A3-9 の `ask_user` slot 保持を前提にする。Stop では pending Interaction が取消され、workspace／profile 切替・quit・timeout では Run が中断し pending Interaction を残す。2a の index は維持し、Release B 版に差し替える。
 
 ## 5. 影響と PR の分け方
