@@ -11,6 +11,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 import type { publishCurrentProjectId } from "../../src/application/project/currentProjectAuthority.js";
 import type { AuthorshipMark } from "../../src/features/attribution/AuthorshipMark.js";
+import type { ForeshadowSetupMark } from "../../src/features/foreshadow/marks/ForeshadowSetupMark.js";
 import type { setCurrentWorkspaceIdentity } from "../../src/runtime/workspaceIdentity.js";
 import {
   IPC,
@@ -98,6 +99,9 @@ interface RendererModules {
   "@/features/attribution/AuthorshipMark": {
     AuthorshipMark: typeof AuthorshipMark;
   };
+  "@/features/foreshadow/marks/ForeshadowSetupMark": {
+    ForeshadowSetupMark: typeof ForeshadowSetupMark;
+  };
   "@/features/project/api": {
     createProject(data: { id: string; title: string }): Promise<unknown>;
   };
@@ -112,7 +116,10 @@ interface RendererModules {
     updateNode(id: string, data: { title: string }): Promise<unknown>;
   };
   "@/features/tree/treeStore": {
-    useTreeStore: { setState(state: { projectId: string }): void };
+    useTreeStore: {
+      setState(state: { projectId?: string; nodes?: StoreNode[] }): void;
+      getState(): { nodes: StoreNode[] };
+    };
   };
   "@/features/timelapse/recorder": {
     setRecorderEnabled(enabled: boolean): void;
@@ -149,6 +156,8 @@ interface RendererModules {
     _resetBodyMentionScanSchedulerForTests(): void;
   };
 }
+
+type StoreNode = { id: string; nodeType: NodeType };
 
 // Vite resolves the aliases while Electron's Node-only tsc skips DOM sources.
 function renderer<K extends keyof RendererModules>(
@@ -231,7 +240,10 @@ beforeAll(async () => {
   const { AuthorshipMark } = await renderer(
     "@/features/attribution/AuthorshipMark",
   );
-  schema = getSchema([StarterKit, AuthorshipMark]);
+  const { ForeshadowSetupMark } = await renderer(
+    "@/features/foreshadow/marks/ForeshadowSetupMark",
+  );
+  schema = getSchema([StarterKit, AuthorshipMark, ForeshadowSetupMark]);
   expect(
     await invoke("timelapse_enabled_set", {
       expectedWorkspacePath: workspacePath,
@@ -266,7 +278,21 @@ afterAll(async () => {
 
 async function create(id: string, nodeType: NodeType, projectId = PROJECT) {
   const tree = await renderer("@/features/tree/api");
-  return tree.createNode({ id, projectId, nodeType, title: id, sortOrder: id });
+  const created = await tree.createNode({
+    id,
+    projectId,
+    nodeType,
+    title: id,
+    sortOrder: id,
+  });
+  // 画面の保存は木の store の種類でノートを分けるので、実画面と同じに載せる。
+  if (projectId === PROJECT) {
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    useTreeStore.setState({
+      nodes: [...useTreeStore.getState().nodes, { id, nodeType }],
+    });
+  }
+  return created;
 }
 
 async function load(id: string, nodeType: TreeTarget["nodeType"] = "note") {
@@ -457,4 +483,25 @@ it("ノートの保存に渡した ProseMirror の打鍵ステップが doc.step
   );
   expect(events).toEqual([{ scene_id: id, payload: expect.any(String) }]);
   expect(JSON.parse(events[0].payload)).toEqual({ steps });
+});
+
+it("版の無い伏線の印があるノートも保存でき、印は本文に残り行は作らない", async () => {
+  const id = "note-foreshadow-mark";
+  await create(id, "note");
+  const { binding } = await load(id);
+  const mark = schema.mark("foreshadowSetup", {
+    setupId: "setup-in-note",
+    foreshadowId: "foreshadow-in-note",
+  });
+  const doc = schema.node("doc", null, [
+    schema.node("paragraph", null, schema.text("印のある本文", [mark])),
+  ]);
+  const saved = await saveEditor(binding, doc);
+  expect(await load(id)).toMatchObject({
+    binding: saved,
+    content: doc.toJSON(),
+  });
+  expect(
+    await rows("SELECT id FROM foreshadow_setups WHERE scene_id = ?", [id]),
+  ).toEqual([]);
 });
