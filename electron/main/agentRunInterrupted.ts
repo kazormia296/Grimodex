@@ -480,6 +480,7 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   )
     return unavailable();
   const { checkpoint } = result;
+  const ledger: readonly unknown[] = result.ledger;
   if (checkpoint.v !== 1) {
     if (isVersion(checkpoint.v)) return unavailable();
     return { ...unverifiedOrigin };
@@ -501,12 +502,13 @@ export async function readInterruptedOrigin(reader: Reader, row: RunView) {
   return {
     origin,
     checkpoint,
+    ledger,
     digest: result.checkpointDigest,
     beforeResponse:
       checkpoint.phase === "awaiting_response" &&
       checkpoint.conversation.length === 0 &&
       checkpoint.question === null &&
-      result.ledger.length === 0 &&
+      ledger.length === 0 &&
       row.waitingFor === null,
   } as const;
 }
@@ -686,6 +688,7 @@ async function projectStatus(
     phase: state.phase,
     waitingFor: row.waitingFor,
     resumable: state.phase === "resumable",
+    resumeKind: state.phase === "resumable" ? "before_response" : null,
     contentAvailable: state.plan !== "unavailable" && state.plan?.user != null,
     savedPendingDiscard: state.phase === "saved_pending_discard",
     userMessageComplete,

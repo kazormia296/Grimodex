@@ -10,6 +10,7 @@ import type {
 
 export type IdentityCorrectionRuleKind =
   | "must-link-surface"
+  | "cannot-link-surface"
   | "cannot-link-entries"
   | "preferred-binding"
   | "preferred-canonical-name"

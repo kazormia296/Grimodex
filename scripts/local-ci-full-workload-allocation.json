@@ -53,7 +53,7 @@
     },
     {
       "path": "src-tauri/Cargo.lock",
-      "sha256": "f8d8d317ed90d4c4c25bb185ef877c5878739f5443e37718a740565770691789"
+      "sha256": "e77b501449378158bdffc2c8a4d3968c759746fe511565c56b1d03967654e39c"
     },
     {
       "path": "electron/native/grimodex-node/Cargo.toml",
@@ -117,7 +117,7 @@
     },
     {
       "path": "src/db/generated/schema-contract.json",
-      "sha256": "09f1604b6fffaef60fbd83051427383b0baf896eaf1e09ec9404c852785bc302"
+      "sha256": "553bf87e647eb1dc486941aa4083eab3fd5359b2342df53707e3117ea3a6601f"
     },
     {
       "path": "docs/pr610-full-workload-risk.md",
