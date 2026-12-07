@@ -12,6 +12,7 @@ Proposed（実装・公開の承認ではない）
 - [ADR 006](006-narrative-mutation-authority-routes.md)：作者による human-direct mutation と typed native writer。本 ADR の規則変更も既存の権限境界を通す案とする。
 - [ADR 009](009-chronicle-temporal-model.md)：場面 scope の `any` / `exact` の契約。本 ADR ではこの scope 形式を使う案とする。
 - [ADR 013](013-ai-disclosure-policy.md)：AI への開示方針。本 ADR はこれを置き換えず、既存の開示判定を引き続き適用する。
+- [DR-M3-50](../plans/nir1-lane-decisions/m3-decisions.md)：Codex 抽出で「別人」を覚える場合の適用、承認、作者の操作。
 - [Narrative Semantic Core roadmap](../plans/narrative-semantic-core-roadmap.md)：Epic P0-A の ERM-0〜ERM-3 と Exit criteria を対象とする。
 
 作者の回答により、新しい ADR として記録し、ADR 005 には参照だけを加える方針である。ADR 005 の Iron Law は変更しない。番号 015 は本 checkout での候補であり、統合時に重複がないか確認する。
@@ -45,11 +46,12 @@ Proposed（実装・公開の承認ではない）
 
 ### 2. 規則の型と適用先
 
-規則は immutable revision として保存し、作者が宣言した scope 内の決定的な照合に使う。次の 5 種を対象とする。
+規則は immutable revision として保存し、作者が宣言した scope 内の決定的な照合に使う。次の表には roadmap の 5 種と DR-M3-50 の追加型を示す。
 
 | 規則 | 意味 | 主な適用先 |
 | --- | --- | --- |
 | `must-link-surface` | 正規化した表記を特定の Entry に結ぶ。 | 抽出・取込み時の表記解決 |
+| `cannot-link-surface` | 正規化した表記について特定の Entry を作品全体（`any`）で候補から外す。 | Codex 抽出時の照合、確認待ち提案の当て直しと承認 |
 | `cannot-link-entries` | 同一 project 内の Entry の組を、指定 scope で同一 entity として扱わない。 | 同一人物・merge proposal の抑止 |
 | `preferred-binding` | 表記に複数の exact 候補があるとき、指定 Entry を優先する。 | 抽出・取込み時の候補選択 |
 | `preferred-canonical-name` | Entry の canonical name を指定する。旧名を alias に残すかを記録する。 | 表示名と関連する提案 |
@@ -112,6 +114,8 @@ Codex 抽出では 2026-12-06 から、結び先が分かれる表記は結び�
 
 応答には更新件数と、更新されなかった理由ごとの件数を含める。部分失敗を成功件数に混ぜない。既存の proposal revision 経路で安全に実現できるかは未確認である。
 
+DR-M3-50 の `cannot-link-surface` は既存の当て直しを使う。結び先を外した確認待ち提案は未解決にし、`rule-unbound` として履歴に残す。結果は外した件数（`unbound`）も表示する。反映に失敗した版は控えに残し、同じ版を再試行できる。現行の除外規則に当たる結び先の承認は止める。確認画面を開き直した場合は、適用履歴に加え、現行の除外規則が保存名簿の項目に当たる確認待ち提案を一括承認から外す。
+
 #### 5.2 Merge / Split と影響表示
 
 Merge / Split は変更前に影響を列挙する Proposal とし、Change Feed の依存更新だけで commit しない。影響一覧は少なくとも次の領域を対象にする案とする。
@@ -144,6 +148,8 @@ Merge / Split は影響を見せてまとめて行い、取り消せる。取り
 - 作品全体規則がある表記に場面規則を作る前に、例外であることを表示する。
 - 規則を作らない選択肢を残す。
 - cannot-link は二つの Entry を同一 entity とする提案を止める操作として示す。
+- `VITE_CODEX_IDENTITY_CORRECTION_UI` を有効にした確認画面では、却下した提案の表記を正確な根拠の引用で確認でき、結び先が保存名簿にある場合、表記・却下した版・項目を確認して［覚える］を押すと `cannot-link-surface` を作れる。通常の却下は規則を作らない。
+- 同じ組を結ぶ規則（場面規則を含む）があれば、項目の［追跡］で先に撤回する。負の規則も［追跡］で確認・撤回できる。撤回した項目は次回の解析から候補に戻り、すでに結び先を外した確認待ち提案は未解決のまま残る。
 - Merge / Split は別の Proposal とし、変更前に影響と未解決領域を示す。
 - 規則の一覧で scope、Entry、状態、provenance、適用履歴を確認できるようにする。撤回は新 revision として行う。
 - 内部型名を主要な UI 文言として表示しない。
@@ -159,7 +165,7 @@ UI と画面の公開時期、既存 review 画面の作者向け提供状態は
 | 矛盾する規則を fail closed し、Structure Health に示す | 勝者を推測せず unresolved とし、rule revision、対象、scope、理由を診断できる。 |
 | Merge / Split の impact preview と Undo が dependent data を orphan しない | 全影響群の対象と件数を示し、未解決参照を隠さず apply を止める。atomic commit を Undo し、参照、lineage、dependent data を復元する。 |
 
-これらに加え、5 種すべての型と適用先、backup / restore、規則保存直後の非 AI 当て直しが各々の経路で検証されることを受入れに含める。部分失敗や stale input を成功として数えない。
+これらに加え、表に記載した型と適用先、backup / restore、規則保存直後の非 AI 当て直しが各々の経路で検証されることを受入れに含める。部分失敗や stale input を成功として数えない。
 
 本文の位置付き mention index と共通 Codex-ID reverse lookup が揃うまでは、完全な影響 preview を満たした扱いにしない。Split 後の参照割当てが未解決なら apply を許さない。評価閾値や Gold は本 ADR では変更しない。
 

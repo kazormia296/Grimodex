@@ -1,3 +1,6 @@
+// @vitest-environment happy-dom
+import { createElement } from "react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   IdentityCorrectionSurfaceInput,
@@ -6,6 +9,7 @@ import type {
 } from "../../../electron/shared/ipcContract";
 import type { BindCodexEntityPayload } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { CodexIdentityRuleExcludedError } from "./extraction/blockedReasons";
 
 beforeEach(() => {
   setCurrentWorkspaceIdentity({ path: "/w", openRevision: 1 });
@@ -38,6 +42,7 @@ const failTaskMock = vi.hoisted(() => vi.fn());
 const captureWorkspaceBindingMock = vi.hoisted(() => vi.fn());
 const getRunReviewBundleMock = vi.hoisted(() => vi.fn());
 const readCarryoverSourceMock = vi.hoisted(() => vi.fn());
+const createIdentityCorrectionRuleMock = vi.hoisted(() => vi.fn());
 
 vi.mock("./codexCatalogRevision", () => ({
   captureCodexCatalogRevision: captureCodexCatalogRevisionMock,
@@ -51,6 +56,11 @@ vi.mock("./extraction/entityCandidatePrepass", () => ({
 vi.mock("./identityCorrectionApi", () => ({
   resolveIdentityCorrectionSurfaces: resolveIdentityCorrectionSurfacesMock,
   applyIdentityCorrectionExtraction: applyIdentityCorrectionExtractionMock,
+  listIdentityCorrectionRules: vi.fn(async () => []),
+  createIdentityCorrectionRule: createIdentityCorrectionRuleMock,
+}));
+vi.mock("./identityCorrection/pendingReapply", () => ({
+  addPendingReapply: vi.fn(async () => {}),
 }));
 vi.mock("@/application/narrative-extraction/runRepository", () => ({
   createRun: createRunMock,
@@ -99,8 +109,12 @@ import {
   bulkApproveSafeCodexStructureProposals,
   decideCodexStructureProposal,
   getCodexStructureExtractionReview,
+  reviseCodexStructureProposal,
   startCodexStructureExtraction,
 } from "./codexStructureExtractionApi";
+import { RememberExclusionSection } from "./identityCorrection/RememberExclusionSection";
+import "./identityCorrection/learnedRulesTranslations";
+import { useReapplyLedgerStore } from "./identityCorrection/reapplyLedgerStore";
 import { summarizeRuleOutcome } from "./extraction/identityCorrectionBinding";
 import {
   bindPayloadToRuleEntry,
@@ -439,6 +453,118 @@ describe("startCodexStructureExtraction: identity corrections", () => {
     getRunReviewBundleMock.mockReset();
     readCarryoverSourceMock.mockReset();
   });
+
+  it.each(["実行直後", "開き直し"])(
+    "%sに短く編集した却下提案から元の表記を覚える",
+    async (path) => {
+      const original = "テスト人物・乙";
+      const renamed = "テスト人物";
+      const entry = existingEntry("テスト項目", [original]);
+      resolveIdentityCorrectionSurfacesMock.mockResolvedValue({
+        resolutions: [{ byScene: [] }],
+      });
+      const projection = await runExtraction({
+        text: original,
+        surfaces: [original],
+        existingEntries: [entry],
+        persist: true,
+      });
+      const proposalId = projection.proposals[0]!.proposalId;
+      const store = useCodexStructureExtractionStore.getState();
+      store.setProjection(projection);
+      appendRevisionMock.mockResolvedValueOnce({ revisionId: "edited-r2" });
+      appendHumanDecisionMock.mockResolvedValueOnce({ decisionId: "rejected" });
+      await reviseCodexStructureProposal({
+        proposalId,
+        patch: { canonicalName: renamed },
+      });
+      await decideCodexStructureProposal({ proposalId, status: "rejected" });
+      const edited =
+        useCodexStructureExtractionStore.getState().projection!.proposals[0]!;
+      expect(edited.displayTitle).toBe(renamed);
+      expect(edited.status).toBe("rejected");
+
+      if (path === "開き直し") {
+        const saved = saveProposalSetMock.mock.calls[0]![0];
+        const origin = saved.proposals[0].payloadJson.reviewPayload;
+        expect(origin.canonicalName).toBe(original);
+        const artifact = finishTaskMock.mock.calls[0]![0].artifacts[0];
+        getRunReviewBundleMock.mockResolvedValueOnce({
+          runId: projection.runId,
+          projectId: projection.projectId,
+          artifacts: [
+            {
+              ...artifact,
+              runId: projection.runId,
+              payloadStorage: "inline-json",
+            },
+          ],
+          stageReceipts: [],
+          proposalSet: {
+            proposalSetId: projection.proposalSetId,
+            summaryJson: saved.summaryJson,
+          },
+          proposals: [
+            {
+              ...saved.proposals[0],
+              status: edited.status,
+              currentRevisionId: edited.revisionId,
+              payloadJson: appendRevisionMock.mock.calls[0]![0].payloadJson,
+              identityOriginSurface: origin.canonicalName,
+            },
+          ],
+        });
+        const reopened = await getCodexStructureExtractionReview(
+          projection.runId,
+          {
+            projectId: projection.projectId,
+            workspacePath: "/w",
+            openRevision: 1,
+            folderId: "f1",
+          },
+          { forceNative: true },
+        );
+        store.setProjection(reopened);
+      }
+      store.selectProposal(proposalId);
+      const selected = useCodexStructureExtractionStore.getState().projection!;
+      expect(selected.proposals[0]!.revisionId).toBe("edited-r2");
+      expect(selected.proposals[0]!.displayTitle).toBe(renamed);
+      createIdentityCorrectionRuleMock.mockReset().mockResolvedValue({
+        id: "exclusion",
+        kind: "cannot-link-surface",
+        scope_kind: "any",
+        surface_text: original,
+        entry_id: entry.sourceKey,
+      });
+      useReapplyLedgerStore.setState({ busy: {}, pending: {} });
+      render(
+        createElement(RememberExclusionSection, {
+          projectId: selected.projectId,
+          proposal: selected.proposals[0]!,
+          catalog: selected.catalog,
+          reapply: vi.fn(async () => {}),
+        }),
+      );
+      const button = await screen.findByTestId(
+        "codex-remember-exclusion-button",
+      );
+      expect(
+        screen.getByTestId("codex-remember-exclusion").textContent,
+      ).toContain(original);
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(
+          createIdentityCorrectionRuleMock,
+        ).toHaveBeenCalledExactlyOnceWith(projection.projectId, {
+          kind: "cannot-link-surface",
+          scopeKind: "any",
+          surfaceText: original,
+          entryId: entry.sourceKey,
+        }),
+      );
+    },
+  );
 
   it("prepass の seed が空なら resolve を呼ばない", async () => {
     await runExtraction({ text: "誰もいない", surfaces: [] });
@@ -1453,7 +1579,7 @@ describe("startCodexStructureExtraction: identity corrections", () => {
         proposalId: excludedProposalId,
         status: "approved",
       }),
-    ).rejects.toThrow("Cannot approve Entity");
+    ).rejects.toBeInstanceOf(CodexIdentityRuleExcludedError);
     expect(getRunReviewBundleMock).toHaveBeenCalledTimes(2);
     expect(
       store
@@ -1462,6 +1588,13 @@ describe("startCodexStructureExtraction: identity corrections", () => {
           (row) => row.proposalId === excludedProposalId,
         ),
     ).toMatchObject({ status: "unreviewed", identityRuleExcluded: true });
+    await expect(
+      decideCodexStructureProposal({
+        proposalId: excludedProposalId,
+        status: "approved",
+      }),
+    ).rejects.toBeInstanceOf(CodexIdentityRuleExcludedError);
+    expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1);
   });
 
   it("unchanged/conflict/scene-split items do not send payload or envelope", async () => {
