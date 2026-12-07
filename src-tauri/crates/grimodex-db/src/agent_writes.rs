@@ -5801,6 +5801,13 @@ pub fn agent_undo_journal_impl(
                     &payload.direction,
                 )?;
             } else if row.entity_kind == "event" {
+                // Relations added after the journal was written are not in it.
+                let partners = crate::reference_cascade_feed::collect_for_event_partners(
+                    conn,
+                    &payload.project_id,
+                    &row.entity_id,
+                    event_feed_ids.as_deref().unwrap_or_default(),
+                )?;
                 match payload.direction.as_str() {
                     "undo" => revert_event_undo_in_tx(conn, &payload.project_id, &row)?,
                     "redo" => apply_event_redo_in_tx(conn, &payload.project_id, &row)?,
@@ -5813,7 +5820,9 @@ pub fn agent_undo_journal_impl(
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("event Feed before states disappeared"))?;
                 let after = collect_event_feed_states(conn, &payload.project_id, event_ids)?;
-                replay_narrative_events = Some(event_replay_feed_events(&row, before, &after)?);
+                let mut events = event_replay_feed_events(&row, before, &after)?;
+                events.extend(partners.update_events(conn, &payload.project_id)?);
+                replay_narrative_events = Some(events);
             } else if row.entity_kind == "chronicle_bulk" {
                 replay_narrative_events = Some(crate::chronicle_bulk::replay_chronicle_bulk_in_tx(
                     conn,

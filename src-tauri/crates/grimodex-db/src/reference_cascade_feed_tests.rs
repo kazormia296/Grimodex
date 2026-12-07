@@ -683,3 +683,41 @@ fn a_plot_thread_stays_writable_after_its_start_scene_is_deleted() -> Result<()>
     crate::plot_threads::delete(&db, dto(remove))?;
     Ok(())
 }
+
+#[test]
+fn undoing_an_event_creation_keeps_its_causal_partner_writable() -> Result<()> {
+    for partner_is_cause in [true, false] {
+        let db = db()?;
+        create_node(&db, "folder", "folder", None, "a0")?;
+        create_node(&db, "scene", "scene", Some("folder"), "a0")?;
+        create_event(&db, "partner", json!({"revealSceneId": "scene"}))?;
+        let created = create_event(&db, "created", json!({}))?;
+        let (cause, effect) = if partner_is_cause {
+            ("partner", "created")
+        } else {
+            ("created", "partner")
+        };
+        agent_event_relation_mutate_impl(
+            &db,
+            dto(json!({
+                "requestId": "link", "projectId": PROJECT, "sessionId": SESSION,
+                "causeEventId": cause, "effectEventId": effect,
+            })),
+            true,
+        )?;
+
+        let undone = journal(&db, &created, "undo")?;
+
+        assert_update(
+            &db,
+            &undone,
+            json!({"kind": "chronicle-event", "eventId": "partner"}),
+            &["/relations"],
+        )?;
+        edit_event(&db, "partner", human(), "manual")?;
+        delete_node(&db, "scene")?;
+        delete_node(&db, "folder")?;
+        delete_event(&db, "partner")?;
+    }
+    Ok(())
+}

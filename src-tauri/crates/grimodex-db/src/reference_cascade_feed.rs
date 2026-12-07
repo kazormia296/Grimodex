@@ -124,7 +124,7 @@ impl ReferenceCascade {
             let after_version = before.target.version(&after);
             let change_kind = if changed_paths
                 .iter()
-                .all(|path| path == "/participants" || path == "/sceneIds")
+                .all(|path| matches!(path.as_str(), "/participants" | "/sceneIds" | "/relations"))
             {
                 "association"
             } else {
@@ -203,6 +203,38 @@ pub(crate) fn collect_for_codex(
             ("/locationCodexId", "/eventData/locationCodexId"),
             ("/participants", "/participants"),
         ],
+    )?;
+    Ok(before)
+}
+
+/// Events causally linked to an event that a replay is about to remove. The
+/// relations cascade with it and are part of each partner's digest. Partners the
+/// replay already reports are skipped.
+pub(crate) fn collect_for_event_partners(
+    conn: &Connection,
+    project_id: &str,
+    event_id: &str,
+    reported: &[String],
+) -> anyhow::Result<ReferenceCascade> {
+    let mut before = ReferenceCascade::default();
+    let mut partners = select_ids(
+        conn,
+        "SELECT id FROM events
+          WHERE project_id = ?1 AND id <> ?2
+            AND id IN (SELECT effect_event_id FROM event_relations WHERE cause_event_id = ?2
+                       UNION
+                       SELECT cause_event_id FROM event_relations WHERE effect_event_id = ?2)
+          ORDER BY id",
+        project_id,
+        event_id,
+    )?;
+    partners.retain(|id| !reported.contains(id));
+    before.collect(
+        conn,
+        project_id,
+        &partners,
+        Target::Event,
+        &[("/relations", "/relations")],
     )?;
     Ok(before)
 }
