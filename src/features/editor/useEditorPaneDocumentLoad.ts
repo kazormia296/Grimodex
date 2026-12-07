@@ -275,9 +275,10 @@ export function useEditorPaneDocumentLoad({
         // currently loaded canonical document without making this load effect
         // re-run merely because commitLoad published its key.
         const currentDocumentStateKey = externalReloadRef.current.key;
+        const seenReloadNonce = externalReloadRef.current.nonce;
         const externalReloadRequested =
           currentDocumentStateKey !== null &&
-          externalReloadRef.current.nonce !== externalReloadNonce;
+          seenReloadNonce !== externalReloadNonce;
         externalReloadRef.current = {
           key: currentDocumentStateKey,
           nonce: externalReloadNonce,
@@ -360,9 +361,11 @@ export function useEditorPaneDocumentLoad({
           target.nodeType === "scene" &&
           target.storage === "database"
         ) {
-          const previous = previousSceneSave(target, abandoned.signal, () =>
-            setSaveFinishedNonce((n) => n + 1),
-          );
+          const previous = previousSceneSave(target, abandoned.signal, () => {
+            // 上限の後の読み直しも、同じ再読込みの要求として扱う（帯を閉じる）。
+            externalReloadRef.current.nonce = seenReloadNonce;
+            setSaveFinishedNonce((n) => n + 1);
+          });
           if (previous) {
             await previous;
             if (isLoadStale()) return;

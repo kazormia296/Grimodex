@@ -117,7 +117,7 @@ const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
 const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
-/** 保存の実行中か、自動の再試行を予定しているか。失敗して止まった分は含めない。 */
+/** 保存か flush の実行中、または自動の再試行の予定がある。失敗して止まった分は含めない。 */
 const autoSaveWriteChecks = new WeakMap<AutoSave, () => boolean>();
 
 /**
@@ -719,7 +719,10 @@ export function createAutoSave(
     if (timerArmed && pending && !inFlight) armTimer();
   }
 
+  /** 実行中の flush の数。drain の合間に書き直すことがあるので、待つ側が数える。 */
+  let flushing = 0;
   async function flush(options?: AutoSaveFlushOptions) {
+    flushing++;
     const singlePass = options?.editorStaysOpen === true;
     if (options?.preexistingDraft === true) {
       // A provider flush may arrive after a background drain has started. Keep
@@ -772,6 +775,8 @@ export function createAutoSave(
     } finally {
       // Do not let a lifecycle-only permit authorize a later ordinary save.
       if (!inFlight) preexistingDraftPermit = false;
+      flushing--;
+      notifyAutoSaveUnsavedState();
     }
   }
 
@@ -795,7 +800,7 @@ export function createAutoSave(
   );
   autoSaveWriteChecks.set(
     instance,
-    () => inFlight !== null || (pending && timerArmed),
+    () => flushing > 0 || inFlight !== null || (pending && timerArmed),
   );
   return instance;
 }

@@ -1785,6 +1785,40 @@ describe.each(["linear", "別の pane"] as const)(
       }
     }, 30_000);
 
+    // linear は読込みの成功で帯を片付けるので、pane だけ。
+    it.runIf(target === "別の pane")(
+      "上限の後の読み直しも、帯の再読み込みの要求を引き継いで帯を閉じる",
+      async () => {
+        vi.useFakeTimers({ shouldAdvanceTime: true });
+        try {
+          const { releaseA, releaseB, receiverIndex } =
+            await switchWhileSaving();
+          act(() => {
+            useExternalWriteStore.getState().pushConflict({
+              documentKey: SPLIT_KEY,
+              sceneId: SCENE_ID,
+              domain: "editor",
+              opType: "doc.step",
+              entityId: SCENE_ID,
+            });
+            useExternalWriteStore.getState().bumpReloadNonce(SPLIT_KEY);
+          });
+          await act(() => vi.advanceTimersByTimeAsync(PREVIOUS_SAVE_WAIT_MS));
+          await expectWaiting(receiverIndex);
+          await releaseA();
+          await releaseB();
+
+          await loadedEditor(receiverIndex, "start.[A][B]");
+          await waitFor(() =>
+            expect(useExternalWriteStore.getState().conflicts).toHaveLength(0),
+          );
+        } finally {
+          vi.useRealTimers();
+        }
+      },
+      30_000,
+    );
+
     it("前の保存が失敗した時は、残った分の自動の再試行を待ってから、確定している本文を読む", async () => {
       const { releaseA, releaseB, receiverIndex } = await switchWhileSaving(
         false,

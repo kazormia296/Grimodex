@@ -148,6 +148,29 @@ describe("閉じた画面の保存を待つ", () => {
     expect(reader.resolved).toHaveBeenCalled();
   });
 
+  it("実行中の保存の失敗を受けて flush が書き直す間も待つ", async () => {
+    const { save, calls } = controlledSave();
+    const pane = mount(save);
+    pane.type();
+    await advance(DEBOUNCE_MS);
+    pane.type();
+    pane.close();
+    const reader = read();
+    calls[0]!.fail();
+    await settle();
+    await advance(DEBOUNCE_MS);
+    // 背景の再試行の最中に、書き直しを約束する flush が重なる。
+    const quiesce = flushAllAutoSaves({ preexistingDraft: true });
+    calls[1]!.fail();
+    await settle();
+    expect(save).toHaveBeenCalledTimes(3);
+    expect(reader.resolved).not.toHaveBeenCalled();
+    calls[2]!.ok();
+    await quiesce;
+    await settle();
+    expect(reader.resolved).toHaveBeenCalled();
+  });
+
   it.each([
     ["外部の競合で止める（pause）", (a: AutoSave) => a.pause()],
     ["破棄する（cancel）", (a: AutoSave) => a.cancel()],
