@@ -246,14 +246,12 @@ describe("revealScene marks on the four chronicle read tools", () => {
     "get_event_detail",
     "get_character_timeline",
   ] as const)(
-    "%s leaves unmarked output and reads unchanged when no event has a disclosure scene",
+    "%s omits revealScene without a disclosure scene and reads the position context once",
     async (tool) => {
       const { item, c } = await run(tool, "s3", null);
       expect(item && Object.hasOwn(item, "revealScene")).toBe(false);
-      expect(c.chronicle.getReadingOrder).not.toHaveBeenCalled();
-      expect(c.getTreeState).toHaveBeenCalledTimes(
-        tool === "get_event_detail" ? 2 : 1,
-      );
+      expect(c.chronicle.getReadingOrder).toHaveBeenCalledTimes(1);
+      expect(c.getTreeState).toHaveBeenCalledTimes(2);
     },
   );
 });
@@ -283,6 +281,135 @@ describe("the table of the chronicle tools", () => {
   });
 });
 
+describe("positions relative to the current scene", () => {
+  const events = [
+    event("undated", { ordinal: "a0", primaryCodexId: "c1" }),
+    event("linked-later", {
+      ordinal: "a1",
+      startTime: 40,
+      primaryCodexId: "c1",
+    }),
+    event("earlier", {
+      ordinal: "a2",
+      startTime: 10,
+      primaryCodexId: "c1",
+    }),
+  ];
+  const sceneEvents = [{ sceneId: "s2", eventId: "linked-later" }];
+
+  it("sorts both lists by story time, with a future linked event marked current", async () => {
+    const { executors } = makeCtx({
+      events,
+      sceneEvents,
+      nodes: [
+        NODES[0]!,
+        scene("s2", "a1", {
+          chronicleStartTime: 20,
+          chronicleStartGranularity: "day",
+        }),
+      ],
+      activeSceneId: "s2",
+    });
+    for (const result of [
+      await executors.list_events({}),
+      await executors.get_character_timeline({ codexId: "c1" }),
+    ]) {
+      expect(result.content).toMatchObject({
+        currentScene: { id: "s2", time: { source: "scene", startTime: 20 } },
+        events: [
+          { id: "earlier", position: "before" },
+          { id: "linked-later", position: "current" },
+          { id: "undated", position: "unknown" },
+        ],
+      });
+    }
+    const { content } = await executors.get_event_detail({
+      eventId: "linked-later",
+    });
+    expect(content).toMatchObject({ position: "current" });
+  });
+
+  it.each([null, "missing"])(
+    "returns unknown positions with no matching scene (%s)",
+    async (activeSceneId) => {
+      const { executors } = makeCtx({ events, sceneEvents, activeSceneId });
+      for (const result of [
+        await executors.list_events({}),
+        await executors.get_character_timeline({ codexId: "c1" }),
+      ]) {
+        expect(result.content).toMatchObject({
+          currentScene: null,
+          events: [
+            { position: "unknown" },
+            { position: "unknown" },
+            { position: "unknown" },
+          ],
+        });
+      }
+      const { content } = await executors.get_event_detail({
+        eventId: "linked-later",
+      });
+      expect(content).toMatchObject({
+        currentScene: null,
+        position: "unknown",
+      });
+    },
+  );
+
+  it("treats a linked scene outside the reading order (archived) as no current scene", async () => {
+    const { executors } = makeCtx({
+      events,
+      sceneEvents,
+      nodes: [NODES[0]!, scene("s2", "a1", { archivedAt: "archived" })],
+      activeSceneId: "s2",
+    });
+    const { content } = await executors.list_events({});
+    expect(content).toMatchObject({
+      currentScene: null,
+      events: [
+        { position: "unknown" },
+        { position: "unknown" },
+        { position: "unknown" },
+      ],
+    });
+  });
+
+  it("uses the same proxy date as the snapshot from an event outside both filters", async () => {
+    const { executors } = makeCtx({
+      activeSceneId: "s2",
+      lang: "en",
+      events: [
+        event("anchor", { startTime: 20, kind: "birth", precision: "approx" }),
+        events[1]!,
+      ],
+      sceneEvents: [{ sceneId: "s1", eventId: "anchor" }],
+    });
+    const snapshot = await executors.get_chronicle_state({});
+    const { formattedDate } = (
+      snapshot.content as { time: { formattedDate: string } }
+    ).time;
+    expect(formattedDate).toBeTruthy();
+    for (const result of [
+      await executors.list_events({ kind: "generic" }),
+      await executors.get_character_timeline({ codexId: "c1" }),
+    ]) {
+      expect(result.content).toMatchObject({
+        currentScene: {
+          id: "s2",
+          title: "scene-s2",
+          time: {
+            source: "proxy",
+            startTime: 20,
+            formattedDate,
+            precision: "approx",
+          },
+        },
+        events: [{ id: "linked-later", position: "after" }],
+      });
+    }
+  });
+});
+
 describe("the project is checked before the arguments and before any read", () => {
   // `projectId: ""` is the empty project; the arguments are missing too, so a
   // tool that looked at them first would answer "… is required" instead.
@@ -303,10 +430,13 @@ describe("the project is checked before the arguments and before any read", () =
     const c = makeCtx({ events: [event("e1")] });
     await c.executors.list_events({});
     expect(c.chronicle.getEvents).toHaveBeenCalledWith("p1");
-    for (const fn of [c.chronicle.getCodexNames, c.chronicle.getCalendar]) {
+    for (const fn of [
+      c.chronicle.getCodexNames,
+      c.chronicle.getCalendar,
+      c.chronicle.getSceneEvents,
+    ]) {
       expect(fn).toHaveBeenCalledWith("p1");
     }
-    expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
     expect(c.chronicle.listHiddenCodexIds).not.toHaveBeenCalled();
   });
 });
@@ -327,7 +457,7 @@ describe("list_events", () => {
     names: { c1: "Alice" },
   };
 
-  it("lists the events in the order the port gave them, with the key order of the renderer's result", async () => {
+  it("lists all events with the key order of the renderer's result", async () => {
     const c = makeCtx(world);
     const r = await c.executors.list_events({});
     expect(r.name).toBe("list_events");
@@ -344,8 +474,9 @@ describe("list_events", () => {
       "startDate",
       "primaryCharacter",
       "precision",
+      "position",
     ]);
-    expect(Object.keys(content)).toEqual(["events"]);
+    expect(Object.keys(content)).toEqual(["currentScene", "events"]);
     expect(r.tokensUsed).toBe(JSON.stringify(r.content).length);
   });
 
@@ -478,7 +609,7 @@ describe("list_events", () => {
     ]);
   });
 
-  it("reads events, names, and calendar before Codex visibility, without a secrecy tree/order/scene read", async () => {
+  it("reads the events and position context before checking Codex visibility", async () => {
     const c = makeCtx(world);
     await c.executors.list_events({});
     expect(c.log).toEqual([
@@ -486,14 +617,15 @@ describe("list_events", () => {
       "getEvents",
       "getCodexNames",
       "getCalendar",
+      "getSceneEvents",
+      "getTreeState",
+      "getReadingOrder",
       "listHiddenCodexIds",
     ]);
     expect(c.chronicle.listHiddenCodexIds).toHaveBeenCalledWith("p1", [
       "c1",
       "c-gone",
     ]);
-    expect(c.chronicle.getReadingOrder).not.toHaveBeenCalled();
-    expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
   });
 });
 
@@ -518,11 +650,11 @@ describe("event secrecy is retired from the chronicle read tools", () => {
     const c = makeCtx(
       secretWorld({ activeSceneId: null, readingOrder: new Map() }),
     );
-    expect(await ids(c)).toEqual(["open", "hid", "never"]);
+    expect(await ids(c)).toEqual(["hid", "never", "open"]);
     expect(c.chronicle.listHiddenCodexIds).not.toHaveBeenCalled();
-    expect(c.getTreeState).toHaveBeenCalledTimes(2); // project id and reveal mark
+    expect(c.getTreeState).toHaveBeenCalledTimes(2); // project id and position context
     expect(c.chronicle.getReadingOrder).toHaveBeenCalledTimes(1);
-    expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
+    expect(c.chronicle.getSceneEvents).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -640,11 +772,13 @@ describe("get_event_detail", () => {
       "startDate",
       "endDate",
       "precision",
+      "position",
       "primaryCharacter",
       "location",
       "participants",
       "scenes",
       "relations",
+      "currentScene",
     ]);
     expect(content.primaryCharacter).toBe("Alice");
     expect(content.location).toBe("Place");
@@ -716,8 +850,8 @@ describe("get_event_detail", () => {
       "getCalendar",
       "listHiddenCodexIds",
       "getTreeState", // the nodes, for the scene titles
+      "getReadingOrder",
     ]);
-    expect(c.chronicle.getReadingOrder).not.toHaveBeenCalled();
   });
 });
 
@@ -763,7 +897,7 @@ describe("get_character_timeline", () => {
     expect(c.chronicle.getEvents).not.toHaveBeenCalled();
   });
 
-  it("lists every involved event by ordinal and uses the earliest birth, including a secret birth", async () => {
+  it("lists every involved event by date and uses the earliest birth, including a secret birth", async () => {
     const r = await makeCtx(timelineWorld).executors.get_character_timeline({
       codexId: "c1",
     });
@@ -772,7 +906,11 @@ describe("get_character_timeline", () => {
       character: string;
       events: Array<Record<string, unknown>>;
     };
-    expect(Object.keys(content)).toEqual(["character", "events"]);
+    expect(Object.keys(content)).toEqual([
+      "character",
+      "currentScene",
+      "events",
+    ]);
     expect(content.events[2]!.precision).toBe("approx");
     expect(content.events.map((e) => e.id)).toEqual([
       "hidden-birth",
@@ -788,6 +926,7 @@ describe("get_character_timeline", () => {
       "startTime",
       "ageAtEvent",
       "precision",
+      "position",
       "revealScene",
     ]);
     expect(content.events[0]!.revealScene).toEqual({
@@ -905,16 +1044,16 @@ describe("get_character_timeline", () => {
       ],
       activeSceneId: "s3",
     });
-    // base 100: (500 - 100) / 360 is 1, (100 - 100) is 0, (300 - 100) is 0, (460 - 100) is 1
+    // base 100, 360 days per year
     expect(events.map((e) => [e.id, e.ageAtEvent])).toEqual([
-      ["b500", 1],
       ["b100", 0],
       ["b300", 0],
       ["later", 1],
+      ["b500", 1],
     ]);
   });
 
-  it("orders the events by the plain string order of the ordinal (not by its number, not by the locale)", async () => {
+  it("breaks ties between undated events by the plain string order of the ordinal", async () => {
     const at = (ordinal: string) =>
       event(`e-${ordinal}`, { ordinal, primaryCodexId: "c1" });
     const events = await timelineOf({
@@ -935,13 +1074,14 @@ describe("get_character_timeline", () => {
       "getCalendar",
       "getCodexNames",
       "listHiddenCodexIds",
+      "getSceneEvents",
       "getTreeState",
       "getReadingOrder",
     ]);
     expect(c.chronicle.listParticipants).toHaveBeenCalledWith("p1");
     expect(c.chronicle.listHiddenCodexIds).toHaveBeenCalledWith("p1", ["c1"]);
     expect(c.chronicle.getReadingOrder).toHaveBeenCalledTimes(1);
-    expect(c.chronicle.getSceneEvents).not.toHaveBeenCalled();
+    expect(c.chronicle.getSceneEvents).toHaveBeenCalledTimes(1);
   });
 });
 

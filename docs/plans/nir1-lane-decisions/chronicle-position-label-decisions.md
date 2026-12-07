@@ -3,7 +3,7 @@
 - 契約：`nir1-chronicle-position-label-proposal/1`（CPL/1）。本文は [nir1-chronicle-position-label-design-draft.md](../nir1-chronicle-position-label-design-draft.md)、台帳は [nir1-l6-l9-execution-plan.md](../nir1-l6-l9-execution-plan.md) の「2026-11-22補足」。
 - この lane は、NIR-1 の残レーンの委任の外である。規則・残る制限・脅威モデルは、ユーザーが確認した。この文書は、確認された本文の範囲内の、実装の技術判断を記す。規則を変える判断は、ここに書かず、ユーザーに伺う。
 - 起案の本文は、台帳に取り込んだ後は変えない。起案の事実と、実装の基点のコードの違いは、ここに記す。
-- この版が扱うのは、§4.1 の 1（視点の人物。V1・V2）と、開示の場面の印（W6・M1b。CSR/1 の N3・N7 と同じ PR 群。節 4。ユーザー確認 156）と、位置の印（W1〜W5）の判定である（節 5。問 146）。位置の印に関わる自動のまとめ・道具は、後の PR で、この文書に足す。
+- この版が扱うのは、§4.1 の 1（視点の人物。V1・V2）と、開示の場面の印（W6・M1b。CSR/1 の N3・N7 と同じ PR 群。節 4。ユーザー確認 156）と、位置の印（W1〜W5）の判定である（節 5。問 146）。アプリの道具 4 本の印（T1〜T5。DR-CPL-10）も扱う。自動のまとめ・年表の状況を読む道具・MCP は、後の PR で、この文書に足す。
 
 ## 1. 実装の前の読み直し（2026-11-22）
 
@@ -107,4 +107,17 @@
 - 分けて返す理由：自動のまとめを `position` で選ぶと、結び付いた「後」や日時なしの出来事が黙って増える（DR-CPL-8 の問い 2）。
 - 結び付きは、基準の場面の id と一致する行だけを数える。基準の場面が無いときは、どれも current にしない（W4）。
 - 確度（W5）と開示の場面（W6）は、呼び手が、出来事の行に並べて返す。
-- 呼び手は、まだ無い。アプリの道具（T1〜T5）につなぐ時に使う。Rust の側（`grimodex_core::chronicle_order`）には足していない。MCP の年表の状況を読む道具に印を付ける時（X1）に、同じ判定を足す。共有の試験用の例（`chronicle_order_vectors.json`）は変えていない。
+- 呼び手は、アプリの道具 4 本（DR-CPL-10）。Rust の側（`grimodex_core::chronicle_order`）には足していない。MCP の年表の状況を読む道具に印を付ける時（X1）に、同じ判定を足す。共有の試験用の例（`chronicle_order_vectors.json`）は変えていない。
+
+### DR-CPL-10　アプリの道具 4 本の返り値の形（T1〜T5。技術判断）
+
+- 基準の場面は、呼び手が渡す送信時の場面である（DR-CPL-8 の問い 1）。その id の node が無いときと、読む順に無いとき（archived の場面など。Main の読み取りの入力と W6 にそろえる）は「基準の場面なし」とし、`currentScene` は `null`、印はすべて `unknown`。
+- 現在地は、年表の状況を読む道具と同じ関数（`resolveSnapshotSceneAnchor`）で、作品の全出来事から解く（kind や人物の絞り込みの前）。
+- `currentScene` は `{ id, title, time: { source, startTime, formattedDate, precision } }`。T4 の「現在地の出どころ」は、`source`（scene／stamped／proxy／none）と `precision`（unknown は不確実な仮の日時）で表す。語は、状況を読む道具の `time` にそろえた。`proxySceneId` と季節は入れない。
+- `list_events`・`get_character_timeline` は `currentScene` を足し、各行の `precision` の後に `position` を足す。`get_event_detail` は `position` と `currentScene`。`search_events` は各 hit に `precision` と `position` を足し、`currentScene` は付けない。順位・件数・`summary` は変えず、出来事の行が引けない hit は `unknown` で残す。
+- 並び：`list_events`・`get_character_timeline` は、日時の順（CED/1 の K1。日時なしは末尾）に変えた（T2）。年齢の基準と、因果の相手の題は変えない。
+- `search_events` には、Codex の項目に由来する値を足さない。再開の露出の分類（`agentRunToolExposure.ts` の `search_events: "none"`）の前提を保つ。
+- 説明：印の読み方と `currentScene` の読み方を定数にして足した（`search_events` は印の読み方だけ）。`current` は日時が先や無しの出来事にも付くことと、借りた現在地では重なる出来事が `before` になることを、説明に書いた。定義の固定 bytes と返り値の固定値を作り直し、差分は PR の本文に示す。
+- 画面側の IR の経路（閉じている）の `search_events` にも、同じ欄を足した。読む順序は変えず、暦の読みを 1 回足した。
+- 残る制限：年表の状況を読む道具と自動のまとめには、まだ印が無い（次の PR）。MCP の一覧・詳細・人物の年表には付けない（X2）。IR の経路（閉じている）は、欄が増えた分、同じ上限に入る件数が減ることがある。
+- Mastra の経路（閉じている）には、次の既存の差がある。この PR では直さず、Mastra の担当に伝える。作品・フォルダのチャットでは送信時の場面を道具に渡さないので、印はすべて `unknown` になる（開示の印も同じ）。日付の整形の言語が、画面側は表示の言語、Main は作品の言語になる（`startDate` も同じ）。

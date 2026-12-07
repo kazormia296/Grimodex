@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { SEARCH_EVENTS_DESCRIPTION } from "@/../electron/shared/agentReadToolDefinitions";
 import { CHAT_AGENT_IR_QUERY_UTF16_MAX } from "@/../electron/shared/chatAgentIrWire";
 import { CHAT_IR_CLASS_NOTE } from "./chatIrStatusText";
 
@@ -9,11 +10,6 @@ import { CHAT_IR_CLASS_NOTE } from "./chatIrStatusText";
  */
 
 type Definitions = typeof import("./toolDefinitions");
-
-/** The description before chat IR S1-B (what the closed constant must keep). */
-const SEARCH_EVENTS_TODAY =
-  "Semantic search of the chronicle (in-world fabula timeline) events by *meaning*, not keywords. Embeds the query and matches it against each event's title, note, primary character, location, and participant names. Use for natural-language questions like 'when does the protagonist first betray someone', 'events at the shrine', 'the battle where the king dies'. Returns eventId, title, kind, and score (cosine similarity), best matches first. Follow up with get_event_detail for full detail. Complements list_events (which lists in chronicle order without ranking)." +
-  " Events may include revealScene {id, title, revealedToReader}: the scene where the author reveals the event to readers. When revealedToReader is false, readers do not know it yet at the current scene, so do not write it as something readers already know; when revealedToReader is absent, it was not judged.";
 
 async function load(enabled: boolean): Promise<Definitions> {
   vi.resetModules();
@@ -44,10 +40,12 @@ describe("search_events description and the chat IR constant", () => {
 
   it("is today's text while the constant is false, everywhere it is read", async () => {
     const defs = await load(false);
-    expect(descriptionOf(defs.snapshotAgentTools())).toBe(SEARCH_EVENTS_TODAY);
-    expect(descriptionOf(defs.AGENT_TOOLS)).toBe(SEARCH_EVENTS_TODAY);
+    expect(descriptionOf(defs.snapshotAgentTools())).toBe(
+      SEARCH_EVENTS_DESCRIPTION,
+    );
+    expect(descriptionOf(defs.AGENT_TOOLS)).toBe(SEARCH_EVENTS_DESCRIPTION);
     expect(descriptionOf(defs.getResearchSubagentTools())).toBe(
-      SEARCH_EVENTS_TODAY,
+      SEARCH_EVENTS_DESCRIPTION,
     );
     expect(JSON.stringify(defs.snapshotAgentTools())).not.toContain(
       "chronicleIr",
@@ -57,7 +55,7 @@ describe("search_events description and the chat IR constant", () => {
   it("adds the reading of `chronicleIr` after today's text while the constant is true", async () => {
     const defs = await load(true);
     const description = descriptionOf(defs.snapshotAgentTools());
-    expect(description.startsWith(SEARCH_EVENTS_TODAY)).toBe(true);
+    expect(description.startsWith(SEARCH_EVENTS_DESCRIPTION)).toBe(true);
     expect(description).toContain("chronicleIr");
     for (const name of [
       "answered",
@@ -114,7 +112,7 @@ describe("search_events description and the chat IR constant", () => {
     for (const enabled of [false, true]) {
       const defs = await load(enabled);
       const subagent = defs.getResearchSubagentTools();
-      expect(descriptionOf(subagent)).toBe(SEARCH_EVENTS_TODAY);
+      expect(descriptionOf(subagent)).toBe(SEARCH_EVENTS_DESCRIPTION);
       expect(JSON.stringify(subagent)).not.toContain("chronicleIr");
       // The main agent's list is not touched by the sub-agent's.
       expect(descriptionOf(defs.AGENT_TOOLS).includes("chronicleIr")).toBe(

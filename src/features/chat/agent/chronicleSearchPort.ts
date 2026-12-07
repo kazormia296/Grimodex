@@ -46,7 +46,7 @@ export function denseEventHitsOrEmpty(args: {
 }
 
 /**
- * renderer の ports：tree・token 数は年表 4 本の ctx（`chronicleReadContext.ts`）から使い、
+ * renderer の ports：tree・token 数・出来事・場面との結び付き・暦は年表 read の ctx から使い、
  * dense だけを握りつきの上の関数にする。`@/db/client` は import しない。
  */
 export const LEGACY_CHRONICLE_SEARCH_CONTEXT: CoreChronicleSearchContext = {

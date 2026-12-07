@@ -351,7 +351,7 @@ export type CoreChronicleReadContext = Pick<
 };
 
 /**
- * `search_events` の ports。dense 検索の hit があった後だけ、出来事の行と読む順を読む。
+ * `search_events` の ports。dense 検索の hit があった後だけ、出来事・場面との結び付き・暦・読む順を読む。
  * 出来事の秘匿判定はしない。dense を使わない年表 read context と、native に
  * `eventsSemantic` が無い `CoreReadContext` から分けている。
  *
@@ -365,7 +365,10 @@ export type CoreChronicleSearchContext = Pick<
   "getTreeState" | "countTokens"
 > & {
   readonly native: Pick<CoreNativeReads, "eventsSemantic">;
-  readonly chronicle: Pick<CoreChronicleData, "getEvents" | "getReadingOrder">;
+  readonly chronicle: Pick<
+    CoreChronicleData,
+    "getEvents" | "getSceneEvents" | "getCalendar" | "getReadingOrder"
+  >;
 };
 
 /**

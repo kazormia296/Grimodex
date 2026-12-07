@@ -14,7 +14,10 @@ import {
   type CoreTreeNode,
   type CoreTreeState,
 } from "../../mastraRead/ports.js";
-import type { EventRow } from "../features/chronicle/eventRows.js";
+import type {
+  EventRow,
+  SceneEventRow,
+} from "../features/chronicle/eventRows.js";
 import {
   CHRONICLE_READ_TOOL_NAMES,
   CHRONICLE_SEARCH_TOOL_NAMES,
@@ -83,6 +86,7 @@ interface World {
   /** What the dense read answers (the wire as it is, not narrowed). */
   wire?: unknown;
   events?: EventRow[];
+  sceneEvents?: SceneEventRow[];
   nodes?: CoreTreeNode[];
   activeSceneId?: string | null;
   readingOrder?: ReadonlyMap<string, number>;
@@ -115,6 +119,14 @@ function makeCtx(world: World = {}) {
     getEvents: vi.fn(async (_projectId: string) => {
       log.push("getEvents");
       return world.events ?? [];
+    }),
+    getSceneEvents: vi.fn(async (_projectId: string) => {
+      log.push("getSceneEvents");
+      return world.sceneEvents ?? [];
+    }),
+    getCalendar: vi.fn(async (_projectId: string) => {
+      log.push("getCalendar");
+      return null;
     }),
     getReadingOrder: vi.fn((nodes: readonly CoreTreeNode[]) => {
       log.push("getReadingOrder");
@@ -188,6 +200,10 @@ describe("the order: query, project, dense, then countTokens", () => {
       "getTreeState",
       "eventsSemantic",
       "getEvents",
+      "getSceneEvents",
+      "getCalendar",
+      "getTreeState",
+      "getReadingOrder",
       "countTokens",
     ]);
   });
@@ -243,21 +259,32 @@ describe("the order: query, project, dense, then countTokens", () => {
       query: "q",
       limit: 30,
     });
-    expect(c.getTreeState).toHaveBeenCalledTimes(1);
+    expect(c.chronicle.getEvents).toHaveBeenCalledWith("p1");
+    expect(c.chronicle.getSceneEvents).toHaveBeenCalledWith("p1");
+    expect(c.chronicle.getCalendar).toHaveBeenCalledWith("p1");
   });
 
-  it("loads event rows only after dense hits and does not read order when they have no reveal scene", async () => {
-    const c = makeCtx({ wire: [hit("e1")] });
-    await c.executors.search_events({ query: "q" });
-    expect(c.ctx).toHaveProperty("chronicle");
-    expect(c.getTreeState).toHaveBeenCalledTimes(1);
-    expect(c.log).toEqual([
-      "getTreeState",
-      "eventsSemantic",
-      "getEvents",
-      "countTokens",
+  it("keeps a missing event row in rank order and returns only hit fields and marks", async () => {
+    const c = makeCtx({
+      wire: [hit("missing"), hit("e1", { codexName: "hidden name" })],
+      events: [
+        event("e1", {
+          primaryCodexId: "c1",
+          precision: "approx",
+          startTime: 10,
+          startGranularity: "day",
+        }),
+      ],
+      sceneEvents: [{ sceneId: "s1", eventId: "e1" }],
+      nodes: [scene("s1", "a0")],
+      activeSceneId: "s1",
+    });
+    const result = await c.executors.search_events({ query: "q" });
+    expect(result.summary).toBe("2 events found");
+    expect(result.content).toEqual([
+      { ...hit("missing"), precision: "unknown", position: "unknown" },
+      { ...hit("e1"), precision: "approx", position: "current" },
     ]);
-    expect(c.chronicle.getReadingOrder).not.toHaveBeenCalled();
   });
 });
 
@@ -295,6 +322,8 @@ describe("search_events revealScene", () => {
         "title",
         "kind",
         "score",
+        "precision",
+        "position",
         "revealScene",
       ]);
     },
@@ -322,15 +351,17 @@ describe("search_events revealScene", () => {
         "title",
         "kind",
         "score",
+        "precision",
+        "position",
       ]);
     },
   );
 
-  it("does not read event rows when there are no dense hits", async () => {
+  it("does not read event rows, scene links, calendar or order when there are no dense hits", async () => {
     const c = makeCtx({ wire: [] });
     await c.executors.search_events({ query: "q" });
-    expect(c.chronicle.getEvents).not.toHaveBeenCalled();
-    expect(c.chronicle.getReadingOrder).not.toHaveBeenCalled();
+    for (const read of Object.values(c.chronicle))
+      expect(read).not.toHaveBeenCalled();
   });
 });
 
@@ -426,7 +457,7 @@ describe("all events are eligible search hits", () => {
 });
 
 describe("the result", () => {
-  it("has the renderer's key order (eventId, title, kind, score), drops an extra key and counts the tokens of the JSON", async () => {
+  it("has the renderer's key order, drops extra hit keys and counts the tokens of the JSON", async () => {
     const c = makeCtx({
       wire: [
         hit("a", { extra: "dropped", rank: 1 }),
@@ -438,8 +469,8 @@ describe("the result", () => {
     expect(r.summary).toBe("2 events found");
     const content = r.content as Array<Record<string, unknown>>;
     expect(content.map((x) => Object.keys(x))).toEqual([
-      ["eventId", "title", "kind", "score"],
-      ["eventId", "title", "kind", "score"],
+      ["eventId", "title", "kind", "score", "precision", "position"],
+      ["eventId", "title", "kind", "score", "precision", "position"],
     ]);
     expect(r.tokensUsed).toBe(JSON.stringify(content).length);
     expect(c.countTokens).toHaveBeenCalledWith(JSON.stringify(content));
@@ -479,7 +510,11 @@ describe("the wire is narrowed (fail closed)", () => {
     const c = makeCtx({ wire: [hit("e1", { score: null })] });
     const r = await c.executors.search_events({ query: "q" });
     expect(r.content).toEqual([
-      { eventId: "e1", title: "title-e1", kind: "generic", score: null },
+      {
+        ...hit("e1", { score: null }),
+        precision: "unknown",
+        position: "unknown",
+      },
     ]);
     expect(JSON.stringify(r.content)).toContain('"score":null');
   });

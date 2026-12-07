@@ -76,10 +76,13 @@ import {
 import {
   chronicleSearchExecutor,
   denseEventHitsOrEmpty,
+  LEGACY_CHRONICLE_SEARCH_CONTEXT,
 } from "./chronicleSearchPort";
 import {
+  chronicleSearchMarks,
   eventSearchFetchLimit,
   eventSearchLimit,
+  type ChronicleSearchEntry,
 } from "@/../electron/shared/readDomain/core/chronicleSearchTools";
 import { agentApplyTreePlan } from "@/features/agent-writes/tree";
 import { agentProposeSceneBody } from "@/features/agent-writes/prose";
@@ -90,7 +93,6 @@ import {
   isEventBeforeOrAtScene,
   passesIrExclusionApproximation,
 } from "@/features/chronicle/chronicleReadingPosition";
-import { chronicleRevealMarks } from "@/../electron/shared/readDomain/features/chronicle/chronicleRevealMark";
 import {
   getSharedEvents,
   getSharedSceneEvents,
@@ -120,8 +122,8 @@ type ChronicleCandidates =
       readonly visible: readonly EventSearchHit[];
       /** △7 (4) の近似の規則（secret の event だけに掛かる）。 */
       readonly passesApproximation: (hit: EventSearchHit) => boolean;
-      /** 開示シーンの印（共有の core の search_events と同じ。DR-CPL-6）。 */
-      readonly revealOf: ReturnType<typeof chronicleRevealMarks>;
+      /** 確度・作中の位置・開示シーンの印（共有 core の search_events と同じ）。 */
+      readonly marksOf: ReturnType<typeof chronicleSearchMarks>["marksOf"];
     };
 
 async function chronicleCandidates(
@@ -166,6 +168,8 @@ async function chronicleCandidates(
 
   const allEvents = await getSharedEvents(projectId);
   const sceneEvents = await getSharedSceneEvents(projectId);
+  const calendarRow =
+    await LEGACY_CHRONICLE_SEARCH_CONTEXT.chronicle.getCalendar(projectId);
   const nodes = useTreeStore.getState().nodes;
   const readingOrder = getSharedReadingOrder(nodes);
   // scene pin が無い呼び手だけ、従来どおり await の後で今の Scene を読む。
@@ -181,7 +185,11 @@ async function chronicleCandidates(
           sceneEvents,
         }),
     );
-  const eventById = new Map(allEvents.map((e) => [e.id, e]));
+  const { eventById, marksOf } = chronicleSearchMarks(
+    visible,
+    { nodes, currentSceneId: currentSceneId || null, readingOrder },
+    { events: allEvents, sceneEvents, calendarRow },
+  );
   return {
     kind: "ready",
     query,
@@ -189,14 +197,7 @@ async function chronicleCandidates(
     currentSceneId,
     limit,
     visible,
-    revealOf: chronicleRevealMarks(
-      visible.flatMap((h) => eventById.get(h.eventId) ?? []),
-      () => ({
-        nodes,
-        currentSceneId: currentSceneId || null,
-        readingOrder,
-      }),
-    ),
+    marksOf,
     // 行が見つからない hit は近似の対象外として扱う。
     passesApproximation: (h) =>
       passesIrExclusionApproximation(
@@ -205,17 +206,6 @@ async function chronicleCandidates(
         { readingOrder, sceneEvents },
       ),
   };
-}
-
-/** search_events が model に返す年表の 1 件（今の形のまま）。 */
-interface ChronicleEntry {
-  eventId: string;
-  title: string;
-  kind: string;
-  score: number;
-  revealScene?: ReturnType<
-    ReturnType<typeof chronicleRevealMarks>
-  >["revealScene"];
 }
 
 /**
@@ -239,14 +229,14 @@ function chronicleCandidateIds(hits: readonly EventSearchHit[]): string[] {
 function chronicleEntries(
   hits: readonly EventSearchHit[],
   limit: number,
-  revealOf: ReturnType<typeof chronicleRevealMarks>,
-): ChronicleEntry[] {
+  marksOf: ReturnType<typeof chronicleSearchMarks>["marksOf"],
+): ChronicleSearchEntry[] {
   return hits.slice(0, limit).map((h) => ({
     eventId: h.eventId,
     title: h.title,
     kind: h.kind,
     score: h.score,
-    ...revealOf(h.eventId),
+    ...marksOf(h.eventId),
   }));
 }
 
@@ -278,7 +268,7 @@ async function searchEvents(
     CHAT_AGENT_IR_ENABLED && context?.scope
       ? candidates.visible.filter(candidates.passesApproximation)
       : candidates.visible;
-  const content = chronicleEntries(pool, candidates.limit, candidates.revealOf);
+  const content = chronicleEntries(pool, candidates.limit, candidates.marksOf);
   const json = JSON.stringify(content);
   return {
     name: "search_events",
@@ -367,20 +357,20 @@ async function searchEventsWithIr(
   );
   // 空の query・project 無しは、年表の側の応答（空の配列）のまま返す。
   if (candidates.kind === "empty") return candidates.result;
-  const { query, projectId, currentSceneId, visible, revealOf } = candidates;
+  const { query, projectId, currentSceneId, visible, marksOf } = candidates;
   // 0 < limit < 1 の小数は年表では 0 件になるが、IR には 1 件分の枠を残す（空の available を避ける）。
   const yearLimit = candidates.limit;
   const limit = Math.max(1, yearLimit);
-  const withoutApproximation = chronicleEntries(visible, yearLimit, revealOf);
+  const withoutApproximation = chronicleEntries(visible, yearLimit, marksOf);
   const approximated = () =>
     chronicleEntries(
       visible.filter(candidates.passesApproximation),
       yearLimit,
-      revealOf,
+      marksOf,
     );
   const rest = { tokenCap: ir.tokenCap, countTokens };
 
-  let fitted: ChatIrToolContentResult<ChronicleEntry>;
+  let fitted: ChatIrToolContentResult<ChronicleSearchEntry>;
   // 暫定の年表（近似の前）で測る。近似後の年表が大きくなる場合もある。Native を呼ばない場合も
   // 近似は適用し、失うのは Native の 1 回（回数と ledger の枠）だけ。
   if (precheckChatIrContent({ events: withoutApproximation, ...rest })) {
@@ -388,7 +378,7 @@ async function searchEventsWithIr(
     fitted = capExceededResult(approximated(), ir.tokenCap, countTokens, false);
   } else {
     let outcome: ChatIrOutcomeShape;
-    let events: readonly ChronicleEntry[];
+    let events: readonly ChronicleSearchEntry[];
     let eventIds: Readonly<Record<string, string>> = {};
     if (
       ir.counter.calls >= CHAT_IR_MAX_CALLS_PER_TURN ||
@@ -435,7 +425,7 @@ async function searchEventsWithIr(
         events = chronicleEntries(
           visible.filter((hit) => !gone.has(hit.eventId)),
           yearLimit,
-          revealOf,
+          marksOf,
         );
       } else if (
         answer.status === "query-invalid" ||
