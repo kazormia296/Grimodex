@@ -325,3 +325,4 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   2. 台帳のある経路は、失効と adopt の直前に版・状態・持ち主を読み直し、違えば adopt しない。
 - 持ち主と寿命：覚えるのは列の中の処理の開始から、`finally` の中断を含めて終わるまで。外すのは `finally`。workspace の切替では scope ごと捨てる。adopt の後は記録器の登録が引き継ぐ。
 - 合格条件：claim の後の門の読みの最中に回収を走らせる実 Native の試験が、直す前は落ち、直した後は通る。各守りを外すと対応する試験が落ちる。
+- 実測（2026-12-08、実 Native と製品の承認の交換）：承認を**却下**した回は、Interaction が `resolved`（rejected）、capability が `awaiting_approval`、実行状態が `failed` になる（交換が却下と `superseded` の後に `failed` を書く）。第 5 節の表は `pending` の行だけを固定文にするので、この回は「止めて見せる」で `not_resumable`（claim せず版も変わらない。結果の記録の有無に依らない）。コードは表どおりで、表の行が製品の書く値に無い。**7b では表を変えない。**一覧の結線と旗を開ける前に決める（案：`rejected`・`superseded` で `failed` かつ capability が `not_issued`／`awaiting_approval` なら、その語の固定文）。決まるまでは止まる側。

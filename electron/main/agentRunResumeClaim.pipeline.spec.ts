@@ -17,11 +17,15 @@ import {
   type Envelope,
   type NapiBackendLike,
 } from "../shared/ipcContract.js";
+import { deferred } from "../test-fixtures/deferred.js";
+import type { AgentApprovalPendingInfo } from "./agentApprovalExchange.js";
+import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import { AGENT_RUN_TAKEOVER_STALE_SECS } from "./agentRunHeartbeat.js";
 import { readyRead } from "./agentRunInterrupted.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
+import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
 import {
   isSameBatchCandidate,
@@ -29,12 +33,7 @@ import {
 } from "./agentRunResumeBatchCandidate.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
-import {
-  agentAuthorityRequestId,
-  consumeAgentAuthorityCapability,
-  prepareAgentAuthorityCapability,
-  registerIpcRouter,
-} from "./ipc.js";
+import { agentAuthorityRequestId, registerIpcRouter } from "./ipc.js";
 import { createKeyStore } from "./keyStore.js";
 import { createProfileEgressGate } from "./profileEgress.js";
 import { getWindow } from "./windows.js";
@@ -75,6 +74,7 @@ type NativeBackend = NapiBackendLike &
       | "getLicenseState"
       | "agentRunClaim"
       | "agentRunGetRunView"
+      | "agentRunMarkNotResumable"
       | "agentRunReadResumeState"
       | "agentRunReadTurnPersistence"
       | "agentRunUpdateToolCall"
@@ -233,7 +233,78 @@ async function openMain(
     return readBatchResumeCandidate(reader, request, view, native);
   }
 
-  return { native, recorder, recording, sender, invoke, readCandidate };
+  return {
+    native,
+    profile,
+    recorder,
+    recording,
+    sender,
+    invoke,
+    readCandidate,
+  };
+}
+
+async function decideFixtureApproval(
+  { native, profile, recorder, sender }: Awaited<ReturnType<typeof openMain>>,
+  {
+    projectId,
+    assistantMessageId,
+    modelId,
+  }: {
+    projectId: string;
+    assistantMessageId: string;
+    modelId: string;
+  },
+  decision: "approved" | "rejected",
+) {
+  const call = {
+    senderId: sender.id,
+    projectId,
+    executionId,
+    toolName: writeTool.name,
+    toolCallId: writeTool.id,
+    modelInput: writeTool.input,
+    chatMessageId: assistantMessageId,
+    model: modelId,
+  };
+  const run = recorder.resolveRun(call);
+  if (run.kind !== "recorded") throw new Error("記録済み Run がありません");
+  const pending = deferred<AgentApprovalPendingInfo>();
+  const exchange = createMainAgentApprovalExchange(
+    {
+      backend: native,
+      profile,
+      sender,
+      projectId,
+      identity: profile.issueCallerIdentity(sender.id),
+    },
+    {
+      port: recorder,
+      onPending: pending.resolve,
+      newId: () => "approval",
+      setTimer: () => () => {},
+    },
+  );
+  const open = await exchange.observeResponse(call);
+  if (!open) throw new Error("応答の承認対象を読めません");
+  const controller = new AbortController();
+  const outcome = open(run, controller.signal);
+  onTestFinished(async () => {
+    controller.abort();
+    await outcome;
+  });
+  const opened = await Promise.race([pending.promise, outcome]);
+  if (!("interactionId" in opened) || "kind" in opened)
+    throw new Error(`承認を開けません: ${JSON.stringify(opened)}`);
+  expect(
+    exchange.resolve({
+      senderId: sender.id,
+      projectId,
+      interactionId: opened.interactionId,
+      decision,
+    }),
+  ).toBe("accepted");
+  return outcome;
 }
 
 async function openFixture({
@@ -241,11 +312,15 @@ async function openFixture({
   pending = false,
   exposeEntry = false,
   unrecorded = false,
+  exchangeDecision,
+  recordRejectedResult = false,
 }: {
   withLedger?: boolean;
   pending?: boolean;
   exposeEntry?: boolean;
   unrecorded?: boolean;
+  exchangeDecision?: "approved" | "rejected";
+  recordRejectedResult?: boolean;
 } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-resume-claim-"));
   const close: (() => Promise<unknown>)[] = [];
@@ -284,6 +359,16 @@ async function openFixture({
       sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
       params: [entryId, projectId],
     });
+  if (exchangeDecision)
+    fixtureSql(file, {
+      sql: "INSERT INTO foreshadows (id, project_id, title, version, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0)",
+      params: [
+        writeTool.input.id,
+        projectId,
+        "更新前の伏線",
+        writeTool.input.baseVersion,
+      ],
+    });
   async function connect(
     native: NativeBackend,
     appData: string,
@@ -301,7 +386,7 @@ async function openFixture({
   );
   if (!binding || binding.reason) throw new Error("接続先を解決できません");
   const turn = {
-    senderId: 7,
+    senderId: exchangeDecision ? main.sender.id : 7,
     projectId,
     chatSessionId,
     operationId: "original-turn",
@@ -347,7 +432,30 @@ async function openFixture({
         toolUses: [writeTool, readTool],
       }),
     ).resolves.toBe("recorded");
+  }
 
+  const approvalOutcome = exchangeDecision
+    ? await decideFixtureApproval(main, turn, exchangeDecision)
+    : undefined;
+  if (recordRejectedResult) {
+    expect(approvalOutcome).toEqual({ kind: "rejected" });
+    await expect(
+      main.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+        operationId: turn.operationId,
+        projectId,
+        expectedWorkspacePath: workspace,
+        cut: {
+          kind: "tool_result",
+          toolUseId: writeTool.id,
+          content: `Error: ${fixedTexts.rejected}`,
+          summary: fixedTexts.rejected,
+          isError: true,
+          tokensUsed: 0,
+        },
+      }),
+    ).resolves.toEqual(recorded);
+  }
+  if (withLedger && !exchangeDecision) {
     const call = { executionId, toolCallId: writeTool.id };
     const digest = agentToolInputDigest(writeTool.name, writeTool.input);
     const resolution = recorder.resolveRun({ ...turn, executionId });
@@ -393,7 +501,12 @@ async function openFixture({
   const snapshot = (db = file) => {
     const [run, interactions, claims] = fixtureSql<
       [
-        { version: number; status: string; checkpoint_step: number },
+        {
+          version: number;
+          status: string;
+          checkpoint_step: number;
+          tool_call_ledger: string;
+        },
         unknown[],
         unknown[],
       ]
@@ -442,6 +555,7 @@ async function openFixture({
     file,
     workspace,
     turn,
+    approvalOutcome,
     before,
     snapshot,
     scope,
@@ -609,6 +723,59 @@ it("2・3 承認待ちで止め、Run と未回答の承認を保存したまま
   await expectNoClaim(f);
 });
 
+it.each([true, false])(
+  "却下した回は再開しない（結果の記録: %s）",
+  async (recordRejectedResult) => {
+    const f = await openFixture({
+      exchangeDecision: "rejected",
+      recordRejectedResult,
+    });
+    expect(f.approvalOutcome).toEqual({ kind: "rejected" });
+    expect(f.before.interactions).toMatchObject([
+      {
+        interaction_id: "approval",
+        kind: "approval",
+        status: "resolved",
+        resolution: "rejected",
+      },
+    ]);
+    const ledger = JSON.parse(
+      f.before.run.tool_call_ledger,
+    ) as AgentRunLedgerEntry[];
+    expect(
+      ledger.find(
+        (row) =>
+          row.executionId === executionId && row.toolCallId === writeTool.id,
+      ),
+    ).toMatchObject({
+      capabilityState: "awaiting_approval",
+      executionState: "failed",
+      mainOwnedProvenanceId: "",
+    });
+    const { checkpoint } = JSON.parse(
+      await f.native.agentRunReadResumeState({ runId: f.request.runId }),
+    ) as { checkpoint: AgentRunCheckpointV1 };
+    expect(checkpoint.conversation[0]?.results).toEqual(
+      recordRejectedResult
+        ? [
+            {
+              toolUseId: writeTool.id,
+              content: `Error: ${fixedTexts.rejected}`,
+              summary: fixedTexts.rejected,
+              isError: true,
+              tokensUsed: 0,
+            },
+          ]
+        : [],
+    );
+    await expect(f.readCandidate(f.request)).resolves.toMatchObject({
+      kind: "stop",
+      reason: "stop_and_show",
+    });
+    await expectNoClaim(f);
+  },
+);
+
 it("2 隠れた項目を検出して印を付け、版・状態・claim 記録を変えない", async () => {
   const f = await openFixture({ exposeEntry: true });
   fixtureSql(f.file, {
@@ -621,6 +788,60 @@ it("2 隠れた項目を検出して印を付け、版・状態・claim 記録�
     markHidden: true,
   });
   await expectNoClaim(f, f.request, true);
+});
+
+it("claim 後に隠れた項目は running で印を付け、adopt せず中断に戻す", async () => {
+  const f = await openFixture({ exposeEntry: true });
+  const {
+    runId,
+    expectedVersion,
+    projectId,
+    operationId,
+    expectedWorkspacePath,
+  } = f.request;
+  const claimNative = f.native.agentRunClaim.bind(f.native);
+  const claim = vi
+    .spyOn(f.native, "agentRunClaim")
+    .mockImplementationOnce(async (input) => {
+      const result = await claimNative(input);
+      expect(f.snapshot().run).toMatchObject({
+        status: "running",
+        version: expectedVersion + 1,
+        resumable: 1,
+      });
+      fixtureSql(f.file, {
+        sql: "UPDATE codex_entries SET context_mode = 'hidden', version = version + 1 WHERE id = ?",
+        params: [entryId],
+      });
+      return result;
+    });
+  const mark = vi.spyOn(f.native, "agentRunMarkNotResumable");
+  await expect(f.invoke(resume, f.request)).resolves.toEqual(notResumable);
+  expect(claim).toHaveBeenCalledTimes(1);
+  expect(mark).toHaveBeenCalledExactlyOnceWith({
+    runId,
+    expectedStatus: "running",
+    reason: "hidden_source_read",
+  });
+  const after = f.snapshot();
+  expect(after.run).toMatchObject({
+    status: "interrupted",
+    version: expectedVersion + 2,
+    resumable: 0,
+    not_resumable_reason: "hidden_source_read",
+    checkpoint_step: f.before.run.checkpoint_step,
+    tool_call_ledger: f.before.run.tool_call_ledger,
+  });
+  expect(after.claims).toHaveLength(1);
+  expect(after.interactions).toEqual(f.before.interactions);
+  await expect(
+    f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+      event: "resume_ack",
+      projectId,
+      operationId,
+      expectedWorkspacePath,
+    }),
+  ).resolves.toEqual({ ok: true, value: { status: "unrecorded" } });
 });
 
 it("2 保存済みの返答を検出し、claim の前に止まる", async () => {
@@ -761,63 +982,74 @@ it("5 claim 後に有効な候補の台帳が変わったら、adopt せず中�
   ).resolves.toEqual({ ok: true, value: { status: "unrecorded" } });
 });
 
-it("6 claimed の後は、同じ応答から発行した古い道具の許可を使えない", async () => {
-  const f = await openFixture();
-  const {
-    projectId,
-    senderId,
-    assistantMessageId: chatMessageId,
-    modelId: model,
-  } = f.turn;
-  const canonicalInputDigest = agentToolInputDigest(
+it("6 承認交換が発行した許可は claimed 後の製品 IPC では使えない", async () => {
+  const f = await openFixture({ exchangeDecision: "approved" });
+  if (f.approvalOutcome?.kind !== "approved")
+    throw new Error(
+      `許可を発行できません: ${JSON.stringify(f.approvalOutcome)}`,
+    );
+  const { grant } = f.approvalOutcome;
+  const { projectId } = f.turn;
+  const { id: foreshadowId, baseVersion, title } = writeTool.input;
+  const requestId = agentAuthorityRequestId(
     writeTool.name,
-    writeTool.input,
+    projectId,
+    writeTool.id,
   );
-  if (!canonicalInputDigest) throw new Error("道具の入力を照合できません");
-  const issue = () => {
-    const prepared = prepareAgentAuthorityCapability({
-      senderId,
-      projectId,
+  const ledger = JSON.parse(
+    f.before.run.tool_call_ledger,
+  ) as AgentRunLedgerEntry[];
+  expect(ledger).toContainEqual(
+    expect.objectContaining({
       executionId,
-      chatMessageId,
-      model,
-      canonicalInputDigest,
-      toolName: writeTool.name,
       toolCallId: writeTool.id,
-      modelInput: writeTool.input,
-      ttlMs: 60_000,
-    });
-    if (!prepared) throw new Error("道具の許可を発行できません");
-    onTestFinished(() => prepared.revoke());
-    prepared.activate();
-    const { capability, mainOwnedProvenanceId } = prepared.grant;
-    return () =>
-      consumeAgentAuthorityCapability(
-        "agent_foreshadow_update",
-        {
-          ...writeTool.input,
-          projectId,
-          executionId,
-          chatMessageId,
-          mainOwnedProvenanceId,
-          toolCallId: writeTool.id,
-          agentAuthorityCapability: capability,
-          requestId: agentAuthorityRequestId(
-            writeTool.name,
-            projectId,
-            writeTool.id,
-          ),
-        },
-        senderId,
-      );
-  };
-  expect(issue()()).toMatchObject({ executionId });
-  const consumeOldGrant = issue();
+      capabilityState: "issued",
+      executionState: "pending",
+      mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+    }),
+  );
   await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
     ok: true,
-    value: { status: "claimed" },
+    value: {
+      status: "claimed",
+      bundle: { batch: { turns: [{ executionId }] } },
+    },
   });
-  expect(consumeOldGrant()).toBeNull();
+  const dbBeforeWrite = f.snapshot();
+  const write = vi.spyOn(f.native, "agentForeshadowUpdate");
+  // 失効していない承認許可なら、台帳で拒まれる場合も先に方針を再読する。
+  const policyRead = vi.spyOn(f.native, "dbExecute");
+  await expect(
+    f.invoke("agent_foreshadow_update", {
+      payload: {
+        projectId,
+        requestId,
+        sessionId: "writer-session",
+        eventUid: `${requestId}:event`,
+        origin: "ai-apply",
+        originalTransactionId: null,
+        undoJournalId: null,
+        foreshadowId,
+        baseVersion,
+        title,
+        executionId: grant.executionId,
+        chatMessageId: grant.chatMessageId,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+        toolCallId: writeTool.id,
+        agentAuthorityCapability: grant.capability,
+      },
+    }),
+  ).resolves.toEqual({ ok: false, error: "AGENT_LEDGER_RUN_UNAVAILABLE" });
+  expect(policyRead).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+  expect(f.snapshot()).toEqual(dbBeforeWrite);
+  expect(
+    fixtureSql(f.file, {
+      sql: "SELECT title, version FROM foreshadows WHERE project_id = ? AND id = ?",
+      params: [projectId, foreshadowId],
+      mode: "get",
+    }),
+  ).toEqual([{ title: "更新前の伏線", version: baseVersion }]);
 });
 
 it("7 ACK 前の同一要求の再送は、claim を呼ばず一切書き込まない", async () => {
