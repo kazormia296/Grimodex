@@ -1824,6 +1824,32 @@ describe.each(["linear", "別の pane"] as const)(
       30_000,
     );
 
+    // pane は切替の終わりで読込みの effect が走り直すので、linear だけ。
+    it.runIf(target === "linear")(
+      "待ちが明けた時に workspace の切替中なら、切替が終わるまで読まない",
+      async () => {
+        const { releaseA, releaseB, receiverIndex } = await switchWhileSaving();
+        const switching = (workspaceSwitchInProgress: boolean) =>
+          act(() => useWorkspaceStore.setState({ workspaceSwitchInProgress }));
+        const loads = () => vi.mocked(loadSceneFull).mock.calls.length;
+        const loadsBefore = loads();
+        switching(true);
+        try {
+          await releaseA();
+          await releaseB();
+          await act(() => sleep(100));
+          // 本文は完了の通知で先に入るので、読込みの要求と入力の可否で見る。
+          expect(loads()).toBe(loadsBefore);
+          expect(harness.editors[receiverIndex]?.isEditable).toBe(false);
+        } finally {
+          switching(false);
+        }
+        await loadedEditor(receiverIndex, "start.[A][B]");
+        expect(loads()).toBeGreaterThan(loadsBefore);
+      },
+      30_000,
+    );
+
     it("前の保存が失敗した時は、残った分の自動の再試行を待ってから、確定している本文を読む", async () => {
       const { releaseA, releaseB, receiverIndex } = await switchWhileSaving(
         false,
