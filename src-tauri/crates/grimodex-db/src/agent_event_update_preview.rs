@@ -320,8 +320,35 @@ mod tests {
             }
             payload.human_approval = Some(approved);
         }
-        write_event_update_for_preview_test(db, payload, "preview-test", needs_approval)
-            .expect("real interactive writer accepts the preview's approval");
+        write_event_update_for_preview_test(db, payload, "preview-test", true)
+            .expect("real interactive writer accepts the preview's update");
+        let audit = db
+            .with_conn(|conn| {
+                let payload: String = conn.query_row(
+                    "SELECT payload FROM change_events WHERE event_uid = 'preview-test:event'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::from_str::<Value>(&payload)?)
+            })
+            .expect("audit after write");
+        let evidence = audit["authorityEvidence"]
+            .as_object()
+            .expect("authority evidence");
+        if needs_approval {
+            assert_eq!(
+                evidence.get("humanApproval"),
+                Some(&json!({
+                    "approvalId": "preview-test-approval",
+                    "approvedPaths": result["approvalFields"],
+                    "approvedAt": 42,
+                    "eventFingerprint": result["eventFingerprint"],
+                    "eventVersion": version,
+                }))
+            );
+        } else {
+            assert!(!evidence.contains_key("humanApproval"), "{audit}");
+        }
         let after = db
             .with_conn(|conn| collect_event_snapshot(conn, event))
             .expect("snapshot after write");

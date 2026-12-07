@@ -2592,6 +2592,10 @@
     "newEntry": "New entry",
     "editLockedOtherWindow": "This entry is being edited in another window (read-only)",
     "selectPrompt": "Select an entry",
+    "wide": {
+      "inCenterTab": "This entry is open in a center tab. Edit its content there.",
+      "bringToFront": "Switch to center tab"
+    },
     "deleteConfirmDesc": "Delete \"{{name}}\"? This cannot be undone.",
     "editEntry": "Edit Entry",
     "typeLabel": "Type",

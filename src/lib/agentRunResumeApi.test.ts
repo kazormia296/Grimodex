@@ -112,6 +112,10 @@ const foundStatus = {
   userMessageComplete: false,
   reason: null,
 };
+const partialAssistant = {
+  id: "assistant",
+  createdAt: "2026-12-03T03:00:01.000Z",
+};
 const foundContent = {
   status: "found",
   scope: "user_only",
@@ -130,6 +134,11 @@ it("各読み取りの成功と失敗をコマンド別に受け取る", async (
   for (const [call, response] of [
     [() => invokeAgentRunInterruptedStatus(scope), foundStatus],
     [() => invokeAgentRunInterruptedContent(target), foundContent],
+    // 破棄の時、部分保存の assistant 行の参照を受け取れる（DR-A3R-12）。
+    [
+      () => invokeAgentRunInterruptedContent(target),
+      { ...foundContent, assistantMessage: partialAssistant },
+    ],
     [
       () => invokeAgentRunInterruptedContent(target),
       {
@@ -216,6 +225,22 @@ it("別 command の形・余分な欄・未知語・矛盾を error にする", 
   for (const response of [
     foundStatus,
     { ...foundContent, assistantMessage: "秘密" },
+    {
+      ...foundContent,
+      assistantMessage: { ...partialAssistant, extra: "秘密" },
+    },
+    { ...foundContent, assistantMessage: { ...partialAssistant, id: "" } },
+    {
+      ...foundContent,
+      assistantMessage: { ...partialAssistant, createdAt: "昨日" },
+    },
+    // 参照を返せるのは破棄だけ。再保存（finish_replay）では stoppedAssistant が別に担う。
+    {
+      ...foundContent,
+      next: "finish_replay",
+      assistantMessage: partialAssistant,
+      stoppedAssistant: partialAssistant,
+    },
     { ...foundContent, scope: "user_and_assistant" },
     { ...foundContent, scope: "none" },
     { ...foundContent, next: "finish_replay" },

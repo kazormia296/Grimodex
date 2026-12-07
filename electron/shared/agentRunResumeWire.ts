@@ -122,7 +122,6 @@ export type InterruptedUserMessage = InterruptedMessageRef & {
 };
 export type AgentRunInterruptedContent = {
   status: "found";
-  assistantMessage: null;
 } & (
   | { scope: Extract<InterruptedSaveScope, "none">; userMessage: null }
   | {
@@ -131,8 +130,16 @@ export type AgentRunInterruptedContent = {
     }
 ) &
   (
-    | { next: "discard" }
-    | { next: "finish_replay"; stoppedAssistant: InterruptedMessageRef }
+    | {
+        next: "discard";
+        // 破棄する Run の assistant 行が部分保存の時だけ入る。`resuming` を外す対象の行（DR-A3R-12）。
+        assistantMessage: InterruptedMessageRef | null;
+      }
+    | {
+        next: "finish_replay";
+        assistantMessage: null;
+        stoppedAssistant: InterruptedMessageRef;
+      }
   );
 
 type InterruptedReadFailure = {
@@ -335,7 +342,11 @@ function isContentResult(value: Record<string, unknown>): boolean {
 
   return (
     exactKeys(value, keys) &&
-    value.assistantMessage === null &&
+    (value.assistantMessage === null ||
+      (value.next === "discard" &&
+        isAgentRunReadRecord(value.assistantMessage) &&
+        exactKeys(value.assistantMessage, ["id", "createdAt"]) &&
+        projectInterruptedMessageRef(value.assistantMessage) !== undefined)) &&
     (value.scope === "none"
       ? value.userMessage === null
       : value.scope === "user_only" &&
