@@ -48,6 +48,9 @@ function unexpectedDeps() {
   return { deps, access };
 }
 
+// Covers every command `dispatchInvoke` serves. The profile status and
+// activation commands, which `ipc.ts` answers before dispatching, never hand
+// their payload to a Native writer (DR-AWA-11-2).
 describe("dispatchInvoke approval boundary", () => {
   const commands = [
     ...new Set([...Object.keys(NAPI_COMMANDS), ...SHELL_COMMAND_NAMES]),
@@ -106,6 +109,13 @@ describe("dispatchInvoke approval boundary", () => {
         assertNoHumanApprovalInRequest({ payload: input }),
       ).not.toThrow();
     }
+  });
+
+  it("rejects an array payload that carries the approval key as an own property", () => {
+    const array = Object.assign([], { humanApproval: approval });
+    expect(() => assertNoHumanApprovalInRequest({ payload: array })).toThrow(
+      invalidRequest,
+    );
   });
 });
 

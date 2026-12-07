@@ -130,7 +130,11 @@ export function buildAgentApprovalEventUpdateCard(
       for (let index = 0; index < approvalFields.length; index++) {
         const field = readObject(readOwn(approvalFields, index));
         const path = readOwn(field, "path");
-        if (typeof path !== "string" || !displayedPaths.has(path))
+        if (
+          readOwn(field, "eventId") !== eventId ||
+          typeof path !== "string" ||
+          !displayedPaths.has(path)
+        )
           return unsupported;
       }
     }

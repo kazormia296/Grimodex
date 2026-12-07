@@ -187,7 +187,7 @@ describe("buildAgentApprovalEventUpdateCard", () => {
             classification: "needs-approval",
             approvalFields: [
               { eventId, path: "/title" },
-              { path: "/revealSceneId" },
+              { eventId, path: "/revealSceneId" },
             ],
           },
         ),
@@ -215,6 +215,7 @@ describe("buildAgentApprovalEventUpdateCard", () => {
     [[null]],
     [[{ eventId, path: 1 }]],
     [[{ eventId: "other", path: "/title" }]],
+    [[{ path: "/title" }]],
     [
       [
         { eventId, path: "/title" },

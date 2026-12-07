@@ -21,7 +21,6 @@ export function assertNoHumanApprovalKey(payload: unknown): void {
   if (
     payload !== null &&
     typeof payload === "object" &&
-    !Array.isArray(payload) &&
     Object.hasOwn(payload, HUMAN_APPROVAL_KEY)
   )
     throw new Error(invalidRequest);
