@@ -1,4 +1,11 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
 import i18next from "i18next";
 import { toast } from "sonner";
 import {
@@ -20,10 +27,13 @@ import { createRevision, pruneRevisions } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import { useAutoSave } from "@/hooks/useAutoSave";
+import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useCodexStore } from "../codexStore";
 import { parseAliases } from "../codexMatcher";
 import {
+  deriveReading,
   parseReadings,
   serializeReadings,
   reconcileReadingKeys,
@@ -97,6 +107,16 @@ import {
 
 /** 中央が閉じた後の読み直しで、古い行しか読めない時にやめる回数。 */
 const MAX_BODY_RELOADS = 3;
+
+function isDetailCompositionTarget(target: Element) {
+  return (
+    target.matches(
+      '[data-testid="codex-detail-name"], [data-testid="codex-detail-summary"]',
+    ) ||
+    (target.closest('[data-testid="codex-content-editor"]') !== null &&
+      !target.closest("[data-codex-phase-content]"))
+  );
+}
 
 type VersionedWriter = (baseVersion: number) => Promise<VersionedSaveOutcome>;
 
@@ -243,17 +263,30 @@ export function CodexDetailContent({
   const [contentReloadToken, setContentReloadToken] = useState(0);
   const [bodyReloadToken, setBodyReloadToken] = useState(0);
   const [draftTokens, setDraftTokens] = useState({ content: 0, notes: 0 });
+  const [isReloading, setIsReloading] = useState(false);
+  const detailRef = useRef<HTMLDivElement>(null);
+  const readComposition = useCompositionActivity(
+    detailRef,
+    isDetailCompositionTarget,
+  );
   // tab を移して外れた DetailsTab の、保存が走行中の分も待つ。
   const phaseBodyFlushesRef = useRef(new Set<() => Promise<void>>());
   const bodySavedRef = useRef<() => void>(() => {});
 
   /** 名前欄に打って、まだ確定していない。 */
-  const nameDraftRef = useRef(false);
+  const nameDraftRef = useRef<{ value: string } | null>(null);
+  const savedNameRef = useRef(entry.name);
+  const readingDraftRef = useRef<{
+    input: HTMLInputElement;
+    initialValue: string;
+    isReplacedBy: (latest: CodexEntry, displayedName: string) => boolean;
+  } | null>(null);
   const summaryRef = useRef(summary);
   const loadedVersionRef = useRef(entry.version);
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
   const queuedWritesRef = useRef(0);
   const editGenerationRef = useRef(0);
+  const reloadEditGenerationRef = useRef(0);
   const pendingStructuralPatchRef = useRef<Parameters<typeof update>[1]>({});
   /** 最後に求めたタグの一覧。列で待った保存も、自分の古い値でなくこれを送る。 */
   const latestTagsCacheRef = useRef<string | null>(null);
@@ -296,12 +329,15 @@ export function CodexDetailContent({
   }, [draftBase]);
 
   const replaceDraftFromEntry = useCallback(
-    (latest: CodexEntry) => {
+    (latest: CodexEntry, preserveName = false) => {
       loadedVersionRef.current = latest.version;
       draftBase.load(latest);
       setType(latest.type as CodexEntryType);
-      nameDraftRef.current = false;
-      setName(latest.name);
+      savedNameRef.current = latest.name;
+      if (!preserveName) {
+        nameDraftRef.current = null;
+        setName(latest.name);
+      }
       setSummary(latest.summary ?? "");
       summaryRef.current = latest.summary ?? "";
       setContextMode(
@@ -436,18 +472,49 @@ export function CodexDetailContent({
       draftNonce: draft.reloadNonce,
     };
     seenExternalReloadRef.current = next;
-    if (seen.stateKey !== documentStateKey) return;
     // 下書きの帯の再読み込みでは、中央と共有の衝突は片付けない。
     const shared = seen.nonce !== externalReloadNonce;
-    if (!shared && seen.draftNonce === draft.reloadNonce) return;
+    if (
+      seen.stateKey !== documentStateKey ||
+      (!shared && seen.draftNonce === draft.reloadNonce)
+    ) {
+      setIsReloading(false);
+      return;
+    }
 
     let cancelled = false;
+    setIsReloading(true);
     draftBase.reloading += 1;
+    const isExplicitReload =
+      !shared || hasExternalEditConflictForStateKey(documentStateKey);
+    const initialNameDraft = nameDraftRef.current;
+    const initialReadingDraft = readingDraftRef.current;
+    const readChangedReadingDraft = () => {
+      const readingDraft = readingDraftRef.current;
+      if (
+        readingDraft &&
+        detailRef.current?.contains(readingDraft.input) &&
+        readingDraft.input.value !== readingDraft.initialValue
+      ) {
+        return readingDraft;
+      }
+      readingDraftRef.current = null;
+      return null;
+    };
+    const editGeneration = reloadEditGenerationRef.current;
+    const compositionGeneration = readComposition().generation;
+    const editedDuringReload = () => {
+      const composition = readComposition();
+      return (
+        reloadEditGenerationRef.current !== editGeneration ||
+        composition.generation !== compositionGeneration ||
+        composition.isComposing
+      );
+    };
     // 共有の帯は中央の読み直しの成功でも消える。下書きがある欄は、自分の読み直しが
     // 成功するまで自分の帯で自動保存を止める（止めないと、版だけ届いた後に下書きが
     // 外の値を上書きする）。
     const holdDraft = () => {
-      if (!hasUnsavedDraftRef.current()) return;
       useExternalWriteStore.getState().pushConflict({
         documentKey: draft.draftKey!,
         sceneId: entry.id,
@@ -456,7 +523,7 @@ export function CodexDetailContent({
         entityId: entry.id,
       });
     };
-    holdDraft();
+    if (hasUnsavedDraftRef.current()) holdDraft();
     void (async () => {
       try {
         // Let a structural write that was already dispatched settle before
@@ -468,13 +535,34 @@ export function CodexDetailContent({
           throw new Error(`Codex entry '${entry.id}' no longer exists`);
         }
         if (cancelled) return;
+        const nameDraft = nameDraftRef.current;
+        const preserveName =
+          nameDraft !== null &&
+          nameDraft.value !== savedNameRef.current &&
+          (!isExplicitReload || nameDraft !== initialNameDraft);
+        const readingDraft = readChangedReadingDraft();
+        const losesReading =
+          readingDraft &&
+          (!isExplicitReload || readingDraft !== initialReadingDraft) &&
+          readingDraft.isReplacedBy(
+            latest,
+            preserveName ? nameDraft.value : latest.name,
+          );
+        if (
+          editedDuringReload() ||
+          (preserveName && latest.name !== savedNameRef.current) ||
+          losesReading
+        ) {
+          holdDraft();
+          return;
+        }
 
         // 下書きは保存先を読めてから捨てる。先に捨てると、読みに失敗した時に保存も
         // 退避もされなくなる（帯が出ている間は、自動保存は止まっている）。
         cancelTextSavesRef.current();
         pendingStructuralPatchRef.current = {};
         editGenerationRef.current += 1;
-        replaceDraftFromEntry(latest);
+        replaceDraftFromEntry(latest, preserveName);
         useCodexStore.getState().setSelectedEntry(latest);
         setContentReloadToken((token) => token + 1);
         useEditorSessionStore
@@ -487,10 +575,18 @@ export function CodexDetailContent({
         if (cancelled) return;
         toast.error(i18next.t("autoSave.failed", { reason: rootCause(error) }));
         // 読んでいる間に保存が済んで下書きが無くなっていれば、帯を残さない。
-        if (hasUnsavedDraftRef.current()) holdDraft();
+        if (
+          hasUnsavedDraftRef.current() ||
+          editedDuringReload() ||
+          (nameDraftRef.current &&
+            nameDraftRef.current.value !== savedNameRef.current) ||
+          readChangedReadingDraft()
+        )
+          holdDraft();
         else useExternalWriteStore.getState().shiftConflict(draft.draftKey!);
       } finally {
         draftBase.reloading -= 1;
+        if (!cancelled) setIsReloading(false);
       }
     })();
 
@@ -505,6 +601,7 @@ export function CodexDetailContent({
     draftBase,
     entry.id,
     externalReloadNonce,
+    readComposition,
     replaceDraftFromEntry,
   ]);
 
@@ -584,6 +681,7 @@ export function CodexDetailContent({
         }
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
+          if (typeof patch.name === "string") savedNameRef.current = patch.name;
           draftBase.wrote(patch);
           const pending = { ...pendingStructuralPatchRef.current };
           for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
@@ -742,8 +840,8 @@ export function CodexDetailContent({
     flush: flushNotesSave,
   } = notesAutoSave;
 
-  useEffect(() => {
-    if (hasExternalConflict) {
+  useLayoutEffect(() => {
+    if (hasExternalConflict || isReloading) {
       pauseSummarySave();
       pauseContentSave();
       pauseNotesSave();
@@ -752,8 +850,17 @@ export function CodexDetailContent({
       resumeContentSave();
       resumeNotesSave();
     }
+    if (isReloading && !hasExternalConflict) {
+      return () => {
+        resumeSummarySave();
+        resumeContentSave();
+        resumeNotesSave();
+      };
+    }
   }, [
+    documentKey,
     hasExternalConflict,
+    isReloading,
     pauseContentSave,
     pauseNotesSave,
     pauseSummarySave,
@@ -1000,7 +1107,7 @@ export function CodexDetailContent({
   };
 
   const handleNameBlur = async () => {
-    nameDraftRef.current = false;
+    nameDraftRef.current = null;
     const trimmed = name.trim();
     // Read the live current name from the store, not the `entry` prop: the prop
     // can lag a prior rename, which would make oldName the name from two edits
@@ -1148,6 +1255,37 @@ export function CodexDetailContent({
     await handleReadingsChange(next);
   };
 
+  const rememberReadingDraft = (target: EventTarget) => {
+    if (!(target instanceof HTMLInputElement)) return;
+    if (target.matches('[data-testid="codex-hero-reading-input"]')) {
+      const representative =
+        readings[name]?.find((value) => value.trim())?.trim() ??
+        deriveReading(name);
+      readingDraftRef.current = {
+        input: target,
+        initialValue: representative ?? "",
+        isReplacedBy: (latest, displayedName) =>
+          displayedName !== name ||
+          (parseReadings(latest.readings)[name]?.[0] ?? deriveReading(name)) !==
+            representative,
+      };
+      return;
+    }
+    const surface = target.closest<HTMLElement>("[data-reading-surface]")
+      ?.dataset.readingSurface;
+    if (surface !== undefined) {
+      readingDraftRef.current = {
+        input: target,
+        initialValue: "",
+        isReplacedBy: (latest, displayedName) =>
+          !surfacesForEntry(
+            displayedName,
+            parseAliases(latest.aliases),
+          ).includes(surface),
+      };
+    }
+  };
+
   // entry.type (slug) を表示用カテゴリラベルへ。AI 読み推定の曖昧性解消ヒント。
   const resolveCategoryLabel = useCallback((): string => {
     const ct = useCodexStore
@@ -1245,6 +1383,7 @@ export function CodexDetailContent({
   };
 
   const handleSummaryChange = (value: string) => {
+    reloadEditGenerationRef.current += 1;
     setSummary(value);
     summaryRef.current = value;
     draftBase.edited.add("summary");
@@ -1256,6 +1395,7 @@ export function CodexDetailContent({
     content: string,
     timelapseDocument?: TimelapseDocumentRef,
   ) => {
+    reloadEditGenerationRef.current += 1;
     contentRef.current = content;
     timelapseDocumentRef.current = timelapseDocument;
     draftBase.edited.add("content");
@@ -1264,6 +1404,7 @@ export function CodexDetailContent({
   };
 
   const handleNotesChange = (notes: string) => {
+    reloadEditGenerationRef.current += 1;
     setNotes(notes);
     notesRef.current = notes;
     draftBase.edited.add("notes");
@@ -1331,7 +1472,18 @@ export function CodexDetailContent({
   );
 
   return (
-    <div data-testid="codex-detail-content" className="flex h-full flex-col">
+    <div
+      ref={detailRef}
+      data-testid="codex-detail-content"
+      className="flex h-full flex-col"
+      onChangeCapture={({ target }) => rememberReadingDraft(target)}
+      onCompositionStartCapture={({ target }) => rememberReadingDraft(target)}
+      onBlurCapture={({ target }) => {
+        if (readingDraftRef.current?.input === target) {
+          readingDraftRef.current = null;
+        }
+      }}
+    >
       <ExternalEditConflictBanner
         nodeId={entry.id}
         documentKey={
@@ -1356,7 +1508,7 @@ export function CodexDetailContent({
         selectedTags={selectedTags}
         tagsLoading={tagsLoading}
         onNameChange={(value) => {
-          nameDraftRef.current = true;
+          nameDraftRef.current = { value };
           setName(value);
         }}
         onNameCommit={() => void handleNameBlur()}

@@ -1,5 +1,13 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
 import { useAutoSave } from "@/hooks/useAutoSave";
+import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { useTranslation } from "react-i18next";
 import {
   Copy,
@@ -129,6 +137,14 @@ const SOURCE_ICON = {
   unknown: FileText,
 } as const;
 
+function isDetailCompositionTarget(target: Element) {
+  return (
+    target.closest(
+      '[data-testid="snippet-detail-title"], [contenteditable="true"]',
+    ) !== null
+  );
+}
+
 export function SnippetDetailContent({
   snippet,
   onSave,
@@ -145,6 +161,12 @@ export function SnippetDetailContent({
 
   const [title, setTitle] = useState(snippet.title);
   const [selectedTags, setSelectedTags] = useState<CodexTag[]>([]);
+  const [isReloading, setIsReloading] = useState(false);
+  const detailRef = useRef<HTMLDivElement>(null);
+  const readComposition = useCompositionActivity(
+    detailRef,
+    isDetailCompositionTarget,
+  );
 
   const titleRef = useRef(title);
   const titleDirtyRef = useRef(false);
@@ -185,6 +207,7 @@ export function SnippetDetailContent({
   const draft = useDetailDraftConflict(documentKey);
   const hasExternalConflict = hasSharedConflict || draft.conflicted;
   const seenExternalReloadRef = useRef({
+    stateKey: documentStateKey,
     nonce: externalReloadNonce,
     draftNonce: draft.reloadNonce,
   });
@@ -371,21 +394,38 @@ export function SnippetDetailContent({
 
   useEffect(() => {
     const seen = seenExternalReloadRef.current;
-    // 下書きの帯の再読み込みでは、中央と共有の衝突は片付けない。
-    const shared = seen.nonce !== externalReloadNonce;
-    if (!shared && seen.draftNonce === draft.reloadNonce) return;
     seenExternalReloadRef.current = {
+      stateKey: documentStateKey,
       nonce: externalReloadNonce,
       draftNonce: draft.reloadNonce,
     };
-    if (!editor) return;
+    // 下書きの帯の再読み込みでは、中央と共有の衝突は片付けない。
+    const shared = seen.nonce !== externalReloadNonce;
+    if (
+      seen.stateKey !== documentStateKey ||
+      (!shared && seen.draftNonce === draft.reloadNonce) ||
+      !editor
+    ) {
+      setIsReloading(false);
+      return;
+    }
     let cancelled = false;
+    setIsReloading(true);
     draftBase.reloading += 1;
+    const editGeneration = editGenerationRef.current;
+    const compositionGeneration = readComposition().generation;
+    const editedDuringReload = () => {
+      const composition = readComposition();
+      return (
+        editGenerationRef.current !== editGeneration ||
+        composition.generation !== compositionGeneration ||
+        composition.isComposing
+      );
+    };
     // 共有の帯は中央の読み直しの成功でも消える。下書きがある欄は、自分の読み直しが
     // 成功するまで自分の帯で自動保存を止める（止めないと、版だけ届いた後に下書きが
     // 外の値を上書きする）。
     const holdDraft = () => {
-      if (!titleDirtyRef.current && !contentDirtyRef.current) return;
       useExternalWriteStore.getState().pushConflict({
         documentKey: draft.draftKey!,
         sceneId: snippet.id,
@@ -394,7 +434,7 @@ export function SnippetDetailContent({
         entityId: snippet.id,
       });
     };
-    holdDraft();
+    if (titleDirtyRef.current || contentDirtyRef.current) holdDraft();
     void (async () => {
       try {
         const latest = await getSnippet(getCurrentProjectId(), snippet.id);
@@ -402,6 +442,10 @@ export function SnippetDetailContent({
           throw new Error(`Snippet '${snippet.id}' no longer exists`);
         }
         if (cancelled) return;
+        if (editedDuringReload()) {
+          holdDraft();
+          return;
+        }
         // 下書きは保存先を読めてから捨てる。先に捨てると、読みに失敗した時に保存も
         // 退避もされなくなる（帯が出ている間は、自動保存は止まっている）。
         cancelAutoSaveRef.current();
@@ -439,11 +483,18 @@ export function SnippetDetailContent({
         );
         if (!cancelled) {
           // 読んでいる間に保存が済んで下書きが無くなっていれば、帯を残さない。
-          if (titleDirtyRef.current || contentDirtyRef.current) holdDraft();
-          else useExternalWriteStore.getState().shiftConflict(draft.draftKey!);
+          if (
+            titleDirtyRef.current ||
+            contentDirtyRef.current ||
+            editedDuringReload()
+          ) {
+            holdDraft();
+          } else
+            useExternalWriteStore.getState().shiftConflict(draft.draftKey!);
         }
       } finally {
         draftBase.reloading -= 1;
+        if (!cancelled) setIsReloading(false);
       }
     })();
     return () => {
@@ -451,12 +502,14 @@ export function SnippetDetailContent({
     };
   }, [
     documentKey,
+    documentStateKey,
     draft.draftKey,
     draft.reloadNonce,
     draftBase,
     editor,
     externalReloadNonce,
     applyDetailContent,
+    readComposition,
     snippet.id,
     t,
   ]);
@@ -806,10 +859,17 @@ export function SnippetDetailContent({
     });
   }, [editor, snippet.id]);
 
-  useEffect(() => {
-    if (hasExternalConflict) pauseAutoSave();
+  useLayoutEffect(() => {
+    if (hasExternalConflict || isReloading) pauseAutoSave();
     else resumeAutoSave();
-  }, [hasExternalConflict, pauseAutoSave, resumeAutoSave]);
+    if (isReloading && !hasExternalConflict) return resumeAutoSave;
+  }, [
+    documentKey,
+    hasExternalConflict,
+    isReloading,
+    pauseAutoSave,
+    resumeAutoSave,
+  ]);
 
   // 保存できなかった下書きを、開き直した欄へ戻す（問 90）。
   const draftField = {
@@ -935,7 +995,11 @@ export function SnippetDetailContent({
         : t("snippets.detail.sourceManual");
 
   return (
-    <div data-testid="snippet-detail-content" className="flex h-full flex-col">
+    <div
+      ref={detailRef}
+      data-testid="snippet-detail-content"
+      className="flex h-full flex-col"
+    >
       <ExternalEditConflictBanner
         nodeId={snippet.id}
         documentKey={
