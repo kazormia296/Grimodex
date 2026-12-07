@@ -5331,6 +5331,9 @@
     "redoError": "やり直し操作に失敗しました",
     "droppedByConflict": "後から別の変更があったため、「{{label}}」を履歴から外しました。",
     "droppedByConflictUnnamed": "後から別の変更があったため、この操作は履歴から外しました。",
+    "stickies": {
+      "deleted": "Editor付箋を削除"
+    },
     "snippets": {
       "created": "Snippet作成",
       "updated": "Snippet更新",
@@ -6073,6 +6076,7 @@
       "renameThread": "スレッド名変更",
       "colorThread": "スレッド色変更",
       "spanThread": "スレッド範囲変更",
+      "reorderThread": "スレッド並べ替え",
       "deleteThread": "スレッド削除",
       "importThreads": "スレッド取込",
       "addMarker": "マーカー追加",
