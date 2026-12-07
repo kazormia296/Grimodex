@@ -12,6 +12,7 @@ import {
 } from "@testing-library/react";
 import type { ReactFlowProps } from "@xyflow/react";
 import { createElement, type ComponentType } from "react";
+import { toast } from "sonner";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { IPC } from "../shared/ipcContract.js";
 import type {
@@ -264,6 +265,7 @@ afterEach(() => {
   history?.().clear();
   resetTrash?.(null);
   delayBranchDelete = undefined;
+  vi.restoreAllMocks();
 });
 
 afterAll(async () => {
@@ -523,4 +525,74 @@ it("replays edge creation with the labels saved before undo", async () => {
       backwardLabel: "Saved backward",
     }),
   ]);
+});
+
+it("skips redoing edge creation after bulk delete restores its sticky under a new position ID", async () => {
+  const { id: boardId } = await api.createBoard(projectId, "Missing endpoint");
+  const a = await sticky(boardId, "Deleted endpoint");
+  const b = await sticky(boardId, "Remaining endpoint");
+  const { branch } = await api.createAiBranch(boardId, "Branch", [], []);
+  const source = `sticky:${a.sticky.id}`;
+  const target = `sticky:${b.sticky.id}`;
+  const branchNode = `ai_branch:${branch.id}`;
+  const canvas = await mountBoard(boardId, [source, target, branchNode]);
+  const earlier = {
+    kind: "map" as const,
+    label: "earlier",
+    undo: vi.fn(),
+    redo: vi.fn(),
+  };
+  history().push(earlier);
+  await act(async () =>
+    flow.onConnect!({ source, target, sourceHandle: null, targetHandle: null }),
+  );
+  const edgeCreation = history().past.at(-1)!;
+  expect(edgeCreation.label).toBe("エッジ作成");
+  const [edge] = await api.listUserEdges(boardId);
+  for (const id of [source, branchNode, `user:${edge.id}`]) selected.add(id);
+
+  // Hold the branch deletion so the sticky exit can push its entry before the bulk entry.
+  let releaseBranch!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    releaseBranch = resolve;
+  });
+  delayBranchDelete = () => waiting;
+  fireEvent.keyDown(canvas, { key: "Delete" });
+  try {
+    await completeStickyExit(a.sticky.id);
+    await waitFor(() =>
+      expect(history().past.at(-1)?.label).toBe("Sticky削除"),
+    );
+  } finally {
+    releaseBranch();
+  }
+  await waitFor(() => expect(history().past).toHaveLength(5));
+
+  await replay("undo"); // Bulk undo skips the selected edge.
+  expect(await api.listUserEdges(boardId)).toEqual([]);
+  await replay("undo"); // Branch undo leaves the edge's endpoints unchanged.
+  await replay("undo"); // Sticky undo creates a new position.
+  const positions = await api.listNodePositions(boardId);
+  expect(positions.find((p) => p.stickyId === a.sticky.id)?.id).toBeTruthy();
+  expect(positions.map((p) => p.id)).not.toContain(a.position.id);
+  expect(history().past).toEqual([earlier, edgeCreation]);
+  await replay("undo");
+  const future = history().future;
+  expect(future[0]).toBe(edgeCreation);
+
+  const warning = vi.spyOn(toast, "warning").mockImplementation(() => "");
+  for (let cycle = 1; cycle <= 2; cycle++) {
+    await replay("redo");
+    expect(await api.listUserEdges(boardId)).toEqual([]);
+    expect(flow.edges?.map((e) => e.id)).not.toContain(`user:${edge.id}`);
+    expect(warning).toHaveBeenCalledTimes(cycle);
+    expect(warning).toHaveBeenLastCalledWith(
+      "つなぐ先が無くなった線は戻せませんでした（1 本）。",
+    );
+    expect(history().past).toEqual([earlier, edgeCreation]);
+    expect(history().future).toEqual(future.slice(1));
+    await replay("undo");
+    expect(history().past).toEqual([earlier]);
+    expect(history().future).toEqual(future);
+  }
 });
