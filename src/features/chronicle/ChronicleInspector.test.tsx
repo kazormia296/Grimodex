@@ -9,7 +9,19 @@ vi.mock("./ChronicleDetailField", () => ({
   ChronicleDetailField: () => <div data-testid="detail-field" />,
 }));
 vi.mock("./CodexEntryPicker", () => ({
-  CodexEntryPicker: () => <div data-testid="codex-picker" />,
+  CodexEntryPicker: ({
+    ariaLabel,
+    onChange,
+  }: {
+    ariaLabel?: string;
+    onChange: (id: string) => void;
+  }) => (
+    <div
+      data-testid="codex-picker"
+      aria-label={ariaLabel}
+      onClick={() => onChange("c2")}
+    />
+  ),
 }));
 vi.mock("./SceneLinkField", () => ({
   SceneLinkField: () => <div data-testid="scene-link" />,
@@ -574,5 +586,33 @@ describe("ChronicleInspector の開始の粒度（CED/1 の N6）", () => {
 
   it("場面の欄には「なし」が残る", () => {
     expect(hasNone(true)).toBe(true);
+  });
+});
+
+describe("ChronicleInspector の参加者の操作", () => {
+  it("一覧の全件ではなく、足す・外すの操作を渡す", () => {
+    const onChangeParticipants = vi.fn();
+    const view = render(
+      <ChronicleInspector
+        event={ev()}
+        laneOptions={[
+          { id: "c1", name: "参加者1", type: "character" },
+          { id: "c2", name: "参加者2", type: "character" },
+        ]}
+        locations={[]}
+        scenes={[]}
+        calendar={{ daysPerYear: 360, seasonBoundaries: [] }}
+        allEvents={[]}
+        participantIds={["c1"]}
+        onChangeParticipants={onChangeParticipants}
+        onPatch={() => {}}
+        onDelete={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(view.getByRole("button", { name: "外す" }));
+    expect(onChangeParticipants).toHaveBeenLastCalledWith({ remove: "c1" });
+    fireEvent.click(view.getByLabelText("＋参加レーン"));
+    expect(onChangeParticipants).toHaveBeenLastCalledWith({ add: "c2" });
   });
 });
