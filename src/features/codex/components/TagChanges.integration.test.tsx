@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // タグの保存が「足す・外す」を DB の今の集合に当てはめることを、実物の詳細欄・store・
 // 履歴で固定する。IPC と DB は差し替え（`entity_tags_set` は版の照合の無い全件置換）。
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import {
   act,
   cleanup,
@@ -41,6 +41,10 @@ import { useCodexStore } from "../codexStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "./CodexDetailContent";
 import { TagsChip } from "./TagsChip";
+
+// happy-dom の試験では、静的な import だと Node 22（CI）の vite が `node:sqlite` を
+// 束ねようとして失敗する。
+const sqlite = process.getBuiltinModule("node:sqlite");
 
 const projectId = "project-1";
 const timestamp = "2026-01-01T00:00:00.000Z";
@@ -183,7 +187,7 @@ function updateCodexRow(payload: Record<string, SQLInputValue>) {
 }
 
 beforeEach(() => {
-  db = new DatabaseSync(":memory:");
+  db = new sqlite.DatabaseSync(":memory:");
   calls = [];
   codexUpdate = { gate: null, started: 0 };
   failTagWrites = false;
