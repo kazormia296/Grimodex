@@ -14,6 +14,7 @@ import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
 import type { AgentWriteResult } from "@/features/agent-writes/event";
 import { AlreadyNotifiedSaveError } from "./saveErrors";
 import type { LoadedEditorBinding } from "./types";
+import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
 import {
   openOwnSaveCapture,
   type TimelapseDocumentRef,
@@ -36,6 +37,7 @@ export interface EditorDocumentServices {
     doc: ProseMirrorNode,
     options: {
       baseVersion: number;
+      sceneBodyBaseline?: SceneBodyBaseline;
       timelapseDocument?: TimelapseDocumentRef;
       timelapseDocumentIdentity?: TimelapseDocumentIdentity;
       preexistingDraft?: boolean;
@@ -91,6 +93,7 @@ export interface EditorDocumentServices {
 export interface SaveEditorDocumentResult {
   binding: LoadedEditorBinding;
   persistedSceneBody?: PersistedSceneBody;
+  sceneBodyBaseline?: SceneBodyBaseline;
 }
 
 /**
@@ -152,10 +155,16 @@ export async function saveEditorDocument(
   binding: LoadedEditorBinding,
   doc: ProseMirrorNode,
   services: EditorDocumentServices = defaultEditorDocumentServices,
-  timelapseOptions: TimelapseDocumentSaveOptions = {},
+  {
+    sceneBodyBaseline,
+    ...timelapseOptions
+  }: TimelapseDocumentSaveOptions & {
+    sceneBodyBaseline?: SceneBodyBaseline;
+  } = {},
 ): Promise<SaveEditorDocumentResult> {
   switch (binding.kind) {
     case "tree": {
+      const unplacedBeatsDoc = services.readUnplacedBeatsDoc(binding.id);
       const persistedSceneBody = await services.persistSceneBody(
         binding.id,
         doc,
@@ -165,7 +174,12 @@ export async function saveEditorDocument(
           // この関数の呼び手は作者自身の editor の autosave だけ（EAR-1）。
           // 外部の書き換えは persistSceneBody を直接呼び、既定の fence を使う。
           writer: "editor-autosave",
-          unplacedBeatsDoc: services.readUnplacedBeatsDoc(binding.id),
+          ...(sceneBodyBaseline &&
+          binding.storage === "database" &&
+          binding.nodeType === "scene"
+            ? { sceneBodyBaseline }
+            : {}),
+          unplacedBeatsDoc,
         },
       );
       return {
@@ -174,6 +188,14 @@ export async function saveEditorDocument(
           loadedVersion: persistedSceneBody.contentVersion,
         },
         persistedSceneBody,
+        ...(binding.storage === "database" &&
+          binding.nodeType === "scene" && {
+            sceneBodyBaseline: {
+              version: persistedSceneBody.contentVersion,
+              contentJson: persistedSceneBody.contentJson,
+              unplacedBeatsDoc,
+            },
+          }),
       };
     }
 

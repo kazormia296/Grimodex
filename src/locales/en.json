@@ -5342,6 +5342,11 @@
     "redo": "Redo",
     "undoError": "Undo failed",
     "redoError": "Redo failed",
+    "droppedByConflict": "Removed “{{label}}” from history because the content was changed afterwards.",
+    "droppedByConflictUnnamed": "Removed this step from history because the content was changed afterwards.",
+    "stickies": {
+      "deleted": "Delete editor sticky"
+    },
     "snippets": {
       "created": "Create Snippet",
       "updated": "Update Snippet",
@@ -6085,6 +6090,7 @@
       "renameThread": "Rename thread",
       "colorThread": "Change thread color",
       "spanThread": "Change thread span",
+      "reorderThread": "Reorder thread",
       "deleteThread": "Delete thread",
       "importThreads": "Import threads",
       "addMarker": "Add marker",
