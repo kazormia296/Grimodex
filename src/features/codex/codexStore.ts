@@ -19,7 +19,12 @@ import type {
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
-import { writtenVersionOf } from "./writtenVersion";
+import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
+import {
+  historyBaseVersion,
+  linkHistoryVersion,
+  priorHistoryVersion,
+} from "./historyVersionLink";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -639,7 +644,15 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const receipt = updated.__writeReceipt;
     const undoWrite = codexHistoryWriteLease("undo", receipt);
     const redoWrite = codexHistoryWriteLease("redo", receipt);
-    let undoBaseVersion = writtenVersionOf(updated);
+    const projectId = getCurrentProjectId();
+    const after = writtenVersionOf(updated);
+    const prior = priorHistoryVersion(
+      projectId,
+      id,
+      before.version,
+      returnedWrittenVersionOf(updated),
+    );
+    let undoBaseVersion = after;
     let redoBaseVersion: number | undefined;
 
     useGlobalHistoryStore.getState().push({
@@ -652,12 +665,21 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           id,
           undoPatch as StructuralPatch,
           {
-            baseVersion: undoBaseVersion,
+            baseVersion: historyBaseVersion(
+              projectId,
+              id,
+              after,
+              undoBaseVersion,
+            ),
             writeContext: undoWrite.acquire(),
           },
         );
         if (restored) {
           redoBaseVersion = writtenVersionOf(restored);
+          if (prior !== undefined) {
+            const written = returnedWrittenVersionOf(restored);
+            linkHistoryVersion(projectId, id, prior, written);
+          }
           undoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? restored : e)),
@@ -676,12 +698,17 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           id,
           redoPatch,
           {
-            baseVersion: redoBaseVersion,
+            baseVersion:
+              prior === undefined || redoBaseVersion === undefined
+                ? redoBaseVersion
+                : historyBaseVersion(projectId, id, prior, redoBaseVersion),
             writeContext: redoWrite.acquire(),
           },
         );
         if (reapplied) {
           undoBaseVersion = writtenVersionOf(reapplied);
+          const written = returnedWrittenVersionOf(reapplied);
+          linkHistoryVersion(projectId, id, after, written);
           redoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? reapplied : e)),
@@ -784,7 +811,14 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const receipt = updated.__writeReceipt;
       const undoWrite = codexHistoryWriteLease("undo", receipt);
       const redoWrite = codexHistoryWriteLease("redo", receipt);
-      let undoBaseVersion = writtenVersionOf(updated);
+      const after = writtenVersionOf(updated);
+      const prior = priorHistoryVersion(
+        projectId,
+        id,
+        before.version,
+        returnedWrittenVersionOf(updated),
+      );
+      let undoBaseVersion = after;
       let redoBaseVersion: number | undefined;
       useGlobalHistoryStore.getState().push({
         kind: "codex",
@@ -792,11 +826,20 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         entityId: id,
         async undo() {
           const restored = await updateCodexEntry(projectId, id, undoPatch, {
-            baseVersion: undoBaseVersion,
+            baseVersion: historyBaseVersion(
+              projectId,
+              id,
+              after,
+              undoBaseVersion,
+            ),
             writeContext: undoWrite.acquire(),
           });
           if (!restored) return;
           redoBaseVersion = writtenVersionOf(restored);
+          if (prior !== undefined) {
+            const written = returnedWrittenVersionOf(restored);
+            linkHistoryVersion(projectId, id, prior, written);
+          }
           undoWrite.committed();
           syncUpdatedEntry(restored);
         },
@@ -808,12 +851,22 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             redoBaseVersion === undefined
               ? { writeContext: redoWrite.acquire() }
               : {
-                  baseVersion: redoBaseVersion,
+                  baseVersion:
+                    prior === undefined
+                      ? redoBaseVersion
+                      : historyBaseVersion(
+                          projectId,
+                          id,
+                          prior,
+                          redoBaseVersion,
+                        ),
                   writeContext: redoWrite.acquire(),
                 },
           );
           if (!reapplied) return;
           undoBaseVersion = writtenVersionOf(reapplied);
+          const written = returnedWrittenVersionOf(reapplied);
+          linkHistoryVersion(projectId, id, after, written);
           redoWrite.committed();
           syncUpdatedEntry(reapplied);
         },
