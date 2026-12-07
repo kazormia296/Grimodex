@@ -154,6 +154,8 @@ type CloseAfterPreserveResponse =
 
 export interface AgentRunResumeBatch {
   turns: {
+    /** 応答の executionId。最後の応答の道具を実行する時の台帳の鍵 (executionId, toolCallId) に使う。 */
+    executionId: string;
     text: string;
     thinkingBlocks: { thinking: string; signature: string }[];
     toolUses: { id: string; name: string; input: Record<string, unknown> }[];
@@ -374,7 +376,14 @@ function isNonEmptyString(value: unknown): value is string {
 function isResumeBatchTurn(turn: unknown): boolean {
   return (
     isAgentRunReadRecord(turn) &&
-    exactKeys(turn, ["text", "thinkingBlocks", "toolUses", "results"]) &&
+    exactKeys(turn, [
+      "executionId",
+      "text",
+      "thinkingBlocks",
+      "toolUses",
+      "results",
+    ]) &&
+    isBoundedId(turn.executionId) &&
     typeof turn.text === "string" &&
     isBatchArray(
       turn.thinkingBlocks,

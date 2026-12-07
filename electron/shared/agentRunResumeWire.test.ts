@@ -350,6 +350,7 @@ describe("claimed の保存済み batch", () => {
     tokensUsed: 0,
   };
   const turn = {
+    executionId: "response-1",
     text: "",
     thinkingBlocks: [thinking],
     toolUses: [tool],
@@ -397,6 +398,12 @@ describe("claimed の保存済み batch", () => {
   it.each([
     ["batch の未知キー", { ...batch, extra: true }],
     ["turn の未知キー", withTurn({ ...turn, extra: true })],
+    ["turn の executionId 欠け", withTurn({ ...turn, executionId: undefined })],
+    ["turn の executionId が空", withTurn({ ...turn, executionId: "" })],
+    [
+      "turn の executionId が文字列でない",
+      withTurn({ ...turn, executionId: 1 }),
+    ],
     [
       "thinking の未知キー",
       withTurn({ ...turn, thinkingBlocks: [{ ...thinking, extra: true }] }),
