@@ -52,6 +52,7 @@ import {
   registerPersistedBindingHandler,
   unregisterPersistedBindingHandler,
   announcePersistedBinding,
+  type PersistedPeerContext,
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { subscribeLiveContentRafCoalesced } from "@/features/editor/sceneContentStore";
@@ -856,22 +857,34 @@ function MountedSceneBlock({
     const persistedBindingHandler = (
       binding: LoadedEditorBinding,
       persistedContent?: object,
+      context?: PersistedPeerContext,
     ) => {
       if (binding.kind !== "tree" || binding.id !== sceneId) return;
       if (isDirtyRef.current) return;
       if (binding.loadedVersion < sceneVersionRef.current) return;
       const currentEditor = editorRef.current;
-      if (persistedContent && currentEditor && !currentEditor.isDestroyed) {
+      // 本文の無い通知でも、context があれば本文を書いた保存。古い本文のまま版だけ進めると
+      // 次の保存が相手の保存済みの文を消すので、保存の元の版が自分の版の時だけ、保存した
+      // 本文を当てて進める。context の無い通知（埋め戻し、改名など）は版を進める。
+      let content = persistedContent;
+      if (!content && context) {
+        if (context.baseVersion !== sceneVersionRef.current) return;
+        content = context.savedDoc.toJSON();
+      }
+      if (content && currentEditor && !currentEditor.isDestroyed) {
         // 変換中の setContent は入力を乱すので、変換が終わった後に同じ通知を処理し直す
         // （版は進めない。EditorPane と同じ）。
         if (isEditorComposing(currentEditor)) {
-          deferredPeerPersistRef.current = { binding, persistedContent };
+          deferredPeerPersistRef.current = {
+            binding,
+            persistedContent: content,
+          };
           return;
         }
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
           runProgrammaticProjectionUpdate(() => {
-            currentEditor.commands.setContent(persistedContent, {
+            currentEditor.commands.setContent(content, {
               emitUpdate: false,
               errorOnInvalidContent: true,
             });

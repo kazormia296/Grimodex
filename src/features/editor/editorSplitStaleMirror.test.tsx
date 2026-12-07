@@ -443,6 +443,7 @@ class StubResizeObserver {
 vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
 import { EditorPane } from "./EditorPane";
+import { LinearSceneBlock } from "./LinearSceneBlock";
 import { UnplacedBeatItem } from "./UnplacedBeatItem";
 import { DndContext } from "@dnd-kit/core";
 import { handOffSceneVersion } from "./sceneVersionHandoff";
@@ -464,6 +465,7 @@ import {
   _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
   registerPersistedBindingHandler,
+  saveScene,
   unregisterPersistedBindingHandler,
   type PersistedPeerContext,
 } from "./editorSaveRegistry";
@@ -2528,5 +2530,157 @@ describe("保存通知と外部の本文の当て方", () => {
       }
     });
     expect(flags).toEqual([false]);
+  }, 30_000);
+});
+// 保存を始めた pane が別の場面へ替わった後に終わる保存は、本文なしで知らせる。
+describe("linear：本文の無い保存の完了通知", () => {
+  const readRow = async (sceneId: string) => {
+    const row = harness.rows[sceneId]!;
+    return {
+      content: row.content,
+      unplacedBeatsDoc: row.unplacedBeatsDoc ?? "[]",
+      projectId: PROJECT_ID,
+      version: row.version,
+    };
+  };
+  let load: typeof loadSceneFull;
+  beforeEach(() => {
+    load = vi.mocked(loadSceneFull).getMockImplementation()!;
+    vi.mocked(loadSceneFull).mockImplementation(readRow);
+  });
+  afterEach(() => {
+    vi.mocked(loadSceneFull).mockImplementation(load);
+  });
+
+  async function openLinearScene() {
+    harness.autoSaveDelay = 100;
+    const before = harness.editors.length;
+    render(
+      <LinearSceneBlock
+        sceneId={SCENE_ID}
+        scene={node(SCENE_ID)}
+        isMounted
+        isActive
+        placeholderHeight={100}
+        onHeightChange={() => {}}
+        onFocus={() => {}}
+      />,
+    );
+    return loadedEditor(before, "start.");
+  }
+
+  /**
+   * 作品チャットの送信と同じ口で保存を始め、書く前に「保存せず閉じる」。左の pane が
+   * 別の場面を読み終えてから、linear で同じ場面を開く。
+   */
+  async function openLinearWhileClosedPaneSaves() {
+    harness.autoSaveDelay = 60_000;
+    const view = showScenes();
+    act(() =>
+      useTabStore.setState({
+        tabs: [sceneTab(SCENE_ID), sceneTab(OTHER_ID)],
+      }),
+    );
+    const left = await loadedEditor(0, "start.");
+    const release = holdSaves();
+    await typeInSingle(left, "[old]");
+    let sent!: Promise<unknown>;
+    act(() => {
+      sent = saveScene(SCENE_ID);
+    });
+    await waitFor(() => expect(harness.requests).toBe(1));
+    fireEvent.click(
+      view.container.querySelector(
+        `[data-editor-tab-id="${SCENE_ID}"] button[title="common.close"]`,
+      )!,
+    );
+    fireEvent.click(
+      view.getByRole("button", { name: "editor.tab.closeWithoutSave" }),
+    );
+    await loadedEditor(0, "other.");
+    act(() => useTabStore.setState({ isLinearMode: true }));
+    const linear = await openLinearScene();
+    const finishSave = async () => {
+      await release();
+      await act(async () => {
+        await sent;
+      });
+      expect(dbText()).toBe("start.[old]");
+    };
+    return { linear, finishSave };
+  }
+
+  const saveFailed = expect.stringContaining("自動保存に失敗しました");
+  const linearSave = async () => {
+    await waitFor(() => expect(harness.saves).toHaveLength(2));
+    await sleep(40);
+    return harness.saves[1];
+  };
+
+  it("打つ前に届けば、保存した本文を当てて版を進め、続きを保存できる", async () => {
+    const { linear, finishSave } = await openLinearWhileClosedPaneSaves();
+    await finishSave();
+    await waitFor(() => expect(linear.getText()).toBe("start.[old]"));
+    await typeInSingle(linear, "[new]");
+    expect(await linearSave()).toMatchObject({ baseVersion: 1, ok: true });
+    expect(dbText()).toBe("start.[old][new]");
+    expect(harness.toasts).not.toContainEqual(saveFailed);
+  }, 30_000);
+
+  it("打った後に届けば版を進めず、保存は拒まれて知らせ、先の保存の文は残る", async () => {
+    const { linear, finishSave } = await openLinearWhileClosedPaneSaves();
+    await typeInSingle(linear, "[new]");
+    await finishSave();
+    expect(await linearSave()).toMatchObject({ baseVersion: 0, ok: false });
+    expect(dbText()).toBe("start.[old]");
+    expect(linear.getText()).toBe("start.[new]");
+    expect(harness.toasts).toContainEqual(saveFailed);
+  }, 30_000);
+
+  it("変換中に届けば本文を当てず、変換が終わってから当てる", async () => {
+    const { linear, finishSave } = await openLinearWhileClosedPaneSaves();
+    fireEvent.compositionStart(linear.view.dom);
+    expect(isEditorComposing(linear)).toBe(true);
+    await finishSave();
+    await sleep(60);
+    expect(linear.getText()).toBe("start.");
+    fireEvent.compositionEnd(linear.view.dom);
+    await waitFor(() => expect(linear.getText()).toBe("start.[old]"));
+    await typeInSingle(linear, "[new]");
+    expect(await linearSave()).toMatchObject({ baseVersion: 1, ok: true });
+    expect(dbText()).toBe("start.[old][new]");
+  }, 30_000);
+
+  const announce = (version: number, context?: PersistedPeerContext) =>
+    act(() =>
+      announcePersistedBinding(
+        SPLIT_KEY,
+        createEditorInstanceId(),
+        { ...SPLIT_KEY, nodeType: "scene", loadedVersion: version },
+        undefined,
+        context,
+      ),
+    );
+
+  it("保存の元の版が自分の版でない通知では、本文も版も変えない", async () => {
+    const linear = await openLinearScene();
+    announce(6, {
+      baseVersion: 5,
+      lineage: {},
+      savedDoc: linear.schema.nodeFromJSON(JSON.parse(paragraphDoc("saved"))),
+    });
+    expect(linear.getText()).toBe("start.");
+    await typeInSingle(linear, "[new]");
+    await waitFor(() => expect(harness.saves).toHaveLength(1));
+    expect(harness.saves[0]).toMatchObject({ baseVersion: 0 });
+  }, 30_000);
+
+  it("本文を変えない通知（読込み時の埋め戻し、改名）では版を進める", async () => {
+    const linear = await openLinearScene();
+    harness.rows[SCENE_ID]!.version = 1;
+    announce(1);
+    await typeInSingle(linear, "[new]");
+    await waitFor(() => expect(harness.saves).toHaveLength(1));
+    expect(harness.saves[0]).toMatchObject({ baseVersion: 1, ok: true });
   }, 30_000);
 });
