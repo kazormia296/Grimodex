@@ -435,6 +435,28 @@ describe("readResumeCurrent", () => {
       await expect(f.run()).rejects.toBe(failure);
     },
   );
+
+  // close admission（workspace の切替・終了の最中）の素の Error は unverifiable に畳まず投げ直す。
+  it.each([
+    "AGENT_RUN_QUIESCING",
+    "AGENT_RUN_WORKSPACE_CHANGED",
+    "AGENT_RUN_NOT_RECORDING",
+  ])("reader の admission の Error (%s) をそのまま投げ直す", async (word) => {
+    const failure = new Error(word);
+    const f = fixture(() => [entryRow(base)]);
+    f.onRead.mockImplementationOnce(() => {
+      throw failure;
+    });
+    await expect(f.run()).rejects.toBe(failure);
+  });
+
+  it("admission 以外の Error（例：同じ語を含む自由文）は unverifiable にする", async () => {
+    const f = fixture(() => [entryRow(base)]);
+    f.onRead.mockImplementationOnce(() => {
+      throw new Error("failed: AGENT_RUN_QUIESCING while reading");
+    });
+    expect(await f.run()).toEqual({ kind: "unverifiable" });
+  });
 });
 
 const allowed = { kind: "continue" };

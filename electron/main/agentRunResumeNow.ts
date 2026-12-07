@@ -16,6 +16,13 @@ import { ReadFailure } from "./agentRunInterrupted.js";
 
 const MAX_BASIS_ITEMS = 4096;
 const IDS_PER_SELECT = 500;
+// reader の close admission（workspace の切替・終了の最中）が投げる素の Error。
+// 呼び手（resumeInterruptedRun）が conflict 等に写すので、unverifiable に畳まず投げ直す。
+const ADMISSION_ERRORS: ReadonlySet<string> = new Set([
+  "AGENT_RUN_QUIESCING",
+  "AGENT_RUN_WORKSPACE_CHANGED",
+  "AGENT_RUN_NOT_RECORDING",
+]);
 
 const versionReads = {
   tree_node: `SELECT id, version FROM tree_nodes
@@ -278,7 +285,11 @@ export async function readResumeCurrent(
       current,
     };
   } catch (error) {
-    if (error instanceof ReadFailure) throw error;
+    if (
+      error instanceof ReadFailure ||
+      (error instanceof Error && ADMISSION_ERRORS.has(error.message))
+    )
+      throw error;
     return { kind: "unverifiable" };
   }
 }
