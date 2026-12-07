@@ -48,6 +48,8 @@ interface Session {
    */
   locked: boolean;
   sending: boolean;
+  /** 回答の呼び出しが失敗し、main が受けたかをまだ確かめていない。 */
+  unconfirmed: boolean;
 }
 
 /**
@@ -87,6 +89,11 @@ export function useAgentApprovalCard(
       if (result.kind === "awaiting") {
         if (session.locked) return;
         if (result.interactionId !== interactionId) return failed();
+        // 回答待ちのままと読めて初めて、送れなかったと伝えて送り直しを許す。
+        if (session.unconfirmed) {
+          session.unconfirmed = false;
+          setSendFailed(true);
+        }
         setView({
           kind: "awaiting",
           card: result.card,
@@ -94,6 +101,7 @@ export function useAgentApprovalCard(
         });
         return;
       }
+      session.unconfirmed = false;
       // 停止の取り消しと、main が覚えていない場合は何も出さない。
       if (result.kind !== "closed" || result.state === "cancelled") {
         setView({ kind: "gone" });
@@ -113,6 +121,7 @@ export function useAgentApprovalCard(
       reads: 0,
       locked: false,
       sending: false,
+      unconfirmed: false,
     };
     sessionRef.current = session;
     setView({ kind: "loading" });
@@ -177,7 +186,9 @@ export function useAgentApprovalCard(
         void read(session);
       } catch {
         if (session.disposed) return;
-        setSendFailed(true);
+        // main が受けたかは分からない。状態を読むまで、ボタンも結果も出さない。
+        session.unconfirmed = true;
+        setView({ kind: "loading" });
         void read(session);
       } finally {
         session.sending = false;

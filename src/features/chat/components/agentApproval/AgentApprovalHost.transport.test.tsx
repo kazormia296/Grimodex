@@ -63,6 +63,12 @@ function installMain() {
     getCalls: 0,
     answerCalls: 0,
     getDown: false,
+    /** 回答を受けてから結果が決まるまで（読みは失敗する）。 */
+    settling: false,
+    /** 次の読みだけ、受ける前の回答待ちを返す。 */
+    staleRead: false,
+    /** 立てている間、読みの返答を止める。 */
+    held: null as Promise<void> | null,
     /** 回答が main に届かない。 */
     answerDown: false,
     /** main は回答を受けるが、返答が画面に届かない。 */
@@ -72,8 +78,11 @@ function installMain() {
   const invoke = async (command: string, request: { decision?: string }) => {
     if (command === "agent_approval_get") {
       main.getCalls += 1;
-      if (main.getDown) return FAILED;
-      const value = main.taken[0]
+      await main.held;
+      if (main.getDown || main.settling) return FAILED;
+      const closed = main.taken[0] && !main.staleRead;
+      main.staleRead = false;
+      const value = closed
         ? { kind: "closed", interactionId: "i1", state: main.taken[0] }
         : first;
       return { ok: true, value };
@@ -156,38 +165,92 @@ describe("AgentApprovalHost の内部通信の失敗", () => {
     expect(screen.getByText(`${K}.approved`)).toBeTruthy();
   });
 
-  it("shows the outcome main already has when only the reply is lost", async () => {
+  it("offers no press and no failure notice until it has read the state", async () => {
     const main = installMain();
     await mount();
+    let release = () => undefined as void;
+    main.held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     main.replyLost = true;
     await press(`${K}.approve`);
 
+    expect(screen.getByRole("status")).toHaveTextContent(`${K}.loading`);
+    expect(screen.queryByText(`${K}.sendFailed`)).toBeNull();
+    expect(screen.queryAllByRole("button")).toEqual([]);
+
+    release();
+    await advance(0);
     expect(main.taken).toEqual(["approved"]);
     expect(main.answerCalls).toBe(1);
     expect(screen.getByText(`${K}.approved`)).toBeTruthy();
     expect(screen.queryByText(`${K}.sendFailed`)).toBeNull();
-    expect(button(`${K}.approve`)).toBeNull();
-    expect(button(`${K}.reject`)).toBeNull();
+    expect(screen.queryAllByRole("button")).toEqual([]);
+
+    // main が回答を受ければ承認の関門が登録簿を消し、カードは外れる。
+    act(() => clearPendingAgentApproval("conversation", "i1"));
+    expect(screen.queryByText(`${K}.approved`)).toBeNull();
   });
 
-  it("keeps the first answer when the author then presses the other one", async () => {
+  it("shows the outcome after a retry when the reply and the read are both lost", async () => {
     const main = installMain();
     await mount();
     main.replyLost = true;
     main.getDown = true;
     await press(`${K}.approve`);
 
-    // 返答も直後の読みも失敗した時は、届いたかを画面が知らない。
+    expect(screen.getByRole("alert")).toHaveTextContent(`${K}.loadFailed`);
+    expect(screen.queryByText(`${K}.sendFailed`)).toBeNull();
+    expect(button(`${K}.approve`)).toBeNull();
+    expect(button(`${K}.reject`)).toBeNull();
+
+    main.getDown = false;
+    await press("common.retry");
+    expect(main.answerCalls).toBe(1);
+    expect(screen.getByText(`${K}.approved`)).toBeTruthy();
+  });
+
+  it("says the answer was not sent only once a retry reads the request as waiting", async () => {
+    const main = installMain();
+    await mount();
+    main.answerDown = true;
+    main.getDown = true;
+    await press(`${K}.approve`);
+    expect(screen.queryByText(`${K}.sendFailed`)).toBeNull();
+
+    main.getDown = false;
+    await press("common.retry");
     expect(screen.getByRole("alert")).toHaveTextContent(`${K}.sendFailed`);
 
+    main.answerDown = false;
+    await press(`${K}.approve`);
+    expect(main.taken).toEqual(["approved"]);
+  });
+
+  it("keeps the first answer even if a read still offers the request", async () => {
+    const main = installMain();
+    await mount();
+    main.replyLost = true;
+    main.staleRead = true;
+    await press(`${K}.approve`);
+
     main.replyLost = false;
-    main.getDown = false;
     await press(`${K}.reject`);
     expect(main.taken).toEqual(["approved"]);
-    expect(main.answerCalls).toBe(2);
     expect(screen.getByText(`${K}.approved`)).toBeTruthy();
-    expect(screen.queryByText(`${K}.sendFailed`)).toBeNull();
     expect(screen.queryByText(`${K}.rejected`)).toBeNull();
+  });
+
+  it("keeps the receipt while main is still settling the answer", async () => {
+    const main = installMain();
+    await mount();
+    main.settling = true;
+    await press(`${K}.approve`);
+    expect(screen.getByRole("status")).toHaveTextContent(`${K}.answered`);
+
+    main.settling = false;
+    await advance(5_000);
+    expect(screen.getByText(`${K}.approved`)).toBeTruthy();
   });
 
   it("does not retry by itself while main keeps failing", async () => {
@@ -198,9 +261,8 @@ describe("AgentApprovalHost の内部通信の失敗", () => {
     await press(`${K}.approve`);
     expect([main.answerCalls, main.getCalls]).toEqual([1, 2]);
 
-    // 期限の後の読み直しが 1 回だけあり、その後は何も送らない。
     await advance(EXPIRES_IN_MS * 4);
-    expect([main.answerCalls, main.getCalls]).toEqual([1, 3]);
-    expect(button(`${K}.approve`)).not.toBeNull();
+    expect([main.answerCalls, main.getCalls]).toEqual([1, 2]);
+    expect(button("common.retry")).not.toBeNull();
   });
 });

@@ -109,7 +109,10 @@ export function dispatchAgentApprovalInvoke(
         // 組み立てを呼ぶ前の例外は閉じた結果のまま。
         if (!reached) return fallback;
       }
-      if (portFailure === "report") throw new Error(AGENT_APPROVAL_FAILED);
+      // 待つ間に送り元が消えていれば、失敗でも閉じた結果にする。
+      if (portFailure === "report" && !event.sender.isDestroyed()) {
+        throw new Error(AGENT_APPROVAL_FAILED);
+      }
       return fallback;
     };
 

@@ -134,6 +134,17 @@ describe.each([
     },
   );
 
+  it("closes when the sender is gone before the wiring fails", async () => {
+    const { event, sender, wiring } = fixture();
+    wiring[method].mockImplementationOnce(() => {
+      sender.isDestroyed.mockReturnValue(true);
+      throw new Error("wiring details");
+    });
+    await expect(
+      dispatchAgentApprovalInvoke(command, args, event, wiring),
+    ).resolves.toStrictEqual(closedEnvelope);
+  });
+
   it("does not pass on an invalid wiring result", async () => {
     const { event, wiring } = fixture();
     wiring[method].mockResolvedValueOnce({ kind: "invalid" } as never);
