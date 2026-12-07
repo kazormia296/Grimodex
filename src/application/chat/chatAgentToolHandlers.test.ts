@@ -439,6 +439,14 @@ describe("createChatTurnToolContext", () => {
     expect(context.irCounts()).toEqual({ calls: 0, chars: 0 });
   });
 
+  it("keeps the saved IR counts while the IR gate is closed", async () => {
+    const initialIrCounts = { calls: 3, chars: 40 };
+    const context = createChatTurnToolContext({ ...input, initialIrCounts });
+    await context.executeTool("search_events", "t1", {});
+    expect(executeTool.mock.calls[0]![4]).not.toHaveProperty("ir");
+    expect(context.irCounts()).toEqual(initialIrCounts);
+  });
+
   it("passes the pinned scene and the parent's result cap for other sends", async () => {
     gate.enabled = true;
     const context = createChatTurnToolContext({ ...input, enabled: false });

@@ -1450,10 +1450,19 @@ fn a_publish_during_the_failing_prepare_leaves_one_retry() {
     };
     *lock(&fixture.plan.prepare_mode) =
         PrepareMode::Fail("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY: fake");
-    wait_until("two failures", || {
-        let _ = fixture.begin("entity");
-        ledger() == 2 && fixture.kind() == GraphSlotKind::Empty
-    });
+    // One demand per failure: demanding while waiting would, after a late wake,
+    // start a third retry that suspends the slot.
+    for failures in 1..=2 {
+        wait_until("a retry starts", || {
+            matches!(
+                fixture.begin("entity"),
+                GraphBegin::Unavailable(GraphUnavailable::Warming)
+            )
+        });
+        wait_until("the retry fails", || {
+            fixture.kind() == GraphSlotKind::Empty && ledger() == failures
+        });
+    }
     *lock(&fixture.plan.prepare_mode) =
         PrepareMode::HoldThenFail("NIR1_GRAPH_WORKER_EXIT_BEFORE_READY: fake");
     wait_until("third prepare is held", || {
