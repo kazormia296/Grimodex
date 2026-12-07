@@ -34,6 +34,8 @@ const h = Object.assign(paneMockState, {
   inheritedPhase: null as null | CodexEntryPhase,
   /** 次の Phase の保存が確定した直後（読み直しの前）に呼ぶ。 */
   afterPhaseSave: null as null | (() => void),
+  /** Phase の独自項目の行。 */
+  overrides: [] as { definitionId: string; value: string | null }[],
   /** 次の行の読込みを、呼ばれた時の行のまま待たせる。 */
   holdRead: null as null | Promise<void>,
   /** 本文を運ぶ保存を、版の衝突として拒む。 */
@@ -155,6 +157,14 @@ function installBridge(kind: Kind) {
           );
           return { ok: true, value: { rows } };
         }
+        if (/from "codex_phase_detail_overrides"/.test(args?.sql ?? "")) {
+          const rows = h.overrides.map((override) => ({
+            phase_id: h.phase!.id,
+            definition_id: override.definitionId,
+            value: override.value,
+          }));
+          return { ok: true, value: { rows } };
+        }
         if (!new RegExp(`from "${tableName}"`).test(args?.sql ?? "")) {
           return { ok: true, value: { rows: [] } };
         }
@@ -177,6 +187,7 @@ function installBridge(kind: Kind) {
           return { ok: false, error: "phase version conflict" };
         }
         h.phase = { ...h.phase, version: base + 1 };
+        h.overrides = args!.payload!.detailOverrides as typeof h.overrides;
         return { ok: true, value: { version: base + 1 } };
       }
       if (
@@ -1557,6 +1568,7 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     const d = seed("codex");
     h.sceneMetaPanelOpen = true;
     h.inheritedPhase = null;
+    h.overrides = [];
     h.phase = {
       id: "phase-1",
       entryId: d.id,
@@ -1887,15 +1899,11 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     return { editor, close };
   }
 
-  /** 独自項目を変え、中央で本文を保存してから、詳細欄で要約を打つ。 */
+  /** 別の窓が AI への出し方を変え、中央で本文を保存してから、詳細欄で要約を打つ。 */
   async function reachRejectedSummary() {
     const d = seedPhaseRow();
     const view = await openHost();
-    await act(async () => {
-      await usePhaseStore
-        .getState()
-        .upsertDetailOverride("phase-1", "def-1", "一");
-    });
+    act(() => writeOutside({ contextModeOverride: "hidden" }));
     const center = await openClosableCenter(d);
     await type(center.editor, "[T1]");
     expect(await save(d)).toBe(true);
@@ -1914,8 +1922,7 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     });
   }
 
-  // 版を追う直し（後続）が入ったら、ここは「そのまま保存できる」に変える。
-  it("独自項目の後は、中央が本文を保存しても要約は拒まれ、打った文は残る", async () => {
+  it("別の窓の書込みの後は、中央が本文を保存しても要約は拒まれ、打った文は残る", async () => {
     const { view } = await reachRejectedSummary();
     expect(h.saves.every((x) => !x.ok)).toBe(true);
     expect(h.phase!.summaryOverride).toBe("s0");
@@ -1988,4 +1995,200 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
       expect(summaryValue(view)).toBe("meta");
     },
   );
+
+  describe("独自項目の書込みの後の保存", () => {
+    afterEach(() => {
+      usePhaseStore.getState().resetForProject();
+      useGlobalHistoryStore.getState().clear();
+      h.overrides = [];
+    });
+
+    const override = (value: string) =>
+      act(async () => {
+        await usePhaseStore
+          .getState()
+          .upsertDetailOverride("phase-1", "def-1", value);
+      });
+
+    const removeOverride = () =>
+      act(async () => {
+        await usePhaseStore.getState().deleteDetailOverride("phase-1", "def-1");
+      });
+
+    const replay = (direction: "undo" | "redo") =>
+      act(async () => {
+        await useGlobalHistoryStore.getState()[direction]();
+      });
+
+    async function openFields() {
+      const d = seedPhaseRow();
+      const view = tab();
+      await sleep(150);
+      return { d, view };
+    }
+
+    async function savesSummary(
+      view: ReturnType<typeof render>,
+      value: string,
+    ) {
+      await summarySaveRuns(() => typeSummary(view, value));
+      expect(h.saves.every((x) => x.ok)).toBe(true);
+      expect(h.phase!.summaryOverride).toBe(value);
+    }
+
+    async function rejectsSummary(
+      view: ReturnType<typeof render>,
+      value = "meta",
+    ) {
+      const kept = { ...h.phase };
+      await summarySaveRuns(() => typeSummary(view, value));
+      expect(h.saves.every((x) => !x.ok)).toBe(true);
+      expect(h.phase).toEqual(kept);
+    }
+
+    it("独自項目を 2 回変えた後に打った要約が保存される", async () => {
+      const { view } = await openFields();
+      await override("一");
+      await override("二");
+      await savesSummary(view, "meta");
+    });
+
+    it("独自項目を変えた後に打った詳細欄の本文が保存される", async () => {
+      seedPhaseRow();
+      const before = h.editors.length;
+      tab();
+      const editor = await editorAfter(before, "phase.");
+      await override("一");
+      await type(editor, "[D]");
+      await waitFor(() => expect(body()).toContain("[D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it.each([
+      ["追加を取り消した後", [], () => replay("undo")],
+      [
+        "追加をやり直した後",
+        ["一"],
+        async () => {
+          await replay("undo");
+          await replay("redo");
+        },
+      ],
+      ["削除した後", [], () => removeOverride()],
+      [
+        "削除を取り消した後",
+        ["一"],
+        async () => {
+          await removeOverride();
+          await replay("undo");
+        },
+      ],
+      [
+        "削除を取り消してやり直した後",
+        [],
+        async () => {
+          await removeOverride();
+          await replay("undo");
+          await replay("redo");
+        },
+      ],
+    ])(
+      "独自項目の%sに打った要約が保存される",
+      async (_name, values, operate) => {
+        const { view } = await openFields();
+        await override("一");
+        await operate();
+        expect(h.overrides.map((o) => o.value)).toEqual(values);
+        await savesSummary(view, "meta");
+      },
+    );
+
+    it("独自項目を変えた後に中央で保存しても、詳細欄の要約が保存される", async () => {
+      const { d, view } = await openFields();
+      await override("一");
+      const editor = await openCenter(d);
+      await type(editor, "[T1]");
+      expect(await save(d)).toBe(true);
+      await sleep(80);
+      await savesSummary(view, "meta");
+      expect(body()).toContain("[T1]");
+    });
+
+    it("中央が本文を保存した後に独自項目を挟んでも、詳細欄の要約が保存される", async () => {
+      const { d, view } = await openFields();
+      const editor = await openCenter(d);
+      await type(editor, "[T1]");
+      expect(await save(d)).toBe(true);
+      await sleep(80);
+      await override("一");
+      await savesSummary(view, "meta");
+      expect(body()).toContain("[T1]");
+    });
+
+    it.each([
+      ["打ちかけの", true],
+      ["保存済みの", false],
+    ])(
+      "中央で開いた%s段階の本文は、独自項目の後も保存される",
+      async (_name, unsaved) => {
+        const d = seedPhaseRow();
+        const editor = await openCenter(d);
+        if (unsaved) await type(editor, "[T1]");
+        await override("一");
+        await type(editor, "[T2]");
+        expect(await save(d)).toBe(true);
+        expect(body()).toContain(unsaved ? "[T1]" : "phase.");
+        expect(body()).toContain("[T2]");
+      },
+    );
+
+    it("中央が古い本文を持つ時は、独自項目の後も版を進めず、外の本文を残す", async () => {
+      const d = seedPhaseRow();
+      const editor = await openCenter(d);
+      writeOutside({ contentOverride: pmDoc("phase. outside") });
+      await override("一");
+      await type(editor, "[T1]");
+      expect(await save(d)).toBe(false);
+      expect(body()).toContain("outside");
+      expect(body()).not.toContain("[T1]");
+    });
+
+    it.each([
+      ["要約", { summaryOverride: "outside" }],
+      ["本文", { contentOverride: pmDoc("outside") }],
+      ["AI への出し方", { contextModeOverride: "hidden" }],
+    ])(
+      "独自項目の書込みの前に外が%sを変えていたら、詳細欄の保存は拒まれる",
+      async (_name, patch) => {
+        const { view } = await openFields();
+        writeOutside(patch);
+        await override("一");
+        await rejectsSummary(view);
+      },
+    );
+
+    it.each([
+      ["要約", { summaryOverride: "outside" }],
+      ["本文", { contentOverride: pmDoc("outside") }],
+      ["AI への出し方", { contextModeOverride: "hidden" }],
+    ])(
+      "独自項目の書込みの後に外が%sを変えたら、詳細欄の保存は拒まれる",
+      async (_name, patch) => {
+        const { view } = await openFields();
+        await override("一");
+        writeOutside(patch);
+        await rejectsSummary(view);
+      },
+    );
+
+    it("自分の保存の直後に外が書いた欄は、独自項目の後も拒まれる", async () => {
+      const { view } = await openFields();
+      outsideRightAfterNextSave({ summaryOverride: "outside" });
+      await summarySaveRuns(() => typeSummary(view, "meta"));
+      await override("一");
+      await rejectsSummary(view, "meta2");
+      expect(h.phase!.summaryOverride).toBe("outside");
+    });
+  });
 });
