@@ -2,11 +2,6 @@ import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
 import { CollapsibleSection } from "@/features/layout/CollapsibleSection";
-import { ensureSceneInterpretationTranslations } from "./sceneInterpretationTranslations";
-
-// The strings are in this section's lazy chunk, not in the startup dictionary.
-// The shell itself is loaded lazily by its caller, so nothing here is startup JS.
-ensureSceneInterpretationTranslations();
 
 const Panel = lazy(() =>
   import("./SceneInterpretationPanel").then((m) => ({
@@ -20,9 +15,8 @@ export interface SceneInterpretationSectionProps {
   /** The name of a Scene for the evidence lines; `null` when unknown. */
   readonly sceneTitleOf: (sceneId: string) => string | null;
   /**
-   * A signal that proposals may have arrived. A change reads again quietly,
-   * and only after the section has been opened once (S1, S5): it never opens
-   * the section, notifies, or moves the focus. Only the count changes.
+   * A signal that the proposal list may have changed. It refreshes quietly
+   * after the section has been opened, including while it is collapsed.
    */
   readonly refreshKey?: unknown;
 }
@@ -30,7 +24,7 @@ export interface SceneInterpretationSectionProps {
 export function SceneInterpretationSection(
   props: SceneInterpretationSectionProps,
 ) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [loaded, setLoaded] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(false);
@@ -45,7 +39,11 @@ export function SceneInterpretationSection(
 
   if (!props.projectId || !props.sceneId) return null;
 
-  const title = t("editor.sceneDetail.interpretation.title", "この場面の解釈");
+  const english = i18n.language.split("-")[0] === "en";
+  const title = t(
+    "editor.sceneDetail.interpretation.title",
+    english ? "Interpretations of this scene" : "この場面の解釈",
+  );
   const load = () => {
     restoreFocus.current =
       rootRef.current?.contains(document.activeElement) ?? false;
@@ -73,7 +71,7 @@ export function SceneInterpretationSection(
                   className="h-3 w-3 animate-spin text-muted-foreground"
                   aria-label={t(
                     "editor.sceneDetail.interpretation.loading",
-                    "読み込み中…",
+                    english ? "Loading…" : "読み込み中…",
                   )}
                 />
               }

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { URL } from "node:url";
 
 const cloneAndFreeze = (value) => {
   if (Array.isArray(value)) {
@@ -337,7 +338,7 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
     contracts: ["chronicle:extract-review-apply-reopen"],
     capabilities: ["electron", "napi"],
     description:
-      "fixed provider response -> production extraction and quote display -> human review -> Native V2 Prepare/Apply -> restart without duplicate Events",
+      "fixed provider response -> production extraction and quote display -> each card approval commits its own Event immediately, with remaining cards still actionable -> restart without duplicate Events",
   },
   {
     id: "chronicle-extract-edit-approve-apply-reopen",
@@ -349,7 +350,7 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
     contracts: ["chronicle:extract-edit-approve-apply-reopen"],
     capabilities: ["electron", "napi"],
     description:
-      "fixed provider response -> production extraction -> human edit of one proposal (secret off, human-derived child) -> approve all -> Native V2 Prepare/Apply of the edited revision with secret Events -> restart without duplicate Events",
+      "production extraction -> bulk approval applies one proposal -> title edit and explicit duplicate choice -> review-only leaves the approved edit pending -> retry the remainder in manual-apply with a separate commit -> restart without duplicate Events",
   },
   {
     id: "chronicle-extract-current-scene-apply-reopen",
@@ -361,7 +362,7 @@ export const PRODUCT_JOURNEY_CATALOG = freezeEntries([
     contracts: ["chronicle:extract-current-scene-apply-reopen"],
     capabilities: ["electron", "napi"],
     description:
-      "folder with sibling scenes -> open scene selected as the extraction target -> one-scene Run (scope, one window, sealed body of that scene only) -> human edit (secret off) and approval -> readable IR admission preconditions -> Native V2 Prepare/Apply with secret Events -> restart without duplicate Events",
+      "folder with sibling scenes -> one-scene Run (one window, sealed body of the active scene only) -> approve and apply from the scene section -> delete, undo and reapprove the one counted target -> verify readable IR preconditions and restart without duplicate Events",
   },
   {
     id: "codex-entity-relation-review-apply-reopen",

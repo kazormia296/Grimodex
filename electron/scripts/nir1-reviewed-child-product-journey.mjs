@@ -1,10 +1,12 @@
 // Normal planner and Human review UI fixture. The existing local deterministic
 // provider supplies synthetic model responses; this is not model-quality proof.
 import assert from "node:assert/strict";
+import console from "node:console";
 import { createHash } from "node:crypto";
 import { appendFile, cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import process from "node:process";
+import { fileURLToPath, URL } from "node:url";
 import { configureWorkspace } from "./product-journeys.mjs";
 import { createProductJourneyHarness } from "./product-journey-harness.mjs";
 import {
@@ -14,8 +16,8 @@ import {
 } from "./chronicle-extraction-product-journey.mjs";
 import {
   assertInitialProposals,
-  assertUnreviewedChild,
-  assertExplicitChildApproval,
+  approveChronicleReviewOnlyChild,
+  readChronicleReviewOnlyPolicy,
   assertColdReviewBundle,
   assertScopeOverrideLineage,
 } from "./nir1-reviewed-child-evidence.mjs";
@@ -118,12 +120,14 @@ try {
   const launched = await harness.launch(name);
   let initial;
   let approved;
+  let reviewPolicy;
   const lineage = [];
   try {
     await waitForChronicleFixtureWorkspace(harness, launched.page, {
       projectId: seed.projectId,
       sceneId: seed.s1,
     });
+    reviewPolicy = await readChronicleReviewOnlyPolicy(harness, launched.page);
     await showChronicleFixturePanel(launched.page);
     await launched.page.getByTitle("AI 抽出", { exact: true }).click();
     const dialog = launched.page.getByRole("dialog");
@@ -158,53 +162,29 @@ try {
       false,
     );
     for (const parent of initial.proposals) {
-      const card = dialog.getByTestId(
-        `chronicle-proposal-card-${parent.proposalId}`,
-      );
-      await card.getByRole("button").first().click();
-      const checkbox = dialog.getByTestId("chronicle-proposal-secret-input");
-      assert.equal(await checkbox.isChecked(), true);
       await action({
-        action: "uncheck-secret",
+        action: "approve-proposal",
         proposalId: parent.proposalId,
         parentRevisionId: parent.currentRevisionId,
       });
-      // This controlled checkbox settles only after Native persists the child.
-      // Playwright uncheck() assumes a synchronous checked-state transition.
-      await checkbox.click();
-      const child = await harness.waitUntil(async () => {
-        const row = (await bundle(launched.page)).proposals.find(
-          (entry) => entry.proposalId === parent.proposalId,
-        );
-        return (
-          row?.currentRevisionId !== parent.currentRevisionId &&
-          row?.payloadJson.disclosure.secret === false &&
-          row
-        );
-      }, "the UI creates the nonsecret current Human child");
-      await harness.waitUntil(
-        async () => !(await checkbox.isChecked()),
-        "the review checkbox reflects the saved nonsecret child",
-      );
+      const child = await approveChronicleReviewOnlyChild({
+        harness,
+        dialog,
+        parent,
+        projectId: seed.projectId,
+        readBundle: () => bundle(launched.page),
+      });
       await save(`child-${parent.proposalId}.json`, child);
-      assertUnreviewedChild(parent, child);
       lineage.push({
         rootRevisionId: parent.currentRevisionId,
         childRevisionId: child.currentRevisionId,
       });
       await action({
-        action: "approve-current-child",
+        action: "child-approved",
         proposalId: child.proposalId,
         revisionId: child.currentRevisionId,
+        decisionId: child.latestDecision.decisionId,
       });
-      await card.getByRole("button", { name: "承認", exact: true }).click();
-      const reviewed = await harness.waitUntil(async () => {
-        const row = (await bundle(launched.page)).proposals.find(
-          (entry) => entry.proposalId === child.proposalId,
-        );
-        return row?.latestDecision?.decision === "approved" && row;
-      }, "explicit durable Human approval of the child");
-      assertExplicitChildApproval(child, reviewed, seed.projectId);
     }
     approved = await bundle(launched.page);
     assert.deepEqual(approved.stageReceipts, initial.stageReceipts);
@@ -279,6 +259,7 @@ try {
     version: "nir1-reviewed-child-fixture/1",
     diagnosticOnly: true,
     normalPlannerUiJourney: true,
+    reviewPolicy,
     modelProvider: "existing-local-deterministic-v1",
     runtimeMembership: "not-evaluated",
     searchEligibility: "not-evaluated",
