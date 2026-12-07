@@ -11,8 +11,18 @@
       "result": {
         "name": "list_events",
         "summary": "4 events",
-        "tokensUsed": 608,
+        "tokensUsed": 824,
         "content": {
+          "currentScene": {
+            "id": "n-s1",
+            "title": "出会い",
+            "time": {
+              "source": "stamped",
+              "startTime": 5400,
+              "formattedDate": "1015年第1日",
+              "precision": "exact"
+            }
+          },
           "events": [
             {
               "id": "ev-birth",
@@ -22,7 +32,8 @@
               "startTime": 0,
               "startDate": "1000年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "current"
             },
             {
               "id": "ev-war",
@@ -32,7 +43,8 @@
               "startTime": 3600,
               "startDate": "1010年",
               "primaryCharacter": null,
-              "precision": "exact"
+              "precision": "exact",
+              "position": "before"
             },
             {
               "id": "ev-meet",
@@ -42,7 +54,8 @@
               "startTime": 5400,
               "startDate": "1015年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "current"
             },
             {
               "id": "ev-death",
@@ -52,12 +65,13 @@
               "startTime": 7200,
               "startDate": "1020年第1日",
               "primaryCharacter": "老魔術師",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "after"
             }
           ]
         }
       },
-      "contentJson": "{\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"1010年\",\"primaryCharacter\":null,\"precision\":\"exact\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1015年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1020年第1日\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\"}]}"
+      "contentJson": "{\"currentScene\":{\"id\":\"n-s1\",\"title\":\"出会い\",\"time\":{\"source\":\"stamped\",\"startTime\":5400,\"formattedDate\":\"1015年第1日\",\"precision\":\"exact\"}},\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"current\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"1010年\",\"primaryCharacter\":null,\"precision\":\"exact\",\"position\":\"before\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1015年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"current\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1020年第1日\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\",\"position\":\"after\"}]}"
     },
     {
       "case": "rows: S3（戦争が出る）",
@@ -69,8 +83,18 @@
       "result": {
         "name": "list_events",
         "summary": "4 events",
-        "tokensUsed": 608,
+        "tokensUsed": 819,
         "content": {
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "1010年",
+              "precision": "exact"
+            }
+          },
           "events": [
             {
               "id": "ev-birth",
@@ -80,7 +104,8 @@
               "startTime": 0,
               "startDate": "1000年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "before"
             },
             {
               "id": "ev-war",
@@ -90,7 +115,8 @@
               "startTime": 3600,
               "startDate": "1010年",
               "primaryCharacter": null,
-              "precision": "exact"
+              "precision": "exact",
+              "position": "current"
             },
             {
               "id": "ev-meet",
@@ -100,7 +126,8 @@
               "startTime": 5400,
               "startDate": "1015年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "after"
             },
             {
               "id": "ev-death",
@@ -110,12 +137,13 @@
               "startTime": 7200,
               "startDate": "1020年第1日",
               "primaryCharacter": "老魔術師",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "after"
             }
           ]
         }
       },
-      "contentJson": "{\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"1010年\",\"primaryCharacter\":null,\"precision\":\"exact\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1015年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1020年第1日\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\"}]}"
+      "contentJson": "{\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"1010年\",\"precision\":\"exact\"}},\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"before\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"1010年\",\"primaryCharacter\":null,\"precision\":\"exact\",\"position\":\"current\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1015年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"after\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1020年第1日\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\",\"position\":\"after\"}]}"
     },
     {
       "case": "rows: 場面なし（場面に依らず出来事が出る）",
@@ -126,8 +154,9 @@
       "result": {
         "name": "list_events",
         "summary": "4 events",
-        "tokensUsed": 608,
+        "tokensUsed": 712,
         "content": {
+          "currentScene": null,
           "events": [
             {
               "id": "ev-birth",
@@ -137,7 +166,8 @@
               "startTime": 0,
               "startDate": "1000年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "unknown"
             },
             {
               "id": "ev-war",
@@ -147,7 +177,8 @@
               "startTime": 3600,
               "startDate": "1010年",
               "primaryCharacter": null,
-              "precision": "exact"
+              "precision": "exact",
+              "position": "unknown"
             },
             {
               "id": "ev-meet",
@@ -157,7 +188,8 @@
               "startTime": 5400,
               "startDate": "1015年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "unknown"
             },
             {
               "id": "ev-death",
@@ -167,12 +199,13 @@
               "startTime": 7200,
               "startDate": "1020年第1日",
               "primaryCharacter": "老魔術師",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "unknown"
             }
           ]
         }
       },
-      "contentJson": "{\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"1010年\",\"primaryCharacter\":null,\"precision\":\"exact\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1015年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1020年第1日\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\"}]}"
+      "contentJson": "{\"currentScene\":null,\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"unknown\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"1010年\",\"primaryCharacter\":null,\"precision\":\"exact\",\"position\":\"unknown\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1015年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"unknown\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1020年第1日\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\",\"position\":\"unknown\"}]}"
     },
     {
       "case": "rows: kind=birth",
@@ -186,8 +219,18 @@
       "result": {
         "name": "list_events",
         "summary": "1 events",
-        "tokensUsed": 159,
+        "tokensUsed": 311,
         "content": {
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "1010年",
+              "precision": "exact"
+            }
+          },
           "events": [
             {
               "id": "ev-birth",
@@ -197,12 +240,13 @@
               "startTime": 0,
               "startDate": "1000年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "before"
             }
           ]
         }
       },
-      "contentJson": "{\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"}]}"
+      "contentJson": "{\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"1010年\",\"precision\":\"exact\"}},\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"before\"}]}"
     },
     {
       "case": "rows: 知らない kind は絞らない",
@@ -216,8 +260,18 @@
       "result": {
         "name": "list_events",
         "summary": "4 events",
-        "tokensUsed": 608,
+        "tokensUsed": 819,
         "content": {
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "1010年",
+              "precision": "exact"
+            }
+          },
           "events": [
             {
               "id": "ev-birth",
@@ -227,7 +281,8 @@
               "startTime": 0,
               "startDate": "1000年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "before"
             },
             {
               "id": "ev-war",
@@ -237,7 +292,8 @@
               "startTime": 3600,
               "startDate": "1010年",
               "primaryCharacter": null,
-              "precision": "exact"
+              "precision": "exact",
+              "position": "current"
             },
             {
               "id": "ev-meet",
@@ -247,7 +303,8 @@
               "startTime": 5400,
               "startDate": "1015年第1日",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "after"
             },
             {
               "id": "ev-death",
@@ -257,12 +314,13 @@
               "startTime": 7200,
               "startDate": "1020年第1日",
               "primaryCharacter": "老魔術師",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "after"
             }
           ]
         }
       },
-      "contentJson": "{\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"1010年\",\"primaryCharacter\":null,\"precision\":\"exact\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1015年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1020年第1日\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\"}]}"
+      "contentJson": "{\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"1010年\",\"precision\":\"exact\"}},\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1000年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"before\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"1010年\",\"primaryCharacter\":null,\"precision\":\"exact\",\"position\":\"current\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1015年第1日\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"after\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1020年第1日\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\",\"position\":\"after\"}]}"
     },
     {
       "case": "rows: UI 言語が en",
@@ -275,8 +333,18 @@
       "result": {
         "name": "list_events",
         "summary": "4 events",
-        "tokensUsed": 609,
+        "tokensUsed": 824,
         "content": {
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "Year 1010",
+              "precision": "exact"
+            }
+          },
           "events": [
             {
               "id": "ev-birth",
@@ -286,7 +354,8 @@
               "startTime": 0,
               "startDate": "1, 1000",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "before"
             },
             {
               "id": "ev-war",
@@ -296,7 +365,8 @@
               "startTime": 3600,
               "startDate": "Year 1010",
               "primaryCharacter": null,
-              "precision": "exact"
+              "precision": "exact",
+              "position": "current"
             },
             {
               "id": "ev-meet",
@@ -306,7 +376,8 @@
               "startTime": 5400,
               "startDate": "1, 1015",
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "after"
             },
             {
               "id": "ev-death",
@@ -316,12 +387,13 @@
               "startTime": 7200,
               "startDate": "1, 1020",
               "primaryCharacter": "老魔術師",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "after"
             }
           ]
         }
       },
-      "contentJson": "{\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1, 1000\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"Year 1010\",\"primaryCharacter\":null,\"precision\":\"exact\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1, 1015\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1, 1020\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\"}]}"
+      "contentJson": "{\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"Year 1010\",\"precision\":\"exact\"}},\"events\":[{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"startDate\":\"1, 1000\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"before\"},{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"startDate\":\"Year 1010\",\"primaryCharacter\":null,\"precision\":\"exact\",\"position\":\"current\"},{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"startDate\":\"1, 1015\",\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"after\"},{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"startDate\":\"1, 1020\",\"primaryCharacter\":\"老魔術師\",\"precision\":\"exact\",\"position\":\"after\"}]}"
     },
     {
       "case": "empty: 空の project",
@@ -332,12 +404,13 @@
       "result": {
         "name": "list_events",
         "summary": "0 events",
-        "tokensUsed": 13,
+        "tokensUsed": 33,
         "content": {
+          "currentScene": null,
           "events": []
         }
       },
-      "contentJson": "{\"events\":[]}"
+      "contentJson": "{\"currentScene\":null,\"events\":[]}"
     },
     {
       "case": "XPROJ: 他 project は他 project の出来事だけ",
@@ -349,8 +422,18 @@
       "result": {
         "name": "list_events",
         "summary": "1 events",
-        "tokensUsed": 156,
+        "tokensUsed": 305,
         "content": {
+          "currentScene": {
+            "id": "x-s1",
+            "title": "出会い",
+            "time": {
+              "source": "stamped",
+              "startTime": 100,
+              "formattedDate": null,
+              "precision": "exact"
+            }
+          },
           "events": [
             {
               "id": "x-ev-1",
@@ -360,12 +443,13 @@
               "startTime": 100,
               "startDate": null,
               "primaryCharacter": "アリア",
-              "precision": "exact"
+              "precision": "exact",
+              "position": "current"
             }
           ]
         }
       },
-      "contentJson": "{\"events\":[{\"id\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"ordinal\":\"a0\",\"startTime\":100,\"startDate\":null,\"primaryCharacter\":\"アリア\",\"precision\":\"exact\"}]}"
+      "contentJson": "{\"currentScene\":{\"id\":\"x-s1\",\"title\":\"出会い\",\"time\":{\"source\":\"stamped\",\"startTime\":100,\"formattedDate\":null,\"precision\":\"exact\"}},\"events\":[{\"id\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"ordinal\":\"a0\",\"startTime\":100,\"startDate\":null,\"primaryCharacter\":\"アリア\",\"precision\":\"exact\",\"position\":\"current\"}]}"
     },
     {
       "case": "no-project",
