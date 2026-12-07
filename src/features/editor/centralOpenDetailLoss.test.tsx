@@ -3303,6 +3303,84 @@ describe("帯の「DB から再読み込み」と下書き", () => {
     return result;
   };
 
+  it.each([
+    { field: "name", inputId: "codex-detail-name" },
+    { field: "readings", inputId: "codex-hero-reading-input" },
+    { field: "aliases", inputId: "aliases-input" },
+  ])(
+    "$field：下書きの帯の「保持」にフォーカスを移してから押すと保存される",
+    async ({ field, inputId }) => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      const typed = "手元の値";
+      const name = detail.getByTestId("codex-detail-name");
+      // 別名の入力だけでは帯が出ないので、先に名前の衝突で帯を出す。
+      const trigger = field === "aliases" ? name : detail.getByTestId(inputId);
+      act(() => trigger.focus());
+      fireEvent.change(trigger, { target: { value: typed } });
+      const outsideName = field === "readings" ? d.a : "外の名前";
+      const outside = {
+        ...h.rows.get(d.a)!,
+        name: outsideName,
+        ...(field === "readings"
+          ? { readings: JSON.stringify({ [d.a]: ["外の読み"] }) }
+          : {}),
+        ...(field === "aliases" ? {} : { aliases: '["外の別名"]' }),
+        version: 1,
+      };
+      h.rows.set(d.a, outside);
+      expect(notifyOutside(d.key)).toBe("reload");
+      const keep = await detail.findByTestId("external-edit-keep");
+      if (field === "aliases") {
+        fireEvent.change(name, { target: { value: d.a } });
+        fireEvent.click(detail.getByTestId("aliases-add-button"));
+        const alias = detail.getByTestId(inputId);
+        act(() => alias.focus());
+        fireEvent.change(alias, { target: { value: typed } });
+      }
+      const input = detail.getByTestId(inputId) as
+        | HTMLInputElement
+        | HTMLTextAreaElement;
+      expect(document.activeElement).toBe(input);
+      expect(input.value).toBe(typed);
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+      expect(h.saves).toEqual([]);
+
+      await act(async () => keep.focus());
+      expect(document.activeElement).toBe(keep);
+      expect(h.saves).toEqual([
+        { fields: [field], base: 0, ok: false, body: null },
+      ]);
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        { documentKey: detailDraftKey(d.key) },
+      ]);
+      await keepMineFrom(detail);
+      await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+
+      expect(h.saves).toContainEqual({
+        fields: [field],
+        base: 1,
+        ok: true,
+        body: null,
+      });
+      const stored = h.rows.get(d.a)!;
+      expect(stored.name).toBe(field === "name" ? typed : outsideName);
+      expect(stored.aliases).toBe(
+        field === "aliases" ? JSON.stringify([typed]) : outside.aliases,
+      );
+      if (field === "aliases") {
+        expect(
+          detail.getByRole("button", { name: `Remove ${typed}` }),
+        ).toBeTruthy();
+      } else {
+        expect(detail.getByTestId(inputId)).toHaveValue(typed);
+      }
+      if (field === "readings") {
+        expect(stored.readings).toBe(JSON.stringify({ [d.a]: [typed] }));
+      }
+    },
+  );
+
   describe.each([false, true])(
     "代表読みの下書き（読み直し失敗=%s）",
     (fail) => {
