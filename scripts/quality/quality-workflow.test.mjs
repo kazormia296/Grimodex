@@ -6228,6 +6228,27 @@ test("the Iron Laws carry stable IDs used by the machine-readable manifest", asy
   }
 });
 
+// GDX-TOOL-001: whether an event update or delete needs the author's
+// confirmation depends on who owns the touched fields, and Native decides it.
+// The tool manifest declares that on exactly these two tools.
+test("only the event update and delete tools declare field-authority confirmation", async () => {
+  const { tools } = JSON.parse(await read("agent-tool-manifest.json"));
+  const declared = tools
+    .filter((tool) => Object.hasOwn(tool, "confirmationResolver"))
+    .map((tool) => [
+      tool.name,
+      tool.confirmationResolver,
+      tool.requiresUserConfirmation,
+      tool.approvalMode,
+    ])
+    .sort(([a], [b]) => a.localeCompare(b));
+
+  assert.deepEqual(declared, [
+    ["delete_event", "field-authority", true, "always"],
+    ["update_event", "field-authority", false, "task-scope"],
+  ]);
+});
+
 test("the AI audit privacy law excludes transport credentials without rewriting model-visible evidence", async () => {
   const policy = await read("policies/quality/iron-laws.md");
 

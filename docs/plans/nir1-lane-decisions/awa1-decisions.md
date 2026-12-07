@@ -139,6 +139,13 @@ actor・送信先・保存する内容は増やさない。承認の記録の中
 - **SessionTasks の 3-4 への申し送り（交換・grant の側は 4a で触らない）。** (a) A7 の 60 秒は承認の受理時刻から数える（grant の活性化からではない）。(b) `sameObservation` は `cardFacts` を比べないので、版と指紋の一致は別に確かめる。(c) カードの後に足された AI 所有欄は、Native の必要集合に入らないので、main が digest・実効 patch で照合して止める。(d) builder が `refused` の時は grant を成立させない（`allow` の `not-required` と区別する）。
 - **旗の順（統合の制約、2026-12-07。この PR は旗を開けない）。** A2 の `needs-approval` のカードを作者に出す旗は、4b（更新の旗）と同時か、その後に開ける（先に開けると、承認しても Native が拒む画面になる）。この順は、旗を開ける順の計画に入れ、版の前に利用者へ見せて決めてもらう。それまでは、両方の旗とも閉じたまま。SessionTasks の 3-4 の DR も同じ形にそろえる。
 
+## DR-AWA-12　4a-2：道具の一覧に、確認の要否の決め方の欄を足す（2026-12-07、確認 86、技術判断）
+
+- **足す欄。** `agent-tool-manifest.json` の `update_event` と `delete_event` の 2 件だけに、`confirmationResolver: "field-authority"` を足す。意味は「確認が要るかは、触れる項目の持ち主で決まる。決めるのは Native」。`requiresUserConfirmation`（`false`／`true`）・`effect`・`approvalMode` は変えない。`remove_event_relation` は AWA/1 の対象外なので足さない。
+- **実行時には読まない。** 承認の判定は今のまま口 A（probe）と Native の検査が行う。欄は宣言で、GDX-TOOL-001（確認の要否は一覧から解ける）と実際の挙動を合わせる。
+- **整合の検査。** `grimodex-ai` の `build.rs` は、欄が文字列でない・`field-authority` 以外・read の道具に付いている場合にビルドを失敗させる。`scripts/quality/quality-workflow.test.mjs` は、欄を持つのがこの 2 件だけで、値と既存の確認の旗・承認の方式が今のままであることを固定する。
+- **範囲。** 評価の fixture・policy の本文・`evals/` は変えない。道具の定義（モデルに見える schema と説明）は変えないので、定義の固定 bytes は変わらない。旗は開けない。
+
 ## 信頼境界
 
 この PR は文書と方針の JSON だけで、製品の挙動を変えない。承認の仕組みの実装（Native の probe、main の承認の状態、renderer のカード）は PR 2〜6、AI の削除を開ける旗（O1）は PR 7（SRD/1 の X の後）。

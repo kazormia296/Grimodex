@@ -19,6 +19,17 @@ struct Tool {
     required_policy: Option<String>,
     allowed_channels: Vec<String>,
     requires_user_confirmation: bool,
+    #[serde(default, deserialize_with = "deserialize_confirmation_resolver")]
+    confirmation_resolver: Option<String>,
+}
+
+fn deserialize_confirmation_resolver<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer)
+        .map(Some)
+        .map_err(|error| serde::de::Error::custom(format!("invalid confirmationResolver: {error}")))
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -107,6 +118,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         if tool.requires_user_confirmation && tool.capability == "read" {
             return Err(format!("read tool {} cannot require confirmation", tool.name).into());
+        }
+        if let Some(resolver) = &tool.confirmation_resolver {
+            if resolver != "field-authority" {
+                return Err(format!(
+                    "invalid confirmationResolver for {}: expected field-authority, got {resolver:?}",
+                    tool.name
+                )
+                .into());
+            }
+            if tool.capability == "read" {
+                return Err(
+                    format!("read tool {} cannot set confirmationResolver", tool.name).into(),
+                );
+            }
         }
         if tool.capability == "read" {
             read_only.push(tool.name.as_str());
