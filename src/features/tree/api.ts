@@ -886,6 +886,12 @@ export function updateNode(
         bumpVersion: false,
         writeContext: options.writeContext,
         expectedFields: options.expectedFields,
+      }).catch((error: unknown) => {
+        // 欄の照合の不一致は本文の衝突ではないので、帯と読み直しを出さない。
+        if (options.expectedFields && error instanceof Error) {
+          Object.assign(error, { historyConflictSurfaceSkipped: true });
+        }
+        throw error;
       });
       publishPersistedTreeNodeMutation(persisted, workspaceIdentity);
       return persisted;

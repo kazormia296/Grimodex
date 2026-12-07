@@ -234,6 +234,10 @@ interface RendererModules {
         redo(): Promise<void>;
       };
     };
+    setHistoryDropHandler(handler: ((step: unknown) => void) | null): void;
+  };
+  "@/features/concurrency/notifyHistoryDropped": {
+    notifyHistoryDropped(step: unknown): void;
   };
   "@/features/concurrency/externalWriteFeed": unknown;
   "@/features/concurrency/externalWriteStore": {
@@ -645,7 +649,8 @@ describe("tree text history against the current Native row", () => {
   it.each(treeTextFields)(
     "%s drops only the conflicting undo",
     async (field, update) => {
-      const { id, history, tree, read, saveOutsideHistory } = await setup();
+      const { id, history, tree, read, saveOutsideHistory, external } =
+        await setup();
       await tree[update](id, "B");
       await tree[update](id, "C");
       const [first] = history().past;
@@ -654,6 +659,8 @@ describe("tree text history against the current Native row", () => {
 
       await history().undo();
       expect(await read()).toEqual(before);
+      expect(external().conflicts).toEqual([]);
+      expect(external().reloadNonce).toEqual({});
       expect(history().past).toEqual([first]);
       expect(history().future).toEqual([]);
       await history().undo();
@@ -665,7 +672,8 @@ describe("tree text history against the current Native row", () => {
   it.each(treeTextFields)(
     "%s drops only the conflicting redo",
     async (field, update) => {
-      const { id, history, tree, read, saveOutsideHistory } = await setup();
+      const { id, history, tree, read, saveOutsideHistory, external } =
+        await setup();
       await tree[update](id, "B");
       await tree[update](id, "C");
       await history().undo();
@@ -677,6 +685,8 @@ describe("tree text history against the current Native row", () => {
 
       await history().redo();
       expect(await read()).toEqual(before);
+      expect(external().conflicts).toEqual([]);
+      expect(external().reloadNonce).toEqual({});
       expect(history().past).toEqual([]);
       expect(history().future).toEqual([second]);
       await history().redo();
@@ -705,7 +715,7 @@ describe("tree text history against the current Native row", () => {
   });
 
   it.each([false, true])(
-    "routes a title undo conflict to the body state (dirty: %s)",
+    "keeps a title conflict away from the body state (dirty: %s)",
     async (dirty) => {
       const {
         id,
@@ -719,34 +729,33 @@ describe("tree text history against the current Native row", () => {
       const { useEditorSessionStore } = await renderer(
         "@/features/editor/editorSessionStore",
       );
+      const { setHistoryDropHandler } = await renderer(
+        "@/store/globalHistoryStore",
+      );
+      const { notifyHistoryDropped } = await renderer(
+        "@/features/concurrency/notifyHistoryDropped",
+      );
       const key: BodyKey = { kind: "tree", id, storage: "database" };
       const stateKey = externalDocumentStateKey(key);
       const editor = useEditorSessionStore.getState();
       await tree.updateNodeTitle(id, "B");
+      const [step] = history().past;
       await saveOutsideHistory({ title: "C" });
       const before = await read();
 
+      const dropped = vi.fn();
+      setHistoryDropHandler(dropped);
       editor.setDocumentDirty(key, dirty);
       try {
         await history().undo();
         expect(await read()).toEqual(before);
         expect(history().past).toEqual([]);
         expect(history().future).toEqual([]);
-        expect(external().conflicts).toEqual(
-          dirty
-            ? [
-                {
-                  documentKey: key,
-                  sceneId: id,
-                  domain: "grid",
-                  opType: "undo.version_conflict",
-                  entityId: id,
-                },
-              ]
-            : [],
-        );
-        expect(external().reloadNonce[stateKey]).toBe(dirty ? undefined : 1);
+        expect(dropped).toHaveBeenCalledExactlyOnceWith(step);
+        expect(external().conflicts).toEqual([]);
+        expect(external().reloadNonce[stateKey]).toBeUndefined();
       } finally {
+        setHistoryDropHandler(notifyHistoryDropped);
         editor.setDocumentDirty(key, false);
         external().clear();
       }
