@@ -116,6 +116,7 @@ interface ChatResearchSubagentOptions {
   thinkingParams: ThinkingParams;
   tokenBudget: number;
   parentMaxToolCalls: number;
+  initialCallCount?: number;
   systemPrompt: string;
   limitMessage: string;
 }
@@ -145,10 +146,11 @@ export function createChatResearchSubagentHandler({
   thinkingParams,
   tokenBudget,
   parentMaxToolCalls,
+  initialCallCount = 0,
   systemPrompt,
   limitMessage,
 }: ChatResearchSubagentOptions) {
-  let callCount = 0;
+  let callCount = initialCallCount;
   const maxCalls = 4;
 
   const run = async (
@@ -382,8 +384,9 @@ export function alreadyInjectedCodexEntryResult(
  */
 export function createUiOperationLimitHandler(
   maxOperations: number = MAX_UI_OPERATIONS_PER_TURN,
+  initialAttempts = 0,
 ) {
-  let attempts = 0;
+  let attempts = initialAttempts;
   const limit = (name: string, toolCallId: string): ToolResult | null => {
     if (!UI_OPERATION_TOOL_NAMES.includes(name)) return null;
     attempts += 1;
@@ -411,8 +414,8 @@ export function withUiOperationLimit<
     toolCallId: string,
     ...rest: never[]
   ) => Promise<ToolResult>,
->(execute: Execute) {
-  const limit = createUiOperationLimitHandler();
+>(execute: Execute, initialAttempts?: number) {
+  const limit = createUiOperationLimitHandler(undefined, initialAttempts);
   const guarded = (name: string, toolCallId: string, ...rest: never[]) => {
     const limited = limit(name, toolCallId);
     return limited
@@ -552,6 +555,7 @@ export function createChatTurnToolContext(input: {
   workspacePath: string | null;
   currentSceneId: string;
   tokenBudget: number;
+  initialIrCounts?: ChatIrCapability["counter"];
   assertTurnAuthority: () => void;
 }): {
   executeTool: ExecuteTool;
@@ -560,6 +564,7 @@ export function createChatTurnToolContext(input: {
   irCounts: () => ChatIrCapability["counter"];
 } {
   const currentSceneId = input.currentSceneId || null;
+  const counter = { chars: 0, calls: 0, ...input.initialIrCounts };
   if (!CHAT_AGENT_IR_ENABLED || !input.enabled) {
     return {
       executeTool: (name, toolCallId, params, authorization) =>
@@ -570,7 +575,7 @@ export function createChatTurnToolContext(input: {
       executeReadOnlyTool: (name, toolCallId, params) =>
         input.executeReadOnlyTool(name, toolCallId, params, { currentSceneId }),
       attachUsedIds: () => {},
-      irCounts: () => ({ calls: 0, chars: 0 }),
+      irCounts: () => ({ ...counter }),
     };
   }
   const scope: ChatTurnToolScope = {
@@ -584,7 +589,7 @@ export function createChatTurnToolContext(input: {
       1,
       Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
     ),
-    counter: { chars: 0, calls: 0 },
+    counter,
     assertCurrent: input.assertTurnAuthority,
     noteUsedIds: (key, revisionIds, eventIds) => {
       used.set(key, {

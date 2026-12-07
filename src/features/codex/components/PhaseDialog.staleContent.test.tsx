@@ -9,6 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
+import { toast } from "sonner";
 import { codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -34,6 +35,7 @@ const phase: CodexEntryPhase = {
 };
 
 let persistedPhase: CodexEntryPhase;
+let phaseWrites: Record<string, unknown>[] = [];
 
 function installDatabaseBoundary() {
   (window as unknown as { grimodex: unknown }).grimodex = {
@@ -64,6 +66,7 @@ function installDatabaseBoundary() {
       if (command === "codex_mutate") {
         const payload = args?.payload ?? {};
         if (payload.operation === "phase.update") {
+          phaseWrites.push(payload);
           if (payload.baseVersion !== persistedPhase.version) {
             return { ok: false, error: "version conflict" };
           }
@@ -71,6 +74,13 @@ function installDatabaseBoundary() {
             ...persistedPhase,
             ...(typeof payload.label === "string"
               ? { label: payload.label }
+              : {}),
+            ...(typeof payload.anchorNodeId === "string"
+              ? { anchorNodeId: payload.anchorNodeId }
+              : {}),
+            ...(typeof payload.contextModeOverride === "string" ||
+            payload.contextModeOverride === null
+              ? { contextModeOverride: payload.contextModeOverride }
               : {}),
             ...(typeof payload.summaryOverride === "string" ||
             payload.summaryOverride === null
@@ -95,49 +105,237 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+async function openDialog(opened: CodexEntryPhase) {
+  persistedPhase = { ...opened };
+  phaseWrites = [];
+  installDatabaseBoundary();
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path: "/phase-dialog.gdx", openRevision: 1 });
+  usePhaseStore.getState().resetForProject();
+  usePhaseStore.setState({
+    phasesByEntry: { [opened.entryId]: [opened] },
+    sceneTimeIndex: buildSceneTimeIndex([
+      {
+        id: "scene-1",
+        projectId,
+        parentId: null,
+        nodeType: "scene",
+        sortOrder: "a0",
+      } as never,
+    ]),
+  });
+  useTreeStore.setState({
+    nodes: [{ id: "scene-1", nodeType: "scene", title: "Scene" } as never],
+  });
+
+  render(
+    <TimelineTab
+      entry={
+        {
+          id: phase.entryId,
+          projectId,
+          type: "character",
+          name: "N",
+          content: "{}",
+        } as never
+      }
+    />,
+  );
+  await waitFor(() => expect(screen.getByText(opened.label)).toBeTruthy());
+  fireEvent.click(
+    screen
+      .getAllByRole("button")
+      .find((button) => button.querySelector(".lucide-pencil"))!,
+  );
+}
+
+const dialogOpen = () =>
+  screen.queryByTestId("phase-dialog-ai-exposure") !== null;
+const saveButton = () => screen.getByRole("button", { name: /保存|Save/ });
+const submit = () =>
+  act(async () => {
+    fireEvent.click(saveButton());
+  });
+const editSummary = (value: string) => {
+  fireEvent.click(screen.getAllByRole("checkbox")[0]!);
+  fireEvent.change(screen.getByPlaceholderText("このフェーズ以降の概要..."), {
+    target: { value },
+  });
+};
+const chooseExposure = (value: string) =>
+  fireEvent.change(screen.getByTestId("phase-dialog-ai-exposure-select"), {
+    target: { value },
+  });
+/** AI や MCP、Undo が行を書き換える。`reload` で画面の store も読み直す。 */
+const changeElsewhere = (
+  change: Partial<CodexEntryPhase>,
+  { reload = true } = {},
+) => {
+  persistedPhase = {
+    ...persistedPhase,
+    ...change,
+    version: persistedPhase.version + 1,
+  };
+  if (reload) {
+    act(() =>
+      usePhaseStore.setState({
+        phasesByEntry: { [phase.entryId]: [{ ...persistedPhase }] },
+      }),
+    );
+  }
+};
+const visible: CodexEntryPhase = { ...phase, contextModeOverride: "always" };
+const hiddenElsewhere = {
+  contextModeOverride: "hidden",
+  label: "Hidden phase",
+};
+
+describe("PhaseDialog：開いている間に出し方が hidden に変わる", () => {
+  it("触れていない項目は送らず、概要だけを直しても hidden と名前は残る", async () => {
+    await openDialog(visible);
+    changeElsewhere(hiddenElsewhere);
+    editSummary("summary only");
+    await submit();
+
+    expect(persistedPhase).toMatchObject({
+      ...hiddenElsewhere,
+      summaryOverride: "summary only",
+    });
+    expect(phaseWrites).toHaveLength(1);
+    expect(phaseWrites[0]).not.toHaveProperty("contextModeOverride");
+    expect(phaseWrites[0]).not.toHaveProperty("label");
+    expect(phaseWrites[0]).not.toHaveProperty("anchorNodeId");
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it("何も変えずに保存すると、書かずに閉じる", async () => {
+    await openDialog(visible);
+    changeElsewhere(hiddenElsewhere);
+    await submit();
+
+    expect(phaseWrites).toHaveLength(0);
+    expect(persistedPhase).toMatchObject(hiddenElsewhere);
+    expect(dialogOpen()).toBe(false);
+  });
+
+  const exposure = () =>
+    screen.getByTestId("phase-dialog-ai-exposure-select") as HTMLSelectElement;
+  const labelField = () =>
+    screen.getByPlaceholderText(/追放後/) as HTMLInputElement;
+
+  it("触っていない項目は、開いたままでも今の値を表示する", async () => {
+    await openDialog(visible);
+    expect(exposure().value).toBe("always");
+    changeElsewhere(hiddenElsewhere);
+    expect(exposure().value).toBe("hidden");
+    expect(labelField().value).toBe("Hidden phase");
+  });
+
+  it("追従しても打っている欄の文字は消えず、打った項目がほかでも変わっていれば拒む", async () => {
+    await openDialog(visible);
+    fireEvent.change(labelField(), { target: { value: "typing" } });
+    changeElsewhere(hiddenElsewhere);
+    expect(labelField().value).toBe("typing");
+    expect(exposure().value).toBe("hidden");
+    await submit();
+
+    expect(phaseWrites).toHaveLength(0);
+    expect(persistedPhase).toMatchObject(hiddenElsewhere);
+    expect(dialogOpen()).toBe(true);
+  });
+
+  it("打っている概要は残り、ほかで変わっていない項目なら hidden を保って保存する", async () => {
+    await openDialog(visible);
+    editSummary("typing summary");
+    changeElsewhere(hiddenElsewhere);
+    expect(screen.getByDisplayValue("typing summary")).toBeTruthy();
+    expect(exposure().value).toBe("hidden");
+    await submit();
+
+    expect(persistedPhase).toMatchObject({
+      ...hiddenElsewhere,
+      summaryOverride: "typing summary",
+    });
+  });
+
+  it("追従した表示を見てから選び直した値は、保存する", async () => {
+    await openDialog(visible);
+    changeElsewhere(hiddenElsewhere);
+    chooseExposure("always");
+    await submit();
+
+    expect(persistedPhase).toMatchObject({
+      contextModeOverride: "always",
+      label: "Hidden phase",
+    });
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it("開いている間に段階が一覧から消えたら、開いた時の写しで書かない", async () => {
+    await openDialog(visible);
+    chooseExposure("mentioned");
+    // 削除を読み直した後、画面の知らない所で hidden のまま復元される。
+    persistedPhase = {
+      ...persistedPhase,
+      contextModeOverride: "hidden",
+      version: persistedPhase.version + 2,
+    };
+    act(() =>
+      usePhaseStore.setState({
+        phasesByEntry: {
+          [phase.entryId]: [{ ...phase, id: "phase-other", label: "Other" }],
+        },
+      }),
+    );
+    await submit();
+
+    expect(phaseWrites).toHaveLength(0);
+    expect(persistedPhase.contextModeOverride).toBe("hidden");
+    expect(dialogOpen()).toBe(true);
+  });
+
+  it("出し方の上書きが無い段階で選んだ値を保存する", async () => {
+    await openDialog(phase);
+    chooseExposure("hidden");
+    await submit();
+
+    expect(persistedPhase.contextModeOverride).toBe("hidden");
+    expect(dialogOpen()).toBe(false);
+  });
+
+  it("窓でも出し方を変えていたら、上書きせずに知らせ、窓を残す", async () => {
+    const error = vi.spyOn(toast, "error");
+    await openDialog(visible);
+    chooseExposure("mentioned");
+    changeElsewhere(hiddenElsewhere);
+    await submit();
+
+    expect(phaseWrites).toHaveLength(0);
+    expect(persistedPhase).toMatchObject(hiddenElsewhere);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("Phase"));
+    expect(dialogOpen()).toBe(true);
+  });
+
+  it("画面が読み直す前でも、版の不一致で拒んで知らせ、窓を残す", async () => {
+    const error = vi.spyOn(toast, "error");
+    await openDialog(visible);
+    changeElsewhere(hiddenElsewhere, { reload: false });
+    editSummary("summary only");
+    await submit();
+
+    expect(persistedPhase).toMatchObject({
+      ...hiddenElsewhere,
+      summaryOverride: null,
+    });
+    expect(error).toHaveBeenCalled();
+    expect(dialogOpen()).toBe(true);
+  });
+});
+
 // 実物の store と DB の境界を通す（年表タブの鉛筆から開く）。
 describe("PhaseDialog stale content", () => {
   it("本文の遅延保存が先に完了したあと、要約だけを編集して保存しても増えた本文を残す", async () => {
-    persistedPhase = { ...phase };
-    installDatabaseBoundary();
-    publishCurrentProjectId(projectId);
-    setCurrentWorkspaceIdentity({ path: "/phase-dialog.gdx", openRevision: 1 });
-    usePhaseStore.getState().resetForProject();
-    usePhaseStore.setState({
-      phasesByEntry: { [phase.entryId]: [phase] },
-      sceneTimeIndex: buildSceneTimeIndex([
-        {
-          id: "scene-1",
-          projectId,
-          parentId: null,
-          nodeType: "scene",
-          sortOrder: "a0",
-        } as never,
-      ]),
-    });
-    useTreeStore.setState({
-      nodes: [{ id: "scene-1", nodeType: "scene", title: "Scene" } as never],
-    });
-
-    render(
-      <TimelineTab
-        entry={
-          {
-            id: phase.entryId,
-            projectId,
-            type: "character",
-            name: "N",
-            content: "{}",
-          } as never
-        }
-      />,
-    );
-    await waitFor(() => expect(screen.getByText(phase.label)).toBeTruthy());
-    fireEvent.click(
-      screen
-        .getAllByRole("button")
-        .find((button) => button.querySelector(".lucide-pencil"))!,
-    );
+    await openDialog(phase);
 
     // ダイアログを開いている間に、先に打った本文の保存が着く。
     const appendedBody =

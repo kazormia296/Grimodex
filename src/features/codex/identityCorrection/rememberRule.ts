@@ -21,13 +21,13 @@ export interface RememberRuleTarget {
 }
 
 /**
- * 提案の表示名が、根拠の引用（正確な一致のもの。表記が本文のまま入る）に入っているか。提案は元の
- * 表記を持たないので、名前を直して本文に無い表記になった提案を、これで見分ける。
+ * 表記が根拠の引用（正確な一致のもの）に入っているか。正の規則では提案の表示名を使う。
  */
 export function surfaceInEvidence(
   proposal: CodexEntityReviewProposal,
+  surface = proposal.displayTitle,
 ): boolean {
-  const surfaceKey = candidateKey(proposal.displayTitle);
+  const surfaceKey = candidateKey(surface);
   return (
     surfaceKey !== "" &&
     proposal.evidence.some(

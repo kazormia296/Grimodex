@@ -44,12 +44,6 @@ const allowedComparisons = [
       "K1 orders undated events before their provisional dates are assigned.",
   },
   {
-    file: "electron/shared/readDomain/core/chronicleTools.ts",
-    functionName: "getCharacterTimeline",
-    expression: "cmpKeys(a.ordinal, b.ordinal)",
-    reason: "This sorts the character timeline for display.",
-  },
-  {
     file: "src/features/chronicle/chronicleAxis.ts",
     functionName: "compareByOrdinalAndId",
     expression: "cmpKeys(a.ordinal, b.ordinal)",

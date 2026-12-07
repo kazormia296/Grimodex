@@ -8,6 +8,7 @@ import {
   isBoundedText,
   isCanonicalDate,
   readMentionedIds,
+  readRequiredFields,
   parseAgentRunTurn,
   type AgentRunStartW0,
 } from "./agentRunLifecycleWire.js";
@@ -29,6 +30,19 @@ export const AGENT_RUN_RESUME_COMMANDS = {
   closeAfterPreserve: "agent_run_close_after_preserve",
   resume: "agent_run_resume",
 } as const;
+
+export const AGENT_RUN_FIXED_TEXT_KEYS = [
+  "alreadyExecuted",
+  "executionFailed",
+  "rejected",
+  "notExecuted",
+  "staleResult",
+] as const;
+
+export type AgentRunFixedTexts = Record<
+  (typeof AGENT_RUN_FIXED_TEXT_KEYS)[number],
+  string
+>;
 
 const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
@@ -53,6 +67,7 @@ export type AgentRunResumeRequests = {
     provider?: string | null;
     model?: string | null;
     endpointId?: string | null;
+    fixedTexts?: AgentRunFixedTexts;
   };
 };
 
@@ -558,6 +573,23 @@ const REQUIRED_KEYS = {
   [resume]: [...OPERATION_KEYS, "requestId"],
 } satisfies Record<AgentRunResumeCommand, readonly string[]>;
 const OVERRIDE_KEYS = ["provider", "model", "endpointId"];
+const FIXED_TEXT_MAX_BYTES = 1_024;
+const utf8 = new TextEncoder();
+
+function readFixedTexts(value: unknown): AgentRunFixedTexts | undefined {
+  const fields = readRequiredFields(value, AGENT_RUN_FIXED_TEXT_KEYS);
+  if (!fields) return;
+  for (const key of AGENT_RUN_FIXED_TEXT_KEYS) {
+    const text = fields[key];
+    if (
+      !isNonEmptyString(text) ||
+      text.length > FIXED_TEXT_MAX_BYTES ||
+      utf8.encode(text).byteLength > FIXED_TEXT_MAX_BYTES
+    )
+      return;
+  }
+  return fields as AgentRunFixedTexts;
+}
 
 export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
   command: C,
@@ -571,7 +603,7 @@ export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
   const required = REQUIRED_KEYS[command];
   const optional =
     command === resume
-      ? OVERRIDE_KEYS
+      ? [...OVERRIDE_KEYS, "fixedTexts"]
       : command === closeAfterPreserve
         ? ["historyCutMessageId"]
         : [];
@@ -583,12 +615,20 @@ export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
   )
     return;
 
-  const request: Record<string, string | number | null> = { __proto__: null };
+  const request: Record<string, string | number | null | AgentRunFixedTexts> = {
+    __proto__: null,
+  };
   for (const key of keys) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (descriptor && !Object.hasOwn(descriptor, "value")) return;
     const field: unknown = descriptor?.value;
-    if (key === "historyCutMessageId") {
+    if (key === "fixedTexts") {
+      if (field === undefined) continue;
+      const fixedTexts = readFixedTexts(field);
+      if (!fixedTexts) return;
+      request[key] = fixedTexts;
+      continue;
+    } else if (key === "historyCutMessageId") {
       if (!descriptor) continue;
       if (!isBoundedId(field)) return;
     } else if (

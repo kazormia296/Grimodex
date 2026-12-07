@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -40,11 +41,15 @@ function makeDb() {
     );
     CREATE TABLE events (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
-      version INTEGER NOT NULL
+      version INTEGER NOT NULL, note TEXT, kind TEXT NOT NULL DEFAULT 'generic',
+      precision TEXT NOT NULL DEFAULT 'exact',
+      start_granularity TEXT NOT NULL DEFAULT 'none', end_granularity TEXT NOT NULL DEFAULT 'none',
+      start_time INTEGER, end_time INTEGER, start_minute INTEGER, end_minute INTEGER,
+      primary_codex_id TEXT, location_codex_id TEXT, reveal_scene_id TEXT
     );
     CREATE TABLE tree_nodes (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
-      version INTEGER NOT NULL, node_type TEXT NOT NULL DEFAULT 'scene'
+      version INTEGER NOT NULL, node_type TEXT NOT NULL DEFAULT 'scene', parent_id TEXT
     );
     CREATE TABLE event_participants (
       event_id TEXT NOT NULL, codex_entry_id TEXT NOT NULL, role TEXT,
@@ -64,9 +69,9 @@ function makeDb() {
     INSERT INTO codex_entries (id, project_id, name, version) VALUES ('entry-1', 'p1', 'Character', 3);
     INSERT INTO codex_entries (id, project_id, name, version) VALUES ('entry-other', 'p2', 'Other character', 3);
     INSERT INTO foreshadows (id, project_id, title, version) VALUES ('foreshadow-1', 'p1', 'Foreshadow', 4);
-    INSERT INTO events VALUES ('event-1', 'p1', 'First event', 7);
-    INSERT INTO events VALUES ('event-2', 'p1', 'Second event', 8);
-    INSERT INTO events VALUES ('event-other', 'p2', 'Other event', 9);
+    INSERT INTO events (id, project_id, title, version) VALUES
+      ('event-1', 'p1', 'First event', 7), ('event-2', 'p1', 'Second event', 8),
+      ('event-other', 'p2', 'Other event', 9);
     INSERT INTO tree_nodes (id, project_id, title, version) VALUES ('scene-1', 'p1', 'Scene one', 5);
     INSERT INTO tree_nodes (id, project_id, title, version) VALUES ('scene-other', 'p2', 'Other scene', 6);
   `);
@@ -148,11 +153,14 @@ describe("createAgentApprovalTargetReader", () => {
       INSERT INTO codex_entries (id, project_id, name, version) VALUES ('entry-2', 'p1', 'Second', 1);
       INSERT INTO event_participants VALUES ('event-1', 'entry-2', NULL), ('event-1', 'entry-1', 'private role');
       INSERT INTO scene_events VALUES ('scene-1', 'event-1', '');
-      INSERT INTO events VALUES ('event-3', 'p1', 'Third', 1);
+      INSERT INTO events (id, project_id, title, version) VALUES ('event-3', 'p1', 'Third', 1);
       INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2'), ('p1', 'event-3', 'event-1');
     `);
     const initial = await read();
-    expect(statements).toHaveLength(1);
+    expect(statements.filter((sql) => sql.includes("UNION ALL"))).toHaveLength(
+      1,
+    );
+    expect(statements).toHaveLength(4);
     expect(initial?.expected).toEqual({
       kind: "delete_event",
       participants: [
@@ -174,11 +182,27 @@ describe("createAgentApprovalTargetReader", () => {
       {
         sourceKind: "event_delete_children",
         sourceId: "event-1",
-        contentHash: expect.stringMatching(/^[a-f0-9]{64}$/u),
+        // cardFacts を足す前と同じ式（子の 4 つの集合だけ）で独立に計算した値。
+        contentHash: createHash("sha256")
+          .update(
+            JSON.stringify({
+              participants: [
+                { codexEntryId: "entry-1", role: "private role" },
+                { codexEntryId: "entry-2", role: null },
+              ],
+              sceneLinks: [{ sceneId: "scene-1", linkIncarnation: "" }],
+              effectEventIds: ["event-2"],
+              causeEventIds: ["event-3"],
+            }),
+          )
+          .digest("hex"),
       },
     ]);
     sqlite.exec("PRAGMA reverse_unordered_selects = ON");
-    expect(await read()).toEqual(initial);
+    expect({ ...(await read()), cardFacts: undefined }).toEqual({
+      ...initial,
+      cardFacts: undefined,
+    });
     let previous = initial;
     for (const mutation of [
       "UPDATE event_participants SET role = '' WHERE codex_entry_id = 'entry-2'",
@@ -193,6 +217,126 @@ describe("createAgentApprovalTargetReader", () => {
       expect(changed?.expected).not.toEqual(previous?.expected);
       previous = changed;
     }
+  });
+
+  it("keeps deletion before values and children from the main SELECT when later label reads change or fail", async () => {
+    const { sqlite, readDb } = makeDb();
+    sqlite.exec(`
+      INSERT INTO codex_entries (id, project_id, name, version) VALUES
+        ('entry-2', 'p1', 'Second character', 1), ('location', 'p1', 'Location', 1);
+      INSERT INTO tree_nodes (id, project_id, title, version) VALUES ('reveal', 'p1', 'Reveal scene', 1);
+      UPDATE events SET note = 'Stored note', kind = 'birth', precision = 'approx',
+        start_granularity = 'time', end_granularity = 'day', start_time = 0, end_time = 3,
+        start_minute = 75, end_minute = 135, primary_codex_id = 'entry-1',
+        location_codex_id = 'location', reveal_scene_id = 'reveal' WHERE id = 'event-1';
+      INSERT INTO event_participants VALUES ('event-1', 'entry-1', 'lead'), ('event-1', 'entry-2', NULL);
+      INSERT INTO scene_events VALUES ('scene-1', 'event-1', 'link');
+      INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2'), ('p1', 'event-2', 'event-1');
+    `);
+    const request = requestFor("p1", "delete_event", { eventId: "event-1" });
+    const baseline = await createAgentApprovalTargetReader({ readDb })(request);
+    const query = vi.fn<CoreReadDbClient>(async (...args) => {
+      if (args[0].startsWith("SELECT id, name FROM codex_entries")) {
+        sqlite.exec(`
+          UPDATE events SET title = 'Later title', note = 'Later note', version = 99 WHERE id = 'event-1';
+          UPDATE tree_nodes SET title = 'Later reveal title' WHERE id = 'reveal';
+        `);
+        throw new Error("label read failed");
+      }
+      return readDb(...args);
+    });
+    const result = await createAgentApprovalTargetReader({ readDb: query })(
+      request,
+    );
+    expect(result).toEqual({
+      ...baseline,
+      cardFacts: {
+        eventDelete: {
+          eventTitle: "First event",
+          before: {
+            title: "First event",
+            note: "Stored note",
+            kind: "birth",
+            precision: "approx",
+            startGranularity: "time",
+            endGranularity: "day",
+            startTime: 0,
+            endTime: 3,
+            startMinute: 75,
+            endMinute: 135,
+            primaryCodexId: "entry-1",
+            locationCodexId: "location",
+            revealSceneId: "reveal",
+          },
+          participants: [
+            { codexEntryId: "entry-1", role: "lead" },
+            { codexEntryId: "entry-2", role: null },
+          ],
+          sceneIds: ["scene-1"],
+          relations: [
+            { causeEventId: "event-1", effectEventId: "event-2" },
+            { causeEventId: "event-2", effectEventId: "event-1" },
+          ],
+          complete: true,
+        },
+        refLabels: new Map([
+          ["entry-1", null],
+          ["entry-2", null],
+          ["location", null],
+          ["scene-1", "Scene one"],
+          ["reveal", "Later reveal title"],
+          ["event-2", "Second event"],
+        ]),
+      },
+    });
+    expect(baseline?.cardFacts?.refLabels).toEqual(
+      new Map([
+        ["entry-1", "Character"],
+        ["entry-2", "Second character"],
+        ["location", "Location"],
+        ["scene-1", "Scene one"],
+        ["reveal", "Reveal scene"],
+        ["event-2", "Second event"],
+      ]),
+    );
+    expect(query).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([
+    ["missing card row", () => []],
+    ["duplicate card row", (value: unknown) => [value, value]],
+    ["non-string card row", () => [42]],
+    ["invalid JSON", () => ["{"]],
+    ["missing fields", () => ['{"title":"Stored title"}']],
+  ])("refuses a deletion with %s", async (_, replace) => {
+    const { readDb } = makeDb();
+    const invalid: CoreReadDbClient = async (...args) => {
+      const { rows } = await readDb(...args);
+      const eventRow = rows.find(([kind]) => kind === "event")!;
+      const values = replace(rows.find(([kind]) => kind === "event_card")?.[2]);
+      const total = values.length + 1;
+      return {
+        rows: [
+          [...eventRow.slice(0, 3), total],
+          ...values.map((value) => ["event_card", "event-1", value, total]),
+        ],
+      };
+    };
+    await expect(
+      createAgentApprovalTargetReader({ readDb: invalid })(
+        requestFor("p1", "delete_event", { eventId: "event-1" }),
+      ),
+    ).resolves.toBeNull();
+  });
+
+  it("refuses a deletion when a stored integer field has the wrong type", async () => {
+    const { sqlite, readDb } = makeDb();
+    sqlite.exec("UPDATE events SET start_minute = 1.5 WHERE id = 'event-1'");
+    await expect(
+      createAgentApprovalTargetReader({ readDb })(
+        requestFor("p1", "delete_event", { eventId: "event-1" }),
+      ),
+    ).resolves.toBeNull();
   });
 
   it.each([
@@ -521,6 +665,14 @@ describe("createAgentApprovalTargetReader", () => {
       sceneId: "scene-1",
       eventId: "event-1",
     });
+    const sceneLinkLabels = new Map([
+      ["scene-1", "Scene one"],
+      ["event-1", "First event"],
+    ]);
+    expect(linkAbsent?.cardFacts).toEqual({
+      refLabels: sceneLinkLabels,
+      linkedBefore: false,
+    });
     sqlite.exec("INSERT INTO scene_events VALUES ('scene-1', 'event-1', '')");
     const linkPresent = await read("stamp_scene_event", {
       sceneId: "scene-1",
@@ -530,6 +682,14 @@ describe("createAgentApprovalTargetReader", () => {
       kind: "scene_event_link",
       linkIncarnation: "",
     });
+    expect(linkPresent?.cardFacts).toEqual({
+      refLabels: sceneLinkLabels,
+      linkedBefore: true,
+    });
+    expect(
+      (await read("unstamp_scene_event", inputFor("unstamp_scene_event")))
+        ?.cardFacts,
+    ).toEqual(linkPresent?.cardFacts);
     expect(linkPresent?.basis).not.toEqual(linkAbsent?.basis);
     // 付け直し（有無と版は同じで識別子だけが違う）も basis に出る。再起動後の出し直しが照らす。
     sqlite.exec("UPDATE scene_events SET incarnation_token = 'relinked'");
@@ -563,6 +723,14 @@ describe("createAgentApprovalTargetReader", () => {
       causeEventId: "event-1",
       effectEventId: "event-2",
     });
+    const relationLabels = new Map([
+      ["event-1", "First event"],
+      ["event-2", "Second event"],
+    ]);
+    expect(relationAbsent?.cardFacts).toEqual({
+      refLabels: relationLabels,
+      relatedBefore: false,
+    });
     sqlite.exec(
       "INSERT INTO event_relations VALUES ('p1', 'event-1', 'event-2')",
     );
@@ -574,6 +742,14 @@ describe("createAgentApprovalTargetReader", () => {
       kind: "event_relation",
       related: true,
     });
+    expect(relationPresent?.cardFacts).toEqual({
+      refLabels: relationLabels,
+      relatedBefore: true,
+    });
+    expect(
+      (await read("remove_event_relation", inputFor("remove_event_relation")))
+        ?.cardFacts,
+    ).toEqual(relationPresent?.cardFacts);
     expect(relationPresent?.basis).not.toEqual(relationAbsent?.basis);
     sqlite.exec("UPDATE events SET version = 9 WHERE id = 'event-2'");
     const relationVersionChanged = await read("add_event_relation", {
@@ -694,6 +870,101 @@ describe("createAgentApprovalTargetReader", () => {
     await expect(
       readTarget(requestFor("p1", "apply_ai_tree_plan", { ops: tooMany })),
     ).resolves.toBeNull();
+  });
+
+  it("reads current tree values with versions and keeps reference labels separate", async () => {
+    const { sqlite, readDb } = makeDb();
+    insertNode(sqlite, "old-parent", "Old parent");
+    insertNode(sqlite, "new-parent", "New parent");
+    insertNode(sqlite, "sibling", "Sibling");
+    sqlite.exec(
+      "UPDATE tree_nodes SET parent_id = 'old-parent' WHERE id = 'scene-1'",
+    );
+    const query = vi.fn<CoreReadDbClient>(async (...args) => {
+      if (args[0].startsWith("SELECT id, title FROM tree_nodes")) {
+        sqlite.exec(`
+          UPDATE tree_nodes SET title = 'Later scene', version = 6, parent_id = 'new-parent' WHERE id = 'scene-1';
+          UPDATE tree_nodes SET title = 'Later old parent label' WHERE id = 'old-parent';
+        `);
+      }
+      return readDb(...args);
+    });
+    const result = await createAgentApprovalTargetReader({ readDb: query })(
+      requestFor("p1", "apply_ai_tree_plan", {
+        ops: [
+          {
+            op: "move",
+            nodeId: "scene-1",
+            newParentRef: "new-parent",
+            pos: { afterRef: "sibling" },
+          },
+          { op: "rename", nodeId: "scene-1", title: "Proposed title" },
+          {
+            op: "create",
+            tempId: "tmp:1",
+            parentRef: "scene-1",
+            pos: { afterRef: "tmp:2" },
+          },
+          { op: "create", tempId: "tmp:2", parentRef: "scene-other" },
+        ],
+      }),
+    );
+    expect(result).toEqual({
+      summary:
+        '{"v":1,"tool":"apply_ai_tree_plan","count":1,"targets":[{"kind":"tree_node","id":"scene-1"}]}',
+      basis: [{ sourceKind: "tree_node", sourceId: "scene-1", version: "5" }],
+      baseVersions: [{ id: "scene-1", version: 5 }],
+      expected: null,
+      cardFacts: {
+        refLabels: new Map(),
+        treeNodes: new Map([
+          ["scene-1", { title: "Scene one", parentId: "old-parent" }],
+          ["old-parent", { title: "Later old parent label", parentId: null }],
+          ["new-parent", { title: "New parent", parentId: null }],
+          ["sibling", { title: "Sibling", parentId: null }],
+          ["scene-other", { title: null, parentId: null }],
+        ]),
+      },
+    });
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls[0]?.[1]).toEqual(["p1", "scene-1"]);
+    expect(query.mock.calls[1]?.[1]).toEqual([
+      "p1",
+      "new-parent",
+      "sibling",
+      "old-parent",
+      "scene-other",
+    ]);
+  });
+
+  it("gives create-only plans display labels even when the lookup fails", async () => {
+    const query = vi.fn(makeDb().readDb);
+    const readTarget = createAgentApprovalTargetReader({ readDb: query });
+    const request = requestFor("p1", "apply_ai_tree_plan", {
+      ops: [{ op: "create", tempId: "tmp:1", parentRef: "scene-1" }],
+    });
+    const observation = {
+      summary: '{"v":1,"tool":"apply_ai_tree_plan","count":0,"targets":[]}',
+      basis: null,
+      baseVersions: null,
+      expected: null,
+    };
+    for (const title of ["Scene one", null]) {
+      if (title === null)
+        query.mockRejectedValueOnce(new Error("label read failed"));
+      await expect(readTarget(request)).resolves.toEqual({
+        ...observation,
+        cardFacts: {
+          refLabels: new Map(),
+          treeNodes: new Map([["scene-1", { title, parentId: null }]]),
+        },
+      });
+    }
+    expect(query).toHaveBeenCalledTimes(2);
+    await expect(
+      readTarget(requestFor("p1", "apply_ai_tree_plan", { ops: [null] })),
+    ).resolves.toBeNull();
+    expect(query).toHaveBeenCalledTimes(2);
   });
 
   it("collapses tree basis at 65 rows and when 64 rows exceed 32 KiB", async () => {

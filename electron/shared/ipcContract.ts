@@ -683,6 +683,8 @@ export interface IdentityCorrectionExtractionApplyItemInput {
 
 /** Identity correction fields on Codex Entity rows in the Native review bundle. */
 export interface CodexEntityIdentityReviewFlags {
+  /** The canonical name from the proposal's first revision. */
+  readonly identityOriginSurface?: string;
   /** The current binding was chosen by a learned rule. */
   readonly identityRuleBound?: boolean;
   /** A learned rule has changed since the current binding was chosen. */

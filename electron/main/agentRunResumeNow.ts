@@ -12,10 +12,13 @@ import {
   buildReadInputs,
   type ReadInputTreeRow,
 } from "../shared/readDomain/core/readInputs.js";
+import { isUnknownPhaseOverride } from "../shared/readDomain/features/codex/context/codexAiVisibility.js";
+import { isCodexContextModeHiddenFromAi } from "../shared/readDomain/features/codex/context/codexVisibilityPolicy.js";
 import { ReadFailure } from "./agentRunInterrupted.js";
 
 const MAX_BASIS_ITEMS = 4096;
 const IDS_PER_SELECT = 500;
+const MAX_TRASH_MODE_LENGTH = 32;
 // reader の close admission（workspace の切替・終了の最中）が投げる素の Error。
 // 呼び手（resumeInterruptedRun）が conflict 等に写すので、unverifiable に畳まず投げ直す。
 const ADMISSION_ERRORS: ReadonlySet<string> = new Set([
@@ -47,6 +50,13 @@ function isId(value: unknown): value is string {
 
 function isNeutralText(value: unknown): value is null | "" {
   return value === null || value === "";
+}
+
+function isTrashMode(value: unknown): value is string | null {
+  return (
+    value === null ||
+    (typeof value === "string" && value.length <= MAX_TRASH_MODE_LENGTH)
+  );
 }
 
 function isBasisKind(kind: unknown): kind is BasisKind {
@@ -167,8 +177,63 @@ export async function readResumeCurrent(
         if (current.has(key)) current.set(key, String(version));
       }
     }
-    // project 条件で見つからない（消えた）項目は entries に入れない。judgeResume が
-    // 結果だけ外す（DR-A3R-11）。止めるのは読めない時と形が不正な時だけ。
+    const trashedHiddenEntryIds = new Set<string>();
+    const missingExposureIds = new Set(
+      [...exposedIds].filter((id) => !verifiedExposureIds.has(id)),
+    );
+    for (const ids of chunks(missingExposureIds)) {
+      // 空文字は長すぎる、または不正な Phase mode を表す未知の値。
+      const rows = await readRows(
+        `SELECT json_extract(snapshot, '$.originalId') AS original_id,
+          CASE WHEN json_type(snapshot, '$.contextMode') = 'text' THEN
+            CASE WHEN length(CAST(json_extract(snapshot, '$.contextMode') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
+              THEN json_extract(snapshot, '$.contextMode') ELSE '' END
+          END AS context_mode,
+          CASE WHEN json_type(snapshot, '$.phasesUnreadable') IS NULL
+            OR json_type(snapshot, '$.phasesUnreadable') = 'false' THEN 0 ELSE 1 END AS phases_unreadable,
+          CASE
+            WHEN json_type(snapshot, '$.phases') <> 'array' THEN ''
+            WHEN phase.type IS NULL THEN NULL
+            WHEN phase.type <> 'object' THEN ''
+            WHEN json_type(phase.value, '$.contextModeOverride') = 'null' THEN NULL
+            WHEN json_type(phase.value, '$.contextModeOverride') = 'text'
+              AND length(CAST(json_extract(phase.value, '$.contextModeOverride') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
+              THEN json_extract(phase.value, '$.contextModeOverride')
+            ELSE ''
+          END AS context_mode_override
+        FROM (
+          SELECT CASE WHEN json_valid(payload) THEN payload ELSE '{}' END AS snapshot
+          FROM trash_items WHERE project_id = ? AND sub_kind = 'codex-entry'
+        ) AS snapshots
+        LEFT JOIN json_each(snapshot, '$.phases') AS phase ON TRUE
+        WHERE json_type(snapshot, '$.originalId') = 'text'
+          AND json_extract(snapshot, '$.originalId') IN ${idPlaceholders(ids)}`,
+        [projectId, ...ids],
+      );
+      for (const {
+        original_id: id,
+        context_mode: mode,
+        phases_unreadable: phasesUnreadable,
+        context_mode_override: phaseMode,
+      } of rows) {
+        assertShape(
+          isId(id) &&
+            ids.includes(id) &&
+            isTrashMode(mode) &&
+            (phasesUnreadable === 0 || phasesUnreadable === 1) &&
+            isTrashMode(phaseMode),
+        );
+        if (
+          mode === null ||
+          isCodexContextModeHiddenFromAi(mode) ||
+          phasesUnreadable === 1 ||
+          phaseMode === "hidden" ||
+          isUnknownPhaseOverride(phaseMode)
+        ) {
+          trashedHiddenEntryIds.add(id);
+        }
+      }
+    }
 
     const phases: ResumeJudgeNow["phases"][number][] = [];
     const seenPhases = new Set<string>();
@@ -281,7 +346,13 @@ export async function readResumeCurrent(
 
     return {
       kind: "ok",
-      now: { entries, phases, sceneTimeIndex, resolutionMode },
+      now: {
+        entries,
+        phases,
+        trashedHiddenEntryIds,
+        sceneTimeIndex,
+        resolutionMode,
+      },
       current,
     };
   } catch (error) {

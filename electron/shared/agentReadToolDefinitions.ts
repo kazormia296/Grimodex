@@ -71,13 +71,20 @@ export type M4ReadToolName = (typeof M4_READ_TOOL_NAMES)[number];
 const REVEAL_SCENE_GUIDANCE =
   " Events may include revealScene {id, title, revealedToReader}: the scene where the author reveals the event to readers. When revealedToReader is false, readers do not know it yet at the current scene, so do not write it as something readers already know; when revealedToReader is absent, it was not judged.";
 
+const CHRONICLE_POSITION_GUIDANCE =
+  " Each event has position, measured from the current scene (the scene open when the user sent the message): 'before' (earlier in the story; when the scene date is only estimated from an earlier scene, events overlapping that estimate are also 'before'), 'current' (the author linked the event to this scene; this takes precedence over every other value, and its own date may be earlier, later, or missing), 'concurrent' (around the same time as this scene; which came first cannot be decided), 'after' (has not happened yet at this scene; do not write it as having happened), 'unknown' (cannot be ordered). When the event's precision is 'unknown', its date is tentative and the position may be wrong.";
+
+const CHRONICLE_CURRENT_SCENE_GUIDANCE =
+  " currentScene {id, title, time} is the scene positions are measured from (null when no scene is open or the open scene is archived). time.source: 'scene' (the scene's own date), 'stamped' (from an event linked to the scene), 'proxy' (estimated from an earlier scene), 'none' (undetermined); time.precision 'unknown' means that date is tentative.";
+
 /**
  * search_events の説明（chat IR の読み方を含まない版）。
  * renderer の IR 版は、これの後ろに IR の説明を足す。research sub-agent はこれをそのまま使う。
  */
 export const SEARCH_EVENTS_DESCRIPTION =
-  "Semantic search of the chronicle (in-world fabula timeline) events by *meaning*, not keywords. Embeds the query and matches it against each event's title, note, primary character, location, and participant names. Use for natural-language questions like 'when does the protagonist first betray someone', 'events at the shrine', 'the battle where the king dies'. Returns eventId, title, kind, and score (cosine similarity), best matches first. Follow up with get_event_detail for full detail. Complements list_events (which lists in chronicle order without ranking)." +
-  REVEAL_SCENE_GUIDANCE;
+  "Semantic search of the chronicle (in-world fabula timeline) events by *meaning*, not keywords. Embeds the query and matches it against each event's title, note, primary character, location, and participant names. Use for natural-language questions like 'when does the protagonist first betray someone', 'events at the shrine', 'the battle where the king dies'. Returns eventId, title, kind, and score (cosine similarity), best matches first. Follow up with get_event_detail for full detail. Complements list_events (which sorts by story date and time, with undated events last)." +
+  REVEAL_SCENE_GUIDANCE +
+  CHRONICLE_POSITION_GUIDANCE;
 
 /**
  * M4 の 21 本の定義を、宣言順で新しく組んで返す。
@@ -334,8 +341,10 @@ export function createM4ReadToolDefinitions(): AgentReadToolDefinition[] {
     {
       name: "list_events",
       description:
-        "List the story-chronicle events (the in-world fabula timeline, distinct from reading order) of the current project, in chronicle order. Optionally filter by kind ('birth' | 'death' | 'generic'). Each event returns id, title, kind, ordinal, startTime (days from the in-world epoch; may be null when only the order is known), startDate (the calendar-formatted date string, e.g. 'Year 1267, 4月3日'; null when there is no calendar or the date granularity is unset), and the primary character's name. Use to answer 'when did X happen' or to survey the timeline." +
-        REVEAL_SCENE_GUIDANCE,
+        "List the story-chronicle events (the in-world fabula timeline, distinct from reading order) of the current project, sorted by story date and time, with undated events last. Optionally filter by kind ('birth' | 'death' | 'generic'). Each event returns id, title, kind, ordinal, startTime (days from the in-world epoch; may be null when only the order is known), startDate (the calendar-formatted date string, e.g. 'Year 1267, 4月3日'; null when there is no calendar or the date granularity is unset), and the primary character's name. Use to answer 'when did X happen' or to survey the timeline." +
+        REVEAL_SCENE_GUIDANCE +
+        CHRONICLE_POSITION_GUIDANCE +
+        CHRONICLE_CURRENT_SCENE_GUIDANCE,
       inputSchema: {
         type: "object",
         properties: {
@@ -352,7 +361,9 @@ export function createM4ReadToolDefinitions(): AgentReadToolDefinition[] {
       name: "get_event_detail",
       description:
         "Given a chronicle event id, return its full detail: title, note, kind, ordinal, startTime/endTime, startDate/endDate (calendar-formatted date strings for the start and end; null when there is no calendar or the granularity is unset), primary character, location, participant characters (names + roles), the scenes the event is stamped to (id + title), and its causal relations (cause→effect titles). Use after list_events to inspect one event." +
-        REVEAL_SCENE_GUIDANCE,
+        REVEAL_SCENE_GUIDANCE +
+        CHRONICLE_POSITION_GUIDANCE +
+        CHRONICLE_CURRENT_SCENE_GUIDANCE,
       inputSchema: {
         type: "object",
         properties: {
@@ -364,8 +375,10 @@ export function createM4ReadToolDefinitions(): AgentReadToolDefinition[] {
     {
       name: "get_character_timeline",
       description:
-        "Given a character's Codex id, return the chronicle events that character takes part in (as primary or participant), in chronicle order, each with title, kind, startTime, and the character's age at that event when derivable (requires a birth event and a calendar). Use to answer 'how old is X now' or 'what has happened to X'." +
-        REVEAL_SCENE_GUIDANCE,
+        "Given a character's Codex id, return the chronicle events that character takes part in (as primary or participant), sorted by story date and time, with undated events last. Each event includes title, kind, startTime, and the character's age at that event when derivable (requires a birth event and a calendar). Use to answer 'how old is X now' or 'what has happened to X'." +
+        REVEAL_SCENE_GUIDANCE +
+        CHRONICLE_POSITION_GUIDANCE +
+        CHRONICLE_CURRENT_SCENE_GUIDANCE,
       inputSchema: {
         type: "object",
         properties: {
