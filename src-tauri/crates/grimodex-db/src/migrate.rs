@@ -5,6 +5,8 @@ use std::time::Duration;
 use super::codex_relation_keys::build_codex_relation_semantic_key;
 use super::Database;
 
+mod identity_correction_v53;
+
 enum ConvergedPreviousFinalize {
     Finalized,
     Busy,
@@ -12,6 +14,17 @@ enum ConvergedPreviousFinalize {
 }
 
 type ForeignKeyViolation = (String, Option<i64>, String, i64);
+
+fn table_rebuild_dependents(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "SELECT sql FROM sqlite_master
+         WHERE tbl_name = ?1 COLLATE NOCASE
+           AND type IN ('index','trigger') AND sql IS NOT NULL
+         ORDER BY rowid",
+    )?
+    .query_map([table], |row| row.get(0))?
+    .collect()
+}
 
 const CHANGE_EVENTS_SCENE_REF_REPAIR_ID: &str = "change-events-scene-ref-repair";
 const CHANGE_EVENTS_SCENE_REF_REPAIR_INCOMPLETE_ID: &str =
@@ -4716,6 +4729,7 @@ impl Database {
         // preserves and checks all FK relationships, then restores the
         // connection setting before the C2-ZB data migration starts.
         Self::migrate_chat_input_capture_lifecycle_v41(&conn)?;
+        identity_correction_v53::migrate(&conn)?;
 
         // SCHEMA 32 / C2-ZB: move legacy Backfill Run Edges onto their
         // durable Application identities. The savepoint is schema-owned and
@@ -4801,63 +4815,11 @@ impl Database {
             // SCHEMA 48 / DR-M3-39: immutable identity correction rules,
             // lineage records, and rule application history. Codex and scene
             // IDs intentionally remain unlinked so scoped snapshot restores
-            // cannot erase these records or be blocked by them.
+            // cannot erase these records or be blocked by them. New tables
+            // start with the v53 CHECKs.
+            conn.execute_batch(grimodex_core::workspace_schema::IDENTITY_CORRECTION_RULES_V53_DDL)?;
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS identity_correction_rule_revisions (
-                    id                       TEXT PRIMARY KEY NOT NULL,
-                    project_id               TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                    rule_id                  TEXT NOT NULL,
-                    revision_no              INTEGER NOT NULL CHECK(revision_no >= 1),
-                    supersedes_revision_id   TEXT UNIQUE,
-                    state                    TEXT NOT NULL CHECK(state IN ('active', 'retired')),
-                    kind                     TEXT NOT NULL CHECK(kind IN (
-                        'must-link-surface',
-                        'cannot-link-entries',
-                        'preferred-binding',
-                        'preferred-canonical-name',
-                        'suppressed-merge-candidate'
-                    )),
-                    scope_kind               TEXT NOT NULL CHECK(scope_kind IN ('any', 'exact')),
-                    scope_scene_id           TEXT,
-                    surface_text             TEXT,
-                    entry_id                 TEXT,
-                    other_entry_id           TEXT,
-                    canonical_name           TEXT,
-                    keep_previous_as_alias  INTEGER CHECK(keep_previous_as_alias IN (0, 1)),
-                    reason                   TEXT,
-                    provenance_kind          TEXT NOT NULL,
-                    provenance_ref           TEXT,
-                    actor_id                 TEXT NOT NULL,
-                    created_at               TEXT NOT NULL,
-                    request_id               TEXT NOT NULL,
-                    UNIQUE(rule_id, revision_no),
-                    UNIQUE(project_id, request_id),
-                    UNIQUE(project_id, id),
-                    FOREIGN KEY(project_id, supersedes_revision_id)
-                        REFERENCES identity_correction_rule_revisions(project_id, id) ON DELETE CASCADE,
-                    CHECK((revision_no = 1 AND supersedes_revision_id IS NULL)
-                       OR (revision_no > 1 AND supersedes_revision_id IS NOT NULL)),
-                    CHECK((scope_kind = 'any' AND scope_scene_id IS NULL)
-                       OR (scope_kind = 'exact' AND scope_scene_id IS NOT NULL)),
-                    CHECK(
-                        (kind IN ('must-link-surface', 'preferred-binding')
-                         AND surface_text IS NOT NULL AND entry_id IS NOT NULL
-                         AND other_entry_id IS NULL AND canonical_name IS NULL
-                         AND keep_previous_as_alias IS NULL)
-                        OR
-                        (kind IN ('cannot-link-entries', 'suppressed-merge-candidate')
-                         AND entry_id IS NOT NULL AND other_entry_id IS NOT NULL
-                         AND entry_id < other_entry_id AND surface_text IS NULL
-                         AND canonical_name IS NULL AND keep_previous_as_alias IS NULL)
-                        OR
-                        (kind = 'preferred-canonical-name'
-                         AND entry_id IS NOT NULL AND canonical_name IS NOT NULL
-                         AND keep_previous_as_alias IS NOT NULL
-                         AND keep_previous_as_alias IN (0, 1)
-                         AND surface_text IS NULL AND other_entry_id IS NULL)
-                    )
-                );
-                CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_kind
+                "CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_kind
                     ON identity_correction_rule_revisions(project_id, kind);
                 CREATE INDEX IF NOT EXISTS idx_identity_correction_rules_project_entry
                     ON identity_correction_rule_revisions(project_id, entry_id);
@@ -9664,14 +9626,7 @@ impl Database {
             .join(", ");
         // 自動の index は sql が NULL で、仮の表の定義から作り直される。
         // tbl_name は定義に書いた綴りのまま残るので、大文字小文字を区別せずに拾う。
-        let dependents = conn
-            .prepare(
-                "SELECT sql FROM sqlite_master
-                 WHERE tbl_name = ?1 COLLATE NOCASE
-                   AND type IN ('index','trigger') AND sql IS NOT NULL",
-            )?
-            .query_map([table], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let dependents = table_rebuild_dependents(conn, table)?;
         let rebuilt = format!("{table}__check_rebuild");
         conn.execute_batch(&format!(
             "CREATE TABLE \"{rebuilt}\" {body};
