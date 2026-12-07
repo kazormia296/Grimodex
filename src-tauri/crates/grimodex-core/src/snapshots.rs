@@ -5,6 +5,9 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::pm_text::{pm_doc_text_len, utf16_text_len};
+use crate::writes::{LANE_CONTENT_MODEL, LANE_SUMMARY_MODEL};
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorshipSpanSnap {
@@ -22,7 +25,7 @@ pub fn load_codex_authorship_spans(
 ) -> anyhow::Result<Vec<AuthorshipSpanSnap>> {
     let mut stmt = conn.prepare(
         "SELECT from_pos, to_pos, source, model, chat_msg_id, trace_id
-         FROM authorship_spans WHERE codex_entry_id = ?1",
+         FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
     )?;
     let rows = stmt.query_map(params![entry_id], |row| {
         Ok(AuthorshipSpanSnap {
@@ -88,15 +91,47 @@ pub fn restore_codex_authorship_spans(
     entry_id: &str,
     snap: &Value,
 ) -> anyhow::Result<()> {
-    conn.execute(
-        "DELETE FROM authorship_spans WHERE codex_entry_id = ?1",
-        params![entry_id],
-    )?;
     let Some(spans_val) = snap.get("authorshipSpans") else {
         return Ok(());
     };
     let spans: Vec<AuthorshipSpanSnap> = serde_json::from_value(spans_val.clone()).context(
         "parse authorship spans from snapshot (refusing to wipe spans on malformed JSON)",
+    )?;
+    replace_codex_authorship_spans(conn, entry_id, spans)
+}
+
+pub(crate) fn restore_unknown_codex_authorship_spans(
+    conn: &Connection,
+    entry_id: &str,
+    summary: Option<&str>,
+    content: Option<&str>,
+) -> anyhow::Result<()> {
+    let spans = [
+        (LANE_SUMMARY_MODEL, summary.map_or(0, utf16_text_len)),
+        (LANE_CONTENT_MODEL, content.map_or(0, pm_doc_text_len)),
+    ]
+    .into_iter()
+    .filter(|&(_, len)| len > 0)
+    .map(|(model, len)| AuthorshipSpanSnap {
+        from_pos: 0,
+        to_pos: len,
+        source: "unknown".to_string(),
+        model: Some(model.to_string()),
+        chat_msg_id: None,
+        trace_id: None,
+    })
+    .collect();
+    replace_codex_authorship_spans(conn, entry_id, spans)
+}
+
+fn replace_codex_authorship_spans(
+    conn: &Connection,
+    entry_id: &str,
+    spans: Vec<AuthorshipSpanSnap>,
+) -> anyhow::Result<()> {
+    conn.execute(
+        "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
+        params![entry_id],
     )?;
     let now = chrono::Utc::now().to_rfc3339();
     for span in spans {

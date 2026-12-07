@@ -1719,7 +1719,11 @@ fn apply_renderer_codex_create_fields(
         entry_id
     );
     if !is_renderer_replay(Some(context)) {
-        let after_json = collect_codex_entry_snapshot(conn, entry_id)?.to_string();
+        let after_json = grimodex_core::undo_journal::codex_update_after_snapshot(
+            conn,
+            entry_id,
+            &collect_codex_entry_snapshot(conn, entry_id)?.to_string(),
+        )?;
         let journal_updated = conn.execute(
             "UPDATE undo_journal
                 SET after_json = ?3
@@ -2064,17 +2068,17 @@ fn merge_codex_authorship_spans(
     }
     if update_summary && update_content {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
             rusqlite::params![entry_id],
         )?;
     } else if update_summary {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND model = ?2",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
             rusqlite::params![entry_id, LANE_SUMMARY_MODEL],
         )?;
     } else if update_content {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND model = ?2",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
             rusqlite::params![entry_id, LANE_CONTENT_MODEL],
         )?;
     }
@@ -2303,9 +2307,13 @@ pub(crate) fn apply_codex_entry_create_in_tx(
     }
 
     let after_snapshot = collect_codex_entry_snapshot(conn, input.entry_id)?;
-    let after_json = after_snapshot.to_string();
 
     if input.write_undo_journal {
+        let after_json = grimodex_core::undo_journal::codex_update_after_snapshot(
+            conn,
+            input.entry_id,
+            &after_snapshot.to_string(),
+        )?;
         insert_undo_journal_in_tx(
             conn,
             UndoJournalInsert {
@@ -2621,9 +2629,13 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
     }
 
     let after_snapshot = collect_codex_entry_snapshot(conn, input.entry_id)?;
-    let after_json = after_snapshot.to_string();
 
     if input.write_undo_journal {
+        let after_json = grimodex_core::undo_journal::codex_update_after_snapshot(
+            conn,
+            input.entry_id,
+            &after_snapshot.to_string(),
+        )?;
         insert_undo_journal_in_tx(
             conn,
             UndoJournalInsert {
@@ -14178,8 +14190,348 @@ pub(crate) mod tests {
     }
 
     fn codex_root_and_spans(db: &Database, entry_id: &str) -> Value {
-        db.with_conn(|conn| collect_codex_entry_snapshot(conn, entry_id))
-            .expect("codex snapshot")
+        let mut snapshot = db
+            .with_conn(|conn| collect_codex_entry_snapshot(conn, entry_id))
+            .expect("codex snapshot");
+        snapshot["authorshipSpans"] = codex_spans(db, entry_id);
+        snapshot
+    }
+
+    fn codex_spans(db: &Database, entry_id: &str) -> Value {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT phase_id, detail_value_id, from_pos, to_pos, source, model, chat_msg_id, trace_id
+                   FROM authorship_spans
+                  WHERE codex_entry_id = ?1 OR detail_value_id IN
+                        (SELECT id FROM codex_detail_values WHERE entry_id = ?1)
+                  ORDER BY phase_id, detail_value_id, from_pos, to_pos, source, model, chat_msg_id, trace_id",
+            )?;
+            let rows = stmt.query_map([entry_id], |row| {
+                Ok(json!({
+                    "phase": row.get::<_, Option<String>>(0)?,
+                    "detail": row.get::<_, Option<String>>(1)?,
+                    "from": row.get::<_, i64>(2)?,
+                    "to": row.get::<_, i64>(3)?,
+                    "source": row.get::<_, String>(4)?,
+                    "model": row.get::<_, Option<String>>(5)?,
+                    "chat": row.get::<_, Option<String>>(6)?,
+                    "trace": row.get::<_, Option<String>>(7)?,
+                }))
+            })?;
+            Ok(json!(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+        })
+        .expect("read Codex authorship table")
+    }
+
+    fn codex_span_test_doc(text: &str, marks: Value) -> String {
+        json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": text, "marks": marks}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "終", "marks": marks}]}
+        ]})
+        .to_string()
+    }
+
+    #[test]
+    fn codex_span_journal_ai_tool_update_round_trip() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "span-tool";
+        tracked_codex_create(&db, &project, entry, "before", 6);
+        grant_agent_codex_authority(&db, &project, entry);
+        let before = codex_spans(&db, entry);
+        assert_eq!(before.as_array().unwrap().len(), 1);
+
+        let mut payload = tracked_codex_update_payload(&project, entry, 1, "after", 4);
+        payload.content = Some(codex_span_test_doc(
+            "𠮷語",
+            json!([{"type":"authorship","attrs":{"source":"ai","model":"tool-model",
+                "chatMsgId":"tool-chat","traceId":"tool-trace"}}]),
+        ));
+        payload.authorship_span_lanes = Some(vec![Some("content".to_string())]);
+        let span = &mut payload.authorship_spans.as_mut().unwrap()[0];
+        span.from_pos = 0;
+        span.source = "ai".to_string();
+        span.chat_msg_id = Some("tool-chat".to_string());
+        span.trace_id = Some("tool-trace".to_string());
+        let written = renderer_codex_update_impl(
+            &db,
+            payload,
+            renderer_agent_context("span-tool-update", "span-tool-event"),
+        )
+        .expect("AI tool Native update");
+        let journal = written["undoJournalId"].as_str().unwrap();
+        let after = codex_spans(&db, entry);
+        assert_eq!(
+            after,
+            json!([{"phase":null,"detail":null,"from":0,"to":4,"source":"ai",
+                "model":"__lane_content__","chat":"tool-chat","trace":"tool-trace"}])
+        );
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), before);
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), after);
+    }
+
+    #[test]
+    fn codex_span_journal_create_redo_direct() {
+        assert_codex_create_redo_spans(false);
+    }
+
+    #[test]
+    fn codex_span_journal_create_redo_renderer() {
+        assert_codex_create_redo_spans(true);
+    }
+
+    #[test]
+    fn codex_span_journal_legacy_create_redo_uses_unknown() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "span-legacy-create";
+        let mut payload = tracked_codex_create_payload(&project, entry, "create", 4);
+        payload.summary = None;
+        payload.content = Some(codex_span_test_doc("𠮷語", json!([])));
+        let created = agent_codex_create_impl(&db, payload).unwrap();
+        let journal = created["undoJournalId"].as_str().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE undo_journal SET after_json = json_remove(after_json, '$.authorshipSpans')
+                  WHERE id = ?1",
+                [journal],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo")).unwrap();
+        assert_eq!(
+            codex_spans(&db, entry),
+            json!([{"phase":null,"detail":null,"from":0,"to":4,"source":"unknown",
+                "model":"__lane_content__","chat":null,"trace":null}])
+        );
+    }
+
+    fn assert_codex_create_redo_spans(renderer: bool) {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "span-create";
+        let mut payload = tracked_codex_create_payload(&project, entry, "create", 4);
+        payload.authorship_spans[0].model = Some("actual-model".to_string());
+        payload.authorship_spans[0].chat_msg_id = Some("create-chat".to_string());
+        payload.authorship_spans[0].trace_id = Some("create-trace".to_string());
+        let created = if renderer {
+            let mut context = renderer_agent_context("span-create-renderer", "span-create-event");
+            context.notes = Some("renderer notes".to_string());
+            renderer_codex_create_impl(&db, payload, context)
+        } else {
+            agent_codex_create_impl(&db, payload)
+        }
+        .expect("create");
+        let journal = created["undoJournalId"].as_str().unwrap();
+        let before = codex_spans(&db, entry);
+        assert_eq!(
+            before,
+            json!([{"phase":null,"detail":null,"from":0,"to":4,"source":"ai",
+                "model":"actual-model","chat":"create-chat","trace":"create-trace"}])
+        );
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), json!([]));
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), before, "{entry}");
+    }
+
+    #[test]
+    fn codex_span_journal_preserves_phase_and_detail_owners() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "span-with-owners";
+        tracked_codex_create(&db, &project, entry, "before", 6);
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_detail_definitions (id, project_id, type_slug, name)
+                 VALUES ('span-def', ?1, 'character', 'Fact')",
+                [&project],
+            )?;
+            conn.execute_batch(
+                "INSERT INTO codex_entry_phases (id, entry_id, label)
+                 VALUES ('span-phase', 'span-with-owners', 'Later');
+                 INSERT INTO codex_detail_values (id, entry_id, definition_id, value)
+                 VALUES ('span-detail', 'span-with-owners', 'span-def', 'value');
+                 INSERT INTO authorship_spans
+                   (id, codex_entry_id, phase_id, from_pos, to_pos, source, model)
+                 VALUES ('phase-span', 'span-with-owners', 'span-phase', 0, 2, 'ai', '__lane_content__');
+                 INSERT INTO authorship_spans (id, detail_value_id, from_pos, to_pos, source)
+                 VALUES ('detail-span', 'span-detail', 0, 5, 'human');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before = codex_spans(&db, entry);
+        assert_eq!(before.as_array().unwrap().len(), 3);
+
+        let mut payload = tracked_codex_update_payload(&project, entry, 1, "title only", 0);
+        payload.summary = None;
+        payload.content = None;
+        payload.authorship_spans = None;
+        let updated = agent_codex_update_impl(&db, payload).unwrap();
+        let journal = updated["undoJournalId"].as_str().unwrap();
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+        assert_eq!(
+            codex_spans(&db, entry),
+            before,
+            "undo must keep Phase ownership"
+        );
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), before);
+
+        let updated = tracked_codex_update(&db, &project, entry, 4, "both fields", 12);
+        let after = codex_spans(&db, entry);
+        assert_eq!(
+            after.as_array().unwrap()[1..],
+            before.as_array().unwrap()[1..]
+        );
+        let journal = updated["undoJournalId"].as_str().unwrap();
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), before);
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), after);
+    }
+
+    #[test]
+    fn codex_span_journal_legacy_missing_key_keeps_unchanged_text_spans() {
+        assert_legacy_codex_spans(false);
+    }
+
+    #[test]
+    fn codex_span_journal_legacy_missing_key_marks_changed_document_unknown() {
+        assert_legacy_codex_spans(true);
+    }
+
+    fn assert_legacy_codex_spans(change_marks: bool) {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "span-legacy";
+        let mut create = tracked_codex_create_payload(&project, entry, "before", 4);
+        create.summary = Some("𠮷概".to_string());
+        create.content = Some(codex_span_test_doc("𠮷語", json!([])));
+        create.authorship_spans[0].source = "human".to_string();
+        create.authorship_spans[0].model = Some("actual-model".to_string());
+        agent_codex_create_impl(&db, create).unwrap();
+
+        let mut update = tracked_codex_update_payload(&project, entry, 1, "after", 4);
+        update.summary = None;
+        update.content =
+            change_marks.then(|| codex_span_test_doc("𠮷語", json!([{"type":"bold"}])));
+        update.authorship_spans = None;
+        let updated = agent_codex_update_impl(&db, update).unwrap();
+        let journal = updated["undoJournalId"].as_str().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE undo_journal SET before_json = json_remove(before_json, '$.authorshipSpans'),
+                                         after_json = json_remove(after_json, '$.authorshipSpans')
+                  WHERE id = ?1",
+                [journal],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let unchanged = codex_spans(&db, entry);
+        let unknown = json!([
+            {"phase":null,"detail":null,"from":0,"to":3,"source":"unknown",
+                "model":"__lane_summary__","chat":null,"trace":null},
+            {"phase":null,"detail":null,"from":0,"to":4,"source":"unknown",
+                "model":"__lane_content__","chat":null,"trace":null}
+        ]);
+        let expected = if change_marks { &unknown } else { &unchanged };
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), *expected, "legacy undo");
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), *expected, "legacy redo");
+
+        if change_marks {
+            let mut update = tracked_codex_update_payload(&project, entry, 4, "partial", 4);
+            update.summary = None;
+            update.content = Some(codex_span_test_doc("𠮷別", json!([])));
+            let span = &mut update.authorship_spans.as_mut().unwrap()[0];
+            span.from_pos = 0;
+            span.source = "ai".to_string();
+            agent_codex_update_impl(&db, update).unwrap();
+            let replaced = codex_spans(&db, entry);
+            assert_eq!(replaced.as_array().unwrap().len(), 2);
+            assert_eq!(replaced[0], unknown[0]);
+            assert_eq!(replaced[1]["source"], "ai");
+            assert_eq!(replaced[1]["model"], "__lane_content__");
+        }
+    }
+
+    #[test]
+    fn codex_span_journal_legacy_non_json_content_is_marked_unknown() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "span-legacy-plain";
+        tracked_codex_create(&db, &project, entry, "before", 4);
+        let updated = tracked_codex_update(&db, &project, entry, 1, "after", 4);
+        let journal = updated["undoJournalId"].as_str().unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE undo_journal
+                    SET before_json = json_set(
+                          json_remove(before_json, '$.authorshipSpans'),
+                          '$.summary', '', '$.content', '素の𠮷本文')
+                  WHERE id = ?1",
+                [journal],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+        assert_eq!(
+            codex_spans(&db, entry),
+            json!([{"phase":null,"detail":null,"from":0,"to":6,"source":"unknown",
+                "model":"__lane_content__","chat":null,"trace":null}])
+        );
+    }
+
+    #[test]
+    fn codex_span_journal_empty_clears_and_malformed_rolls_back() {
+        let db = test_db();
+        let project = insert_project(&db);
+        let entry = "span-explicit";
+        tracked_codex_create(&db, &project, entry, "before", 6);
+        let updated = tracked_codex_update(&db, &project, entry, 1, "after", 12);
+        let journal = updated["undoJournalId"].as_str().unwrap();
+        let after = codex_root_and_spans(&db, entry);
+        let tokens = codex_journal_tokens(&db, entry);
+
+        let set_spans = |spans: &str| {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE undo_journal SET before_json = json_set(before_json, '$.authorshipSpans', json(?2))
+                      WHERE id = ?1",
+                    [journal, spans],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        for invalid in ["null", "{}", "true", "[{}]"] {
+            set_spans(invalid);
+            let err = agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo"))
+                .expect_err("malformed spans must fail replay");
+            assert!(
+                err.to_string().contains("parse authorship spans"),
+                "{err:#}"
+            );
+            assert_eq!(codex_root_and_spans(&db, entry), after);
+            assert_eq!(codex_journal_tokens(&db, entry), tokens);
+        }
+        set_spans("[]");
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), json!([]));
+        assert_eq!(codex_root_and_spans(&db, entry)["name"], "before");
+        agent_undo_journal_impl(&db, undo_payload(&project, journal, "redo")).unwrap();
+        assert_eq!(codex_spans(&db, entry), after["authorshipSpans"]);
     }
 
     fn codex_journal_tokens(db: &Database, entry_id: &str) -> Vec<(String, i64, i64)> {
