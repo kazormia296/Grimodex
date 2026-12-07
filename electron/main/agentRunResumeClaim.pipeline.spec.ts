@@ -1,0 +1,873 @@
+import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { closeSync, openSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
+import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
+import {
+  AGENT_RUN_RESUME_COMMANDS,
+  type AgentRunResumeRequests,
+} from "../shared/agentRunResumeWire.js";
+import {
+  IPC,
+  type Envelope,
+  type NapiBackendLike,
+} from "../shared/ipcContract.js";
+import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
+import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
+import { AGENT_RUN_TAKEOVER_STALE_SECS } from "./agentRunHeartbeat.js";
+import { readyRead } from "./agentRunInterrupted.js";
+import type { createAgentRunRecorder } from "./agentRunRecorder.js";
+import { createProductAgentRunRecording } from "./agentRunRecordingFactory.js";
+import {
+  isSameBatchCandidate,
+  readBatchResumeCandidate,
+} from "./agentRunResumeBatchCandidate.js";
+import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
+import { agentToolInputDigest } from "./agentToolInputDigest.js";
+import {
+  agentAuthorityRequestId,
+  consumeAgentAuthorityCapability,
+  prepareAgentAuthorityCapability,
+  registerIpcRouter,
+} from "./ipc.js";
+import { createKeyStore } from "./keyStore.js";
+import { createProfileEgressGate } from "./profileEgress.js";
+import { getWindow } from "./windows.js";
+
+const ipc = vi.hoisted(() => ({
+  getWindow: vi.fn(),
+  fromWebContents: vi.fn(),
+  handle:
+    vi.fn<
+      (
+        channel: string,
+        handler: (
+          event: { sender: unknown },
+          command: string,
+          args: unknown,
+        ) => Promise<Envelope>,
+      ) => void
+    >(),
+}));
+
+vi.mock("electron", () => ({
+  BrowserWindow: { fromWebContents: ipc.fromWebContents },
+  dialog: {},
+  ipcMain: { handle: ipc.handle, on: vi.fn() },
+}));
+vi.mock("./windows.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./windows.js")>()),
+  getWindow: ipc.getWindow,
+}));
+
+type NativeBackend = NapiBackendLike &
+  Required<
+    Pick<
+      NapiBackendLike,
+      | "seedSampleWorkspace"
+      | "openWorkspace"
+      | "shutdownWorkspaceLifecycle"
+      | "agentRunClaim"
+      | "agentRunGetRunView"
+      | "agentRunReadResumeState"
+      | "agentRunReadTurnPersistence"
+      | "agentRunUpdateToolCall"
+    >
+  >;
+
+const addon = path.join(
+  path.resolve(__dirname, "..", ".."),
+  "electron",
+  "native",
+  "grimodex-node",
+  "grimodex-node.node",
+);
+const require = createRequire(import.meta.url);
+const { Backend } = require(addon) as {
+  Backend: new (appData: string) => NativeBackend;
+};
+
+const { resume, interruptedStatus } = AGENT_RUN_RESUME_COMMANDS;
+type Request = AgentRunResumeRequests[typeof resume];
+const selection = { provider: "openai", model: "fixture-model" };
+const executionId = "response";
+const writeTool = {
+  id: "write",
+  name: "update_foreshadow",
+  input: { id: "fixture-foreshadow", baseVersion: 1, title: "伏線" },
+};
+const readTool = { id: "read", name: "get_scene", input: { sceneId: "scene" } };
+const entryId = "fixture-hidden-entry";
+const fixedTexts = {
+  alreadyExecuted: "実行済み",
+  executionFailed: "失敗",
+  rejected: "却下",
+  notExecuted: "未実行",
+  staleResult: "古い結果",
+};
+const notResumable = { ok: true, value: { status: "not_resumable" } };
+const recorded = { ok: true, value: { status: "recorded" } };
+
+type Statement = {
+  sql: string;
+  params: (string | number)[];
+  mode?: "all" | "get";
+};
+
+function runNode(outputFile: string, args: string[]) {
+  // sandbox でも子プロセスの出力を取得できるよう、パイプを使わない。
+  const output = openSync(outputFile, "w");
+  try {
+    execFileSync(process.execPath, args, {
+      stdio: ["ignore", output, "inherit"],
+      timeout: 15_000,
+    });
+  } finally {
+    closeSync(output);
+  }
+  return readFileSync(outputFile, "utf8");
+}
+
+function fixtureSql<T = unknown>(file: string, ...statements: Statement[]): T {
+  // Native と node:sqlite の DB ハンドルを別プロセスに隔離する。
+  const stdout = runNode(
+    path.join(path.dirname(file), "fixture-query-output.json"),
+    [
+      "--no-warnings",
+      "-e",
+      `const { DatabaseSync } = require("node:sqlite");
+         const db = new DatabaseSync(process.argv[1]);
+         db.exec("PRAGMA busy_timeout = 10000; PRAGMA foreign_keys = ON; BEGIN");
+         const results = JSON.parse(process.argv[2]).map(({ sql, params, mode = "run" }) =>
+           db.prepare(sql)[mode](...params));
+         db.exec("COMMIT");
+         db.close();
+         process.stdout.write(JSON.stringify(results));`,
+      file,
+      JSON.stringify(statements),
+    ],
+  );
+  return JSON.parse(stdout) as T;
+}
+
+async function openMain(
+  native: NativeBackend,
+  appData: string,
+  workspace: string,
+) {
+  const profile = await createProfileEgressGate(native);
+  const opened = await native.openWorkspace(workspace);
+  expect(["ready", "migrated"]).toContain(JSON.parse(opened).status);
+  profile.observeWorkspaceOpenResult?.(opened, workspace);
+
+  const recording = createProductAgentRunRecording({
+    backend: native,
+    profile,
+    approvalRuns: createAgentApprovalRuns({ onChanged: () => {} }),
+  });
+  const { legacyRunRecording } = recording;
+  if (!legacyRunRecording.enabled || !legacyRunRecording.lifecycle)
+    throw new Error("Run の記録器を起動できません");
+  const { lifecycle } = legacyRunRecording;
+  const recorder = legacyRunRecording.recorder as ReturnType<
+    typeof createAgentRunRecorder
+  >;
+  const sender = Object.assign(new EventEmitter(), {
+    id: 8,
+    isDestroyed: () => false,
+  });
+  const window = { id: 1, isDestroyed: () => false, webContents: sender };
+  ipc.getWindow.mockReturnValue(window);
+  ipc.fromWebContents.mockReturnValue(window);
+  const secrets = createKeyStore(appData, {
+    isEncryptionAvailable: () => true,
+    getSelectedStorageBackend: () => "gnome_libsecret",
+    encryptString: (value) => Buffer.from(value),
+    decryptString: (value) => value.toString(),
+  });
+  secrets.saveApiKey(selection.provider, null, "offline-fixture-key");
+  ipc.handle.mockClear();
+  registerIpcRouter(
+    native,
+    {},
+    secrets,
+    undefined,
+    undefined,
+    profile,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    legacyRunRecording,
+  );
+  const handler = ipc.handle.mock.calls.find(
+    ([channel]) => channel === IPC.invoke,
+  )?.[1];
+  if (!handler) throw new Error("IPC が登録されていません");
+  const invoke = (command: string, args: unknown) =>
+    handler({ sender }, command, args);
+
+  async function readCandidate(request: Request) {
+    const reader = readyRead(
+      resume,
+      request,
+      lifecycle,
+      () => ({
+        sender,
+        win: getWindow("main") ?? null,
+        callerIdentity: profile.issueCallerIdentity(sender.id),
+      }),
+      profile,
+    );
+    const { view } = await reader.readView(request.runId);
+    return readBatchResumeCandidate(reader, request, view, native);
+  }
+
+  return { native, recorder, recording, sender, invoke, readCandidate };
+}
+
+async function openFixture({
+  pending = false,
+  exposeEntry = false,
+  unrecorded = false,
+}: {
+  pending?: boolean;
+  exposeEntry?: boolean;
+  unrecorded?: boolean;
+} = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-resume-claim-"));
+  const close: (() => Promise<unknown>)[] = [];
+  onTestFinished(async () => {
+    try {
+      for (const shutdown of close.reverse()) await shutdown();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  async function backend(label: string) {
+    const appData = path.join(root, label);
+    await mkdir(appData);
+    const native = new Backend(appData);
+    let closed: Promise<string> | undefined;
+    const shutdownNative = () =>
+      (closed ??= native.shutdownWorkspaceLifecycle());
+    close.push(shutdownNative);
+    return { native, appData, shutdownNative };
+  }
+  const { native, appData, shutdownNative } = await backend("app-data");
+  const { path: workspace, projectId } = JSON.parse(
+    await native.seedSampleWorkspace(
+      "ja",
+      '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+    ),
+  ) as { path: string; projectId: string };
+  const file = path.join(workspace, "grimodex.db");
+  const chatSessionId = "chat";
+  fixtureSql(file, {
+    sql: "INSERT INTO chat_sessions (id, project_id, title) VALUES (?, ?, ?)",
+    params: [chatSessionId, projectId, "試験チャット"],
+  });
+  if (exposeEntry)
+    fixtureSql(file, {
+      sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
+      params: [entryId, projectId],
+    });
+  async function connect(
+    native: NativeBackend,
+    appData: string,
+    workspacePath = workspace,
+  ) {
+    const main = await openMain(native, appData, workspacePath);
+    close.push(() => main.recording.shutdown());
+    return main;
+  }
+  const main = await connect(native, appData);
+  const { recorder } = main;
+  const binding = resolveAgentRunBinding(
+    JSON.parse(await native.getAiSettings()),
+    selection,
+  );
+  if (!binding || binding.reason) throw new Error("接続先を解決できません");
+  const turn = {
+    senderId: 7,
+    projectId,
+    chatSessionId,
+    operationId: "original-turn",
+    userMessageId: "user-message",
+    assistantMessageId: "assistant-message",
+    route: "legacy",
+    ...binding,
+  } as const;
+  const started = await recorder.start({
+    ...turn,
+    userMessage: "依頼",
+    w0: {
+      userCreatedAt: "2026-12-03T03:00:00.000Z",
+      assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+      turn: {
+        activeSceneId: null,
+        effectiveSceneId: null,
+        mentionedSceneIds: [],
+        mentionedCodexIds: [],
+        commandInstruction: null,
+      },
+      limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+    },
+  });
+  if (started.kind !== "recorded") throw new Error("Run を開始できません");
+  const { runId } = started;
+  await expect(
+    recorder.recordCheckpointCut(turn, {
+      kind: "injection",
+      items: exposeEntry
+        ? [{ entryId, entryVersion: 1, appliedPhases: [], released: false }]
+        : [],
+      unrecorded,
+    }),
+  ).resolves.toBe("recorded");
+  await expect(
+    recorder.recordResponse({
+      ...turn,
+      executionId,
+      chatMessageId: turn.assistantMessageId,
+      model: turn.modelId,
+      toolUses: [writeTool, readTool],
+    }),
+  ).resolves.toBe("recorded");
+
+  const call = { executionId, toolCallId: writeTool.id };
+  const digest = agentToolInputDigest(writeTool.name, writeTool.input);
+  const resolution = recorder.resolveRun({ ...turn, executionId });
+  if (!digest || resolution.kind !== "recorded")
+    throw new Error("承認対象を解決できません");
+  const interactionId = "approval";
+  const approval = await resolution.transact((expectedVersion) =>
+    recorder.openApproval({
+      ...call,
+      runId,
+      expectedVersion,
+      interactionId,
+      toolName: writeTool.name,
+      argsDigest: digest,
+      request: "伏線を更新する",
+      targetBasis: null,
+    }),
+  );
+  if (!pending) {
+    await resolution.transact((expectedVersion) =>
+      recorder.decideApproval({
+        runId,
+        expectedVersion,
+        interactionId,
+        interactionVersion: approval.interactionVersion,
+        decision: "approved",
+      }),
+    );
+    await recorder.updateToolCall(runId, call, {
+      mainOwnedProvenanceId: "committed-provenance",
+      capabilityState: "issued",
+    });
+    await recorder.updateToolCall(runId, call, {
+      capabilityState: "consumed",
+      executionState: "committed",
+    });
+  }
+  await expect(
+    recorder.interruptSender(turn.senderId, "renderer_lost"),
+  ).resolves.toEqual([]);
+
+  const snapshot = (db = file) => {
+    const [run, interactions, claims] = fixtureSql<
+      [
+        { version: number; status: string; checkpoint_step: number },
+        unknown[],
+        unknown[],
+      ]
+    >(
+      db,
+      {
+        sql: "SELECT * FROM agent_runs WHERE run_id = ?",
+        params: [runId],
+        mode: "get",
+      },
+      {
+        sql: "SELECT * FROM agent_run_interactions WHERE run_id = ? ORDER BY interaction_id",
+        params: [runId],
+        mode: "all",
+      },
+      {
+        sql: "SELECT * FROM idempotency_requests WHERE domain = 'agent_run_claim' AND project_id = ? ORDER BY request_id",
+        params: [projectId],
+        mode: "all",
+      },
+    );
+    return { run, interactions, claims };
+  };
+  const before = snapshot();
+  expect(before.run).toMatchObject({
+    status: "interrupted",
+    resumable: 1,
+    resume_block_detail: null,
+    resume_blocked_at: null,
+  });
+  expect(before.claims).toEqual([]);
+  const scope = { projectId, chatSessionId, expectedWorkspacePath: workspace };
+  const request: Request = {
+    ...scope,
+    ...selection,
+    runId,
+    expectedVersion: before.run.version,
+    operationId: "resumed-turn",
+    requestId: "resume-request",
+    fixedTexts,
+  };
+
+  return {
+    ...main,
+    root,
+    file,
+    workspace,
+    turn,
+    before,
+    snapshot,
+    scope,
+    request,
+    shutdownNative,
+    async reopen(workspacePath: string) {
+      const opened = await backend("reopened");
+      return connect(opened.native, opened.appData, workspacePath);
+    },
+  };
+}
+
+type Fixture = Awaited<ReturnType<typeof openFixture>>;
+async function expectNoClaim(
+  fixture: Fixture,
+  request = fixture.request,
+  hidden = false,
+) {
+  const claim = vi.spyOn(fixture.native, "agentRunClaim");
+  try {
+    await expect(fixture.invoke(resume, request)).resolves.toEqual(
+      notResumable,
+    );
+    expect(claim).not.toHaveBeenCalled();
+    expect(fixture.snapshot()).toEqual(
+      hidden
+        ? {
+            ...fixture.before,
+            run: {
+              ...fixture.before.run,
+              resumable: 0,
+              not_resumable_reason: "hidden_source_read",
+            },
+          }
+        : fixture.before,
+    );
+  } finally {
+    claim.mockRestore();
+  }
+}
+
+it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後は claim しない", async () => {
+  const f = await openFixture();
+  const {
+    runId,
+    expectedVersion,
+    operationId,
+    projectId,
+    expectedWorkspacePath,
+  } = f.request;
+  const resumed = { operationId, projectId, expectedWorkspacePath };
+  expect(f.before.run).toMatchObject({
+    tool_call_ledger: expect.any(String),
+  });
+  const candidate = await f.readCandidate(f.request);
+  if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+  expect(candidate.ledger).toMatchObject([
+    { toolCallId: writeTool.id, executionState: "committed" },
+    { toolCallId: readTool.id, executionState: "pending" },
+  ]);
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "claimed",
+      runId,
+      version: expectedVersion + 1,
+      bundle: {
+        batch: {
+          phase: "batch",
+          turns: [
+            {
+              executionId,
+              results: [
+                {
+                  toolUseId: writeTool.id,
+                  content: fixedTexts.alreadyExecuted,
+                  summary: fixedTexts.alreadyExecuted,
+                  isError: false,
+                  tokensUsed: 0,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  });
+  await expect(
+    f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...resumed, event: "resume_ack" }),
+  ).resolves.toEqual(recorded);
+  const result = {
+    toolUseId: readTool.id,
+    content: "続きの本文",
+    summary: "続きの本文",
+    isError: false,
+    tokensUsed: 3,
+  };
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...resumed,
+      cut: { kind: "tool_result", ...result },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...resumed,
+      cut: {
+        kind: "counters",
+        counters: {
+          ...candidate.adopted.counters,
+          totalCalls: 2,
+          totalTokens: 3,
+        },
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  const checkpoint = JSON.parse(
+    await f.native.agentRunReadResumeState({ runId }),
+  ) as {
+    checkpointStep: number;
+    checkpoint: AgentRunCheckpointV1;
+  };
+  expect(checkpoint.checkpointStep).toBe(f.before.run.checkpoint_step + 2);
+  expect(checkpoint.checkpoint.conversation[0]?.results).toEqual([
+    ...candidate.adopted.conversation[0]!.results,
+    result,
+  ]);
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  const before = f.snapshot();
+  expect(before.run).toMatchObject({
+    status: "interrupted",
+    version: expectedVersion + 2,
+  });
+  await expectNoClaim(
+    { ...f, before },
+    {
+      ...f.request,
+      expectedVersion: before.run.version,
+      operationId: "second-resume",
+      requestId: "second-request",
+    },
+  );
+});
+
+it("2 fixedTexts が無ければ候補を読まずに止まる", async () => {
+  const f = await openFixture();
+  const persistence = vi.spyOn(f.native, "agentRunReadTurnPersistence");
+  const { fixedTexts: _fixedTexts, ...request } = f.request;
+  await expectNoClaim(f, request);
+  expect(persistence).not.toHaveBeenCalled();
+});
+
+it("2・3 承認待ちで止め、Run と未回答の承認を保存したままにする", async () => {
+  const f = await openFixture({ pending: true });
+  expect(f.before.interactions).toMatchObject([
+    {
+      interaction_id: "approval",
+      kind: "approval",
+      status: "pending",
+      resolution: null,
+    },
+  ]);
+  await expectNoClaim(f);
+});
+
+it("2 隠れた項目を検出して印を付け、版・状態・claim 記録を変えない", async () => {
+  const f = await openFixture({ exposeEntry: true });
+  fixtureSql(f.file, {
+    sql: "UPDATE codex_entries SET context_mode = 'hidden', version = version + 1 WHERE id = ?",
+    params: [entryId],
+  });
+  await expect(f.readCandidate(f.request)).resolves.toMatchObject({
+    kind: "stop",
+    reason: "blocked_hidden",
+    markHidden: true,
+  });
+  await expectNoClaim(f, f.request, true);
+});
+
+it("2 保存済みの返答を検出し、claim の前に止まる", async () => {
+  const f = await openFixture();
+  fixtureSql(f.file, {
+    sql: "INSERT INTO chat_messages (id, session_id, role, content) VALUES (?, ?, 'assistant', ?)",
+    params: [f.turn.assistantMessageId, f.turn.chatSessionId, "保存済みの返答"],
+  });
+  await expect(f.readCandidate(f.request)).resolves.toMatchObject({
+    kind: "stop",
+    reason: "assistant_persisted",
+  });
+  await expectNoClaim(f);
+});
+
+it("2 注入の記録が欠けた候補を検出し、claim の前に止まる", async () => {
+  const f = await openFixture({ unrecorded: true });
+  await expect(f.readCandidate(f.request)).resolves.toMatchObject({
+    kind: "stop",
+    reason: "records_incomplete",
+  });
+  await expectNoClaim(f);
+});
+
+it("4 正常な claim の前後で候補の比較欄が一致する", async () => {
+  const f = await openFixture();
+  const before = await f.readCandidate(f.request);
+  const claimNative = f.native.agentRunClaim.bind(f.native);
+  let after: Awaited<ReturnType<typeof f.readCandidate>> | undefined;
+  const claim = vi
+    .spyOn(f.native, "agentRunClaim")
+    .mockImplementation(async (input) => {
+      const result = await claimNative(input);
+      after = await f.readCandidate(f.request);
+      return result;
+    });
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed" },
+  });
+  expect(claim).toHaveBeenCalledExactlyOnceWith({
+    runId: f.request.runId,
+    expectedVersion: f.request.expectedVersion,
+    requestId: f.request.requestId,
+    gate: { kind: "allowed" },
+  });
+  expect(before.kind).toBe("candidate");
+  expect(after).toEqual(before);
+  if (before.kind !== "candidate" || after?.kind !== "candidate")
+    throw new Error("claim の前後で候補を読めません");
+  expect(isSameBatchCandidate(before, after)).toBe(true);
+});
+
+it("5 claim 後に有効な候補の台帳が変わったら、adopt せず中断に戻す", async () => {
+  const f = await openFixture();
+  const before = await f.readCandidate(f.request);
+  const claimNative = f.native.agentRunClaim.bind(f.native);
+  const {
+    runId,
+    expectedVersion,
+    projectId,
+    operationId,
+    expectedWorkspacePath,
+  } = f.request;
+  const claim = vi
+    .spyOn(f.native, "agentRunClaim")
+    .mockImplementation(async (input) => {
+      const result = await claimNative(input);
+      await f.native.agentRunUpdateToolCall({
+        runId,
+        executionId,
+        toolCallId: readTool.id,
+        mainOwnedProvenanceId: "changed-after-claim",
+      });
+      return result;
+    });
+  await expect(f.invoke(resume, f.request)).resolves.toEqual({
+    ok: true,
+    value: { status: "unavailable" },
+  });
+  expect(claim).toHaveBeenCalledTimes(1);
+  expect(f.snapshot().run).toMatchObject({
+    status: "interrupted",
+    version: expectedVersion + 2,
+    checkpoint_step: f.before.run.checkpoint_step,
+  });
+  const after = await f.readCandidate(f.request);
+  if (before.kind !== "candidate" || after.kind !== "candidate")
+    throw new Error("台帳の変更前後で有効な候補が必要です");
+  expect(after.batch).toEqual(before.batch);
+  expect(after.ledger).toContainEqual(
+    expect.objectContaining({
+      toolCallId: readTool.id,
+      mainOwnedProvenanceId: "changed-after-claim",
+    }),
+  );
+  expect(isSameBatchCandidate(before, after)).toBe(false);
+  await expect(
+    f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+      event: "resume_ack",
+      projectId,
+      operationId,
+      expectedWorkspacePath,
+    }),
+  ).resolves.toEqual({ ok: true, value: { status: "unrecorded" } });
+});
+
+it("6 claimed の後は、同じ応答から発行した古い道具の許可を使えない", async () => {
+  const f = await openFixture();
+  const {
+    projectId,
+    senderId,
+    assistantMessageId: chatMessageId,
+    modelId: model,
+  } = f.turn;
+  const canonicalInputDigest = agentToolInputDigest(
+    writeTool.name,
+    writeTool.input,
+  );
+  if (!canonicalInputDigest) throw new Error("道具の入力を照合できません");
+  const issue = () => {
+    const prepared = prepareAgentAuthorityCapability({
+      senderId,
+      projectId,
+      executionId,
+      chatMessageId,
+      model,
+      canonicalInputDigest,
+      toolName: writeTool.name,
+      toolCallId: writeTool.id,
+      modelInput: writeTool.input,
+      ttlMs: 60_000,
+    });
+    if (!prepared) throw new Error("道具の許可を発行できません");
+    onTestFinished(() => prepared.revoke());
+    prepared.activate();
+    const { capability, mainOwnedProvenanceId } = prepared.grant;
+    return () =>
+      consumeAgentAuthorityCapability(
+        "agent_foreshadow_update",
+        {
+          ...writeTool.input,
+          projectId,
+          executionId,
+          chatMessageId,
+          mainOwnedProvenanceId,
+          toolCallId: writeTool.id,
+          agentAuthorityCapability: capability,
+          requestId: agentAuthorityRequestId(
+            writeTool.name,
+            projectId,
+            writeTool.id,
+          ),
+        },
+        senderId,
+      );
+  };
+  expect(issue()()).toMatchObject({ executionId });
+  const consumeOldGrant = issue();
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed" },
+  });
+  expect(consumeOldGrant()).toBeNull();
+});
+
+it("7 ACK 前の同一要求の再送は、claim を呼ばず一切書き込まない", async () => {
+  const f = await openFixture();
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed" },
+  });
+  const before = f.snapshot();
+  expect(before.claims).toHaveLength(1);
+  expect(before.run.status).toBe("running");
+  await expectNoClaim({ ...f, before });
+});
+
+it("8 claim した Native の持ち主が adopt 前に終了すると、回収して同じ候補を読み直せる", async () => {
+  const f = await openFixture();
+  const before = await f.readCandidate(f.request);
+  expect(before.kind).toBe("candidate");
+  await f.recording.shutdown();
+  await f.shutdownNative();
+
+  // 終了済み Backend が元のパスの保守ロックを保持するため、同じ保存を別パスへ移す。
+  const workspace = path.join(f.root, "recovery-workspace");
+  await rename(f.workspace, workspace);
+  const file = path.join(workspace, "grimodex.db");
+  const scope = { ...f.scope, expectedWorkspacePath: workspace };
+  const ownerAppData = path.join(f.root, "claim-owner");
+  await mkdir(ownerAppData);
+  const { runId, expectedVersion, requestId } = f.request;
+  const claimed = runNode(path.join(ownerAppData, "claim-result.json"), [
+    "-e",
+    `const { writeSync } = require("node:fs");
+     const [addon, appData, workspace, claim] = process.argv.slice(1);
+     (async () => {
+       const native = new (require(addon).Backend)(appData);
+       const { status } = JSON.parse(await native.openWorkspace(workspace));
+       if (status !== "ready" && status !== "migrated") throw new Error(status);
+       writeSync(1, await native.agentRunClaim(JSON.parse(claim)));
+       process.exit(0);
+     })().catch((error) => { console.error(error); process.exit(1); });`,
+    addon,
+    ownerAppData,
+    workspace,
+    JSON.stringify({
+      runId,
+      expectedVersion,
+      requestId,
+      gate: { kind: "allowed" },
+    }),
+  ]);
+  expect(JSON.parse(claimed)).toEqual({
+    runId,
+    status: "running",
+    version: expectedVersion + 1,
+  });
+  // 経過時間だけを進め、持ち主と claim の保存状態は Native に委ねる。
+  fixtureSql(file, {
+    sql: "UPDATE agent_runs SET activity_at = datetime('now', ?) WHERE run_id = ?",
+    params: [`-${AGENT_RUN_TAKEOVER_STALE_SECS + 1} seconds`, runId],
+  });
+  const reopened = await f.reopen(workspace);
+  expect(
+    JSON.parse(await reopened.native.agentRunGetRunView({ runId })),
+  ).toMatchObject({
+    status: "running",
+    version: expectedVersion + 1,
+    ownedByCaller: false,
+  });
+  await expect(
+    reopened.invoke(interruptedStatus, scope),
+  ).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "found",
+      runId,
+      runStatus: "interrupted",
+      version: expectedVersion + 2,
+    },
+  });
+  expect(f.snapshot(file).run).toMatchObject({
+    status: "interrupted",
+    version: expectedVersion + 2,
+  });
+  await expect(
+    reopened.readCandidate({
+      ...f.request,
+      ...scope,
+      expectedVersion: expectedVersion + 2,
+    }),
+  ).resolves.toEqual(before);
+});
