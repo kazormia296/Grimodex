@@ -1,7 +1,10 @@
 import { EventEmitter } from "node:events";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
-import { AGENT_RUN_RESUME_COMMANDS } from "../shared/agentRunResumeWire.js";
+import {
+  AGENT_RUN_RESUME_COMMANDS,
+  isAgentRunResumeResponse,
+} from "../shared/agentRunResumeWire.js";
 import {
   IPC,
   type Envelope,
@@ -12,6 +15,8 @@ import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { revokeAgentRunCapabilities } from "./agentRunResume.js";
+import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
+import * as batchCandidate from "./agentRunResumeBatchCandidate.js";
 import { createAgentRunRecording } from "./agentRunRecording.js";
 import { createAgentRunStartBindingResolver } from "./agentRunStartBinding.js";
 import { registerIpcRouter } from "./ipc.js";
@@ -187,6 +192,7 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
       JSON.stringify({ ...row, ...state }),
     ),
     agentRunReadTurnPersistence: vi.fn(async () => JSON.stringify(persistence)),
+    agentRunReadInteractions: vi.fn(async () => "[]"),
     agentRunClaim: vi.fn(async (payload: Parameters<typeof claim>[0]) =>
       claim(payload),
     ),
@@ -566,35 +572,418 @@ it.each([
   expect(f.tokens.has("other")).toBe(true);
 });
 
-it("台帳のある回は fixedTexts を付けても再開しない", async () => {
+const batchRequest = {
+  ...request,
+  fixedTexts: {
+    alreadyExecuted: "実行済み",
+    executionFailed: "失敗",
+    rejected: "却下",
+    notExecuted: "未実行",
+    staleResult: "古い結果",
+  },
+};
+const claimRequest = {
+  runId: request.runId,
+  expectedVersion: request.expectedVersion,
+  requestId: request.requestId,
+};
+const notResumable = { status: "not_resumable" };
+const readBatchCandidate = batchCandidate.readBatchResumeCandidate;
+
+async function batchFixture() {
   const f = await fixture();
-  f.row.ledgerEntryCount = 1;
-  f.state.ledger = [{ executionId: "run-execution" }];
+  const ledgerEntry: AgentRunLedgerEntry = {
+    toolCallId: "call",
+    name: "get_scene",
+    canonicalArgs: { sceneId: "scene" },
+    argsDigest: "args-digest",
+    executionId: "execution",
+    chatMessageId: "assistant",
+    mainOwnedProvenanceId: "",
+    model: "model",
+    capabilityState: "not_issued",
+    executionState: "pending",
+  };
+  Object.assign(f.row, { ledgerEntryCount: 1, checkpointStep: 3 });
+  f.state.ledger = [ledgerEntry];
+  // 台帳に載らない応答も batch 内の executionId に含まれる。
+  f.state.checkpoint = {
+    ...f.state.checkpoint,
+    phase: "batch",
+    injection: { items: [], unrecorded: false },
+    conversation: [
+      {
+        executionId: "first-execution",
+        text: "道具を使う前の応答",
+        thinkingBlocks: [],
+        toolUseIds: [],
+        results: [],
+      },
+      {
+        executionId: ledgerEntry.executionId,
+        text: "応答",
+        thinkingBlocks: [],
+        toolUseIds: [ledgerEntry.toolCallId],
+        results: [],
+      },
+    ],
+  };
+  const refreshDigest = () => {
+    f.state.checkpointDigest = sha256Hex(canonicalJson(f.state.checkpoint));
+  };
+  refreshDigest();
+  f.backend.getAiSettings.mockClear();
   const port = f.recorder.openInterruptedRun();
   const open = vi.spyOn(f.recorder, "openInterruptedRun").mockReturnValue(port);
+  const readCandidate = vi.spyOn(batchCandidate, "readBatchResumeCandidate");
   onTestFinished(() => {
     open.mockRestore();
+    readCandidate.mockRestore();
   });
-  const writes = [
-    vi.spyOn(port, "claim"),
-    vi.spyOn(port, "markHidden"),
-    vi.spyOn(port, "interruptClaim"),
-    vi.spyOn(port, "adoptResume"),
-  ];
-  await expect(
-    f.resume({
-      ...request,
-      fixedTexts: {
-        alreadyExecuted: "実行済み",
-        executionFailed: "失敗",
-        rejected: "却下",
-        notExecuted: "未実行",
-        staleResult: "古い結果",
+  const claim = vi.spyOn(port, "claim");
+  const afterClaim = (change: () => void) =>
+    claim.mockImplementationOnce(async (input, gate) => {
+      const result: unknown = JSON.parse(f.claim({ ...input, gate }));
+      change();
+      return result;
+    });
+  const markHidden = vi.spyOn(port, "markHidden");
+  const interruptClaim = vi.spyOn(port, "interruptClaim");
+  const adoptResume = vi.spyOn(port, "adoptResume");
+  const operation = vi.spyOn(port, "resumeOperation");
+  const calls = {
+    view: f.backend.agentRunGetRunView,
+    persistence: f.backend.agentRunReadTurnPersistence,
+    checkpoint: f.backend.agentRunReadResumeState,
+    interactions: f.backend.agentRunReadInteractions,
+    license: f.backend.getLicenseState,
+    db: f.backend.dbExecute,
+    settings: f.backend.getAiSettings,
+    claim,
+    markHidden,
+    interruptClaim,
+    adoptResume,
+  };
+  const order = () =>
+    Object.entries(calls)
+      .flatMap(([name, mock]) =>
+        mock.mock.invocationCallOrder.map((index) => ({ name, index })),
+      )
+      .sort((a, b) => a.index - b.index)
+      .map(({ name }) => name);
+  const hideEntry = () => {
+    f.state.checkpoint.injection = {
+      items: [
+        {
+          entryId: "entry",
+          entryVersion: 1,
+          appliedPhases: [],
+          released: false,
+        },
+      ],
+      unrecorded: false,
+    };
+    refreshDigest();
+    f.backend.dbExecute.mockImplementation(async (sql) =>
+      JSON.stringify({
+        rows: sql.includes("FROM codex_entries")
+          ? [
+              {
+                id: "entry",
+                version: 2,
+                context_mode: "hidden",
+                summary_present: "",
+              },
+            ]
+          : [],
+      }),
+    );
+  };
+  const resume = (input: unknown = batchRequest) => f.resume(input);
+  return {
+    ...f,
+    afterClaim,
+    resume,
+    readCandidate,
+    ledgerEntry,
+    refreshDigest,
+    hideEntry,
+    order,
+    claim,
+    markHidden,
+    interruptClaim,
+    adoptResume,
+    operation,
+  };
+}
+
+const candidateReads = ["persistence", "checkpoint", "interactions"];
+const gateReads = ["license", "db", "settings"];
+
+it.each(["fixedTexts なし", "承認待ち", "保存済み", "候補の pending"])(
+  "台帳付きの %s は門の確認前に止め、claim しない",
+  async (condition) => {
+    const f = await batchFixture();
+    f.license.status = "revoked";
+    if (condition === "承認待ち")
+      f.row.pending = {
+        interactionId: "approval",
+        kind: "approval",
+        version: 1,
+      };
+    if (condition === "保存済み") f.persistence.assistantMessageComplete = true;
+    if (condition === "候補の pending") {
+      // Native view では waitingFor と連動するため、候補にだけ値がある場合を作る。
+      f.readCandidate.mockImplementationOnce(
+        async (reader, input, view, backend) => {
+          return readBatchCandidate(
+            reader,
+            input,
+            {
+              ...view,
+              pendingId: "approval",
+              pendingVersion: 1,
+            },
+            backend,
+          );
+        },
+      );
+    }
+    await expect(
+      f.resume(condition === "fixedTexts なし" ? request : batchRequest),
+    ).resolves.toEqual(notResumable);
+    const reads =
+      condition === "保存済み"
+        ? ["persistence"]
+        : condition === "候補の pending"
+          ? candidateReads
+          : [];
+    expect(f.order()).toEqual(["view", ...reads]);
+    expect(f.row.version).toBe(request.expectedVersion);
+  },
+);
+
+it("台帳付きの候補が読めなければ unavailable を返して claim しない", async () => {
+  const f = await batchFixture();
+  f.state.checkpointDigest = "different";
+  await expect(f.resume()).resolves.toEqual({ status: "unavailable" });
+  expect(f.order()).toEqual(["view", "persistence", "checkpoint"]);
+});
+
+it.each(["interrupted", "running"] as const)(
+  "台帳付きの候補で非公開になった項目は %s で印を付ける",
+  async (status) => {
+    const f = await batchFixture();
+    if (status === "interrupted") {
+      f.license.status = "revoked";
+      f.hideEntry();
+    } else {
+      f.afterClaim(f.hideEntry);
+    }
+    await expect(f.resume()).resolves.toEqual(notResumable);
+    expect(f.markHidden).toHaveBeenCalledExactlyOnceWith(request.runId, status);
+    expect(f.adoptResume).not.toHaveBeenCalled();
+    if (status === "interrupted") {
+      expect(f.order()).toEqual([
+        "view",
+        "persistence",
+        "checkpoint",
+        "db",
+        "db",
+        "db",
+        "db",
+        "markHidden",
+      ]);
+      expect(f.row.version).toBe(request.expectedVersion);
+    } else {
+      expect(f.order().slice(-8)).toEqual([
+        "persistence",
+        "checkpoint",
+        "db",
+        "db",
+        "db",
+        "db",
+        "markHidden",
+        "interruptClaim",
+      ]);
+      expect(f.row).toMatchObject({ status: "interrupted", version: 6 });
+    }
+  },
+);
+
+it("台帳付きの候補を読んだ後で門が拒否すると claim(blocked) する", async () => {
+  const f = await batchFixture();
+  f.license.status = "revoked";
+  await expect(f.resume()).resolves.toEqual(blockedClaim);
+  expect(f.order()).toEqual(["view", ...candidateReads, "license", "claim"]);
+  expect(f.claim).toHaveBeenCalledExactlyOnceWith(claimRequest, {
+    kind: "blocked",
+    detail: "license_restricted",
+  });
+});
+
+it.each(["license_restricted", "profile_egress"])(
+  "台帳付きの claim 後に %s で拒まれると失効や採用をせず中断する",
+  async (reason) => {
+    const f = await batchFixture();
+    f.tokens.set("old", { executionId: "execution" });
+    if (reason === "license_restricted")
+      f.afterClaim(() => {
+        f.license.status = "revoked";
+      });
+    else {
+      let providerChecks = 0;
+      f.gate.assertInvoke.mockImplementation((cmd) => {
+        if (cmd === "send_agent_message" && ++providerChecks === 3)
+          throw new Error("profile egress denied");
+      });
+    }
+
+    await expect(f.resume()).resolves.toEqual({ status: "blocked", reason });
+    expect(f.order()).toEqual([
+      "view",
+      ...candidateReads,
+      ...gateReads,
+      "claim",
+      "view",
+      ...candidateReads,
+      ...(reason === "license_restricted" ? ["license"] : gateReads),
+      "interruptClaim",
+    ]);
+    expect(f.claim).toHaveBeenCalledExactlyOnceWith(claimRequest, {
+      kind: "allowed",
+    });
+    expect(f.tokens.has("old")).toBe(true);
+    expect(f.row).toMatchObject({ status: "interrupted", version: 6 });
+  },
+);
+
+it.each(["台帳", "batch", "digest", "pending"])(
+  "claim 後に候補の %s が違えば採用せず中断に戻す",
+  async (change) => {
+    const f = await batchFixture();
+    if (change === "pending") {
+      f.readCandidate.mockImplementation((reader, input, view, backend) =>
+        readBatchCandidate(
+          reader,
+          input,
+          view.status === "running"
+            ? { ...view, pendingId: "approval", pendingVersion: 1 }
+            : view,
+          backend,
+        ),
+      );
+    }
+    f.afterClaim(() => {
+      if (change === "台帳")
+        f.state.ledger = [{ ...f.ledgerEntry, model: "other-model" }];
+      if (change === "batch")
+        f.state.checkpoint.conversation[0].text = "変わった応答";
+      if (change === "digest")
+        Object.assign(f.state.checkpoint, { phase: "approval" });
+      f.refreshDigest();
+    });
+
+    await expect(f.resume()).resolves.toEqual({ status: "unavailable" });
+    expect(f.order()).toEqual([
+      "view",
+      ...candidateReads,
+      ...gateReads,
+      "claim",
+      "view",
+      ...candidateReads,
+      "interruptClaim",
+    ]);
+    expect(f.claim).toHaveBeenCalledExactlyOnceWith(claimRequest, {
+      kind: "allowed",
+    });
+    expect(f.interruptClaim).toHaveBeenCalledExactlyOnceWith(
+      {
+        ...batchRequest,
+        senderId: f.sender.id,
       },
-    }),
-  ).resolves.toEqual({ status: "not_resumable" });
-  expect(open).toHaveBeenCalledOnce();
-  for (const write of writes) expect(write).not.toHaveBeenCalled();
+      expect.any(Function),
+    );
+    expect(f.row).toMatchObject({ status: "interrupted", version: 6 });
+  },
+);
+
+it("台帳付きの claim は batch 全応答の許可を失効し、再読した候補を採用して返す", async () => {
+  const f = await batchFixture();
+  const other = f.tokens.get("other");
+  f.tokens.set("old-first", { executionId: "first-execution" });
+  f.tokens.set("old-latest", { executionId: "execution" });
+  f.auditExecutionIds.push("first-execution", "execution");
+  const deleteToken = vi.spyOn(f.tokens, "delete");
+
+  const result = await f.resume();
+  expect([...f.tokens]).toEqual([["other", other]]);
+  expect(deleteToken).toHaveBeenCalledTimes(2);
+  for (const index of deleteToken.mock.invocationCallOrder)
+    expect(index).toBeLessThan(f.adoptResume.mock.invocationCallOrder[0]);
+  expect(f.order()).toEqual([
+    "view",
+    ...candidateReads,
+    ...gateReads,
+    "claim",
+    "view",
+    ...candidateReads,
+    ...gateReads,
+    "adoptResume",
+  ]);
+  expect(f.claim).toHaveBeenCalledExactlyOnceWith(claimRequest, {
+    kind: "allowed",
+  });
+  expect(f.backend.dbExecute.mock.calls.map(([sql]) => sql)).toEqual([
+    "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
+    "SELECT ai_policy FROM projects WHERE id = ? LIMIT 1",
+  ]);
+  const [before, after] = await Promise.all(
+    f.readCandidate.mock.results.map(({ value }) => value),
+  );
+  if (before.kind !== "candidate" || after.kind !== "candidate")
+    throw new Error("expected candidates");
+  expect(before).toEqual(after);
+  expect(before.adopted).not.toBe(after.adopted);
+  expect(before.ledger).not.toBe(after.ledger);
+  expect(f.adoptResume).toHaveBeenCalledExactlyOnceWith(
+    { ...batchRequest, senderId: f.sender.id },
+    canonicalJson(batchRequest),
+    { value: after.adopted, step: after.step },
+    expect.any(Number),
+    { providerId: f.row.modelProviderId, endpointHash: f.row.endpointHash },
+    after.ledger,
+  );
+  const [, , checkpoint, , , ledger] = f.adoptResume.mock.calls[0];
+  expect(checkpoint.value).toBe(after.adopted);
+  expect(ledger).toBe(after.ledger);
+  if (
+    !isAgentRunResumeResponse(AGENT_RUN_RESUME_COMMANDS.resume, result) ||
+    result.status !== "claimed"
+  )
+    throw new Error("expected claimed wire response");
+  expect(result).toEqual({
+    status: "claimed",
+    runId: request.runId,
+    version: 5,
+    bundle: {
+      userMessage: after.adopted.origin.user,
+      assistantMessage: after.adopted.origin.assistant,
+      turn: after.adopted.turn,
+      batch: after.batch,
+    },
+  });
+  expect(result.bundle.batch).toBe(after.batch);
+});
+
+it("台帳付きの同じ要求を再送しても書き込まない", async () => {
+  const f = await batchFixture();
+  expect(await f.resume()).toMatchObject({ status: "claimed" });
+  const firstOrder = f.order();
+  await expect(f.resume()).resolves.toEqual(notResumable);
+  expect(f.operation).toHaveLastReturnedWith("replay");
+  expect(f.order()).toEqual([...firstOrder, "view"]);
+  expect(f.row).toMatchObject({ status: "running", version: 5 });
 });
 
 it("返答が部分保存なら応答前の再開を拒む", async () => {
