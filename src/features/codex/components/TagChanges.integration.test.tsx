@@ -32,7 +32,11 @@ import {
 } from "@/features/concurrency/externalWriteFeed";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
-import { awaitPendingEditorWrites } from "@/lib/editorQuiescence";
+import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import {
+  awaitPendingEditorWrites,
+  hasUnresolvedEditorChanges,
+} from "@/lib/editorQuiescence";
 import { useCodexStore } from "../codexStore";
 import { CodexDetailContent } from "./CodexDetailContent";
 import { TagsChip } from "./TagsChip";
@@ -672,4 +676,27 @@ it("断片の折りたたみ表示（TagsChip）は、断片のタグとして�
       .filter(({ command }) => command === "entity_tags_set")
       .map(({ payload }) => [payload.entityKind, payload.entityId]),
   ).toEqual([["snippet", snippet.id]]);
+});
+
+it("codex: タグの保存中に閉じても、未保存の印が残らず終了が通る", async () => {
+  let release!: () => void;
+  tagWriteGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await addTag("A");
+  await waitFor(() => expect(tagWriteGate).toBeNull());
+  const lease = acquireQuiescenceLease("window-close");
+  try {
+    const closing = flushStrictQuiescence();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await act(async () => release());
+    await expect(closing).resolves.toBeUndefined();
+    expect(hasUnresolvedEditorChanges()).toBe(false);
+    expect(tagState("codex").links).toEqual(["A"]);
+    expect(toasts()).toEqual([]);
+  } finally {
+    lease.release();
+  }
 });

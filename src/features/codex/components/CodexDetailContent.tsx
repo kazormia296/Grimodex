@@ -14,6 +14,7 @@ import {
   LineSquiggle,
   AlertTriangle,
 } from "lucide-react";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useRevisionStore } from "@/features/revision/revisionStore";
 import { createRevision, pruneRevisions } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
@@ -1333,6 +1334,9 @@ export function CodexDetailContent({
           setSelectedTags(sorted);
           // 保存前の先回りの一覧は手元の古い集合なので、書かない。
           if (meta?.saved === false) return;
+          // 終了や切替の受付が止まった後は書かない。一覧の控えはタグの保存が書いていて、
+          // ここで書くと拒まれ、未保存の印が残って終了が止まる。
+          if (!canScheduleQuiescenceMutation()) return;
           // tagsCache をストアに同期（{name,color}[] 形式）
           void persistStructuralPatch({
             tagsCache: JSON.stringify(
