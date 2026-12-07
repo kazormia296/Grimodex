@@ -9771,8 +9771,13 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     },
   );
 
-  it("identity correction rules map strict writes and current-list reads", async () => {
-    const row = { id: "rule-revision-1", project_id: "p1", reason: "spelling" };
+  it("identity correction rules carry cannot-link-surface through writes and current-list reads", async () => {
+    const row = {
+      id: "rule-revision-1",
+      project_id: "p1",
+      kind: "cannot-link-surface",
+      reason: "spelling",
+    };
     const create = vi.fn(async () => JSON.stringify(row));
     const supersede = vi.fn(async () => JSON.stringify(row));
     const retire = vi.fn(async () => JSON.stringify(row));
@@ -9784,7 +9789,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       identityCorrectionRulesList: list,
     });
     const fields = {
-      kind: "must-link-surface",
+      kind: "cannot-link-surface",
       scopeKind: "any",
       surfaceText: "Mika",
       entryId: "entry-1",
