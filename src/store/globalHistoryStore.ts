@@ -162,6 +162,18 @@ function surfaceUndoConflict(cmd: HistoryCommand): void {
 }
 
 /**
+ * 版の衝突で段が履歴から無くなる時の知らせ。toast と文は登録する側
+ * （externalWriteFeed）が持つ。`retainOnVersionConflict` の段は残るので呼ばない。
+ */
+let historyDropHandler: ((cmd: HistoryCommand) => void) | null = null;
+
+export function setHistoryDropHandler(
+  handler: ((cmd: HistoryCommand) => void) | null,
+): void {
+  historyDropHandler = handler;
+}
+
+/**
  * Pending-navigation guard injected by the inline-AI layer (pendingGuard). Same
  * dependency-injection rationale as {@link setUndoConflictHandler}: this
  * low-level store must not import feature stores (inlineAiStore) directly or it
@@ -268,6 +280,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     set({ isReplaying: true });
     let versionConflict = false;
     let keepEntry = false;
+    let droppedByConflict = false;
     try {
       await runTrackedHistoryReplay(cmd.undo);
     } catch (err) {
@@ -298,6 +311,8 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           if (cmd.retainOnVersionConflict) {
             return { ...state, isReplaying: false };
           }
+          // 再生中に外の書込みが先に除いた場合も、この段は無くなる。
+          droppedByConflict = true;
           const newPast = removeCommandByIdentity(state.past, cmd, true);
           if (newPast === null) {
             return {
@@ -333,6 +348,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           isReplaying: false,
         };
       });
+      if (droppedByConflict) historyDropHandler?.(cmd);
     }
   },
 
@@ -346,6 +362,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     set({ isReplaying: true });
     let versionConflict = false;
     let keepEntry = false;
+    let droppedByConflict = false;
     try {
       await runTrackedHistoryReplay(cmd.redo);
     } catch (err) {
@@ -376,6 +393,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           if (cmd.retainOnVersionConflict) {
             return { ...state, isReplaying: false };
           }
+          droppedByConflict = true;
           const newFuture = removeCommandByIdentity(state.future, cmd, false);
           if (newFuture === null) {
             return {
@@ -411,6 +429,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           isReplaying: false,
         };
       });
+      if (droppedByConflict) historyDropHandler?.(cmd);
     }
   },
 

@@ -5341,6 +5341,8 @@
     "redo": "Redo",
     "undoError": "Undo failed",
     "redoError": "Redo failed",
+    "droppedByConflict": "Removed “{{label}}” from history because the content was changed afterwards.",
+    "droppedByConflictUnnamed": "Removed this step from history because the content was changed afterwards.",
     "snippets": {
       "created": "Create Snippet",
       "updated": "Update Snippet",

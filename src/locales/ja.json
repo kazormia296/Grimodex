@@ -5329,6 +5329,8 @@
     "redo": "やり直し",
     "undoError": "元に戻す操作に失敗しました",
     "redoError": "やり直し操作に失敗しました",
+    "droppedByConflict": "後から別の変更があったため、「{{label}}」を履歴から外しました。",
+    "droppedByConflictUnnamed": "後から別の変更があったため、この操作は履歴から外しました。",
     "snippets": {
       "created": "Snippet作成",
       "updated": "Snippet更新",
