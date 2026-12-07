@@ -92,6 +92,27 @@ Gate C／Release B の Task Grant、Gate B の Agent Auto、stage の accept／�
 
 3-3 の接続による `main.cjs` の増分は 4,352 byte（4,341,580 → 4,345,932、gzip -9 で +923）。旗は閉じたままで、増えるのは対応表・wiring と、それが静的に import する交換の module。
 
+### 応答の時点の読みを預ける呼び手（legacy）の owner/lifecycle（A2 の実接続 3-4①、GDX-PRECHECK-001）
+
+legacy の送信（`send_agent_message`）で、応答の記録が成功した後・応答を画面へ返す前に、保護された道具の呼び出しごとの「承認を開く関数」を `agentApprovalRuns` へ預ける。持ち主は main の 1 つの module で、`index.ts` が組み立てて渡す（`agentApprovalMainReads` が `ipc.ts` を import するので、`ipc.ts` はこの module の値を import しない）。旗は `index.ts` の閉じた定数（`LEGACY_AGENT_APPROVAL_ENABLED = false`）で、閉じている間は呼び手を作らず、観測の読みも起きない。担当の技術判断で、利用者の回答ではない。第 6 節の境界は変えない。
+
+| 項目                      | 決め                                                                                                                                                                                                                                                                                                 |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 入口（entry）             | 送信の記録の直後の 1 か所だけ。保存済みバッチの再開はこの入口を通らない（結び直しの口は別の本）。同じ invoke の中で `hold` まで待ってから応答を返す（画面は invoke の後に `begin` を呼ぶので順が決まる）。裏で後回しにしない                                                                         |
+| 受付（admission）         | 次の全部が真の時だけ：旗が開いている／記録が有効で記録が成功した／経路が `chat_agent_main`（調査の下位の実行は対象外）／道具が保護の一覧（main の `AGENT_APPROVAL_PROTECTED_TOOLS`）にある／`resolveRun` が `recorded`／profile が制限・有効化・利用不能でない                                       |
+| 預ける直前の再確認        | 観測の await の後、`hold` の直前に、窓の世代・回がまだ今の回か（`isCurrent`）・profile を同期で確かめる。窓の世代は**送信の受付（provider を呼ぶ前）**に `watchSender` で捕まえる（直前に初めて付けると送信中の再読込を見落とす）                                                                    |
+| 再入・再試行              | 同じ鍵（送り元・実行 ID・道具の呼び出し ID）の 2 度目の `hold` は false で、先の預かりを残す。呼び手は再試行しない                                                                                                                                                                                   |
+| 持つもの                  | 呼び手は応答ごとの交換と閉包だけ。預けた後の持ち主は `agentApprovalRuns`（`hold` の閉包）で、開いた後は対応表（`agentApprovalWaits`）。呼び手に表・timer・保存は無い                                                                                                                                 |
+| 開いた知らせ（onPending） | 対応表へ `register` してから `Runs.opened`（画面が `changed` を受けて `get` した時に引けるように）。`register` が false なら throw し、交換は通知の失敗で決着する（答えられない待ちを残さない）                                                                                                      |
+| 取消                      | Stop は経路が `Runs.close` を同期で呼び、閉じた印が残るので後の `hold` は false。窓の喪失は記録器の `interruptSender` → `closeSender`（何も預けていない回に印は残らないので、上の世代の確認が要る）。切替・quit・profile は A3 の `interruptAll`／`closeAll`。観測の読み自体は中断せず、結果を捨てる |
+| 待ち（bounded wait）      | 観測は呼び出しごとに順に読み、各読みは main の読みの時間上限を持つ。承認の待ちは交換の 30 分、許可は 60 秒の既存の値                                                                                                                                                                                 |
+| 終わりの証拠              | invoke が返った時点で呼び手の仕事は残らない（観測と `hold` は await 済み）。預けた閉包は `begin` が 1 回使って外すか、回を閉じる時に外れる                                                                                                                                                           |
+| 誤り・timeout の持ち主    | 観測の null・throw、`hold` の false は、その呼び出しを預けないだけで、送信は失敗させない。預かっていない呼び出しの `begin` は `unavailable`（許可は出ない）。旧い発行を止めるのは 3-4② の同じ旗                                                                                                      |
+| 応答の直前の profile      | 承認の 3 本の内部通信は、待ちの後にも profile を確かめ、閉じていれば閉じた結果を返す（`begin` の許可を返さない）                                                                                                                                                                                     |
+| 保存・再起動              | memory だけ。再起動の後は `begin` が `unavailable`                                                                                                                                                                                                                                                   |
+
+旗を開ける前に残るもの：旧い発行の停止と、保護の道具が交換由来の許可を必須にする分岐（3-4②）。記録が有効な時は、許可の消費の後に台帳の更新の await があり、その間に main が Stop を受けても書込みが進み得る（`agentLedgerSettle` の `dispatch` の静的な読み。実行では確かめていない）。3-4② で、交換由来の許可は「回がまだ開いているか・窓の世代」を、Native を呼ぶ直前の同期の検査に足す。
+
 DR-A3-9 の `ask_user` slot 保持を前提にする。Stop では pending Interaction が取消され、workspace／profile 切替・quit・timeout では Run が中断し pending Interaction を残す。2a の index は維持し、Release B 版に差し替える。
 
 ## 5. 影響と PR の分け方
