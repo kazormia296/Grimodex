@@ -16,6 +16,10 @@ import {
   extractPreviewText,
 } from "../mapApi";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import {
+  deleteAiBranchForHistory,
+  pushMapDeletionHistory,
+} from "../mapUndoGuard";
 import i18next from "@/lib/i18n";
 import { layoutFor, layoutForAsync, applyPinnedOverrides } from "../layouts";
 import { WorkerForceLayoutEngine } from "../layouts/forceEngine";
@@ -658,7 +662,7 @@ export function useMapNodes({
                       "redo",
                       forwardReceipt,
                     );
-                    useGlobalHistoryStore.getState().push({
+                    pushMapDeletionHistory({
                       kind: "map",
                       label: i18next.t("map.history.aiBranchDelete"),
                       async undo() {
@@ -674,8 +678,8 @@ export function useMapNodes({
                         ]);
                       },
                       async redo() {
-                        await deleteAiBranch(
-                          cap.branch.id,
+                        await deleteAiBranchForHistory(
+                          cap,
                           redoLease.acquire(),
                         );
                         redoLease.committed();

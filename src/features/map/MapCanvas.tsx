@@ -97,6 +97,12 @@ import {
   pendingAutoFocusIds,
   pendingEdgeLabelEdits,
 } from "./mapApi";
+import {
+  deleteAiBranchForHistory,
+  deleteStickyForHistory,
+  eraseAiBranchForHistory,
+  pushMapDeletionHistory,
+} from "./mapUndoGuard";
 import { AINodeDialog } from "./AINodeDialog";
 import {
   AiBranchEmptyResponseError,
@@ -498,7 +504,7 @@ export function MapCanvas() {
           tempId: trashTempId,
         });
 
-        useGlobalHistoryStore.getState().push({
+        pushMapDeletionHistory({
           kind: "map",
           label: t("map.history.stickyDelete"),
           async undo() {
@@ -521,10 +527,10 @@ export function MapCanvas() {
             ]);
           },
           async redo() {
-            await deleteSticky(cap.sticky.id);
+            await deleteStickyForHistory(cap.sticky, "stickyRedoDeleteBlocked");
             setStickies((prev) => prev.filter((s) => s.id !== cap.sticky.id));
             setPositions((prev) =>
-              prev.filter((p) => p.id !== cap.position.id),
+              prev.filter((p) => p.stickyId !== cap.sticky.id),
             );
           },
         });
@@ -762,7 +768,7 @@ export function MapCanvas() {
         const cap = snapshot;
         const undoLease = createMapHistoryWriteLease("undo", forwardReceipt);
         const redoLease = createMapHistoryWriteLease("redo", forwardReceipt);
-        useGlobalHistoryStore.getState().push({
+        pushMapDeletionHistory({
           kind: "map",
           label: t("map.history.aiBranchBulkDelete"),
           async undo() {
@@ -780,17 +786,22 @@ export function MapCanvas() {
             }
           },
           async redo() {
-            await eraseAiBranchSnapshot(cap, redoLease.acquire());
+            const reStickyIds = await eraseAiBranchForHistory(
+              cap,
+              redoLease.acquire(),
+              "stickyRedoDeleteBlocked",
+            );
             redoLease.committed();
-            const reStickyIds = new Set(cap.stickies.map((s) => s.id));
-            const rePosIds = new Set([
-              cap.branchPosition.id,
-              ...cap.stickyPositions.map((p) => p.id),
-            ]);
             const reEdgeIds = new Set(cap.edges.map((e) => e.id));
             setAiBranches((prev) => prev.filter((b) => b.id !== cap.branch.id));
             setStickies((prev) => prev.filter((s) => !reStickyIds.has(s.id)));
-            setPositions((prev) => prev.filter((p) => !rePosIds.has(p.id)));
+            setPositions((prev) =>
+              prev.filter(
+                (p) =>
+                  p.id !== cap.branchPosition.id &&
+                  !reStickyIds.has(p.stickyId ?? ""),
+              ),
+            );
             if (reEdgeIds.size > 0) {
               setUserEdges((prev) => prev.filter((e) => !reEdgeIds.has(e.id)));
             }
@@ -1010,7 +1021,7 @@ export function MapCanvas() {
               "redo",
               forwardReceipt,
             );
-            useGlobalHistoryStore.getState().push({
+            pushMapDeletionHistory({
               kind: "map",
               label: t("map.history.aiBranchDelete"),
               async undo() {
@@ -1028,7 +1039,7 @@ export function MapCanvas() {
                 }
               },
               async redo() {
-                await deleteAiBranch(cap.branch.id, redoLease.acquire());
+                await deleteAiBranchForHistory(cap, redoLease.acquire());
                 redoLease.committed();
                 setAiBranches((prev) =>
                   prev.filter((b) => b.id !== cap.branch.id),
@@ -1396,16 +1407,19 @@ export function MapCanvas() {
           position: { ...sticky.position },
           boardId,
         };
-        useGlobalHistoryStore.getState().push({
+        pushMapDeletionHistory({
           kind: "map",
           label: t("map.history.stickyCreate"),
           async undo() {
-            await deleteSticky(captured.sticky.id);
+            await deleteStickyForHistory(
+              captured.sticky,
+              "stickyCreateBlocked",
+            );
             setStickies((prev) =>
               prev.filter((s) => s.id !== captured.sticky.id),
             );
             setPositions((prev) =>
-              prev.filter((p) => p.id !== captured.position.id),
+              prev.filter((p) => p.stickyId !== captured.sticky.id),
             );
           },
           async redo() {
@@ -1501,12 +1515,15 @@ export function MapCanvas() {
           sourcePosId: sourcePos.id,
           boardId,
         };
-        useGlobalHistoryStore.getState().push({
+        pushMapDeletionHistory({
           kind: "map",
           label: t("map.history.branchStickyCreate"),
           async undo() {
-            await deleteUserEdge(captured.edge.id);
-            await deleteSticky(captured.sticky.id);
+            await deleteStickyForHistory(
+              captured.sticky,
+              "stickyCreateBlocked",
+              captured.edge,
+            );
             setUserEdges((prev) =>
               prev.filter((u) => u.id !== captured.edge.id),
             );
@@ -1514,7 +1531,7 @@ export function MapCanvas() {
               prev.filter((s) => s.id !== captured.sticky.id),
             );
             setPositions((prev) =>
-              prev.filter((p) => p.id !== captured.position.id),
+              prev.filter((p) => p.stickyId !== captured.sticky.id),
             );
           },
           async redo() {
@@ -1747,25 +1764,27 @@ export function MapCanvas() {
               "redo",
               result.writeReceipt,
             );
-            const stickyIds = cap.stickies.map((s) => s.id);
-            const posIds = cap.stickyPositions
-              .map((p) => p.id)
-              .concat(cap.branchPosition.id);
             const edgeIds = cap.edges.map((e) => e.id);
-            useGlobalHistoryStore.getState().push({
+            pushMapDeletionHistory({
               kind: "map",
               label: t("map.history.aiBranchGenerate"),
               async undo() {
-                await eraseAiBranchSnapshot(cap, undoLease.acquire());
+                const stickyIds = await eraseAiBranchForHistory(
+                  cap,
+                  undoLease.acquire(),
+                  "aiBranchUndoBlocked",
+                );
                 undoLease.committed();
                 setAiBranches((prev) =>
                   prev.filter((b) => b.id !== cap.branch.id),
                 );
-                setStickies((prev) =>
-                  prev.filter((s) => !stickyIds.includes(s.id)),
-                );
+                setStickies((prev) => prev.filter((s) => !stickyIds.has(s.id)));
                 setPositions((prev) =>
-                  prev.filter((p) => !posIds.includes(p.id)),
+                  prev.filter(
+                    (p) =>
+                      p.id !== cap.branchPosition.id &&
+                      !stickyIds.has(p.stickyId ?? ""),
+                  ),
                 );
                 setUserEdges((prev) =>
                   prev.filter((e) => !edgeIds.includes(e.id)),

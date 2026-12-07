@@ -4614,6 +4614,75 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     }
   });
 
+  it.each(["undo", "redo"])(
+    "Map branch erase %s validates expectations before Native",
+    async (origin) => {
+      const mapWriteBundle = vi.fn().mockResolvedValue("{}");
+      const { backend } = fakeBackend({
+        mapWriteBundle: mapWriteBundle as never,
+      });
+      const base = {
+        kind: "erase-ai-branch",
+        origin,
+        requestId: "request",
+        sessionId: "session",
+        eventUid: "event",
+        projectId: "project",
+        branchId: "branch",
+        originalTransactionId: "transaction",
+        undoJournalId: "journal",
+        spanIds: [],
+        stickyPositionIds: [],
+        stickyIds: [],
+      };
+      const dispatch = (expected: object) =>
+        dispatchInvoke(
+          "map_write_bundle",
+          { payload: { ...base, ...expected } },
+          { backend, shell: {} },
+        );
+      await expect(dispatch({ stickies: [] })).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringContaining("version conflict"),
+      });
+      await expect(
+        dispatch({
+          stickies: [{ id: "sticky", title: null, body: 42 }],
+          edges: [],
+        }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringContaining("body"),
+      });
+      await expect(
+        dispatch({
+          stickies: [],
+          edges: [
+            {
+              id: "edge",
+              fromPositionId: "from",
+              toPositionId: "to",
+              forwardLabel: null,
+            },
+          ],
+        }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringContaining("backwardLabel"),
+      });
+      expect(mapWriteBundle).not.toHaveBeenCalled();
+      await expect(dispatch({ stickies: [], edges: [] })).resolves.toEqual({
+        ok: true,
+        value: {},
+      });
+      expect(mapWriteBundle).toHaveBeenCalledExactlyOnceWith({
+        ...base,
+        stickies: [],
+        edges: [],
+      });
+    },
+  );
+
   it("scan_staging_project_publish は exact import-apply authority を要求する", async () => {
     const scanStagingProjectPublish = vi
       .fn()

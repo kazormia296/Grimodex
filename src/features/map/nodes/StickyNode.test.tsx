@@ -7,6 +7,7 @@ import {
   _resetQuiescenceParticipantsForTests,
   collectQuiescenceParticipantRecovery,
   flushQuiescenceParticipants,
+  flushQuiescenceParticipantsForScopes,
 } from "@/application/lifecycle/quiescenceParticipants";
 import {
   _resetQuiescenceLeasesForTests,
@@ -313,6 +314,31 @@ describe("StickyNode — 編集モード", () => {
     await vi.waitFor(() =>
       expect(screen.queryByTestId("tiptap-editor")).toBeNull(),
     );
+  });
+
+  it("自身の scope を flush したときだけ下書きを保存する", async () => {
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(<StickyNode {...makeProps({ onUpdate })} />);
+    fireEvent.dblClick(screen.getByTestId("sticky-paper"));
+    const scope = { kind: "map-sticky", entityId: "test-1" };
+    expect(screen.getByTestId("tiptap-editor")).toBeInTheDocument();
+    const json = {
+      type: "doc",
+      content: [
+        { type: "paragraph", content: [{ type: "text", text: "draft" }] },
+      ],
+    };
+    act(() => tiptapMock.onUpdate?.({ editor: { getJSON: () => json } }));
+    await flushQuiescenceParticipantsForScopes([
+      { ...scope, entityId: "other" },
+    ]);
+    expect(onUpdate).not.toHaveBeenCalled();
+    await flushQuiescenceParticipantsForScopes([scope]);
+    expect(onUpdate).toHaveBeenCalledExactlyOnceWith({
+      body: JSON.stringify(json),
+      previewText: "preview text",
+    });
+    expect(screen.getByTestId("tiptap-editor")).toBeInTheDocument();
   });
 
   it("lease取得後は編集開始を拒否し、解放後に再開できる", () => {

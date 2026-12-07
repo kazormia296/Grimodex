@@ -4,10 +4,10 @@
 //! transmit SQL. This module owns the fixed table set, FK-safe ordering,
 //! transaction boundaries, and project/board ownership checks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, OptionalExtension, Transaction};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 
 use super::Database;
@@ -168,12 +168,12 @@ pub struct MapWritePayload {
     pub board: Option<MapBoardRow>,
     pub branch: Option<MapAiBranchRow>,
     pub branch_position: Option<MapNodePositionRow>,
-    #[serde(default)]
-    pub stickies: Vec<MapStickyRow>,
+    #[serde(default, serialize_with = "serialize_map_rows")]
+    pub stickies: Option<Vec<MapStickyRow>>,
     #[serde(default)]
     pub positions: Vec<MapNodePositionRow>,
-    #[serde(default)]
-    pub edges: Vec<MapEdgeRow>,
+    #[serde(default, serialize_with = "serialize_map_rows")]
+    pub edges: Option<Vec<MapEdgeRow>>,
     #[serde(default)]
     pub frames: Vec<MapFrameRow>,
     #[serde(default)]
@@ -207,6 +207,14 @@ pub struct MapWritePayload {
     pub label: Option<String>,
     #[serde(default)]
     pub reuse_existing_relation: bool,
+}
+
+// Preserve fingerprints of existing writes while distinguishing omitted expectations from [].
+fn serialize_map_rows<S: Serializer, T: Serialize>(
+    rows: &Option<Vec<T>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    rows.as_deref().unwrap_or_default().serialize(serializer)
 }
 
 fn default_map_write_origin() -> NarrativeChangeOrigin {
@@ -630,21 +638,21 @@ fn create_board_bundle(tx: &Transaction<'_>, payload: &MapWritePayload) -> anyho
         &board.id,
         MapGraphRows {
             branches: &[],
-            stickies: &payload.stickies,
+            stickies: payload.stickies.as_deref().unwrap_or_default(),
             positions: &payload.positions,
-            edges: &payload.edges,
+            edges: payload.edges.as_deref().unwrap_or_default(),
             frames: &payload.frames,
             spans: &[],
         },
     )?;
     insert_board(tx, board)?;
-    for row in &payload.stickies {
+    for row in payload.stickies.as_deref().unwrap_or_default() {
         insert_sticky(tx, row, false)?;
     }
     for row in &payload.positions {
         insert_position(tx, row, false)?;
     }
-    for row in &payload.edges {
+    for row in payload.edges.as_deref().unwrap_or_default() {
         insert_edge(tx, row, false)?;
     }
     for row in &payload.frames {
@@ -677,9 +685,9 @@ fn create_or_restore_ai_branch(
         &branch.board_id,
         MapGraphRows {
             branches: std::slice::from_ref(branch),
-            stickies: &payload.stickies,
+            stickies: payload.stickies.as_deref().unwrap_or_default(),
             positions: &positions,
-            edges: &payload.edges,
+            edges: payload.edges.as_deref().unwrap_or_default(),
             frames: &[],
             spans: &payload.spans,
         },
@@ -687,11 +695,11 @@ fn create_or_restore_ai_branch(
 
     insert_branch(tx, branch, restore)?;
     insert_position(tx, branch_position, restore)?;
-    for row in &payload.stickies {
+    for row in payload.stickies.as_deref().unwrap_or_default() {
         insert_sticky(tx, row, restore)?;
     }
     if restore {
-        for row in &payload.stickies {
+        for row in payload.stickies.as_deref().unwrap_or_default() {
             tx.execute(
                 "UPDATE map_stickies SET ai_branch_id = ?1
                   WHERE id = ?2 AND board_id = ?3",
@@ -702,7 +710,7 @@ fn create_or_restore_ai_branch(
     for row in &payload.positions {
         insert_position(tx, row, restore)?;
     }
-    for row in &payload.edges {
+    for row in payload.edges.as_deref().unwrap_or_default() {
         insert_edge(tx, row, restore)?;
     }
     for row in &payload.spans {
@@ -870,6 +878,97 @@ fn promote_sticky(tx: &Transaction<'_>, payload: &MapWritePayload) -> anyhow::Re
     Ok(())
 }
 
+fn check_ai_branch_erase(
+    tx: &Transaction<'_>,
+    payload: &MapWritePayload,
+    board_id: &str,
+    branch_id: &str,
+) -> anyhow::Result<()> {
+    let (expected_stickies, expected_edges) = payload
+        .stickies
+        .as_deref()
+        .zip(payload.edges.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("version conflict: missing Map erase expectations"))?;
+    let expected_stickies: HashMap<_, _> = expected_stickies
+        .iter()
+        .map(|sticky| (sticky.id.as_str(), (&sticky.title, &sticky.body)))
+        .collect();
+    let mut statement = tx.prepare(
+        "SELECT id, title, body FROM map_stickies
+          WHERE board_id = ?1 AND ai_branch_id = ?2 AND (
+            id IN (SELECT value FROM json_each(?3))
+            OR id IN (SELECT sticky_id FROM map_node_positions
+                       WHERE board_id = ?1 AND id IN (SELECT value FROM json_each(?4)))
+          )",
+    )?;
+    let rows = statement.query_map(
+        params![
+            board_id,
+            branch_id,
+            serde_json::to_string(&payload.sticky_ids)?,
+            serde_json::to_string(&payload.sticky_position_ids)?,
+        ],
+        |row| Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut live_sticky_ids = Vec::new();
+    for row in rows {
+        let (id, title, body) = row?;
+        if expected_stickies.get(id.as_str()) != Some(&(&title, &body)) {
+            anyhow::bail!("version conflict: Map sticky changed before erase");
+        }
+        live_sticky_ids.push(id);
+    }
+    let mut statement = tx.prepare(
+        "SELECT id FROM map_node_positions
+          WHERE sticky_id IN (SELECT value FROM json_each(?1))
+             OR ai_branch_id = ?2",
+    )?;
+    let live_positions = statement
+        .query_map(
+            params![serde_json::to_string(&live_sticky_ids)?, branch_id],
+            |row| row.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+
+    let mut statement = tx.prepare(
+        "SELECT id, from_position_id, to_position_id, forward_label, backward_label
+           FROM map_edges
+          WHERE from_position_id IN (SELECT value FROM json_each(?1))
+             OR to_position_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let live_edges = statement
+        .query_map([serde_json::to_string(&live_positions)?], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let expected_edges: HashSet<_> = expected_edges
+        .iter()
+        .filter(|edge| {
+            live_positions.contains(&edge.from_position_id)
+                || live_positions.contains(&edge.to_position_id)
+        })
+        .map(|edge| {
+            (
+                edge.id.clone(),
+                edge.from_position_id.clone(),
+                edge.to_position_id.clone(),
+                edge.forward_label.clone(),
+                edge.backward_label.clone(),
+            )
+        })
+        .collect();
+    if live_edges != expected_edges {
+        anyhow::bail!("version conflict: Map connections changed before erase");
+    }
+    Ok(())
+}
+
 fn erase_ai_branch(tx: &Transaction<'_>, payload: &MapWritePayload) -> anyhow::Result<()> {
     let project_id = required(&payload.project_id, "projectId")?;
     let branch_id = required(&payload.branch_id, "branchId")?;
@@ -884,6 +983,12 @@ fn erase_ai_branch(tx: &Transaction<'_>, payload: &MapWritePayload) -> anyhow::R
         )
         .optional()?
         .ok_or_else(|| anyhow::anyhow!("AI branch is outside project"))?;
+    if matches!(
+        payload.origin,
+        NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
+    ) {
+        check_ai_branch_erase(tx, payload, &board_id, branch_id)?;
+    }
     for id in &payload.span_ids {
         tx.execute(
             "DELETE FROM authorship_spans
@@ -1549,6 +1654,15 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
     require_non_empty(&payload.session_id, "sessionId")?;
     require_non_empty(&payload.event_uid, "eventUid")?;
     validate_map_write_lineage(&payload)?;
+    if payload.kind == "erase-ai-branch"
+        && matches!(
+            payload.origin,
+            NarrativeChangeOrigin::Undo | NarrativeChangeOrigin::Redo
+        )
+        && (payload.stickies.is_none() || payload.edges.is_none())
+    {
+        anyhow::bail!("version conflict: missing Map erase expectations");
+    }
     let project_id = required(&payload.project_id, "projectId")?.to_string();
     let mut fingerprint_payload = payload.clone();
     fingerprint_payload.session_id.clear();
@@ -1765,9 +1879,9 @@ mod tests {
             board: None,
             branch: None,
             branch_position: None,
-            stickies: vec![],
+            stickies: None,
             positions: vec![],
-            edges: vec![],
+            edges: None,
             frames: vec![],
             spans: vec![],
             parent_id: None,
@@ -2229,6 +2343,165 @@ mod tests {
     }
 
     #[test]
+    fn ai_branch_replay_erase_refuses_missing_or_drifted_expectations_before_any_delete() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO map_ai_branches
+                   (id, board_id, prompt, seed_node_ids, created_at, updated_at)
+                 VALUES ('branch-erase', 'board-1', 'Prompt', '[]', 'before', 'before');
+                 UPDATE map_stickies SET ai_branch_id = 'branch-erase' WHERE id = 'sticky-1';
+                 INSERT INTO map_node_positions
+                   (id, board_id, node_ref_type, ai_branch_id, x, y, created_at, updated_at)
+                 VALUES ('branch-pos', 'board-1', 'ai_branch', 'branch-erase', 0, 0, 'before', 'before');
+                 INSERT INTO map_edges (id, board_id, from_position_id, to_position_id, forward_label)
+                 VALUES ('erase-edge', 'board-1', 'branch-pos', 'position-1', 'live label');
+                 INSERT INTO authorship_spans (id, sticky_id, from_pos, to_pos, source)
+                 VALUES ('span-1', 'sticky-1', 0, 1, 'human');",
+            )?;
+            let live_sticky = MapStickyRow {
+                id: "sticky-1".into(),
+                board_id: "board-1".into(),
+                title: Some("Idea".into()),
+                body: "{}".into(),
+                preview_text: None,
+                palette_id: "post-it-playful".into(),
+                color_slot: 0,
+                ai_branch_id: Some("branch-erase".into()),
+                ai_derived: 0,
+                source_chat_message_id: None,
+                created_at: "before".into(),
+                updated_at: "before".into(),
+            };
+            let live_edge = MapEdgeRow {
+                id: "erase-edge".into(),
+                board_id: "board-1".into(),
+                from_position_id: "branch-pos".into(),
+                to_position_id: "position-1".into(),
+                forward_label: Some("live label".into()),
+                backward_label: None,
+                labels: "[]".into(),
+                style: "solid".into(),
+                color: "#000000".into(),
+                direction: "none".into(),
+                created_at: "before".into(),
+                updated_at: "before".into(),
+            };
+            let tables = [
+                "map_ai_branches", "map_stickies", "map_node_positions", "map_edges", "authorship_spans",
+            ];
+            for origin in ["undo", "redo"] {
+                for change in ["missing", "title", "body", "missing edge", "label", "changed endpoint", "none"] {
+                    let mut sticky = live_sticky.clone();
+                    let mut edge = live_edge.clone();
+                    match change {
+                        "title" => sticky.title = None,
+                        "body" => sticky.body.push(' '),
+                        "label" => edge.forward_label = None,
+                        "changed endpoint" => edge.from_position_id = "position-1".into(),
+                        _ => {}
+                    }
+                    let mut payload: MapWritePayload = serde_json::from_value(json!({
+                        "kind": "erase-ai-branch",
+                        "requestId": "req-erase",
+                        "sessionId": "session-map",
+                        "eventUid": "event-erase",
+                        "origin": origin,
+                        "projectId": "p1",
+                        "branchId": "branch-erase",
+                        "spanIds": ["span-1"],
+                        "stickyPositionIds": ["position-1"],
+                        "stickyIds": ["sticky-1"],
+                    }))?;
+                    if change != "missing" {
+                        payload.stickies = Some(vec![sticky]);
+                        payload.edges = Some(if change == "missing edge" { vec![] } else { vec![edge] });
+                    }
+                    let tx = conn.unchecked_transaction()?;
+                    let snapshot = || -> anyhow::Result<Vec<_>> {
+                        tables.iter().map(|table| {
+                            Database::execute_with_conn(&tx, &format!("SELECT * FROM {table} ORDER BY id"), &[], "all")
+                        }).collect()
+                    };
+                    let before = snapshot()?;
+                    if change == "none" {
+                        erase_ai_branch(&tx, &payload)?;
+                        continue;
+                    }
+                    let err = erase_ai_branch(&tx, &payload).expect_err(change);
+                    assert!(err.to_string().contains("version conflict"), "{origin} {change}: {err}");
+                    assert_eq!(snapshot()?, before, "{origin} {change}");
+                }
+            }
+            Ok(())
+        })
+        .expect("verify replay erase guard");
+    }
+
+    #[test]
+    fn ai_branch_replay_checks_branch_edges_even_if_the_captured_stickies_are_gone() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO map_ai_branches (id, board_id, prompt, seed_node_ids)
+                 VALUES ('branch-erase', 'board-1', 'Prompt', '[]');
+                 INSERT INTO map_node_positions
+                   (id, board_id, node_ref_type, ai_branch_id, x, y)
+                 VALUES ('branch-pos', 'board-1', 'ai_branch', 'branch-erase', 0, 0);
+                 INSERT INTO map_edges (id, board_id, from_position_id, to_position_id, forward_label)
+                 VALUES ('branch-edge', 'board-1', 'position-1', 'branch-pos', 'New label');",
+            )?;
+            for origin in ["undo", "redo"] {
+                let mut payload: MapWritePayload = serde_json::from_value(json!({
+                    "kind": "erase-ai-branch",
+                    "requestId": "req-erase",
+                    "sessionId": "session-map",
+                    "eventUid": "event-erase",
+                    "origin": origin,
+                    "projectId": "p1",
+                    "branchId": "branch-erase",
+                    "stickyIds": ["already-gone"],
+                    "stickies": [],
+                    "edges": [],
+                }))?;
+                let tx = conn.unchecked_transaction()?;
+                let snapshot = || -> anyhow::Result<Vec<_>> {
+                    ["map_ai_branches", "map_node_positions", "map_edges", "map_stickies"]
+                        .iter()
+                        .map(|table| {
+                            Database::execute_with_conn(
+                                &tx,
+                                &format!("SELECT * FROM {table} ORDER BY id"),
+                                &[],
+                                "all",
+                            )
+                        })
+                        .collect()
+                };
+                let before = snapshot()?;
+                let error = erase_ai_branch(&tx, &payload).expect_err("unexpected branch edge");
+                assert!(error.to_string().contains("version conflict"));
+                assert_eq!(snapshot()?, before);
+
+                payload.sticky_ids.clear();
+                let error = erase_ai_branch(&tx, &payload).expect_err("branch-only edge changed");
+                assert!(error.to_string().contains("version conflict"));
+                assert_eq!(snapshot()?, before);
+
+                payload.origin = NarrativeChangeOrigin::Human;
+                erase_ai_branch(&tx, &payload)?;
+                let after = snapshot()?;
+                assert!(after[0].is_empty());
+                assert_eq!(after[1].len(), 1);
+                assert!(after[2].is_empty());
+                assert_eq!(after[3], before[3]);
+            }
+            Ok(())
+        })
+        .expect("verify branch edge guard");
+    }
+
+    #[test]
     fn ai_branch_delete_undo_redo_preserves_lineage_and_deduplicates_retry() {
         let db = fixture();
         db.with_conn(|conn| {
@@ -2323,6 +2596,8 @@ mod tests {
             "undoJournalId": undo_journal_id.clone(),
             "projectId": "p1",
             "branchId": "branch-history",
+            "stickies": [],
+            "edges": [],
             "spanIds": [],
             "stickyPositionIds": [],
             "stickyIds": []

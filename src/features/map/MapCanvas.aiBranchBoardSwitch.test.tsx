@@ -2,7 +2,14 @@
 //
 // AI Branch の確認中に board を切り替えたときの保存先と画面反映を確認する。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ReactFlowProvider } from "@xyflow/react";
 import { toast } from "sonner";
@@ -13,6 +20,7 @@ import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import type { Project } from "@/features/project/api";
 import i18next from "@/lib/i18n";
+import * as mapNodes from "./hooks/useMapNodes";
 import { useMapStore } from "./mapStore";
 
 const h = vi.hoisted(() => ({
@@ -26,6 +34,16 @@ const h = vi.hoisted(() => ({
   createAiBranch: vi.fn(),
   getAiBranchSnapshot: vi.fn(),
   runAiBranchGeneration: vi.fn(),
+  createSticky: vi.fn(),
+  createUserEdge: vi.fn(),
+  deleteSticky: vi.fn(),
+  deleteAiBranch: vi.fn(),
+  getSticky: vi.fn(),
+  eraseAiBranchSnapshot: vi.fn(),
+  restoreAiBranchSnapshot: vi.fn(),
+  deleteStickyForHistory: vi.fn(),
+  eraseAiBranchForHistory: vi.fn(),
+  deleteAiBranchForHistory: vi.fn(),
 }));
 
 vi.mock("@/features/project/projectStore", async (orig) => ({
@@ -66,8 +84,22 @@ vi.mock("./mapApi", async (orig) => ({
     return h.aiBranches.get(id) ?? [];
   }),
   createAiBranch: h.createAiBranch,
+  createSticky: h.createSticky,
+  createUserEdge: h.createUserEdge,
+  deleteSticky: h.deleteSticky,
+  deleteAiBranch: h.deleteAiBranch,
+  getSticky: h.getSticky,
   getAiBranchSnapshot: h.getAiBranchSnapshot,
+  eraseAiBranchSnapshot: h.eraseAiBranchSnapshot,
+  restoreAiBranchSnapshot: h.restoreAiBranchSnapshot,
   updateMapBoardSettings: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock("./mapUndoGuard", async (orig) => ({
+  ...(await orig<typeof import("./mapUndoGuard")>()),
+  deleteStickyForHistory: h.deleteStickyForHistory,
+  eraseAiBranchForHistory: h.eraseAiBranchForHistory,
+  deleteAiBranchForHistory: h.deleteAiBranchForHistory,
 }));
 
 import { MapCanvas } from "./MapCanvas";
@@ -246,6 +278,245 @@ afterEach(() => {
   vi.restoreAllMocks();
   setCurrentWorkspaceIdentity(null);
 });
+
+describe("MapCanvas sticky history guard routing", () => {
+  function openNodeMenu(id: string) {
+    const node = document.querySelector(`.react-flow__node[data-id="${id}"]`);
+    expect(node).not.toBeNull();
+    fireEvent.contextMenu(node!);
+  }
+
+  const cases = [
+    ["stickyCreate", "undo", "stickyCreateBlocked"],
+    ["branchStickyCreate", "undo", "stickyCreateBlocked"],
+    ["stickyDelete", "redo", "stickyRedoDeleteBlocked"],
+    ["aiBranchGenerate", "undo", "aiBranchUndoBlocked"],
+    ["aiBranchBulkDelete", "redo", "stickyRedoDeleteBlocked"],
+  ] as const;
+  it.each(
+    cases.flatMap((testCase) =>
+      (["refused", "erased"] as const).map(
+        (outcome) => [...testCase, outcome] as const,
+      ),
+    ),
+  )(
+    "%s calls the %s guard before changing the canvas (%s, %s)",
+    async (operation, replay, notice, outcome) => {
+      const nodes = vi.spyOn(mapNodes, "useMapNodes");
+      const positionIds = () =>
+        nodes.mock.lastCall![0].positions.map((row) => row.id);
+      const id = operation === "stickyDelete" ? "sa" : "sticky-new";
+      const stickyRow = sticky("board-a", id, "STICKY");
+      const stickyPosition = position("board-a", "sticky", id);
+      h.createSticky.mockResolvedValue({
+        sticky: stickyRow,
+        position: stickyPosition,
+      });
+      h.getSticky.mockResolvedValue(stickyRow);
+      h.deleteSticky.mockClear().mockResolvedValue(undefined);
+      const edge = {
+        id: "edge-new",
+        fromPositionId: "pos-sa",
+        toPositionId: stickyPosition.id,
+      };
+      h.createUserEdge.mockResolvedValue(edge);
+      const receipt = {
+        maintenanceTransactionId: "tx",
+        undoJournalId: "journal",
+      };
+      const result = { ...newBranchResult("board-a"), writeReceipt: receipt };
+      const snapshot = {
+        branch: result.branch,
+        branchPosition: result.positions[0],
+        stickies: result.stickies,
+        stickyPositions: [result.positions[1]],
+        edges: [],
+        spans: [],
+      };
+      const conflict = new Error("version conflict");
+      h.deleteStickyForHistory.mockReset();
+      h.eraseAiBranchForHistory.mockReset();
+      if (outcome === "refused") {
+        h.deleteStickyForHistory.mockRejectedValue(conflict);
+        h.eraseAiBranchForHistory.mockRejectedValue(conflict);
+      } else {
+        h.deleteStickyForHistory.mockResolvedValue(undefined);
+        h.eraseAiBranchForHistory.mockResolvedValue(new Set([id]));
+      }
+      h.eraseAiBranchSnapshot.mockClear().mockResolvedValue(receipt);
+      h.restoreAiBranchSnapshot.mockResolvedValue(receipt);
+      if (
+        operation === "aiBranchGenerate" ||
+        operation === "aiBranchBulkDelete"
+      ) {
+        h.getAiBranchSnapshot.mockResolvedValue(snapshot);
+        h.runAiBranchGeneration.mockResolvedValue([
+          { title: "NEW-STICKY", body: "{}" },
+        ]);
+        h.createAiBranch.mockResolvedValue(result);
+      }
+      if (operation === "aiBranchBulkDelete") {
+        h.aiBranches.set("board-a", [result.branch]);
+        h.positions.get("board-a")!.push(...result.positions);
+        h.stickies.get("board-a")!.push(...result.stickies);
+      }
+      const user = await renderOnBoardA();
+      if (operation === "stickyCreate") {
+        await user.click(
+          screen.getByRole("button", {
+            name: i18next.t("map.palette.addSticky"),
+          }),
+        );
+      } else if (operation === "branchStickyCreate") {
+        openNodeMenu("sticky:sa");
+        await user.click(
+          await screen.findByRole("menuitem", {
+            name: i18next.t("map.menu.branchFromHere"),
+          }),
+        );
+      } else if (operation === "stickyDelete") {
+        openNodeMenu("sticky:sa");
+        await user.click(
+          await screen.findByRole("menuitem", {
+            name: i18next.t("common.delete"),
+          }),
+        );
+      } else if (operation === "aiBranchGenerate") {
+        await openDialogAndType(user);
+        await user.click(screen.getByRole("button", { name: "生成" }));
+      } else {
+        openNodeMenu("ai_branch:branch-new");
+        await user.click(
+          await screen.findByRole("menuitem", {
+            name: i18next.t("map.menu.deleteWithDerived"),
+          }),
+        );
+        await user.click(
+          await screen.findByRole("button", {
+            name: i18next.t("common.delete"),
+          }),
+        );
+      }
+      await waitFor(() =>
+        expect(useGlobalHistoryStore.getState().past.at(-1)?.label).toBe(
+          i18next.t(`map.history.${operation}`),
+        ),
+      );
+      if (replay === "redo")
+        await act(() => useGlobalHistoryStore.getState().undo());
+
+      const before = renderedNodeIds();
+      const positionsBefore = positionIds();
+      const branchResult =
+        operation === "aiBranchGenerate" || operation === "aiBranchBulkDelete";
+      expect(before).toContain(`sticky:${id}`);
+      expect(positionsBefore).toContain(stickyPosition.id);
+      await act(() => useGlobalHistoryStore.getState()[replay]());
+      const removedNodes = new Set([
+        `sticky:${id}`,
+        ...(branchResult ? ["ai_branch:branch-new"] : []),
+      ]);
+      const removedPositions = new Set([
+        stickyPosition.id,
+        ...(branchResult ? [snapshot.branchPosition.id] : []),
+      ]);
+      expect(renderedNodeIds()).toEqual(
+        outcome === "erased"
+          ? before.filter((node) => !removedNodes.has(node))
+          : before,
+      );
+      expect(positionIds()).toEqual(
+        outcome === "erased"
+          ? positionsBefore.filter((pos) => !removedPositions.has(pos))
+          : positionsBefore,
+      );
+      if (
+        operation === "aiBranchGenerate" ||
+        operation === "aiBranchBulkDelete"
+      ) {
+        expect(h.eraseAiBranchForHistory).toHaveBeenCalledExactlyOnceWith(
+          snapshot,
+          expect.objectContaining({ origin: replay }),
+          notice,
+        );
+        expect(h.eraseAiBranchSnapshot).toHaveBeenCalledTimes(
+          operation === "aiBranchBulkDelete" ? 1 : 0,
+        );
+      } else {
+        expect(h.deleteStickyForHistory).toHaveBeenCalledExactlyOnceWith(
+          stickyRow,
+          notice,
+          ...(operation === "branchStickyCreate" ? [edge] : []),
+        );
+        expect(h.deleteSticky).toHaveBeenCalledTimes(
+          operation === "stickyDelete" ? 1 : 0,
+        );
+      }
+    },
+  );
+});
+
+it.each(["Delete キー", "× ボタン"])(
+  "%s から枝だけを削除し、やり直すと線のガードを呼ぶ",
+  async (entry) => {
+    const result = newBranchResult("board-a");
+    const snapshot = {
+      branch: result.branch,
+      branchPosition: result.positions[0],
+      stickies: result.stickies,
+      stickyPositions: [result.positions[1]],
+      edges: [],
+      spans: [],
+    };
+    const receipt = {
+      maintenanceTransactionId: "tx",
+      undoJournalId: "journal",
+    };
+    h.aiBranches.set("board-a", [result.branch]);
+    h.stickies.get("board-a")!.push(...result.stickies);
+    h.positions.get("board-a")!.push(...result.positions);
+    h.getAiBranchSnapshot.mockResolvedValue(snapshot);
+    h.deleteAiBranch.mockClear().mockResolvedValue(receipt);
+    h.restoreAiBranchSnapshot.mockClear().mockResolvedValue(receipt);
+    h.deleteAiBranchForHistory.mockClear().mockResolvedValue(undefined);
+
+    const user = await renderOnBoardA();
+    const node = await waitFor(() => {
+      const branchNode = document.querySelector(
+        '[data-id="ai_branch:branch-new"]',
+      );
+      expect(branchNode).not.toBeNull();
+      return branchNode!;
+    });
+    if (entry === "Delete キー") {
+      fireEvent.keyDown(node, { key: "Enter" });
+      fireEvent.keyDown(node, { key: "Delete" });
+    } else {
+      await user.hover(screen.getByText(PROMPT));
+      fireEvent.click(
+        await screen.findByTitle(i18next.t("map.tooltip.deleteAiBranch")),
+      );
+    }
+    await waitFor(() =>
+      expect(renderedNodeIds()).not.toContain("ai_branch:branch-new"),
+    );
+    expect(h.deleteAiBranch).toHaveBeenCalledExactlyOnceWith(result.branch.id);
+    expect(useGlobalHistoryStore.getState().past.at(-1)?.label).toBe(
+      i18next.t("map.history.aiBranchDelete"),
+    );
+
+    await act(() => useGlobalHistoryStore.getState().undo());
+    expect(renderedNodeIds()).toContain("ai_branch:branch-new");
+    await act(() => useGlobalHistoryStore.getState().redo());
+    expect(h.deleteAiBranchForHistory).toHaveBeenCalledExactlyOnceWith(
+      snapshot,
+      expect.objectContaining({ origin: "redo" }),
+    );
+    expect(h.deleteAiBranch).toHaveBeenCalledOnce();
+    expect(renderedNodeIds()).not.toContain("ai_branch:branch-new");
+    expect(renderedNodeIds()).toContain("sticky:sticky-new");
+  },
+);
 
 describe("MapCanvas AI Branch — 確認中の board 切替", () => {
   it("生成中に board を切り替えても元 board に保存し、切替後の画面と履歴には反映しない", async () => {

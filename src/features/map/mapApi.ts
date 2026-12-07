@@ -56,7 +56,7 @@ import {
  * が、現状は全 op を逐次記録する (チェーン健全性のみ担保、UI 影響は無視できる
  * 程度を想定)。
  */
-function recordMapEvent(
+export function recordMapEvent(
   opType: string,
   entityId: string | null,
   payload: Record<string, unknown>,
@@ -1340,6 +1340,7 @@ export async function restoreAiBranchSnapshot(
 export async function eraseAiBranchSnapshot(
   snapshot: AiBranchSnapshot,
   context: CanonicalWriteContext = createMapWriteContext(),
+  expected?: Pick<AiBranchSnapshot, "stickies" | "edges">,
 ): Promise<CanonicalWriteReceipt> {
   // mapAiBranches deletion cascades to: branch position (ai_branch_id cascade),
   // and edges from that position (position cascade). Stickies' aiBranchId is
@@ -1359,6 +1360,7 @@ export async function eraseAiBranchSnapshot(
       spanIds,
       stickyPositionIds: stickyPosIds,
       stickyIds,
+      ...expected,
     },
   });
 }
