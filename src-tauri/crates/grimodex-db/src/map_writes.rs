@@ -479,7 +479,12 @@ fn insert_edge(tx: &Transaction<'_>, row: &MapEdgeRow) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn restore_edge(tx: &Transaction<'_>, board_id: &str, row: &MapEdgeRow) -> anyhow::Result<()> {
+fn restore_edge(
+    tx: &Transaction<'_>,
+    board_id: &str,
+    restored: &HashSet<&str>,
+    row: &MapEdgeRow,
+) -> anyhow::Result<()> {
     ensure_row_board(&row.board_id, board_id, "edge")?;
     let mut missing_endpoint = false;
     for position_id in [&row.from_position_id, &row.to_position_id] {
@@ -497,6 +502,12 @@ fn restore_edge(tx: &Transaction<'_>, board_id: &str, row: &MapEdgeRow) -> anyho
             None => missing_endpoint = true,
             Some(_) => {}
         }
+    }
+    // A restore may only bring back edges of the branch it is restoring.
+    if !restored.contains(row.from_position_id.as_str())
+        && !restored.contains(row.to_position_id.as_str())
+    {
+        anyhow::bail!("map edge '{}' is not part of the restored branch", row.id);
     }
 
     let existing = tx
@@ -747,9 +758,10 @@ fn create_or_restore_ai_branch(
     for row in &payload.positions {
         insert_position(tx, row, restore)?;
     }
+    let restored: HashSet<&str> = positions.iter().map(|p| p.id.as_str()).collect();
     for row in edges {
         if restore {
-            restore_edge(tx, &branch.board_id, row)?;
+            restore_edge(tx, &branch.board_id, &restored, row)?;
         } else {
             insert_edge(tx, row)?;
         }
@@ -2633,6 +2645,43 @@ mod tests {
             Ok(())
         })
         .expect("read restored rows");
+    }
+
+    #[test]
+    fn branch_restore_rejects_an_edge_outside_the_restored_branch() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO map_stickies (id, board_id, body, palette_id, color_slot)
+                   VALUES ('bystander', 'board-1', '{}', 'post-it-playful', 0);
+                 INSERT INTO map_node_positions (id, board_id, node_ref_type, sticky_id, x, y)
+                   VALUES ('bystander-pos', 'board-1', 'sticky', 'bystander', 0, 0);",
+            )?;
+            Ok(())
+        })
+        .expect("seed bystander placement");
+
+        let mut payload = branch_restore_payload();
+        payload.edges = Some(vec![branch_restore_edge(
+            "unrelated",
+            "position-1",
+            "bystander-pos",
+        )]);
+        assert!(apply_map_write(&db, payload)
+            .expect_err("reject an edge that does not touch the branch")
+            .to_string()
+            .contains("is not part of the restored branch"));
+        db.with_conn(|conn| {
+            let leaked: i64 = conn.query_row(
+                "SELECT (SELECT count(*) FROM map_ai_branches WHERE id = 'restore-branch') +
+                        (SELECT count(*) FROM map_edges WHERE id = 'unrelated')",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(leaked, 0);
+            Ok(())
+        })
+        .expect("check atomic restore rejection");
     }
 
     #[test]
