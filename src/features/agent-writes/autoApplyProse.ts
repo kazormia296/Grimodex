@@ -8,18 +8,12 @@ import { persistSceneBody } from "@/features/editor/persistSceneBody";
 import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
 import { agentAcceptProseStage } from "@/features/agent-writes/prose";
 import { useTreeStore } from "@/features/tree/treeStore";
-import {
-  useSceneContentStore,
-  hasLiveContentSubscriber,
-} from "@/features/editor/sceneContentStore";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import type { PendingProseProposal } from "@/features/agent-writes/proseStagingStore";
-import { rootCause } from "@/lib/debugLog";
-
-// Sentinel source-group for setLiveContent: out of band of every real editor
-// group (panes use 0/1), so no open editor filters our resync out as "its own".
-const RESYNC_GROUP = -1;
+import { IpcInvokeError } from "@/lib/tauri";
 
 export type AutoApplySkipReason =
   | "unsupported-mode"
@@ -29,6 +23,7 @@ export type AutoApplySkipReason =
   | "content-unparseable"
   | "anchor-not-found"
   | "anchor-ambiguous"
+  | "inline-ai-pending"
   | "stale-base-version"
   | "authority-changed";
 
@@ -116,7 +111,11 @@ const WRITE_ATTEMPTS = 3;
  * 同じ文）。ブラウザの経路の拒み方は当たらず、当て直さずに失敗する。
  */
 const isSceneContentConflict = (error: unknown) =>
-  /scene content conflict/i.test(rootCause(error));
+  error instanceof IpcInvokeError &&
+  error.command === "save_scene_body_bundle" &&
+  error.outcome === "failed" &&
+  error.cause === undefined &&
+  /scene content conflict/i.test(error.message);
 
 /**
  * Apply a *proposed* prose-staging row to the scene body off-screen (no mounted
@@ -166,8 +165,8 @@ export async function autoApplyProseProposal(
 
   const schema = getDocSchema();
   // Flush any pending debounced autosave BEFORE reading the DB: if the scene is
-  // open with unsaved live edits, appending to the stale DB body and resyncing
-  // (below) would silently drop the user's latest typing. saveScene is a no-op
+  // open with unsaved live edits, appending to the stale DB body could discard
+  // the user's latest typing. saveScene is a no-op
   // when no editor is mounted (the scene cannot be dirty then).
   // 本文・未配置ビート・版は 1 回の読みで取る。未配置ビートは読んだ値をそのまま
   // 書き戻す（画面の置き場は、読み込んでいない場面では空）。権限が失効したら null。
@@ -195,8 +194,7 @@ export async function autoApplyProseProposal(
   //  - 直前の saveScene() flush は dirty ゲート付き (editorSaveRegistry の
   //    dirtyGatedSaveHandler) で、未保存編集があるときだけ保存 + bump する。
   //    dirty な open シーンはここでブロックされ手動レビューに落ち、clean な
-  //    open シーンは no-op flush → version 不変 → 自動適用 + live resync
-  //    (下の hasLiveContentSubscriber) が走る。externalWriteFeed の既存
+  //    open シーンは no-op flush → version 不変 → 自動適用と版の引継ぎが走る。externalWriteFeed の既存
   //    ポリシー「dirty なら conflict / clean なら自動反映」と同じ。
   //  - AI 適用自身も saveSceneContent 経由で bump するので、1 件目の適用前に
   //    propose された 2 件目は base が古くなりブロックされる。
@@ -279,6 +277,13 @@ export async function autoApplyProseProposal(
   if (!isAuthoritative()) {
     return { applied: false, reason: "authority-changed" };
   }
+  const inlineAi = useInlineAiStore.getState();
+  if (
+    inlineAi.status !== "idle" &&
+    inlineAi.activeDocumentKey === encodeDocumentKey(documentKey)
+  ) {
+    return { applied: false, reason: "inline-ai-pending" };
+  }
   await agentAcceptProseStage(stagingId);
 
   if (!isAuthoritative()) {
@@ -313,24 +318,16 @@ export async function autoApplyProseProposal(
       return { applied: false, reason: "authority-changed" };
     }
   }
-  const nextDoc = next.nextDoc;
-  // linear の画面は、下の写しでは版が進まない。本文と版を一緒に引き継ぐ。
+  if (!isAuthoritative()) {
+    return { applied: false, reason: "authority-changed" };
+  }
   handOffSceneVersion(sceneId, {
     from: read.version,
     to: persisted.contentVersion,
-    content: nextDoc.toJSON(),
+    contentJson: persisted.contentJson,
     unplacedBeatsDoc: read.unplacedBeatsDoc,
+    foreshadowRows: persisted.foreshadowRows,
   });
-
-  // If any live editor shows this scene (tab pane or linear-mode block),
-  // mirror the persisted doc into it so its next autosave does not clobber
-  // this write (lost-update guard). Subscriber check, NOT a tab-list check:
-  // linear-mode editors have no tab.
-  if (hasLiveContentSubscriber(documentKey)) {
-    useSceneContentStore
-      .getState()
-      .setLiveContent(documentKey, nextDoc.toJSON(), RESYNC_GROUP);
-  }
 
   return { applied: true };
 }

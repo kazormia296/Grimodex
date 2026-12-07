@@ -1,10 +1,11 @@
 /**
  * 画面の保存を通らずに場面を書いた後（Grid のビートの追加と編集、AI の本文提案の自動反映）、
- * 開いている linear の画面に新しい版を引き継ぐ。引き継がないと、その画面の次の保存は古い版で
+ * 開いている画面に新しい版を引き継ぐ。引き継がないと、その画面の次の保存は古い版で
  * 拒まれ続ける。
  */
 import { toInlineBeats } from "@/features/editor/beat/inlineBeatContent";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
+import type { ForeshadowRow } from "@/features/foreshadow/types";
 
 export interface SceneVersionHandoff {
   /** 書き手が基点にした版。受け手の版がこれと違えば引き継がない。 */
@@ -12,7 +13,9 @@ export interface SceneVersionHandoff {
   /** 書いた後の版。 */
   to: number;
   /** 本文も書いた時の本文。受け手は版より先に（同じ同期区間で）これを当てる。 */
-  content?: object;
+  contentJson?: string;
+  /** 本文と一緒に確定した伏線行。 */
+  foreshadowRows?: readonly ForeshadowRow[];
   /** 書き手が DB に書いた未配置ビートの列。 */
   unplacedBeatsDoc: string;
 }
@@ -42,12 +45,17 @@ export function handOffSceneVersion(
 ): void {
   // 置き場が書いた内容と違えば引き継がない。書込みより前の読込みが置き場を戻した
   // 画面の版を進めると、次の保存が書いた分を通知なく消す。
-  const stored = useUnplacedBeatsStore.getState().getBeats(sceneId);
-  if (!isSameBeats(stored, handoff.unplacedBeatsDoc)) return;
+  if (
+    handoff.contentJson === undefined &&
+    !hasWrittenBeats(sceneId, handoff.unplacedBeatsDoc)
+  ) {
+    return;
+  }
   for (const receiver of receivers.get(sceneId) ?? []) receiver(handoff);
 }
 
-function isSameBeats(beats: unknown, doc: string): boolean {
+export function hasWrittenBeats(sceneId: string, doc: string): boolean {
+  const beats = useUnplacedBeatsStore.getState().getBeats(sceneId);
   try {
     // 置き場は読込みで以前の欄の block を文字に直す。DB の列をそのまま運ぶ書き手（自動反映）の
     // 列も、同じ形にしてから比べる。

@@ -86,6 +86,7 @@ import type { LoadedEditorBinding } from "./document/types";
 import type { SplitLineage } from "./document/splitLineage";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
 import { isHandedOffFrom } from "./sceneBodySaveRetry";
+import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
 
 export interface DeferredPeerPersist {
   binding: LoadedEditorBinding;
@@ -452,6 +453,45 @@ export function useEditorPaneSave({
     );
     const encodedSceneKey =
       sceneDocumentKey && encodeDocumentKey(sceneDocumentKey);
+    const unsubscribeSceneBody =
+      activeLoadedDocumentKey.kind === "tree" &&
+      activeLoadedDocumentKey.storage === "database"
+        ? subscribeSceneBodyHandoff(
+            activeLoadedDocumentKey,
+            () => {
+              const editor = editorRef.current;
+              const binding = mutationGate.captureSave()?.binding;
+              if (
+                !editor ||
+                !inputProjectionReadyRef.current ||
+                binding?.kind !== "tree" ||
+                binding.storage !== "database" ||
+                binding.id !== activeLoadedDocumentKey.id
+              ) {
+                return null;
+              }
+              return {
+                editor,
+                version: binding.loadedVersion,
+                generation: binding,
+                dirty: isDirtyRef.current,
+                commit: (baseline) => {
+                  mutationGate.advancePeerSave({
+                    ...binding,
+                    loadedVersion: baseline.version,
+                  });
+                  sceneBodyBaselineRef.current = baseline;
+                  splitLineage.load("tree");
+                },
+              };
+            },
+            beginApplyingExternalUpdate,
+            (apply) =>
+              mutationGate.runProgrammatic(() =>
+                runProgrammaticProjectionUpdate(apply),
+              ),
+          )
+        : undefined;
     let deferredInlineAiPeerWrite: {
       editor: NonNullable<typeof editorRef.current>;
       projectionKey: string;
@@ -664,6 +704,7 @@ export function useEditorPaneSave({
     );
     persistedBindingHandlerRef.current = persistedBindingHandler;
     return () => {
+      unsubscribeSceneBody?.();
       unsubscribeInlineAi?.();
       clearTimeout(reconcileTimer);
       if (persistedBindingHandlerRef.current === persistedBindingHandler) {

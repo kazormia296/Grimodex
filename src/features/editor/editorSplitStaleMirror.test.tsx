@@ -497,6 +497,7 @@ import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useExternalWriteStore } from "../concurrency/externalWriteStore";
+import { autoApplyProseProposal } from "../agent-writes/autoApplyProse";
 import { useProjectStore } from "../project/projectStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useWorkspaceStore } from "../workspace/store";
@@ -1281,28 +1282,133 @@ describe("場面を開いている間の Grid・AI の書込み", () => {
     expect(dbText()).toBe("start.[other]");
   }, 30_000);
 
-  it("本文のある引継ぎ（AI の自動反映）は版を進めず、反映された本文を上書きしない", async () => {
+  it.each([0, 1] as const)(
+    "AI 自動反映後に pane %i で打った本文を保存できる",
+    async (group) => {
+      readScenesThroughIpc();
+      harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(gridBeats());
+      render(
+        <>
+          {([0, 1] as const).slice(0, group + 1).map((index) => (
+            <EditorPane
+              key={index}
+              nodeId={SCENE_ID}
+              groupIndex={index}
+              contentType="scene"
+              onFocus={() => {}}
+            />
+          ))}
+        </>,
+      );
+      const left = await loadedEditor(0, "start.");
+      const editor = await loadedEditor(group, "start.");
+      await act(async () => {});
+      await act(async () => {
+        expect(
+          await autoApplyProseProposal({
+            stagingId: "ai-handoff",
+            sceneId: SCENE_ID,
+            mode: "append",
+            text: "[ai]",
+            baseVersion: 0,
+          }),
+        ).toEqual({ applied: true });
+        expect(left.state.doc.textContent).toBe("start.[ai]");
+        expect(editor.state.doc.textContent).toBe("start.[ai]");
+        editor.commands.insertContentAt(
+          editor.state.doc.content.size - 1,
+          "[mine]",
+        );
+        await saveScene(SCENE_ID);
+      });
+      expect(
+        harness.saves.map(({ baseVersion, ok }) => [baseVersion, ok]),
+      ).toEqual([
+        [0, true],
+        [1, true],
+      ]);
+      expect(dbText()).toBe("start.\n[ai][mine]");
+      expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
+        JSON.stringify(gridBeats()),
+      );
+    },
+    30_000,
+  );
+
+  it("予約済みの本文だけの写しや、引継ぎの重複・逆順で巻き戻らない", async () => {
     harness.autoSaveDelay = 60_000;
     const { left } = await openSingle();
-    const beats = gridBeats();
-    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
-    harness.rows[SCENE_ID]!.content = paragraphDoc("start.[ai]");
-    harness.rows[SCENE_ID]!.version = 1;
-    act(() =>
-      handOffSceneVersion(SCENE_ID, {
-        from: 0,
-        to: 1,
-        content: JSON.parse(paragraphDoc("start.[ai]")) as object,
-        unplacedBeatsDoc: JSON.stringify(beats),
-      }),
-    );
+    const one = {
+      from: 0,
+      to: 1,
+      contentJson: paragraphDoc("first"),
+      unplacedBeatsDoc: "[]",
+    };
+    const two = {
+      from: 1,
+      to: 2,
+      contentJson: paragraphDoc("second"),
+      unplacedBeatsDoc: "[]",
+    };
+    act(() => {
+      useSceneContentStore
+        .getState()
+        .setLiveContent(SPLIT_KEY, JSON.parse(paragraphDoc("old frame")), -1);
+      handOffSceneVersion(SCENE_ID, two);
+      expect(left.state.doc.textContent).toBe("start.");
+      handOffSceneVersion(SCENE_ID, one);
+      handOffSceneVersion(SCENE_ID, two);
+      handOffSceneVersion(SCENE_ID, one);
+      handOffSceneVersion(SCENE_ID, two);
+    });
+    harness.rows[SCENE_ID]!.content = two.contentJson;
+    harness.rows[SCENE_ID]!.version = 2;
+    await sleep(60);
+    expect(left.state.doc.textContent).toBe("second");
     await typeInSingle(left, "[mine]");
     await act(async () => {
-      await harness.manualSaves.get(0)!().catch(() => {});
+      await harness.manualSaves.get(0)!();
     });
-    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
-    expect(dbText()).toBe("start.[ai]");
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 2, ok: true });
+    expect(dbText()).toBe("second[mine]");
   }, 30_000);
+
+  it.each(["打鍵", "未配置ビート"])(
+    "AI の本文書込み中の %s は競合として画面に残る",
+    async (draft) => {
+      readScenesThroughIpc();
+      const { left } = await openSingle();
+      const release = holdSaves("start.\n[ai]");
+      let apply!: ReturnType<typeof autoApplyProseProposal>;
+      act(() => {
+        apply = autoApplyProseProposal({
+          stagingId: "ai-handoff",
+          sceneId: SCENE_ID,
+          mode: "append",
+          text: "[ai]",
+          baseVersion: 0,
+        });
+      });
+      await waitFor(() => expect(harness.requests).toBe(1));
+      if (draft === "打鍵") await typeInSingle(left, "[mine]");
+      else addBeat();
+      await release();
+      await expect(apply).resolves.toEqual({ applied: true });
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        { documentKey: SPLIT_KEY, opType: "doc.step" },
+      ]);
+      expect(left.state.doc.textContent).toBe(
+        draft === "打鍵" ? "start.[mine]" : "start.",
+      );
+      if (draft === "未配置ビート") {
+        expect(
+          useUnplacedBeatsStore.getState().getBeats(SCENE_ID),
+        ).toHaveLength(1);
+      }
+      expect(dbText()).toBe("start.\n[ai]");
+    },
+    30_000,
+  );
 
   it("未配置ビート欄の未保存編集が Grid 通知で戻ったり、本文版を進めたりしない", async () => {
     const { left } = await openSingle();
