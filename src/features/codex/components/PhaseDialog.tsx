@@ -1,11 +1,25 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
+import { toast } from "sonner";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { SceneSelector } from "./SceneSelector";
 import { AnimatedOverlay } from "@/components/ui/animated-overlay";
 import { useTreeStore } from "@/features/tree/treeStore";
+
+/** この窓で触った項目の下書きと、触った時点の保存値。 */
+interface Draft<V, B = V> {
+  value: V;
+  base: B;
+}
+
+function useDraft<V, B = V>() {
+  const [draft, setDraft] = useState<Draft<V, B> | null>(null);
+  const change = (value: V, stored: B) =>
+    setDraft((prev) => ({ value, base: prev ? prev.base : stored }));
+  return [draft, change] as const;
+}
 
 interface PhaseDialogProps {
   entryId: string;
@@ -42,12 +56,27 @@ export function PhaseDialog({
 
   const isEditing = phase != null;
 
-  const [label, setLabel] = useState(phase?.label ?? "");
+  // 保存されている今の値（`phase` は開いた時点の写し）。触っていない項目はこれを
+  // 表示し、開いている間の変更（AI への出し方の hidden を含む）に追従する。
+  const current =
+    usePhaseStore((s) =>
+      phase
+        ? s.phasesByEntry[phase.entryId]?.find((p) => p.id === phase.id)
+        : undefined,
+    ) ?? phase;
+  const storedLabel = current?.label ?? "";
+  const storedSummary = current?.summaryOverride ?? null;
+  const storedContent = current?.contentOverride ?? null;
+  const storedExposure = current?.contextModeOverride ?? null;
+
+  const [labelDraft, changeLabel] = useDraft<string>();
+  const label = labelDraft?.value ?? storedLabel;
+
   const nodes = useTreeStore((s) => s.nodes);
   // The saved anchor may no longer be a choice (the scene was deleted or archived,
   // or it is not in the reading order). Keeping it would let the Phase be saved
   // without choosing a scene again, with the anchor still lost (DR-MP4-46).
-  const savedAnchorId = phase?.anchorNodeId ?? null;
+  const savedAnchorId = current?.anchorNodeId ?? null;
   // `nodes.length > 0`: while the tree is not loaded nothing can be told missing.
   const savedAnchorMissing =
     savedAnchorId !== null &&
@@ -58,25 +87,28 @@ export function PhaseDialog({
         n.nodeType === "scene" &&
         (isSelectableAnchor ? isSelectableAnchor(n.id) : true),
     );
-  const [anchorNodeId, setAnchorNodeId] = useState<string | null>(
-    savedAnchorMissing ? null : savedAnchorId,
-  );
+  const [anchorDraft, changeAnchor] = useDraft<string | null>();
+  const anchorNodeId = anchorDraft
+    ? anchorDraft.value
+    : savedAnchorMissing
+      ? null
+      : savedAnchorId;
 
   // AI 露出設定: 空文字は「デフォルト維持」(override しない)
-  const [aiExposureValue, setAiExposureValue] = useState<string>(
-    phase?.contextModeOverride ?? "",
-  );
+  const [exposureDraft, changeExposure] = useDraft<string, string | null>();
+  const aiExposureValue = exposureDraft?.value ?? storedExposure ?? "";
 
   // Override fields: チェックで有効化
-  const [summaryEnabled, setSummaryEnabled] = useState(
-    phase?.summaryOverride != null,
-  );
-  const [summaryValue, setSummaryValue] = useState(
-    phase?.summaryOverride ?? "",
-  );
-  const [contentEnabled, setContentEnabled] = useState(
-    phase?.contentOverride != null,
-  );
+  const [summaryDraft, changeSummary] = useDraft<
+    { enabled: boolean; text: string },
+    string | null
+  >();
+  const summaryEnabled = summaryDraft
+    ? summaryDraft.value.enabled
+    : storedSummary !== null;
+  const summaryValue = summaryDraft?.value.text ?? storedSummary ?? "";
+  const [contentDraft, changeContent] = useDraft<boolean, string | null>();
+  const contentEnabled = contentDraft?.value ?? storedContent !== null;
 
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -100,25 +132,52 @@ export function PhaseDialog({
       const seedContent = () =>
         resolveCurrentContent?.(anchorNodeId, phase?.id) ?? null;
       if (isEditing) {
-        // `phase` は開いた時点の写し。本文と概要はここで変えた時だけ送り、開いて
-        // いる間に別の欄が保存した文を古い値で戻さない（無い欄は保存先が保つ）。
-        const summaryChanged =
-          summaryEnabled !== (phase.summaryOverride != null) ||
-          (summaryEnabled && summaryValue !== phase.summaryOverride);
-        const latest = usePhaseStore
-          .getState()
-          .phasesByEntry[phase.entryId]?.find((p) => p.id === phase.id);
-        // 本文の上書きを足す時も、先に誰かが書いていればそれを残す。
-        const contentChanged =
-          contentEnabled !== (phase.contentOverride != null) &&
-          !(contentEnabled && latest?.contentOverride != null);
-        await updatePhase(phase.id, {
-          ...data,
-          ...(summaryChanged ? { summaryOverride } : {}),
-          ...(contentChanged
-            ? { contentOverride: contentEnabled ? seedContent() : null }
-            : {}),
-        });
+        const list = usePhaseStore.getState().phasesByEntry[phase.entryId];
+        // 一覧にあるのに行が無ければ削除されている。開いた時の写しで比べて書かない。
+        const row = list ? list.find((p) => p.id === phase.id) : phase;
+        if (!row) {
+          toast.error(t("phase.updateMissing"));
+          return;
+        }
+        const changed: Parameters<typeof updatePhase>[1] = {};
+        let overwrites = false;
+        // 触った項目だけを送る。今の値と同じなら送らず、触った後にほかでも
+        // 変わっていれば上書きしない。版そのものは比べない（開いている間に本文の
+        // 遅延保存が着くのは普通の順）。
+        const take = <K extends keyof typeof changed>(
+          key: K,
+          draft: { base: unknown } | null,
+          next: () => NonNullable<(typeof changed)[K]> | null,
+        ) => {
+          if (!draft) return;
+          const value = next();
+          if (value === row[key]) return;
+          if (row[key] !== draft.base) overwrites = true;
+          else changed[key] = value as (typeof changed)[K];
+        };
+        take("label", labelDraft, () => data.label);
+        take("anchorNodeId", anchorDraft, () => data.anchorNodeId);
+        take(
+          "contextModeOverride",
+          exposureDraft,
+          () => data.contextModeOverride,
+        );
+        take("summaryOverride", summaryDraft, () => summaryOverride);
+        // 本文の上書きを足す時、先に誰かが書いていればそれを残す。
+        take("contentOverride", contentDraft, () =>
+          contentEnabled ? (row.contentOverride ?? seedContent()) : null,
+        );
+        if (overwrites) {
+          toast.error(t("phase.editConflict"));
+          return;
+        }
+        // 保存できなければ（store が知らせる）、打った内容を残して窓を閉じない。
+        if (
+          Object.keys(changed).length > 0 &&
+          !(await updatePhase(phase.id, changed))
+        ) {
+          return;
+        }
       } else {
         await createPhase({
           entryId,
@@ -165,7 +224,7 @@ export function PhaseDialog({
             <input
               type="text"
               value={label}
-              onChange={(e) => setLabel(e.target.value)}
+              onChange={(e) => changeLabel(e.target.value, storedLabel)}
               className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
               placeholder={t("phase.labelPlaceholder")}
               // eslint-disable-next-line jsx-a11y/no-autofocus
@@ -181,7 +240,7 @@ export function PhaseDialog({
             </label>
             <SceneSelector
               value={anchorNodeId}
-              onChange={setAnchorNodeId}
+              onChange={(id) => changeAnchor(id, savedAnchorId)}
               filter={
                 isSelectableAnchor ? (n) => isSelectableAnchor(n.id) : undefined
               }
@@ -210,7 +269,7 @@ export function PhaseDialog({
             <select
               data-testid="phase-dialog-ai-exposure-select"
               value={aiExposureValue}
-              onChange={(e) => setAiExposureValue(e.target.value)}
+              onChange={(e) => changeExposure(e.target.value, storedExposure)}
               className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
             >
               <option value="">{t("phase.aiExposureDefault")}</option>
@@ -238,7 +297,12 @@ export function PhaseDialog({
                   <input
                     type="checkbox"
                     checked={summaryEnabled}
-                    onChange={(e) => setSummaryEnabled(e.target.checked)}
+                    onChange={(e) =>
+                      changeSummary(
+                        { enabled: e.target.checked, text: summaryValue },
+                        storedSummary,
+                      )
+                    }
                     className="h-3.5 w-3.5 rounded accent-primary"
                   />
                   <span className="text-xs font-medium">
@@ -248,7 +312,12 @@ export function PhaseDialog({
                 {summaryEnabled && (
                   <textarea
                     value={summaryValue}
-                    onChange={(e) => setSummaryValue(e.target.value)}
+                    onChange={(e) =>
+                      changeSummary(
+                        { enabled: true, text: e.target.value },
+                        storedSummary,
+                      )
+                    }
                     rows={2}
                     className="mt-1.5 w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
                     placeholder={t("phase.summaryPlaceholder")}
@@ -262,7 +331,9 @@ export function PhaseDialog({
                   <input
                     type="checkbox"
                     checked={contentEnabled}
-                    onChange={(e) => setContentEnabled(e.target.checked)}
+                    onChange={(e) =>
+                      changeContent(e.target.checked, storedContent)
+                    }
                     className="h-3.5 w-3.5 rounded accent-primary"
                   />
                   <span className="text-xs font-medium">
