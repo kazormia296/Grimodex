@@ -9,16 +9,35 @@
  * 通ってしまうので、以後は書かずに同じ衝突にする。
  */
 import { rootCause } from "@/lib/debugLog";
+import { hasIpcErrorCode, isUnknownIpcOutcomeError } from "@/lib/ipcOutcome";
+import { isVersionConflictError } from "@/lib/versionConflict";
 
 const MISMATCH = "FORESHADOW_VERSION_MISMATCH";
+
+/**
+ * 止まった理由。`own-write` はその段の書込みが断られた。`earlier-stop` は同じ
+ * 伏線の後の段が先に止まったので、書かずに止めた。
+ */
+export type ForeshadowHistoryStopReason = "own-write" | "earlier-stop";
+
+export class ForeshadowHistoryConflictError extends Error {
+  readonly reason: ForeshadowHistoryStopReason;
+
+  constructor(reason: ForeshadowHistoryStopReason, detail: string) {
+    // 履歴の本体は、文の "version conflict" で版の衝突を見分ける。
+    super(`foreshadow history version conflict: ${detail}`);
+    this.name = "ForeshadowHistoryConflictError";
+    this.reason = reason;
+  }
+}
 
 /** 伏線ごとの、最後に不一致で止まった順番。 */
 const stoppedAt = new Map<string, number>();
 let order = 0;
 
-/** 履歴の本体は、文の "version conflict" で版の衝突を見分ける。 */
-function conflict(detail: string): Error {
-  return new Error(`foreshadow history version conflict: ${detail}`);
+/** 作品の切替。履歴も同じ時に消える。 */
+export function resetForeshadowHistoryStops(): void {
+  stoppedAt.clear();
 }
 
 /** 履歴に積む時に 1 つ作り、その段の undo／redo の最初の書込みを包む。 */
@@ -26,15 +45,28 @@ export function foreshadowHistoryStep(foreshadowId: string) {
   const pushedAt = ++order;
   return async <T>(firstWrite: () => Promise<T>): Promise<T> => {
     if ((stoppedAt.get(foreshadowId) ?? 0) > pushedAt) {
-      throw conflict("an earlier replay found a newer version");
+      throw new ForeshadowHistoryConflictError(
+        "earlier-stop",
+        "an earlier replay found a newer version",
+      );
     }
     try {
       return await firstWrite();
     } catch (error) {
+      // 履歴の本体が段を残す失敗は、符号を落とさないようにそのまま通す。
+      if (
+        isUnknownIpcOutcomeError(error) ||
+        hasIpcErrorCode(error, "NEX_EXISTENCE_SYNC_FAILED")
+      ) {
+        throw error;
+      }
       const message = rootCause(error);
-      if (!message.includes(MISMATCH)) throw error;
+      // 復元記録を使う再生の不一致は、文が "version N conflict" になる。
+      if (!message.includes(MISMATCH) && !isVersionConflictError(error)) {
+        throw error;
+      }
       stoppedAt.set(foreshadowId, ++order);
-      throw conflict(message);
+      throw new ForeshadowHistoryConflictError("own-write", message);
     }
   };
 }

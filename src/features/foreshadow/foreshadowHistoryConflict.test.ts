@@ -14,6 +14,7 @@ const h = vi.hoisted(() => {
   const state = {
     rows: new Map<string, ForeshadowRow>(),
     seq: 0,
+    deleted: null as ForeshadowRow | null,
     /** 次の本文の保存を、この文で失敗させる。 */
     sceneSaveError: null as string | null,
   };
@@ -56,6 +57,32 @@ const h = vi.hoisted(() => {
         return { foreshadow: bump(setup.foreshadowId) };
       },
     ),
+    deleteForeshadow: vi.fn(async (id: string, baseVersion: number) => {
+      const row = require_(id, baseVersion);
+      state.rows.delete(id);
+      state.deleted = { ...row };
+      return {
+        entityId: id,
+        projectId: row.projectId,
+        version: row.version,
+        undoJournalId: "delete-journal",
+        maintenanceTransactionId: "tx-delete",
+      };
+    }),
+    applyUndoJournal: vi.fn(async (_id: string, direction: string) => {
+      const row = state.deleted!;
+      if (direction === "undo") {
+        state.rows.set(row.id, { ...row, version: row.version + 1 });
+        return;
+      }
+      // 復元記録の再生の拒否の文（grimodex-core の undo_journal.rs と同じ形）。
+      if (state.rows.get(row.id)?.version !== row.version + 1) {
+        throw new Error(
+          `foreshadow '${row.id}' version ${row.version + 1} conflict during journal restore`,
+        );
+      }
+      state.rows.delete(row.id);
+    }),
     deleteSetup: vi.fn(async (_setupId: string, baseVersion: number) => {
       require_("f-1", baseVersion);
       return bump("f-1");
@@ -90,6 +117,7 @@ const h = vi.hoisted(() => {
 vi.mock("./api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./api")>()),
   updateForeshadow: h.updateForeshadow,
+  deleteForeshadow: h.deleteForeshadow,
   createForeshadowSetup: h.createForeshadowSetup,
   deleteSetup: h.deleteSetup,
   listForeshadowsWithLabels: vi.fn(async () => ({
@@ -101,6 +129,9 @@ vi.mock("./api", async (importOriginal) => ({
     sceneInfoBySceneId: {},
   })),
   listSetups: vi.fn().mockResolvedValue([]),
+}));
+vi.mock("@/features/agent-writes/undoJournal", () => ({
+  applyUndoJournal: h.applyUndoJournal,
 }));
 vi.mock("@/features/trash-bin/captureHooks", () => ({
   captureForeshadowDeletion: vi.fn(),
@@ -143,6 +174,10 @@ vi.mock("@/features/revision/api", () => ({
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
 
+import {
+  ForeshadowHistoryConflictError,
+  foreshadowHistoryStep,
+} from "./historyConflict";
 import {
   publishAuthoritativeForeshadowRows,
   useForeshadowStore,
@@ -284,18 +319,67 @@ describe("伏線の履歴が版の不一致で止まった時", () => {
     expect(history().past).toEqual([]);
   });
 
-  it("不一致の後に積んだ段と、別の伏線の段は戻せる", async () => {
+  it("別の伏線の段、伏線でない段、不一致の後に積んだ段は止めない", async () => {
+    const unrelatedUndo = vi.fn(async () => {});
+    history().push({
+      kind: "snippets",
+      label: "unrelated",
+      undo: unrelatedUndo,
+      redo: async () => {},
+    });
     await store().update(G, { title: "G1" }, P);
     await store().update(F, { title: "T1" }, P);
     externalWrite({ title: "外" });
-    await history().undo();
-    await reload();
-    await store().update(F, { title: "T2" }, P);
+    await history().undo(); // F：版が合わない
 
     await history().undo();
-    expect(row().title).toBe("外");
-    await history().undo();
     expect(row(G).title).toBe("T0");
+    await history().undo();
+    expect(unrelatedUndo).toHaveBeenCalledTimes(1);
+
+    await reload();
+    await store().update(F, { title: "T2" }, P);
+    await history().undo();
+    expect(row().title).toBe("外");
+  });
+
+  it("削除の段が復元記録の不一致で止まった後も、同じ伏線の前の段は書かない", async () => {
+    await store().update(F, { title: "T1" }, P);
+    await store().remove(F);
+    await history().undo(); // 削除の取り消し
+    externalWrite({ title: "外" });
+    await history().redo(); // 削除のやり直し：版が合わない
+    publishAuthoritativeForeshadowRows([{ ...row() }]);
+    const writes = writeCount();
+
+    await history().undo();
+
+    expect(history().future).toEqual([]);
+    expect(writeCount()).toBe(writes);
+    expect(row().title).toBe("外");
+  });
+
+  it("止まった理由を呼び手が見分けられ、作品の切替で印が消える", async () => {
+    const older = foreshadowHistoryStep(F);
+    const newer = foreshadowHistoryStep(F);
+    const write = vi.fn(async () => "ok");
+    const refuse = async () => {
+      throw new Error("FORESHADOW_VERSION_MISMATCH: expected version 1");
+    };
+
+    await expect(newer(refuse)).rejects.toMatchObject({
+      reason: "own-write",
+    });
+    await expect(older(write)).rejects.toBeInstanceOf(
+      ForeshadowHistoryConflictError,
+    );
+    await expect(older(write)).rejects.toMatchObject({
+      reason: "earlier-stop",
+    });
+    expect(write).not.toHaveBeenCalled();
+
+    store().resetForProject();
+    await expect(older(write)).resolves.toBe("ok");
   });
 
   it("版の不一致でない失敗は、今までどおり", async () => {

@@ -41,7 +41,10 @@ import type { ProposedSetup } from "./api";
 import { safeParseAiEvaluation } from "./types";
 import type { AuditCandidate } from "./types";
 import { deriveLabel } from "./deriveLabel";
-import { foreshadowHistoryStep } from "./historyConflict";
+import {
+  foreshadowHistoryStep,
+  resetForeshadowHistoryStops,
+} from "./historyConflict";
 import { getActiveEditor } from "@/features/editor/editorProjection";
 import {
   getActiveTreeSceneId,
@@ -218,6 +221,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     foreshadowLoadTracker.clear();
     pendingForeshadowCreates.clear();
     foreshadowHistoryVersions.clear();
+    resetForeshadowHistoryStops();
     set({
       items: [],
       isLoading: false,
