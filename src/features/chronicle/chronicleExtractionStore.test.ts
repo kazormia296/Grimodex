@@ -499,6 +499,10 @@ describe("chronicleExtractionStore", () => {
             }),
             reconciliationEnvelopeDigest: `sha256:${"c".repeat(64)}`,
             reconciliationEnvelopeSchemaVersion: 2,
+            application: null,
+            redecide: null,
+            match: { status: "none" },
+            probableDuplicateChoice: null,
           },
         },
       ]);
@@ -510,6 +514,67 @@ describe("chronicleExtractionStore", () => {
         reconciliationEnvelopeDigest: `sha256:${"c".repeat(64)}`,
       });
       expect(row?.payload?.disclosure.secret).toBe(false);
+    });
+    it("invalidates a started bundle read as soon as a write acquires its review slot", () => {
+      const store = useChronicleExtractionStore.getState();
+      store.setProjection(projection([proposal({ proposalId: "p" })]));
+      const epoch = store.advanceBulkJudgementEpoch();
+      expect(store.tryBeginReviewMutation()).toBe(true);
+      expect(
+        store.applyNativeReviewRows(
+          identity,
+          [{ proposalId: "p", bulkApproval: { eligible: true, reasons: [] } }],
+          epoch,
+        ),
+      ).toBe("stale");
+      store.endReviewMutation();
+      expect(
+        useChronicleExtractionStore.getState().projection?.proposals[0]
+          ?.bulkApproval ?? null,
+      ).toBeNull();
+    });
+
+    it("reads a new application and the latest decisions on unchanged revisions together", () => {
+      const store = useChronicleExtractionStore.getState();
+      const ids = ["applied", "approved", "rejected", "held"] as const;
+      store.setProjection(
+        projection(ids.map((proposalId) => proposal({ proposalId }))),
+      );
+      store.selectProposal("held");
+      const application = {
+        commitId: "commit-1",
+        revisionId: "rev-1",
+        appliedEntityKind: "chronicle-event",
+        appliedEntityId: "event-1",
+        createdAt: "2026-12-06T09:00:00Z",
+        applicationKind: "normal",
+        compensatesApplicationId: null,
+      } as const;
+      const rows = ids.map((proposalId) => ({
+        proposalId,
+        bulkApproval: { eligible: false, reasons: [] },
+        sync: {
+          revisionId: "rev-1",
+          status: proposalId === "applied" ? ("approved" as const) : proposalId,
+          payload: payload(),
+          reconciliationEnvelopeDigest: null,
+          reconciliationEnvelopeSchemaVersion: null,
+          application: proposalId === "applied" ? application : null,
+          redecide: null,
+          match: { status: "none" as const },
+          probableDuplicateChoice:
+            proposalId === "held" ? ("hold" as const) : null,
+        },
+      }));
+      expect(store.applyNativeReviewRows(identity, rows)).toBe("applied");
+      const state = useChronicleExtractionStore.getState();
+      expect(state.selectedProposalId).toBe("held");
+      expect(state.projection?.proposals).toMatchObject([
+        { application, status: "approved", bulkApproval: { eligible: false } },
+        { application: null, status: "approved" },
+        { application: null, status: "rejected" },
+        { application: null, status: "held", probableDuplicateChoice: "hold" },
+      ]);
     });
   });
 

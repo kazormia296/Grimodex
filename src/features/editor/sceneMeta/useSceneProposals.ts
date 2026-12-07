@@ -1,14 +1,16 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   narrativeExtractionListSceneProposals,
   type SceneProposalItem,
 } from "@/application/narrative-extraction/nativeApi";
 
 export interface UseSceneProposalsArgs {
+  readonly workspacePath?: string | null;
   readonly projectId: string | null;
   readonly sceneId: string | null;
   readonly enabled: boolean;
   readonly refreshKey?: unknown;
+  readonly completedBatchVersion?: number;
 }
 
 export interface UseSceneProposalsResult {
@@ -18,7 +20,7 @@ export interface UseSceneProposalsResult {
   readonly loadingMore: boolean;
   readonly error: unknown | null;
   readonly loadMore: () => Promise<void>;
-  readonly reload: () => Promise<void>;
+  readonly reload: (whileClosed?: boolean) => Promise<boolean>;
 }
 
 interface View {
@@ -38,6 +40,7 @@ const INITIAL_VIEW: View = {
 };
 
 interface SceneIdentity {
+  readonly workspacePath?: string | null;
   readonly projectId: string;
   readonly sceneId: string;
 }
@@ -45,144 +48,216 @@ interface SceneIdentity {
 interface SceneRead extends SceneIdentity {
   enabled: boolean;
   refreshKey: unknown;
-  generation: number;
-  pending: boolean;
+  completedBatchVersion?: number;
+  pages: number;
+  pending: Promise<boolean> | null;
+  queuedRefresh: Promise<boolean> | null;
   view: View;
+  publish: (view: View) => void;
+}
+
+async function collectPages(
+  { projectId, sceneId }: SceneIdentity,
+  cursor: string | null,
+  items: readonly SceneProposalItem[],
+  limit: number,
+  shouldStop: () => boolean,
+) {
+  const byId = new Map(items.map((item) => [item.proposalId, item]));
+  const cursors = new Set<string>();
+  let read = 0;
+  do {
+    if (shouldStop()) return null;
+    if (cursor !== null) {
+      if (cursors.has(cursor)) throw new Error("Repeated proposal cursor");
+      cursors.add(cursor);
+    }
+    const page = await narrativeExtractionListSceneProposals(
+      cursor === null ? { projectId, sceneId } : { projectId, sceneId, cursor },
+    );
+    if (shouldStop()) return null;
+    for (const item of page.items) {
+      if (!byId.has(item.proposalId)) byId.set(item.proposalId, item);
+    }
+    cursor = page.nextCursor;
+    read++;
+  } while (cursor !== null && read < limit);
+  return { items: [...byId.values()], nextCursor: cursor, read };
+}
+
+export async function collectSceneProposals(
+  scene: SceneIdentity,
+  shouldStop: () => boolean,
+): Promise<readonly SceneProposalItem[] | null> {
+  const result = await collectPages(scene, null, [], Infinity, shouldStop);
+  return result?.items ?? null;
+}
+
+async function readPages(
+  scene: SceneRead,
+  more: boolean,
+  isCurrent: () => boolean,
+) {
+  const { view: previous } = scene;
+  const status = previous.status === "ready" ? "ready" : "loading";
+  const publish = (view: View) => {
+    scene.view = view;
+    scene.publish(view);
+  };
+  publish({ ...previous, status, loadingMore: more });
+
+  // StrictMode may discard the initial setup before it can start a read.
+  await Promise.resolve();
+  try {
+    if (!isCurrent()) return false;
+    if (!scene.enabled && previous.status === "idle") {
+      publish(previous);
+      return false;
+    }
+    const result = await collectPages(
+      scene,
+      more ? previous.nextCursor : null,
+      more ? previous.items : [],
+      more ? 1 : Math.max(1, scene.pages),
+      () => !isCurrent(),
+    );
+    if (!result || !isCurrent()) return false;
+    const { items, nextCursor, read } = result;
+    scene.pages = more ? scene.pages + read : read;
+    publish({
+      status: "ready",
+      items,
+      nextCursor,
+      loadingMore: false,
+      error: null,
+    });
+    return true;
+  } catch (error) {
+    if (isCurrent()) {
+      publish({
+        ...previous,
+        status: status === "ready" ? "ready" : "error",
+        loadingMore: false,
+        error,
+      });
+    }
+    return false;
+  } finally {
+    scene.pending = null;
+  }
+}
+
+function request(
+  scene: SceneRead,
+  more: boolean,
+  isCurrent: () => boolean,
+): Promise<boolean> {
+  if (!isCurrent() || (!scene.enabled && scene.view.status === "idle")) {
+    return Promise.resolve(false);
+  }
+  if (
+    more &&
+    (scene.pending || scene.queuedRefresh || scene.view.nextCursor === null)
+  ) {
+    return Promise.resolve(false);
+  }
+  if (!scene.pending) {
+    scene.pending = readPages(scene, more, isCurrent);
+    return scene.pending;
+  }
+  // The current read may have started before the write. Keep one trailing
+  // refresh for any signals received during that read.
+  scene.queuedRefresh ??= scene.pending.then(() => {
+    scene.queuedRefresh = null;
+    return request(scene, false, isCurrent);
+  });
+  return scene.queuedRefresh;
 }
 
 export function useSceneProposals({
+  workspacePath,
   projectId,
   sceneId,
   enabled,
   refreshKey,
+  completedBatchVersion,
 }: UseSceneProposalsArgs): UseSceneProposalsResult {
   const active = useRef<SceneRead | null>(null);
   const [snapshot, setSnapshot] = useState<(SceneIdentity & View) | null>(null);
-
-  const readPage = useCallback(
-    async (scene: SceneRead, cursor: string | null) => {
-      const generation = ++scene.generation;
-      const isCurrent = () =>
-        active.current === scene && scene.generation === generation;
-      const { projectId, sceneId, view: previous } = scene;
-      const publish = (view: View) => {
-        scene.view = view;
-        setSnapshot({ projectId, sceneId, ...view });
-      };
-
-      scene.pending = true;
-      const loadingMore = cursor !== null;
-      const status = previous.status === "ready" ? "ready" : "loading";
-      if (status !== previous.status || loadingMore !== previous.loadingMore) {
-        publish({ ...previous, status, loadingMore });
-      }
-
-      if (previous.status === "idle") {
-        // StrictMode can discard the first effect setup before its read starts.
-        await Promise.resolve();
-        if (!isCurrent()) return;
-        if (!scene.enabled) {
-          scene.pending = false;
-          publish(previous);
-          return;
-        }
-      }
-
-      try {
-        const page = await narrativeExtractionListSceneProposals(
-          cursor === null
-            ? { projectId, sceneId }
-            : { projectId, sceneId, cursor },
-        );
-        if (!isCurrent()) return;
-
-        const items = loadingMore ? [...previous.items] : [];
-        const seen = new Set(items.map((item) => item.proposalId));
-        for (const item of page.items) {
-          if (seen.has(item.proposalId)) continue;
-          seen.add(item.proposalId);
-          items.push(item);
-        }
-        publish({
-          status: "ready",
-          items,
-          nextCursor: page.nextCursor,
-          loadingMore: false,
-          error: null,
-        });
-      } catch (error) {
-        if (!isCurrent()) return;
-        publish({
-          ...previous,
-          status: status === "ready" ? "ready" : "error",
-          loadingMore: false,
-          error,
-        });
-      } finally {
-        if (isCurrent()) scene.pending = false;
-      }
-    },
-    [],
-  );
 
   useLayoutEffect(() => {
     setSnapshot(null);
     if (projectId === null || sceneId === null) return;
     active.current = {
+      workspacePath,
       projectId,
       sceneId,
       enabled: false,
       refreshKey: undefined,
-      generation: 0,
-      pending: false,
+      pages: 0,
+      pending: null,
+      queuedRefresh: null,
       view: INITIAL_VIEW,
+      publish: (view) =>
+        setSnapshot({ workspacePath, projectId, sceneId, ...view }),
     };
     return () => {
       active.current = null;
     };
-  }, [projectId, sceneId]);
+  }, [workspacePath, projectId, sceneId]);
 
   useLayoutEffect(() => {
     const scene = active.current;
     if (!scene) return;
     const refresh = !Object.is(refreshKey, scene.refreshKey);
+    const batchCompleted =
+      enabled &&
+      completedBatchVersion !== undefined &&
+      completedBatchVersion !== scene.completedBatchVersion;
     scene.enabled = enabled;
     scene.refreshKey = refreshKey;
+    if (enabled) scene.completedBatchVersion = completedBatchVersion;
     if (
       (enabled && scene.view.status === "idle") ||
-      (refresh && scene.view.status === "ready")
+      batchCompleted ||
+      (refresh && scene.view.status !== "idle")
     ) {
-      void readPage(scene, null);
+      void request(scene, false, () => active.current === scene);
     }
-  }, [projectId, sceneId, enabled, refreshKey, readPage]);
-
-  const actions = useMemo(() => {
-    const request = async (more: boolean) => {
-      const scene = active.current;
-      if (
-        !enabled ||
-        !scene?.enabled ||
-        scene.projectId !== projectId ||
-        scene.sceneId !== sceneId
-      )
-        return;
-      const { nextCursor } = scene.view;
-      if (more && (scene.pending || nextCursor === null)) return;
-      await readPage(scene, more ? nextCursor : null);
-    };
-    return { loadMore: () => request(true), reload: () => request(false) };
-  }, [enabled, projectId, sceneId, readPage]);
+  }, [
+    workspacePath,
+    projectId,
+    sceneId,
+    enabled,
+    refreshKey,
+    completedBatchVersion,
+  ]);
 
   const view =
-    snapshot?.projectId === projectId && snapshot.sceneId === sceneId
+    snapshot &&
+    snapshot.workspacePath === workspacePath &&
+    snapshot.projectId === projectId &&
+    snapshot.sceneId === sceneId
       ? snapshot
       : INITIAL_VIEW;
+  const scene = active.current;
+  const read = (more: boolean) =>
+    scene &&
+    scene.workspacePath === workspacePath &&
+    scene.projectId === projectId &&
+    scene.sceneId === sceneId
+      ? request(scene, more, () => active.current === scene)
+      : Promise.resolve(false);
   return {
     status: enabled ? view.status : "idle",
     items: view.items,
     hasMore: view.nextCursor !== null,
     loadingMore: view.loadingMore,
     error: view.error,
-    ...actions,
+    loadMore: async () => {
+      if (scene?.enabled) await read(true);
+    },
+    reload: (whileClosed = false) =>
+      scene?.enabled || whileClosed ? read(false) : Promise.resolve(false),
   };
 }

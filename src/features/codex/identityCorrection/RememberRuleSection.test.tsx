@@ -43,6 +43,7 @@ vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }));
 
 const COUNTS = {
   bound: 2,
+  unbound: 0,
   restored: 0,
   unchanged: 0,
   conflict: 0,
@@ -322,6 +323,31 @@ describe("RememberRuleSection", () => {
       [],
     );
   });
+
+  it.each([true, false])(
+    "負の規則との競合を読み直しで検出できたか (%s) によらず撤回を案内する",
+    async (visible) => {
+      renderSection();
+      const button = await learnButton();
+      if (visible) {
+        mocks.list.mockResolvedValue([
+          ruleRow({ kind: "cannot-link-surface", entry_id: "entry-hawk" }),
+        ]);
+      } else {
+        mocks.create.mockRejectedValueOnce(
+          new Error("IDENTITY_CORRECTION_SURFACE_LINK_CONFLICT"),
+        );
+      }
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(mocks.toastError).toHaveBeenCalledWith(
+          "この表記をこの項目に結ばない規則があります。先に項目の［追跡］で撤回してください。",
+        ),
+      );
+      expect(mocks.create).toHaveBeenCalledTimes(visible ? 0 : 1);
+      expect(mocks.reapply).not.toHaveBeenCalled();
+    },
+  );
 
   it("当て直しに失敗したら「覚えましたが、確認待ちへの反映に失敗しました」と［もう一度反映する］を出し、押すと当て直す（控えは種類つきで作品設定に書き、成功したら消す）", async () => {
     mocks.reapply.mockRejectedValueOnce(new Error("timeout"));

@@ -7,7 +7,11 @@ import { useEditorSessionStore } from "./editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useLayoutStore } from "@/features/layout/layoutStore";
 import { discardDocumentInGroup, saveScene } from "./editorSaveRegistry";
-import { moveTabAfterSave, type TabMove } from "./moveTabAfterSave";
+import {
+  moveTabAfterSave,
+  openInSecondaryAfterSave,
+  type TabMove,
+} from "./moveTabAfterSave";
 import { UnsavedDialog } from "./UnsavedDialog";
 import type { GroupIndex } from "./tabStore";
 
@@ -85,6 +89,15 @@ export function TabContextMenu({
     moveTabAfterSave({ nodeId, ...move }, () =>
       useTreeStore.getState().setActiveScene(nodeId),
     );
+    onClose();
+  }
+
+  function splitTab(direction: "right" | "below") {
+    openInSecondaryAfterSave(nodeId, direction, () => {
+      if (tabs[tabIndex]?.contentType === "scene") {
+        useTreeStore.getState().setActiveScene(nodeId);
+      }
+    });
     onClose();
   }
 
@@ -219,20 +232,22 @@ export function TabContextMenu({
           {/* "右/下に分割" — only when right-clicking the active tab */}
           {isActiveTab && (
             <>
-              {item(t("editor.tab.splitRight"), () => {
-                useTabStore
-                  .getState()
-                  .openInSecondaryGroupDirectional(nodeId, "right");
-                useTreeStore.getState().setActiveScene(nodeId);
-                onClose();
-              })}
-              {item(t("editor.tab.splitBelow"), () => {
-                useTabStore
-                  .getState()
-                  .openInSecondaryGroupDirectional(nodeId, "below");
-                useTreeStore.getState().setActiveScene(nodeId);
-                onClose();
-              })}
+              {item(
+                t(
+                  groupIndex === 0
+                    ? "editor.tab.splitRight"
+                    : "editor.tabBar.splitRight",
+                ),
+                () => splitTab("right"),
+              )}
+              {item(
+                t(
+                  groupIndex === 0
+                    ? "editor.tab.splitBelow"
+                    : "editor.tabBar.splitBelow",
+                ),
+                () => splitTab("below"),
+              )}
               {SEP}
             </>
           )}

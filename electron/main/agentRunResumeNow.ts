@@ -1,0 +1,366 @@
+import { MAX_EXPOSURE_ITEMS } from "../shared/agentRunLimits.js";
+import type {
+  ResumeExposure,
+  ResumeJudgeEntry,
+  ResumeJudgeNow,
+} from "../shared/agentRunResumeJudge.js";
+import {
+  isAgentRunReadRecord as isRecord,
+  isAgentRunReadVersion as isVersion,
+} from "../shared/agentRunResumeWire.js";
+import {
+  buildReadInputs,
+  type ReadInputTreeRow,
+} from "../shared/readDomain/core/readInputs.js";
+import { isUnknownPhaseOverride } from "../shared/readDomain/features/codex/context/codexAiVisibility.js";
+import { isCodexContextModeHiddenFromAi } from "../shared/readDomain/features/codex/context/codexVisibilityPolicy.js";
+import { ReadFailure } from "./agentRunInterrupted.js";
+
+const MAX_BASIS_ITEMS = 4096;
+const IDS_PER_SELECT = 500;
+const MAX_TRASH_MODE_LENGTH = 32;
+// reader の close admission（workspace の切替・終了の最中）が投げる素の Error。
+// 呼び手（resumeInterruptedRun）が conflict 等に写すので、unverifiable に畳まず投げ直す。
+const ADMISSION_ERRORS: ReadonlySet<string> = new Set([
+  "AGENT_RUN_QUIESCING",
+  "AGENT_RUN_WORKSPACE_CHANGED",
+  "AGENT_RUN_NOT_RECORDING",
+]);
+
+const versionReads = {
+  tree_node: `SELECT id, version FROM tree_nodes
+    WHERE project_id = ? AND archived_at IS NULL AND id IN`,
+  codex_detail_definition: `SELECT id, version FROM codex_detail_definitions
+    WHERE project_id = ? AND id IN`,
+  codex_detail_value: `SELECT v.id, v.version FROM codex_detail_values v
+    JOIN codex_entries e ON e.id = v.entry_id
+    JOIN codex_detail_definitions d ON d.id = v.definition_id AND d.project_id = e.project_id
+    WHERE e.project_id = ? AND v.id IN`,
+} as const;
+
+type BasisKind = "codex_entry" | keyof typeof versionReads;
+
+function assertShape(condition: unknown): asserts condition {
+  if (!condition) throw new Error("Invalid resume read shape");
+}
+
+function isId(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isNeutralText(value: unknown): value is null | "" {
+  return value === null || value === "";
+}
+
+function isTrashMode(value: unknown): value is string | null {
+  return (
+    value === null ||
+    (typeof value === "string" && value.length <= MAX_TRASH_MODE_LENGTH)
+  );
+}
+
+function isBasisKind(kind: unknown): kind is BasisKind {
+  return (
+    typeof kind === "string" &&
+    (kind === "codex_entry" || Object.hasOwn(versionReads, kind))
+  );
+}
+
+function* chunks(ids: ReadonlySet<string>) {
+  const list = [...ids];
+  for (let offset = 0; offset < list.length; offset += IDS_PER_SELECT) {
+    yield list.slice(offset, offset + IDS_PER_SELECT);
+  }
+}
+
+function idPlaceholders(ids: readonly string[]): string {
+  return `(${ids.map(() => "?").join(", ")})`;
+}
+
+function rowId(row: Record<string, unknown>, seen: Set<string>): string {
+  const { id } = row;
+  assertShape(isId(id) && !seen.has(id));
+  seen.add(id);
+  return id;
+}
+
+/** 照合済みの Run の project と、その Run に束縛済みの reader を受け取る。 */
+export async function readResumeCurrent(
+  deps: {
+    read<T>(fn: () => Promise<T>): Promise<T>;
+    dbExecute: (
+      sql: string,
+      params: unknown[],
+      mode: "get" | "all",
+      identity: string,
+    ) => Promise<unknown>;
+    identity: unknown;
+  },
+  input: {
+    projectId: string;
+    exposure: ResumeExposure;
+    basis: readonly { sourceKind: string; sourceId: string }[];
+  },
+): Promise<
+  | {
+      kind: "ok";
+      now: ResumeJudgeNow;
+      current: ReadonlyMap<string, string | null>;
+    }
+  | { kind: "unverifiable" }
+> {
+  try {
+    const { projectId, exposure, basis } = input;
+    assertShape(isId(projectId));
+    const exposedIds = new Set<string>();
+    for (const { entryId } of exposure.items) {
+      assertShape(isId(entryId));
+      exposedIds.add(entryId);
+      assertShape(exposedIds.size <= MAX_EXPOSURE_ITEMS);
+    }
+    const current = new Map<string, string | null>();
+    const basisIds = new Map<BasisKind, Set<string>>();
+    for (const { sourceKind, sourceId } of basis) {
+      assertShape(isBasisKind(sourceKind) && isId(sourceId));
+      const key = `${sourceKind}:${sourceId}`;
+      current.set(key, null);
+      assertShape(current.size <= MAX_BASIS_ITEMS);
+      const ids = basisIds.get(sourceKind) ?? new Set<string>();
+      ids.add(sourceId);
+      basisIds.set(sourceKind, ids);
+    }
+
+    const identity = JSON.stringify(deps.identity);
+    assertShape(typeof identity === "string");
+    const readRows = async (sql: string, params: unknown[]) => {
+      const result = await deps.read(() =>
+        deps.dbExecute(sql, params, "all", identity),
+      );
+      assertShape(isRecord(result) && Array.isArray(result.rows));
+      const rows: unknown[] = result.rows;
+      return rows.map((row) => {
+        assertShape(isRecord(row));
+        return row;
+      });
+    };
+
+    const entries: ResumeJudgeEntry[] = [];
+    const verifiedExposureIds = new Set<string>();
+    const seenEntries = new Set<string>();
+    for (const ids of chunks(
+      new Set([...exposedIds, ...(basisIds.get("codex_entry") ?? [])]),
+    )) {
+      const rows = await readRows(
+        `SELECT id, version, context_mode,
+          CASE WHEN summary IS NULL THEN NULL ELSE '' END AS summary_present
+          FROM codex_entries WHERE project_id = ? AND id IN ${idPlaceholders(ids)}`,
+        [projectId, ...ids],
+      );
+      for (const row of rows) {
+        const id = rowId(row, seenEntries);
+        const {
+          version,
+          context_mode: contextMode,
+          summary_present: summary,
+        } = row;
+        assertShape(
+          ids.includes(id) &&
+            isVersion(version) &&
+            typeof contextMode === "string" &&
+            isNeutralText(summary),
+        );
+        if (exposedIds.has(id)) {
+          verifiedExposureIds.add(id);
+          entries.push({ id, version, contextMode, summary, content: "" });
+        }
+        const key = `codex_entry:${id}`;
+        if (current.has(key)) current.set(key, String(version));
+      }
+    }
+    const trashedHiddenEntryIds = new Set<string>();
+    const missingExposureIds = new Set(
+      [...exposedIds].filter((id) => !verifiedExposureIds.has(id)),
+    );
+    for (const ids of chunks(missingExposureIds)) {
+      // 空文字は長すぎる、または不正な Phase mode を表す未知の値。
+      const rows = await readRows(
+        `SELECT json_extract(snapshot, '$.originalId') AS original_id,
+          CASE WHEN json_type(snapshot, '$.contextMode') = 'text' THEN
+            CASE WHEN length(CAST(json_extract(snapshot, '$.contextMode') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
+              THEN json_extract(snapshot, '$.contextMode') ELSE '' END
+          END AS context_mode,
+          CASE WHEN json_type(snapshot, '$.phasesUnreadable') IS NULL
+            OR json_type(snapshot, '$.phasesUnreadable') = 'false' THEN 0 ELSE 1 END AS phases_unreadable,
+          CASE
+            WHEN json_type(snapshot, '$.phases') <> 'array' THEN ''
+            WHEN phase.type IS NULL THEN NULL
+            WHEN phase.type <> 'object' THEN ''
+            WHEN json_type(phase.value, '$.contextModeOverride') = 'null' THEN NULL
+            WHEN json_type(phase.value, '$.contextModeOverride') = 'text'
+              AND length(CAST(json_extract(phase.value, '$.contextModeOverride') AS BLOB)) <= ${MAX_TRASH_MODE_LENGTH}
+              THEN json_extract(phase.value, '$.contextModeOverride')
+            ELSE ''
+          END AS context_mode_override
+        FROM (
+          SELECT CASE WHEN json_valid(payload) THEN payload ELSE '{}' END AS snapshot
+          FROM trash_items WHERE project_id = ? AND sub_kind = 'codex-entry'
+        ) AS snapshots
+        LEFT JOIN json_each(snapshot, '$.phases') AS phase ON TRUE
+        WHERE json_type(snapshot, '$.originalId') = 'text'
+          AND json_extract(snapshot, '$.originalId') IN ${idPlaceholders(ids)}`,
+        [projectId, ...ids],
+      );
+      for (const {
+        original_id: id,
+        context_mode: mode,
+        phases_unreadable: phasesUnreadable,
+        context_mode_override: phaseMode,
+      } of rows) {
+        assertShape(
+          isId(id) &&
+            ids.includes(id) &&
+            isTrashMode(mode) &&
+            (phasesUnreadable === 0 || phasesUnreadable === 1) &&
+            isTrashMode(phaseMode),
+        );
+        if (
+          mode === null ||
+          isCodexContextModeHiddenFromAi(mode) ||
+          phasesUnreadable === 1 ||
+          phaseMode === "hidden" ||
+          isUnknownPhaseOverride(phaseMode)
+        ) {
+          trashedHiddenEntryIds.add(id);
+        }
+      }
+    }
+
+    const phases: ResumeJudgeNow["phases"][number][] = [];
+    const seenPhases = new Set<string>();
+    for (const ids of chunks(verifiedExposureIds)) {
+      const rows = await readRows(
+        `SELECT id, entry_id, anchor_node_id, version, context_mode_override, created_at,
+          CASE WHEN summary_override IS NULL THEN NULL ELSE '' END AS summary_override_present,
+          CASE WHEN content_override IS NULL THEN NULL ELSE '' END AS content_override_present
+          FROM codex_entry_phases WHERE entry_id IN ${idPlaceholders(ids)}`,
+        ids,
+      );
+      for (const row of rows) {
+        const id = rowId(row, seenPhases);
+        const {
+          entry_id: entryId,
+          anchor_node_id: anchorNodeId,
+          version,
+          context_mode_override: contextModeOverride,
+          created_at: createdAt,
+          summary_override_present: summaryOverride,
+          content_override_present: contentOverride,
+        } = row;
+        assertShape(
+          isId(entryId) &&
+            ids.includes(entryId) &&
+            (anchorNodeId === null || isId(anchorNodeId)) &&
+            isVersion(version) &&
+            (contextModeOverride === null ||
+              typeof contextModeOverride === "string") &&
+            typeof createdAt === "string" &&
+            isNeutralText(summaryOverride) &&
+            isNeutralText(contentOverride),
+        );
+        phases.push({
+          id,
+          entryId,
+          anchorNodeId,
+          version,
+          contextModeOverride,
+          createdAt,
+          summaryOverride,
+          contentOverride,
+          label: "",
+          updatedAt: "",
+        });
+      }
+    }
+
+    const seenTree = new Set<string>();
+    const treeRows: ReadInputTreeRow[] = (
+      await readRows(
+        `SELECT id, parent_id, node_type, sort_order, story_time_order
+        FROM tree_nodes WHERE project_id = ? AND archived_at IS NULL`,
+        [projectId],
+      )
+    ).map((row) => {
+      const id = rowId(row, seenTree);
+      const {
+        parent_id: parentId,
+        node_type: nodeType,
+        sort_order: sortOrder,
+        story_time_order: storyTimeOrder,
+      } = row;
+      assertShape(
+        (parentId === null || isId(parentId)) &&
+          typeof nodeType === "string" &&
+          typeof sortOrder === "string" &&
+          (storyTimeOrder === null || typeof storyTimeOrder === "string"),
+      );
+      return {
+        id,
+        parentId,
+        nodeType,
+        sortOrder,
+        storyTimeOrder,
+        archivedAt: null,
+      };
+    });
+    const projectRows = await readRows(
+      "SELECT phase_resolution_mode FROM projects WHERE id = ?",
+      [projectId],
+    );
+    assertShape(projectRows.length <= 1);
+    const project = projectRows[0];
+    assertShape(!project || Object.hasOwn(project, "phase_resolution_mode"));
+    const { sceneTimeIndex, resolutionMode } = buildReadInputs({
+      projectId,
+      treeRows,
+      currentSceneId: exposure.anchorSceneId,
+      project: project
+        ? { phaseResolutionMode: project.phase_resolution_mode }
+        : null,
+    });
+
+    for (const [kind, ids] of basisIds) {
+      if (kind === "codex_entry") continue;
+      const seen = new Set<string>();
+      for (const batch of chunks(ids)) {
+        const rows = await readRows(
+          `${versionReads[kind]} ${idPlaceholders(batch)}`,
+          [projectId, ...batch],
+        );
+        for (const row of rows) {
+          const id = rowId(row, seen);
+          assertShape(batch.includes(id) && isVersion(row.version));
+          current.set(`${kind}:${id}`, String(row.version));
+        }
+      }
+    }
+
+    return {
+      kind: "ok",
+      now: {
+        entries,
+        phases,
+        trashedHiddenEntryIds,
+        sceneTimeIndex,
+        resolutionMode,
+      },
+      current,
+    };
+  } catch (error) {
+    if (
+      error instanceof ReadFailure ||
+      (error instanceof Error && ADMISSION_ERRORS.has(error.message))
+    )
+      throw error;
+    return { kind: "unverifiable" };
+  }
+}

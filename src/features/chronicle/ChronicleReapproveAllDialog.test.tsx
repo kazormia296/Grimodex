@@ -194,21 +194,36 @@ describe("ChronicleReapproveAllDialog", () => {
     expect(await screen.findByText("出来事 a")).toBeTruthy();
   });
 
-  it("says so when the command stops on an error", async () => {
-    listMock.mockResolvedValue(page([item("a")]));
-    reapproveMock.mockRejectedValue(new Error("boom"));
-    const onApproved = renderDialog();
-    await screen.findByText("出来事 a");
+  it.each(["IPC rejection", "unexpected chunk error"])(
+    "releases the write slot after %s",
+    async (failure) => {
+      listMock.mockResolvedValue(page([item("a")]));
+      if (failure === "IPC rejection") {
+        reapproveMock.mockRejectedValueOnce(new Error("boom"));
+      } else {
+        reapproveMock.mockResolvedValueOnce(undefined);
+      }
+      reapproveMock.mockResolvedValueOnce(approvedResult(["a"]));
+      const onApproved = renderDialog();
+      await screen.findByText("出来事 a");
 
-    fireEvent.click(
-      screen.getByRole("button", { name: "「出来事 a」を承認し直す" }),
-    );
+      fireEvent.click(
+        screen.getByRole("button", { name: "「出来事 a」を承認し直す" }),
+      );
 
-    expect(
-      await screen.findByText(
-        "途中でエラーになりました。残っている分は一覧に出ます。",
-      ),
-    ).toBeTruthy();
-    expect(onApproved).toHaveBeenCalledTimes(1);
-  });
+      expect(
+        await screen.findByText(
+          "途中でエラーになりました。残っている分は一覧に出ます。",
+        ),
+      ).toBeTruthy();
+      expect(onApproved).toHaveBeenCalledTimes(1);
+      const retry = screen.getByRole("button", {
+        name: "「出来事 a」を承認し直す",
+      });
+      await waitFor(() => expect(retry).toBeEnabled());
+      fireEvent.click(retry);
+      expect(await screen.findByText("1 件を承認し直しました。")).toBeVisible();
+      expect(reapproveMock).toHaveBeenCalledTimes(2);
+    },
+  );
 });

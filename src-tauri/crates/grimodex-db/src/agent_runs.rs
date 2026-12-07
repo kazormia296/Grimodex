@@ -939,6 +939,83 @@ pub fn read_turn_persistence(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunInteractionsRequest {
+    project_id: String,
+    chat_session_id: String,
+    run_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInteraction {
+    interaction_id: String,
+    tool_call_id: String,
+    kind: String,
+    status: String,
+    resolution: Option<String>,
+    version: i64,
+}
+
+const MAX_RUN_INTERACTIONS: usize = 256;
+
+pub fn read_run_interactions(
+    db: &Database,
+    request: RunInteractionsRequest,
+) -> Result<Vec<RunInteraction>> {
+    let ids = [
+        &request.project_id,
+        &request.chat_session_id,
+        &request.run_id,
+    ];
+    ensure!(
+        ids.into_iter()
+            .all(|id| !id.is_empty() && id.trim() == id.as_str()),
+        "AGENT_RUN_INTERACTION_SCOPE_INVALID"
+    );
+    db.with_conn(|conn| {
+        // user_question の resolution は回答本文。空文字は消去済みの値。
+        let mut stmt = conn.prepare(
+            "SELECT i.interaction_id,i.tool_call_id,i.kind,i.status,
+                    CASE WHEN i.kind='approval' THEN NULLIF(i.resolution,'') END,i.version
+               FROM agent_runs r LEFT JOIN agent_run_interactions i ON i.run_id=r.run_id
+              WHERE r.project_id=?1 AND r.chat_session_id=?2 AND r.run_id=?3
+              ORDER BY i.interaction_id LIMIT ?4",
+        )?;
+        let mut rows = stmt.query(params![
+            request.project_id,
+            request.chat_session_id,
+            request.run_id,
+            (MAX_RUN_INTERACTIONS + 1) as i64,
+        ])?;
+        let mut row = rows.next()?.context("AGENT_RUN_NOT_FOUND")?;
+        let mut interactions = Vec::new();
+        while let Some(interaction_id) = row.get::<_, Option<String>>(0)? {
+            ensure!(
+                interactions.len() < MAX_RUN_INTERACTIONS,
+                "AGENT_RUN_INTERACTION_LIMIT"
+            );
+            let resolution: Option<String> = row.get(4)?;
+            ensure!(
+                matches!(resolution.as_deref(), None | Some("approved" | "rejected")),
+                "AGENT_RUN_INTERACTION_RESOLUTION_INVALID"
+            );
+            interactions.push(RunInteraction {
+                interaction_id,
+                tool_call_id: row.get(1)?,
+                kind: row.get(2)?,
+                status: row.get(3)?,
+                resolution,
+                version: row.get(5)?,
+            });
+            let Some(next) = rows.next()? else { break };
+            row = next;
+        }
+        Ok(interactions)
+    })
+}
+
 pub(crate) const UNFINISHED_RUN_FOR_SESSION_SQL: &str =
     "SELECT run_id,project_id,chat_session_id,execution_owner,status,version,resumable,
             terminal_reason,interrupt_reason,not_resumable_reason,resume_block_detail,

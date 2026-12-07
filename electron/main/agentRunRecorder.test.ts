@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
   AgentRunCheckpointCounters,
   AgentRunCheckpointCut,
@@ -7,6 +7,7 @@ import type {
 import { parseAgentRunCheckpointRequest } from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import loopCheckpoint from "../shared/__fixtures__/agentLoopCheckpoint.json" with { type: "json" };
+import * as checkpointModule from "./agentRunCheckpoint.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
@@ -767,6 +768,114 @@ describe("途中経過のチェックポイント", () => {
     expect(await f.recorder.recordResponse(batch)).toBe("recorded");
     return f;
   }
+
+  it.each([
+    { totalCalls: 1, userQuestionCalls: 3, accepted: false },
+    { totalCalls: 2, userQuestionCalls: 2, accepted: false },
+    { totalCalls: 2, userQuestionCalls: 3, accepted: true },
+  ])(
+    "台帳で adopt した回の結果と計数を照合する（%j）",
+    async ({ totalCalls, userQuestionCalls, accepted }) => {
+      const live = await startBatch();
+      for (const cut of [
+        answer,
+        search,
+        { ...answer, toolUseId: "ask-next" },
+        count({ totalCalls: 1, userQuestionCalls: 2 }),
+      ]) {
+        expect(await live.recorder.recordCheckpointCut(turn, cut)).toBe(
+          "recorded",
+        );
+      }
+      expect(
+        await live.recorder.recordResponse({
+          ...batch,
+          executionId: "last",
+          toolUses: batch.toolUses.slice(0, 2),
+        }),
+      ).toBe("recorded");
+      const { runId, step, checkpoint } = live.backend.agentRunWriteCheckpoint
+        .mock.lastCall![0] as {
+        runId: string;
+        step: number;
+        checkpoint: AgentRunCheckpointV1;
+      };
+      expect(checkpoint.conversation.at(-1)?.executionId).toBe("last");
+      const ledger = live.backend.agentRunAppendToolCalls.mock.calls.flatMap(
+        ([payload]) => (payload as { entries: AgentRunLedgerEntry[] }).entries,
+      );
+      const resumed = fixture();
+      onTestFinished(() => resumed.recorder.forgetAll());
+      const resumedTurn = { ...turn, operationId: "resumed" };
+      const expectedVersion = 1;
+      resumed.rows.set(runId, {
+        ...live.rows.get(runId)!,
+        version: expectedVersion + 1,
+      });
+      resumed.recorder
+        .openInterruptedRun()
+        .adoptResume(
+          { ...resumedTurn, runId, expectedVersion, requestId: "request" },
+          "fingerprint",
+          { value: checkpoint, step },
+          performance.now(),
+          turn,
+          ledger,
+        );
+      expect(await resumed.recorder.acknowledgeResume(resumedTurn, true)).toBe(
+        true,
+      );
+
+      const batches: (checkpointModule.AgentRunCheckpointBatch | undefined)[] =
+        [];
+      const buildCut = checkpointModule.buildAgentRunCutCheckpoint;
+      const cutBuilder = vi
+        .spyOn(checkpointModule, "buildAgentRunCutCheckpoint")
+        .mockImplementation((value, currentBatch, cut) => {
+          batches.push(structuredClone(currentBatch));
+          return buildCut(value, currentBatch, cut);
+        });
+      onTestFinished(() => {
+        cutBuilder.mockRestore();
+      });
+      await live.recorder.recordCheckpointCut(turn, search);
+      expect(
+        await resumed.recorder.recordCheckpointCut(resumedTurn, search),
+      ).toBe("recorded");
+      expect(batches[0]).toBeDefined();
+      expect(batches[1]).toStrictEqual(batches[0]);
+      expect(
+        resumed.backend.agentRunWriteCheckpoint,
+      ).toHaveBeenCalledExactlyOnceWith(
+        live.backend.agentRunWriteCheckpoint.mock.lastCall![0],
+      );
+      expect(
+        await resumed.recorder.recordCheckpointCut(resumedTurn, answer),
+      ).toBe("recorded");
+      expect(resumed.backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(2);
+
+      resumed.backend.agentRunWriteCheckpoint.mockClear();
+      expect(
+        await resumed.recorder.recordCheckpointCut(
+          resumedTurn,
+          count({ totalCalls, userQuestionCalls }),
+        ),
+      ).toBe("recorded");
+      if (accepted) {
+        expect(resumed.backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+        expect(resumed.backend.agentRunMarkNotResumable).not.toHaveBeenCalled();
+      } else {
+        expect(resumed.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+        expect(
+          resumed.backend.agentRunMarkNotResumable,
+        ).toHaveBeenCalledExactlyOnceWith({
+          runId,
+          expectedStatus: "running",
+          reason: "checkpoint_write_failed",
+        });
+      }
+    },
+  );
 
   it("応答前から注入の和集合と欠けた印を保存し、再送で step を進めない", async () => {
     const { recorder, backend } = fixture();

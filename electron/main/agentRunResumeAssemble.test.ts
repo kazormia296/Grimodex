@@ -1,0 +1,465 @@
+import { afterEach, expect, it, vi } from "vitest";
+import * as resumeJudge from "../shared/agentRunResumeJudge.js";
+import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
+import { buildSceneTimeIndex } from "../shared/readDomain/features/codex/context/sceneTimeIndex.js";
+import { ReadFailure } from "./agentRunInterrupted.js";
+import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
+import { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import * as resumeContent from "./agentRunResumeContent.js";
+import * as toolKinds from "./agentRunToolKind.js";
+
+type Deps = Parameters<typeof assembleBatchResume>[0];
+type Input = Parameters<typeof assembleBatchResume>[1];
+type SavedResult =
+  Input["checkpoint"]["conversation"][number]["results"][number];
+type Stop = Extract<
+  Awaited<ReturnType<typeof assembleBatchResume>>,
+  { kind: "stop" }
+>;
+
+const sceneBasis = {
+  sourceKind: "tree_node",
+  sourceId: "scene",
+  version: "1",
+} as const;
+const codexBasis = {
+  sourceKind: "codex_entry",
+  sourceId: "entry",
+  version: "1",
+} as const;
+const exposedEntry = {
+  entryId: "entry",
+  entryVersion: 1,
+  appliedPhases: [],
+  released: false,
+};
+const entryNow = {
+  id: "entry",
+  version: 2,
+  contextMode: "always",
+  content: "",
+  summary: null,
+};
+const now: resumeJudge.ResumeJudgeNow = {
+  entries: [entryNow],
+  phases: [],
+  sceneTimeIndex: {
+    ...buildSceneTimeIndex([]),
+    readingOrder: new Map([["scene", 0]]),
+    liveSceneCount: 1,
+  },
+  resolutionMode: { kind: "resolved", mode: "reading" },
+};
+const createdAt = "2026-12-04T00:00:00.000Z";
+
+function ledgerRow(
+  toolCallId: string,
+  name: string,
+  executionId = "latest",
+): AgentRunLedgerEntry {
+  return {
+    toolCallId,
+    executionId,
+    name,
+    canonicalArgs: { id: "scene", parts: ["概要"] },
+    argsDigest: "digest",
+    chatMessageId: "assistant",
+    mainOwnedProvenanceId: "",
+    model: "model",
+    capabilityState: "not_issued",
+    executionState: "pending",
+  };
+}
+
+function saved(
+  toolUseId: string,
+  fields: Pick<SavedResult, "basis" | "exposure"> = {},
+): SavedResult {
+  return {
+    toolUseId,
+    content: "保存済みの本文",
+    isError: false,
+    summary: "要約",
+    tokensUsed: 7,
+    ...fields,
+  };
+}
+
+function fixture() {
+  const checkpoint: Input["checkpoint"] = {
+    v: 1,
+    route: "legacy",
+    origin: {
+      user: {
+        id: "user",
+        createdAt,
+        content: "作者の依頼",
+        mentionedSceneIds: [],
+      },
+      assistant: { id: "assistant", createdAt },
+    },
+    turn: {
+      activeSceneId: "scene",
+      effectiveSceneId: "scene",
+      mentionedSceneIds: [],
+      mentionedCodexIds: [],
+      commandInstruction: null,
+    },
+    limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+    counters: {
+      totalCalls: 1,
+      userQuestionCalls: 0,
+      totalTokens: 7,
+      limitMessageInserted: false,
+      limitReason: null,
+      research: { callCount: 0 },
+      uiOperations: { attempts: 0 },
+      ir: { calls: 0, chars: 0 },
+      tokensIn: null,
+      tokensOut: null,
+      cost: null,
+    },
+    conversation: [
+      {
+        executionId: "latest",
+        text: "最後の応答",
+        thinkingBlocks: [],
+        toolUseIds: ["call"],
+        results: [saved("call", { basis: [sceneBasis] })],
+      },
+    ],
+    injection: { items: [], unrecorded: false },
+    phase: "batch",
+    question: null,
+  };
+  const input = {
+    projectId: "project",
+    checkpoint,
+    ledger: [ledgerRow("call", "get_scene")],
+    fixedTexts: {
+      fixed_rejected: "却下",
+      fixed_unexecuted: "未実行",
+      fixed_superseded: "置換済み",
+      fixed_expired: "期限切れ",
+      fixed_failed: "失敗",
+      fixed_executed: "実行済み",
+      stripped: "保存結果の版が一致しない",
+    },
+    maxBytes: 40_000,
+  } satisfies Input;
+  const readCurrent = vi.fn<Deps["readCurrent"]>().mockResolvedValue({
+    kind: "ok",
+    now,
+    current: new Map([["tree_node:scene", "1"]]),
+  });
+  const interactionState = vi
+    .fn<Awaited<ReturnType<Deps["readInteractionStates"]>>>()
+    .mockReturnValue("none");
+  const readInteractionStates = vi
+    .fn<Deps["readInteractionStates"]>()
+    .mockResolvedValue(interactionState);
+  return {
+    input,
+    deps: { readCurrent, readInteractionStates },
+    interactionState,
+  };
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+it.each([
+  {
+    label: "記録不完全",
+    reason: "records_incomplete",
+    reads: [0, 0],
+    setup: ({ input }) => {
+      delete input.checkpoint.injection;
+    },
+  },
+  {
+    label: "未知名は記録検査で止まる",
+    reason: "records_incomplete",
+    reads: [0, 0],
+    setup: ({ input }) => {
+      input.ledger[0] = ledgerRow("call", "unknown");
+    },
+  },
+  {
+    label: "現在値が検証不能",
+    reason: "unverifiable",
+    reads: [1, 0],
+    setup: ({ deps }) => {
+      deps.readCurrent.mockResolvedValue({ kind: "unverifiable" });
+    },
+  },
+  {
+    label: "露出が hidden に変化",
+    reason: "blocked_hidden",
+    reads: [1, 0],
+    setup: ({ input, deps }) => {
+      input.checkpoint.injection = { items: [exposedEntry], unrecorded: false };
+      deps.readCurrent.mockResolvedValue({
+        kind: "ok",
+        now: { ...now, entries: [{ ...entryNow, contextMode: "hidden" }] },
+        current: new Map(),
+      });
+    },
+  },
+  {
+    label: "露出の判定が検証不能",
+    reason: "unverifiable",
+    reads: [1, 0],
+    setup: ({ input }) => {
+      input.checkpoint.injection = {
+        items: [{ ...exposedEntry, entryVersion: -1 }],
+        unrecorded: false,
+      };
+    },
+  },
+  {
+    label: "露出の判定が利用不能",
+    reason: "unavailable",
+    reads: [1, 0],
+    // 現行の readCurrent の戻り値からは unavailable を作れない。
+    setup: () => {
+      vi.spyOn(resumeJudge, "judgeResume").mockReturnValueOnce({
+        kind: "unavailable",
+      });
+    },
+  },
+  {
+    label: "basis の現在版が未取得",
+    reason: "unverifiable",
+    reads: [1, 0],
+    setup: ({ deps }) => {
+      deps.readCurrent.mockResolvedValue({
+        kind: "ok",
+        now,
+        current: new Map(),
+      });
+    },
+  },
+  {
+    label: "種別が分類できない台帳行",
+    reason: "unknown_tool",
+    reads: [1, 0],
+    // 先行する部品も未知の道具を拒むため、組み立て役の防御を単独で検証する。
+    setup: () => {
+      vi.spyOn(resumeContent, "collectBasisStrips").mockReturnValueOnce({
+        toolCallIds: [],
+        unverifiable: false,
+      });
+      vi.spyOn(toolKinds, "agentRunToolKind").mockReturnValueOnce(undefined);
+    },
+  },
+  {
+    label: "承認済みで capability が消費済み、実行は pending",
+    reason: "stop_and_show",
+    reads: [1, 1],
+    setup: ({ input, interactionState }) => {
+      input.ledger[0] = {
+        ...ledgerRow("call", "update_foreshadow"),
+        capabilityState: "consumed",
+      };
+      interactionState.mockReturnValue("approved");
+    },
+  },
+  {
+    label: "fold の byte 上限超過",
+    reason: "too_large",
+    reads: [1, 1],
+    setup: ({ input }) => {
+      input.maxBytes = 1;
+    },
+  },
+] satisfies {
+  label: string;
+  reason: Stop["reason"];
+  reads: [number, number];
+  setup: (state: ReturnType<typeof fixture>) => void;
+}[])("$label", async ({ reason, reads, setup }) => {
+  const state = fixture();
+  setup(state);
+  expect(await assembleBatchResume(state.deps, state.input)).toEqual({
+    kind: "stop",
+    reason,
+    markHidden: reason === "blocked_hidden",
+  });
+  expect(state.deps.readCurrent).toHaveBeenCalledTimes(reads[0]);
+  expect(state.deps.readInteractionStates).toHaveBeenCalledTimes(reads[1]);
+});
+
+it.each(["update_foreshadow", "ask_user", "run_app_command"])(
+  "read 以外の %s は露出の版が変わっても結果を外さない",
+  async (name) => {
+    const { deps, input } = fixture();
+    input.ledger[0] = ledgerRow("call", name);
+    input.checkpoint.conversation[0].results = [
+      saved("call", { exposure: [exposedEntry] }),
+    ];
+    expect(await assembleBatchResume(deps, input)).toEqual({
+      kind: "stop",
+      reason: "strip_on_non_read",
+      markHidden: false,
+    });
+    expect(deps.readCurrent).toHaveBeenCalledTimes(1);
+    expect(deps.readInteractionStates).not.toHaveBeenCalled();
+  },
+);
+
+it.each([new ReadFailure("conflict"), new Error("AGENT_RUN_QUIESCING")])(
+  "現在値の読みが投げた %s をそのまま伝播する",
+  async (error) => {
+    const { deps, input } = fixture();
+    deps.readCurrent.mockRejectedValue(error);
+    await expect(assembleBatchResume(deps, input)).rejects.toBe(error);
+    expect(deps.readCurrent).toHaveBeenCalledTimes(1);
+    expect(deps.readInteractionStates).not.toHaveBeenCalled();
+  },
+);
+
+it("露出と basis が空なら現在値を読まず、承認待ちの道具を再開対象にする", async () => {
+  const { deps, input, interactionState } = fixture();
+  input.checkpoint.phase = "approval";
+  input.checkpoint.conversation[0].results = [];
+  input.ledger[0] = ledgerRow("call", "update_foreshadow");
+  interactionState.mockReturnValue("pending");
+
+  expect(await assembleBatchResume(deps, input)).toMatchObject({
+    kind: "ok",
+    strippedToolCallIds: [],
+    batch: {
+      phase: "batch",
+      turns: [{ toolUses: [{ id: "call" }], results: [] }],
+    },
+  });
+  expect(deps.readCurrent).not.toHaveBeenCalled();
+  expect(deps.readInteractionStates).toHaveBeenCalledTimes(1);
+  expect(interactionState).toHaveBeenCalledExactlyOnceWith("call");
+});
+
+function deepFreeze(value: unknown): void {
+  if (value !== null && typeof value === "object") {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
+  }
+}
+
+it.each([false, true])(
+  "全台帳を突き合わせる（履歴に停止理由: %s）",
+  async (stopInHistory) => {
+    const { deps, input, interactionState } = fixture();
+    input.checkpoint.conversation.unshift({
+      executionId: "earlier",
+      text: "前の応答",
+      thinkingBlocks: [],
+      toolUseIds: ["earlier-call"],
+      results: [saved("earlier-call", { basis: [], exposure: [exposedEntry] })],
+    });
+    const last = input.checkpoint.conversation[1];
+    last.toolUseIds = ["call", "both", "kept", "rejected", "pending"];
+    last.results.push(
+      saved("both", { basis: [codexBasis], exposure: [exposedEntry] }),
+      saved("kept", { basis: [], exposure: [] }),
+    );
+    input.ledger.push(
+      ledgerRow("pending", "get_scene"),
+      ledgerRow("earlier-call", "get_codex_entry", "earlier"),
+      ledgerRow("kept", "get_codex_entry"),
+      ledgerRow("rejected", "update_foreshadow"),
+      ledgerRow("both", "get_codex_entry"),
+    );
+    deps.readCurrent.mockResolvedValue({
+      kind: "ok",
+      now,
+      current: new Map([
+        ["tree_node:scene", "2"],
+        ["codex_entry:entry", "2"],
+      ]),
+    });
+    interactionState.mockImplementation((id) => {
+      if (stopInHistory && id === "earlier-call") return "cancelled";
+      return id === "rejected" ? "rejected" : "none";
+    });
+    deepFreeze(input);
+
+    const assembled = await assembleBatchResume(deps, input);
+    expect(deps.readCurrent).toHaveBeenCalledExactlyOnceWith({
+      projectId: input.projectId,
+      exposure: {
+        anchorSceneId: "scene",
+        complete: true,
+        items: ["earlier-call", "both"].map((toolCallId) => ({
+          ...exposedEntry,
+          source: "tool",
+          toolCallId,
+        })),
+      },
+      basis: [
+        { sourceKind: "tree_node", sourceId: "scene" },
+        { sourceKind: "codex_entry", sourceId: "entry" },
+      ],
+    });
+    expect(deps.readInteractionStates).toHaveBeenCalledTimes(1);
+    expect(deps.readCurrent).toHaveBeenCalledBefore(deps.readInteractionStates);
+    expect(interactionState.mock.calls.flat()).toEqual(
+      input.ledger.map(({ toolCallId }) => toolCallId),
+    );
+    if (stopInHistory) {
+      expect(assembled).toEqual({
+        kind: "stop",
+        reason: "stop_and_show",
+        markHidden: false,
+      });
+      return;
+    }
+
+    expect(assembled.kind).toBe("ok");
+    if (assembled.kind !== "ok") throw new Error(assembled.reason);
+    const { batch, strippedToolCallIds } = assembled;
+    expect(strippedToolCallIds).toEqual(["earlier-call", "both", "call"]);
+    expect(batch.turns[0].results).toEqual([
+      {
+        toolUseId: "earlier-call",
+        content: `Error: ${input.fixedTexts.stripped}`,
+        isError: true,
+        summary: input.fixedTexts.stripped,
+        tokensUsed: 0,
+      },
+    ]);
+    expect(batch.turns[1].results).toEqual([
+      saved("kept"),
+      {
+        toolUseId: "rejected",
+        content: `Error: ${input.fixedTexts.fixed_rejected}`,
+        isError: true,
+        summary: input.fixedTexts.fixed_rejected,
+        tokensUsed: 0,
+      },
+    ]);
+    expect(
+      isAgentRunResumeResponse("agent_run_resume", {
+        status: "claimed",
+        runId: "run",
+        version: 2,
+        bundle: {
+          userMessage: input.checkpoint.origin.user,
+          assistantMessage: input.checkpoint.origin.assistant,
+          turn: input.checkpoint.turn,
+          batch,
+        },
+      }),
+    ).toBe(true);
+
+    // renderer の module 解決は Vitest に任せる（Electron の tsc は NodeNext）。
+    const rendererModule = "../../src/features/chat/agent/agentLoopResume.ts";
+    const { rebuildAgentLoopResume } = await import(rendererModule);
+    const { resume } = rebuildAgentLoopResume({
+      ...batch,
+      currentLimits: batch.savedLimits,
+      callLimitMessage: "",
+      tokenBudgetMessage: "",
+    });
+    expect([...resume.batch!.done.keys()]).toEqual(["kept", "rejected"]);
+  },
+);

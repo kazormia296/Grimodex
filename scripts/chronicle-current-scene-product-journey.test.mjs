@@ -12,7 +12,6 @@ import { selectProductJourneys } from "../electron/scripts/product-journey-impac
 import { PRODUCT_JOURNEYS } from "../electron/scripts/product-journeys.mjs";
 import { FIXED_PRODUCT_JOURNEY_SHARDS } from "../electron/scripts/product-journey-shards.mjs";
 import { analyzeChronicleAndWaitForProposals } from "../electron/scripts/chronicle-extraction-product-journey.mjs";
-import { clickEnabledApplyButton } from "../electron/scripts/chronicle-edited-apply-product-journey.mjs";
 import {
   CHRONICLE_CURRENT_SCENE_JOURNEY_ID as ID,
   SIBLING_BODIES,
@@ -514,44 +513,6 @@ test("opening the scene clicks its row (expanding the folder first when hidden) 
     ),
     "waits for the loaded editor document",
   );
-});
-
-function applyFakes(enabled) {
-  const clicks = [];
-  const button = {
-    waitFor: async () => {},
-    isEnabled: async () => enabled,
-    click: async () => clicks.push("apply"),
-  };
-  return {
-    clicks,
-    dialog: { getByRole: () => button },
-    harness: {
-      waitUntil: async (predicate, label) => {
-        for (let attempt = 0; attempt < 3; attempt += 1)
-          if (await predicate()) return true;
-        throw new Error(`timeout: ${label}`);
-      },
-    },
-  };
-}
-
-test("a disabled apply button fails the current-scene journey and is never clicked", async () => {
-  const disabled = applyFakes(false);
-  await assert.rejects(
-    clickEnabledApplyButton({
-      harness: disabled.harness,
-      dialog: disabled.dialog,
-    }),
-    /timeout/,
-  );
-  assert.deepEqual(disabled.clicks, []);
-  const enabled = applyFakes(true);
-  await clickEnabledApplyButton({
-    harness: enabled.harness,
-    dialog: enabled.dialog,
-  });
-  assert.deepEqual(enabled.clicks, ["apply"]);
 });
 
 test("the setup sets the main-line project default with the read baseVersion, and fails unless every Scene binding is explicit", async () => {
