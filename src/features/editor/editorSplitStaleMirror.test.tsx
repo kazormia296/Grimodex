@@ -1335,6 +1335,46 @@ describe("場面を開いている間の Grid・AI の書込み", () => {
     30_000,
   );
 
+  it("中央の EditorPane で AI 自動反映と打鍵の保存を2回繰り返せる", async () => {
+    readScenesThroughIpc();
+    const { left } = await openSingle();
+    const row = harness.rows[SCENE_ID]!;
+    let expected = "start.";
+
+    for (const [prose, typed] of [
+      ["[ai-1]", "[mine-1]"],
+      ["[ai-2]", "[mine-2]"],
+    ] as const) {
+      const baseVersion = row.version;
+      await act(async () => {
+        expect(
+          await autoApplyProseProposal({
+            stagingId: `ai-handoff-${baseVersion}`,
+            sceneId: SCENE_ID,
+            mode: "append",
+            text: prose,
+            baseVersion,
+          }),
+        ).toEqual({ applied: true });
+      });
+      expected += `\n${prose}`;
+      expect(row.version).toBe(baseVersion + 1);
+      expect(dbText()).toBe(expected);
+      await waitFor(() =>
+        expect(left.getText({ blockSeparator: "\n" })).toBe(expected),
+      );
+
+      await act(async () => {
+        left.commands.insertContentAt(left.state.doc.content.size - 1, typed);
+        await saveScene(SCENE_ID);
+      });
+      expected += typed;
+      expect(row.version).toBe(baseVersion + 2);
+      expect(dbText()).toBe(expected);
+      expect(left.getText({ blockSeparator: "\n" })).toBe(expected);
+    }
+  }, 30_000);
+
   it("予約済みの本文だけの写しや、引継ぎの重複・逆順で巻き戻らない", async () => {
     harness.autoSaveDelay = 60_000;
     const { left } = await openSingle();

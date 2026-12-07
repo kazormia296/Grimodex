@@ -1929,6 +1929,60 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     },
   );
 
+  it("linear で AI 自動反映と打鍵の保存を2回繰り返せる", async () => {
+    const { autoApplyProseProposal } =
+      await import("@/features/agent-writes/autoApplyProse");
+    const { unmount } = await renderLoaded();
+    const editor = lastEditor();
+    const dbText = () =>
+      getDocText(editor.schema.nodeFromJSON(JSON.parse(db.content)));
+    let expected = "主人公はと出会った。";
+
+    for (const [prose, typed, deferUntilCompositionEnd] of [
+      ["反映1", "追記1", false],
+      ["反映2", "追記2", true],
+    ] as const) {
+      const baseVersion = db.version;
+      const composing = deferUntilCompositionEnd
+        ? vi.spyOn(editor.view, "composing", "get").mockReturnValue(true)
+        : undefined;
+      await act(async () => {
+        expect(
+          await autoApplyProseProposal({
+            stagingId: `stage-${baseVersion}`,
+            sceneId: SCENE_ID,
+            mode: "append",
+            text: prose,
+            baseVersion,
+          }),
+        ).toEqual({ applied: true });
+      });
+      expected += `\n${prose}`;
+      expect(db.version).toBe(baseVersion + 1);
+      expect(dbText()).toBe(expected);
+      if (composing) {
+        act(() => {
+          composing.mockRestore();
+          editor.view.dom.dispatchEvent(new Event("compositionend"));
+        });
+      }
+      await waitFor(() => expect(getDocText(editor.state.doc)).toBe(expected));
+
+      act(() => {
+        editor.commands.insertContentAt(
+          editor.state.doc.content.size - 1,
+          typed,
+        );
+      });
+      await save();
+      expected += typed;
+      expect(db.version).toBe(baseVersion + 2);
+      expect(dbText()).toBe(expected);
+      expect(getDocText(editor.state.doc)).toBe(expected);
+    }
+    unmount();
+  });
+
   it("本文つきの引継ぎは版と同時に本文を当てる（直後に打っても反映が残る）", async () => {
     const { unmount } = await renderLoaded();
     db.content = MENTION_CONTENT.replace("主人公は", "反映後は");
