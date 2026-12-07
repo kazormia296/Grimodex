@@ -681,6 +681,18 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   };
 }
 
+/** Identity correction fields on Codex Entity rows in the Native review bundle. */
+export interface CodexEntityIdentityReviewFlags {
+  /** The current binding was chosen by a learned rule. */
+  readonly identityRuleBound?: boolean;
+  /** A learned rule has changed since the current binding was chosen. */
+  readonly identityRuleChanged?: boolean;
+  /** A current negative rule excludes the existing entry for this surface. */
+  readonly identityRuleExcluded?: boolean;
+  /** A negative rule previously filtered candidates for this proposal. */
+  readonly identityRuleExclusionApplied?: boolean;
+}
+
 export interface IdentityCorrectionExtractionApplyRequest {
   readonly projectId: string;
   readonly runId: string;
