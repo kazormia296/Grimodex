@@ -6,6 +6,7 @@ import {
 import {
   isAgentRunResumeResponse,
   parseAgentRunResumeRequest,
+  type AgentRunFixedTexts,
   type AgentRunResumeBatch,
 } from "./agentRunResumeWire.js";
 
@@ -123,6 +124,105 @@ it("再開の入力では resumeKind を拒む", () => {
       resumeKind: "batch_resume",
     }),
   ).toBeUndefined();
+});
+
+describe("再開の fixedTexts", () => {
+  const fixedTexts = {
+    alreadyExecuted: "実行済み",
+    executionFailed: "実行失敗",
+    rejected: "拒否",
+    notExecuted: "未実行",
+    staleResult: "古い結果",
+  } satisfies AgentRunFixedTexts;
+  const command = "agent_run_resume";
+  const parse = (value: unknown) =>
+    parseAgentRunResumeRequest(command, { ...resume, fixedTexts: value });
+
+  it("5 キーの訳文を入力を書き換えずに読み取る", () => {
+    const input = Object.freeze({
+      ...resume,
+      fixedTexts: Object.freeze({ ...fixedTexts }),
+    });
+    const parsed = parseAgentRunResumeRequest(command, input);
+    expect(parsed).toEqual({ ...resume, fixedTexts });
+    expect(input).toEqual({ ...resume, fixedTexts });
+    expect(parsed?.fixedTexts).not.toBe(input.fixedTexts);
+    expect(parse({ __proto__: null, ...fixedTexts })).toEqual({
+      ...resume,
+      fixedTexts,
+    });
+  });
+
+  it("省略と undefined では従来の要求を返す", () => {
+    expect(parseAgentRunResumeRequest(command, resume)).toStrictEqual(
+      parse(undefined),
+    );
+    expect(parse(undefined)).toEqual(resume);
+    expect(parse(undefined)).not.toHaveProperty("fixedTexts");
+  });
+
+  it.each([
+    ["単 byte", "x".repeat(1_024)],
+    ["多 byte", "あ".repeat(341) + "x"],
+  ])("UTF-8 の上限を適用する（%s）", (_name, boundary) => {
+    const texts = { ...fixedTexts, staleResult: boundary };
+    expect(parse(texts)).toEqual({ ...resume, fixedTexts: texts });
+    expect(parse({ ...texts, staleResult: boundary + "x" })).toBeUndefined();
+  });
+
+  it.each(Object.keys(fixedTexts))("%s の欠落や不正な値を拒む", (key) => {
+    const missing: Record<string, unknown> = { ...fixedTexts };
+    delete missing[key];
+    expect(parse(missing)).toBeUndefined();
+    expect(parse({ ...missing, extra: "余分" })).toBeUndefined();
+    for (const value of ["", 1, null, undefined, ["訳文"]]) {
+      expect(parse({ ...fixedTexts, [key]: value })).toBeUndefined();
+    }
+  });
+
+  it.each([
+    ["余分なキー", { ...fixedTexts, extra: "余分" }],
+    ["symbol キー", { ...fixedTexts, [Symbol("extra")]: "余分" }],
+    [
+      "列挙できない余分なキー",
+      Object.defineProperty({ ...fixedTexts }, "extra", { value: "余分" }),
+    ],
+    ["独自の prototype", { __proto__: {}, ...fixedTexts }],
+    ["配列", Object.assign([], fixedTexts)],
+    ["null", null],
+  ])("%s を拒む", (_name, value) => {
+    expect(parse(value)).toBeUndefined();
+  });
+
+  it("fixedTexts とその訳文の getter を呼ばずに拒む", () => {
+    const readTexts = vi.fn(() => fixedTexts);
+    const readText = vi.fn(() => fixedTexts.rejected);
+    expect(
+      parseAgentRunResumeRequest(
+        command,
+        Object.defineProperty({ ...resume }, "fixedTexts", { get: readTexts }),
+      ),
+    ).toBeUndefined();
+    expect(
+      parse(
+        Object.defineProperty({ ...fixedTexts }, "rejected", { get: readText }),
+      ),
+    ).toBeUndefined();
+    expect(readTexts).not.toHaveBeenCalled();
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["agent_run_interrupted_status", scope],
+    ["agent_run_interrupted_content", target],
+    ["agent_run_close_after_preserve", operation],
+  ] as const)("%s では fixedTexts を拒む", (other, request) => {
+    for (const value of [fixedTexts, undefined]) {
+      expect(
+        parseAgentRunResumeRequest(other, { ...request, fixedTexts: value }),
+      ).toBeUndefined();
+    }
+  });
 });
 
 describe("中断状態の resumeKind", () => {

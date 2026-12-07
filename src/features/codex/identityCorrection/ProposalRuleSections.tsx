@@ -11,7 +11,7 @@ export default function ProposalRuleSections(props: RebindRuleSectionProps) {
   return (
     <>
       <RebindRuleSection {...props} />
-      <RememberRuleSection {...props} />
+      <RememberRuleSection {...props} includeExclusion />
     </>
   );
 }

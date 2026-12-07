@@ -4,7 +4,10 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, it } from "vitest";
-import type { ResumeExposure } from "../shared/agentRunResumeJudge.js";
+import {
+  judgeResume,
+  type ResumeExposure,
+} from "../shared/agentRunResumeJudge.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
 import { readResumeCurrent } from "./agentRunResumeNow.js";
 import { createProfileEgressGate } from "./profileEgress.js";
@@ -322,4 +325,96 @@ it("Native の現在値は project ごとに限定し、非公開本文を中立
     current: currentVersions([null, null, null, null]),
     now: { entries: [], phases: [] },
   });
+}, 30_000);
+
+it("Native は削除した露出項目のゴミ箱の可視性を再開判定に渡す", async () => {
+  const cases = [
+    ["hidden", ownProject, { contextMode: "hidden" }, "blocked_hidden"],
+    ["visible", ownProject, { contextMode: "always" }, "strip"],
+    [
+      "phase-hidden",
+      ownProject,
+      {
+        contextMode: "always",
+        phases: [{ contextModeOverride: "hidden", contentOverride: body }],
+      },
+      "blocked_hidden",
+    ],
+    ["malformed", ownProject, null, "strip"],
+    // 別 project のゴミ箱の行は影響しない（fixture の `-foreign` の項目と ID が重ならない名前にする）。
+    ["elsewhere-trash", otherProject, { contextMode: "hidden" }, "strip"],
+  ] as const;
+  const own = await openFixture((db) => {
+    seedProject(db, ownProject, "", "reading", 2);
+    seedProject(db, otherProject, "-foreign", "story", 7);
+    const insert = db.prepare(
+      "INSERT INTO codex_entries (id, project_id, context_mode, summary, content, version) VALUES (?, ?, 'always', ?, ?, 2)",
+    );
+    for (const [suffix] of cases) {
+      insert.run(`${entryId}-${suffix}`, ownProject, privateText, body);
+    }
+  });
+  writeFixture(own.file, (db) => {
+    const remove = db.prepare("DELETE FROM codex_entries WHERE id = ?");
+    const trash = db.prepare(
+      `INSERT INTO trash_items
+        (id, project_id, kind, sub_kind, payload, preview_text, preview_meta, char_count, deleted_at)
+        VALUES (?, ?, 'structure-item', 'codex-entry', ?, ?, ?, 0, '2026-12-07T10:00:00Z')`,
+    );
+    for (const [suffix, projectId, visibility] of cases) {
+      const originalId = `${entryId}-${suffix}`;
+      remove.run(originalId);
+      const payload = visibility
+        ? JSON.stringify({
+            originalId,
+            name: privateText,
+            body,
+            summary: privateText,
+            ...visibility,
+          })
+        : `{"originalId":${JSON.stringify(originalId)},"contextMode":"hidden",`;
+      trash.run(
+        `trash-${suffix}`,
+        projectId,
+        payload,
+        privateText,
+        JSON.stringify({ name: privateText }),
+      );
+    }
+  });
+
+  for (const [suffix, , , kind] of cases) {
+    const id = `${entryId}-${suffix}`;
+    const saved: ResumeExposure = {
+      ...exposure,
+      items: [
+        {
+          entryId: id,
+          entryVersion: 2,
+          appliedPhases: [],
+          released: false,
+          source: "tool",
+          toolCallId: suffix,
+        },
+      ],
+    };
+    const result = await own.read({
+      projectId: ownProject,
+      exposure: saved,
+      basis: [],
+    });
+    expect(result).toMatchObject({
+      kind: "ok",
+      now: {
+        entries: [],
+        phases: [],
+        trashedHiddenEntryIds: new Set(kind === "blocked_hidden" ? [id] : []),
+      },
+    });
+    if (result.kind === "ok") {
+      expect(judgeResume(saved, result.now)).toEqual(
+        kind === "strip" ? { kind, toolCallIds: [suffix] } : { kind },
+      );
+    }
+  }
 }, 30_000);

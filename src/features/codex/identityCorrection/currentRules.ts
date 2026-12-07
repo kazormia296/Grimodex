@@ -1,18 +1,19 @@
 import type { IdentityCorrectionRuleRevisionRow } from "../identityCorrectionApi";
 
 /**
- * この項目に結ぶ、今の「この表記はこの項目」の規則。`identity_correction_rules_list` は今の版
+ * この項目に結ぶ／結ばない、今の表記規則。`identity_correction_rules_list` は今の版
  * （有効で、置き換えられていないもの）だけを返すので、種類・結び先・状態で絞るだけでよい。
  * 並びは表記、作品全体、場面の順で安定させる。
  */
-export function mustLinkRulesForEntry(
+export function currentSurfaceRulesForEntry(
   rows: readonly IdentityCorrectionRuleRevisionRow[],
   entryId: string,
 ): IdentityCorrectionRuleRevisionRow[] {
   return rows
     .filter(
       (row) =>
-        row.kind === "must-link-surface" &&
+        (row.kind === "must-link-surface" ||
+          row.kind === "cannot-link-surface") &&
         row.state === "active" &&
         row.entry_id === entryId &&
         typeof row.surface_text === "string" &&

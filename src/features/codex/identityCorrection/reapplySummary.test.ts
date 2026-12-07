@@ -21,13 +21,15 @@ describe("summarizeReapply", () => {
   it("直した件数は、規則で結んだ分と元の結び先に戻した分の合計で、0 件の理由は含めない", () => {
     expect(summarizeReapply({ ...ZERO, bound: 2, restored: 1 })).toEqual({
       fixed: 3,
+      unbound: 0,
       notFixed: [],
     });
   });
 
-  it("結び先を外した件数を受け取り、従来の表示用集計を保つ", () => {
+  it("結び先を外した件数を別に集計する", () => {
     expect(summarizeReapply({ ...ZERO, unbound: 1 })).toEqual({
       fixed: 0,
+      unbound: 1,
       notFixed: [],
     });
   });
@@ -35,6 +37,7 @@ describe("summarizeReapply", () => {
   it("結び先が変わらなかった提案は、直さなかった提案に数えない", () => {
     expect(summarizeReapply({ ...ZERO, unchanged: 5 })).toEqual({
       fixed: 0,
+      unbound: 0,
       notFixed: [],
     });
   });
@@ -56,6 +59,7 @@ describe("summarizeReapply", () => {
       }),
     ).toEqual({
       fixed: 3,
+      unbound: 0,
       notFixed: [
         { reason: "approved", count: 1 },
         { reason: "held", count: 2 },
@@ -74,17 +78,20 @@ describe("mergeReapplySummaries", () => {
     const first = summarizeReapply({
       ...ZERO,
       bound: 1,
+      unbound: 1,
       stale: 2,
       approved: 1,
     });
     const second = summarizeReapply({
       ...ZERO,
       restored: 2,
+      unbound: 2,
       approved: 2,
       unsupported: 1,
     });
     expect(mergeReapplySummaries([first, second])).toEqual({
       fixed: 3,
+      unbound: 3,
       notFixed: [
         { reason: "approved", count: 3 },
         { reason: "stale", count: 2 },
@@ -96,6 +103,10 @@ describe("mergeReapplySummaries", () => {
   it("1 件だけならそのまま、0 件なら何も直さず理由も無い", () => {
     const only = summarizeReapply({ ...ZERO, bound: 2 });
     expect(mergeReapplySummaries([only])).toEqual(only);
-    expect(mergeReapplySummaries([])).toEqual({ fixed: 0, notFixed: [] });
+    expect(mergeReapplySummaries([])).toEqual({
+      fixed: 0,
+      unbound: 0,
+      notFixed: [],
+    });
   });
 });
