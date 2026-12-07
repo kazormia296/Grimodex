@@ -118,7 +118,7 @@ pub struct SceneAuthorshipSpanInput {
 pub struct SceneForeshadowSetupInput {
     pub id: String,
     pub foreshadow_id: String,
-    pub base_version: i64,
+    pub base_version: Option<i64>,
     pub from_pos: i64,
     pub to_pos: i64,
 }
@@ -127,7 +127,7 @@ pub struct SceneForeshadowSetupInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SceneForeshadowPayoffInput {
     pub foreshadow_id: String,
-    pub base_version: i64,
+    pub base_version: Option<i64>,
     pub from_pos: i64,
     pub to_pos: i64,
 }
@@ -316,31 +316,89 @@ fn validate_payload(payload: &SaveSceneBodyBundlePayload) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn validate_foreshadow_payload(payload: &SaveSceneBodyBundlePayload) -> anyhow::Result<()> {
+fn owned_foreshadow_exists(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    foreshadow_id: &str,
+    anchor_kind: &str,
+    anchor_id: &str,
+) -> anyhow::Result<bool> {
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT project_id FROM foreshadows WHERE id = ?1",
+            [foreshadow_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(owner) = owner else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        owner == project_id,
+        "foreshadow {anchor_kind} '{anchor_id}' is not owned by project '{project_id}'"
+    );
+    Ok(true)
+}
+
+#[derive(Default)]
+struct ValidatedForeshadowAnchors<'a> {
+    setups: Vec<&'a SceneForeshadowSetupInput>,
+    payoffs: Vec<(&'a SceneForeshadowPayoffInput, i64)>,
+}
+
+fn validate_foreshadow_payload<'a>(
+    conn: &rusqlite::Connection,
+    payload: &'a SaveSceneBodyBundlePayload,
+) -> anyhow::Result<ValidatedForeshadowAnchors<'a>> {
+    let mut anchors = ValidatedForeshadowAnchors::default();
     for setup in &payload.foreshadow_setups {
+        if !owned_foreshadow_exists(
+            conn,
+            &payload.project_id,
+            &setup.foreshadow_id,
+            "setup",
+            &setup.id,
+        )? {
+            continue;
+        }
+        let base_version = setup
+            .base_version
+            .ok_or_else(|| anyhow::anyhow!("foreshadow setup baseVersion must be present"))?;
         if setup.id.is_empty()
             || setup.foreshadow_id.is_empty()
             || setup.from_pos < 0
             || setup.to_pos < setup.from_pos
-            || setup.base_version < 0
+            || base_version < 0
         {
             anyhow::bail!("invalid foreshadow setup anchor");
         }
-        if payload.foreshadow_base_versions.get(&setup.foreshadow_id) != Some(&setup.base_version) {
+        if payload.foreshadow_base_versions.get(&setup.foreshadow_id) != Some(&base_version) {
             anyhow::bail!("foreshadow setup baseVersion disagrees with scene snapshot");
         }
+        anchors.setups.push(setup);
     }
     let mut payoff_ids = HashSet::new();
     for payoff in &payload.foreshadow_payoffs {
+        if !owned_foreshadow_exists(
+            conn,
+            &payload.project_id,
+            &payoff.foreshadow_id,
+            "payoff",
+            &payoff.foreshadow_id,
+        )? {
+            continue;
+        }
         if payoff.foreshadow_id.is_empty() || payoff.from_pos < 0 || payoff.to_pos < payoff.from_pos
         {
             anyhow::bail!("invalid foreshadow payoff anchor");
         }
-        if payoff.base_version < 0 {
+        let base_version = payoff
+            .base_version
+            .ok_or_else(|| anyhow::anyhow!("foreshadow payoff baseVersion must be present"))?;
+        if base_version < 0 {
             anyhow::bail!("foreshadow payoff baseVersion must be non-negative");
         }
-        if payload.foreshadow_base_versions.get(&payoff.foreshadow_id) != Some(&payoff.base_version)
-        {
+        if payload.foreshadow_base_versions.get(&payoff.foreshadow_id) != Some(&base_version) {
             anyhow::bail!("foreshadow payoff baseVersion disagrees with scene snapshot");
         }
         if !payoff_ids.insert(payoff.foreshadow_id.as_str()) {
@@ -349,8 +407,9 @@ fn validate_foreshadow_payload(payload: &SaveSceneBodyBundlePayload) -> anyhow::
                 payoff.foreshadow_id
             );
         }
+        anchors.payoffs.push((payoff, base_version));
     }
-    Ok(())
+    Ok(anchors)
 }
 
 pub fn save_scene_body_bundle(
@@ -379,9 +438,6 @@ pub fn save_scene_body_bundle(
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<SaveSceneBodyBundleResult> {
             let is_note = note_body_save::is_note(conn, &payload.project_id, &payload.scene_id)?;
-            if !is_note {
-                validate_foreshadow_payload(&payload)?;
-            }
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
                 return replay_scene_body_bundle_result(
                     conn,
@@ -390,6 +446,14 @@ pub fn save_scene_body_bundle(
                     is_note,
                 );
             }
+            // Foreshadow anchors require a scene, so note marks stay in the document JSON.
+            let handle_foreshadows = !is_note;
+            let foreshadow_anchors = if handle_foreshadows {
+                validate_foreshadow_payload(conn, &payload)?
+            } else {
+                ValidatedForeshadowAnchors::default()
+            };
+            let write_foreshadows = payload.include_sidecars && handle_foreshadows;
             let before_scene = if is_note {
                 crate::canonical_feed_snapshots::canonical_tree_node_snapshot(
                     conn,
@@ -411,8 +475,6 @@ pub fn save_scene_body_bundle(
                 )?;
                 before
             };
-            // Foreshadow anchors require a scene, so note marks stay in the document JSON.
-            let write_foreshadows = payload.include_sidecars && !is_note;
             let mut before_foreshadows = BTreeMap::new();
             if write_foreshadows {
                 for foreshadow_id in payload.foreshadow_base_versions.keys() {
@@ -501,22 +563,7 @@ pub fn save_scene_body_bundle(
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let mut valid_setup_ids = Vec::new();
                 let mut touched_roots = BTreeSet::new();
-                for setup in &payload.foreshadow_setups {
-                    let exists: bool = conn.query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM foreshadows
-                             WHERE id = ?1 AND project_id = ?2
-                        )",
-                        params![setup.foreshadow_id, payload.project_id],
-                        |row| row.get(0),
-                    )?;
-                    if !exists {
-                        anyhow::bail!(
-                            "foreshadow setup '{}' is not owned by project '{}'",
-                            setup.id,
-                            payload.project_id
-                        );
-                    }
+                for setup in foreshadow_anchors.setups {
                     let existing: Option<(String, String, String, i64, i64, i64)> = conn
                         .query_row(
                             "SELECT foreshadow_id, scene_id, semantic_key,
@@ -592,7 +639,7 @@ pub fn save_scene_body_bundle(
                     touched_roots.insert(setup.foreshadow_id.clone());
                     valid_setup_ids.push(setup.id.clone());
                 }
-                for payoff in &payload.foreshadow_payoffs {
+                for (payoff, base_version) in foreshadow_anchors.payoffs {
                     let current: Option<PayoffRootState> = conn
                         .query_row(
                         "SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos, version
@@ -614,10 +661,10 @@ pub fn save_scene_body_bundle(
                         && current_to == Some(payoff.to_pos);
                     if !unchanged {
                         anyhow::ensure!(
-                            current_version == payoff.base_version,
+                            current_version == base_version,
                             "FORESHADOW_VERSION_MISMATCH: payoff '{}' expected version {}, found {}",
                             payoff.foreshadow_id,
-                            payoff.base_version,
+                            base_version,
                             current_version
                         );
                         let affected = conn.execute(
@@ -633,19 +680,20 @@ pub fn save_scene_body_bundle(
                             payoff.to_pos,
                             payoff.foreshadow_id,
                             payload.project_id,
-                            payoff.base_version,
+                            base_version,
                         ],
                         )?;
                         anyhow::ensure!(
                             affected == 1,
                             "FORESHADOW_VERSION_MISMATCH: payoff '{}' expected version {}",
                             payoff.foreshadow_id,
-                            payoff.base_version
+                            base_version
                         );
                         changed_roots.insert(payoff.foreshadow_id.clone());
                     }
                     touched_roots.insert(payoff.foreshadow_id.clone());
                 }
+                // A deleted setup cannot make a non-empty document authoritative for orphaning.
                 if !valid_setup_ids.is_empty() || payload.doc_content_size <= 2 {
                     let valid: HashSet<&str> = valid_setup_ids.iter().map(String::as_str).collect();
                     let mut statement = conn.prepare(
@@ -1116,13 +1164,13 @@ mod tests {
             foreshadow_setups: vec![SceneForeshadowSetupInput {
                 id: "setup-current".into(),
                 foreshadow_id: "f1".into(),
-                base_version: 0,
+                base_version: Some(0),
                 from_pos: 2,
                 to_pos: 5,
             }],
             foreshadow_payoffs: vec![SceneForeshadowPayoffInput {
                 foreshadow_id: "f2".into(),
-                base_version: 0,
+                base_version: Some(0),
                 from_pos: 6,
                 to_pos: 9,
             }],
@@ -1146,7 +1194,15 @@ mod tests {
     #[test]
     fn saves_content_and_sidecars_in_one_bundle() {
         let db = test_db();
-        let result = save_scene_body_bundle(&db, payload()).expect("save");
+        let mut input = payload();
+        input.foreshadow_setups.push(SceneForeshadowSetupInput {
+            id: "deleted-setup".into(),
+            foreshadow_id: "deleted-root".into(),
+            base_version: Some(0),
+            from_pos: 10,
+            to_pos: 12,
+        });
+        let result = save_scene_body_bundle(&db, input).expect("save mixed bundle");
         assert_eq!(result.content_version, 1);
         assert_eq!(result.placed_beat_preview.as_deref(), Some("[\"beat\"]"));
         assert_eq!(result.db_transaction_count, 1);
@@ -1693,6 +1749,68 @@ mod tests {
     }
 
     #[test]
+    fn skips_missing_foreshadows_before_version_checks_and_orphaning() {
+        let db = test_db();
+        let mut input = payload();
+        input.foreshadow_setups[0].foreshadow_id = "deleted-setup-root".into();
+        input.foreshadow_payoffs[0].foreshadow_id = "deleted-payoff-root".into();
+        input.foreshadow_base_versions.extend([
+            ("deleted-setup-root".to_owned(), 7),
+            ("deleted-payoff-root".to_owned(), 0),
+        ]);
+        let mut separated_payoff = input.foreshadow_payoffs[0].clone();
+        separated_payoff.from_pos = 11;
+        separated_payoff.to_pos = 14;
+        input.foreshadow_payoffs.push(separated_payoff);
+        let content = input.content_json.clone();
+
+        let result = save_scene_body_bundle(&db, input).expect("save past deleted roots");
+        assert_eq!(result.content_version, 1);
+        assert!(result.foreshadow_rows.is_empty());
+        let rows = db
+            .execute(
+                "SELECT content, version,
+                        (SELECT COUNT(*) FROM foreshadow_setups) AS setups,
+                        (SELECT is_orphan FROM foreshadow_setups WHERE id = 'setup-stale') AS orphan,
+                        (SELECT COUNT(*) FROM narrative_change_events) AS feed_events
+                   FROM tree_nodes WHERE id = 's1'",
+                &[],
+                "get",
+            )
+            .expect("read scene and sidecars");
+        assert_eq!(rows[0]["content"], content);
+        assert_eq!(rows[0]["version"], 1);
+        assert_eq!(rows[0]["setups"], 1);
+        assert_eq!(rows[0]["orphan"], 0);
+        assert_eq!(rows[0]["feed_events"], 1);
+    }
+
+    #[test]
+    fn rejects_live_anchors_without_versions_even_with_cached_versions() {
+        let db = test_db();
+        let mut setup = payload();
+        setup.foreshadow_setups[0].base_version = None;
+        let mut payoff = payload();
+        payoff.foreshadow_payoffs[0].base_version = None;
+        for (input, kind) in [(setup, "setup"), (payoff, "payoff")] {
+            let error =
+                save_scene_body_bundle(&db, input).expect_err("live anchor needs a version");
+            assert!(error
+                .to_string()
+                .contains(&format!("foreshadow {kind} baseVersion")));
+        }
+        let rows = db
+            .execute(
+                "SELECT content, version FROM tree_nodes WHERE id = 's1'",
+                &[],
+                "get",
+            )
+            .expect("read unchanged scene");
+        assert_eq!(rows[0]["content"], "{\"old\":true}");
+        assert_eq!(rows[0]["version"], 0);
+    }
+
+    #[test]
     fn rejects_foreign_foreshadow_setup_without_mutating_scene() {
         let db = test_db();
         db.execute(
@@ -1820,13 +1938,20 @@ mod tests {
 
         let rows = db
             .execute(
-                "SELECT content, version FROM tree_nodes WHERE id = 's1'",
+                "SELECT content, version,
+                        (SELECT COUNT(*) FROM foreshadow_setups) AS setups,
+                        (SELECT is_orphan FROM foreshadow_setups WHERE id = 'setup-stale') AS orphan,
+                        (SELECT COUNT(*) FROM narrative_change_events) AS feed_events
+                   FROM tree_nodes WHERE id = 's1'",
                 &[],
                 "load after foreign payoff",
             )
             .expect("load after foreign payoff");
         assert_eq!(rows[0]["content"], "{\"old\":true}");
         assert_eq!(rows[0]["version"], 0);
+        assert_eq!(rows[0]["setups"], 1);
+        assert_eq!(rows[0]["orphan"], 0);
+        assert_eq!(rows[0]["feed_events"], 0);
         let root = db
             .execute(
                 "SELECT version FROM foreshadows WHERE id = 'f-foreign'",

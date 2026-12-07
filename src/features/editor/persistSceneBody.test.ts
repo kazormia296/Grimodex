@@ -436,22 +436,45 @@ describe("persistSceneBody — DB-native scene", () => {
         ]),
       ]);
 
-      if (nodeType === "scene") {
-        await expect(persistSceneBody("scene-1", doc)).rejects.toThrow(
-          "Foreshadow setup 'fs-1' has no valid baseVersion",
-        );
-        expect(h.saveSceneBodyBundle).not.toHaveBeenCalled();
-        return;
-      }
-
       await persistSceneBody("scene-1", doc);
 
+      const isScene = nodeType === "scene";
       expect(h.saveSceneBodyBundle).toHaveBeenCalledWith(
         expect.objectContaining({
           contentJson: JSON.stringify(doc.toJSON()),
-          foreshadowSetups: [],
-          foreshadowPayoffs: [],
-          foreshadowBaseVersions: {},
+          foreshadowSetups: isScene
+            ? [
+                { id: "setup-1", foreshadowId: "fs-1", fromPos: 1, toPos: 4 },
+                {
+                  id: "setup-2",
+                  foreshadowId: "fs-2",
+                  fromPos: 4,
+                  toPos: 6,
+                  baseVersion: 1,
+                },
+                {
+                  id: "setup-3",
+                  foreshadowId: "fs-2",
+                  fromPos: 6,
+                  toPos: 8,
+                  baseVersion: 2,
+                },
+              ]
+            : [],
+          foreshadowPayoffs: isScene
+            ? [
+                { foreshadowId: "fs-3", fromPos: 8, toPos: 10, baseVersion: 3 },
+                {
+                  foreshadowId: "fs-3",
+                  fromPos: 12,
+                  toPos: 14,
+                  baseVersion: 3,
+                },
+              ]
+            : [],
+          foreshadowBaseVersions: isScene
+            ? { "cached-foreshadow": 7, "fs-2": 2, "fs-3": 3 }
+            : {},
           includeSidecars: true,
         }),
       );

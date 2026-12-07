@@ -465,7 +465,7 @@ fn note_body_save_keeps_foreshadow_marks_only_in_document() {
         .push(super::SceneForeshadowSetupInput {
             id: "setup-note".into(),
             foreshadow_id: "foreshadow".into(),
-            base_version: version,
+            base_version: Some(version),
             from_pos: 1,
             to_pos: 3,
         });
@@ -473,7 +473,7 @@ fn note_body_save_keeps_foreshadow_marks_only_in_document() {
         .foreshadow_payoffs
         .push(super::SceneForeshadowPayoffInput {
             foreshadow_id: "foreshadow".into(),
-            base_version: version,
+            base_version: Some(version),
             from_pos: 3,
             to_pos: 5,
         });

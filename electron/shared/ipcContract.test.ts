@@ -5247,6 +5247,13 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
 
   it("save_scene_body_bundle: typed snapshot を1 payloadで渡して結果をparseする", async () => {
     const { backend, calls } = fakeBackend();
+    const setup = { id: "setup-1", foreshadowId: "fs-1", fromPos: 1, toPos: 2 };
+    const payoff = {
+      foreshadowId: "fs-2",
+      fromPos: 1,
+      toPos: 2,
+      baseVersion: null,
+    };
     const payload = {
       sceneId: "s1",
       projectId: "p1",
@@ -5271,8 +5278,8 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       unplacedBeatsDoc: "[]",
       unplacedBeatPreview: null,
       authorshipSpans: [],
-      foreshadowSetups: [],
-      foreshadowPayoffs: [],
+      foreshadowSetups: [setup],
+      foreshadowPayoffs: [payoff],
       foreshadowBaseVersions: {},
       annotationAnchors: [],
       beatMentions: [],
@@ -5296,6 +5303,24 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         foreshadowRows: [],
       },
     });
+
+    for (const baseVersion of ["2", -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      for (const invalidAnchors of [
+        { foreshadowSetups: [{ ...setup, baseVersion }] },
+        { foreshadowPayoffs: [{ ...payoff, baseVersion }] },
+      ]) {
+        const rejected = await dispatchInvoke(
+          "save_scene_body_bundle",
+          { payload: { ...payload, ...invalidAnchors } },
+          { backend, shell: noShell },
+        );
+        expect(rejected).toMatchObject({
+          ok: false,
+          error: expect.stringContaining("baseVersion"),
+        });
+      }
+    }
+    expect(calls).toHaveLength(1);
   });
 
   it("save_scene_body_bundle: caller identity 欠落は native 前に拒否する", async () => {
