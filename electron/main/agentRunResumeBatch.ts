@@ -12,6 +12,8 @@ type SavedResult = Omit<
   Extract<AgentRunCheckpointCut, { kind: "tool_result" }>,
   "kind"
 >;
+// renderer は判定しない（main が済ませた）ので、basis と露出は renderer に渡さない。
+type BatchResult = Omit<SavedResult, "basis" | "exposure">;
 type FixedResultKey =
   | Extract<ApprovalLedgerAction, `fixed_${string}`>
   | "stripped";
@@ -25,7 +27,7 @@ export interface AgentRunResumeBatch {
     text: string;
     thinkingBlocks: { thinking: string; signature: string }[];
     toolUses: { id: string; name: string; input: Record<string, unknown> }[];
-    results: SavedResult[];
+    results: BatchResult[];
   }[];
   counters: Checkpoint["counters"];
   phase: "awaiting_response" | "batch";
@@ -223,8 +225,7 @@ export function foldBatchResume(input: {
               fixed = "stripped";
               break;
             }
-            const { content, isError, summary, tokensUsed, basis, exposure } =
-              saved;
+            const { content, isError, summary, tokensUsed, exposure } = saved;
             const exposureKind = Object.hasOwn(AGENT_RUN_TOOL_EXPOSURE, name)
               ? AGENT_RUN_TOOL_EXPOSURE[
                   name as keyof typeof AGENT_RUN_TOOL_EXPOSURE
@@ -249,8 +250,6 @@ export function foldBatchResume(input: {
               isError,
               summary,
               tokensUsed,
-              ...(basis === undefined ? {} : { basis }),
-              ...(exposure === undefined ? {} : { exposure }),
             });
             continue;
           }

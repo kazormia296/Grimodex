@@ -33,6 +33,12 @@ const savedResult = {
   ],
 };
 
+// renderer は判定しないので、basis と露出は batch に載せない（結果の 5 欄だけ）。
+const projected = (
+  { toolUseId, content, isError, summary, tokensUsed }: typeof savedResult,
+  id = toolUseId,
+) => ({ toolUseId: id, content, isError, summary, tokensUsed });
+
 function ledgerRow(
   toolCallId: string,
   executionId: string,
@@ -146,8 +152,11 @@ describe("最後の応答の突き合わせ", () => {
     ]);
   });
 
-  it("reuse_result で保存した結果と根拠を写す", () => {
-    expect(fold(fixture()).turns[1].results).toEqual([savedResult]);
+  it("reuse_result で保存した結果の 5 欄だけを写し、basis と露出は渡さない", () => {
+    const [result] = fold(fixture()).turns[1].results;
+    expect(result).toStrictEqual(projected(savedResult));
+    expect(Object.keys(result)).not.toContain("basis");
+    expect(Object.keys(result)).not.toContain("exposure");
   });
 
   it.each(["execute", "reissue_card"] as const)(
@@ -257,7 +266,9 @@ describe("再開判定", () => {
       const result = { ...input.checkpoint.conversation[turn].results[0] };
       delete result.basis;
       input.checkpoint.conversation[turn].results = [result];
-      expect(fold(input).turns[turn].results).toEqual([result]);
+      expect(fold(input).turns[turn].results).toEqual([
+        projected(result as typeof savedResult),
+      ]);
     },
   );
 
@@ -324,7 +335,7 @@ describe("バッチの形と整合性", () => {
               input: input.ledger[1].canonicalArgs,
             },
           ],
-          results: [{ ...savedResult, toolUseId: "prior" }],
+          results: [projected(savedResult, "prior")],
         },
         {
           text: "最後の応答",
@@ -336,7 +347,7 @@ describe("バッチの形と整合性", () => {
               input: input.ledger[0].canonicalArgs,
             },
           ],
-          results: [savedResult],
+          results: [projected(savedResult)],
         },
       ],
       counters,
