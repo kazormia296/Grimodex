@@ -34,6 +34,7 @@ interface ApprovalReadOwner {
   readonly identity: MainIssuedCallerIdentity;
   readonly projectId: string;
   readonly sender: { readonly id: number; isDestroyed(): boolean };
+  readonly senderIsCurrent?: () => boolean;
   readonly trackInFlight?: MainReadHooks["trackInFlight"];
 }
 
@@ -52,6 +53,7 @@ export function createMainAgentApprovalExchange(
       !identity.workspaceId ||
       sender.id !== identity.senderId ||
       sender.isDestroyed() ||
+      owner.senderIsCurrent?.() === false ||
       profile.restricted ||
       profile.activating ||
       profile.unavailable ||
@@ -102,6 +104,7 @@ export function createMainAgentApprovalExchange(
         canonicalInputDigest,
         approvedTarget: target,
         origin: "approval-exchange",
+        stillApproved: () => !call.signal.aborted && isLive(),
         ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
       });
       if (!prepared) return null;

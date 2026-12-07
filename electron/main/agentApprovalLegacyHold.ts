@@ -105,7 +105,14 @@ export function createLegacyAgentApprovalHold({
       if (run.kind !== "recorded") return;
 
       const exchange = createExchange(
-        { backend, profile, identity: callerIdentity, projectId, sender },
+        {
+          backend,
+          profile,
+          identity: callerIdentity,
+          projectId,
+          sender,
+          senderIsCurrent,
+        },
         {
           port: recorder,
           buildCard: buildAgentApprovalCard,

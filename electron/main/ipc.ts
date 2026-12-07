@@ -91,6 +91,7 @@ import {
 } from "./nir1LocalGeneration.js";
 import { chatAgentIrGateRefusal } from "./chatAgentIr.js";
 import {
+  AGENT_APPROVAL_PROTECTED_TOOLS,
   AGENT_APPROVAL_VERSIONED_TOOLS,
   agentApprovalExpectedKind,
   agentApprovalRequiresBodyWrite,
@@ -273,6 +274,8 @@ export interface AgentAuthorityCapabilityRecord {
   readonly canonicalInputDigest: string;
   readonly mainOwnedProvenanceId: string;
   readonly origin?: "approval-exchange";
+  readonly issuer?: "mastra";
+  readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
   readonly ledgerCall?: AgentLedgerCall;
   readonly issuedAt: number;
@@ -500,6 +503,8 @@ export interface PrepareAgentAuthorityCapabilityInput {
   readonly canonicalInputDigest: string;
   readonly ttlMs: number;
   readonly origin?: "approval-exchange";
+  readonly issuer?: "mastra";
+  readonly stillApproved?: () => boolean;
   readonly approvedTarget?: AgentApprovalApprovedTarget;
 }
 
@@ -546,6 +551,8 @@ export function prepareAgentAuthorityCapability(
     canonicalInputDigest: input.canonicalInputDigest,
     mainOwnedProvenanceId,
     ...(input.origin ? { origin: input.origin } : {}),
+    ...(input.issuer ? { issuer: input.issuer } : {}),
+    ...(input.stillApproved ? { stillApproved: input.stillApproved } : {}),
     ...(input.approvedTarget !== undefined
       ? {
           approvedTarget: {
@@ -1400,7 +1407,15 @@ export async function issueAgentAuthorityCapabilitiesForSender(
   backend: NapiBackendLike | null,
   callerIdentity?: MainIssuedCallerIdentity,
   deferActivation?: (activate: () => void) => void,
-  ledger?: AgentLedgerIssuer,
+  {
+    ledger,
+    issuer,
+    legacyApprovalEnabled,
+  }: {
+    ledger?: AgentLedgerIssuer;
+    issuer?: "mastra";
+    legacyApprovalEnabled?: boolean;
+  } = {},
 ): Promise<unknown> {
   if (!backend || !isRecord(args.auditContext)) return response;
   if (args.auditContext.pathId !== "chat_agent_main") return response;
@@ -1426,7 +1441,8 @@ export async function issueAgentAuthorityCapabilitiesForSender(
     if (
       !definition ||
       !isNonEmptyTrimmedString(toolCallId) ||
-      !isNonEmptyTrimmedString(toolName)
+      !isNonEmptyTrimmedString(toolName) ||
+      (legacyApprovalEnabled && AGENT_APPROVAL_PROTECTED_TOOLS.has(toolName))
     ) {
       continue;
     }
@@ -1462,6 +1478,7 @@ export async function issueAgentAuthorityCapabilitiesForSender(
       modelInput: cloneJsonRecord(block.input),
       canonicalInputDigest,
       ttlMs: AGENT_AUTHORITY_CAPABILITY_TTL_MS,
+      issuer,
     });
     if (!prepared) continue;
     if (
@@ -1487,6 +1504,7 @@ export function consumeAgentAuthorityCapability(
   cmd: string,
   payload: CommandArgs,
   senderId: number,
+  legacyApprovalEnabled = false,
 ): AgentAuthorityCapabilityRecord | null {
   const capability = payload.agentAuthorityCapability;
   if (!isNonEmptyTrimmedString(capability)) return null;
@@ -1496,6 +1514,16 @@ export function consumeAgentAuthorityCapability(
   // Capabilities are one-shot. A malformed/re-targeted attempt must not leave
   // a valid token available for replay in a later renderer invocation.
   agentAuthorityCapabilities.delete(capability);
+  // 旗が開いている時の保護の道具は、直前の検査を持つ交換の許可か、Mastra の発行だけを通す。
+  if (
+    legacyApprovalEnabled &&
+    AGENT_APPROVAL_PROTECTED_TOOLS.has(record.toolName) &&
+    !(record.origin === "approval-exchange"
+      ? record.stillApproved
+      : record.issuer === "mastra")
+  ) {
+    return null;
+  }
   const projectId = payload.projectId;
   const requestId = payload.requestId;
   const toolCallId = payload.toolCallId;
@@ -1826,6 +1854,7 @@ export function bindRendererAuthorityForIpc(
   args: CommandArgs,
   senderId?: number,
   onCapability?: (capability: AgentAuthorityCapabilityRecord) => void,
+  legacyApprovalEnabled = false,
 ): CommandArgs {
   const directPayloadCommand = cmd === "foreshadow_setup_create_ai";
   const payloadKey =
@@ -1878,6 +1907,7 @@ export function bindRendererAuthorityForIpc(
         cmd,
         payload,
         senderId,
+        legacyApprovalEnabled,
       );
       if (!capability) {
         const invalidPayload = { ...payload, authorityRoute: "" };
@@ -2062,8 +2092,12 @@ export function registerIpcRouter(
   ) => Promise<boolean>,
   /** DR-JF-14: panel windows ride the main window's workspace. */
   panelWorkspace?: PanelWorkspaceFollow,
-  agentApprovalWiring?: AgentApprovalIpcWiring,
+  agentApprovalWiring?: AgentApprovalIpcWiring & {
+    readonly legacyApprovalEnabled?: boolean;
+  },
 ): void {
+  const legacyApprovalEnabled =
+    agentApprovalWiring?.legacyApprovalEnabled === true;
   // 監視の登録が途中で投げた窓は、再読込を見落とし得るので、以後の承認も預からない。
   const unwatchableSenders = new WeakSet<object>();
   const agentLedgerSettle = legacyRunRecording.enabled
@@ -2241,11 +2275,18 @@ export function registerIpcRouter(
           cmd,
           approvalOwnerIsCurrent,
         );
+        let stillApproved: AgentAuthorityCapabilityRecord["stillApproved"];
         const canonicalArgs = bindRendererAuthorityForIpc(
           cmd,
           rawArgs,
           event.sender.id,
-          ledger?.bindCapability,
+          (capability) => {
+            const { stillApproved: check, expiresAt } = capability;
+            // 承認の後の期限は、受付だけでなく書込みの直前にも守る。
+            if (check) stillApproved = () => Date.now() < expiresAt && check();
+            ledger?.bindCapability(capability);
+          },
+          legacyApprovalEnabled,
         );
         const boundArgs = relatedScenesAuthority.bind(
           cmd,
@@ -2313,11 +2354,18 @@ export function registerIpcRouter(
               : { status: "unavailable" },
           };
         }
-        const assertInvoke = () =>
+        const assertStillApproved = () => {
+          if (stillApproved && !stillApproved()) {
+            throw new Error("AGENT_APPROVAL_OWNER_UNAVAILABLE");
+          }
+        };
+        const assertInvoke = () => {
           profileEgress?.assertInvoke(cmd, dispatchArgs);
+          assertStillApproved();
+        };
         try {
           ledger?.assertAdmitted(canonicalArgs);
-          assertInvoke();
+          profileEgress?.assertInvoke(cmd, dispatchArgs);
         } catch (error) {
           if (ledger) await ledger.failBeforeDispatch();
           return { ok: false, error: toErrorString(error) };
@@ -2416,6 +2464,8 @@ export function registerIpcRouter(
           const releaseStream =
             aiStreamTerminals?.track(event.sender.id, cmd, args) ?? null;
           try {
+            // 台帳の有無や分岐によらず、Native の直前で確かめる。
+            assertStillApproved();
             return await dispatchInvoke(cmd, args, {
               backend,
               shell: {
@@ -2494,12 +2544,15 @@ export function registerIpcRouter(
                   backend,
                   callerIdentity,
                   undefined,
-                  agentLedgerSettle
-                    ? {
-                        settle: agentLedgerSettle,
-                        ownerIsCurrent: approvalOwnerIsCurrent,
-                      }
-                    : undefined,
+                  {
+                    legacyApprovalEnabled,
+                    ledger: agentLedgerSettle
+                      ? {
+                          settle: agentLedgerSettle,
+                          ownerIsCurrent: approvalOwnerIsCurrent,
+                        }
+                      : undefined,
+                  },
                 ),
             });
           } finally {

@@ -1,5 +1,11 @@
 import { ipcMain } from "electron";
 import { describe, expect, it, vi } from "vitest";
+import {
+  AGENT_APPROVAL_ANSWER_COMMAND,
+  AGENT_APPROVAL_BEGIN_COMMAND,
+  parseAgentApprovalBeginResult,
+} from "../shared/agentApprovalChannel.js";
+import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import { IPC_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import { IPC, type NapiBackendLike } from "../shared/ipcContract.js";
 import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
@@ -18,8 +24,14 @@ import type {
   AgentRunResolver,
 } from "./agentRunRecorderPort.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
-import { registerIpcRouter, type LegacyRunRecording } from "./ipc.js";
+import {
+  AGENT_TOOL_COMMANDS,
+  agentAuthorityRequestId,
+  registerIpcRouter,
+  type LegacyRunRecording,
+} from "./ipc.js";
 import type { ProfileEgressGate } from "./profileEgress.js";
+import { getWindow } from "./windows.js";
 
 vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: () => null },
@@ -31,6 +43,7 @@ vi.mock("./shellCommands.js", () => ({
 }));
 vi.mock("./windows.js", () => ({
   focusPanelWindow: vi.fn(),
+  getWindow: vi.fn(),
   hasPanelWindow: vi.fn(),
   openPanelWindow: vi.fn(),
 }));
@@ -69,6 +82,7 @@ const args = {
   auditContext,
   chatMessageId: "message",
 };
+const SEND_AGENT_MESSAGE = "send_agent_message";
 const callKey = (toolCallId: string) => ({
   senderId: sender.id,
   executionId: auditContext.executionId,
@@ -187,6 +201,7 @@ function fixture({ realExchange = false, register = true } = {}) {
     recorder,
     runs,
     waits,
+    hold,
     submit,
     senderIsCurrent,
     isCurrent,
@@ -200,6 +215,30 @@ function fixture({ realExchange = false, register = true } = {}) {
     getAwaiting,
     setTimer,
   };
+}
+
+async function recordToolCall(
+  recorder: FakeAgentRunApprovalPort,
+  runId: string,
+  block: ReturnType<typeof protectedCall>,
+) {
+  recorder.createRunningRun(runId);
+  const argsDigest = agentToolInputDigest(block.name, block.input);
+  if (!argsDigest) throw new Error("Expected a tool digest");
+  await recorder.appendToolCalls(runId, [
+    {
+      toolCallId: block.id,
+      name: block.name,
+      argsDigest,
+      canonicalArgs: block.input,
+      executionId: auditContext.executionId,
+      chatMessageId: args.chatMessageId,
+      mainOwnedProvenanceId: "",
+      model: "model",
+      capabilityState: "not_issued",
+      executionState: "pending",
+    },
+  ]);
 }
 
 describe("legacy approval hold", () => {
@@ -231,6 +270,7 @@ describe("legacy approval hold", () => {
         identity: callerIdentity,
         projectId: runKey.projectId,
         sender,
+        senderIsCurrent: f.senderIsCurrent,
       },
       expect.objectContaining({
         port: f.recorder,
@@ -506,24 +546,7 @@ describe("legacy approval hold", () => {
     async (register) => {
       const f = fixture({ realExchange: true, register });
       const block = protectedCall("first");
-      const { runId } = f.run;
-      f.recorder.createRunningRun(runId);
-      const argsDigest = agentToolInputDigest(block.name, block.input);
-      if (!argsDigest) throw new Error("Expected a tool digest");
-      await f.recorder.appendToolCalls(runId, [
-        {
-          toolCallId: block.id,
-          name: block.name,
-          argsDigest,
-          canonicalArgs: block.input,
-          executionId: auditContext.executionId,
-          chatMessageId: args.chatMessageId,
-          mainOwnedProvenanceId: "",
-          model: "model",
-          capabilityState: "not_issued",
-          executionState: "pending",
-        },
-      ]);
+      await recordToolCall(f.recorder, f.run.runId, block);
       const opened = vi.spyOn(f.runs, "opened");
       await expect(
         f.submit({ response: { blocks: [block] } }),
@@ -678,7 +701,7 @@ describe("legacy approval hold in the IPC router", () => {
         Promise.resolve(
           listener(
             { sender } as Parameters<typeof listener>[0],
-            "send_agent_message",
+            SEND_AGENT_MESSAGE,
             args,
           ),
         ),
@@ -751,4 +774,271 @@ describe("legacy approval hold in the IPC router", () => {
     expect(f.watchSender).toHaveBeenCalledOnce();
     expect(f.approvalHold).not.toHaveBeenCalled();
   });
+});
+
+describe("承認 grant の Native 直前の検査", () => {
+  async function approve() {
+    const f = fixture({ realExchange: true });
+    const block = protectedCall("first");
+    await recordToolCall(f.recorder, f.run.runId, block);
+    const workspaceBinding = JSON.stringify({
+      authorityId: "workspace",
+      generation: 1,
+    });
+    const writer = vi.fn(async (payload: Record<string, unknown>) =>
+      JSON.stringify({ changeEventUid: payload.eventUid }),
+    );
+    const profile = Object.assign(f.profile, {
+      issueCallerIdentity: () => callerIdentity,
+      assertInvoke: vi.fn(),
+      assertPlaintextPublication: vi.fn(),
+      allowsBackendEvent: () => true,
+      assertExternalUrl: vi.fn(),
+      registerMainEgressParticipant: vi.fn(),
+    });
+    const recorder = Object.assign(f.recorder, {
+      recordResponse: vi.fn(async () => "recorded" as const),
+      recordSubagentExecution: vi.fn(),
+    });
+    const finishWithoutMessages = vi.fn(async () =>
+      recorder.readRun(f.run.runId),
+    );
+    const recording: LegacyRunRecording = {
+      enabled: true,
+      recorder,
+      approvalHold: f.hold,
+      lifecycle: {
+        recorder: {
+          start: vi.fn(),
+          beginFinalizing: vi.fn(),
+          finishFinalizing: vi.fn(),
+          finishWithoutMessages,
+          interrupt: vi.fn(),
+          beginSwitch: vi.fn(),
+          recoverWorkspace: vi.fn(),
+        },
+        approvalRuns: f.runs,
+        resolveStartBinding: vi.fn(),
+        workspaceMatches: (path) => path === callerIdentity.workspaceId,
+        watchSender: () => f.senderIsCurrent,
+      },
+    };
+    const backend: Partial<NapiBackendLike> = {
+      dbExecute: f.dbExecute,
+      sendAgentMessage: async () => JSON.stringify({ blocks: [block] }),
+      getAiSettings: async () =>
+        JSON.stringify({ provider: "openai", model: "model" }),
+      getNarrativeMaintenanceWorkspaceBinding: () => workspaceBinding,
+      agentForeshadowCreate: writer,
+    };
+    const wiring = createAgentApprovalIpcWiring({
+      runs: f.runs,
+      waits: f.waits,
+      legacyApprovalEnabled: true,
+    });
+    const register = (runRecording: LegacyRunRecording) => {
+      const handle = vi.mocked(ipcMain.handle);
+      handle.mockClear();
+      registerIpcRouter(
+        backend as NapiBackendLike,
+        {},
+        {
+          resolveApiKeyForRequest: () => "test-key",
+          getApiKeyForRequest: () => null,
+        },
+        undefined,
+        undefined,
+        profile,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        runRecording,
+        undefined,
+        undefined,
+        wiring,
+      );
+      const listener = handle.mock.calls.find(
+        ([channel]) => channel === IPC.invoke,
+      )?.[1];
+      if (!listener) throw new Error("Missing IPC invoke listener");
+      return (command: string, input: unknown) =>
+        Promise.resolve(
+          listener(
+            { sender } as Parameters<typeof listener>[0],
+            command,
+            input,
+          ),
+        );
+    };
+    const invoke = register(recording);
+    await expect(invoke(SEND_AGENT_MESSAGE, args)).resolves.toEqual({
+      ok: true,
+      value: { blocks: [block] },
+    });
+    const { executionId, toolCallId } = callKey(block.id);
+    const begun = invoke(AGENT_APPROVAL_BEGIN_COMMAND, {
+      executionId,
+      toolCallId,
+    });
+    await vi.waitFor(() =>
+      expect(f.waits.get("real-interaction")).toBeDefined(),
+    );
+    await expect(
+      invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
+        interactionId: "real-interaction",
+        projectId: runKey.projectId,
+        decision: "approved",
+      }),
+    ).resolves.toEqual({ ok: true, value: "accepted" });
+    const response = await begun;
+    const approved =
+      response.ok && parseAgentApprovalBeginResult(response.value);
+    if (!approved || approved.kind !== "approved")
+      throw new Error(`Approval failed: ${JSON.stringify(response)}`);
+    const { grant } = approved;
+    const payload = {
+      ...block.input,
+      origin: "ai-apply",
+      projectId: runKey.projectId,
+      sessionId: callerIdentity.sessionId,
+      requestId: agentAuthorityRequestId(
+        block.name,
+        runKey.projectId,
+        toolCallId,
+      ),
+      toolCallId,
+      executionId,
+      chatMessageId: grant.chatMessageId,
+      mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+      agentAuthorityCapability: grant.capability,
+      foreshadowId: grant.expectedEntityId,
+    };
+    return {
+      ...f,
+      recorder,
+      writer,
+      write: (withLedger = true) =>
+        (withLedger ? invoke : register({ enabled: false }))(
+          AGENT_TOOL_COMMANDS[block.name].command,
+          { payload },
+        ),
+      async stop() {
+        vi.mocked(getWindow).mockReturnValueOnce({
+          webContents: sender,
+          isDestroyed: () => false,
+        } as ReturnType<typeof getWindow>);
+        await expect(
+          invoke(AGENT_RUN_NOTIFY_COMMAND, {
+            event: "closed",
+            word: "author_stop",
+            operationId: runKey.operationId,
+            projectId: runKey.projectId,
+            expectedWorkspacePath: callerIdentity.workspaceId,
+          }),
+        ).resolves.toEqual({ ok: true, value: { status: "recorded" } });
+        expect(finishWithoutMessages).toHaveBeenCalledOnce();
+      },
+      key: { executionId, toolCallId },
+    };
+  }
+
+  it("交換 grant の発行後に回が unrecorded なら台帳が Native の前で拒む", async () => {
+    const f = await approve();
+    f.recorder.resolveRun.mockReturnValue({ kind: "unrecorded" });
+    await expect(f.write()).resolves.toEqual({
+      ok: false,
+      error: "AGENT_LEDGER_RUN_UNAVAILABLE",
+    });
+    expect(f.writer).not.toHaveBeenCalled();
+    expect(f.recorder.readToolCall(f.run.runId, f.key)).toMatchObject({
+      capabilityState: "issued",
+      executionState: "pending",
+    });
+  });
+
+  it.each(["Stop", "再読込", "profile 閉鎖", "期限切れ", "継続"])(
+    "台帳の consumed 更新中に %s を受けたとき書込み直前に判断する",
+    async (event) => {
+      const f = await approve();
+      let clock: { mockRestore(): void } | undefined;
+      const consumed = deferred<void>();
+      const resume = deferred<void>();
+      const update = f.recorder.updateToolCall.bind(f.recorder);
+      vi.spyOn(f.recorder, "updateToolCall").mockImplementation(
+        async (...params) => {
+          await update(...params);
+          if (params[2].capabilityState === "consumed") {
+            consumed.resolve(undefined);
+            await resume.promise;
+          }
+        },
+      );
+      let dispatchesAtYield: number | undefined;
+      const writing = f.write();
+      try {
+        await Promise.race([
+          consumed.promise,
+          writing.then(() => {
+            throw new Error(
+              "Writer settled before the consumed update was held",
+            );
+          }),
+        ]);
+        expect(f.writer).not.toHaveBeenCalled();
+        if (event === "Stop") await f.stop();
+        if (event === "再読込") f.senderIsCurrent.mockReturnValue(false);
+        if (event === "profile 閉鎖") f.profile.restricted = true;
+        if (event === "期限切れ") {
+          // 受付は期限内で、台帳の更新を待つ間に承認の後の 60 秒が過ぎる。
+          clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+        }
+        if (event === "継続") {
+          f.senderIsCurrent.mockImplementationOnce(() => {
+            queueMicrotask(() => {
+              dispatchesAtYield = f.writer.mock.calls.length;
+            });
+            return true;
+          });
+        }
+      } finally {
+        resume.resolve(undefined);
+      }
+      const allowed = event === "継続";
+      if (allowed) {
+        const result = await writing;
+        if (!result.ok) throw new Error(result.error);
+        expect(dispatchesAtYield).toBe(1);
+      } else {
+        await expect(writing).resolves.toEqual({
+          ok: false,
+          error: "AGENT_APPROVAL_OWNER_UNAVAILABLE",
+        });
+      }
+      clock?.mockRestore();
+      expect(f.writer).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      expect(f.recorder.readToolCall(f.run.runId, f.key)).toMatchObject({
+        capabilityState: "consumed",
+        executionState: allowed ? "committed" : "failed",
+      });
+    },
+  );
+
+  it.each(["inactive", "throw"] as const)(
+    "台帳がない経路でも承認 owner の %s を拒む",
+    async (mode) => {
+      const f = await approve();
+      const error = "AGENT_APPROVAL_OWNER_UNAVAILABLE";
+      f.senderIsCurrent.mockImplementation(() => {
+        if (mode === "throw") throw new Error(error);
+        return false;
+      });
+      await expect(f.write(false)).resolves.toEqual({ ok: false, error });
+      expect(f.writer).not.toHaveBeenCalled();
+    },
+  );
 });

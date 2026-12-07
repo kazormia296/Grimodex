@@ -686,6 +686,7 @@ if (!gotSingleInstanceLock) {
           writer,
           identity as MainIssuedCallerIdentity,
           deferActivation,
+          { issuer: "mastra" },
         ),
       agentAuthorityRequestId,
       bindWriteCapability: consumeAndBindAgentAuthorityCapability,
@@ -744,6 +745,7 @@ if (!gotSingleInstanceLock) {
     const agentApprovalWiring = createAgentApprovalIpcWiring({
       runs: agentApprovalRuns,
       waits: agentApprovalWaits,
+      legacyApprovalEnabled: LEGACY_AGENT_APPROVAL_ENABLED,
     });
     // The flag is decided here, not inside the factory: closed, the factory is
     // never called. The modules stay in the bundle (the bundler does not fold

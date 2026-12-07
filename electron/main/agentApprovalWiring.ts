@@ -14,14 +14,17 @@ type AgentApprovalRuns = ReturnType<typeof createAgentApprovalRuns>;
 export function createAgentApprovalIpcWiring({
   runs,
   waits,
+  legacyApprovalEnabled = false,
 }: {
   runs: Pick<AgentApprovalRuns, "begin" | "closedState">;
   waits: Pick<
     ReturnType<typeof createAgentApprovalWaits>,
     "get" | "findByCall"
   >;
-}): AgentApprovalIpcWiring {
+  legacyApprovalEnabled?: boolean;
+}): AgentApprovalIpcWiring & { readonly legacyApprovalEnabled: boolean } {
   return {
+    legacyApprovalEnabled,
     begin({ senderId, executionId, toolCallId }) {
       return runs.begin({ senderId, executionId, toolCallId });
     },
