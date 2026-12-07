@@ -8,6 +8,7 @@ import {
 } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
+import { attachWrittenVersion } from "./writtenVersion";
 import {
   clearImpactBaselinePhaseDeletion,
   markImpactBaselinePhasesRestricted,
@@ -129,8 +130,9 @@ export async function createPhase(
     }
     const createdAt = data.createdAt ?? new Date().toISOString();
     let rows: CodexEntryPhase[];
+    let written: { version?: number } | null | undefined;
     try {
-      await invoke("codex_mutate", {
+      written = await invoke<{ version?: number } | null>("codex_mutate", {
         payload: {
           operation: "phase.create",
           projectId,
@@ -169,7 +171,7 @@ export async function createPhase(
         () => {},
       );
     }
-    return created;
+    return attachWrittenVersion(created, written?.version);
   });
 }
 
@@ -213,8 +215,9 @@ export async function updatePhase(
         // null is inherited and therefore not proof of visibility.
         await markImpactBaselinePhasesRestricted(current.entryId);
       }
+      let written: { version?: number } | null | undefined;
       try {
-        await invoke("codex_mutate", {
+        written = await invoke<{ version?: number } | null>("codex_mutate", {
           payload: {
             operation: "phase.update",
             projectId,
@@ -251,7 +254,7 @@ export async function updatePhase(
           () => {},
         );
       }
-      return updated;
+      return attachWrittenVersion(updated, written?.version);
     },
     opts.preexistingDraft ? { preexistingDraft: true } : undefined,
   );

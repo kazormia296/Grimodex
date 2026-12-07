@@ -164,7 +164,7 @@ it.each<{ name: string; respond: () => Promise<GrimodexInvokeEnvelope> }>([
     name: "an invalid result",
     respond: async () => ({ ok: true, value: { kind: "approved" } }),
   },
-])("returns closed results for $name", async ({ respond }) => {
+])("closes begin and rejects answer and get for $name", async ({ respond }) => {
   const invoke = vi.fn(respond);
   installBridge({ invoke });
   const { signal } = new AbortController();
@@ -178,10 +178,13 @@ it.each<{ name: string; respond: () => Promise<GrimodexInvokeEnvelope> }>([
     "abort",
     addListener.mock.calls[0][1],
   );
-  await expect(answerAgentApproval(answerRequest)).resolves.toBe("unknown");
-  await expect(getAgentApproval(getRequest)).resolves.toEqual({
-    kind: "unavailable",
-  });
+  // answer と get は、呼び出しの失敗を main の返答に写さない。
+  await expect(answerAgentApproval(answerRequest)).rejects.toThrow(
+    "agent approval answer failed",
+  );
+  await expect(getAgentApproval(getRequest)).rejects.toThrow(
+    "agent approval read failed",
+  );
   expect(invoke).toHaveBeenCalledTimes(3);
 });
 

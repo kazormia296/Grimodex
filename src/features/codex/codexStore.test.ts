@@ -1,6 +1,8 @@
 import { captureCodexDeletion } from "@/features/trash-bin/captureHooks";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setCodexEditConflictHandler, useCodexStore } from "./codexStore";
+import { CodexVersionConflictError } from "./occ";
+import { attachWrittenVersion } from "./writtenVersion";
 import type { CodexEntry, CodexEntryWriteResult, CodexMatchRow } from "./api";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -1167,6 +1169,99 @@ describe("codexStore", () => {
       ).resolves.toBe(false);
       expect(useGlobalHistoryStore.getState().past).toEqual([]);
       expect(findCodexUpdateEvent()).toBeFalsy();
+    });
+  });
+
+  describe("Undo と Redo は、書込みの直後に入った外の変更を戻さない", () => {
+    // 実物の API は書いた後に行を読み直すので、返る行は外の変更を含みうる。
+    // 書込みが作った版は、別に添えて返す。
+    let row: CodexEntryWriteResult;
+    let afterWrite: (() => void) | null = null;
+
+    const hideOutside = () => {
+      row = { ...row, contextMode: "hidden", version: row.version + 1 };
+    };
+    const editOutside = () => {
+      row = { ...row, summary: "外の要約", version: row.version + 1 };
+    };
+    const replay = (direction: "undo" | "redo") =>
+      useGlobalHistoryStore.getState()[direction]();
+
+    beforeEach(() => {
+      row = { ...mockEntry, version: 3, summary: "古い要約" };
+      afterWrite = null;
+      useCodexStore.setState({
+        entries: [row],
+        selectedEntry: row,
+        completionTargets: [completionTarget(row)],
+      });
+      mockUpdateCodexEntry.mockImplementation(
+        async (_projectId, _id, data, opts) => {
+          if (
+            opts?.baseVersion !== undefined &&
+            opts.baseVersion !== row.version
+          ) {
+            throw new CodexVersionConflictError("codex-1");
+          }
+          row = { ...row, ...data, version: row.version + 1 } as typeof row;
+          const written = row.version;
+          afterWrite?.();
+          afterWrite = null;
+          return attachWrittenVersion({ ...row }, written);
+        },
+      );
+    });
+
+    afterEach(() => mockUpdateCodexEntry.mockReset());
+
+    it("AI への出し方：直後に hidden になった項目を、Undo が戻さない", async () => {
+      afterWrite = hideOutside;
+      await useCodexStore
+        .getState()
+        .update("codex-1", { contextMode: "always" });
+      await replay("undo");
+      expect(row.contextMode).toBe("hidden");
+    });
+
+    it("AI への出し方：Undo の直後に hidden になった項目を、Redo が戻さない", async () => {
+      await useCodexStore
+        .getState()
+        .update("codex-1", { contextMode: "always" });
+      afterWrite = hideOutside;
+      await replay("undo");
+      await replay("redo");
+      expect(row.contextMode).toBe("hidden");
+    });
+
+    it("種類と要約：直後の外の要約を、Undo が戻さない", async () => {
+      afterWrite = editOutside;
+      await useCodexStore.getState().saveTypeAndSummary("codex-1", {
+        type: "location",
+        summary: "新しい要約",
+      });
+      await replay("undo");
+      expect(row.summary).toBe("外の要約");
+    });
+
+    it("種類と要約：Undo の直後の外の要約を、Redo が戻さない", async () => {
+      await useCodexStore.getState().saveTypeAndSummary("codex-1", {
+        type: "location",
+        summary: "新しい要約",
+      });
+      afterWrite = editOutside;
+      await replay("undo");
+      await replay("redo");
+      expect(row.summary).toBe("外の要約");
+    });
+
+    it("間に何も無ければ Undo と Redo は通る", async () => {
+      await useCodexStore
+        .getState()
+        .update("codex-1", { contextMode: "always" });
+      await replay("undo");
+      expect(row.contextMode).toBe("mentioned");
+      await replay("redo");
+      expect(row.contextMode).toBe("always");
     });
   });
 

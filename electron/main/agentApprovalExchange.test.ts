@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import type { AgentApprovalCard } from "../shared/agentApprovalWire.js";
+import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
+import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import {
   AGENT_APPROVAL_CAPABILITY_TTL_MS,
   AGENT_APPROVAL_WAIT_TIMEOUT_MS,
@@ -53,6 +56,8 @@ function makeFixture(
     readonly isPolicyAllowed?: AgentApprovalExchangeDependencies<TestGrant>["isPolicyAllowed"];
     readonly inputDigest?: AgentApprovalExchangeDependencies<TestGrant>["inputDigest"];
     readonly readTarget?: AgentApprovalExchangeDependencies<TestGrant>["readTarget"];
+    readonly buildCard?: AgentApprovalExchangeDependencies<TestGrant>["buildCard"];
+    readonly now?: AgentApprovalExchangeDependencies<TestGrant>["now"];
     readonly onPending?: AgentApprovalExchangeDependencies<TestGrant>["onPending"];
     readonly prepareCapability?: AgentApprovalExchangeDependencies<TestGrant>["prepareCapability"];
     readonly setTimer?: AgentApprovalExchangeDependencies<TestGrant>["setTimer"];
@@ -111,6 +116,8 @@ function makeFixture(
       vi.fn(() =>
         options.target === undefined ? defaultTarget : options.target,
       ),
+    buildCard: options.buildCard,
+    now: options.now,
     prepareCapability:
       options.prepareCapability ??
       vi.fn((_request, _target) => {
@@ -147,7 +154,7 @@ function makeFixture(
   };
   const exchange = createAgentApprovalExchange(dependencies);
 
-  async function appendToolCall(): Promise<void> {
+  async function appendToolCall(runId = run.runId): Promise<void> {
     const entry: AgentRunLedgerEntry = {
       toolCallId: request.toolCallId,
       name: request.toolName,
@@ -160,7 +167,7 @@ function makeFixture(
       capabilityState: "not_issued",
       executionState: "pending",
     };
-    await port.appendToolCalls(run.runId, [entry]);
+    await port.appendToolCalls(runId, [entry]);
   }
 
   return {
@@ -187,6 +194,289 @@ function makeFixture(
 }
 
 describe("agent approval exchange", () => {
+  describe("awaiting cards", () => {
+    const owner = { senderId: 11, projectId: "project-1" };
+    const byInteraction = { ...owner, interactionId: "interaction-1" };
+    const byCall = {
+      ...owner,
+      executionId: "execution-1",
+      toolCallId: "call-1",
+    };
+    const label = "Hidden Codex name";
+    const card = {
+      layout: "fields",
+      toolName: "update_event",
+      target: { id: "event-1", label },
+      fields: [],
+    } satisfies AgentApprovalCard;
+
+    it("keeps opening and notifying without a card builder", async () => {
+      const f = makeFixture();
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+
+      expect(f.port.readInteraction("interaction-1")?.status).toBe("pending");
+      expect(f.exchange.getAwaiting(byInteraction)).toBeNull();
+      expect(f.exchange.getAwaiting(byCall)).toBeNull();
+      f.signal.abort();
+      await expect(completion).resolves.toEqual({ kind: "aborted" });
+    });
+
+    it("reads a frozen card from both keys and keeps its labels within the owning wait", async () => {
+      const refLabels = new Map([["event-1", label]]);
+      const target = { ...defaultTarget, cardFacts: { refLabels } };
+      const sourceCard = { ...card, target: { ...card.target } };
+      const buildCard = vi.fn(
+        (
+          _toolName: string,
+          _input: Record<string, unknown>,
+          facts: AgentApprovalCardFacts,
+        ) => {
+          sourceCard.target.label = facts.refLabels.get("event-1") ?? "";
+          return { kind: "card", card: sourceCard } as const;
+        },
+      );
+      const now = vi.fn(() => Date.parse("2026-12-07T00:00:00.000Z"));
+      const f = makeFixture({ buildCard, now, target });
+      await f.appendToolCall();
+      const openApproval = vi.spyOn(f.port, "openApproval");
+      const request = { ...f.request };
+      const completion = f.exchange.request(request);
+      request.senderId = 12;
+      request.projectId = "other";
+      request.executionId = "other-execution";
+      request.chatMessageId = "other-message";
+      await f.pendingEntered;
+
+      expect(buildCard).toHaveBeenCalledExactlyOnceWith(
+        f.request.toolName,
+        f.request.modelInput,
+        target.cardFacts,
+      );
+      expect(buildCard.mock.calls[0]?.[2].refLabels).toBe(refLabels);
+      expect(now).toHaveBeenCalledAfter(openApproval);
+      const awaiting = f.exchange.getAwaiting(byInteraction);
+      expect(awaiting).toEqual({
+        kind: "awaiting",
+        interactionId: byInteraction.interactionId,
+        executionId: byCall.executionId,
+        chatMessageId: f.request.chatMessageId,
+        toolCallId: byCall.toolCallId,
+        expiresAt: "2026-12-07T00:30:00.000Z",
+        card,
+      });
+      expect(f.exchange.getAwaiting(byCall)).toEqual(awaiting);
+      expect(awaiting?.card).not.toBe(sourceCard);
+      expect(Object.isFrozen(awaiting?.card)).toBe(true);
+      if (awaiting?.card.layout !== "fields")
+        throw new Error("missing fields card");
+      expect(Object.isFrozen(awaiting.card.target)).toBe(true);
+
+      for (const query of [byInteraction, byCall]) {
+        expect(f.exchange.getAwaiting({ ...query, senderId: 12 })).toBeNull();
+        expect(
+          f.exchange.getAwaiting({ ...query, projectId: "other" }),
+        ).toBeNull();
+        expect(
+          f.exchange.getAwaiting({
+            ...query,
+            senderId: 12,
+            projectId: "other",
+          }),
+        ).toBeNull();
+      }
+      expect(
+        f.exchange.getAwaiting({ ...byInteraction, interactionId: "other" }),
+      ).toBeNull();
+      expect(
+        f.exchange.getAwaiting({ ...byCall, executionId: "other" }),
+      ).toBeNull();
+      expect(
+        f.exchange.getAwaiting({ ...byCall, toolCallId: "other" }),
+      ).toBeNull();
+
+      expect(f.pendingInfo?.summary).toBe(defaultTarget.summary);
+      expect(JSON.stringify(f.pendingInfo)).not.toContain(label);
+      expect(openApproval.mock.calls[0]?.[0].request).toBe(
+        defaultTarget.summary,
+      );
+      expect(JSON.stringify(openApproval.mock.calls)).not.toContain(label);
+
+      refLabels.set("event-1", "Changed label");
+      sourceCard.target.label = refLabels.get("event-1")!;
+      expect(f.exchange.getAwaiting(byCall)?.card).toEqual(card);
+      f.signal.abort();
+      await expect(completion).resolves.toEqual({ kind: "aborted" });
+    });
+
+    it("stops returning the card at the expiry even if the timer has not fired", async () => {
+      let clock = Date.parse("2026-12-07T00:00:00.000Z");
+      const f = makeFixture({
+        buildCard: () => ({ kind: "card", card }) as const,
+        now: () => clock,
+      });
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+
+      clock += 30 * 60 * 1000 - 1;
+      expect(f.exchange.getAwaiting(byCall)?.card).toEqual(card);
+      clock += 1;
+      expect(f.exchange.getAwaiting(byCall)).toBeNull();
+      expect(f.exchange.getAwaiting(byInteraction)).toBeNull();
+      f.signal.abort();
+      await expect(completion).resolves.toEqual({ kind: "aborted" });
+    });
+
+    it.each([true, false])(
+      "does not accept an answer after the expiry even if the timer has not fired (card: %s)",
+      async (withCard) => {
+        let clock = Date.parse("2026-12-07T00:00:00.000Z");
+        const f = makeFixture({
+          buildCard: withCard
+            ? () => ({ kind: "card", card }) as const
+            : undefined,
+          now: () => clock,
+        });
+        await f.appendToolCall();
+        const completion = f.exchange.request(f.request);
+        await f.pendingEntered;
+
+        clock += 30 * 60 * 1000;
+        expect(
+          f.exchange.resolve({
+            interactionId: byInteraction.interactionId,
+            senderId: owner.senderId,
+            projectId: owner.projectId,
+            decision: "approved",
+          }),
+        ).toBe("unknown");
+        await expect(completion).resolves.toEqual({ kind: "timeout" });
+        expect(f.exchange.getAwaiting(byInteraction)).toBeNull();
+      },
+    );
+
+    it.each(["input_unsupported", "request_too_large", "throw"] as const)(
+      "refuses a builder result of %s before calling the port",
+      async (failure) => {
+        const f = makeFixture({
+          buildCard: () => {
+            if (failure === "throw") throw new Error(label);
+            return { kind: "refused", reason: failure };
+          },
+        });
+        await f.appendToolCall();
+        const openApproval = vi.spyOn(f.port, "openApproval");
+        const updateToolCall = vi.spyOn(f.port, "updateToolCall");
+        await expect(f.exchange.request(f.request)).resolves.toEqual({
+          kind: "refused",
+          reason: failure === "throw" ? "input_unsupported" : failure,
+        });
+        expect(openApproval).not.toHaveBeenCalled();
+        expect(updateToolCall).not.toHaveBeenCalled();
+        expect(f.dependencies.onPending).not.toHaveBeenCalled();
+        expect(f.exchange.getAwaiting(byCall)).toBeNull();
+      },
+    );
+
+    it.each(["rejected", "timeout", "aborted"] as const)(
+      "clears the card as soon as the wait settles with %s",
+      async (kind) => {
+        const buildCard = vi.fn(() => ({ kind: "card", card }) as const);
+        const f = makeFixture({ buildCard });
+        await f.appendToolCall();
+        const completion = f.exchange.request(f.request);
+        await f.pendingEntered;
+
+        expect(buildCard).toHaveBeenCalledWith(
+          f.request.toolName,
+          f.request.modelInput,
+          {
+            refLabels: new Map(),
+          },
+        );
+        expect(f.exchange.getAwaiting(byInteraction)?.card).toEqual(card);
+        if (kind === "rejected") {
+          expect(
+            f.exchange.resolve({ ...byInteraction, decision: "rejected" }),
+          ).toBe("accepted");
+        } else if (kind === "timeout") {
+          f.fireTimer();
+        } else {
+          f.signal.abort();
+        }
+        expect(f.exchange.getAwaiting(byInteraction)).toBeNull();
+        expect(f.exchange.getAwaiting(byCall)).toBeNull();
+        await expect(completion).resolves.toEqual({ kind });
+      },
+    );
+
+    it("refuses an ambiguous call lookup while each interaction remains readable", async () => {
+      const f = makeFixture({ buildCard: () => ({ kind: "card", card }) });
+      vi.spyOn(f.dependencies, "newId")
+        .mockReturnValueOnce("interaction-1")
+        .mockReturnValueOnce("interaction-2");
+      await f.appendToolCall();
+      const first = f.exchange.request(f.request);
+      await f.pendingEntered;
+      const runId = "run-2";
+      f.port.createRunningRun(runId);
+      await f.appendToolCall(runId);
+      const second = f.exchange.request({
+        ...f.request,
+        run: { runId, transact: (op) => op(f.port.readRun(runId).version) },
+      });
+      const secondInteraction = {
+        ...byInteraction,
+        interactionId: "interaction-2",
+      };
+      await vi.waitFor(() =>
+        expect(f.exchange.getAwaiting(secondInteraction)?.card).toEqual(card),
+      );
+      expect(f.exchange.getAwaiting(byInteraction)?.card).toEqual(card);
+      expect(f.exchange.getAwaiting(byCall)).toBeNull();
+      f.signal.abort();
+      await expect(Promise.all([first, second])).resolves.toEqual([
+        { kind: "aborted" },
+        { kind: "aborted" },
+      ]);
+    });
+
+    it("builds a scene link card with the real dispatcher", async () => {
+      const f = makeFixture({
+        toolName: "stamp_scene_event",
+        input: { sceneId: "scene-1", eventId: "event-1" },
+        target: {
+          ...defaultTarget,
+          baseVersions: null,
+          expected: {
+            kind: "scene_event_link",
+            linkIncarnation: null,
+            eventVersion: 7,
+          },
+          cardFacts: {
+            refLabels: new Map([["scene-1", "Scene title"]]),
+            linkedBefore: false,
+          },
+        },
+        buildCard: buildAgentApprovalCard,
+      });
+      await f.appendToolCall();
+      const completion = f.exchange.request(f.request);
+      await f.pendingEntered;
+      expect(f.exchange.getAwaiting(byInteraction)?.card).toEqual({
+        layout: "scene_link",
+        toolName: "stamp_scene_event",
+        scene: { id: "scene-1", label: "Scene title" },
+        event: { id: "event-1", label: null },
+        linkedBefore: false,
+      });
+      f.signal.abort();
+      await expect(completion).resolves.toEqual({ kind: "aborted" });
+    });
+  });
+
   it("opens a pending interaction without activating a capability, then activates after approval", async () => {
     const f = makeFixture();
     await f.appendToolCall();
