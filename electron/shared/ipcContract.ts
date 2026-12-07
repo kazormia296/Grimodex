@@ -638,6 +638,10 @@ export interface IdentityCorrectionSurfaceResolution {
     readonly sceneId: string | null;
     readonly outcome: IdentityCorrectionSurfaceOutcome;
   }[];
+  readonly excludedEntries?: readonly {
+    readonly entryId: string;
+    readonly ruleRevisionId: string;
+  }[];
 }
 
 export interface IdentityCorrectionSurfaceResolveResult {
@@ -661,10 +665,13 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   readonly surface: string;
   readonly sceneIds: readonly string[];
   readonly ruleRevisionIds: readonly string[];
+  /** Additional exclusions when the same proposal also has a binding-rule outcome. */
+  readonly excludedRuleRevisionIds?: readonly string[];
   readonly outcome: IdentityCorrectionExtractionApplyOutcome;
   readonly reasonCode:
     | "rule-bound"
     | "already-bound"
+    | "surface-entry-excluded"
     | "rule-conflict"
     | "scene-split";
   readonly payloadJson?: Readonly<Record<string, unknown>>;
@@ -2894,6 +2901,7 @@ function requireIdentityCorrectionExtractionApply(
         "surface",
         "sceneIds",
         "ruleRevisionIds",
+        "excludedRuleRevisionIds",
         "outcome",
         "reasonCode",
         "payloadJson",
@@ -2932,30 +2940,59 @@ function requireIdentityCorrectionExtractionApply(
       );
     }
     const ruleRevisionIds = requireArray(item, "ruleRevisionIds", command);
-    if (ruleRevisionIds.length < 1 || ruleRevisionIds.length > 16) {
+    const excludedRuleRevisionIds = Object.hasOwn(
+      item,
+      "excludedRuleRevisionIds",
+    )
+      ? requireArray(item, "excludedRuleRevisionIds", command)
+      : undefined;
+    if (
+      ruleRevisionIds.length < 1 ||
+      ruleRevisionIds.length + (excludedRuleRevisionIds?.length ?? 0) > 16
+    ) {
       throw new Error(
         `invalid args \`${key}.ruleRevisionIds\` for command \`${command}\`: expected 1 to 16 ids`,
       );
     }
-    const normalizedRuleRevisionIds = ruleRevisionIds.map(
-      (ruleRevisionId, ruleIndex) => {
+    const seenRuleRevisionIds = new Set<string>();
+    const normalizeRuleRevisionIds = (ids: readonly unknown[], field: string) =>
+      ids.map((ruleRevisionId, ruleIndex) => {
         if (typeof ruleRevisionId !== "string" || ruleRevisionId.length === 0) {
           throw new Error(
-            `invalid args \`${key}.ruleRevisionIds[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
+            `invalid args \`${key}.${field}[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
           );
         }
+        if (seenRuleRevisionIds.has(ruleRevisionId)) {
+          throw new Error(
+            `invalid args \`${key}.${field}\` for command \`${command}\`: duplicate rule revision ID`,
+          );
+        }
+        seenRuleRevisionIds.add(ruleRevisionId);
         return ruleRevisionId;
-      },
+      });
+    const normalizedRuleRevisionIds = normalizeRuleRevisionIds(
+      ruleRevisionIds,
+      "ruleRevisionIds",
     );
+    const normalizedExclusions = excludedRuleRevisionIds && {
+      excludedRuleRevisionIds: normalizeRuleRevisionIds(
+        excludedRuleRevisionIds,
+        "excludedRuleRevisionIds",
+      ),
+    };
 
     const outcome = requireString(item, "outcome", command);
+    const reasonCode = requireString(item, "reasonCode", command);
     let expectedReasonCode: IdentityCorrectionExtractionApplyItemInput["reasonCode"];
     switch (outcome) {
       case "applied":
         expectedReasonCode = "rule-bound";
         break;
       case "unchanged":
-        expectedReasonCode = "already-bound";
+        expectedReasonCode =
+          reasonCode === "surface-entry-excluded"
+            ? "surface-entry-excluded"
+            : "already-bound";
         break;
       case "conflict":
         expectedReasonCode = "rule-conflict";
@@ -2972,10 +3009,14 @@ function requireIdentityCorrectionExtractionApply(
           `invalid args \`${key}.outcome\` for command \`${command}\`: unsupported outcome`,
         );
     }
-    const reasonCode = requireString(item, "reasonCode", command);
     if (expectedReasonCode !== reasonCode) {
       throw new Error(
         `invalid args \`${key}.reasonCode\` for command \`${command}\`: does not match outcome`,
+      );
+    }
+    if (reasonCode === "surface-entry-excluded" && normalizedExclusions) {
+      throw new Error(
+        `invalid args \`${key}.excludedRuleRevisionIds\` for command \`${command}\`: use ruleRevisionIds for surface-entry-excluded`,
       );
     }
 
@@ -3034,6 +3075,7 @@ function requireIdentityCorrectionExtractionApply(
         surface,
         sceneIds,
         ruleRevisionIds: normalizedRuleRevisionIds,
+        ...normalizedExclusions,
         outcome,
         reasonCode: expectedReasonCode,
         payloadJson,
@@ -3054,6 +3096,7 @@ function requireIdentityCorrectionExtractionApply(
       surface,
       sceneIds,
       ruleRevisionIds: normalizedRuleRevisionIds,
+      ...normalizedExclusions,
       outcome,
       reasonCode: expectedReasonCode,
     };
