@@ -15667,9 +15667,71 @@ export async function createBrowserMock(
   function handleChatMessageMetadataRecord(args: Record<string, unknown>) {
     const command = "chat_message_metadata_record";
     const payload = browserTypedPayload(command, args);
-    requiredBrowserString(command, payload, "expectedWorkspacePath");
+    const workspacePath = requiredBrowserString(
+      command,
+      payload,
+      "expectedWorkspacePath",
+    );
     const projectId = requiredBrowserString(command, payload, "projectId");
     const messageId = requiredBrowserString(command, payload, "messageId");
+    if (Object.hasOwn(payload, "kind")) {
+      const { kind } = payload;
+      const sessionId = requiredBrowserString(command, payload, "sessionId");
+      if (
+        (kind !== "beginResume" && kind !== "clearResuming") ||
+        Object.keys(args).length !== 1 ||
+        Object.keys(payload).some(
+          (key) =>
+            ![
+              "kind",
+              "expectedWorkspacePath",
+              "projectId",
+              "sessionId",
+              "messageId",
+            ].includes(key),
+        ) ||
+        workspacePath.length > 4096 ||
+        [projectId, sessionId, messageId].some((id) => id.length > 256)
+      ) {
+        throw new Error("CHAT_WRITE_REFUSED:invalid-request");
+      }
+      return browserTypedWrite(() => {
+        const row = queryOne(
+          `SELECT CASE
+                    WHEN m.metadata IS NULL THEN NULL
+                    WHEN typeof(m.metadata) <> 'text' OR instr(m.metadata, char(0)) > 0 OR NOT json_valid(m.metadata) THEN 0
+                    WHEN json_type(m.metadata) <> 'object' THEN 0
+                    ELSE NOT EXISTS (
+                      SELECT 1 FROM json_tree(m.metadata)
+                       WHERE typeof(key) = 'text'
+                       GROUP BY parent, key
+                      HAVING count(*) > 1 OR (path = '$' AND (
+                        instr(CAST(key AS BLOB), CAST('resuming' || char(0) AS BLOB)) = 1
+                        OR instr(CAST(key AS BLOB), CAST('stop_reason' || char(0) AS BLOB)) = 1
+                      ))
+                    ) END AS readable
+             FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id
+            WHERE m.id = ? AND m.session_id = ? AND s.project_id = ? AND m.role = 'assistant'`,
+          [messageId, sessionId, projectId],
+        );
+        if (!row) throw new Error("CHAT_WRITE_REFUSED:scope-mismatch");
+        if (row.readable === 0) {
+          throw new Error("CHAT_WRITE_REFUSED:metadata-unreadable");
+        }
+        const sql =
+          kind === "beginResume"
+            ? `UPDATE chat_messages
+                  SET metadata = json_set(json_remove(metadata, '$.stop_reason'), '$.resuming', json('true'))
+                WHERE id = ? AND json_extract(metadata, '$.stop_reason') = 'approval_timeout'
+                  AND NOT coalesce(json_extract(metadata, '$.resuming') = 1, 0)`
+            : `UPDATE chat_messages SET metadata = json_remove(metadata, '$.resuming')
+                WHERE id = ? AND json_extract(metadata, '$.resuming') = 1`;
+        db.run(sql, [messageId]);
+        const updated = db.getRowsModified();
+        if (updated === 0) throw new Error("CHAT_WRITE_REFUSED:not-applicable");
+        return { updated };
+      });
+    }
     const patch = payload.patch;
     if (patch === null || typeof patch !== "object" || Array.isArray(patch)) {
       throw new Error("CHAT_WRITE_REFUSED:invalid-request");

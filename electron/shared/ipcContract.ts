@@ -754,6 +754,11 @@ export interface NapiBackendLike {
   agentRunReadResumeState?(payload: unknown): Promise<string>;
   agentRunReadFinalizingOrigin?(payload: unknown): Promise<string>;
   agentRunReadTurnPersistence?(payload: unknown): Promise<string>;
+  agentRunReadInteractions?(payload: {
+    projectId: string;
+    chatSessionId: string;
+    runId: string;
+  }): Promise<string>;
   agentRunGetUnfinishedForSession?(payload: unknown): Promise<string>;
   /** Main-only D2a startup barrier; never registered in renderer IPC. */
   initializeProfileEgress?(): Promise<string>;
@@ -9923,11 +9928,25 @@ function requireChatMessageMetadataRecordPayload(
   args: CommandArgs,
 ): CommandArgs {
   const command = "chat_message_metadata_record";
-  const payload = requireD2bPayload(
-    args,
-    ["expectedWorkspacePath", "projectId", "messageId", "patch"],
-    command,
-  );
+  requireExactKeys(args, ["payload"], command);
+  const payload = requireRecord(args, "payload", command);
+  const scopeKeys = ["expectedWorkspacePath", "projectId", "messageId"];
+  if (Object.hasOwn(payload, "kind")) {
+    requireExactKeys(payload, [...scopeKeys, "sessionId", "kind"], command);
+    return {
+      kind: requireD2bEnum(
+        payload,
+        "kind",
+        ["beginResume", "clearResuming"],
+        command,
+      ),
+      expectedWorkspacePath: requireD2bWorkspacePath(payload, command),
+      projectId: requireD2bId(payload, "projectId", command),
+      sessionId: requireD2bId(payload, "sessionId", command),
+      messageId: requireD2bId(payload, "messageId", command),
+    };
+  }
+  requireExactKeys(payload, [...scopeKeys, "patch"], command);
   const patch = requireRecord(payload, "patch", command);
   const keys = Object.keys(patch);
   for (const key of keys) {
