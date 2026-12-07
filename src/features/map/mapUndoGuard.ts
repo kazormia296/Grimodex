@@ -18,7 +18,10 @@ import {
   type MapEdge,
   type MapSticky,
 } from "@/db/schema";
-import type { CanonicalWriteContext } from "@/features/native-writes/writeContext";
+import type {
+  CanonicalHistoryWriteLease,
+  CanonicalWriteContext,
+} from "@/features/native-writes/writeContext";
 import i18next from "@/lib/i18n";
 import { isVersionConflictError } from "@/lib/versionConflict";
 import {
@@ -29,7 +32,9 @@ import {
   eraseAiBranchSnapshot,
   deleteStickyRow,
   getSticky,
+  listUserEdges,
   recordMapEvent,
+  restoreAiBranchSnapshot,
   type AiBranchSnapshot,
 } from "./mapApi";
 
@@ -289,4 +294,16 @@ export async function deleteAiBranchForHistory(
     context,
     "aiBranchRedoDeleteBlocked",
   );
+}
+
+export async function restoreAiBranchForHistory(
+  snapshot: AiBranchSnapshot,
+  lease: CanonicalHistoryWriteLease,
+): Promise<{ edges: MapEdge[]; missingEdgeCount: number }> {
+  await restoreAiBranchSnapshot(snapshot, lease.acquire());
+  lease.committed();
+  const capturedIds = new Set(snapshot.edges.map((edge) => edge.id));
+  const saved = await listUserEdges(snapshot.branch.boardId);
+  const edges = saved.filter((edge) => capturedIds.has(edge.id));
+  return { edges, missingEdgeCount: capturedIds.size - edges.length };
 }

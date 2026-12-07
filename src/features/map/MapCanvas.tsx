@@ -85,7 +85,7 @@ import {
   upsertNodePosition,
   createFrame,
   getAiBranchSnapshot,
-  restoreAiBranchSnapshot,
+  type AiBranchSnapshot,
   eraseAiBranchSnapshot,
   createMapHistoryWriteLease,
   createAiBranch,
@@ -102,6 +102,7 @@ import {
   deleteStickyForHistory,
   eraseAiBranchForHistory,
   pushMapDeletionHistory,
+  restoreAiBranchForHistory,
 } from "./mapUndoGuard";
 import { AINodeDialog } from "./AINodeDialog";
 import {
@@ -589,6 +590,125 @@ export function MapCanvas() {
     setDeletingStickyIds((prev) => new Set(prev).add(stickyId));
   }, []);
 
+  const removeBranchFromCanvas = useCallback(
+    (
+      branchId: string,
+      branchBoardId: string,
+      positionIds: string[],
+      stickyIds?: ReadonlySet<string>,
+    ) => {
+      if (latestBoardIdRef.current !== branchBoardId) return;
+      const removed = new Set(positionIds);
+      setAiBranches((prev) => prev.filter((b) => b.id !== branchId));
+      setStickies((prev) =>
+        prev
+          .filter((s) => !stickyIds?.has(s.id))
+          .map((s) =>
+            s.aiBranchId === branchId ? { ...s, aiBranchId: null } : s,
+          ),
+      );
+      setPositions((prev) => prev.filter((p) => !removed.has(p.id)));
+      setUserEdges((prev) =>
+        prev.filter(
+          (e) => !removed.has(e.fromPositionId) && !removed.has(e.toPositionId),
+        ),
+      );
+    },
+    [setAiBranches, setPositions, setStickies, setUserEdges],
+  );
+
+  const restoreBranchInCanvas = useCallback(
+    async (
+      snapshot: AiBranchSnapshot,
+      lease: ReturnType<typeof createMapHistoryWriteLease>,
+    ) => {
+      const { edges, missingEdgeCount } = await restoreAiBranchForHistory(
+        snapshot,
+        lease,
+      );
+      if (missingEdgeCount > 0) {
+        toast.warning(
+          t("map.toast.aiBranchConnectionsMissing", {
+            count: missingEdgeCount,
+          }),
+        );
+      }
+      if (latestBoardIdRef.current !== snapshot.branch.boardId) return;
+
+      const { branch, branchPosition, stickies, stickyPositions } = snapshot;
+      setAiBranches((prev) =>
+        prev.some((b) => b.id === branch.id) ? prev : [...prev, branch],
+      );
+      setPositions((prev) => {
+        const existing = new Set(prev.map((p) => p.id));
+        const added = [branchPosition, ...stickyPositions].filter(
+          (p) => !existing.has(p.id),
+        );
+        return [...prev, ...(added as MapNodePositionRecord[])];
+      });
+      setStickies((prev) => {
+        const byId = new Map(prev.map((s) => [s.id, s]));
+        for (const sticky of stickies) {
+          byId.set(sticky.id, {
+            ...(byId.get(sticky.id) ?? sticky),
+            aiBranchId: branch.id,
+          });
+        }
+        return [...byId.values()];
+      });
+      const capturedIds = new Set(snapshot.edges.map((e) => e.id));
+      setUserEdges((prev) => [
+        ...prev.filter((e) => !capturedIds.has(e.id)),
+        ...edges,
+      ]);
+    },
+    [setAiBranches, setPositions, setStickies, setUserEdges, t],
+  );
+
+  const deleteBranchOnly = useCallback(
+    async (branchId: string) => {
+      if (!boardId) return;
+      try {
+        const snapshot = !useGlobalHistoryStore.getState().isReplaying
+          ? await getAiBranchSnapshot(branchId)
+          : null;
+        const branchBoardId = snapshot?.branch.boardId ?? boardId;
+        const positionId =
+          snapshot?.branchPosition.id ??
+          positionsRef.current.find((p) => p.aiBranchId === branchId)?.id;
+        const forwardReceipt = await deleteAiBranch(branchId);
+        removeBranchFromCanvas(
+          branchId,
+          branchBoardId,
+          positionId ? [positionId] : [],
+        );
+        if (!snapshot) return;
+
+        const undoLease = createMapHistoryWriteLease("undo", forwardReceipt);
+        const redoLease = createMapHistoryWriteLease("redo", forwardReceipt);
+        pushMapDeletionHistory({
+          kind: "map",
+          label: t("map.history.aiBranchDelete"),
+          async undo() {
+            await restoreBranchInCanvas(snapshot, undoLease);
+          },
+          async redo() {
+            await deleteAiBranchForHistory(snapshot, redoLease.acquire());
+            redoLease.committed();
+            removeBranchFromCanvas(branchId, branchBoardId, [
+              snapshot.branchPosition.id,
+            ]);
+          },
+        });
+      } catch (err) {
+        toast.error(t("map.toast.nodeDeleteFailed"), {
+          description: d2aFailureText(err, String(err)),
+        });
+      }
+    },
+    [boardId, removeBranchFromCanvas, restoreBranchInCanvas, t],
+  );
+
   useMapNodes({
     boardId,
     positions,
@@ -608,8 +728,7 @@ export function MapCanvas() {
     modeTransitionActive,
     setFrames,
     setStickies,
-    setAiBranches,
-    setPositions,
+    onDeleteAiBranch: deleteBranchOnly,
     setNodes,
     setForceLayoutRunning,
     setForceAlpha,
@@ -751,18 +870,15 @@ export function MapCanvas() {
         });
         return;
       }
-      const stickyIds = new Set(snapshot.stickies.map((s) => s.id));
-      const removedPosIds = new Set([
-        snapshot.branchPosition.id,
-        ...snapshot.stickyPositions.map((p) => p.id),
-      ]);
-      const removedEdgeIds = new Set(snapshot.edges.map((e) => e.id));
-      setAiBranches((prev) => prev.filter((b) => b.id !== branchId));
-      setStickies((prev) => prev.filter((s) => !stickyIds.has(s.id)));
-      setPositions((prev) => prev.filter((p) => !removedPosIds.has(p.id)));
-      if (removedEdgeIds.size > 0) {
-        setUserEdges((prev) => prev.filter((e) => !removedEdgeIds.has(e.id)));
-      }
+      removeBranchFromCanvas(
+        branchId,
+        snapshot.branch.boardId,
+        [
+          snapshot.branchPosition.id,
+          ...snapshot.stickyPositions.map((p) => p.id),
+        ],
+        new Set(snapshot.stickies.map((s) => s.id)),
+      );
 
       if (!useGlobalHistoryStore.getState().isReplaying) {
         const cap = snapshot;
@@ -772,18 +888,7 @@ export function MapCanvas() {
           kind: "map",
           label: t("map.history.aiBranchBulkDelete"),
           async undo() {
-            await restoreAiBranchSnapshot(cap, undoLease.acquire());
-            undoLease.committed();
-            setAiBranches((prev) => [...prev, cap.branch]);
-            setStickies((prev) => [...prev, ...cap.stickies]);
-            setPositions((prev) => [
-              ...prev,
-              cap.branchPosition as MapNodePositionRecord,
-              ...(cap.stickyPositions as MapNodePositionRecord[]),
-            ]);
-            if (cap.edges.length > 0) {
-              setUserEdges((prev) => [...prev, ...cap.edges]);
-            }
+            await restoreBranchInCanvas(cap, undoLease);
           },
           async redo() {
             const reStickyIds = await eraseAiBranchForHistory(
@@ -792,19 +897,17 @@ export function MapCanvas() {
               "stickyRedoDeleteBlocked",
             );
             redoLease.committed();
-            const reEdgeIds = new Set(cap.edges.map((e) => e.id));
-            setAiBranches((prev) => prev.filter((b) => b.id !== cap.branch.id));
-            setStickies((prev) => prev.filter((s) => !reStickyIds.has(s.id)));
-            setPositions((prev) =>
-              prev.filter(
-                (p) =>
-                  p.id !== cap.branchPosition.id &&
-                  !reStickyIds.has(p.stickyId ?? ""),
-              ),
+            removeBranchFromCanvas(
+              cap.branch.id,
+              cap.branch.boardId,
+              [
+                cap.branchPosition.id,
+                ...cap.stickyPositions
+                  .filter((p) => reStickyIds.has(p.stickyId ?? ""))
+                  .map((p) => p.id),
+              ],
+              reStickyIds,
             );
-            if (reEdgeIds.size > 0) {
-              setUserEdges((prev) => prev.filter((e) => !reEdgeIds.has(e.id)));
-            }
           },
         });
       }
@@ -813,10 +916,8 @@ export function MapCanvas() {
       boardId,
       confirmDestructive,
       setContextMenu,
-      setAiBranches,
-      setStickies,
-      setPositions,
-      setUserEdges,
+      removeBranchFromCanvas,
+      restoreBranchInCanvas,
     ],
   );
 
@@ -984,77 +1085,8 @@ export function MapCanvas() {
           const stickyId = node.id.slice("sticky:".length);
           setDeletingStickyIds((prev) => new Set(prev).add(stickyId));
         } else if (node.id.startsWith("ai_branch:")) {
-          const branchId = node.id.slice("ai_branch:".length);
-          // Capture full state for undo, then perform the standard delete which
-          // preserves derived stickies as orphans (aiBranchId → null).
-          const snapshot = !useGlobalHistoryStore.getState().isReplaying
-            ? await getAiBranchSnapshot(branchId)
-            : null;
-          // The DB cascades dashed branch→sticky edges via FK ON DELETE CASCADE
-          // when the branch position is removed, but the client edge state has
-          // to be cleared explicitly. Resolve via the branch position whether
-          // or not we have a snapshot (replay path has no snapshot).
-          const branchPos = positionsRef.current.find(
-            (p) => p.nodeRefType === "ai_branch" && p.aiBranchId === branchId,
-          );
-          const cascadedEdgeIds = branchPos
-            ? userEdgesRef.current
-                .filter((e) => e.fromPositionId === branchPos.id)
-                .map((e) => e.id)
-            : [];
-          const forwardReceipt = await deleteAiBranch(branchId);
-          setAiBranches((prev) => prev.filter((b) => b.id !== branchId));
-          if (cascadedEdgeIds.length > 0) {
-            setUserEdges((prev) =>
-              prev.filter((e) => !cascadedEdgeIds.includes(e.id)),
-            );
-          }
-
-          if (snapshot) {
-            const cap = snapshot;
-            const edgeIds = cap.edges.map((e) => e.id);
-            const undoLease = createMapHistoryWriteLease(
-              "undo",
-              forwardReceipt,
-            );
-            const redoLease = createMapHistoryWriteLease(
-              "redo",
-              forwardReceipt,
-            );
-            pushMapDeletionHistory({
-              kind: "map",
-              label: t("map.history.aiBranchDelete"),
-              async undo() {
-                // restoreAiBranchSnapshot re-links orphan stickies' aiBranchId
-                // and re-inserts the branch row, branch position, and dashed edges.
-                await restoreAiBranchSnapshot(cap, undoLease.acquire());
-                undoLease.committed();
-                setAiBranches((prev) => [...prev, cap.branch]);
-                setPositions((prev) => [
-                  ...prev,
-                  cap.branchPosition as MapNodePositionRecord,
-                ]);
-                if (cap.edges.length > 0) {
-                  setUserEdges((prev) => [...prev, ...cap.edges]);
-                }
-              },
-              async redo() {
-                await deleteAiBranchForHistory(cap, redoLease.acquire());
-                redoLease.committed();
-                setAiBranches((prev) =>
-                  prev.filter((b) => b.id !== cap.branch.id),
-                );
-                setPositions((prev) =>
-                  prev.filter((p) => p.id !== cap.branchPosition.id),
-                );
-                if (edgeIds.length > 0) {
-                  setUserEdges((prev) =>
-                    prev.filter((e) => !edgeIds.includes(e.id)),
-                  );
-                }
-              },
-            });
-          }
+          await deleteBranchOnly(node.id.slice("ai_branch:".length));
+          continue;
         } else if (node.id.startsWith("snippet:")) {
           // Snippets: remove from board only
           const pos = findPosByNodeId(positionsRef.current, node.id);
@@ -1067,7 +1099,7 @@ export function MapCanvas() {
         }
       }
     },
-    [setPositions, setAiBranches, setUserEdges, positionsRef, userEdgesRef],
+    [deleteBranchOnly, setPositions, positionsRef],
   );
 
   const onDeleteSelected = useCallback(async () => {
@@ -1764,7 +1796,6 @@ export function MapCanvas() {
               "redo",
               result.writeReceipt,
             );
-            const edgeIds = cap.edges.map((e) => e.id);
             pushMapDeletionHistory({
               kind: "map",
               label: t("map.history.aiBranchGenerate"),
@@ -1775,34 +1806,20 @@ export function MapCanvas() {
                   "aiBranchUndoBlocked",
                 );
                 undoLease.committed();
-                setAiBranches((prev) =>
-                  prev.filter((b) => b.id !== cap.branch.id),
-                );
-                setStickies((prev) => prev.filter((s) => !stickyIds.has(s.id)));
-                setPositions((prev) =>
-                  prev.filter(
-                    (p) =>
-                      p.id !== cap.branchPosition.id &&
-                      !stickyIds.has(p.stickyId ?? ""),
-                  ),
-                );
-                setUserEdges((prev) =>
-                  prev.filter((e) => !edgeIds.includes(e.id)),
+                removeBranchFromCanvas(
+                  cap.branch.id,
+                  cap.branch.boardId,
+                  [
+                    cap.branchPosition.id,
+                    ...cap.stickyPositions
+                      .filter((p) => stickyIds.has(p.stickyId ?? ""))
+                      .map((p) => p.id),
+                  ],
+                  stickyIds,
                 );
               },
               async redo() {
-                await restoreAiBranchSnapshot(cap, redoLease.acquire());
-                redoLease.committed();
-                setAiBranches((prev) => [...prev, cap.branch]);
-                setStickies((prev) => [...prev, ...cap.stickies]);
-                setPositions((prev) => [
-                  ...prev,
-                  cap.branchPosition as MapNodePositionRecord,
-                  ...(cap.stickyPositions as MapNodePositionRecord[]),
-                ]);
-                if (cap.edges.length > 0) {
-                  setUserEdges((prev) => [...prev, ...cap.edges]);
-                }
+                await restoreBranchInCanvas(cap, redoLease);
               },
             });
           }
@@ -1836,6 +1853,8 @@ export function MapCanvas() {
       setStickies,
       setPositions,
       setUserEdges,
+      removeBranchFromCanvas,
+      restoreBranchInCanvas,
       positionsRef,
     ],
   );

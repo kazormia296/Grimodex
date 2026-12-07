@@ -13,13 +13,14 @@ import {
 import userEvent from "@testing-library/user-event";
 import { ReactFlowProvider } from "@xyflow/react";
 import { toast } from "sonner";
-import type { MapAiBranch, MapBoard, MapSticky } from "@/db/schema";
+import type { MapAiBranch, MapBoard, MapEdge, MapSticky } from "@/db/schema";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import type { Project } from "@/features/project/api";
 import i18next from "@/lib/i18n";
+import * as mapEdges from "./hooks/useMapEdges";
 import * as mapNodes from "./hooks/useMapNodes";
 import { useMapStore } from "./mapStore";
 
@@ -28,6 +29,7 @@ const h = vi.hoisted(() => ({
   boards: new Map<string, unknown>(),
   stickies: new Map<string, unknown[]>(),
   positions: new Map<string, unknown[]>(),
+  edges: new Map<string, MapEdge[]>(),
   aiBranches: new Map<string, unknown[]>(),
   /** board-b の listAiBranches を保留する gate（null なら即時）。 */
   boardBGate: null as Promise<void> | null,
@@ -76,7 +78,7 @@ vi.mock("./mapApi", async (orig) => ({
   getOrCreateBoard: vi.fn(async () => [...h.boards.values()][0]),
   getMapBoard: vi.fn(async (id: string) => h.boards.get(id) ?? null),
   listNodePositions: vi.fn(async (id: string) => h.positions.get(id) ?? []),
-  listUserEdges: vi.fn(async () => []),
+  listUserEdges: vi.fn(async (id: string) => h.edges.get(id) ?? []),
   listFrames: vi.fn(async () => []),
   listStickies: vi.fn(async (id: string) => h.stickies.get(id) ?? []),
   listAiBranches: vi.fn(async (id: string) => {
@@ -258,6 +260,7 @@ beforeEach(() => {
   h.stickies.set("board-b", [sticky("board-b", "sb", "B-STICKY")]);
   h.positions.set("board-a", [position("board-a", "sticky", "sa")]);
   h.positions.set("board-b", [position("board-b", "sticky", "sb")]);
+  h.edges.clear();
   h.aiBranches.clear();
   h.boardBGate = null;
   vi.spyOn(toast, "error").mockImplementation(() => "");
@@ -456,31 +459,81 @@ describe("MapCanvas sticky history guard routing", () => {
   );
 });
 
-it.each(["Delete キー", "× ボタン"])(
-  "%s から枝だけを削除し、やり直すと線のガードを呼ぶ",
+it.each(["Delete キー", "× ボタン", "一括削除", "生成のやり直し"])(
+  "%s で枝を復元すると保存済みの線に揃え、戻らなかった線を一度だけ知らせる",
   async (entry) => {
-    const result = newBranchResult("board-a");
+    const edgesHook = vi.spyOn(mapEdges, "useMapEdges");
+    const notice = vi.spyOn(toast, "warning").mockImplementation(() => "");
+    const canvasEdges = () => edgesHook.mock.lastCall?.[0].userEdges;
+    const generate = entry === "生成のやり直し";
+    const bulk = entry === "一括削除";
+    const branchOnly = !generate && !bulk;
+    const boardId = "board-a";
+    const base = newBranchResult(boardId);
+    const edge = (
+      id: string,
+      fromPositionId: string,
+      toPositionId: string,
+    ): MapEdge => ({
+      id,
+      boardId,
+      fromPositionId,
+      toPositionId,
+      forwardLabel: "控えのラベル",
+      backwardLabel: "逆向きのラベル",
+      labels: "[]",
+      style: "solid",
+      direction: "bidirectional",
+      color: "#333333",
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const incoming = edge("incoming", "pos-sa", base.positions[0].id);
+    const surviving = edge("sticky-edge", base.positions[1].id, "pos-sa");
+    const missing = edge("missing", base.positions[0].id, "pos-gone");
+    const unrelated = edge("unrelated", "pos-sa", "pos-unrelated");
+    const receipt = {
+      maintenanceTransactionId: "tx",
+      undoJournalId: "journal",
+    };
+    const result = {
+      ...base,
+      edges: [incoming, surviving, missing],
+      writeReceipt: receipt,
+    };
     const snapshot = {
       branch: result.branch,
       branchPosition: result.positions[0],
       stickies: result.stickies,
       stickyPositions: [result.positions[1]],
-      edges: [],
+      edges: result.edges,
       spans: [],
     };
-    const receipt = {
-      maintenanceTransactionId: "tx",
-      undoJournalId: "journal",
-    };
-    h.aiBranches.set("board-a", [result.branch]);
-    h.stickies.get("board-a")!.push(...result.stickies);
-    h.positions.get("board-a")!.push(...result.positions);
+    h.edges.set(boardId, generate ? [unrelated] : [unrelated, ...result.edges]);
+    if (generate) {
+      h.runAiBranchGeneration.mockResolvedValue([
+        { title: "NEW-STICKY", body: "{}" },
+      ]);
+      h.createAiBranch.mockResolvedValue(result);
+    } else {
+      h.aiBranches.set(boardId, [result.branch]);
+      h.stickies.get(boardId)!.push(...result.stickies);
+      h.positions.get(boardId)!.push(...result.positions);
+    }
     h.getAiBranchSnapshot.mockResolvedValue(snapshot);
     h.deleteAiBranch.mockClear().mockResolvedValue(receipt);
+    h.eraseAiBranchSnapshot.mockClear().mockResolvedValue(receipt);
+    h.eraseAiBranchForHistory
+      .mockClear()
+      .mockResolvedValue(new Set(["sticky-new"]));
     h.restoreAiBranchSnapshot.mockClear().mockResolvedValue(receipt);
     h.deleteAiBranchForHistory.mockClear().mockResolvedValue(undefined);
 
     const user = await renderOnBoardA();
+    if (generate) {
+      await openDialogAndType(user);
+      await user.click(screen.getByRole("button", { name: "生成" }));
+    }
     const node = await waitFor(() => {
       const branchNode = document.querySelector(
         '[data-id="ai_branch:branch-new"]',
@@ -488,7 +541,22 @@ it.each(["Delete キー", "× ボタン"])(
       expect(branchNode).not.toBeNull();
       return branchNode!;
     });
-    if (entry === "Delete キー") {
+    if (generate) {
+      await waitFor(() =>
+        expect(useGlobalHistoryStore.getState().canUndo).toBe(true),
+      );
+      await act(() => useGlobalHistoryStore.getState().undo());
+    } else if (bulk) {
+      fireEvent.contextMenu(node);
+      await user.click(
+        await screen.findByRole("menuitem", {
+          name: i18next.t("map.menu.deleteWithDerived"),
+        }),
+      );
+      await user.click(
+        await screen.findByRole("button", { name: i18next.t("common.delete") }),
+      );
+    } else if (entry === "Delete キー") {
       fireEvent.keyDown(node, { key: "Enter" });
       fireEvent.keyDown(node, { key: "Delete" });
     } else {
@@ -500,21 +568,44 @@ it.each(["Delete キー", "× ボタン"])(
     await waitFor(() =>
       expect(renderedNodeIds()).not.toContain("ai_branch:branch-new"),
     );
-    expect(h.deleteAiBranch).toHaveBeenCalledExactlyOnceWith(result.branch.id);
-    expect(useGlobalHistoryStore.getState().past.at(-1)?.label).toBe(
-      i18next.t("map.history.aiBranchDelete"),
+    if (branchOnly)
+      expect(h.deleteAiBranch).toHaveBeenCalledExactlyOnceWith(
+        result.branch.id,
+      );
+    const edgesAfterDelete = branchOnly ? [unrelated, surviving] : [unrelated];
+    expect(canvasEdges()).toEqual(edgesAfterDelete);
+    expect(notice).not.toHaveBeenCalled();
+
+    const saved = { ...surviving, forwardLabel: "保存済みの新しいラベル" };
+    h.edges.set(boardId, [unrelated, incoming, saved]);
+    const replay = generate ? "redo" : "undo";
+    await act(() => useGlobalHistoryStore.getState()[replay]());
+    expect(h.restoreAiBranchSnapshot).toHaveBeenCalledExactlyOnceWith(
+      snapshot,
+      expect.objectContaining({ origin: replay }),
+    );
+    expect(renderedNodeIds()).toContain("ai_branch:branch-new");
+    expect(renderedNodeIds()).toContain("sticky:sticky-new");
+    expect(canvasEdges()).toEqual([unrelated, incoming, saved]);
+    expect(notice).toHaveBeenCalledExactlyOnceWith(
+      "つなぐ先が無くなった線は戻せませんでした（1 本）。",
     );
 
-    await act(() => useGlobalHistoryStore.getState().undo());
-    expect(renderedNodeIds()).toContain("ai_branch:branch-new");
-    await act(() => useGlobalHistoryStore.getState().redo());
-    expect(h.deleteAiBranchForHistory).toHaveBeenCalledExactlyOnceWith(
-      snapshot,
-      expect.objectContaining({ origin: "redo" }),
+    await act(() =>
+      useGlobalHistoryStore.getState()[generate ? "undo" : "redo"](),
     );
-    expect(h.deleteAiBranch).toHaveBeenCalledOnce();
     expect(renderedNodeIds()).not.toContain("ai_branch:branch-new");
-    expect(renderedNodeIds()).toContain("sticky:sticky-new");
+    expect(canvasEdges()).toEqual(
+      branchOnly ? [unrelated, saved] : [unrelated],
+    );
+    if (branchOnly) {
+      expect(h.deleteAiBranchForHistory).toHaveBeenCalledExactlyOnceWith(
+        snapshot,
+        expect.objectContaining({ origin: "redo" }),
+      );
+      expect(h.deleteAiBranch).toHaveBeenCalledOnce();
+      expect(renderedNodeIds()).toContain("sticky:sticky-new");
+    }
   },
 );
 
