@@ -1785,83 +1785,41 @@ describe.each(["linear", "別の pane"] as const)(
       }
     }, 30_000);
 
-    // linear は読込みの成功で帯を片付けるので、pane だけ。
-    it.runIf(target === "別の pane").each([
-      ["上限の後の読み直し", false],
-      ["ワークスペース切替の中断をまたいだ読み直し", true],
-    ])(
-      "%sも、帯の再読み込みの要求を引き継いで帯を閉じる",
-      async (_label, interrupted) => {
+    // 残る制限：pane の自動の読み直しは帯を閉じない（linear は読込みの成功で片付ける）。
+    it.runIf(target === "別の pane")(
+      "上限の後の読み直しでは帯が残り、もう一度再読み込みを要求すると閉じる",
+      async () => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           const { releaseA, releaseB, receiverIndex } =
             await switchWhileSaving();
-          act(() => {
+          const conflicts = () => useExternalWriteStore.getState().conflicts;
+          const reload = () =>
+            act(() =>
+              useExternalWriteStore.getState().bumpReloadNonce(SPLIT_KEY),
+            );
+          act(() =>
             useExternalWriteStore.getState().pushConflict({
               documentKey: SPLIT_KEY,
               sceneId: SCENE_ID,
               domain: "editor",
               opType: "doc.step",
               entityId: SCENE_ID,
-            });
-            useExternalWriteStore.getState().bumpReloadNonce(SPLIT_KEY);
-          });
-          if (interrupted) {
-            act(() =>
-              useWorkspaceStore.setState({ workspaceSwitchInProgress: true }),
-            );
-            act(() =>
-              useWorkspaceStore.setState({ workspaceSwitchInProgress: false }),
-            );
-          } else {
-            await act(() => vi.advanceTimersByTimeAsync(PREVIOUS_SAVE_WAIT_MS));
-          }
-          await expectWaiting(receiverIndex);
+            }),
+          );
+          reload();
+          await act(() => vi.advanceTimersByTimeAsync(PREVIOUS_SAVE_WAIT_MS));
           await releaseA();
           await releaseB();
-
           await loadedEditor(receiverIndex, "start.[A][B]");
-          await waitFor(() =>
-            expect(useExternalWriteStore.getState().conflicts).toHaveLength(0),
-          );
+          expect(conflicts()).toHaveLength(1);
+
+          reload();
+          await waitFor(() => expect(conflicts()).toHaveLength(0));
+          await loadedEditor(receiverIndex, "start.[A][B]");
         } finally {
           vi.useRealTimers();
         }
-      },
-      30_000,
-    );
-
-    it.runIf(target === "別の pane")(
-      "帯の再読み込みを待つ間に別の場面へ移っても、移った先の帯と打った文は残る",
-      async () => {
-        const { releaseA, releaseB, receiverIndex } = await switchWhileSaving();
-        const conflictOf = (id: string) => ({
-          documentKey: { ...SPLIT_KEY, id },
-          sceneId: id,
-          domain: "editor" as const,
-          opType: "doc.step",
-          entityId: id,
-        });
-        act(() => {
-          useExternalWriteStore.getState().pushConflict(conflictOf(SCENE_ID));
-          useExternalWriteStore.getState().bumpReloadNonce(SPLIT_KEY);
-        });
-        await expectWaiting(receiverIndex);
-        act(() => {
-          useExternalWriteStore.getState().pushConflict(conflictOf(OTHER_ID));
-          useTabStore.setState({
-            tabs: [sceneTab(SCENE_ID), sceneTab(OTHER_ID)],
-            activeTabId: OTHER_ID,
-          });
-        });
-        await loadedEditor(receiverIndex, "other.");
-        await act(() => sleep(100));
-
-        expect(
-          useExternalWriteStore.getState().conflicts.map((c) => c.sceneId),
-        ).toEqual([SCENE_ID, OTHER_ID]);
-        await releaseA();
-        await releaseB();
       },
       30_000,
     );

@@ -186,8 +186,6 @@ export function useEditorPaneDocumentLoad({
   const [failure, setFailure] = useState<DocumentLoadFailure | null>(null);
   // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
   const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
-  // 保存を待つ間に中断した「DB から再読み込み」の要求の文書。
-  const heldReloadRef = useRef<string | null>(null);
   const shownRef = useRef<{ editor: TiptapEditor; key: DocumentKey } | null>(
     null,
   );
@@ -278,11 +276,8 @@ export function useEditorPaneDocumentLoad({
         // re-run merely because commitLoad published its key.
         const currentDocumentStateKey = externalReloadRef.current.key;
         const externalReloadRequested =
-          heldReloadRef.current === nodeId ||
-          (currentDocumentStateKey !== null &&
-            externalReloadRef.current.nonce !== externalReloadNonce);
-        // 引き継ぐのは次の読込みだけ。別の文書の読込みには残さない。
-        heldReloadRef.current = null;
+          currentDocumentStateKey !== null &&
+          externalReloadRef.current.nonce !== externalReloadNonce;
         externalReloadRef.current = {
           key: currentDocumentStateKey,
           nonce: externalReloadNonce,
@@ -369,11 +364,8 @@ export function useEditorPaneDocumentLoad({
             setSaveFinishedNonce((n) => n + 1),
           );
           if (previous) {
-            // 上限や切替の中断で読み直しになっても、帯を閉じる所まで要求を引き継ぐ。
-            if (externalReloadRequested) heldReloadRef.current = nodeId;
             await previous;
             if (isLoadStale()) return;
-            heldReloadRef.current = null;
           }
         }
 
