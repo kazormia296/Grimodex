@@ -35,7 +35,11 @@ import {
   TREE_NODE_RESTORE_STATE_KEYS,
   unimplementedError,
 } from "./ipcContract.js";
-import type { NapiBackendLike, ShellCommandHandlers } from "./ipcContract.js";
+import type {
+  CodexEntityIdentityReviewFlags,
+  NapiBackendLike,
+  ShellCommandHandlers,
+} from "./ipcContract.js";
 
 describe("Gate A2 IPC contract", () => {
   it.each([
@@ -10008,6 +10012,39 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       expect(result).toMatchObject({ ok: false });
     }
     expect(resolve).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes the Native Codex identity review flags through the review bundle", async () => {
+    const flags = {
+      identityRuleBound: false,
+      identityRuleChanged: false,
+      identityRuleExcluded: true,
+      identityRuleExclusionApplied: true,
+    } satisfies CodexEntityIdentityReviewFlags;
+    const wire = {
+      runId: "run-1",
+      projectId: "project-1",
+      artifacts: [],
+      stageReceipts: [],
+      proposalSet: { proposalSetId: "set-1" },
+      proposals: [
+        { proposalId: "proposal-1", kind: "codex.entity.bind", ...flags },
+      ],
+    };
+    const read = vi.fn(async () => JSON.stringify(wire));
+    const { backend } = fakeBackend({
+      narrativeExtractionGetRunReviewBundle: read,
+    });
+    const payload = { runId: wire.runId, projectId: wire.projectId };
+
+    expect(
+      await dispatchInvoke(
+        "narrative_extraction_get_run_review_bundle",
+        { payload },
+        { backend, shell: noShell },
+      ),
+    ).toEqual({ ok: true, value: wire });
+    expect(read).toHaveBeenCalledExactlyOnceWith(payload);
   });
 
   it("identity correction extraction application maps only bounded Native writer inputs", async () => {
