@@ -34,6 +34,11 @@ const harness = vi.hoisted(() => ({
   >,
   /** 伏線の root と印の位置。版の照合は scene_body.rs と同じく位置が変わる時だけ。 */
   foreshadow: null as { version: number; from: number; to: number } | null,
+  /** linear の本物の読込みに行を返すか。 */
+  readSceneThroughIpc: false,
+  /** 本文の前に書く履歴（タイムラプス）を止める。 */
+  holdHistory: null as Promise<void> | null,
+  historyStarted: false,
   /** pane ごとの手動保存（Ctrl+S）。useEditorKeyboard の mock が控える。 */
   manualSaves: new Map<number, () => Promise<void>>(),
   saves: [] as {
@@ -481,6 +486,12 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useExternalWriteStore } from "../concurrency/externalWriteStore";
 import { useProjectStore } from "../project/projectStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
+import { useWorkspaceStore } from "../workspace/store";
+import {
+  _resetRecorderForTests,
+  initRecorderForProject,
+  setRecorderEnabled,
+} from "../timelapse/recorder";
 
 function node(id: string): TreeNodeData {
   return {
@@ -610,8 +621,35 @@ function installBridge() {
           },
         };
       }
-      if (cmd === "db_execute") return { ok: true, value: { rows: [] } };
+      if (cmd === "db_execute") {
+        const { sql, params } = args as { sql: string; params: string[] };
+        const row = harness.rows[params[0]!];
+        const readsScene = sql.startsWith(
+          'select "content", "unplaced_beats_doc", "project_id", "version" from "tree_nodes"',
+        );
+        return {
+          ok: true,
+          value: {
+            rows:
+              harness.readSceneThroughIpc && readsScene && row
+                ? [
+                    {
+                      content: row.content,
+                      unplacedBeatsDoc: row.unplacedBeatsDoc ?? "[]",
+                      projectId: PROJECT_ID,
+                      version: row.version,
+                    },
+                  ]
+                : [],
+          },
+        };
+      }
+      if (cmd === "narrative_extraction_capture_workspace_binding") {
+        return { ok: true, value: { authorityInstanceId: "1" } };
+      }
       if (cmd === "timelapse_append_batch") {
+        harness.historyStarted = true;
+        await harness.holdHistory;
         seq += 1;
         return { ok: true, value: { tailSequence: seq } };
       }
@@ -757,6 +795,9 @@ beforeEach(() => {
   harness.loadBarrier = null;
   harness.loadRequests = 0;
   harness.foreshadow = null;
+  harness.readSceneThroughIpc = false;
+  harness.historyStarted = false;
+  harness.holdHistory = null;
   harness.manualSaves.clear();
   harness.rows = {
     [SCENE_ID]: { content: paragraphDoc("start."), version: 0 },
@@ -2535,22 +2576,19 @@ describe("保存通知と外部の本文の当て方", () => {
 });
 // 保存を始めた pane が別の場面へ替わった後に終わる保存は、本文なしで知らせる。
 describe("linear：本文の無い保存の完了通知", () => {
-  const readRow = async (sceneId: string) => {
-    const row = harness.rows[sceneId]!;
-    return {
-      content: row.content,
-      unplacedBeatsDoc: row.unplacedBeatsDoc ?? "[]",
-      projectId: PROJECT_ID,
-      version: row.version,
-    };
-  };
-  let load: typeof loadSceneFull;
+  // linear の読込みは本物の loadSceneFull（発行済みの書込みを待ってから行を読む）。
   beforeEach(() => {
-    load = vi.mocked(loadSceneFull).getMockImplementation()!;
-    vi.mocked(loadSceneFull).mockImplementation(readRow);
+    harness.readSceneThroughIpc = true;
+    useWorkspaceStore.setState({
+      activeWorkspacePath: "/m4.gdx",
+      workspaceOpenRevision: 1,
+    });
   });
   afterEach(() => {
-    vi.mocked(loadSceneFull).mockImplementation(load);
+    _resetRecorderForTests();
+    const { activeWorkspacePath, workspaceOpenRevision } =
+      useWorkspaceStore.getInitialState();
+    useWorkspaceStore.setState({ activeWorkspacePath, workspaceOpenRevision });
   });
 
   async function openLinearScene() {
@@ -2571,11 +2609,13 @@ describe("linear：本文の無い保存の完了通知", () => {
   }
 
   /**
-   * 作品チャットの送信と同じ口で保存を始め、書く前に「保存せず閉じる」。左の pane が
-   * 別の場面を読み終えてから、linear で同じ場面を開く。
+   * 作品チャットの送信と同じ口で保存を始め、本文を書く前（履歴の書込み中）に
+   * 「保存せず閉じる」。左の pane が別の場面を読み終えてから、linear で同じ場面を開く。
    */
   async function openLinearWhileClosedPaneSaves() {
     harness.autoSaveDelay = 60_000;
+    setRecorderEnabled(true);
+    await initRecorderForProject(PROJECT_ID, "/m4.gdx");
     const view = showScenes();
     act(() =>
       useTabStore.setState({
@@ -2583,13 +2623,18 @@ describe("linear：本文の無い保存の完了通知", () => {
       }),
     );
     const left = await loadedEditor(0, "start.");
-    const release = holdSaves();
+    let release!: () => void;
+    harness.holdHistory = new Promise<void>((resolve) => {
+      release = resolve;
+      harness.releases.push(resolve);
+    });
     await typeInSingle(left, "[old]");
     let sent!: Promise<unknown>;
     act(() => {
       sent = saveScene(SCENE_ID);
     });
-    await waitFor(() => expect(harness.requests).toBe(1));
+    await waitFor(() => expect(harness.historyStarted).toBe(true));
+    expect(harness.requests).toBe(0);
     fireEvent.click(
       view.container.querySelector(
         `[data-editor-tab-id="${SCENE_ID}"] button[title="common.close"]`,
@@ -2602,7 +2647,8 @@ describe("linear：本文の無い保存の完了通知", () => {
     act(() => useTabStore.setState({ isLinearMode: true }));
     const { linear, view: linearView } = await openLinearScene();
     const finishSave = async () => {
-      await release();
+      harness.holdHistory = null;
+      await act(async () => release());
       await act(async () => {
         await sent;
       });
@@ -2622,6 +2668,11 @@ describe("linear：本文の無い保存の完了通知", () => {
     const { linear, finishSave } = await openLinearWhileClosedPaneSaves();
     await finishSave();
     await waitFor(() => expect(linear.getText()).toBe("start.[old]"));
+    // 取り込んだ本文は undo で戻らない（戻ると、古い本文が新しい版で保存される）。
+    act(() => {
+      linear.commands.undo();
+    });
+    expect(linear.getText()).toBe("start.[old]");
     await typeInSingle(linear, "[new]");
     expect(await linearSave()).toMatchObject({ baseVersion: 1, ok: true });
     expect(dbText()).toBe("start.[old][new]");

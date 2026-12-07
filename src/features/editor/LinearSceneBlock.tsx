@@ -13,6 +13,7 @@ import { useEditor, EditorContent } from "@tiptap/react";
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { applyPeerDocument } from "@/features/editor/document/applyPeerDocument";
 import { blankIfEmptyDoc } from "@/features/editor/document/blankIfEmptyDoc";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
@@ -884,9 +885,12 @@ function MountedSceneBlock({
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
           runProgrammaticProjectionUpdate(() => {
-            currentEditor.commands.setContent(content, {
-              emitUpdate: false,
-              errorOnInvalidContent: true,
+            // 届くのは別の editor の本文なので、記録を空にする（EditorPane と同じ）。
+            // 残すと、undo が古い本文を戻し、新しい版で保存される。
+            applyPeerDocument(currentEditor, content, {
+              strict: true,
+              resetUndo: true,
+              asSent: true,
             });
           });
           discardPendingForeshadowRefresh(currentEditor);
