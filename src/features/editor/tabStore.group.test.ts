@@ -8,6 +8,7 @@ function resetStore() {
     secondaryTabs: [],
     secondaryActiveTabId: null,
     activeGroupIndex: 0,
+    secondaryGroupOpen: false,
   });
 }
 
@@ -17,10 +18,18 @@ describe("tabStore — secondary group", () => {
   });
 
   describe("openInSecondaryGroup", () => {
-    it("adds a pinned tab to the secondary group", () => {
+    it("moves an existing pinned tab to the secondary group", () => {
+      useTabStore.getState().openPinned("scene-1");
       useTabStore.getState().openInSecondaryGroup("scene-1");
-      const { secondaryTabs, secondaryActiveTabId, activeGroupIndex } =
-        useTabStore.getState();
+      const {
+        tabs,
+        activeTabId,
+        secondaryTabs,
+        secondaryActiveTabId,
+        activeGroupIndex,
+      } = useTabStore.getState();
+      expect(tabs).toEqual([]);
+      expect(activeTabId).toBeNull();
       expect(secondaryTabs).toHaveLength(1);
       expect(secondaryTabs[0]).toEqual({
         nodeId: "scene-1",
@@ -66,12 +75,24 @@ describe("tabStore — secondary group", () => {
   });
 
   describe("closeSecondaryGroup", () => {
-    it("clears all secondary tabs and resets to primary group", () => {
+    it("appends secondary tabs to primary and resets to primary group", () => {
+      useTabStore.getState().openPinned("scene-0");
       useTabStore.getState().openInSecondaryGroup("scene-1");
       useTabStore.getState().openInSecondaryGroup("scene-2");
       useTabStore.getState().closeSecondaryGroup();
-      const { secondaryTabs, secondaryActiveTabId, activeGroupIndex } =
-        useTabStore.getState();
+      const {
+        tabs,
+        activeTabId,
+        secondaryTabs,
+        secondaryActiveTabId,
+        activeGroupIndex,
+      } = useTabStore.getState();
+      expect(tabs.map(({ nodeId }) => nodeId)).toEqual([
+        "scene-0",
+        "scene-1",
+        "scene-2",
+      ]);
+      expect(activeTabId).toBe("scene-2");
       expect(secondaryTabs).toHaveLength(0);
       expect(secondaryActiveTabId).toBeNull();
       expect(activeGroupIndex).toBe(0);
@@ -115,24 +136,6 @@ describe("tabStore — secondary group", () => {
       });
       useTabStore.getState().pinSecondaryTab("scene-1");
       expect(useTabStore.getState().secondaryTabs[0].isPreview).toBe(false);
-    });
-  });
-
-  describe("isSyncedScene", () => {
-    it("returns true when same scene is in both groups", () => {
-      useTabStore.getState().openPinned("scene-1");
-      useTabStore.getState().openInSecondaryGroup("scene-1");
-      expect(useTabStore.getState().isSyncedScene("scene-1")).toBe(true);
-    });
-
-    it("returns false when scene is only in primary group", () => {
-      useTabStore.getState().openPinned("scene-1");
-      expect(useTabStore.getState().isSyncedScene("scene-1")).toBe(false);
-    });
-
-    it("returns false when scene is only in secondary group", () => {
-      useTabStore.getState().openInSecondaryGroup("scene-1");
-      expect(useTabStore.getState().isSyncedScene("scene-1")).toBe(false);
     });
   });
 });

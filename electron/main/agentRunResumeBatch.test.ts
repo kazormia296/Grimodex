@@ -1,0 +1,484 @@
+import { describe, expect, it } from "vitest";
+import type { ApprovalLedgerAction } from "./agentRunReconcileApproval.js";
+import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
+import { foldBatchResume } from "./agentRunResumeBatch.js";
+
+type FoldInput = Parameters<typeof foldBatchResume>[0];
+type StopReason = Extract<
+  ReturnType<typeof foldBatchResume>,
+  { kind: "stop" }
+>["reason"];
+
+const fixedTexts = {
+  fixed_rejected: "却下",
+  fixed_unexecuted: "未実行",
+  fixed_superseded: "置換済み",
+  fixed_expired: "期限切れ",
+  fixed_failed: "失敗",
+  fixed_executed: "実行済み",
+  stripped: "保存結果の版が一致しない",
+};
+
+const savedResult = {
+  toolUseId: "last",
+  content: "保存済みの本文",
+  isError: false,
+  summary: "保存済みの要約",
+  tokensUsed: 7,
+  basis: [
+    { sourceKind: "codex_entry" as const, sourceId: "codex", version: "3" },
+  ],
+  exposure: [
+    { entryId: "codex", entryVersion: 3, appliedPhases: [], released: false },
+  ],
+};
+
+// renderer は判定しないので、basis と露出は batch に載せない（結果の 5 欄だけ）。
+const projected = (
+  { toolUseId, content, isError, summary, tokensUsed }: typeof savedResult,
+  id = toolUseId,
+) => ({ toolUseId: id, content, isError, summary, tokensUsed });
+
+function ledgerRow(
+  toolCallId: string,
+  executionId: string,
+): AgentRunLedgerEntry {
+  return {
+    toolCallId,
+    executionId,
+    name: "get_codex_entry",
+    canonicalArgs: { id: "codex", fields: ["本文"] },
+    argsDigest: "args",
+    chatMessageId: "assistant",
+    mainOwnedProvenanceId: "",
+    model: "model",
+    capabilityState: "not_issued",
+    executionState: "pending",
+  };
+}
+
+function fixture(action: ApprovalLedgerAction = "reuse_result"): FoldInput {
+  return {
+    checkpoint: {
+      phase: "batch",
+      counters: {
+        totalCalls: 1,
+        userQuestionCalls: 0,
+        totalTokens: 7,
+        limitMessageInserted: false,
+        limitReason: null,
+        research: { callCount: 1 },
+        uiOperations: { attempts: 2 },
+        ir: { calls: 1, chars: 10 },
+        tokensIn: 23,
+        tokensOut: null,
+        cost: 0.125,
+      },
+      limits: { tokenBudget: 19_200, maxToolCalls: 12, maxUserQuestions: 8 },
+      conversation: [
+        {
+          executionId: "response-1",
+          text: "最初の応答",
+          thinkingBlocks: [],
+          toolUseIds: ["prior"],
+          results: [{ ...savedResult, toolUseId: "prior" }],
+        },
+        {
+          executionId: "response-2",
+          text: "最後の応答",
+          thinkingBlocks: [
+            {
+              type: "thinking",
+              content: "署名あり",
+              signature: "sig",
+              extra: "omitted",
+            },
+            { type: "thinking", content: "署名が空", signature: "" },
+            { type: "thinking", content: "署名なし" },
+            { type: "text", content: "thinking 以外", signature: "sig" },
+          ],
+          toolUseIds: ["last"],
+          results: [savedResult],
+        },
+      ],
+    },
+    ledger: [ledgerRow("last", "response-2"), ledgerRow("prior", "response-1")],
+    actions: [{ toolCallId: "last", action }],
+    judgement: { kind: "continue" },
+    fixedTexts,
+    maxBytes: 40_000,
+  };
+}
+
+function fold(input: FoldInput) {
+  const result = foldBatchResume(input);
+  expect(result.kind).toBe("ok");
+  if (result.kind === "stop") throw new Error(result.reason);
+  return result.batch;
+}
+
+function expectStop(input: FoldInput, reason: StopReason) {
+  expect(foldBatchResume(input)).toEqual({ kind: "stop", reason });
+}
+
+function deepFreeze(value: unknown) {
+  if (value !== null && typeof value === "object") {
+    Object.values(value).forEach(deepFreeze);
+    Object.freeze(value);
+  }
+}
+
+const fixedActions = [
+  "fixed_rejected",
+  "fixed_unexecuted",
+  "fixed_superseded",
+  "fixed_expired",
+  "fixed_failed",
+  "fixed_executed",
+] as const;
+
+describe("最後の応答の突き合わせ", () => {
+  it.each(fixedActions)("%s を固定結果にする", (action) => {
+    const isError = action !== "fixed_executed";
+    const summary = fixedTexts[action];
+    expect(fold(fixture(action)).turns[1].results).toEqual([
+      {
+        toolUseId: "last",
+        content: isError ? `Error: ${summary}` : summary,
+        isError,
+        summary,
+        tokensUsed: 0,
+      },
+    ]);
+  });
+
+  it("reuse_result で保存した結果の 5 欄だけを写し、basis と露出は渡さない", () => {
+    const [result] = fold(fixture()).turns[1].results;
+    expect(result).toStrictEqual(projected(savedResult));
+    expect(Object.keys(result)).not.toContain("basis");
+    expect(Object.keys(result)).not.toContain("exposure");
+  });
+
+  it.each(["execute", "reissue_card"] as const)(
+    "%s を未完了のままにする",
+    (action) => {
+      expect(fold(fixture(action)).turns[1].results).toEqual([]);
+    },
+  );
+
+  it.each(["stop_and_show", "unknown"] as const)(
+    "%s が1件混じると回全体を止める",
+    (action) => {
+      const input = fixture();
+      input.checkpoint.conversation[1].toolUseIds.push("other");
+      input.ledger = [...input.ledger, ledgerRow("other", "response-2")];
+      input.actions = [
+        ...input.actions,
+        { toolCallId: "other", action: action as ApprovalLedgerAction },
+      ];
+      expectStop(input, "stop_and_show");
+    },
+  );
+
+  it.each([
+    { label: "不足", ids: [] },
+    { label: "余り", ids: ["last", "other"] },
+    { label: "同数でID不一致", ids: ["other"] },
+    { label: "同数で重複", ids: ["last", "last"], tools: ["last", "other"] },
+  ])("actions の $label を止める", ({ ids, tools = ["last"] }) => {
+    const input = fixture();
+    input.checkpoint.conversation[1].toolUseIds = tools;
+    input.actions = ids.map((toolCallId) => ({
+      toolCallId,
+      action: "reuse_result",
+    }));
+    expectStop(input, "malformed");
+  });
+
+  it("reuse_result の保存結果が無いと止める", () => {
+    const input = fixture();
+    input.checkpoint.conversation[1].results = [];
+    expectStop(input, "malformed");
+  });
+});
+
+describe("再開判定", () => {
+  it.each(["blocked_hidden", "unverifiable", "unavailable"] as const)(
+    "%s は回全体を止める",
+    (kind) => expectStop({ ...fixture(), judgement: { kind } }, "blocked"),
+  );
+
+  it.each([
+    { phase: "batch", toolCallId: "last", turn: 1, reruns: true },
+    { phase: "batch", toolCallId: "prior", turn: 0, reruns: false },
+    { phase: "awaiting_response", toolCallId: "last", turn: 1, reruns: false },
+  ] as const)(
+    "$phase の $toolCallId を strip する",
+    ({ phase, toolCallId, turn, reruns }) => {
+      const input = fixture();
+      input.checkpoint.phase = phase;
+      input.judgement = { kind: "strip", toolCallIds: [toolCallId] };
+      const batch = fold(input);
+      expect(batch.turns[turn].toolUses.map(({ id }) => id)).toEqual([
+        toolCallId,
+      ]);
+      expect(batch.turns[turn].results).toEqual(
+        reruns
+          ? []
+          : [
+              {
+                toolUseId: toolCallId,
+                content: "Error: " + fixedTexts.stripped,
+                isError: true,
+                summary: fixedTexts.stripped,
+                tokensUsed: 0,
+              },
+            ],
+      );
+    },
+  );
+
+  it.each(["absent", "last"])(
+    "結果がない ID %s の strip を止める",
+    (toolCallId) => {
+      const input = fixture("execute");
+      input.checkpoint.conversation[1].results = [];
+      input.judgement = { kind: "strip", toolCallIds: [toolCallId] };
+      expectStop(input, "unverifiable_result");
+    },
+  );
+
+  it.each([1, 0])(
+    "get_codex_entry の再利用で露出の欄が欠けた応答 %s を止める",
+    (turn) => {
+      const input = fixture();
+      const result = { ...input.checkpoint.conversation[turn].results[0] };
+      delete result.exposure;
+      input.checkpoint.conversation[turn].results = [result];
+      expectStop(input, "unverifiable_result");
+    },
+  );
+
+  it.each([1, 0])(
+    "basis の欄が無くても露出があれば再利用する（basis の照合は判定の入力を作る段）。応答 %s",
+    (turn) => {
+      const input = fixture();
+      const result = { ...input.checkpoint.conversation[turn].results[0] };
+      delete result.basis;
+      input.checkpoint.conversation[turn].results = [result];
+      expect(fold(input).turns[turn].results).toEqual([
+        projected(result as typeof savedResult),
+      ]);
+    },
+  );
+
+  it("分類が none の道具は根拠なしで保存結果を再利用する", () => {
+    const input = fixture();
+    const { toolUseId, content, isError, summary, tokensUsed } = savedResult;
+    const result = { toolUseId, content, isError, summary, tokensUsed };
+    input.checkpoint.conversation[1].results = [result];
+    input.ledger = [{ ...input.ledger[0], name: "get_scene" }, input.ledger[1]];
+    expect(fold(input).turns[1].results).toEqual([result]);
+  });
+
+  it.each([
+    { turn: 1, reruns: true, id: "last" },
+    { turn: 0, reruns: false, id: "prior" },
+  ])(
+    "本文を保存しない結果（search_events）は必ず外す。応答 $turn",
+    ({ turn, reruns, id }) => {
+      const input = fixture();
+      input.ledger = input.ledger.map((entry) =>
+        entry.toolCallId === id ? { ...entry, name: "search_events" } : entry,
+      );
+      input.checkpoint.conversation[turn].results = [
+        {
+          toolUseId: id,
+          summary: "検索",
+          tokensUsed: 1,
+          isError: false,
+          contentOmitted: true,
+        },
+      ];
+      const batch = fold(input);
+      expect(batch.turns[turn].results).toEqual(
+        reruns
+          ? []
+          : [
+              {
+                toolUseId: id,
+                content: "Error: " + fixedTexts.stripped,
+                isError: true,
+                summary: fixedTexts.stripped,
+                tokensUsed: 0,
+              },
+            ],
+      );
+    },
+  );
+});
+
+describe("バッチの形と整合性", () => {
+  it("深く凍結した入力から出力の4キーと署名付き thinking を組み立てる", () => {
+    const input = structuredClone(fixture());
+    deepFreeze(input);
+    const { counters, limits } = input.checkpoint;
+    expect(fold(input)).toStrictEqual({
+      turns: [
+        {
+          executionId: "response-1",
+          text: "最初の応答",
+          thinkingBlocks: [],
+          toolUses: [
+            {
+              id: "prior",
+              name: "get_codex_entry",
+              input: input.ledger[1].canonicalArgs,
+            },
+          ],
+          results: [projected(savedResult, "prior")],
+        },
+        {
+          executionId: "response-2",
+          text: "最後の応答",
+          thinkingBlocks: [{ thinking: "署名あり", signature: "sig" }],
+          toolUses: [
+            {
+              id: "last",
+              name: "get_codex_entry",
+              input: input.ledger[0].canonicalArgs,
+            },
+          ],
+          results: [projected(savedResult)],
+        },
+      ],
+      counters,
+      phase: "batch",
+      savedLimits: limits,
+    });
+  });
+
+  it.each([
+    ["awaiting_response", "awaiting_response"],
+    ["batch", "batch"],
+    ["approval", "batch"],
+    ["question", null],
+    ["terminal", null],
+    ["unknown", null],
+  ] as const)("phase %s を %s に畳む", (phase, expected) => {
+    const input = fixture();
+    input.checkpoint.phase = phase as FoldInput["checkpoint"]["phase"];
+    if (expected === null) expectStop(input, "malformed");
+    else expect(fold(input).phase).toBe(expected);
+  });
+
+  it.each([
+    { label: "行なし", rows: [] },
+    { label: "別の応答", rows: [{ executionId: "response-3" }] },
+    { label: "重複行", rows: [{}, {}] },
+    { label: "名前が空", rows: [{ name: "" }] },
+    { label: "引数が配列", rows: [{ canonicalArgs: [] }] },
+    { label: "引数が null", rows: [{ canonicalArgs: null }] },
+    { label: "引数が原始値", rows: [{ canonicalArgs: "文字列" }] },
+  ])("台帳の $label を止める", ({ rows }) => {
+    const input = fixture();
+    const [last, prior] = input.ledger;
+    input.ledger = [prior, ...rows.map((row) => ({ ...last, ...row }))];
+    expectStop(input, "ledger_mismatch");
+  });
+
+  it.each(["batch", "awaiting_response"] as const)(
+    "%s の完了済み応答の結果欠けを止める",
+    (phase) => {
+      const input = fixture();
+      input.checkpoint.phase = phase;
+      input.checkpoint.conversation[phase === "batch" ? 0 : 1].results = [];
+      expectStop(input, "malformed");
+    },
+  );
+
+  it("応答をまたいで ID が重複すると止める", () => {
+    const input = fixture();
+    input.checkpoint.conversation[1].toolUseIds = ["prior"];
+    input.ledger = [...input.ledger, ledgerRow("prior", "response-2")];
+    input.actions = [{ toolCallId: "prior", action: "reuse_result" }];
+    expectStop(input, "ambiguous_id");
+  });
+
+  it.each([
+    ["counters", "totalCalls"],
+    ["counters", "ir"],
+    ["limits", "maxUserQuestions"],
+  ] as const)("%s の %s 欠けを止める", (field, key) => {
+    const input = fixture();
+    Reflect.deleteProperty(input.checkpoint[field], key);
+    expectStop(input, "malformed");
+  });
+
+  it.each([
+    ["counters", { tokensOut: "0" }],
+    ["counters", { ir: { calls: 0, chars: false } }],
+    ["limits", { tokenBudget: "19200" }],
+  ] as const)("%s の型違い %j を止める", (field, fields) => {
+    const input = fixture();
+    Object.assign(input.checkpoint[field], fields);
+    expectStop(input, "malformed");
+  });
+
+  it("UTF-8 の上限ちょうどで通し、1 byte 超で止める", () => {
+    const input = fixture();
+    const json = JSON.stringify(fold(input));
+    const bytes = new TextEncoder().encode(json).length;
+    expect(bytes).toBeGreaterThan(json.length);
+    expect(foldBatchResume({ ...input, maxBytes: bytes }).kind).toBe("ok");
+    expectStop({ ...input, maxBytes: bytes - 1 }, "too_large");
+  });
+
+  it("JSON 化できない引数は停止結果で返す", () => {
+    const input = fixture();
+    const canonicalArgs: Record<string, unknown> = {};
+    canonicalArgs.self = canonicalArgs;
+    input.ledger = [{ ...input.ledger[0], canonicalArgs }, input.ledger[1]];
+    expectStop(input, "malformed");
+  });
+});
+
+it("renderer の done に再利用結果と固定結果だけを載せる", async () => {
+  // renderer の module 解決は Vitest に任せる。Electron の tsc は NodeNext を使う。
+  const rendererModule = "../../src/features/chat/agent/agentLoopResume.ts";
+  const { rebuildAgentLoopResume } = await import(rendererModule);
+  const input = fixture();
+  const orderedActions = [
+    "reuse_result",
+    ...fixedActions,
+    "execute",
+    "reissue_card",
+  ] as const;
+  const ids = orderedActions.map((action) =>
+    action === "reuse_result" ? "last" : action,
+  );
+  input.checkpoint.conversation[1].toolUseIds = ids;
+  input.actions = orderedActions
+    .map((action, index) => ({ toolCallId: ids[index], action }))
+    .reverse();
+  input.ledger = [
+    ...input.ledger,
+    ...ids
+      .slice(1)
+      .reverse()
+      .map((id) => ({
+        ...ledgerRow(id, "response-2"),
+        name: "update_foreshadow",
+      })),
+  ];
+
+  const batch = fold(input);
+  expect(batch.turns[1].toolUses.map(({ id }) => id)).toEqual(ids);
+  const { resume } = rebuildAgentLoopResume({
+    ...batch,
+    currentLimits: batch.savedLimits,
+    callLimitMessage: "",
+    tokenBudgetMessage: "",
+  });
+  expect([...resume.batch!.done.keys()]).toEqual(["last", ...fixedActions]);
+});

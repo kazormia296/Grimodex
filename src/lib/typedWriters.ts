@@ -34,7 +34,10 @@ export interface TypedWriterCommands {
     result: { updated: number };
   };
   chat_message_metadata_record: {
-    payload: ChatScope & { messageId: string; patch: ChatMessageRecordPatch };
+    payload: ChatScope & { messageId: string } & (
+        | { patch: ChatMessageRecordPatch; kind?: never; sessionId?: never }
+        | { kind: ChatResumeMark; sessionId: string; patch?: never }
+      );
     result: { updated: number };
   };
   revision_create: {
@@ -83,12 +86,14 @@ export interface ChatScope {
   projectId: string;
 }
 
-/** The only metadata keys the record writer accepts (CW condition 2). */
+/** 抽出・挿入の patch で指定できるキー（CW 条件 2）。 */
 export interface ChatMessageRecordPatch {
   extractedCodex?: string[];
   extractedSnippets?: string[];
   insertedToEditor?: boolean;
 }
+
+export type ChatResumeMark = "beginResume" | "clearResuming";
 
 export type TypedWriteRefusalPrefix =
   | "CHAT_WRITE_REFUSED:"

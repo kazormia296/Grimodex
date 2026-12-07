@@ -136,7 +136,17 @@ describe("createBrowserMock", () => {
       mock.invoke("identity_correction_extraction_apply", {
         projectId: "default-project",
         runId: "run-1",
-        items: [],
+        items: [
+          {
+            proposalId: "proposal-1",
+            expectedRevisionId: "revision-1",
+            surface: "Mira",
+            sceneIds: ["scene-1"],
+            ruleRevisionIds: ["exclusion-1"],
+            outcome: "unchanged",
+            reasonCode: "surface-entry-excluded",
+          },
+        ],
       }),
     ).rejects.toThrow(
       "[browser-mock] Unknown Tauri command: identity_correction_extraction_apply",

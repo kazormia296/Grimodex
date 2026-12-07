@@ -23,7 +23,7 @@ const mocks = vi.hoisted(() => ({
   reapply: vi.fn(),
   toastError: vi.fn(),
   /** 作品設定に置く控え（pendingReapply）の代わり。 */
-  stored: [] as string[],
+  stored: [] as { id: string; kind: string }[],
   ledgerList: vi.fn(),
   ledgerAdd: vi.fn(),
   ledgerRemove: vi.fn(),
@@ -42,6 +42,7 @@ vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }));
 
 const COUNTS = {
   bound: 0,
+  unbound: 0,
   restored: 0,
   unchanged: 0,
   conflict: 0,
@@ -84,13 +85,17 @@ describe("LearnedRulesSection", () => {
     mocks.ledgerList
       .mockReset()
       .mockImplementation(async () => [...mocks.stored]);
-    mocks.ledgerAdd.mockReset().mockImplementation(async (_p, id: string) => {
-      if (!mocks.stored.includes(id)) mocks.stored.push(id);
-    });
+    mocks.ledgerAdd
+      .mockReset()
+      .mockImplementation(async (_p, id: string, kind: string) => {
+        if (!mocks.stored.some((entry) => entry.id === id)) {
+          mocks.stored.push({ id, kind });
+        }
+      });
     mocks.ledgerRemove
       .mockReset()
       .mockImplementation(async (_p, id: string) => {
-        const at = mocks.stored.indexOf(id);
+        const at = mocks.stored.findIndex((entry) => entry.id === id);
         if (at >= 0) mocks.stored.splice(at, 1);
       });
     mocks.list.mockReset().mockResolvedValue([
@@ -224,7 +229,11 @@ describe("LearnedRulesSection", () => {
     const dialog = await openConfirm();
     fireEvent.click(within(dialog).getByRole("button", { name: "撤回する" }));
     await screen.findByTestId("codex-learned-rules-done");
-    expect(mocks.ledgerAdd).toHaveBeenCalledWith("project-1", "retired-rev-1");
+    expect(mocks.ledgerAdd).toHaveBeenCalledWith(
+      "project-1",
+      "retired-rev-1",
+      "retire",
+    );
     expect(mocks.ledgerRemove).toHaveBeenCalledWith(
       "project-1",
       "retired-rev-1",
@@ -260,7 +269,10 @@ describe("LearnedRulesSection", () => {
       await screen.findByTestId("codex-learned-rules-failed");
       await waitFor(() => expect(button).toBeEnabled());
     }
-    expect(mocks.stored).toEqual(["retired-rev-1", "retired-rev-2"]);
+    expect(mocks.stored).toEqual([
+      { id: "retired-rev-1", kind: "retire" },
+      { id: "retired-rev-2", kind: "retire" },
+    ]);
     fireEvent.click(
       within(screen.getByTestId("codex-learned-rules-failed")).getByRole(
         "button",
@@ -311,7 +323,9 @@ describe("LearnedRulesSection", () => {
       ),
     );
     await waitFor(() => expect(mocks.reapply).toHaveBeenCalledTimes(4));
-    await waitFor(() => expect(mocks.stored).toEqual(["retired-rev-2"]));
+    await waitFor(() =>
+      expect(mocks.stored).toEqual([{ id: "retired-rev-2", kind: "retire" }]),
+    );
     expect(
       await screen.findByTestId("codex-learned-rules-failed"),
     ).toBeInTheDocument();
@@ -411,7 +425,7 @@ describe("LearnedRulesSection", () => {
   });
 
   it("アプリを閉じて開き直しても（控えを作品設定から読み直すと）、反映の失敗の知らせと［もう一度反映する］が出る", async () => {
-    mocks.stored.push("retired-rev-7");
+    mocks.stored.push({ id: "retired-rev-7", kind: "retire" });
     mocks.list.mockResolvedValue([]);
     mocks.reapply.mockResolvedValue({ counts: { ...COUNTS, restored: 1 } });
     render(<LearnedRulesSection projectId="project-1" entryId="entry-9" />);
@@ -429,9 +443,21 @@ describe("LearnedRulesSection", () => {
     expect(mocks.stored).toEqual([]);
   });
 
+  it("覚えるの失敗の控えは、追跡タブには出さない（確認画面に出す）", async () => {
+    useReapplyLedgerStore.setState({
+      pending: { "project-1": [{ id: "learned-rev-1", kind: "learn" }] },
+    });
+    mocks.list.mockResolvedValue([]);
+    const { container } = render(
+      <LearnedRulesSection projectId="project-1" entryId="entry-9" />,
+    );
+    await waitFor(() => expect(mocks.list).toHaveBeenCalled());
+    expect(container).toBeEmptyDOMElement();
+  });
+
   it("別の作品の控えは出さない", async () => {
     useReapplyLedgerStore.setState({
-      pending: { "project-2": ["retired-rev-9"] },
+      pending: { "project-2": [{ id: "retired-rev-9", kind: "retire" }] },
     });
     mocks.list.mockResolvedValue([]);
     const { container } = render(

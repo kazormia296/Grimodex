@@ -2297,6 +2297,74 @@ describe("nir1_change_review_read contract", () => {
 });
 
 describe("NAPI_COMMANDS 引数アダプタ", () => {
+  it("metadata record は従来の patch と二つの再開印の形式を渡す", async () => {
+    const chatMessageMetadataRecord = vi.fn(async () => '{"updated":1}');
+    const backend = { chatMessageMetadataRecord } as unknown as NapiBackendLike;
+    const scope = {
+      expectedWorkspacePath: "/".padEnd(4_096, "w"),
+      projectId: "p".repeat(256),
+      messageId: "😀".repeat(128),
+    };
+    for (const payload of [
+      {
+        ...scope,
+        patch: {
+          extractedCodex: [],
+          extractedSnippets: ["s"],
+          insertedToEditor: true,
+        },
+      },
+      { ...scope, sessionId: "s".repeat(256), kind: "beginResume" },
+      { ...scope, sessionId: "s".repeat(256), kind: "clearResuming" },
+    ]) {
+      await expect(
+        NAPI_COMMANDS.chat_message_metadata_record.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+      ).resolves.toEqual({ updated: 1 });
+      expect(chatMessageMetadataRecord).toHaveBeenLastCalledWith(payload);
+    }
+  });
+
+  it("metadata record は未知・混在・範囲外の再開印の形式を拒否する", async () => {
+    const chatMessageMetadataRecord = vi.fn();
+    const backend = { chatMessageMetadataRecord } as unknown as NapiBackendLike;
+    const scope = {
+      expectedWorkspacePath: "/ws",
+      projectId: "p",
+      sessionId: "s",
+      messageId: "m",
+    };
+    for (const override of [
+      { kind: "replace" },
+      { kind: undefined },
+      { kind: null },
+      { kind: 1 },
+      { patch: { insertedToEditor: true } },
+      { resuming: true },
+      { stop_reason: "approval_timeout" },
+      { expectedWorkspacePath: "" },
+      { expectedWorkspacePath: "w".repeat(4_097) },
+      { projectId: "p".repeat(257) },
+      { messageId: "😀".repeat(129) },
+      { sessionId: "" },
+      { sessionId: undefined },
+      { sessionId: 1 },
+      { sessionId: "s".repeat(257) },
+    ]) {
+      await expect(
+        NAPI_COMMANDS.chat_message_metadata_record.run(
+          backend,
+          { payload: { ...scope, kind: "beginResume", ...override } },
+          {} as never,
+        ),
+      ).rejects.toThrow(/invalid args/);
+    }
+    expect(chatMessageMetadataRecord).not.toHaveBeenCalled();
+  });
+
   it("C2B Human writer は typed payload を専用N-APIへ一度だけ渡す", async () => {
     const method = vi
       .fn()
@@ -9703,8 +9771,13 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     },
   );
 
-  it("identity correction rules map strict writes and current-list reads", async () => {
-    const row = { id: "rule-revision-1", project_id: "p1", reason: "spelling" };
+  it("identity correction rules carry cannot-link-surface through writes and current-list reads", async () => {
+    const row = {
+      id: "rule-revision-1",
+      project_id: "p1",
+      kind: "cannot-link-surface",
+      reason: "spelling",
+    };
     const create = vi.fn(async () => JSON.stringify(row));
     const supersede = vi.fn(async () => JSON.stringify(row));
     const retire = vi.fn(async () => JSON.stringify(row));
@@ -9716,7 +9789,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       identityCorrectionRulesList: list,
     });
     const fields = {
-      kind: "must-link-surface",
+      kind: "cannot-link-surface",
       scopeKind: "any",
       surfaceText: "Mika",
       entryId: "entry-1",
@@ -9888,12 +9961,18 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
   });
 
   it("identity correction surface resolution validates exact keys and all input bounds", async () => {
-    const resolve = vi.fn(async () =>
-      JSON.stringify({
-        resolutions: [],
-        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
-      }),
-    );
+    const wire = {
+      resolutions: [
+        {
+          byScene: [{ sceneId: "scene-1", outcome: { kind: "none" } }],
+          excludedEntries: [
+            { entryId: "entry-1", ruleRevisionId: "exclusion-1" },
+          ],
+        },
+      ],
+      unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+    };
+    const resolve = vi.fn(async () => JSON.stringify(wire));
     const { backend } = fakeBackend({
       identityCorrectionResolveSurfaces: resolve,
     });
@@ -9907,7 +9986,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         backend,
         shell: noShell,
       }),
-    ).toMatchObject({ ok: true });
+    ).toEqual({ ok: true, value: wire });
     expect(resolve).toHaveBeenCalledWith("p1", valid.inputs);
 
     for (const args of [
@@ -9943,10 +10022,11 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         { proposalId: "proposal-2", outcome: "unchanged" },
         { proposalId: "proposal-3", outcome: "conflict" },
         { proposalId: "proposal-4", outcome: "scene-split" },
+        { proposalId: "proposal-5", outcome: "unchanged" },
       ],
       outcomeCounts: {
         applied: 1,
-        unchanged: 1,
+        unchanged: 2,
         conflict: 1,
         "scene-split": 1,
         stale: 0,
@@ -9996,11 +10076,18 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       ruleRevisionIds: ["rule-revision-4"],
       outcome: "scene-split",
       reasonCode: "scene-split",
+      excludedRuleRevisionIds: ["exclusion-2"],
+    };
+    const excluded = {
+      ...unchanged,
+      proposalId: "proposal-5",
+      ruleRevisionIds: ["exclusion-1"],
+      reasonCode: "surface-entry-excluded",
     };
     const args = {
       projectId: "p1",
       runId: "run-1",
-      items: [applied, unchanged, conflict, sceneSplit],
+      items: [applied, unchanged, conflict, sceneSplit, excluded],
     };
 
     expect(
@@ -10017,6 +10104,33 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       { ...args, items: [{ ...unchanged, outcome: "stale" }] },
       { ...args, items: [{ ...unchanged, outcome: "unsupported" }] },
       { ...args, items: [{ ...unchanged, reasonCode: "rule-bound" }] },
+      { ...args, items: [{ ...excluded, outcome: "conflict" }] },
+      { ...args, items: [{ ...excluded, payloadJson: {} }] },
+      {
+        ...args,
+        items: [{ ...excluded, excludedRuleRevisionIds: ["exclusion-2"] }],
+      },
+      {
+        ...args,
+        items: [
+          {
+            ...sceneSplit,
+            excludedRuleRevisionIds: sceneSplit.ruleRevisionIds,
+          },
+        ],
+      },
+      {
+        ...args,
+        items: [
+          {
+            ...sceneSplit,
+            excludedRuleRevisionIds: Array.from(
+              { length: 16 },
+              (_, i) => `exclusion-${i}`,
+            ),
+          },
+        ],
+      },
       { ...args, items: [{ ...unchanged, ruleRevisionIds: [] }] },
       { ...args, items: [{ ...unchanged, ruleRevisionIds: [""] }] },
       {
@@ -10106,6 +10220,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     const result = {
       counts: {
         bound: 1,
+        unbound: 13,
         restored: 2,
         unchanged: 3,
         conflict: 4,

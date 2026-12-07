@@ -99,6 +99,7 @@ export type AgentRunInterruptedStatus = {
   phase: (typeof INTERRUPTED_PHASES)[number];
   waitingFor: (typeof INTERRUPTED_PENDING_KINDS)[number] | null;
   resumable: boolean;
+  resumeKind: "before_response" | "batch_resume" | null;
   contentAvailable: boolean;
   savedPendingDiscard: boolean;
   userMessageComplete: boolean;
@@ -113,7 +114,6 @@ export type InterruptedUserMessage = InterruptedMessageRef & {
 };
 export type AgentRunInterruptedContent = {
   status: "found";
-  assistantMessage: null;
 } & (
   | { scope: Extract<InterruptedSaveScope, "none">; userMessage: null }
   | {
@@ -122,8 +122,16 @@ export type AgentRunInterruptedContent = {
     }
 ) &
   (
-    | { next: "discard" }
-    | { next: "finish_replay"; stoppedAssistant: InterruptedMessageRef }
+    | {
+        next: "discard";
+        // 破棄する Run の assistant 行が部分保存の時だけ入る。`resuming` を外す対象の行（DR-A3R-12）。
+        assistantMessage: InterruptedMessageRef | null;
+      }
+    | {
+        next: "finish_replay";
+        assistantMessage: null;
+        stoppedAssistant: InterruptedMessageRef;
+      }
   );
 
 type InterruptedReadFailure = {
@@ -247,6 +255,7 @@ function isInterruptedReason(value: unknown): value is InterruptedReason {
 function isStatusResult(value: Record<string, unknown>): boolean {
   const recovery = value.phase === "waiting_for_recovery";
   const replay = value.phase === "waiting_for_save_replay";
+  const resumable = value.phase === "resumable";
   return (
     exactKeys(value, [
       "status",
@@ -256,6 +265,7 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       "phase",
       "waitingFor",
       "resumable",
+      "resumeKind",
       "contentAvailable",
       "savedPendingDiscard",
       "userMessageComplete",
@@ -270,9 +280,14 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       : recovery || (value.runStatus === "finalizing" && replay)) &&
     (value.waitingFor === null ||
       isAgentRunReadWord(INTERRUPTED_PENDING_KINDS, value.waitingFor)) &&
-    value.resumable === (value.phase === "resumable") &&
-    (!value.resumable ||
-      (value.waitingFor === null && value.contentAvailable === true)) &&
+    value.resumable === resumable &&
+    (resumable
+      ? value.contentAvailable === true &&
+        ((value.resumeKind === "before_response" &&
+          value.waitingFor === null) ||
+          (value.resumeKind === "batch_resume" &&
+            (value.waitingFor === null || value.waitingFor === "approval")))
+      : value.resumeKind === null) &&
     value.savedPendingDiscard === (value.phase === "saved_pending_discard") &&
     typeof value.contentAvailable === "boolean" &&
     typeof value.userMessageComplete === "boolean" &&
@@ -294,7 +309,11 @@ function isContentResult(value: Record<string, unknown>): boolean {
 
   return (
     exactKeys(value, keys) &&
-    value.assistantMessage === null &&
+    (value.assistantMessage === null ||
+      (value.next === "discard" &&
+        isAgentRunReadRecord(value.assistantMessage) &&
+        exactKeys(value.assistantMessage, ["id", "createdAt"]) &&
+        projectInterruptedMessageRef(value.assistantMessage) !== undefined)) &&
     (value.scope === "none"
       ? value.userMessage === null
       : value.scope === "user_only" &&

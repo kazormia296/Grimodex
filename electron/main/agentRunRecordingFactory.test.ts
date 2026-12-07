@@ -333,6 +333,25 @@ describe("createNativeTurnPersistenceReader", () => {
     expect(agentRunReadTurnPersistence).toHaveBeenCalledWith(key);
   });
 
+  it.each([true, false])(
+    "部分保存は本文の有無（%s）にかかわらず完全保存に数えない",
+    async (contentPresent) => {
+      await expect(
+        read(
+          JSON.stringify({
+            userMessageComplete: true,
+            assistantMessageComplete: false,
+            assistantContentPresent: contentPresent,
+            assistantPartial: true,
+          }),
+        ),
+      ).resolves.toEqual({
+        userMessageComplete: true,
+        assistantMessageComplete: false,
+      });
+    },
+  );
+
   it.each([
     ["JSON でない文字列", "not json"],
     ["object でない", "[]"],
@@ -351,6 +370,24 @@ describe("createNativeTurnPersistenceReader", () => {
         userMessageComplete: true,
         assistantMessageComplete: false,
         assistantContentPresent: true,
+      }),
+    ],
+    [
+      "真偽でない部分保存",
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: false,
+        assistantContentPresent: false,
+        assistantPartial: "true",
+      }),
+    ],
+    [
+      "部分保存と完全保存が同時",
+      JSON.stringify({
+        userMessageComplete: true,
+        assistantMessageComplete: true,
+        assistantContentPresent: false,
+        assistantPartial: true,
       }),
     ],
     ["文字列でない返り値", 7],

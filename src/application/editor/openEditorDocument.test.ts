@@ -16,10 +16,14 @@ function ports(): EditorNavigationPorts & {
       openCodexTab: vi.fn((id) => calls.push(`codex:${id}`)),
       openSnippetTab: vi.fn((id) => calls.push(`snippet:${id}`)),
       openChronicleEventTab: vi.fn((id) => calls.push(`event:${id}`)),
-      openInSecondaryGroup: vi.fn((id) => calls.push(`secondary:${id}`)),
-      openInSecondaryGroupDirectional: vi.fn((id, direction) =>
-        calls.push(`secondary:${id}:${direction}`),
-      ),
+      openInSecondaryGroup: vi.fn((id, onOpened) => {
+        calls.push(`secondary:${id}`);
+        onOpened();
+      }),
+      openInSecondaryGroupDirectional: vi.fn((id, direction, onOpened) => {
+        calls.push(`secondary:${id}:${direction}`);
+        onOpened();
+      }),
       requestEditorFocus: vi.fn((group) => calls.push(`focus:${group}`)),
     },
     layout: { showEditor: vi.fn(() => calls.push("layout")) },

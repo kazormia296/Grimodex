@@ -54,6 +54,12 @@ import {
   isAuthorMemorySettingChange,
   type AuthorMemorySettingChange,
 } from "./authorMemorySettings.js";
+import {
+  assertNoHumanApprovalInRequest,
+  assertNoHumanApprovalKey,
+  MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
+  readMainEventUpdateApproval,
+} from "./humanApprovalGuard.js";
 import { MODEL_CAPABILITY_SNAPSHOT_COMMAND } from "./modelCapabilitySnapshotWire.js";
 import {
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
@@ -193,6 +199,14 @@ export class WireErrorValue extends Error {
     this.name = "WireErrorValue";
   }
 }
+
+// Electron main attaches the approval it issued with these (DR-AWA-11-3).
+export {
+  attachMainEventUpdateApproval,
+  MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
+  readMainEventUpdateApproval,
+  type AgentEventUpdateApproval,
+} from "./humanApprovalGuard.js";
 
 /**
  * 未知コマンドの安定マーカー（§4.3）。renderer 側の debugLog 集計
@@ -624,6 +638,10 @@ export interface IdentityCorrectionSurfaceResolution {
     readonly sceneId: string | null;
     readonly outcome: IdentityCorrectionSurfaceOutcome;
   }[];
+  readonly excludedEntries?: readonly {
+    readonly entryId: string;
+    readonly ruleRevisionId: string;
+  }[];
 }
 
 export interface IdentityCorrectionSurfaceResolveResult {
@@ -647,10 +665,13 @@ export interface IdentityCorrectionExtractionApplyItemInput {
   readonly surface: string;
   readonly sceneIds: readonly string[];
   readonly ruleRevisionIds: readonly string[];
+  /** Additional exclusions when the same proposal also has a binding-rule outcome. */
+  readonly excludedRuleRevisionIds?: readonly string[];
   readonly outcome: IdentityCorrectionExtractionApplyOutcome;
   readonly reasonCode:
     | "rule-bound"
     | "already-bound"
+    | "surface-entry-excluded"
     | "rule-conflict"
     | "scene-split";
   readonly payloadJson?: Readonly<Record<string, unknown>>;
@@ -699,6 +720,7 @@ export interface IdentityCorrectionRuleReapplyPayload {
 export interface IdentityCorrectionRuleReapplyResult {
   readonly counts: {
     readonly bound: number;
+    readonly unbound: number;
     readonly restored: number;
     readonly unchanged: number;
     readonly conflict: number;
@@ -747,6 +769,11 @@ export interface NapiBackendLike {
   agentRunReadResumeState?(payload: unknown): Promise<string>;
   agentRunReadFinalizingOrigin?(payload: unknown): Promise<string>;
   agentRunReadTurnPersistence?(payload: unknown): Promise<string>;
+  agentRunReadInteractions?(payload: {
+    projectId: string;
+    chatSessionId: string;
+    runId: string;
+  }): Promise<string>;
   agentRunGetUnfinishedForSession?(payload: unknown): Promise<string>;
   /** Main-only D2a startup barrier; never registered in renderer IPC. */
   initializeProfileEgress?(): Promise<string>;
@@ -2880,6 +2907,7 @@ function requireIdentityCorrectionExtractionApply(
         "surface",
         "sceneIds",
         "ruleRevisionIds",
+        "excludedRuleRevisionIds",
         "outcome",
         "reasonCode",
         "payloadJson",
@@ -2918,30 +2946,59 @@ function requireIdentityCorrectionExtractionApply(
       );
     }
     const ruleRevisionIds = requireArray(item, "ruleRevisionIds", command);
-    if (ruleRevisionIds.length < 1 || ruleRevisionIds.length > 16) {
+    const excludedRuleRevisionIds = Object.hasOwn(
+      item,
+      "excludedRuleRevisionIds",
+    )
+      ? requireArray(item, "excludedRuleRevisionIds", command)
+      : undefined;
+    if (
+      ruleRevisionIds.length < 1 ||
+      ruleRevisionIds.length + (excludedRuleRevisionIds?.length ?? 0) > 16
+    ) {
       throw new Error(
         `invalid args \`${key}.ruleRevisionIds\` for command \`${command}\`: expected 1 to 16 ids`,
       );
     }
-    const normalizedRuleRevisionIds = ruleRevisionIds.map(
-      (ruleRevisionId, ruleIndex) => {
+    const seenRuleRevisionIds = new Set<string>();
+    const normalizeRuleRevisionIds = (ids: readonly unknown[], field: string) =>
+      ids.map((ruleRevisionId, ruleIndex) => {
         if (typeof ruleRevisionId !== "string" || ruleRevisionId.length === 0) {
           throw new Error(
-            `invalid args \`${key}.ruleRevisionIds[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
+            `invalid args \`${key}.${field}[${ruleIndex}]\` for command \`${command}\`: expected a non-empty string`,
           );
         }
+        if (seenRuleRevisionIds.has(ruleRevisionId)) {
+          throw new Error(
+            `invalid args \`${key}.${field}\` for command \`${command}\`: duplicate rule revision ID`,
+          );
+        }
+        seenRuleRevisionIds.add(ruleRevisionId);
         return ruleRevisionId;
-      },
+      });
+    const normalizedRuleRevisionIds = normalizeRuleRevisionIds(
+      ruleRevisionIds,
+      "ruleRevisionIds",
     );
+    const normalizedExclusions = excludedRuleRevisionIds && {
+      excludedRuleRevisionIds: normalizeRuleRevisionIds(
+        excludedRuleRevisionIds,
+        "excludedRuleRevisionIds",
+      ),
+    };
 
     const outcome = requireString(item, "outcome", command);
+    const reasonCode = requireString(item, "reasonCode", command);
     let expectedReasonCode: IdentityCorrectionExtractionApplyItemInput["reasonCode"];
     switch (outcome) {
       case "applied":
         expectedReasonCode = "rule-bound";
         break;
       case "unchanged":
-        expectedReasonCode = "already-bound";
+        expectedReasonCode =
+          reasonCode === "surface-entry-excluded"
+            ? "surface-entry-excluded"
+            : "already-bound";
         break;
       case "conflict":
         expectedReasonCode = "rule-conflict";
@@ -2958,10 +3015,14 @@ function requireIdentityCorrectionExtractionApply(
           `invalid args \`${key}.outcome\` for command \`${command}\`: unsupported outcome`,
         );
     }
-    const reasonCode = requireString(item, "reasonCode", command);
     if (expectedReasonCode !== reasonCode) {
       throw new Error(
         `invalid args \`${key}.reasonCode\` for command \`${command}\`: does not match outcome`,
+      );
+    }
+    if (reasonCode === "surface-entry-excluded" && normalizedExclusions) {
+      throw new Error(
+        `invalid args \`${key}.excludedRuleRevisionIds\` for command \`${command}\`: use ruleRevisionIds for surface-entry-excluded`,
       );
     }
 
@@ -3020,6 +3081,7 @@ function requireIdentityCorrectionExtractionApply(
         surface,
         sceneIds,
         ruleRevisionIds: normalizedRuleRevisionIds,
+        ...normalizedExclusions,
         outcome,
         reasonCode: expectedReasonCode,
         payloadJson,
@@ -3040,6 +3102,7 @@ function requireIdentityCorrectionExtractionApply(
       surface,
       sceneIds,
       ruleRevisionIds: normalizedRuleRevisionIds,
+      ...normalizedExclusions,
       outcome,
       reasonCode: expectedReasonCode,
     };
@@ -9880,11 +9943,25 @@ function requireChatMessageMetadataRecordPayload(
   args: CommandArgs,
 ): CommandArgs {
   const command = "chat_message_metadata_record";
-  const payload = requireD2bPayload(
-    args,
-    ["expectedWorkspacePath", "projectId", "messageId", "patch"],
-    command,
-  );
+  requireExactKeys(args, ["payload"], command);
+  const payload = requireRecord(args, "payload", command);
+  const scopeKeys = ["expectedWorkspacePath", "projectId", "messageId"];
+  if (Object.hasOwn(payload, "kind")) {
+    requireExactKeys(payload, [...scopeKeys, "sessionId", "kind"], command);
+    return {
+      kind: requireD2bEnum(
+        payload,
+        "kind",
+        ["beginResume", "clearResuming"],
+        command,
+      ),
+      expectedWorkspacePath: requireD2bWorkspacePath(payload, command),
+      projectId: requireD2bId(payload, "projectId", command),
+      sessionId: requireD2bId(payload, "sessionId", command),
+      messageId: requireD2bId(payload, "messageId", command),
+    };
+  }
+  requireExactKeys(payload, [...scopeKeys, "patch"], command);
   const patch = requireRecord(payload, "patch", command);
   const keys = Object.keys(patch);
   for (const key of keys) {
@@ -12426,28 +12503,33 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       ),
   },
   agent_event_update: {
-    run: async (b, a) =>
-      parseWire(
+    run: async (b, a) => {
+      assertNoHumanApprovalInRequest(a);
+      const payload = requireEventMutationPayload(a, "agent_event_update");
+      assertNoHumanApprovalKey(payload);
+      const approval = readMainEventUpdateApproval(a, payload.projectId);
+      return parseWire(
         await b.agentEventUpdate(
-          requireEventMutationPayload(a, "agent_event_update"),
+          approval ? { ...payload, humanApproval: approval } : payload,
         ),
-      ),
+      );
+    },
   },
   event_update: {
-    run: async (b, a) =>
-      parseWire(
-        await requireNapiMethod(
-          b,
-          b.eventUpdate,
-          "eventUpdate",
-        )(
-          requireEventMutationPayload(
-            a,
-            "event_update",
-            RENDERER_CHRONICLE_AUTHORITY_ROUTES,
-          ),
-        ),
-      ),
+    run: async (b, a) => {
+      assertNoHumanApprovalInRequest(a);
+      if (Object.hasOwn(a, MAIN_EVENT_UPDATE_APPROVAL_SIDECAR))
+        throw new Error("IPC_INVALID_REQUEST: Unsupported request fields");
+      const payload = requireEventMutationPayload(
+        a,
+        "event_update",
+        RENDERER_CHRONICLE_AUTHORITY_ROUTES,
+      );
+      assertNoHumanApprovalKey(payload);
+      return parseWire(
+        await requireNapiMethod(b, b.eventUpdate, "eventUpdate")(payload),
+      );
+    },
   },
   agent_event_delete: {
     run: async (b, a) =>
@@ -14050,6 +14132,7 @@ export async function dispatchInvoke(
   deps: DispatchDeps,
 ): Promise<Envelope> {
   try {
+    assertNoHumanApprovalInRequest(args);
     if (Object.hasOwn(NAPI_COMMANDS, cmd)) {
       if (!deps.backend) {
         return failureEnvelope(`${IPC_BACKEND_UNAVAILABLE_MARKER} ${cmd}`);

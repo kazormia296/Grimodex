@@ -361,7 +361,7 @@ it.each(["projectId", "chatSessionId"])(
 );
 
 it.each([
-  ["a", {}, {}, "resumable", true, true],
+  ["a", {}, {}, "resumable", true, true, "before_response"],
   [
     "a' 保存予定あり",
     {
@@ -372,6 +372,7 @@ it.each([
     "interrupted_during_save",
     true,
     false,
+    null,
   ],
   [
     "a'' 返答本文あり、作者の行が未保存",
@@ -383,6 +384,28 @@ it.each([
     "saved_pending_discard",
     true,
     false,
+    null,
+  ],
+  [
+    "部分保存で本文あり",
+    {},
+    { assistantContentPresent: true, assistantPartial: true },
+    "not_resumable",
+    true,
+    false,
+    null,
+  ],
+  [
+    "保存中の部分保存で本文あり",
+    {
+      finalizingTargetStatus: "completed",
+      finalizingTargetReason: "completed",
+    },
+    { assistantContentPresent: true, assistantPartial: true },
+    "interrupted_during_save",
+    true,
+    false,
+    null,
   ],
   [
     "空の停止行だけでは a'' にならない",
@@ -394,6 +417,7 @@ it.each([
     "interrupted_during_save",
     true,
     false,
+    null,
   ],
   [
     "作者の行だけ保存",
@@ -402,6 +426,7 @@ it.each([
     "resumable",
     true,
     true,
+    "before_response",
   ],
   [
     "復元が保存予定に優先",
@@ -415,6 +440,7 @@ it.each([
     "not_resumable",
     false,
     false,
+    null,
   ],
   [
     "旧 step=0",
@@ -423,6 +449,7 @@ it.each([
     "not_resumable",
     false,
     false,
+    null,
   ],
   [
     "再開不可でも作者本文は残る",
@@ -431,6 +458,7 @@ it.each([
     "not_resumable",
     true,
     false,
+    null,
   ],
   [
     "d 門の印",
@@ -439,6 +467,7 @@ it.each([
     "blocked",
     true,
     false,
+    null,
   ],
   [
     "質問 pending",
@@ -449,6 +478,7 @@ it.each([
     "not_resumable",
     true,
     false,
+    null,
   ],
   [
     "承認 pending",
@@ -457,6 +487,7 @@ it.each([
     "not_resumable",
     true,
     false,
+    null,
   ],
   [
     "他 owner の非終端",
@@ -465,11 +496,20 @@ it.each([
     "waiting_for_recovery",
     false,
     false,
+    null,
   ],
-  ["未回収の停止保存", stop, {}, "waiting_for_recovery", false, false],
+  ["未回収の停止保存", stop, {}, "waiting_for_recovery", false, false, null],
 ] as const)(
   "%s を分類する",
-  async (_name, row, persistence, phase, contentAvailable, resumable) => {
+  async (
+    _name,
+    row,
+    persistence,
+    phase,
+    contentAvailable,
+    resumable,
+    resumeKind,
+  ) => {
     const f = fixture(row);
     f.backend.agentRunReadTurnPersistence.mockResolvedValue(
       JSON.stringify({
@@ -484,6 +524,7 @@ it.each([
         phase,
         contentAvailable,
         resumable,
+        resumeKind,
         savedPendingDiscard: phase === "saved_pending_discard",
         waitingFor: "pending" in row ? row.pending.kind : null,
         userMessageComplete: "userMessageComplete" in persistence,
@@ -540,6 +581,7 @@ it.each([
     );
     const statusResult = await f.invoke();
     const contentResult = await f.invoke(contentCommand, target);
+    expect(statusResult).not.toHaveProperty("value.ledger");
     expect(statusResult).toMatchObject(
       value("found", {
         phase: "not_resumable",
@@ -558,6 +600,82 @@ it.each([
     );
   },
 );
+
+// DR-A3R-12：破棄の content は、assistant 行が部分保存の時だけその行の参照を返す。
+it.each([
+  [
+    "部分保存",
+    { assistantContentPresent: true, assistantPartial: true },
+    { assistantMessage: assistant },
+  ],
+  [
+    "部分保存で本文なし",
+    { assistantPartial: true },
+    { assistantMessage: assistant },
+  ],
+  [
+    "完全に保存済み",
+    { assistantMessageComplete: true, assistantContentPresent: true },
+    { assistantMessage: null },
+  ],
+  ["assistant 行なし", {}, { assistantMessage: null }],
+])(
+  "破棄の content は %s の時、assistantMessage に期待どおりの参照か null を返す",
+  async (_name, persistence, expected) => {
+    const response = buildAgentRunResponseCheckpoint(checkpoint, {
+      executionId: "execution",
+      responseBlocks: [{ type: "text", content: "返答本文" }],
+      toolUses: [],
+    })!;
+    const f = fixture({
+      checkpointStep: 2,
+      checkpointBytes: Buffer.byteLength(JSON.stringify(response.checkpoint)),
+      ledgerEntryCount: 0,
+    });
+    f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+      JSON.stringify({
+        userMessageComplete: false,
+        assistantMessageComplete: false,
+        assistantContentPresent: false,
+        ...persistence,
+      }),
+    );
+    f.backend.agentRunReadResumeState.mockResolvedValue(
+      JSON.stringify({
+        ...f.readState,
+        checkpoint: response.checkpoint,
+        checkpointDigest: response.digest,
+        ledger: [],
+      }),
+    );
+    const result = await f.invoke(contentCommand, target);
+    expect(result).toMatchObject(
+      value("found", { next: "discard", ...expected }),
+    );
+  },
+);
+
+it("破棄の content は、複製から復元した Run では部分保存でも assistantMessage を null にする", async () => {
+  const f = fixture({
+    resumable: false,
+    notResumableReason: "restored_from_copy",
+  });
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: false,
+      assistantMessageComplete: false,
+      assistantContentPresent: true,
+      assistantPartial: true,
+    }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toMatchObject(
+    value("found", {
+      next: "discard",
+      scope: "none",
+      assistantMessage: null,
+    }),
+  );
+});
 
 it.each([
   ["対象なし", null],
@@ -960,6 +1078,25 @@ it.each([
   expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
 });
 
+it.each([
+  ["真偽でない部分保存", false, "true"],
+  ["部分保存と完全保存が同時", true, true],
+])("%s を unavailable にする", async (_name, complete, partial) => {
+  const f = fixture();
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: false,
+      assistantMessageComplete: complete,
+      assistantContentPresent: false,
+      assistantPartial: partial,
+    }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toEqual(
+    value("unavailable"),
+  );
+  expect(f.backend.agentRunReadResumeState).not.toHaveBeenCalled();
+});
+
 it("status は定義した欄だけを返し、content とログに別の本文を混ぜない", async () => {
   const f = fixture({
     pending: {
@@ -994,6 +1131,7 @@ it("status は定義した欄だけを返し、content とログに別の本文�
       phase: "not_resumable",
       waitingFor: "user_question",
       resumable: false,
+      resumeKind: null,
       contentAvailable: true,
       savedPendingDiscard: false,
       userMessageComplete: false,
@@ -1077,6 +1215,7 @@ it("結果と未解決の質問があっても、作者の発言だけを保存�
       phase: "not_resumable",
       waitingFor: null,
       resumable: false,
+      resumeKind: null,
       contentAvailable: true,
       savedPendingDiscard: false,
       userMessageComplete: false,
@@ -1735,6 +1874,21 @@ it("流し直しの保存範囲が none でも終端直前に作者行が欠け�
   await f.recover();
   f.persistence(false, true).mockResolvedValueOnce(
     '{"userMessageComplete":true,"assistantMessageComplete":true,"assistantContentPresent":false}',
+  );
+  await expect(f.close()).resolves.toEqual(value("needs_preserve"));
+  expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();
+});
+
+it("流し直しで作者行が保存済みでも返答が部分保存なら閉じない", async () => {
+  const f = fixture(stop);
+  await f.recover();
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: true,
+      assistantMessageComplete: false,
+      assistantContentPresent: true,
+      assistantPartial: true,
+    }),
   );
   await expect(f.close()).resolves.toEqual(value("needs_preserve"));
   expect(f.backend.agentRunFinishFinalizing).not.toHaveBeenCalled();

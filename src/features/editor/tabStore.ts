@@ -1,16 +1,14 @@
-import { create } from "zustand";
+import { create, type StateCreator } from "zustand";
 import {
   getProjectSetting,
   getSetting,
   setProjectSetting,
 } from "@/features/settings/api";
 import { markStart, markEnd } from "@/lib/perfLog";
+import { debugLog } from "@/lib/debugLog";
 import { guardInlineAiPending } from "./inlineAi/pendingGuard";
-import {
-  reduceTabState,
-  type TabAction,
-  type TabReducerState,
-} from "./tabReducer";
+import { reduceTabState, type TabReducerState } from "./tabReducer";
+import { activeTabAfterRemoval, repairTabGroups } from "./tabGroupInvariant";
 import {
   parseTabPersistence,
   serializeTabPersistence,
@@ -120,8 +118,8 @@ interface TabState {
   // ---- Secondary group operations ----
 
   /**
-   * Open a scene in the secondary group (Ctrl+Enter).
-   * Creates a pinned tab in the secondary group and focuses it.
+   * Open a pinned tab in the secondary group, moving it from the primary group
+   * if needed.
    */
   openInSecondaryGroup: (nodeId: string) => void;
 
@@ -131,7 +129,7 @@ interface TabState {
   /** Close a tab in the secondary group. Group stays visible even when empty. */
   closeSecondaryTab: (nodeId: string) => void;
 
-  /** Close the secondary group panel entirely (X button). */
+  /** Close the secondary group panel and return its tabs to the primary group. */
   closeSecondaryGroup: () => void;
 
   /** Activate a tab in the secondary group. No-op if not found. */
@@ -145,12 +143,6 @@ interface TabState {
   /** Set which group has keyboard focus. */
   setActiveGroup: (index: GroupIndex) => void;
 
-  /**
-   * Returns true if the scene is currently open in BOTH groups.
-   * Used to show the sync badge in the tab bar.
-   */
-  isSyncedScene: (nodeId: string) => boolean;
-
   /** Reorder a tab within its group. fromIndex and toIndex are positions in the original array. */
   reorderTab: (
     fromIndex: number,
@@ -160,8 +152,7 @@ interface TabState {
 
   /**
    * Move a tab from one group to another.
-   * If the source group would become empty (primary), the move is blocked.
-   * If the secondary group becomes empty, it is automatically closed.
+   * The source group remains visible if it becomes empty.
    * insertIndex is the position in the destination array (before removal) to insert at.
    */
   moveTabBetweenGroups: (
@@ -169,7 +160,7 @@ interface TabState {
     fromGroup: GroupIndex,
     toGroup: GroupIndex,
     insertIndex?: number,
-    /** If secondary group doesn't exist yet, create it with this direction. */
+    /** Split direction to use when moving to the secondary group. */
     createDirection?: "right" | "below",
   ) => void;
 
@@ -199,6 +190,7 @@ interface TabState {
 
   /** Direction of the secondary editor group split. */
   splitDirection: "right" | "below";
+  setSplitDirection: (direction: "right" | "below") => void;
   /** Open a scene in the secondary group with a given direction. */
   openInSecondaryGroupDirectional: (
     nodeId: string,
@@ -305,26 +297,6 @@ async function saveTabStateForAuthority(
   }
 }
 
-/** Secondary group へ追加するエントリを、既存タブ(primary/secondary)の
- *  contentType/label を引き継いで生成する。codex/snippet/chronicle_event の
- *  タブを split したとき contentType が "scene" に化けて EditorPane が
- *  loadSceneFull(非シーン id) で空ロード→誤保存するのを防ぐ。 */
-function tabReducerState(state: TabState): TabReducerState {
-  return {
-    tabs: state.tabs,
-    activeTabId: state.activeTabId,
-    secondaryTabs: state.secondaryTabs,
-    secondaryActiveTabId: state.secondaryActiveTabId,
-    secondaryGroupOpen: state.secondaryGroupOpen,
-    activeGroupIndex: state.activeGroupIndex,
-    splitDirection: state.splitDirection,
-  };
-}
-
-function reduceTabs(state: TabState, action: TabAction): TabReducerState {
-  return reduceTabState(tabReducerState(state), action);
-}
-
 export function activeDocumentHasExternalConflict(
   state: TabState,
   group: GroupIndex,
@@ -337,7 +309,61 @@ function hasAnyTreeExternalConflict(): boolean {
   return hasExternalEditConflictForKind("tree", { includeLegacy: true });
 }
 
-export const useTabStore = create<TabState>()((set, get) => {
+function withTabGroupInvariant(
+  createState: StateCreator<TabState>,
+): StateCreator<TabState> {
+  return (set, get, api) => {
+    const setWithRepair: typeof set = (update, replace?: boolean) => {
+      set((prev) => {
+        const updated = typeof update === "function" ? update(prev) : update;
+        if (Object.is(updated, prev)) return prev;
+        const next = replace ? (updated as TabState) : { ...prev, ...updated };
+        const repaired = repairTabGroups(prev, next);
+        if (repaired !== next)
+          debugLog.warn("TabGroups", "Repaired tab group membership");
+        return repaired;
+      }, true);
+    };
+    api.setState = setWithRepair;
+    return createState(setWithRepair, get, api);
+  };
+}
+
+function activeTabChanged(
+  current: TabReducerState,
+  next: TabReducerState,
+  group: GroupIndex,
+) {
+  const activeId =
+    group === 0 ? current.activeTabId : current.secondaryActiveTabId;
+  const nextId = group === 0 ? next.activeTabId : next.secondaryActiveTabId;
+  if (activeId !== nextId) return true;
+  const tabs = group === 0 ? current.tabs : current.secondaryTabs;
+  const nextTabs = group === 0 ? next.tabs : next.secondaryTabs;
+  if (activeId === null || tabs === nextTabs) return false;
+  const activeTab = tabs.find((tab) => tab.nodeId === activeId);
+  return (
+    activeTab?.contentType === "codex" &&
+    (activeTab.overridePhaseId ?? null) !==
+      (nextTabs.find((tab) => tab.nodeId === activeId)?.overridePhaseId ?? null)
+  );
+}
+
+const createTabStore: StateCreator<TabState> = (set, get) => {
+  function applyOpen(next: Partial<TabReducerState>) {
+    const current = get();
+    const result = { ...current, ...next };
+    const leftChanged = activeTabChanged(current, result, 0);
+    const rightChanged = activeTabChanged(current, result, 1);
+    if (
+      ((leftChanged || rightChanged) && guardInlineAiPending()) ||
+      (leftChanged && activeDocumentHasExternalConflict(current, 0)) ||
+      (rightChanged && activeDocumentHasExternalConflict(current, 1))
+    )
+      return;
+    set(next);
+  }
+
   return {
     tabs: [],
     activeTabId: null,
@@ -387,8 +413,8 @@ export const useTabStore = create<TabState>()((set, get) => {
         return;
       }
       if (!isLinearMode && secondaryGroupOpen) {
-        // Close split view before entering linear mode
         get().closeSecondaryGroup();
+        if (get().secondaryGroupOpen) return;
       }
       set({ isLinearMode: !isLinearMode });
     },
@@ -403,30 +429,16 @@ export const useTabStore = create<TabState>()((set, get) => {
     // ---- Primary group ----
 
     openPreview(nodeId) {
-      // EditorPane は activeTabId で本文をロードする。pending 中に別 node へ
-      // 切り替えると owner エディタが reload され未確定/未保存テキストが喪失する。
-      if (nodeId !== get().activeTabId && guardInlineAiPending()) return;
-      if (
-        nodeId !== get().activeTabId &&
-        activeDocumentHasExternalConflict(get(), 0)
-      )
-        return;
       markStart("tabStore.openPreview");
       try {
-        set(reduceTabs(get(), { type: "preview/open", nodeId }));
+        applyOpen(reduceTabState(get(), { type: "preview/open", nodeId }));
       } finally {
         markEnd("tabStore.openPreview");
       }
     },
 
     openPinned(nodeId) {
-      if (nodeId !== get().activeTabId && guardInlineAiPending()) return;
-      if (
-        nodeId !== get().activeTabId &&
-        activeDocumentHasExternalConflict(get(), 0)
-      )
-        return;
-      set(reduceTabs(get(), { type: "pinned/open", nodeId }));
+      applyOpen(reduceTabState(get(), { type: "pinned/open", nodeId }));
     },
 
     pinTab(nodeId) {
@@ -452,17 +464,10 @@ export const useTabStore = create<TabState>()((set, get) => {
 
       const remaining = tabs.filter((t) => t.nodeId !== nodeId);
 
-      let newActive = activeTabId;
-      if (activeTabId === nodeId) {
-        if (remaining.length === 0) {
-          newActive = null;
-        } else {
-          const nextTab = remaining[idx] ?? remaining[idx - 1];
-          newActive = nextTab.nodeId;
-        }
-      }
-
-      set({ tabs: remaining, activeTabId: newActive });
+      set({
+        tabs: remaining,
+        activeTabId: activeTabAfterRemoval(tabs, remaining, activeTabId),
+      });
     },
 
     setActiveTab(nodeId) {
@@ -478,76 +483,48 @@ export const useTabStore = create<TabState>()((set, get) => {
     },
 
     ensureTab(nodeId) {
-      if (nodeId !== get().activeTabId && guardInlineAiPending()) return;
-      if (
-        nodeId !== get().activeTabId &&
-        activeDocumentHasExternalConflict(get(), 0)
-      )
-        return;
-      const { tabs } = get();
-      if (tabs.find((t) => t.nodeId === nodeId)) {
-        set({ activeTabId: nodeId });
+      const { tabs, secondaryTabs } = get();
+      if (secondaryTabs.some((tab) => tab.nodeId === nodeId)) {
+        applyOpen({
+          secondaryActiveTabId: nodeId,
+          activeGroupIndex: 1,
+          secondaryGroupOpen: true,
+        });
         return;
       }
-      set({
-        tabs: [...tabs, { nodeId, isPreview: false, contentType: "scene" }],
+      applyOpen({
+        tabs: tabs.some((tab) => tab.nodeId === nodeId)
+          ? tabs
+          : [...tabs, { nodeId, isPreview: false, contentType: "scene" }],
         activeTabId: nodeId,
       });
     },
 
     openCodexTab(entryId, phaseId) {
-      const current = get();
-      const currentTab = current.tabs.find(
-        (tab) => tab.nodeId === current.activeTabId,
+      applyOpen(
+        reduceTabState(get(), { type: "codex/open", entryId, phaseId }),
       );
-      const changesDisplayedDocument =
-        entryId !== current.activeTabId ||
-        (entryId === current.activeTabId &&
-          currentTab?.contentType === "codex" &&
-          (currentTab.overridePhaseId ?? null) !== (phaseId ?? null));
-      if (changesDisplayedDocument && guardInlineAiPending()) return;
-      if (
-        changesDisplayedDocument &&
-        activeDocumentHasExternalConflict(current, 0)
-      )
-        return;
-      set(reduceTabs(current, { type: "codex/open", entryId, phaseId }));
     },
 
     openSnippetTab(snippetId) {
-      if (snippetId !== get().activeTabId && guardInlineAiPending()) return;
-      if (
-        snippetId !== get().activeTabId &&
-        activeDocumentHasExternalConflict(get(), 0)
-      )
-        return;
-      set(reduceTabs(get(), { type: "snippet/open", snippetId }));
+      applyOpen(reduceTabState(get(), { type: "snippet/open", snippetId }));
     },
 
     openChronicleEventTab(eventId, label) {
-      if (eventId !== get().activeTabId && guardInlineAiPending()) return;
-      if (
-        eventId !== get().activeTabId &&
-        activeDocumentHasExternalConflict(get(), 0)
-      )
-        return;
-      set(reduceTabs(get(), { type: "chronicle-event/open", eventId, label }));
+      applyOpen(
+        reduceTabState(get(), { type: "chronicle-event/open", eventId, label }),
+      );
     },
 
     // ---- Secondary group ----
 
     openInSecondaryGroup(nodeId) {
-      if (nodeId !== get().secondaryActiveTabId && guardInlineAiPending())
-        return;
-      if (
-        nodeId !== get().secondaryActiveTabId &&
-        activeDocumentHasExternalConflict(get(), 1)
-      )
-        return;
-      set(reduceTabs(get(), { type: "secondary/open", nodeId }));
+      if (get().isLinearMode) return;
+      applyOpen(reduceTabState(get(), { type: "secondary/open", nodeId }));
     },
 
     createEmptySecondaryGroup(direction) {
+      if (get().isLinearMode) return;
       set({
         secondaryGroupOpen: true,
         splitDirection: direction,
@@ -568,27 +545,43 @@ export const useTabStore = create<TabState>()((set, get) => {
 
       const remaining = secondaryTabs.filter((t) => t.nodeId !== nodeId);
 
-      let newActive = secondaryActiveTabId;
-      if (secondaryActiveTabId === nodeId) {
-        if (remaining.length === 0) {
-          newActive = null;
-        } else {
-          const nextTab = remaining[idx] ?? remaining[idx - 1];
-          newActive = nextTab.nodeId;
-        }
-      }
-
       set({
         secondaryTabs: remaining,
-        secondaryActiveTabId: newActive,
+        secondaryActiveTabId: activeTabAfterRemoval(
+          secondaryTabs,
+          remaining,
+          secondaryActiveTabId,
+        ),
         // Keep activeGroupIndex on secondary even when empty — group stays visible
       });
     },
 
     closeSecondaryGroup() {
       if (guardInlineAiPending()) return;
-      if (activeDocumentHasExternalConflict(get(), 1)) return;
+      const state = get();
+      const {
+        tabs,
+        activeTabId,
+        secondaryTabs,
+        secondaryActiveTabId,
+        activeGroupIndex,
+      } = state;
+      const active =
+        activeGroupIndex === 1 || tabs.length === 0
+          ? (secondaryActiveTabId ?? activeTabId)
+          : activeTabId;
+      if (
+        activeDocumentHasExternalConflict(state, 1) ||
+        (active !== activeTabId && activeDocumentHasExternalConflict(state, 0))
+      )
+        return;
+      const leftIds = new Set(tabs.map((tab) => tab.nodeId));
       set({
+        tabs: [
+          ...tabs,
+          ...secondaryTabs.filter((tab) => !leftIds.has(tab.nodeId)),
+        ],
+        activeTabId: active,
         secondaryTabs: [],
         secondaryActiveTabId: null,
         secondaryGroupOpen: false,
@@ -625,13 +618,6 @@ export const useTabStore = create<TabState>()((set, get) => {
       set({ activeGroupIndex: index });
     },
 
-    isSyncedScene(nodeId) {
-      const { tabs, secondaryTabs } = get();
-      const inPrimary = tabs.some((t) => t.nodeId === nodeId);
-      const inSecondary = secondaryTabs.some((t) => t.nodeId === nodeId);
-      return inPrimary && inSecondary;
-    },
-
     reorderTab(fromIndex, toIndex, groupIndex) {
       const arr = [...(groupIndex === 0 ? get().tabs : get().secondaryTabs)];
       if (fromIndex === toIndex || fromIndex < 0 || fromIndex >= arr.length)
@@ -651,6 +637,8 @@ export const useTabStore = create<TabState>()((set, get) => {
       insertIndex,
       createDirection,
     ) {
+      if (fromGroup === toGroup || (toGroup === 1 && get().isLinearMode))
+        return;
       if (guardInlineAiPending()) return;
       if (
         activeDocumentHasExternalConflict(get(), fromGroup) ||
@@ -664,18 +652,6 @@ export const useTabStore = create<TabState>()((set, get) => {
       const movingTab = srcArr.find((t) => t.nodeId === nodeId);
       if (!movingTab) return;
 
-      // If already in destination, just activate it there
-      if (dstArr.some((t) => t.nodeId === nodeId)) {
-        if (toGroup === 0) set({ activeTabId: nodeId, activeGroupIndex: 0 });
-        else
-          set({
-            secondaryActiveTabId: nodeId,
-            activeGroupIndex: 1,
-            secondaryGroupOpen: true,
-          });
-        return;
-      }
-
       const newSrc = srcArr.filter((t) => t.nodeId !== nodeId);
       const newDst = [...dstArr];
       const at =
@@ -686,12 +662,7 @@ export const useTabStore = create<TabState>()((set, get) => {
 
       // Pick new active for source group if we moved away the active tab
       const srcActiveId = fromGroup === 0 ? activeTabId : secondaryActiveTabId;
-      let newSrcActiveId = srcActiveId;
-      if (srcActiveId === nodeId) {
-        const srcIdx = srcArr.findIndex((t) => t.nodeId === nodeId);
-        newSrcActiveId =
-          newSrc[srcIdx]?.nodeId ?? newSrc[srcIdx - 1]?.nodeId ?? null;
-      }
+      const newSrcActiveId = activeTabAfterRemoval(srcArr, newSrc, srcActiveId);
 
       const updates: Partial<
         Pick<
@@ -731,8 +702,7 @@ export const useTabStore = create<TabState>()((set, get) => {
         updates.secondaryActiveTabId = nodeId;
         updates.activeGroupIndex = 1;
         updates.secondaryGroupOpen = true;
-        // Set split direction when creating the secondary group for the first time
-        if (createDirection && !get().secondaryGroupOpen) {
+        if (createDirection) {
           updates.splitDirection = createDirection;
         }
       }
@@ -800,16 +770,14 @@ export const useTabStore = create<TabState>()((set, get) => {
 
     // ---- Directional split ----
 
+    setSplitDirection(direction) {
+      set({ splitDirection: direction });
+    },
+
     openInSecondaryGroupDirectional(nodeId, direction) {
-      if (nodeId !== get().secondaryActiveTabId && guardInlineAiPending())
-        return;
-      if (
-        nodeId !== get().secondaryActiveTabId &&
-        activeDocumentHasExternalConflict(get(), 1)
-      )
-        return;
-      set(
-        reduceTabs(get(), {
+      if (get().isLinearMode) return;
+      applyOpen(
+        reduceTabState(get(), {
           type: "secondary/open",
           nodeId,
           direction,
@@ -957,4 +925,8 @@ export const useTabStore = create<TabState>()((set, get) => {
       set({ disposeAutoSave });
     },
   };
-});
+};
+
+export const useTabStore = create<TabState>()(
+  withTabGroupInvariant(createTabStore),
+);

@@ -11,6 +11,7 @@ use crate::{
         without_renderer_authority_context, AppendChangeEvent,
     },
     idempotency::{load_row, payload_fingerprint, run_atomic_create, IdempotencyRequest},
+    identity_correction_resolve::normalize_surface,
     narrative_extraction::change_feed::{
         append_canonical_and_narrative_change_in_tx, AppendNarrativeChangeTransactionInput,
         NarrativeChangeCauseKind, NarrativeChangeEventInput, NarrativeChangeOrigin,
@@ -262,7 +263,14 @@ fn write_rule_revision(
                     )
                 }
             };
-            fields.validate_and_normalize(conn, &project_id)?;
+            if state == "active" {
+                fields.validate_and_normalize(conn, &project_id)?;
+                fields.check_surface_conflicts(
+                    conn,
+                    &project_id,
+                    supersedes_revision_id.as_deref(),
+                )?;
+            }
 
             let now = Utc::now();
             let created_at = now.to_rfc3339();
@@ -466,8 +474,27 @@ impl RuleRevisionFields {
         }
 
         match self.kind.as_str() {
-            "must-link-surface" | "preferred-binding" => {
-                required(self.surface_text.as_deref(), "surfaceText")?;
+            "must-link-surface" | "preferred-binding" | "cannot-link-surface" => {
+                if self.kind == "cannot-link-surface" {
+                    anyhow::ensure!(
+                        self.scope_kind == "any",
+                        "cannot-link-surface requires any scope"
+                    );
+                    let surface = self
+                        .surface_text
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("surfaceText is required"))?;
+                    anyhow::ensure!(
+                        surface.encode_utf16().take(513).count() <= 512,
+                        "surfaceText exceeds 512 UTF-16 code units"
+                    );
+                    anyhow::ensure!(
+                        !normalize_surface(surface).is_empty(),
+                        "surfaceText must be non-empty"
+                    );
+                } else {
+                    required(self.surface_text.as_deref(), "surfaceText")?;
+                }
                 required(self.entry_id.as_deref(), "entryId")?;
                 anyhow::ensure!(
                     self.other_entry_id.is_none()
@@ -514,6 +541,52 @@ impl RuleRevisionFields {
                 |row| row.get(0),
             )?;
             anyhow::ensure!(exists, "Codex entry does not exist in project");
+        }
+        Ok(())
+    }
+
+    fn check_surface_conflicts(
+        &self,
+        conn: &Connection,
+        project_id: &str,
+        supersedes_revision_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let opposite_kind = match self.kind.as_str() {
+            "cannot-link-surface" => "must-link-surface",
+            "must-link-surface" => "cannot-link-surface",
+            _ => return Ok(()),
+        };
+        let surface = normalize_surface(self.surface_text.as_deref().unwrap_or_default());
+        let mut statement = conn.prepare(
+            "SELECT revision.kind, revision.surface_text
+               FROM identity_correction_rule_revisions revision
+              WHERE revision.project_id = ?1 AND revision.entry_id = ?2
+                AND revision.state = 'active'
+                AND (revision.kind = ?3
+                     OR (revision.kind = 'cannot-link-surface' AND revision.id IS NOT ?4))
+                AND NOT EXISTS (
+                    SELECT 1 FROM identity_correction_rule_revisions successor
+                     WHERE successor.project_id = revision.project_id
+                       AND successor.supersedes_revision_id = revision.id
+                )
+              ORDER BY revision.kind DESC",
+        )?;
+        let mut rows = statement.query(params![
+            project_id,
+            self.entry_id,
+            opposite_kind,
+            supersedes_revision_id,
+        ])?;
+        while let Some(row) = rows.next()? {
+            let existing_surface: String = row.get(1)?;
+            if normalize_surface(&existing_surface) == surface {
+                let existing_kind: String = row.get(0)?;
+                anyhow::ensure!(
+                    existing_kind != opposite_kind,
+                    "IDENTITY_CORRECTION_SURFACE_LINK_CONFLICT"
+                );
+                anyhow::bail!("IDENTITY_CORRECTION_CANNOT_LINK_SURFACE_DUPLICATE");
+            }
         }
         Ok(())
     }
@@ -790,6 +863,220 @@ mod tests {
             fields,
             context: context(),
         }
+    }
+
+    fn cannot_link(surface: &str) -> RuleRevisionFields {
+        RuleRevisionFields {
+            kind: "cannot-link-surface".into(),
+            scope_kind: "any".into(),
+            scope_scene_id: None,
+            surface_text: Some(surface.into()),
+            ..surface_rule()
+        }
+    }
+
+    #[test]
+    fn cannot_link_lifecycle_checks_normalized_duplicates_and_allows_retiring_deleted_targets() {
+        let db = test_db();
+        seed_projects(&db);
+        let fields = cannot_link(" \u{FEFF}MiKA e\u{301} ");
+        let create =
+            |fields, request| create_rule_revision(&db, payload(fields), human_authority(request));
+        let first = create(fields.clone(), "cannot-first").expect("create exclusion");
+        assert_eq!(first["surface_text"], fields.surface_text.unwrap());
+        let replay = create(cannot_link(" \u{FEFF}MiKA e\u{301} "), "cannot-first")
+            .expect("idempotent replay");
+        assert_eq!(replay["id"], first["id"]);
+        assert_eq!(
+            create(cannot_link("mika é"), "cannot-duplicate")
+                .unwrap_err()
+                .to_string(),
+            "IDENTITY_CORRECTION_CANNOT_LINK_SURFACE_DUPLICATE"
+        );
+        let next = supersede_rule_revision(
+            &db,
+            first["id"].as_str().unwrap(),
+            payload(cannot_link("mika é")),
+            human_authority("cannot-next"),
+        )
+        .expect("replace same normalized pair");
+        assert_eq!(next["rule_id"], first["rule_id"]);
+        assert_eq!(next["supersedes_revision_id"], first["id"]);
+        assert_eq!(next["kind"], "cannot-link-surface");
+        assert_eq!(
+            list_current(&db, PROJECT_A),
+            vec![get_revision(&db, PROJECT_A, next["id"].as_str().unwrap())]
+        );
+        assert!(list_current(&db, PROJECT_B).is_empty());
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM codex_entries WHERE id = 'entry-secret-id'", [])?;
+            Ok(())
+        })
+        .expect("delete target");
+        let next_id = next["id"].as_str().unwrap();
+        assert!(supersede_rule_revision(
+            &db,
+            next_id,
+            payload(cannot_link("mika é")),
+            human_authority("cannot-deleted"),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Codex entry does not exist in project"));
+        let retired = retire_rule_revision(
+            &db,
+            RetireRuleRevisionPayload {
+                project_id: PROJECT_A.into(),
+                previous_revision_id: next_id.into(),
+                context: context(),
+            },
+            human_authority("cannot-retire"),
+        )
+        .expect("retire despite a deleted target");
+        assert_eq!(retired["supersedes_revision_id"], next["id"]);
+        assert_eq!(retired["state"], "retired");
+        assert!(list_current(&db, PROJECT_A).is_empty());
+    }
+
+    #[test]
+    fn surface_rules_reject_opposite_current_rules_on_create_and_supersede() {
+        for existing in ["must-link-surface", "cannot-link-surface"] {
+            let db = test_db();
+            seed_projects(&db);
+            let mut positive = surface_rule();
+            positive.surface_text = Some(" MIKA e\u{301} ".into());
+            let negative = cannot_link("mika é");
+            let (first, other) = if existing == "must-link-surface" {
+                (positive, negative)
+            } else {
+                (negative, positive)
+            };
+            let create = |fields, request| {
+                create_rule_revision(&db, payload(fields), human_authority(request))
+            };
+            let first = create(first, "opposite-first").expect("create first rule");
+            let distinct = create(
+                RuleRevisionFields {
+                    surface_text: Some("Another name".into()),
+                    ..other.clone()
+                },
+                "opposite-distinct",
+            )
+            .expect("another surface for the same target is allowed");
+            assert_eq!(
+                create(other.clone(), "opposite-create")
+                    .unwrap_err()
+                    .to_string(),
+                "IDENTITY_CORRECTION_SURFACE_LINK_CONFLICT"
+            );
+            assert_eq!(
+                supersede_rule_revision(
+                    &db,
+                    distinct["id"].as_str().unwrap(),
+                    payload(other.clone()),
+                    human_authority("opposite-replace"),
+                )
+                .unwrap_err()
+                .to_string(),
+                "IDENTITY_CORRECTION_SURFACE_LINK_CONFLICT"
+            );
+            retire_rule_revision(
+                &db,
+                RetireRuleRevisionPayload {
+                    project_id: PROJECT_A.into(),
+                    previous_revision_id: first["id"].as_str().unwrap().into(),
+                    context: context(),
+                },
+                human_authority("opposite-retire"),
+            )
+            .expect("retire conflicting rule");
+            supersede_rule_revision(
+                &db,
+                distinct["id"].as_str().unwrap(),
+                payload(other),
+                human_authority("opposite-replace"),
+            )
+            .expect("retry succeeds after retirement");
+        }
+    }
+
+    #[test]
+    fn cannot_link_rejects_invalid_fields_and_counts_utf16_units() {
+        let db = test_db();
+        seed_projects(&db);
+        for (label, fields) in [
+            (
+                "exact scope",
+                RuleRevisionFields {
+                    kind: "cannot-link-surface".into(),
+                    ..surface_rule()
+                },
+            ),
+            (
+                "scene in any scope",
+                RuleRevisionFields {
+                    scope_scene_id: Some("scene-secret-id".into()),
+                    ..cannot_link("Mika")
+                },
+            ),
+            (
+                "missing surface",
+                RuleRevisionFields {
+                    surface_text: None,
+                    ..cannot_link("Mika")
+                },
+            ),
+            ("empty normalized surface", cannot_link("\u{FEFF}\u{3000}")),
+            (
+                "missing entry",
+                RuleRevisionFields {
+                    entry_id: None,
+                    ..cannot_link("Mika")
+                },
+            ),
+            (
+                "foreign entry",
+                RuleRevisionFields {
+                    entry_id: Some("foreign-entry-id".into()),
+                    ..cannot_link("Mika")
+                },
+            ),
+            (
+                "other entry",
+                RuleRevisionFields {
+                    other_entry_id: Some("entry-b".into()),
+                    ..cannot_link("Mika")
+                },
+            ),
+            (
+                "canonical name",
+                RuleRevisionFields {
+                    canonical_name: Some("Name".into()),
+                    ..cannot_link("Mika")
+                },
+            ),
+            (
+                "alias flag",
+                RuleRevisionFields {
+                    keep_previous_as_alias: Some(false),
+                    ..cannot_link("Mika")
+                },
+            ),
+            ("over limit", cannot_link(&"😀".repeat(257))),
+        ] {
+            assert!(
+                create_rule_revision(&db, payload(fields), human_authority(label)).is_err(),
+                "{label}"
+            );
+        }
+        assert!(list_current(&db, PROJECT_A).is_empty());
+        create_rule_revision(
+            &db,
+            payload(cannot_link(&"😀".repeat(256))),
+            human_authority("at limit"),
+        )
+        .expect("512 UTF-16 code units");
     }
 
     fn list_current(db: &Database, project_id: &str) -> Vec<Value> {

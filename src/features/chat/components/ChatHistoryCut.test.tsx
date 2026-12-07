@@ -105,6 +105,7 @@ const run = {
   phase: "resumable",
   waitingFor: null,
   resumable: true,
+  resumeKind: "before_response",
   contentAvailable: true,
   savedPendingDiscard: false,
   userMessageComplete: false,
@@ -145,6 +146,7 @@ function respond(phase = run.phase, complete = false) {
                   : "interrupted",
             contentAvailable: phase === run.phase,
             resumable: phase === run.phase,
+            resumeKind: phase === run.phase ? run.resumeKind : null,
           };
     if (
       cmd === "agent_run_interrupted_content" &&
