@@ -5,7 +5,7 @@ import type { Node, Edge, Connection } from "@xyflow/react";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
-import { createUserEdge, deleteUserEdge } from "../mapApi";
+import { createUserEdge, deleteUserEdge, getUserEdge } from "../mapApi";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import type { NewMapEdge } from "@/db/schema";
 
@@ -67,12 +67,14 @@ export function useMapCallbacks({
       setUserEdges((prev) => [...prev, newEdge]);
 
       if (!useGlobalHistoryStore.getState().isReplaying) {
-        const captured = { ...newEdge };
+        let captured = { ...newEdge };
         useGlobalHistoryStore.getState().push({
           kind: "map",
           label: i18next.t("map.history.edgeCreate"),
           async undo() {
+            const current = await getUserEdge(captured.id);
             await deleteUserEdge(captured.id);
+            captured = current ?? captured;
             setUserEdges((prev) => prev.filter((e) => e.id !== captured.id));
           },
           async redo() {

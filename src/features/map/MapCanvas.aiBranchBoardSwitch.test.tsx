@@ -11,7 +11,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { ReactFlowProvider } from "@xyflow/react";
+import { ReactFlowProvider, useStoreApi } from "@xyflow/react";
 import { toast } from "sonner";
 import type { MapAiBranch, MapBoard, MapEdge, MapSticky } from "@/db/schema";
 import { useWorkspaceStore } from "@/features/workspace/store";
@@ -281,6 +281,77 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   setCurrentWorkspaceIdentity(null);
+});
+
+it("一括削除の Undo は両端が残る線だけを画面に戻して件数を知らせる", async () => {
+  const boardId = "board-a";
+  const edge = (id: string, toPositionId: string): MapEdge => ({
+    id,
+    boardId,
+    fromPositionId: "pos-sa",
+    toPositionId,
+    forwardLabel: id,
+    backwardLabel: null,
+    labels: "[]",
+    style: "solid",
+    direction: "none",
+    color: "currentColor",
+    createdAt: NOW,
+    updatedAt: NOW,
+  });
+  const live = edge("live", "pos-peer");
+  const missing = edge("missing", "pos-removed");
+  h.positions
+    .get(boardId)!
+    .push(
+      position(boardId, "sticky", "peer"),
+      position(boardId, "sticky", "removed"),
+    );
+  h.stickies
+    .get(boardId)!
+    .push(
+      sticky(boardId, "peer", "Peer"),
+      sticky(boardId, "removed", "Removed"),
+    );
+  h.edges.set(boardId, [live, missing]);
+  const warning = vi.spyOn(toast, "warning").mockImplementation(() => "");
+  const edgesHook = vi.spyOn(mapEdges, "useMapEdges");
+  vi.spyOn(mapApi, "deleteUserEdge").mockResolvedValue(undefined);
+  h.createUserEdge.mockReset().mockImplementation(async ({ id }) => {
+    if (id !== live.id) throw new Error("FOREIGN KEY constraint failed");
+    return live;
+  });
+
+  let flowStore: ReturnType<typeof useStoreApi>;
+  function CaptureFlowStore() {
+    flowStore = useStoreApi();
+    return null;
+  }
+  const { container } = render(
+    <ReactFlowProvider>
+      <MapCanvas />
+      <CaptureFlowStore />
+    </ReactFlowProvider>,
+  );
+  await waitFor(() => expect(flowStore.getState().edges).toHaveLength(2));
+  const { edges, setEdges } = flowStore!.getState();
+  act(() => setEdges(edges.map((e) => ({ ...e, selected: true }))));
+  fireEvent.keyDown(container.firstElementChild!, { key: "Delete" });
+  await waitFor(() =>
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1),
+  );
+  expect(edgesHook.mock.lastCall?.[0].userEdges).toEqual([]);
+  h.positions.set(boardId, h.positions.get(boardId)!.slice(0, 2));
+
+  await act(() => useGlobalHistoryStore.getState().undo());
+  expect(h.createUserEdge).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: live.id }),
+  );
+  expect(edgesHook.mock.lastCall?.[0].userEdges).toEqual([live]);
+  expect(flowStore!.getState().edges.map((e) => e.id)).toEqual(["user:live"]);
+  expect(warning).toHaveBeenCalledExactlyOnceWith(
+    "つなぐ先が無くなった線は戻せませんでした（1 本）。",
+  );
 });
 
 describe("MapCanvas sticky history guard routing", () => {

@@ -1,0 +1,526 @@
+// @vitest-environment happy-dom
+import { mkdtempSync } from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
+import type { ReactFlowProps } from "@xyflow/react";
+import { createElement, type ComponentType } from "react";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { IPC } from "../shared/ipcContract.js";
+import type {
+  CommandArgs,
+  Envelope,
+  NapiBackendLike,
+} from "../shared/ipcContract.js";
+import type {
+  MapAiBranch,
+  MapEdge,
+  MapFrame,
+  MapNodePosition,
+  MapSticky,
+} from "../shared/readDomain/db/schema.js";
+
+const handlers = vi.hoisted(
+  () => new Map<string, (...args: unknown[]) => Promise<Envelope>>(),
+);
+vi.mock("electron", () => ({
+  app: {
+    getVersion: () => "0.0.0-test",
+    getPath: () => os.tmpdir(),
+    getGPUFeatureStatus: () => ({}),
+  },
+  dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() },
+  shell: { openExternal: vi.fn(), openPath: vi.fn() },
+  BrowserWindow: { fromWebContents: () => null, getAllWindows: () => [] },
+  ipcMain: {
+    handle: (
+      channel: string,
+      handler: (...args: unknown[]) => Promise<Envelope>,
+    ) => handlers.set(channel, handler),
+    on: vi.fn(),
+  },
+}));
+vi.mock("./windows.js", () => ({
+  focusPanelWindow: () => false,
+  hasPanelWindow: () => false,
+  openPanelWindow: () => undefined,
+}));
+vi.mock("@/features/timelapse/recorder", () => ({
+  getRecorderSessionId: () => "map-bulk-delete-undo",
+  recordChangeEvent: vi.fn(),
+}));
+
+// Drive selection and animation completion explicitly, leaving MapCanvas and its handlers real.
+let flow: ReactFlowProps;
+const selected = new Set<string>();
+vi.mock("@xyflow/react", async (original) => {
+  const real = await original<typeof import("@xyflow/react")>();
+  return {
+    ...real,
+    ReactFlow: (props: ReactFlowProps) => {
+      flow = props;
+      return createElement("div", { "data-testid": "map-flow" });
+    },
+    useReactFlow: () => ({
+      ...real.useReactFlow(),
+      getNodes: () =>
+        flow.nodes!.map((node) => ({
+          ...node,
+          selected: selected.has(node.id),
+        })),
+      getEdges: () =>
+        flow.edges!.map((edge) => ({
+          ...edge,
+          selected: selected.has(edge.id),
+        })),
+    }),
+  };
+});
+
+const addon = path.resolve(
+  __dirname,
+  "../native/grimodex-node/grimodex-node.node",
+);
+const { Backend } = createRequire(import.meta.url)(addon) as {
+  Backend: new (appData: string) => NapiBackendLike;
+};
+
+type Location = Pick<MapNodePosition, "boardId" | "x" | "y">;
+interface MapApi {
+  createBoard(projectId: string, title: string): Promise<{ id: string }>;
+  createSticky(
+    input: Location & { title: string; body: string },
+  ): Promise<{ sticky: MapSticky; position: MapNodePosition }>;
+  getSticky(id: string): Promise<MapSticky | undefined>;
+  upsertNodePosition(
+    input: Location & { nodeRefType: "scene"; treeNodeId: string },
+  ): Promise<MapNodePosition>;
+  listNodePositions(boardId: string): Promise<MapNodePosition[]>;
+  createFrame(
+    input: Location & { width: number; height: number },
+  ): Promise<MapFrame>;
+  listFrames(boardId: string): Promise<MapFrame[]>;
+  createAiBranch(
+    boardId: string,
+    prompt: string,
+    seeds: string[],
+    cards: { title: string; body: string }[],
+  ): Promise<{ branch: MapAiBranch; positions: MapNodePosition[] }>;
+  listAiBranches(boardId: string): Promise<MapAiBranch[]>;
+  createUserEdge(
+    input: Pick<
+      MapEdge,
+      | "boardId"
+      | "fromPositionId"
+      | "toPositionId"
+      | "forwardLabel"
+      | "backwardLabel"
+    >,
+  ): Promise<MapEdge>;
+  listUserEdges(boardId: string): Promise<MapEdge[]>;
+}
+type HistoryEntry = {
+  kind: "map";
+  label: string;
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+};
+type History = {
+  past: HistoryEntry[];
+  future: HistoryEntry[];
+  push(entry: HistoryEntry): void;
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+  clear(): void;
+};
+
+let backend: NapiBackendLike;
+let projectId: string;
+let sceneId: string;
+let api: MapApi;
+let MapCanvas: ComponentType;
+let history: () => History;
+let setBoard: (id: string) => void;
+let resetTrash: (id: string | null) => void;
+let delayBranchDelete: (() => Promise<void>) | undefined;
+
+// Resolve renderer aliases via Vitest, outside the Electron TypeScript project.
+async function renderer<T>(specifier: string): Promise<T> {
+  return import(specifier);
+}
+
+function route(command: string, args: CommandArgs = {}) {
+  return handlers.get(IPC.invoke)!(
+    { sender: { id: 7, isDestroyed: () => false, once: () => undefined } },
+    command,
+    args,
+  );
+}
+
+function ok<T>(reply: Envelope): T {
+  if (!reply.ok) throw new Error(reply.error);
+  return reply.value as T;
+}
+
+async function rows<T>(sql: string, ...params: string[]) {
+  return ok<{ rows: T[] }>(
+    await route("db_execute", { sql, params, method: "all" }),
+  ).rows;
+}
+
+beforeAll(async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-map-bulk-delete-"));
+  backend = new Backend(path.join(root, "app-data"));
+  const { createProfileEgressGate } = await import("./profileEgress.js");
+  const { activateThroughMain } =
+    await import("./profileActivation.test.support.js");
+  const { registerEventBus } = await import("./events.js");
+  const { registerIpcRouter } = await import("./ipc.js");
+  const gate = await createProfileEgressGate(backend);
+  registerEventBus(backend, undefined, gate);
+  registerIpcRouter(
+    backend,
+    {} as never,
+    undefined,
+    undefined,
+    { active: false } as never,
+    gate,
+  );
+  const seeded = ok<{ path: string; projectId: string }>(
+    await route("seed_sample_workspace", {
+      language: "ja",
+      aiPolicy:
+        '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+    }),
+  );
+  projectId = seeded.projectId;
+  ok(await route("open_workspace", { path: seeded.path }));
+  expect(await activateThroughMain(backend, gate)).toEqual({
+    status: "activated",
+  });
+  vi.stubGlobal("grimodex", {
+    async invoke(command: string, args: CommandArgs = {}) {
+      if (
+        command === "map_write_bundle" &&
+        (args.payload as { kind: string }).kind === "erase-ai-branch"
+      ) {
+        await delayBranchDelete?.();
+      }
+      return route(command, args);
+    },
+  });
+  const [scene] = await rows<{ id: string }>(
+    "SELECT id FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' ORDER BY id LIMIT 1",
+    projectId,
+  );
+  sceneId = scene.id;
+  const { setCurrentWorkspaceIdentity } = await renderer<{
+    setCurrentWorkspaceIdentity(identity: {
+      path: string;
+      openRevision: number;
+    }): void;
+  }>("@/runtime/workspaceIdentity");
+  setCurrentWorkspaceIdentity({ path: seeded.path, openRevision: 1 });
+  const { useProjectStore } = await renderer<{
+    useProjectStore: { setState(state: { currentProjectId: string }): void };
+  }>("@/features/project/projectStore");
+  useProjectStore.setState({ currentProjectId: projectId });
+  const { useTreeStore } = await renderer<{
+    useTreeStore: {
+      getState(): { reloadTreeOrThrow(id: string): Promise<void> };
+    };
+  }>("@/features/tree/treeStore");
+  await useTreeStore.getState().reloadTreeOrThrow(projectId);
+  api = await renderer<MapApi>("@/features/map/mapApi");
+  ({ MapCanvas } = await renderer<{ MapCanvas: ComponentType }>(
+    "@/features/map/MapCanvas",
+  ));
+  const { useGlobalHistoryStore } = await renderer<{
+    useGlobalHistoryStore: { getState(): History };
+  }>("@/store/globalHistoryStore");
+  history = useGlobalHistoryStore.getState;
+  const { useMapStore } = await renderer<{
+    useMapStore: { getState(): { setActiveBoardId(id: string): void } };
+  }>("@/features/map/mapStore");
+  setBoard = useMapStore.getState().setActiveBoardId;
+  const trash = await renderer<{
+    useTrashBinStore: {
+      getState(): { resetForProject(id: string | null): void };
+    };
+  }>("@/features/trash-bin/trashBinStore");
+  resetTrash = trash.useTrashBinStore.getState().resetForProject;
+});
+
+afterEach(() => {
+  cleanup();
+  selected.clear();
+  history?.().clear();
+  resetTrash?.(null);
+  delayBranchDelete = undefined;
+});
+
+afterAll(async () => {
+  if (backend)
+    expect(JSON.parse(await backend.shutdownWorkspaceLifecycle!()).status).toBe(
+      "closed",
+    );
+  vi.unstubAllGlobals();
+});
+
+const doc = (text: string) =>
+  JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+const sticky = (boardId: string, title: string) =>
+  api.createSticky({ boardId, x: 10, y: 20, title, body: doc(title) });
+const line = (from: MapNodePosition, to: MapNodePosition, label: string) =>
+  api.createUserEdge({
+    boardId: from.boardId,
+    fromPositionId: from.id,
+    toPositionId: to.id,
+    forwardLabel: label,
+    backwardLabel: `${label} reverse`,
+  });
+
+async function mountBoard(
+  boardId: string,
+  nodeIds: string[],
+  edgeIds: string[] = [],
+) {
+  const { ReactFlowProvider } = await import("@xyflow/react");
+  setBoard(boardId);
+  const view = render(
+    createElement(ReactFlowProvider, null, createElement(MapCanvas)),
+  );
+  await waitFor(() => {
+    expect(flow.nodes?.map((node) => node.id)).toEqual(
+      expect.arrayContaining(nodeIds),
+    );
+    expect(flow.edges?.map((edge) => edge.id)).toEqual(
+      expect.arrayContaining(edgeIds),
+    );
+  });
+  return view.getByTestId("map-flow");
+}
+
+async function completeStickyExit(id: string) {
+  const data = await waitFor(() => {
+    const state = flow.nodes?.find((node) => node.id === `sticky:${id}`)?.data;
+    expect(state?.isDeleting).toBe(true);
+    return state!;
+  });
+  await act(async () => (data.onExitComplete as (id: string) => void)(id));
+}
+
+const replay = (step: "undo" | "redo") => act(() => history()[step]());
+
+it.each(["after bulk", "during branch deletion"] as const)(
+  "bulk deletion replays when sticky exits finish %s",
+  async (timing) => {
+    const { id: boardId } = await api.createBoard(projectId, timing);
+    resetTrash(projectId);
+    const a = await sticky(boardId, "Deleted A");
+    const b = await sticky(boardId, "Deleted B");
+    const left = await sticky(boardId, "Remains left");
+    const right = await sticky(boardId, "Remains right");
+    const branch = await api.createAiBranch(
+      boardId,
+      "Branch",
+      [],
+      [{ title: "Derived", body: doc("Derived") }],
+    );
+    const branchPos = branch.positions.find(
+      (p) => p.aiBranchId === branch.branch.id,
+    )!;
+    const scene = await api.upsertNodePosition({
+      boardId,
+      nodeRefType: "scene",
+      treeNodeId: sceneId,
+      x: 30,
+      y: 40,
+    });
+    const frame = await api.createFrame({
+      boardId,
+      x: 20,
+      y: 60,
+      width: 300,
+      height: 200,
+    });
+    const live = await line(left.position, right.position, "Remains");
+    const removed = [
+      await line(a.position, b.position, "Sticky to sticky"),
+      await line(b.position, scene, "Sticky to scene"),
+      await line(scene, left.position, "Scene to remaining sticky"),
+      await line(branchPos, right.position, "Branch to remaining sticky"),
+    ];
+    const entities = [
+      `sticky:${a.sticky.id}`,
+      `sticky:${b.sticky.id}`,
+      `scene:${sceneId}`,
+      `frame:${frame.id}`,
+      `ai_branch:${branch.branch.id}`,
+    ];
+    const edges = [live, ...removed].map((edge) => `user:${edge.id}`);
+    const canvas = await mountBoard(boardId, entities, edges);
+    for (const id of [...entities, ...edges]) selected.add(id);
+    const earlier = {
+      kind: "map" as const,
+      label: "earlier",
+      undo: vi.fn(),
+      redo: vi.fn(),
+    };
+    history().push(earlier);
+
+    const early = timing === "during branch deletion";
+    let releaseBranch: (() => void) | undefined;
+    if (early) {
+      const waiting = new Promise<void>((resolve) => {
+        releaseBranch = resolve;
+      });
+      delayBranchDelete = () => waiting;
+    }
+    fireEvent.keyDown(canvas, { key: "Delete" });
+    const completeExits = async () => {
+      await completeStickyExit(a.sticky.id);
+      await waitFor(async () =>
+        expect(await api.getSticky(a.sticky.id)).toBeUndefined(),
+      );
+      await completeStickyExit(b.sticky.id);
+    };
+    const labels = () => history().past.map((entry) => entry.label);
+    if (early) {
+      try {
+        await completeExits();
+        await waitFor(() =>
+          expect(labels()).toEqual(["earlier", "Sticky削除", "Sticky削除"]),
+        );
+      } finally {
+        releaseBranch!();
+      }
+    } else {
+      await waitFor(() =>
+        expect(labels()).toEqual(["earlier", "AI Branch 削除", "複数削除"]),
+      );
+      await completeExits();
+    }
+    const removedLabels = early
+      ? ["Sticky削除", "Sticky削除", "AI Branch 削除", "複数削除"]
+      : ["AI Branch 削除", "複数削除", "Sticky削除", "Sticky削除"];
+    await waitFor(() =>
+      expect(labels()).toEqual(["earlier", ...removedLabels]),
+    );
+    expect(await api.listUserEdges(boardId)).toEqual([]);
+    expect(await api.listFrames(boardId)).toEqual([]);
+    expect(await api.listAiBranches(boardId)).toEqual([]);
+    expect(await api.getSticky(b.sticky.id)).toBeUndefined();
+
+    async function verifyUndo() {
+      if (!early) {
+        await replay("undo");
+        await replay("undo");
+      }
+      await replay("undo");
+      expect(history().past).toContain(earlier);
+      expect(history().future[0]?.label).toBe("複数削除");
+      expect(await api.listNodePositions(boardId)).toContainEqual(
+        expect.objectContaining({
+          treeNodeId: sceneId,
+          x: scene.x,
+          y: scene.y,
+        }),
+      );
+      expect(await api.listFrames(boardId)).toEqual([
+        expect.objectContaining({
+          id: frame.id,
+          width: frame.width,
+          height: frame.height,
+        }),
+      ]);
+      expect(await api.listUserEdges(boardId)).toEqual([
+        expect.objectContaining({
+          id: live.id,
+          forwardLabel: live.forwardLabel,
+          backwardLabel: live.backwardLabel,
+        }),
+      ]);
+      await replay("undo");
+      if (early) {
+        await replay("undo");
+        await replay("undo");
+      }
+      expect(history().past).toEqual([earlier]);
+      expect(history().future.map((entry) => entry.label)).toEqual(
+        removedLabels,
+      );
+      expect(await api.getSticky(a.sticky.id)).toMatchObject({
+        body: a.sticky.body,
+      });
+      expect(await api.getSticky(b.sticky.id)).toMatchObject({
+        body: b.sticky.body,
+      });
+      expect(await api.listNodePositions(boardId)).toEqual(
+        expect.arrayContaining(
+          [a, b].map(({ sticky }) =>
+            expect.objectContaining({ stickyId: sticky.id, x: 10, y: 20 }),
+          ),
+        ),
+      );
+      expect(await api.listAiBranches(boardId)).toContainEqual(
+        expect.objectContaining({ id: branch.branch.id }),
+      );
+    }
+
+    await verifyUndo();
+    for (const label of removedLabels) {
+      expect(history().future[0]?.label).toBe(label);
+      await replay("redo");
+    }
+    expect(labels()).toEqual(["earlier", ...removedLabels]);
+    expect(history().future).toEqual([]);
+    expect(await api.getSticky(a.sticky.id)).toBeUndefined();
+    expect(await api.getSticky(b.sticky.id)).toBeUndefined();
+    expect(await api.listFrames(boardId)).toEqual([]);
+    expect(await api.listUserEdges(boardId)).toEqual([]);
+    await verifyUndo();
+  },
+);
+
+it("replays edge creation with the labels saved before undo", async () => {
+  const { id: boardId } = await api.createBoard(projectId, "Labeled edge");
+  const a = await sticky(boardId, "From");
+  const b = await sticky(boardId, "To");
+  const source = `sticky:${a.sticky.id}`;
+  const target = `sticky:${b.sticky.id}`;
+  await mountBoard(boardId, [source, target]);
+  await act(async () =>
+    flow.onConnect!({ source, target, sourceHandle: null, targetHandle: null }),
+  );
+  const [edge] = await api.listUserEdges(boardId);
+  const save = flow.edges!.find((e) => e.id === `user:${edge.id}`)!.data!
+    .onLabelSave as (
+    field: "forwardLabel" | "backwardLabel",
+    label: string,
+  ) => Promise<void>;
+  await act(async () => {
+    await save("forwardLabel", "Saved forward");
+    await save("backwardLabel", "Saved backward");
+  });
+  await replay("undo");
+  expect(await api.listUserEdges(boardId)).toEqual([]);
+  await replay("redo");
+  expect(await api.listUserEdges(boardId)).toEqual([
+    expect.objectContaining({
+      id: edge.id,
+      forwardLabel: "Saved forward",
+      backwardLabel: "Saved backward",
+    }),
+  ]);
+});

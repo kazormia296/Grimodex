@@ -1204,6 +1204,7 @@ export function MapCanvas() {
       };
       // Track upsertNodePosition's possibly-new ids for redo
       const liveSnippetIds = capturedSnippetPositions.map((s) => s.pos.id);
+      let liveEdgeIds: string[] = [];
       const totalCount =
         cap.edges.length + cap.snippets.length + cap.frames.length;
       useGlobalHistoryStore.getState().push({
@@ -1217,23 +1218,6 @@ export function MapCanvas() {
                 : t("map.menu.removeFromBoard")
             : t("map.history.multiDelete"),
         async undo() {
-          for (const e of cap.edges) {
-            await createUserEdge({
-              id: e.id,
-              boardId: e.boardId,
-              fromPositionId: e.fromPositionId,
-              toPositionId: e.toPositionId,
-              forwardLabel: e.forwardLabel ?? undefined,
-              backwardLabel: e.backwardLabel ?? undefined,
-              style: e.style,
-              color: e.color,
-              direction: e.direction,
-            });
-          }
-          if (cap.edges.length > 0) {
-            setUserEdges((prev) => [...prev, ...cap.edges]);
-          }
-
           const restored: MapNodePositionRecord[] = [];
           for (let i = 0; i < cap.snippets.length; i++) {
             const { nodeId, pos } = cap.snippets[i];
@@ -1265,15 +1249,38 @@ export function MapCanvas() {
           if (restoredFrames.length > 0) {
             setFrames((prev) => [...prev, ...restoredFrames]);
           }
+
+          if (cap.edges.length === 0) return;
+          const positionIds = new Set(
+            (await listNodePositions(boardId)).map((p) => p.id),
+          );
+          const restoredEdges: MapEdge[] = [];
+          for (const edge of cap.edges) {
+            if (
+              positionIds.has(edge.fromPositionId) &&
+              positionIds.has(edge.toPositionId)
+            ) {
+              restoredEdges.push(await createUserEdge(edge));
+            }
+          }
+          liveEdgeIds = restoredEdges.map((edge) => edge.id);
+          if (restoredEdges.length > 0) {
+            setUserEdges((prev) => [...prev, ...restoredEdges]);
+          }
+          const missing = cap.edges.length - restoredEdges.length;
+          if (missing > 0) {
+            toast.warning(
+              t("map.toast.aiBranchConnectionsMissing", { count: missing }),
+            );
+          }
         },
         async redo() {
-          for (const e of cap.edges) {
-            await deleteUserEdge(e.id);
+          const ids = liveEdgeIds;
+          for (const id of ids) {
+            await deleteUserEdge(id);
           }
-          if (cap.edges.length > 0) {
-            setUserEdges((prev) =>
-              prev.filter((u) => !cap.edges.some((e) => e.id === u.id)),
-            );
+          if (ids.length > 0) {
+            setUserEdges((prev) => prev.filter((u) => !ids.includes(u.id)));
           }
           for (const id of liveSnippetIds) {
             await deleteNodePosition(id);
@@ -1302,6 +1309,7 @@ export function MapCanvas() {
     setFrames,
     setPositions,
     deleteEntityNodes,
+    t,
   ]);
 
   const selectAll = useCallback(() => {

@@ -1380,6 +1380,15 @@ export async function listUserEdges(boardId: string): Promise<MapEdge[]> {
   return db.select().from(mapEdges).where(eq(mapEdges.boardId, boardId));
 }
 
+export async function getUserEdge(id: string): Promise<MapEdge | undefined> {
+  const [edge] = await db
+    .select()
+    .from(mapEdges)
+    .where(eq(mapEdges.id, id))
+    .limit(1);
+  return edge;
+}
+
 export async function createUserEdge(data: {
   boardId: string;
   fromPositionId: string;
