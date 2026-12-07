@@ -86,7 +86,6 @@ fn is_sha256(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// 書込み経路の終了後に呼ぶ。台帳と証跡は同じ SQLite スナップショットから読む。
 /// 書き込みの `requestId`。入力は `electron/shared/agentToolRequestId.ts` と同じ並びで、
 /// 提供元が決める `tool_call_id` を最後に置く（DR-A3-32）。
 fn tool_request_id(tool: &str, project: &str, execution_id: &str, tool_call_id: &str) -> String {
@@ -98,6 +97,7 @@ fn tool_request_id(tool: &str, project: &str, execution_id: &str, tool_call_id: 
     )
 }
 
+/// 書込み経路の終了後に呼ぶ。台帳と証跡は同じ SQLite スナップショットから読む。
 pub fn read_tool_commit_evidence(
     db: &Database,
     owner: &str,
