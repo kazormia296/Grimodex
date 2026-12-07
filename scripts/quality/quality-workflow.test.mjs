@@ -6233,19 +6233,25 @@ test("the Iron Laws carry stable IDs used by the machine-readable manifest", asy
 // The tool manifest declares that on exactly these two tools.
 test("only the event update and delete tools declare field-authority confirmation", async () => {
   const { tools } = JSON.parse(await read("agent-tool-manifest.json"));
+  // The build ignores unknown keys, so match other spellings of the key too.
   const declared = tools
-    .filter((tool) => Object.hasOwn(tool, "confirmationResolver"))
-    .map((tool) => [
-      tool.name,
-      tool.confirmationResolver,
-      tool.requiresUserConfirmation,
-      tool.approvalMode,
-    ])
+    .flatMap((tool) =>
+      Object.keys(tool)
+        .filter((key) => /confirmation_?resolver/i.test(key))
+        .map((key) => [
+          tool.name,
+          key,
+          tool[key],
+          tool.requiresUserConfirmation,
+          tool.approvalMode,
+        ]),
+    )
     .sort(([a], [b]) => a.localeCompare(b));
 
+  const key = "confirmationResolver";
   assert.deepEqual(declared, [
-    ["delete_event", "field-authority", true, "always"],
-    ["update_event", "field-authority", false, "task-scope"],
+    ["delete_event", key, "field-authority", true, "always"],
+    ["update_event", key, "field-authority", false, "task-scope"],
   ]);
 });
 
