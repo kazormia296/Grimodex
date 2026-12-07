@@ -150,7 +150,7 @@ export function buildInitialAgentRunCheckpoint({
   return prepareAgentRunCheckpoint(checkpoint);
 }
 
-function prepareAgentRunCheckpoint(checkpoint: AgentRunCheckpointV1) {
+export function prepareAgentRunCheckpoint(checkpoint: AgentRunCheckpointV1) {
   if (
     Buffer.byteLength(JSON.stringify(checkpoint), "utf8") >
     deriveCheckpointByteCap(checkpoint.limits.tokenBudget)

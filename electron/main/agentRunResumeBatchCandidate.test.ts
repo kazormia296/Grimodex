@@ -4,6 +4,7 @@ import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
 import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
 import { ReadFailure, type Reader } from "./agentRunInterrupted.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
+import type { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
 import {
   isSameBatchCandidate,
   readBatchResumeCandidate,
@@ -58,7 +59,7 @@ function fixture() {
     capabilityState: "not_issued",
     executionState: "pending",
   };
-  const checkpoint: Candidate["checkpoint"] = {
+  const checkpoint: Parameters<typeof buildAdoptedBatchCheckpoint>[0] = {
     ...initial.checkpoint,
     phase: "batch",
     injection: { items: [], unrecorded: false },
@@ -190,7 +191,10 @@ it("台帳と応答から wire 検証を通る候補を組み立てる", async (
   const candidate = await f.candidate();
   expect(candidate).toMatchObject({
     kind: "candidate",
-    checkpoint: f.state.checkpoint,
+    adopted: {
+      ...f.state.checkpoint,
+      injection: { items: [], unrecorded: true },
+    },
     ledger: [f.ledgerEntry],
     step: f.view.checkpointStep,
     digest: sha256Hex(canonicalJson(f.state.checkpoint)),
@@ -198,7 +202,8 @@ it("台帳と応答から wire 検証を通る候補を組み立てる", async (
     strippedToolCallIds: [],
   });
   if (candidate.kind !== "candidate") throw new Error("expected candidate");
-  const { origin, turn } = candidate.checkpoint;
+  expect(candidate).not.toHaveProperty("checkpoint");
+  const { origin, turn } = candidate.adopted;
   expect(
     isAgentRunResumeResponse("agent_run_resume", {
       status: "claimed",
@@ -254,6 +259,10 @@ it("承認の却下を読み、要求の固定文で結果を組み立てる", a
   await expect(f.candidate()).resolves.toMatchObject({
     kind: "candidate",
     batch: { turns: [{ results: [{ summary: request.fixedTexts.rejected }] }] },
+    adopted: {
+      phase: "batch",
+      conversation: [{ results: [{ summary: request.fixedTexts.rejected }] }],
+    },
   });
   f.expectReads(2, 0, 1);
 });
@@ -416,6 +425,35 @@ it("checkpoint 枠を超える batch に台帳の byte 枠を加える", async (
   );
 });
 
+it("batch が収まっても固定結果を加えた checkpoint が上限を超えれば止める", async () => {
+  const f = fixture();
+  const { checkpoint } = f.state;
+  const response = checkpoint.conversation[0];
+  const cap = deriveCheckpointByteCap(checkpoint.limits.tokenBudget);
+  response.text += "x".repeat(
+    cap - Buffer.byteLength(JSON.stringify(checkpoint)),
+  );
+  f.state.ledger[0] = { ...f.ledgerEntry, name: "update_foreshadow" };
+  f.backend.agentRunReadInteractions.mockResolvedValueOnce(
+    JSON.stringify([
+      {
+        interactionId: "approval",
+        toolCallId: f.ledgerEntry.toolCallId,
+        kind: "approval",
+        status: "resolved",
+        resolution: "rejected",
+        version: 1,
+      },
+    ]),
+  );
+  await expect(f.candidate()).resolves.toEqual({
+    kind: "stop",
+    reason: "invalid_adopted_checkpoint",
+    markHidden: false,
+  });
+  f.expectReads(2, 0, 1);
+});
+
 it.each<[string, (candidate: Candidate) => Partial<Candidate>, boolean]>([
   ["同じ値", () => ({}), true],
   [
@@ -434,6 +472,16 @@ it.each<[string, (candidate: Candidate) => Partial<Candidate>, boolean]>([
   ["step", ({ step }) => ({ step: step + 1 }), false],
   ["digest", () => ({ digest: "different" }), false],
   ["batch", ({ batch }) => ({ batch: { ...batch, turns: [] } }), false],
+  [
+    "adopted",
+    ({ adopted }) => ({ adopted: { ...adopted, injection: undefined } }),
+    false,
+  ],
+  [
+    "adopted の欄順",
+    ({ adopted: { v, ...rest } }) => ({ adopted: { ...rest, v } }),
+    true,
+  ],
   [
     "ledger",
     ({ ledger }) => ({ ledger: [{ ...ledger[0], model: "other" }] }),
