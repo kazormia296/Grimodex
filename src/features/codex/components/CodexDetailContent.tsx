@@ -254,6 +254,8 @@ export function CodexDetailContent({
   const queuedWritesRef = useRef(0);
   const editGenerationRef = useRef(0);
   const pendingStructuralPatchRef = useRef<Parameters<typeof update>[1]>({});
+  /** 最後に求めたタグの一覧。列で待った保存も、自分の古い値でなくこれを送る。 */
+  const latestTagsCacheRef = useRef<string | null>(null);
   const previousEntryIdRef = useRef(entry.id);
   const editorInstanceIdRef = useRef(createEditorInstanceId("codex-mini"));
   const documentKey = useMemo<DetailDraftSource>(
@@ -542,6 +544,7 @@ export function CodexDetailContent({
         ...pendingStructuralPatchRef.current,
         ...patch,
       };
+      if (patch.tagsCache != null) latestTagsCacheRef.current = patch.tagsCache;
       markDirty();
       // 本文を運ぶ保存だけが、保存前の版を渡さない。名前の保存も本文を運ばないので渡し、
       // その版を持つ未保存の中央は版だけを引き継ぐ。引き継がないと、名前の確定の直後から
@@ -550,6 +553,10 @@ export function CodexDetailContent({
       // 波及が詳細欄の未保存の本文を上書きする、という並びは成り立たない。
       const writesBody = patch.content !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {
+        // 列で待つ間にタグが変わったら、古い集合ではなく最後の集合を送る。
+        if (patch.tagsCache !== undefined) {
+          patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
+        }
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
           draftBase.wrote(patch);
@@ -868,6 +875,9 @@ export function CodexDetailContent({
     const pendingStructuralPatch = {
       ...pendingStructuralPatchRef.current,
     };
+    // タグは関連の保存が tags_cache まで書いている。保存待ちに残った一覧は送り直さない。
+    delete pendingStructuralPatch.tagsCache;
+    pendingStructuralPatchRef.current = { ...pendingStructuralPatch };
     if (Object.keys(pendingStructuralPatch).length > 0) {
       const outcome = await persistStructuralPatch(pendingStructuralPatch);
       if (!outcome.persisted) {
@@ -1317,10 +1327,12 @@ export function CodexDetailContent({
         }}
         onAliasesChange={(a) => void handleAliasesChange(a)}
         onOpenReadings={() => handleTabChange("tracking")}
-        onTagsChange={(tags) => {
+        onTagsChange={(tags, meta) => {
           // アルファベット順に揃えてリストとの表示順を一致させる
           const sorted = [...tags].sort((a, b) => a.name.localeCompare(b.name));
           setSelectedTags(sorted);
+          // 保存前の先回りの一覧は手元の古い集合なので、書かない。
+          if (meta?.saved === false) return;
           // tagsCache をストアに同期（{name,color}[] 形式）
           void persistStructuralPatch({
             tagsCache: JSON.stringify(

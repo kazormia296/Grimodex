@@ -48,10 +48,7 @@ import {
 } from "@/features/editor/sceneContentStore";
 import { TagSelector } from "@/features/codex/components/TagSelector";
 import { TagsChip } from "@/features/codex/components/TagsChip";
-import {
-  listSnippetEntryTags,
-  setSnippetEntryTags,
-} from "@/features/codex/tagApi";
+import { listSnippetEntryTags } from "@/features/codex/tagApi";
 import type { CodexTag } from "@/features/codex/tagApi";
 import { useFitsInline } from "@/hooks/useFitsInline";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
@@ -1030,14 +1027,15 @@ export function SnippetDetailContent({
               />
               {tagsFit.fits ? (
                 <TagSelector
+                  entityKind="snippet"
                   entryId={snippet.id}
                   entryType="snippet"
                   selectedTags={selectedTags}
                   onTagsChange={setSelectedTags}
-                  persistTags={setSnippetEntryTags}
                 />
               ) : (
                 <TagsChip
+                  entityKind="snippet"
                   entryId={snippet.id}
                   entryType="snippet"
                   selectedTags={selectedTags}
