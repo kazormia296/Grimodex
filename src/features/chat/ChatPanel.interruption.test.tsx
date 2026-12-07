@@ -101,6 +101,7 @@ const found: AgentRunInterruptedStatus = {
   runStatus: "interrupted",
   phase: "resumable",
   resumable: true,
+  resumeKind: "before_response",
   contentAvailable: true,
   savedPendingDiscard: false,
   userMessageComplete: true,
@@ -401,6 +402,7 @@ it.each([
                 : "interrupted",
             contentAvailable: phase === "resumable",
             resumable: phase === "resumable",
+            resumeKind: phase === "resumable" ? "before_response" : null,
             savedPendingDiscard: phase === "saved_pending_discard",
             reason:
               phase === "blocked"
@@ -523,6 +525,7 @@ it("二度押ししても同じ会話・回・版を一度だけ再開し、送�
       version: 3,
       phase: "interrupted_during_save",
       resumable: false,
+      resumeKind: null,
     }),
   );
   expect(band).toHaveAttribute("aria-busy", "false");
@@ -756,6 +759,7 @@ it("回収待ちは状態を受け取っても帯を表示しない", async () =
           phase: "waiting_for_recovery",
           runStatus: "running",
           resumable: false,
+          resumeKind: null,
           contentAvailable: false,
           reason: { kind: "fixed", code: "waiting_for_recovery" },
         }
@@ -864,6 +868,7 @@ it.each(["会話", "workspace の再オープン"] as const)(
         ...found,
         phase: "interrupted_during_save",
         resumable: false,
+        resumeKind: null,
       });
     });
     expect(await region()).toHaveTextContent("返答の保存中に止まりました。");
@@ -973,6 +978,7 @@ it.each([
               ...found,
               phase: "interrupted_during_save",
               resumable: false,
+              resumeKind: null,
             })
         : Promise.resolve(otherIpcResponse(command)),
     );
@@ -1057,6 +1063,7 @@ const replayRun: AgentRunInterruptedStatus = {
   contentAvailable: true,
   userMessageComplete: false,
   resumable: false,
+  resumeKind: null,
 };
 const replayUser = {
   ...requestContent.userMessage,
