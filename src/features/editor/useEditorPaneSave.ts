@@ -85,6 +85,7 @@ import type { EditorInstanceId } from "./document/documentKey";
 import type { LoadedEditorBinding } from "./document/types";
 import type { SplitLineage } from "./document/splitLineage";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
+import { isHandedOffFrom } from "./sceneBodySaveRetry";
 
 export interface DeferredPeerPersist {
   binding: LoadedEditorBinding;
@@ -272,16 +273,15 @@ export function useEditorPaneSave({
         // the new baseVersion on the coalesced follow-up save.
         committed = mutationGate.commitSave(snapshot, result.binding);
         if (result.sceneBodyBaseline) {
-          // 保存の途中で版だけが引き継がれると束ねが差し替わり、commitSave は確定しない。
-          // やり直しで書いた版が画面の版より新しければ進める（古ければ何もしない）。
-          mutationGate.advancePeerSave(result.binding);
-          // 土台は、保存の開始から変わらないか、版だけ引き継がれて古い時に置き換える。
-          // 本文が差し替わって捨てられた土台（null）は戻さない。
           const baseline = sceneBodyBaselineRef.current;
+          const handedOff = isHandedOffFrom(baseline, baselineAtStart);
+          // 保存の途中の版の引き継ぎは束ねを差し替えるので、commitSave は確定しない。
+          // その時だけ書いた版へ進める。読み直しで差し替わった束ねは進めない（画面の
+          // 本文が古いまま版だけ新しくなり、次の保存が書いた分を消す）。
+          if (handedOff) mutationGate.advancePeerSave(result.binding);
           if (
             mutationGate.captureSave()?.binding === result.binding &&
-            (baseline === baselineAtStart ||
-              (baseline && baseline.version < result.sceneBodyBaseline.version))
+            (baseline === baselineAtStart || handedOff)
           ) {
             sceneBodyBaselineRef.current = result.sceneBodyBaseline;
           }

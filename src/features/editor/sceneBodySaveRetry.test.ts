@@ -5,6 +5,8 @@ import {
   type SaveSceneBodyBundlePayload,
 } from "./sceneBodyBundleApi";
 import {
+  handOffBaseline,
+  isHandedOffFrom,
   saveSceneBodyBundleWithRetry,
   type SceneBodyBaseline,
 } from "./sceneBodySaveRetry";
@@ -188,5 +190,22 @@ describe("saveSceneBodyBundleWithRetry", () => {
     ).rejects.toBe(transportError);
     expect(read).not.toHaveBeenCalled();
     expect(save).toHaveBeenCalledOnce();
+  });
+});
+
+describe("handed-off baselines", () => {
+  const start = { version: 1, contentJson: "c", unplacedBeatsDoc: "[]" };
+
+  it("recognizes only baselines advanced by handoffs from the start", () => {
+    const once = handOffBaseline(start, 2, "[1]");
+    const twice = handOffBaseline(once, 3, "[2]");
+    expect(once).toMatchObject({ version: 2, contentJson: "c" });
+    expect(isHandedOffFrom(once, start)).toBe(true);
+    expect(isHandedOffFrom(twice, start)).toBe(true);
+    // 開始のままの土台、読み直しで置き直した土台、捨てた土台は含まない。
+    expect(isHandedOffFrom(start, start)).toBe(false);
+    expect(isHandedOffFrom({ ...start, version: 9 }, start)).toBe(false);
+    expect(isHandedOffFrom(null, start)).toBe(false);
+    expect(isHandedOffFrom(once, null)).toBe(false);
   });
 });

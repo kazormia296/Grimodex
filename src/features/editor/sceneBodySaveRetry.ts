@@ -22,6 +22,32 @@ export interface SceneBodyBaseline {
   version: number;
   contentJson: string;
   unplacedBeatsDoc: string;
+  /** 版だけの引き継ぎで作った土台の、引き継ぎ前の土台。 */
+  handoffFrom?: SceneBodyBaseline;
+}
+
+/** 本文を変えない書込みの版の引き継ぎで、土台の版とビートの列を進める。 */
+export function handOffBaseline(
+  baseline: SceneBodyBaseline,
+  version: number,
+  unplacedBeatsDoc: string,
+): SceneBodyBaseline {
+  return { ...baseline, version, unplacedBeatsDoc, handoffFrom: baseline };
+}
+
+/**
+ * `current` が `start` から版の引き継ぎだけで進んだ土台か。読み直しや本文の差し替えで
+ * 置き直された土台は、版が古くても含まない。
+ */
+export function isHandedOffFrom(
+  current: SceneBodyBaseline | null,
+  start: SceneBodyBaseline | null,
+): boolean {
+  if (!start) return false;
+  for (let at = current?.handoffFrom; at; at = at.handoffFrom) {
+    if (at === start) return true;
+  }
+  return false;
 }
 
 export async function saveSceneBodyBundleWithRetry(

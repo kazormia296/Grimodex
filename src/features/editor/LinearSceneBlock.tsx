@@ -33,7 +33,11 @@ import {
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getSceneVersion, loadSceneFull } from "@/features/tree/api";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
-import type { SceneBodyBaseline } from "./sceneBodySaveRetry";
+import {
+  handOffBaseline,
+  isHandedOffFrom,
+  type SceneBodyBaseline,
+} from "./sceneBodySaveRetry";
 import {
   applyPendingForeshadowRefresh,
   applyPendingForeshadowRefreshForFlush,
@@ -463,13 +467,13 @@ function MountedSceneBlock({
       }
       if (persisted?.contentVersion !== undefined) {
         sceneVersionRef.current = persisted.contentVersion;
-        // 保存の途中で版だけが引き継がれた土台（古い版）も置き換える。
+        // 土台は、保存の開始から変わらないか、版の引き継ぎだけで進んだ時に置き換える。
         const baseline = sceneBodyBaselineRef.current;
         if (
           !isFileBacked &&
           treeNodeType === "scene" &&
           (baseline === baselineAtStart ||
-            (baseline && baseline.version < persisted.contentVersion))
+            isHandedOffFrom(baseline, baselineAtStart))
         ) {
           sceneBodyBaselineRef.current = {
             version: persisted.contentVersion,
@@ -769,11 +773,11 @@ function MountedSceneBlock({
         setCharCount(count);
         useTreeStore.getState().setCharCount(sceneId, count);
       } else if (sceneBodyBaselineRef.current?.version === from) {
-        sceneBodyBaselineRef.current = {
-          ...sceneBodyBaselineRef.current,
-          version: to,
+        sceneBodyBaselineRef.current = handOffBaseline(
+          sceneBodyBaselineRef.current,
+          to,
           unplacedBeatsDoc,
-        };
+        );
       }
       sceneVersionRef.current = to;
     });

@@ -1,7 +1,7 @@
 import { useEffect, type RefObject } from "react";
 import { onSceneVersionHandoff } from "./sceneVersionHandoff";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
-import type { SceneBodyBaseline } from "./sceneBodySaveRetry";
+import { handOffBaseline, type SceneBodyBaseline } from "./sceneBodySaveRetry";
 
 const holds = new Set<{ sceneId: string; active: () => boolean }>();
 
@@ -48,11 +48,11 @@ export function useEditorPaneSceneVersionHandoff(
       });
       const baseline = sceneBodyBaselineRef.current;
       if (advanced && baseline?.version === from) {
-        sceneBodyBaselineRef.current = {
-          ...baseline,
-          version: to,
+        sceneBodyBaselineRef.current = handOffBaseline(
+          baseline,
+          to,
           unplacedBeatsDoc,
-        };
+        );
       }
     });
   }, [mutationGate, sceneBodyBaselineRef, sceneId]);
