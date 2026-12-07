@@ -4,7 +4,7 @@ import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { PhaseDialog } from "./PhaseDialog";
 
 const mockCreatePhase = vi.fn().mockResolvedValue(undefined);
-const mockUpdatePhase = vi.fn().mockResolvedValue(undefined);
+const mockUpdatePhase = vi.fn().mockResolvedValue({});
 
 const mockPhaseState = {
   createPhase: mockCreatePhase,
@@ -174,17 +174,15 @@ describe("PhaseDialog: AI 露出設定が主役化されている", () => {
 
     const save = screen.getByRole("button", { name: /保存|Save/ });
     expect(save).not.toBeDisabled();
+    fireEvent.change(screen.getByDisplayValue("詳細のみ"), {
+      target: { value: "詳細だけ" },
+    });
     fireEvent.click(save);
 
     await waitFor(() => {
-      expect(mockUpdatePhase).toHaveBeenCalledWith(
-        "phase-1",
-        expect.objectContaining({
-          label: "詳細のみ",
-          anchorNodeId: "scene-1",
-          contextModeOverride: null,
-        }),
-      );
+      expect(mockUpdatePhase).toHaveBeenCalledWith("phase-1", {
+        label: "詳細だけ",
+      });
     });
   });
 
@@ -307,18 +305,16 @@ describe("PhaseDialog: 起点の場面を失った Phase の編集（DR-MP4-46�
   });
 
   it("起点が今も選べる Phase は今までどおり（初期値のまま保存でき、理由は出ない）", async () => {
-    renderDialog({ phase: { ...orphan, anchorNodeId: "scene-1" } });
+    const onClose = vi.fn();
+    renderDialog({ phase: { ...orphan, anchorNodeId: "scene-1" }, onClose });
     expect(anchorSelect().value).toBe("scene-1");
     expect(
       screen.queryByTestId("phase-dialog-anchor-missing"),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
-    await waitFor(() => {
-      expect(mockUpdatePhase).toHaveBeenCalledWith(
-        "p-orphan",
-        expect.objectContaining({ anchorNodeId: "scene-1" }),
-      );
-    });
+    // 何も変えていないので、書かずに閉じる。
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(mockUpdatePhase).not.toHaveBeenCalled();
   });
 
   it("tree の nodes がまだ空のあいだは、起点が無いとは判断せず、保存済みの起点を初期値のままにする", () => {
@@ -400,12 +396,13 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
     mockPhaseState.phasesByEntry = {};
   });
 
+  const onClose = vi.fn();
   const open = (over: Partial<typeof phase> = {}) =>
     render(
       <PhaseDialog
         entryId="entry-1"
         phase={{ ...phase, ...over }}
-        onClose={() => {}}
+        onClose={onClose}
         resolveCurrentContent={() => "seed"}
       />,
     );
@@ -420,7 +417,11 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
 
   it("本文と概要に触れなければ、どちらも送らない", async () => {
     open();
+    fireEvent.change(screen.getByDisplayValue("P"), {
+      target: { value: "renamed" },
+    });
     const sent = await save();
+    expect(Object.keys(sent)).toEqual(["label"]);
     expect(sent).not.toHaveProperty("summaryOverride");
     expect(sent).not.toHaveProperty("contentOverride");
   });
@@ -456,6 +457,9 @@ describe("PhaseDialog: 開いている間に保存された文を戻さない", 
       "entry-1": [{ ...phase, contentOverride: "typed elsewhere" }],
     };
     toggle(1);
-    expect(await save()).not.toHaveProperty("contentOverride");
+    // ほかに変えた項目は無いので、書かずに閉じる。
+    fireEvent.click(screen.getByRole("button", { name: /保存|Save/ }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(mockUpdatePhase).not.toHaveBeenCalled();
   });
 });

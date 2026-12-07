@@ -487,6 +487,33 @@ describe("DetailsSection", () => {
       expect(mockUpsert).not.toHaveBeenCalled();
     });
 
+    it("打っていない上書きの欄は Undo などの変更に追従し、離れても書き戻さない", async () => {
+      mockListDefs.mockResolvedValue([textDef()]);
+      mockListValues.mockResolvedValue([baseValue()]);
+      const override = (value: string) => ({
+        ph1: [{ phaseId: "ph1", definitionId: "def-1", value }],
+      });
+      phaseStoreState.detailOverrides = override("真祖");
+      const view = render(
+        <DetailsSection entry={mockEntry} activePhase={PHASE} />,
+      );
+      const input = (await screen.findByTestId(
+        "detail-field-override-input-def-1",
+      )) as HTMLInputElement;
+
+      phaseStoreState.detailOverrides = override("吸血鬼");
+      view.rerender(<DetailsSection entry={mockEntry} activePhase={PHASE} />);
+      expect(input.value).toBe("吸血鬼");
+      fireEvent.blur(input);
+      expect(mockUpsertOverride).not.toHaveBeenCalled();
+
+      // 打っている途中の文字は、追従で消さない。
+      fireEvent.change(input, { target: { value: "打ちかけ" } });
+      phaseStoreState.detailOverrides = override("別の値");
+      view.rerender(<DetailsSection entry={mockEntry} activePhase={PHASE} />);
+      expect(input.value).toBe("打ちかけ");
+    });
+
     it("removes a phase override and reverts to the base editor", async () => {
       const user = userEvent.setup();
       mockListDefs.mockResolvedValue([textDef()]);
