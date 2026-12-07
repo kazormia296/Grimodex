@@ -73,11 +73,24 @@ export function useAgentApprovalCard(
     async (session: Session) => {
       const ticket = ++session.reads;
       const stale = () => session.disposed || ticket !== session.reads;
-      // 表示した後の読み直しの失敗では、出ている内容を変えない。
-      const failed = () =>
+      // 表示した後の読み直しの失敗では、出ている内容を変えない。ただし回答が
+      // 届いたかを確かめている時は、回答待ちの表示を残せないので読み込めないにする。
+      const failed = () => {
+        const unconfirmed = session.unconfirmed;
+        if (unconfirmed) setSending(false);
         setView((previous) =>
-          previous.kind === "loading" ? { kind: "loadFailed" } : previous,
+          previous.kind === "loading" ||
+          (unconfirmed && previous.kind === "awaiting")
+            ? { kind: "loadFailed" }
+            : previous,
         );
+      };
+      const confirmed = () => {
+        if (!session.unconfirmed) return false;
+        session.unconfirmed = false;
+        setSending(false);
+        return true;
+      };
       let result: AgentApprovalGetResult;
       try {
         result = await api.get({ projectId, interactionId });
@@ -90,10 +103,7 @@ export function useAgentApprovalCard(
         if (session.locked) return;
         if (result.interactionId !== interactionId) return failed();
         // 回答待ちのままと読めて初めて、送れなかったと伝えて送り直しを許す。
-        if (session.unconfirmed) {
-          session.unconfirmed = false;
-          setSendFailed(true);
-        }
+        if (confirmed()) setSendFailed(true);
         setView({
           kind: "awaiting",
           card: result.card,
@@ -101,7 +111,7 @@ export function useAgentApprovalCard(
         });
         return;
       }
-      session.unconfirmed = false;
+      confirmed();
       // 停止の取り消しと、main が覚えていない場合は何も出さない。
       if (result.kind !== "closed" || result.state === "cancelled") {
         setView({ kind: "gone" });
@@ -186,13 +196,13 @@ export function useAgentApprovalCard(
         void read(session);
       } catch {
         if (session.disposed) return;
-        // main が受けたかは分からない。状態を読むまで、ボタンも結果も出さない。
+        // main が受けたかは分からない。状態を読むまでボタンを戻さず、送れ
+        // なかったとも言わない。出ている内容と期限の読み直しは残す。
         session.unconfirmed = true;
-        setView({ kind: "loading" });
         void read(session);
       } finally {
         session.sending = false;
-        if (!session.disposed) setSending(false);
+        if (!session.disposed && !session.unconfirmed) setSending(false);
       }
     },
     [api, projectId, interactionId, read],

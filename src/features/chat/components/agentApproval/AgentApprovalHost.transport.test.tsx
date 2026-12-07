@@ -69,6 +69,10 @@ function installMain() {
     staleRead: false,
     /** 立てている間、読みの返答を止める。 */
     held: null as Promise<void> | null,
+    /** 立てている間、回答の返答を止める。 */
+    heldAnswer: null as Promise<void> | null,
+    /** main の changed の通知。 */
+    changed: () => undefined as void,
     /** 回答が main に届かない。 */
     answerDown: false,
     /** main は回答を受けるが、返答が画面に届かない。 */
@@ -88,6 +92,7 @@ function installMain() {
       return { ok: true, value };
     }
     main.answerCalls += 1;
+    await main.heldAnswer;
     if (main.answerDown) return FAILED;
     const accepted = main.taken.length === 0;
     if (accepted) main.taken.push(request.decision ?? "");
@@ -96,7 +101,14 @@ function installMain() {
   };
   Object.defineProperty(window, "grimodex", {
     configurable: true,
-    value: { shell: "electron", invoke, listen: () => () => undefined },
+    value: {
+      shell: "electron",
+      invoke,
+      listen: (_channel: string, listener: (payload: unknown) => void) => {
+        main.changed = () => listener({ projectId: "p1", interactionId: "i1" });
+        return () => undefined;
+      },
+    },
   });
   return main;
 }
@@ -117,6 +129,14 @@ async function press(name: string) {
 }
 
 const button = (name: string) => screen.queryByRole("button", { name });
+
+function gate() {
+  let open = () => undefined as void;
+  const closed = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  return { closed, open: () => open() };
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -168,18 +188,16 @@ describe("AgentApprovalHost の内部通信の失敗", () => {
   it("offers no press and no failure notice until it has read the state", async () => {
     const main = installMain();
     await mount();
-    let release = () => undefined as void;
-    main.held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const read = gate();
+    main.held = read.closed;
     main.replyLost = true;
     await press(`${K}.approve`);
 
-    expect(screen.getByRole("status")).toHaveTextContent(`${K}.loading`);
+    expect(button(`${K}.approve`)).toBeDisabled();
+    expect(button(`${K}.reject`)).toBeDisabled();
     expect(screen.queryByText(`${K}.sendFailed`)).toBeNull();
-    expect(screen.queryAllByRole("button")).toEqual([]);
 
-    release();
+    read.open();
     await advance(0);
     expect(main.taken).toEqual(["approved"]);
     expect(main.answerCalls).toBe(1);
@@ -251,6 +269,39 @@ describe("AgentApprovalHost の内部通信の失敗", () => {
     main.settling = false;
     await advance(5_000);
     expect(screen.getByText(`${K}.approved`)).toBeTruthy();
+  });
+
+  it("still reads after the expiry while the confirming read hangs", async () => {
+    const main = installMain();
+    await mount();
+    main.held = gate().closed;
+    main.replyLost = true;
+    await press(`${K}.approve`);
+    expect(main.getCalls).toBe(2);
+
+    main.held = null;
+    await advance(EXPIRES_IN_MS + 2_000);
+    expect(main.getCalls).toBe(3);
+    expect(screen.getByText(`${K}.approved`)).toBeTruthy();
+  });
+
+  it("keeps an outcome that a notice showed before the answer failed", async () => {
+    const main = installMain();
+    await mount();
+    const reply = gate();
+    main.heldAnswer = reply.closed;
+    await press(`${K}.approve`);
+    main.taken.push("approved");
+    act(() => main.changed());
+    await advance(0);
+    expect(screen.getByText(`${K}.approved`)).toBeTruthy();
+
+    main.answerDown = true;
+    main.getDown = true;
+    reply.open();
+    await advance(0);
+    expect(screen.getByText(`${K}.approved`)).toBeTruthy();
+    expect(screen.queryByText(`${K}.loadFailed`)).toBeNull();
   });
 
   it("does not retry by itself while main keeps failing", async () => {
