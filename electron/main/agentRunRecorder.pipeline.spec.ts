@@ -1882,6 +1882,32 @@ describe("AgentRun recorder against the real Native addon", () => {
         ok: false,
         reason: "injection_unrecorded",
       });
+
+      // 続きの応答も同じ回に記録でき、その後の中断は読み直しで止まる。
+      await expect(
+        recorder.recordResponse({
+          ...resumeTurn,
+          executionId: "execution-after-resume",
+          chatMessageId: resumeTurn.assistantMessageId,
+          model: resumeTurn.modelId,
+          toolUses: [
+            { id: "next", name: "get_scene", input: { sceneId: "s" } },
+          ],
+        }),
+      ).resolves.toBe("recorded");
+      expect(
+        (await readState()).checkpoint.conversation.map(
+          ({ executionId }) => executionId,
+        ),
+      ).toEqual([call.executionId, "execution-after-resume"]);
+      expect(
+        await recorder.interruptSender(resumeTurn.senderId, "renderer_lost"),
+      ).toEqual([]);
+      await expect(readCandidate()).resolves.toEqual({
+        kind: "stop",
+        reason: "records_incomplete",
+        markHidden: false,
+      });
     },
   );
 
