@@ -14,10 +14,8 @@ import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { blankIfEmptyDoc } from "@/features/editor/document/blankIfEmptyDoc";
-import {
-  previousSceneSave,
-  workspaceSwitchSettled,
-} from "@/features/editor/document/previousSceneSave";
+import { previousSceneSave } from "@/features/editor/document/previousSceneSave";
+import { waitForAuthorityBlockingLifecycleIdle } from "@/application/lifecycle/quiescenceLease";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -1127,9 +1125,10 @@ function MountedSceneBlock({
           await previous;
           if (cancelled) return;
         }
-        // 待った読込みは、切替の最中にずれ込むことがある（上限の後の読み直しを含む）。
+        // 待った読込みは、作品や workspace の切替の最中にずれ込むことがある（上限の後の
+        // 読み直しを含む）。切替中の読込みは拒まれ、切替が中断しても読み直さないので待つ。
         if (previous || saveFinishedNonce > 0) {
-          await workspaceSwitchSettled(abandoned.signal);
+          await waitForAuthorityBlockingLifecycleIdle(abandoned.signal);
           if (cancelled) return;
         }
         finishExternalUpdate = beginApplyingExternalUpdate();
