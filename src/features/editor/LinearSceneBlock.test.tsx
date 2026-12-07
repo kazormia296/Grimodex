@@ -2070,6 +2070,35 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
     },
   );
 
+  it("linear の AI 差分が保留中の場面は、自動反映を始めない", async () => {
+    const { autoApplyProseProposal } =
+      await import("@/features/agent-writes/autoApplyProse");
+    const { unmount } = await renderLoaded();
+    const before = { content: db.content, version: db.version };
+    // linear の editor は文書の登録が無いので、差分の持ち主の key は null になる。
+    act(() => {
+      useInlineAiStore.setState({
+        status: "diffShown",
+        activeEditor: lastEditor(),
+        activeDocumentKey: null,
+      });
+    });
+    await act(async () => {
+      expect(
+        await autoApplyProseProposal({
+          stagingId: "stage-linear-diff",
+          sceneId: SCENE_ID,
+          mode: "append",
+          text: "反映1",
+          baseVersion: before.version,
+        }),
+      ).toEqual({ applied: false, reason: "inline-ai-pending" });
+    });
+    expect(db).toMatchObject(before);
+    act(() => useInlineAiStore.getState().reset());
+    unmount();
+  });
+
   it("保留中の AI 差分を差し替えず、破棄後に本文を引き継ぐ", async () => {
     const { unmount } = await renderLoaded();
     const editor = lastEditor();

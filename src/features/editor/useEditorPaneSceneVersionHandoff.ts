@@ -196,7 +196,7 @@ export function subscribeSceneBodyHandoff(
     }
   };
 
-  const unsubscribe = onSceneVersionHandoff(sceneId, receive);
+  const unsubscribe = onSceneVersionHandoff(sceneId, receive, readTarget);
   return () => {
     unsubscribe();
     cancelRetry?.();

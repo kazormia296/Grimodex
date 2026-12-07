@@ -4,6 +4,7 @@
  * 拒まれ続ける。
  */
 import { toInlineBeats } from "@/features/editor/beat/inlineBeatContent";
+import type { Editor } from "@tiptap/core";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 
@@ -21,15 +22,28 @@ export interface SceneVersionHandoff {
 }
 
 type Receiver = (handoff: SceneVersionHandoff) => void;
+type BodyReader = () => {
+  editor: Editor;
+  version: number;
+  dirty: boolean;
+} | null;
 
-const receivers = new Map<string, Set<Receiver>>();
+const receivers = new Map<string, Map<Receiver, BodyReader | undefined>>();
+
+export function readOpenSceneBodies(sceneId: string) {
+  return [...(receivers.get(sceneId)?.values() ?? [])].flatMap((read) => {
+    const body = read?.();
+    return body && !body.editor.isDestroyed ? [body] : [];
+  });
+}
 
 export function onSceneVersionHandoff(
   sceneId: string,
   receiver: Receiver,
+  readBody?: BodyReader,
 ): () => void {
-  const members = receivers.get(sceneId) ?? new Set<Receiver>();
-  members.add(receiver);
+  const members = receivers.get(sceneId) ?? new Map();
+  members.set(receiver, readBody);
   receivers.set(sceneId, members);
   return () => {
     members.delete(receiver);
@@ -51,7 +65,8 @@ export function handOffSceneVersion(
   ) {
     return;
   }
-  for (const receiver of receivers.get(sceneId) ?? []) receiver(handoff);
+  for (const receiver of receivers.get(sceneId)?.keys() ?? [])
+    receiver(handoff);
 }
 
 export function hasWrittenBeats(sceneId: string, doc: string): boolean {

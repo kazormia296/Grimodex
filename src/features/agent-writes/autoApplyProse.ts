@@ -5,7 +5,10 @@ import { getEditorExtensions } from "@/features/editor/extensions";
 import { loadSceneFull } from "@/features/tree/api";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
-import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
+import {
+  handOffSceneVersion,
+  readOpenSceneBodies,
+} from "@/features/editor/sceneVersionHandoff";
 import { agentAcceptProseStage } from "@/features/agent-writes/prose";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { encodeDocumentKey } from "@/features/editor/document/documentKey";
@@ -278,9 +281,13 @@ export async function autoApplyProseProposal(
     return { applied: false, reason: "authority-changed" };
   }
   const inlineAi = useInlineAiStore.getState();
+  // linear の editor は文書の登録が無いので、この場面を表示中の editor かでも見る。
   if (
     inlineAi.status !== "idle" &&
-    inlineAi.activeDocumentKey === encodeDocumentKey(documentKey)
+    (inlineAi.activeDocumentKey === encodeDocumentKey(documentKey) ||
+      readOpenSceneBodies(sceneId).some(
+        ({ editor }) => editor === inlineAi.activeEditor,
+      ))
   ) {
     return { applied: false, reason: "inline-ai-pending" };
   }
