@@ -309,6 +309,8 @@ export function CodexDetailContent({
   );
   const draft = useDetailDraftConflict(documentKey);
   const hasExternalConflict = hasSharedConflict || draft.conflicted;
+  const draftConflictKey =
+    draft.conflicted && !hasSharedConflict ? draft.draftKey : null;
   const seenExternalReloadRef = useRef({
     stateKey: documentStateKey,
     nonce: externalReloadNonce,
@@ -463,6 +465,18 @@ export function CodexDetailContent({
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
   const hasUnsavedDraftRef = useRef<() => boolean>(() => false);
+  const readChangedReadingDraft = useCallback(() => {
+    const readingDraft = readingDraftRef.current;
+    if (
+      readingDraft &&
+      detailRef.current?.contains(readingDraft.input) &&
+      readingDraft.input.value !== readingDraft.initialValue
+    ) {
+      return readingDraft;
+    }
+    readingDraftRef.current = null;
+    return null;
+  }, []);
 
   useEffect(() => {
     const seen = seenExternalReloadRef.current;
@@ -489,18 +503,6 @@ export function CodexDetailContent({
       !shared || hasExternalEditConflictForStateKey(documentStateKey);
     const initialNameDraft = nameDraftRef.current;
     const initialReadingDraft = readingDraftRef.current;
-    const readChangedReadingDraft = () => {
-      const readingDraft = readingDraftRef.current;
-      if (
-        readingDraft &&
-        detailRef.current?.contains(readingDraft.input) &&
-        readingDraft.input.value !== readingDraft.initialValue
-      ) {
-        return readingDraft;
-      }
-      readingDraftRef.current = null;
-      return null;
-    };
     const editGeneration = reloadEditGenerationRef.current;
     const compositionGeneration = readComposition().generation;
     const editedDuringReload = () => {
@@ -601,6 +603,7 @@ export function CodexDetailContent({
     draftBase,
     entry.id,
     externalReloadNonce,
+    readChangedReadingDraft,
     readComposition,
     replaceDraftFromEntry,
   ]);
@@ -1486,12 +1489,22 @@ export function CodexDetailContent({
     >
       <ExternalEditConflictBanner
         nodeId={entry.id}
-        documentKey={
-          draft.conflicted && !hasSharedConflict ? draft.draftKey : documentKey
-        }
+        documentKey={draftConflictKey ?? documentKey}
         editorInstanceId={editorInstanceIdRef.current}
         // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
         onKeepMine={async () => {
+          const savedName = savedNameRef.current;
+          const draftName = nameDraftRef.current?.value ?? savedName;
+          if (
+            draftConflictKey &&
+            !hasUnsavedDraftRef.current() &&
+            draftName === savedName &&
+            !readChangedReadingDraft()
+          ) {
+            const { bumpReloadNonce } = useExternalWriteStore.getState();
+            setIsReloading(true);
+            return bumpReloadNonce(draftConflictKey);
+          }
           await handleKeepMine();
           draft.drop();
         }}

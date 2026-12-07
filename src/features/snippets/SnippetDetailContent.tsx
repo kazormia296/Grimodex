@@ -206,6 +206,8 @@ export function SnippetDetailContent({
   );
   const draft = useDetailDraftConflict(documentKey);
   const hasExternalConflict = hasSharedConflict || draft.conflicted;
+  const draftConflictKey =
+    draft.conflicted && !hasSharedConflict ? draft.draftKey : null;
   const seenExternalReloadRef = useRef({
     stateKey: documentStateKey,
     nonce: externalReloadNonce,
@@ -1002,12 +1004,16 @@ export function SnippetDetailContent({
     >
       <ExternalEditConflictBanner
         nodeId={snippet.id}
-        documentKey={
-          draft.conflicted && !hasSharedConflict ? draft.draftKey : documentKey
-        }
+        documentKey={draftConflictKey ?? documentKey}
         editorInstanceId={editorInstanceIdRef.current}
         // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
         onKeepMine={async () => {
+          const hasDraft = titleDirtyRef.current || contentDirtyRef.current;
+          if (draftConflictKey && !hasDraft) {
+            const { bumpReloadNonce } = useExternalWriteStore.getState();
+            setIsReloading(true);
+            return bumpReloadNonce(draftConflictKey);
+          }
           await handleKeepMine();
           draft.drop();
         }}

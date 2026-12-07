@@ -1117,6 +1117,50 @@ describe("断片の帯の「DB から再読み込み」と下書き", { timeout:
     expect(h.attempts).toBe(0);
   });
 
+  it("応答後に変換を取り消し、空の下書きを保持しても外の値を上書きしない", async () => {
+    const detail = await openDetail();
+    const title = detail.getByTestId(
+      "snippet-detail-title",
+    ) as HTMLInputElement;
+    const outside = {
+      ...h.row!,
+      title: "外の題",
+      content: html("外の本文"),
+      version: 1,
+    };
+    h.row = outside;
+    const release = await holdReload();
+    fireEvent.compositionStart(title);
+    h.readGate = null;
+    await act(async () => release());
+    fireEvent(
+      title,
+      Object.assign(createEvent.compositionEnd(title), { data: "" }),
+    );
+    expect(detailEditor(detail).state.doc.textContent).toBe("start.");
+    expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+      { documentKey: detailDraftKey(key) },
+    ]);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+    expect(h.attempts).toBe(0);
+
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+    await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+    expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(h.attempts).toBe(0);
+    expect(h.row).toEqual(outside);
+    expect.soft(title.value).toBe("外の題");
+    expect.soft(detailEditor(detail).state.doc.textContent).toBe("外の本文");
+
+    await type(detailEditor(detail), "＋打鍵");
+    await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+    expect(h.bases).toEqual([1]);
+    expect(h.row).toMatchObject({ title: "外の題", version: 2 });
+    expect(savedText()).toBe("外の本文＋打鍵");
+  });
+
   it.each([
     { scenario: "自動再読み込み中の本文", edit: "content" },
     { scenario: "自動再読み込み中の題の変換開始", edit: "composition" },

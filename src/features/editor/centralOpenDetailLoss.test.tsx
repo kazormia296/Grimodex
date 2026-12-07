@@ -3541,6 +3541,49 @@ describe("帯の「DB から再読み込み」と下書き", () => {
     expect(h.saves).toEqual([]);
   });
 
+  it("応答後に変換を取り消し、空の下書きを保持しても外の値を上書きしない", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    const outside = {
+      ...h.rows.get(d.a)!,
+      summary: "外の要約",
+      content: pmDoc("外の本文"),
+      notes: "外のメモ",
+      version: 1,
+    };
+    h.rows.set(d.a, outside);
+    const read = await holdReload(d.key);
+    const editor = bodyEditor(detail).view.dom;
+    fireEvent.compositionStart(editor);
+    reads.hold = null;
+    await act(async () => read.open());
+    fireEvent(
+      editor,
+      Object.assign(createEvent.compositionEnd(editor), { data: "" }),
+    );
+    expect(summaryOf(detail)).toBe("");
+    expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+      { documentKey: detailDraftKey(d.key) },
+    ]);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+    expect(h.saves).toEqual([]);
+
+    await keepMineFrom(detail);
+    await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+    expect.soft(h.saves).toEqual([]);
+    expect.soft(h.rows.get(d.a)).toEqual(outside);
+    expect.soft(summaryOf(detail)).toBe("外の要約");
+
+    changeSummary(detail, summaryOf(detail) + "＋打鍵");
+    await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+    expect(h.rows.get(d.a)).toEqual({
+      ...outside,
+      summary: "外の要約＋打鍵",
+      version: 2,
+    });
+    expect(h.saves).toMatchObject([{ fields: ["summary"], base: 1, ok: true }]);
+  });
+
   it("HEAD 比較：要約を打ってから外で書き、閉じて全保存すると版で拒否し復元できる", async () => {
     const d = seed();
     const detail = await openDetail(d.a);
