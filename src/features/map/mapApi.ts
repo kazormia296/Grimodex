@@ -22,7 +22,7 @@ import {
   type AuthorshipSpan,
   type NewAuthorshipSpan,
 } from "@/db/schema";
-import { eq, and, isNull, isNotNull, inArray } from "drizzle-orm";
+import { eq, and, isNull, isNotNull, inArray, type SQL } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import { generateKeyBetween } from "@/features/tree/fractionalIndex";
 import type {
@@ -744,8 +744,13 @@ export async function updateSticky(
   return row;
 }
 
+/** `guard` を渡すと、その条件にも合う時だけ消す。event の記録は呼び手が行う。 */
+export async function deleteStickyRow(id: string, guard?: SQL): Promise<void> {
+  await db.delete(mapStickies).where(and(eq(mapStickies.id, id), guard));
+}
+
 export async function deleteSticky(id: string): Promise<void> {
-  await db.delete(mapStickies).where(eq(mapStickies.id, id));
+  await deleteStickyRow(id);
   recordMapEvent("sticky.delete", id, {});
 }
 

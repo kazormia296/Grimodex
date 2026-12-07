@@ -27,6 +27,7 @@ import {
 } from "@/store/globalHistoryStore";
 import {
   eraseAiBranchSnapshot,
+  deleteStickyRow,
   getSticky,
   recordMapEvent,
   type AiBranchSnapshot,
@@ -209,9 +210,9 @@ export async function deleteStickyForHistory(
       sql`${mapEdges.forwardLabel} IS ${ownEdge.forwardLabel}`,
       sql`${mapEdges.backwardLabel} IS ${ownEdge.backwardLabel}`,
     );
-  await db.delete(mapStickies).where(
+  await deleteStickyRow(
+    current.id,
     and(
-      eq(mapStickies.id, current.id),
       sql`${mapStickies.title} IS ${current.title}`,
       eq(mapStickies.body, current.body),
       notExists(

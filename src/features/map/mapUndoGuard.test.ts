@@ -15,6 +15,7 @@ vi.mock("@/db/client", async () => {
   return { db: drizzle(h.execute) };
 });
 vi.mock("./mapApi", () => ({
+  deleteStickyRow: () => h.execute("delete"),
   eraseAiBranchSnapshot: vi.fn(),
   getSticky: h.getSticky,
   recordMapEvent: vi.fn(),
