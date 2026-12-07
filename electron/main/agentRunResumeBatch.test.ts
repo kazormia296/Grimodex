@@ -326,6 +326,7 @@ describe("バッチの形と整合性", () => {
     expect(fold(input)).toStrictEqual({
       turns: [
         {
+          executionId: "response-1",
           text: "最初の応答",
           thinkingBlocks: [],
           toolUses: [
@@ -338,6 +339,7 @@ describe("バッチの形と整合性", () => {
           results: [projected(savedResult, "prior")],
         },
         {
+          executionId: "response-2",
           text: "最後の応答",
           thinkingBlocks: [{ thinking: "署名あり", signature: "sig" }],
           toolUses: [

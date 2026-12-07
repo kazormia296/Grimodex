@@ -24,6 +24,8 @@ type Checkpoint = Pick<
 
 export interface AgentRunResumeBatch {
   turns: {
+    /** 応答の executionId。再開した loop が最後の応答の道具を実行する時、台帳の鍵 (executionId, toolCallId) に使う。 */
+    executionId: string;
     text: string;
     thinkingBlocks: { thinking: string; signature: string }[];
     toolUses: { id: string; name: string; input: Record<string, unknown> }[];
@@ -184,6 +186,7 @@ export function foldBatchResume(input: {
         )
         .map(({ content, signature }) => ({ thinking: content, signature }));
       const turn: AgentRunResumeBatch["turns"][number] = {
+        executionId,
         text,
         thinkingBlocks,
         toolUses: [],
