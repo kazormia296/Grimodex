@@ -14,6 +14,7 @@ import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { blankIfEmptyDoc } from "@/features/editor/document/blankIfEmptyDoc";
+import { previousSceneSave } from "@/features/editor/document/previousSceneSave";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -329,6 +330,8 @@ function MountedSceneBlock({
   // 「0 chars」の一瞬の表示と、高さ崩壊によるスクロールのガタつきを防ぐ)。
   const [isLoading, setIsLoading] = useState(true);
   const [loadReady, setLoadReady] = useState(false);
+  // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
+  const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
   // Keep the authority that actually produced the loaded body.  The current
   // Project store can advance before React rerenders this block during a
   // workspace switch, so fence admission must not derive it from props/store.
@@ -1110,6 +1113,15 @@ function MountedSceneBlock({
       editor.setEditable(false, false);
       const finishExternalUpdate = beginApplyingExternalUpdate();
       try {
+        const previous = isFileBacked
+          ? null
+          : previousSceneSave(documentKey, () => {
+              if (!cancelled) setSaveFinishedNonce((n) => n + 1);
+            });
+        if (previous) {
+          await previous;
+          if (cancelled) return;
+        }
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
@@ -1248,6 +1260,7 @@ function MountedSceneBlock({
     cancel,
     isFileBacked,
     externalReloadNonce,
+    saveFinishedNonce,
     documentKey,
     inputTargetProjectionKey,
     publishLoadReady,

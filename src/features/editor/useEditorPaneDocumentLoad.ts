@@ -39,6 +39,7 @@ import {
   isSameDocumentAsShown,
   type DocumentLoadFailure,
 } from "./document/loadFailure";
+import { previousSceneSave } from "./document/previousSceneSave";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
@@ -183,6 +184,8 @@ export function useEditorPaneDocumentLoad({
   const preserveCurrentLoadedDocumentRef = useRef<string | null>(null);
   // 失敗した文書の画面。editor に残る本文は、最後に読込みを確定した文書のもの。
   const [failure, setFailure] = useState<DocumentLoadFailure | null>(null);
+  // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
+  const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
   const shownRef = useRef<{ editor: TiptapEditor; key: DocumentKey } | null>(
     null,
   );
@@ -363,6 +366,19 @@ export function useEditorPaneDocumentLoad({
                 : target.phase.mode === "explicit"
                   ? { mode: "explicit" as const, phaseId: target.phase.phaseId }
                   : { mode: "auto" as const, sceneId: target.phase.sceneId };
+          if (
+            target.kind === "tree" &&
+            target.nodeType === "scene" &&
+            target.storage === "database"
+          ) {
+            const previous = previousSceneSave(target, () => {
+              if (!cancelled) setSaveFinishedNonce((n) => n + 1);
+            });
+            if (previous) {
+              await previous;
+              if (isLoadStale()) return;
+            }
+          }
           // 読込みが走る間は版を引き継がせない。下の置き場への反映まで同期で進む。
           const releaseVersionHold = holdSceneVersionHandoff(nodeId);
           // 解くのは続きの先頭で行う。finally で解くと、続きが走る前に隙間ができる。
@@ -759,6 +775,7 @@ export function useEditorPaneDocumentLoad({
     groupIndex,
     effectiveInputScopeKey,
     externalReloadNonce,
+    saveFinishedNonce,
     inputTargetProjectionKey,
     workspaceOpenRevision,
     workspaceSwitchInProgress,

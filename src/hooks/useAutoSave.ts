@@ -117,6 +117,22 @@ const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
 const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
+/** 閉じた画面が打った分をまだ書いている保存。終われば（失敗でも）消える。 */
+const retiringSaveRuns = new Map<Promise<void>, string>();
+
+/**
+ * 閉じた画面がこの文書をまだ書いていれば、その終わりを返す。無ければ null。
+ * 保存は起こさない。失敗しても resolve する。
+ */
+export function pendingRetiringSaves(
+  documentKey: DocumentKey,
+): Promise<void> | null {
+  const target = encodeDocumentKey(documentKey);
+  const runs = [...retiringSaveRuns].flatMap(([run, key]) =>
+    key === target ? [run] : [],
+  );
+  return runs.length === 0 ? null : Promise.all(runs).then(() => {});
+}
 
 const unsavedStateListeners = new Set<(hasUnsaved: boolean) => void>();
 
@@ -863,7 +879,11 @@ export function useAutoSave(
       if (!existingUnregisters || unregisters.size !== previousSize) {
         markAutoSaveRegistryChanged();
       }
-      void instance
+      // 同じ文書を読み直す側が待てるように、書きかけがあれば文書と一緒に控える。
+      const documentKey = autoSavePendingWorkChecks.get(instance)?.()
+        ? (autoSaveDocumentKeyProviders.get(instance)?.() ?? null)
+        : null;
+      const run = instance
         .flush()
         .then(() => finalizeRetiringAutoSave(instance))
         .catch(() => {
@@ -872,6 +892,10 @@ export function useAutoSave(
           // quiesce can retry instead of losing an edit whose component has
           // already unmounted.
         });
+      if (documentKey) {
+        retiringSaveRuns.set(run, encodeDocumentKey(documentKey));
+        void run.then(() => retiringSaveRuns.delete(run));
+      }
     };
   }, []);
 

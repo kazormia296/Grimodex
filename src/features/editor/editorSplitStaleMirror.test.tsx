@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 // 外部の書込み、場面を別の画面へ移す時の保存と読込み、linear への切替の回帰試験。
-// 実物のまま通す：EditorPane、TabBar、useAutoSave、saveEditorDocument、persistSceneBody、
+// 実物のまま通す：EditorPane、LinearSceneBlock、TabBar、useAutoSave、saveEditorDocument、persistSceneBody、
 // editorSaveRegistry、documentSaveCoordinator、mutationGate、sceneContentStore、tabStore。
 // 偽物：scene の読み込みと native の IPC（版の検査は grimodex-db の scene_body.rs と同じ条件）。
 import {
@@ -44,13 +44,15 @@ const harness = vi.hoisted(() => ({
   }[],
   toasts: [] as string[],
   /** 非 null の間、保存の IPC はこの promise の後に版を調べる。 */
-  hold: null as Promise<void> | null,
+  heldSaves: new Map<string | undefined, Promise<void>>(),
   /** 止めた保存を全部流す。試験が途中で落ちても、次の試験へ持ち越さない。 */
   releases: [] as (() => void)[],
   requests: 0,
   autoSaveDelay: 200,
   loadBarrier: null as Promise<void> | null,
   loadRequests: 0,
+  readSceneThroughIpc: false,
+  timelapseAppendStarted: false,
   /** pane ごとの「自分を残す」。リボンの mock が控える（editor instance の順）。 */
   keepMine: new Map<string, () => Promise<void>>(),
   /** pane ごとの本文の回数表（editors と同じ順）。 */
@@ -177,25 +179,36 @@ vi.mock("@/features/revision/autoRevisionScheduler", () => ({
   scheduleAutoRevision: vi.fn(),
 }));
 
-vi.mock("@/features/editor/document/loadEditorDocument", () => ({
-  targetFromTab: (contentType: string, id: string) =>
-    contentType === "snippet"
-      ? { kind: "snippet", id }
-      : { kind: "tree", id, nodeType: "scene", storage: "database" },
-  loadEditorDocument: vi.fn(
-    async (target: Extract<EditorDocumentTarget, { kind: "tree" }>) => {
-      const row = { ...harness.rows[target.id]! };
-      harness.loadRequests += 1;
-      if (harness.loadBarrier) await harness.loadBarrier;
-      return {
-        binding: { ...target, loadedVersion: row.version },
-        content: JSON.parse(row.content),
-        unplacedBeatsDoc: row.unplacedBeatsDoc ?? "[]",
-        projectId: "project-1",
-      };
-    },
-  ),
-}));
+vi.mock(
+  "@/features/editor/document/loadEditorDocument",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("@/features/editor/document/loadEditorDocument")
+      >();
+    return {
+      targetFromTab: (contentType: string, id: string) =>
+        contentType === "snippet"
+          ? { kind: "snippet", id }
+          : { kind: "tree", id, nodeType: "scene", storage: "database" },
+      loadEditorDocument: vi.fn(
+        async (target: Extract<EditorDocumentTarget, { kind: "tree" }>) => {
+          if (harness.readSceneThroughIpc)
+            return actual.loadEditorDocument(target);
+          const row = { ...harness.rows[target.id]! };
+          harness.loadRequests += 1;
+          if (harness.loadBarrier) await harness.loadBarrier;
+          return {
+            binding: { ...target, loadedVersion: row.version },
+            content: JSON.parse(row.content),
+            unplacedBeatsDoc: row.unplacedBeatsDoc ?? "[]",
+            projectId: "project-1",
+          };
+        },
+      ),
+    };
+  },
+);
 
 vi.mock("@/features/editor/document/sceneSidecars", () => ({
   loadSceneSidecars: vi.fn(async () => ({
@@ -442,7 +455,9 @@ class StubResizeObserver {
 }
 vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
+import { PREVIOUS_SAVE_WAIT_MS } from "./document/previousSceneSave";
 import { EditorPane } from "./EditorPane";
+import { LinearSceneBlock } from "./LinearSceneBlock";
 import { UnplacedBeatItem } from "./UnplacedBeatItem";
 import { DndContext } from "@dnd-kit/core";
 import { handOffSceneVersion } from "./sceneVersionHandoff";
@@ -464,6 +479,7 @@ import {
   _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
   registerPersistedBindingHandler,
+  saveScene,
   unregisterPersistedBindingHandler,
   type PersistedPeerContext,
 } from "./editorSaveRegistry";
@@ -478,6 +494,12 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useExternalWriteStore } from "../concurrency/externalWriteStore";
 import { useProjectStore } from "../project/projectStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
+import { useWorkspaceStore } from "../workspace/store";
+import {
+  _resetRecorderForTests,
+  initRecorderForProject,
+  setRecorderEnabled,
+} from "../timelapse/recorder";
 
 function node(id: string): TreeNodeData {
   return {
@@ -540,7 +562,10 @@ function installBridge() {
           }[];
         };
         harness.requests += 1;
-        if (harness.hold) await harness.hold;
+        const text = textOf(payload.contentJson);
+        const hold =
+          harness.heldSaves.get(text) ?? harness.heldSaves.get(undefined);
+        if (hold) await hold;
         const row = harness.rows[payload.sceneId];
         const ok =
           !!row &&
@@ -549,7 +574,7 @@ function installBridge() {
         harness.saves.push({
           sceneId: payload.sceneId,
           baseVersion: payload.baseVersion,
-          text: textOf(payload.contentJson),
+          text,
           ok,
         });
         if (!ok) {
@@ -607,10 +632,33 @@ function installBridge() {
           },
         };
       }
-      if (cmd === "db_execute") return { ok: true, value: { rows: [] } };
+      if (cmd === "db_execute") {
+        const { sql, params } = args as { sql: string; params: string[] };
+        if (
+          harness.readSceneThroughIpc &&
+          sql.startsWith(
+            'select "content", "unplaced_beats_doc", "project_id", "version" from "tree_nodes"',
+          )
+        ) {
+          const row = harness.rows[params[0]!]!;
+          const snapshot = {
+            content: row.content,
+            unplacedBeatsDoc: row.unplacedBeatsDoc ?? "[]",
+            projectId: PROJECT_ID,
+            version: row.version,
+          };
+          return { ok: true, value: { rows: [snapshot] } };
+        }
+        return { ok: true, value: { rows: [] } };
+      }
       if (cmd === "timelapse_append_batch") {
+        harness.timelapseAppendStarted = true;
+        await harness.heldSaves.get("timelapse_append_batch");
         seq += 1;
         return { ok: true, value: { tailSequence: seq } };
+      }
+      if (cmd === "narrative_extraction_capture_workspace_binding") {
+        return { ok: true, value: { authorityInstanceId: "1" } };
       }
       return { ok: true, value: null };
     },
@@ -618,7 +666,7 @@ function installBridge() {
 }
 
 /** SceneEditor.tsx と同じ形の配線（onFocus は active group と active scene を替えるだけ）。 */
-function SplitHarness() {
+function SplitHarness({ mountLinear = false }: { mountLinear?: boolean }) {
   const primary = useTabStore((s) => s.activeTabId);
   const secondary = useTabStore((s) => s.secondaryActiveTabId);
   const open = useTabStore((s) => s.secondaryGroupOpen);
@@ -650,6 +698,17 @@ function SplitHarness() {
       <TabBar groupIndex={0} />
       {!linear && primary && pane(0, primary)}
       {!linear && open && secondary && pane(1, secondary)}
+      {linear && mountLinear && (
+        <LinearSceneBlock
+          sceneId={SCENE_ID}
+          scene={node(SCENE_ID)}
+          isMounted
+          isActive
+          placeholderHeight={300}
+          onHeightChange={() => {}}
+          onFocus={() => {}}
+        />
+      )}
     </>
   );
 }
@@ -666,7 +725,7 @@ const sceneTab = (nodeId: string) => ({
   isPreview: false,
 });
 
-function showScenes(split = false, primary = SCENE_ID) {
+function showScenes(split = false, primary = SCENE_ID, mountLinear = false) {
   const secondary = primary === SCENE_ID ? OTHER_ID : SCENE_ID;
   useTabStore.setState({
     tabs: [sceneTab(primary)],
@@ -676,7 +735,7 @@ function showScenes(split = false, primary = SCENE_ID) {
     secondaryGroupOpen: split,
     activeGroupIndex: 0,
   });
-  return render(<SplitHarness />);
+  return render(<SplitHarness mountLinear={mountLinear} />);
 }
 
 async function loadedEditor(index: number, text: string) {
@@ -716,14 +775,17 @@ async function typeInSingle(editor: TiptapEditor, text: string) {
   await sleep(60);
 }
 
-function holdSaves() {
+function holdSaves(text?: string) {
   let release!: () => void;
-  harness.hold = new Promise<void>((resolve) => {
-    release = resolve;
-    harness.releases.push(resolve);
-  });
+  harness.heldSaves.set(
+    text,
+    new Promise<void>((resolve) => {
+      release = resolve;
+      harness.releases.push(resolve);
+    }),
+  );
   return async () => {
-    harness.hold = null;
+    harness.heldSaves.delete(text);
     await act(async () => release());
   };
 }
@@ -748,11 +810,13 @@ beforeEach(() => {
   harness.keepMine.clear();
   harness.saves.length = 0;
   harness.toasts.length = 0;
-  harness.hold = null;
+  harness.heldSaves.clear();
   harness.requests = 0;
   harness.autoSaveDelay = 200;
   harness.loadBarrier = null;
   harness.loadRequests = 0;
+  harness.readSceneThroughIpc = false;
+  harness.timelapseAppendStarted = false;
   harness.foreshadow = null;
   harness.manualSaves.clear();
   harness.rows = {
@@ -780,7 +844,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  harness.hold = null;
+  harness.heldSaves.clear();
   for (const release of harness.releases.splice(0)) release();
   await new Promise((resolve) => setTimeout(resolve, 50));
   discardAllAutoSaves();
@@ -790,6 +854,12 @@ afterEach(async () => {
   _resetRetainedEditorRecoveryDraftsForTests();
   _resetDocumentSaveCoordinatorForTests();
   useTabStore.setState(useTabStore.getInitialState());
+  if (harness.readSceneThroughIpc) {
+    _resetRecorderForTests();
+    const { activeWorkspacePath, workspaceOpenRevision } =
+      useWorkspaceStore.getInitialState();
+    useWorkspaceStore.setState({ activeWorkspacePath, workspaceOpenRevision });
+  }
 });
 
 const gridBeats = (): UnplacedBeat[] => [
@@ -1555,7 +1625,7 @@ async function expectSaved(
 }
 
 describe("分割表示：左への移動と linear への切替", () => {
-  it("右の画面を閉じた時の保存を、同じ場面を開いた左の画面が受け取る", async () => {
+  it("右の画面を閉じた時の保存が終わってから、左の画面は同じ場面を読む", async () => {
     harness.autoSaveDelay = 60_000;
     const { view, right } = await openSplit(OTHER_ID);
     await typeInSingle(right, "[L1]");
@@ -1566,9 +1636,12 @@ describe("分割表示：左への移動と linear への切替", () => {
     expect(right.isDestroyed).toBe(true);
     await waitFor(() => expect(harness.requests).toBe(1));
     act(() => useTabStore.getState().setActiveTab(SCENE_ID));
-    const next = await loadedEditor(0, "start.");
+    // 閉じた画面の保存が終わるまで、左は読まず、打てない。
+    await act(() => sleep(100));
+    expect(harness.editors[0]!.isEditable).toBe(false);
     expect(dbText()).toBe("start.");
     await release();
+    const next = await loadedEditor(0, "start.[L1][R1]");
 
     await expectSaved(view, 0, "start.[L1][R1]", next);
   }, 30_000);
@@ -1592,6 +1665,132 @@ describe("分割表示：左への移動と linear への切替", () => {
     expect(harness.toasts).toEqual([]);
   }, 30_000);
 });
+
+function readScenesThroughIpc() {
+  harness.readSceneThroughIpc = true;
+  harness.autoSaveDelay = 60_000;
+  useWorkspaceStore.setState({
+    activeWorkspacePath: "/m4.gdx",
+    workspaceOpenRevision: 1,
+  });
+}
+
+const observedBody = (editor: TiptapEditor) => ({
+  db: dbText(),
+  screen: editor.getText(),
+});
+
+function expectBody(editor: TiptapEditor, body: string, saveError?: string) {
+  expect(observedBody(editor), saveError).toEqual({
+    db: body,
+    screen: body,
+  });
+}
+
+describe.each(["linear", "別の pane"] as const)(
+  "保存中に %s へ移る",
+  (target) => {
+    async function switchWhileSaving(waitForHistory = false) {
+      readScenesThroughIpc();
+      // 履歴の書込み中は、本文を捕捉済みでも DB の本文保存はまだ始まらない。
+      if (waitForHistory) {
+        setRecorderEnabled(true);
+        await initRecorderForProject(PROJECT_ID, "/m4.gdx");
+      }
+      const view = showScenes(false, SCENE_ID, true);
+      const source = await loadedEditor(0, "start.");
+      const releaseA = holdSaves(
+        waitForHistory ? "timelapse_append_batch" : "start.[A]",
+      );
+      const releaseB = holdSaves("start.[A][B]");
+      await typeInSingle(source, "[A]");
+      const saveA = harness.manualSaves.get(0)!;
+      // 保存が拒まれる試験もあるので、手動保存の拒否はここで受ける（通知は自動保存の側）。
+      act(() => void Promise.resolve(saveA()).catch(() => {}));
+      await waitFor(() => {
+        if (waitForHistory) expect(harness.timelapseAppendStarted).toBe(true);
+        else expect(harness.requests).toBeGreaterThan(0);
+      });
+      await typeInSingle(source, "[B]");
+
+      fireEvent.click(linearButton(view));
+      if (target === "別の pane") fireEvent.click(linearButton(view));
+      const receiverIndex = target === "linear" ? 1 : 2;
+      expect(source.isDestroyed).toBe(true);
+      expect(harness.editors[receiverIndex]?.isEditable).toBe(false);
+      expect(dbText()).toBe("start.");
+      return { releaseA, releaseB, receiverIndex };
+    }
+
+    async function saveC(editor: TiptapEditor) {
+      await typeInSingle(editor, "[C]");
+      let saveError: string | undefined;
+      await act(async () => {
+        await saveScene(SCENE_ID).catch((error: unknown) => {
+          saveError = String(error);
+        });
+      });
+      expectBody(editor, "start.[A][B][C]", saveError);
+    }
+
+    /** 受け手が本文を読まず、打てないままであること。 */
+    async function expectWaiting(index: number) {
+      await act(() => sleep(100));
+      expect(harness.editors[index]!.isEditable).toBe(false);
+      expect(harness.editors[index]!.getText()).toBe("");
+    }
+
+    it.each([false, true])(
+      "追従の保存まで確定してから読み込み、続きを保存できる（履歴の書込み待ち=%s）",
+      async (waitForHistory) => {
+        const { releaseA, releaseB, receiverIndex } =
+          await switchWhileSaving(waitForHistory);
+        await expectWaiting(receiverIndex);
+        await releaseA();
+        // A が確定しても、追従の B が残る間は読まない。
+        await waitFor(() => expect(dbText()).toBe("start.[A]"));
+        await expectWaiting(receiverIndex);
+        await releaseB();
+
+        await saveC(await loadedEditor(receiverIndex, "start.[A][B]"));
+      },
+      30_000,
+    );
+
+    it("上限を超えたら読込み失敗にし、保存が終わると読み直して続きを保存できる", async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const { releaseA, releaseB, receiverIndex } = await switchWhileSaving();
+        harness.toasts.length = 0;
+        await act(() => vi.advanceTimersByTimeAsync(PREVIOUS_SAVE_WAIT_MS));
+        const limitToasts = () =>
+          harness.toasts.filter((message) =>
+            message.includes("前の保存がまだ終わっていません"),
+          );
+        await waitFor(() => expect(limitToasts()).toHaveLength(1));
+        await expectWaiting(receiverIndex);
+        // 打った分はまだ保存待ちで、DB は元のまま。
+        expect(dbText()).toBe("start.");
+        await releaseA();
+        await releaseB();
+
+        await saveC(await loadedEditor(receiverIndex, "start.[A][B]"));
+        expect(limitToasts()).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    }, 30_000);
+
+    it("前の保存が失敗した時は上限まで待たず、確定している本文を読む", async () => {
+      const { releaseA, receiverIndex } = await switchWhileSaving();
+      // 別の書込みが版を進めた形。止めている A は拒まれる。
+      harness.rows[SCENE_ID]!.version += 1;
+      await releaseA();
+
+      await loadedEditor(receiverIndex, "start.");
+    }, 30_000);
+  },
+);
 
 const foreshadowDoc = JSON.stringify({
   type: "doc",
@@ -1687,7 +1886,7 @@ describe("伏線の版を保存後に取り込む", () => {
     await expectSaved(view, 0, "[3][2][1]start.mark", left);
   }, 30_000);
 
-  it("移動元の伏線の保存を取り込んでも、移動先は未保存にならない", async () => {
+  it("移動元の伏線の保存を待って読んだ移動先は、未保存にならない", async () => {
     harness.autoSaveDelay = 60_000;
     seedForeshadow();
     const { view, left } = await openSingle("start.mark");
@@ -1696,14 +1895,14 @@ describe("伏線の版を保存後に取り込む", () => {
     moveSceneTo(1);
     expect(left.isDestroyed).toBe(true);
     await waitFor(() => expect(harness.requests).toBe(1));
-    const right = await loadedEditor(1, "start.mark");
+    await act(() => sleep(100));
+    expect(harness.editors[1]!.isEditable).toBe(false);
     await release();
+    const right = await loadedEditor(1, "[1]start.mark");
 
     expect(dbText()).toBe("[1]start.mark");
     expect(right.state.doc.textContent).toBe("[1]start.mark");
-    expect(right.state.doc.firstChild?.lastChild?.marks).toMatchObject([
-      { attrs: { baseVersion: 2 } },
-    ]);
+    // 伏線の版は、読込みの付随データが DB の行から当て直す（この土台では空に差し替えている）。
     expect(statusOf(view, 1)).toBe("saved");
     expect(failedSaves()).toEqual([]);
     expect(harness.foreshadow?.version).toBe(2);
