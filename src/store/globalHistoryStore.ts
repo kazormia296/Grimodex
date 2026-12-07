@@ -174,6 +174,18 @@ export function setHistoryDropHandler(
 }
 
 /**
+ * 段が自分で理由を知らせる時は、投げる error に `historyNoticeHandled: true`
+ * を付ける。段は外し、上の共通の知らせだけを出さない。
+ */
+function isHistoryNoticeHandled(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { historyNoticeHandled?: unknown }).historyNoticeHandled === true
+  );
+}
+
+/**
  * Pending-navigation guard injected by the inline-AI layer (pendingGuard). Same
  * dependency-injection rationale as {@link setUndoConflictHandler}: this
  * low-level store must not import feature stores (inlineAiStore) directly or it
@@ -281,6 +293,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     let versionConflict = false;
     let keepEntry = false;
     let droppedByConflict = false;
+    let noticeHandled = false;
     try {
       await runTrackedHistoryReplay(cmd.undo);
     } catch (err) {
@@ -291,6 +304,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         throw err;
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
+        noticeHandled = isHistoryNoticeHandled(err);
         surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
         // The native write may already have committed. Keep the exact command
@@ -350,7 +364,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           isReplaying: false,
         };
       });
-      if (droppedByConflict) historyDropHandler?.(cmd);
+      if (droppedByConflict && !noticeHandled) historyDropHandler?.(cmd);
     }
   },
 
@@ -365,6 +379,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     let versionConflict = false;
     let keepEntry = false;
     let droppedByConflict = false;
+    let noticeHandled = false;
     try {
       await runTrackedHistoryReplay(cmd.redo);
     } catch (err) {
@@ -375,6 +390,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         throw err;
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
+        noticeHandled = isHistoryNoticeHandled(err);
         surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
         // See undo: preserving the source stack preserves the idempotency
@@ -432,7 +448,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           isReplaying: false,
         };
       });
-      if (droppedByConflict) historyDropHandler?.(cmd);
+      if (droppedByConflict && !noticeHandled) historyDropHandler?.(cmd);
     }
   },
 

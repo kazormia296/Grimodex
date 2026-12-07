@@ -1151,6 +1151,26 @@ describe("版の衝突で段が外れた時の知らせ", () => {
     expect(dropped).not.toHaveBeenCalled();
   });
 
+  it.each(["undo", "redo"] as const)(
+    "段が自分で知らせた衝突は、%s で段を外すが共通の知らせは出さない",
+    async (direction) => {
+      history().push(
+        step({
+          [direction]: async () => {
+            throw Object.assign(new Error("tree plan version conflict"), {
+              historyNoticeHandled: true,
+            });
+          },
+        }),
+      );
+      if (direction === "redo") await history().undo();
+      await history()[direction]();
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([]);
+      expect(dropped).not.toHaveBeenCalled();
+    },
+  );
+
   it("版の衝突でない失敗では知らせない", async () => {
     history().push(
       step({
