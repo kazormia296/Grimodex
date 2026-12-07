@@ -10,6 +10,8 @@ export const LEARNED_RULES_TRANSLATIONS = {
       learnedRules: {
         title: "覚えた規則",
         rule: "「{{surface}}」→ この項目",
+        exclusion: "「{{surface}}」× この項目",
+        exclusionLabel: "「{{surface}}」をこの項目に結ばない",
         scopeAny: "作品全体",
         scopeScene: "{{scene}}だけ",
         scopeSceneMissing: "見つからない場面だけ",
@@ -17,9 +19,12 @@ export const LEARNED_RULES_TRANSLATIONS = {
         confirmTitle: "この規則を撤回しますか？",
         confirmBody:
           "確認待ちの提案は、残りの規則に合わせて結び直します（無ければ元の結び先）。覚え直すには、同じ表記の提案が確認画面に必要です。",
+        confirmExclusion:
+          "次の解析から、この項目はまた候補になります。今の確認待ちで外した結び先はそのままです。",
         cancel: "やめる",
         confirm: "撤回する",
         done: "撤回しました。確認待ち {{count}} 件の結び先を直しました。",
+        unbound: "確認待ち {{count}} 件の結び先を外しました。",
         notFixedTitle: "直さなかった提案",
         reason: {
           approved: "承認済み",
@@ -33,6 +38,22 @@ export const LEARNED_RULES_TRANSLATIONS = {
         busy: "確認待ちの結び先を直しています",
         failed: "撤回しましたが、確認待ちへの反映に失敗しました",
         retry: "もう一度反映する",
+      },
+      rememberExclusion: {
+        title: "この項目に結ばない",
+        body: "却下した提案の「{{surface}}」を、今後の解析で「{{name}}」に結ばないよう覚えます（作品全体）。",
+        remembered:
+          "「{{surface}}」は「{{name}}」に結ばないと覚えています。撤回は項目の［追跡］からできます。",
+        positiveConflict:
+          "この表記をこの項目に結ぶ規則があります。先に項目の［追跡］で撤回してください。",
+        negativeConflict:
+          "この表記をこの項目に結ばない規則があります。先に項目の［追跡］で撤回してください。",
+      },
+      structureReview: {
+        blockedReason: {
+          identityRuleExcluded:
+            "この表記は、覚えた規則でこの項目への結び付けから除外されています。もう一度解析してください。",
+        },
       },
       rememberRule: {
         title: "次からも覚える",
@@ -65,6 +86,8 @@ export const LEARNED_RULES_TRANSLATIONS = {
       learnedRules: {
         title: "Learned rules",
         rule: "“{{surface}}” → this entry",
+        exclusion: "“{{surface}}” × this entry",
+        exclusionLabel: "Don’t link “{{surface}}” to this entry",
         scopeAny: "Whole project",
         scopeScene: "{{scene}} only",
         scopeSceneMissing: "Scene not found only",
@@ -72,9 +95,15 @@ export const LEARNED_RULES_TRANSLATIONS = {
         confirmTitle: "Retract this rule?",
         confirmBody:
           "Proposals waiting for review are re-bound to match the remaining rules (or their original target if none). To learn it again, a proposal with the same surface must be in the review screen.",
+        confirmExclusion:
+          "This entry can be a candidate again the next time you run Analyze. Proposals whose links were removed stay unresolved.",
         cancel: "Cancel",
         confirm: "Retract",
         done: "Retracted. Re-bound {{count}} proposals waiting for review.",
+        unbound_one:
+          "Removed the link from {{count}} proposal waiting for review.",
+        unbound_other:
+          "Removed links from {{count}} proposals waiting for review.",
         notFixedTitle: "Proposals not changed",
         reason: {
           approved: "Approved",
@@ -90,6 +119,22 @@ export const LEARNED_RULES_TRANSLATIONS = {
         failed:
           "Retracted, but updating the proposals waiting for review failed",
         retry: "Update again",
+      },
+      rememberExclusion: {
+        title: "Don’t link to this entry",
+        body: "Remember that “{{surface}}” in this rejected proposal should stay unlinked from “{{name}}” in future analyses (whole project).",
+        remembered:
+          "“{{surface}}” is remembered as unlinked from “{{name}}”. You can retract this rule in the entry’s Tracking tab.",
+        positiveConflict:
+          "A rule links this surface to this entry. Retract it in the entry’s Tracking tab, then try again.",
+        negativeConflict:
+          "A rule keeps this surface unlinked from this entry. Retract it in the entry’s Tracking tab, then try again.",
+      },
+      structureReview: {
+        blockedReason: {
+          identityRuleExcluded:
+            "A learned rule excludes this entry as a match for this surface. Run Analyze again.",
+        },
       },
       rememberRule: {
         title: "Remember for next time",

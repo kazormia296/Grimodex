@@ -26,6 +26,10 @@ import {
   rebindSceneChoice,
   rebindWholeChoice,
 } from "./rebindRule";
+import {
+  hasSurfaceLinkRule,
+  isSurfaceLinkRuleConflict,
+} from "./surfaceLinkRule";
 
 export interface RebindRuleSectionProps {
   readonly proposal: CodexEntityReviewProposal;
@@ -160,6 +164,16 @@ export default function RebindRuleSection({
     let immediate = true;
     try {
       const fresh = await listIdentityCorrectionRules(projectId);
+      if (
+        hasSurfaceLinkRule(fresh, "cannot-link-surface", {
+          surface: target.surface,
+          entryId: candidate.entryId,
+        })
+      ) {
+        toast.error(t("codex.rememberExclusion.negativeConflict"));
+        ledger.setBusy(projectId, false);
+        return;
+      }
       const choice =
         effectiveMode === "whole"
           ? rebindWholeChoice(
@@ -203,8 +217,14 @@ export default function RebindRuleSection({
         ? await supersedeIdentityCorrectionRule(projectId, previous, fields)
         : await createIdentityCorrectionRule(projectId, fields);
       if ("immediate" in choice) immediate = choice.immediate;
-    } catch {
-      toast.error(t("common.error"));
+    } catch (error) {
+      toast.error(
+        t(
+          isSurfaceLinkRuleConflict(error)
+            ? "codex.rememberExclusion.negativeConflict"
+            : "common.error",
+        ),
+      );
       ledger.setBusy(projectId, false);
       return;
     }
