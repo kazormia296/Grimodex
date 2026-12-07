@@ -39,6 +39,7 @@ import {
   isSameDocumentAsShown,
   type DocumentLoadFailure,
 } from "./document/loadFailure";
+import { previousSceneSave } from "./document/previousSceneSave";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
@@ -183,6 +184,8 @@ export function useEditorPaneDocumentLoad({
   const preserveCurrentLoadedDocumentRef = useRef<string | null>(null);
   // 失敗した文書の画面。editor に残る本文は、最後に読込みを確定した文書のもの。
   const [failure, setFailure] = useState<DocumentLoadFailure | null>(null);
+  // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
+  const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
   const shownRef = useRef<{ editor: TiptapEditor; key: DocumentKey } | null>(
     null,
   );
@@ -205,6 +208,7 @@ export function useEditorPaneDocumentLoad({
     if (!editor || !nodeId) return;
 
     let cancelled = false;
+    const abandoned = new AbortController();
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -348,6 +352,22 @@ export function useEditorPaneDocumentLoad({
         // ここから新コンテンツの適用が成功するまで、エディタ内の doc は
         // 保存禁止 (coreSave が skip)。途中失敗した doc を autosave が
         // 書き戻すと本文消失になるため。
+
+        // 閉じた画面の保存を待つのは、下の目印を持つ前。持ったまま待つと、この画面が
+        // 別の文書へ移った後も目印が残り、移った先で打った分が保存されない。
+        if (
+          target.kind === "tree" &&
+          target.nodeType === "scene" &&
+          target.storage === "database"
+        ) {
+          const previous = previousSceneSave(target, abandoned.signal, () =>
+            setSaveFinishedNonce((n) => n + 1),
+          );
+          if (previous) {
+            await previous;
+            if (isLoadStale()) return;
+          }
+        }
 
         // Hold the external-update guard for the entire scene-switch sequence
         // (setContent + authorship load + foreshadow load). Releasing it earlier
@@ -740,6 +760,7 @@ export function useEditorPaneDocumentLoad({
     void switchScene().catch(() => {});
     return () => {
       cancelled = true;
+      abandoned.abort();
     };
   }, [
     nodeId,
@@ -759,6 +780,7 @@ export function useEditorPaneDocumentLoad({
     groupIndex,
     effectiveInputScopeKey,
     externalReloadNonce,
+    saveFinishedNonce,
     inputTargetProjectionKey,
     workspaceOpenRevision,
     workspaceSwitchInProgress,

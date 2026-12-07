@@ -14,6 +14,10 @@ import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { blankIfEmptyDoc } from "@/features/editor/document/blankIfEmptyDoc";
+import {
+  previousSceneSave,
+  workspaceSwitchSettled,
+} from "@/features/editor/document/previousSceneSave";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -330,6 +334,8 @@ function MountedSceneBlock({
   // 「0 chars」の一瞬の表示と、高さ崩壊によるスクロールのガタつきを防ぐ)。
   const [isLoading, setIsLoading] = useState(true);
   const [loadReady, setLoadReady] = useState(false);
+  // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
+  const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
   // Keep the authority that actually produced the loaded body.  The current
   // Project store can advance before React rerenders this block during a
   // workspace switch, so fence admission must not derive it from props/store.
@@ -1095,6 +1101,7 @@ function MountedSceneBlock({
   useEffect(() => {
     if (!editor) return;
     let cancelled = false;
+    const abandoned = new AbortController();
 
     async function load() {
       cancel();
@@ -1114,8 +1121,24 @@ function MountedSceneBlock({
       // window synchronously before the first await on both initial load and
       // external reload; only the shared hook may re-enable after success.
       editor.setEditable(false, false);
-      const finishExternalUpdate = beginApplyingExternalUpdate();
+      let finishExternalUpdate = () => {};
       try {
+        // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
+        const previous = isFileBacked
+          ? null
+          : previousSceneSave(documentKey, abandoned.signal, () =>
+              setSaveFinishedNonce((n) => n + 1),
+            );
+        if (previous) {
+          await previous;
+          if (cancelled) return;
+        }
+        // 待った読込みは、切替の最中にずれ込むことがある（上限の後の読み直しを含む）。
+        if (previous || saveFinishedNonce > 0) {
+          await workspaceSwitchSettled(abandoned.signal);
+          if (cancelled) return;
+        }
+        finishExternalUpdate = beginApplyingExternalUpdate();
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
@@ -1247,6 +1270,7 @@ function MountedSceneBlock({
     load();
     return () => {
       cancelled = true;
+      abandoned.abort();
     };
   }, [
     sceneId,
@@ -1254,6 +1278,7 @@ function MountedSceneBlock({
     cancel,
     isFileBacked,
     externalReloadNonce,
+    saveFinishedNonce,
     documentKey,
     inputTargetProjectionKey,
     publishLoadReady,
