@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
+import type { AgentApprovalCard } from "../shared/agentApprovalWire.js";
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
 import { generateNKeysBetween } from "../shared/readDomain/features/tree/fractionalIndex.js";
 import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
@@ -386,8 +387,15 @@ describe("agent approval target reader through the real Native addon", () => {
       [...AGENT_APPROVAL_PROTECTED_TOOLS].sort(),
     );
 
+    const cardLayouts: Partial<Record<string, AgentApprovalCard["layout"]>> = {
+      delete_event: "delete",
+      stamp_scene_event: "scene_link",
+      add_event_relation: "event_relation",
+      apply_ai_tree_plan: "tree",
+    };
     for (const toolName of AGENT_APPROVAL_PROTECTED_TOOLS) {
       const modelInput = modelInputs[toolName]!;
+      const layout = cardLayouts[toolName];
       const observedTarget = await readTarget({
         projectId,
         toolName,
@@ -451,6 +459,7 @@ describe("agent approval target reader through the real Native addon", () => {
         isPolicyAllowed: () => true,
         inputDigest: () => "digest",
         readTarget,
+        buildCard: layout === undefined ? undefined : buildAgentApprovalCard,
         prepareCapability: () => null,
         onPending: () => {
           pendingSeen = true;
@@ -463,6 +472,16 @@ describe("agent approval target reader through the real Native addon", () => {
       await vi.waitFor(() => expect(pendingSeen, toolName).toBe(true), {
         timeout: 30_000,
       });
+      if (layout !== undefined) {
+        expect(
+          exchange.getAwaiting({
+            senderId: request.senderId,
+            projectId,
+            interactionId,
+          }),
+          toolName,
+        ).toMatchObject({ kind: "awaiting", card: { layout, toolName } });
+      }
       expect(port.readInteraction(interactionId)?.status).toBe("pending");
       expect(
         port.readToolCall(runId, {
