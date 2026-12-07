@@ -2590,6 +2590,10 @@
     "newEntry": "新規エントリ",
     "editLockedOtherWindow": "この項目は別のウィンドウで編集中です（読み取り専用）",
     "selectPrompt": "エントリを選択してください",
+    "wide": {
+      "inCenterTab": "この項目は中央のタブで開いています。本文はそちらで編集します。",
+      "bringToFront": "中央で前に出す"
+    },
     "deleteConfirmDesc": "「{{name}}」を削除しますか？この操作は元に戻せません。",
     "editEntry": "エントリ編集",
     "typeLabel": "タイプ",
