@@ -2,10 +2,16 @@ import { afterAll, afterEach, expect, it, vi } from "vitest";
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import type {
   AgentRunInterruptedStatus,
+  AgentRunResumeBatch,
   AgentRunResumeResponses,
 } from "@/../electron/shared/agentRunResumeWire";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import { isBlankAssistantRow } from "@/features/chat/chatMessageRows";
+import {
+  agentResumeBatch,
+  savedResumeToolCalls,
+  seedResumeToolCalls,
+} from "./__fixtures__/agentResumeBatch";
 
 const { executeTool, adoptRun, reserveMessages } = vi.hoisted(() => ({
   executeTool:
@@ -109,18 +115,24 @@ const notify = vi.fn<
   (request: AgentRunNotifyRequest) => { status: "recorded" }
 >(() => ({ status: "recorded" }));
 const checkpoint = vi.fn(() => ({ status: "recorded" }));
+let offeredStatus = status;
+let offeredClaim: typeof claimed & { bundle: { batch?: AgentRunResumeBatch } } =
+  claimed;
+const resumeMark = vi.fn();
 vi.doMock("@/lib/tauri", async (original) => ({
   ...(await original<typeof import("@/lib/tauri")>()),
   invoke: async (command: string, args: AgentRunNotifyRequest) => {
     switch (command) {
       case "agent_run_interrupted_status":
-        return status;
+        return offeredStatus;
       case "agent_run_resume":
-        return claimed;
+        return offeredClaim;
       case "agent_run_notify":
         return notify(args);
       case "agent_run_checkpoint":
         return checkpoint();
+      case "chat_message_metadata_record":
+        return resumeMark(args);
       case "db_execute":
         return { rows: [] };
       default:
@@ -165,7 +177,26 @@ const timeoutMetadata = JSON.stringify({
   stop_reason: "approval_timeout",
 });
 
-async function setup(content = textBeforeApproval) {
+async function setup(
+  content = textBeforeApproval,
+  batch?: AgentRunResumeBatch,
+) {
+  offeredStatus = batch
+    ? { ...status, resumeKind: "batch_resume", waitingFor: "approval" }
+    : status;
+  offeredClaim = batch
+    ? { ...claimed, bundle: { ...claimed.bundle, batch } }
+    : claimed;
+  const row = batch
+    ? {
+        ...reservedRow,
+        content,
+        metadata: JSON.stringify({
+          ...JSON.parse(timeoutMetadata),
+          tool_calls: savedResumeToolCalls,
+        }),
+      }
+    : reservedRow;
   const observeRun = () => {
     const hooks = adoptRun.mock.results[0]!.value;
     return {
@@ -215,11 +246,20 @@ async function setup(content = textBeforeApproval) {
     activeProjectId: session.projectId,
     activeSceneId: session.nodeId,
     sessions: [session],
-    messages: [{ ...reservedRow }],
+    messages: [{ ...row }],
   });
   vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
   vi.spyOn(chatApi, "listSummaries").mockResolvedValue([]);
-  const rows = new Map([[reservedRow.id, reservedRow]]);
+  const rows = new Map([[row.id, row]]);
+  resumeMark.mockImplementation(() => {
+    const metadata = JSON.parse(row.metadata ?? "{}");
+    delete metadata.stop_reason;
+    rows.set(row.id, {
+      ...row,
+      metadata: JSON.stringify({ ...metadata, resuming: true }),
+    });
+    return { updated: 1 };
+  });
   vi.spyOn(chatApi, "listMessages").mockImplementation(async () => [
     ...rows.values(),
   ]);
@@ -254,23 +294,28 @@ async function setup(content = textBeforeApproval) {
     })
     .mockResolvedValue({ blocks: [], stopReason: "end_turn" });
 
+  await useAgentRunInterruptionStore.getState().refresh();
   const selection = await vi.waitFor(() => {
     const state = useAgentRunInterruptionStore.getState();
     const selection = state.selection;
     if (!selection) throw new Error("再開対象が選ばれていません");
-    expect(state.byConversation.get(selection.key)).toEqual(status);
+    expect(state.byConversation.get(selection.key)).toEqual(offeredStatus);
     return selection;
   });
   const task = useAgentRunInterruptionStore
     .getState()
-    .resume(selection, status);
+    .resume(selection, offeredStatus);
   await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
   expect(adoptRun).toHaveBeenCalledOnce();
-  expect(send).toHaveBeenCalledOnce();
-  const [, , audit] = send.mock.calls[0]!;
+  if (batch) expect(send).not.toHaveBeenCalled();
+  else expect(send).toHaveBeenCalledOnce();
+  const audit = send.mock.calls[0]?.[2];
   const [, signal] = begin.mock.calls[0]!;
   expect(begin).toHaveBeenCalledExactlyOnceWith(
-    { executionId: audit?.executionId, toolCallId: "tool" },
+    {
+      executionId: batch?.turns.at(-1)?.executionId ?? audit?.executionId,
+      toolCallId: "tool",
+    },
     signal,
   );
   return {
@@ -281,11 +326,96 @@ async function setup(content = textBeforeApproval) {
     runtime,
     useChatStore,
     reserveMessages,
+    rows,
     ...hooks!,
   };
 }
 
-function expectAbandoned(hooks: Awaited<ReturnType<typeof setup>>) {
+it("最後の executionId で承認を待ち、再満了時に本文と道具の記録を残す", async () => {
+  const batch = seedResumeToolCalls(agentResumeBatch());
+  batch.turns.push({
+    ...batch.turns[0]!,
+    executionId: "last-saved-execution",
+    results: [],
+    toolUses: [
+      { name: "list_chapters", id: "new-tool", input: {} },
+      {
+        name: "update_codex_entry",
+        id: "tool",
+        input: { id: "entry", summary: "新しい人物設定" },
+      },
+    ],
+  });
+  executeTool.mockResolvedValueOnce({
+    name: "list_chapters",
+    toolCallId: "new-tool",
+    content: null,
+    summary: "今回の結果",
+    tokensUsed: 1,
+  });
+  const run = await setup(textBeforeApproval, batch);
+  expect(run.add).not.toHaveBeenCalled();
+  const tool_calls = [
+    ...savedResumeToolCalls.map((record, index) => ({
+      ...record,
+      resultSummary: `固定結果 ${index}`,
+    })),
+    {
+      name: "list_chapters",
+      params: {},
+      resultSummary: "今回の結果",
+      tokensUsed: 1,
+    },
+  ];
+  expect(
+    JSON.parse(
+      run.useChatStore
+        .getState()
+        .messages.find(({ id }) => id === assistant.id)!.metadata!,
+    ),
+  ).toEqual({ tool_calls });
+  run.decide({ kind: "timeout" });
+  await run.task;
+  expectAbandoned(run, 1);
+  expect(executeTool).toHaveBeenCalledWith(
+    "list_chapters",
+    "new-tool",
+    {},
+    undefined,
+    expect.anything(),
+  );
+  expect(resumeMark).toHaveBeenCalledExactlyOnceWith({
+    payload: {
+      messageId: assistant.id,
+      sessionId: "session",
+      projectId: "project",
+      expectedWorkspacePath: "/workspace",
+      kind: "beginResume",
+    },
+  });
+  expect(run.add).toHaveBeenCalledExactlyOnceWith(
+    "session",
+    "assistant",
+    textBeforeApproval,
+    expect.objectContaining({
+      ...assistant,
+      replaceReservedAssistant: true,
+      replacePartialAssistant: true,
+    }),
+  );
+  expect(run.rows.get(assistant.id)).toMatchObject({
+    content: textBeforeApproval,
+  });
+  expect(JSON.parse(run.rows.get(assistant.id)!.metadata!)).toEqual({
+    ...JSON.parse(timeoutMetadata),
+    tool_calls,
+  });
+});
+
+function expectAbandoned(
+  hooks: Awaited<ReturnType<typeof setup>>,
+  completedTools = 0,
+) {
   expect(hooks.signal.aborted).toBe(true);
   expect(hooks.closed).toHaveBeenCalledExactlyOnceWith("abandoned");
   expect(hooks.finalizing).not.toHaveBeenCalled();
@@ -295,7 +425,7 @@ function expectAbandoned(hooks: Awaited<ReturnType<typeof setup>>) {
     ),
   ).toEqual([["resume_ack"], ["closed", "abandoned"]]);
   expect(checkpoint).not.toHaveBeenCalled();
-  expect(executeTool).not.toHaveBeenCalled();
+  expect(executeTool).toHaveBeenCalledTimes(completedTools);
   expect(hooks.useChatStore.getState().isStreaming).toBe(false);
 }
 
