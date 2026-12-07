@@ -143,7 +143,7 @@ actor・送信先・保存する内容は増やさない。承認の記録の中
 
 - **足す欄。** `agent-tool-manifest.json` の `update_event` と `delete_event` の 2 件だけに、`confirmationResolver: "field-authority"` を足す。意味は「確認が要るかは、触れる項目の持ち主で決まる。決めるのは Native」。`requiresUserConfirmation`（`false`／`true`）・`effect`・`approvalMode` は変えない。`remove_event_relation` は AWA/1 の対象外なので足さない。
 - **実行時には読まない。** 承認の判定は今のまま口 A（probe）と Native の検査が行う。欄は、確認の要否の**決め方**を一覧に宣言するもので、個々の呼び出しの要否を一覧だけから解けるようにするものではない（確認 86・起案の ◆T1。GDX-TOOL-001 の本文は変えない）。
-- **整合の検査。** `grimodex-ai` の `build.rs` は、欄が文字列でない・`field-authority` 以外・read の道具に付いている場合にビルドを失敗させる。`scripts/quality/quality-workflow.test.mjs` は、欄を持つのがこの 2 件だけで、値と既存の確認の旗・承認の方式が今のままであることを固定する。`build.rs` は未知のキーを読み飛ばすので、綴り違い（大小文字・下線）のキーはこの試験で落とす。
+- **整合の検査。** `grimodex-ai` の `build.rs` は、欄が文字列でない・`field-authority` 以外・read の道具に付いている場合にビルドを失敗させる。道具の項目には `deny_unknown_fields` を付け、綴り違いのキーが未知の欄として読み飛ばされないようにする（今の 44 件は決まった欄だけを持つ。欄を増やす時は `build.rs` の型に足す）。`scripts/quality/quality-workflow.test.mjs` は、欄を持つのがこの 2 件だけで、値と既存の確認の旗・承認の方式が今のままであることを固定する。
 - **範囲。** 評価の fixture・policy の本文・`evals/` は変えない。道具の定義（モデルに見える schema と説明）は変えないので、定義の固定 bytes は変わらない。旗は開けない。
 
 ## 信頼境界

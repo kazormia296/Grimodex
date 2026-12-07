@@ -10,7 +10,8 @@ struct Manifest {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+// A misspelled key must fail the build, not be skipped as an unknown field.
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Tool {
     name: String,
     capability: String,
