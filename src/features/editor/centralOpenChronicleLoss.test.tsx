@@ -202,7 +202,7 @@ function Detail({ event }: { event: EventRow }) {
               delete: async () => ({ version: 0 }),
               addRelation: async () => {},
               removeRelation: async () => {},
-              setParticipants: async () => ({ version: 0 }),
+              changeParticipants: async () => ({ version: 0 }),
               linkScene: async () => {},
               unlinkScene: async () => {},
             },
