@@ -5252,7 +5252,7 @@
     }
   },
   "externalWrite": {
-    "conflictBody": "Another AI session or MCP changed this content. Reload from the database or keep your edits.",
+    "conflictBody": "Another AI session or MCP changed this content. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite this change when they are saved.",
     "keepMine": "Keep my edits",
     "reload": "Reload from database"
   },
