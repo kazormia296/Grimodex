@@ -138,6 +138,8 @@ export interface CodexEntityReviewProposal {
   readonly status: NarrativeProposalStatus;
   readonly applicability: "applicable" | "blocked";
   readonly displayTitle: string;
+  /** The surface passed to identity resolution before any author edits. */
+  readonly originSurface?: string;
   readonly proposal: BindCodexEntityProposal;
   readonly evidence: readonly CodexReviewEvidenceQuote[];
   readonly safety: CodexEntityProposalSafetyFlags;

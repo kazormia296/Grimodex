@@ -10,7 +10,7 @@ import {
   retireIdentityCorrectionRule,
   type IdentityCorrectionRuleRevisionRow,
 } from "../identityCorrectionApi";
-import { mustLinkRulesForEntry } from "./currentRules";
+import { currentSurfaceRulesForEntry } from "./currentRules";
 import "./learnedRulesTranslations";
 import {
   useReapplyLedgerStore,
@@ -64,7 +64,7 @@ export default function LearnedRulesSection({
   const load = useCallback(async () => {
     try {
       const rows = await listIdentityCorrectionRules(projectId);
-      if (mounted.current) setRules(mustLinkRulesForEntry(rows, entryId));
+      if (mounted.current) setRules(currentSurfaceRulesForEntry(rows, entryId));
     } catch {
       // 読めない時は一覧を出さない（撤回の入口が無いだけで、ほかの操作は止めない）。
     }
@@ -125,7 +125,9 @@ export default function LearnedRulesSection({
   );
 
   const sceneLabel = (rule: IdentityCorrectionRuleRevisionRow): string => {
-    if (rule.scope_kind !== "exact") return t("codex.learnedRules.scopeAny");
+    if (rule.kind === "cannot-link-surface" || rule.scope_kind !== "exact") {
+      return t("codex.learnedRules.scopeAny");
+    }
     const scene = scenes.find((item) => item.id === rule.scope_scene_id);
     // 木を読み込んだ作品に無い場面は、題が空の場面と分けて出す（規則そのものは撤回できる）。
     if (!scene && treeProjectId === projectId) {
@@ -157,7 +159,22 @@ export default function LearnedRulesSection({
               data-testid={`codex-learned-rule-${rule.id}`}
             >
               <span className="min-w-0 flex-1 truncate">
-                {t("codex.learnedRules.rule", { surface: rule.surface_text })}
+                {rule.kind === "cannot-link-surface" ? (
+                  <>
+                    <span aria-hidden="true">
+                      {t("codex.learnedRules.exclusion", {
+                        surface: rule.surface_text,
+                      })}
+                    </span>
+                    <span className="sr-only">
+                      {t("codex.learnedRules.exclusionLabel", {
+                        surface: rule.surface_text,
+                      })}
+                    </span>
+                  </>
+                ) : (
+                  t("codex.learnedRules.rule", { surface: rule.surface_text })
+                )}
                 <span className="ml-2 text-muted-foreground">
                   {sceneLabel(rule)}
                 </span>
@@ -213,7 +230,11 @@ export default function LearnedRulesSection({
         onClose={() => setConfirming(null)}
         testId="codex-learned-rules-confirm"
         title={t("codex.learnedRules.confirmTitle")}
-        description={t("codex.learnedRules.confirmBody")}
+        description={t(
+          confirming?.kind === "cannot-link-surface"
+            ? "codex.learnedRules.confirmExclusion"
+            : "codex.learnedRules.confirmBody",
+        )}
       >
         <DialogFooter className="gap-2 sm:justify-end">
           <button

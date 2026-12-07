@@ -13,6 +13,7 @@ export type NotFixedReason =
 export interface ReapplySummary {
   /** 結び先を直した確認待ちの件数（規則で結んだ分と、元の結び先に戻した分）。 */
   readonly fixed: number;
+  readonly unbound: number;
   /** 直さなかった提案を、理由ごとに（件数が 0 の理由は含めない）。 */
   readonly notFixed: readonly {
     readonly reason: NotFixedReason;
@@ -41,6 +42,7 @@ export function summarizeReapply(
   ];
   return {
     fixed: counts.bound + counts.restored,
+    unbound: counts.unbound,
     notFixed: rows.filter((row) => row.count > 0),
   };
 }
@@ -63,14 +65,17 @@ export function mergeReapplySummaries(
   ];
   const totals = new Map<NotFixedReason, number>();
   let fixed = 0;
+  let unbound = 0;
   for (const summary of summaries) {
     fixed += summary.fixed;
+    unbound += summary.unbound;
     for (const { reason, count } of summary.notFixed) {
       totals.set(reason, (totals.get(reason) ?? 0) + count);
     }
   }
   return {
     fixed,
+    unbound,
     notFixed: order.flatMap((reason) => {
       const count = totals.get(reason) ?? 0;
       return count > 0 ? [{ reason, count }] : [];

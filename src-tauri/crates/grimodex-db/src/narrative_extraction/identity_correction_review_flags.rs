@@ -38,6 +38,12 @@ struct ApplicationRow {
     output_target: Option<BindingTarget>,
 }
 
+#[derive(Default)]
+struct ReviewExclusions {
+    blocked: HashSet<usize>,
+    impacted: HashSet<usize>,
+}
+
 pub(super) fn attach_identity_correction_review_flags(
     conn: &Connection,
     project_id: &str,
@@ -74,6 +80,7 @@ pub(super) fn attach_identity_correction_review_flags(
         return Ok(());
     }
 
+    let mut origin_surfaces = load_origin_surfaces(conn, proposal_set_id)?;
     let excluded = excluded_proposals(conn, project_id, summary, proposals)?;
     let mut records = load_application_rows(conn, project_id, proposal_set_id)?;
     let current_rule_revisions = if records.is_empty() {
@@ -140,6 +147,9 @@ pub(super) fn attach_identity_correction_review_flags(
             .get_mut(index)
             .and_then(Value::as_object_mut)
             .ok_or_else(|| anyhow::anyhow!("identity correction proposal is not an object"))?;
+        if let Some(surface) = origin_surfaces.remove(&proposal_id) {
+            proposal.insert("identityOriginSurface".to_string(), Value::String(surface));
+        }
         proposal.insert(
             "identityRuleBound".to_string(),
             Value::Bool(identity_rule_bound),
@@ -150,14 +160,15 @@ pub(super) fn attach_identity_correction_review_flags(
         );
         proposal.insert(
             "identityRuleExcluded".to_string(),
-            Value::Bool(excluded.contains(&index)),
+            Value::Bool(excluded.blocked.contains(&index)),
         );
         proposal.insert(
             "identityRuleExclusionApplied".to_string(),
             Value::Bool(
-                history
-                    .iter()
-                    .any(|record| record.reason_code == "surface-entry-excluded"),
+                excluded.impacted.contains(&index)
+                    || history
+                        .iter()
+                        .any(|record| record.reason_code == "surface-entry-excluded"),
             ),
         );
     }
@@ -173,14 +184,15 @@ fn exclusion_target<'a>(summary: &'a Value, payload: &'a Value) -> Option<(&'a s
     }
     let entity_ref = binding.get("entityRef")?.as_str()?;
     let entry_id = bound_entry(summary, binding).unwrap_or(entity_ref);
-    Some((
-        entry_id,
-        SurfaceInput {
-            surface: review.get("canonicalName")?.as_str()?.to_owned(),
-            // Excluded entries are project-wide, independent of scene-specific bindings.
-            scene_ids: Vec::new(),
-        },
-    ))
+    Some((entry_id, review_surface_input(review)?))
+}
+
+fn review_surface_input(review: &Value) -> Option<SurfaceInput> {
+    Some(SurfaceInput {
+        surface: review.get("canonicalName")?.as_str()?.to_owned(),
+        // Check the project-wide exclusions even when every scene has a positive binding.
+        scene_ids: Vec::new(),
+    })
 }
 
 fn excludes_entry(resolution: &SurfaceResolution, entry_id: &str) -> bool {
@@ -195,7 +207,14 @@ fn excluded_proposals(
     project_id: &str,
     summary: &Value,
     proposals: &[Value],
-) -> anyhow::Result<HashSet<usize>> {
+) -> anyhow::Result<ReviewExclusions> {
+    let roster_entries: HashSet<_> = summary
+        .pointer("/catalog/entities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entity| entity["sourceKey"].as_str())
+        .collect();
     let (targets, inputs): (Vec<_>, Vec<_>) = proposals
         .iter()
         .enumerate()
@@ -205,21 +224,40 @@ fn excluded_proposals(
                 && proposal["application"].is_null()
         })
         .filter_map(|(index, proposal)| {
-            let (entry, input) = exclusion_target(summary, &proposal["payloadJson"])?;
-            Some(((index, entry), input))
+            let payload = &proposal["payloadJson"];
+            let waiting = matches!(
+                proposal["status"].as_str(),
+                Some("unreviewed" | "held" | "deferred")
+            ) && !roster_entries.is_empty();
+            if let Some((entry, input)) = exclusion_target(summary, payload) {
+                return Some(((index, Some(entry), waiting), input));
+            }
+            if !waiting {
+                return None;
+            }
+            let input = review_surface_input(payload.get("reviewPayload").unwrap_or(payload))?;
+            Some(((index, None, waiting), input))
         })
         .unzip();
+    let mut excluded = ReviewExclusions::default();
     if inputs.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(excluded);
     }
     let resolved = resolve_surfaces(conn, project_id, &inputs)?;
-    Ok(targets
-        .into_iter()
-        .zip(&resolved.resolutions)
-        .filter_map(|((index, entry), resolution)| {
-            excludes_entry(resolution, entry).then_some(index)
-        })
-        .collect())
+    for ((index, entry, waiting), resolution) in targets.into_iter().zip(&resolved.resolutions) {
+        if entry.is_some_and(|entry| excludes_entry(resolution, entry)) {
+            excluded.blocked.insert(index);
+        }
+        if waiting
+            && resolution
+                .excluded_entries
+                .iter()
+                .any(|entry| roster_entries.contains(entry.entry_id.as_str()))
+        {
+            excluded.impacted.insert(index);
+        }
+    }
+    Ok(excluded)
 }
 
 // A rule can be saved after the renderer read the review. The existing decision
@@ -269,6 +307,35 @@ pub(super) fn ensure_binding_can_be_approved(
         }
     }
     Ok(())
+}
+
+fn load_origin_surfaces(
+    conn: &Connection,
+    proposal_set_id: &str,
+) -> anyhow::Result<HashMap<String, String>> {
+    let mut statement = conn.prepare(
+        "SELECT p.id, origin.payload_json
+           FROM narrative_proposals p
+           JOIN narrative_proposal_revisions origin
+             ON origin.proposal_id = p.id AND origin.revision_number = 1
+          WHERE p.proposal_set_id = ?1 AND p.kind = ?2",
+    )?;
+    let rows = statement.query_map(params![proposal_set_id, ENTITY_BIND_KIND], |row| {
+        // An unreadable first revision drops only this field, never the whole review.
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1).ok()))
+    })?;
+    let mut surfaces = HashMap::new();
+    for row in rows {
+        let (id, payload) = row?;
+        let Some(Ok(payload)) = payload.map(|text| serde_json::from_str::<Value>(&text)) else {
+            continue;
+        };
+        let review = payload.get("reviewPayload").unwrap_or(&payload);
+        if let Some(surface) = review.get("canonicalName").and_then(Value::as_str) {
+            surfaces.insert(id, surface.to_owned());
+        }
+    }
+    Ok(surfaces)
 }
 
 fn load_application_rows(
@@ -759,6 +826,44 @@ mod tests {
     }
 
     #[test]
+    fn current_roster_exclusion_blocks_bulk_without_application_history() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            insert_exclusion(conn)?;
+            conn.execute(
+                "UPDATE narrative_proposal_sets SET summary_json = ?1 WHERE id = ?2",
+                params![
+                    json!({"catalog": {"entities": [{"ref": "K0001", "sourceKey": "entry-2"}]}})
+                        .to_string(),
+                    SET_ID
+                ],
+            )?;
+            for (id, status, payload) in [
+                ("new", "unreviewed", create_new("  NELU ")),
+                ("held", "held", create_new("Nelu")),
+                ("bound", "unreviewed", bound_to("Nelu", "K0001")),
+                ("rejected", "rejected", create_new("Nelu")),
+                ("other", "unreviewed", create_new("Vilu")),
+            ] {
+                insert_proposal(conn, id, ENTITY_BIND_KIND, status, &payload)?;
+            }
+            Ok(())
+        })?;
+        let proposals = bundle_proposals(&db)?;
+        assert_eq!(proposals.len(), 5);
+        for row in proposals {
+            let id = row["proposalId"].as_str().expect("proposal id");
+            assert_eq!(row["identityRuleExcluded"], id == "bound", "{id}");
+            assert_eq!(
+                row["identityRuleExclusionApplied"],
+                matches!(id, "new" | "held" | "bound"),
+                "{id}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn exclusion_applied_follows_proposal_history_after_rule_retirement() -> anyhow::Result<()> {
         let db = fixture();
         db.with_conn(|conn| {
@@ -1197,6 +1302,62 @@ mod tests {
     }
 
     #[test]
+    fn review_origin_surface_uses_revision_one_in_both_payload_formats() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            let origin = bound_to("Test Name", "K0001");
+            for (id, payload) in [
+                ("envelope", &origin),
+                ("legacy", &origin["reviewPayload"]),
+                ("missing", &json!({})),
+            ] {
+                insert_proposal(conn, id, ENTITY_BIND_KIND, "unreviewed", payload)?;
+                append_revision(conn, id, &format!("{id}-r2"), 2, &bound_to("Test", "K0001"))?;
+            }
+            Ok(())
+        })?;
+        let rows = bundle_proposals(&db)?;
+        assert_eq!(rows.len(), 3);
+        for row in rows {
+            assert_eq!(row["payloadJson"]["reviewPayload"]["canonicalName"], "Test");
+            match row["proposalId"].as_str() {
+                Some("envelope" | "legacy") => {
+                    assert_eq!(row["identityOriginSurface"], "Test Name");
+                }
+                Some("missing") => assert!(row.get("identityOriginSurface").is_none()),
+                id => panic!("unexpected proposal id: {id:?}"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_first_revision_only_drops_its_origin_surface() -> anyhow::Result<()> {
+        let db = fixture();
+        db.with_conn(|conn| {
+            for (id, unreadable) in [("blob", "X'7B7D'"), ("utf8", "CAST(X'FF' AS TEXT)")] {
+                insert_proposal(conn, id, ENTITY_BIND_KIND, "unreviewed", &json!({}))?;
+                append_revision(conn, id, &format!("{id}-r2"), 2, &bound_to("Test", "K0001"))?;
+                conn.execute(
+                    &format!(
+                        "UPDATE narrative_proposal_revisions SET payload_json = {unreadable}
+                          WHERE id = ?1"
+                    ),
+                    [format!("{id}-r1")],
+                )?;
+            }
+            Ok(())
+        })?;
+        let rows = bundle_proposals(&db)?;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["payloadJson"]["reviewPayload"]["canonicalName"], "Test");
+            assert!(row.get("identityOriginSurface").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn review_flags_are_only_added_to_entity_bind_proposals() {
         let db = fixture();
         db.with_conn(|conn| {
@@ -1239,6 +1400,7 @@ mod tests {
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
         let mut bind_keys = expected_base_keys.clone();
+        bind_keys.insert("identityOriginSurface".to_string());
         bind_keys.insert("identityRuleBound".to_string());
         bind_keys.insert("identityRuleChanged".to_string());
         bind_keys.insert("identityRuleExcluded".to_string());
