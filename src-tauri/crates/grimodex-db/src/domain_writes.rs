@@ -3265,7 +3265,7 @@ fn live_scene_subtree_count_from_snapshots(root_id: &str, snapshots: &[Value]) -
     visit(root_id, &nodes, &children, true, &mut HashSet::new())
 }
 
-fn tree_object_key(snapshot: &Value, node_id: &str) -> Value {
+pub(crate) fn tree_object_key(snapshot: &Value, node_id: &str) -> Value {
     if snapshot.get("nodeType").and_then(Value::as_str) == Some("scene") {
         json!({ "kind": "scene", "sceneId": node_id })
     } else {
@@ -4003,6 +4003,8 @@ pub fn tree_node_delete_with_authority(
         // phase の台帳の after は anchor を含むので、変わった phase の事象を同じ transaction に残す。
         let phase_cascade =
             crate::phase_cascade_feed::collect_anchored_in(&tx, &payload.project_id, &deleted_ids)?;
+        let references =
+            crate::reference_cascade_feed::collect_for_tree(&tx, &payload.project_id, &deleted_ids)?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -4030,8 +4032,9 @@ pub fn tree_node_delete_with_authority(
             params![payload.node_id, payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "tree node '{}' not found", payload.node_id);
-        let phase_cascade_events =
+        let mut cascade_events =
             crate::phase_cascade_feed::update_events(&tx, phase_cascade, "/anchorNodeId")?;
+        cascade_events.extend(references.update_events(&tx, &payload.project_id)?);
         let journal_id = payload
             .undo_journal_id
             .clone()
@@ -4126,7 +4129,7 @@ pub fn tree_node_delete_with_authority(
                             ),
                         )
                     })
-                    .chain(phase_cascade_events.into_iter().map(Ok))
+                    .chain(cascade_events.into_iter().map(Ok))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             },
         )?;

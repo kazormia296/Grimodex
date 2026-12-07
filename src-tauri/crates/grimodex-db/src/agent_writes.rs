@@ -3314,6 +3314,7 @@ pub(crate) fn delete_codex_entry_cascade(
     } else {
         std::collections::BTreeSet::new()
     };
+    let references = crate::reference_cascade_feed::collect_for_codex(conn, project_id, entry_id)?;
     let deleted = match expected_version {
         Some(version) => conn.execute(
             "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
@@ -3336,15 +3337,18 @@ pub(crate) fn delete_codex_entry_cascade(
             "codex entry '{entry_id}' not found in project '{project_id}' during restore"
         );
     }
-    if pov_scene_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    crate::narrative_extraction::refresh_scene_scope_source_tokens_in_tx(
-        conn,
-        project_id,
-        &pov_scene_ids,
-        &chrono::Utc::now().to_rfc3339(),
-    )
+    let mut events = if pov_scene_ids.is_empty() {
+        Vec::new()
+    } else {
+        crate::narrative_extraction::refresh_scene_scope_source_tokens_in_tx(
+            conn,
+            project_id,
+            &pov_scene_ids,
+            &chrono::Utc::now().to_rfc3339(),
+        )?
+    };
+    events.extend(references.update_events(conn, project_id)?);
+    Ok(events)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5584,7 +5588,7 @@ fn codex_entry_type_in_tx(
 /// - removing an entry that is some Scene's POV is never refused, but those
 ///   Scenes' Scope generation advances (the FK clears the POV).
 ///
-/// Returns the `scene-scope` feed events for the caller to append.
+/// Returns the Scope and reference cascade feed events for the caller to append.
 fn replay_undo_journal_via_core_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -5629,6 +5633,9 @@ fn replay_undo_journal_via_core_in_tx(
     } else {
         None
     };
+    let references = (guarded && row.op_kind == "create" && direction == "undo")
+        .then(|| crate::reference_cascade_feed::collect_for_codex(conn, project_id, &row.entity_id))
+        .transpose()?;
     match direction {
         "undo" => {
             grimodex_core::undo_journal::revert_undo_journal_in_tx(conn, project_id, journal_id)?
@@ -5677,6 +5684,9 @@ fn replay_undo_journal_via_core_in_tx(
                 &now,
             )?,
         );
+    }
+    if let Some(references) = references {
+        events.extend(references.update_events(conn, project_id)?);
     }
     Ok(events)
 }
@@ -23491,10 +23501,14 @@ pub(crate) mod tests {
                     delete_codex_entry_cascade(conn, &project_id, "pov-direct", Some(1))
                 })
                 .expect("direct cascade delete");
-            assert_eq!(events.len(), 1);
+            assert_eq!(events.len(), 2);
             assert_eq!(
                 events[0].object_key,
                 json!({ "kind": "scene-scope", "sceneId": scene_id })
+            );
+            assert_eq!(
+                events[1].object_key,
+                json!({ "kind": "scene", "sceneId": scene_id })
             );
         }
     }
@@ -23718,3 +23732,7 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reference_cascade_feed_tests.rs"]
+mod reference_cascade_feed_tests;

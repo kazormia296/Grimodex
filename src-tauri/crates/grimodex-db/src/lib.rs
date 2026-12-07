@@ -941,6 +941,7 @@ pub mod ai_audit;
 pub mod backup_restore;
 pub(crate) mod canonical_feed_snapshots;
 pub(crate) mod phase_cascade_feed;
+mod reference_cascade_feed;
 pub mod change_events;
 #[cfg(any(test, feature = "native-current-human-capture"))]
 pub mod chat_typed_writes;
