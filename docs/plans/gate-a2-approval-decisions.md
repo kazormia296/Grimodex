@@ -241,3 +241,17 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 4. event 2 本と参加者の layout。
 
 カードの中身（hidden の名前を含む）が台帳 summary・AI への結果・記録に入らないことは第 3 段の spec で固定する。実 Native の保存値との一致は pipeline spec（CI のみ）で固定する。この表の `update_event`・`set_event_participants` は、書込みの許可の経路（承認後の `humanApproval` の flag が今の Native の更新側で false）を第 3 段で確かめる。
+
+### 12.7 出来事の 3 道具の読み（3-1c、2026-12-08）
+
+`create_event`・`update_event`・`set_event_participants` のカードの値は、main の中で Native の読みの口（12.6 の 3）を呼んで作る。観測（`summary`・`basis`・`baseVersions`・`expected`）と対象の拒否条件は変えない。口の失敗・拒否・版の不一致ではカードの値を付けず、`input_unsupported` で断る。持ち主の確認（`assertLive`）は口の呼び出しの前後に当て、失敗は飲み込まない。
+
+- **口に渡す入力は、承認の後に書かれる値と同じにする。** executor が欄を変える・落とす・失敗する入力はカードを作らない（`null`、前後の空白、列挙の外、有限でない数、`update_event` の `note`・`revealSceneId` 以外の空文字など）。`create_event` の題は trim して渡す。
+- **`update_event` の題に前後の空白がある時は作らない（閉じる側の読み）。** 12.4 の「更新は生の値」は、出来事の executor が更新の題も trim するので当てはまらない（コードの読み）。保存はできる入力を断る制限が残る。
+- **版**：`update_event` と参加者は、口の `eventVersion` が観測の行の版と同じ時だけ値を付ける。2 つの読みは別の取引なので、同じでない時は付けない。
+
+残る点：
+
+- 承認の経路（router と台帳）を通した、出来事の道具の往復の試験はまだ無い。実 Native の spec は、reader の値と、同じ形の入力で writer を直接呼んだ後の行の一致を固定する。
+- 名前の対応は id から名前の 1 つの表なので、Codex と場面が同じ id だと名前が入れ替わる。id は UUID（reader の他の道具と同じ性質）。
+- 書込みの `requestId` は道具名・作品・呼び出し ID の hash なので、別の応答が同じ呼び出し ID を使うと、違う内容の作成は書込みで断られる（承認の有無に関係なく前からある性質。コードの読み、未再現）。読みの口は再送の判定をしない。

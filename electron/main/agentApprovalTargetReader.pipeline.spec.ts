@@ -223,6 +223,222 @@ async function startWorkspace(): Promise<{
 }
 
 describe("agent approval target reader through the real Native addon", () => {
+  it("shows the values written by all three event tools", async () => {
+    const { backend, projectId, readDb } = await startWorkspace();
+    const readRows = async (sql: string, params: unknown[]) =>
+      (await readDb(sql, params, "all")).rows;
+    const readTarget = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend },
+    });
+    const read = (toolName: string, modelInput: Record<string, unknown>) =>
+      readTarget({ projectId, toolName, modelInput });
+    const context = (action: string) => ({
+      ...agentWriteContext(
+        projectId,
+        `agent-tool:approval-event-preview-${action}`,
+      ),
+      surface: "in-app-agent",
+    });
+    const [scene] = await readRows(
+      "SELECT id, title FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' ORDER BY id LIMIT 1",
+      [projectId],
+    );
+    const sceneId = scene?.[0];
+    if (typeof sceneId !== "string") throw new Error("missing fixture scene");
+    const [initialEntry, replacementEntry] = await Promise.all(
+      ["initial", "replacement"].map(async (name) =>
+        writerResult<{ entityId: string }>(
+          await backend.agentCodexCreate({
+            ...context(name),
+            entryId: `approval-event-${name}-${projectId}`,
+            typeSlug: "character",
+            name,
+            summary: null,
+            content: "{}",
+            authorshipSpans: [],
+          }),
+        ),
+      ),
+    );
+    const initialId = initialEntry!.entityId;
+    const replacementId = replacementEntry!.entityId;
+    const eventId = `approval-event-preview-${projectId}`;
+    const params = [projectId, eventId];
+    const participantRows = () =>
+      readRows(
+        `SELECT p.codex_entry_id, p.role FROM event_participants AS p
+        JOIN events AS e ON e.id = p.event_id WHERE e.project_id = ? AND e.id = ?
+        ORDER BY p.codex_entry_id`,
+        params,
+      );
+    const eventColumns = {
+      title: "title",
+      note: "note",
+      kind: "kind",
+      precision: "precision",
+      startGranularity: "start_granularity",
+      endGranularity: "end_granularity",
+      startTime: "start_time",
+      endTime: "end_time",
+      startMinute: "start_minute",
+      endMinute: "end_minute",
+      primaryCodexId: "primary_codex_id",
+      locationCodexId: "location_codex_id",
+      revealSceneId: "reveal_scene_id",
+    };
+    const eventRows = () =>
+      readRows(
+        `SELECT ${Object.values(eventColumns).join(", ")} FROM events WHERE project_id = ? AND id = ?`,
+        params,
+      );
+    const storedEvent = async () => {
+      const [row] = await eventRows();
+      if (!row) throw new Error("missing stored event");
+      return Object.fromEntries(
+        Object.keys(eventColumns).map((key, index) => [key, row[index]]),
+      );
+    };
+    const cardAfter = (card: ReturnType<typeof buildCard>) => {
+      if (card.layout !== "fields") throw new Error("expected event fields");
+      return Object.fromEntries(
+        card.fields.map(({ field, after }) => {
+          let value: unknown = null;
+          if (after?.kind === "text") value = after.text;
+          if (after?.kind === "number") value = after.value;
+          if (after?.kind === "refs") {
+            const ids = after.refs.map(({ id }) => id);
+            value =
+              field === "participantCodexIds" || field === "sceneIds"
+                ? ids
+                : ids[0];
+          }
+          return [field, value];
+        }),
+      );
+    };
+
+    const createInput = {
+      title: "  Previewed event  ",
+      note: "Event note",
+      startTime: 12,
+      startMinute: 60,
+      endTime: 13,
+      endMinute: 120,
+      precision: "exact",
+      primaryCodexId: initialId,
+      revealSceneId: sceneId,
+      participantCodexIds: [initialId, initialId],
+      sceneIds: [sceneId],
+    };
+    const createCard = buildCard(
+      "create_event",
+      createInput,
+      await read("create_event", createInput),
+    );
+    expect(await eventRows()).toEqual([]);
+    await backend.agentEventCreate({
+      ...context("create"),
+      ...createInput,
+      eventId,
+      title: createInput.title.trim(),
+      detail: null,
+      laneGroup: null,
+      locationCodexId: null,
+      kind: "generic",
+    });
+    const sceneLinks = await readRows(
+      `SELECT l.scene_id FROM scene_events AS l JOIN events AS e ON e.id = l.event_id
+        WHERE e.project_id = ? AND e.id = ? ORDER BY l.scene_id`,
+      params,
+    );
+    const beforeUpdate = await storedEvent();
+    expect(cardAfter(createCard)).toEqual({
+      ...Object.fromEntries(
+        Object.entries(beforeUpdate).filter(([, value]) => value !== null),
+      ),
+      participantCodexIds: (await participantRows()).map(([id]) => id),
+      sceneIds: sceneLinks.map(([id]) => id),
+    });
+    expect(createCard).toMatchObject({
+      fields: expect.arrayContaining([
+        {
+          field: "revealSceneId",
+          before: null,
+          after: { kind: "refs", refs: [{ id: sceneId, label: scene?.[1] }] },
+        },
+      ]),
+    });
+
+    const updateInput = {
+      eventId,
+      title: "Updated event",
+      note: "",
+      revealSceneId: "",
+      primaryCodexId: replacementId,
+      startGranularity: "day",
+      endGranularity: "none",
+    };
+    const updateTarget = await read("update_event", updateInput);
+    const updateCard = buildCard("update_event", updateInput, updateTarget);
+    expect(await storedEvent()).toEqual(beforeUpdate);
+    await backend.agentEventUpdate({
+      ...context("update"),
+      ...updateInput,
+      baseVersion: updateTarget?.baseVersions?.[0]?.version,
+    });
+    const afterUpdate = await storedEvent();
+    expect(afterUpdate).not.toEqual(beforeUpdate);
+    expect(cardAfter(updateCard)).toEqual(
+      Object.fromEntries(
+        Object.entries(afterUpdate).filter(
+          ([key, value]) => value !== beforeUpdate[key],
+        ),
+      ),
+    );
+    expect(updateCard).toMatchObject({
+      fields: expect.arrayContaining([
+        {
+          field: "primaryCodexId",
+          before: { kind: "refs", refs: [{ id: initialId, label: "initial" }] },
+          after: {
+            kind: "refs",
+            refs: [{ id: replacementId, label: "replacement" }],
+          },
+        },
+      ]),
+    });
+
+    const participantsInput = { eventId, codexEntryIds: [replacementId] };
+    const participantsTarget = await read(
+      "set_event_participants",
+      participantsInput,
+    );
+    const participantsCard = buildCard(
+      "set_event_participants",
+      participantsInput,
+      participantsTarget,
+    );
+    if (participantsCard.layout !== "participants")
+      throw new Error("expected event participants");
+    expect(await participantRows()).toEqual([[initialId, null]]);
+    await backend.agentEventSetParticipants({
+      ...context("participants"),
+      ...participantsInput,
+      baseVersion: participantsTarget?.baseVersions?.[0]?.version,
+    });
+    expect(participantsCard.after).toEqual([
+      {
+        entry: { id: replacementId, label: "replacement" },
+        role: null,
+        retained: false,
+      },
+    ]);
+    expect(
+      participantsCard.after.map(({ entry, role }) => [entry.id, role]),
+    ).toEqual(await participantRows());
+  });
+
   it("matches Native rows and writers, then reaches pending in the real exchange", async () => {
     const ws = await startWorkspace();
     const { backend, projectId, readDb } = ws;
