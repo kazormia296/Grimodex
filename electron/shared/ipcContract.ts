@@ -54,6 +54,12 @@ import {
   isAuthorMemorySettingChange,
   type AuthorMemorySettingChange,
 } from "./authorMemorySettings.js";
+import {
+  assertNoHumanApprovalInRequest,
+  assertNoHumanApprovalKey,
+  MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
+  readMainEventUpdateApproval,
+} from "./humanApprovalGuard.js";
 import { MODEL_CAPABILITY_SNAPSHOT_COMMAND } from "./modelCapabilitySnapshotWire.js";
 import {
   MASTRA_AGENT_TURN_ANSWER_COMMAND,
@@ -193,6 +199,14 @@ export class WireErrorValue extends Error {
     this.name = "WireErrorValue";
   }
 }
+
+// Electron main attaches the approval it issued with these (DR-AWA-11-3).
+export {
+  attachMainEventUpdateApproval,
+  MAIN_EVENT_UPDATE_APPROVAL_SIDECAR,
+  readMainEventUpdateApproval,
+  type AgentEventUpdateApproval,
+} from "./humanApprovalGuard.js";
 
 /**
  * 未知コマンドの安定マーカー（§4.3）。renderer 側の debugLog 集計
@@ -706,6 +720,7 @@ export interface IdentityCorrectionRuleReapplyPayload {
 export interface IdentityCorrectionRuleReapplyResult {
   readonly counts: {
     readonly bound: number;
+    readonly unbound: number;
     readonly restored: number;
     readonly unchanged: number;
     readonly conflict: number;
@@ -12488,28 +12503,33 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
       ),
   },
   agent_event_update: {
-    run: async (b, a) =>
-      parseWire(
+    run: async (b, a) => {
+      assertNoHumanApprovalInRequest(a);
+      const payload = requireEventMutationPayload(a, "agent_event_update");
+      assertNoHumanApprovalKey(payload);
+      const approval = readMainEventUpdateApproval(a, payload.projectId);
+      return parseWire(
         await b.agentEventUpdate(
-          requireEventMutationPayload(a, "agent_event_update"),
+          approval ? { ...payload, humanApproval: approval } : payload,
         ),
-      ),
+      );
+    },
   },
   event_update: {
-    run: async (b, a) =>
-      parseWire(
-        await requireNapiMethod(
-          b,
-          b.eventUpdate,
-          "eventUpdate",
-        )(
-          requireEventMutationPayload(
-            a,
-            "event_update",
-            RENDERER_CHRONICLE_AUTHORITY_ROUTES,
-          ),
-        ),
-      ),
+    run: async (b, a) => {
+      assertNoHumanApprovalInRequest(a);
+      if (Object.hasOwn(a, MAIN_EVENT_UPDATE_APPROVAL_SIDECAR))
+        throw new Error("IPC_INVALID_REQUEST: Unsupported request fields");
+      const payload = requireEventMutationPayload(
+        a,
+        "event_update",
+        RENDERER_CHRONICLE_AUTHORITY_ROUTES,
+      );
+      assertNoHumanApprovalKey(payload);
+      return parseWire(
+        await requireNapiMethod(b, b.eventUpdate, "eventUpdate")(payload),
+      );
+    },
   },
   agent_event_delete: {
     run: async (b, a) =>
@@ -14112,6 +14132,7 @@ export async function dispatchInvoke(
   deps: DispatchDeps,
 ): Promise<Envelope> {
   try {
+    assertNoHumanApprovalInRequest(args);
     if (Object.hasOwn(NAPI_COMMANDS, cmd)) {
       if (!deps.backend) {
         return failureEnvelope(`${IPC_BACKEND_UNAVAILABLE_MARKER} ${cmd}`);

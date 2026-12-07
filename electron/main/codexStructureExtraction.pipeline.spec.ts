@@ -3072,6 +3072,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     const bound = await reapplyIdentityCorrectionRule(projectId, rule.id);
     expect(bound.counts).toEqual({
       bound: 1,
+      unbound: 0,
       restored: 0,
       unchanged: 0,
       conflict: 0,
@@ -3174,6 +3175,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     const restored = await reapplyIdentityCorrectionRule(projectId, retired.id);
     expect(restored.counts).toEqual({
       bound: 0,
+      unbound: 0,
       restored: 1,
       unchanged: 0,
       conflict: 0,
@@ -3228,6 +3230,195 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       decision: "rejected",
       edits: {},
     });
+  });
+
+  it("作品全体の除外規則で確認待ちの結び先を外し、再読込みできる", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-unbind-"));
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const { path: workspacePath, projectId } = ok<{
+      path: string;
+      projectId: string;
+    }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: workspacePath }));
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const openRevision = 1;
+    setCurrentWorkspaceIdentity({ path: workspacePath, openRevision });
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { buildProjectNarrativeSnapshot } = await renderer(
+      "@/application/narrative-extraction/projectSnapshotAdapter",
+    );
+    const { createCodexEntry, listCodexEntries } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const { createNode } = await renderer("@/features/tree/api");
+    const { createIdentityCorrectionRule, reapplyIdentityCorrectionRule } =
+      await renderer("@/features/codex/identityCorrectionApi");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+
+    const folderId = "csx-unbind-folder";
+    const scope = { projectId, workspacePath, openRevision, folderId };
+    const sceneId = "csx-unbind-scene";
+    const entryId = "csx-unbind-entry";
+    const surface = "ノルカ";
+    await createNode({
+      id: folderId,
+      projectId,
+      nodeType: "folder",
+      title: "試験用",
+      sortOrder: "zz-unbind",
+    });
+    await createNode({
+      id: sceneId,
+      projectId,
+      parentId: folderId,
+      nodeType: "scene",
+      title: surface,
+      sortOrder: "zz-unbind",
+      content: JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [{ type: "text", text: `${surface}は歩いた。` }],
+          },
+        ],
+      }),
+    });
+    await createCodexEntry({
+      id: entryId,
+      projectId,
+      type: "character",
+      name: surface,
+    });
+    const catalogs = api.buildCodexStructureCatalogs({
+      entries: await listCodexEntries(projectId),
+      projectTypes: await listCodexTypes(projectId),
+    });
+    const entry = (
+      catalogs.existingCatalog as {
+        sourceKey: string;
+        ref: string;
+        typeRef: string;
+      }[]
+    ).find((row) => row.sourceKey === entryId)!;
+    const sceneScope = {
+      projectId,
+      folderId,
+      sceneIds: [sceneId],
+      language: "ja",
+      authority: captureMutationAuthority(projectId, getCurrentProjectId),
+    };
+    const snapshot = await buildProjectNarrativeSnapshot(sceneScope);
+    expect(snapshot.ok).toBe(true);
+    const [document] = snapshot.snapshot.documents;
+    expect(document.canonical.text).toContain(surface);
+    const store = useCodexStructureExtractionStore;
+    store.getState().clearProjection();
+    const live = await api.startCodexStructureExtraction({
+      ...scope,
+      ...sceneScope,
+      useAi: false,
+      existingEntries: catalogs.existingCatalog,
+      typeCatalog: catalogs.typeCatalog,
+      existingRelations: [],
+      heuristicSeeds: [
+        {
+          surface,
+          existingRef: entry.ref,
+          typeRef: entry.typeRef,
+          evidence: [
+            {
+              anchorId: "csx-unbind-anchor",
+              documentRef: document.ref,
+              sceneId,
+              quote: surface,
+              method: "exact",
+            },
+          ],
+        },
+      ],
+    });
+    store.getState().setProjection(live);
+
+    type Proposal = {
+      proposalId: string;
+      revisionId: string;
+      displayTitle: string;
+      status: string;
+      proposal: { payload: { binding: { kind: string; entityRef?: string } } };
+    };
+    const target = (live.proposals as Proposal[]).find(
+      (proposal) => proposal.displayTitle === surface,
+    )!;
+    const binding = target.proposal.payload.binding;
+    expect(target.status).toBe("unreviewed");
+    expect(binding.kind).toBe("bind-existing");
+    expect(
+      api.resolveCodexEntitySourceKey(binding.entityRef, live.catalog),
+    ).toBe(entryId);
+
+    const exclusion = await createIdentityCorrectionRule(projectId, {
+      kind: "cannot-link-surface",
+      scopeKind: "any",
+      surfaceText: surface,
+      entryId,
+    });
+    const reapplied = await reapplyIdentityCorrectionRule(
+      projectId,
+      exclusion.id,
+    );
+    expect(reapplied.counts.unbound).toBe(1);
+
+    const findTarget = (proposals: Proposal[]) =>
+      proposals.find((proposal) => proposal.proposalId === target.proposalId)!;
+    await api.refreshCodexStructureReviewAfterRuleReapply();
+    const unbound = findTarget(store.getState().projection.proposals);
+    expect(unbound.revisionId).not.toBe(target.revisionId);
+    expect(unbound.status).toBe("unreviewed");
+    expect(unbound.proposal.payload.binding).toEqual({
+      kind: "unresolved",
+      candidates: [],
+      allowCreateNew: false,
+    });
+
+    store.getState().clearProjection();
+    const restored = await api.restoreCodexStructureExtractionReview(scope);
+    expect(restored.runId).toBe(live.runId);
+    const persisted = findTarget(restored.proposals);
+    expect(persisted.revisionId).toBe(unbound.revisionId);
+    expect(persisted.proposal.payload.binding).toEqual(
+      unbound.proposal.payload.binding,
+    );
   });
 
   it("前の解析で作者がした判断を、引き継ぎの読み取りが返す", async () => {

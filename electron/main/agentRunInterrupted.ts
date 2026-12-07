@@ -271,7 +271,12 @@ function fixed(
 }
 
 type Plan =
-  | { next: "discard"; user: InterruptedUserMessage | null }
+  | {
+      next: "discard";
+      user: InterruptedUserMessage | null;
+      // 部分保存の assistant 行の参照。無ければ null（DR-A3R-12）。
+      assistant: InterruptedMessageRef | null;
+    }
   | {
       next: "finish_replay";
       user: InterruptedUserMessage | null;
@@ -599,7 +604,13 @@ async function classify(
     plan:
       checkpoint && "originUnavailable" in checkpoint
         ? "unavailable"
-        : { next: "discard", user },
+        : {
+            next: "discard",
+            user,
+            assistant: assistantPartial
+              ? (checkpoint?.origin?.assistant ?? null)
+              : null,
+          },
   });
 
   if (!checkpoint)
@@ -827,7 +838,12 @@ export async function readInterruptedContent(
     const { plan } = state;
     const message = preservationContent(plan);
     return plan.next === "discard"
-      ? { status: "found", next: "discard", assistantMessage: null, ...message }
+      ? {
+          status: "found",
+          next: "discard",
+          assistantMessage: plan.assistant,
+          ...message,
+        }
       : {
           status: "found",
           next: "finish_replay",

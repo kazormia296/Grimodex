@@ -223,3 +223,17 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   6. **固定結果の文言は A2 の担当の決定に従う**（第 5 節）。6b-1 は文言を引数で受け、仮の文言を置かない。
   7. **`canonicalArgs` の往復**：`serde_json` は `preserve_order`（`grimodex-db`・`src-tauri` の `Cargo.toml`）なので、台帳の引数のキー順は保たれる見込み（ソースの確認。実測は 10 の実 Native の spec で、元の `input` と深い等価を確かめる）。照合に args のキー順を使わない。
 - 順番：6b-1（純関数）→ 6b-2（wire）→ 6b-3（claim への接続）。5b は 7 の前。wire の PR の前に renderer の gzip を測る（DR-A3R-10）。
+
+### DR-A3R-14 6b-3② 現在値の読み口と信頼境界（2026-12-07、6b-3 の調査から）
+
+- 事実（Codex の調査と GDX-PRECHECK-001 の確認）：`batch_resume` は露出（結果・注入）を持つので、`judgeResume` の入力 `now`（項目の版と `context_mode`、Phase、シーン順、解決モード）と、結果の basis の現在の版を、main が**今の DB から**読む必要がある。今の `before_response` は露出が空なので現在値を読まない。再利用できる Mastra 経路の読み（`createMainReadDb` ほか）は表単位の許可で全 project・全列を読めて旗 L の後ろにあり、判定に本文は要らない（`decideCodexAiVisibility` は本文を通すだけで、可視性は `context_mode`・Phase の上書きの印・アンカー・順序だけで決まる。`codexAiVisibility.ts:361-409`）。
+- 決定（Mastra の起案。DR-INT-A3B-1 の 4 条件の範囲内。新しい送信先・保存・閾値の変更・契約・authority を足さないので GDX-PRECHECK-001 の前提確認は不要。統合へ通知する）：
+  1. **読み手は照合済みの Run の持ち主の main だけ。** project・session・run・workspace の束縛は既存の `reader`（`readyRead`）の内側で行い、renderer は `runId`／`expectedVersion` 以外を渡さない。読みは `checkGates` と同じ形（`reader.read(() => backend.dbExecute(sql, params, mode, identity))`）で、各読みの前後に束縛を確かめる。
+  2. **読みは列を明示した SQL で行い、本文・要約・上書き本文を取り出さない。** 項目は `id`・`version`・`context_mode`、Phase は `id`・`entry_id`・`anchor_node_id`・`version`・`context_mode_override`・`created_at` と、上書き欄の**有無だけ**（`CASE WHEN … IS NULL THEN NULL ELSE '' END`。本文は DB の外へ出さない）。`judgeResume` へは中立値（本文 `""`）を渡す。中立値で判定が変わらないことは、本物の値と中立値の両方で同じ判定表を回す試験で固定する。
+  3. **全ての読みに project 条件を付ける。** 項目は `project_id = ? AND id IN (…)`（露出の項目 ID だけ）、Phase は**project 条件で読めた項目の ID だけ**から `entry_id IN (…)`（`codex_entry_phases` に `project_id` が無いため。その項目の現在の全件を読む。保存済みの Phase ID だけでは `story` のフォールバックが変わる）、シーン順は `tree_nodes` の `project_id = ? AND archived_at IS NULL` と `projects.id = ?` の解決モード。basis の版は `tree_nodes`（`project_id`・`archived_at IS NULL`）、`codex_entries`（項目と同じ読み）、`codex_detail_definitions`（`project_id`）、`codex_detail_values`（親の `codex_entries.project_id` を結合）。Phase・詳細値を、別 project の項目の ID で引かない。
+  4. **件数の上限は読む前に課す。** 露出の項目 ID の異なり数と basis の異なり数が上限（`MAX_EXPOSURE_ITEMS` 4096 を目安。実装で定数にする）を超える回は、読まずに「判定できない」（止める）。IN の ID は 500 個ごとに分ける。外側の期限は既存の 5 秒に従う。
+  5. **失敗は止める側。** 読みの失敗（SQL の例外・行の形の不正・重複）と件数超過・未知の basis 種別は `unverifiable`。project 条件で**見つからない**（消えた）項目・basis は失敗ではなく「無い」として扱う（項目は `entries` に入れず `judgeResume` が tool 結果を外す。basis の版は `null` で `collectBasisStrips` が外す）。束縛の変化は握りつぶさず投げ直す：`ReadFailure` と、reader の close admission が投げる素の `Error`（`AGENT_RUN_QUIESCING`・`AGENT_RUN_WORKSPACE_CHANGED`・`AGENT_RUN_NOT_RECORDING`。呼び手が `conflict` などに写す）。値はログに出さない。
+  6. **読みの結果は main の中だけで使う。** `judgeResume` と `collectBasisStrips` の入力にして捨て、renderer には畳み込み済みの `batch` だけを返す（DR-A3R-13）。保存しない。
+  7. **claim の前後の読みは一時点の像でない**（別々の SELECT）。接続の段（6b-3③）は、claim 後に読み直した判定が、`strip` の集合まで同じでなければ中断へ戻す。
+- 残る制限：複数の SELECT は一時点の DB 像を保証しない。claim 後から loop の初回送信までの変化は、既存の step／digest の再照合と、送信前の再照合の範囲を超えて確かめない。
+- 順番：6b-3①（純関数、#1560）→ **6b-3②（この読み口。呼び手なし）** → 6b-3③（claim への接続。利用者に見える段なので、出す前に統合へ知らせる）。
