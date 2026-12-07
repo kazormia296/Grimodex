@@ -52,6 +52,7 @@ import {
   registerPersistedBindingHandler,
   unregisterPersistedBindingHandler,
   announcePersistedBinding,
+  type PersistedPeerContext,
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { subscribeLiveContentRafCoalesced } from "@/features/editor/sceneContentStore";
@@ -856,10 +857,15 @@ function MountedSceneBlock({
     const persistedBindingHandler = (
       binding: LoadedEditorBinding,
       persistedContent?: object,
+      context?: PersistedPeerContext,
     ) => {
       if (binding.kind !== "tree" || binding.id !== sceneId) return;
       if (isDirtyRef.current) return;
       if (binding.loadedVersion < sceneVersionRef.current) return;
+      // 本文の無い通知でも、context があれば本文を書いた保存。古い本文のまま版だけ進めると
+      // 次の保存が相手の保存済みの文を消すので、版を進めない（次の保存は拒まれて知らせる）。
+      // context の無い通知（読込み時の埋め戻し、改名など）は版を進める。
+      if (!persistedContent && context) return;
       const currentEditor = editorRef.current;
       if (persistedContent && currentEditor && !currentEditor.isDestroyed) {
         // 変換中の setContent は入力を乱すので、変換が終わった後に同じ通知を処理し直す

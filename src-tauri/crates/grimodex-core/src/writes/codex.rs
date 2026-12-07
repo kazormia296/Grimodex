@@ -148,17 +148,17 @@ fn merge_codex_authorship_spans(
     } = merge;
     if update_summary && update_content {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
             params![entry_id],
         )?;
     } else if update_summary {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND model = ?2",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
             params![entry_id, LANE_SUMMARY_MODEL],
         )?;
     } else if update_content {
         conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND model = ?2",
+            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
             params![entry_id, LANE_CONTENT_MODEL],
         )?;
     }
@@ -540,6 +540,7 @@ mod tests {
              CREATE TABLE authorship_spans (
                 id TEXT PRIMARY KEY,
                 codex_entry_id TEXT,
+                phase_id TEXT,
                 snippet_id TEXT,
                 from_pos INTEGER NOT NULL,
                 to_pos INTEGER NOT NULL,

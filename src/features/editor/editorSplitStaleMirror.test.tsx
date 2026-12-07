@@ -34,6 +34,11 @@ const harness = vi.hoisted(() => ({
   >,
   /** 伏線の root と印の位置。版の照合は scene_body.rs と同じく位置が変わる時だけ。 */
   foreshadow: null as { version: number; from: number; to: number } | null,
+  /** linear の本物の読込みに行を返すか。 */
+  readSceneThroughIpc: false,
+  /** 本文の前に書く履歴（タイムラプス）を止める。 */
+  holdHistory: null as Promise<void> | null,
+  historyStarted: false,
   /** pane ごとの手動保存（Ctrl+S）。useEditorKeyboard の mock が控える。 */
   manualSaves: new Map<number, () => Promise<void>>(),
   saves: [] as {
@@ -443,6 +448,7 @@ class StubResizeObserver {
 vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
 import { EditorPane } from "./EditorPane";
+import { LinearSceneBlock } from "./LinearSceneBlock";
 import { UnplacedBeatItem } from "./UnplacedBeatItem";
 import { DndContext } from "@dnd-kit/core";
 import { handOffSceneVersion } from "./sceneVersionHandoff";
@@ -463,7 +469,9 @@ import { createEditorInputScopeKey } from "./editorInputReady";
 import {
   _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
+  collectEditorRecoveryDrafts,
   registerPersistedBindingHandler,
+  saveScene,
   unregisterPersistedBindingHandler,
   type PersistedPeerContext,
 } from "./editorSaveRegistry";
@@ -472,12 +480,18 @@ import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useTabStore } from "./tabStore";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useExternalWriteStore } from "../concurrency/externalWriteStore";
 import { useProjectStore } from "../project/projectStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
+import { useWorkspaceStore } from "../workspace/store";
+import {
+  _resetRecorderForTests,
+  initRecorderForProject,
+  setRecorderEnabled,
+} from "../timelapse/recorder";
 
 function node(id: string): TreeNodeData {
   return {
@@ -607,8 +621,35 @@ function installBridge() {
           },
         };
       }
-      if (cmd === "db_execute") return { ok: true, value: { rows: [] } };
+      if (cmd === "db_execute") {
+        const { sql, params } = args as { sql: string; params: string[] };
+        const row = harness.rows[params[0]!];
+        const readsScene = sql.startsWith(
+          'select "content", "unplaced_beats_doc", "project_id", "version" from "tree_nodes"',
+        );
+        return {
+          ok: true,
+          value: {
+            rows:
+              harness.readSceneThroughIpc && readsScene && row
+                ? [
+                    {
+                      content: row.content,
+                      unplacedBeatsDoc: row.unplacedBeatsDoc ?? "[]",
+                      projectId: PROJECT_ID,
+                      version: row.version,
+                    },
+                  ]
+                : [],
+          },
+        };
+      }
+      if (cmd === "narrative_extraction_capture_workspace_binding") {
+        return { ok: true, value: { authorityInstanceId: "1" } };
+      }
       if (cmd === "timelapse_append_batch") {
+        harness.historyStarted = true;
+        await harness.holdHistory;
         seq += 1;
         return { ok: true, value: { tailSequence: seq } };
       }
@@ -754,6 +795,9 @@ beforeEach(() => {
   harness.loadBarrier = null;
   harness.loadRequests = 0;
   harness.foreshadow = null;
+  harness.readSceneThroughIpc = false;
+  harness.historyStarted = false;
+  harness.holdHistory = null;
   harness.manualSaves.clear();
   harness.rows = {
     [SCENE_ID]: { content: paragraphDoc("start."), version: 0 },
@@ -2561,5 +2605,146 @@ describe("保存通知と外部の本文の当て方", () => {
       }
     });
     expect(flags).toEqual([false]);
+  }, 30_000);
+});
+// 保存を始めた pane が別の場面へ替わった後に終わる保存は、本文なしで知らせる。
+describe("linear：本文の無い保存の完了通知", () => {
+  // linear の読込みは本物の loadSceneFull（発行済みの書込みを待ってから行を読む）。
+  beforeEach(() => {
+    harness.readSceneThroughIpc = true;
+    useWorkspaceStore.setState({
+      activeWorkspacePath: "/m4.gdx",
+      workspaceOpenRevision: 1,
+    });
+  });
+  afterEach(() => {
+    _resetRecorderForTests();
+    const { activeWorkspacePath, workspaceOpenRevision } =
+      useWorkspaceStore.getInitialState();
+    useWorkspaceStore.setState({ activeWorkspacePath, workspaceOpenRevision });
+  });
+
+  async function openLinearScene() {
+    harness.autoSaveDelay = 100;
+    const before = harness.editors.length;
+    const view = render(
+      <LinearSceneBlock
+        sceneId={SCENE_ID}
+        scene={node(SCENE_ID)}
+        isMounted
+        isActive
+        placeholderHeight={100}
+        onHeightChange={() => {}}
+        onFocus={() => {}}
+      />,
+    );
+    return { linear: await loadedEditor(before, "start."), view };
+  }
+
+  /**
+   * 作品チャットの送信と同じ口で保存を始め、本文を書く前（履歴の書込み中）に
+   * 「保存せず閉じる」。左の pane が別の場面を読み終えてから、linear で同じ場面を開く。
+   */
+  async function openLinearWhileClosedPaneSaves() {
+    harness.autoSaveDelay = 60_000;
+    setRecorderEnabled(true);
+    await initRecorderForProject(PROJECT_ID, "/m4.gdx");
+    const view = showScenes();
+    act(() =>
+      useTabStore.setState({
+        tabs: [sceneTab(SCENE_ID), sceneTab(OTHER_ID)],
+      }),
+    );
+    const left = await loadedEditor(0, "start.");
+    let release!: () => void;
+    harness.holdHistory = new Promise<void>((resolve) => {
+      release = resolve;
+      harness.releases.push(resolve);
+    });
+    await typeInSingle(left, "[old]");
+    let sent!: Promise<unknown>;
+    act(() => {
+      sent = saveScene(SCENE_ID);
+    });
+    await waitFor(() => expect(harness.historyStarted).toBe(true));
+    expect(harness.requests).toBe(0);
+    fireEvent.click(
+      view.container.querySelector(
+        `[data-editor-tab-id="${SCENE_ID}"] button[title="common.close"]`,
+      )!,
+    );
+    fireEvent.click(
+      view.getByRole("button", { name: "editor.tab.closeWithoutSave" }),
+    );
+    await loadedEditor(0, "other.");
+    act(() => useTabStore.setState({ isLinearMode: true }));
+    const { linear, view: linearView } = await openLinearScene();
+    const finishSave = async () => {
+      harness.holdHistory = null;
+      await act(async () => release());
+      await act(async () => {
+        await sent;
+      });
+      expect(dbText()).toBe("start.[old]");
+    };
+    return { linear, linearView, finishSave };
+  }
+
+  const saveFailed = expect.stringContaining("自動保存に失敗しました");
+  const linearSave = async () => {
+    await waitFor(() => expect(harness.saves).toHaveLength(2));
+    await sleep(40);
+    return harness.saves[1];
+  };
+
+  it("打つ前に届いても版を進めず、後の保存は拒まれて知らせ、先の保存の文は残る", async () => {
+    const { linear, finishSave } = await openLinearWhileClosedPaneSaves();
+    await finishSave();
+    await sleep(60);
+    // 本文は当てない。版も進めないので、打つと拒まれる。
+    expect(linear.getText()).toBe("start.");
+    await typeInSingle(linear, "[new]");
+    expect(await linearSave()).toMatchObject({ baseVersion: 0, ok: false });
+    expect(dbText()).toBe("start.[old]");
+    expect(linear.getText()).toBe("start.[new]");
+    expect(harness.toasts).toContainEqual(saveFailed);
+  }, 30_000);
+
+  it("打った後に届いても版を進めず、打った文は下書きに残る", async () => {
+    const { linear, linearView, finishSave } =
+      await openLinearWhileClosedPaneSaves();
+    await typeInSingle(linear, "[new]");
+    await finishSave();
+    expect(await linearSave()).toMatchObject({ baseVersion: 0, ok: false });
+    expect(dbText()).toBe("start.[old]");
+    expect(linear.getText()).toBe("start.[new]");
+    expect(harness.toasts).toContainEqual(saveFailed);
+
+    // 画面を閉じても打った文は下書きに残り、全部の保存（アプリの終了など）は失敗する。
+    await act(async () => linearView.unmount());
+    expect(collectEditorRecoveryDrafts()).toContainEqual(
+      expect.objectContaining({ plainText: "start.[new]" }),
+    );
+    await act(async () => {
+      await expect(flushAllAutoSaves()).rejects.toThrow();
+    });
+  }, 30_000);
+
+  const announce = (version: number) =>
+    act(() =>
+      announcePersistedBinding(SPLIT_KEY, createEditorInstanceId(), {
+        ...SPLIT_KEY,
+        nodeType: "scene",
+        loadedVersion: version,
+      }),
+    );
+
+  it("本文を変えない通知（読込み時の埋め戻し、改名）では版を進める", async () => {
+    const { linear } = await openLinearScene();
+    harness.rows[SCENE_ID]!.version = 1;
+    announce(1);
+    await typeInSingle(linear, "[new]");
+    await waitFor(() => expect(harness.saves).toHaveLength(1));
+    expect(harness.saves[0]).toMatchObject({ baseVersion: 1, ok: true });
   }, 30_000);
 });

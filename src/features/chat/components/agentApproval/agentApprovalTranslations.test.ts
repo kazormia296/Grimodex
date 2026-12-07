@@ -5,7 +5,7 @@ import { ensureAgentApprovalTranslations } from "./agentApprovalTranslations";
 const GATE = "chat.agentApproval.gate";
 
 /**
- * 承認ゲートが tool_result として AI に返す固定の文。作者の画面には出ない。
+ * 承認ゲートが tool_result として AI に返す固定の文。道具の記録の結果欄として、作者の画面にも出る。
  * 再開した回の固定結果（実行済み・失敗・使えない結果）は、既存の 2 つ（拒否・未実行）と
  * 同じ「書き換え」の語でそろえる。
  */

@@ -869,25 +869,25 @@ describe("store の読取り位置の固定（legacy は await の後で読む�
     expect(ids).toContain("ev-war");
   });
 
-  it("list_events：nodes が空でも secret な出来事を返し、scene_events は読まない", async () => {
+  it("list_events：nodes が空でも secret な出来事を返し、位置は unknown になる", async () => {
     await setLegacyReadWorld(MAIN_S1);
     let eventsRead = false;
-    let sceneEventsRead = false;
     legacyReadInvokeBridge.setOnCall(({ cmd, args }) => {
       if (cmd !== "db_execute") return;
       if (/from "events"/iu.test(String(args?.sql))) {
         eventsRead = true;
         useTreeStore.setState({ nodes: [] });
       }
-      if (/from "scene_events"/iu.test(String(args?.sql)))
-        sceneEventsRead = true;
     });
     const result = await executeTool("list_events", "c", {});
-    const ids = (
-      result.content as { events: Array<{ id: string }> }
-    ).events.map((e) => e.id);
+    const { currentScene, events } = result.content as {
+      currentScene: unknown;
+      events: Array<{ id: string; position: string }>;
+    };
+    const ids = events.map((e) => e.id);
     expect(eventsRead).toBe(true);
-    expect(sceneEventsRead).toBe(false);
+    expect(currentScene).toBeNull();
+    expect(events.every((e) => e.position === "unknown")).toBe(true);
     expect(ids).toContain("ev-war");
     expect(ids).toContain("ev-death");
   });

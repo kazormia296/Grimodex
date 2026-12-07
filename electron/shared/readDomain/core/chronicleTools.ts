@@ -10,10 +10,7 @@ import {
   deriveChronicleSnapshot,
   pickSnapshotCharacters,
 } from "../features/chronicle/chronicleSnapshot.js";
-import {
-  chronicleRevealMarks,
-  type ChronicleRevealView,
-} from "../features/chronicle/chronicleRevealMark.js";
+import { chronicleRevealMarks } from "../features/chronicle/chronicleRevealMark.js";
 import {
   calendarFromRow,
   formatChronicleDate,
@@ -22,7 +19,11 @@ import {
 } from "../features/chronicle/chronicleTime.js";
 import { resolveSnapshotSceneAnchor } from "../features/chronicle/chronicleAnchorByDate.js";
 import { effectiveEventPrecision } from "../features/chronicle/chronicleSpan.js";
-import { cmpKeys } from "../features/tree/fractionalIndex.js";
+import { sortChronicleEvents } from "../features/chronicle/chronicleOrder.js";
+import {
+  chronicleToolScene,
+  readChronicleSceneView,
+} from "./chronicleToolScene.js";
 import { requireCoreProjectId } from "./readContext.js";
 import type { CoreToolResult } from "./toolResult.js";
 
@@ -60,16 +61,6 @@ function fmtEventDate(
   return formatChronicleDate(day, minute, granularity, cal, lang) || null;
 }
 
-/** 開示の印の基準（開いている場面と読む順）。 */
-function revealView(ctx: CoreChronicleReadContext): ChronicleRevealView {
-  const { nodes, activeSceneId } = ctx.getTreeState();
-  return {
-    nodes,
-    currentSceneId: activeSceneId,
-    readingOrder: ctx.chronicle.getReadingOrder(nodes),
-  };
-}
-
 function result(
   ctx: CoreChronicleReadContext,
   name: string,
@@ -94,13 +85,20 @@ export async function listEvents(
   const events = await ctx.chronicle.getEvents(projectId);
   const names = await ctx.chronicle.getCodexNames(projectId);
   const calendarRow = await ctx.chronicle.getCalendar(projectId);
+  const sceneEvents = await ctx.chronicle.getSceneEvents(projectId);
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
   const lang: DateLang = ctx.getUiLanguage();
   const filtered =
     kind === "birth" || kind === "death" || kind === "generic"
       ? events.filter((e) => e.kind === kind)
       : events;
-  const revealOf = chronicleRevealMarks(filtered, () => revealView(ctx));
+  const view = readChronicleSceneView(ctx);
+  const { currentScene, positionOf } = chronicleToolScene(
+    view,
+    { events, sceneEvents, calendar },
+    lang,
+  );
+  const revealOf = chronicleRevealMarks(filtered, () => view);
   const ids = [
     ...new Set(
       filtered.flatMap((e) =>
@@ -112,7 +110,8 @@ export async function listEvents(
     ? await ctx.chronicle.listHiddenCodexIds(projectId, ids)
     : new Set<string>();
   const content = {
-    events: filtered.map((e) => ({
+    currentScene,
+    events: sortChronicleEvents(filtered, calendar).map((e) => ({
       id: e.id,
       title: e.title,
       kind: e.kind,
@@ -130,6 +129,7 @@ export async function listEvents(
           ? (names.get(e.primaryCodexId) ?? null)
           : null,
       precision: effectiveEventPrecision(e),
+      position: positionOf(e),
       ...revealOf(e.id),
     })),
   };
@@ -185,9 +185,14 @@ export async function getEventDetail(
   const lang: DateLang = ctx.getUiLanguage();
   const sceneLinks = allSceneEvents.filter((s) => s.eventId === eventId);
   const titleByEvent = new Map(events.map((e) => [e.id, e.title] as const));
-  const nodes = ctx.getTreeState().nodes;
-  const titleByScene = new Map(nodes.map((n) => [n.id, n.title] as const));
-  const revealOf = chronicleRevealMarks([ev], () => revealView(ctx));
+  const view = readChronicleSceneView(ctx);
+  const titleByScene = new Map(view.nodes.map((n) => [n.id, n.title] as const));
+  const { currentScene, positionOf } = chronicleToolScene(
+    view,
+    { events, sceneEvents: allSceneEvents, calendar },
+    lang,
+  );
+  const revealOf = chronicleRevealMarks([ev], () => view);
 
   const content = {
     id: ev.id,
@@ -217,6 +222,7 @@ export async function getEventDetail(
       lang,
     ),
     precision: effectiveEventPrecision(ev),
+    position: positionOf(ev),
     primaryCharacter:
       ev.primaryCodexId != null && !hidden.has(ev.primaryCodexId)
         ? (names.get(ev.primaryCodexId) ?? null)
@@ -243,11 +249,12 @@ export async function getEventDetail(
         effect: titleByEvent.get(r.effectId) ?? null,
       })),
     ...revealOf(ev.id),
+    currentScene,
   };
   return result(ctx, "get_event_detail", content, `Event '${ev.title}'`);
 }
 
-/** 人物の作中経歴（primary/participant で関与した出来事を作中順・各時点の年齢）。 */
+/** 人物の作中経歴（primary/participant で関与した出来事を日時順・各時点の年齢）。 */
 export async function getCharacterTimeline(
   ctx: CoreChronicleReadContext,
   params: Record<string, unknown>,
@@ -277,17 +284,22 @@ export async function getCharacterTimeline(
       tokensUsed: 0,
     };
   const calendar = calendarRow ? calendarFromRow(calendarRow) : null;
+  const sceneEvents = await ctx.chronicle.getSceneEvents(projectId);
   const participantEventIds = new Set(
     participants
       .filter((p) => p.codexEntryId === codexId)
       .map((p) => p.eventId),
   );
-  const involved = events
-    .filter(
-      (e) => e.primaryCodexId === codexId || participantEventIds.has(e.id),
-    )
-    .sort((a, b) => cmpKeys(a.ordinal, b.ordinal));
-  const revealOf = chronicleRevealMarks(involved, () => revealView(ctx));
+  const involved = events.filter(
+    (e) => e.primaryCodexId === codexId || participantEventIds.has(e.id),
+  );
+  const view = readChronicleSceneView(ctx);
+  const { currentScene, positionOf } = chronicleToolScene(
+    view,
+    { events, sceneEvents, calendar },
+    ctx.getUiLanguage(),
+  );
+  const revealOf = chronicleRevealMarks(involved, () => view);
 
   // 誕生時刻（年齢算出基準）。出来事はすべて対象。
   let birthTime: number | null = null;
@@ -304,7 +316,8 @@ export async function getCharacterTimeline(
   const daysPerYear = calendar?.daysPerYear ?? 0;
   const content = {
     character: names.get(codexId) ?? codexId,
-    events: involved.map((e) => ({
+    currentScene,
+    events: sortChronicleEvents(involved, calendar).map((e) => ({
       id: e.id,
       title: e.title,
       kind: e.kind,
@@ -315,6 +328,7 @@ export async function getCharacterTimeline(
           ? Math.floor((e.startTime - birthTime) / daysPerYear)
           : null,
       precision: effectiveEventPrecision(e),
+      position: positionOf(e),
       ...revealOf(e.id),
     })),
   };

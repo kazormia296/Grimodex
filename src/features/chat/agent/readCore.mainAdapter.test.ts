@@ -1057,7 +1057,8 @@ describe("共有 core の search_events（main の DB adapter・turn の入力�
     expect(idsOf(first)).toContain("ev-meet");
     await executors.search_events({ query: "魔術" });
     expect(countFrom("events")).toBe(2); // hit がある検索ごとに、dense の後で出来事を読む
-    expect(countFrom("scene_events")).toBe(0);
+    expect(countFrom("scene_events")).toBe(2);
+    expect(countFrom("project_calendar")).toBe(2);
 
     const update = (secret: number, reveal: string | null) =>
       invoke("db_execute", {
