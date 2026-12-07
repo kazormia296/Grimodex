@@ -4872,14 +4872,7 @@ pub fn get_run_review_bundle(
                 }
             }
 
-            super::identity_correction_review_flags::attach_identity_correction_review_flags(
-                conn,
-                &project_id,
-                proposal_set_id,
-                &mut rows,
-            )?;
-
-            for mut proposal in rows {
+            for proposal in &mut rows {
                 let proposal_id = proposal
                     .get("proposalId")
                     .and_then(Value::as_str)
@@ -4925,8 +4918,16 @@ pub fn get_run_review_bundle(
                     obj.insert("latestDecision".to_string(), json!(latest_decision));
                     obj.insert("application".to_string(), json!(application));
                 }
-                proposals.push(proposal);
             }
+
+            super::identity_correction_review_flags::attach_identity_correction_review_flags(
+                conn,
+                &project_id,
+                proposal_set_id,
+                &set["summaryJson"],
+                &mut rows,
+            )?;
+            proposals.extend(rows);
         }
 
         // Native's bulk-approval judgement (BAO/1), computed from stored values
@@ -5951,6 +5952,16 @@ fn append_decision_with_actor(
     db.with_conn_mut(|conn| {
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
+            if payload.decision == "approved" {
+                super::identity_correction_review_flags::ensure_binding_can_be_approved(
+                    conn,
+                    &payload.project_id,
+                    &payload.run_id,
+                    &payload.proposal_id,
+                    &payload.revision_id,
+                    None,
+                )?;
+            }
             append_decision_on_conn(conn, &payload, &actor)
         })
     })
@@ -6493,6 +6504,16 @@ fn revise_and_decide_with_actor(
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             validation_owner.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
+            if payload.decision == "approved" {
+                super::identity_correction_review_flags::ensure_binding_can_be_approved(
+                    conn,
+                    &payload.project_id,
+                    &payload.run_id,
+                    &payload.proposal_id,
+                    &payload.expected_current_revision_id,
+                    Some(&payload.payload_json),
+                )?;
+            }
             let revision_payload = AppendRevisionPayload {
                 run_id: payload.run_id.clone(),
                 project_id: payload.project_id.clone(),
