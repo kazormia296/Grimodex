@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CHRONICLE_EXTRACT_ARTIFACT_KINDS as kinds } from "@/application/narrative-extraction/extractionContract";
-import type { PrepareCommitPayload } from "@/application/narrative-extraction/nativeApi";
+import type {
+  PrepareCommitPayload,
+  ReviewBundleProposalApplication,
+} from "@/application/narrative-extraction/nativeApi";
 import {
   CHRONICLE_EVENT_PROPOSAL_KIND,
   type CreateChronicleEventProposalPayloadV1,
@@ -79,6 +82,7 @@ function bundle({
   probable = false,
   approved = false,
   proposalSetId = "set",
+  application,
 }: {
   secret?: boolean;
   revisionId?: string;
@@ -86,6 +90,7 @@ function bundle({
   probable?: boolean;
   approved?: boolean;
   proposalSetId?: string;
+  application?: ReviewBundleProposalApplication;
 } = {}) {
   const artifact = (artifactKind: string, payloadJson: object) => ({
     runId: ref.runId,
@@ -117,6 +122,7 @@ function bundle({
         reconciliationEnvelopeSchemaVersion: 2,
         reconciliationEnvelopeDigest: "parent-envelope",
         status: approved ? "approved" : "unreviewed",
+        application,
         latestDecision: approved
           ? {
               revisionId,
@@ -452,6 +458,58 @@ describe("single Chronicle proposal", () => {
       commands.prepare,
     ]);
   });
+
+  it.each([
+    ["same revision", "prepare"],
+    ["same revision", "apply"],
+    ["missing record", "prepare"],
+    ["different revision", "prepare"],
+    ["compensation", "prepare"],
+    ["failed read", "prepare"],
+  ] as const)(
+    "checks the application after a %s refusal at %s",
+    async (record, stage) => {
+      readBundle.mockResolvedValueOnce(bundle({ approved: true }));
+      const application: ReviewBundleProposalApplication = {
+        commitId: "confirmed-commit",
+        revisionId:
+          record === "different revision" ? "old-revision" : ref.revisionId,
+        applicationKind: record === "compensation" ? "compensation" : "normal",
+        appliedEntityKind: "chronicle-event",
+        appliedEntityId: "event-1",
+        createdAt: "2026-12-07",
+        compensatesApplicationId: null,
+      };
+      if (record === "failed read") {
+        readBundle.mockRejectedValueOnce(new Error("bundle read failed"));
+      } else {
+        readBundle.mockResolvedValueOnce(
+          bundle({
+            approved: true,
+            application: record === "missing record" ? undefined : application,
+          }),
+        );
+      }
+      (stage === "prepare" ? prepare : apply).mockRejectedValueOnce(
+        new Error("NEX_PROPOSAL_ALREADY_APPLIED: proposal was applied"),
+      );
+
+      await expect(retryChronicleProposalApply(ref)).resolves.toEqual(
+        record === "same revision"
+          ? {
+              kind: "already-applied",
+              ref: bound,
+              applied: true,
+              commitId: application.commitId,
+            }
+          : { kind: "stale", ref: bound },
+      );
+      const scope = { projectId: ref.projectId, runId: ref.runId };
+      expect(readBundle.mock.calls).toEqual([[scope], [scope]]);
+      expect(prepare).toHaveBeenCalledTimes(1);
+      expect(apply).toHaveBeenCalledTimes(stage === "apply" ? 1 : 0);
+    },
+  );
 
   it.each(["NARRATIVE_APPROVAL_REQUIRED", "NARRATIVE_RUNTIME_POLICY_CONFLICT"])(
     "reports %s as a failure after approval",

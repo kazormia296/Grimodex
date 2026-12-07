@@ -73,6 +73,13 @@ const FEATURE_TRANSLATIONS: ReadonlyArray<{
       ).ensureBodyDeclarationTranslations(),
   },
   {
+    file: "features/chronicle/chronicleActionResultText.ts",
+    install: async () =>
+      (
+        await import("@/features/chronicle/chronicleActionResultText")
+      ).ensureChronicleActionResultTranslations(),
+  },
+  {
     file: "features/editor/sceneMeta/sceneInterpretationTranslations.ts",
     install: async () =>
       (
