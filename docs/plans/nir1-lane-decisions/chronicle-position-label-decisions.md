@@ -117,7 +117,7 @@
 - `list_events`・`get_character_timeline` は `currentScene` を足し、各行の `precision` の後に `position` を足す。`get_event_detail` は `position` と `currentScene`。`search_events` は各 hit に `precision` と `position` を足し、`currentScene` は付けない。順位・件数・`summary` は変えず、出来事の行が引けない hit は `unknown` で残す。
 - 並び：`list_events`・`get_character_timeline` は、日時の順（CED/1 の K1。日時なしは末尾）に変えた（T2）。年齢の基準と、因果の相手の題は変えない。
 - `search_events` には、Codex の項目に由来する値を足さない。再開の露出の分類（`agentRunToolExposure.ts` の `search_events: "none"`）の前提を保つ。
-- 説明：印の読み方と `currentScene` の読み方を定数にして足した（`search_events` は印の読み方だけ）。`current` は日時が先や無しの出来事にも付くことと、借りた現在地では重なる出来事が `before` になることを、説明に書いた。定義の固定 bytes と返り値の固定値を作り直し、差分は PR の本文に示す。
+- 説明：印の読み方と `currentScene` の読み方を定数にして足した（`search_events` は印の読み方だけ）。`current` は日時が先や無しの出来事にも付くことと、借りた現在地では重なる出来事が `before` になることを、説明に書いた。定義の固定 bytes と返り値の固定値を作り直し、差分は PR の本文に示す。説明は、4 本を合わせて約 3,900 字増える（起案の §6 で測っていなかった点。T5 のとおり、道具ごとに同じ読み方を持たせる）。
 - 画面側の IR の経路（閉じている）の `search_events` にも、同じ欄を足した。読む順序は変えず、暦の読みを 1 回足した。
 - 残る制限：年表の状況を読む道具と自動のまとめには、まだ印が無い（次の PR）。MCP の一覧・詳細・人物の年表には付けない（X2）。IR の経路（閉じている）は、欄が増えた分、同じ上限に入る件数が減ることがある。
 - Mastra の経路（閉じている）には、次の既存の差がある。この PR では直さず、Mastra の担当に伝える。作品・フォルダのチャットでは送信時の場面を道具に渡さないので、印はすべて `unknown` になる（開示の印も同じ）。日付の整形の言語が、画面側は表示の言語、Main は作品の言語になる（`startDate` も同じ）。
