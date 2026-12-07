@@ -36,6 +36,7 @@ import {
   STORED_RUN_STATUSES,
   STORED_SET_STATUSES,
   candidateKey,
+  countBulkApprovable,
   findAiCommands,
   isBulkApprovableRow,
 } from "./lib.mjs";
@@ -142,7 +143,7 @@ const flat = (text) => text.replace(/\s+/gu, "");
 
 // ---- C4：一括承認可の条件 ------------------------------------------------------------------
 
-test("一括承認可の条件：道具の 3 条件は製品の画面（safeProposals）と実行（isTarget）の条件と同じ。実行だけにある !application は A では未適用なので影響しない", () => {
+test("一括承認可の条件：道具は製品の画面（safeProposals）と実行（isTarget）と同じ提案を数える。実行だけにある !application は A では未適用なので影響しない", () => {
   const review = product("codex/CodexEntityProposalReview.tsx");
   const screen = splitTop(
     insideAfter(review, /const safeProposals = proposals\.filter\(/u, "("),
@@ -169,6 +170,7 @@ test("一括承認可の条件：道具の 3 条件は製品の画面（safeProp
     'proposal.status==="unreviewed"',
     "!proposal.application",
     "!isLearnedRuleChangeBlocked(proposal)",
+    "!proposal.identityRuleExclusionApplied",
     "isSafeForCodexEntityBulkApprove(proposal.safety)",
   ]);
   // 覚えた規則が変わった欄は、開き直し（Native の読み取りからの組み直し）だけが付ける。
@@ -179,30 +181,52 @@ test("一括承認可の条件：道具の 3 条件は製品の画面（safeProp
       "learnedRuleChanged: true",
     ),
   );
+  assert.match(
+    functionBody(api, "rebuildEntityFromNative"),
+    /identityRuleExcluded: args\.native\.identityRuleExcluded/u,
+  );
+  assert.equal(
+    functionBody(api, "rebuildEntityFromNative").match(
+      /identityRuleExclusionApplied: args\.native\.identityRuleExclusionApplied/gu,
+    )?.length,
+    2,
+  );
+  const ruleGuard = product("codex/extraction/learnedRuleChange.ts");
+  assert.deepEqual(
+    returnConjuncts(functionBody(ruleGuard, "isLearnedRuleChangeBlocked")),
+    [
+      "(proposal.learnedRuleChanged===true||proposal.identityRuleExcluded===true)",
+      'proposal.status!=="approved"',
+      "!proposal.application",
+    ],
+  );
   // 道具の写し。renderer の行は application を持たない（A は決定を入れず、構造抽出の直後の projection を読む）。
   const lib = tool("lib.mjs");
   assert.deepEqual(returnConjuncts(functionBody(lib, "isBulkApprovableRow")), [
     'row.applicability==="applicable"',
     'row.status==="unreviewed"',
+    "row.identityRuleExclusionApplied!==true",
     "row.safe===true",
   ]);
-  assert.equal(
-    isBulkApprovableRow({
-      applicability: "applicable",
-      status: "unreviewed",
-      safe: true,
-    }),
-    true,
-  );
+  const safe = {
+    applicability: "applicable",
+    status: "unreviewed",
+    safe: true,
+  };
+  const filtered = { ...safe, identityRuleExclusionApplied: true };
+  assert.equal(isBulkApprovableRow(safe), true);
+  assert.equal(isBulkApprovableRow(filtered), false);
+  assert.equal(countBulkApprovable([safe, filtered]), 1);
 });
 
-test("一括承認可の旗：製品は create-new の 7 条件と完全一致 bind の 3 条件の 2 種だけを一括の対象にする（道具の bulk／bulkBind の前提）", () => {
+test("一括承認可の旗：新規作成と完全一致 bind はどちらも負の規則が効いた提案を外す", () => {
   const store = product("codex/codexStructureExtractionStore.ts");
   const flagsOf = (name) =>
     returnConjuncts(functionBody(store, name)).map((c) =>
       c.replace(/^flags\./u, ""),
     );
   assert.deepEqual(flagsOf("isSafeCreateNewForCodexEntityBulkApprove"), [
+    "!flags.identityRuleExclusionApplied",
     "evidenceExact",
     "typeResolved",
     "noExistingCandidates",
@@ -213,7 +237,12 @@ test("一括承認可の旗：製品は create-new の 7 条件と完全一致 b
   ]);
   assert.deepEqual(
     flagsOf("isSafeExistingExactBindForCodexEntityBulkApprove"),
-    ["existingExactBind", "evidenceExact", "existingBindNoDependents"],
+    [
+      "!flags.identityRuleExclusionApplied",
+      "existingExactBind",
+      "evidenceExact",
+      "existingBindNoDependents",
+    ],
   );
   const any = /return\s*([\s\S]*?);/u.exec(
     functionBody(store, "isSafeForCodexEntityBulkApprove"),
@@ -225,6 +254,10 @@ test("一括承認可の旗：製品は create-new の 7 条件と完全一致 b
   ]);
   // create-new の旗は binding が create-new のときだけ立つ。bind の旗は refreshEntityBindSafety が引き直す。
   assert.match(store, /createNew: args\.bindingKind === "create-new"/u);
+  assert.match(
+    functionBody(store, "buildCodexEntityProposalSafetyFlags"),
+    /identityRuleExclusionApplied:\s*args\.identityRuleExclusionApplied \|\| undefined/u,
+  );
 });
 
 test("一括承認の旗の出どころ：renderer は製品の関数で safe を作り、構造抽出の戻り値は旗を引き直した後の projection", () => {
@@ -233,14 +266,28 @@ test("一括承認の旗の出どころ：renderer は製品の関数で safe �
     renderer,
     /import \{ isSafeForCodexEntityBulkApprove \} from "@\/features\/codex\/codexStructureExtractionStore";/u,
   );
+  assert.match(
+    renderer,
+    /import \{ isLearnedRuleChangeBlocked \} from "@\/features\/codex\/extraction\/learnedRuleChange";/u,
+  );
+  const safe = /\bsafe:\s*([^,]+),/u.exec(renderer);
+  assert.ok(safe, "renderer safe flag not found");
+  assert.deepEqual(splitTop(safe[1], "&&"), [
+    "!isLearnedRuleChangeBlocked(proposal)",
+    "!proposal.identityRuleExclusionApplied",
+    "isSafeForCodexEntityBulkApprove(proposal.safety)",
+  ]);
   for (const line of [
-    "safe: isSafeForCodexEntityBulkApprove(proposal.safety),",
     "applicability: String(proposal.applicability),",
     "status: String(proposal.status),",
     "bulkApprovable: isBulkApprovableRow(row),",
     "bulkApprovable: countBulkApprovable(rows),",
   ])
     assert.ok(renderer.includes(line), `renderer lost: ${line}`);
+  assert.match(
+    renderer,
+    /identityRuleExclusionApplied:\s*proposal\.identityRuleExclusionApplied === true,/u,
+  );
   const api = product("codex/codexStructureExtractionApi.ts");
   assert.match(
     functionBody(api, "startCodexStructureExtraction"),

@@ -16,7 +16,11 @@ import path from "node:path";
 
 import { afterAll, describe, expect, it, vi } from "vitest";
 
-import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+import type {
+  CodexEntityIdentityReviewFlags,
+  Envelope,
+  NapiBackendLike,
+} from "../shared/ipcContract.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -759,6 +763,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         (row) => row.displayTitle === target.displayTitle,
       )!;
       expect(proposal.proposal.payload.binding.kind).toBe("create-new");
+      expect(proposal).toMatchObject({ identityRuleExclusionApplied: true });
       const history = await rows(
         `SELECT outcome, reason_code AS reasonCode, output_proposal_revision_id AS outputRevisionId
            FROM identity_correction_applications
@@ -772,6 +777,25 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
           outputRevisionId: null,
         },
       ]);
+      useCodexStructureExtractionStore.getState().clearProjection();
+      const reopened = await api.getCodexStructureExtractionReview(
+        afterRule.runId,
+        {
+          projectId,
+          workspacePath: workspace.path,
+          openRevision: workspace.openRevision,
+          folderId,
+        },
+        { forceNative: true },
+      );
+      expect(
+        (reopened.proposals as Proposal[]).find(
+          (row) => row.proposalId === proposal.proposalId,
+        ),
+      ).toMatchObject({
+        identityRuleExcluded: false,
+        identityRuleExclusionApplied: true,
+      });
       return;
     }
     const ruleFields = {
@@ -3094,16 +3118,16 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
         runId,
         projectId,
       });
-      const row = (
-        bundle.proposals as {
-          proposalId: string;
-          identityRuleBound?: boolean;
-          identityRuleChanged?: boolean;
-        }[]
-      ).find((proposal) => proposal.proposalId === target.proposalId);
+      const rows = bundle.proposals as (CodexEntityIdentityReviewFlags & {
+        proposalId: string;
+      })[];
+      const row = rows.find(
+        (proposal) => proposal.proposalId === target.proposalId,
+      );
       return {
         bound: row?.identityRuleBound,
         changed: row?.identityRuleChanged,
+        excluded: row?.identityRuleExcluded,
       };
     };
     expect(JSON.stringify(bound.counts)).not.toContain(target.displayTitle);
@@ -3130,6 +3154,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(await identityFlags(boundReview.runId)).toEqual({
       bound: true,
       changed: false,
+      excluded: false,
     });
     expect(boundProposal.learnedRuleChanged).toBeUndefined();
 
@@ -3145,6 +3170,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(await identityFlags(staleReview.runId)).toEqual({
       bound: true,
       changed: true,
+      excluded: false,
     });
     expect(
       (staleReview.proposals as Proposal[]).find(
@@ -3206,6 +3232,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(await identityFlags(restoredReview.runId)).toEqual({
       bound: false,
       changed: false,
+      excluded: false,
     });
     expect(restoredProposal.learnedRuleChanged).toBeUndefined();
 
@@ -3393,6 +3420,41 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       surfaceText: surface,
       entryId,
     });
+    const { narrativeExtractionGetRunReviewBundle } = await renderer(
+      "@/application/narrative-extraction/nativeApi",
+    );
+    const blocked = await narrativeExtractionGetRunReviewBundle({
+      projectId,
+      runId: live.runId,
+    });
+    expect(
+      blocked.proposals.find(
+        (row: Proposal) => row.proposalId === target.proposalId,
+      ),
+    ).toMatchObject({
+      currentRevisionId: target.revisionId,
+      status: "unreviewed",
+      identityRuleBound: false,
+      identityRuleChanged: false,
+      identityRuleExcluded: true,
+    });
+    await expect(
+      api.decideCodexStructureProposal({
+        proposalId: target.proposalId,
+        status: "approved",
+      }),
+    ).rejects.toThrow("Cannot approve Entity");
+    expect(
+      store
+        .getState()
+        .projection.proposals.find(
+          (row: Proposal) => row.proposalId === target.proposalId,
+        ),
+    ).toMatchObject({
+      revisionId: target.revisionId,
+      status: "unreviewed",
+      identityRuleExcluded: true,
+    });
     const reapplied = await reapplyIdentityCorrectionRule(
       projectId,
       exclusion.id,
@@ -3405,6 +3467,7 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     const unbound = findTarget(store.getState().projection.proposals);
     expect(unbound.revisionId).not.toBe(target.revisionId);
     expect(unbound.status).toBe("unreviewed");
+    expect(unbound).toMatchObject({ identityRuleExcluded: false });
     expect(unbound.proposal.payload.binding).toEqual({
       kind: "unresolved",
       candidates: [],
