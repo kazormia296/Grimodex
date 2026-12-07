@@ -139,6 +139,7 @@ export function createTurnRecovery(input: {
     agentTokensIn: number | null;
     agentTokensOut: number | null;
     metadata: string;
+    hasToolCalls?: boolean;
     outputTruncated: boolean;
     terminalWord?: ClosingWord;
     commitAssistantReplacement: () => Promise<void>;
@@ -636,6 +637,7 @@ export function createTurnRecovery(input: {
         turn.lastMessage?.role === "assistant" &&
         (turn.lastMessage.content ||
           turn.assistantRow.reserved ||
+          turn.hasToolCalls ||
           turn.outputTruncated);
       const retry = createRetryableCompletedTurnPersistence({
         persistUser: async () => {
