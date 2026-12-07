@@ -8590,7 +8590,7 @@ pub fn agent_event_create_with_authority_impl(
 ///   Phase がある）に倒す。
 ///
 /// 作者の surface（`manual`・`import`）は、呼び出し側が判定しない。
-fn codex_entry_hidden_for_surface_sql(surface: Option<&str>) -> &'static str {
+pub(crate) fn codex_entry_hidden_for_surface_sql(surface: Option<&str>) -> &'static str {
     match surface {
         None | Some("in-app-agent") => "c.context_mode = 'hidden'",
         Some("mcp") => {
@@ -9868,6 +9868,91 @@ pub fn agent_event_set_participants_with_authority_impl(
     )
 }
 
+pub(crate) fn read_retained_hidden_event_participants(
+    conn: &rusqlite::Connection,
+    payload: &AgentEventParticipantsPayload,
+) -> anyhow::Result<Vec<(String, Option<String>)>> {
+    // AI は、hidden を抜いた参加者の一覧を受け取る。MCP は Phase だけの hidden も読みで隠すため、
+    // 参加者の置き換えでも残す。in-app は base が hidden の参加者だけを今までどおり残す。
+    // 作者自身の操作（surface = manual〔画面の手動編集〕・import）は、hidden の参加者も含めて
+    // 要求のとおりに置き換える（残すと、作者が hidden の参加者を外せない）。AI の surface
+    // （in-app-agent・mcp・省略時の旧経路の互換）と、未知の surface は、hidden を守る側に倒す。
+    let retains_hidden_participants =
+        !matches!(payload.surface.as_deref(), Some("manual" | "import"));
+    let hidden_participants = if retains_hidden_participants {
+        let hidden_sql = codex_entry_hidden_for_surface_sql(payload.surface.as_deref());
+        let sql = format!(
+            "SELECT ep.codex_entry_id, ep.role
+             FROM event_participants ep
+             JOIN codex_entries c ON c.id = ep.codex_entry_id
+             WHERE ep.event_id = ?1 AND c.project_id = ?2 AND ({hidden_sql})"
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let rows = statement.query_map(
+            rusqlite::params![payload.event_id, payload.project_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Ok(hidden_participants)
+}
+
+pub(crate) fn validate_event_participants_references(
+    conn: &rusqlite::Connection,
+    payload: &AgentEventParticipantsPayload,
+) -> anyhow::Result<()> {
+    if let Some(roles) = payload.participant_roles.as_ref() {
+        anyhow::ensure!(
+            roles.len() == payload.codex_entry_ids.len(),
+            "participantRoles must align with codexEntryIds"
+        );
+    }
+    for codex_id in &payload.codex_entry_ids {
+        // Scope guard: the event is already confirmed in this project
+        // above, but each participant must be too — otherwise a P1 event
+        // could be linked to a P2 codex entry. Bail rolls back the tx.
+        ensure_codex_referenceable(
+            conn,
+            &payload.project_id,
+            codex_id,
+            payload.surface.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn final_event_participant_rows<'a>(
+    payload: &'a AgentEventParticipantsPayload,
+    hidden_participants: &'a [(String, Option<String>)],
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let mut requested_ids = std::collections::HashSet::new();
+    // The primary key and INSERT OR IGNORE keep the first role for each requested ID.
+    let mut participant_rows: Vec<(&str, Option<&str>)> = payload
+        .codex_entry_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, codex_id)| requested_ids.insert(codex_id.as_str()))
+        .map(|(index, codex_id)| {
+            (
+                codex_id.as_str(),
+                payload
+                    .participant_roles
+                    .as_ref()
+                    .and_then(|roles| roles.get(index))
+                    .and_then(Option::as_deref),
+            )
+        })
+        .collect();
+    for (codex_id, role) in hidden_participants {
+        if !requested_ids.contains(codex_id.as_str()) {
+            participant_rows.push((codex_id, role.as_deref()));
+        }
+    }
+    participant_rows
+}
+
 fn agent_event_set_participants_with_request_and_authority_impl(
     db: &Database,
     payload: AgentEventParticipantsPayload,
@@ -9981,71 +10066,13 @@ fn agent_event_set_participants_with_request_and_authority_impl(
                     base_version
                 );
             }
-            // AI は、hidden を抜いた参加者の一覧を受け取る。MCP は Phase だけの hidden も読みで隠すため、
-            // 参加者の置き換えでも残す。in-app は base が hidden の参加者だけを今までどおり残す。
-            // 作者自身の操作（surface = manual〔画面の手動編集〕・import）は、hidden の参加者も含めて
-            // 要求のとおりに置き換える（残すと、作者が hidden の参加者を外せない）。AI の surface
-            // （in-app-agent・mcp・省略時の旧経路の互換）と、未知の surface は、hidden を守る側に倒す。
-            let retains_hidden_participants =
-                !matches!(payload.surface.as_deref(), Some("manual" | "import"));
-            let hidden_participants = if retains_hidden_participants {
-                let hidden_sql = codex_entry_hidden_for_surface_sql(payload.surface.as_deref());
-                let sql = format!(
-                    "SELECT ep.codex_entry_id, ep.role
-                     FROM event_participants ep
-                     JOIN codex_entries c ON c.id = ep.codex_entry_id
-                     WHERE ep.event_id = ?1 AND c.project_id = ?2 AND ({hidden_sql})"
-                );
-                let mut statement = conn.prepare(&sql)?;
-                let rows = statement.query_map(
-                    rusqlite::params![payload.event_id, payload.project_id],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                )?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            } else {
-                Vec::new()
-            };
+            let hidden_participants = read_retained_hidden_event_participants(conn, &payload)?;
             conn.execute(
                 "DELETE FROM event_participants WHERE event_id = ?1",
                 rusqlite::params![payload.event_id],
             )?;
-            if let Some(roles) = payload.participant_roles.as_ref() {
-                anyhow::ensure!(
-                    roles.len() == payload.codex_entry_ids.len(),
-                    "participantRoles must align with codexEntryIds"
-                );
-            }
-            for codex_id in &payload.codex_entry_ids {
-                // Scope guard: the event is already confirmed in this project
-                // above, but each participant must be too — otherwise a P1 event
-                // could be linked to a P2 codex entry. Bail rolls back the tx.
-                ensure_codex_referenceable(
-                    conn,
-                    &payload.project_id,
-                    codex_id,
-                    payload.surface.as_deref(),
-                )?;
-            }
-            let mut participant_rows: Vec<(&str, Option<&str>)> = payload
-                .codex_entry_ids
-                .iter()
-                .enumerate()
-                .map(|(index, codex_id)| {
-                    (
-                        codex_id.as_str(),
-                        payload
-                            .participant_roles
-                            .as_ref()
-                            .and_then(|roles| roles.get(index))
-                            .and_then(Option::as_deref),
-                    )
-                })
-                .collect();
-            for (codex_id, role) in &hidden_participants {
-                if !payload.codex_entry_ids.contains(codex_id) {
-                    participant_rows.push((codex_id, role.as_deref()));
-                }
-            }
+            validate_event_participants_references(conn, &payload)?;
+            let participant_rows = final_event_participant_rows(&payload, &hidden_participants);
             batch_insert_event_participants(conn, &payload.event_id, &participant_rows)?;
 
             let after = collect_participants_json(conn, &payload.event_id)?.to_string();
@@ -10977,7 +11004,10 @@ pub(crate) mod tests {
         )
     }
 
-    fn renderer_agent_context(request_id: &str, event_uid: &str) -> RendererCanonicalWriteContext {
+    pub(crate) fn renderer_agent_context(
+        request_id: &str,
+        event_uid: &str,
+    ) -> RendererCanonicalWriteContext {
         RendererCanonicalWriteContext {
             request_id: request_id.to_string(),
             event_uid: event_uid.to_string(),
