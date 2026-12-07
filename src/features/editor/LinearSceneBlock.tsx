@@ -463,10 +463,13 @@ function MountedSceneBlock({
       }
       if (persisted?.contentVersion !== undefined) {
         sceneVersionRef.current = persisted.contentVersion;
+        // 保存の途中で版だけが引き継がれた土台（古い版）も置き換える。
+        const baseline = sceneBodyBaselineRef.current;
         if (
           !isFileBacked &&
           treeNodeType === "scene" &&
-          sceneBodyBaselineRef.current === baselineAtStart
+          (baseline === baselineAtStart ||
+            (baseline && baseline.version < persisted.contentVersion))
         ) {
           sceneBodyBaselineRef.current = {
             version: persisted.contentVersion,

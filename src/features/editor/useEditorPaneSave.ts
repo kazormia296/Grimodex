@@ -271,12 +271,20 @@ export function useEditorPaneSave({
         // that arrived while the write was in flight keep dirty set and will use
         // the new baseVersion on the coalesced follow-up save.
         committed = mutationGate.commitSave(snapshot, result.binding);
-        if (
-          result.sceneBodyBaseline &&
-          mutationGate.captureSave()?.binding === result.binding &&
-          sceneBodyBaselineRef.current === baselineAtStart
-        ) {
-          sceneBodyBaselineRef.current = result.sceneBodyBaseline;
+        if (result.sceneBodyBaseline) {
+          // 保存の途中で版だけが引き継がれると束ねが差し替わり、commitSave は確定しない。
+          // やり直しで書いた版が画面の版より新しければ進める（古ければ何もしない）。
+          mutationGate.advancePeerSave(result.binding);
+          // 土台は、保存の開始から変わらないか、版だけ引き継がれて古い時に置き換える。
+          // 本文が差し替わって捨てられた土台（null）は戻さない。
+          const baseline = sceneBodyBaselineRef.current;
+          if (
+            mutationGate.captureSave()?.binding === result.binding &&
+            (baseline === baselineAtStart ||
+              (baseline && baseline.version < result.sceneBodyBaseline.version))
+          ) {
+            sceneBodyBaselineRef.current = result.sceneBodyBaseline;
+          }
         }
         if (committed) {
           splitLineage.markSaved();

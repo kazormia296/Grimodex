@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -48,6 +49,9 @@ const noop = () => {};
 const date = () =>
   useTreeStore.getState().updateChronicleDate(ID, { chronicleStartTime: 101 });
 const changeDate = () => act(date);
+/** 別の窓や MCP の日付の書込み。版の引き継ぎは届かない（やり直しの経路になる）。 */
+const otherWindowDate = (storage: ReturnType<typeof scene>) =>
+  storage.outsideWrite({ chronicleStartTime: 101 });
 const oldBeat = {
   id: "beat",
   beatType: "free",
@@ -127,12 +131,12 @@ async function open(mode: "central" | "linear", node: TreeNodeData) {
 
 describe.each(["central", "linear"] as const)("%s editor", (mode) => {
   it.each([false, true])(
-    "saves after a date change (already typing: %s)",
+    "retries after another window's date change (already typing: %s)",
     async (alreadyTyping) => {
       const storage = scene();
       const editor = await open(mode, storage.node);
       if (alreadyTyping) append(editor, " + mine");
-      await changeDate();
+      otherWindowDate(storage);
       expect(storage.row).toMatchObject({
         chronicleStartTime: 101,
         version: 1,
@@ -170,6 +174,18 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
     },
   );
 
+  it("saves directly after a date change in this window", async () => {
+    const storage = scene();
+    const editor = await open(mode, storage.node);
+    await changeDate();
+    append(editor, " + mine");
+    await flush();
+    expect(storage.bodyWrites().map(({ baseVersion }) => baseVersion)).toEqual([
+      1,
+    ]);
+    expect(docText(storage.row.content)).toBe("old body + mine");
+  });
+
   it("saves again after a date change queued while a body response is pending", async () => {
     const storage = scene();
     const editor = await open(mode, storage.node);
@@ -194,9 +210,7 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
     expect(storage.row).toMatchObject({ chronicleStartTime: 101, version: 2 });
     append(editor, " + mine");
     await flush();
-    expect(storage.bodyWrites().map(({ baseVersion }) => baseVersion)).toEqual([
-      0, 1, 2,
-    ]);
+    expect(storage.bodyWrites().at(-1)?.baseVersion).toBe(2);
     expect(docText(storage.row.content)).toBe("old body + first + mine");
   });
 
@@ -225,6 +239,14 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
       0, 1,
     ]);
     expect(docText(storage.row.content)).toBe("old body + mine");
+    // 版の引き継ぎが保存の途中に届いた後も、次の保存と、さらに外の日付の後の保存が通る。
+    append(editor, " + next");
+    await flush();
+    expect(docText(storage.row.content)).toBe("old body + mine + next");
+    storage.outsideWrite({ chronicleStartTime: 103 });
+    append(editor, " + last");
+    await flush();
+    expect(docText(storage.row.content)).toBe("old body + mine + next + last");
   });
 
   it("saves after undoing and redoing a date change", async () => {
@@ -240,7 +262,7 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
     append(editor, " + redo");
     await flush();
     expect(storage.bodyWrites().map(({ baseVersion }) => baseVersion)).toEqual([
-      0, 2, 3, 4,
+      2, 4,
     ]);
     expect(docText(storage.row.content)).toBe("old body + undo + redo");
   });
@@ -313,7 +335,7 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
   it("surfaces the original failure when a writer overtakes the retry", async () => {
     const storage = scene();
     const editor = await open(mode, storage.node);
-    await changeDate();
+    otherWindowDate(storage);
     const outside = doc("outside body");
     storage.afterSelect.mockImplementationOnce(() =>
       storage.outsideWrite({ content: outside }),
@@ -377,7 +399,7 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
   it("uses the raw legacy beats as the baseline on the first save", async () => {
     const storage = scene(JSON.stringify([oldBeat], null, 2));
     const editor = await open(mode, storage.node);
-    await changeDate();
+    otherWindowDate(storage);
     append(editor, " + mine");
     await flush();
     expect(storage.bodyWrites().map(({ baseVersion }) => baseVersion)).toEqual([
@@ -389,13 +411,13 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
     ]);
   });
 
-  it("saves after a Grid beat handoff followed by a date change", async () => {
+  it("saves after a Grid beat handoff followed by another window's date change", async () => {
     const storage = scene();
     const editor = await open(mode, storage.node);
     await act(() => addUnplacedBeatFromGrid(ID, "Grid beat"));
     const gridBeats = storage.row.unplacedBeatsDoc;
     expect(gridBeats).toContain("Grid beat");
-    await changeDate();
+    otherWindowDate(storage);
     append(editor, " + mine");
     await flush();
     expect(storage.bodyWrites().map(({ baseVersion }) => baseVersion)).toEqual([
@@ -405,25 +427,79 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
     expect(storage.row.unplacedBeatsDoc).toBe(gridBeats);
   });
 
-  it("keeps rejecting body saves after a date change followed by a Grid beat", async () => {
+  it("saves after a Grid beat without a date change", async () => {
+    const storage = scene();
+    const editor = await open(mode, storage.node);
+    await act(() => addUnplacedBeatFromGrid(ID, "Grid beat"));
+    append(editor, " + mine");
+    await flush();
+    expect(storage.bodyWrites().map(({ baseVersion }) => baseVersion)).toEqual([
+      1,
+    ]);
+    expect(docText(storage.row.content)).toBe("old body + mine");
+  });
+
+  it.each(["date", "story order"])(
+    "saves after a %s change in this window followed by a Grid beat",
+    async (kind) => {
+      const storage = scene();
+      const editor = await open(mode, storage.node);
+      if (kind === "date") await changeDate();
+      else {
+        await act(() =>
+          useTreeStore.getState().updateStoryTime(ID, "a1", "label"),
+        );
+        expect(storage.row.version).toBe(1);
+      }
+      await act(() => addUnplacedBeatFromGrid(ID, "Grid beat"));
+      const gridBeats = storage.row.unplacedBeatsDoc;
+      expect(gridBeats).toContain("Grid beat");
+      append(editor, " + mine");
+      await flush();
+      expect(docText(storage.row.content)).toBe("old body + mine");
+      expect(storage.row.unplacedBeatsDoc).toBe(gridBeats);
+    },
+  );
+
+  it("saves after undoing a date change followed by a Grid beat", async () => {
     const storage = scene();
     const editor = await open(mode, storage.node);
     await changeDate();
+    await act(() => useGlobalHistoryStore.getState().undo());
     await act(() => addUnplacedBeatFromGrid(ID, "Grid beat"));
-    const gridBeats = storage.row.unplacedBeatsDoc;
-    expect(gridBeats).toContain("Grid beat");
+    append(editor, " + mine");
+    await flush();
+    expect(docText(storage.row.content)).toBe("old body + mine");
+    expect(storage.row.unplacedBeatsDoc).toContain("Grid beat");
+  });
+
+  // 残る制限：別の窓の「日付 → ビート」。見ていないビートがあるので拒む。
+  it("keeps the typed text on screen when another window changed the date and the beats", async () => {
+    const storage = scene();
+    const editor = await open(mode, storage.node);
+    otherWindowDate(storage);
+    const outsideBeats = JSON.stringify([oldBeat]);
+    storage.outsideWrite({ unplacedBeatsDoc: outsideBeats });
     append(editor, " + mine");
     await expect(flush()).rejects.toThrow();
     append(editor, " + more");
     await expect(flush()).rejects.toThrow();
-    expect(storage.bodyWrites().map(({ baseVersion }) => baseVersion)).toEqual([
-      0, 0,
-    ]);
+    expect(editor.state.doc.textContent).toBe("old body + mine + more");
     expect(storage.row).toMatchObject({
       content: doc("old body"),
-      unplacedBeatsDoc: gridBeats,
+      unplacedBeatsDoc: outsideBeats,
       version: 2,
     });
+
+    // 開き直すと DB の内容が出て（打った文は出ない）、新しく打った分は保存できる。
+    cleanup();
+    const reopened = await open(mode, storage.node);
+    append(reopened, " + after");
+    // 閉じた画面の保存の控えは残り、まとめて流すと失敗のまま。
+    await expect(flush()).rejects.toThrow("scene content conflict");
+    await waitFor(() =>
+      expect(docText(storage.row.content)).toBe("old body + after"),
+    );
   });
 
   it("saves after a date change during IME composition", async () => {
@@ -487,7 +563,7 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
     await flush();
     expect(docText(storage.row.content)).toBe("old body + AI");
     expect(storage.bodyWrites().map(({ baseVersion }) => baseVersion)).toEqual([
-      0, 1,
+      1,
     ]);
   });
 });
@@ -515,7 +591,7 @@ it("saves after a date change when loading the scene backfilled the beat preview
     expect(storage.row.version).toBe(1);
   });
   const editor = editorIn(view.container);
-  await changeDate();
+  otherWindowDate(storage);
   append(editor, " + mine");
   await flush();
   expect(storage.row.version).toBe(3);
