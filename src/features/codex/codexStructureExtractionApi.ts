@@ -1972,6 +1972,9 @@ export async function startCodexStructureExtraction(
 
   const proposals: CodexEntityReviewProposal[] = planned.map((item) => {
     const binding = item.proposal.payload.binding;
+    const correction = identityCorrectionByHypothesisId.get(item.hypothesisId);
+    const identityRuleExclusionApplied =
+      (correction?.excludedRuleRevisionIds?.length ?? 0) > 0;
     const seed = seedByHypothesisId.get(item.hypothesisId);
     const hasProperName = (seed?.form ?? "proper-name") === "proper-name";
     const aliasesAllExplicit = item.proposal.payload.aliases.every(
@@ -2002,6 +2005,7 @@ export async function startCodexStructureExtraction(
       })(),
       safety: buildCodexEntityProposalSafetyFlags({
         bindingKind: binding.kind,
+        identityRuleExclusionApplied,
         typeStatus: item.proposal.payload.typeResolution.status,
         evidenceMethods: (() => {
           const quotes = evidenceByHypothesisId.get(item.hypothesisId);
@@ -2016,8 +2020,8 @@ export async function startCodexStructureExtraction(
       }),
       blockedReason: item.blockedReason,
       hypothesisId: item.hypothesisId,
-      ...(identityCorrectionByHypothesisId.get(item.hypothesisId)?.summary
-        ?.kind === "conflict"
+      identityRuleExclusionApplied,
+      ...(correction?.summary?.kind === "conflict"
         ? { learnedRuleConflict: true }
         : {}),
     };
@@ -2569,7 +2573,7 @@ export async function startCodexStructureExtraction(
             [],
         };
         if (!summary) {
-          if (baseItem.ruleRevisionIds.length) {
+          if (proposal.identityRuleExclusionApplied) {
             correctionItems.push({
               ...baseItem,
               outcome: "unchanged",
@@ -2693,6 +2697,8 @@ export async function startCodexStructureExtraction(
                 : BLOCKED_REASON_EVIDENCE_UNRESOLVED,
               safety: buildCodexEntityProposalSafetyFlags({
                 bindingKind: payload.binding.kind,
+                identityRuleExclusionApplied:
+                  proposal.identityRuleExclusionApplied,
                 typeStatus: payload.typeResolution.status,
                 evidenceMethods: proposal.evidence.map((row) => row.method),
                 hasExistingCandidates: true,
@@ -2986,6 +2992,7 @@ function withRefreshedEntityState(
     blockedReason,
     safety: buildCodexEntityProposalSafetyFlags({
       bindingKind,
+      identityRuleExclusionApplied: review.identityRuleExclusionApplied,
       typeStatus,
       evidenceMethods: review.evidence.map((item) => item.method),
       hasExistingCandidates: bindingKind === "unresolved",
@@ -3481,6 +3488,7 @@ function rebuildEntityFromNative(args: {
   const evidenceResolved = hasResolvedReviewEvidence(evidence);
   const safety = buildCodexEntityProposalSafetyFlags({
     bindingKind: proposal.payload.binding.kind,
+    identityRuleExclusionApplied: args.native.identityRuleExclusionApplied,
     typeStatus: proposal.payload.typeResolution.status,
     evidenceMethods: evidence.map((row) => row.method),
     hasExistingCandidates: proposal.payload.binding.kind !== "create-new",
@@ -3529,6 +3537,8 @@ function rebuildEntityFromNative(args: {
     ...(args.native.identityRuleChanged === true
       ? { learnedRuleChanged: true }
       : {}),
+    identityRuleExcluded: args.native.identityRuleExcluded,
+    identityRuleExclusionApplied: args.native.identityRuleExclusionApplied,
     ...(args.native.identityRuleBound === true
       ? { learnedRuleBound: true }
       : {}),
@@ -5022,6 +5032,19 @@ export async function decideCodexStructureProposal(args: {
     let alreadySatisfiedLocal: CodexRelationReviewProposal | null = null;
     let relationApplicability: CodexRelationReviewProposal | null = null;
 
+    if (
+      args.status === "approved" &&
+      kind === "entity" &&
+      isLearnedRuleChangeBlocked(proposal as CodexEntityReviewProposal)
+    ) {
+      if (args.bulkExactBind) {
+        throw new BulkExactBindNoLongerSafeError("no-longer-safe");
+      }
+      throw new Error(
+        `Cannot approve Entity ${args.proposalId}: ${BLOCKED_REASON_LEARNED_RULE_CHANGED}`,
+      );
+    }
+
     // 一括の結び付けは、編集キューの中の最新の提案にもう一度条件をかける（一括の再検査の後に
     // 1 件ずつの編集が先にキューへ入っていても、編集後の内容をそのまま通さない）。Native には
     // 何も書いていない除外なので、失敗時の再同期（下の try の catch）の外で投げる。
@@ -5055,16 +5078,6 @@ export async function decideCodexStructureProposal(args: {
           : args.status === "held"
             ? "held"
             : "deferred";
-
-    if (
-      args.status === "approved" &&
-      kind === "entity" &&
-      isLearnedRuleChangeBlocked(proposal as CodexEntityReviewProposal)
-    ) {
-      throw new Error(
-        `Cannot approve Entity ${args.proposalId}: ${BLOCKED_REASON_LEARNED_RULE_CHANGED}`,
-      );
-    }
 
     if (args.status === "approved" && kind === "relation") {
       relationApplicability =
@@ -5213,6 +5226,18 @@ export async function decideCodexStructureProposal(args: {
       }
     } catch (error) {
       await resyncReviewAfterEditFailure(scope);
+      if (
+        error instanceof Error &&
+        error.message.includes("NEX_CODEX_IDENTITY_RULE_EXCLUDED")
+      ) {
+        if (args.bulkExactBind) {
+          throw new BulkExactBindNoLongerSafeError("no-longer-safe");
+        }
+        throw new Error(
+          `Cannot approve Entity ${args.proposalId}: ${BLOCKED_REASON_LEARNED_RULE_CHANGED}`,
+          { cause: error },
+        );
+      }
       throw error;
     }
 
@@ -5386,6 +5411,7 @@ export async function bulkApproveSafeCodexStructureProposals(
     proposal.status === "unreviewed" &&
     !proposal.application &&
     !isLearnedRuleChangeBlocked(proposal) &&
+    !proposal.identityRuleExclusionApplied &&
     isSafeForCodexEntityBulkApprove(proposal.safety);
   const targets = projection.proposals.filter(isTarget);
   const bindsExist = targets.some(
