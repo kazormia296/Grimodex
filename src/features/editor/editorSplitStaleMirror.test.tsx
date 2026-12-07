@@ -1831,6 +1831,41 @@ describe.each(["linear", "別の pane"] as const)(
       30_000,
     );
 
+    it.runIf(target === "別の pane")(
+      "帯の再読み込みを待つ間に別の場面へ移っても、移った先の帯と打った文は残る",
+      async () => {
+        const { releaseA, releaseB, receiverIndex } = await switchWhileSaving();
+        const conflictOf = (id: string) => ({
+          documentKey: { ...SPLIT_KEY, id },
+          sceneId: id,
+          domain: "editor" as const,
+          opType: "doc.step",
+          entityId: id,
+        });
+        act(() => {
+          useExternalWriteStore.getState().pushConflict(conflictOf(SCENE_ID));
+          useExternalWriteStore.getState().bumpReloadNonce(SPLIT_KEY);
+        });
+        await expectWaiting(receiverIndex);
+        act(() => {
+          useExternalWriteStore.getState().pushConflict(conflictOf(OTHER_ID));
+          useTabStore.setState({
+            tabs: [sceneTab(SCENE_ID), sceneTab(OTHER_ID)],
+            activeTabId: OTHER_ID,
+          });
+        });
+        await loadedEditor(receiverIndex, "other.");
+        await act(() => sleep(100));
+
+        expect(
+          useExternalWriteStore.getState().conflicts.map((c) => c.sceneId),
+        ).toEqual([SCENE_ID, OTHER_ID]);
+        await releaseA();
+        await releaseB();
+      },
+      30_000,
+    );
+
     it("前の保存が失敗した時は、残った分の自動の再試行を待ってから、確定している本文を読む", async () => {
       const { releaseA, releaseB, receiverIndex } = await switchWhileSaving(
         false,
