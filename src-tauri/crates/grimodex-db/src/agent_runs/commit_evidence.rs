@@ -87,6 +87,17 @@ fn is_sha256(value: &str) -> bool {
 }
 
 /// 書込み経路の終了後に呼ぶ。台帳と証跡は同じ SQLite スナップショットから読む。
+/// 書き込みの `requestId`。入力は `electron/shared/agentToolRequestId.ts` と同じ並びで、
+/// 提供元が決める `tool_call_id` を最後に置く（DR-A3-32）。
+fn tool_request_id(tool: &str, project: &str, execution_id: &str, tool_call_id: &str) -> String {
+    format!(
+        "agent-tool:{}",
+        hex::encode(Sha256::digest(format!(
+            "{tool}\0{project}\0{execution_id}\0{tool_call_id}"
+        )))
+    )
+}
+
 pub fn read_tool_commit_evidence(
     db: &Database,
     owner: &str,
@@ -133,13 +144,7 @@ fn read_evidence(
     // argsDigest はモデル入力用で、実効 DTO のハッシュと対象が異なるため照合に使わない。
     ensure!(is_sha256(&entry.args_digest));
 
-    let request = format!(
-        "agent-tool:{}",
-        hex::encode(Sha256::digest(format!(
-            "{}\0{project}\0{tool_call_id}",
-            entry.name
-        )))
-    );
+    let request = tool_request_id(&entry.name, &project, execution_id, tool_call_id);
     let Some(event_uid) = receipt.event_uid(conn, &project, &request)? else {
         // 回の作成が保持期間内と確かめられない場合は、記録が整理された可能性がある。
         if within_retention != Some(true) {
@@ -236,5 +241,17 @@ impl Receipt {
                 Ok(uid)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// main と画面の試験も同じ値を固定する。式をそろえて変える時は 3 か所を直す。
+    #[test]
+    fn request_id_matches_the_shared_test_vector() {
+        assert_eq!(
+            super::tool_request_id("update_codex_entry", "project-1", "execution-1", "call_0"),
+            "agent-tool:763406301eddfbfe121db81bb17b852e35295620f01e8d785c0e4a9c40c7fe40"
+        );
     }
 }

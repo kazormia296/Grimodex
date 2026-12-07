@@ -408,11 +408,12 @@ async function checkReopenedDeletion(
   });
   // Rebuild the request ID from the reopened ledger. The one-shot grant,
   // writer response and payload from the old Backend are not recovery inputs.
-  const requestId = agentAuthorityRequestId(
-    call.name,
-    unfinished.projectId,
-    call.toolCallId,
-  );
+  const requestId = agentAuthorityRequestId({
+    toolName: call.name,
+    projectId: unfinished.projectId,
+    executionId: call.executionId,
+    toolCallId: call.toolCallId,
+  });
   const matching = receipts.filter((row) => row.requestId === requestId);
   if (committed) {
     expect(matching).toHaveLength(1);
@@ -689,6 +690,133 @@ describe("agent_run_notify against the real Native addon", () => {
 });
 
 describe("AgentRun recorder against the real Native addon", () => {
+  it("writes two Codex updates with the same toolCallId in different executions", async () => {
+    const { native, turn, openResult, workspacePath } = await openFixture();
+    const { projectId, senderId, assistantMessageId: chatMessageId } = turn;
+    const profile = await createProfileEgressGate(native);
+    profile.observeWorkspaceOpenResult?.(openResult, workspacePath);
+    const sender = { id: senderId, isDestroyed: () => false };
+    const identity = profile.issueCallerIdentity(senderId);
+    registerIpcRouter(native, {}, undefined, undefined, undefined, profile);
+    const registration = ipc.handle.mock.calls.findLast(
+      ([name]) => name === IPC.invoke,
+    );
+    if (!registration) throw new Error("Missing IPC handler");
+    const [, invoke] = registration;
+    await saveTurnMessages(native, turn);
+
+    const {
+      rows: [entry],
+    } = JSON.parse(
+      await native.dbExecute(
+        "SELECT id, version FROM codex_entries WHERE project_id = ? ORDER BY id LIMIT 1",
+        [projectId],
+        "all",
+      ),
+    ) as { rows: { id: string; version: number }[] };
+    if (!entry) throw new Error("Missing sample Codex entry");
+
+    const toolName = "update_codex_entry";
+    const toolCallId = "call_0";
+    const write = async (
+      executionId: string,
+      summary: string,
+      baseVersion: number,
+    ) => {
+      const response = (await issueAgentAuthorityCapabilitiesForSender(
+        senderId,
+        {
+          chatMessageId,
+          auditContext: { projectId, executionId, pathId: "chat_agent_main" },
+        },
+        {
+          blocks: [
+            {
+              type: "tool_use",
+              id: toolCallId,
+              name: toolName,
+              input: { id: entry.id, summary },
+            },
+          ],
+        },
+        native,
+        identity,
+      )) as AgentWireResponse;
+      const grant = response.agentAuthorityCapabilities?.[toolCallId];
+      if (!grant) throw new Error("Missing Codex update capability");
+      const requestId = agentAuthorityRequestId({
+        toolName,
+        projectId,
+        executionId,
+        toolCallId,
+      });
+      const result = await invoke({ sender }, "agent_codex_update", {
+        payload: {
+          projectId,
+          requestId,
+          eventUid: `${requestId}:event`,
+          origin: "ai-apply",
+          sessionId: "writer-session",
+          entryId: entry.id,
+          summary,
+          baseVersion,
+          canonicalPayload: { fields: ["summary"] },
+          toolCallId,
+          executionId,
+          chatMessageId,
+          mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+          agentAuthorityCapability: grant.capability,
+        },
+      });
+      return { result, requestId };
+    };
+
+    const first = await write("execution-1", "First update", entry.version);
+    expect(first.result).toMatchObject({
+      ok: true,
+      value: {
+        entityId: entry.id,
+        version: entry.version + 1,
+        undoJournalId: first.requestId,
+      },
+    });
+    const second = await write(
+      "execution-2",
+      "Second update",
+      entry.version + 1,
+    );
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(second.result).toMatchObject({
+      ok: true,
+      value: {
+        entityId: entry.id,
+        version: entry.version + 2,
+        undoJournalId: second.requestId,
+      },
+    });
+    const conflict = await write(
+      "execution-2",
+      "Conflicting update",
+      entry.version + 1,
+    );
+    expect(conflict.requestId).toBe(second.requestId);
+    expect(conflict.result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("IDEMPOTENCY_CONFLICT"),
+    });
+    expect(
+      JSON.parse(
+        await native.dbExecute(
+          "SELECT summary, version FROM codex_entries WHERE project_id = ? AND id = ?",
+          [projectId, entry.id],
+          "all",
+        ),
+      ),
+    ).toMatchObject({
+      rows: [{ summary: "Second update", version: entry.version + 2 }],
+    });
+  });
+
   it("opens and decides a recorded tool call through the real approval exchange", async () => {
     const { native, recorder, turn, runId, status } = await openFixture({
       toolInputDigest: agentToolInputDigest,
@@ -1160,12 +1288,13 @@ describe("AgentRun recorder against the real Native addon", () => {
       }
 
       const command = "agent_event_delete";
-      const requestId = agentAuthorityRequestId(
+      const { grant } = approval;
+      const requestId = agentAuthorityRequestId({
         toolName,
         projectId,
-        call.toolCallId,
-      );
-      const { grant } = approval;
+        executionId: grant.executionId,
+        toolCallId: call.toolCallId,
+      });
       const payload = {
         ...modelInput,
         projectId,
@@ -2157,7 +2286,9 @@ it.each(
       },
     });
 
+    let issuedExecutionId: string | undefined;
     const grantFor = async (executionId: string) => {
+      issuedExecutionId = executionId;
       const call = {
         senderId,
         projectId,
@@ -2269,8 +2400,8 @@ it.each(
     };
 
     const forged = { ...modelInput, expected: { forged: true } };
-    const requestId = agentAuthorityRequestId(toolName, projectId, toolCallId);
-    const receipt = expect.objectContaining({ undoJournalId: requestId });
+    const requestIdFor = (executionId: string) =>
+      agentAuthorityRequestId({ toolName, projectId, executionId, toolCallId });
     const owner =
       entry === "Mastra"
         ? createMastraTurnOwner({
@@ -2339,7 +2470,11 @@ it.each(
                   dispatched = true;
                   const context = { toolCallId, signal: input.signal };
                   const result = await binding.execute(forged, context);
-                  expect(JSON.parse(result.text)).toEqual(receipt);
+                  const grant = reply.agentAuthorityCapabilities?.[toolCallId];
+                  if (!grant) throw new Error("Missing Mastra write grant");
+                  expect(JSON.parse(result.text)).toMatchObject({
+                    undoJournalId: requestIdFor(grant.executionId),
+                  });
                   await expect(
                     binding.execute(forged, context),
                   ).rejects.toThrow(/WRITE_CAPABILITY_MISSING/);
@@ -2400,6 +2535,7 @@ it.each(
       );
     } else {
       const grant = await grantFor("ipc-execution");
+      const requestId = requestIdFor(grant.executionId);
       const args = {
         payload: {
           ...forged,
@@ -2423,7 +2559,7 @@ it.each(
         .toMatchObject(
           denied
             ? { ok: false, error: "AGENT_TOOL_POLICY_DENIED" }
-            : { ok: true, value: receipt },
+            : { ok: true, value: { undoJournalId: requestId } },
         );
       if (!denied)
         expect(await invoke({ sender }, command, args)).toMatchObject({
@@ -2431,6 +2567,9 @@ it.each(
         });
     }
 
+    if (!issuedExecutionId)
+      throw new Error("Missing executionId for the write grant");
+    const requestId = requestIdFor(issuedExecutionId);
     if (toolName === "add_event_relation") {
       const { rows } = JSON.parse(
         await native.dbExecute(
