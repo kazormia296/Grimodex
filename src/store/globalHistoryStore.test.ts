@@ -3,6 +3,7 @@ import {
   useGlobalHistoryStore,
   setHistoryDropHandler,
   setHistoryReplayGuard,
+  setUndoConflictHandler,
   type HistoryCommand,
 } from "./globalHistoryStore";
 import { PhaseVersionConflictError } from "@/features/codex/phaseOcc";
@@ -1152,8 +1153,10 @@ describe("版の衝突で段が外れた時の知らせ", () => {
   });
 
   it.each(["undo", "redo"] as const)(
-    "段が自分で知らせた衝突は、%s で段を外すが共通の知らせは出さない",
+    "段が自分で知らせた衝突は、%s で段を外すが共通の知らせも帯も出さない",
     async (direction) => {
+      const surfaced = vi.fn();
+      setUndoConflictHandler(surfaced);
       history().push(
         step({
           [direction]: async () => {
@@ -1168,8 +1171,20 @@ describe("版の衝突で段が外れた時の知らせ", () => {
       expect(history().past).toEqual([]);
       expect(history().future).toEqual([]);
       expect(dropped).not.toHaveBeenCalled();
+      expect(surfaced).not.toHaveBeenCalled();
+      setUndoConflictHandler(null);
     },
   );
+
+  it("印の無い衝突は、今までどおり帯の処理を呼ぶ", async () => {
+    const surfaced = vi.fn();
+    setUndoConflictHandler(surfaced);
+    const command = step({ undo: async () => conflict() });
+    history().push(command);
+    await history().undo();
+    expect(surfaced).toHaveBeenCalledExactlyOnceWith(command);
+    setUndoConflictHandler(null);
+  });
 
   it("版の衝突でない失敗では知らせない", async () => {
     history().push(

@@ -175,7 +175,8 @@ export function setHistoryDropHandler(
 
 /**
  * 段が自分で理由を知らせる時は、投げる error に `historyNoticeHandled: true`
- * を付ける。段は外し、上の共通の知らせだけを出さない。
+ * を付ける。段の外し方（残る指定を含む）は変えず、上の共通の知らせと、衝突の
+ * 見せ方（帯・読み直し）を出さない。読み直しが要る時は段が自分で行う。
  */
 function isHistoryNoticeHandled(error: unknown): boolean {
   return (
@@ -305,7 +306,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
         noticeHandled = isHistoryNoticeHandled(err);
-        surfaceUndoConflict(cmd);
+        if (!noticeHandled) surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
         // The native write may already have committed. Keep the exact command
         // closure reachable so the user can retry with its retained requestId.
@@ -391,7 +392,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
         noticeHandled = isHistoryNoticeHandled(err);
-        surfaceUndoConflict(cmd);
+        if (!noticeHandled) surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
         // See undo: preserving the source stack preserves the idempotency
         // request identity captured by this history command.
