@@ -1092,6 +1092,7 @@ function MountedSceneBlock({
   useEffect(() => {
     if (!editor) return;
     let cancelled = false;
+    const abandoned = new AbortController();
 
     async function load() {
       cancel();
@@ -1116,9 +1117,9 @@ function MountedSceneBlock({
         // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
           ? null
-          : previousSceneSave(documentKey, () => {
-              if (!cancelled) setSaveFinishedNonce((n) => n + 1);
-            });
+          : previousSceneSave(documentKey, abandoned.signal, () =>
+              setSaveFinishedNonce((n) => n + 1),
+            );
         if (previous) {
           await previous;
           if (cancelled) return;
@@ -1255,6 +1256,7 @@ function MountedSceneBlock({
     load();
     return () => {
       cancelled = true;
+      abandoned.abort();
     };
   }, [
     sceneId,

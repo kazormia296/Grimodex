@@ -1690,8 +1690,12 @@ function expectBody(editor: TiptapEditor, body: string, saveError?: string) {
 describe.each(["linear", "別の pane"] as const)(
   "保存中に %s へ移る",
   (target) => {
-    async function switchWhileSaving(waitForHistory = false) {
+    async function switchWhileSaving(
+      waitForHistory = false,
+      autoSaveDelay?: number,
+    ) {
       readScenesThroughIpc();
+      if (autoSaveDelay) harness.autoSaveDelay = autoSaveDelay;
       // 履歴の書込み中は、本文を捕捉済みでも DB の本文保存はまだ始まらない。
       if (waitForHistory) {
         setRecorderEnabled(true);
@@ -1781,12 +1785,22 @@ describe.each(["linear", "別の pane"] as const)(
       }
     }, 30_000);
 
-    it("前の保存が失敗した時は上限まで待たず、確定している本文を読む", async () => {
-      const { releaseA, receiverIndex } = await switchWhileSaving();
-      // 別の書込みが版を進めた形。止めている A は拒まれる。
+    it("前の保存が失敗した時は、残った分の自動の再試行を待ってから、確定している本文を読む", async () => {
+      const { releaseA, releaseB, receiverIndex } = await switchWhileSaving(
+        false,
+        1_000,
+      );
+      // 別の書込みが版を進めた形。止めている A も、残った B の再試行も拒まれる。
       harness.rows[SCENE_ID]!.version += 1;
       await releaseA();
+      await expectWaiting(receiverIndex);
+      await releaseB();
 
+      // 再試行は自動保存の間隔の後に走る。上限（10 秒）は待たない。
+      await waitFor(
+        () => expect(harness.editors[receiverIndex]?.isEditable).toBe(true),
+        { timeout: 6_000 },
+      );
       await loadedEditor(receiverIndex, "start.");
     }, 30_000);
 

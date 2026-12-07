@@ -117,25 +117,20 @@ const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
 const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
-/** AutoSave ごとの実行中の flush（取り外し時の保存と、後からの再試行の両方）。 */
-const autoSaveRunningFlushes = new WeakMap<AutoSave, Set<Promise<void>>>();
+/** 保存の実行中か、自動の再試行を予定しているか。失敗して止まった分は含めない。 */
+const autoSaveWriteChecks = new WeakMap<AutoSave, () => boolean>();
 
 /**
- * 閉じた画面がこの文書をまだ書いていれば、その終わりを返す。無ければ null。
- * 保存は起こさない。失敗しても resolve する。
+ * 閉じた画面がこの文書を今書いているか、これから書く予定がある。保存は起こさない。
+ * 偽に変わる時は subscribeAutoSaveUnsavedState の購読に通知が届く。
  */
-export function pendingRetiringSaves(
-  documentKey: DocumentKey,
-): Promise<void> | null {
+export function hasRetiringSave(documentKey: DocumentKey): boolean {
   const target = encodeDocumentKey(documentKey);
-  const runs = [...retiringAutoSaves.keys()]
-    .filter(
-      (instance) =>
-        autoSaveTargetsDocument(instance, target) &&
-        autoSavePendingWorkChecks.get(instance)?.(),
-    )
-    .flatMap((instance) => [...(autoSaveRunningFlushes.get(instance) ?? [])]);
-  return runs.length === 0 ? null : Promise.allSettled(runs).then(() => {});
+  return [...retiringAutoSaves.keys()].some(
+    (instance) =>
+      autoSaveTargetsDocument(instance, target) &&
+      autoSaveWriteChecks.get(instance)?.(),
+  );
 }
 
 const unsavedStateListeners = new Set<(hasUnsaved: boolean) => void>();
@@ -697,6 +692,7 @@ export function createAutoSave(
   function pause() {
     paused = true;
     clearTimer();
+    notifyAutoSaveUnsavedState();
   }
 
   function resume() {
@@ -723,18 +719,7 @@ export function createAutoSave(
     if (timerArmed && pending && !inFlight) armTimer();
   }
 
-  const runningFlushes = new Set<Promise<void>>();
-  function flush(options?: AutoSaveFlushOptions): Promise<void> {
-    const run = flushQueued(options);
-    runningFlushes.add(run);
-    const settled = () => {
-      runningFlushes.delete(run);
-    };
-    void run.then(settled, settled);
-    return run;
-  }
-
-  async function flushQueued(options?: AutoSaveFlushOptions) {
+  async function flush(options?: AutoSaveFlushOptions) {
     const singlePass = options?.editorStaysOpen === true;
     if (options?.preexistingDraft === true) {
       // A provider flush may arrive after a background drain has started. Keep
@@ -808,7 +793,10 @@ export function createAutoSave(
     instance,
     () => pending || lastFailed || inFlight !== null || timerArmed,
   );
-  autoSaveRunningFlushes.set(instance, runningFlushes);
+  autoSaveWriteChecks.set(
+    instance,
+    () => inFlight !== null || (pending && timerArmed),
+  );
   return instance;
 }
 

@@ -208,6 +208,7 @@ export function useEditorPaneDocumentLoad({
     if (!editor || !nodeId) return;
 
     let cancelled = false;
+    const abandoned = new AbortController();
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -359,9 +360,9 @@ export function useEditorPaneDocumentLoad({
           target.nodeType === "scene" &&
           target.storage === "database"
         ) {
-          const previous = previousSceneSave(target, () => {
-            if (!cancelled) setSaveFinishedNonce((n) => n + 1);
-          });
+          const previous = previousSceneSave(target, abandoned.signal, () =>
+            setSaveFinishedNonce((n) => n + 1),
+          );
           if (previous) {
             await previous;
             if (isLoadStale()) return;
@@ -759,6 +760,7 @@ export function useEditorPaneDocumentLoad({
     void switchScene().catch(() => {});
     return () => {
       cancelled = true;
+      abandoned.abort();
     };
   }, [
     nodeId,

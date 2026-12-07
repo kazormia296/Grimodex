@@ -1,43 +1,69 @@
 import i18next from "i18next";
-import { pendingRetiringSaves } from "@/hooks/useAutoSave";
+import {
+  hasRetiringSave,
+  subscribeAutoSaveUnsavedState,
+} from "@/hooks/useAutoSave";
 import { encodeDocumentKey, type DocumentKey } from "./documentKey";
 
 /** 前の画面の保存を待つ上限。超えたら読込み失敗にし、保存が終わってから読み直す。 */
 export const PREVIOUS_SAVE_WAIT_MS = 10_000;
 
-/** 文書ごとの待ち始め。待っている間に読み直しが重なっても、上限を延ばさない。 */
-const waitingSince = new Map<string, number>();
+/** 文書ごとの待ちの一続きの期限。読み直しが重なっても延びず、書き終われば消える。 */
+const deadlines = new Map<string, number>();
+
+function sharedDeadline(documentKey: DocumentKey): number {
+  const key = encodeDocumentKey(documentKey);
+  const current = deadlines.get(key);
+  if (current !== undefined) return current;
+  const deadline = Date.now() + PREVIOUS_SAVE_WAIT_MS;
+  deadlines.set(key, deadline);
+  const stop = subscribeAutoSaveUnsavedState(() => {
+    if (hasRetiringSave(documentKey)) return;
+    stop();
+    deadlines.delete(key);
+  });
+  return deadline;
+}
 
 /**
  * 閉じた画面がこの場面をまだ保存している間は読まない。先に読むと古い本文で入力が
  * 開き、後の保存が版の競合になる。保存が無ければ null（読込みを遅らせない）。
- * 保存が失敗した時も resolve し、読み手は確定している行を読む。
+ * 失敗した分の自動の再試行や、待っている間に始まった再試行も待つ。再試行が無ければ
+ * 失敗でも resolve し、読み手は確定している行を読む。
  * 上限を超えたら reject する。その後に保存が終われば onLateFinish を呼ぶ。
+ * signal の abort（読込みを捨てた）で timer と購読を外し、resolve する。
  */
 export function previousSceneSave(
   documentKey: DocumentKey,
+  signal: AbortSignal,
   onLateFinish: () => void,
 ): Promise<void> | null {
-  const key = encodeDocumentKey(documentKey);
-  const saving = pendingRetiringSaves(documentKey);
-  if (!saving) {
-    waitingSince.delete(key);
-    return null;
-  }
-  const since = waitingSince.get(key) ?? Date.now();
-  waitingSince.set(key, since);
+  if (signal.aborted || !hasRetiringSave(documentKey)) return null;
+  const deadline = sharedDeadline(documentKey);
   return new Promise((resolve, reject) => {
+    let late = false;
+    const stop = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      signal.removeEventListener("abort", abort);
+    };
+    const abort = () => {
+      stop();
+      resolve();
+    };
+    const unsubscribe = subscribeAutoSaveUnsavedState(() => {
+      if (hasRetiringSave(documentKey)) return;
+      stop();
+      if (late) onLateFinish();
+      else resolve();
+    });
     const timer = setTimeout(
       () => {
+        late = true;
         reject(new Error(i18next.t("sceneLoad.previousSaveRunning")));
-        void saving.then(onLateFinish);
       },
-      Math.max(0, since + PREVIOUS_SAVE_WAIT_MS - Date.now()),
+      Math.max(0, deadline - Date.now()),
     );
-    void saving.then(() => {
-      clearTimeout(timer);
-      waitingSince.delete(key);
-      resolve();
-    });
+    signal.addEventListener("abort", abort);
   });
 }
