@@ -1789,6 +1789,34 @@ describe.each(["linear", "別の pane"] as const)(
 
       await loadedEditor(receiverIndex, "start.");
     }, 30_000);
+
+    // linear の block は自分の場面しか読まないので、pane だけ。
+    it.runIf(target === "別の pane")(
+      "待っている画面が別の場面へ移っても、移った先で打った文は保存される",
+      async () => {
+        const { releaseA, releaseB, receiverIndex } = await switchWhileSaving();
+        await expectWaiting(receiverIndex);
+        act(() =>
+          useTabStore.setState({
+            tabs: [sceneTab(SCENE_ID), sceneTab(OTHER_ID)],
+            activeTabId: OTHER_ID,
+          }),
+        );
+        const other = await loadedEditor(receiverIndex, "other.");
+        await typeInSingle(other, "[Y]");
+        let save!: Promise<void>;
+        act(() => {
+          save = saveScene(OTHER_ID);
+        });
+        await releaseA();
+        await releaseB();
+        await act(async () => save);
+
+        expect(dbText(OTHER_ID)).toBe("other.[Y]");
+        expect(dbText()).toBe("start.[A][B]");
+      },
+      30_000,
+    );
   },
 );
 

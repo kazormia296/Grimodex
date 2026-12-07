@@ -352,6 +352,22 @@ export function useEditorPaneDocumentLoad({
         // 保存禁止 (coreSave が skip)。途中失敗した doc を autosave が
         // 書き戻すと本文消失になるため。
 
+        // 閉じた画面の保存を待つのは、下の目印を持つ前。持ったまま待つと、この画面が
+        // 別の文書へ移った後も目印が残り、移った先で打った分が保存されない。
+        if (
+          target.kind === "tree" &&
+          target.nodeType === "scene" &&
+          target.storage === "database"
+        ) {
+          const previous = previousSceneSave(target, () => {
+            if (!cancelled) setSaveFinishedNonce((n) => n + 1);
+          });
+          if (previous) {
+            await previous;
+            if (isLoadStale()) return;
+          }
+        }
+
         // Hold the external-update guard for the entire scene-switch sequence
         // (setContent + authorship load + foreshadow load). Releasing it earlier
         // lets a fast typist trigger autosave while marks are mid-load, which
@@ -366,19 +382,6 @@ export function useEditorPaneDocumentLoad({
                 : target.phase.mode === "explicit"
                   ? { mode: "explicit" as const, phaseId: target.phase.phaseId }
                   : { mode: "auto" as const, sceneId: target.phase.sceneId };
-          if (
-            target.kind === "tree" &&
-            target.nodeType === "scene" &&
-            target.storage === "database"
-          ) {
-            const previous = previousSceneSave(target, () => {
-              if (!cancelled) setSaveFinishedNonce((n) => n + 1);
-            });
-            if (previous) {
-              await previous;
-              if (isLoadStale()) return;
-            }
-          }
           // 読込みが走る間は版を引き継がせない。下の置き場への反映まで同期で進む。
           const releaseVersionHold = holdSceneVersionHandoff(nodeId);
           // 解くのは続きの先頭で行う。finally で解くと、続きが走る前に隙間ができる。

@@ -1111,8 +1111,9 @@ function MountedSceneBlock({
       // window synchronously before the first await on both initial load and
       // external reload; only the shared hook may re-enable after success.
       editor.setEditable(false, false);
-      const finishExternalUpdate = beginApplyingExternalUpdate();
+      let finishExternalUpdate = () => {};
       try {
+        // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
         const previous = isFileBacked
           ? null
           : previousSceneSave(documentKey, () => {
@@ -1122,6 +1123,7 @@ function MountedSceneBlock({
           await previous;
           if (cancelled) return;
         }
+        finishExternalUpdate = beginApplyingExternalUpdate();
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
