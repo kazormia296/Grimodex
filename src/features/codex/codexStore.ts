@@ -19,6 +19,7 @@ import type {
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
+import { writtenVersionOf } from "./writtenVersion";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -638,7 +639,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const receipt = updated.__writeReceipt;
     const undoWrite = codexHistoryWriteLease("undo", receipt);
     const redoWrite = codexHistoryWriteLease("redo", receipt);
-    let undoBaseVersion = updated.version;
+    let undoBaseVersion = writtenVersionOf(updated);
     let redoBaseVersion: number | undefined;
 
     useGlobalHistoryStore.getState().push({
@@ -656,7 +657,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           },
         );
         if (restored) {
-          redoBaseVersion = restored.version;
+          redoBaseVersion = writtenVersionOf(restored);
           undoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? restored : e)),
@@ -680,7 +681,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           },
         );
         if (reapplied) {
-          undoBaseVersion = reapplied.version;
+          undoBaseVersion = writtenVersionOf(reapplied);
           redoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? reapplied : e)),
@@ -783,7 +784,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const receipt = updated.__writeReceipt;
       const undoWrite = codexHistoryWriteLease("undo", receipt);
       const redoWrite = codexHistoryWriteLease("redo", receipt);
-      let undoBaseVersion = updated.version;
+      let undoBaseVersion = writtenVersionOf(updated);
       let redoBaseVersion: number | undefined;
       useGlobalHistoryStore.getState().push({
         kind: "codex",
@@ -795,7 +796,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
             writeContext: undoWrite.acquire(),
           });
           if (!restored) return;
-          redoBaseVersion = restored.version;
+          redoBaseVersion = writtenVersionOf(restored);
           undoWrite.committed();
           syncUpdatedEntry(restored);
         },
@@ -812,7 +813,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
                 },
           );
           if (!reapplied) return;
-          undoBaseVersion = reapplied.version;
+          undoBaseVersion = writtenVersionOf(reapplied);
           redoWrite.committed();
           syncUpdatedEntry(reapplied);
         },

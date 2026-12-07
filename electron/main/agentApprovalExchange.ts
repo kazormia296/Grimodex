@@ -1,10 +1,18 @@
-import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
+import type {
+  AgentApprovalCardFacts,
+  AgentApprovalCardResult,
+} from "./agentApprovalCard.js";
 import type {
   AgentRunApprovalPort,
   AgentRunResolution,
   AgentRunState,
 } from "./agentRunRecorderPort.js";
-import type { AgentApprovalRefusalReason } from "../shared/agentApprovalWire.js";
+import type {
+  AgentApprovalCard,
+  AgentApprovalGetRequest,
+  AgentApprovalGetResult,
+  AgentApprovalRefusalReason,
+} from "../shared/agentApprovalWire.js";
 import type {
   AgentRunExecutionState,
   AnalysisReadBasisEntryV1,
@@ -83,6 +91,12 @@ export interface AgentApprovalExchangeDependencies<TGrant> {
   readTarget(
     request: AgentApprovalRequest,
   ): AgentApprovalTarget | null | Promise<AgentApprovalTarget | null>;
+  buildCard?(
+    toolName: string,
+    modelInput: Record<string, unknown>,
+    facts: AgentApprovalCardFacts,
+  ): AgentApprovalCardResult;
+  now?(): number;
   prepareCapability(
     request: AgentApprovalRequest,
     target: AgentApprovalTarget,
@@ -119,6 +133,8 @@ interface LiveWait {
   readonly run: AgentApprovalRunHandle;
   readonly signal: AbortSignal;
   readonly promise: Promise<Settlement>;
+  card: AgentApprovalCard | undefined;
+  expiresAtMs: number | undefined;
   isPending(): boolean;
   settle(value: Settlement): boolean;
   start(): void;
@@ -356,6 +372,8 @@ function createLiveWait(
   signal: AbortSignal,
   setTimer: (ms: number, fn: () => void) => () => void,
   remove: () => void,
+  card: AgentApprovalCard | undefined,
+  now: () => number,
 ): LiveWait {
   let settled = false;
   let cancelTimer = () => {};
@@ -373,6 +391,7 @@ function createLiveWait(
       // Listener and registration cleanup must still run if a timer adapter fails.
     } finally {
       signal.removeEventListener("abort", onAbort);
+      live.card = undefined;
       remove();
     }
   }
@@ -385,18 +404,21 @@ function createLiveWait(
     return true;
   }
 
-  return {
+  const live: LiveWait = {
     info,
     interactionVersion,
     run,
     signal,
     promise,
+    card,
+    expiresAtMs: undefined,
     isPending: () => !settled,
     settle,
     start() {
       if (started) return;
       started = true;
       signal.addEventListener("abort", onAbort, { once: true });
+      live.expiresAtMs = now() + AGENT_APPROVAL_WAIT_TIMEOUT_MS;
       cancelTimer = setTimer(AGENT_APPROVAL_WAIT_TIMEOUT_MS, () =>
         settle({ kind: "timeout" }),
       );
@@ -404,6 +426,7 @@ function createLiveWait(
       if (signal.aborted) settle({ kind: "aborted" });
     },
   };
+  return live;
 }
 
 export function createAgentApprovalExchange<
@@ -689,9 +712,13 @@ export function createAgentApprovalExchange<
       }
       if (!digest) return { kind: "refused", reason: "input_unsupported" };
       let target: AgentApprovalTarget | null;
+      let cardFacts: AgentApprovalCardFacts | undefined;
       try {
         const resolved = await dependencies.readTarget(captured);
+        // JSON 複製では Map の中身が失われる。
+        const rawFacts = resolved?.cardFacts;
         target = resolved === null ? null : snapshotObservation(resolved);
+        cardFacts = rawFacts;
       } catch {
         target = null;
       }
@@ -716,10 +743,29 @@ export function createAgentApprovalExchange<
       if (summaryBytes(target.summary) > 64 * 1024)
         return { kind: "refused", reason: "request_too_large" };
 
+      let card: AgentApprovalCard | undefined;
+      if (dependencies.buildCard) {
+        try {
+          const result = dependencies.buildCard(
+            captured.toolName,
+            captured.modelInput,
+            cardFacts ?? { refLabels: new Map() },
+          );
+          if (result.kind === "refused")
+            return { kind: "refused", reason: result.reason };
+          card = cloneFrozenJson(result.card);
+        } catch {
+          return { kind: "refused", reason: "input_unsupported" };
+        }
+      }
+
       try {
         await dependencies.port.updateToolCall(
           input.run.runId,
-          { executionId: input.executionId, toolCallId: input.toolCallId },
+          {
+            executionId: captured.executionId,
+            toolCallId: captured.toolCallId,
+          },
           {
             capabilityState: "awaiting_approval",
           },
@@ -748,9 +794,9 @@ export function createAgentApprovalExchange<
             runId: input.run.runId,
             expectedVersion,
             interactionId,
-            executionId: input.executionId,
-            toolCallId: input.toolCallId,
-            toolName: input.toolName,
+            executionId: captured.executionId,
+            toolCallId: captured.toolCallId,
+            toolName: captured.toolName,
             argsDigest: digest!,
             request: target!.summary,
             targetBasis: target!.basis,
@@ -763,14 +809,16 @@ export function createAgentApprovalExchange<
       }
       if (input.signal.aborted) return { kind: "aborted" };
 
+      // 台帳・通知・取得は、凍結した同じ控えから作る（呼び手が input を後から
+      // 書き換えても、待ちの持ち主と識別子がずれない）。
       const info: AgentApprovalPendingInfo = Object.freeze({
         interactionId,
-        senderId: input.senderId,
-        projectId: input.projectId,
-        executionId: input.executionId,
-        chatMessageId: input.chatMessageId,
-        toolCallId: input.toolCallId,
-        toolName: input.toolName,
+        senderId: captured.senderId,
+        projectId: captured.projectId,
+        executionId: captured.executionId,
+        chatMessageId: captured.chatMessageId,
+        toolCallId: captured.toolCallId,
+        toolName: captured.toolName,
         summary: target.summary,
       });
       const live = createLiveWait(
@@ -783,6 +831,8 @@ export function createAgentApprovalExchange<
           if (liveByInteraction.get(interactionId) === live)
             liveByInteraction.delete(interactionId);
         },
+        card,
+        () => dependencies.now?.() ?? Date.now(),
       );
       liveByInteraction.set(interactionId, live);
       try {
@@ -831,6 +881,44 @@ export function createAgentApprovalExchange<
     }
   }
 
+  function getAwaiting(
+    query: AgentApprovalGetRequest & { readonly senderId: number },
+  ): Extract<AgentApprovalGetResult, { kind: "awaiting" }> | null {
+    const waits =
+      "interactionId" in query
+        ? [liveByInteraction.get(query.interactionId)]
+        : liveByInteraction.values();
+    let match: LiveWait | undefined;
+    for (const live of waits) {
+      if (
+        !live?.isPending() ||
+        live.info.senderId !== query.senderId ||
+        live.info.projectId !== query.projectId ||
+        (!("interactionId" in query) &&
+          (live.info.executionId !== query.executionId ||
+            live.info.toolCallId !== query.toolCallId))
+      ) {
+        continue;
+      }
+      if (match) return null;
+      match = live;
+    }
+    if (!match?.card || match.expiresAtMs === undefined) return null;
+    // タイマーが遅れて未発火でも、期限後にカードは返さない。
+    if ((dependencies.now?.() ?? Date.now()) >= match.expiresAtMs) return null;
+    const { interactionId, executionId, chatMessageId, toolCallId } =
+      match.info;
+    return {
+      kind: "awaiting",
+      interactionId,
+      executionId,
+      chatMessageId,
+      toolCallId,
+      expiresAt: new Date(match.expiresAtMs).toISOString(),
+      card: match.card,
+    };
+  }
+
   function resolve(input: {
     readonly interactionId: string;
     readonly senderId: number;
@@ -846,6 +934,14 @@ export function createAgentApprovalExchange<
       input.projectId !== live.info.projectId
     ) {
       return "mismatch";
+    }
+    // タイマーが遅れて未発火でも、期限後の回答は受け付けず時間切れにする。
+    if (
+      live.expiresAtMs !== undefined &&
+      (dependencies.now?.() ?? Date.now()) >= live.expiresAtMs
+    ) {
+      live.settle({ kind: "timeout" });
+      return "unknown";
     }
     return live.settle({ kind: "answer", decision: input.decision })
       ? "accepted"
@@ -873,5 +969,5 @@ export function createAgentApprovalExchange<
     );
   }
 
-  return { request, resolve, recordExecution };
+  return { request, resolve, getAwaiting, recordExecution };
 }

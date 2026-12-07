@@ -75,6 +75,11 @@ describe.each([
   },
 ] as const)("$command", ({ method, command, args, result, fallback }) => {
   const closedEnvelope = { ok: true, value: fallback };
+  // begin は閉じた結果のまま。answer と get は、固定の文の失敗にする。
+  const portFailureEnvelope =
+    method === "begin"
+      ? closedEnvelope
+      : { ok: false, error: "agent approval request failed" };
 
   it("is classified in the internal ledger", () => {
     const ledgers = d2aRouteLedgersForTest();
@@ -112,7 +117,7 @@ describe.each([
   });
 
   it.each(["throw", "reject"])(
-    "closes when the wiring fails (%s)",
+    "hides the detail when the wiring fails (%s)",
     async (failure) => {
       const { event, wiring } = fixture();
       if (failure === "throw") {
@@ -124,17 +129,28 @@ describe.each([
       }
       await expect(
         dispatchAgentApprovalInvoke(command, args, event, wiring),
-      ).resolves.toEqual(closedEnvelope);
+      ).resolves.toStrictEqual(portFailureEnvelope);
       expect(wiring[method]).toHaveBeenCalledOnce();
     },
   );
 
-  it("closes on an invalid wiring result", async () => {
+  it("closes when the sender is gone before the wiring fails", async () => {
+    const { event, sender, wiring } = fixture();
+    wiring[method].mockImplementationOnce(() => {
+      sender.isDestroyed.mockReturnValue(true);
+      throw new Error("wiring details");
+    });
+    await expect(
+      dispatchAgentApprovalInvoke(command, args, event, wiring),
+    ).resolves.toStrictEqual(closedEnvelope);
+  });
+
+  it("does not pass on an invalid wiring result", async () => {
     const { event, wiring } = fixture();
     wiring[method].mockResolvedValueOnce({ kind: "invalid" } as never);
     await expect(
       dispatchAgentApprovalInvoke(command, args, event, wiring),
-    ).resolves.toEqual(closedEnvelope);
+    ).resolves.toStrictEqual(portFailureEnvelope);
   });
 
   it("does not call the wiring for a destroyed sender", async () => {

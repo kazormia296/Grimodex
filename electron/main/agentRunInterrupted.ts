@@ -250,7 +250,7 @@ function parseRunView(row: unknown, request: Scope) {
   };
 }
 
-type RunView = ReturnType<typeof parseRunView>;
+export type RunView = ReturnType<typeof parseRunView>;
 
 function projectOrigin(value: unknown, row: RunView) {
   if (!isRecord(value)) return;
@@ -398,11 +398,11 @@ export function readyRead<T extends MastraAgentTurnInvokeContext>(
   };
 }
 
-type Reader = ReturnType<typeof readyRead>;
+export type Reader = ReturnType<typeof readyRead>;
 
 export async function readPersistence(
   reader: Reader,
-  request: Scope,
+  request: Pick<Scope, "projectId" | "chatSessionId">,
   row: RunView,
   historyCut?: { historyCutMessageId: string; originUserCreatedAt?: string },
 ) {

@@ -23,11 +23,13 @@ import {
   type ChroniclePatchOptions,
   type ChronicleWriteOptions,
   type ChronicleCommandPorts,
+  applyParticipantChange,
+  type ParticipantChange,
 } from "@/application/chronicle/chronicleCommands";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useChronicleStore } from "./chronicleStore";
-import type { EventRow } from "./api";
+import { listEventParticipantsForProject, type EventRow } from "./api";
 // 手動 CRUD は tracked-write（undo/Linter 連動・surface="manual"）経由で書き込む。
 import {
   uiCreateEvent,
@@ -400,20 +402,26 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           ),
         addRelation: uiAddEventRelation,
         removeRelation: uiRemoveEventRelation,
-        setParticipants: (eventId, codexEntryIds, options) =>
+        changeParticipants: (eventId, change, options) =>
           enqueueEventAggregateWrite(
             eventId,
             options?.baseVersion,
             async (baseVersion) => {
-              const result = await uiSetEventParticipants(
+              if (!projectId) throw new Error("project is not open");
+              // この読みは書き込みと同じ順番待ちの中にあり、前の操作の保存が反映されている。
+              const current = await listEventParticipantsForProject(projectId, [
                 eventId,
-                codexEntryIds,
-                {
-                  ...options,
-                  baseVersion,
-                  suppressDocumentNotification: true,
-                },
+              ]);
+              const next = applyParticipantChange(
+                current.map((row) => row.codexEntryId),
+                change,
               );
+              if (!next) return { version: baseVersion };
+              const result = await uiSetEventParticipants(eventId, next, {
+                ...options,
+                baseVersion,
+                suppressDocumentNotification: true,
+              });
               announcePersistedBinding(
                 { kind: "chronicle-event", id: eventId },
                 documentVersionOriginRef.current,
@@ -441,6 +449,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       },
     }),
     [
+      projectId,
       enqueueEventAggregateWrite,
       updateNodeTitle,
       updateSynopsis,
@@ -2152,13 +2161,13 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     () => (selected ? (participantsByEvent.get(selected.id) ?? []) : []),
     [selected, participantsByEvent],
   );
-  const handleSetParticipants = useCallback(
-    async (codexEntryIds: string[]) => {
+  const handleChangeParticipants = useCallback(
+    async (change: ParticipantChange) => {
       if (!selected || !projectId || isSceneEventId(selected.id)) return;
       try {
-        const result = await chronicleCommandPorts.event.setParticipants(
+        const result = await chronicleCommandPorts.event.changeParticipants(
           selected.id,
-          codexEntryIds,
+          change,
           { baseVersion: selected.version },
         );
         mutateEvents((current) =>
@@ -2435,7 +2444,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               allEvents={events}
               causeIds={selectedCauseIds}
               participantIds={selectedParticipants}
-              onSetParticipants={handleSetParticipants}
+              onChangeParticipants={handleChangeParticipants}
               onAddCause={handleAddCause}
               onRemoveCause={handleRemoveCause}
               onStamp={handleStamp}

@@ -1,0 +1,171 @@
+import { parseAgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
+import {
+  AGENT_RUN_LEDGER_MAX_BYTES,
+  deriveCheckpointByteCap,
+} from "../shared/agentRunLimits.js";
+import {
+  isAgentRunResumeBatch,
+  type AgentRunResumeRequests,
+} from "../shared/agentRunResumeWire.js";
+import type { NapiBackendLike } from "../shared/ipcContract.js";
+import { readAgentRunInteractionStates } from "./agentRunInteractions.js";
+import {
+  readInterruptedOrigin,
+  readPersistence,
+  unavailable,
+  type Reader,
+  type RunView,
+} from "./agentRunInterrupted.js";
+import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
+import { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import { toBatchFixedTexts } from "./agentRunResumeFixedTexts.js";
+import { readResumeCurrent } from "./agentRunResumeNow.js";
+import { canonicalJson, sha256Hex } from "./mainGrant.js";
+
+type Request = Pick<
+  AgentRunResumeRequests["agent_run_resume"],
+  "projectId" | "chatSessionId" | "runId" | "fixedTexts"
+>;
+type Backend = Pick<NapiBackendLike, "dbExecute" | "agentRunReadInteractions">;
+type Checkpoint = Parameters<typeof assembleBatchResume>[1]["checkpoint"];
+
+function stop(
+  reason:
+    | "missing_fixed_texts"
+    | "ineligible_view"
+    | "assistant_persisted"
+    | "unsupported_checkpoint",
+) {
+  return { kind: "stop" as const, reason, markHidden: false };
+}
+
+export async function readBatchResumeCandidate(
+  reader: Reader,
+  request: Request,
+  view: RunView,
+  backend: Backend,
+) {
+  if (!request.fixedTexts) return stop("missing_fixed_texts");
+  // 状態は view の run、承認の状態は要求の run から読むので、食い違いは読まずに拒む。
+  if (view.runId !== request.runId) return unavailable();
+  if (
+    !view.resumable ||
+    view.route !== "legacy" ||
+    view.checkpointStep < 1 ||
+    view.finalizingTargetStatus !== null ||
+    view.ledgerEntryCount <= 0 ||
+    (view.waitingFor !== null && view.waitingFor !== "approval")
+  )
+    return stop("ineligible_view");
+
+  const saved = await readPersistence(reader, request, view);
+  if (saved.assistantMessageComplete || saved.assistantPartial)
+    return stop("assistant_persisted");
+  const state = await readInterruptedOrigin(reader, view);
+  if (!state.checkpoint) return unavailable();
+  const { origin, checkpoint, digest } = state;
+  if (
+    (checkpoint.phase !== "awaiting_response" &&
+      checkpoint.phase !== "batch" &&
+      checkpoint.phase !== "approval") ||
+    checkpoint.question !== null
+  )
+    return stop("unsupported_checkpoint");
+
+  const w0 = parseAgentRunStartW0({
+    userCreatedAt: origin.user.createdAt,
+    assistantCreatedAt: origin.assistant.createdAt,
+    turn: checkpoint.turn,
+    limits: checkpoint.limits,
+  });
+  if (sha256Hex(canonicalJson(checkpoint)) !== digest || !w0)
+    return unavailable();
+  const ledger = parseAgentRunLedger(state.ledger);
+  if (!ledger) return unavailable();
+
+  // 起点と digest を照合済み。会話の中身の形は、組み立てた後の batch の検査で確かめる。
+  const verifiedCheckpoint = checkpoint as Checkpoint;
+  let interactionStateOf:
+    | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
+    | undefined;
+  const assembled = await assembleBatchResume(
+    {
+      readCurrent: (input) =>
+        readResumeCurrent(
+          {
+            identity: reader.context.callerIdentity,
+            dbExecute: (...args) =>
+              reader.read(() => backend.dbExecute(...args)),
+            read: async (start) => {
+              reader.check();
+              try {
+                return await start();
+              } finally {
+                reader.check();
+              }
+            },
+          },
+          input,
+        ),
+      readInteractionStates: async () =>
+        (interactionStateOf = await readAgentRunInteractionStates(
+          {
+            agentRunReadInteractions: async (scope) =>
+              JSON.stringify(
+                await reader.read(() => {
+                  if (!backend.agentRunReadInteractions) return unavailable();
+                  return backend.agentRunReadInteractions(scope);
+                }),
+              ),
+          },
+          request,
+        )),
+    },
+    {
+      projectId: request.projectId,
+      checkpoint: verifiedCheckpoint,
+      ledger,
+      fixedTexts: toBatchFixedTexts(request.fixedTexts),
+      maxBytes:
+        deriveCheckpointByteCap(w0.limits.tokenBudget) +
+        AGENT_RUN_LEDGER_MAX_BYTES,
+    },
+  );
+  if (assembled.kind === "stop") return assembled;
+  // claim の前に main で形を確かめる（DR-A3R-13 の 3）。
+  if (!isAgentRunResumeBatch(assembled.batch)) return unavailable();
+  if (!interactionStateOf) return unavailable();
+  const states = interactionStateOf;
+  return {
+    kind: "candidate" as const,
+    checkpoint: verifiedCheckpoint,
+    ledger,
+    step: view.checkpointStep,
+    // execute と reissue_card はどちらも batch に結果を残さないので、承認の状態は別に持つ。
+    interactionStates: ledger.map(({ toolCallId }) => states(toolCallId)),
+    pending: [view.pendingId, view.pendingVersion] as const,
+    digest,
+    batch: assembled.batch,
+    strippedToolCallIds: assembled.strippedToolCallIds,
+  };
+}
+
+type Candidate = Extract<
+  Awaited<ReturnType<typeof readBatchResumeCandidate>>,
+  { kind: "candidate" }
+>;
+
+export function isSameBatchCandidate(a: Candidate, b: Candidate): boolean {
+  const aStrips = new Set(a.strippedToolCallIds);
+  const bStrips = new Set(b.strippedToolCallIds);
+  return (
+    a.step === b.step &&
+    a.digest === b.digest &&
+    canonicalJson(a.batch) === canonicalJson(b.batch) &&
+    canonicalJson(a.ledger) === canonicalJson(b.ledger) &&
+    canonicalJson(a.interactionStates) === canonicalJson(b.interactionStates) &&
+    canonicalJson(a.pending) === canonicalJson(b.pending) &&
+    aStrips.size === bStrips.size &&
+    [...aStrips].every((id) => bStrips.has(id))
+  );
+}
