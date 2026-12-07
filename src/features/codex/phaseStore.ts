@@ -639,12 +639,17 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         // Restore detail overrides in one aggregate write (single version bump).
         let restoredOverrides = cap.overrides;
         if (cap.overrides.length > 0) {
+          // 消えた欄の分は除く（1 つでもあると全体が拒まれ、付箋も戻らない）。読めなければ
+          // 除かない。空になっても書き、版の照合を残す。
+          const writable = await phaseApi
+            .filterOverridesWithDefinition(cap.overrides)
+            .catch(() => cap.overrides);
           if (get().projectEpoch !== cap.projectEpoch) return;
           const patched = await phaseApi.patchPhaseAggregate({
             phaseId: cap.phase.id,
             // 読み戻した版でなく、作成が書いた版。直後の外の保存を上書きしない。
             baseVersion: createdVersion,
-            detailOverrides: cap.overrides.map((ov) => ({
+            detailOverrides: writable.map((ov) => ({
               definitionId: ov.definitionId,
               value: ov.value ?? null,
             })),

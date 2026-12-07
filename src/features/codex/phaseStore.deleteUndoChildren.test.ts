@@ -5,6 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({
+  definitions: new Set<string>(),
   overrides: new Map<string, { definitionId: string; value: string }[]>(),
   phases: new Map<string, Record<string, unknown>>(),
   stickies: new Map<string, { id: string; key: string; body: string }>(),
@@ -65,6 +66,12 @@ vi.mock("./phaseApi", async () => {
         if (row.version !== input.baseVersion) {
           throw new PhaseVersionConflictError(input.phaseId);
         }
+        // Rust は、無い欄の定義が 1 つでも混ざると全体を拒む。
+        for (const item of input.detailOverrides) {
+          if (!db.definitions.has(item.definitionId)) {
+            throw new Error(`detail definition missing: ${item.definitionId}`);
+          }
+        }
         const next = { ...row, version: row.version + 1 };
         db.phases.set(input.phaseId, next);
         db.overrides.set(input.phaseId, input.detailOverrides);
@@ -76,6 +83,10 @@ vi.mock("./phaseApi", async () => {
           })),
         };
       },
+    ),
+    filterOverridesWithDefinition: vi.fn(
+      async (overrides: { definitionId: string }[]) =>
+        overrides.filter((item) => db.definitions.has(item.definitionId)),
     ),
     deletePhase: vi.fn(async (id: string) => {
       const row = db.phases.get(id) as { entryId: string } | undefined;
@@ -124,6 +135,7 @@ function seedPhase() {
 }
 
 beforeEach(() => {
+  db.definitions.clear();
   db.overrides.clear();
   db.phases.clear();
   db.stickies.clear();
@@ -298,9 +310,33 @@ describe("段階の削除と、同時に走る操作", () => {
   });
 });
 
+/** 取り消しの作り直しの中で、別の書き手が値を保存して版を進める。 */
+const writeFromOutsideDuringCreate = async (
+  timing: "読み戻しの前" | "読み戻しの後",
+  saved: { definitionId: string; value: string },
+) => {
+  const { attachWrittenVersion } = await import("./writtenVersion");
+  const create = vi.mocked(phaseApi.createPhase);
+  const original = create.getMockImplementation()!;
+  create.mockImplementationOnce(async (data, options) => {
+    const created = await original(data, options);
+    const version = created.version + 1;
+    db.phases.set("phase-1", { ...db.phases.get("phase-1")!, version });
+    db.overrides.set("phase-1", [saved]);
+    return attachWrittenVersion(
+      {
+        ...created,
+        version: timing === "読み戻しの前" ? version : created.version,
+      },
+      created.version,
+    );
+  });
+};
+
 describe("段階の削除の取り消し：作り直しの直後の外の保存", () => {
   const seedWithOverride = () => {
     seedPhase();
+    db.definitions.add("def-1");
     usePhaseStore.setState({
       detailOverrides: {
         "phase-1": [
@@ -321,28 +357,6 @@ describe("段階の削除の取り消し：作り直しの直後の外の保存"
     ]);
   });
 
-  /** 取り消しの作り直しの中で、別の書き手が値を保存して版を進める。 */
-  const writeFromOutsideDuringCreate = async (
-    timing: "読み戻しの前" | "読み戻しの後",
-  ) => {
-    const { attachWrittenVersion } = await import("./writtenVersion");
-    const create = vi.mocked(phaseApi.createPhase);
-    const original = create.getMockImplementation()!;
-    create.mockImplementationOnce(async (data, options) => {
-      const created = await original(data, options);
-      const version = created.version + 1;
-      db.phases.set("phase-1", { ...db.phases.get("phase-1")!, version });
-      db.overrides.set("phase-1", [{ definitionId: "def-1", value: "外" }]);
-      return attachWrittenVersion(
-        {
-          ...created,
-          version: timing === "読み戻しの前" ? version : created.version,
-        },
-        created.version,
-      );
-    });
-  };
-
   // 読み戻しの後の順は直す前から拒まれる。前の順も同じ終わり方にそろう。
   it.each(["読み戻しの前", "読み戻しの後"] as const)(
     "%s に外が保存した値は上書きせず、履歴を残して止まる",
@@ -351,7 +365,10 @@ describe("段階の削除の取り消し：作り直しの直後の外の保存"
       addSticky("note-1");
       await usePhaseStore.getState().deletePhase("phase-1");
       vi.mocked(notifySameRendererDocumentWrite).mockClear();
-      await writeFromOutsideDuringCreate(timing);
+      await writeFromOutsideDuringCreate(timing, {
+        definitionId: "def-1",
+        value: "外",
+      });
       const state = () => ({
         saved: db.overrides.get("phase-1"),
         listed: usePhaseStore.getState().phasesByEntry["entry-1"],
@@ -377,6 +394,123 @@ describe("段階の削除の取り消し：作り直しの直後の外の保存"
       expect(state()).toEqual(stopped);
     },
   );
+});
+
+describe("段階の削除の取り消し：消えた欄の定義", () => {
+  const override = (definitionId: string, value: string) => ({
+    phaseId: "phase-1",
+    definitionId,
+    value,
+  });
+  const seedWithOverrides = () => {
+    seedPhase();
+    addSticky("note-1");
+    db.definitions.add("def-1");
+    db.definitions.add("def-2");
+    usePhaseStore.setState({
+      detailOverrides: {
+        "phase-1": [override("def-1", "一"), override("def-2", "二")],
+      } as never,
+    });
+  };
+  const restoredValues = () =>
+    db.overrides.get("phase-1")?.map((item) => item.definitionId);
+
+  it("段階を消してから欄を消しても、残りの値と付箋が戻る", async () => {
+    seedWithOverrides();
+    await usePhaseStore.getState().deletePhase("phase-1");
+    db.definitions.delete("def-1");
+
+    await history().undo();
+
+    expect(restoredValues()).toEqual(["def-2"]);
+    expect(stickyIds()).toEqual(["note-1"]);
+    expect(
+      usePhaseStore
+        .getState()
+        .detailOverrides["phase-1"]?.map((item) => item.definitionId),
+    ).toEqual(["def-2"]);
+  });
+
+  it("欄を消してから段階を消しても、残りの値と付箋が戻る", async () => {
+    seedWithOverrides();
+    // 欄の削除は段階の版を進めない。画面の一覧に古い値が残ったまま段階を消す。
+    db.definitions.delete("def-1");
+    await usePhaseStore.getState().deletePhase("phase-1");
+
+    await history().undo();
+
+    expect(restoredValues()).toEqual(["def-2"]);
+    expect(stickyIds()).toEqual(["note-1"]);
+  });
+
+  it("欄が全部消えていても書込みは行い、付箋が戻る", async () => {
+    seedWithOverrides();
+    await usePhaseStore.getState().deletePhase("phase-1");
+    db.definitions.clear();
+    vi.mocked(phaseApi.patchPhaseAggregate).mockClear();
+
+    await history().undo();
+
+    expect(phaseApi.patchPhaseAggregate).toHaveBeenCalledTimes(1);
+    expect(restoredValues()).toEqual([]);
+    expect(stickyIds()).toEqual(["note-1"]);
+  });
+
+  it.each(["読み戻しの前", "読み戻しの後"] as const)(
+    "欄が消えていても、%s に外が保存した値は上書きしない",
+    async (timing) => {
+      seedWithOverrides();
+      await usePhaseStore.getState().deletePhase("phase-1");
+      db.definitions.delete("def-1");
+      await writeFromOutsideDuringCreate(timing, override("def-2", "外"));
+
+      await history().undo();
+
+      expect(db.overrides.get("phase-1")).toEqual([override("def-2", "外")]);
+      expect(stickyIds()).toEqual([]);
+      expect(history().past).toHaveLength(1);
+    },
+  );
+
+  it("欄の定義が読めなければ除かず、今までどおり全体が失敗する", async () => {
+    seedWithOverrides();
+    await usePhaseStore.getState().deletePhase("phase-1");
+    db.definitions.delete("def-1");
+    vi.mocked(phaseApi.filterOverridesWithDefinition).mockRejectedValueOnce(
+      new Error("IPC_READ_CANCELLED"),
+    );
+    vi.mocked(phaseApi.patchPhaseAggregate).mockClear();
+
+    await expect(history().undo()).rejects.toThrow("detail definition missing");
+
+    expect(phaseApi.patchPhaseAggregate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detailOverrides: [
+          { definitionId: "def-1", value: "一" },
+          { definitionId: "def-2", value: "二" },
+        ],
+      }),
+    );
+    expect(stickyIds()).toEqual([]);
+  });
+
+  it("作り直しの直後に外が書いていたら、版の照合で今までどおり拒まれる", async () => {
+    seedWithOverrides();
+    await usePhaseStore.getState().deletePhase("phase-1");
+    const filter = vi.mocked(phaseApi.filterOverridesWithDefinition);
+    filter.mockImplementationOnce(async (items) => {
+      const row = db.phases.get("phase-1") as { version: number };
+      db.phases.set("phase-1", { ...row, version: row.version + 1 });
+      return items;
+    });
+
+    await history().undo();
+
+    expect(restoredValues()).toBeUndefined();
+    expect(stickyIds()).toEqual([]);
+    expect(history().past).toHaveLength(1);
+  });
 });
 
 describe("段階の作成の取り消しとやり直し：付箋", () => {
