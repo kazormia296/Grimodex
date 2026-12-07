@@ -250,3 +250,18 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - ゴミ箱への書き込みは削除とは別の取引（通常 1.5 秒後）で、失敗・停止中・キャプチャ OFF なら行ができない。
   - 完全削除・期限切れの掃除（既定 60 日、10,500 件超）の後。ゴミ箱からの復元は新しい ID になり、元の ID の行は消える。
 - 残る制限：画面の削除の Undo や再削除で同じ項目の古い行が残ると、後で隠すのをやめた項目でも止まることがある（止める側）。同じキーが重複する `payload`（画面は作らない。保存の IPC へ直接書いた時だけ）は、SQLite が最初の値を読むので、後の値を使う復元の判定と食い違うことがある。
+
+### DR-A3R-16 台帳のある回の「候補」の読みと、残りの段の切り直し（2026-12-08、6b-3③b）
+
+- 事実：`resumeInterruptedRun` は台帳のある回を `beforeResponse` の `ledgerEntryCount !== 0` で止める。adopt は台帳を受け取らないので、claim の流れだけを先に入れると、後の checkpoint の書き込みが失敗して回が再開できなくなる。Native の `agentRunReadResumeState` が返す台帳を解析する処理は main に無かった。
+- 決定（Mastra の起案。DR-INT-A3B-1 の 4 条件と DR-A3R-14 の範囲内。新しい送信先・保存・閾値の変更・契約・authority を足さない）：
+  1. 6b-3③b は **claim をしない候補の読み**だけにする（呼び手なし。claim・adopt・`interruptClaim`・`markHidden` を呼ばず、非同期の寿命を変えない）。`markHidden` が要ることは返り値で伝える。
+  2. `fixedTexts` が無い回は、何も読まずに止める。claim の流れでも gate より前に置く（gate の失敗は `claim(blocked)` を呼ぶため）。必須にするのは台帳のある回だけで、`before_response` の経路は見ない。
+  3. 台帳の行は境界で厳密に解析する（Native の 10 欄ちょうど、状態の語は一覧の値だけ、件数は上限まで）。1 件でも不正なら `unavailable`。
+  4. 候補の条件：view が `resumable`・`legacy`・step が 1 以上・終端処理なし・台帳あり・待ちは無しか承認だけ。checkpoint の phase は `awaiting_response`／`batch`／`approval` で質問なし。assistant の完了・部分保存がある回は止める。起点と digest を照合する。
+  5. 上限は `deriveCheckpointByteCap(tokenBudget)` と `AGENT_RUN_LEDGER_MAX_BYTES` の和。組み立てた `batch` の形は、画面が受け取る時と同じ検査（`isAgentRunResumeBatch`）で、main が claim の前に確かめる（DR-A3R-13 の 3）。
+  6. claim の前後の一致の基準は、step・digest・`batch` 全体・台帳全体・strip の ID の集合（順不同）。DR-A3R-14 の 7（strip の集合まで）より厳しい側。使うのは claim の流れの段で、返すのは claim の後に組んだ方。Native の claim は回答を渡さない限り承認の行を書き換えない（コードの読み。実測は claim の流れの段）。
+- 残りの段の切り直し（第 8 節の 7 を 2 つに分ける）：
+  - **7a**：adopt の側。台帳を adopt へ渡す、固定の結果も保存した結果として持つ、再実行する道具の保存結果を除く、counters、injection を落とす。
+  - **7b**：claim の流れ（`waiting_approval` の受理はこの段が持つ。`markHidden` には実際の状態を渡す。再送の扱いを決める）と、`classify`・`beforeResponse` の入口、`hasResponseAudit` の置き換え。**7b の編集の前に、GDX-PRECHECK-001 の持ち主と寿命の一覧表を本書に書く。**
+- 残る制限：候補の読みは複数の SELECT で、DB の 1 時点の写しではない（DR-A3R-14）。
