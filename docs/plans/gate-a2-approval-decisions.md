@@ -90,6 +90,8 @@ Gate C／Release B の Task Grant、Gate B の Agent Auto、stage の accept／�
 | 窓の再読込・別窓             | `changed` は `senderId` の窓だけに、wire の parser を通した `{projectId, interactionId}`（senderId は載せない）で送る。窓の喪失・再読込で `closeSender` するのは 3-4 が `hold` の入口で `watchSender` に乗せる。対応表は窓を知らない                                                                                                                                                             |
 | 保存・再起動                 | 持たない。再起動後は空で、`answer` は `unknown`。durable な Interaction は A3 recorder が持ち、再起動後の承認の出し直しは legacy 経路の別の手順（上の表）                                                                                                                                                                                                                                        |
 
+3-3 の接続による `main.cjs` の増分は 4,352 byte（4,341,580 → 4,345,932、gzip -9 で +923）。旗は閉じたままで、増えるのは対応表・wiring と、それが静的に import する交換の module。
+
 DR-A3-9 の `ask_user` slot 保持を前提にする。Stop では pending Interaction が取消され、workspace／profile 切替・quit・timeout では Run が中断し pending Interaction を残す。2a の index は維持し、Release B 版に差し替える。
 
 ## 5. 影響と PR の分け方
