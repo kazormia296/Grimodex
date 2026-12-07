@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   act,
   cleanup,
@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react";
 import { getTableColumns } from "drizzle-orm";
 import { toast } from "sonner";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
@@ -36,6 +37,8 @@ const phase: CodexEntryPhase = {
 
 let persistedPhase: CodexEntryPhase;
 let phaseWrites: Record<string, unknown>[] = [];
+/** 書込みが済んで、画面が読み直すまでの間に起きる外の変更。 */
+let afterPhaseWrite: (() => void) | null = null;
 
 function installDatabaseBoundary() {
   (window as unknown as { grimodex: unknown }).grimodex = {
@@ -92,6 +95,10 @@ function installDatabaseBoundary() {
               : {}),
             version: persistedPhase.version + 1,
           };
+          const written = { version: persistedPhase.version };
+          afterPhaseWrite?.();
+          afterPhaseWrite = null;
+          return { ok: true, value: written };
         }
         return { ok: true, value: null };
       }
@@ -329,6 +336,56 @@ describe("PhaseDialog：開いている間に出し方が hidden に変わる", 
     });
     expect(error).toHaveBeenCalled();
     expect(dialogOpen()).toBe(true);
+  });
+});
+
+describe("段階の更新の Undo と Redo は、間に入った外の変更を戻さない", () => {
+  const hide = () => {
+    persistedPhase = {
+      ...persistedPhase,
+      contextModeOverride: "hidden",
+      version: persistedPhase.version + 1,
+    };
+  };
+  const chooseMentioned = () =>
+    act(async () => {
+      await usePhaseStore
+        .getState()
+        .updatePhase(phase.id, { contextModeOverride: "mentioned" });
+    });
+  const replay = (direction: "undo" | "redo") =>
+    act(async () => {
+      await useGlobalHistoryStore.getState()[direction]();
+    });
+
+  beforeEach(() => useGlobalHistoryStore.getState().clear());
+
+  it("保存の直後に hidden になった段階を、Undo が戻さない", async () => {
+    await openDialog(visible);
+    afterPhaseWrite = hide;
+    await chooseMentioned();
+    await replay("undo");
+
+    expect(persistedPhase.contextModeOverride).toBe("hidden");
+  });
+
+  it("Undo の直後に hidden になった段階を、Redo が戻さない", async () => {
+    await openDialog(visible);
+    await chooseMentioned();
+    afterPhaseWrite = hide;
+    await replay("undo");
+    await replay("redo");
+
+    expect(persistedPhase.contextModeOverride).toBe("hidden");
+  });
+
+  it("間に何も無ければ Undo と Redo は通る", async () => {
+    await openDialog(visible);
+    await chooseMentioned();
+    await replay("undo");
+    expect(persistedPhase.contextModeOverride).toBe("always");
+    await replay("redo");
+    expect(persistedPhase.contextModeOverride).toBe("mentioned");
   });
 });
 

@@ -2031,7 +2031,7 @@ mod tests {
             ),
         )
         .expect("create the hidden phase");
-        agent_codex_mutate_impl(
+        let response = agent_codex_mutate_impl(
             &db,
             mutation(
                 "p1",
@@ -2040,6 +2040,17 @@ mod tests {
             ),
         )
         .expect("update the summary only");
+        // 履歴はこの版を使う（Undo が間の外の変更を戻さないため）。行の版と同じであること。
+        let row_version = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT version FROM codex_entry_phases WHERE id = 'phase-1'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .expect("read the phase version");
+        assert_eq!(response["version"].as_i64(), Some(row_version));
 
         let state = db
             .with_conn(|conn| {
