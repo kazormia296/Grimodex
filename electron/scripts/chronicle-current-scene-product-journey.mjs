@@ -1,8 +1,6 @@
 // Chronicle extraction of ONE scene ("今の場面", SSE/1 S10, DR-SSE-10) in a folder
-// that holds sibling scenes -> human edit of one proposal (secret off) ->
-// approve all -> apply -> restart. Same fixed provider response as
-// chronicle-extract-review-apply-reopen: the extracted scene carries the same
-// body; the siblings carry short unrelated bodies that must never reach the Run.
+// that holds sibling scenes -> approve from the Scene section -> delete, undo,
+// reapprove, and restart. The siblings must never enter the extraction Run.
 //
 // Restart note: the extracted scene is the FIRST scene of its folder on purpose.
 // A restart with an open scene that has a previous sibling in its folder crashes
@@ -24,8 +22,6 @@ import { URL } from "node:url";
 import { openPanel } from "./codex-entity-relation-product-journey.mjs";
 import {
   assertEditedChronicleApplied,
-  clearProposalSecretInReview,
-  clickEnabledApplyButton,
   inspectEditedNative,
 } from "./chronicle-edited-apply-product-journey.mjs";
 import {
@@ -51,7 +47,6 @@ const fixture = JSON.parse(
 export const CHRONICLE_CURRENT_SCENE_JOURNEY_ID =
   "chronicle-extract-current-scene-apply-reopen";
 const ID = CHRONICLE_CURRENT_SCENE_JOURNEY_ID;
-const EDITED_PROPOSAL_TITLE = "門が開いた";
 const TITLES = ["門が開いた", "鐘が鳴った"];
 // Two siblings, both AFTER the extracted scene (see the restart note above). Neither contains a fixture row
 // text, so the fixed provider response can never cite them.
@@ -510,7 +505,8 @@ export function createChronicleCurrentSceneJourney({
       let artifactDigests;
       let stageReceiptDigests;
       let initialSynthesisCompanion;
-      let edited;
+      let lineage;
+      let appliedDecisions;
       try {
         await waitForChronicleFixtureWorkspace(harness, review.page, {
           projectId,
@@ -610,158 +606,190 @@ export function createChronicleCurrentSceneJourney({
           }),
         });
 
-        const parent = initial.proposals.find(
-          (row) => row.payloadJson.title === EDITED_PROPOSAL_TITLE,
-        );
-        assert.ok(parent, `fixture proposal ${EDITED_PROPOSAL_TITLE}`);
-        const rootRevisionId = parent.currentRevisionId;
-
-        // Step 5: clear the secret mark of one proposal in the review UI.
-        const child = await clearProposalSecretInReview({
-          harness,
-          dialog,
-          parent,
-          readBundle: bundleNow,
+        await dialog
+          .getByRole("button", { name: "キャンセル", exact: true })
+          .click();
+        const { page } = review;
+        // The window starts at 800x600: with the Chronicle panel open the
+        // editor column has no height left, so the Scene panel cannot be seen.
+        // This journey needs both panels (it removes an event on the timeline
+        // and reads the section), so give the window room.
+        await review.app.evaluate(({ BrowserWindow }) => {
+          BrowserWindow.getAllWindows()[0]?.setSize(1600, 1000);
         });
-        const afterEdit = await bundleNow();
-        const afterEditNative = await inspectEditedNative(
-          harness,
-          review.page,
-          afterEdit,
-          sceneId,
-          workspace,
-        );
-        assert.equal(afterEditNative.revisions.length, 3);
-        assert.equal(afterEditNative.events.length, 0);
-        edited = {
-          proposalId: parent.proposalId,
-          rootRevisionId,
-          childRevisionId: child.currentRevisionId,
-        };
-
-        // Step 6: approve every proposal.
-        for (const proposal of afterEdit.proposals) {
-          const card = dialog.getByTestId(
-            `chronicle-proposal-card-${proposal.proposalId}`,
+        await page.waitForFunction(() => window.innerHeight >= 900);
+        const metaPanel = page.getByTestId("scene-meta-panel");
+        // The panel is open by default: wait for it. A toggle pressed on an
+        // immediate isVisible() answer would close it.
+        const panelShown = await metaPanel
+          .waitFor({ state: "visible", timeout: 10_000 })
+          .then(
+            () => true,
+            () => false,
           );
-          await card.getByRole("button").first().click();
-          const quotePane = dialog.getByTestId("chronicle-evidence-pane");
-          await quotePane.waitFor({ state: "visible" });
-          const expectedQuote = fixture.rows.find(
-            (row) => row.title === proposal.payloadJson.title,
-          ).text;
-          assert.ok((await quotePane.textContent()).includes(expectedQuote));
-          await card.getByRole("button", { name: "承認", exact: true }).click();
-          await harness.waitUntil(
-            async () =>
-              (await bundleNow()).proposals.find(
-                (row) => row.proposalId === proposal.proposalId,
-              )?.latestDecision?.decision === "approved",
-            "durable human approval",
+        if (!panelShown)
+          await page
+            .getByRole("button", { name: "シーン情報パネル", exact: true })
+            .click();
+        const section = metaPanel.getByTestId("scene-interpretation-section");
+        const heading = section.getByRole("button", { name: "この場面の解釈" });
+        if ((await heading.getAttribute("aria-expanded")) !== "true")
+          await heading.click();
+        const sceneCard = (title) =>
+          section
+            .getByTestId("scene-interpretation-card")
+            .filter({ has: page.getByText(title, { exact: true }) });
+        await section
+          .getByTestId("scene-interpretation-count")
+          .getByText("2 件", { exact: true })
+          .waitFor();
+        lineage = [];
+        for (const parent of initial.proposals) {
+          const title = parent.payloadJson.title;
+          const card = sceneCard(title);
+          const quote = fixture.rows.find((row) => row.title === title).text;
+          await card.getByText(quote, { exact: true }).waitFor();
+          await card
+            .getByRole("button", { name: "承認して年表に入れる", exact: true })
+            .click();
+          await card
+            .getByRole("status")
+            .getByText("年表に取り込みました", { exact: true })
+            .waitFor();
+          const approved = (await bundleNow()).proposals.find(
+            (row) => row.proposalId === parent.proposalId,
           );
+          assert.equal(
+            approved.application?.revisionId,
+            approved.currentRevisionId,
+          );
+          lineage.push({
+            proposalId: parent.proposalId,
+            rootRevisionId: parent.currentRevisionId,
+            childRevisionId: approved.currentRevisionId,
+          });
         }
         const approved = await bundleNow();
-        const approvedNative = await inspectEditedNative(
+        const initialApplyState = await inspectEditedNative(
           harness,
-          review.page,
+          page,
           approved,
           sceneId,
           workspace,
         );
-        assert.equal(approvedNative.events.length, 0);
-        assert.equal(approvedNative.applications.length, 0);
-        assert.equal(
-          approved.proposals.find((row) => row.proposalId === edited.proposalId)
-            .currentRevisionId,
-          edited.childRevisionId,
-        );
-        // Step 7: IR admission preconditions, before any apply (an apply is not
-        // an IR requirement). Approved + secret-free passes; secret does not.
-        const approvedState = await readRunAndDecisions(
-          harness,
-          review.page,
-          identity,
-          approved.proposals.map((row) => row.proposalId),
-        );
-        const irReadings = readIrAdmissionPreconditions({
-          projectId,
+        assertEditedChronicleApplied(initialApplyState, approved, {
           sceneId,
-          bundle: approved,
-          revisions: approvedNative.revisions,
-          decisions: approvedState.decisions,
-          run: approvedState.run,
-        });
-        assertIrPreconditionsByDisclosure(irReadings, {
-          editedProposalId: edited.proposalId,
-        });
-        harness.recordTimeline(`${ID}/approved`, {
-          ...identity,
-          irReadings,
-          evidence: await saveChronicleEvidence(directory, "approved", {
-            bundle: approved,
-            native: approvedNative,
-            decisions: approvedState.decisions,
-            irReadings,
-            edited,
-          }),
+          lineage,
+          titles: TITLES,
         });
 
-        // Step 8: the apply button must be open; apply.
-        const policy = await readChronicleFixtureApplyPolicy(
-          harness,
-          review.page,
-          fixtureApplyPolicy.after,
+        const [target, other] = approved.proposals;
+        const targetCard = sceneCard(target.payloadJson.title);
+        const reapprove = section.getByTestId("scene-interpretation-reapprove");
+        const event = page
+          .getByTestId("chronicle-panel")
+          .locator(`[data-event-id="${target.application.appliedEntityId}"]`);
+        await event.click({ button: "right" });
+        await page
+          .getByTestId("chronicle-context-menu")
+          .getByText("削除", { exact: true })
+          .click();
+        await event.waitFor({ state: "hidden" });
+        await targetCard.getByText(/年表での削除で外れました/u).waitFor();
+        const removed = (await bundleNow()).proposals.find(
+          (row) => row.proposalId === target.proposalId,
         );
-        harness.recordTimeline(`${ID}/fixture-policy-before-apply`, {
-          diagnosticFixtureConfiguration: true,
-          evidence: await saveChronicleEvidence(
-            directory,
-            "fixture-policy-before-apply",
-            policy,
-          ),
-        });
-        await clickEnabledApplyButton({ harness, dialog });
-        const applied = await harness.waitUntil(
-          async () => {
-            const bundle = await bundleNow();
-            return bundle.proposals.every((row) => row.application)
-              ? bundle
-              : null;
-          },
-          "real Native Prepare/Apply committed",
-          60_000,
+        assert.equal(removed.latestDecision?.decision, "rejected");
+        assert.equal(
+          removed.latestDecision?.actorId,
+          "native:event-existence-sync",
+        );
+        assert.equal(
+          removed.latestDecision?.revisionId,
+          target.currentRevisionId,
+        );
+        assert.deepEqual(removed.application, target.application);
+        assert.equal(await reapprove.count(), 0);
+
+        await page.getByTestId("history-undo").click();
+        await event.waitFor({ state: "visible" });
+        await reapprove
+          .getByText("この場面の分を承認し直す（対象 1 件）", { exact: true })
+          .waitFor();
+        const restored = (await bundleNow()).proposals.find(
+          (row) => row.proposalId === target.proposalId,
+        );
+        assert.deepEqual(restored.latestDecision, removed.latestDecision);
+        await reapprove.click();
+        await section
+          .getByTestId("scene-interpretation-reapprove-note")
+          .getByText("1 件を承認し直しました", { exact: true })
+          .waitFor();
+        const applied = await bundleNow();
+        appliedDecisions = new Map(
+          applied.proposals.map((row) => [row.proposalId, row.latestDecision]),
+        );
+        const reapproved = applied.proposals.find(
+          (row) => row.proposalId === target.proposalId,
+        );
+        assert.equal(
+          reapproved.latestDecision?.actorId,
+          "electron:human-review",
+        );
+        assert.equal(
+          reapproved.latestDecision?.decisionJson.cause,
+          "event-reapproved",
+        );
+        assert.equal(
+          reapproved.latestDecision.decisionJson.reapprovesDecisionId,
+          removed.latestDecision.decisionId,
+        );
+        assert.deepEqual(
+          applied.proposals.find((row) => row.proposalId === other.proposalId)
+            .latestDecision,
+          other.latestDecision,
         );
         appliedSnapshot = await inspectEditedNative(
           harness,
-          review.page,
+          page,
           applied,
           sceneId,
           workspace,
         );
         assertEditedChronicleApplied(appliedSnapshot, applied, {
           sceneId,
-          editedProposalId: edited.proposalId,
-          rootRevisionId: edited.rootRevisionId,
+          lineage,
+          titles: TITLES,
         });
-        // The apply neither moves the Run's scope nor changes the IR reading.
+        assert.deepEqual(appliedSnapshot, initialApplyState);
+
         const appliedState = await readRunAndDecisions(
           harness,
-          review.page,
+          page,
           identity,
           applied.proposals.map((row) => row.proposalId),
         );
         assert.equal(appliedState.run.scopeJson, runState.run.scopeJson);
-        assertIrPreconditionsByDisclosure(
-          readIrAdmissionPreconditions({
-            projectId,
-            sceneId,
-            bundle: applied,
-            revisions: appliedSnapshot.revisions,
-            decisions: appliedState.decisions,
-            run: appliedState.run,
+        const irReadings = readIrAdmissionPreconditions({
+          projectId,
+          sceneId,
+          bundle: applied,
+          revisions: appliedSnapshot.revisions,
+          decisions: appliedState.decisions,
+          run: appliedState.run,
+        });
+        assert.equal(irReadings.length, 2);
+        for (const reading of irReadings)
+          assert.deepEqual(reading.failures, []);
+        harness.recordTimeline(`${ID}/reapproved`, {
+          ...identity,
+          evidence: await saveChronicleEvidence(directory, "reapproved", {
+            removed,
+            restored,
+            reapproved,
+            irReadings,
           }),
-          { editedProposalId: edited.proposalId },
-        );
+        });
         const appliedCompanion = await readChronicleSynthesisCompanion(
           harness,
           review.page,
@@ -829,9 +857,14 @@ export function createChronicleCurrentSceneJourney({
         );
         assertEditedChronicleApplied(restored, bundle, {
           sceneId,
-          editedProposalId: edited.proposalId,
-          rootRevisionId: edited.rootRevisionId,
+          lineage,
+          titles: TITLES,
         });
+        for (const row of bundle.proposals)
+          assert.deepEqual(
+            row.latestDecision,
+            appliedDecisions.get(row.proposalId),
+          );
         assert.deepEqual(restored.events, appliedSnapshot.events);
         assert.deepEqual(restored.applications, appliedSnapshot.applications);
         assert.deepEqual(restored.revisions, appliedSnapshot.revisions);
@@ -891,7 +924,7 @@ export function createChronicleCurrentSceneJourney({
           ...identity,
           eventCount: 2,
           applicationCount: 2,
-          commitCount: 1,
+          commitCount: restored.commits.length,
           duplicateCount: 0,
           evidence: await saveChronicleEvidence(directory, "reopened", {
             bundle,

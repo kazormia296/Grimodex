@@ -155,13 +155,17 @@ export interface ChronicleReviewProjectionIdentity {
   readonly openRevision: number | null;
 }
 
-/** Native fields that replace the local copy after a bulk approval. */
+/** Native fields from a single review bundle. */
 export interface ChronicleNativeRevisionSync {
   readonly revisionId: string;
   readonly status: NarrativeProposalStatus;
   readonly payload: CreateChronicleEventProposalPayloadV1;
   readonly reconciliationEnvelopeDigest: string | null;
   readonly reconciliationEnvelopeSchemaVersion: 1 | 2 | null;
+  readonly application: ReviewBundleProposalApplication | null;
+  readonly redecide: RedecideStatus | null;
+  readonly probableDuplicateChoice: ProbableDuplicateChoice | null;
+  readonly match: ChronicleExistingMatch;
 }
 
 export interface ChronicleNativeReviewRow {
@@ -172,11 +176,7 @@ export interface ChronicleNativeReviewRow {
    */
   readonly revisionId?: string | null;
   readonly bulkApproval: ChronicleBulkApproval | null;
-  readonly appliedDecision?: {
-    readonly status: NarrativeProposalStatus;
-    readonly redecide: RedecideStatus | null;
-  };
-  /** Present only when the caller wants the revision/status copied too. */
+  /** Current revision and its review state, when available. */
   readonly sync?: ChronicleNativeRevisionSync;
 }
 
@@ -409,6 +409,8 @@ interface ChronicleExtractionState {
   reviewMutationCount: number;
   /** Generation of the bulk-approval judgement; see `advanceBulkJudgementEpoch`. */
   bulkJudgementEpoch: number;
+  reviewGeneration: number;
+  reviewNeedsReload: boolean;
   /** Judgement re-reads in flight (the screen shows "loading", not "unknown"). */
   bulkJudgementReads: number;
   /** Atomic Apply owns the review boundary until its Native journey settles. */
@@ -539,6 +541,8 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
     selectedProposalId: null,
     reviewMutationCount: 0,
     bulkJudgementEpoch: 0,
+    reviewGeneration: 0,
+    reviewNeedsReload: false,
     bulkJudgementReads: 0,
     applyMutationInFlight: false,
 
@@ -554,12 +558,20 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
       set({
         projection,
         selectedProposalId: selected,
+        reviewGeneration: get().reviewGeneration + 1,
+        reviewNeedsReload: false,
         bulkJudgementEpoch: get().bulkJudgementEpoch + 1,
       });
     },
 
     clearProjection: () => {
-      set({ projection: null, selectedProposalId: null });
+      set({
+        projection: null,
+        selectedProposalId: null,
+        reviewGeneration: get().reviewGeneration + 1,
+        bulkJudgementEpoch: get().bulkJudgementEpoch + 1,
+        reviewNeedsReload: false,
+      });
     },
 
     clearIfScopeMismatch: (scope) => {
@@ -578,7 +590,13 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
       if (projectionMismatch || recoveryMismatch) {
         set({
           ...(projectionMismatch
-            ? { projection: null, selectedProposalId: null }
+            ? {
+                projection: null,
+                selectedProposalId: null,
+                reviewGeneration: get().reviewGeneration + 1,
+                bulkJudgementEpoch: get().bulkJudgementEpoch + 1,
+                reviewNeedsReload: false,
+              }
             : {}),
           ...(recoveryMismatch ? { recovery: EMPTY_RECOVERY_STATE } : {}),
         });
@@ -673,7 +691,10 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
 
     tryBeginReviewMutation: () => {
       if (get().applyMutationInFlight) return false;
-      set((state) => ({ reviewMutationCount: state.reviewMutationCount + 1 }));
+      set((state) => ({
+        reviewMutationCount: state.reviewMutationCount + 1,
+        bulkJudgementEpoch: state.bulkJudgementEpoch + 1,
+      }));
       return true;
     },
 
@@ -688,7 +709,10 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
       if (state.applyMutationInFlight || state.reviewMutationCount > 0) {
         return false;
       }
-      set({ applyMutationInFlight: true });
+      set({
+        applyMutationInFlight: true,
+        bulkJudgementEpoch: state.bulkJudgementEpoch + 1,
+      });
       return true;
     },
 
@@ -841,50 +865,30 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
           // Not in Native's answer: nothing is known about it.
           return { ...current, bulkApproval: null, redecide: null };
         }
-        if (current.application !== null) {
-          const decision =
-            current.revisionId === row.revisionId
-              ? row.appliedDecision
-              : undefined;
-          return {
-            ...current,
-            status: decision?.status ?? current.status,
-            redecide: decision?.redecide ?? null,
-            bulkApproval: judgementFor(current, row),
-          };
-        }
         const sync = row.sync;
-        // Only a row whose revision differs is synced: the same revision must
-        // not have its (possibly newer, local) status overwritten.
-        if (
-          sync &&
-          sync.revisionId !== current.revisionId &&
-          current.applicability === "applicable"
-        ) {
-          return {
-            ...current,
-            revisionId: sync.revisionId,
-            status: sync.status,
-            payload: sync.payload,
-            displayTitle: sync.payload.title,
-            reconciliationEnvelopeDigest: sync.reconciliationEnvelopeDigest,
-            reconciliationEnvelopeSchemaVersion:
-              sync.reconciliationEnvelopeSchemaVersion,
-            safety:
-              sync.revisionId === current.revisionId
-                ? current.safety
-                : {
-                    ...current.safety,
-                    fresh: false,
-                    noDuplicate: false,
-                    riskLow: false,
-                  },
-            bulkApproval: row.bulkApproval,
-          };
+        if (!sync || current.applicability !== "applicable") {
+          return { ...current, bulkApproval: judgementFor(current, row) };
         }
-        return { ...current, bulkApproval: judgementFor(current, row) };
+        return {
+          ...current,
+          ...sync,
+          displayTitle: sync.payload.title,
+          safety:
+            sync.revisionId === current.revisionId
+              ? current.safety
+              : {
+                  ...current.safety,
+                  fresh: false,
+                  noDuplicate: false,
+                  riskLow: false,
+                },
+          bulkApproval: row.bulkApproval,
+        };
       });
-      set({ projection: { ...projection, proposals } });
+      set({
+        projection: { ...projection, proposals },
+        reviewNeedsReload: false,
+      });
       return "applied";
     },
 
@@ -899,6 +903,7 @@ export const useChronicleExtractionStore = create<ChronicleExtractionState>(
       if (!sameProjectionIdentity(projection, identity)) return;
       if (epoch !== undefined && epoch !== get().bulkJudgementEpoch) return;
       set({
+        reviewNeedsReload: true,
         projection: {
           ...projection,
           proposals: projection.proposals.map((proposal) => ({
@@ -968,6 +973,8 @@ export function resetChronicleExtractionStoreForTests(): void {
     selectedProposalId: null,
     reviewMutationCount: 0,
     bulkJudgementEpoch: 0,
+    reviewGeneration: 0,
+    reviewNeedsReload: false,
     bulkJudgementReads: 0,
     applyMutationInFlight: false,
   });

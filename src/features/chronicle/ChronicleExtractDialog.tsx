@@ -1,5 +1,12 @@
 import { isChronicleReanalysisRequired } from "./extraction/savedPlanActualityGate";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { Loader2, Sparkles } from "lucide-react";
@@ -19,7 +26,6 @@ import { useWorkspaceStore } from "@/features/workspace/store";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
-  runAuthoritativeMutation,
   type MutationAuthority,
 } from "@/features/concurrency/mutationAuthority";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
@@ -33,15 +39,14 @@ import {
   discoverChronicleTaskResumeCandidates,
   startChronicleExtraction,
   resumeChronicleExtraction,
-  applyChronicleExtractionReview,
-  abandonChroniclePartialReview,
   restoreChronicleExtractionReview,
-  refreshChronicleRedecideState,
 } from "./extractEventsApi";
 import type { ChronicleTaskResumeCandidate } from "@/application/narrative-extraction/nativeApi";
 import { measureSceneCanonicalBodyLength } from "@/application/narrative-extraction/sceneBodyLength";
 import { ChronicleExtractionProgress } from "./ChronicleExtractionProgress";
 import { ChronicleProposalReview } from "./ChronicleProposalReview";
+import { refreshChronicleReview } from "./chronicleExtractionApi";
+import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
 import { ChronicleExtractStartNotices } from "./ChronicleExtractStartNotices";
 import {
   chronicleCurrentSceneOptionValue,
@@ -56,10 +61,6 @@ import {
   type ChronicleStartNoticeKind,
 } from "./chronicleExtractScene";
 import { useChronicleExtractionStore } from "./chronicleExtractionStore";
-import {
-  getChronicleApplyReadiness,
-  classifyChronicleApplyFailure,
-} from "./chronicleExtractionStore";
 import {
   chronicleScopeKey,
   type ChronicleScope,
@@ -134,6 +135,9 @@ export function ChronicleExtractDialog({
   onShowRemovedApprovals?: () => void;
 }) {
   const { t } = useTranslation();
+  const reviewGeneration = useChronicleExtractionStore(
+    (s) => s.reviewGeneration,
+  );
   const nodes = useTreeStore((s) => s.nodes);
   const runProjection = useChronicleExtractionStore((s) => s.projection);
   const recovery = useChronicleExtractionStore((s) => s.recovery);
@@ -142,12 +146,6 @@ export function ChronicleExtractDialog({
   );
   const applyMutationInFlight = useChronicleExtractionStore(
     (s) => s.applyMutationInFlight,
-  );
-  const tryBeginApplyMutation = useChronicleExtractionStore(
-    (s) => s.tryBeginApplyMutation,
-  );
-  const endApplyMutation = useChronicleExtractionStore(
-    (s) => s.endApplyMutation,
   );
   const clearProjection = useChronicleExtractionStore((s) => s.clearProjection);
   const clearIfScopeMismatch = useChronicleExtractionStore(
@@ -175,11 +173,9 @@ export function ChronicleExtractDialog({
   // 選択を変えると画面の組は外れるので、そのときの値を控える（S8）。
   const [priorPendingCount, setPriorPendingCount] = useState(0);
   const [analyzing, setAnalyzing] = useState(false);
-  const [importing, setImporting] = useState(false);
+  const [restoreFailed, setRestoreFailed] = useState(false);
+  const restoringRef = useRef(false);
   const [discardingRunId, setDiscardingRunId] = useState<string | null>(null);
-  const [abandoningPartialRunId, setAbandoningPartialRunId] = useState<
-    string | null
-  >(null);
   const currentScopeKey = scope ? chronicleScopeKey(scope) : null;
   const generationRef = useRef(0);
   const dialogScopeKeyRef = useRef<ChronicleScopeKey | null>(null);
@@ -216,29 +212,71 @@ export function ChronicleExtractDialog({
     );
   };
 
+  const restoreSavedReview = useCallback(
+    (scope: ChronicleScope) => {
+      if (restoringRef.current) return;
+      restoringRef.current = true;
+      const generation = generationRef.current;
+      const scopeKey = chronicleScopeKey(scope);
+      const authority = captureMutationAuthority(
+        scope.projectId,
+        getCurrentProjectId,
+      );
+      const isCurrent = () =>
+        generationRef.current === generation &&
+        openRef.current &&
+        isActiveRef.current &&
+        currentScopeKeyRef.current === scopeKey &&
+        isCurrentMutationAuthority(authority);
+      void restoreChronicleExtractionReview(scope, isCurrent)
+        .then(() => {
+          if (isCurrent()) setRestoreFailed(false);
+        })
+        .catch((error: unknown) => {
+          if (!isCurrent()) return;
+          if (isChronicleReanalysisRequired(error)) {
+            toast.error(
+              t(
+                "chronicle.extract.reanalysisRequired",
+                "保存済みの抽出候補を復元できません。本文から再解析してください。",
+              ),
+            );
+          } else {
+            ensureChronicleActionResultTranslations();
+            setRestoreFailed(true);
+          }
+        })
+        .finally(() => {
+          if (generationRef.current === generation)
+            restoringRef.current = false;
+        });
+    },
+    [t],
+  );
+
   // ダイアログは親側で常時マウントされる。閉じても同 scope の Run 投影は保持し、
   // 再オープン時に Review を復元する。scope 不一致時のみ破棄する。
   useEffect(() => {
     if (!open) {
       dialogScopeKeyRef.current = null;
       generationRef.current += 1;
+      restoringRef.current = false;
+      setRestoreFailed(false);
       resetTargetState();
       setAnalyzing(false);
-      setImporting(false);
       setDiscardingRunId(null);
-      setAbandoningPartialRunId(null);
       return;
     }
 
     if (!isActive || !currentScopeKey || !scope) {
       dialogScopeKeyRef.current = null;
       generationRef.current += 1;
+      restoringRef.current = false;
+      setRestoreFailed(false);
       clearProjection();
       resetTargetState();
       setAnalyzing(false);
-      setImporting(false);
       setDiscardingRunId(null);
-      setAbandoningPartialRunId(null);
       onOpenChange(false);
       return;
     }
@@ -252,11 +290,11 @@ export function ChronicleExtractDialog({
     if (dialogScopeKeyRef.current === null) {
       dialogScopeKeyRef.current = currentScopeKey;
       generationRef.current += 1;
+      restoringRef.current = false;
+      setRestoreFailed(false);
       resetTargetState();
       setAnalyzing(false);
-      setImporting(false);
       setDiscardingRunId(null);
-      setAbandoningPartialRunId(null);
       const current = useChronicleExtractionStore.getState().projection;
       const matched =
         current &&
@@ -264,34 +302,21 @@ export function ChronicleExtractDialog({
         current.workspacePath === scope.workspacePath &&
         current.openRevision === scope.openRevision;
       if (matched) {
-        // SRD/1 RA7 (b') (3): the kept projection does not know what changed
-        // while the dialog was closed (an event removed, a re-approval).
-        void refreshChronicleRedecideState().catch(() => {
-          // The read marks applied proposals unverified on failure.
-        });
-      } else {
-        const restoreGeneration = generationRef.current;
-        void restoreChronicleExtractionReview({
-          projectId: scope.projectId,
-          workspacePath: scope.workspacePath,
-          openRevision: scope.openRevision,
-        }).catch((error: unknown) => {
-          if (
-            isChronicleReanalysisRequired(error) &&
-            generationRef.current === restoreGeneration &&
+        const generation = generationRef.current;
+        const authority = captureMutationAuthority(
+          scope.projectId,
+          getCurrentProjectId,
+        );
+        void refreshChronicleReview(
+          () =>
+            generationRef.current === generation &&
             openRef.current &&
             isActiveRef.current &&
-            currentScopeKeyRef.current === currentScopeKey
-          ) {
-            toast.error(
-              t(
-                "chronicle.extract.reanalysisRequired",
-                "保存済みの抽出候補を復元できません。本文から再解析してください。",
-              ),
-            );
-          }
-          // Other restore failures keep the existing empty-review behavior.
-        });
+            currentScopeKeyRef.current === currentScopeKey &&
+            isCurrentMutationAuthority(authority),
+        );
+      } else {
+        restoreSavedReview(scope);
       }
       void discoverChronicleTaskResumeCandidates({
         projectId: scope.projectId,
@@ -307,12 +332,12 @@ export function ChronicleExtractDialog({
     if (dialogScopeKeyRef.current !== currentScopeKey) {
       dialogScopeKeyRef.current = null;
       generationRef.current += 1;
+      restoringRef.current = false;
+      setRestoreFailed(false);
       clearProjection();
       resetTargetState();
       setAnalyzing(false);
-      setImporting(false);
       setDiscardingRunId(null);
-      setAbandoningPartialRunId(null);
       onOpenChange(false);
     }
   }, [
@@ -323,17 +348,15 @@ export function ChronicleExtractDialog({
     onOpenChange,
     open,
     resetTargetState,
+    restoreSavedReview,
     scope,
-    t,
   ]);
 
   const handleSelectTarget = (value: string) => {
     if (
       analyzing ||
-      importing ||
       applyMutationInFlight ||
       reviewMutationInFlight ||
-      abandoningPartialRunId !== null ||
       discardingRunId !== null ||
       recovery.status === "resuming"
     ) {
@@ -378,10 +401,8 @@ export function ChronicleExtractDialog({
     if (
       !target ||
       analyzing ||
-      importing ||
       applyMutationInFlight ||
       reviewMutationInFlight ||
-      abandoningPartialRunId !== null ||
       unresolvedRecovery ||
       !scope ||
       !currentScopeKey
@@ -533,7 +554,8 @@ export function ChronicleExtractDialog({
   const handleResume = async (candidate: ChronicleTaskResumeCandidate) => {
     if (
       analyzing ||
-      importing ||
+      useChronicleExtractionStore.getState().reviewMutationCount > 0 ||
+      applyMutationInFlight ||
       recovery.status !== "ready" ||
       candidate.availability !== "ready" ||
       discardingRunId !== null ||
@@ -579,7 +601,8 @@ export function ChronicleExtractDialog({
   const handleDiscard = async (candidate: ChronicleTaskResumeCandidate) => {
     if (
       analyzing ||
-      importing ||
+      useChronicleExtractionStore.getState().reviewMutationCount > 0 ||
+      applyMutationInFlight ||
       discardingRunId !== null ||
       (recovery.status !== "ready" && recovery.status !== "blocked") ||
       candidate.availability !== "blocked" ||
@@ -642,185 +665,13 @@ export function ChronicleExtractDialog({
     }
   };
 
-  const handleImport = async () => {
-    if (
-      importing ||
-      reviewMutationInFlight ||
-      useChronicleExtractionStore.getState().reviewMutationCount > 0 ||
-      !scopedRunProjection ||
-      !scope
-    ) {
-      return;
-    }
-
-    const readiness = getChronicleApplyReadiness(scopedRunProjection.proposals);
-    if (!readiness.ready) return;
-
-    const generation = generationRef.current;
-    const authority = captureMutationAuthority(
-      scope.projectId,
-      getCurrentProjectId,
-    );
-    const session: ChronicleExtractionSession = {
-      scope,
-      scopeKey: currentScopeKey ?? chronicleScopeKey(scope),
-      projectId: scope.projectId,
-      generation,
-      authority,
-    };
-    if (!isSessionCurrent(session)) {
-      clearProjection();
-      onOpenChange(false);
-      return;
-    }
-    if (!tryBeginApplyMutation()) return;
-
-    setImporting(true);
-    try {
-      const outcome = await runAuthoritativeMutation(session.authority, () =>
-        applyChronicleExtractionReview({
-          projectId: session.projectId,
-          proposals: scopedRunProjection.proposals,
-        }),
-      );
-      if (outcome.status === "stale" || !isSessionCurrent(session)) {
-        clearProjection();
-        onOpenChange(false);
-        return;
-      }
-      const n = outcome.value;
-      toast.success(
-        t(
-          "chronicle.extract.imported",
-          "{{count}}件のイベントを取り込みました",
-          { count: n },
-        ),
-      );
-      clearProjection();
-      onImported?.();
-      onOpenChange(false);
-    } catch (error) {
-      if (isSessionCurrent(session)) {
-        const reason = classifyChronicleApplyFailure(error);
-        toast.error(
-          reason === "lineage-invalid"
-            ? t(
-                "chronicle.extract.applyLineageInvalid",
-                "編集した提案の履歴を確かめられないため、取り込めません。抽出し直してください",
-              )
-            : reason === "disclosure-scope-stale"
-              ? t(
-                  "chronicle.extract.applyDisclosureScopeStale",
-                  "場面の並びや開示の設定が変わった可能性があります。編集した提案の開示の設定を選び直してから、取り込んでください",
-                )
-              : reason === "source-stale"
-                ? t(
-                    "chronicle.extract.applySourceStale",
-                    "抽出の後に原稿などが変わったため、取り込めません。抽出し直してください",
-                  )
-                : t("chronicle.extract.importFailed", "取り込みに失敗しました"),
-        );
-      }
-    } finally {
-      endApplyMutation();
-      if (generationRef.current === session.generation) {
-        setImporting(false);
-      }
-    }
-  };
-
-  const handleAbandonPartialReview = async () => {
-    const projection = scopedRunProjection;
-    if (
-      !projection ||
-      !scope ||
-      importing ||
-      analyzing ||
-      applyMutationInFlight ||
-      reviewMutationInFlight ||
-      abandoningPartialRunId !== null ||
-      discardingRunId !== null
-    ) {
-      return;
-    }
-    const readiness = getChronicleApplyReadiness(projection.proposals);
-    if (
-      readiness.errorCode !== "NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH" ||
-      !projection.proposals.some((proposal) => proposal.application !== null)
-    ) {
-      return;
-    }
-
-    const generation = generationRef.current;
-    const authority = captureMutationAuthority(
-      scope.projectId,
-      getCurrentProjectId,
-    );
-    const session: ChronicleExtractionSession = {
-      scope,
-      scopeKey: currentScopeKey ?? chronicleScopeKey(scope),
-      projectId: scope.projectId,
-      generation,
-      authority,
-    };
-    if (!isSessionCurrent(session)) return;
-
-    setAbandoningPartialRunId(projection.runId);
-    try {
-      const outcome = await runAuthoritativeMutation(session.authority, () =>
-        abandonChroniclePartialReview({
-          runId: projection.runId,
-          projectId: projection.projectId,
-        }),
-      );
-      if (outcome.status === "stale" || !isSessionCurrent(session)) {
-        onOpenChange(false);
-        return;
-      }
-      resetTargetState();
-      toast.success(
-        t(
-          "chronicle.extract.partialReviewAbandoned",
-          "未適用の提案を破棄しました。新しく解析できます。",
-        ),
-      );
-    } catch {
-      if (isSessionCurrent(session)) {
-        toast.error(
-          t(
-            "chronicle.extract.partialReviewAbandonFailed",
-            "未適用の提案を破棄できませんでした。状態を確認して再試行してください。",
-          ),
-        );
-      }
-    } finally {
-      if (generationRef.current === session.generation) {
-        setAbandoningPartialRunId(null);
-      }
-    }
-  };
-
   const handleDialogOpenChange = (nextOpen: boolean) => {
-    if (
-      !nextOpen &&
-      (importing ||
-        applyMutationInFlight ||
-        abandoningPartialRunId !== null ||
-        discardingRunId !== null)
-    ) {
+    if (!nextOpen && (applyMutationInFlight || discardingRunId !== null)) {
       return;
     }
     onOpenChange(nextOpen);
   };
 
-  const applyReadiness = scopedRunProjection
-    ? getChronicleApplyReadiness(scopedRunProjection.proposals)
-    : null;
-  const approvedReady = applyReadiness?.ready ?? false;
-  const hasPriorApplication =
-    scopedRunProjection?.proposals.some(
-      (proposal) => proposal.application !== null,
-    ) ?? false;
   const recoveryUnresolved =
     recovery.status === "discovering" ||
     recovery.status === "resuming" ||
@@ -867,6 +718,33 @@ export function ChronicleExtractDialog({
             "chronicle.extract.currentSceneNoActive",
             "エディタで場面を開くと、その場面だけを抽出できます。",
           );
+
+  const renderFooter = (applyButton: ReactNode) => (
+    <DialogFooter className="flex-wrap">
+      {onShowRemovedApprovals && (
+        <button
+          type="button"
+          data-testid="chronicle-extract-removed-approvals"
+          onClick={onShowRemovedApprovals}
+          className="rounded px-2.5 py-1 text-xs text-muted-foreground underline underline-offset-2 hover:bg-accent sm:mr-auto"
+        >
+          {t(
+            "chronicle.reapproveAll.entryFromExtract",
+            "作品全体の承認が外れた提案を見る",
+          )}
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={() => handleDialogOpenChange(false)}
+        disabled={applyMutationInFlight || discardingRunId !== null}
+        className="rounded px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent"
+      >
+        {t("common.cancel", "キャンセル")}
+      </button>
+      {applyButton}
+    </DialogFooter>
+  );
 
   return (
     <Dialog open={open} onOpenChange={handleDialogOpenChange}>
@@ -949,7 +827,8 @@ export function ChronicleExtractDialog({
                             recovery.status !== "blocked") ||
                           discardingRunId !== null ||
                           analyzing ||
-                          importing
+                          reviewMutationInFlight ||
+                          applyMutationInFlight
                         }
                         className="inline-flex items-center gap-1 rounded border border-destructive/50 px-2 py-1 text-xs font-medium text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50"
                       >
@@ -981,7 +860,8 @@ export function ChronicleExtractDialog({
                         candidate.availability !== "ready" ||
                         discardingRunId !== null ||
                         analyzing ||
-                        importing
+                        reviewMutationInFlight ||
+                        applyMutationInFlight
                       }
                       className="shrink-0 rounded bg-primary px-2 py-1 text-xs font-medium text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50"
                     >
@@ -1006,10 +886,8 @@ export function ChronicleExtractDialog({
               onChange={(e) => handleSelectTarget(e.target.value)}
               disabled={
                 analyzing ||
-                importing ||
                 applyMutationInFlight ||
                 reviewMutationInFlight ||
-                abandoningPartialRunId !== null ||
                 recoveryUnresolved
               }
               className="min-w-0 flex-1 rounded border border-border bg-background px-2 py-1 text-sm focus:outline-none"
@@ -1057,10 +935,8 @@ export function ChronicleExtractDialog({
               disabled={
                 !target ||
                 analyzing ||
-                importing ||
                 applyMutationInFlight ||
                 reviewMutationInFlight ||
-                abandoningPartialRunId !== null ||
                 recoveryUnresolved ||
                 !scope
               }
@@ -1100,94 +976,31 @@ export function ChronicleExtractDialog({
             />
           )}
 
-          {scopedRunProjection && <ChronicleProposalReview boundToStore />}
-          {hasPriorApplication &&
-            applyReadiness?.errorCode ===
-              "NEX_CHRONICLE_APPLY_COVERAGE_MISMATCH" && (
-              <div
-                className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-xs text-amber-800 dark:text-amber-300"
-                data-testid="chronicle-partial-apply-blocked"
+          {restoreFailed && !scopedRunProjection && scope && (
+            <div role="status" className="text-xs text-destructive">
+              <p>{t("chronicle.actionResult.refreshFailed")}</p>
+              <button
+                type="button"
+                className="underline"
+                onClick={() => restoreSavedReview(scope)}
               >
-                <p>
-                  {t(
-                    "chronicle.extract.partialApplyBlocked",
-                    "このレビューは一部取り込み済みです。取り込み済みEventは保持し、未適用の提案を破棄してから再解析してください。",
-                  )}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => void handleAbandonPartialReview()}
-                  disabled={
-                    abandoningPartialRunId !== null ||
-                    importing ||
-                    applyMutationInFlight ||
-                    reviewMutationInFlight ||
-                    discardingRunId !== null
-                  }
-                  className="mt-1 inline-flex items-center gap-1 rounded border border-amber-600/50 px-2 py-1 text-[11px] font-medium hover:bg-amber-500/10 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {abandoningPartialRunId !== null && (
-                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-                  )}
-                  {abandoningPartialRunId !== null
-                    ? t("chronicle.extract.abandoningPartialReview", "破棄中")
-                    : t(
-                        "chronicle.extract.abandonPartialReview",
-                        "未適用の提案を破棄",
-                      )}
-                </button>
-              </div>
-            )}
+                {t("chronicle.actionResult.reload")}
+              </button>
+            </div>
+          )}
         </div>
 
-        <DialogFooter>
-          {onShowRemovedApprovals && (
-            <button
-              type="button"
-              data-testid="chronicle-extract-removed-approvals"
-              onClick={onShowRemovedApprovals}
-              className="rounded px-2.5 py-1 text-xs text-muted-foreground underline underline-offset-2 hover:bg-accent sm:mr-auto"
-            >
-              {t(
-                "chronicle.reapproveAll.entryFromExtract",
-                "作品全体の承認が外れた提案を見る",
-              )}
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => handleDialogOpenChange(false)}
-            disabled={
-              importing ||
-              applyMutationInFlight ||
-              abandoningPartialRunId !== null ||
-              discardingRunId !== null
-            }
-            className="rounded px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent"
-          >
-            {t("common.cancel", "キャンセル")}
-          </button>
-          <button
-            type="button"
-            onClick={handleImport}
-            disabled={
-              importing ||
-              applyMutationInFlight ||
-              reviewMutationInFlight ||
-              abandoningPartialRunId !== null ||
-              discardingRunId !== null ||
-              !approvedReady
-            }
-            className="inline-flex items-center gap-1 rounded bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {importing && (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-            )}
-            {applyReadiness?.ready && applyReadiness.approvedCount === 0
-              ? t("chronicle.extract.completeReview", "完了")
-              : t("chronicle.extract.import", "取り込む")}
-          </button>
-        </DialogFooter>
+        {open && scopedRunProjection ? (
+          <ChronicleProposalReview
+            key={reviewGeneration}
+            boundToStore
+            onImported={onImported}
+            writesDisabled={analyzing || resuming || discardingRunId !== null}
+            renderFooter={renderFooter}
+          />
+        ) : (
+          renderFooter(null)
+        )}
       </DialogContent>
     </Dialog>
   );

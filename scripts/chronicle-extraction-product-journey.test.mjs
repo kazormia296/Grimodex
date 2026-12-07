@@ -797,7 +797,7 @@ test("missing or failed C1 stage receipts cannot masquerade as a real provider j
   assert.throws(() => observeChronicleBeforeReview(bundle, companion));
 });
 
-test("applied evidence requires two human-approved revision applications and one Native journal", () => {
+test("applied evidence requires two human-approved revision applications and one Native commit and journal per proposal", () => {
   const bundle = bundleFixture();
   bundle.proposals.forEach((proposal, index) => {
     proposal.latestDecision = {
@@ -806,7 +806,7 @@ test("applied evidence requires two human-approved revision applications and one
       revisionId: proposal.currentRevisionId,
     };
     proposal.application = {
-      commitId: "commit",
+      commitId: `commit-${index}`,
       revisionId: proposal.currentRevisionId,
       appliedEntityId: `event-${index}`,
     };
@@ -821,12 +821,28 @@ test("applied evidence requires two human-approved revision applications and one
       sceneId: "scene",
       eventId: `event-${index}`,
     })),
-    commits: [{ id: "commit", status: "applied" }],
-    journals: [{ id: "journal", commitId: "commit" }],
+    commits: [0, 1].map((index) => ({
+      id: `commit-${index}`,
+      status: "applied",
+    })),
+    journals: [0, 1].map((index) => ({
+      id: `journal-${index}`,
+      commitId: `commit-${index}`,
+    })),
   };
   assertChronicleApplied(state, bundle, "scene");
   assert.throws(() =>
     assertChronicleApplied({ ...state, journals: [] }, bundle, "scene"),
+  );
+  assert.throws(() =>
+    assertChronicleApplied(
+      {
+        ...state,
+        applications: [state.applications[0], state.applications[0]],
+      },
+      bundle,
+      "scene",
+    ),
   );
   bundle.proposals[0].latestDecision.actorKind = "ai";
   assert.throws(() => assertChronicleApplied(state, bundle, "scene"));

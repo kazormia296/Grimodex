@@ -12,6 +12,8 @@ import {
 import { ResponsiveAlertDialog } from "@/components/ui/responsive-alert-dialog";
 import type { RedecidableProposalItem } from "@/application/narrative-extraction/nativeApi";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { tryAcquireChronicleAction } from "./chronicleActionLock";
+import { ensureChronicleActionResultTranslations } from "./chronicleActionResultText";
 import {
   loadAllRedecidableProposals,
   reapproveInChunks,
@@ -65,6 +67,7 @@ export function ChronicleReapproveAllDialog({
   projectId,
   onApproved,
 }: Props) {
+  ensureChronicleActionResultTranslations();
   const { t } = useTranslation();
   const translate: ReapprovalTranslate = (key, fallback, values) =>
     t(key, fallback, values);
@@ -76,6 +79,7 @@ export function ChronicleReapproveAllDialog({
   const [list, setList] = useState<ListState>({ status: "loading" });
   const [shown, setShown] = useState(ROW_STEP);
   const [busy, setBusy] = useState(false);
+  const [blocked, setBlocked] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   // Bumped on close and project change: reads and notes from before it are
@@ -111,6 +115,7 @@ export function ChronicleReapproveAllDialog({
     setOutcome(null);
     setConfirming(false);
     setBusy(false);
+    setBlocked(false);
     pressing.current = false;
     void reload();
     return () => {
@@ -123,31 +128,51 @@ export function ChronicleReapproveAllDialog({
 
   const reapprove = async (targets: readonly RedecidableProposalItem[]) => {
     if (!projectId || pressing.current || targets.length === 0) return;
+    const release = tryAcquireChronicleAction(projectId);
+    setConfirming(false);
+    setBlocked(!release);
+    if (!release) return;
     pressing.current = true;
     setBusy(true);
     setOutcome(null);
-    setConfirming(false);
     const session = generation.current;
-    const titles = new Map(
-      targets.map((item) => [item.proposalId, titleOf(item)]),
-    );
-    const result = await reapproveInChunks(
-      projectId,
-      targets.map(({ proposalId, revisionId }) => ({
-        proposalId,
-        revisionId,
-      })),
-      () => projectRef.current === projectId,
-    );
-    // Approvals are committed one by one, so other screens re-read even when
-    // this press ended early.
-    onApproved?.();
-    if (generation.current !== session) return;
-    setOutcome({ result, titles });
-    await reload();
-    if (generation.current !== session) return;
-    pressing.current = false;
-    setBusy(false);
+    try {
+      const titles = new Map(
+        targets.map((item) => [item.proposalId, titleOf(item)]),
+      );
+      let result: ReapproveInChunksResult;
+      try {
+        result = await reapproveInChunks(
+          projectId,
+          targets.map(({ proposalId, revisionId }) => ({
+            proposalId,
+            revisionId,
+          })),
+          () => projectRef.current === projectId,
+        );
+      } catch (error) {
+        result = {
+          approved: 0,
+          skipped: [],
+          failed: [],
+          stopped: true,
+          unprocessed: 0,
+          error,
+        };
+      }
+      // Approvals are committed one by one, so other screens re-read even when
+      // this press ended early.
+      onApproved?.();
+      if (generation.current !== session) return;
+      setOutcome({ result, titles });
+      await reload();
+    } finally {
+      release();
+      if (generation.current === session) {
+        pressing.current = false;
+        setBusy(false);
+      }
+    }
   };
 
   const items = list.status === "ready" ? list.items : [];
@@ -194,6 +219,7 @@ export function ChronicleReapproveAllDialog({
         </DialogHeader>
 
         {outcome && <OutcomeNote outcome={outcome} translate={translate} />}
+        {blocked && <p role="status">{t("chronicle.actionResult.busy")}</p>}
 
         <div className="min-h-0 flex-1 overflow-auto">
           {list.status === "loading" && (

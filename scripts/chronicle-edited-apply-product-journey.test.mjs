@@ -23,7 +23,8 @@ import {
   assertNoBulkApprovalTargets,
   assertSameApprovalActor,
   bulkApproveCountFromLabel,
-  clearProposalSecretInReview,
+  editProposalTitleInReview,
+  REVISED_TITLE,
   clickEnabledApplyButton,
   clickEnabledBulkApproveButton,
 } from "../electron/scripts/chronicle-edited-apply-product-journey.mjs";
@@ -115,15 +116,22 @@ function interpretation(id, proposalId) {
   return revision(id, proposalId, { kind: "interpretation" });
 }
 
-function humanDerived(id, proposalId, root) {
+function humanDerived(
+  id,
+  proposalId,
+  parent,
+  { root = parent, titleEdit = false } = {},
+) {
   return revision(id, proposalId, {
     kind: "human-derived",
-    parentRevisionId: root.revisionId,
-    expectedParentEnvelopeDigest: root.envelopeDigest,
+    parentRevisionId: parent.revisionId,
+    expectedParentEnvelopeDigest: parent.envelopeDigest,
     rootInterpretationRevisionId: root.revisionId,
     derivation: {
-      kind: "scope-override",
-      proposalPayloadChangedPaths: ["/disclosure/secret"],
+      kind: titleEdit ? "projection-only" : "scope-override",
+      proposalPayloadChangedPaths: [
+        titleEdit ? "/title" : "/disclosure/secret",
+      ],
     },
     revisionActor: { kind: "human" },
   });
@@ -146,45 +154,52 @@ function proposal(proposalId, revisionId, title, secret, application) {
 
 function appliedFixture() {
   const rootA = interpretation("rev-a1", "pa");
-  const childA = humanDerived("rev-a2", "pa", rootA);
+  const titleA = humanDerived("rev-a2", "pa", rootA, { titleEdit: true });
+  const childA = humanDerived("rev-a3", "pa", titleA, { root: rootA });
   const rootB = interpretation("rev-b1", "pb");
+  const childB = humanDerived("rev-b2", "pb", rootB);
   const bundle = {
     proposals: [
-      proposal("pa", "rev-a2", "門が開いた", false, {
-        revisionId: "rev-a2",
+      proposal("pa", "rev-a3", REVISED_TITLE, false, {
+        revisionId: "rev-a3",
         commitId: "c1",
         appliedEntityId: "e1",
       }),
-      proposal("pb", "rev-b1", "鐘が鳴った", true, {
-        revisionId: "rev-b1",
-        commitId: "c1",
+      proposal("pb", "rev-b2", "鐘が鳴った", false, {
+        revisionId: "rev-b2",
+        commitId: "c2",
         appliedEntityId: "e2",
       }),
     ],
   };
   const state = {
-    revisions: [rootA, childA, rootB],
+    revisions: [rootA, titleA, childA, rootB, childB],
     events: [
-      { id: "e1", title: "門が開いた", secret: 0, reveal_scene_id: null },
+      { id: "e1", title: REVISED_TITLE, secret: 0, reveal_scene_id: null },
       { id: "e2", title: "鐘が鳴った", secret: 0, reveal_scene_id: null },
     ],
     sceneLinks: [
       { sceneId: "scene-1", eventId: "e1" },
       { sceneId: "scene-1", eventId: "e2" },
     ],
-    applications: [
-      { revisionId: "rev-a2", commitId: "c1", appliedEntityId: "e1" },
-      { revisionId: "rev-b1", commitId: "c1", appliedEntityId: "e2" },
-    ],
-    commits: [{ id: "c1", status: "applied" }],
-    journals: [{ id: "j1", commitId: "c1", afterJson: "{}" }],
+    applications: bundle.proposals.map((row) => ({ ...row.application })),
+    commits: ["c1", "c2"].map((id) => ({ id, status: "applied" })),
+    journals: ["c1", "c2"].map((commitId) => ({ commitId })),
   };
   const context = {
     sceneId: "scene-1",
-    editedProposalId: "pa",
-    rootRevisionId: "rev-a1",
+    titles: [REVISED_TITLE, "鐘が鳴った"],
+    lineage: [
+      {
+        proposalId: "pa",
+        rootRevisionId: "rev-a1",
+        editedRevisionId: "rev-a2",
+        childRevisionId: "rev-a3",
+      },
+      { proposalId: "pb", rootRevisionId: "rev-b1", childRevisionId: "rev-b2" },
+    ],
   };
-  return { bundle, state, context, rootA, childA };
+  return { bundle, state, context, rootA, titleA, childA };
 }
 
 test("the applied edited journey state passes only for a human-derived, secret-free revision with unmarked Events and no reveal scene", () => {
@@ -195,7 +210,7 @@ test("the applied edited journey state passes only for a human-derived, secret-f
 test("applied state fails if the edited proposal was applied from a non-human-derived revision", () => {
   const { bundle, state, context } = appliedFixture();
   state.revisions.find(
-    (row) => row.revisionId === "rev-a2",
+    (row) => row.revisionId === "rev-a3",
   ).envelope.revisionBasis = { kind: "interpretation" };
   assert.throws(() => assertEditedChronicleApplied(state, bundle, context));
 });
@@ -243,7 +258,7 @@ test("applied state fails if Events are missing or duplicated", () => {
   }
 });
 
-test("applied state fails if the other proposal was changed by the edit", () => {
+test("applied state fails if the other proposal loses its root lineage", () => {
   const { bundle, state, context } = appliedFixture();
   state.revisions.find(
     (row) => row.revisionId === "rev-b1",
@@ -258,8 +273,9 @@ test("applied state fails if the Decision is not a human approval of the applied
 });
 
 test("lineage requires the child to name its root revision and digest", () => {
-  const { rootA, childA } = appliedFixture();
-  assertHumanDerivedLineage(rootA, childA);
+  const { rootA, titleA, childA } = appliedFixture();
+  assertHumanDerivedLineage(rootA, titleA, { titleEdit: true });
+  assertHumanDerivedLineage(titleA, childA, { root: rootA });
   for (const mutate of [
     (child) => (child.envelope.revisionBasis.parentRevisionId = "other"),
     (child) =>
@@ -274,11 +290,13 @@ test("lineage requires the child to name its root revision and digest", () => {
   ]) {
     const child = globalThis.structuredClone(childA);
     mutate(child);
-    assert.throws(() => assertHumanDerivedLineage(rootA, child));
+    assert.throws(() =>
+      assertHumanDerivedLineage(titleA, child, { root: rootA }),
+    );
   }
 });
 
-test("the edited child must differ from its parent only in secret and start unreviewed", () => {
+test("the edited child must differ from its parent only in title and start unreviewed", () => {
   const parent = {
     proposalId: "pa",
     currentRevisionId: "rev-a1",
@@ -289,12 +307,12 @@ test("the edited child must differ from its parent only in secret and start unre
     currentRevisionId: "rev-a2",
     status: "unreviewed",
     latestDecision: null,
-    payloadJson: { title: "門が開いた", disclosure: { secret: false } },
+    payloadJson: { title: REVISED_TITLE, disclosure: { secret: true } },
   };
   assertEditedChild(parent, child);
   for (const mutate of [
     (row) => (row.currentRevisionId = "rev-a1"),
-    (row) => (row.payloadJson.disclosure.secret = true),
+    (row) => (row.payloadJson.disclosure.secret = false),
     (row) => (row.payloadJson.title = "別の題"),
     (row) => (row.status = "approved"),
     (row) => (row.latestDecision = { decision: "approved" }),
@@ -305,22 +323,22 @@ test("the edited child must differ from its parent only in secret and start unre
   }
 });
 
-function reviewFakes({ checked = true, enabled = true, bundleRows = [] }) {
+function reviewFakes({ title = "門が開いた", enabled = true }) {
   const calls = { clicks: [], testIds: [], waits: [] };
-  const state = { checked, settled: false };
-  const checkbox = {
-    waitFor: async () => {},
-    isChecked: async () => state.checked,
-    click: async () => {
-      calls.clicks.push("checkbox");
-      state.checked = !state.checked;
-      state.settled = true;
-    },
+  const input = {
+    inputValue: async () => title,
+    fill: async (value) => calls.clicks.push(value),
+    blur: async () => calls.clicks.push("blur"),
   };
   const card = {
     getByRole: () => ({
       first: () => ({ click: async () => calls.clicks.push("card") }),
     }),
+    getByText: (value, options) => {
+      assert.equal(value, REVISED_TITLE);
+      assert.deepEqual(options, { exact: true });
+      return { waitFor: async () => calls.clicks.push("visible") };
+    },
   };
   const button = {
     waitFor: async () => {},
@@ -330,11 +348,14 @@ function reviewFakes({ checked = true, enabled = true, bundleRows = [] }) {
   const dialog = {
     getByTestId: (id) => {
       calls.testIds.push(id);
-      return id === "chronicle-proposal-secret-input" ? checkbox : card;
+      return id === "chronicle-proposal-title-input" ? input : card;
     },
     getByRole: (role, options) => {
       assert.equal(role, "button");
-      assert.deepEqual(options, { name: "取り込む", exact: true });
+      assert.deepEqual(options, {
+        name: "承認済みをまとめて年表に入れる",
+        exact: true,
+      });
       return button;
     },
   };
@@ -348,7 +369,7 @@ function reviewFakes({ checked = true, enabled = true, bundleRows = [] }) {
       throw new Error(`timeout: ${label}`);
     },
   };
-  return { calls, dialog, harness, bundleRows };
+  return { calls, dialog, harness };
 }
 
 const editParent = {
@@ -361,39 +382,39 @@ const editChild = {
   currentRevisionId: "rev-a2",
   status: "unreviewed",
   latestDecision: null,
-  payloadJson: { title: "門が開いた", disclosure: { secret: false } },
+  payloadJson: { title: REVISED_TITLE, disclosure: { secret: true } },
 };
 
-test("the edit step selects the proposal card and clicks the secret checkbox once", async () => {
+test("the edit step selects the exact proposal, saves its title on blur and waits for the card", async () => {
   const { calls, dialog, harness } = reviewFakes({});
-  const child = await clearProposalSecretInReview({
+  const child = await editProposalTitleInReview({
     harness,
     dialog,
     parent: editParent,
     readBundle: async () => ({ proposals: [editChild] }),
   });
   assert.equal(child, editChild);
-  assert.deepEqual(calls.clicks, ["card", "checkbox"]);
+  assert.deepEqual(calls.clicks, ["card", REVISED_TITLE, "blur", "visible"]);
   assert.deepEqual(calls.testIds, [
     "chronicle-proposal-card-pa",
-    "chronicle-proposal-secret-input",
+    "chronicle-proposal-title-input",
   ]);
 });
 
-test("the edit step fails if the secret checkbox does not start checked or no child appears", async () => {
-  const unchecked = reviewFakes({ checked: false });
+test("the edit step fails if the input has the wrong initial title or no title revision appears", async () => {
+  const wrongTitle = reviewFakes({ title: "別の提案" });
   await assert.rejects(
-    clearProposalSecretInReview({
-      harness: unchecked.harness,
-      dialog: unchecked.dialog,
+    editProposalTitleInReview({
+      harness: wrongTitle.harness,
+      dialog: wrongTitle.dialog,
       parent: editParent,
       readBundle: async () => ({ proposals: [editChild] }),
     }),
   );
-  assert.ok(!unchecked.calls.clicks.includes("checkbox"));
+  assert.deepEqual(wrongTitle.calls.clicks, ["card"]);
   const noChild = reviewFakes({});
   await assert.rejects(
-    clearProposalSecretInReview({
+    editProposalTitleInReview({
       harness: noChild.harness,
       dialog: noChild.dialog,
       parent: editParent,
@@ -502,6 +523,7 @@ const bulkChild = {
     revisionId: "rev-b2",
   },
   payloadJson: { title: "鐘が鳴った", disclosure: { secret: false } },
+  application: { revisionId: "rev-b2" },
 };
 
 test("the bulk-approved child differs from its parent only in secret and carries the approval of that revision", () => {
@@ -515,7 +537,8 @@ test("the bulk-approved child differs from its parent only in secret and carries
     (row) => (row.latestDecision.revisionId = "rev-b1"),
     (row) => (row.latestDecision.actorKind = "ai"),
     (row) => (row.latestDecision.decision = "rejected"),
-    (row) => (row.application = { revisionId: "rev-b2" }),
+    (row) => (row.application = { revisionId: "rev-b1" }),
+    (row) => (row.application = null),
   ]) {
     const changed = globalThis.structuredClone(bulkChild);
     mutate(changed);
@@ -717,56 +740,6 @@ test("after the press the bulk approve button must be disabled with no target", 
   }
 });
 
-function bulkAppliedFixture() {
-  const rootA = interpretation("rev-a1", "pa");
-  const childA = humanDerived("rev-a2", "pa", rootA);
-  const rootB = interpretation("rev-b1", "pb");
-  const childB = humanDerived("rev-b2", "pb", rootB);
-  const bundle = {
-    proposals: [
-      proposal("pa", "rev-a2", "門が開いた", false, {
-        revisionId: "rev-a2",
-        commitId: "c1",
-        appliedEntityId: "e1",
-      }),
-      proposal("pb", "rev-b2", "鐘が鳴った", false, {
-        revisionId: "rev-b2",
-        commitId: "c1",
-        appliedEntityId: "e2",
-      }),
-    ],
-  };
-  const state = {
-    revisions: [rootA, childA, rootB, childB],
-    events: [
-      { id: "e1", title: "門が開いた", secret: 0, reveal_scene_id: null },
-      { id: "e2", title: "鐘が鳴った", secret: 0, reveal_scene_id: null },
-    ],
-    sceneLinks: [
-      { sceneId: "scene-1", eventId: "e1" },
-      { sceneId: "scene-1", eventId: "e2" },
-    ],
-    applications: [
-      { revisionId: "rev-a2", commitId: "c1", appliedEntityId: "e1" },
-      { revisionId: "rev-b2", commitId: "c1", appliedEntityId: "e2" },
-    ],
-    commits: [{ id: "c1", status: "applied" }],
-    journals: [{ id: "j1", commitId: "c1", afterJson: "{}" }],
-  };
-  const context = {
-    sceneId: "scene-1",
-    editedProposalId: "pa",
-    rootRevisionId: "rev-a1",
-    bulkApproved: [{ proposalId: "pb", rootRevisionId: "rev-b1" }],
-  };
-  return { bundle, state, context };
-}
-
-test("the applied state passes when both proposals were applied from a human-derived, secret-free child with unmarked Events", () => {
-  const { bundle, state, context } = bulkAppliedFixture();
-  assertEditedChronicleApplied(state, bundle, context);
-});
-
 test("applied state fails if the bulk-approved proposal was applied from a non-derived or secret revision", () => {
   for (const mutate of [
     ({ state }) =>
@@ -792,7 +765,7 @@ test("applied state fails if the bulk-approved proposal was applied from a non-d
         (row) => row.revisionId === "rev-b2",
       ).envelope.revisionBasis.revisionActor.kind = "ai"),
   ]) {
-    const fixtureState = bulkAppliedFixture();
+    const fixtureState = appliedFixture();
     mutate(fixtureState);
     assert.throws(() =>
       assertEditedChronicleApplied(
@@ -804,12 +777,12 @@ test("applied state fails if the bulk-approved proposal was applied from a non-d
   }
 });
 
-test("without the bulk-approved list a human-derived second proposal is not accepted as untouched", () => {
-  const { bundle, state, context } = bulkAppliedFixture();
+test("every applied proposal must have its expected lineage", () => {
+  const { bundle, state, context } = appliedFixture();
   assert.throws(() =>
     assertEditedChronicleApplied(state, bundle, {
       ...context,
-      bulkApproved: [],
+      lineage: context.lineage.slice(0, 1),
     }),
   );
 });

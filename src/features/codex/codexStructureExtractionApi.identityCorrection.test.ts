@@ -30,12 +30,14 @@ const buildSnapshotSourceBasisMock = vi.hoisted(() => vi.fn());
 const appendDecisionMock = vi.hoisted(() => vi.fn());
 const appendHumanDecisionMock = vi.hoisted(() => vi.fn());
 const appendRevisionMock = vi.hoisted(() => vi.fn());
+const reviseAndDecideMock = vi.hoisted(() => vi.fn());
 const reviseAndDecideAsHumanMock = vi.hoisted(() => vi.fn());
 const claimTaskMock = vi.hoisted(() => vi.fn());
 const finishTaskMock = vi.hoisted(() => vi.fn());
 const failTaskMock = vi.hoisted(() => vi.fn());
 const captureWorkspaceBindingMock = vi.hoisted(() => vi.fn());
 const getRunReviewBundleMock = vi.hoisted(() => vi.fn());
+const readCarryoverSourceMock = vi.hoisted(() => vi.fn());
 
 vi.mock("./codexCatalogRevision", () => ({
   captureCodexCatalogRevision: captureCodexCatalogRevisionMock,
@@ -63,6 +65,7 @@ vi.mock("@/application/narrative-extraction/proposalRepository", () => ({
   appendDecision: appendDecisionMock,
   appendHumanDecision: appendHumanDecisionMock,
   appendRevision: appendRevisionMock,
+  reviseAndDecide: reviseAndDecideMock,
   reviseAndDecideAsHuman: reviseAndDecideAsHumanMock,
 }));
 vi.mock(
@@ -79,6 +82,7 @@ vi.mock(
       narrativeExtractionFinishTask: finishTaskMock,
       narrativeExtractionFailTask: failTaskMock,
       narrativeExtractionGetRunReviewBundle: getRunReviewBundleMock,
+      narrativeExtractionCodexCarryoverSource: readCarryoverSourceMock,
     };
   },
 );
@@ -420,12 +424,14 @@ describe("startCodexStructureExtraction: identity corrections", () => {
     appendDecisionMock.mockReset();
     appendHumanDecisionMock.mockReset();
     appendRevisionMock.mockReset();
+    reviseAndDecideMock.mockReset();
     reviseAndDecideAsHumanMock.mockReset();
     claimTaskMock.mockReset();
     finishTaskMock.mockReset();
     failTaskMock.mockReset();
     captureWorkspaceBindingMock.mockReset();
     getRunReviewBundleMock.mockReset();
+    readCarryoverSourceMock.mockReset();
   });
 
   it("prepass の seed が空なら resolve を呼ばない", async () => {
@@ -502,29 +508,335 @@ describe("startCodexStructureExtraction: identity corrections", () => {
 
   it("resolve が失敗しても抽出し、none の結果と同じ提案を返す", async () => {
     dismissedAs(["リク"]);
+    const options = {
+      text: "兄さんとリクとライカが歩く",
+      surfaces: ["兄さん", "リク", "ライカ"],
+      existingEntries: [existingEntry("ライカ")],
+    };
     resolveIdentityCorrectionSurfacesMock.mockImplementation(
       async (
         _projectId: string,
         inputs: readonly IdentityCorrectionSurfaceInput[],
       ) => ruleResult(inputs, () => ({ kind: "none" })),
     );
-    const noRules = await runExtraction({
-      text: "兄さんとリクとライカが歩く",
-      surfaces: ["兄さん", "リク", "ライカ"],
-    });
+    const noRules = await runExtraction(options);
     resetCodexStructureExtractionStoreForTests();
     resetCodexStructureExtractionApiCachesForTests();
     resolveIdentityCorrectionSurfacesMock.mockRejectedValue(
       new Error("native unavailable"),
     );
-    const failedResolve = await runExtraction({
-      text: "兄さんとリクとライカが歩く",
-      surfaces: ["兄さん", "リク", "ライカ"],
-    });
+    const failedResolve = await runExtraction(options);
     expect(failedResolve.coverage.mode).toBe("complete");
     expect(failedResolve.identityCorrectionsUnavailable).toBe(true);
     expect(proposalPayloads(failedResolve)).toEqual(proposalPayloads(noRules));
+    expect(failedResolve.proposals[0]?.proposal.payload.binding).toMatchObject({
+      kind: "bind-existing",
+      entityRef: "K0001",
+    });
   });
+
+  it("表記ごとの除外を完全一致とあいまい候補を数える前に使う", async () => {
+    resolveIdentityCorrectionSurfacesMock.mockImplementation(
+      async (
+        _projectId: string,
+        inputs: readonly IdentityCorrectionSurfaceInput[],
+      ) => ({
+        resolutions: inputs.map(({ surface, sceneIds }) => ({
+          byScene: sceneIds.map((sceneId) => ({
+            sceneId,
+            outcome: { kind: "none" },
+          })),
+          excludedEntries: {
+            ミラ: [{ entryId: "db:existing", ruleRevisionId: "exclude-mira" }],
+            レイ: [{ entryId: "db:ray-1", ruleRevisionId: "exclude-ray" }],
+            ソラ: [{ entryId: "db:existing", ruleRevisionId: "exclude-sora" }],
+          }[surface as "ミラ" | "レイ" | "ソラ"],
+        })),
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+      }),
+    );
+    const projection = await runExtraction({
+      text: "ミラとレイとソラとルナが歩く",
+      surfaces: ["ミラ", "レイ", "ソラ", "ルナ"],
+      existingEntries: [
+        existingEntry("ミラ", ["ソラ", "ルナ"]),
+        { ...existingEntry("ミラ"), ref: "K0002", sourceKey: "db:mira-2" },
+        { ...existingEntry("レイナ"), ref: "K0003", sourceKey: "db:ray-1" },
+        { ...existingEntry("レイコ"), ref: "K0004", sourceKey: "db:ray-2" },
+      ],
+    });
+    expect(
+      projection.proposals.map((row) => row.proposal.payload.binding),
+    ).toEqual([
+      expect.objectContaining({ kind: "bind-existing", entityRef: "K0002" }),
+      expect.objectContaining({
+        kind: "unresolved",
+        candidates: [expect.objectContaining({ ref: "K0004" })],
+      }),
+      expect.objectContaining({ kind: "create-new" }),
+      expect.objectContaining({ kind: "bind-existing", entityRef: "K0001" }),
+    ]);
+  });
+
+  it("17 件目の除外も完全一致を外し、履歴の wire は版 ID 順の 16 件に収める", async () => {
+    const exclusions = Array.from({ length: 17 }, (_, index) => ({
+      entryId: `db:entry-${index}`,
+      ruleRevisionId: `exclude-${String(index).padStart(2, "0")}`,
+    }));
+    resolveIdentityCorrectionSurfacesMock.mockResolvedValue({
+      resolutions: [
+        {
+          byScene: [scene({ kind: "none" }, "s1")],
+          excludedEntries: exclusions,
+        },
+      ],
+      unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+    });
+    applyIdentityCorrectionExtractionMock.mockResolvedValue({
+      items: [],
+      outcomeCounts: {
+        applied: 0,
+        unchanged: 1,
+        conflict: 0,
+        "scene-split": 0,
+        stale: 0,
+      },
+    });
+    const projection = await runExtraction({
+      text: "ミラが歩く",
+      surfaces: ["ミラ"],
+      existingEntries: exclusions
+        .map(({ entryId }, index) => ({
+          ...existingEntry(index === 16 ? "ミラ" : `別名${index}`),
+          ref: `K${String(index + 1).padStart(4, "0")}`,
+          sourceKey: entryId,
+        }))
+        .reverse(),
+      persist: true,
+    });
+    expect(projection.proposals[0]?.proposal.payload.binding.kind).toBe(
+      "create-new",
+    );
+    expect(applyIdentityCorrectionExtractionMock.mock.calls[0]?.[2]).toEqual([
+      expect.objectContaining({
+        outcome: "unchanged",
+        reasonCode: "surface-entry-excluded",
+        ruleRevisionIds: exclusions
+          .slice(0, 16)
+          .map(({ ruleRevisionId }) => ruleRevisionId),
+      }),
+    ]);
+  });
+
+  it.each([2, 16, 17])("競合 %i 件と除外の履歴", async (count) => {
+    const positiveRuleIds = [
+      "bind-f",
+      "bind-g",
+      ...Array.from({ length: count - 2 }, (_, index) => `bind-${index}`),
+    ];
+    resolveIdentityCorrectionSurfacesMock.mockResolvedValue({
+      resolutions: [
+        {
+          byScene: [
+            scene({ kind: "conflict", ruleRevisionIds: positiveRuleIds }, "s1"),
+          ],
+          excludedEntries: [
+            { entryId: "db:existing", ruleRevisionId: "exclude-mira" },
+          ],
+        },
+      ],
+      unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+    });
+    applyIdentityCorrectionExtractionMock.mockResolvedValue({
+      items: [],
+      outcomeCounts: {
+        applied: 0,
+        unchanged: 0,
+        conflict: 1,
+        "scene-split": 0,
+        stale: 0,
+      },
+    });
+    const projection = await runExtraction({
+      text: "ミラが歩く",
+      surfaces: ["ミラ"],
+      existingEntries: [
+        existingEntry("ミラ"),
+        { ...existingEntry("別名F"), ref: "K0002", sourceKey: "db:f" },
+        { ...existingEntry("別名G"), ref: "K0003", sourceKey: "db:g" },
+      ],
+      persist: true,
+    });
+    const [proposal] = projection.proposals;
+    expect(projection.proposals).toHaveLength(1);
+    expect(proposal?.proposal.payload.binding.kind).toBe("create-new");
+    expect(proposal?.learnedRuleConflict).toBe(true);
+    expect(applyIdentityCorrectionExtractionMock.mock.calls[0]?.[2]).toEqual([
+      {
+        proposalId: proposal?.proposalId,
+        expectedRevisionId: proposal?.revisionId,
+        surface: "ミラ",
+        sceneIds: ["s1"],
+        ruleRevisionIds: positiveRuleIds.slice(0, 15),
+        excludedRuleRevisionIds: ["exclude-mira"],
+        outcome: "conflict",
+        reasonCode: "rule-conflict",
+      },
+    ]);
+  });
+
+  it("場面の正の規則は優先し、残りの場面だけ除外する", async () => {
+    resolveIdentityCorrectionSurfacesMock.mockResolvedValue({
+      resolutions: [
+        {
+          byScene: [
+            scene(bound("db:other", "scene-rule"), "s1"),
+            scene({ kind: "none" }, "s2"),
+          ],
+          excludedEntries: [
+            { entryId: "db:existing", ruleRevisionId: "exclude-mira" },
+          ],
+        },
+      ],
+      unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+    });
+    applyIdentityCorrectionExtractionMock.mockImplementation(
+      async (
+        _projectId: string,
+        _runId: string,
+        [applied]: readonly { proposalId: string }[],
+      ) => ({
+        items: [
+          {
+            proposalId: applied!.proposalId,
+            outcome: "applied",
+            revisionId: "corrected-revision",
+            reconciliationEnvelopeDigest: INITIAL_ENVELOPE_DIGEST,
+          },
+        ],
+        outcomeCounts: {
+          applied: 1,
+          unchanged: 1,
+          conflict: 0,
+          "scene-split": 0,
+          stale: 0,
+        },
+      }),
+    );
+    const projection = await runExtraction({
+      text: "ミラが歩く",
+      surfaces: ["ミラ"],
+      sceneIds: ["s1", "s2"],
+      existingEntries: [
+        existingEntry("ミラ"),
+        { ...existingEntry("別名F"), ref: "K0002", sourceKey: "db:other" },
+      ],
+      persist: true,
+    });
+    expect(
+      projection.proposals.map((row) => row.proposal.payload.binding),
+    ).toEqual([
+      expect.objectContaining({ kind: "bind-existing", entityRef: "K0002" }),
+      expect.objectContaining({ kind: "create-new" }),
+    ]);
+    expect(applyIdentityCorrectionExtractionMock.mock.calls[0]?.[2]).toEqual([
+      expect.objectContaining({
+        sceneIds: ["s1"],
+        outcome: "applied",
+        reasonCode: "rule-bound",
+        ruleRevisionIds: ["scene-rule"],
+      }),
+      expect.objectContaining({
+        sceneIds: ["s2"],
+        outcome: "unchanged",
+        reasonCode: "surface-entry-excluded",
+        ruleRevisionIds: ["exclude-mira"],
+      }),
+    ]);
+  });
+
+  it.each([false, true])(
+    "除外が効いた提案は履歴の書き込み失敗=%s でも前の判断を写さない",
+    async (fails) => {
+      resolveIdentityCorrectionSurfacesMock.mockResolvedValue({
+        resolutions: [
+          {
+            byScene: [scene({ kind: "none" }, "s1")],
+            excludedEntries: [
+              { entryId: "db:existing", ruleRevisionId: "exclude-mira" },
+            ],
+          },
+        ],
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+      });
+      if (fails) {
+        applyIdentityCorrectionExtractionMock.mockRejectedValueOnce(
+          new Error("rule changed"),
+        );
+      } else {
+        applyIdentityCorrectionExtractionMock.mockResolvedValueOnce({
+          items: [],
+          outcomeCounts: {
+            applied: 0,
+            unchanged: 1,
+            conflict: 0,
+            "scene-split": 0,
+            stale: 0,
+          },
+        });
+      }
+      readCarryoverSourceMock.mockResolvedValue({
+        latestRunId: "prior-run",
+        truncated: false,
+        judgments: [
+          {
+            key: {
+              surface: "ミラ",
+              binding: { kind: "create-new" },
+              type: { status: "resolved", slug: "character" },
+            },
+            decision: fails ? "held" : "rejected",
+            edits: { summary: "以前の編集" },
+            source: {
+              runId: "prior-run",
+              proposalId: "prior-proposal",
+              carried: false,
+            },
+          },
+        ],
+      });
+      reviseAndDecideMock.mockResolvedValue({ revisionId: "carried-revision" });
+      const projection = await runExtraction({
+        text: "ミラが歩く",
+        surfaces: ["ミラ"],
+        existingEntries: [existingEntry("ミラ")],
+        persist: true,
+      });
+      const proposal = projection.proposals[0]!;
+      expect(applyIdentityCorrectionExtractionMock.mock.calls[0]?.[2]).toEqual([
+        {
+          proposalId: proposal.proposalId,
+          expectedRevisionId: "native-rev-1",
+          surface: "ミラ",
+          sceneIds: ["s1"],
+          ruleRevisionIds: ["exclude-mira"],
+          outcome: "unchanged",
+          reasonCode: "surface-entry-excluded",
+        },
+      ]);
+      expect(readCarryoverSourceMock).toHaveBeenCalledTimes(1);
+      expect(projection.carryover).toMatchObject({
+        applied: 0,
+        skipped: 1,
+        failed: 0,
+      });
+      expect(proposal.status).toBe("unreviewed");
+      expect(proposal.revisionId).toBe("native-rev-1");
+      expect(reviseAndDecideMock).not.toHaveBeenCalled();
+      expect(appendRevisionMock).not.toHaveBeenCalled();
+      expect(appendDecisionMock).not.toHaveBeenCalled();
+    },
+  );
 
   it("rule は関係語と見送りの除外を越えるが、提案の初期 binding は変えない", async () => {
     dismissedAs(["みな"]);
