@@ -96,6 +96,8 @@ import { resetNarrativeArtifactIndexForTests } from "@/application/narrative-ext
 import {
   resetCodexStructureExtractionApiCachesForTests,
   CODEX_STRUCTURE_EXTRACT_SURFACE_PATH,
+  bulkApproveSafeCodexStructureProposals,
+  decideCodexStructureProposal,
   getCodexStructureExtractionReview,
   startCodexStructureExtraction,
 } from "./codexStructureExtractionApi";
@@ -106,7 +108,11 @@ import {
 } from "./extraction/identityCorrectionBinding";
 import { buildCodexReviewRevisionEnvelope } from "./extraction/reviewRevisionEnvelope";
 import { buildCodexRelationSemanticKey } from "./extraction/relationVocabulary";
-import { resetCodexStructureExtractionStoreForTests } from "./codexStructureExtractionStore";
+import {
+  isSafeForCodexEntityBulkApprove,
+  resetCodexStructureExtractionStoreForTests,
+  useCodexStructureExtractionStore,
+} from "./codexStructureExtractionStore";
 
 const TYPE_CATALOG = [
   {
@@ -628,6 +634,142 @@ describe("startCodexStructureExtraction: identity corrections", () => {
     ]);
   });
 
+  it.each(["live", "reopened"])(
+    "負の規則で新規作成になった提案は %s で個別承認に残る",
+    async (mode) => {
+      resolveIdentityCorrectionSurfacesMock.mockResolvedValue({
+        resolutions: [
+          {
+            byScene: [scene({ kind: "none" }, "s1")],
+            excludedEntries: [
+              { entryId: "db:existing", ruleRevisionId: "exclude-1" },
+            ],
+          },
+        ],
+        unmatchedRuleCounts: { deletedEntry: 0, otherProjectEntry: 0 },
+      });
+      applyIdentityCorrectionExtractionMock.mockResolvedValue({
+        items: [],
+        outcomeCounts: {
+          applied: 0,
+          unchanged: 1,
+          conflict: 0,
+          "scene-split": 0,
+          stale: 0,
+        },
+      });
+      const live = await runExtraction({
+        text: "ネルが歩く",
+        surfaces: ["ネル"],
+        existingEntries: [existingEntry("ネル")],
+        persist: true,
+      });
+      expect(applyIdentityCorrectionExtractionMock.mock.calls[0]?.[2]).toEqual([
+        expect.objectContaining({
+          outcome: "unchanged",
+          reasonCode: "surface-entry-excluded",
+        }),
+      ]);
+      const liveRow = live.proposals[0]!;
+      let projection = live;
+      if (mode === "reopened") {
+        const [saved] = saveProposalSetMock.mock.calls[0]! as [
+          {
+            summaryJson: Record<string, unknown>;
+          },
+        ];
+        const [finished] = finishTaskMock.mock.calls[0]! as [
+          {
+            artifacts: Record<string, unknown>[];
+          },
+        ];
+        getRunReviewBundleMock.mockResolvedValue({
+          runId: live.runId,
+          projectId: "p1",
+          artifacts: [
+            {
+              ...finished.artifacts[0],
+              runId: live.runId,
+              taskId: "task-1",
+              attemptId: "attempt-1",
+              payloadStorage: "inline-json",
+              createdAt: "t",
+            },
+          ],
+          stageReceipts: [],
+          proposalSet: {
+            proposalSetId: live.proposalSetId,
+            runId: live.runId,
+            projectId: "p1",
+            setKind: "codex.structure.extraction",
+            status: "complete",
+            summaryJson: saved.summaryJson,
+            createdAt: "t",
+            updatedAt: "t",
+            version: 1,
+          },
+          proposals: [
+            {
+              proposalId: liveRow.proposalId,
+              proposalSetId: live.proposalSetId,
+              proposalKey: liveRow.proposalKey,
+              kind: "codex.entity.bind",
+              status: "unreviewed",
+              payloadJson: buildCodexReviewRevisionEnvelope({
+                reviewPayload: liveRow.proposal.payload,
+              }),
+              currentRevisionId: liveRow.revisionId,
+              reconciliationEnvelopeDigest:
+                liveRow.reconciliationEnvelopeDigest,
+              createdAt: "t",
+              updatedAt: "t",
+              originKind: "enveloped",
+              latestDecision: null,
+              identityRuleExcluded: false,
+              identityRuleExclusionApplied: true,
+            },
+          ],
+        });
+        projection = await getCodexStructureExtractionReview(
+          live.runId,
+          {
+            projectId: "p1",
+            workspacePath: "/w",
+            openRevision: 1,
+            folderId: "f1",
+          },
+          { forceNative: true },
+        );
+      }
+      const row = projection.proposals[0]!;
+      expect(row.proposal.payload.binding.kind).toBe("create-new");
+      expect(row.applicability).toBe("applicable");
+      const store = useCodexStructureExtractionStore;
+      store.getState().setProjection(projection);
+      reviseAndDecideAsHumanMock.mockResolvedValue({
+        proposalId: row.proposalId,
+        revisionId: "approved-rev",
+        status: "approved",
+      });
+      expect(await bulkApproveSafeCodexStructureProposals()).toMatchObject({
+        approved: 0,
+        failed: [],
+        excluded: [],
+      });
+      expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+      expect(row).toMatchObject({ identityRuleExclusionApplied: true });
+      expect(isSafeForCodexEntityBulkApprove(row.safety)).toBe(false);
+      await decideCodexStructureProposal({
+        proposalId: row.proposalId,
+        status: "approved",
+      });
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1);
+      expect(store.getState().projection?.proposals[0]?.status).toBe(
+        "approved",
+      );
+    },
+  );
+
   it.each([2, 16, 17])("競合 %i 件と除外の履歴", async (count) => {
     const positiveRuleIds = [
       "bind-f",
@@ -671,6 +813,8 @@ describe("startCodexStructureExtraction: identity corrections", () => {
     expect(projection.proposals).toHaveLength(1);
     expect(proposal?.proposal.payload.binding.kind).toBe("create-new");
     expect(proposal?.learnedRuleConflict).toBe(true);
+    expect(proposal?.identityRuleExclusionApplied).toBe(true);
+    expect(isSafeForCodexEntityBulkApprove(proposal!.safety)).toBe(false);
     expect(applyIdentityCorrectionExtractionMock.mock.calls[0]?.[2]).toEqual([
       {
         proposalId: proposal?.proposalId,
@@ -1214,6 +1358,7 @@ describe("startCodexStructureExtraction: identity corrections", () => {
       }[];
     };
     const artifact = finishInput.artifacts[0]!;
+    const excludedProposalId = projection.proposals[0]!.proposalId;
     getRunReviewBundleMock.mockResolvedValue({
       runId: projection.runId,
       projectId: "p1",
@@ -1264,6 +1409,9 @@ describe("startCodexStructureExtraction: identity corrections", () => {
           updatedAt: "t",
           originKind: "enveloped",
           latestDecision: null,
+          ...(seed.kind === "codex.entity.bind"
+            ? { identityRuleExcluded: seed.proposalId === excludedProposalId }
+            : {}),
         };
       }),
     });
@@ -1290,7 +1438,30 @@ describe("startCodexStructureExtraction: identity corrections", () => {
       expect(restoredProposal.applicability).toBe(proposal.applicability);
       expect(restoredProposal.blockedReason).toBe(proposal.blockedReason);
       expect(restoredProposal.safety).toEqual(proposal.safety);
+      expect(restoredProposal.identityRuleExcluded).toBe(
+        proposal.proposalId === excludedProposalId,
+      );
     }
+
+    const store = useCodexStructureExtractionStore;
+    store.getState().setProjection(projection);
+    reviseAndDecideAsHumanMock.mockRejectedValueOnce(
+      new Error("NEX_CODEX_IDENTITY_RULE_EXCLUDED"),
+    );
+    await expect(
+      decideCodexStructureProposal({
+        proposalId: excludedProposalId,
+        status: "approved",
+      }),
+    ).rejects.toThrow("Cannot approve Entity");
+    expect(getRunReviewBundleMock).toHaveBeenCalledTimes(2);
+    expect(
+      store
+        .getState()
+        .projection?.proposals.find(
+          (row) => row.proposalId === excludedProposalId,
+        ),
+    ).toMatchObject({ status: "unreviewed", identityRuleExcluded: true });
   });
 
   it("unchanged/conflict/scene-split items do not send payload or envelope", async () => {

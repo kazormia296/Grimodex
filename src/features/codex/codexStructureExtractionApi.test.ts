@@ -113,6 +113,7 @@ import {
   CODEX_STRUCTURE_PROPOSAL_SET_KIND,
   CODEX_STRUCTURE_REVIEW_ARTIFACT_KIND,
   decideCodexStructureProposal,
+  rebindCodexStructureProposal,
   refreshCodexStructureReviewAfterRuleReapply,
   resetCodexStructureExtractionApiCachesForTests,
   resolveCodexStructureBinding,
@@ -1685,6 +1686,7 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
     function publish(
       proposals: (ReturnType<typeof bindRow | typeof createRow> & {
         learnedRuleChanged?: boolean;
+        identityRuleExcluded?: boolean;
       })[],
     ) {
       useCodexStructureExtractionStore.getState().setProjection({
@@ -1779,6 +1781,129 @@ describe("bulkApproveSafeCodexStructureProposals", () => {
       expect(stored("b2")?.status).toBe("approved");
       expect(stored("c1")?.status).toBe("unreviewed");
       expect(stored("b1")?.status).toBe("unreviewed");
+    });
+
+    it("現行の負の規則に当たる結び付けは対象にせず、他の結び付けを承認する", async () => {
+      publish([
+        {
+          ...bindRow("b1", "リク", "K0003", "ne-b1"),
+          identityRuleExcluded: true,
+        },
+        {
+          ...bindRow("b2", "ソラ", "K0005", "ne-b2"),
+          identityRuleExcluded: false,
+        },
+      ]);
+
+      const result = await bulkApproveSafeCodexStructureProposals({
+        entries: LIVE_ENTRIES,
+      });
+      expect(result).toMatchObject({ approved: 1, excluded: [], failed: [] });
+      expect(stored("b1")?.status).toBe("unreviewed");
+      expect(stored("b2")?.status).toBe("approved");
+      expect(reviseAndDecideAsHumanMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("表記の編集で除外の印を外し、同じ表記と結び先の編集では保持する", async () => {
+      publish([
+        {
+          ...bindRow("b1", "リク", "K0003", "ne-b1"),
+          identityRuleExcluded: true,
+        },
+      ]);
+      appendRevisionMock
+        .mockResolvedValueOnce({ revisionId: "rev-same" })
+        .mockResolvedValueOnce({ revisionId: "rev-renamed" });
+      await reviseCodexStructureProposal({
+        proposalId: "b1",
+        patch: { canonicalName: "リク", typeRef: "T0001" },
+      });
+      expect(stored("b1")?.identityRuleExcluded).toBe(true);
+      await expect(
+        decideCodexStructureProposal({ proposalId: "b1", status: "approved" }),
+      ).rejects.toThrow("Cannot approve Entity");
+      await reviseCodexStructureProposal({
+        proposalId: "b1",
+        patch: { canonicalName: "ネル" },
+      });
+      expect(stored("b1")?.identityRuleExcluded).toBe(false);
+      await decideCodexStructureProposal({
+        proposalId: "b1",
+        status: "approved",
+        entries: LIVE_ENTRIES,
+      });
+      expect(stored("b1")?.status).toBe("approved");
+    });
+
+    it("別の項目への結び直しで除外の印を外し、個別に承認できる", async () => {
+      publish([
+        {
+          ...bindRow("b1", "リク", "K0003", "ne-b1"),
+          identityRuleExcluded: true,
+        },
+      ]);
+      appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-rebound" });
+      await rebindCodexStructureProposal({
+        proposalId: "b1",
+        entityRef: "K0005",
+      });
+      expect(stored("b1")?.identityRuleExcluded).toBe(false);
+      expect(stored("b1")?.proposal.payload.binding).toMatchObject({
+        entityRef: "K0005",
+      });
+      await decideCodexStructureProposal({
+        proposalId: "b1",
+        status: "approved",
+        entries: LIVE_ENTRIES,
+      });
+      expect(stored("b1")?.status).toBe("approved");
+    });
+
+    it("編集キューの中で除外が判明した行を失敗に数えず、後続の承認を続ける", async () => {
+      publish([
+        bindRow("b1", "リク", "K0003", "ne-b1"),
+        bindRow("b2", "ソラ", "K0005", "ne-b2"),
+      ]);
+      let finishEdit!: () => void;
+      const pendingEdit = new Promise<void>((resolve) => {
+        finishEdit = resolve;
+      });
+      appendRevisionMock.mockImplementationOnce(async () => {
+        await pendingEdit;
+        const store = useCodexStructureExtractionStore.getState();
+        const projection = store.projection!;
+        store.setProjection({
+          ...projection,
+          proposals: projection.proposals.map((row) =>
+            row.proposalId === "b1"
+              ? { ...row, identityRuleExcluded: true }
+              : row,
+          ),
+        });
+        return { revisionId: "rev-excluded" };
+      });
+      let edit: Promise<void> | undefined;
+      const bulk = bulkApproveSafeCodexStructureProposals({
+        readEntries: async () => {
+          edit = reviseCodexStructureProposal({
+            proposalId: "b1",
+            patch: { typeRef: "T0001" },
+          });
+          return LIVE_ENTRIES;
+        },
+      });
+      await vi.waitFor(() =>
+        expect(appendRevisionMock).toHaveBeenCalledTimes(1),
+      );
+      finishEdit();
+      await edit;
+      expect(await bulk).toMatchObject({
+        approved: 1,
+        failed: [],
+        excluded: [{ proposalId: "b1", reason: "no-longer-safe" }],
+      });
+      expect(stored("b1")?.status).toBe("unreviewed");
+      expect(stored("b2")?.status).toBe("approved");
     });
 
     it("run の後に同名の別 Entry が足されていたら結び付けを外して報告し、新規作成は通す", async () => {
@@ -4427,41 +4552,44 @@ describe("relation approval duplicate serialization", () => {
     expect(sibling?.blockedReason).toBeUndefined();
   });
 
-  it("覚えた規則が変わった項目の提案は承認できず、拒否はできる", async () => {
-    appendHumanDecisionMock.mockReset().mockResolvedValue(undefined);
-    showRelations([]);
-    const store = useCodexStructureExtractionStore.getState();
-    store.setProjection({
-      ...store.projection!,
-      proposals: store.projection!.proposals.map((proposal) =>
-        proposal.proposalId === "left-a"
-          ? {
-              ...proposal,
-              status: "unreviewed" as const,
-              learnedRuleChanged: true,
-            }
-          : proposal,
-      ),
-    });
+  it.each([{ learnedRuleChanged: true }, { identityRuleExcluded: true }])(
+    "規則で止まった項目の提案 %j は承認できず、拒否はできる",
+    async (flag) => {
+      appendHumanDecisionMock.mockReset().mockResolvedValue(undefined);
+      showRelations([]);
+      const store = useCodexStructureExtractionStore.getState();
+      store.setProjection({
+        ...store.projection!,
+        proposals: store.projection!.proposals.map((proposal) =>
+          proposal.proposalId === "left-a"
+            ? {
+                ...proposal,
+                status: "unreviewed" as const,
+                ...flag,
+              }
+            : proposal,
+        ),
+      });
 
-    await expect(
-      decideCodexStructureProposal({
+      await expect(
+        decideCodexStructureProposal({
+          proposalId: "left-a",
+          status: "approved",
+        }),
+      ).rejects.toThrow(
+        "Cannot approve Entity left-a: 覚えた規則が変わっています。もう一度解析してください",
+      );
+      expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+
+      await decideCodexStructureProposal({
         proposalId: "left-a",
-        status: "approved",
-      }),
-    ).rejects.toThrow(
-      "Cannot approve Entity left-a: 覚えた規則が変わっています。もう一度解析してください",
-    );
-    expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
-
-    await decideCodexStructureProposal({
-      proposalId: "left-a",
-      status: "rejected",
-    });
-    expect(appendHumanDecisionMock).toHaveBeenCalledWith(
-      expect.objectContaining({ proposalId: "left-a", decision: "rejected" }),
-    );
-  });
+        status: "rejected",
+      });
+      expect(appendHumanDecisionMock).toHaveBeenCalledWith(
+        expect.objectContaining({ proposalId: "left-a", decision: "rejected" }),
+      );
+    },
+  );
 
   it("止めた行は却下でき、承認した側を却下すると承認できるようになる", async () => {
     appendHumanDecisionMock.mockReset().mockResolvedValue(undefined);
