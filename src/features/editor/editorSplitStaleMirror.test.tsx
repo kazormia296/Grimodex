@@ -157,7 +157,9 @@ vi.mock("@tiptap/react", async (importOriginal) => {
   };
 });
 
-vi.mock("@/features/editor/extensions", async () => {
+vi.mock("@/features/editor/extensions", async (importOriginal) => {
+  // 外部の場面の拡張は、本物の定義の一部を使う。
+  const actual = await importOriginal<Record<string, unknown>>();
   const [
     { default: StarterKit },
     { SceneBeatNode },
@@ -174,6 +176,7 @@ vi.mock("@/features/editor/extensions", async () => {
     import("@/features/editor/GeneratedProseBlockNode"),
   ]);
   return {
+    ...actual,
     getEditorExtensions: () => [
       StarterKit,
       SceneBeatNode,
@@ -2178,6 +2181,25 @@ describe("伏線の本文保存と版の引継ぎ", () => {
       [1, true],
       [2, true],
     ]);
+  });
+
+  it("外部の場面は伏線の印を持てないので、行を作らずに断り、本文は保存できる", async () => {
+    const { setups } = installForeshadowWrites();
+    const { useTreeStore } = await import("@/features/tree/treeStore");
+    const nodes = useTreeStore.getState().nodes;
+    useTreeStore.setState({
+      nodes: nodes.map((n) =>
+        n.id === SCENE_ID ? { ...n, sourceUri: "file:///tmp/a.md" } : n,
+      ),
+    });
+    const editor = await openBody(false);
+    await insert(editor);
+    expect(harness.toasts).toContain("採用に失敗しました");
+    expect(setups.size).toBe(0);
+    await typeInSingle(editor, "[after]");
+    await act(() => saveScene(SCENE_ID));
+    expect(dbText()).toBe("start.[after]");
+    useTreeStore.setState({ nodes });
   });
 
   it("挿入履歴は後から保存した本文を巻き戻さず、他の段は残す", async () => {

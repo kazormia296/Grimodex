@@ -50,7 +50,8 @@ export async function prepareForeshadowBody(
   if (
     !isCurrent() ||
     read.projectId !== projectId ||
-    (editor && !target) ||
+    // 外部の場面の editor は伏線の印を持たない。行を作る前に断る。
+    (editor && (!target || !editor.schema.marks.foreshadowSetup)) ||
     bodies.some((body) => body.dirty) ||
     (target &&
       (target.version !== read.version ||
@@ -133,7 +134,7 @@ export function insertForeshadowText(
 }
 
 export async function writePayoffBody(body: SceneBody, row: ForeshadowRow) {
-  if (!body.state) return;
+  if (!body.state?.schema.marks.foreshadowPayoff) return;
   const tr = body.state.tr;
   if (
     row.payoffSceneId === body.sceneId &&
