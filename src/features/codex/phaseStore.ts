@@ -365,7 +365,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     }
     invalidatePhaseEntryLoads(before?.entryId);
 
-    let updated: CodexEntryPhase | undefined;
+    let updated: phaseApi.UpdatedPhase | undefined;
     try {
       updated = await phaseApi.updatePhase(id, data, {
         baseVersion: opts?.baseVersion ?? before?.version ?? 0,
@@ -424,7 +424,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       redoPatch: { ...data },
       projectEpoch: epoch,
       logicalBaseVersion: before.version,
-      logicalResultVersion: updated.version,
+      // 読み直した行でなく、この書込みが作った版。間の外の変更を戻さない。
+      logicalResultVersion: updated.writtenVersion ?? updated.version,
     };
     useGlobalHistoryStore.getState().push({
       kind: "phase",
@@ -451,7 +452,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           advancePhaseHistoryVersion(
             cap.id,
             cap.logicalBaseVersion,
-            restored.version,
+            restored.writtenVersion ?? restored.version,
           );
           set((state) => {
             if (state.projectEpoch !== cap.projectEpoch) return state;
@@ -481,7 +482,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           advancePhaseHistoryVersion(
             cap.id,
             cap.logicalResultVersion,
-            reapplied.version,
+            reapplied.writtenVersion ?? reapplied.version,
           );
           set((state) => {
             if (state.projectEpoch !== cap.projectEpoch) return state;

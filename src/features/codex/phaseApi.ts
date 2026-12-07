@@ -173,6 +173,12 @@ export async function createPhase(
   });
 }
 
+/**
+ * 更新の結果。行は書いた後の読み直しなので、間の外の変更を含みうる。
+ * `writtenVersion` はこの書込みが作った版で、履歴はこちらを使う。
+ */
+export type UpdatedPhase = CodexEntryPhase & { writtenVersion?: number };
+
 export async function updatePhase(
   id: string,
   data: Partial<
@@ -186,7 +192,7 @@ export async function updatePhase(
     >
   >,
   opts: { baseVersion: number; preexistingDraft?: boolean },
-): Promise<CodexEntryPhase | undefined> {
+): Promise<UpdatedPhase | undefined> {
   const changesContextMode = Object.prototype.hasOwnProperty.call(
     data,
     "contextModeOverride",
@@ -213,8 +219,9 @@ export async function updatePhase(
         // null is inherited and therefore not proof of visibility.
         await markImpactBaselinePhasesRestricted(current.entryId);
       }
+      let written: { version?: number } | null | undefined;
       try {
-        await invoke("codex_mutate", {
+        written = await invoke<{ version?: number } | null>("codex_mutate", {
           payload: {
             operation: "phase.update",
             projectId,
@@ -251,7 +258,9 @@ export async function updatePhase(
           () => {},
         );
       }
-      return updated;
+      return typeof written?.version === "number"
+        ? { ...updated, writtenVersion: written.version }
+        : updated;
     },
     opts.preexistingDraft ? { preexistingDraft: true } : undefined,
   );
