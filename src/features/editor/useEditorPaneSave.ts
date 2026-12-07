@@ -101,7 +101,12 @@ type PersistedBindingHandler = (
 interface EditorPaneSaveOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "isDirty" | "isDirtyRef" | "setDirtyRef" | "setSaving"
+    | "mutationGate"
+    | "sceneBodyBaselineRef"
+    | "isDirty"
+    | "isDirtyRef"
+    | "setDirtyRef"
+    | "setSaving"
   >;
   activeLoadedDocumentKey: DocumentKey | null;
   sceneDocumentKey: DocumentKey | null;
@@ -138,6 +143,7 @@ export function useEditorPaneSave({
   const { autoSaveDelay } = useEditorSettings();
   const {
     mutationGate,
+    sceneBodyBaselineRef,
     isDirty,
     isDirtyRef,
     setDirtyRef: setIsDirtyRef,
@@ -161,6 +167,7 @@ export function useEditorPaneSave({
           doc,
           defaultEditorDocumentServices,
           {
+            sceneBodyBaseline: sceneBodyBaselineRef.current ?? undefined,
             timelapseDocument: loadedTimelapseDescriptorRef.current?.document,
             timelapseDocumentIdentity:
               loadedTimelapseDescriptorRef.current?.documentIdentity,
@@ -171,7 +178,7 @@ export function useEditorPaneSave({
         markEnd("editor.coreSave");
       }
     },
-    [loadedTimelapseDescriptorRef],
+    [loadedTimelapseDescriptorRef, sceneBodyBaselineRef],
   );
 
   // 伏線 mark の baseVersion の更新（pending）を適用する囲み。dirty を立てない
@@ -234,6 +241,7 @@ export function useEditorPaneSave({
       setIsSaving(true);
       // 本文（doc）と同じ同期区間で取る。保存の完了後の表は、後の打鍵を含む。
       const savedLineage = splitLineage.current();
+      const baselineAtStart = sceneBodyBaselineRef.current;
       let result: Awaited<ReturnType<typeof coreSave>>;
       try {
         result = await coreSave(snapshot, doc, context);
@@ -263,6 +271,13 @@ export function useEditorPaneSave({
         // that arrived while the write was in flight keep dirty set and will use
         // the new baseVersion on the coalesced follow-up save.
         committed = mutationGate.commitSave(snapshot, result.binding);
+        if (
+          result.sceneBodyBaseline &&
+          mutationGate.captureSave()?.binding === result.binding &&
+          sceneBodyBaselineRef.current === baselineAtStart
+        ) {
+          sceneBodyBaselineRef.current = result.sceneBodyBaseline;
+        }
         if (committed) {
           splitLineage.markSaved();
           setIsDirtyRef.current(false);
@@ -285,7 +300,9 @@ export function useEditorPaneSave({
           result.binding,
           committed ? doc.toJSON() : undefined,
           savedLineage && {
-            baseVersion: snapshot.binding.loadedVersion,
+            baseVersion:
+              result.persistedSceneBody?.rebasedBaseVersion ??
+              snapshot.binding.loadedVersion,
             lineage: savedLineage,
             savedDoc: doc,
             foreshadowRows: persistedForeshadows,
@@ -333,6 +350,7 @@ export function useEditorPaneSave({
       editorInstanceIdRef,
       editorRef,
       mutationGate,
+      sceneBodyBaselineRef,
       runForeshadowRefresh,
       setIsDirtyRef,
       setIsSaving,
@@ -604,6 +622,7 @@ export function useEditorPaneSave({
           });
           // doc が peer の最新の本文で置き換わったので、古い pending で
           // baseVersion を巻き戻さない。
+          sceneBodyBaselineRef.current = null;
           discardPendingForeshadowRefresh(currentEditor);
         } catch (error) {
           debugLog.error(
@@ -673,6 +692,7 @@ export function useEditorPaneSave({
     isDirtyRef,
     loadedDocumentKeyRef,
     mutationGate,
+    sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     saveFn,
     sceneDocumentKey,

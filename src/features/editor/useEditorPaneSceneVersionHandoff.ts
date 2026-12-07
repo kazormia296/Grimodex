@@ -1,6 +1,7 @@
-import { useEffect } from "react";
+import { useEffect, type RefObject } from "react";
 import { onSceneVersionHandoff } from "./sceneVersionHandoff";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
+import type { SceneBodyBaseline } from "./sceneBodySaveRetry";
 
 const holds = new Set<{ sceneId: string; active: () => boolean }>();
 
@@ -31,15 +32,28 @@ export function holdSceneVersionHandoff(
 export function useEditorPaneSceneVersionHandoff(
   sceneId: string | null,
   mutationGate: EditorDocumentSession["mutationGate"],
+  sceneBodyBaselineRef: RefObject<SceneBodyBaseline | null>,
 ) {
   useEffect(() => {
     if (!sceneId) return;
-    return onSceneVersionHandoff(sceneId, ({ from, to, content }) => {
+    return onSceneVersionHandoff(sceneId, (handoff) => {
+      const { from, to, content, unplacedBeatsDoc } = handoff;
       const binding = mutationGate.captureSave()?.binding;
       if (content || binding?.kind !== "tree" || binding.id !== sceneId) return;
       if (binding.loadedVersion !== from) return;
       if ([...holds].some((h) => h.sceneId === sceneId && h.active())) return;
-      mutationGate.advancePeerSave({ ...binding, loadedVersion: to });
+      const advanced = mutationGate.advancePeerSave({
+        ...binding,
+        loadedVersion: to,
+      });
+      const baseline = sceneBodyBaselineRef.current;
+      if (advanced && baseline?.version === from) {
+        sceneBodyBaselineRef.current = {
+          ...baseline,
+          version: to,
+          unplacedBeatsDoc,
+        };
+      }
     });
-  }, [mutationGate, sceneId]);
+  }, [mutationGate, sceneBodyBaselineRef, sceneId]);
 }
