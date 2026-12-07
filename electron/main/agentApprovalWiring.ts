@@ -16,7 +16,7 @@ export function createAgentApprovalIpcWiring({
   waits,
   legacyApprovalEnabled = false,
 }: {
-  runs: Pick<AgentApprovalRuns, "begin" | "closedState">;
+  runs: Pick<AgentApprovalRuns, "begin" | "closedState" | "isUnsettled">;
   waits: Pick<
     ReturnType<typeof createAgentApprovalWaits>,
     "get" | "findByCall"
@@ -28,41 +28,37 @@ export function createAgentApprovalIpcWiring({
     begin({ senderId, executionId, toolCallId }) {
       return runs.begin({ senderId, executionId, toolCallId });
     },
+    // answer と get は、読めない時に丸めず例外を返す（丸め方は受け口が持つ）。
     answer({ senderId, projectId, interactionId, decision }) {
-      try {
-        return (
-          waits
-            .get(interactionId)
-            ?.resolve({ senderId, projectId, interactionId, decision }) ??
-          "unknown"
-        );
-      } catch {
-        return "unknown";
-      }
+      return (
+        waits
+          .get(interactionId)
+          ?.resolve({ senderId, projectId, interactionId, decision }) ??
+        "unknown"
+      );
     },
     get(input) {
-      try {
-        if (!("interactionId" in input)) {
-          const { senderId, projectId, executionId, toolCallId } = input;
-          const query = { senderId, projectId, executionId, toolCallId };
-          // 呼び出しで引けるのは回答待ちだけ（閉じた状態は ID で引く）。
-          return (
-            waits.findByCall(query)?.getAwaiting(query) ?? {
-              kind: "unavailable",
-            }
-          );
-        }
-        const { senderId, projectId, interactionId } = input;
-        const query = { senderId, projectId, interactionId };
-        const awaiting = waits.get(interactionId)?.getAwaiting(query);
-        if (awaiting?.kind === "awaiting") return awaiting;
-        const state = runs.closedState(query);
-        return state === undefined
-          ? { kind: "unavailable" }
-          : { kind: "closed", interactionId, state };
-      } catch {
-        return { kind: "unavailable" };
+      if (!("interactionId" in input)) {
+        const { senderId, projectId, executionId, toolCallId } = input;
+        const query = { senderId, projectId, executionId, toolCallId };
+        // 呼び出しで引けるのは回答待ちだけ（閉じた状態は ID で引く）。
+        return (
+          waits.findByCall(query)?.getAwaiting(query) ?? {
+            kind: "unavailable",
+          }
+        );
       }
+      const { senderId, projectId, interactionId } = input;
+      const query = { senderId, projectId, interactionId };
+      const awaiting = waits.get(interactionId)?.getAwaiting(query);
+      if (awaiting?.kind === "awaiting") return awaiting;
+      const state = runs.closedState(query);
+      if (state !== undefined) return { kind: "closed", interactionId, state };
+      // 回答を受けてから結果が決まるまでは「無い」と答えない（画面がカードを消す）。
+      if (runs.isUnsettled(query)) {
+        throw new Error("AGENT_APPROVAL_RESULT_PENDING");
+      }
+      return { kind: "unavailable" };
     },
   };
 }
