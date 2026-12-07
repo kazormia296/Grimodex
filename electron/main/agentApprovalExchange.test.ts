@@ -211,8 +211,7 @@ describe("agent approval exchange", () => {
     } satisfies AgentApprovalCard;
 
     it("keeps opening and notifying without a card builder", async () => {
-      const now = vi.fn(() => 0);
-      const f = makeFixture({ now });
+      const f = makeFixture();
       await f.appendToolCall();
       const completion = f.exchange.request(f.request);
       await f.pendingEntered;
@@ -220,7 +219,6 @@ describe("agent approval exchange", () => {
       expect(f.port.readInteraction("interaction-1")?.status).toBe("pending");
       expect(f.exchange.getAwaiting(byInteraction)).toBeNull();
       expect(f.exchange.getAwaiting(byCall)).toBeNull();
-      expect(now).not.toHaveBeenCalled();
       f.signal.abort();
       await expect(completion).resolves.toEqual({ kind: "aborted" });
     });
@@ -330,6 +328,34 @@ describe("agent approval exchange", () => {
       f.signal.abort();
       await expect(completion).resolves.toEqual({ kind: "aborted" });
     });
+
+    it.each([true, false])(
+      "does not accept an answer after the expiry even if the timer has not fired (card: %s)",
+      async (withCard) => {
+        let clock = Date.parse("2026-12-07T00:00:00.000Z");
+        const f = makeFixture({
+          buildCard: withCard
+            ? () => ({ kind: "card", card }) as const
+            : undefined,
+          now: () => clock,
+        });
+        await f.appendToolCall();
+        const completion = f.exchange.request(f.request);
+        await f.pendingEntered;
+
+        clock += 30 * 60 * 1000;
+        expect(
+          f.exchange.resolve({
+            interactionId: byInteraction.interactionId,
+            senderId: owner.senderId,
+            projectId: owner.projectId,
+            decision: "approved",
+          }),
+        ).toBe("unknown");
+        await expect(completion).resolves.toEqual({ kind: "timeout" });
+        expect(f.exchange.getAwaiting(byInteraction)).toBeNull();
+      },
+    );
 
     it.each(["input_unsupported", "request_too_large", "throw"] as const)(
       "refuses a builder result of %s before calling the port",
