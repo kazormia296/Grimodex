@@ -566,6 +566,37 @@ it.each([
   expect(f.tokens.has("other")).toBe(true);
 });
 
+it("台帳のある回は fixedTexts を付けても再開しない", async () => {
+  const f = await fixture();
+  f.row.ledgerEntryCount = 1;
+  f.state.ledger = [{ executionId: "run-execution" }];
+  const port = f.recorder.openInterruptedRun();
+  const open = vi.spyOn(f.recorder, "openInterruptedRun").mockReturnValue(port);
+  onTestFinished(() => {
+    open.mockRestore();
+  });
+  const writes = [
+    vi.spyOn(port, "claim"),
+    vi.spyOn(port, "markHidden"),
+    vi.spyOn(port, "interruptClaim"),
+    vi.spyOn(port, "adoptResume"),
+  ];
+  await expect(
+    f.resume({
+      ...request,
+      fixedTexts: {
+        alreadyExecuted: "実行済み",
+        executionFailed: "失敗",
+        rejected: "却下",
+        notExecuted: "未実行",
+        staleResult: "古い結果",
+      },
+    }),
+  ).resolves.toEqual({ status: "not_resumable" });
+  expect(open).toHaveBeenCalledOnce();
+  for (const write of writes) expect(write).not.toHaveBeenCalled();
+});
+
 it("返答が部分保存なら応答前の再開を拒む", async () => {
   const f = await fixture();
   f.backend.agentRunReadTurnPersistence.mockResolvedValue(
