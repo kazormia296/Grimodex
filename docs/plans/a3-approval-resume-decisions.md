@@ -260,8 +260,8 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   3. 台帳の行は境界で厳密に解析する（Native の 10 欄ちょうど、状態の語は一覧の値だけ、件数は上限まで）。1 件でも不正なら `unavailable`。
   4. 候補の条件：view が `resumable`・`legacy`・step が 1 以上・終端処理なし・台帳あり・待ちは無しか承認だけ。checkpoint の phase は `awaiting_response`／`batch`／`approval` で質問なし。assistant の完了・部分保存がある回は止める。起点と digest を照合する。
   5. 上限は `deriveCheckpointByteCap(tokenBudget)` と `AGENT_RUN_LEDGER_MAX_BYTES` の和。組み立てた `batch` の形は、画面が受け取る時と同じ検査（`isAgentRunResumeBatch`）で、main が claim の前に確かめる（DR-A3R-13 の 3）。
-  6. claim の前後の一致の基準は、step・digest・`batch` 全体・台帳全体・strip の ID の集合（順不同）。DR-A3R-14 の 7（strip の集合まで）より厳しい側。使うのは claim の流れの段で、返すのは claim の後に組んだ方。Native の claim は回答を渡さない限り承認の行を書き換えない（コードの読み。実測は claim の流れの段）。
+  6. claim の前後の一致の基準は、step・digest・`batch` 全体・台帳全体・台帳の各行の承認の状態・待っている承認の ID と版・strip の ID の集合（順不同）。DR-A3R-14 の 7（strip の集合まで）より厳しい側。使うのは claim の流れの段で、返すのは claim の後に組んだ方。Native の claim は回答を渡さない限り承認の行を書き換えない（コードの読み。実測は claim の流れの段）。
 - 残りの段の切り直し（第 8 節の 7 を 2 つに分ける）：
-  - **7a**：adopt の側。台帳を adopt へ渡す、固定の結果も保存した結果として持つ、再実行する道具の保存結果を除く、counters、injection を落とす。
+  - **7a**：adopt の側。台帳を adopt へ渡す、固定の結果も保存した結果として持つ、再実行する道具の保存結果を除く、counters、injection を落とす。候補の `checkpoint` は未加工（injection と、strip で外した結果の本文が残る）なので、adopt に渡す前に落とす。
   - **7b**：claim の流れ（`waiting_approval` の受理はこの段が持つ。`markHidden` には実際の状態を渡す。再送の扱いを決める）と、`classify`・`beforeResponse` の入口、`hasResponseAudit` の置き換え。**7b の編集の前に、GDX-PRECHECK-001 の持ち主と寿命の一覧表を本書に書く。**
-- 残る制限：候補の読みは複数の SELECT で、DB の 1 時点の写しではない（DR-A3R-14）。
+- 残る制限と未確認：候補の読みは複数の SELECT で、DB の 1 時点の写しではない（DR-A3R-14）。この段の試験は偽の reader を使い、実 Native で確かめたのは台帳の解析だけ。候補の読みの全体を本物の `readyRead` と実 Native で通すこと（承認の読みを含む）は 7b の合格条件にする。`RunView` は project・session を持たないので、view と要求の組は呼び手が同じ `reader` で作る（run の ID は関数が照合する）。

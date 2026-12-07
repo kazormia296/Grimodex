@@ -46,6 +46,8 @@ export async function readBatchResumeCandidate(
   backend: Backend,
 ) {
   if (!request.fixedTexts) return stop("missing_fixed_texts");
+  // 状態は view の run、承認の状態は要求の run から読むので、食い違いは読まずに拒む。
+  if (view.runId !== request.runId) return unavailable();
   if (
     !view.resumable ||
     view.route !== "legacy" ||
@@ -83,6 +85,9 @@ export async function readBatchResumeCandidate(
 
   // 起点と digest を照合済み。会話の中身の形は、組み立てた後の batch の検査で確かめる。
   const verifiedCheckpoint = checkpoint as Checkpoint;
+  let interactionStateOf:
+    | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
+    | undefined;
   const assembled = await assembleBatchResume(
     {
       readCurrent: (input) =>
@@ -102,8 +107,8 @@ export async function readBatchResumeCandidate(
           },
           input,
         ),
-      readInteractionStates: () =>
-        readAgentRunInteractionStates(
+      readInteractionStates: async () =>
+        (interactionStateOf = await readAgentRunInteractionStates(
           {
             agentRunReadInteractions: async (scope) =>
               JSON.stringify(
@@ -114,7 +119,7 @@ export async function readBatchResumeCandidate(
               ),
           },
           request,
-        ),
+        )),
     },
     {
       projectId: request.projectId,
@@ -129,11 +134,16 @@ export async function readBatchResumeCandidate(
   if (assembled.kind === "stop") return assembled;
   // claim の前に main で形を確かめる（DR-A3R-13 の 3）。
   if (!isAgentRunResumeBatch(assembled.batch)) return unavailable();
+  if (!interactionStateOf) return unavailable();
+  const states = interactionStateOf;
   return {
     kind: "candidate" as const,
     checkpoint: verifiedCheckpoint,
     ledger,
     step: view.checkpointStep,
+    // execute と reissue_card はどちらも batch に結果を残さないので、承認の状態は別に持つ。
+    interactionStates: ledger.map(({ toolCallId }) => states(toolCallId)),
+    pending: [view.pendingId, view.pendingVersion] as const,
     digest,
     batch: assembled.batch,
     strippedToolCallIds: assembled.strippedToolCallIds,
@@ -153,6 +163,8 @@ export function isSameBatchCandidate(a: Candidate, b: Candidate): boolean {
     a.digest === b.digest &&
     canonicalJson(a.batch) === canonicalJson(b.batch) &&
     canonicalJson(a.ledger) === canonicalJson(b.ledger) &&
+    canonicalJson(a.interactionStates) === canonicalJson(b.interactionStates) &&
+    canonicalJson(a.pending) === canonicalJson(b.pending) &&
     aStrips.size === bStrips.size &&
     [...aStrips].every((id) => bStrips.has(id))
   );

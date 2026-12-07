@@ -67,16 +67,14 @@ it.each([
   expect(parseAgentRunLedger([entry, bad, entry])).toBeUndefined();
 });
 
-it.each([
-  "toolCallId",
-  "name",
-  "argsDigest",
-  "executionId",
-  "chatMessageId",
-  "model",
-])("%s の空文字を拒む", (key) =>
-  expect(parseAgentRunLedger([{ ...entry, [key]: "" }])).toBeUndefined(),
+it.each(["toolCallId", "name", "argsDigest", "executionId", "chatMessageId"])(
+  "%s の空文字を拒む",
+  (key) =>
+    expect(parseAgentRunLedger([{ ...entry, [key]: "" }])).toBeUndefined(),
 );
+
+it("model の空文字は受理する", () =>
+  expect(parseAgentRunLedger([{ ...entry, model: "" }])).toHaveLength(1));
 
 it("件数の上限まで受理する", () => {
   const rows = Array.from(

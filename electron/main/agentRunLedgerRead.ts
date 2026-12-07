@@ -41,8 +41,8 @@ export function parseAgentRunLedger(
       typeof chatMessageId !== "string" ||
       !chatMessageId ||
       typeof mainOwnedProvenanceId !== "string" ||
+      // model は記録する側が空を拒まないので、型だけを確かめる。
       typeof model !== "string" ||
-      !model ||
       !isAgentRunReadWord(AGENT_RUN_CAPABILITY_STATES, capabilityState) ||
       !isAgentRunReadWord(AGENT_RUN_EXECUTION_STATES, executionState)
     )

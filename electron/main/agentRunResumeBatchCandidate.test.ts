@@ -439,6 +439,8 @@ it.each<[string, (candidate: Candidate) => Partial<Candidate>, boolean]>([
     ({ ledger }) => ({ ledger: [{ ...ledger[0], model: "other" }] }),
     false,
   ],
+  ["承認の状態", () => ({ interactionStates: ["pending"] }), false],
+  ["待っている承認", () => ({ pending: ["interaction", 2] }), false],
   ["strip の件数", () => ({ strippedToolCallIds: ["a"] }), false],
   ["strip の要素", () => ({ strippedToolCallIds: ["a", "c"] }), false],
 ])("候補の比較 %s は期待どおり", async (_, change, expected) => {
@@ -458,4 +460,12 @@ it("組み立てた batch の形が不正なら返さない", async () => {
   Object.assign(f.state.checkpoint.conversation[0], { executionId });
   f.state.ledger[0] = { ...f.ledgerEntry, executionId };
   await expect(f.candidate()).rejects.toMatchObject({ status: "unavailable" });
+});
+
+it("view と要求の run が違えば何も読まない", async () => {
+  const f = fixture();
+  f.view.runId = "other-run";
+  await expect(f.candidate()).rejects.toMatchObject({ status: "unavailable" });
+  expect(f.backend.dbExecute).not.toHaveBeenCalled();
+  expect(f.backend.agentRunReadInteractions).not.toHaveBeenCalled();
 });
