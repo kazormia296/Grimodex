@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
 import {
   judgeResume,
@@ -216,6 +217,7 @@ describe("readResumeCurrent", () => {
       sql: sql.replace(/\s+/g, " "),
       params,
     }));
+    expect(calls.some(({ sql }) => sql.includes("trash_items"))).toBe(false);
     expect(calls).toEqual(
       statements.map(({ sql, params }) => ({ sql, params })),
     );
@@ -223,6 +225,7 @@ describe("readResumeCurrent", () => {
     expect(result).toEqual({
       kind: "ok",
       now: now({
+        trashedHiddenEntryIds: new Set(),
         entries: [{ ...base, content: "", summary: "" }],
         phases: [
           phase({
@@ -321,7 +324,7 @@ describe("readResumeCurrent", () => {
     const result = await f.run({ exposure: exposure([item("foreign-entry")]) });
     expect(result).toMatchObject({
       kind: "ok",
-      now: { entries: [], phases: [] },
+      now: { entries: [], phases: [], trashedHiddenEntryIds: new Set() },
     });
     // 別 project の ID で Phase を引かない（project 条件で読めた項目の ID だけから引く）。
     expect(
@@ -329,12 +332,184 @@ describe("readResumeCurrent", () => {
         .map(([sql]) => String(sql))
         .filter((sql) => sql.includes("codex_entry_phases")),
     ).toEqual([]);
+    const trashCalls = f.dbExecute.mock.calls.filter(([sql]) =>
+      sql.includes("trash_items"),
+    );
+    expect(trashCalls).toHaveLength(1);
+    const [sql, params] = trashCalls[0]!;
+    expect(sql.replace(/\s+/g, " ")).toContain(
+      "WHERE project_id = ? AND sub_kind = 'codex-entry'",
+    );
+    expect(sql).not.toMatch(
+      /\b(?:preview_text|preview_meta|SELECT\s+payload)\b/i,
+    );
+    expect(params).toEqual([projectId, "foreign-entry"]);
     // 消えた項目の tool 結果は judgeResume が外す（止めない）。
     if (result.kind === "ok")
       expect(
         judgeResume(exposure([item("foreign-entry")]), result.now),
       ).toEqual({ kind: "strip", toolCallIds: ["call-1"] });
   });
+
+  it("ゴミ箱の照合は未発見の露出 ID だけを 500 件ずつ束縛する", async () => {
+    const ids = Array.from({ length: 501 }, (_, i) => `missing-${i}`);
+    const f = fixture((sql, params) =>
+      sql.includes("FROM codex_entries WHERE") && params.includes(base.id)
+        ? [entryRow(base)]
+        : [],
+    );
+    expect(
+      await f.run({ exposure: exposure([item(base.id), ...ids.map(item)]) }),
+    ).toMatchObject({ kind: "ok" });
+    const calls = f.dbExecute.mock.calls.filter(([sql]) =>
+      sql.includes("trash_items"),
+    );
+    expect(calls.map(([, params]) => params)).toEqual([
+      [projectId, ...ids.slice(0, 500)],
+      [projectId, ...ids.slice(500)],
+    ]);
+    expect(calls.map(([sql]) => sql.match(/\?/g)?.length)).toEqual([501, 2]);
+  });
+
+  it.each([
+    { original_id: "other" },
+    { context_mode: false },
+    { phases_unreadable: 2 },
+    { context_mode_override: undefined },
+    { context_mode_override: "x".repeat(33) },
+  ])("ゴミ箱から想定外の行が返ると検証不能にする（%j）", async (override) => {
+    const f = fixture((sql) =>
+      sql.includes("trash_items")
+        ? [
+            {
+              original_id: base.id,
+              context_mode: "always",
+              phases_unreadable: 0,
+              context_mode_override: null,
+              ...override,
+            },
+          ]
+        : [],
+    );
+    expect(await f.run()).toEqual({ kind: "unverifiable" });
+  });
+
+  it.each<[string, Record<string, unknown>[], boolean, string?, string?]>([
+    ["基本 hidden", [{ contextMode: "hidden" }], true],
+    ["基本が未知", [{ contextMode: "future" }], true],
+    ["基本が欠落", [{}], true],
+    ["基本が非文字列", [{ contextMode: 1 }], true],
+    ["基本が長すぎる", [{ contextMode: "x".repeat(40) }], true],
+    [
+      "Phase が読めなかった",
+      [{ contextMode: "always", phasesUnreadable: true }],
+      true,
+    ],
+    [
+      "phasesUnreadable が null",
+      [{ contextMode: "always", phasesUnreadable: null }],
+      true,
+    ],
+    [
+      "phasesUnreadable が数値",
+      [{ contextMode: "always", phasesUnreadable: 0 }],
+      true,
+    ],
+    [
+      "phasesUnreadable が false",
+      [{ contextMode: "always", phasesUnreadable: false }],
+      false,
+    ],
+    [
+      "Phase が hidden",
+      [{ contextMode: "always", phases: [{ contextModeOverride: "hidden" }] }],
+      true,
+    ],
+    [
+      "Phase が未知",
+      [{ contextMode: "always", phases: [{ contextModeOverride: "future" }] }],
+      true,
+    ],
+    [
+      "Phase が null",
+      [{ contextMode: "always", phases: [{ contextModeOverride: null }] }],
+      false,
+    ],
+    ["壊れた Phase", [{ contextMode: "always", phases: ["{invalid"] }], true],
+    [
+      "一部だけ hidden",
+      [{ contextMode: "always" }, { contextMode: "hidden" }],
+      true,
+    ],
+    ["別 project", [{ contextMode: "hidden" }], false, "other-project"],
+    ["別 sub_kind", [{ contextMode: "hidden" }], false, projectId, "scene"],
+    ["行がない", [], false],
+  ])(
+    "ゴミ箱の可視性を照合する（%s）",
+    async (
+      _name,
+      payloads,
+      hidden,
+      rowProject = projectId,
+      subKind = "codex-entry",
+    ) => {
+      const db = new DatabaseSync(":memory:");
+      const privateText = "TRASH_PRIVATE_FIXTURE";
+      try {
+        db.exec(`CREATE TABLE trash_items (project_id TEXT, sub_kind TEXT,
+        payload TEXT, preview_text TEXT, preview_meta TEXT)`);
+        const insert = db.prepare(
+          "INSERT INTO trash_items VALUES (?, ?, ?, ?, ?)",
+        );
+        insert.run(
+          projectId,
+          "codex-entry",
+          '{"originalId":"entry",',
+          privateText,
+          privateText,
+        );
+        for (const payload of payloads) {
+          insert.run(
+            rowProject,
+            subKind,
+            JSON.stringify({
+              originalId: base.id,
+              name: privateText,
+              body: privateText,
+              summary: privateText,
+              ...payload,
+            }),
+            privateText,
+            privateText,
+          );
+        }
+        const f = fixture((sql, params) => {
+          if (!sql.includes("trash_items")) return [];
+          const rows = db.prepare(sql).all(...params.map(String));
+          for (const row of rows) {
+            expect(Object.keys(row)).toEqual([
+              "original_id",
+              "context_mode",
+              "phases_unreadable",
+              "context_mode_override",
+            ]);
+            for (const mode of [row.context_mode, row.context_mode_override]) {
+              if (typeof mode === "string")
+                expect(mode.length).toBeLessThanOrEqual(32);
+            }
+          }
+          expect(JSON.stringify(rows)).not.toContain(privateText);
+          return rows;
+        });
+        expect(await f.run()).toMatchObject({
+          kind: "ok",
+          now: { trashedHiddenEntryIds: new Set(hidden ? [base.id] : []) },
+        });
+      } finally {
+        db.close();
+      }
+    },
+  );
 
   it.each([
     ["項目の重複", "codex_entries WHERE", [entryRow(base), entryRow(base)]],
@@ -557,6 +732,7 @@ describe("judgeResume に渡す中立値", () => {
           )
           .map(phaseRow);
       if (sql.includes("FROM tree_nodes")) return sceneRows;
+      if (sql.includes("FROM trash_items")) return [];
       return [
         {
           phase_resolution_mode:
