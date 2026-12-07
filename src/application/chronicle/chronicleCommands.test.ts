@@ -71,6 +71,54 @@ describe("chronicle commands", () => {
     expect(commandPorts.event.update).not.toHaveBeenCalled();
   });
 
+  it("clears a scene's lane and location when the screen sends an empty string", async () => {
+    const commandPorts = ports();
+    await patchChronicleItem(
+      { kind: "scene", id: "scene-1" },
+      { primaryCodexId: "", locationCodexId: "" },
+      commandPorts,
+    );
+
+    expect(commandPorts.scene.updatePov).toHaveBeenCalledWith("scene-1", null);
+    expect(commandPorts.scene.updateLocation).toHaveBeenCalledWith(
+      "scene-1",
+      null,
+    );
+  });
+
+  it("clears them on the preexisting-draft save too", async () => {
+    const commandPorts = ports();
+    await patchChronicleItem(
+      { kind: "scene", id: "scene-1" },
+      { primaryCodexId: "", locationCodexId: "" },
+      commandPorts,
+      { preexistingDraft: true },
+    );
+
+    expect(commandPorts.scene.updatePov).toHaveBeenCalledWith("scene-1", null, {
+      preexistingDraft: true,
+    });
+    expect(commandPorts.scene.updateLocation).toHaveBeenCalledWith(
+      "scene-1",
+      null,
+      { preexistingDraft: true },
+    );
+  });
+
+  // 出来事の更新は空文字が消去で、null は「変えない」。ここでは変換しない。
+  it("leaves the empty string as is for a real event", async () => {
+    const commandPorts = ports();
+    await patchChronicleItem(
+      { kind: "event", id: "event-1" },
+      { primaryCodexId: "", locationCodexId: "" },
+      commandPorts,
+    );
+
+    expect(commandPorts.event.update).toHaveBeenCalledWith(
+      expect.objectContaining({ primaryCodexId: "", locationCodexId: "" }),
+    );
+  });
+
   it("keeps real event patches on the tracked event port", async () => {
     const commandPorts = ports();
     await patchChronicleItem(

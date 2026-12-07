@@ -155,25 +155,21 @@ export async function patchChronicleItem(
       });
     else await ports.scene.updateSynopsis(target.id, patch.note ?? "");
   }
+  // 画面の「なし」「未割当」は空文字で届く。出来事の更新では空文字が消去
+  // だが、場面の列は空文字を受け付けないので null にそろえる。
   if ("primaryCodexId" in patch) {
+    const povId = patch.primaryCodexId || null;
     if (options?.preexistingDraft === true)
-      await ports.scene.updatePov(target.id, patch.primaryCodexId ?? null, {
-        preexistingDraft: true,
-      });
-    else await ports.scene.updatePov(target.id, patch.primaryCodexId ?? null);
+      await ports.scene.updatePov(target.id, povId, { preexistingDraft: true });
+    else await ports.scene.updatePov(target.id, povId);
   }
   if ("locationCodexId" in patch) {
+    const locationId = patch.locationCodexId || null;
     if (options?.preexistingDraft === true)
-      await ports.scene.updateLocation(
-        target.id,
-        patch.locationCodexId ?? null,
-        { preexistingDraft: true },
-      );
-    else
-      await ports.scene.updateLocation(
-        target.id,
-        patch.locationCodexId ?? null,
-      );
+      await ports.scene.updateLocation(target.id, locationId, {
+        preexistingDraft: true,
+      });
+    else await ports.scene.updateLocation(target.id, locationId);
   }
   const datePatch = sceneDatePatch(patch);
   if (Object.keys(datePatch).length > 0) {
