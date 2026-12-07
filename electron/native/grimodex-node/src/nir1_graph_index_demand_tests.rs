@@ -1110,13 +1110,21 @@ fn a_publish_lifts_only_a_wait_that_a_refusal_set() {
         ..fast_config()
     });
     *lock(&fixture.plan.prepare_mode) = PrepareMode::Fail(EXIT_BEFORE_READY);
+    // Demand only until the retry's session starts, then let it fail by itself.
+    // A demand after that failure (the wait is 1 ms) starts another retry, and
+    // five failures suspend the slot, which then never reads Empty again.
+    wait_until("the retry starts", || {
+        matches!(
+            fixture.begin("entity"),
+            GraphBegin::Unavailable(GraphUnavailable::Warming)
+        )
+    });
     wait_until("a worker failure is counted", || {
-        let _ = fixture.begin("entity");
-        lock(&fixture.state.nir1_graph.shared.slot)
-            .rebuild
-            .consecutive_failures
-            >= 2
-            && fixture.kind() == GraphSlotKind::Empty
+        fixture.kind() == GraphSlotKind::Empty
+            && lock(&fixture.state.nir1_graph.shared.slot)
+                .rebuild
+                .consecutive_failures
+                == 2
     });
     long_backoff(&fixture, 5);
     // The failure the wait now belongs to is a worker's.

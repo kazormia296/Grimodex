@@ -5,6 +5,7 @@ import { invoke } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
+import { attachWrittenVersion } from "./writtenVersion";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import { markImpactBaselinePhasesRestricted } from "./impactBaselineVisibility";
 import type { CodexEntryType } from "./codexMatchTargets";
@@ -541,11 +542,14 @@ async function projectCodexEntryUpdate(
   if (affectsImeExport(data) && !opts?.suppressImeExport)
     scheduleImeExportRefresh(projectId);
 
-  return attachWriteReceipt(updated, {
-    changeEventUid: committed.result.changeEventUid,
-    maintenanceTransactionId: committed.result.maintenanceTransactionId,
-    undoJournalId: committed.result.undoJournalId,
-  });
+  return attachWriteReceipt(
+    attachWrittenVersion(updated, committed.result.version),
+    {
+      changeEventUid: committed.result.changeEventUid,
+      maintenanceTransactionId: committed.result.maintenanceTransactionId,
+      undoJournalId: committed.result.undoJournalId,
+    },
+  );
 }
 
 export function updateCodexEntry(

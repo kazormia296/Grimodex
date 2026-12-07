@@ -30,7 +30,10 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import { sceneIdFromEventId } from "./sceneEventAdapter";
-import type { ChronicleWriteOptions } from "@/application/chronicle/chronicleCommands";
+import type {
+  ChronicleWriteOptions,
+  ParticipantChange,
+} from "@/application/chronicle/chronicleCommands";
 
 // narrow（＝インスペクタ幅が狭い）ときに下部アクションのラベルを畳んでアイコンのみに
 // する。アクション行を `@container` にして各ラベル span に付ける（Tailwind v4 CQ・調整可）。
@@ -95,7 +98,7 @@ export interface ChronicleInspectorProps {
   onWidthChange?: (w: number) => void;
   /** 参加レーン（追加の複数 Codex 所属）。primaryCodexId 以外の codexId。 */
   participantIds?: string[];
-  onSetParticipants?: (codexEntryIds: string[]) => void;
+  onChangeParticipants?: (change: ParticipantChange) => void;
 }
 
 const selectCls =
@@ -316,7 +319,7 @@ export function ChronicleInspector({
   width = 360,
   onWidthChange,
   participantIds = [],
-  onSetParticipants,
+  onChangeParticipants,
 }: ChronicleInspectorProps) {
   const { t } = useTranslation();
   // 開示シーンの select の値。候補（scenes）に無い id（アーカイブ済みのシーンなど）が
@@ -547,7 +550,7 @@ export function ChronicleInspector({
             </div>
 
             {/* 参加レーン（複数 Codex 所属＝マルチレーン描画）。event 専用。 */}
-            {!isScene && onSetParticipants && (
+            {!isScene && onChangeParticipants && (
               <div className="flex flex-col gap-1.5 rounded-xl border border-border bg-muted/30 px-3 py-2.5">
                 <span className="text-[11px] text-muted-foreground">
                   {t("chronicle.participants", "参加レーン（複数所属）")}
@@ -562,11 +565,7 @@ export function ChronicleInspector({
                         t("chronicle.unnamed", "（無名）")}
                       <button
                         type="button"
-                        onClick={() =>
-                          onSetParticipants(
-                            participantIds.filter((x) => x !== cid),
-                          )
-                        }
+                        onClick={() => onChangeParticipants({ remove: cid })}
                         aria-label={t("chronicle.removeParticipant", "外す")}
                         className="text-muted-foreground hover:text-foreground"
                       >
@@ -579,7 +578,7 @@ export function ChronicleInspector({
                       value={null}
                       options={participantAddOptions}
                       onChange={(id) => {
-                        if (id) onSetParticipants([...participantIds, id]);
+                        if (id) onChangeParticipants({ add: id });
                       }}
                       ariaLabel={t(
                         "chronicle.addParticipant",
