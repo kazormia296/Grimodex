@@ -1,7 +1,7 @@
 import type * as chatApi from "@/features/chat/chatApi";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { ToolResult } from "@/features/chat/agent/agentTypes";
-import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/toolExecutors";
+import { SOURCE_CHAT_MESSAGE_TOOLS } from "@/features/chat/agent/sourceChatMessageTools";
 import { isWriteRestrictedByLicense } from "@/features/license/gate";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { ChatTurnPersistenceError } from "./chatTurnPersistence";
