@@ -1,0 +1,316 @@
+/**
+ * 段階の削除は、付箋も連鎖して消す。取り消しとやり直しの往復で戻ることを、
+ * 連鎖を持つ小さな偽の DB で確かめる。
+ */
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const db = vi.hoisted(() => ({
+  phases: new Map<string, Record<string, unknown>>(),
+  stickies: new Map<string, { id: string; key: string; body: string }>(),
+}));
+
+const stickyKey = (key: { id: string; phaseId?: string | null }) =>
+  `${key.id}/${key.phaseId ?? "base"}`;
+
+vi.mock("@/application/project/currentProjectAuthority", async (actual) => ({
+  ...(await actual<object>()),
+  getCurrentProjectId: () => "proj-1",
+}));
+
+vi.mock("@/features/editor/stickies/editorStickyApi", () => ({
+  listEditorStickies: vi.fn(async (_project: string, key: never) =>
+    [...db.stickies.values()]
+      .filter((sticky) => sticky.key === stickyKey(key))
+      .map((sticky) => ({ ...sticky, documentKey: key })),
+  ),
+  createEditorSticky: vi.fn(
+    async (input: { id: string; body: string; documentKey: never }) => {
+      if (db.stickies.has(input.id)) throw new Error("sticky exists");
+      db.stickies.set(input.id, {
+        id: input.id,
+        key: stickyKey(input.documentKey),
+        body: input.body,
+      });
+    },
+  ),
+}));
+
+vi.mock("@/features/editor/stickies/editorStickyStore", () => ({
+  settleEditorStickyMutations: vi.fn(async () => {}),
+  reloadLoadedEditorStickies: vi.fn(async () => {}),
+}));
+
+vi.mock("@/features/concurrency/documentWriteNotification", () => ({
+  notifySameRendererDocumentWrite: vi.fn(),
+}));
+
+vi.mock("./phaseApi", async () => {
+  const { attachWrittenVersion } = await import("./writtenVersion");
+  return {
+    createPhase: vi.fn(async (data: { id: string; version?: number }) => {
+      const row = { ...data, version: data.version ?? 0 };
+      db.phases.set(data.id, row);
+      return attachWrittenVersion({ ...row }, row.version);
+    }),
+    deletePhase: vi.fn(async (id: string) => {
+      const row = db.phases.get(id) as { entryId: string } | undefined;
+      if (!row) return false;
+      db.phases.delete(id);
+      for (const [stickyId, sticky] of db.stickies) {
+        if (sticky.key === `${row.entryId}/${id}`) db.stickies.delete(stickyId);
+      }
+      return true;
+    }),
+  };
+});
+
+import * as phaseApi from "./phaseApi";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import {
+  createEditorSticky,
+  listEditorStickies,
+} from "@/features/editor/stickies/editorStickyApi";
+import { PhaseVersionConflictError } from "./phaseOcc";
+import { usePhaseStore } from "./phaseStore";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+
+const history = () => useGlobalHistoryStore.getState();
+const stickyIds = () => [...db.stickies.keys()].sort();
+const addSticky = (id: string, key = "entry-1/phase-1") =>
+  db.stickies.set(id, { id, key, body: `body of ${id}` });
+function seedPhase() {
+  const phase = {
+    id: "phase-1",
+    entryId: "entry-1",
+    anchorNodeId: null,
+    label: "段階",
+    summaryOverride: null,
+    contentOverride: "本文",
+    contextModeOverride: null,
+    version: 0,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  db.phases.set(phase.id, phase);
+  usePhaseStore.setState({
+    phasesByEntry: { "entry-1": [{ ...phase }] as never },
+    detailOverrides: {},
+  });
+}
+
+beforeEach(() => {
+  db.phases.clear();
+  db.stickies.clear();
+  history().clear();
+  usePhaseStore.setState({ phasesByEntry: {}, detailOverrides: {} });
+});
+
+describe("段階の削除の取り消し：付箋", () => {
+  it("付箋が戻る（base の付箋は触らない）", async () => {
+    seedPhase();
+    addSticky("note-1");
+    addSticky("base-note", "entry-1/base");
+
+    await usePhaseStore.getState().deletePhase("phase-1");
+    expect(stickyIds()).toEqual(["base-note"]);
+    await history().undo();
+
+    expect(stickyIds()).toEqual(["base-note", "note-1"]);
+    expect(db.stickies.get("note-1")?.body).toBe("body of note-1");
+  });
+
+  it("削除は画面が見ている版で照合し、拒まれたら何も消さない", async () => {
+    seedPhase();
+    addSticky("note-1");
+    vi.mocked(phaseApi.deletePhase).mockRejectedValueOnce(
+      new PhaseVersionConflictError("phase-1"),
+    );
+
+    await usePhaseStore.getState().deletePhase("phase-1");
+
+    expect(phaseApi.deletePhase).toHaveBeenLastCalledWith("phase-1", {
+      expectedVersion: 0,
+    });
+    expect(stickyIds()).toEqual(["note-1"]);
+    expect(history().past).toEqual([]);
+  });
+
+  it("往復しても付箋は二重にならず、戻した後に足した付箋も次の往復で残る", async () => {
+    seedPhase();
+    addSticky("note-1");
+
+    await usePhaseStore.getState().deletePhase("phase-1");
+    await history().undo();
+    addSticky("note-2");
+    await history().redo();
+    expect(stickyIds()).toEqual([]);
+    await history().undo();
+
+    expect(stickyIds()).toEqual(["note-1", "note-2"]);
+  });
+
+  it("戻した後に利用者が消した付箋は、次の往復でよみがえらない", async () => {
+    seedPhase();
+    addSticky("note-1");
+    addSticky("note-2");
+
+    await usePhaseStore.getState().deletePhase("phase-1");
+    await history().undo();
+    db.stickies.delete("note-1");
+    await history().redo();
+    await history().undo();
+
+    expect(stickyIds()).toEqual(["note-2"]);
+  });
+});
+
+describe("段階の削除と、同時に走る操作", () => {
+  /** 次の 1 回だけ、元の偽の実装の前後に別の出来事を挟む。 */
+  const once = <F extends (...args: never[]) => Promise<unknown>>(
+    fn: F,
+    during: (result: Awaited<ReturnType<F>>) => unknown,
+  ) => {
+    const mock = vi.mocked(fn);
+    const original = mock.getMockImplementation()!;
+    mock.mockImplementationOnce((async (...args: Parameters<F>) => {
+      const result = (await original(...args)) as Awaited<ReturnType<F>>;
+      return (await during(result)) ?? result;
+    }) as never);
+  };
+
+  it("別の履歴の再生中に始めた削除も、再生が先に終われば履歴に載る", async () => {
+    seedPhase();
+    addSticky("note-1");
+    useGlobalHistoryStore.setState({ isReplaying: true });
+    once(phaseApi.deletePhase, () => {
+      useGlobalHistoryStore.setState({ isReplaying: false });
+    });
+
+    await usePhaseStore.getState().deletePhase("phase-1");
+    expect(history().past).toHaveLength(1);
+    await history().undo();
+
+    expect(stickyIds()).toEqual(["note-1"]);
+  });
+
+  /** 付箋を戻している間に、別の画面が非公開にした行の一覧が読み込まれる。 */
+  const loadHiddenRowDuringStickyRestore = () => {
+    once(createEditorSticky, () => {
+      const row = db.phases.get("phase-1")!;
+      usePhaseStore.setState({
+        phasesByEntry: {
+          "entry-1": [
+            { ...row, version: 50, contextModeOverride: "hidden" } as never,
+          ],
+        },
+      });
+    });
+  };
+  const listedModes = () =>
+    usePhaseStore
+      .getState()
+      .phasesByEntry["entry-1"]?.map((p) => [p.id, p.contextModeOverride]);
+
+  it("削除の取り消しの途中で読まれた非公開の行は、古い行に覆われない", async () => {
+    seedPhase();
+    addSticky("note-1");
+    await usePhaseStore.getState().deletePhase("phase-1");
+    loadHiddenRowDuringStickyRestore();
+
+    await history().undo();
+
+    expect(listedModes()).toEqual([["phase-1", "hidden"]]);
+  });
+
+  it("作成のやり直しの途中で読まれた非公開の行は、古い行に覆われない", async () => {
+    await usePhaseStore.getState().createPhase({
+      id: "phase-1",
+      entryId: "entry-1",
+      label: "段階",
+    } as never);
+    addSticky("note-1");
+    await history().undo();
+    loadHiddenRowDuringStickyRestore();
+
+    await history().redo();
+
+    expect(listedModes()).toEqual([["phase-1", "hidden"]]);
+  });
+
+  it("取り消しの行と通知は、付箋の復元より先に終わっている", async () => {
+    seedPhase();
+    addSticky("note-1");
+    await usePhaseStore.getState().deletePhase("phase-1");
+    vi.mocked(notifySameRendererDocumentWrite).mockClear();
+    let seen: { rows: number; notified: number } | undefined;
+    once(createEditorSticky, () => {
+      seen = {
+        rows: usePhaseStore.getState().phasesByEntry["entry-1"]?.length ?? 0,
+        notified: vi.mocked(notifySameRendererDocumentWrite).mock.calls.length,
+      };
+    });
+
+    await history().undo();
+
+    expect(seen).toEqual({ rows: 1, notified: 1 });
+    expect(notifySameRendererDocumentWrite).toHaveBeenCalledTimes(1);
+  });
+
+  it("削除の前の読みの間に作品が切り替わったら、削除しない", async () => {
+    seedPhase();
+    vi.mocked(phaseApi.deletePhase).mockClear();
+    once(listEditorStickies, () => {
+      usePhaseStore.setState((state) => ({
+        projectEpoch: state.projectEpoch + 1,
+      }));
+    });
+
+    await usePhaseStore.getState().deletePhase("phase-1");
+
+    expect(phaseApi.deletePhase).not.toHaveBeenCalled();
+    expect(db.phases.has("phase-1")).toBe(true);
+  });
+});
+
+describe("段階の作成の取り消しとやり直し：付箋", () => {
+  it("やり直しの行と通知は、付箋の復元より先に終わっている", async () => {
+    await usePhaseStore.getState().createPhase({
+      id: "phase-1",
+      entryId: "entry-1",
+      label: "段階",
+    } as never);
+    addSticky("note-1");
+    await history().undo();
+    vi.mocked(notifySameRendererDocumentWrite).mockClear();
+    let seen: { rows: number; notified: number } | undefined;
+    const create = vi.mocked(createEditorSticky);
+    const original = create.getMockImplementation()!;
+    create.mockImplementationOnce(async (input) => {
+      seen = {
+        rows: usePhaseStore.getState().phasesByEntry["entry-1"]?.length ?? 0,
+        notified: vi.mocked(notifySameRendererDocumentWrite).mock.calls.length,
+      };
+      return original(input);
+    });
+
+    await history().redo();
+
+    expect(seen).toEqual({ rows: 1, notified: 1 });
+  });
+
+  it("作成の後に足した付箋が、取り消しとやり直しの往復で戻る", async () => {
+    const created = await usePhaseStore.getState().createPhase({
+      id: "phase-1",
+      entryId: "entry-1",
+      label: "段階",
+    } as never);
+    expect(created).toBeTruthy();
+    addSticky("note-1");
+
+    await history().undo();
+    expect(stickyIds()).toEqual([]);
+    await history().redo();
+
+    expect(stickyIds()).toEqual(["note-1"]);
+  });
+});

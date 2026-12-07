@@ -6,6 +6,8 @@ import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
 import { writtenVersionOf } from "./writtenVersion";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "./phaseApi";
 import { PhaseVersionConflictError } from "./phaseOcc";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -151,6 +153,21 @@ function notifyPhaseDocumentWrite(
   );
 }
 
+/**
+ * 段階の削除で連鎖して消える付箋の控え（画面のメモリだけ）。`capture` は段階を消す操作の
+ * 直前だけで呼び、`restore` は段階を作り直した後に呼ぶ。どちらも throw しない。
+ */
+function createPhaseStickyMemory(phase: { id: string; entryId: string }) {
+  const memory = createOwnerStickyMemory(getCurrentProjectId());
+  return {
+    capture: () =>
+      memory.capture(phase.id, [
+        { kind: "codex", id: phase.entryId, phaseId: phase.id },
+      ]),
+    restore: () => memory.restore(phase.id),
+  };
+}
+
 export const usePhaseStore = create<PhaseState>()((set, get) => ({
   projectEpoch: 0,
   phasesByEntry: {},
@@ -257,6 +274,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         // 読み直した行でなく、作成が書いた版。直後の外の変更を取り消しで消さない。
         deleteVersion: writtenVersionOf(phase),
         logicalVersion: writtenVersionOf(phase),
+        stickies: createPhaseStickyMemory(phase),
       };
       useGlobalHistoryStore.getState().push({
         kind: "phase",
@@ -269,6 +287,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         retainOnVersionConflict: true,
         async undo() {
+          if (get().projectEpoch !== cap.projectEpoch) return;
+          await cap.stickies.capture();
           if (get().projectEpoch !== cap.projectEpoch) return;
           invalidatePhaseEntryLoads(cap.phase.entryId);
           cap.deleteVersion = resolvePhaseHistoryVersion(
@@ -334,6 +354,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             };
           });
           notifyPhaseDocumentWrite(restored, "phase.create.redo");
+          // 付箋は通知の後に戻す。この後は段階の一覧を書かない。
+          await cap.stickies.restore();
         },
       });
     }
@@ -517,6 +539,12 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       }
     }
     const beforeOverrides = [...(get().detailOverrides[id] ?? [])];
+    // 付箋は段階の削除で連鎖して消えるので、消す前に控える。
+    const stickies = beforePhase ? createPhaseStickyMemory(beforePhase) : null;
+    if (stickies) {
+      await stickies.capture();
+      if (get().projectEpoch !== epoch) return;
+    }
     invalidatePhaseEntryLoads(entryId);
 
     let deleted: boolean;
@@ -557,10 +585,11 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       notifyPhaseDocumentWrite(beforePhase, "phase.delete");
     }
 
-    if (!beforePhase) return;
+    if (!beforePhase || !stickies) return;
     if (useGlobalHistoryStore.getState().isReplaying) return;
 
     const cap = {
+      stickies,
       phase: { ...beforePhase },
       overrides: beforeOverrides.map((ov) => ({ ...ov })),
       projectEpoch: epoch,
@@ -648,8 +677,13 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           };
         });
         notifyPhaseDocumentWrite(restored, "phase.delete.undo");
+        // 付箋は通知の後に戻す。この後は段階の一覧を書かない。
+        await cap.stickies.restore();
       },
       async redo() {
+        if (get().projectEpoch !== cap.projectEpoch) return;
+        // 戻した後に足した付箋も次の取り消しで戻せるように、控え直す。
+        await cap.stickies.capture();
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.phase.entryId);
         cap.redoDeleteVersion = resolvePhaseHistoryVersion(
