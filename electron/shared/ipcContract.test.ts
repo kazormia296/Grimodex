@@ -2297,6 +2297,74 @@ describe("nir1_change_review_read contract", () => {
 });
 
 describe("NAPI_COMMANDS 引数アダプタ", () => {
+  it("metadata record は従来の patch と二つの再開印の形式を渡す", async () => {
+    const chatMessageMetadataRecord = vi.fn(async () => '{"updated":1}');
+    const backend = { chatMessageMetadataRecord } as unknown as NapiBackendLike;
+    const scope = {
+      expectedWorkspacePath: "/".padEnd(4_096, "w"),
+      projectId: "p".repeat(256),
+      messageId: "😀".repeat(128),
+    };
+    for (const payload of [
+      {
+        ...scope,
+        patch: {
+          extractedCodex: [],
+          extractedSnippets: ["s"],
+          insertedToEditor: true,
+        },
+      },
+      { ...scope, sessionId: "s".repeat(256), kind: "beginResume" },
+      { ...scope, sessionId: "s".repeat(256), kind: "clearResuming" },
+    ]) {
+      await expect(
+        NAPI_COMMANDS.chat_message_metadata_record.run(
+          backend,
+          { payload },
+          {} as never,
+        ),
+      ).resolves.toEqual({ updated: 1 });
+      expect(chatMessageMetadataRecord).toHaveBeenLastCalledWith(payload);
+    }
+  });
+
+  it("metadata record は未知・混在・範囲外の再開印の形式を拒否する", async () => {
+    const chatMessageMetadataRecord = vi.fn();
+    const backend = { chatMessageMetadataRecord } as unknown as NapiBackendLike;
+    const scope = {
+      expectedWorkspacePath: "/ws",
+      projectId: "p",
+      sessionId: "s",
+      messageId: "m",
+    };
+    for (const override of [
+      { kind: "replace" },
+      { kind: undefined },
+      { kind: null },
+      { kind: 1 },
+      { patch: { insertedToEditor: true } },
+      { resuming: true },
+      { stop_reason: "approval_timeout" },
+      { expectedWorkspacePath: "" },
+      { expectedWorkspacePath: "w".repeat(4_097) },
+      { projectId: "p".repeat(257) },
+      { messageId: "😀".repeat(129) },
+      { sessionId: "" },
+      { sessionId: undefined },
+      { sessionId: 1 },
+      { sessionId: "s".repeat(257) },
+    ]) {
+      await expect(
+        NAPI_COMMANDS.chat_message_metadata_record.run(
+          backend,
+          { payload: { ...scope, kind: "beginResume", ...override } },
+          {} as never,
+        ),
+      ).rejects.toThrow(/invalid args/);
+    }
+    expect(chatMessageMetadataRecord).not.toHaveBeenCalled();
+  });
+
   it("C2B Human writer は typed payload を専用N-APIへ一度だけ渡す", async () => {
     const method = vi
       .fn()

@@ -66,11 +66,10 @@ const ADDON = path.join(
   "grimodex-node.node",
 );
 const require = createRequire(import.meta.url);
-type NativeBackendInstance = NapiBackendLike & Record<string, any>;
 const { Backend: NativeBackend } = require(ADDON) as {
-  Backend: new (appData: string) => NativeBackendInstance;
+  Backend: new (appData: string) => NapiBackendLike;
 };
-const backends: NativeBackendInstance[] = [];
+const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
 
 /**
@@ -92,7 +91,7 @@ interface Rig {
   gate: Awaited<
     ReturnType<(typeof import("./profileEgress.js"))["createProfileEgressGate"]>
   >;
-  native: NativeBackendInstance;
+  native: NapiBackendLike;
   activate: () => Promise<void>;
 }
 
@@ -420,6 +419,104 @@ db.close();
 }
 
 describe("DA-2b typed writers through the real router, gate and Native", () => {
+  it.each(["unrestricted", "restricted"] as const)(
+    "%s で再開印を往復し、対象外の書き込みでは行を変えない",
+    async (mode) => {
+      const rig = await startMain(newAppData());
+      const ws = await seedWorkspace(rig);
+      const metadata = { stopped: true, thinking_blocks: [{ t: 1 }] };
+      const timeout = JSON.stringify({
+        ...metadata,
+        stop_reason: "approval_timeout",
+      });
+      const statement = {
+        sql: "UPDATE chat_messages SET metadata = ? WHERE id IN ('cw-m1', 'cw-m2')",
+        params: [timeout],
+        method: "run",
+      };
+      ok(await rig.route("db_execute", statement));
+      if (mode === "restricted") await rig.activate();
+      const rows = async () =>
+        dbRows<{ id: string; metadata: string | null }>(
+          await rig.route("db_execute", {
+            sql: "SELECT id, session_id, role, content, metadata, created_at FROM chat_messages WHERE id LIKE 'cw-%' ORDER BY id",
+            params: [],
+            method: "all",
+          }),
+        );
+      const before = await rows();
+      const command = "chat_message_metadata_record";
+      const scope = {
+        expectedWorkspacePath: ws.path,
+        projectId: ws.projectId,
+        sessionId: "cw-a",
+        messageId: "cw-m2",
+      };
+      for (const kind of ["beginResume", "clearResuming"] as const) {
+        const payload = { ...scope, kind };
+        for (const override of [
+          { projectId: "another-project" },
+          { sessionId: "cw-b" },
+          { messageId: "cw-m1" },
+        ]) {
+          expect(
+            failureOf(
+              await rig.route(command, {
+                payload: { ...payload, ...override },
+              }),
+            ),
+          ).toBe("CHAT_WRITE_REFUSED:scope-mismatch");
+        }
+        if (mode === "restricted") {
+          await expect(
+            rig.native.chatMessageMetadataRecord!(
+              payload,
+              JSON.stringify({
+                profileId: "forged-profile",
+                callerId: "forged-caller",
+                callerEpoch: 1,
+                senderId: 7,
+                workspaceId: ws.path,
+                sessionId: "cw-a",
+              }),
+            ),
+          ).rejects.toThrow(MARKER);
+          const refused = { ...statement, params: ["{}"] };
+          expect(failureOf(await rig.route("db_execute", refused))).toContain(
+            MARKER,
+          );
+          expect(
+            failureOf(
+              await rig.route("db_execute_batch", { statements: [refused] }),
+            ),
+          ).toContain(MARKER);
+        }
+        expect(await rows()).toEqual(
+          kind === "beginResume"
+            ? before
+            : before.map((row) =>
+                row.id === scope.messageId
+                  ? {
+                      ...row,
+                      metadata: JSON.stringify({ ...metadata, resuming: true }),
+                    }
+                  : row,
+              ),
+        );
+        expect(ok(await rig.route(command, { payload }))).toEqual({
+          updated: 1,
+        });
+      }
+      expect(await rows()).toEqual(
+        before.map((row) =>
+          row.id === scope.messageId
+            ? { ...row, metadata: JSON.stringify(metadata) }
+            : row,
+        ),
+      );
+    },
+  );
+
   it("unrestricted and restricted give the same typed-writer results (D-11 (a) itself: the cargo tests)", async () => {
     const results: Record<string, unknown[]> = {};
     for (const mode of ["unrestricted", "restricted"] as const) {
