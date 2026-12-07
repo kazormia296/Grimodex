@@ -42,6 +42,7 @@ vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }));
 
 const COUNTS = {
   bound: 0,
+  unbound: 0,
   restored: 0,
   unchanged: 0,
   conflict: 0,

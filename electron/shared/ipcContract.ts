@@ -706,6 +706,7 @@ export interface IdentityCorrectionRuleReapplyPayload {
 export interface IdentityCorrectionRuleReapplyResult {
   readonly counts: {
     readonly bound: number;
+    readonly unbound: number;
     readonly restored: number;
     readonly unchanged: number;
     readonly conflict: number;
