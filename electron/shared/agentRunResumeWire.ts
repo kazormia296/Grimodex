@@ -99,6 +99,7 @@ export type AgentRunInterruptedStatus = {
   phase: (typeof INTERRUPTED_PHASES)[number];
   waitingFor: (typeof INTERRUPTED_PENDING_KINDS)[number] | null;
   resumable: boolean;
+  resumeKind: "before_response" | "batch_resume" | null;
   contentAvailable: boolean;
   savedPendingDiscard: boolean;
   userMessageComplete: boolean;
@@ -247,6 +248,7 @@ function isInterruptedReason(value: unknown): value is InterruptedReason {
 function isStatusResult(value: Record<string, unknown>): boolean {
   const recovery = value.phase === "waiting_for_recovery";
   const replay = value.phase === "waiting_for_save_replay";
+  const resumable = value.phase === "resumable";
   return (
     exactKeys(value, [
       "status",
@@ -256,6 +258,7 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       "phase",
       "waitingFor",
       "resumable",
+      "resumeKind",
       "contentAvailable",
       "savedPendingDiscard",
       "userMessageComplete",
@@ -270,9 +273,14 @@ function isStatusResult(value: Record<string, unknown>): boolean {
       : recovery || (value.runStatus === "finalizing" && replay)) &&
     (value.waitingFor === null ||
       isAgentRunReadWord(INTERRUPTED_PENDING_KINDS, value.waitingFor)) &&
-    value.resumable === (value.phase === "resumable") &&
-    (!value.resumable ||
-      (value.waitingFor === null && value.contentAvailable === true)) &&
+    value.resumable === resumable &&
+    (resumable
+      ? value.contentAvailable === true &&
+        ((value.resumeKind === "before_response" &&
+          value.waitingFor === null) ||
+          (value.resumeKind === "batch_resume" &&
+            (value.waitingFor === null || value.waitingFor === "approval")))
+      : value.resumeKind === null) &&
     value.savedPendingDiscard === (value.phase === "saved_pending_discard") &&
     typeof value.contentAvailable === "boolean" &&
     typeof value.userMessageComplete === "boolean" &&

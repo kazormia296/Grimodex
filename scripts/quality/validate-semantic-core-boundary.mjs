@@ -81,8 +81,8 @@ const REPO_ROOT = path.resolve(
 // SCHEMA_VERSION 51 extends the closed Mastra parts with Run-owned steps.
 // The in-version change adds change_events.scene_ref and its capture trigger.
 // The existing Native-owned change_events table keeps the same concern matrix.
-// SCHEMA_VERSION 52 adds three SessionTasks storage tables (DR-RB-1).
-export const EXPECTED_SCHEMA_VERSION = 52;
+// SCHEMA_VERSION 53 adds the cannot-link-surface rule kind (DR-M3-50).
+export const EXPECTED_SCHEMA_VERSION = 53;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,
