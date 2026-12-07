@@ -19,12 +19,7 @@ import type {
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
-import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
-import {
-  historyBaseVersion,
-  linkHistoryVersion,
-  priorHistoryVersion,
-} from "./historyVersionLink";
+import { dropHistoryLink, historyStepVersions } from "./historyVersionLink";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -644,16 +639,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const receipt = updated.__writeReceipt;
     const undoWrite = codexHistoryWriteLease("undo", receipt);
     const redoWrite = codexHistoryWriteLease("redo", receipt);
-    const projectId = getCurrentProjectId();
-    const after = writtenVersionOf(updated);
-    const prior = priorHistoryVersion(
-      projectId,
+    const versions = historyStepVersions(
+      getCurrentProjectId(),
       id,
       before.version,
-      returnedWrittenVersionOf(updated),
+      updated,
+      data,
     );
-    let undoBaseVersion = after;
-    let redoBaseVersion: number | undefined;
 
     useGlobalHistoryStore.getState().push({
       kind: "codex",
@@ -665,21 +657,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           id,
           undoPatch as StructuralPatch,
           {
-            baseVersion: historyBaseVersion(
-              projectId,
-              id,
-              after,
-              undoBaseVersion,
-            ),
+            baseVersion: versions.undoBase(),
             writeContext: undoWrite.acquire(),
           },
         );
         if (restored) {
-          redoBaseVersion = writtenVersionOf(restored);
-          if (prior !== undefined) {
-            const written = returnedWrittenVersionOf(restored);
-            linkHistoryVersion(projectId, id, prior, written);
-          }
+          versions.undone(restored);
           undoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? restored : e)),
@@ -698,17 +681,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           id,
           redoPatch,
           {
-            baseVersion:
-              prior === undefined || redoBaseVersion === undefined
-                ? redoBaseVersion
-                : historyBaseVersion(projectId, id, prior, redoBaseVersion),
+            baseVersion: versions.redoBase(),
             writeContext: redoWrite.acquire(),
           },
         );
         if (reapplied) {
-          undoBaseVersion = writtenVersionOf(reapplied);
-          const written = returnedWrittenVersionOf(reapplied);
-          linkHistoryVersion(projectId, id, after, written);
+          versions.redone(reapplied);
           redoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? reapplied : e)),
@@ -811,62 +789,39 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const receipt = updated.__writeReceipt;
       const undoWrite = codexHistoryWriteLease("undo", receipt);
       const redoWrite = codexHistoryWriteLease("redo", receipt);
-      const after = writtenVersionOf(updated);
-      const prior = priorHistoryVersion(
+      const versions = historyStepVersions(
         projectId,
         id,
         before.version,
-        returnedWrittenVersionOf(updated),
+        updated,
+        changedPatch,
       );
-      let undoBaseVersion = after;
-      let redoBaseVersion: number | undefined;
       useGlobalHistoryStore.getState().push({
         kind: "codex",
         label: labelForPatch(changedPatch),
         entityId: id,
         async undo() {
           const restored = await updateCodexEntry(projectId, id, undoPatch, {
-            baseVersion: historyBaseVersion(
-              projectId,
-              id,
-              after,
-              undoBaseVersion,
-            ),
+            baseVersion: versions.undoBase(),
             writeContext: undoWrite.acquire(),
           });
           if (!restored) return;
-          redoBaseVersion = writtenVersionOf(restored);
-          if (prior !== undefined) {
-            const written = returnedWrittenVersionOf(restored);
-            linkHistoryVersion(projectId, id, prior, written);
-          }
+          versions.undone(restored);
           undoWrite.committed();
           syncUpdatedEntry(restored);
         },
         async redo() {
+          const baseVersion = versions.redoBase();
           const reapplied = await updateCodexEntry(
             projectId,
             id,
             redoPatch,
-            redoBaseVersion === undefined
+            baseVersion === undefined
               ? { writeContext: redoWrite.acquire() }
-              : {
-                  baseVersion:
-                    prior === undefined
-                      ? redoBaseVersion
-                      : historyBaseVersion(
-                          projectId,
-                          id,
-                          prior,
-                          redoBaseVersion,
-                        ),
-                  writeContext: redoWrite.acquire(),
-                },
+              : { baseVersion, writeContext: redoWrite.acquire() },
           );
           if (!reapplied) return;
-          undoBaseVersion = writtenVersionOf(reapplied);
-          const written = returnedWrittenVersionOf(reapplied);
-          linkHistoryVersion(projectId, id, after, written);
+          versions.redone(reapplied);
           redoWrite.committed();
           syncUpdatedEntry(reapplied);
         },
@@ -1055,6 +1010,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
 
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
+    dropHistoryLink(getCurrentProjectId(), id);
     const stickies = createOwnerStickyMemory(getCurrentProjectId());
     // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
     let phases: CodexPhaseSnapshot | undefined;

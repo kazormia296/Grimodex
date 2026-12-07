@@ -6,48 +6,70 @@
  * （版を進めない子の保存があり、つなぐと、その内容ごと項目が消える順が増える）。
  */
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { returnedWrittenVersionOf, writtenVersionOf } from "./writtenVersion";
 
 const links = new Map<string, { logical: number; actual: number }>();
 
 const keyOf = (projectId: string, entryId: string) =>
   JSON.stringify([projectId, entryId]);
 
+/** 削除の後の同じ ID の行は版が戻りうるので、対応を捨てる。 */
+export function dropHistoryLink(projectId: string, entryId: string): void {
+  links.delete(keyOf(projectId, entryId));
+}
+
 /**
- * 新しい更新の段の「書く前の版」。書込みが書く前の行の次の版を返した時だけ、照合した
- * 版が分かるので返す。直前の再生が書いた行なら、元の版で返す。
+ * 更新の段 1 つの版の持ち方。`rowVersion` は書く前の一覧の行の版、`updated` は
+ * 書込みの結果、`patch` は書いた欄。
  */
-export function priorHistoryVersion(
+export function historyStepVersions(
   projectId: string,
   entryId: string,
   rowVersion: number,
-  writtenVersion: number | undefined,
-): number | undefined {
+  updated: { version: number },
+  patch: object,
+) {
+  const key = keyOf(projectId, entryId);
   const { past, future } = useGlobalHistoryStore.getState();
   // 履歴が空（作品や保存先の切替の後など）なら、前の対応は使わない。
   if (past.length === 0 && future.length === 0) links.clear();
-  if (writtenVersion !== rowVersion + 1) return undefined;
-  const link = links.get(keyOf(projectId, entryId));
-  return link?.actual === rowVersion ? link.logical : rowVersion;
-}
 
-/** 段が覚えた版と同じ中身を持つ、今の版。対応が無ければ `fallback`。 */
-export function historyBaseVersion(
-  projectId: string,
-  entryId: string,
-  logical: number,
-  fallback: number,
-): number {
-  const link = links.get(keyOf(projectId, entryId));
-  return link?.logical === logical ? link.actual : fallback;
-}
+  // つなぐのは、書込みが書く前の行の次の版を返した段だけ。タグの控えは、版を進めずに
+  // 関連が変わるので、古い控えを書き戻さないようにつながない。
+  let linkable =
+    !("tagsCache" in patch) &&
+    returnedWrittenVersionOf(updated) === rowVersion + 1;
+  const last = links.get(key);
+  const before = last?.actual === rowVersion ? last.logical : rowVersion;
+  const after = writtenVersionOf(updated);
+  let undoVersion = after;
+  let redoVersion: number | undefined;
 
-/** 再生が書いた版を結ぶ。書込みが版を返さなければ結ばない。 */
-export function linkHistoryVersion(
-  projectId: string,
-  entryId: string,
-  logical: number,
-  writtenVersion: number | undefined,
-): void {
-  if (writtenVersion === undefined) return;
-  links.set(keyOf(projectId, entryId), { logical, actual: writtenVersion });
+  const baseFor = (logical: number, own: number) => {
+    const link = links.get(key);
+    return linkable && link?.logical === logical ? link.actual : own;
+  };
+  const record = (logical: number, row: { version: number }) => {
+    const written = returnedWrittenVersionOf(row);
+    if (written === undefined) {
+      // 読み直した版は外の変更を含みうる。以後この段はつながない。
+      linkable = false;
+      links.delete(key);
+    } else if (linkable) {
+      links.set(key, { logical, actual: written });
+    }
+    return writtenVersionOf(row);
+  };
+
+  return {
+    undoBase: () => baseFor(after, undoVersion),
+    redoBase: () =>
+      redoVersion === undefined ? undefined : baseFor(before, redoVersion),
+    undone: (row: { version: number }) => {
+      redoVersion = record(before, row);
+    },
+    redone: (row: { version: number }) => {
+      undoVersion = record(after, row);
+    },
+  };
 }
