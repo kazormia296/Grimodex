@@ -464,6 +464,7 @@ import { createEditorInputScopeKey } from "./editorInputReady";
 import {
   _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
+  collectEditorRecoveryDrafts,
   registerPersistedBindingHandler,
   saveScene,
   unregisterPersistedBindingHandler,
@@ -474,7 +475,7 @@ import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useTabStore } from "./tabStore";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useExternalWriteStore } from "../concurrency/externalWriteStore";
@@ -2555,7 +2556,7 @@ describe("linear：本文の無い保存の完了通知", () => {
   async function openLinearScene() {
     harness.autoSaveDelay = 100;
     const before = harness.editors.length;
-    render(
+    const view = render(
       <LinearSceneBlock
         sceneId={SCENE_ID}
         scene={node(SCENE_ID)}
@@ -2566,7 +2567,7 @@ describe("linear：本文の無い保存の完了通知", () => {
         onFocus={() => {}}
       />,
     );
-    return loadedEditor(before, "start.");
+    return { linear: await loadedEditor(before, "start."), view };
   }
 
   /**
@@ -2599,7 +2600,7 @@ describe("linear：本文の無い保存の完了通知", () => {
     );
     await loadedEditor(0, "other.");
     act(() => useTabStore.setState({ isLinearMode: true }));
-    const linear = await openLinearScene();
+    const { linear, view: linearView } = await openLinearScene();
     const finishSave = async () => {
       await release();
       await act(async () => {
@@ -2607,7 +2608,7 @@ describe("linear：本文の無い保存の完了通知", () => {
       });
       expect(dbText()).toBe("start.[old]");
     };
-    return { linear, finishSave };
+    return { linear, linearView, finishSave };
   }
 
   const saveFailed = expect.stringContaining("自動保存に失敗しました");
@@ -2628,13 +2629,23 @@ describe("linear：本文の無い保存の完了通知", () => {
   }, 30_000);
 
   it("打った後に届けば版を進めず、保存は拒まれて知らせ、先の保存の文は残る", async () => {
-    const { linear, finishSave } = await openLinearWhileClosedPaneSaves();
+    const { linear, linearView, finishSave } =
+      await openLinearWhileClosedPaneSaves();
     await typeInSingle(linear, "[new]");
     await finishSave();
     expect(await linearSave()).toMatchObject({ baseVersion: 0, ok: false });
     expect(dbText()).toBe("start.[old]");
     expect(linear.getText()).toBe("start.[new]");
     expect(harness.toasts).toContainEqual(saveFailed);
+
+    // 画面を閉じても打った文は下書きに残り、全部の保存（アプリの終了など）は失敗する。
+    await act(async () => linearView.unmount());
+    expect(collectEditorRecoveryDrafts()).toContainEqual(
+      expect.objectContaining({ plainText: "start.[new]" }),
+    );
+    await act(async () => {
+      await expect(flushAllAutoSaves()).rejects.toThrow();
+    });
   }, 30_000);
 
   it("変換中に届けば本文を当てず、変換が終わってから当てる", async () => {
@@ -2663,7 +2674,7 @@ describe("linear：本文の無い保存の完了通知", () => {
     );
 
   it("保存の元の版が自分の版でない通知では、本文も版も変えない", async () => {
-    const linear = await openLinearScene();
+    const { linear } = await openLinearScene();
     announce(6, {
       baseVersion: 5,
       lineage: {},
@@ -2676,7 +2687,7 @@ describe("linear：本文の無い保存の完了通知", () => {
   }, 30_000);
 
   it("本文を変えない通知（読込み時の埋め戻し、改名）では版を進める", async () => {
-    const linear = await openLinearScene();
+    const { linear } = await openLinearScene();
     harness.rows[SCENE_ID]!.version = 1;
     announce(1);
     await typeInSingle(linear, "[new]");
