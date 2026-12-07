@@ -74,10 +74,13 @@ beforeEach(() => {
   useCursorSettingsStore.setState({ focusMode: false, zenMode: false });
   useEditorStore.setState({ editor: null } as never);
   useTabStore.setState({
+    tabs: [{ nodeId: "s1", contentType: "scene", isPreview: false }],
     activeTabId: "s1",
+    secondaryTabs: [],
     secondaryActiveTabId: null,
+    secondaryGroupOpen: false,
     activeGroupIndex: 0,
-  } as never);
+  });
   useCodexStore.setState({
     entries: [
       { id: "c1", name: "千早", type: "character" },
@@ -135,9 +138,13 @@ describe("SceneMetaChipRow の表示条件", () => {
   it("groupIndex 指定時: そのグループのアクティブタブがアクティブシーンのときだけ出る", () => {
     useTabStore.setState({
       activeTabId: "s1",
+      secondaryTabs: [
+        { nodeId: "other", contentType: "scene", isPreview: false },
+      ],
       secondaryActiveTabId: "other",
+      secondaryGroupOpen: true,
       activeGroupIndex: 0,
-    } as never);
+    });
     const { unmount } = render(<SceneMetaChipRow groupIndex={0} />);
     expect(screen.getByTestId("scene-meta-chip-row")).toBeTruthy();
     unmount();
@@ -146,12 +153,15 @@ describe("SceneMetaChipRow の表示条件", () => {
     expect(screen.queryByTestId("scene-meta-chip-row")).toBeNull();
   });
 
-  it("groupIndex 指定時: 同一シーンが両グループで開いているとフォーカス中のグループだけに出る", () => {
+  it("groupIndex 指定時: アクティブシーンを右で開くと右にだけ出る", () => {
     useTabStore.setState({
-      activeTabId: "s1",
+      tabs: [{ nodeId: "other", contentType: "scene", isPreview: false }],
+      activeTabId: "other",
+      secondaryTabs: [{ nodeId: "s1", contentType: "scene", isPreview: false }],
       secondaryActiveTabId: "s1",
+      secondaryGroupOpen: true,
       activeGroupIndex: 1,
-    } as never);
+    });
     const { unmount } = render(<SceneMetaChipRow groupIndex={0} />);
     expect(screen.queryByTestId("scene-meta-chip-row")).toBeNull();
     unmount();

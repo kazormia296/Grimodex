@@ -25,6 +25,7 @@ vi.mock("@/features/editor/tabStore", () => ({
     ),
     {
       getState: () => ({
+        tabs: [],
         openPinned: mockOpenPinned,
         openInSecondaryGroup: mockOpenInSecondaryGroup,
         openPreview: mockOpenPreview,
