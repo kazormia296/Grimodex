@@ -13,41 +13,51 @@
       "result": {
         "name": "search_events",
         "summary": "5 events found",
-        "tokensUsed": 342,
+        "tokensUsed": 546,
         "content": [
           {
             "eventId": "ev-war",
             "title": "魔術戦争",
             "kind": "generic",
-            "score": 0.91
+            "score": 0.91,
+            "precision": "exact",
+            "position": "before"
           },
           {
             "eventId": "ev-meet",
             "title": "老魔術師との出会い",
             "kind": "generic",
-            "score": 0.82
+            "score": 0.82,
+            "precision": "exact",
+            "position": "current"
           },
           {
             "eventId": "ev-death",
             "title": "老魔術師の死",
             "kind": "death",
-            "score": 0.7
+            "score": 0.7,
+            "precision": "exact",
+            "position": "after"
           },
           {
             "eventId": "ev-birth",
             "title": "アリアの誕生",
             "kind": "birth",
-            "score": 0.55
+            "score": 0.55,
+            "precision": "exact",
+            "position": "current"
           },
           {
             "eventId": "x-ev-1",
             "title": "他作品の出来事",
             "kind": "generic",
-            "score": 0.4
+            "score": 0.4,
+            "precision": "unknown",
+            "position": "unknown"
           }
         ]
       },
-      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4}]"
+      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91,\"precision\":\"exact\",\"position\":\"before\"},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82,\"precision\":\"exact\",\"position\":\"current\"},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7,\"precision\":\"exact\",\"position\":\"after\"},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55,\"precision\":\"exact\",\"position\":\"current\"},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4,\"precision\":\"unknown\",\"position\":\"unknown\"}]"
     },
     {
       "case": "canned: S3 では戦争が出る（恒久秘匿の死は出ない）",
@@ -61,41 +71,51 @@
       "result": {
         "name": "search_events",
         "summary": "5 events found",
-        "tokensUsed": 342,
+        "tokensUsed": 544,
         "content": [
           {
             "eventId": "ev-war",
             "title": "魔術戦争",
             "kind": "generic",
-            "score": 0.91
+            "score": 0.91,
+            "precision": "exact",
+            "position": "current"
           },
           {
             "eventId": "ev-meet",
             "title": "老魔術師との出会い",
             "kind": "generic",
-            "score": 0.82
+            "score": 0.82,
+            "precision": "exact",
+            "position": "after"
           },
           {
             "eventId": "ev-death",
             "title": "老魔術師の死",
             "kind": "death",
-            "score": 0.7
+            "score": 0.7,
+            "precision": "exact",
+            "position": "after"
           },
           {
             "eventId": "ev-birth",
             "title": "アリアの誕生",
             "kind": "birth",
-            "score": 0.55
+            "score": 0.55,
+            "precision": "exact",
+            "position": "before"
           },
           {
             "eventId": "x-ev-1",
             "title": "他作品の出来事",
             "kind": "generic",
-            "score": 0.4
+            "score": 0.4,
+            "precision": "unknown",
+            "position": "unknown"
           }
         ]
       },
-      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4}]"
+      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91,\"precision\":\"exact\",\"position\":\"current\"},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82,\"precision\":\"exact\",\"position\":\"after\"},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7,\"precision\":\"exact\",\"position\":\"after\"},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55,\"precision\":\"exact\",\"position\":\"before\"},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4,\"precision\":\"unknown\",\"position\":\"unknown\"}]"
     },
     {
       "case": "canned: 場面なしでも secret の出来事を返す",
@@ -108,41 +128,51 @@
       "result": {
         "name": "search_events",
         "summary": "5 events found",
-        "tokensUsed": 342,
+        "tokensUsed": 549,
         "content": [
           {
             "eventId": "ev-war",
             "title": "魔術戦争",
             "kind": "generic",
-            "score": 0.91
+            "score": 0.91,
+            "precision": "exact",
+            "position": "unknown"
           },
           {
             "eventId": "ev-meet",
             "title": "老魔術師との出会い",
             "kind": "generic",
-            "score": 0.82
+            "score": 0.82,
+            "precision": "exact",
+            "position": "unknown"
           },
           {
             "eventId": "ev-death",
             "title": "老魔術師の死",
             "kind": "death",
-            "score": 0.7
+            "score": 0.7,
+            "precision": "exact",
+            "position": "unknown"
           },
           {
             "eventId": "ev-birth",
             "title": "アリアの誕生",
             "kind": "birth",
-            "score": 0.55
+            "score": 0.55,
+            "precision": "exact",
+            "position": "unknown"
           },
           {
             "eventId": "x-ev-1",
             "title": "他作品の出来事",
             "kind": "generic",
-            "score": 0.4
+            "score": 0.4,
+            "precision": "unknown",
+            "position": "unknown"
           }
         ]
       },
-      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4}]"
+      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91,\"precision\":\"exact\",\"position\":\"unknown\"},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82,\"precision\":\"exact\",\"position\":\"unknown\"},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7,\"precision\":\"exact\",\"position\":\"unknown\"},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55,\"precision\":\"exact\",\"position\":\"unknown\"},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4,\"precision\":\"unknown\",\"position\":\"unknown\"}]"
     },
     {
       "case": "canned: limit=2 で slice",
@@ -157,23 +187,27 @@
       "result": {
         "name": "search_events",
         "summary": "2 events found",
-        "tokensUsed": 139,
+        "tokensUsed": 219,
         "content": [
           {
             "eventId": "ev-war",
             "title": "魔術戦争",
             "kind": "generic",
-            "score": 0.91
+            "score": 0.91,
+            "precision": "exact",
+            "position": "current"
           },
           {
             "eventId": "ev-meet",
             "title": "老魔術師との出会い",
             "kind": "generic",
-            "score": 0.82
+            "score": 0.82,
+            "precision": "exact",
+            "position": "after"
           }
         ]
       },
-      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82}]"
+      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91,\"precision\":\"exact\",\"position\":\"current\"},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82,\"precision\":\"exact\",\"position\":\"after\"}]"
     },
     {
       "case": "canned: limit が数でなければ 10",
@@ -188,41 +222,51 @@
       "result": {
         "name": "search_events",
         "summary": "5 events found",
-        "tokensUsed": 342,
+        "tokensUsed": 544,
         "content": [
           {
             "eventId": "ev-war",
             "title": "魔術戦争",
             "kind": "generic",
-            "score": 0.91
+            "score": 0.91,
+            "precision": "exact",
+            "position": "current"
           },
           {
             "eventId": "ev-meet",
             "title": "老魔術師との出会い",
             "kind": "generic",
-            "score": 0.82
+            "score": 0.82,
+            "precision": "exact",
+            "position": "after"
           },
           {
             "eventId": "ev-death",
             "title": "老魔術師の死",
             "kind": "death",
-            "score": 0.7
+            "score": 0.7,
+            "precision": "exact",
+            "position": "after"
           },
           {
             "eventId": "ev-birth",
             "title": "アリアの誕生",
             "kind": "birth",
-            "score": 0.55
+            "score": 0.55,
+            "precision": "exact",
+            "position": "before"
           },
           {
             "eventId": "x-ev-1",
             "title": "他作品の出来事",
             "kind": "generic",
-            "score": 0.4
+            "score": 0.4,
+            "precision": "unknown",
+            "position": "unknown"
           }
         ]
       },
-      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4}]"
+      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91,\"precision\":\"exact\",\"position\":\"current\"},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82,\"precision\":\"exact\",\"position\":\"after\"},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7,\"precision\":\"exact\",\"position\":\"after\"},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55,\"precision\":\"exact\",\"position\":\"before\"},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4,\"precision\":\"unknown\",\"position\":\"unknown\"}]"
     },
     {
       "case": "canned: dense が reject したら空配列に退避する",
@@ -270,41 +314,51 @@
       "result": {
         "name": "search_events",
         "summary": "5 events found",
-        "tokensUsed": 342,
+        "tokensUsed": 555,
         "content": [
           {
             "eventId": "ev-war",
             "title": "魔術戦争",
             "kind": "generic",
-            "score": 0.91
+            "score": 0.91,
+            "precision": "unknown",
+            "position": "unknown"
           },
           {
             "eventId": "ev-meet",
             "title": "老魔術師との出会い",
             "kind": "generic",
-            "score": 0.82
+            "score": 0.82,
+            "precision": "unknown",
+            "position": "unknown"
           },
           {
             "eventId": "ev-death",
             "title": "老魔術師の死",
             "kind": "death",
-            "score": 0.7
+            "score": 0.7,
+            "precision": "unknown",
+            "position": "unknown"
           },
           {
             "eventId": "ev-birth",
             "title": "アリアの誕生",
             "kind": "birth",
-            "score": 0.55
+            "score": 0.55,
+            "precision": "unknown",
+            "position": "unknown"
           },
           {
             "eventId": "x-ev-1",
             "title": "他作品の出来事",
             "kind": "generic",
-            "score": 0.4
+            "score": 0.4,
+            "precision": "exact",
+            "position": "current"
           }
         ]
       },
-      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4}]"
+      "contentJson": "[{\"eventId\":\"ev-war\",\"title\":\"魔術戦争\",\"kind\":\"generic\",\"score\":0.91,\"precision\":\"unknown\",\"position\":\"unknown\"},{\"eventId\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"kind\":\"generic\",\"score\":0.82,\"precision\":\"unknown\",\"position\":\"unknown\"},{\"eventId\":\"ev-death\",\"title\":\"老魔術師の死\",\"kind\":\"death\",\"score\":0.7,\"precision\":\"unknown\",\"position\":\"unknown\"},{\"eventId\":\"ev-birth\",\"title\":\"アリアの誕生\",\"kind\":\"birth\",\"score\":0.55,\"precision\":\"unknown\",\"position\":\"unknown\"},{\"eventId\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"kind\":\"generic\",\"score\":0.4,\"precision\":\"exact\",\"position\":\"current\"}]"
     },
     {
       "case": "no-project: 引数が有効でも No active project",

@@ -2,19 +2,29 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type {
   AgentRunInterruptedStatus,
+  AgentRunResumeBatch,
   AgentRunResumeResponses,
 } from "@/../electron/shared/agentRunResumeWire";
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
+import { MAX_UI_OPERATIONS_PER_TURN } from "@/features/chat/agent/uiOperationTools";
+import {
+  agentResumeBatch,
+  savedResumeToolCalls,
+  seedResumeToolCalls,
+} from "./__fixtures__/agentResumeBatch";
 
 const mocks = vi.hoisted(() => ({
   enabled: true,
   restricted: false,
+  irEnabled: false,
   load: vi.fn(),
   invoke: vi.fn(),
   send: vi.fn(),
   list: vi.fn(),
   add: vi.fn(),
+  mark: vi.fn(),
+  usage: vi.fn(),
   prepare: vi.fn(),
   tool: vi.fn(),
   summaries: vi.fn(),
@@ -62,7 +72,12 @@ vi.mock("@/features/project/api", async (original) => ({
   getProject: async () => ({ id: "project", title: "作品", language: "ja" }),
 }));
 vi.mock("@/features/ai-usage/recordAiUsage", () => ({
-  recordAiUsage: async () => {},
+  recordAiUsage: mocks.usage,
+}));
+vi.mock("@/features/chat/agent/chatAgentIrAvailability", () => ({
+  get CHAT_AGENT_IR_ENABLED() {
+    return mocks.irEnabled;
+  },
 }));
 vi.mock("@/features/chat/agent/toolExecutors", async (original) => ({
   ...(await original<typeof import("@/features/chat/agent/toolExecutors")>()),
@@ -147,6 +162,7 @@ let claim: () => unknown;
 let notify: (request: AgentRunNotifyRequest) => unknown;
 let interrupted: boolean;
 let checkpoint: typeof claimed.bundle | undefined;
+let interruptedStatus: AgentRunInterruptedStatus;
 
 const notificationRequests = () =>
   mocks.invoke.mock.calls
@@ -159,6 +175,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.enabled = true;
   mocks.restricted = false;
+  mocks.irEnabled = false;
   vi.doMock("./chatAgentResumeStoreActions", async (original) => {
     mocks.load();
     await mocks.beforeLoad();
@@ -170,6 +187,7 @@ beforeEach(() => {
     return claimed;
   };
   interrupted = true;
+  interruptedStatus = status;
   checkpoint = claimed.bundle;
   notify = (request) => {
     if (request.event === "closed") interrupted = true;
@@ -178,9 +196,11 @@ beforeEach(() => {
   };
   mocks.invoke.mockImplementation(async (command, request) => {
     if (command === "agent_run_interrupted_status")
-      return interrupted ? status : { status: "none" };
+      return interrupted ? interruptedStatus : { status: "none" };
     if (command === "agent_run_resume") return claim();
     if (command === "agent_run_notify") return notify(request);
+    if (command === "chat_message_metadata_record")
+      return mocks.mark(request.payload);
     if (
       command === "agent_run_interrupted_content" &&
       interrupted &&
@@ -211,7 +231,9 @@ beforeEach(() => {
         throw new Error("時刻の競合");
       if (
         role === "assistant" &&
-        (!options.replaceReservedAssistant || existing.content)
+        (!options.replaceReservedAssistant ||
+          ((existing.content || existing.metadata) &&
+            !options.replacePartialAssistant))
       )
         throw new Error("確定済みの競合");
       Object.assign(existing, saved);
@@ -219,6 +241,21 @@ beforeEach(() => {
       db.push(saved);
     }
     return saved;
+  });
+  mocks.mark.mockReset().mockImplementation(async ({ messageId, kind }) => {
+    const existing = db.find((message) => message.id === messageId);
+    const metadata = JSON.parse(existing?.metadata ?? "{}");
+    if (!existing) throw new Error("missing assistant row");
+    if (kind === "beginResume" && metadata.stop_reason === "approval_timeout") {
+      delete metadata.stop_reason;
+      metadata.resuming = true;
+    } else if (kind === "clearResuming" && metadata.resuming) {
+      delete metadata.resuming;
+    } else {
+      throw new Error("resume marker no longer applies");
+    }
+    existing.metadata = JSON.stringify(metadata);
+    return { updated: 1 };
   });
   mocks.send.mockResolvedValue(reply);
   mocks.summaries.mockResolvedValue([{ summary: "後の発言を含む要約" }]);
@@ -249,7 +286,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
-  vi.doUnmock("./chatAgentResumeStoreActions");
   vi.unstubAllGlobals();
 });
 
@@ -322,7 +358,7 @@ async function setup() {
     const store = useAgentRunInterruptionStore.getState();
     expect(
       store.selection && store.byConversation.get(store.selection.key),
-    ).toEqual(status);
+    ).toEqual(interruptedStatus);
   });
   const store = useAgentRunInterruptionStore.getState();
   const selection = store.selection!;
@@ -332,7 +368,9 @@ async function setup() {
     runtime,
     prepareChatTurn,
     resume: () =>
-      useAgentRunInterruptionStore.getState().resume(selection, status),
+      useAgentRunInterruptionStore
+        .getState()
+        .resume(selection, interruptedStatus),
     discard: () =>
       useAgentRunInterruptionStore.getState().retrySave(selection, status),
     interruptedStatus: () =>
@@ -398,6 +436,7 @@ it("ACK の成功まで文脈も送信も待ち、起点と経路を固定して
     model: "claude-test",
     operationId: request.operationId,
   });
+  expect(ipc).not.toHaveProperty("fixedTexts");
   expect(mocks.send).toHaveBeenCalledOnce();
   expect(mocks.send.mock.calls[0]?.[0]).toEqual([
     { role: "system", content: "文脈" },
@@ -860,3 +899,530 @@ it("作者 Stop は受け取った途中の応答を元の assistant 行に残�
     metadata: expect.stringContaining('"stopped":true'),
   });
 });
+
+const approvalTimeoutMark = '{"stopped":true,"stop_reason":"approval_timeout"}';
+const resumingMark = '{"stopped":true,"resuming":true}';
+const storedReply = () => db.find(({ id }) => id === assistant.id)!;
+const approvalTimeoutWithTools = JSON.stringify({
+  ...JSON.parse(approvalTimeoutMark),
+  tool_calls: savedResumeToolCalls,
+});
+const carriedToolCalls = savedResumeToolCalls.map((record, index) => ({
+  ...record,
+  resultSummary: `固定結果 ${index}`,
+}));
+
+function claimBatch(
+  batch: AgentRunResumeBatch = agentResumeBatch(),
+  metadata = approvalTimeoutMark,
+  content = "保存済みの本文",
+) {
+  interruptedStatus = { ...status, resumeKind: "batch_resume" };
+  claim = () => ({ ...claimed, bundle: { ...claimed.bundle, batch } });
+  Object.assign(storedReply(), { content, metadata });
+}
+
+it("batch の再開は、固定の結果の文 5 つを claim に載せる", async () => {
+  claimBatch();
+  const { resume } = await setup();
+  await resume!();
+
+  const ipc = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "agent_run_resume",
+  )?.[1] as { fixedTexts?: Record<string, string> } | undefined;
+  expect(Object.keys(ipc?.fixedTexts ?? {})).toEqual([
+    "alreadyExecuted",
+    "executionFailed",
+    "rejected",
+    "notExecuted",
+    "staleResult",
+  ]);
+  for (const text of Object.values(ipc?.fixedTexts ?? {}))
+    expect(text).not.toMatch(/^$|^chat\./);
+});
+
+it.each(["before_response", "batch_resume"] as const)(
+  "%s と batch の有無が食い違うと中断する",
+  async (resumeKind) => {
+    if (resumeKind === "before_response") {
+      claim = () => ({
+        ...claimed,
+        bundle: { ...claimed.bundle, batch: agentResumeBatch() },
+      });
+    } else {
+      interruptedStatus = { ...status, resumeKind };
+    }
+    const { resume } = await setup();
+    await resume!();
+    expect(notificationRequests().at(-1)).toMatchObject({
+      event: "closed",
+      word: "abandoned",
+    });
+    expect(mocks.prepare).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.mark).not.toHaveBeenCalled();
+    expect(mocks.add).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["stored", "displayed"])(
+  "batch 再開でも完全保存済みの %s 行があれば中断する",
+  async (where) => {
+    claimBatch();
+    const complete = { ...storedReply(), metadata: '{"tool_calls":[]}' };
+    if (where === "stored") Object.assign(storedReply(), complete);
+    const { chat, resume } = await setup();
+    if (where === "displayed") chat.setState({ messages: [complete] });
+    await resume!();
+    expect(notificationRequests().at(-1)).toMatchObject({
+      event: "closed",
+      word: "abandoned",
+    });
+    expect(mocks.mark).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.add).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["拒否", "更新なし"])(
+  "beginResume が %s なら準備・実行・保存をせず中断する",
+  async (failure) => {
+    claimBatch();
+    if (failure === "拒否")
+      mocks.mark.mockRejectedValueOnce(new Error(failure));
+    else mocks.mark.mockResolvedValueOnce({ updated: 0 });
+    const { resume } = await setup();
+    await resume!();
+    expect(mocks.mark).toHaveBeenCalledExactlyOnceWith({
+      expectedWorkspacePath: "/workspace",
+      projectId: "project",
+      sessionId: "session",
+      messageId: assistant.id,
+      kind: "beginResume",
+    });
+    expect(notificationRequests().at(-1)).toMatchObject({
+      event: "closed",
+      word: "abandoned",
+    });
+    expect(mocks.prepare).not.toHaveBeenCalled();
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.tool).not.toHaveBeenCalled();
+    expect(mocks.add).not.toHaveBeenCalled();
+    expect(storedReply().metadata).toBe(approvalTimeoutMark);
+  },
+);
+
+it("保存済みの結果を再実行せず、本文・tool summary・使用量を一度だけ確定する", async () => {
+  const batch = seedResumeToolCalls(agentResumeBatch());
+  batch.counters.research.callCount = 4;
+  batch.counters.uiOperations.attempts = MAX_UI_OPERATIONS_PER_TURN;
+  batch.counters.ir = { calls: 3, chars: 40 };
+  const turn = batch.turns[0]!;
+  turn.toolUses.push(
+    { name: "search_codex", id: "fixed", input: {} },
+    { name: "list_chapters", id: "pending", input: {} },
+    { name: "run_research", id: "research", input: { task: "調査" } },
+    { name: "run_app_command", id: "ui", input: {} },
+  );
+  turn.results.push({
+    toolUseId: "fixed",
+    content: "固定結果",
+    summary: "固定結果の要約",
+    isError: true,
+    tokensUsed: 2,
+  });
+  claimBatch(batch, approvalTimeoutWithTools);
+  mocks.irEnabled = true;
+  const { chat, resume } = await setup();
+  chat.setState({ messages: [{ ...storedReply() }] });
+  mocks.send.mockImplementationOnce(async () => {
+    expect(chat.getState().messages).toContainEqual(
+      expect.objectContaining({ id: assistant.id, content: "保存済みの本文" }),
+    );
+    expect(JSON.parse(storedReply().metadata!)).toEqual({
+      stopped: true,
+      resuming: true,
+      tool_calls: savedResumeToolCalls,
+    });
+    return { ...reply, inputTokens: 5, outputTokens: 3, cost: 0.125 };
+  });
+  await resume!();
+  expect(mocks.mark).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ kind: "beginResume" }),
+  );
+  expect(mocks.mark).toHaveBeenCalledBefore(mocks.prepare);
+  expect(mocks.tool).toHaveBeenCalledExactlyOnceWith(
+    "list_chapters",
+    "pending",
+    {},
+    undefined,
+    expect.objectContaining({
+      ir: expect.objectContaining({
+        counter: { calls: 3, chars: 40 },
+        tokenCap: 250,
+      }),
+    }),
+  );
+  expect(mocks.send).toHaveBeenCalledOnce();
+  const [messages] = mocks.send.mock.calls[0]!;
+  expect(messages).toContainEqual(
+    expect.objectContaining({ role: "assistant", content: turn.text }),
+  );
+  expect(messages).not.toContainEqual(
+    expect.objectContaining({ content: "保存済みの本文" }),
+  );
+  expect(messages).toContainEqual({
+    role: "tool_result",
+    toolUseId: "fixed",
+    content: "固定結果",
+    isError: true,
+  });
+  expect(messages).toContainEqual(
+    expect.objectContaining({
+      toolUseId: "research",
+      content: expect.stringContaining("Research sub-agent limit reached"),
+    }),
+  );
+  expect(messages).toContainEqual(
+    expect.objectContaining({
+      toolUseId: "ui",
+      content: expect.stringContaining("UI operation limit reached"),
+    }),
+  );
+  const content = "保存済みの本文\n\n続き";
+  expect(storedReply().content).toBe(content);
+  expect(chat.getState().messages).toContainEqual(
+    expect.objectContaining({ id: assistant.id, content }),
+  );
+  expect(JSON.parse(storedReply().metadata!)).toMatchObject({
+    tool_calls: [
+      ...carriedToolCalls,
+      expect.objectContaining({
+        name: "search_codex",
+        resultSummary: "固定結果の要約",
+      }),
+      expect.objectContaining({
+        name: "list_chapters",
+        resultSummary: "作成済み",
+      }),
+      expect.objectContaining({ name: "run_research" }),
+      expect.objectContaining({ name: "run_app_command" }),
+    ],
+  });
+  expect(JSON.parse(storedReply().metadata!)).not.toHaveProperty("resuming");
+  expect(
+    mocks.add.mock.calls.filter(([, role]) => role === "assistant"),
+  ).toEqual([
+    [
+      "session",
+      "assistant",
+      content,
+      expect.objectContaining({
+        replaceReservedAssistant: true,
+        replacePartialAssistant: true,
+      }),
+    ],
+  ]);
+  expect(mocks.usage).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      surface: "agent",
+      tokensIn: 25,
+      tokensOut: 13,
+      costUsd: 0.375,
+    }),
+  );
+  expect(events()).toEqual(["resume_ack", "finalizing", "finalized"]);
+});
+
+it.each(["author_stop", "provider_error"])(
+  "%s の確定に引き継いだ道具と今回の道具を一度ずつ残す",
+  async (word) => {
+    const batch = seedResumeToolCalls(agentResumeBatch());
+    batch.turns.push({
+      executionId: "pending-execution",
+      text: "",
+      thinkingBlocks: [],
+      results: [],
+      toolUses: [{ id: "new", name: "list_chapters", input: {} }],
+    });
+    claimBatch(batch, approvalTimeoutWithTools, "");
+    batch.turns[0]!.text = "";
+    const { chat, actions, resume } = await setup();
+    const visibleMetadata = () =>
+      JSON.parse(
+        chat.getState().messages.find(({ id }) => id === assistant.id)!
+          .metadata!,
+      );
+    mocks.tool.mockImplementationOnce(async (name, toolCallId) => {
+      expect(visibleMetadata()).toEqual({ tool_calls: carriedToolCalls });
+      return {
+        name,
+        toolCallId,
+        content: null,
+        summary: "今回の結果",
+        tokensUsed: 1,
+      };
+    });
+    const tool_calls = [
+      ...carriedToolCalls,
+      {
+        name: "list_chapters",
+        params: {},
+        resultSummary: "今回の結果",
+        tokensUsed: 1,
+      },
+    ];
+    mocks.send.mockImplementationOnce(async () => {
+      expect(visibleMetadata()).toEqual({ tool_calls });
+      if (word === "author_stop") actions.stopGeneration();
+      throw new Error("provider down");
+    });
+    await resume!();
+    expect(mocks.tool).toHaveBeenCalledOnce();
+    const metadata = JSON.parse(storedReply().metadata!);
+    expect(metadata).toEqual(
+      word === "author_stop"
+        ? { tool_calls, stopped: true }
+        : { tool_calls, runtime_error: "provider down" },
+    );
+    expect(
+      notificationRequests().find(
+        (request) => "word" in request && request.word === word,
+      ),
+    ).toBeDefined();
+  },
+);
+
+it("本文も道具の記録もない満了行は、作者 Stop の確定で印が残らない", async () => {
+  const batch = agentResumeBatch();
+  Object.assign(batch.turns[0]!, {
+    text: "",
+    toolUses: [{ id: "pending", name: "list_chapters", input: {} }],
+  });
+  claimBatch(batch, approvalTimeoutMark, "");
+  const { actions, resume } = await setup();
+  mocks.tool.mockImplementationOnce(async (name, toolCallId) => {
+    actions.stopGeneration();
+    return { name, toolCallId, content: null, summary: "結果", tokensUsed: 0 };
+  });
+  await resume!();
+  expect(events()).toEqual(["resume_ack", "finalizing", "finalized"]);
+  expect(storedReply().content).toBe("");
+  expect(JSON.parse(storedReply().metadata!)).toEqual({
+    tool_calls: [],
+    stopped: true,
+    cost: 0.25,
+  });
+});
+
+it.each(["completed", "provider_error"])(
+  "元の行も本文もない %s の保存に batch の記録が入る",
+  async (word) => {
+    const batch = seedResumeToolCalls(
+      agentResumeBatch({ phase: "awaiting_response" }),
+    );
+    batch.turns[0]!.text = "";
+    claimBatch(batch);
+    db = db.filter(({ id }) => id !== assistant.id);
+    const { chat, resume } = await setup();
+    chat.setState({ messages: [] });
+    if (word === "provider_error")
+      mocks.send.mockRejectedValueOnce(new Error("provider down"));
+    else
+      mocks.send.mockResolvedValueOnce({ blocks: [], stopReason: "end_turn" });
+    await resume!();
+    expect(mocks.mark).not.toHaveBeenCalled();
+    expect(storedReply().content).toBe("");
+    expect(JSON.parse(storedReply().metadata!).tool_calls).toEqual([
+      {
+        name: "run_app_command",
+        params: savedResumeToolCalls[0]!.params,
+        resultSummary: "固定結果 0",
+        tokensUsed: 2,
+      },
+      {
+        name: "propose_setting_change",
+        params: savedResumeToolCalls[1]!.params,
+        resultSummary: "固定結果 1",
+        tokensUsed: 3,
+      },
+    ]);
+    expect(
+      notificationRequests().find(
+        (request) => "word" in request && request.word === word,
+      ),
+    ).toBeDefined();
+  },
+);
+
+it.each(["", "保存済みの本文"])(
+  "provider_error で本文 %j を保持し再開印を残さない",
+  async (content) => {
+    claimBatch(
+      agentResumeBatch({ phase: "awaiting_response", turns: [] }),
+      resumingMark,
+      content,
+    );
+    const { chat, resume } = await setup();
+    mocks.send.mockRejectedValueOnce(new Error("provider down"));
+    await resume!();
+    expect(notificationRequests().at(-1)).toMatchObject({
+      event: "closed",
+      word: "provider_error",
+    });
+    expect(mocks.mark).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ kind: "clearResuming" }),
+    );
+    const closedAt = mocks.invoke.mock.calls.findIndex(
+      ([, request]) => request.event === "closed",
+    );
+    expect(mocks.invoke.mock.invocationCallOrder[closedAt]).toBeLessThan(
+      mocks.mark.mock.invocationCallOrder[0]!,
+    );
+    const stored = storedReply();
+    expect(stored.content).toBe(content);
+    expect(JSON.parse(stored.metadata!)).not.toHaveProperty("resuming");
+    if (content)
+      expect(JSON.parse(stored.metadata!)).toMatchObject({
+        runtime_error: "provider down",
+      });
+    expect(chat.getState().messages).toContainEqual(stored);
+  },
+);
+
+it("abandoned では失敗として確定せず再開印を両方の行に残す", async () => {
+  claimBatch(agentResumeBatch({ phase: "awaiting_response" }));
+  const { chat, resume } = await setup();
+  const { AgentRunCancelledBeforeTransport } =
+    await import("./agentRunTerminalWord");
+  mocks.send.mockRejectedValueOnce(new AgentRunCancelledBeforeTransport());
+  await resume!();
+  expect(notificationRequests().at(-1)).toMatchObject({
+    event: "closed",
+    word: "abandoned",
+  });
+  expect(mocks.mark).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ kind: "beginResume" }),
+  );
+  expect(mocks.add).not.toHaveBeenCalled();
+  expect(storedReply().metadata).toBe(resumingMark);
+  expect(chat.getState().messages).toContainEqual(storedReply());
+});
+
+it("batch 再開の中断時は画面にだけ残っていた行を DB に合わせる", async () => {
+  claimBatch(agentResumeBatch({ phase: "awaiting_response" }));
+  const liveReply = storedReply();
+  db = db.filter(({ id }) => id !== assistant.id);
+  const { chat, resume } = await setup();
+  chat.setState({
+    messages: [row(user.id, "user", user.createdAt, user.content), liveReply],
+  });
+  const { AgentRunCancelledBeforeTransport } =
+    await import("./agentRunTerminalWord");
+  mocks.send.mockRejectedValueOnce(new AgentRunCancelledBeforeTransport());
+  await resume!();
+  expect(notificationRequests().at(-1)).toMatchObject({
+    event: "closed",
+    word: "abandoned",
+  });
+  expect(mocks.mark).not.toHaveBeenCalled();
+  expect(chat.getState().messages).toEqual([]);
+});
+
+it("空の部分保存行を再開して作者が Stop すると、batch の本文を残す", async () => {
+  const batch = agentResumeBatch({ phase: "awaiting_response" });
+  claimBatch(batch, resumingMark, "");
+  const { actions, chat, resume } = await setup();
+  const provider = deferred<typeof reply>();
+  mocks.send.mockReturnValueOnce(provider.promise);
+  const task = resume!();
+  await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+  expect(
+    chat.getState().messages.find(({ id }) => id === assistant.id)?.content,
+  ).toBe(batch.turns[0]!.text);
+  actions.stopGeneration();
+  provider.resolve(reply);
+  await task;
+  expect(notificationRequests().at(-2)).toMatchObject({
+    event: "finalizing",
+    word: "author_stop",
+  });
+  expect(storedReply().content).toBe(batch.turns[0]!.text);
+  expect(JSON.parse(storedReply().metadata!)).toEqual({
+    tool_calls: [],
+    stopped: true,
+    cost: batch.counters.cost,
+  });
+  expect(mocks.mark).not.toHaveBeenCalled();
+});
+
+it.each(["参照なし", "解除成功", "解除失敗", "書き込み不可"])(
+  "破棄時の再開印の後始末: %s",
+  async (mode) => {
+    const { preserveInterruptedRun } = await import("./agentRunPreservation");
+    const request = {
+      expectedWorkspacePath: "/workspace",
+      projectId: "project",
+      chatSessionId: "session",
+    };
+    const run = {
+      ...status,
+      phase: "not_resumable",
+      resumable: false,
+      resumeKind: null,
+      contentAvailable: false,
+    } as const;
+    const refresh = vi.fn(async () => "none" as const);
+    let closed = false;
+    Object.assign(storedReply(), { content: "本文", metadata: resumingMark });
+    if (mode === "解除失敗")
+      mocks.mark.mockRejectedValueOnce(new Error("not applicable"));
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === "agent_run_interrupted_status") return run;
+      if (command === "agent_run_interrupted_content")
+        return {
+          status: "found",
+          scope: "none",
+          next: "discard",
+          userMessage: null,
+          assistantMessage: mode === "参照なし" ? null : assistant,
+        };
+      if (command === "agent_run_close_after_preserve") {
+        expect(mocks.list).not.toHaveBeenCalled();
+        closed = true;
+        return { status: "discarded" };
+      }
+      if (command === "chat_message_metadata_record") {
+        expect(closed).toBe(true);
+        expect(mocks.list).not.toHaveBeenCalled();
+        expect(refresh).not.toHaveBeenCalled();
+        return mocks.mark(args.payload);
+      }
+      throw new Error(command);
+    });
+    await expect(
+      preserveInterruptedRun({
+        request,
+        run,
+        confirmed: false,
+        canWrite: () => !closed || mode !== "書き込み不可",
+        canConfirmSavedUser: () => true,
+        refresh,
+        showMessages: vi.fn(),
+      }),
+    ).resolves.toBe(true);
+    if (mode === "参照なし" || mode === "書き込み不可")
+      expect(mocks.mark).not.toHaveBeenCalled();
+    else
+      expect(mocks.mark).toHaveBeenCalledExactlyOnceWith({
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        sessionId: "session",
+        messageId: assistant.id,
+        kind: "clearResuming",
+      });
+    expect(JSON.parse(storedReply().metadata!).resuming).toBe(
+      mode === "解除成功" ? undefined : true,
+    );
+  },
+);
