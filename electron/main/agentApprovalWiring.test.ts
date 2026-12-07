@@ -55,6 +55,7 @@ function fixture() {
   const runs = {
     begin: vi.fn<AgentApprovalRuns["begin"]>().mockResolvedValue(refused),
     closedState: vi.fn<AgentApprovalRuns["closedState"]>(),
+    isUnsettled: vi.fn<AgentApprovalRuns["isUnsettled"]>(() => false),
   };
   const waits = {
     get: vi.fn<(id: string) => AgentApprovalWaitEntry | undefined>(() => entry),
@@ -96,13 +97,13 @@ describe("approval IPC wiring", () => {
     },
   );
 
-  it("returns unknown when the wait is absent or its resolver throws", () => {
+  it("returns unknown when the wait is absent and lets a resolver failure out", () => {
     const { entry, waits, wiring } = fixture();
     waits.get.mockReturnValueOnce(undefined);
     expect(wiring.answer(answer)).toBe("unknown");
     expect(entry.resolve).not.toHaveBeenCalled();
     entry.resolve.mockImplementationOnce(fail);
-    expect(wiring.answer(answer)).toBe("unknown");
+    expect(() => wiring.answer(answer)).toThrow("approval test failure");
   });
 
   it("returns the waiting card before reading closed state", () => {
@@ -157,14 +158,109 @@ describe("approval IPC wiring", () => {
     expect(waits.get).not.toHaveBeenCalled();
   });
 
-  it("returns unavailable when the waiting or closed-state lookup throws", () => {
+  it("lets a failed waiting or closed-state lookup out", () => {
     const { entry, runs, wiring } = fixture();
     entry.getAwaiting.mockImplementationOnce(fail).mockReturnValueOnce(null);
-    expect(wiring.get(owner)).toEqual(unavailable);
+    expect(() => wiring.get(owner)).toThrow("approval test failure");
     expect(runs.closedState).not.toHaveBeenCalled();
     runs.closedState.mockImplementationOnce(fail);
-    expect(wiring.get(owner)).toEqual(unavailable);
+    expect(() => wiring.get(owner)).toThrow("approval test failure");
   });
+
+  // 実の runs で、begin の結果が出る前と後の答えを確かめる。
+  async function openedApproval() {
+    const runs = createAgentApprovalRuns({ onChanged: vi.fn() });
+    const { entry, waits } = fixture();
+    const wiring = createAgentApprovalIpcWiring({ runs, waits });
+    const run = {
+      senderId: owner.senderId,
+      operationId: "op",
+      projectId: owner.projectId,
+    };
+    let resolve!: (
+      value: Awaited<ReturnType<AgentApprovalRuns["begin"]>>,
+    ) => void;
+    let reject!: (error: Error) => void;
+    const opened = new Promise<Awaited<ReturnType<AgentApprovalRuns["begin"]>>>(
+      (ok, ng) => {
+        resolve = ok;
+        reject = ng;
+      },
+    );
+    expect(runs.hold(run, call, () => opened)).toBe(true);
+    const done = runs.begin({ ...call, senderId: owner.senderId });
+    runs.opened({
+      ...call,
+      senderId: owner.senderId,
+      interactionId: scope.interactionId,
+    });
+    // 回答を受けた後は、回答待ちのカードは返らない。
+    entry.getAwaiting.mockReturnValue(null);
+    return { runs, run, wiring, resolve, reject, done };
+  }
+
+  it("throws only to the owner while the opened approval has no result yet", async () => {
+    const { wiring, resolve, done } = await openedApproval();
+    expect(() => wiring.get(owner)).toThrow("AGENT_APPROVAL_RESULT_PENDING");
+    for (const other of [
+      { senderId: 43 },
+      { projectId: "other-project" },
+      { interactionId: "other-interaction" },
+    ]) {
+      expect(wiring.get({ ...owner, ...other })).toEqual(unavailable);
+    }
+    resolve({ kind: "rejected" });
+    await done;
+    expect(wiring.get(owner)).toEqual({
+      kind: "closed",
+      interactionId: scope.interactionId,
+      state: "rejected",
+    });
+  });
+
+  it.each([
+    [
+      "refused",
+      (x: Awaited<ReturnType<typeof openedApproval>>) => x.resolve(refused),
+      unavailable,
+    ],
+    [
+      "failed open",
+      (x: Awaited<ReturnType<typeof openedApproval>>) =>
+        x.reject(new Error("open failed")),
+      unavailable,
+    ],
+    [
+      "aborted without a close reason",
+      (x: Awaited<ReturnType<typeof openedApproval>>) =>
+        x.resolve({ kind: "aborted" }),
+      unavailable,
+    ],
+    [
+      "stopped",
+      (x: Awaited<ReturnType<typeof openedApproval>>) => {
+        x.runs.close(x.run, "stopped");
+        // 止めた直後も、結果が決まるまでは同じ扱い。
+        expect(() => x.wiring.get(owner)).toThrow(
+          "AGENT_APPROVAL_RESULT_PENDING",
+        );
+        x.resolve({ kind: "aborted" });
+      },
+      {
+        kind: "closed",
+        interactionId: scope.interactionId,
+        state: "cancelled",
+      },
+    ],
+  ] as const)(
+    "stops throwing once the open ends (%s)",
+    async (_name, end, expected) => {
+      const approval = await openedApproval();
+      end(approval);
+      await approval.done;
+      expect(approval.wiring.get(owner)).toEqual(expected);
+    },
+  );
 });
 
 describe("approval change notifications", () => {
