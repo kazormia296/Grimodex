@@ -22,7 +22,7 @@ vi.mock("@/features/chat/agent/toolExecutorsLazy", async (importOriginal) => ({
   executeTool: mocked.executeTool,
   executeReadOnlyTool: mocked.executeReadOnlyTool,
 }));
-vi.mock("@/features/chat/agent/agentRunNotifyAvailability", () => ({
+vi.mock("./agentRunNotifyAvailability", () => ({
   get AGENT_RUN_NOTIFY_ENABLED() {
     return false;
   },
