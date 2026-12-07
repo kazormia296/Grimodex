@@ -285,6 +285,20 @@ describe("AgentApprovalHost の内部通信の失敗", () => {
     expect(screen.getByText(`${K}.approved`)).toBeTruthy();
   });
 
+  it("offers a retry when a later read fails while the confirming read hangs", async () => {
+    const main = installMain();
+    await mount();
+    main.held = gate().closed;
+    main.replyLost = true;
+    await press(`${K}.approve`);
+
+    main.held = null;
+    main.getDown = true;
+    await advance(EXPIRES_IN_MS + 2_000);
+    expect(screen.getByRole("alert")).toHaveTextContent(`${K}.loadFailed`);
+    expect(button("common.retry")).not.toBeNull();
+  });
+
   it("keeps an outcome that a notice showed before the answer failed", async () => {
     const main = installMain();
     await mount();
