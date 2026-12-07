@@ -14,6 +14,7 @@ import {
 } from "@/../electron/shared/readDomain/features/chronicle/chronicleProvisionalDate";
 import type { SceneChronicle } from "@/../electron/shared/readDomain/features/chronicle/resolveSceneAnchor";
 import {
+  chronicleSceneMarker,
   classifyEventRelation,
   compareChronicleEvents,
   relationOfSpans,
@@ -1340,5 +1341,93 @@ describe("仮の日時の単体の境界", () => {
     const snapshot = JSON.stringify(events);
     provisionalEventDates(events, []);
     expect(JSON.stringify(events)).toBe(snapshot);
+  });
+});
+
+// CPL/1 の W1〜W4 と問 146。印（position）と日時の前後（relation）は別の値。
+describe("位置の印（基準の場面から見た印と、日時の前後）", () => {
+  const onDay = (source: ChronicleAnchor["source"]) => ({
+    source,
+    startTime: 10,
+    startMinute: null,
+    startGranularity: "day",
+  });
+  const events = [
+    row({ id: "past", startTime: 5, startGranularity: "day" }),
+    row({ id: "same", startTime: 10, startGranularity: "day" }),
+    row({ id: "future", startTime: 20, startGranularity: "day" }),
+    row({ id: "undated" }),
+  ];
+  const marks = (args: {
+    sceneId: string | null;
+    linked: readonly string[];
+    anchor: Parameters<typeof chronicleSceneMarker>[0]["anchor"];
+  }) => {
+    const markOf = chronicleSceneMarker({
+      sceneId: args.sceneId,
+      sceneEvents: args.linked.map((eventId) => ({ sceneId: "s1", eventId })),
+      anchor: args.anchor,
+      calendar: PLAIN,
+    });
+    return events.map((event) => {
+      const { position, relation } = markOf(event);
+      return [event.id, position, relation];
+    });
+  };
+
+  it("結び付いていない出来事の印は、日時の前後と同じ", () => {
+    expect(
+      marks({ sceneId: "s1", linked: [], anchor: onDay("scene") }),
+    ).toEqual([
+      ["past", "before", "before"],
+      ["same", "concurrent", "concurrent"],
+      ["future", "after", "after"],
+      ["undated", "unknown", "unknown"],
+    ]);
+  });
+
+  it("結び付いた出来事は、日時が先でも無くても current。日時の前後は残る", () => {
+    expect(
+      marks({
+        sceneId: "s1",
+        linked: ["past", "future", "undated"],
+        anchor: onDay("scene"),
+      }),
+    ).toEqual([
+      ["past", "current", "before"],
+      ["same", "concurrent", "concurrent"],
+      ["future", "current", "after"],
+      ["undated", "current", "unknown"],
+    ]);
+  });
+
+  it("現在地が決まらなくても、結び付いた出来事は current で、ほかは不明", () => {
+    for (const anchor of [onDay("none"), null]) {
+      expect(marks({ sceneId: "s1", linked: ["future"], anchor })).toEqual([
+        ["past", "unknown", "unknown"],
+        ["same", "unknown", "unknown"],
+        ["future", "current", "unknown"],
+        ["undated", "unknown", "unknown"],
+      ]);
+    }
+  });
+
+  it("借りた現在地では、重なる出来事は before（K2a）", () => {
+    expect(
+      marks({ sceneId: "s1", linked: [], anchor: onDay("proxy") }),
+    ).toEqual([
+      ["past", "before", "before"],
+      ["same", "before", "before"],
+      ["future", "after", "after"],
+      ["undated", "unknown", "unknown"],
+    ]);
+  });
+
+  it("ほかの場面への結び付きと、基準の場面が無いときは、current にしない", () => {
+    for (const sceneId of ["s2", null]) {
+      expect(
+        marks({ sceneId, linked: ["future"], anchor: onDay("scene") })[2],
+      ).toEqual(["future", "after", "after"]);
+    }
   });
 });

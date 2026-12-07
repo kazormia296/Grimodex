@@ -41,6 +41,10 @@ import type { TurnToolProtocol } from "@/features/ai-context/finalizeTurnPayload
 import type { AiProvider } from "./types";
 import { getCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { isRetryCompatibleMetadata } from "./chatMessageRetryCompat";
+import {
+  assistantContentConditions,
+  type AssistantReservationOptions,
+} from "./chatAssistantConflict";
 import { pendingCompletedTurnPersistence } from "@/application/chat/pendingCompletedTurnPersistence";
 import type { AiAuditTransportContext } from "@/features/ai-audit/transportContext";
 import type { SingleShotAuditContext } from "./singleShotTransport";
@@ -509,7 +513,7 @@ export async function addMessage(
   sessionId: string,
   role: MessageRole,
   content: string,
-  extra?: {
+  extra?: AssistantReservationOptions & {
     id?: string;
     model?: string;
     tokensIn?: number;
@@ -520,10 +524,6 @@ export async function addMessage(
     createdAt?: string;
     /** 保存を再試行するときは、先に予約したタイムラプスの記録を二重に取らない。 */
     recordTimelapse?: boolean;
-    /** 同じ会話の未確定の出典行（空の本文、metadata なし）だけ更新する。 */
-    replaceReservedAssistant?: boolean;
-    /** 再開の起点の時刻が一致するときだけ空の出典行を更新する。 */
-    requireReservedAssistantCreatedAt?: boolean;
   },
 ): Promise<ChatMessage> {
   const id = extra?.id ?? crypto.randomUUID();
@@ -556,9 +556,9 @@ export async function addMessage(
           setWhere: and(
             eq(chatMessages.sessionId, sessionId),
             eq(chatMessages.role, "assistant"),
-            eq(chatMessages.content, ""),
-            isNull(chatMessages.metadata),
-            extra.requireReservedAssistantCreatedAt
+            ...assistantContentConditions(extra.replacePartialAssistant),
+            extra.requireReservedAssistantCreatedAt ||
+              extra.replacePartialAssistant
               ? eq(chatMessages.createdAt, values.createdAt)
               : undefined,
           ),

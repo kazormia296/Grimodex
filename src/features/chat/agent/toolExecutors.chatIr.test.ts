@@ -68,6 +68,10 @@ vi.mock("../contextBuilder", () => ({
   countTokens: (s: string) => (s ? s.length : 0),
 }));
 vi.mock("@/db/client", () => ({ db: {} }));
+vi.mock("@/features/chronicle/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/chronicle/api")>()),
+  getProjectCalendar: async () => null,
+}));
 vi.mock("@/features/tree/api", () => ({ loadSceneContent: vi.fn() }));
 vi.mock("@/features/codex/prosemirrorTextExtractor", () => ({
   extractPlainText: vi.fn(),
@@ -148,6 +152,10 @@ function answer(
 
 function hit(eventId: string, title = `title ${eventId}`) {
   return { eventId, title, kind: "event", score: 0.9 };
+}
+
+function undatedEntry(eventId: string, title?: string) {
+  return { ...hit(eventId, title), precision: "unknown", position: "unknown" };
 }
 
 const SCOPE: ChatTurnToolScope = { projectId: "p-turn", currentSceneId: "s2" };
@@ -800,10 +808,10 @@ describe("the real agent loop (B-T7, B-T15)", () => {
       item(index + 1, "s".repeat(60)),
     );
     h.invoke.mockResolvedValue(answer(items));
-    // cap = floor(2000 * 0.25) = 500 characters.
-    const { toolText } = await runLoop({ tokenBudget: 2000 });
+    // cap = floor(2400 * 0.25) = 600 characters.
+    const { toolText } = await runLoop({ tokenBudget: 2400 });
     expect(toolText).not.toContain("[truncated");
-    expect(toolText.length).toBeLessThanOrEqual(500);
+    expect(toolText.length).toBeLessThanOrEqual(600);
     const content = JSON.parse(toolText) as ReturnType<typeof contentOf>;
     const kept = content.chronicleIr.items;
     expect(kept.length).toBeGreaterThanOrEqual(1);
@@ -861,7 +869,7 @@ describe("the real agent loop (B-T7, B-T15)", () => {
       item(index + 1, "s".repeat(60)),
     );
     h.invoke.mockResolvedValue(answer(items));
-    const { accToolCalls, toolText } = await runLoop({ tokenBudget: 2000 });
+    const { accToolCalls, toolText } = await runLoop({ tokenBudget: 2400 });
     const content = JSON.parse(toolText) as ReturnType<typeof contentOf>;
     expect(accToolCalls[0]!.usedIds!.revisionIds).toEqual(
       content.chronicleIr.items.map((i) => i.revisionId),
@@ -1076,13 +1084,7 @@ describe("E3〜E7: the merge", () => {
     const items = [item(1, "a".repeat(10)), item(2, "b".repeat(300))];
     const eventIds = { "rev-1": "e1", "rev-2": "e2" };
     h.invoke.mockResolvedValue(answer(items, "available", { eventIds }));
-    const table = (ids: string[]) =>
-      ids.map((id) => ({
-        eventId: id,
-        title: `title ${id}`,
-        kind: "event",
-        score: 0.9,
-      }));
+    const table = (ids: string[]) => ids.map((id) => undatedEntry(id));
     const measureOf = (n: number) =>
       JSON.stringify(
         buildChatIrContent(
@@ -1114,25 +1116,21 @@ describe("E3〜E7: the merge", () => {
         title: "t".repeat(120),
       })),
     );
-    const items = [item(1, "a".repeat(20)), item(2, "b".repeat(20))];
+    const items = [item(1, "a".repeat(80)), item(2, "b".repeat(80))];
     const eventIds = { "rev-1": "e1", "rev-2": "e2" };
     h.invoke.mockResolvedValue(answer(items, "available", { eventIds }));
-    const entry = (id: string) => ({
-      eventId: id,
-      title: "t".repeat(120),
-      kind: "event",
-      score: 0.9,
-    });
+    const entry = (id: string) => undatedEntry(id, "t".repeat(120));
     const merged = JSON.stringify(
       buildChatIrContent("available", items, [entry("e3")], null, eventIds),
     ).length;
-    const unmerged = JSON.stringify(
-      buildChatIrContent("available", items, [
-        entry("e1"),
-        entry("e2"),
-        entry("e3"),
-      ]),
+    const entries = ["e1", "e2", "e3"].map(entry);
+    const bare = JSON.stringify(
+      buildChatIrContent("cap-exceeded", [], entries),
     ).length;
+    const unmerged = JSON.stringify(
+      buildChatIrContent("available", items, entries),
+    ).length;
+    expect(bare).toBeLessThan(merged);
     expect(merged).toBeLessThan(unmerged);
     const { ir } = makeIr({ tokenCap: merged });
     const out = contentOf(await runSearch(ir));
@@ -1249,12 +1247,7 @@ describe("E3〜E7: the merge", () => {
       buildChatIrContent(
         "available",
         [items[0]!],
-        ["e2", "e3"].map((id) => ({
-          eventId: id,
-          title: `title ${id}`,
-          kind: "event",
-          score: 0.9,
-        })),
+        ["e2", "e3"].map((id) => undatedEntry(id)),
         null,
         { "rev-1": "e1" },
       ),
@@ -1403,10 +1396,7 @@ describe("E8: when the exclusion is not at hand", () => {
     );
     const entries = (ids: string[]) =>
       ids.map((id) => ({
-        eventId: id,
-        title: `title ${id}`,
-        kind: "event",
-        score: 0.9,
+        ...undatedEntry(id),
         // These three are disclosed at s1; the current Scene is s2.
         ...(["old", "span", "unknown"].includes(id)
           ? { revealScene: { id: "s1", revealedToReader: true } }
@@ -1593,6 +1583,8 @@ describe("E10: the constant false is today's result, byte for byte", () => {
       title: "title old",
       kind: "event",
       score: 0.9,
+      precision: "unknown",
+      position: "unknown",
       revealScene: { id: "s1", title: "scene s1", revealedToReader: true },
     },
     {
@@ -1600,10 +1592,12 @@ describe("E10: the constant false is today's result, byte for byte", () => {
       title: "title span",
       kind: "event",
       score: 0.9,
+      precision: "unknown",
+      position: "unknown",
       revealScene: { id: "s1", title: "scene s1", revealedToReader: true },
     },
-    { eventId: "later", title: "title later", kind: "event", score: 0.9 },
-    { eventId: "plain", title: "title plain", kind: "event", score: 0.9 },
+    undatedEntry("later"),
+    undatedEntry("plain"),
   ];
   const GOLDEN_JSON = JSON.stringify({
     name: "search_events",

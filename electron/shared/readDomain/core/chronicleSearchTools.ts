@@ -1,5 +1,17 @@
 import type { CoreChronicleSearchContext } from "../../mastraRead/ports.js";
-import { chronicleRevealMarks } from "../features/chronicle/chronicleRevealMark.js";
+import type { ChronicleScenePosition } from "../features/chronicle/chronicleOrder.js";
+import {
+  chronicleRevealMarks,
+  type ChronicleRevealMark,
+} from "../features/chronicle/chronicleRevealMark.js";
+import { effectiveEventPrecision } from "../features/chronicle/chronicleSpan.js";
+import { calendarFromRow } from "../features/chronicle/chronicleTime.js";
+import type { CalendarRow, EventRow } from "../features/chronicle/eventRows.js";
+import {
+  chronicleToolScene,
+  readChronicleSceneView,
+  type ChronicleToolSceneData,
+} from "./chronicleToolScene.js";
 import { requireCoreProjectId } from "./readContext.js";
 import type { CoreToolResult } from "./toolResult.js";
 
@@ -16,7 +28,7 @@ import type { CoreToolResult } from "./toolResult.js";
  *   1. an empty query answers `0 events found` and reads nothing;
  *   2. the project is taken once (`requireCoreProjectId`);
  *   3. the dense read, with `limit` raised to `fetchLimit`;
- *   4. selected hit rows are loaded, and their disclosure scene is marked when present.
+ *   4. project event rows, scene links and calendar are loaded to mark positions and disclosure scenes.
  *   5. the JSON result is counted by `countTokens`.
  *
  * Every event is eligible for search, including events marked secret. Dense
@@ -26,13 +38,52 @@ import type { CoreToolResult } from "./toolResult.js";
  * empty list (`chronicleSearchPort.ts`) and Main's lets it out.
  */
 
-/** What `search_events` gives the model for one hit. */
-export interface ChronicleSearchHit {
+/** The dense read's hit fields that `search_events` passes to the model. */
+interface ChronicleSearchHit {
   readonly eventId: string;
   readonly title: string;
   readonly kind: string;
   /** Native's `f32` becomes `null` on the wire when it is not finite. */
   readonly score: number | null;
+}
+
+export interface ChronicleSearchEntry extends ChronicleSearchHit {
+  readonly precision: EventRow["precision"];
+  readonly position: ChronicleScenePosition;
+  readonly revealScene?: ChronicleRevealMark;
+}
+
+export function chronicleSearchMarks(
+  hits: readonly Pick<ChronicleSearchHit, "eventId">[],
+  view: ReturnType<typeof readChronicleSceneView>,
+  data: Omit<ChronicleToolSceneData, "calendar"> & {
+    calendarRow: CalendarRow | null;
+  },
+) {
+  const { events, sceneEvents, calendarRow } = data;
+  const eventById = new Map(events.map((e) => [e.id, e]));
+  const revealOf = chronicleRevealMarks(
+    hits.flatMap((hit) => eventById.get(hit.eventId) ?? []),
+    () => view,
+  );
+  const { positionOf } = chronicleToolScene(view, {
+    events,
+    sceneEvents,
+    calendar: calendarRow ? calendarFromRow(calendarRow) : null,
+  });
+  return {
+    eventById,
+    marksOf(
+      eventId: string,
+    ): Pick<ChronicleSearchEntry, "precision" | "position" | "revealScene"> {
+      const event = eventById.get(eventId);
+      return {
+        precision: event ? effectiveEventPrecision(event) : "unknown",
+        position: event ? positionOf(event) : "unknown",
+        ...revealOf(eventId),
+      };
+    },
+  };
 }
 
 /** The model's `limit`: a finite number above 0, floored, at most 30; anything else is 10. */
@@ -116,32 +167,24 @@ export async function searchEvents(
 
   const selectedHits = hits.slice(0, limit);
   // 出来事の行は、hit があった後でだけ読む。
-  const byId = new Map(
-    selectedHits.length
-      ? (await ctx.chronicle.getEvents(projectId)).map(
-          (e) => [e.id, e] as const,
-        )
-      : [],
-  );
-  const revealOf = chronicleRevealMarks(
-    selectedHits.flatMap((hit) => byId.get(hit.eventId) ?? []),
-    () => {
-      const { nodes, activeSceneId } = ctx.getTreeState();
-      return {
-        nodes,
-        currentSceneId: activeSceneId,
-        readingOrder: ctx.chronicle.getReadingOrder(nodes),
-      };
-    },
-  );
-
-  const content = selectedHits.map((h) => ({
-    eventId: h.eventId,
-    title: h.title,
-    kind: h.kind,
-    score: h.score,
-    ...revealOf(h.eventId),
-  }));
+  let content: ChronicleSearchEntry[] = [];
+  if (selectedHits.length > 0) {
+    const [events, sceneEvents, calendarRow] = await Promise.all([
+      ctx.chronicle.getEvents(projectId),
+      ctx.chronicle.getSceneEvents(projectId),
+      ctx.chronicle.getCalendar(projectId),
+    ]);
+    const { marksOf } = chronicleSearchMarks(
+      selectedHits,
+      readChronicleSceneView(ctx),
+      {
+        events,
+        sceneEvents,
+        calendarRow,
+      },
+    );
+    content = selectedHits.map((hit) => ({ ...hit, ...marksOf(hit.eventId) }));
+  }
   return {
     name: "search_events",
     content,
