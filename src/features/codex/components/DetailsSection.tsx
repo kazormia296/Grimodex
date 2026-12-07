@@ -317,6 +317,44 @@ function parseDropdownOptions(fieldConfig: string | null): string[] {
   }
 }
 
+/** 段階の独自テキスト。打った時だけ保存し、打っていない間は今の値に追従する。 */
+function OverrideTextInput({
+  testId,
+  value,
+  onCommit,
+}: {
+  testId: string;
+  value: string;
+  onCommit: (value: string) => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  const typedRef = useRef(false);
+  // Undo などで値が変わっても古い文字が残ると、離れた時に書き戻してしまう。
+  useEffect(() => {
+    const input = ref.current;
+    if (!input) return;
+    if (input.value === value) typedRef.current = false;
+    else if (!typedRef.current) input.value = value;
+  }, [value]);
+  return (
+    <input
+      ref={ref}
+      type="text"
+      data-testid={testId}
+      defaultValue={value}
+      onChange={(e) => {
+        typedRef.current = e.target.value !== value;
+      }}
+      onBlur={(e) => {
+        if (typedRef.current && e.target.value !== value) {
+          onCommit(e.target.value);
+        }
+      }}
+      className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+    />
+  );
+}
+
 function DetailFieldRow({
   entryId,
   definition,
@@ -437,16 +475,11 @@ function DetailFieldRow({
               ))}
             </select>
           ) : (
-            <input
-              type="text"
-              data-testid={`detail-field-override-input-${definition.id}`}
-              defaultValue={overrideValue ?? ""}
-              onBlur={(e) => {
-                if (e.target.value !== (overrideValue ?? "")) {
-                  onUpsertOverride(definition.id, e.target.value);
-                }
-              }}
-              className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+            <OverrideTextInput
+              key={activePhase.id}
+              testId={`detail-field-override-input-${definition.id}`}
+              value={overrideValue ?? ""}
+              onCommit={(value) => onUpsertOverride(definition.id, value)}
             />
           )}
           {basePlain && (
