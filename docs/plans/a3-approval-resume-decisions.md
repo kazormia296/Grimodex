@@ -218,7 +218,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   1. **突き合わせの動作は main で畳み、renderer に渡さない。** `batch` は `{ turns, counters, phase, savedLimits }` だけ。`reuse_result` は保存した結果、`fixed_*` は固定結果を `done` に入れ、`execute`・`reissue_card` は `done` に入れない（loop が通常どおり実行し、書き換えは capability と承認を新しく通る）。外した結果も固定結果で tool_use との対を保つ。
   2. **`stop_and_show` が 1 件でもあれば `batch` を返さない。** `judgeResume` の `blocked_hidden`・`unverifiable`・`unavailable` も同じ。DR-A3R-11 の条件 4 の「Phase が hidden になった結果は判定で外す」は誤りで、露出済みなら回全体を止める。
   3. **組み立てと形・byte の検証は claim の前に行い、返すのは claim 成功後（既存の step／digest の再照合を通った時）だけ。** 上限は `deriveCheckpointByteCap` と台帳の上限に合わせ、超えたら既存の語で止める。新しい語が要るなら先に統合へ知らせる。
-  4. **容量超過で `basis` や露出を落とした結果は再利用しない**（判定できないので外す、または止める）。
+  4. **再利用しない結果の扱い：** 本文を保存しない結果（`search_events`）は、`fold` が必ず外す（最後の応答なら `done` に入れず loop が再実行、完了済みの応答なら tool_use との対を保って固定文に置き換える。A3 DR-A3-6）。露出の欄が無い Codex の結果は「判定できない」ので止める（`agentRunBatchResumeRecords` と同じ）。**basis が無い・版が古い結果の `toolCallId` を `strip` に足すのは、判定の入力を作る段（6b-3）。** `fold` は `strip` の ID を外すだけで、basis の欠落（検索の該当が 0 件で元から無い場合と、容量超過で落ちた場合）は結果の形から区別できないため、ここでは判定しない。
   5. **解決済みの `ask_user` が最後の応答にある回は、この段では止めて見せる**（Interaction の `user_question` 行を `cancelled` に写すので、突き合わせの「Interaction なし」を満たさない）。残る制限として公開の説明に書く。応答をまたいで同じ `toolCallId` がある場合も止める側。
   6. **固定結果の文言は A2 の担当の決定に従う**（第 5 節）。6b-1 は文言を引数で受け、仮の文言を置かない。
   7. **`canonicalArgs` の往復**：`serde_json` は `preserve_order`（`grimodex-db`・`src-tauri` の `Cargo.toml`）なので、台帳の引数のキー順は保たれる見込み（ソースの確認。実測は 10 の実 Native の spec で、元の `input` と深い等価を確かめる）。照合に args のキー順を使わない。
