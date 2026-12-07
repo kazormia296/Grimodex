@@ -13,7 +13,6 @@ import { useEditor, EditorContent } from "@tiptap/react";
 import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { applyPeerDocument } from "@/features/editor/document/applyPeerDocument";
 import { blankIfEmptyDoc } from "@/features/editor/document/blankIfEmptyDoc";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
@@ -863,34 +862,24 @@ function MountedSceneBlock({
       if (binding.kind !== "tree" || binding.id !== sceneId) return;
       if (isDirtyRef.current) return;
       if (binding.loadedVersion < sceneVersionRef.current) return;
-      const currentEditor = editorRef.current;
       // 本文の無い通知でも、context があれば本文を書いた保存。古い本文のまま版だけ進めると
-      // 次の保存が相手の保存済みの文を消すので、保存の元の版が自分の版の時だけ、保存した
-      // 本文を当てて進める。context の無い通知（埋め戻し、改名など）は版を進める。
-      let content = persistedContent;
-      if (!content && context) {
-        if (context.baseVersion !== sceneVersionRef.current) return;
-        content = context.savedDoc.toJSON();
-      }
-      if (content && currentEditor && !currentEditor.isDestroyed) {
+      // 次の保存が相手の保存済みの文を消すので、版を進めない（次の保存は拒まれて知らせる）。
+      // context の無い通知（読込み時の埋め戻し、改名など）は版を進める。
+      if (!persistedContent && context) return;
+      const currentEditor = editorRef.current;
+      if (persistedContent && currentEditor && !currentEditor.isDestroyed) {
         // 変換中の setContent は入力を乱すので、変換が終わった後に同じ通知を処理し直す
         // （版は進めない。EditorPane と同じ）。
         if (isEditorComposing(currentEditor)) {
-          deferredPeerPersistRef.current = {
-            binding,
-            persistedContent: content,
-          };
+          deferredPeerPersistRef.current = { binding, persistedContent };
           return;
         }
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
           runProgrammaticProjectionUpdate(() => {
-            // 届くのは別の editor の本文なので、記録を空にする（EditorPane と同じ）。
-            // 残すと、undo が古い本文を戻し、新しい版で保存される。
-            applyPeerDocument(currentEditor, content, {
-              strict: true,
-              resetUndo: true,
-              asSent: true,
+            currentEditor.commands.setContent(persistedContent, {
+              emitUpdate: false,
+              errorOnInvalidContent: true,
             });
           });
           discardPendingForeshadowRefresh(currentEditor);

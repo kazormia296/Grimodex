@@ -2664,22 +2664,20 @@ describe("linear：本文の無い保存の完了通知", () => {
     return harness.saves[1];
   };
 
-  it("打つ前に届けば、保存した本文を当てて版を進め、続きを保存できる", async () => {
+  it("打つ前に届いても版を進めず、後の保存は拒まれて知らせ、先の保存の文は残る", async () => {
     const { linear, finishSave } = await openLinearWhileClosedPaneSaves();
     await finishSave();
-    await waitFor(() => expect(linear.getText()).toBe("start.[old]"));
-    // 取り込んだ本文は undo で戻らない（戻ると、古い本文が新しい版で保存される）。
-    act(() => {
-      linear.commands.undo();
-    });
-    expect(linear.getText()).toBe("start.[old]");
+    await sleep(60);
+    // 本文は当てない。版も進めないので、打つと拒まれる。
+    expect(linear.getText()).toBe("start.");
     await typeInSingle(linear, "[new]");
-    expect(await linearSave()).toMatchObject({ baseVersion: 1, ok: true });
-    expect(dbText()).toBe("start.[old][new]");
-    expect(harness.toasts).not.toContainEqual(saveFailed);
+    expect(await linearSave()).toMatchObject({ baseVersion: 0, ok: false });
+    expect(dbText()).toBe("start.[old]");
+    expect(linear.getText()).toBe("start.[new]");
+    expect(harness.toasts).toContainEqual(saveFailed);
   }, 30_000);
 
-  it("打った後に届けば版を進めず、保存は拒まれて知らせ、先の保存の文は残る", async () => {
+  it("打った後に届いても版を進めず、打った文は下書きに残る", async () => {
     const { linear, linearView, finishSave } =
       await openLinearWhileClosedPaneSaves();
     await typeInSingle(linear, "[new]");
@@ -2699,43 +2697,14 @@ describe("linear：本文の無い保存の完了通知", () => {
     });
   }, 30_000);
 
-  it("変換中に届けば本文を当てず、変換が終わってから当てる", async () => {
-    const { linear, finishSave } = await openLinearWhileClosedPaneSaves();
-    fireEvent.compositionStart(linear.view.dom);
-    expect(isEditorComposing(linear)).toBe(true);
-    await finishSave();
-    await sleep(60);
-    expect(linear.getText()).toBe("start.");
-    fireEvent.compositionEnd(linear.view.dom);
-    await waitFor(() => expect(linear.getText()).toBe("start.[old]"));
-    await typeInSingle(linear, "[new]");
-    expect(await linearSave()).toMatchObject({ baseVersion: 1, ok: true });
-    expect(dbText()).toBe("start.[old][new]");
-  }, 30_000);
-
-  const announce = (version: number, context?: PersistedPeerContext) =>
+  const announce = (version: number) =>
     act(() =>
-      announcePersistedBinding(
-        SPLIT_KEY,
-        createEditorInstanceId(),
-        { ...SPLIT_KEY, nodeType: "scene", loadedVersion: version },
-        undefined,
-        context,
-      ),
+      announcePersistedBinding(SPLIT_KEY, createEditorInstanceId(), {
+        ...SPLIT_KEY,
+        nodeType: "scene",
+        loadedVersion: version,
+      }),
     );
-
-  it("保存の元の版が自分の版でない通知では、本文も版も変えない", async () => {
-    const { linear } = await openLinearScene();
-    announce(6, {
-      baseVersion: 5,
-      lineage: {},
-      savedDoc: linear.schema.nodeFromJSON(JSON.parse(paragraphDoc("saved"))),
-    });
-    expect(linear.getText()).toBe("start.");
-    await typeInSingle(linear, "[new]");
-    await waitFor(() => expect(harness.saves).toHaveLength(1));
-    expect(harness.saves[0]).toMatchObject({ baseVersion: 0 });
-  }, 30_000);
 
   it("本文を変えない通知（読込み時の埋め戻し、改名）では版を進める", async () => {
     const { linear } = await openLinearScene();
