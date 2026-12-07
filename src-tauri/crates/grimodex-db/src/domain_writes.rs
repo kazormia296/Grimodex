@@ -3282,7 +3282,7 @@ fn tree_version(snapshot: Option<&Value>) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
-fn tree_feed_event(
+pub(crate) fn tree_feed_event(
     node_id: &str,
     before: Option<&Value>,
     after: Option<&Value>,

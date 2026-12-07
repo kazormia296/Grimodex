@@ -10,6 +10,13 @@ use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+#[path = "note_body_save.rs"]
+mod note_body_save;
+
+#[cfg(test)]
+#[path = "scene_body/note_save_tests.rs"]
+mod note_save_tests;
+
 use crate::{
     change_events::AppendChangeEvent,
     foreshadow::{
@@ -200,28 +207,31 @@ fn replay_scene_body_bundle_result(
     conn: &rusqlite::Connection,
     payload: &SaveSceneBodyBundlePayload,
     receipt: SceneBodyIdempotencyReceipt,
+    is_note: bool,
 ) -> anyhow::Result<SaveSceneBodyBundleResult> {
     let (placed_beat_preview, unplaced_beat_preview, content_version, content_updated_at) = conn
         .query_row(
             "SELECT placed_beat_preview, unplaced_beat_preview, version, updated_at
                FROM tree_nodes
-              WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
+              WHERE id = ?1 AND project_id = ?2 AND node_type IN ('scene', 'note')",
             params![payload.scene_id, payload.project_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
     let mut foreshadow_rows = Vec::new();
-    for foreshadow_id in receipt.foreshadow_ids {
-        let rows = Database::execute_with_conn(
-            conn,
-            "SELECT * FROM foreshadows WHERE id = ? AND project_id = ?",
-            &[
-                Value::String(foreshadow_id),
-                Value::String(payload.project_id.clone()),
-            ],
-            "get",
-        )?;
-        if let Some(row) = rows.into_iter().next() {
-            foreshadow_rows.push(Value::Object(row));
+    if !is_note {
+        for foreshadow_id in receipt.foreshadow_ids {
+            let rows = Database::execute_with_conn(
+                conn,
+                "SELECT * FROM foreshadows WHERE id = ? AND project_id = ?",
+                &[
+                    Value::String(foreshadow_id),
+                    Value::String(payload.project_id.clone()),
+                ],
+                "get",
+            )?;
+            if let Some(row) = rows.into_iter().next() {
+                foreshadow_rows.push(Value::Object(row));
+            }
         }
     }
     Ok(SaveSceneBodyBundleResult {
@@ -280,6 +290,33 @@ fn validate_payload(payload: &SaveSceneBodyBundlePayload) -> anyhow::Result<()> 
             anyhow::bail!("invalid authorship span range");
         }
     }
+    for annotation in &payload.annotation_anchors {
+        if annotation.id.is_empty()
+            || annotation.range_start < 0
+            || annotation.range_end < annotation.range_start
+        {
+            anyhow::bail!("invalid annotation anchor");
+        }
+    }
+    for mention in &payload.beat_mentions {
+        if mention.beat_id.is_empty()
+            || mention.codex_id.is_empty()
+            || !matches!(mention.role.as_str(), "actor" | "target" | "mentioned")
+        {
+            anyhow::bail!("invalid beat mention");
+        }
+    }
+    if payload
+        .beat_pov_overrides
+        .iter()
+        .any(|codex_id| codex_id.is_empty())
+    {
+        anyhow::bail!("invalid beat POV override");
+    }
+    Ok(())
+}
+
+fn validate_foreshadow_payload(payload: &SaveSceneBodyBundlePayload) -> anyhow::Result<()> {
     for setup in &payload.foreshadow_setups {
         if setup.id.is_empty()
             || setup.foreshadow_id.is_empty()
@@ -313,29 +350,6 @@ fn validate_payload(payload: &SaveSceneBodyBundlePayload) -> anyhow::Result<()> 
             );
         }
     }
-    for annotation in &payload.annotation_anchors {
-        if annotation.id.is_empty()
-            || annotation.range_start < 0
-            || annotation.range_end < annotation.range_start
-        {
-            anyhow::bail!("invalid annotation anchor");
-        }
-    }
-    for mention in &payload.beat_mentions {
-        if mention.beat_id.is_empty()
-            || mention.codex_id.is_empty()
-            || !matches!(mention.role.as_str(), "actor" | "target" | "mentioned")
-        {
-            anyhow::bail!("invalid beat mention");
-        }
-    }
-    if payload
-        .beat_pov_overrides
-        .iter()
-        .any(|codex_id| codex_id.is_empty())
-    {
-        anyhow::bail!("invalid beat POV override");
-    }
     Ok(())
 }
 
@@ -364,27 +378,43 @@ pub fn save_scene_body_bundle(
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<SaveSceneBodyBundleResult> {
+            let is_note = note_body_save::is_note(conn, &payload.project_id, &payload.scene_id)?;
+            if !is_note {
+                validate_foreshadow_payload(&payload)?;
+            }
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
                 return replay_scene_body_bundle_result(
                     conn,
                     &payload,
                     serde_json::from_value(response)?,
+                    is_note,
                 );
             }
-            let before_scene = scene_feed_snapshot(conn, &payload.project_id, &payload.scene_id)?;
-            let existing_scene_updated_at = before_scene
-                .get("updatedAt")
-                .and_then(Value::as_str)
-                .unwrap_or(payload.updated_at.as_str());
-            crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
-                conn,
-                &payload.project_id,
-                &payload.scene_id,
-                existing_scene_updated_at,
-                crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
-            )?;
+            let before_scene = if is_note {
+                crate::canonical_feed_snapshots::canonical_tree_node_snapshot(
+                    conn,
+                    &payload.project_id,
+                    &payload.scene_id,
+                )?
+            } else {
+                let before = scene_feed_snapshot(conn, &payload.project_id, &payload.scene_id)?;
+                let existing_scene_updated_at = before
+                    .get("updatedAt")
+                    .and_then(Value::as_str)
+                    .unwrap_or(payload.updated_at.as_str());
+                crate::narrative_extraction::ensure_scene_scope_binding_in_tx(
+                    conn,
+                    &payload.project_id,
+                    &payload.scene_id,
+                    existing_scene_updated_at,
+                    crate::narrative_extraction::SceneScopeInit::UnknownRepairOrRestore,
+                )?;
+                before
+            };
+            // Foreshadow anchors require a scene, so note marks stay in the document JSON.
+            let write_foreshadows = payload.include_sidecars && !is_note;
             let mut before_foreshadows = BTreeMap::new();
-            if payload.include_sidecars {
+            if write_foreshadows {
                 for foreshadow_id in payload.foreshadow_base_versions.keys() {
                     if let Some(snapshot) = foreshadow_feed_snapshot(
                         conn,
@@ -465,7 +495,9 @@ pub fn save_scene_body_bundle(
                         ],
                     )?;
                 }
+            }
 
+            if write_foreshadows {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let mut valid_setup_ids = Vec::new();
                 let mut touched_roots = BTreeSet::new();
@@ -678,7 +710,9 @@ pub fn save_scene_body_bundle(
                         )?;
                     }
                 }
+            }
 
+            if payload.include_sidecars {
                 for annotation in &payload.annotation_anchors {
                     conn.execute(
                         "UPDATE post_effect_annotations
@@ -781,38 +815,48 @@ pub fn save_scene_body_bundle(
                 }
             }
 
-            crate::narrative_extraction::record_human_field_write(
-                conn,
-                &payload.project_id,
-                "scene",
-                &payload.scene_id,
-                &[
-                    "/content",
-                    "/unplacedBeatsDoc",
-                    "/authorshipSpans",
-                    "/foreshadowSetups",
-                    "/foreshadowPayoffs",
-                    "/beatMentions",
-                    "/beatPovOverrides",
-                ],
-                &updated.1,
-            )?;
-            let source_key = format!("project:scene:{}", payload.scene_id);
-            let source_token = format!("v{}@{}", updated.0, updated.1);
-            // The Scene's Scope generation (binding version/token) is not
-            // advanced by a body save: the body Source token `v{version}@{updated_at}`
-            // above and the feed `scene` event below carry the change (X1-2).
-            crate::narrative_extraction::propagate_source_change_freshness_in_tx(
-                conn,
-                &payload.project_id,
-                "scene-body",
-                &source_key,
-                Some(&source_token),
-                &updated.1,
-                "scene-body-writer",
-            )?;
+            if !is_note {
+                crate::narrative_extraction::record_human_field_write(
+                    conn,
+                    &payload.project_id,
+                    "scene",
+                    &payload.scene_id,
+                    &[
+                        "/content",
+                        "/unplacedBeatsDoc",
+                        "/authorshipSpans",
+                        "/foreshadowSetups",
+                        "/foreshadowPayoffs",
+                        "/beatMentions",
+                        "/beatPovOverrides",
+                    ],
+                    &updated.1,
+                )?;
+                let source_key = format!("project:scene:{}", payload.scene_id);
+                let source_token = format!("v{}@{}", updated.0, updated.1);
+                // The Scene's Scope generation (binding version/token) is not
+                // advanced by a body save: the body Source token `v{version}@{updated_at}`
+                // above and the feed `scene` event below carry the change (X1-2).
+                crate::narrative_extraction::propagate_source_change_freshness_in_tx(
+                    conn,
+                    &payload.project_id,
+                    "scene-body",
+                    &source_key,
+                    Some(&source_token),
+                    &updated.1,
+                    "scene-body-writer",
+                )?;
+            }
 
-            let after_scene = scene_feed_snapshot(conn, &payload.project_id, &payload.scene_id)?;
+            let after_scene = if is_note {
+                crate::canonical_feed_snapshots::canonical_tree_node_snapshot(
+                    conn,
+                    &payload.project_id,
+                    &payload.scene_id,
+                )?
+            } else {
+                scene_feed_snapshot(conn, &payload.project_id, &payload.scene_id)?
+            };
             let mut scene_paths = vec![
                 "/charCount".to_string(),
                 "/content".to_string(),
@@ -834,14 +878,23 @@ pub fn save_scene_body_bundle(
                 );
                 scene_paths.sort();
             }
-            let mut narrative_events = vec![feed_event(
-                json!({ "kind": "scene", "sceneId": payload.scene_id }),
-                "content",
-                "update",
-                Some(&before_scene),
-                Some(&after_scene),
-                scene_paths,
-            )?];
+            let mut narrative_events = vec![if is_note {
+                note_body_save::body_feed_event(
+                    &payload.scene_id,
+                    &before_scene,
+                    &after_scene,
+                    scene_paths,
+                )?
+            } else {
+                feed_event(
+                    json!({ "kind": "scene", "sceneId": payload.scene_id }),
+                    "content",
+                    "update",
+                    Some(&before_scene),
+                    Some(&after_scene),
+                    scene_paths,
+                )?
+            }];
             for foreshadow_id in &changed_roots {
                 let after = foreshadow_feed_snapshot(
                     conn,
@@ -903,7 +956,7 @@ pub fn save_scene_body_bundle(
                     events: narrative_events,
                 },
             )?;
-            if append_body_snapshot {
+            if !is_note && append_body_snapshot {
                 crate::timelapse::append_timelapse_body_snapshots_in_tx(
                     conn,
                     &payload.project_id,

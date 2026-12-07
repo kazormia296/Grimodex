@@ -473,9 +473,18 @@ export function useEditorPaneDocumentLoad({
               loaded.projectId ?? loadProjectId,
             );
             if (isLoadStale()) return;
+            const isNote =
+              loaded.binding.kind === "tree" &&
+              loaded.binding.nodeType === "note";
             mutationGate.runProgrammatic(() => {
               runProgrammaticProjectionUpdate(() => {
-                applySceneSidecars(editor!, nodeId, sidecars, isLoadStale);
+                applySceneSidecars(
+                  editor!,
+                  nodeId,
+                  sidecars,
+                  isLoadStale,
+                  !isNote,
+                );
               });
             });
           }

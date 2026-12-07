@@ -399,13 +399,13 @@ export async function persistSceneBody(
   doc: ProseMirrorNode,
   options: PersistSceneBodyOptions,
 ): Promise<PersistedSceneBody> {
-  const projectId = useTreeStore.getState().projectId;
+  const { projectId, nodes } = useTreeStore.getState();
   const workspaceIdentity = getCurrentWorkspaceIdentity();
 
-  const fileBackedUri = useTreeStore
-    .getState()
-    .nodes.find((n) => n.id === id)?.sourceUri;
+  const node = nodes.find((n) => n.id === id);
+  const fileBackedUri = node?.sourceUri;
   const isFileBacked = !!fileBackedUri && isFileBackedNode(fileBackedUri);
+  const includeForeshadow = node?.nodeType !== "note";
   const useNativeBundle = isElectron();
 
   let nativeSnapshot: ReturnType<typeof deriveSceneBodySnapshot> | null = null;
@@ -415,7 +415,7 @@ export async function persistSceneBody(
   if (useNativeBundle) {
     markStart("editor.coreSave.deriveSnapshot");
     nativeSnapshot = {
-      ...deriveSceneBodySnapshot(doc, [], !isFileBacked),
+      ...deriveSceneBodySnapshot(doc, [], !isFileBacked, includeForeshadow),
       unplacedBeatsDoc: options.unplacedBeatsDoc,
       unplacedBeatPreview: previewOfUnplacedBeatsDoc(options.unplacedBeatsDoc),
     };
@@ -462,7 +462,9 @@ export async function persistSceneBody(
         const payload: SaveSceneBodyBundlePayload = {
           ...nativeSnapshot,
           foreshadowBaseVersions: {
-            ...getSceneForeshadowBaseVersions(id, doc),
+            ...(includeForeshadow
+              ? getSceneForeshadowBaseVersions(id, doc)
+              : {}),
             ...nativeSnapshot.foreshadowBaseVersions,
           },
           sceneId: id,
@@ -552,9 +554,11 @@ export async function persistSceneBody(
         markStart("editor.coreSave.saveAuthorship");
         await saveAuthorshipSpans(id, doc);
         markEnd("editor.coreSave.saveAuthorship");
-        markStart("editor.coreSave.saveForeshadow");
-        foreshadowRows = await saveForeshadowAnchors(id, doc);
-        markEnd("editor.coreSave.saveForeshadow");
+        if (includeForeshadow) {
+          markStart("editor.coreSave.saveForeshadow");
+          foreshadowRows = await saveForeshadowAnchors(id, doc);
+          markEnd("editor.coreSave.saveForeshadow");
+        }
         markStart("editor.coreSave.saveAnnotations");
         await saveAnnotationAnchors(projectId, id, doc);
         markEnd("editor.coreSave.saveAnnotations");
