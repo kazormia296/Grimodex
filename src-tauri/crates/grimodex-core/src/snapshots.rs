@@ -71,8 +71,44 @@ pub fn attach_codex_spans(
 ) -> anyhow::Result<String> {
     let mut snap: Value = serde_json::from_str(base_json).context("parse codex snapshot")?;
     let spans = load_codex_authorship_spans(conn, entry_id)?;
-    snap["authorshipSpans"] = json!(spans);
+    let mut items = json!(spans);
+    // Mark each row rather than the snapshot: the change feed digest drops
+    // `authorshipSpans` as a whole, but not other new top-level keys.
+    for item in items.as_array_mut().into_iter().flatten() {
+        item["scope"] = json!(CODEX_SPAN_SCOPE_BASE);
+    }
+    snap["authorshipSpans"] = items;
     Ok(serde_json::to_string(&snap)?)
+}
+
+const CODEX_SPAN_SCOPE_BASE: &str = "base";
+
+/// Whether a snapshot's `authorshipSpans` can be restored onto the entry body.
+///
+/// Rows written without the scope marker may come from Phases without their
+/// owner, so they are not trusted once the entry has Phases.
+pub(crate) fn codex_snapshot_spans_usable(
+    conn: &Connection,
+    entry_id: &str,
+    snap: &Value,
+) -> anyhow::Result<bool> {
+    let Some(spans) = snap.get("authorshipSpans") else {
+        return Ok(false);
+    };
+    let all_base = spans.as_array().is_some_and(|items| {
+        items
+            .iter()
+            .all(|item| item["scope"] == CODEX_SPAN_SCOPE_BASE)
+    });
+    if all_base {
+        return Ok(true);
+    }
+    let has_phases: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_entry_phases WHERE entry_id = ?1)",
+        params![entry_id],
+        |row| row.get(0),
+    )?;
+    Ok(!has_phases)
 }
 
 pub fn attach_snippet_spans(

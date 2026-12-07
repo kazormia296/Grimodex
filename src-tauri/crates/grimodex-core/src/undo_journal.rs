@@ -1,8 +1,9 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::snapshots::{
-    attach_codex_spans, attach_snippet_spans, restore_codex_authorship_spans,
-    restore_snippet_authorship_spans, restore_unknown_codex_authorship_spans,
+    attach_codex_spans, attach_snippet_spans, codex_snapshot_spans_usable,
+    restore_codex_authorship_spans, restore_snippet_authorship_spans,
+    restore_unknown_codex_authorship_spans,
 };
 
 #[derive(Debug, Clone)]
@@ -119,7 +120,8 @@ fn restore_codex_entry_fields(
     let context_mode = snap["contextMode"].as_str().unwrap_or("mentioned");
     let children_budget = snap["childrenBudget"].as_str().unwrap_or("compact");
     let notes = snap["notes"].as_str();
-    let live_text: Option<(Option<String>, String)> = if snap.get("authorshipSpans").is_none() {
+    let spans_usable = codex_snapshot_spans_usable(conn, entity_id, snap)?;
+    let live_text: Option<(Option<String>, String)> = if !spans_usable {
         conn.query_row(
             "SELECT summary, content FROM codex_entries
              WHERE id = ?1 AND project_id = ?2 AND version = ?3",

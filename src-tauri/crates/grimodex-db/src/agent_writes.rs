@@ -14493,6 +14493,82 @@ pub(crate) mod tests {
         );
     }
 
+    /// 以前の版が書いた写しは、Phase の範囲を持ち主の区別なしに含む。
+    /// そのまま戻すと Phase の `human` の行が項目の本体に複製される。
+    #[test]
+    fn codex_span_journal_unscoped_array_with_phase_is_not_trusted() {
+        for text_changed in [false, true] {
+            let db = test_db();
+            let project = insert_project(&db);
+            let entry = "span-unscoped";
+            tracked_codex_create(&db, &project, entry, "before", 4);
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO codex_entry_phases (id, entry_id, label)
+                     VALUES ('unscoped-phase', 'span-unscoped', 'Later');
+                     INSERT INTO authorship_spans
+                       (id, codex_entry_id, phase_id, from_pos, to_pos, source)
+                     VALUES ('unscoped-span', 'span-unscoped', 'unscoped-phase', 0, 2, 'human');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let mut update = tracked_codex_update_payload(&project, entry, 1, "after", 4);
+            if !text_changed {
+                update.summary = None;
+                update.content = None;
+                update.authorship_spans = None;
+            }
+            let updated = agent_codex_update_impl(&db, update).unwrap();
+            let journal = updated["undoJournalId"].as_str().unwrap();
+            db.with_conn(|conn| {
+                let before: String = conn.query_row(
+                    "SELECT before_json FROM undo_journal WHERE id = ?1",
+                    [journal],
+                    |row| row.get(0),
+                )?;
+                let mut before: Value = serde_json::from_str(&before)?;
+                let spans = before["authorshipSpans"].as_array_mut().unwrap();
+                // 以前の版の行には持ち主の印が無い。
+                for span in spans.iter_mut() {
+                    span.as_object_mut().unwrap().remove("scope");
+                }
+                spans.push(json!({"fromPos": 0, "toPos": 2, "source": "human",
+                    "model": null, "chatMsgId": null, "traceId": null}));
+                conn.execute(
+                    "UPDATE undo_journal SET before_json = ?2 WHERE id = ?1",
+                    [journal, &before.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let current = codex_spans(&db, entry);
+
+            agent_undo_journal_impl(&db, undo_payload(&project, journal, "undo")).unwrap();
+            let restored = codex_spans(&db, entry);
+            let rows = restored.as_array().unwrap();
+            assert!(
+                rows.iter()
+                    .filter(|row| row["phase"].is_null())
+                    .all(|row| row["source"] != "human"),
+                "text_changed={text_changed}: {restored}"
+            );
+            assert_eq!(
+                rows.iter().filter(|row| !row["phase"].is_null()).count(),
+                1,
+                "text_changed={text_changed}: {restored}"
+            );
+            if text_changed {
+                assert!(rows
+                    .iter()
+                    .filter(|row| row["phase"].is_null())
+                    .all(|row| row["source"] == "unknown"));
+            } else {
+                assert_eq!(restored, current);
+            }
+        }
+    }
+
     #[test]
     fn codex_span_journal_empty_clears_and_malformed_rolls_back() {
         let db = test_db();
