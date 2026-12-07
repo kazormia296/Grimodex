@@ -5462,6 +5462,7 @@
     "done": "Created {{created}} / Moved {{moved}} / Renamed {{renamed}}",
     "failed": "AI structure generation failed. Please try again.",
     "historyScaffold": "AI structure generation",
+    "undoContentAdded": "This AI outline change can't be undone because scenes or folders were added or edited afterwards. Use Delete to remove anything you don't need.",
     "historyReorganize": "AI reorganization"
   },
   "aiPolicy": {
