@@ -34,6 +34,11 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { getSceneVersion, loadSceneFull } from "@/features/tree/api";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
 import {
+  handOffBaseline,
+  isHandedOffFrom,
+  type SceneBodyBaseline,
+} from "./sceneBodySaveRetry";
+import {
   applyPendingForeshadowRefresh,
   applyPendingForeshadowRefreshForFlush,
   deferForeshadowRefresh,
@@ -318,6 +323,7 @@ function MountedSceneBlock({
   // headless 適用の resync がその編集を上書き消失させる。
   const editGenerationRef = useRef(0);
   const sceneVersionRef = useRef(0);
+  const sceneBodyBaselineRef = useRef<SceneBodyBaseline | null>(null);
   // 変換中に届いた peer の保存の通知（変換が終わったら処理し直す）。
   const deferredPeerPersistRef = useRef<{
     binding: LoadedEditorBinding;
@@ -436,8 +442,13 @@ function MountedSceneBlock({
       const docAtStart = ed.state.doc;
       const persistedContent = docAtStart.toJSON();
       const timelapseDescriptor = loadedTimelapseDescriptorRef.current;
+      const baselineAtStart = sceneBodyBaselineRef.current;
+      const unplacedBeatsDoc = JSON.stringify(
+        useUnplacedBeatsStore.getState().getBeats(sceneId),
+      );
       const persisted = await persistSceneBody(sceneId, docAtStart, {
         baseVersion: sceneVersionRef.current,
+        ...(baselineAtStart && { sceneBodyBaseline: baselineAtStart }),
         ...(timelapseDescriptor?.document
           ? { timelapseDocument: timelapseDescriptor.document }
           : {}),
@@ -446,9 +457,7 @@ function MountedSceneBlock({
           : {}),
         ...(context.preexistingDraft ? { preexistingDraft: true } : {}),
         writer: "editor-autosave",
-        unplacedBeatsDoc: JSON.stringify(
-          useUnplacedBeatsStore.getState().getBeats(sceneId),
-        ),
+        unplacedBeatsDoc,
       });
       if (persisted.foreshadowRows.length > 0 && !ed.isDestroyed) {
         // 変換中でなければ従来どおり直ちに適用する。変換中なら pending に残し、
@@ -458,6 +467,20 @@ function MountedSceneBlock({
       }
       if (persisted?.contentVersion !== undefined) {
         sceneVersionRef.current = persisted.contentVersion;
+        // 土台は、保存の開始から変わらないか、版の引き継ぎだけで進んだ時に置き換える。
+        const baseline = sceneBodyBaselineRef.current;
+        if (
+          !isFileBacked &&
+          treeNodeType === "scene" &&
+          (baseline === baselineAtStart ||
+            isHandedOffFrom(baseline, baselineAtStart))
+        ) {
+          sceneBodyBaselineRef.current = {
+            version: persisted.contentVersion,
+            contentJson: persisted.contentJson,
+            unplacedBeatsDoc,
+          };
+        }
         announcePersistedBinding(
           documentKey,
           editorInstanceIdRef.current,
@@ -713,7 +736,8 @@ function MountedSceneBlock({
   // （版だけ先に進めると、次の保存が反映された本文を上書きする）。
   useEffect(() => {
     if (!inputProjectionReady) return;
-    return onSceneVersionHandoff(sceneId, ({ from, to, content }) => {
+    return onSceneVersionHandoff(sceneId, (handoff) => {
+      const { from, to, content, unplacedBeatsDoc } = handoff;
       const currentEditor = editorRef.current;
       if (loadFailedRef.current || sceneVersionRef.current !== from) return;
       if (content) {
@@ -733,6 +757,7 @@ function MountedSceneBlock({
               errorOnInvalidContent: true,
             });
           });
+          sceneBodyBaselineRef.current = null;
           discardPendingForeshadowRefresh(currentEditor);
         } catch (error) {
           debugLog.error(
@@ -747,6 +772,12 @@ function MountedSceneBlock({
         const count = getDocText(currentEditor.state.doc).length;
         setCharCount(count);
         useTreeStore.getState().setCharCount(sceneId, count);
+      } else if (sceneBodyBaselineRef.current?.version === from) {
+        sceneBodyBaselineRef.current = handOffBaseline(
+          sceneBodyBaselineRef.current,
+          to,
+          unplacedBeatsDoc,
+        );
       }
       sceneVersionRef.current = to;
     });
@@ -888,6 +919,7 @@ function MountedSceneBlock({
               errorOnInvalidContent: true,
             });
           });
+          sceneBodyBaselineRef.current = null;
           discardPendingForeshadowRefresh(currentEditor);
         } catch (error) {
           debugLog.error(
@@ -992,6 +1024,7 @@ function MountedSceneBlock({
             next as Parameters<typeof editor.commands.setContent>[0],
             { emitUpdate: false },
           );
+          sceneBodyBaselineRef.current = null;
         } finally {
           finishExternalUpdate();
         }
@@ -1142,6 +1175,14 @@ function MountedSceneBlock({
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
+        sceneBodyBaselineRef.current =
+          !isFileBacked && treeNodeType === "scene" && full.projectId
+            ? {
+                version: full.version,
+                contentJson: full.content,
+                unplacedBeatsDoc: full.unplacedBeatsDoc,
+              }
+            : null;
         const content = full.content;
         // 保存は store の未配置ビートを渡して列を置き換えるため、保存前に必ず
         // store へロードしておく (空のままだと beat 消失)。
@@ -1173,6 +1214,7 @@ function MountedSceneBlock({
       } catch (e) {
         if (!cancelled) {
           loadFailedRef.current = true;
+          sceneBodyBaselineRef.current = null;
           publishLoadReady(false);
           setIsLoading(false);
           debugLog.error(

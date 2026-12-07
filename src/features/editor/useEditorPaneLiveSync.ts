@@ -50,7 +50,7 @@ function matchesPeerDocument(editor: TiptapEditor, content: object): boolean {
 interface EditorPaneLiveSyncOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "isDirtyRef" | "setDirtyRef"
+    "mutationGate" | "sceneBodyBaselineRef" | "isDirtyRef" | "setDirtyRef"
   >;
   editor: TiptapEditor | null;
   nodeId: string;
@@ -88,9 +88,11 @@ export function useEditorPaneLiveSync({
   useEditorPaneSceneVersionHandoff(
     isEntryMode ? null : nodeId,
     documentSession.mutationGate,
+    documentSession.sceneBodyBaselineRef,
   );
   const {
     mutationGate,
+    sceneBodyBaselineRef,
     isDirtyRef,
     setDirtyRef: setIsDirtyRef,
   } = documentSession;
@@ -167,11 +169,11 @@ export function useEditorPaneLiveSync({
                 resetUndo: !!senderVersion || !!droppedPaneMirror,
                 asSent: !!senderVersion,
               });
-              if (
-                documentKey.kind === "codex" &&
-                !editor.state.doc.eq(before)
-              ) {
-                adoptPeerBodySource(documentKey, senderVersion);
+              if (!editor.state.doc.eq(before)) {
+                if (documentKey.kind === "tree")
+                  sceneBodyBaselineRef.current = null;
+                if (documentKey.kind === "codex")
+                  adoptPeerBodySource(documentKey, senderVersion);
               }
             });
             markEnd("editor.externalSync.setContent");
@@ -235,6 +237,7 @@ export function useEditorPaneLiveSync({
     isDirtyRef,
     loadedDocumentKeyRef,
     mutationGate,
+    sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     sceneDocumentKey,
     schedule,

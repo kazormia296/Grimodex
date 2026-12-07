@@ -22,14 +22,17 @@ const {
 } = vi.hoisted(() => ({
   mockLoadSceneFull: vi.fn(),
   mockLoadAuthorshipSpans: vi.fn().mockResolvedValue([]),
-  mockPersist: vi.fn().mockResolvedValue({
-    placedBeatPreview: null,
-    unplacedBeatPreview: null,
-    contentVersion: 1,
-    contentUpdatedAt: "2026-08-11T00:00:00.000Z",
-    dbTransactionCount: 1,
-    foreshadowRows: [],
-  }),
+  mockPersist: vi
+    .fn()
+    .mockImplementation(async (_id, doc: { toJSON(): unknown }) => ({
+      contentJson: JSON.stringify(doc.toJSON()),
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      contentVersion: 1,
+      contentUpdatedAt: "2026-08-11T00:00:00.000Z",
+      dbTransactionCount: 1,
+      foreshadowRows: [],
+    })),
   mockToastError: vi.fn(),
   mockToastInfo: vi.fn(),
   createdEditors: [] as unknown[],
@@ -457,6 +460,11 @@ describe("LinearSceneBlock: 本文消失ガード", () => {
         expect.anything(),
         {
           baseVersion: 0,
+          sceneBodyBaseline: {
+            version: 0,
+            contentJson: MENTION_CONTENT,
+            unplacedBeatsDoc: "[]",
+          },
           timelapseDocumentIdentity: {
             domain: "editor",
             entityId: "scene-0001",
@@ -741,6 +749,11 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
     await saveScene("scene-0001");
     expect(mockPersist).toHaveBeenCalledWith("scene-0001", expect.anything(), {
       baseVersion: 0,
+      sceneBodyBaseline: {
+        version: 0,
+        contentJson: MENTION_CONTENT,
+        unplacedBeatsDoc: "[]",
+      },
       timelapseDocumentIdentity: {
         domain: "editor",
         entityId: "scene-0001",
@@ -860,10 +873,11 @@ describe("LinearSceneBlock: flush/dirty/resync インフラ配線", () => {
     await renderLoaded();
     lastEditor().commands.insertContentAt(1, "編集A");
     expect(mockDirtyTabIds.has("scene-0001")).toBe(true);
-    mockPersist.mockImplementationOnce(async () => {
+    mockPersist.mockImplementationOnce(async (_id, doc) => {
       // 保存の await 中に次の編集が入る
       lastEditor().commands.insertContentAt(1, "編集B");
       return {
+        contentJson: JSON.stringify(doc.toJSON()),
         placedBeatPreview: null,
         unplacedBeatPreview: null,
         contentVersion: 1,
@@ -1300,9 +1314,10 @@ describe("LinearSceneBlock: 未配置ビートだけの変更", () => {
   beforeEach(() => {
     store().resetForProject();
     savedBeatsDocs = [];
-    mockPersist.mockImplementation(async (_sceneId, _doc, options) => {
+    mockPersist.mockImplementation(async (_sceneId, doc, options) => {
       savedBeatsDocs.push(options.unplacedBeatsDoc);
       return {
+        contentJson: JSON.stringify(doc.toJSON()),
         placedBeatPreview: null,
         unplacedBeatPreview: null,
         contentVersion: 1,
@@ -1685,6 +1700,7 @@ describe("LinearSceneBlock: 画面を通さない書込みの後の版の引継�
         db.unplacedBeatsDoc = options.unplacedBeatsDoc!;
         db.version += 1;
         return {
+          contentJson: db.content,
           placedBeatPreview: null,
           unplacedBeatPreview: null,
           contentVersion: db.version,
