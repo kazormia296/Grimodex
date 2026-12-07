@@ -641,8 +641,11 @@ export function MapCanvas() {
       );
       setPositions((prev) => {
         const existing = new Set(prev.map((p) => p.id));
+        const placedStickies = new Set(prev.map((p) => p.stickyId));
         const added = [branchPosition, ...stickyPositions].filter(
-          (p) => !existing.has(p.id),
+          (p) =>
+            !existing.has(p.id) &&
+            (p.stickyId === null || !placedStickies.has(p.stickyId)),
         );
         return [...prev, ...(added as MapNodePositionRecord[])];
       });
@@ -656,11 +659,17 @@ export function MapCanvas() {
         }
         return [...byId.values()];
       });
-      const capturedIds = new Set(snapshot.edges.map((e) => e.id));
-      setUserEdges((prev) => [
-        ...prev.filter((e) => !capturedIds.has(e.id)),
-        ...edges,
-      ]);
+      setUserEdges((prev) => {
+        if (edges === null) {
+          const existing = new Set(prev.map((e) => e.id));
+          return [
+            ...prev,
+            ...snapshot.edges.filter((e) => !existing.has(e.id)),
+          ];
+        }
+        const capturedIds = new Set(snapshot.edges.map((e) => e.id));
+        return [...prev.filter((e) => !capturedIds.has(e.id)), ...edges];
+      });
     },
     [setAiBranches, setPositions, setStickies, setUserEdges, t],
   );

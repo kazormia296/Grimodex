@@ -299,11 +299,13 @@ export async function deleteAiBranchForHistory(
 export async function restoreAiBranchForHistory(
   snapshot: AiBranchSnapshot,
   lease: CanonicalHistoryWriteLease,
-): Promise<{ edges: MapEdge[]; missingEdgeCount: number }> {
+): Promise<{ edges: MapEdge[] | null; missingEdgeCount: number }> {
   await restoreAiBranchSnapshot(snapshot, lease.acquire());
   lease.committed();
+  // A failed readback must not invalidate an already committed replay.
+  const saved = await listUserEdges(snapshot.branch.boardId).catch(() => null);
+  if (saved === null) return { edges: null, missingEdgeCount: 0 };
   const capturedIds = new Set(snapshot.edges.map((edge) => edge.id));
-  const saved = await listUserEdges(snapshot.branch.boardId);
   const edges = saved.filter((edge) => capturedIds.has(edge.id));
   return { edges, missingEdgeCount: capturedIds.size - edges.length };
 }

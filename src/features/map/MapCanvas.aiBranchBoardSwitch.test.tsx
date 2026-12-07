@@ -22,6 +22,7 @@ import type { Project } from "@/features/project/api";
 import i18next from "@/lib/i18n";
 import * as mapEdges from "./hooks/useMapEdges";
 import * as mapNodes from "./hooks/useMapNodes";
+import * as mapApi from "./mapApi";
 import { useMapStore } from "./mapStore";
 
 const h = vi.hoisted(() => ({
@@ -459,8 +460,16 @@ describe("MapCanvas sticky history guard routing", () => {
   );
 });
 
-it.each(["Delete キー", "× ボタン", "一括削除", "生成のやり直し"])(
-  "%s で枝を復元すると保存済みの線に揃え、戻らなかった線を一度だけ知らせる",
+const branchRestoreEntries = [
+  "Delete キー",
+  "× ボタン",
+  "一括削除",
+  "生成のやり直し",
+  "× ボタン（復元後の読み直し失敗）",
+];
+
+it.each(branchRestoreEntries)(
+  "%s で枝を復元した後の線と通知を更新する",
   async (entry) => {
     const edgesHook = vi.spyOn(mapEdges, "useMapEdges");
     const notice = vi.spyOn(toast, "warning").mockImplementation(() => "");
@@ -468,6 +477,7 @@ it.each(["Delete キー", "× ボタン", "一括削除", "生成のやり直し
     const generate = entry === "生成のやり直し";
     const bulk = entry === "一括削除";
     const branchOnly = !generate && !bulk;
+    const readFails = entry === "× ボタン（復元後の読み直し失敗）";
     const boardId = "board-a";
     const base = newBranchResult(boardId);
     const edge = (
@@ -530,6 +540,14 @@ it.each(["Delete キー", "× ボタン", "一括削除", "生成のやり直し
     h.deleteAiBranchForHistory.mockClear().mockResolvedValue(undefined);
 
     const user = await renderOnBoardA();
+    if (readFails) {
+      useGlobalHistoryStore.getState().push({
+        kind: "map",
+        label: "先に行った操作",
+        undo: vi.fn(),
+        redo: vi.fn(),
+      });
+    }
     if (generate) {
       await openDialogAndType(user);
       await user.click(screen.getByRole("button", { name: "生成" }));
@@ -578,6 +596,20 @@ it.each(["Delete キー", "× ボタン", "一括削除", "生成のやり直し
 
     const saved = { ...surviving, forwardLabel: "保存済みの新しいラベル" };
     h.edges.set(boardId, [unrelated, incoming, saved]);
+    if (readFails) {
+      vi.spyOn(mapApi, "updateUserEdge").mockResolvedValueOnce(saved);
+      await act(() =>
+        edgesHook.mock.lastCall![0].onUserEdgeLabelSave!(
+          saved.id,
+          "forwardLabel",
+          saved.forwardLabel,
+        ),
+      );
+      expect(canvasEdges()).toEqual([unrelated, saved]);
+      vi.mocked(mapApi.listUserEdges).mockRejectedValueOnce(
+        new Error("読み直せない"),
+      );
+    }
     const replay = generate ? "redo" : "undo";
     await act(() => useGlobalHistoryStore.getState()[replay]());
     expect(h.restoreAiBranchSnapshot).toHaveBeenCalledExactlyOnceWith(
@@ -586,10 +618,22 @@ it.each(["Delete キー", "× ボタン", "一括削除", "生成のやり直し
     );
     expect(renderedNodeIds()).toContain("ai_branch:branch-new");
     expect(renderedNodeIds()).toContain("sticky:sticky-new");
-    expect(canvasEdges()).toEqual([unrelated, incoming, saved]);
-    expect(notice).toHaveBeenCalledExactlyOnceWith(
-      "つなぐ先が無くなった線は戻せませんでした（1 本）。",
-    );
+    if (readFails) {
+      expect(useGlobalHistoryStore.getState()).toMatchObject({
+        canUndo: true,
+        canRedo: true,
+      });
+      expect(canvasEdges()).toEqual([unrelated, saved, incoming, missing]);
+      expect(edgesHook.mock.results.at(-1)?.value).toContainEqual(
+        expect.objectContaining({ id: "user:incoming" }),
+      );
+      expect(notice).not.toHaveBeenCalled();
+    } else {
+      expect(canvasEdges()).toEqual([unrelated, incoming, saved]);
+      expect(notice).toHaveBeenCalledExactlyOnceWith(
+        "つなぐ先が無くなった線は戻せませんでした（1 本）。",
+      );
+    }
 
     await act(() =>
       useGlobalHistoryStore.getState()[generate ? "undo" : "redo"](),
@@ -608,6 +652,68 @@ it.each(["Delete キー", "× ボタン", "一括削除", "生成のやり直し
     }
   },
 );
+
+it("付箋を元に戻した後で枝を元に戻すと、新しい付箋の配置だけを使う", async () => {
+  const nodes = vi.spyOn(mapNodes, "useMapNodes");
+  const boardId = "board-a";
+  const result = newBranchResult(boardId);
+  const [branchPosition, stickyPosition] = result.positions;
+  const [orphan] = result.stickies;
+  const snapshot = {
+    branch: result.branch,
+    branchPosition,
+    stickies: [{ ...orphan, aiBranchId: result.branch.id }],
+    stickyPositions: [stickyPosition],
+    edges: [],
+    spans: [],
+  };
+  const recreatedPosition = {
+    ...stickyPosition,
+    id: "pos-recreated",
+    x: 300,
+    y: 450,
+  };
+  const receipt = { maintenanceTransactionId: "tx", undoJournalId: "journal" };
+  const canvasStickyPositions = () =>
+    nodes.mock.lastCall![0].positions.filter((p) => p.stickyId === orphan.id);
+  h.aiBranches.set(boardId, [result.branch]);
+  h.stickies.get(boardId)!.push(...snapshot.stickies);
+  h.positions.get(boardId)!.push(...result.positions);
+  h.getAiBranchSnapshot.mockResolvedValue(snapshot);
+  h.deleteAiBranch.mockResolvedValue(receipt);
+  h.restoreAiBranchSnapshot.mockResolvedValue(receipt);
+  h.getSticky.mockResolvedValue(orphan);
+  h.deleteSticky.mockResolvedValue(undefined);
+  h.createSticky.mockResolvedValue({
+    sticky: orphan,
+    position: recreatedPosition,
+  });
+
+  const user = await renderOnBoardA();
+  await user.hover(screen.getByText(PROMPT));
+  fireEvent.click(
+    await screen.findByTitle(i18next.t("map.tooltip.deleteAiBranch")),
+  );
+  await waitFor(() =>
+    expect(renderedNodeIds()).not.toContain("ai_branch:branch-new"),
+  );
+
+  const stickyNode = document.querySelector('[data-id="sticky:sticky-new"]');
+  expect(stickyNode).not.toBeNull();
+  fireEvent.contextMenu(stickyNode!);
+  await user.click(
+    await screen.findByRole("menuitem", { name: i18next.t("common.delete") }),
+  );
+  await waitFor(() =>
+    expect(renderedNodeIds()).not.toContain("sticky:sticky-new"),
+  );
+
+  await act(() => useGlobalHistoryStore.getState().undo());
+  expect(canvasStickyPositions()).toEqual([recreatedPosition]);
+  await act(() => useGlobalHistoryStore.getState().undo());
+  expect(renderedNodeIds()).toContain("ai_branch:branch-new");
+  expect(canvasStickyPositions()).toEqual([recreatedPosition]);
+});
 
 describe("MapCanvas AI Branch — 確認中の board 切替", () => {
   it("生成中に board を切り替えても元 board に保存し、切替後の画面と履歴には反映しない", async () => {

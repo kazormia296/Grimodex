@@ -65,7 +65,7 @@ type Command = { kind: "map"; label: string } & Record<
   Replay,
   () => Promise<void>
 >;
-type Restoration = { edges: MapEdge[]; missingEdgeCount: number };
+type Restoration = { edges: MapEdge[] | null; missingEdgeCount: number };
 
 interface MapApi {
   createBoard(projectId: string, title: string): Promise<{ id: string }>;
@@ -200,7 +200,11 @@ beforeAll(async () => {
   };
   route = (command, args = {}) => handle(event, command, args);
   const seeded = ok<{ path: string; projectId: string }>(
-    await route("seed_sample_workspace", { language: "ja" }),
+    await route("seed_sample_workspace", {
+      language: "ja",
+      aiPolicy:
+        '{"preset":"full","toggles":{"chat":true,"bodyWrite":true,"analysis":true,"structureWrite":true,"knowledgeWrite":true}}',
+    }),
   );
   projectId = seeded.projectId;
   ok(await route("open_workspace", { path: seeded.path }));
