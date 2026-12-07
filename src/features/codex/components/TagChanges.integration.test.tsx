@@ -38,6 +38,7 @@ import {
   hasUnresolvedEditorChanges,
 } from "@/lib/editorQuiescence";
 import { useCodexStore } from "../codexStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "./CodexDetailContent";
 import { TagsChip } from "./TagsChip";
 
@@ -79,6 +80,7 @@ const conflict = { ok: false, error: "version conflict" };
 /** 1 件目の `codex_update` を止める。`started` は届いた数。 */
 let codexUpdate: { gate: Promise<void> | null; started: number };
 let failTagWrites: boolean;
+let failEntryReads: boolean;
 /** 次の `entity_tags_set` を止める。 */
 let tagWriteGate: Promise<void> | null;
 let toastStart: number;
@@ -185,6 +187,7 @@ beforeEach(() => {
   calls = [];
   codexUpdate = { gate: null, started: 0 };
   failTagWrites = false;
+  failEntryReads = false;
   tagWriteGate = null;
   toastStart = toast.getHistory().length;
   for (const table of [
@@ -233,6 +236,9 @@ beforeEach(() => {
         if (command === "db_execute") {
           const sql = args?.sql ?? "";
           try {
+            if (failEntryReads && sql.includes('from "codex_entries"')) {
+              return { ok: false, error: "read failed" };
+            }
             const statement = db.prepare(sql);
             const params = args?.params ?? [];
             if (statement.columns().length)
@@ -699,4 +705,27 @@ it("codex: タグの保存中に閉じても、未保存の印が残らず終了
   } finally {
     lease.release();
   }
+});
+
+it("codex: 一覧の控えだけが拒まれた後の読み直し失敗は、下書きの帯を出さない", async () => {
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await screen.findByRole("button", { name: /タグ追加|タグを追加|Add Tag/i });
+  // 知らせの届かない所で版が進み、控えの書き込みは版の違いで拒まれる。
+  expect(
+    updateCodexRow({ entryId: entry.id, projectId, baseVersion: 0 }).ok,
+  ).toBe(true);
+  await addTag("A");
+  await waitFor(() => expect(toasts().length).toBeGreaterThan(0));
+  expect(tagState("codex").links).toEqual(["A"]);
+  const before = toasts().length;
+  failEntryReads = true;
+  await act(async () => {
+    useExternalWriteStore
+      .getState()
+      .bumpReloadNonce({ kind: "codex", id: entry.id, phaseId: null });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  await waitFor(() => expect(toasts().length).toBeGreaterThan(before));
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
 });

@@ -424,6 +424,10 @@ export function CodexDetailContent({
     };
   }, [documentKey, entry.id]);
 
+  /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
+  const cancelTextSavesRef = useRef<() => void>(() => {});
+  const hasUnsavedDraftRef = useRef<() => boolean>(() => false);
+
   useEffect(() => {
     const seen = seenExternalReloadRef.current;
     const next = {
@@ -439,6 +443,20 @@ export function CodexDetailContent({
 
     let cancelled = false;
     draftBase.reloading += 1;
+    // 共有の帯は中央の読み直しの成功でも消える。下書きがある欄は、自分の読み直しが
+    // 成功するまで自分の帯で自動保存を止める（止めないと、版だけ届いた後に下書きが
+    // 外の値を上書きする）。
+    const holdDraft = () => {
+      if (!hasUnsavedDraftRef.current()) return;
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: draft.draftKey!,
+        sceneId: entry.id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: entry.id,
+      });
+    };
+    holdDraft();
     void (async () => {
       try {
         // Let a structural write that was already dispatched settle before
@@ -451,6 +469,9 @@ export function CodexDetailContent({
         }
         if (cancelled) return;
 
+        // 下書きは保存先を読めてから捨てる。先に捨てると、読みに失敗した時に保存も
+        // 退避もされなくなる（帯が出ている間は、自動保存は止まっている）。
+        cancelTextSavesRef.current();
         pendingStructuralPatchRef.current = {};
         editGenerationRef.current += 1;
         replaceDraftFromEntry(latest);
@@ -465,6 +486,9 @@ export function CodexDetailContent({
       } catch (error) {
         if (cancelled) return;
         toast.error(i18next.t("autoSave.failed", { reason: rootCause(error) }));
+        // 読んでいる間に保存が済んで下書きが無くなっていれば、帯を残さない。
+        if (hasUnsavedDraftRef.current()) holdDraft();
+        else useExternalWriteStore.getState().shiftConflict(draft.draftKey!);
       } finally {
         draftBase.reloading -= 1;
       }
@@ -923,11 +947,30 @@ export function CodexDetailContent({
     scheduleSummarySave,
   ]);
 
-  const handleReload = useCallback(() => {
+  cancelTextSavesRef.current = () => {
     cancelSummarySave();
     cancelContentSave();
     cancelNotesSave();
-  }, [cancelContentSave, cancelNotesSave, cancelSummarySave]);
+  };
+  hasUnsavedDraftRef.current = () =>
+    (
+      [
+        ["summary", summaryAutoSave, summaryRef],
+        ["content", contentAutoSave, contentRef],
+        ["notes", notesAutoSave, notesRef],
+      ] as const
+    ).some(([field, autoSave, value]) => {
+      const status = autoSave.status();
+      // 「保存中」は書いた後の版づくりの間も続くので、保存した値と違う時だけ数える。
+      return (
+        status === "unsaved" ||
+        (status === "saving" && value.current !== draftBase.saved[field])
+      );
+    }) ||
+    // 一覧の控え（tagsCache）はタグの保存が書いているので、下書きに数えない。
+    Object.keys(pendingStructuralPatchRef.current).some(
+      (key) => key !== "tagsCache",
+    );
 
   const handleTypeChange = async (newType: CodexEntryType) => {
     setType(newType);
@@ -1300,7 +1343,6 @@ export function CodexDetailContent({
           await handleKeepMine();
           draft.drop();
         }}
-        onReload={handleReload}
       />
       {readOnly && <CodexEditLockBanner />}
       <CodexEntryHeader
