@@ -57,16 +57,34 @@ function stickyField(stickies: readonly EditorSticky[] | undefined): {
   };
 }
 
+/** Codex の項目の付箋のうち、指定の段階（null は項目の base）の分。 */
+function codexStickiesOf(
+  stickies: readonly EditorSticky[] | undefined,
+  phaseId: string | null,
+): EditorSticky[] | undefined {
+  return stickies?.filter(
+    (sticky) =>
+      sticky.documentKey.kind === "codex" &&
+      sticky.documentKey.phaseId === phaseId,
+  );
+}
+
 /**
  * Codex のフェーズの欄。読めたら（0 件でも）`phases`、読めなかったら `phasesUnreadable`。
  * 読んでいない呼び出し（undefined）は欄を足さない（旧い記録と同じ形）。
  */
 function phaseFields(
   phases: CodexPhaseSnapshot | undefined,
+  stickies: readonly EditorSticky[] | undefined,
 ): Pick<CodexEntryPayload, "phases" | "phasesUnreadable"> {
   if (phases === undefined) return {};
   if (phases === "unreadable") return { phasesUnreadable: true };
-  return { phases };
+  return {
+    phases: phases.map((phase) => ({
+      ...phase,
+      ...stickyField(codexStickiesOf(stickies, phase.id)),
+    })),
+  };
 }
 
 /**
@@ -235,15 +253,9 @@ export interface CaptureCodexOpts {
 export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   const { projectId, entry, categoryLabel, iconName, tempId } = opts;
   const bodyText = extractPlainText(entry.content ?? "");
-  // フェーズの付箋の復元は今回の範囲外なので、base の付箋だけ残す。
-  const kept = stickyField(
-    opts.stickies?.filter(
-      (sticky) =>
-        sticky.documentKey.kind === "codex" &&
-        sticky.documentKey.phaseId === null,
-    ),
-  );
-  const phaseData = phaseFields(opts.phases);
+  // base の付箋は記録の直下に、段階の付箋はその段階の欄の中に残す。
+  const kept = stickyField(codexStickiesOf(opts.stickies, null));
+  const phaseData = phaseFields(opts.phases, opts.stickies);
   const hasPhaseData =
     phaseData.phasesUnreadable === true || (phaseData.phases?.length ?? 0) > 0;
   // 概要 + 本文の両方が空の Codex は保存しない。
