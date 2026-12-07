@@ -309,6 +309,8 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         }
         if (versionConflict) {
           if (cmd.retainOnVersionConflict) {
+            // 残る段でも、再生中に外の書込みが先に除いていれば無くなっている。
+            droppedByConflict = !state.past.includes(cmd);
             return { ...state, isReplaying: false };
           }
           // 再生中に外の書込みが先に除いた場合も、この段は無くなる。
@@ -391,6 +393,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         }
         if (versionConflict) {
           if (cmd.retainOnVersionConflict) {
+            droppedByConflict = !state.future.includes(cmd);
             return { ...state, isReplaying: false };
           }
           droppedByConflict = true;

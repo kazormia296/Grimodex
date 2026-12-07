@@ -1121,6 +1121,36 @@ describe("版の衝突で段が外れた時の知らせ", () => {
     expect(dropped).not.toHaveBeenCalled();
   });
 
+  it.each(["undo", "redo"] as const)(
+    "残る段でも、%s の再生中に外の書込みが除いていれば知らせる",
+    async (direction) => {
+      history().push(
+        step({
+          retainOnVersionConflict: true,
+          [direction]: async () => {
+            history().invalidateForEntity("codex", "e");
+            conflict();
+          },
+        }),
+      );
+      if (direction === "redo") await history().undo();
+      await history()[direction]();
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([]);
+      expect(dropped).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("残る段は、やり直しの衝突でも知らせない", async () => {
+    history().push(
+      step({ retainOnVersionConflict: true, redo: async () => conflict() }),
+    );
+    await history().undo();
+    await history().redo();
+    expect(history().future).toHaveLength(1);
+    expect(dropped).not.toHaveBeenCalled();
+  });
+
   it("版の衝突でない失敗では知らせない", async () => {
     history().push(
       step({
