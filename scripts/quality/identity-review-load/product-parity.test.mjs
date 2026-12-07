@@ -251,9 +251,10 @@ test("一括承認の旗の出どころ：renderer は製品の関数で safe �
 // ---- seed を落とす経路（#894・#906）--------------------------------------------------------------
 
 // 落とすのは、訂正の規則が当たらず（summary が無い）、名簿に当たらない表記だけ。規則が当たる表記は落とさず確認待ちに出す
-// （DR-M3-41）。測定の道具は規則の無い DB で走るので、「提案の集合 ＝ seed の集合 − 落とした表記」の式は変わらない。
+// （DR-M3-41）。名簿に当たるかは、別人の規則で除いた後の照合の結果（fields の existingRef・existingCandidates）で見る
+// （DR-M3-50 (3)）。測定の道具は規則の無い DB で走るので、除く物は無く、「提案の集合 ＝ seed の集合 − 落とした表記」の式は変わらない。
 const SEED_DROP_GUARD =
-  /if \(\s*!identityCorrectionBinding\.summary &&\s*existingResolution\.status === "none"\s*\) \{/u;
+  /if \(\s*!identityCorrectionBinding\.summary &&\s*!fields\.existingRef &&\s*!fields\.existingCandidates\s*\) \{/u;
 
 test("seed を落とす経路：呼び名と却下済みの表記だけを、planner の前段で落として projection に残す。planner は seed を飛ばさない", () => {
   const api = product("codex/codexStructureExtractionApi.ts");
@@ -442,7 +443,7 @@ test("seed を落とす経路：製品の seed の loop で seed を捨てるの
     flat(inside(loop, m.index + 3)),
   );
   assert.deepEqual(conditions, [
-    '!identityCorrectionBinding.summary&&existingResolution.status==="none"',
+    "!identityCorrectionBinding.summary&&!fields.existingRef&&!fields.existingCandidates",
     "relationalKind",
     "dismissedKeys.has(surfaceKey)",
   ]);
@@ -457,9 +458,10 @@ test("seed を落とす経路：製品の seed の loop で seed を捨てるの
     loop.match(/seedIdentityCorrectionBindings\.push\(/gu).length,
     1,
   );
+  // 積むのは、その表記の規則の結果に、除いた規則の版 ID と除く前の照合を足した 1 件（DR-M3-50 (3)(6)）。
   assert.match(
     loop,
-    /seedIdentityCorrectionBindings\.push\(identityCorrectionBinding\);\s*seeds\.push\(\{/u,
+    /seedIdentityCorrectionBindings\.push\(\{\s*\.\.\.identityCorrectionBinding,\s*excludedRuleRevisionIds,\s*matchWithoutExclusions,?\s*\}\);\s*seeds\.push\(\{/u,
   );
   // seeds.push は loop の本体の最上位の 1 文（条件・短絡の中に入れない）。
   const iPush = loop.indexOf("seeds.push(");
