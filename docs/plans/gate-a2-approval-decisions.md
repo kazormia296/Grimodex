@@ -113,6 +113,8 @@ legacy の送信（`send_agent_message`）で、応答の記録が成功した�
 
 旗を開ける前に残るもの：旧い発行の停止と、保護の道具が交換由来の許可を必須にする分岐（3-4②）。記録が有効な時は、許可の消費の後に台帳の更新の await があり、その間に main が Stop を受けても書込みが進み得る（`agentLedgerSettle` の `dispatch` の静的な読み。実行では確かめていない）。3-4② で、交換由来の許可は「回がまだ開いているか・窓の世代」を、Native を呼ぶ直前の同期の検査に足す。開始（`begin`）の側で記録の書込みと中断の合図を競わせるかは未決のまま（上の表）。実の通知を通した Stop・再読込・作品／workspace／profile の切替・quit、`changed` の直後の `get`、失効の後の `answer`、再起動の後の `begin` は、実 main の往復の spec（3-5）で固定する。今の試験は呼び手と router の単体まで。
 
+3-4① の呼び手による `main.cjs` の増分は 84,230 byte（4,345,932 → 4,430,162、gzip -9 で +16,977）。外部の依存は足していない。増えるのは呼び手と、main の対象の読み口・承認カードの builder（旗は閉じたままだが、bundler は定数を畳まないので取り込まれる）。
+
 DR-A3-9 の `ask_user` slot 保持を前提にする。Stop では pending Interaction が取消され、workspace／profile 切替・quit・timeout では Run が中断し pending Interaction を残す。2a の index は維持し、Release B 版に差し替える。
 
 ## 5. 影響と PR の分け方
