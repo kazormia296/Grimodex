@@ -180,6 +180,10 @@ export function createChatResearchSubagentHandler({
     }
     callCount++;
     const childTokenBudget = Math.max(2_000, Math.floor(tokenBudget * 0.5));
+    const resultTokenCap = Math.max(
+      1,
+      Math.floor(childTokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
+    );
     const childMaxCalls = Math.max(3, Math.floor(parentMaxToolCalls / 2));
     const childMessages: AgentMessagePayload[] = [
       { role: "system", content: systemPrompt },
@@ -253,7 +257,9 @@ export function createChatResearchSubagentHandler({
         },
         executeTool: async (name, toolCallId, params) => {
           assertTurnAuthority();
-          return executeReadOnlyTool(name, toolCallId, params);
+          return executeReadOnlyTool(name, toolCallId, params, {
+            resultTokenCap,
+          });
         },
         onProgress: (progress) => {
           if (isCurrentTurn()) set({ subAgentProgress: progress });
@@ -536,10 +542,10 @@ interface UsedIdsRecord {
  * ターンの開始時に 1 回作る、tool に渡す文脈（S1-B PR-B2）。
  *
  * `currentSceneId` は IR の gate と独立して turn の開始時に固定する。
- * IR が無効、または private Agent でない送信では scene だけを束ねる。
+ * IR が無効、または private Agent でない送信では scene と結果上限を束ねる。
  *
- * IR が有効なとき：main には `{ currentSceneId, scope, ir }`、sub-agent には
- * `{ currentSceneId, scope }` を渡す（IR は sub-agent に構造で渡さない）。
+ * IR が有効なときはさらに scope と ir を渡す（IR は sub-agent に構造で渡さない）。
+ * sub-agent は子ループの結果上限を渡す。
  * `scope.currentSceneId` は turn 開始時の値で、tool の中では store を読み直さない。
  * `usedIds` は tool call の `params` object を鍵にして持ち、`onToolComplete` の先頭で
  * `attachUsedIds(record)` が record へ写す。
@@ -560,15 +566,23 @@ export function createChatTurnToolContext(input: {
   irCounts: () => ChatIrCapability["counter"];
 } {
   const currentSceneId = input.currentSceneId || null;
+  const resultTokenCap = Math.max(
+    1,
+    Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
+  );
   if (!CHAT_AGENT_IR_ENABLED || !input.enabled) {
     return {
       executeTool: (name, toolCallId, params, authorization) =>
         input.executeTool(name, toolCallId, params, authorization, {
           currentSceneId,
+          resultTokenCap,
           ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
         }),
-      executeReadOnlyTool: (name, toolCallId, params) =>
-        input.executeReadOnlyTool(name, toolCallId, params, { currentSceneId }),
+      executeReadOnlyTool: (name, toolCallId, params, capContext) =>
+        input.executeReadOnlyTool(name, toolCallId, params, {
+          ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+          currentSceneId,
+        }),
       attachUsedIds: () => {},
       irCounts: () => ({ calls: 0, chars: 0 }),
     };
@@ -580,10 +594,7 @@ export function createChatTurnToolContext(input: {
   const used = new WeakMap<object, ChatIrUsedIds>();
   const ir: ChatIrCapability = {
     workspacePath: input.workspacePath,
-    tokenCap: Math.max(
-      1,
-      Math.floor(input.tokenBudget * AGENT_LOOP_TOOL_RESULT_TOKEN_CAP_RATIO),
-    ),
+    tokenCap: resultTokenCap,
     counter: { chars: 0, calls: 0 },
     assertCurrent: input.assertTurnAuthority,
     noteUsedIds: (key, revisionIds, eventIds) => {
@@ -600,12 +611,17 @@ export function createChatTurnToolContext(input: {
     executeTool: (name, toolCallId, params, authorization) =>
       executeTool(name, toolCallId, params, authorization, {
         currentSceneId,
+        resultTokenCap,
         scope,
         ir,
         ...(AGENT_RUN_NOTIFY_ENABLED ? { includeSourceBasis: true } : {}),
       }),
-    executeReadOnlyTool: (name, toolCallId, params) =>
-      executeReadOnlyTool(name, toolCallId, params, { currentSceneId, scope }),
+    executeReadOnlyTool: (name, toolCallId, params, capContext) =>
+      executeReadOnlyTool(name, toolCallId, params, {
+        ...(capContext && { resultTokenCap: capContext.resultTokenCap }),
+        currentSceneId,
+        scope,
+      }),
     attachUsedIds: (record) => {
       const note = used.get(record.params);
       if (note) record.usedIds = note;

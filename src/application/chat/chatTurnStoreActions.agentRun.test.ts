@@ -12,6 +12,7 @@ import * as chatApi from "@/features/chat/chatApi";
 import { DEFAULT_AI_SETTINGS, useAiSettingsStore } from "@/features/chat/store";
 import { runAgentLoop } from "@/features/chat/agent/agentLoop";
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
+import { executeTool } from "@/features/chat/agent/toolExecutors";
 import { useChatStore } from "@/features/chat/chatStore";
 import { setCurrentImeWorkspaceIdentity } from "@/features/ime/workspaceScope";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -49,6 +50,7 @@ vi.mock("@/features/chat/agent/agentLoop", async (importOriginal) => {
     await importOriginal<typeof import("@/features/chat/agent/agentLoop")>();
   return { ...actual, runAgentLoop: vi.fn(actual.runAgentLoop) };
 });
+vi.mock("@/features/chat/agent/toolExecutors", { spy: true });
 vi.mock("@/features/chat/contextBuilder", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/chat/contextBuilder")>()),
   ensureTokenizer: async () => {},
@@ -170,6 +172,33 @@ function deferred() {
 }
 
 describe("AgentRun の開始から保存まで", () => {
+  it("passes the parent loop's result cap to the chronicle tool", async () => {
+    vi.mocked(chatApi.sendAgentMessage).mockResolvedValueOnce({
+      blocks: [
+        { type: "tool_use", name: "list_events", id: "events", input: {} },
+      ],
+      stopReason: "tool_use",
+    });
+    vi.mocked(executeTool).mockResolvedValueOnce({
+      name: "list_events",
+      toolCallId: "events",
+      content: { events: [] },
+      summary: "0 events",
+      tokensUsed: 5,
+    });
+    await useChatStore.getState().sendMessage("年表を読んで");
+    const [loop] = vi.mocked(runAgentLoop).mock.calls[0]!;
+    expect(executeTool).toHaveBeenCalledExactlyOnceWith(
+      "list_events",
+      "events",
+      {},
+      undefined,
+      expect.objectContaining({
+        resultTokenCap: Math.max(1, Math.floor(loop.tokenBudget * 0.25)),
+      }),
+    );
+  });
+
   it("結果、質問、回答、計数を順に送り、遅い通知も次の送信より先に通す", async () => {
     const firstCut = deferred();
     invokeCheckpoint.mockImplementationOnce(() => firstCut.promise);

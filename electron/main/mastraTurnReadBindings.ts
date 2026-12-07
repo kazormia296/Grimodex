@@ -31,6 +31,7 @@ import {
 import { extractPlainText } from "../shared/readDomain/features/codex/prosemirrorTextExtractor.js";
 import type { CoreReadExecutor } from "../shared/readDomain/core/toolResult.js";
 import type { MastraAgentToolBinding } from "./mastra/agentRuntime.js";
+import { TOOL_RESULT_TOKEN_CAP_RATIO } from "./mastra/agentLoopRules.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createMainTypedReads } from "./mastraRead/typed.js";
 import type { MainReadHooks } from "./mastraRead/nativeCall.js";
@@ -114,7 +115,13 @@ export async function createTurnReadBindings(options: {
         extractPlainText,
       }),
     ),
-    ...createChronicleReadExecutors(chronicle.ctx),
+    ...createChronicleReadExecutors({
+      ...chronicle.ctx,
+      resultTokenCap: Math.max(
+        1,
+        Math.floor(request.loop.tokenBudget * TOOL_RESULT_TOKEN_CAP_RATIO),
+      ),
+    }),
     ...createChronicleSearchExecutors(
       createMainChronicleSearchContext({
         db,

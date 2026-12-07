@@ -68,6 +68,7 @@ vi.mock("@/features/chat/agent/toolExecutors", async (original) => ({
   ...(await original<typeof import("@/features/chat/agent/toolExecutors")>()),
   executeTool: mocks.tool,
 }));
+vi.mock("@/features/chat/agent/agentLoop", { spy: true });
 
 const status: AgentRunInterruptedStatus = {
   status: "found",
@@ -768,6 +769,35 @@ it("出典付き tool が続けて呼ばれても元の assistant の予約は�
   });
   expect(mocks.add.mock.invocationCallOrder[0]).toBeLessThan(
     mocks.tool.mock.invocationCallOrder[0],
+  );
+});
+
+it("passes the resumed loop's result cap and original scene to the chronicle tool", async () => {
+  const { resume } = await setup();
+  const { runAgentLoop } = await import("@/features/chat/agent/agentLoop");
+  const params = { codexId: "character" };
+  mocks.send.mockResolvedValueOnce({
+    blocks: [
+      {
+        type: "tool_use",
+        name: "get_character_timeline",
+        id: "timeline",
+        input: params,
+      },
+    ],
+    stopReason: "tool_use",
+  });
+  await resume!();
+  const [loop] = vi.mocked(runAgentLoop).mock.calls[0]!;
+  expect(mocks.tool).toHaveBeenCalledExactlyOnceWith(
+    "get_character_timeline",
+    "timeline",
+    params,
+    undefined,
+    expect.objectContaining({
+      currentSceneId: claimed.bundle.turn.activeSceneId,
+      resultTokenCap: Math.max(1, Math.floor(loop.tokenBudget * 0.25)),
+    }),
   );
 });
 

@@ -77,6 +77,9 @@ const CHRONICLE_POSITION_GUIDANCE =
 const CHRONICLE_CURRENT_SCENE_GUIDANCE =
   " currentScene {id, title, time} is the scene positions are measured from (null if no scene is open or it is archived). time.source: 'scene' (its own date), 'stamped' (from a linked event), 'proxy' (estimated from an earlier scene), 'none' (undetermined); time.precision 'unknown' means that date is tentative.";
 
+const CHRONICLE_LIST_OMITTED_GUIDANCE =
+  " If the list is too long for one result, events are left out (kept: those nearest the current scene, or the earliest ones if there is none) and counted in omitted {earlier, later, undated}.";
+
 const CHRONICLE_POSITION_REFERENCE =
   " position is relative to the current scene (as in list_events). 'current' means the author linked the event to this scene, even if its date is earlier, later, or missing; with an estimated scene date, overlapping events are 'before'.";
 
@@ -350,7 +353,8 @@ export function createM4ReadToolDefinitions(): AgentReadToolDefinition[] {
         "List the story-chronicle events (the in-world fabula timeline, distinct from reading order) of the current project, sorted by story date and time, with undated events last. Optionally filter by kind ('birth' | 'death' | 'generic'). Each event returns id, title, kind, ordinal, startTime (days from the in-world epoch; may be null when only the order is known), startDate (the calendar-formatted date string, e.g. 'Year 1267, 4月3日'; null when there is no calendar or the date granularity is unset), and the primary character's name. Use to answer 'when did X happen' or to survey the timeline." +
         REVEAL_SCENE_GUIDANCE +
         CHRONICLE_POSITION_GUIDANCE +
-        CHRONICLE_CURRENT_SCENE_GUIDANCE,
+        CHRONICLE_CURRENT_SCENE_GUIDANCE +
+        CHRONICLE_LIST_OMITTED_GUIDANCE,
       inputSchema: {
         type: "object",
         properties: {
