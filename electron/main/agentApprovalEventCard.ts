@@ -34,7 +34,7 @@ export interface AgentApprovalEventCardFacts {
   readonly refLabels: AgentApprovalRefLabels;
 }
 
-function readObject(value: unknown): object {
+export function readObject(value: unknown): object {
   if (value === null || typeof value !== "object" || Array.isArray(value))
     throw new Error("Expected a preview object");
   const prototype: unknown = Object.getPrototypeOf(value);
@@ -46,7 +46,7 @@ function readObject(value: unknown): object {
   return value;
 }
 
-function readOwn(value: object, key: string | number): unknown {
+export function readOwn(value: object, key: string | number): unknown {
   const property = Object.getOwnPropertyDescriptor(value, key);
   if (property && Object.hasOwn(property, "value")) return property.value;
   if (property || key in value) throw new Error("Unsupported preview property");
