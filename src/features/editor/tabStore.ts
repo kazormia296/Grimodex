@@ -400,6 +400,9 @@ const createTabStore: StateCreator<TabState> = (set, get) => {
       set({ isDraggingTab: v });
     },
     toggleLinearMode() {
+      // 入る時も戻る時も、差分の持ち主の画面が外れる。AI の差分が保留の間は保存が
+      // 止まっているので、外すと差分の前の未保存の本文も失われる。他の離脱と同じく止める。
+      if (guardInlineAiPending()) return;
       const { isLinearMode, secondaryGroupOpen } = get();
       // Entering replaces the active EditorPane; leaving destroys every
       // mounted LinearSceneBlock. Keep the surface that owns a conflicted

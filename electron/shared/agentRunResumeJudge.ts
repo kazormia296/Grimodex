@@ -40,6 +40,7 @@ export interface ResumeJudgeEntry extends ResolvableCodexContextEntry {
 export interface ResumeJudgeNow {
   entries: readonly ResumeJudgeEntry[];
   phases: readonly CodexEntryPhase[];
+  trashedHiddenEntryIds?: ReadonlySet<string>;
   sceneTimeIndex: SceneTimeIndex;
   resolutionMode: CodexResolutionState;
 }
@@ -111,18 +112,28 @@ export function judgeResume(
     if ("available" in now) {
       return { kind: now.available === false ? "unavailable" : "unverifiable" };
     }
+    const { trashedHiddenEntryIds } = now;
     if (
       exposure?.complete !== true ||
       !Array.isArray(exposure.items) ||
       !isNullableText(exposure.anchorSceneId) ||
       !Array.isArray(now.entries) ||
-      !Array.isArray(now.phases)
+      !Array.isArray(now.phases) ||
+      (trashedHiddenEntryIds !== undefined &&
+        !(trashedHiddenEntryIds instanceof Set))
     ) {
       return { kind: "unverifiable" };
+    }
+    for (const id of trashedHiddenEntryIds ?? []) {
+      if (!isId(id)) return { kind: "unverifiable" };
     }
     const items: readonly ResumeExposureItem[] = exposure.items;
     for (const item of items) {
       if (!isValidExposureItem(item)) return { kind: "unverifiable" };
+    }
+    // 他の項目が「判定できない」でも、呼び手が markHidden できるように先に見る。
+    if (items.some(({ entryId }) => trashedHiddenEntryIds?.has(entryId))) {
+      return { kind: "blocked_hidden" };
     }
 
     const entries = new Map<string, ResumeJudgeEntry>();

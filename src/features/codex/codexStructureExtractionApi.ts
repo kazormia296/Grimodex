@@ -166,9 +166,11 @@ import {
   relationEndpointsReady,
 } from "./extraction/relationApplicability";
 import {
+  BLOCKED_REASON_IDENTITY_RULE_EXCLUDED,
   BLOCKED_REASON_LEARNED_RULE_CHANGED,
   BLOCKED_REASON_RELATION_DUPLICATE,
   BLOCKED_REASON_RELATION_SELF,
+  CodexIdentityRuleExcludedError,
 } from "./extraction/blockedReasons";
 import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import {
@@ -1989,6 +1991,7 @@ export async function startCodexStructureExtraction(
         ? ("blocked" as const)
         : ("applicable" as const),
       displayTitle: item.proposal.payload.canonicalName,
+      originSurface: item.proposal.payload.canonicalName,
       proposal: item.proposal,
       evidence: (() => {
         const quotes = evidenceByHypothesisId.get(item.hypothesisId);
@@ -3520,6 +3523,7 @@ function rebuildEntityFromNative(args: {
     status: args.native.status,
     applicability,
     displayTitle: proposal.payload.canonicalName,
+    originSurface: args.native.identityOriginSurface,
     proposal,
     evidence,
     safety,
@@ -5040,6 +5044,9 @@ export async function decideCodexStructureProposal(args: {
       if (args.bulkExactBind) {
         throw new BulkExactBindNoLongerSafeError("no-longer-safe");
       }
+      if ((proposal as CodexEntityReviewProposal).identityRuleExcluded) {
+        throw new CodexIdentityRuleExcludedError(args.proposalId);
+      }
       throw new Error(
         `Cannot approve Entity ${args.proposalId}: ${BLOCKED_REASON_LEARNED_RULE_CHANGED}`,
       );
@@ -5228,15 +5235,14 @@ export async function decideCodexStructureProposal(args: {
       await resyncReviewAfterEditFailure(scope);
       if (
         error instanceof Error &&
-        error.message.includes("NEX_CODEX_IDENTITY_RULE_EXCLUDED")
+        error.message.includes(BLOCKED_REASON_IDENTITY_RULE_EXCLUDED)
       ) {
         if (args.bulkExactBind) {
           throw new BulkExactBindNoLongerSafeError("no-longer-safe");
         }
-        throw new Error(
-          `Cannot approve Entity ${args.proposalId}: ${BLOCKED_REASON_LEARNED_RULE_CHANGED}`,
-          { cause: error },
-        );
+        throw new CodexIdentityRuleExcludedError(args.proposalId, {
+          cause: error,
+        });
       }
       throw error;
     }

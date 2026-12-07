@@ -14,7 +14,7 @@ type SavedResult = Omit<
 >;
 // renderer は判定しない（main が済ませた）ので、basis と露出は renderer に渡さない。
 type BatchResult = Omit<SavedResult, "basis" | "exposure">;
-type FixedResultKey =
+export type FixedResultKey =
   | Extract<ApprovalLedgerAction, `fixed_${string}`>
   | "stripped";
 type Checkpoint = Pick<
