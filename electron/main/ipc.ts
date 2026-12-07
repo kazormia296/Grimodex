@@ -29,6 +29,7 @@ import {
   dispatchAgentApprovalInvoke,
   type AgentApprovalIpcWiring,
 } from "./agentApprovalIpc.js";
+import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import {
@@ -1320,6 +1321,7 @@ export type LegacyRunRecording =
       readonly recorder: LegacyReplyRecorder &
         Parameters<typeof createAgentLedgerSettle>[0];
       readonly lifecycle?: AgentRunLifecycle;
+      readonly approvalHold?: LegacyAgentApprovalHold;
     };
 
 /** DR-A3-23: only the legacy provider loop passes through this hook. */
@@ -2377,6 +2379,30 @@ export function registerIpcRouter(
         if (cmd === MASTRA_AGENT_TURN_ANSWER_COMMAND && mastraForgedKey) {
           return { ok: true, value: { status: "refused", reason: "invalid" } };
         }
+        const approvalHold =
+          cmd === "send_agent_message" && legacyRunRecording.enabled
+            ? legacyRunRecording.approvalHold
+            : undefined;
+        let senderIsCurrent: (() => boolean) | undefined;
+        if (approvalHold && legacyRunRecording.enabled) {
+          try {
+            senderIsCurrent = legacyRunRecording.lifecycle?.watchSender?.(
+              event.sender,
+            );
+          } catch {
+            // 送信元の世代を確認できないため、この応答の承認は預からない。
+          }
+        }
+        const recordLegacyResponse = legacyRunRecording.enabled
+          ? (args: CommandArgs, response: unknown, model: unknown) =>
+              recordLegacyAgentResponse(
+                legacyRunRecording.recorder,
+                event.sender.id,
+                args,
+                response,
+                model,
+              )
+          : undefined;
         const dispatch = async (args = dispatchArgs): Promise<Envelope> => {
           // D-10 (DR-DA2-18): an admitted stream is recorded until its invoke
           // settles, so stage 2 can send it a typed terminal.
@@ -2432,16 +2458,27 @@ export function registerIpcRouter(
                         )
                       : undefined
                 : undefined,
-              recordLegacyAgentResponse: legacyRunRecording.enabled
-                ? (args, response, model) =>
-                    recordLegacyAgentResponse(
-                      legacyRunRecording.recorder,
-                      event.sender.id,
-                      args,
-                      response,
-                      model,
-                    )
-                : undefined,
+              recordLegacyAgentResponse:
+                recordLegacyResponse && approvalHold && senderIsCurrent
+                  ? async (args, response, model) => {
+                      const recorded = await recordLegacyResponse(
+                        args,
+                        response,
+                        model,
+                      );
+                      if (recorded) {
+                        await approvalHold({
+                          sender: event.sender,
+                          callerIdentity,
+                          args,
+                          response,
+                          model,
+                          senderIsCurrent,
+                        });
+                      }
+                      return recorded;
+                    }
+                  : recordLegacyResponse,
               issueAgentAuthorityCapabilities: (agentArgs, response) =>
                 issueAgentAuthorityCapabilitiesForSender(
                   event.sender.id,

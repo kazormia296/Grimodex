@@ -94,7 +94,7 @@ export function dispatchAgentApprovalInvoke(
           ...request,
           senderId: sender.id,
         });
-        return sender.isDestroyed()
+        return sender.isDestroyed() || profileClosed(profileEgress)
           ? fallback
           : (parseResult(result) ?? fallback);
       } catch {

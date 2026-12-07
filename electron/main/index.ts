@@ -47,7 +47,7 @@ import {
   nir1LocalGenerationLaunchFromApp,
   registerIpcRouter,
 } from "./ipc.js";
-import type { CommandArgs } from "./ipc.js";
+import type { CommandArgs, LegacyRunRecording } from "./ipc.js";
 import { createMastraAgentLoader } from "./mastraAgentLoader.js";
 import {
   createMainO200kTokenizer,
@@ -131,6 +131,7 @@ import {
   createAgentApprovalRuns,
   type AgentApprovalRunsChange,
 } from "./agentApprovalRuns.js";
+import { createLegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
 import {
   createAgentApprovalChangedHandler,
@@ -723,6 +724,8 @@ if (!gotSingleInstanceLock) {
     // candidate. Closed, no recorder, egress participant or timer is created
     // and the shutdown step below does nothing.
     const AGENT_RUN_RECORDING_ENABLED = false;
+    // A3 の記録の旗と 3-4② がそろってから開ける。
+    const LEGACY_AGENT_APPROVAL_ENABLED = false;
     // Gate A2's approval waits: one instance, shared by the recording and the
     // approval wiring. The change sink is plugged in by the wiring; until then
     // the waits are empty and nothing is reported.
@@ -756,6 +759,23 @@ if (!gotSingleInstanceLock) {
             legacyRunRecording: { enabled: false },
             shutdown: async () => undefined,
           };
+    // 閉じている間は、記録の組み立てが返した値をそのまま router へ渡す。
+    const legacyRunRecording: LegacyRunRecording =
+      LEGACY_AGENT_APPROVAL_ENABLED &&
+      backend &&
+      agentRunRecording.legacyRunRecording.enabled &&
+      agentRunRecording.approvalRecorder
+        ? {
+            ...agentRunRecording.legacyRunRecording,
+            approvalHold: createLegacyAgentApprovalHold({
+              backend,
+              profile: profileEgress,
+              recorder: agentRunRecording.approvalRecorder,
+              runs: agentApprovalRuns,
+              waits: agentApprovalWaits,
+            }),
+          }
+        : agentRunRecording.legacyRunRecording;
     // DA-2 (DR-DA2-17, DR-DA2-18): the activation's notices. Stage 2 resets
     // every window title to the product name and ends the streams in flight
     // with a typed terminal; every change reaches every window as a closed
@@ -1038,7 +1058,7 @@ if (!gotSingleInstanceLock) {
       aiStreamTerminals,
       mastraAgentTurnLaunch,
       mastraTurnOwner,
-      agentRunRecording.legacyRunRecording,
+      legacyRunRecording,
       undefined,
       createPanelWorkspaceFollow({
         windows: panelWindowControl,

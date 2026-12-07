@@ -41,9 +41,21 @@ describe("index.ts: the recording is built once, closed by one constant", () => 
 
   it("the router gets the factory's value, never a literal (a literal would bypass the closed flag)", () => {
     expect(INDEX).toMatch(
-      /mastraTurnOwner, agentRunRecording\.legacyRunRecording, undefined, createPanelWorkspaceFollow\(\{/,
+      /mastraTurnOwner, legacyRunRecording, undefined, createPanelWorkspaceFollow\(\{/,
     );
     expect(INDEX).not.toMatch(/\{ enabled: true/);
+  });
+
+  it("adds the legacy approval hold only when its flag and recording are open", () => {
+    expect(INDEX).toContain("const LEGACY_AGENT_APPROVAL_ENABLED = false;");
+    // 閉じている間は、記録の組み立てが返した値がそのまま router へ渡る。
+    expect(INDEX).toContain(
+      "const legacyRunRecording: LegacyRunRecording = LEGACY_AGENT_APPROVAL_ENABLED && backend && agentRunRecording.legacyRunRecording.enabled && agentRunRecording.approvalRecorder ? { ...agentRunRecording.legacyRunRecording, approvalHold: createLegacyAgentApprovalHold({ backend, profile: profileEgress, recorder: agentRunRecording.approvalRecorder, runs: agentApprovalRuns, waits: agentApprovalWaits, }), } : agentRunRecording.legacyRunRecording;",
+    );
+    expect(INDEX.match(/createLegacyAgentApprovalHold\(/g)).toHaveLength(1);
+    expect(codeOf("ipc.ts")).toContain(
+      'import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";',
+    );
   });
 
   it("shares one approval wait table across IPC and changes without new shutdown or egress hooks", () => {

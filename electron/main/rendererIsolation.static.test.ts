@@ -751,7 +751,7 @@ describe("DA-2: spellchecker、grant を伴わない activation、gate の entry
       "createProfileActivationController({ backend, gate: profileEgress, inFlight: mainGrantInFlight, confirm: profileActivationCiSeam?.confirm, });",
       // DR-JF-14: the panel follow precedes the approval wiring, the router's
       // last argument (Gate A2 3-3).
-      "mainGrant, profileActivation, aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, agentRunRecording.legacyRunRecording, undefined, createPanelWorkspaceFollow({",
+      "mainGrant, profileActivation, aiStreamTerminals, mastraAgentTurnLaunch, mastraTurnOwner, legacyRunRecording, undefined, createPanelWorkspaceFollow({",
       "agentApprovalChangedSink.current = createAgentApprovalChangedHandler({ runs: agentApprovalRuns, waits: agentApprovalWaits, send: sendMainEventToWindow, });",
       "const agentApprovalWiring = createAgentApprovalIpcWiring({ runs: agentApprovalRuns, waits: agentApprovalWaits, });",
       "return Array.isArray(trusted) ? trusted : []; }, }), agentApprovalWiring, );",
