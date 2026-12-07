@@ -418,7 +418,7 @@ function createLiveWait(
       if (started) return;
       started = true;
       signal.addEventListener("abort", onAbort, { once: true });
-      if (live.card) live.expiresAtMs = now() + AGENT_APPROVAL_WAIT_TIMEOUT_MS;
+      live.expiresAtMs = now() + AGENT_APPROVAL_WAIT_TIMEOUT_MS;
       cancelTimer = setTimer(AGENT_APPROVAL_WAIT_TIMEOUT_MS, () =>
         settle({ kind: "timeout" }),
       );
@@ -934,6 +934,14 @@ export function createAgentApprovalExchange<
       input.projectId !== live.info.projectId
     ) {
       return "mismatch";
+    }
+    // タイマーが遅れて未発火でも、期限後の回答は受け付けず時間切れにする。
+    if (
+      live.expiresAtMs !== undefined &&
+      (dependencies.now?.() ?? Date.now()) >= live.expiresAtMs
+    ) {
+      live.settle({ kind: "timeout" });
+      return "unknown";
     }
     return live.settle({ kind: "answer", decision: input.decision })
       ? "accepted"
