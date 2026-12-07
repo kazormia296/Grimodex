@@ -8164,7 +8164,7 @@ fn ensure_codex_in_project(
     Ok(())
 }
 
-fn ensure_codex_referenceable(
+pub(crate) fn ensure_codex_referenceable(
     conn: &rusqlite::Connection,
     project_id: &str,
     codex_id: &str,
@@ -8193,7 +8193,7 @@ fn ensure_codex_referenceable(
 /// row in `scene_events` — a project-A event linked to a project-B scene — and
 /// from anchoring an event on a folder or other non-scene node of the same
 /// project. Mirrors `agent_scene_event_mutate_impl`'s guard.
-fn ensure_scene_in_project(
+pub(crate) fn ensure_scene_in_project(
     conn: &rusqlite::Connection,
     project_id: &str,
     scene_id: &str,
@@ -8230,6 +8230,72 @@ fn ensure_event_writable_for_surface(
         "event '{event_id}' not found in project '{project_id}'"
     );
     Ok(())
+}
+
+pub(crate) fn validate_event_create_request(
+    payload: &AgentEventCreatePayload,
+) -> anyhow::Result<()> {
+    if payload.secret == Some(true) {
+        anyhow::bail!("secret is no longer supported: events cannot be hidden from the AI");
+    }
+    anyhow::ensure!(
+        !payload.request_id.trim().is_empty(),
+        "requestId must not be empty"
+    );
+    Ok(())
+}
+
+pub(crate) struct EventCreateDefaults {
+    pub(crate) title: String,
+    pub(crate) precision: String,
+    pub(crate) kind: String,
+    pub(crate) start_granularity: String,
+    pub(crate) end_granularity: String,
+    pub(crate) participants: Vec<String>,
+    pub(crate) scene_ids: Vec<String>,
+    pub(crate) reveal_scene_id: Option<String>,
+}
+
+pub(crate) fn resolve_event_create_defaults(
+    payload: &AgentEventCreatePayload,
+) -> EventCreateDefaults {
+    let title = payload.title.clone().unwrap_or_default();
+    let precision = payload
+        .precision
+        .clone()
+        .unwrap_or_else(|| "exact".to_string());
+    let kind = payload
+        .kind
+        .clone()
+        .unwrap_or_else(|| "generic".to_string());
+    let start_granularity = resolve_chronicle_granularity(
+        payload.start_granularity.as_deref(),
+        "none",
+        payload.start_time.is_some(),
+        payload.start_minute.is_some(),
+    )
+    .to_string();
+    let end_granularity = resolve_chronicle_granularity(
+        payload.end_granularity.as_deref(),
+        "none",
+        payload.end_time.is_some(),
+        payload.end_minute.is_some(),
+    )
+    .to_string();
+    let participants = payload.participant_codex_ids.clone().unwrap_or_default();
+    let scene_ids = payload.scene_ids.clone().unwrap_or_default();
+    // 空文字の reveal は NULL（自動導出/恒久秘匿）に正規化。
+    let reveal_scene_id = payload.reveal_scene_id.clone().filter(|s| !s.is_empty());
+    EventCreateDefaults {
+        title,
+        precision,
+        kind,
+        start_granularity,
+        end_granularity,
+        participants,
+        scene_ids,
+        reveal_scene_id,
+    }
 }
 
 /// Inputs for the shared in-transaction event create primitive.
@@ -8278,24 +8344,34 @@ pub(crate) struct EventCreateTxResult {
     pub canonical_event: AppendChangeEvent,
 }
 
+pub(crate) fn normalize_event_create_range(
+    range: ChronicleDateRange<'_>,
+) -> anyhow::Result<(ChronicleTimestamp<'_>, ChronicleTimestamp<'_>)> {
+    let canonical_start = normalize_chronicle_timestamp(range.start);
+    let canonical_end = normalize_chronicle_timestamp(range.end);
+    validate_canonical_chronicle_date_range(ChronicleDateRange {
+        start: canonical_start,
+        end: canonical_end,
+    })?;
+    Ok((canonical_start, canonical_end))
+}
+
 /// Shared event-create body that runs inside a caller-owned transaction.
 pub(crate) fn apply_event_create_in_tx(
     conn: &rusqlite::Connection,
     input: EventCreateTxInput<'_>,
 ) -> anyhow::Result<EventCreateTxResult> {
-    let canonical_start = normalize_chronicle_timestamp(ChronicleTimestamp {
-        day: input.start_time,
-        minute: input.start_minute,
-        granularity: input.start_granularity,
-    });
-    let canonical_end = normalize_chronicle_timestamp(ChronicleTimestamp {
-        day: input.end_time,
-        minute: input.end_minute,
-        granularity: input.end_granularity,
-    });
-    validate_canonical_chronicle_date_range(ChronicleDateRange {
-        start: canonical_start,
-        end: canonical_end,
+    let (canonical_start, canonical_end) = normalize_event_create_range(ChronicleDateRange {
+        start: ChronicleTimestamp {
+            day: input.start_time,
+            minute: input.start_minute,
+            granularity: input.start_granularity,
+        },
+        end: ChronicleTimestamp {
+            day: input.end_time,
+            minute: input.end_minute,
+            granularity: input.end_granularity,
+        },
     })?;
     if let Some(codex_id) = input.primary_codex_id {
         ensure_codex_referenceable(conn, input.project_id, codex_id, input.surface)?;
@@ -8425,13 +8501,7 @@ pub fn agent_event_create_with_authority_impl(
     payload: AgentEventCreatePayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
-    if payload.secret == Some(true) {
-        anyhow::bail!("secret is no longer supported: events cannot be hidden from the AI");
-    }
-    anyhow::ensure!(
-        !payload.request_id.trim().is_empty(),
-        "requestId must not be empty"
-    );
+    validate_event_create_request(&payload)?;
     if let Some(context) = renderer_context.as_ref() {
         validate_renderer_chronicle_context(&payload.request_id, context)?;
     }
@@ -8450,33 +8520,16 @@ pub fn agent_event_create_with_authority_impl(
     let now = chrono::Utc::now().to_rfc3339();
     let timestamp = chrono::Utc::now().timestamp_millis();
 
-    let title = payload.title.clone().unwrap_or_default();
-    let precision = payload
-        .precision
-        .clone()
-        .unwrap_or_else(|| "exact".to_string());
-    let kind = payload
-        .kind
-        .clone()
-        .unwrap_or_else(|| "generic".to_string());
-    let start_granularity = resolve_chronicle_granularity(
-        payload.start_granularity.as_deref(),
-        "none",
-        payload.start_time.is_some(),
-        payload.start_minute.is_some(),
-    )
-    .to_string();
-    let end_granularity = resolve_chronicle_granularity(
-        payload.end_granularity.as_deref(),
-        "none",
-        payload.end_time.is_some(),
-        payload.end_minute.is_some(),
-    )
-    .to_string();
-    let participants = payload.participant_codex_ids.clone().unwrap_or_default();
-    let scene_ids = payload.scene_ids.clone().unwrap_or_default();
-    // 空文字の reveal は NULL（自動導出/恒久秘匿）に正規化。
-    let reveal_scene_id = payload.reveal_scene_id.clone().filter(|s| !s.is_empty());
+    let EventCreateDefaults {
+        title,
+        precision,
+        kind,
+        start_granularity,
+        end_granularity,
+        participants,
+        scene_ids,
+        reveal_scene_id,
+    } = resolve_event_create_defaults(&payload);
 
     db.with_conn(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;

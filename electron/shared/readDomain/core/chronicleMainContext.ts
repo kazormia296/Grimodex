@@ -149,6 +149,8 @@ export function createMainChronicleSearchContext(
     native: args.native,
     chronicle: {
       getEvents: (projectId) => readEventsFailClosed(db, projectId),
+      getSceneEvents: (projectId) => readSceneEventsForProject(db, projectId),
+      getCalendar: (projectId) => readProjectCalendar(db, projectId),
       getReadingOrder: () => turn.inputs.readingOrder,
     },
   };

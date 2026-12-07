@@ -1274,8 +1274,8 @@ describe("search_events of the read core (PR-7b) on Main's adapter over the real
 
   /**
    * The turn of `search_events`: the tree from one select and the current scene of
-   * the wire, a context that reads the events and the scene-event bridges again for
-   * every call (DR-MP4-38), and a `native` the caller chooses: a fake that answers
+   * the wire, a context that reads events, scene-event bridges and calendar for
+   * each search with hits, and a `native` the caller chooses: a fake that answers
    * the golden's canned hits (the model-independent comparison), or Main's typed
    * read over the real backend (what the real index answers depends on the machine).
    */
@@ -1427,7 +1427,7 @@ describe("search_events of the read core (PR-7b) on Main's adapter over the real
     );
   });
 
-  it("reads `events` once per search with hits (for the disclosure mark) and never `scene_events`, from the real addon", async () => {
+  it("reads events, scene links and calendar once per search with hits from the real addon", async () => {
     const ws = await startSeededWorkspace();
     const executors = await searchExecutors(
       ws,
@@ -1440,8 +1440,9 @@ describe("search_events of the read core (PR-7b) on Main's adapter over the real
       ).length;
     await executors.search_events({ query: "魔術" });
     await executors.search_events({ query: "魔術" });
-    expect(countFrom("events")).toBe(2); // 開示の印のため、hit のある検索ごとに 1 回
-    expect(countFrom("scene_events")).toBe(0);
+    expect(countFrom("events")).toBe(2);
+    expect(countFrom("scene_events")).toBe(2);
+    expect(countFrom("project_calendar")).toBe(2);
   });
 
   it("the real dense read (what it answers depends on the machine): when it answers, every hit is an event of the asked project; when it does not, the tool fails and is never `[]`", async () => {

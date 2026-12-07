@@ -148,12 +148,34 @@ export function formatAgentLoopToolResult(
   };
 }
 
+export function rebuildAgentToolCallRecords(
+  turns: readonly AgentLoopCheckpointTurn[],
+): ToolCallRecord[] {
+  return turns.flatMap(({ toolUses, results }) => {
+    const savedResults = new Map(results.map((item) => [item.toolUseId, item]));
+    return toolUses.flatMap(({ id, name, input }) => {
+      const saved = savedResults.get(id);
+      return saved
+        ? [
+            {
+              name,
+              params: input,
+              resultSummary: saved.summary,
+              tokensUsed: saved.tokensUsed,
+            },
+          ]
+        : [];
+    });
+  });
+}
+
 export function rebuildAgentLoopResume({
   turns,
   counters,
   phase,
   savedLimits,
   currentLimits,
+  toolCallRecords = rebuildAgentToolCallRecords(turns),
   ...limitMessages
 }: LimitMessages & {
   turns: readonly AgentLoopCheckpointTurn[];
@@ -161,6 +183,7 @@ export function rebuildAgentLoopResume({
   phase: "awaiting_response" | "batch" | "question";
   savedLimits: LoopLimits;
   currentLimits: LoopLimits;
+  toolCallRecords?: readonly ToolCallRecord[];
 }): LoopLimits & { messages: AgentMessagePayload[]; resume: AgentLoopResume } {
   const limits = {
     tokenBudget: Math.min(savedLimits.tokenBudget, currentLimits.tokenBudget),
@@ -174,7 +197,6 @@ export function rebuildAgentLoopResume({
     ),
   };
   const messages: AgentMessagePayload[] = [];
-  const toolCallRecords: ToolCallRecord[] = [];
   let { totalCalls, userQuestionCalls, totalTokens } = counters;
   let batch: AgentLoopResume["batch"];
   for (const [
@@ -206,15 +228,9 @@ export function rebuildAgentLoopResume({
     } else {
       messages.push(agentLoopAssistantMessage(text, toolUses, thinkingBlocks));
     }
-    for (const { id, name, input } of toolUses) {
+    for (const { id, name } of toolUses) {
       const saved = savedResults.get(id);
       if (!saved) continue;
-      toolCallRecords.push({
-        name,
-        params: input,
-        resultSummary: saved.summary,
-        tokensUsed: saved.tokensUsed,
-      });
       if (done) {
         // 保存された計数は前のバッチまで。今回完了した分だけを加える。
         if (name === ASK_USER_TOOL) userQuestionCalls++;

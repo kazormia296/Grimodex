@@ -566,6 +566,8 @@ describe("search_events' main context loads event rows only after dense hits", (
         title: "title-e1",
         kind: "generic",
         score: 0.5,
+        precision: "unknown",
+        position: "unknown",
         revealScene: {
           id: "s2",
           title: "scene-s2",
@@ -579,7 +581,11 @@ describe("search_events' main context loads event rows only after dense hits", (
       query: "q",
       limit: 30,
     });
-    expect(statements.map((statement) => statement.table)).toEqual(["events"]);
+    expect(statements.map((statement) => statement.table)).toEqual([
+      "events",
+      "scene_events",
+      "project_calendar",
+    ]);
   });
 
   it("does not read event rows for an empty dense result", async () => {
