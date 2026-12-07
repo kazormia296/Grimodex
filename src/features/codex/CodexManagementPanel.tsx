@@ -26,6 +26,8 @@ import { listCodexTypes, ensureBuiltinTypes } from "./typeApi";
 import { getTypeLabel } from "@/features/chat/utils/typeLabels";
 import { useCodexHighlightStore } from "@/features/editor/codexHighlightStore";
 import { CodexDetailContent } from "./components/CodexDetailContent";
+import { CodexWideBodyInCenterNotice } from "./components/CodexWideBodyInCenterNotice";
+import { useCodexOpenInCenterTab } from "./useCodexOpenInCenterTab";
 import { useCodexEditLock } from "./multiwindow/codexEditLockStore";
 import { CodexEditLockBanner } from "./multiwindow/CodexEditLockBanner";
 import { EntryCard, parseTags } from "./components/EntryCard";
@@ -654,6 +656,9 @@ export function CodexManagementPanel({
     if (fitsWideRef.current) setIsWideMode(true);
   }, []);
   const detailCenter = isWideMode ? "mounted" : fitsWide ? "preparing" : "none";
+  const { tab: centerTab, claimed: centerClaimed } = useCodexOpenInCenterTab(
+    isWideMode ? selectedEntry?.id : undefined,
+  );
 
   const initiateDelete = useCallback((id: string) => {
     setDeleteConfirmId(id);
@@ -1185,16 +1190,20 @@ export function CodexManagementPanel({
                 <div className="flex h-full flex-col">
                   {!canEditSelected && <CodexEditLockBanner />}
                   <div className="min-h-0 flex-1">
-                    <EditorPane
-                      nodeId={selectedEntry.id}
-                      contentType="codex"
-                      groupIndex={0}
-                      onFocus={() => {}}
-                      phaseIdOverride={
-                        previewPhaseByEntry[selectedEntry.id] ?? null
-                      }
-                      readOnly={!canEditSelected}
-                    />
+                    {centerTab || centerClaimed ? (
+                      <CodexWideBodyInCenterNotice tab={centerTab} />
+                    ) : (
+                      <EditorPane
+                        nodeId={selectedEntry.id}
+                        contentType="codex"
+                        groupIndex={0}
+                        onFocus={() => {}}
+                        phaseIdOverride={
+                          previewPhaseByEntry[selectedEntry.id] ?? null
+                        }
+                        readOnly={!canEditSelected}
+                      />
+                    )}
                   </div>
                 </div>
               ) : (

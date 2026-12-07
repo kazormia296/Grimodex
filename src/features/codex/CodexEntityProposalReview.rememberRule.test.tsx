@@ -150,6 +150,7 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     mocks.reapply.mockReset().mockResolvedValue({
       counts: {
         bound: 1,
+        unbound: 0,
         restored: 0,
         unchanged: 0,
         conflict: 0,

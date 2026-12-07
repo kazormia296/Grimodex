@@ -279,7 +279,6 @@ export type ChronicleBulkApprovalReasonCode =
   | "deferred"
   | "status-other"
   | "applied"
-  | "set-applied"
   | "edited"
   | "probable-duplicate"
   | "plan-unavailable"

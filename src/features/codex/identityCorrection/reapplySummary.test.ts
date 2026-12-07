@@ -3,6 +3,7 @@ import { mergeReapplySummaries, summarizeReapply } from "./reapplySummary";
 
 const ZERO = {
   bound: 0,
+  unbound: 0,
   restored: 0,
   unchanged: 0,
   conflict: 0,
@@ -20,6 +21,13 @@ describe("summarizeReapply", () => {
   it("直した件数は、規則で結んだ分と元の結び先に戻した分の合計で、0 件の理由は含めない", () => {
     expect(summarizeReapply({ ...ZERO, bound: 2, restored: 1 })).toEqual({
       fixed: 3,
+      notFixed: [],
+    });
+  });
+
+  it("結び先を外した件数を受け取り、従来の表示用集計を保つ", () => {
+    expect(summarizeReapply({ ...ZERO, unbound: 1 })).toEqual({
+      fixed: 0,
       notFixed: [],
     });
   });

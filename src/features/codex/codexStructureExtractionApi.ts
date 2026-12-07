@@ -85,14 +85,8 @@ import {
   runEntityCandidatePrepass,
   type EntityCandidateOccurrence,
 } from "./extraction/entityCandidatePrepass";
-import {
-  matchExistingEntity,
-  type ExistingEntityCatalogRecord,
-} from "./extraction/existingEntityMatcher";
-import {
-  resolveEntityType,
-  type KnowledgeTypeCatalogRecord,
-} from "./extraction/entityResolver";
+import type { ExistingEntityCatalogRecord } from "./extraction/existingEntityMatcher";
+import type { KnowledgeTypeCatalogRecord } from "./extraction/entityResolver";
 import { planBindCodexEntityProposals } from "./extraction/proposalPlanner";
 import { planPhaseAndDetailProposals } from "./extraction/phaseProposalPlanner";
 import {
@@ -150,12 +144,14 @@ import {
   catalogRefForEntry,
   bindPayloadToRuleEntry,
   isBoundToRef,
+  MAX_RULE_REVISIONS_PER_ITEM,
   summarizeRuleOutcome,
 } from "./extraction/identityCorrectionBinding";
 import {
   splitIdentityCorrectionSeedGroups,
   type IdentityCorrectionSeedBinding,
 } from "./extraction/identityCorrectionSceneGroups";
+import { matchIdentityCorrectionSurface } from "./extraction/identityCorrectionSurfaceMatch";
 import {
   BUILTIN_CODEX_RELATION_VOCABULARY,
   buildCodexRelationSemanticKey,
@@ -1804,14 +1800,21 @@ export async function startCodexStructureExtraction(
       for (const [seedIndex, seed] of prepass.seeds.entries()) {
         const identityCorrectionBinding =
           identityCorrectionBindingsBySeed[seedIndex]!;
-        const existingResolution = matchExistingEntity(
-          { surfaces: [seed.surface] },
-          existingCatalog,
-        );
+        const { fields, excludedRuleRevisionIds, matchWithoutExclusions } =
+          matchIdentityCorrectionSurface(
+            seed.surface,
+            seed.features.appearsAsProperName,
+            existingCatalog,
+            typeCatalog,
+            identityCorrectionsUnavailable
+              ? undefined
+              : identityCorrectionResolutions[seedIndex],
+          );
         // 規則が当たる表記（場面で分かれる・食い違う場合も）は落とさず、確認待ちに出す。
         if (
           !identityCorrectionBinding.summary &&
-          existingResolution.status === "none"
+          !fields.existingRef &&
+          !fields.existingCandidates
         ) {
           // 関係の呼び名と見送り済み表記は、通常どおり名簿に当たらなければ落とす。
           const relationalKind = relationalTermKind(seed.surface);
@@ -1831,12 +1834,6 @@ export async function startCodexStructureExtraction(
             continue;
           }
         }
-        const typeResolution = resolveEntityType({
-          existingResolution,
-          existingCatalog,
-          typeCatalog,
-          coarseClass: seed.features.appearsAsProperName ? "person" : "unknown",
-        });
         evidenceBySurface.set(
           seed.surface,
           seed.occurrences.map((occurrence) => ({
@@ -1856,23 +1853,16 @@ export async function startCodexStructureExtraction(
             documentScenesByRef,
           ),
         );
-        seedIdentityCorrectionBindings.push(identityCorrectionBinding);
+        seedIdentityCorrectionBindings.push({
+          ...identityCorrectionBinding,
+          excludedRuleRevisionIds,
+          matchWithoutExclusions,
+        });
         seeds.push({
           surface: seed.surface,
           form: seed.features.appearsAsProperName ? "proper-name" : "alias",
           coarseClass: seed.features.appearsAsProperName ? "person" : "unknown",
-          typeRef:
-            typeResolution.status === "resolved"
-              ? typeResolution.typeRef
-              : undefined,
-          existingRef:
-            existingResolution.status === "resolved"
-              ? existingResolution.ref
-              : undefined,
-          existingCandidates:
-            existingResolution.status === "ambiguous"
-              ? existingResolution.candidates
-              : undefined,
+          ...fields,
           evidence: evidenceBySurface.get(seed.surface),
         });
       }
@@ -2562,20 +2552,47 @@ export async function startCodexStructureExtraction(
         const binding = identityCorrectionByHypothesisId.get(
           proposal.proposalKey,
         );
-        const summary = binding?.summary;
-        if (!summary || !proposal.revisionId) continue;
+        if (!binding || !proposal.revisionId) continue;
+        const { summary, excludedRuleRevisionIds } = binding;
         const baseItem = {
           proposalId: proposal.proposalId,
           expectedRevisionId: proposal.revisionId,
           surface: proposal.proposal.payload.canonicalName,
           sceneIds: binding.sceneIds,
-          ruleRevisionIds: summary.ruleRevisionIds,
+          ruleRevisionIds:
+            summary?.ruleRevisionIds.slice(
+              0,
+              MAX_RULE_REVISIONS_PER_ITEM -
+                (excludedRuleRevisionIds?.length ? 1 : 0),
+            ) ??
+            excludedRuleRevisionIds?.slice(0, MAX_RULE_REVISIONS_PER_ITEM) ??
+            [],
+        };
+        if (!summary) {
+          if (baseItem.ruleRevisionIds.length) {
+            correctionItems.push({
+              ...baseItem,
+              outcome: "unchanged",
+              reasonCode: "surface-entry-excluded",
+            });
+          }
+          continue;
+        }
+        const exclusions = excludedRuleRevisionIds?.slice(
+          0,
+          MAX_RULE_REVISIONS_PER_ITEM - baseItem.ruleRevisionIds.length,
+        );
+        const ruleItem = {
+          ...baseItem,
+          ...(exclusions?.length
+            ? { excludedRuleRevisionIds: exclusions }
+            : {}),
         };
         if (summary.kind === "rule") {
           if (!binding.entityRef) continue;
           if (isBoundToRef(proposal.proposal.payload, binding.entityRef)) {
             correctionItems.push({
-              ...baseItem,
+              ...ruleItem,
               outcome: "unchanged",
               reasonCode: "already-bound",
             });
@@ -2583,7 +2600,7 @@ export async function startCodexStructureExtraction(
             correctionRuleCounts.failed += 1;
           } else {
             correctionItems.push({
-              ...baseItem,
+              ...ruleItem,
               outcome: "applied",
               reasonCode: "rule-bound",
               payloadJson: buildCodexReviewRevisionEnvelope({
@@ -2600,7 +2617,7 @@ export async function startCodexStructureExtraction(
           }
         } else {
           correctionItems.push({
-            ...baseItem,
+            ...ruleItem,
             outcome: summary.kind,
             reasonCode:
               summary.kind === "conflict" ? "rule-conflict" : "scene-split",
@@ -2706,11 +2723,14 @@ export async function startCodexStructureExtraction(
         // 適用の記録に載らなかった提案（結び先が名簿に無いなど）も、規則が当たった扱いにする。
         ruleProposalIds: new Set(
           finalProposals
-            .filter(
-              (proposal) =>
-                identityCorrectionByHypothesisId.get(proposal.proposalKey)
-                  ?.summary,
-            )
+            .filter((proposal) => {
+              const binding = identityCorrectionByHypothesisId.get(
+                proposal.proposalKey,
+              );
+              return (
+                binding?.summary || binding?.excludedRuleRevisionIds?.length
+              );
+            })
             .map((proposal) => proposal.proposalId),
         ),
         catalog: catalogSnapshot,

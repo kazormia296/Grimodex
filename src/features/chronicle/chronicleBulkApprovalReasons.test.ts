@@ -61,7 +61,6 @@ describe("describeBulkApprovalReasons", () => {
       "deferred",
       "status-other",
       "applied",
-      "set-applied",
     ]) {
       expect(
         describeBulkApprovalReasons(

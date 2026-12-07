@@ -5,16 +5,33 @@
  * （SRA/1 設計 §3）。happy-dom は flex／折り返しの実寸を計算しないので、カードの本文・
  * 状態の印・ボタンが幅の中に収まることは、ここでだけ確かめられる。
  */
-import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import i18next from "i18next";
 import type {
   SceneProposalItem,
   SceneProposalPage,
 } from "@/application/narrative-extraction/nativeApi";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import type {
+  ChronicleProposalActionRef,
+  ChronicleProposalActionResult,
+} from "@/features/chronicle/extraction/chronicleProposalActions";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { SceneInterpretationSection } from "./SceneInterpretationSection";
 
 const list = vi.fn();
+const approve = vi.fn();
+const apply = vi.fn();
 
 vi.mock(
   "@/application/narrative-extraction/nativeApi",
@@ -26,12 +43,39 @@ vi.mock(
       list(...args),
   }),
 );
+vi.mock("@/features/chronicle/extraction/chronicleProposalActions", () => ({
+  approveAndApplyChronicleProposal: (ref: ChronicleProposalActionRef) =>
+    approve(ref),
+  recordChronicleProposalRejectionOrHold: vi.fn(),
+  retryChronicleProposalApply: (ref: ChronicleProposalActionRef) => apply(ref),
+  getChronicleProposalApplyOrder: vi.fn(async () => ({
+    createdAt: "2026-12-06",
+    proposalSetId: "set1",
+    indexByProposalId: new Map([["p3", 0]]),
+  })),
+  resolveChronicleProposalDuplicate: vi.fn(),
+}));
+
+beforeEach(() => {
+  list.mockReset();
+  approve.mockReset();
+  apply.mockReset();
+  publishCurrentProjectId("proj");
+  setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
+});
+afterEach(async () => {
+  cleanup();
+  setCurrentWorkspaceIdentity(null);
+  publishCurrentProjectId(null);
+  await i18next.changeLanguage("ja");
+});
 
 const LONG_WORD = "Supercalifragilisticexpialidocious".repeat(2);
 
 function longItem(proposalId: string): SceneProposalItem {
   return {
     proposalId,
+    runId: "run1",
     revisionId: `${proposalId}-r`,
     title: `${LONG_WORD} 転校生が来て、教室の空気が一変する場面の長い題`,
     evidence: [
@@ -58,7 +102,16 @@ function longItem(proposalId: string): SceneProposalItem {
 }
 
 const PAGE: SceneProposalPage = {
-  items: [longItem("p1"), longItem("p2")],
+  items: [
+    longItem("p1"),
+    {
+      ...longItem("p2"),
+      rejectedBy: null,
+      removedVia: null,
+      rejectedAt: null,
+      reapproval: { available: false, reason: null },
+    },
+  ],
   nextCursor: "more",
   limit: 20,
 };
@@ -87,11 +140,65 @@ it("keeps focus on the expanded heading when opened with Enter", async () => {
   );
 });
 
+it("keeps the same card focused after a keyboard action removes its button", async () => {
+  const user = userEvent.setup();
+  list.mockResolvedValueOnce(PAGE).mockResolvedValue({
+    ...PAGE,
+    items: PAGE.items.map((item) =>
+      item.proposalId === "p2"
+        ? { ...item, reviewState: "approved", chronicleState: "applied" }
+        : item,
+    ),
+  });
+  approve.mockImplementation((ref: ChronicleProposalActionRef) => ({
+    kind: "applied",
+    ref: { ...ref, proposalSetId: "set1" },
+    commitId: "commit1",
+    applied: true,
+  }));
+  const props = { projectId: "proj", sceneId: "s1", sceneTitleOf };
+  const view = render(<SceneInterpretationSection {...props} />);
+  const toggle = screen.getByRole("button", { name: /この場面の解釈/ });
+  toggle.focus();
+  await user.keyboard("{Enter}");
+  const button = await screen.findByRole("button", {
+    name: "承認して年表に入れる",
+  });
+  const card = button.closest("li")!;
+  await user.tab();
+  expect(button).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(await within(card).findByText("年表に取り込みました")).toBeVisible();
+  expect(button).not.toBeInTheDocument();
+  expect(card).toHaveFocus();
+  view.rerender(<SceneInterpretationSection {...props} refreshKey={1} />);
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(3));
+  expect(card).toHaveFocus();
+});
+
 describe("SceneInterpretationSection — 狭い幅での収まり (幾何 invariant)", () => {
-  it.each([82, 130, 200, 320])(
-    "幅 %ipx で、カード・印・ボタンが幅の外へはみ出さない",
-    async (width) => {
+  it.each(
+    [82, 130, 200, 320].flatMap((width) =>
+      (["ja", "en"] as const).map((language) => [width, language] as const),
+    ),
+  )(
+    "幅 %ipx (%s) で、カード・印・操作ボタン・結果が幅の外へはみ出さない",
+    async (width, language) => {
+      await act(async () => {
+        await i18next.changeLanguage(language);
+      });
       list.mockResolvedValue(PAGE);
+      approve.mockImplementation((ref: ChronicleProposalActionRef) => ({
+        kind: "failed",
+        ref,
+        stage: "apply",
+        code: "RAW_ERROR",
+        applied: false,
+        approvalRecorded: false,
+        retry: "reextract-or-reject",
+        evidenceChanged: true,
+        changedSceneIds: ["s2"],
+      }));
       render(
         <div data-testid="box" style={{ width, overflow: "visible" }}>
           <SceneInterpretationSection
@@ -101,7 +208,14 @@ describe("SceneInterpretationSection — 狭い幅での収まり (幾何 invari
           />
         </div>,
       );
-      fireEvent.click(screen.getByRole("button", { name: /この場面の解釈/ }));
+      fireEvent.click(
+        screen.getByRole("button", {
+          name:
+            language === "ja"
+              ? /この場面の解釈/
+              : /Interpretations of this scene/i,
+        }),
+      );
       await screen.findAllByTestId("scene-interpretation-card");
       await screen.findByTestId("scene-interpretation-reapprove");
       const box = screen.getByTestId("box");
@@ -116,20 +230,87 @@ describe("SceneInterpretationSection — 狭い幅での収まり (幾何 invari
       });
       await new Promise((resolve) => setTimeout(resolve, 400));
 
-      const bound = box.getBoundingClientRect();
-      expect(bound.width).toBeGreaterThan(0);
-      const overflowing: string[] = [];
-      for (const element of box.querySelectorAll<HTMLElement>("*")) {
-        const rect = element.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) continue;
-        if (rect.right > bound.right + 1 || rect.left < bound.left - 1) {
-          overflowing.push(
-            `${element.tagName.toLowerCase()} "${(element.textContent ?? "").slice(0, 24)}" ${Math.round(rect.left - bound.left)}..${Math.round(rect.right - bound.left)} / ${Math.round(bound.width)}`,
-          );
+      const expectFits = () => {
+        const bound = box.getBoundingClientRect();
+        expect(bound.width).toBeGreaterThan(0);
+        const overflowing: string[] = [];
+        for (const element of box.querySelectorAll<HTMLElement>("*")) {
+          const rect = element.getBoundingClientRect();
+          if (rect.width === 0 && rect.height === 0) continue;
+          if (rect.right > bound.right + 1 || rect.left < bound.left - 1) {
+            overflowing.push(
+              `${element.tagName.toLowerCase()} "${(element.textContent ?? "").slice(0, 24)}" ${Math.round(rect.left - bound.left)}..${Math.round(rect.right - bound.left)} / ${Math.round(bound.width)}`,
+            );
+          }
         }
-      }
-      expect(overflowing, overflowing.join("\n")).toEqual([]);
-      expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
+        expect(overflowing, overflowing.join("\n")).toEqual([]);
+        expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
+      };
+      expectFits();
+      fireEvent.click(
+        screen.getByRole("button", {
+          name:
+            language === "ja"
+              ? "承認して年表に入れる"
+              : "Approve and add to timeline",
+        }),
+      );
+      const cardStatus = await within(
+        screen.getAllByTestId("scene-interpretation-card")[1],
+      ).findByRole("status");
+      expect(cardStatus).toHaveTextContent(LONG_WORD);
+      expectFits();
+
+      list.mockImplementation(async ({ cursor }) =>
+        cursor === "more"
+          ? {
+              ...PAGE,
+              items: [{ ...longItem("p3"), reviewState: "approved" }],
+              nextCursor: null,
+            }
+          : PAGE,
+      );
+      let completeApply!: (result: ChronicleProposalActionResult) => void;
+      apply.mockReturnValue(
+        new Promise((resolve) => {
+          completeApply = resolve;
+        }),
+      );
+      const batch = screen.getByRole("button", {
+        name:
+          language === "ja"
+            ? "承認済みをまとめて年表に入れる"
+            : "Add approved proposals to the timeline",
+      });
+      expect(batch).toBeVisible();
+      const focused = screen.getByRole("button", { expanded: true });
+      focused.focus();
+      fireEvent.click(batch);
+      await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+      const status = screen.getByTestId("chronicle-batch-status");
+      expect(status).toHaveTextContent(
+        language === "ja" ? "1/1 件目" : "Adding 1 of 1",
+      );
+      expect(focused).toHaveFocus();
+      expectFits();
+      await act(async () =>
+        completeApply({
+          kind: "failed",
+          ref: apply.mock.calls[0][0],
+          stage: "apply",
+          code: "RAW_ERROR",
+          applied: false,
+          approvalRecorded: true,
+          retry: "reextract-or-reject",
+          evidenceChanged: true,
+          changedSceneIds: ["s2"],
+        }),
+      );
+      expect(status).toHaveTextContent(
+        language === "ja" ? "1 件は取り込みに失敗" : "1 could not be added",
+      );
+      expect(focused).toHaveFocus();
+      expectFits();
     },
   );
 });

@@ -1,10 +1,12 @@
 // Diagnostic preparation only. This seeds NEW source scenes through production
 // tree writers. It does not claim a nonsecret extraction/admission positive.
 import assert from "node:assert/strict";
+import console from "node:console";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, cp } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import process from "node:process";
+import { fileURLToPath, URL } from "node:url";
 import { configureWorkspace } from "../electron/scripts/product-journeys.mjs";
 import { createProductJourneyHarness } from "../electron/scripts/product-journey-harness.mjs";
 
@@ -181,7 +183,10 @@ try {
     const finalScopes = await Promise.all([readScope(s1), readScope(s2)]);
     for (const current of finalScopes) {
       assert.equal(current.binding.compatibilityMarker, "explicit");
-      assert.deepEqual(current.binding.queryIdentity, explicitScope.queryIdentity);
+      assert.deepEqual(
+        current.binding.queryIdentity,
+        explicitScope.queryIdentity,
+      );
       assert.deepEqual(
         current.binding.materialConstraint,
         explicitScope.materialConstraint,
@@ -239,7 +244,7 @@ try {
     nonsecretRevisionGenerated: false,
     disclosurePositive: false,
     nextPrecheck:
-      "Current production planner always emits secret:true. Do not rewrite saved Scope or bypass planner to manufacture a positive. Confirm a supported nonsecret generation route first.",
+      "Current production planner always emits secret:true. Do not rewrite saved Scope or bypass planner to manufacture a positive. Use the reviewed-child journey to approve the extracted proposal in review-only mode and verify the new child and its Human Decision.",
   };
   await writeFile(
     path.join(output, "seed.json"),
