@@ -632,10 +632,12 @@ describe("Scene interpretation batch import", () => {
 
     pending.finish(page([]));
     await active;
-    expect(useSceneBatchStore.getState().batches.has(key("active"))).toBe(
-      false,
-    );
-    expect(useSceneBatchStore.getState().batches.size).toBe(32);
+    // The record that just finished is kept (it began first, but it is the
+    // newest to be published); the oldest of the others goes instead.
+    const finishedBatches = useSceneBatchStore.getState().batches;
+    expect(finishedBatches.get(key("active"))?.status.kind).toBe("done");
+    expect(finishedBatches.has(key("s2"))).toBe(false);
+    expect(finishedBatches.size).toBe(32);
   });
 
   it.each([1, 33])(
@@ -665,12 +667,14 @@ describe("Scene interpretation batch import", () => {
   );
 
   it.each([
-    { outcome: "stale", writes: 0 },
-    { outcome: "order-failed", writes: 0 },
-    { outcome: "write-failed", writes: 1 },
+    // A `stale` result may follow a write that was called (an already-applied
+    // answer whose confirming read failed), so it advances the epoch too.
+    { outcome: "stale", writes: 0, advance: 1 },
+    { outcome: "order-failed", writes: 0, advance: 0 },
+    { outcome: "write-failed", writes: 1, advance: 1 },
   ])(
-    "advances the scene write epoch for $outcome only if a write was called",
-    async ({ outcome, writes }) => {
+    "advances the scene write epoch for $outcome only if a write may have been called",
+    async ({ outcome, writes, advance }) => {
       list.mockResolvedValue(
         page([outcome === "stale" ? { ...p1, proposalId: "unplanned" } : p1]),
       );
@@ -688,9 +692,21 @@ describe("Scene interpretation batch import", () => {
         result: { counts: { [outcome === "stale" ? "stale" : "failed"]: 1 } },
       });
       expect(apply).toHaveBeenCalledTimes(writes);
-      expect(getChronicleSceneWriteEpoch()).toBe(epoch + writes);
+      expect(getChronicleSceneWriteEpoch()).toBe(epoch + advance);
     },
   );
+
+  it("keeps the newest finished record when 32 confirmation-pending records fill the limit", async () => {
+    list.mockResolvedValue(page([p1]));
+    apply.mockResolvedValue({ ...applyFailure, applied: "unknown" });
+    for (let index = 1; index <= 32; index++) await start(`s${index}`);
+    list.mockResolvedValue(page([]));
+    await start("s33");
+
+    const { batches } = useSceneBatchStore.getState();
+    expect(batches.get(key("s33"))?.status.kind).toBe("done");
+    expect(batches.size).toBe(33);
+  });
 
   it.each(["applied", "already-applied", "observed"] as const)(
     "drops a previous card failure after %s",
