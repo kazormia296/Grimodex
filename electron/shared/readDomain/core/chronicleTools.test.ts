@@ -374,6 +374,50 @@ describe("positions relative to the current scene", () => {
     });
   });
 
+  it("marks same-day events concurrent against the scene's own date, in ordinal order", async () => {
+    const { executors } = makeCtx({
+      events: [
+        event("second", { ordinal: "a2", startTime: 20 }),
+        event("first", { ordinal: "a1", startTime: 20 }),
+      ],
+      nodes: [
+        NODES[0]!,
+        scene("s2", "a1", {
+          chronicleStartTime: 20,
+          chronicleStartGranularity: "day",
+        }),
+      ],
+      activeSceneId: "s2",
+    });
+    const { content } = await executors.list_events({});
+    expect(content).toMatchObject({
+      currentScene: { time: { source: "scene", startTime: 20 } },
+      events: [
+        { id: "first", position: "concurrent" },
+        { id: "second", position: "concurrent" },
+      ],
+    });
+  });
+
+  it("marks an overlapping event before when the current date is borrowed", async () => {
+    const { executors } = makeCtx({
+      activeSceneId: "s2",
+      events: [
+        event("anchor", { ordinal: "a1", startTime: 20 }),
+        event("overlap", { ordinal: "a2", startTime: 20 }),
+      ],
+      sceneEvents: [{ sceneId: "s1", eventId: "anchor" }],
+    });
+    const { content } = await executors.list_events({});
+    expect(content).toMatchObject({
+      currentScene: { time: { source: "proxy", startTime: 20 } },
+      events: [
+        { id: "anchor", position: "before" },
+        { id: "overlap", position: "before" },
+      ],
+    });
+  });
+
   it("uses the same proxy date as the snapshot from an event outside both filters", async () => {
     const { executors } = makeCtx({
       activeSceneId: "s2",
