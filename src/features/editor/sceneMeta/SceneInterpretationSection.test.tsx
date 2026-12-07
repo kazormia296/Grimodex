@@ -1576,7 +1576,11 @@ it("loads the extraction review API only through the post-write loader", () => {
   expect(loader).not.toMatch(
     /^import\b[^;]*?from "[^"]*chronicleExtractionApi";/m,
   );
-  expect(loader).toContain('import("./chronicleExtractionApi")');
+  // Built from parts: the scope test's import walker reads a dynamic import
+  // written out in a test file as a real import it cannot resolve.
+  expect(loader).toContain(
+    ["import(", '"./chronicleExtractionApi"', ")"].join(""),
+  );
 });
 
 it("refreshes the mounted section on extraction, completed dialog writes, timeline changes, external import and window focus", async () => {
