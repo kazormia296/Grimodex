@@ -99,7 +99,7 @@ it.each([
       tabStateHydrated: true,
     });
 
-    const { container } = render(
+    const { container, rerender } = render(
       <WorkspaceViewportProvider profile="phone">
         <SceneEditor />
       </WorkspaceViewportProvider>,
@@ -147,6 +147,24 @@ it.each([
     // 守りは pane を出さないだけで、タブは書き換えない。
     expect(useTabStore.getState().tabs).toEqual(tabs);
     expect(useTabStore.getState().secondaryTabs).toEqual(secondaryTabs);
+    // 空の枠が出る側は、隠れていて操作できない（画面には見えない）。
+    const hiddenGroup = container.querySelector(
+      `[data-editor-group="${other}"]`,
+    );
+    expect(hiddenGroup).toHaveAttribute("aria-hidden", "true");
+    expect(hiddenGroup).toHaveClass("hidden");
+
+    // 差分の保留中に幅が広がっても、phone 投影は差分が終わるまで保たれる。
+    // pane は 1 つのままで、空の枠は隠れた側にある。
+    rerender(
+      <WorkspaceViewportProvider profile="wide">
+        <SceneEditor />
+      </WorkspaceViewportProvider>,
+    );
+    expect(panesForS()).toHaveLength(1);
+    expect(
+      container.querySelector(`[data-editor-group="${other}"]`),
+    ).toHaveAttribute("aria-hidden", "true");
 
     // 差分が終われば、持ち主の強制が外れ、S を前面に持つ側だけが S を出す。
     act(() => useInlineAiStore.getState().reset());
