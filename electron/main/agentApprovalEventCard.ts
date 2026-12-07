@@ -87,14 +87,15 @@ export function buildAgentApprovalEventUpdateCard(
   try {
     const { eventId, refLabels } = facts;
     const preview = readObject(facts.preview);
-    // 承認の結線が入るまでは、承認によって許可が変わる場合も書き込みで拒否される。
+    const classification = readOwn(preview, "classification");
     if (
       readOwn(preview, "status") !== "preview" ||
-      readOwn(preview, "classification") !== "allow"
+      (classification !== "allow" && classification !== "needs-approval")
     )
       return unsupported;
 
-    validateEventIds(readOwn(preview, "approvalFields"), eventId);
+    const approvalFields = readOwn(preview, "approvalFields");
+    validateEventIds(approvalFields, eventId);
     validateEventIds(readOwn(preview, "touchedFields"), eventId);
     const label = readOwn(preview, "eventTitle");
     if (label !== null && typeof label !== "string") return unsupported;
@@ -121,6 +122,17 @@ export function buildAgentApprovalEventUpdateCard(
       const after = fieldValue(kind, readOwn(change, "after"), refLabels);
       chars += valueChars(before) + valueChars(after);
       fields.push({ field, before, after });
+    }
+    if (classification === "needs-approval") {
+      if (!Array.isArray(approvalFields) || approvalFields.length === 0)
+        return unsupported;
+      const displayedPaths = new Set(fields.map(({ field }) => `/${field}`));
+      for (let index = 0; index < approvalFields.length; index++) {
+        const field = readObject(readOwn(approvalFields, index));
+        const path = readOwn(field, "path");
+        if (typeof path !== "string" || !displayedPaths.has(path))
+          return unsupported;
+      }
     }
     if (chars > AGENT_APPROVAL_CARD_MAX_CHARS)
       return { kind: "refused", reason: "request_too_large" };

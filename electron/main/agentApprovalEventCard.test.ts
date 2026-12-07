@@ -165,12 +165,73 @@ describe("buildAgentApprovalEventUpdateCard", () => {
     },
   );
 
-  it.each(["needs-approval", "locked", "unexpected"])(
+  it.each(["locked", "unexpected"])(
     "refuses classification %s",
     (classification) => {
       expect(build(preview(undefined, { classification }))).toEqual(
         unsupported,
       );
+    },
+  );
+
+  it("shows both AI and author fields in planned order when approval is needed", () => {
+    expect(
+      build(
+        preview(
+          [
+            change("/note", null, "A note"),
+            change("/title", "Departure", "Arrival"),
+            change("/revealSceneId", null, "scene"),
+          ],
+          {
+            classification: "needs-approval",
+            approvalFields: [
+              { eventId, path: "/title" },
+              { path: "/revealSceneId" },
+            ],
+          },
+        ),
+      ),
+    ).toMatchObject({
+      kind: "card",
+      card: {
+        fields: [
+          { field: "note", before: null, after: text("A note") },
+          { field: "title", before: text("Departure"), after: text("Arrival") },
+          {
+            field: "revealSceneId",
+            before: null,
+            after: refs("scene", "場面"),
+          },
+        ],
+      },
+    });
+  });
+
+  it.each([
+    [undefined],
+    [[]],
+    ["fields"],
+    [[null]],
+    [[{ eventId, path: 1 }]],
+    [[{ eventId: "other", path: "/title" }]],
+    [
+      [
+        { eventId, path: "/title" },
+        { eventId, path: "/note" },
+      ],
+    ],
+  ])(
+    "refuses to show a card for invalid approval fields %j",
+    (approvalFields) => {
+      expect(
+        build(
+          preview(undefined, {
+            classification: "needs-approval",
+            approvalFields,
+          }),
+        ),
+      ).toEqual(unsupported);
     },
   );
 
