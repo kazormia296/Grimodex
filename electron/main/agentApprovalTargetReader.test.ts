@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import {
   createAgentApprovalExchange,
   type AgentApprovalExchangeDependencies,
@@ -127,6 +128,450 @@ function requestFor(
 ) {
   return { projectId, toolName, modelInput };
 }
+
+const eventCreateInput = {
+  title: "  New event  ",
+  startTime: 0,
+  precision: "exact",
+};
+const eventUpdateInput = { eventId: "event-1", title: "New event" };
+const eventParticipantsInput = { eventId: "event-1", codexEntryIds: [] };
+const plannedPreview = {
+  status: "preview",
+  classification: "allow",
+  eventVersion: 7,
+  plannedState: {
+    fields: [{ path: "/title", before: "First event", after: "New event" }],
+  },
+};
+const participantsPreview = {
+  status: "preview",
+  classification: "allow",
+  eventVersion: 7,
+  before: [],
+  after: [],
+};
+
+describe("event approval previews", () => {
+  it("sends create defaults and update and participant patches without changing the observations", async () => {
+    const { readDb, statements } = makeDb();
+    const backend = {
+      agentEventCreatePreview: vi
+        .fn()
+        .mockResolvedValue(JSON.stringify(plannedPreview)),
+      agentEventUpdatePreview: vi
+        .fn()
+        .mockResolvedValue(JSON.stringify(plannedPreview)),
+      agentEventParticipantsPreview: vi
+        .fn()
+        .mockResolvedValue(JSON.stringify(participantsPreview)),
+    };
+    const baseline = createAgentApprovalTargetReader({ readDb });
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend },
+    });
+    for (const [tool, input] of [
+      [
+        "create_event",
+        {
+          ...eventCreateInput,
+          secret: false,
+          note: undefined,
+          startGranularity: undefined,
+        },
+      ],
+      [
+        "update_event",
+        {
+          ...eventUpdateInput,
+          secret: false,
+          note: "",
+          revealSceneId: "",
+          endGranularity: "none",
+          endTime: undefined,
+        },
+      ],
+      ["set_event_participants", eventParticipantsInput],
+    ] as const) {
+      const request = requestFor("p1", tool, input);
+      const observed = await read(request);
+      const previous = await baseline(request);
+      expect(observed?.cardFacts?.eventPreview).toEqual(
+        tool === "set_event_participants"
+          ? participantsPreview
+          : plannedPreview,
+      );
+      expect(JSON.stringify({ ...observed, cardFacts: undefined })).toBe(
+        JSON.stringify(previous),
+      );
+    }
+    expect(backend.agentEventCreatePreview).toHaveBeenCalledExactlyOnceWith({
+      projectId: "p1",
+      payload: {
+        requestId: "approval-event-preview",
+        sessionId: "approval-event-preview",
+        projectId: "p1",
+        title: "New event",
+        startTime: 0,
+        precision: "exact",
+        kind: "generic",
+        note: null,
+        primaryCodexId: null,
+        locationCodexId: null,
+        endTime: null,
+        startMinute: null,
+        endMinute: null,
+        revealSceneId: null,
+        participantCodexIds: [],
+        sceneIds: [],
+      },
+    });
+    expect(backend.agentEventUpdatePreview).toHaveBeenCalledExactlyOnceWith({
+      projectId: "p1",
+      eventId: "event-1",
+      payload: {
+        title: "New event",
+        baseVersion: 7,
+        note: "",
+        revealSceneId: "",
+        endGranularity: "none",
+      },
+    });
+    expect(
+      backend.agentEventParticipantsPreview,
+    ).toHaveBeenCalledExactlyOnceWith({
+      projectId: "p1",
+      eventId: "event-1",
+      payload: { codexEntryIds: [], baseVersion: 7 },
+    });
+    expect(statements).toHaveLength(4); // Two existing event reads per versioned tool, no label lookups.
+  });
+
+  it.each([
+    ["create_event", eventCreateInput, { extra: undefined }],
+    ["create_event", eventCreateInput, { secret: true }],
+    ["create_event", eventCreateInput, { secret: undefined }],
+    ["create_event", eventCreateInput, { title: undefined }],
+    ["create_event", eventCreateInput, { title: " \t" }],
+    ["create_event", eventCreateInput, { title: 42 }],
+    ["create_event", eventCreateInput, { note: "" }],
+    ["create_event", eventCreateInput, { revealSceneId: "" }],
+    [
+      "create_event",
+      eventCreateInput,
+      { participantCodexIds: ["entry-1", ""] },
+    ],
+    ["create_event", eventCreateInput, { sceneIds: "scene-1" }],
+    ["create_event", eventCreateInput, { startTime: undefined }],
+    ["create_event", eventCreateInput, { precision: undefined }],
+    ["update_event", eventUpdateInput, { title: " New event " }],
+    ["update_event", eventUpdateInput, { note: " note " }],
+    ["update_event", eventUpdateInput, { note: " " }],
+    ["update_event", eventUpdateInput, { note: null }],
+    ["update_event", eventUpdateInput, { primaryCodexId: "" }],
+    ["update_event", eventUpdateInput, { locationCodexId: "entry-1 " }],
+    ["update_event", eventUpdateInput, { revealSceneId: " scene-1" }],
+    ["update_event", eventUpdateInput, { kind: " generic" }],
+    ["update_event", eventUpdateInput, { kind: "unknown" }],
+    ["update_event", eventUpdateInput, { precision: "day" }],
+    ["update_event", eventUpdateInput, { startGranularity: "none" }],
+    ["update_event", eventUpdateInput, { endGranularity: "invalid" }],
+    ["update_event", eventUpdateInput, { startTime: NaN }],
+    ["update_event", eventUpdateInput, { endTime: Infinity }],
+    ["update_event", eventUpdateInput, { startMinute: "0" }],
+    ["update_event", eventUpdateInput, { endMinute: null }],
+    ["set_event_participants", eventParticipantsInput, { secret: false }],
+    [
+      "set_event_participants",
+      eventParticipantsInput,
+      { codexEntryIds: undefined },
+    ],
+    [
+      "set_event_participants",
+      eventParticipantsInput,
+      { codexEntryIds: [" entry-1"] },
+    ],
+    ["set_event_participants", eventParticipantsInput, { codexEntryIds: [1] }],
+    [
+      "set_event_participants",
+      eventParticipantsInput,
+      { codexEntryIds: Array<string>(1) },
+    ],
+  ] as const)(
+    "preserves the %s target for unsupported input (%j + %j)",
+    async (tool, input, invalid) => {
+      const { readDb } = makeDb();
+      const preview = vi.fn();
+      const backend = {
+        agentEventCreatePreview: preview,
+        agentEventUpdatePreview: preview,
+        agentEventParticipantsPreview: preview,
+      };
+      const request = requestFor("p1", tool, { ...input, ...invalid });
+      expect(
+        await createAgentApprovalTargetReader({
+          readDb,
+          eventPreviews: { backend },
+        })(request),
+      ).toEqual(await createAgentApprovalTargetReader({ readDb })(request));
+      expect(preview).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not preview an event ID that resolves differently after the executor trims it", async () => {
+    const { sqlite, readDb } = makeDb();
+    sqlite.exec(
+      "INSERT INTO events (id, project_id, title, version) VALUES (' event-1 ', 'p1', 'Padded ID', 7)",
+    );
+    const agentEventUpdatePreview = vi.fn();
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventUpdatePreview } },
+    });
+    expect(
+      await read(requestFor("p1", "update_event", { eventId: " event-1 " })),
+    ).toMatchObject({
+      baseVersions: [{ id: " event-1 ", version: 7 }],
+    });
+    expect(agentEventUpdatePreview).not.toHaveBeenCalled();
+    expect(
+      await read(requestFor("p1", "update_event", { eventId: " event-2 " })),
+    ).toBeNull();
+  });
+
+  it.each([
+    [
+      "create_event",
+      eventCreateInput,
+      () => Promise.resolve('{"status":"denied"}'),
+    ],
+    ["create_event", eventCreateInput, () => Promise.resolve("invalid JSON")],
+    [
+      "create_event",
+      eventCreateInput,
+      () => {
+        throw new Error("private failure");
+      },
+    ],
+    [
+      "update_event",
+      eventUpdateInput,
+      () => Promise.reject(new Error("private failure")),
+    ],
+    [
+      "update_event",
+      eventUpdateInput,
+      () =>
+        Promise.resolve(JSON.stringify({ ...plannedPreview, eventVersion: 8 })),
+    ],
+    [
+      "update_event",
+      eventUpdateInput,
+      () =>
+        Promise.resolve(
+          JSON.stringify({
+            ...plannedPreview,
+            classification: "needs-approval",
+          }),
+        ),
+    ],
+    [
+      "set_event_participants",
+      eventParticipantsInput,
+      () =>
+        Promise.resolve(
+          JSON.stringify({ ...participantsPreview, eventVersion: 8 }),
+        ),
+    ],
+    [
+      "set_event_participants",
+      eventParticipantsInput,
+      () =>
+        Promise.resolve(
+          JSON.stringify({ ...participantsPreview, classification: "locked" }),
+        ),
+    ],
+  ] as const)(
+    "preserves the %s target when preview fails or is stale",
+    async (tool, input, preview) => {
+      const { readDb } = makeDb();
+      const backend = {
+        agentEventCreatePreview: preview,
+        agentEventUpdatePreview: preview,
+        agentEventParticipantsPreview: preview,
+      };
+      const request = requestFor("p1", tool, input);
+      expect(
+        await createAgentApprovalTargetReader({
+          readDb,
+          eventPreviews: { backend },
+        })(request),
+      ).toEqual(await createAgentApprovalTargetReader({ readDb })(request));
+    },
+  );
+
+  it("reads project-scoped names from the preview, including old references, and tolerates failed lookups", async () => {
+    const db = makeDb();
+    const readDb: CoreReadDbClient = (sql, params, method) =>
+      sql.startsWith("SELECT id, title FROM tree_nodes")
+        ? Promise.reject(new Error("private failure"))
+        : db.readDb(sql, params, method);
+    const backend = {
+      agentEventCreatePreview: vi.fn().mockResolvedValue(
+        JSON.stringify({
+          status: "preview",
+          plannedState: {
+            fields: [
+              {
+                path: "/participantCodexIds",
+                after: ["entry-1", "entry-other"],
+              },
+              { path: "/sceneIds", after: ["scene-1"] },
+            ],
+          },
+        }),
+      ),
+      agentEventUpdatePreview: vi.fn().mockResolvedValue(
+        JSON.stringify({
+          ...plannedPreview,
+          plannedState: {
+            fields: [
+              {
+                path: "/primaryCodexId",
+                before: "entry-1",
+                after: "entry-other",
+              },
+              { path: "/locationCodexId", before: null, after: "entry-1" },
+              { path: "/revealSceneId", before: "scene-1", after: null },
+            ],
+          },
+        }),
+      ),
+    };
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend },
+    });
+    const create = await read(
+      requestFor("p1", "create_event", eventCreateInput),
+    );
+    const update = await read(
+      requestFor("p1", "update_event", eventUpdateInput),
+    );
+    for (const result of [create, update]) {
+      expect(result?.cardFacts?.refLabels).toEqual(
+        new Map([
+          ["entry-1", "Character"],
+          ["entry-other", null],
+          ["scene-1", null],
+        ]),
+      );
+      expect(JSON.stringify({ ...result, cardFacts: undefined })).not.toMatch(
+        /Character|entry-other|scene-1/,
+      );
+    }
+  });
+
+  it.each(["create_event", "update_event"] as const)(
+    "propagates owner failures before and after %s preview",
+    async (tool) => {
+      const { readDb } = makeDb();
+      const ownerError = new Error("AGENT_APPROVAL_OWNER_UNAVAILABLE");
+      const request = requestFor(
+        "p1",
+        tool,
+        tool === "create_event" ? eventCreateInput : eventUpdateInput,
+      );
+      for (const failBeforeSend of [true, false]) {
+        const preview = vi
+          .fn()
+          .mockResolvedValue(JSON.stringify(plannedPreview));
+        const assertLive = vi.fn().mockImplementation(() => {
+          throw ownerError;
+        });
+        if (!failBeforeSend) assertLive.mockImplementationOnce(() => undefined);
+        const read = createAgentApprovalTargetReader({
+          readDb,
+          eventPreviews: {
+            backend: {
+              agentEventCreatePreview: preview,
+              agentEventUpdatePreview: preview,
+            },
+            hooks: { assertLive },
+          },
+        });
+        await expect(read(request)).rejects.toBe(ownerError);
+        expect(preview).toHaveBeenCalledTimes(failBeforeSend ? 0 : 1);
+      }
+    },
+  );
+
+  // 参加者は名前を読まないので呼び出し後の確認だけ、作成は名前の読みの後の確認が効く。
+  it.each([
+    ["set_event_participants", eventParticipantsInput, participantsPreview, 1],
+    ["create_event", eventCreateInput, plannedPreview, 2],
+  ] as const)(
+    "rejects a %s card when the owner is lost after check %#",
+    async (tool, input, preview, passingChecks) => {
+      const { readDb } = makeDb();
+      const ownerError = new Error("AGENT_APPROVAL_OWNER_UNAVAILABLE");
+      const assertLive = vi.fn().mockImplementation(() => {
+        throw ownerError;
+      });
+      for (let check = 0; check < passingChecks; check += 1) {
+        assertLive.mockImplementationOnce(() => undefined);
+      }
+      const native = vi.fn().mockResolvedValue(JSON.stringify(preview));
+      const read = createAgentApprovalTargetReader({
+        readDb,
+        eventPreviews: {
+          backend: {
+            agentEventCreatePreview: native,
+            agentEventParticipantsPreview: native,
+          },
+          hooks: { assertLive },
+        },
+      });
+      await expect(read(requestFor("p1", tool, input))).rejects.toBe(
+        ownerError,
+      );
+      expect(native).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("times out at db_execute's deadline and tracks the preview until Native settles", async () => {
+    const { readDb } = makeDb();
+    let rejectNative!: (error: Error) => void;
+    const native = new Promise<string>((_resolve, reject) => {
+      rejectNative = reject;
+    });
+    const trackInFlight = vi.fn<(done: Promise<void>) => void>();
+    const request = requestFor("p1", "create_event", eventCreateInput);
+    const baseline = await createAgentApprovalTargetReader({ readDb })(request);
+    vi.useFakeTimers();
+    try {
+      const read = createAgentApprovalTargetReader({
+        readDb,
+        eventPreviews: {
+          backend: { agentEventCreatePreview: () => native },
+          hooks: { trackInFlight },
+        },
+      });
+      const result = read(request);
+      const settled = vi.fn();
+      const tracked = trackInFlight.mock.calls[0]![0].then(settled);
+      await vi.advanceTimersByTimeAsync(MAIN_READ_CALLER_TIMEOUT_MS.db_execute);
+      expect(await result).toEqual(baseline);
+      expect(settled).not.toHaveBeenCalled();
+      rejectNative(new Error("late Native failure"));
+      await tracked;
+      expect(settled).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 function insertNode(
   sqlite: DatabaseSync,

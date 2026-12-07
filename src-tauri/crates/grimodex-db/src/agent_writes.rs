@@ -37,6 +37,10 @@ use crate::narrative_extraction::{
 use crate::undo_journal::{insert_undo_journal_in_tx, UndoJournalInsert};
 use crate::{BatchStatement, Database};
 
+mod codex_history_feed;
+#[cfg(test)]
+mod codex_history_feed_tests;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorshipSpanInput {
@@ -3670,7 +3674,12 @@ fn agent_codex_create_internal(
                 feed_request_id.as_deref(),
                 &created.undo_journal_id,
                 &canonical_event,
-                None,
+                codex_history_feed::create_replay_events(
+                    conn,
+                    &payload.project_id,
+                    &created,
+                    renderer_context.as_ref(),
+                )?,
                 renderer_context.as_ref(),
             )?;
             if renderer_context
@@ -3895,7 +3904,12 @@ fn agent_codex_update_internal(
                 &payload.project_id,
                 &patched.undo_journal_id,
             )?;
-            let mut narrative_events = vec![event_from_undo_journal_row(&journal_row, cause_kind)?];
+            let mut narrative_events = vec![codex_history_feed::entry_event(
+                &journal_row,
+                cause_kind,
+                Some(&patched.before_snapshot),
+                &patched.after_snapshot,
+            )?];
             if codex_patch_invalidates_linked_foreshadows(&payload) {
                 narrative_events.extend(invalidate_linked_foreshadows_in_tx(
                     conn,

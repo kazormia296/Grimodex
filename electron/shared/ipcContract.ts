@@ -1507,6 +1507,9 @@ export interface NapiBackendLike {
   agentForeshadowUpdate(payload: unknown): Promise<string>;
   agentEventCreate(payload: unknown): Promise<string>;
   agentEventUpdate(payload: unknown): Promise<string>;
+  agentEventCreatePreview?(payload: unknown): Promise<string>;
+  agentEventUpdatePreview?(payload: unknown): Promise<string>;
+  agentEventParticipantsPreview?(payload: unknown): Promise<string>;
   agentEventDelete(payload: unknown): Promise<string>;
   agentChronicleBulkMutate?(payload: unknown): Promise<string>;
   agentEventSetParticipants(payload: unknown): Promise<string>;

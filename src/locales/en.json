@@ -4910,7 +4910,8 @@
   },
   "sceneLoad": {
     "failed": "Failed to load content (saving paused for this document): {{reason}}",
-    "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen."
+    "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen.",
+    "previousSaveRunning": "The previous save has not finished yet"
   },
   "debugLog": {
     "logCopied": "Logs copied",
@@ -5251,7 +5252,7 @@
     }
   },
   "externalWrite": {
-    "conflictBody": "Another AI session or MCP changed this content. Reload from the database or keep your edits.",
+    "conflictBody": "Another AI session or MCP changed this content. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite this change when they are saved.",
     "keepMine": "Keep my edits",
     "reload": "Reload from database"
   },
@@ -5341,6 +5342,11 @@
     "redo": "Redo",
     "undoError": "Undo failed",
     "redoError": "Redo failed",
+    "droppedByConflict": "Removed “{{label}}” from history because the content was changed afterwards.",
+    "droppedByConflictUnnamed": "Removed this step from history because the content was changed afterwards.",
+    "stickies": {
+      "deleted": "Delete editor sticky"
+    },
     "snippets": {
       "created": "Create Snippet",
       "updated": "Update Snippet",
@@ -5461,6 +5467,7 @@
     "done": "Created {{created}} / Moved {{moved}} / Renamed {{renamed}}",
     "failed": "AI structure generation failed. Please try again.",
     "historyScaffold": "AI structure generation",
+    "undoContentAdded": "This AI outline change can't be undone because scenes or folders were added or edited afterwards. Use Delete to remove anything you don't need.",
     "historyReorganize": "AI reorganization"
   },
   "aiPolicy": {
@@ -6083,6 +6090,7 @@
       "renameThread": "Rename thread",
       "colorThread": "Change thread color",
       "spanThread": "Change thread span",
+      "reorderThread": "Reorder thread",
       "deleteThread": "Delete thread",
       "importThreads": "Import threads",
       "addMarker": "Add marker",

@@ -4898,7 +4898,8 @@
   },
   "sceneLoad": {
     "failed": "本文の読み込みに失敗しました（この本文の保存は停止中）: {{reason}}",
-    "failedNotice": "本文を読み込めませんでした。保存されている内容を守るため、この画面では本文の表示と編集、題名の変更を止めています。"
+    "failedNotice": "本文を読み込めませんでした。保存されている内容を守るため、この画面では本文の表示と編集、題名の変更を止めています。",
+    "previousSaveRunning": "前の保存がまだ終わっていません"
   },
   "debugLog": {
     "logCopied": "ログをコピーしました",
@@ -5239,7 +5240,7 @@
     }
   },
   "externalWrite": {
-    "conflictBody": "別の AI セッションまたは MCP がこのコンテンツを変更しました。再読み込みするか、編集中の内容を保持してください。",
+    "conflictBody": "別の AI セッションまたは MCP がこのコンテンツを変更しました。再読み込みすると、この内容の保存していない編集は失われます。編集中の内容を保持すると、保存するときにこの変更を上書きすることがあります。",
     "keepMine": "編集中の内容を保持",
     "reload": "DB から再読み込み"
   },
@@ -5329,6 +5330,11 @@
     "redo": "やり直し",
     "undoError": "元に戻す操作に失敗しました",
     "redoError": "やり直し操作に失敗しました",
+    "droppedByConflict": "後から別の変更があったため、「{{label}}」を履歴から外しました。",
+    "droppedByConflictUnnamed": "後から別の変更があったため、この操作は履歴から外しました。",
+    "stickies": {
+      "deleted": "Editor付箋を削除"
+    },
     "snippets": {
       "created": "Snippet作成",
       "updated": "Snippet更新",
@@ -5449,6 +5455,7 @@
     "done": "生成 {{created}} / 移動 {{moved}} / リネーム {{renamed}}",
     "failed": "AI 構成の生成に失敗しました。もう一度お試しください。",
     "historyScaffold": "AI 構成生成",
+    "undoContentAdded": "この構成の後で、場面やフォルダが足されたり書き換えられたりしているため、元に戻せません。不要なものは「削除」で消してください。",
     "historyReorganize": "AI 再編成"
   },
   "aiPolicy": {
@@ -6071,6 +6078,7 @@
       "renameThread": "スレッド名変更",
       "colorThread": "スレッド色変更",
       "spanThread": "スレッド範囲変更",
+      "reorderThread": "スレッド並べ替え",
       "deleteThread": "スレッド削除",
       "importThreads": "スレッド取込",
       "addMarker": "マーカー追加",
