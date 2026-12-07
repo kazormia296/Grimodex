@@ -122,6 +122,8 @@ describe("createAssistantRowReservation", () => {
     guards?: (() => boolean)[];
     content?: string;
     metadata?: string;
+    resume?: Parameters<typeof createAssistantRowReservation>[0]["resume"];
+    assertCurrent?: () => void;
     onAbandoned?: () => Promise<void>;
   }) => {
     const warn = vi.fn();
@@ -137,7 +139,8 @@ describe("createAssistantRowReservation", () => {
         opts.content === undefined
           ? []
           : [{ id: "a1", content: opts.content, metadata: opts.metadata }],
-      assertCurrent: () => {},
+      resume: opts.resume,
+      assertCurrent: opts.assertCurrent ?? (() => {}),
       writeGuards: opts.guards ?? [() => true],
       onAbandoned: opts.onAbandoned,
       debugLog: { warn },
@@ -145,6 +148,32 @@ describe("createAssistantRowReservation", () => {
     });
     return { reservation, warn };
   };
+
+  it("部分保存の出典行を tool の前に書き換えず、確定時だけ更新する", async () => {
+    const addMessage = vi.fn();
+    const assertCurrent = vi.fn();
+    const { reservation } = setup({
+      addMessage,
+      assertCurrent,
+      resume: { alreadyReserved: true, replacePartial: true },
+    });
+    await expect(
+      reservation.before("create_snippet", "tool", true),
+    ).resolves.toBeNull();
+    expect(assertCurrent).toHaveBeenCalledOnce();
+    expect(reservation.reserved).toBe(true);
+    expect(addMessage).not.toHaveBeenCalled();
+    await reservation.persist("s1", "続き", {});
+    expect(addMessage).toHaveBeenCalledExactlyOnceWith(
+      "s1",
+      "assistant",
+      "続き",
+      expect.objectContaining({
+        replaceReservedAssistant: true,
+        replacePartialAssistant: true,
+      }),
+    );
+  });
 
   it.each([false, true])(
     "closes after settling the reserved assistant row (notification rejects: %s)",

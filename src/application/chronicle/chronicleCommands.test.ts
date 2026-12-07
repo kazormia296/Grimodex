@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ChronicleCommandPorts } from "./chronicleCommands";
 import {
+  applyParticipantChange,
   clearChronicleDate,
   createChronicleEvent,
   deleteChronicleItem,
@@ -15,7 +16,7 @@ function ports(): ChronicleCommandPorts {
       delete: vi.fn().mockResolvedValue({ version: 0 }),
       addRelation: vi.fn().mockResolvedValue(undefined),
       removeRelation: vi.fn().mockResolvedValue(undefined),
-      setParticipants: vi.fn().mockResolvedValue(undefined),
+      changeParticipants: vi.fn().mockResolvedValue(undefined),
       linkScene: vi.fn().mockResolvedValue(undefined),
       unlinkScene: vi.fn().mockResolvedValue(undefined),
     },
@@ -184,5 +185,14 @@ describe("chronicle commands", () => {
       chronicleEndMinute: null,
       chronicleEndGranularity: "none",
     });
+  });
+});
+
+describe("applyParticipantChange", () => {
+  it("足す・外すを今の参加者に当てはめ、変化が無ければ null を返す", () => {
+    expect(applyParticipantChange(["a"], { add: "b" })).toEqual(["a", "b"]);
+    expect(applyParticipantChange(["a", "b"], { remove: "a" })).toEqual(["b"]);
+    expect(applyParticipantChange(["a"], { add: "a" })).toBeNull();
+    expect(applyParticipantChange(["a"], { remove: "b" })).toBeNull();
   });
 });

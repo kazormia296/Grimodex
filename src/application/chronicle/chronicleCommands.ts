@@ -29,6 +29,25 @@ export interface ChroniclePatchOptions extends ChronicleWriteOptions {
   baseVersion?: number;
 }
 
+/**
+ * 参加者の 1 回の操作。画面の一覧は保存の応答と再読み込みの後でしか新しくならないので、
+ * 全件ではなく操作を運び、書く直前の参加者に当てはめる。
+ */
+export type ParticipantChange = { add: string } | { remove: string };
+
+/** 操作を今の参加者に当てはめる。変化が無ければ null（書かない）。 */
+export function applyParticipantChange(
+  current: readonly string[],
+  change: ParticipantChange,
+): string[] | null {
+  if ("add" in change) {
+    return current.includes(change.add) ? null : [...current, change.add];
+  }
+  return current.includes(change.remove)
+    ? current.filter((id) => id !== change.remove)
+    : null;
+}
+
 export interface ChronicleCommandPorts {
   event: {
     create(input: ChronicleCreateInput): Promise<ChronicleCreatedEvent>;
@@ -42,9 +61,9 @@ export interface ChronicleCommandPorts {
     ): Promise<ChronicleVersionedWriteResult>;
     addRelation(causeId: string, effectId: string): Promise<void>;
     removeRelation(causeId: string, effectId: string): Promise<void>;
-    setParticipants(
+    changeParticipants(
       eventId: string,
-      codexEntryIds: string[],
+      change: ParticipantChange,
       options?: { baseVersion?: number },
     ): Promise<ChronicleVersionedWriteResult>;
     linkScene(sceneId: string, eventId: string): Promise<void>;

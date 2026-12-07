@@ -37,6 +37,7 @@ import {
 } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunApprovalPort,
@@ -1654,6 +1655,14 @@ describe("AgentRun recorder against the real Native addon", () => {
         model: "model",
       }),
     ]);
+    const state = JSON.parse(await native.agentRunReadResumeState!({ runId }));
+    const parsedLedger = parseAgentRunLedger(state.ledger);
+    expect(parsedLedger).toHaveLength(1);
+    expect(parsedLedger?.[0]).toMatchObject({
+      toolCallId: call.id,
+      capabilityState: "not_issued",
+      executionState: "pending",
+    });
     expect(
       await recordLegacyAgentResponse(
         recorder,

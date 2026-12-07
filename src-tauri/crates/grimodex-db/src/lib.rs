@@ -931,6 +931,7 @@ impl Database {
     }
 }
 
+pub mod agent_event_create_preview;
 pub mod agent_event_participants_preview;
 pub mod agent_event_update_preview;
 pub mod agent_event_write_probe;

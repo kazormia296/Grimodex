@@ -90,7 +90,11 @@ export function createAssistantRowReservation(deps: {
   chatApi: Pick<typeof chatApi, "addMessage" | "listMessages">;
   getSessionId: () => string | null;
   message: Pick<ChatMessage, "id" | "createdAt">;
-  resume?: { alreadyReserved: boolean };
+  resume?: {
+    alreadyReserved: boolean;
+    replacePartial?: boolean;
+    persistUnreservedFailure?: () => boolean;
+  };
   /** 失敗時の確定に、その時点の assistant の本文を読む。 */
   getMessages: () => readonly Pick<
     ChatMessage,
@@ -136,7 +140,14 @@ export function createAssistantRowReservation(deps: {
     content,
     extra,
   ) => {
-    const saved = await write(sessionId, content, extra, reserved || attempted);
+    const saved = await write(
+      sessionId,
+      content,
+      deps.resume?.replacePartial
+        ? { ...extra, replacePartialAssistant: true }
+        : extra,
+      reserved || attempted,
+    );
     finalized = true;
     return saved;
   };
@@ -144,9 +155,10 @@ export function createAssistantRowReservation(deps: {
   const settle = async (
     model: string,
     marker: Record<string, unknown>,
+    allowInsert = false,
   ): Promise<ChatMessage | undefined> => {
     const sessionId = deps.getSessionId();
-    if (!reserved || finalized || !sessionId) return;
+    if ((!reserved && !allowInsert) || finalized || !sessionId) return;
     const current = deps.getMessages().find((m) => m.id === message.id);
     try {
       return await persist(sessionId, current?.content ?? observedText, {
@@ -173,6 +185,11 @@ export function createAssistantRowReservation(deps: {
     async before(name, toolCallId, authorized) {
       const sessionId = deps.getSessionId();
       if (!authorized || !sessionId || !SOURCE_CHAT_MESSAGE_TOOLS.has(name)) {
+        return null;
+      }
+      if (deps.resume?.replacePartial) {
+        reserved = true;
+        deps.assertCurrent();
         return null;
       }
       attempted = true;
@@ -213,7 +230,11 @@ export function createAssistantRowReservation(deps: {
     },
     async finalizeAfterFailure(error, failure, model, agentRun) {
       if (error instanceof ChatTurnPersistenceError) return;
-      const saved = await settle(model, { runtime_error: failure });
+      const saved = await settle(
+        model,
+        { runtime_error: failure },
+        deps.resume?.persistUnreservedFailure?.(),
+      );
       if (agentRun) {
         try {
           await agentRun.closed(failureWord(error));
