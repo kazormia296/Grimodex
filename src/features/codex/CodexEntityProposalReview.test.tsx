@@ -13,6 +13,7 @@ import {
 } from "@/features/narrative-extraction/proposals/bindCodexEntityProposal";
 import { CodexEntityProposalReview } from "./CodexEntityProposalReview";
 import { CodexStructureExtractionProgress } from "./CodexStructureExtractionProgress";
+import { CodexIdentityRuleExcludedError } from "./extraction/blockedReasons";
 import {
   bulkApproveSafeCodexStructureProposals,
   decideCodexStructureProposal,
@@ -290,10 +291,24 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
       .setProjection({ ...projection(proposals), catalog });
   }
 
-  it.each([{ learnedRuleChanged: true }, { identityRuleExcluded: true }])(
+  it.each([
+    [
+      { learnedRuleChanged: true },
+      "覚えた規則が変わっています。もう一度解析してください",
+    ],
+    [
+      { identityRuleExcluded: true },
+      "この表記は、覚えた規則でこの項目への結び付けから除外されています。もう一度解析してください。",
+    ],
+    [
+      { identityRuleExcluded: true, learnedRuleChanged: true },
+      "この表記は、覚えた規則でこの項目への結び付けから除外されています。もう一度解析してください。",
+    ],
+  ] as const)(
     "規則で止まった提案 %j は、まとめて承認の件数に入れず、承認だけを押せない",
-    (flag) => {
+    (flag, reason) => {
       publish([reviewProposal(), bindProposal(flag)]);
+      useCodexStructureExtractionStore.getState().selectProposal("bind-1");
       render(<CodexEntityProposalReview />);
       expect(screen.getByTestId("codex-bulk-approve-safe")).toHaveTextContent(
         "(1)",
@@ -301,9 +316,10 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
       const card = screen.getByTestId("codex-entity-proposal-card-bind-1");
       expect(
         within(card).getByTestId("codex-entity-rule-changed-note"),
-      ).toHaveTextContent(
-        "覚えた規則が変わっています。もう一度解析してください",
-      );
+      ).toHaveTextContent(reason);
+      expect(
+        screen.getByTestId("codex-extraction-evidence-pane"),
+      ).toHaveTextContent(reason);
       expect(within(card).getByText("⊘")).toBeInTheDocument();
       expect(within(card).getByRole("button", { name: "承認" })).toBeDisabled();
       expect(within(card).getByRole("button", { name: "拒否" })).toBeEnabled();
@@ -321,6 +337,20 @@ describe("CodexEntityProposalReview: 完全一致の既存への結び付け", (
       ).not.toBeInTheDocument();
     },
   );
+
+  it("承認時に除外が見つかったら、除外の理由を表示する", async () => {
+    publish([bindProposal()]);
+    vi.mocked(decideCodexStructureProposal).mockRejectedValueOnce(
+      new CodexIdentityRuleExcludedError("bind-1"),
+    );
+    render(<CodexEntityProposalReview readEntries={async () => []} />);
+    fireEvent.click(screen.getByRole("button", { name: "承認" }));
+    await waitFor(() =>
+      expect(toastMocks.error).toHaveBeenCalledWith(
+        "この表記は、覚えた規則でこの項目への結び付けから除外されています。もう一度解析してください。",
+      ),
+    );
+  });
 
   it("覚えた規則が食い違う提案には、決めていない間だけ理由と直し方を出し、承認は止めない", () => {
     publish([

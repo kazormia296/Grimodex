@@ -3,9 +3,11 @@ import type { CodexEntityReviewProposal } from "./codexStructureExtractionStore"
 import { isSafeForCodexEntityBulkApprove } from "./codexStructureExtractionStore";
 import type { NarrativeProposalStatus } from "@/features/narrative-extraction/runtime/types";
 import {
+  BLOCKED_REASON_IDENTITY_RULE_EXCLUDED,
   BLOCKED_REASON_LEARNED_RULE_CHANGED,
   localizeBlockedReason,
 } from "./extraction/blockedReasons";
+import "./identityCorrection/learnedRulesTranslations";
 import {
   isLearnedRuleChangeBlocked,
   isLearnedRuleConflictShown,
@@ -133,7 +135,12 @@ export function CodexEntityProposalCard({
               className="block text-[10px] text-amber-700 dark:text-amber-400"
               data-testid="codex-entity-rule-changed-note"
             >
-              {localizeBlockedReason(BLOCKED_REASON_LEARNED_RULE_CHANGED, t)}
+              {localizeBlockedReason(
+                proposal.identityRuleExcluded
+                  ? BLOCKED_REASON_IDENTITY_RULE_EXCLUDED
+                  : BLOCKED_REASON_LEARNED_RULE_CHANGED,
+                t,
+              )}
             </span>
           )}
           {ruleConflict && (

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { useTabStore } from "./tabStore";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 
 // Reset store between tests
@@ -285,6 +286,40 @@ describe("tabStore", () => {
 
     expect(useTabStore.getState().isLinearMode).toBe(true);
   });
+
+  // 差分が保留の間は保存が止まっていて、切り替えると持ち主の画面ごと未保存の本文が
+  // 失われる。入る向き・戻る向き・分割を開いた状態のどれでも切り替えない。
+  it.each([
+    ["通常の表示から", { isLinearMode: false }],
+    ["linear から", { isLinearMode: true }],
+    ["分割を開いた状態から", { isLinearMode: false, secondaryGroupOpen: true }],
+  ] as const)(
+    "does not toggle linear mode while an inline AI diff is pending (%s)",
+    (_name, state) => {
+      useTabStore.setState(state);
+      const before = useTabStore.getState();
+      useInlineAiStore.getState().startGeneration({
+        commandId: "continue",
+        mode: "insert",
+        originalRange: null,
+        originalText: "",
+        insertPos: 1,
+        abortController: new AbortController(),
+        activeEditor: {} as never,
+      });
+
+      useTabStore.getState().toggleLinearMode();
+
+      expect(useTabStore.getState().isLinearMode).toBe(before.isLinearMode);
+      expect(useTabStore.getState().secondaryGroupOpen).toBe(
+        before.secondaryGroupOpen,
+      );
+
+      useInlineAiStore.getState().reset();
+      useTabStore.getState().toggleLinearMode();
+      expect(useTabStore.getState().isLinearMode).toBe(!before.isLinearMode);
+    },
+  );
 
   it("does not switch the displayed Codex phase while its draft is conflicted", () => {
     useTabStore.getState().openCodexTab("entry-1", "__base__");

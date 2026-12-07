@@ -4552,9 +4552,15 @@ describe("relation approval duplicate serialization", () => {
     expect(sibling?.blockedReason).toBeUndefined();
   });
 
-  it.each([{ learnedRuleChanged: true }, { identityRuleExcluded: true }])(
+  it.each([
+    [
+      { learnedRuleChanged: true },
+      "覚えた規則が変わっています。もう一度解析してください",
+    ],
+    [{ identityRuleExcluded: true }, "NEX_CODEX_IDENTITY_RULE_EXCLUDED"],
+  ] as const)(
     "規則で止まった項目の提案 %j は承認できず、拒否はできる",
-    async (flag) => {
+    async (flag, reason) => {
       appendHumanDecisionMock.mockReset().mockResolvedValue(undefined);
       showRelations([]);
       const store = useCodexStructureExtractionStore.getState();
@@ -4576,9 +4582,7 @@ describe("relation approval duplicate serialization", () => {
           proposalId: "left-a",
           status: "approved",
         }),
-      ).rejects.toThrow(
-        "Cannot approve Entity left-a: 覚えた規則が変わっています。もう一度解析してください",
-      );
+      ).rejects.toThrow(`Cannot approve Entity left-a: ${reason}`);
       expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
 
       await decideCodexStructureProposal({

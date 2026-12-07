@@ -2172,6 +2172,39 @@ describe("AI の差分を出している場面", () => {
     },
     30_000,
   );
+
+  it("差分がある間は linear に切り替わらず、差分の前の未保存の打鍵が失われない", async () => {
+    harness.autoSaveDelay = 60_000;
+    const { view, left } = await openSingle();
+    await typeInSingle(left, "[L]");
+    act(() => {
+      left.commands.setTextSelection(left.state.doc.firstChild!.nodeSize - 1);
+    });
+    await act(async () => {
+      await harness.diffs
+        .get(left)!
+        .generate({ id: "continue", mode: "insert" } as never, {} as never);
+    });
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+    expect(dbText()).toBe("start.");
+
+    // タブバーのボタン（製品の入口）を押しても、画面も差分もそのまま。
+    fireEvent.click(linearButton(view));
+    await act(async () => {
+      await sleep(100);
+    });
+    expect(useTabStore.getState().isLinearMode).toBe(false);
+    expect(left.isDestroyed).toBe(false);
+    expect(useInlineAiStore.getState().status).toBe("diffShown");
+
+    // 差分を終えれば切り替えられ、打った分は保存される。
+    act(() => {
+      harness.diffs.get(left)!.rejectOrAbort();
+    });
+    fireEvent.click(linearButton(view));
+    await waitFor(() => expect(useTabStore.getState().isLinearMode).toBe(true));
+    await waitFor(() => expect(dbText()).toBe("start.[L]"));
+  }, 30_000);
 });
 
 describe("場面の外の書込みの後の読み直し", () => {
