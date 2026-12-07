@@ -457,7 +457,6 @@ vi.stubGlobal("ResizeObserver", StubResizeObserver);
 
 import { PREVIOUS_SAVE_WAIT_MS } from "./document/previousSceneSave";
 import { EditorPane } from "./EditorPane";
-import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { LinearSceneBlock } from "./LinearSceneBlock";
 import { UnplacedBeatItem } from "./UnplacedBeatItem";
 import { DndContext } from "@dnd-kit/core";
@@ -1830,20 +1829,20 @@ describe.each(["linear", "別の pane"] as const)(
       "待ちが明けた時に workspace の切替中なら、切替が終わるまで読まない",
       async () => {
         const { releaseA, releaseB, receiverIndex } = await switchWhileSaving();
+        const switching = (workspaceSwitchInProgress: boolean) =>
+          act(() => useWorkspaceStore.setState({ workspaceSwitchInProgress }));
         const loads = () => vi.mocked(loadSceneFull).mock.calls.length;
         const loadsBefore = loads();
-        await releaseA();
-        // 追従の保存が書込みを出してから切替を始める（前からある下書きは切替でも流れる）。
-        await act(() => sleep(100));
-        const lease = acquireQuiescenceLease("workspace-open");
+        switching(true);
         try {
+          await releaseA();
           await releaseB();
           await act(() => sleep(100));
           // 本文は完了の通知で先に入るので、読込みの要求と入力の可否で見る。
           expect(loads()).toBe(loadsBefore);
           expect(harness.editors[receiverIndex]?.isEditable).toBe(false);
         } finally {
-          act(() => lease.release());
+          switching(false);
         }
         await loadedEditor(receiverIndex, "start.[A][B]");
         expect(loads()).toBeGreaterThan(loadsBefore);
