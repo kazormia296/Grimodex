@@ -46,6 +46,19 @@ describe("index.ts: the recording is built once, closed by one constant", () => 
     expect(INDEX).not.toMatch(/\{ enabled: true/);
   });
 
+  it("shares one approval wait table across IPC and changes without new shutdown or egress hooks", () => {
+    expect(INDEX.match(/createAgentApprovalWaits\(/g)).toHaveLength(1);
+    expect(INDEX).toContain(
+      "agentApprovalChangedSink.current = createAgentApprovalChangedHandler({ runs: agentApprovalRuns, waits: agentApprovalWaits, send: sendMainEventToWindow, });",
+    );
+    expect(INDEX).toContain(
+      "const agentApprovalWiring = createAgentApprovalIpcWiring({ runs: agentApprovalRuns, waits: agentApprovalWaits, });",
+    );
+    expect(INDEX).not.toMatch(
+      /\bcloseAll\s*(?:\?\.)?\s*\(|registerMainEgressParticipant\(\s*["'`]agent-approval["'`]/,
+    );
+  });
+
   it("only index.ts builds the recording and the approval waits in the product", () => {
     for (const file of fs.readdirSync(mainDir)) {
       if (!/\.ts$/.test(file) || /\.(test|spec|testSupport)\.ts$/.test(file)) {

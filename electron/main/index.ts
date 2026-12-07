@@ -131,6 +131,11 @@ import {
   createAgentApprovalRuns,
   type AgentApprovalRunsChange,
 } from "./agentApprovalRuns.js";
+import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
+import {
+  createAgentApprovalChangedHandler,
+  createAgentApprovalIpcWiring,
+} from "./agentApprovalWiring.js";
 import {
   createProductAgentRunRecording,
   type ProductAgentRunRecording,
@@ -727,6 +732,16 @@ if (!gotSingleInstanceLock) {
     const agentApprovalRuns = createAgentApprovalRuns({
       onChanged: (change) => agentApprovalChangedSink.current?.(change),
     });
+    const agentApprovalWaits = createAgentApprovalWaits();
+    agentApprovalChangedSink.current = createAgentApprovalChangedHandler({
+      runs: agentApprovalRuns,
+      waits: agentApprovalWaits,
+      send: sendMainEventToWindow,
+    });
+    const agentApprovalWiring = createAgentApprovalIpcWiring({
+      runs: agentApprovalRuns,
+      waits: agentApprovalWaits,
+    });
     // The flag is decided here, not inside the factory: closed, the factory is
     // never called. The modules stay in the bundle (the bundler does not fold
     // the constant); DR 5-4b-2 records the main.cjs byte count.
@@ -1039,6 +1054,7 @@ if (!gotSingleInstanceLock) {
           return Array.isArray(trusted) ? trusted : [];
         },
       }),
+      agentApprovalWiring,
     );
     // TSFn 配線（backend.onEvent → 全窓 broadcast）を含む（§7.1、S7）。
     // 登録時に flush される backend:ready は窓生成前のため renderer には

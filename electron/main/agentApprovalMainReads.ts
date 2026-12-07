@@ -42,7 +42,7 @@ export function createMainAgentApprovalExchange(
   owner: ApprovalReadOwner,
   dependencies: Pick<
     AgentApprovalExchangeDependencies<AgentAuthorityCapabilityGrant>,
-    "port" | "onPending" | "newId" | "setTimer"
+    "port" | "onPending" | "newId" | "setTimer" | "buildCard" | "now"
   >,
 ) {
   const { identity, profile, sender, projectId, backend } = owner;
@@ -159,6 +159,9 @@ export function createMainAgentApprovalExchange(
     },
     resolve(input: Parameters<typeof exchange.resolve>[0]) {
       return isLive() ? exchange.resolve(input) : "unknown";
+    },
+    getAwaiting(query: Parameters<typeof exchange.getAwaiting>[0]) {
+      return isLive() ? exchange.getAwaiting(query) : null;
     },
     recordExecution: exchange.recordExecution,
   };
