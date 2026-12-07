@@ -62,7 +62,10 @@ fn saved_entry_for_ref<'a>(summary: &'a Value, entity_ref: &str) -> Option<&'a s
         .as_str()
 }
 
-pub(super) fn bound_entry<'a>(summary: &'a Value, binding: &Value) -> Option<&'a str> {
+pub(in crate::narrative_extraction) fn bound_entry<'a>(
+    summary: &'a Value,
+    binding: &Value,
+) -> Option<&'a str> {
     if binding.get("kind")?.as_str()? != "bind-existing" {
         return None;
     }

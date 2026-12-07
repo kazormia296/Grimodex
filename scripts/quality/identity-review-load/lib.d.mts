@@ -93,10 +93,11 @@ export function safeErrorSummary(error: unknown): {
 export function isBulkApprovableRow(row: {
   applicability: string;
   status: string;
+  identityRuleExclusionApplied?: boolean;
   safe: boolean;
 }): boolean;
 export function countBulkApprovable(
-  rows: readonly { applicability: string; status: string; safe: boolean }[],
+  rows: readonly Parameters<typeof isBulkApprovableRow>[0][],
 ): number;
 export function compareHashSets(
   left: Iterable<string>,
