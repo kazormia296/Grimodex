@@ -6627,6 +6627,66 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     }
   });
 
+  describe("tree_node_patch expectedFields", () => {
+    const payload = {
+      ...mutationIdentity("tree-patch-expected-fields"),
+      nodeId: "scene-1",
+      patch: { title: "A" },
+      bumpVersion: false,
+      updatedAt: "2026-12-08T00:00:00Z",
+    };
+
+    it("passes optional text expectations through to Native", async () => {
+      const { backend, calls } = fakeBackend();
+      const guarded = {
+        ...payload,
+        expectedFields: { title: "B", synopsis: null, intent: "" },
+      };
+      expect(
+        await dispatchInvoke(
+          "tree_node_patch",
+          { payload: guarded },
+          {
+            backend,
+            shell: noShell,
+          },
+        ),
+      ).toMatchObject({ ok: true });
+      expect(calls).toContainEqual({
+        method: "treeNodePatch",
+        args: [guarded],
+      });
+    });
+
+    it.each([
+      [{ status: "draft" }],
+      [{ title: 1 }],
+      [{ synopsis: false }],
+      [{ intent: [] }],
+      [{ title: undefined }],
+      [[]],
+      [null],
+    ])(
+      "rejects invalid expectedFields (%j) before Native",
+      async (expectedFields) => {
+        const { backend, calls } = fakeBackend();
+        expect(
+          await dispatchInvoke(
+            "tree_node_patch",
+            {
+              payload: { ...payload, expectedFields },
+            },
+            { backend, shell: noShell },
+          ),
+        ).toMatchObject({
+          ok: false,
+          error: expect.stringContaining("expectedFields"),
+        });
+        expect(calls).toHaveLength(0);
+      },
+    );
+  });
+
   describe("tree_node_create restoreState (DR-UND-1)", () => {
     const undoIdentity = {
       ...mutationIdentity("tree-undo-create-1"),

@@ -198,6 +198,14 @@ interface TrashStoreState {
   items: ReadonlyMap<string, TrashItemData>;
 }
 
+const treeTextFields = [
+  ["title", "updateNodeTitle"],
+  ["synopsis", "updateSynopsis"],
+  ["intent", "updateIntent"],
+] as const;
+type TreeTextUpdate = (typeof treeTextFields)[number][1];
+type BodyKey = { kind: "tree"; id: string; storage: "database" };
+
 interface RendererModules {
   "@/runtime/workspaceIdentity": {
     setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
@@ -206,6 +214,43 @@ interface RendererModules {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
   "@/features/tree/api": TreeApiShape;
+  "@/features/tree/treeStore": {
+    useTreeStore: {
+      getState(): Record<
+        TreeTextUpdate,
+        (id: string, text: string) => Promise<void>
+      > & {
+        reloadTreeOrThrow(projectId: string): Promise<void>;
+      };
+    };
+  };
+  "@/store/globalHistoryStore": {
+    useGlobalHistoryStore: {
+      getState(): {
+        clear(): void;
+        past: unknown[];
+        future: unknown[];
+        undo(): Promise<void>;
+        redo(): Promise<void>;
+      };
+    };
+  };
+  "@/features/concurrency/externalWriteFeed": unknown;
+  "@/features/concurrency/externalWriteStore": {
+    useExternalWriteStore: {
+      getState(): {
+        clear(): void;
+        conflicts: unknown[];
+        reloadNonce: Record<string, number>;
+      };
+    };
+    externalDocumentStateKey(key: BodyKey): string;
+  };
+  "@/features/editor/editorSessionStore": {
+    useEditorSessionStore: {
+      getState(): { setDocumentDirty(key: BodyKey, dirty: boolean): void };
+    };
+  };
   "@/features/editor/stickies/editorStickyApi": {
     listEditorStickies(
       projectId: string,
@@ -513,6 +558,201 @@ const withoutToken = (r: Record<string, unknown>): Record<string, unknown> => {
   delete copy.updated_at;
   return copy;
 };
+
+describe("tree text history against the current Native row", () => {
+  async function setup(initial: string | null = "A", sourceUri?: string) {
+    const w = await workspace();
+    const api = await treeApi();
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    await renderer("@/features/concurrency/externalWriteFeed");
+    const { useExternalWriteStore, externalDocumentStateKey } = await renderer(
+      "@/features/concurrency/externalWriteStore",
+    );
+    const history = useGlobalHistoryStore.getState;
+    history().clear();
+    const external = useExternalWriteStore.getState;
+    external().clear();
+    const id = crypto.randomUUID();
+    await api.createNode({
+      id,
+      projectId: w.projectId,
+      nodeType: "scene",
+      sortOrder: "a0",
+      title: "A",
+      synopsis: initial,
+      sourceUri,
+    });
+    await api.updateNode(id, { intent: initial });
+    const tree = useTreeStore.getState();
+    await tree.reloadTreeOrThrow(w.projectId);
+    return {
+      id,
+      history,
+      tree,
+      external,
+      externalDocumentStateKey,
+      read: () => row(w, id),
+      saveOutsideHistory: (patch: Record<string, string>) =>
+        api.updateNode(id, patch),
+    };
+  }
+
+  it.each(treeTextFields)(
+    "%s replays two consecutive edits in both directions",
+    async (field, update) => {
+      const { id, history, tree, read } = await setup();
+      await tree[update](id, " B ");
+      await tree[update](id, "C");
+      const [first, second] = history().past;
+      expect(await read()).toMatchObject({ [field]: "C" });
+
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: " B " });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "A" });
+      expect(history().future).toEqual([first, second]);
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: " B " });
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: "C" });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: " B " });
+      expect(history().past).toEqual([first]);
+      expect(history().future).toEqual([second]);
+    },
+  );
+
+  it.each(treeTextFields.slice(1))(
+    "%s preserves the distinction between null and an empty string",
+    async (field, update) => {
+      const { id, history, tree, read } = await setup(null);
+      expect(await read()).toMatchObject({ [field]: null });
+      await tree[update](id, "");
+      expect(await read()).toMatchObject({ [field]: "" });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: null });
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: "" });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: null });
+      expect(history().future).toHaveLength(1);
+    },
+  );
+
+  it.each(treeTextFields)(
+    "%s drops only the conflicting undo",
+    async (field, update) => {
+      const { id, history, tree, read, saveOutsideHistory } = await setup();
+      await tree[update](id, "B");
+      await tree[update](id, "C");
+      const [first] = history().past;
+      await saveOutsideHistory({ [field]: "B" });
+      const before = await read();
+
+      await history().undo();
+      expect(await read()).toEqual(before);
+      expect(history().past).toEqual([first]);
+      expect(history().future).toEqual([]);
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "A" });
+      expect(history().future).toEqual([first]);
+    },
+  );
+
+  it.each(treeTextFields)(
+    "%s drops only the conflicting redo",
+    async (field, update) => {
+      const { id, history, tree, read, saveOutsideHistory } = await setup();
+      await tree[update](id, "B");
+      await tree[update](id, "C");
+      await history().undo();
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "A" });
+      const [, second] = history().future;
+      await saveOutsideHistory({ [field]: "B" });
+      const before = await read();
+
+      await history().redo();
+      expect(await read()).toEqual(before);
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([second]);
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: "C" });
+      expect(history().past).toEqual([second]);
+    },
+  );
+
+  it("replays a title change on a file-backed scene", async () => {
+    const sourceUri = "external-root://undo-fields/01-scene.md";
+    const { id, history, tree, read } = await setup("A", sourceUri);
+    await tree.updateNodeTitle(id, "Renamed");
+    expect(await read()).toMatchObject({
+      title: "Renamed",
+      source_uri: sourceUri,
+    });
+    await history().undo();
+    expect(await read()).toMatchObject({ title: "A", source_uri: sourceUri });
+    await history().redo();
+    expect(await read()).toMatchObject({
+      title: "Renamed",
+      source_uri: sourceUri,
+    });
+    await history().undo();
+    expect(await read()).toMatchObject({ title: "A", source_uri: sourceUri });
+  });
+
+  it.each([false, true])(
+    "routes a title undo conflict to the body state (dirty: %s)",
+    async (dirty) => {
+      const {
+        id,
+        history,
+        tree,
+        read,
+        saveOutsideHistory,
+        external,
+        externalDocumentStateKey,
+      } = await setup();
+      const { useEditorSessionStore } = await renderer(
+        "@/features/editor/editorSessionStore",
+      );
+      const key: BodyKey = { kind: "tree", id, storage: "database" };
+      const stateKey = externalDocumentStateKey(key);
+      const editor = useEditorSessionStore.getState();
+      await tree.updateNodeTitle(id, "B");
+      await saveOutsideHistory({ title: "C" });
+      const before = await read();
+
+      editor.setDocumentDirty(key, dirty);
+      try {
+        await history().undo();
+        expect(await read()).toEqual(before);
+        expect(history().past).toEqual([]);
+        expect(history().future).toEqual([]);
+        expect(external().conflicts).toEqual(
+          dirty
+            ? [
+                {
+                  documentKey: key,
+                  sceneId: id,
+                  domain: "grid",
+                  opType: "undo.version_conflict",
+                  entityId: id,
+                },
+              ]
+            : [],
+        );
+        expect(external().reloadNonce[stateKey]).toBe(dirty ? undefined : 1);
+      } finally {
+        editor.setDocumentDirty(key, false);
+        external().clear();
+      }
+    },
+  );
+});
 
 interface Deleted {
   before: Record<string, unknown>;

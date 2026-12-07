@@ -1478,6 +1478,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       options,
     );
     const forwardReceipt = api.treeWriteReceipt(persisted);
+    let titleAfterWrite = persisted?.title ?? title;
+    let titleAfterUndo = oldTitle;
     set((state) => {
       const nodes = state.nodes.map((n) =>
         n.id === id
@@ -1499,8 +1501,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           const restored = await api.updateNode(
             id,
             { title: oldTitle },
-            { writeContext: api.historyWriteContext("undo", forwardReceipt) },
+            {
+              writeContext: api.historyWriteContext("undo", forwardReceipt),
+              expectedFields: { title: titleAfterWrite },
+            },
           );
+          titleAfterUndo = restored?.title ?? oldTitle;
           set((state) => {
             const nodes = state.nodes.map((n) =>
               n.id === id
@@ -1520,8 +1526,10 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             { title },
             {
               writeContext: api.historyWriteContext("redo", forwardReceipt),
+              expectedFields: { title: titleAfterUndo },
             },
           );
+          titleAfterWrite = restored?.title ?? title;
           set((state) => {
             const nodes = state.nodes.map((n) =>
               n.id === id
@@ -1674,6 +1682,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       options,
     );
     const forwardReceipt = api.treeWriteReceipt(persisted);
+    let synopsisAfterWrite =
+      persisted?.synopsis === undefined ? synopsis : persisted.synopsis;
+    let synopsisAfterUndo = oldSynopsis;
     set((state) => ({
       nodes: state.nodes.map((n) =>
         n.id === id
@@ -1694,8 +1705,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           const restored = await api.updateNode(
             id,
             { synopsis: oldSynopsis },
-            { writeContext: api.historyWriteContext("undo", forwardReceipt) },
+            {
+              writeContext: api.historyWriteContext("undo", forwardReceipt),
+              expectedFields: { synopsis: synopsisAfterWrite },
+            },
           );
+          synopsisAfterUndo =
+            restored?.synopsis === undefined ? oldSynopsis : restored.synopsis;
           set((state) => ({
             nodes: state.nodes.map((n) =>
               n.id === id
@@ -1714,8 +1730,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             { synopsis },
             {
               writeContext: api.historyWriteContext("redo", forwardReceipt),
+              expectedFields: { synopsis: synopsisAfterUndo },
             },
           );
+          synopsisAfterWrite =
+            restored?.synopsis === undefined ? synopsis : restored.synopsis;
           set((state) => ({
             nodes: state.nodes.map((n) =>
               n.id === id
@@ -1736,6 +1755,9 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
     const oldIntent = get().nodes.find((n) => n.id === id)?.intent ?? null;
     const persisted = await api.updateNode(id, { intent });
     const forwardReceipt = api.treeWriteReceipt(persisted);
+    let intentAfterWrite =
+      persisted?.intent === undefined ? intent : persisted.intent;
+    let intentAfterUndo = oldIntent;
     set((state) => ({
       nodes: state.nodes.map((n) =>
         n.id === id
@@ -1756,8 +1778,13 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           const restored = await api.updateNode(
             id,
             { intent: oldIntent },
-            { writeContext: api.historyWriteContext("undo", forwardReceipt) },
+            {
+              writeContext: api.historyWriteContext("undo", forwardReceipt),
+              expectedFields: { intent: intentAfterWrite },
+            },
           );
+          intentAfterUndo =
+            restored?.intent === undefined ? oldIntent : restored.intent;
           set((state) => ({
             nodes: state.nodes.map((n) =>
               n.id === id
@@ -1776,8 +1803,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
             { intent },
             {
               writeContext: api.historyWriteContext("redo", forwardReceipt),
+              expectedFields: { intent: intentAfterUndo },
             },
           );
+          intentAfterWrite =
+            restored?.intent === undefined ? intent : restored.intent;
           set((state) => ({
             nodes: state.nodes.map((n) =>
               n.id === id

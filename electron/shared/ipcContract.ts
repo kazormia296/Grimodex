@@ -5595,6 +5595,19 @@ function requireTreeNodePatchPayload(args: CommandArgs): CommandArgs {
   requireNonEmptyString(payload, "nodeId", command);
   requireNonEmptyString(payload, "updatedAt", command);
   const patch = requireRecord(payload, "patch", command);
+  if (Object.hasOwn(payload, "expectedFields")) {
+    const fields = requireRecord(payload, "expectedFields", command);
+    for (const [field, value] of Object.entries(fields)) {
+      if (
+        !["title", "synopsis", "intent"].includes(field) ||
+        (typeof value !== "string" && value !== null)
+      ) {
+        throw new Error(
+          `invalid args \`expectedFields.${field}\` for command \`${command}\`: expected title, synopsis, or intent with a string or null value`,
+        );
+      }
+    }
+  }
   requireTimelapseDocStepCoverage(payload, command);
   requireBoolean(payload, "bumpVersion", command);
   if (Object.hasOwn(payload, "baseVersion")) {
