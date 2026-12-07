@@ -642,7 +642,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           if (get().projectEpoch !== cap.projectEpoch) return;
           const patched = await phaseApi.patchPhaseAggregate({
             phaseId: cap.phase.id,
-            baseVersion: restored.version,
+            // 読み戻した版でなく、作成が書いた版。直後の外の保存を上書きしない。
+            baseVersion: createdVersion,
             detailOverrides: cap.overrides.map((ov) => ({
               definitionId: ov.definitionId,
               value: ov.value ?? null,

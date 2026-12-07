@@ -5,6 +5,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const db = vi.hoisted(() => ({
+  overrides: new Map<string, { definitionId: string; value: string }[]>(),
   phases: new Map<string, Record<string, unknown>>(),
   stickies: new Map<string, { id: string; key: string; body: string }>(),
 }));
@@ -46,12 +47,36 @@ vi.mock("@/features/concurrency/documentWriteNotification", () => ({
 
 vi.mock("./phaseApi", async () => {
   const { attachWrittenVersion } = await import("./writtenVersion");
+  const { PhaseVersionConflictError } = await import("./phaseOcc");
   return {
     createPhase: vi.fn(async (data: { id: string; version?: number }) => {
+      if (db.phases.has(data.id)) throw new PhaseVersionConflictError(data.id);
       const row = { ...data, version: data.version ?? 0 };
       db.phases.set(data.id, row);
       return attachWrittenVersion({ ...row }, row.version);
     }),
+    patchPhaseAggregate: vi.fn(
+      async (input: {
+        phaseId: string;
+        baseVersion: number;
+        detailOverrides: { definitionId: string; value: string }[];
+      }) => {
+        const row = db.phases.get(input.phaseId) as { version: number };
+        if (row.version !== input.baseVersion) {
+          throw new PhaseVersionConflictError(input.phaseId);
+        }
+        const next = { ...row, version: row.version + 1 };
+        db.phases.set(input.phaseId, next);
+        db.overrides.set(input.phaseId, input.detailOverrides);
+        return {
+          phase: attachWrittenVersion({ ...next }, next.version),
+          overrides: input.detailOverrides.map((item) => ({
+            phaseId: input.phaseId,
+            ...item,
+          })),
+        };
+      },
+    ),
     deletePhase: vi.fn(async (id: string) => {
       const row = db.phases.get(id) as { entryId: string } | undefined;
       if (!row) return false;
@@ -99,6 +124,7 @@ function seedPhase() {
 }
 
 beforeEach(() => {
+  db.overrides.clear();
   db.phases.clear();
   db.stickies.clear();
   history().clear();
@@ -270,6 +296,87 @@ describe("段階の削除と、同時に走る操作", () => {
     expect(phaseApi.deletePhase).not.toHaveBeenCalled();
     expect(db.phases.has("phase-1")).toBe(true);
   });
+});
+
+describe("段階の削除の取り消し：作り直しの直後の外の保存", () => {
+  const seedWithOverride = () => {
+    seedPhase();
+    usePhaseStore.setState({
+      detailOverrides: {
+        "phase-1": [
+          { phaseId: "phase-1", definitionId: "def-1", value: "削除前" },
+        ],
+      } as never,
+    });
+  };
+
+  it("割り込みが無ければ、独自項目が戻る", async () => {
+    seedWithOverride();
+    await usePhaseStore.getState().deletePhase("phase-1");
+
+    await history().undo();
+
+    expect(db.overrides.get("phase-1")).toEqual([
+      { definitionId: "def-1", value: "削除前" },
+    ]);
+  });
+
+  /** 取り消しの作り直しの中で、別の書き手が値を保存して版を進める。 */
+  const writeFromOutsideDuringCreate = async (
+    timing: "読み戻しの前" | "読み戻しの後",
+  ) => {
+    const { attachWrittenVersion } = await import("./writtenVersion");
+    const create = vi.mocked(phaseApi.createPhase);
+    const original = create.getMockImplementation()!;
+    create.mockImplementationOnce(async (data, options) => {
+      const created = await original(data, options);
+      const version = created.version + 1;
+      db.phases.set("phase-1", { ...db.phases.get("phase-1")!, version });
+      db.overrides.set("phase-1", [{ definitionId: "def-1", value: "外" }]);
+      return attachWrittenVersion(
+        {
+          ...created,
+          version: timing === "読み戻しの前" ? version : created.version,
+        },
+        created.version,
+      );
+    });
+  };
+
+  // 読み戻しの後の順は直す前から拒まれる。前の順も同じ終わり方にそろう。
+  it.each(["読み戻しの前", "読み戻しの後"] as const)(
+    "%s に外が保存した値は上書きせず、履歴を残して止まる",
+    async (timing) => {
+      seedWithOverride();
+      addSticky("note-1");
+      await usePhaseStore.getState().deletePhase("phase-1");
+      vi.mocked(notifySameRendererDocumentWrite).mockClear();
+      await writeFromOutsideDuringCreate(timing);
+      const state = () => ({
+        saved: db.overrides.get("phase-1"),
+        listed: usePhaseStore.getState().phasesByEntry["entry-1"],
+        notified: vi.mocked(notifySameRendererDocumentWrite).mock.calls.length,
+        stickies: stickyIds(),
+        past: history().past.length,
+        future: history().future.length,
+      });
+      const stopped = {
+        saved: [{ definitionId: "def-1", value: "外" }],
+        listed: [],
+        notified: 0,
+        stickies: [],
+        past: 1,
+        future: 0,
+      };
+
+      await history().undo();
+      expect(state()).toEqual(stopped);
+
+      // もう一度の取り消しは、作り直しの段の衝突で同じ所に止まる。
+      await history().undo();
+      expect(state()).toEqual(stopped);
+    },
+  );
 });
 
 describe("段階の作成の取り消しとやり直し：付箋", () => {
