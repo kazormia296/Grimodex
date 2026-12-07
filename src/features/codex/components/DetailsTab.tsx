@@ -12,6 +12,7 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
+import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { usePhaseStore } from "../phaseStore";
 import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -406,7 +407,9 @@ export function DetailsTab({
               { cause: failureCause },
             );
           }
-          phaseVersionsRef.current.set(phaseId, updated.version ?? 0);
+          // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
+          const written = writtenVersionOf(updated);
+          phaseVersionsRef.current.set(phaseId, written);
           const documentKey: DocumentKey = {
             kind: "codex",
             id: updated.entryId,
@@ -419,7 +422,7 @@ export function DetailsTab({
               kind: "codex",
               id: updated.entryId,
               phaseId,
-              loadedVersion: updated.version ?? 0,
+              loadedVersion: written,
             },
             undefined,
             undefined,

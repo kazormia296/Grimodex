@@ -32,6 +32,8 @@ const h = Object.assign(paneMockState, {
   /** Phase の行（版は項目と別）。 */
   phase: null as null | Record<string, unknown>,
   inheritedPhase: null as null | CodexEntryPhase,
+  /** 次の Phase の保存が確定した直後（読み直しの前）に呼ぶ。 */
+  afterPhaseSave: null as null | (() => void),
   /** 次の行の読込みを、呼ばれた時の行のまま待たせる。 */
   holdRead: null as null | Promise<void>,
   /** 本文を運ぶ保存を、版の衝突として拒む。 */
@@ -176,14 +178,18 @@ function installBridge(kind: Kind) {
         );
         const ok = base === version;
         h.saves.push({ fields, base, ok });
-        if (!ok) return { ok: false, error: "PHASE_VERSION_CONFLICT" };
+        if (!ok) return { ok: false, error: "phase version conflict" };
         const next: Record<string, unknown> = {
           ...h.phase,
           version: version + 1,
         };
         for (const key of fields) next[key] = payload[key];
         h.phase = next;
-        return { ok: true, value: null };
+        const after = h.afterPhaseSave;
+        h.afterPhaseSave = null;
+        after?.();
+        // Rust と同じく、書いた版を返す。
+        return { ok: true, value: { version: version + 1 } };
       }
       if (command.test(cmd)) {
         const payload = args!.payload!;
@@ -1527,5 +1533,127 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     expect(h.saves.every((x) => x.ok)).toBe(true);
     // 項目の版は変わらない。
     expect(h.row!.version).toBe(0);
+  });
+});
+
+describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40_000 }, () => {
+  function seedPhaseRow() {
+    const d = seed("codex");
+    h.sceneMetaPanelOpen = true;
+    h.inheritedPhase = null;
+    h.phase = {
+      id: "phase-1",
+      entryId: d.id,
+      label: "P",
+      anchorNodeId: "scene-1",
+      summaryOverride: "s0",
+      contentOverride: pmDoc("phase."),
+      contextModeOverride: null,
+      version: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    useTreeStore.setState({ activeSceneId: "scene-1" });
+    usePhaseStore.setState({
+      phasesByEntry: { [d.id]: [h.phase as unknown as CodexEntryPhase] },
+      sceneTimeIndex: buildSceneTimeIndex([
+        {
+          id: "scene-1",
+          projectId: PROJECT_ID,
+          parentId: null,
+          nodeType: "scene",
+          sortOrder: "a0",
+          storyTimeOrder: null,
+        } as never,
+      ]),
+      resolutionMode: "reading",
+    });
+    return d;
+  }
+
+  const tab = () =>
+    render(
+      <DetailsTab
+        entry={h.row as unknown as CodexEntry}
+        summary=""
+        onSummaryChange={() => {}}
+        onContentChange={() => {}}
+      />,
+    );
+
+  async function openCenter(d: Doc) {
+    const before = h.editors.length;
+    render(
+      <EditorPane
+        nodeId={d.id}
+        contentType="codex"
+        groupIndex={0}
+        phaseIdOverride="phase-1"
+        onFocus={() => {}}
+      />,
+    );
+    return editorAfter(before, "phase.");
+  }
+
+  function typeSummary(view: ReturnType<typeof render>, value: string) {
+    const box = view.getByDisplayValue(
+      /^(s0|meta.*|outside)$/,
+    ) as HTMLTextAreaElement;
+    act(() => {
+      fireEvent.change(box, { target: { value } });
+    });
+  }
+
+  /** 次の保存が確定した直後（読み直しの前）に、外が書く。 */
+  function outsideRightAfterNextSave(patch: Record<string, unknown>) {
+    h.afterPhaseSave = () => {
+      h.phase = { ...h.phase, ...patch, version: Number(h.phase!.version) + 1 };
+    };
+  }
+
+  async function summarySaveRuns(act_: () => void) {
+    h.saves.length = 0;
+    act_();
+    await waitFor(() => expect(h.saves.length).toBeGreaterThan(0), {
+      timeout: 8_000,
+    });
+    await sleep(80);
+  }
+
+  const body = () => JSON.stringify(h.phase!.contentOverride);
+
+  it("詳細欄の保存の直後に外が書いたら、詳細欄の次の保存は拒まれる", async () => {
+    seedPhaseRow();
+    const view = tab();
+    await sleep(150);
+    outsideRightAfterNextSave({ summaryOverride: "outside" });
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    await summarySaveRuns(() => typeSummary(view, "meta2"));
+    expect(h.saves.every((x) => !x.ok)).toBe(true);
+    expect(h.phase!.summaryOverride).toBe("outside");
+  });
+
+  it("詳細欄の保存の直後に外が書いた本文を、知らせを受けた中央が上書きしない", async () => {
+    const d = seedPhaseRow();
+    const editor = await openCenter(d);
+    const view = tab();
+    await sleep(150);
+    outsideRightAfterNextSave({ contentOverride: pmDoc("phase. outside") });
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    await type(editor, "[T1]");
+    expect(await save(d)).toBe(false);
+    expect(body()).toContain("outside");
+  });
+
+  it("中央の保存の直後に外が書いた本文を、中央の次の保存が上書きしない", async () => {
+    const d = seedPhaseRow();
+    const editor = await openCenter(d);
+    await type(editor, "[T1]");
+    outsideRightAfterNextSave({ contentOverride: pmDoc("phase. outside") });
+    expect(await save(d)).toBe(true);
+    await sleep(80);
+    await type(editor, "[T2]");
+    expect(await save(d)).toBe(false);
+    expect(body()).toContain("outside");
   });
 });
