@@ -376,9 +376,10 @@ describe("positions relative to the current scene", () => {
 
   it("marks same-day events concurrent against the scene's own date, in ordinal order", async () => {
     const { executors } = makeCtx({
+      // The ids sort the other way round than the ordinals.
       events: [
-        event("second", { ordinal: "a2", startTime: 20 }),
-        event("first", { ordinal: "a1", startTime: 20 }),
+        event("alpha", { ordinal: "a2", startTime: 20 }),
+        event("omega", { ordinal: "a1", startTime: 20 }),
       ],
       nodes: [
         NODES[0]!,
@@ -393,8 +394,8 @@ describe("positions relative to the current scene", () => {
     expect(content).toMatchObject({
       currentScene: { time: { source: "scene", startTime: 20 } },
       events: [
-        { id: "first", position: "concurrent" },
-        { id: "second", position: "concurrent" },
+        { id: "omega", position: "concurrent" },
+        { id: "alpha", position: "concurrent" },
       ],
     });
   });
