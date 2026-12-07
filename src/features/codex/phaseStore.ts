@@ -5,6 +5,7 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
+import { writtenVersionOf } from "./writtenVersion";
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "./phaseApi";
 import { PhaseVersionConflictError } from "./phaseOcc";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -253,8 +254,9 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       const cap = {
         phase: { ...phase },
         projectEpoch: epoch,
-        deleteVersion: phase.version,
-        logicalVersion: phase.version,
+        // 読み直した行でなく、作成が書いた版。直後の外の変更を取り消しで消さない。
+        deleteVersion: writtenVersionOf(phase),
+        logicalVersion: writtenVersionOf(phase),
       };
       useGlobalHistoryStore.getState().push({
         kind: "phase",
@@ -309,11 +311,11 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             createdAt: cap.phase.createdAt,
             updatedAt: cap.phase.updatedAt,
           });
-          cap.deleteVersion = restored.version;
+          cap.deleteVersion = writtenVersionOf(restored);
           advancePhaseHistoryVersion(
             cap.phase.id,
             cap.logicalVersion,
-            restored.version,
+            cap.deleteVersion,
           );
           if (get().projectEpoch !== cap.projectEpoch) return;
           invalidatePhaseEntryLoads(cap.phase.entryId);
@@ -365,7 +367,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     }
     invalidatePhaseEntryLoads(before?.entryId);
 
-    let updated: phaseApi.UpdatedPhase | undefined;
+    let updated: CodexEntryPhase | undefined;
     try {
       updated = await phaseApi.updatePhase(id, data, {
         baseVersion: opts?.baseVersion ?? before?.version ?? 0,
@@ -425,7 +427,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       projectEpoch: epoch,
       logicalBaseVersion: before.version,
       // 読み直した行でなく、この書込みが作った版。間の外の変更を戻さない。
-      logicalResultVersion: updated.writtenVersion ?? updated.version,
+      logicalResultVersion: writtenVersionOf(updated),
     };
     useGlobalHistoryStore.getState().push({
       kind: "phase",
@@ -452,7 +454,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           advancePhaseHistoryVersion(
             cap.id,
             cap.logicalBaseVersion,
-            restored.writtenVersion ?? restored.version,
+            writtenVersionOf(restored),
           );
           set((state) => {
             if (state.projectEpoch !== cap.projectEpoch) return state;
@@ -482,7 +484,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           advancePhaseHistoryVersion(
             cap.id,
             cap.logicalResultVersion,
-            reapplied.writtenVersion ?? reapplied.version,
+            writtenVersionOf(reapplied),
           );
           set((state) => {
             if (state.projectEpoch !== cap.projectEpoch) return state;
@@ -595,11 +597,14 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           createdAt: cap.phase.createdAt,
           updatedAt: cap.phase.updatedAt,
         });
-        cap.redoDeleteVersion = restored.version;
+        const createdVersion = writtenVersionOf(restored);
+        // 作り直した直後に外が書いていたら、履歴の版をそれ以上進めず、後の Redo を拒ませる。
+        const intervened = restored.version !== createdVersion;
+        cap.redoDeleteVersion = createdVersion;
         advancePhaseHistoryVersion(
           cap.phase.id,
           cap.logicalVersion,
-          restored.version,
+          createdVersion,
         );
         if (get().projectEpoch !== cap.projectEpoch) return;
         // Restore detail overrides in one aggregate write (single version bump).
@@ -616,11 +621,13 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           });
           restored = patched.phase;
           restoredOverrides = patched.overrides;
-          advancePhaseHistoryVersion(
-            cap.phase.id,
-            cap.logicalVersion,
-            restored.version,
-          );
+          if (!intervened) {
+            advancePhaseHistoryVersion(
+              cap.phase.id,
+              cap.logicalVersion,
+              restored.version,
+            );
+          }
         }
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.phase.entryId);

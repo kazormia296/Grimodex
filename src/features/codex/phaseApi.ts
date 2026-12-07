@@ -8,6 +8,7 @@ import {
 } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
+import { attachWrittenVersion } from "./writtenVersion";
 import {
   clearImpactBaselinePhaseDeletion,
   markImpactBaselinePhasesRestricted,
@@ -129,8 +130,9 @@ export async function createPhase(
     }
     const createdAt = data.createdAt ?? new Date().toISOString();
     let rows: CodexEntryPhase[];
+    let written: { version?: number } | null | undefined;
     try {
-      await invoke("codex_mutate", {
+      written = await invoke<{ version?: number } | null>("codex_mutate", {
         payload: {
           operation: "phase.create",
           projectId,
@@ -169,15 +171,9 @@ export async function createPhase(
         () => {},
       );
     }
-    return created;
+    return attachWrittenVersion(created, written?.version);
   });
 }
-
-/**
- * 更新の結果。行は書いた後の読み直しなので、間の外の変更を含みうる。
- * `writtenVersion` はこの書込みが作った版で、履歴はこちらを使う。
- */
-export type UpdatedPhase = CodexEntryPhase & { writtenVersion?: number };
 
 export async function updatePhase(
   id: string,
@@ -192,7 +188,7 @@ export async function updatePhase(
     >
   >,
   opts: { baseVersion: number; preexistingDraft?: boolean },
-): Promise<UpdatedPhase | undefined> {
+): Promise<CodexEntryPhase | undefined> {
   const changesContextMode = Object.prototype.hasOwnProperty.call(
     data,
     "contextModeOverride",
@@ -258,9 +254,7 @@ export async function updatePhase(
           () => {},
         );
       }
-      return typeof written?.version === "number"
-        ? { ...updated, writtenVersion: written.version }
-        : updated;
+      return attachWrittenVersion(updated, written?.version);
     },
     opts.preexistingDraft ? { preexistingDraft: true } : undefined,
   );

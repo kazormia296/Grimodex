@@ -55,6 +55,7 @@ vi.mock("@/features/foreshadow/authoritativeRows", () => ({
 
 import { updateCodexEntry } from "./api";
 import { CodexVersionConflictError } from "./occ";
+import { writtenVersionOf } from "./writtenVersion";
 
 const currentEntry = {
   id: "e1",
@@ -83,6 +84,23 @@ beforeEach(() => {
 });
 
 describe("updateCodexEntry OCC (base_version)", () => {
+  it("書込みが返した版を、読み直した行の版とは別に添える（行の写しには混ざらない）", async () => {
+    // 書込みが作ったのは 3。読み直すまでの間に、外の書込みが 4 にしている。
+    selectQueue.push([currentEntry], [{ ...currentEntry, version: 4 }]);
+
+    const result = await updateCodexEntry(
+      "p",
+      "e1",
+      { contextMode: "always" },
+      { baseVersion: 2 },
+    );
+
+    expect(result?.version).toBe(4);
+    expect(writtenVersionOf(result!)).toBe(3);
+    expect(Object.keys(result!)).not.toContain("__writtenVersion");
+    expect(writtenVersionOf({ ...result! })).toBe(4);
+  });
+
   it("baseVersion 一致で typed writer を呼び、永続化後の version を返す", async () => {
     const content = JSON.stringify({
       type: "doc",
