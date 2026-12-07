@@ -169,6 +169,18 @@ function installBridge(kind: Kind) {
       }
       if (
         cmd === "codex_mutate" &&
+        args!.payload!.operation === "phase.aggregate"
+      ) {
+        // 独自項目の書込みも段階の版を進める。
+        const base = Number(args!.payload!.baseVersion);
+        if (base !== Number(h.phase!.version)) {
+          return { ok: false, error: "phase version conflict" };
+        }
+        h.phase = { ...h.phase, version: base + 1 };
+        return { ok: true, value: { version: base + 1 } };
+      }
+      if (
+        cmd === "codex_mutate" &&
         args!.payload!.operation === "phase.update"
       ) {
         const payload = args!.payload!;
@@ -1851,4 +1863,129 @@ describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40
     expect(body()).toContain("[T1]");
     expect(body()).toContain("[D2]");
   });
+
+  /** 項目の詳細欄（中央との本文の受け渡しを持つ実際の配線）を開く。 */
+  async function openHost() {
+    const view = render(<CodexHost />);
+    await waitFor(() =>
+      expect(view.getByDisplayValue("s0")).toBeInTheDocument(),
+    );
+    await sleep(150);
+    return view;
+  }
+
+  /** 中央のタブ（項目の本文を持つと登録する。閉じると詳細欄が読み直す）。 */
+  async function openClosableCenter(d: Doc, text = "phase.") {
+    const before = h.editors.length;
+    const view = render(pane(d, 0));
+    const editor = await editorAfter(before, text);
+    const close = () =>
+      act(async () => {
+        view.unmount();
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      });
+    return { editor, close };
+  }
+
+  /** 独自項目を変え、中央で本文を保存してから、詳細欄で要約を打つ。 */
+  async function reachRejectedSummary() {
+    const d = seedPhaseRow();
+    const view = await openHost();
+    await act(async () => {
+      await usePhaseStore
+        .getState()
+        .upsertDetailOverride("phase-1", "def-1", "一");
+    });
+    const center = await openClosableCenter(d);
+    await type(center.editor, "[T1]");
+    expect(await save(d)).toBe(true);
+    await sleep(80);
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    return { d, view, center };
+  }
+
+  async function keepMine(view: ReturnType<typeof render>) {
+    const button = await waitFor(() => view.getByTestId("external-edit-keep"), {
+      timeout: 8_000,
+    });
+    await act(async () => {
+      fireEvent.click(button);
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+    });
+  }
+
+  // 版を追う直し（後続）が入ったら、ここは「そのまま保存できる」に変える。
+  it("独自項目の後は、中央が本文を保存しても要約は拒まれ、打った文は残る", async () => {
+    const { view } = await reachRejectedSummary();
+    expect(h.saves.every((x) => !x.ok)).toBe(true);
+    expect(h.phase!.summaryOverride).toBe("s0");
+    expect(summaryValue(view)).toBe("meta");
+  });
+
+  it("拒まれた要約は、段階の表示を往復すると帯が出て保存できる", async () => {
+    const { d, view } = await reachRejectedSummary();
+    await preview(d, "__base__");
+    await preview(d, null);
+    expect(summaryValue(view)).toBe("meta");
+    typeSummary(view, "meta2");
+    await keepMine(view);
+    expect(h.phase!.summaryOverride).toBe("meta2");
+    expect(summaryValue(view)).toBe("meta2");
+    expect(body()).toContain("[T1]");
+  });
+
+  it("拒まれた要約は、中央を閉じても残り、段階の往復の後に保存できる", async () => {
+    const { d, view, center } = await reachRejectedSummary();
+    await center.close();
+    expect(summaryValue(view)).toBe("meta");
+    await preview(d, "__base__");
+    await preview(d, null);
+    expect(summaryValue(view)).toBe("meta");
+    typeSummary(view, "meta2");
+    await keepMine(view);
+    expect(h.phase!.summaryOverride).toBe("meta2");
+    expect(body()).toContain("[T1]");
+  });
+
+  it("拒まれた要約は、詳細欄を閉じて開き直しても戻り、保存できる", async () => {
+    const { view } = await reachRejectedSummary();
+    await act(async () => {
+      view.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    const again = render(<CodexHost />);
+    await waitFor(() => expect(summaryValue(again)).toBe("meta"), {
+      timeout: 8_000,
+    });
+    await keepMine(again);
+    expect(h.phase!.summaryOverride).toBe("meta");
+    expect(body()).toContain("[T1]");
+  });
+
+  it.each([
+    ["打ちかけ", false],
+    ["変換中", true],
+  ])(
+    "中央を閉じた時の読み直しは、%sの要約を消さない",
+    async (_label, composing) => {
+      const d = seedPhaseRow();
+      const view = await openHost();
+      const center = await openClosableCenter(d);
+      await type(center.editor, "[T1]");
+      expect(await save(d)).toBe(true);
+      await sleep(80);
+      h.saves.length = 0;
+      const box = view.getByDisplayValue("s0") as HTMLTextAreaElement;
+      if (composing) act(() => void fireEvent.compositionStart(box));
+      typeSummary(view, "meta");
+      await center.close();
+      expect(box.isConnected).toBe(true);
+      expect(box.value).toBe("meta");
+      if (composing) act(() => void fireEvent.compositionEnd(box));
+      await sleep(1_600);
+      expect(h.saves.every((x) => x.ok)).toBe(true);
+      expect(h.phase!.summaryOverride).toBe("meta");
+      expect(summaryValue(view)).toBe("meta");
+    },
+  );
 });
