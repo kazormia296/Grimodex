@@ -153,14 +153,14 @@ test("Cloudflare Pages deploy waits for successful master CI", async () => {
   assert.equal(policyCheckout.if, "env.CF_PAGES_ENVIRONMENT == 'production'");
   assert.equal(
     policyCheckout.uses,
-    "actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5",
+    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
   );
   assert.equal(policyCheckout.with.ref, "refs/heads/master");
 
   const candidateCheckout = stepNamed(deploy, "Checkout deployed revision");
   assert.equal(
     candidateCheckout.uses,
-    "actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5",
+    "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
   );
   assert.equal(candidateCheckout.with.ref, "${{ env.DEPLOY_CANDIDATE_SHA }}");
 
