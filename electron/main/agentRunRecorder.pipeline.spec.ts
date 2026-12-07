@@ -705,16 +705,31 @@ describe("AgentRun recorder against the real Native addon", () => {
     const [, invoke] = registration;
     await saveTurnMessages(native, turn);
 
+    // サンプルの欄は人が書いた扱いで AI の更新が拒まれるので、概要が空の項目を使う。
+    // 項目の表は通常の SQL では書けず、Native が開く DB は同じ process で開かないので、
+    // 別 process の node:sqlite で入れる。
+    await promisify(execFile)(process.execPath, [
+      "--no-warnings",
+      "-e",
+      `const { DatabaseSync } = require("node:sqlite");
+       const db = new DatabaseSync(process.argv[1]);
+       db.exec("PRAGMA busy_timeout = 10000");
+       db.prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)").run(process.argv[2], process.argv[3]);
+       db.close();`,
+      path.join(workspacePath, "grimodex.db"),
+      "request-id-entry",
+      projectId,
+    ]);
     const {
       rows: [entry],
     } = JSON.parse(
       await native.dbExecute(
-        "SELECT id, version FROM codex_entries WHERE project_id = ? ORDER BY id LIMIT 1",
-        [projectId],
+        "SELECT id, version FROM codex_entries WHERE project_id = ? AND id = ?",
+        [projectId, "request-id-entry"],
         "all",
       ),
     ) as { rows: { id: string; version: number }[] };
-    if (!entry) throw new Error("Missing sample Codex entry");
+    if (!entry) throw new Error("Missing Codex entry for the update");
 
     const toolName = "update_codex_entry";
     const toolCallId = "call_0";
