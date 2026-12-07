@@ -40,6 +40,10 @@ use crate::{BatchStatement, Database};
 mod codex_history_feed;
 #[cfg(test)]
 mod codex_history_feed_tests;
+#[cfg(test)]
+mod creation_feed_tests;
+#[cfg(test)]
+mod snippet_history_feed_tests;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1146,12 +1150,20 @@ fn append_agent_forward_change_result_in_tx(
         None => {
             let row =
                 grimodex_core::undo_journal::load_undo_journal(conn, project_id, undo_journal_id)?;
-            vec![event_from_undo_journal_row(
+            let mut event = event_from_undo_journal_row(
                 &row,
                 renderer_context.map_or(NarrativeChangeCauseKind::Forward, |context| {
                     renderer_cause_kind(context.origin)
                 }),
-            )?]
+            )?;
+            if row.entity_kind == "snippet" && event.mutation_kind == "create" {
+                // The compact undo snapshot omits fields covered by Feed continuity.
+                let snapshot =
+                    crate::snippet_writes::collect_snapshot(conn, project_id, &row.entity_id)?;
+                event.after_version = snapshot_version(&snapshot);
+                event.after_digest = Some(narrative_snapshot_digest(&snapshot)?);
+            }
+            vec![event]
         }
     };
     normalize_foreshadow_feed_events_in_tx(conn, project_id, &mut events)?;
