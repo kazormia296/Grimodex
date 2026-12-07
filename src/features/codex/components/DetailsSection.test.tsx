@@ -514,6 +514,32 @@ describe("DetailsSection", () => {
       expect(input.value).toBe("打ちかけ");
     });
 
+    it("段階が切り替わった後に離れても、前の段階の値を切り替え先へ書かない", async () => {
+      mockListDefs.mockResolvedValue([textDef()]);
+      mockListValues.mockResolvedValue([baseValue()]);
+      phaseStoreState.detailOverrides = {
+        ph1: [{ phaseId: "ph1", definitionId: "def-1", value: "吸血鬼" }],
+        ph2: [{ phaseId: "ph2", definitionId: "def-1", value: "真祖" }],
+      };
+      const view = render(
+        <DetailsSection entry={mockEntry} activePhase={PHASE} />,
+      );
+      const field = () =>
+        screen.findByTestId("detail-field-override-input-def-1");
+      expect(await field()).toHaveValue("吸血鬼");
+
+      view.rerender(
+        <DetailsSection
+          entry={mockEntry}
+          activePhase={{ ...PHASE, id: "ph2" }}
+        />,
+      );
+      const switched = await field();
+      expect(switched).toHaveValue("真祖");
+      fireEvent.blur(switched);
+      expect(mockUpsertOverride).not.toHaveBeenCalled();
+    });
+
     it("removes a phase override and reverts to the base editor", async () => {
       const user = userEvent.setup();
       mockListDefs.mockResolvedValue([textDef()]);

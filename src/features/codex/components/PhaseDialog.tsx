@@ -132,11 +132,13 @@ export function PhaseDialog({
       const seedContent = () =>
         resolveCurrentContent?.(anchorNodeId, phase?.id) ?? null;
       if (isEditing) {
-        const row =
-          usePhaseStore
-            .getState()
-            .phasesByEntry[phase.entryId]?.find((p) => p.id === phase.id) ??
-          phase;
+        const list = usePhaseStore.getState().phasesByEntry[phase.entryId];
+        // 一覧にあるのに行が無ければ削除されている。開いた時の写しで比べて書かない。
+        const row = list ? list.find((p) => p.id === phase.id) : phase;
+        if (!row) {
+          toast.error(t("phase.updateMissing"));
+          return;
+        }
         const changed: Parameters<typeof updatePhase>[1] = {};
         let overwrites = false;
         // 触った項目だけを送る。今の値と同じなら送らず、触った後にほかでも

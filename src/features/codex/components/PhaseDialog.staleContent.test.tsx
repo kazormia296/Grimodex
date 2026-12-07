@@ -271,6 +271,29 @@ describe("PhaseDialog：開いている間に出し方が hidden に変わる", 
     expect(dialogOpen()).toBe(false);
   });
 
+  it("開いている間に段階が一覧から消えたら、開いた時の写しで書かない", async () => {
+    await openDialog(visible);
+    chooseExposure("mentioned");
+    // 削除を読み直した後、画面の知らない所で hidden のまま復元される。
+    persistedPhase = {
+      ...persistedPhase,
+      contextModeOverride: "hidden",
+      version: persistedPhase.version + 2,
+    };
+    act(() =>
+      usePhaseStore.setState({
+        phasesByEntry: {
+          [phase.entryId]: [{ ...phase, id: "phase-other", label: "Other" }],
+        },
+      }),
+    );
+    await submit();
+
+    expect(phaseWrites).toHaveLength(0);
+    expect(persistedPhase.contextModeOverride).toBe("hidden");
+    expect(dialogOpen()).toBe(true);
+  });
+
   it("出し方の上書きが無い段階で選んだ値を保存する", async () => {
     await openDialog(phase);
     chooseExposure("hidden");
