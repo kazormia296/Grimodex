@@ -42,6 +42,7 @@ export declare class Backend {
   agentRunReadResumeState(payload: any): Promise<string>
   agentRunReadFinalizingOrigin(payload: any): Promise<string>
   agentRunReadTurnPersistence(payload: any): Promise<string>
+  agentRunReadInteractions(payload: { projectId: string; chatSessionId: string; runId: string }): Promise<string>
   /** Returns JSON null or the session's unfinished run status with `ownedByCaller`. */
   agentRunGetUnfinishedForSession(payload: any): Promise<string>
   /**
