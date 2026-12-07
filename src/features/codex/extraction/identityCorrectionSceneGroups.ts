@@ -8,6 +8,7 @@ import {
   summarizeRuleOutcome,
   type IdentityCorrectionRuleSummary,
 } from "./identityCorrectionBinding";
+import type { matchIdentityCorrectionSurface } from "./identityCorrectionSurfaceMatch";
 
 type SceneResolution = IdentityCorrectionSurfaceResolution["byScene"][number];
 type SceneGroup = {
@@ -42,6 +43,10 @@ export type IdentityCorrectionSeedBinding = {
   readonly entityRef: string | null;
   readonly sceneIds: readonly string[];
   readonly byScene?: IdentityCorrectionSurfaceResolution["byScene"];
+  readonly excludedRuleRevisionIds?: readonly string[];
+  readonly matchWithoutExclusions?: ReturnType<
+    typeof matchIdentityCorrectionSurface
+  >["matchWithoutExclusions"];
 };
 
 export type IdentityCorrectionSeedGroupInput<
@@ -92,9 +97,13 @@ export function splitIdentityCorrectionSeedGroups<
           ? catalogRefForEntry(catalog, summary.entryId)
           : null;
       const sceneIds = new Set(group.sceneIds);
+      const usesFallback = group.byScene.some(
+        ({ outcome }) => outcome.kind === "none",
+      );
       return {
         seed: {
           ...seed,
+          ...(usesFallback ? undefined : binding.matchWithoutExclusions?.()),
           evidence: evidence.filter(
             ({ sceneId }) => sceneId !== undefined && sceneIds.has(sceneId),
           ),
@@ -105,6 +114,9 @@ export function splitIdentityCorrectionSeedGroups<
           entityRef,
           sceneIds: group.sceneIds,
           byScene: group.byScene,
+          ...(usesFallback && binding.excludedRuleRevisionIds
+            ? { excludedRuleRevisionIds: binding.excludedRuleRevisionIds }
+            : {}),
         },
         relationEvidence: relationEvidence?.filter(
           ({ sceneId }) => sceneId !== undefined && sceneIds.has(sceneId),
