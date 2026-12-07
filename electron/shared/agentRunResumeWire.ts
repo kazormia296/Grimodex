@@ -449,7 +449,8 @@ function isResumeBatchTurn(turn: unknown): boolean {
   );
 }
 
-function isResumeBatch(batch: unknown): boolean {
+/** main も返す前に同じ形を確かめる（受け手の画面だけに任せない）。 */
+export function isAgentRunResumeBatch(batch: unknown): boolean {
   if (
     !isAgentRunReadRecord(batch) ||
     !exactKeys(batch, ["turns", "counters", "phase", "savedLimits"]) ||
@@ -499,7 +500,7 @@ function isResumeResult(value: Record<string, unknown>): boolean {
           "assistantMessage",
           "turn",
           "batch",
-        ]) || !isResumeBatch(bundle.batch)
+        ]) || !isAgentRunResumeBatch(bundle.batch)
       : !exactKeys(bundle, ["userMessage", "assistantMessage", "turn"])
   )
     return false;

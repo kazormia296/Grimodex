@@ -114,9 +114,16 @@ function ApprovalCard({
       <div role="status">{t(`${KEY}.${key}`)}</div>
     </Frame>
   );
+  const sendFailedNote = sendFailed && (
+    <div className="mt-1 text-xs text-destructive" role="alert">
+      {t(`${KEY}.sendFailed`)}
+    </div>
+  );
   const loadFailed = (onRetry: () => void, extra?: ReactNode) => (
     <Frame label={t(`${KEY}.label`)}>
       <div role="alert">{t(`${KEY}.loadFailed`)}</div>
+      {/* 暦が読めないカードは拒否だけ送れる。その失敗もここで伝える。 */}
+      {sendFailedNote}
       <div className="mt-2 flex justify-end gap-2">
         {extra}
         <Button type="button" variant="outline" size="sm" onClick={onRetry}>
@@ -187,11 +194,7 @@ function ApprovalCard({
       <div className="mt-2 text-xs text-muted-foreground">
         {t(`${KEY}.waiting`)}
       </div>
-      {sendFailed && (
-        <div className="mt-1 text-xs text-destructive" role="alert">
-          {t(`${KEY}.sendFailed`)}
-        </div>
-      )}
+      {sendFailedNote}
       <div className="mt-2 flex justify-end gap-2">
         {reject}
         {displayable && (

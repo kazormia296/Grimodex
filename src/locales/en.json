@@ -4910,7 +4910,8 @@
   },
   "sceneLoad": {
     "failed": "Failed to load content (saving paused for this document): {{reason}}",
-    "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen."
+    "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen.",
+    "previousSaveRunning": "The previous save has not finished yet"
   },
   "debugLog": {
     "logCopied": "Logs copied",
@@ -5251,7 +5252,7 @@
     }
   },
   "externalWrite": {
-    "conflictBody": "Another AI session or MCP changed this content. Reload from the database or keep your edits.",
+    "conflictBody": "Another AI session or MCP changed this content. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite this change when they are saved.",
     "keepMine": "Keep my edits",
     "reload": "Reload from database"
   },

@@ -13884,6 +13884,11 @@ pub(crate) mod tests {
         }
         let result = agent_codex_update_impl(&db, update).expect("ordered span is accepted");
         assert_eq!(result["version"], 2);
+        // 画面の履歴はこの版を使う。更新の後に行の版が進んでいないこと。
+        assert_eq!(
+            result["version"],
+            codex_root_and_spans(&db, entry_id)["version"]
+        );
         assert_eq!(codex_root_and_spans(&db, entry_id)["name"], "after");
         assert_eq!(stored_range(), (1, 1));
     }
