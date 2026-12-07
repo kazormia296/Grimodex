@@ -1,9 +1,12 @@
 import i18next from "i18next";
 import { pendingRetiringSaves } from "@/hooks/useAutoSave";
-import type { DocumentKey } from "./documentKey";
+import { encodeDocumentKey, type DocumentKey } from "./documentKey";
 
 /** 前の画面の保存を待つ上限。超えたら読込み失敗にし、保存が終わってから読み直す。 */
 export const PREVIOUS_SAVE_WAIT_MS = 10_000;
+
+/** 文書ごとの待ち始め。待っている間に読み直しが重なっても、上限を延ばさない。 */
+const waitingSince = new Map<string, number>();
 
 /**
  * 閉じた画面がこの場面をまだ保存している間は読まない。先に読むと古い本文で入力が
@@ -15,15 +18,25 @@ export function previousSceneSave(
   documentKey: DocumentKey,
   onLateFinish: () => void,
 ): Promise<void> | null {
+  const key = encodeDocumentKey(documentKey);
   const saving = pendingRetiringSaves(documentKey);
-  if (!saving) return null;
+  if (!saving) {
+    waitingSince.delete(key);
+    return null;
+  }
+  const since = waitingSince.get(key) ?? Date.now();
+  waitingSince.set(key, since);
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(i18next.t("sceneLoad.previousSaveRunning")));
-      void saving.then(onLateFinish);
-    }, PREVIOUS_SAVE_WAIT_MS);
+    const timer = setTimeout(
+      () => {
+        reject(new Error(i18next.t("sceneLoad.previousSaveRunning")));
+        void saving.then(onLateFinish);
+      },
+      Math.max(0, since + PREVIOUS_SAVE_WAIT_MS - Date.now()),
+    );
     void saving.then(() => {
       clearTimeout(timer);
+      waitingSince.delete(key);
       resolve();
     });
   });

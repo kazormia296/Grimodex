@@ -117,8 +117,8 @@ const autoSavePendingWorkChecks = new WeakMap<AutoSave, () => boolean>();
 const autoSaveDetachedOwners = new WeakMap<AutoSave, () => string | null>();
 let autoSaveRegistryRevision = 0;
 const MAX_REGISTRY_DRAIN_ROUNDS = 50;
-/** 閉じた画面が打った分をまだ書いている保存。終われば（失敗でも）消える。 */
-const retiringSaveRuns = new Map<Promise<void>, string>();
+/** AutoSave ごとの実行中の flush（取り外し時の保存と、後からの再試行の両方）。 */
+const autoSaveRunningFlushes = new WeakMap<AutoSave, Set<Promise<void>>>();
 
 /**
  * 閉じた画面がこの文書をまだ書いていれば、その終わりを返す。無ければ null。
@@ -128,10 +128,14 @@ export function pendingRetiringSaves(
   documentKey: DocumentKey,
 ): Promise<void> | null {
   const target = encodeDocumentKey(documentKey);
-  const runs = [...retiringSaveRuns].flatMap(([run, key]) =>
-    key === target ? [run] : [],
-  );
-  return runs.length === 0 ? null : Promise.all(runs).then(() => {});
+  const runs = [...retiringAutoSaves.keys()]
+    .filter(
+      (instance) =>
+        autoSaveTargetsDocument(instance, target) &&
+        autoSavePendingWorkChecks.get(instance)?.(),
+    )
+    .flatMap((instance) => [...(autoSaveRunningFlushes.get(instance) ?? [])]);
+  return runs.length === 0 ? null : Promise.allSettled(runs).then(() => {});
 }
 
 const unsavedStateListeners = new Set<(hasUnsaved: boolean) => void>();
@@ -719,7 +723,18 @@ export function createAutoSave(
     if (timerArmed && pending && !inFlight) armTimer();
   }
 
-  async function flush(options?: AutoSaveFlushOptions) {
+  const runningFlushes = new Set<Promise<void>>();
+  function flush(options?: AutoSaveFlushOptions): Promise<void> {
+    const run = flushQueued(options);
+    runningFlushes.add(run);
+    const settled = () => {
+      runningFlushes.delete(run);
+    };
+    void run.then(settled, settled);
+    return run;
+  }
+
+  async function flushQueued(options?: AutoSaveFlushOptions) {
     const singlePass = options?.editorStaysOpen === true;
     if (options?.preexistingDraft === true) {
       // A provider flush may arrive after a background drain has started. Keep
@@ -793,6 +808,7 @@ export function createAutoSave(
     instance,
     () => pending || lastFailed || inFlight !== null || timerArmed,
   );
+  autoSaveRunningFlushes.set(instance, runningFlushes);
   return instance;
 }
 
@@ -879,11 +895,7 @@ export function useAutoSave(
       if (!existingUnregisters || unregisters.size !== previousSize) {
         markAutoSaveRegistryChanged();
       }
-      // 同じ文書を読み直す側が待てるように、書きかけがあれば文書と一緒に控える。
-      const documentKey = autoSavePendingWorkChecks.get(instance)?.()
-        ? (autoSaveDocumentKeyProviders.get(instance)?.() ?? null)
-        : null;
-      const run = instance
+      void instance
         .flush()
         .then(() => finalizeRetiringAutoSave(instance))
         .catch(() => {
@@ -892,10 +904,6 @@ export function useAutoSave(
           // quiesce can retry instead of losing an edit whose component has
           // already unmounted.
         });
-      if (documentKey) {
-        retiringSaveRuns.set(run, encodeDocumentKey(documentKey));
-        void run.then(() => retiringSaveRuns.delete(run));
-      }
     };
   }, []);
 
