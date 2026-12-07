@@ -109,7 +109,9 @@ function isCount(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function readCounters(value: unknown): AgentRunCheckpointCounters | undefined {
+export function readCounters(
+  value: unknown,
+): AgentRunCheckpointCounters | undefined {
   const fields = readRequiredFields(value, COUNTER_KEYS);
   if (!fields) return;
   const {
