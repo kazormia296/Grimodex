@@ -275,14 +275,11 @@ export function useEditorPaneDocumentLoad({
         // currently loaded canonical document without making this load effect
         // re-run merely because commitLoad published its key.
         const currentDocumentStateKey = externalReloadRef.current.key;
-        const seenReloadNonce = externalReloadRef.current.nonce;
+        // 要求は、DB の本文を適用できた時に消費する。待ちの上限や切替の中断で
+        // 読み直しになっても、帯を閉じる所まで引き継ぐ。
         const externalReloadRequested =
           currentDocumentStateKey !== null &&
-          seenReloadNonce !== externalReloadNonce;
-        externalReloadRef.current = {
-          key: currentDocumentStateKey,
-          nonce: externalReloadNonce,
-        };
+          externalReloadRef.current.nonce !== externalReloadNonce;
         if (externalReloadRequested) {
           // The reload action chooses the persisted external version. Do not
           // flush the stale local buffer immediately before replacing it.
@@ -361,11 +358,9 @@ export function useEditorPaneDocumentLoad({
           target.nodeType === "scene" &&
           target.storage === "database"
         ) {
-          const previous = previousSceneSave(target, abandoned.signal, () => {
-            // 上限の後の読み直しも、同じ再読込みの要求として扱う（帯を閉じる）。
-            externalReloadRef.current.nonce = seenReloadNonce;
-            setSaveFinishedNonce((n) => n + 1);
-          });
+          const previous = previousSceneSave(target, abandoned.signal, () =>
+            setSaveFinishedNonce((n) => n + 1),
+          );
           if (previous) {
             await previous;
             if (isLoadStale()) return;
@@ -630,6 +625,7 @@ export function useEditorPaneDocumentLoad({
           }
         }
         if (externalReloadRequested && loadedDocumentKeyRef.current) {
+          externalReloadRef.current.nonce = externalReloadNonce;
           const reloadedDocumentKey = loadedDocumentKeyRef.current;
           useEditorSessionStore
             .getState()

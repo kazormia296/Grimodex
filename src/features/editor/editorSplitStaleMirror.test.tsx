@@ -1786,9 +1786,12 @@ describe.each(["linear", "別の pane"] as const)(
     }, 30_000);
 
     // linear は読込みの成功で帯を片付けるので、pane だけ。
-    it.runIf(target === "別の pane")(
-      "上限の後の読み直しも、帯の再読み込みの要求を引き継いで帯を閉じる",
-      async () => {
+    it.runIf(target === "別の pane").each([
+      ["上限の後の読み直し", false],
+      ["ワークスペース切替の中断をまたいだ読み直し", true],
+    ])(
+      "%sも、帯の再読み込みの要求を引き継いで帯を閉じる",
+      async (_label, interrupted) => {
         vi.useFakeTimers({ shouldAdvanceTime: true });
         try {
           const { releaseA, releaseB, receiverIndex } =
@@ -1803,7 +1806,16 @@ describe.each(["linear", "別の pane"] as const)(
             });
             useExternalWriteStore.getState().bumpReloadNonce(SPLIT_KEY);
           });
-          await act(() => vi.advanceTimersByTimeAsync(PREVIOUS_SAVE_WAIT_MS));
+          if (interrupted) {
+            act(() =>
+              useWorkspaceStore.setState({ workspaceSwitchInProgress: true }),
+            );
+            act(() =>
+              useWorkspaceStore.setState({ workspaceSwitchInProgress: false }),
+            );
+          } else {
+            await act(() => vi.advanceTimersByTimeAsync(PREVIOUS_SAVE_WAIT_MS));
+          }
           await expectWaiting(receiverIndex);
           await releaseA();
           await releaseB();
