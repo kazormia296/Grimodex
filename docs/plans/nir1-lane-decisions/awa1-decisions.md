@@ -137,7 +137,7 @@ actor・送信先・保存する内容は増やさない。承認の記録の中
 - **DR-AWA-11-5　カードの条件。** `buildAgentApprovalEventUpdateCard` は `needs-approval` でもカードを出す（`locked`・非 preview は今のまま拒む）。`approvalFields` が空・欠け・型違い・別の event、または 1 件でもカードの `fields` に無いなら `input_unsupported`。builder に製品の呼び手は無いので、4a-1 では動きは変わらない。
 - **DR-AWA-11-6　固定する試験。** 受入れの 2 点を、vitest（実ルーターと Native の stub）と Rust の試験で固定する。旗は定数なので、開いた旗の成功側は Rust の既存の試験用入口（`write_event_update_for_preview_test`）で、「`needs-approval` が承認つきで通り、監査に載る」と「同じ旗の開いた形で、`allow` は承認欄なしで通り、承認の監査の印が付かない」を固定する。TS 側は、builder の出力と sidecar の展開が Native の stub に届くところまで。新しい pipeline spec は足さない（実 addon の旗は閉じていて、成功側を通すには製品向けの切替口が要るため）。
 - **SessionTasks の 3-4 への申し送り（交換・grant の側は 4a で触らない）。** (a) A7 の 60 秒は承認の受理時刻から数える（grant の活性化からではない）。(b) `sameObservation` は `cardFacts` を比べないので、版と指紋の一致は別に確かめる。(c) カードの後に足された AI 所有欄は、Native の必要集合に入らないので、main が digest・実効 patch で照合して止める。(d) builder が `refused` の時は grant を成立させない（`allow` の `not-required` と区別する）。
-- **旗の順（統合へ。この PR は決めない）。** `needs-approval` のカードを作者に出すのは、更新の旗（4b）が開いた後でないと、承認しても Native が拒む画面になる。A2 のカードを出す旗を 4b より先に開けないか、カードを 4b まで閉じるかを決める。
+- **旗の順（統合の制約、2026-12-07。この PR は旗を開けない）。** A2 の `needs-approval` のカードを作者に出す旗は、4b（更新の旗）と同時か、その後に開ける（先に開けると、承認しても Native が拒む画面になる）。この順は、旗を開ける順の計画に入れ、版の前に利用者へ見せて決めてもらう。それまでは、両方の旗とも閉じたまま。SessionTasks の 3-4 の DR も同じ形にそろえる。
 
 ## 信頼境界
 
