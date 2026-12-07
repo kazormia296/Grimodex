@@ -55,6 +55,9 @@ function profileClosed(
   );
 }
 
+// 組み立ての失敗を画面へ返す時の固定の文。例外の中身は載せない。
+const AGENT_APPROVAL_FAILED = "agent approval request failed";
+
 export function dispatchAgentApprovalInvoke(
   cmd: string,
   args: unknown,
@@ -82,24 +85,32 @@ export function dispatchAgentApprovalInvoke(
         input: Request & Sender,
       ) => Result | Promise<Result>,
       fallback: NoInfer<Result>,
+      // 組み立ての例外と不正な戻りの扱い。get と answer は失敗として返し、
+      // カードが読み直し・押し直しをできるようにする。begin は閉じた結果のまま。
+      portFailure: "close" | "report",
     ) =>
     async (raw: unknown): Promise<Result> => {
+      let reached = false;
       try {
         if (!wiring || profileClosed(profileEgress)) return fallback;
         const request = parseRequest(raw);
         if (!request) return fallback;
         const { sender } = event;
         if (sender.isDestroyed()) return fallback;
+        reached = true;
         const result = await invoke(wiring, {
           ...request,
           senderId: sender.id,
         });
-        return sender.isDestroyed()
-          ? fallback
-          : (parseResult(result) ?? fallback);
+        if (sender.isDestroyed()) return fallback;
+        const parsed = parseResult(result);
+        if (parsed !== null) return parsed;
       } catch {
-        return fallback;
+        // 組み立てを呼ぶ前の例外は閉じた結果のまま。
+        if (!reached) return fallback;
       }
+      if (portFailure === "report") throw new Error(AGENT_APPROVAL_FAILED);
+      return fallback;
     };
 
   const shell: ShellCommandHandlers = {
@@ -108,18 +119,21 @@ export function dispatchAgentApprovalInvoke(
       parseAgentApprovalBeginResult,
       (port, input) => port.begin(input),
       { kind: "refused", reason: "unavailable" },
+      "close",
     ),
     [AGENT_APPROVAL_ANSWER_COMMAND]: handler(
       parseAgentApprovalAnswerRequest,
       parseAgentApprovalAnswerResult,
       (port, input) => port.answer(input),
       "unknown",
+      "report",
     ),
     [AGENT_APPROVAL_GET_COMMAND]: handler(
       parseAgentApprovalGetRequest,
       parseAgentApprovalGetResult,
       (port, input) => port.get(input),
       { kind: "unavailable" },
+      "report",
     ),
   };
   return dispatchInvoke(cmd, args as CommandArgs, { backend: null, shell });

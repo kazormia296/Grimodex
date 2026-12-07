@@ -169,6 +169,7 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 - **DR-A2W-15** 画面の `get` が返すカードは、`layout` と `toolName` の組が 14 本のどれかであることまで検査し、内側は検査しない（main が作った値）。知らない組のカードには承認のボタンを出さない。
 - **DR-A2W-16** `get` は、`{ projectId, interactionId }` に加えて `{ projectId, executionId, toolCallId }`（呼び出しで引く形）を受ける（Pub-G Gap の質問への担当の判断。通信は 4 本のままで、利用者が決めた区分は変えない）。`changed` が届かない時（購読の前に開いた、窓の読み込み中）に、画面が begin の途中で `interactionId` を引き直すため。戻りは今の `AgentApprovalGetResult` のまま（`awaiting` が `interactionId` を含むので、以後の `answer` に使える）。`changed` の payload は `interactionId` の形だけで変えない。実体は第 3 段で、送り元の窓が自分で `hold` した呼び出しだけを引け、別の窓・見つからない・制限中・有効化中は `unavailable`（カードを返さない）。
 - **DR-A2W-17** 承認の対象 14 本の道具名は `electron/shared/agentApprovalChannel.ts` の `AGENT_APPROVAL_PROTECTED_TOOL_NAMES` を唯一の定義にする。`AgentApprovalCard` の union と layout の表（`CARD_LAYOUTS`）のキーに一致することを型で固定し、main の `AGENT_APPROVAL_PROTECTED_TOOLS` はそこから作る。「発行を止める集合＝交換が守る集合＝カードの `toolName`」を 1 つの定義にして、食い違いを作れなくする。
+- **DR-A2W-18**（2026-12-08、担当の技術判断。進め方は統合が確認した。利用者の回答ではない）`get` と `answer` は、呼び出しの失敗を main の通常の返答に写さない。上の表の 2 行（画面の wrapper：answer・get、main の入口）の失敗の扱いを改める。main の入口は、実体が投げた・戻りが不正の時、固定の文 1 つの失敗を返す（例外の中身は載せない）。画面の wrapper は、invoke の失敗・不正な戻りを reject にする。実体が無い・profile が閉じている・要求が不正・送り元が破棄済みの時の閉じた結果と、`begin` は変えない。理由：写すと、カードの決定（`gate-a2-card-decisions.md` DR-A2C-2 の「呼び出しの失敗は再送できる形に戻す」）の分岐に届かず、一時的な失敗でカードが消えるか固まる。**第 3 段の実体の条件**：一時的に読めない時は投げる（`unavailable` を返すとカードは消える）。回答を受けた後の `get` は回答待ちを返さない。
 
 ## 12. カードの値と照合（配線の第 2 段）（2026-12-06）
 
