@@ -10152,6 +10152,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     const result = {
       counts: {
         bound: 1,
+        unbound: 13,
         restored: 2,
         unchanged: 3,
         conflict: 4,
