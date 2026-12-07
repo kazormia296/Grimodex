@@ -87,7 +87,10 @@ export async function answerAgentApproval(
     request,
     parseAgentApprovalAnswerResult,
   );
-  return result ?? "unknown";
+  // 呼び出しの失敗は main の返答と分ける。届いたかは分からないので、呼び手が
+  // 読み直して確かめる。
+  if (result === null) throw new Error("agent approval answer failed");
+  return result;
 }
 
 export async function getAgentApproval(
@@ -101,7 +104,9 @@ export async function getAgentApproval(
     request,
     parseAgentApprovalGetResult,
   );
-  return result ?? { kind: "unavailable" };
+  // `unavailable` は main の通常の返答。呼び出しの失敗はそれと分ける。
+  if (result === null) throw new Error("agent approval read failed");
+  return result;
 }
 
 export function onAgentApprovalChanged(

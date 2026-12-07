@@ -385,6 +385,16 @@ describe("AgentApprovalCard", () => {
     expect(approveButton()).not.toBeNull();
   });
 
+  it("says a rejection was not sent when the calendar cannot be read", async () => {
+    chronicle.getProjectCalendar.mockRejectedValue(new Error("db"));
+    const { api } = fakeApi(awaiting(DATED));
+    api.answer.mockRejectedValueOnce(new Error("ipc"));
+    await mount(api);
+    await click(`${K}.reject`);
+    expect(screen.getByText(`${K}.sendFailed`)).toBeInTheDocument();
+    expect(approveButton()).toBeNull();
+  });
+
   it("does not offer approval when the calendar cannot be read", async () => {
     chronicle.getProjectCalendar.mockRejectedValue(new Error("db"));
     const { api } = fakeApi(awaiting(DATED));
