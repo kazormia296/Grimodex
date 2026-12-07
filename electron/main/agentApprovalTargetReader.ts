@@ -1,6 +1,10 @@
 import { createHash } from "node:crypto";
 
 import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
+import {
+  readAgentApprovalEventPreview,
+  type AgentApprovalEventPreviewDependencies,
+} from "./agentApprovalEventPreview.js";
 import type {
   AgentApprovalRequest,
   AgentApprovalTarget,
@@ -437,8 +441,10 @@ async function readTreeCardFacts(
 
 export function createAgentApprovalTargetReader({
   readDb,
+  eventPreviews,
 }: {
   readonly readDb: CoreReadDbClient;
+  readonly eventPreviews?: AgentApprovalEventPreviewDependencies;
 }): (request: TargetRequest) => Promise<AgentApprovalTarget | null> {
   return async ({ projectId, toolName, modelInput }) => {
     if (
@@ -449,8 +455,39 @@ export function createAgentApprovalTargetReader({
       return null;
     }
 
-    if (toolName === "create_event") {
-      return target(toolName, [], null, null);
+    if (
+      toolName === "create_event" ||
+      toolName === "update_event" ||
+      toolName === "set_event_participants"
+    ) {
+      let observed: AgentApprovalTarget | null;
+      if (toolName === "create_event") {
+        observed = target(toolName, [], null, null);
+      } else {
+        const id = modelInput.eventId;
+        if (!isId(id)) return null;
+        try {
+          const { rows } = await readDb(
+            "SELECT id, version FROM events WHERE project_id = ? AND id = ? LIMIT 1",
+            [projectId, id],
+            "all",
+          );
+          const row = firstRow(rows);
+          observed = row
+            ? versionedTarget(toolName, "event", row[0], row[1])
+            : null;
+        } catch {
+          eventPreviews?.hooks?.assertLive?.();
+          return null;
+        }
+      }
+      if (!observed || !eventPreviews) return observed;
+      const cardFacts = await readAgentApprovalEventPreview(
+        eventPreviews,
+        { projectId, toolName, modelInput, event: observed.baseVersions?.[0] },
+        (select, ids) => readRefLabelsByIds(readDb, select, projectId, ids),
+      );
+      return cardFacts ? { ...observed, cardFacts } : observed;
     }
 
     if (toolName === "create_foreshadow") {
@@ -554,21 +591,6 @@ export function createAgentApprovalTargetReader({
         const id = modelInput.eventId;
         if (!isId(id)) return null;
         return await readEventDeleteTarget(readDb, projectId, id);
-      }
-
-      if (
-        toolName === "update_event" ||
-        toolName === "set_event_participants"
-      ) {
-        const id = modelInput.eventId;
-        if (!isId(id)) return null;
-        const { rows } = await readDb(
-          "SELECT id, version FROM events WHERE project_id = ? AND id = ? LIMIT 1",
-          [projectId, id],
-          "all",
-        );
-        const row = firstRow(rows);
-        return row ? versionedTarget(toolName, "event", row[0], row[1]) : null;
       }
 
       if (
