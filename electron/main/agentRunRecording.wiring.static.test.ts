@@ -19,6 +19,7 @@ const codeOf = (file: string): string =>
     .replace(/\s+/g, " ");
 
 const INDEX = codeOf("index.ts");
+const IPC = codeOf("ipc.ts");
 
 describe("index.ts: the recording is built once, closed by one constant", () => {
   it("the flag is a closed constant (opening it is a decision for the author, not a side effect)", () => {
@@ -41,9 +42,73 @@ describe("index.ts: the recording is built once, closed by one constant", () => 
 
   it("the router gets the factory's value, never a literal (a literal would bypass the closed flag)", () => {
     expect(INDEX).toMatch(
-      /mastraTurnOwner, agentRunRecording\.legacyRunRecording, undefined, createPanelWorkspaceFollow\(\{/,
+      /mastraTurnOwner, legacyRunRecording, undefined, createPanelWorkspaceFollow\(\{/,
     );
     expect(INDEX).not.toMatch(/\{ enabled: true/);
+  });
+
+  it("adds the legacy approval hold only when its flag and recording are open", () => {
+    expect(INDEX).toContain("const LEGACY_AGENT_APPROVAL_ENABLED = false;");
+    // 閉じている間は、記録の組み立てが返した値がそのまま router へ渡る。
+    expect(INDEX).toContain(
+      "const legacyRunRecording: LegacyRunRecording = LEGACY_AGENT_APPROVAL_ENABLED && backend && agentRunRecording.legacyRunRecording.enabled && agentRunRecording.approvalRecorder ? { ...agentRunRecording.legacyRunRecording, approvalHold: createLegacyAgentApprovalHold({ backend, profile: profileEgress, recorder: agentRunRecording.approvalRecorder, runs: agentApprovalRuns, waits: agentApprovalWaits, }), } : agentRunRecording.legacyRunRecording;",
+    );
+    expect(INDEX.match(/createLegacyAgentApprovalHold\(/g)).toHaveLength(1);
+    expect(codeOf("ipc.ts")).toContain(
+      'import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";',
+    );
+  });
+
+  it("shares one approval wait table across IPC and changes without new shutdown or egress hooks", () => {
+    expect(INDEX.match(/createAgentApprovalWaits\(/g)).toHaveLength(1);
+    expect(INDEX).toContain(
+      "agentApprovalChangedSink.current = createAgentApprovalChangedHandler({ runs: agentApprovalRuns, waits: agentApprovalWaits, send: sendMainEventToWindow, });",
+    );
+    expect(INDEX).toContain(
+      "const agentApprovalWiring = createAgentApprovalIpcWiring({ runs: agentApprovalRuns, waits: agentApprovalWaits, legacyApprovalEnabled: LEGACY_AGENT_APPROVAL_ENABLED, });",
+    );
+    expect(INDEX).toContain("}), agentApprovalWiring, );");
+    expect(IPC).toContain(
+      "const legacyApprovalEnabled = agentApprovalWiring?.legacyApprovalEnabled === true;",
+    );
+    expect(INDEX).not.toMatch(
+      /\bcloseAll\s*(?:\?\.)?\s*\(|registerMainEgressParticipant\(\s*["'`]agent-approval["'`]/,
+    );
+  });
+
+  it("発行元は index.ts の Mastra の呼び出しだけが指定する", () => {
+    expect(INDEX).toContain(
+      'issueWriteCapabilities: ( senderId, args, response, writer, identity, deferActivation, ) => issueAgentAuthorityCapabilitiesForSender( senderId, args as unknown as CommandArgs, response, writer, identity as MainIssuedCallerIdentity, deferActivation, { issuer: "mastra" }, ),',
+    );
+    expect(INDEX.match(/issuer:\s*"mastra"/g)).toHaveLength(1);
+    expect(IPC).toMatch(
+      /issueAgentAuthorityCapabilities: \(agentArgs, response\) => issueAgentAuthorityCapabilitiesForSender\( event\.sender\.id, agentArgs, response, backend, callerIdentity, undefined, \{ legacyApprovalEnabled, ledger: agentLedgerSettle \? \{ settle: agentLedgerSettle, ownerIsCurrent: approvalOwnerIsCurrent, \} : undefined, \}, \)/,
+    );
+  });
+
+  it("main 専用の消費入口を参照するのは Mastra の bindWriteCapability だけ", () => {
+    expect(IPC).toContain(
+      "export async function consumeAndBindAgentAuthorityCapability(",
+    );
+    expect(INDEX).toMatch(
+      /import \{[^{}]*\bconsumeAndBindAgentAuthorityCapability\b[^{}]*\} from "\.\/ipc\.js"/,
+    );
+    expect(INDEX).toContain(
+      "bindWriteCapability: consumeAndBindAgentAuthorityCapability,",
+    );
+
+    for (const file of fs.readdirSync(mainDir, {
+      recursive: true,
+      encoding: "utf8",
+    })) {
+      if (!file.endsWith(".ts") || /\.(test|spec|testSupport)\./.test(file))
+        continue;
+      const references =
+        codeOf(file).match(/\bconsumeAndBindAgentAuthorityCapability\b/g) ?? [];
+      expect(references, file).toHaveLength(
+        file === "ipc.ts" ? 1 : file === "index.ts" ? 2 : 0,
+      );
+    }
   });
 
   it("only index.ts builds the recording and the approval waits in the product", () => {

@@ -96,6 +96,8 @@ export function createAgentApprovalRuns(options: {
   closedState(
     query: AgentApprovalRunsChange,
   ): AgentApprovalClosedState | undefined;
+  /** 開いた承認の begin が、まだ結果を返していないか（持ち主の窓と作品に限る）。 */
+  isUnsettled(query: AgentApprovalRunsChange): boolean;
   close(run: AgentApprovalRunKey, reason: AgentApprovalRunCloseReason): void;
   closeSender(senderId: number): void;
   closeAll(): void;
@@ -230,6 +232,19 @@ export function createAgentApprovalRuns(options: {
         }
       }
       return undefined;
+    },
+    isUnsettled({ senderId, projectId, interactionId }) {
+      // 預かりは begin の finally で外れるので、どの結末でも残らない。
+      for (const { run, interactionId: openedId } of calls.values()) {
+        if (
+          openedId === interactionId &&
+          run.key.senderId === senderId &&
+          run.key.projectId === projectId
+        ) {
+          return true;
+        }
+      }
+      return false;
     },
     close,
     closeSender(senderId) {
