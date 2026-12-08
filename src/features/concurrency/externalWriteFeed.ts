@@ -3,6 +3,7 @@ import { changeEvents } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
@@ -390,11 +391,7 @@ async function fanOut(
     if (!isAuthoritative()) return;
     const sceneId = ev.sceneId!;
     invalidateHistoryForEntity(ev.entityType, ev.entityId);
-    notifyEditorDocument(
-      { kind: "tree", id: sceneId, storage: "database" },
-      ev,
-      inlineAiPending,
-    );
+    notifyEditorDocument(treeDocumentKey(sceneId), ev, inlineAiPending);
   }
 
   const proseProposals = events.filter(

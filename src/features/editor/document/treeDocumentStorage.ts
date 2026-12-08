@@ -7,3 +7,9 @@ export function treeStorageOf(id: string): "database" | "file" {
   const node = useTreeStore.getState().nodes.find((n) => n.id === id);
   return isFileBackedNode(node?.sourceUri) ? "file" : "database";
 }
+
+export const treeDocumentKey = (id: string) => ({
+  kind: "tree" as const,
+  id,
+  storage: treeStorageOf(id),
+});

@@ -46,6 +46,7 @@ vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: {
     getState: () => ({
       reloadTreeOrThrow: h.reloadTree,
+      nodes: [{ id: "scene-file", sourceUri: "external-root://root/a.md" }],
     }),
   },
 }));
@@ -401,6 +402,26 @@ describe("externalWriteFeed fan-out", () => {
         })
       ],
     ).toBeUndefined();
+  });
+
+  it("結び付けた場面は、file の key へ読み直しを知らせる", async () => {
+    await processExternalEventsForTest(
+      [
+        ev({
+          domain: "editor",
+          sceneId: "scene-file",
+          entityType: "scene",
+          entityId: "scene-file",
+          opType: "body.update",
+        }),
+      ],
+      "p1",
+    );
+    expect(
+      useExternalWriteStore.getState().reloadNonce[
+        editorStateKey({ kind: "tree", id: "scene-file", storage: "file" })
+      ],
+    ).toBeDefined();
   });
 
   it("bumps reload nonce for clean editor scene", async () => {
