@@ -20,6 +20,7 @@ import type {
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
 import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
+import { writtenVersionOf } from "./writtenVersion";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
