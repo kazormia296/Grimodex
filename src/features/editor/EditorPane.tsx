@@ -902,22 +902,21 @@ export function EditorPane({
   }, [mountedEditor]);
 
   // Register the primary editor in global store (for ChatPanel inserts).
+  // The right group of a split registers into its own slot.
   // Standalone mounts (Codex panel wide mode, identified by phaseIdOverride)
   // are NOT the primary scene editor and must not claim this slot — otherwise
   // two groupIndex=0 panes fight over it and chat inserts misroute.
   const setGlobalEditor = useEditorStore((s) => s.setEditor);
+  const setRightEditor = useEditorStore((s) => s.setRightEditor);
   useLayoutEffect(() => {
-    if (groupIndex !== 0 || phaseIdOverride !== undefined) return;
-    if (writableMountedEditor) {
-      setGlobalEditor(loadedMountedEditor);
-    } else {
-      setGlobalEditor(null);
-    }
-    return () => setGlobalEditor(null);
+    if (phaseIdOverride !== undefined) return;
+    const register = groupIndex === 0 ? setGlobalEditor : setRightEditor;
+    register(writableMountedEditor);
+    return () => register(null);
   }, [
-    loadedMountedEditor,
     writableMountedEditor,
     setGlobalEditor,
+    setRightEditor,
     groupIndex,
     phaseIdOverride,
   ]);

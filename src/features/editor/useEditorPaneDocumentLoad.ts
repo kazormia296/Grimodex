@@ -8,7 +8,10 @@ import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPrevi
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import {
   loadEditorDocument,
   targetFromTab,
@@ -35,6 +38,7 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
 import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
+import { clearStaleBodyMark } from "./staleBodyMarks";
 import {
   isSameDocumentAsShown,
   type DocumentLoadFailure,
@@ -79,7 +83,7 @@ export interface EditorCursorState {
 interface EditorPaneDocumentLoadOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "setDirtyRef" | "setLoadedPhaseId"
+    "mutationGate" | "sceneBodyBaselineRef" | "setDirtyRef" | "setLoadedPhaseId"
   >;
   editor: TiptapEditor | null;
   nodeId: string;
@@ -165,6 +169,7 @@ export function useEditorPaneDocumentLoad({
 }: EditorPaneDocumentLoadOptions) {
   const {
     mutationGate,
+    sceneBodyBaselineRef,
     setDirtyRef: setIsDirtyRef,
     setLoadedPhaseId,
   } = documentSession;
@@ -398,6 +403,7 @@ export function useEditorPaneDocumentLoad({
           });
           releaseVersionHold();
           if (isLoadStale()) return;
+          sceneBodyBaselineRef.current = loaded.sceneBodyBaseline ?? null;
           attemptedKey = documentKeyFromBinding(loaded.binding);
           let loadedBinding = loaded.binding;
           if (loaded.title !== undefined) {
@@ -415,6 +421,11 @@ export function useEditorPaneDocumentLoad({
           });
           // editor の本文が入れ替わったのはここ。後の段で失敗しても、残る本文はこの文書のもの。
           shownRef.current = { editor: editor!, key: attemptedKey };
+          clearStaleBodyMark(
+            externalDocumentStateKey(attemptedKey),
+            editorInstanceIdRef.current,
+            "body",
+          );
           if (loaded.binding.kind === "tree") {
             const contentLength =
               typeof loaded.content === "string"
@@ -445,6 +456,14 @@ export function useEditorPaneDocumentLoad({
                   preview,
                 );
                 if (isLoadStale()) return;
+                // この書込みは本文もビートも変えず、版だけを進める。土台の版も進める。
+                const baseline = sceneBodyBaselineRef.current;
+                if (baseline?.version === loaded.binding.loadedVersion) {
+                  sceneBodyBaselineRef.current = {
+                    ...baseline,
+                    version: loadedBinding.loadedVersion,
+                  };
+                }
                 announcePersistedBinding(
                   documentKeyFromBinding(loadedBinding),
                   editorInstanceIdRef.current,
@@ -720,6 +739,7 @@ export function useEditorPaneDocumentLoad({
           }
           loadedTimelapseDescriptorRef.current = null;
           mutationGate.failLoad();
+          sceneBodyBaselineRef.current = null;
           centerBody?.fail();
           setLoadedProjection(null, null, "", "");
           if (getFocusedEditor() === editorRef.current) {
@@ -790,6 +810,7 @@ export function useEditorPaneDocumentLoad({
     phaseResolutionMode,
     beginApplyingExternalUpdate,
     mutationGate,
+    sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
     setLoadedPhaseId,

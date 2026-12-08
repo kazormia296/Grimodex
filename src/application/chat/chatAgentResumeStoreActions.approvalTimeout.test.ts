@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi, beforeAll } from "vitest";
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import type {
   AgentRunInterruptedStatus,
@@ -531,3 +531,9 @@ it("再開した回の満了を保存できなくても一度だけ閉じ、再�
     runtime.discardPendingCompletedTurns();
   }
 });
+
+// ツール実行部は起動時に読まないので、再開の module を最初に読む時間（試験の待ちの 1 秒を
+// 超えうる）を、試験の前に済ませる。
+beforeAll(async () => {
+  await import("./chatAgentResumeStoreActions");
+}, 120_000);

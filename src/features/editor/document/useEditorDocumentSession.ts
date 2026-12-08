@@ -1,9 +1,11 @@
-import { useState, useSyncExternalStore } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { createPaneSessionBinding } from "@/features/editor/sceneSession/paneSessionBinding";
 import type { EditorMutationGate } from "./mutationGate";
+import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
 
 export interface EditorDocumentSession {
   mutationGate: EditorMutationGate;
+  sceneBodyBaselineRef: React.RefObject<SceneBodyBaseline | null>;
   isDirty: boolean;
   isSaving: boolean;
   loadedPhaseId: string | null;
@@ -16,6 +18,7 @@ export interface EditorDocumentSession {
 /** 画面ごとに独立した session を持ち、その状態を購読する。 */
 export function useEditorDocumentSession(): EditorDocumentSession {
   const [pane] = useState(createPaneSessionBinding);
+  const sceneBodyBaselineRef = useRef<SceneBodyBaseline | null>(null);
   const { isDirty, isSaving, loadedPhaseId } = useSyncExternalStore(
     pane.subscribe,
     pane.getState,
@@ -23,6 +26,7 @@ export function useEditorDocumentSession(): EditorDocumentSession {
 
   return {
     mutationGate: pane.mutationGate,
+    sceneBodyBaselineRef,
     isDirty,
     isSaving,
     loadedPhaseId,

@@ -18,7 +18,12 @@ export function attachWrittenVersion<T extends object>(
   return row;
 }
 
+/** 書込みが版を返した時だけの版。版の対応づけには、読み直した行の版を使わない。 */
+export function returnedWrittenVersionOf(row: object): number | undefined {
+  return (row as WithWrittenVersion).__writtenVersion;
+}
+
 /** 添えられた版が無ければ（書込みが版を返さない口）、行の版。 */
 export function writtenVersionOf(row: { version: number }): number {
-  return (row as WithWrittenVersion).__writtenVersion ?? row.version;
+  return returnedWrittenVersionOf(row) ?? row.version;
 }

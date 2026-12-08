@@ -384,6 +384,7 @@ export function EditorContextMenu({
         null,
         undefined,
         snippet.sourceChatMessageId,
+        editor ?? undefined,
       );
     if (success) {
       void incrementSnippetUsage(snippet.id);

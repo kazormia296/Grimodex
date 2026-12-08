@@ -22,6 +22,7 @@
 mod observations;
 pub(crate) use observations::clear_thread_observations;
 
+use crate::chat_source_unlink_feed::DoomedMessages;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -239,6 +240,13 @@ fn delete_session_messages<T: AsRef<str>>(
     if !message_ids.is_empty() {
         observations::purge_if_affected(conn, session_id, message_ids)?;
     }
+    let unlink = crate::chat_source_unlink_feed::collect(
+        conn,
+        DoomedMessages::Listed {
+            session_id,
+            message_ids: message_ids.iter().map(AsRef::as_ref).collect(),
+        },
+    )?;
     let mut deleted = 0;
     for id in message_ids {
         deleted += conn.execute(
@@ -246,6 +254,7 @@ fn delete_session_messages<T: AsRef<str>>(
             params![id.as_ref(), session_id],
         )?;
     }
+    unlink.append(conn)?;
     Ok(deleted)
 }
 
@@ -356,10 +365,15 @@ pub fn delete_session(db: &Database, request: DeleteSessionRequest) -> Result<De
         if session_has_pending_attempt(conn, &request.session_id)? {
             return refuse(ChatWriteRefusal::GenerationPending);
         }
+        let unlink = crate::chat_source_unlink_feed::collect(
+            conn,
+            DoomedMessages::Session(&request.session_id),
+        )?;
         let deleted = conn.execute(
             "DELETE FROM chat_sessions WHERE id = ?1 AND project_id = ?2",
             params![request.session_id, request.project_id],
         )?;
+        unlink.append(conn)?;
         Ok(DeletedCount { deleted })
     })
 }
@@ -374,10 +388,15 @@ pub fn clear_project_history(
         if project_has_pending_attempt(conn, &request.project_id)? {
             return refuse(ChatWriteRefusal::GenerationPending);
         }
+        let unlink = crate::chat_source_unlink_feed::collect(
+            conn,
+            DoomedMessages::Project(&request.project_id),
+        )?;
         let deleted_sessions = conn.execute(
             "DELETE FROM chat_sessions WHERE project_id = ?1",
             params![request.project_id],
         )?;
+        unlink.append(conn)?;
         Ok(ClearedSessions { deleted_sessions })
     })
 }

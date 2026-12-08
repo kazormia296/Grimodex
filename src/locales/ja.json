@@ -2896,6 +2896,8 @@
       "applyButton": "{{count}} 件を反映",
       "applying": "反映中…",
       "applyStale": "対象が更新されていたため、改名の反映は行われていません（何も書き換えていません）。名前をいったん別の名前に変えてから戻すと、もう一度候補を出せます。",
+      "fileChanged": "ファイルがアプリの外で変更されているため、次の場面には反映していません：{{titles}}",
+      "fileNotWritten": "次の場面は、ファイルに書き戻せませんでした：{{titles}}",
       "applyFailed": "改名の反映の結果を確認できませんでした。本文などが書き換わっているかもしれません。内容を確認してください。",
       "draftSaveFailed": "名前は変更しましたが、未保存の内容を保存できなかったため、本文などの旧名の置き換えは行いません。",
       "kindSceneBody": "本文",
@@ -2924,6 +2926,8 @@
       "updated": "Codex 更新",
       "created": "Codex作成",
       "deleted": "Codex削除",
+      "createUndoContentAdded": "この項目を作った後に内容が足されているため、作成を元に戻せません。項目を消すには「削除」を使ってください。",
+      "deleteRedoContentAdded": "削除を元に戻した後に内容が足されているため、削除をやり直せません。項目を消すには「削除」を使ってください。",
       "pinAdded": "ピン追加",
       "pinRemoved": "ピン解除",
       "renamePropagated": "「{{oldName}}」→「{{newName}}」の本文反映"
@@ -3878,6 +3882,9 @@
       "sceneCreated": "シーン作成",
       "folderCreated": "フォルダー作成",
       "noteCreated": "ノート作成",
+      "sceneContentAdded": "この場面を作った後に内容が足されているため、作成を元に戻せません。場面を消すには「削除」を使ってください。",
+      "noteContentAdded": "このノートを作った後に内容が足されているため、作成を元に戻せません。ノートを消すには「削除」を使ってください。",
+      "folderContentAdded": "このフォルダを作った後に内容が足されているため、作成を元に戻せません。フォルダを消すには「削除」を使ってください。",
       "renamed": "リネーム",
       "deleted": "削除",
       "synopsisUpdated": "synopsis 更新",
@@ -3957,6 +3964,7 @@
   "editor": {
     "placeholder": "ここに書き始める…",
     "loadingContent": "読み込み中…",
+    "insertTargetUnavailable": "操作していた区画に入力できないため、挿入していません",
     "detailUnreadable": "この本文は詳細欄で表示できないため、ここでは編集できません",
     "stickyRestoreFailed": "一部の付箋を元に戻せませんでした",
     "linearBlockedUnsaved": "保存できていない本文があるため、リニア表示に切り替えませんでした。",
@@ -4920,6 +4928,8 @@
     "noPrevVersion": "比較対象の前バージョンがありません",
     "restored": "復元しました",
     "restoreFailed": "復元に失敗しました",
+    "restoreFileChanged": "ファイルがアプリの外で変更されているため、復元できません",
+    "restoredFileNotWritten": "復元しましたが、ファイルに書き戻せませんでした",
     "restoreTitle": "リビジョンを復元",
     "restoreConfirmMsg": "のリビジョンに復元しますか？",
     "restoreNote": "現在の内容はスナップショットとして保存されます。",
@@ -5330,6 +5340,11 @@
     "redo": "やり直し",
     "undoError": "元に戻す操作に失敗しました",
     "redoError": "やり直し操作に失敗しました",
+    "droppedByConflict": "後から別の変更があったため、「{{label}}」を履歴から外しました。",
+    "droppedByConflictUnnamed": "後から別の変更があったため、この操作は履歴から外しました。",
+    "stickies": {
+      "deleted": "Editor付箋を削除"
+    },
     "snippets": {
       "created": "Snippet作成",
       "updated": "Snippet更新",
@@ -5450,6 +5465,7 @@
     "done": "生成 {{created}} / 移動 {{moved}} / リネーム {{renamed}}",
     "failed": "AI 構成の生成に失敗しました。もう一度お試しください。",
     "historyScaffold": "AI 構成生成",
+    "undoContentAdded": "この構成の後で、場面やフォルダが足されたり書き換えられたりしているため、元に戻せません。不要なものは「削除」で消してください。",
     "historyReorganize": "AI 再編成"
   },
   "aiPolicy": {
@@ -5817,6 +5833,11 @@
       "aiBranchGenerate": "AI Branch 生成",
       "stickyCreate": "Sticky作成",
       "branchStickyCreate": "分岐 Sticky 作成",
+      "stickyCreateBlocked": "この付箋を作った後に内容が足されているため、作成を元に戻せません。付箋を消すには「削除」を使ってください。",
+      "stickyRedoDeleteBlocked": "削除を元に戻した後に内容が足されているため、削除をやり直せません。付箋を消すには「削除」を使ってください。",
+      "aiBranchUndoBlocked": "生成の後で付箋に内容が足されているため、生成を元に戻せません。付箋を消すには「削除」を使ってください。",
+      "draftFlushFailed": "下書きを保存できなかったため、履歴の操作を中止しました。",
+      "aiBranchRedoDeleteBlocked": "削除を元に戻した後に内容が足されているため、削除をやり直せません。AI Branch を消すには「削除」を使ってください。",
       "multiDelete": "複数削除",
       "nodeMove": "ノード移動",
       "frameCreate": "Frame作成",
@@ -5859,6 +5880,7 @@
     "toast": {
       "removeFromBoardFailed": "ボードからの削除に失敗しました",
       "aiBranchBulkDeleteFailed": "AI Branch の一括削除に失敗しました",
+      "aiBranchConnectionsMissing_other": "つなぐ先が無くなった線は戻せませんでした（{{count}} 本）。",
       "aiBranchGenerateFailed": "アイデアの生成に失敗しました",
       "aiBranchEmptyResponse": "AI が空の応答を返しました。推論モデルの場合、出力トークン上限に達した可能性があります。別のモデルでお試しください。",
       "stickiesAdopted": "{{count}} 枚の Sticky を採用しました",
@@ -6072,6 +6094,7 @@
       "renameThread": "スレッド名変更",
       "colorThread": "スレッド色変更",
       "spanThread": "スレッド範囲変更",
+      "reorderThread": "スレッド並べ替え",
       "deleteThread": "スレッド削除",
       "importThreads": "スレッド取込",
       "addMarker": "マーカー追加",

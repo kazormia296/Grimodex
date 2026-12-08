@@ -673,6 +673,67 @@ test("agentEventSetParticipants preserves canonical authority evidence through n
   assert.equal(eventPayload.authorityEvidence.validated, true);
 });
 
+for (const caller of ["undo-redo-command", "history-controller"]) {
+  test(`${caller}: Codex の作成取り消しの拒否コードが N-API の message の先頭に来る`, async () => {
+    const id = `codex-history-guard:${caller}`;
+    const created = JSON.parse(
+      await backend.agentCodexCreate({
+        ...canonical(`agent-tool:${id}`, "ai-apply"),
+        entryId: id,
+        typeSlug: "character",
+        name: "Fixture",
+        content: "{}",
+        authorshipSpans: [],
+      }),
+    );
+    const event = JSON.parse(
+      await backend.agentEventCreate({
+        ...canonical(`agent-tool:event:${id}`, "ai-apply"),
+        eventId: `event:${id}`,
+        startTime: 0,
+        title: "Fixture",
+      }),
+    );
+    await backend.agentEventSetParticipants({
+      ...canonical(`agent-tool:participant:${id}`, "ai-apply"),
+      eventId: event.entityId,
+      baseVersion: event.version,
+      codexEntryIds: [created.entityId],
+    });
+
+    const history = {
+      ...canonical(`undo:${id}`),
+      origin: "undo",
+      authorityRoute: "history-replay",
+      caller,
+      controls: [
+        "original-transaction",
+        "journal-lineage",
+        "typed-writer",
+        "occ",
+        "change-event",
+        "change-feed",
+      ],
+    };
+    const revert =
+      caller === "undo-redo-command"
+        ? backend.agentApplyUndoJournal({
+            ...history,
+            journalId: created.undoJournalId,
+            direction: "undo",
+          })
+        : backend.codexDelete({
+            ...history,
+            originalTransactionId: created.maintenanceTransactionId,
+            undoJournalId: created.undoJournalId,
+            surface: "manual",
+            entryId: created.entityId,
+            baseVersion: created.version,
+          });
+    await assert.rejects(revert, { message: /^CODEX_HISTORY_CONTENT_ADDED:/ });
+  });
+}
+
 test("agentEventCreate/Update: Chronicle minute境界と同一端点をN-API越しに保持する", async () => {
   const created = JSON.parse(
     await backend.agentEventCreate({

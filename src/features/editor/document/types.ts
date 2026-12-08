@@ -1,4 +1,5 @@
 import type { TabContentType } from "@/features/editor/tabStore";
+import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
 
 /**
  * The document a surface intends to show. This is deliberately separate from
@@ -63,6 +64,7 @@ export interface LoadedEditorDocument {
   codexContentSourcePhaseId?: string | null;
   title?: string;
   unplacedBeatsDoc?: string;
+  sceneBodyBaseline?: SceneBodyBaseline;
   /** Present for tree documents so aggregate backfills retain project OCC. */
   projectId?: string;
 }

@@ -1,3 +1,5 @@
+import { writtenVersionOf } from "@/features/codex/writtenVersion";
+import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
 import { create } from "zustand";
 import { toast } from "sonner";
 import i18next from "i18next";
@@ -376,6 +378,9 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       updated = saved;
       set((state) => ({
         entries: state.entries.map((e) => (e.id === id ? saved : e)),
+        // 詳細欄を出し直した時に、古い版の行で始まらないようにする。
+        selectedSnippet:
+          state.selectedSnippet?.id === id ? saved : state.selectedSnippet,
       }));
     } catch (e) {
       if (e instanceof SnippetVersionConflictError) {
@@ -391,15 +396,16 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     }
 
     // ここから先は保存成功 (undo 履歴の登録可否は成否と無関係)
-    if (!before) return persistedVersion(updated.version);
+    if (!before) return persistedVersion(writtenVersionOf(updated));
     if (useGlobalHistoryStore.getState().isReplaying) {
-      return persistedVersion(updated.version);
+      return persistedVersion(writtenVersionOf(updated));
     }
 
     const journalId = updated.__writeReceipt.undoJournalId;
     if (journalId) {
       const projectId = updated.projectId;
-      const syncReplayed = async (): Promise<void> => {
+      const heldVersion = () => get().entries.find((e) => e.id === id)?.version;
+      const syncReplayed = async (from?: number): Promise<void> => {
         const replayed = await snippetApi.getSnippet(projectId, id);
         if (!replayed) throw new Error(`Snippet ${id} was not restored`);
         set((state) => ({
@@ -407,6 +413,11 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
           selectedSnippet:
             state.selectedSnippet?.id === id ? replayed : state.selectedSnippet,
         }));
+        // 再生は版を返さない。再生の前に持っていた版の次の版の時だけ、読み戻した行が
+        // この再生の書込みと分かる。本文を変える再生は知らせない。
+        if (!("content" in data) && replayed.version === (from ?? NaN) + 1) {
+          announceOwnWrite("snippet", id, replayed.version);
+        }
       };
       useGlobalHistoryStore.getState().push({
         kind: "snippets",
@@ -414,16 +425,18 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         operationId: journalId,
         entityId: id,
         async undo() {
+          const from = heldVersion();
           await applyUndoJournal(journalId, "undo");
-          await syncReplayed();
+          await syncReplayed(from);
         },
         async redo() {
+          const from = heldVersion();
           await applyUndoJournal(journalId, "redo");
-          await syncReplayed();
+          await syncReplayed(from);
         },
       });
     }
-    return persistedVersion(updated.version);
+    return persistedVersion(writtenVersionOf(updated));
   },
 
   remove: async (id) => {

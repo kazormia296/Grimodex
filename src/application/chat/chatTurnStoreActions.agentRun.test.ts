@@ -22,7 +22,10 @@ import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease"
 import { registerChatContextPreparation } from "./chatContextPreparation";
 import { pendingCompletedTurnPersistence } from "./pendingCompletedTurnPersistence";
 
-const gate = vi.hoisted(() => ({ enabled: true }));
+const gate = vi.hoisted(() => ({
+  enabled: true,
+  runAgentLoop: vi.fn(),
+}));
 const invokeCheckpoint = vi.hoisted(() =>
   vi.fn<(request: unknown) => Promise<unknown>>(),
 );
@@ -51,6 +54,9 @@ vi.mock("@/features/chat/agent/agentLoop", async (importOriginal) => {
   return { ...actual, runAgentLoop: vi.fn(actual.runAgentLoop) };
 });
 vi.mock("@/features/chat/agent/toolExecutors", { spy: true });
+vi.mock("@/features/chat/agent/runAgentLoopLazy", () => ({
+  runAgentLoop: gate.runAgentLoop,
+}));
 vi.mock("@/features/chat/contextBuilder", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/features/chat/contextBuilder")>()),
   ensureTokenizer: async () => {},
@@ -99,6 +105,7 @@ registerChatContextPreparation(chatContextPreparationComposition);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  gate.runAgentLoop.mockImplementation((options) => runAgentLoop(options));
   gate.enabled = true;
   notify.mockReset().mockResolvedValue("recorded");
   invokeCheckpoint.mockReset().mockResolvedValue({ status: "recorded" });

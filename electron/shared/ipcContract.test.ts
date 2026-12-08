@@ -4614,6 +4614,75 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     }
   });
 
+  it.each(["undo", "redo"])(
+    "Map branch erase %s validates expectations before Native",
+    async (origin) => {
+      const mapWriteBundle = vi.fn().mockResolvedValue("{}");
+      const { backend } = fakeBackend({
+        mapWriteBundle: mapWriteBundle as never,
+      });
+      const base = {
+        kind: "erase-ai-branch",
+        origin,
+        requestId: "request",
+        sessionId: "session",
+        eventUid: "event",
+        projectId: "project",
+        branchId: "branch",
+        originalTransactionId: "transaction",
+        undoJournalId: "journal",
+        spanIds: [],
+        stickyPositionIds: [],
+        stickyIds: [],
+      };
+      const dispatch = (expected: object) =>
+        dispatchInvoke(
+          "map_write_bundle",
+          { payload: { ...base, ...expected } },
+          { backend, shell: {} },
+        );
+      await expect(dispatch({ stickies: [] })).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringContaining("version conflict"),
+      });
+      await expect(
+        dispatch({
+          stickies: [{ id: "sticky", title: null, body: 42 }],
+          edges: [],
+        }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringContaining("body"),
+      });
+      await expect(
+        dispatch({
+          stickies: [],
+          edges: [
+            {
+              id: "edge",
+              fromPositionId: "from",
+              toPositionId: "to",
+              forwardLabel: null,
+            },
+          ],
+        }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringContaining("backwardLabel"),
+      });
+      expect(mapWriteBundle).not.toHaveBeenCalled();
+      await expect(dispatch({ stickies: [], edges: [] })).resolves.toEqual({
+        ok: true,
+        value: {},
+      });
+      expect(mapWriteBundle).toHaveBeenCalledExactlyOnceWith({
+        ...base,
+        stickies: [],
+        edges: [],
+      });
+    },
+  );
+
   it("scan_staging_project_publish は exact import-apply authority を要求する", async () => {
     const scanStagingProjectPublish = vi
       .fn()
@@ -5247,6 +5316,13 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
 
   it("save_scene_body_bundle: typed snapshot を1 payloadで渡して結果をparseする", async () => {
     const { backend, calls } = fakeBackend();
+    const setup = { id: "setup-1", foreshadowId: "fs-1", fromPos: 1, toPos: 2 };
+    const payoff = {
+      foreshadowId: "fs-2",
+      fromPos: 1,
+      toPos: 2,
+      baseVersion: null,
+    };
     const payload = {
       sceneId: "s1",
       projectId: "p1",
@@ -5271,8 +5347,8 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       unplacedBeatsDoc: "[]",
       unplacedBeatPreview: null,
       authorshipSpans: [],
-      foreshadowSetups: [],
-      foreshadowPayoffs: [],
+      foreshadowSetups: [setup],
+      foreshadowPayoffs: [payoff],
       foreshadowBaseVersions: {},
       annotationAnchors: [],
       beatMentions: [],
@@ -5296,6 +5372,24 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         foreshadowRows: [],
       },
     });
+
+    for (const baseVersion of ["2", -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      for (const invalidAnchors of [
+        { foreshadowSetups: [{ ...setup, baseVersion }] },
+        { foreshadowPayoffs: [{ ...payoff, baseVersion }] },
+      ]) {
+        const rejected = await dispatchInvoke(
+          "save_scene_body_bundle",
+          { payload: { ...payload, ...invalidAnchors } },
+          { backend, shell: noShell },
+        );
+        expect(rejected).toMatchObject({
+          ok: false,
+          error: expect.stringContaining("baseVersion"),
+        });
+      }
+    }
+    expect(calls).toHaveLength(1);
   });
 
   it("save_scene_body_bundle: caller identity 欠落は native 前に拒否する", async () => {
@@ -6625,6 +6719,66 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       );
       expect(rejected.ok).toBe(false);
     }
+  });
+
+  describe("tree_node_patch expectedFields", () => {
+    const payload = {
+      ...mutationIdentity("tree-patch-expected-fields"),
+      nodeId: "scene-1",
+      patch: { title: "A" },
+      bumpVersion: false,
+      updatedAt: "2026-12-08T00:00:00Z",
+    };
+
+    it("passes optional text expectations through to Native", async () => {
+      const { backend, calls } = fakeBackend();
+      const guarded = {
+        ...payload,
+        expectedFields: { title: "B", synopsis: null, intent: "" },
+      };
+      expect(
+        await dispatchInvoke(
+          "tree_node_patch",
+          { payload: guarded },
+          {
+            backend,
+            shell: noShell,
+          },
+        ),
+      ).toMatchObject({ ok: true });
+      expect(calls).toContainEqual({
+        method: "treeNodePatch",
+        args: [guarded],
+      });
+    });
+
+    it.each([
+      [{ status: "draft" }],
+      [{ title: 1 }],
+      [{ synopsis: false }],
+      [{ intent: [] }],
+      [{ title: undefined }],
+      [[]],
+      [null],
+    ])(
+      "rejects invalid expectedFields (%j) before Native",
+      async (expectedFields) => {
+        const { backend, calls } = fakeBackend();
+        expect(
+          await dispatchInvoke(
+            "tree_node_patch",
+            {
+              payload: { ...payload, expectedFields },
+            },
+            { backend, shell: noShell },
+          ),
+        ).toMatchObject({
+          ok: false,
+          error: expect.stringContaining("expectedFields"),
+        });
+        expect(calls).toHaveLength(0);
+      },
+    );
   });
 
   describe("tree_node_create restoreState (DR-UND-1)", () => {
@@ -10699,6 +10853,59 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       },
     });
     expect(linked.ok).toBe(true);
+  });
+
+  // No tool or wrapper calls agent_codex_mutate, so Main issues no capability
+  // for it. Its refusal of the scan import flag is pinned at this layer.
+  it("agent_codex_mutate: requireScanStaging はどの深さでも拒み、backend を呼ばない", async () => {
+    const { backend, calls } = fakeBackend();
+    const payload = {
+      requestId: "mutate-request-1",
+      eventUid: "mutate-event-1",
+      origin: "ai-apply",
+      authorityRoute: "interactive-agent-command",
+      caller: "chat-tool-executor",
+      controls: [
+        "knowledge-write-policy",
+        "stable-request-id",
+        "agent-provenance",
+        "field-authority",
+        "typed-writer",
+        "occ",
+        "undo-journal",
+        "change-event",
+        "change-feed",
+      ],
+      provenance: {
+        requestId: "mutate-request-1",
+        traceId: "mutate-trace-1",
+      },
+      writesAuthorityProtectedField: false,
+      originalTransactionId: null,
+      undoJournalId: null,
+      projectId: "p1",
+      sessionId: "s1",
+      entryId: "e1",
+    };
+    const send = (extra: Record<string, unknown>) =>
+      dispatchInvoke(
+        "agent_codex_mutate",
+        { payload: { ...payload, ...extra } },
+        { backend, shell: noShell },
+      );
+    expect(await send({})).toMatchObject({ ok: true });
+    for (const extra of [
+      { requireScanStaging: true },
+      { requireScanStaging: false },
+      { fields: { requireScanStaging: true } },
+    ]) {
+      const envelope = await send(extra);
+      expect(envelope.ok).toBe(false);
+      expect(JSON.stringify(envelope)).toContain(
+        "invalid args `requireScanStaging`",
+      );
+    }
+    expect(calls.map((call) => call.method)).toEqual(["agentCodexMutate"]);
   });
 
   it("renderer Codex alias: human-direct writer is mapped separately from Agent command", async () => {

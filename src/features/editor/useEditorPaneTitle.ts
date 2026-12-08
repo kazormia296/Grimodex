@@ -137,6 +137,7 @@ export function useEditorPaneTitle({
             undefined,
             undefined,
             snapshot.binding.loadedVersion,
+            snapshot.binding.loadedVersion,
           );
         } else {
           const binding = {
@@ -149,6 +150,11 @@ export function useEditorPaneTitle({
             documentKeyFromBinding(binding),
             editorInstanceIdRef.current,
             binding,
+            undefined,
+            undefined,
+            undefined,
+            // 版を渡さない改名は書く直前の行と照合する。それは書いた版の 1 つ前。
+            outcome.version - 1,
           );
         }
       } else if (contentType === "snippet") {
@@ -177,6 +183,7 @@ export function useEditorPaneTitle({
           binding,
           undefined,
           undefined,
+          snapshot.binding.loadedVersion,
           snapshot.binding.loadedVersion,
         );
       } else if (isChronicleEventMode) {

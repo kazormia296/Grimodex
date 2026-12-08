@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi, beforeAll } from "vitest";
 import type {
   AgentRunInterruptedStatus,
   AgentRunResumeBatch,
@@ -1456,3 +1456,9 @@ it.each(["参照なし", "解除成功", "解除失敗", "書き込み不可"])(
     );
   },
 );
+
+// ツール実行部は起動時に読まないので、再開の module を最初に読む時間（試験の待ちの 1 秒を
+// 超えうる）を、試験の前に済ませる。
+beforeAll(async () => {
+  await import("./chatAgentResumeStoreActions");
+}, 120_000);

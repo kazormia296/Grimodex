@@ -41,6 +41,17 @@ export async function loadTreeDocument(
     binding: { ...binding, loadedVersion: version },
     content: parsed,
     unplacedBeatsDoc,
+    ...(binding.nodeType === "scene" &&
+    binding.storage === "database" &&
+    projectId
+      ? {
+          sceneBodyBaseline: {
+            version,
+            contentJson: content,
+            unplacedBeatsDoc,
+          },
+        }
+      : {}),
     projectId,
   };
 }
