@@ -296,31 +296,31 @@ describe("項目の詳細欄の保存待ち", () => {
   });
 });
 
+const sceneNode = (id: string, sortOrder: string) => ({
+  id,
+  projectId: initial.projectId,
+  parentId: null,
+  nodeType: "scene",
+  title: "場面",
+  synopsis: null,
+  intent: null,
+  sortOrder,
+  status: null,
+  storyTimeOrder: null,
+  storyTimeLabel: null,
+  povCharacterId: null,
+  locationId: null,
+  charCount: 0,
+  createdAt: initial.createdAt,
+  updatedAt: initial.updatedAt,
+});
+
 describe("段階の詳細欄の読み直し", () => {
   beforeEach(() => {
     useTreeStore.setState({ activeSceneId: sceneId });
     usePhaseStore.setState({
       phasesByEntry: { [initial.id]: [initialPhase] },
-      sceneTimeIndex: buildSceneTimeIndex([
-        {
-          id: sceneId,
-          projectId: initial.projectId,
-          parentId: null,
-          nodeType: "scene",
-          title: "場面",
-          synopsis: null,
-          intent: null,
-          sortOrder: "a0",
-          status: null,
-          storyTimeOrder: null,
-          storyTimeLabel: null,
-          povCharacterId: null,
-          locationId: null,
-          charCount: 0,
-          createdAt: initial.createdAt,
-          updatedAt: initial.updatedAt,
-        },
-      ]),
+      sceneTimeIndex: buildSceneTimeIndex([sceneNode(sceneId, "a0")]),
       resolutionMode: "reading",
     });
   });
@@ -427,5 +427,65 @@ describe("段階の詳細欄の読み直し", () => {
     await advance(3000);
     expect(screen.getByDisplayValue("元の段階要約の追記")).toBeVisible();
     expect(updatePhase).not.toHaveBeenCalled();
+  });
+
+  it("読み直しが場面の移動で打ち切られたら、版を進めず、後の保存で上書きしない", async () => {
+    const index = usePhaseStore.getState().sceneTimeIndex!;
+    usePhaseStore.setState({
+      sceneTimeIndex: buildSceneTimeIndex([
+        sceneNode(sceneId, "a0"),
+        sceneNode("scene-2", "a1"),
+      ]),
+    });
+    render(detail());
+    const { release } = holdNextPhaseRead();
+    persistedPhase = {
+      ...persistedPhase,
+      summaryOverride: "外の段階要約",
+      version: 2,
+    };
+    await bump(phaseKey);
+    await act(async () => {
+      useTreeStore.setState({ activeSceneId: "scene-2" });
+    });
+    await release();
+
+    change(
+      screen.getByDisplayValue(initialPhase.summaryOverride!),
+      "元の段階要約の追記",
+    );
+    await advance(3000);
+    expect(
+      vi.mocked(updatePhase).mock.calls.map((call) => call[2]?.baseVersion),
+    ).toEqual([1]);
+    usePhaseStore.setState({ sceneTimeIndex: index });
+  });
+
+  it("帯の再読み込みを選んでも、読む間に打った文は捨てない", async () => {
+    render(detail());
+    persistedPhase = {
+      ...persistedPhase,
+      summaryOverride: "外の段階要約",
+      version: 2,
+    };
+    await act(async () => {
+      external().pushConflict({
+        documentKey: phaseKey,
+        sceneId: initial.id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: initial.id,
+      });
+    });
+    const { release } = holdNextPhaseRead();
+    await clickReload();
+    change(
+      screen.getByDisplayValue(initialPhase.summaryOverride!),
+      "読む間に打った文",
+    );
+    await release();
+
+    expect(screen.getByDisplayValue("読む間に打った文")).toBeVisible();
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
   });
 });
