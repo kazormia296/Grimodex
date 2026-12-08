@@ -33,6 +33,8 @@ type Checkpoint = Parameters<typeof assembleBatchResume>[1]["checkpoint"];
 function stop(
   reason:
     | "missing_fixed_texts"
+    | "waiting"
+    | "pending"
     | "ineligible_view"
     | "assistant_persisted"
     | "unsupported_checkpoint"
@@ -161,6 +163,18 @@ type Candidate = Extract<
   Awaited<ReturnType<typeof readBatchResumeCandidate>>,
   { kind: "candidate" }
 >;
+
+export async function readBatchResumeBeforeClaim(
+  view: RunView,
+  readCandidate: () => ReturnType<typeof readBatchResumeCandidate>,
+) {
+  if (view.waitingFor !== null) return stop("waiting");
+  const result = await readCandidate();
+  return result.kind === "candidate" &&
+    result.pending.some((value) => value !== null)
+    ? stop("pending")
+    : result;
+}
 
 export function isSameBatchCandidate(a: Candidate, b: Candidate): boolean {
   const aStrips = new Set(a.strippedToolCallIds);

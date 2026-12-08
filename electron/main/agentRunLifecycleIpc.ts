@@ -3,10 +3,13 @@ import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.j
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_RESUME_COMMANDS,
+  AGENT_RUN_FIXED_TEXT_KEYS,
+  FIXED_TEXT_MAX_BYTES,
   parseAgentRunResumeRequest,
   type AgentRunResumeCommand,
   type AgentRunResumeRequests,
   type AgentRunResumeResponses,
+  type AgentRunFixedTexts,
 } from "../shared/agentRunResumeWire.js";
 import {
   dispatchInvoke,
@@ -24,6 +27,10 @@ import {
   type AgentRunResumeDeps,
 } from "./agentRunResume.js";
 import {
+  readBatchResumeBeforeClaim,
+  readBatchResumeCandidate,
+} from "./agentRunResumeBatchCandidate.js";
+import {
   notifyAgentRun,
   recordAgentRunCheckpoint,
 } from "./agentRunLifecycleRoute.js";
@@ -36,6 +43,12 @@ const resumeCommands = new Set<string>(
 );
 const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
+
+// 画面の文が未指定の照会では、最大サイズで収まる候補だけを出す。
+const statusFixedText = "x".repeat(FIXED_TEXT_MAX_BYTES);
+const statusFixedTexts = Object.fromEntries(
+  AGENT_RUN_FIXED_TEXT_KEYS.map((key) => [key, statusFixedText]),
+) as AgentRunFixedTexts;
 
 function readRequest<C extends AgentRunResumeCommand>(
   command: C,
@@ -91,8 +104,35 @@ export function dispatchAgentRunInvoke(
           return { status: "unavailable" };
         }
       };
+    const backend = resumeDeps?.backend;
     const shell = {
-      [interruptedStatus]: handler(interruptedStatus, readInterruptedStatus),
+      [interruptedStatus]: handler(
+        interruptedStatus,
+        (request, lifecycle, context, gate) =>
+          readInterruptedStatus(
+            request,
+            lifecycle,
+            context,
+            gate,
+            backend
+              ? async (reader, scope, row) => {
+                  const result = await readBatchResumeBeforeClaim(row, () =>
+                    readBatchResumeCandidate(
+                      reader,
+                      {
+                        ...scope,
+                        runId: row.runId,
+                        fixedTexts: statusFixedTexts,
+                      },
+                      row,
+                      backend,
+                    ),
+                  );
+                  return result.kind === "candidate";
+                }
+              : undefined,
+          ),
+      ),
       [interruptedContent]: handler(interruptedContent, readInterruptedContent),
       [closeAfterPreserve]: handler(
         closeAfterPreserve,

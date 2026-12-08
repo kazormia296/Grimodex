@@ -3,6 +3,8 @@ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_RESUME_COMMANDS,
+  AGENT_RUN_FIXED_TEXT_KEYS,
+  FIXED_TEXT_MAX_BYTES,
   isAgentRunResumeResponse,
 } from "../shared/agentRunResumeWire.js";
 import {
@@ -12,6 +14,7 @@ import {
 } from "../shared/ipcContract.js";
 import { deferred } from "../test-fixtures/deferred.js";
 import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
+import { ReadFailure } from "./agentRunInterrupted.js";
 import { dispatchAgentRunInvoke } from "./agentRunLifecycleIpc.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 import { revokeAgentRunCapabilities } from "./agentRunResume.js";
@@ -59,6 +62,8 @@ const request = {
   expectedVersion: 4,
   requestId: "request",
 };
+const { projectId, chatSessionId, expectedWorkspacePath } = request;
+const scope = { projectId, chatSessionId, expectedWorkspacePath };
 const w0 = {
   userCreatedAt: "2026-12-04T01:00:00.000Z",
   assistantCreatedAt: "2026-12-04T01:00:00.001Z",
@@ -141,6 +146,7 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
     userMessageComplete: false,
     assistantMessageComplete: false,
     assistantContentPresent: false,
+    assistantPartial: false,
   };
   const state = {
     checkpoint: { ...initial.checkpoint },
@@ -187,6 +193,7 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
       JSON.stringify({ ...running, version: 1 }),
     ),
     agentRunGetRunView: vi.fn(async () => JSON.stringify(row)),
+    agentRunGetUnfinishedForSession: vi.fn(async () => JSON.stringify(row)),
     agentRunGetStatus: vi.fn(async () => JSON.stringify(row)),
     agentRunReadResumeState: vi.fn(async () =>
       JSON.stringify({ ...row, ...state }),
@@ -221,6 +228,9 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
     agentRunAddAuditExecutionId: vi.fn(async () => "null"),
     agentRunWriteCheckpoint: vi.fn(async () => "null"),
     agentRunMarkNotResumable: vi.fn(async () => "null"),
+    agentRunDiscard: vi.fn(async () =>
+      JSON.stringify({ ...running, status: "discarded" }),
+    ),
   };
   const native = backend as unknown as Parameters<
     typeof createAgentRunRecording
@@ -247,14 +257,18 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
     secrets: { resolveApiKeyForRequest: vi.fn(() => "秘密のキー") },
     capabilities: tokens,
   };
-  const invoke = async (command: string, input: unknown) => {
+  const invoke = async (
+    command: string,
+    input: unknown,
+    resumeDeps: Parameters<typeof dispatchAgentRunInvoke>[5] = deps,
+  ) => {
     const result = await dispatchAgentRunInvoke(
       command,
       input,
       event,
       { ...recording, enabled: true },
       gate as unknown as Parameters<typeof dispatchAgentRunInvoke>[4],
-      deps,
+      resumeDeps,
     );
     expect(result?.ok).toBe(true);
     return result?.ok ? result.value : undefined;
@@ -273,6 +287,12 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
     settings,
     deps,
     tokens,
+    invoke,
+    status: (withBackend = true) =>
+      invoke(AGENT_RUN_RESUME_COMMANDS.interruptedStatus, scope, {
+        ...deps,
+        backend: withBackend ? deps.backend : null,
+      }),
     replaceBinding: () => {
       binding = "workspace-2";
     },
@@ -719,6 +739,246 @@ async function batchFixture() {
 
 const candidateReads = ["persistence", "checkpoint", "interactions"];
 const gateReads = ["license", "db", "settings"];
+
+it.each([
+  ["再開可能", true],
+  ["承認待ち", false],
+  ["候補に pending ID だけ", false],
+  ["候補に pending の版だけ", false],
+  ["部分保存", false],
+  ["隠した項目", false],
+  ["注入記録が欠落", false],
+] as const)(
+  "%s の照会と claim は同じ判定になる",
+  async (condition, allowed) => {
+    const f = await batchFixture();
+    if (condition === "承認待ち")
+      f.row.pending = {
+        kind: "approval",
+        interactionId: "approval",
+        version: 1,
+      };
+    if (
+      condition === "候補に pending ID だけ" ||
+      condition === "候補に pending の版だけ"
+    ) {
+      // 実 view では waitingFor と連動するため、候補の欄だけ欠けるケースを作る。
+      f.readCandidate.mockImplementation(async (...args) => {
+        const candidate = await readBatchCandidate(...args);
+        if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+        return {
+          ...candidate,
+          pending:
+            condition === "候補に pending ID だけ"
+              ? ["approval", null]
+              : [null, 1],
+        };
+      });
+    }
+    if (condition === "部分保存")
+      Object.assign(f.persistence, {
+        assistantContentPresent: true,
+        assistantPartial: true,
+      });
+    if (condition === "隠した項目") f.hideEntry();
+    if (condition === "注入記録が欠落") {
+      f.state.checkpoint.injection = { items: [], unrecorded: true };
+      f.refreshDigest();
+    }
+
+    await expect(f.status()).resolves.toMatchObject({
+      status: "found",
+      phase: allowed ? "resumable" : "not_resumable",
+      resumable: allowed,
+      resumeKind: allowed ? "batch_resume" : null,
+      contentAvailable: true,
+    });
+    expect(f.markHidden).not.toHaveBeenCalled();
+    expect(f.claim).not.toHaveBeenCalled();
+    expect(f.adoptResume).not.toHaveBeenCalled();
+    if (allowed) {
+      expect(f.readCandidate).toHaveBeenCalledOnce();
+      const texts = f.readCandidate.mock.calls[0][1].fixedTexts!;
+      expect(Object.keys(texts)).toEqual([...AGENT_RUN_FIXED_TEXT_KEYS]);
+      for (const text of Object.values(texts)) {
+        expect(text).toMatch(/^[\x20-\x7e]+$/u);
+        expect(Buffer.byteLength(text)).toBe(FIXED_TEXT_MAX_BYTES);
+      }
+    }
+    await expect(f.resume()).resolves.toMatchObject({
+      status: allowed ? "claimed" : "not_resumable",
+    });
+    expect(f.claim).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(f.markHidden).toHaveBeenCalledTimes(
+      condition === "隠した項目" ? 1 : 0,
+    );
+    if (condition === "承認待ち")
+      expect(f.readCandidate).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["保存済み", "saved_pending_discard"],
+  ["終端処理", "interrupted_during_save"],
+  ["固定の再開不可理由", "not_resumable"],
+  ["checkpoint 欠落", "not_resumable"],
+  ["固定の門の停止", "blocked"],
+  ["実行中", "waiting_for_recovery"],
+  ["応答済みで台帳なし", "not_resumable"],
+  ["backend なし", "not_resumable"],
+] as const)(
+  "%s の照会は既存の分類のまま候補を読まない",
+  async (condition, phase) => {
+    const f = await batchFixture();
+    if (condition === "保存済み")
+      Object.assign(f.persistence, {
+        assistantMessageComplete: true,
+        assistantContentPresent: true,
+      });
+    if (condition === "終端処理")
+      Object.assign(f.row, {
+        finalizingTargetStatus: "completed",
+        finalizingTargetReason: "completed",
+      });
+    if (condition === "固定の再開不可理由")
+      Object.assign(f.row, {
+        resumable: false,
+        notResumableReason: "hidden_source_read",
+      });
+    if (condition === "checkpoint 欠落")
+      Object.assign(f.row, { checkpointStep: 0, checkpointBytes: 0 });
+    if (condition === "固定の門の停止")
+      f.row.resumeBlockDetail = "model_unavailable";
+    if (condition === "実行中")
+      Object.assign(f.row, { ...running, interruptReason: null });
+    if (condition === "応答済みで台帳なし") {
+      f.row.ledgerEntryCount = 0;
+      f.state.ledger = [];
+    }
+    const decide = vi.spyOn(batchCandidate, "readBatchResumeBeforeClaim");
+    onTestFinished(() => decide.mockRestore());
+
+    await expect(f.status(condition !== "backend なし")).resolves.toMatchObject(
+      {
+        phase,
+        resumable: false,
+        resumeKind: null,
+      },
+    );
+    expect(decide).not.toHaveBeenCalled();
+  },
+);
+
+it("backend があっても台帳が空の応答前は before_response のまま", async () => {
+  const f = await fixture();
+  const decide = vi.spyOn(batchCandidate, "readBatchResumeBeforeClaim");
+  onTestFinished(() => decide.mockRestore());
+  await expect(f.status()).resolves.toMatchObject({
+    phase: "resumable",
+    resumable: true,
+    resumeKind: "before_response",
+  });
+  expect(decide).not.toHaveBeenCalled();
+});
+
+it.each(["承認の形が不正", "承認の読み込み失敗", "digest が不一致"])(
+  "候補の %s でも破棄の計画を返し、本文取得と破棄では判定しない",
+  async (condition) => {
+    const f = await batchFixture();
+    if (condition === "digest が不一致") f.state.checkpointDigest = "different";
+    else if (condition === "承認の形が不正")
+      f.backend.agentRunReadInteractions.mockResolvedValue("{}");
+    else
+      f.backend.agentRunReadInteractions.mockRejectedValue(
+        new Error("read failed"),
+      );
+    const decide = vi.spyOn(batchCandidate, "readBatchResumeBeforeClaim");
+    onTestFinished(() => decide.mockRestore());
+
+    await expect(f.status()).resolves.toMatchObject({
+      status: "found",
+      phase: "not_resumable",
+      resumable: false,
+      resumeKind: null,
+      contentAvailable: true,
+    });
+    expect(decide).toHaveBeenCalledOnce();
+    const interactionReads = condition === "digest が不一致" ? 0 : 1;
+    expect(f.backend.agentRunReadInteractions).toHaveBeenCalledTimes(
+      interactionReads,
+    );
+    expect(f.markHidden).not.toHaveBeenCalled();
+    const target = {
+      ...scope,
+      runId: request.runId,
+      expectedVersion: request.expectedVersion,
+    };
+    await expect(
+      f.invoke(AGENT_RUN_RESUME_COMMANDS.interruptedContent, target),
+    ).resolves.toMatchObject({
+      status: "found",
+      next: "discard",
+      scope: "user_only",
+      userMessage: initial.checkpoint.origin.user,
+    });
+    f.persistence.userMessageComplete = true;
+    await expect(
+      f.invoke(AGENT_RUN_RESUME_COMMANDS.closeAfterPreserve, {
+        ...target,
+        operationId: "discard",
+      }),
+    ).resolves.toEqual({ status: "discarded" });
+    expect(decide).toHaveBeenCalledOnce();
+    expect(f.backend.agentRunReadInteractions).toHaveBeenCalledTimes(
+      interactionReads,
+    );
+  },
+);
+
+it.each([
+  "候補の版の変化",
+  "Native の競合",
+  "期限",
+  "workspace 切替",
+  "窓の破棄",
+  "権限の消失",
+  "候補の読みで拒否",
+])("候補を読む間の %s は従来の照会エラーを返す", async (condition) => {
+  const f = await batchFixture();
+  if (condition === "候補の版の変化") {
+    const readState =
+      f.backend.agentRunReadResumeState.getMockImplementation()!;
+    f.backend.agentRunReadResumeState
+      .mockImplementationOnce(readState)
+      .mockResolvedValueOnce(
+        JSON.stringify({ ...f.row, ...f.state, version: f.row.version + 1 }),
+      );
+  } else {
+    f.backend.agentRunReadInteractions.mockImplementation(async () => {
+      if (condition === "Native の競合")
+        throw new Error("AGENT_RUN_VERSION_OR_STATUS_MISMATCH");
+      if (condition === "workspace 切替") f.replaceBinding();
+      if (condition === "窓の破棄") f.sender.isDestroyed.mockReturnValue(true);
+      if (condition === "権限の消失")
+        f.gate.isIssuedCallerIdentity.mockReturnValue(false);
+      if (condition === "候補の読みで拒否") throw new ReadFailure("refused");
+      if (condition === "期限") await new Promise(() => {});
+      return "[]";
+    });
+  }
+  if (condition === "期限")
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const result = f.status();
+  if (condition === "期限") {
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(f.backend.agentRunReadInteractions).toHaveBeenCalledOnce();
+  }
+  await expect(result).resolves.toEqual({
+    status: ["候補の版の変化", "Native の競合", "期限"].includes(condition)
+      ? "unavailable"
+      : "refused",
+  });
+});
 
 it.each(["fixedTexts なし", "承認待ち", "保存済み", "候補の pending"])(
   "台帳付きの %s は門の確認前に止め、claim しない",

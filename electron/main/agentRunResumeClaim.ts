@@ -20,6 +20,7 @@ import {
 } from "./agentRunLifecycleRoute.js";
 import {
   isSameBatchCandidate,
+  readBatchResumeBeforeClaim,
   readBatchResumeCandidate,
 } from "./agentRunResumeBatchCandidate.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
@@ -146,20 +147,16 @@ export async function claimBatchResume({
   gate: CallerGate | undefined;
   deps: AgentRunResumeDeps;
 }): Promise<Response> {
-  if (!request.fixedTexts || current.view.waitingFor !== null)
-    return { status: "not_resumable" };
-  check();
+  if (!request.fixedTexts) return { status: "not_resumable" };
   const { backend, capabilities } = deps;
-  if (!backend) return unavailable();
 
   const { runId, expectedVersion } = claim;
-  const readCandidate = async (view: View["view"]) => {
-    const candidate = await readBatchResumeCandidate(
-      reader,
-      request,
-      view,
-      backend,
-    );
+  const readCandidate = (view: View["view"]) =>
+    readBatchResumeCandidate(reader, request, view, backend ?? unavailable());
+  const acceptCandidate = async (
+    view: View["view"],
+    candidate: Awaited<ReturnType<typeof readBatchResumeCandidate>>,
+  ) => {
     check();
     if (candidate.kind === "candidate") return candidate;
     if (candidate.markHidden) {
@@ -171,10 +168,15 @@ export async function claimBatchResume({
     }
   };
 
-  const before = await readCandidate(current.view);
-  check();
-  if (!before || before.pending.some((value) => value !== null))
+  const result = await readBatchResumeBeforeClaim(current.view, () => {
+    check();
+    return readCandidate(current.view);
+  });
+  if (result.kind === "stop" && result.reason === "waiting")
     return { status: "not_resumable" };
+  const before = await acceptCandidate(current.view, result);
+  check();
+  if (!before) return { status: "not_resumable" };
   const gateBeforeClaim = await checkGates(
     request,
     reader,
@@ -213,7 +215,10 @@ export async function claimBatchResume({
       after.view.status !== state.status
     )
       throw new ReadFailure("conflict");
-    const reread = await readCandidate(after.view);
+    const reread = await acceptCandidate(
+      after.view,
+      await readCandidate(after.view),
+    );
     check();
     if (!reread) return { status: "not_resumable" };
     if (!isSameBatchCandidate(before, reread)) return unavailable();

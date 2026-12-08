@@ -612,13 +612,26 @@ it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後
   expect(f.before.run).toMatchObject({
     tool_call_ledger: expect.any(String),
   });
+  await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "found",
+      runId,
+      version: expectedVersion,
+      runStatus: "interrupted",
+      phase: "resumable",
+      resumable: true,
+      resumeKind: "batch_resume",
+    },
+  });
+  expect(f.snapshot()).toEqual(f.before);
   const candidate = await f.readCandidate(f.request);
   if (candidate.kind !== "candidate") throw new Error(candidate.reason);
   expect(candidate.ledger).toMatchObject([
     { toolCallId: writeTool.id, executionState: "committed" },
     { toolCallId: readTool.id, executionState: "pending" },
   ]);
-  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+  await expect(f.route(resume, f.request)).resolves.toMatchObject({
     ok: true,
     value: {
       status: "claimed",
@@ -771,6 +784,18 @@ it("2・3 承認待ちで止め、Run と未回答の承認を保存したまま
       resolution: null,
     },
   ]);
+  await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "found",
+      runStatus: "interrupted",
+      waitingFor: "approval",
+      phase: "not_resumable",
+      resumable: false,
+      resumeKind: null,
+    },
+  });
+  expect(f.snapshot()).toEqual(f.before);
   await expectNoClaim(f);
 });
 
