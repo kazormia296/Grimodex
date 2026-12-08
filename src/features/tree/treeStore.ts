@@ -1586,6 +1586,12 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         });
         if (!replaying) forwardReceipt = receipt;
       },
+      flushPendingAutoSaves: (nodeId) =>
+        flushAutoSavesForEntity("tree", nodeId),
+      hasPendingOrFailedAutoSave: (nodeId) =>
+        hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
+      hasChangedStickies: (nodeId) =>
+        stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
       restorePersisted: async (node, content, snapshot) => {
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
@@ -1672,6 +1678,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       recomputeSceneOrder: recomputeCodexSceneOrder,
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,
       pushHistory: (command) => useGlobalHistoryStore.getState().push(command),
+      hasLaterRedoSteps: (command) => {
+        const { future } = useGlobalHistoryStore.getState();
+        const index = future.indexOf(command);
+        return index >= 0 && index < future.length - 1;
+      },
       closeTabs: closeEditorDocumentTabs,
       captureTrash: (input) =>
         captureSceneDeletion({

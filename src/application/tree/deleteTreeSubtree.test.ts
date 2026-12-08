@@ -1,4 +1,6 @@
+import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
+import i18next from "@/lib/i18n";
 import { debugLog } from "@/lib/debugLog";
 import {
   deleteTreeSubtree,
@@ -6,7 +8,12 @@ import {
 } from "./deleteTreeSubtree";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { TreeNodeRestoreSnapshot } from "@/features/tree/api";
-import type { HistoryCommand } from "@/store/globalHistoryStore";
+import {
+  useGlobalHistoryStore,
+  type HistoryCommand,
+} from "@/store/globalHistoryStore";
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 
 function node(
   id: string,
@@ -50,6 +57,9 @@ function ports(nodes: TreeNodeData[]): DeleteTreeSubtreePorts & {
     getActiveSceneId: () => state.active,
     loadSceneContent: vi.fn().mockResolvedValue("content"),
     deletePersisted: vi.fn().mockResolvedValue(undefined),
+    flushPendingAutoSaves: vi.fn().mockResolvedValue(undefined),
+    hasPendingOrFailedAutoSave: vi.fn().mockReturnValue(false),
+    hasChangedStickies: vi.fn().mockResolvedValue(false),
     restorePersisted: vi.fn().mockResolvedValue(undefined),
     applyNodes: (next, active) => {
       state.nodes = next;
@@ -58,6 +68,11 @@ function ports(nodes: TreeNodeData[]): DeleteTreeSubtreePorts & {
     recomputeSceneOrder: vi.fn(),
     isReplaying: () => false,
     pushHistory: (command) => history.push(command),
+    hasLaterRedoSteps: (command) => {
+      const { future } = useGlobalHistoryStore.getState();
+      const index = future.indexOf(command);
+      return index >= 0 && index < future.length - 1;
+    },
     closeTabs: vi.fn(),
     captureTrash: vi.fn(),
     cancelTrash: vi.fn(),
@@ -114,6 +129,143 @@ describe("deleteTreeSubtree", () => {
 
     expect(testPorts.history).toHaveLength(0);
     expect(testPorts.notifyDeleteFailure).toHaveBeenCalledOnce();
+  });
+});
+
+describe("deleteTreeSubtree redo after content changed", () => {
+  async function undone() {
+    const testPorts = ports([
+      node("folder", null, "folder"),
+      node("scene", "folder"),
+    ]);
+    await deleteTreeSubtree("folder", testPorts);
+    const acquire = vi.fn(testPorts.tryAcquireNavigationAuthority);
+    testPorts.tryAcquireNavigationAuthority = acquire;
+    await testPorts.history[0]!.undo();
+    vi.mocked(testPorts.deletePersisted).mockClear();
+    vi.mocked(testPorts.closeTabs).mockClear();
+    vi.mocked(toast.error).mockClear();
+    return testPorts;
+  }
+
+  async function expectRefused(testPorts: Awaited<ReturnType<typeof undone>>) {
+    await expect(testPorts.history[0]!.redo()).rejects.toMatchObject({
+      historyNoticeHandled: true,
+      message: expect.stringContaining("version conflict"),
+    });
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      [i18next.t("tree.undo.folderRedoContentChanged")],
+    ]);
+    expect(testPorts.current.map((entry) => entry.id)).toEqual([
+      "folder",
+      "scene",
+    ]);
+    expect(testPorts.closeTabs).not.toHaveBeenCalled();
+  }
+
+  it("says so when the database refuses the deletion", async () => {
+    const testPorts = await undone();
+    vi.mocked(testPorts.deletePersisted).mockRejectedValueOnce(
+      new Error(
+        "TREE_DELETE_REDO_CONTENT_CHANGED: version conflict: child node",
+      ),
+    );
+
+    await expectRefused(testPorts);
+  });
+
+  it("keeps the step while unsaved editor content cannot be saved", async () => {
+    const testPorts = await undone();
+    const step = testPorts.history[0]!;
+    const later = {
+      kind: "scenes" as const,
+      label: "later",
+      undo: async () => {},
+      redo: async () => {},
+    };
+    useGlobalHistoryStore.getState().clear();
+    useGlobalHistoryStore.setState({ future: [step, later] });
+    vi.mocked(testPorts.hasPendingOrFailedAutoSave).mockImplementation(
+      (id) => id === "scene",
+    );
+
+    await useGlobalHistoryStore.getState().redo();
+
+    expect(useGlobalHistoryStore.getState().future).toEqual([step, later]);
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      [i18next.t("map.history.draftFlushFailed")],
+    ]);
+    expect(testPorts.flushPendingAutoSaves).toHaveBeenCalledWith("scene");
+    expect(testPorts.deletePersisted).not.toHaveBeenCalled();
+    // Refused before the navigation authority is taken: only the Undo took it.
+    expect(testPorts.tryAcquireNavigationAuthority).toHaveBeenCalledTimes(1);
+
+    // Once the save goes through, the same step deletes.
+    vi.mocked(testPorts.hasPendingOrFailedAutoSave).mockReturnValue(false);
+    await useGlobalHistoryStore.getState().redo();
+    expect(testPorts.deletePersisted).toHaveBeenCalledWith("folder");
+    expect(useGlobalHistoryStore.getState().past).toEqual([step]);
+    expect(useGlobalHistoryStore.getState().future).toEqual([later]);
+    useGlobalHistoryStore.getState().clear();
+  });
+
+  it("does not delete after a sticky was added or rewritten", async () => {
+    const testPorts = await undone();
+    vi.mocked(testPorts.hasChangedStickies).mockImplementation(
+      async (id) => id === "scene",
+    );
+
+    await expectRefused(testPorts);
+    expect(testPorts.deletePersisted).not.toHaveBeenCalled();
+  });
+
+  it("drops the refused step and the later Redo steps, and keeps the Undo side", async () => {
+    const testPorts = await undone();
+    const step = (label: string) => ({
+      kind: "scenes" as const,
+      label,
+      undo: async () => {},
+      redo: async () => {},
+    });
+    const history = useGlobalHistoryStore.getState();
+    history.clear();
+    const [previous, refused, following] = [
+      step("previous"),
+      testPorts.history[0]!,
+      step("following"),
+    ];
+    useGlobalHistoryStore.setState({
+      past: [previous],
+      future: [refused, following],
+    });
+    vi.mocked(testPorts.hasChangedStickies).mockResolvedValue(true);
+
+    await useGlobalHistoryStore.getState().redo();
+
+    expect(useGlobalHistoryStore.getState().past).toEqual([previous]);
+    expect(useGlobalHistoryStore.getState().future).toEqual([]);
+    expect(useGlobalHistoryStore.getState().canRedo).toBe(false);
+    expect(testPorts.current.map((entry) => entry.id)).toEqual([
+      "folder",
+      "scene",
+    ]);
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      [
+        i18next.t("tree.undo.folderRedoContentChanged"),
+        { description: i18next.t("tree.undo.laterRedoRemoved") },
+      ],
+    ]);
+    useGlobalHistoryStore.getState().clear();
+  });
+
+  it("deletes again when nothing changed", async () => {
+    const testPorts = await undone();
+
+    await testPorts.history[0]!.redo();
+
+    expect(testPorts.deletePersisted).toHaveBeenCalledWith("folder");
+    expect(testPorts.current).toEqual([]);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });
 
