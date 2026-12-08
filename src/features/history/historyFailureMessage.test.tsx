@@ -64,6 +64,28 @@ describe("取り消しの失敗で履歴が全部消えた時の知らせ", () =
     expect(history().past).toEqual([]);
   });
 
+  it("やり直しの失敗で全部消えた時も、同じ知らせを 1 つ出す", async () => {
+    history().push({
+      kind: "scenes",
+      label: "線の改名",
+      undo: async () => {},
+      redo: async () => {
+        throw new Error("PLOT_THREAD_VERSION_MISMATCH: expected 2, found 3");
+      },
+    });
+    await history().undo();
+    render(<HistoryButtons />);
+
+    fireEvent.click(screen.getByTitle(/線の改名/));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
+    expect(toast.error).toHaveBeenCalledWith(
+      i18next.t("history.clearedByFailure", { label: "線の改名" }),
+    );
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(history().future).toEqual([]);
+  });
+
   it("作品の切替などで履歴を空にする時は、知らせを出さない", () => {
     push("操作");
     render(<HistoryButtons />);
