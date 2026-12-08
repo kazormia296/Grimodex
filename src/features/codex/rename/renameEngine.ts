@@ -45,7 +45,8 @@ import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
-import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
+import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
+import { dropChangedSceneFiles, withSceneFiles } from "./renameSceneFiles";
 import { collectRenameWriteTargets } from "./renameWriteTargets";
 
 /**
@@ -366,6 +367,7 @@ export async function applyRenamePropagation(
     }
     g.spans.push({ from: occ.from, to: occ.to });
   }
+  await dropChangedSceneFiles(groups);
 
   const now = new Date().toISOString();
   const forward: RenameUndoUpdate[] = [];
@@ -395,7 +397,11 @@ export async function applyRenamePropagation(
       applied += res.applied;
       const documentKey: DocumentKey | null =
         source.kind === "scene-body"
-          ? { kind: "tree", id: source.refId, storage: "database" }
+          ? {
+              kind: "tree",
+              id: source.refId,
+              storage: treeStorageOf(source.refId),
+            }
           : source.kind === "codex-content"
             ? { kind: "codex", id: source.refId, phaseId: null }
             : null;
@@ -419,14 +425,6 @@ export async function applyRenamePropagation(
   }
 
   if (forward.length === 0) return { applied: 0 };
-
-  // 場面の面の DocumentKey は EditorPane と同じく、file-backed の場面だけ "file"。
-  const treeStorageOf = (id: string): "database" | "file" =>
-    isFileBackedNode(
-      useTreeStore.getState().nodes.find((node) => node.id === id)?.sourceUri,
-    )
-      ? "file"
-      : "database";
 
   const resync = async (
     live: Map<string, { key: DocumentKey; content: object }>,
@@ -549,7 +547,7 @@ export async function applyRenamePropagation(
     advanceInverseVersions(appliedUpdates, inverseUpdates);
   };
 
-  const runForward = () =>
+  const commitForward = () =>
     runTimelapseBodyReplacement(
       { projectId },
       {
@@ -601,7 +599,7 @@ export async function applyRenamePropagation(
       },
     );
 
-  const runUndo = () =>
+  const commitUndo = () =>
     runTimelapseBodyReplacement(
       { projectId },
       {
@@ -630,6 +628,10 @@ export async function applyRenamePropagation(
         },
       },
     );
+
+  // undoUpdates の値は反映前、forward の値は反映後の本文。
+  const runForward = () => withSceneFiles(undoUpdates, forward, commitForward);
+  const runUndo = () => withSceneFiles(forward, undoUpdates, commitUndo);
 
   await runForward();
 

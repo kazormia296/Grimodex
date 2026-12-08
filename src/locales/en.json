@@ -2903,6 +2903,8 @@
       "applyButton": "Apply {{count}}",
       "applying": "Applying…",
       "applyStale": "The target was updated, so the rename was not applied (nothing was rewritten). Rename it to something else and back to get the candidates once more.",
+      "fileChanged": "Not applied to these scenes because their files were changed outside the app: {{titles}}",
+      "fileNotWritten": "Couldn't update the files of these scenes: {{titles}}",
       "applyFailed": "Could not confirm the result of applying the rename. Text may or may not have been rewritten. Please check the content.",
       "draftSaveFailed": "The name was changed, but unsaved content could not be saved, so the old name will not be replaced in the body or other text.",
       "kindSceneBody": "Body",
@@ -2931,6 +2933,8 @@
       "updated": "Codex updated",
       "created": "Codex created",
       "deleted": "Codex deleted",
+      "createUndoContentAdded": "Content was added after this entry was created, so its creation can't be undone. To remove the entry, use Delete.",
+      "deleteRedoContentAdded": "Content was added after the deletion was undone, so it can't be redone. To remove the entry, use Delete.",
       "pinAdded": "Pin added",
       "pinRemoved": "Pin removed",
       "renamePropagated": "Apply rename \"{{oldName}}\" → \"{{newName}}\" to body text"

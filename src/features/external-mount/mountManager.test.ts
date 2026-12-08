@@ -1166,6 +1166,53 @@ describe("handleFileEvent snapshot barriers", () => {
   });
 });
 
+describe("読み直した結び付けの場面で打った後の、外の変更", () => {
+  const sourceUri = "external-root://root-1/chapter/selected.md";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    _resetWriteBackTimers();
+    useExternalRootStore.setState({
+      roots: [{ id: "root-1", path: "/mnt", label: "M" }],
+      mutedWrites: [],
+      conflicts: [],
+    });
+    mockListAllNodes.mockResolvedValue([
+      node({ id: "scene-typed", parentId: "mount-folder", sourceUri }),
+    ]);
+    mockReadExternalFile.mockResolvedValue("external winner\n");
+    mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
+  });
+
+  it("file は上書きせず、競合に入る", async () => {
+    const key = {
+      kind: "tree",
+      id: "scene-typed",
+      storage: "file",
+    } as const;
+    useEditorSessionStore.getState().setDocumentDirty(key, true);
+    try {
+      await handleFileEvent({
+        rootId: "root-1",
+        relPath: "chapter/selected.md",
+        kind: "changed",
+      });
+      expect(useExternalRootStore.getState().conflicts).toHaveLength(1);
+
+      scheduleWriteBack(
+        "scene-typed",
+        sourceUri,
+        JSON.stringify({ type: "doc", content: [{ type: "paragraph" }] }),
+      );
+      await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    } finally {
+      useEditorSessionStore.getState().setDocumentDirty(key, false);
+      _resetWriteBackTimers();
+    }
+  });
+});
+
 describe("handleFileEvent removed deferral", () => {
   beforeEach(() => {
     vi.clearAllMocks();
