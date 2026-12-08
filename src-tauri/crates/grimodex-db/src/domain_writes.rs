@@ -3932,6 +3932,8 @@ pub fn tree_node_delete(db: &Database, payload: TreeNodeDeletePayload) -> anyhow
 
 #[path = "tree_create_undo_guard.rs"]
 mod tree_create_undo_guard;
+#[path = "tree_delete_redo_guard.rs"]
+mod tree_delete_redo_guard;
 
 pub fn tree_node_delete_with_authority(
     db: &Database,
@@ -4009,6 +4011,9 @@ pub fn tree_node_delete_with_authority(
         } else {
             select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?
         };
+        if payload.origin == NarrativeChangeOrigin::Redo {
+            tree_delete_redo_guard::ensure_recoverable(&tx, &payload, &before_nodes)?;
+        }
         let before = before_nodes
             .first()
             .ok_or_else(|| anyhow::anyhow!("tree subtree snapshot is empty"))?;
@@ -6840,6 +6845,7 @@ mod tests {
 
     mod ai_tree_plan_undo;
     mod tree_create_undo;
+    mod tree_delete_redo;
 
     fn tree_create_payload(
         id: &str,

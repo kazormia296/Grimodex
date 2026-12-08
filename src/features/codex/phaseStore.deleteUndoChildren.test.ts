@@ -359,7 +359,7 @@ describe("段階の削除の取り消し：作り直しの直後の外の保存"
 
   // 読み戻しの後の順は直す前から拒まれる。前の順も同じ終わり方にそろう。
   it.each(["読み戻しの前", "読み戻しの後"] as const)(
-    "%s に外が保存した値は上書きせず、履歴を残して止まる",
+    "%s に外が保存した値は上書きせず、段を履歴から外す",
     async (timing) => {
       seedWithOverride();
       addSticky("note-1");
@@ -382,14 +382,14 @@ describe("段階の削除の取り消し：作り直しの直後の外の保存"
         listed: [],
         notified: 0,
         stickies: [],
-        past: 1,
+        past: 0,
         future: 0,
       };
 
       await history().undo();
       expect(state()).toEqual(stopped);
 
-      // もう一度の取り消しは、作り直しの段の衝突で同じ所に止まる。
+      // 外れた段はやり直せないので、もう一度押しても何も変わらない。
       await history().undo();
       expect(state()).toEqual(stopped);
     },
@@ -469,7 +469,7 @@ describe("段階の削除の取り消し：消えた欄の定義", () => {
 
       expect(db.overrides.get("phase-1")).toEqual([override("def-2", "外")]);
       expect(stickyIds()).toEqual([]);
-      expect(history().past).toHaveLength(1);
+      expect(history().past).toHaveLength(0);
     },
   );
 
@@ -495,7 +495,7 @@ describe("段階の削除の取り消し：消えた欄の定義", () => {
     expect(stickyIds()).toEqual([]);
   });
 
-  it("作り直しの直後に外が書いていたら、版の照合で今までどおり拒まれる", async () => {
+  it("作り直しの直後に外が書いていたら、版の照合で拒まれて段が外れる", async () => {
     seedWithOverrides();
     await usePhaseStore.getState().deletePhase("phase-1");
     const filter = vi.mocked(phaseApi.filterOverridesWithDefinition);
@@ -509,7 +509,7 @@ describe("段階の削除の取り消し：消えた欄の定義", () => {
 
     expect(restoredValues()).toBeUndefined();
     expect(stickyIds()).toEqual([]);
-    expect(history().past).toHaveLength(1);
+    expect(history().past).toHaveLength(0);
   });
 });
 

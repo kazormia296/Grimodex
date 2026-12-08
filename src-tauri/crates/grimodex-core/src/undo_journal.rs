@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::snapshots::{
@@ -92,6 +94,147 @@ pub fn load_undo_journal(
     .map_err(Into::into)
 }
 
+pub type CodexTagLinks = BTreeMap<String, String>;
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct CodexTagDelta {
+    added: CodexTagLinks,
+    removed: CodexTagLinks,
+}
+
+pub fn codex_tag_links(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+) -> anyhow::Result<CodexTagLinks> {
+    let mut stmt = conn.prepare(
+        "SELECT tag.id, tag.name FROM codex_entry_tags link
+         JOIN codex_tags tag ON tag.id = link.tag_id
+         WHERE link.entry_id = ?1 AND tag.project_id = ?2",
+    )?;
+    let links = stmt
+        .query_map(params![entry_id, project_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(links)
+}
+
+pub fn with_codex_tag_delta(
+    conn: &Connection,
+    project_id: &str,
+    entry_id: &str,
+    snapshot: String,
+    before: Option<CodexTagLinks>,
+) -> anyhow::Result<String> {
+    let Some(before) = before else {
+        return Ok(snapshot);
+    };
+    let after = codex_tag_links(conn, project_id, entry_id)?;
+    let added = after.iter().filter(|(id, _)| !before.contains_key(*id));
+    let removed = before.iter().filter(|(id, _)| !after.contains_key(*id));
+    let delta = CodexTagDelta {
+        added: added.map(|(id, name)| (id.clone(), name.clone())).collect(),
+        removed: removed
+            .map(|(id, name)| (id.clone(), name.clone()))
+            .collect(),
+    };
+    if delta.added.is_empty() && delta.removed.is_empty() {
+        return Ok(snapshot);
+    }
+    let mut snapshot: serde_json::Value = serde_json::from_str(&snapshot)?;
+    snapshot["codexTagDelta"] = serde_json::to_value(delta)?;
+    Ok(snapshot.to_string())
+}
+
+/// 関連表を持たない項目で、控え（tags_cache）だけを書き換えた更新を戻す・やり直す。
+/// 控えが履歴の書いた値のままの時だけ変えるので、後の変更は残る。
+fn replay_codex_tags_cache_in_tx(
+    conn: &Connection,
+    row: &UndoJournalRow,
+    after: &serde_json::Value,
+    redo: bool,
+) -> anyhow::Result<()> {
+    let (true, Some(before)) = (row.op_kind == "update", row.before_json.as_deref()) else {
+        return Ok(());
+    };
+    let before: serde_json::Value = serde_json::from_str(before)?;
+    let (before, after) = (before["tagsCache"].as_str(), after["tagsCache"].as_str());
+    if before == after {
+        return Ok(());
+    }
+    let (from, to) = if redo {
+        (before, after)
+    } else {
+        (after, before)
+    };
+    conn.execute(
+        "UPDATE codex_entries SET tags_cache = ?1
+          WHERE id = ?2 AND project_id = ?3 AND tags_cache IS ?4
+            AND NOT EXISTS (SELECT 1 FROM codex_entry_tags WHERE entry_id = ?2)",
+        params![to, row.entity_id, row.project_id, from],
+    )?;
+    Ok(())
+}
+
+pub fn replay_codex_tag_delta_in_tx(
+    conn: &Connection,
+    row: &UndoJournalRow,
+    redo: bool,
+) -> anyhow::Result<bool> {
+    let Some(raw) = row.after_json.as_deref() else {
+        return Ok(false);
+    };
+    let mut snapshot: serde_json::Value = serde_json::from_str(raw)?;
+    let Some(delta) = snapshot
+        .get("codexReplayTagDelta")
+        .or_else(|| snapshot.get("codexTagDelta"))
+    else {
+        replay_codex_tags_cache_in_tx(conn, row, &snapshot, redo)?;
+        return Ok(false);
+    };
+    let mut delta: CodexTagDelta = serde_json::from_value(delta.clone())?;
+    let original_count = delta.added.len() + delta.removed.len();
+    if row.op_kind == "create" && !redo {
+        // The FK cascade removes the entry's links. Save which initial links still exist.
+        let live = codex_tag_links(conn, &row.project_id, &row.entity_id)?;
+        delta.added.retain(|id, _| live.contains_key(id));
+    } else {
+        let (add, remove) = if redo {
+            (&mut delta.added, &mut delta.removed)
+        } else {
+            (&mut delta.removed, &mut delta.added)
+        };
+        for (tags, sql) in [
+            (
+                remove,
+                "DELETE FROM codex_entry_tags WHERE entry_id = ?1 AND tag_id IN
+                      (SELECT id FROM codex_tags WHERE id = ?2 AND project_id = ?3)",
+            ),
+            (
+                add,
+                "INSERT OR IGNORE INTO codex_entry_tags (entry_id, tag_id)
+                   SELECT ?1, id FROM codex_tags WHERE id = ?2 AND project_id = ?3",
+            ),
+        ] {
+            // Reverse only changes actually made, so a later author edit survives both directions.
+            for (id, name) in std::mem::take(tags) {
+                if conn.execute(sql, params![row.entity_id, id, row.project_id])? != 0 {
+                    tags.insert(id, name);
+                }
+            }
+        }
+    }
+    if delta.added.len() + delta.removed.len() != original_count {
+        snapshot["codexReplayTagDelta"] = serde_json::to_value(delta)?;
+        conn.execute(
+            "UPDATE undo_journal SET after_json = ?1 WHERE id = ?2 AND project_id = ?3",
+            params![snapshot.to_string(), row.id, row.project_id],
+        )?;
+    }
+    Ok(true)
+}
+
 fn restore_codex_entry_fields(
     conn: &Connection,
     snap: &serde_json::Value,
@@ -116,7 +259,6 @@ fn restore_codex_entry_fields(
     let readings = snap["readings"].as_str();
     let parent_id = snap["parentId"].as_str();
     let icon = snap["icon"].as_str();
-    let tags_cache = snap["tagsCache"].as_str();
     let context_mode = snap["contextMode"].as_str().unwrap_or("mentioned");
     let children_budget = snap["childrenBudget"].as_str().unwrap_or("compact");
     let notes = snap["notes"].as_str();
@@ -135,10 +277,9 @@ fn restore_codex_entry_fields(
     let updated = conn.execute(
         "UPDATE codex_entries SET type = COALESCE(?1, type), name = ?2,
          summary = ?3, content = ?4, aliases = ?5, excluded_aliases = ?6,
-         readings = ?7, parent_id = ?8, icon = ?9, tags_cache = ?10,
-         context_mode = ?11, children_budget = ?12, notes = ?13,
-         version = ?14, updated_at = datetime('now')
-         WHERE id = ?15 AND project_id = ?16 AND version = ?17",
+         readings = ?7, parent_id = ?8, icon = ?9, context_mode = ?10,
+         children_budget = ?11, notes = ?12, version = ?13, updated_at = datetime('now')
+         WHERE id = ?14 AND project_id = ?15 AND version = ?16",
         params![
             entry_type,
             name,
@@ -149,7 +290,6 @@ fn restore_codex_entry_fields(
             readings,
             parent_id,
             icon,
-            tags_cache,
             context_mode,
             children_budget,
             notes,
