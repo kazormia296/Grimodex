@@ -168,7 +168,10 @@ async function buildBodyCursor(
     while (end < events.length && events[end].sequence <= anchor) end += 1;
     const interval = events.slice(start, end);
     const checked = replayEditorSteps(schema, doc, interval);
-    if (checked.failedAt === undefined && matchesSavedBody(checked.doc, saved)) {
+    if (
+      checked.failedAt === undefined &&
+      matchesSavedBody(checked.doc, saved)
+    ) {
       for (const event of interval) replay.push(event);
     } else {
       // A project restore's anchor may be outside the scene's timeline.

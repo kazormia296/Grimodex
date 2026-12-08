@@ -342,7 +342,9 @@ describe("createReplayCursor", () => {
       expect(cursor.doc.textContent).toBe(keepLastDocOnFailure ? "xy" : "xyz");
       expect(cursor.appliedSteps).toBe(keepLastDocOnFailure ? 1 : 2);
       expect(cursor.focusPos).toBe(keepLastDocOnFailure ? 3 : 4);
-      expect(cursor.failure?.failedAt).toBe(keepLastDocOnFailure ? undefined : 2);
+      expect(cursor.failure?.failedAt).toBe(
+        keepLastDocOnFailure ? undefined : 2,
+      );
       editor.destroy();
     },
   );
