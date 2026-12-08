@@ -56,7 +56,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
         },
         entityCard: {
           ruleChangedCandidates:
-            "覚えた規則で候補が変わりました。この提案は 1 件ずつ確認してください。",
+            "覚えた規則で候補が変わったため、この提案は 1 件ずつ確認してください。",
         },
       },
       rememberRule: {

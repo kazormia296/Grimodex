@@ -5,7 +5,7 @@ import { CodexEntityProposalCard } from "./CodexEntityProposalCard";
 import type { CodexEntityReviewProposal } from "./codexStructureExtractionStore";
 
 const NOTE =
-  "覚えた規則で候補が変わりました。この提案は 1 件ずつ確認してください。";
+  "覚えた規則で候補が変わったため、この提案は 1 件ずつ確認してください。";
 
 function proposal(overrides: Record<string, unknown> = {}) {
   return {
