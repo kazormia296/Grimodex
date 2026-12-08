@@ -27,10 +27,15 @@ function supportsNativeMatcher(): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// Entry hash for change detection (skip rebuild when entries unchanged)
+// 項目の組と、native の照合器の鍵
 // ---------------------------------------------------------------------------
 
-let lastEntriesHash = "";
+// native は項目の組ごとに照合器を持ち、照合は鍵で指名する。ここは「組 → 鍵」の覚え。
+// 約束ごと覚えるので、作り直しの途中の呼び手は同じ約束を待つ。失敗した約束は捨てる。
+// native から無くなった鍵（作業場の開き直し、追い出し）は、照合の拒否で分かる。
+const MAX_REMEMBERED_SETS = 16;
+const MATCH_ATTEMPTS = 3;
+const matcherKeys = new Map<string, Promise<string>>();
 let pendingEntries: CodexMatchTarget[] | null = null;
 let pendingFlush: Promise<void> | null = null;
 
@@ -47,14 +52,12 @@ function hashEntries(entries: CodexMatchTarget[]): string {
 // Public API
 // ---------------------------------------------------------------------------
 
-async function invokeRebuildMatcher(
-  entries: CodexMatchTarget[],
-): Promise<void> {
-  const hash = hashEntries(entries);
-  if (hash === lastEntriesHash) return;
-  lastEntriesHash = hash;
+function forgetMatcherKey(hash: string, key: Promise<string>): void {
+  if (matcherKeys.get(hash) === key) matcherKeys.delete(hash);
+}
 
-  const rustEntries = entries.map((e) => ({
+function toRustEntries(entries: CodexMatchTarget[]) {
+  return entries.map((e) => ({
     id: e.id,
     name: e.name,
     entryType: e.type,
@@ -69,8 +72,31 @@ async function invokeRebuildMatcher(
         ? (JSON.parse(e.excludedAliases as string) as string[])
         : [],
   }));
+}
 
-  await invoke<void>("codex_rebuild_matcher", { entries: rustEntries });
+/** この組の照合器の鍵。覚えが無ければ、native に組み立てを頼む。 */
+function matcherKeyFor(entries: CodexMatchTarget[]): {
+  hash: string;
+  key: Promise<string>;
+} {
+  const hash = hashEntries(entries);
+  const remembered = matcherKeys.get(hash);
+  if (remembered) return { hash, key: remembered };
+  const key = invoke<string>("codex_rebuild_matcher", {
+    entries: toRustEntries(entries),
+  });
+  matcherKeys.set(hash, key);
+  if (matcherKeys.size > MAX_REMEMBERED_SETS) {
+    matcherKeys.delete(matcherKeys.keys().next().value!);
+  }
+  void key.catch(() => forgetMatcherKey(hash, key));
+  return { hash, key };
+}
+
+async function invokeRebuildMatcher(
+  entries: CodexMatchTarget[],
+): Promise<void> {
+  await matcherKeyFor(entries).key;
 }
 
 async function flushPendingRebuild(): Promise<void> {
@@ -81,8 +107,8 @@ async function flushPendingRebuild(): Promise<void> {
 }
 
 /**
- * Rebuild the Rust-side Aho-Corasick matcher with the given entries.
- * Skips the IPC call when entries are unchanged.
+ * Build the Rust-side Aho-Corasick matcher for the given entries.
+ * Skips the IPC call when this entry set already has a key.
  * Falls back to a no-op when no native matcher is available (browser / test env).
  */
 export async function rebuildMatcher(
@@ -106,8 +132,12 @@ export async function rebuildMatcher(
 }
 
 /**
- * Match `text` against the current Rust matcher.
+ * Match `text` against the Rust matcher built for exactly these `entries`.
  * Falls back to the JS `createCodexMatcher` when no native matcher is available.
+ *
+ * Throws when the native side still has no matcher for this set after
+ * rebuilding. An empty result would read as "nothing is mentioned" and make the
+ * scene scan delete its links.
  */
 export async function matchText(
   text: string,
@@ -118,10 +148,17 @@ export async function matchText(
     const matcher = createCodexMatcher(entries);
     return matcher(text).filter((m) => !excludeEntryIds.includes(m.entryId));
   }
-  return invoke<CodexMatch[]>("codex_match_text", {
-    text,
-    excludeEntryIds,
-  });
+  for (let attempt = 0; attempt < MATCH_ATTEMPTS; attempt++) {
+    const { hash, key } = matcherKeyFor(entries);
+    const matches = await invoke<CodexMatch[] | null>("codex_match_text", {
+      text,
+      excludeEntryIds,
+      matcherKey: await key,
+    });
+    if (matches !== null) return matches;
+    forgetMatcherKey(hash, key);
+  }
+  throw new Error("Codex matcher is unavailable for the requested entries");
 }
 
 /**

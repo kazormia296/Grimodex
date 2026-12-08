@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { CodexMatchTarget } from "./codexMatcher";
 
 // ---------------------------------------------------------------------------
@@ -100,5 +100,121 @@ describe("findMentionedEntriesAsync (non-Tauri fallback)", () => {
     );
     expect(mentioned).toHaveLength(1);
     expect(mentioned[0].id).toBe("c3");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Native path: the matcher is named by a key
+// ---------------------------------------------------------------------------
+
+describe("native matcher keys", () => {
+  /** A stand-in for the native cache: one matcher per distinct entry set. */
+  function fakeNative() {
+    const sets = new Map<string, { key: string; ids: string[] }>();
+    const live = new Set<string>();
+    let serial = 0;
+    const calls: string[] = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      calls.push(command);
+      if (command === "codex_rebuild_matcher") {
+        const entries = args!.entries as { id: string }[];
+        const fingerprint = JSON.stringify(entries);
+        let slot = sets.get(fingerprint);
+        if (!slot || !live.has(slot.key)) {
+          slot = { key: `m${++serial}`, ids: entries.map((e) => e.id) };
+          sets.set(fingerprint, slot);
+          live.add(slot.key);
+        }
+        return slot.key;
+      }
+      const key = args!.matcherKey as string;
+      if (!live.has(key)) return null;
+      const slot = [...sets.values()].find((s) => s.key === key)!;
+      return slot.ids.map((entryId) => ({ entryId, from: 0, to: 1 }));
+    });
+    return {
+      calls,
+      /** What opening a workspace does to the native cache. */
+      reset: () => live.clear(),
+      rebuilds: () => calls.filter((c) => c === "codex_rebuild_matcher").length,
+    };
+  }
+
+  const entry = (id: string): CodexMatchTarget => ({
+    id,
+    name: id,
+    type: "character",
+  });
+  const ids = (matches: { entryId: string }[]) => matches.map((m) => m.entryId);
+
+  async function load() {
+    vi.resetModules();
+    const shell = await import("@/lib/shell");
+    vi.mocked(shell.isElectron).mockReturnValue(true);
+    return import("./rustMatcher");
+  }
+
+  afterEach(async () => {
+    const shell = await import("@/lib/shell");
+    vi.mocked(shell.isElectron).mockReturnValue(false);
+    vi.mocked(invoke).mockResolvedValue(undefined);
+  });
+
+  it("matches each request against its own set, rebuilding each set once", async () => {
+    const native = fakeNative();
+    const { matchText: match } = await load();
+    const all = [entry("a"), entry("hidden")];
+    const part = [entry("a")];
+
+    const results = await Promise.all([
+      match("t", all),
+      match("t", part),
+      match("t", all),
+      match("t", part),
+    ]);
+
+    expect(results.map(ids)).toEqual([
+      ["a", "hidden"],
+      ["a"],
+      ["a", "hidden"],
+      ["a"],
+    ]);
+    expect(native.rebuilds()).toBe(2);
+  });
+
+  it("rebuilds and retries after the native side dropped the matcher", async () => {
+    const native = fakeNative();
+    const { matchText: match } = await load();
+    await match("t", [entry("a")]);
+    native.reset();
+
+    expect(ids(await match("t", [entry("a")]))).toEqual(["a"]);
+    expect(native.rebuilds()).toBe(2);
+  });
+
+  it("throws instead of reporting no mentions when no matcher can be had", async () => {
+    const calls: string[] = [];
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      calls.push(command);
+      return command === "codex_rebuild_matcher" ? "gone" : null;
+    });
+    const { findMentionedEntriesAsync: find } = await load();
+
+    await expect(find("t", [entry("a")])).rejects.toThrow("unavailable");
+    expect(calls.filter((c) => c === "codex_match_text")).toHaveLength(3);
+  });
+
+  it("does not remember a rebuild that failed", async () => {
+    let attempts = 0;
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command !== "codex_rebuild_matcher") return [];
+      if (++attempts === 1) throw new Error("boom");
+      return "m1";
+    });
+    const { matchText: match } = await load();
+
+    await expect(match("t", [entry("a")])).rejects.toThrow("boom");
+    await expect(match("t", [entry("a")])).resolves.toEqual([]);
+    expect(attempts).toBe(2);
   });
 });
