@@ -188,6 +188,23 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     ]);
   });
 
+  it("自分の直前の保存が届いた後の打ち直しは、今の版で書く", async () => {
+    const { view, input } = await typeInPhaseA("一");
+    input.blur();
+    input.focus();
+    fireEvent.change(input, { target: { value: "二" } });
+    const advanced = { ...phaseA, version: 4 };
+    phases.current = [advanced, phaseB];
+    overrides.current = {
+      ...overrides.current,
+      "phase-a": [override("phase-a", "一")],
+    };
+    view.rerender(<DetailsSection entry={entry} activePhase={advanced} />);
+    toPhaseB(view);
+    await waitFor(() => expect(shown()).toBe("乙"));
+    expect(writes()[1]).toEqual(["phase-a", "def-1", "二", { baseVersion: 4 }]);
+  });
+
   it("空の上書きが外で消されていたら、前の版のままで書く（作り直さない）", async () => {
     overrides.current = { "phase-a": [override("phase-a", "")] };
     const { view } = await typeInPhaseA();

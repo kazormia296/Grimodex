@@ -80,7 +80,7 @@ export function HeroReading({
         data-testid="codex-hero-reading-input"
         value={draft}
         onChange={(event) => {
-          editingRef.current = true;
+          editingRef.current = event.currentTarget.value !== representative;
           setDraft(event.currentTarget.value);
         }}
         onBlur={() => {

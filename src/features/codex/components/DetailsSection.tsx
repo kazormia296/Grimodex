@@ -341,6 +341,7 @@ function OverrideTextInput({
   const ref = useRef<HTMLInputElement>(null);
   const typedRef = useRef(false);
   const sentRef = useRef<string | null>(null);
+  const lastSentRef = useRef<string | null>(null);
   // 欄が外れた後は、最後の描画の値と書き先（その段階）を使う。
   const latestRef = useRef({ value, onCommit });
   useLayoutEffect(() => {
@@ -357,7 +358,11 @@ function OverrideTextInput({
       if (input.value === latest.value || input.value === sentRef.current)
         return;
       const start = startRef.current;
-      const from = start && start.value !== latest.value ? start : latest;
+      const outside =
+        start &&
+        start.value !== latest.value &&
+        latest.value !== lastSentRef.current;
+      const from = outside ? start : latest;
       from.onCommit(input.value, from.value);
     };
   }, []);
@@ -385,6 +390,7 @@ function OverrideTextInput({
       onBlur={(e) => {
         if (typedRef.current && e.target.value !== value) {
           sentRef.current = e.target.value;
+          lastSentRef.current = e.target.value;
           onCommit(e.target.value);
         }
         startRef.current = null;

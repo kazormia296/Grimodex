@@ -163,4 +163,25 @@ describe("HeroReading", () => {
     fireEvent.blur(input);
     expect(onCommit).toHaveBeenCalledWith("しんめい");
   });
+
+  it("元の読みに戻した欄は編集中にせず、改名が届いても旧名の読みを保存しない", () => {
+    const onCommit = vi.fn();
+    const view = (name: string) => (
+      <HeroReading
+        name={name}
+        readings={{ 旧名: ["きゅうめい"] }}
+        enabled
+        onCommit={onCommit}
+        onOpen={vi.fn()}
+      />
+    );
+    const { rerender } = render(view("旧名"));
+    const input = screen.getByTestId("codex-hero-reading-input");
+    fireEvent.change(input, { target: { value: "きゅうめ" } });
+    fireEvent.change(input, { target: { value: "きゅうめい" } });
+    rerender(view("新名"));
+    fireEvent.blur(input);
+    expect(input).toHaveValue("");
+    expect(onCommit).not.toHaveBeenCalled();
+  });
 });
