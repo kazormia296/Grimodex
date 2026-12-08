@@ -325,3 +325,42 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 - 承認の経路（router と台帳）を通した、出来事の道具の往復の試験はまだ無い。実 Native の spec は、reader の値と、同じ形の入力で writer を直接呼んだ後の行の一致を固定する。
 - 名前の対応は id から名前の 1 つの表なので、Codex と場面が同じ id だと名前が入れ替わる。id は UUID（reader の他の道具と同じ性質）。
 - 書込みの `requestId` は道具名・作品・呼び出し ID の hash なので、別の応答が同じ呼び出し ID を使うと、違う内容の作成は書込みで断られる（承認の有無に関係なく前からある性質。コードの読み、未再現）。読みの口は再送の判定をしない。
+
+## 13. 段 8：待ちの結び直しとカードの作り直し（A3 ④ の DR 第 6 節の実装。2026-12-08）
+
+担当の技術判断。利用者の回答ではない。新しい送信先・保存範囲・閾値・Native の口は足さない。旗は閉じたままで、呼び手は A3 の 7b の後に足す。
+
+**口（`electron/main/agentApprovalResume.ts`）**
+
+- 入力 `{ senderId, projectId, operationId, runId, interaction: PendingApproval, ledgerEntry: AgentRunLedgerEntry }`。返り値 `opened`（期限）／`superseded`／`unavailable`。
+- executionId・toolCallId・道具名・引数は `ledgerEntry` から取る。`interaction` の値と合わなければ `unavailable`。
+- `canonical_args` から digest を再計算し、台帳と Interaction の両方と合わなければ `unavailable`。保護の道具でない、台帳が実行済み・許可を発行済み・使用済み、対象が読めない、カードが作れない、方針が拒む時も `unavailable`。
+- 対象が読めて、保存した `target_basis` と合わない時だけ `superseded`。`invalidate_approval` は呼ばない（呼び手が呼ぶ）。
+- `open_approval` を呼ばず、既存の Interaction ID と版を待ちに登録して、30 分を始め直す。
+- Run の handle（`resolveRun`）は、**結び直す時に 1 回だけ取り、待ちと一緒に持つ。回答の時に取り直さない**（Mastra の条件、12-08）。Run の版は、その handle の `transact` が渡す値を使う。handle は取った時の claim の世代に結び付き、adopt し直した後は `transact` が失敗するので、前の claim のカードの回答は通らない。取り直すと、新しい版で通ってしまう。
+- 台帳の executionId → 採用した Run の対応の登録は、A3 が 7b に足す（Mastra、12-08）。それまで `resolveRun` は `unrecorded` で、口は `unavailable`。`superseded` の時の `invalidate_approval` は、呼び手が claim の返り値の版で呼ぶ。
+- 口の中では、記録器の Run の待ち行列に何も積まない（`resolveRun` と対象の読みだけ）。
+- 画面は変えない。画面の loop は通常どおり `begin(executionId, toolCallId)` を呼ぶ。結び直していない道具の `begin` は `unavailable`。
+- 例外とログに `target_basis` の値と引数の本文を入れない。
+
+**持ち主と寿命（新しい状態は「`begin` の前から開いている待ち」）**
+
+持ち主：回答待ちとタイマーは交換（1 窓・1 作品・1 回）、`interactionId` → 交換は対応表、`(senderId, executionId, toolCallId)` → 待ちの結果は `agentApprovalRuns`。`begin` が結果を受け取れるのは 1 回だけ。
+
+| 出来事                                             | 待ちとタイマー                     | 預かり                                              | Interaction                | Run                                      |
+| -------------------------------------------------- | ---------------------------------- | --------------------------------------------------- | -------------------------- | ---------------------------------------- |
+| 回答（承認・却下）                                 | 決着、タイマーを消す               | `begin` が受け取って消える                          | resolved                   | running に戻る                           |
+| `begin` の前に回答（`get` で先にカードが出た場合） | 同上                               | 結果を持って `begin` を待つ                         | resolved                   | running                                  |
+| 30 分（`begin` の有無によらない）                  | timeout                            | `begin` が来れば timeout を返す。回が閉じれば消える | pending のまま             | 中断（approval_timeout）                 |
+| 回答の時に対象が変わっていた                       | 決着 superseded                    | 同上                                                | superseded（交換が閉じる） | running                                  |
+| 登録の途中の失敗                                   | 作ったものをすべて片づける         | 残さない                                            | pending のまま             | `unavailable` を返し、呼び手が中断へ戻す |
+| Stop                                               | aborted                            | 消える                                              | 記録器の停止の扱い         | 記録器の停止の扱い                       |
+| profile の切替・workspace の切替・quit             | aborted（`closeAll`）              | 消える                                              | pending のまま             | 記録器が中断する                         |
+| 窓の破棄・再読込                                   | aborted（`closeSender`）           | 消える                                              | pending のまま             | 記録器の扱い                             |
+| 回の終了・中断の通知                               | aborted（`close`）                 | 消える                                              | 変えない                   | 変えない                                 |
+| 同じ鍵の二重の結び直し                             | 先の待ちを残し、後は `unavailable` | 増やさない                                          | 変えない                   | 変えない                                 |
+
+**残る制限**
+
+- 回答は `interactionId` で今の待ちを引くので、中断の前に押した回答の内部通信が、再開して結び直した後に届くと、新しい待ちに当たる。画面は待ちが終わるとカードを外すので、起きるのは通信が中断と再開をまたぐ場合だけ。表示ごとの ID は足さない（画面と内部通信の形を変えないため）。
+- `set_event_participants` の照合は、まだ event の版だけで、12.3 の参加者の hash が未接続。承認の旗を開ける前の必須。
