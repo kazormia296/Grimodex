@@ -1,6 +1,8 @@
-import type { LegacyRunRecording } from "./ipc.js";
+import type {
+  AgentAuthorityCapabilityGrant,
+  LegacyRunRecording,
+} from "./ipc.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { getSchema } from "@tiptap/core";
 import { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -33,6 +35,7 @@ import {
   AGENT_APPROVAL_CAPABILITY_TTL_MS,
   createAgentApprovalExchange,
 } from "./agentApprovalExchange.js";
+import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import * as agentLedgerSettle from "./agentLedgerSettle.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
@@ -41,6 +44,7 @@ import type { AgentRunLifecycle } from "./agentRunLifecycleRoute.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { AgentRunResolver } from "./agentRunRecorderPort.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
+import type { AgentWireResponse } from "./mastra/agentWire.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<
@@ -226,9 +230,12 @@ async function issueAgentCapability(
       >;
     }
   ).agentAuthorityCapabilities?.["call-1"];
-  const requestId = `agent-tool:${createHash("sha256")
-    .update(`${toolName}\0p1\0call-1`)
-    .digest("hex")}`;
+  const requestId = agentAuthorityRequestId({
+    toolName,
+    projectId: "p1",
+    executionId,
+    toolCallId: "call-1",
+  });
   return { ...grant, requestId };
 }
 
@@ -285,7 +292,12 @@ function prepareApprovalCapability(
   prepared.activate();
   return {
     ...prepared.grant,
-    requestId: agentAuthorityRequestId(toolName, "p1", "call-1"),
+    requestId: agentAuthorityRequestId({
+      toolName,
+      projectId: "p1",
+      executionId: prepared.grant.executionId,
+      toolCallId: "call-1",
+    }),
   };
 }
 
@@ -481,7 +493,11 @@ describe("legacy の台帳更新", () => {
       return (
         grant && {
           ...grant,
-          requestId: agentAuthorityRequestId(toolName, "p1", key.toolCallId),
+          requestId: agentAuthorityRequestId({
+            toolName,
+            projectId: "p1",
+            ...key,
+          }),
         }
       );
     };
@@ -1787,6 +1803,165 @@ describe("Agent approval capability exchange helpers", () => {
     );
   });
 
+  it("scopes a reused toolCallId to its response and keeps the key on approval reissue", async () => {
+    const projectId = "project-1";
+    const toolName = "update_codex_entry";
+    const toolCallId = "call_0";
+    const sender = { id: 719, isDestroyed: () => false };
+    const modelInput = { id: "entry-1", summary: "Updated" };
+    const chatMessageId = "assistant-1";
+    const backend = {
+      dbExecute: vi.fn(async (sql: string) =>
+        sql.includes("FROM codex_entries")
+          ? nativeDbReadResult([
+              {
+                id: modelInput.id,
+                version: 4,
+                name: "Entry",
+                summary: "Previous",
+                content: "{}",
+                aliases: "[]",
+              },
+            ])
+          : policyRow(true, true),
+      ),
+    };
+    const response = {
+      blocks: [
+        { type: "tool_use", id: toolCallId, name: toolName, input: modelInput },
+      ],
+    };
+    const consume = (grant: AgentAuthorityCapabilityGrant, requestId: string) =>
+      consumeAgentAuthorityCapability(
+        "agent_codex_update",
+        agentCapabilityPayload(
+          { ...grant, requestId },
+          {
+            projectId,
+            toolCallId,
+            entryId: modelInput.id,
+            summary: modelInput.summary,
+            baseVersion: 4,
+          },
+        ),
+        sender.id,
+      );
+    const firstExecutionId = "execution-1";
+    const requestIds: string[] = [];
+    for (const executionId of [firstExecutionId, "execution-2"]) {
+      const result = (await issueAgentAuthorityCapabilitiesForSender(
+        sender.id,
+        {
+          chatMessageId,
+          auditContext: { projectId, executionId, pathId: "chat_agent_main" },
+        },
+        response,
+        backend as unknown as NapiBackendLike,
+      )) as AgentWireResponse;
+      const grant = result.agentAuthorityCapabilities?.[toolCallId];
+      expect(grant).toMatchObject({ executionId });
+      if (!grant) throw new Error("Expected a response capability");
+      const requestId = agentAuthorityRequestId({
+        toolName,
+        projectId,
+        executionId,
+        toolCallId,
+      });
+      requestIds.push(requestId);
+      expect(consume(grant, requestId)).toMatchObject({
+        executionId,
+        requestId,
+      });
+    }
+    const originalRequestId =
+      "agent-tool:763406301eddfbfe121db81bb17b852e35295620f01e8d785c0e4a9c40c7fe40";
+    expect(requestIds[0]).toBe(originalRequestId);
+    expect(requestIds[1]).not.toBe(originalRequestId);
+
+    const port = new FakeAgentRunApprovalPort();
+    const runId = "run-reissue";
+    port.createRunningRun(runId);
+    const call = {
+      senderId: sender.id,
+      toolName,
+      projectId,
+      executionId: firstExecutionId,
+      toolCallId,
+      chatMessageId,
+      model: "gpt-test",
+      modelInput,
+    };
+    await port.appendToolCalls(runId, [
+      {
+        ...call,
+        name: toolName,
+        canonicalArgs: modelInput,
+        argsDigest: agentToolInputDigest(toolName, modelInput)!,
+        mainOwnedProvenanceId: "",
+        capabilityState: "not_issued",
+        executionState: "pending",
+      },
+    ]);
+    const onPending = vi.fn();
+    const exchange = createMainAgentApprovalExchange(
+      {
+        backend,
+        projectId,
+        sender,
+        identity: {
+          senderId: sender.id,
+          profileId: "profile",
+          callerId: "caller",
+          callerEpoch: 1,
+          workspaceId: "workspace",
+          sessionId: "session",
+        },
+        profile: {
+          isIssuedCallerIdentity: () => true,
+          restricted: false,
+          activating: false,
+          unavailable: false,
+        },
+      },
+      {
+        port,
+        onPending,
+        setTimer: () => () => {},
+        newId: () => "approval-reissue",
+      },
+    );
+    const approve = await exchange.observeResponse(call);
+    if (!approve) throw new Error("Expected an observed Codex target");
+    const controller = new AbortController();
+    const pending = approve(
+      {
+        runId,
+        transact: (op) => op(port.readRun(runId).version),
+      },
+      controller.signal,
+    );
+    try {
+      await vi.waitFor(() => expect(onPending).toHaveBeenCalledOnce());
+      expect(
+        exchange.resolve({
+          ...call,
+          interactionId: "approval-reissue",
+          decision: "approved",
+        }),
+      ).toBe("accepted");
+      const result = await pending;
+      if (result.kind !== "approved")
+        throw new Error(`Expected approval, got ${result.kind}`);
+      expect(consume(result.grant, originalRequestId)).toMatchObject({
+        executionId: firstExecutionId,
+        requestId: originalRequestId,
+      });
+    } finally {
+      controller.abort();
+      await pending;
+    }
+  });
+
   it("activates exchange capabilities only on demand and enforces their 60-second one-shot TTL", () => {
     vi.useFakeTimers();
     expect(AGENT_APPROVAL_CAPABILITY_TTL_MS).toBe(60_000);
@@ -1814,11 +1989,12 @@ describe("Agent approval capability exchange helpers", () => {
       if (!prepared) throw new Error("test capability was not prepared");
       const grant = {
         ...prepared.grant,
-        requestId: agentAuthorityRequestId(
-          "create_foreshadow",
-          "p1",
+        requestId: agentAuthorityRequestId({
+          toolName: "create_foreshadow",
+          projectId: "p1",
+          executionId: prepared.grant.executionId,
           toolCallId,
-        ),
+        }),
       };
       return {
         prepared,
@@ -2358,11 +2534,7 @@ describe("Agent approval capability exchange helpers", () => {
     const payload = agentCapabilityPayload(
       {
         ...result.grant,
-        requestId: agentAuthorityRequestId(
-          "update_codex_entry",
-          "p1",
-          "call-stop",
-        ),
+        requestId: agentAuthorityRequestId(request),
       },
       {
         toolCallId: "call-stop",
@@ -2459,11 +2631,7 @@ describe("Agent approval capability exchange helpers", () => {
         agentCapabilityPayload(
           {
             ...failedResult.grant,
-            requestId: agentAuthorityRequestId(
-              "update_codex_entry",
-              "p1",
-              "call-failed",
-            ),
+            requestId: agentAuthorityRequestId(failedRequest),
           },
           {
             toolCallId: "call-failed",
@@ -3321,7 +3489,12 @@ describe("registerIpcRouter fail-soft logging", () => {
         "agent_foreshadow_create",
         agentCapabilityPayload(grant, {
           projectId: "p",
-          requestId: agentAuthorityRequestId("create_foreshadow", "p", "w"),
+          requestId: agentAuthorityRequestId({
+            toolName: "create_foreshadow",
+            projectId: "p",
+            executionId: "execution",
+            toolCallId: "w",
+          }),
           toolCallId: "w",
           title: "clue",
         }),
@@ -3599,9 +3772,12 @@ describe("registerIpcRouter fail-soft logging", () => {
       "get",
     );
 
-    const requestId = `agent-tool:${createHash("sha256")
-      .update("create_foreshadow\0p1\0call-1")
-      .digest("hex")}`;
+    const requestId = agentAuthorityRequestId({
+      toolName: "create_foreshadow",
+      projectId: "p1",
+      executionId: "execution-1",
+      toolCallId: "call-1",
+    });
     const firstGrant = (
       envelope.value as {
         agentAuthorityCapabilities: Record<
