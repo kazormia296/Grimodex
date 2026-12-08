@@ -5098,6 +5098,79 @@ pub fn agent_propose_scene_body_impl(
     })
 }
 
+/// NOTE: 部分文字列 "not in proposed status" に JS 側
+/// (useAgentProseStaging の isRowNotProposedError と自動適用) が依存。
+/// 文言を変える場合は両方更新すること。
+const PROSE_STAGE_NOT_PROPOSED: &str = "staging entry is not in proposed status";
+
+/// Refuses unless `staging_id` is a `proposed` row of this project and scene.
+/// A missing row is refused with the same message: there is nothing left to
+/// apply either way.
+pub(crate) fn ensure_prose_stage_proposed_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+    staging_id: &str,
+) -> anyhow::Result<()> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT scene_id, status FROM prose_staging
+             WHERE id = ?1 AND project_id = ?2",
+            rusqlite::params![staging_id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((staged_scene_id, status)) if status == "proposed" => {
+            anyhow::ensure!(
+                staged_scene_id == scene_id,
+                "staging entry belongs to another scene"
+            );
+            Ok(())
+        }
+        _ => anyhow::bail!(PROSE_STAGE_NOT_PROPOSED),
+    }
+}
+
+/// Flips a `proposed` row to `accepted` and appends `prose.accept`, inside the
+/// caller's transaction.
+pub(crate) fn accept_prose_stage_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    session_id: &str,
+    scene_id: &str,
+    staging_id: &str,
+    event_uid: &str,
+) -> anyhow::Result<()> {
+    ensure_prose_stage_proposed_in_tx(conn, project_id, scene_id, staging_id)?;
+    conn.execute(
+        "UPDATE prose_staging SET status = 'accepted', updated_at = ?1
+         WHERE id = ?2 AND project_id = ?3",
+        rusqlite::params![chrono::Utc::now().to_rfc3339(), staging_id, project_id],
+    )?;
+    let change_payload = json!({
+        "stagingId": staging_id,
+        "sceneId": scene_id,
+    });
+    let canonical_event = AppendChangeEvent {
+        event_uid: event_uid.to_string(),
+        scene_id: Some(scene_id.to_string()),
+        domain: "prose".to_string(),
+        op_type: "prose.accept".to_string(),
+        entity_type: Some("prose_staging".to_string()),
+        entity_id: Some(staging_id.to_string()),
+        payload: change_payload.to_string(),
+        timestamp: chrono::Utc::now().timestamp_millis(),
+    };
+    append_change_events_in_tx(
+        conn,
+        project_id,
+        session_id,
+        std::slice::from_ref(&canonical_event),
+    )?;
+    Ok(())
+}
+
 pub fn agent_accept_prose_stage_impl(
     db: &Database,
     payload: AgentProseStageIdPayload,
@@ -5120,8 +5193,6 @@ pub fn agent_accept_prose_stage_impl(
         conflict_marker: "AGENT_PROSE_ACCEPT_IDEMPOTENCY_CONFLICT",
     };
     let event_uid = request_id.clone();
-    let timestamp = chrono::Utc::now().timestamp_millis();
-    let now = chrono::Utc::now().to_rfc3339();
 
     db.with_conn(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -5130,45 +5201,19 @@ pub fn agent_accept_prose_stage_impl(
             if let Some(existing) = load_idempotent_response(conn, &idempotency_request)? {
                 return serde_json::from_value(existing).map_err(Into::into);
             }
-            let (scene_id, status): (String, String) = conn.query_row(
-                "SELECT scene_id, status FROM prose_staging
+            let scene_id: String = conn.query_row(
+                "SELECT scene_id FROM prose_staging
                  WHERE id = ?1 AND project_id = ?2",
                 rusqlite::params![payload.staging_id, payload.project_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )?;
-
-            if status != "proposed" {
-                // NOTE: 部分文字列 "not in proposed status" に JS 側
-                // (useAgentProseStaging の isRowNotProposedError) が依存。
-                // 文言を変える場合は両方更新すること。
-                anyhow::bail!("staging entry is not in proposed status");
-            }
-
-            conn.execute(
-                "UPDATE prose_staging SET status = 'accepted', updated_at = ?1
-                 WHERE id = ?2 AND project_id = ?3",
-                rusqlite::params![now, payload.staging_id, payload.project_id],
-            )?;
-
-            let change_payload = json!({
-                "stagingId": payload.staging_id,
-                "sceneId": scene_id,
-            });
-            let canonical_event = AppendChangeEvent {
-                event_uid: event_uid.clone(),
-                scene_id: Some(scene_id.clone()),
-                domain: "prose".to_string(),
-                op_type: "prose.accept".to_string(),
-                entity_type: Some("prose_staging".to_string()),
-                entity_id: Some(payload.staging_id.clone()),
-                payload: change_payload.to_string(),
-                timestamp,
-            };
-            append_change_events_in_tx(
+            accept_prose_stage_in_tx(
                 conn,
                 &payload.project_id,
                 &payload.session_id,
-                std::slice::from_ref(&canonical_event),
+                &scene_id,
+                &payload.staging_id,
+                &event_uid,
             )?;
 
             let response = ProseStageResult {

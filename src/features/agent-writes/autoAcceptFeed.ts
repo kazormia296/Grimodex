@@ -4,6 +4,7 @@ import { autoApplyProseProposal } from "@/features/agent-writes/autoApplyProse";
 import {
   isAutoAcceptEnabled,
   isHeadlessAppliable,
+  setAutoApplyUnapplied,
 } from "@/features/agent-writes/autoAcceptGate";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
@@ -30,9 +31,11 @@ import {
 const inFlight = new Set<string>();
 
 /**
- * Apply one proposal. Returns true if the proposal was consumed (applied, or
- * already in flight) so the caller skips the human-review enqueue; false if it
- * should fall back to manual review (unsupported mode, file-backed, error).
+ * Apply one proposal. Returns true if the proposal was consumed (applied,
+ * finalized by someone else, or already in flight) so the caller skips the
+ * human-review enqueue; false if it should fall back to manual review
+ * (unsupported mode, file-backed, error). A row that was not applied stays
+ * `proposed` and is marked so that opening its scene shows the diff.
  */
 async function applyOne(
   proposal: PendingProseProposal,
@@ -42,9 +45,13 @@ async function applyOne(
   if (!isAuthoritative()) return false;
   if (inFlight.has(proposal.stagingId)) return true;
   inFlight.add(proposal.stagingId);
+  setAutoApplyUnapplied(proposal.stagingId, false);
   try {
     const outcome = await autoApplyProseProposal(proposal, isAuthoritative);
-    if (outcome.applied) return true;
+    if (outcome.applied || outcome.reason === "already-finalized") return true;
+    if (outcome.reason !== "authority-changed") {
+      setAutoApplyUnapplied(proposal.stagingId, true);
+    }
     debugLog.info(
       "autoAcceptProse",
       `skipped ${proposal.stagingId} (${outcome.reason})`,
@@ -52,6 +59,7 @@ async function applyOne(
     return false;
   } catch (e) {
     debugLog.error("autoAcceptProse", "auto-apply failed", errorDetail(e));
+    setAutoApplyUnapplied(proposal.stagingId, true);
     return false;
   } finally {
     inFlight.delete(proposal.stagingId);

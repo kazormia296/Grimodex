@@ -36,6 +36,7 @@ import {
   deriveSceneBodySnapshot,
 } from "./sceneBodySnapshot";
 import {
+  applyProseStageWithSceneBody,
   saveSceneBodyBundle,
   type SaveSceneBodyBundlePayload,
 } from "./sceneBodyBundleApi";
@@ -127,6 +128,11 @@ export interface PersistSceneBodyOptions {
    * 画面を持たない書き手は本文と同じ読みから取る（読み込んでいない場面の置き場は空）。
    */
   unplacedBeatsDoc: string;
+  /**
+   * この本文が当てた提案（`prose_staging`）の id。Electron の経路だけが見る。
+   * 渡すと、本文と提案の確定を同じ transaction で書く（`baseVersion` が要る）。
+   */
+  proseStagingId?: string;
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
@@ -481,13 +487,19 @@ export async function persistSceneBody(
             baseVersion: options.baseVersion,
           }),
         };
-        const bundledPreviews = options.sceneBodyBaseline
-          ? await saveSceneBodyBundleWithRetry(
-              payload,
-              options.sceneBodyBaseline,
-              workspaceIdentity,
-            )
-          : await saveSceneBodyBundle(payload);
+        const bundledPreviews =
+          options.proseStagingId !== undefined
+            ? await applyProseStageWithSceneBody(
+                options.proseStagingId,
+                payload,
+              )
+            : options.sceneBodyBaseline
+              ? await saveSceneBodyBundleWithRetry(
+                  payload,
+                  options.sceneBodyBaseline,
+                  workspaceIdentity,
+                )
+              : await saveSceneBodyBundle(payload);
         recordCounter(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,
