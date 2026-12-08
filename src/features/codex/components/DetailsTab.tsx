@@ -1087,6 +1087,9 @@ export function DetailsTab({
         {/* フェーズによるcontentOverrideがある場合は左ボーダーで強調 */}
         <div
           hidden={bodyHidden}
+          data-codex-phase-content={
+            isActivePhaseContentMode || isPreviewMode || undefined
+          }
           className={
             isActivePhaseContentMode || contentExternalContent != null
               ? "border-l-2 border-primary pl-2"

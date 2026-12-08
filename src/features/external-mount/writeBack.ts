@@ -2,6 +2,7 @@ import { updateNode } from "@/features/tree/api";
 import { parseSourceUri } from "./sourceUri";
 import { pmJsonToMarkdown } from "./markdownBridge";
 import * as mountApi from "./api";
+import { rememberDiskContent } from "./diskContentBaseline";
 import { useExternalRootStore } from "./externalRootStore";
 import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
 import {
@@ -93,7 +94,9 @@ async function flushWriteBack(
 
   const markdown = pmJsonToMarkdown(pmJson);
   useExternalRootStore.getState().mutePath(parsed.rootId, parsed.relPath);
+  rememberDiskContent(sceneId, sourceUri, markdown, true);
   await mountApi.writeExternalFile(parsed.rootId, parsed.relPath, markdown);
+  rememberDiskContent(sceneId, sourceUri, markdown);
   // persistSceneBody commits this exact snapshot to the DB before scheduling
   // OUT. Rewriting it after the slower disk await lets an old disk write land
   // after a newer editor save and roll the DB back. OUT therefore owns only

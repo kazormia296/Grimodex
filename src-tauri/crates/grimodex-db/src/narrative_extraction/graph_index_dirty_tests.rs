@@ -331,7 +331,7 @@ fn x15_a_save_that_changes_a_foreshadow_dirties_the_graph_index() -> Result<()> 
     payload.foreshadow_setups = vec![SceneForeshadowSetupInput {
         id: "x15-setup".into(),
         foreshadow_id: "x15-foreshadow".into(),
-        base_version: 0,
+        base_version: Some(0),
         from_pos: 1,
         to_pos: 3,
     }];
