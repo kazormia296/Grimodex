@@ -64,6 +64,28 @@ struct SceneSnapshot {
     content: String,
     version: i64,
     updated_at: String,
+    node_type: String,
+}
+
+impl SceneSnapshot {
+    /// Notes keep revisions under the `scene` entity type too, but their
+    /// ledger and Feed history are tree-node history, not Scene history.
+    fn is_note(&self) -> bool {
+        self.node_type == "note"
+    }
+}
+
+fn feed_snapshot(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    node_id: &str,
+    is_note: bool,
+) -> anyhow::Result<Value> {
+    if is_note {
+        crate::canonical_feed_snapshots::canonical_tree_node_snapshot(conn, project_id, node_id)
+    } else {
+        crate::canonical_feed_snapshots::canonical_scene_snapshot(conn, project_id, node_id)
+    }
 }
 
 fn require_non_empty(value: &str, field: &str) -> anyhow::Result<()> {
@@ -127,15 +149,16 @@ fn scene_snapshot(
     scene_id: &str,
 ) -> anyhow::Result<SceneSnapshot> {
     conn.query_row(
-        "SELECT content, version, updated_at
+        "SELECT content, version, updated_at, node_type
            FROM tree_nodes
-          WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
+          WHERE id = ?1 AND project_id = ?2 AND node_type IN ('scene', 'note')",
         params![scene_id, project_id],
         |row| {
             Ok(SceneSnapshot {
                 content: row.get(0)?,
                 version: row.get(1)?,
                 updated_at: row.get(2)?,
+                node_type: row.get(3)?,
             })
         },
     )
@@ -175,11 +198,9 @@ pub fn restore_scene_revision(
             }
 
             let before = scene_snapshot(conn, &payload.project_id, &payload.entity_id)?;
-            let before_feed = crate::canonical_feed_snapshots::canonical_scene_snapshot(
-                conn,
-                &payload.project_id,
-                &payload.entity_id,
-            )?;
+            let is_note = before.is_note();
+            let before_feed =
+                feed_snapshot(conn, &payload.project_id, &payload.entity_id, is_note)?;
             anyhow::ensure!(
                 before.version == payload.expected_version,
                 "REVISION_CONTENT_RESTORE_VERSION_MISMATCH: expected scene version {}, found {}",
@@ -251,7 +272,7 @@ pub fn restore_scene_revision(
                         version = version + 1,
                         updated_at = ?4
                   WHERE id = ?5 AND project_id = ?6
-                    AND node_type = 'scene' AND version = ?7",
+                    AND node_type = ?8 AND version = ?7",
                 params![
                     revision_content,
                     payload.char_count,
@@ -260,6 +281,7 @@ pub fn restore_scene_revision(
                     payload.entity_id,
                     payload.project_id,
                     payload.expected_version,
+                    before.node_type,
                 ],
             )?;
             anyhow::ensure!(
@@ -269,37 +291,42 @@ pub fn restore_scene_revision(
             // The restored body is a different body even when the bytes are
             // identical, so the Scene's declaration is cleared in this
             // transaction (CB-1) and announced with its own feed event.
-            let declaration_clear_events =
+            let declaration_clear_events = if is_note {
+                Vec::new()
+            } else {
                 crate::narrative_extraction::scene_body_declaration::clear_scene_body_declarations_in_tx(
                     conn,
                     &payload.project_id,
                     crate::narrative_extraction::scene_body_declaration::SceneBodyDeclarationClearScope::Scene(
                         &payload.entity_id,
                     ),
-                )?;
+                )?
+            };
             let after = scene_snapshot(conn, &payload.project_id, &payload.entity_id)?;
             // A body-version restore advances only the body Source token
             // (`version = version + 1`); the Scope generation is unchanged (X1-2).
 
-            crate::narrative_extraction::record_human_field_write(
-                conn,
-                &payload.project_id,
-                "scene",
-                &payload.entity_id,
-                &["/content"],
-                &after.updated_at,
-            )?;
-            let source_key = format!("project:scene:{}", payload.entity_id);
-            let source_token = format!("v{}@{}", after.version, after.updated_at);
-            crate::narrative_extraction::propagate_source_change_freshness_in_tx(
-                conn,
-                &payload.project_id,
-                "scene-body",
-                &source_key,
-                Some(&source_token),
-                &after.updated_at,
-                &payload.session_id,
-            )?;
+            if !is_note {
+                crate::narrative_extraction::record_human_field_write(
+                    conn,
+                    &payload.project_id,
+                    "scene",
+                    &payload.entity_id,
+                    &["/content"],
+                    &after.updated_at,
+                )?;
+                let source_key = format!("project:scene:{}", payload.entity_id);
+                let source_token = format!("v{}@{}", after.version, after.updated_at);
+                crate::narrative_extraction::propagate_source_change_freshness_in_tx(
+                    conn,
+                    &payload.project_id,
+                    "scene-body",
+                    &source_key,
+                    Some(&source_token),
+                    &after.updated_at,
+                    &payload.session_id,
+                )?;
+            }
 
             let change_event_uid = uuid::Uuid::new_v4().to_string();
             let canonical_payload = json!({
@@ -308,11 +335,45 @@ pub fn restore_scene_revision(
                 "safetyRevisionId": safety_revision_id,
                 "version": after.version,
             });
-            let after_feed = crate::canonical_feed_snapshots::canonical_scene_snapshot(
-                conn,
-                &payload.project_id,
-                &payload.entity_id,
-            )?;
+            let after_feed = feed_snapshot(conn, &payload.project_id, &payload.entity_id, is_note)?;
+            let changed_paths = vec![
+                "/charCount".to_string(),
+                "/content".to_string(),
+                "/placedBeatPreview".to_string(),
+            ];
+            let content_event = if is_note {
+                crate::domain_writes::tree_feed_event(
+                    &payload.entity_id,
+                    Some(&before_feed),
+                    Some(&after_feed),
+                    "content",
+                    "update",
+                    changed_paths,
+                    None,
+                )?
+            } else {
+                NarrativeChangeEventInput {
+                    object_key: narrative_object_key("scene", &payload.entity_id),
+                    change_kind: "content".to_string(),
+                    // A content restore replaces an existing canonical
+                    // state, so it carries both before and after digests;
+                    // the transaction origin remains `restore` to make
+                    // the operation explicit without violating the
+                    // create-like `restore` event contract.
+                    mutation_kind: "update".to_string(),
+                    before_version: Some(before.version),
+                    before_digest: Some(narrative_snapshot_digest(&before_feed)?),
+                    after_version: Some(after.version),
+                    after_digest: Some(narrative_snapshot_digest(&after_feed)?),
+                    changed_paths,
+                    // Revision restore has no persisted Canonical Text
+                    // position map at this boundary. Keep it as a full
+                    // content invalidation until a producer can attach
+                    // the versioned TextChangeImpact contract.
+                    text_impact: None,
+                    structural_impact: None,
+                }
+            };
             let append = append_canonical_and_narrative_change_in_tx(
                 conn,
                 &payload.project_id,
@@ -340,45 +401,23 @@ pub fn restore_scene_revision(
                     undo_journal_id: None,
                     application_ids: Vec::new(),
                     occurred_at: occurred_at.clone(),
-                    events: [NarrativeChangeEventInput {
-                        object_key: narrative_object_key("scene", &payload.entity_id),
-                        change_kind: "content".to_string(),
-                        // A content restore replaces an existing canonical
-                        // state, so it carries both before and after digests;
-                        // the transaction origin remains `restore` to make
-                        // the operation explicit without violating the
-                        // create-like `restore` event contract.
-                        mutation_kind: "update".to_string(),
-                        before_version: Some(before.version),
-                        before_digest: Some(narrative_snapshot_digest(&before_feed)?),
-                        after_version: Some(after.version),
-                        after_digest: Some(narrative_snapshot_digest(&after_feed)?),
-                        changed_paths: vec![
-                            "/charCount".to_string(),
-                            "/content".to_string(),
-                            "/placedBeatPreview".to_string(),
-                        ],
-                        // Revision restore has no persisted Canonical Text
-                        // position map at this boundary. Keep it as a full
-                        // content invalidation until a producer can attach
-                        // the versioned TextChangeImpact contract.
-                        text_impact: None,
-                        structural_impact: None,
-                    }]
+                    events: [content_event]
                     .into_iter()
                     .chain(declaration_clear_events)
                     .collect(),
                 },
             )?;
-            crate::timelapse::append_timelapse_body_snapshots_in_tx(
-                conn,
-                &payload.project_id,
-                append.canonical.tail_sequence,
-                timestamp,
-                &[crate::timelapse::TimelapseBodySnapshotTarget::scene(
-                    payload.entity_id.clone(),
-                )],
-            )?;
+            if !is_note {
+                crate::timelapse::append_timelapse_body_snapshots_in_tx(
+                    conn,
+                    &payload.project_id,
+                    append.canonical.tail_sequence,
+                    timestamp,
+                    &[crate::timelapse::TimelapseBodySnapshotTarget::scene(
+                        payload.entity_id.clone(),
+                    )],
+                )?;
+            }
 
             let response = RestoreSceneRevisionResult {
                 scene_id: payload.entity_id.clone(),
@@ -412,6 +451,10 @@ pub fn restore_scene_revision(
         }
     })
 }
+
+#[cfg(test)]
+#[path = "revision_restore/note_restore_tests.rs"]
+mod note_restore_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

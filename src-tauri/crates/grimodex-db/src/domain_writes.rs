@@ -3930,6 +3930,9 @@ pub fn tree_node_delete(db: &Database, payload: TreeNodeDeletePayload) -> anyhow
     tree_node_delete_with_authority(db, payload, None)
 }
 
+#[path = "tree_create_undo_guard.rs"]
+mod tree_create_undo_guard;
+
 pub fn tree_node_delete_with_authority(
     db: &Database,
     payload: TreeNodeDeletePayload,
@@ -4000,7 +4003,12 @@ pub fn tree_node_delete_with_authority(
             &payload.node_id,
             "delete",
         )?;
-        let before_nodes = select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?;
+        let before_nodes = if payload.origin == NarrativeChangeOrigin::Undo {
+            // The creation undo guard refuses any child, so only the root can be deleted.
+            vec![tree_create_undo_guard::read_undoable_node(&tx, &payload)?]
+        } else {
+            select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?
+        };
         let before = before_nodes
             .first()
             .ok_or_else(|| anyhow::anyhow!("tree subtree snapshot is empty"))?;
@@ -6831,6 +6839,7 @@ mod tests {
     use super::*;
 
     mod ai_tree_plan_undo;
+    mod tree_create_undo;
 
     fn tree_create_payload(
         id: &str,

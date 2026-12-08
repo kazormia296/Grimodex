@@ -71,6 +71,12 @@ import {
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { publishSceneAuthorityCommit } from "@/application/tree/sceneAuthorityRegistry";
 import { tryAcquireTreeTopologyMutationLease } from "@/application/tree/treeTopologyMutationRegistry";
+import {
+  flushAutoSavesForEntity,
+  hasPendingOrFailedAutoSaveForEntity,
+} from "@/hooks/useAutoSave";
+import { acquireExclusiveDocumentMutationLease } from "@/features/editor/document/documentSaveCoordinator";
+import { flushCreateUndoTrash } from "./flushCreateUndoTrash";
 
 export type { NodeType, SceneStatus, TreeNodeData } from "./types";
 
@@ -1386,11 +1392,21 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
           forwardReceipt = api.treeWriteReceipt(created);
           return toNodeData(created);
         },
+        flushPendingAutoSaves: (id) => flushAutoSavesForEntity("tree", id),
+        hasPendingOrFailedAutoSave: (id) =>
+          hasPendingOrFailedAutoSaveForEntity("tree", id),
+        flushPendingTrash: (id) => flushCreateUndoTrash(projectId, id),
         deletePersisted: async (id) => {
-          await stickies.capture(id, treeStickyKeys(id));
-          await api.deleteNode(id, projectId, {
-            writeContext: api.historyWriteContext("undo", forwardReceipt),
-          });
+          const keys = treeStickyKeys(id);
+          const leases = keys.map(acquireExclusiveDocumentMutationLease);
+          try {
+            await stickies.capture(id, keys);
+            await api.deleteNode(id, projectId, {
+              writeContext: api.historyWriteContext("undo", forwardReceipt),
+            });
+          } finally {
+            for (const lease of leases) lease.release();
+          }
         },
         recreatePersisted: async (node) => {
           const recreated = await api.createNode(
