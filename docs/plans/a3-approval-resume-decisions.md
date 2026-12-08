@@ -336,3 +336,16 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 決定（順。①の前に②③を入れない）：① Native の台帳の更新で、`awaiting_approval`・`issued`・`consumed` への遷移に、同じ取引で実行状態 `pending` を要求する。② 記録器は、claim の後に照合した台帳から**再実行の対象の道具の `executionId` だけ**を、ACK の成功の時に登録する（衝突の `null` は保つ）。新しい許可は `(executionId, toolCallId, 道具名, 引数の digest)` が一致する行に限る。③ 許可の出し直し（承認の要る道具は段 8 のカード）。
 - ②で確かめる点（調査の指摘。自分では未確認）：`resolveRun` の `transact` の列の中の検査に `interruptRequested` が無い／`isCurrent`・`transact` は ACK を条件にしない／`propose_scene_body` は Native で `requestId` を使わず、届くたびに提案の行を作る（書いた後・台帳の更新の前に落ちると、再実行で提案が 2 件になり得る）。
 - 元の試行が書き込み済みで台帳が `pending` のまま落ちた時、Codex と木の書き手は provenance も照合するので、出し直した許可では「違う内容の再利用」で拒まれる（二重には書かない。画面には失敗に見える）。扱いは commit の証跡の段で決める。
+
+### DR-A3R-21 ②の登録の範囲と、段 8 の口を呼ぶ位置（2026-12-09、コードの編集の前）
+
+- 登録する `executionId`：`batch` の `phase` が `batch` で、最後の応答に結果の無い道具が 1 つ以上ある時の、その応答のものだけ。**初回の** ACK の成功の時にだけ登録する（再 ACK では何もしない）。別の回の登録があれば `null`。
+- 段 8 の口を呼ぶ位置を改める（`adoptResume` の直後 → ACK の成功の処理の中。登録の後、返事を返す前に、claim ごとに 1 回）。口は `resolveRun` が `recorded` でなければ `unavailable` を返すので、ACK の前に呼ぶと必ず失敗する。画面は ACK の返事を待ってから loop を始めるので、「`begin` の前に口が返る」は守れる。claim で読んだ Interaction と台帳の行は、ACK まで Main が持つ。SessionTasks は異論なし（コードの読み、2026-12-09）。
+- `unavailable` は中断に戻すだけで、承認の待ちは残す。`invalidate_approval` を呼ぶのは `superseded` の時だけ（第 6 節のまま）。
+- 組み立てで満たすこと（SessionTasks の指摘、コードの読み。未実測）：
+  - `resume_ack` は毎回 handler に届き、2 回目の ACK も成功を返す。claim ごとに口の実行中／済みを持ち、2 本目は 1 本目の結果を返す（2 本目の `unavailable` を失敗にすると、1 本目のカードを壊す）。
+  - 通知は 5 秒で打ち切られる。打ち切りの後に口が `opened` を返す場合を試験にする。
+  - 承認待ちの claim は、ACK の受理の条件（`running` だけ）と、`running` 以外で ACK の timer を消す扱いの両方に当たる。
+  - `runs` と `waits` は IPC の配線と同じ instance を渡す。
+- ③（許可の出し直し）の条件の追加：固定の結果にした行には、実行状態が `pending` のままのものがある（`fixed_unexecuted` など）。①の守りだけに頼らず、claim が結果を持たせなかった道具の行に限る。書き込みの行が `execute`／`reissue_card` になるのは、許可が未発行か承認待ちの時だけ（`agentRunReconcileApproval.ts`）。
+- 残る限界：`transact` の列の中の検査に `interruptRequested` は足さない（7b では変えない。③の配線の時に確かめる）。③が無いので、①②だけでは再開した回の書き込みはまだ通らない。
