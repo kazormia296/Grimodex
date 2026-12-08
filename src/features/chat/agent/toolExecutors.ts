@@ -1,5 +1,4 @@
 import { invoke } from "@/lib/tauri";
-import { SOURCE_CHAT_MESSAGE_TOOLS } from "./sourceChatMessageTools";
 import {
   getNode,
   loadSceneContent,
@@ -1309,7 +1308,7 @@ const DURABLE_MUTATION_TOOLS: ReadonlySet<string> = new Set([
   "propose_scene_body",
 ]);
 
-export { SOURCE_CHAT_MESSAGE_TOOLS };
+export { SOURCE_CHAT_MESSAGE_TOOLS } from "./sourceChatMessageTools";
 
 async function toolMutationRequestId(
   toolName: string,
