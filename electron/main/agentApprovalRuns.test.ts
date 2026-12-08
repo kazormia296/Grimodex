@@ -489,15 +489,18 @@ describe("reserved approval waits", () => {
     expect(reservation.attach(change.interactionId, pending.promise)).toBe(
       true,
     );
+    expect(runs.closedState(change)).toBeUndefined();
+    expect(onChanged).toHaveBeenCalledOnce();
+    const begun = runs.begin(call);
     expect(onChanged.mock.results.map(({ value }) => value)).toEqual([
       "approved",
       undefined,
     ]);
     pending.resolve({ kind: "rejected" });
-    await expect(runs.begin(call)).resolves.toEqual({ kind: "rejected" });
+    await expect(begun).resolves.toEqual({ kind: "rejected" });
   });
 
-  it("handles rejection and stops reporting an unsettled wait before begin", async () => {
+  it("handles rejection before begin without reporting an unsettled wait", async () => {
     const onChanged = vi.fn();
     const runs = createAgentApprovalRuns({ onChanged });
     const reservation = runs.reserve(run, call)!;
@@ -508,14 +511,15 @@ describe("reserved approval waits", () => {
       },
     );
     reservation.attach(change.interactionId, completion);
-    expect(runs.isUnsettled(change)).toBe(true);
+    expect(runs.isUnsettled(change)).toBe(false);
+    expect(onChanged).not.toHaveBeenCalled();
 
     reject(new Error("completion failed"));
     await Promise.resolve();
     expect(runs.isUnsettled(change)).toBe(false);
-    expect(onChanged.mock.calls).toEqual([[change], [change]]);
+    expect(onChanged.mock.calls).toEqual([[change]]);
     await expect(runs.begin(call)).resolves.toEqual(unavailable);
-    expect(onChanged).toHaveBeenCalledTimes(2);
+    expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
   it.each(["stopped", "interrupted"] as const)(
@@ -536,9 +540,40 @@ describe("reserved approval waits", () => {
       expect(runs.closedState(change)).toBe(
         reason === "stopped" ? "cancelled" : "suspended",
       );
-      expect(onChanged.mock.calls).toEqual([[change], [change]]);
+      expect(onChanged.mock.calls).toEqual([[change]]);
     },
   );
+
+  it("rejects a previously attached call only for the same run record", async () => {
+    const runs = setup();
+    const otherCall = { ...call, toolCallId: "second" };
+    const otherInteractionId = "second-interaction";
+    const pending = deferredResult();
+    const second = deferredResult();
+    expect(
+      runs.reserve(run, call)?.attach(change.interactionId, pending.promise),
+    ).toBe(true);
+    const begun = runs.begin(call);
+    pending.resolve({ kind: "timeout" });
+    await expect(begun).resolves.toEqual({ kind: "timeout" });
+
+    expect(
+      runs.reserve(run, otherCall)?.attach(otherInteractionId, second.promise),
+    ).toBe(true);
+    expect(runs.reserve(run, call)).toBeNull();
+
+    const nextRun = { ...run, operationId: "resume" };
+    // Expiry consumes the call in the original operation but a resume has a new ID.
+    expect(
+      runs
+        .reserve(nextRun, call)
+        ?.attach(change.interactionId, Promise.resolve({ kind: "rejected" })),
+    ).toBe(true);
+    await expect(runs.begin(call)).resolves.toEqual({ kind: "rejected" });
+    const nextBegun = runs.begin(otherCall);
+    second.resolve({ kind: "rejected" });
+    await expect(nextBegun).resolves.toEqual({ kind: "rejected" });
+  });
 
   it("does not return a grant if the settlement notification closes its run", async () => {
     const runs = createAgentApprovalRuns({

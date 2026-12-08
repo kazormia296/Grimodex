@@ -16,6 +16,7 @@ import type {
   AgentRunResolver,
 } from "./agentRunRecorderPort.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
+import * as approvalCapabilities from "./ipc.js";
 
 vi.mock("electron", () => ({ BrowserWindow: {} }));
 vi.mock("./shellCommands.js", () => ({}));
@@ -182,83 +183,102 @@ async function fixture() {
 }
 
 describe("agentApprovalResume", () => {
-  it.each(["answer", "begin"] as const)(
-    "opens the saved card and hands off approval once with %s first",
-    async (first) => {
-      const f = await fixture();
-      await expect(f.submit()).resolves.toEqual(opened);
-      expect(f.recorder.resolveRun).toHaveBeenCalledExactlyOnceWith({
-        senderId: call.senderId,
-        projectId: scope.projectId,
-        executionId: call.executionId,
-      });
-      for (const operation of [
-        f.transact,
-        f.openApproval,
-        f.readPending,
-        f.invalidate,
-      ]) {
-        expect(operation).not.toHaveBeenCalled();
-      }
-      expect(f.send).toHaveBeenCalledExactlyOnceWith(
-        sender.id,
-        AGENT_APPROVAL_CHANGED_EVENT,
-        scope,
-      );
-      expect(f.wiring.get(query)).toMatchObject({
+  it("opens the saved card and hands off approval once after begin", async () => {
+    const f = await fixture();
+    const prepareCapability = vi.spyOn(
+      approvalCapabilities,
+      "prepareAgentAuthorityCapability",
+    );
+    onTestFinished(() => prepareCapability.mockRestore());
+    await expect(f.submit()).resolves.toEqual(opened);
+    expect(f.recorder.resolveRun).toHaveBeenCalledExactlyOnceWith({
+      senderId: call.senderId,
+      projectId: scope.projectId,
+      executionId: call.executionId,
+    });
+    for (const operation of [
+      f.transact,
+      f.openApproval,
+      f.readPending,
+      f.invalidate,
+    ]) {
+      expect(operation).not.toHaveBeenCalled();
+    }
+    const registered = f.waits.get(interactionId)!;
+    const callQuery = { ...call, projectId: scope.projectId };
+    expect(f.send).not.toHaveBeenCalled();
+    expect(registered.getAwaiting(query)).toBeNull();
+    expect(registered.getAwaiting(callQuery)).toBeNull();
+    expect(f.wiring.get(query)).toEqual(unavailable);
+    expect(f.wiring.get(callQuery)).toEqual(unavailable);
+    expect(f.runs.isUnsettled(query)).toBe(false);
+    expect(registered.resolve(answer)).toBe("unknown");
+    expect(f.wiring.answer(answer)).toBe("unknown");
+    await Promise.resolve();
+    expect(f.decide).not.toHaveBeenCalled();
+    expect(prepareCapability).not.toHaveBeenCalled();
+
+    const begun = f.wiring.begin(call);
+    expect(f.send).toHaveBeenCalledExactlyOnceWith(
+      sender.id,
+      AGENT_APPROVAL_CHANGED_EVENT,
+      scope,
+    );
+    expect(f.wiring.get(query)).toMatchObject({
+      kind: "awaiting",
+      interactionId,
+      expiresAt,
+      card: { toolName: "create_foreshadow" },
+    });
+    expect(f.wiring.get({ ...call, projectId: scope.projectId })).toMatchObject(
+      {
         kind: "awaiting",
         interactionId,
-        expiresAt,
-        card: { toolName: "create_foreshadow" },
-      });
-      expect(
-        f.wiring.get({ ...call, projectId: scope.projectId }),
-      ).toMatchObject({
-        kind: "awaiting",
-        interactionId,
-      });
-      const earlyBegin = first === "begin" ? f.wiring.begin(call) : undefined;
-      if (earlyBegin)
-        await expect(f.wiring.begin(call)).resolves.toEqual(refused);
+      },
+    );
+    expect(f.runs.isUnsettled(query)).toBe(true);
+    await expect(f.wiring.begin(call)).resolves.toEqual(refused);
 
-      expect(f.wiring.answer(answer)).toBe("accepted");
-      expect(f.wiring.answer(answer)).toBe("unknown");
-      expect(() => f.wiring.get(query)).toThrow(
-        "AGENT_APPROVAL_RESULT_PENDING",
-      );
-      await vi.waitFor(() =>
-        expect(f.wiring.get(query)).toEqual({
-          kind: "closed",
-          interactionId,
-          state: "approved",
-        }),
-      );
-      expect(f.runs.isUnsettled(query)).toBe(false);
-      expect(f.waits.size).toBe(0);
-      expect(f.setTimer.mock.results[0]?.value).toHaveBeenCalledOnce();
-      expect(f.send).toHaveBeenCalledTimes(2);
-      expect(f.recorder.readInteraction(interactionId)?.status).toBe(
-        "resolved",
-      );
-      expect(f.recorder.readRun(runId).status).toBe("running");
-      expect(f.decide).toHaveBeenCalledExactlyOnceWith({
-        runId,
-        expectedVersion: f.saved.version,
+    expect(["unknown", "mismatch"]).toContain(
+      f.wiring.answer({ ...answer, senderId: sender.id + 1 }),
+    );
+    expect(f.wiring.get(query)).toMatchObject({ kind: "awaiting" });
+    expect(f.decide).not.toHaveBeenCalled();
+    expect(prepareCapability).not.toHaveBeenCalled();
+    expect(f.wiring.answer(answer)).toBe("accepted");
+    expect(f.wiring.answer(answer)).toBe("unknown");
+    expect(() => f.wiring.get(query)).toThrow("AGENT_APPROVAL_RESULT_PENDING");
+    await vi.waitFor(() =>
+      expect(f.wiring.get(query)).toEqual({
+        kind: "closed",
         interactionId,
-        interactionVersion: f.saved.interactionVersion,
-        decision: "approved",
-      });
+        state: "approved",
+      }),
+    );
+    expect(f.runs.isUnsettled(query)).toBe(false);
+    expect(f.waits.size).toBe(0);
+    expect(f.setTimer.mock.results[0]?.value).toHaveBeenCalledOnce();
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.recorder.readInteraction(interactionId)?.status).toBe("resolved");
+    expect(f.recorder.readRun(runId).status).toBe("running");
+    expect(f.decide).toHaveBeenCalledExactlyOnceWith({
+      runId,
+      expectedVersion: f.saved.version,
+      interactionId,
+      interactionVersion: f.saved.interactionVersion,
+      decision: "approved",
+    });
 
-      await expect(earlyBegin ?? f.wiring.begin(call)).resolves.toMatchObject({
-        kind: "approved",
-        interactionId,
-        grant: { executionId: call.executionId },
-      });
-      await expect(f.wiring.begin(call)).resolves.toEqual(refused);
-      expect(f.send).toHaveBeenCalledTimes(2);
-      expect(f.recorder.resolveRun).toHaveBeenCalledOnce();
-    },
-  );
+    await expect(begun).resolves.toMatchObject({
+      kind: "approved",
+      interactionId,
+      grant: { executionId: call.executionId },
+    });
+    await expect(f.wiring.begin(call)).resolves.toEqual(refused);
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.recorder.resolveRun).toHaveBeenCalledOnce();
+    expect(prepareCapability).toHaveBeenCalledOnce();
+  });
 
   it("keeps its seat when begin arrives during reopen", async () => {
     const f = await fixture();
@@ -298,6 +318,15 @@ describe("agentApprovalResume", () => {
     expect(f.recorder.resolveRun).toHaveBeenCalledOnce();
     await expect(f.wiring.begin(call)).resolves.toEqual({ kind: "timeout" });
     await expect(f.wiring.begin(call)).resolves.toEqual(refused);
+    expect(f.send).toHaveBeenCalledExactlyOnceWith(
+      sender.id,
+      AGENT_APPROVAL_CHANGED_EVENT,
+      scope,
+    );
+    await expect(f.submit({ operationId: "after-timeout" })).resolves.toEqual(
+      opened,
+    );
+    expect(f.setTimer).toHaveBeenCalledTimes(2);
   });
 
   it.each(["Stop", "closeSender", "closeAll"] as const)(
@@ -346,6 +375,7 @@ describe("agentApprovalResume", () => {
       opened,
     );
     expect(f.runs.closedState(query)).toBeUndefined();
+    const begun = f.wiring.begin(call);
     expect(f.wiring.get(query)).toMatchObject({
       kind: "awaiting",
       interactionId,
@@ -353,7 +383,7 @@ describe("agentApprovalResume", () => {
     expect(f.wiring.answer({ ...answer, decision: "rejected" })).toBe(
       "accepted",
     );
-    await expect(f.wiring.begin(call)).resolves.toEqual({ kind: "rejected" });
+    await expect(begun).resolves.toEqual({ kind: "rejected" });
   });
 
   it.each(["before", "after"] as const)(
@@ -407,12 +437,15 @@ describe("agentApprovalResume", () => {
         finishOldWait();
       }
       await oldCompletion;
-      expect(f.send).toHaveBeenCalledTimes(3);
+      expect(f.send).toHaveBeenCalledOnce();
+      const begun = f.wiring.begin(call);
+      expect(f.send).toHaveBeenCalledTimes(2);
       expect(f.wiring.get(query)).toMatchObject({ kind: "awaiting" });
       expect(f.wiring.answer({ ...answer, decision: "rejected" })).toBe(
         "accepted",
       );
-      await expect(f.wiring.begin(call)).resolves.toEqual({ kind: "rejected" });
+      await expect(begun).resolves.toEqual({ kind: "rejected" });
+      expect(f.send).toHaveBeenCalledTimes(3);
     },
   );
 
@@ -421,16 +454,47 @@ describe("agentApprovalResume", () => {
     const first = f.submit();
     await expect(f.submit()).resolves.toEqual(unavailable);
     await expect(first).resolves.toEqual(opened);
+    const original = f.waits.get(interactionId);
     await expect(f.submit({ projectId: "other-project" })).resolves.toEqual(
       unavailable,
     );
     expect(f.createExchange).toHaveBeenCalledOnce();
     expect(f.waits.size).toBe(1);
+    expect(f.waits.get(interactionId)).toBe(original);
+    const begun = f.wiring.begin(call);
     expect(f.wiring.get(query)).toMatchObject({ kind: "awaiting" });
     expect(f.wiring.answer({ ...answer, decision: "rejected" })).toBe(
       "accepted",
     );
-    await expect(f.wiring.begin(call)).resolves.toEqual({ kind: "rejected" });
+    await expect(begun).resolves.toEqual({ kind: "rejected" });
+  });
+
+  it("refuses to reopen until the old begin has settled", async () => {
+    const f = await fixture();
+    const oldRun = { ...runKey, operationId: "old" };
+    let finish!: () => void;
+    expect(
+      f.runs.hold(
+        oldRun,
+        call,
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ kind: "aborted" });
+          }),
+      ),
+    ).toBe(true);
+    const oldBegin = f.wiring.begin(call);
+    f.runs.opened({ ...call, interactionId });
+    f.runs.close(oldRun, "interrupted");
+
+    try {
+      await expect(f.submit()).resolves.toEqual(unavailable);
+      expect(f.setTimer).not.toHaveBeenCalled();
+    } finally {
+      finish();
+    }
+    await expect(oldBegin).resolves.toEqual({ kind: "aborted" });
+    await expect(f.submit()).resolves.toEqual(opened);
   });
 
   it("replaces a registration whose exchange is no longer awaiting", async () => {
@@ -446,10 +510,11 @@ describe("agentApprovalResume", () => {
     ).toBe(true);
 
     await expect(f.submit()).resolves.toEqual(opened);
+    const begun = f.wiring.begin(call);
     expect(f.wiring.answer({ ...answer, decision: "rejected" })).toBe(
       "accepted",
     );
-    await expect(f.wiring.begin(call)).resolves.toEqual({ kind: "rejected" });
+    await expect(begun).resolves.toEqual({ kind: "rejected" });
     expect(oldResolve).not.toHaveBeenCalled();
   });
 
@@ -475,8 +540,9 @@ describe("agentApprovalResume", () => {
     });
     f.transact.mockRejectedValueOnce(new Error("stale claim"));
 
+    const begun = f.wiring.begin(call);
     expect(f.wiring.answer(answer)).toBe("accepted");
-    await expect(f.wiring.begin(call)).resolves.toEqual({
+    await expect(begun).resolves.toEqual({
       kind: "refused",
       reason: "port_failed",
     });

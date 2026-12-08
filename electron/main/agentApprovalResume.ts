@@ -102,14 +102,15 @@ export function createAgentApprovalResume({
       const { interactionId } = interaction;
       const previous = waits.get(interactionId);
       if (previous) {
-        if (
-          previous.getAwaiting({
-            senderId: previous.senderId,
-            projectId: previous.projectId,
-            interactionId,
-          })
-        )
-          return unavailable;
+        const stillAwaiting =
+          "isAwaiting" in previous && typeof previous.isAwaiting === "function"
+            ? previous.isAwaiting()
+            : previous.getAwaiting({
+                senderId: previous.senderId,
+                projectId: previous.projectId,
+                interactionId,
+              }) !== null;
+        if (stillAwaiting) return unavailable;
         waits.drop(interactionId);
       }
 
@@ -143,9 +144,18 @@ export function createAgentApprovalResume({
                 projectId,
                 executionId,
                 toolCallId,
-                resolve: exchange.resolve,
-                getAwaiting: exchange.getAwaiting,
-              };
+                resolve: (answer) =>
+                  reservation.hasBegun() ? exchange.resolve(answer) : "unknown",
+                getAwaiting: (query) =>
+                  reservation.hasBegun() ? exchange.getAwaiting(query) : null,
+                // 重複の判定では begin より前の待ちも守る。
+                isAwaiting: () =>
+                  exchange.getAwaiting({
+                    senderId,
+                    projectId,
+                    interactionId,
+                  }) !== null,
+              } satisfies AgentApprovalWaitEntry & { isAwaiting(): boolean };
               if (
                 info.interactionId !== interactionId ||
                 reservation.signal.aborted ||

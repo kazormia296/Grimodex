@@ -40,6 +40,7 @@ interface RunRecord {
   latest?: { interactionId: string; state: AgentApprovalClosedState };
   provisional?: boolean;
   settling?: Map<string, symbol>;
+  attachedCalls?: Set<string>;
 }
 
 interface HeldCall {
@@ -53,6 +54,7 @@ interface HeldCall {
 
 interface AgentApprovalReservation {
   readonly signal: AbortSignal;
+  hasBegun(): boolean;
   attach(
     interactionId: string,
     completion: Promise<AgentApprovalBeginResult>,
@@ -149,6 +151,7 @@ export function createAgentApprovalRuns(options: {
     // 最初の理由が残る。停止の後に届く自然な終わりの通知で、結果を失わない。
     if (record.closeReason !== undefined) return;
     record.closeReason = reason;
+    delete record.attachedCalls;
     const { controller } = record;
     if (controller) {
       delete record.controller;
@@ -190,6 +193,7 @@ export function createAgentApprovalRuns(options: {
       run?.closeReason !== undefined ||
       closedRuns.has(id) ||
       calls.has(heldId) ||
+      (!open && run?.attachedCalls?.has(heldId)) ||
       calls.size >= AGENT_APPROVAL_HELD_CALL_LIMIT
     ) {
       return null;
@@ -233,6 +237,7 @@ export function createAgentApprovalRuns(options: {
 
       return {
         signal,
+        hasBegun: () => entry.started,
         attach(interactionId, completion) {
           if (
             calls.get(heldId) !== entry ||
@@ -244,6 +249,7 @@ export function createAgentApprovalRuns(options: {
             return false;
           }
           run.provisional = false;
+          (run.attachedCalls ??= new Set()).add(heldId);
           entry.interactionId = interactionId;
           // 古い閉じた状態と、遅れて届く旧交換の決着で、新しい待ちを落とさない。
           for (const records of [openRuns, closedRuns]) {
@@ -277,7 +283,6 @@ export function createAgentApprovalRuns(options: {
           entry.completion = completion.then(settle, () =>
             settle(signal.aborted ? aborted : unavailable),
           );
-          notify(run.key, interactionId);
           return true;
         },
         release() {
@@ -305,6 +310,9 @@ export function createAgentApprovalRuns(options: {
       const { completion, run } = call;
       if (completion) {
         call.started = true;
+        if (!call.settled && call.interactionId !== undefined) {
+          notify(run.key, call.interactionId);
+        }
         try {
           const result = await completion;
           return result.kind === "approved" && signal.aborted
@@ -361,8 +369,14 @@ export function createAgentApprovalRuns(options: {
     isUnsettled({ senderId, projectId, interactionId }) {
       // 従来の預かりは begin の finally で外れるので、どの結末でも残らない。
       // 出し直した待ちは begin の前に決着し、結果だけを預かることがある。
-      for (const { run, interactionId: openedId, settled } of calls.values()) {
+      for (const {
+        run,
+        interactionId: openedId,
+        started,
+        settled,
+      } of calls.values()) {
         if (
+          started &&
           !settled &&
           openedId === interactionId &&
           run.key.senderId === senderId &&
