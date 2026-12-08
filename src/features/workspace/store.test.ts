@@ -443,11 +443,14 @@ describe("useWorkspaceStore", () => {
       beginTimelapseGenesisBarrier("project-1").fail(
         new Error("first failure"),
       );
-      const unregister = registerTimelapseGenesisRetry(async (projectId) => {
-        const error = new Error("second failure");
-        beginTimelapseGenesisBarrier(projectId).fail(error);
-        throw error;
-      });
+      const unregister = registerTimelapseGenesisRetry(
+        async (projectId) => {
+          const error = new Error("second failure");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
       const order: string[] = [];
       const autoSave = createAutoSave(
         () =>

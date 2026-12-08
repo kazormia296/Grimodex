@@ -6,7 +6,6 @@ import {
   createCloseQuiescenceController,
   type CloseQuiescenceController,
 } from "@/application/lifecycle/closeQuiescenceController";
-import { discardAllRegisteredEditorDrafts } from "@/features/editor/editorSaveRegistry";
 import {
   consumeWebEditorHandoffRequest,
   subscribeWebEditorHandoffRequests,
@@ -29,16 +28,10 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { useSyncUiScale } from "@/features/workspace/useSyncUiScale";
 import type { RuntimeCapabilities } from "@/runtime/runtimeCapabilities";
 import { debugLog, useDebugLogStore } from "@/lib/debugLog";
-import {
-  isInlineAiPending,
-  guardInlineAiPending,
-} from "@/features/editor/inlineAi/pendingGuard";
+import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { matchesMod } from "@/lib/platform";
 import { closeWindow, onWindowCloseRequested } from "@/lib/windowControls";
 import { exportRecoveryDrafts } from "@/application/lifecycle/exportRecoveryDrafts";
-import { discardQuiescenceParticipants } from "@/application/lifecycle/quiescenceParticipants";
-import { discardQuiescenceProviders } from "@/lib/quiescenceProviders";
-import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
 import { useTranslation } from "react-i18next";
 import { changeUiLanguage } from "@/lib/i18n";
 import {
@@ -48,6 +41,7 @@ import {
 import { useApplicationTheme } from "./applicationTheme";
 import { useRootDisplaySettings } from "./rootDisplaySettings";
 import { useUnsavedEditsBootstrap } from "./unsavedEditsBootstrap";
+import { discardCloseDrafts, shouldVetoBeforeUnload } from "./closeUnload";
 
 export { applyCloseFailureToDialogState, classifyCloseFailure };
 
@@ -181,11 +175,7 @@ export function ApplicationBootstrapHost({
           hasImmediateVeto: guardInlineAiPending,
           flush: flushStrictQuiescence,
           close: closeWindow,
-          discard: () => {
-            discardQuiescenceProviders();
-            discardQuiescenceParticipants();
-            discardAllRegisteredEditorDrafts();
-          },
+          discard: discardCloseDrafts,
           onFailure: (error) => {
             applyCloseFailureToDialogState(setCloseFailures, error);
           },
@@ -199,18 +189,12 @@ export function ApplicationBootstrapHost({
       }
     })();
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      const inlineAiPending = isInlineAiPending();
-      const discardAllowed =
-        event.isTrusted &&
-        closeControllerRef.current?.allowDiscardUnload(!inlineAiPending);
-      if (
-        inlineAiPending ||
-        (!discardAllowed && hasUnresolvedEditorChanges())
-      ) {
+      if (shouldVetoBeforeUnload(event.isTrusted, closeControllerRef.current)) {
         event.preventDefault();
         event.returnValue = "";
       }
     };
+
     const onPageHide = (event: PageTransitionEvent) => {
       // Another unload veto can still win after our beforeunload handler.
       if (event.isTrusted && !event.persisted) {

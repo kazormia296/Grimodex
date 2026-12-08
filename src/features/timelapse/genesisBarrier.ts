@@ -65,7 +65,11 @@ type RetryGenesis = (
   projectId: string,
   expectedWorkspacePath?: string,
 ) => Promise<void>;
-let retryFailedGenesis: RetryGenesis | null = null;
+type LoadRecorder = () => Promise<{
+  setRecorderEnabled: (enabled: boolean) => void;
+}>;
+let genesisRetry: { retry: RetryGenesis; loadRecorder: LoadRecorder } | null =
+  null;
 let activeRetry: { authority: MutationAuthority; task: Promise<void> } | null =
   null;
 let degradation: {
@@ -305,11 +309,15 @@ export type TimelapseGenesisBarrierAuthority = "mutation" | "capture";
  * admission. Registering the callback here avoids making the lifecycle layer
  * import the concrete Zustand Project store.
  */
-export function registerTimelapseGenesisRetry(retry: RetryGenesis): () => void {
-  const previous = retryFailedGenesis;
-  retryFailedGenesis = retry;
+export function registerTimelapseGenesisRetry(
+  retry: RetryGenesis,
+  loadRecorder: LoadRecorder,
+): () => void {
+  const previous = genesisRetry;
+  const registration = { retry, loadRecorder };
+  genesisRetry = registration;
   return () => {
-    if (retryFailedGenesis === retry) retryFailedGenesis = previous;
+    if (genesisRetry === registration) genesisRetry = previous;
   };
 }
 
@@ -356,10 +364,10 @@ export async function settleCurrentTimelapseGenesisBeforeQuiescence(
   try {
     await awaitTimelapseGenesisBarrier(projectId, options);
   } catch (error) {
-    const retry = retryFailedGenesis;
+    const registration = genesisRetry;
     if (
       getTimelapseGenesisDegradation(projectId) ||
-      !retry ||
+      !registration ||
       !state ||
       state.error !== error ||
       captureTargetProjectId !== projectId ||
@@ -390,7 +398,7 @@ export async function settleCurrentTimelapseGenesisBeforeQuiescence(
           )
             throw error;
           try {
-            await retry(projectId, options.expectedWorkspacePath);
+            await registration.retry(projectId, options.expectedWorkspacePath);
           } catch (retryError) {
             const failedRetry = barriers.get(projectId);
             if (
@@ -405,7 +413,7 @@ export async function settleCurrentTimelapseGenesisBeforeQuiescence(
             )
               throw retryError;
 
-            const { setRecorderEnabled } = await import("./recorder");
+            const { setRecorderEnabled } = await registration.loadRecorder();
             if (
               !isCurrentMutationAuthority(authority) ||
               barriers.get(projectId) !== failedRetry ||

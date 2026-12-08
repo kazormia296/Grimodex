@@ -915,11 +915,14 @@ describe("persistSceneBody — DB-native scene", () => {
       h.state.electron = electron;
       const projectId = "proj-1";
       beginTimelapseGenesisBarrier(projectId).fail(new Error("first failure"));
-      const unregister = registerTimelapseGenesisRetry(async () => {
-        const error = new Error("retry failed");
-        beginTimelapseGenesisBarrier(projectId).fail(error);
-        throw error;
-      });
+      const unregister = registerTimelapseGenesisRetry(
+        async () => {
+          const error = new Error("retry failed");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
       try {
         await settleCurrentTimelapseGenesisBeforeQuiescence({
           allowDegraded: true,

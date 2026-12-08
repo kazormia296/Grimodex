@@ -1,5 +1,6 @@
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { debugLog } from "@/lib/debugLog";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import type {
@@ -60,7 +61,17 @@ async function startExternalWriteFeed({
   const feed = await import("@/features/concurrency/externalWriteFeed");
   if (!canStart()) return;
 
-  await feed.startExternalWriteFeed(projectId);
+  const wasDegraded = Boolean(getTimelapseGenesisDegradation(projectId));
+  try {
+    await feed.startExternalWriteFeed(projectId);
+  } catch (error) {
+    if (!wasDegraded && !getTimelapseGenesisDegradation(projectId)) throw error;
+    debugLog.warn(
+      "externalWriteFeed",
+      "cursor read failed during degraded timelapse",
+    );
+    return;
+  }
   if (!isMutationCurrent()) {
     feed.stopExternalWriteFeed();
     return;

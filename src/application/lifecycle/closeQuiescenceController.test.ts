@@ -256,7 +256,10 @@ describe("createCloseQuiescenceController", () => {
       beginTimelapseGenesisBarrier(projectId).fail(error, 42);
       throw error;
     });
-    const unregister = registerTimelapseGenesisRetry(retry);
+    const unregister = registerTimelapseGenesisRetry(
+      retry,
+      () => import("@/features/timelapse/recorder"),
+    );
     const close = vi.fn(async () => {});
     const onFailure = vi.fn();
     const flush = vi.fn(async () => {

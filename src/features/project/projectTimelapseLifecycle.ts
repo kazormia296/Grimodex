@@ -22,8 +22,10 @@ import {
   beginTimelapseGenesisBarrier,
   getTimelapseGenesisDegradation,
   hasFailedTimelapseGenesisBarrier,
+  publishTimelapseGenesisWorkspace,
   registerTimelapseDegradedWriteNotice,
   registerTimelapseGenesisRetry,
+  settleCurrentTimelapseGenesisBeforeQuiescence,
   _resetTimelapseGenesisBarriersForTests,
   type TimelapseGenesisBarrierLease,
 } from "@/features/timelapse/genesisBarrier";
@@ -41,17 +43,34 @@ export interface ProjectTimelapsePresentation {
   degradedParticipants: string[];
 }
 
-export function showProjectLoadDegradedWarning(retry: () => void): void {
-  const degradation = getTimelapseGenesisDegradation();
-  toast.warning(i18next.t("project.loadDegraded"), {
-    action: {
-      label: i18next.t("common.retry"),
-      onClick: () => {
-        if (!degradation || getTimelapseGenesisDegradation() === degradation)
-          retry();
-      },
-    },
-  });
+export function addTimelapseGenesisDegradation(
+  projectId: string,
+  degradedParticipants: string[],
+): void {
+  if (
+    getTimelapseGenesisDegradation(projectId) &&
+    !degradedParticipants.includes("timelapse-genesis")
+  ) {
+    degradedParticipants.push("timelapse-genesis");
+  }
+}
+
+export function settleProjectTimelapseInitialization(
+  initialization: Promise<void>,
+  expectedWorkspacePath?: string,
+  expectedWorkspaceOpenRevision?: number,
+): Promise<void> {
+  const ready = expectedWorkspacePath
+    ? initialization.catch(() =>
+        settleCurrentTimelapseGenesisBeforeQuiescence({
+          expectedWorkspacePath,
+          expectedWorkspaceOpenRevision,
+          allowDegraded: true,
+        }),
+      )
+    : initialization;
+  void ready.catch(() => {});
+  return ready;
 }
 
 registerTimelapseDegradedWriteNotice(() => {
@@ -77,7 +96,6 @@ interface ProjectBackgroundAuthority {
 
 export interface ProjectTimelapseLifecycle {
   beginGenesisBarrier: (projectId: string) => TimelapseGenesisBarrierLease;
-  hasGenesisFailure: (projectId: string) => boolean;
   awaitPendingProjectBackgroundMutations: () => Promise<void>;
   scheduleTimelapseInitialization: (
     projectId: string,
@@ -102,10 +120,12 @@ export interface ProjectTimelapseLifecycle {
     generation: number,
     existingGenesisBarrier?: TimelapseGenesisBarrierLease,
   ) => void;
-  presentTimelapseGenesisFailure: (
+  recoverBackgroundTimelapse: (
     projectId: string,
     generation: number,
+    initialization: Promise<void>,
   ) => void;
+  showProjectLoadDegradedWarning: (projectId: string) => void;
   invalidateForWorkspaceSwitch: () => void;
   handleWorkspaceIdentityPublished: (identity: WorkspaceIdentity) => void;
   resetForTests: () => void;
@@ -359,6 +379,48 @@ export function createProjectTimelapseLifecycle(
     scheduleExternalWriteFeedStart(projectId, generation, timelapseReady);
   }
 
+  function recoverBackgroundTimelapse(
+    projectId: string,
+    generation: number,
+    initialization: Promise<void>,
+  ): void {
+    const isCurrent = () =>
+      host.isCurrentProjectLoad(generation) &&
+      host.getCurrentProjectId() === projectId;
+    void initialization.catch(async () => {
+      if (!isCurrent()) return;
+      try {
+        await settleCurrentTimelapseGenesisBeforeQuiescence({
+          allowDegraded: true,
+        });
+        if (!isCurrent()) return;
+        scheduleExternalWriteFeedStart(projectId, generation);
+        if (
+          !getTimelapseGenesisDegradation(projectId) &&
+          !hasFailedTimelapseGenesisBarrier(projectId)
+        ) {
+          return;
+        }
+      } catch {
+        // Non-initialization failures keep their original closed barrier.
+      }
+      presentTimelapseGenesisFailure(projectId, generation);
+    });
+  }
+
+  function showProjectLoadDegradedWarning(projectId: string): void {
+    const degradation = getTimelapseGenesisDegradation();
+    toast.warning(i18next.t("project.loadDegraded"), {
+      action: {
+        label: i18next.t("common.retry"),
+        onClick: () => {
+          if (!degradation || getTimelapseGenesisDegradation() === degradation)
+            host.retryProjectLoad(projectId);
+        },
+      },
+    });
+  }
+
   function presentTimelapseGenesisFailure(
     projectId: string,
     generation: number,
@@ -384,7 +446,7 @@ export function createProjectTimelapseLifecycle(
       };
     });
     if (!newlyDegraded) return;
-    showProjectLoadDegradedWarning(() => host.retryProjectLoad(projectId));
+    showProjectLoadDegradedWarning(projectId);
   }
 
   function activateProjectBackgroundIntegrations(
@@ -427,6 +489,7 @@ export function createProjectTimelapseLifecycle(
   }
 
   function handleWorkspaceIdentityPublished(identity: WorkspaceIdentity): void {
+    publishTimelapseGenesisWorkspace(identity);
     const activation = deferredProjectBackgroundActivation;
     if (activation) {
       deferredProjectBackgroundActivation = null;
@@ -465,15 +528,13 @@ export function createProjectTimelapseLifecycle(
 
   const lifecycle: ProjectTimelapseLifecycle = {
     beginGenesisBarrier: beginTimelapseGenesisBarrier,
-    hasGenesisFailure: (projectId) =>
-      Boolean(getTimelapseGenesisDegradation(projectId)) ||
-      hasFailedTimelapseGenesisBarrier(projectId),
     awaitPendingProjectBackgroundMutations,
     scheduleTimelapseInitialization,
     scheduleExternalWriteFeedStart,
     scheduleOrDeferExternalWriteFeedStart,
     activateProjectBackgroundIntegrations,
-    presentTimelapseGenesisFailure,
+    recoverBackgroundTimelapse,
+    showProjectLoadDegradedWarning,
     invalidateForWorkspaceSwitch() {
       deferredProjectBackgroundActivation = null;
       deferredExternalWriteFeedStart = null;
@@ -525,7 +586,10 @@ export function createProjectTimelapseLifecycle(
     stage: "scoped-mutations",
     flush: awaitPendingProjectBackgroundMutations,
   });
-  registerTimelapseGenesisRetry(retryFailedTimelapseGenesisForCurrentProject);
+  registerTimelapseGenesisRetry(
+    retryFailedTimelapseGenesisForCurrentProject,
+    () => import("@/features/timelapse/recorder"),
+  );
 
   return lifecycle;
 }

@@ -167,7 +167,10 @@ describe("repeated genesis failure", () => {
         next.fail(error, 42);
         throw error;
       });
-      const unregister = registerTimelapseGenesisRetry(retry);
+      const unregister = registerTimelapseGenesisRetry(
+        retry,
+        () => import("@/features/timelapse/recorder"),
+      );
       const existingLifecycle = acquireQuiescenceLease("project-load");
       const pending = acquireQuiescenceLeaseAfterTimelapseGenesis(
         "window-close",
@@ -218,11 +221,14 @@ describe("repeated genesis failure", () => {
       queueLength: 1,
     });
     genesis.fail(new Error("first failure"));
-    const unregister = registerTimelapseGenesisRetry(async () => {
-      const error = new Error("second failure");
-      beginTimelapseGenesisBarrier(projectId).fail(error);
-      throw error;
-    });
+    const unregister = registerTimelapseGenesisRetry(
+      async () => {
+        const error = new Error("second failure");
+        beginTimelapseGenesisBarrier(projectId).fail(error);
+        throw error;
+      },
+      () => import("@/features/timelapse/recorder"),
+    );
     try {
       const lease = await acquireQuiescenceLeaseAfterTimelapseGenesis(
         "project-load",
@@ -328,7 +334,10 @@ describe("repeated genesis failure", () => {
     const retry = vi.fn(async () =>
       beginTimelapseGenesisBarrier(projectId).complete(),
     );
-    const unregister = registerTimelapseGenesisRetry(retry);
+    const unregister = registerTimelapseGenesisRetry(
+      retry,
+      () => import("@/features/timelapse/recorder"),
+    );
     try {
       const lease =
         await acquireQuiescenceLeaseAfterTimelapseGenesis("project-load");

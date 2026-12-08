@@ -3442,11 +3442,14 @@ describe("useChatStore", () => {
         messages: [msg1],
       });
       beginTimelapseGenesisBarrier("proj-1").fail(new Error("first failure"));
-      const unregister = registerTimelapseGenesisRetry(async (projectId) => {
-        const error = new Error("second failure");
-        beginTimelapseGenesisBarrier(projectId).fail(error);
-        throw error;
-      });
+      const unregister = registerTimelapseGenesisRetry(
+        async (projectId) => {
+          const error = new Error("second failure");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
       try {
         await settleCurrentTimelapseGenesisBeforeQuiescence({
           allowDegraded: true,
@@ -3731,9 +3734,12 @@ describe("useChatStore", () => {
       useProjectStore.setState({ currentProjectId: "proj-1" });
       const genesis = beginTimelapseGenesisBarrier("proj-1");
       genesis.fail(new Error("initial genesis failed"));
-      const unregisterRetry = registerTimelapseGenesisRetry(async () => {
-        throw failure;
-      });
+      const unregisterRetry = registerTimelapseGenesisRetry(
+        async () => {
+          throw failure;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
       process.on("unhandledRejection", captureUnhandledRejection);
 
       try {
