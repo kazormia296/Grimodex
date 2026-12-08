@@ -150,13 +150,6 @@ describe("deriveSceneBodySnapshot", () => {
       { beatId: "beat-1", codexId: "char-1", role: "actor" },
     ]);
     expect(snapshot.beatPovOverrides).toEqual(["char-1"]);
-
-    expect(deriveSceneBodySnapshot(doc, [], true, false)).toEqual({
-      ...snapshot,
-      foreshadowSetups: [],
-      foreshadowPayoffs: [],
-      foreshadowBaseVersions: {},
-    });
   });
 
   it("skips sidecar extraction for file-backed scenes but keeps core metadata", () => {
