@@ -13,21 +13,26 @@ const links = new Map<string, { logical: number; actual: number }>();
 const keyOf = (projectId: string, entryId: string) =>
   JSON.stringify([projectId, entryId]);
 
-/** 削除の後の同じ ID の行は版が戻りうるので、対応を捨てる。 */
-export function dropHistoryLink(projectId: string, entryId: string): void {
-  links.delete(keyOf(projectId, entryId));
+// 削除と復元の後の同じ ID の行は版の数が重なりうる。一度でも削除を始めた項目は、
+// この起動中は版の対応を使わない（削除の途中に終わる再生があっても結ばない）。
+const removed = new Set<string>();
+
+export function stopHistoryLinking(projectId: string, entryId: string): void {
+  const key = keyOf(projectId, entryId);
+  removed.add(key);
+  links.delete(key);
 }
 
 /**
- * 更新の段 1 つの版の持ち方。`rowVersion` は書く前の一覧の行の版、`updated` は
- * 書込みの結果、`patch` は書いた欄。
+ * 更新の段 1 つの版の持ち方。`previous` は書く前の一覧の行、`updated` は書込みの結果、
+ * `patch` は書いた欄。
  */
 export function historyStepVersions(
   projectId: string,
   entryId: string,
-  rowVersion: number,
+  previous: { version: number; contextMode?: string | null },
   updated: { version: number },
-  patch: object,
+  patch: { contextMode?: string | null; tagsCache?: unknown },
 ) {
   const key = keyOf(projectId, entryId);
   const { past, future } = useGlobalHistoryStore.getState();
@@ -38,15 +43,23 @@ export function historyStepVersions(
   // 関連が変わるので、古い控えを書き戻さないようにつながない。
   let linkable =
     !("tagsCache" in patch) &&
-    returnedWrittenVersionOf(updated) === rowVersion + 1;
+    returnedWrittenVersionOf(updated) === previous.version + 1;
   const last = links.get(key);
-  const before = last?.actual === rowVersion ? last.logical : rowVersion;
+  const before =
+    last?.actual === previous.version ? last.logical : previous.version;
+  // 「AI に隠す」を外す向きの再生は、版の対応を使わず、段が覚えた版だけで照合する。
+  // 別の窓の削除と復元の後でも、隠した項目を黙って AI に見える状態へ戻さない。
+  const changesMode = "contextMode" in patch;
+  const wasHidden = previous.contextMode === "hidden";
+  const hides = patch.contextMode === "hidden";
+  const undoUnhides = changesMode && hides && !wasHidden;
+  const redoUnhides = changesMode && wasHidden && !hides;
   const after = writtenVersionOf(updated);
   let undoVersion = after;
   let redoVersion: number | undefined;
 
   const baseFor = (logical: number, own: number) => {
-    const link = links.get(key);
+    const link = removed.has(key) ? undefined : links.get(key);
     return linkable && link?.logical === logical ? link.actual : own;
   };
   const record = (logical: number, row: { version: number }) => {
@@ -55,16 +68,18 @@ export function historyStepVersions(
       // 読み直した版は外の変更を含みうる。以後この段はつながない。
       linkable = false;
       links.delete(key);
-    } else if (linkable) {
+    } else if (linkable && !removed.has(key)) {
       links.set(key, { logical, actual: written });
     }
     return writtenVersionOf(row);
   };
 
   return {
-    undoBase: () => baseFor(after, undoVersion),
+    undoBase: () => (undoUnhides ? undoVersion : baseFor(after, undoVersion)),
     redoBase: () =>
-      redoVersion === undefined ? undefined : baseFor(before, redoVersion),
+      redoUnhides || redoVersion === undefined
+        ? redoVersion
+        : baseFor(before, redoVersion),
     undone: (row: { version: number }) => {
       redoVersion = record(before, row);
     },

@@ -19,7 +19,7 @@ import type {
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
-import { dropHistoryLink, historyStepVersions } from "./historyVersionLink";
+import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -642,7 +642,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const versions = historyStepVersions(
       getCurrentProjectId(),
       id,
-      before.version,
+      before,
       updated,
       data,
     );
@@ -792,7 +792,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const versions = historyStepVersions(
         projectId,
         id,
-        before.version,
+        before,
         updated,
         changedPatch,
       );
@@ -1010,7 +1010,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
 
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
-    dropHistoryLink(getCurrentProjectId(), id);
+    stopHistoryLinking(getCurrentProjectId(), id);
     const stickies = createOwnerStickyMemory(getCurrentProjectId());
     // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
     let phases: CodexPhaseSnapshot | undefined;

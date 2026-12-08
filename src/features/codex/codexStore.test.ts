@@ -1406,6 +1406,92 @@ describe("codexStore", () => {
       },
     );
 
+    it("hidden を外す A は、B の Undo が版を進めた後に競合する", async () => {
+      await useCodexStore
+        .getState()
+        .update("codex-1", { contextMode: "hidden" });
+      const a = useGlobalHistoryStore.getState().past.at(-1)!;
+      await useCodexStore.getState().update("codex-1", { name: "B" });
+
+      await replay("undo");
+      await expect(a.undo()).rejects.toBeInstanceOf(CodexVersionConflictError);
+
+      expect(row).toMatchObject({ contextMode: "hidden", name: "アリス" });
+    });
+
+    it("hidden を戻した A の Redo は、別段の再生後に競合する", async () => {
+      row = { ...row!, contextMode: "hidden" };
+      useCodexStore.setState({ entries: [row], selectedEntry: row });
+      await useCodexStore.getState().update("codex-1", { summary: "C" });
+      await useCodexStore
+        .getState()
+        .update("codex-1", { contextMode: "mentioned" });
+      const a = useGlobalHistoryStore.getState().past.at(-1)!;
+      await useCodexStore.getState().update("codex-1", { name: "B" });
+
+      await replay("undo");
+      await replay("undo");
+      await replay("undo");
+      await replay("redo");
+      await expect(a.redo()).rejects.toBeInstanceOf(CodexVersionConflictError);
+
+      expect(row).toMatchObject({ contextMode: "hidden", name: "アリス" });
+    });
+
+    it("hidden へ戻す Undo は、名前更新の Undo 後も通る", async () => {
+      row = { ...row!, contextMode: "hidden" };
+      useCodexStore.setState({ entries: [row], selectedEntry: row });
+      await useCodexStore
+        .getState()
+        .update("codex-1", { contextMode: "mentioned" });
+      await useCodexStore.getState().update("codex-1", { name: "B" });
+
+      await replay("undo");
+      await replay("undo");
+
+      expect(row).toMatchObject({ contextMode: "hidden", name: "アリス" });
+    });
+
+    it("削除中に終わった B の Undo は、同 ID の再作成へ版対応を残さない", async () => {
+      await useCodexStore.getState().update("codex-1", { summary: "A" });
+      const a = useGlobalHistoryStore.getState().past.at(-1)!;
+      await useCodexStore.getState().update("codex-1", { name: "B" });
+
+      let releasePhases!: (phases: unknown) => void;
+      phaseSnapshot.readCodexPhasesForTrash.mockImplementationOnce(
+        () => new Promise((resolve) => (releasePhases = resolve)),
+      );
+      mockDeleteCodexEntry.mockImplementationOnce(async () => {
+        row = undefined;
+        return TEST_WRITE_RECEIPT;
+      });
+      mockListCodexEntries.mockResolvedValueOnce([]);
+      const removing = useCodexStore.getState().remove("codex-1");
+      await vi.waitFor(() =>
+        expect(phaseSnapshot.readCodexPhasesForTrash).toHaveBeenCalledWith(
+          "codex-1",
+        ),
+      );
+
+      await replay("undo");
+      releasePhases([]);
+      await removing;
+
+      await useCodexStore
+        .getState()
+        .create({ type: "character", name: "再作成" });
+      for (let version = 1; version < 6; version++) {
+        row = { ...row!, version: row!.version + 1 };
+      }
+
+      await expect(a.undo()).rejects.toBeInstanceOf(CodexVersionConflictError);
+      expect(row).toMatchObject({
+        name: "再作成",
+        summary: "主人公",
+        version: 6,
+      });
+    });
+
     it("書込み版が返らない Undo の後は、次の Undo が競合する", async () => {
       await useCodexStore.getState().update("codex-1", { name: "A" });
       await useCodexStore.getState().update("codex-1", { name: "B" });
