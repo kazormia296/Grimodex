@@ -2,7 +2,7 @@ import { usePhaseStore } from "@/features/codex/phaseStore";
 import { getSnippet } from "@/features/snippets/api";
 import { getCodexEntry } from "@/features/codex/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { getEventVersion } from "@/features/chronicle/version";
+import { getEvent } from "@/features/chronicle/api";
 import { getSceneVersion } from "@/features/tree/api";
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { useEditor } from "@tiptap/react";
@@ -852,7 +852,7 @@ export function useEditorPaneSave({
     }
 
     let persistedBinding = snapshot.binding;
-    // 項目と断片は、版と本文を同じ 1 回の読みから取る（一覧は絞り込みで入れ替わる）。
+    // 項目・断片・出来事は、版と本文を同じ 1 回の読みから取る（一覧は絞り込みで入れ替わる）。
     let storedRow: { content: string | null } | undefined;
     if (
       snapshot.binding.kind === "codex" &&
@@ -889,14 +889,12 @@ export function useEditorPaneSave({
       persistedBinding = { ...snapshot.binding, loadedVersion: row.version };
       storedRow = row;
     } else if (snapshot.binding.kind === "chronicle-event") {
-      const version = await getEventVersion(
-        getCurrentProjectId(),
-        snapshot.binding.id,
-      );
-      if (version === null) {
+      const row = await getEvent(getCurrentProjectId(), snapshot.binding.id);
+      if (!row) {
         throw new Error(`Event '${snapshot.binding.id}' no longer exists`);
       }
-      persistedBinding = { ...snapshot.binding, loadedVersion: version };
+      persistedBinding = { ...snapshot.binding, loadedVersion: row.version };
+      storedRow = { content: row.detail };
     } else if (snapshot.binding.kind === "tree") {
       const version = await getSceneVersion(snapshot.binding.id);
       persistedBinding = { ...snapshot.binding, loadedVersion: version };
