@@ -1379,7 +1379,7 @@ function hasLocalSceneDraft(nodeId: string): boolean {
  * ディスクの Markdown が DB の本文と同じか。DB の本文を Markdown に往復させた
  * 形でも比べる（末尾の空の段落などは往復で落ちる）。
  */
-function isSameBody(persisted: string, markdown: string): boolean {
+export function isSameBody(persisted: string, markdown: string): boolean {
   const normalized = (md: string) =>
     normalizePmJsonForComparison(JSON.stringify(markdownToPmJson(md)));
   const incoming = normalized(markdown);

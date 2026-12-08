@@ -4937,6 +4937,8 @@
     "noPrevVersion": "No previous version to compare",
     "restored": "Restored",
     "restoreFailed": "Restore failed",
+    "restoreFileChanged": "Can't restore: the file was changed outside the app",
+    "restoredFileNotWritten": "Restored, but the file couldn't be updated",
     "restoreTitle": "Restore Revision",
     "restoreConfirmMsg": "Restore to this revision?",
     "restoreNote": "Current content will be saved as a snapshot.",
