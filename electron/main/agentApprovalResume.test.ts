@@ -359,6 +359,21 @@ describe("agentApprovalResume", () => {
     },
   );
 
+  it("drops the registration when the turn finishes before begin", async () => {
+    const f = await fixture();
+    await expect(f.submit()).resolves.toEqual(opened);
+    expect(f.waits.size).toBe(1);
+
+    // 自然な終了には閉じた状態が付かないので、changed の掃除は登録を外さない。
+    f.runs.close(runKey, "finished");
+
+    expect(f.setTimer.mock.results[0]?.value).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(f.waits.size).toBe(0));
+    await expect(f.wiring.begin(call)).resolves.toEqual(refused);
+    expect(f.transact).not.toHaveBeenCalled();
+    expect(f.recorder.readInteraction(interactionId)?.status).toBe("pending");
+  });
+
   it("keeps a reopened wait registered after an interruption in the same process", async () => {
     const f = await fixture();
     await expect(f.submit()).resolves.toEqual(opened);

@@ -186,9 +186,16 @@ export function createAgentApprovalResume({
           return unavailable;
         }
         attached = reservation.attach(interactionId, reopened.completion);
-        return attached
-          ? { kind: "opened", expiresAt: reopened.expiresAt }
-          : unavailable;
+        if (!attached) return unavailable;
+        // begin の前に決着した待ちの登録は外す。自然な終了には閉じた状態が
+        // 付かず、changed の掃除では外れない（従来の経路は begin まで登録しない）。
+        const entry = registered;
+        const dropUnclaimed = () => {
+          if (!reservation.hasBegun() && waits.get(interactionId) === entry)
+            waits.drop(interactionId);
+        };
+        void reopened.completion.then(dropUnclaimed, dropUnclaimed);
+        return { kind: "opened", expiresAt: reopened.expiresAt };
       } finally {
         if (!attached) {
           reservation.release();

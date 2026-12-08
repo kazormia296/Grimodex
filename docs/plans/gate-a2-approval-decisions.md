@@ -360,7 +360,7 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 | Stop                                   | aborted                            | 消える                                              | 記録器の停止の扱い         | 記録器の停止の扱い                       |
 | profile の切替・workspace の切替・quit | aborted（`closeAll`）              | 消える                                              | pending のまま             | 記録器が中断する                         |
 | 窓の破棄・再読込                       | aborted（`closeSender`）           | 消える                                              | pending のまま             | 記録器の扱い                             |
-| 回の終了・中断の通知                   | aborted（`close`）                 | 消える                                              | 変えない                   | 変えない                                 |
+| 回の終了・中断の通知                   | aborted（`close`）                 | 消える（`begin` の前なら対応表の登録も外す）        | 変えない                   | 変えない                                 |
 | 同じ鍵の二重の結び直し                 | 先の待ちを残し、後は `unavailable` | 増やさない                                          | 変えない                   | 変えない                                 |
 | 前の `begin` が未決着の間の出し直し    | 作らない（`unavailable`）          | 前の預かりを残す                                    | pending のまま             | 呼び手が中断へ戻す。次の再開で通る       |
 | 同じ回の記録で開いた呼び出しの出し直し | 作らない（`unavailable`）          | 増やさない                                          | 変えない                   | 変えない                                 |
