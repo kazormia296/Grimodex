@@ -131,6 +131,10 @@ async function compare() {
   const [adopt] = await screen.findAllByRole("button", {
     name: "この枠を採用",
   });
+  // 採用の対象の控えは、結果を描画した後の effect で入る。ボタンが見えた直後は
+  // まだのことがあり、その間の click は何も知らせずに捨てられる（負荷の高い CI で
+  // append が 0 回になった）。React の保留中の仕事を流してから返す。
+  await act(async () => {});
   return { adopt, editor, input, key };
 }
 
