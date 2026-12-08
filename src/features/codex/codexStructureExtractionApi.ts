@@ -5845,7 +5845,15 @@ export async function rebindCodexStructureProposal(args: {
           : proposal,
       ),
     });
-    await adoptRevisedRelations(scope);
+    // Native が版を足すのは、自動の「適用不要」だった関係だけ。
+    await adoptRevisedRelations(
+      scope,
+      new Set(
+        before.relationProposals
+          .filter((row) => row.applicability === "already-satisfied")
+          .map((row) => row.proposalId),
+      ),
+    );
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
       await persistNewlySatisfiedRelationDecisions(before, after);
@@ -5854,14 +5862,17 @@ export async function rebindCodexStructureProposal(args: {
 }
 
 /**
- * 結び先の選び直しで Native が足した関係の新しい版を、その行だけ取り込む。画面の全体は差し替えない
- * （読んでいる間の別の判断を巻き戻さない）。読めなくても投げない（結び先の保存は済んでいる。
- * 古い版への判断は Native が断り、その時に読み直す）。
+ * 結び先の選び直しで Native が足した関係の新しい版を、その行だけ取り込む。対象は渡した行だけで、画面の
+ * 全体は差し替えない（読んでいる間の別の判断や、共有された古い読み取りで巻き戻さない）。読めなくても
+ * 投げない（結び先の保存は済んでいる。古い版への判断は Native が断り、その時に読み直す）。
  */
-async function adoptRevisedRelations(scope: ReviewEditScope): Promise<void> {
+async function adoptRevisedRelations(
+  scope: ReviewEditScope,
+  candidates: ReadonlySet<string>,
+): Promise<void> {
+  if (candidates.size === 0) return;
   const projection = useCodexStructureExtractionStore.getState().projection;
   if (!reviewEditScopeMatches(projection, scope) || !projection) return;
-  if (projection.relationProposals.length === 0) return;
   const seen = new Map(
     projection.relationProposals.map((row) => [row.proposalId, row.revisionId]),
   );
@@ -5891,6 +5902,7 @@ async function adoptRevisedRelations(scope: ReviewEditScope): Promise<void> {
       const revised = next.get(row.proposalId);
       // 読んでいる間に手元で版が進んだ行は、そのまま残す。
       return revised &&
+        candidates.has(row.proposalId) &&
         revised.revisionId !== row.revisionId &&
         seen.get(row.proposalId) === row.revisionId
         ? revised

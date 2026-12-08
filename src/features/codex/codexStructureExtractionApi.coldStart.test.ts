@@ -1206,6 +1206,16 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
     ).toMatchObject({ revisionId: "rev-rel-2", status: "unreviewed" });
 
     // 読み直しに失敗しても、保存の済んだ結び先の選び直しは失敗にしない。
+    const adopted = useCodexStructureExtractionStore.getState().projection!;
+    useCodexStructureExtractionStore.setState({
+      projection: {
+        ...adopted,
+        relationProposals: adopted.relationProposals.map((row) => ({
+          ...row,
+          applicability: "already-satisfied" as const,
+        })),
+      },
+    });
     appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-entity-3" });
     getRunReviewBundleMock.mockRejectedValueOnce(
       new Error("bundle read failed"),
@@ -1220,6 +1230,29 @@ describe("getCodexStructureExtractionReview cold-start restore", () => {
     expect(
       useCodexStructureExtractionStore.getState().projection?.proposals[0],
     ).toMatchObject({ revisionId: "rev-entity-3", status: "unreviewed" });
+
+    // 適用不要でなかった行は、読み直しの結果で置き換えない（古い読み取りで巻き戻さない）。
+    const current = useCodexStructureExtractionStore.getState().projection!;
+    useCodexStructureExtractionStore.setState({
+      projection: {
+        ...current,
+        relationProposals: current.relationProposals.map((row) => ({
+          ...row,
+          revisionId: "rev-rel-9",
+          applicability: "applicable" as const,
+        })),
+      },
+    });
+    appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-entity-4" });
+    await rebindCodexStructureProposal({
+      proposalId: "prop-entity-cold",
+      entityRef: "K0002",
+    });
+    expect(getRunReviewBundleMock).toHaveBeenCalledTimes(3);
+    expect(
+      useCodexStructureExtractionStore.getState().projection
+        ?.relationProposals[0]?.revisionId,
+    ).toBe("rev-rel-9");
   });
 
   it("prefers entityTitles over artifact labels after endpoint swap", async () => {

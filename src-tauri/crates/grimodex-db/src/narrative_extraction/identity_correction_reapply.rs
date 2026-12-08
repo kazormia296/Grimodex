@@ -2487,6 +2487,36 @@ mod tests {
         }).expect("seed saved catalog and relation");
     }
 
+    /// 開き直し（作者の選び直しの経路）は、規則の当て直しからは入らない。当て直しは、承認の後で
+    /// 自動の適用不要になった関係も作者の判断があるものとして触らない。
+    #[test]
+    fn rule_reapply_never_reopens_an_approved_relation() {
+        use super::super::repository::{append_decision, append_human_decision};
+
+        let db = fixture();
+        seed_relation_rematch(&db, "K0001", "知人");
+        let decision = |status: &str, decision_json| AppendDecisionPayload {
+            run_id: RUN_ONE.to_owned(),
+            project_id: PROJECT_ID.to_owned(),
+            proposal_id: "relation".to_owned(),
+            revision_id: "relation-r1".to_owned(),
+            decision: status.to_owned(),
+            decision_json,
+            created_by: None,
+        };
+        append_human_decision(&db, decision("approved", None)).expect("author approval");
+        let noop = json!({"reason": "already-satisfied", "existingRelationRef": "R0001"});
+        append_decision(&db, decision("deferred", Some(noop))).expect("automatic noop");
+        let before = proposal_state(&db, "relation");
+        reapply(&db, "rule-current").expect("reapply");
+        assert_eq!(proposal_state(&db, "relation"), before);
+        // 開き直しを呼ぶのは、作者の版の追加の入口の 1 か所だけ。
+        let calls = include_str!("repository.rs")
+            .matches("reopen_after_entity_rebind(")
+            .count();
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn reapplied_relation_matches_saved_catalog_after_binding() {
         for (label, expected_status) in [
@@ -2517,7 +2547,10 @@ mod tests {
 
     #[test]
     fn entity_rebind_reopens_only_automatic_relation_and_rejects_old_decision() {
-        use super::super::repository::{append_decision, append_human_decision, append_revision};
+        use super::super::repository::{
+            append_decision, append_human_decision, append_revision, is_run_resumable_for_review,
+        };
+        use super::super::IsRunResumableForReviewPayload;
 
         for status in [
             "deferred",
@@ -2526,9 +2559,32 @@ mod tests {
             "approved",
             "approved-then-automatic",
             "still-matched",
+            "applied",
         ] {
             let db = fixture();
             seed_relation_rematch(&db, "K0002", "　知人  ");
+            // 選び直す提案に依存しない関係は、照合が合わなくても開き直さない。
+            db.with_conn(|conn| {
+                insert_relation(
+                    conn,
+                    RUN_ONE,
+                    "unrelated",
+                    "deferred",
+                    Some("already-satisfied"),
+                )?;
+                let payload = json!({"version": 1, "reviewPayload": {
+                    "subjectEntityId": "left", "objectEntityId": "missing"}});
+                conn.execute(
+                    "UPDATE narrative_proposals SET payload_json = ?1 WHERE id = 'unrelated'",
+                    [payload.to_string()],
+                )?;
+                if status == "applied" {
+                    mark_applied(conn, "relation")?;
+                }
+                Ok(())
+            })
+            .expect("seed unrelated and applied relations");
+            let unrelated = proposal_state(&db, "unrelated");
             let decision = |status: &str| AppendDecisionPayload {
                 run_id: RUN_ONE.to_owned(),
                 project_id: PROJECT_ID.to_owned(),
@@ -2550,7 +2606,7 @@ mod tests {
                     },
                 )
                 .expect("existing approved-to-noop path");
-            } else if !matches!(status, "deferred" | "still-matched") {
+            } else if !matches!(status, "deferred" | "still-matched" | "applied") {
                 append_human_decision(&db, decision(status))
                     .expect("set protected author decision");
             }
@@ -2585,6 +2641,7 @@ mod tests {
                 },
             )
             .expect("rebind endpoint");
+            assert_eq!(proposal_state(&db, "unrelated"), unrelated);
             let after = proposal_state(&db, "relation");
             // 承認の後で自動の適用不要になった関係も、合わなくなれば未確認へ戻す。
             if !matches!(status, "deferred" | "approved-then-automatic") {
@@ -2607,6 +2664,35 @@ mod tests {
                 assert_eq!(old, "relation-r1");
                 Ok(())
             }).expect("old decision preserved");
+            // 開き直した関係は、他の提案を終えても「確認が残る」に数える。
+            let resumable = || {
+                is_run_resumable_for_review(
+                    &db,
+                    IsRunResumableForReviewPayload {
+                        project_id: PROJECT_ID.to_owned(),
+                        run_id: RUN_ONE.to_owned(),
+                        surface_path_id: CODEX_STRUCTURE_SURFACE_PATH.to_owned(),
+                    },
+                )
+                .expect("check remaining review")
+                .resumable
+            };
+            let reject = |proposal_id: &str| {
+                append_human_decision(
+                    &db,
+                    AppendDecisionPayload {
+                        proposal_id: proposal_id.to_owned(),
+                        revision_id: proposal_state(&db, proposal_id).1,
+                        ..decision("rejected")
+                    },
+                )
+                .expect("reject");
+            };
+            reject("target");
+            reject("left");
+            assert!(resumable());
+            reject("relation");
+            assert!(!resumable());
         }
     }
 
