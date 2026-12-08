@@ -984,3 +984,9 @@ fn a_foreshadow_stays_writable_after_its_linked_entry_is_removed() -> Result<()>
 
 #[path = "chat_source_unlink_feed_tests.rs"]
 mod chat_source_unlink_feed_tests;
+
+#[path = "schema_cascade_feed_pin_tests.rs"]
+mod schema_cascade_feed_pin_tests;
+
+#[path = "schema_cascade_feed_run_tests.rs"]
+mod schema_cascade_feed_run_tests;
