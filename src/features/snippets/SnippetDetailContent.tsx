@@ -48,10 +48,7 @@ import {
 } from "@/features/editor/sceneContentStore";
 import { TagSelector } from "@/features/codex/components/TagSelector";
 import { TagsChip } from "@/features/codex/components/TagsChip";
-import {
-  listSnippetEntryTags,
-  setSnippetEntryTags,
-} from "@/features/codex/tagApi";
+import { listSnippetEntryTags } from "@/features/codex/tagApi";
 import type { CodexTag } from "@/features/codex/tagApi";
 import { useFitsInline } from "@/hooks/useFitsInline";
 import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSync";
@@ -161,6 +158,8 @@ export function SnippetDetailContent({
   const editGenerationRef = useRef(0);
   const editorInstanceIdRef = useRef(createEditorInstanceId("snippet-mini"));
   const scheduleAutoSaveRef = useRef<() => void>(() => {});
+  /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
+  const cancelAutoSaveRef = useRef<() => void>(() => {});
   /** 中央がこの本文を持つ間と、その後の読み直しまで true。受け渡しの hook が設定する。 */
   const bodyBlockedRef = useRef(false);
   /** 描画の値と、再描画の前の登録の両方を見る。 */
@@ -382,6 +381,20 @@ export function SnippetDetailContent({
     if (!editor) return;
     let cancelled = false;
     draftBase.reloading += 1;
+    // 共有の帯は中央の読み直しの成功でも消える。下書きがある欄は、自分の読み直しが
+    // 成功するまで自分の帯で自動保存を止める（止めないと、版だけ届いた後に下書きが
+    // 外の値を上書きする）。
+    const holdDraft = () => {
+      if (!titleDirtyRef.current && !contentDirtyRef.current) return;
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: draft.draftKey!,
+        sceneId: snippet.id,
+        domain: "snippet",
+        opType: "snippet.update",
+        entityId: snippet.id,
+      });
+    };
+    holdDraft();
     void (async () => {
       try {
         const latest = await getSnippet(getCurrentProjectId(), snippet.id);
@@ -389,6 +402,9 @@ export function SnippetDetailContent({
           throw new Error(`Snippet '${snippet.id}' no longer exists`);
         }
         if (cancelled) return;
+        // 下書きは保存先を読めてから捨てる。先に捨てると、読みに失敗した時に保存も
+        // 退避もされなくなる（帯が出ている間は、自動保存は止まっている）。
+        cancelAutoSaveRef.current();
         draftBase.load(latest);
         loadedVersionRef.current = latest.version;
         savedTitleRef.current = latest.title;
@@ -421,6 +437,11 @@ export function SnippetDetailContent({
             reason: error instanceof Error ? error.message : String(error),
           }),
         );
+        if (!cancelled) {
+          // 読んでいる間に保存が済んで下書きが無くなっていれば、帯を残さない。
+          if (titleDirtyRef.current || contentDirtyRef.current) holdDraft();
+          else useExternalWriteStore.getState().shiftConflict(draft.draftKey!);
+        }
       } finally {
         draftBase.reloading -= 1;
       }
@@ -700,6 +721,7 @@ export function SnippetDetailContent({
     flush: flushAutoSave,
   } = autoSave;
   scheduleAutoSaveRef.current = scheduleAutoSave;
+  cancelAutoSaveRef.current = cancelAutoSave;
 
   /** 中央が DB を読む前の保存。本文が保存できなければ reject する。 */
   const flushOwnDrafts = async () => {
@@ -856,10 +878,6 @@ export function SnippetDetailContent({
     snippet.id,
   ]);
 
-  const handleReload = useCallback(() => {
-    cancelAutoSave();
-  }, [cancelAutoSave]);
-
   /** 履歴とコピーに渡す本文。読めない間は editor の中身ではなく原文。 */
   function currentContent(read: (live: NonNullable<typeof editor>) => string) {
     if (unreadableRef.current) {
@@ -929,7 +947,6 @@ export function SnippetDetailContent({
           await handleKeepMine();
           draft.drop();
         }}
-        onReload={handleReload}
       />
       {/* ===== Header (Codex-aligned) ===== */}
       <div className="shrink-0 px-7 pt-3">
@@ -1030,14 +1047,15 @@ export function SnippetDetailContent({
               />
               {tagsFit.fits ? (
                 <TagSelector
+                  entityKind="snippet"
                   entryId={snippet.id}
                   entryType="snippet"
                   selectedTags={selectedTags}
                   onTagsChange={setSelectedTags}
-                  persistTags={setSnippetEntryTags}
                 />
               ) : (
                 <TagsChip
+                  entityKind="snippet"
                   entryId={snippet.id}
                   entryType="snippet"
                   selectedTags={selectedTags}

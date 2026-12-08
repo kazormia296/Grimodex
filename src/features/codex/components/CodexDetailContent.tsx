@@ -14,6 +14,7 @@ import {
   LineSquiggle,
   AlertTriangle,
 } from "lucide-react";
+import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useRevisionStore } from "@/features/revision/revisionStore";
 import { createRevision, pruneRevisions } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
@@ -254,6 +255,8 @@ export function CodexDetailContent({
   const queuedWritesRef = useRef(0);
   const editGenerationRef = useRef(0);
   const pendingStructuralPatchRef = useRef<Parameters<typeof update>[1]>({});
+  /** 最後に求めたタグの一覧。列で待った保存も、自分の古い値でなくこれを送る。 */
+  const latestTagsCacheRef = useRef<string | null>(null);
   const previousEntryIdRef = useRef(entry.id);
   const editorInstanceIdRef = useRef(createEditorInstanceId("codex-mini"));
   const documentKey = useMemo<DetailDraftSource>(
@@ -421,6 +424,10 @@ export function CodexDetailContent({
     };
   }, [documentKey, entry.id]);
 
+  /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
+  const cancelTextSavesRef = useRef<() => void>(() => {});
+  const hasUnsavedDraftRef = useRef<() => boolean>(() => false);
+
   useEffect(() => {
     const seen = seenExternalReloadRef.current;
     const next = {
@@ -436,6 +443,20 @@ export function CodexDetailContent({
 
     let cancelled = false;
     draftBase.reloading += 1;
+    // 共有の帯は中央の読み直しの成功でも消える。下書きがある欄は、自分の読み直しが
+    // 成功するまで自分の帯で自動保存を止める（止めないと、版だけ届いた後に下書きが
+    // 外の値を上書きする）。
+    const holdDraft = () => {
+      if (!hasUnsavedDraftRef.current()) return;
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: draft.draftKey!,
+        sceneId: entry.id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: entry.id,
+      });
+    };
+    holdDraft();
     void (async () => {
       try {
         // Let a structural write that was already dispatched settle before
@@ -448,6 +469,9 @@ export function CodexDetailContent({
         }
         if (cancelled) return;
 
+        // 下書きは保存先を読めてから捨てる。先に捨てると、読みに失敗した時に保存も
+        // 退避もされなくなる（帯が出ている間は、自動保存は止まっている）。
+        cancelTextSavesRef.current();
         pendingStructuralPatchRef.current = {};
         editGenerationRef.current += 1;
         replaceDraftFromEntry(latest);
@@ -462,6 +486,9 @@ export function CodexDetailContent({
       } catch (error) {
         if (cancelled) return;
         toast.error(i18next.t("autoSave.failed", { reason: rootCause(error) }));
+        // 読んでいる間に保存が済んで下書きが無くなっていれば、帯を残さない。
+        if (hasUnsavedDraftRef.current()) holdDraft();
+        else useExternalWriteStore.getState().shiftConflict(draft.draftKey!);
       } finally {
         draftBase.reloading -= 1;
       }
@@ -542,6 +569,7 @@ export function CodexDetailContent({
         ...pendingStructuralPatchRef.current,
         ...patch,
       };
+      if (patch.tagsCache != null) latestTagsCacheRef.current = patch.tagsCache;
       markDirty();
       // 本文を運ぶ保存だけが、保存前の版を渡さない。名前の保存も本文を運ばないので渡し、
       // その版を持つ未保存の中央は版だけを引き継ぐ。引き継がないと、名前の確定の直後から
@@ -550,6 +578,10 @@ export function CodexDetailContent({
       // 波及が詳細欄の未保存の本文を上書きする、という並びは成り立たない。
       const writesBody = patch.content !== undefined;
       const write = enqueueVersionedWrite(async (baseVersion) => {
+        // 列で待つ間にタグが変わったら、古い集合ではなく最後の集合を送る。
+        if (patch.tagsCache !== undefined) {
+          patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
+        }
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
           draftBase.wrote(patch);
@@ -868,6 +900,9 @@ export function CodexDetailContent({
     const pendingStructuralPatch = {
       ...pendingStructuralPatchRef.current,
     };
+    // タグは関連の保存が tags_cache まで書いている。保存待ちに残った一覧は送り直さない。
+    delete pendingStructuralPatch.tagsCache;
+    pendingStructuralPatchRef.current = { ...pendingStructuralPatch };
     if (Object.keys(pendingStructuralPatch).length > 0) {
       const outcome = await persistStructuralPatch(pendingStructuralPatch);
       if (!outcome.persisted) {
@@ -912,11 +947,30 @@ export function CodexDetailContent({
     scheduleSummarySave,
   ]);
 
-  const handleReload = useCallback(() => {
+  cancelTextSavesRef.current = () => {
     cancelSummarySave();
     cancelContentSave();
     cancelNotesSave();
-  }, [cancelContentSave, cancelNotesSave, cancelSummarySave]);
+  };
+  hasUnsavedDraftRef.current = () =>
+    (
+      [
+        ["summary", summaryAutoSave, summaryRef],
+        ["content", contentAutoSave, contentRef],
+        ["notes", notesAutoSave, notesRef],
+      ] as const
+    ).some(([field, autoSave, value]) => {
+      const status = autoSave.status();
+      // 「保存中」は書いた後の版づくりの間も続くので、保存した値と違う時だけ数える。
+      return (
+        status === "unsaved" ||
+        (status === "saving" && value.current !== draftBase.saved[field])
+      );
+    }) ||
+    // 一覧の控え（tagsCache）はタグの保存が書いているので、下書きに数えない。
+    Object.keys(pendingStructuralPatchRef.current).some(
+      (key) => key !== "tagsCache",
+    );
 
   const handleTypeChange = async (newType: CodexEntryType) => {
     setType(newType);
@@ -1289,7 +1343,6 @@ export function CodexDetailContent({
           await handleKeepMine();
           draft.drop();
         }}
-        onReload={handleReload}
       />
       {readOnly && <CodexEditLockBanner />}
       <CodexEntryHeader
@@ -1317,10 +1370,15 @@ export function CodexDetailContent({
         }}
         onAliasesChange={(a) => void handleAliasesChange(a)}
         onOpenReadings={() => handleTabChange("tracking")}
-        onTagsChange={(tags) => {
+        onTagsChange={(tags, meta) => {
           // アルファベット順に揃えてリストとの表示順を一致させる
           const sorted = [...tags].sort((a, b) => a.name.localeCompare(b.name));
           setSelectedTags(sorted);
+          // 保存前の先回りの一覧は手元の古い集合なので、書かない。
+          if (meta?.saved === false) return;
+          // 終了や切替の受付が止まった後は書かない。一覧の控えはタグの保存が書いていて、
+          // ここで書くと拒まれ、未保存の印が残って終了が止まる。
+          if (!canScheduleQuiescenceMutation()) return;
           // tagsCache をストアに同期（{name,color}[] 形式）
           void persistStructuralPatch({
             tagsCache: JSON.stringify(
