@@ -239,8 +239,17 @@ export function SnippetDetailContent({
   useEffect(() => {
     const instanceId = editorInstanceIdRef.current;
     let active = true;
-    const handlePeerSave = (binding: LoadedEditorBinding) => {
+    const handlePeerSave = (
+      binding: LoadedEditorBinding,
+      _content?: object,
+      _context?: unknown,
+      _bodylessFrom?: number,
+      comparedVersion?: number,
+    ) => {
       if (binding.kind === "snippet" && binding.id === snippet.id) {
+        // 版は、相手が照合した版が手元の版の時だけ進める。違えば手元が見ていない書込みが
+        // あり、版だけ進めると次の保存がそれを黙って上書きする。題の取込みは今のまま。
+        const advances = () => comparedVersion === loadedVersionRef.current;
         const latest = useSnippetStore
           .getState()
           .entries.find((candidate) => candidate.id === snippet.id);
@@ -253,7 +262,7 @@ export function SnippetDetailContent({
           // 詳細欄が保存後の本文を持たない時は進めない。後の本文の保存が消すため。
           if (
             latest?.version === binding.loadedVersion &&
-            binding.loadedVersion === loadedVersionRef.current + 1 &&
+            advances() &&
             latest.title === savedTitleRef.current &&
             holdsBodyRef.current(latest.content)
           ) {
@@ -266,10 +275,7 @@ export function SnippetDetailContent({
           savedTitleRef.current = latest.title;
           titleRef.current = latest.title;
           setTitle(latest.title);
-          loadedVersionRef.current = Math.max(
-            loadedVersionRef.current,
-            binding.loadedVersion,
-          );
+          if (advances()) loadedVersionRef.current = binding.loadedVersion;
           return;
         }
         // Search/filter state may omit the selected snippet from `entries`.
@@ -289,10 +295,7 @@ export function SnippetDetailContent({
             savedTitleRef.current = persisted.title;
             titleRef.current = persisted.title;
             setTitle(persisted.title);
-            loadedVersionRef.current = Math.max(
-              loadedVersionRef.current,
-              persisted.version,
-            );
+            if (advances()) loadedVersionRef.current = binding.loadedVersion;
           })
           .catch((error) => {
             debugLog.warn(
@@ -701,7 +704,7 @@ export function SnippetDetailContent({
         kind: "snippet",
         id: snippetId,
         loadedVersion: outcome.version,
-      }, undefined, undefined, saveContent ? undefined : baseVersion);
+      }, undefined, undefined, saveContent ? undefined : baseVersion, baseVersion);
       if (saveTitle) savedTitleRef.current = titleSnapshot;
       if (saveTitle && titleRef.current.trim() === titleSnapshot) {
         titleDirtyRef.current = false;
