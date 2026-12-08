@@ -89,6 +89,7 @@ interface World {
   /** The reading order the port answers; default: the scenes of `nodes` in array order. */
   readingOrder?: ReadonlyMap<string, number>;
   lang?: CoreUiLanguage;
+  resultTokenCap?: number;
 }
 
 function makeCtx(world: World = {}) {
@@ -154,6 +155,7 @@ function makeCtx(world: World = {}) {
     countTokens: (text) => text.length,
     getUiLanguage,
     chronicle,
+    resultTokenCap: world.resultTokenCap,
   };
   return {
     executors: createChronicleReadExecutors(ctx),
@@ -164,6 +166,108 @@ function makeCtx(world: World = {}) {
     nodes,
   };
 }
+
+describe("budgeted chronicle lists", () => {
+  const largeTitle = '「昔の出来事」"🦉'.repeat(100);
+
+  it("counts only matching kinds and uses date spans for month, year and undated rows", async () => {
+    const world: World = {
+      resultTokenCap: 500,
+      nodes: [
+        scene("s3", "a2", {
+          chronicleStartTime: 800,
+          chronicleStartGranularity: "day",
+        }),
+      ],
+      events: [
+        event("omit-year", {
+          startTime: 10,
+          startGranularity: "year",
+          title: largeTitle,
+        }),
+        event("omit-month", {
+          startTime: 30,
+          startGranularity: "month",
+          title: largeTitle,
+        }),
+        event("kept", { startTime: 800 }),
+        event("omit-undated", {
+          startTime: 0,
+          startGranularity: "none",
+          title: largeTitle,
+        }),
+        event("filtered-birth", {
+          kind: "birth",
+          startTime: 0,
+          title: largeTitle,
+        }),
+      ],
+    };
+    const result = await makeCtx(world).executors.list_events({
+      kind: "generic",
+    });
+    expect(result.content).toMatchObject({
+      omitted: { earlier: 2, later: 0, undated: 1 },
+      events: [{ id: "kept", position: "concurrent" }],
+    });
+    // 履歴の件数は、省く前の数。
+    expect(result.summary).toBe("4 events");
+    expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+    expect(JSON.stringify(result)).not.toMatch(/omit-|filtered-birth/u);
+  });
+
+  it("keeps linked events first even when the current scene has no date", async () => {
+    const result = await makeCtx({
+      resultTokenCap: 420,
+      events: [
+        event("dated", { startTime: 50, title: largeTitle }),
+        event("linked"),
+      ],
+      sceneEvents: [{ sceneId: "s3", eventId: "linked" }],
+    }).executors.list_events({});
+    expect(result.content).toMatchObject({
+      currentScene: { time: { source: "none" } },
+      omitted: { earlier: 0, later: 1, undated: 0 },
+      events: [{ id: "linked", position: "current" }],
+    });
+  });
+
+  it("calculates each age before dropping the birth row", async () => {
+    const world: World = {
+      names: { c1: "Alice" },
+      events: [
+        event("omitted-birth", {
+          kind: "birth",
+          startTime: 0,
+          primaryCodexId: "c1",
+          title: largeTitle,
+        }),
+        event("kept", { startTime: 720, primaryCodexId: "c1" }),
+      ],
+      sceneEvents: [{ sceneId: "s3", eventId: "kept" }],
+    };
+    const params = { codexId: "c1" };
+    const full = await makeCtx(world).executors.get_character_timeline(params);
+    const result = await makeCtx({
+      ...world,
+      resultTokenCap: 500,
+    }).executors.get_character_timeline(params);
+    expect(full.content).toMatchObject({
+      events: [
+        { id: "omitted-birth", ageAtEvent: 0 },
+        { id: "kept", ageAtEvent: 2 },
+      ],
+    });
+    expect(result.content).toMatchObject({
+      character: "Alice",
+      omitted: { earlier: 1, later: 0, undated: 0 },
+      events: [{ id: "kept", ageAtEvent: 2 }],
+    });
+    expect(result.summary).toBe("2 events for Alice");
+    expect(result.tokensUsed).toBe(JSON.stringify(result.content).length);
+    expect(JSON.stringify(result)).not.toContain("omitted-birth");
+  });
+});
 
 /** The ports of the four tools, in one place: a tool that has no project must touch none of them. */
 function portCalls(c: ReturnType<typeof makeCtx>): number {

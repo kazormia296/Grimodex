@@ -34,6 +34,7 @@ import {
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import {
   createEditorInstanceId,
+  detailDraftKey,
   type DocumentKey,
   type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
@@ -414,6 +415,24 @@ export function DetailsTab({
             onFailure: (cause) => {
               failureCause = cause;
             },
+            // 拒まれた文は残っているので、帯で「保持」か「再読み込み」を選んで
+            // もらう。帯が無いと、古い版のままの保存が拒まれ続ける。
+            onConflict: () => {
+              if (
+                phaseRetiredRef.current ||
+                (!pendingPhaseSummariesRef.current.has(phaseId) &&
+                  !pendingPhaseContentsRef.current.has(phaseId))
+              ) {
+                return;
+              }
+              useExternalWriteStore.getState().pushConflict({
+                documentKey: detailDraftKey(documentKeyForPhase(phaseId)),
+                sceneId: entry.id,
+                domain: "codex",
+                opType: "codex.update",
+                entityId: entry.id,
+              });
+            },
           });
           if (!updated) {
             throw new AlreadyNotifiedSaveError(
@@ -463,7 +482,7 @@ export function DetailsTab({
       );
       return run;
     },
-    [updatePhase],
+    [documentKeyForPhase, entry.id, updatePhase],
   );
 
   // フェーズsummaryのローカル状態（入力ラグ防止）

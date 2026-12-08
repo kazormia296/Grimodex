@@ -86,6 +86,42 @@ void _toolDefinitionTypesAreMutuallyAssignable;
 void _parameterSchemaTypesAreMutuallyAssignable;
 
 describe("M4 の定義 module と renderer の snapshot の drift（DR-MP4-30）", () => {
+  it.each([
+    ["AGENT_TOOLS", AGENT_TOOLS],
+    ["M4 の定義", createM4ReadToolDefinitions()],
+    ["M4 の決定的な一覧", getDeterministicM4ReadTools()],
+    ["research sub-agent", getResearchSubagentTools()],
+  ] as const)("%s は年表ツールと説明の参照先を揃える", (_label, tools) => {
+    const chronicleNames = [
+      "list_events",
+      "get_event_detail",
+      "get_character_timeline",
+      "search_events",
+    ];
+    const names = tools.map((tool) => tool.name);
+    if (chronicleNames.some((name) => names.includes(name))) {
+      expect(names).toEqual(expect.arrayContaining(chronicleNames));
+    }
+    if (
+      tools.some((tool) => tool.description.includes("(as in list_events)"))
+    ) {
+      expect(names).toContain("list_events");
+    }
+  });
+
+  it.each(["get_event_detail", "get_character_timeline", "search_events"])(
+    "%s の短い説明は current と推定日の扱いを明記する",
+    (name) => {
+      const tool = createM4ReadToolDefinitions().find((t) => t.name === name);
+      expect(tool?.description).toContain(
+        "'current' means the author linked the event to this scene, even if its date is earlier, later, or missing",
+      );
+      expect(tool?.description).toContain(
+        "with an estimated scene date, overlapping events are 'before'",
+      );
+    },
+  );
+
   it("M4 の名前は 21 本で重複せず、AGENT_TOOLS の宣言順の部分集合と同じ並び", () => {
     expect(M4_READ_TOOL_NAMES).toHaveLength(21);
     expect(M4.size).toBe(21);
