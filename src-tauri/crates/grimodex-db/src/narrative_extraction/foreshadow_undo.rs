@@ -29,7 +29,7 @@ fn ensure_scene_in_project(
 ) -> anyhow::Result<()> {
     let count: i64 = conn.query_row(
         "SELECT COUNT(*) FROM tree_nodes
-          WHERE id = ?1 AND project_id = ?2 AND node_type = 'scene'",
+          WHERE id = ?1 AND project_id = ?2 AND node_type IN ('scene', 'note')",
         params![scene_id, project_id],
         |row| row.get(0),
     )?;
