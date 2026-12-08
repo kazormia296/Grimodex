@@ -171,6 +171,18 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     ]);
   });
 
+  it("空の上書きが外で消されていたら、前の版のままで書く（作り直さない）", async () => {
+    overrides.current = { "phase-a": [override("phase-a", "")] };
+    const { view } = await typeInPhaseA();
+    phases.current = [{ ...phaseA, version: 4 }, phaseB];
+    overrides.current = {};
+    toPhaseB(view);
+    await waitFor(() => expect(screen.queryByTestId(TEST_ID)).toBeNull());
+    expect(writes()).toEqual([
+      ["phase-a", "def-1", "打ちかけ", { baseVersion: 3 }],
+    ]);
+  });
+
   it("離れて保存した後に切り替わっても、二度は書かない", async () => {
     const { view, input } = await typeInPhaseA();
     input.blur();

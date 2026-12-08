@@ -676,8 +676,8 @@ export function DetailsSection({
   ) => {
     if (!activePhase) return;
     let baseVersion = activePhase.version;
-    // 欄が外れた後の保存：起点の変更などで段階の版が進んでいても、
-    // この項目の値が変わっていなければ今の版で書く。
+    // 欄が外れた後の保存：起点の変更などで段階の版が進んでいても、この項目の上書きが
+    // 残っていて値が変わっていなければ今の版で書く。
     if (leftShowing !== undefined) {
       const { phasesByEntry, detailOverrides } = usePhaseStore.getState();
       const row = detailOverrides[activePhase.id]?.find(
@@ -686,7 +686,7 @@ export function DetailsSection({
       const phase = phasesByEntry?.[entry.id]?.find(
         (p) => p.id === activePhase.id,
       );
-      if (phase && (row?.value ?? "") === leftShowing) {
+      if (phase && row && (row.value ?? "") === leftShowing) {
         baseVersion = phase.version;
       }
     }
