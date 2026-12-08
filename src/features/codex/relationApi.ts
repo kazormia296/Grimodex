@@ -3,6 +3,7 @@ import { codexDismissedRelations, codexEntries } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
 import { invoke } from "@/lib/tauri";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
+import { announceOwnWrite } from "./announceOwnWrite";
 
 /**
  * List all dismissed relation IDs for a given entry.
@@ -66,7 +67,7 @@ export async function setParentRelation(
     .limit(1);
   const entry = current[0];
   if (!entry) return;
-  await invoke("codex_update", {
+  const written = await invoke<{ version: number } | null>("codex_update", {
     payload: {
       ...createCanonicalWriteContext(),
       projectId: entry.projectId,
@@ -81,4 +82,5 @@ export async function setParentRelation(
       authorshipSpanLanes: null,
     },
   });
+  if (written) announceOwnWrite("codex", childId, written.version);
 }

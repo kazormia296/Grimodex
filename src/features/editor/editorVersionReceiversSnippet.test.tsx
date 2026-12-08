@@ -333,4 +333,19 @@ describe("版通知の受け手: 断片", { timeout: 35_000 }, () => {
     expect(h.attempts).toBeGreaterThanOrEqual(4);
     expect(h.toasts).toHaveLength(0);
   });
+
+  it("題の取り消しの後も、詳細欄の題と中央の本文を保存できる", async () => {
+    const detail = await openDetail();
+    const { editor } = openCentral();
+    await waitEditor(editor, "start.");
+    await saveTitle(detail, "題 before undo");
+    expect(useGlobalHistoryStore.getState().past.length).toBeGreaterThan(0);
+    await act(async () => useGlobalHistoryStore.getState().undo());
+    await saveTitle(detail, "題 after undo");
+    await type(editor()!, "中央 after undo");
+    await saveCentral(SNIPPET_ID);
+    expect(h.row!.title).toBe("題 after undo");
+    expect(savedText()).toContain("中央 after undo");
+    expect(h.toasts).toHaveLength(0);
+  });
 });

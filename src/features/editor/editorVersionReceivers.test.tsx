@@ -117,6 +117,7 @@ import { CodexDetailContent } from "@/features/codex/components/CodexDetailConte
 import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntry } from "@/features/codex/api";
+import { announceOwnWrite } from "@/features/codex/announceOwnWrite";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
@@ -667,6 +668,26 @@ describe("版通知の受け手: 項目", () => {
     await type(tab.editor, "中央の追記");
     await saveScene(d.a);
     expect(dbBody(d.a)).toContain("中央の追記");
+    expect(h.toasts).toHaveLength(0);
+  }, 30_000);
+});
+
+describe("面の外の親の付け外し", () => {
+  it("知らせた後は、詳細欄の要約も中央の本文も保存できる", async () => {
+    const d = seed(150);
+    const detail = await openDetail(d.a);
+    const tab = await openTab(d.a);
+    // 親の設定は、欄が持たない値だけを書いて版を 1 つ進める。
+    const row = h.rows.get(d.a)!;
+    row.version += 1;
+    act(() => announceOwnWrite("codex", d.a, row.version));
+    await type(tab.editor, "後の本文");
+    await saveScene(d.a);
+    expect(dbBody(d.a)).toContain("後の本文");
+    changeSummary(detail, "後の要約");
+    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("後の要約"), {
+      timeout: 8_000,
+    });
     expect(h.toasts).toHaveLength(0);
   }, 30_000);
 });
