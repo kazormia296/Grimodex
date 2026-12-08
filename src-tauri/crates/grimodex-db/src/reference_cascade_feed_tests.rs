@@ -683,3 +683,294 @@ fn a_plot_thread_stays_writable_after_its_start_scene_is_deleted() -> Result<()>
     crate::plot_threads::delete(&db, dto(remove))?;
     Ok(())
 }
+
+#[test]
+fn undoing_an_event_creation_keeps_its_causal_partner_writable() -> Result<()> {
+    for partner_is_cause in [true, false] {
+        let db = db()?;
+        create_node(&db, "folder", "folder", None, "a0")?;
+        create_node(&db, "scene", "scene", Some("folder"), "a0")?;
+        create_event(&db, "partner", json!({"revealSceneId": "scene"}))?;
+        let created = create_event(&db, "created", json!({}))?;
+        let (cause, effect) = if partner_is_cause {
+            ("partner", "created")
+        } else {
+            ("created", "partner")
+        };
+        agent_event_relation_mutate_impl(
+            &db,
+            dto(json!({
+                "requestId": "link", "projectId": PROJECT, "sessionId": SESSION,
+                "causeEventId": cause, "effectEventId": effect,
+            })),
+            true,
+        )?;
+
+        let undone = journal(&db, &created, "undo")?;
+
+        assert_update(
+            &db,
+            &undone,
+            json!({"kind": "chronicle-event", "eventId": "partner"}),
+            &["/relations"],
+        )?;
+        edit_event(&db, "partner", human(), "manual")?;
+        delete_node(&db, "scene")?;
+        delete_node(&db, "folder")?;
+        delete_event(&db, "partner")?;
+    }
+    Ok(())
+}
+
+fn foreshadow_context() -> Value {
+    let id = uuid::Uuid::new_v4().to_string();
+    json!({
+        "projectId": PROJECT, "requestId": id, "sessionId": SESSION, "eventUid": id, "origin": "human",
+    })
+}
+
+fn create_foreshadow(db: &Database) -> Result<()> {
+    let mut payload = foreshadow_context();
+    payload["id"] = json!("f");
+    payload["title"] = json!("F");
+    crate::foreshadow::create(db, dto(payload))?;
+    Ok(())
+}
+
+fn foreshadow_version(db: &Database) -> Result<i64> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT version FROM foreshadows WHERE id = 'f'",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+}
+
+/// A body save whose marks start at `at`, so that moving them records the foreshadow again.
+fn save_marked(db: &Database, scene: &str, side: &str, at: i64) -> Result<()> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let text = "Original text of the scene";
+    let content = json!({"type": "doc", "content": [{"type": "paragraph",
+        "content": [{"type": "text", "text": text}]}]})
+    .to_string();
+    let chars = text.encode_utf16().count();
+    let version = foreshadow_version(db)?;
+    let mut setups = Vec::new();
+    let mut payoffs = Vec::new();
+    if side == "setup" {
+        setups.push(json!({"id": format!("setup-{scene}"), "foreshadowId": "f",
+            "baseVersion": version, "fromPos": at, "toPos": at + 3}));
+    } else {
+        payoffs.push(json!({"foreshadowId": "f", "baseVersion": version,
+            "fromPos": at, "toPos": at + 3}));
+    }
+    crate::scene_body::save_scene_body_bundle(
+        db,
+        dto(json!({
+            "sceneId": scene, "projectId": PROJECT, "requestId": id, "sessionId": SESSION, "eventUid": id,
+            "origin": "human", "includeSidecars": true,
+            "baseVersion": stamp(db, "tree_nodes", scene)?.0,
+            "updatedAt": chrono::Utc::now().to_rfc3339(),
+            "contentJson": content, "charCount": chars, "docContentSize": chars + 2,
+            "unplacedBeatsDoc": "[]", "placedBeatPreview": null, "unplacedBeatPreview": null,
+            "authorshipSpans": [], "foreshadowSetups": setups, "foreshadowPayoffs": payoffs,
+            "foreshadowBaseVersions": {"f": version},
+            "annotationAnchors": [], "beatMentions": [], "beatPovOverrides": [],
+        })),
+    )?;
+    Ok(())
+}
+
+/// The Feed head must describe the row, or the next save of a marked scene is refused.
+fn assert_foreshadow_head_matches_row(db: &Database) -> Result<()> {
+    db.with_conn(|conn| {
+        let key = json!({"kind": "foreshadow", "foreshadowId": "f"});
+        let identity = crate::canonical_feed_snapshots::object_key_identity(&key)?;
+        let row =
+            crate::canonical_feed_snapshots::canonical_foreshadow_snapshot(conn, PROJECT, "f")?;
+        let head = crate::narrative_extraction::change_feed::previous_event_after_state(
+            conn, PROJECT, &identity,
+        )?;
+        assert_eq!(
+            head.and_then(|(_, digest)| digest),
+            Some(crate::narrative_extraction::change_feed::narrative_snapshot_digest(&row)?)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_foreshadow_stays_writable_after_either_of_its_scenes_is_deleted() -> Result<()> {
+    for (kept, gone) in [("setup", "payoff"), ("payoff", "setup")] {
+        for through_folder in [false, true] {
+            let db = db()?;
+            create_node(&db, "scene", "scene", None, "a0")?;
+            create_node(&db, "folder", "folder", None, "a1")?;
+            create_node(
+                &db,
+                "other",
+                "scene",
+                through_folder.then_some("folder"),
+                "a2",
+            )?;
+            create_foreshadow(&db)?;
+            save_marked(&db, "scene", kept, 1)?;
+            save_marked(&db, "other", gone, 1)?;
+            delete_node(&db, if through_folder { "folder" } else { "other" })?;
+            assert_foreshadow_head_matches_row(&db)?;
+            save_marked(&db, "scene", kept, 3)?;
+        }
+    }
+    Ok(())
+}
+
+/// The Undo of a tree deletion re-creates each node, parents first, through the create command.
+fn recreate(
+    db: &Database,
+    deleted: &Value,
+    id: &str,
+    kind: &str,
+    parent: Option<&str>,
+    order: &str,
+) -> Result<()> {
+    let undo = replay_context(NarrativeChangeOrigin::Undo, deleted);
+    tree::tree_node_create_wire_with_authority(
+        db,
+        dto(wire(
+            &undo,
+            json!({
+                "id": id, "nodeType": kind, "title": id, "sortOrder": order, "parentId": parent,
+                "content": (kind == "scene").then_some(DOC),
+                "canonicalPayload": {"parentId": parent, "sortOrder": order, "title": id},
+            }),
+        )),
+        Some(undo),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_foreshadow_stays_writable_through_undo_and_redo_of_a_scene_deletion() -> Result<()> {
+    for (kept, gone) in [("setup", "payoff"), ("payoff", "setup")] {
+        for through_folder in [false, true] {
+            let db = db()?;
+            let parent = through_folder.then_some("folder");
+            let target = if through_folder { "folder" } else { "other" };
+            create_node(&db, "scene", "scene", None, "a0")?;
+            create_node(&db, "folder", "folder", None, "a1")?;
+            create_node(&db, "other", "scene", parent, "a2")?;
+            create_foreshadow(&db)?;
+            save_marked(&db, "scene", kept, 1)?;
+            save_marked(&db, "other", gone, 1)?;
+            let deleted = delete_node(&db, target)?;
+            if through_folder {
+                recreate(&db, &deleted, "folder", "folder", None, "a1")?;
+            }
+            recreate(&db, &deleted, "other", "scene", parent, "a2")?;
+            save_marked(&db, "scene", kept, 3)?;
+            // The restored body brings its mark back on the next save.
+            save_marked(&db, "other", gone, 5)?;
+            let redo = replay_context(NarrativeChangeOrigin::Redo, &deleted);
+            tree::tree_node_delete_with_authority(
+                &db,
+                dto(wire(
+                    &redo,
+                    json!({"nodeId": target, "canonicalPayload": {"id": target}}),
+                )),
+                Some(redo),
+            )?;
+            assert_foreshadow_head_matches_row(&db)?;
+            save_marked(&db, "scene", kept, 5)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the user can do with a deleted Scene in the Trash leaves the other side writable.
+#[test]
+fn a_foreshadow_stays_writable_whatever_happens_to_the_scene_in_the_trash() -> Result<()> {
+    for (kept, gone) in [("setup", "payoff"), ("payoff", "setup")] {
+        for action in ["discard", "empty", "restore"] {
+            let db = db()?;
+            create_node(&db, "scene", "scene", None, "a0")?;
+            create_node(&db, "other", "scene", None, "a1")?;
+            create_foreshadow(&db)?;
+            save_marked(&db, "scene", kept, 1)?;
+            save_marked(&db, "other", gone, 1)?;
+            delete_node(&db, "other")?;
+            let record = json!({
+                "originalId": "other", "title": "other", "body": DOC, "beats": "[]",
+                "povCharacterId": null, "folderHintId": null, "folderHintName": null,
+                "metadata": {"synopsis": "", "status": "draft", "nodeType": "scene",
+                    "locationId": null, "sortOrder": "a1", "storyTimeOrder": null,
+                    "storyTimeLabel": null},
+                "charCount": 0,
+            });
+            crate::trash_bin::create(
+                &db,
+                dto(json!({
+                    "id": "trashed", "projectId": PROJECT, "kind": "structure-item",
+                    "subKind": "scene", "originSceneId": null, "originCodexId": null,
+                    "previewText": "x", "previewMeta": null, "payload": record.to_string(),
+                    "charCount": 0, "isInteresting": true, "deletedAt": NOW,
+                })),
+            )?;
+            match action {
+                "discard" => crate::trash_bin::delete(&db, "trashed".to_owned())?,
+                "empty" => crate::trash_bin::clear_all(&db, PROJECT.to_owned())?,
+                _ => {
+                    crate::trash_bin::restore(
+                        &db,
+                        dto(json!({
+                            "requestId": "restore-trashed", "sessionId": SESSION,
+                            "projectId": PROJECT, "itemId": "trashed",
+                        })),
+                    )?;
+                }
+            }
+            assert_foreshadow_head_matches_row(&db)?;
+            save_marked(&db, "scene", kept, 3)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_foreshadow_stays_writable_after_its_linked_entry_is_removed() -> Result<()> {
+    for removal in ["delete", "agent-delete", "undo-creation"] {
+        let db = db()?;
+        // AI may only delete an entry it owns.
+        let author = if removal == "agent-delete" {
+            tests::renderer_agent_context("agent-create", "agent-create")
+        } else {
+            human()
+        };
+        let created = create_codex(&db, "character", author)?;
+        create_node(&db, "scene", "scene", None, "a0")?;
+        create_foreshadow(&db)?;
+        let mut link = foreshadow_context();
+        link["foreshadowId"] = json!("f");
+        link["codexId"] = json!("codex");
+        link["baseVersion"] = json!(foreshadow_version(&db)?);
+        crate::foreshadow::link_codex(&db, dto(link))?;
+        save_marked(&db, "scene", "setup", 1)?;
+        match removal {
+            "delete" => {
+                delete_codex(&db, human())?;
+            }
+            "agent-delete" => {
+                delete_codex(
+                    &db,
+                    tests::renderer_agent_context("agent-delete", "agent-delete"),
+                )?;
+            }
+            _ => {
+                journal(&db, &created, "undo")?;
+            }
+        }
+        assert_foreshadow_head_matches_row(&db)?;
+        save_marked(&db, "scene", "setup", 3)?;
+    }
+    Ok(())
+}
