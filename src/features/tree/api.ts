@@ -101,8 +101,13 @@ export type TreeNode = typeof treeNodes.$inferSelect;
 export type NewTreeNode = typeof treeNodes.$inferInsert;
 export type NodeType = "folder" | "scene" | "note";
 
+type TreeNodeExpectedFields = Partial<
+  Record<"title" | "synopsis" | "intent", string | null>
+>;
+
 export interface TreeNodeUpdateOptions {
   writeContext?: CanonicalWriteContext;
+  expectedFields?: TreeNodeExpectedFields;
   /** Permit only a draft that was queued before lifecycle quiescence. */
   preexistingDraft?: boolean;
 }
@@ -688,6 +693,7 @@ async function patchTreeNodeNative(
     bumpVersion: boolean;
     updatedAt?: string;
     writeContext?: LegacyTreeRestoreWriteContext | CanonicalWriteContext;
+    expectedFields?: TreeNodeExpectedFields;
     timelapseDocStepCoverage?: TimelapseCoverageProof;
   },
 ): Promise<TreeNodeWriteResult> {
@@ -738,6 +744,9 @@ async function patchTreeNodeNative(
     patch: Object.fromEntries(
       Object.entries(patch).filter(([, value]) => value !== undefined),
     ),
+    ...(options.expectedFields === undefined
+      ? {}
+      : { expectedFields: options.expectedFields }),
     bumpVersion: options.bumpVersion,
     updatedAt: options.updatedAt ?? nextTreeNodeMutationTimestamp(),
     ...(options.baseVersion === undefined
@@ -893,6 +902,13 @@ export function updateNode(
       const persisted = await patchTreeNodeNative(id, current.projectId, data, {
         bumpVersion: false,
         writeContext: options.writeContext,
+        expectedFields: options.expectedFields,
+      }).catch((error: unknown) => {
+        // 欄の照合の不一致は本文の衝突ではないので、帯と読み直しを出さない。
+        if (options.expectedFields && error instanceof Error) {
+          Object.assign(error, { historyConflictSurfaceSkipped: true });
+        }
+        throw error;
       });
       publishPersistedTreeNodeMutation(persisted, workspaceIdentity);
       return persisted;

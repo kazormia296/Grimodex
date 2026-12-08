@@ -404,6 +404,7 @@ export function CodexDetailContent({
                 undefined,
                 undefined,
                 writesBody ? undefined : baseVersion,
+                baseVersion,
               );
               if (
                 queuedWritesRef.current === 0 &&
@@ -437,16 +438,22 @@ export function CodexDetailContent({
 
   useEffect(() => {
     const instanceId = editorInstanceIdRef.current;
-    const handlePeerSave = (binding: LoadedEditorBinding) => {
+    const handlePeerSave = (
+      binding: LoadedEditorBinding,
+      _content?: object,
+      _context?: unknown,
+      _bodylessFrom?: number,
+      comparedVersion?: number,
+    ) => {
+      // 相手が照合した版が手元の版の時だけ進める。違えば手元が見ていない書込みがあり、
+      // 版だけ進めると次の保存がそれを黙って上書きする。
       if (
         binding.kind === "codex" &&
         binding.id === entry.id &&
-        binding.phaseId === null
+        binding.phaseId === null &&
+        comparedVersion === loadedVersionRef.current
       ) {
-        loadedVersionRef.current = Math.max(
-          loadedVersionRef.current,
-          binding.loadedVersion,
-        );
+        loadedVersionRef.current = binding.loadedVersion;
       }
     };
     registerPersistedBindingHandler(documentKey, instanceId, handlePeerSave);
@@ -1120,6 +1127,9 @@ export function CodexDetailContent({
       useCodexStore.getState().entries.find((e) => e.id === entry.id)?.name ??
       entry.name;
     if (trimmed && trimmed !== currentName) {
+      // 読み直しの間の確定は打鍵と同じに数える（当てずに帯を出す）。数えないと、古い版で
+      // 拒まれた名前が読んだ値に置き換わって消える。
+      if (draftBase.reloading > 0) reloadEditGenerationRef.current += 1;
       const oldName = currentName;
       // Warn if another entry already uses the new name (as name or alias):
       // both entries then match the same string, so future codex matching — and

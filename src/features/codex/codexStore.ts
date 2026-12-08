@@ -20,6 +20,7 @@ import type {
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
 import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
+import { writtenVersionOf } from "./writtenVersion";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -623,9 +624,9 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       return notPersistedBecause(e);
     }
 
-    if (!before) return persistedVersion(updated.version);
+    if (!before) return persistedVersion(writtenVersionOf(updated));
     if (useGlobalHistoryStore.getState().isReplaying) {
-      return persistedVersion(updated.version);
+      return persistedVersion(writtenVersionOf(updated));
     }
 
     const undoPatch: Record<string, unknown> = {};
@@ -700,7 +701,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
         }
       },
     });
-    return persistedVersion(updated.version);
+    return persistedVersion(writtenVersionOf(updated));
   },
 
   saveTypeAndSummary: async (id, data) => {
@@ -1005,7 +1006,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       return notPersistedBecause(e);
     }
 
-    return persistedVersion(updated.version);
+    return persistedVersion(writtenVersionOf(updated));
   },
 
   remove: async (id) => {

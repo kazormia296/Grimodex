@@ -98,13 +98,13 @@ pub(super) fn ensure_no_added_content(
 }
 
 /// A field cleared in the UI is saved as an empty string; nothing is lost with it.
-fn same_value(created: &Value, current: &Value) -> bool {
+pub(super) fn same_value(created: &Value, current: &Value) -> bool {
     let blank = |value: &Value| value.is_null() || value.as_str() == Some("");
     created == current || (blank(created) && blank(current))
 }
 
 // Inspect links that would be lost or cleared, including links on archived nodes.
-const ADDED_CONTENT_SQL: &str = "
+pub(super) const ADDED_CONTENT_SQL: &str = "
     WITH created(id) AS (SELECT value FROM json_each(?1))
     SELECT 'child node' FROM tree_nodes WHERE parent_id IN created AND id NOT IN created
     UNION ALL SELECT 'label' FROM tree_node_labels WHERE node_id IN created

@@ -3255,12 +3255,15 @@ describe("帯の「DB から再読み込み」と下書き", () => {
           opType: "codex.update",
           entityId: d.a,
         });
-        announcePersistedBinding(d.key, createEditorInstanceId("peer"), {
-          kind: "codex",
-          id: d.a,
-          phaseId: null,
-          loadedVersion: 1,
-        });
+        announcePersistedBinding(
+          d.key,
+          createEditorInstanceId("peer"),
+          { kind: "codex", id: d.a, phaseId: null, loadedVersion: 1 },
+          undefined,
+          undefined,
+          undefined,
+          0,
+        );
       });
       if (field === "aliases")
         fireEvent.click(detail.getByTestId("aliases-add-button"));
@@ -3444,6 +3447,71 @@ describe("帯の「DB から再読み込み」と下書き", () => {
     expect(name.value).toBe("手元の名前");
     expect(summaryOf(detail)).toBe("外の要約");
     expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+  });
+
+  it.each([
+    { external: "summary", fail: false },
+    { external: "name", fail: false },
+    { external: "summary", fail: true },
+  ] as const)(
+    "読み直しの間に確定した名前は帯になって残る（外で変わった欄=$external、読みの失敗=$fail）",
+    async ({ external, fail }) => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        [external]: "外の値",
+        version: 1,
+      });
+      const read = await holdReload(d.key);
+      const name = detail.getByTestId(
+        "codex-detail-name",
+      ) as HTMLTextAreaElement;
+      act(() => name.focus());
+      fireEvent.change(name, { target: { value: "手元の名前" } });
+      act(() => name.blur());
+      reads.fail = fail;
+      reads.hold = null;
+      await act(async () => read.open());
+      await sleep(100);
+      expect(name.value).toBe("手元の名前");
+      expect(h.rows.get(d.a)![external]).toBe("外の値");
+      expect(detail.getByTestId("external-edit-conflict")).toBeTruthy();
+
+      // 「保持」を選べば、確定した名前は保存される。
+      reads.fail = false;
+      await act(async () => {
+        fireEvent.click(
+          detail.getByTestId("external-edit-keep") as HTMLButtonElement,
+        );
+      });
+      await waitFor(() => expect(h.rows.get(d.a)!.name).toBe("手元の名前"));
+    },
+  );
+
+  it("中央で変換して文が入った後の外の書込みは、読み直さず帯になり、打った文が残る", async () => {
+    const d = seed();
+    const { editor } = await openTab(d.a);
+    act(() => {
+      fireEvent.compositionStart(editor.view.dom);
+    });
+    await type(editor, "へんかん");
+    const typed = editor.state.doc.textContent;
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+    expect(notifyOutside(d.key)).toBe("conflict");
+    await sleep(100);
+    expect(editor.state.doc.textContent).toBe(typed);
+  });
+
+  it("中央の読み直しの往復の間は打てない（変換中の文が読んだ値に置き換わらない）", async () => {
+    const d = seed();
+    const { editor } = await openTab(d.a);
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+    const read = await holdReload(d.key);
+    expect(editor.isEditable).toBe(false);
+    reads.hold = null;
+    await act(async () => read.open());
+    await waitFor(() => expect(editor.isEditable).toBe(true));
   });
 
   it("名前を元に戻してフォーカスを残しても、外の名前が帯なしで当たる", async () => {

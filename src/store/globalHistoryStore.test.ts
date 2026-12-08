@@ -1246,6 +1246,29 @@ describe("版の衝突で段が外れた時の知らせ", () => {
     },
   );
 
+  it.each(["undo", "redo"] as const)(
+    "帯だけを止める衝突は、%s で段を外し、共通の知らせは出して帯は出さない",
+    async (direction) => {
+      const surfaced = vi.fn();
+      setUndoConflictHandler(surfaced);
+      const command = step({
+        [direction]: async () => {
+          throw Object.assign(new Error("field version conflict"), {
+            historyConflictSurfaceSkipped: true,
+          });
+        },
+      });
+      history().push(command);
+      if (direction === "redo") await history().undo();
+      await history()[direction]();
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([]);
+      expect(dropped).toHaveBeenCalledExactlyOnceWith(command);
+      expect(surfaced).not.toHaveBeenCalled();
+      setUndoConflictHandler(null);
+    },
+  );
+
   it("印の無い衝突は、今までどおり帯の処理を呼ぶ", async () => {
     const surfaced = vi.fn();
     setUndoConflictHandler(surfaced);
