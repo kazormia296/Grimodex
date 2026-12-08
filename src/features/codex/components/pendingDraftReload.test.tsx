@@ -560,6 +560,13 @@ describe("段階の詳細欄の読み直し", () => {
       expect(screen.getByDisplayValue("拒まれた文")).toBeVisible();
       expect(screen.getByTestId(conflictTestId)).toBeVisible();
       expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("external-edit-keep"));
+      });
+      await advance(3000);
+      expect(persistedPhase.summaryOverride).toBe("拒まれた文");
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
       usePhaseStore.setState({ sceneTimeIndex: index });
     });
 
