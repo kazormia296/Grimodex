@@ -88,11 +88,8 @@ import {
   computeTypewriterScrollLeft,
   verticalColumnCenterX,
 } from "@/features/editor/useTypewriterScroll";
-import {
-  rollbackInlineAiSession,
-  useInlineAiDiff,
-} from "@/features/editor/inlineAi/useInlineAiDiff";
-import { useAgentProseStaging } from "@/features/editor/inlineAi/useAgentProseStaging";
+import { rollbackInlineAiSession } from "@/features/editor/inlineAi/useInlineAiDiff";
+import { useEditorPaneInlineAi } from "./inlineAi/useEditorPaneInlineAi";
 import {
   buildSystemPrompt as buildInlineSystemPrompt,
   buildUserPrompt as buildInlineUserPrompt,
@@ -1289,39 +1286,24 @@ export function EditorPane({
       };
     }
   }, [verticalMode]);
-  const inlineAiDiff = useInlineAiDiff(
-    dbNativeEditor,
-    groupIndex,
-    inlineAiProjection,
-    usesSplitSceneInlineAi ? sceneDocumentKey : null,
-  );
-  const { generate, retry, showProvidedText } = inlineAiDiff;
-  // 分割ビューで両ペインが同じツールバーを二重表示しないよう、pending セッションを
-  // 所有するペイン (activeEditor === このペインの editor) でだけ Toolbar を出す。
-  const inlineAiOwnerEditor = useInlineAiStore((s) => s.activeEditor);
-  const isInlineAiOwner =
-    inlineAiOwnerEditor != null && inlineAiOwnerEditor === editor;
-  const { acceptWithStaging, rejectWithStaging } = useAgentProseStaging(
+  const {
+    generate,
+    retry,
+    showProvidedText,
+    isInlineAiOwner,
+    acceptWithStaging,
+    rejectWithStaging,
+  } = useEditorPaneInlineAi({
+    editor,
     dbNativeEditor,
     nodeId,
-    inlineAiDiff,
-    usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
-  );
-  // inline-AI がこのペインで生成/プレビュー中 (非 idle = 未 accept のテキスト
-  // が doc に入っている) は、arm 済みの autosave タイマーも解除する。
-  // onUpdate の gate は「新規 schedule の抑止」しかせず、直前の編集で arm
-  // 済みのタイマーは発火して未 accept のプレビュー本文ごと persist して
-  // しまう (無帰属 AI テキストの焼き込み + version bump)。accept/reject で
-  // idle に戻ると reset+dispatch の onUpdate が改めて schedule するので、
-  // ここで消した「打鍵分の保存」は取りこぼされない。
-  // saveLatestFn 側でも同じ owner 判定を行うため、unmount flush / workspace
-  // quiesce を含む全てのこのペイン経由の保存入口でプレビューを拒否する。
-  const inlineAiStatus = useInlineAiStore((s) => s.status);
-  useEffect(() => {
-    if (inlineAiStatus !== "idle" && inlineAiOwnerEditor === editor) {
-      cancel();
-    }
-  }, [inlineAiStatus, inlineAiOwnerEditor, editor, cancel]);
+    groupIndex,
+    inlineAiProjection,
+    splitSceneKey: usesSplitSceneInlineAi ? sceneDocumentKey : null,
+    stagingGroup:
+      usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
+    cancel,
+  });
   useEffect(() => {
     if (hasExternalConflict) pause();
     else resume();
