@@ -1,3 +1,4 @@
+import { attachWrittenVersion } from "@/features/codex/writtenVersion";
 import { db } from "@/db/client";
 import { snippets } from "@/db/schema";
 import { eq, and, sql, desc } from "drizzle-orm";
@@ -209,11 +210,15 @@ export async function updateSnippet(
     if (!committed) return undefined;
     const updated = await getSnippet(projectId, id);
     if (!updated) return undefined;
-    return attachWriteReceipt(updated, {
-      changeEventUid: committed.result.changeEventUid,
-      maintenanceTransactionId: committed.result.maintenanceTransactionId,
-      undoJournalId: committed.result.undoJournalId,
-    });
+    // 読み直した行の版は間の外の書込みを含みうるので、書いた版を添える。
+    return attachWriteReceipt(
+      attachWrittenVersion(updated, committed.result.version),
+      {
+        changeEventUid: committed.result.changeEventUid,
+        maintenanceTransactionId: committed.result.maintenanceTransactionId,
+        undoJournalId: committed.result.undoJournalId,
+      },
+    );
   };
   const documentIdentity = {
     projectId,

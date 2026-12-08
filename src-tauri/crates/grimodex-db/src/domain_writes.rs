@@ -3930,6 +3930,9 @@ pub fn tree_node_delete(db: &Database, payload: TreeNodeDeletePayload) -> anyhow
     tree_node_delete_with_authority(db, payload, None)
 }
 
+#[path = "tree_create_undo_guard.rs"]
+mod tree_create_undo_guard;
+
 pub fn tree_node_delete_with_authority(
     db: &Database,
     payload: TreeNodeDeletePayload,
@@ -4000,7 +4003,12 @@ pub fn tree_node_delete_with_authority(
             &payload.node_id,
             "delete",
         )?;
-        let before_nodes = select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?;
+        let before_nodes = if payload.origin == NarrativeChangeOrigin::Undo {
+            // The creation undo guard refuses any child, so only the root can be deleted.
+            vec![tree_create_undo_guard::read_undoable_node(&tx, &payload)?]
+        } else {
+            select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?
+        };
         let before = before_nodes
             .first()
             .ok_or_else(|| anyhow::anyhow!("tree subtree snapshot is empty"))?;
@@ -4172,6 +4180,16 @@ pub fn tree_node_patch_with_authority(
     payload: TreeNodePatchPayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
+    tree_node_patch_with_expected_fields(db, payload, renderer_context, None)
+}
+
+/// Expected fields are a precondition for new requests, outside the replay fingerprint.
+pub fn tree_node_patch_with_expected_fields(
+    db: &Database,
+    payload: TreeNodePatchPayload,
+    renderer_context: Option<RendererCanonicalWriteContext>,
+    expected_fields: Option<&serde_json::Map<String, Value>>,
+) -> anyhow::Result<Value> {
     require_non_empty(&payload.project_id, "projectId")?;
     require_non_empty(&payload.node_id, "nodeId")?;
     require_non_empty(&payload.updated_at, "updatedAt")?;
@@ -4339,6 +4357,9 @@ pub fn tree_node_patch_with_authority(
             "patch",
         )?;
         let before = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
+        if let Some(expected_fields) = expected_fields {
+            crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
+        }
         // T guarantee: a Scene rewrite that does not advance `version` must leave
         // `updated_at` strictly later (as an instant) than the row's current
         // value, so the body Source token `v{version}@{updated_at}` never
@@ -6818,6 +6839,7 @@ mod tests {
     use super::*;
 
     mod ai_tree_plan_undo;
+    mod tree_create_undo;
 
     fn tree_create_payload(
         id: &str,

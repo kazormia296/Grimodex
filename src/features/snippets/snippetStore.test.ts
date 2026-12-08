@@ -25,6 +25,9 @@ vi.mock("./search", () => ({
   searchSnippets: vi.fn(() => Promise.resolve([])),
 }));
 
+const announceOwnWrite = vi.hoisted(() => vi.fn());
+vi.mock("@/features/codex/announceOwnWrite", () => ({ announceOwnWrite }));
+
 vi.mock("@/features/agent-writes/undoJournal", () => ({
   applyUndoJournal: vi.fn(() => Promise.resolve()),
 }));
@@ -484,6 +487,51 @@ describe("snippetStore", () => {
         title: "更新後",
         version: 6,
       });
+    });
+
+    async function updateThenCommand(patch: {
+      title?: string;
+      content?: string;
+    }) {
+      const original = fakeSnippet({ id: "snippet-1", version: 3 });
+      useSnippetStore.setState({
+        entries: [original],
+        selectedSnippet: original,
+      });
+      mockUpdateSnippet.mockResolvedValue(
+        fakeWriteSnippet({ ...original, ...patch, version: 4 }),
+      );
+      await useSnippetStore.getState().update("snippet-1", patch);
+      announceOwnWrite.mockClear();
+      return { original, cmd: useGlobalHistoryStore.getState().past.at(-1)! };
+    }
+
+    it("開いている詳細欄の行も、保存した行へ差し替える", async () => {
+      await updateThenCommand({ title: "更新後" });
+      expect(useSnippetStore.getState().selectedSnippet).toMatchObject({
+        title: "更新後",
+        version: 4,
+      });
+    });
+
+    it("取り消しは、持っていた版の次の版を読めた時だけ知らせる", async () => {
+      const { original, cmd } = await updateThenCommand({ title: "更新後" });
+      mockGetSnippet.mockResolvedValueOnce({ ...original, version: 5 });
+      await cmd.undo();
+      expect(announceOwnWrite).toHaveBeenCalledWith("snippet", "snippet-1", 5);
+
+      // 読み戻しの前に外が 1 回書いた形（持っていた版から 2 つ進む）。
+      announceOwnWrite.mockClear();
+      mockGetSnippet.mockResolvedValueOnce({ ...original, version: 7 });
+      await cmd.redo();
+      expect(announceOwnWrite).not.toHaveBeenCalled();
+    });
+
+    it("本文を変えた更新の取り消しは知らせない", async () => {
+      const { original, cmd } = await updateThenCommand({ content: "本文" });
+      mockGetSnippet.mockResolvedValueOnce({ ...original, version: 5 });
+      await cmd.undo();
+      expect(announceOwnWrite).not.toHaveBeenCalled();
     });
 
     it("does nothing if update returns undefined", async () => {
