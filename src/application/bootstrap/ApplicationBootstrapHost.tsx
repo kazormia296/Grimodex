@@ -181,6 +181,11 @@ export function ApplicationBootstrapHost({
           hasImmediateVeto: guardInlineAiPending,
           flush: flushStrictQuiescence,
           close: closeWindow,
+          discard: () => {
+            discardQuiescenceProviders();
+            discardQuiescenceParticipants();
+            discardAllRegisteredEditorDrafts();
+          },
           onFailure: (error) => {
             applyCloseFailureToDialogState(setCloseFailures, error);
           },
@@ -194,18 +199,33 @@ export function ApplicationBootstrapHost({
       }
     })();
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (isInlineAiPending() || hasUnresolvedEditorChanges()) {
+      const inlineAiPending = isInlineAiPending();
+      const discardAllowed =
+        event.isTrusted &&
+        closeControllerRef.current?.allowDiscardUnload(!inlineAiPending);
+      if (
+        inlineAiPending ||
+        (!discardAllowed && hasUnresolvedEditorChanges())
+      ) {
         event.preventDefault();
         event.returnValue = "";
       }
     };
+    const onPageHide = (event: PageTransitionEvent) => {
+      // Another unload veto can still win after our beforeunload handler.
+      if (event.isTrusted && !event.persisted) {
+        closeControllerRef.current?.commitDiscardOnPageHide();
+      }
+    };
     window.addEventListener("beforeunload", onBeforeUnload);
+    window.addEventListener("pagehide", onPageHide);
     return () => {
       disposed = true;
       closeControllerRef.current?.cancel();
       closeControllerRef.current = null;
       unlisten?.();
       window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("pagehide", onPageHide);
     };
   }, []);
 
@@ -251,10 +271,6 @@ export function ApplicationBootstrapHost({
       });
     },
     onDiscard: () => {
-      discardQuiescenceProviders();
-      discardQuiescenceParticipants();
-      discardAllRegisteredEditorDrafts();
-      setCloseFailures(null);
       closeControllerRef.current?.discardAndClose();
     },
   });

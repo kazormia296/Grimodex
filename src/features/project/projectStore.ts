@@ -15,8 +15,6 @@ import {
 } from "@/features/license/gate";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
-import { toast } from "sonner";
-import i18next from "@/lib/i18n";
 import { withProjectLoad, type ProjectLoadContext } from "./projectLoadGate";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
@@ -44,10 +42,16 @@ import {
   publishCurrentProjectId,
 } from "@/application/project/currentProjectAuthority";
 import type { LifecycleTransitionTrace } from "@/application/lifecycle/lifecycleTrace";
-import { type TimelapseGenesisBarrierLease } from "@/features/timelapse/genesisBarrier";
+import {
+  getTimelapseGenesisDegradation,
+  publishTimelapseGenesisWorkspace,
+  settleCurrentTimelapseGenesisBeforeQuiescence,
+  type TimelapseGenesisBarrierLease,
+} from "@/features/timelapse/genesisBarrier";
 import {
   createProjectTimelapseLifecycle,
   isProjectTimelapseBrowserRuntime,
+  showProjectLoadDegradedWarning,
 } from "./projectTimelapseLifecycle";
 
 export { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -114,6 +118,43 @@ const deletedProjectIds = new Set<string>();
 
 function isCurrentProjectLoad(generation: number): boolean {
   return generation === loadProjectGeneration;
+}
+
+function recoverBackgroundTimelapse(
+  projectId: string,
+  generation: number,
+  initialization: Promise<void>,
+): void {
+  void initialization.catch(async () => {
+    if (
+      !isCurrentProjectLoad(generation) ||
+      getCurrentProjectId() !== projectId
+    )
+      return;
+    try {
+      await settleCurrentTimelapseGenesisBeforeQuiescence({
+        allowDegraded: true,
+      });
+      if (
+        !isCurrentProjectLoad(generation) ||
+        getCurrentProjectId() !== projectId
+      )
+        return;
+      projectTimelapseLifecycle.scheduleExternalWriteFeedStart(
+        projectId,
+        generation,
+      );
+      if (!projectTimelapseLifecycle.hasGenesisFailure(projectId)) {
+        return;
+      }
+    } catch {
+      // Non-initialization failures keep their original closed barrier.
+    }
+    projectTimelapseLifecycle.presentTimelapseGenesisFailure(
+      projectId,
+      generation,
+    );
+  });
 }
 
 /**
@@ -348,6 +389,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
       const quiescenceLease =
         context.owner === "project"
           ? await acquireQuiescenceLeaseAfterTimelapseGenesis("project-load", {
+              allowDegraded: true,
               transition: {
                 kind: "project",
                 from: {
@@ -451,13 +493,24 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
                     "Timelapse genesis requires a target Workspace path",
                   );
                 }
-                timelapseReady =
+                const initialization =
                   projectTimelapseLifecycle.scheduleTimelapseInitialization(
                     projectId,
                     generation,
                     genesisBarrier,
                     expectedWorkspacePath,
                   );
+                timelapseReady = options?.expectedWorkspacePath
+                  ? initialization.catch(() =>
+                      settleCurrentTimelapseGenesisBeforeQuiescence({
+                        expectedWorkspacePath,
+                        expectedWorkspaceOpenRevision:
+                          options.workspaceOpenRevision,
+                        allowDegraded: true,
+                      }),
+                    )
+                  : initialization;
+                void timelapseReady.catch(() => {});
                 genesisActivationScheduled = true;
               },
               ...(options?.lifecycleTiming
@@ -477,7 +530,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
               ({ participantId }) => participantId,
             );
             if (
-              projectTimelapseLifecycle.hasGenesisFailure(projectId) &&
+              getTimelapseGenesisDegradation(projectId) &&
               !degraded.includes("timelapse-genesis")
             ) {
               degraded.push("timelapse-genesis");
@@ -494,14 +547,10 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
             });
             quiescenceLease.transition?.advance("new-scope-hydrated");
             if (degraded.length > 0) {
-              toast.warning(i18next.t("project.loadDegraded"), {
-                action: {
-                  label: i18next.t("common.retry"),
-                  onClick: () =>
-                    void runProjectLoadWithFailureToast(() =>
-                      get().loadProject(projectId),
-                    ),
-                },
+              showProjectLoadDegradedWarning(() => {
+                void runProjectLoadWithFailureToast(() =>
+                  get().loadProject(projectId),
+                );
               });
             }
 
@@ -511,12 +560,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
               // rejected promise then degrades this state in the next
               // microtask instead of racing a later ready write that could
               // hide the failure.
-              void timelapseReady.catch(() => {
-                projectTimelapseLifecycle.presentTimelapseGenesisFailure(
-                  projectId,
-                  generation,
-                );
-              });
+              recoverBackgroundTimelapse(projectId, generation, timelapseReady);
             }
 
             // Both integrations have serialized, quiescence-tracked tails.
@@ -617,20 +661,22 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
               const rollbackDegraded = [
                 ...(rollbackResult?.degraded ?? []),
               ].map(({ participantId }) => participantId);
+              if (
+                getTimelapseGenesisDegradation(previousId) &&
+                !rollbackDegraded.includes("timelapse-genesis")
+              ) {
+                rollbackDegraded.push("timelapse-genesis");
+              }
               set({
                 projectLoadStatus:
                   rollbackDegraded.length > 0 ? "degraded" : "ready",
                 degradedParticipants: rollbackDegraded,
               });
               if (rollbackDegraded.length > 0) {
-                toast.warning(i18next.t("project.loadDegraded"), {
-                  action: {
-                    label: i18next.t("common.retry"),
-                    onClick: () =>
-                      void runProjectLoadWithFailureToast(() =>
-                        get().loadProject(previousId),
-                      ),
-                  },
+                showProjectLoadDegradedWarning(() => {
+                  void runProjectLoadWithFailureToast(() =>
+                    get().loadProject(previousId),
+                  );
                 });
               }
               if (realBrowserRuntime) {
@@ -640,6 +686,11 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
                     { cause: e },
                   );
                 }
+                recoverBackgroundTimelapse(
+                  previousId,
+                  generation,
+                  timelapseReady,
+                );
                 projectTimelapseLifecycle.scheduleExternalWriteFeedStart(
                   previousId,
                   generation,
@@ -675,8 +726,12 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
   createNewProject: async (input) => {
     if (blockIfUnlicensed()) throw new Error(LICENSE_WRITE_RESTRICTED_ERROR);
     return withProjectLoad(async (context) => {
-      const quiescenceLease =
-        await acquireQuiescenceLeaseAfterTimelapseGenesis("project-load");
+      const quiescenceLease = await acquireQuiescenceLeaseAfterTimelapseGenesis(
+        "project-load",
+        {
+          allowDegraded: true,
+        },
+      );
       const authority = captureMutationAuthority(
         getCurrentProjectId(),
         getCurrentProjectId,
@@ -769,6 +824,7 @@ export const useProjectStore = create<ProjectState>()((set, get) => ({
 
   deleteProjectById: async (projectId) => {
     return withProjectLoad(async (context) => {
+      // Deletion destroys project data and requires a healthy genesis even if it switches projects.
       const quiescenceLease =
         await acquireQuiescenceLeaseAfterTimelapseGenesis("project-load");
       const authority = captureMutationAuthority(
@@ -877,6 +933,7 @@ useProjectStore.subscribe((state, previous) => {
 
 subscribeCurrentWorkspaceIdentity((identity) => {
   if (!identity) return;
+  publishTimelapseGenesisWorkspace(identity);
   projectTimelapseLifecycle.handleWorkspaceIdentityPublished(identity);
 });
 

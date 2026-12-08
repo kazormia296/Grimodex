@@ -26,6 +26,7 @@ import {
   setRecorderEnabled,
   readAuthoritativeChainTail,
 } from "./recorder";
+import { getTimelapseGenesisDegradation } from "./genesisBarrier";
 import {
   appendBodyBaselines,
   type GenesisBaselineKind,
@@ -83,8 +84,14 @@ async function wipeHistory(
   expectedWorkspacePath: string,
 ): Promise<void> {
   await flushNow(); // drain any queued events first (defensive)
+  assertRecordingAvailable(projectId);
   await purgeTimelapseHistoryNative({ expectedWorkspacePath, projectId });
   resetRecorderChain();
+}
+
+function assertRecordingAvailable(projectId: string): void {
+  const degradation = getTimelapseGenesisDegradation(projectId);
+  if (degradation) throw degradation;
 }
 
 /** Which entity kinds a genesis-baseline pass should stamp. */
@@ -310,6 +317,7 @@ export async function setTimelapseEnabled(
   enabled: boolean,
 ): Promise<void> {
   if (enabled) {
+    assertRecordingAvailable(projectId);
     const workspaceIdentity = getCurrentWorkspaceIdentity();
     if (!workspaceIdentity) {
       throw new Error("Timelapse enable requires an active workspace");
@@ -352,6 +360,7 @@ export async function setTimelapseEnabled(
  * - recording OFF: simple wipe (chain reset so the next enable starts clean).
  */
 export async function purgeTimelapseHistory(projectId: string): Promise<void> {
+  assertRecordingAvailable(projectId);
   const enabled = await isTimelapseEnabled(projectId);
   const workspaceIdentity = getCurrentWorkspaceIdentity();
   if (!workspaceIdentity) {

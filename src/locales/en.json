@@ -391,6 +391,7 @@
     },
     "switchFailed": "Failed to switch project",
     "loadDegraded": "The project opened, but some data could not be loaded",
+    "timelapseRecordingPaused": "Couldn't start the writing timelapse. Recording is paused for now. Your text is still saved.",
     "loadDegradedCount_one": "{{count}} component needs to be reloaded",
     "loadDegradedCount_other": "{{count}} components need to be reloaded",
     "recovering": "Project recovery is in progress.",

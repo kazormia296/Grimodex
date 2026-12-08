@@ -20,8 +20,8 @@ import { notifySameRendererDocumentWrite } from "@/features/concurrency/document
 import { validateAgentProseMirrorJson } from "./richTextInput";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
 import {
-  runTimelapseBodyReplacement,
-  runTimelapseMutation,
+  runOrdinaryTimelapseBodyReplacement,
+  runOrdinaryTimelapseMutation,
 } from "@/features/timelapse/bodyWriteMode";
 
 export interface AgentCodexCreateInput {
@@ -335,7 +335,7 @@ export async function agentCreateCodexEntry(
     return entry;
   };
   if (input.content !== undefined) {
-    return runTimelapseBodyReplacement(
+    return runOrdinaryTimelapseBodyReplacement(
       {
         projectId,
         documentIdentity: {
@@ -348,7 +348,7 @@ export async function agentCreateCodexEntry(
       { commit: write, project: async (entry) => entry },
     );
   }
-  return runTimelapseMutation(projectId, write);
+  return runOrdinaryTimelapseMutation(projectId, write);
 }
 
 export async function agentUpdateCodexEntry(
@@ -482,7 +482,7 @@ export async function agentUpdateCodexEntry(
     return entry;
   };
   if (input.content !== undefined) {
-    return runTimelapseBodyReplacement(
+    return runOrdinaryTimelapseBodyReplacement(
       {
         projectId,
         documentIdentity: {
@@ -495,5 +495,5 @@ export async function agentUpdateCodexEntry(
       { commit: write, project: async (entry) => entry },
     );
   }
-  return runTimelapseMutation(projectId, write);
+  return runOrdinaryTimelapseMutation(projectId, write);
 }

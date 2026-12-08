@@ -1,6 +1,7 @@
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import type {
   ProjectBackgroundActivation,
   ProjectRuntimePort,
@@ -12,7 +13,7 @@ async function initializeTimelapse({
   canStart,
   isMutationCurrent,
 }: ProjectBackgroundActivation): Promise<void> {
-  if (!canStart()) return;
+  if (!canStart() || getTimelapseGenesisDegradation(projectId)) return;
   const workspaceIdentity = getCurrentWorkspaceIdentity();
   const expectedWorkspacePath =
     providedWorkspacePath ?? workspaceIdentity?.path;
