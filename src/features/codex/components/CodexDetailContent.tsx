@@ -275,9 +275,6 @@ export function CodexDetailContent({
 
   /** 名前欄に打って、まだ確定していない。 */
   const nameDraftRef = useRef<{ value: string } | null>(null);
-  /** 読み直しの間に確定した名前。読み直しが当たった後に確定し直す。 */
-  const deferredNameCommitRef = useRef(false);
-  const [nameCommitRequest, setNameCommitRequest] = useState(0);
   const savedNameRef = useRef(entry.name);
   const readingDraftRef = useRef<{
     input: HTMLInputElement;
@@ -568,11 +565,6 @@ export function CodexDetailContent({
         pendingStructuralPatchRef.current = {};
         editGenerationRef.current += 1;
         replaceDraftFromEntry(latest, preserveName);
-        if (deferredNameCommitRef.current) {
-          deferredNameCommitRef.current = false;
-          // 名前を残して当てた時だけ。描画の後（下の effect）で、新しい値を使って確定する。
-          if (preserveName) setNameCommitRequest((count) => count + 1);
-        }
         useCodexStore.getState().setSelectedEntry(latest);
         setContentReloadToken((token) => token + 1);
         useEditorSessionStore
@@ -1118,11 +1110,6 @@ export function CodexDetailContent({
   };
 
   const handleNameBlur = async () => {
-    // 読み直しの間の確定は、今書くと古い版で拒まれ、読んだ値に置き換わって消える。
-    if (draftBase.reloading > 0) {
-      deferredNameCommitRef.current = true;
-      return;
-    }
     nameDraftRef.current = null;
     const trimmed = name.trim();
     // Read the live current name from the store, not the `entry` prop: the prop
@@ -1133,6 +1120,9 @@ export function CodexDetailContent({
       useCodexStore.getState().entries.find((e) => e.id === entry.id)?.name ??
       entry.name;
     if (trimmed && trimmed !== currentName) {
+      // 読み直しの間の確定は打鍵と同じに数える（当てずに帯を出す）。数えないと、古い版で
+      // 拒まれた名前が読んだ値に置き換わって消える。
+      if (draftBase.reloading > 0) reloadEditGenerationRef.current += 1;
       const oldName = currentName;
       // Warn if another entry already uses the new name (as name or alias):
       // both entries then match the same string, so future codex matching — and
@@ -1213,11 +1203,6 @@ export function CodexDetailContent({
       }
     }
   };
-
-  useEffect(() => {
-    if (nameCommitRequest > 0) void handleNameBlur();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 依頼の番号が変わった時だけ確定する
-  }, [nameCommitRequest]);
 
   const handleContextModeChange = async (mode: CodexContextMode) => {
     setContextMode(mode);
@@ -1540,8 +1525,6 @@ export function CodexDetailContent({
         tagsLoading={tagsLoading}
         onNameChange={(value) => {
           nameDraftRef.current = { value };
-          // 打ち直し始めたら、保留した確定は解く（次の確定で保存する）。
-          deferredNameCommitRef.current = false;
           setName(value);
         }}
         onNameCommit={() => void handleNameBlur()}
