@@ -332,7 +332,7 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 
 **口（`electron/main/agentApprovalResume.ts`）**
 
-- 入力 `{ senderId, projectId, operationId, runId, interaction: PendingApproval, ledgerEntry: AgentRunLedgerEntry }`。返り値 `opened`（期限）／`superseded`／`unavailable`。
+- 入力 `{ sender, callerIdentity, senderIsCurrent, projectId, operationId, runId, interaction: PendingApproval, ledgerEntry: AgentRunLedgerEntry }`（窓の束は応答を預かる口と同じ形。12-08 に Mastra と確認）。返り値 `opened`（期限）／`superseded`／`unavailable`。
 - executionId・toolCallId・道具名・引数は `ledgerEntry` から取る。`interaction` の値と合わなければ `unavailable`。
 - `canonical_args` から digest を再計算し、台帳と Interaction の両方と合わなければ `unavailable`。保護の道具でない、台帳が実行済み・許可を発行済み・使用済み、対象が読めない、カードが作れない、方針が拒む時も `unavailable`。
 - 対象が読めて、保存した `target_basis` と合わない時だけ `superseded`。`invalidate_approval` は呼ばない（呼び手が呼ぶ）。

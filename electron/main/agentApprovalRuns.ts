@@ -38,14 +38,30 @@ interface RunRecord {
   controller?: AbortController;
   closeReason?: AgentApprovalRunCloseReason;
   latest?: { interactionId: string; state: AgentApprovalClosedState };
+  provisional?: boolean;
+  settling?: Map<string, symbol>;
 }
 
 interface HeldCall {
   readonly run: RunRecord;
-  readonly open: AgentApprovalOpen;
+  readonly open?: AgentApprovalOpen;
   started: boolean;
   interactionId?: string;
+  completion?: Promise<AgentApprovalBeginResult>;
+  settled?: boolean;
 }
+
+interface AgentApprovalReservation {
+  readonly signal: AbortSignal;
+  attach(
+    interactionId: string,
+    completion: Promise<AgentApprovalBeginResult>,
+  ): boolean;
+  release(): void;
+}
+
+const unavailable = { kind: "refused", reason: "unavailable" } as const;
+const aborted = { kind: "aborted" } as const;
 
 function runId({
   senderId,
@@ -91,12 +107,16 @@ export function createAgentApprovalRuns(options: {
     call: { readonly executionId: string; readonly toolCallId: string },
     open: AgentApprovalOpen,
   ): boolean;
+  reserve(
+    run: AgentApprovalRunKey,
+    call: { readonly executionId: string; readonly toolCallId: string },
+  ): AgentApprovalReservation | null;
   begin(call: AgentApprovalCallKey): Promise<AgentApprovalBeginResult>;
   opened(call: AgentApprovalCallKey & { readonly interactionId: string }): void;
   closedState(
     query: AgentApprovalRunsChange,
   ): AgentApprovalClosedState | undefined;
-  /** 開いた承認の begin が、まだ結果を返していないか（持ち主の窓と作品に限る）。 */
+  /** 開いた承認の結果がまだ決まっていないか（持ち主の窓と作品に限る）。 */
   isUnsettled(query: AgentApprovalRunsChange): boolean;
   close(run: AgentApprovalRunKey, reason: AgentApprovalRunCloseReason): void;
   closeSender(senderId: number): void;
@@ -157,27 +177,122 @@ export function createAgentApprovalRuns(options: {
     }
   }
 
+  function admit(
+    key: AgentApprovalRunKey,
+    call: Omit<AgentApprovalCallKey, "senderId">,
+    open?: AgentApprovalOpen,
+  ) {
+    const id = runId(key);
+    const heldId = callId({ ...call, senderId: key.senderId });
+    let run = openRuns.get(id);
+    if (
+      closingMany ||
+      run?.closeReason !== undefined ||
+      closedRuns.has(id) ||
+      calls.has(heldId) ||
+      calls.size >= AGENT_APPROVAL_HELD_CALL_LIMIT
+    ) {
+      return null;
+    }
+    if (!run) {
+      if (openRuns.size >= AGENT_APPROVAL_OPEN_RUN_LIMIT) return null;
+      run = {
+        key: { ...key },
+        controller: new AbortController(),
+        provisional: open === undefined,
+      };
+      openRuns.set(id, run);
+    }
+    if (open) run.provisional = false;
+    const entry: HeldCall = { run, open, started: false };
+    calls.set(heldId, entry);
+    return { id, heldId, entry, run };
+  }
+
+  function recordResult(
+    run: RunRecord,
+    interactionId: string,
+    result: AgentApprovalBeginResult,
+  ): void {
+    const state = resultState(result, run.closeReason);
+    if (state !== undefined) run.latest = { interactionId, state };
+    notify(run.key, interactionId);
+  }
+
   return {
     hold(key, call, open) {
-      const id = runId(key);
-      const heldId = callId({ ...call, senderId: key.senderId });
-      let run = openRuns.get(id);
-      if (
-        closingMany ||
-        run?.closeReason !== undefined ||
-        closedRuns.has(id) ||
-        calls.has(heldId) ||
-        calls.size >= AGENT_APPROVAL_HELD_CALL_LIMIT
-      ) {
-        return false;
-      }
-      if (!run) {
-        if (openRuns.size >= AGENT_APPROVAL_OPEN_RUN_LIMIT) return false;
-        run = { key: { ...key }, controller: new AbortController() };
-        openRuns.set(id, run);
-      }
-      calls.set(heldId, { run, open, started: false });
-      return true;
+      return admit(key, call, open) !== null;
+    },
+    reserve(key, call) {
+      const slot = admit(key, call);
+      const runSignal = slot?.run.controller?.signal;
+      if (!slot || !runSignal) return null;
+      const { id, heldId, entry, run } = slot;
+      const rollback = new AbortController();
+      const signal = AbortSignal.any([runSignal, rollback.signal]);
+
+      return {
+        signal,
+        attach(interactionId, completion) {
+          if (
+            calls.get(heldId) !== entry ||
+            entry.completion ||
+            signal.aborted ||
+            closingMany
+          ) {
+            void completion.catch(() => undefined);
+            return false;
+          }
+          run.provisional = false;
+          entry.interactionId = interactionId;
+          // 古い閉じた状態と、遅れて届く旧交換の決着で、新しい待ちを落とさない。
+          for (const records of [openRuns, closedRuns]) {
+            for (const record of records.values()) {
+              if (
+                record.key.senderId !== run.key.senderId ||
+                record.key.projectId !== run.key.projectId
+              )
+                continue;
+              if (record.latest?.interactionId === interactionId) {
+                delete record.latest;
+              }
+              record.settling?.delete(interactionId);
+            }
+          }
+          const ticket = Symbol();
+          const settling = (run.settling ??= new Map());
+          settling.set(interactionId, ticket);
+          const settle = (outcome: AgentApprovalBeginResult) => {
+            const result =
+              outcome.kind === "approved" && signal.aborted ? aborted : outcome;
+            entry.settled = true;
+            if (settling.get(interactionId) === ticket) {
+              settling.delete(interactionId);
+              recordResult(run, interactionId, result);
+            } else {
+              notify(run.key, interactionId);
+            }
+            return result;
+          };
+          entry.completion = completion.then(settle, () =>
+            settle(signal.aborted ? aborted : unavailable),
+          );
+          notify(run.key, interactionId);
+          return true;
+        },
+        release() {
+          if (calls.get(heldId) !== entry || entry.completion) return;
+          calls.delete(heldId);
+          if (
+            run.provisional &&
+            run.closeReason === undefined &&
+            ![...calls.values()].some((other) => other.run === run)
+          ) {
+            openRuns.delete(id);
+          }
+          rollback.abort();
+        },
+      };
     },
     async begin(key) {
       const id = callId(key);
@@ -185,10 +300,22 @@ export function createAgentApprovalRuns(options: {
       const signal = call?.run.controller?.signal;
       // まとめて閉じる間は、まだ閉じていない回の開始も通さない。
       if (!call || call.started || !signal || closingMany) {
-        return { kind: "refused", reason: "unavailable" };
+        return unavailable;
       }
+      const { completion, run } = call;
+      if (completion) {
+        call.started = true;
+        try {
+          const result = await completion;
+          return result.kind === "approved" && signal.aborted
+            ? aborted
+            : result;
+        } finally {
+          calls.delete(id);
+        }
+      }
+      if (!call.open) return unavailable;
       call.started = true;
-      const { run } = call;
       let result: AgentApprovalBeginResult;
       try {
         result = await call.open(signal);
@@ -205,9 +332,7 @@ export function createAgentApprovalRuns(options: {
       if (result.kind === "approved" && signal.aborted)
         result = { kind: "aborted" };
       if (interactionId !== undefined) {
-        const state = resultState(result, run.closeReason);
-        if (state !== undefined) run.latest = { interactionId, state };
-        notify(run.key, interactionId);
+        recordResult(run, interactionId, result);
       }
       return result.kind === "approved" && signal.aborted
         ? { kind: "aborted" }
@@ -215,7 +340,7 @@ export function createAgentApprovalRuns(options: {
     },
     opened(key) {
       const call = calls.get(callId(key));
-      if (!call?.started) return;
+      if (!call?.started || !call.open) return;
       call.interactionId = key.interactionId;
       notify(call.run.key, key.interactionId);
     },
@@ -234,9 +359,11 @@ export function createAgentApprovalRuns(options: {
       return undefined;
     },
     isUnsettled({ senderId, projectId, interactionId }) {
-      // 預かりは begin の finally で外れるので、どの結末でも残らない。
-      for (const { run, interactionId: openedId } of calls.values()) {
+      // 従来の預かりは begin の finally で外れるので、どの結末でも残らない。
+      // 出し直した待ちは begin の前に決着し、結果だけを預かることがある。
+      for (const { run, interactionId: openedId, settled } of calls.values()) {
         if (
+          !settled &&
           openedId === interactionId &&
           run.key.senderId === senderId &&
           run.key.projectId === projectId
