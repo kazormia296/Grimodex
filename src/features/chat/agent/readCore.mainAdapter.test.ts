@@ -742,6 +742,7 @@ describe("共有 core の年表 4 本（main の DB adapter と turn の入力�
             currentSceneId,
             tokenizer,
             toolDefinitions: [{ name, description: name }],
+            resultTokenCap,
           });
           try {
             const bindingResult = await main.bindings[0]!.execute(params, {

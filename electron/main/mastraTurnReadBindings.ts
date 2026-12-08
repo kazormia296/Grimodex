@@ -31,7 +31,6 @@ import {
 import { extractPlainText } from "../shared/readDomain/features/codex/prosemirrorTextExtractor.js";
 import type { CoreReadExecutor } from "../shared/readDomain/core/toolResult.js";
 import type { MastraAgentToolBinding } from "./mastra/agentRuntime.js";
-import { TOOL_RESULT_TOKEN_CAP_RATIO } from "./mastra/agentLoopRules.js";
 import { createMainReadDb } from "./mastraRead/db.js";
 import { createMainTypedReads } from "./mastraRead/typed.js";
 import type { MainReadHooks } from "./mastraRead/nativeCall.js";
@@ -55,6 +54,8 @@ export async function createTurnReadBindings(options: {
   readonly currentSceneId: string | null;
   readonly tokenizer: CoreTokenizer;
   readonly toolDefinitions: readonly ReadToolDefinition[];
+  /** loop の道具の結果の上限。年表の一覧が超える時の選び方に使う。 */
+  readonly resultTokenCap: number;
 }): Promise<{
   readonly bindings: MastraAgentToolBinding[];
   readonly clear: () => void;
@@ -68,6 +69,7 @@ export async function createTurnReadBindings(options: {
     currentSceneId,
     tokenizer,
     toolDefinitions,
+    resultTokenCap,
   } = options;
   const definitions = new Map(toolDefinitions.map((tool) => [tool.name, tool]));
   const db = createCoreReadDb(
@@ -115,13 +117,7 @@ export async function createTurnReadBindings(options: {
         extractPlainText,
       }),
     ),
-    ...createChronicleReadExecutors({
-      ...chronicle.ctx,
-      resultTokenCap: Math.max(
-        1,
-        Math.floor(request.loop.tokenBudget * TOOL_RESULT_TOKEN_CAP_RATIO),
-      ),
-    }),
+    ...createChronicleReadExecutors({ ...chronicle.ctx, resultTokenCap }),
     ...createChronicleSearchExecutors(
       createMainChronicleSearchContext({
         db,

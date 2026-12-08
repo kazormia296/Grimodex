@@ -100,6 +100,7 @@ import {
   recordToolUsesForResponse,
   resolveAgentStoppedReason,
   selectAgentControlMessage,
+  TOOL_RESULT_TOKEN_CAP_RATIO,
 } from "./mastra/agentLoopRules.js";
 import {
   createMainAgentAuditSink,
@@ -1735,6 +1736,12 @@ export function createMastraTurnOwner(
               currentSceneId: turn.currentSceneId,
               tokenizer,
               toolDefinitions: readToolDefinitions,
+              resultTokenCap: Math.max(
+                1,
+                Math.floor(
+                  request.loop.tokenBudget * TOOL_RESULT_TOKEN_CAP_RATIO,
+                ),
+              ),
             });
       let uiOperationAttempts = 0;
       const uiToolResults = new Map<string, MastraAgentTurnUiToolResult>();
