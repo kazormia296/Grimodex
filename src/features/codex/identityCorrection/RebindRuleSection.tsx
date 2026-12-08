@@ -238,11 +238,14 @@ export default function RebindRuleSection({
       return;
     }
     await ledger.add(projectId, written.id, "learn");
-    const { summaries, failed } = await reapplyRuleRevisions(
+    const { summaries, failed, reloadFailed } = await reapplyRuleRevisions(
       projectId,
       [{ id: written.id, kind: "learn" }],
       { refreshReview: refreshCodexStructureReviewAfterRuleReapply },
     );
+    if (!failed && reloadFailed) {
+      toast.warning(t("codex.rememberRule.reloadFailed"));
+    }
     if (mounted.current) {
       if (!failed && summaries.learn) {
         setDone({ kind: "fixed", summary: summaries.learn });

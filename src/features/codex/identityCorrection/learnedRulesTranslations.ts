@@ -67,6 +67,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
         replace: "置き換えて覚える",
         done: "覚えました。確認待ち {{count}} 件の結び先を直しました。",
         failed: "覚えましたが、確認待ちへの反映に失敗しました",
+        reloadFailed: "覚えました。ただし、確認画面の読み直しに失敗しました。",
         retry: "もう一度反映する",
       },
       rebindRule: {
@@ -151,6 +152,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
         replaceBody: "“{{surface}}” is remembered as “{{previous}}”.",
         replace: "Replace and remember",
         done: "Remembered. Re-bound {{count}} proposals waiting for review.",
+        reloadFailed: "Remembered, but the review screen couldn't be reloaded.",
         failed:
           "Remembered, but updating the proposals waiting for review failed",
         retry: "Update again",
