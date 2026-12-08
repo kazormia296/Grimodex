@@ -4017,8 +4017,11 @@ pub fn tree_node_delete_with_authority(
         // phase の台帳の after は anchor を含むので、変わった phase の事象を同じ transaction に残す。
         let phase_cascade =
             crate::phase_cascade_feed::collect_anchored_in(&tx, &payload.project_id, &deleted_ids)?;
-        let references =
-            crate::reference_cascade_feed::collect_for_tree(&tx, &payload.project_id, &deleted_ids)?;
+        let references = crate::reference_cascade_feed::collect_for_tree(
+            &tx,
+            &payload.project_id,
+            &deleted_ids,
+        )?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node

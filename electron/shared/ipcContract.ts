@@ -5864,6 +5864,25 @@ function requireMapWritePayload(args: CommandArgs): CommandArgs {
       for (const key of ["spanIds", "stickyPositionIds", "stickyIds"]) {
         requireMapWriteStringArray(payload, key, command);
       }
+      if (replay) {
+        if (payload.stickies == null || payload.edges == null) {
+          throw new Error("version conflict: missing Map erase expectations");
+        }
+        for (const value of requireSnapshotRows(payload, "stickies", command)) {
+          const sticky = value as CommandArgs;
+          requireNonEmptyString(sticky, "id", command);
+          requireNullableStringField(sticky, "title", command);
+          requireString(sticky, "body", command);
+        }
+        for (const value of requireSnapshotRows(payload, "edges", command)) {
+          const edge = value as CommandArgs;
+          for (const key of ["id", "fromPositionId", "toPositionId"]) {
+            requireNonEmptyString(edge, key, command);
+          }
+          requireNullableStringField(edge, "forwardLabel", command);
+          requireNullableStringField(edge, "backwardLabel", command);
+        }
+      }
       break;
     case "extract-frame-to-codex":
       for (const key of [
@@ -6904,8 +6923,10 @@ function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
     const setup = requireSceneBundleRecord(item, prefix, command);
     requireString(setup, "id", command);
     requireString(setup, "foreshadowId", command);
-    const baseVersion = requireSafeInteger(setup, "baseVersion", command);
-    if (baseVersion < 0) {
+    if (
+      setup.baseVersion != null &&
+      requireSafeInteger(setup, "baseVersion", command) < 0
+    ) {
       throw new Error(
         `invalid args \`${prefix}.baseVersion\` for command \`${command}\`: expected a non-negative safe integer`,
       );
@@ -6916,8 +6937,10 @@ function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
     const prefix = `foreshadowPayoffs[${index}]`;
     const payoff = requireSceneBundleRecord(item, prefix, command);
     requireString(payoff, "foreshadowId", command);
-    const baseVersion = requireSafeInteger(payoff, "baseVersion", command);
-    if (baseVersion < 0) {
+    if (
+      payoff.baseVersion != null &&
+      requireSafeInteger(payoff, "baseVersion", command) < 0
+    ) {
       throw new Error(
         `invalid args \`${prefix}.baseVersion\` for command \`${command}\`: expected a non-negative safe integer`,
       );

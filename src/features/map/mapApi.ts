@@ -22,7 +22,7 @@ import {
   type AuthorshipSpan,
   type NewAuthorshipSpan,
 } from "@/db/schema";
-import { eq, and, isNull, isNotNull, inArray } from "drizzle-orm";
+import { eq, and, or, isNull, isNotNull, inArray, type SQL } from "drizzle-orm";
 import type { SQLiteColumn } from "drizzle-orm/sqlite-core";
 import { generateKeyBetween } from "@/features/tree/fractionalIndex";
 import type {
@@ -56,7 +56,7 @@ import {
  * が、現状は全 op を逐次記録する (チェーン健全性のみ担保、UI 影響は無視できる
  * 程度を想定)。
  */
-function recordMapEvent(
+export function recordMapEvent(
   opType: string,
   entityId: string | null,
   payload: Record<string, unknown>,
@@ -744,8 +744,13 @@ export async function updateSticky(
   return row;
 }
 
+/** `guard` を渡すと、その条件にも合う時だけ消す。event の記録は呼び手が行う。 */
+export async function deleteStickyRow(id: string, guard?: SQL): Promise<void> {
+  await db.delete(mapStickies).where(and(eq(mapStickies.id, id), guard));
+}
+
 export async function deleteSticky(id: string): Promise<void> {
-  await db.delete(mapStickies).where(eq(mapStickies.id, id));
+  await deleteStickyRow(id);
   recordMapEvent("sticky.delete", id, {});
 }
 
@@ -1242,7 +1247,7 @@ export interface AiBranchSnapshot {
 
 /**
  * Capture the full state of an AI branch (branch row + branch position +
- * derived stickies + their positions + dashed edges + authorship spans) for
+ * derived stickies + their positions + connected edges + authorship spans) for
  * Undo/Redo snapshot-restore.
  */
 export async function getAiBranchSnapshot(
@@ -1289,10 +1294,16 @@ export async function getAiBranchSnapshot(
           )
       : [];
 
+  const positionIds = [branchPosition.id, ...stickyPositions.map((p) => p.id)];
   const edges = await db
     .select()
     .from(mapEdges)
-    .where(eq(mapEdges.fromPositionId, branchPosition.id));
+    .where(
+      or(
+        inArray(mapEdges.fromPositionId, positionIds),
+        inArray(mapEdges.toPositionId, positionIds),
+      ),
+    );
 
   const spans =
     stickyIds.length > 0
@@ -1306,11 +1317,9 @@ export async function getAiBranchSnapshot(
 }
 
 /**
- * Re-insert all rows captured by getAiBranchSnapshot. Use as the redo path
- * for an AI branch creation undo, or the undo path for a deletion (whether
- * the prior deletion was a full erase or an explicit `deleteAiBranch` that
- * preserved orphan stickies — onConflictDoNothing handles both, and the
- * explicit aiBranchId UPDATE re-links any orphans back to this branch).
+ * Restore the branch and edges whose endpoints still exist. This replays AI
+ * branch generation or undoes branch deletion. Existing derived stickies are
+ * kept and linked back to the restored branch.
  */
 export async function restoreAiBranchSnapshot(
   snapshot: AiBranchSnapshot,
@@ -1340,9 +1349,10 @@ export async function restoreAiBranchSnapshot(
 export async function eraseAiBranchSnapshot(
   snapshot: AiBranchSnapshot,
   context: CanonicalWriteContext = createMapWriteContext(),
+  expected?: Pick<AiBranchSnapshot, "stickies" | "edges">,
 ): Promise<CanonicalWriteReceipt> {
   // mapAiBranches deletion cascades to: branch position (ai_branch_id cascade),
-  // and edges from that position (position cascade). Stickies' aiBranchId is
+  // and edges connected to that position (position cascade). Stickies' aiBranchId is
   // set null. So we still need to explicitly delete the derived stickies and
   // their positions and authorship spans. All in one tx (was per-row IPCs).
   const spanIds = snapshot.spans.map((s) => s.id);
@@ -1359,6 +1369,7 @@ export async function eraseAiBranchSnapshot(
       spanIds,
       stickyPositionIds: stickyPosIds,
       stickyIds,
+      ...expected,
     },
   });
 }
