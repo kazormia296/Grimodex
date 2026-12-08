@@ -1,5 +1,6 @@
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
+import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
 import { isInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import {
   setHistoryDropHandler,
@@ -49,7 +50,7 @@ function handleUndoConflict(cmd: HistoryCommand): void {
         : cmd.kind === "chronicle"
           ? { kind: "chronicle-event", id: entityId }
           : cmd.kind === "scenes"
-            ? { kind: "tree", id: entityId, storage: "database" }
+            ? treeDocumentKey(entityId)
             : null);
   if (!documentKey) return;
   const editorState = useEditorSessionStore.getState();
