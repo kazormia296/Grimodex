@@ -346,6 +346,8 @@ function OverrideTextInput({
   useLayoutEffect(() => {
     latestRef.current = { value, onCommit };
   });
+  // 打ち始めた時の値と書き先。打つ間に外で変わったら、こちらで書く（版の照合で拒まれる）。
+  const startRef = useRef<typeof latestRef.current | null>(null);
   // 段階が切り替わると、欄は blur なしで外れる。打ちかけは前の段階へ保存する。
   useLayoutEffect(() => {
     const input = ref.current;
@@ -354,15 +356,19 @@ function OverrideTextInput({
       if (!input || !typedRef.current) return;
       if (input.value === latest.value || input.value === sentRef.current)
         return;
-      latest.onCommit(input.value, latest.value);
+      const start = startRef.current;
+      const from = start && start.value !== latest.value ? start : latest;
+      from.onCommit(input.value, from.value);
     };
   }, []);
   // Undo などで値が変わっても古い文字が残ると、離れた時に書き戻してしまう。
   useEffect(() => {
     const input = ref.current;
     if (!input) return;
-    if (input.value === value) typedRef.current = false;
-    else if (!typedRef.current) input.value = value;
+    if (input.value === value) {
+      typedRef.current = false;
+      startRef.current = null;
+    } else if (!typedRef.current) input.value = value;
   }, [value]);
   return (
     <input
@@ -372,6 +378,8 @@ function OverrideTextInput({
       defaultValue={value}
       onChange={(e) => {
         typedRef.current = e.target.value !== value;
+        if (typedRef.current) startRef.current ??= latestRef.current;
+        else startRef.current = null;
         sentRef.current = null;
       }}
       onBlur={(e) => {
@@ -379,6 +387,7 @@ function OverrideTextInput({
           sentRef.current = e.target.value;
           onCommit(e.target.value);
         }
+        startRef.current = null;
       }}
       className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
     />

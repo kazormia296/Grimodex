@@ -143,4 +143,24 @@ describe("HeroReading", () => {
     );
     expect(screen.queryByTestId("codex-hero-reading")).not.toBeInTheDocument();
   });
+
+  it("打っている途中に改名が届いても、打ちかけは残り、離れると保存する", () => {
+    const onCommit = vi.fn();
+    const view = (name: string) => (
+      <HeroReading
+        name={name}
+        readings={{}}
+        enabled
+        onCommit={onCommit}
+        onOpen={vi.fn()}
+      />
+    );
+    const { rerender } = render(view("旧名"));
+    const input = screen.getByTestId("codex-hero-reading-input");
+    fireEvent.change(input, { target: { value: "しんめい" } });
+    rerender(view("新名"));
+    expect(input).toHaveValue("しんめい");
+    fireEvent.blur(input);
+    expect(onCommit).toHaveBeenCalledWith("しんめい");
+  });
 });

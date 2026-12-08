@@ -171,6 +171,23 @@ describe("段階の独自テキスト：打っている途中の段階の切替"
     ]);
   });
 
+  it("打っている間に外の変更が画面に届いてから切り替わると、打ち始めた版で書く", async () => {
+    const { view } = await typeInPhaseA();
+    const advanced = { ...phaseA, version: 4 };
+    phases.current = [advanced, phaseB];
+    overrides.current = {
+      ...overrides.current,
+      "phase-a": [override("phase-a", "外の値")],
+    };
+    view.rerender(<DetailsSection entry={entry} activePhase={advanced} />);
+    expect(shown()).toBe("打ちかけ");
+    toPhaseB(view);
+    await waitFor(() => expect(shown()).toBe("乙"));
+    expect(writes()).toEqual([
+      ["phase-a", "def-1", "打ちかけ", { baseVersion: 3 }],
+    ]);
+  });
+
   it("空の上書きが外で消されていたら、前の版のままで書く（作り直さない）", async () => {
     overrides.current = { "phase-a": [override("phase-a", "")] };
     const { view } = await typeInPhaseA();
