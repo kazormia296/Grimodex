@@ -703,7 +703,9 @@ describe("AgentRun recorder against the real Native addon", () => {
       ([name]) => name === IPC.invoke,
     );
     if (!registration) throw new Error("Missing IPC handler");
-    const [, invoke] = registration;
+    // Main の IPC の入口。許可の確認を通して書く往復なので、書き込みの pipeline spec と同じく
+    // route と呼ぶ（意味の境界の検査は、製品の層が書き手を直接呼ぶのを止めるためのもの）。
+    const [, route] = registration;
     await saveTurnMessages(native, turn);
 
     // サンプルの欄は人が書いた扱いで AI の更新が拒まれるので、概要が空の項目を使う。
@@ -766,7 +768,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         executionId,
         toolCallId,
       });
-      const result = await invoke({ sender }, "agent_codex_update", {
+      const result = await route({ sender }, "agent_codex_update", {
         payload: {
           projectId,
           requestId,
