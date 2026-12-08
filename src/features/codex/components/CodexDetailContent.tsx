@@ -1059,6 +1059,12 @@ export function CodexDetailContent({
     }
     if (!local.has("notes")) cancelNotesSave();
 
+    // 一覧の行も読んだ行にする。別名の保存は、一覧の名前を基準に読みを整理する。
+    useCodexStore.setState((state) => ({
+      entries: state.entries.map((row) =>
+        row.id === latest.id ? latest : row,
+      ),
+    }));
     // 未保存でない構造の欄は、読んだ行の値にする。以後の保存が古い一覧を送らない。
     const unsent = { ...pendingStructuralPatchRef.current };
     if (typeof unsent.readings === "string") {

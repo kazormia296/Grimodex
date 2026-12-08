@@ -850,4 +850,26 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
       通称: ["そと"],
     });
   }, 30_000);
+
+  it("外で改名された項目は、保持の後に別名を足しても新しい名前の読みが残る", async () => {
+    const d = seed();
+    const language = useSettingsStore.getState().projectLanguage;
+    useSettingsStore.setState({ projectLanguage: "ja" });
+    onTestFinished(() => {
+      useSettingsStore.setState({ projectLanguage: language });
+    });
+    const detail = await openDetail(d.a);
+    // 一覧は古いまま（外の書込みの読み直しより先に「保持」を押す）。
+    external(d.a, {
+      name: "新名",
+      readings: JSON.stringify({ 新名: ["しんめい"] }),
+    });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await addAlias(detail, "通称");
+    await waitFor(() => expect(h.rows.get(d.a)!.aliases).toContain("通称"), {
+      timeout: 8_000,
+    });
+    expect(h.rows.get(d.a)!.readings).toContain("しんめい");
+  }, 30_000);
 });
