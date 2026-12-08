@@ -1,0 +1,685 @@
+use super::*;
+use crate::narrative_extraction::change_feed::narrative_object_key;
+use crate::{domain_writes as tree, snippet_writes};
+use anyhow::Result;
+use serde::de::DeserializeOwned;
+
+const PROJECT: &str = "reference-feed";
+const SESSION: &str = "reference-feed-session";
+const NOW: &str = "2026-12-08T00:00:00.000Z";
+const DOC: &str = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Original"}]}]}"#;
+
+fn dto<T: DeserializeOwned>(payload: Value) -> T {
+    serde_json::from_value(payload).expect("test payload")
+}
+
+fn db() -> Result<Database> {
+    let db = crate::test_support::current_schema_memory()?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO projects (id, title) VALUES (?1, 'Reference feed')",
+            [PROJECT],
+        )?;
+        crate::narrative_extraction::ensure_scope_registry_in_tx(conn, PROJECT, NOW)?;
+        Ok(())
+    })?;
+    Ok(db)
+}
+
+fn human() -> RendererCanonicalWriteContext {
+    let id = uuid::Uuid::new_v4().to_string();
+    dto(json!({
+        "requestId": id, "eventUid": id, "origin": "human",
+        "authorityRoute": "human-direct", "caller": "human-ui", "controls": HUMAN_DIRECT_CONTROLS,
+    }))
+}
+
+fn replay_context(origin: NarrativeChangeOrigin, receipt: &Value) -> RendererCanonicalWriteContext {
+    let id = uuid::Uuid::new_v4().to_string();
+    dto(json!({
+        "requestId": id, "eventUid": id, "origin": origin,
+        "authorityRoute": "history-replay", "caller": "history-controller",
+        "controls": HISTORY_REPLAY_CONTROLS,
+        "originalTransactionId": receipt["maintenanceTransactionId"],
+        "undoJournalId": receipt["undoJournalId"],
+    }))
+}
+
+fn wire(context: &RendererCanonicalWriteContext, fields: Value) -> Value {
+    let mut value = serde_json::to_value(context).expect("serialize test context");
+    value["projectId"] = json!(PROJECT);
+    value["sessionId"] = json!(SESSION);
+    value["surface"] = json!("manual");
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    value
+}
+
+fn stamp(db: &Database, table: &str, id: &str) -> Result<(i64, String)> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            &format!("SELECT version, updated_at FROM {table} WHERE id = ?1"),
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    })
+}
+
+fn assert_update(db: &Database, receipt: &Value, key: Value, paths: &[&str]) -> Result<()> {
+    db.with_conn(|conn| {
+        let (actual, before_version, after_version, before, after): (
+            String,
+            i64,
+            i64,
+            String,
+            String,
+        ) = conn.query_row(
+            "SELECT changed_paths_json, before_version, after_version, before_digest, after_digest
+                   FROM narrative_change_events
+                  WHERE transaction_id = ?1 AND object_key_json = ?2 AND mutation_kind = 'update'",
+            rusqlite::params![
+                receipt["maintenanceTransactionId"].as_str(),
+                key.to_string()
+            ],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+        assert_eq!(serde_json::from_str::<Value>(&actual)?, json!(paths));
+        assert_eq!(before_version, after_version);
+        assert_ne!(before, after);
+        Ok(())
+    })
+}
+
+fn assert_no_update(db: &Database, receipt: &Value, key: Value) -> Result<()> {
+    db.with_conn(|conn| {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM narrative_change_events
+              WHERE transaction_id = ?1 AND object_key_json = ?2",
+            rusqlite::params![
+                receipt["maintenanceTransactionId"].as_str(),
+                key.to_string()
+            ],
+            |row| row.get(0),
+        )?;
+        assert_eq!(count, 0);
+        Ok(())
+    })
+}
+
+fn create_node(
+    db: &Database,
+    id: &str,
+    kind: &str,
+    parent: Option<&str>,
+    order: &str,
+) -> Result<Value> {
+    let context = human();
+    tree::tree_node_create_wire_with_authority(
+        db,
+        dto(wire(
+            &context,
+            json!({
+                "id": id, "nodeType": kind, "title": id, "sortOrder": order, "parentId": parent,
+                "content": (kind == "scene").then_some(DOC),
+                "canonicalPayload": {"parentId": parent, "sortOrder": order, "title": id},
+            }),
+        )),
+        Some(context),
+    )
+}
+
+fn patch_node(db: &Database, id: &str, patch: Value) -> Result<Value> {
+    let context = human();
+    tree::tree_node_patch_with_authority(
+        db,
+        dto(wire(
+            &context,
+            json!({
+                "nodeId": id, "patch": patch, "baseVersion": stamp(db, "tree_nodes", id)?.0,
+                "bumpVersion": true, "updatedAt": chrono::Utc::now().to_rfc3339(),
+                "canonicalPayload": {"fields": patch.as_object().unwrap().keys().collect::<Vec<_>>()},
+            }),
+        )),
+        Some(context),
+    )
+}
+
+fn delete_node(db: &Database, id: &str) -> Result<Value> {
+    let context = human();
+    tree::tree_node_delete_with_authority(
+        db,
+        dto(wire(
+            &context,
+            json!({"nodeId": id, "canonicalPayload": {"id": id}}),
+        )),
+        Some(context),
+    )
+}
+
+fn create_codex(
+    db: &Database,
+    kind: &str,
+    mut context: RendererCanonicalWriteContext,
+) -> Result<Value> {
+    context.canonical_payload = Some(json!({"name": "Codex", "type": kind, "parentId": null}));
+    let mut fields = wire(
+        &context,
+        json!({
+            "entryId": "codex", "typeSlug": kind, "name": "Codex", "authorshipSpans": [],
+        }),
+    );
+    if context.origin == NarrativeChangeOrigin::AiApply {
+        fields["surface"] = json!("in-app-agent");
+    }
+    renderer_codex_create_impl(db, dto(fields), context)
+}
+
+fn delete_codex(db: &Database, mut context: RendererCanonicalWriteContext) -> Result<Value> {
+    let row = db.with_conn(|conn| collect_codex_entry_snapshot(conn, "codex"))?;
+    context.canonical_payload = Some(json!({"name": row["name"], "type": row["type"]}));
+    let surface = if context.origin == NarrativeChangeOrigin::AiApply {
+        "in-app-agent"
+    } else {
+        "manual"
+    };
+    renderer_codex_delete_impl(
+        db,
+        dto(wire(
+            &context,
+            json!({
+                "entryId": "codex", "baseVersion": row["version"], "surface": surface,
+            }),
+        )),
+        context,
+    )
+}
+
+fn journal(db: &Database, receipt: &Value, direction: &str) -> Result<Value> {
+    agent_undo_journal_impl(
+        db,
+        dto(json!({
+            "requestId": uuid::Uuid::new_v4().to_string(), "projectId": PROJECT, "sessionId": SESSION,
+            "journalId": receipt["undoJournalId"], "direction": direction, "origin": direction,
+            "authorityRoute": "history-replay", "caller": "undo-redo-command", "controls": HISTORY_REPLAY_CONTROLS,
+        })),
+    )
+}
+
+fn save_body(db: &Database, text: &str) -> Result<()> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let content = json!({"type": "doc", "content": [{"type": "paragraph",
+        "content": [{"type": "text", "text": text}]}]})
+    .to_string();
+    let chars = text.encode_utf16().count();
+    let base_version = stamp(db, "tree_nodes", "scene")?.0;
+    let saved = crate::scene_body::save_scene_body_bundle(
+        db,
+        dto(json!({
+            "sceneId": "scene", "projectId": PROJECT, "requestId": id, "sessionId": SESSION, "eventUid": id,
+            "origin": "human", "includeSidecars": true, "baseVersion": base_version,
+            "updatedAt": chrono::Utc::now().to_rfc3339(),
+            "contentJson": content, "charCount": chars, "docContentSize": chars + 2,
+            "unplacedBeatsDoc": "[]", "placedBeatPreview": null, "unplacedBeatPreview": null,
+            "authorshipSpans": [], "foreshadowSetups": [], "foreshadowPayoffs": [], "foreshadowBaseVersions": {},
+            "annotationAnchors": [], "beatMentions": [], "beatPovOverrides": [],
+        })),
+    )?;
+    let stored = db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT content FROM tree_nodes WHERE id = 'scene'",
+            [],
+            |row| row.get::<_, String>(0),
+        )?)
+    })?;
+    assert_eq!(stored, content);
+    assert_eq!(stamp(db, "tree_nodes", "scene")?.0, saved.content_version);
+    Ok(())
+}
+
+fn edit_and_delete_scene(db: &Database) -> Result<()> {
+    save_body(db, "Body after deleting the reference")?;
+    patch_node(db, "scene", json!({"title": "Edited scene"}))?;
+    delete_node(db, "scene")?;
+    Ok(())
+}
+
+fn create_event(db: &Database, id: &str, references: Value) -> Result<Value> {
+    let context = human();
+    let mut fields =
+        json!({"eventId": id, "title": id, "startTime": 10, "startGranularity": "day"});
+    fields
+        .as_object_mut()
+        .unwrap()
+        .extend(references.as_object().unwrap().clone());
+    agent_event_create_with_authority_impl(db, dto(wire(&context, fields)), Some(context))
+}
+
+fn edit_event(
+    db: &Database,
+    id: &str,
+    context: RendererCanonicalWriteContext,
+    surface: &str,
+) -> Result<Value> {
+    let payload = dto(wire(
+        &context,
+        json!({
+            "eventId": id, "baseVersion": stamp(db, "events", id)?.0, "title": format!("Edited by {surface}"), "surface": surface,
+        }),
+    ));
+    if surface == "mcp" {
+        agent_event_update_with_request_impl(db, payload, Some(&context.request_id), None)
+    } else {
+        agent_event_update_with_authority_impl(db, payload, context)
+    }
+}
+
+fn delete_event(db: &Database, id: &str) -> Result<Value> {
+    let context = human();
+    agent_event_delete_with_authority_impl(
+        db,
+        dto(wire(
+            &context,
+            json!({
+                "eventId": id, "baseVersion": stamp(db, "events", id)?.0,
+            }),
+        )),
+        context,
+    )
+}
+
+fn create_snippet(db: &Database, id: &str, scene_id: Option<&str>) -> Result<Value> {
+    snippet_writes::create(
+        db,
+        dto(wire(
+            &human(),
+            json!({
+                "snippetId": id, "title": "Original", "content": DOC, "contentSource": "human",
+                "sceneId": scene_id, "canonicalPayload": {"title": "Original", "sceneId": scene_id},
+            }),
+        )),
+    )
+}
+
+fn edit_and_delete_snippet(db: &Database, id: &str) -> Result<()> {
+    let before = stamp(db, "snippets", id)?.0;
+    snippet_writes::update(
+        db,
+        dto(wire(
+            &human(),
+            json!({
+                "snippetId": id, "baseVersion": before, "title": "Edited snippet",
+                "canonicalPayload": {"fields": ["title"]},
+            }),
+        )),
+    )?;
+    snippet_writes::delete(
+        db,
+        dto(wire(
+            &human(),
+            json!({
+                "snippetId": id, "baseVersion": stamp(db, "snippets", id)?.0,
+                "canonicalPayload": {"title": "Edited snippet"},
+            }),
+        )),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn codex_delete_keeps_body_title_and_chronicle_writable() -> Result<()> {
+    for (kind, tree_field, event_fields, paths) in [
+        (
+            "character",
+            "povCharacterId",
+            json!({"primaryCodexId": "codex", "participantCodexIds": ["codex"]}),
+            &["/participants", "/primaryCodexId"][..],
+        ),
+        (
+            "location",
+            "locationId",
+            json!({"locationCodexId": "codex"}),
+            &["/locationCodexId"],
+        ),
+    ] {
+        let db = db()?;
+        create_codex(&db, kind, human())?;
+        for (id, kind, sort) in [
+            ("scene", "scene", "a0"),
+            ("note", "note", "a1"),
+            ("other", "scene", "a2"),
+        ] {
+            create_node(&db, id, kind, None, sort)?;
+        }
+        patch_node(&db, "scene", json!({(tree_field): "codex"}))?;
+        patch_node(&db, "note", json!({(tree_field): "codex"}))?;
+        let note_key = json!({"kind": "component", "componentId": "tree-node:note"});
+        let alias_key = json!({"kind": "component", "componentId": "map-note:note"});
+        db.with_conn(|conn| {
+            use crate::canonical_feed_snapshots::object_key_identity;
+            conn.execute(
+                "INSERT INTO narrative_change_object_heads
+                    (project_id, object_identity, after_version, after_digest, event_id,
+                     canonical_sequence, event_ordinal, updated_at)
+                 SELECT project_id, ?3, after_version, after_digest, event_id,
+                        canonical_sequence, event_ordinal, updated_at
+                   FROM narrative_change_object_heads
+                  WHERE project_id = ?1 AND object_identity = ?2",
+                rusqlite::params![
+                    PROJECT,
+                    object_key_identity(&note_key)?,
+                    object_key_identity(&alias_key)?,
+                ],
+            )?;
+            Ok(())
+        })?;
+        save_body(&db, "Body before deletion")?;
+        create_event(&db, "event", event_fields)?;
+        create_event(&db, "unrelated-event", json!({}))?;
+        let scene_before = stamp(&db, "tree_nodes", "scene")?;
+        let event_before = stamp(&db, "events", "event")?;
+
+        let deleted = delete_codex(&db, human())?;
+        let path = format!("/{tree_field}");
+        assert_update(
+            &db,
+            &deleted,
+            narrative_object_key("scene", "scene"),
+            &[&path],
+        )?;
+        assert_update(&db, &deleted, note_key, &[&path])?;
+        assert_update(&db, &deleted, alias_key, &[&path])?;
+        assert_update(&db, &deleted, narrative_object_key("event", "event"), paths)?;
+        assert_no_update(&db, &deleted, narrative_object_key("scene", "other"))?;
+        assert_no_update(
+            &db,
+            &deleted,
+            narrative_object_key("event", "unrelated-event"),
+        )?;
+        assert_eq!(stamp(&db, "tree_nodes", "scene")?, scene_before);
+        assert_eq!(stamp(&db, "events", "event")?, event_before);
+        edit_and_delete_scene(&db)?;
+        patch_node(&db, "note", json!({"title": "Edited note"}))?;
+        delete_node(&db, "note")?;
+        edit_event(&db, "event", human(), "manual")?;
+        delete_event(&db, "event")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn interactive_agent_codex_delete_leaves_event_writable_by_agent_and_mcp() -> Result<()> {
+    let db = db()?;
+    create_codex(
+        &db,
+        "character",
+        tests::renderer_agent_context("agent-create", "agent-create"),
+    )?;
+    let context = tests::renderer_agent_context("agent-event", "agent-event");
+    agent_event_create_with_authority_impl(
+        &db,
+        dto(wire(
+            &context,
+            json!({
+                "eventId": "event", "title": "Event", "startTime": 10, "startGranularity": "day",
+                "surface": "in-app-agent", "participantCodexIds": ["codex"],
+            }),
+        )),
+        Some(context),
+    )?;
+    let receipt = delete_codex(
+        &db,
+        tests::renderer_agent_context("agent-delete", "agent-delete"),
+    )?;
+    assert_update(
+        &db,
+        &receipt,
+        narrative_object_key("event", "event"),
+        &["/participants"],
+    )?;
+    edit_event(
+        &db,
+        "event",
+        tests::renderer_agent_context("agent-edit", "agent-edit"),
+        "in-app-agent",
+    )?;
+    edit_event(&db, "event", human(), "mcp")?;
+    delete_event(&db, "event")?;
+    Ok(())
+}
+
+#[test]
+fn renderer_replays_codex_deletion_and_undoes_creation() -> Result<()> {
+    for undo_creation in [true, false] {
+        let db = db()?;
+        let created = create_codex(&db, "character", human())?;
+        let delete_context = if undo_creation {
+            replay_context(NarrativeChangeOrigin::Undo, &created)
+        } else {
+            let deleted = delete_codex(&db, human())?;
+            create_codex(
+                &db,
+                "character",
+                replay_context(NarrativeChangeOrigin::Undo, &deleted),
+            )?;
+            replay_context(NarrativeChangeOrigin::Redo, &deleted)
+        };
+        create_node(&db, "scene", "scene", None, "a0")?;
+        patch_node(&db, "scene", json!({"povCharacterId": "codex"}))?;
+        let removed = delete_codex(&db, delete_context)?;
+        assert_update(
+            &db,
+            &removed,
+            narrative_object_key("scene", "scene"),
+            &["/povCharacterId"],
+        )?;
+        edit_and_delete_scene(&db)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn journal_replays_codex_deletion_and_undoes_creation() -> Result<()> {
+    // A legacy (root-only) delete journal still refuses to redo and writes nothing.
+    for mode in ["create-undo", "delete-redo"] {
+        let db = db()?;
+        let created = create_codex(&db, "character", human())?;
+        let (source, direction) = if mode == "create-undo" {
+            (created, "undo")
+        } else {
+            let deleted = delete_codex(&db, human())?;
+            journal(&db, &deleted, "undo")?;
+            (deleted, "redo")
+        };
+        create_node(&db, "scene", "scene", None, "a0")?;
+        patch_node(&db, "scene", json!({"povCharacterId": "codex"}))?;
+        let removed = journal(&db, &source, direction)?;
+        assert_update(
+            &db,
+            &removed,
+            narrative_object_key("scene", "scene"),
+            &["/povCharacterId"],
+        )?;
+        edit_and_delete_scene(&db)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_scenes_folders_and_notes_preserves_surviving_references() -> Result<()> {
+    for root_kind in ["scene", "folder", "note"] {
+        let db = db()?;
+        create_node(&db, "root", root_kind, None, "a0")?;
+        let reference = match root_kind {
+            "folder" => {
+                create_node(&db, "child", "folder", Some("root"), "a0")?;
+                create_node(&db, "scene", "scene", Some("child"), "a0")?;
+                "scene"
+            }
+            _ => "root",
+        };
+        if root_kind == "note" {
+            // A legacy snippet can point at a note via the unrestricted foreign key.
+            // Seed it before its first typed edit so that edit writes the true prior head.
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO snippets (id, project_id, scene_id) VALUES ('snippet', ?1, 'root')",
+                    [PROJECT],
+                )?;
+                Ok(())
+            })?;
+            snippet_writes::update(
+                &db,
+                dto(wire(
+                    &human(),
+                    json!({
+                        "snippetId": "snippet", "baseVersion": stamp(&db, "snippets", "snippet")?.0,
+                        "title": "Before note deletion", "canonicalPayload": {"fields": ["title"]},
+                    }),
+                )),
+            )?;
+        } else {
+            create_snippet(&db, "snippet", Some(reference))?;
+            create_event(
+                &db,
+                "event",
+                json!({"revealSceneId": reference, "sceneIds": [reference]}),
+            )?;
+        }
+        create_snippet(&db, "other-snippet", None)?;
+        let before = stamp(&db, "snippets", "snippet")?;
+        let receipt = delete_node(&db, "root")?;
+        assert_update(
+            &db,
+            &receipt,
+            narrative_object_key("snippet", "snippet"),
+            &["/sceneId"],
+        )?;
+        assert_no_update(
+            &db,
+            &receipt,
+            narrative_object_key("snippet", "other-snippet"),
+        )?;
+        assert_eq!(stamp(&db, "snippets", "snippet")?, before);
+        edit_and_delete_snippet(&db, "snippet")?;
+        if root_kind != "note" {
+            assert_update(
+                &db,
+                &receipt,
+                narrative_object_key("event", "event"),
+                &["/revealSceneId", "/sceneIds"],
+            )?;
+            edit_event(&db, "event", human(), "manual")?;
+            delete_event(&db, "event")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_a_pov_referenced_by_hundreds_of_scenes_uses_one_transaction() -> Result<()> {
+    const SCENES: i64 = 501;
+    let db = db()?;
+    create_codex(&db, "character", human())?;
+    for index in 0..SCENES {
+        let id = format!("scene-{index}");
+        create_node(&db, &id, "scene", None, &format!("a{index:03}"))?;
+        patch_node(&db, &id, json!({"povCharacterId": "codex"}))?;
+    }
+    let receipt = delete_codex(&db, human())?;
+    db.with_conn(|conn| {
+        let (count, updated): (i64, i64) = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM tree_nodes WHERE pov_character_id IS NULL),
+                    (SELECT COUNT(*) FROM narrative_change_events
+                      WHERE transaction_id = ?1 AND json_extract(object_key_json, '$.kind') = 'scene'
+                        AND before_version = after_version AND mutation_kind = 'update')",
+            [receipt["maintenanceTransactionId"].as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((count, updated), (SCENES, SCENES));
+        let sequence: i64 = conn.query_row(
+            "SELECT source_change_event_sequence FROM narrative_change_transactions WHERE id = ?1",
+            [receipt["maintenanceTransactionId"].as_str()],
+            |row| row.get(0),
+        )?;
+        let page = crate::narrative_extraction::change_feed::get_changes_since(
+            conn, PROJECT, sequence - 1, 1,
+        )?;
+        assert_eq!(
+            page.iter().filter(|event| event.object_key["kind"] == "scene").count(),
+            SCENES as usize,
+        );
+        Ok(())
+    })?;
+    patch_node(&db, "scene-500", json!({"title": "Still editable"}))?;
+    delete_node(&db, "scene-500")?;
+    Ok(())
+}
+
+#[test]
+fn a_reference_that_is_already_out_of_step_still_refuses_the_deletion() -> Result<()> {
+    let db = db()?;
+    create_node(&db, "scene", "scene", None, "a0")?;
+    create_snippet(&db, "snippet", Some("scene"))?;
+    // A change without a Feed event, as an older build could leave behind.
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE snippets SET title = 'drifted' WHERE id = 'snippet'",
+            [],
+        )?;
+        Ok(())
+    })?;
+
+    let error = delete_node(&db, "scene").expect_err("the deletion keeps the continuity check");
+    assert!(
+        format!("{error:#}").contains("NARRATIVE_CHANGE_FEED_DISCONTINUITY"),
+        "{error:#}"
+    );
+    assert_eq!(stamp(&db, "tree_nodes", "scene")?.0, 0);
+    Ok(())
+}
+
+#[test]
+fn a_plot_thread_stays_writable_after_its_start_scene_is_deleted() -> Result<()> {
+    let db = db()?;
+    create_node(&db, "scene", "scene", None, "a0")?;
+    let context = |id: &str| {
+        json!({
+            "requestId": id, "eventUid": id, "sessionId": SESSION, "origin": "human",
+            "projectId": PROJECT,
+        })
+    };
+    let mut create = context("plot-create");
+    create["id"] = json!("thread");
+    create["name"] = json!("Thread");
+    create["sortOrder"] = json!("a0");
+    crate::plot_threads::create(&db, dto(create))?;
+    // The screen never writes these columns; a restored snapshot may carry them.
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE plot_threads SET start_node_id = 'scene' WHERE id = 'thread'",
+            [],
+        )?;
+        Ok(())
+    })?;
+    delete_node(&db, "scene")?;
+
+    let mut patch = context("plot-update");
+    patch["name"] = json!("Renamed");
+    patch["baseVersion"] = json!(stamp(&db, "plot_threads", "thread")?.0);
+    crate::plot_threads::update(&db, "thread".to_string(), dto(patch))?;
+    let mut remove = context("plot-delete");
+    remove["id"] = json!("thread");
+    remove["baseVersion"] = json!(stamp(&db, "plot_threads", "thread")?.0);
+    crate::plot_threads::delete(&db, dto(remove))?;
+    Ok(())
+}

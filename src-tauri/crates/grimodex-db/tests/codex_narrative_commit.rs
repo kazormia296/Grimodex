@@ -2898,6 +2898,74 @@ fn apply_entry_commit(db: &Database, tag: &str, entry_id: &str) -> String {
     applied["commitId"].as_str().unwrap().to_string()
 }
 
+#[test]
+fn undo_created_codex_entry_keeps_the_referencing_scene_writable() -> anyhow::Result<()> {
+    use grimodex_db::domain_writes::{tree_node_create, tree_node_delete, tree_node_patch};
+
+    let db = migrated_db();
+    let commit = apply_entry_commit(&db, "ref-feed", "entry-ref-feed");
+    let wire = |request: &str, data: Value| {
+        let mut payload = json!({
+            "projectId": "project-1", "requestId": request, "eventUid": request,
+            "sessionId": "sess-ref-feed", "origin": "human",
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(data.as_object().unwrap().clone());
+        payload
+    };
+    let scene = tree_node_create(
+        &db,
+        serde_json::from_value(wire(
+            "ref-scene-create",
+            json!({
+                "id": "ref-scene", "nodeType": "scene", "title": "Scene", "sortOrder": "a0",
+            }),
+        ))?,
+    )?;
+    let patch = |request: &str, base: &Value, fields: Value| {
+        tree_node_patch(
+            &db,
+            serde_json::from_value(wire(
+                request,
+                json!({
+                    "nodeId": "ref-scene", "patch": fields, "baseVersion": base["version"],
+                    "bumpVersion": true, "updatedAt": chrono::Utc::now().to_rfc3339(),
+                }),
+            ))?,
+        )
+    };
+    let assigned = patch(
+        "ref-scene-assign",
+        &scene,
+        json!({"povCharacterId": "entry-ref-feed"}),
+    )?;
+
+    let undone = narrative_extraction::narrative_extraction_undo_commit(
+        &db,
+        commit_replay_payload(&commit, "ref-feed-undo"),
+    )?;
+    assert_eq!(undone["status"], "undone");
+    let edited = patch(
+        "ref-scene-title",
+        &assigned,
+        json!({"title": "Still editable"}),
+    )?;
+    assert_eq!(edited["title"], "Still editable");
+    assert!(edited["povCharacterId"].is_null());
+    tree_node_delete(
+        &db,
+        serde_json::from_value(wire(
+            "ref-scene-delete",
+            json!({
+                "nodeId": "ref-scene",
+            }),
+        ))?,
+    )?;
+    Ok(())
+}
+
 /// 復元の marker があるだけでは、取り込みの undo／redo は拒まれない（DR-SRC-12。拒否の対象は
 /// ふつうの履歴の Undo／Redo だけ）。復元の marker の形は手で作った（判定の確認だけ。復元の
 /// 実行は下の試験）。
