@@ -3,7 +3,7 @@ import { parseSourceUri } from "./sourceUri";
 import { pmJsonToMarkdown } from "./markdownBridge";
 import * as mountApi from "./api";
 import { rememberDiskContent } from "./diskContentBaseline";
-import { useExternalRootStore } from "./externalRootStore";
+import { hasReloadConflict, useExternalRootStore } from "./externalRootStore";
 import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
 import {
   createQuiescenceProviderId,
@@ -91,6 +91,10 @@ async function flushWriteBack(
 ): Promise<void> {
   const parsed = parseSourceUri(sourceUri);
   if (!parsed) return;
+  // 競合に答える前は書かない。下書きは失敗の置き場に残り、終了もここで止まる。
+  if (hasReloadConflict(sceneId)) {
+    throw new Error("External write-back is waiting for the reload conflict");
+  }
 
   const markdown = pmJsonToMarkdown(pmJson);
   useExternalRootStore.getState().mutePath(parsed.rootId, parsed.relPath);

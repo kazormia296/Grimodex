@@ -226,7 +226,6 @@ fn replay_scene_body_bundle_result(
     conn: &rusqlite::Connection,
     payload: &SaveSceneBodyBundlePayload,
     receipt: SceneBodyIdempotencyReceipt,
-    is_note: bool,
 ) -> anyhow::Result<SaveSceneBodyBundleResult> {
     let (placed_beat_preview, unplaced_beat_preview, content_version, content_updated_at) = conn
         .query_row(
@@ -237,20 +236,18 @@ fn replay_scene_body_bundle_result(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
     let mut foreshadow_rows = Vec::new();
-    if !is_note {
-        for foreshadow_id in receipt.foreshadow_ids {
-            let rows = Database::execute_with_conn(
-                conn,
-                "SELECT * FROM foreshadows WHERE id = ? AND project_id = ?",
-                &[
-                    Value::String(foreshadow_id),
-                    Value::String(payload.project_id.clone()),
-                ],
-                "get",
-            )?;
-            if let Some(row) = rows.into_iter().next() {
-                foreshadow_rows.push(Value::Object(row));
-            }
+    for foreshadow_id in receipt.foreshadow_ids {
+        let rows = Database::execute_with_conn(
+            conn,
+            "SELECT * FROM foreshadows WHERE id = ? AND project_id = ?",
+            &[
+                Value::String(foreshadow_id),
+                Value::String(payload.project_id.clone()),
+            ],
+            "get",
+        )?;
+        if let Some(row) = rows.into_iter().next() {
+            foreshadow_rows.push(Value::Object(row));
         }
     }
     Ok(SaveSceneBodyBundleResult {
@@ -451,17 +448,10 @@ pub fn save_scene_body_bundle(
                     conn,
                     &payload,
                     serde_json::from_value(response)?,
-                    is_note,
                 );
             }
-            // Foreshadow anchors require a scene, so note marks stay in the document JSON.
-            let handle_foreshadows = !is_note;
-            let foreshadow_anchors = if handle_foreshadows {
-                validate_foreshadow_payload(conn, &payload)?
-            } else {
-                ValidatedForeshadowAnchors::default()
-            };
-            let write_foreshadows = payload.include_sidecars && handle_foreshadows;
+            let foreshadow_anchors = validate_foreshadow_payload(conn, &payload)?;
+            let write_foreshadows = payload.include_sidecars;
             let before_scene = if is_note {
                 crate::canonical_feed_snapshots::canonical_tree_node_snapshot(
                     conn,

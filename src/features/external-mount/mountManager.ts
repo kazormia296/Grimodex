@@ -46,7 +46,7 @@ import {
   hasPendingOrFailedAutoSaveForDocument,
 } from "@/hooks/useAutoSave";
 import * as mountApi from "./api";
-import { useExternalRootStore } from "./externalRootStore";
+import { hasReloadConflict, useExternalRootStore } from "./externalRootStore";
 import { markdownToPmJson, pmJsonToMarkdown } from "./markdownBridge";
 import { contentHash } from "./contentHash";
 import {
@@ -59,7 +59,13 @@ import {
 } from "./sourceUri";
 import type { ExternalRoot, FileEvent, ScanResult, ScannedFile } from "./types";
 import { EXTERNAL_ROOTS_KEY } from "./types";
-import { cancelWriteBack, hasPendingWriteBack } from "./writeBack";
+import {
+  cancelWriteBack,
+  hasPendingWriteBack,
+  scheduleWriteBack,
+} from "./writeBack";
+import { createRevision } from "@/features/revision/api";
+import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
 import {
   beginDiskScan,
   forgetDiskContents,
@@ -1437,13 +1443,27 @@ async function syncFileCache(
   isCurrent: MountAuthorityGuard = () => true,
   knownPersistedContent?: string,
 ): Promise<void> {
-  // 前に取り込んだか書いた内容のままなら、DB には何も書かない。
+  // 前に取り込んだか書いた内容のままの時と、競合に答える前は、DB に何も書かない。
+  if (hasReloadConflict(nodeId)) return;
   if (isKnownDiskContent(nodeId, uri, file.content)) return;
   assertMountAuthorityCurrent(isCurrent);
   const persistedContent =
     knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
   const bodyChanged = !isSameBody(persistedContent, file.content);
+  // 置き換える前の本文を版の履歴に残す（強制終了の後の起動でも取り出せる）。
+  if (bodyChanged && persistedContent !== "{}") {
+    await createRevision({
+      scope: captureWorkspaceWriteScope(projectId),
+      entityType: "scene",
+      entityId: nodeId,
+      content: persistedContent,
+      snapshotType: "auto",
+    }).catch((error: unknown) => {
+      debugLog.warn("ExternalMount", "revision failed", errorDetail(error));
+    });
+    assertMountAuthorityCurrent(isCurrent);
+  }
   const parsed = parseSourceUri(uri);
   if (
     bodyChanged &&
@@ -1810,6 +1830,7 @@ async function handleFileChanged(
   // A destructive global lifecycle is already draining this authority, so a
   // watcher callback must not start a new import behind it.
   if (
+    hasReloadConflict(node.id) ||
     hasLocalSceneDraft(node.id) ||
     !canScheduleQuiescenceMutation({
       preexistingDraft: isQuiescenceMutationPermitted(),
@@ -2231,6 +2252,11 @@ export async function resolveReloadConflict(
 ): Promise<void> {
   const conflict = useExternalRootStore.getState().conflicts[0];
   if (!conflict) return;
+  // 答えた競合だけを外す（答えている間に置き換わった新しい競合は残す）。
+  const settle = () =>
+    useExternalRootStore.setState((s) => ({
+      conflicts: s.conflicts.filter((c) => c !== conflict),
+    }));
   if (choice === "reload") {
     if (!canScheduleQuiescenceMutation()) return;
     const documentKey: DocumentKey = {
@@ -2286,6 +2312,17 @@ export async function resolveReloadConflict(
     discardRegisteredDocumentDrafts(documentKey);
     initialWriteBackCancellation = cancelWriteBack(conflict.sceneId);
     await reload;
+    settle();
+    return;
   }
-  useExternalRootStore.getState().shiftConflict();
+  // アプリの内容を残す：保留を外し、DB の本文を 1 回ディスクへ書く。
+  settle();
+  await awaitPendingSceneContentWrite(conflict.sceneId);
+  const content = await loadSceneContent(conflict.sceneId);
+  if (content === "{}") return;
+  scheduleWriteBack(
+    conflict.sceneId,
+    buildSourceUri(conflict.rootId, conflict.relPath),
+    content,
+  );
 }
