@@ -355,6 +355,25 @@ async function deleteTreeSubtreeWithAuthority(
       }
     },
     async redo() {
+      const rootType =
+        deletedNodes.find((node) => node.id === id)?.nodeType ?? "folder";
+      // Text still in an editor would be neither in the row read below nor in
+      // what the next Undo puts back. As in the Undo of a creation, the saves
+      // finish before the navigation authority is taken.
+      for (const nodeId of descendants(ports.getNodes(), id)) {
+        let saved = true;
+        try {
+          await ports.flushPendingAutoSaves(nodeId);
+        } catch {
+          saved = false;
+        }
+        if (!saved || ports.hasPendingOrFailedAutoSave(nodeId)) {
+          throw refuseRedoForAddedContent(
+            rootType,
+            `${REDO_CONTENT_ADDED} version conflict: pending editor content`,
+          );
+        }
+      }
       const navigationAuthority = ports.tryAcquireNavigationAuthority();
       if (!navigationAuthority) return;
       try {
@@ -365,25 +384,6 @@ async function deleteTreeSubtreeWithAuthority(
           targetIds,
           id,
         );
-        const rootType =
-          deletedNodes.find((node) => node.id === id)?.nodeType ?? "folder";
-        const refusePendingContent = () =>
-          refuseRedoForAddedContent(
-            rootType,
-            `${REDO_CONTENT_ADDED} version conflict: pending editor content`,
-          );
-        // Text still in an editor would be neither in the row read below nor
-        // in what the next Undo puts back.
-        for (const nodeId of currentIds) {
-          try {
-            await ports.flushPendingAutoSaves(nodeId);
-          } catch {
-            throw refusePendingContent();
-          }
-          if (ports.hasPendingOrFailedAutoSave(nodeId)) {
-            throw refusePendingContent();
-          }
-        }
         await captureSnapshots(refreshed, true);
         // What a later Undo gives back to the Trash is the body as of now.
         for (const node of refreshed) {

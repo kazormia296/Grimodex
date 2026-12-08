@@ -130,6 +130,8 @@ describe("deleteTreeSubtree redo after content was added", () => {
       node("scene", "folder"),
     ]);
     await deleteTreeSubtree("folder", testPorts);
+    const acquire = vi.fn(testPorts.tryAcquireNavigationAuthority);
+    testPorts.tryAcquireNavigationAuthority = acquire;
     await testPorts.history[0]!.undo();
     vi.mocked(testPorts.deletePersisted).mockClear();
     vi.mocked(testPorts.closeTabs).mockClear();
@@ -170,6 +172,8 @@ describe("deleteTreeSubtree redo after content was added", () => {
     await expectRefused(testPorts);
     expect(testPorts.flushPendingAutoSaves).toHaveBeenCalledWith("scene");
     expect(testPorts.deletePersisted).not.toHaveBeenCalled();
+    // Refused before the navigation authority is taken: only the Undo took it.
+    expect(testPorts.tryAcquireNavigationAuthority).toHaveBeenCalledTimes(1);
   });
 
   it("deletes again when nothing was added", async () => {
