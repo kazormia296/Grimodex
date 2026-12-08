@@ -5330,6 +5330,11 @@
     "redo": "やり直し",
     "undoError": "元に戻す操作に失敗しました",
     "redoError": "やり直し操作に失敗しました",
+    "droppedByConflict": "後から別の変更があったため、「{{label}}」を履歴から外しました。",
+    "droppedByConflictUnnamed": "後から別の変更があったため、この操作は履歴から外しました。",
+    "stickies": {
+      "deleted": "Editor付箋を削除"
+    },
     "snippets": {
       "created": "Snippet作成",
       "updated": "Snippet更新",
@@ -5450,6 +5455,7 @@
     "done": "生成 {{created}} / 移動 {{moved}} / リネーム {{renamed}}",
     "failed": "AI 構成の生成に失敗しました。もう一度お試しください。",
     "historyScaffold": "AI 構成生成",
+    "undoContentAdded": "この構成の後で、場面やフォルダが足されたり書き換えられたりしているため、元に戻せません。不要なものは「削除」で消してください。",
     "historyReorganize": "AI 再編成"
   },
   "aiPolicy": {
@@ -6078,6 +6084,7 @@
       "renameThread": "スレッド名変更",
       "colorThread": "スレッド色変更",
       "spanThread": "スレッド範囲変更",
+      "reorderThread": "スレッド並べ替え",
       "deleteThread": "スレッド削除",
       "importThreads": "スレッド取込",
       "addMarker": "マーカー追加",

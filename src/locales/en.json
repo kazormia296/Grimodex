@@ -5342,6 +5342,11 @@
     "redo": "Redo",
     "undoError": "Undo failed",
     "redoError": "Redo failed",
+    "droppedByConflict": "Removed “{{label}}” from history because the content was changed afterwards.",
+    "droppedByConflictUnnamed": "Removed this step from history because the content was changed afterwards.",
+    "stickies": {
+      "deleted": "Delete editor sticky"
+    },
     "snippets": {
       "created": "Create Snippet",
       "updated": "Update Snippet",
@@ -5462,6 +5467,7 @@
     "done": "Created {{created}} / Moved {{moved}} / Renamed {{renamed}}",
     "failed": "AI structure generation failed. Please try again.",
     "historyScaffold": "AI structure generation",
+    "undoContentAdded": "This AI outline change can't be undone because scenes or folders were added or edited afterwards. Use Delete to remove anything you don't need.",
     "historyReorganize": "AI reorganization"
   },
   "aiPolicy": {
@@ -6091,6 +6097,7 @@
       "renameThread": "Rename thread",
       "colorThread": "Change thread color",
       "spanThread": "Change thread span",
+      "reorderThread": "Reorder thread",
       "deleteThread": "Delete thread",
       "importThreads": "Import threads",
       "addMarker": "Add marker",
