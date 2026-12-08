@@ -464,6 +464,61 @@ describe("agentApprovalResume", () => {
     },
   );
 
+  it("keeps another window's reopened wait when the closed window's exchange settles late", async () => {
+    const f = await fixture();
+    const otherSender = { id: sender.id + 1, isDestroyed: () => false };
+    const otherIdentity = { ...callerIdentity, senderId: otherSender.id };
+    f.profile.isIssuedCallerIdentity = (identity: unknown) =>
+      identity === callerIdentity || identity === otherIdentity;
+    let finishOldWait!: () => void;
+    let oldCompletion!: Promise<unknown>;
+    const gate = new Promise<void>((resolve) => {
+      finishOldWait = resolve;
+    });
+    f.createExchange.mockImplementationOnce((owner, options) => {
+      const exchange = createMainAgentApprovalExchange(owner, options);
+      return {
+        ...exchange,
+        async reopen(input) {
+          const result = await exchange.reopen(input);
+          if (result.kind !== "opened") return result;
+          const completion = result.completion.then(async (outcome) => {
+            await gate;
+            return outcome;
+          });
+          oldCompletion = completion;
+          return { ...result, completion };
+        },
+      };
+    });
+
+    try {
+      await expect(f.submit()).resolves.toEqual(opened);
+      f.runs.closeSender(sender.id);
+      await expect(
+        f.submit({
+          sender: otherSender,
+          callerIdentity: otherIdentity,
+          operationId: "another-resume",
+        }),
+      ).resolves.toEqual(opened);
+    } finally {
+      finishOldWait();
+    }
+    await oldCompletion;
+    // 前の窓の決着は、閉じた状態を持ったまま通知される。
+    expect(f.runs.closedState(query)).toBe("suspended");
+    expect(f.waits.get(interactionId)?.senderId).toBe(otherSender.id);
+
+    const begun = f.wiring.begin({ ...call, senderId: otherSender.id });
+    const otherQuery = { ...query, senderId: otherSender.id };
+    expect(f.wiring.get(otherQuery)).toMatchObject({ kind: "awaiting" });
+    expect(f.wiring.answer({ ...otherQuery, decision: "rejected" })).toBe(
+      "accepted",
+    );
+    await expect(begun).resolves.toEqual({ kind: "rejected" });
+  });
+
   it("rejects concurrent and later duplicates while preserving the first open wait", async () => {
     const f = await fixture();
     const first = f.submit();
@@ -567,6 +622,8 @@ describe("agentApprovalResume", () => {
     expect(f.decide).not.toHaveBeenCalled();
     expect(f.recorder.readInteraction(interactionId)?.status).toBe("pending");
     expect(f.wiring.get(query)).toEqual(unavailable);
+    // 拒否の終わりには閉じた状態が付かないので、口が自分の登録を外す。
+    expect(f.waits.size).toBe(0);
   });
 
   it("returns superseded without invalidating the Interaction and releases the seat for a retry", async () => {
