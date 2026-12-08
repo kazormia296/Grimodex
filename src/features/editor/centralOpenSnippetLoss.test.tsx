@@ -45,6 +45,7 @@ const h = Object.assign(paneMockState, {
   saves: [] as string[],
   failBody: false,
   failTitle: false,
+  failRead: false,
   /** 保存と読みを待たせる（保存の途中と、再読み込みの途中を作る）。 */
   saveGate: null as Promise<void> | null,
   readGate: null as Promise<void> | null,
@@ -73,6 +74,9 @@ function installBridge() {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
         if (/from "snippets"/.test(sql) && h.readGate) await h.readGate;
+        if (/from "snippets"/.test(sql) && h.failRead) {
+          throw new Error("read failed");
+        }
         if (/from "snippets"/.test(sql) && h.row) {
           const columns = getTableColumns(snippets);
           return {
@@ -151,6 +155,7 @@ function seed() {
   __resetAnnouncerForTest();
   h.failBody = false;
   h.failTitle = false;
+  h.failRead = false;
   h.saveGate = null;
   h.readGate = null;
   h.attempts = 0;
@@ -922,3 +927,46 @@ describe(
     );
   },
 );
+
+describe("断片の帯の「DB から再読み込み」と下書き", { timeout: 35_000 }, () => {
+  it("読みに失敗しても下書きは残り、欄を開き直すと戻る", async () => {
+    const detail = await openDetail();
+    await type(detailEditor(detail), "[D]");
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: { kind: "snippet", id: SNIPPET_ID },
+        sceneId: SNIPPET_ID,
+        domain: "snippet",
+        opType: "update",
+        entityId: SNIPPET_ID,
+      });
+    });
+    h.failRead = true;
+    const toasts = h.toasts.length;
+    await act(async () => {
+      fireEvent.click(
+        detail.container.querySelector(
+          '[data-testid="external-edit-reload"]',
+        ) as HTMLButtonElement,
+      );
+    });
+    // 読みの失敗の通知まで待つ（失敗の経路を通ったことの確認）。
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts));
+    h.failRead = false;
+    // 共有の帯が中央の側で消えても、詳細欄の帯が残る。
+    act(() => {
+      useExternalWriteStore
+        .getState()
+        .shiftConflict({ kind: "snippet", id: SNIPPET_ID });
+    });
+    expect(
+      detail.container.querySelector('[data-testid="external-edit-conflict"]'),
+    ).not.toBeNull();
+    expect(detailEditor(detail).state.doc.textContent).toBe("start.[D]");
+    detail.unmount();
+    const again = render(<Detail snippet={h.row as unknown as Snippet} />);
+    await waitFor(() =>
+      expect(detailEditor(again).state.doc.textContent).toBe("start.[D]"),
+    );
+  });
+});
