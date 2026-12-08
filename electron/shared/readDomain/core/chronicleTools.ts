@@ -18,8 +18,12 @@ import {
   type DateLang,
 } from "../features/chronicle/chronicleTime.js";
 import { resolveSnapshotSceneAnchor } from "../features/chronicle/chronicleAnchorByDate.js";
-import { effectiveEventPrecision } from "../features/chronicle/chronicleSpan.js";
+import {
+  effectiveEventPrecision,
+  eventSpan,
+} from "../features/chronicle/chronicleSpan.js";
 import { sortChronicleEvents } from "../features/chronicle/chronicleOrder.js";
+import { fitChronicleList } from "./chronicleListBudget.js";
 import {
   chronicleToolScene,
   readChronicleSceneView,
@@ -93,7 +97,7 @@ export async function listEvents(
       ? events.filter((e) => e.kind === kind)
       : events;
   const view = readChronicleSceneView(ctx);
-  const { currentScene, positionOf } = chronicleToolScene(
+  const { currentScene, markOf } = chronicleToolScene(
     view,
     { events, sceneEvents, calendar },
     lang,
@@ -109,31 +113,47 @@ export async function listEvents(
   const hidden = ids.length
     ? await ctx.chronicle.listHiddenCodexIds(projectId, ids)
     : new Set<string>();
-  const content = {
-    currentScene,
-    events: sortChronicleEvents(filtered, calendar).map((e) => ({
-      id: e.id,
-      title: e.title,
-      kind: e.kind,
-      ordinal: e.ordinal,
-      startTime: e.startTime,
-      startDate: fmtEventDate(
-        calendar,
-        e.startTime,
-        e.startMinute,
-        e.startGranularity,
-        lang,
-      ),
-      primaryCharacter:
-        e.primaryCodexId != null && !hidden.has(e.primaryCodexId)
-          ? (names.get(e.primaryCodexId) ?? null)
-          : null,
-      precision: effectiveEventPrecision(e),
-      position: positionOf(e),
-      ...revealOf(e.id),
-    })),
+  const { content, tokensUsed } = fitChronicleList(
+    { currentScene },
+    sortChronicleEvents(filtered, calendar).map((e) => {
+      const { position, relation } = markOf(e);
+      return {
+        marker: position,
+        relation,
+        dated: eventSpan(e, calendar) !== null,
+        row: {
+          id: e.id,
+          title: e.title,
+          kind: e.kind,
+          ordinal: e.ordinal,
+          startTime: e.startTime,
+          startDate: fmtEventDate(
+            calendar,
+            e.startTime,
+            e.startMinute,
+            e.startGranularity,
+            lang,
+          ),
+          primaryCharacter:
+            e.primaryCodexId != null && !hidden.has(e.primaryCodexId)
+              ? (names.get(e.primaryCodexId) ?? null)
+              : null,
+          precision: effectiveEventPrecision(e),
+          position,
+          ...revealOf(e.id),
+        },
+      };
+    }),
+    ctx.resultTokenCap,
+    ctx.countTokens,
+  );
+  return {
+    name: "list_events",
+    content,
+    // 画面の履歴の件数は、省く前の数のまま（省いた件数は content の omitted にある）。
+    summary: `${filtered.length} events`,
+    tokensUsed,
   };
-  return result(ctx, "list_events", content, `${content.events.length} events`);
 }
 
 /** 単一イベント詳細（参加者/紐づきシーン/因果）。XPROJ=project の events に在ること。 */
@@ -294,7 +314,7 @@ export async function getCharacterTimeline(
     (e) => e.primaryCodexId === codexId || participantEventIds.has(e.id),
   );
   const view = readChronicleSceneView(ctx);
-  const { currentScene, positionOf } = chronicleToolScene(
+  const { currentScene, markOf } = chronicleToolScene(
     view,
     { events, sceneEvents, calendar },
     ctx.getUiLanguage(),
@@ -314,30 +334,39 @@ export async function getCharacterTimeline(
         birthTime == null ? e.startTime : Math.min(birthTime, e.startTime);
 
   const daysPerYear = calendar?.daysPerYear ?? 0;
-  const content = {
-    character: names.get(codexId) ?? codexId,
-    currentScene,
-    events: sortChronicleEvents(involved, calendar).map((e) => ({
-      id: e.id,
-      title: e.title,
-      kind: e.kind,
-      ordinal: e.ordinal,
-      startTime: e.startTime,
-      ageAtEvent:
-        birthTime != null && e.startTime != null && daysPerYear > 0
-          ? Math.floor((e.startTime - birthTime) / daysPerYear)
-          : null,
-      precision: effectiveEventPrecision(e),
-      position: positionOf(e),
-      ...revealOf(e.id),
-    })),
-  };
-  return result(
-    ctx,
-    "get_character_timeline",
-    content,
-    `${content.events.length} events for ${content.character}`,
+  const { content, tokensUsed } = fitChronicleList(
+    { character: names.get(codexId) ?? codexId, currentScene },
+    sortChronicleEvents(involved, calendar).map((e) => {
+      const { position, relation } = markOf(e);
+      return {
+        marker: position,
+        relation,
+        dated: eventSpan(e, calendar) !== null,
+        row: {
+          id: e.id,
+          title: e.title,
+          kind: e.kind,
+          ordinal: e.ordinal,
+          startTime: e.startTime,
+          ageAtEvent:
+            birthTime != null && e.startTime != null && daysPerYear > 0
+              ? Math.floor((e.startTime - birthTime) / daysPerYear)
+              : null,
+          precision: effectiveEventPrecision(e),
+          position,
+          ...revealOf(e.id),
+        },
+      };
+    }),
+    ctx.resultTokenCap,
+    ctx.countTokens,
   );
+  return {
+    name: "get_character_timeline",
+    content,
+    summary: `${involved.length} events for ${content.character}`,
+    tokensUsed,
+  };
 }
 
 /** 現在(または指定)シーンの作中時刻における世界状態スナップショット（構造化JSON）。 */

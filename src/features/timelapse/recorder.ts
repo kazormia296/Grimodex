@@ -33,6 +33,7 @@ import {
   abortTimelapseGenesisBarriers,
   awaitTimelapseGenesisBarrier,
   getTimelapseGenesisCaptureTargetProjectId,
+  getTimelapseGenesisDegradation,
 } from "./genesisBarrier";
 
 const FLUSH_DEBOUNCE_MS = 100;
@@ -1363,6 +1364,8 @@ function flushBackoffMs(attempt: number): number {
  * write path; release builds leave it on.
  */
 export function setRecorderEnabled(enabled: boolean): void {
+  const degraded = getTimelapseGenesisDegradation();
+  enabled = enabled && !degraded;
   if (!enabled) {
     invalidateCoverageAuthorities();
     if (state.flushTimer) {
@@ -1374,6 +1377,8 @@ export function setRecorderEnabled(enabled: boolean): void {
     // guarded by queueGeneration and cannot repopulate this queue on failure.
     state.queue = [];
     state.flushRetries = 0;
+    // A reopen must read the chain head again after saves made during degradation.
+    if (degraded) state.initPromise = null;
   }
   state.enabled = enabled;
 }
@@ -1983,8 +1988,17 @@ export async function flushNow(): Promise<void> {
     // The queue's captured Project is the authority. During activation it can
     // intentionally differ from the old recorder binding; only genesis release
     // may let it proceed to the new binding.
-    await awaitTimelapseGenesisBarrier(projectId);
-    if (state.initPromise) await state.initPromise;
+    try {
+      await awaitTimelapseGenesisBarrier(projectId);
+      if (state.initPromise) await state.initPromise;
+    } catch (error) {
+      if (
+        getTimelapseGenesisDegradation(projectId) &&
+        state.queueGeneration !== queueGeneration
+      )
+        return;
+      throw error;
+    }
     if (state.queueGeneration !== queueGeneration) return;
     if (
       state.bindingInvalidated ||

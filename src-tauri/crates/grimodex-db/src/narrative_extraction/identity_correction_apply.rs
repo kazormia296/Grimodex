@@ -39,6 +39,7 @@ const APPLICATION_ROUTE: &str = "extraction";
 const APPLICATION_EVENT_KIND: &str = "identity-correction-application";
 const APPLICATION_OP_TYPE: &str = "identity-correction.application";
 const SURFACE_ENTRY_EXCLUDED: &str = "surface-entry-excluded";
+pub(super) const SCENE_SPLIT_HOLD_REASON: &str = "scene-split-requires-analysis";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
