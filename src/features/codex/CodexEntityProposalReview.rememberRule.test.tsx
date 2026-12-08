@@ -27,7 +27,9 @@ const mocks = vi.hoisted(() => ({
   ledgerList: vi.fn(),
   ledgerAdd: vi.fn(async () => {}),
   ledgerRemove: vi.fn(async () => {}),
+  toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }));
+vi.mock("sonner", () => ({ toast: mocks.toast }));
 vi.mock("./identityCorrection/pendingReapply", () => ({
   listPendingReapply: mocks.ledgerList,
   addPendingReapply: mocks.ledgerAdd,
@@ -501,8 +503,9 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     expect(screen.getByTestId("codex-entity-name-input")).toHaveValue("ミラ");
   });
 
-  it("読み直しに失敗すると、古い結び先を残さないよう画面の控えを捨てる（そのとき区画の知らせも画面ごと消える）", async () => {
+  it("読み直しに失敗すると、古い結び先を残さないよう画面の控えを捨て、覚えたことを画面の外で知らせる", async () => {
     vi.stubEnv("VITE_CODEX_IDENTITY_CORRECTION_UI", "true");
+    mocks.toast.warning.mockClear();
     publish();
     mocks.refresh.mockRejectedValue(new Error("read failed"));
     render(<CodexEntityProposalReview />);
@@ -525,5 +528,62 @@ describe("CodexEntityProposalReview: 次からも覚える", () => {
     expect(
       screen.queryByTestId("codex-remember-rule-done"),
     ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(mocks.toast.warning).toHaveBeenCalledWith(
+        "覚えました。ただし、確認画面の読み直しに失敗しました。",
+      ),
+    );
+    expect(mocks.toast.warning).toHaveBeenCalledTimes(1);
+  });
+
+  it("読み直しを待つ間に別の作品の確認画面になっていたら、捨てず、知らせない", async () => {
+    vi.stubEnv("VITE_CODEX_IDENTITY_CORRECTION_UI", "true");
+    mocks.toast.warning.mockClear();
+    publish();
+    mocks.refresh.mockImplementation(async () => {
+      const store = useCodexStructureExtractionStore.getState();
+      store.setProjection({
+        ...store.projection!,
+        projectId: "project-b",
+        runId: "run-b",
+      });
+      throw new Error("read failed");
+    });
+    render(<CodexEntityProposalReview />);
+    fireEvent.click(
+      await screen.findByTestId(
+        "codex-remember-rule-button",
+        {},
+        { timeout: 10_000 },
+      ),
+    );
+    await waitFor(() => expect(mocks.refresh).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(useReapplyLedgerStore.getState().busy["project-a"]).toBeFalsy(),
+    );
+    expect(
+      useCodexStructureExtractionStore.getState().projection?.projectId,
+    ).toBe("project-b");
+    expect(mocks.toast.warning).not.toHaveBeenCalled();
+  });
+
+  it("当て直しにも失敗した時は、覚えたという知らせを出さない", async () => {
+    vi.stubEnv("VITE_CODEX_IDENTITY_CORRECTION_UI", "true");
+    mocks.toast.warning.mockClear();
+    publish();
+    mocks.reapply.mockRejectedValue(new Error("reapply failed"));
+    mocks.refresh.mockRejectedValue(new Error("read failed"));
+    render(<CodexEntityProposalReview />);
+    fireEvent.click(
+      await screen.findByTestId(
+        "codex-remember-rule-button",
+        {},
+        { timeout: 10_000 },
+      ),
+    );
+    await waitFor(() =>
+      expect(useCodexStructureExtractionStore.getState().projection).toBeNull(),
+    );
+    expect(mocks.toast.warning).not.toHaveBeenCalled();
   });
 });

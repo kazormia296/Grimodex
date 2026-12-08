@@ -13,6 +13,8 @@ export interface ReapplyRuleRevisionsResult {
   readonly summaries: Partial<Record<PendingReapplyKind, ReapplySummary>>;
   /** 1 つでも失敗したか（失敗した版は控えに残してある）。 */
   readonly failed: boolean;
+  /** 確認画面の読み直しだけが失敗して、画面の控えを捨てたか（呼び手が知らせる）。 */
+  readonly reloadFailed: boolean;
 }
 
 /**
@@ -23,7 +25,7 @@ export interface ReapplyRuleRevisionsResult {
  * - 撤回：捨てる（次に開く時に読み直される）。
  * - 覚える：確認画面から呼ぶので、画面を閉じずに読み直して差し替える（`refreshReview`。確認画面の
  *   API を追跡タブの遅延 chunk に引き込まないよう、呼び手から渡す）。読み直しに失敗した時は、
- *   当て直し自体は成功しているので件数は返し、控えを捨てる側に倒す。
+ *   当て直し自体は成功しているので件数は返し、同じ作品・同じ解析の画面の控えを捨てる側に倒す。
  */
 export async function reapplyRuleRevisions(
   projectId: string,
@@ -34,6 +36,7 @@ export async function reapplyRuleRevisions(
   ledger.setBusy(projectId, true);
   const byKind = new Map<PendingReapplyKind, ReapplySummary[]>();
   let failed = false;
+  let reloadFailed = false;
   try {
     for (const { id, kind } of entries) {
       try {
@@ -51,10 +54,20 @@ export async function reapplyRuleRevisions(
     try {
       const { refreshReview } = options;
       if (refreshReview && entries.every(({ kind }) => kind === "learn")) {
+        const before = useCodexStructureExtractionStore.getState().projection;
         try {
           await refreshReview();
         } catch {
-          useCodexStructureExtractionStore.getState().clearProjection();
+          // 待つ間に別の作品・別の解析の画面になっていたら、そちらは捨てず、知らせない。
+          const now = useCodexStructureExtractionStore.getState().projection;
+          if (
+            before &&
+            now?.projectId === before.projectId &&
+            now.runId === before.runId
+          ) {
+            reloadFailed = true;
+            useCodexStructureExtractionStore.getState().clearProjection();
+          }
         }
       } else {
         useCodexStructureExtractionStore.getState().clearProjection();
@@ -69,5 +82,5 @@ export async function reapplyRuleRevisions(
       summaries[kind] = mergeReapplySummaries(list);
     }
   }
-  return { summaries, failed };
+  return { summaries, failed, reloadFailed };
 }
