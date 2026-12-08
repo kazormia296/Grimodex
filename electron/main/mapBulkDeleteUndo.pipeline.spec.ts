@@ -3,16 +3,6 @@ import { mkdtempSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  waitFor,
-} from "@testing-library/react";
-import type { ReactFlowProps } from "@xyflow/react";
-import { createElement, type ComponentType } from "react";
-import { toast } from "sonner";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { IPC } from "../shared/ipcContract.js";
 import type {
@@ -58,14 +48,51 @@ vi.mock("@/features/timelapse/recorder", () => ({
   recordChangeEvent: vi.fn(),
 }));
 
+// React とその周辺は型の上で読み込まない。Electron の型検査に React の型が入ると、
+// 別の spec が参照する renderer の型が崩れる。実体は Vitest が解決する。
+interface FlowElement {
+  id: string;
+  selected?: boolean;
+  data?: Record<string, unknown>;
+}
+interface FlowProps {
+  nodes?: FlowElement[];
+  edges?: FlowElement[];
+  onConnect?(connection: {
+    source: string;
+    target: string;
+    sourceHandle: null;
+    targetHandle: null;
+  }): void;
+}
+interface TestingLibrary {
+  act(run: () => unknown): Promise<void>;
+  cleanup(): void;
+  fireEvent: { keyDown(target: unknown, init: { key: string }): void };
+  render(element: unknown): { getByTestId(id: string): unknown };
+  waitFor<T>(check: () => T | Promise<T>): Promise<T>;
+}
+const { createElement } = await renderer<{
+  createElement(
+    type: unknown,
+    props?: object | null,
+    ...children: unknown[]
+  ): unknown;
+}>("react");
+const { act, cleanup, fireEvent, render, waitFor } =
+  await renderer<TestingLibrary>("@testing-library/react");
+const { toast } = await renderer<{
+  toast: { warning(message: string): string | number };
+}>("sonner");
+
 // Drive selection and animation completion explicitly, leaving MapCanvas and its handlers real.
-let flow: ReactFlowProps;
+let flow: FlowProps;
 const selected = new Set<string>();
 vi.mock("@xyflow/react", async (original) => {
-  const real = await original<typeof import("@xyflow/react")>();
+  const real = await original<{ useReactFlow(): object }>();
   return {
     ...real,
-    ReactFlow: (props: ReactFlowProps) => {
+    ReactFlow: (props: FlowProps) => {
       flow = props;
       return createElement("div", { "data-testid": "map-flow" });
     },
@@ -146,7 +173,7 @@ let backend: NapiBackendLike;
 let projectId: string;
 let sceneId: string;
 let api: MapApi;
-let MapCanvas: ComponentType;
+let MapCanvas: unknown;
 let history: () => History;
 let setBoard: (id: string) => void;
 let resetTrash: (id: string | null) => void;
@@ -240,7 +267,7 @@ beforeAll(async () => {
   }>("@/features/tree/treeStore");
   await useTreeStore.getState().reloadTreeOrThrow(projectId);
   api = await renderer<MapApi>("@/features/map/mapApi");
-  ({ MapCanvas } = await renderer<{ MapCanvas: ComponentType }>(
+  ({ MapCanvas } = await renderer<{ MapCanvas: unknown }>(
     "@/features/map/MapCanvas",
   ));
   const { useGlobalHistoryStore } = await renderer<{
@@ -297,7 +324,9 @@ async function mountBoard(
   nodeIds: string[],
   edgeIds: string[] = [],
 ) {
-  const { ReactFlowProvider } = await import("@xyflow/react");
+  const { ReactFlowProvider } = await renderer<{ ReactFlowProvider: unknown }>(
+    "@xyflow/react",
+  );
   setBoard(boardId);
   const view = render(
     createElement(ReactFlowProvider, null, createElement(MapCanvas)),
