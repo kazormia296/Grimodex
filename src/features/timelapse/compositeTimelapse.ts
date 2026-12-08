@@ -3,7 +3,7 @@
  * chrome caption windows, and render-target selection.
  */
 
-import type { Schema } from "@tiptap/pm/model";
+import type { Node as ProseMirrorNode, Schema } from "@tiptap/pm/model";
 import type { ChangeEvent } from "@/db/schema";
 import { loadProjectChangeEvents } from "./queryEvents";
 import {
@@ -111,10 +111,39 @@ function hasExportableContent(
   return hasSceneBody || hasChrome;
 }
 
+function matchesSavedBody(
+  replayed: ProseMirrorNode,
+  saved: ProseMirrorNode,
+): boolean {
+  if (replayed === saved) return true;
+  if (
+    replayed.type !== saved.type ||
+    replayed.text !== saved.text ||
+    replayed.childCount !== saved.childCount
+  ) {
+    return false;
+  }
+  if (!replayed.sameMarkup(saved)) {
+    // The editor stamps modified in an appended transaction outside the recorded steps.
+    if (replayed.type.name !== "generatedProseBlock") return false;
+    const comparable = replayed.type.create(
+      { ...replayed.attrs, modified: saved.attrs.modified },
+      replayed.content,
+      replayed.marks,
+    );
+    if (!comparable.sameMarkup(saved)) return false;
+  }
+  for (let i = 0; i < replayed.childCount; i += 1) {
+    if (!matchesSavedBody(replayed.child(i), saved.child(i))) return false;
+  }
+  return true;
+}
+
 async function buildBodyCursor(
   schema: Schema,
   events: ChangeEvent[],
   snapshotQuery: Parameters<typeof readReplaySnapshots>[0],
+  lastVisibleSequence = Number.POSITIVE_INFINITY,
 ): Promise<ReplayCursor> {
   const emptyDoc = buildReplayStart(schema, [], null).initialDoc;
   let initialSnapshot: typeof emptyDoc | undefined;
@@ -139,10 +168,14 @@ async function buildBodyCursor(
     while (end < events.length && events[end].sequence <= anchor) end += 1;
     const interval = events.slice(start, end);
     const checked = replayEditorSteps(schema, doc, interval);
-    if (checked.failedAt === undefined && checked.doc.eq(saved)) {
+    if (checked.failedAt === undefined && matchesSavedBody(checked.doc, saved)) {
       for (const event of interval) replay.push(event);
     } else {
-      replay.push({ sequence: anchor, replacementDoc: saved });
+      // A project restore's anchor may be outside the scene's timeline.
+      replay.push({
+        sequence: Math.min(anchor, lastVisibleSequence),
+        replacementDoc: saved,
+      });
     }
     doc = saved;
   }
@@ -158,6 +191,7 @@ async function buildCursors(
   schema: Schema,
   projectId: string,
   docStepEvents: ChangeEvent[],
+  lastVisibleSequence?: number,
 ): Promise<Map<RenderTargetKey, ReplayCursor>> {
   const byKey = new Map<RenderTargetKey, ChangeEvent[]>();
   for (const ev of docStepEvents) {
@@ -175,11 +209,12 @@ async function buildCursors(
       const kind = key.slice(0, separator);
       const entityId = key.slice(separator + 1);
       const domain = kind === "scene" ? "editor" : kind;
-      const cursor = await buildBodyCursor(schema, events, {
-        projectId,
-        domain,
-        entityId,
-      });
+      const cursor = await buildBodyCursor(
+        schema,
+        events,
+        { projectId, domain, entityId },
+        lastVisibleSequence,
+      );
       return [key, cursor] as const;
     }),
   );
@@ -290,13 +325,24 @@ export async function buildCompositeTimelapsePlan(
   const schema = getSchema(getEditorExtensions());
 
   const docStepEvents = events.filter((e) => e.opType === "doc.step");
-  const cursors = await buildCursors(schema, opts.projectId, docStepEvents);
+  const lastVisibleSequence = opts.sceneId
+    ? events.at(-1)?.sequence
+    : undefined;
+  const cursors = await buildCursors(
+    schema,
+    opts.projectId,
+    docStepEvents,
+    lastVisibleSequence,
+  );
 
   const schedule = buildFrameSchedule(events, {
     fps: opts.fps,
     targetDurationSec: opts.targetDurationSec,
     ...(opts.maxIdleMs !== undefined ? { maxIdleMs: opts.maxIdleMs } : {}),
   });
+  if (lastVisibleSequence !== undefined && schedule.length === 1) {
+    schedule[0] = lastVisibleSequence;
+  }
 
   const frameCaptions = buildFrameCaptions(events, schedule);
 

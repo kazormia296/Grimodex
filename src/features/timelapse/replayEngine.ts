@@ -168,7 +168,14 @@ export function createReplayCursor(
       focusPos = null;
       hasSnapshot = true;
     } else {
-      processEvent(ev);
+      const previousDoc = doc;
+      const previousApplied = applied;
+      const previousFocusPos = focusPos;
+      if (!processEvent(ev) && keepLastDocOnFailure) {
+        doc = previousDoc;
+        applied = previousApplied;
+        focusPos = previousFocusPos;
+      }
     }
     return failure === null;
   }

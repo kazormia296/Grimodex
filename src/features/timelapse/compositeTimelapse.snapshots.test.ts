@@ -15,6 +15,7 @@ import {
 } from "./compositeTimelapse";
 import { loadProjectChangeEvents } from "./queryEvents";
 import { getTimelapseResetSequence } from "@/features/settings/api";
+import { GeneratedProseBlockNode } from "@/features/editor/GeneratedProseBlockNode";
 
 const select = vi.hoisted(() =>
   vi.fn<(query: string, params: SqlValue[]) => SqlValue[][]>(),
@@ -30,7 +31,7 @@ vi.mock("@/features/settings/api", () => ({
 }));
 vi.mock("./queryEvents", () => ({ loadProjectChangeEvents: vi.fn() }));
 vi.mock("@/features/editor/extensions", () => ({
-  getEditorExtensions: () => [StarterKit],
+  getEditorExtensions: () => [StarterKit, GeneratedProseBlockNode],
 }));
 import StarterKit from "@tiptap/starter-kit";
 
@@ -129,14 +130,47 @@ function body(text: string) {
 }
 function snapshot(
   sequence: number,
-  text: string,
+  content: string | object,
   domain: Domain = "editor",
   id: number | null = null,
 ) {
   sqlite.run(
     "INSERT INTO state_snapshots (id, project_id, domain, entity_id, anchor_sequence, payload) VALUES (?, 'p', ?, 'target', ?, ?)",
-    [id, domain, sequence, body(text)],
+    [
+      id,
+      domain,
+      sequence,
+      typeof content === "string" ? body(content) : JSON.stringify(content),
+    ],
   );
+}
+function generatedBody(
+  text: string,
+  modified: boolean,
+  beatId = "beat",
+  bold = false,
+) {
+  return {
+    type: "doc",
+    content: [
+      {
+        type: "generatedProseBlock",
+        attrs: { beatId, modified },
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text,
+                ...(bold ? { marks: [{ type: "bold" }] } : {}),
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
 }
 async function replay(events: ChangeEvent[], domain: Domain = "editor") {
   load.mockResolvedValue(events);
@@ -235,6 +269,67 @@ describe("composite checkpoint replay", () => {
     expect(cursor.doc.textContent).toBe("新本文三");
     expect(cursor.appliedSteps).toBe(1);
   });
+
+  it.each([1, 4])(
+    "applies filtered project restores in order on the last scene frame (%i frames)",
+    async (fps) => {
+      snapshot(0, "元");
+      snapshot(2, "元一");
+      snapshot(4, "復元一");
+      snapshot(5, "復元二");
+      load.mockResolvedValue([
+        step(1, 2, "一"),
+        event(2, "scene-body.save"),
+        event(3, "scene-body.save"),
+        ...[4, 5].map((sequence) => ({
+          ...event(sequence, "project.snapshot.restore"),
+          domain: "revision",
+          sceneId: null,
+          entityType: "project_snapshot",
+          entityId: `snapshot-${sequence}`,
+        })),
+      ]);
+      const plan = await buildCompositeTimelapsePlan({
+        projectId: "p",
+        sceneId: "target",
+        fps,
+        targetDurationSec: 1,
+      });
+      const cursor = plan.cursors.get("scene:target")!;
+      expect(plan.schedule).toHaveLength(fps);
+      if (fps > 1) {
+        cursor.applyUntil(2);
+        expect(cursor.doc.textContent).toBe("元一");
+      }
+      cursor.applyUntil(plan.schedule.at(-1)!);
+      expect(cursor.doc.textContent).toBe("復元二");
+      expect(cursor.appliedSteps).toBe(1);
+    },
+  );
+
+  it.each([
+    ["modified only", "元一", "beat", false, 1],
+    ["text", "別", "beat", false, 0],
+    ["marks", "元一", "beat", true, 0],
+    ["beatId", "元一", "other-beat", false, 0],
+  ] as const)(
+    "checks generated prose edits against the saved body (%s)",
+    async (_difference, savedText, beatId, bold, appliedSteps) => {
+      snapshot(0, generatedBody("元", false));
+      const saved = generatedBody(savedText, true, beatId, bold);
+      snapshot(2, saved);
+      const { cursor } = await replay([
+        step(1, 3, "一"),
+        event(2, "scene-body.save"),
+      ]);
+      cursor.applyUntil(1);
+      expect(cursor.doc.textContent).toBe(appliedSteps ? "元一" : "元");
+      expect(cursor.appliedSteps).toBe(appliedSteps);
+      cursor.applyUntil(2);
+      expect(cursor.doc.textContent).toBe(savedText);
+      if (!appliedSteps) expect(cursor.doc.toJSON()).toEqual(saved);
+    },
+  );
 
   it("drops an entire unverified gap and holds the last body through a bad tail edit", async () => {
     snapshot(0, "元");
