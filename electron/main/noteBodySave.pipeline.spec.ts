@@ -185,7 +185,9 @@ interface RendererModules {
         timelapseSteps?: readonly unknown[];
       },
     ): Promise<{ contentVersion: number }>;
-    _resetBodyMentionScanSchedulerForTests(): void;
+  };
+  "@/lib/quiescenceProviders": {
+    flushQuiescenceProviderStage(stage: "scoped-mutations"): Promise<void>;
   };
 }
 
@@ -295,8 +297,12 @@ afterAll(async () => {
     if (schema) {
       const recorder = await renderer("@/features/timelapse/recorder");
       recorder.setRecorderEnabled(false);
-      const save = await renderer("@/features/editor/persistSceneBody");
-      save._resetBodyMentionScanSchedulerForTests();
+      // 保存の後の言及の走査を、実行中の分まで待ってから閉じる。閉じた後に走ると失敗の
+      // 記録が出て、出力の語を見る外側の検査（main-pipeline-specs）が落ちる。
+      const { flushQuiescenceProviderStage } = await renderer(
+        "@/lib/quiescenceProviders",
+      );
+      await flushQuiescenceProviderStage("scoped-mutations");
     }
     if (backend) {
       const shutdown = JSON.parse(await backend.shutdownWorkspaceLifecycle());
