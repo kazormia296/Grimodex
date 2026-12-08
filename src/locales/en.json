@@ -3964,6 +3964,7 @@
   "editor": {
     "placeholder": "Start writing here…",
     "loadingContent": "Loading…",
+    "insertTargetUnavailable": "Nothing was inserted: the pane you were working in can't take text.",
     "detailUnreadable": "This text can't be shown in the detail field, so it can't be edited here.",
     "stickyRestoreFailed": "Some sticky notes couldn't be restored",
     "linearBlockedUnsaved": "Couldn't switch to linear view because some text isn't saved.",
