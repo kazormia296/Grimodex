@@ -41,6 +41,10 @@ import type { ProposedSetup } from "./api";
 import { safeParseAiEvaluation } from "./types";
 import type { AuditCandidate } from "./types";
 import { deriveLabel } from "./deriveLabel";
+import {
+  foreshadowHistoryStep,
+  resetForeshadowHistoryStops,
+} from "./historyConflict";
 import { getActiveEditor } from "@/features/editor/editorProjection";
 import {
   getActiveTreeSceneId,
@@ -217,6 +221,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     foreshadowLoadTracker.clear();
     pendingForeshadowCreates.clear();
     foreshadowHistoryVersions.clear();
+    resetForeshadowHistoryStops();
     set({
       items: [],
       isLoading: false,
@@ -337,18 +342,26 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         }
         const cap = { ...row };
         let deleteJournalId: string | undefined;
+        const step = foreshadowHistoryStep(cap.id);
         useGlobalHistoryStore.getState().push({
           kind: "foreshadow",
           label: i18next.t("foreshadow.store.historyCreate"),
           async undo() {
             if (deleteJournalId) {
-              await applyUndoJournal(deleteJournalId, "redo");
+              const journalId = deleteJournalId;
+              await step(() => applyUndoJournal(journalId, "redo"));
             } else {
-              const receipt = await deleteForeshadow(
-                cap.id,
-                getForeshadowHistoryVersion(cap.projectId, cap.id, cap.version),
-                cap.projectId,
-                { origin: "undo", originalTransactionId },
+              const receipt = await step(() =>
+                deleteForeshadow(
+                  cap.id,
+                  getForeshadowHistoryVersion(
+                    cap.projectId,
+                    cap.id,
+                    cap.version,
+                  ),
+                  cap.projectId,
+                  { origin: "undo", originalTransactionId },
+                ),
               );
               deleteJournalId = receipt.undoJournalId;
               foreshadowHistoryVersions.set(
@@ -362,7 +375,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
             if (!deleteJournalId) {
               throw new Error("foreshadow create redo has no delete journal");
             }
-            await applyUndoJournal(deleteJournalId, "undo");
+            const journalId = deleteJournalId;
+            await step(() => applyUndoJournal(journalId, "undo"));
             await get().load(cap.projectId, { propagateError: true });
             const restored = get().items.find((item) => item.id === cap.id);
             if (!restored) {
@@ -435,19 +449,22 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     // 取り消し・やり直しは今の本文の印だけを変えるので、版を履歴に固定しない。
     let undoBaseVersion = updated.version;
     let redoBaseVersion: number | undefined;
+    const step = foreshadowHistoryStep(id);
     useGlobalHistoryStore.getState().push({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyUpdate"),
       async undo() {
         const body = payoffSceneId
-          ? await prepareForeshadowBody(payoffSceneId, projectId)
+          ? await step(() => prepareForeshadowBody(payoffSceneId, projectId))
           : undefined;
-        const restored = await updateForeshadow(
-          id,
-          undoPatch,
-          getForeshadowHistoryVersion(projectId, id, undoBaseVersion),
-          projectId,
-          { origin: "undo", originalTransactionId, undoJournalId },
+        const restored = await step(() =>
+          updateForeshadow(
+            id,
+            undoPatch,
+            getForeshadowHistoryVersion(projectId, id, undoBaseVersion),
+            projectId,
+            { origin: "undo", originalTransactionId, undoJournalId },
+          ),
         );
         redoBaseVersion = restored.version;
         setForeshadowHistoryVersion(restored);
@@ -459,14 +476,17 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           throw new Error("foreshadow redo has no authoritative baseVersion");
         }
         const body = payoffSceneId
-          ? await prepareForeshadowBody(payoffSceneId, projectId)
+          ? await step(() => prepareForeshadowBody(payoffSceneId, projectId))
           : undefined;
-        const reapplied = await updateForeshadow(
-          id,
-          patch,
-          getForeshadowHistoryVersion(projectId, id, redoBaseVersion),
-          projectId,
-          { origin: "redo", originalTransactionId, undoJournalId },
+        const fallbackVersion = redoBaseVersion;
+        const reapplied = await step(() =>
+          updateForeshadow(
+            id,
+            patch,
+            getForeshadowHistoryVersion(projectId, id, fallbackVersion),
+            projectId,
+            { origin: "redo", originalTransactionId, undoJournalId },
+          ),
         );
         undoBaseVersion = reapplied.version;
         setForeshadowHistoryVersion(reapplied);
@@ -516,13 +536,16 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     // The protected delete journal owns the complete aggregate snapshot, so
     // every replay restores setups, payoffs, support edges, and Codex links.
     const cap = { ...before };
+    const step = foreshadowHistoryStep(cap.id);
     useGlobalHistoryStore.getState().push({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyDelete"),
       async undo() {
-        // 1500ms 以内 Ctrl+Z 吸収: trash 保留を cancel
-        cancelPendingTrash(trashTempId);
-        await applyUndoJournal(deleteReceipt.undoJournalId, "undo");
+        await step(() => {
+          // 1500ms 以内 Ctrl+Z 吸収: trash 保留を cancel
+          cancelPendingTrash(trashTempId);
+          return applyUndoJournal(deleteReceipt.undoJournalId, "undo");
+        });
         await get().load(cap.projectId, { propagateError: true });
         const restored = get().items.find((item) => item.id === cap.id);
         if (!restored) {
@@ -531,7 +554,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         setForeshadowHistoryVersion(restored);
       },
       async redo() {
-        await applyUndoJournal(deleteReceipt.undoJournalId, "redo");
+        await step(() => applyUndoJournal(deleteReceipt.undoJournalId, "redo"));
         set((s) => ({ items: s.items.filter((i) => i.id !== cap.id) }));
       },
     });
@@ -1000,13 +1023,13 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
     const capCandidate = { ...candidate };
     const capIdx = candidateIdx;
+    const step = foreshadowHistoryStep(foreshadowId);
     useGlobalHistoryStore.getState().push({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyAdoptSetup"),
       async undo() {
-        const row = await deleteSetup(
-          setupPayload.id,
-          loadedForeshadowVersion(foreshadowId),
+        const row = await step(() =>
+          deleteSetup(setupPayload.id, loadedForeshadowVersion(foreshadowId)),
         );
         if (row) publishAuthoritativeForeshadowRows([row]);
         await get().loadSetups(foreshadowId);
@@ -1020,9 +1043,11 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         });
       },
       async redo() {
-        const created = await createForeshadowSetup(
-          setupPayload,
-          loadedForeshadowVersion(foreshadowId),
+        const created = await step(() =>
+          createForeshadowSetup(
+            setupPayload,
+            loadedForeshadowVersion(foreshadowId),
+          ),
         );
         publishAuthoritativeForeshadowRows([created.foreshadow]);
         await get().loadSetups(foreshadowId);
@@ -1164,18 +1189,20 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     const capIdx = candidateIdx;
     const capSceneId = activeSceneId;
 
+    const step = foreshadowHistoryStep(foreshadowId);
     useGlobalHistoryStore.getState().push({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyAdoptSetupInsert"),
       async undo() {
-        const body = await prepareForeshadowBody(
-          capSceneId,
-          revisionScope.projectId,
-          sceneVersion,
+        const body = await step(() =>
+          prepareForeshadowBody(
+            capSceneId,
+            revisionScope.projectId,
+            sceneVersion,
+          ),
         );
-        const row = await deleteSetup(
-          setupPayload.id,
-          loadedForeshadowVersion(foreshadowId),
+        const row = await step(() =>
+          deleteSetup(setupPayload.id, loadedForeshadowVersion(foreshadowId)),
         );
         if (row) publishAuthoritativeForeshadowRows([row]);
         sceneVersion = (
@@ -1192,15 +1219,19 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         });
       },
       async redo() {
-        const body = await prepareForeshadowBody(
-          capSceneId,
-          revisionScope.projectId,
-          sceneVersion,
+        const body = await step(() =>
+          prepareForeshadowBody(
+            capSceneId,
+            revisionScope.projectId,
+            sceneVersion,
+          ),
         );
-        const created = await createForeshadowSetup(
-          setupPayload,
-          loadedForeshadowVersion(foreshadowId),
-          crypto.randomUUID(),
+        const created = await step(() =>
+          createForeshadowSetup(
+            setupPayload,
+            loadedForeshadowVersion(foreshadowId),
+            crypto.randomUUID(),
+          ),
         );
         publishAuthoritativeForeshadowRows([created.foreshadow]);
         sceneVersion = (

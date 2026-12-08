@@ -209,7 +209,9 @@ async function prepareProposal(
   );
   const grant = capabilityResponse.agentAuthorityCapabilities["propose-call"];
   const requestId = `agent-tool:${createHash("sha256")
-    .update(`propose_scene_body\0${seeded.projectId}\0propose-call`)
+    .update(
+      `propose_scene_body\0${seeded.projectId}\0${grant.executionId}\0propose-call`,
+    )
     .digest("hex")}`;
   const base = {
     projectId: seeded.projectId,

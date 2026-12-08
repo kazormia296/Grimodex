@@ -16,6 +16,10 @@ import { app, BrowserWindow, ipcMain } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
+  agentToolRequestIdInput,
+  type AgentToolRequestIdInput,
+} from "../shared/agentToolRequestId.js";
+import {
   bindCanonicalAuthorityContext,
   D2A_DB_OWN_DATA_READ,
   dispatchInvoke,
@@ -477,12 +481,10 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
 }
 
 export function agentAuthorityRequestId(
-  toolName: string,
-  projectId: string,
-  toolCallId: string,
+  input: AgentToolRequestIdInput,
 ): string {
   const digest = createHash("sha256")
-    .update(`${toolName}\0${projectId}\0${toolCallId}`)
+    .update(agentToolRequestIdInput(input))
     .digest("hex");
   return `agent-tool:${digest}`;
 }
@@ -515,11 +517,7 @@ export function prepareAgentAuthorityCapability(
     return null;
   }
   const token = randomUUID();
-  const requestId = agentAuthorityRequestId(
-    input.toolName,
-    input.projectId,
-    input.toolCallId,
-  );
+  const requestId = agentAuthorityRequestId(input);
   const expectedEntityId = mainOwnedEntityId(input.toolName, requestId);
   const mainOwnedProvenanceId = randomUUID();
   const grant: AgentAuthorityCapabilityGrant = {

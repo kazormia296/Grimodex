@@ -223,7 +223,8 @@ export function ProjectSnapshotModal({
     // 未確定の inline-AI diff があれば止める。
     if (guardInlineAiPending()) return;
     const snap = snapshots.find((s) => s.id === confirmRestoreId);
-    if (!snap) return;
+    // 旧形式（構造なし）はこの版では復元できない。スナップショットは残す。
+    if (!snap || !snap.isStructural) return;
     setIsRestoring(true);
     try {
       try {
@@ -238,7 +239,7 @@ export function ProjectSnapshotModal({
         return;
       }
       const result = await restoreProjectSnapshot(snap.id, snap.name, {
-        scopes: snap.isStructural ? restoreScopes : undefined,
+        scopes: restoreScopes,
       });
       // 復元で DB が置き換わった。復元前の履歴（Ctrl+Z・Ctrl+Y）を、復元後の DB へ
       // 再生させない。結果の画面は OK まで再読み込みを遅らせるので、その間も効く。
@@ -344,44 +345,44 @@ export function ProjectSnapshotModal({
         }}
         title={t("snapshot.restoreTitle")}
         description={
-          <>
-            {t("snapshot.restoreDesc", { name: confirmRestoreSnap?.name })}
-            <br />
-            {t("snapshot.restoreDescSub")}
-            {lossPreview.status === "ready" &&
-              (lossPreview.approvalLossCount ?? 0) > 0 && (
+          confirmRestoreSnap?.isStructural === false ? (
+            t("snapshot.restoreLegacyUnsupported")
+          ) : (
+            <>
+              {t("snapshot.restoreDesc", { name: confirmRestoreSnap?.name })}
+              <br />
+              {t("snapshot.restoreDescSub")}
+              {lossPreview.status === "ready" &&
+                (lossPreview.approvalLossCount ?? 0) > 0 && (
+                  <>
+                    <br />
+                    <span data-testid="snapshot-restore-approval-loss">
+                      {t(
+                        "snapshot.approvalLoss",
+                        "年表に取り込んだ AI 抽出の出来事が無くなり、{{count}} 件の提案の承認が外れます。",
+                        { count: lossPreview.approvalLossCount ?? 0 },
+                      )}
+                    </span>
+                  </>
+                )}
+              {lossPreview.status === "error" && (
                 <>
                   <br />
-                  <span data-testid="snapshot-restore-approval-loss">
+                  <span data-testid="snapshot-restore-approval-loss-unknown">
                     {t(
-                      "snapshot.approvalLoss",
-                      "年表に取り込んだ AI 抽出の出来事が無くなり、{{count}} 件の提案の承認が外れます。",
-                      { count: lossPreview.approvalLossCount ?? 0 },
+                      "snapshot.approvalLossUnknown",
+                      "取り込んだ出来事の承認が外れるかを確かめられませんでした。",
                     )}
                   </span>
                 </>
               )}
-            {lossPreview.status === "error" && (
-              <>
-                <br />
-                <span data-testid="snapshot-restore-approval-loss-unknown">
-                  {t(
-                    "snapshot.approvalLossUnknown",
-                    "取り込んだ出来事の承認が外れるかを確かめられませんでした。",
-                  )}
-                </span>
-              </>
-            )}
-          </>
+            </>
+          )
         }
         className="w-[480px] max-w-[95vw] max-h-[90vh] overflow-y-auto"
         restoreFocusRef={restoreActionRef}
       >
-        {confirmRestoreSnap?.isStructural === false ? (
-          <p className="mb-4 rounded border border-border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-            {t("snapshot.restoreScopeLegacyNote")}
-          </p>
-        ) : (
+        {confirmRestoreSnap?.isStructural === false ? null : (
           <div className="mb-4">
             <h3 className="mb-2 text-sm font-medium">
               {t("snapshot.restoreScopeHeading")}
@@ -465,6 +466,7 @@ export function ProjectSnapshotModal({
               isRestoring ||
               // SRD/1 RD6 (確認 133 (4)): not before the count is shown.
               lossPreview.status === "loading" ||
+              confirmRestoreSnap?.isStructural === false ||
               (confirmRestoreSnap?.isStructural === true &&
                 restoreScopes.size === 0)
             }
