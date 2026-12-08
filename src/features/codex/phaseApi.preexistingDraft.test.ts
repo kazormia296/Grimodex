@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  runTimelapseMutation: vi.fn(),
+  runOrdinaryTimelapseMutation: vi.fn(),
 }));
 
 const phase = {
@@ -52,7 +52,7 @@ import { updatePhase } from "./phaseApi";
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.runTimelapseMutation.mockResolvedValue(undefined);
+  mocks.runOrdinaryTimelapseMutation.mockResolvedValue(undefined);
 });
 
 describe("updatePhase preexisting-draft propagation", () => {
@@ -61,10 +61,10 @@ describe("updatePhase preexisting-draft propagation", () => {
 
     await updatePhase("phase-1", { contentOverride: "draft content" }, options);
 
-    expect(mocks.runTimelapseMutation).toHaveBeenCalledWith(
+    expect(mocks.runOrdinaryTimelapseMutation).toHaveBeenCalledWith(
       "project-1",
       expect.any(Function),
-      { preexistingDraft: true },
+      { preexistingDraft: true, didCommit: expect.any(Function) },
     );
   });
 
@@ -75,10 +75,10 @@ describe("updatePhase preexisting-draft propagation", () => {
       { baseVersion: 4 },
     );
 
-    expect(mocks.runTimelapseMutation).toHaveBeenCalledWith(
+    expect(mocks.runOrdinaryTimelapseMutation).toHaveBeenCalledWith(
       "project-1",
       expect.any(Function),
-      undefined,
+      { didCommit: expect.any(Function) },
     );
   });
 });

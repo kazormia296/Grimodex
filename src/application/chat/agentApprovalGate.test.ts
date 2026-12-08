@@ -256,6 +256,14 @@ describe("書き換えの承認関門", () => {
     },
   );
 
+  it("開始の呼び出しが後から失敗したら、確かめられなかったと返す", async () => {
+    const { start, deps, unsubscribe } = setupGate();
+    deps.begin.mockRejectedValue(new Error("agent approval begin failed"));
+    await expect(start()).resolves.toEqual(toolResult(notChecked));
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("開始が同期例外でも文言を返し、購読とタイマーを残さない", async () => {
     const { start, deps, unsubscribe } = setupGate();
     deps.begin.mockImplementation(() => {

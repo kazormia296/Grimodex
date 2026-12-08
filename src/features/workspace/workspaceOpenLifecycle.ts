@@ -112,6 +112,7 @@ export function createWorkspaceOpenHandler(
       quiescenceLease = await acquireQuiescenceLeaseAfterTimelapseGenesis(
         "workspace-open",
         {
+          allowDegraded: true,
           transition: createWorkspaceOpenTransition(
             {
               workspacePath: get().activeWorkspacePath,

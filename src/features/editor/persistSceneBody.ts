@@ -68,11 +68,12 @@ import {
   getRecorderSessionId,
   recordChangeEvent,
 } from "@/features/timelapse/recorder";
+import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import {
-  runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
   runTimelapseEditorBodyWrite,
-  runTimelapseMutation,
+  runOrdinaryTimelapseMutation,
   type TimelapseDocumentIdentity,
 } from "@/features/timelapse/bodyWriteMode";
 import type {
@@ -460,6 +461,9 @@ export async function persistSceneBody(
       // bundle and the browser fallback. Native must not independently sample
       // wall clock time after the JS monotonic clock has advanced past it.
       const contentUpdatedAt = nextTreeNodeMutationTimestamp();
+      const timelapseSteps = getTimelapseGenesisDegradation(projectId)
+        ? undefined
+        : options.timelapseSteps;
       let previews: DerivedPreviews & { rebasedBaseVersion?: number };
       let foreshadowRows: ForeshadowRow[] = [];
       if (nativeSnapshot) {
@@ -477,9 +481,7 @@ export async function persistSceneBody(
           sessionId: getRecorderSessionId(),
           eventUid: requestId,
           origin: options.origin ?? "human",
-          ...(options.timelapseSteps !== undefined && {
-            timelapseSteps: options.timelapseSteps,
-          }),
+          ...(timelapseSteps !== undefined && { timelapseSteps }),
           ...(coverage ? { timelapseDocStepCoverage: coverage } : {}),
           includeSidecars: !isFileBacked,
           updatedAt: contentUpdatedAt,
@@ -519,7 +521,7 @@ export async function persistSceneBody(
         // The Web Editor compatibility path has no Native transaction that can
         // adopt replay steps. Preserve its existing replay behavior after the
         // fallback domain write; Electron never takes this non-atomic branch.
-        if (options.timelapseSteps !== undefined) {
+        if (timelapseSteps !== undefined) {
           recordChangeEvent({
             domain: "editor",
             opType: "doc.step",
@@ -527,7 +529,7 @@ export async function persistSceneBody(
             sceneId: id,
             entityType: "scene",
             entityId: id,
-            payload: { steps: options.timelapseSteps },
+            payload: { steps: timelapseSteps },
           });
         }
       }
@@ -620,7 +622,7 @@ export async function persistSceneBody(
     };
   const committedScene = nativeSnapshot
     ? options.timelapseSteps !== undefined
-      ? runTimelapseBodyReplacement(
+      ? runOrdinaryTimelapseBodyReplacement(
           {
             projectId,
             documentIdentity,
@@ -636,6 +638,7 @@ export async function persistSceneBody(
         ? runTimelapseEditorBodyWrite(
             {
               projectId,
+              allowDegraded: true,
               documentIdentity,
               ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
             },
@@ -648,6 +651,7 @@ export async function persistSceneBody(
           ? runTimelapseBodyWrite(
               {
                 projectId,
+                allowDegraded: true,
                 coverageReceipt: options.timelapseDocument,
                 documentIdentity,
                 content: sceneJsonStr,
@@ -658,7 +662,7 @@ export async function persistSceneBody(
                 project: async (committed) => committed,
               },
             )
-          : runTimelapseBodyReplacement(
+          : runOrdinaryTimelapseBodyReplacement(
               {
                 projectId,
                 documentIdentity,
@@ -669,7 +673,7 @@ export async function persistSceneBody(
                 project: async (committed) => committed,
               },
             )
-    : runTimelapseMutation(
+    : runOrdinaryTimelapseMutation(
         projectId,
         () => commitScene(undefined),
         options.preexistingDraft ? { preexistingDraft: true } : undefined,

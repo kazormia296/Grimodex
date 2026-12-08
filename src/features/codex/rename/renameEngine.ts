@@ -44,7 +44,7 @@ import {
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
+import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 import { treeStorageOf } from "@/features/editor/document/treeDocumentStorage";
 import { dropChangedSceneFiles, withSceneFiles } from "./renameSceneFiles";
 import { collectRenameWriteTargets } from "./renameWriteTargets";
@@ -548,7 +548,7 @@ export async function applyRenamePropagation(
   };
 
   const commitForward = () =>
-    runTimelapseBodyReplacement(
+    runOrdinaryTimelapseBodyReplacement(
       { projectId },
       {
         commit: async () => {
@@ -600,7 +600,7 @@ export async function applyRenamePropagation(
     );
 
   const commitUndo = () =>
-    runTimelapseBodyReplacement(
+    runOrdinaryTimelapseBodyReplacement(
       { projectId },
       {
         commit: async () => {

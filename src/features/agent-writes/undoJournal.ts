@@ -3,7 +3,7 @@ import { CODEX_HISTORY_CONTENT_ADDED, hasIpcErrorCode } from "@/lib/ipcOutcome";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { requiredControlsForRoute } from "@/features/narrative-semantic-core/contracts/mutationAuthority";
-import { runTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
+import { runOrdinaryTimelapseBodyReplacement } from "@/features/timelapse/bodyWriteMode";
 
 const pendingReplayRequestIds = new Map<string, string>();
 
@@ -21,7 +21,7 @@ export async function applyUndoJournal(
   explicitRequestId?: string,
 ): Promise<void> {
   const projectId = getCurrentProjectId();
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     { projectId },
     {
       commit: async () => {
