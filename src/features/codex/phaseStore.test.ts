@@ -544,7 +544,6 @@ describe("phaseStore", () => {
           id: "entry-1",
           phaseId: "phase-1",
         },
-        retainOnVersionConflict: true,
       });
     });
 
@@ -685,7 +684,7 @@ describe("phaseStore", () => {
       );
     });
 
-    it("履歴 undo の OCC 衝突時はコマンドを保持する", async () => {
+    it("履歴 undo の OCC 衝突時はコマンドを外す", async () => {
       const { PhaseVersionConflictError } = await import("./phaseOcc");
       usePhaseStore.setState({
         phasesByEntry: { "entry-1": [{ ...mockPhase, version: 2 }] },
@@ -701,7 +700,6 @@ describe("phaseStore", () => {
       await usePhaseStore
         .getState()
         .updatePhase("phase-1", { label: "更新済み" });
-      const command = useGlobalHistoryStore.getState().past.at(-1);
 
       await useGlobalHistoryStore.getState().undo();
 
@@ -710,7 +708,7 @@ describe("phaseStore", () => {
         { label: mockPhase.label },
         { baseVersion: 3 },
       );
-      expect(useGlobalHistoryStore.getState().past).toEqual([command]);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
       expect(useGlobalHistoryStore.getState().future).toEqual([]);
     });
   });

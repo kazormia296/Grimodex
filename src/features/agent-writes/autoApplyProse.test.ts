@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { PendingProseProposal } from "@/features/agent-writes/proseStagingStore";
+import type { PersistSceneBodyOptions } from "@/features/editor/persistSceneBody";
 
 /**
  * autoApplyProseProposal builds the scene doc with a real ProseMirror schema
@@ -27,10 +29,7 @@ const h = vi.hoisted(() => ({
     async (
       _id: string,
       doc: ProseMirrorNode,
-      _options?: {
-        origin?: "human" | "ai-apply";
-        timelapseSteps?: readonly unknown[];
-      },
+      _options: PersistSceneBodyOptions,
     ) => ({
       contentVersion: 1,
       contentJson: JSON.stringify(doc.toJSON()),
@@ -40,6 +39,12 @@ const h = vi.hoisted(() => ({
   agentAcceptProseStage: vi.fn(async () => ({})),
   toastError: vi.fn(),
   toastSuccess: vi.fn(),
+  electron: false,
+}));
+
+vi.mock("@/lib/shell", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/shell")>()),
+  isElectron: () => h.electron,
 }));
 
 vi.mock("@/features/tree/api", () => ({
@@ -65,6 +70,7 @@ vi.mock("@/features/external-mount/externalRootStore", () => ({
 }));
 import { autoApplyProseProposal } from "@/features/agent-writes/autoApplyProse";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import { IpcInvokeError } from "@/lib/tauri";
 
@@ -122,6 +128,7 @@ beforeEach(() => {
   h.state.sceneVersion = 0;
   h.state.treeNodes = [{ id: "scene-1", sourceUri: undefined }];
   h.state.fileBacked = false;
+  h.electron = false;
   useExternalWriteStore.getState().clear();
 });
 
@@ -166,7 +173,21 @@ describe("autoApplyProseProposal — append", () => {
     expect(aiMarkedText(doc)).toBe("World");
   });
 
-  it("finalizes the staging row BEFORE writing the body (dedup ordering)", async () => {
+  it("Electron は確定を別に呼ばず、本文の書込みに提案を渡す", async () => {
+    h.electron = true;
+    h.state.sceneVersion = 4;
+    await expect(autoApplyProseProposal(proposal())).resolves.toEqual({
+      applied: true,
+    });
+    expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
+    expect(h.persistSceneBody.mock.calls[0][2]).toMatchObject({
+      origin: "ai-apply",
+      baseVersion: 4,
+      proseStagingId: "stage-1",
+    });
+  });
+
+  it("finalizes the staging row BEFORE writing the body (browser fallback)", async () => {
     const order: string[] = [];
     h.agentAcceptProseStage.mockImplementationOnce(async () => {
       order.push("accept");
@@ -182,6 +203,7 @@ describe("autoApplyProseProposal — append", () => {
   });
 
   it("hands off the committed body, versions, and sidecars together", async () => {
+    h.electron = true;
     const receive = vi.fn();
     const unsubscribe = onSceneVersionHandoff("scene-1", receive);
     const foreshadowRows = [{ id: "clue", version: 6 }];
@@ -209,9 +231,10 @@ describe("autoApplyProseProposal — append", () => {
   it.each(["failed", "unknown"] as const)(
     "does not announce a body or success when the write outcome is %s",
     async (outcome) => {
+      h.electron = true;
       const receive = vi.fn();
       const unsubscribe = onSceneVersionHandoff("scene-1", receive);
-      const error = new IpcInvokeError("save_scene_body_bundle", {
+      const error = new IpcInvokeError("agent_apply_prose_stage", {
         code: "UNKNOWN",
         message: "scene content conflict",
         retryable: false,
@@ -220,7 +243,7 @@ describe("autoApplyProseProposal — append", () => {
       h.persistSceneBody.mockRejectedValue(error);
       try {
         await expect(autoApplyProseProposal(proposal())).rejects.toBe(error);
-        expect(h.agentAcceptProseStage).toHaveBeenCalledTimes(1);
+        expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
         expect(h.persistSceneBody).toHaveBeenCalledTimes(
           outcome === "failed" ? 3 : 1,
         );
@@ -230,6 +253,50 @@ describe("autoApplyProseProposal — append", () => {
         expect(h.toastError).not.toHaveBeenCalled();
       } finally {
         h.persistSceneBody.mockReset();
+        unsubscribe();
+      }
+    },
+  );
+
+  it.each(["browser", "electron", "retry"] as const)(
+    "leaves the proposal pending while linear inline AI is active (%s)",
+    async (path) => {
+      h.electron = path !== "browser";
+      const editor = { isDestroyed: false } as Editor;
+      const unsubscribe = onSceneVersionHandoff("scene-1", vi.fn(), () => ({
+        editor,
+        version: 0,
+        dirty: false,
+      }));
+      const showDiff = () =>
+        useInlineAiStore.setState({
+          status: "diffShown",
+          activeEditor: editor,
+        });
+      if (path === "retry") {
+        h.persistSceneBody.mockImplementationOnce(async () => {
+          showDiff();
+          throw new IpcInvokeError("agent_apply_prose_stage", {
+            code: "UNKNOWN",
+            message: "scene content conflict",
+            retryable: false,
+            outcome: "failed",
+          });
+        });
+      } else {
+        showDiff();
+      }
+      try {
+        await expect(autoApplyProseProposal(proposal())).resolves.toEqual({
+          applied: false,
+          reason: "inline-ai-pending",
+        });
+        expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
+        expect(h.persistSceneBody).toHaveBeenCalledTimes(
+          path === "retry" ? 1 : 0,
+        );
+      } finally {
+        useInlineAiStore.getState().reset();
         unsubscribe();
       }
     },

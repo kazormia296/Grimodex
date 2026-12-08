@@ -902,6 +902,7 @@ export interface NapiBackendLike {
   projectSnapshotApplyRestore?(payload: unknown): Promise<string>;
   revisionSceneRestore?(payload: unknown): Promise<string>;
   saveSceneBodyBundle?(payload: unknown): Promise<string>;
+  agentApplyProseStage?(payload: unknown): Promise<string>;
   runtimePerformanceSeed?(
     ownerToken: string,
     payload: unknown,
@@ -4904,25 +4905,25 @@ function requireTimelapseDocStepCoverage(
     | "codex_update"
     | "snippet_update"
     | "save_scene_body_bundle"
+    | "agent_apply_prose_stage"
     | "tree_node_patch",
 ): void {
   if (!Object.hasOwn(payload, "timelapseDocStepCoverage")) return;
+  const isSceneBodyBundle =
+    command === "save_scene_body_bundle" ||
+    command === "agent_apply_prose_stage";
   const contentPayload =
     command === "tree_node_patch"
       ? requireRecord(payload, "patch", command)
       : payload;
-  const contentKey =
-    command === "save_scene_body_bundle" ? "contentJson" : "content";
+  const contentKey = isSceneBodyBundle ? "contentJson" : "content";
   if (!Object.hasOwn(contentPayload, contentKey)) {
     throw new Error(
       `invalid args \`timelapseDocStepCoverage\` for command \`${command}\`: coverage requires content`,
     );
   }
   requireString(contentPayload, contentKey, command);
-  if (
-    command === "save_scene_body_bundle" &&
-    Object.hasOwn(payload, "timelapseSteps")
-  ) {
+  if (isSceneBodyBundle && Object.hasOwn(payload, "timelapseSteps")) {
     throw new Error(
       `invalid args \`timelapseDocStepCoverage\` for command \`${command}\`: coverage cannot be combined with timelapseSteps`,
     );
@@ -6833,9 +6834,10 @@ function requireNullableSceneBundleString(
   }
 }
 
-function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
-  const command = "save_scene_body_bundle";
-  const payload = requireRecord(args, "payload", command);
+function requireSceneBodyBundlePayload(
+  payload: CommandArgs,
+  command: "save_scene_body_bundle" | "agent_apply_prose_stage",
+): CommandArgs {
   for (const key of [
     "sceneId",
     "projectId",
@@ -6986,6 +6988,29 @@ function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
       );
     }
   });
+  return payload;
+}
+
+function requireApplyProseStagePayload(args: CommandArgs): CommandArgs {
+  const command = "agent_apply_prose_stage";
+  const payload = requireRecord(args, "payload", command);
+  if (
+    requireNonEmptyString(payload, "stagingId", command).trim().length === 0
+  ) {
+    throw new Error(
+      `invalid args \`stagingId\` for command \`${command}\`: expected a non-empty string`,
+    );
+  }
+  const body = requireSceneBodyBundlePayload(
+    requireRecord(payload, "body", command),
+    command,
+  );
+  requirePresent(body, "baseVersion", command);
+  if (body.origin !== "ai-apply") {
+    throw new Error(
+      `invalid args \`origin\` for command \`${command}\`: expected ai-apply`,
+    );
+  }
   return payload;
 }
 
@@ -10777,7 +10802,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.saveSceneBodyBundle,
           "saveSceneBodyBundle",
-        )(requireSceneBodyBundlePayload(a)),
+        )(
+          requireSceneBodyBundlePayload(
+            requireRecord(a, "payload", "save_scene_body_bundle"),
+            "save_scene_body_bundle",
+          ),
+        ),
       ),
   },
   runtime_performance_seed: {
@@ -12557,6 +12587,16 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await b.agentAcceptProseStage(
           requirePresent(a, "payload", "agent_accept_prose_stage"),
         ),
+      ),
+  },
+  agent_apply_prose_stage: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.agentApplyProseStage,
+          "agentApplyProseStage",
+        )(requireApplyProseStagePayload(a)),
       ),
   },
   agent_discard_prose_stage: {
