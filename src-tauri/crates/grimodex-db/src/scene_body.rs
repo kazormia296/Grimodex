@@ -702,15 +702,14 @@ pub fn save_scene_body_bundle(
                         && current_from == Some(payoff.from_pos)
                         && current_to == Some(payoff.to_pos);
                     if !unchanged {
-                        // A mark token is consulted in one case: the payoff now
-                        // sits in another scene and the mark was already in the
-                        // stored body, so it is left over from before the move.
-                        // An unset payoff, a newly placed mark and a mark saved
-                        // by earlier releases attach without a token check.
-                        let moved_away = current_scene_id
-                            .as_deref()
-                            .is_some_and(|scene| scene != payload.scene_id);
-                        if moved_away
+                        // A mark token is consulted in one case: the payoff does
+                        // not sit in this scene (released, or moved elsewhere)
+                        // and the mark was already in the stored body, so it is
+                        // left over from before. A newly placed mark and a mark
+                        // saved by earlier releases attach without a token check.
+                        let attaching =
+                            current_scene_id.as_deref() != Some(payload.scene_id.as_str());
+                        if attaching
                             && payoff
                                 .base_version
                                 .is_some_and(|version| version != current_version)

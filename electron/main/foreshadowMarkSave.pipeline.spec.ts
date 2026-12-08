@@ -409,3 +409,29 @@ it("印の付いた文を消して保存できる（版の控えが無い形）"
 
   expect(await setupRows("removed")).toEqual([{ from_pos: 3, is_orphan: 1 }]);
 });
+
+it("移した回収は、移す前の場面の残りの印では戻らない", async () => {
+  await foreshadow("moved");
+  const payoffScene = async () =>
+    (
+      await rows<{ payoff_scene_id: string | null }>(
+        "SELECT payoff_scene_id FROM foreshadows WHERE id = 'moved'",
+      )
+    )[0]!.payoff_scene_id;
+  const old: [string, Record<string, unknown>][] = [
+    ["foreshadowPayoff", { foreshadowId: "moved", baseVersion: 0 }],
+  ];
+  const from = await save(
+    await scene("moved-from"),
+    doc({ text: "回収", marks: old }),
+  );
+  expect(await payoffScene()).toBe("moved-from");
+
+  // 新しく置いた印は、版が古くても付く。
+  await save(await scene("moved-to"), doc({ text: "回収", marks: old }));
+  expect(await payoffScene()).toBe("moved-to");
+
+  // 移す前の場面に残った印は、行を戻さない。
+  await save(from, doc({ text: "前" }, { text: "回収", marks: old }));
+  expect(await payoffScene()).toBe("moved-to");
+});

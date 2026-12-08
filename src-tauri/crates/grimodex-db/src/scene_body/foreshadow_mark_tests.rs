@@ -148,6 +148,25 @@ fn a_mark_with_an_old_version_attaches_an_unset_payoff() {
 }
 
 #[test]
+fn a_leftover_mark_of_a_released_payoff_leaves_it_released() {
+    let db = test_db();
+    // The payoff was released from the list; the stored body still has the mark.
+    run(&db, "UPDATE foreshadows SET version = 2 WHERE id = 'f2'");
+    run(
+        &db,
+        r#"UPDATE tree_nodes SET content = '{"type":"doc","content":[{"type":"paragraph",
+           "content":[{"type":"text","text":"x","marks":[{"type":"foreshadowPayoff",
+           "attrs":{"foreshadowId":"f2","baseVersion":0}}]}]}]}' WHERE id = 's1'"#,
+    );
+
+    save_scene_body_bundle(&db, marks(vec![], vec![payoff("f2", Some(0), 6)]))
+        .expect("save with a leftover payoff mark");
+
+    assert_eq!(root(&db, "f2")["payoff_scene_id"], serde_json::Value::Null);
+    assert_eq!(root(&db, "f2")["version"], 2);
+}
+
+#[test]
 fn a_newly_placed_mark_moves_the_payoff_here_even_with_an_old_version() {
     let db = test_db();
     run(
