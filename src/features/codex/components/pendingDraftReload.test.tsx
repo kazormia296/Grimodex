@@ -300,7 +300,7 @@ const sceneNode = (id: string, sortOrder: string) => ({
   id,
   projectId: initial.projectId,
   parentId: null,
-  nodeType: "scene",
+  nodeType: "scene" as const,
   title: "場面",
   synopsis: null,
   intent: null,
