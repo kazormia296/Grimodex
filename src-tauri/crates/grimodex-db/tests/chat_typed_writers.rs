@@ -161,7 +161,9 @@ fn dump(db: &Database) -> Vec<String> {
         "SELECT id, source_chat_message_id FROM codex_entries ORDER BY id",
         "SELECT id, source_chat_message_id FROM map_stickies ORDER BY id",
         "SELECT id, session_id, terminal_json FROM nir1_generation_attempts ORDER BY id",
-        "SELECT entity_id, op_type, payload FROM change_events ORDER BY sequence",
+        // The typed deletions add one source-unlink record that the generic SQL
+        // never wrote; it is counted on its own.
+        "SELECT entity_id, op_type, payload FROM change_events WHERE op_type <> 'chat.source-unlink' ORDER BY sequence",
         "SELECT id, session_id, summary FROM chat_summaries ORDER BY id",
         "SELECT summary_id, message_id FROM chat_summary_messages ORDER BY summary_id, message_id",
         "SELECT message_id, session_id, project_id FROM chat_message_chunks ORDER BY message_id",
@@ -330,7 +332,17 @@ fn session_delete_and_clear_cascade_and_keep_attempts_and_feed() {
         count(&db, "SELECT count(*) FROM nir1_generation_attempts"),
         1
     );
-    assert_eq!(count(&db, "SELECT count(*) FROM change_events"), 1);
+    // One record for the rows that lost their chat source (CW condition 8),
+    // holding the ids of those rows only.
+    assert_eq!(count(&db, "SELECT count(*) FROM change_events"), 2);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT payload FROM change_events WHERE op_type = 'chat.source-unlink'"
+        )
+        .as_deref(),
+        Some(r#"{"codexEntryIds":["codex-1"],"snippetIds":["snippet-1"]}"#)
+    );
 
     let cleared = clear_project_history(
         &db,
@@ -359,6 +371,8 @@ fn session_delete_and_clear_cascade_and_keep_attempts_and_feed() {
         count(&db, "SELECT count(*) FROM chat_messages WHERE id = 'm5'"),
         1
     );
+    // Nothing linked is left, so clearing the history records nothing more.
+    assert_eq!(count(&db, "SELECT count(*) FROM change_events"), 2);
 }
 
 #[test]
@@ -1221,6 +1235,13 @@ fn typed_writers_match_the_current_generic_sql_results() {
         generic(&current);
         typed(&next);
         assert_eq!(dump(&next), dump(&current), "{name}");
+        let unlinks = "SELECT count(*) FROM change_events WHERE op_type = 'chat.source-unlink'";
+        let deletion = matches!(
+            name,
+            "deleteMessage" | "deleteSession" | "clearProjectChatHistory"
+        );
+        assert_eq!(count(&next, unlinks), i64::from(deletion), "{name}");
+        assert_eq!(count(&current, unlinks), 0, "{name}");
     }
 }
 
