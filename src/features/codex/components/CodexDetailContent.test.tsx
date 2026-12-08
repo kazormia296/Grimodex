@@ -693,6 +693,16 @@ describe("CodexDetailContent draft integrity", () => {
     fireEvent.click(screen.getByTestId("change-type"));
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
 
+    // 実際の帯は、衝突が登録されている時だけ出る（差し替えた帯は常に出るので足す）。
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: { kind: "codex", id: INITIAL_ENTRY.id, phaseId: null },
+        sceneId: INITIAL_ENTRY.id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: INITIAL_ENTRY.id,
+      });
+    });
     fireEvent.click(screen.getByTestId("reload"));
     act(() => {
       useExternalWriteStore.getState().bumpReloadNonce({
