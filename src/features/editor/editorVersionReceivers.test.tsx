@@ -21,7 +21,7 @@ import {
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, onTestFinished } from "vitest";
 
 /** 帯の「自分の版を残す」の届き先の観測。登録に通し番号を振る。 */
 const keepMine = vi.hoisted(() => ({
@@ -113,6 +113,7 @@ import { useEditorSessionStore } from "./editorSessionStore";
 import { useTabStore } from "./tabStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
@@ -268,6 +269,9 @@ function installBridge() {
           "content",
           "notes",
           "aliases",
+          "excludedAliases",
+          "readings",
+          "contextMode",
         ].filter((k) => payload[k] !== undefined);
         const failed =
           ((h.failBody || h.failBodyFor === id) &&
@@ -785,5 +789,65 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
     await sleep(2_500);
     expect(plainText(h.rows.get(d.a)!.notes as string)).toBe("外のメモ");
     expect(written("notes")).toHaveLength(0);
+  }, 30_000);
+
+  function addAlias(view: View, value: string) {
+    fireEvent.click(view.getByTestId("aliases-add-button"));
+    const input = view.getByTestId("aliases-input");
+    act(() => input.focus());
+    fireEvent.change(input, { target: { value } });
+    return act(async () => input.blur());
+  }
+
+  it("触っていない構造の欄は、保持の後の保存で外の値を残す", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    external(d.a, {
+      aliases: JSON.stringify(["外の別名"]),
+      excludedAliases: JSON.stringify(["外の除外"]),
+      contextMode: "hidden",
+    });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await addAlias(detail, "手元の別名");
+    await waitFor(
+      () => expect(h.rows.get(d.a)!.aliases).toContain("手元の別名"),
+      { timeout: 8_000 },
+    );
+    const row = h.rows.get(d.a)!;
+    expect(row.aliases).toContain("外の別名");
+    expect(row.excludedAliases).toContain("外の除外");
+    expect(row.contextMode).toBe("hidden");
+  }, 30_000);
+
+  it("保存できなかった読みは、保持で表記ごとに合わせる", async () => {
+    const d = seed();
+    const language = useSettingsStore.getState().projectLanguage;
+    useSettingsStore.setState({ projectLanguage: "ja" });
+    onTestFinished(() => {
+      useSettingsStore.setState({ projectLanguage: language });
+    });
+    Object.assign(h.rows.get(d.a)!, {
+      aliases: JSON.stringify(["通称"]),
+      readings: JSON.stringify({ 通称: ["もと"] }),
+    });
+    const detail = await openDetail(d.a);
+    external(d.a, { readings: JSON.stringify({ 通称: ["そと"] }) });
+    const input = detail.getByTestId("codex-hero-reading-input");
+    act(() => input.focus());
+    fireEvent.change(input, { target: { value: "てもと" } });
+    await act(async () => input.blur());
+    await waitFor(() => expect(h.saves.some((save) => !save.ok)).toBe(true), {
+      timeout: 8_000,
+    });
+    if (banners() === 0) await conflict(d.a, d.key);
+    await keep(detail);
+    await waitFor(() => expect(h.rows.get(d.a)!.readings).toContain("てもと"), {
+      timeout: 8_000,
+    });
+    expect(JSON.parse(h.rows.get(d.a)!.readings as string)).toEqual({
+      [d.a]: ["てもと"],
+      通称: ["そと"],
+    });
   }, 30_000);
 });

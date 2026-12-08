@@ -41,6 +41,7 @@ import {
   needsAiReading,
   type ReadingMap,
 } from "../reading";
+import { mergeReadings } from "./mergeReadings";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import { prepareRenamePropagation } from "../rename/renameEngine";
@@ -330,26 +331,30 @@ export function CodexDetailContent({
     };
   }, [draftBase]);
 
-  const replaceDraftFromEntry = useCallback(
-    (latest: CodexEntry, preserveName = false) => {
-      loadedVersionRef.current = latest.version;
-      draftBase.load(latest);
-      setType(latest.type as CodexEntryType);
-      savedNameRef.current = latest.name;
-      if (!preserveName) {
-        nameDraftRef.current = null;
-        setName(latest.name);
-      }
-      setSummary(latest.summary ?? "");
-      summaryRef.current = latest.summary ?? "";
+  /** 保存先の読み（読み込んだ値か、最後に保存した値）。 */
+  const readingsBaseRef = useRef(entry.readings);
+  /** 構造の欄を行の値にする。`kept` にある欄は手元のまま。 */
+  const showStructural = useCallback((latest: CodexEntry, kept: object) => {
+    savedNameRef.current = latest.name;
+    readingsBaseRef.current = latest.readings;
+    if (!("name" in kept)) {
+      nameDraftRef.current = null;
+      setName(latest.name);
+    }
+    if (!("type" in kept)) setType(latest.type as CodexEntryType);
+    if (!("contextMode" in kept)) {
       setContextMode(
         (latest.contextMode as CodexContextMode | null) ?? "mentioned",
       );
+    }
+    if (!("aliases" in kept)) {
       try {
         setAliases(JSON.parse(latest.aliases ?? "[]") as string[]);
       } catch {
         setAliases([]);
       }
+    }
+    if (!("excludedAliases" in kept)) {
       try {
         setExcludedAliases(
           JSON.parse(latest.excludedAliases ?? "[]") as string[],
@@ -357,11 +362,23 @@ export function CodexDetailContent({
       } catch {
         setExcludedAliases([]);
       }
-      setReadings(parseReadings(latest.readings));
+    }
+    if (!("readings" in kept)) setReadings(parseReadings(latest.readings));
+    if (!("childrenBudget" in kept)) {
       setChildrenBudget(
         (latest.childrenBudget as ChildrenBudgetPreset | null) ?? "compact",
       );
-      setIcon((latest.icon as string | null) ?? null);
+    }
+    if (!("icon" in kept)) setIcon((latest.icon as string | null) ?? null);
+  }, []);
+
+  const replaceDraftFromEntry = useCallback(
+    (latest: CodexEntry, preserveName = false) => {
+      loadedVersionRef.current = latest.version;
+      draftBase.load(latest);
+      showStructural(latest, preserveName ? { name: true } : {});
+      setSummary(latest.summary ?? "");
+      summaryRef.current = latest.summary ?? "";
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
       const latestNotes =
@@ -369,7 +386,7 @@ export function CodexDetailContent({
       notesRef.current = latestNotes;
       setNotes(latestNotes);
     },
-    [draftBase],
+    [draftBase, showStructural],
   );
 
   const markDirty = useCallback(() => {
@@ -692,6 +709,9 @@ export function CodexDetailContent({
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
           if (typeof patch.name === "string") savedNameRef.current = patch.name;
+          if (typeof patch.readings === "string") {
+            readingsBaseRef.current = patch.readings;
+          }
           draftBase.wrote(patch);
           const pending = { ...pendingStructuralPatchRef.current };
           for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
@@ -1039,6 +1059,23 @@ export function CodexDetailContent({
     }
     if (!local.has("notes")) cancelNotesSave();
 
+    // 未保存でない構造の欄は、読んだ行の値にする。以後の保存が古い一覧を送らない。
+    const unsent = { ...pendingStructuralPatchRef.current };
+    if (typeof unsent.readings === "string") {
+      const merged = mergeReadings(
+        parseReadings(readingsBaseRef.current),
+        parseReadings(unsent.readings),
+        parseReadings(latest.readings),
+      );
+      unsent.readings = serializeReadings(merged);
+      pendingStructuralPatchRef.current = unsent;
+      setReadings(merged);
+    }
+    const typedName = nameDraftRef.current?.value;
+    const typing =
+      typedName !== undefined && typedName !== savedNameRef.current;
+    showStructural(latest, typing ? { ...unsent, name: typedName } : unsent);
+
     const pendingStructuralPatch = {
       ...pendingStructuralPatchRef.current,
     };
@@ -1103,6 +1140,7 @@ export function CodexDetailContent({
     scheduleContentSave,
     scheduleNotesSave,
     scheduleSummarySave,
+    showStructural,
   ]);
 
   cancelTextSavesRef.current = () => {
