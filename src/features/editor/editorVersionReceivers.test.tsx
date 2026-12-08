@@ -679,8 +679,9 @@ describe("面の外の親の付け外し", () => {
     const tab = await openTab(d.a);
     // 親の設定は、欄が持たない値だけを書いて版を 1 つ進める。
     const row = h.rows.get(d.a)!;
-    row.version += 1;
-    act(() => announceOwnWrite("codex", d.a, row.version));
+    const written = Number(row.version) + 1;
+    row.version = written;
+    act(() => announceOwnWrite("codex", d.a, written));
     await type(tab.editor, "後の本文");
     await saveScene(d.a);
     expect(dbBody(d.a)).toContain("後の本文");
