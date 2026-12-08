@@ -45,7 +45,7 @@ it("グリッドの右クリックでラベルを付けても、別の窓で付�
     method: "run",
   });
   await useLabelStore.getState().load("default-project");
-  await changeNodeLabels("scene", { add: ["remote"], remove: [] });
+  await changeNodeLabels("scene", { add: ["remote"] });
   expect(await listNodeLabelIds("scene")).toEqual(["remote"]);
   expect(useLabelStore.getState().nodeLabels.scene ?? []).toEqual([]);
 
@@ -73,4 +73,34 @@ it("グリッドの右クリックでラベルを付けても、別の窓で付�
   });
 
   expect((await listNodeLabelIds("scene")).sort()).toEqual(["local", "remote"]);
+});
+
+it("手元の一覧に無い紐づけも外し、重なった付け足しはどちらも残る", async () => {
+  browser = await createBrowserMock({ allowProtectedWriterTestFixtures: true });
+  vi.mocked(invoke).mockImplementation(browser.invoke);
+  await invoke("db_execute", {
+    sql: `INSERT INTO labels (id, project_id, name, color, sort_order, created_at)
+          VALUES ('a', 'default-project', 'A', '#000000', 0, 0),
+                 ('b', 'default-project', 'B', '#000000', 1, 0),
+                 ('c', 'default-project', 'C', '#000000', 2, 0)`,
+    params: [],
+    method: "run",
+  });
+  await invoke("db_execute", {
+    sql: `INSERT INTO tree_nodes (id, project_id, node_type, title, sort_order)
+          VALUES ('scene2', 'default-project', 'scene', 'S', 'a0')`,
+    params: [],
+    method: "run",
+  });
+  useLabelStore.setState({ nodeLabels: {} });
+  await changeNodeLabels("scene2", { add: ["a"] });
+  const store = useLabelStore.getState();
+
+  await Promise.all([
+    store.changeNodeLabels("scene2", { add: ["b"] }),
+    store.changeNodeLabels("scene2", { add: ["c"] }),
+  ]);
+  await store.changeNodeLabels("scene2", { remove: ["a"] });
+
+  expect((await listNodeLabelIds("scene2")).sort()).toEqual(["b", "c"]);
 });

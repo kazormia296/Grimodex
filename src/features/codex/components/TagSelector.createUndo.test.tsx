@@ -91,4 +91,13 @@ it("タグを作って付けた操作を取り消しても、別の項目に後�
       (entryTag) => entryTag.id,
     ),
   }).toEqual({ otherEntry: [tag.id], definitions: [tag.id] });
+
+  // 別の窓が元の項目にも付け直した後の「やり直し」は何も足さないので、
+  // 続く「取り消し」は、その付け直しを外さない。
+  await applyEntityTagChange("codex", "first", { add: [tag.id] });
+  await act(async () => history().redo());
+  await act(async () => history().undo());
+
+  expect(await listEntryTags("first")).toEqual([tag]);
+  expect(await listEntryTags("second")).toEqual([tag]);
 });

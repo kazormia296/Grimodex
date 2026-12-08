@@ -98,28 +98,33 @@ export async function listNodeLabelIds(nodeId: string): Promise<string[]> {
   return rows.map((r) => r.labelId);
 }
 
+export interface NodeLabelChanges {
+  add?: string[];
+  remove?: string[];
+}
+
 /**
  * 付けた分と外した分だけを書き、書いた後の一覧を返す。一覧を丸ごと入れ直すと、
  * 別の窓で付けたラベルが消える。
  */
 export async function changeNodeLabels(
   nodeId: string,
-  changes: { add: string[]; remove: string[] },
+  { add = [], remove = [] }: NodeLabelChanges,
 ): Promise<string[]> {
-  if (changes.remove.length > 0) {
+  if (remove.length > 0) {
     await db
       .delete(treeNodeLabels)
       .where(
         and(
           eq(treeNodeLabels.nodeId, nodeId),
-          inArray(treeNodeLabels.labelId, changes.remove),
+          inArray(treeNodeLabels.labelId, remove),
         ),
       );
   }
-  if (changes.add.length > 0) {
+  if (add.length > 0) {
     await db
       .insert(treeNodeLabels)
-      .values(changes.add.map((labelId) => ({ nodeId, labelId })))
+      .values(add.map((labelId) => ({ nodeId, labelId })))
       .onConflictDoNothing();
   }
   const labelIds = await listNodeLabelIds(nodeId);

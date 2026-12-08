@@ -4,11 +4,11 @@ import {
   createLabel,
   updateLabel,
   deleteLabel,
-  changeNodeLabels,
+  changeNodeLabels as writeNodeLabelChanges,
   reorderLabels,
   listAllNodeLabels,
 } from "./labelApi";
-import type { Label } from "./labelApi";
+import type { Label, NodeLabelChanges } from "./labelApi";
 
 interface LabelState {
   labels: Label[];
@@ -25,7 +25,10 @@ interface LabelState {
     data: { name?: string; color?: string },
   ) => Promise<void>;
   removeLabel: (id: string) => Promise<void>;
-  setNodeLabels: (nodeId: string, labelIds: string[]) => Promise<void>;
+  changeNodeLabels: (
+    nodeId: string,
+    changes: NodeLabelChanges,
+  ) => Promise<void>;
   reorderLabels: (orderedIds: string[]) => Promise<void>;
 }
 
@@ -89,13 +92,8 @@ export const useLabelStore = create<LabelState>()((set, get) => ({
     }));
   },
 
-  async setNodeLabels(nodeId, labelIds) {
-    // 呼び手は手元の一覧から次の一覧を作るので、その差が今回の操作。
-    const before = get().nodeLabels[nodeId] ?? [];
-    const saved = await changeNodeLabels(nodeId, {
-      add: labelIds.filter((id) => !before.includes(id)),
-      remove: before.filter((id) => !labelIds.includes(id)),
-    });
+  async changeNodeLabels(nodeId, changes) {
+    const saved = await writeNodeLabelChanges(nodeId, changes);
     set((s) => ({
       nodeLabels: { ...s.nodeLabels, [nodeId]: saved },
     }));

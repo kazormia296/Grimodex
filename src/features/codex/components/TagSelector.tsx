@@ -259,13 +259,15 @@ export function TagSelector({
       const cap = {
         tag: { ...tag },
         entryId,
+        // この段がこの項目に付けた時だけ、取り消しで外す。
+        attached: applied.added.includes(tag.id),
       };
       useGlobalHistoryStore.getState().push({
         kind: "tags",
         label: t("codex.tag.historyCreate"),
         async undo() {
           const result = await applyChange(cap.entryId, {
-            remove: [cap.tag.id],
+            remove: cap.attached ? [cap.tag.id] : [],
           });
           // 後から別の項目や断片にも付いていれば、定義は残す。
           if (!(await isCodexTagAttached(cap.tag.id))) {
@@ -288,7 +290,9 @@ export function TagSelector({
             });
             setAllTags((prev) => [...prev, cap.tag]);
           }
-          showApplied(await applyChange(cap.entryId, { add: [cap.tag.id] }));
+          const redone = await applyChange(cap.entryId, { add: [cap.tag.id] });
+          cap.attached = redone.added.includes(cap.tag.id);
+          showApplied(redone);
         },
       });
     }
