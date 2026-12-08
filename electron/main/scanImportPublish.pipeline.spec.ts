@@ -677,7 +677,8 @@ describe("Scan import publish pipeline", () => {
     }
 
     // No tool targets agent_codex_mutate and no wrapper calls it, so Main
-    // never issues a capability for it. Its payload is composed here.
+    // never issues a capability for it: the router refuses it whatever it
+    // carries. The flag check itself is pinned in ipcContract.test.ts.
     agentExtra = {};
     const agentIdentity = Object.fromEntries(
       [
@@ -697,28 +698,5 @@ describe("Scan import publish pipeline", () => {
     const mutate = { ...captured.get("codex_mutate"), ...agentIdentity };
     const routed = await rig.route("agent_codex_mutate", { payload: mutate });
     expect(routed.ok).toBe(false);
-    const { dispatchInvoke } = await import("../shared/ipcContract.js");
-    let reached = 0;
-    const dispatch = (extra: Record<string, unknown>) =>
-      dispatchInvoke(
-        "agent_codex_mutate",
-        { payload: { ...mutate, ...extra } },
-        {
-          backend: {
-            agentCodexMutate: async () => {
-              reached += 1;
-              return "{}";
-            },
-          },
-          shell: {},
-        } as never,
-      );
-    expect(JSON.stringify(await dispatch({}))).toContain('"ok":true');
-    for (const extra of flagged) {
-      expect(JSON.stringify(await dispatch(extra))).toContain(
-        "invalid args `requireScanStaging`",
-      );
-    }
-    expect(reached).toBe(1);
   });
 });
