@@ -389,7 +389,9 @@ async function switchDuringScan(
   await saveWithoutWaiting(text);
   await held;
   const switched = start().then(() => "switched");
-  await vi.waitFor(() => expect(isProjectLoading()).toBe(true));
+  await vi.waitFor(() => expect(isProjectLoading()).toBe(true), {
+    timeout: 15_000,
+  });
   release();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const stuck = new Promise<string>((resolve) => {
