@@ -4923,6 +4923,8 @@
     "noPrevVersion": "比較対象の前バージョンがありません",
     "restored": "復元しました",
     "restoreFailed": "復元に失敗しました",
+    "restoreFileChanged": "ファイルがアプリの外で変更されているため、復元できません",
+    "restoredFileNotWritten": "復元しましたが、ファイルに書き戻せませんでした",
     "restoreTitle": "リビジョンを復元",
     "restoreConfirmMsg": "のリビジョンに復元しますか？",
     "restoreNote": "現在の内容はスナップショットとして保存されます。",
