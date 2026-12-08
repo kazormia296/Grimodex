@@ -68,11 +68,15 @@ fn fresh_and_v53_converge_without_mutating_existing_rows() -> anyhow::Result<()>
                     })?;
                 assert_eq!(rows, 0);
                 let triggers: i64 = conn.query_row(
-                    "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1",
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = ?1
+                       AND name LIKE 'grimodex_clock_%'",
                     [table],
                     |row| row.get(0),
                 )?;
-                assert_eq!(triggers, 0);
+                assert_eq!(
+                    triggers, 3,
+                    "{table} needs insert/update/delete write clocks"
+                );
             }
             Ok(())
         })?;

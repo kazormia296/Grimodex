@@ -582,6 +582,8 @@ impl Database {
             // 健全な v53 では既存行に触れる旧 migration を通らない。
             let upgrade = conn.savepoint()?;
             Self::install_structure_health_v54(&upgrade)?;
+            // 新しい 2 表にも、標準の install で書込みの連番の TRIGGER を張る。
+            crate::write_clock::install_write_clock_in_tx(&upgrade)?;
             anyhow::ensure!(
                 has_current_schema_checkpoint_invariants(&upgrade)?,
                 "workspace schema did not satisfy v54 invariants after migration"
