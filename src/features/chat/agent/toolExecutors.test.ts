@@ -341,6 +341,24 @@ describe("executeTool — propose_scene_body staging", () => {
     expect(mockInvoke).not.toHaveBeenCalled();
     expect(result.error).toBeUndefined();
   });
+
+  it("passes no requestId to the proposal writer without a grant", async () => {
+    mockAgentProposeSceneBody.mockClear().mockResolvedValue({
+      stagingId: "stage-1",
+      sceneId: "scene-1",
+      status: "proposed",
+    });
+    const result = await executeTool("propose_scene_body", "call-proposal", {
+      sceneId: "scene-1",
+      text: "New prose",
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(mockAgentProposeSceneBody.mock.calls).toHaveLength(1);
+    expect(
+      mockAgentProposeSceneBody.mock.calls[0]![0].requestId,
+    ).toBeUndefined();
+  });
 });
 
 // ── read-only allowlist 不変条件 (security review F-2) ───────────────────────
@@ -845,6 +863,7 @@ describe("Codex and Snippet rich-text write executors", () => {
 describe("durable mutation tool request identity", () => {
   beforeEach(() => {
     mockAgentCreateCodexEntry.mockReset();
+    mockAgentUpdateCodexEntry.mockReset();
     mockAgentCreateSnippet.mockReset();
     mockAgentCreateForeshadow.mockReset();
     mockAgentUpdateForeshadow.mockReset();
@@ -858,6 +877,31 @@ describe("durable mutation tool request identity", () => {
     mockAgentRemoveEventRelation.mockReset();
     mockProjectId.mockReset();
     mockProjectId.mockReturnValue("project-1");
+  });
+
+  it("pins the requestId to the execution in the write grant", async () => {
+    mockAgentUpdateCodexEntry.mockResolvedValue({
+      id: "entry-1",
+      name: "Entry",
+      type: "character",
+    });
+    const params = { id: "entry-1", summary: "Updated" };
+    for (const executionId of ["execution-1", "execution-2", "execution-1"]) {
+      const result = await executeTool("update_codex_entry", "call_0", params, {
+        ...mainGrant,
+        executionId,
+      });
+      expect(result.error).toBeUndefined();
+    }
+    const [first, second, retry] = mockAgentUpdateCodexEntry.mock.calls.map(
+      ([input]) => input.requestId,
+    );
+    expect(first).toBe(
+      "agent-tool:763406301eddfbfe121db81bb17b852e35295620f01e8d785c0e4a9c40c7fe40",
+    );
+    expect(second).toMatch(/^agent-tool:[0-9a-f]{64}$/);
+    expect(second).not.toBe(first);
+    expect(retry).toBe(first);
   });
 
   it("derives one stable, tool-scoped requestId from the same toolCallId", async () => {
