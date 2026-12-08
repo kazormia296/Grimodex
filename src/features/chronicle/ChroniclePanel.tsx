@@ -312,6 +312,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       eventId: string,
       suggestedBaseVersion: number | undefined,
       write: (baseVersion: number) => Promise<T>,
+      resolveBaseVersion?: () => Promise<number>,
     ): Promise<T> => {
       const writeScopeKey = scopeKey;
       const chainKey = `${writeScopeKey ?? ""}\u0000${eventId}`;
@@ -321,8 +322,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         .catch(() => undefined)
         .then(async () => {
           const knownVersion = eventVersionsRef.current.get(eventId);
-          const baseVersion =
-            knownVersion === undefined
+          // 書く側が版を読み直す時は、知っている版との大きい方にしない。
+          const baseVersion = resolveBaseVersion
+            ? await resolveBaseVersion()
+            : knownVersion === undefined
               ? suggestedBaseVersion
               : suggestedBaseVersion === undefined
                 ? knownVersion
@@ -393,6 +396,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               );
               return result;
             },
+            options?.resolveBaseVersion,
           ),
         delete: (eventId, options) =>
           enqueueEventAggregateWrite(
@@ -528,6 +532,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     scopeKey !== null && snapshotScopeKey === scopeKey;
   const chronicleInteractive =
     isActive && chronicleSnapshotOwned && isSnapshotFresh;
+  // 同じ作品の読み直しの間も詳細画面は残す（外すと、打っている欄が作り直されて文が消える）。
+  const chronicleInspectorLive =
+    chronicleInteractive ||
+    (isActive && chronicleSnapshotOwned && queryStatus === "refreshing");
   const removedApprovalCount = useRemovedApprovalCount(
     projectId,
     chronicleInteractive,
@@ -580,6 +588,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             ...(options?.preexistingDraft === true
               ? { preexistingDraft: true }
               : {}),
+            ...(options?.resolveBaseVersion
+              ? { resolveBaseVersion: options.resolveBaseVersion }
+              : {}),
           },
         );
         if (result) {
@@ -603,7 +614,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               : event,
           ),
         );
-        if (!notifyIfWorkspaceQuarantined(error)) {
+        // 知らせ済み（帯を出して書かなかった時など）は重ねない。
+        if (
+          !(error instanceof AlreadyNotifiedSaveError) &&
+          !notifyIfWorkspaceQuarantined(error)
+        ) {
           toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
         }
         if (options?.propagateFailure) {
@@ -1949,6 +1964,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           ...(options?.preexistingDraft === true
             ? { preexistingDraft: true }
             : {}),
+          ...(options?.resolveBaseVersion
+            ? { resolveBaseVersion: options.resolveBaseVersion }
+            : {}),
         },
       );
       if (!result) throw new Error("Chronicle detail save returned no version");
@@ -2411,7 +2429,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           />
         )}
         {showInspector &&
-          chronicleInteractive &&
+          chronicleInspectorLive &&
           selected &&
           multiCount <= 1 && (
             <ChronicleInspector
