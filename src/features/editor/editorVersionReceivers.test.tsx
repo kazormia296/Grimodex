@@ -1017,4 +1017,34 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
     });
     expect(h.rows.get(d.a)!.readings).toContain("しんめい");
   }, 30_000);
+
+  it("中央の段階の本文を保持で書いた後の取り消しは、直前の外の本文へ戻す", async () => {
+    const d = seed(150);
+    seedPhase(d.a);
+    const tab = await openTab(d.a, "phase.");
+    const key: DocumentKey = { kind: "codex", id: d.a, phaseId: "phase-1" };
+    // 店の控えは古いまま、保存先だけが変わる。
+    h.phase = {
+      ...h.phase!,
+      contentOverride: pmDoc("外の段階。"),
+      version: Number(h.phase!.version) + 1,
+    };
+    await type(tab.editor, "手元");
+    await sleep(600);
+    if (banners() === 0) await conflict(d.a, key);
+    await act(() => keepMineInStandaloneEditor(key));
+    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    await waitFor(
+      () => expect(String(h.phase!.contentOverride)).toContain("手元"),
+      { timeout: 8_000 },
+    );
+    await act(async () => {
+      await useGlobalHistoryStore.getState().undo();
+    });
+    await waitFor(
+      () =>
+        expect(plainText(String(h.phase!.contentOverride))).toBe("外の段階。"),
+      { timeout: 8_000 },
+    );
+  }, 30_000);
 });

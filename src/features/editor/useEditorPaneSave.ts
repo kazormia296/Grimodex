@@ -1,4 +1,4 @@
-import { getPhase } from "@/features/codex/phaseApi";
+import { usePhaseStore } from "@/features/codex/phaseStore";
 import { getSnippet } from "@/features/snippets/api";
 import { getCodexEntry } from "@/features/codex/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -871,7 +871,13 @@ export function useEditorPaneSave({
       storedRow = row;
     } else if (snapshot.binding.kind === "codex") {
       const binding = snapshot.binding;
-      const row = await getPhase(binding.phaseId!);
+      // 取り消しの記録は店の行から作るので、店を読み直してからその行を使う。
+      await usePhaseStore.getState().loadPhasesForEntry(binding.id);
+      const row = usePhaseStore
+        .getState()
+        .phasesByEntry[
+          binding.id
+        ]?.find((phase) => phase.id === binding.phaseId);
       if (!row) {
         throw new Error(`Codex document '${binding.id}' no longer exists`);
       }
