@@ -862,6 +862,7 @@ export async function deleteForeshadow(
 export async function createForeshadowSetup(
   data: Omit<NewForeshadowSetup, "createdAt" | "updatedAt">,
   baseVersion: number,
+  requestId = data.id,
 ): Promise<{ setup: ForeshadowSetupRow; foreshadow: ForeshadowRow }> {
   const projectId = getCurrentProjectId();
   const foreshadow = normalizeForeshadowRow(
@@ -874,7 +875,7 @@ export async function createForeshadowSetup(
             ? { authorityRoute: "interactive-agent-command" as const }
             : {}),
         },
-        data.id,
+        requestId,
       ),
       id: data.id,
       projectId,

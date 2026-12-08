@@ -1,9 +1,28 @@
 import { useEffect, type RefObject } from "react";
-import { onSceneVersionHandoff } from "./sceneVersionHandoff";
+import type { Editor } from "@tiptap/core";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  hasWrittenBeats,
+  onSceneVersionHandoff,
+  type SceneVersionHandoff,
+} from "./sceneVersionHandoff";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
 import { handOffBaseline, type SceneBodyBaseline } from "./sceneBodySaveRetry";
+import { encodeDocumentKey, type DocumentKey } from "./document/documentKey";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import { isInlineAiSaveBlocked } from "./editorEventPolicy";
+import { invalidateQueuedLiveContent } from "./sceneContentStore";
+import {
+  applyPendingForeshadowRefresh,
+  deferForeshadowRefresh,
+  discardPendingForeshadowRefresh,
+  installCompositionIdleListener,
+  isEditorComposing,
+} from "./pendingForeshadowRefresh";
+import { applyPeerDocument } from "./document/applyPeerDocument";
+import { debugLog, errorDetail } from "@/lib/debugLog";
 
-const holds = new Set<{ sceneId: string; active: () => boolean }>();
+const holds = new Set<{ sceneId: string; active?: () => boolean }>();
 
 /**
  * この場面の版を引き継がない条件を足す（戻り値で外す）。引き継ぐと、保存の拒否で DB に残って
@@ -12,7 +31,7 @@ const holds = new Set<{ sceneId: string; active: () => boolean }>();
  */
 export function holdSceneVersionHandoff(
   sceneId: string,
-  active: () => boolean = () => true,
+  active?: () => boolean,
 ): () => void {
   const hold = { sceneId, active };
   holds.add(hold);
@@ -25,8 +44,7 @@ export function holdSceneVersionHandoff(
  *
  * - 受けるのは本文を運ばない書込みだけ。受け手の版が書き手の基点と同じなら、未保存でも版だけ
  *   を進める（本文は変わっていない）。
- * - 本文のある引継ぎ（AI の自動反映）は受けない。版だけ先に進むと、次の保存が反映された
- *   本文を上書きする。
+ * - 本文のある引継ぎは、エディタの保存側で本文と一緒に扱う。
  * - 読込み中の画面は版を持たないので進まない（captureSave が null）。
  */
 export function useEditorPaneSceneVersionHandoff(
@@ -37,11 +55,19 @@ export function useEditorPaneSceneVersionHandoff(
   useEffect(() => {
     if (!sceneId) return;
     return onSceneVersionHandoff(sceneId, (handoff) => {
-      const { from, to, content, unplacedBeatsDoc } = handoff;
+      const { from, to, contentJson, unplacedBeatsDoc } = handoff;
       const binding = mutationGate.captureSave()?.binding;
-      if (content || binding?.kind !== "tree" || binding.id !== sceneId) return;
+      if (
+        contentJson !== undefined ||
+        binding?.kind !== "tree" ||
+        binding.id !== sceneId
+      )
+        return;
       if (binding.loadedVersion !== from) return;
-      if ([...holds].some((h) => h.sceneId === sceneId && h.active())) return;
+      if (
+        [...holds].some((h) => h.sceneId === sceneId && (h.active?.() ?? true))
+      )
+        return;
       const advanced = mutationGate.advancePeerSave({
         ...binding,
         loadedVersion: to,
@@ -56,4 +82,123 @@ export function useEditorPaneSceneVersionHandoff(
       }
     });
   }, [mutationGate, sceneBodyBaselineRef, sceneId]);
+}
+
+interface SceneBodyHandoffTarget {
+  editor: Editor;
+  version: number;
+  generation: object | number;
+  dirty: boolean;
+  commit: (baseline: SceneBodyBaseline) => void;
+}
+
+export function subscribeSceneBodyHandoff(
+  documentKey: DocumentKey,
+  readTarget: () => SceneBodyHandoffTarget | null,
+  beginExternalUpdate: () => () => void,
+  runProgrammatic: (apply: () => void) => void,
+): () => void {
+  const sceneId = documentKey.id;
+  const encodedKey = encodeDocumentKey(documentKey);
+  let cancelRetry: (() => void) | undefined;
+  const reportConflict = () => {
+    useExternalWriteStore.getState().pushConflict({
+      documentKey,
+      sceneId,
+      domain: "editor",
+      opType: "doc.step",
+      entityId: sceneId,
+    });
+  };
+
+  const receive = (
+    handoff: SceneVersionHandoff,
+    deferredTarget?: SceneBodyHandoffTarget,
+  ) => {
+    const { from, to, contentJson, unplacedBeatsDoc, foreshadowRows } = handoff;
+    const target = readTarget();
+    if (
+      contentJson === undefined ||
+      to <= from ||
+      !target ||
+      target.editor.isDestroyed ||
+      (deferredTarget &&
+        (target.generation !== deferredTarget.generation ||
+          target.editor !== deferredTarget.editor))
+    ) {
+      return;
+    }
+    if (target.version !== from) {
+      if (target.version < to && target.dirty) reportConflict();
+      return;
+    }
+    cancelRetry?.();
+    cancelRetry = undefined;
+    invalidateQueuedLiveContent(documentKey);
+
+    const { editor } = target;
+    const retry = () => {
+      cancelRetry?.();
+      cancelRetry = undefined;
+      receive(handoff, target);
+    };
+    const ai = useInlineAiStore.getState();
+    if (
+      isInlineAiSaveBlocked({
+        inlineAiStatus: ai.status,
+        activeEditor: ai.activeEditor,
+        editor,
+      })
+    ) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const unsubscribe = useInlineAiStore.subscribe((next) => {
+        if (next.status !== "idle" && next.activeEditor === editor) return;
+        clearTimeout(timer);
+        // Accept/Reject finishes its editor transaction after resetting the store.
+        timer = setTimeout(retry, 0);
+      });
+      cancelRetry = () => {
+        unsubscribe();
+        clearTimeout(timer);
+      };
+      return;
+    }
+    if (isEditorComposing(editor)) {
+      cancelRetry = installCompositionIdleListener(editor, retry);
+      return;
+    }
+    if (
+      target.dirty ||
+      !hasWrittenBeats(sceneId, unplacedBeatsDoc) ||
+      [...holds].some((hold) => hold.sceneId === sceneId && hold.active?.())
+    ) {
+      reportConflict();
+      return;
+    }
+
+    const finish = beginExternalUpdate();
+    try {
+      runProgrammatic(() => {
+        applyPeerDocument(editor, JSON.parse(contentJson) as object, {
+          strict: true,
+          resetUndo: false,
+          asSent: true,
+        });
+        target.commit({ version: to, contentJson, unplacedBeatsDoc });
+        discardPendingForeshadowRefresh(editor);
+        deferForeshadowRefresh(editor, foreshadowRows ?? []);
+        applyPendingForeshadowRefresh(editor, (apply) => apply());
+      });
+    } catch (error) {
+      debugLog.error("SceneVersionHandoff", encodedKey, errorDetail(error));
+    } finally {
+      finish();
+    }
+  };
+
+  const unsubscribe = onSceneVersionHandoff(sceneId, receive, readTarget);
+  return () => {
+    unsubscribe();
+    cancelRetry?.();
+  };
 }

@@ -18,7 +18,7 @@ import { codexNameFontStyle } from "./codexNameFont";
 import { AliasesChip } from "./AliasesChip";
 import { AliasesField } from "./AliasesField";
 import { EntryHeroAvatar } from "./EntryHeroAvatar";
-import { TagSelector } from "./TagSelector";
+import { TagSelector, type TagsChangeHandler } from "./TagSelector";
 import { TagsChip } from "./TagsChip";
 import { TypeBadge } from "./TypeBadge";
 import { ChipSkeletonList } from "@/components/ui/skeleton-patterns";
@@ -56,7 +56,7 @@ interface CodexEntryHeaderProps {
   onIconChange: (icon: string | null) => void;
   onAliasesChange: (aliases: string[]) => void;
   onOpenReadings: () => void;
-  onTagsChange: (tags: CodexTag[]) => void;
+  onTagsChange: TagsChangeHandler;
   /** Slot for top-right utility buttons (e.g. history / delete). */
   topActions?: ReactNode;
   /** Slot for top-left utility button (e.g. back). */
@@ -239,6 +239,7 @@ export function CodexEntryHeader({
                 />
                 {tagsFit.fits ? (
                   <TagSelector
+                    entityKind="codex"
                     entryId={entry.id}
                     entryType={type}
                     selectedTags={selectedTags}
@@ -246,6 +247,7 @@ export function CodexEntryHeader({
                   />
                 ) : (
                   <TagsChip
+                    entityKind="codex"
                     entryId={entry.id}
                     entryType={type}
                     selectedTags={selectedTags}

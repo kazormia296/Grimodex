@@ -11,6 +11,7 @@
  */
 // 共通の mock。ほかの import より先に読む。
 import { paneMockState } from "./editorPaneMocks.testSupport";
+import { createRevision } from "@/features/revision/api";
 import {
   act,
   cleanup,
@@ -53,7 +54,10 @@ vi.mock("./standaloneKeepMine", async (importOriginal) => {
 /** 項目の読みに、残り回数だけ古い行を返す。 */
 const oldEntry = vi.hoisted(() => ({ row: null as unknown, left: 0 }));
 /** 項目の読みを待たせる（再読み込みの途中を作る）。 */
-const reads = vi.hoisted(() => ({ hold: null as null | Promise<void> }));
+const reads = vi.hoisted(() => ({
+  hold: null as null | Promise<void>,
+  fail: false,
+}));
 vi.mock("@/features/codex/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/features/codex/api")>();
   return {
@@ -63,6 +67,7 @@ vi.mock("@/features/codex/api", async (importOriginal) => {
     ): ReturnType<typeof actual.getCodexEntry> => {
       const latest = await actual.getCodexEntry(...args);
       if (reads.hold) await reads.hold;
+      if (reads.fail) throw new Error("read failed");
       if (oldEntry.left === 0) return latest;
       oldEntry.left -= 1;
       return oldEntry.row as typeof latest;
@@ -105,11 +110,15 @@ vi.mock("./document/documentSaveCoordinator", async (importOriginal) => {
 import { EditorPane } from "./EditorPane";
 import { ExternalEditConflictBanner } from "./ExternalEditConflictBanner";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
-import type { DocumentKey } from "./document/documentKey";
+import {
+  createEditorInstanceId,
+  type DocumentKey,
+} from "./document/documentKey";
 import {
   _resetRetainedEditorRecoveryDraftsForTests,
   discardDocumentInGroup,
   saveScene,
+  announcePersistedBinding,
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import {
@@ -506,6 +515,7 @@ afterEach(async () => {
   h.phaseReadGate = null;
   h.holdArrival = null;
   oldEntry.left = 0;
+  reads.fail = false;
   await new Promise((resolve) => setTimeout(resolve, 80));
   discardAllAutoSaves();
   cleanup();
@@ -3083,3 +3093,186 @@ describe(
     );
   },
 );
+
+describe("帯の「DB から再読み込み」と下書き", () => {
+  const summaryOf = (view: View) =>
+    (
+      view.container.querySelector(
+        '[data-testid="codex-detail-summary"]',
+      ) as HTMLTextAreaElement
+    ).value;
+  const pressReload = async (view: View) => {
+    const button = view.container.querySelector(
+      '[data-testid="external-edit-reload"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      fireEvent.click(button);
+    });
+  };
+
+  it("読みに失敗しても下書きは残り、欄を開き直すと戻る", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    changeSummary(detail, "手元の要約");
+    pushOutsideWrite(d);
+    reads.fail = true;
+    await pressReload(detail);
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+    reads.fail = false;
+    expect(summaryOf(detail)).toBe("手元の要約");
+    detail.unmount();
+    const again = await openDetail(d.a, "outside.");
+    await waitFor(() => expect(summaryOf(again)).toBe("手元の要約"));
+  }, 30_000);
+
+  it("読みに失敗した後に中央が帯を消して版だけ届いても、古い下書きで外の値を上書きしない", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    changeSummary(detail, "手元の要約");
+    // 外が同じ要約を書き、帯が出る。
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: d.key,
+        sceneId: d.a,
+        domain: "codex",
+        opType: "update",
+        entityId: d.a,
+      });
+    });
+    reads.fail = true;
+    await pressReload(detail);
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+    reads.fail = false;
+    // 中央の側は読めて本文を保存した：版だけが届き、共有の帯が消える。
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, version: 2 });
+    act(() => {
+      announcePersistedBinding(d.key, createEditorInstanceId("peer"), {
+        kind: "codex",
+        id: d.a,
+        phaseId: null,
+        loadedVersion: 2,
+      });
+      useExternalWriteStore.getState().shiftConflict(d.key);
+    });
+    await act(async () => {
+      await sleep(2_500);
+    });
+    expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    expect(summaryOf(detail)).toBe("手元の要約");
+    expect(
+      detail.container.querySelector('[data-testid="external-edit-conflict"]'),
+    ).not.toBeNull();
+  }, 30_000);
+
+  it("読みが遅い間に中央が帯を消して版が届いても、外の値を上書きしない", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    changeSummary(detail, "手元の要約");
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: d.key,
+        sceneId: d.a,
+        domain: "codex",
+        opType: "update",
+        entityId: d.a,
+      });
+    });
+    let release = () => {};
+    reads.hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await pressReload(detail);
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, version: 2 });
+    act(() => {
+      announcePersistedBinding(d.key, createEditorInstanceId("peer"), {
+        kind: "codex",
+        id: d.a,
+        phaseId: null,
+        loadedVersion: 2,
+      });
+      useExternalWriteStore.getState().shiftConflict(d.key);
+    });
+    // 自動保存の待ち時間より長く読みを止める。
+    await act(async () => {
+      await sleep(2_500);
+    });
+    expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    reads.hold = null;
+    await act(async () => {
+      release();
+      await sleep(300);
+    });
+    await waitFor(() => expect(summaryOf(detail)).toBe("外の要約"));
+    expect(
+      detail.container.querySelector('[data-testid="external-edit-conflict"]'),
+    ).toBeNull();
+  }, 30_000);
+
+  it("読み始めの下書きが読んでいる間に保存できた時は、失敗しても帯を残さない", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    let release = () => {};
+    h.holdArrival = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    changeSummary(detail, "手元の要約");
+    await waitFor(() => expect(h.holdArrival).toBeNull(), { timeout: 4_000 });
+    reads.fail = true;
+    await act(async () => {
+      useExternalWriteStore.getState().bumpReloadNonce(d.key);
+      await sleep(50);
+      release();
+    });
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+    reads.fail = false;
+    expect(h.rows.get(d.a)!.summary).toBe("手元の要約");
+    expect(
+      detail.container.querySelector('[data-testid="external-edit-conflict"]'),
+    ).toBeNull();
+  }, 30_000);
+
+  it("本文を書いた後の版づくりの最中は下書きに数えず、失敗しても帯を出さない", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    let finish = () => {};
+    // 前の試験の呼出しが残ると、今回の版づくりを待たずに進む。
+    vi.mocked(createRevision).mockClear();
+    vi.mocked(createRevision).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve(null as never);
+        }),
+    );
+    await type(bodyEditor(detail), "[D]");
+    await waitFor(() => expect(createRevision).toHaveBeenCalled(), {
+      timeout: 5_000,
+    });
+    reads.fail = true;
+    await act(async () => {
+      useExternalWriteStore.getState().bumpReloadNonce(d.key);
+      await sleep(100);
+    });
+    await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
+    reads.fail = false;
+    expect(
+      detail.container.querySelector('[data-testid="external-edit-conflict"]'),
+    ).toBeNull();
+    await act(async () => finish());
+  }, 30_000);
+
+  it("読めた時は下書きを捨て、開き直しても戻らず、書かない", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    changeSummary(detail, "手元の要約");
+    pushOutsideWrite(d);
+    await pressReload(detail);
+    await waitFor(() => expect(summaryOf(detail)).toBe(""));
+    detail.unmount();
+    const again = await openDetail(d.a, "outside.");
+    await sleep(2_500);
+    expect(summaryOf(again)).toBe("");
+    expect(h.saves).toEqual([]);
+  }, 30_000);
+});
