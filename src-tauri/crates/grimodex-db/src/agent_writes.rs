@@ -1616,6 +1616,40 @@ fn require_agent_request_id(request_id: Option<&str>) -> anyhow::Result<&str> {
     Ok(request_id)
 }
 
+// Stamp MCP Markdown bodies after hashing the original request so retries keep the same identity.
+fn stamp_mcp_body(
+    content: &mut Option<String>,
+    spans: &mut [AuthorshipSpanInput],
+    now: &str,
+) -> anyhow::Result<()> {
+    let (Some(content), Some(span)) = (
+        content.as_mut(),
+        spans
+            .iter_mut()
+            .find(|span| span.source == "ai" && span.model.as_deref() == Some(LANE_CONTENT_MODEL)),
+    ) else {
+        return Ok(());
+    };
+    let mut doc: Value = serde_json::from_str(content)?;
+    let marks = json!([{"type": "authorship", "attrs": {
+        "source": "ai", "model": null, "timestamp": now,
+        "chatMessageId": null, "traceId": null,
+    }}]);
+    // MCP's Markdown converter stores literal Markdown in paragraph text nodes.
+    for paragraph in doc["content"].as_array_mut().into_iter().flatten() {
+        if paragraph["type"] == "paragraph" {
+            for node in paragraph["content"].as_array_mut().into_iter().flatten() {
+                if node["type"] == "text" {
+                    node["marks"] = marks.clone();
+                }
+            }
+        }
+    }
+    *content = doc.to_string();
+    span.timestamp = Some(now.to_owned());
+    Ok(())
+}
+
 fn codex_create_request_hash(
     payload: &AgentCodexCreatePayload,
     tags: Option<&[String]>,
@@ -3719,7 +3753,7 @@ pub fn renderer_codex_create_wire_impl(
 
 fn agent_codex_create_internal(
     db: &Database,
-    payload: AgentCodexCreatePayload,
+    mut payload: AgentCodexCreatePayload,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
@@ -3771,6 +3805,9 @@ fn agent_codex_create_internal(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
+    if payload.surface.as_deref() == Some("mcp") {
+        stamp_mcp_body(&mut payload.content, &mut payload.authorship_spans, &now)?;
+    }
     let restore_payload = payload.clone();
     let content = payload.content.unwrap_or_else(|| "{}".to_string());
     let summary = payload.summary.unwrap_or_default();
@@ -4018,7 +4055,7 @@ pub fn renderer_codex_update_wire_impl(
 
 fn agent_codex_update_internal(
     db: &Database,
-    payload: AgentCodexUpdatePayload,
+    mut payload: AgentCodexUpdatePayload,
     legacy_request_id: Option<&str>,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
@@ -4057,6 +4094,14 @@ fn agent_codex_update_internal(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
+    if payload.surface.as_deref() == Some("mcp")
+        && payload.content.is_some()
+        && payload.authorship_span_lanes.is_some()
+    {
+        // An empty replacement still clears the old content spans.
+        let spans = payload.authorship_spans.get_or_insert_with(Vec::new);
+        stamp_mcp_body(&mut payload.content, spans, &now)?;
+    }
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     db.with_conn(|conn| {
@@ -4585,12 +4630,14 @@ fn replace_snippet_authorship_spans(
     model: Option<&str>,
     chat_msg_id: Option<&str>,
     trace_id: Option<&str>,
+    mcp_timestamp: Option<&str>,
 ) -> anyhow::Result<()> {
     conn.execute(
         "DELETE FROM authorship_spans WHERE snippet_id = ?1",
         rusqlite::params![snippet_id],
     )?;
     let now = chrono::Utc::now().to_rfc3339();
+    let timestamp = mcp_timestamp.unwrap_or(&now);
     for span in spans {
         let span_id = uuid::Uuid::new_v4().to_string();
         conn.execute(
@@ -4606,7 +4653,7 @@ fn replace_snippet_authorship_spans(
                 span.model.as_deref().or(model),
                 span.chat_msg_id.as_deref().or(chat_msg_id),
                 span.trace_id.as_deref().or(trace_id),
-                now,
+                timestamp,
             ],
         )?;
     }
@@ -4658,7 +4705,7 @@ pub fn agent_snippet_create_with_surface_impl(
 
 fn agent_snippet_create_with_surface_and_renderer_context(
     db: &Database,
-    payload: AgentSnippetCreatePayload,
+    mut payload: AgentSnippetCreatePayload,
     surface: &str,
     renderer_context: Option<&RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
@@ -4680,6 +4727,9 @@ fn agent_snippet_create_with_surface_and_renderer_context(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
+    if surface == "mcp" {
+        stamp_mcp_body(&mut payload.content, &mut payload.authorship_spans, &now)?;
+    }
     let content = payload.content.unwrap_or_else(|| "{}".to_string());
     let timestamp = chrono::Utc::now().timestamp_millis();
 
@@ -4790,6 +4840,7 @@ fn agent_snippet_create_with_surface_and_renderer_context(
                     .as_deref()
                     .or(payload.source_chat_message_id.as_deref()),
                 payload.trace_id.as_deref(),
+                (surface == "mcp").then_some(now.as_str()),
             )?;
 
             let after_snapshot = grimodex_core::undo_journal::snippet_create_after_snapshot(
