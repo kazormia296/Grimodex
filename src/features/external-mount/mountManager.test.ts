@@ -162,6 +162,10 @@ vi.mock("sonner", () => ({
   },
 }));
 
+const mockCreateRevision = vi.fn().mockResolvedValue(null);
+vi.mock("@/features/revision/api", () => ({
+  createRevision: (params: unknown) => mockCreateRevision(params),
+}));
 const mockGetProjectSetting = vi.fn().mockResolvedValue(null);
 const mockSetProjectSetting = vi.fn().mockResolvedValue(undefined);
 vi.mock("@/features/settings/api", () => ({
@@ -1998,6 +2002,55 @@ describe("reload conflict queue", () => {
     _resetDocumentSaveCoordinatorForTests();
   });
 
+  const conflictFor = (incomingContent: string) => ({
+    sceneId: "scene-1",
+    rootId: "root-1",
+    relPath: "chapter/01.md",
+    incomingContent,
+    incomingMtime: "2026-05-24T12:00:00.000Z",
+  });
+  const sceneUri1 = "external-root://root-1/chapter/01.md";
+  const pm = (md: string) => JSON.stringify(markdownToPmJson(md));
+
+  it("未回答の間は書き戻さず、終了前の書き出しを止める。残すと DB の本文を 1 回書く", async () => {
+    useExternalRootStore.getState().enqueueConflict(conflictFor("external\n"));
+    scheduleWriteBack("scene-1", sceneUri1, pm("older\n"));
+    await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+    expect(mockWriteExternalFile).not.toHaveBeenCalled();
+
+    mockLoadSceneContent.mockResolvedValueOnce(pm("local\n"));
+    await resolveReloadConflict("keep-local");
+    await flushAllWriteBacksStrict();
+    expect(mockWriteExternalFile.mock.calls).toEqual([
+      ["root-1", "chapter/01.md", pmJsonToMarkdown(pm("local\n"))],
+    ]);
+    expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  });
+
+  it("同じ場面の競合は最新の内容に置き換え、通知だけでは取り込まない", async () => {
+    useExternalRootStore.getState().enqueueConflict(conflictFor("older\n"));
+    await handleFileEvent({
+      rootId: "root-1",
+      relPath: "chapter/01.md",
+      kind: "changed",
+    });
+    expect(useExternalRootStore.getState().conflicts).toEqual([
+      expect.objectContaining({ incomingContent: "external winner\n" }),
+    ]);
+    expect(mockSaveSceneContent).not.toHaveBeenCalled();
+  });
+
+  it("再読込の間に置き換わった競合は残す", async () => {
+    useExternalRootStore.getState().enqueueConflict(conflictFor("older\n"));
+    mockWriteExternalFile.mockImplementationOnce(async () => {
+      useExternalRootStore.getState().enqueueConflict(conflictFor("newer\n"));
+    });
+    await resolveReloadConflict("reload");
+    expect(useExternalRootStore.getState().conflicts).toEqual([
+      expect.objectContaining({ incomingContent: "newer\n" }),
+    ]);
+  });
+
   it("queues multiple conflicts instead of overwriting", () => {
     const first = {
       sceneId: "s1",
@@ -2367,6 +2420,40 @@ describe("再走査の本文の取り込み", () => {
     await flushAllWriteBacksStrict();
     await rescan(body("old typed again"), "old typed\n");
     expect(sceneSaves()).toEqual([]);
+  });
+
+  it("競合に答える前の場面は、再走査で DB を書かない", async () => {
+    await mount(body("old"), "old\n");
+    mockSaveSceneContent.mockClear();
+    useExternalRootStore.getState().enqueueConflict({
+      sceneId: "scene-existing",
+      rootId,
+      relPath: "chapter/01.md",
+      incomingContent: "external\n",
+      incomingMtime: "2026-05-24T12:00:00.000Z",
+    });
+    await rescan(body("local"), "external\n");
+    expect(sceneSaves()).toEqual([]);
+    useExternalRootStore.setState({ conflicts: [] });
+  });
+
+  it("取り込みで置き換える前の本文を版の履歴に残し、同じ本文なら作らない", async () => {
+    await mount(body("old"), "old\n");
+    mockCreateRevision.mockClear();
+    await rescan(body("old"), "external\n");
+    expect(mockCreateRevision.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          entityType: "scene",
+          entityId: "scene-existing",
+          content: body("old"),
+          snapshotType: "auto",
+        }),
+      ],
+    ]);
+    mockCreateRevision.mockClear();
+    await rescan(body("external"), "external\n");
+    expect(mockCreateRevision).not.toHaveBeenCalled();
   });
 
   it("控えが無くても、往復で落ちる末尾の空の段落だけなら書かない", async () => {

@@ -76,7 +76,7 @@ vi.mock("@/lib/editorAnalysisScheduler", async (original) => ({
 type TreeTarget = {
   kind: "tree";
   id: string;
-  nodeType: "scene";
+  nodeType: "scene" | "note";
   storage: "database";
 };
 type TreeBinding = TreeTarget & { loadedVersion: number };
@@ -120,7 +120,7 @@ interface RendererModules {
     createNode(data: {
       id: string;
       projectId: string;
-      nodeType: "scene";
+      nodeType: "scene" | "note";
       title: string;
       sortOrder: string;
     }): Promise<{ version: number }>;
@@ -129,7 +129,7 @@ interface RendererModules {
     useTreeStore: {
       setState(state: {
         projectId?: string;
-        nodes?: { id: string; nodeType: "scene" }[];
+        nodes?: { id: string; nodeType: "scene" | "note" }[];
       }): void;
     };
   };
@@ -245,21 +245,24 @@ afterAll(async () => {
   }
 });
 
-async function scene(id: string): Promise<TreeBinding> {
+async function scene(
+  id: string,
+  nodeType: "scene" | "note" = "scene",
+): Promise<TreeBinding> {
   const tree = await renderer("@/features/tree/api");
   const created = await tree.createNode({
     id,
     projectId: PROJECT,
-    nodeType: "scene",
+    nodeType,
     title: id,
     sortOrder: id,
   });
   const { useTreeStore } = await renderer("@/features/tree/treeStore");
-  useTreeStore.setState({ nodes: [{ id, nodeType: "scene" }] });
+  useTreeStore.setState({ nodes: [{ id, nodeType }] });
   return {
     kind: "tree",
     id,
-    nodeType: "scene",
+    nodeType,
     storage: "database",
     loadedVersion: created.version,
   };
@@ -434,4 +437,59 @@ it("移した回収は、移す前の場面の残りの印では戻らない", a
   // 移す前の場面に残った印は、行を戻さない。
   await save(from, doc({ text: "前" }, { text: "回収", marks: old }));
   expect(await payoffScene()).toBe("moved-to");
+});
+
+it("ノートの伏線は、版の無い印で行を持ち、打って保存し、題を変えた後も保存できる", async () => {
+  await foreshadow("in-note");
+  const anchors = () =>
+    rows(
+      `SELECT f.title, f.payoff_scene_id, f.payoff_from_pos, s.scene_id, s.from_pos, s.is_orphan
+         FROM foreshadows f JOIN foreshadow_setups s ON s.foreshadow_id = f.id
+        WHERE f.id = 'in-note'`,
+    );
+  const marked = (prefix: string) =>
+    doc(
+      ...(prefix ? [{ text: prefix }] : []),
+      {
+        text: "設置",
+        marks: [
+          [
+            "foreshadowSetup",
+            { setupId: "note-setup", foreshadowId: "in-note" },
+          ],
+        ],
+      },
+      {
+        text: "回収",
+        marks: [["foreshadowPayoff", { foreshadowId: "in-note" }]],
+      },
+    );
+
+  let binding = await save(await scene("the-note", "note"), marked(""));
+  binding = await save(binding, marked("前"));
+  expect(await anchors()).toEqual([
+    {
+      title: "in-note",
+      payoff_scene_id: "the-note",
+      payoff_from_pos: 4,
+      scene_id: "the-note",
+      from_pos: 2,
+      is_orphan: 0,
+    },
+  ]);
+
+  const api = await renderer("@/features/foreshadow/api");
+  const [row] = await rows<{ version: number }>(
+    "SELECT version FROM foreshadows WHERE id = 'in-note'",
+  );
+  await api.updateForeshadow(
+    "in-note",
+    { title: "改題" },
+    row!.version,
+    PROJECT,
+  );
+  await save(binding, marked("前々"));
+  expect(await anchors()).toEqual([
+    expect.objectContaining({ title: "改題", payoff_from_pos: 5, from_pos: 3 }),
+  ]);
 });

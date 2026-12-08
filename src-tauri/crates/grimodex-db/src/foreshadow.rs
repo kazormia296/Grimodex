@@ -485,7 +485,7 @@ fn validate_setup_anchor_ownership(
         .query_row(
             "SELECT f.project_id, scene.project_id
                FROM foreshadows f
-               JOIN tree_nodes scene ON scene.id = ?2 AND scene.node_type = 'scene'
+               JOIN tree_nodes scene ON scene.id = ?2 AND scene.node_type IN ('scene', 'note')
               WHERE f.id = ?1",
             params![foreshadow_id, scene_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -812,7 +812,7 @@ fn validate_payoff_scene_ownership(
     let scene_project_id: Option<String> = conn
         .query_row(
             "SELECT project_id FROM tree_nodes
-              WHERE id = ?1 AND node_type = 'scene'",
+              WHERE id = ?1 AND node_type IN ('scene', 'note')",
             params![scene_id],
             |row| row.get(0),
         )
@@ -1316,9 +1316,27 @@ pub fn update_with_renderer_authority(
                 "FORESHADOW_VERSION_MISMATCH: expected version {base_version}, found {current_version}"
             );
 
+            let stored_without_scene = current_scene_id.is_none();
             let effective_scene_id = payoff_scene_patch.clone().unwrap_or(current_scene_id);
-            let effective_from_pos = payoff_from_patch.unwrap_or(current_from_pos);
-            let effective_to_pos = payoff_to_patch.unwrap_or(current_to_pos);
+            let mut effective_from_pos = payoff_from_patch.unwrap_or(current_from_pos);
+            let mut effective_to_pos = payoff_to_patch.unwrap_or(current_to_pos);
+            // Deleting the payoff document clears only its id. Drop the range it
+            // left behind, so that edits of other fields are not refused. A patch
+            // that itself drops the document but keeps a range is still refused.
+            if stored_without_scene
+                && effective_scene_id.is_none()
+                && payoff_from_patch.is_none()
+                && payoff_to_patch.is_none()
+                && (current_from_pos.is_some() || current_to_pos.is_some())
+            {
+                conn.execute(
+                    "UPDATE foreshadows SET payoff_from_pos = NULL, payoff_to_pos = NULL
+                      WHERE id = ?1",
+                    params![id],
+                )?;
+                effective_from_pos = None;
+                effective_to_pos = None;
+            }
             validate_payoff_anchor(
                 effective_scene_id.as_deref(),
                 effective_from_pos,
@@ -3109,7 +3127,8 @@ fn save_anchors_for_scene_with_context(
         |conn| {
             let scene_project_id: Option<String> = conn
                 .query_row(
-                    "SELECT project_id FROM tree_nodes WHERE id = ?1 AND node_type = 'scene'",
+                    "SELECT project_id FROM tree_nodes
+                      WHERE id = ?1 AND node_type IN ('scene', 'note')",
                     params![scene_id],
                     |row| row.get(0),
                 )
@@ -3506,6 +3525,8 @@ pub fn load_anchors_for_scene(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    mod note_compatibility;
 
     fn test_db() -> Database {
         crate::test_support::current_schema_memory().expect("current schema fixture")
