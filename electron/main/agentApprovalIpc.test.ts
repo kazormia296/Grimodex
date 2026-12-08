@@ -186,6 +186,33 @@ describe.each([
       }),
     ).resolves.toEqual({ ok: true, value: result });
   });
+
+  it("closes when profile activation begins before the wiring result returns", async () => {
+    const { event, wiring } = fixture();
+    const gate = { restricted: false, unavailable: false, activating: false };
+    const response = dispatchAgentApprovalInvoke(
+      command,
+      args,
+      event,
+      wiring,
+      gate,
+    );
+    expect(wiring[method]).toHaveBeenCalledOnce();
+    gate.activating = true;
+    await expect(response).resolves.toEqual(closedEnvelope);
+  });
+
+  it("closes when profile activation begins before the wiring fails", async () => {
+    const { event, wiring } = fixture();
+    const gate = { restricted: false, unavailable: false, activating: false };
+    wiring[method].mockImplementationOnce(() => {
+      gate.activating = true;
+      throw new Error("wiring details");
+    });
+    await expect(
+      dispatchAgentApprovalInvoke(command, args, event, wiring, gate),
+    ).resolves.toStrictEqual(closedEnvelope);
+  });
 });
 
 it("passes the by-call get request and sender ID to the wiring", async () => {

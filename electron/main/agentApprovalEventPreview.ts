@@ -1,13 +1,29 @@
 import { MAIN_READ_CALLER_TIMEOUT_MS } from "../shared/ipcCallerTimeouts.js";
 import type { NapiBackendLike } from "../shared/ipcContract.js";
-import {
-  EVENT_GRANULARITIES,
-  EVENT_KINDS,
-  EVENT_PRECISIONS,
-} from "../shared/readDomain/db/schema.js";
 import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
 import { isRecord, MODEL_TOOL_INPUT_SPECS } from "./agentToolInputDigest.js";
 import { runNativeRead, type MainReadHooks } from "./mastraRead/nativeCall.js";
+
+// schema の module を読むと drizzle-orm と temporal-polyfill が main の起動時に載るので、
+// 列挙の値だけを写す。元の定義との一致は agentApprovalEventPreview.test.ts が確かめる。
+export const AGENT_APPROVAL_EVENT_KINDS = [
+  "generic",
+  "birth",
+  "death",
+] as const;
+export const AGENT_APPROVAL_EVENT_PRECISIONS = [
+  "exact",
+  "approx",
+  "unknown",
+] as const;
+export const AGENT_APPROVAL_EVENT_GRANULARITIES = [
+  "none",
+  "season",
+  "year",
+  "month",
+  "day",
+  "time",
+] as const;
 
 type EventTool = "create_event" | "update_event" | "set_event_participants";
 
@@ -42,15 +58,18 @@ function validField(tool: EventTool, key: string, value: unknown): boolean {
     case "endMinute":
       return typeof value === "number" && Number.isFinite(value);
     case "kind":
-      return EVENT_KINDS.some((kind) => kind === value);
+      return AGENT_APPROVAL_EVENT_KINDS.some((kind) => kind === value);
     case "precision":
-      return EVENT_PRECISIONS.some((precision) => precision === value);
+      return AGENT_APPROVAL_EVENT_PRECISIONS.some(
+        (precision) => precision === value,
+      );
     case "startGranularity":
       return (
-        value !== "none" && EVENT_GRANULARITIES.some((unit) => unit === value)
+        value !== "none" &&
+        AGENT_APPROVAL_EVENT_GRANULARITIES.some((unit) => unit === value)
       );
     case "endGranularity":
-      return EVENT_GRANULARITIES.some((unit) => unit === value);
+      return AGENT_APPROVAL_EVENT_GRANULARITIES.some((unit) => unit === value);
     case "participantCodexIds":
     case "sceneIds":
     case "codexEntryIds":
