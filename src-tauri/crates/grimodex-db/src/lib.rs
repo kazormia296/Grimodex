@@ -988,6 +988,7 @@ pub mod revision_writes;
 pub mod runtime_performance_seed;
 pub mod runtime_threads;
 pub mod sample_seed;
+mod scan_staging_authority;
 pub mod scene_body;
 pub mod schema_contract;
 pub mod session_work;

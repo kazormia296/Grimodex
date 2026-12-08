@@ -15483,7 +15483,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            agent_writes::renderer_codex_create_impl,
+            agent_writes::renderer_codex_create_wire_impl,
         )
         .await
     }
@@ -15494,7 +15494,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            agent_writes::renderer_codex_update_impl,
+            agent_writes::renderer_codex_update_wire_impl,
         )
         .await
     }

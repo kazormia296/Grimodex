@@ -10795,6 +10795,59 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(linked.ok).toBe(true);
   });
 
+  // No tool or wrapper calls agent_codex_mutate, so Main issues no capability
+  // for it. Its refusal of the scan import flag is pinned at this layer.
+  it("agent_codex_mutate: requireScanStaging はどの深さでも拒み、backend を呼ばない", async () => {
+    const { backend, calls } = fakeBackend();
+    const payload = {
+      requestId: "mutate-request-1",
+      eventUid: "mutate-event-1",
+      origin: "ai-apply",
+      authorityRoute: "interactive-agent-command",
+      caller: "chat-tool-executor",
+      controls: [
+        "knowledge-write-policy",
+        "stable-request-id",
+        "agent-provenance",
+        "field-authority",
+        "typed-writer",
+        "occ",
+        "undo-journal",
+        "change-event",
+        "change-feed",
+      ],
+      provenance: {
+        requestId: "mutate-request-1",
+        traceId: "mutate-trace-1",
+      },
+      writesAuthorityProtectedField: false,
+      originalTransactionId: null,
+      undoJournalId: null,
+      projectId: "p1",
+      sessionId: "s1",
+      entryId: "e1",
+    };
+    const send = (extra: Record<string, unknown>) =>
+      dispatchInvoke(
+        "agent_codex_mutate",
+        { payload: { ...payload, ...extra } },
+        { backend, shell: noShell },
+      );
+    expect(await send({})).toMatchObject({ ok: true });
+    for (const extra of [
+      { requireScanStaging: true },
+      { requireScanStaging: false },
+      { fields: { requireScanStaging: true } },
+    ]) {
+      const envelope = await send(extra);
+      expect(envelope.ok).toBe(false);
+      expect(JSON.stringify(envelope)).toContain(
+        "invalid args `requireScanStaging`",
+      );
+    }
+    expect(calls.map((call) => call.method)).toEqual(["agentCodexMutate"]);
+  });
+
   it("renderer Codex alias: human-direct writer is mapped separately from Agent command", async () => {
     const { backend, calls } = fakeBackend();
     const payload = {
