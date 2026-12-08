@@ -767,7 +767,8 @@ export function ChronicleInspector({
               onResolveExternalVersion={onResolveExternalVersion}
               onPatchDetail={
                 onPatchDetail ??
-                (async (detail) => {
+                (async (detail, _baseVersion, options) => {
+                  await options?.resolveBaseVersion?.();
                   await onPatch({ detail });
                   return { version: event.version };
                 })
