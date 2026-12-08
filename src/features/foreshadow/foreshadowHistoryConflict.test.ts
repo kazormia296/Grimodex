@@ -137,6 +137,19 @@ vi.mock("@/features/trash-bin/captureHooks", () => ({
   captureForeshadowDeletion: vi.fn(),
   cancelPendingTrash: vi.fn(),
 }));
+// 履歴の段だけを見るので、本文の読み書きは模擬にする。
+vi.mock("./foreshadowSceneBody", () => ({
+  prepareForeshadowBody: vi.fn(async () => ({
+    state: { selection: { from: 1 }, doc: {} },
+    version: 1,
+  })),
+  insertForeshadowText: vi.fn(() => ({})),
+  writeForeshadowBody: vi.fn(async () => {
+    await h.saveSceneContent();
+    return { version: 2 };
+  }),
+  writePayoffBody: vi.fn(async () => {}),
+}));
 vi.mock("./saveAnchors", () => ({
   unsetForeshadowPayoffMarksByForeshadowIds: vi.fn(),
   saveForeshadowAnchors: vi.fn().mockResolvedValue(undefined),
