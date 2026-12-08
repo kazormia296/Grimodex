@@ -15,6 +15,7 @@ import { createRevision } from "@/features/revision/api";
 import {
   act,
   cleanup,
+  createEvent,
   fireEvent,
   render,
   waitFor,
@@ -56,6 +57,7 @@ const oldEntry = vi.hoisted(() => ({ row: null as unknown, left: 0 }));
 /** 項目の読みを待たせる（再読み込みの途中を作る）。 */
 const reads = vi.hoisted(() => ({
   hold: null as null | Promise<void>,
+  onHold: null as null | (() => void),
   fail: false,
 }));
 vi.mock("@/features/codex/api", async (importOriginal) => {
@@ -66,7 +68,10 @@ vi.mock("@/features/codex/api", async (importOriginal) => {
       ...args: Parameters<typeof actual.getCodexEntry>
     ): ReturnType<typeof actual.getCodexEntry> => {
       const latest = await actual.getCodexEntry(...args);
-      if (reads.hold) await reads.hold;
+      if (reads.hold) {
+        reads.onHold?.();
+        await reads.hold;
+      }
       if (reads.fail) throw new Error("read failed");
       if (oldEntry.left === 0) return latest;
       oldEntry.left -= 1;
@@ -112,6 +117,7 @@ import { ExternalEditConflictBanner } from "./ExternalEditConflictBanner";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import {
   createEditorInstanceId,
+  detailDraftKey,
   type DocumentKey,
 } from "./document/documentKey";
 import {
@@ -131,6 +137,7 @@ import { moveTabAfterSave, openInSecondaryAfterSave } from "./moveTabAfterSave";
 import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
 import { useCodexStore } from "@/features/codex/codexStore";
@@ -143,7 +150,11 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasAnyPendingOrFailedAutoSave,
+} from "@/hooks/useAutoSave";
 import { claimCenterBody } from "./centerBodyClaims";
 import {
   __resetAnnouncerForTest,
@@ -284,9 +295,15 @@ function installBridge() {
         const row = h.rows.get(id)!;
         const base = Number(payload.baseVersion);
         const version = Number(row.version);
-        const fields = ["name", "summary", "content", "notes"].filter(
-          (k) => payload[k] !== undefined,
-        );
+        const fields = [
+          "name",
+          "summary",
+          "content",
+          "notes",
+          "aliases",
+          "excludedAliases",
+          "readings",
+        ].filter((k) => payload[k] !== undefined);
         const failed =
           ((h.failBody || h.failBodyFor === id) &&
             payload.content !== undefined) ||
@@ -356,6 +373,7 @@ function seed(centralDelay = 600_000) {
   h.titles.length = 0;
   h.saves.length = 0;
   reads.hold = null;
+  reads.onHold = null;
   h.toasts.length = 0;
   h.toastIds.length = 0;
   __resetAnnouncerForTest();
@@ -398,7 +416,15 @@ function seed(centralDelay = 600_000) {
   return { a, b, key };
 }
 
-function CodexHost({ id, tab }: { id: string; tab?: string }) {
+function CodexHost({
+  id,
+  tab,
+  reuse,
+}: {
+  id: string;
+  tab?: string;
+  reuse?: boolean;
+}) {
   // 製品の詳細欄は、検索で一覧から外れても選んでいる項目を出し続ける。
   const entry = useCodexStore(
     (s) =>
@@ -407,7 +433,7 @@ function CodexHost({ id, tab }: { id: string; tab?: string }) {
   );
   return entry ? (
     <CodexDetailContent
-      key={entry.id}
+      key={reuse ? undefined : entry.id}
       entry={entry}
       initialTab={tab}
       onDelete={() => {}}
@@ -3109,6 +3135,781 @@ describe("帯の「DB から再読み込み」と下書き", () => {
       fireEvent.click(button);
     });
   };
+
+  async function holdReload(key: DocumentKey, trigger?: () => void) {
+    const started = gate();
+    const read = gate();
+    reads.hold = read.promise;
+    reads.onHold = started.open;
+    if (trigger) trigger();
+    else act(() => useExternalWriteStore.getState().bumpReloadNonce(key));
+    await started.promise;
+    return read;
+  }
+
+  it.each([
+    { field: "aliases", storage: "aliases", tab: "details", survives: true },
+    {
+      field: "excluded-aliases",
+      storage: "excludedAliases",
+      tab: "tracking",
+      survives: true,
+    },
+    {
+      field: "reading-0",
+      storage: "readings",
+      tab: "tracking",
+      survives: true,
+    },
+    {
+      field: "reading-0",
+      storage: "readings",
+      tab: "tracking",
+      survives: false,
+    },
+    {
+      field: "codex-hero-reading",
+      storage: "readings",
+      tab: "details",
+      survives: false,
+    },
+  ])(
+    "$field（表記と代表読みが安定=$survives）の読み直し",
+    async ({ field, storage, tab, survives }) => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      if (tab === "tracking")
+        fireEvent.click(detail.getByTestId("codex-hero-reading-manage"));
+      const hero = field === "codex-hero-reading";
+      const renamed = !survives && !hero;
+      const outside =
+        storage === "readings"
+          ? { [renamed ? "外の名前" : d.a]: ["外の読み"] }
+          : ["外の値"];
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        ...(renamed ? { name: "外の名前" } : {}),
+        summary: "外の要約",
+        [storage]: JSON.stringify(outside),
+        version: 1,
+      });
+      const read = await holdReload(d.key);
+      if (!hero) fireEvent.click(detail.getByTestId(`${field}-add-button`));
+      const input = detail.getByTestId(`${field}-input`) as HTMLInputElement;
+      act(() => input.focus());
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: "打った値" } });
+      fireEvent(
+        input,
+        Object.assign(createEvent.compositionEnd(input), { data: "打った値" }),
+      );
+      reads.hold = null;
+      await act(async () => read.open());
+      if (!survives) {
+        expect(detail.getByTestId(`${field}-input`)).toBe(input);
+        expect(input.value).toBe("打った値");
+        expect(detail.getByTestId("external-edit-conflict")).toBeTruthy();
+        return;
+      }
+      expect(detail.getByTestId(`${field}-input`)).toBe(input);
+      expect(input.value).toBe("打った値");
+      expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() =>
+        expect(JSON.parse(h.rows.get(d.a)![storage] as string)).toEqual(
+          storage === "readings"
+            ? { [d.a]: ["外の読み", "打った値"] }
+            : ["外の値", "打った値"],
+        ),
+      );
+    },
+  );
+
+  it.each(["name", "aliases"])(
+    "既存の共有の帯では %s の blur が新しい版で確定する",
+    async (field) => {
+      const d = seed();
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        aliases: field === "aliases" ? '["元の別名"]' : "[]",
+        readings: JSON.stringify({ [d.a]: ["もと"] }),
+      });
+      act(() =>
+        useCodexStore.setState({
+          entries: [...h.rows.values()] as unknown as CodexEntry[],
+        }),
+      );
+      const detail = await openDetail(d.a);
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        name: "外の名前",
+        aliases: '["外の別名"]',
+        readings: JSON.stringify({ 外の名前: ["そと"] }),
+        version: 1,
+      });
+      act(() => {
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: d.key,
+          sceneId: d.a,
+          domain: "codex",
+          opType: "codex.update",
+          entityId: d.a,
+        });
+        announcePersistedBinding(d.key, createEditorInstanceId("peer"), {
+          kind: "codex",
+          id: d.a,
+          phaseId: null,
+          loadedVersion: 1,
+        });
+      });
+      if (field === "aliases")
+        fireEvent.click(detail.getByTestId("aliases-add-button"));
+      const input = detail.getByTestId(
+        field === "name" ? "codex-detail-name" : "aliases-input",
+      );
+      act(() => input.focus());
+      fireEvent.change(input, { target: { value: "打った値" } });
+      const reload = detail.getByTestId("external-edit-reload");
+      act(() => reload.focus());
+      await pressReload(detail);
+      await waitFor(() =>
+        expect(detail.queryByTestId("external-edit-conflict")).toBeNull(),
+      );
+      expect(h.saves).toContainEqual({
+        fields: field === "name" ? ["name", "readings"] : ["aliases"],
+        base: 1,
+        ok: true,
+        body: null,
+      });
+      expect(h.rows.get(d.a)![field]).toBe(
+        field === "name" ? "打った値" : '["元の別名","打った値"]',
+      );
+      if (field === "name") {
+        expect(JSON.parse(h.rows.get(d.a)!.readings as string)).toEqual({
+          打った値: ["もと"],
+        });
+      }
+    },
+  );
+
+  const notifyOutside = (key: DocumentKey) => {
+    let result: ReturnType<typeof notifySameRendererDocumentWrite> | undefined;
+    act(() => {
+      result = notifySameRendererDocumentWrite(key, {
+        domain: "codex",
+        opType: "codex.update",
+      });
+    });
+    return result;
+  };
+
+  it.each([
+    { field: "name", inputId: "codex-detail-name" },
+    { field: "readings", inputId: "codex-hero-reading-input" },
+    { field: "aliases", inputId: "aliases-input" },
+  ])(
+    "$field：下書きの帯の「保持」にフォーカスを移してから押すと保存される",
+    async ({ field, inputId }) => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      const typed = "手元の値";
+      const name = detail.getByTestId("codex-detail-name");
+      // 別名の入力だけでは帯が出ないので、先に名前の衝突で帯を出す。
+      const trigger = field === "aliases" ? name : detail.getByTestId(inputId);
+      act(() => trigger.focus());
+      fireEvent.change(trigger, { target: { value: typed } });
+      const outsideName = field === "readings" ? d.a : "外の名前";
+      const outside = {
+        ...h.rows.get(d.a)!,
+        name: outsideName,
+        ...(field === "readings"
+          ? { readings: JSON.stringify({ [d.a]: ["外の読み"] }) }
+          : {}),
+        ...(field === "aliases" ? {} : { aliases: '["外の別名"]' }),
+        version: 1,
+      };
+      h.rows.set(d.a, outside);
+      expect(notifyOutside(d.key)).toBe("reload");
+      const keep = await detail.findByTestId("external-edit-keep");
+      if (field === "aliases") {
+        fireEvent.change(name, { target: { value: d.a } });
+        fireEvent.click(detail.getByTestId("aliases-add-button"));
+        const alias = detail.getByTestId(inputId);
+        act(() => alias.focus());
+        fireEvent.change(alias, { target: { value: typed } });
+      }
+      const input = detail.getByTestId(inputId) as
+        | HTMLInputElement
+        | HTMLTextAreaElement;
+      expect(document.activeElement).toBe(input);
+      expect(input.value).toBe(typed);
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+      expect(h.saves).toEqual([]);
+
+      await act(async () => keep.focus());
+      expect(document.activeElement).toBe(keep);
+      expect(h.saves).toEqual([
+        { fields: [field], base: 0, ok: false, body: null },
+      ]);
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        { documentKey: detailDraftKey(d.key) },
+      ]);
+      await keepMineFrom(detail);
+      await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+
+      expect(h.saves).toContainEqual({
+        fields: [field],
+        base: 1,
+        ok: true,
+        body: null,
+      });
+      const stored = h.rows.get(d.a)!;
+      expect(stored.name).toBe(field === "name" ? typed : outsideName);
+      expect(stored.aliases).toBe(
+        field === "aliases" ? JSON.stringify([typed]) : outside.aliases,
+      );
+      if (field === "aliases") {
+        expect(
+          detail.getByRole("button", { name: `Remove ${typed}` }),
+        ).toBeTruthy();
+      } else {
+        expect(detail.getByTestId(inputId)).toHaveValue(typed);
+      }
+      if (field === "readings") {
+        expect(stored.readings).toBe(JSON.stringify({ [d.a]: [typed] }));
+      }
+    },
+  );
+
+  describe.each([false, true])(
+    "代表読みの下書き（読み直し失敗=%s）",
+    (fail) => {
+      it.each(["変換を取り消す", "打って元に戻す", "打ったまま"])(
+        "%s",
+        async (edit) => {
+          const d = seed();
+          const detail = await openDetail(d.a);
+          const input = detail.getByTestId(
+            "codex-hero-reading-input",
+          ) as HTMLInputElement;
+          const original = input.value;
+          act(() => input.focus());
+          if (edit === "変換を取り消す") {
+            fireEvent.compositionStart(input);
+            fireEvent(
+              input,
+              Object.assign(createEvent.compositionEnd(input), { data: "" }),
+            );
+          } else {
+            fireEvent.change(input, { target: { value: "手元の読み" } });
+            if (edit === "打って元に戻す")
+              fireEvent.change(input, { target: { value: original } });
+          }
+          h.rows.set(d.a, {
+            ...h.rows.get(d.a)!,
+            readings: JSON.stringify({ [d.a]: ["外の読み"] }),
+            version: 1,
+          });
+          const read = await holdReload(d.key, () =>
+            expect(notifyOutside(d.key)).toBe("reload"),
+          );
+          reads.fail = fail;
+          reads.hold = null;
+          await act(async () => read.open());
+          if (edit === "打ったまま") {
+            expect(input.value).toBe("手元の読み");
+            expect(detail.getByTestId("external-edit-conflict")).toBeTruthy();
+          } else {
+            expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+            expect(input.value).toBe(fail ? original : "外の読み");
+          }
+          if (fail) expect(h.toasts.length).toBeGreaterThan(0);
+          expect(document.activeElement).toBe(input);
+          expect(h.saves).toEqual([]);
+        },
+      );
+    },
+  );
+
+  it("名前が外で変わらなければ入力を保ち、他の欄だけ読み直す", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+    const read = await holdReload(d.key);
+    const name = detail.getByTestId("codex-detail-name") as HTMLTextAreaElement;
+    act(() => name.focus());
+    fireEvent.change(name, { target: { value: "手元の名前" } });
+    reads.hold = null;
+    await act(async () => read.open());
+    expect(name.value).toBe("手元の名前");
+    expect(summaryOf(detail)).toBe("外の要約");
+    expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+  });
+
+  it("名前を元に戻してフォーカスを残しても、外の名前が帯なしで当たる", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    const name = detail.getByTestId("codex-detail-name") as HTMLTextAreaElement;
+    act(() => name.focus());
+    fireEvent.change(name, { target: { value: "手元の名前" } });
+    fireEvent.change(name, { target: { value: d.a } });
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, name: "外の名前", version: 1 });
+    expect(notifyOutside(d.key)).toBe("reload");
+    await waitFor(() => expect(name.value).toBe("外の名前"));
+    expect(document.activeElement).toBe(name);
+    expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(h.saves).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "名前の衝突中も次の外書き込みで名前は残る（共有の帯=%s）",
+    async (shared) => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        name: "外の名前",
+        aliases: '["外の別名"]',
+        version: 1,
+      });
+      const first = await holdReload(d.key);
+      const name = detail.getByTestId(
+        "codex-detail-name",
+      ) as HTMLTextAreaElement;
+      act(() => name.focus());
+      fireEvent.change(name, { target: { value: "手元の名前" } });
+      act(() =>
+        announcePersistedBinding(d.key, createEditorInstanceId("peer"), {
+          kind: "codex",
+          id: d.a,
+          phaseId: null,
+          loadedVersion: 1,
+        }),
+      );
+      reads.hold = null;
+      await act(async () => first.open());
+      expect(detail.getByTestId("external-edit-conflict")).toBeTruthy();
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        name: "次の外の名前",
+        version: 2,
+      });
+      if (shared) {
+        act(() =>
+          useExternalWriteStore.getState().pushConflict({
+            documentKey: d.key,
+            sceneId: d.a,
+            domain: "codex",
+            opType: "codex.update",
+            entityId: d.a,
+          }),
+        );
+      } else {
+        const second = await holdReload(d.key, () =>
+          expect(notifyOutside(d.key)).toBe("reload"),
+        );
+        reads.hold = null;
+        await act(async () => second.open());
+        expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+          { documentKey: detailDraftKey(d.key) },
+        ]);
+      }
+      expect(name.value).toBe("手元の名前");
+      const reload = detail.getByTestId("external-edit-reload");
+      act(() => reload.focus());
+      expect(document.activeElement).toBe(reload);
+      await pressReload(detail);
+      await waitFor(() => expect(name.value).toBe("次の外の名前"));
+      expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+      expect(h.rows.get(d.a)!.name).toBe("次の外の名前");
+      expect(h.saves.filter(({ ok }) => ok)).toEqual([]);
+    },
+  );
+
+  it("外部書き込み後、帯へフォーカスを移すと古い版での別名確定が拒まれる", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    h.rows.set(d.a, {
+      ...h.rows.get(d.a)!,
+      aliases: '["外の別名"]',
+      summary: "外の要約",
+      version: 1,
+    });
+    const read = await holdReload(d.key);
+    changeSummary(detail, "手元の要約");
+    fireEvent.click(detail.getByTestId("aliases-add-button"));
+    const alias = detail.getByTestId("aliases-input");
+    act(() => alias.focus());
+    fireEvent.change(alias, { target: { value: "手元の別名" } });
+    reads.hold = null;
+    await act(async () => read.open());
+    const reload = detail.getByTestId("external-edit-reload");
+    act(() => reload.focus());
+    expect(document.activeElement).toBe(reload);
+    await pressReload(detail);
+    await waitFor(() => expect(summaryOf(detail)).toBe("外の要約"));
+    expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(h.rows.get(d.a)!.aliases).toBe('["外の別名"]');
+    expect(h.saves).toEqual([
+      { fields: ["aliases"], base: 0, ok: false, body: null },
+    ]);
+  });
+
+  it.each(["summary", "content", "notes"])(
+    "下書きの帯が出た %s は次の外書き込みも衝突になる",
+    async (field) => {
+      const d = seed();
+      const detail =
+        field === "notes"
+          ? render(<CodexHost id={d.a} tab="research" />)
+          : await openDetail(d.a);
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        [field]: field === "summary" ? "外の値" : pmDoc("外の値"),
+        version: 1,
+      });
+      const read = await holdReload(d.key);
+      if (field === "summary") changeSummary(detail, "手元の要約");
+      else await type(bodyEditor(detail), "[D]");
+      reads.hold = null;
+      await act(async () => read.open());
+      expect(detail.getByTestId("external-edit-conflict")).toBeTruthy();
+      expect(useEditorSessionStore.getState().isDocumentDirty(d.key)).toBe(
+        true,
+      );
+      const shown =
+        field === "summary"
+          ? summaryOf(detail)
+          : bodyEditor(detail).state.doc.textContent;
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        [field]: field === "summary" ? "次の外の値" : pmDoc("次の外の値"),
+        version: 2,
+      });
+      expect(notifyOutside(d.key)).toBe("conflict");
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        { documentKey: detailDraftKey(d.key) },
+        { documentKey: d.key },
+      ]);
+      expect(
+        field === "summary"
+          ? summaryOf(detail)
+          : bodyEditor(detail).state.doc.textContent,
+      ).toBe(shown);
+    },
+  );
+
+  it("読み直し中に始めた変換を取り消すと、外の要約が帯なしで当たる", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+    const read = await holdReload(d.key);
+    const editor = bodyEditor(detail).view.dom;
+    fireEvent.compositionStart(editor);
+    fireEvent(
+      editor,
+      Object.assign(createEvent.compositionEnd(editor), { data: "" }),
+    );
+    reads.hold = null;
+    await act(async () => read.open());
+    expect(summaryOf(detail)).toBe("外の要約");
+    expect(useEditorSessionStore.getState().isDocumentDirty(d.key)).toBe(false);
+    expect(bodyEditor(detail).state.doc.textContent).toBe("start.");
+    expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+    expect(h.saves).toEqual([]);
+  });
+
+  it("応答後に変換を取り消し、空の下書きを保持しても外の値を上書きしない", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    const outside = {
+      ...h.rows.get(d.a)!,
+      summary: "外の要約",
+      content: pmDoc("外の本文"),
+      notes: "外のメモ",
+      version: 1,
+    };
+    h.rows.set(d.a, outside);
+    const read = await holdReload(d.key);
+    const editor = bodyEditor(detail).view.dom;
+    fireEvent.compositionStart(editor);
+    reads.hold = null;
+    await act(async () => read.open());
+    fireEvent(
+      editor,
+      Object.assign(createEvent.compositionEnd(editor), { data: "" }),
+    );
+    expect(summaryOf(detail)).toBe("");
+    expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+      { documentKey: detailDraftKey(d.key) },
+    ]);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+    expect(h.saves).toEqual([]);
+
+    await keepMineFrom(detail);
+    await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+    expect.soft(h.saves).toEqual([]);
+    expect.soft(h.rows.get(d.a)).toEqual(outside);
+    expect.soft(summaryOf(detail)).toBe("外の要約");
+
+    changeSummary(detail, summaryOf(detail) + "＋打鍵");
+    await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+    expect(h.rows.get(d.a)).toEqual({
+      ...outside,
+      summary: "外の要約＋打鍵",
+      version: 2,
+    });
+    expect(h.saves).toMatchObject([{ fields: ["summary"], base: 1, ok: true }]);
+  });
+
+  it("HEAD 比較：要約を打ってから外で書き、閉じて全保存すると版で拒否し復元できる", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    changeSummary(detail, "手元の要約");
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+    detail.unmount();
+    await act(async () => {
+      await expect(
+        flushAllAutoSaves({ preexistingDraft: true }),
+      ).rejects.toThrow();
+    });
+    expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    expect(h.saves).toContainEqual({
+      fields: ["summary"],
+      base: 0,
+      ok: false,
+      body: null,
+    });
+    const again = await openDetail(d.a);
+    await waitFor(() => expect(summaryOf(again)).toBe("手元の要約"));
+  });
+
+  it.each(["入力なし", "読み直し前の下書き", "読み直し中の入力"])(
+    "寿命：%sで閉じても、保存と下書きの復旧ができる",
+    async (edit) => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      if (edit === "読み直し前の下書き") changeSummary(detail, "手元の要約");
+      h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+      const read = await holdReload(d.key);
+      reads.hold = null;
+      try {
+        if (edit === "読み直し中の入力") changeSummary(detail, "手元の要約");
+        detail.unmount();
+        expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+        if (edit === "入力なし") {
+          await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+          expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+          expect(h.saves).toEqual([]);
+          return;
+        }
+        await act(async () => {
+          await expect(
+            flushAllAutoSaves({ preexistingDraft: true }),
+          ).rejects.toThrow();
+        });
+        expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+        const saves = edit === "読み直し中の入力";
+        if (saves) {
+          expect(h.saves).toContainEqual({
+            fields: ["summary"],
+            base: 0,
+            ok: false,
+            body: null,
+          });
+        } else expect(h.saves).toEqual([]);
+
+        const again = await openDetail(d.a);
+        await waitFor(() => expect(summaryOf(again)).toBe("手元の要約"));
+        await again.findByTestId("external-edit-conflict");
+        const attempts = h.saves.length;
+        await pressReload(again);
+        await waitFor(() => expect(summaryOf(again)).toBe("外の要約"));
+        expect(again.queryByTestId("external-edit-conflict")).toBeNull();
+        await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+        expect(h.saves).toHaveLength(attempts);
+      } finally {
+        reads.hold = null;
+        reads.onHold = null;
+        await act(async () => read.open());
+      }
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    },
+  );
+
+  it.each([false, true])(
+    "寿命：読み直しを待たず、別の項目を保存できる（再利用=%s）",
+    async (reuse) => {
+      const d = seed();
+      const detail = render(<CodexHost id={d.a} reuse={reuse} />);
+      await waitDetail(detail, "start.", true);
+      h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "外の要約", version: 1 });
+      const read = await holdReload(d.key);
+      try {
+        detail.rerender(<CodexHost id={d.b} reuse={reuse} />);
+        reads.hold = null;
+        changeSummary(detail, "次の項目の要約");
+        await act(async () => flushAllAutoSaves({ preexistingDraft: true }));
+      } finally {
+        reads.hold = null;
+        reads.onHold = null;
+        await act(async () => read.open());
+      }
+      expect(summaryOf(detail)).toBe("次の項目の要約");
+      expect(h.rows.get(d.b)!.summary).toBe("次の項目の要約");
+      expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    },
+  );
+
+  it("寿命：2 回目の読みが終わる前に打つと、どちらの応答でも下書きが残る", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "1 回目", version: 1 });
+    const first = await holdReload(d.key);
+    h.rows.set(d.a, { ...h.rows.get(d.a)!, summary: "2 回目", version: 2 });
+    const second = await holdReload(d.key);
+    try {
+      reads.hold = null;
+      changeSummary(detail, "2 回目の読みの途中の要約");
+      await act(async () => second.open());
+      expect(detail.getByTestId("external-edit-conflict")).toBeTruthy();
+    } finally {
+      reads.hold = null;
+      reads.onHold = null;
+      await act(async () => {
+        first.open();
+        second.open();
+      });
+    }
+    expect(summaryOf(detail)).toBe("2 回目の読みの途中の要約");
+    expect(h.rows.get(d.a)!.summary).toBe("2 回目");
+    await pressReload(detail);
+    await waitFor(() => expect(summaryOf(detail)).toBe("2 回目"));
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+  });
+
+  it.each([
+    { scenario: "自動再読み込み中の要約", edit: "summary" },
+    { scenario: "自動再読み込み中の変換開始", edit: "composition" },
+    {
+      scenario: "自動再読み込み中に開始して確定した変換",
+      edit: "compositionEnded",
+    },
+    {
+      scenario: "自動再読み込み前から続き、読みの途中で確定した変換",
+      edit: "compositionAlreadyActive",
+    },
+    {
+      scenario: "自動再読み込み中に入力なし（中央のライブ同期のみ）",
+      edit: "none",
+    },
+    { scenario: "帯からの再読み込み中の未確定の名前", edit: "name" },
+  ])(
+    "$scenario",
+    async ({ edit }) => {
+      const d = seed();
+      const detail = await openDetail(d.a);
+      const name = detail.getByTestId(
+        "codex-detail-name",
+      ) as HTMLTextAreaElement;
+      const editor = bodyEditor(detail).view.dom;
+      const read = gate();
+      let readStarted = false;
+      h.rows.set(d.a, {
+        ...h.rows.get(d.a)!,
+        name: "外の名前",
+        summary: "外の要約",
+        version: 1,
+      });
+      const draftKey = detailDraftKey(d.key);
+
+      if (edit === "compositionAlreadyActive") {
+        fireEvent.compositionStart(editor);
+      }
+      reads.hold = read.promise;
+      reads.onHold = () => {
+        readStarted = true;
+      };
+      try {
+        if (edit === "name") {
+          act(() => {
+            useExternalWriteStore.getState().pushConflict({
+              documentKey: draftKey,
+              sceneId: d.a,
+              domain: "codex",
+              opType: "codex.update",
+              entityId: d.a,
+            });
+          });
+          await pressReload(detail);
+        } else {
+          act(() => useExternalWriteStore.getState().bumpReloadNonce(d.key));
+        }
+        await waitFor(() => expect(readStarted).toBe(true));
+
+        if (edit === "summary") {
+          changeSummary(detail, "読込中の要約");
+          act(() => {
+            announcePersistedBinding(d.key, createEditorInstanceId("peer"), {
+              kind: "codex",
+              id: d.a,
+              phaseId: null,
+              loadedVersion: 1,
+            });
+          });
+          await sleep(1_200);
+        }
+        if (edit === "name") {
+          fireEvent.change(name, { target: { value: "読込中の名前" } });
+        }
+        if (edit === "composition" || edit === "compositionEnded") {
+          fireEvent.compositionStart(editor);
+        }
+        if (
+          edit === "compositionEnded" ||
+          edit === "compositionAlreadyActive"
+        ) {
+          // happy-dom のイベント生成では data が落ちる。
+          fireEvent(
+            editor,
+            Object.assign(createEvent.compositionEnd(editor), { data: "確定" }),
+          );
+        }
+        if (edit === "none") {
+          act(() => {
+            useSceneContentStore
+              .getState()
+              .setLiveContent(d.key, JSON.parse(pmDoc("中央の本文")), 0);
+          });
+          await waitFor(() =>
+            expect(bodyEditor(detail).state.doc.textContent).toBe("中央の本文"),
+          );
+        }
+      } finally {
+        reads.hold = null;
+        reads.onHold = null;
+        await act(async () => read.open());
+      }
+
+      expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+      expect(h.saves).toEqual([]);
+      if (edit === "none") {
+        expect(summaryOf(detail)).toBe("外の要約");
+        expect(detail.queryByTestId("external-edit-conflict")).toBeNull();
+        return;
+      }
+      expect(summaryOf(detail)).toBe(edit === "summary" ? "読込中の要約" : "");
+      expect(name.value).toBe(edit === "name" ? "読込中の名前" : d.a);
+      if (edit === "summary")
+        expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+      expect(detail.queryByTestId("external-edit-conflict")).not.toBeNull();
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        { documentKey: draftKey },
+      ]);
+    },
+    10_000,
+  );
 
   it("読みに失敗しても下書きは残り、欄を開き直すと戻る", async () => {
     const d = seed();

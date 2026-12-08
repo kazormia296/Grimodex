@@ -88,7 +88,11 @@ export function ReadingsField({
           const current = readings[surface] ?? [];
           const derived = deriveReading(surface);
           return (
-            <div key={surface} className="space-y-0.5">
+            <div
+              key={surface}
+              data-reading-surface={surface}
+              className="space-y-0.5"
+            >
               <AliasesField
                 label={surface}
                 aliases={current}
