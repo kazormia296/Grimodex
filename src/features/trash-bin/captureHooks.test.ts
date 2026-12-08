@@ -464,13 +464,27 @@ describe("ゴミ箱の記録に付箋を残す", () => {
     expect(payloadOf().stickies).toStrictEqual([kept, kept]);
   });
 
-  it("codex: phase の付箋は残さない（付箋の復元は base だけが対象）", () => {
+  it("codex: base の付箋は直下に、段階の付箋はその段階の中に残す", () => {
+    const phase = (id: string) => ({
+      id,
+      entryId: "cx-1",
+      anchorNodeId: null,
+      label: id,
+      summaryOverride: null,
+      contentOverride: null,
+      contextModeOverride: null,
+      createdAt: "2026-01-01",
+      updatedAt: "2026-01-01",
+      version: 0,
+      detailOverrides: [],
+    });
     captureCodexDeletion({
       projectId: "p",
       entry: makeCodex(),
       categoryLabel: null,
       iconName: null,
       tempId: "tmp-c",
+      phases: [phase("phase-1"), phase("phase-2")],
       stickies: [
         sticky({
           documentKey: { kind: "codex", id: "cx-1", phaseId: "phase-1" },
@@ -482,6 +496,10 @@ describe("ゴミ箱の記録に付箋を残す", () => {
       ],
     });
     expect(payloadOf().stickies).toStrictEqual([{ ...kept, zIndex: 9 }]);
+    expect(payloadOf().phases).toStrictEqual([
+      { ...phase("phase-1"), stickies: [kept] },
+      phase("phase-2"),
+    ]);
   });
 
   it("snippet: 付箋を残す", () => {
