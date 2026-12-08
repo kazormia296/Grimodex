@@ -37,6 +37,10 @@ export type ReplayEvent = Pick<
   "domain" | "opType" | "payload" | "sequence"
 >;
 
+export type ReplayOperation =
+  | ReplayEvent
+  | { sequence: number; replacementDoc: ProseMirrorNode };
+
 /**
  * Incremental replay cursor over a coherent (single-entity, sequence-ascending)
  * slice of editor body events. Maintains a running doc so advancing by a delta
@@ -56,7 +60,7 @@ export interface ReplayCursor {
   readonly atSequence: number | null;
   /** Latest changed position in the reconstructed document (null before edit). */
   readonly focusPos: number | null;
-  /** Set once an event fails to apply; halts further advancement. */
+  /** First failure, unless the caller keeps the frozen document renderable. */
   readonly failure: ReplayFailure | null;
   /**
    * Advance through every event with `sequence <= targetSequence`, applying
@@ -74,7 +78,8 @@ export interface ReplayCursor {
 export function createReplayCursor(
   schema: Schema,
   initialDoc: ProseMirrorNode,
-  events: readonly ReplayEvent[],
+  events: readonly ReplayOperation[],
+  { keepLastDocOnFailure = false, hasInitialSnapshot = false } = {},
 ): ReplayCursor {
   let doc = initialDoc;
   let applied = 0;
@@ -82,6 +87,7 @@ export function createReplayCursor(
   let atSequence: number | null = null;
   let focusPos: number | null = null;
   let failure: ReplayFailure | null = null;
+  let hasSnapshot = hasInitialSnapshot;
 
   // Apply one event's steps onto `doc`. Returns false (and sets `failure`) on
   // the first unrecoverable error; steps that succeeded before it stay applied.
@@ -157,7 +163,13 @@ export function createReplayCursor(
     const ev = events[index];
     index += 1;
     atSequence = ev.sequence;
-    processEvent(ev);
+    if ("replacementDoc" in ev) {
+      doc = ev.replacementDoc;
+      focusPos = null;
+      hasSnapshot = true;
+    } else {
+      processEvent(ev);
+    }
     return failure === null;
   }
 
@@ -175,7 +187,10 @@ export function createReplayCursor(
       return focusPos;
     },
     get failure() {
-      return failure;
+      // With no recovered body, let the compositor keep its previous target.
+      return keepLastDocOnFailure && (hasSnapshot || applied > 0)
+        ? null
+        : failure;
     },
     applyUntil(targetSequence: number) {
       while (

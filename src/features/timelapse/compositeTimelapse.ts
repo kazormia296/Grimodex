@@ -8,12 +8,13 @@ import type { ChangeEvent } from "@/db/schema";
 import { loadProjectChangeEvents } from "./queryEvents";
 import {
   createReplayCursor,
+  replayEditorSteps,
   type ReplayCursor,
-  type ReplayEvent,
+  type ReplayOperation,
 } from "./replayEngine";
 import { buildFrameSchedule } from "./frameProducer";
-import { buildReplayStart } from "./replayStart";
-import { loadLatestSnapshot } from "./snapshots";
+import { buildReplayStart, decodeReplaySnapshotPayload } from "./replayStart";
+import { readReplaySnapshots } from "./snapshots";
 import {
   collectOpenPanels,
   entityKeyForEvent,
@@ -110,55 +111,79 @@ function hasExportableContent(
   return hasSceneBody || hasChrome;
 }
 
+async function buildBodyCursor(
+  schema: Schema,
+  events: ChangeEvent[],
+  snapshotQuery: Parameters<typeof readReplaySnapshots>[0],
+): Promise<ReplayCursor> {
+  const emptyDoc = buildReplayStart(schema, [], null).initialDoc;
+  let initialSnapshot: typeof emptyDoc | undefined;
+  let doc = emptyDoc;
+  let end = 0;
+  const replay: ReplayOperation[] = [];
+  for await (const snapshot of readReplaySnapshots(snapshotQuery)) {
+    let saved;
+    try {
+      saved = decodeReplaySnapshotPayload(schema, snapshot.payload);
+    } catch {
+      continue;
+    }
+    const anchor = snapshot.anchorSequence;
+    if (anchor < events[0].sequence) {
+      initialSnapshot = doc = saved;
+      continue;
+    }
+
+    // Only commit the interval to the video once its end matches the saved body.
+    const start = end;
+    while (end < events.length && events[end].sequence <= anchor) end += 1;
+    const interval = events.slice(start, end);
+    const checked = replayEditorSteps(schema, doc, interval);
+    if (checked.failedAt === undefined && checked.doc.eq(saved)) {
+      for (const event of interval) replay.push(event);
+    } else {
+      replay.push({ sequence: anchor, replacementDoc: saved });
+    }
+    doc = saved;
+  }
+
+  for (; end < events.length; end += 1) replay.push(events[end]);
+  return createReplayCursor(schema, initialSnapshot ?? emptyDoc, replay, {
+    keepLastDocOnFailure: true,
+    hasInitialSnapshot: initialSnapshot !== undefined,
+  });
+}
+
 async function buildCursors(
   schema: Schema,
   projectId: string,
-  docStepEvents: ReplayEvent[],
+  docStepEvents: ChangeEvent[],
 ): Promise<Map<RenderTargetKey, ReplayCursor>> {
-  const byKey = new Map<RenderTargetKey, ReplayEvent[]>();
+  const byKey = new Map<RenderTargetKey, ChangeEvent[]>();
   for (const ev of docStepEvents) {
-    const key = renderKeyFromDocStep(ev as ChangeEvent);
+    const key = renderKeyFromDocStep(ev);
     if (!key) continue;
     const list = byKey.get(key) ?? [];
     list.push(ev);
     byKey.set(key, list);
   }
 
-  // Load the baseline under the SAME domain the doc.step carries: scene bodies
-  // are recorded as domain "editor", codex/snippet under their own domain. A
-  // codex/snippet entity with pre-existing body needs its baseline too, else
-  // the first recorded step's position exceeds the empty seed doc and replay
-  // halts. No baseline (null) → seed from empty, unchanged from before.
-  // Snapshot loads are independent per entity — fire them in parallel instead
-  // of one DB roundtrip at a time.
-  const entries = [...byKey.entries()];
-  const snapshots = await Promise.all(
-    entries.map(([key]) => {
-      // id 自体が `:` を含むことがある（ゴミ箱から戻した物は
-      // `restored-<種類>:<記録の id>`）ので、最初の `:` だけで分ける。
+  const cursors = await Promise.all(
+    [...byKey].map(async ([key, events]) => {
+      // Restored entity IDs can themselves contain a colon.
       const separator = key.indexOf(":");
       const kind = key.slice(0, separator);
       const entityId = key.slice(separator + 1);
       const domain = kind === "scene" ? "editor" : kind;
-      return loadLatestSnapshot({ projectId, domain, entityId });
+      const cursor = await buildBodyCursor(schema, events, {
+        projectId,
+        domain,
+        entityId,
+      });
+      return [key, cursor] as const;
     }),
   );
-
-  const cursors = new Map<RenderTargetKey, ReplayCursor>();
-  entries.forEach(([key, evs], i) => {
-    const start = (() => {
-      try {
-        return buildReplayStart(schema, evs, snapshots[i]);
-      } catch {
-        return buildReplayStart(schema, evs, null);
-      }
-    })();
-    cursors.set(
-      key,
-      createReplayCursor(schema, start.initialDoc, start.replayEvents),
-    );
-  });
-  return cursors;
+  return new Map(cursors);
 }
 
 /**
