@@ -1042,7 +1042,7 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     ).toEqual([]);
   });
 
-  it("(4) a Redo then a second Undo brings back the recorded nodes, not one added after the first Undo", async () => {
+  it("(4) a Redo is refused while a node added after the Undo is inside, and nothing is deleted", async () => {
     const w = await workspace();
     const api = await treeApi();
     const chapter = await makeChapter(w, "undo-ch3");
@@ -1054,13 +1054,36 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     }
     // Added to the nested folder after the Undo: the delete's record has no such id.
     await makeScene(w, "undo-ch3-late", "undo-ch3-inner");
-    const late = await captureBefore(w, "undo-ch3-late");
+    const nodes = () =>
+      w.rows(
+        "SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch3-%' ORDER BY id",
+      );
+    const before = await nodes();
 
-    await api.deleteNode("undo-ch3-folder", w.projectId, {
+    await expect(
+      api.deleteNode("undo-ch3-folder", w.projectId, {
+        writeContext: api.historyWriteContext("redo", receipt),
+      }),
+    ).rejects.toThrow(/TREE_DELETE_REDO_CONTENT_ADDED/);
+    expect(await nodes()).toEqual(before);
+  });
+
+  it("(4) a Redo then a second Undo brings back the recorded nodes", async () => {
+    const w = await workspace();
+    const api = await treeApi();
+    const chapter = await makeChapter(w, "undo-ch5");
+    const captured = new Map<string, Omit<Deleted, "receipt">>();
+    for (const [id] of chapter) captured.set(id, await captureBefore(w, id));
+    const receipt = await api.deleteNode("undo-ch5-folder", w.projectId);
+    for (const [id] of chapter) {
+      await undoLikeTheStore(w, id, { ...captured.get(id)!, receipt });
+    }
+
+    await api.deleteNode("undo-ch5-folder", w.projectId, {
       writeContext: api.historyWriteContext("redo", receipt),
     });
     expect(
-      await w.rows("SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch3-%'"),
+      await w.rows("SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch5-%'"),
     ).toEqual([]);
 
     for (const [id] of chapter) {
@@ -1071,12 +1094,6 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
         withoutToken(captured.get(id)!.before),
       );
     }
-    await expect(
-      undoLikeTheStore(w, "undo-ch3-late", { ...late, receipt }),
-    ).rejects.toThrow(/replay target|Undo Journal/);
-    expect(
-      await w.rows("SELECT id FROM tree_nodes WHERE id = 'undo-ch3-late'"),
-    ).toEqual([]);
   });
 
   it("(4) another delete's journal does not bring back a node it did not record", async () => {

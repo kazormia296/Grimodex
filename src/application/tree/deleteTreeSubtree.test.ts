@@ -1,4 +1,6 @@
+import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
+import i18next from "@/lib/i18n";
 import { debugLog } from "@/lib/debugLog";
 import {
   deleteTreeSubtree,
@@ -7,6 +9,8 @@ import {
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { TreeNodeRestoreSnapshot } from "@/features/tree/api";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
+
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 
 function node(
   id: string,
@@ -50,6 +54,8 @@ function ports(nodes: TreeNodeData[]): DeleteTreeSubtreePorts & {
     getActiveSceneId: () => state.active,
     loadSceneContent: vi.fn().mockResolvedValue("content"),
     deletePersisted: vi.fn().mockResolvedValue(undefined),
+    flushPendingAutoSaves: vi.fn().mockResolvedValue(undefined),
+    hasPendingOrFailedAutoSave: vi.fn().mockReturnValue(false),
     restorePersisted: vi.fn().mockResolvedValue(undefined),
     applyNodes: (next, active) => {
       state.nodes = next;
@@ -114,6 +120,66 @@ describe("deleteTreeSubtree", () => {
 
     expect(testPorts.history).toHaveLength(0);
     expect(testPorts.notifyDeleteFailure).toHaveBeenCalledOnce();
+  });
+});
+
+describe("deleteTreeSubtree redo after content was added", () => {
+  async function undone() {
+    const testPorts = ports([
+      node("folder", null, "folder"),
+      node("scene", "folder"),
+    ]);
+    await deleteTreeSubtree("folder", testPorts);
+    await testPorts.history[0]!.undo();
+    vi.mocked(testPorts.deletePersisted).mockClear();
+    vi.mocked(testPorts.closeTabs).mockClear();
+    vi.mocked(toast.error).mockClear();
+    return testPorts;
+  }
+
+  async function expectRefused(testPorts: Awaited<ReturnType<typeof undone>>) {
+    await expect(testPorts.history[0]!.redo()).rejects.toMatchObject({
+      historyNoticeHandled: true,
+      message: expect.stringContaining("version conflict"),
+    });
+    expect(vi.mocked(toast.error).mock.calls).toEqual([
+      [i18next.t("tree.undo.folderRedoContentAdded")],
+    ]);
+    expect(testPorts.current.map((entry) => entry.id)).toEqual([
+      "folder",
+      "scene",
+    ]);
+    expect(testPorts.closeTabs).not.toHaveBeenCalled();
+  }
+
+  it("says so when the database refuses the deletion", async () => {
+    const testPorts = await undone();
+    vi.mocked(testPorts.deletePersisted).mockRejectedValueOnce(
+      new Error("TREE_DELETE_REDO_CONTENT_ADDED: version conflict: child node"),
+    );
+
+    await expectRefused(testPorts);
+  });
+
+  it("does not delete while a node still has unsaved editor content", async () => {
+    const testPorts = await undone();
+    vi.mocked(testPorts.hasPendingOrFailedAutoSave).mockImplementation(
+      (id) => id === "scene",
+    );
+
+    await expectRefused(testPorts);
+    expect(testPorts.flushPendingAutoSaves).toHaveBeenCalledWith("scene");
+    expect(testPorts.deletePersisted).not.toHaveBeenCalled();
+  });
+
+  it("deletes again when nothing was added", async () => {
+    const testPorts = await undone();
+
+    await testPorts.history[0]!.redo();
+
+    expect(testPorts.deletePersisted).toHaveBeenCalledWith("folder");
+    expect(testPorts.current).toEqual([]);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });
 

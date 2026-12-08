@@ -1,7 +1,19 @@
+import i18next from "@/lib/i18n";
+import { toast } from "sonner";
 import type { HistoryCommand } from "@/store/globalHistoryStore";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { TreeNodeRestoreSnapshot } from "@/features/tree/api";
-import { debugLog } from "@/lib/debugLog";
+import { debugLog, rootCause } from "@/lib/debugLog";
+
+const REDO_CONTENT_ADDED = "TREE_DELETE_REDO_CONTENT_ADDED:";
+
+function refuseRedoForAddedContent(
+  nodeType: TreeNodeData["nodeType"],
+  message: string,
+): Error {
+  toast.error(i18next.t(`tree.undo.${nodeType}RedoContentAdded`));
+  return Object.assign(new Error(message), { historyNoticeHandled: true });
+}
 
 interface TrashCapture {
   projectId: string;
@@ -28,6 +40,8 @@ export interface DeleteTreeSubtreePorts {
    */
   loadRestoreSnapshot?(id: string): Promise<TreeNodeRestoreSnapshot | null>;
   deletePersisted(id: string): Promise<void>;
+  flushPendingAutoSaves(id: string): Promise<void>;
+  hasPendingOrFailedAutoSave(id: string): boolean;
   /**
    * Re-create one node. Returns the fields the database set on the re-created
    * row that the store must take over (OCC token, and references that no longer
@@ -351,6 +365,25 @@ async function deleteTreeSubtreeWithAuthority(
           targetIds,
           id,
         );
+        const rootType =
+          deletedNodes.find((node) => node.id === id)?.nodeType ?? "folder";
+        const refusePendingContent = () =>
+          refuseRedoForAddedContent(
+            rootType,
+            `${REDO_CONTENT_ADDED} version conflict: pending editor content`,
+          );
+        // Text still in an editor would be neither in the row read below nor
+        // in what the next Undo puts back.
+        for (const nodeId of currentIds) {
+          try {
+            await ports.flushPendingAutoSaves(nodeId);
+          } catch {
+            throw refusePendingContent();
+          }
+          if (ports.hasPendingOrFailedAutoSave(nodeId)) {
+            throw refusePendingContent();
+          }
+        }
         await captureSnapshots(refreshed, true);
         // What a later Undo gives back to the Trash is the body as of now.
         for (const node of refreshed) {
@@ -362,7 +395,15 @@ async function deleteTreeSubtreeWithAuthority(
             content: contentSnapshots[node.id] ?? capture.content,
           });
         }
-        await ports.deletePersisted(id);
+        try {
+          await ports.deletePersisted(id);
+        } catch (error) {
+          const message = rootCause(error);
+          if (message.includes(REDO_CONTENT_ADDED)) {
+            throw refuseRedoForAddedContent(rootType, message);
+          }
+          throw error;
+        }
         restoredIds.clear();
         restoredFields.clear();
         if (refreshed.length > 0) undoNodes = refreshed;
