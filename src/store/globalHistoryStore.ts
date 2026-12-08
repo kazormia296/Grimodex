@@ -178,7 +178,8 @@ const clearedByFailure = new WeakMap<object, string>();
 
 function markHistoryCleared(error: unknown, cmd: HistoryCommand): void {
   if (typeof error === "object" && error !== null) {
-    clearedByFailure.set(error, cmd.label.trim());
+    // 名前の扱いで失敗して、元の error を別の error にしない。
+    clearedByFailure.set(error, String(cmd.label ?? "").trim());
   }
 }
 

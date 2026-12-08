@@ -120,6 +120,13 @@ describe("取り消しの失敗で履歴が全部消えた時の知らせ", () =
     expect(history().past).toHaveLength(1);
   });
 
+  it("名前の無い段でも、元の失敗をそのまま投げる", async () => {
+    push(undefined as unknown as string, "restore is missing");
+
+    await expect(history().undo()).rejects.toThrow("restore is missing");
+    expect(history().past).toEqual([]);
+  });
+
   it("版の衝突で段が外れるだけの時は、全部消えた文を出さない", async () => {
     push("前の操作");
     push("改題", "version conflict");
