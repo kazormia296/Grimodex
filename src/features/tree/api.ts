@@ -35,6 +35,7 @@ import {
   runTimelapseMutation,
   type TimelapseDocumentIdentity,
 } from "@/features/timelapse/bodyWriteMode";
+import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 import type {
   TimelapseCoverageProof,
   TimelapseDocumentRef,
@@ -629,6 +630,8 @@ export async function createNode(
     timelapseDocumentIdentity?: TimelapseDocumentIdentity;
     /** Only the Undo of a delete passes this (DR-UND-1). */
     restoreState?: TreeNodeRestoreState;
+    /** Only the scan import passes this (see `runScanStagingMutation`). */
+    scanStagingImport?: boolean;
   } = {},
 ): Promise<TreeNodeWriteResult> {
   const writeContext = options.writeContext ?? createCanonicalWriteContext();
@@ -644,12 +647,17 @@ export async function createNode(
             title: data.title,
           },
           restoreState: options.restoreState,
+          requireScanStaging: options.scanStagingImport || undefined,
         }).filter(([, value]) => value !== undefined),
       ),
     });
     commitHistoryWriteContext(writeContext);
     return hideTreeWriteReceipt(result);
   };
+  // A staging project has no open editor or history to fence.
+  if (options.scanStagingImport) {
+    return runScanStagingMutation(data.projectId, write);
+  }
   if (!Object.prototype.hasOwnProperty.call(data, "content")) {
     return runTimelapseMutation(data.projectId, write);
   }

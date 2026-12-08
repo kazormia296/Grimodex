@@ -967,6 +967,16 @@ fn phase_create(
     if let Some(anchor_id) = anchor.as_deref() {
         ensure_scene_in_project(conn, anchor_id, &payload.project_id)?;
     }
+    if payload.fields.get("requireScanStaging") == Some(&Value::Bool(true)) {
+        crate::scan_staging_authority::require_scan_staging(
+            conn,
+            &payload.project_id,
+            &[
+                ("codex_entries", Some(entry_id.as_str())),
+                ("tree_nodes", anchor.as_deref()),
+            ],
+        )?;
+    }
     let label = optional_string(&payload.fields, "label")?.unwrap_or_default();
     let now = optional_string(&payload.fields, "createdAt")?
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
@@ -1613,6 +1623,12 @@ pub fn renderer_codex_mutate_impl(
             "restore-or-migration",
         ],
     )?;
+    // Only `phase_create` verifies the marker, so no other operation may ask.
+    match payload.fields.get("requireScanStaging") {
+        None | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) if payload.operation == "phase.create" => {}
+        Some(_) => anyhow::bail!("requireScanStaging is only a boolean of phase.create"),
+    }
     agent_codex_mutate_internal(db, payload, Some(context))
 }
 

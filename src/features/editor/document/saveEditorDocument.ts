@@ -5,6 +5,7 @@ import {
   persistSceneBody,
   type PersistedSceneBody,
 } from "@/features/editor/persistSceneBody";
+import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
@@ -294,8 +295,10 @@ async function saveCodexDocument(
         { cause: phaseCause },
       );
     }
+    // 読み直した行でなく、この書込みが作った版を持つ。間の外の書込みを含む版を
+    // 持つと、次の保存が外の本文を上書きする。
     return {
-      binding: { ...binding, loadedVersion: updated.version },
+      binding: { ...binding, loadedVersion: writtenVersionOf(updated) },
     };
   }
   const outcome = await services.updateCodexText(

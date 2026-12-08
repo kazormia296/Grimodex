@@ -617,3 +617,15 @@ DR-DA2-63 の未解決（実 `EditorPaneStatusBar` の scene の状態の button
 - **試験**（実 Chromium、`AppToaster.browser.test.tsx`）：実 `PhoneWorkspaceChrome`・`PhoneChatSurface`・`ProfileEgressStatusIndicator`・`AppToaster` を置き、360x640、600x700、601x700、719x700 で、toast 3 件（en の長文、ja の長文、短文）を collapsed と展開（hover）の両方で、header の下端より下、画面内、nav・composer・pill と非交差を測る。pill は全状態（restricted、activating、unavailable の 8 理由）× 4 viewport で composer と非交差・composer の上端の 8 px 上・左 12 px。hidden の composer は anchor にならない。窓の幅の境界の跨ぎで toast が上へ移る。wide／compact（720、1100、1200）は sonner の既定どおり右下 24 px・幅 356 px のまま。変異（toast を右下に戻す→5 件、anchor 名を外す→1 件、`:not([inert])` を外す→1 件）で落ちる。`profileEgressStatusPlacement.test.ts` は新しい class と CSS、form の属性を固定した。
 - **bundle**：新 component（約 600 byte）と動的 import の 1 行。余白の約 0.6%。ローカルの build は chunk が CI と違うため未実施、CI の `perf:budget` の値で確認する。
 - **未検証・残り（C-1／PUB-G）**：(1) 実機の safe area（browser 試験は `env(safe-area-inset-*)` が 0）と software keyboard（pill は layout viewport、nav は visual viewport 基準）。(2) 上端の toast は phone の他の surface でも上端の内容を一時的（sonner の既定の表示時間）に覆う。(3) 複数 pane・複数 composer の anchor（composer は AI surface に 1 つ）。(4) `InlineAIToolbar`・`ContextCreatorDialog` の文言の経路は、phone で上の mount が済んでいる前提（実 Electron の journey では未確認）。
+
+## CW の削除の追記（会話の出典が外れる記録。2026-12-08、M3）
+
+### DR-DA2-50 の追記（問 156）
+
+CW の削除の 3 command（`chat_messages_delete`、`chat_session_delete`、`chat_project_history_clear`）と、同じ関数を使う会話の記憶の発言の削除（`memory_message_delete` → `delete_messages_by_ids`）は、消える行を出典（`source_chat_message_id`）に持つ Codex の entry か snippet があるときに限り、同じ transaction で `chat.source-unlink` の行と Narrative Change Feed の通知を足す（`chat_source_unlink_feed.rs`）。内容は K3/2 の CW の条件の追補 8（問 156 の記録、contracts bc2e67143）。DR-DA2-50 の「行を挿入しない」は chat の表について保つ。「change feed：writer は `change_events` を書かない」は、この場合に限り置き換える。
+
+- **理由**：trigger `chat_message_source_provenance_delete` が出典の列を空にし、その列が指紋に入るため、通知が無いと対象の以後の書込みが `NARRATIVE_CHANGE_FEED_DISCONTINUITY` で拒まれる。
+- **利用者が選ばなかった案**：記録を足さず、照合の値だけを直す。
+- **残る制限**：対象の通知の連続がすでに食い違っている行（開発中の版で壊れた行を想定）があると、その行を出典に持つ会話や発言の削除は拒まれ、会話も記録も変わらない。画面は今ある削除失敗の知らせを出す。
+- **含めないもの**：地図の付箋と AI 分岐の会話への参照（製品の呼び手はこの参照を書かない）。
+
