@@ -2924,6 +2924,8 @@
       "updated": "Codex 更新",
       "created": "Codex作成",
       "deleted": "Codex削除",
+      "createUndoContentAdded": "この項目を作った後に内容が足されているため、作成を元に戻せません。項目を消すには「削除」を使ってください。",
+      "deleteRedoContentAdded": "削除を元に戻した後に内容が足されているため、削除をやり直せません。項目を消すには「削除」を使ってください。",
       "pinAdded": "ピン追加",
       "pinRemoved": "ピン解除",
       "renamePropagated": "「{{oldName}}」→「{{newName}}」の本文反映"

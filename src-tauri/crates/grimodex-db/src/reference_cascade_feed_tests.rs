@@ -966,7 +966,14 @@ fn a_foreshadow_stays_writable_after_its_linked_entry_is_removed() -> Result<()>
                 )?;
             }
             _ => {
-                journal(&db, &created, "undo")?;
+                // The link was added after the creation, so the Undo keeps the entry.
+                let refused = journal(&db, &created, "undo").expect_err("linked entry is kept");
+                assert!(
+                    refused
+                        .to_string()
+                        .starts_with("CODEX_HISTORY_CONTENT_ADDED:"),
+                    "{refused}"
+                );
             }
         }
         assert_foreshadow_head_matches_row(&db)?;
@@ -977,3 +984,9 @@ fn a_foreshadow_stays_writable_after_its_linked_entry_is_removed() -> Result<()>
 
 #[path = "chat_source_unlink_feed_tests.rs"]
 mod chat_source_unlink_feed_tests;
+
+#[path = "schema_cascade_feed_pin_tests.rs"]
+mod schema_cascade_feed_pin_tests;
+
+#[path = "schema_cascade_feed_run_tests.rs"]
+mod schema_cascade_feed_run_tests;

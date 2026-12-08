@@ -1772,6 +1772,13 @@ describe("codexStore", () => {
       expect(order(stickyMemory.capture)).toBeLessThan(
         order(mockDeleteCodexEntry),
       );
+
+      stickyMemory.restore.mockClear();
+      await command.undo();
+      expect(stickyMemory.restore).toHaveBeenCalledExactlyOnceWith("codex-1");
+      expect(order(stickyMemory.restore)).toBeGreaterThan(
+        order(mockCreateCodexEntry),
+      );
     });
 
     it("passes the stickies read before the delete to the Trash record", async () => {

@@ -4,6 +4,7 @@ import type { AGENT_RUN_CHECKPOINT_COMMAND as SharedAgentRunCheckpointCommand } 
 import type { AGENT_RUN_NOTIFY_COMMAND as SharedAgentRunNotifyCommand } from "@/../electron/shared/agentRunLifecycleWire";
 import type { AGENT_RUN_RESUME_COMMANDS } from "@/../electron/shared/agentRunResumeWire";
 import { enqueueIpc, enqueueTrackedMutationIpc } from "./ipcQueue";
+import { CODEX_HISTORY_CONTENT_ADDED } from "./ipcOutcome";
 import { electronBridge, isElectron } from "./shell";
 import { PROFILE_ACTIVATION_UI_ENABLED } from "@/features/profile-egress/profileActivationAvailability";
 import {
@@ -112,6 +113,7 @@ export type IpcInvokeErrorCode =
   | "IPC_TIMEOUT"
   /** A history replay was rolled back because approvals could not be revoked. */
   | "NEX_EXISTENCE_SYNC_FAILED"
+  | typeof CODEX_HISTORY_CONTENT_ADDED
   | "UNKNOWN";
 
 export type IpcInvokeOutcome = "failed" | "unknown";
@@ -206,6 +208,9 @@ function classifyLegacyIpcError(message: string): IpcInvokeFailureInfo {
   }
   if (message.includes("NEX_EXISTENCE_SYNC_FAILED:")) {
     return { ...base, code: "NEX_EXISTENCE_SYNC_FAILED", retryable: true };
+  }
+  if (message.includes(`${CODEX_HISTORY_CONTENT_ADDED}:`)) {
+    return { ...base, code: CODEX_HISTORY_CONTENT_ADDED, retryable: false };
   }
   if (/No workspace is open/i.test(message)) {
     return { ...base, code: "NO_WORKSPACE_OPEN", retryable: true };
