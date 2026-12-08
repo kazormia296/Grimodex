@@ -289,6 +289,25 @@ it.each([0, 3])(
   },
 );
 
+it("undoes and redoes two Codex edits in a row, then still saves", async () => {
+  const id = await createCodex("Original");
+  await saveCodex(id, "First");
+  await saveCodex(id, "Second");
+  for (let cycle = 0; cycle < 2; cycle += 1) {
+    await history().undo();
+    await expectLabel("codex_entries", id, "First");
+    await history().undo();
+    await expectLabel("codex_entries", id, "Original");
+    await history().redo();
+    await expectLabel("codex_entries", id, "First");
+    await history().redo();
+    await expectLabel("codex_entries", id, "Second");
+  }
+  await saveCodex(id, "Saved");
+  await codex().remove(id);
+  await expectLabel("codex_entries", id, null);
+});
+
 it("undoes a Codex creation after redoing it", async () => {
   const id = await createCodex("Created again");
   await history().undo();
