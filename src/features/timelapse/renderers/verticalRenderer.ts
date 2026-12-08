@@ -299,6 +299,31 @@ function renderBlockVertical(
     );
   }
 
+  if (name === "sceneBreak") {
+    // 縦書きのエディタでも、区切りの「* * *」は横に組む。
+    const label = "* * *";
+    ctx.font = `${theme.fontSizePx}px ${theme.fontFamily}`;
+    ctx.fillStyle = theme.textMuted;
+    const width = ctx.measureText(label).width;
+    ctx.fillText(label, xRight - width, (yTop + yBottom) / 2);
+    return xRight - width - theme.paragraphGapPx;
+  }
+
+  if (name === "horizontalRule") {
+    ctx.fillStyle = theme.border;
+    ctx.fillRect(xRight - theme.lineHeightPx / 2, yTop, 1, yBottom - yTop);
+    return xRight - theme.lineHeightPx - theme.paragraphGapPx;
+  }
+
+  // 生成した段落の枠のように、中に塊を持つものは中を順に描く。
+  if (!block.isTextblock) {
+    let xr = xRight;
+    block.forEach((child) => {
+      xr = renderBlockVertical(ctx, child, theme, xr, yTop, yBottom, inherited);
+    });
+    return xr;
+  }
+
   // paragraph / any other textblock.
   const style = textStyle(theme, inherited);
   const items = collectInline(block);

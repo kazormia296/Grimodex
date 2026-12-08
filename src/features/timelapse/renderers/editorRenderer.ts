@@ -353,6 +353,31 @@ function renderBlock(
     return yy;
   }
 
+  if (name === "sceneBreak") {
+    // エディタと同じ中央の「* * *」。
+    const label = "* * *";
+    ctx.font = `${theme.fontSizePx}px ${theme.fontFamily}`;
+    ctx.fillStyle = theme.textMuted;
+    const width = ctx.measureText(label).width;
+    ctx.fillText(label, x + (maxX - x - width) / 2, y);
+    return y + theme.lineHeightPx + theme.paragraphGapPx;
+  }
+
+  if (name === "horizontalRule") {
+    ctx.fillStyle = theme.border;
+    ctx.fillRect(x, y - theme.fontSizePx * 0.35, maxX - x, 1);
+    return y + theme.lineHeightPx + theme.paragraphGapPx;
+  }
+
+  // 生成した段落の枠のように、中に塊を持つものは中を順に描く。
+  if (!block.isTextblock) {
+    let yy = y;
+    block.forEach((child) => {
+      yy = renderBlock(ctx, child, theme, x, maxX, yy, inherited);
+    });
+    return yy;
+  }
+
   // paragraph (and any other textblock): best-effort render of its inline text.
   return paintTextBlock(ctx, block, theme, x, maxX, y, inherited);
 }
