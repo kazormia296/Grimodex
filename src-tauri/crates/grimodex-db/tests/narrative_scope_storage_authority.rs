@@ -543,7 +543,7 @@ const MANIFEST: &[ManifestRow] = &[
     ),
     (
         "src-tauri/crates/grimodex-db/src/scene_body.rs",
-        "save_scene_body_bundle",
+        "write_scene_body_bundle",
         "UPDATE tree_nodes",
         1,
         TreeNoScope,
@@ -1777,7 +1777,7 @@ fn scene_scope_default_inheritance_is_reachable_only_from_the_three_creation_wri
             ),
             (
                 "src-tauri/crates/grimodex-db/src/scene_body.rs",
-                "save_scene_body_bundle"
+                "write_scene_body_bundle"
             ),
             (
                 "src-tauri/crates/grimodex-db/src/trash_bin.rs",

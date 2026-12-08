@@ -457,6 +457,7 @@ export declare class Backend {
    * the typed snapshot as camelCase JSON.
    */
   saveSceneBodyBundle(payload: any): Promise<string>
+  agentApplyProseStage(payload: any): Promise<string>
   /**
    * CI-only deterministic runtime fixture writer. The per-launch owner
    * token makes the command fail closed outside the performance harness;

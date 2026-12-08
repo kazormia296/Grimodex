@@ -42,6 +42,7 @@ use crate::{
 type PayoffRootState = (Option<String>, Option<i64>, Option<i64>, i64);
 
 const IDEMPOTENCY_DOMAIN: &str = "save_scene_body_bundle";
+const PROSE_APPLY_IDEMPOTENCY_DOMAIN: &str = "agent_apply_prose_stage";
 
 fn event_timestamp(value: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(value)
@@ -421,6 +422,45 @@ pub fn save_scene_body_bundle(
     db: &Database,
     payload: SaveSceneBodyBundlePayload,
 ) -> anyhow::Result<SaveSceneBodyBundleResult> {
+    write_scene_body_bundle(db, payload, None)
+}
+
+/// A body proposal (`prose_staging`) applied together with the body it
+/// produced: the body bundle and the `accepted` flip commit in one transaction,
+/// so a proposal is `accepted` only when its body was written, and a failed
+/// write leaves it `proposed`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplyProseStagePayload {
+    pub staging_id: String,
+    /// The body built on top of `baseVersion`, which is required here.
+    pub body: SaveSceneBodyBundlePayload,
+}
+
+pub fn apply_prose_stage_with_scene_body(
+    db: &Database,
+    payload: ApplyProseStagePayload,
+) -> anyhow::Result<SaveSceneBodyBundleResult> {
+    anyhow::ensure!(
+        !payload.staging_id.trim().is_empty(),
+        "stagingId must not be empty"
+    );
+    anyhow::ensure!(
+        payload.body.base_version.is_some(),
+        "applying a body proposal requires a scene baseVersion"
+    );
+    anyhow::ensure!(
+        payload.body.origin == NarrativeChangeOrigin::AiApply,
+        "applying a body proposal requires the ai-apply origin"
+    );
+    write_scene_body_bundle(db, payload.body, Some(payload.staging_id))
+}
+
+fn write_scene_body_bundle(
+    db: &Database,
+    payload: SaveSceneBodyBundlePayload,
+    staging_id: Option<String>,
+) -> anyhow::Result<SaveSceneBodyBundleResult> {
     validate_payload(&payload)?;
     // A recorder session and caller-proposed canonical event UID are transport
     // metadata, not the durable identity of a domain request. A renderer may
@@ -430,12 +470,23 @@ pub fn save_scene_body_bundle(
     fingerprint_payload.session_id.clear();
     fingerprint_payload.event_uid.clear();
     fingerprint_payload.timelapse_doc_step_coverage = None;
-    let request_hash = payload_fingerprint(IDEMPOTENCY_DOMAIN, &fingerprint_payload)?;
+    let (domain, conflict_marker) = if staging_id.is_some() {
+        (
+            PROSE_APPLY_IDEMPOTENCY_DOMAIN,
+            "AGENT_PROSE_APPLY_IDEMPOTENCY_CONFLICT",
+        )
+    } else {
+        (IDEMPOTENCY_DOMAIN, "SCENE_BODY_BUNDLE_IDEMPOTENCY_CONFLICT")
+    };
+    let request_hash = match staging_id.as_deref() {
+        Some(staging_id) => payload_fingerprint(domain, &(staging_id, &fingerprint_payload))?,
+        None => payload_fingerprint(domain, &fingerprint_payload)?,
+    };
     let idempotency_request = IdempotencyRequest {
-        domain: IDEMPOTENCY_DOMAIN,
+        domain,
         request_id: Some(&payload.request_id),
         payload_hash: &request_hash,
-        conflict_marker: "SCENE_BODY_BUNDLE_IDEMPOTENCY_CONFLICT",
+        conflict_marker,
     };
     let timestamp = event_timestamp(&payload.updated_at);
     db.with_conn(|conn| {
@@ -449,6 +500,18 @@ pub fn save_scene_body_bundle(
                     &payload,
                     serde_json::from_value(response)?,
                 );
+            }
+            // Before anything is written, and before the version check of the
+            // body UPDATE: a proposal someone else finalized must not be told
+            // apart as a version conflict (the caller would re-apply it).
+            if let Some(staging_id) = staging_id.as_deref() {
+                crate::agent_writes::ensure_prose_stage_proposed_in_tx(
+                    conn,
+                    &payload.project_id,
+                    &payload.scene_id,
+                    staging_id,
+                )?;
+                anyhow::ensure!(!is_note, "prose staging can only be applied to scenes");
             }
             let foreshadow_anchors = validate_foreshadow_payload(conn, &payload)?;
             let write_foreshadows = payload.include_sidecars;
@@ -1046,6 +1109,17 @@ pub fn save_scene_body_bundle(
                     &[crate::timelapse::TimelapseBodySnapshotTarget::scene(
                         payload.scene_id.clone(),
                     )],
+                )?;
+            }
+
+            if let Some(staging_id) = staging_id.as_deref() {
+                crate::agent_writes::accept_prose_stage_in_tx(
+                    conn,
+                    &payload.project_id,
+                    &payload.session_id,
+                    &payload.scene_id,
+                    staging_id,
+                    &format!("{}:prose.accept", payload.event_uid),
                 )?;
             }
 
@@ -2191,5 +2265,186 @@ mod tests {
             crate::narrative_extraction::scene_scope_default_tests::markers(&db, "p1"),
             vec![("s1".to_string(), "unknown".to_string())]
         );
+    }
+
+    fn seed_stage(db: &Database, id: &str, scene_id: &str, status: &str) {
+        db.execute(
+            "INSERT INTO prose_staging
+                (id, project_id, scene_id, proposed_content, base_version, status,
+                 source_surface, source_session_id, created_at, updated_at)
+             VALUES (?, 'p1', ?, '{}', 0, ?, 'mcp', 'proposer', 'then', 'then')",
+            &[
+                Value::String(id.into()),
+                Value::String(scene_id.into()),
+                Value::String(status.into()),
+            ],
+            "run",
+        )
+        .expect("seed proposal");
+    }
+
+    fn apply_payload(staging_id: &str, base_version: i64) -> ApplyProseStagePayload {
+        let mut body = payload();
+        body.origin = NarrativeChangeOrigin::AiApply;
+        body.base_version = Some(base_version);
+        ApplyProseStagePayload {
+            staging_id: staging_id.into(),
+            body,
+        }
+    }
+
+    /// (scene content, scene version, proposal status, change events, accept events)
+    fn apply_state(db: &Database) -> (String, i64, String, i64, i64) {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT n.content, n.version,
+                        COALESCE((SELECT status FROM prose_staging WHERE id = 'ps1'), 'none'),
+                        (SELECT count(*) FROM change_events WHERE project_id = 'p1'),
+                        (SELECT count(*) FROM change_events
+                          WHERE project_id = 'p1' AND op_type = 'prose.accept'
+                            AND entity_id = 'ps1')
+                   FROM tree_nodes n WHERE n.id = 's1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )?)
+        })
+        .expect("read apply state")
+    }
+
+    fn untouched(status: &str) -> (String, i64, String, i64, i64) {
+        ("{\"old\":true}".into(), 0, status.into(), 0, 0)
+    }
+
+    #[test]
+    fn prose_apply_writes_the_body_and_accepts_the_proposal_together() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "proposed");
+        let input = apply_payload("ps1", 0);
+
+        let result = apply_prose_stage_with_scene_body(&db, input.clone()).expect("apply");
+        assert_eq!(result.content_version, 1);
+        assert_eq!(result.db_transaction_count, 1);
+        let applied = apply_state(&db);
+        assert_eq!(
+            (applied.0.as_str(), applied.1, applied.2.as_str(), applied.4),
+            ("{\"type\":\"doc\"}", 1, "accepted", 1)
+        );
+
+        // The same request replays its receipt: nothing is written twice.
+        let replay = apply_prose_stage_with_scene_body(&db, input).expect("replay");
+        assert_eq!(replay.content_version, 1);
+        assert_eq!(replay.db_transaction_count, 0);
+        assert_eq!(apply_state(&db), applied);
+    }
+
+    #[test]
+    fn prose_apply_writes_nothing_for_a_proposal_that_is_not_proposed() {
+        for status in ["accepted", "discarded"] {
+            let db = test_db();
+            seed_stage(&db, "ps1", "s1", status);
+            // A stale base as well: the caller must see "finalized", not a
+            // version conflict it would re-apply.
+            let error = apply_prose_stage_with_scene_body(&db, apply_payload("ps1", 7))
+                .expect_err("finalized proposal");
+            assert_eq!(error.to_string(), "staging entry is not in proposed status");
+            assert_eq!(apply_state(&db), untouched(status));
+        }
+        let db = test_db();
+        let error = apply_prose_stage_with_scene_body(&db, apply_payload("ps1", 0))
+            .expect_err("missing proposal");
+        assert_eq!(error.to_string(), "staging entry is not in proposed status");
+        assert_eq!(apply_state(&db), untouched("none"));
+    }
+
+    #[test]
+    fn prose_apply_leaves_the_proposal_proposed_on_a_version_conflict() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "proposed");
+        let error = apply_prose_stage_with_scene_body(&db, apply_payload("ps1", 7))
+            .expect_err("stale base");
+        assert!(error.to_string().starts_with("scene content conflict"));
+        assert_eq!(apply_state(&db), untouched("proposed"));
+    }
+
+    #[test]
+    fn prose_apply_rolls_the_body_back_when_the_accept_fails() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "proposed");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_accept BEFORE UPDATE OF status ON prose_staging
+                 BEGIN SELECT RAISE(ABORT, 'injected accept failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("inject failure");
+        let error = apply_prose_stage_with_scene_body(&db, apply_payload("ps1", 0))
+            .expect_err("accept fails");
+        assert!(error.to_string().contains("injected accept failure"));
+        assert_eq!(apply_state(&db), untouched("proposed"));
+        let spans = db
+            .execute(
+                "SELECT id FROM authorship_spans WHERE node_id = 's1'",
+                &[],
+                "all",
+            )
+            .expect("load spans");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0]["id"], "old-span");
+    }
+
+    #[test]
+    fn prose_apply_requires_a_base_version_the_ai_origin_and_the_staged_scene() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "proposed");
+        let mut unversioned = apply_payload("ps1", 0);
+        unversioned.body.base_version = None;
+        assert!(apply_prose_stage_with_scene_body(&db, unversioned).is_err());
+        let mut human = apply_payload("ps1", 0);
+        human.body.origin = NarrativeChangeOrigin::Human;
+        assert!(apply_prose_stage_with_scene_body(&db, human).is_err());
+        assert!(apply_prose_stage_with_scene_body(&db, apply_payload(" ", 0)).is_err());
+        assert_eq!(apply_state(&db), untouched("proposed"));
+
+        let db = test_db();
+        db.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, content)
+             VALUES ('s2', 'p1', 'scene', 'Other', '{}')",
+            &[],
+            "run",
+        )
+        .expect("insert other scene");
+        seed_stage(&db, "ps1", "s2", "proposed");
+        let error = apply_prose_stage_with_scene_body(&db, apply_payload("ps1", 0))
+            .expect_err("proposal of another scene");
+        assert!(error.to_string().contains("another scene"));
+        assert_eq!(apply_state(&db), untouched("proposed"));
+    }
+
+    #[test]
+    fn prose_apply_does_not_extend_to_notes() {
+        let db = test_db();
+        db.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, content)
+             VALUES ('n1', 'p1', 'note', 'Note', '{}')",
+            &[],
+            "run",
+        )
+        .expect("insert note");
+        seed_stage(&db, "ps1", "n1", "proposed");
+        let mut input = apply_payload("ps1", 0);
+        input.body.scene_id = "n1".into();
+
+        let error = apply_prose_stage_with_scene_body(&db, input).expect_err("note proposal");
+        assert!(error.to_string().contains("only be applied to scenes"));
+        assert_eq!(apply_state(&db), untouched("proposed"));
     }
 }

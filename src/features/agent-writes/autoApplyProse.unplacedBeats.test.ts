@@ -21,6 +21,8 @@ const h = vi.hoisted(() => ({
   accept: vi.fn(async () => ({})),
   saves: 0,
   saveFailure: null as string | null,
+  proposalStatus: "proposed",
+  commands: [] as string[],
 }));
 
 vi.mock("@/features/tree/api", async (importOriginal) => ({
@@ -98,6 +100,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   h.saves = 0;
   h.saveFailure = null;
+  h.proposalStatus = "proposed";
+  h.commands = [];
   h.row = {
     content: HELLO_DOC,
     unplacedBeatsDoc: beatsDoc("db-beat"),
@@ -132,8 +136,16 @@ beforeEach(() => {
   (window as unknown as { grimodex: unknown }).grimodex = {
     shell: "electron",
     invoke: async (command: string, args?: Record<string, unknown>) => {
-      if (command === "save_scene_body_bundle") {
-        const payload = args!.payload as {
+      if (
+        command === "save_scene_body_bundle" ||
+        command === "agent_apply_prose_stage"
+      ) {
+        const applies = command === "agent_apply_prose_stage";
+        h.commands.push(command);
+        const sent = applies
+          ? (args!.payload as { body: unknown }).body
+          : args!.payload;
+        const payload = sent as {
           contentJson: string;
           unplacedBeatsDoc: string;
           unplacedBeatPreview: string | null;
@@ -141,6 +153,13 @@ beforeEach(() => {
           baseVersion?: number;
         };
         h.saves += 1;
+        // 適用の命令は、未確定でない提案を版より先に拒み、何も書かない。
+        if (applies && h.proposalStatus !== "proposed") {
+          return {
+            ok: false,
+            error: "staging entry is not in proposed status",
+          };
+        }
         // Core と同じく、版の条件が合わなければ何も書かずに拒む。
         if (
           payload.baseVersion !== undefined &&
@@ -156,6 +175,7 @@ beforeEach(() => {
         h.row.unplacedBeatsDoc = payload.unplacedBeatsDoc;
         h.row.unplacedBeatPreview = payload.unplacedBeatPreview;
         h.row.version += 1;
+        if (applies) h.proposalStatus = "accepted";
         return {
           ok: true,
           value: {
@@ -179,6 +199,10 @@ describe("自動反映は未配置ビートを DB の値のまま残す", () => 
     await expect(apply()).resolves.toEqual({ applied: true });
 
     expect(h.row.content).toContain("World");
+    // 本文と確定は 1 回の命令。確定だけの命令は呼ばない。
+    expect(h.commands).toEqual(["agent_apply_prose_stage"]);
+    expect(h.proposalStatus).toBe("accepted");
+    expect(h.accept).not.toHaveBeenCalled();
     expect(h.row.unplacedBeatsDoc).toBe(beatsDoc("db-beat"));
     expect(h.row.unplacedBeatPreview).toBe(JSON.stringify(["db-beat の本文"]));
     expect(useTreeStore.getState().nodePreviews["scene-1"]?.unplaced).toBe(
@@ -329,11 +353,12 @@ describe("自動反映は、読んだ版を条件に書く", () => {
 
     expect(h.row.unplacedBeatsDoc).toBe(beatsDoc("db-beat", "grid-beat"));
     expect(texts()).toEqual(["Hello", "Grid", "World"]);
-    expect(h.accept).toHaveBeenCalledTimes(1);
+    expect(h.proposalStatus).toBe("accepted");
+    expect(h.accept).not.toHaveBeenCalled();
     expect(h.saves).toBe(2);
   });
 
-  it("版つきの提案でも、確定した後の書込みは当て直す", async () => {
+  it("版つきの提案でも、読みの後の書込みには当て直す", async () => {
     writeAfterRead(() => {
       h.row.unplacedBeatsDoc = beatsDoc("db-beat", "grid-beat");
     });
@@ -394,6 +419,7 @@ describe("自動反映は、読んだ版を条件に書く", () => {
     await expect(apply()).rejects.toThrow(/scene content conflict/);
 
     expect(h.saves).toBe(3);
+    expect(h.proposalStatus).toBe("proposed");
     expect(h.row.content).toBe(HELLO_DOC);
     expect(h.row.unplacedBeatsDoc).toBe(beatsDoc("grid-3"));
   });
@@ -455,5 +481,22 @@ describe("自動反映は、読んだ版を条件に書く", () => {
     await expect(apply()).rejects.toThrow(/disk I\/O error/);
 
     expect(h.saves).toBe(1);
+    expect(h.proposalStatus).toBe("proposed");
+    expect(h.accept).not.toHaveBeenCalled();
+  });
+
+  it("ほかが先に確定した提案は、本文を書かず当て直さない", async () => {
+    writeAfterRead(() => {
+      h.proposalStatus = "accepted";
+      h.row.version += 1;
+    });
+
+    await expect(apply()).resolves.toEqual({
+      applied: false,
+      reason: "already-finalized",
+    });
+
+    expect(h.saves).toBe(1);
+    expect(h.row.content).toBe(HELLO_DOC);
   });
 });

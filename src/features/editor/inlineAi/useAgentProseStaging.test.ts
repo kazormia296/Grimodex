@@ -22,6 +22,7 @@ const h = vi.hoisted(() => ({
   agentAcceptProseStage: vi.fn(async () => ({})),
   agentDiscardProseStage: vi.fn(async () => ({})),
   saveScene: vi.fn(async () => {}),
+  unapplied: null as string | null,
   toastInfo: vi.fn(),
   toastError: vi.fn(),
 }));
@@ -58,6 +59,7 @@ vi.mock("@/features/agent-writes/autoAcceptGate", () => ({
   isHeadlessAppliable: (p: { mode: string; anchorText?: string }) =>
     p.mode === "append" || (p.mode === "insert" && !!p.anchorText),
   isProposalStale: h.isProposalStale,
+  isAutoApplyUnapplied: (stagingId: string) => h.unapplied === stagingId,
 }));
 vi.mock("@/features/project/projectStore", () => ({
   getCurrentProjectId: () => "proj-1",
@@ -88,6 +90,7 @@ beforeEach(() => {
   h.enabled = false;
   h.stale = false;
   h.proposal = null;
+  h.unapplied = null;
 });
 
 describe("useAgentProseStaging — diff-UI surfacing vs auto-apply", () => {
@@ -162,6 +165,21 @@ describe("useAgentProseStaging — diff-UI surfacing vs auto-apply", () => {
     renderHook(() => useAgentProseStaging(null, "scene-1", diffApi));
     await waitFor(() => expect(h.enqueue).toHaveBeenCalledTimes(1));
     expect(h.enqueue).toHaveBeenCalledWith(h.proposal);
+  });
+
+  it("自動適用が入れられなかった行は、版が同じでも auto-accept ON で surface する", async () => {
+    h.enabled = true;
+    h.stale = false;
+    h.unapplied = "s1";
+    h.proposal = {
+      stagingId: "s1",
+      sceneId: "scene-1",
+      text: "x",
+      mode: "append",
+      baseVersion: 1,
+    };
+    renderHook(() => useAgentProseStaging(null, "scene-1", diffApi));
+    await waitFor(() => expect(h.enqueue).toHaveBeenCalledWith(h.proposal));
   });
 
   it("fresh (base_version 一致) な append proposal は従来通り suppress する", async () => {

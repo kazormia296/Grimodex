@@ -30,7 +30,10 @@ import {
   getAnnouncerState,
 } from "@/lib/a11y/announcer";
 import { useEditorSessionStore } from "./editorSessionStore";
-import { useSceneContentStore } from "./sceneContentStore";
+import {
+  hasOtherLiveContentSubscriber,
+  useSceneContentStore,
+} from "./sceneContentStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -270,6 +273,17 @@ async function waitEditor(
     interval: 10,
   });
 }
+/**
+ * 中央が写しの受け口を付けるまで待つ（詳細欄の分と合わせて 2 つ）。本文の差し込みより後の
+ * effect で付くので、本文だけを待って打つと、詳細欄へ写らないことがある。
+ */
+async function waitCentralMirror() {
+  await waitFor(() =>
+    expect(
+      hasOtherLiveContentSubscriber({ kind: "chronicle-event", id: EVENT_ID }),
+    ).toBe(true),
+  );
+}
 async function saveCentral() {
   const { saveScene } = await import("./editorSaveRegistry");
   await act(async () => saveScene(EVENT_ID));
@@ -310,6 +324,7 @@ describe(
       const { pane, editor } = openCentral();
       // 中央は詳細欄の下書きを保存させてから読む。
       await waitEditor(editor, "start.[D]");
+      await waitCentralMirror();
       await type(editor()!, "[C]");
       await saveCentral();
       await waitFor(() => expect(saved()).toBe("start.[D][C]"));
@@ -349,6 +364,7 @@ describe(
       await waitEditor(editor, "start.");
       await waitFor(() => expect(detail.editor.isEditable).toBe(false));
       expect(notice(detail.view)).not.toBeNull();
+      await waitCentralMirror();
       await type(editor()!, "[C]");
       await waitEditor(() => detail.editor, "start.[C]");
       // 読むだけの欄に別の経路で文が入っても、詳細欄は保存しない。
@@ -461,6 +477,7 @@ describe(
       const detail = openDetail(seed());
       const { pane, editor } = openCentral();
       await waitEditor(editor, "start.");
+      await waitCentralMirror();
       await type(editor()!, "[X]");
       await waitEditor(() => detail.editor, "start.[X]");
       act(() => {
