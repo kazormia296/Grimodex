@@ -427,7 +427,12 @@ async function openFixture() {
           projectId,
           origin: "ai-apply",
           sessionId: "author-session",
-          requestId: agentAuthorityRequestId(tool.name, projectId, toolCallId),
+          requestId: agentAuthorityRequestId({
+            toolName: tool.name,
+            projectId,
+            executionId,
+            toolCallId,
+          }),
           ...(tool.name === "update_foreshadow"
             ? {
                 foreshadowId: tool.input.id,

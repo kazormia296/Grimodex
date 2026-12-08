@@ -30,12 +30,10 @@ export function createAgentApprovalIpcWiring({
     },
     // answer と get は、読めない時に丸めず例外を返す（丸め方は受け口が持つ）。
     answer({ senderId, projectId, interactionId, decision }) {
-      return (
-        waits
-          .get(interactionId)
-          ?.resolve({ senderId, projectId, interactionId, decision }) ??
-        "unknown"
-      );
+      const wait = waits.get(interactionId);
+      // 持ち主でない窓には、その ID が回答待ちでも無くても同じ unknown を返す。
+      if (!wait || wait.senderId !== senderId) return "unknown";
+      return wait.resolve({ senderId, projectId, interactionId, decision });
     },
     get(input) {
       if (!("interactionId" in input)) {

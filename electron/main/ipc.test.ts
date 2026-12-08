@@ -775,7 +775,11 @@ describe("legacy の台帳更新", () => {
     };
     const grant = {
       ...issued.agentAuthorityCapabilities[key.toolCallId],
-      requestId: agentAuthorityRequestId(tool, "p1", key.toolCallId),
+      requestId: agentAuthorityRequestId({
+        toolName: tool,
+        projectId: "p1",
+        ...key,
+      }),
     };
     expect(await f.run(grant, wire)).toMatchObject({ ok: true });
     expect(f.native).toHaveBeenCalledOnce();

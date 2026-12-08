@@ -1,6 +1,6 @@
 # Write-Safety Gate A A2 判断記録（起案）
 
-- 状態：**確定**（2026-11-28、利用者の回答。contracts の問 36「この範囲で確定」）。第 6 節の脅威モデルと第 3 節の設計。交換の service は #1232 で実装（呼び手なし）。実接続と実機の検証は未実施。
+- 状態：**確定**（2026-11-28、利用者の回答。contracts の問 36「この範囲で確定」）。第 6 節の脅威モデルと第 3 節の設計。交換の service は #1232 で実装（当時は呼び手なし）。main への接続は旗を閉じたまま入れた（第 4 節）。実機の検証は未実施。
 - 前提：Gate A の判断記録 DR-GA-3・6・7 と第 7 節の回答は確定事項として扱う。1 件ずつ承認し、削除は毎回承認する。画面操作の 3 本は承認なし。AWA/1 と同じ main の承認・Capability 方式を使い、Mastra 組込み承認を認可に使わない。承認待ちは 30 分で失効する。承認要求と `target_basis` は A3 の Interaction に保存し、保存済み承認を認可に使わない。
 - 基点資料：Gate A 判断記録、ADR 008、A3 判断記録、AWA/1 起案、2026-11-28 の A3 port 型案。
 - 実装・他文書の変更は行わない。
@@ -82,7 +82,7 @@ Gate C／Release B の Task Grant、Gate B の Agent Auto、stage の accept／�
 | 登録（entry）                | 交換の `onPending`（3-4 の呼び手）が interactionId で 1 件登録する。入口は 1 つだけ。登録するのは `{senderId, projectId, executionId, toolCallId, resolve, getAwaiting, registeredAt}`。カード・名前・summary は持たない（交換の live wait が持つ）                                                                                                                                                                       |
 | 重複・再入                   | interactionId は main が採番した UUID で、交換が重複を拒む。同じ ID の 2 度目の登録は無視する（先の持ち主を残す）。登録の中から交換・Runs を呼ばない                                                                                                                                                                                                                                             |
 | 受付の閉鎖（admission）      | 対応表自身は閉じる状態を持たない。profile の制限・有効化・利用不能の間は、IPC の入口が実体を呼ばずに閉じた結果を返し、交換の `onPending` も `isLive()` で閉じる（新しい登録が起きない）。切替・quit は A3 が `closeAll` で回を閉じる（ここでは足さない）                                                                                                                                         |
-| 引く（answer／get）          | `answer` は ID が無ければ `unknown`、あれば交換の `resolve`（sender・project の不一致は `mismatch`、決着済みは `unknown`）。`get` は ID があれば交換の `getAwaiting`、無ければ Runs の `closedState`、どちらも無い時、`begin` がまだ結果を返していない承認は持ち主の窓と作品に限って例外にし（`unavailable` は画面がカードを消すため。回答を受理してから結果が決まるまでがこれ）、それ以外は `unavailable`。call キー引き（画面が `changed` を取りこぼした時の polling）は sender・project・実行 ID・道具呼び出し ID が一致する 1 件の `getAwaiting` だけ（閉じた状態は ID 引き）。**対応表の整合は信頼しない**（持ち主の交換が sender・project・期限・決着を必ず再検査し、対応表が古くても fail-closed） |
+| 引く（answer／get）          | `answer` は ID が無いか持ち主の窓でなければ `unknown`、持ち主の窓なら交換の `resolve`（project の不一致は `mismatch`、決着済みは `unknown`）。`get` は ID があれば交換の `getAwaiting`、無ければ Runs の `closedState`、どちらも無い時、`begin` がまだ結果を返していない承認は持ち主の窓と作品に限って例外にし（`unavailable` は画面がカードを消すため。回答を受理してから結果が決まるまでがこれ）、それ以外は `unavailable`。call キー引き（画面が `changed` を取りこぼした時の polling）は sender・project・実行 ID・道具呼び出し ID が一致する 1 件の `getAwaiting` だけ（閉じた状態は ID 引き）。**対応表の整合は信頼しない**（持ち主の交換が sender・project・期限・決着を必ず再検査し、対応表が古くても fail-closed） |
 | 取消（cancellation）         | Stop・切替・窓喪失・quit は A3／Runs が回を閉じて live wait を abort し、交換が settle して `changed` を出す。対応表は取消を起こさない                                                                                                                                                                                                                                                           |
 | 落とす（termination の証拠） | `changed` を受けた時に、同じ interactionId の `Runs.closedState` が閉じた状態を返したら落とす。加えて、登録から 31 分（交換の待ち 30 分＋余裕）を過ぎた件を、登録と `changed` のたびに掃く。件数の上限を超えたら登録の古い順に落とす（落とされた待ちの `answer` は `unknown` で、待ちは交換の 30 分の timeout で決着する＝fail-closed）                                                          |
 | 待ち（bounded wait）         | 対応表は待たない。`answer` は同期で返る。待ちの上限は交換の 30 分と許可の 60 秒の既存の値                                                                                                                                                                                                                                                                                                        |
@@ -91,6 +91,8 @@ Gate C／Release B の Task Grant、Gate B の Agent Auto、stage の accept／�
 | 保存・再起動                 | 持たない。再起動後は空で、`answer` は `unknown`。durable な Interaction は A3 recorder が持ち、再起動後の承認の出し直しは legacy 経路の別の手順（上の表）                                                                                                                                                                                                                                        |
 
 3-3 の接続による `main.cjs` の増分は 4,352 byte（4,341,580 → 4,345,932、gzip -9 で +923）。旗は閉じたままで、増えるのは対応表・wiring と、それが静的に import する交換の module。
+
+持ち主でない窓への `answer` と `get` は、その ID が回答待ちでも存在しなくても同じ返り（`unknown`／`unavailable`）にする（独立の点検の指摘と統合の判断、2026-12-09）。返りに差があると「その ID が回答待ちか」が分かるため。持ち主の窓が別の作品で答えた時の `mismatch` は残す。旗が閉じている間は承認を預からないので、受け口の `begin`・`answer`・`get` は何も変えず、許可も出さず、閉じた返りだけになる（`agentApprovalLegacyHold.test.ts` で固定）。
 
 ### 応答の時点の読みを預ける呼び手（legacy）の owner/lifecycle（A2 の実接続 3-4①、GDX-PRECHECK-001）
 
@@ -114,6 +116,8 @@ legacy の送信（`send_agent_message`）で、応答の記録が成功した�
 旗を開ける前に残るもの：旧い発行の停止と、保護の道具が交換由来の許可を必須にする分岐（3-4②）。記録が有効な時は、許可の消費の後に台帳の更新の await があり、その間に main が Stop を受けても書込みが進み得る（`agentLedgerSettle` の `dispatch` の静的な読み。実行では確かめていない）。3-4② で、交換由来の許可は「回がまだ開いているか・窓の世代」を、Native を呼ぶ直前の同期の検査に足す。開始（`begin`）の側で記録の書込みと中断の合図を競わせるかは未決のまま（上の表）。実の通知を通した Stop・再読込・作品／workspace／profile の切替・quit、`changed` の直後の `get`、失効の後の `answer`、再起動の後の `begin` は、実 main の往復の spec（3-5）で固定する。今の試験は呼び手と router の単体まで。
 
 3-4① の呼び手による `main.cjs` の増分は 84,230 byte（4,345,932 → 4,430,162、gzip -9 で +16,977）。外部の依存は足していない。増えるのは呼び手と、main の対象の読み口・承認カードの builder（旗は閉じたままだが、bundler は定数を畳まないので取り込まれる）。
+
+追記（2026-12-09）：この呼び手は年表の列挙 3 つを schema の module から読んでいて、bundle に既にある drizzle-orm と temporal-polyfill が main の起動時の読み込みに入っていた（`mastraTurnOwner.bundle.test.ts` が落ちる。「外部の依存は足していない」は、起動時の読み込みについては誤りだった）。列挙の値を `agentApprovalEventPreview.ts` に写し、元の定義との一致を `agentApprovalEventPreview.test.ts` で固定した。直した後は、起動時の読み込みから禁止の依存へ入る静的な辺は無い。
 
 ### legacy の旧い発行の停止と、交換由来の許可の必須（A2 の実接続 3-4②）
 

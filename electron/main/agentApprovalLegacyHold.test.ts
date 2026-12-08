@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   AGENT_APPROVAL_ANSWER_COMMAND,
   AGENT_APPROVAL_BEGIN_COMMAND,
+  AGENT_APPROVAL_GET_COMMAND,
   parseAgentApprovalBeginResult,
 } from "../shared/agentApprovalChannel.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
@@ -604,6 +605,68 @@ describe("legacy approval hold", () => {
   );
 });
 
+describe("承認の受け口と持ち主", () => {
+  it("持ち主でない窓への answer と get は、回答待ちの ID でも無い ID でも同じ返りになる", async () => {
+    const f = fixture({ realExchange: true });
+    const block = protectedCall("first");
+    await recordToolCall(f.recorder, f.run.runId, block);
+    await f.submit({ response: { blocks: [block] } });
+    const wiring = createAgentApprovalIpcWiring(f);
+    const result = wiring.begin(callKey(block.id));
+    const query = {
+      senderId: sender.id,
+      projectId: runKey.projectId,
+      interactionId: "real-interaction",
+    };
+    const stranger = sender.id + 1;
+    const { executionId, toolCallId } = callKey(block.id);
+    const expectNothingFor = async (interactionId: string) => {
+      const other = { ...query, senderId: stranger, interactionId };
+      expect(await wiring.answer({ ...other, decision: "approved" })).toBe(
+        "unknown",
+      );
+      expect(await wiring.get(other)).toEqual({ kind: "unavailable" });
+    };
+    try {
+      await vi.waitFor(async () =>
+        expect(await wiring.get(query)).toMatchObject({ kind: "awaiting" }),
+      );
+      await expectNothingFor(query.interactionId);
+      await expectNothingFor("no-such-interaction");
+      for (const id of [toolCallId, "no-such-call"]) {
+        expect(
+          await wiring.get({
+            senderId: stranger,
+            projectId: query.projectId,
+            executionId,
+            toolCallId: id,
+          }),
+        ).toEqual({ kind: "unavailable" });
+      }
+      // 持ち主の窓が別の作品で答えた時は mismatch のまま。どれも決着させない。
+      expect(
+        await wiring.answer({
+          ...query,
+          projectId: "other-project",
+          decision: "approved",
+        }),
+      ).toBe("mismatch");
+      expect(f.recorder.readInteraction(query.interactionId)).toMatchObject({
+        status: "pending",
+      });
+      expect(await wiring.answer({ ...query, decision: "rejected" })).toBe(
+        "accepted",
+      );
+      await expect(result).resolves.toEqual({ kind: "rejected" });
+      // 閉じた後も、持ち主でない窓には同じ返り。
+      await expectNothingFor(query.interactionId);
+    } finally {
+      f.runs.close(runKey, "stopped");
+      await result;
+    }
+  });
+});
+
 describe("legacy approval hold in the IPC router", () => {
   function router({
     recording = "recorded",
@@ -777,7 +840,9 @@ describe("legacy approval hold in the IPC router", () => {
 });
 
 describe("承認 grant の Native 直前の検査", () => {
-  async function approve() {
+  // 実の交換・対応表・router をつなぐ。旗が閉じている時は、index.ts と同じく
+  // 記録に approvalHold を足さない。
+  async function connect(approvalEnabled: boolean) {
     const f = fixture({ realExchange: true });
     const block = protectedCall("first");
     await recordToolCall(f.recorder, f.run.runId, block);
@@ -806,7 +871,7 @@ describe("承認 grant の Native 直前の検査", () => {
     const recording: LegacyRunRecording = {
       enabled: true,
       recorder,
-      approvalHold: f.hold,
+      ...(approvalEnabled ? { approvalHold: f.hold } : {}),
       lifecycle: {
         recorder: {
           start: vi.fn(),
@@ -834,7 +899,7 @@ describe("承認 grant の Native 直前の検査", () => {
     const wiring = createAgentApprovalIpcWiring({
       runs: f.runs,
       waits: f.waits,
-      legacyApprovalEnabled: true,
+      legacyApprovalEnabled: approvalEnabled,
     });
     const register = (runRecording: LegacyRunRecording) => {
       const handle = vi.mocked(ipcMain.handle);
@@ -875,6 +940,67 @@ describe("承認 grant の Native 直前の検査", () => {
           ),
         );
     };
+    return {
+      f,
+      block,
+      recorder,
+      writer,
+      finishWithoutMessages,
+      recording,
+      register,
+    };
+  }
+
+  it("承認の旗が閉じている間は、受け口の begin・answer・get が何も変えず、許可も出さない", async () => {
+    const { f, block, recorder, writer, recording, register } =
+      await connect(false);
+    const invoke = register(recording);
+    await expect(invoke(SEND_AGENT_MESSAGE, args)).resolves.toMatchObject({
+      ok: true,
+    });
+    const { executionId, toolCallId } = callKey(block.id);
+    const call = { executionId, toolCallId };
+    const projectId = runKey.projectId;
+    const before = structuredClone(recorder.readToolCall(f.run.runId, call));
+
+    await expect(invoke(AGENT_APPROVAL_BEGIN_COMMAND, call)).resolves.toEqual({
+      ok: true,
+      value: { kind: "refused", reason: "unavailable" },
+    });
+    await expect(
+      invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
+        projectId,
+        interactionId: "real-interaction",
+        decision: "approved",
+      }),
+    ).resolves.toEqual({ ok: true, value: "unknown" });
+    for (const query of [
+      { projectId, interactionId: "real-interaction" },
+      { projectId, ...call },
+    ]) {
+      await expect(invoke(AGENT_APPROVAL_GET_COMMAND, query)).resolves.toEqual({
+        ok: true,
+        value: { kind: "unavailable" },
+      });
+    }
+
+    expect(f.waits.size).toBe(0);
+    expect(f.setTimer).not.toHaveBeenCalled();
+    expect(f.onChanged).not.toHaveBeenCalled();
+    expect(recorder.readToolCall(f.run.runId, call)).toEqual(before);
+    expect(writer).not.toHaveBeenCalled();
+  });
+
+  async function approve() {
+    const {
+      f,
+      block,
+      recorder,
+      writer,
+      finishWithoutMessages,
+      recording,
+      register,
+    } = await connect(true);
     const invoke = register(recording);
     await expect(invoke(SEND_AGENT_MESSAGE, args)).resolves.toEqual({
       ok: true,
@@ -906,11 +1032,12 @@ describe("承認 grant の Native 直前の検査", () => {
       origin: "ai-apply",
       projectId: runKey.projectId,
       sessionId: callerIdentity.sessionId,
-      requestId: agentAuthorityRequestId(
-        block.name,
-        runKey.projectId,
+      requestId: agentAuthorityRequestId({
+        toolName: block.name,
+        projectId: runKey.projectId,
+        executionId,
         toolCallId,
-      ),
+      }),
       toolCallId,
       executionId,
       chatMessageId: grant.chatMessageId,
