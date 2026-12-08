@@ -143,16 +143,20 @@ export default function RememberRuleSection({
   const reapply = useCallback(
     async (entries: readonly PendingReapply[]) => {
       setDone(null);
-      const { summaries, failed } = await reapplyRuleRevisions(
+      const { summaries, failed, reloadFailed } = await reapplyRuleRevisions(
         projectId,
         entries,
         { refreshReview: refreshCodexStructureReviewAfterRuleReapply },
       );
+      // 読み直しに失敗すると確認画面の中身ごと消えるので、画面の外に知らせる。
+      if (!failed && reloadFailed) {
+        toast.warning(t("codex.rememberRule.reloadFailed"));
+      }
       if (!failed && summaries.learn && mounted.current) {
         setDone(summaries.learn);
       }
     },
-    [projectId],
+    [projectId, t],
   );
 
   const remember = useCallback(async () => {

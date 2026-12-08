@@ -28,8 +28,10 @@ export interface CodexEntityProposalCardProps {
 }
 
 function statusGlyph(proposal: CodexEntityReviewProposal): string {
+  // 適用できない提案と覚えた規則が変わった提案も、拒否・保留した後はその判断の印を出す。
+  if (proposal.status === "rejected") return "☒";
+  if (proposal.status === "deferred" || proposal.status === "held") return "…";
   if (proposal.applicability === "blocked") return "⊘";
-  // 覚えた規則が変わった提案は、作者が拒否・保留した後はその判断の印を出す。
   if (
     isLearnedRuleChangeBlocked(proposal) &&
     proposal.status === "unreviewed"
@@ -37,8 +39,6 @@ function statusGlyph(proposal: CodexEntityReviewProposal): string {
     return "⊘";
   }
   if (proposal.status === "approved") return "☑";
-  if (proposal.status === "rejected") return "☒";
-  if (proposal.status === "deferred" || proposal.status === "held") return "…";
   return "□";
 }
 
@@ -73,6 +73,15 @@ export function CodexEntityProposalCard({
   const applied = Boolean(proposal.application);
   const ruleChanged = isLearnedRuleChangeBlocked(proposal);
   const ruleConflict = isLearnedRuleConflictShown(proposal);
+  // 結び付けが未解決の提案は、承認はできないが拒否と保留はできる。
+  const unresolvedBinding =
+    proposal.proposal.payload.binding.kind === "unresolved";
+  // 覚えた「別人」の規則で候補が変わり、まとめて承認から外れた確認待ちの提案。
+  const ruleChangedCandidates =
+    proposal.identityRuleExclusionApplied === true &&
+    proposal.status === "unreviewed" &&
+    !applied &&
+    !ruleChanged;
   const safeHint =
     !ruleChanged &&
     !blocked &&
@@ -143,6 +152,14 @@ export function CodexEntityProposalCard({
               )}
             </span>
           )}
+          {ruleChangedCandidates && (
+            <span
+              className="block text-[10px] text-amber-700 dark:text-amber-400"
+              data-testid="codex-entity-rule-candidates-note"
+            >
+              {t("codex.structureReview.entityCard.ruleChangedCandidates")}
+            </span>
+          )}
           {ruleConflict && (
             <span
               className="block text-[10px] text-amber-700 dark:text-amber-400"
@@ -184,16 +201,18 @@ export function CodexEntityProposalCard({
         </span>
       </button>
 
-      {!blocked && !applied && (
+      {(!blocked || unresolvedBinding) && !applied && (
         <div className="flex flex-wrap gap-1 pl-6">
-          <button
-            type="button"
-            className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-            disabled={ruleChanged || proposal.status === "approved"}
-            onClick={() => onDecide?.("approved")}
-          >
-            {t("codex.structureReview.entityCard.approve")}
-          </button>
+          {!blocked && (
+            <button
+              type="button"
+              className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
+              disabled={ruleChanged || proposal.status === "approved"}
+              onClick={() => onDecide?.("approved")}
+            >
+              {t("codex.structureReview.entityCard.approve")}
+            </button>
+          )}
           <button
             type="button"
             className="rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent disabled:opacity-40"

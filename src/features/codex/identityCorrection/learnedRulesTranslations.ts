@@ -54,6 +54,10 @@ export const LEARNED_RULES_TRANSLATIONS = {
           identityRuleExcluded:
             "この表記は、覚えた規則でこの項目への結び付けから除外されています。もう一度解析してください。",
         },
+        entityCard: {
+          ruleChangedCandidates:
+            "覚えた規則で候補が変わったため、この提案は 1 件ずつ確認してください。",
+        },
       },
       rememberRule: {
         title: "次からも覚える",
@@ -63,6 +67,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
         replace: "置き換えて覚える",
         done: "覚えました。確認待ち {{count}} 件の結び先を直しました。",
         failed: "覚えましたが、確認待ちへの反映に失敗しました",
+        reloadFailed: "覚えました。ただし、確認画面の読み直しに失敗しました。",
         retry: "もう一度反映する",
       },
       rebindRule: {
@@ -135,6 +140,10 @@ export const LEARNED_RULES_TRANSLATIONS = {
           identityRuleExcluded:
             "A learned rule excludes this entry as a match for this surface. Run Analyze again.",
         },
+        entityCard: {
+          ruleChangedCandidates:
+            "A learned rule changed the candidates. Review this proposal on its own.",
+        },
       },
       rememberRule: {
         title: "Remember for next time",
@@ -143,6 +152,7 @@ export const LEARNED_RULES_TRANSLATIONS = {
         replaceBody: "“{{surface}}” is remembered as “{{previous}}”.",
         replace: "Replace and remember",
         done: "Remembered. Re-bound {{count}} proposals waiting for review.",
+        reloadFailed: "Remembered, but the review screen couldn't be reloaded.",
         failed:
           "Remembered, but updating the proposals waiting for review failed",
         retry: "Update again",
