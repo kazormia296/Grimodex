@@ -63,7 +63,6 @@ export function applySceneSidecars(
   sceneId: string,
   sidecars: ResolvedAnchorLoads,
   isCancelled: () => boolean,
-  includeForeshadow = true,
 ): void {
   // A workspace switch can finish the old DB reads after the new document is
   // already being loaded. Drop the entire stale projection, including its
@@ -95,7 +94,7 @@ export function applySceneSidecars(
         : [];
     const authorshipType = editor.schema.marks["authorship"];
     const willApplyAuthorship = markData.length > 0 && !!authorshipType;
-    const foreshadowMarks = includeForeshadow ? sidecars.foreshadowMarks : [];
+    const foreshadowMarks = sidecars.foreshadowMarks;
     const willApplyForeshadow = foreshadowMarks.length > 0;
 
     if (willApplyAuthorship || willApplyForeshadow) {
