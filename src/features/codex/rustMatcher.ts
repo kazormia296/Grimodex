@@ -165,8 +165,12 @@ export async function matchText(
 }
 
 /**
- * Rebuild matcher (if needed) then match, returning deduplicated CodexMatchTarget list.
+ * Match and return the deduplicated CodexMatchTarget list.
  * One-shot wrapper for callers that just need "which entries are mentioned".
+ *
+ * Does not go through `rebuildMatcher`, which waits while a Project is loading:
+ * a Project or Workspace switch holds that load gate while it drains the
+ * post-save mention scans that call this, so waiting here never finishes.
  */
 export async function findMentionedEntriesAsync(
   text: string,
@@ -178,7 +182,6 @@ export async function findMentionedEntriesAsync(
     return findMentionedEntries(text, entries);
   }
 
-  await rebuildMatcher(entries);
   const matches = await matchText(text, entries);
 
   const seen = new Set<string>();

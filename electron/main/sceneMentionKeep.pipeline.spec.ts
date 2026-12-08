@@ -23,6 +23,8 @@ const mocks = vi.hoisted(() => ({
   sender: { id: 7, isDestroyed: () => false, once: () => undefined },
   userData: "",
   calls: [] as string[],
+  // 走査の項目の読みの返事を 1 回だけ預かる。
+  hold: null as null | { reached: () => void; release: Promise<void> },
 }));
 
 vi.mock("electron", () => ({
@@ -134,6 +136,17 @@ interface RendererModules {
       doc: ProseMirrorNode,
     ): Promise<{ binding: TreeBinding }>;
   };
+  "@/features/project/projectLoadGate": {
+    isProjectLoading(): boolean;
+  };
+  "@/features/project/projectStore": {
+    useProjectStore: {
+      getState(): {
+        createNewProject(input: { title: string }): Promise<unknown>;
+        loadProject(projectId: string): Promise<void>;
+      };
+    };
+  };
   "@/lib/quiescenceProviders": {
     flushQuiescenceProviderStage(stage: "scoped-mutations"): Promise<void>;
   };
@@ -160,7 +173,23 @@ function dispatchToMain(channel: string, ...args: unknown[]) {
   const handler = mocks.handlers.get(channel);
   if (!handler) throw new Error(`No IPC handler for ${channel}`);
   if (channel === IPC.invoke) mocks.calls.push(String(args[0]));
-  return handler({ sender: mocks.sender }, ...args);
+  const reply = handler({ sender: mocks.sender }, ...args);
+  const hold = mocks.hold;
+  const sql = String((args[1] as { sql?: string } | undefined)?.sql ?? "");
+  if (
+    hold &&
+    args[0] === "db_execute" &&
+    sql.includes("excluded_aliases") &&
+    sql.includes("codex_entries")
+  ) {
+    mocks.hold = null;
+    return Promise.resolve(reply).then(async (value) => {
+      hold.reached();
+      await hold.release;
+      return value;
+    });
+  }
+  return reply;
 }
 
 async function linkedEntries(): Promise<string[]> {
@@ -185,7 +214,7 @@ async function open(target: string): Promise<void> {
   );
 }
 
-async function save(text: string): Promise<void> {
+async function saveWithoutWaiting(text: string): Promise<void> {
   const { useTreeStore } = await renderer("@/features/tree/treeStore");
   useTreeStore.setState({
     projectId: PROJECT,
@@ -198,6 +227,10 @@ async function save(text: string): Promise<void> {
     schema.node("paragraph", null, [schema.text(text)]),
   ]);
   binding = (await saveEditorDocument(binding!, doc)).binding;
+}
+
+async function save(text: string): Promise<void> {
+  await saveWithoutWaiting(text);
   const { flushQuiescenceProviderStage } = await renderer(
     "@/lib/quiescenceProviders",
   );
@@ -333,4 +366,50 @@ it("一部の項目の照合が重なっても、全項目の走査は紐づけ�
     expect(names(full)).toEqual(["アリス", "クロエ"]);
     expect(names(partialFirst)).toEqual(["アリス"]);
   }
+}, 120_000);
+
+/**
+ * 保存の直後に走り始めた走査が項目を読んでいる間に、切り替えを始める。切り替えは
+ * 読込の門を取ってから走査の終わりを待つので、走査が読込の終わりを待つと戻らない。
+ */
+async function switchDuringScan(
+  text: string,
+  start: () => Promise<unknown>,
+): Promise<void> {
+  const { isProjectLoading } = await renderer(
+    "@/features/project/projectLoadGate",
+  );
+  let reached!: () => void;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (reached = resolve));
+  mocks.hold = {
+    reached,
+    release: new Promise<void>((resolve) => (release = resolve)),
+  };
+  await saveWithoutWaiting(text);
+  await held;
+  const switched = start().then(() => "switched");
+  await vi.waitFor(() => expect(isProjectLoading()).toBe(true));
+  release();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stuck = new Promise<string>((resolve) => {
+    timer = setTimeout(() => resolve("stuck"), 15_000);
+  });
+  expect(await Promise.race([switched, stuck])).toBe("switched");
+  clearTimeout(timer);
+}
+
+it("保存後の走査の途中で切り替えを始めても、切り替えが終わる", async () => {
+  const { useProjectStore } = await renderer("@/features/project/projectStore");
+  // 作業場の切り替え。走査は切り替え前の作業場へ書き終わる。
+  await save(TEXT);
+  await switchDuringScan("アリスだけが来た。", () => open(otherWorkspace));
+  await open(workspace);
+  expect(await linkedEntries()).toEqual(["entry-alice"]);
+  // 作品の切り替え。
+  await switchDuringScan(TEXT, () =>
+    useProjectStore.getState().createNewProject({ title: "二つ目" }),
+  );
+  await useProjectStore.getState().loadProject(PROJECT);
+  expect(await linkedEntries()).toEqual(["entry-alice", "entry-chloe"]);
 }, 120_000);

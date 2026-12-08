@@ -220,6 +220,25 @@ describe("native matcher keys", () => {
     expect(native.rebuilds()).toBe(2);
   });
 
+  it("matches without waiting for a Project load that is draining scans", async () => {
+    fakeNative();
+    const { findMentionedEntriesAsync: find } = await load();
+    const gate = await import("@/features/project/projectLoadGate");
+    vi.mocked(gate.isProjectLoading).mockReturnValue(true);
+    vi.mocked(gate.whenProjectLoadDone).mockReturnValue(
+      new Promise<void>(() => undefined),
+    );
+    try {
+      const mentioned = await find("t", [
+        { id: "a", name: "Alice", type: "character" },
+      ]);
+      expect(mentioned.map((entry) => entry.id)).toEqual(["a"]);
+    } finally {
+      vi.mocked(gate.isProjectLoading).mockReturnValue(false);
+      vi.mocked(gate.whenProjectLoadDone).mockResolvedValue(undefined);
+    }
+  });
+
   it("does not remember a rebuild that failed", async () => {
     let attempts = 0;
     vi.mocked(invoke).mockImplementation(async (command) => {
