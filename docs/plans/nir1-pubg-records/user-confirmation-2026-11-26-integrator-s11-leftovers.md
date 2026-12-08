@@ -5137,3 +5137,19 @@ Your questions have been answered: "公開版（v2.0.10）からの不具合で�
 
 - 読み（担当と統合者の読み。利用者の言葉ではない）：1 は A。紐づけが外れる項目・断片がある時だけ、執筆の記録に 1 行（項目と断片の id、種類、時刻、鎖の hash）と通知を足す。会話・発言の id・題・文は入れない。2 は、今の絞った使い方でクレジットを使ってよい。3 は、A3 の Codex の指定（gpt-6.2-sol、high）を、モデルか effort を下げて使う形に置き換える。
 - 確認の範囲：1 は K3/2 の CW の条件と DR-DA2-50 のうち、この 1 行と通知だけを変える。restricted の下でも増える。ほかの会話の書込み、保存範囲、送信先は変えない。契約の追補の文は M3 が起こす。2 は 12-10 17 時ごろの枠の戻りまで。3 は A3 の実装だけ。A3 の再開の時期は含まない。
+
+### 問 156 の問い 1 による K3/2 の追補（起案者の文。利用者の言葉ではない）
+
+- 起案は M3、統合者が 2026-12-08 に確かめた。K3/2 の本文（`nir1-d2a-activation-proposal-2-draft.md`）は SHA-256 で固定した確認済みの版なので書き換えず、追補の正本をここに置く。
+
+> **追補（問 156。2026-12-08）** 条件 2 の「行を挿入しない」と、条件 3 の「4〜6 は行を消すだけ」に、次の 1 つの例外を置く。K3/2 の本文の「行を挿入せず」（restricted の chat の書込みの箇条、RW の行、DSN の chat の書込みの行）も、この例外を除いて読む。
+>
+> 8. 出典が外れる記録: 4〜6 が消す `chat_messages` の行（5 と 6 では、会話の削除の連鎖で消える行を含む）を `source_chat_message_id` に持つ Codex の entry か snippet が 1 つでもあるときに限り、削除と同じ transaction で次を足す。
+>    - `change_events` に、その entry や snippet を持つ project ごとに 1 行。domain は `narrative`、op_type は `chat.source-unlink`、entity は project。payload は `codexEntryIds` と `snippetIds`（ID の配列）だけ。ほかは行の共通の欄（通番、時刻、鎖の hash、行の ID）と、固定の session id `native-chat-source-unlink`。
+>    - Narrative Change Feed の通知：`narrative_change_transactions` に 1 行、`narrative_change_events` に対象ごとの行、`narrative_change_object_heads` の更新。入るのは対象の ID、版、指紋（前と後）、変わった欄 `/sourceChatMessageId`。
+>    - 会話と発言の ID、会話の題、本文、role、model は入れない。
+>    - 対象が 1 つも無いときは、どの表にも 1 行も足さない。
+>    - restricted でも unrestricted でも同じ。
+>    - 記録を足せないときは、削除ごと取り消す。対象の通知の連続がすでに食い違っている場合（開発中の版で壊れた行を想定）は、その行を出典に持つ会話や発言の削除が新しく拒まれ、何も変わらない。typed な理由（`CHAT_WRITE_REFUSED:`）は新設せず、ほかの想定外の失敗と同じく Native の失敗（`NARRATIVE_CHANGE_FEED_DISCONTINUITY`。対象の ID と指紋を含み、平文は含まない）が返り、画面は今ある削除失敗の知らせを出す。
+>    - 変えないもの：command、引数、返す値、route の区分、`chat_sessions` と `chat_messages` に行を足さないこと、残る chat の行を書き換えないこと、capture と message version の表を直接は書かないこと、条件 4。
+>    - 開示：この行から、いつごろ会話か発言を消したかが分かる。行は project を削除するまで残り、backup と、利用者が書き出す AI 監査の `change_events.jsonl` に含まれる。前の指紋は、消した発言の ID を含む写し全体の hash で、ID は取り出せない。
