@@ -148,6 +148,14 @@ function advancePhaseHistoryVersion(
   phaseHistoryVersionAliases.set(phaseId, aliases);
 }
 
+/**
+ * 履歴の段になる独自項目の書込みは、古い段の版もたどれるようにする（間の外の書込みは
+ * つながらない）。段にならない書込みで呼ぶと、古い段がその値ごと戻してしまう。
+ */
+function trackRecordedFieldWrite(phaseId: string, baseVersion: number): void {
+  advancePhaseHistoryVersion(phaseId, baseVersion, baseVersion + 1);
+}
+
 const phaseFieldsWriterId = createEditorInstanceId("phase-fields");
 
 /**
@@ -228,6 +236,7 @@ async function replayDetailOverride(
       baseVersion: phase.version,
       detailOverrides: next,
     });
+    trackRecordedFieldWrite(phaseId, phase.version);
     if (stale()) return;
     invalidatePhaseEntryLoads(entryId);
     usePhaseStore.setState((state) => ({
@@ -378,7 +387,6 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           id: cap.phase.entryId,
           phaseId: cap.phase.id,
         },
-        retainOnVersionConflict: true,
         async undo() {
           if (get().projectEpoch !== cap.projectEpoch) return;
           await cap.stickies.capture();
@@ -553,7 +561,6 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         id: cap.before.entryId,
         phaseId: cap.id,
       },
-      retainOnVersionConflict: true,
       async undo() {
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.before.entryId);
@@ -698,7 +705,6 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         id: cap.phase.entryId,
         phaseId: cap.phase.id,
       },
-      retainOnVersionConflict: true,
       async undo() {
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.phase.entryId);
@@ -914,6 +920,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     });
 
     if (useGlobalHistoryStore.getState().isReplaying) return;
+    trackRecordedFieldWrite(phaseId, loadedVersion);
 
     const cap = {
       phaseId,
@@ -996,6 +1003,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
     if (!beforeOverride) return;
     if (useGlobalHistoryStore.getState().isReplaying) return;
+    trackRecordedFieldWrite(phaseId, loadedVersion);
 
     const step = { phaseId, definitionId, entryId, projectEpoch: epoch };
     const removed = beforeOverride.value ?? null;

@@ -16,8 +16,22 @@ type Rows = Record<string, string | null>;
 const db = vi.hoisted(() => ({
   phase: null as unknown as Record<string, unknown> & { version: number },
   rows: {} as Record<string, string | null>,
+  deleted: false,
   /** 版を読んだ直後に 1 回だけ走る、別の書き手の書込み。 */
   afterRead: null as null | (() => void),
+  /** 付箋の控えの途中で 1 回だけ走る処理（欄を離れて始まった保存の完了）。 */
+  duringCapture: null as null | (() => Promise<void>),
+}));
+
+vi.mock("@/features/editor/stickies/ownerStickyMemory", () => ({
+  createOwnerStickyMemory: () => ({
+    capture: async () => {
+      const run = db.duringCapture;
+      db.duringCapture = null;
+      await run?.();
+    },
+    restore: async () => {},
+  }),
 }));
 
 vi.mock("./phaseApi", async () => {
@@ -41,6 +55,14 @@ vi.mock("./phaseApi", async () => {
       return read;
     }),
     listDetailOverridesByPhaseIds: vi.fn(async () => overrides()),
+    createPhase: vi.fn(async () => ({ ...db.phase })),
+    deletePhase: vi.fn(
+      async (_id: string, opts: { expectedVersion?: number }) => {
+        check(opts.expectedVersion);
+        db.deleted = true;
+        return true;
+      },
+    ),
     updatePhase: vi.fn(
       async (
         _id: string,
@@ -99,6 +121,8 @@ beforeEach(() => {
   dropped.length = 0;
   setHistoryDropHandler((cmd) => dropped.push(cmd.label));
   db.afterRead = null;
+  db.duringCapture = null;
+  db.deleted = false;
   db.rows = { a: "A0" };
   db.phase = {
     id: "phase-1",
@@ -130,6 +154,26 @@ beforeEach(() => {
 });
 
 describe("段階の履歴：後から別の変更があった段", () => {
+  it.each([false, true])(
+    "Ctrl+Z を続けると、外の値を残して前の操作へ進む（読み直し後=%s）",
+    async (reloaded) => {
+      await set("b", "B1");
+      await set("a", "A1");
+      await store().updatePhase("phase-1", { label: "L1" });
+      outsideWrite((rows) => (rows.a = "外"), reloaded);
+
+      await history().undo(); // 段階の更新：版が違うので外す
+      await history().undo(); // 項目 a：値が違うので外す
+      await history().undo(); // 項目 b：外の変更が無いので戻る
+
+      expect(db.rows).toEqual({ a: "外" });
+      expect(db.phase.label).toBe("L1");
+      expect(history().past).toEqual([]);
+      expect(history().future).toHaveLength(1);
+      expect(dropped).toHaveLength(2);
+    },
+  );
+
   it("Redo も、外の値を残して次の操作へ進む", async () => {
     await set("a", "A1");
     await set("b", "B1");
@@ -175,6 +219,59 @@ describe("段階の履歴：後から別の変更があった段", () => {
 
     expect(db.rows.a).toBe("外");
     expect(history().future).toEqual([]);
+  });
+
+  it("照合の後に別の項目が書かれても、読んだ版で拒まれてその値が残る", async () => {
+    await set("a", "A1");
+    db.afterRead = () => outsideWrite((rows) => (rows.c = "外"));
+
+    await history().undo();
+
+    expect(db.rows).toEqual({ a: "A1", c: "外" });
+    expect(history().past).toEqual([]);
+    expect(history().future).toEqual([]);
+  });
+
+  it("独自項目を変えた後も、先の段階の更新を戻して、やり直せる", async () => {
+    await store().updatePhase("phase-1", { label: "L1" });
+    await set("a", "A1");
+    await store().deleteDetailOverride("phase-1", "a");
+
+    for (let i = 0; i < 3; i++) await history().undo();
+    expect([db.phase.label, db.rows]).toEqual(["L0", { a: "A0" }]);
+    for (let i = 0; i < 3; i++) await history().redo();
+    expect([db.phase.label, db.rows]).toEqual(["L1", {}]);
+    expect(dropped).toEqual([]);
+  });
+
+  it("外の書込みの後に独自項目を変えても、更新の段は外の値を上書きしない", async () => {
+    await store().updatePhase("phase-1", { label: "L1" });
+    outsideWrite(() => {
+      db.phase = { ...db.phase, label: "外の名前" };
+    }, true);
+    await set("a", "A1");
+
+    await history().undo(); // 独自項目は戻る
+    await history().undo(); // 段階の更新は外す
+
+    expect([db.phase.label, db.rows]).toEqual(["外の名前", { a: "A0" }]);
+    expect(history().past).toEqual([]);
+    expect(dropped).toHaveLength(1);
+  });
+
+  it("作成の取り消しの途中で終わった保存の値を、段階ごと消さない", async () => {
+    await store().createPhase({
+      entryId: "entry-1",
+      anchorNodeId: "scene-1",
+      label: "L0",
+    });
+    db.duringCapture = () => set("a", "打った値");
+
+    await history().undo();
+
+    expect(db.rows.a).toBe("打った値");
+    expect(db.deleted).toBe(false);
+    expect(dropped).toHaveLength(1);
   });
 
   it("外の変更が無ければ、独自項目の取り消しとやり直しは今までどおり", async () => {

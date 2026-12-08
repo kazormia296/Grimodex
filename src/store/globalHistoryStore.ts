@@ -58,9 +58,9 @@ export interface HistoryCommand {
   /** Exact editor document affected by the command, when one exists. */
   documentKey?: DocumentKey;
   /**
-   * Keep this command on its source stack when replay hits a version conflict.
-   * Phase replay uses this so a failed CAS is visible and does not silently
-   * consume the user's undo/redo entry.
+   * Keep this command on its source stack when replay hits a version conflict,
+   * so a failed CAS does not consume the user's undo/redo entry. Without it the
+   * command is dropped and announced.
    */
   retainOnVersionConflict?: boolean;
   undo: AsyncFn;
