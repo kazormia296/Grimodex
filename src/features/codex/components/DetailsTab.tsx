@@ -752,12 +752,31 @@ export function DetailsTab({
 
   const handlePhaseKeepMine = useCallback(async () => {
     if (!phaseSessionId) return;
-    await refreshPhaseBinding(phaseSessionId);
-    // 手元の版を残すと選んだので、比べずに書く。
+    const { latest, editState } = await refreshPhaseBinding(phaseSessionId);
+    // 打って土台から変えた欄は、手元の版を残すと選んだので比べずに書く。
     for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
       const draft = drafts.current.get(phaseSessionId);
-      if (draft) draft.verify = false;
+      if (!draft) continue;
+      if (draft.value === draft.base) drafts.current.delete(phaseSessionId);
+      else draft.verify = false;
     }
+    // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
+    if (activePhaseId === phaseSessionId) {
+      if (!pendingPhaseSummariesRef.current.has(phaseSessionId)) {
+        setPhaseSummaryLocal(
+          editState?.targetPhase?.id === phaseSessionId
+            ? (editState.summary ?? "")
+            : (latest?.summaryOverride ?? ""),
+        );
+      }
+      if (
+        !bodyWriteBlocked &&
+        !pendingPhaseContentsRef.current.has(phaseSessionId)
+      ) {
+        setPhaseContentReloadToken((token) => token + 1);
+      }
+    }
+    clearPhaseDirtyIfSettled(phaseSessionId);
     if (bodyWriteBlocked && phaseSessionDocumentKey) {
       // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
       const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
@@ -780,6 +799,7 @@ export function DetailsTab({
       schedulePhaseContentSave();
     }
   }, [
+    activePhaseId,
     bodyWriteBlocked,
     cancelPhaseSummarySave,
     clearPhaseDirtyIfSettled,

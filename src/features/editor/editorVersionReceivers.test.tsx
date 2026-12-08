@@ -872,4 +872,39 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
     });
     expect(h.rows.get(d.a)!.readings).toContain("しんめい");
   }, 30_000);
+
+  it("段階は、打っていない欄を読み直した値にし、後の打ち足しで外の値を消さない", async () => {
+    const d = seed();
+    seedPhase(d.a);
+    const detail = await openDetail(d.a, "phase.");
+    const key: DocumentKey = { kind: "codex", id: d.a, phaseId: "phase-1" };
+    // 段階の要約欄には目印が無いので、表示の値で取る。
+    const summary = detail.getByDisplayValue("s0") as HTMLTextAreaElement;
+    await type(bodyEditor(detail), "手元");
+    h.phase = {
+      ...h.phase!,
+      summaryOverride: "外の要約",
+      contextModeOverride: "hidden",
+      version: Number(h.phase!.version) + 1,
+    };
+    await conflict(d.a, key);
+    await keep(detail);
+    await waitFor(
+      () => expect(String(h.phase!.contentOverride)).toContain("手元"),
+      { timeout: 8_000 },
+    );
+    expect(h.phase!.summaryOverride).toBe("外の要約");
+    await sleep(200);
+    // 作者は表示されている文に打ち足す。
+    act(() => {
+      fireEvent.change(summary, {
+        target: { value: `${summary.value}の追記` },
+      });
+    });
+    await waitFor(
+      () => expect(h.phase!.summaryOverride).toBe("外の要約の追記"),
+      { timeout: 8_000 },
+    );
+    expect(h.phase!.contextModeOverride).toBe("hidden");
+  }, 30_000);
 });
