@@ -1414,18 +1414,14 @@ fn replay_delete_all(tree: &Tree, origin: &str, req: &str) -> Value {
         .unwrap_or_else(|error| panic!("{origin} delete: {error}"))
 }
 
-/// T5：全部戻した後に redo（root の delete。journal は書き直されない）、再 undo。
-/// 記録にある node はすべて戻る。undo の後に足した node（記録の外）は戻せない。
+/// T5：全部戻した後に何も変えずに redo（root の delete。journal は書き直されない）、
+/// 再 undo。記録にある node はすべて戻り、記録に無い node は戻せない。
 #[test]
 fn redo_then_undo_again_restores_the_recorded_nodes_only() {
     let tree = build_tree();
     for (id, _, _) in TREE_NODES {
         create_wire(&tree.db, undo_node(&tree, id, &format!("undo-{id}"))).expect("undo");
     }
-    // undo の後に章へ足した node（記録に無い）。
-    let mut added = create_payload("added-later", "scene", Some("folder-b"));
-    added["requestId"] = json!("create-added-later");
-    create(&tree.db, added).expect("added after the undo");
     let record_before = journal_record(&tree.db, &tree.receipt);
 
     replay_delete_all(&tree, "redo", "redo-delete-tree");
@@ -1449,6 +1445,40 @@ fn redo_then_undo_again_restores_the_recorded_nodes_only() {
     late["parentId"] = json!("folder-b");
     assert_refused(&tree.db, late, BINDING, "a node the record does not hold");
     assert!(row(&tree.db, "added-later").is_none());
+}
+
+/// T5b：undo の後に章へ足した node（記録に無い）があれば、redo は断り、何も消えない。
+#[test]
+fn redo_is_refused_while_a_node_outside_the_record_is_inside() {
+    let tree = build_tree();
+    for (id, _, _) in TREE_NODES {
+        create_wire(&tree.db, undo_node(&tree, id, &format!("undo-{id}"))).expect("undo");
+    }
+    let mut added = create_payload("added-later", "scene", Some("folder-b"));
+    added["requestId"] = json!("create-added-later");
+    create(&tree.db, added).expect("added after the undo");
+    let before = row_counts(&tree.db);
+
+    let error = replay_delete(
+        &tree.db,
+        "folder-a",
+        "redo",
+        &tree.receipt,
+        "redo-delete-tree",
+    )
+    .expect_err("a node the record does not hold is inside");
+
+    assert!(
+        error
+            .to_string()
+            .contains("TREE_DELETE_REDO_CONTENT_CHANGED"),
+        "{error}"
+    );
+    assert_eq!(
+        row_counts(&tree.db),
+        before,
+        "nothing is deleted or written"
+    );
 }
 
 /// T6：子の create の feed event は `create`・before 無しで、delete の event に連なる

@@ -90,6 +90,27 @@ export async function runAuthoritativeMutation<T>(
   }
 }
 
+/**
+ * A scan import writes into its own unpublished project while another project
+ * stays open, so only the Workspace must stay current. The caller must send
+ * `requireScanStaging` so Native refuses any project that is not still staging.
+ */
+export async function runScanStagingMutation<T>(
+  projectId: string,
+  mutation: () => Promise<T>,
+): Promise<T> {
+  const outcome = await runAuthoritativeMutation(
+    captureMutationAuthority(projectId, () => projectId),
+    mutation,
+  );
+  if (outcome.status === "stale") {
+    throw new Error(
+      `Scan import write for Project ${projectId}: the Workspace changed`,
+    );
+  }
+  return outcome.value;
+}
+
 export async function awaitPendingAuthoritativeMutations(): Promise<void> {
   const failures: unknown[] = [];
   while (pendingMutations.size > 0) {

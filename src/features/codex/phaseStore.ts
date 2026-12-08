@@ -6,6 +6,8 @@ import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
 import { writtenVersionOf } from "./writtenVersion";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "./phaseApi";
 import { PhaseVersionConflictError } from "./phaseOcc";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -21,6 +23,11 @@ import {
 } from "./context/sceneTimeIndex";
 import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
+import {
+  createEditorInstanceId,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
 
 export interface PhaseState {
   /** Project-bound async work is allowed to publish only within this epoch. */
@@ -141,6 +148,43 @@ function advancePhaseHistoryVersion(
   phaseHistoryVersionAliases.set(phaseId, aliases);
 }
 
+/**
+ * 履歴の段になる独自項目の書込みは、古い段の版もたどれるようにする（間の外の書込みは
+ * つながらない）。段にならない書込みで呼ぶと、古い段がその値ごと戻してしまう。
+ */
+function trackRecordedFieldWrite(phaseId: string, baseVersion: number): void {
+  advancePhaseHistoryVersion(phaseId, baseVersion, baseVersion + 1);
+}
+
+const phaseFieldsWriterId = createEditorInstanceId("phase-fields");
+
+/**
+ * 独自項目だけの書込み。段階の版は進むが要約と本文は変わらないので、開いている欄と
+ * 中央に版の進みを知らせる。受け手は、持つ版がこの書込みの照合した版の時だけ進む。
+ */
+async function patchPhaseFields(input: {
+  phaseId: string;
+  baseVersion: number;
+  detailOverrides: phaseApi.PatchPhaseAggregateInput["detailOverrides"];
+}): Promise<phaseApi.PatchPhaseAggregateResult> {
+  const result = await phaseApi.patchPhaseAggregate(input);
+  const documentKey = {
+    kind: "codex",
+    id: result.phase.entryId,
+    phaseId: input.phaseId,
+  } satisfies DocumentKey;
+  announcePersistedBinding(
+    documentKey,
+    phaseFieldsWriterId,
+    { ...documentKey, loadedVersion: result.phase.version },
+    undefined,
+    undefined,
+    input.baseVersion,
+    input.baseVersion,
+  );
+  return result;
+}
+
 function notifyPhaseDocumentWrite(
   phase: Pick<CodexEntryPhase, "id" | "entryId">,
   opType: string,
@@ -149,6 +193,81 @@ function notifyPhaseDocumentWrite(
     { kind: "codex", id: phase.entryId, phaseId: phase.id },
     { domain: "codex", opType, entityId: phase.id },
   );
+}
+
+/**
+ * 段階の削除で連鎖して消える付箋の控え（画面のメモリだけ）。`capture` は段階を消す操作の
+ * 直前だけで呼び、`restore` は段階を作り直した後に呼ぶ。どちらも throw しない。
+ */
+/**
+ * 独自項目の取り消しとやり直し。今の値が段の前提 `expected` の時だけ `target` にする。
+ * undefined は上書きなし（継承）で、null や空文字の行とは別。前提が違うか、書く前に版が
+ * 進んでいれば衝突を投げ、段は履歴から外れる。他の失敗は今までどおり段を進める。
+ */
+async function replayDetailOverride(
+  step: {
+    phaseId: string;
+    definitionId: string;
+    entryId: string | undefined;
+    projectEpoch: number;
+  },
+  expected: string | null | undefined,
+  target: string | null | undefined,
+): Promise<void> {
+  const { phaseId, definitionId, entryId, projectEpoch } = step;
+  const stale = () => usePhaseStore.getState().projectEpoch !== projectEpoch;
+  if (stale()) return;
+  try {
+    // 版を先に読む。後で読むと、間の書込みを見ないまま新しい版で上書きする。
+    const phase = await phaseApi.getPhase(phaseId);
+    const rows = await phaseApi.listDetailOverridesByPhaseIds([phaseId]);
+    const row = rows.find((r) => r.definitionId === definitionId);
+    if (!phase || (row ? (row.value ?? null) : undefined) !== expected) {
+      throw new PhaseVersionConflictError(phaseId);
+    }
+    const next = rows
+      .filter((r) => r.definitionId !== definitionId)
+      .map((r) => ({ definitionId: r.definitionId, value: r.value ?? null }));
+    if (target !== undefined) next.push({ definitionId, value: target });
+    if (stale()) return;
+    invalidatePhaseEntryLoads(entryId);
+    const patched = await patchPhaseFields({
+      phaseId,
+      baseVersion: phase.version,
+      detailOverrides: next,
+    });
+    trackRecordedFieldWrite(phaseId, phase.version);
+    if (stale()) return;
+    invalidatePhaseEntryLoads(entryId);
+    usePhaseStore.setState((state) => ({
+      phasesByEntry: entryId
+        ? {
+            ...state.phasesByEntry,
+            [entryId]: (state.phasesByEntry[entryId] ?? []).map((p) =>
+              p.id === phaseId ? patched.phase : p,
+            ),
+          }
+        : state.phasesByEntry,
+      detailOverrides: {
+        ...state.detailOverrides,
+        [phaseId]: patched.overrides,
+      },
+    }));
+  } catch (error) {
+    if (error instanceof PhaseVersionConflictError) throw error;
+    debugLog.error("PhaseStore", "replayDetailOverride", errorDetail(error));
+  }
+}
+
+function createPhaseStickyMemory(phase: { id: string; entryId: string }) {
+  const memory = createOwnerStickyMemory(getCurrentProjectId());
+  return {
+    capture: () =>
+      memory.capture(phase.id, [
+        { kind: "codex", id: phase.entryId, phaseId: phase.id },
+      ]),
+    restore: () => memory.restore(phase.id),
+  };
 }
 
 export const usePhaseStore = create<PhaseState>()((set, get) => ({
@@ -257,6 +376,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         // 読み直した行でなく、作成が書いた版。直後の外の変更を取り消しで消さない。
         deleteVersion: writtenVersionOf(phase),
         logicalVersion: writtenVersionOf(phase),
+        stickies: createPhaseStickyMemory(phase),
       };
       useGlobalHistoryStore.getState().push({
         kind: "phase",
@@ -267,8 +387,9 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           id: cap.phase.entryId,
           phaseId: cap.phase.id,
         },
-        retainOnVersionConflict: true,
         async undo() {
+          if (get().projectEpoch !== cap.projectEpoch) return;
+          await cap.stickies.capture();
           if (get().projectEpoch !== cap.projectEpoch) return;
           invalidatePhaseEntryLoads(cap.phase.entryId);
           cap.deleteVersion = resolvePhaseHistoryVersion(
@@ -334,6 +455,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             };
           });
           notifyPhaseDocumentWrite(restored, "phase.create.redo");
+          // 付箋は通知の後に戻す。この後は段階の一覧を書かない。
+          await cap.stickies.restore();
         },
       });
     }
@@ -438,7 +561,6 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         id: cap.before.entryId,
         phaseId: cap.id,
       },
-      retainOnVersionConflict: true,
       async undo() {
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.before.entryId);
@@ -517,6 +639,12 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       }
     }
     const beforeOverrides = [...(get().detailOverrides[id] ?? [])];
+    // 付箋は段階の削除で連鎖して消えるので、消す前に控える。
+    const stickies = beforePhase ? createPhaseStickyMemory(beforePhase) : null;
+    if (stickies) {
+      await stickies.capture();
+      if (get().projectEpoch !== epoch) return;
+    }
     invalidatePhaseEntryLoads(entryId);
 
     let deleted: boolean;
@@ -557,10 +685,11 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       notifyPhaseDocumentWrite(beforePhase, "phase.delete");
     }
 
-    if (!beforePhase) return;
+    if (!beforePhase || !stickies) return;
     if (useGlobalHistoryStore.getState().isReplaying) return;
 
     const cap = {
+      stickies,
       phase: { ...beforePhase },
       overrides: beforeOverrides.map((ov) => ({ ...ov })),
       projectEpoch: epoch,
@@ -576,7 +705,6 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         id: cap.phase.entryId,
         phaseId: cap.phase.id,
       },
-      retainOnVersionConflict: true,
       async undo() {
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.phase.entryId);
@@ -610,11 +738,17 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         // Restore detail overrides in one aggregate write (single version bump).
         let restoredOverrides = cap.overrides;
         if (cap.overrides.length > 0) {
+          // 消えた欄の分は除く（1 つでもあると全体が拒まれ、付箋も戻らない）。読めなければ
+          // 除かない。空になっても書き、版の照合を残す。
+          const writable = await phaseApi
+            .filterOverridesWithDefinition(cap.overrides)
+            .catch(() => cap.overrides);
           if (get().projectEpoch !== cap.projectEpoch) return;
           const patched = await phaseApi.patchPhaseAggregate({
             phaseId: cap.phase.id,
-            baseVersion: restored.version,
-            detailOverrides: cap.overrides.map((ov) => ({
+            // 読み戻した版でなく、作成が書いた版。直後の外の保存を上書きしない。
+            baseVersion: createdVersion,
+            detailOverrides: writable.map((ov) => ({
               definitionId: ov.definitionId,
               value: ov.value ?? null,
             })),
@@ -648,8 +782,13 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           };
         });
         notifyPhaseDocumentWrite(restored, "phase.delete.undo");
+        // 付箋は通知の後に戻す。この後は段階の一覧を書かない。
+        await cap.stickies.restore();
       },
       async redo() {
+        if (get().projectEpoch !== cap.projectEpoch) return;
+        // 戻した後に足した付箋も次の取り消しで戻せるように、控え直す。
+        await cap.stickies.capture();
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.phase.entryId);
         cap.redoDeleteVersion = resolvePhaseHistoryVersion(
@@ -742,7 +881,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
     let result: phaseApi.PatchPhaseAggregateResult;
     try {
-      result = await phaseApi.patchPhaseAggregate({
+      result = await patchPhaseFields({
         phaseId,
         baseVersion: loadedVersion,
         detailOverrides,
@@ -781,6 +920,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     });
 
     if (useGlobalHistoryStore.getState().isReplaying) return;
+    trackRecordedFieldWrite(phaseId, loadedVersion);
 
     const cap = {
       phaseId,
@@ -793,127 +933,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     useGlobalHistoryStore.getState().push({
       kind: "phase",
       label: i18next.t("phase.history.detailOverrideUpdated"),
-      async undo() {
-        if (get().projectEpoch !== cap.projectEpoch) return;
-        const currentPhase =
-          (cap.entryId
-            ? (get().phasesByEntry[cap.entryId] ?? []).find(
-                (p) => p.id === cap.phaseId,
-              )
-            : undefined) ?? (await phaseApi.getPhase(cap.phaseId));
-        if (!currentPhase) return;
-        const next =
-          cap.beforeValue === undefined
-            ? (get().detailOverrides[cap.phaseId] ?? [])
-                .filter((ov) => ov.definitionId !== cap.definitionId)
-                .map((ov) => ({
-                  definitionId: ov.definitionId,
-                  value: ov.value ?? null,
-                }))
-            : [
-                ...(get().detailOverrides[cap.phaseId] ?? [])
-                  .filter((ov) => ov.definitionId !== cap.definitionId)
-                  .map((ov) => ({
-                    definitionId: ov.definitionId,
-                    value: ov.value ?? null,
-                  })),
-                {
-                  definitionId: cap.definitionId,
-                  value: cap.beforeValue,
-                },
-              ];
-        invalidatePhaseEntryLoads(cap.entryId);
-        try {
-          const patched = await phaseApi.patchPhaseAggregate({
-            phaseId: cap.phaseId,
-            baseVersion: currentPhase.version,
-            detailOverrides: next,
-          });
-          if (get().projectEpoch !== cap.projectEpoch) return;
-          invalidatePhaseEntryLoads(cap.entryId);
-          set((state) => {
-            if (state.projectEpoch !== cap.projectEpoch) return state;
-            const phases = cap.entryId
-              ? (state.phasesByEntry[cap.entryId] ?? []).map((p) =>
-                  p.id === cap.phaseId ? patched.phase : p,
-                )
-              : undefined;
-            return {
-              ...(cap.entryId && phases
-                ? {
-                    phasesByEntry: {
-                      ...state.phasesByEntry,
-                      [cap.entryId]: phases,
-                    },
-                  }
-                : {}),
-              detailOverrides: {
-                ...state.detailOverrides,
-                [cap.phaseId]: patched.overrides,
-              },
-            };
-          });
-        } catch (error) {
-          if (error instanceof PhaseVersionConflictError) {
-            toast.error(i18next.t("phase.editConflict"));
-          }
-        }
-      },
-      async redo() {
-        if (get().projectEpoch !== cap.projectEpoch) return;
-        const currentPhase =
-          (cap.entryId
-            ? (get().phasesByEntry[cap.entryId] ?? []).find(
-                (p) => p.id === cap.phaseId,
-              )
-            : undefined) ?? (await phaseApi.getPhase(cap.phaseId));
-        if (!currentPhase) return;
-        const next = [
-          ...(get().detailOverrides[cap.phaseId] ?? [])
-            .filter((ov) => ov.definitionId !== cap.definitionId)
-            .map((ov) => ({
-              definitionId: ov.definitionId,
-              value: ov.value ?? null,
-            })),
-          { definitionId: cap.definitionId, value: cap.afterValue },
-        ];
-        invalidatePhaseEntryLoads(cap.entryId);
-        try {
-          const patched = await phaseApi.patchPhaseAggregate({
-            phaseId: cap.phaseId,
-            baseVersion: currentPhase.version,
-            detailOverrides: next,
-          });
-          if (get().projectEpoch !== cap.projectEpoch) return;
-          invalidatePhaseEntryLoads(cap.entryId);
-          set((state) => {
-            if (state.projectEpoch !== cap.projectEpoch) return state;
-            const phases = cap.entryId
-              ? (state.phasesByEntry[cap.entryId] ?? []).map((p) =>
-                  p.id === cap.phaseId ? patched.phase : p,
-                )
-              : undefined;
-            return {
-              ...(cap.entryId && phases
-                ? {
-                    phasesByEntry: {
-                      ...state.phasesByEntry,
-                      [cap.entryId]: phases,
-                    },
-                  }
-                : {}),
-              detailOverrides: {
-                ...state.detailOverrides,
-                [cap.phaseId]: patched.overrides,
-              },
-            };
-          });
-        } catch (error) {
-          if (error instanceof PhaseVersionConflictError) {
-            toast.error(i18next.t("phase.editConflict"));
-          }
-        }
-      },
+      undo: () => replayDetailOverride(cap, cap.afterValue, cap.beforeValue),
+      redo: () => replayDetailOverride(cap, cap.beforeValue, cap.afterValue),
     });
   },
 
@@ -942,7 +963,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
     let result: phaseApi.PatchPhaseAggregateResult;
     try {
-      result = await phaseApi.patchPhaseAggregate({
+      result = await patchPhaseFields({
         phaseId,
         baseVersion: loadedVersion,
         detailOverrides,
@@ -982,125 +1003,15 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
     if (!beforeOverride) return;
     if (useGlobalHistoryStore.getState().isReplaying) return;
+    trackRecordedFieldWrite(phaseId, loadedVersion);
 
-    const cap = {
-      override: { ...beforeOverride },
-      entryId,
-      projectEpoch: epoch,
-    };
+    const step = { phaseId, definitionId, entryId, projectEpoch: epoch };
+    const removed = beforeOverride.value ?? null;
     useGlobalHistoryStore.getState().push({
       kind: "phase",
       label: i18next.t("phase.history.detailOverrideDeleted"),
-      async undo() {
-        if (get().projectEpoch !== cap.projectEpoch) return;
-        const currentPhase =
-          (cap.entryId
-            ? (get().phasesByEntry[cap.entryId] ?? []).find(
-                (p) => p.id === cap.override.phaseId,
-              )
-            : undefined) ?? (await phaseApi.getPhase(cap.override.phaseId));
-        if (!currentPhase) return;
-        const next = [
-          ...(get().detailOverrides[cap.override.phaseId] ?? [])
-            .filter((ov) => ov.definitionId !== cap.override.definitionId)
-            .map((ov) => ({
-              definitionId: ov.definitionId,
-              value: ov.value ?? null,
-            })),
-          {
-            definitionId: cap.override.definitionId,
-            value: cap.override.value ?? null,
-          },
-        ];
-        invalidatePhaseEntryLoads(cap.entryId);
-        try {
-          const patched = await phaseApi.patchPhaseAggregate({
-            phaseId: cap.override.phaseId,
-            baseVersion: currentPhase.version,
-            detailOverrides: next,
-          });
-          if (get().projectEpoch !== cap.projectEpoch) return;
-          invalidatePhaseEntryLoads(cap.entryId);
-          set((state) => {
-            if (state.projectEpoch !== cap.projectEpoch) return state;
-            const phases = cap.entryId
-              ? (state.phasesByEntry[cap.entryId] ?? []).map((p) =>
-                  p.id === cap.override.phaseId ? patched.phase : p,
-                )
-              : undefined;
-            return {
-              ...(cap.entryId && phases
-                ? {
-                    phasesByEntry: {
-                      ...state.phasesByEntry,
-                      [cap.entryId]: phases,
-                    },
-                  }
-                : {}),
-              detailOverrides: {
-                ...state.detailOverrides,
-                [cap.override.phaseId]: patched.overrides,
-              },
-            };
-          });
-        } catch (error) {
-          if (error instanceof PhaseVersionConflictError) {
-            toast.error(i18next.t("phase.editConflict"));
-          }
-        }
-      },
-      async redo() {
-        if (get().projectEpoch !== cap.projectEpoch) return;
-        const currentPhase =
-          (cap.entryId
-            ? (get().phasesByEntry[cap.entryId] ?? []).find(
-                (p) => p.id === cap.override.phaseId,
-              )
-            : undefined) ?? (await phaseApi.getPhase(cap.override.phaseId));
-        if (!currentPhase) return;
-        const next = (get().detailOverrides[cap.override.phaseId] ?? [])
-          .filter((ov) => ov.definitionId !== cap.override.definitionId)
-          .map((ov) => ({
-            definitionId: ov.definitionId,
-            value: ov.value ?? null,
-          }));
-        invalidatePhaseEntryLoads(cap.entryId);
-        try {
-          const patched = await phaseApi.patchPhaseAggregate({
-            phaseId: cap.override.phaseId,
-            baseVersion: currentPhase.version,
-            detailOverrides: next,
-          });
-          if (get().projectEpoch !== cap.projectEpoch) return;
-          invalidatePhaseEntryLoads(cap.entryId);
-          set((state) => {
-            if (state.projectEpoch !== cap.projectEpoch) return state;
-            const phases = cap.entryId
-              ? (state.phasesByEntry[cap.entryId] ?? []).map((p) =>
-                  p.id === cap.override.phaseId ? patched.phase : p,
-                )
-              : undefined;
-            return {
-              ...(cap.entryId && phases
-                ? {
-                    phasesByEntry: {
-                      ...state.phasesByEntry,
-                      [cap.entryId]: phases,
-                    },
-                  }
-                : {}),
-              detailOverrides: {
-                ...state.detailOverrides,
-                [cap.override.phaseId]: patched.overrides,
-              },
-            };
-          });
-        } catch (error) {
-          if (error instanceof PhaseVersionConflictError) {
-            toast.error(i18next.t("phase.editConflict"));
-          }
-        }
-      },
+      undo: () => replayDetailOverride(step, undefined, removed),
+      redo: () => replayDetailOverride(step, removed, undefined),
     });
   },
 

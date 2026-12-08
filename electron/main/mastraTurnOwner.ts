@@ -58,6 +58,7 @@ import {
   type MastraAgentWriteToolName,
 } from "../shared/mastraWriteToolDefinitions.js";
 import { NAPI_COMMANDS, type CommandArgs } from "../shared/ipcContract.js";
+import type { AgentToolRequestIdInput } from "../shared/agentToolRequestId.js";
 import { normalizeMastraAgentWriteInput } from "../shared/agentWriteNormalization.js";
 import type {
   MastraAgentTurnCitation,
@@ -301,11 +302,7 @@ export interface MastraTurnOwnerOptions {
     callerIdentity: unknown,
     deferActivation?: (activate: () => void) => void,
   ) => Promise<unknown>;
-  readonly agentAuthorityRequestId?: (
-    toolName: string,
-    projectId: string,
-    toolCallId: string,
-  ) => string;
+  readonly agentAuthorityRequestId?: (input: AgentToolRequestIdInput) => string;
   readonly bindWriteCapability?: (
     command: string,
     payload: CommandArgs,
@@ -1806,11 +1803,12 @@ export function createMastraTurnOwner(
             if (!args || typeof args !== "object" || Array.isArray(args)) {
               throw new Error("MASTRA_AGENT_WRITE_INPUT_INVALID");
             }
-            const requestId = options.agentAuthorityRequestId?.(
-              name,
-              turn.projectId,
+            const requestId = options.agentAuthorityRequestId?.({
+              toolName: name,
+              projectId: turn.projectId,
+              executionId: grant.executionId,
               toolCallId,
-            );
+            });
             if (!requestId || !options.bindWriteCapability) {
               throw new Error("MASTRA_AGENT_WRITE_BINDING_UNAVAILABLE");
             }

@@ -48,6 +48,7 @@ vi.mock("sonner", () => ({ toast: toastMocks }));
 const inspectorMocks = vi.hoisted(() => ({
   draftRejected: vi.fn(),
   detailRejected: vi.fn(),
+  resolveBaseVersion: vi.fn<() => Promise<number>>(),
 }));
 
 // ── SR announcer をモック（読み込み完了/ズーム通知の発火を検証） ──
@@ -282,7 +283,10 @@ vi.mock("./ChronicleInspector", () => ({
     onPatchDetail?: (
       detail: string,
       baseVersion: number,
-      options?: { preexistingDraft?: boolean },
+      options?: {
+        preexistingDraft?: boolean;
+        resolveBaseVersion?: () => Promise<number>;
+      },
     ) => Promise<{ version: number }>;
     onChangeParticipants?: (
       change: { add: string } | { remove: string },
@@ -349,6 +353,18 @@ vi.mock("./ChronicleInspector", () => ({
         }}
       >
         parallel-patch
+      </button>
+      <button
+        data-testid="resolved-detail-btn"
+        onClick={() => {
+          void Promise.resolve(
+            onPatchDetail?.("確認詳細", event.version, {
+              resolveBaseVersion: inspectorMocks.resolveBaseVersion,
+            }),
+          ).catch(inspectorMocks.detailRejected);
+        }}
+      >
+        resolved-detail
       </button>
       <button
         data-testid="participants-btn"
@@ -1469,6 +1485,50 @@ describe("ChroniclePanel optimistic patch", () => {
       expect(inspectorMocks.draftRejected).toHaveBeenCalledTimes(1);
     });
     expect(toastMocks.error).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("ChroniclePanel の版を読み直して書く詳細の保存", () => {
+  async function openSelected() {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", detail: "旧詳細", version: 5 }),
+    ]);
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.getState().setSelectedEventId("ea");
+    });
+  }
+
+  it("知っている版との大きい方にせず、読み直した版で書く", async () => {
+    await openSelected();
+    inspectorMocks.resolveBaseVersion.mockResolvedValue(3);
+    eventMocks.uiUpdateEvent.mockResolvedValue({ version: 4 });
+
+    fireEvent.click(screen.getByTestId("resolved-detail-btn"));
+
+    await waitFor(() => {
+      expect(eventMocks.uiUpdateEvent).toHaveBeenCalledWith(
+        { eventId: "ea", baseVersion: 3, detail: "確認詳細" },
+        { suppressDocumentNotification: true },
+      );
+    });
+  });
+
+  it("書かないと決まった時は書かず、知らせを重ねない", async () => {
+    await openSelected();
+    inspectorMocks.resolveBaseVersion.mockRejectedValue(
+      new AlreadyNotifiedSaveError("held"),
+    );
+
+    fireEvent.click(screen.getByTestId("resolved-detail-btn"));
+
+    await waitFor(() => {
+      expect(inspectorMocks.detailRejected).toHaveBeenCalledTimes(1);
+    });
+    expect(eventMocks.uiUpdateEvent).not.toHaveBeenCalled();
+    expect(toastMocks.error).not.toHaveBeenCalled();
   });
 });
 

@@ -3,6 +3,7 @@ import {
   codexEntries,
   codexEntryPhases,
   codexPhaseDetailOverrides,
+  codexDetailDefinitions,
   type CodexEntryPhase,
   type CodexPhaseDetailOverride,
 } from "@/db/schema";
@@ -21,6 +22,7 @@ import {
   type CanonicalWriteContext,
 } from "@/features/native-writes/writeContext";
 import { runTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 
 export type { CodexEntryPhase, CodexPhaseDetailOverride };
 
@@ -104,15 +106,39 @@ type CreatePhaseData = {
   updatedAt?: string;
 };
 
+/** 欄の定義が今もある独自項目だけを返す（段階の削除の取り消しで使う）。 */
+export async function filterOverridesWithDefinition<
+  T extends { definitionId: string },
+>(overrides: T[]): Promise<T[]> {
+  const rows = await db
+    .select({ id: codexDetailDefinitions.id })
+    .from(codexDetailDefinitions)
+    .where(
+      inArray(
+        codexDetailDefinitions.id,
+        overrides.map((override) => override.definitionId),
+      ),
+    );
+  const existing = new Set(rows.map((row) => row.id));
+  return overrides.filter((override) => existing.has(override.definitionId));
+}
+
 export async function createPhase(
   data: CreatePhaseData,
-  options: { writeContext?: CanonicalWriteContext } = {},
+  options: {
+    writeContext?: CanonicalWriteContext;
+    /** Only the scan import passes this (see `runScanStagingMutation`). */
+    scanStagingImport?: boolean;
+  } = {},
 ): Promise<CodexEntryPhase> {
   let projectId = await resolveEntryProjectId(data.entryId);
   if (!projectId) {
     throw new Error(`Codex entry '${data.entryId}' not found`);
   }
-  return runTimelapseMutation(projectId, async () => {
+  const run = options.scanStagingImport
+    ? runScanStagingMutation
+    : runTimelapseMutation;
+  return run(projectId, async () => {
     if (Object.prototype.hasOwnProperty.call(data, "contentOverride")) {
       const recheckedProjectId = await resolveEntryProjectId(data.entryId);
       if (!recheckedProjectId || recheckedProjectId !== projectId) {
@@ -148,6 +174,7 @@ export async function createPhase(
           version: data.version ?? 0,
           createdAt,
           detailOverrides: [],
+          ...(options.scanStagingImport ? { requireScanStaging: true } : {}),
         },
       });
       const created = await getPhase(data.id);

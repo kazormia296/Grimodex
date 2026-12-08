@@ -1,4 +1,9 @@
+// @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, vi, type Mock } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { useAutoSave } from "@/hooks/useAutoSave";
+import i18next from "i18next";
+import { toast } from "sonner";
 import { applyAiTreePlan, AiTreePlanError } from "./applyPlan";
 import type { AiTreePlan, ApplyContext } from "./types";
 import type { TreeNodeData, NodeType } from "../treeStore";
@@ -17,6 +22,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/tauri", () => ({ invoke: vi.fn() }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 // 付箋の読み戻しは別の試験。ここでは呼ぶ順序だけを見る（invoke の並びに混ぜない）。
 vi.mock(
   "@/features/editor/stickies/ownerStickyMemory",
@@ -164,6 +170,7 @@ beforeEach(() => {
   h.closeSecondaryTab.mockClear();
   h.pushed = undefined;
   h.isReplaying = false;
+  vi.mocked(toast.error).mockClear();
 });
 
 describe("applyAiTreePlan — orchestration", () => {
@@ -437,6 +444,96 @@ describe("applyAiTreePlan — orchestration", () => {
     await h.pushed!.redo();
     const retryRedo = (invoke as Mock).mock.calls[1][1].payload;
     expect(retryRedo).toEqual(firstRedo);
+  });
+
+  it("notifies once and removes only the refused undo from global history", async () => {
+    const { useGlobalHistoryStore } = await vi.importActual<
+      typeof import("@/store/globalHistoryStore")
+    >("@/store/globalHistoryStore");
+    const history = useGlobalHistoryStore.getState();
+    history.clear();
+    const earlier = {
+      kind: "scenes" as const,
+      label: "Earlier edit",
+      undo: vi.fn().mockResolvedValue(undefined),
+      redo: vi.fn().mockResolvedValue(undefined),
+    };
+    history.push(earlier);
+    setGroupNodes();
+    await applyAiTreePlan(groupPlan, ctx());
+    const undo = vi.fn(h.pushed!.undo);
+    history.push({
+      kind: "scenes",
+      label: "AI outline",
+      undo,
+      redo: h.pushed!.redo,
+    });
+
+    const message =
+      "AI_TREE_PLAN_UNDO_CONTENT_ADDED: version conflict: child node";
+    (invoke as Mock).mockRejectedValueOnce(ipcFailure(message, "failed"));
+    await history.undo();
+    await expect(undo.mock.results[0].value).rejects.toMatchObject({
+      message,
+      historyNoticeHandled: true,
+    });
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("aiTree.undoContentAdded"),
+    );
+    expect(useGlobalHistoryStore.getState().past).toEqual([earlier]);
+    expect(useGlobalHistoryStore.getState().future).toEqual([]);
+    expect(earlier.undo).not.toHaveBeenCalled();
+    expect(h.closeTab).not.toHaveBeenCalled();
+    history.clear();
+  });
+
+  it("refuses the undo before Native while a created node has an unsaved edit", async () => {
+    setGroupNodes();
+    const { createdIds } = await applyAiTreePlan(groupPlan, ctx());
+    const save = vi.fn().mockResolvedValue(undefined);
+    const editor = renderHook(() =>
+      useAutoSave(save, 60_000, {
+        documentKey: () => ({
+          kind: "tree",
+          id: createdIds[0]!,
+          storage: "database",
+        }),
+      }),
+    );
+    act(() => editor.result.current.schedule());
+    (invoke as Mock).mockClear();
+
+    await expect(h.pushed!.undo()).rejects.toMatchObject({
+      message: expect.stringContaining("version conflict"),
+      historyNoticeHandled: true,
+    });
+    expect(invoke).not.toHaveBeenCalledWith(
+      "ai_tree_plan_undo",
+      expect.anything(),
+    );
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("aiTree.undoContentAdded"),
+    );
+    expect(h.closeTab).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+
+    // 開いているだけ（未保存なし）の画面は、取り消しを止めない。
+    act(() => editor.result.current.cancel());
+    await h.pushed!.undo();
+    expect(invoke).toHaveBeenCalledWith("ai_tree_plan_undo", expect.anything());
+    editor.unmount();
+  });
+
+  it("passes through an unrelated undo failure without a toast", async () => {
+    setGroupNodes();
+    await applyAiTreePlan(groupPlan, ctx());
+    const failure = ipcFailure(
+      "AI_TREE_PLAN_VERSION_MISMATCH: existing node",
+      "failed",
+    );
+    (invoke as Mock).mockRejectedValueOnce(failure);
+    await expect(h.pushed!.undo()).rejects.toBe(failure);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it("rotates a confirmed undo identity for the next undo cycle", async () => {

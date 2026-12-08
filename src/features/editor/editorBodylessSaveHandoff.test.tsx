@@ -32,6 +32,10 @@ const h = Object.assign(paneMockState, {
   /** Phase の行（版は項目と別）。 */
   phase: null as null | Record<string, unknown>,
   inheritedPhase: null as null | CodexEntryPhase,
+  /** 次の Phase の保存が確定した直後（読み直しの前）に呼ぶ。 */
+  afterPhaseSave: null as null | (() => void),
+  /** Phase の独自項目の行。 */
+  overrides: [] as { definitionId: string; value: string | null }[],
   /** 次の行の読込みを、呼ばれた時の行のまま待たせる。 */
   holdRead: null as null | Promise<void>,
   /** 本文を運ぶ保存を、版の衝突として拒む。 */
@@ -82,6 +86,7 @@ import { useSnippetStore } from "@/features/snippets/snippetStore";
 import type { Snippet } from "@/features/snippets/api";
 import { useProjectStore } from "@/features/project/projectStore";
 import { codexEntries, codexEntryPhases, events, snippets } from "@/db/schema";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
@@ -152,6 +157,14 @@ function installBridge(kind: Kind) {
           );
           return { ok: true, value: { rows } };
         }
+        if (/from "codex_phase_detail_overrides"/.test(args?.sql ?? "")) {
+          const rows = h.overrides.map((override) => ({
+            phase_id: h.phase!.id,
+            definition_id: override.definitionId,
+            value: override.value,
+          }));
+          return { ok: true, value: { rows } };
+        }
         if (!new RegExp(`from "${tableName}"`).test(args?.sql ?? "")) {
           return { ok: true, value: { rows: [] } };
         }
@@ -166,6 +179,19 @@ function installBridge(kind: Kind) {
       }
       if (
         cmd === "codex_mutate" &&
+        args!.payload!.operation === "phase.aggregate"
+      ) {
+        // 独自項目の書込みも段階の版を進める。
+        const base = Number(args!.payload!.baseVersion);
+        if (base !== Number(h.phase!.version)) {
+          return { ok: false, error: "phase version conflict" };
+        }
+        h.phase = { ...h.phase, version: base + 1 };
+        h.overrides = args!.payload!.detailOverrides as typeof h.overrides;
+        return { ok: true, value: { version: base + 1 } };
+      }
+      if (
+        cmd === "codex_mutate" &&
         args!.payload!.operation === "phase.update"
       ) {
         const payload = args!.payload!;
@@ -176,14 +202,21 @@ function installBridge(kind: Kind) {
         );
         const ok = base === version;
         h.saves.push({ fields, base, ok });
-        if (!ok) return { ok: false, error: "PHASE_VERSION_CONFLICT" };
+        if (!ok) return { ok: false, error: "phase version conflict" };
         const next: Record<string, unknown> = {
           ...h.phase,
           version: version + 1,
         };
         for (const key of fields) next[key] = payload[key];
         h.phase = next;
-        return { ok: true, value: null };
+        const after = h.afterPhaseSave;
+        h.afterPhaseSave = null;
+        after?.();
+        const held = h.holdReply;
+        h.holdReply = null;
+        if (held) await held;
+        // Rust と同じく、書いた版を返す。
+        return { ok: true, value: { version: version + 1 } };
       }
       if (command.test(cmd)) {
         const payload = args!.payload!;
@@ -1527,5 +1560,635 @@ describe("本文を運ばない保存の版の引継ぎ", { timeout: 40_000 }, (
     expect(h.saves.every((x) => x.ok)).toBe(true);
     // 項目の版は変わらない。
     expect(h.row!.version).toBe(0);
+  });
+});
+
+describe("段階の版は、中身と対応する時だけ持つ", { timeout: 40_000 }, () => {
+  function seedPhaseRow() {
+    const d = seed("codex");
+    h.sceneMetaPanelOpen = true;
+    h.inheritedPhase = null;
+    h.overrides = [];
+    h.phase = {
+      id: "phase-1",
+      entryId: d.id,
+      label: "P",
+      anchorNodeId: "scene-1",
+      summaryOverride: "s0",
+      contentOverride: pmDoc("phase."),
+      contextModeOverride: null,
+      version: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    useTreeStore.setState({ activeSceneId: "scene-1" });
+    useGlobalHistoryStore.getState().clear();
+    usePhaseStore.setState({
+      phasesByEntry: { [d.id]: [h.phase as unknown as CodexEntryPhase] },
+      sceneTimeIndex: buildSceneTimeIndex([
+        {
+          id: "scene-1",
+          projectId: PROJECT_ID,
+          parentId: null,
+          nodeType: "scene",
+          sortOrder: "a0",
+          storyTimeOrder: null,
+        } as never,
+      ]),
+      resolutionMode: "reading",
+    });
+    return d;
+  }
+
+  const tab = () =>
+    render(
+      <DetailsTab
+        entry={h.row as unknown as CodexEntry}
+        summary=""
+        onSummaryChange={() => {}}
+        onContentChange={() => {}}
+      />,
+    );
+
+  async function openCenter(d: Doc, text = "phase.") {
+    const before = h.editors.length;
+    render(
+      <EditorPane
+        nodeId={d.id}
+        contentType="codex"
+        groupIndex={0}
+        phaseIdOverride="phase-1"
+        onFocus={() => {}}
+      />,
+    );
+    return editorAfter(before, text);
+  }
+
+  function typeSummary(view: ReturnType<typeof render>, value: string) {
+    const box = view.getByDisplayValue(
+      /^(s0|meta.*|outside)$/,
+    ) as HTMLTextAreaElement;
+    act(() => {
+      fireEvent.change(box, { target: { value } });
+    });
+  }
+
+  /** 次の保存が確定した直後（読み直しの前）に、外が書く。 */
+  function outsideRightAfterNextSave(patch: Record<string, unknown>) {
+    h.afterPhaseSave = () => {
+      h.phase = { ...h.phase, ...patch, version: Number(h.phase!.version) + 1 };
+    };
+  }
+
+  async function summarySaveRuns(act_: () => void) {
+    h.saves.length = 0;
+    act_();
+    await waitFor(() => expect(h.saves.length).toBeGreaterThan(0), {
+      timeout: 8_000,
+    });
+    await sleep(80);
+  }
+
+  const body = () => JSON.stringify(h.phase!.contentOverride);
+
+  it("詳細欄の保存の直後に外が書いたら、詳細欄の次の保存は拒まれる", async () => {
+    seedPhaseRow();
+    const view = tab();
+    await sleep(150);
+    outsideRightAfterNextSave({ summaryOverride: "outside" });
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    await summarySaveRuns(() => typeSummary(view, "meta2"));
+    expect(h.saves.every((x) => !x.ok)).toBe(true);
+    expect(h.phase!.summaryOverride).toBe("outside");
+  });
+
+  it("詳細欄の保存の直後に外が書いた本文を、知らせを受けた中央が上書きしない", async () => {
+    const d = seedPhaseRow();
+    const editor = await openCenter(d);
+    const view = tab();
+    await sleep(150);
+    outsideRightAfterNextSave({ contentOverride: pmDoc("phase. outside") });
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    await type(editor, "[T1]");
+    expect(await save(d)).toBe(false);
+    expect(body()).toContain("outside");
+  });
+
+  it("中央の保存の直後に外が書いた本文を、中央の次の保存が上書きしない", async () => {
+    const d = seedPhaseRow();
+    const editor = await openCenter(d);
+    await type(editor, "[T1]");
+    outsideRightAfterNextSave({ contentOverride: pmDoc("phase. outside") });
+    expect(await save(d)).toBe(true);
+    await sleep(80);
+    await type(editor, "[T2]");
+    expect(await save(d)).toBe(false);
+    expect(body()).toContain("outside");
+  });
+
+  /** 画面の store も読み直した、外の書込み。 */
+  function writeOutside(patch: Record<string, unknown>) {
+    h.phase = { ...h.phase, ...patch, version: Number(h.phase!.version) + 1 };
+    usePhaseStore.setState({
+      phasesByEntry: {
+        [String(h.phase.entryId)]: [h.phase as unknown as CodexEntryPhase],
+      },
+    });
+  }
+
+  const summaryValue = (view: ReturnType<typeof render>) =>
+    (view.getByDisplayValue(/^(s0|meta.*|outside)$/) as HTMLTextAreaElement)
+      .value;
+
+  const preview = (d: Doc, phaseId: string | null) =>
+    act(async () => {
+      useCodexStore.getState().setPreviewPhase(d.id, phaseId);
+      await sleep(60);
+    });
+
+  it("中央が本文を保存した版を、古い要約の詳細欄は取り込まない", async () => {
+    const d = seedPhaseRow();
+    const view = tab();
+    await sleep(150);
+    // 別の窓が要約を変える。この画面の中央は、その後の行を読んで開く。
+    h.phase = { ...h.phase, summaryOverride: "outside", version: 1 };
+    const editor = await openCenter(d);
+    await type(editor, "[T1]");
+    expect(await save(d)).toBe(true);
+    await sleep(80);
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    expect(h.saves.every((x) => !x.ok)).toBe(true);
+    expect(h.phase!.summaryOverride).toBe("outside");
+  });
+
+  it("詳細欄が要約を保存した版を、古い本文の中央は取り込まない", async () => {
+    const d = seedPhaseRow();
+    const editor = await openCenter(d);
+    writeOutside({ contentOverride: pmDoc("phase. outside") });
+    const view = tab();
+    await sleep(150);
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    expect(h.phase!.summaryOverride).toBe("meta");
+    await type(editor, "[T1]");
+    expect(await save(d)).toBe(false);
+    expect(body()).toContain("outside");
+  });
+
+  it("中央と詳細欄を並べて交互に打っても、どれも保存される", async () => {
+    const d = seedPhaseRow();
+    const editor = await openCenter(d);
+    const view = tab();
+    await sleep(150);
+    for (const n of [1, 2, 3]) {
+      await summarySaveRuns(() => typeSummary(view, `meta${n}`));
+      expect(h.saves.every((x) => x.ok)).toBe(true);
+      await type(editor, `[T${n}]`);
+      expect(await save(d)).toBe(true);
+      await sleep(80);
+    }
+    await summarySaveRuns(() => typeSummary(view, "meta4"));
+    expect(h.saves.every((x) => x.ok)).toBe(true);
+    expect(h.phase!.summaryOverride).toBe("meta4");
+    expect(body()).toContain("[T3]");
+  });
+
+  it("プレビューの間に戻った要約は、閉じた時に欄にも出る", async () => {
+    const d = seedPhaseRow();
+    const view = tab();
+    await sleep(150);
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    await preview(d, "__base__");
+    await act(async () => {
+      await useGlobalHistoryStore.getState().undo();
+    });
+    await preview(d, null);
+    expect(h.phase!.summaryOverride).toBe("s0");
+    expect(summaryValue(view)).toBe("s0");
+  });
+
+  it("保存できていない要約の下書きは、プレビューの往復で残り、外の値を上書きしない", async () => {
+    const d = seedPhaseRow();
+    const view = tab();
+    await sleep(150);
+    writeOutside({ summaryOverride: "outside" });
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    await preview(d, "__base__");
+    await preview(d, null);
+    expect(summaryValue(view)).toBe("meta");
+    h.saves.length = 0;
+    typeSummary(view, "meta2");
+    await sleep(2_000);
+    expect(h.phase!.summaryOverride).toBe("outside");
+    expect(h.saves.every((x) => !x.ok)).toBe(true);
+  });
+
+  it("未保存の中央は、本文を書いた相手の保存では版を進めない", async () => {
+    const d = seedPhaseRow();
+    const editor = await openCenter(d);
+    await type(editor, "[T1]");
+    h.phase = {
+      ...h.phase,
+      contentOverride: pmDoc("phase. outside"),
+      version: 1,
+    };
+    const binding = { kind: "codex", id: d.id, phaseId: "phase-1" } as const;
+    act(() => {
+      announcePersistedBinding(
+        binding,
+        createEditorInstanceId("other"),
+        { ...binding, loadedVersion: 1 },
+        undefined,
+        undefined,
+        undefined,
+        0,
+      );
+    });
+    expect(await save(d)).toBe(false);
+    expect(body()).toContain("outside");
+  });
+
+  it("打った直後にプレビューを開いて閉じても、打った要約が残って保存される", async () => {
+    const d = seedPhaseRow();
+    const view = tab();
+    await sleep(150);
+    await summarySaveRuns(() => {
+      typeSummary(view, "meta");
+      act(() => useCodexStore.getState().setPreviewPhase(d.id, "__base__"));
+      act(() => useCodexStore.getState().setPreviewPhase(d.id, null));
+      expect(summaryValue(view)).toBe("meta");
+    });
+    expect(h.saves.every((x) => x.ok)).toBe(true);
+    expect(h.phase!.summaryOverride).toBe("meta");
+    expect(summaryValue(view)).toBe("meta");
+  });
+
+  it("要約の保存の返事を待つ間に打ち足しても、中央も含めて全部保存される", async () => {
+    const d = seedPhaseRow();
+    const editor = await openCenter(d);
+    const view = tab();
+    await sleep(150);
+    const reply = gate();
+    h.holdReply = reply.promise;
+    await summarySaveRuns(() => typeSummary(view, "meta1"));
+    typeSummary(view, "meta2");
+    await sleep(1_300);
+    await act(async () => {
+      reply.open();
+      await sleep(1_600);
+    });
+    expect(h.saves.every((x) => x.ok)).toBe(true);
+    expect(h.phase!.summaryOverride).toBe("meta2");
+    await type(editor, "[T1]");
+    expect(await save(d)).toBe(true);
+    expect(body()).toContain("[T1]");
+  });
+
+  it("詳細欄の要約と本文を交互に打ち、中央を後から保存しても拒まれない", async () => {
+    const d = seedPhaseRow();
+    const before = h.editors.length;
+    const view = tab();
+    const detail = await editorAfter(before, "phase.");
+    await sleep(150);
+    const contentSaves = async (text: string) => {
+      h.saves.length = 0;
+      await type(detail, text);
+      await waitFor(
+        () =>
+          expect(
+            h.saves.some((x) => x.fields.includes("contentOverride")),
+          ).toBe(true),
+        { timeout: 8_000 },
+      );
+      await sleep(80);
+      expect(h.saves.every((x) => x.ok)).toBe(true);
+    };
+    for (const n of [1, 2]) {
+      await summarySaveRuns(() => typeSummary(view, `meta${n}`));
+      expect(h.saves.every((x) => x.ok)).toBe(true);
+      await contentSaves(`[D${n}]`);
+    }
+    expect(h.phase!.summaryOverride).toBe("meta2");
+    expect(body()).toContain("[D2]");
+    const editor = await openCenter(d, "phase.[D1][D2]");
+    await type(editor, "[T1]");
+    expect(await save(d)).toBe(true);
+    expect(body()).toContain("[T1]");
+    expect(body()).toContain("[D2]");
+  });
+
+  /** 項目の詳細欄（中央との本文の受け渡しを持つ実際の配線）を開く。 */
+  async function openHost() {
+    const view = render(<CodexHost />);
+    await waitFor(() =>
+      expect(view.getByDisplayValue("s0")).toBeInTheDocument(),
+    );
+    await sleep(150);
+    return view;
+  }
+
+  /** 中央のタブ（項目の本文を持つと登録する。閉じると詳細欄が読み直す）。 */
+  async function openClosableCenter(d: Doc, text = "phase.") {
+    const before = h.editors.length;
+    const view = render(pane(d, 0));
+    const editor = await editorAfter(before, text);
+    const close = () =>
+      act(async () => {
+        view.unmount();
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      });
+    return { editor, close };
+  }
+
+  /** 別の窓が AI への出し方を変え、中央で本文を保存してから、詳細欄で要約を打つ。 */
+  async function reachRejectedSummary() {
+    const d = seedPhaseRow();
+    const view = await openHost();
+    act(() => writeOutside({ contextModeOverride: "hidden" }));
+    const center = await openClosableCenter(d);
+    await type(center.editor, "[T1]");
+    expect(await save(d)).toBe(true);
+    await sleep(80);
+    await summarySaveRuns(() => typeSummary(view, "meta"));
+    return { d, view, center };
+  }
+
+  async function keepMine(view: ReturnType<typeof render>) {
+    const button = await waitFor(() => view.getByTestId("external-edit-keep"), {
+      timeout: 8_000,
+    });
+    await act(async () => {
+      fireEvent.click(button);
+      await new Promise((resolve) => setTimeout(resolve, 1_600));
+    });
+  }
+
+  it("別の窓の書込みの後は、中央が本文を保存しても要約は拒まれ、打った文は残る", async () => {
+    const { view } = await reachRejectedSummary();
+    expect(h.saves.every((x) => !x.ok)).toBe(true);
+    expect(h.phase!.summaryOverride).toBe("s0");
+    expect(summaryValue(view)).toBe("meta");
+  });
+
+  it("拒まれた要約は、段階の表示を往復すると帯が出て保存できる", async () => {
+    const { d, view } = await reachRejectedSummary();
+    await preview(d, "__base__");
+    await preview(d, null);
+    expect(summaryValue(view)).toBe("meta");
+    typeSummary(view, "meta2");
+    await keepMine(view);
+    expect(h.phase!.summaryOverride).toBe("meta2");
+    expect(summaryValue(view)).toBe("meta2");
+    expect(body()).toContain("[T1]");
+  });
+
+  it("拒まれた要約は、中央を閉じても残り、段階の往復の後に保存できる", async () => {
+    const { d, view, center } = await reachRejectedSummary();
+    await center.close();
+    expect(summaryValue(view)).toBe("meta");
+    await preview(d, "__base__");
+    await preview(d, null);
+    expect(summaryValue(view)).toBe("meta");
+    typeSummary(view, "meta2");
+    await keepMine(view);
+    expect(h.phase!.summaryOverride).toBe("meta2");
+    expect(body()).toContain("[T1]");
+  });
+
+  it("拒まれた要約は、詳細欄を閉じて開き直しても戻り、保存できる", async () => {
+    const { view } = await reachRejectedSummary();
+    await act(async () => {
+      view.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    const again = render(<CodexHost />);
+    await waitFor(() => expect(summaryValue(again)).toBe("meta"), {
+      timeout: 8_000,
+    });
+    await keepMine(again);
+    expect(h.phase!.summaryOverride).toBe("meta");
+    expect(body()).toContain("[T1]");
+  });
+
+  it.each([
+    ["打ちかけ", false],
+    ["変換中", true],
+  ])(
+    "中央を閉じた時の読み直しは、%sの要約を消さない",
+    async (_label, composing) => {
+      const d = seedPhaseRow();
+      const view = await openHost();
+      const center = await openClosableCenter(d);
+      await type(center.editor, "[T1]");
+      expect(await save(d)).toBe(true);
+      await sleep(80);
+      h.saves.length = 0;
+      const box = view.getByDisplayValue("s0") as HTMLTextAreaElement;
+      if (composing) act(() => void fireEvent.compositionStart(box));
+      typeSummary(view, "meta");
+      await center.close();
+      expect(box.isConnected).toBe(true);
+      expect(box.value).toBe("meta");
+      if (composing) act(() => void fireEvent.compositionEnd(box));
+      await sleep(1_600);
+      expect(h.saves.every((x) => x.ok)).toBe(true);
+      expect(h.phase!.summaryOverride).toBe("meta");
+      expect(summaryValue(view)).toBe("meta");
+    },
+  );
+
+  describe("独自項目の書込みの後の保存", () => {
+    afterEach(() => {
+      usePhaseStore.getState().resetForProject();
+      useGlobalHistoryStore.getState().clear();
+      h.overrides = [];
+    });
+
+    const override = (value: string) =>
+      act(async () => {
+        await usePhaseStore
+          .getState()
+          .upsertDetailOverride("phase-1", "def-1", value);
+      });
+
+    const removeOverride = () =>
+      act(async () => {
+        await usePhaseStore.getState().deleteDetailOverride("phase-1", "def-1");
+      });
+
+    const replay = (direction: "undo" | "redo") =>
+      act(async () => {
+        await useGlobalHistoryStore.getState()[direction]();
+      });
+
+    async function openFields() {
+      const d = seedPhaseRow();
+      const view = tab();
+      await sleep(150);
+      return { d, view };
+    }
+
+    async function savesSummary(
+      view: ReturnType<typeof render>,
+      value: string,
+    ) {
+      await summarySaveRuns(() => typeSummary(view, value));
+      expect(h.saves.every((x) => x.ok)).toBe(true);
+      expect(h.phase!.summaryOverride).toBe(value);
+    }
+
+    async function rejectsSummary(
+      view: ReturnType<typeof render>,
+      value = "meta",
+    ) {
+      const kept = { ...h.phase };
+      await summarySaveRuns(() => typeSummary(view, value));
+      expect(h.saves.every((x) => !x.ok)).toBe(true);
+      expect(h.phase).toEqual(kept);
+    }
+
+    it("独自項目を 2 回変えた後に打った要約が保存される", async () => {
+      const { view } = await openFields();
+      await override("一");
+      await override("二");
+      await savesSummary(view, "meta");
+    });
+
+    it("独自項目を変えた後に打った詳細欄の本文が保存される", async () => {
+      seedPhaseRow();
+      const before = h.editors.length;
+      tab();
+      const editor = await editorAfter(before, "phase.");
+      await override("一");
+      await type(editor, "[D]");
+      await waitFor(() => expect(body()).toContain("[D]"), {
+        timeout: 8_000,
+      });
+    });
+
+    it.each([
+      ["追加を取り消した後", [], () => replay("undo")],
+      [
+        "追加をやり直した後",
+        ["一"],
+        async () => {
+          await replay("undo");
+          await replay("redo");
+        },
+      ],
+      ["削除した後", [], () => removeOverride()],
+      [
+        "削除を取り消した後",
+        ["一"],
+        async () => {
+          await removeOverride();
+          await replay("undo");
+        },
+      ],
+      [
+        "削除を取り消してやり直した後",
+        [],
+        async () => {
+          await removeOverride();
+          await replay("undo");
+          await replay("redo");
+        },
+      ],
+    ])(
+      "独自項目の%sに打った要約が保存される",
+      async (_name, values, operate) => {
+        const { view } = await openFields();
+        await override("一");
+        await operate();
+        expect(h.overrides.map((o) => o.value)).toEqual(values);
+        await savesSummary(view, "meta");
+      },
+    );
+
+    it("独自項目を変えた後に中央で保存しても、詳細欄の要約が保存される", async () => {
+      const { d, view } = await openFields();
+      await override("一");
+      const editor = await openCenter(d);
+      await type(editor, "[T1]");
+      expect(await save(d)).toBe(true);
+      await sleep(80);
+      await savesSummary(view, "meta");
+      expect(body()).toContain("[T1]");
+    });
+
+    it("中央が本文を保存した後に独自項目を挟んでも、詳細欄の要約が保存される", async () => {
+      const { d, view } = await openFields();
+      const editor = await openCenter(d);
+      await type(editor, "[T1]");
+      expect(await save(d)).toBe(true);
+      await sleep(80);
+      await override("一");
+      await savesSummary(view, "meta");
+      expect(body()).toContain("[T1]");
+    });
+
+    it.each([
+      ["打ちかけの", true],
+      ["保存済みの", false],
+    ])(
+      "中央で開いた%s段階の本文は、独自項目の後も保存される",
+      async (_name, unsaved) => {
+        const d = seedPhaseRow();
+        const editor = await openCenter(d);
+        if (unsaved) await type(editor, "[T1]");
+        await override("一");
+        await type(editor, "[T2]");
+        expect(await save(d)).toBe(true);
+        expect(body()).toContain(unsaved ? "[T1]" : "phase.");
+        expect(body()).toContain("[T2]");
+      },
+    );
+
+    it("中央が古い本文を持つ時は、独自項目の後も版を進めず、外の本文を残す", async () => {
+      const d = seedPhaseRow();
+      const editor = await openCenter(d);
+      writeOutside({ contentOverride: pmDoc("phase. outside") });
+      await override("一");
+      await type(editor, "[T1]");
+      expect(await save(d)).toBe(false);
+      expect(body()).toContain("outside");
+      expect(body()).not.toContain("[T1]");
+    });
+
+    it.each([
+      ["要約", { summaryOverride: "outside" }],
+      ["本文", { contentOverride: pmDoc("outside") }],
+      ["AI への出し方", { contextModeOverride: "hidden" }],
+    ])(
+      "独自項目の書込みの前に外が%sを変えていたら、詳細欄の保存は拒まれる",
+      async (_name, patch) => {
+        const { view } = await openFields();
+        writeOutside(patch);
+        await override("一");
+        await rejectsSummary(view);
+      },
+    );
+
+    it.each([
+      ["要約", { summaryOverride: "outside" }],
+      ["本文", { contentOverride: pmDoc("outside") }],
+      ["AI への出し方", { contextModeOverride: "hidden" }],
+    ])(
+      "独自項目の書込みの後に外が%sを変えたら、詳細欄の保存は拒まれる",
+      async (_name, patch) => {
+        const { view } = await openFields();
+        await override("一");
+        writeOutside(patch);
+        await rejectsSummary(view);
+      },
+    );
+
+    it("自分の保存の直後に外が書いた欄は、独自項目の後も拒まれる", async () => {
+      const { view } = await openFields();
+      outsideRightAfterNextSave({ summaryOverride: "outside" });
+      await summarySaveRuns(() => typeSummary(view, "meta"));
+      await override("一");
+      await rejectsSummary(view, "meta2");
+      expect(h.phase!.summaryOverride).toBe("outside");
+    });
   });
 });

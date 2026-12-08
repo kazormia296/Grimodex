@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import i18next from "i18next";
+import { toast } from "sonner";
 import { isVersionConflictError } from "@/lib/versionConflict";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
@@ -6,7 +8,11 @@ import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
-import { hasIpcErrorCode, isUnknownIpcOutcomeError } from "@/lib/ipcOutcome";
+import {
+  CODEX_HISTORY_CONTENT_ADDED,
+  hasIpcErrorCode,
+  isUnknownIpcOutcomeError,
+} from "@/lib/ipcOutcome";
 import { isChatNavigationBlocked } from "@/lib/chatNavigationGuard";
 
 type AsyncFn = () => Promise<void>;
@@ -52,9 +58,9 @@ export interface HistoryCommand {
   /** Exact editor document affected by the command, when one exists. */
   documentKey?: DocumentKey;
   /**
-   * Keep this command on its source stack when replay hits a version conflict.
-   * Phase replay uses this so a failed CAS is visible and does not silently
-   * consume the user's undo/redo entry.
+   * Keep this command on its source stack when replay hits a version conflict,
+   * so a failed CAS does not consume the user's undo/redo entry. Without it the
+   * command is dropped and announced.
    */
   retainOnVersionConflict?: boolean;
   undo: AsyncFn;
@@ -159,6 +165,74 @@ export function setUndoConflictHandler(
 
 function surfaceUndoConflict(cmd: HistoryCommand): void {
   undoConflictHandler?.(cmd);
+}
+
+/**
+ * 版の衝突で段が履歴から無くなる時の知らせ。toast と文は登録する側
+ * （externalWriteFeed）が持つ。`retainOnVersionConflict` の段は残るので呼ばない。
+ */
+let historyDropHandler: ((cmd: HistoryCommand) => void) | null = null;
+
+export function setHistoryDropHandler(
+  handler: ((cmd: HistoryCommand) => void) | null,
+): void {
+  historyDropHandler = handler;
+}
+
+/** 失敗で履歴を全部消した時の、error と段の名前。呼び手の知らせに使う。 */
+const clearedByFailure = new WeakMap<object, string>();
+
+function markHistoryCleared(error: unknown, cmd: HistoryCommand): void {
+  if (typeof error === "object" && error !== null) {
+    // 名前の扱いで失敗して、元の error を別の error にしない。
+    clearedByFailure.set(error, String(cmd.label ?? "").trim());
+  }
+}
+
+/** この失敗で履歴が全部消えたなら、失敗した段の名前（空もある）を返す。 */
+export function historyClearedLabel(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null
+    ? clearedByFailure.get(error)
+    : undefined;
+}
+
+/**
+ * 段が自分で理由を知らせる時は、投げる error に `historyNoticeHandled: true`
+ * を付ける。段の外し方（残る指定を含む）は変えず、上の共通の知らせと、衝突の
+ * 見せ方（帯・読み直し）を出さない。読み直しが要る時は段が自分で行う。
+ */
+function isHistoryNoticeHandled(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { historyNoticeHandled?: unknown }).historyNoticeHandled === true
+  );
+}
+
+/**
+ * やり直しを断った段より後ろのやり直しが、その段が通った前提の時は、投げる
+ * error に `historyDropsLaterRedo: true` を付ける。段と一緒に後ろも捨てる。
+ */
+function isLaterRedoDropped(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { historyDropsLaterRedo?: unknown }).historyDropsLaterRedo ===
+      true
+  );
+}
+
+/**
+ * 衝突の見せ方（帯・読み直し）だけを出さない時は、投げる error に
+ * `historyConflictSurfaceSkipped: true` を付ける。共通の知らせは出る。
+ */
+function isHistoryConflictSurfaceSkipped(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { historyConflictSurfaceSkipped?: unknown })
+      .historyConflictSurfaceSkipped === true
+  );
 }
 
 /**
@@ -267,18 +341,26 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     const cmd = past[past.length - 1];
     set({ isReplaying: true });
     let versionConflict = false;
+    let contentAdded = false;
     let keepEntry = false;
+    let droppedByConflict = false;
+    let noticeHandled = false;
     try {
       await runTrackedHistoryReplay(cmd.undo);
     } catch (err) {
-      if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
+      if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
+        contentAdded = true;
+        toast.error(i18next.t("codex.history.createUndoContentAdded"));
+      } else if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
         // Native rolled the whole replay back (SRD/1 HK3). Checked before the
         // version-conflict wording; the entry keeps its requestId for a retry.
         keepEntry = true;
         throw err;
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
-        surfaceUndoConflict(cmd);
+        noticeHandled = isHistoryNoticeHandled(err);
+        if (!noticeHandled && !isHistoryConflictSurfaceSkipped(err))
+          surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
         // The native write may already have committed. Keep the exact command
         // closure reachable so the user can retry with its retained requestId.
@@ -286,6 +368,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         throw err;
       } else {
         get().clear();
+        markHistoryCleared(err, cmd);
         throw err;
       }
     } finally {
@@ -294,10 +377,14 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         if (keepEntry) {
           return { ...state, isReplaying: false };
         }
-        if (versionConflict) {
-          if (cmd.retainOnVersionConflict) {
+        if (versionConflict || contentAdded) {
+          if (versionConflict && cmd.retainOnVersionConflict) {
+            // 残る段でも、再生中に外の書込みが先に除いていれば無くなっている。
+            droppedByConflict = !state.past.includes(cmd);
             return { ...state, isReplaying: false };
           }
+          // 再生中に外の書込みが先に除いた場合も、この段は無くなる。
+          droppedByConflict = versionConflict;
           const newPast = removeCommandByIdentity(state.past, cmd, true);
           if (newPast === null) {
             return {
@@ -333,6 +420,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           isReplaying: false,
         };
       });
+      if (droppedByConflict && !noticeHandled) historyDropHandler?.(cmd);
     }
   },
 
@@ -345,18 +433,28 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     const cmd = future[0];
     set({ isReplaying: true });
     let versionConflict = false;
+    let contentAdded = false;
     let keepEntry = false;
+    let droppedByConflict = false;
+    let noticeHandled = false;
+    let dropLaterRedo = false;
     try {
       await runTrackedHistoryReplay(cmd.redo);
     } catch (err) {
-      if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
+      if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
+        contentAdded = true;
+        toast.error(i18next.t("codex.history.deleteRedoContentAdded"));
+      } else if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
         // Native rolled the whole replay back (SRD/1 HK3). Checked before the
         // version-conflict wording; the entry keeps its requestId for a retry.
         keepEntry = true;
         throw err;
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
-        surfaceUndoConflict(cmd);
+        noticeHandled = isHistoryNoticeHandled(err);
+        dropLaterRedo = isLaterRedoDropped(err);
+        if (!noticeHandled && !isHistoryConflictSurfaceSkipped(err))
+          surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
         // See undo: preserving the source stack preserves the idempotency
         // request identity captured by this history command.
@@ -364,6 +462,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         throw err;
       } else {
         get().clear();
+        markHistoryCleared(err, cmd);
         throw err;
       }
     } finally {
@@ -372,10 +471,12 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         if (keepEntry) {
           return { ...state, isReplaying: false };
         }
-        if (versionConflict) {
-          if (cmd.retainOnVersionConflict) {
+        if (versionConflict || contentAdded) {
+          if (versionConflict && cmd.retainOnVersionConflict) {
+            droppedByConflict = !state.future.includes(cmd);
             return { ...state, isReplaying: false };
           }
+          droppedByConflict = versionConflict;
           const newFuture = removeCommandByIdentity(state.future, cmd, false);
           if (newFuture === null) {
             return {
@@ -385,11 +486,14 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
               isReplaying: false,
             };
           }
+          const kept = dropLaterRedo
+            ? state.future.slice(0, state.future.indexOf(cmd))
+            : newFuture;
           return {
             past: state.past,
-            future: newFuture,
+            future: kept,
             canUndo: state.past.length > 0,
-            canRedo: newFuture.length > 0,
+            canRedo: kept.length > 0,
             isReplaying: false,
           };
         }
@@ -411,6 +515,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
           isReplaying: false,
         };
       });
+      if (droppedByConflict && !noticeHandled) historyDropHandler?.(cmd);
     }
   },
 

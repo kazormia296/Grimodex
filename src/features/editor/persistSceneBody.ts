@@ -35,7 +35,15 @@ import {
   deriveSceneAiRatio,
   deriveSceneBodySnapshot,
 } from "./sceneBodySnapshot";
-import { saveSceneBodyBundle } from "./sceneBodyBundleApi";
+import {
+  applyProseStageWithSceneBody,
+  saveSceneBodyBundle,
+  type SaveSceneBodyBundlePayload,
+} from "./sceneBodyBundleApi";
+import {
+  saveSceneBodyBundleWithRetry,
+  type SceneBodyBaseline,
+} from "./sceneBodySaveRetry";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
 import { listCodexMatchTargets } from "@/features/codex/api";
 import { recordBodyMentionScans } from "@/features/codex/bodyMentionIndexState";
@@ -84,12 +92,14 @@ export interface PersistedSceneBody {
   contentJson: string;
   contentVersion: number;
   contentUpdatedAt: string;
+  rebasedBaseVersion?: number;
   foreshadowRows: ForeshadowRow[];
 }
 
 export interface PersistSceneBodyOptions {
   /** Loaded scene version for editor OCC; omit for authoritative headless writes. */
   baseVersion?: number;
+  sceneBodyBaseline?: SceneBodyBaseline;
   /** Maintenance provenance for the Native Change Feed transaction. */
   origin?: "human" | "ai-apply";
   /**
@@ -118,6 +128,11 @@ export interface PersistSceneBodyOptions {
    * 画面を持たない書き手は本文と同じ読みから取る（読み込んでいない場面の置き場は空）。
    */
   unplacedBeatsDoc: string;
+  /**
+   * この本文が当てた提案（`prose_staging`）の id。Electron の経路だけが見る。
+   * 渡すと、本文と提案の確定を同じ transaction で書く（`baseVersion` が要る）。
+   */
+  proseStagingId?: string;
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
@@ -390,7 +405,7 @@ export async function persistSceneBody(
   doc: ProseMirrorNode,
   options: PersistSceneBodyOptions,
 ): Promise<PersistedSceneBody> {
-  const projectId = useTreeStore.getState().projectId;
+  const { projectId } = useTreeStore.getState();
   const workspaceIdentity = getCurrentWorkspaceIdentity();
 
   const fileBackedUri = useTreeStore
@@ -445,12 +460,12 @@ export async function persistSceneBody(
       // bundle and the browser fallback. Native must not independently sample
       // wall clock time after the JS monotonic clock has advanced past it.
       const contentUpdatedAt = nextTreeNodeMutationTimestamp();
-      let previews: DerivedPreviews;
+      let previews: DerivedPreviews & { rebasedBaseVersion?: number };
       let foreshadowRows: ForeshadowRow[] = [];
       if (nativeSnapshot) {
         recordCounter("editor.coreSave.domainIpc");
         const requestId = crypto.randomUUID();
-        const bundledPreviews = await saveSceneBodyBundle({
+        const payload: SaveSceneBodyBundlePayload = {
           ...nativeSnapshot,
           foreshadowBaseVersions: {
             ...getSceneForeshadowBaseVersions(id, doc),
@@ -471,7 +486,20 @@ export async function persistSceneBody(
           ...(options.baseVersion !== undefined && {
             baseVersion: options.baseVersion,
           }),
-        });
+        };
+        const bundledPreviews =
+          options.proseStagingId !== undefined
+            ? await applyProseStageWithSceneBody(
+                options.proseStagingId,
+                payload,
+              )
+            : options.sceneBodyBaseline
+              ? await saveSceneBodyBundleWithRetry(
+                  payload,
+                  options.sceneBodyBaseline,
+                  workspaceIdentity,
+                )
+              : await saveSceneBodyBundle(payload);
         recordCounter(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,
@@ -651,6 +679,7 @@ export async function persistSceneBody(
     unplacedBeatPreview,
     contentVersion,
     contentUpdatedAt,
+    rebasedBaseVersion,
     foreshadowRows,
   } = await committedScene;
   if (fileBackedUri && isFileBacked) {
@@ -728,6 +757,7 @@ export async function persistSceneBody(
     contentJson: sceneJsonStr,
     contentVersion,
     contentUpdatedAt,
+    ...(rebasedBaseVersion !== undefined && { rebasedBaseVersion }),
     foreshadowRows,
   };
 }

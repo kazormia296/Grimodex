@@ -16,6 +16,10 @@ import { app, BrowserWindow, ipcMain } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
+  agentToolRequestIdInput,
+  type AgentToolRequestIdInput,
+} from "../shared/agentToolRequestId.js";
+import {
   bindCanonicalAuthorityContext,
   D2A_DB_OWN_DATA_READ,
   dispatchInvoke,
@@ -477,12 +481,10 @@ function isNonEmptyTrimmedString(value: unknown): value is string {
 }
 
 export function agentAuthorityRequestId(
-  toolName: string,
-  projectId: string,
-  toolCallId: string,
+  input: AgentToolRequestIdInput,
 ): string {
   const digest = createHash("sha256")
-    .update(`${toolName}\0${projectId}\0${toolCallId}`)
+    .update(agentToolRequestIdInput(input))
     .digest("hex");
   return `agent-tool:${digest}`;
 }
@@ -515,11 +517,7 @@ export function prepareAgentAuthorityCapability(
     return null;
   }
   const token = randomUUID();
-  const requestId = agentAuthorityRequestId(
-    input.toolName,
-    input.projectId,
-    input.toolCallId,
-  );
+  const requestId = agentAuthorityRequestId(input);
   const expectedEntityId = mainOwnedEntityId(input.toolName, requestId);
   const mainOwnedProvenanceId = randomUUID();
   const grant: AgentAuthorityCapabilityGrant = {
@@ -1814,6 +1812,24 @@ function commandRequiresRendererAuthority(cmd: string): boolean {
 }
 
 /**
+ * Plot Thread writers take no authority route, but their contract requires a
+ * journal lineage id on Undo/Redo. The renderer has none and Native does not
+ * read it, so Main allocates one and never keeps a renderer value. A forward
+ * write is left as sent: the contract rejects a lineage id on it.
+ */
+function bindPlotHistoryLineage(cmd: string, args: CommandArgs): CommandArgs {
+  const key = cmd.endsWith("_update") ? "patch" : "payload";
+  const payload = args[key];
+  if (
+    !isRecord(payload) ||
+    (payload.origin !== "undo" && payload.origin !== "redo")
+  ) {
+    return args;
+  }
+  return { ...args, [key]: { ...payload, undoJournalId: randomUUID() } };
+}
+
+/**
  * Main-process trust boundary for canonical renderer writers. The preload
  * bridge intentionally remains a generic transport; this function is the
  * policy binding that prevents a renderer payload from selecting an arbitrary
@@ -1825,6 +1841,7 @@ export function bindRendererAuthorityForIpc(
   senderId?: number,
   onCapability?: (capability: AgentAuthorityCapabilityRecord) => void,
 ): CommandArgs {
+  if (cmd.startsWith("plot_thread_")) return bindPlotHistoryLineage(cmd, args);
   const directPayloadCommand = cmd === "foreshadow_setup_create_ai";
   const payloadKey =
     cmd === "foreshadow_update" || cmd === "foreshadow_update_setup"

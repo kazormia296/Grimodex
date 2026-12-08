@@ -9,7 +9,10 @@
  * exact request identity so retries are idempotent.
  */
 import i18next from "i18next";
+import { toast } from "sonner";
 import { invoke } from "@/lib/tauri";
+import { rootCause } from "@/lib/debugLog";
+import { hasPendingOrFailedAutoSaveForEntity } from "@/hooks/useAutoSave";
 import { createPendingCreateRequestRegistry } from "@/lib/pendingCreateRequestRegistry";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useTabStore } from "@/features/editor/tabStore";
@@ -110,6 +113,14 @@ function readNativeTreePlanReceipt(value: unknown): NativeTreePlanReceipt {
     throw new Error("AI tree plan Native receipt is incomplete");
   }
   return receipt as NativeTreePlanReceipt;
+}
+
+const UNDO_CONTENT_ADDED = "AI_TREE_PLAN_UNDO_CONTENT_ADDED:";
+
+/** 理由を 1 回知らせる。投げた error は、この段だけを履歴から外す版の衝突になる。 */
+function refuseUndoForAddedContent(message: string): Error {
+  toast.error(i18next.t("aiTree.undoContentAdded"));
+  return Object.assign(new Error(message), { historyNoticeHandled: true });
 }
 
 export async function applyAiTreePlan(
@@ -411,6 +422,15 @@ async function applyAiTreePlanWithAuthority(
         }
         return { id, version };
       });
+      // 打った直後の本文はまだ DB に無く、Native の判定には見えない。作った node を消すと
+      // 失われるので、未保存・保存中・保存失敗の仕事があれば呼ばずに断る。
+      if (
+        createdIds.some((id) => hasPendingOrFailedAutoSaveForEntity("tree", id))
+      ) {
+        throw refuseUndoForAddedContent(
+          `${UNDO_CONTENT_ADDED} version conflict: unsaved edit`,
+        );
+      }
       const undoRequest = undoRequests.acquire("undo", "undo", (requestId) => {
         const authorityContext = createCanonicalWriteContext(
           "undo",
@@ -452,6 +472,10 @@ async function applyAiTreePlanWithAuthority(
         if (!nativeResponseReceived && isDefiniteIpcFailure(error)) {
           undoRequests.release(undoRequest);
         }
+        const message = rootCause(error);
+        if (message.includes(UNDO_CONTENT_ADDED)) {
+          throw refuseUndoForAddedContent(message);
+        }
         throw error;
       }
       await resyncTree();
@@ -471,7 +495,7 @@ async function applyAiTreePlanWithAuthority(
 
   // ── 単一 composite undo を push(redo は forward を直接再実行=二重 push 回避) ──
   if (!useGlobalHistoryStore.getState().isReplaying) {
-    // 作った node は undo で削除され、後で貼った付箋も cascade で消える。
+    // 作った node の付箋は削除の cascade で消えるため控える（付箋があれば Native が断る）。
     const stickies = createOwnerStickyMemory(ctx.projectId);
     useGlobalHistoryStore.getState().push({
       kind: "scenes",

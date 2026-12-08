@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   reapply: vi.fn(),
   refresh: vi.fn(),
   toastError: vi.fn(),
+  toastWarning: vi.fn(),
   ledgerAdd: vi.fn(),
   ledgerRemove: vi.fn(),
   ledgerList: vi.fn(),
@@ -39,7 +40,9 @@ vi.mock("../identityCorrectionApi", () => ({
 vi.mock("../codexStructureExtractionApi", () => ({
   refreshCodexStructureReviewAfterRuleReapply: mocks.refresh,
 }));
-vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }));
+vi.mock("sonner", () => ({
+  toast: { error: mocks.toastError, warning: mocks.toastWarning },
+}));
 
 const COUNTS = {
   bound: 2,
@@ -160,6 +163,7 @@ describe("RememberRuleSection", () => {
     mocks.reapply.mockReset().mockResolvedValue({ counts: COUNTS });
     mocks.refresh.mockReset().mockResolvedValue(undefined);
     mocks.toastError.mockReset();
+    mocks.toastWarning.mockReset();
     mocks.ledgerAdd.mockReset().mockResolvedValue(undefined);
     mocks.ledgerRemove.mockReset().mockResolvedValue(undefined);
     mocks.ledgerList.mockReset().mockResolvedValue([]);
@@ -414,5 +418,8 @@ describe("RememberRuleSection", () => {
     expect(
       screen.queryByTestId("codex-remember-rule-failed"),
     ).not.toBeInTheDocument();
+    expect(mocks.toastWarning).toHaveBeenCalledWith(
+      "覚えました。ただし、確認画面の読み直しに失敗しました。",
+    );
   });
 });
