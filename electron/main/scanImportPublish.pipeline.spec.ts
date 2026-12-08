@@ -3,6 +3,7 @@
 // bridge and post-publish refresh/IME/indexing side effects are mocked.
 // Requires the real addon; run with:
 // pnpm exec vitest --config vitest.electron-native.config.ts --run electron/main/scanImportPublish.pipeline.spec.ts
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -11,6 +12,11 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { Envelope, NapiBackendLike } from "../shared/ipcContract.js";
+
+// The Native CI job does not build the Scan workspace package's dist exports.
+vi.mock("@grimodex/scan-contract", () =>
+  vi.importActual("../../packages/scan-contract/src/index.ts"),
+);
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => unknown>(),
@@ -40,7 +46,13 @@ vi.mock("./windows.js", () => ({
   hasPanelWindow: () => false,
   openPanelWindow: () => undefined,
 }));
-vi.mock("@/features/project/projectStore", () => ({
+vi.mock("@/features/project/projectStore", async () => ({
+  // The Agent wrappers read it; the real one lives in the authority module.
+  getCurrentProjectId: (
+    await vi.importActual<{ getCurrentProjectId: () => string }>(
+      "@/application/project/currentProjectAuthority",
+    )
+  ).getCurrentProjectId,
   useProjectStore: {
     getState: () => ({
       refreshProjects: async () => undefined,
@@ -82,6 +94,9 @@ afterAll(async () => {
   for (const root of roots) rmSync(root, { recursive: true, force: true });
 });
 
+/** The tool call the fake model answers with, so Main issues its capability. */
+let modelToolUse: { id: string; name: string; input: unknown } | undefined;
+
 interface Rig {
   route: (cmd: string, args?: Record<string, unknown>) => Promise<Envelope>;
 }
@@ -94,12 +109,32 @@ async function startMain(appData: string): Promise<Rig> {
   const { registerEventBus } = await import("./events.js");
   const { registerIpcRouter } = await import("./ipc.js");
   const { IPC } = await import("../shared/ipcContract.js");
-  const gate = await createProfileEgressGate(backend as NapiBackendLike);
-  registerEventBus(backend as NapiBackendLike, undefined, gate);
+  const proxied = new Proxy(backend, {
+    get(target, property) {
+      if (property === "getAiSettings") {
+        return async () =>
+          JSON.stringify({ provider: "openai", model: "gpt-test" });
+      }
+      if (property === "sendAgentMessage") {
+        return async () =>
+          JSON.stringify({
+            blocks: [{ type: "tool_use", ...modelToolUse }],
+            stopReason: "tool_use",
+          });
+      }
+      const value = Reflect.get(target, property, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as NapiBackendLike;
+  const gate = await createProfileEgressGate(proxied);
+  registerEventBus(proxied, undefined, gate);
   registerIpcRouter(
-    backend as NapiBackendLike,
+    proxied,
     {} as never,
-    undefined,
+    {
+      resolveApiKeyForRequest: () => "test-key",
+      getApiKeyForRequest: () => null,
+    },
     undefined,
     { active: false } as never,
     gate,
@@ -241,6 +276,9 @@ const plan = {
 
 describe("Scan import publish pipeline", () => {
   const sent = new Map<string, Record<string, unknown>>();
+  // Added to what the Agent wrappers send, on the way to the router.
+  let agentExtra: Record<string, unknown> = {};
+  let workspacePath: string;
   let rig: Rig;
   let openProjectId: string;
   let projectId: string;
@@ -262,9 +300,15 @@ describe("Scan import publish pipeline", () => {
     (globalThis as Record<string, unknown>).window = {
       grimodex: {
         invoke: (cmd: string, args?: Record<string, unknown>) => {
-          if (args?.payload)
-            sent.set(cmd, args.payload as Record<string, unknown>);
-          return rig.route(cmd, args);
+          const payload = args?.payload as Record<string, unknown> | undefined;
+          if (!payload) return rig.route(cmd, args);
+          sent.set(cmd, payload);
+          return rig.route(
+            cmd,
+            cmd.startsWith("agent_codex_")
+              ? { ...args, payload: { ...payload, ...agentExtra } }
+              : args,
+          );
         },
       },
       addEventListener: () => undefined,
@@ -280,6 +324,7 @@ describe("Scan import publish pipeline", () => {
       "@/application/project/currentProjectAuthority",
     );
     openProjectId = seeded.projectId;
+    workspacePath = seeded.path;
     await current.publishCurrentProjectId!(openProjectId);
   });
 
@@ -432,6 +477,10 @@ describe("Scan import publish pipeline", () => {
       payload: { ...sent.get("tree_node_create"), requireScanStaging: "true" },
     });
     expect(JSON.stringify(notBoolean)).toContain("expected a boolean");
+    const phaseNotBoolean = await rig.route("codex_mutate", {
+      payload: { ...sent.get("codex_mutate"), requireScanStaging: "true" },
+    });
+    expect(JSON.stringify(phaseNotBoolean)).toContain("expected a boolean");
 
     // A discarded import cannot be written again.
     await createFolder(STAGING, { staging: true });
@@ -442,5 +491,234 @@ describe("Scan import publish pipeline", () => {
 
     expect(await nodesOf(projectId)).toHaveLength(publishedNodes.length);
     expect(await nodesOf(openProjectId)).toHaveLength(openNodes.length);
+  });
+
+  it("reads the flag only as a top-level boolean of the human commands", async () => {
+    const current = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    await current.publishCurrentProjectId!(openProjectId);
+    const tree = await renderer("@/features/tree/api");
+    const codex = await renderer("@/features/codex/api");
+    const phases = await renderer("@/features/codex/phaseApi");
+    const agent = await renderer("@/features/agent-writes/codex");
+
+    // The payloads are the ones the product wrappers send.
+    const entryId = crypto.randomUUID();
+    await tree.createNode!({
+      id: crypto.randomUUID(),
+      projectId: openProjectId,
+      nodeType: "folder",
+      title: "matrix",
+      sortOrder: "a1",
+    });
+    await codex.createCodexEntry!({
+      id: entryId,
+      projectId: openProjectId,
+      type: "character",
+      name: "matrix",
+    });
+    await codex.updateCodexEntry!(openProjectId, entryId, { notes: "matrix" });
+    await phases.createPhase!({
+      id: crypto.randomUUID(),
+      entryId,
+      label: "matrix",
+    });
+    const captured = new Map(
+      ["tree_node_create", "codex_create", "codex_update", "codex_mutate"].map(
+        (cmd) => [cmd, { ...sent.get(cmd)! }],
+      ),
+    );
+    expect(captured.get("codex_mutate")!.operation).toBe("phase.create");
+
+    const fresh = async (cmd: string) => {
+      const row = (await codex.getCodexEntry!(openProjectId, entryId)) as {
+        version: number;
+      };
+      const ownIds: Record<string, Record<string, unknown>> = {
+        tree_node_create: { id: crypto.randomUUID() },
+        codex_create: { entryId: crypto.randomUUID() },
+        codex_update: { baseVersion: row.version },
+        codex_mutate: { phaseId: crypto.randomUUID() },
+      };
+      return {
+        ...captured.get(cmd),
+        ...ownIds[cmd],
+        requestId: crypto.randomUUID(),
+        eventUid: crypto.randomUUID(),
+      };
+    };
+    for (const cmd of captured.keys()) {
+      const send = async (extra: Record<string, unknown>) =>
+        JSON.stringify(
+          await rig.route(cmd, {
+            payload: { ...(await fresh(cmd)), ...extra },
+          }),
+        );
+      // Absent, false and a nested flag are all the ordinary write.
+      for (const extra of [
+        {},
+        { requireScanStaging: false },
+        { fields: { requireScanStaging: true } },
+      ]) {
+        expect(await send(extra), `${cmd} ${JSON.stringify(extra)}`).toContain(
+          '"ok":true',
+        );
+      }
+      expect(await send({ requireScanStaging: true }), cmd).toContain(
+        "SCAN_STAGING_REQUIRED",
+      );
+      for (const value of ["true", 1, null]) {
+        expect(
+          await send({ requireScanStaging: value }),
+          `${cmd} ${String(value)}`,
+        ).toContain("expected a boolean");
+      }
+    }
+
+    // The Agent create and update: Main issues a capability for each tool
+    // call, the product wrapper builds the payload, the real router answers.
+    const store = (await renderer(
+      "@/features/codex/codexStore",
+    )) as unknown as {
+      useCodexStore: { getState(): { loadEntries(): Promise<void> } };
+    };
+    await store.useCodexStore.getState().loadEntries();
+    // A capability names the assistant message that called the tool.
+    const chat = await renderer("@/features/chat/chatApi");
+    const session = (await chat.createSession!(openProjectId, "agent")) as Row;
+    await chat.addMessage!(session.id, "assistant", "write", {
+      id: "assistant-agent",
+    });
+    let calls = 0;
+    // An Agent may rename only an entry it created itself.
+    let agentEntryId = "";
+    const agentCall = async (
+      toolName: "create_codex_entry" | "update_codex_entry",
+      extra: Record<string, unknown>,
+    ) => {
+      const callId = `agent-call-${++calls}`;
+      const input =
+        toolName === "create_codex_entry"
+          ? { type: "character", name: callId }
+          : { id: agentEntryId, name: callId };
+      modelToolUse = { id: callId, name: toolName, input };
+      agentExtra = {};
+      const issued = ok<{
+        agentAuthorityCapabilities: Record<
+          string,
+          {
+            capability: string;
+            executionId: string;
+            mainOwnedProvenanceId: string;
+          }
+        >;
+      }>(
+        await rig.route("send_agent_message", {
+          messages: [{ role: "user", content: "write" }],
+          tools: [{ name: toolName }],
+          provider: "openai",
+          chatMessageId: "assistant-agent",
+          auditContext: {
+            expectedWorkspacePath: workspacePath,
+            projectId: openProjectId,
+            operationId: `operation-${callId}`,
+            executionId: `execution-${callId}`,
+            parentExecutionId: null,
+            pathId: "chat_agent_main",
+          },
+        }),
+      );
+      const grant = issued.agentAuthorityCapabilities[callId]!;
+      const requestId = `agent-tool:${createHash("sha256")
+        .update(`${toolName}\0${openProjectId}\0${callId}`)
+        .digest("hex")}`;
+      const writeOpts = {
+        projectId: openProjectId,
+        skipPolicyGate: true,
+        agentAuthorityCapability: grant.capability,
+        chatMessageId: "assistant-agent",
+        toolCallId: callId,
+        executionId: grant.executionId,
+        mainOwnedProvenanceId: grant.mainOwnedProvenanceId,
+      };
+      agentExtra = extra;
+      return toolName === "create_codex_entry"
+        ? agent.agentCreateCodexEntry!(
+            { requestId, ...input },
+            "assistant-agent",
+            writeOpts,
+          )
+        : agent.agentUpdateCodexEntry!(
+            { requestId, entryId: agentEntryId, name: callId },
+            "assistant-agent",
+            { writeOpts },
+          );
+    };
+    const flagged = [
+      { requireScanStaging: true },
+      { requireScanStaging: false },
+      { fields: { requireScanStaging: true } },
+    ];
+    for (const toolName of [
+      "create_codex_entry",
+      "update_codex_entry",
+    ] as const) {
+      const written = (await agentCall(toolName, {})) as Row;
+      if (toolName === "create_codex_entry") {
+        agentEntryId = written.id;
+        await store.useCodexStore.getState().loadEntries();
+      }
+      for (const extra of flagged) {
+        await expect(agentCall(toolName, extra), toolName).rejects.toThrow(
+          "invalid args `requireScanStaging`",
+        );
+      }
+    }
+
+    // No tool targets agent_codex_mutate and no wrapper calls it, so Main
+    // never issues a capability for it. Its payload is composed here.
+    agentExtra = {};
+    const agentIdentity = Object.fromEntries(
+      [
+        "requestId",
+        "eventUid",
+        "sessionId",
+        "origin",
+        "authorityRoute",
+        "caller",
+        "controls",
+        "provenance",
+        "writesAuthorityProtectedField",
+        "originalTransactionId",
+        "undoJournalId",
+      ].map((key) => [key, sent.get("agent_codex_create")![key]]),
+    );
+    const mutate = { ...captured.get("codex_mutate"), ...agentIdentity };
+    const routed = await rig.route("agent_codex_mutate", { payload: mutate });
+    expect(routed.ok).toBe(false);
+    const { dispatchInvoke } = await import("../shared/ipcContract.js");
+    let reached = 0;
+    const dispatch = (extra: Record<string, unknown>) =>
+      dispatchInvoke(
+        "agent_codex_mutate",
+        { payload: { ...mutate, ...extra } },
+        {
+          backend: {
+            agentCodexMutate: async () => {
+              reached += 1;
+              return "{}";
+            },
+          },
+          shell: {},
+        } as never,
+      );
+    expect(JSON.stringify(await dispatch({}))).toContain('"ok":true');
+    for (const extra of flagged) {
+      expect(JSON.stringify(await dispatch(extra))).toContain(
+        "invalid args `requireScanStaging`",
+      );
+    }
+    expect(reached).toBe(1);
   });
 });

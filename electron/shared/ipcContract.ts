@@ -4472,29 +4472,19 @@ function requireScanStagingFlag(
   return payload;
 }
 
-/** `codex_mutate` carries the flag inside `fields`. */
-function requireScanStagingField(
-  payload: CommandArgs,
-  command: string,
-): CommandArgs {
-  const { fields } = payload;
-  if (typeof fields === "object" && fields !== null) {
-    requireScanStagingFlag(fields as CommandArgs, command);
-  }
-  return payload;
+function hasScanStagingKey(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  return Object.entries(value).some(
+    ([key, item]) => key === "requireScanStaging" || hasScanStagingKey(item),
+  );
 }
 
-/** The Agent command shares that `fields` shape, but the flag is not its argument. */
-function refuseScanStagingField(
+/** Agent commands take no scan import flag, at any depth. */
+function refuseScanStagingFlag(
   payload: CommandArgs,
   command: string,
 ): CommandArgs {
-  const { fields } = payload;
-  if (
-    typeof fields === "object" &&
-    fields !== null &&
-    Object.hasOwn(fields, "requireScanStaging")
-  ) {
+  if (hasScanStagingKey(payload)) {
     throw new Error(
       `invalid args \`requireScanStaging\` for command \`${command}\`: not accepted`,
     );
@@ -12367,9 +12357,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexCreate(
-          requireCanonicalWriterIdentity(a, "agent_codex_create", [
-            "interactive-agent-command",
-          ]),
+          refuseScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "agent_codex_create", [
+              "interactive-agent-command",
+            ]),
+            "agent_codex_create",
+          ),
         ),
       ),
   },
@@ -12377,9 +12370,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexUpdate(
-          requireCanonicalWriterIdentity(a, "agent_codex_update", [
-            "interactive-agent-command",
-          ]),
+          refuseScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "agent_codex_update", [
+              "interactive-agent-command",
+            ]),
+            "agent_codex_update",
+          ),
         ),
       ),
   },
@@ -12449,7 +12445,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexMutate(
-          refuseScanStagingField(
+          refuseScanStagingFlag(
             requireCanonicalWriterIdentity(a, "agent_codex_mutate", [
               "interactive-agent-command",
             ]),
@@ -12466,7 +12462,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.codexMutate,
           "codexMutate",
         )(
-          requireScanStagingField(
+          requireScanStagingFlag(
             requireCanonicalWriterIdentity(
               a,
               "codex_mutate",
