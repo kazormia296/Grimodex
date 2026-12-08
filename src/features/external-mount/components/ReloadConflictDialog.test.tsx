@@ -3,6 +3,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CloseSaveFailureDialog } from "@/components/CloseSaveFailureDialog";
 import { useExternalRootStore } from "../externalRootStore";
 import { ReloadConflictDialog } from "./ReloadConflictDialog";
 
@@ -49,5 +50,35 @@ describe("ReloadConflictDialog", () => {
     expect(document.activeElement).toBe(keep);
     await user.keyboard("{Enter}");
     expect(resolveReloadConflict).toHaveBeenCalledWith("keep-local");
+  });
+
+  it("上に終了失敗の画面が出ても操作でき、閉じた後に競合へ答えられる", async () => {
+    const user = userEvent.setup();
+    useExternalRootStore.setState({ conflicts: [conflict] });
+    const onCancel = vi.fn();
+    const noop = () => {};
+    const view = (open: boolean) => (
+      <>
+        <ReloadConflictDialog />
+        <CloseSaveFailureDialog
+          open={open}
+          onCancel={onCancel}
+          onRetry={noop}
+          onExport={noop}
+          onDiscard={noop}
+        />
+      </>
+    );
+    const { rerender } = render(view(false));
+    rerender(view(true));
+
+    await user.click(screen.getByRole("button", { name: "common.cancel" }));
+    expect(onCancel).toHaveBeenCalled();
+
+    rerender(view(false));
+    await user.click(
+      screen.getByRole("button", { name: "externalMount.reload" }),
+    );
+    expect(resolveReloadConflict).toHaveBeenLastCalledWith("reload");
   });
 });
