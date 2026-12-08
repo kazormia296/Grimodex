@@ -532,6 +532,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     scopeKey !== null && snapshotScopeKey === scopeKey;
   const chronicleInteractive =
     isActive && chronicleSnapshotOwned && isSnapshotFresh;
+  // 同じ作品の読み直しの間も詳細画面は残す（外すと、打っている欄が作り直されて文が消える）。
+  const chronicleInspectorLive =
+    chronicleInteractive ||
+    (isActive && chronicleSnapshotOwned && queryStatus === "refreshing");
   const removedApprovalCount = useRemovedApprovalCount(
     projectId,
     chronicleInteractive,
@@ -2425,7 +2429,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           />
         )}
         {showInspector &&
-          chronicleInteractive &&
+          chronicleInspectorLive &&
           selected &&
           multiCount <= 1 && (
             <ChronicleInspector
