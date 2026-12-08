@@ -614,6 +614,9 @@ export function EditorPane({
     persistedBindingHandlerRef,
     handleKeepExternalEdit,
     handleReloadExternalEdit,
+    persistStagedProse,
+    reloadStagedProse,
+    stagedProseReloadRef,
   } = useEditorPaneSave({
     documentSession,
     activeLoadedDocumentKey,
@@ -1293,6 +1296,7 @@ export function EditorPane({
     isInlineAiOwner,
     acceptWithStaging,
     rejectWithStaging,
+    isApplyingStagedProse,
   } = useEditorPaneInlineAi({
     editor,
     dbNativeEditor,
@@ -1302,6 +1306,13 @@ export function EditorPane({
     splitSceneKey: usesSplitSceneInlineAi ? sceneDocumentKey : null,
     stagingGroup:
       usesSplitSceneInlineAi && !isEntryMode ? groupIndex : undefined,
+    isDatabaseScene:
+      contentType === "scene" &&
+      activeNode?.nodeType === "scene" &&
+      !isFileBacked,
+    captureSave: mutationGate.captureSave,
+    persistStagedProse,
+    reloadStagedProse,
     cancel,
   });
   useEffect(() => {
@@ -1451,6 +1462,7 @@ export function EditorPane({
     phaseResolutionMode,
     activeDocumentStateKey,
     externalReloadNonce,
+    stagedProseReloadRef,
     inputTargetProjectionKey,
     effectiveInputScopeKey,
     editorRef,
@@ -1826,6 +1838,7 @@ export function EditorPane({
           onAdoptAb={handleAdoptAb}
           onAccept={acceptWithStaging}
           onReject={rejectWithStaging}
+          inlineAiApplying={isApplyingStagedProse}
           onRetry={retry}
           anchorRef={editorContainerRef}
           isInlineAiOwner={isInlineAiOwner}

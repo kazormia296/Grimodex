@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
 import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import { hasStagedProsePreview } from "../inlineAi/stagedProsePreview";
 import type { DocumentKey } from "../document/documentKey";
 import {
   bindInlineAiPrompt,
@@ -314,7 +315,8 @@ export function useBeatGeneration(
               });
               if (!ok) {
                 reportError(
-                  isEditorLockedByInlineAiPeer(editor)
+                  hasStagedProsePreview(editor) ||
+                    isEditorLockedByInlineAiPeer(editor)
                     ? i18next.t("inlineAi.pendingBlocked")
                     : "Beat was removed during generation",
                 );

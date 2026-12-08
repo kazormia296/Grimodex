@@ -7006,11 +7006,7 @@ function requireApplyProseStagePayload(args: CommandArgs): CommandArgs {
     command,
   );
   requirePresent(body, "baseVersion", command);
-  if (body.origin !== "ai-apply") {
-    throw new Error(
-      `invalid args \`origin\` for command \`${command}\`: expected ai-apply`,
-    );
-  }
+  // 出どころは上の共通の検査が human／ai-apply に限る（作者の反映は human）。
   return payload;
 }
 

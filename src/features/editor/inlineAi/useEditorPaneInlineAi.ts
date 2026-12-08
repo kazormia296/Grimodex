@@ -1,7 +1,9 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { Editor } from "@tiptap/core";
+import { isElectron } from "@/lib/shell";
 import type { DocumentKey } from "../document/documentKey";
 import type { GroupIndex } from "../tabStore";
+import type { StagedProsePorts } from "./applyStagedProse";
 import { useAgentProseStaging } from "./useAgentProseStaging";
 import {
   useInlineAiDiff,
@@ -17,6 +19,10 @@ interface EditorPaneInlineAiOptions {
   inlineAiProjection: InlineAiProjectionAuthority;
   splitSceneKey: DocumentKey | null;
   stagingGroup?: GroupIndex;
+  isDatabaseScene: boolean;
+  captureSave: StagedProsePorts["captureSave"];
+  persistStagedProse: StagedProsePorts["persist"];
+  reloadStagedProse: StagedProsePorts["reload"];
   cancel: () => void;
 }
 
@@ -28,6 +34,10 @@ export function useEditorPaneInlineAi({
   inlineAiProjection,
   splitSceneKey,
   stagingGroup,
+  isDatabaseScene,
+  captureSave,
+  persistStagedProse,
+  reloadStagedProse,
   cancel,
 }: EditorPaneInlineAiOptions) {
   const inlineAiDiff = useInlineAiDiff(
@@ -42,12 +52,46 @@ export function useEditorPaneInlineAi({
   const inlineAiOwnerEditor = useInlineAiStore((s) => s.activeEditor);
   const isInlineAiOwner =
     inlineAiOwnerEditor != null && inlineAiOwnerEditor === editor;
-  const { acceptWithStaging, rejectWithStaging } = useAgentProseStaging(
-    dbNativeEditor,
-    nodeId,
-    inlineAiDiff,
-    stagingGroup,
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const stagedProse = useMemo(
+    () =>
+      isElectron() && isDatabaseScene
+        ? {
+            captureSave,
+            isCurrentEditor: (candidate: Editor) =>
+              mounted.current &&
+              !candidate.isDestroyed &&
+              inlineAiProjection.readyRef.current &&
+              inlineAiProjection.documentKeyRef?.current?.id === nodeId &&
+              candidate === editor,
+            persist: persistStagedProse,
+            reload: reloadStagedProse,
+          }
+        : undefined,
+    [
+      captureSave,
+      editor,
+      inlineAiProjection,
+      isDatabaseScene,
+      nodeId,
+      persistStagedProse,
+      reloadStagedProse,
+    ],
   );
+  const { acceptWithStaging, rejectWithStaging, isApplyingStagedProse } =
+    useAgentProseStaging(
+      dbNativeEditor,
+      nodeId,
+      inlineAiDiff,
+      stagingGroup,
+      stagedProse,
+    );
   // inline-AI がこのペインで生成/プレビュー中 (非 idle = 未 accept のテキスト
   // が doc に入っている) は、arm 済みの autosave タイマーも解除する。
   // onUpdate の gate は「新規 schedule の抑止」しかせず、直前の編集で arm
@@ -70,5 +114,6 @@ export function useEditorPaneInlineAi({
     isInlineAiOwner,
     acceptWithStaging,
     rejectWithStaging,
+    isApplyingStagedProse,
   };
 }

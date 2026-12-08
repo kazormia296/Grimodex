@@ -21,7 +21,7 @@ import {
 import { setImeExportRefreshPaused } from "@/features/ime/scheduler";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { type QuiescenceLease } from "@/application/lifecycle/quiescenceLease";
-import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { guardInlineAiBeforeLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { clearRetainedEditorRecoveryDraftsForScopeChange } from "@/features/editor/editorSaveRegistry";
 import {
   acquireWorkspaceProjectLoadLease,
@@ -86,7 +86,7 @@ export function createWorkspaceOpenHandler(
     }
     const trace =
       getActiveWorkspaceOpenTrace() ?? beginWorkspaceOpenTrace(source);
-    if (guardInlineAiPending()) {
+    if (guardInlineAiBeforeLeave()) {
       trace.fail();
       return "blocked";
     }

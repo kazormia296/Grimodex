@@ -1,6 +1,8 @@
 import type { Editor } from "@tiptap/core";
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
 import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
+import { hasStagedProsePreview } from "../inlineAi/stagedProsePreview";
 
 const activeStreams = new WeakMap<Editor, number>();
 const streamListeners = new WeakMap<Editor, Set<() => void>>();
@@ -97,6 +99,10 @@ export function ensureGeneratedBlock(
   beatId: string,
 ): { blockPos: number; blockSize: number } | null {
   if (editor.isDestroyed || isEditorLockedByInlineAiPeer(editor)) return null;
+  if (hasStagedProsePreview(editor)) {
+    guardInlineAiPending();
+    return null;
+  }
   const existing = findGeneratedBlockForBeat(editor, beatId);
   if (existing) return existing;
 
@@ -132,7 +138,7 @@ export function ensureGeneratedBlock(
  * mid-stream beat deletion makes this a clean no-op.
  *
  * Returns `false` when the caller should stop streaming: the linked block
- * is no longer reachable or the peer pane now owns an inline-AI diff.
+ * is no longer reachable or an inline-AI diff blocks Beat writes.
  *
  * `\n` in the chunk triggers a fresh paragraph inside the block.
  */
@@ -142,7 +148,11 @@ export function appendBeatChunk(
   chunk: string,
   authorship: { model: string; traceId: string; timestamp?: string },
 ): boolean {
-  if (editor.isDestroyed || isEditorLockedByInlineAiPeer(editor)) {
+  if (
+    editor.isDestroyed ||
+    hasStagedProsePreview(editor) ||
+    isEditorLockedByInlineAiPeer(editor)
+  ) {
     return false;
   }
   if (chunk.length === 0) return true;

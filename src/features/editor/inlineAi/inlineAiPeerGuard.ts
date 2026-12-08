@@ -11,6 +11,7 @@ import {
   getSplitSceneEditors,
 } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import { getStagedProsePreview } from "./stagedProsePreview";
 
 type InlineAiOwner = Pick<
   ReturnType<typeof useInlineAiStore.getState>,
@@ -46,7 +47,10 @@ export function isUnplacedBeatEditingLocked(
   return (
     ai.status !== "idle" &&
     ai.activeDocumentKey === key &&
-    getSplitSceneEditors(key).length > 1
+    (getSplitSceneEditors(key).length > 1 ||
+      // 本文の提案の差分は読み直しで終わることがあり、保存していない欄の編集が失われる。
+      (ai.activeEditor !== null &&
+        getStagedProsePreview(ai.activeEditor, ai.sessionId) !== undefined))
   );
 }
 

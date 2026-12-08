@@ -1,4 +1,4 @@
-import { useEffect, useCallback, useRef } from "react";
+import { useEffect, useCallback, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
@@ -16,8 +16,13 @@ import {
   isProposalStale,
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
-import { saveScene } from "@/features/editor/editorSaveRegistry";
+import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
 import { documentKeyForEditor } from "@/features/editor/document/documentKey";
+import {
+  isBeatStreaming,
+  subscribeBeatStreamEnd,
+} from "../beat/insertBeatStream";
+import { isEditorComposing } from "../pendingForeshadowRefresh";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   hasPendingOrFailedAutoSaveForDocument,
@@ -30,7 +35,15 @@ import {
   isSceneDisplayedInGroup,
 } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import { areSplitInlineAiDocumentsEqual } from "./prepareSplitInlineAi";
 import type { ProvidedTextOptions } from "./useInlineAiDiff";
+
+import {
+  applyStagedProse,
+  captureStagedProse,
+  STAGED_PROSE_UNKNOWN_NOTICE_ID,
+  type StagedProsePorts,
+} from "./applyStagedProse";
 
 interface InlineAiDiffApi {
   showProvidedText: (
@@ -94,11 +107,29 @@ export function useAgentProseStaging(
   sceneId: string | null,
   diffApi: InlineAiDiffApi,
   groupIndex?: GroupIndex,
+  stagedProse?: StagedProsePorts,
 ) {
   const pending = useProseStagingStore((s) => s.pending);
   const clearPending = useProseStagingStore((s) => s.clear);
   const enqueue = useProseStagingStore((s) => s.enqueue);
   const { showProvidedText } = diffApi;
+  const [applyingSession, setApplyingSession] = useState<string | null>(null);
+  const applying = useRef<string | null>(null);
+  const stagedBase = useRef<ReturnType<typeof captureStagedProse>>(null);
+  const uncertain = useInlineAiStore(
+    (s) => s.stagedProseUncertain && s.activeEditor === editor,
+  );
+  useEffect(() => {
+    if (!uncertain) return;
+    toast.error(i18next.t("inlineAi.proposalApplyUnknown"), {
+      id: STAGED_PROSE_UNKNOWN_NOTICE_ID,
+      duration: Infinity,
+      dismissible: false,
+    });
+    return () => {
+      toast.dismiss(STAGED_PROSE_UNKNOWN_NOTICE_ID);
+    };
+  }, [uncertain]);
   const idle = useInlineAiStore((s) => s.status === "idle");
   const failedAttempt = useRef<{
     editor: Editor;
@@ -214,7 +245,7 @@ export function useAgentProseStaging(
       mode === "replace" && replaceFrom != null && replaceTo != null
         ? { from: replaceFrom, to: replaceTo }
         : null;
-    if (!isSplit) {
+    if (!isSplit && !stagedProse) {
       failedAttempt.current = null;
       clearPending();
       void showProvidedText(
@@ -239,22 +270,36 @@ export function useAgentProseStaging(
       hasPendingOrFailedAutoSaveForDocument(key);
     let cancelled = false;
     let attempting = false;
+    let deferredByBeat = false;
+    let replacementBase: ProseMirrorNode | null = null;
+    const replacementMoved = () =>
+      replacementBase !== null &&
+      !(isSplit
+        ? areSplitInlineAiDocumentsEqual(editor.state.doc, replacementBase)
+        : editor.state.doc.eq(replacementBase));
     const isCurrent = () =>
       !cancelled &&
       !editor.isDestroyed &&
       useProseStagingStore.getState().pending === pending &&
-      isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()) &&
-      useTabStore.getState().activeGroupIndex === groupIndex;
+      acceptsStaging(sceneId, groupIndex, useTabStore.getState()) &&
+      (stagedProse?.isCurrentEditor(editor) ??
+        isSceneDisplayedInBothGroups(sceneId, useTabStore.getState()));
     const finish = (started: boolean) => {
       attempting = false;
       if (started && useProseStagingStore.getState().pending === pending) {
         failedAttempt.current = null;
         clearPending();
-      } else if (!started && originalRange) {
+      } else if (
+        !started &&
+        originalRange &&
+        (!stagedProse || (isCurrent() && replacementMoved()))
+      ) {
         // 置換は座標で当てるので、本文が変わった後に出し直すと別の箇所を指す。
         // ここで手放し、場面を開き直したときに読み直す。画面の切替や分割の
         // 終わりでも出し直さない。
         if (useProseStagingStore.getState().pending === pending) clearPending();
+      } else if (deferredByBeat) {
+        if (!isBeatStreaming(editor)) retry();
       } else if (!started && isCurrent()) {
         failedAttempt.current = {
           editor,
@@ -268,7 +313,9 @@ export function useAgentProseStaging(
       if (
         attempting ||
         !isCurrent() ||
-        useInlineAiStore.getState().status !== "idle"
+        useInlineAiStore.getState().status !== "idle" ||
+        (stagedProse &&
+          (isBeatStreaming(editor) || (!isSplit && isEditorComposing(editor))))
       ) {
         return;
       }
@@ -281,41 +328,85 @@ export function useAgentProseStaging(
         if (!recovered && (unsaved || editor.state.doc.eq(failed.doc))) return;
       }
       attempting = true;
-      const started = showProvidedText(
-        text,
-        originalRange
-          ? { mode: "replace", stagingId, isCurrent, originalRange }
-          : {
-              mode: "insert",
-              stagingId,
-              isCurrent,
-              appendAtEnd: mode !== "insert",
-            },
-      );
-      if (typeof started === "boolean") {
-        finish(started);
-      } else {
-        void started.then(finish).catch((error: unknown) => {
-          finish(false);
-          debugLog.warn(
-            "proseStaging",
-            "proposal の表示に失敗",
-            errorDetail(error),
-          );
-        });
+      deferredByBeat = false;
+      replacementBase = stagedProse && originalRange ? editor.state.doc : null;
+      const captureStagedBase = stagedProse
+        ? (sessionId: string) => {
+            if (isBeatStreaming(editor)) {
+              deferredByBeat = true;
+              return false;
+            }
+            stagedBase.current = captureStagedProse(
+              editor,
+              pending,
+              sessionId,
+              stagedProse,
+            );
+            return stagedBase.current !== null;
+          }
+        : undefined;
+      const atomic = captureStagedBase ? { captureStagedBase } : {};
+      const show = () =>
+        showProvidedText(
+          text,
+          originalRange
+            ? {
+                mode: "replace",
+                stagingId,
+                isCurrent,
+                originalRange,
+                ...atomic,
+              }
+            : {
+                mode: "insert",
+                stagingId,
+                isCurrent,
+                appendAtEnd: mode !== "insert",
+                ...atomic,
+              },
+        );
+      const handleError = (error: unknown) => {
+        finish(false);
+        debugLog.warn(
+          "proseStaging",
+          "proposal の表示に失敗",
+          errorDetail(error),
+        );
+      };
+      if (stagedProse && !isSplit && hasUnsaved()) {
+        const canSave = () =>
+          isCurrent() &&
+          useInlineAiStore.getState().status === "idle" &&
+          !isEditorComposing(editor);
+        void saveDocument(key, canSave)
+          .then(() => {
+            if (!canSave() || replacementMoved() || hasUnsaved()) return false;
+            return show();
+          })
+          .then(finish, handleError);
+        return;
       }
+      const started = show();
+      if (typeof started === "boolean") finish(started);
+      else void started.then(finish, handleError);
     };
     // 保存・transaction の処理中に、別の保存や差分を開始しない。
     const retry = () => queueMicrotask(tryShow);
     editor.on("transaction", retry);
+    const compositionTarget = stagedProse && !isSplit ? editor.view.dom : null;
+    compositionTarget?.addEventListener("compositionend", retry);
     const unsubscribeDirty = useEditorSessionStore.subscribe(retry);
     const unsubscribeAutoSave = subscribeAutoSaveUnsavedState(retry);
+    const unsubscribeBeat =
+      stagedProse && subscribeBeatStreamEnd(editor, retry);
     tryShow();
     return () => {
       cancelled = true;
       editor.off("transaction", retry);
+      compositionTarget?.removeEventListener("compositionend", retry);
       unsubscribeDirty();
       unsubscribeAutoSave();
+      if (unsubscribeBeat) unsubscribeBeat();
     };
   }, [
     editor,
@@ -327,33 +418,80 @@ export function useAgentProseStaging(
     idle,
     isRecipient,
     isSplit,
+    stagedProse,
   ]);
 
   // 単一スロット pending は同一シーン複数 blocked のうち 1 件しか保持
   // できない。accept/reject 完了後に次の proposed 行をチェーンで surface し、
   // ユーザーが順に処理できるようにする (diffApi.accept / rejectOrAbort は
   // 同期で inline-AI store を idle に戻すため、直後に surface 判定できる)。
-  const surfaceNextInChain = useCallback(() => {
-    if (!sceneId) return;
-    const targetSceneId = sceneId;
-    void (async () => {
-      // accept/reject で編集された doc を dirty-gated flush (saveScene) で
-      // 先に永続化してから次行を出す。accept は autosave を arm するだけで
-      // 未保存のため、そのまま次行プレビュー (実テキストの history-less
-      // 挿入) を doc に乗せると、armed タイマーの発火でプレビュー込み doc
-      // が persist される (無帰属 AI テキストの焼き込み)。保存を確定させて
-      // 「未保存の accept 内容とプレビューが同居する窓」自体を消す。
-      // プレビュー表示後の残余タイマーは、エディタ側の「inline-AI 非 idle
-      // 遷移で armed autosave を cancel する」effect が対で受け持つ。
-      await saveScene(targetSceneId);
-      await surfaceLatestProposal(targetSceneId);
-    })().catch((e) => {
-      debugLog.warn("proseStaging", "チェーン再ロードに失敗", errorDetail(e));
-    });
-  }, [sceneId, surfaceLatestProposal]);
+  const surfaceNextInChain = useCallback(
+    (isCurrent?: () => boolean) => {
+      if (!sceneId || isCurrent?.() === false) return;
+      const targetSceneId = sceneId;
+      void (async () => {
+        // accept/reject で編集された doc を dirty-gated flush (saveScene) で
+        // 先に永続化してから次行を出す。accept は autosave を arm するだけで
+        // 未保存のため、そのまま次行プレビュー (実テキストの history-less
+        // 挿入) を doc に乗せると、armed タイマーの発火でプレビュー込み doc
+        // が persist される (無帰属 AI テキストの焼き込み)。保存を確定させて
+        // 「未保存の accept 内容とプレビューが同居する窓」自体を消す。
+        // プレビュー表示後の残余タイマーは、エディタ側の「inline-AI 非 idle
+        // 遷移で armed autosave を cancel する」effect が対で受け持つ。
+        if (stagedProse) {
+          await saveDocument(
+            documentKeyForEditor("scene", targetSceneId),
+            () =>
+              isCurrent?.() !== false &&
+              useInlineAiStore.getState().status === "idle",
+          );
+        } else {
+          await saveScene(targetSceneId);
+        }
+        await surfaceLatestProposal(
+          targetSceneId,
+          () => isCurrent?.() === false,
+        );
+      })().catch((e) => {
+        debugLog.warn("proseStaging", "チェーン再ロードに失敗", errorDetail(e));
+      });
+    },
+    [sceneId, stagedProse, surfaceLatestProposal],
+  );
 
   const acceptWithStaging = useCallback(async () => {
     const stagingId = diffApi.getActiveStagingId();
+    if (stagingId && stagedProse) {
+      const base = stagedBase.current;
+      if (
+        applying.current ||
+        !base ||
+        base.proposal.stagingId !== stagingId ||
+        base.sessionId !== useInlineAiStore.getState().sessionId
+      )
+        return;
+      applying.current = base.sessionId;
+      setApplyingSession(base.sessionId);
+      try {
+        const result = await applyStagedProse(
+          base,
+          stagedProse,
+          diffApi.rejectOrAbort,
+          surfaceNextInChain,
+          enqueue,
+          useInlineAiStore.getState().stagedProseUncertain,
+        );
+        if (useInlineAiStore.getState().sessionId === base.sessionId) {
+          useInlineAiStore.setState({
+            stagedProseUncertain: result === "unknown",
+          });
+        }
+      } finally {
+        applying.current = null;
+        setApplyingSession(null);
+      }
+      return;
+    }
     if (stagingId) {
       try {
         await agentAcceptProseStage(stagingId);
@@ -377,9 +515,11 @@ export function useAgentProseStaging(
     }
     diffApi.accept();
     if (stagingId) surfaceNextInChain();
-  }, [diffApi, surfaceNextInChain]);
+  }, [diffApi, surfaceNextInChain, stagedProse, enqueue]);
 
   const rejectWithStaging = useCallback(async () => {
+    if (applying.current || useInlineAiStore.getState().stagedProseUncertain)
+      return;
     const stagingId = diffApi.getActiveStagingId();
     if (stagingId) {
       try {
@@ -392,5 +532,8 @@ export function useAgentProseStaging(
     if (stagingId) surfaceNextInChain();
   }, [diffApi, surfaceNextInChain]);
 
-  return { acceptWithStaging, rejectWithStaging };
+  const isApplyingStagedProse = useInlineAiStore(
+    (s) => applyingSession !== null && s.sessionId === applyingSession,
+  );
+  return { acceptWithStaging, rejectWithStaging, isApplyingStagedProse };
 }
