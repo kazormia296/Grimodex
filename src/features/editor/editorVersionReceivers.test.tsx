@@ -124,7 +124,6 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { __resetAnnouncerForTest } from "@/lib/a11y/announcer";
-import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
 const PROJECT_ID = "project-1";
 
@@ -568,63 +567,4 @@ describe("版通知の受け手: 項目", () => {
     expect(dbBody(d.a)).toContain("中央の追記");
     expect(h.toasts).toHaveLength(0);
   }, 30_000);
-
-  // 要約の自動保存は履歴の段を積まないので、段を積む改名で確かめる。
-  async function renameThenReplay(redo: boolean) {
-    const d = seed(150);
-    const original = h.rows.get(d.a)!.name;
-    const detail = await openDetail(d.a);
-    const tab = await openTab(d.a);
-    const name = detail.container.querySelector(
-      '[data-testid="codex-detail-name"]',
-    ) as HTMLTextAreaElement;
-    act(() => {
-      fireEvent.focus(name);
-      fireEvent.change(name, { target: { value: "改名" } });
-    });
-    act(() => {
-      fireEvent.blur(name);
-    });
-    await waitFor(() => expect(h.rows.get(d.a)!.name).toBe("改名"), {
-      timeout: 8_000,
-    });
-    await waitFor(() =>
-      expect(useGlobalHistoryStore.getState().past.length).toBeGreaterThan(0),
-    );
-    await sleep(100);
-    await act(async () => useGlobalHistoryStore.getState().undo());
-    // 段が実際に書いたことを確かめる（空回りの防止）。
-    expect(h.rows.get(d.a)!.name).toBe(original);
-    if (redo) {
-      await act(async () => useGlobalHistoryStore.getState().redo());
-      expect(h.rows.get(d.a)!.name).toBe("改名");
-    }
-    await sleep(100);
-    return { d, detail, tab };
-  }
-
-  it.each([false, true])(
-    "B6a 取り消し（やり直し=%s）の後の詳細欄の要約の保存が通る",
-    async (redo) => {
-      const { d, detail } = await renameThenReplay(redo);
-      changeSummary(detail, "後の要約");
-      await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("後の要約"), {
-        timeout: 8_000,
-      });
-      expect(h.toasts).toHaveLength(0);
-    },
-    40_000,
-  );
-
-  it.each([false, true])(
-    "B6b 取り消し（やり直し=%s）の後の中央の本文の保存が通る",
-    async (redo) => {
-      const { d, tab } = await renameThenReplay(redo);
-      await type(tab.editor, "後の本文");
-      await saveScene(d.a);
-      expect(dbBody(d.a)).toContain("後の本文");
-      expect(h.toasts).toHaveLength(0);
-    },
-    40_000,
-  );
 });

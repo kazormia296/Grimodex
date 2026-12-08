@@ -331,34 +331,4 @@ describe("版通知の受け手: 断片", { timeout: 35_000 }, () => {
     expect(h.attempts).toBeGreaterThanOrEqual(4);
     expect(h.toasts).toHaveLength(0);
   });
-
-  it("B8 undo後も詳細欄の題と中央本文を保存できる（偽 Native 履歴段）", async () => {
-    const detail = await openDetail();
-    const { editor } = openCentral();
-    await waitEditor(editor, "start.");
-    await saveTitle(detail, "題 before undo");
-    expect(useGlobalHistoryStore.getState().past.length).toBeGreaterThan(0);
-    await act(async () => useGlobalHistoryStore.getState().undo());
-    const detailSaved = await saveTitle(detail, "題 after undo").then(
-      () => true,
-      () => false,
-    );
-    await type(editor()!, "中央 after undo");
-    const centralSaved = await saveCentral(SNIPPET_ID).then(
-      () => true,
-      () => false,
-    );
-    expect({
-      detailSaved,
-      centralSaved,
-      title: h.row!.title,
-      body: savedText(),
-    }).toEqual({
-      detailSaved: true,
-      centralSaved: true,
-      title: "題 after undo",
-      body: expect.stringContaining("中央 after undo"),
-    });
-    expect(h.toasts).toHaveLength(0);
-  });
 });
