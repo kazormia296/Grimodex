@@ -203,7 +203,7 @@ pub(crate) fn undo_created_codex_entry(
     if live_version != expected_version {
         anyhow::bail!("NEX_COMMIT_ENTRY_EDITED: entry '{entry_id}' was modified after commit");
     }
-    delete_codex_entry_cascade(conn, project_id, entry_id, Some(expected_version))
+    delete_codex_entry_cascade(conn, project_id, entry_id, Some(expected_version), None)
 }
 
 pub(crate) fn reapply_codex_relation_snapshot(

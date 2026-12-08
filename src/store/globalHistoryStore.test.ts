@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import i18next from "i18next";
+import { toast } from "sonner";
 import {
   useGlobalHistoryStore,
   setHistoryDropHandler,
@@ -507,6 +509,74 @@ describe("useGlobalHistoryStore", () => {
     expect(state.future).toEqual([command]);
     expect(state.isReplaying).toBe(false);
   });
+
+  it.each(["undo", "redo"] as const)(
+    "%s drops only a Codex step refused for added content and notifies once",
+    async (direction) => {
+      const notify = vi.spyOn(toast, "error").mockReturnValue("");
+      const translate = vi.spyOn(i18next, "t").mockReturnValue("Added content");
+      const conflict = vi.fn();
+      setUndoConflictHandler(conflict);
+      const dropped = vi.fn();
+      setHistoryDropHandler(dropped);
+      let entry: { detail: string } | null = { detail: "Added" };
+      const remove = async () => {
+        if (entry?.detail) {
+          throw Object.assign(
+            new Error("CODEX_HISTORY_CONTENT_ADDED: refused"),
+            {
+              code: "CODEX_HISTORY_CONTENT_ADDED",
+            },
+          );
+        }
+        entry = null;
+      };
+      const previous = {
+        kind: "scenes" as const,
+        label: "previous",
+        undo: vi.fn(async () => {}),
+        redo: vi.fn(async () => {}),
+      };
+      const refused = {
+        kind: "codex" as const,
+        label: "refused",
+        retainOnVersionConflict: true,
+        undo: direction === "undo" ? remove : async () => {},
+        redo: direction === "redo" ? remove : async () => {},
+      };
+      const following = { ...previous, label: "following" };
+      try {
+        useGlobalHistoryStore.setState({
+          past: direction === "undo" ? [previous, refused] : [previous],
+          future: direction === "redo" ? [refused, following] : [following],
+          canUndo: true,
+          canRedo: true,
+        });
+        await useGlobalHistoryStore.getState()[direction]();
+        expect(useGlobalHistoryStore.getState().past).toEqual([previous]);
+        expect(useGlobalHistoryStore.getState().future).toEqual([following]);
+        expect(entry).toEqual({ detail: "Added" });
+        expect(translate).toHaveBeenCalledExactlyOnceWith(
+          direction === "undo"
+            ? "codex.history.createUndoContentAdded"
+            : "codex.history.deleteRedoContentAdded",
+        );
+        expect(notify).toHaveBeenCalledExactlyOnceWith("Added content");
+        expect(conflict).not.toHaveBeenCalled();
+        // 版の衝突の知らせは重ねない。
+        expect(dropped).not.toHaveBeenCalled();
+        expect(previous.undo).not.toHaveBeenCalled();
+        await useGlobalHistoryStore.getState().undo();
+        expect(previous.undo).toHaveBeenCalledTimes(1);
+        expect(notify).toHaveBeenCalledTimes(1);
+      } finally {
+        setUndoConflictHandler(null);
+        setHistoryDropHandler(null);
+        translate.mockRestore();
+        notify.mockRestore();
+      }
+    },
+  );
 
   it("undo while already replaying is a no-op", async () => {
     let undoCount = 0;

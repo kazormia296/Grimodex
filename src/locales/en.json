@@ -2931,6 +2931,8 @@
       "updated": "Codex updated",
       "created": "Codex created",
       "deleted": "Codex deleted",
+      "createUndoContentAdded": "Content was added after this entry was created, so its creation can't be undone. To remove the entry, use Delete.",
+      "deleteRedoContentAdded": "Content was added after the deletion was undone, so it can't be redone. To remove the entry, use Delete.",
       "pinAdded": "Pin added",
       "pinRemoved": "Pin removed",
       "renamePropagated": "Apply rename \"{{oldName}}\" → \"{{newName}}\" to body text"
