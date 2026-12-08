@@ -1,8 +1,8 @@
 /**
  * 伏線の取り消し／やり直しが、版の不一致で止まった時の扱い。
  *
- * 再生の最初の書込みが不一致なら、まだ何も書いていないので、履歴の本体が扱う
- * 版の衝突として投げ直す（その段だけが外れる）。最初の書込みより後の失敗は
+ * 再生の本文の準備か最初の書込みが不一致なら、まだ何も書いていないので、
+ * 履歴の本体が扱う版の衝突として投げ直す（その段だけが外れる）。最初の書込みより後の失敗は
  * 半分書いた状態なので、包まずに今までどおり知らせる。
  *
  * 同じ伏線の、それより前に積んだ段は、版の表や読み込み済みの版が追いつくと
@@ -40,7 +40,10 @@ export function resetForeshadowHistoryStops(): void {
   stoppedAt.clear();
 }
 
-/** 履歴に積む時に 1 つ作り、その段の undo／redo の最初の書込みを包む。 */
+/**
+ * 履歴に積む時に 1 つ作り、その段の undo／redo の本文の準備と最初の書込みを
+ * 包む。
+ */
 export function foreshadowHistoryStep(foreshadowId: string) {
   const pushedAt = ++order;
   return async <T>(firstWrite: () => Promise<T>): Promise<T> => {

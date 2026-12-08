@@ -455,7 +455,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       label: i18next.t("foreshadow.store.historyUpdate"),
       async undo() {
         const body = payoffSceneId
-          ? await prepareForeshadowBody(payoffSceneId, projectId)
+          ? await step(() => prepareForeshadowBody(payoffSceneId, projectId))
           : undefined;
         const restored = await step(() =>
           updateForeshadow(
@@ -476,7 +476,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
           throw new Error("foreshadow redo has no authoritative baseVersion");
         }
         const body = payoffSceneId
-          ? await prepareForeshadowBody(payoffSceneId, projectId)
+          ? await step(() => prepareForeshadowBody(payoffSceneId, projectId))
           : undefined;
         const fallbackVersion = redoBaseVersion;
         const reapplied = await step(() =>
@@ -1194,10 +1194,12 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyAdoptSetupInsert"),
       async undo() {
-        const body = await prepareForeshadowBody(
-          capSceneId,
-          revisionScope.projectId,
-          sceneVersion,
+        const body = await step(() =>
+          prepareForeshadowBody(
+            capSceneId,
+            revisionScope.projectId,
+            sceneVersion,
+          ),
         );
         const row = await step(() =>
           deleteSetup(setupPayload.id, loadedForeshadowVersion(foreshadowId)),
@@ -1217,10 +1219,12 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         });
       },
       async redo() {
-        const body = await prepareForeshadowBody(
-          capSceneId,
-          revisionScope.projectId,
-          sceneVersion,
+        const body = await step(() =>
+          prepareForeshadowBody(
+            capSceneId,
+            revisionScope.projectId,
+            sceneVersion,
+          ),
         );
         const created = await step(() =>
           createForeshadowSetup(

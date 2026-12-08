@@ -195,6 +195,7 @@ import {
   publishAuthoritativeForeshadowRows,
   useForeshadowStore,
 } from "./foreshadowStore";
+import { prepareForeshadowBody } from "./foreshadowSceneBody";
 
 const P = "p-1";
 const F = "f-1";
@@ -393,6 +394,23 @@ describe("伏線の履歴が版の不一致で止まった時", () => {
 
     store().resetForProject();
     await expect(older(write)).resolves.toBe("ok");
+  });
+
+  it("本文の準備が不一致で止まった後も、同じ伏線の前の段は書かない", async () => {
+    pushUnrelated();
+    await store().update(F, { title: "T1" }, P);
+    await adopt("inserted_new");
+    vi.mocked(prepareForeshadowBody).mockRejectedValueOnce(
+      new Error("foreshadow scene body version conflict: scene-1"),
+    );
+
+    await history().undo(); // 採用：準備の段階で本文が合わない
+    const writes = writeCount();
+    await history().undo(); // 題の更新
+
+    expect(writeCount()).toBe(writes);
+    expect(row().title).toBe("T1");
+    expect(history().past.map((c) => c.label)).toEqual(["unrelated"]);
   });
 
   it("版の不一致でない失敗は、今までどおり", async () => {
