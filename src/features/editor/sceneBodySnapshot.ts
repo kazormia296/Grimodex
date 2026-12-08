@@ -125,6 +125,7 @@ export function deriveSceneBodySnapshot(
   doc: ProseMirrorNode,
   unplacedBeats: UnplacedBeat[],
   includeSidecars = true,
+  includeForeshadow = true,
 ): SceneBodyDerivedSnapshot {
   let charCount = 0;
   const placedPreview: string[] = [];
@@ -194,7 +195,8 @@ export function deriveSceneBodySnapshot(
       });
     }
 
-    const setup = node.marks.find(
+    const anchorMarks = includeForeshadow ? node.marks : [];
+    const setup = anchorMarks.find(
       (mark) => mark.type.name === "foreshadowSetup",
     );
     if (setup) {
@@ -222,7 +224,7 @@ export function deriveSceneBodySnapshot(
       }
     }
 
-    const payoff = node.marks.find(
+    const payoff = anchorMarks.find(
       (mark) => mark.type.name === "foreshadowPayoff",
     );
     if (payoff) {

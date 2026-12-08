@@ -3265,7 +3265,7 @@ fn live_scene_subtree_count_from_snapshots(root_id: &str, snapshots: &[Value]) -
     visit(root_id, &nodes, &children, true, &mut HashSet::new())
 }
 
-fn tree_object_key(snapshot: &Value, node_id: &str) -> Value {
+pub(crate) fn tree_object_key(snapshot: &Value, node_id: &str) -> Value {
     if snapshot.get("nodeType").and_then(Value::as_str) == Some("scene") {
         json!({ "kind": "scene", "sceneId": node_id })
     } else {
@@ -3282,7 +3282,7 @@ fn tree_version(snapshot: Option<&Value>) -> Option<i64> {
         .and_then(Value::as_i64)
 }
 
-fn tree_feed_event(
+pub(crate) fn tree_feed_event(
     node_id: &str,
     before: Option<&Value>,
     after: Option<&Value>,
@@ -4003,6 +4003,8 @@ pub fn tree_node_delete_with_authority(
         // phase の台帳の after は anchor を含むので、変わった phase の事象を同じ transaction に残す。
         let phase_cascade =
             crate::phase_cascade_feed::collect_anchored_in(&tx, &payload.project_id, &deleted_ids)?;
+        let references =
+            crate::reference_cascade_feed::collect_for_tree(&tx, &payload.project_id, &deleted_ids)?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -4030,8 +4032,9 @@ pub fn tree_node_delete_with_authority(
             params![payload.node_id, payload.project_id],
         )?;
         anyhow::ensure!(deleted == 1, "tree node '{}' not found", payload.node_id);
-        let phase_cascade_events =
+        let mut cascade_events =
             crate::phase_cascade_feed::update_events(&tx, phase_cascade, "/anchorNodeId")?;
+        cascade_events.extend(references.update_events(&tx, &payload.project_id)?);
         let journal_id = payload
             .undo_journal_id
             .clone()
@@ -4126,7 +4129,7 @@ pub fn tree_node_delete_with_authority(
                             ),
                         )
                     })
-                    .chain(phase_cascade_events.into_iter().map(Ok))
+                    .chain(cascade_events.into_iter().map(Ok))
                     .collect::<anyhow::Result<Vec<_>>>()?,
             },
         )?;
@@ -6438,6 +6441,9 @@ pub fn apply_ai_tree_plan(db: &Database, payload: ApplyAiTreePlanPayload) -> any
     })
 }
 
+#[path = "ai_tree_plan_undo_guard.rs"]
+mod ai_tree_plan_undo_guard;
+
 pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyhow::Result<Value> {
     for (value, field) in [
         (&payload.request_id, "requestId"),
@@ -6508,7 +6514,7 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             "AI tree plan expectedVersions must cover the exact forward result"
         );
         let mut before = BTreeMap::<String, Value>::new();
-        for id in &affected_ids {
+        for id in &restored_ids {
             let snapshot = select_tree_node(&tx, &payload.project_id, id)?;
             anyhow::ensure!(
                 snapshot.get("version").and_then(Value::as_i64)
@@ -6518,6 +6524,12 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             );
             before.insert((*id).to_string(), snapshot);
         }
+        let created_ids_json = serde_json::to_string(&journal.created_ids)?;
+        before.extend(ai_tree_plan_undo_guard::select_created_nodes(
+            &tx,
+            &payload.project_id,
+            &created_ids_json,
+        )?);
         let mut before_live_scene_subtree_counts = BTreeMap::<String, i64>::new();
         for (id, snapshot) in &before {
             if snapshot.get("nodeType").and_then(Value::as_str) == Some("folder") {
@@ -6605,6 +6617,14 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             }
             after.insert(id.to_string(), restored_row);
         }
+        ai_tree_plan_undo_guard::ensure_no_added_content(
+            &tx,
+            &payload,
+            &journal.created_ids,
+            &created_ids_json,
+            &expected_versions,
+            &before,
+        )?;
         // 作ったノードの削除は、その部分木のシーンを anchor にする phase の anchor を NULL にする
         // （SET NULL）。phase の台帳の after は anchor を含むので、変わった phase の事象を同じ
         // transaction に残す（残さないと、その phase の次の書き込みや、項目の削除が不連続で拒否される）。
@@ -6620,7 +6640,8 @@ pub fn undo_ai_tree_plan(db: &Database, payload: UndoAiTreePlanPayload) -> anyho
             )?;
             anyhow::ensure!(
                 deleted == 1,
-                "AI_TREE_PLAN_VERSION_MISMATCH: created node '{}' changed before undo",
+                "{}created node '{}' changed before undo",
+                ai_tree_plan_undo_guard::CONTENT_ADDED,
                 id
             );
         }
@@ -6778,6 +6799,8 @@ mod tests {
     use crate::narrative_extraction::{discover_durable_maintenance_work, AutomaticRunKind};
 
     use super::*;
+
+    mod ai_tree_plan_undo;
 
     fn tree_create_payload(
         id: &str,
@@ -8177,11 +8200,10 @@ mod tests {
         .expect("verify legacy tree denial is atomic");
     }
 
-    /// AI の構成案の Undo が、作ったノードの部分木を消す時、そのシーンを anchor にする phase の
-    /// anchor が NULL になる。その phase の事象が台帳に残ること（残らないと、その phase の次の
-    /// 書き込みや、項目の削除が不連続で拒否される）。
+    /// AI の構成案の取り消しは、作った folder の中の場面に phase の anchor がある時、全体を断る。
+    /// anchor も台帳も変わらない。
     #[test]
-    fn ai_tree_plan_undo_records_a_feed_event_for_a_phase_anchored_below_a_created_node() {
+    fn ai_tree_plan_undo_preserves_a_phase_anchored_below_a_created_node() {
         let db = fixture();
         seed_ai_tree_authority(&db, "moved");
         let forward = apply_ai_tree_plan(&db, ai_tree_payload("ai-tree-phase-forward"))
@@ -8219,7 +8241,7 @@ mod tests {
             "change-event",
             "change-feed",
         ];
-        undo_ai_tree_plan(
+        let refusal = undo_ai_tree_plan(
             &db,
             UndoAiTreePlanPayload {
                 request_id: "ai-tree-phase-undo".to_string(),
@@ -8248,21 +8270,24 @@ mod tests {
                 ],
             },
         )
-        .expect("undo AI tree plan");
+        .expect_err("undo would remove the scene and clear the phase anchor");
+        assert!(refusal
+            .to_string()
+            .starts_with(ai_tree_plan_undo_guard::CONTENT_ADDED));
         db.with_conn(|conn| {
             let anchor: Option<String> = conn.query_row(
                 "SELECT anchor_node_id FROM codex_entry_phases WHERE id = 'phase-below'",
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(anchor, None, "the cascade clears the anchor");
+            assert_eq!(anchor.as_deref(), Some("scene-under-ai-folder"));
             let (scene_id, scene_ref): (Option<String>, Option<String>) = conn.query_row(
                 "SELECT scene_id, scene_ref FROM change_events WHERE event_uid = 'undo-scene-event'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            assert_eq!(scene_id, None);
-            assert_eq!(scene_ref.as_deref(), Some("scene-under-ai-folder"));
+            assert_eq!(scene_id.as_deref(), Some("scene-under-ai-folder"));
+            assert_eq!(scene_ref, None);
             crate::change_events::assert_chain_ok(conn, "p1");
             let events: i64 = conn.query_row(
                 "SELECT COUNT(*)
@@ -8274,10 +8299,7 @@ mod tests {
                 [],
                 |row| row.get(0),
             )?;
-            assert_eq!(
-                events, 1,
-                "the phase whose anchor was cleared has a feed event"
-            );
+            assert_eq!(events, 0);
             Ok(())
         })
         .expect("verify the phase feed event");

@@ -13,6 +13,12 @@ import {
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { undoDepth } from "@tiptap/pm/history";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getTableColumns } from "drizzle-orm";
+import { treeNodes } from "@/db/schema";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useForeshadowStore } from "../foreshadow/foreshadowStore";
+import { normalizeForeshadowRow } from "../foreshadow/normalizeForeshadowRow";
+import { useEditorStore } from "./editorStore";
 import type { EditorDocumentTarget } from "./document/types";
 import type { useAgentProseStaging } from "./inlineAi/useAgentProseStaging";
 
@@ -151,7 +157,9 @@ vi.mock("@tiptap/react", async (importOriginal) => {
   };
 });
 
-vi.mock("@/features/editor/extensions", async () => {
+vi.mock("@/features/editor/extensions", async (importOriginal) => {
+  // 外部の場面の拡張は、本物の定義の一部を使う。
+  const actual = await importOriginal<Record<string, unknown>>();
   const [
     { default: StarterKit },
     { SceneBeatNode },
@@ -168,6 +176,7 @@ vi.mock("@/features/editor/extensions", async () => {
     import("@/features/editor/GeneratedProseBlockNode"),
   ]);
   return {
+    ...actual,
     getEditorExtensions: () => [
       StarterKit,
       SceneBeatNode,
@@ -497,6 +506,7 @@ import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useExternalWriteStore } from "../concurrency/externalWriteStore";
+import { autoApplyProseProposal } from "../agent-writes/autoApplyProse";
 import { useProjectStore } from "../project/projectStore";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useWorkspaceStore } from "../workspace/store";
@@ -1281,28 +1291,173 @@ describe("場面を開いている間の Grid・AI の書込み", () => {
     expect(dbText()).toBe("start.[other]");
   }, 30_000);
 
-  it("本文のある引継ぎ（AI の自動反映）は版を進めず、反映された本文を上書きしない", async () => {
+  it.each([0, 1] as const)(
+    "AI 自動反映後に pane %i で打った本文を保存できる",
+    async (group) => {
+      readScenesThroughIpc();
+      harness.rows[SCENE_ID]!.unplacedBeatsDoc = JSON.stringify(gridBeats());
+      render(
+        <>
+          {([0, 1] as const).slice(0, group + 1).map((index) => (
+            <EditorPane
+              key={index}
+              nodeId={SCENE_ID}
+              groupIndex={index}
+              contentType="scene"
+              onFocus={() => {}}
+            />
+          ))}
+        </>,
+      );
+      const left = await loadedEditor(0, "start.");
+      const editor = await loadedEditor(group, "start.");
+      await act(async () => {});
+      await act(async () => {
+        expect(
+          await autoApplyProseProposal({
+            stagingId: "ai-handoff",
+            sceneId: SCENE_ID,
+            mode: "append",
+            text: "[ai]",
+            baseVersion: 0,
+          }),
+        ).toEqual({ applied: true });
+        expect(left.state.doc.textContent).toBe("start.[ai]");
+        expect(editor.state.doc.textContent).toBe("start.[ai]");
+        editor.commands.insertContentAt(
+          editor.state.doc.content.size - 1,
+          "[mine]",
+        );
+        await saveScene(SCENE_ID);
+      });
+      expect(
+        harness.saves.map(({ baseVersion, ok }) => [baseVersion, ok]),
+      ).toEqual([
+        [0, true],
+        [1, true],
+      ]);
+      expect(dbText()).toBe("start.\n[ai][mine]");
+      expect(harness.rows[SCENE_ID]!.unplacedBeatsDoc).toBe(
+        JSON.stringify(gridBeats()),
+      );
+    },
+    30_000,
+  );
+
+  it("中央の EditorPane で AI 自動反映と打鍵の保存を2回繰り返せる", async () => {
+    readScenesThroughIpc();
+    const { left } = await openSingle();
+    const row = harness.rows[SCENE_ID]!;
+    let expected = "start.";
+
+    for (const [prose, typed] of [
+      ["[ai-1]", "[mine-1]"],
+      ["[ai-2]", "[mine-2]"],
+    ] as const) {
+      const baseVersion = row.version;
+      await act(async () => {
+        expect(
+          await autoApplyProseProposal({
+            stagingId: `ai-handoff-${baseVersion}`,
+            sceneId: SCENE_ID,
+            mode: "append",
+            text: prose,
+            baseVersion,
+          }),
+        ).toEqual({ applied: true });
+      });
+      expected += `\n${prose}`;
+      expect(row.version).toBe(baseVersion + 1);
+      expect(dbText()).toBe(expected);
+      await waitFor(() =>
+        expect(left.getText({ blockSeparator: "\n" })).toBe(expected),
+      );
+
+      await act(async () => {
+        left.commands.insertContentAt(left.state.doc.content.size - 1, typed);
+        await saveScene(SCENE_ID);
+      });
+      expected += typed;
+      expect(row.version).toBe(baseVersion + 2);
+      expect(dbText()).toBe(expected);
+      expect(left.getText({ blockSeparator: "\n" })).toBe(expected);
+    }
+  }, 30_000);
+
+  it("予約済みの本文だけの写しや、引継ぎの重複・逆順で巻き戻らない", async () => {
     harness.autoSaveDelay = 60_000;
     const { left } = await openSingle();
-    const beats = gridBeats();
-    useUnplacedBeatsStore.getState().setBeats(SCENE_ID, beats, "load");
-    harness.rows[SCENE_ID]!.content = paragraphDoc("start.[ai]");
-    harness.rows[SCENE_ID]!.version = 1;
-    act(() =>
-      handOffSceneVersion(SCENE_ID, {
-        from: 0,
-        to: 1,
-        content: JSON.parse(paragraphDoc("start.[ai]")) as object,
-        unplacedBeatsDoc: JSON.stringify(beats),
-      }),
-    );
+    const one = {
+      from: 0,
+      to: 1,
+      contentJson: paragraphDoc("first"),
+      unplacedBeatsDoc: "[]",
+    };
+    const two = {
+      from: 1,
+      to: 2,
+      contentJson: paragraphDoc("second"),
+      unplacedBeatsDoc: "[]",
+    };
+    act(() => {
+      useSceneContentStore
+        .getState()
+        .setLiveContent(SPLIT_KEY, JSON.parse(paragraphDoc("old frame")), -1);
+      handOffSceneVersion(SCENE_ID, two);
+      expect(left.state.doc.textContent).toBe("start.");
+      handOffSceneVersion(SCENE_ID, one);
+      handOffSceneVersion(SCENE_ID, two);
+      handOffSceneVersion(SCENE_ID, one);
+      handOffSceneVersion(SCENE_ID, two);
+    });
+    harness.rows[SCENE_ID]!.content = two.contentJson;
+    harness.rows[SCENE_ID]!.version = 2;
+    await sleep(60);
+    expect(left.state.doc.textContent).toBe("second");
     await typeInSingle(left, "[mine]");
     await act(async () => {
-      await harness.manualSaves.get(0)!().catch(() => {});
+      await harness.manualSaves.get(0)!();
     });
-    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
-    expect(dbText()).toBe("start.[ai]");
+    expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 2, ok: true });
+    expect(dbText()).toBe("second[mine]");
   }, 30_000);
+
+  it.each(["打鍵", "未配置ビート"])(
+    "AI の本文書込み中の %s は競合として画面に残る",
+    async (draft) => {
+      readScenesThroughIpc();
+      const { left } = await openSingle();
+      const release = holdSaves("start.\n[ai]");
+      let apply!: ReturnType<typeof autoApplyProseProposal>;
+      act(() => {
+        apply = autoApplyProseProposal({
+          stagingId: "ai-handoff",
+          sceneId: SCENE_ID,
+          mode: "append",
+          text: "[ai]",
+          baseVersion: 0,
+        });
+      });
+      await waitFor(() => expect(harness.requests).toBe(1));
+      if (draft === "打鍵") await typeInSingle(left, "[mine]");
+      else addBeat();
+      await release();
+      await expect(apply).resolves.toEqual({ applied: true });
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        { documentKey: SPLIT_KEY, opType: "doc.step" },
+      ]);
+      expect(left.state.doc.textContent).toBe(
+        draft === "打鍵" ? "start.[mine]" : "start.",
+      );
+      if (draft === "未配置ビート") {
+        expect(
+          useUnplacedBeatsStore.getState().getBeats(SCENE_ID),
+        ).toHaveLength(1);
+      }
+      expect(dbText()).toBe("start.\n[ai]");
+    },
+    30_000,
+  );
 
   it("未配置ビート欄の未保存編集が Grid 通知で戻ったり、本文版を進めたりしない", async () => {
     const { left } = await openSingle();
@@ -1699,6 +1854,422 @@ function expectBody(editor: TiptapEditor, body: string, saveError?: string) {
     screen: body,
   });
 }
+
+describe("伏線の本文保存と版の引継ぎ", () => {
+  const id = "fs-handoff";
+  const payoff = { payoffSceneId: SCENE_ID, payoffFromPos: 1, payoffToPos: 4 };
+  const release = {
+    payoffSceneId: null,
+    payoffFromPos: null,
+    payoffToPos: null,
+  };
+
+  function installForeshadowWrites(
+    placedPayoff = false,
+    onCreate?: () => void,
+  ) {
+    readScenesThroughIpc();
+    const row = harness.rows[SCENE_ID]!;
+    const root = {
+      id,
+      projectId: PROJECT_ID,
+      title: "clue",
+      version: 0,
+      ...release,
+      ...(placedPayoff ? payoff : {}),
+      createdAt: 0,
+      updatedAt: 0,
+      maintenanceTransactionId: "foreshadow-tx",
+      undoJournalId: "foreshadow-undo",
+    };
+    const setups = new Map<string, Record<string, unknown>>();
+    const createRequestIds = new Set<unknown>();
+    const bridge = window.grimodex!;
+    const invoke = vi.fn(
+      async (command: string, args?: Record<string, unknown>) => {
+        if (command === "tree_node_patch") {
+          const { baseVersion, patch, updatedAt } = args!.payload as {
+            baseVersion?: number;
+            patch: { content: string };
+            updatedAt: string;
+          };
+          const ok = baseVersion === undefined || baseVersion === row.version;
+          harness.saves.push({
+            sceneId: SCENE_ID,
+            baseVersion,
+            text: textOf(patch.content),
+            ok,
+          });
+          if (!ok) return { ok: false, error: "scene content conflict" };
+          row.content = patch.content;
+          row.version++;
+          return {
+            ok: true,
+            value: {
+              id: SCENE_ID,
+              projectId: PROJECT_ID,
+              version: row.version,
+              updatedAt,
+            },
+          };
+        }
+        if (command === "db_execute") {
+          const { sql } = args as { sql: string };
+          if (
+            sql.includes('from "tree_nodes" where "tree_nodes"."id" = ?') &&
+            sql.startsWith('select "id",')
+          ) {
+            const record: Record<string, unknown> = {
+              ...node(SCENE_ID),
+              ...row,
+            };
+            return {
+              ok: true,
+              value: {
+                rows: [
+                  Object.fromEntries(
+                    Object.entries(getTableColumns(treeNodes)).map(
+                      ([key, column]) => [column.name, record[key] ?? null],
+                    ),
+                  ),
+                ],
+              },
+            };
+          }
+          if (sql.startsWith('select "id" from "foreshadows"')) {
+            return { ok: true, value: { rows: [{ id }] } };
+          }
+        }
+        if (command === "foreshadow_setup_create_ai") {
+          expect(args?.baseVersion).toBe(root.version);
+          expect(createRequestIds.has(args?.requestId)).toBe(false);
+          createRequestIds.add(args?.requestId);
+          setups.set(String(args?.id), { ...args, createdAt: 0, updatedAt: 0 });
+          root.version++;
+          onCreate?.();
+          return { ok: true, value: { ...root } };
+        }
+        if (command === "foreshadow_resolve_orphan") {
+          const { setupId, baseVersion } = args!.payload as {
+            setupId: string;
+            baseVersion: number;
+          };
+          expect(baseVersion).toBe(root.version);
+          expect(setups.delete(setupId)).toBe(true);
+          root.version++;
+          return { ok: true, value: { foreshadow: { ...root } } };
+        }
+        if (command === "foreshadow_update") {
+          const patch = args!.patch as typeof payoff & { baseVersion: number };
+          expect(patch.baseVersion).toBe(root.version);
+          const next = patch.payoffSceneId ? payoff : release;
+          Object.assign(root, next, { version: root.version + 1 });
+          return { ok: true, value: { ...root } };
+        }
+        if (command === "foreshadow_save_anchors_for_scene") {
+          return { ok: true, value: [{ ...root }] };
+        }
+        if (
+          command === "foreshadow_get" ||
+          command === "foreshadow_list_with_labels"
+        ) {
+          return {
+            ok: true,
+            value: { foreshadows: [{ ...root }], setups: [...setups.values()] },
+          };
+        }
+        return bridge.invoke(command, args);
+      },
+    );
+    vi.stubGlobal("grimodex", { ...bridge, invoke });
+    useForeshadowStore.setState({
+      items: [
+        { ...normalizeForeshadowRow(root), label: "planned", setupCount: 0 },
+      ],
+      proposeResults: {
+        [id]: ["[clue-1]", "[clue-2]"].map((suggestedText) => ({
+          sceneId: SCENE_ID,
+          kind: "inserted_new" as const,
+          suggestedText,
+          rationale: "",
+          predictedStrength: "subtle" as const,
+        })),
+      },
+    });
+    return { setups, invoke };
+  }
+
+  beforeEach(() => {
+    useGlobalHistoryStore.getState().clear();
+    useForeshadowStore.getState().resetForProject();
+  });
+  afterEach(() => {
+    useEditorStore.getState().setEditor(null);
+    useGlobalHistoryStore.getState().clear();
+    vi.unstubAllGlobals();
+  });
+
+  async function openBody(linear: boolean, placedPayoff = false) {
+    if (placedPayoff) {
+      harness.rows[SCENE_ID]!.content = JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              {
+                type: "text",
+                text: "sta",
+                marks: [
+                  {
+                    type: "foreshadowPayoff",
+                    attrs: { foreshadowId: id, baseVersion: 0 },
+                  },
+                ],
+              },
+              { type: "text", text: "rt." },
+            ],
+          },
+        ],
+      });
+    }
+    if (linear) {
+      useTabStore.setState({ isLinearMode: true });
+      showScenes(false, SCENE_ID, true);
+    } else {
+      showScenes();
+    }
+    const editor = await loadedEditor(0, "start.");
+    useEditorStore.getState().setEditor(editor);
+    return editor;
+  }
+
+  const insert = (editor: TiptapEditor) =>
+    act(async () => {
+      editor.commands.setTextSelection(editor.state.doc.content.size - 1);
+      await useForeshadowStore.getState().adoptInsertedNewSetup(id, 0);
+    });
+
+  it.each([false, true])(
+    "未保存の文を保存し、挿入と追記を2回保存できる (linear=%s)",
+    async (linear) => {
+      const { setups } = installForeshadowWrites();
+      const editor = await openBody(linear);
+      await typeInSingle(editor, "[unsaved]");
+      expect(dbText()).toBe("start.");
+      await insert(editor);
+      expectBody(editor, "start.[unsaved][clue-1]");
+      await typeInSingle(editor, "[first]");
+      await act(() => saveScene(SCENE_ID));
+      await insert(editor);
+      await typeInSingle(editor, "[second]");
+      await act(() => saveScene(SCENE_ID));
+      expectBody(editor, "start.[unsaved][clue-1][first][clue-2][second]");
+      expect(setups.size).toBe(2);
+      expect(
+        harness.saves.map(({ baseVersion, ok }) => [baseVersion, ok]),
+      ).toEqual([0, 1, 2, 3, 4].map((version) => [version, true]));
+    },
+  );
+
+  it.each([false, true])(
+    "外が先に本文を書いたら伏線行の作成前に断る (linear=%s)",
+    async (linear) => {
+      const { setups, invoke } = installForeshadowWrites();
+      const editor = await openBody(linear);
+      Object.assign(harness.rows[SCENE_ID]!, {
+        content: paragraphDoc("[external]"),
+        version: 1,
+      });
+      await insert(editor);
+      expect(dbText()).toBe("[external]");
+      expect(harness.saves).toEqual([]);
+      expect(setups.size).toBe(0);
+      expect(
+        invoke.mock.calls.some(
+          ([command]) => command === "foreshadow_setup_create_ai",
+        ),
+      ).toBe(false);
+      expect(harness.toasts).toContain("採用に失敗しました");
+    },
+  );
+
+  it.each([
+    [false, "undo"],
+    [false, "redo"],
+    [true, "undo"],
+    [true, "redo"],
+  ] as const)("挿入の %s/%s 後に追記できる", async (linear, direction) => {
+    const { setups } = installForeshadowWrites();
+    const editor = await openBody(linear);
+    await insert(editor);
+    await act(() => useGlobalHistoryStore.getState().undo());
+    if (direction === "redo")
+      await act(() => useGlobalHistoryStore.getState().redo());
+    await typeInSingle(editor, "[after]");
+    await act(() => saveScene(SCENE_ID));
+    expectBody(
+      editor,
+      direction === "redo" ? "start.[clue-1][after]" : "start.[after]",
+    );
+    expect(setups.size).toBe(direction === "redo" ? 1 : 0);
+  });
+
+  it.each([
+    [false, "release"],
+    [false, "undo"],
+    [false, "redo"],
+    [true, "release"],
+    [true, "undo"],
+    [true, "redo"],
+  ] as const)("回収解除の %s/%s 後に追記できる", async (linear, direction) => {
+    installForeshadowWrites(true);
+    const editor = await openBody(linear, true);
+    expect(JSON.stringify(editor.getJSON())).toContain("foreshadowPayoff");
+    await act(() =>
+      useForeshadowStore.getState().update(id, release, PROJECT_ID),
+    );
+    if (direction !== "release")
+      await act(() => useGlobalHistoryStore.getState().undo());
+    if (direction === "redo")
+      await act(() => useGlobalHistoryStore.getState().redo());
+    expect(JSON.stringify(editor.getJSON()).includes("foreshadowPayoff")).toBe(
+      direction === "undo",
+    );
+    await typeInSingle(editor, "[after]");
+    await act(() => saveScene(SCENE_ID));
+    expectBody(editor, "start.[after]");
+    expect(harness.rows[SCENE_ID]!.content.includes("foreshadowPayoff")).toBe(
+      direction === "undo",
+    );
+  });
+
+  it("照合の後に外が書いたら本文の条件で断り、採用成功を出さない", async () => {
+    const { setups } = installForeshadowWrites(false, () => {
+      Object.assign(harness.rows[SCENE_ID]!, {
+        content: paragraphDoc("[external]"),
+        version: 1,
+      });
+    });
+    const editor = await openBody(false);
+    await insert(editor);
+    expect(dbText()).toBe("[external]");
+    expect(editor.getText()).toBe("start.");
+    expect(setups.size).toBe(1);
+    expect(harness.saves).toEqual([
+      { sceneId: SCENE_ID, baseVersion: 0, text: "start.[clue-1]", ok: false },
+    ]);
+    expect(harness.toasts).toContain("採用に失敗しました");
+    expect(harness.toasts).not.toContain("採用しました");
+  });
+
+  it("閉じた場面でも挿入履歴が持つ版で取り消しとやり直しを保存する", async () => {
+    const { setups } = installForeshadowWrites();
+    const editor = await openBody(false);
+    await insert(editor);
+    cleanup();
+    await act(() => useGlobalHistoryStore.getState().undo());
+    expect(dbText()).toBe("start.");
+    expect(setups.size).toBe(0);
+    await act(() => useGlobalHistoryStore.getState().redo());
+    expect(dbText()).toBe("start.[clue-1]");
+    expect(setups.size).toBe(1);
+    expect(
+      harness.saves.map(({ baseVersion, ok }) => [baseVersion, ok]),
+    ).toEqual([
+      [0, true],
+      [1, true],
+      [2, true],
+    ]);
+  });
+
+  it("外部の場面は伏線の印を持てないので、行を作らずに断り、本文は保存できる", async () => {
+    const { setups } = installForeshadowWrites();
+    const { useTreeStore } = await import("@/features/tree/treeStore");
+    const nodes = useTreeStore.getState().nodes;
+    useTreeStore.setState({
+      nodes: nodes.map((n) =>
+        n.id === SCENE_ID ? { ...n, sourceUri: "file:///tmp/a.md" } : n,
+      ),
+    });
+    const editor = await openBody(false);
+    await insert(editor);
+    expect(harness.toasts).toContain("採用に失敗しました");
+    expect(setups.size).toBe(0);
+    await typeInSingle(editor, "[after]");
+    await act(() => saveScene(SCENE_ID));
+    expect(dbText()).toBe("start.[after]");
+    useTreeStore.setState({ nodes });
+  });
+
+  it("挿入履歴は後から保存した本文を巻き戻さず、他の段は残す", async () => {
+    const { setups } = installForeshadowWrites();
+    const editor = await openBody(false);
+    useGlobalHistoryStore.getState().push({
+      kind: "foreshadow",
+      label: "earlier",
+      undo: async () => {},
+      redo: async () => {},
+    });
+    await insert(editor);
+    await typeInSingle(editor, "[later]");
+    await act(() => useGlobalHistoryStore.getState().undo());
+    // 版の衝突として扱う。別の扱いだと履歴が全部消える。
+    expect(
+      useGlobalHistoryStore.getState().past.map(({ label }) => label),
+    ).toEqual(["earlier"]);
+    expectBody(editor, "start.[clue-1][later]");
+    expect(setups.size).toBe(1);
+    expect(
+      harness.saves.map(({ baseVersion, ok }) => [baseVersion, ok]),
+    ).toEqual([
+      [0, true],
+      [1, true],
+    ]);
+  });
+
+  it("回収解除の後に本文を保存していても、解除を取り消せる", async () => {
+    installForeshadowWrites(true);
+    const editor = await openBody(false, true);
+    await act(() =>
+      useForeshadowStore.getState().update(id, release, PROJECT_ID),
+    );
+    await typeInSingle(editor, "[later]");
+    await act(() => saveScene(SCENE_ID));
+    await act(() => useGlobalHistoryStore.getState().undo());
+    expectBody(editor, "start.[later]");
+    expect(harness.rows[SCENE_ID]!.content).toContain("foreshadowPayoff");
+  });
+
+  it.each([false, true])(
+    "挿入した文が選択されたまま残る (linear=%s)",
+    async (linear) => {
+      installForeshadowWrites();
+      const editor = await openBody(linear);
+      await act(async () => {
+        editor.commands.setTextSelection(1);
+        await useForeshadowStore.getState().adoptInsertedNewSetup(id, 0);
+      });
+      const { from, to } = editor.state.selection;
+      expect([from, to]).toEqual([1, 1 + "[clue-1]".length]);
+    },
+  );
+
+  it.each([false, true])(
+    "回収解除とその取り消しでカーソルが動かない (linear=%s)",
+    async (linear) => {
+      installForeshadowWrites(true);
+      const editor = await openBody(linear, true);
+      act(() => void editor.commands.setTextSelection(3));
+      await act(() =>
+        useForeshadowStore.getState().update(id, release, PROJECT_ID),
+      );
+      expect(editor.state.selection.from).toBe(3);
+      await act(() => useGlobalHistoryStore.getState().undo());
+      expect(editor.state.selection.from).toBe(3);
+    },
+  );
+});
 
 describe.each(["linear", "別の pane"] as const)(
   "保存中に %s へ移る",

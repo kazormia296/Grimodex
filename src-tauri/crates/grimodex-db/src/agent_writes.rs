@@ -37,6 +37,14 @@ use crate::narrative_extraction::{
 use crate::undo_journal::{insert_undo_journal_in_tx, UndoJournalInsert};
 use crate::{BatchStatement, Database};
 
+mod codex_history_feed;
+#[cfg(test)]
+mod codex_history_feed_tests;
+#[cfg(test)]
+mod creation_feed_tests;
+#[cfg(test)]
+mod snippet_history_feed_tests;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorshipSpanInput {
@@ -1142,12 +1150,20 @@ fn append_agent_forward_change_result_in_tx(
         None => {
             let row =
                 grimodex_core::undo_journal::load_undo_journal(conn, project_id, undo_journal_id)?;
-            vec![event_from_undo_journal_row(
+            let mut event = event_from_undo_journal_row(
                 &row,
                 renderer_context.map_or(NarrativeChangeCauseKind::Forward, |context| {
                     renderer_cause_kind(context.origin)
                 }),
-            )?]
+            )?;
+            if row.entity_kind == "snippet" && event.mutation_kind == "create" {
+                // The compact undo snapshot omits fields covered by Feed continuity.
+                let snapshot =
+                    crate::snippet_writes::collect_snapshot(conn, project_id, &row.entity_id)?;
+                event.after_version = snapshot_version(&snapshot);
+                event.after_digest = Some(narrative_snapshot_digest(&snapshot)?);
+            }
+            vec![event]
         }
     };
     normalize_foreshadow_feed_events_in_tx(conn, project_id, &mut events)?;
@@ -3310,6 +3326,7 @@ pub(crate) fn delete_codex_entry_cascade(
     } else {
         std::collections::BTreeSet::new()
     };
+    let references = crate::reference_cascade_feed::collect_for_codex(conn, project_id, entry_id)?;
     let deleted = match expected_version {
         Some(version) => conn.execute(
             "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
@@ -3332,15 +3349,18 @@ pub(crate) fn delete_codex_entry_cascade(
             "codex entry '{entry_id}' not found in project '{project_id}' during restore"
         );
     }
-    if pov_scene_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    crate::narrative_extraction::refresh_scene_scope_source_tokens_in_tx(
-        conn,
-        project_id,
-        &pov_scene_ids,
-        &chrono::Utc::now().to_rfc3339(),
-    )
+    let mut events = if pov_scene_ids.is_empty() {
+        Vec::new()
+    } else {
+        crate::narrative_extraction::refresh_scene_scope_source_tokens_in_tx(
+            conn,
+            project_id,
+            &pov_scene_ids,
+            &chrono::Utc::now().to_rfc3339(),
+        )?
+    };
+    events.extend(references.update_events(conn, project_id)?);
+    Ok(events)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3670,7 +3690,12 @@ fn agent_codex_create_internal(
                 feed_request_id.as_deref(),
                 &created.undo_journal_id,
                 &canonical_event,
-                None,
+                codex_history_feed::create_replay_events(
+                    conn,
+                    &payload.project_id,
+                    &created,
+                    renderer_context.as_ref(),
+                )?,
                 renderer_context.as_ref(),
             )?;
             if renderer_context
@@ -3895,7 +3920,12 @@ fn agent_codex_update_internal(
                 &payload.project_id,
                 &patched.undo_journal_id,
             )?;
-            let mut narrative_events = vec![event_from_undo_journal_row(&journal_row, cause_kind)?];
+            let mut narrative_events = vec![codex_history_feed::entry_event(
+                &journal_row,
+                cause_kind,
+                Some(&patched.before_snapshot),
+                &patched.after_snapshot,
+            )?];
             if codex_patch_invalidates_linked_foreshadows(&payload) {
                 narrative_events.extend(invalidate_linked_foreshadows_in_tx(
                     conn,
@@ -5570,7 +5600,7 @@ fn codex_entry_type_in_tx(
 /// - removing an entry that is some Scene's POV is never refused, but those
 ///   Scenes' Scope generation advances (the FK clears the POV).
 ///
-/// Returns the `scene-scope` feed events for the caller to append.
+/// Returns the Scope and reference cascade feed events for the caller to append.
 fn replay_undo_journal_via_core_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -5615,6 +5645,9 @@ fn replay_undo_journal_via_core_in_tx(
     } else {
         None
     };
+    let references = (guarded && row.op_kind == "create" && direction == "undo")
+        .then(|| crate::reference_cascade_feed::collect_for_codex(conn, project_id, &row.entity_id))
+        .transpose()?;
     match direction {
         "undo" => {
             grimodex_core::undo_journal::revert_undo_journal_in_tx(conn, project_id, journal_id)?
@@ -5663,6 +5696,9 @@ fn replay_undo_journal_via_core_in_tx(
                 &now,
             )?,
         );
+    }
+    if let Some(references) = references {
+        events.extend(references.update_events(conn, project_id)?);
     }
     Ok(events)
 }
@@ -23477,10 +23513,14 @@ pub(crate) mod tests {
                     delete_codex_entry_cascade(conn, &project_id, "pov-direct", Some(1))
                 })
                 .expect("direct cascade delete");
-            assert_eq!(events.len(), 1);
+            assert_eq!(events.len(), 2);
             assert_eq!(
                 events[0].object_key,
                 json!({ "kind": "scene-scope", "sceneId": scene_id })
+            );
+            assert_eq!(
+                events[1].object_key,
+                json!({ "kind": "scene", "sceneId": scene_id })
             );
         }
     }
@@ -23704,3 +23744,7 @@ pub(crate) mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reference_cascade_feed_tests.rs"]
+mod reference_cascade_feed_tests;

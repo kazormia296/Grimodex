@@ -79,7 +79,7 @@ export interface EditorCursorState {
 interface EditorPaneDocumentLoadOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "setDirtyRef" | "setLoadedPhaseId"
+    "mutationGate" | "sceneBodyBaselineRef" | "setDirtyRef" | "setLoadedPhaseId"
   >;
   editor: TiptapEditor | null;
   nodeId: string;
@@ -165,6 +165,7 @@ export function useEditorPaneDocumentLoad({
 }: EditorPaneDocumentLoadOptions) {
   const {
     mutationGate,
+    sceneBodyBaselineRef,
     setDirtyRef: setIsDirtyRef,
     setLoadedPhaseId,
   } = documentSession;
@@ -398,6 +399,7 @@ export function useEditorPaneDocumentLoad({
           });
           releaseVersionHold();
           if (isLoadStale()) return;
+          sceneBodyBaselineRef.current = loaded.sceneBodyBaseline ?? null;
           attemptedKey = documentKeyFromBinding(loaded.binding);
           let loadedBinding = loaded.binding;
           if (loaded.title !== undefined) {
@@ -445,6 +447,14 @@ export function useEditorPaneDocumentLoad({
                   preview,
                 );
                 if (isLoadStale()) return;
+                // この書込みは本文もビートも変えず、版だけを進める。土台の版も進める。
+                const baseline = sceneBodyBaselineRef.current;
+                if (baseline?.version === loaded.binding.loadedVersion) {
+                  sceneBodyBaselineRef.current = {
+                    ...baseline,
+                    version: loadedBinding.loadedVersion,
+                  };
+                }
                 announcePersistedBinding(
                   documentKeyFromBinding(loadedBinding),
                   editorInstanceIdRef.current,
@@ -463,9 +473,18 @@ export function useEditorPaneDocumentLoad({
               loaded.projectId ?? loadProjectId,
             );
             if (isLoadStale()) return;
+            const isNote =
+              loaded.binding.kind === "tree" &&
+              loaded.binding.nodeType === "note";
             mutationGate.runProgrammatic(() => {
               runProgrammaticProjectionUpdate(() => {
-                applySceneSidecars(editor!, nodeId, sidecars, isLoadStale);
+                applySceneSidecars(
+                  editor!,
+                  nodeId,
+                  sidecars,
+                  isLoadStale,
+                  !isNote,
+                );
               });
             });
           }
@@ -720,6 +739,7 @@ export function useEditorPaneDocumentLoad({
           }
           loadedTimelapseDescriptorRef.current = null;
           mutationGate.failLoad();
+          sceneBodyBaselineRef.current = null;
           centerBody?.fail();
           setLoadedProjection(null, null, "", "");
           if (getFocusedEditor() === editorRef.current) {
@@ -790,6 +810,7 @@ export function useEditorPaneDocumentLoad({
     phaseResolutionMode,
     beginApplyingExternalUpdate,
     mutationGate,
+    sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
     setLoadedPhaseId,

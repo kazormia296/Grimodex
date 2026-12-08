@@ -35,7 +35,14 @@ import {
   deriveSceneAiRatio,
   deriveSceneBodySnapshot,
 } from "./sceneBodySnapshot";
-import { saveSceneBodyBundle } from "./sceneBodyBundleApi";
+import {
+  saveSceneBodyBundle,
+  type SaveSceneBodyBundlePayload,
+} from "./sceneBodyBundleApi";
+import {
+  saveSceneBodyBundleWithRetry,
+  type SceneBodyBaseline,
+} from "./sceneBodySaveRetry";
 import { bumpMatrixDataVersion } from "@/features/matrix/matrixDataVersion";
 import { listCodexMatchTargets } from "@/features/codex/api";
 import { recordBodyMentionScans } from "@/features/codex/bodyMentionIndexState";
@@ -84,12 +91,14 @@ export interface PersistedSceneBody {
   contentJson: string;
   contentVersion: number;
   contentUpdatedAt: string;
+  rebasedBaseVersion?: number;
   foreshadowRows: ForeshadowRow[];
 }
 
 export interface PersistSceneBodyOptions {
   /** Loaded scene version for editor OCC; omit for authoritative headless writes. */
   baseVersion?: number;
+  sceneBodyBaseline?: SceneBodyBaseline;
   /** Maintenance provenance for the Native Change Feed transaction. */
   origin?: "human" | "ai-apply";
   /**
@@ -390,13 +399,13 @@ export async function persistSceneBody(
   doc: ProseMirrorNode,
   options: PersistSceneBodyOptions,
 ): Promise<PersistedSceneBody> {
-  const projectId = useTreeStore.getState().projectId;
+  const { projectId, nodes } = useTreeStore.getState();
   const workspaceIdentity = getCurrentWorkspaceIdentity();
 
-  const fileBackedUri = useTreeStore
-    .getState()
-    .nodes.find((n) => n.id === id)?.sourceUri;
+  const node = nodes.find((n) => n.id === id);
+  const fileBackedUri = node?.sourceUri;
   const isFileBacked = !!fileBackedUri && isFileBackedNode(fileBackedUri);
+  const includeForeshadow = node?.nodeType !== "note";
   const useNativeBundle = isElectron();
 
   let nativeSnapshot: ReturnType<typeof deriveSceneBodySnapshot> | null = null;
@@ -406,7 +415,7 @@ export async function persistSceneBody(
   if (useNativeBundle) {
     markStart("editor.coreSave.deriveSnapshot");
     nativeSnapshot = {
-      ...deriveSceneBodySnapshot(doc, [], !isFileBacked),
+      ...deriveSceneBodySnapshot(doc, [], !isFileBacked, includeForeshadow),
       unplacedBeatsDoc: options.unplacedBeatsDoc,
       unplacedBeatPreview: previewOfUnplacedBeatsDoc(options.unplacedBeatsDoc),
     };
@@ -445,15 +454,17 @@ export async function persistSceneBody(
       // bundle and the browser fallback. Native must not independently sample
       // wall clock time after the JS monotonic clock has advanced past it.
       const contentUpdatedAt = nextTreeNodeMutationTimestamp();
-      let previews: DerivedPreviews;
+      let previews: DerivedPreviews & { rebasedBaseVersion?: number };
       let foreshadowRows: ForeshadowRow[] = [];
       if (nativeSnapshot) {
         recordCounter("editor.coreSave.domainIpc");
         const requestId = crypto.randomUUID();
-        const bundledPreviews = await saveSceneBodyBundle({
+        const payload: SaveSceneBodyBundlePayload = {
           ...nativeSnapshot,
           foreshadowBaseVersions: {
-            ...getSceneForeshadowBaseVersions(id, doc),
+            ...(includeForeshadow
+              ? getSceneForeshadowBaseVersions(id, doc)
+              : {}),
             ...nativeSnapshot.foreshadowBaseVersions,
           },
           sceneId: id,
@@ -471,7 +482,14 @@ export async function persistSceneBody(
           ...(options.baseVersion !== undefined && {
             baseVersion: options.baseVersion,
           }),
-        });
+        };
+        const bundledPreviews = options.sceneBodyBaseline
+          ? await saveSceneBodyBundleWithRetry(
+              payload,
+              options.sceneBodyBaseline,
+              workspaceIdentity,
+            )
+          : await saveSceneBodyBundle(payload);
         recordCounter(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,
@@ -536,9 +554,11 @@ export async function persistSceneBody(
         markStart("editor.coreSave.saveAuthorship");
         await saveAuthorshipSpans(id, doc);
         markEnd("editor.coreSave.saveAuthorship");
-        markStart("editor.coreSave.saveForeshadow");
-        foreshadowRows = await saveForeshadowAnchors(id, doc);
-        markEnd("editor.coreSave.saveForeshadow");
+        if (includeForeshadow) {
+          markStart("editor.coreSave.saveForeshadow");
+          foreshadowRows = await saveForeshadowAnchors(id, doc);
+          markEnd("editor.coreSave.saveForeshadow");
+        }
         markStart("editor.coreSave.saveAnnotations");
         await saveAnnotationAnchors(projectId, id, doc);
         markEnd("editor.coreSave.saveAnnotations");
@@ -651,6 +671,7 @@ export async function persistSceneBody(
     unplacedBeatPreview,
     contentVersion,
     contentUpdatedAt,
+    rebasedBaseVersion,
     foreshadowRows,
   } = await committedScene;
   if (fileBackedUri && isFileBacked) {
@@ -728,6 +749,7 @@ export async function persistSceneBody(
     contentJson: sceneJsonStr,
     contentVersion,
     contentUpdatedAt,
+    ...(rebasedBaseVersion !== undefined && { rebasedBaseVersion }),
     foreshadowRows,
   };
 }

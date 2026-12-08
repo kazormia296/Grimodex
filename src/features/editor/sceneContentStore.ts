@@ -50,6 +50,13 @@ interface SceneContentState {
 
 // Subscribers are stored outside Zustand state to avoid serialisation issues
 const subscribers = new Map<string, Set<ContentCallback>>();
+const mirrorEpochs = new WeakMap<Set<ContentCallback>, object>();
+
+/** A saved body supersedes snapshots already queued before its handoff. */
+export function invalidateQueuedLiveContent(document: DocumentReference): void {
+  const cbs = subscribers.get(contentKey(document));
+  if (cbs) mirrorEpochs.set(cbs, {});
+}
 
 /** True if more than one pane is subscribed to live updates for the given
  *  scene — i.e. some pane *other than the caller* would receive the broadcast.
@@ -69,8 +76,8 @@ export function hasOtherLiveContentSubscriber(
 
 /** True if ANY live editor is subscribed for the given scene — an EditorPane
  *  tab (which always self-subscribes), a mounted linear-mode block, or a
- *  Codex/Snippet mini-editor. Headless writers (agent auto-apply, rename
- *  propagation) use this to decide whether a post-write `setLiveContent`
+ *  Codex/Snippet mini-editor. Rename propagation uses this to decide
+ *  whether a post-write `setLiveContent`
  *  resync has an audience. A tab-list check is wrong for this: linear-mode
  *  editors have no tab, and an unsynced live editor's next autosave would
  *  clobber the headless write. */
@@ -155,15 +162,20 @@ export function subscribeLiveContentRafCoalesced(
   let pending: {
     content: object;
     senderVersion?: LiveMirrorVersionReader;
+    epoch: object | undefined;
     /** この frame に、版の読み手を持つ写し（EditorPane 発）が 1 つでもあった。 */
     fromPane: boolean;
   } | null = null;
   let frame: number | null = null;
+  const currentEpoch = () => {
+    const cbs = subscribers.get(contentKey(document));
+    return cbs && mirrorEpochs.get(cbs);
+  };
   const flush = () => {
     frame = null;
     const next = pending;
     pending = null;
-    if (next == null) return;
+    if (next == null || next.epoch !== currentEpoch()) return;
     if (next.senderVersion) apply(next.content, next.senderVersion);
     else if (next.fromPane) apply(next.content, undefined, true);
     else apply(next.content);
@@ -172,8 +184,10 @@ export function subscribeLiveContentRafCoalesced(
     .getState()
     .subscribe(document, (content, source, senderVersion) => {
       if (source === ownSource) return;
-      const fromPane = !!senderVersion || !!pending?.fromPane;
-      pending = { content, senderVersion, fromPane };
+      const epoch = currentEpoch();
+      const fromPane =
+        !!senderVersion || (pending?.epoch === epoch && !!pending?.fromPane);
+      pending = { content, senderVersion, fromPane, epoch };
       if (frame === null) frame = requestAnimationFrame(flush);
     });
   return () => {
