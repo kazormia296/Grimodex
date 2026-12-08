@@ -221,6 +221,12 @@ interface RendererModules {
         (id: string, text: string) => Promise<void>
       > & {
         reloadTreeOrThrow(projectId: string): Promise<void>;
+        deleteNode(id: string, projectId: string): Promise<void>;
+        moveNode(
+          id: string,
+          newParentId: string | null,
+          afterId?: string | null,
+        ): Promise<void>;
       };
     };
   };
@@ -1042,7 +1048,7 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     ).toEqual([]);
   });
 
-  it("(4) a Redo then a second Undo brings back the recorded nodes, not one added after the first Undo", async () => {
+  it("(4) a Redo is refused while a node added after the Undo is inside, and nothing is deleted", async () => {
     const w = await workspace();
     const api = await treeApi();
     const chapter = await makeChapter(w, "undo-ch3");
@@ -1054,13 +1060,36 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     }
     // Added to the nested folder after the Undo: the delete's record has no such id.
     await makeScene(w, "undo-ch3-late", "undo-ch3-inner");
-    const late = await captureBefore(w, "undo-ch3-late");
+    const nodes = () =>
+      w.rows(
+        "SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch3-%' ORDER BY id",
+      );
+    const before = await nodes();
 
-    await api.deleteNode("undo-ch3-folder", w.projectId, {
+    await expect(
+      api.deleteNode("undo-ch3-folder", w.projectId, {
+        writeContext: api.historyWriteContext("redo", receipt),
+      }),
+    ).rejects.toThrow(/TREE_DELETE_REDO_CONTENT_CHANGED/);
+    expect(await nodes()).toEqual(before);
+  });
+
+  it("(4) a Redo then a second Undo brings back the recorded nodes", async () => {
+    const w = await workspace();
+    const api = await treeApi();
+    const chapter = await makeChapter(w, "undo-ch5");
+    const captured = new Map<string, Omit<Deleted, "receipt">>();
+    for (const [id] of chapter) captured.set(id, await captureBefore(w, id));
+    const receipt = await api.deleteNode("undo-ch5-folder", w.projectId);
+    for (const [id] of chapter) {
+      await undoLikeTheStore(w, id, { ...captured.get(id)!, receipt });
+    }
+
+    await api.deleteNode("undo-ch5-folder", w.projectId, {
       writeContext: api.historyWriteContext("redo", receipt),
     });
     expect(
-      await w.rows("SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch3-%'"),
+      await w.rows("SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch5-%'"),
     ).toEqual([]);
 
     for (const [id] of chapter) {
@@ -1071,11 +1100,124 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
         withoutToken(captured.get(id)!.before),
       );
     }
-    await expect(
-      undoLikeTheStore(w, "undo-ch3-late", { ...late, receipt }),
-    ).rejects.toThrow(/replay target|Undo Journal/);
+  });
+
+  it("(4) a refused Redo also drops the later move, so no sort order is doubled", async () => {
+    const w = await workspace();
+    const api = await treeApi();
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const history = useGlobalHistoryStore.getState;
+    const folder = "undo-ch6-folder";
+    await api.createNode({
+      id: folder,
+      projectId: w.projectId,
+      nodeType: "folder",
+      title: "Folder",
+      sortOrder: "a9",
+    });
+    for (const [id, sortOrder] of [
+      ["undo-ch6-a", "a0"],
+      ["undo-ch6-b", "a1"],
+      ["undo-ch6-c", "a2"],
+    ]) {
+      await api.createNode({
+        id,
+        projectId: w.projectId,
+        parentId: folder,
+        nodeType: "scene",
+        title: id,
+        sortOrder,
+      });
+    }
+    const tree = useTreeStore.getState();
+    await tree.reloadTreeOrThrow(w.projectId);
+    history().clear();
+
+    await tree.deleteNode("undo-ch6-a", w.projectId);
+    await tree.moveNode("undo-ch6-c", folder, null);
+    await history().undo();
+    await history().undo();
+    await api.updateNode("undo-ch6-a", { synopsis: "written after the undo" });
+
+    await history().redo();
+    expect(history().past).toEqual([]);
+    expect(history().future).toEqual([]);
+    await history().redo();
+
     expect(
-      await w.rows("SELECT id FROM tree_nodes WHERE id = 'undo-ch3-late'"),
+      await w.rows(
+        "SELECT id, synopsis, sort_order FROM tree_nodes WHERE parent_id = ? ORDER BY sort_order, id",
+        [folder],
+      ),
+    ).toEqual([
+      {
+        id: "undo-ch6-a",
+        synopsis: "written after the undo",
+        sort_order: "a0",
+      },
+      { id: "undo-ch6-b", synopsis: null, sort_order: "a1" },
+      { id: "undo-ch6-c", synopsis: null, sort_order: "a2" },
+    ]);
+  });
+
+  it("(4) a scene with stickies still redoes its delete when nothing changed", async () => {
+    const w = await workspace();
+    const api = await treeApi();
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const stickyApi = await renderer(
+      "@/features/editor/stickies/editorStickyApi",
+    );
+    const history = useGlobalHistoryStore.getState;
+    const id = "undo-sticky-redo";
+    await api.createNode({
+      id,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "Scene with stickies",
+      sortOrder: "c9",
+    });
+    const keys: StickyDocumentKey[] = (["database", "file"] as const).map(
+      (storage) => ({ kind: "tree", id, storage }),
+    );
+    for (const documentKey of keys) {
+      await stickyApi.createEditorSticky({
+        projectId: w.projectId,
+        documentKey,
+        body: JSON.stringify({
+          type: "doc",
+          content: [
+            { type: "paragraph", content: [{ type: "text", text: "memo" }] },
+          ],
+        }),
+        paletteId: "post-it-playful",
+        colorSlot: 2,
+        inlineOffset: 12.5,
+        blockOffset: 40,
+        zIndex: 1,
+      });
+    }
+    const tree = useTreeStore.getState();
+    await tree.reloadTreeOrThrow(w.projectId);
+    history().clear();
+
+    await tree.deleteNode(id, w.projectId);
+    await history().undo();
+    for (const key of keys) {
+      expect(await stickyApi.listEditorStickies(w.projectId, key)).toHaveLength(
+        1,
+      );
+    }
+    await history().redo();
+
+    expect(history().past).toHaveLength(1);
+    expect(
+      await w.rows("SELECT id FROM tree_nodes WHERE id = ?", [id]),
     ).toEqual([]);
   });
 

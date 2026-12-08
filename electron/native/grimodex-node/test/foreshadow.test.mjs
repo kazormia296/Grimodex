@@ -323,6 +323,16 @@ test("foreshadowCreate → update は nullable field の null と欠落を区別
       intent: "改訂した意図",
     }),
   );
+
+  // 画面の取り消しは、この符号で版の不一致を見分ける（historyConflict.ts）。
+  await assert.rejects(
+    backend.foreshadowUpdate(fid, {
+      ...mutationIdentity("foreshadow-napi-update-stale"),
+      baseVersion: created.version,
+      intent: "古い版からの改訂",
+    }),
+    /FORESHADOW_VERSION_MISMATCH/,
+  );
   assert.equal(setted.intent, "改訂した意図");
   assert.equal(setted.title, "刹那の伏線", "title は不変");
   const updateEvent = await row(
