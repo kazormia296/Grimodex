@@ -204,6 +204,22 @@ describe("native matcher keys", () => {
     expect(calls.filter((c) => c === "codex_match_text")).toHaveLength(3);
   });
 
+  it("keeps sets apart even when a name contains separator characters", async () => {
+    const native = fakeNative();
+    const { matchText: match } = await load();
+    const joined = [
+      { id: "a", name: "Alice:character:[]:[]|b:Chloe", type: "character" },
+    ];
+    const two = [
+      { id: "a", name: "Alice", type: "character" },
+      { id: "b", name: "Chloe", type: "character" },
+    ];
+
+    expect(ids(await match("t", joined))).toEqual(["a"]);
+    expect(ids(await match("t", two))).toEqual(["a", "b"]);
+    expect(native.rebuilds()).toBe(2);
+  });
+
   it("does not remember a rebuild that failed", async () => {
     let attempts = 0;
     vi.mocked(invoke).mockImplementation(async (command) => {

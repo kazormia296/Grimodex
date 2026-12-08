@@ -285,16 +285,19 @@ it("作業場を開き直した後の保存で、紐づけを消さない", asyn
   await save(TEXT);
   expect(await linkedEntries()).toEqual(both);
 
+  // 開き直しの後は、残る行ではなく「本文に合わせて変わった行」を見る。照合が失敗して
+  // 走査が打ち切られても、空の結果で消えても、期待と違う形になる。
+  const reopenAndSave = async (...targets: string[]) => {
+    for (const target of targets) await open(target);
+    await save("アリスだけが来た。");
+    expect(await linkedEntries()).toEqual(["entry-alice"]);
+    await save(TEXT);
+    expect(await linkedEntries()).toEqual(both);
+  };
   // 項目の無い別の作業場を開いて、戻る。
-  await open(otherWorkspace);
-  await open(workspace);
-  await save(`${TEXT}また来た。`);
-  expect(await linkedEntries()).toEqual(both);
-
+  await reopenAndSave(otherWorkspace, workspace);
   // 同じ作業場を開き直す。
-  await open(workspace);
-  await save(`${TEXT}三度目。`);
-  expect(await linkedEntries()).toEqual(both);
+  await reopenAndSave(workspace);
 }, 120_000);
 
 it("一部の項目の照合が重なっても、全項目の走査は紐づけを消さない", async () => {

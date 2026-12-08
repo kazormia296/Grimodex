@@ -1,5 +1,5 @@
 import { isElectron } from "@/lib/shell";
-import { invoke, isTauri } from "@/lib/tauri";
+import { invoke } from "@/lib/tauri";
 import {
   isProjectLoading,
   whenProjectLoadDone,
@@ -16,14 +16,13 @@ import {
 // ---------------------------------------------------------------------------
 
 /**
- * ネイティブ (Rust) Aho-Corasick マッチャが使えるシェルか。Electron 移行
- * Phase 3 バッチ1c で codex_rebuild_matcher / codex_match_text が napi に
- * 載ったため、`__TAURI_INTERNALS__` 判定を `isTauri() || isElectron()` に
- * 拡張（supportsTrashBin / supportsNativeExport と同作法）。非対応シェルは
- * 従来どおり JS マッチャ (createCodexMatcher) にフォールバックする。
+ * ネイティブ (Rust) Aho-Corasick マッチャが使えるシェルか。鍵で指名する形の
+ * codex_rebuild_matcher / codex_match_text は Electron の napi だけが持つ。
+ * 凍結した旧 Tauri シェルは照合器が 1 つで鍵を返さないので、ほかのシェルと同じ
+ * JS マッチャ (createCodexMatcher) にフォールバックする。
  */
 function supportsNativeMatcher(): boolean {
-  return isTauri() || isElectron();
+  return isElectron();
 }
 
 // ---------------------------------------------------------------------------
@@ -40,12 +39,16 @@ let pendingEntries: CodexMatchTarget[] | null = null;
 let pendingFlush: Promise<void> | null = null;
 
 function hashEntries(entries: CodexMatchTarget[]): string {
-  return entries
-    .map(
-      (e) =>
-        `${e.id}:${e.name}:${e.type}:${JSON.stringify(e.aliases ?? [])}:${JSON.stringify(e.excludedAliases ?? [])}`,
-    )
-    .join("|");
+  // 名前に区切りの文字があっても、別の組と同じ文字列にならない形にする。
+  return JSON.stringify(
+    entries.map((e) => [
+      e.id,
+      e.name,
+      e.type,
+      e.aliases ?? [],
+      e.excludedAliases ?? [],
+    ]),
+  );
 }
 
 // ---------------------------------------------------------------------------
