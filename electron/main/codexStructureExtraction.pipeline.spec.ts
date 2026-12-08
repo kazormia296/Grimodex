@@ -1366,7 +1366,23 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(afterException.bound).toBe(true);
   });
 
-  it("複数の場面に出る提案の「この場面だけ例外」は、当て直さなければ今の提案を変えず、次の解析で場面ごとに分かれる", async () => {
+  it.each([
+    {
+      label: "複数場面の例外：全体規則を維持",
+      retire: false,
+      alreadyBound: false,
+    },
+    {
+      label: "複数場面の例外：全体規則を撤回",
+      retire: true,
+      alreadyBound: false,
+    },
+    {
+      label: "複数場面の例外：同じ結び先だった全体規則を撤回",
+      retire: true,
+      alreadyBound: true,
+    },
+  ])("$label", async ({ retire, alreadyBound }) => {
     const root = mkdtempSync(
       path.join(os.tmpdir(), "grimodex-codex-rebind-scene-"),
     );
@@ -1416,9 +1432,11 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       "@/features/codex/api",
     );
     const { listCodexTypes } = await renderer("@/features/codex/typeApi");
-    const { createIdentityCorrectionRule } = await renderer(
-      "@/features/codex/identityCorrectionApi",
-    );
+    const {
+      createIdentityCorrectionRule,
+      retireIdentityCorrectionRule,
+      reapplyIdentityCorrectionRule,
+    } = await renderer("@/features/codex/identityCorrectionApi");
     const api = await renderer("@/features/codex/codexStructureExtractionApi");
     const { useCodexStructureExtractionStore } = await renderer(
       "@/features/codex/codexStructureExtractionStore",
@@ -1486,6 +1504,10 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     type Row = Omit<Proposal, "evidence"> & {
       status: string;
       learnedRuleBound?: boolean;
+      learnedRuleChanged?: boolean;
+      carriedOver?: boolean;
+      applicability: string;
+      safety: Record<string, boolean>;
       evidence: { sceneId?: string }[];
     };
     const scenesOf = (row: Row) =>
@@ -1495,31 +1517,40 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     const first = await extract();
     // サンプル作品で、2 場面以上に根拠がある提案。
     const target = (first.proposals as Row[]).find(
-      (proposal) => scenesOf(proposal).length >= 2,
+      (proposal) =>
+        scenesOf(proposal).length >= 2 &&
+        (!alreadyBound ||
+          proposal.proposal.payload.binding.kind === "bind-existing"),
     )!;
     expect(target).toBeTruthy();
     const surface = target.displayTitle;
+    const entryOf = (row: Row, catalog: unknown) =>
+      api.resolveCodexEntitySourceKey(
+        row.proposal.payload.binding.entityRef,
+        catalog,
+      );
     const view = (result: { proposals: unknown; catalog: unknown }) =>
       (result.proposals as Row[])
         .filter((proposal) => proposal.displayTitle === surface)
         .map((proposal) => ({
-          entry: api.resolveCodexEntitySourceKey(
-            proposal.proposal.payload.binding.entityRef,
-            result.catalog,
-          ),
+          entry: entryOf(proposal, result.catalog),
+          binding: proposal.proposal.payload.binding.kind,
           scenes: scenesOf(proposal),
           bound: proposal.learnedRuleBound === true,
         }));
-    await createIdentityCorrectionRule(projectId, {
+    const entryA = alreadyBound
+      ? entryOf(target, first.catalog)
+      : "csx-rebind-a";
+    const globalRule = await createIdentityCorrectionRule(projectId, {
       kind: "must-link-surface",
       scopeKind: "any",
       surfaceText: surface,
-      entryId: "csx-rebind-a",
+      entryId: entryA,
     });
     const live = await extract();
     const [ruled] = view(live);
     expect(view(live)).toHaveLength(1);
-    expect(ruled!.entry).toBe("csx-rebind-a");
+    expect(ruled!.entry).toBe(entryA);
     expect(ruled!.bound).toBe(true);
 
     // 例外の規則だけを作り、当て直しは呼ばない。確認待ちの提案は、Native から読み直しても同じ結び先のまま。
@@ -1531,17 +1562,104 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       surfaceText: surface,
       entryId: "csx-rebind-b",
     });
-    useCodexStructureExtractionStore.getState().clearProjection();
-    const restored = await api.restoreCodexStructureExtractionReview({
-      projectId,
-      workspacePath: workspace.path,
-      openRevision: workspace.openRevision,
-      folderId,
-    });
+    const store = () => useCodexStructureExtractionStore.getState();
+    const reopen = async () => {
+      store().clearProjection();
+      return api.restoreCodexStructureExtractionReview({
+        projectId,
+        workspacePath: workspace.path,
+        openRevision: workspace.openRevision,
+        folderId,
+      });
+    };
+    const restored = await reopen();
     expect(view(restored)).toEqual(view(live));
 
+    if (retire) {
+      const before = (restored.proposals as Row[]).find(
+        (row) => row.displayTitle === surface,
+      )!;
+      const retired = await retireIdentityCorrectionRule(
+        projectId,
+        globalRule.id,
+      );
+      const { counts } = await reapplyIdentityCorrectionRule(
+        projectId,
+        retired.id,
+      );
+      expect(counts).toMatchObject({ bound: 0, restored: 0 });
+      expect(counts.sceneSplit).toBeGreaterThan(0);
+      const reopened = await reopen();
+      expect(reopened.runId).toBe(live.runId);
+      const blocked = (reopened.proposals as Row[]).find(
+        (row) => row.proposalId === before.proposalId,
+      )!;
+      expect(blocked).toMatchObject({
+        revisionId: before.revisionId,
+        status: "unreviewed",
+        applicability: "applicable",
+        learnedRuleChanged: true,
+        proposal: { payload: { binding: before.proposal.payload.binding } },
+      });
+      store().setProjection({ ...reopened, proposals: [blocked] });
+      await expect(
+        api.decideCodexStructureProposal({
+          proposalId: blocked.proposalId,
+          status: "approved",
+          kind: "entity",
+        }),
+      ).rejects.toThrow("覚えた規則が変わっています。もう一度解析してください");
+      // 一括承認の安全の条件はすべて満たした形にして、対象から外す理由を止めだけにする。
+      const safety = Object.fromEntries(
+        Object.keys(blocked.safety).map((key) => [
+          key,
+          key !== "identityRuleExclusionApplied",
+        ]),
+      );
+      store().setProjection({
+        ...reopened,
+        proposals: [{ ...blocked, safety }],
+      });
+      await expect(
+        api.bulkApproveSafeCodexStructureProposals(),
+      ).resolves.toMatchObject({
+        approvedCreateNew: 0,
+        approvedBindExisting: 0,
+        failed: [],
+        excluded: [],
+      });
+
+      store().setProjection(reopened);
+      for (const status of ["rejected", "held"] as const) {
+        await api.decideCodexStructureProposal({
+          proposalId: blocked.proposalId,
+          status,
+          kind: "entity",
+        });
+        const decided = await reopen();
+        expect(
+          (decided.proposals as Row[]).find(
+            (row) => row.proposalId === blocked.proposalId,
+          ),
+        ).toMatchObject({
+          revisionId: before.revisionId,
+          status,
+          learnedRuleChanged: true,
+        });
+        store().setProjection(decided);
+      }
+      await expect(
+        api.decideCodexStructureProposal({
+          proposalId: blocked.proposalId,
+          status: "approved",
+          kind: "entity",
+        }),
+      ).rejects.toThrow("覚えた規則が変わっています。もう一度解析してください");
+    }
+
     // 次の解析では、その場面だけ例外の結び先に分かれる。
-    const next = view(await extract());
+    const analyzed = await extract();
+    const next = view(analyzed);
     expect(next).toHaveLength(2);
     expect(next.find((row) => row.scenes.includes(sceneId))).toMatchObject({
       entry: "csx-rebind-b",
@@ -1549,9 +1667,30 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
       bound: true,
     });
     expect(next.find((row) => !row.scenes.includes(sceneId))).toMatchObject({
-      entry: "csx-rebind-a",
-      bound: true,
+      entry: retire ? entryOf(target, first.catalog) : entryA,
+      binding: retire ? target.proposal.payload.binding.kind : "bind-existing",
+      bound: !retire,
     });
+    if (retire) {
+      expect(
+        next.find((row) => !row.scenes.includes(sceneId))?.scenes.sort(),
+      ).toEqual(
+        scenesOf(target)
+          .filter((id) => id !== sceneId)
+          .sort(),
+      );
+      for (const review of [analyzed, await reopen()]) {
+        expect(review.runId).toBe(analyzed.runId);
+        const proposals = (review.proposals as Row[]).filter(
+          (row) => row.displayTitle === surface,
+        );
+        expect(proposals).toHaveLength(2);
+        // 解析し直した提案は止まらない（前の判断は今の引き継ぎの決まりのとおりに写る）。
+        for (const row of proposals) {
+          expect(row.learnedRuleChanged).not.toBe(true);
+        }
+      }
+    }
   });
 
   it("場面ごとに結び先が分かれる提案を実 Native で保存・復元・承認・取り込む", async () => {
