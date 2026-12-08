@@ -5,7 +5,8 @@ use serde_json::{json, Value};
 
 use crate::agent_writes::collect_event_snapshot;
 use crate::canonical_feed_snapshots::{
-    canonical_snippet_snapshot, canonical_tree_node_snapshot, object_key_identity,
+    canonical_foreshadow_snapshot, canonical_snippet_snapshot, canonical_tree_node_snapshot,
+    object_key_identity,
 };
 use crate::domain_writes::tree_object_key;
 use crate::narrative_extraction::change_feed::{
@@ -18,6 +19,7 @@ enum Target {
     TreeNode,
     Event,
     Snippet,
+    Foreshadow,
 }
 
 impl Target {
@@ -26,6 +28,7 @@ impl Target {
             Self::TreeNode => canonical_tree_node_snapshot(conn, project_id, id),
             Self::Event => collect_event_snapshot(conn, id),
             Self::Snippet => canonical_snippet_snapshot(conn, project_id, id),
+            Self::Foreshadow => canonical_foreshadow_snapshot(conn, project_id, id),
         }
     }
 
@@ -36,6 +39,17 @@ impl Target {
         }
     }
 }
+
+const ASSOCIATION_PATHS: [&str; 8] = [
+    "/participants",
+    "/sceneIds",
+    "/relations",
+    "/payoffSceneId",
+    "/setups",
+    "/payoffs",
+    "/supportEdges",
+    "/codexEntryIds",
+];
 
 struct ReferenceBefore {
     target: Target,
@@ -61,13 +75,25 @@ impl ReferenceCascade {
     ) -> anyhow::Result<()> {
         for id in ids {
             let snapshot = target.snapshot(conn, project_id, id)?;
-            let digest = narrative_snapshot_digest(&snapshot)?;
-            let version = target.version(&snapshot);
+            let mut digest = narrative_snapshot_digest(&snapshot)?;
+            let mut version = target.version(&snapshot);
             let mut keys = vec![match target {
                 Target::TreeNode => tree_object_key(&snapshot, id),
                 Target::Event => json!({ "kind": "chronicle-event", "eventId": id }),
                 Target::Snippet => narrative_object_key("snippet", id),
+                Target::Foreshadow => json!({ "kind": "foreshadow", "foreshadowId": id }),
             }];
+            // Foreshadow writers chain from the Feed head, which may hold another
+            // form of the row (see `normalize_foreshadow_feed_events_in_tx`).
+            if matches!(target, Target::Foreshadow) {
+                let identity = object_key_identity(&keys[0])?;
+                if let Some((head_version, Some(head_digest))) =
+                    previous_event_after_state(conn, project_id, &identity)?
+                {
+                    version = head_version;
+                    digest = head_digest;
+                }
+            }
             let promotion_alias = match target {
                 Target::TreeNode if snapshot["nodeType"] == "note" => Some("map-note"),
                 Target::Snippet => Some("map-snippet"),
@@ -124,7 +150,7 @@ impl ReferenceCascade {
             let after_version = before.target.version(&after);
             let change_kind = if changed_paths
                 .iter()
-                .all(|path| matches!(path.as_str(), "/participants" | "/sceneIds" | "/relations"))
+                .all(|path| ASSOCIATION_PATHS.contains(&path.as_str()))
             {
                 "association"
             } else {
@@ -182,6 +208,22 @@ pub(crate) fn collect_for_codex(
           ORDER BY id",
         project_id,
         entry_id,
+    )?;
+    let foreshadows = select_ids(
+        conn,
+        "SELECT id FROM foreshadows
+          WHERE project_id = ?1 AND id IN (
+                SELECT foreshadow_id FROM foreshadow_codex_links WHERE codex_entry_id = ?2)
+          ORDER BY id",
+        project_id,
+        entry_id,
+    )?;
+    before.collect(
+        conn,
+        project_id,
+        &foreshadows,
+        Target::Foreshadow,
+        &[("/codexEntryIds", "/codexEntryIds")],
     )?;
     before.collect(
         conn,
@@ -274,6 +316,33 @@ pub(crate) fn collect_for_tree(
              OR id IN (SELECT event_id FROM scene_events WHERE scene_id IN (SELECT id FROM subtree)))
           ORDER BY id"
     ), project_id, &root_ids)?;
+    let foreshadows = select_ids(
+        conn,
+        &format!(
+            "{subtree}
+         SELECT id FROM foreshadows
+          WHERE project_id = ?1 AND (payoff_scene_id IN (SELECT id FROM subtree)
+             OR id IN (SELECT foreshadow_id FROM foreshadow_setups
+                        WHERE scene_id IN (SELECT id FROM subtree))
+             OR id IN (SELECT foreshadow_id FROM foreshadow_payoffs
+                        WHERE scene_id IN (SELECT id FROM subtree)))
+          ORDER BY id"
+        ),
+        project_id,
+        &root_ids,
+    )?;
+    before.collect(
+        conn,
+        project_id,
+        &foreshadows,
+        Target::Foreshadow,
+        &[
+            ("/payoffSceneId", "/payoffSceneId"),
+            ("/setups", "/setups"),
+            ("/payoffs", "/payoffs"),
+            ("/supportEdges", "/supportEdges"),
+        ],
+    )?;
     before.collect(
         conn,
         project_id,
