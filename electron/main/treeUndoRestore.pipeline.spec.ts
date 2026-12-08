@@ -1064,7 +1064,7 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
       api.deleteNode("undo-ch3-folder", w.projectId, {
         writeContext: api.historyWriteContext("redo", receipt),
       }),
-    ).rejects.toThrow(/TREE_DELETE_REDO_CONTENT_ADDED/);
+    ).rejects.toThrow(/TREE_DELETE_REDO_CONTENT_CHANGED/);
     expect(await nodes()).toEqual(before);
   });
 

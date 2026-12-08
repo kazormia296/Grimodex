@@ -5,13 +5,13 @@ import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { TreeNodeRestoreSnapshot } from "@/features/tree/api";
 import { debugLog, rootCause } from "@/lib/debugLog";
 
-const REDO_CONTENT_ADDED = "TREE_DELETE_REDO_CONTENT_ADDED:";
+const REDO_CONTENT_CHANGED = "TREE_DELETE_REDO_CONTENT_CHANGED:";
 
-function refuseRedoForAddedContent(
+function refuseRedoForChangedContent(
   nodeType: TreeNodeData["nodeType"],
   message: string,
 ): Error {
-  toast.error(i18next.t(`tree.undo.${nodeType}RedoContentAdded`));
+  toast.error(i18next.t(`tree.undo.${nodeType}RedoContentChanged`));
   return Object.assign(new Error(message), { historyNoticeHandled: true });
 }
 
@@ -42,6 +42,8 @@ export interface DeleteTreeSubtreePorts {
   deletePersisted(id: string): Promise<void>;
   flushPendingAutoSaves(id: string): Promise<void>;
   hasPendingOrFailedAutoSave(id: string): boolean;
+  /** A sticky added or rewritten since the one read before the last delete. */
+  hasChangedStickies(id: string): Promise<boolean>;
   /**
    * Re-create one node. Returns the fields the database set on the re-created
    * row that the store must take over (OCC token, and references that no longer
@@ -358,19 +360,23 @@ async function deleteTreeSubtreeWithAuthority(
       const rootType =
         deletedNodes.find((node) => node.id === id)?.nodeType ?? "folder";
       // Text still in an editor would be neither in the row read below nor in
-      // what the next Undo puts back. As in the Undo of a creation, the saves
+      // what the next Undo puts back, and a sticky written since the Undo would
+      // live on in this history only. As in the Undo of a creation, the saves
       // finish before the navigation authority is taken.
       for (const nodeId of descendants(ports.getNodes(), id)) {
-        let saved = true;
+        let kept: boolean;
         try {
           await ports.flushPendingAutoSaves(nodeId);
+          kept =
+            !ports.hasPendingOrFailedAutoSave(nodeId) &&
+            !(await ports.hasChangedStickies(nodeId));
         } catch {
-          saved = false;
+          kept = false;
         }
-        if (!saved || ports.hasPendingOrFailedAutoSave(nodeId)) {
-          throw refuseRedoForAddedContent(
+        if (!kept) {
+          throw refuseRedoForChangedContent(
             rootType,
-            `${REDO_CONTENT_ADDED} version conflict: pending editor content`,
+            `${REDO_CONTENT_CHANGED} version conflict: unsaved or sticky text`,
           );
         }
       }
@@ -399,8 +405,8 @@ async function deleteTreeSubtreeWithAuthority(
           await ports.deletePersisted(id);
         } catch (error) {
           const message = rootCause(error);
-          if (message.includes(REDO_CONTENT_ADDED)) {
-            throw refuseRedoForAddedContent(rootType, message);
+          if (message.includes(REDO_CONTENT_CHANGED)) {
+            throw refuseRedoForChangedContent(rootType, message);
           }
           throw error;
         }

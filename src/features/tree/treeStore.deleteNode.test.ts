@@ -83,6 +83,7 @@ const stickyMemory = vi.hoisted(() => ({
   capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
   restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
   captured: vi.fn((_id: string): unknown[] => []),
+  changedSinceCapture: vi.fn(async (_id: string, _keys: unknown) => false),
 }));
 vi.mock(
   "@/features/editor/stickies/ownerStickyMemory",

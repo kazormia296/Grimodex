@@ -1590,6 +1590,8 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
         flushAutoSavesForEntity("tree", nodeId),
       hasPendingOrFailedAutoSave: (nodeId) =>
         hasPendingOrFailedAutoSaveForEntity("tree", nodeId),
+      hasChangedStickies: (nodeId) =>
+        stickies.changedSinceCapture(nodeId, treeStickyKeys(nodeId)),
       restorePersisted: async (node, content, snapshot) => {
         // The external-file link comes back only while no other node points at
         // the same file: a reconcile between the delete and the Undo makes a
