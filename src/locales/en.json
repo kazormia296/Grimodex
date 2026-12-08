@@ -3892,6 +3892,10 @@
       "sceneContentAdded": "Content was added to this scene after it was created, so creating it can't be undone. Use Delete to remove the scene.",
       "noteContentAdded": "Content was added to this note after it was created, so creating it can't be undone. Use Delete to remove the note.",
       "folderContentAdded": "Content was added to this folder after it was created, so creating it can't be undone. Use Delete to remove the folder.",
+      "laterRedoRemoved": "Later redo steps were also removed from the history.",
+      "sceneRedoContentChanged": "Content changed after the deletion was undone, so the deletion can't be redone. Use Delete to remove the scene.",
+      "noteRedoContentChanged": "Content changed after the deletion was undone, so the deletion can't be redone. Use Delete to remove the note.",
+      "folderRedoContentChanged": "Content changed after the deletion was undone, so the deletion can't be redone. Use Delete to remove the folder.",
       "renamed": "Rename",
       "deleted": "Delete",
       "synopsisUpdated": "Update synopsis",
@@ -4800,7 +4804,7 @@
     "restoreFlushFailed": "Restore was cancelled because saving your unsaved edits did not complete.",
     "deleteError": "Delete failed",
     "restoreScopeHeading": "What to restore",
-    "restoreScopeLegacyNote": "This snapshot is in the legacy format. Only content will be restored.",
+    "restoreLegacyUnsupported": "This snapshot uses an old format and can't be restored in this version. Your current project is unchanged.",
     "scopeBody": "Body & structure",
     "scopeBodyDesc": "Scene / note bodies and structure, annotations, attribution",
     "scopeCodex": "Codex",
@@ -5354,6 +5358,8 @@
     "redoError": "Redo failed",
     "droppedByConflict": "Removed “{{label}}” from history because the content was changed afterwards.",
     "droppedByConflictUnnamed": "Removed this step from history because the content was changed afterwards.",
+    "clearedByFailure": "“{{label}}” couldn't be applied, so the undo and redo history was cleared.",
+    "clearedByFailureUnnamed": "This action couldn't be applied, so the undo and redo history was cleared.",
     "stickies": {
       "deleted": "Delete editor sticky"
     },

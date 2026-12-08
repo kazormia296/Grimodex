@@ -152,5 +152,21 @@ export function createOwnerStickyMemory(projectId: string) {
     if (failed) toast.error(i18next.t("editor.stickyRestoreFailed"));
   }
 
-  return { capture, captured, restore };
+  /** 直前の `capture` の後で、付箋が足されたか本文が変わったか。読めない時は throw する。 */
+  async function changedSinceCapture(
+    ownerId: string,
+    documentKeys: OwnerStickyKeys,
+  ): Promise<boolean> {
+    const text = (sticky: EditorSticky) =>
+      JSON.stringify([sticky.id, sticky.body]);
+    const known = new Set(captured(ownerId).map(text));
+    for (const key of await documentKeys) {
+      await settleEditorStickyMutations(projectId, key);
+      const current = await listEditorStickies(projectId, key);
+      if (current.some((sticky) => !known.has(text(sticky)))) return true;
+    }
+    return false;
+  }
+
+  return { capture, captured, restore, changedSinceCapture };
 }
