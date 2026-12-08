@@ -47,6 +47,14 @@ vi.mock("@/features/timelapse/recorder", () => ({
   getRecorderSessionId: () => "map-bulk-delete-undo",
   recordChangeEvent: vi.fn(),
 }));
+// AI の生成はこの試験で使わない。実体は chat の transport を通して workspace package の
+// build 済み出力を要し、package を build しない native の job で読めないので差し替える。
+vi.mock("@/features/map/mapAiApi", () => ({
+  AiBranchEmptyResponseError: class extends Error {},
+  AiBranchStoppedError: class extends Error {},
+  blockIfAiBranchStopped: () => false,
+  generateAiBranchCards: vi.fn(),
+}));
 
 // React とその周辺は型の上で読み込まない。Electron の型検査に React の型が入ると、
 // 別の spec が参照する renderer の型が崩れる。実体は Vitest が解決する。
