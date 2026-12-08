@@ -391,6 +391,7 @@
     },
     "switchFailed": "プロジェクトの切り替えに失敗しました",
     "loadDegraded": "プロジェクトは開きましたが、一部のデータを読み込めませんでした",
+    "timelapseRecordingPaused": "執筆タイムラプスの記録を始められませんでした。今回は記録を止めています。本文は保存されます。",
     "loadDegradedCount": "{{count}}件の機能を再読み込みする必要があります",
     "recovering": "プロジェクトを復旧中です。",
     "import": {

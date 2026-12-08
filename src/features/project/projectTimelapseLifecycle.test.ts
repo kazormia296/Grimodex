@@ -110,7 +110,7 @@ describe("Project Timelapse lifecycle", () => {
     expect(runtime.initializeTimelapse).toHaveBeenCalledTimes(2);
   });
 
-  it("keeps genesis failed when the retry also fails", async () => {
+  it("rejects strict callers with the second failure when genesis degrades", async () => {
     const firstFailure = new Error("genesis first failure");
     const retryFailure = new Error("genesis retry failure");
     runtime.initializeTimelapse
@@ -126,9 +126,12 @@ describe("Project Timelapse lifecycle", () => {
       ),
     ).rejects.toBe(firstFailure);
 
-    await expect(settleCurrentTimelapseGenesisBeforeQuiescence()).rejects.toBe(
-      retryFailure,
-    );
+    await expect(
+      settleCurrentTimelapseGenesisBeforeQuiescence(),
+    ).rejects.toMatchObject({
+      cause: retryFailure,
+      genesisGeneration: generation,
+    });
     expect(runtime.initializeTimelapse).toHaveBeenCalledTimes(2);
   });
 

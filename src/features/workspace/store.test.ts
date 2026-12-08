@@ -31,6 +31,13 @@ import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLeas
 import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
 import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import {
+  _resetTimelapseGenesisBarriersForTests,
+  beginTimelapseGenesisBarrier,
+  getTimelapseGenesisDegradation,
+  registerTimelapseGenesisRetry,
+} from "@/features/timelapse/genesisBarrier";
+import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import {
   LIFECYCLE_TRACE_OPT_IN_KEY,
   subscribeLifecycleTrace,
   type LifecycleTraceEvent,
@@ -425,6 +432,65 @@ describe("useWorkspaceStore", () => {
   });
 
   describe("openWorkspace", () => {
+    it("flushes the current draft before swapping a Workspace with repeated genesis failure", async () => {
+      const path = "D:\\Novels\\Replacement";
+      setCurrentImeWorkspaceIdentity({
+        path: "D:\\Novels\\Original",
+        openRevision: 1,
+      });
+      useProjectStore.setState({ currentProjectId: "project-1" });
+      publishCurrentProjectId("project-1");
+      beginTimelapseGenesisBarrier("project-1").fail(
+        new Error("first failure"),
+      );
+      const unregister = registerTimelapseGenesisRetry(
+        async (projectId) => {
+          const error = new Error("second failure");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
+      const order: string[] = [];
+      const autoSave = createAutoSave(
+        () =>
+          runOrdinaryTimelapseMutation(
+            "project-1",
+            async () => {
+              expect(getTimelapseGenesisDegradation()).toBeTruthy();
+              order.push("body");
+            },
+            { preexistingDraft: true },
+          ),
+        60_000,
+      );
+      const unregisterAutoSave = registerAutoSaveForQuiesce(autoSave);
+      autoSave.schedule();
+      mockInvoke.mockImplementation(async (command: string) => {
+        if (command === "open_workspace") {
+          order.push("swap");
+          return { name: "Replacement", isExisting: true };
+        }
+        if (command === "get_global_settings") {
+          return { recentWorkspaces: [], lastActiveWorkspace: path };
+        }
+        return { rows: [] };
+      });
+      try {
+        await useWorkspaceStore.getState().openWorkspace(path);
+        expect(order).toEqual(["body", "swap"]);
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          activeWorkspacePath: path,
+          workspaceHydrated: true,
+        });
+        expect(getTimelapseGenesisDegradation()).toBeNull();
+      } finally {
+        unregisterAutoSave();
+        autoSave.cancel();
+        unregister();
+        _resetTimelapseGenesisBarriersForTests();
+      }
+    });
     it("does not call Native open when stopping the active turn is declined", async () => {
       let active = true;
       registerActiveTurnStopper({

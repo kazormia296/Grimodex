@@ -30,9 +30,9 @@ import {
   type CanonicalWriteReceipt,
 } from "@/features/native-writes/writeContext";
 import {
-  runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
-  runTimelapseMutation,
+  runOrdinaryTimelapseMutation,
   type TimelapseDocumentIdentity,
 } from "@/features/timelapse/bodyWriteMode";
 import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
@@ -659,7 +659,7 @@ export async function createNode(
     return runScanStagingMutation(data.projectId, write);
   }
   if (!Object.prototype.hasOwnProperty.call(data, "content")) {
-    return runTimelapseMutation(data.projectId, write);
+    return runOrdinaryTimelapseMutation(data.projectId, write);
   }
   const documentIdentity: TimelapseDocumentIdentity | undefined =
     options.timelapseDocumentIdentity ??
@@ -672,7 +672,7 @@ export async function createNode(
           storage: "database",
         }
       : undefined);
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     {
       projectId: data.projectId,
       ...(documentIdentity ? { documentIdentity } : {}),
@@ -915,9 +915,10 @@ export function updateNode(
     });
   const projectId = getCurrentProjectId();
   if (data.content === undefined) {
-    return options.preexistingDraft === true
-      ? runTimelapseMutation(projectId, write, { preexistingDraft: true })
-      : runTimelapseMutation(projectId, write);
+    return runOrdinaryTimelapseMutation(projectId, write, {
+      ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
+      didCommit: (committed) => committed !== undefined,
+    });
   }
   const documentIdentity: TimelapseDocumentIdentity = {
     projectId,
@@ -926,7 +927,7 @@ export function updateNode(
     entityId: id,
     storage: "database",
   };
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     {
       projectId,
       documentIdentity,
@@ -948,7 +949,7 @@ export async function deleteNode(
   const current = await getNode(id);
   const scopedProjectId = projectId ?? current?.projectId;
   if (!scopedProjectId) return;
-  return runTimelapseMutation(scopedProjectId, async () => {
+  return runOrdinaryTimelapseMutation(scopedProjectId, async () => {
     const writeContext = options.writeContext ?? createCanonicalWriteContext();
     const result = await invoke<CanonicalWriteReceipt>("tree_node_delete", {
       payload: {
@@ -1099,21 +1100,24 @@ export async function saveSceneContent(
     return runTimelapseBodyWrite(
       {
         projectId,
+        allowDegraded: true,
         coverageReceipt: payload.timelapseDocument,
         documentIdentity,
         content: payload.content,
       },
       {
         commit,
+        didCommit: (committed) => committed.contentVersion !== 0,
         project: async (committed) => committed,
       },
     );
   }
 
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     { projectId, documentIdentity },
     {
       commit: () => commit(undefined),
+      didCommit: (committed) => committed.contentVersion !== 0,
       project: async (committed) => committed,
     },
   );
