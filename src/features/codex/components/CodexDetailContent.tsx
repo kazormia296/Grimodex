@@ -404,6 +404,7 @@ export function CodexDetailContent({
                 undefined,
                 undefined,
                 writesBody ? undefined : baseVersion,
+                baseVersion,
               );
               if (
                 queuedWritesRef.current === 0 &&
@@ -437,16 +438,22 @@ export function CodexDetailContent({
 
   useEffect(() => {
     const instanceId = editorInstanceIdRef.current;
-    const handlePeerSave = (binding: LoadedEditorBinding) => {
+    const handlePeerSave = (
+      binding: LoadedEditorBinding,
+      _content?: object,
+      _context?: unknown,
+      _bodylessFrom?: number,
+      comparedVersion?: number,
+    ) => {
+      // 相手が照合した版が手元の版の時だけ進める。違えば手元が見ていない書込みがあり、
+      // 版だけ進めると次の保存がそれを黙って上書きする。
       if (
         binding.kind === "codex" &&
         binding.id === entry.id &&
-        binding.phaseId === null
+        binding.phaseId === null &&
+        comparedVersion === loadedVersionRef.current
       ) {
-        loadedVersionRef.current = Math.max(
-          loadedVersionRef.current,
-          binding.loadedVersion,
-        );
+        loadedVersionRef.current = binding.loadedVersion;
       }
     };
     registerPersistedBindingHandler(documentKey, instanceId, handlePeerSave);

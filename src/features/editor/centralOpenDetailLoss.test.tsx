@@ -3255,12 +3255,15 @@ describe("帯の「DB から再読み込み」と下書き", () => {
           opType: "codex.update",
           entityId: d.a,
         });
-        announcePersistedBinding(d.key, createEditorInstanceId("peer"), {
-          kind: "codex",
-          id: d.a,
-          phaseId: null,
-          loadedVersion: 1,
-        });
+        announcePersistedBinding(
+          d.key,
+          createEditorInstanceId("peer"),
+          { kind: "codex", id: d.a, phaseId: null, loadedVersion: 1 },
+          undefined,
+          undefined,
+          undefined,
+          0,
+        );
       });
       if (field === "aliases")
         fireEvent.click(detail.getByTestId("aliases-add-button"));

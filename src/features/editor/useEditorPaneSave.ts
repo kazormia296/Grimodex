@@ -616,12 +616,11 @@ export function useEditorPaneSave({
         };
         return;
       }
-      // Phase の版は、本文を受けないなら、相手が照合した版が自分の版の時だけ進める。
+      // 項目と断片の版は、本文を受けないなら、相手が照合した版が自分の版の時だけ進める。
       // 違えば間に別の書込みがあり、版だけ進めると次の保存がそれを上書きする。
       if (
         !persistedContent &&
-        binding.kind === "codex" &&
-        binding.phaseId &&
+        (binding.kind === "codex" || binding.kind === "snippet") &&
         (comparedVersion === undefined ||
           currentBinding?.loadedVersion !== comparedVersion)
       ) {

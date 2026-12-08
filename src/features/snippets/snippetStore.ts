@@ -1,3 +1,4 @@
+import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { create } from "zustand";
 import { toast } from "sonner";
 import i18next from "i18next";
@@ -391,9 +392,9 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
     }
 
     // ここから先は保存成功 (undo 履歴の登録可否は成否と無関係)
-    if (!before) return persistedVersion(updated.version);
+    if (!before) return persistedVersion(writtenVersionOf(updated));
     if (useGlobalHistoryStore.getState().isReplaying) {
-      return persistedVersion(updated.version);
+      return persistedVersion(writtenVersionOf(updated));
     }
 
     const journalId = updated.__writeReceipt.undoJournalId;
@@ -423,7 +424,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
         },
       });
     }
-    return persistedVersion(updated.version);
+    return persistedVersion(writtenVersionOf(updated));
   },
 
   remove: async (id) => {

@@ -111,12 +111,15 @@ import {
 import { useEditorSessionStore } from "./editorSessionStore";
 import { useTabStore } from "./tabStore";
 import { useSceneContentStore } from "./sceneContentStore";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
 import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntry } from "@/features/codex/api";
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import type { CodexEntryPhase } from "@/features/codex/phaseApi";
+import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { codexEntries, codexEntryPhases } from "@/db/schema";
@@ -137,6 +140,8 @@ type Save = {
 };
 
 const h = Object.assign(paneMockState, {
+  /** 書込みの直後、読み直しの前に 1 回だけ走らせる外の書込み。 */
+  afterWrite: null as null | ((id: string) => void),
   rows: new Map<string, Row>(),
   phase: null as null | Row,
   /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
@@ -255,9 +260,13 @@ function installBridge() {
         const row = h.rows.get(id)!;
         const base = Number(payload.baseVersion);
         const version = Number(row.version);
-        const fields = ["name", "summary", "content", "notes"].filter(
-          (k) => payload[k] !== undefined,
-        );
+        const fields = [
+          "name",
+          "summary",
+          "content",
+          "notes",
+          "aliases",
+        ].filter((k) => payload[k] !== undefined);
         const failed =
           ((h.failBody || h.failBodyFor === id) &&
             payload.content !== undefined) ||
@@ -282,6 +291,9 @@ function installBridge() {
         const next: Row = { ...row, version: version + 1 };
         for (const key of fields) next[key] = payload[key];
         h.rows.set(id, next);
+        const external = h.afterWrite;
+        h.afterWrite = null;
+        external?.(id);
         return {
           ok: true,
           value: {
@@ -453,10 +465,13 @@ async function type(editor: TiptapEditor, text: string) {
   await sleep(60);
 }
 
-function changeSummary(view: View, value: string) {
-  const field = view.container.querySelector(
+const summaryField = (view: View) =>
+  view.container.querySelector(
     '[data-testid="codex-detail-summary"]',
   ) as HTMLTextAreaElement;
+
+function changeSummary(view: View, value: string) {
+  const field = summaryField(view);
   expect(field.readOnly).toBe(false);
   act(() => {
     fireEvent.change(field, { target: { value } });
@@ -471,6 +486,7 @@ afterEach(async () => {
   h.failField = null;
   h.failBodyFor = null;
   h.failPhase = false;
+  h.afterWrite = null;
   h.failHeld = false;
   h.phaseReadGate = null;
   h.holdArrival = null;
@@ -498,7 +514,64 @@ afterEach(async () => {
   });
 });
 
+/** 指定の項目に、いまの場面で有効な Phase（本文の上書きあり）を置く。 */
+function seedPhase(entryId: string) {
+  h.phase = {
+    id: "phase-1",
+    entryId,
+    label: "P",
+    anchorNodeId: "scene-1",
+    summaryOverride: "s0",
+    contentOverride: pmDoc("phase."),
+    contextModeOverride: null,
+    version: 0,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+  useTreeStore.setState({ activeSceneId: "scene-1" });
+  usePhaseStore.setState({
+    phasesByEntry: { [entryId]: [h.phase as unknown as CodexEntryPhase] },
+    sceneTimeIndex: buildSceneTimeIndex([
+      {
+        id: "scene-1",
+        projectId: PROJECT_ID,
+        parentId: null,
+        nodeType: "scene",
+        sortOrder: "a0",
+        storyTimeOrder: null,
+      } as never,
+    ]),
+    resolutionMode: "reading",
+  });
+}
+
 describe("版通知の受け手: 項目", () => {
+  it("B4 段階を開いた中央で改名した後も、詳細欄の別名が保存できる", async () => {
+    const d = seed(150);
+    seedPhase(d.a);
+    const detail = await openDetail(d.a, "phase.");
+    const tab = await openTab(d.a, "phase.");
+    // 題の欄は差し替えの面なので、欄に渡る props を使う。
+    const pane = () =>
+      paneMockState.titles.filter((t) => t.editor === tab.editor).at(-1)!;
+    act(() => pane().handleTitleEditStart());
+    act(() => pane().setTitleDraft("新しい名前"));
+    await act(() => pane().handleTitleSave());
+    await waitFor(() => expect(h.rows.get(d.a)!.name).toBe("新しい名前"));
+    await sleep(100);
+    // 段階の間も項目の行を書く欄（別名）で確かめる。
+    fireEvent.click(detail.getByTestId("aliases-add-button"));
+    const alias = detail.getByTestId("aliases-input");
+    act(() => alias.focus());
+    fireEvent.change(alias, { target: { value: "詳細欄の別名" } });
+    await act(async () => alias.blur());
+    await waitFor(
+      () => expect(h.rows.get(d.a)!.aliases).toContain("詳細欄の別名"),
+      { timeout: 8_000 },
+    );
+    expect(h.toasts).toHaveLength(0);
+  }, 30_000);
+
   it("A1 外の要約は、編集中の詳細欄の保存後も残る", async () => {
     const d = seed(150);
     const detail = await openDetail(d.a);
@@ -518,6 +591,7 @@ describe("版通知の受け手: 項目", () => {
     await sleep(100);
     expect(h.rows.get(d.a)!.summary).toBe("外の要約");
     expect(dbBody(d.a)).toContain("中央の追記");
+    expect(summaryField(detail).value).toBe("詳細欄の要約");
   }, 30_000);
 
   it("A2 外の要約は、未編集の詳細欄が後で要約を保存しても残る", async () => {
@@ -533,7 +607,35 @@ describe("版通知の受け手: 項目", () => {
         expect(h.saves.some((s) => s.fields.includes("summary"))).toBe(true),
       { timeout: 8_000 },
     );
+    await sleep(100);
     expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    expect(summaryField(detail).value).toBe("詳細欄の要約");
+  }, 30_000);
+
+  it("A5 書込みと読み直しの間に入った外の要約は、次の保存で上書きされない", async () => {
+    const d = seed(150);
+    const detail = await openDetail(d.a);
+    h.afterWrite = (id) => {
+      const row = h.rows.get(id)!;
+      h.rows.set(id, {
+        ...row,
+        summary: "外の要約",
+        version: Number(row.version) + 1,
+      });
+    };
+    changeSummary(detail, "一回目");
+    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("外の要約"), {
+      timeout: 8_000,
+    });
+    await sleep(100);
+    const attempts = h.saves.length;
+    changeSummary(detail, "二回目");
+    await waitFor(() => expect(h.saves.length).toBeGreaterThan(attempts), {
+      timeout: 8_000,
+    });
+    await sleep(100);
+    expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    expect(summaryField(detail).value).toBe("二回目");
   }, 30_000);
 
   it("B1 本文と要約の保存を交互に2往復できる", async () => {

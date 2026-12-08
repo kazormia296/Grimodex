@@ -295,9 +295,10 @@ describe("版通知の受け手: 断片", { timeout: 35_000 }, () => {
     zz.externalBodyAfterTitle = true;
     await saveTitle(detail, "新しい題");
     await type(editor()!, "中央の追記");
-    await saveCentral(SNIPPET_ID);
-    await waitFor(() => expect(h.attempts).toBeGreaterThan(0));
+    // 中央は外の本文を見ていないので、保存は拒まれる。打った文は中央に残る。
+    await expect(saveCentral(SNIPPET_ID)).rejects.toThrow("not persisted");
     expect(savedText()).toBe("外の本文");
+    expect(editor()!.state.doc.textContent).toContain("中央の追記");
   });
 
   it("A4 外の本文は、古い中央の前で詳細欄が読み直して題を保存しても残る", async () => {
@@ -315,8 +316,9 @@ describe("版通知の受け手: 断片", { timeout: 35_000 }, () => {
     );
     await saveTitle(detail, "題 after read");
     await type(editor()!, "中央の追記");
-    await saveCentral(SNIPPET_ID);
+    await expect(saveCentral(SNIPPET_ID)).rejects.toThrow("not persisted");
     expect(savedText()).toBe("外の本文");
+    expect(editor()!.state.doc.textContent).toContain("中央の追記");
   });
 
   it("B3 本文と題の保存を交互に2往復できる", async () => {
