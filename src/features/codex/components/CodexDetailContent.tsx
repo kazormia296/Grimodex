@@ -372,6 +372,17 @@ export function CodexDetailContent({
     if (!("icon" in kept)) setIcon((latest.icon as string | null) ?? null);
   }, []);
 
+  // 中央の題などで改名された時、名前の欄に手を付けていなければ新しい名前を入れる。
+  // 古い名前が残ると、欄に触れて離れるだけで改名が戻る。
+  const shownNameRef = useRef(name);
+  shownNameRef.current = name;
+  useEffect(() => {
+    if (shownNameRef.current !== savedNameRef.current) return;
+    savedNameRef.current = entry.name;
+    nameDraftRef.current = null;
+    setName(entry.name);
+  }, [entry.name]);
+
   const replaceDraftFromEntry = useCallback(
     (latest: CodexEntry, preserveName = false) => {
       loadedVersionRef.current = latest.version;
