@@ -102,15 +102,21 @@ export function dispatchAgentApprovalInvoke(
           ...request,
           senderId: sender.id,
         });
-        if (sender.isDestroyed()) return fallback;
+        if (sender.isDestroyed() || profileClosed(profileEgress)) {
+          return fallback;
+        }
         const parsed = parseResult(result);
         if (parsed !== null) return parsed;
       } catch {
         // 組み立てを呼ぶ前の例外は閉じた結果のまま。
         if (!reached) return fallback;
       }
-      // 待つ間に送り元が消えていれば、失敗でも閉じた結果にする。
-      if (portFailure === "report" && !event.sender.isDestroyed()) {
+      // 待つ間に送り元が消えるか profile が閉じれば、失敗でも閉じた結果にする。
+      if (
+        portFailure === "report" &&
+        !event.sender.isDestroyed() &&
+        !profileClosed(profileEgress)
+      ) {
         throw new Error(AGENT_APPROVAL_FAILED);
       }
       return fallback;
