@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   refresh: vi.fn(),
   rebind: vi.fn(),
   toastError: vi.fn(),
+  toastWarning: vi.fn(),
   ledgerAdd: vi.fn(),
   ledgerRemove: vi.fn(),
   ledgerList: vi.fn(),
@@ -40,7 +41,9 @@ vi.mock("../codexStructureExtractionApi", () => ({
   refreshCodexStructureReviewAfterRuleReapply: mocks.refresh,
   rebindCodexStructureProposal: mocks.rebind,
 }));
-vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }));
+vi.mock("sonner", () => ({
+  toast: { error: mocks.toastError, warning: mocks.toastWarning },
+}));
 
 const COUNTS = {
   bound: 1,
@@ -156,6 +159,7 @@ describe("RebindRuleSection", () => {
     mocks.refresh.mockReset().mockResolvedValue(undefined);
     mocks.rebind.mockReset().mockResolvedValue(undefined);
     mocks.toastError.mockReset();
+    mocks.toastWarning.mockReset();
     mocks.ledgerAdd.mockReset().mockResolvedValue(undefined);
     mocks.ledgerRemove.mockReset().mockResolvedValue(undefined);
     mocks.ledgerList.mockReset().mockResolvedValue([]);

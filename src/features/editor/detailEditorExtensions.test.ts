@@ -494,6 +494,33 @@ describe("全記法の往復", () => {
     expect(editor.getHTML()).toBe(html);
     editor.destroy();
   });
+
+  it("MCP 本文の AI マークを詳細欄で読み込み、JSON と HTML の保存後も保つ", () => {
+    const attrs = {
+      source: "ai",
+      model: null,
+      timestamp: "2026-12-08T00:00:00+00:00",
+      chatMessageId: null,
+      traceId: null,
+    };
+    const textNode = {
+      type: "text",
+      text: "𠮷と🙂",
+      marks: [{ type: "authorship", attrs }],
+    };
+    const editor = openRaw(
+      JSON.stringify({
+        type: "doc",
+        content: [{ type: "paragraph", content: [textNode] }],
+      }),
+    );
+    for (const saved of [JSON.stringify(editor.getJSON()), editor.getHTML()]) {
+      const reopened = openRaw(saved);
+      expect(reopened.getJSON().content?.[0].content).toMatchObject([textNode]);
+      reopened.destroy();
+    }
+    editor.destroy();
+  });
 });
 
 describe("本文の読み方", () => {

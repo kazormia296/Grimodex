@@ -232,3 +232,40 @@ describe("createOwnerStickyMemory", () => {
     expect(h.toast).not.toHaveBeenCalled();
   });
 });
+
+describe("changedSinceCapture", () => {
+  const keys = treeStickyKeys("scene-1");
+
+  it("is true only for a sticky added or rewritten after the capture", async () => {
+    const memory = createOwnerStickyMemory("p1");
+    put(sticky("a", databaseKey));
+    put(sticky("b", fileKey));
+    await memory.capture("scene-1", keys);
+    const changed = () => memory.changedSinceCapture("scene-1", keys);
+
+    expect(await changed()).toBe(false);
+    // 場所だけの変更と、利用者が消した分は数えない。
+    put({ ...sticky("a", databaseKey), inlineOffset: 99 });
+    h.rows.delete("b");
+    expect(await changed()).toBe(false);
+    // 戻した時に key が移っても同じ付箋。
+    put(sticky("b", databaseKey));
+    expect(await changed()).toBe(false);
+
+    put(sticky("a", databaseKey, "rewritten"));
+    expect(await changed()).toBe(true);
+    put(sticky("a", databaseKey));
+    put(sticky("c", databaseKey));
+    expect(await changed()).toBe(true);
+  });
+
+  it("throws when the stickies cannot be read", async () => {
+    const memory = createOwnerStickyMemory("p1");
+    await memory.capture("scene-1", keys);
+    h.list.mockRejectedValueOnce(new Error("unreadable"));
+
+    await expect(memory.changedSinceCapture("scene-1", keys)).rejects.toThrow(
+      "unreadable",
+    );
+  });
+});
