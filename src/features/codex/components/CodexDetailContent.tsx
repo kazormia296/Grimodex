@@ -1011,8 +1011,32 @@ export function CodexDetailContent({
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
     loadedVersionRef.current = latest.version;
-    // 手元の版を残すと選んだので、戻した欄も比べずに書く。
-    draftBase.restored.clear();
+    // 打った（戻した下書きの）欄で土台と違うものだけが手元の変更。ほかの本文の欄は
+    // 書かず、後で書く時に保存先と照合する。
+    const texts = {
+      summary: summaryRef.current,
+      content: contentRef.current,
+      notes: notesRef.current,
+    };
+    const local = new Set<keyof typeof texts>();
+    for (const field of ["summary", "content", "notes"] as const) {
+      if (field === "content" && bodyWriteBlockedRef.current) continue;
+      if (
+        texts[field] !== draftBase.saved[field] &&
+        (draftBase.edited.has(field) || draftBase.restored.has(field))
+      ) {
+        local.add(field);
+        draftBase.restored.delete(field);
+      } else {
+        draftBase.restored.add(field);
+      }
+    }
+    if (!local.has("summary")) cancelSummarySave();
+    // 中央が本文を持つ間の予約には触らない。
+    if (!local.has("content") && !bodyWriteBlockedRef.current) {
+      cancelContentSave();
+    }
+    if (!local.has("notes")) cancelNotesSave();
 
     const pendingStructuralPatch = {
       ...pendingStructuralPatchRef.current,
@@ -1030,26 +1054,40 @@ export function CodexDetailContent({
       }
     }
 
-    // Keep Mine applies the complete local text draft after rebasing the
-    // structural patch. Mark it dirty again because the structural write may
-    // just have cleared the shared document flag.
-    markDirty();
+    // 構造の保存が共有の未保存の印を消すので、書く欄があれば付け直す。
+    if (local.size > 0) {
+      markDirty();
+    } else if (
+      !hasUnsavedDraftRef.current() &&
+      Object.keys(pendingStructuralPatchRef.current).length === 0
+    ) {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+    }
     if (bodyWriteBlockedRef.current) {
       // 本文は中央が持つ。中央が版を取り直す前に要約とメモを書き切る。後から
       // 書くと版が進み、中央の保存が拒まれる。
       const summary = summaryRef.current;
       const notes = notesRef.current;
-      await persistTextPatch({ summary, notes });
-      // 書けた分の予約だけを捨てる（失敗した時と、書込み中の入力は予約に残る）。
-      if (summaryRef.current === summary) cancelSummarySave();
-      if (notesRef.current === notes) cancelNotesSave();
+      const texted = {
+        ...(local.has("summary") && { summary }),
+        ...(local.has("notes") && { notes }),
+      };
+      if (Object.keys(texted).length > 0) await persistTextPatch(texted);
+      // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
+      if (local.has("summary") && summaryRef.current === summary) {
+        cancelSummarySave();
+      }
+      if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
       await keepMineInStandaloneEditor(documentKey);
       return;
     }
-    scheduleSummarySave();
-    scheduleContentSave();
-    scheduleNotesSave();
+    if (local.has("summary")) scheduleSummarySave();
+    if (local.has("content")) scheduleContentSave();
+    if (local.has("notes")) scheduleNotesSave();
   }, [
+    cancelContentSave,
     bodyWriteBlockedRef,
     cancelNotesSave,
     cancelSummarySave,

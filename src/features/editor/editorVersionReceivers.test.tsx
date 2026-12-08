@@ -17,6 +17,7 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
@@ -690,5 +691,99 @@ describe("面の外の親の付け外し", () => {
       timeout: 8_000,
     });
     expect(h.toasts).toHaveLength(0);
+  }, 30_000);
+});
+
+describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () => {
+  const external = (id: string, patch: Row) => {
+    const row = h.rows.get(id)!;
+    h.rows.set(id, { ...row, ...patch, version: Number(row.version) + 1 });
+  };
+  const banners = () => useExternalWriteStore.getState().conflicts.length;
+  const conflict = (id: string, key: DocumentKey) =>
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: id,
+      });
+    });
+  async function keep(view: View) {
+    await act(async () => {
+      fireEvent.click(within(view.container).getByTestId("external-edit-keep"));
+    });
+    await waitFor(() => expect(banners()).toBe(0), { timeout: 8_000 });
+  }
+  const written = (field: string) =>
+    h.saves.filter((save) => save.ok && save.fields.includes(field));
+
+  it("打った要約だけを書き、打っていない本文とメモの外の値を残す", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    changeSummary(detail, "手元の要約");
+    external(d.a, { content: pmDoc("外の本文"), notes: pmDoc("外のメモ") });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("手元の要約"), {
+      timeout: 8_000,
+    });
+    await sleep(2_500);
+    expect(dbBody(d.a)).toBe("外の本文");
+    expect(plainText(h.rows.get(d.a)!.notes as string)).toBe("外のメモ");
+    expect(written("content")).toHaveLength(0);
+    expect(written("notes")).toHaveLength(0);
+  }, 30_000);
+
+  it("打った本文を書き、後で打った要約は帯を出して外の値を残し、もう一度の保持で書く", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    await type(bodyEditor(detail), "手元の追記");
+    external(d.a, { summary: "外の要約" });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await waitFor(() => expect(dbBody(d.a)).toContain("手元の追記"), {
+      timeout: 8_000,
+    });
+    expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    changeSummary(detail, "後の要約");
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    await keep(detail);
+    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("後の要約"), {
+      timeout: 8_000,
+    });
+  }, 30_000);
+
+  it("空の本文の項目は、打たずに保持を 2 回しても外の本文を残す", async () => {
+    const d = seed();
+    h.rows.get(d.a)!.content = "{}";
+    const detail = await openDetail(d.a, "");
+    external(d.a, { content: pmDoc("外の本文") });
+    for (let round = 0; round < 2; round += 1) {
+      await conflict(d.a, d.key);
+      await keep(detail);
+      await sleep(2_500);
+    }
+    expect(dbBody(d.a)).toBe("外の本文");
+    expect(h.saves.filter((save) => save.ok)).toHaveLength(0);
+  }, 30_000);
+
+  it("中央が本文を持つ時も、打った要約だけを書く", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    await openTab(d.a);
+    await waitDetail(detail, "start.", false);
+    changeSummary(detail, "手元の要約");
+    external(d.a, { notes: pmDoc("外のメモ") });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("手元の要約"), {
+      timeout: 8_000,
+    });
+    await sleep(2_500);
+    expect(plainText(h.rows.get(d.a)!.notes as string)).toBe("外のメモ");
+    expect(written("notes")).toHaveLength(0);
   }, 30_000);
 });
