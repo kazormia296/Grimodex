@@ -111,6 +111,7 @@ interface InterruptedRunScope {
     claimAt: number,
     endpoint: ResumeEndpoint,
     ledger?: AgentRunAdoptLedger,
+    executionId?: string,
   ): void;
   close(
     input: { runId: string; version: number } & (
@@ -255,7 +256,11 @@ interface TrackedRun {
   dirty: boolean;
   pendingTransitions: number;
   interruptRequested?: boolean;
-  resumeAck?: { deadlineAt: number; timer?: ReturnType<typeof setTimeout> };
+  resumeAck?: {
+    deadlineAt: number;
+    timer?: ReturnType<typeof setTimeout>;
+    executionId?: string;
+  };
 }
 
 interface Operation {
@@ -1445,7 +1450,15 @@ export function createAgentRunRecorder({
             ? "replay"
             : "conflict";
         },
-        adoptResume(input, fingerprint, checkpoint, claimAt, endpoint, ledger) {
+        adoptResume(
+          input,
+          fingerprint,
+          checkpoint,
+          claimAt,
+          endpoint,
+          ledger,
+          executionId,
+        ) {
           assertAdmission(scope);
           const {
             runId,
@@ -1523,7 +1536,7 @@ export function createAgentRunRecorder({
             Math.max(0, deadlineAt - performance.now()),
           );
           timer.unref();
-          run.resumeAck = { deadlineAt, timer };
+          run.resumeAck = { deadlineAt, timer, executionId };
           scope.runs.set(runId, run);
           scope.operations.set(key, {
             binding,
@@ -1648,6 +1661,15 @@ export function createAgentRunRecorder({
       if (performance.now() >= ack.deadlineAt) return false;
       clearTimeout(ack.timer);
       ack.timer = undefined;
+      const { executionId } = ack;
+      if (executionId !== undefined) {
+        const { executions } = workspace;
+        const existing = executions.get(executionId);
+        if (existing === undefined)
+          executions.set(executionId, { run, recorded: true });
+        else if (existing?.run === run) existing.recorded = true;
+        else if (existing !== null) executions.set(executionId, null);
+      }
       return true;
     },
 

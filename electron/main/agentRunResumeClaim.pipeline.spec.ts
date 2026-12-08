@@ -704,6 +704,55 @@ it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後
   );
 });
 
+it("claim した batch の未結果の応答は ACK 後に resolveRun で引ける", async () => {
+  const f = await openFixture();
+  const { runId, operationId, projectId, expectedWorkspacePath } = f.request;
+  const lookup = { senderId: f.sender.id, projectId, executionId };
+  await expect(f.route(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId, bundle: { batch: { phase: "batch" } } },
+  });
+  expect(f.recorder.resolveRun(lookup)).toEqual({ kind: "unrecorded" });
+  await expect(
+    f.route(AGENT_RUN_NOTIFY_COMMAND, {
+      operationId,
+      projectId,
+      expectedWorkspacePath,
+      event: "resume_ack",
+    }),
+  ).resolves.toEqual(recorded);
+  expect(f.recorder.resolveRun(lookup)).toMatchObject({
+    kind: "recorded",
+    runId,
+  });
+});
+
+it("実 Native で committed・not_issued の台帳行を issued にできない", async () => {
+  const f = await openFixture();
+  const call = { runId: f.request.runId, executionId, toolCallId: readTool.id };
+  await f.native.agentRunUpdateToolCall({
+    ...call,
+    executionState: "committed",
+  });
+  const before = f.snapshot();
+  expect(JSON.parse(before.run.tool_call_ledger)).toContainEqual(
+    expect.objectContaining({
+      executionId,
+      toolCallId: readTool.id,
+      capabilityState: "not_issued",
+      executionState: "committed",
+    }),
+  );
+  await expect(
+    f.native.agentRunUpdateToolCall({
+      ...call,
+      capabilityState: "issued",
+      mainOwnedProvenanceId: "new-provenance",
+    }),
+  ).rejects.toThrow("AGENT_RUN_TOOL_CALL_TRANSITION_INVALID");
+  expect(f.snapshot()).toEqual(before);
+});
+
 it("2 fixedTexts が無ければ候補を読まずに止まる", async () => {
   const f = await openFixture();
   const persistence = vi.spyOn(f.native, "agentRunReadTurnPersistence");

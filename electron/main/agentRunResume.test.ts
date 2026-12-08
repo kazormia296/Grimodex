@@ -950,6 +950,16 @@ it("claim 後の門の読みで版が進んだら、失効も採用もせず後�
 
 it("台帳付きの claim は batch 全応答の許可を失効し、再読した候補を採用して返す", async () => {
   const f = await batchFixture();
+  const fixedCall: AgentRunLedgerEntry = {
+    ...f.ledgerEntry,
+    toolCallId: "fixed-call",
+    name: "update_foreshadow",
+    capabilityState: "awaiting_approval",
+  };
+  f.row.ledgerEntryCount += 1;
+  f.state.ledger.push(fixedCall);
+  f.state.checkpoint.conversation.at(-1)!.toolUseIds.push(fixedCall.toolCallId);
+  f.refreshDigest();
   const other = f.tokens.get("other");
   f.tokens.set("old-first", { executionId: "first-execution" });
   f.tokens.set("old-latest", { executionId: "execution" });
@@ -985,6 +995,9 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
   if (before.kind !== "candidate" || after.kind !== "candidate")
     throw new Error("expected candidates");
   expect(before).toEqual(after);
+  expect(after.batch.turns.at(-1)?.results).toMatchObject([
+    { toolUseId: fixedCall.toolCallId, isError: true },
+  ]);
   expect(before.adopted).not.toBe(after.adopted);
   expect(before.ledger).not.toBe(after.ledger);
   expect(f.adoptResume).toHaveBeenCalledExactlyOnceWith(
@@ -994,6 +1007,7 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
     expect.any(Number),
     { providerId: f.row.modelProviderId, endpointHash: f.row.endpointHash },
     after.ledger,
+    f.ledgerEntry.executionId,
   );
   const [, , checkpoint, , , ledger] = f.adoptResume.mock.calls[0];
   expect(checkpoint.value).toBe(after.adopted);
@@ -1016,6 +1030,59 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
   });
   expect(result.bundle.batch).toBe(after.batch);
 });
+
+it("最後の turn の結果がすべて固定された場合は executionId を渡さない", async () => {
+  const f = await batchFixture();
+  f.state.ledger = [
+    {
+      ...f.ledgerEntry,
+      name: "update_foreshadow",
+      capabilityState: "awaiting_approval",
+    },
+  ];
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        phase: "batch",
+        turns: [
+          expect.anything(),
+          { results: [{ toolUseId: f.ledgerEntry.toolCallId, isError: true }] },
+        ],
+      },
+    },
+  });
+  expect(f.adoptResume).toHaveBeenCalledOnce();
+  expect(f.adoptResume.mock.calls[0][6]).toBeUndefined();
+});
+
+it.each(["awaiting_response", "最後より前の turn"])(
+  "%s に未結果の道具があっても executionId を渡さない",
+  async (condition) => {
+    const f = await batchFixture();
+    f.readCandidate.mockImplementation(async (...args) => {
+      const candidate = await readBatchCandidate(...args);
+      if (candidate.kind !== "candidate") return candidate;
+      const { batch } = candidate;
+      return {
+        ...candidate,
+        batch:
+          condition === "awaiting_response"
+            ? { ...batch, phase: "awaiting_response" }
+            : {
+                ...batch,
+                turns: [
+                  ...batch.turns,
+                  { ...batch.turns[0], executionId: "last-no-tools" },
+                ],
+              },
+      };
+    });
+    await expect(f.resume()).resolves.toMatchObject({ status: "claimed" });
+    expect(f.adoptResume).toHaveBeenCalledOnce();
+    expect(f.adoptResume.mock.calls[0][6]).toBeUndefined();
+  },
+);
 
 it("台帳付きの同じ要求を再送しても書き込まない", async () => {
   const f = await batchFixture();

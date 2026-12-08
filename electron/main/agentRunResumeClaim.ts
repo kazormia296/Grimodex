@@ -254,6 +254,14 @@ export async function claimBatchResume({
     } satisfies Response;
     if (!isAgentRunResumeResponse("agent_run_resume", response))
       return unavailable();
+    const last = batch.turns.at(-1);
+    const executionId =
+      batch.phase === "batch" &&
+      last?.toolUses.some(
+        ({ id }) => !last.results.some(({ toolUseId }) => toolUseId === id),
+      )
+        ? last.executionId
+        : undefined;
     revokeAgentRunCapabilities(
       capabilities,
       new Set(batch.turns.map(({ executionId }) => executionId)),
@@ -265,6 +273,7 @@ export async function claimBatchResume({
       claimAt,
       gateAfterClaim,
       ledger,
+      executionId,
     );
     adopted = true;
     return response;
