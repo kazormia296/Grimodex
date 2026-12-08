@@ -5466,7 +5466,7 @@
     "done": "生成 {{created}} / 移動 {{moved}} / リネーム {{renamed}}",
     "failed": "AI 構成の生成に失敗しました。もう一度お試しください。",
     "historyScaffold": "AI 構成生成",
-    "undoContentAdded": "この構成の後で、場面やフォルダが足されたり書き換えられたりしているため、元に戻せません。不要なものは「削除」で消してください。",
+    "undoContentAdded": "この構成の後で、シーンやフォルダが足されたり書き換えられたりしているため、元に戻せません。不要なものは「削除」で消してください。",
     "historyReorganize": "AI 再編成"
   },
   "aiPolicy": {
