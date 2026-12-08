@@ -348,6 +348,7 @@ export type CoreChronicleReadContext = Pick<
   "getTreeState" | "countTokens" | "getUiLanguage"
 > & {
   readonly chronicle: CoreChronicleData;
+  readonly resultTokenCap?: number;
 };
 
 /**
