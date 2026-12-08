@@ -542,7 +542,7 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(restored.updatedAt).toBe("2026-01-01T00:00:00Z");
   });
 
-  it("reads the row again before a redo, so an edit between undo and redo survives the next undo", async () => {
+  it("reads the row again before a redo, so the next undo restores what that redo deleted", async () => {
     useTreeStore.setState({ nodes: [noteNode] });
     await useTreeStore.getState().deleteNode(noteNode.id);
     const command = useGlobalHistoryStore.getState().past.at(-1)!;

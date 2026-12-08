@@ -3888,6 +3888,7 @@
       "sceneContentAdded": "Content was added to this scene after it was created, so creating it can't be undone. Use Delete to remove the scene.",
       "noteContentAdded": "Content was added to this note after it was created, so creating it can't be undone. Use Delete to remove the note.",
       "folderContentAdded": "Content was added to this folder after it was created, so creating it can't be undone. Use Delete to remove the folder.",
+      "laterRedoRemoved": "Later redo steps were also removed from the history.",
       "sceneRedoContentChanged": "Content changed after the deletion was undone, so the deletion can't be redone. Use Delete to remove the scene.",
       "noteRedoContentChanged": "Content changed after the deletion was undone, so the deletion can't be redone. Use Delete to remove the note.",
       "folderRedoContentChanged": "Content changed after the deletion was undone, so the deletion can't be redone. Use Delete to remove the folder.",

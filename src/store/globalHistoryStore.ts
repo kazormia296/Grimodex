@@ -204,6 +204,19 @@ function isHistoryNoticeHandled(error: unknown): boolean {
 }
 
 /**
+ * やり直しを断った段より後ろのやり直しが、その段が通った前提の時は、投げる
+ * error に `historyDropsLaterRedo: true` を付ける。段と一緒に後ろも捨てる。
+ */
+function isLaterRedoDropped(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { historyDropsLaterRedo?: unknown }).historyDropsLaterRedo ===
+      true
+  );
+}
+
+/**
  * 衝突の見せ方（帯・読み直し）だけを出さない時は、投げる error に
  * `historyConflictSurfaceSkipped: true` を付ける。共通の知らせは出る。
  */
@@ -413,6 +426,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     let keepEntry = false;
     let droppedByConflict = false;
     let noticeHandled = false;
+    let dropLaterRedo = false;
     try {
       await runTrackedHistoryReplay(cmd.redo);
     } catch (err) {
@@ -424,6 +438,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
         noticeHandled = isHistoryNoticeHandled(err);
+        dropLaterRedo = isLaterRedoDropped(err);
         if (!noticeHandled && !isHistoryConflictSurfaceSkipped(err))
           surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
@@ -457,11 +472,14 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
               isReplaying: false,
             };
           }
+          const kept = dropLaterRedo
+            ? state.future.slice(0, state.future.indexOf(cmd))
+            : newFuture;
           return {
             past: state.past,
-            future: newFuture,
+            future: kept,
             canUndo: state.past.length > 0,
-            canRedo: newFuture.length > 0,
+            canRedo: kept.length > 0,
             isReplaying: false,
           };
         }

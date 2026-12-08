@@ -7,12 +7,25 @@ import { debugLog, rootCause } from "@/lib/debugLog";
 
 const REDO_CONTENT_CHANGED = "TREE_DELETE_REDO_CONTENT_CHANGED:";
 
+// The later Redo steps were recorded with this subtree gone, so they leave the
+// history together with the refused step.
 function refuseRedoForChangedContent(
   nodeType: TreeNodeData["nodeType"],
   message: string,
+  hasLaterRedoSteps: boolean,
 ): Error {
-  toast.error(i18next.t(`tree.undo.${nodeType}RedoContentChanged`));
-  return Object.assign(new Error(message), { historyNoticeHandled: true });
+  const title = i18next.t(`tree.undo.${nodeType}RedoContentChanged`);
+  if (hasLaterRedoSteps) {
+    toast.error(title, {
+      description: i18next.t("tree.undo.laterRedoRemoved"),
+    });
+  } else {
+    toast.error(title);
+  }
+  return Object.assign(new Error(message), {
+    historyNoticeHandled: true,
+    historyDropsLaterRedo: true,
+  });
 }
 
 interface TrashCapture {
@@ -58,6 +71,8 @@ export interface DeleteTreeSubtreePorts {
   recomputeSceneOrder(nodes: readonly TreeNodeData[]): void;
   isReplaying(): boolean;
   pushHistory(command: HistoryCommand): void;
+  /** Whether the Redo stack holds steps after this one. */
+  hasLaterRedoSteps(command: HistoryCommand): boolean;
   closeTabs(id: string): void;
   captureTrash(input: TrashCapture): void;
   /**
@@ -302,7 +317,7 @@ async function deleteTreeSubtreeWithAuthority(
     );
     ports.recomputeSceneOrder(restored);
   }
-  ports.pushHistory({
+  const entry: HistoryCommand = {
     kind: "scenes",
     label: ports.deletedLabel,
     entityId: id,
@@ -363,20 +378,31 @@ async function deleteTreeSubtreeWithAuthority(
       // what the next Undo puts back, and a sticky written since the Undo would
       // live on in this history only. As in the Undo of a creation, the saves
       // finish before the navigation authority is taken.
+      entry.retainOnVersionConflict = false;
       for (const nodeId of descendants(ports.getNodes(), id)) {
-        let kept: boolean;
+        let saved: boolean;
+        let stickiesChanged = false;
         try {
           await ports.flushPendingAutoSaves(nodeId);
-          kept =
-            !ports.hasPendingOrFailedAutoSave(nodeId) &&
-            !(await ports.hasChangedStickies(nodeId));
+          saved = !ports.hasPendingOrFailedAutoSave(nodeId);
+          if (saved) stickiesChanged = await ports.hasChangedStickies(nodeId);
         } catch {
-          kept = false;
+          saved = false;
         }
-        if (!kept) {
+        if (!saved) {
+          // A save can succeed later, so the step stays for another Redo.
+          entry.retainOnVersionConflict = true;
+          toast.error(i18next.t("map.history.draftFlushFailed"));
+          throw Object.assign(
+            new Error(`${REDO_CONTENT_CHANGED} version conflict: unsaved`),
+            { historyNoticeHandled: true },
+          );
+        }
+        if (stickiesChanged) {
           throw refuseRedoForChangedContent(
             rootType,
-            `${REDO_CONTENT_CHANGED} version conflict: unsaved or sticky text`,
+            `${REDO_CONTENT_CHANGED} version conflict: sticky text`,
+            ports.hasLaterRedoSteps(entry),
           );
         }
       }
@@ -406,7 +432,11 @@ async function deleteTreeSubtreeWithAuthority(
         } catch (error) {
           const message = rootCause(error);
           if (message.includes(REDO_CONTENT_CHANGED)) {
-            throw refuseRedoForChangedContent(rootType, message);
+            throw refuseRedoForChangedContent(
+              rootType,
+              message,
+              ports.hasLaterRedoSteps(entry),
+            );
           }
           throw error;
         }
@@ -424,5 +454,6 @@ async function deleteTreeSubtreeWithAuthority(
         navigationAuthority.release();
       }
     },
-  });
+  };
+  ports.pushHistory(entry);
 }

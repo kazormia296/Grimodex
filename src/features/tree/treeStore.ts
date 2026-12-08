@@ -1678,6 +1678,11 @@ export const useTreeStore = create<TreeState>()((set, get) => ({
       recomputeSceneOrder: recomputeCodexSceneOrder,
       isReplaying: () => useGlobalHistoryStore.getState().isReplaying,
       pushHistory: (command) => useGlobalHistoryStore.getState().push(command),
+      hasLaterRedoSteps: (command) => {
+        const { future } = useGlobalHistoryStore.getState();
+        const index = future.indexOf(command);
+        return index >= 0 && index < future.length - 1;
+      },
       closeTabs: closeEditorDocumentTabs,
       captureTrash: (input) =>
         captureSceneDeletion({
