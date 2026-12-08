@@ -1,4 +1,10 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useRef,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { Bot, Settings, Plus, X, Layers, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
@@ -304,7 +310,12 @@ interface DetailFieldRowProps {
   overrideValue?: string | null;
   /** 以前の applicable Phase から継承した解決値（undefined = Base を継承） */
   inheritedValue?: string | null;
-  onUpsertOverride: (definitionId: string, value: string | null) => void;
+  /** leftShowing は、欄が外れた後の保存の時だけ渡す（外れる時の保存済みの値）。 */
+  onUpsertOverride: (
+    definitionId: string,
+    value: string | null,
+    leftShowing?: string,
+  ) => void;
   onDeleteOverride: (definitionId: string) => void;
 }
 
@@ -325,10 +336,27 @@ function OverrideTextInput({
 }: {
   testId: string;
   value: string;
-  onCommit: (value: string) => void;
+  onCommit: (value: string, leftShowing?: string) => void;
 }) {
   const ref = useRef<HTMLInputElement>(null);
   const typedRef = useRef(false);
+  const sentRef = useRef<string | null>(null);
+  // 欄が外れた後は、最後の描画の値と書き先（その段階）を使う。
+  const latestRef = useRef({ value, onCommit });
+  useLayoutEffect(() => {
+    latestRef.current = { value, onCommit };
+  });
+  // 段階が切り替わると、欄は blur なしで外れる。打ちかけは前の段階へ保存する。
+  useLayoutEffect(() => {
+    const input = ref.current;
+    return () => {
+      const latest = latestRef.current;
+      if (!input || !typedRef.current) return;
+      if (input.value === latest.value || input.value === sentRef.current)
+        return;
+      latest.onCommit(input.value, latest.value);
+    };
+  }, []);
   // Undo などで値が変わっても古い文字が残ると、離れた時に書き戻してしまう。
   useEffect(() => {
     const input = ref.current;
@@ -344,9 +372,11 @@ function OverrideTextInput({
       defaultValue={value}
       onChange={(e) => {
         typedRef.current = e.target.value !== value;
+        sentRef.current = null;
       }}
       onBlur={(e) => {
         if (typedRef.current && e.target.value !== value) {
+          sentRef.current = e.target.value;
           onCommit(e.target.value);
         }
       }}
@@ -479,7 +509,9 @@ function DetailFieldRow({
               key={activePhase.id}
               testId={`detail-field-override-input-${definition.id}`}
               value={overrideValue ?? ""}
-              onCommit={(value) => onUpsertOverride(definition.id, value)}
+              onCommit={(value, leftShowing) =>
+                onUpsertOverride(definition.id, value, leftShowing)
+              }
             />
           )}
           {basePlain && (
@@ -640,11 +672,27 @@ export function DetailsSection({
   const handleUpsertOverride = async (
     definitionId: string,
     value: string | null,
+    leftShowing?: string,
   ) => {
     if (!activePhase) return;
+    let baseVersion = activePhase.version;
+    // 欄が外れた後の保存：起点の変更などで段階の版が進んでいても、
+    // この項目の値が変わっていなければ今の版で書く。
+    if (leftShowing !== undefined) {
+      const { phasesByEntry, detailOverrides } = usePhaseStore.getState();
+      const row = detailOverrides[activePhase.id]?.find(
+        (r) => r.definitionId === definitionId,
+      );
+      const phase = phasesByEntry?.[entry.id]?.find(
+        (p) => p.id === activePhase.id,
+      );
+      if (phase && (row?.value ?? "") === leftShowing) {
+        baseVersion = phase.version;
+      }
+    }
     try {
       await upsertDetailOverride(activePhase.id, definitionId, value, {
-        baseVersion: activePhase.version,
+        baseVersion,
       });
     } catch (error) {
       if (error instanceof PhaseVersionConflictError) {
@@ -746,8 +794,8 @@ export function DetailsSection({
                   ? activeResolvedDetailValues.get(def.id)
                   : undefined
               }
-              onUpsertOverride={(definitionId, value) => {
-                void handleUpsertOverride(definitionId, value);
+              onUpsertOverride={(definitionId, value, leftShowing) => {
+                void handleUpsertOverride(definitionId, value, leftShowing);
               }}
               onDeleteOverride={(definitionId) => {
                 void handleDeleteOverride(definitionId);
