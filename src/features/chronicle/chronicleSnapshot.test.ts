@@ -1141,6 +1141,126 @@ describe("pickSnapshotCharacters", () => {
 });
 
 describe("assembleChronicleSnapshotText", () => {
+  it.each([
+    {
+      lang: "ja",
+      main: "これまでの主な出来事:",
+      sameTime: "同じ頃の出来事:",
+      intro: "今の場面と同じ頃に進んでいる。前後は決められない。",
+      sameDay: "同日",
+      unrevealed: "（読者にはまだ明かされていない）",
+      guidance:
+        "まだ明かされていない出来事は、本文で、読者が知っていることとして書かない。",
+    },
+    {
+      lang: "en",
+      main: "Main events so far:",
+      sameTime: "Events around the same time:",
+      intro:
+        "These run around the same time as the current scene; their order cannot be determined.",
+      sameDay: "same day",
+      unrevealed: " (not yet revealed to readers)",
+      guidance:
+        "Do not write events not yet revealed to readers as if readers already knew them.",
+    },
+  ])(
+    "splits the same eight selected events and trims concurrent rows first ($lang)",
+    ({ lang, main, sameTime, intro, sameDay, unrevealed, guidance }) => {
+      const events = [
+        mkEvent({
+          id: "Concurrent",
+          startTime: 20,
+          ordinal: "a2",
+          revealSceneId: "s2",
+        }),
+        mkEvent({ id: "Current", startTime: 20, ordinal: "a1" }),
+        mkEvent({ id: "Future", startTime: 21 }),
+        mkEvent({ id: "Undated" }),
+        ...Array.from({ length: 8 }, (_, i) =>
+          mkEvent({ id: `Past${i + 1}`, startTime: 19 - i }),
+        ),
+      ];
+      const readingOrder = new Map([
+        ["s1", 0],
+        ["s2", 1],
+      ]);
+      const args = {
+        sceneId: "s1",
+        events,
+        participants: [],
+        relations: [],
+        sceneEvents: events.map(({ id }) => ({
+          eventId: id,
+          sceneId: id === "Concurrent" || id.startsWith("Past") ? "s2" : "s1",
+        })),
+        calendar: CAL,
+        readingOrder,
+        codexNames: new Map<string, string>(),
+        nodes: [
+          {
+            id: "s1",
+            chronicleStartTime: 20,
+            chronicleStartMinute: null,
+            chronicleStartGranularity: "day",
+            chroniclePrecision: "exact",
+          },
+        ],
+        revealSceneView: {
+          nodes: [
+            { id: "s1", title: "First" },
+            { id: "s2", title: "Second" },
+          ],
+          currentSceneId: "s1",
+          readingOrder,
+        },
+        lang,
+      };
+      const full = assembleChronicleSnapshotText(args) ?? "";
+      expect(full.match(/^- (\w+)/gm)).toEqual([
+        "- Current",
+        "- Past1",
+        "- Past2",
+        "- Past3",
+        "- Past4",
+        "- Past5",
+        "- Past6",
+        "- Concurrent",
+      ]);
+      expect(full).toContain(`${main}\n- Current（${sameDay}）\n`);
+      expect(
+        full.endsWith(`${sameTime}\n${intro}\n- Concurrent${unrevealed}`),
+      ).toBe(true);
+      expect(full.startsWith(`${guidance}\n`)).toBe(true);
+
+      const withoutConcurrent = assembleChronicleSnapshotText({
+        ...args,
+        events: events.filter((e) => e.id !== "Concurrent"),
+      });
+      expect(withoutConcurrent).toContain(main);
+      expect(withoutConcurrent).not.toContain(sameTime);
+      expect(withoutConcurrent).not.toContain(intro);
+
+      const sceneCodexIds = Array.from({ length: 10 }, (_, i) => `c${i}`);
+      const trimmed =
+        assembleChronicleSnapshotText({
+          ...args,
+          events: events.map((e) => ({
+            ...e,
+            title: e.title + "長".repeat(40),
+          })),
+          sceneCodexIds,
+          codexNames: new Map(sceneCodexIds.map((id) => [id, "名".repeat(24)])),
+        }) ?? "";
+      expect(countTokens(trimmed)).toBeLessThanOrEqual(600);
+      expect(trimmed).toContain("- Current");
+      expect(trimmed).toContain("- Past5");
+      expect(trimmed).not.toContain("Concurrent");
+      expect(trimmed).not.toContain(sameTime);
+      expect(trimmed).not.toContain(intro);
+      expect(trimmed).not.toContain(guidance);
+    },
+  );
+
   it("stamp 済シーンで本文テキストを返す", () => {
     const text = assembleChronicleSnapshotText({
       sceneId: "s1",
@@ -1201,20 +1321,53 @@ describe("assembleChronicleSnapshotText", () => {
     expect(after).toContain("毒殺");
   });
 
-  it("events 空・全 none で出力が空なら undefined", () => {
-    const text = assembleChronicleSnapshotText({
-      sceneId: "s1",
-      events: [],
-      participants: [],
-      relations: [],
-      sceneEvents: [],
-      calendar: null,
-      readingOrder: new Map(),
-      codexNames: new Map(),
-      lang: "ja",
-    });
-    expect(text).toBeUndefined();
-  });
+  it.each([
+    ["ja", "作中時刻: 未確定", "（日付は不確実）", "（近傍シーンから推定）"],
+    [
+      "en",
+      "Story time: not determined",
+      " (date uncertain)",
+      " (estimated from a nearby scene)",
+    ],
+  ])(
+    "renders undetermined time only alongside other rows and preserves time annotations (%s)",
+    (lang, undetermined, uncertain, estimated) => {
+      const args = {
+        sceneId: "s1",
+        events: [],
+        participants: [],
+        relations: [],
+        sceneEvents: [],
+        calendar: CAL,
+        readingOrder: new Map(),
+        codexNames: new Map(),
+        lang,
+      };
+      expect(assembleChronicleSnapshotText(args)).toBeUndefined();
+      const event = mkEvent({
+        id: "Background",
+        startTime: 1,
+        precision: "unknown",
+      });
+      const withoutAnchor = assembleChronicleSnapshotText({
+        ...args,
+        events: [event],
+      });
+      expect(withoutAnchor?.split("\n")[0]).toBe(undetermined);
+      expect(withoutAnchor).toContain("- Background");
+      const borrowed = assembleChronicleSnapshotText({
+        ...args,
+        events: [event],
+        sceneEvents: [{ sceneId: "s0", eventId: event.id }],
+        readingOrder: new Map([
+          ["s0", 0],
+          ["s1", 1],
+        ]),
+      });
+      expect(borrowed?.split("\n")[0]).toContain(estimated);
+      expect(borrowed?.split("\n")[0]).toContain(uncertain);
+    },
+  );
 
   it("scene-own: 場面の日付で source=scene の時刻行(formattedDate)を出す", () => {
     const nodes = [

@@ -1264,7 +1264,7 @@ describe("get_chronicle_state", () => {
     ...over,
   });
 
-  it("keeps only unstamped background in both outputs when all events lack dates", async () => {
+  it("keeps only unstamped background events in both outputs when all events lack dates", async () => {
     const events = ["a", "b", "c", "d", "linked"].map((id) =>
       event(id, { primaryCodexId: "hero" }),
     );
@@ -1282,7 +1282,7 @@ describe("get_chronicle_state", () => {
       lang: "en",
     };
     expect(assembleChronicleSnapshotText(args)).toBe(
-      "Off-page background:\n- title-d (date uncertain)\n- title-c (date uncertain)\n- title-b (date uncertain)",
+      "Story time: not determined\nOff-page background:\n- title-d (date uncertain)\n- title-c (date uncertain)\n- title-b (date uncertain)",
     );
     const result = await makeCtx({
       events,
