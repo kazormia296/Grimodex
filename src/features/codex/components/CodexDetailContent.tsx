@@ -1021,9 +1021,10 @@ export function CodexDetailContent({
     const local = new Set<keyof typeof texts>();
     for (const field of ["summary", "content", "notes"] as const) {
       if (field === "content" && bodyWriteBlockedRef.current) continue;
+      // `restored` は照合の印で、打った文の判定には使わない。
       if (
-        texts[field] !== draftBase.saved[field] &&
-        (draftBase.edited.has(field) || draftBase.restored.has(field))
+        draftBase.edited.has(field) &&
+        texts[field] !== draftBase.saved[field]
       ) {
         local.add(field);
         draftBase.restored.delete(field);
@@ -1080,6 +1081,8 @@ export function CodexDetailContent({
         cancelSummarySave();
       }
       if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
+      // 待つ間に打った欄が未保存なら、書いた欄の保存が消した印を付け直す。
+      if (hasUnsavedDraftRef.current()) markDirty();
       await keepMineInStandaloneEditor(documentKey);
       return;
     }
