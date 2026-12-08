@@ -852,7 +852,7 @@ export function useEditorPaneSave({
     }
 
     let persistedBinding = snapshot.binding;
-    // 項目・断片・出来事は、版と本文を同じ 1 回の読みから取る（一覧は絞り込みで入れ替わる）。
+    // 項目・段階・断片・出来事は、版と本文を同じ 1 回の読みから取る（一覧は絞り込みで入れ替わる）。
     let storedRow: { content: string | null } | undefined;
     if (
       snapshot.binding.kind === "codex" &&
@@ -871,15 +871,18 @@ export function useEditorPaneSave({
       storedRow = row;
     } else if (snapshot.binding.kind === "codex") {
       const binding = snapshot.binding;
-      const version = usePhaseStore
+      // 取り消しの記録は店の行から作るので、店を読み直してからその行を使う。
+      await usePhaseStore.getState().loadPhasesForEntry(binding.id);
+      const row = usePhaseStore
         .getState()
         .phasesByEntry[
           binding.id
-        ]?.find((phase) => phase.id === binding.phaseId)?.version;
-      if (version === undefined) {
+        ]?.find((phase) => phase.id === binding.phaseId);
+      if (!row) {
         throw new Error(`Codex document '${binding.id}' no longer exists`);
       }
-      persistedBinding = { ...binding, loadedVersion: version };
+      persistedBinding = { ...binding, loadedVersion: row.version ?? 0 };
+      storedRow = { content: row.contentOverride };
     } else if (snapshot.binding.kind === "snippet") {
       // 詳細欄の帯の選択もここへ届く。
       const row = await getSnippet(getCurrentProjectId(), snapshot.binding.id);
