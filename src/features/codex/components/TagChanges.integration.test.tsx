@@ -431,25 +431,18 @@ it("codex: 「自分の変更を残す」は、保存待ちに残った古いタ
       name: i18next.t("externalWrite.keepMine"),
     }),
   );
-  // 「保持」は要約・本文・メモの保存も予約する。書き切ってから終える（残すと
-  // 退避の下書きになり、後の試験の欄に戻る）。
+  // 何も打っていないので、「保持」は何も書かない。帯が閉じるまで待つ。
   await waitFor(
     () =>
       expect(
-        codexUpdates().flatMap(
-          ({ payload }) =>
-            (payload.canonicalPayload as unknown as { fields: string[] })
-              .fields,
-        ),
-      ).toEqual(expect.arrayContaining(["summary", "content", "notes"])),
-    { timeout: 5000 },
+        screen.queryByRole("button", {
+          name: i18next.t("externalWrite.keepMine"),
+        }),
+      ).toBeNull(),
+    { timeout: 3000 },
   );
   await awaitPendingEditorWrites();
-  expect(
-    codexUpdates()
-      .slice(before)
-      .filter(({ payload }) => payload.tagsCache !== undefined),
-  ).toEqual([]);
+  expect(codexUpdates().slice(before)).toEqual([]);
   expect(tagState("codex").cache).toEqual(["A", "B"]);
 });
 

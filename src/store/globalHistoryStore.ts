@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import i18next from "i18next";
+import { toast } from "sonner";
 import { isVersionConflictError } from "@/lib/versionConflict";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
@@ -6,7 +8,11 @@ import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
-import { hasIpcErrorCode, isUnknownIpcOutcomeError } from "@/lib/ipcOutcome";
+import {
+  CODEX_HISTORY_CONTENT_ADDED,
+  hasIpcErrorCode,
+  isUnknownIpcOutcomeError,
+} from "@/lib/ipcOutcome";
 import { isChatNavigationBlocked } from "@/lib/chatNavigationGuard";
 
 type AsyncFn = () => Promise<void>;
@@ -335,13 +341,17 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     const cmd = past[past.length - 1];
     set({ isReplaying: true });
     let versionConflict = false;
+    let contentAdded = false;
     let keepEntry = false;
     let droppedByConflict = false;
     let noticeHandled = false;
     try {
       await runTrackedHistoryReplay(cmd.undo);
     } catch (err) {
-      if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
+      if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
+        contentAdded = true;
+        toast.error(i18next.t("codex.history.createUndoContentAdded"));
+      } else if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
         // Native rolled the whole replay back (SRD/1 HK3). Checked before the
         // version-conflict wording; the entry keeps its requestId for a retry.
         keepEntry = true;
@@ -367,14 +377,14 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         if (keepEntry) {
           return { ...state, isReplaying: false };
         }
-        if (versionConflict) {
-          if (cmd.retainOnVersionConflict) {
+        if (versionConflict || contentAdded) {
+          if (versionConflict && cmd.retainOnVersionConflict) {
             // 残る段でも、再生中に外の書込みが先に除いていれば無くなっている。
             droppedByConflict = !state.past.includes(cmd);
             return { ...state, isReplaying: false };
           }
           // 再生中に外の書込みが先に除いた場合も、この段は無くなる。
-          droppedByConflict = true;
+          droppedByConflict = versionConflict;
           const newPast = removeCommandByIdentity(state.past, cmd, true);
           if (newPast === null) {
             return {
@@ -423,6 +433,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     const cmd = future[0];
     set({ isReplaying: true });
     let versionConflict = false;
+    let contentAdded = false;
     let keepEntry = false;
     let droppedByConflict = false;
     let noticeHandled = false;
@@ -430,7 +441,10 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     try {
       await runTrackedHistoryReplay(cmd.redo);
     } catch (err) {
-      if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
+      if (hasIpcErrorCode(err, CODEX_HISTORY_CONTENT_ADDED)) {
+        contentAdded = true;
+        toast.error(i18next.t("codex.history.deleteRedoContentAdded"));
+      } else if (hasIpcErrorCode(err, "NEX_EXISTENCE_SYNC_FAILED")) {
         // Native rolled the whole replay back (SRD/1 HK3). Checked before the
         // version-conflict wording; the entry keeps its requestId for a retry.
         keepEntry = true;
@@ -457,12 +471,12 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         if (keepEntry) {
           return { ...state, isReplaying: false };
         }
-        if (versionConflict) {
-          if (cmd.retainOnVersionConflict) {
+        if (versionConflict || contentAdded) {
+          if (versionConflict && cmd.retainOnVersionConflict) {
             droppedByConflict = !state.future.includes(cmd);
             return { ...state, isReplaying: false };
           }
-          droppedByConflict = true;
+          droppedByConflict = versionConflict;
           const newFuture = removeCommandByIdentity(state.future, cmd, false);
           if (newFuture === null) {
             return {
