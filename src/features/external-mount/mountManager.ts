@@ -60,6 +60,11 @@ import {
 import type { ExternalRoot, FileEvent, ScanResult, ScannedFile } from "./types";
 import { EXTERNAL_ROOTS_KEY } from "./types";
 import { cancelWriteBack, hasPendingWriteBack } from "./writeBack";
+import {
+  forgetDiskContents,
+  isKnownDiskContent,
+  rememberDiskContent,
+} from "./diskContentBaseline";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { scheduleBodyMentionScan } from "@/features/editor/persistSceneBody";
 import { publishExternalDocumentReload } from "@/lib/externalDocumentReloadRegistry";
@@ -681,6 +686,7 @@ async function doInitializeExternalMounts(
   const { projectId } = scope;
   const isCurrent = () => isInitializationMutationScopeCurrent(scope);
   const previous = scope.previousRoots;
+  forgetDiskContents();
   for (const root of previous) {
     assertMountAuthorityCurrent(isCurrent);
     try {
@@ -1150,6 +1156,7 @@ async function reconcileRoot(
       }
       await syncFileCache(
         existing.id,
+        uri,
         file,
         projectId,
         isCurrent,
@@ -1309,7 +1316,7 @@ async function upsertSceneFromFile(
       });
       assertMountAuthorityCurrent(isCurrent);
     }
-    await syncFileCache(existing.id, file, projectId, isCurrent);
+    await syncFileCache(existing.id, uri, file, projectId, isCurrent);
     return;
   }
 
@@ -1339,26 +1346,130 @@ async function upsertSceneFromFile(
       },
     },
   );
+  rememberDiskContent(node.id, uri, file.content);
   assertMountAuthorityCurrent(isCurrent);
   scheduleSceneIndex(node.id);
 }
 
+/** アプリに保存していない（または書き戻していない）入力がある。 */
+function hasLocalSceneDraft(nodeId: string): boolean {
+  const documentKey: DocumentKey = {
+    kind: "tree",
+    id: nodeId,
+    storage: "file",
+  };
+  return (
+    useEditorSessionStore.getState().isDocumentDirty(documentKey) ||
+    hasPendingOrFailedAutoSaveForDocument(documentKey) ||
+    hasRetainedRecoveryDraftForDocument(documentKey) ||
+    hasPendingWriteBack(nodeId)
+  );
+}
+
+/**
+ * ディスクの Markdown が DB の本文と同じか。DB の本文を Markdown に往復させた
+ * 形でも比べる（末尾の空の段落などは往復で落ちる）。
+ */
+function isSameBody(persisted: string, markdown: string): boolean {
+  const normalized = (md: string) =>
+    normalizePmJsonForComparison(JSON.stringify(markdownToPmJson(md)));
+  const incoming = normalized(markdown);
+  if (normalizePmJsonForComparison(persisted) === incoming) return true;
+  try {
+    return normalized(pmJsonToMarkdown(persisted)) === incoming;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 排他を取り、未保存が無ければ取り込む（未保存があれば false）。load は排他の中で
+ * 呼び、null なら何も書かない。
+ */
+function importUnlessLocalDraft(
+  target: { nodeId: string; rootId: string; relPath: string },
+  load: () => Promise<{ content: string; mtime: string } | null>,
+  projectId: string,
+  isCurrent: MountAuthorityGuard,
+  workspaceOpenRevision?: number,
+): Promise<boolean> {
+  const { nodeId, rootId, relPath } = target;
+  return runExclusiveDocumentMutation(
+    { kind: "tree", id: nodeId, storage: "file" },
+    async ({ markAuthoritativeMutation }) => {
+      assertMountAuthorityCurrent(isCurrent);
+      // A local save may have been issued just before the lease and be waiting
+      // in either the document coordinator or lower per-scene DB chain. Wait
+      // for both, then re-check. Its file-backed OUT draft is the durable
+      // signal that automatic IN must yield to a conflict.
+      await awaitPendingSceneContentWrite(nodeId);
+      assertMountAuthorityCurrent(isCurrent);
+      if (hasLocalSceneDraft(nodeId)) return false;
+      const incoming = await load();
+      assertMountAuthorityCurrent(isCurrent);
+      if (incoming) {
+        await applyExternalContent(
+          nodeId,
+          rootId,
+          relPath,
+          incoming.content,
+          incoming.mtime,
+          projectId,
+          isCurrent,
+          workspaceOpenRevision,
+          markAuthoritativeMutation,
+        );
+      }
+      return true;
+    },
+    // 書いた時は applyExternalContent が markAuthoritativeMutation を呼ぶ。
+    { didMutate: () => false },
+  );
+}
+
 async function syncFileCache(
   nodeId: string,
+  uri: string,
   file: ScannedFile,
   projectId: string,
   isCurrent: MountAuthorityGuard = () => true,
   knownPersistedContent?: string,
 ): Promise<void> {
-  const pmJson = JSON.stringify(markdownToPmJson(file.content));
-  const charCount = countSceneBodyCharsFromJson(pmJson);
+  // 前に取り込んだか書いた内容のままなら、DB には何も書かない。
+  if (isKnownDiskContent(nodeId, uri, file.content)) return;
   assertMountAuthorityCurrent(isCurrent);
   const persistedContent =
     knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
-  const bodyChanged =
-    normalizePmJsonForComparison(persistedContent) !==
-    normalizePmJsonForComparison(pmJson);
+  let content = file.content;
+  let bodyChanged = !isSameBody(persistedContent, content);
+  const parsed = parseSourceUri(uri);
+  if (bodyChanged && parsed) {
+    const { rootId, relPath } = parsed;
+    // 未保存の無い場面は、取り込んで開いている画面に再読込を知らせる。
+    const imported =
+      !hasLocalSceneDraft(nodeId) &&
+      canScheduleQuiescenceMutation() &&
+      (await importUnlessLocalDraft(
+        { nodeId, rootId, relPath },
+        async () => {
+          const latest = await mountApi.readExternalFile(rootId, relPath);
+          if (isKnownDiskContent(nodeId, uri, latest)) return null;
+          const mtime = await mountApi.getExternalFileMtime(rootId, relPath);
+          return { content: latest, mtime };
+        },
+        projectId,
+        isCurrent,
+      ));
+    if (imported) return;
+    // 走査の読みは古いことがある（その後の書き戻し）。読み直して判定する。
+    content = await mountApi.readExternalFile(rootId, relPath);
+    assertMountAuthorityCurrent(isCurrent);
+    if (isKnownDiskContent(nodeId, uri, content)) return;
+    bodyChanged = !isSameBody(persistedContent, content);
+  }
+  const pmJson = JSON.stringify(markdownToPmJson(content));
+  const charCount = countSceneBodyCharsFromJson(pmJson);
   if (bodyChanged) {
     await saveSceneContent(nodeId, {
       content: pmJson,
@@ -1386,6 +1497,7 @@ async function syncFileCache(
     await rebaselineScenesAtTail(projectId, [nodeId]);
     assertMountAuthorityCurrent(isCurrent);
   }
+  rememberDiskContent(nodeId, uri, content);
   scheduleSceneIndex(nodeId);
 }
 
@@ -1685,11 +1797,6 @@ async function handleFileChanged(
   assertMountAuthorityCurrent(isCurrent);
   const fileMtime = await mountApi.getExternalFileMtime(root.id, relPath);
   assertMountAuthorityCurrent(isCurrent);
-  const documentKey: DocumentKey = {
-    kind: "tree",
-    id: node.id,
-    storage: "file",
-  };
   const conflict = {
     sceneId: node.id,
     rootId: root.id,
@@ -1697,17 +1804,12 @@ async function handleFileChanged(
     incomingContent: content,
     incomingMtime: fileMtime,
   };
-  const hasLocalDraft = () =>
-    useEditorSessionStore.getState().isDocumentDirty(documentKey) ||
-    hasPendingOrFailedAutoSaveForDocument(documentKey) ||
-    hasRetainedRecoveryDraftForDocument(documentKey) ||
-    hasPendingWriteBack(node.id);
 
   // Fast-path obvious conflicts before acquiring the exact-document lease.
   // A destructive global lifecycle is already draining this authority, so a
   // watcher callback must not start a new import behind it.
   if (
-    hasLocalDraft() ||
+    hasLocalSceneDraft(node.id) ||
     !canScheduleQuiescenceMutation({
       preexistingDraft: isQuiescenceMutationPermitted(),
     })
@@ -1717,31 +1819,12 @@ async function handleFileChanged(
     return;
   }
 
-  const applied = await runExclusiveDocumentMutation(
-    documentKey,
-    async ({ markAuthoritativeMutation }) => {
-      assertMountAuthorityCurrent(isCurrent);
-      // A local save may have been issued just before the lease and be waiting
-      // in either the document coordinator or lower per-scene DB chain. Wait
-      // for both, then re-check. Its file-backed OUT draft is the durable
-      // signal that automatic IN must yield to a conflict.
-      await awaitPendingSceneContentWrite(node.id);
-      assertMountAuthorityCurrent(isCurrent);
-      if (hasLocalDraft()) return false;
-      await applyExternalContent(
-        node.id,
-        root.id,
-        relPath,
-        content,
-        fileMtime,
-        projectId,
-        isCurrent,
-        workspaceOpenRevision,
-        markAuthoritativeMutation,
-      );
-      return true;
-    },
-    { didMutate: Boolean },
+  const applied = await importUnlessLocalDraft(
+    { nodeId: node.id, rootId: root.id, relPath },
+    async () => ({ content, mtime: fileMtime }),
+    projectId,
+    isCurrent,
+    workspaceOpenRevision,
   );
   assertMountAuthorityCurrent(isCurrent);
   if (!applied) {
@@ -1780,6 +1863,7 @@ async function applyExternalContent(
   // timelapse, tree, mention, or chat side effect. Mounted editors subscribe
   // to this exact file-backed document nonce and will reload the canonical DB
   // body even when a later side effect rejects.
+  rememberDiskContent(nodeId, buildSourceUri(_rootId, relPath), markdown);
   onContentReplaced?.();
   publishExternalDocumentReload(
     encodeDocumentKey({
