@@ -356,4 +356,117 @@ describe("prose body renderer authority through the real Native addon", () => {
     }
     expect(committed[0][0].stageId).not.toBe(committed[1][0].stageId);
   });
+
+  it("commits the scene body and acceptance together and refuses a second apply", async () => {
+    const rig = await startMain();
+    const { seeded, scene, readRows } = rig;
+    const { base, grant } = await prepareProposal(
+      rig,
+      "atomic-apply-execution",
+    );
+    const { stagingId } = ok<{ stagingId: string }>(
+      await rig.route("agent_propose_scene_body", {
+        payload: { ...base, agentAuthorityCapability: grant.capability },
+      }),
+    );
+    const readSceneAndStage = () =>
+      readRows<{
+        content: string;
+        version: number;
+        status: string;
+      }>(
+        `SELECT n.content, n.version, p.status,
+              n.updated_at AS body_updated_at, p.updated_at AS stage_updated_at
+         FROM tree_nodes n JOIN prose_staging p ON p.scene_id = n.id
+        WHERE n.project_id = ? AND n.id = ? AND p.id = ?`,
+        [seeded.projectId, scene.id, stagingId],
+      );
+    const readEvents = () =>
+      readRows(
+        "SELECT event_uid, op_type FROM change_events WHERE project_id = ? ORDER BY sequence",
+        [seeded.projectId],
+      );
+    const readWrites = () =>
+      readRows<{ feed: number; receipts: number }>(
+        `SELECT (SELECT count(*) FROM narrative_change_transactions WHERE project_id = ?) AS feed,
+              (SELECT count(*) FROM idempotency_requests WHERE project_id = ?) AS receipts`,
+        [seeded.projectId, seeded.projectId],
+      );
+    const [before] = await readSceneAndStage();
+    expect(before.status).toBe("proposed");
+    const eventsBefore = await readEvents();
+    const [writesBefore] = await readWrites();
+    const text = base.proposedContent;
+    const contentJson = JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+    expect(before.content).not.toBe(contentJson);
+    const body = {
+      projectId: seeded.projectId,
+      sceneId: scene.id,
+      requestId: "atomic-apply-request",
+      eventUid: "atomic-apply-event",
+      sessionId: base.sessionId,
+      origin: "ai-apply",
+      baseVersion: before.version,
+      updatedAt: new Date().toISOString(),
+      contentJson,
+      charCount: text.length,
+      docContentSize: text.length + 2,
+      unplacedBeatsDoc: "[]",
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      authorshipSpans: [],
+      foreshadowSetups: [],
+      foreshadowPayoffs: [],
+      foreshadowBaseVersions: {},
+      annotationAnchors: [],
+      beatMentions: [],
+      beatPovOverrides: [],
+      includeSidecars: true,
+    };
+    const command = "agent_apply_prose_stage";
+    const saved = ok<{ contentVersion: number }>(
+      await rig.route(command, { payload: { stagingId, body } }),
+    );
+    expect(saved).toMatchObject({
+      contentVersion: before.version + 1,
+      dbTransactionCount: 1,
+    });
+    const applied = await readSceneAndStage();
+    expect(applied).toMatchObject([
+      {
+        content: contentJson,
+        version: saved.contentVersion,
+        status: "accepted",
+      },
+    ]);
+    const events = [
+      ...eventsBefore,
+      { event_uid: body.eventUid, op_type: "scene-body.save" },
+      { event_uid: `${body.eventUid}:prose.accept`, op_type: "prose.accept" },
+    ];
+    expect(await readEvents()).toEqual(events);
+    const writes = [
+      { feed: writesBefore.feed + 1, receipts: writesBefore.receipts + 1 },
+    ];
+    expect(await readWrites()).toEqual(writes);
+
+    const rejected = await rig.route(command, {
+      payload: {
+        stagingId,
+        body: {
+          ...body,
+          baseVersion: saved.contentVersion,
+          requestId: "second-apply-request",
+          eventUid: "second-apply-event",
+        },
+      },
+    });
+    expect(fail(rejected)).toContain("staging entry is not in proposed status");
+    expect(await readSceneAndStage()).toEqual(applied);
+    expect(await readEvents()).toEqual(events);
+    expect(await readWrites()).toEqual(writes);
+  });
 });

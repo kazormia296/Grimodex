@@ -5392,6 +5392,128 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(calls).toHaveLength(1);
   });
 
+  describe("agent_apply_prose_stage", () => {
+    const command = "agent_apply_prose_stage";
+    const body = {
+      sceneId: "s1",
+      projectId: "p1",
+      requestId: "apply-request-1",
+      sessionId: "scene-session-1",
+      eventUid: "apply-event-1",
+      origin: "ai-apply",
+      includeSidecars: true,
+      updatedAt: "2026-07-28T00:00:00.000Z",
+      baseVersion: 0,
+      contentJson: '{"type":"doc"}',
+      charCount: 0,
+      docContentSize: 0,
+      unplacedBeatsDoc: "[]",
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      authorshipSpans: [],
+      foreshadowSetups: [],
+      foreshadowPayoffs: [],
+      foreshadowBaseVersions: {},
+      annotationAnchors: [],
+      beatMentions: [],
+      beatPovOverrides: [],
+      timelapseDocStepCoverage: {
+        eventUid: "doc-step-1",
+        sessionId: "scene-session-1",
+        contentDigest: `sha256:${"a".repeat(64)}`,
+      },
+    };
+    const payload = { stagingId: "stage-1", body };
+
+    it("passes the validated payload and parses the scene body bundle result", async () => {
+      const result = {
+        placedBeatPreview: null,
+        unplacedBeatPreview: null,
+        contentVersion: 1,
+        contentUpdatedAt: body.updatedAt,
+        dbTransactionCount: 1,
+        foreshadowRows: [],
+      };
+      const agentApplyProseStage = vi.fn(async () => JSON.stringify(result));
+      const backend = { ...fakeBackend().backend, agentApplyProseStage };
+      const env = await dispatchInvoke(
+        command,
+        { payload },
+        {
+          backend,
+          shell: noShell,
+        },
+      );
+      expect(env).toEqual({ ok: true, value: result });
+      expect(agentApplyProseStage).toHaveBeenCalledExactlyOnceWith(payload);
+    });
+
+    it.each([
+      ["payload", []],
+      ["stagingId", { ...payload, stagingId: undefined }],
+      ["stagingId", { ...payload, stagingId: 42 }],
+      ["stagingId", { ...payload, stagingId: " \t" }],
+      ["body", { ...payload, body: [] }],
+      [
+        "authorshipSpans",
+        { ...payload, body: { ...body, authorshipSpans: {} } },
+      ],
+      [
+        "baseVersion",
+        { ...payload, body: { ...body, baseVersion: undefined } },
+      ],
+      ["baseVersion", { ...payload, body: { ...body, baseVersion: -1 } }],
+      ["origin", { ...payload, body: { ...body, origin: "human" } }],
+      [
+        "timelapseDocStepCoverage",
+        {
+          ...payload,
+          body: { ...body, timelapseSteps: [{ stepType: "replace" }] },
+        },
+      ],
+    ])("rejects invalid %s before Native", async (key, invalidPayload) => {
+      const agentApplyProseStage = vi.fn();
+      const backend = { ...fakeBackend().backend, agentApplyProseStage };
+      const env = await dispatchInvoke(
+        command,
+        { payload: invalidPayload },
+        {
+          backend,
+          shell: noShell,
+        },
+      );
+      expect(env).toMatchObject({
+        ok: false,
+        error: expect.stringContaining(`\`${key}\``),
+      });
+      expect(agentApplyProseStage).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { backend: null, detail: command },
+      {
+        backend: fakeBackend().backend,
+        detail: "native method agentApplyProseStage",
+      },
+    ])(
+      "reports backend unavailable for $detail",
+      async ({ backend, detail }) => {
+        const env = await dispatchInvoke(
+          command,
+          { payload },
+          {
+            backend,
+            shell: noShell,
+          },
+        );
+        expect(env).toMatchObject({
+          ok: false,
+          error: `${IPC_BACKEND_UNAVAILABLE_MARKER} ${detail}`,
+        });
+      },
+    );
+  });
+
   it("save_scene_body_bundle: caller identity 欠落は native 前に拒否する", async () => {
     const { backend, calls } = fakeBackend();
     const env = await dispatchInvoke(
@@ -7662,6 +7784,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "abort_post_effect_run",
       "activate_license",
       "agent_accept_prose_stage",
+      "agent_apply_prose_stage",
       "agent_apply_undo_journal",
       "agent_chronicle_bulk_mutate",
       "agent_codex_create",
