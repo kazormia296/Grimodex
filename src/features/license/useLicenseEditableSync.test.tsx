@@ -413,7 +413,11 @@ describe("useLicenseEditableSync lifecycle barrier", () => {
     expect(source).toMatch(
       /const loadedMountedEditor = inputProjectionReady \? mountedEditor : null/,
     );
-    expect(source).toMatch(/setGlobalEditor\(loadedMountedEditor\)/);
+    // 左右どちらの区画も、読み込み済みで書けるエディタだけを登録する。
+    expect(source).toMatch(
+      /const writableMountedEditor = editorWritable \? loadedMountedEditor : null/,
+    );
+    expect(source).toMatch(/register\(writableMountedEditor\)/);
     expect(source).toMatch(
       /getEditor: \(\) =>[\s\S]{0,160}?editorWritableRef\.current[\s\S]{0,100}?inputProjectionReadyRef\.current[\s\S]{0,80}?editorRef\.current/,
     );
