@@ -147,6 +147,7 @@ const h = Object.assign(paneMockState, {
   afterWrite: null as null | ((id: string) => void),
   rows: new Map<string, Row>(),
   phase: null as null | Row,
+  phaseB: null as null | Row,
   /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
   holdArrival: null as null | Promise<void>,
   /** 本文を運ぶ保存を失敗させる。 */
@@ -201,9 +202,12 @@ function installBridge() {
         }
         if (h.phase && /from "codex_entry_phases"/.test(sql)) {
           if (h.phaseReadGate) await h.phaseReadGate;
+          const phases = [h.phase, h.phaseB].filter((row) => row !== null);
           return {
             ok: true,
-            value: { rows: [columnsOf(codexEntryPhases, h.phase)] },
+            value: {
+              rows: phases.map((row) => columnsOf(codexEntryPhases, row)),
+            },
           };
         }
         if (!/from "codex_entries"/.test(sql)) {
@@ -506,6 +510,7 @@ afterEach(async () => {
   useExternalWriteStore.setState({ conflicts: [] });
   useRenamePropagationStore.getState().close();
   h.phase = null;
+  h.phaseB = null;
   useTreeStore.setState({ activeSceneId: undefined });
   usePhaseStore.setState({ phasesByEntry: {} });
   useTabStore.setState({
@@ -906,5 +911,57 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
       { timeout: 8_000 },
     );
     expect(h.phase!.contextModeOverride).toBe("hidden");
+  }, 30_000);
+
+  it("段階は、保持の読込中に別の段階へ移っても、前の段階の値を表示しない", async () => {
+    const d = seed();
+    seedPhase(d.a);
+    h.phaseB = {
+      ...h.phase!,
+      id: "phase-2",
+      anchorNodeId: "scene-2",
+      summaryOverride: "b0",
+      contentOverride: pmDoc("phase-b."),
+    };
+    usePhaseStore.setState({
+      phasesByEntry: {
+        [d.a]: [h.phase, h.phaseB] as unknown as CodexEntryPhase[],
+      },
+      sceneTimeIndex: buildSceneTimeIndex(
+        ["scene-1", "scene-2"].map(
+          (id, index) =>
+            ({
+              id,
+              projectId: PROJECT_ID,
+              parentId: null,
+              nodeType: "scene",
+              sortOrder: `a${index}`,
+              storyTimeOrder: null,
+            }) as never,
+        ),
+      ),
+    });
+    const detail = await openDetail(d.a, "phase.");
+    const key: DocumentKey = { kind: "codex", id: d.a, phaseId: "phase-1" };
+    await conflict(d.a, key);
+    let release!: () => void;
+    h.phaseReadGate = new Promise<void>((resolve) => (release = resolve));
+    await act(async () => {
+      fireEvent.click(
+        within(detail.container).getByTestId("external-edit-keep"),
+      );
+    });
+    await act(async () => {
+      useTreeStore.setState({ activeSceneId: "scene-2" });
+    });
+    await waitFor(() => expect(detail.getByDisplayValue("b0")).toBeDefined(), {
+      timeout: 8_000,
+    });
+    h.phaseReadGate = null;
+    await act(async () => release());
+    await waitFor(() => expect(banners()).toBe(0), { timeout: 8_000 });
+    await sleep(200);
+    expect(detail.queryByDisplayValue("s0")).toBeNull();
+    expect(detail.getByDisplayValue("b0")).toBeDefined();
   }, 30_000);
 });

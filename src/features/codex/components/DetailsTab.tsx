@@ -225,6 +225,9 @@ export function DetailsTab({
   const activePhaseId = isActivePhaseContentMode
     ? (activePhase?.id ?? null)
     : null;
+  /** 今表示している phase。保存先を読む間に切り替わるので、読んだ後はこれを見る。 */
+  const shownPhaseIdRef = useRef(activePhaseId);
+  shownPhaseIdRef.current = activePhaseId;
   const activePhaseDocumentKey = useMemo<DetailDraftSource | null>(
     () =>
       activePhaseId
@@ -761,7 +764,7 @@ export function DetailsTab({
       else draft.verify = false;
     }
     // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
-    if (activePhaseId === phaseSessionId) {
+    if (shownPhaseIdRef.current === phaseSessionId) {
       if (!pendingPhaseSummariesRef.current.has(phaseSessionId)) {
         setPhaseSummaryLocal(
           editState?.targetPhase?.id === phaseSessionId
@@ -799,7 +802,6 @@ export function DetailsTab({
       schedulePhaseContentSave();
     }
   }, [
-    activePhaseId,
     bodyWriteBlocked,
     cancelPhaseSummarySave,
     clearPhaseDirtyIfSettled,
