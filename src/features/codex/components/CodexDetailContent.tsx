@@ -426,7 +426,10 @@ export function CodexDetailContent({
               if (
                 queuedWritesRef.current === 0 &&
                 editGenerationRef.current === saveGeneration &&
-                Object.keys(pendingStructuralPatchRef.current).length === 0
+                Object.keys(pendingStructuralPatchRef.current).length === 0 &&
+                // ほかの欄が保存待ちの間は残す。消すと、外の知らせが帯でなく
+                // 自動の読み直しになって、その欄の文が消える。
+                !hasUnsavedDraftRef.current()
               ) {
                 useEditorSessionStore
                   .getState()
@@ -576,6 +579,8 @@ export function CodexDetailContent({
           );
         if (
           editedDuringReload() ||
+          // 利用者が選んでいない読み直しでは、保存待ちの文を捨てない。
+          (!isExplicitReload && hasUnsavedDraftRef.current()) ||
           (preserveName && latest.name !== savedNameRef.current) ||
           losesReading
         ) {
@@ -1059,11 +1064,14 @@ export function CodexDetailContent({
     }
     if (!local.has("notes")) cancelNotesSave();
 
-    // 一覧の行も読んだ行にする。別名の保存は、一覧の名前を基準に読みを整理する。
+    // 一覧と選択中の行も読んだ行にする。別名の保存は、その名前を基準に読みを整理する。
     useCodexStore.setState((state) => ({
       entries: state.entries.map((row) =>
         row.id === latest.id ? latest : row,
       ),
+      // 詳細欄は選択中の行を受ける。絞り込みで一覧に無い時は、これが基準になる。
+      selectedEntry:
+        state.selectedEntry?.id === latest.id ? latest : state.selectedEntry,
     }));
     // 未保存でない構造の欄は、読んだ行の値にする。以後の保存が古い一覧を送らない。
     const unsent = { ...pendingStructuralPatchRef.current };
@@ -1124,8 +1132,14 @@ export function CodexDetailContent({
         cancelSummarySave();
       }
       if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
-      // 待つ間に打った欄が未保存なら、書いた欄の保存が消した印を付け直す。
+      // 待つ間に打った欄が未保存なら、書いた欄の保存が消した印を付け直す。予約が
+      // 残っていなければ消す（直接の保存は、取り消す前の予約があるので消さない）。
       if (hasUnsavedDraftRef.current()) markDirty();
+      else if (Object.keys(pendingStructuralPatchRef.current).length === 0) {
+        useEditorSessionStore
+          .getState()
+          .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+      }
       await keepMineInStandaloneEditor(documentKey);
       return;
     }

@@ -13,6 +13,9 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
+use grimodex_core::undo_journal::{
+    codex_tag_links, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
+};
 
 // 実装本体は src-tauri/src/commands/agent_writes.rs から本クレートへ移動した
 // (Electron 移行 Phase 3 バッチ1 — napi Backend と Tauri コマンドで共用)。
@@ -40,6 +43,9 @@ use crate::{BatchStatement, Database};
 mod codex_history_feed;
 #[cfg(test)]
 mod codex_history_feed_tests;
+#[cfg(test)]
+#[path = "agent_writes/codex_tag_history_tests.rs"]
+mod codex_tag_history_tests;
 #[cfg(test)]
 mod creation_feed_tests;
 #[cfg(test)]
@@ -1163,6 +1169,10 @@ fn append_agent_forward_change_result_in_tx(
                 event.after_version = snapshot_version(&snapshot);
                 event.after_digest = Some(narrative_snapshot_digest(&snapshot)?);
             }
+            if row.entity_kind == "codex_entry" && event.mutation_kind == "create" {
+                let snapshot = collect_codex_entry_snapshot(conn, &row.entity_id)?;
+                event.after_digest = Some(narrative_snapshot_digest(&snapshot)?);
+            }
             vec![event]
         }
     };
@@ -2128,38 +2138,36 @@ fn replace_codex_tags_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
     entry_id: &str,
-    tags: &[String],
-) -> anyhow::Result<()> {
-    conn.execute(
-        "DELETE FROM codex_entry_tags WHERE entry_id = ?1",
-        rusqlite::params![entry_id],
-    )?;
-    let mut normalized = tags
-        .iter()
-        .map(|tag| tag.trim())
-        .filter(|tag| !tag.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    normalized.sort();
-    normalized.dedup();
-    for tag_name in &normalized {
-        let tag_id = conn
-            .query_row(
-                "SELECT id FROM codex_tags WHERE project_id = ?1 AND name = ?2",
-                rusqlite::params![project_id, tag_name],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    tags: Option<&[String]>,
+) -> anyhow::Result<Option<CodexTagLinks>> {
+    let before = if let Some(tags) = tags {
+        let before = codex_tag_links(conn, project_id, entry_id)?;
         conn.execute(
-            "INSERT OR IGNORE INTO codex_tags (id, project_id, name) VALUES (?1, ?2, ?3)",
-            rusqlite::params![tag_id, project_id, tag_name],
+            "DELETE FROM codex_entry_tags WHERE entry_id = ?1",
+            rusqlite::params![entry_id],
         )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO codex_entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
-            rusqlite::params![entry_id, tag_id],
-        )?;
-    }
+        for tag_name in normalize_tag_set(tags) {
+            let tag_id = conn
+                .query_row(
+                    "SELECT id FROM codex_tags WHERE project_id = ?1 AND name = ?2",
+                    rusqlite::params![project_id, tag_name],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            conn.execute(
+                "INSERT OR IGNORE INTO codex_tags (id, project_id, name) VALUES (?1, ?2, ?3)",
+                rusqlite::params![tag_id, project_id, tag_name],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO codex_entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
+                rusqlite::params![entry_id, tag_id],
+            )?;
+        }
+        Some(before)
+    } else {
+        None
+    };
     let mut statement = conn.prepare(
         "SELECT tag.name, tag.color
            FROM codex_entry_tags link
@@ -2179,7 +2187,7 @@ fn replace_codex_tags_in_tx(
         "UPDATE codex_entries SET tags_cache = ?1 WHERE id = ?2 AND project_id = ?3",
         rusqlite::params![serde_json::to_string(&cache)?, entry_id, project_id],
     )?;
-    Ok(())
+    Ok(before)
 }
 
 #[derive(Debug, Clone)]
@@ -2318,9 +2326,11 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             trace_id: input.trace_id,
         },
     )?;
-    if let Some(tags) = input.tags {
-        replace_codex_tags_in_tx(conn, input.project_id, input.entry_id, tags)?;
-    }
+    let before_tags = input
+        .tags
+        .map(|tags| replace_codex_tags_in_tx(conn, input.project_id, input.entry_id, Some(tags)))
+        .transpose()?
+        .flatten();
 
     let after_snapshot = collect_codex_entry_snapshot(conn, input.entry_id)?;
 
@@ -2329,6 +2339,13 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+        )?;
+        let after_json = with_codex_tag_delta(
+            conn,
+            input.project_id,
+            input.entry_id,
+            after_json,
+            before_tags,
         )?;
         insert_undo_journal_in_tx(
             conn,
@@ -2640,9 +2657,11 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
             },
         )?;
     }
-    if let Some(tags) = input.tags {
-        replace_codex_tags_in_tx(conn, input.project_id, input.entry_id, tags)?;
-    }
+    let before_tags = input
+        .tags
+        .map(|tags| replace_codex_tags_in_tx(conn, input.project_id, input.entry_id, Some(tags)))
+        .transpose()?
+        .flatten();
 
     let after_snapshot = collect_codex_entry_snapshot(conn, input.entry_id)?;
 
@@ -2651,6 +2670,13 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+        )?;
+        let after_json = with_codex_tag_delta(
+            conn,
+            input.project_id,
+            input.entry_id,
+            after_json,
+            before_tags,
         )?;
         insert_undo_journal_in_tx(
             conn,
@@ -2931,10 +2957,18 @@ fn restore_deleted_codex_entry_from_snapshot(
             tag.get("entryId").and_then(Value::as_str) == Some(entry_id),
             "Codex tag restore snapshot escaped its entry"
         );
+        let tag_id = tag["tagId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Codex tag restore snapshot has no tag id"))?;
         conn.execute(
-            "INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
-            rusqlite::params![entry_id, tag.get("tagId").and_then(Value::as_str)],
+            "INSERT INTO codex_entry_tags (entry_id, tag_id)
+             SELECT ?1, id FROM codex_tags WHERE id = ?2 AND project_id = ?3",
+            rusqlite::params![entry_id, tag_id, project_id],
         )?;
+    }
+    // 削除の時に関連が無かった項目は、控えだけのタグを写しのまま残す。
+    if !cascade.tags.is_empty() {
+        replace_codex_tags_in_tx(conn, project_id, entry_id, None)?;
     }
     let scope_events = if entry.get("type").and_then(Value::as_str) == Some("character") {
         crate::narrative_extraction::invalidate_character_references_with_events_in_tx(
@@ -3485,27 +3519,40 @@ fn ensure_codex_history_content_preserved_in_tx(
             !is_empty_codex_detail_value(&detail["value"], is_text)
         });
         if undo_create {
-            let initial_tags: Vec<Value> = row
+            let after = row
                 .after_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|after| serde_json::from_str(after["tagsCache"].as_str()?).ok())
                 .unwrap_or_default();
+            let initial_tags: Vec<Value> = after["tagsCache"]
+                .as_str()
+                .and_then(|cache| serde_json::from_str(cache).ok())
+                .unwrap_or_default();
+            let initial_links = after
+                .get("codexReplayTagDelta")
+                .or_else(|| after.get("codexTagDelta"))
+                .and_then(|delta| delta["added"].as_object());
             let mut tags = conn.prepare(
-                "SELECT tag.name FROM codex_entry_tags link
+                "SELECT tag.id, tag.name FROM codex_entry_tags link
                  JOIN codex_tags tag ON tag.id = link.tag_id WHERE link.entry_id = ?1",
             )?;
-            let names = tags
-                .query_map([entry_id], |result| result.get::<_, String>(0))?
+            let links = tags
+                .query_map([entry_id], |result| {
+                    Ok((result.get::<_, String>(0)?, result.get::<_, String>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             !current.phases.is_empty()
                 || details_with_content.next().is_some()
                 || !current.relations.is_empty()
                 || !current.children.is_empty()
-                || names.iter().any(|name| {
-                    !initial_tags
-                        .iter()
-                        .any(|tag| tag["name"].as_str() == Some(name.as_str()))
+                || links.iter().any(|(id, name)| {
+                    if let Some(added) = initial_links {
+                        added.get(id).and_then(Value::as_str) != Some(name.as_str())
+                    } else {
+                        !initial_tags
+                            .iter()
+                            .any(|tag| tag["name"].as_str() == Some(name.as_str()))
+                    }
                 })
         } else {
             let before: Value = serde_json::from_str(row.before_json.as_deref().unwrap_or("null"))?;
@@ -4177,12 +4224,19 @@ fn agent_codex_update_internal(
                 &payload.project_id,
                 &patched.undo_journal_id,
             )?;
-            let mut narrative_events = vec![codex_history_feed::entry_event(
+            let mut entry_event = codex_history_feed::entry_event(
                 &journal_row,
                 cause_kind,
                 Some(&patched.before_snapshot),
                 &patched.after_snapshot,
-            )?];
+            )?;
+            if cause_kind == NarrativeChangeCauseKind::Forward {
+                entry_event.before_digest =
+                    Some(narrative_snapshot_digest(&patched.before_snapshot)?);
+                entry_event.after_digest =
+                    Some(narrative_snapshot_digest(&patched.after_snapshot)?);
+            }
+            let mut narrative_events = vec![entry_event];
             if codex_patch_invalidates_linked_foreshadows(&payload) {
                 narrative_events.extend(invalidate_linked_foreshadows_in_tx(
                     conn,
@@ -5992,6 +6046,10 @@ fn replay_undo_journal_via_core_in_tx(
     let references = (guarded && row.op_kind == "create" && direction == "undo")
         .then(|| crate::reference_cascade_feed::collect_for_codex(conn, project_id, &row.entity_id))
         .transpose()?;
+    if guarded && row.op_kind == "create" && direction == "undo" {
+        // 項目を消す前に、まだ付いている初期タグを控える。
+        replay_codex_tag_delta_in_tx(conn, row, false)?;
+    }
     match direction {
         "undo" => {
             grimodex_core::undo_journal::revert_undo_journal_in_tx(conn, project_id, journal_id)?
@@ -6005,6 +6063,13 @@ fn replay_undo_journal_via_core_in_tx(
         return Ok(Vec::new());
     };
     let after_type = codex_entry_type_in_tx(conn, project_id, &row.entity_id)?;
+    // タグを変えていない履歴では控えに触らない（関連表の無い控えだけのタグを消さない）。
+    if after_type.is_some()
+        && matches!(row.op_kind.as_str(), "create" | "update")
+        && replay_codex_tag_delta_in_tx(conn, row, direction == "redo")?
+    {
+        replace_codex_tags_in_tx(conn, project_id, &row.entity_id, None)?;
+    }
     let was_character = before_type.as_deref() == Some("character");
     let is_character = after_type.as_deref() == Some("character");
     if was_character && !is_character {

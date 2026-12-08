@@ -144,6 +144,13 @@ const MANIFEST: &[ManifestRow] = &[
     ),
     (
         "src-tauri/crates/grimodex-core/src/undo_journal.rs",
+        "replay_codex_tags_cache_in_tx",
+        "UPDATE codex_entries",
+        1,
+        CodexNoTypeChange,
+    ),
+    (
+        "src-tauri/crates/grimodex-core/src/undo_journal.rs",
         "restore_codex_entry_fields",
         "UPDATE codex_entries",
         1,

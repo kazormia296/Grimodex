@@ -49,6 +49,8 @@ import {
   useExternalWriteStore,
   isDraftConflict,
 } from "@/features/concurrency/externalWriteStore";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
+import { useCompositionActivity } from "@/hooks/useCompositionActivity";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import {
   useDetailDraftConflict,
@@ -225,6 +227,9 @@ export function DetailsTab({
   const activePhaseId = isActivePhaseContentMode
     ? (activePhase?.id ?? null)
     : null;
+  /** 今表示している phase。保存先を読む間に切り替わるので、読んだ後はこれを見る。 */
+  const shownPhaseIdRef = useRef(activePhaseId);
+  shownPhaseIdRef.current = activePhaseId;
   const activePhaseDocumentKey = useMemo<DetailDraftSource | null>(
     () =>
       activePhaseId
@@ -271,6 +276,8 @@ export function DetailsTab({
       : 0,
   );
   const draft = useDetailDraftConflict(phaseSessionDocumentKey);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const readComposition = useCompositionActivity(rootRef);
   useDropPhaseDraftConflicts(entry.id);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
   const seenPhaseReloadRef = useRef({
@@ -657,7 +664,6 @@ export function DetailsTab({
         }
         throw new Error(`Phase '${phaseId}' no longer exists`);
       }
-      phaseVersionsRef.current.set(phaseId, latest.version ?? 0);
 
       const resolution = activeSceneId
         ? resolveApplicablePhases({
@@ -699,6 +705,14 @@ export function DetailsTab({
 
     let cancelled = false;
     phaseReloadingRef.current += 1;
+    const isExplicitReload =
+      !shared ||
+      hasExternalEditConflictForStateKey(phaseSessionDocumentStateKey!);
+    const compositionAtStart = readComposition().generation;
+    const summaryAtStart =
+      pendingPhaseSummariesRef.current.get(phaseSessionId)?.value;
+    const contentAtStart =
+      pendingPhaseContentsRef.current.get(phaseSessionId)?.value;
     void (async () => {
       try {
         const { latest, editState } = await refreshPhaseBinding(
@@ -707,6 +721,34 @@ export function DetailsTab({
         );
         if (cancelled) return;
 
+        // 読む間に打った文は捨てない。利用者が選んでいない読み直しでは、
+        // 保存待ちの文も捨てない。帯に回る時は版を取り込まない。
+        const composition = readComposition();
+        const pendingSummary =
+          pendingPhaseSummariesRef.current.get(phaseSessionId);
+        const pendingContent =
+          pendingPhaseContentsRef.current.get(phaseSessionId);
+        if (
+          latest &&
+          (composition.isComposing ||
+            composition.generation !== compositionAtStart ||
+            (pendingSummary && pendingSummary.value !== summaryAtStart) ||
+            (pendingContent && pendingContent.value !== contentAtStart) ||
+            (!isExplicitReload && (pendingSummary || pendingContent)))
+        ) {
+          useExternalWriteStore.getState().pushConflict({
+            documentKey: draft.draftKey!,
+            sceneId: entry.id,
+            domain: "codex",
+            opType: "codex.update",
+            entityId: entry.id,
+          });
+          return;
+        }
+
+        if (latest) {
+          phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
+        }
         pendingPhaseSummariesRef.current.delete(phaseSessionId);
         pendingPhaseContentsRef.current.delete(phaseSessionId);
         if (latest && activePhaseId === phaseSessionId) {
@@ -742,6 +784,8 @@ export function DetailsTab({
     activePhaseId,
     draft.draftKey,
     draft.reloadNonce,
+    entry.id,
+    readComposition,
     phaseSessionDocumentKey,
     phaseSessionDocumentStateKey,
     phaseSessionId,
@@ -752,12 +796,34 @@ export function DetailsTab({
 
   const handlePhaseKeepMine = useCallback(async () => {
     if (!phaseSessionId) return;
-    await refreshPhaseBinding(phaseSessionId);
-    // 手元の版を残すと選んだので、比べずに書く。
+    const { latest, editState } = await refreshPhaseBinding(phaseSessionId);
+    if (latest) {
+      phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
+    }
+    // 打って土台から変えた欄は、手元の版を残すと選んだので比べずに書く。
     for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
       const draft = drafts.current.get(phaseSessionId);
-      if (draft) draft.verify = false;
+      if (!draft) continue;
+      if (draft.value === draft.base) drafts.current.delete(phaseSessionId);
+      else draft.verify = false;
     }
+    // ほかの欄は読み直した値を表示する。古い表示に打ち足すと、外の値が消える。
+    if (shownPhaseIdRef.current === phaseSessionId) {
+      if (!pendingPhaseSummariesRef.current.has(phaseSessionId)) {
+        setPhaseSummaryLocal(
+          editState?.targetPhase?.id === phaseSessionId
+            ? (editState.summary ?? "")
+            : (latest?.summaryOverride ?? ""),
+        );
+      }
+      if (
+        !bodyWriteBlocked &&
+        !pendingPhaseContentsRef.current.has(phaseSessionId)
+      ) {
+        setPhaseContentReloadToken((token) => token + 1);
+      }
+    }
+    clearPhaseDirtyIfSettled(phaseSessionId);
     if (bodyWriteBlocked && phaseSessionDocumentKey) {
       // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
       const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
@@ -937,7 +1003,7 @@ export function DetailsTab({
       : undefined;
 
   return (
-    <div className="space-y-3">
+    <div ref={rootRef} className="space-y-3">
       {phaseSessionDocumentKey && (
         <ExternalEditConflictBanner
           nodeId={entry.id}

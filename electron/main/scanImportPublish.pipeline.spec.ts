@@ -631,7 +631,9 @@ describe("Scan import publish pipeline", () => {
       );
       const grant = issued.agentAuthorityCapabilities[callId]!;
       const requestId = `agent-tool:${createHash("sha256")
-        .update(`${toolName}\0${openProjectId}\0${callId}`)
+        .update(
+          `${toolName}\0${openProjectId}\0${grant.executionId}\0${callId}`,
+        )
         .digest("hex")}`;
       const writeOpts = {
         projectId: openProjectId,

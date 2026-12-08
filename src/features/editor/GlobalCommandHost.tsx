@@ -19,7 +19,7 @@ import {
 import { handleEditorTabSwitchKeydown } from "@/features/editor/tabSwitchKeybinding";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
-import i18next from "@/lib/i18n";
+import { historyFailureMessage } from "@/features/history/historyFailureMessage";
 import { isMac } from "@/lib/platform";
 
 interface GlobalCommandHostProps {
@@ -150,10 +150,8 @@ export function GlobalCommandHost({
         void useGlobalHistoryStore
           .getState()
           .undo()
-          .catch(() => {
-            toast.error(
-              i18next.t("history.undoError", "元に戻す操作に失敗しました"),
-            );
+          .catch((error: unknown) => {
+            toast.error(historyFailureMessage("undo", error));
           });
         return;
       }
@@ -162,10 +160,8 @@ export function GlobalCommandHost({
         void useGlobalHistoryStore
           .getState()
           .redo()
-          .catch(() => {
-            toast.error(
-              i18next.t("history.redoError", "やり直し操作に失敗しました"),
-            );
+          .catch((error: unknown) => {
+            toast.error(historyFailureMessage("redo", error));
           });
       }
     }
