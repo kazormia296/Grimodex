@@ -520,7 +520,7 @@ describe("snippetStore", () => {
       await cmd.undo();
       expect(announceOwnWrite).toHaveBeenCalledWith("snippet", "snippet-1", 5);
 
-      // 再生と読み戻しの間に別の書込みがあった。
+      // 読み戻しの前に外が 1 回書いた形（持っていた版から 2 つ進む）。
       announceOwnWrite.mockClear();
       mockGetSnippet.mockResolvedValueOnce({ ...original, version: 7 });
       await cmd.redo();
