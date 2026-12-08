@@ -1860,6 +1860,39 @@ describe(
       },
     );
 
+    it("戻した下書きは、保持の後の保存が失敗しても、次の保持で書く", async () => {
+      const d = seed();
+      await leaveFailedDraft(d.a, "summary");
+      changeOutside(d.a, "summary", "outside.");
+      const view = await openField(d.a, "summary");
+      await waitFor(() => expect(banner(view, "keep")).not.toBeNull(), {
+        timeout: 8_000,
+      });
+      // 1 回目の保持の後の保存は失敗させる。
+      setFailing(["summary"], true);
+      const toasts = h.toasts.length;
+      await keepMineFrom(view);
+      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(toasts), {
+        timeout: 8_000,
+      });
+      setFailing(["summary"], false);
+      expect(stored(d.a, "summary")).toBe("outside.");
+
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: d.key,
+          sceneId: d.a,
+          domain: "codex",
+          opType: "update",
+          entityId: d.a,
+        }),
+      );
+      await keepMineFrom(view);
+      await waitFor(() => expect(stored(d.a, "summary")).toBe("[D]"), {
+        timeout: 8_000,
+      });
+    });
+
     it("下書きの帯が出ている間は、同じ詳細欄のほかの欄も保存を止める", async () => {
       const d = seed();
       await leaveFailedDraft(d.a, "summary");

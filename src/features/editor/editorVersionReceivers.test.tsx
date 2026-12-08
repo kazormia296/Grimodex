@@ -17,10 +17,11 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi, onTestFinished } from "vitest";
 
 /** 帯の「自分の版を残す」の届き先の観測。登録に通し番号を振る。 */
 const keepMine = vi.hoisted(() => ({
@@ -112,6 +113,7 @@ import { useEditorSessionStore } from "./editorSessionStore";
 import { useTabStore } from "./tabStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
@@ -267,6 +269,9 @@ function installBridge() {
           "content",
           "notes",
           "aliases",
+          "excludedAliases",
+          "readings",
+          "contextMode",
         ].filter((k) => payload[k] !== undefined);
         const failed =
           ((h.failBody || h.failBodyFor === id) &&
@@ -690,5 +695,181 @@ describe("面の外の親の付け外し", () => {
       timeout: 8_000,
     });
     expect(h.toasts).toHaveLength(0);
+  }, 30_000);
+});
+
+describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () => {
+  const external = (id: string, patch: Row) => {
+    const row = h.rows.get(id)!;
+    h.rows.set(id, { ...row, ...patch, version: Number(row.version) + 1 });
+  };
+  const banners = () => useExternalWriteStore.getState().conflicts.length;
+  const conflict = (id: string, key: DocumentKey) =>
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: id,
+        domain: "codex",
+        opType: "codex.update",
+        entityId: id,
+      });
+    });
+  async function keep(view: View) {
+    await act(async () => {
+      fireEvent.click(within(view.container).getByTestId("external-edit-keep"));
+    });
+    await waitFor(() => expect(banners()).toBe(0), { timeout: 8_000 });
+  }
+  const written = (field: string) =>
+    h.saves.filter((save) => save.ok && save.fields.includes(field));
+
+  it("打った要約だけを書き、打っていない本文とメモの外の値を残す", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    changeSummary(detail, "手元の要約");
+    external(d.a, { content: pmDoc("外の本文"), notes: pmDoc("外のメモ") });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("手元の要約"), {
+      timeout: 8_000,
+    });
+    await sleep(2_500);
+    expect(dbBody(d.a)).toBe("外の本文");
+    expect(plainText(h.rows.get(d.a)!.notes as string)).toBe("外のメモ");
+    expect(written("content")).toHaveLength(0);
+    expect(written("notes")).toHaveLength(0);
+  }, 30_000);
+
+  it("打った本文を書き、後で打った要約は帯を出して外の値を残し、もう一度の保持で書く", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    await type(bodyEditor(detail), "手元の追記");
+    external(d.a, { summary: "外の要約" });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await waitFor(() => expect(dbBody(d.a)).toContain("手元の追記"), {
+      timeout: 8_000,
+    });
+    expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    changeSummary(detail, "後の要約");
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    expect(h.rows.get(d.a)!.summary).toBe("外の要約");
+    await keep(detail);
+    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("後の要約"), {
+      timeout: 8_000,
+    });
+  }, 30_000);
+
+  it("空の本文の項目は、打たずに保持を 2 回しても外の本文を残す", async () => {
+    const d = seed();
+    h.rows.get(d.a)!.content = "{}";
+    const detail = await openDetail(d.a, "");
+    external(d.a, { content: pmDoc("外の本文") });
+    for (let round = 0; round < 2; round += 1) {
+      await conflict(d.a, d.key);
+      await keep(detail);
+      await sleep(2_500);
+    }
+    expect(dbBody(d.a)).toBe("外の本文");
+    expect(h.saves.filter((save) => save.ok)).toHaveLength(0);
+  }, 30_000);
+
+  it("中央が本文を持つ時も、打った要約だけを書く", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    await openTab(d.a);
+    await waitDetail(detail, "start.", false);
+    changeSummary(detail, "手元の要約");
+    external(d.a, { notes: pmDoc("外のメモ") });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await waitFor(() => expect(h.rows.get(d.a)!.summary).toBe("手元の要約"), {
+      timeout: 8_000,
+    });
+    await sleep(2_500);
+    expect(plainText(h.rows.get(d.a)!.notes as string)).toBe("外のメモ");
+    expect(written("notes")).toHaveLength(0);
+  }, 30_000);
+
+  function addAlias(view: View, value: string) {
+    fireEvent.click(view.getByTestId("aliases-add-button"));
+    const input = view.getByTestId("aliases-input");
+    act(() => input.focus());
+    fireEvent.change(input, { target: { value } });
+    return act(async () => input.blur());
+  }
+
+  it("触っていない構造の欄は、保持の後の保存で外の値を残す", async () => {
+    const d = seed();
+    const detail = await openDetail(d.a);
+    external(d.a, {
+      aliases: JSON.stringify(["外の別名"]),
+      excludedAliases: JSON.stringify(["外の除外"]),
+      contextMode: "hidden",
+    });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await addAlias(detail, "手元の別名");
+    await waitFor(
+      () => expect(h.rows.get(d.a)!.aliases).toContain("手元の別名"),
+      { timeout: 8_000 },
+    );
+    const row = h.rows.get(d.a)!;
+    expect(row.aliases).toContain("外の別名");
+    expect(row.excludedAliases).toContain("外の除外");
+    expect(row.contextMode).toBe("hidden");
+  }, 30_000);
+
+  it("保存できなかった読みは、保持で表記ごとに合わせる", async () => {
+    const d = seed();
+    const language = useSettingsStore.getState().projectLanguage;
+    useSettingsStore.setState({ projectLanguage: "ja" });
+    onTestFinished(() => {
+      useSettingsStore.setState({ projectLanguage: language });
+    });
+    Object.assign(h.rows.get(d.a)!, {
+      aliases: JSON.stringify(["通称"]),
+      readings: JSON.stringify({ 通称: ["もと"] }),
+    });
+    const detail = await openDetail(d.a);
+    external(d.a, { readings: JSON.stringify({ 通称: ["そと"] }) });
+    const input = detail.getByTestId("codex-hero-reading-input");
+    act(() => input.focus());
+    fireEvent.change(input, { target: { value: "てもと" } });
+    await act(async () => input.blur());
+    await waitFor(() => expect(h.saves.some((save) => !save.ok)).toBe(true), {
+      timeout: 8_000,
+    });
+    if (banners() === 0) await conflict(d.a, d.key);
+    await keep(detail);
+    await waitFor(() => expect(h.rows.get(d.a)!.readings).toContain("てもと"), {
+      timeout: 8_000,
+    });
+    expect(JSON.parse(h.rows.get(d.a)!.readings as string)).toEqual({
+      [d.a]: ["てもと"],
+      通称: ["そと"],
+    });
+  }, 30_000);
+
+  it("外で改名された項目は、保持の後に別名を足しても新しい名前の読みが残る", async () => {
+    const d = seed();
+    const language = useSettingsStore.getState().projectLanguage;
+    useSettingsStore.setState({ projectLanguage: "ja" });
+    onTestFinished(() => {
+      useSettingsStore.setState({ projectLanguage: language });
+    });
+    const detail = await openDetail(d.a);
+    // 一覧は古いまま（外の書込みの読み直しより先に「保持」を押す）。
+    external(d.a, {
+      name: "新名",
+      readings: JSON.stringify({ 新名: ["しんめい"] }),
+    });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await addAlias(detail, "通称");
+    await waitFor(() => expect(h.rows.get(d.a)!.aliases).toContain("通称"), {
+      timeout: 8_000,
+    });
+    expect(h.rows.get(d.a)!.readings).toContain("しんめい");
   }, 30_000);
 });

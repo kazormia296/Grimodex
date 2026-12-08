@@ -41,6 +41,7 @@ import {
   needsAiReading,
   type ReadingMap,
 } from "../reading";
+import { mergeReadings } from "./mergeReadings";
 import { inferReadings, listYomiHiddenIds } from "../codexYomi";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import { prepareRenamePropagation } from "../rename/renameEngine";
@@ -330,26 +331,30 @@ export function CodexDetailContent({
     };
   }, [draftBase]);
 
-  const replaceDraftFromEntry = useCallback(
-    (latest: CodexEntry, preserveName = false) => {
-      loadedVersionRef.current = latest.version;
-      draftBase.load(latest);
-      setType(latest.type as CodexEntryType);
-      savedNameRef.current = latest.name;
-      if (!preserveName) {
-        nameDraftRef.current = null;
-        setName(latest.name);
-      }
-      setSummary(latest.summary ?? "");
-      summaryRef.current = latest.summary ?? "";
+  /** 保存先の読み（読み込んだ値か、最後に保存した値）。 */
+  const readingsBaseRef = useRef(entry.readings);
+  /** 構造の欄を行の値にする。`kept` にある欄は手元のまま。 */
+  const showStructural = useCallback((latest: CodexEntry, kept: object) => {
+    savedNameRef.current = latest.name;
+    readingsBaseRef.current = latest.readings;
+    if (!("name" in kept)) {
+      nameDraftRef.current = null;
+      setName(latest.name);
+    }
+    if (!("type" in kept)) setType(latest.type as CodexEntryType);
+    if (!("contextMode" in kept)) {
       setContextMode(
         (latest.contextMode as CodexContextMode | null) ?? "mentioned",
       );
+    }
+    if (!("aliases" in kept)) {
       try {
         setAliases(JSON.parse(latest.aliases ?? "[]") as string[]);
       } catch {
         setAliases([]);
       }
+    }
+    if (!("excludedAliases" in kept)) {
       try {
         setExcludedAliases(
           JSON.parse(latest.excludedAliases ?? "[]") as string[],
@@ -357,11 +362,23 @@ export function CodexDetailContent({
       } catch {
         setExcludedAliases([]);
       }
-      setReadings(parseReadings(latest.readings));
+    }
+    if (!("readings" in kept)) setReadings(parseReadings(latest.readings));
+    if (!("childrenBudget" in kept)) {
       setChildrenBudget(
         (latest.childrenBudget as ChildrenBudgetPreset | null) ?? "compact",
       );
-      setIcon((latest.icon as string | null) ?? null);
+    }
+    if (!("icon" in kept)) setIcon((latest.icon as string | null) ?? null);
+  }, []);
+
+  const replaceDraftFromEntry = useCallback(
+    (latest: CodexEntry, preserveName = false) => {
+      loadedVersionRef.current = latest.version;
+      draftBase.load(latest);
+      showStructural(latest, preserveName ? { name: true } : {});
+      setSummary(latest.summary ?? "");
+      summaryRef.current = latest.summary ?? "";
       contentRef.current =
         !latest.content || latest.content === "{}" ? "" : latest.content;
       const latestNotes =
@@ -369,7 +386,7 @@ export function CodexDetailContent({
       notesRef.current = latestNotes;
       setNotes(latestNotes);
     },
-    [draftBase],
+    [draftBase, showStructural],
   );
 
   const markDirty = useCallback(() => {
@@ -692,6 +709,9 @@ export function CodexDetailContent({
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
           if (typeof patch.name === "string") savedNameRef.current = patch.name;
+          if (typeof patch.readings === "string") {
+            readingsBaseRef.current = patch.readings;
+          }
           draftBase.wrote(patch);
           const pending = { ...pendingStructuralPatchRef.current };
           for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
@@ -1011,8 +1031,56 @@ export function CodexDetailContent({
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
     loadedVersionRef.current = latest.version;
-    // 手元の版を残すと選んだので、戻した欄も比べずに書く。
-    draftBase.restored.clear();
+    // 打った（戻した下書きの）欄で土台と違うものだけが手元の変更。ほかの本文の欄は
+    // 書かず、後で書く時に保存先と照合する。
+    const texts = {
+      summary: summaryRef.current,
+      content: contentRef.current,
+      notes: notesRef.current,
+    };
+    const local = new Set<keyof typeof texts>();
+    for (const field of ["summary", "content", "notes"] as const) {
+      if (field === "content" && bodyWriteBlockedRef.current) continue;
+      // `restored` は照合の印で、打った文の判定には使わない。
+      if (
+        draftBase.edited.has(field) &&
+        texts[field] !== draftBase.saved[field]
+      ) {
+        local.add(field);
+        draftBase.restored.delete(field);
+      } else {
+        draftBase.restored.add(field);
+      }
+    }
+    if (!local.has("summary")) cancelSummarySave();
+    // 中央が本文を持つ間の予約には触らない。
+    if (!local.has("content") && !bodyWriteBlockedRef.current) {
+      cancelContentSave();
+    }
+    if (!local.has("notes")) cancelNotesSave();
+
+    // 一覧の行も読んだ行にする。別名の保存は、一覧の名前を基準に読みを整理する。
+    useCodexStore.setState((state) => ({
+      entries: state.entries.map((row) =>
+        row.id === latest.id ? latest : row,
+      ),
+    }));
+    // 未保存でない構造の欄は、読んだ行の値にする。以後の保存が古い一覧を送らない。
+    const unsent = { ...pendingStructuralPatchRef.current };
+    if (typeof unsent.readings === "string") {
+      const merged = mergeReadings(
+        parseReadings(readingsBaseRef.current),
+        parseReadings(unsent.readings),
+        parseReadings(latest.readings),
+      );
+      unsent.readings = serializeReadings(merged);
+      pendingStructuralPatchRef.current = unsent;
+      setReadings(merged);
+    }
+    const typedName = nameDraftRef.current?.value;
+    const typing =
+      typedName !== undefined && typedName !== savedNameRef.current;
+    showStructural(latest, typing ? { ...unsent, name: typedName } : unsent);
 
     const pendingStructuralPatch = {
       ...pendingStructuralPatchRef.current,
@@ -1030,26 +1098,42 @@ export function CodexDetailContent({
       }
     }
 
-    // Keep Mine applies the complete local text draft after rebasing the
-    // structural patch. Mark it dirty again because the structural write may
-    // just have cleared the shared document flag.
-    markDirty();
+    // 構造の保存が共有の未保存の印を消すので、書く欄があれば付け直す。
+    if (local.size > 0) {
+      markDirty();
+    } else if (
+      !hasUnsavedDraftRef.current() &&
+      Object.keys(pendingStructuralPatchRef.current).length === 0
+    ) {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+    }
     if (bodyWriteBlockedRef.current) {
       // 本文は中央が持つ。中央が版を取り直す前に要約とメモを書き切る。後から
       // 書くと版が進み、中央の保存が拒まれる。
       const summary = summaryRef.current;
       const notes = notesRef.current;
-      await persistTextPatch({ summary, notes });
-      // 書けた分の予約だけを捨てる（失敗した時と、書込み中の入力は予約に残る）。
-      if (summaryRef.current === summary) cancelSummarySave();
-      if (notesRef.current === notes) cancelNotesSave();
+      const texted = {
+        ...(local.has("summary") && { summary }),
+        ...(local.has("notes") && { notes }),
+      };
+      if (Object.keys(texted).length > 0) await persistTextPatch(texted);
+      // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
+      if (local.has("summary") && summaryRef.current === summary) {
+        cancelSummarySave();
+      }
+      if (local.has("notes") && notesRef.current === notes) cancelNotesSave();
+      // 待つ間に打った欄が未保存なら、書いた欄の保存が消した印を付け直す。
+      if (hasUnsavedDraftRef.current()) markDirty();
       await keepMineInStandaloneEditor(documentKey);
       return;
     }
-    scheduleSummarySave();
-    scheduleContentSave();
-    scheduleNotesSave();
+    if (local.has("summary")) scheduleSummarySave();
+    if (local.has("content")) scheduleContentSave();
+    if (local.has("notes")) scheduleNotesSave();
   }, [
+    cancelContentSave,
     bodyWriteBlockedRef,
     cancelNotesSave,
     cancelSummarySave,
@@ -1062,6 +1146,7 @@ export function CodexDetailContent({
     scheduleContentSave,
     scheduleNotesSave,
     scheduleSummarySave,
+    showStructural,
   ]);
 
   cancelTextSavesRef.current = () => {

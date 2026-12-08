@@ -635,15 +635,20 @@ export function SnippetDetailContent({
       // The snippet's project and the workspace of this save (DR-DA2B-R3).
       const revisionScope = captureWorkspaceWriteScope(snippet.projectId);
       // 下の本文の捕捉と hold の間には待ちを挟めないので、先に比べる。
-      if (draftBase.restored.size > 0) {
-        await draftBase.assertStillBased({
+      // 照合を待つ間に打ち始めた欄も、照合してから書く。
+      let checked = "";
+      while (draftBase.restored.size > 0) {
+        const current = {
           ...(titleDirtyRef.current && { title: titleRef.current.trim() }),
           ...(contentDirtyRef.current && {
             content: editor && !editor.isDestroyed
               ? editor.getHTML()
               : latestContentRef.current,
           }),
-        });
+        };
+        if (Object.keys(current).join() === checked) break;
+        checked = Object.keys(current).join();
+        await draftBase.assertStillBased(current);
       }
       const content = editor && !editor.isDestroyed
         ? editor.getHTML()
@@ -927,19 +932,46 @@ export function SnippetDetailContent({
     }
     loadedVersionRef.current = latest.version;
     savedTitleRef.current = latest.title;
-    // 手元の版を残すと選んだので、戻した欄も比べずに書く。
-    draftBase.restored.clear();
+    // 打った欄のうち、書く値が土台と違うものだけを手元で変えた欄とする。
+    const titleChanged =
+      titleDirtyRef.current &&
+      (titleRef.current.trim() || snippet.title) !== draftBase.saved.title;
+    const content =
+      editor && !editor.isDestroyed
+        ? editor.getHTML()
+        : latestContentRef.current;
+    const contentChanged =
+      contentDirtyRef.current && content !== draftBase.saved.content;
+    for (const [field, changed] of [
+      ["title", titleChanged],
+      ["content", contentChanged],
+    ] as const) {
+      if (field === "content" && bodyBlockedRef.current) continue;
+      if (changed) draftBase.restored.delete(field);
+      else draftBase.restored.add(field);
+    }
+    titleDirtyRef.current = titleChanged;
+    if (!bodyBlockedRef.current) contentDirtyRef.current = contentChanged;
+    if (!titleDirtyRef.current && !contentDirtyRef.current) {
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+    }
     resumeAutoSave();
-    scheduleAutoSave();
-    await flushAutoSave();
+    if (titleChanged || (!bodyBlockedRef.current && contentChanged)) {
+      scheduleAutoSave();
+      await flushAutoSave();
+    }
     // 本文は中央が持つ。題を書き切った後に、中央に版を取り直させて保存させる。
     if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
   }, [
     documentKey,
     draftBase,
+    editor,
     flushAutoSave,
     resumeAutoSave,
     scheduleAutoSave,
+    snippet.title,
     snippet.id,
   ]);
 

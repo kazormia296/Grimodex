@@ -1,6 +1,4 @@
-import { useCodexStore } from "@/features/codex/codexStore";
 import { usePhaseStore } from "@/features/codex/phaseStore";
-import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { getSnippet } from "@/features/snippets/api";
 import { getCodexEntry } from "@/features/codex/api";
 import { getCurrentProjectId } from "@/features/project/projectStore";
@@ -87,6 +85,12 @@ import type { SplitLineage } from "./document/splitLineage";
 import type { EditorDocumentSession } from "./document/useEditorDocumentSession";
 import { isHandedOffFrom } from "./sceneBodySaveRetry";
 import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
+import {
+  clearStaleBodyMark,
+  hasStaleBodyMark,
+  markStaleBody,
+} from "./staleBodyMarks";
+import { showsStoredBody } from "./showsStoredBody";
 
 export interface DeferredPeerPersist {
   binding: LoadedEditorBinding;
@@ -229,6 +233,25 @@ export function useEditorPaneSave({
         debugLog.warn("EditorPane", "saveFn skipped: document is not loaded");
         return { persisted: false, committed: false };
       }
+      const heldKey = documentKeyFromBinding(snapshot.binding);
+      if (
+        hasStaleBodyMark(
+          externalDocumentStateKey(heldKey),
+          editorInstanceIdRef.current,
+          "body",
+        )
+      ) {
+        // 打っていないなら書くものが無い。打っていれば、帯を出し直して作者に選ばせる。
+        if (!isDirtyRef.current) return { persisted: false, committed: false };
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: heldKey,
+          sceneId: heldKey.id,
+          domain: heldKey.kind,
+          opType: `${heldKey.kind}.update`,
+          entityId: heldKey.id,
+        });
+        throw new AlreadyNotifiedSaveError("editor body is based on old text");
+      }
       const inlineAi = useInlineAiStore.getState();
       if (
         isInlineAiSaveBlocked({
@@ -359,6 +382,7 @@ export function useEditorPaneSave({
     [
       coreSave,
       editorInstanceIdRef,
+      isDirtyRef,
       editorRef,
       mutationGate,
       sceneBodyBaselineRef,
@@ -648,6 +672,12 @@ export function useEditorPaneSave({
           const persistedDoc = currentEditor.schema.nodeFromJSON(content);
           if (currentEditor.state.doc.eq(persistedDoc)) {
             if (!mutationGate.advancePeerSave(binding)) return;
+            // 表示は保存された本文と同じ。
+            clearStaleBodyMark(
+              externalDocumentStateKey(documentKeyFromBinding(binding)),
+              editorInstanceIdRef.current,
+              "body",
+            );
             if (context && splitLineage.adopt(context.lineage)) {
               resetPeerUndo(currentEditor);
             }
@@ -679,6 +709,11 @@ export function useEditorPaneSave({
                 resetUndo: true,
                 asSent: true,
               });
+              clearStaleBodyMark(
+                externalDocumentStateKey(documentKeyFromBinding(binding)),
+                editorInstanceIdRef.current,
+                "body",
+              );
             });
           });
           // doc が peer の最新の本文で置き換わったので、古い pending で
@@ -817,36 +852,42 @@ export function useEditorPaneSave({
     }
 
     let persistedBinding = snapshot.binding;
-    if (snapshot.binding.kind === "codex") {
+    // 項目と断片は、版と本文を同じ 1 回の読みから取る（一覧は絞り込みで入れ替わる）。
+    let storedRow: { content: string | null } | undefined;
+    if (
+      snapshot.binding.kind === "codex" &&
+      snapshot.binding.phaseId === null
+    ) {
+      const row = await getCodexEntry(
+        getCurrentProjectId(),
+        snapshot.binding.id,
+      );
+      if (!row) {
+        throw new Error(
+          `Codex document '${snapshot.binding.id}' no longer exists`,
+        );
+      }
+      persistedBinding = { ...snapshot.binding, loadedVersion: row.version };
+      storedRow = row;
+    } else if (snapshot.binding.kind === "codex") {
       const binding = snapshot.binding;
-      // 一覧は検索や絞り込みで入れ替わる。無い時は保存先の版を読む。
-      const version =
-        binding.phaseId === null
-          ? (useCodexStore
-              .getState()
-              .entries.find((entry) => entry.id === binding.id)?.version ??
-            (await getCodexEntry(getCurrentProjectId(), binding.id))?.version)
-          : usePhaseStore
-              .getState()
-              .phasesByEntry[
-                binding.id
-              ]?.find((phase) => phase.id === binding.phaseId)?.version;
+      const version = usePhaseStore
+        .getState()
+        .phasesByEntry[
+          binding.id
+        ]?.find((phase) => phase.id === binding.phaseId)?.version;
       if (version === undefined) {
         throw new Error(`Codex document '${binding.id}' no longer exists`);
       }
       persistedBinding = { ...binding, loadedVersion: version };
     } else if (snapshot.binding.kind === "snippet") {
-      // 断片パネルの絞り込みで一覧に無い時は、保存先の版を読む（詳細欄の帯の選択も
-      // ここへ届く）。
-      const version =
-        useSnippetStore
-          .getState()
-          .entries.find((entry) => entry.id === snapshot.binding.id)?.version ??
-        (await getSnippet(getCurrentProjectId(), snapshot.binding.id))?.version;
-      if (version === undefined) {
+      // 詳細欄の帯の選択もここへ届く。
+      const row = await getSnippet(getCurrentProjectId(), snapshot.binding.id);
+      if (!row) {
         throw new Error(`Snippet '${snapshot.binding.id}' no longer exists`);
       }
-      persistedBinding = { ...snapshot.binding, loadedVersion: version };
+      persistedBinding = { ...snapshot.binding, loadedVersion: row.version };
+      storedRow = row;
     } else if (snapshot.binding.kind === "chronicle-event") {
       const version = await getEventVersion(
         getCurrentProjectId(),
@@ -866,10 +907,34 @@ export function useEditorPaneSave({
         "The editor document changed while resolving the conflict",
       );
     }
+    if (storedRow) {
+      const stateKey = externalDocumentStateKey(
+        documentKeyFromBinding(persistedBinding),
+      );
+      const instance = editorInstanceIdRef.current;
+      const shown = editorRef.current;
+      // 読んだ後に打った分も「打っている」と数える。
+      if (
+        !isDirtyRef.current &&
+        shown &&
+        !showsStoredBody(shown, storedRow.content)
+      ) {
+        markStaleBody(stateKey, instance, "body");
+        return;
+      }
+      clearStaleBodyMark(stateKey, instance, "body");
+    }
     // 残した本文は外部の版に含まれないので、自分の変更として数える。
     splitLineage.edited();
     schedule();
-  }, [mutationGate, schedule, splitLineage]);
+  }, [
+    editorInstanceIdRef,
+    editorRef,
+    isDirtyRef,
+    mutationGate,
+    schedule,
+    splitLineage,
+  ]);
 
   // Codex パネルの中央（standalone）と Codex・断片・年表のタブは、詳細欄の帯の選択も受ける。
   useEffect(() => {
