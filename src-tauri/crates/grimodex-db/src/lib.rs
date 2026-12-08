@@ -995,6 +995,7 @@ pub mod session_work;
 pub mod snippet_writes;
 pub mod timelapse;
 pub mod trash_bin;
+mod tree_patch_expectations;
 pub mod undo_journal;
 
 pub mod error;

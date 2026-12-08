@@ -187,6 +187,19 @@ function isHistoryNoticeHandled(error: unknown): boolean {
 }
 
 /**
+ * 衝突の見せ方（帯・読み直し）だけを出さない時は、投げる error に
+ * `historyConflictSurfaceSkipped: true` を付ける。共通の知らせは出る。
+ */
+function isHistoryConflictSurfaceSkipped(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { historyConflictSurfaceSkipped?: unknown })
+      .historyConflictSurfaceSkipped === true
+  );
+}
+
+/**
  * Pending-navigation guard injected by the inline-AI layer (pendingGuard). Same
  * dependency-injection rationale as {@link setUndoConflictHandler}: this
  * low-level store must not import feature stores (inlineAiStore) directly or it
@@ -306,7 +319,8 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
         noticeHandled = isHistoryNoticeHandled(err);
-        if (!noticeHandled) surfaceUndoConflict(cmd);
+        if (!noticeHandled && !isHistoryConflictSurfaceSkipped(err))
+          surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
         // The native write may already have committed. Keep the exact command
         // closure reachable so the user can retry with its retained requestId.
@@ -392,7 +406,8 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
         noticeHandled = isHistoryNoticeHandled(err);
-        if (!noticeHandled) surfaceUndoConflict(cmd);
+        if (!noticeHandled && !isHistoryConflictSurfaceSkipped(err))
+          surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
         // See undo: preserving the source stack preserves the idempotency
         // request identity captured by this history command.
