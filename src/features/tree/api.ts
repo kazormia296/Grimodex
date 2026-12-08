@@ -35,6 +35,7 @@ import {
   runTimelapseMutation,
   type TimelapseDocumentIdentity,
 } from "@/features/timelapse/bodyWriteMode";
+import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 import type {
   TimelapseCoverageProof,
   TimelapseDocumentRef,
@@ -100,8 +101,13 @@ export type TreeNode = typeof treeNodes.$inferSelect;
 export type NewTreeNode = typeof treeNodes.$inferInsert;
 export type NodeType = "folder" | "scene" | "note";
 
+type TreeNodeExpectedFields = Partial<
+  Record<"title" | "synopsis" | "intent", string | null>
+>;
+
 export interface TreeNodeUpdateOptions {
   writeContext?: CanonicalWriteContext;
+  expectedFields?: TreeNodeExpectedFields;
   /** Permit only a draft that was queued before lifecycle quiescence. */
   preexistingDraft?: boolean;
 }
@@ -624,6 +630,8 @@ export async function createNode(
     timelapseDocumentIdentity?: TimelapseDocumentIdentity;
     /** Only the Undo of a delete passes this (DR-UND-1). */
     restoreState?: TreeNodeRestoreState;
+    /** Only the scan import passes this (see `runScanStagingMutation`). */
+    scanStagingImport?: boolean;
   } = {},
 ): Promise<TreeNodeWriteResult> {
   const writeContext = options.writeContext ?? createCanonicalWriteContext();
@@ -639,12 +647,17 @@ export async function createNode(
             title: data.title,
           },
           restoreState: options.restoreState,
+          requireScanStaging: options.scanStagingImport || undefined,
         }).filter(([, value]) => value !== undefined),
       ),
     });
     commitHistoryWriteContext(writeContext);
     return hideTreeWriteReceipt(result);
   };
+  // A staging project has no open editor or history to fence.
+  if (options.scanStagingImport) {
+    return runScanStagingMutation(data.projectId, write);
+  }
   if (!Object.prototype.hasOwnProperty.call(data, "content")) {
     return runTimelapseMutation(data.projectId, write);
   }
@@ -680,6 +693,7 @@ async function patchTreeNodeNative(
     bumpVersion: boolean;
     updatedAt?: string;
     writeContext?: LegacyTreeRestoreWriteContext | CanonicalWriteContext;
+    expectedFields?: TreeNodeExpectedFields;
     timelapseDocStepCoverage?: TimelapseCoverageProof;
   },
 ): Promise<TreeNodeWriteResult> {
@@ -730,6 +744,9 @@ async function patchTreeNodeNative(
     patch: Object.fromEntries(
       Object.entries(patch).filter(([, value]) => value !== undefined),
     ),
+    ...(options.expectedFields === undefined
+      ? {}
+      : { expectedFields: options.expectedFields }),
     bumpVersion: options.bumpVersion,
     updatedAt: options.updatedAt ?? nextTreeNodeMutationTimestamp(),
     ...(options.baseVersion === undefined
@@ -885,6 +902,13 @@ export function updateNode(
       const persisted = await patchTreeNodeNative(id, current.projectId, data, {
         bumpVersion: false,
         writeContext: options.writeContext,
+        expectedFields: options.expectedFields,
+      }).catch((error: unknown) => {
+        // 欄の照合の不一致は本文の衝突ではないので、帯と読み直しを出さない。
+        if (options.expectedFields && error instanceof Error) {
+          Object.assign(error, { historyConflictSurfaceSkipped: true });
+        }
+        throw error;
       });
       publishPersistedTreeNodeMutation(persisted, workspaceIdentity);
       return persisted;

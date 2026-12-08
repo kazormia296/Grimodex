@@ -188,6 +188,10 @@ function Detail({ event }: { event: EventRow }) {
     <ChronicleDetailField
       event={event}
       onPatchDetail={async (detail, baseVersion, options) => {
+        // 版を読み直す保存は、大きい方にせず、返った版で書く（パネルと同じ）。
+        const exact = options?.resolveBaseVersion
+          ? await options.resolveBaseVersion()
+          : undefined;
         const result = await patchChronicleItem(
           { kind: "event", id: EVENT_ID },
           { detail },
@@ -215,7 +219,7 @@ function Detail({ event }: { event: EventRow }) {
             },
           },
           {
-            baseVersion: panelVersion(baseVersion),
+            baseVersion: exact ?? panelVersion(baseVersion),
             ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
           },
         );
@@ -583,29 +587,81 @@ describe(
       expect(saved()).toBe("start.[D]");
     });
 
-    it("未編集で「自分の版を残す」を選び、後で打って失敗した下書きも保存できる", async () => {
-      const detail = openDetail(seed());
-      pushOutsideWrite("outside.");
-      await act(async () => {
+    const clickKeep = (view: ReturnType<typeof openDetail>["view"]) =>
+      act(async () => {
         fireEvent.click(
-          detail.view.container.querySelector(
+          view.container.querySelector(
             '[data-testid="external-edit-keep"]',
           ) as HTMLButtonElement,
         );
       });
-      await waitFor(() =>
-        expect(useExternalWriteStore.getState().conflicts).toEqual([]),
-      );
-      h.failBody = true;
+    const conflicts = () => useExternalWriteStore.getState().conflicts;
+
+    it("未編集で「自分の版を残す」を選んだ後に打っても、外の本文を黙って上書きせず帯で選ぶ", async () => {
+      const detail = openDetail(seed());
+      pushOutsideWrite("outside.");
+      await clickKeep(detail.view);
+      await waitFor(() => expect(conflicts()).toEqual([]));
+      expect(h.saves).toEqual([]);
+
       await type(detail.editor, "[D]");
-      detail.view.unmount();
-      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
-      h.failBody = false;
+      await waitFor(() => expect(conflicts()).toHaveLength(1), {
+        timeout: 8_000,
+      });
+      expect(saved()).toBe("outside.");
+      expect(detail.editor.state.doc.textContent).toBe("start.[D]");
 
-      await flushAllAutoSaves();
-
+      await clickKeep(detail.view);
+      await waitFor(() => expect(conflicts()).toEqual([]));
       expect(saved()).toBe("start.[D]");
     });
+
+    it("打って戻した後の「自分の版を残す」は、外の本文を書き換えない", async () => {
+      const detail = openDetail(seed());
+      await type(detail.editor, "[D]");
+      act(() => {
+        const end = detail.editor.state.doc.content.size - 1;
+        detail.editor.commands.deleteRange({ from: end - 3, to: end });
+      });
+      expect(detail.editor.state.doc.textContent).toBe("start.");
+      pushOutsideWrite("outside.");
+      await clickKeep(detail.view);
+      await waitFor(() => expect(conflicts()).toEqual([]));
+      await sleep(2_400);
+
+      expect(h.saves).toEqual([]);
+      expect(saved()).toBe("outside.");
+    });
+
+    it.each(["打ち足した", "変換中の"])(
+      "「自分の版を残す」の読みを待つ間に%s時は、何も書かず帯を残す",
+      async (kind) => {
+        const detail = openDetail(seed());
+        await type(detail.editor, "[D]");
+        pushOutsideWrite("outside.");
+        let finishRead!: () => void;
+        h.readGate = new Promise<void>((resolve) => {
+          finishRead = resolve;
+        });
+        await clickKeep(detail.view);
+        if (kind === "打ち足した") await type(detail.editor, "[E]");
+        else fireEvent.compositionStart(detail.editor.view.dom);
+        h.readGate = null;
+        await act(async () => finishRead());
+        await sleep(2_400);
+
+        expect(h.saves).toEqual([]);
+        expect(saved()).toBe("outside.");
+        expect(conflicts()).toHaveLength(1);
+
+        fireEvent.compositionEnd(detail.editor.view.dom);
+        await clickKeep(detail.view);
+        await waitFor(() => expect(conflicts()).toEqual([]));
+        expect(saved()).toBe(
+          kind === "打ち足した" ? "start.[D][E]" : "start.[D]",
+        );
+      },
+    );
 
     /** 打って外した欄の失敗が、開き直した欄で打った後に決まる。 */
     async function failedThenRecreated() {

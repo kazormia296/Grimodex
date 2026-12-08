@@ -23,6 +23,8 @@ export interface ChronicleVersionedWriteResult {
 /** Context carried only by a draft that was queued before lifecycle quiescence. */
 export interface ChronicleWriteOptions {
   preexistingDraft?: boolean;
+  /** 出来事の更新だけ。順番待ちの中で版を決め、その版の完全一致で書く（reject は書かない）。 */
+  resolveBaseVersion?: () => Promise<number>;
 }
 
 export interface ChroniclePatchOptions extends ChronicleWriteOptions {
@@ -136,8 +138,14 @@ export async function patchChronicleItem(
         ? {}
         : { baseVersion: options.baseVersion }),
     };
-    return options?.preexistingDraft === true
-      ? ports.event.update(input, { preexistingDraft: true })
+    const writeOptions: ChronicleWriteOptions = {
+      ...(options?.preexistingDraft === true ? { preexistingDraft: true } : {}),
+      ...(options?.resolveBaseVersion
+        ? { resolveBaseVersion: options.resolveBaseVersion }
+        : {}),
+    };
+    return Object.keys(writeOptions).length > 0
+      ? ports.event.update(input, writeOptions)
       : ports.event.update(input);
   }
 

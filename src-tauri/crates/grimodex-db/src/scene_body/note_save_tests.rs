@@ -434,7 +434,7 @@ fn foreshadow_rows(db: &Database) -> [Vec<serde_json::Map<String, Value>>; 3] {
 }
 
 #[test]
-fn note_body_save_keeps_foreshadow_marks_only_in_document() {
+fn note_body_save_writes_foreshadow_anchors_like_a_scene() {
     let db = fixture();
     create_node(&db, PROJECT, NOTE, "note", None);
     let root = create_foreshadow(&db);
@@ -465,7 +465,7 @@ fn note_body_save_keeps_foreshadow_marks_only_in_document() {
         .push(super::SceneForeshadowSetupInput {
             id: "setup-note".into(),
             foreshadow_id: "foreshadow".into(),
-            base_version: version,
+            base_version: Some(version),
             from_pos: 1,
             to_pos: 3,
         });
@@ -473,7 +473,7 @@ fn note_body_save_keeps_foreshadow_marks_only_in_document() {
         .foreshadow_payoffs
         .push(super::SceneForeshadowPayoffInput {
             foreshadow_id: "foreshadow".into(),
-            base_version: version,
+            base_version: Some(version),
             from_pos: 3,
             to_pos: 5,
         });
@@ -481,20 +481,54 @@ fn note_body_save_keeps_foreshadow_marks_only_in_document() {
         .foreshadow_base_versions
         .insert("foreshadow".into(), version);
     let result = saved(&db, input);
-    assert!(result.foreshadow_rows.is_empty());
-    assert_eq!(foreshadow_rows(&db), before);
+    assert_eq!(result.foreshadow_rows.len(), 1);
+    let after = foreshadow_rows(&db);
+    assert_eq!(after[0][0]["payoff_scene_id"], NOTE);
+    assert_eq!(after[0][0]["payoff_from_pos"], 3);
+    assert_eq!(after[1][0]["scene_id"], NOTE);
+    assert_eq!(after[1][0]["from_pos"], 1);
+
+    // The next save moves both anchors and chains on the recorded state.
+    let mut moved = body(NOTE, "note-foreshadow-move", 1, "前設置回収");
+    moved.authorship_spans.clear();
+    moved
+        .foreshadow_setups
+        .push(super::SceneForeshadowSetupInput {
+            id: "setup-note".into(),
+            foreshadow_id: "foreshadow".into(),
+            base_version: Some(version),
+            from_pos: 2,
+            to_pos: 4,
+        });
+    moved
+        .foreshadow_payoffs
+        .push(super::SceneForeshadowPayoffInput {
+            foreshadow_id: "foreshadow".into(),
+            base_version: Some(version),
+            from_pos: 4,
+            to_pos: 6,
+        });
+    saved(&db, moved);
+    let after = foreshadow_rows(&db);
+    assert_eq!(after[0][0]["payoff_from_pos"], 4);
+    assert_eq!(after[1][0]["from_pos"], 2);
 }
 
 #[test]
-fn note_body_save_leaves_legacy_foreshadow_rows_when_cleared() {
+fn clearing_a_note_orphans_its_legacy_setups() {
     let db = fixture();
     create_node(&db, PROJECT, NOTE, "note", None);
     saved(
         &db,
         body(NOTE, "populate-note-before-clearing", 0, "設置回収"),
     );
-    create_foreshadow(&db);
+    // Rows carried over from an earlier release have no change feed head.
     db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO foreshadows (id, project_id, title, created_at, updated_at)
+             VALUES ('foreshadow', ?1, '伏線', 1000, 1000)",
+            [PROJECT],
+        )?;
         conn.execute(
             "INSERT INTO foreshadow_setups
                 (id, foreshadow_id, scene_id, from_pos, to_pos, kind, is_orphan,
@@ -524,8 +558,10 @@ fn note_body_save_leaves_legacy_foreshadow_rows_when_cleared() {
         .foreshadow_base_versions
         .insert("foreshadow".into(), 3);
     assert_eq!(empty.doc_content_size, 2);
-    assert!(saved(&db, empty).foreshadow_rows.is_empty());
-    assert_eq!(foreshadow_rows(&db), before);
+    saved(&db, empty);
+    let after = foreshadow_rows(&db);
+    assert_eq!(after[1][0]["is_orphan"], 1);
+    assert_eq!(after[0][0]["payoff_scene_id"], NOTE);
 }
 
 #[test]

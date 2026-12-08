@@ -240,14 +240,21 @@ vi.mock("@/features/tree/api", async (importOriginal) => {
     saveSceneBeatsOnly: vi.fn(actual.saveSceneBeatsOnly),
   };
 });
-vi.mock("@/features/license/useLicenseEditableSync", () => ({
-  useLicenseEditableSync: (
-    editor: TiptapEditor | null,
-    forceReadOnly = false,
-  ) => {
-    editor?.setEditable(!forceReadOnly, false);
-  },
-}));
+vi.mock("@/features/license/useLicenseEditableSync", async () => {
+  const { useEffect } = await import("react");
+  return {
+    useLicenseEditableSync: (
+      editor: TiptapEditor | null,
+      forceReadOnly = false,
+    ) => {
+      // 本物と同じく effect で切り替える。描画の中で切り替えると、版の引継ぎ先の
+      // 登録（effect）より先に「打てる」が見え、待ちが早く抜ける。
+      useEffect(() => {
+        editor?.setEditable(!forceReadOnly, false);
+      });
+    },
+  };
+});
 
 vi.mock("@/features/settings/hooks/useEditorSettings", () => ({
   useEditorSettings: () => ({

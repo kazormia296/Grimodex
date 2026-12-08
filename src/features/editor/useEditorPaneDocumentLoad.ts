@@ -8,7 +8,10 @@ import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPrevi
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import {
   loadEditorDocument,
   targetFromTab,
@@ -35,6 +38,7 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
 import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
+import { clearStaleBodyMark } from "./staleBodyMarks";
 import {
   isSameDocumentAsShown,
   type DocumentLoadFailure,
@@ -417,6 +421,11 @@ export function useEditorPaneDocumentLoad({
           });
           // editor の本文が入れ替わったのはここ。後の段で失敗しても、残る本文はこの文書のもの。
           shownRef.current = { editor: editor!, key: attemptedKey };
+          clearStaleBodyMark(
+            externalDocumentStateKey(attemptedKey),
+            editorInstanceIdRef.current,
+            "body",
+          );
           if (loaded.binding.kind === "tree") {
             const contentLength =
               typeof loaded.content === "string"
@@ -473,18 +482,9 @@ export function useEditorPaneDocumentLoad({
               loaded.projectId ?? loadProjectId,
             );
             if (isLoadStale()) return;
-            const isNote =
-              loaded.binding.kind === "tree" &&
-              loaded.binding.nodeType === "note";
             mutationGate.runProgrammatic(() => {
               runProgrammaticProjectionUpdate(() => {
-                applySceneSidecars(
-                  editor!,
-                  nodeId,
-                  sidecars,
-                  isLoadStale,
-                  !isNote,
-                );
+                applySceneSidecars(editor!, nodeId, sidecars, isLoadStale);
               });
             });
           }

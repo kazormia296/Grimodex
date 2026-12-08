@@ -97,6 +97,8 @@ let root: string | undefined;
 let backend: NapiBackendLike | undefined;
 let route: Route;
 let history: () => {
+  past: unknown[];
+  future: unknown[];
   clear: () => void;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
@@ -288,6 +290,25 @@ it.each([0, 3])(
     }
   },
 );
+
+it("undoes and redoes two Codex edits in a row, then still saves", async () => {
+  const id = await createCodex("Original");
+  await saveCodex(id, "First");
+  await saveCodex(id, "Second");
+  for (let cycle = 0; cycle < 2; cycle += 1) {
+    await history().undo();
+    await expectLabel("codex_entries", id, "First");
+    await history().undo();
+    await expectLabel("codex_entries", id, "Original");
+    await history().redo();
+    await expectLabel("codex_entries", id, "First");
+    await history().redo();
+    await expectLabel("codex_entries", id, "Second");
+  }
+  await saveCodex(id, "Saved");
+  await codex().remove(id);
+  await expectLabel("codex_entries", id, null);
+});
 
 it("undoes a Codex creation after redoing it", async () => {
   const id = await createCodex("Created again");
@@ -507,4 +528,25 @@ it("saves and removes a Codex parent relation after undoing its change", async (
   expect(await read()).toEqual([{ parentId: second }]);
   await assign(null);
   expect(await read()).toEqual([{ parentId: null }]);
+});
+
+it("keeps a Codex entry that gained a child when its creation is undone", async () => {
+  const { setParentRelation } = await renderer("@/features/codex/relationApi");
+  const child = await createCodex("Kept child");
+  const parent = await createCodex("Kept parent");
+  await setParentRelation(child, parent);
+  await codex().loadEntries();
+  const steps = history().past.length;
+
+  // Native refuses, and the renderer drops only this step and says why once.
+  await history().undo();
+  await expectLabel("codex_entries", parent, "Kept parent");
+  expect(history().past).toHaveLength(steps - 1);
+  expect(history().future).toHaveLength(0);
+  expect(mocks.toastError).toHaveBeenCalledTimes(1);
+  mocks.toastError.mockClear();
+
+  await saveCodex(child, "Kept child renamed");
+  await codex().remove(child);
+  await expectLabel("codex_entries", child, null);
 });

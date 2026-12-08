@@ -307,7 +307,7 @@ struct RestoredStructure {
 
 fn restored_sticky_payload(
     value: &Value,
-    item_id: &str,
+    id_scope: &str,
     index: usize,
     project_id: &str,
     document_key: &str,
@@ -319,7 +319,7 @@ fn restored_sticky_payload(
         inline_offset: value.get("inlineOffset")?.as_f64()?,
         block_offset: value.get("blockOffset")?.as_f64()?,
         z_index: optional_i64(value, "zIndex")?,
-        id: Some(format!("restored-sticky:{item_id}:{index:04}")),
+        id: Some(format!("restored-sticky:{id_scope}:{index:04}")),
         project_id: project_id.to_string(),
         document_key: document_key.to_string(),
     })
@@ -339,31 +339,47 @@ fn restore_editor_stickies_in_tx(
         "snippet" => ("snippet:", ""),
         _ => return Ok(()),
     };
-    let stickies = match item_payload.get("stickies") {
-        None | Some(Value::Null) => return Ok(()),
-        Some(Value::Array(stickies)) => stickies,
-        Some(_) => {
-            restored.broken_links.push("stickies".to_string());
-            return Ok(());
-        }
-    };
     let encoded_id = editor_stickies::encode_component(&restored.new_id);
     let document_key = format!("{key_prefix}{encoded_id}{key_suffix}");
-    let mut has_broken_sticky = false;
+    let broken = restore_sticky_list_in_tx(
+        conn,
+        project_id,
+        item_id,
+        &document_key,
+        item_payload.get("stickies"),
+    )?;
+    // Codex の段階の付箋が先に同じ印を足していることがある。
+    if broken && !restored.broken_links.iter().any(|link| link == "stickies") {
+        restored.broken_links.push("stickies".to_string());
+    }
+    Ok(())
+}
+
+/// 記録の付箋の一覧を `document_key` の持ち主に作り直す。作れない物があれば `true`。
+fn restore_sticky_list_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    id_scope: &str,
+    document_key: &str,
+    stickies: Option<&Value>,
+) -> anyhow::Result<bool> {
+    let stickies = match stickies {
+        None | Some(Value::Null) => return Ok(false),
+        Some(Value::Array(stickies)) => stickies,
+        Some(_) => return Ok(true),
+    };
+    let mut broken = false;
     for (index, value) in stickies.iter().enumerate() {
         let Some(sticky) =
-            restored_sticky_payload(value, item_id, index, project_id, &document_key)
+            restored_sticky_payload(value, id_scope, index, project_id, document_key)
                 .filter(|sticky| editor_stickies::validate_create_content(sticky).is_ok())
         else {
-            has_broken_sticky = true;
+            broken = true;
             continue;
         };
         editor_stickies::create_with_conn(conn, sticky)?;
     }
-    if has_broken_sticky {
-        restored.broken_links.push("stickies".to_string());
-    }
-    Ok(())
+    Ok(broken)
 }
 
 fn restore_scene_in_tx(

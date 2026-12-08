@@ -2416,14 +2416,14 @@ pub fn publish_scan_staging_project(
                 "requestId": payload.request_id,
                 "sessionId": payload.session_id,
             });
-            let before = json!({
-                "id": payload.project_id,
-                "visibility": "hidden",
-            });
-            let after = json!({
-                "id": payload.project_id,
-                "visibility": "visible",
-            });
+            // The Project head is shared with `project_patch`, so both writers must
+            // describe the row the same way. Publication removes the staging
+            // marker and leaves the Project row itself unchanged.
+            let project_snapshot = crate::canonical_feed_snapshots::canonical_project_snapshot(
+                tx,
+                &payload.project_id,
+            )?;
+            let project_digest = narrative_snapshot_digest(&project_snapshot)?;
             let append = append_canonical_and_narrative_change_in_tx(
                 tx,
                 &payload.project_id,
@@ -2460,9 +2460,9 @@ pub fn publish_scan_staging_project(
                         change_kind: "metadata".to_string(),
                         mutation_kind: "update".to_string(),
                         before_version: None,
-                        before_digest: Some(narrative_snapshot_digest(&before)?),
+                        before_digest: Some(project_digest.clone()),
                         after_version: None,
-                        after_digest: Some(narrative_snapshot_digest(&after)?),
+                        after_digest: Some(project_digest.clone()),
                         changed_paths: vec!["/visibility".to_string()],
                         text_impact: None,
                         structural_impact: Some(json!({
@@ -2599,6 +2599,11 @@ pub struct TreeNodeCreateWire {
     pub payload: TreeNodeCreatePayload,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_state: Option<TreeNodeRestoreState>,
+    /// A scan import's write into its own unpublished project (see
+    /// `scan_staging_authority`). Not serialized when false, so the request
+    /// fingerprint of every other create is unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_scan_staging: bool,
 }
 
 /// `restoreState` wire key -> `tree_nodes` column, for the columns an Undo of a
@@ -3637,6 +3642,7 @@ pub fn tree_node_create_with_authority(
         TreeNodeCreateWire {
             payload,
             restore_state: None,
+            require_scan_staging: false,
         },
         renderer_context,
     )
@@ -3653,6 +3659,7 @@ pub fn tree_node_create_wire_with_authority(
     let TreeNodeCreateWire {
         payload,
         restore_state,
+        require_scan_staging,
     } = wire;
     if let Some(restore_state) = restore_state.as_ref() {
         // Only the Undo of a delete may use it (that Undo Journal's op_kind is
@@ -3728,6 +3735,13 @@ pub fn tree_node_create_wire_with_authority(
         if let Some(response) = load_idempotent_response(&tx, &idempotency_request)? {
             tx.commit()?;
             return Ok(response);
+        }
+        if require_scan_staging {
+            crate::scan_staging_authority::require_scan_staging(
+                &tx,
+                &payload.project_id,
+                &[("tree_nodes", payload.parent_id.as_deref())],
+            )?;
         }
         validate_tree_replay_lineage_in_tx(
             &tx,
@@ -3916,6 +3930,9 @@ pub fn tree_node_delete(db: &Database, payload: TreeNodeDeletePayload) -> anyhow
     tree_node_delete_with_authority(db, payload, None)
 }
 
+#[path = "tree_create_undo_guard.rs"]
+mod tree_create_undo_guard;
+
 pub fn tree_node_delete_with_authority(
     db: &Database,
     payload: TreeNodeDeletePayload,
@@ -3986,7 +4003,12 @@ pub fn tree_node_delete_with_authority(
             &payload.node_id,
             "delete",
         )?;
-        let before_nodes = select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?;
+        let before_nodes = if payload.origin == NarrativeChangeOrigin::Undo {
+            // The creation undo guard refuses any child, so only the root can be deleted.
+            vec![tree_create_undo_guard::read_undoable_node(&tx, &payload)?]
+        } else {
+            select_tree_subtree(&tx, &payload.project_id, &payload.node_id)?
+        };
         let before = before_nodes
             .first()
             .ok_or_else(|| anyhow::anyhow!("tree subtree snapshot is empty"))?;
@@ -4003,8 +4025,11 @@ pub fn tree_node_delete_with_authority(
         // phase の台帳の after は anchor を含むので、変わった phase の事象を同じ transaction に残す。
         let phase_cascade =
             crate::phase_cascade_feed::collect_anchored_in(&tx, &payload.project_id, &deleted_ids)?;
-        let references =
-            crate::reference_cascade_feed::collect_for_tree(&tx, &payload.project_id, &deleted_ids)?;
+        let references = crate::reference_cascade_feed::collect_for_tree(
+            &tx,
+            &payload.project_id,
+            &deleted_ids,
+        )?;
         for node in &before_nodes {
             if node.get("nodeType").and_then(Value::as_str) == Some("scene") {
                 let node_id = node
@@ -4154,6 +4179,16 @@ pub fn tree_node_patch_with_authority(
     db: &Database,
     payload: TreeNodePatchPayload,
     renderer_context: Option<RendererCanonicalWriteContext>,
+) -> anyhow::Result<Value> {
+    tree_node_patch_with_expected_fields(db, payload, renderer_context, None)
+}
+
+/// Expected fields are a precondition for new requests, outside the replay fingerprint.
+pub fn tree_node_patch_with_expected_fields(
+    db: &Database,
+    payload: TreeNodePatchPayload,
+    renderer_context: Option<RendererCanonicalWriteContext>,
+    expected_fields: Option<&serde_json::Map<String, Value>>,
 ) -> anyhow::Result<Value> {
     require_non_empty(&payload.project_id, "projectId")?;
     require_non_empty(&payload.node_id, "nodeId")?;
@@ -4322,6 +4357,9 @@ pub fn tree_node_patch_with_authority(
             "patch",
         )?;
         let before = select_tree_node(tx, &payload.project_id, &payload.node_id)?;
+        if let Some(expected_fields) = expected_fields {
+            crate::tree_patch_expectations::check(&payload.node_id, &before, expected_fields)?;
+        }
         // T guarantee: a Scene rewrite that does not advance `version` must leave
         // `updated_at` strictly later (as an instant) than the row's current
         // value, so the body Source token `v{version}@{updated_at}` never
@@ -6801,6 +6839,7 @@ mod tests {
     use super::*;
 
     mod ai_tree_plan_undo;
+    mod tree_create_undo;
 
     fn tree_create_payload(
         id: &str,
@@ -8641,6 +8680,57 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .expect("verify Scan publish ledgers");
+    }
+
+    #[test]
+    fn scan_staging_project_publish_chains_with_project_metadata_writes() {
+        // The scan import screen always patches the title right before publishing.
+        for patch_before_publish in [true, false] {
+            let db = fixture();
+            let id = "scan-metadata";
+            create_scan_staging_project(
+                &db,
+                CreateScanStagingProjectPayload {
+                    id: id.to_string(),
+                    title: "Imported".to_string(),
+                    language: "en".to_string(),
+                    created_at: "2026-12-01T00:00:00.000Z".to_string(),
+                },
+            )
+            .expect("create staging project");
+            let mut updated_at = "2026-12-01T00:00:00.000Z";
+            if patch_before_publish {
+                project_patch(
+                    &db,
+                    project_patch_payload(
+                        id,
+                        "scan-metadata-patch",
+                        updated_at,
+                        "2026-12-01T00:00:01.000Z",
+                    ),
+                )
+                .expect("patch metadata before publishing");
+                updated_at = "2026-12-01T00:00:01.000Z";
+            }
+
+            publish_scan_staging_project(
+                &db,
+                scan_publish_payload(id, "scan-metadata-publish", "scan-metadata-event"),
+            )
+            .expect("publish after the metadata step");
+
+            let mut later = project_patch_payload(
+                id,
+                "scan-metadata-later",
+                updated_at,
+                "2026-12-01T00:00:02.000Z",
+            );
+            later.patch = serde_json::Map::from_iter([(
+                "title".to_string(),
+                Value::String("Renamed".to_string()),
+            )]);
+            project_patch(&db, later).expect("rename the published project");
+        }
     }
 
     #[test]

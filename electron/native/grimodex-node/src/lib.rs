@@ -11435,12 +11435,23 @@ impl Backend {
 
     #[napi]
     pub async fn tree_node_patch(&self, payload: serde_json::Value) -> Result<String> {
+        let expected_fields = payload
+            .get("expectedFields")
+            .cloned()
+            .map(|value| from_wire("expectedFields", value))
+            .transpose()
+            .map_err(app_err_to_napi)?;
         canonical_agent_write_cmd(
             Arc::clone(&self.state),
             "payload",
             payload,
-            |db, payload: TreeNodePatchPayload, context| {
-                domain_writes::tree_node_patch_with_authority(db, payload, Some(context))
+            move |db, payload: TreeNodePatchPayload, context| {
+                domain_writes::tree_node_patch_with_expected_fields(
+                    db,
+                    payload,
+                    Some(context),
+                    expected_fields.as_ref(),
+                )
             },
         )
         .await
@@ -15483,7 +15494,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            agent_writes::renderer_codex_create_impl,
+            agent_writes::renderer_codex_create_wire_impl,
         )
         .await
     }
@@ -15494,7 +15505,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            agent_writes::renderer_codex_update_impl,
+            agent_writes::renderer_codex_update_wire_impl,
         )
         .await
     }

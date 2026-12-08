@@ -7,13 +7,21 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { createDocument, getSchema } from "@tiptap/core";
+import {
+  getDetailEditorExtensions,
+  readDetailContent,
+} from "@/features/editor/detailEditorExtensions";
 import { ExternalLink } from "lucide-react";
 import { CodexContentEditor } from "@/features/codex/components/CodexContentEditor";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
-import { useAutoSave } from "@/hooks/useAutoSave";
+import { useAutoSave, type AutoSaveSaveOptions } from "@/hooks/useAutoSave";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
-import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import {
+  AlreadyNotifiedSaveError,
+  SaveDeferredError,
+} from "@/features/editor/document/saveErrors";
 import type { EventRow } from "./api";
 import {
   createEditorInstanceId,
@@ -47,6 +55,17 @@ import type { ChronicleWriteOptions } from "@/application/chronicle/chronicleCom
 
 /** 中央が閉じた後、手元の版より古い行が返った時に読み直す回数。 */
 const MAX_BODY_RELOADS = 3;
+
+/** 同じ本文か。保存した文字列は、書き手や既定の属性の有無で変わるので、文書で比べる。 */
+function isSameDetail(a: string, b: string): boolean {
+  if (a === b) return true;
+  const schema = getSchema(getDetailEditorExtensions());
+  const [x, y] = [a, b].map((raw) => {
+    const read = readDetailContent(raw);
+    return read.readable ? createDocument(read.content, schema) : null;
+  });
+  return !!x && !!y && x.eq(y);
+}
 
 interface ChronicleDetailFieldProps {
   event: EventRow;
@@ -88,8 +107,13 @@ export function ChronicleDetailField({
   /** 保存先を読み直している数。読み直す間は下書きを移さない。 */
   const reloadingRef = useRef(0);
   const loadedVersionRef = useRef(event.version);
+  const rowVersionRef = useRef(event.version);
+  rowVersionRef.current = event.version;
   const detailDirtyRef = useRef(false);
   const editGenerationRef = useRef(0);
+  const composingRef = useRef(false);
+  /** 「保持」で書く間は、押した時の編集の世代。 */
+  const keepGenerationRef = useRef<number | null>(null);
   const editorInstanceIdRef = useRef(createEditorInstanceId("event-mini"));
   /** 中央がこの本文を持つ間と、その後の読み直しまで true。受け渡しの hook が設定する。 */
   const bodyBlockedRef = useRef(false);
@@ -117,6 +141,7 @@ export function ChronicleDetailField({
       contentRef.current = detail ?? "";
       savedDetailRef.current = detail ?? "";
       detailDirtyRef.current = false;
+      composingRef.current = false;
       verifyBaseRef.current = false;
       setReloadToken((token) => token + 1);
       useEditorSessionStore
@@ -202,21 +227,55 @@ export function ChronicleDetailField({
     };
   }, [applyPersistedReload, documentKey, event.id, externalReloadNonce, t]);
 
+  /** 読む間に打った・変換中なら、何も書かず帯を残す。 */
+  const assertUntouchedSince = useCallback((generation: number) => {
+    if (editGenerationRef.current !== generation || composingRef.current) {
+      throw new AlreadyNotifiedSaveError(
+        "Chronicle detail was edited while it was being kept",
+      );
+    }
+  }, []);
+
+  // 読み直しの間も欄は残る。打っていない欄には新しい版を取り込む（打った欄は保存が照合する）。
+  useEffect(() => {
+    if (
+      event.version <= loadedVersionRef.current ||
+      detailDirtyRef.current ||
+      composingRef.current ||
+      bodyBlockedRef.current ||
+      hasExternalConflict
+    ) {
+      return;
+    }
+    if (isSameDetail(event.detail ?? "", savedDetailRef.current)) {
+      loadedVersionRef.current = event.version;
+    } else applyPersistedReload(event.version, event.detail);
+  }, [applyPersistedReload, event.detail, event.version, hasExternalConflict]);
+
   const save = useCallback(
-    async (options?: ChronicleWriteOptions) => {
+    async (options?: AutoSaveSaveOptions) => {
+      // 変換中の読みは保存しない（背景の保存は少し後にやり直す）。
+      if (options?.background && composingRef.current) {
+        throw new SaveDeferredError();
+      }
       // 中央が読んだ後は本文を書かない（中央が読む前の保存は通す）。
       if (isCenterBodyTakenOver("chronicle-event", event.id)) return;
       const saveGeneration = editGenerationRef.current;
       const detail = contentRef.current;
       const baseVersion = loadedVersionRef.current;
-      // 欄が外れた後のやり直しと、戻した下書きの最初の保存は、土台の詳細が変わって
-      // いたら書かない。パネルは版を大きい方で書くので、版の衝突では新しい詳細への
-      // 上書きが止まらない。
-      if (retiredRef.current || verifyBaseRef.current) {
+      const keepGeneration = keepGenerationRef.current;
+      // 欄が外れた後のやり直し、戻した下書き、触らず「保持」した後の最初の保存、手元より
+      // 新しい版の行を見た後の保存は、土台の詳細が変わっていたら書かない。パネルは版を
+      // 大きい方で書くので、版の衝突では上書きが止まらない。読みと書きは順番待ちの中で行う。
+      const verifiedBaseVersion = async () => {
         const latest = await getEvent(getCurrentProjectId(), event.id);
         if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
         const currentDetail = latest.detail ?? "";
-        if (
+        if (keepGeneration !== null) {
+          assertUntouchedSince(keepGeneration);
+          // 保持を選んだ時の詳細を、外れた後の比較の土台にする。
+          savedDetailRef.current = currentDetail;
+        } else if (
           currentDetail !== savedDetailRef.current &&
           currentDetail !== detail
         ) {
@@ -239,12 +298,22 @@ export function ChronicleDetailField({
             "Chronicle detail changed before its restored draft was saved",
           );
         }
-      }
+        return latest.version;
+      };
+      const writeOptions: ChronicleWriteOptions = {
+        ...(options?.preexistingDraft === true
+          ? { preexistingDraft: true }
+          : {}),
+        ...(keepGeneration !== null ||
+        retiredRef.current ||
+        verifyBaseRef.current ||
+        rowVersionRef.current > loadedVersionRef.current
+          ? { resolveBaseVersion: verifiedBaseVersion }
+          : {}),
+      };
       const result =
-        options?.preexistingDraft === true
-          ? await onPatchDetail(detail, baseVersion, {
-              preexistingDraft: true,
-            })
+        Object.keys(writeOptions).length > 0
+          ? await onPatchDetail(detail, baseVersion, writeOptions)
           : await onPatchDetail(detail, baseVersion);
       loadedVersionRef.current = result.version;
       savedDetailRef.current = detail;
@@ -261,7 +330,7 @@ export function ChronicleDetailField({
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
     },
-    [documentKey, event.id, onPatchDetail, t],
+    [assertUntouchedSince, documentKey, event.id, onPatchDetail, t],
   );
 
   const autoSave = useAutoSave(save, 2000, {
@@ -299,24 +368,51 @@ export function ChronicleDetailField({
   });
 
   const handleKeepMine = useCallback(async () => {
+    const generation = editGenerationRef.current;
     const latest = await getEvent(getCurrentProjectId(), event.id);
     if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
+    assertUntouchedSince(generation);
     loadedVersionRef.current = latest.version;
-    // 保持を選んだ時の詳細を、外れた後の比較の土台にする。
-    savedDetailRef.current = latest.detail ?? "";
     onResolveExternalVersion?.(latest.version);
-    if (detailDirtyRef.current) {
-      resume();
-      schedule();
-      await flush();
+    if (
+      detailDirtyRef.current &&
+      !isSameDetail(contentRef.current, savedDetailRef.current)
+    ) {
+      keepGenerationRef.current = generation;
+      try {
+        resume();
+        schedule();
+        await flush();
+      } catch (error) {
+        // 打ち足した分は、帯を残したまま自動で書かない。
+        if (editGenerationRef.current !== generation || composingRef.current) {
+          pause();
+        }
+        throw error;
+      } finally {
+        keepGenerationRef.current = null;
+      }
+    } else {
+      // 触っていない本文は書かず、外の変更を残す。土台は動かさず、次の保存は照合する。
+      verifyBaseRef.current = true;
+      if (detailDirtyRef.current) {
+        cancel();
+        detailDirtyRef.current = false;
+        useEditorSessionStore
+          .getState()
+          .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
+      }
     }
     // 本文は中央が持つ。中央に版を取り直させて保存させる。
     if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
   }, [
+    assertUntouchedSince,
+    cancel,
     documentKey,
     event.id,
     flush,
     onResolveExternalVersion,
+    pause,
     resume,
     schedule,
   ]);
@@ -391,6 +487,14 @@ export function ChronicleDetailField({
     <div
       role="group"
       aria-labelledby={labelId}
+      onCompositionStart={() => {
+        composingRef.current = true;
+      }}
+      onCompositionEnd={() => {
+        composingRef.current = false;
+        // 変換の後で、保存までの時間を数え直す。
+        if (detailDirtyRef.current) schedule();
+      }}
       className="flex flex-col gap-2 rounded-xl border border-border bg-muted/30 px-3 py-2.5"
     >
       <ExternalEditConflictBanner

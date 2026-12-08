@@ -4456,6 +4456,42 @@ function requireNullableStringField(
   return value;
 }
 
+/** A scan import's write into its own unpublished project; Native verifies it. */
+function requireScanStagingFlag(
+  payload: CommandArgs,
+  command: string,
+): CommandArgs {
+  if (
+    Object.hasOwn(payload, "requireScanStaging") &&
+    typeof payload.requireScanStaging !== "boolean"
+  ) {
+    throw new Error(
+      `invalid args \`requireScanStaging\` for command \`${command}\`: expected a boolean`,
+    );
+  }
+  return payload;
+}
+
+function hasScanStagingKey(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  return Object.entries(value).some(
+    ([key, item]) => key === "requireScanStaging" || hasScanStagingKey(item),
+  );
+}
+
+/** Agent commands take no scan import flag, at any depth. */
+function refuseScanStagingFlag(
+  payload: CommandArgs,
+  command: string,
+): CommandArgs {
+  if (hasScanStagingKey(payload)) {
+    throw new Error(
+      `invalid args \`requireScanStaging\` for command \`${command}\`: not accepted`,
+    );
+  }
+  return payload;
+}
+
 function requireCanonicalWriterIdentity(
   args: CommandArgs,
   command: string,
@@ -5571,7 +5607,7 @@ function requireTreeNodeCreatePayload(args: CommandArgs): CommandArgs {
   if (Object.hasOwn(payload, "restoreState")) {
     requireTreeNodeRestoreState(payload, command);
   }
-  return payload;
+  return requireScanStagingFlag(payload, command);
 }
 
 function requireTreeNodeDeletePayload(args: CommandArgs): CommandArgs {
@@ -5598,6 +5634,19 @@ function requireTreeNodePatchPayload(args: CommandArgs): CommandArgs {
   requireNonEmptyString(payload, "nodeId", command);
   requireNonEmptyString(payload, "updatedAt", command);
   const patch = requireRecord(payload, "patch", command);
+  if (Object.hasOwn(payload, "expectedFields")) {
+    const fields = requireRecord(payload, "expectedFields", command);
+    for (const [field, value] of Object.entries(fields)) {
+      if (
+        !["title", "synopsis", "intent"].includes(field) ||
+        (typeof value !== "string" && value !== null)
+      ) {
+        throw new Error(
+          `invalid args \`expectedFields.${field}\` for command \`${command}\`: expected title, synopsis, or intent with a string or null value`,
+        );
+      }
+    }
+  }
   requireTimelapseDocStepCoverage(payload, command);
   requireBoolean(payload, "bumpVersion", command);
   if (Object.hasOwn(payload, "baseVersion")) {
@@ -5827,6 +5876,25 @@ function requireMapWritePayload(args: CommandArgs): CommandArgs {
       requireNonEmptyString(payload, "branchId", command);
       for (const key of ["spanIds", "stickyPositionIds", "stickyIds"]) {
         requireMapWriteStringArray(payload, key, command);
+      }
+      if (replay) {
+        if (payload.stickies == null || payload.edges == null) {
+          throw new Error("version conflict: missing Map erase expectations");
+        }
+        for (const value of requireSnapshotRows(payload, "stickies", command)) {
+          const sticky = value as CommandArgs;
+          requireNonEmptyString(sticky, "id", command);
+          requireNullableStringField(sticky, "title", command);
+          requireString(sticky, "body", command);
+        }
+        for (const value of requireSnapshotRows(payload, "edges", command)) {
+          const edge = value as CommandArgs;
+          for (const key of ["id", "fromPositionId", "toPositionId"]) {
+            requireNonEmptyString(edge, key, command);
+          }
+          requireNullableStringField(edge, "forwardLabel", command);
+          requireNullableStringField(edge, "backwardLabel", command);
+        }
       }
       break;
     case "extract-frame-to-codex":
@@ -6868,8 +6936,10 @@ function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
     const setup = requireSceneBundleRecord(item, prefix, command);
     requireString(setup, "id", command);
     requireString(setup, "foreshadowId", command);
-    const baseVersion = requireSafeInteger(setup, "baseVersion", command);
-    if (baseVersion < 0) {
+    if (
+      setup.baseVersion != null &&
+      requireSafeInteger(setup, "baseVersion", command) < 0
+    ) {
       throw new Error(
         `invalid args \`${prefix}.baseVersion\` for command \`${command}\`: expected a non-negative safe integer`,
       );
@@ -6880,8 +6950,10 @@ function requireSceneBodyBundlePayload(args: CommandArgs): CommandArgs {
     const prefix = `foreshadowPayoffs[${index}]`;
     const payoff = requireSceneBundleRecord(item, prefix, command);
     requireString(payoff, "foreshadowId", command);
-    const baseVersion = requireSafeInteger(payoff, "baseVersion", command);
-    if (baseVersion < 0) {
+    if (
+      payoff.baseVersion != null &&
+      requireSafeInteger(payoff, "baseVersion", command) < 0
+    ) {
       throw new Error(
         `invalid args \`${prefix}.baseVersion\` for command \`${command}\`: expected a non-negative safe integer`,
       );
@@ -12321,9 +12393,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexCreate(
-          requireCanonicalWriterIdentity(a, "agent_codex_create", [
-            "interactive-agent-command",
-          ]),
+          refuseScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "agent_codex_create", [
+              "interactive-agent-command",
+            ]),
+            "agent_codex_create",
+          ),
         ),
       ),
   },
@@ -12331,9 +12406,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexUpdate(
-          requireCanonicalWriterIdentity(a, "agent_codex_update", [
-            "interactive-agent-command",
-          ]),
+          refuseScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "agent_codex_update", [
+              "interactive-agent-command",
+            ]),
+            "agent_codex_update",
+          ),
         ),
       ),
   },
@@ -12355,12 +12433,15 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.codexCreate,
           "codexCreate",
         )(
-          requireCanonicalWriterIdentity(a, "codex_create", [
-            "human-direct",
-            "import-apply",
-            "history-replay",
-            "restore-or-migration",
-          ]),
+          requireScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "codex_create", [
+              "human-direct",
+              "import-apply",
+              "history-replay",
+              "restore-or-migration",
+            ]),
+            "codex_create",
+          ),
         ),
       ),
   },
@@ -12373,6 +12454,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         "restore-or-migration",
       ]);
       requireTimelapseDocStepCoverage(payload, "codex_update");
+      requireScanStagingFlag(payload, "codex_update");
       return parseWire(
         await requireNapiMethod(b, b.codexUpdate, "codexUpdate")(payload),
       );
@@ -12399,9 +12481,12 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
     run: async (b, a) =>
       parseWire(
         await b.agentCodexMutate(
-          requireCanonicalWriterIdentity(a, "agent_codex_mutate", [
-            "interactive-agent-command",
-          ]),
+          refuseScanStagingFlag(
+            requireCanonicalWriterIdentity(a, "agent_codex_mutate", [
+              "interactive-agent-command",
+            ]),
+            "agent_codex_mutate",
+          ),
         ),
       ),
   },
@@ -12413,10 +12498,13 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b.codexMutate,
           "codexMutate",
         )(
-          requireCanonicalWriterIdentity(
-            a,
+          requireScanStagingFlag(
+            requireCanonicalWriterIdentity(
+              a,
+              "codex_mutate",
+              RENDERER_CHRONICLE_AUTHORITY_ROUTES,
+            ),
             "codex_mutate",
-            RENDERER_CHRONICLE_AUTHORITY_ROUTES,
           ),
         ),
       ),

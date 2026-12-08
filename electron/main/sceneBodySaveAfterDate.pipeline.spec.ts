@@ -79,6 +79,12 @@ const backends: NapiBackendLike[] = [];
 const roots: string[] = [];
 
 afterAll(async () => {
+  // 保存の後の言及の走査を待ってから閉じる。閉じた後に走ると失敗の記録が出て、
+  // 出力の語を見る外側の検査（main-pipeline-specs）が落ちる。
+  const { flushQuiescenceProviderStage } = await load<{
+    flushQuiescenceProviderStage: (stage: string) => Promise<void>;
+  }>("@/lib/quiescenceProviders");
+  await flushQuiescenceProviderStage("scoped-mutations");
   delete (globalThis as Record<string, unknown>).window;
   for (const backend of backends) {
     const wire = await backend.shutdownWorkspaceLifecycle!();

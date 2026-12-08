@@ -88,6 +88,8 @@ export interface TrashCodexPhasePayload {
   updatedAt: string;
   version: number;
   detailOverrides: { definitionId: string; value: string | null }[];
+  /** この段階の付箋。持ち主の付箋と同じ欄だけを写す。無ければ欄ごと無い。 */
+  stickies?: TrashStickyPayload[];
 }
 
 // 設計書 §16.3: CodexEntry 削除のスナップショット。

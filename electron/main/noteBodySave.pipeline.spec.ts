@@ -121,7 +121,39 @@ interface RendererModules {
       getState(): { nodes: StoreNode[] };
     };
   };
+  "@/features/foreshadow/api": {
+    createForeshadow(data: {
+      id: string;
+      projectId: string;
+      title: string;
+    }): Promise<unknown>;
+  };
+  "@/features/revision/api": {
+    createRevision(params: {
+      scope: { projectId: string; isCurrent(): boolean };
+      entityType: "scene";
+      entityId: string;
+      content: string;
+      snapshotType: "manual";
+    }): Promise<{ id: string } | null>;
+  };
+  "@/features/revision/revisionRestoreNative": {
+    restoreSceneRevisionNative(payload: {
+      requestId: string;
+      sessionId: string;
+      projectId: string;
+      entityType: "scene";
+      entityId: string;
+      revisionId: string;
+      content: string;
+      currentContent: string;
+      expectedVersion: number;
+      charCount: number;
+      placedBeatPreview: string | null;
+    }): Promise<{ version: number }>;
+  };
   "@/features/timelapse/recorder": {
+    getRecorderSessionId(): string;
     setRecorderEnabled(enabled: boolean): void;
     initRecorderForProject(
       projectId: string,
@@ -485,7 +517,7 @@ it("ノートの保存に渡した ProseMirror の打鍵ステップが doc.step
   expect(JSON.parse(events[0].payload)).toEqual({ steps });
 });
 
-it("版の無い伏線の印があるノートも保存でき、印は本文に残り行は作らない", async () => {
+it("存在しない伏線の版の無い印があるノートも保存でき、印は本文に残り行は作らない", async () => {
   const id = "note-foreshadow-mark";
   await create(id, "note");
   const { binding } = await load(id);
@@ -504,4 +536,102 @@ it("版の無い伏線の印があるノートも保存でき、印は本文に�
   expect(
     await rows("SELECT id FROM foreshadow_setups WHERE scene_id = ?", [id]),
   ).toEqual([]);
+});
+
+// 画面の手動保存と同じ版を作る（ノートの版も entityType は scene）。
+async function keepRevision(id: string, doc: ProseMirrorNode) {
+  const { createRevision } = await renderer("@/features/revision/api");
+  const revision = await createRevision({
+    scope: { projectId: PROJECT, isCurrent: () => true },
+    entityType: "scene",
+    entityId: id,
+    content: JSON.stringify(doc.toJSON()),
+    snapshotType: "manual",
+  });
+  return revision!.id;
+}
+
+async function restore(id: string, revisionId: string, doc: ProseMirrorNode) {
+  const [head] = await rows<{ content: string; version: number }>(
+    "SELECT content, version FROM tree_nodes WHERE id = ?",
+    [id],
+  );
+  const { restoreSceneRevisionNative } = await renderer(
+    "@/features/revision/revisionRestoreNative",
+  );
+  const { getRecorderSessionId } = await renderer(
+    "@/features/timelapse/recorder",
+  );
+  await restoreSceneRevisionNative({
+    requestId: `restore-${id}`,
+    sessionId: getRecorderSessionId(),
+    projectId: PROJECT,
+    entityType: "scene",
+    entityId: id,
+    revisionId,
+    content: JSON.stringify(doc.toJSON()),
+    currentContent: head!.content,
+    expectedVersion: head!.version,
+    charCount: doc.textContent.length,
+    placedBeatPreview: null,
+  });
+}
+
+it("ノートの版を復元した後も、保存と改題が続けられる", async () => {
+  const id = "note-restore";
+  await create(id, "note");
+  const first = documentWithSource("最初の本文");
+  const binding = await saveEditor((await load(id)).binding, first);
+  const revisionId = await keepRevision(id, first);
+  await saveEditor(binding, documentWithSource("書き直した本文"));
+
+  await restore(id, revisionId, first);
+  const restored = await load(id);
+  expect(restored.content).toEqual(first.toJSON());
+
+  const next = await saveEditor(
+    restored.binding,
+    documentWithSource("復元の後の本文"),
+  );
+  const tree = await renderer("@/features/tree/api");
+  await tree.updateNode(id, { title: "復元後の改題" });
+  await saveEditor(next, documentWithSource("改題の後の本文"));
+});
+
+it("伏線の印があるノートの版を復元した後も、保存すると印の位置に行が合う", async () => {
+  const id = "note-restore-foreshadow";
+  await create(id, "note");
+  const { createForeshadow } = await renderer("@/features/foreshadow/api");
+  await createForeshadow({
+    id: "restore-fs",
+    projectId: PROJECT,
+    title: "復元の伏線",
+  });
+  const marked = (prefix: string) =>
+    schema.node("doc", null, [
+      schema.node("paragraph", null, [
+        ...(prefix ? [schema.text(prefix)] : []),
+        schema.text("設置", [
+          schema.mark("foreshadowSetup", {
+            setupId: "restore-setup",
+            foreshadowId: "restore-fs",
+          }),
+        ]),
+      ]),
+    ]);
+  const setups = () =>
+    rows(
+      "SELECT from_pos, is_orphan FROM foreshadow_setups WHERE scene_id = ?",
+      [id],
+    );
+
+  const first = marked("");
+  const binding = await saveEditor((await load(id)).binding, first);
+  const revisionId = await keepRevision(id, first);
+  await saveEditor(binding, marked("前の文"));
+  expect(await setups()).toEqual([{ from_pos: 4, is_orphan: 0 }]);
+
+  await restore(id, revisionId, first);
+  await saveEditor((await load(id)).binding, marked("後"));
+  expect(await setups()).toEqual([{ from_pos: 2, is_orphan: 0 }]);
 });

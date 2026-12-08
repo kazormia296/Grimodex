@@ -126,6 +126,8 @@ export function useCodexFieldDraft(options: {
       value.current = draft.value;
       base.saved[field] = draft.base;
       base.restored.add(field);
+      // 戻した下書きは手元の文。「保持」で書く側に数える。
+      base.edited.add(field);
       show(draft.value);
       autoSave.schedule();
       void autoSave.flush().catch(() => {});
