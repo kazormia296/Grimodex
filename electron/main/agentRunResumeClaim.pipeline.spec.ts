@@ -240,6 +240,8 @@ async function openMain(
     recording,
     sender,
     invoke,
+    // 画面が AI の命令を送るのと同じ製品の router。agentRunRecorder.pipeline.spec.ts と同じ呼び方。
+    route: invoke,
     readCandidate,
   };
 }
@@ -991,11 +993,12 @@ it("6 承認交換が発行した許可は claimed 後の製品 IPC では使え
   const { grant } = f.approvalOutcome;
   const { projectId } = f.turn;
   const { id: foreshadowId, baseVersion, title } = writeTool.input;
-  const requestId = agentAuthorityRequestId(
-    writeTool.name,
+  const requestId = agentAuthorityRequestId({
+    toolName: writeTool.name,
     projectId,
-    writeTool.id,
-  );
+    executionId,
+    toolCallId: writeTool.id,
+  });
   const ledger = JSON.parse(
     f.before.run.tool_call_ledger,
   ) as AgentRunLedgerEntry[];
@@ -1020,7 +1023,7 @@ it("6 承認交換が発行した許可は claimed 後の製品 IPC では使え
   // 失効していない承認許可なら、台帳で拒まれる場合も先に方針を再読する。
   const policyRead = vi.spyOn(f.native, "dbExecute");
   await expect(
-    f.invoke("agent_foreshadow_update", {
+    f.route("agent_foreshadow_update", {
       payload: {
         projectId,
         requestId,
