@@ -328,3 +328,11 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 実測（2026-12-08、実 Native と製品の承認の交換）：承認を**却下**した回は、Interaction が `resolved`（rejected）、capability が `awaiting_approval`、実行状態が `failed` になる（交換が却下と `superseded` の後に `failed` を書く）。第 5 節の表は `pending` の行だけを固定文にするので、この回は「止めて見せる」で `not_resumable`（claim せず版も変わらない。結果の記録の有無に依らない）。コードは表どおりで、表の行が製品の書く値に無い。**7b では表を変えない。**一覧の結線と旗を開ける前に決める（案：`rejected`・`superseded` で `failed` かつ capability が `not_issued`／`awaiting_approval` なら、その語の固定文）。決まるまでは止まる側。
 - 残る限界（Codex の再点検）：`interruptSender` だけの呼び出しは sender の世代を変えないので、まだ登録の無い claim を止めない（前からの動き。sender の喪失・再読込は世代の確認が adopt を止める）。実 Native の試験のうち、承認の回答は交換の直接呼び、実行済みの状態は台帳の直接更新、持ち主が消える試験の claim は Native の直接呼びで、画面からの一連の操作は 5b の後まで未確認。
 - 決定（2026-12-08、統合の回答。A3 の旗を開ける前に実装する。**今は実装しない**）：`rejected`・`superseded` の Interaction で実行状態が `failed` の行は、**許可が一度も出ておらず、書込みを始めていないと記録で確かめられる場合だけ**、その語の固定文にする（再実行しない）。許可が出た後の `failed` と、書込みの有無が分からない行は、今までどおり再開させない。実装の時に、台帳の capability の状態（`not_issued`／`awaiting_approval`）だけで「一度も出ていない」と言えるか（状態が後戻りする経路が無いこと、発行の時に付く `mainOwnedProvenanceId` との関係）を確かめる。言えない行は止める側のままにする。
+
+### DR-A3R-20 再開した回で道具を書けるようにする順（2026-12-08、SessionTasks の指摘と読み取りの調査）
+
+- 事実：`adoptResume` は保存した応答の `executionId` を `scope.executions` に登録しないので、再開した回の `resolveRun` は `unrecorded`。記録が有効なら許可が出ず、書き込みは拒まれる（安全側）。登録だけでは保存済みの道具に許可は出ない（束は許可を持たず、古い許可は claim の流れで失効する）。
+- 事実（コードで確認、未実測）：Native の台帳の更新は、capability と実行状態を別々に検査する（`agent_runs.rs` の `update_tool_call`）。実行状態が `committed`／`failed` でも、capability が `not_issued`／`awaiting_approval` の行は、発行と消費へ進める。今は回が引けないので再開した回からは届かない。
+- 決定（順。①の前に②③を入れない）：① Native の台帳の更新で、`awaiting_approval`・`issued`・`consumed` への遷移に、同じ取引で実行状態 `pending` を要求する。② 記録器は、claim の後に照合した台帳から**再実行の対象の道具の `executionId` だけ**を、ACK の成功の時に登録する（衝突の `null` は保つ）。新しい許可は `(executionId, toolCallId, 道具名, 引数の digest)` が一致する行に限る。③ 許可の出し直し（承認の要る道具は段 8 のカード）。
+- ②で確かめる点（調査の指摘。自分では未確認）：`resolveRun` の `transact` の列の中の検査に `interruptRequested` が無い／`isCurrent`・`transact` は ACK を条件にしない／`propose_scene_body` は Native で `requestId` を使わず、届くたびに提案の行を作る（書いた後・台帳の更新の前に落ちると、再実行で提案が 2 件になり得る）。
+- 元の試行が書き込み済みで台帳が `pending` のまま落ちた時、Codex と木の書き手は provenance も照合するので、出し直した許可では「違う内容の再利用」で拒まれる（二重には書かない。画面には失敗に見える）。扱いは commit の証跡の段で決める。
