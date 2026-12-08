@@ -61,6 +61,7 @@ import type { ExternalRoot, FileEvent, ScanResult, ScannedFile } from "./types";
 import { EXTERNAL_ROOTS_KEY } from "./types";
 import { cancelWriteBack, hasPendingWriteBack } from "./writeBack";
 import {
+  beginDiskScan,
   forgetDiskContents,
   isKnownDiskContent,
   rememberDiskContent,
@@ -725,6 +726,7 @@ async function doInitializeExternalMounts(
       assertMountAuthorityCurrent(isCurrent);
       let scan: ScanResult;
       try {
+        beginDiskScan();
         scan = await mountApi.registerMount(root.id, root.path, root.label);
         if (!isCurrent()) {
           try {
@@ -911,6 +913,7 @@ async function addExternalMountWithAuthority(
   const id = crypto.randomUUID();
   const resolvedLabel = label ?? basename(path);
   const root: ExternalRoot = { id, path, label: resolvedLabel };
+  beginDiskScan();
   const scan = await mountApi.registerMount(id, path, resolvedLabel);
   if (!isCurrent()) {
     try {
@@ -1383,8 +1386,8 @@ function isSameBody(persisted: string, markdown: string): boolean {
 }
 
 /**
- * 排他を取り、未保存が無ければ取り込む（未保存があれば false）。load は排他の中で
- * 呼び、null なら何も書かない。
+ * 排他を取り、未保存が無ければ取り込む。load は排他の中で呼ぶ。未保存があるか
+ * load が null なら、何も書かずに false。
  */
 function importUnlessLocalDraft(
   target: { nodeId: string; rootId: string; relPath: string },
@@ -1407,19 +1410,18 @@ function importUnlessLocalDraft(
       if (hasLocalSceneDraft(nodeId)) return false;
       const incoming = await load();
       assertMountAuthorityCurrent(isCurrent);
-      if (incoming) {
-        await applyExternalContent(
-          nodeId,
-          rootId,
-          relPath,
-          incoming.content,
-          incoming.mtime,
-          projectId,
-          isCurrent,
-          workspaceOpenRevision,
-          markAuthoritativeMutation,
-        );
-      }
+      if (!incoming) return false;
+      await applyExternalContent(
+        nodeId,
+        rootId,
+        relPath,
+        incoming.content,
+        incoming.mtime,
+        projectId,
+        isCurrent,
+        workspaceOpenRevision,
+        markAuthoritativeMutation,
+      );
       return true;
     },
     // 書いた時は applyExternalContent が markAuthoritativeMutation を呼ぶ。
@@ -1441,34 +1443,33 @@ async function syncFileCache(
   const persistedContent =
     knownPersistedContent ?? (await loadSceneContent(nodeId));
   assertMountAuthorityCurrent(isCurrent);
-  let content = file.content;
-  let bodyChanged = !isSameBody(persistedContent, content);
+  const bodyChanged = !isSameBody(persistedContent, file.content);
   const parsed = parseSourceUri(uri);
-  if (bodyChanged && parsed) {
+  if (
+    bodyChanged &&
+    parsed &&
+    !hasLocalSceneDraft(nodeId) &&
+    canScheduleQuiescenceMutation()
+  ) {
     const { rootId, relPath } = parsed;
-    // 未保存の無い場面は、取り込んで開いている画面に再読込を知らせる。
-    const imported =
-      !hasLocalSceneDraft(nodeId) &&
-      canScheduleQuiescenceMutation() &&
-      (await importUnlessLocalDraft(
-        { nodeId, rootId, relPath },
-        async () => {
-          const latest = await mountApi.readExternalFile(rootId, relPath);
-          if (isKnownDiskContent(nodeId, uri, latest)) return null;
-          const mtime = await mountApi.getExternalFileMtime(rootId, relPath);
-          return { content: latest, mtime };
-        },
-        projectId,
-        isCurrent,
-      ));
+    // 未保存の無い場面は、取り込んで開いている画面に再読込を知らせる。ディスクが
+    // 走査の時のままでなければ取り込まず、下の今までの書込みにする。
+    const imported = await importUnlessLocalDraft(
+      { nodeId, rootId, relPath },
+      async () => {
+        const latest = await mountApi
+          .readExternalFile(rootId, relPath)
+          .catch(() => null);
+        return latest === file.content
+          ? { content: latest, mtime: file.mtime }
+          : null;
+      },
+      projectId,
+      isCurrent,
+    );
     if (imported) return;
-    // 走査の読みは古いことがある（その後の書き戻し）。読み直して判定する。
-    content = await mountApi.readExternalFile(rootId, relPath);
-    assertMountAuthorityCurrent(isCurrent);
-    if (isKnownDiskContent(nodeId, uri, content)) return;
-    bodyChanged = !isSameBody(persistedContent, content);
   }
-  const pmJson = JSON.stringify(markdownToPmJson(content));
+  const pmJson = JSON.stringify(markdownToPmJson(file.content));
   const charCount = countSceneBodyCharsFromJson(pmJson);
   if (bodyChanged) {
     await saveSceneContent(nodeId, {
@@ -1497,7 +1498,7 @@ async function syncFileCache(
     await rebaselineScenesAtTail(projectId, [nodeId]);
     assertMountAuthorityCurrent(isCurrent);
   }
-  rememberDiskContent(nodeId, uri, content);
+  rememberDiskContent(nodeId, uri, file.content);
   scheduleSceneIndex(nodeId);
 }
 
@@ -1952,6 +1953,7 @@ async function handleFileAdded(
   let scan: ScanResult;
   let fileHash: string;
   try {
+    beginDiskScan();
     scan = await mountApi.scanMount(root.id);
     assertMountAuthorityCurrent(isCurrent);
     const scannedFile = scan.files.find((file) => file.relPath === relPath);

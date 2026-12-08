@@ -1,6 +1,8 @@
 // 場面ごとの「アプリが前に取り込んだか書いた、ディスクの内容」。メモリだけに持つ。
 // 再走査は、この内容のままの file の DB を書き換えない（書き戻し待ちは DB が先）。
 const baselines = new Map<string, string[]>();
+// 走査を始めた後に置き換えた直前の内容。走査の読みが古いことを見分ける。
+const replaced = new Map<string, string>();
 const keyOf = (nodeId: string, sourceUri: string) => `${nodeId}\n${sourceUri}`;
 const lf = (content: string) => content.replace(/\r\n/g, "\n");
 
@@ -12,8 +14,12 @@ export function rememberDiskContent(
   pending = false,
 ): void {
   const key = keyOf(nodeId, sourceUri);
-  const previous = pending ? (baselines.get(key) ?? []) : [];
-  baselines.set(key, [...previous, lf(content)]);
+  const next = lf(content);
+  const previous = baselines.get(key) ?? [];
+  if (!pending && previous.length > 0 && previous[0] !== next) {
+    replaced.set(key, previous[0]);
+  }
+  baselines.set(key, pending ? [...previous, next] : [next]);
 }
 
 export function isKnownDiskContent(
@@ -21,9 +27,18 @@ export function isKnownDiskContent(
   sourceUri: string,
   content: string,
 ): boolean {
-  const known = baselines.get(keyOf(nodeId, sourceUri));
-  return known?.includes(lf(content)) ?? false;
+  const key = keyOf(nodeId, sourceUri);
+  const text = lf(content);
+  return (
+    replaced.get(key) === text || (baselines.get(key)?.includes(text) ?? false)
+  );
 }
 
+/** 走査の直前に呼ぶ。 */
+export const beginDiskScan = (): void => replaced.clear();
+
 /** project を開き直す時に捨てる（DB が差し替わっていることがある）。 */
-export const forgetDiskContents = (): void => baselines.clear();
+export function forgetDiskContents(): void {
+  baselines.clear();
+  replaced.clear();
+}

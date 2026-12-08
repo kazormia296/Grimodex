@@ -2392,4 +2392,66 @@ describe("再走査の本文の取り込み", () => {
     expect(sceneSaves()).toHaveLength(1);
     expect(reloaded).toEqual([]);
   });
+
+  /** 走査が stale を読んだ後に、next の書き戻しが終わる再走査。 */
+  async function rescanOverWriteBack(db: string, stale: string, next: string) {
+    mockLoadSceneContents.mockResolvedValue(new Map([["scene-existing", db]]));
+    mockLoadSceneContent.mockResolvedValue(db);
+    mockReadExternalFile.mockResolvedValue(`${next}\n`);
+    mockScanMount.mockImplementationOnce(async () => {
+      const files = [
+        await scanned("chapter/01.md", stale),
+        await scanned("chapter/02.md", "other\n"),
+      ];
+      scheduleWriteBack("scene-existing", sceneUri, body(next));
+      await flushAllWriteBacksStrict();
+      return { dirs: [], files };
+    });
+    await handleFileEvent({ rootId, relPath: "chapter/02.md", kind: "added" });
+  }
+
+  // 一括で読んだ DB が、書き戻しの前（old）と後（new）の両方。
+  it.each(["old", "new"])(
+    "再走査の途中で書き戻しが終わった古い読みでは、DB も控えも戻さない（DB=%s）",
+    async (loaded) => {
+      await mount(body("old"), "old\n");
+      mockSaveSceneContent.mockClear();
+      await rescanOverWriteBack(body(loaded), "old\n", "new");
+      expect(sceneSaves()).toEqual([]);
+      // その後で外が old に戻したら、取り込む。
+      await rescan(body("new"), "old\n");
+      expect(sceneSaves()).toHaveLength(1);
+      expect(sceneSaves()[0][1].content).toBe(body("old"));
+    },
+  );
+
+  it("書き戻しに置き換えられた外の本文は、走査の読みを DB に残す", async () => {
+    await mount(body("old"), "old\n");
+    mockSaveSceneContent.mockClear();
+    await rescanOverWriteBack(body("local"), "external\n", "local");
+    expect(sceneSaves()).toHaveLength(1);
+    expect(sceneSaves()[0][1].content).toBe(body("external"));
+    expect(reloaded).toEqual([]);
+  });
+
+  it("走査の後に file が消えても、再走査を最後まで進める", async () => {
+    await mount(body("old"), "old\n");
+    mockCreateNode.mockClear();
+    mockReadExternalFile.mockRejectedValue(new Error("not found"));
+    mockScanMount.mockResolvedValue({
+      dirs: [],
+      files: [
+        await scanned("chapter/01.md", "external\n"),
+        await scanned("chapter/02.md", "other\n"),
+      ],
+    });
+    await handleFileEvent({ rootId, relPath: "chapter/02.md", kind: "added" });
+    expect(
+      mockCreateNode.mock.calls.some(
+        ([params]) =>
+          (params as { sourceUri?: string }).sourceUri ===
+          buildSourceUri(rootId, "chapter/02.md"),
+      ),
+    ).toBe(true);
+  });
 });
