@@ -17,7 +17,7 @@ import {
 import {
   executeTool,
   executeReadOnlyTool,
-} from "@/features/chat/agent/toolExecutors";
+} from "@/features/chat/agent/toolExecutorsLazy";
 import { useAiSettingsStore } from "@/features/chat/store";
 import { recordAiUsage } from "@/features/ai-usage/recordAiUsage";
 import {
