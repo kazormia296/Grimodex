@@ -102,6 +102,9 @@ export interface PhaseState {
 }
 
 const phaseEntryGenerations = new Map<string, number>();
+// 読み込みを出した順の番号と、項目ごとに store へ入った番号。
+let phaseLoadSequence = 0;
+const appliedPhaseLoads = new Map<string, number>();
 const phaseHistoryVersionAliases = new Map<string, Map<number, number>>();
 
 function phaseEntryGeneration(entryId: string): number {
@@ -303,6 +306,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
   async loadPhasesForEntry(entryId) {
     const epoch = get().projectEpoch;
     const entryGeneration = phaseEntryGeneration(entryId);
+    const sequence = ++phaseLoadSequence;
     const restartIfSuperseded = (): boolean => {
       const state = get();
       if (state.projectEpoch !== epoch) return true;
@@ -329,6 +333,9 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
     }
 
     if (restartIfSuperseded()) return;
+    // 後に出した読み込みがもう入っていれば、この応答は古い。
+    if ((appliedPhaseLoads.get(entryId) ?? 0) > sequence) return;
+    appliedPhaseLoads.set(entryId, sequence);
     set((state) => {
       if (state.projectEpoch !== epoch) return state;
 
