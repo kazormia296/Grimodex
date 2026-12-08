@@ -33,6 +33,7 @@ import {
   runTimelapseEditorBodyWrite,
   runTimelapseMutation,
 } from "@/features/timelapse/bodyWriteMode";
+import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 import type {
   TimelapseCoverageProof,
   TimelapseDocumentRef,
@@ -281,6 +282,8 @@ export async function createCodexEntry(
   opts?: {
     suppressImeExport?: boolean;
     writeContext?: CanonicalWriteContext;
+    /** Only the scan import passes this (see `runScanStagingMutation`). */
+    scanStagingImport?: boolean;
   },
 ): Promise<CodexEntryWriteResult> {
   const writeContext = opts?.writeContext ?? createCanonicalWriteContext();
@@ -314,6 +317,7 @@ export async function createCodexEntry(
         chatMessageId: null,
         traceId: null,
         authorshipSpans: [],
+        ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
       },
     });
     const created = await getCodexEntry(data.projectId, result.entityId);
@@ -327,6 +331,9 @@ export async function createCodexEntry(
       undoJournalId: result.undoJournalId,
     });
   };
+  if (opts?.scanStagingImport) {
+    return runScanStagingMutation(data.projectId, write);
+  }
   if (data.content === undefined) {
     return runTimelapseMutation(data.projectId, write);
   }
@@ -384,6 +391,8 @@ interface CodexEntryUpdateOptions {
   baseVersion?: number;
   suppressImeExport?: boolean;
   writeContext?: CanonicalWriteContext;
+  /** Only the scan import passes this (see `runScanStagingMutation`). */
+  scanStagingImport?: boolean;
   /** Opaque proof source issued by the loaded TipTap document. */
   timelapseDocument?: TimelapseDocumentRef;
   /** Draft was admitted before a lifecycle lease began draining autosaves. */
@@ -451,6 +460,7 @@ async function commitCodexEntryUpdate(
         surface: "manual",
         entryId: id,
         baseVersion,
+        ...(opts?.scanStagingImport ? { requireScanStaging: true } : {}),
         ...(data.type !== undefined ? { typeSlug: data.type } : {}),
         ...(data.name !== undefined ? { name: nativeNullable(data.name) } : {}),
         ...(data.summary !== undefined
@@ -562,6 +572,12 @@ export function updateCodexEntry(
     commitCodexEntryUpdate(projectId, id, data, opts, coverage);
   const project = (committed: CodexUpdateCommit | null) =>
     projectCodexEntryUpdate(projectId, id, data, opts, committed);
+
+  if (opts?.scanStagingImport) {
+    return runScanStagingMutation(projectId, async () =>
+      project(await commit(undefined)),
+    );
+  }
 
   if (data.content !== undefined && opts?.ownSaveCapture) {
     return runTimelapseEditorBodyWrite(

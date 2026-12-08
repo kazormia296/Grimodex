@@ -316,6 +316,8 @@ export function useEditorPaneSave({
             savedDoc: doc,
             foreshadowRows: persistedForeshadows,
           },
+          undefined,
+          snapshot.binding.loadedVersion,
         );
       } finally {
         markEnd("editor.save.durableComplete");
@@ -569,6 +571,7 @@ export function useEditorPaneSave({
       persistedContent?: object,
       context?: PersistedPeerContext,
       bodylessFrom?: number,
+      comparedVersion?: number,
     ) => {
       if (!inputProjectionReadyRef.current) return;
       const currentBinding = mutationGate.captureSave()?.binding;
@@ -611,6 +614,17 @@ export function useEditorPaneSave({
           editor: currentEditor,
           projectionKey: inputProjectionKeyRef.current,
         };
+        return;
+      }
+      // Phase の版は、本文を受けないなら、相手が照合した版が自分の版の時だけ進める。
+      // 違えば間に別の書込みがあり、版だけ進めると次の保存がそれを上書きする。
+      if (
+        !persistedContent &&
+        binding.kind === "codex" &&
+        binding.phaseId &&
+        (comparedVersion === undefined ||
+          currentBinding?.loadedVersion !== comparedVersion)
+      ) {
         return;
       }
       // 本文の無い通知で版を進めるのは、保存した本文を持つ（advance）か当てる（adopt）

@@ -19,7 +19,7 @@ import type {
   NewCodexEntry,
 } from "./api";
 import { CodexVersionConflictError } from "./occ";
-import { writtenVersionOf } from "./writtenVersion";
+import { historyStepVersions, stopHistoryLinking } from "./historyVersionLink";
 import { listCodexTypes, type CodexType } from "./typeApi";
 import { searchCodexEntries } from "./search";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -639,8 +639,13 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
     const receipt = updated.__writeReceipt;
     const undoWrite = codexHistoryWriteLease("undo", receipt);
     const redoWrite = codexHistoryWriteLease("redo", receipt);
-    let undoBaseVersion = writtenVersionOf(updated);
-    let redoBaseVersion: number | undefined;
+    const versions = historyStepVersions(
+      getCurrentProjectId(),
+      id,
+      before,
+      updated,
+      data,
+    );
 
     useGlobalHistoryStore.getState().push({
       kind: "codex",
@@ -652,12 +657,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           id,
           undoPatch as StructuralPatch,
           {
-            baseVersion: undoBaseVersion,
+            baseVersion: versions.undoBase(),
             writeContext: undoWrite.acquire(),
           },
         );
         if (restored) {
-          redoBaseVersion = writtenVersionOf(restored);
+          versions.undone(restored);
           undoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? restored : e)),
@@ -676,12 +681,12 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
           id,
           redoPatch,
           {
-            baseVersion: redoBaseVersion,
+            baseVersion: versions.redoBase(),
             writeContext: redoWrite.acquire(),
           },
         );
         if (reapplied) {
-          undoBaseVersion = writtenVersionOf(reapplied);
+          versions.redone(reapplied);
           redoWrite.committed();
           set((state) => ({
             entries: state.entries.map((e) => (e.id === id ? reapplied : e)),
@@ -784,36 +789,39 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       const receipt = updated.__writeReceipt;
       const undoWrite = codexHistoryWriteLease("undo", receipt);
       const redoWrite = codexHistoryWriteLease("redo", receipt);
-      let undoBaseVersion = writtenVersionOf(updated);
-      let redoBaseVersion: number | undefined;
+      const versions = historyStepVersions(
+        projectId,
+        id,
+        before,
+        updated,
+        changedPatch,
+      );
       useGlobalHistoryStore.getState().push({
         kind: "codex",
         label: labelForPatch(changedPatch),
         entityId: id,
         async undo() {
           const restored = await updateCodexEntry(projectId, id, undoPatch, {
-            baseVersion: undoBaseVersion,
+            baseVersion: versions.undoBase(),
             writeContext: undoWrite.acquire(),
           });
           if (!restored) return;
-          redoBaseVersion = writtenVersionOf(restored);
+          versions.undone(restored);
           undoWrite.committed();
           syncUpdatedEntry(restored);
         },
         async redo() {
+          const baseVersion = versions.redoBase();
           const reapplied = await updateCodexEntry(
             projectId,
             id,
             redoPatch,
-            redoBaseVersion === undefined
+            baseVersion === undefined
               ? { writeContext: redoWrite.acquire() }
-              : {
-                  baseVersion: redoBaseVersion,
-                  writeContext: redoWrite.acquire(),
-                },
+              : { baseVersion, writeContext: redoWrite.acquire() },
           );
           if (!reapplied) return;
-          undoBaseVersion = writtenVersionOf(reapplied);
+          versions.redone(reapplied);
           redoWrite.committed();
           syncUpdatedEntry(reapplied);
         },
@@ -1002,6 +1010,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
 
   remove: async (id) => {
     const before = get().entries.find((e) => e.id === id);
+    stopHistoryLinking(getCurrentProjectId(), id);
     const stickies = createOwnerStickyMemory(getCurrentProjectId());
     // フェーズ（hidden を含む）は削除で消えるので、ゴミ箱の記録のために削除の前に読む。
     let phases: CodexPhaseSnapshot | undefined;

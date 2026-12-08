@@ -686,6 +686,52 @@ describe("DA-2b typed writers through the real router, gate and Native", () => {
     });
   });
 
+  it("a restricted deletion records which rows lost their chat source, and only their ids", async () => {
+    const rig = await startMain(newAppData());
+    const ws = await seedWorkspace(rig);
+    // The protected tables take no generic SQL, so the sourced rows are written
+    // from another process (with no recorded state, as after an upgrade).
+    writeFromAnotherProcess(ws.path, [
+      `INSERT INTO codex_entries(id, project_id, name, source_chat_message_id) VALUES ('cw-sourced-codex', '${ws.projectId}', 'x', 'cw-m2')`,
+      `INSERT INTO snippets(id, project_id, title, source_chat_message_id) VALUES ('cw-sourced-snippet', '${ws.projectId}', 'x', 'cw-m4')`,
+    ]);
+    await rig.activate();
+    expect(rig.gate.restricted).toBe(true);
+    const records = async () =>
+      dbRows<{ payload: string }>(
+        await rig.route("db_execute", {
+          sql: "SELECT payload FROM change_events WHERE op_type = 'chat.source-unlink' ORDER BY sequence",
+          params: [],
+          method: "all",
+        }),
+      ).map(({ payload }) => JSON.parse(payload) as unknown);
+    const scope = {
+      expectedWorkspacePath: ws.path,
+      projectId: ws.projectId,
+    };
+
+    ok(
+      await rig.route("chat_messages_delete", {
+        payload: { ...scope, sessionId: "cw-a", messageIds: ["cw-m2"] },
+      }),
+    );
+    const first = {
+      codexEntryIds: ["cw-sourced-codex"],
+      snippetIds: [],
+    };
+    expect(await records()).toEqual([first]);
+
+    ok(await rig.route("chat_project_history_clear", { payload: scope }));
+    expect(await records()).toEqual([
+      first,
+      // The sample has a snippet taken from its own chat.
+      {
+        codexEntryIds: [],
+        snippetIds: ["cw-sourced-snippet", "sample-snippet-1"],
+      },
+    ]);
+  });
+
   it("an unterminated generation attempt refuses every deletion and deletes nothing", async () => {
     const rig = await startMain(newAppData());
     const ws = await seedWorkspace(rig);

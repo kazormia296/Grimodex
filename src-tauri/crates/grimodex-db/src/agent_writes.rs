@@ -3675,7 +3675,7 @@ pub fn agent_codex_create_impl(
     payload: AgentCodexCreatePayload,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, None, None)
+    agent_codex_create_internal(db, payload, None, None, false)
 }
 
 pub fn agent_codex_create_with_tags_impl(
@@ -3684,7 +3684,7 @@ pub fn agent_codex_create_with_tags_impl(
     tags: Option<&[String]>,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, tags, None)
+    agent_codex_create_internal(db, payload, tags, None, false)
 }
 
 pub fn renderer_codex_create_impl(
@@ -3693,7 +3693,28 @@ pub fn renderer_codex_create_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_create_internal(db, payload, None, Some(context))
+    agent_codex_create_internal(db, payload, None, Some(context), false)
+}
+
+/// `codex_create` only. The AI tool command shares `renderer_codex_create_impl`
+/// and therefore cannot carry `requireScanStaging`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RendererCodexCreateWire {
+    #[serde(flatten)]
+    pub payload: AgentCodexCreatePayload,
+    #[serde(default)]
+    pub require_scan_staging: bool,
+}
+
+pub fn renderer_codex_create_wire_impl(
+    db: &Database,
+    wire: RendererCodexCreateWire,
+    context: RendererCanonicalWriteContext,
+) -> anyhow::Result<Value> {
+    let payload = wire.payload;
+    validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    agent_codex_create_internal(db, payload, None, Some(context), wire.require_scan_staging)
 }
 
 fn agent_codex_create_internal(
@@ -3701,6 +3722,7 @@ fn agent_codex_create_internal(
     payload: AgentCodexCreatePayload,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
+    require_scan_staging: bool,
 ) -> anyhow::Result<Value> {
     let request_hash = match renderer_context.as_ref() {
         Some(context) => {
@@ -3775,6 +3797,13 @@ fn agent_codex_create_internal(
                 &payload.project_id,
                 renderer_context.as_ref(),
             )?;
+            if require_scan_staging {
+                crate::scan_staging_authority::require_scan_staging(
+                    conn,
+                    &payload.project_id,
+                    &[("codex_entries", parent_id.as_deref())],
+                )?;
+            }
             if let Some(context) = renderer_context.as_ref() {
                 if let Some(restored) = restore_renderer_codex_delete_cascade_in_tx(
                     conn,
@@ -3939,7 +3968,7 @@ pub fn agent_codex_update_impl(
     db: &Database,
     payload: AgentCodexUpdatePayload,
 ) -> anyhow::Result<Value> {
-    agent_codex_update_internal(db, payload, None, None, None)
+    agent_codex_update_internal(db, payload, None, None, None, false)
 }
 
 pub fn agent_codex_update_with_request_impl(
@@ -3948,7 +3977,7 @@ pub fn agent_codex_update_with_request_impl(
     request_id: Option<&str>,
     tags: Option<&[String]>,
 ) -> anyhow::Result<Value> {
-    agent_codex_update_internal(db, payload, request_id, tags, None)
+    agent_codex_update_internal(db, payload, request_id, tags, None, false)
 }
 
 pub fn renderer_codex_update_impl(
@@ -3957,7 +3986,34 @@ pub fn renderer_codex_update_impl(
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
-    agent_codex_update_internal(db, payload, None, None, Some(context))
+    agent_codex_update_internal(db, payload, None, None, Some(context), false)
+}
+
+/// `codex_update` only; see `RendererCodexCreateWire`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RendererCodexUpdateWire {
+    #[serde(flatten)]
+    pub payload: AgentCodexUpdatePayload,
+    #[serde(default)]
+    pub require_scan_staging: bool,
+}
+
+pub fn renderer_codex_update_wire_impl(
+    db: &Database,
+    wire: RendererCodexUpdateWire,
+    context: RendererCanonicalWriteContext,
+) -> anyhow::Result<Value> {
+    let payload = wire.payload;
+    validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
+    agent_codex_update_internal(
+        db,
+        payload,
+        None,
+        None,
+        Some(context),
+        wire.require_scan_staging,
+    )
 }
 
 fn agent_codex_update_internal(
@@ -3966,6 +4022,7 @@ fn agent_codex_update_internal(
     legacy_request_id: Option<&str>,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
+    require_scan_staging: bool,
 ) -> anyhow::Result<Value> {
     let request_id = renderer_context
         .as_ref()
@@ -4023,6 +4080,16 @@ fn agent_codex_update_internal(
                 &payload.project_id,
                 renderer_context.as_ref(),
             )?;
+            if require_scan_staging {
+                crate::scan_staging_authority::require_scan_staging(
+                    conn,
+                    &payload.project_id,
+                    &[
+                        ("codex_entries", Some(payload.entry_id.as_str())),
+                        ("codex_entries", payload.parent_id.as_deref()),
+                    ],
+                )?;
+            }
             let manual_fields = manual_update_fields(&payload);
             let mut authority_paths = manual_fields
                 .iter()

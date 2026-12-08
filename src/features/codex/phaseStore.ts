@@ -23,6 +23,11 @@ import {
 } from "./context/sceneTimeIndex";
 import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
+import {
+  createEditorInstanceId,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
 
 export interface PhaseState {
   /** Project-bound async work is allowed to publish only within this epoch. */
@@ -141,6 +146,35 @@ function advancePhaseHistoryVersion(
   const aliases = phaseHistoryVersionAliases.get(phaseId) ?? new Map();
   aliases.set(logicalVersion, persistedVersion);
   phaseHistoryVersionAliases.set(phaseId, aliases);
+}
+
+const phaseFieldsWriterId = createEditorInstanceId("phase-fields");
+
+/**
+ * 独自項目だけの書込み。段階の版は進むが要約と本文は変わらないので、開いている欄と
+ * 中央に版の進みを知らせる。受け手は、持つ版がこの書込みの照合した版の時だけ進む。
+ */
+async function patchPhaseFields(input: {
+  phaseId: string;
+  baseVersion: number;
+  detailOverrides: phaseApi.PatchPhaseAggregateInput["detailOverrides"];
+}): Promise<phaseApi.PatchPhaseAggregateResult> {
+  const result = await phaseApi.patchPhaseAggregate(input);
+  const documentKey = {
+    kind: "codex",
+    id: result.phase.entryId,
+    phaseId: input.phaseId,
+  } satisfies DocumentKey;
+  announcePersistedBinding(
+    documentKey,
+    phaseFieldsWriterId,
+    { ...documentKey, loadedVersion: result.phase.version },
+    undefined,
+    undefined,
+    input.baseVersion,
+    input.baseVersion,
+  );
+  return result;
 }
 
 function notifyPhaseDocumentWrite(
@@ -782,7 +816,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
     let result: phaseApi.PatchPhaseAggregateResult;
     try {
-      result = await phaseApi.patchPhaseAggregate({
+      result = await patchPhaseFields({
         phaseId,
         baseVersion: loadedVersion,
         detailOverrides,
@@ -864,7 +898,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
               ];
         invalidatePhaseEntryLoads(cap.entryId);
         try {
-          const patched = await phaseApi.patchPhaseAggregate({
+          const patched = await patchPhaseFields({
             phaseId: cap.phaseId,
             baseVersion: currentPhase.version,
             detailOverrides: next,
@@ -919,7 +953,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         ];
         invalidatePhaseEntryLoads(cap.entryId);
         try {
-          const patched = await phaseApi.patchPhaseAggregate({
+          const patched = await patchPhaseFields({
             phaseId: cap.phaseId,
             baseVersion: currentPhase.version,
             detailOverrides: next,
@@ -982,7 +1016,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
     let result: phaseApi.PatchPhaseAggregateResult;
     try {
-      result = await phaseApi.patchPhaseAggregate({
+      result = await patchPhaseFields({
         phaseId,
         baseVersion: loadedVersion,
         detailOverrides,
@@ -1054,7 +1088,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         ];
         invalidatePhaseEntryLoads(cap.entryId);
         try {
-          const patched = await phaseApi.patchPhaseAggregate({
+          const patched = await patchPhaseFields({
             phaseId: cap.override.phaseId,
             baseVersion: currentPhase.version,
             detailOverrides: next,
@@ -1106,7 +1140,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           }));
         invalidatePhaseEntryLoads(cap.entryId);
         try {
-          const patched = await phaseApi.patchPhaseAggregate({
+          const patched = await patchPhaseFields({
             phaseId: cap.override.phaseId,
             baseVersion: currentPhase.version,
             detailOverrides: next,
