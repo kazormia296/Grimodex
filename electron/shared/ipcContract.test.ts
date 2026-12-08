@@ -14653,3 +14653,60 @@ describe("resolveRequiredAiKeyAndSettings is shared, not copied (MP-3b, DR-MP3-1
     expect(settingsReads).toHaveLength(1);
   });
 });
+
+describe("scan import の requireScanStaging", () => {
+  async function dispatch(command: string, payload: Record<string, unknown>) {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      command,
+      { payload },
+      { backend, shell: noShell },
+    );
+    return { env, calls };
+  }
+
+  it("codex_mutate は fields の中の値が真偽でなければ拒む", async () => {
+    const { env, calls } = await dispatch("codex_mutate", {
+      ...mutationIdentity("scan-staging-fields"),
+      operation: "phase.create",
+      fields: { requireScanStaging: "true" },
+    });
+    expect(env.ok).toBe(false);
+    if (!env.ok) expect(env.error).toContain("expected a boolean");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("agent_codex_mutate はこの引数を受け付けない", async () => {
+    for (const value of [true, false]) {
+      const { env, calls } = await dispatch("agent_codex_mutate", {
+        projectId: "p1",
+        sessionId: "s1",
+        requestId: "scan-staging-agent",
+        eventUid: "scan-staging-agent-event",
+        origin: "ai-apply",
+        authorityRoute: "interactive-agent-command",
+        caller: "chat-tool-executor",
+        controls: [
+          "knowledge-write-policy",
+          "stable-request-id",
+          "agent-provenance",
+          "field-authority",
+          "typed-writer",
+          "occ",
+          "undo-journal",
+          "change-event",
+          "change-feed",
+        ],
+        provenance: { requestId: "scan-staging-agent", traceId: "trace-1" },
+        writesAuthorityProtectedField: false,
+        originalTransactionId: null,
+        undoJournalId: null,
+        operation: "phase.create",
+        fields: { requireScanStaging: value },
+      });
+      expect(env.ok).toBe(false);
+      if (!env.ok) expect(env.error).toContain("requireScanStaging");
+      expect(calls).toHaveLength(0);
+    }
+  });
+});
