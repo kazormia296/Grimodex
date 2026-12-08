@@ -635,15 +635,20 @@ export function SnippetDetailContent({
       // The snippet's project and the workspace of this save (DR-DA2B-R3).
       const revisionScope = captureWorkspaceWriteScope(snippet.projectId);
       // 下の本文の捕捉と hold の間には待ちを挟めないので、先に比べる。
-      if (draftBase.restored.size > 0) {
-        await draftBase.assertStillBased({
+      // 照合を待つ間に打ち始めた欄も、照合してから書く。
+      let checked = "";
+      while (draftBase.restored.size > 0) {
+        const current = {
           ...(titleDirtyRef.current && { title: titleRef.current.trim() }),
           ...(contentDirtyRef.current && {
             content: editor && !editor.isDestroyed
               ? editor.getHTML()
               : latestContentRef.current,
           }),
-        });
+        };
+        if (Object.keys(current).join() === checked) break;
+        checked = Object.keys(current).join();
+        await draftBase.assertStillBased(current);
       }
       const content = editor && !editor.isDestroyed
         ? editor.getHTML()

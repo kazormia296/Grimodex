@@ -3,6 +3,8 @@
  * 断片の同じ本文を詳細欄と中央タブで開いても、打った文が失われないこと：中央は
  * 詳細欄の下書きを保存させてから読み、持つ間の詳細欄は本文を読むだけにする。
  */
+import { announcePersistedBinding } from "./editorSaveRegistry";
+import { createEditorInstanceId } from "./document/documentKey";
 import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
 import { paneMockState } from "./editorPaneMocks.testSupport";
 import {
@@ -41,6 +43,7 @@ const h = Object.assign(paneMockState, {
   saves: [] as string[],
   failBody: false,
   failRead: false,
+  gatedReads: 0,
   failTitle: false,
   /** 保存と読みを待たせる（保存の途中と、再読み込みの途中を作る）。 */
   saveGate: null as Promise<void> | null,
@@ -72,7 +75,10 @@ function installBridge() {
     ) => {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
-        if (/from "snippets"/.test(sql) && h.readGate) await h.readGate;
+        if (/from "snippets"/.test(sql) && h.readGate) {
+          h.gatedReads += 1;
+          await h.readGate;
+        }
         if (/from "snippets"/.test(sql) && h.failRead) {
           return { ok: false, error: "read failed" };
         }
@@ -422,6 +428,29 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     expect(h.row!.title).toBe("外の題");
   });
 
+  it("相手が表示と同じ本文を保存した後は、印が残らず保存できる", async () => {
+    const editor = await central();
+    external({ content: html("外の本文") });
+    await conflict();
+    await keepCentral();
+    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    external({ content: html("start.") });
+    await act(async () => {
+      announcePersistedBinding(
+        key,
+        createEditorInstanceId("peer"),
+        { ...key, loadedVersion: Number(h.row!.version) },
+        editor().getJSON(),
+      );
+    });
+    await type(editor(), "追記");
+    await trySave();
+    await waitFor(() => expect(savedText()).toContain("追記"), {
+      timeout: 8_000,
+    });
+    expect(banners()).toBe(0);
+  });
+
   it("読みに失敗したら何も変えず、保持は失敗する", async () => {
     const editor = await central();
     external({ content: html("外の本文") });
@@ -463,6 +492,31 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
     expect(savedText()).toBe("外の本文");
     expect(detailEditor(detail).state.doc.textContent).toContain("手元の追記");
+  });
+
+  it("題の照合を待つ間に打ち始めた本文も、照合してから書く", async () => {
+    const detail = await openDetail();
+    external({ content: html("外の本文") });
+    await conflict();
+    await keepDetail(detail);
+    let release!: () => void;
+    h.gatedReads = 0;
+    h.readGate = new Promise<void>((resolve) => (release = resolve));
+    await act(async () => {
+      fireEvent.focus(titleInput(detail));
+      fireEvent.change(titleInput(detail), { target: { value: "手元の題" } });
+      fireEvent.blur(titleInput(detail));
+    });
+    // 題だけの照合の読みが待ちに入ってから、本文を打つ。
+    await waitFor(() => expect(h.gatedReads).toBeGreaterThan(0), {
+      timeout: 8_000,
+    });
+    await type(detailEditor(detail), "照合中の追記");
+    h.readGate = null;
+    await act(async () => release());
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(savedText()).toBe("外の本文");
   });
 
   // 保存の形（平文）が editor の書き出し（HTML）と違っても、打っていない本文は書かない。

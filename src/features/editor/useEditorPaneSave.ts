@@ -672,6 +672,12 @@ export function useEditorPaneSave({
           const persistedDoc = currentEditor.schema.nodeFromJSON(content);
           if (currentEditor.state.doc.eq(persistedDoc)) {
             if (!mutationGate.advancePeerSave(binding)) return;
+            // 表示は保存された本文と同じ。
+            clearStaleBodyMark(
+              externalDocumentStateKey(documentKeyFromBinding(binding)),
+              editorInstanceIdRef.current,
+              "body",
+            );
             if (context && splitLineage.adopt(context.lineage)) {
               resetPeerUndo(currentEditor);
             }
