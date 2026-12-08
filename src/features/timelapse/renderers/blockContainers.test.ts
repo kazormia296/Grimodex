@@ -16,7 +16,7 @@ const schema = getSchema([
   SceneBreakNode,
 ]);
 
-function draw(doc: ProseMirrorNode, vertical: boolean) {
+function draw(doc: ProseMirrorNode, vertical: boolean, focusPos?: number) {
   const texts: { text: string; x: number; y: number }[] = [];
   const rects: { w: number; h: number }[] = [];
   const ctx = {
@@ -28,10 +28,14 @@ function draw(doc: ProseMirrorNode, vertical: boolean) {
       rects.push({ w, h }),
     measureText: (text: string) => ({ width: text.length * 8 }),
   };
-  renderDocToCanvas(ctx as never, doc, 600, 400, {
-    ...DEFAULT_THEME,
-    vertical,
-  });
+  renderDocToCanvas(
+    ctx as never,
+    doc,
+    600,
+    400,
+    { ...DEFAULT_THEME, vertical },
+    focusPos,
+  );
   const at = (text: string) => texts.find((op) => op.text === text);
   return { texts, rects, at };
 }
@@ -65,6 +69,17 @@ describe.each([false, true])("塊を持つ枠と区切り (vertical=%s)", (verti
     );
     const [a, b, c, d] = ["甲", "乙", "丙", "丁"].map((text) => at(text)!);
     expect(advanced(a, b) && advanced(b, c) && advanced(c, d)).toBe(true);
+  });
+
+  it("画面より大きい枠の後半を打っていても、その段落が画面に入る", () => {
+    const lines = Array.from({ length: 30 }, (_, i) => paragraph(`段${i}`));
+    lines.push(paragraph("末"));
+    const doc = docOf(generated(...lines), paragraph("後"));
+    // 枠の中の最後の段落の位置（枠と段落の閉じの手前）。
+    const focus = doc.child(0).nodeSize - 3;
+    const { texts } = draw(doc, vertical, focus);
+    const last = texts.find((op) => op.text === "末")!;
+    expect(last.x > 0 && last.x < 600 && last.y > 0 && last.y < 400).toBe(true);
   });
 
   it("区切りの * * * を描き、場所を空ける", () => {

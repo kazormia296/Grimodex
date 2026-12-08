@@ -2,6 +2,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { EditorRenderTheme } from "./editorRenderer";
 import {
   collectInline,
+  flowBlocks,
   makeNoPaintCtx,
   type BlockTextStyle,
   type Ctx2D,
@@ -129,16 +130,8 @@ function renderBlocksVerticalFrom(
   startIndex: number,
 ): void {
   let xRight = startXRight;
-  for (let bi = startIndex; bi < doc.childCount; bi += 1) {
-    xRight = renderBlockVertical(
-      ctx,
-      doc.child(bi),
-      theme,
-      xRight,
-      yTop,
-      yBottom,
-      base,
-    );
+  for (const { node } of flowBlocks(doc).slice(startIndex)) {
+    xRight = renderBlockVertical(ctx, node, theme, xRight, yTop, yBottom, base);
     if (xRight < -theme.lineHeightPx) break; // past the left edge — clipped
   }
 }
@@ -155,9 +148,7 @@ function measureBlocksVertical(
   const mctx = makeNoPaintCtx(ctx);
   const blocks: VBlockMeasurement[] = [];
   let xRight = xRightStart;
-  let pos = 0;
-  for (let bi = 0; bi < doc.childCount; bi += 1) {
-    const node = doc.child(bi);
+  for (const { node, pos } of flowBlocks(doc)) {
     const start = xRight;
     xRight = renderBlockVertical(
       mctx,
@@ -175,7 +166,6 @@ function measureBlocksVertical(
       dTop: xRightStart - start,
       dBottom: xRightStart - xRight,
     });
-    pos = posEnd;
   }
   return { blocks, totalD: xRightStart - xRight };
 }

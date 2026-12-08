@@ -2,6 +2,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { TateChuYokoPolicy } from "@/features/editor/tateChuYokoPolicy";
 import {
   collectInline,
+  flowBlocks,
   makeNoPaintCtx,
   paintInline,
   type BlockTextStyle,
@@ -155,8 +156,8 @@ function renderBlocksFrom(
   height: number,
 ): void {
   let y = startY;
-  for (let bi = startIndex; bi < doc.childCount; bi += 1) {
-    y = renderBlock(ctx, doc.child(bi), theme, x, maxX, y, base);
+  for (const { node } of flowBlocks(doc).slice(startIndex)) {
+    y = renderBlock(ctx, node, theme, x, maxX, y, base);
     if (y > height + theme.lineHeightPx) {
       // Past the canvas bottom — later content is clipped anyway.
       break;
@@ -176,15 +177,12 @@ function measureBlocks(
   const measureCtx = makeNoPaintCtx(ctx);
   const blocks: BlockMeasurement[] = [];
   let y = startY;
-  let pos = 0;
 
-  for (let bi = 0; bi < doc.childCount; bi += 1) {
-    const node = doc.child(bi);
+  for (const { node, pos } of flowBlocks(doc)) {
     const yTop = y;
     y = renderBlock(measureCtx, node, theme, x, maxX, y, base);
     const posEnd = pos + node.nodeSize;
     blocks.push({ posStart: pos, posEnd, yTop, yBottom: y });
-    pos = posEnd;
   }
 
   return { blocks, totalHeight: y };
