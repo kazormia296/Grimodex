@@ -23,6 +23,7 @@ import { useSettingsStore } from "@/features/settings/settingsStore";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import i18next from "@/lib/i18n";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { AbChatDialog } from "./AbChatDialog";
 
 const mocks = vi.hoisted(() => ({
   append: vi.fn(),
@@ -130,6 +131,10 @@ async function compare() {
   const [adopt] = await screen.findAllByRole("button", {
     name: "この枠を採用",
   });
+  // 採用の対象の控えは、結果を描画した後の effect で入る。ボタンが見えた直後は
+  // まだのことがあり、その間の click は何も知らせずに捨てられる（負荷の高い CI で
+  // append が 0 回になった）。React の保留中の仕事を流してから返す。
+  await act(async () => {});
   return { adopt, editor, input, key };
 }
 
@@ -191,3 +196,82 @@ it("比較の会話を切り替えた場合は理由を表示し、採用を進�
   expect(mocks.choose).not.toHaveBeenCalled();
   expect(mocks.append).not.toHaveBeenCalled();
 });
+
+// 現れた採用ボタンを、React の保留中の effect が流れる前の microtask で押す。
+// act や findBy は effect を流してしまい、この窓が見えなくなる。
+function clickAsSoonAsAdoptAppears() {
+  return new Promise<void>((resolve) => {
+    const observer = new MutationObserver(() => {
+      const adopt = [...document.querySelectorAll("button")].find(
+        (button) => button.textContent === "この枠を採用" && !button.disabled,
+      );
+      if (!adopt) return;
+      observer.disconnect();
+      fireEvent.click(adopt);
+      resolve();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+}
+
+it("結果が出た直後に押した採用も、捨てずに保存まで進める", async () => {
+  saveDraft("chat-a", "比較する下書き");
+  render(<ChatInput onSend={async () => false} />);
+  const open = screen.getByRole("button", { name: "A/B" });
+  await waitFor(() => expect(open).toBeEnabled());
+  fireEvent.click(open);
+  const run = await screen.findByRole("button", { name: "比較を実行" });
+  mocks.append.mockResolvedValue(true);
+  const clicked = clickAsSoonAsAdoptAppears();
+  fireEvent.click(run);
+  await clicked;
+  await waitFor(() => expect(mocks.append).toHaveBeenCalledOnce());
+});
+
+async function adoptWithPendingDecision(slotIndex: number) {
+  let decide!: (ok: boolean) => void;
+  const onAdopt = vi.fn();
+  const view = render(
+    <AbChatDialog
+      open
+      onOpenChange={() => {}}
+      projectId={projectId}
+      basePrompt="比較する本文"
+      beforeAdopt={(targetIsCurrent) => ({
+        isCurrent: targetIsCurrent,
+        decision: new Promise<boolean>((resolve) => {
+          decide = resolve;
+        }),
+      })}
+      onAdopt={onAdopt}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "比較を実行" }));
+  const adopt = await screen.findAllByRole("button", {
+    name: "この枠を採用",
+  });
+  await act(async () => {
+    fireEvent.click(adopt[slotIndex]);
+  });
+  return { decide, onAdopt, view };
+}
+
+it.each([
+  ["そのまま", 1],
+  ["比較を閉じる", 0],
+  ["その枠を消す", 0],
+] as const)(
+  "判定を待つ間の変化（%s）に合わせて、採用の有無を決める",
+  async (change, adoptions) => {
+    const { decide, onAdopt, view } = await adoptWithPendingDecision(1);
+    if (change === "比較を閉じる") view.unmount();
+    if (change === "その枠を消す") {
+      fireEvent.click(
+        screen.getByRole("button", { name: i18next.t("abTest.removeSlot") }),
+      );
+    }
+    await act(async () => decide(true));
+    expect(mocks.choose).toHaveBeenCalledTimes(adoptions);
+    expect(onAdopt).toHaveBeenCalledTimes(adoptions);
+  },
+);

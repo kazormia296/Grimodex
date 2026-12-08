@@ -568,6 +568,12 @@ function installBridge() {
   (window as unknown as { grimodex: unknown }).grimodex = {
     shell: "electron",
     invoke: async (cmd: string, args?: Record<string, unknown>) => {
+      // 提案の適用は、同じ本文の書込みと確定を 1 度に行う命令。本文の側は同じに扱う。
+      if (cmd === "agent_apply_prose_stage") {
+        const { body } = args!.payload as { body: unknown };
+        cmd = "save_scene_body_bundle";
+        args = { payload: body };
+      }
       if (cmd === "save_scene_body_bundle") {
         const payload = args!.payload as {
           sceneId: string;
@@ -1461,6 +1467,81 @@ describe("場面を開いている間の Grid・AI の書込み", () => {
           useUnplacedBeatsStore.getState().getBeats(SCENE_ID),
         ).toHaveLength(1);
       }
+      expect(dbText()).toBe("start.\n[ai]");
+    },
+    30_000,
+  );
+
+  // 残る制限の確認：開いている欄が古い版のままになる順でも、打った文は画面に残る。
+  it.each(["応答が失われる", "読込み中に確定する"])(
+    "自動適用の確定後に%s時、打った文の保存は拒まれるが画面に残る",
+    async (order) => {
+      readScenesThroughIpc();
+      const bridge = (
+        window as unknown as {
+          grimodex: {
+            invoke: (
+              c: string,
+              a?: Record<string, unknown>,
+            ) => Promise<unknown>;
+          };
+        }
+      ).grimodex;
+      const original = bridge.invoke;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let held = false;
+      bridge.invoke = async (cmd, args) => {
+        const result = await original(cmd, args);
+        if (order === "応答が失われる" && cmd === "agent_apply_prose_stage") {
+          throw new Error("response lost");
+        }
+        const sql = (args as { sql?: string } | undefined)?.sql ?? "";
+        if (
+          order === "読込み中に確定する" &&
+          !held &&
+          cmd === "db_execute" &&
+          sql.startsWith('select "content", "unplaced_beats_doc"')
+        ) {
+          held = true;
+          await gate;
+        }
+        return result;
+      };
+      const apply = () =>
+        autoApplyProseProposal({
+          stagingId: "ai-lost",
+          sceneId: SCENE_ID,
+          mode: "append",
+          text: "[ai]",
+          baseVersion: 0,
+        });
+
+      let left: TiptapEditor;
+      if (order === "応答が失われる") {
+        ({ left } = await openSingle());
+        await act(async () => {
+          await expect(apply()).rejects.toThrow();
+        });
+      } else {
+        showScenes();
+        await waitFor(() => expect(held).toBe(true));
+        await act(async () => {
+          await expect(apply()).resolves.toEqual({ applied: true });
+        });
+        await act(async () => release());
+        left = await loadedEditor(0, "start.");
+      }
+      expect(dbText()).toBe("start.\n[ai]");
+
+      await typeInSingle(left, "[mine]");
+      await act(async () => {
+        await harness.manualSaves.get(0)!().catch(() => {});
+      });
+
+      expect(harness.saves.at(-1)).toMatchObject({ baseVersion: 0, ok: false });
+      expect(left.state.doc.textContent).toBe("start.[mine]");
+      expect(left.isEditable).toBe(true);
       expect(dbText()).toBe("start.\n[ai]");
     },
     30_000,

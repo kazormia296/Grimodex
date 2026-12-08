@@ -587,6 +587,38 @@ describe("版通知の受け手: 項目", () => {
     expect(h.toasts).toHaveLength(0);
   }, 30_000);
 
+  it.each([false, true])(
+    "中央の題で改名した後、詳細欄の名前に触れて離れても改名は戻らない（打ちかけ=%s）",
+    async (typing) => {
+      const d = seed(150);
+      const detail = await openDetail(d.a);
+      const tab = await openTab(d.a);
+      const name = () =>
+        detail.getByTestId("codex-detail-name") as HTMLInputElement;
+      if (typing) {
+        fireEvent.change(name(), { target: { value: "打ちかけ" } });
+      }
+      const pane = () =>
+        paneMockState.titles.filter((t) => t.editor === tab.editor).at(-1)!;
+      act(() => pane().handleTitleEditStart());
+      act(() => pane().setTitleDraft("新しい名前"));
+      await act(() => pane().handleTitleSave());
+      await waitFor(() => expect(h.rows.get(d.a)!.name).toBe("新しい名前"));
+      await sleep(100);
+      // 打っている名前は置き換えない。打っていなければ新しい名前を入れる。
+      expect(name().value).toBe(typing ? "打ちかけ" : "新しい名前");
+      if (typing) return;
+      fireEvent.focus(name());
+      await act(async () => {
+        fireEvent.blur(name());
+      });
+      await sleep(200);
+      expect(h.rows.get(d.a)!.name).toBe("新しい名前");
+      expect(h.toasts).toHaveLength(0);
+    },
+    30_000,
+  );
+
   it("A1 外の要約は、編集中の詳細欄の保存後も残る", async () => {
     const d = seed(150);
     const detail = await openDetail(d.a);

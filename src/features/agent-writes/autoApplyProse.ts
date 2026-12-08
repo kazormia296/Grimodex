@@ -16,6 +16,7 @@ import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import type { PendingProseProposal } from "@/features/agent-writes/proseStagingStore";
+import { isElectron } from "@/lib/shell";
 import { IpcInvokeError } from "@/lib/tauri";
 
 export type AutoApplySkipReason =
@@ -28,6 +29,7 @@ export type AutoApplySkipReason =
   | "anchor-ambiguous"
   | "inline-ai-pending"
   | "stale-base-version"
+  | "already-finalized"
   | "authority-changed";
 
 export interface AutoApplyOutcome {
@@ -109,16 +111,12 @@ function buildDoc(schema: Schema, raw: string): ProseMirrorNode | null {
 /** 版の食い違いで拒まれた時を含めて、本文を書く回数の上限。 */
 const WRITE_ATTEMPTS = 3;
 
-/**
- * Electron の Core が、版の条件で本文の書込みを拒んだ時の error（場面が無い時も
- * 同じ文）。ブラウザの経路の拒み方は当たらず、当て直さずに失敗する。
- */
-const isSceneContentConflict = (error: unknown) =>
+/** Core が適用を拒んだ応答だけで、確定済みの判定や当て直しを行う。 */
+const isRejectedProseApply = (error: unknown): error is IpcInvokeError =>
   error instanceof IpcInvokeError &&
-  error.command === "save_scene_body_bundle" &&
+  error.command === "agent_apply_prose_stage" &&
   error.outcome === "failed" &&
-  error.cause === undefined &&
-  /scene content conflict/i.test(error.message);
+  error.cause === undefined;
 
 /**
  * Apply a *proposed* prose-staging row to the scene body off-screen (no mounted
@@ -135,11 +133,12 @@ const isSceneContentConflict = (error: unknown) =>
  * range) can't be reconstructed headlessly, so those rows are left `proposed`
  * for a human to review in the diff UI.
  *
- * Ordering note: the staging row is finalized (`accepted`) BEFORE the body
- * write. This trades a recoverable lost-write (write fails after the flip → the
- * agent can re-propose) against the far worse runaway duplication that a
- * write-first ordering would cause if the flip kept failing and the still-
- * `proposed` row were re-applied on every poll.
+ * Ordering note: in Electron the body write and the `accepted` flip are one
+ * transaction, so a row is `accepted` only when its body was written; any
+ * refusal or failure leaves it `proposed` for the manual diff review, and a row
+ * someone else finalized refuses the write (no double insert). The browser
+ * fallback has no such transaction and keeps finalizing BEFORE the write: a
+ * write-first order there would re-apply a still-`proposed` row.
  */
 export async function autoApplyProseProposal(
   proposal: PendingProseProposal,
@@ -202,7 +201,7 @@ export async function autoApplyProseProposal(
   //  - AI 適用自身も saveSceneContent 経由で bump するので、1 件目の適用前に
   //    propose された 2 件目は base が古くなりブロックされる。
   //  - この比較は確定の前の 1 回だけ。比較の後に入った書込みで本文の書込みが
-  //    拒まれた時は、確定済みなので、読み直した本文に当て直す。
+  //    拒まれた時は、読み直した本文に当て直す。
   // baseVersion の無い proposal (in-app 直接 enqueue = diff UI 専用) は比較
   // 不能なので従来動作を維持する。
   if (proposal.baseVersion !== undefined) {
@@ -276,32 +275,36 @@ export async function autoApplyProseProposal(
   let next = plan(read.content);
   if ("reason" in next) return { applied: false, reason: next.reason! };
 
-  // Finalize first (cross-poll dedup guard — see ordering note above).
+  const hasPendingInlineAi = () => {
+    const inlineAi = useInlineAiStore.getState();
+    // linear の editor は文書の登録が無いので、この場面を表示中の editor かでも見る。
+    return (
+      inlineAi.status !== "idle" &&
+      (inlineAi.activeDocumentKey === encodeDocumentKey(documentKey) ||
+        readOpenSceneBodies(sceneId).some(
+          ({ editor }) => editor === inlineAi.activeEditor,
+        ))
+    );
+  };
   if (!isAuthoritative()) {
     return { applied: false, reason: "authority-changed" };
   }
-  const inlineAi = useInlineAiStore.getState();
-  // linear の editor は文書の登録が無いので、この場面を表示中の editor かでも見る。
-  if (
-    inlineAi.status !== "idle" &&
-    (inlineAi.activeDocumentKey === encodeDocumentKey(documentKey) ||
-      readOpenSceneBodies(sceneId).some(
-        ({ editor }) => editor === inlineAi.activeEditor,
-      ))
-  ) {
+  if (hasPendingInlineAi()) {
     return { applied: false, reason: "inline-ai-pending" };
   }
-  await agentAcceptProseStage(stagingId);
-
-  if (!isAuthoritative()) {
-    return { applied: false, reason: "authority-changed" };
+  // Electron は本文と確定を同じ transaction で書く（see ordering note above）。
+  const atomic = isElectron();
+  if (!atomic) {
+    await agentAcceptProseStage(stagingId);
+    if (!isAuthoritative()) {
+      return { applied: false, reason: "authority-changed" };
+    }
   }
   // A live editor emits replay steps from onTransaction. This headless path
   // instead hands them to the Native body writer so body + canonical doc.step
   // + Narrative Change Feed are one atomic SQLite transaction.
-  // 読んだ版を条件に書く。拒まれた時は何も書かれていないので、読み直して当て直す
-  // （条件を外すと、読みと書きの間の書込みが消える）。提案は確定済みなので、回数の
-  // 内で書けない時は、ほかの書込みの失敗と同じく「確定済みで未反映」になる。
+  // 読んだ版を条件に書く（条件を外すと、読みと書きの間の書込みが消える）。
+  // Electron で版の条件を拒まれた時は何も書かれていないので、読み直して当て直す。
   let persisted;
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -310,10 +313,19 @@ export async function autoApplyProseProposal(
         timelapseSteps: next.tr.steps.map((step) => step.toJSON()),
         unplacedBeatsDoc: read.unplacedBeatsDoc,
         baseVersion: read.version,
+        ...(atomic && { proseStagingId: stagingId }),
       });
       break;
     } catch (error) {
-      if (attempt >= WRITE_ATTEMPTS || !isSceneContentConflict(error)) {
+      if (!atomic || !isRejectedProseApply(error)) throw error;
+      // ほかの適用や手動の採用・破棄が先に確定した。何も書かれていない。
+      if (error.message.includes("not in proposed status")) {
+        return { applied: false, reason: "already-finalized" };
+      }
+      if (
+        attempt >= WRITE_ATTEMPTS ||
+        !/scene content conflict/i.test(error.message)
+      ) {
         throw error;
       }
     }
@@ -323,6 +335,9 @@ export async function autoApplyProseProposal(
     if ("reason" in next) return { applied: false, reason: next.reason! };
     if (!isAuthoritative()) {
       return { applied: false, reason: "authority-changed" };
+    }
+    if (hasPendingInlineAi()) {
+      return { applied: false, reason: "inline-ai-pending" };
     }
   }
   if (!isAuthoritative()) {

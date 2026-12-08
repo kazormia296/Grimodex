@@ -83,6 +83,7 @@ const stickyMemory = vi.hoisted(() => ({
   capture: vi.fn(async (_id: string, _keys: unknown) => undefined),
   restore: vi.fn(async (_id: string, _remap?: unknown) => undefined),
   captured: vi.fn((_id: string): unknown[] => []),
+  changedSinceCapture: vi.fn(async (_id: string, _keys: unknown) => false),
 }));
 vi.mock(
   "@/features/editor/stickies/ownerStickyMemory",
@@ -541,7 +542,7 @@ describe("treeStore.deleteNode undo restores the row the database held (DR-UND-1
     expect(restored.updatedAt).toBe("2026-01-01T00:00:00Z");
   });
 
-  it("reads the row again before a redo, so an edit between undo and redo survives the next undo", async () => {
+  it("reads the row again before a redo, so the next undo restores what that redo deleted", async () => {
     useTreeStore.setState({ nodes: [noteNode] });
     await useTreeStore.getState().deleteNode(noteNode.id);
     const command = useGlobalHistoryStore.getState().past.at(-1)!;

@@ -21,7 +21,10 @@ import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCo
 import { createEditorInstanceId, detailDraftKey } from "./document/documentKey";
 import { announcePersistedBinding } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
-import { useSceneContentStore } from "./sceneContentStore";
+import {
+  hasOtherLiveContentSubscriber,
+  useSceneContentStore,
+} from "./sceneContentStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { SnippetDetailContent } from "@/features/snippets/SnippetDetailContent";
 import type { Snippet } from "@/features/snippets/api";
@@ -269,6 +272,19 @@ function openCentral() {
   };
 }
 
+/**
+ * 中央が写しの受け口を付けるまで待つ（詳細欄の分と合わせて 2 つ）。本文の差し込みより後の
+ * effect で付くので、本文だけを待って打つと、保存はされても詳細欄へ写らないことがある
+ * （試験の命令は入力不可を素通りする）。
+ */
+async function waitCentralMirror() {
+  await waitFor(() =>
+    expect(
+      hasOtherLiveContentSubscriber({ kind: "snippet", id: SNIPPET_ID }),
+    ).toBe(true),
+  );
+}
+
 async function openDetail() {
   const detail = render(<Detail snippet={seed()} />);
   await waitFor(() =>
@@ -284,6 +300,7 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     const { pane, editor } = openCentral();
     // 中央は詳細欄の下書きを保存させてから読む。
     await waitEditor(editor, "start.[D]");
+    await waitCentralMirror();
     await type(editor()!, "[T]");
     await saveCentral(SNIPPET_ID);
     await waitFor(() => expect(savedText()).toBe("start.[D][T]"));
@@ -299,6 +316,7 @@ describe("断片を詳細欄と中央タブで同時に開く", { timeout: 35_00
     await waitEditor(editor, "start.");
     await waitFor(() => expect(detailEditor(detail).isEditable).toBe(false));
     expect(notice(detail)).not.toBeNull();
+    await waitCentralMirror();
     await type(editor()!, "[C]");
     await waitFor(() =>
       expect(detailEditor(detail).state.doc.textContent).toBe("start.[C]"),

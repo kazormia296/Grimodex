@@ -28,10 +28,10 @@ import {
   type CanonicalWriteReceipt,
 } from "@/features/native-writes/writeContext";
 import {
-  runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
   runTimelapseEditorBodyWrite,
-  runTimelapseMutation,
+  runOrdinaryTimelapseMutation,
 } from "@/features/timelapse/bodyWriteMode";
 import { runScanStagingMutation } from "@/features/concurrency/mutationAuthority";
 import type {
@@ -335,9 +335,9 @@ export async function createCodexEntry(
     return runScanStagingMutation(data.projectId, write);
   }
   if (data.content === undefined) {
-    return runTimelapseMutation(data.projectId, write);
+    return runOrdinaryTimelapseMutation(data.projectId, write);
   }
-  return runTimelapseBodyReplacement(
+  return runOrdinaryTimelapseBodyReplacement(
     {
       projectId: data.projectId,
       documentIdentity: {
@@ -583,6 +583,7 @@ export function updateCodexEntry(
     return runTimelapseEditorBodyWrite(
       {
         projectId,
+        allowDegraded: true,
         documentIdentity: {
           projectId,
           domain: "codex",
@@ -604,6 +605,7 @@ export function updateCodexEntry(
     return runTimelapseBodyWrite(
       {
         projectId,
+        allowDegraded: true,
         content: data.content ?? "",
         documentIdentity: {
           projectId,
@@ -624,10 +626,13 @@ export function updateCodexEntry(
     );
   }
 
-  return runTimelapseMutation(
+  return runOrdinaryTimelapseMutation(
     projectId,
     async () => project(await commit(undefined)),
-    opts?.preexistingDraft ? { preexistingDraft: true } : undefined,
+    {
+      ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
+      didCommit: (updated) => updated !== undefined,
+    },
   );
 }
 
@@ -639,7 +644,7 @@ export async function deleteCodexEntry(
   const deletionAuthority = tryAcquireChatAnchorDeletionLease();
   if (!deletionAuthority) throw new ChatAnchorDeletionBlockedError();
   try {
-    return await runTimelapseMutation(projectId, async () => {
+    const remove = async () => {
       chatPersistenceDeletionGuard.assertDeletionAllowed();
       const existing = await getCodexEntry(projectId, id);
       const baseVersion = opts?.baseVersion ?? existing?.version;
@@ -665,6 +670,9 @@ export async function deleteCodexEntry(
         maintenanceTransactionId: result.maintenanceTransactionId,
         undoJournalId: result.undoJournalId,
       };
+    };
+    return await runOrdinaryTimelapseMutation(projectId, remove, {
+      didCommit: (receipt) => receipt !== undefined,
     });
   } finally {
     deletionAuthority.release();
