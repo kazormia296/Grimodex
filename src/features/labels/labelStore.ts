@@ -4,7 +4,7 @@ import {
   createLabel,
   updateLabel,
   deleteLabel,
-  setNodeLabels,
+  changeNodeLabels,
   reorderLabels,
   listAllNodeLabels,
 } from "./labelApi";
@@ -90,9 +90,14 @@ export const useLabelStore = create<LabelState>()((set, get) => ({
   },
 
   async setNodeLabels(nodeId, labelIds) {
-    await setNodeLabels(nodeId, labelIds);
+    // 呼び手は手元の一覧から次の一覧を作るので、その差が今回の操作。
+    const before = get().nodeLabels[nodeId] ?? [];
+    const saved = await changeNodeLabels(nodeId, {
+      add: labelIds.filter((id) => !before.includes(id)),
+      remove: before.filter((id) => !labelIds.includes(id)),
+    });
     set((s) => ({
-      nodeLabels: { ...s.nodeLabels, [nodeId]: labelIds },
+      nodeLabels: { ...s.nodeLabels, [nodeId]: saved },
     }));
   },
 

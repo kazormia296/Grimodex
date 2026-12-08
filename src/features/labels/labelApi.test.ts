@@ -52,7 +52,7 @@ import {
   listLabels,
   listNodeLabels,
   listNodeLabelIds,
-  setNodeLabels,
+  changeNodeLabels,
   countNodesWithLabel,
   listAllNodeLabels,
 } from "./labelApi";
@@ -129,32 +129,45 @@ describe("listNodeLabelIds", () => {
   });
 });
 
-describe("setNodeLabels", () => {
+describe("changeNodeLabels", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it("labelIds が空のとき delete のみ実行し insert しない", async () => {
-    mockWhere.mockResolvedValue(undefined);
+  const record = () => {
+    const ops: string[] = [];
+    mockDb.delete.mockReturnValue({
+      where: vi.fn(async () => {
+        ops.push("delete");
+      }),
+    } as never);
+    mockDb.insert.mockReturnValue({
+      values: vi.fn(() => ({
+        onConflictDoNothing: vi.fn(async () => {
+          ops.push("insert");
+        }),
+      })),
+    } as never);
+    mockWhere.mockResolvedValue([{ labelId: "lbl-9" }]);
+    return ops;
+  };
 
-    await setNodeLabels("node-1", []);
+  it("外す分だけなら insert せず、書いた後の一覧を返す", async () => {
+    const ops = record();
 
-    expect(mockDb.delete).toHaveBeenCalledTimes(1);
-    expect(mockDb.insert).not.toHaveBeenCalled();
+    const saved = await changeNodeLabels("node-1", {
+      add: [],
+      remove: ["lbl-1"],
+    });
+
+    expect(ops).toEqual(["delete"]);
+    expect(saved).toEqual(["lbl-9"]);
   });
 
-  it("labelIds がある場合 delete → insert の順で実行する", async () => {
-    const ops: string[] = [];
-    const deleteWhere = vi.fn(async () => {
-      ops.push("delete");
-    });
-    const insertValues = vi.fn(async () => {
-      ops.push("insert");
-    });
-    mockDb.delete.mockReturnValue({ where: deleteWhere } as never);
-    mockDb.insert.mockReturnValue({ values: insertValues } as never);
+  it("付ける分だけなら delete しない", async () => {
+    const ops = record();
 
-    await setNodeLabels("node-1", ["lbl-1", "lbl-2"]);
+    await changeNodeLabels("node-1", { add: ["lbl-1"], remove: [] });
 
-    expect(ops).toEqual(["delete", "insert"]);
+    expect(ops).toEqual(["insert"]);
   });
 });
 
