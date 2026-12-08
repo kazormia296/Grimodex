@@ -2,6 +2,7 @@ import { Redo2, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { historyFailureMessage } from "@/features/history/historyFailureMessage";
 import { useQuiescenceLeaseActive } from "@/application/lifecycle/useQuiescenceLeaseActive";
 
 export function PhoneHistoryActions() {
@@ -14,13 +15,13 @@ export function PhoneHistoryActions() {
   const lifecycleLocked = useQuiescenceLeaseActive();
 
   const onUndo = (): void => {
-    void undo().catch(() => {
-      toast.error(t("history.undoError"));
+    void undo().catch((error: unknown) => {
+      toast.error(historyFailureMessage("undo", error));
     });
   };
   const onRedo = (): void => {
-    void redo().catch(() => {
-      toast.error(t("history.redoError"));
+    void redo().catch((error: unknown) => {
+      toast.error(historyFailureMessage("redo", error));
     });
   };
 
