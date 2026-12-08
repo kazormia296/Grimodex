@@ -3,6 +3,7 @@
  * 断片の同じ本文を詳細欄と中央タブで開いても、打った文が失われないこと：中央は
  * 詳細欄の下書きを保存させてから読み、持つ間の詳細欄は本文を読むだけにする。
  */
+import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
 import { paneMockState } from "./editorPaneMocks.testSupport";
 import {
   act,
@@ -13,7 +14,7 @@ import {
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { EditorPane } from "./EditorPane";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
@@ -39,6 +40,7 @@ const h = Object.assign(paneMockState, {
   row: null as Row | null,
   saves: [] as string[],
   failBody: false,
+  failRead: false,
   failTitle: false,
   /** 保存と読みを待たせる（保存の途中と、再読み込みの途中を作る）。 */
   saveGate: null as Promise<void> | null,
@@ -71,6 +73,9 @@ function installBridge() {
       if (cmd === "db_execute") {
         const sql = args?.sql ?? "";
         if (/from "snippets"/.test(sql) && h.readGate) await h.readGate;
+        if (/from "snippets"/.test(sql) && h.failRead) {
+          return { ok: false, error: "read failed" };
+        }
         if (/from "snippets"/.test(sql) && h.row) {
           const columns = getTableColumns(snippets);
           return {
@@ -347,5 +352,153 @@ describe("版通知の受け手: 断片", { timeout: 35_000 }, () => {
     expect(h.row!.title).toBe("題 after undo");
     expect(savedText()).toContain("中央 after undo");
     expect(h.toasts).toHaveLength(0);
+  });
+});
+
+describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
+  const key = { kind: "snippet", id: SNIPPET_ID } as const;
+  const external = (patch: Row) => {
+    h.row = { ...h.row!, ...patch, version: Number(h.row!.version) + 1 };
+  };
+  const conflict = () =>
+    act(() => {
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: key,
+        sceneId: SNIPPET_ID,
+        domain: "snippet",
+        opType: "snippet.update",
+        entityId: SNIPPET_ID,
+      });
+    });
+  const banners = () => useExternalWriteStore.getState().conflicts.length;
+  const keepCentral = () => act(() => keepMineInStandaloneEditor(key));
+  const trySave = () => saveCentral(SNIPPET_ID).catch(() => {});
+
+  beforeEach(() => {
+    h.failRead = false;
+  });
+
+  async function central() {
+    seed();
+    const { editor } = openCentral();
+    await waitEditor(editor, "start.");
+    return () => editor()!;
+  }
+
+  it("打っていない中央は書かず、後で打っても帯を出して外の本文を残し、もう一度の保持で書く", async () => {
+    const editor = await central();
+    external({ content: html("外の本文") });
+    await conflict();
+    await keepCentral();
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(savedText()).toBe("外の本文");
+    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+
+    await type(editor(), "手元の追記");
+    await trySave();
+    expect(savedText()).toBe("外の本文");
+    expect(editor().state.doc.textContent).toContain("手元の追記");
+    expect(banners()).toBe(1);
+
+    await keepCentral();
+    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    await trySave();
+    await waitFor(() => expect(savedText()).toContain("手元の追記"), {
+      timeout: 8_000,
+    });
+  });
+
+  it("保存先の本文が表示と同じなら、保持の後の保存はそのまま通る", async () => {
+    const editor = await central();
+    external({ title: "外の題" });
+    await conflict();
+    await keepCentral();
+    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    await type(editor(), "追記");
+    await trySave();
+    await waitFor(() => expect(savedText()).toContain("追記"), {
+      timeout: 8_000,
+    });
+    expect(h.row!.title).toBe("外の題");
+  });
+
+  it("読みに失敗したら何も変えず、保持は失敗する", async () => {
+    const editor = await central();
+    external({ content: html("外の本文") });
+    await conflict();
+    h.failRead = true;
+    await expect(keepMineInStandaloneEditor(key)).rejects.toThrow();
+    h.failRead = false;
+    expect(savedText()).toBe("外の本文");
+    expect(banners()).toBe(1);
+    expect(editor().state.doc.textContent).toBe("start.");
+  });
+
+  const titleInput = (view: ReturnType<typeof render>) =>
+    view.container.querySelector(
+      '[data-testid="snippet-detail-title"]',
+    ) as HTMLInputElement;
+  async function keepDetail(view: ReturnType<typeof render>) {
+    await act(async () => {
+      fireEvent.click(view.getByTestId("external-edit-keep"));
+    });
+    await waitFor(() => expect(banners()).toBe(0), { timeout: 8_000 });
+  }
+
+  it("詳細欄は打った題だけを書き、打っていない本文の外の値を残す。本文を打てば帯", async () => {
+    const detail = await openDetail();
+    act(() => {
+      fireEvent.focus(titleInput(detail));
+      fireEvent.change(titleInput(detail), { target: { value: "手元の題" } });
+    });
+    external({ content: html("外の本文") });
+    await conflict();
+    await keepDetail(detail);
+    await waitFor(() => expect(h.row!.title).toBe("手元の題"), {
+      timeout: 8_000,
+    });
+    expect(savedText()).toBe("外の本文");
+
+    await type(detailEditor(detail), "手元の追記");
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    expect(savedText()).toBe("外の本文");
+    expect(detailEditor(detail).state.doc.textContent).toContain("手元の追記");
+  });
+
+  // 保存の形（平文）が editor の書き出し（HTML）と違っても、打っていない本文は書かない。
+  it("詳細欄の保持は、打っていない平文の本文を書き戻さない", async () => {
+    const snippet = seed();
+    h.row = { ...h.row!, content: "start." };
+    const detail = render(
+      <Detail snippet={{ ...snippet, content: "start." }} />,
+    );
+    await waitFor(() =>
+      expect(detailEditor(detail).state.doc.textContent).toBe("start."),
+    );
+    external({ content: html("外の本文") });
+    await conflict();
+    await keepDetail(detail);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(savedText()).toBe("外の本文");
+  });
+
+  it.each([
+    ["元に戻した", "元の題"],
+    ["空にした", ""],
+  ])("詳細欄で題を打って%s後の保持は、外の題を残す", async (_label, last) => {
+    const detail = await openDetail();
+    const original = titleInput(detail).value;
+    act(() => {
+      fireEvent.focus(titleInput(detail));
+      fireEvent.change(titleInput(detail), { target: { value: "途中" } });
+      fireEvent.change(titleInput(detail), {
+        target: { value: last === "元の題" ? original : last },
+      });
+    });
+    external({ title: "外の題" });
+    await conflict();
+    await keepDetail(detail);
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+    expect(h.row!.title).toBe("外の題");
   });
 });
