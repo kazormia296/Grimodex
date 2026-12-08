@@ -1,4 +1,8 @@
 use anyhow::Context;
+use grimodex_core::workspace_schema::{
+    has_current_schema_checkpoint_invariants, has_v53_schema_checkpoint_invariants,
+    STRUCTURE_HEALTH_V54_DDL,
+};
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
 
@@ -516,6 +520,7 @@ impl Database {
 
     /// Restore preflight operates on a disposable copy and must retain the
     /// historical full idempotent migration as its schema-compatibility probe.
+    /// 健全な v53 の版上げは、退避コピーでも追加 DDL だけで行う。
     /// Normal workspace open uses `migrate()` so current schemas stay on the
     /// read-only fast path.
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
@@ -536,9 +541,7 @@ impl Database {
                 // prerelease migration left required physical objects absent.
                 // The checkpoint is read-only, so a healthy workspace retains
                 // the non-blocking open path.
-                if !grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(
-                    &conn,
-                )? {
+                if !has_current_schema_checkpoint_invariants(&conn)? {
                     // Fall through to the idempotent DDL below.
                 } else {
                     // Crash recovery is an open-time operational invariant, not a
@@ -573,6 +576,19 @@ impl Database {
                     ConvergedPreviousFinalize::NeedsFullMigration => {}
                 }
             }
+        }
+
+        if current == 53 && has_v53_schema_checkpoint_invariants(&conn)? {
+            // 健全な v53 では既存行に触れる旧 migration を通らない。
+            let upgrade = conn.savepoint()?;
+            Self::install_structure_health_v54(&upgrade)?;
+            anyhow::ensure!(
+                has_current_schema_checkpoint_invariants(&upgrade)?,
+                "workspace schema did not satisfy v54 invariants after migration"
+            );
+            upgrade.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            upgrade.commit()?;
+            return Ok(());
         }
 
         conn.execute_batch(
@@ -5020,6 +5036,7 @@ impl Database {
                 conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
             }
             repair_change_event_scene_refs_if_due(&conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?;
+            Self::install_structure_health_v54(&conn)?;
             // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
             // per-table triggers. Idempotent and last, so every table the
             // passes above created is covered; inside the same savepoint as
@@ -5027,7 +5044,7 @@ impl Database {
             // together. A converged database executes no DDL here.
             crate::write_clock::install_write_clock_in_tx(&conn)?;
             anyhow::ensure!(
-                grimodex_core::workspace_schema::has_current_schema_checkpoint_invariants(&conn)?,
+                has_current_schema_checkpoint_invariants(&conn)?,
                 "workspace schema did not satisfy current schema invariants after migration"
             );
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -5062,6 +5079,11 @@ impl Database {
             }
         }
 
+        Ok(())
+    }
+
+    fn install_structure_health_v54(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(STRUCTURE_HEALTH_V54_DDL)?;
         Ok(())
     }
 

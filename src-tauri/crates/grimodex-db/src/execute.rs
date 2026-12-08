@@ -564,6 +564,14 @@ fn renderer_sql_rejection(ctx: AuthContext<'_>) -> Option<String> {
         return Some(reason);
     }
 
+    // 構造の健全性の照合値・判断は通常モードの汎用 SQL でも閉じる。
+    if matches!(ctx.action, AuthAction::Read { table_name, .. }
+        if table_name.eq_ignore_ascii_case(grimodex_core::workspace_schema::STRUCTURE_HEALTH_FINDINGS)
+            || table_name.eq_ignore_ascii_case(grimodex_core::workspace_schema::STRUCTURE_HEALTH_CHANGES))
+    {
+        return Some("read from protected structure health table".to_owned());
+    }
+
     if let Some(reason) = protected_writer_rejection(&ctx) {
         return Some(reason);
     }
@@ -5826,7 +5834,7 @@ mod tests {
             .iter()
             .filter(|table| is_read_open_table(table.name))
             .count();
-        assert_eq!((closed, read_open), (43, 58));
+        assert_eq!((closed, read_open), (45, 58));
         for name in [
             "agent_run_interactions",
             "agent_runs",

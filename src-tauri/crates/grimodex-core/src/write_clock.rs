@@ -36,13 +36,15 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 
+use crate::workspace_schema::{STRUCTURE_HEALTH_CHANGES, STRUCTURE_HEALTH_FINDINGS};
+
 /// clock の表名。
 pub const WRITE_CLOCK_TABLE: &str = "grimodex_write_clock";
 /// lineage（DB の系譜 id）の表名。
 pub const DB_LINEAGE_TABLE: &str = "grimodex_db_lineage";
 /// clock の TRIGGER 名の接頭辞（`LIKE` ではなく GLOB で探す。`_` が wildcard になるため）。
 pub const CLOCK_TRIGGER_PREFIX: &str = "grimodex_clock_";
-/// 全体の連番の鍵。対象表（`clock_target_tables`。virtual・shadow を除く main の表）の
+/// 全体の連番の鍵。`clock_target_tables` が返す表の
 /// 行が変わると +1 される。FTS だけを書く処理や `PRAGMA optimize` では進まない。
 pub const CLOCK_KEY_ALL: &str = "*";
 /// 監査表の INSERT だけが、`'*'` の増分の後に同じ値で書く鍵（監査の「追記だけだった」の
@@ -78,7 +80,7 @@ fn compact_ddl(sql: &str) -> String {
 
 /// clock の TRIGGER を付ける表の一覧（main schema の実表だけ。ソート済み）。
 ///
-/// 除くもの：`sqlite_%`、clock の 2 表、virtual、shadow、view。名前は生のまま返す
+/// 除くもの：`sqlite_%`、clock の 2 表、構造の健全性の 2 表、virtual、shadow、view。名前は生のまま返す
 /// （authorizer は引用符なしの名前で比べる）。SQL に入れるときは [`quote_identifier`] で
 /// 引用する（大文字・空白・`"`・`'`・日本語の名前でも install が通る）。
 pub fn clock_target_tables(conn: &Connection) -> anyhow::Result<Vec<String>> {
@@ -86,13 +88,20 @@ pub fn clock_target_tables(conn: &Connection) -> anyhow::Result<Vec<String>> {
         "SELECT name FROM pragma_table_list
           WHERE schema = 'main' AND type = 'table'
             AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
-            AND name NOT IN (?1, ?2)
+            AND name NOT IN (?1, ?2, ?3, ?4)
           ORDER BY name",
     )?;
+    // 健全性の状態・履歴から既存の連番行を変更するトリガーは作らない。
     let names = statement
-        .query_map([WRITE_CLOCK_TABLE, DB_LINEAGE_TABLE], |row| {
-            row.get::<_, String>(0)
-        })?
+        .query_map(
+            [
+                WRITE_CLOCK_TABLE,
+                DB_LINEAGE_TABLE,
+                STRUCTURE_HEALTH_FINDINGS,
+                STRUCTURE_HEALTH_CHANGES,
+            ],
+            |row| row.get::<_, String>(0),
+        )?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(names)
 }
