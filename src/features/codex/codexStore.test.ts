@@ -1567,6 +1567,33 @@ describe("codexStore", () => {
       );
     });
 
+    it("履歴の消去の後に別の段が先に積まれても、前の版の対応を使わない", async () => {
+      await useCodexStore.getState().update("codex-1", { name: "A" });
+      await useCodexStore.getState().update("codex-1", { name: "B" });
+      await replay("undo");
+      useGlobalHistoryStore.getState().clear();
+      useGlobalHistoryStore.getState().push({
+        kind: "scenes",
+        label: "別の段",
+        undo: async () => {},
+        redo: async () => {},
+      });
+      // 保存先を切り替えた先の、同じ ID の行。
+      row = { ...mockEntry, version: 3, summary: "古い要約" };
+      useCodexStore.setState({ entries: [row], selectedEntry: row });
+
+      await useCodexStore.getState().update("codex-1", { name: "C" });
+      await replay("undo");
+
+      expect(mockUpdateCodexEntry).toHaveBeenLastCalledWith(
+        "default-project",
+        "codex-1",
+        { name: mockEntry.name },
+        expect.objectContaining({ baseVersion: 4 }),
+      );
+      expect(row).toMatchObject({ name: mockEntry.name });
+    });
+
     it("作成後の更新を戻しても、作成の Undo は競合して項目を残す", async () => {
       row = undefined;
       useCodexStore.setState({ entries: [], selectedEntry: null });

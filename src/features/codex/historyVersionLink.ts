@@ -23,6 +23,18 @@ export function stopHistoryLinking(projectId: string, entryId: string): void {
   links.delete(key);
 }
 
+// 履歴が空になった時（作品や保存先の切替、snapshot の復元）に、前の対応を捨てる。
+// 後で別の種類の段が先に積まれても、別の保存先の版を引き継がない。
+let watchingHistory = false;
+
+function dropLinksWhenHistoryEmpties(): void {
+  if (watchingHistory) return;
+  watchingHistory = true;
+  useGlobalHistoryStore.subscribe(({ past, future }) => {
+    if (past.length === 0 && future.length === 0) links.clear();
+  });
+}
+
 /**
  * 更新の段 1 つの版の持ち方。`previous` は書く前の一覧の行、`updated` は書込みの結果、
  * `patch` は書いた欄。
@@ -35,9 +47,7 @@ export function historyStepVersions(
   patch: { contextMode?: string | null; tagsCache?: unknown },
 ) {
   const key = keyOf(projectId, entryId);
-  const { past, future } = useGlobalHistoryStore.getState();
-  // 履歴が空（作品や保存先の切替の後など）なら、前の対応は使わない。
-  if (past.length === 0 && future.length === 0) links.clear();
+  dropLinksWhenHistoryEmpties();
 
   // つなぐのは、書込みが書く前の行の次の版を返した段だけ。タグの控えは、版を進めずに
   // 関連が変わるので、古い控えを書き戻さないようにつながない。
