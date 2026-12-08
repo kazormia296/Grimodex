@@ -3,6 +3,7 @@ import { treeNodes } from "@/db/schema";
 import { eq, and, isNull, isNotNull, inArray, lt } from "drizzle-orm";
 import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { extractPlacedBeatPreviewFromString } from "@/features/editor/beat/placedBeatPreview";
+import { handOffSceneVersion } from "@/features/editor/sceneVersionHandoff";
 import {
   trackSceneContentWrite,
   awaitPendingSceneContentWrite,
@@ -868,6 +869,14 @@ export function updateNode(
           },
           { writeContext: options.writeContext },
         );
+        // この書込みは本文もビートも変えず、版だけを進める。開いている画面へ引き継がないと、
+        // 後の Grid のビートの引き継ぎが届かず、本文の保存が拒まれ続ける。
+        // 版とビートの列は、照合した版と同じ 1 回の読み（current）の値。
+        handOffSceneVersion(id, {
+          from: current.version,
+          to: temporalResult.version,
+          unplacedBeatsDoc: current.unplacedBeatsDoc,
+        });
         const persisted = hideTreeWriteReceipt({
           ...current,
           ...data,

@@ -764,7 +764,7 @@ fn x13_pov_only_character_delete_invalidates_only_the_anchor() -> Result<()> {
     let events = db.with_conn(|conn| {
         super::codex_snapshots::undo_created_codex_entry(conn, PROJECT, "x13-pov", 1)
     })?;
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     assert_eq!(generation(&db, "a3-source")?.version, before.version + 1);
     assert_eq!(generation(&db, "a3-future")?, other_before);
     assert!(!a2_available(&db, &anchor_revision)?, "POV cleared");

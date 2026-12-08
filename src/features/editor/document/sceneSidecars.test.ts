@@ -1,4 +1,9 @@
+// @vitest-environment happy-dom
 import { describe, expect, it, vi } from "vitest";
+import { Editor } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import { ForeshadowPayoffMark } from "@/features/foreshadow/marks/ForeshadowPayoffMark";
+import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import {
   applySceneSidecars,
   loadSceneSidecars,
@@ -57,6 +62,66 @@ describe("loadSceneSidecars", () => {
 });
 
 describe("applySceneSidecars", () => {
+  it.each(["note", "scene"] as const)(
+    "projects foreshadow marks according to the document type (%s)",
+    async (nodeType) => {
+      const editor = new Editor({
+        extensions: [StarterKit, ForeshadowSetupMark, ForeshadowPayoffMark],
+        content:
+          '<p><span data-foreshadow-setup data-fs-setup-id="setup-1" data-fs-id="fs-1">旧位置</span>新位置<span data-foreshadow-payoff data-fp-id="fs-2">追加分</span></p>',
+      });
+
+      try {
+        const original = editor.getJSON();
+        const sidecars = await loadSceneSidecars("node-1", "project-1", {
+          loadAuthorshipSpans: vi.fn().mockResolvedValue([]),
+          loadForeshadowAnchors: vi.fn().mockResolvedValue([
+            {
+              from: 4,
+              to: 7,
+              markName: "foreshadowSetup",
+              attrs: {
+                setupId: "setup-1",
+                foreshadowId: "fs-1",
+                baseVersion: 2,
+              },
+            },
+          ]),
+          listAnnotationsForScene: vi
+            .fn()
+            .mockResolvedValue({ annotations: [] }),
+        });
+
+        applySceneSidecars(
+          editor,
+          "node-1",
+          sidecars,
+          () => false,
+          nodeType !== "note",
+        );
+
+        if (nodeType === "note") {
+          expect(editor.getJSON()).toEqual(original);
+        } else {
+          const { doc } = editor.state;
+          expect(
+            doc.rangeHasMark(1, 4, editor.schema.marks.foreshadowSetup),
+          ).toBe(false);
+          expect(doc.nodeAt(4)?.marks[0]?.attrs).toEqual({
+            setupId: "setup-1",
+            foreshadowId: "fs-1",
+            baseVersion: 2,
+          });
+          expect(
+            doc.rangeHasMark(7, 10, editor.schema.marks.foreshadowPayoff),
+          ).toBe(false);
+        }
+      } finally {
+        editor.destroy();
+      }
+    },
+  );
+
   it("does not dispatch editor marks after cancellation", () => {
     const editor = {
       schema: { marks: {} },
@@ -78,32 +143,36 @@ describe("applySceneSidecars", () => {
     expect(editor.chain).not.toHaveBeenCalled();
   });
 
-  it("does not apply a denied foreshadow read as an empty mark projection", () => {
-    const editor = {
-      schema: { marks: {} },
-      chain: vi.fn(),
-    };
+  it.each([true, false])(
+    "fails closed for a denied foreshadow read (projection: %s)",
+    (includeForeshadow) => {
+      const editor = {
+        schema: { marks: {} },
+        chain: vi.fn(),
+      };
 
-    expect(() =>
-      applySceneSidecars(
-        editor as never,
-        "scene-1",
-        {
-          spans: [],
-          foreshadowMarks: [],
-          annotations: { annotations: [] } as never,
-          errors: [
-            {
-              label: "foreshadowAnchors",
-              reason: new Error("D2A_EGRESS_DENIED: plaintext-publication"),
-            },
-          ],
-        },
-        () => false,
-      ),
-    ).toThrow(SceneForeshadowAnchorsUnavailableError);
-    expect(editor.chain).not.toHaveBeenCalled();
-  });
+      expect(() =>
+        applySceneSidecars(
+          editor as never,
+          "scene-1",
+          {
+            spans: [],
+            foreshadowMarks: [],
+            annotations: { annotations: [] } as never,
+            errors: [
+              {
+                label: "foreshadowAnchors",
+                reason: new Error("D2A_EGRESS_DENIED: plaintext-publication"),
+              },
+            ],
+          },
+          () => false,
+          includeForeshadow,
+        ),
+      ).toThrow(SceneForeshadowAnchorsUnavailableError);
+      expect(editor.chain).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["authorshipSpans", "annotations"] as const)(
     "fails closed for a D2a-denied %s read too, instead of hydrating without it (DR-DA2B-R5)",

@@ -872,7 +872,7 @@ fn undo_created_codex_entry_advances_the_generation_of_pov_scenes() -> Result<()
     let events = db.with_conn(|conn| {
         super::codex_snapshots::undo_created_codex_entry(conn, PROJECT, "x12-undo-created", 1)
     })?;
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 2);
     let after = generation(&db, "a3-source")?;
     assert_eq!(after.version, before.version + 1);
     assert_eq!(generation(&db, "a3-future")?, other_before);

@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getSchema } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import StarterKit from "@tiptap/starter-kit";
+import { ForeshadowPayoffMark } from "@/features/foreshadow/marks/ForeshadowPayoffMark";
+import { ForeshadowSetupMark } from "@/features/foreshadow/marks/ForeshadowSetupMark";
 import type { BeatMention } from "@/features/editor/beat/extractBeatMentions";
 import {
   getCurrentWorkspaceIdentity,
@@ -23,7 +27,11 @@ import {
 // the mutable mock state must live inside vi.hoisted().
 const h = vi.hoisted(() => ({
   state: {
-    treeNodes: [] as Array<{ id: string; sourceUri?: string }>,
+    treeNodes: [] as Array<{
+      id: string;
+      sourceUri?: string;
+      nodeType?: "scene" | "note";
+    }>,
     codexEntries: [] as Array<{ id: string; name?: string }>,
     activeChatSceneId: null as string | null,
     fileBacked: false,
@@ -36,6 +44,7 @@ const h = vi.hoisted(() => ({
     contentUpdatedAt: "2026-07-13T00:00:01.000Z",
   })),
   saveAuthorshipSpans: vi.fn(async () => {}),
+  getSceneForeshadowBaseVersions: vi.fn(() => ({ "cached-foreshadow": 7 })),
   saveForeshadowAnchors: vi.fn(async () => []),
   saveAnnotationAnchors: vi.fn(async () => {}),
   extractBeatMentions: vi.fn<(doc: ProseMirrorNode) => BeatMention[]>(() => []),
@@ -63,7 +72,9 @@ const h = vi.hoisted(() => ({
   runTimelapseEditorBodyWrite: vi.fn(),
   runTimelapseMutation: vi.fn(),
   deriveSceneAiRatio: vi.fn(() => 37 as number | undefined),
-  deriveSceneBodySnapshot: vi.fn((_doc: ProseMirrorNode) => ({
+  deriveSceneBodySnapshot: vi.fn<
+    typeof import("./sceneBodySnapshot").deriveSceneBodySnapshot
+  >(() => ({
     contentJson: JSON.stringify({ type: "doc", content: [] }),
     charCount: 42,
     placedBeatPreview: null,
@@ -135,7 +146,7 @@ vi.mock("@/features/attribution/api", () => ({
   saveAuthorshipSpans: h.saveAuthorshipSpans,
 }));
 vi.mock("@/features/foreshadow/saveAnchors", () => ({
-  getSceneForeshadowBaseVersions: vi.fn(() => ({})),
+  getSceneForeshadowBaseVersions: h.getSceneForeshadowBaseVersions,
   saveForeshadowAnchors: h.saveForeshadowAnchors,
 }));
 vi.mock("@/features/post-effect/syncAnnotations", () => ({
@@ -380,12 +391,84 @@ describe("persistSceneBody — DB-native scene", () => {
     });
   });
 
+  it.each(["note", "scene"] as const)(
+    "handles marks with missing or inconsistent versions and separated payoffs in a %s",
+    async (nodeType) => {
+      h.state.electron = true;
+      h.state.treeNodes = [{ id: "scene-1", nodeType }];
+      const { deriveSceneBodySnapshot } = await vi.importActual<
+        typeof import("./sceneBodySnapshot")
+      >("./sceneBodySnapshot");
+      h.deriveSceneBodySnapshot.mockImplementationOnce(deriveSceneBodySnapshot);
+      const schema = getSchema([
+        StarterKit,
+        ForeshadowSetupMark,
+        ForeshadowPayoffMark,
+      ]);
+      const setup = schema.marks.foreshadowSetup;
+      const payoff = schema.marks.foreshadowPayoff;
+      const doc = schema.node("doc", null, [
+        schema.node("paragraph", null, [
+          schema.text("版なし", [
+            setup.create({ setupId: "setup-1", foreshadowId: "fs-1" }),
+          ]),
+          schema.text("初版", [
+            setup.create({
+              setupId: "setup-2",
+              foreshadowId: "fs-2",
+              baseVersion: 1,
+            }),
+          ]),
+          schema.text("別版", [
+            setup.create({
+              setupId: "setup-3",
+              foreshadowId: "fs-2",
+              baseVersion: 2,
+            }),
+          ]),
+          schema.text("回収", [
+            payoff.create({ foreshadowId: "fs-3", baseVersion: 3 }),
+          ]),
+          schema.text("間隔"),
+          schema.text("回収", [
+            payoff.create({ foreshadowId: "fs-3", baseVersion: 3 }),
+          ]),
+        ]),
+      ]);
+
+      if (nodeType === "scene") {
+        await expect(persistSceneBody("scene-1", doc)).rejects.toThrow(
+          "Foreshadow setup 'fs-1' has no valid baseVersion",
+        );
+        expect(h.saveSceneBodyBundle).not.toHaveBeenCalled();
+        return;
+      }
+
+      await persistSceneBody("scene-1", doc);
+
+      expect(h.saveSceneBodyBundle).toHaveBeenCalledWith(
+        expect.objectContaining({
+          contentJson: JSON.stringify(doc.toJSON()),
+          foreshadowSetups: [],
+          foreshadowPayoffs: [],
+          foreshadowBaseVersions: {},
+          includeSidecars: true,
+        }),
+      );
+    },
+  );
+
   it("Electron uses one derived snapshot and one domain IPC for content + sidecars", async () => {
     h.state.electron = true;
 
     await persistSceneBody("scene-1", fakeDoc);
 
-    expect(h.deriveSceneBodySnapshot).toHaveBeenCalledWith(fakeDoc, [], true);
+    expect(h.deriveSceneBodySnapshot).toHaveBeenCalledWith(
+      fakeDoc,
+      [],
+      true,
+      true,
+    );
     expect(h.saveSceneBodyBundle).toHaveBeenCalledTimes(1);
     expect(h.saveSceneBodyBundle).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -397,6 +480,7 @@ describe("persistSceneBody — DB-native scene", () => {
         origin: "human",
         includeSidecars: true,
         contentJson: JSON.stringify(DOC_JSON),
+        foreshadowBaseVersions: { "cached-foreshadow": 7 },
         charCount: 42,
         updatedAt: expect.any(String),
       }),
@@ -490,7 +574,12 @@ describe("persistSceneBody — DB-native scene", () => {
         timelapseDocumentIdentity: IDENTITY,
       });
 
-      expect(h.deriveSceneBodySnapshot).toHaveBeenCalledWith(fakeDoc, [], true);
+      expect(h.deriveSceneBodySnapshot).toHaveBeenCalledWith(
+        fakeDoc,
+        [],
+        true,
+        true,
+      );
       expect(h.runTimelapseEditorBodyWrite).toHaveBeenCalledTimes(1);
       return pending.then(() => undefined);
     });
@@ -567,6 +656,22 @@ describe("persistSceneBody — DB-native scene", () => {
       expect(h.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
       expect(h.runTimelapseMutation).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("skips only foreshadow sidecars for a note in the browser fallback", async () => {
+    h.state.treeNodes = [{ id: "scene-1", nodeType: "note" }];
+
+    await persistSceneBody("scene-1", fakeDoc);
+
+    expect(h.saveForeshadowAnchors).not.toHaveBeenCalled();
+    expect(h.saveAuthorshipSpans).toHaveBeenCalledWith("scene-1", fakeDoc);
+    expect(h.saveAnnotationAnchors).toHaveBeenCalledWith(
+      "proj-1",
+      "scene-1",
+      fakeDoc,
+    );
+    expect(h.upsertSceneBeatMentions).toHaveBeenCalledWith("scene-1", []);
+    expect(h.upsertSceneBeatPovOverrides).toHaveBeenCalledWith("scene-1", []);
   });
 
   it("forwards the loaded OCC version through the browser fallback", async () => {
@@ -850,7 +955,12 @@ describe("persistSceneBody — file-backed scene", () => {
 
     await persistSceneBody("scene-1", fakeDoc);
 
-    expect(h.deriveSceneBodySnapshot).toHaveBeenCalledWith(fakeDoc, [], false);
+    expect(h.deriveSceneBodySnapshot).toHaveBeenCalledWith(
+      fakeDoc,
+      [],
+      false,
+      true,
+    );
     expect(h.saveSceneBodyBundle).toHaveBeenCalledTimes(1);
     expect(h.saveSceneBodyBundle).toHaveBeenCalledWith(
       expect.objectContaining({
