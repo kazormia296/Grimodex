@@ -34,6 +34,7 @@ type PersistedBindingHandler = (
   persistedContent?: object,
   context?: PersistedPeerContext,
   bodylessFrom?: number,
+  comparedVersion?: number,
 ) => void;
 export interface EditorRecoveryDraft {
   documentId: string;
@@ -404,6 +405,8 @@ export function discardDocumentInGroup(
  * 中央の題からの改名（Phase を開いていない時）、詳細欄の名前の保存が渡す（改名の波及の
  * 前に詳細欄の未保存を先に保存するので、名前の保存も渡せる。CodexDetailContent）。
  * その版を持つ未保存の受け手は、版だけを進める。本文を書いた保存には渡さない。
+ * `comparedVersion` はこの保存が照合した版（`binding.loadedVersion` が書いた版）。Phase の
+ * 保存が渡す。本文を受けない受け手は、手元の版がこれと同じ時だけ版を進める。
  */
 export function announcePersistedBinding(
   documentKey: DocumentKey,
@@ -412,12 +415,19 @@ export function announcePersistedBinding(
   persistedContent?: object,
   context?: PersistedPeerContext,
   bodylessFrom?: number,
+  comparedVersion?: number,
 ): void {
   const bucket = persistedBindingHandlers.get(encodeDocumentKey(documentKey));
   if (!bucket) return;
   for (const [instanceId, handler] of bucket) {
     if (instanceId !== originInstanceId) {
-      handler(binding, persistedContent, context, bodylessFrom);
+      handler(
+        binding,
+        persistedContent,
+        context,
+        bodylessFrom,
+        comparedVersion,
+      );
     }
   }
 }

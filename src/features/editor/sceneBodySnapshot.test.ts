@@ -9,7 +9,46 @@ function mark(name: string, attrs: Record<string, unknown>) {
   return { type: { name }, attrs };
 }
 
+function docWithForeshadowMarks(...marks: ReturnType<typeof mark>[]) {
+  const text = { type: { name: "text" }, isText: true, text: "abc", marks };
+  return {
+    descendants: (visit: (node: unknown, pos: number) => void) =>
+      visit(text, 1),
+    toJSON: () => ({ type: "doc" }),
+    content: { size: 5 },
+  } as unknown as ProseMirrorNode;
+}
+
 describe("deriveSceneBodySnapshot", () => {
+  it("keeps legacy anchors without putting them in the base version table", () => {
+    const doc = docWithForeshadowMarks(
+      mark("foreshadowSetup", { setupId: "setup-1", foreshadowId: "fs-1" }),
+      mark("foreshadowPayoff", { foreshadowId: "fs-2", baseVersion: null }),
+    );
+
+    const snapshot = deriveSceneBodySnapshot(doc, []);
+
+    expect(snapshot.foreshadowSetups).toStrictEqual([
+      { id: "setup-1", foreshadowId: "fs-1", fromPos: 1, toPos: 4 },
+    ]);
+    expect(snapshot.foreshadowPayoffs).toStrictEqual([
+      { foreshadowId: "fs-2", fromPos: 1, toPos: 4 },
+    ]);
+    expect(snapshot.foreshadowBaseVersions).toEqual({});
+  });
+
+  it.each(["2", -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects malformed anchor baseVersion %j",
+    (baseVersion) => {
+      for (const name of ["foreshadowSetup", "foreshadowPayoff"]) {
+        const doc = docWithForeshadowMarks(
+          mark(name, { setupId: "setup-1", foreshadowId: "fs-1", baseVersion }),
+        );
+        expect(() => deriveSceneBodySnapshot(doc, [])).toThrow("baseVersion");
+      }
+    },
+  );
+
   it("derives all save metadata in one descendants traversal", () => {
     const sceneBeat = {
       type: { name: "sceneBeat" },

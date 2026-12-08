@@ -2,7 +2,10 @@
 import { afterEach, describe, it, expect, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { _resetQuiescenceParticipantsForTests } from "@/application/lifecycle/quiescenceParticipants";
+import {
+  _resetQuiescenceParticipantsForTests,
+  hasPendingQuiescenceParticipantsForScopes,
+} from "@/application/lifecycle/quiescenceParticipants";
 import { UserEdge } from "./UserEdge";
 import type { EdgeProps } from "@xyflow/react";
 
@@ -100,6 +103,32 @@ describe("UserEdge — ラベル編集", () => {
     await userEvent.dblClick(screen.getByText("既存"));
     expect(screen.getByRole("textbox")).toBeTruthy();
   });
+
+  it.each(["forwardLabel", "backwardLabel"] as const)(
+    "%s の未確定ラベルを線と向きの scope で見つける",
+    async (field) => {
+      const onLabelSave = vi.fn();
+      render(
+        <UserEdge {...makeProps({ data: { [field]: "既存", onLabelSave } })} />,
+      );
+      const scope = {
+        kind: "map-edge-label",
+        entityId: `map-edge-label:user:e1:${field}`,
+      };
+      await userEvent.dblClick(screen.getByText("既存"));
+      expect(hasPendingQuiescenceParticipantsForScopes([scope])).toBe(false);
+      await userEvent.type(screen.getByRole("textbox"), "下書き");
+      expect(hasPendingQuiescenceParticipantsForScopes([scope])).toBe(true);
+      expect(
+        hasPendingQuiescenceParticipantsForScopes([
+          { ...scope, entityId: `map-edge-label:user:e2:${field}` },
+        ]),
+      ).toBe(false);
+      expect(onLabelSave).not.toHaveBeenCalled();
+      await userEvent.keyboard("{Escape}");
+      expect(hasPendingQuiescenceParticipantsForScopes([scope])).toBe(false);
+    },
+  );
 
   it("Enter で onLabelSave が forwardLabel フィールドで呼ばれる", async () => {
     const onLabelSave = vi.fn();

@@ -2,12 +2,15 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentApprovalBeginResult } from "@/../electron/shared/agentApprovalWire";
 import { getPendingAgentApproval } from "@/application/chat/agentApprovalRegistry";
 
-const { notify, checkpoint, executeTool } = vi.hoisted(() => ({
-  notify: vi.fn<typeof import("@/lib/agentRunNotifyApi").notifyAgentRun>(),
-  checkpoint: vi.fn<(request: unknown) => Promise<unknown>>(),
-  executeTool:
-    vi.fn<typeof import("@/features/chat/agent/toolExecutors").executeTool>(),
-}));
+const { notify, checkpoint, executeTool, loadToolExecutors } = vi.hoisted(
+  () => ({
+    notify: vi.fn<typeof import("@/lib/agentRunNotifyApi").notifyAgentRun>(),
+    checkpoint: vi.fn<(request: unknown) => Promise<unknown>>(),
+    executeTool:
+      vi.fn<typeof import("@/features/chat/agent/toolExecutors").executeTool>(),
+    loadToolExecutors: vi.fn<() => Promise<unknown>>(),
+  }),
+);
 vi.mock("./agentRunNotifyAvailability", () => ({
   AGENT_RUN_NOTIFY_ENABLED: true,
 }));
@@ -30,6 +33,12 @@ vi.mock("@/lib/tauri", async (original) => {
 vi.mock("@/features/chat/agent/toolExecutors", async (original) => ({
   ...(await original<typeof import("@/features/chat/agent/toolExecutors")>()),
   executeTool,
+}));
+vi.mock("@/features/chat/agent/toolExecutorsLazy", async (original) => ({
+  ...(await original<
+    typeof import("@/features/chat/agent/toolExecutorsLazy")
+  >()),
+  loadToolExecutors,
 }));
 vi.mock("@/features/project/api", async (original) => ({
   ...(await original<typeof import("@/features/project/api")>()),
@@ -74,6 +83,19 @@ const { registerChatContextPreparation } =
   await import("./chatContextPreparation");
 const { pendingCompletedTurnPersistence } =
   await import("./pendingCompletedTurnPersistence");
+// 最初の送信で初めて読むものを先に読んでおく。読まずに始めると、承認待ちを
+// 待つ時間（既定 1 秒）に読み込みが入り、遅い runner で超える。
+const { ensureTokenizer } = await import("@/features/chat/contextBuilder");
+await Promise.all([
+  ensureTokenizer(),
+  import("./chatTurnMastraEngine"),
+  import("@/lib/mastraAgentTurn"),
+  import("./mastraAgentTurnResponder"),
+  import("@/features/ai-audit/executionRegistry"),
+  import("./mastraTurnAuthorityWatcher"),
+  import("@/features/chat/agent/agentLoop"),
+  import("./agentApprovalGate"),
+]);
 const session = {
   id: "session",
   projectId: "project",
@@ -101,6 +123,10 @@ beforeEach(() => {
   onChanged.mockReset().mockReturnValue(() => {});
   notify.mockResolvedValue("recorded");
   checkpoint.mockResolvedValue({ status: "recorded" });
+  loadToolExecutors.mockResolvedValue({
+    executeTool,
+    executeReadOnlyTool: vi.fn(),
+  });
   setCurrentWorkspaceIdentity({ path: "/workspace", openRevision: 1 });
   useTreeStore.setState({ projectId: session.projectId });
   useAiSettingsStore.setState({

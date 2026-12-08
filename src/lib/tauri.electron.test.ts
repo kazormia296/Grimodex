@@ -213,6 +213,26 @@ describe("envelope 解封 = typed error + legacy wire compatibility", () => {
     });
   });
 
+  it.each(["", "Error invoking remote method: "])(
+    "reports added Codex content as a confirmed history refusal with prefix %j",
+    async (prefix) => {
+      installBridge({
+        invoke: vi.fn().mockResolvedValue({
+          ok: false,
+          error: `${prefix}CODEX_HISTORY_CONTENT_ADDED: Codex history deletion refused`,
+        }),
+      });
+      const { invoke } = await import("./tauri");
+      await expect(
+        invoke("agent_apply_undo_journal", { payload: {} }),
+      ).rejects.toMatchObject({
+        code: "CODEX_HISTORY_CONTENT_ADDED",
+        retryable: false,
+        outcome: "failed",
+      });
+    },
+  );
+
   it("RERANKER_BUSYをretryableなtyped errorへ正規化する", async () => {
     installBridge({
       invoke: vi.fn().mockResolvedValue({

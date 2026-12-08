@@ -3,15 +3,13 @@ import { changeEvents } from "@/db/schema";
 import { eq, desc } from "drizzle-orm";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { useTreeStore } from "@/features/tree/treeStore";
+import { treeDocumentKey } from "@/features/editor/document/treeDocumentStorage";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { useSnippetStore } from "@/features/snippets/snippetStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
   useGlobalHistoryStore,
-  setUndoConflictHandler,
   setHistoryReplayGuard,
-  type HistoryCommand,
-  type HistoryKind,
 } from "@/store/globalHistoryStore";
 import {
   guardInlineAiPending,
@@ -25,6 +23,8 @@ import {
 import { loadLatestProposedProse } from "@/features/agent-writes/prose";
 import { scheduleImeExportRefresh } from "@/features/ime/scheduler";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
+// 版の衝突の見せ方を登録する（projectStore がこの module を import する）。
+import "./historyConflictSurface";
 import { getExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
 import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
@@ -43,9 +43,9 @@ const POLL_MS = 750;
  * Optional handler for incoming MCP/agent prose proposals (headless auto-apply).
  * Injected via {@link setProseProposalHandler} so this low-level concurrency
  * module need not import the heavy auto-apply graph (persistSceneBody → editor
- * side-effects), mirroring the setUndoConflictHandler decoupling above. Returns
- * true if it consumed the proposal (auto-applied) — then it is NOT enqueued into
- * the human review UI; false falls back to the existing diff-UI enqueue.
+ * side-effects), the same decoupling as in historyConflictSurface. Returns true
+ * if it consumed the proposal (auto-applied) — then it is NOT enqueued into the
+ * human review UI; false falls back to the existing diff-UI enqueue.
  */
 type ProseProposalHandler = (
   proposal: PendingProseProposal,
@@ -59,71 +59,9 @@ export function setProseProposalHandler(fn: ProseProposalHandler | null): void {
   proseProposalHandler = fn;
 }
 
-/**
- * Surface a failed (version-conflict) undo/redo to the user. Defined here — not
- * in globalHistoryStore — so the low-level history store need not import
- * tabStore / externalWriteStore (which would form a module-init cycle with
- * projectStore→treeStore; see setUndoConflictHandler in globalHistoryStore).
- * Registered at module load: externalWriteFeed is imported by projectStore, so
- * the handler is wired before any undo can run in the app.
- */
-function domainForHistoryKind(kind: HistoryKind): string | null {
-  switch (kind) {
-    case "codex":
-      return "codex";
-    case "phase":
-      return "codex";
-    case "snippets":
-      return "snippet";
-    case "scenes":
-      return "grid";
-    case "chronicle":
-      return "event";
-    default:
-      return null;
-  }
-}
-
-function handleUndoConflict(cmd: HistoryCommand): void {
-  const entityId = cmd.entityId;
-  const domain = domainForHistoryKind(cmd.kind);
-  if (!entityId || !domain) return;
-  const extStore = useExternalWriteStore.getState();
-  const documentKey: DocumentKey | null =
-    cmd.documentKey ??
-    (cmd.kind === "codex"
-      ? { kind: "codex", id: entityId, phaseId: null }
-      : cmd.kind === "snippets"
-        ? { kind: "snippet", id: entityId }
-        : cmd.kind === "chronicle"
-          ? { kind: "chronicle-event", id: entityId }
-          : cmd.kind === "scenes"
-            ? { kind: "tree", id: entityId, storage: "database" }
-            : null);
-  if (!documentKey) return;
-  const editorState = useEditorSessionStore.getState();
-  const dirty =
-    typeof editorState.isDocumentDirty === "function"
-      ? editorState.isDocumentDirty(documentKey)
-      : editorState.dirtyDocumentIds.has(documentKey.id);
-  if (dirty || isInlineAiPending()) {
-    extStore.pushConflict({
-      documentKey,
-      sceneId: documentKey.id,
-      domain,
-      opType: "undo.version_conflict",
-      entityId,
-    });
-  } else {
-    extStore.bumpReloadNonce(documentKey);
-  }
-}
-
-setUndoConflictHandler(handleUndoConflict);
-
 // Veto global undo/redo while an inline-AI diff is pending. Replaying history
 // would rebuild the active editor doc out from under the un-accepted generated
-// text (data loss). Registered at module load alongside the conflict handler so
+// text (data loss). Registered at module load so
 // it is wired before any undo can run. Same leaf-DI rationale: globalHistoryStore
 // must not import the inline-AI layer directly.
 setHistoryReplayGuard(() => guardInlineAiPending());
@@ -453,11 +391,7 @@ async function fanOut(
     if (!isAuthoritative()) return;
     const sceneId = ev.sceneId!;
     invalidateHistoryForEntity(ev.entityType, ev.entityId);
-    notifyEditorDocument(
-      { kind: "tree", id: sceneId, storage: "database" },
-      ev,
-      inlineAiPending,
-    );
+    notifyEditorDocument(treeDocumentKey(sceneId), ev, inlineAiPending);
   }
 
   const proseProposals = events.filter(

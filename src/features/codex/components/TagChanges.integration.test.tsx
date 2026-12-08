@@ -1,0 +1,728 @@
+// @vitest-environment happy-dom
+// タグの保存が「足す・外す」を DB の今の集合に当てはめることを、実物の詳細欄・store・
+// 履歴で固定する。IPC と DB は差し替え（`entity_tags_set` は版の照合の無い全件置換）。
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { getTableColumns, getTableName } from "drizzle-orm";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { toast } from "sonner";
+import i18next from "i18next";
+import { changeEvents, codexEntries, codexTags, snippets } from "@/db/schema";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import { HistoryButtons } from "@/features/history/HistoryButtons";
+import { useSnippetStore } from "@/features/snippets/snippetStore";
+import { SnippetDetailContent } from "@/features/snippets/SnippetDetailContent";
+import { SnippetPanel } from "@/features/snippets/SnippetPanel";
+import { CodexManagementPanel } from "../CodexManagementPanel";
+import "@/application/composition/runtimeStoreComposition";
+import {
+  pollExternalWritesForTest,
+  startExternalWriteFeed,
+  stopExternalWriteFeed,
+} from "@/features/concurrency/externalWriteFeed";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import {
+  awaitPendingEditorWrites,
+  hasUnresolvedEditorChanges,
+} from "@/lib/editorQuiescence";
+import { useCodexStore } from "../codexStore";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { CodexDetailContent } from "./CodexDetailContent";
+import { TagsChip } from "./TagsChip";
+
+// happy-dom の試験では、静的な import だと Node 22（CI）の vite が `node:sqlite` を
+// 束ねようとして失敗する。
+const sqlite = process.getBuiltinModule("node:sqlite");
+
+const projectId = "project-1";
+const timestamp = "2026-01-01T00:00:00.000Z";
+const entry = {
+  id: "entry-1",
+  projectId,
+  type: "character",
+  name: "Entry One",
+  content: '{"type":"doc","content":[{"type":"paragraph"}]}',
+  summary: "",
+  version: 0,
+  contextMode: "always",
+  tagsCache: "[]",
+  createdAt: timestamp,
+  updatedAt: timestamp,
+} as typeof codexEntries.$inferSelect;
+const snippet = {
+  id: "snippet-1",
+  projectId,
+  title: "Snippet One",
+  content: "",
+  contentSource: "unknown",
+  tagsCache: "[]",
+  version: 0,
+  createdAt: timestamp,
+  updatedAt: timestamp,
+} as typeof snippets.$inferSelect;
+
+let db: DatabaseSync;
+let calls: {
+  command: string;
+  payload: Record<string, SQLInputValue>;
+  ok: boolean;
+}[];
+const ok = (value: unknown = null) => ({ ok: true, value });
+const conflict = { ok: false, error: "version conflict" };
+/** 1 件目の `codex_update` を止める。`started` は届いた数。 */
+let codexUpdate: { gate: Promise<void> | null; started: number };
+let failTagWrites: boolean;
+let failEntryReads: boolean;
+/** 次の `entity_tags_set` を止める。 */
+let tagWriteGate: Promise<void> | null;
+let toastStart: number;
+const relation = {
+  codex: ["codex_entry_tags", "entry_id", "codex_entries"],
+  snippet: ["snippet_entry_tags", "snippet_id", "snippets"],
+} as const;
+type Kind = keyof typeof relation;
+
+function insert(
+  table:
+    | typeof changeEvents
+    | typeof codexEntries
+    | typeof codexTags
+    | typeof snippets,
+  values: Record<string, SQLInputValue>,
+) {
+  const cols = getTableColumns(table);
+  const keys = Object.keys(values);
+  db.prepare(
+    `INSERT INTO ${getTableName(table)} (${keys.map((key) => cols[key as keyof typeof cols].name).join(",")}) VALUES (${keys.map(() => "?").join(",")})`,
+  ).run(...Object.values(values));
+}
+
+function replaceTags(
+  kind: Kind,
+  id: SQLInputValue,
+  ids: string[],
+  updatedAt?: SQLInputValue,
+) {
+  // domain_writes.rs:499–576. Agent/MCP uses the same link/cache columns
+  // after its separate OCC row update (agent_writes.rs:2107–2161, 2580–2621).
+  const [links, key, table] = relation[kind];
+  const tag = db.prepare(
+    "SELECT name, color FROM codex_tags WHERE id = ? AND project_id = ?",
+  );
+  const cache = ids
+    .map((tagId) => {
+      const row = tag.get(tagId, projectId);
+      if (!row) throw new Error("tag project mismatch");
+      return row;
+    })
+    .sort((left, right) => String(left.name).localeCompare(String(right.name)));
+  db.prepare(`DELETE FROM ${links} WHERE ${key} = ?`).run(id);
+  const add = db.prepare(`INSERT INTO ${links} VALUES (?, ?)`);
+  for (const tagId of ids) add.run(id, tagId);
+  if (kind === "codex" && updatedAt !== undefined) {
+    db.prepare(
+      `UPDATE ${table} SET tags_cache = ?, updated_at = ? WHERE id = ? AND project_id = ?`,
+    ).run(JSON.stringify(cache), updatedAt, id, projectId);
+  } else {
+    db.prepare(
+      `UPDATE ${table} SET tags_cache = ? WHERE id = ? AND project_id = ?`,
+    ).run(JSON.stringify(cache), id, projectId);
+  }
+}
+
+function tagState(kind: Kind) {
+  const [links, key, table] = relation[kind];
+  const id = kind === "codex" ? entry.id : snippet.id;
+  const row = db
+    .prepare(`SELECT tags_cache, version FROM ${table} WHERE id = ?`)
+    .get(id)!;
+  return {
+    links: db
+      .prepare(`SELECT tag_id FROM ${links} WHERE ${key} = ? ORDER BY tag_id`)
+      .all(id)
+      .map((link) => link.tag_id),
+    cache: JSON.parse(String(row.tags_cache ?? "[]")).map(
+      ({ name }: { name: string }) => name,
+    ),
+    version: row.version,
+  };
+}
+
+function updateCodexRow(payload: Record<string, SQLInputValue>) {
+  // agent_writes.rs:2549–2553, 2580–2621. This row writer alone never changes links.
+  const hasCache = Object.hasOwn(payload, "tagsCache");
+  const result = db
+    .prepare(
+      `UPDATE codex_entries
+      SET ${hasCache ? "tags_cache=?, " : ""}version=version+1, updated_at=?
+      WHERE id=? AND project_id=? AND version=?`,
+    )
+    .run(
+      ...(hasCache ? [payload.tagsCache || null] : []),
+      new Date().toISOString(),
+      payload.entryId,
+      payload.projectId,
+      payload.baseVersion,
+    );
+  if (result.changes !== 1) return conflict;
+  return ok({
+    entityId: payload.entryId,
+    version: Number(payload.baseVersion) + 1,
+    changeEventUid: "event",
+    maintenanceTransactionId: "transaction",
+    undoJournalId: "journal",
+  });
+}
+
+beforeEach(() => {
+  db = new sqlite.DatabaseSync(":memory:");
+  calls = [];
+  codexUpdate = { gate: null, started: 0 };
+  failTagWrites = false;
+  failEntryReads = false;
+  tagWriteGate = null;
+  toastStart = toast.getHistory().length;
+  for (const table of [
+    changeEvents,
+    codexEntries,
+    codexTags,
+    snippets,
+  ] as const) {
+    db.exec(
+      `CREATE TABLE ${getTableName(table)} (${Object.values(
+        getTableColumns(table),
+      )
+        .map((col) => '"' + col.name + '"')
+        .join(",")})`,
+    );
+  }
+  db.exec(`CREATE TABLE codex_entry_tags(entry_id, tag_id, PRIMARY KEY(entry_id, tag_id));
+    CREATE TABLE snippet_entry_tags(snippet_id, tag_id, PRIMARY KEY(snippet_id, tag_id));`);
+  insert(codexEntries, entry);
+  insert(codexEntries, { ...entry, id: "entry-2", name: "Entry Two" });
+  insert(snippets, snippet);
+  insert(snippets, { ...snippet, id: "snippet-2", title: "Snippet Two" });
+  for (const name of ["A", "B", "C"])
+    insert(codexTags, {
+      id: name,
+      projectId,
+      name,
+      color: "#123456",
+      createdAt: timestamp,
+    });
+
+  Object.defineProperty(window, "grimodex", {
+    configurable: true,
+    value: {
+      shell: "electron",
+      emit: async () => {},
+      listen: async () => () => {},
+      invoke: async (
+        command: string,
+        args?: {
+          sql?: string;
+          params?: SQLInputValue[];
+          payload?: Record<string, SQLInputValue>;
+        },
+      ) => {
+        if (command === "db_execute") {
+          const sql = args?.sql ?? "";
+          try {
+            if (failEntryReads && sql.includes('from "codex_entries"')) {
+              return { ok: false, error: "read failed" };
+            }
+            const statement = db.prepare(sql);
+            const params = args?.params ?? [];
+            if (statement.columns().length)
+              return ok({ rows: statement.all(...params) });
+            statement.run(...params);
+          } catch (error) {
+            if (!String(error).includes("no such table")) throw error;
+          }
+          return ok({ rows: [] });
+        }
+        if (["extract_codex_candidates", "codex_match_text"].includes(command))
+          return ok([]);
+        const payload = args?.payload ?? {};
+        let result;
+        if (command === "entity_tags_set" && failTagWrites) {
+          result = conflict;
+        } else if (command === "entity_tags_set") {
+          const gate = tagWriteGate;
+          tagWriteGate = null;
+          if (gate) await gate;
+          expect(payload.projectId).toBe(projectId);
+          expect(payload).not.toHaveProperty("baseVersion");
+          replaceTags(
+            payload.entityKind as Kind,
+            payload.entityId,
+            payload.tagIds as unknown as string[],
+            payload.updatedAt,
+          );
+          result = ok();
+        } else if (command === "codex_update") {
+          codexUpdate.started += 1;
+          const gate = codexUpdate.gate;
+          codexUpdate.gate = null;
+          if (gate) await gate;
+          result = updateCodexRow(payload);
+        } else {
+          return ok();
+        }
+        calls.push({ command, payload, ok: result.ok });
+        return result;
+      },
+    },
+  });
+  publishCurrentProjectId(projectId);
+  setCurrentWorkspaceIdentity({ path: "/tag-test.gdx", openRevision: 1 });
+  stopExternalWriteFeed();
+  useEditorSessionStore.getState().resetForProject();
+  useGlobalHistoryStore.getState().clear();
+  useCodexStore.setState({ entries: [], selectedEntry: null });
+  useSnippetStore.setState({ entries: [], selectedSnippet: null });
+});
+
+afterEach(() => {
+  cleanup();
+  stopExternalWriteFeed();
+  db.close();
+  Reflect.deleteProperty(window, "grimodex");
+});
+
+function renderTags(kind: Kind) {
+  return render(
+    <>
+      <HistoryButtons />
+      {kind === "codex" ? <CodexManagementPanel /> : <SnippetPanel />}
+    </>,
+  );
+}
+
+async function selectTagEntry(kind: Kind, index: 1 | 2) {
+  const row =
+    kind === "codex"
+      ? `codex-entry-entry-${index}`
+      : `snippet-item-snippet-${index}`;
+  fireEvent.click(await screen.findByTestId(row));
+}
+
+async function addTag(
+  name: string,
+  from: Pick<typeof screen, "findByRole"> = screen,
+) {
+  fireEvent.click(
+    await from.findByRole("button", { name: /タグ追加|タグを追加|Add Tag/i }),
+  );
+  fireEvent.click(await from.findByRole("button", { name }));
+}
+
+const removeButton = (name: string) =>
+  new RegExp(`${name}.*削除|Remove.*${name}`, "i");
+
+async function undoOnce() {
+  const before = useGlobalHistoryStore.getState().past.length;
+  expect(before).toBeGreaterThan(0);
+  fireEvent.click(screen.getByTestId("history-undo"));
+  await waitFor(() => {
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(before - 1);
+    expect(useGlobalHistoryStore.getState().isReplaying).toBe(false);
+  });
+}
+
+/** 追加の保存と、それが積む履歴（Codex は 2 件）が落ち着くまで待つ。 */
+async function addAndSettle(kind: Kind) {
+  await addTag("A");
+  await waitFor(() => expect(tagState(kind).links).toEqual(["A"]));
+  await waitFor(() =>
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(
+      kind === "codex" ? 2 : 1,
+    ),
+  );
+}
+
+const codexUpdates = () =>
+  calls.filter(({ command }) => command === "codex_update");
+const sentTags = () =>
+  codexUpdates().map(({ payload }) =>
+    JSON.parse(String(payload.tagsCache)).map(
+      ({ name }: { name: string }) => name,
+    ),
+  );
+const toasts = () =>
+  toast
+    .getHistory()
+    .slice(toastStart)
+    .map((item) => ("title" in item ? item.title : null));
+
+it("codex: 保存の列が詰まっていても、2 回目の書き込みは古い集合を送らない", async () => {
+  let release!: () => void;
+  codexUpdate.gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await addTag("C");
+  await waitFor(() => expect(codexUpdate.started).toBe(1));
+  fireEvent.click(screen.getByRole("button", { name: "A" }));
+  fireEvent.click(screen.getByRole("button", { name: "B" }));
+  await waitFor(() => expect(tagState("codex").links).toEqual(["A", "B", "C"]));
+  // 途中の書き込みの集合（C を含む）が、後の書き込みに残らないことも見る。
+  fireEvent.click(screen.getByRole("button", { name: "C" }));
+  await waitFor(() => expect(tagState("codex").links).toEqual(["A", "B"]));
+  await act(async () => release());
+  await waitFor(() => expect(codexUpdates()).toHaveLength(4));
+  expect(sentTags().slice(1)).toEqual([
+    ["A", "B"],
+    ["A", "B"],
+    ["A", "B"],
+  ]);
+  expect(codexUpdates().every(({ ok }) => ok)).toBe(true);
+  expect(tagState("codex").cache).toEqual(["A", "B"]);
+  expect(toasts()).toEqual([]);
+});
+
+it("codex: 「自分の変更を残す」は、保存待ちに残った古いタグの一覧を送り直さない", async () => {
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await act(async () => {
+    await startExternalWriteFeed(projectId);
+  });
+  // 欄の知らない版を作り、タグの 2 回目の書き込みを失敗させて保存待ちに残す。
+  expect(
+    updateCodexRow({ entryId: entry.id, projectId, baseVersion: 0 }).ok,
+  ).toBe(true);
+  await addTag("A");
+  await waitFor(() => expect(toasts()).toHaveLength(1));
+  // その後、外（MCP 相当）が B を足す。
+  await act(async () => {
+    replaceTags("codex", entry.id, ["A", "B"]);
+    insert(changeEvents, {
+      id: 1,
+      projectId,
+      sessionId: "mcp",
+      sequence: 1,
+      eventUid: "external-tags-keep-mine",
+      sceneId: null,
+      domain: "codex",
+      opType: "entry.update",
+      entityType: "codex_entry",
+      entityId: entry.id,
+      payload: JSON.stringify({ fields: ["tags"] }),
+      timestamp: Date.now(),
+    });
+    await pollExternalWritesForTest();
+  });
+  const before = codexUpdates().length;
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: i18next.t("externalWrite.keepMine"),
+    }),
+  );
+  // 何も打っていないので、「保持」は何も書かない。帯が閉じるまで待つ。
+  await waitFor(
+    () =>
+      expect(
+        screen.queryByRole("button", {
+          name: i18next.t("externalWrite.keepMine"),
+        }),
+      ).toBeNull(),
+    { timeout: 3000 },
+  );
+  await awaitPendingEditorWrites();
+  expect(codexUpdates().slice(before)).toEqual([]);
+  expect(tagState("codex").cache).toEqual(["A", "B"]);
+});
+
+it("snippet: Redo が何も足さなかった後の Undo は、他所が付けたタグを外さない", async () => {
+  renderTags("snippet");
+  await selectTagEntry("snippet", 1);
+  await addAndSettle("snippet");
+  await undoOnce();
+  expect(tagState("snippet").links).toEqual([]);
+  replaceTags("snippet", snippet.id, ["A"]);
+  fireEvent.click(screen.getByTestId("history-redo"));
+  await waitFor(() => {
+    expect(useGlobalHistoryStore.getState().past).toHaveLength(1);
+    expect(useGlobalHistoryStore.getState().isReplaying).toBe(false);
+  });
+  await undoOnce();
+  expect(tagState("snippet").links).toEqual(["A"]);
+});
+
+it("snippet: 書いている間に切替の lease が立っても、失敗にせず、切替の待ちも落とさない", async () => {
+  let release!: () => void;
+  tagWriteGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  renderTags("snippet");
+  await selectTagEntry("snippet", 1);
+  await addTag("A");
+  await waitFor(() => expect(tagWriteGate).toBeNull());
+  const lease = acquireQuiescenceLease("project-load");
+  try {
+    let drained = false;
+    const drain = awaitPendingEditorWrites().then(() => {
+      drained = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // 書き込みを止めている間は、待ちが終わらない。
+    expect(drained).toBe(false);
+    await act(async () => release());
+    await expect(drain).resolves.toBeUndefined();
+    expect(tagState("snippet").links).toEqual(["A"]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(toasts()).toEqual([]);
+  } finally {
+    lease.release();
+  }
+});
+
+it("snippet: 切替が始まった後に順番が来た操作は書かず、知らせる（切替の待ちは落とさない）", async () => {
+  let release!: () => void;
+  tagWriteGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  renderTags("snippet");
+  await selectTagEntry("snippet", 1);
+  await addTag("A");
+  await waitFor(() => expect(tagWriteGate).toBeNull());
+  // 最初の追加で開いた一覧は開いたままなので、そのまま選ぶ。
+  fireEvent.click(screen.getByRole("button", { name: "B" }));
+  const lease = acquireQuiescenceLease("project-load");
+  try {
+    let drained = false;
+    const drain = awaitPendingEditorWrites().then(() => {
+      drained = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    // 書き込みを止めている間は、待ちが終わらない。
+    expect(drained).toBe(false);
+    await act(async () => release());
+    await expect(drain).resolves.toBeUndefined();
+    await waitFor(() => expect(toasts()).toHaveLength(1));
+    expect(tagState("snippet").links).toEqual(["A"]);
+  } finally {
+    lease.release();
+  }
+});
+
+it("snippet: 続けて 2 件失敗したら、表示は DB の集合に戻る", async () => {
+  failTagWrites = true;
+  renderTags("snippet");
+  await selectTagEntry("snippet", 1);
+  await addTag("A");
+  fireEvent.click(screen.getByRole("button", { name: "B" }));
+  await waitFor(() => expect(toasts()).toHaveLength(2));
+  await waitFor(() => {
+    for (const name of ["A", "B"])
+      expect(
+        screen.queryByRole("button", { name: removeButton(name) }),
+      ).toBeNull();
+  });
+});
+
+it.each(["snippet", "codex"] as const)(
+  "%s: 開き直した後の Undo で外れたタグを、次の追加が戻さない",
+  async (kind) => {
+    renderTags(kind);
+    await selectTagEntry(kind, 1);
+    await addAndSettle(kind);
+    await selectTagEntry(kind, 2);
+    await selectTagEntry(kind, 1);
+    await screen.findByRole("button", { name: removeButton("A") });
+    while (useGlobalHistoryStore.getState().past.length > 0) await undoOnce();
+    expect(tagState(kind).links).toEqual([]);
+
+    // この詳細欄は A を表示したまま（Undo は前の詳細欄の履歴）。
+    await addTag("B");
+    await waitFor(() =>
+      expect(tagState(kind)).toMatchObject({ links: ["B"], cache: ["B"] }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: removeButton("A") }),
+      ).toBeNull(),
+    );
+  },
+);
+
+it("codex: Ctrl+Z を 1 回だけ押した中間の状態から別のタグを足しても、タグは失われない", async () => {
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await addAndSettle("codex");
+  await undoOnce();
+  // 1 回目は一覧用の tags_cache だけが戻る（残る制限）。関連は A のまま。
+  expect(tagState("codex")).toMatchObject({ links: ["A"], cache: [] });
+  // 最初の追加で開いた一覧は開いたままなので、そのまま選ぶ。
+  fireEvent.click(screen.getByRole("button", { name: "B" }));
+  // この欄の 2 回目の書き込みは、取り消しで進んだ版を知らず失敗する（既存の挙動、
+  // この直しの外）。関連と一覧用の tags_cache は、1 回目の書き込みで揃う。
+  await waitFor(() =>
+    expect(tagState("codex")).toMatchObject({
+      links: ["A", "B"],
+      cache: ["A", "B"],
+    }),
+  );
+});
+
+it("codex: 外部（MCP 相当）の更新の後の追加は、外部の分を残す", async () => {
+  replaceTags("codex", entry.id, ["A"], timestamp);
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await screen.findByRole("button", { name: removeButton("A") });
+  await act(async () => {
+    await startExternalWriteFeed(projectId);
+    expect(
+      updateCodexRow({ entryId: entry.id, projectId, baseVersion: 0 }).ok,
+    ).toBe(true);
+    replaceTags("codex", entry.id, ["A", "B"]);
+    insert(changeEvents, {
+      id: 1,
+      projectId,
+      sessionId: "mcp",
+      sequence: 1,
+      eventUid: "external-tags",
+      sceneId: null,
+      domain: "codex",
+      opType: "entry.update",
+      entityType: "codex_entry",
+      entityId: entry.id,
+      payload: JSON.stringify({ fields: ["tags"] }),
+      timestamp: Date.now(),
+    });
+    await pollExternalWritesForTest();
+  });
+  await waitFor(() =>
+    expect(useCodexStore.getState().selectedEntry?.version).toBe(1),
+  );
+
+  await addTag("C");
+  await waitFor(() =>
+    expect(tagState("codex")).toMatchObject({
+      links: ["A", "B", "C"],
+      cache: ["A", "B", "C"],
+    }),
+  );
+  await screen.findByRole("button", { name: removeButton("B") });
+  // 2 回目の書き込みは、当てはめた後の集合だけを送る。
+  expect(
+    calls
+      .filter(({ command }) => command === "codex_update")
+      .map(({ payload }) => JSON.parse(String(payload.tagsCache)).length),
+  ).toEqual([3]);
+});
+
+it.each(["snippet", "codex"] as const)(
+  "%s: 2 つの詳細欄の片方で足し、もう片方で外しても、両方の操作が残る",
+  async (kind) => {
+    const id = kind === "codex" ? entry.id : snippet.id;
+    replaceTags(kind, id, ["A"], timestamp);
+    useCodexStore.setState({ entries: [entry], selectedEntry: entry });
+    useSnippetStore.setState({ entries: [snippet], selectedSnippet: snippet });
+    const detail = (readOnly: boolean) =>
+      kind === "codex" ? (
+        <CodexDetailContent
+          entry={entry}
+          readOnly={readOnly}
+          onDelete={() => {}}
+        />
+      ) : (
+        <SnippetDetailContent
+          snippet={snippet}
+          onSave={useSnippetStore.getState().update}
+          onDelete={() => {}}
+        />
+      );
+    const firstView = within(render(detail(false)).container);
+    const secondView = within(render(detail(true)).container);
+    await firstView.findByRole("button", { name: removeButton("A") });
+    await secondView.findByRole("button", { name: removeButton("A") });
+
+    await addTag("B", firstView);
+    await waitFor(() => expect(tagState(kind).links).toEqual(["A", "B"]));
+    const removeA = secondView.getByRole("button", { name: removeButton("A") });
+    fireEvent.mouseDown(removeA);
+    fireEvent.click(removeA);
+    await waitFor(() => expect(tagState(kind).links).toEqual(["B"]));
+    await secondView.findByRole("button", { name: removeButton("B") });
+  },
+);
+
+it("断片の折りたたみ表示（TagsChip）は、断片のタグとして保存する", async () => {
+  render(
+    <TagsChip
+      entityKind="snippet"
+      entryId={snippet.id}
+      entryType="snippet"
+      selectedTags={[]}
+      onTagsChange={() => {}}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button"));
+  await addTag("A");
+  await waitFor(() => expect(tagState("snippet").links).toEqual(["A"]));
+  expect(
+    calls
+      .filter(({ command }) => command === "entity_tags_set")
+      .map(({ payload }) => [payload.entityKind, payload.entityId]),
+  ).toEqual([["snippet", snippet.id]]);
+});
+
+it("codex: タグの保存中に閉じても、未保存の印が残らず終了が通る", async () => {
+  let release!: () => void;
+  tagWriteGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await addTag("A");
+  await waitFor(() => expect(tagWriteGate).toBeNull());
+  const lease = acquireQuiescenceLease("window-close");
+  try {
+    const closing = flushStrictQuiescence();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await act(async () => release());
+    await expect(closing).resolves.toBeUndefined();
+    expect(hasUnresolvedEditorChanges()).toBe(false);
+    expect(tagState("codex").links).toEqual(["A"]);
+    expect(toasts()).toEqual([]);
+  } finally {
+    lease.release();
+  }
+});
+
+it("codex: 一覧の控えだけが拒まれた後の読み直し失敗は、下書きの帯を出さない", async () => {
+  renderTags("codex");
+  await selectTagEntry("codex", 1);
+  await screen.findByRole("button", { name: /タグ追加|タグを追加|Add Tag/i });
+  // 知らせの届かない所で版が進み、控えの書き込みは版の違いで拒まれる。
+  expect(
+    updateCodexRow({ entryId: entry.id, projectId, baseVersion: 0 }).ok,
+  ).toBe(true);
+  await addTag("A");
+  await waitFor(() => expect(toasts().length).toBeGreaterThan(0));
+  expect(tagState("codex").links).toEqual(["A"]);
+  const before = toasts().length;
+  failEntryReads = true;
+  await act(async () => {
+    useExternalWriteStore
+      .getState()
+      .bumpReloadNonce({ kind: "codex", id: entry.id, phaseId: null });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  await waitFor(() => expect(toasts().length).toBeGreaterThan(before));
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+});

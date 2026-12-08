@@ -9,10 +9,6 @@ import {
   deleteFrame,
   createFrame,
   updateSticky,
-  deleteAiBranch,
-  getAiBranchSnapshot,
-  restoreAiBranchSnapshot,
-  createMapHistoryWriteLease,
   extractPreviewText,
 } from "../mapApi";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -126,8 +122,7 @@ interface UseMapNodesInput {
   modeTransitionActive: boolean;
   setFrames: React.Dispatch<React.SetStateAction<MapFrame[]>>;
   setStickies: React.Dispatch<React.SetStateAction<MapSticky[]>>;
-  setAiBranches: React.Dispatch<React.SetStateAction<MapAiBranch[]>>;
-  setPositions: React.Dispatch<React.SetStateAction<MapNodePositionRecord[]>>;
+  onDeleteAiBranch?: (id: string) => void;
   setNodes: React.Dispatch<React.SetStateAction<Node[]>>;
   /** @deprecated Navigation is coordinated by openEditorDocument. */
   setActiveScene?: (id: string) => void;
@@ -165,8 +160,7 @@ export function useMapNodes({
   modeTransitionActive,
   setFrames,
   setStickies,
-  setAiBranches,
-  setPositions,
+  onDeleteAiBranch,
   setNodes,
   setForceLayoutRunning,
   setForceAlpha,
@@ -196,8 +190,7 @@ export function useMapNodes({
   const nodeCallbacksRef = useRef({
     setFrames,
     setStickies,
-    setAiBranches,
-    setPositions,
+    onDeleteAiBranch,
     updateNodeTitle,
     updateSynopsis,
     onStickyExitComplete,
@@ -208,8 +201,7 @@ export function useMapNodes({
   nodeCallbacksRef.current = {
     setFrames,
     setStickies,
-    setAiBranches,
-    setPositions,
+    onDeleteAiBranch,
     updateNodeTitle,
     updateSynopsis,
     onStickyExitComplete,
@@ -633,62 +625,8 @@ export function useMapNodes({
                     useChatStore.getState().selectSession(ab.sessionId);
                   }
                 },
-                onDelete: async () => {
-                  const snapshot = !useGlobalHistoryStore.getState().isReplaying
-                    ? await getAiBranchSnapshot(ab.id)
-                    : null;
-                  const forwardReceipt = await deleteAiBranch(ab.id);
-                  nodeCallbacksRef.current.setAiBranches((prev) =>
-                    prev.filter((b) => b.id !== ab.id),
-                  );
-                  if (snapshot) {
-                    nodeCallbacksRef.current.setPositions((prev) =>
-                      prev.filter((p) => p.id !== snapshot.branchPosition.id),
-                    );
-                  }
-                  // Stickies persist as orphans (aiBranchId → null in DB via ON DELETE SET NULL)
-
-                  if (snapshot) {
-                    const cap = snapshot;
-                    const undoLease = createMapHistoryWriteLease(
-                      "undo",
-                      forwardReceipt,
-                    );
-                    const redoLease = createMapHistoryWriteLease(
-                      "redo",
-                      forwardReceipt,
-                    );
-                    useGlobalHistoryStore.getState().push({
-                      kind: "map",
-                      label: i18next.t("map.history.aiBranchDelete"),
-                      async undo() {
-                        await restoreAiBranchSnapshot(cap, undoLease.acquire());
-                        undoLease.committed();
-                        nodeCallbacksRef.current.setAiBranches((prev) => [
-                          ...prev,
-                          cap.branch,
-                        ]);
-                        nodeCallbacksRef.current.setPositions((prev) => [
-                          ...prev,
-                          cap.branchPosition as MapNodePositionRecord,
-                        ]);
-                      },
-                      async redo() {
-                        await deleteAiBranch(
-                          cap.branch.id,
-                          redoLease.acquire(),
-                        );
-                        redoLease.committed();
-                        nodeCallbacksRef.current.setAiBranches((prev) =>
-                          prev.filter((b) => b.id !== cap.branch.id),
-                        );
-                        nodeCallbacksRef.current.setPositions((prev) =>
-                          prev.filter((p) => p.id !== cap.branchPosition.id),
-                        );
-                      },
-                    });
-                  }
-                },
+                onDelete: () =>
+                  nodeCallbacksRef.current.onDeleteAiBranch?.(ab.id),
                 onBranchFrom: (dir: "left" | "right") =>
                   nodeCallbacksRef.current.onBranchFrom?.(key, dir),
               },

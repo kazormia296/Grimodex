@@ -2272,6 +2272,44 @@
       "canonical": { "origin": "renderer", "opType": "scene.body.save" }
     },
     {
+      "id": "scene.body.apply-prose-stage.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "Applying a staged proposal uses the scene body writer to commit the body, its sidecars, and the proposal acceptance together.",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/scene_body.rs",
+        "symbol": "apply_prose_stage_with_scene_body"
+      },
+      "routes": [
+        {
+          "surface": "electron-ipc",
+          "name": "agent_apply_prose_stage",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "napi",
+          "name": "agent_apply_prose_stage",
+          "module": "electron/native/grimodex-node/src/lib.rs"
+        }
+      ],
+      "writerIds": ["tree.node", "foreshadow.aggregate"],
+      "scope": "project",
+      "requiredIdentities": ["projectId", "requestId", "sessionId", "transactionId", "stagingId"],
+      "canonical": { "origin": "renderer", "opType": "scene-body.save" },
+      "runtimeEvidence": {
+        "schemaVersion": 1,
+        "status": "verified",
+        "evidenceId": "atomic-prose-stage-apply-regressions",
+        "commands": [
+          "pnpm exec vitest run --config vitest.electron-native.config.ts electron/main/proseBodyAuthority.pipeline.spec.ts"
+        ],
+        "testFiles": ["electron/main/proseBodyAuthority.pipeline.spec.ts"],
+        "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+      }
+    },
+    {
       "id": "plot.thread.create.renderer",
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
@@ -3768,7 +3806,7 @@
       "controls": ["knowledge-write-policy","stable-request-id","agent-provenance","field-authority","typed-writer","occ","undo-journal","change-event","change-feed"],
       "feedPolicy": "excluded",
       "coverageStatus": "verified",
-      "reason": "Accepting prose marks staging state only; save_scene_body_bundle performs the authoritative ai-apply scene mutation.",
+      "reason": "This command only accepts the staging row. Body mutations run through the scene body writers.",
       "exclusionReason": "staging-only",
       "implementation": {
         "module": "src-tauri/crates/grimodex-db/src/agent_writes.rs",

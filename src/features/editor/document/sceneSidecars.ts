@@ -94,11 +94,12 @@ export function applySceneSidecars(
         : [];
     const authorshipType = editor.schema.marks["authorship"];
     const willApplyAuthorship = markData.length > 0 && !!authorshipType;
-    const willApplyForeshadow = sidecars.foreshadowMarks.length > 0;
+    const foreshadowMarks = sidecars.foreshadowMarks;
+    const willApplyForeshadow = foreshadowMarks.length > 0;
 
     if (willApplyAuthorship || willApplyForeshadow) {
       markStart(
-        `sceneLoad.applyAnchorMarks.${markData.length}+${sidecars.foreshadowMarks.length}`,
+        `sceneLoad.applyAnchorMarks.${markData.length}+${foreshadowMarks.length}`,
       );
       editor
         .chain()
@@ -115,12 +116,7 @@ export function applySceneSidecars(
           if (willApplyForeshadow) {
             foreshadowApi.clearAllForeshadowMarks((fn) => fn(tr));
             const schema = tr.doc.type.schema;
-            for (const {
-              from,
-              to,
-              markName,
-              attrs,
-            } of sidecars.foreshadowMarks) {
+            for (const { from, to, markName, attrs } of foreshadowMarks) {
               const markType = schema.marks[markName];
               if (!markType) continue;
               const range = clampMarkRange(from, to, tr.doc.content.size);
@@ -132,7 +128,7 @@ export function applySceneSidecars(
         })
         .run();
       markEnd(
-        `sceneLoad.applyAnchorMarks.${markData.length}+${sidecars.foreshadowMarks.length}`,
+        `sceneLoad.applyAnchorMarks.${markData.length}+${foreshadowMarks.length}`,
       );
     }
   }

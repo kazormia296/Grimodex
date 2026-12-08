@@ -198,6 +198,14 @@ interface TrashStoreState {
   items: ReadonlyMap<string, TrashItemData>;
 }
 
+const treeTextFields = [
+  ["title", "updateNodeTitle"],
+  ["synopsis", "updateSynopsis"],
+  ["intent", "updateIntent"],
+] as const;
+type TreeTextUpdate = (typeof treeTextFields)[number][1];
+type BodyKey = { kind: "tree"; id: string; storage: "database" };
+
 interface RendererModules {
   "@/runtime/workspaceIdentity": {
     setCurrentWorkspaceIdentity: typeof setCurrentWorkspaceIdentity;
@@ -206,6 +214,53 @@ interface RendererModules {
     publishCurrentProjectId: typeof publishCurrentProjectId;
   };
   "@/features/tree/api": TreeApiShape;
+  "@/features/tree/treeStore": {
+    useTreeStore: {
+      getState(): Record<
+        TreeTextUpdate,
+        (id: string, text: string) => Promise<void>
+      > & {
+        reloadTreeOrThrow(projectId: string): Promise<void>;
+        deleteNode(id: string, projectId: string): Promise<void>;
+        moveNode(
+          id: string,
+          newParentId: string | null,
+          afterId?: string | null,
+        ): Promise<void>;
+      };
+    };
+  };
+  "@/store/globalHistoryStore": {
+    useGlobalHistoryStore: {
+      getState(): {
+        clear(): void;
+        past: unknown[];
+        future: unknown[];
+        undo(): Promise<void>;
+        redo(): Promise<void>;
+      };
+    };
+    setHistoryDropHandler(handler: ((step: unknown) => void) | null): void;
+  };
+  "@/features/concurrency/notifyHistoryDropped": {
+    notifyHistoryDropped(step: unknown): void;
+  };
+  "@/features/concurrency/externalWriteFeed": unknown;
+  "@/features/concurrency/externalWriteStore": {
+    useExternalWriteStore: {
+      getState(): {
+        clear(): void;
+        conflicts: unknown[];
+        reloadNonce: Record<string, number>;
+      };
+    };
+    externalDocumentStateKey(key: BodyKey): string;
+  };
+  "@/features/editor/editorSessionStore": {
+    useEditorSessionStore: {
+      getState(): { setDocumentDirty(key: BodyKey, dirty: boolean): void };
+    };
+  };
   "@/features/editor/stickies/editorStickyApi": {
     listEditorStickies(
       projectId: string,
@@ -514,6 +569,206 @@ const withoutToken = (r: Record<string, unknown>): Record<string, unknown> => {
   return copy;
 };
 
+describe("tree text history against the current Native row", () => {
+  async function setup(initial: string | null = "A", sourceUri?: string) {
+    const w = await workspace();
+    const api = await treeApi();
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    await renderer("@/features/concurrency/externalWriteFeed");
+    const { useExternalWriteStore, externalDocumentStateKey } = await renderer(
+      "@/features/concurrency/externalWriteStore",
+    );
+    const history = useGlobalHistoryStore.getState;
+    history().clear();
+    const external = useExternalWriteStore.getState;
+    external().clear();
+    const id = crypto.randomUUID();
+    await api.createNode({
+      id,
+      projectId: w.projectId,
+      nodeType: "scene",
+      sortOrder: "a0",
+      title: "A",
+      synopsis: initial,
+      sourceUri,
+    });
+    await api.updateNode(id, { intent: initial });
+    const tree = useTreeStore.getState();
+    await tree.reloadTreeOrThrow(w.projectId);
+    return {
+      id,
+      history,
+      tree,
+      external,
+      externalDocumentStateKey,
+      read: () => row(w, id),
+      saveOutsideHistory: (patch: Record<string, string>) =>
+        api.updateNode(id, patch),
+    };
+  }
+
+  it.each(treeTextFields)(
+    "%s replays two consecutive edits in both directions",
+    async (field, update) => {
+      const { id, history, tree, read } = await setup();
+      await tree[update](id, " B ");
+      await tree[update](id, "C");
+      const [first, second] = history().past;
+      expect(await read()).toMatchObject({ [field]: "C" });
+
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: " B " });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "A" });
+      expect(history().future).toEqual([first, second]);
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: " B " });
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: "C" });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: " B " });
+      expect(history().past).toEqual([first]);
+      expect(history().future).toEqual([second]);
+    },
+  );
+
+  it.each(treeTextFields.slice(1))(
+    "%s preserves the distinction between null and an empty string",
+    async (field, update) => {
+      const { id, history, tree, read } = await setup(null);
+      expect(await read()).toMatchObject({ [field]: null });
+      await tree[update](id, "");
+      expect(await read()).toMatchObject({ [field]: "" });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: null });
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: "" });
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: null });
+      expect(history().future).toHaveLength(1);
+    },
+  );
+
+  it.each(treeTextFields)(
+    "%s drops only the conflicting undo",
+    async (field, update) => {
+      const { id, history, tree, read, saveOutsideHistory, external } =
+        await setup();
+      await tree[update](id, "B");
+      await tree[update](id, "C");
+      const [first] = history().past;
+      await saveOutsideHistory({ [field]: "B" });
+      const before = await read();
+
+      await history().undo();
+      expect(await read()).toEqual(before);
+      expect(external().conflicts).toEqual([]);
+      expect(external().reloadNonce).toEqual({});
+      expect(history().past).toEqual([first]);
+      expect(history().future).toEqual([]);
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "A" });
+      expect(history().future).toEqual([first]);
+    },
+  );
+
+  it.each(treeTextFields)(
+    "%s drops only the conflicting redo",
+    async (field, update) => {
+      const { id, history, tree, read, saveOutsideHistory, external } =
+        await setup();
+      await tree[update](id, "B");
+      await tree[update](id, "C");
+      await history().undo();
+      await history().undo();
+      expect(await read()).toMatchObject({ [field]: "A" });
+      const [, second] = history().future;
+      await saveOutsideHistory({ [field]: "B" });
+      const before = await read();
+
+      await history().redo();
+      expect(await read()).toEqual(before);
+      expect(external().conflicts).toEqual([]);
+      expect(external().reloadNonce).toEqual({});
+      expect(history().past).toEqual([]);
+      expect(history().future).toEqual([second]);
+      await history().redo();
+      expect(await read()).toMatchObject({ [field]: "C" });
+      expect(history().past).toEqual([second]);
+    },
+  );
+
+  it("replays a title change on a file-backed scene", async () => {
+    const sourceUri = "external-root://undo-fields/01-scene.md";
+    const { id, history, tree, read } = await setup("A", sourceUri);
+    await tree.updateNodeTitle(id, "Renamed");
+    expect(await read()).toMatchObject({
+      title: "Renamed",
+      source_uri: sourceUri,
+    });
+    await history().undo();
+    expect(await read()).toMatchObject({ title: "A", source_uri: sourceUri });
+    await history().redo();
+    expect(await read()).toMatchObject({
+      title: "Renamed",
+      source_uri: sourceUri,
+    });
+    await history().undo();
+    expect(await read()).toMatchObject({ title: "A", source_uri: sourceUri });
+  });
+
+  it.each([false, true])(
+    "keeps a title conflict away from the body state (dirty: %s)",
+    async (dirty) => {
+      const {
+        id,
+        history,
+        tree,
+        read,
+        saveOutsideHistory,
+        external,
+        externalDocumentStateKey,
+      } = await setup();
+      const { useEditorSessionStore } = await renderer(
+        "@/features/editor/editorSessionStore",
+      );
+      const { setHistoryDropHandler } = await renderer(
+        "@/store/globalHistoryStore",
+      );
+      const { notifyHistoryDropped } = await renderer(
+        "@/features/concurrency/notifyHistoryDropped",
+      );
+      const key: BodyKey = { kind: "tree", id, storage: "database" };
+      const stateKey = externalDocumentStateKey(key);
+      const editor = useEditorSessionStore.getState();
+      await tree.updateNodeTitle(id, "B");
+      const [step] = history().past;
+      await saveOutsideHistory({ title: "C" });
+      const before = await read();
+
+      const dropped = vi.fn();
+      setHistoryDropHandler(dropped);
+      editor.setDocumentDirty(key, dirty);
+      try {
+        await history().undo();
+        expect(await read()).toEqual(before);
+        expect(history().past).toEqual([]);
+        expect(history().future).toEqual([]);
+        expect(dropped).toHaveBeenCalledExactlyOnceWith(step);
+        expect(external().conflicts).toEqual([]);
+        expect(external().reloadNonce[stateKey]).toBeUndefined();
+      } finally {
+        setHistoryDropHandler(notifyHistoryDropped);
+        editor.setDocumentDirty(key, false);
+        external().clear();
+      }
+    },
+  );
+});
+
 interface Deleted {
   before: Record<string, unknown>;
   snapshot: TreeNodeRestoreSnapshotShape | null;
@@ -793,7 +1048,7 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     ).toEqual([]);
   });
 
-  it("(4) a Redo then a second Undo brings back the recorded nodes, not one added after the first Undo", async () => {
+  it("(4) a Redo is refused while a node added after the Undo is inside, and nothing is deleted", async () => {
     const w = await workspace();
     const api = await treeApi();
     const chapter = await makeChapter(w, "undo-ch3");
@@ -805,13 +1060,36 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
     }
     // Added to the nested folder after the Undo: the delete's record has no such id.
     await makeScene(w, "undo-ch3-late", "undo-ch3-inner");
-    const late = await captureBefore(w, "undo-ch3-late");
+    const nodes = () =>
+      w.rows(
+        "SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch3-%' ORDER BY id",
+      );
+    const before = await nodes();
 
-    await api.deleteNode("undo-ch3-folder", w.projectId, {
+    await expect(
+      api.deleteNode("undo-ch3-folder", w.projectId, {
+        writeContext: api.historyWriteContext("redo", receipt),
+      }),
+    ).rejects.toThrow(/TREE_DELETE_REDO_CONTENT_CHANGED/);
+    expect(await nodes()).toEqual(before);
+  });
+
+  it("(4) a Redo then a second Undo brings back the recorded nodes", async () => {
+    const w = await workspace();
+    const api = await treeApi();
+    const chapter = await makeChapter(w, "undo-ch5");
+    const captured = new Map<string, Omit<Deleted, "receipt">>();
+    for (const [id] of chapter) captured.set(id, await captureBefore(w, id));
+    const receipt = await api.deleteNode("undo-ch5-folder", w.projectId);
+    for (const [id] of chapter) {
+      await undoLikeTheStore(w, id, { ...captured.get(id)!, receipt });
+    }
+
+    await api.deleteNode("undo-ch5-folder", w.projectId, {
       writeContext: api.historyWriteContext("redo", receipt),
     });
     expect(
-      await w.rows("SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch3-%'"),
+      await w.rows("SELECT id FROM tree_nodes WHERE id LIKE 'undo-ch5-%'"),
     ).toEqual([]);
 
     for (const [id] of chapter) {
@@ -822,11 +1100,124 @@ describe("DR-UND-1: the Undo of a delete restores the row (real router, real Nat
         withoutToken(captured.get(id)!.before),
       );
     }
-    await expect(
-      undoLikeTheStore(w, "undo-ch3-late", { ...late, receipt }),
-    ).rejects.toThrow(/replay target|Undo Journal/);
+  });
+
+  it("(4) a refused Redo also drops the later move, so no sort order is doubled", async () => {
+    const w = await workspace();
+    const api = await treeApi();
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const history = useGlobalHistoryStore.getState;
+    const folder = "undo-ch6-folder";
+    await api.createNode({
+      id: folder,
+      projectId: w.projectId,
+      nodeType: "folder",
+      title: "Folder",
+      sortOrder: "a9",
+    });
+    for (const [id, sortOrder] of [
+      ["undo-ch6-a", "a0"],
+      ["undo-ch6-b", "a1"],
+      ["undo-ch6-c", "a2"],
+    ]) {
+      await api.createNode({
+        id,
+        projectId: w.projectId,
+        parentId: folder,
+        nodeType: "scene",
+        title: id,
+        sortOrder,
+      });
+    }
+    const tree = useTreeStore.getState();
+    await tree.reloadTreeOrThrow(w.projectId);
+    history().clear();
+
+    await tree.deleteNode("undo-ch6-a", w.projectId);
+    await tree.moveNode("undo-ch6-c", folder, null);
+    await history().undo();
+    await history().undo();
+    await api.updateNode("undo-ch6-a", { synopsis: "written after the undo" });
+
+    await history().redo();
+    expect(history().past).toEqual([]);
+    expect(history().future).toEqual([]);
+    await history().redo();
+
     expect(
-      await w.rows("SELECT id FROM tree_nodes WHERE id = 'undo-ch3-late'"),
+      await w.rows(
+        "SELECT id, synopsis, sort_order FROM tree_nodes WHERE parent_id = ? ORDER BY sort_order, id",
+        [folder],
+      ),
+    ).toEqual([
+      {
+        id: "undo-ch6-a",
+        synopsis: "written after the undo",
+        sort_order: "a0",
+      },
+      { id: "undo-ch6-b", synopsis: null, sort_order: "a1" },
+      { id: "undo-ch6-c", synopsis: null, sort_order: "a2" },
+    ]);
+  });
+
+  it("(4) a scene with stickies still redoes its delete when nothing changed", async () => {
+    const w = await workspace();
+    const api = await treeApi();
+    const { useTreeStore } = await renderer("@/features/tree/treeStore");
+    const { useGlobalHistoryStore } = await renderer(
+      "@/store/globalHistoryStore",
+    );
+    const stickyApi = await renderer(
+      "@/features/editor/stickies/editorStickyApi",
+    );
+    const history = useGlobalHistoryStore.getState;
+    const id = "undo-sticky-redo";
+    await api.createNode({
+      id,
+      projectId: w.projectId,
+      nodeType: "scene",
+      title: "Scene with stickies",
+      sortOrder: "c9",
+    });
+    const keys: StickyDocumentKey[] = (["database", "file"] as const).map(
+      (storage) => ({ kind: "tree", id, storage }),
+    );
+    for (const documentKey of keys) {
+      await stickyApi.createEditorSticky({
+        projectId: w.projectId,
+        documentKey,
+        body: JSON.stringify({
+          type: "doc",
+          content: [
+            { type: "paragraph", content: [{ type: "text", text: "memo" }] },
+          ],
+        }),
+        paletteId: "post-it-playful",
+        colorSlot: 2,
+        inlineOffset: 12.5,
+        blockOffset: 40,
+        zIndex: 1,
+      });
+    }
+    const tree = useTreeStore.getState();
+    await tree.reloadTreeOrThrow(w.projectId);
+    history().clear();
+
+    await tree.deleteNode(id, w.projectId);
+    await history().undo();
+    for (const key of keys) {
+      expect(await stickyApi.listEditorStickies(w.projectId, key)).toHaveLength(
+        1,
+      );
+    }
+    await history().redo();
+
+    expect(history().past).toHaveLength(1);
+    expect(
+      await w.rows("SELECT id FROM tree_nodes WHERE id = ?", [id]),
     ).toEqual([]);
   });
 

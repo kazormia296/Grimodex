@@ -157,7 +157,7 @@ export function useEditorPaneTipTap({
             if (html.includes("data-grimodex-source")) {
               const segments = parseClipboardHtml(html);
               if (segments) {
-                insertFromPaste(segments);
+                insertFromPaste(segments, editorRef.current ?? undefined);
                 return true;
               }
             }
@@ -192,7 +192,7 @@ export function useEditorPaneTipTap({
               pasteExternalText(
                 ed,
                 plainText,
-                (text) => insertFromPaste([{ text, source: "unknown" }]),
+                (text) => insertFromPaste([{ text, source: "unknown" }], ed),
                 wantPlain,
               );
             } else {
@@ -245,6 +245,7 @@ export function useEditorPaneTipTap({
               originalContent,
               coords?.pos,
               sourceChatMessageId ?? null,
+              editorRef.current ?? undefined,
             );
             return true;
           } catch {

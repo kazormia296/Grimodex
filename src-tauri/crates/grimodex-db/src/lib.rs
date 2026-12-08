@@ -943,6 +943,8 @@ pub(crate) mod canonical_feed_snapshots;
 pub(crate) mod phase_cascade_feed;
 pub mod change_events;
 #[cfg(any(test, feature = "native-current-human-capture"))]
+mod chat_source_unlink_feed;
+#[cfg(any(test, feature = "native-current-human-capture"))]
 pub mod chat_typed_writes;
 #[cfg(any(test, feature = "native-current-human-capture"))]
 pub mod mastra_memory;
@@ -980,17 +982,20 @@ pub mod post_effect;
 pub mod profile_egress_policy;
 pub mod project_snapshots;
 pub mod protected_writers;
+mod reference_cascade_feed;
 pub mod revision_restore;
 pub mod revision_writes;
 pub mod runtime_performance_seed;
 pub mod runtime_threads;
 pub mod sample_seed;
+mod scan_staging_authority;
 pub mod scene_body;
 pub mod schema_contract;
 pub mod session_work;
 pub mod snippet_writes;
 pub mod timelapse;
 pub mod trash_bin;
+mod tree_patch_expectations;
 pub mod undo_journal;
 
 pub mod error;

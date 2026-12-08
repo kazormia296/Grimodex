@@ -11435,12 +11435,23 @@ impl Backend {
 
     #[napi]
     pub async fn tree_node_patch(&self, payload: serde_json::Value) -> Result<String> {
+        let expected_fields = payload
+            .get("expectedFields")
+            .cloned()
+            .map(|value| from_wire("expectedFields", value))
+            .transpose()
+            .map_err(app_err_to_napi)?;
         canonical_agent_write_cmd(
             Arc::clone(&self.state),
             "payload",
             payload,
-            |db, payload: TreeNodePatchPayload, context| {
-                domain_writes::tree_node_patch_with_authority(db, payload, Some(context))
+            move |db, payload: TreeNodePatchPayload, context| {
+                domain_writes::tree_node_patch_with_expected_fields(
+                    db,
+                    payload,
+                    Some(context),
+                    expected_fields.as_ref(),
+                )
             },
         )
         .await
@@ -11601,6 +11612,22 @@ impl Backend {
             let payload: SaveSceneBodyBundlePayload = from_wire("payload", payload)?;
             with_db_state(&state.ws, |db| {
                 let result = scene_body::save_scene_body_bundle(db, payload)?;
+                Ok(serde_json::to_string(&result)?)
+            })
+        })
+        .await
+    }
+
+    #[napi]
+    pub async fn agent_apply_prose_stage(&self, payload: serde_json::Value) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _workspace_operation = state
+                .begin_workspace_operation()
+                .map_err(AppError::Anyhow)?;
+            let payload: scene_body::ApplyProseStagePayload = from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let result = scene_body::apply_prose_stage_with_scene_body(db, payload)?;
                 Ok(serde_json::to_string(&result)?)
             })
         })
@@ -15483,7 +15510,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            agent_writes::renderer_codex_create_impl,
+            agent_writes::renderer_codex_create_wire_impl,
         )
         .await
     }
@@ -15494,7 +15521,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            agent_writes::renderer_codex_update_impl,
+            agent_writes::renderer_codex_update_wire_impl,
         )
         .await
     }

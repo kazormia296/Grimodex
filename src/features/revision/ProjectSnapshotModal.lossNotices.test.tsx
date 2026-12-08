@@ -447,7 +447,7 @@ describe("ProjectSnapshotModal restore loss notices", () => {
     }
   });
 
-  it("keeps restore enabled after a preview failure and skips preview for legacy snapshots", async () => {
+  it("keeps restore enabled after a preview failure and cannot restore a legacy snapshot", async () => {
     mocks.preview.mockRejectedValueOnce(new Error("preview unavailable"));
     await openRestoreConfirm();
     expect(
@@ -463,11 +463,19 @@ describe("ProjectSnapshotModal restore loss notices", () => {
 
     cleanup();
     mocks.preview.mockClear();
+    mocks.restore.mockClear();
     await openRestoreConfirm(false);
     expect(mocks.preview).not.toHaveBeenCalled();
     expect(
-      screen.getByText("snapshot.restoreScopeLegacyNote"),
+      screen.getByText("snapshot.restoreLegacyUnsupported"),
     ).toBeInTheDocument();
+    expect(screen.queryByText("snapshot.restoreDescSub")).toBeNull();
+    const blocked = screen.getByRole("button", {
+      name: "snapshot.restoreConfirm",
+    });
+    expect(blocked).toBeDisabled();
+    fireEvent.click(blocked);
+    expect(mocks.restore).not.toHaveBeenCalled();
   });
 
   it("keeps the result dialog open until dismissed and reloads once for each close path", async () => {

@@ -30,7 +30,10 @@ import {
   getAnnouncerState,
 } from "@/lib/a11y/announcer";
 import { useEditorSessionStore } from "./editorSessionStore";
-import { useSceneContentStore } from "./sceneContentStore";
+import {
+  hasOtherLiveContentSubscriber,
+  useSceneContentStore,
+} from "./sceneContentStore";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
@@ -43,6 +46,7 @@ import {
   discardDocumentInGroup,
 } from "./editorSaveRegistry";
 import { createEditorInstanceId } from "./document/documentKey";
+import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
 
 const PROJECT_ID = "chronicle-loss-project";
 const EVENT_ID = "event-loss";
@@ -188,6 +192,10 @@ function Detail({ event }: { event: EventRow }) {
     <ChronicleDetailField
       event={event}
       onPatchDetail={async (detail, baseVersion, options) => {
+        // 版を読み直す保存は、大きい方にせず、返った版で書く（パネルと同じ）。
+        const exact = options?.resolveBaseVersion
+          ? await options.resolveBaseVersion()
+          : undefined;
         const result = await patchChronicleItem(
           { kind: "event", id: EVENT_ID },
           { detail },
@@ -215,7 +223,7 @@ function Detail({ event }: { event: EventRow }) {
             },
           },
           {
-            baseVersion: panelVersion(baseVersion),
+            baseVersion: exact ?? panelVersion(baseVersion),
             ...(options?.preexistingDraft ? { preexistingDraft: true } : {}),
           },
         );
@@ -265,6 +273,17 @@ async function waitEditor(
     interval: 10,
   });
 }
+/**
+ * 中央が写しの受け口を付けるまで待つ（詳細欄の分と合わせて 2 つ）。本文の差し込みより後の
+ * effect で付くので、本文だけを待って打つと、詳細欄へ写らないことがある。
+ */
+async function waitCentralMirror() {
+  await waitFor(() =>
+    expect(
+      hasOtherLiveContentSubscriber({ kind: "chronicle-event", id: EVENT_ID }),
+    ).toBe(true),
+  );
+}
 async function saveCentral() {
   const { saveScene } = await import("./editorSaveRegistry");
   await act(async () => saveScene(EVENT_ID));
@@ -305,6 +324,7 @@ describe(
       const { pane, editor } = openCentral();
       // 中央は詳細欄の下書きを保存させてから読む。
       await waitEditor(editor, "start.[D]");
+      await waitCentralMirror();
       await type(editor()!, "[C]");
       await saveCentral();
       await waitFor(() => expect(saved()).toBe("start.[D][C]"));
@@ -344,6 +364,7 @@ describe(
       await waitEditor(editor, "start.");
       await waitFor(() => expect(detail.editor.isEditable).toBe(false));
       expect(notice(detail.view)).not.toBeNull();
+      await waitCentralMirror();
       await type(editor()!, "[C]");
       await waitEditor(() => detail.editor, "start.[C]");
       // 読むだけの欄に別の経路で文が入っても、詳細欄は保存しない。
@@ -456,6 +477,7 @@ describe(
       const detail = openDetail(seed());
       const { pane, editor } = openCentral();
       await waitEditor(editor, "start.");
+      await waitCentralMirror();
       await type(editor()!, "[X]");
       await waitEditor(() => detail.editor, "start.[X]");
       act(() => {
@@ -583,29 +605,81 @@ describe(
       expect(saved()).toBe("start.[D]");
     });
 
-    it("未編集で「自分の版を残す」を選び、後で打って失敗した下書きも保存できる", async () => {
-      const detail = openDetail(seed());
-      pushOutsideWrite("outside.");
-      await act(async () => {
+    const clickKeep = (view: ReturnType<typeof openDetail>["view"]) =>
+      act(async () => {
         fireEvent.click(
-          detail.view.container.querySelector(
+          view.container.querySelector(
             '[data-testid="external-edit-keep"]',
           ) as HTMLButtonElement,
         );
       });
-      await waitFor(() =>
-        expect(useExternalWriteStore.getState().conflicts).toEqual([]),
-      );
-      h.failBody = true;
+    const conflicts = () => useExternalWriteStore.getState().conflicts;
+
+    it("未編集で「自分の版を残す」を選んだ後に打っても、外の本文を黙って上書きせず帯で選ぶ", async () => {
+      const detail = openDetail(seed());
+      pushOutsideWrite("outside.");
+      await clickKeep(detail.view);
+      await waitFor(() => expect(conflicts()).toEqual([]));
+      expect(h.saves).toEqual([]);
+
       await type(detail.editor, "[D]");
-      detail.view.unmount();
-      await waitFor(() => expect(h.toasts.length).toBeGreaterThan(0));
-      h.failBody = false;
+      await waitFor(() => expect(conflicts()).toHaveLength(1), {
+        timeout: 8_000,
+      });
+      expect(saved()).toBe("outside.");
+      expect(detail.editor.state.doc.textContent).toBe("start.[D]");
 
-      await flushAllAutoSaves();
-
+      await clickKeep(detail.view);
+      await waitFor(() => expect(conflicts()).toEqual([]));
       expect(saved()).toBe("start.[D]");
     });
+
+    it("打って戻した後の「自分の版を残す」は、外の本文を書き換えない", async () => {
+      const detail = openDetail(seed());
+      await type(detail.editor, "[D]");
+      act(() => {
+        const end = detail.editor.state.doc.content.size - 1;
+        detail.editor.commands.deleteRange({ from: end - 3, to: end });
+      });
+      expect(detail.editor.state.doc.textContent).toBe("start.");
+      pushOutsideWrite("outside.");
+      await clickKeep(detail.view);
+      await waitFor(() => expect(conflicts()).toEqual([]));
+      await sleep(2_400);
+
+      expect(h.saves).toEqual([]);
+      expect(saved()).toBe("outside.");
+    });
+
+    it.each(["打ち足した", "変換中の"])(
+      "「自分の版を残す」の読みを待つ間に%s時は、何も書かず帯を残す",
+      async (kind) => {
+        const detail = openDetail(seed());
+        await type(detail.editor, "[D]");
+        pushOutsideWrite("outside.");
+        let finishRead!: () => void;
+        h.readGate = new Promise<void>((resolve) => {
+          finishRead = resolve;
+        });
+        await clickKeep(detail.view);
+        if (kind === "打ち足した") await type(detail.editor, "[E]");
+        else fireEvent.compositionStart(detail.editor.view.dom);
+        h.readGate = null;
+        await act(async () => finishRead());
+        await sleep(2_400);
+
+        expect(h.saves).toEqual([]);
+        expect(saved()).toBe("outside.");
+        expect(conflicts()).toHaveLength(1);
+
+        fireEvent.compositionEnd(detail.editor.view.dom);
+        await clickKeep(detail.view);
+        await waitFor(() => expect(conflicts()).toEqual([]));
+        expect(saved()).toBe(
+          kind === "打ち足した" ? "start.[D][E]" : "start.[D]",
+        );
+      },
+    );
 
     /** 打って外した欄の失敗が、開き直した欄で打った後に決まる。 */
     async function failedThenRecreated() {
@@ -677,6 +751,58 @@ describe(
       });
       pane.unmount();
     });
+
+    it.each(["詳細欄の帯", "中央の受け口"])(
+      "打っていない中央は、%sの「自分の版を残す」で外の本文を書き換えず、打った後は帯で選ぶ",
+      async (face) => {
+        const detail = openDetail(seed());
+        const { pane, editor } = openCentral();
+        await waitEditor(editor, "start.");
+        pushOutsideWrite("outside.");
+        // 中央の帯はこの試験では描かないので、帯が呼ぶ受け口を直接呼ぶ。
+        const keep = () =>
+          act(async () => {
+            if (face === "詳細欄の帯") {
+              fireEvent.click(
+                detail.view.container.querySelector(
+                  '[data-testid="external-edit-keep"]',
+                ) as HTMLButtonElement,
+              );
+              return;
+            }
+            const documentKey = {
+              kind: "chronicle-event",
+              id: EVENT_ID,
+            } as const;
+            await keepMineInStandaloneEditor(documentKey);
+            useExternalWriteStore.getState().shiftConflict(documentKey);
+          });
+        const conflicts = () => useExternalWriteStore.getState().conflicts;
+        // この試験の自動保存は時間では走らないので、流して確かめる。
+        const flush = () =>
+          act(async () => {
+            await flushAllAutoSaves().catch(() => {});
+          });
+
+        await keep();
+        await waitFor(() => expect(conflicts()).toEqual([]));
+        await flush();
+        expect(h.saves).toEqual([]);
+        expect(saved()).toBe("outside.");
+
+        await type(editor()!, "[C]");
+        await flush();
+        expect(saved()).toBe("outside.");
+        expect(conflicts()).toHaveLength(1);
+        expect(editor()!.state.doc.textContent).toBe("start.[C]");
+
+        await keep();
+        await waitFor(() => expect(conflicts()).toEqual([]));
+        await flush();
+        expect(saved()).toBe("start.[C]");
+        pane.unmount();
+      },
+    );
 
     it("中央が読んだ後は、詳細欄に残った本文の予約を書かない", async () => {
       const detail = openDetail(seed());

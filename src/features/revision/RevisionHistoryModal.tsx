@@ -7,7 +7,6 @@ import { toast } from "sonner";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { useRevisionStore } from "./revisionStore";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
-import { useEditorStore } from "@/features/editor/editorStore";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
 import { getReadonlyEditorExtensions } from "@/features/editor/extensions";
 import { EditorContentSkeleton } from "@/features/editor/EditorContentSkeleton";
@@ -21,6 +20,12 @@ import { restoreSceneRevisionNative } from "./revisionRestoreNative";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { isFileBackedNode } from "@/features/external-mount/externalRootStore";
+import {
+  readOverwritableSceneFile,
+  writeRestoredSceneFile,
+} from "@/features/external-mount/sceneFileRestore";
+import { flushWriteBacksForScenes } from "@/features/external-mount/writeBack";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -318,8 +323,6 @@ export function RevisionHistoryModal() {
     selectRevision,
   } = useRevisionStore();
 
-  const mainEditor = useEditorStore((s) => s.editor);
-
   const [showDiff, setShowDiff] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState(false);
@@ -381,13 +384,7 @@ export function RevisionHistoryModal() {
   };
 
   const handleRestoreConfirm = useCallback(async () => {
-    if (
-      !selectedContent ||
-      !selectedRevisionId ||
-      !entityId ||
-      !entityType ||
-      !mainEditor
-    ) {
+    if (!selectedContent || !selectedRevisionId || !entityId || !entityType) {
       return;
     }
     // Gate C1 intentionally exposes only the typed Scene aggregate. Other
@@ -401,11 +398,17 @@ export function RevisionHistoryModal() {
 
     setIsRestoring(true);
     try {
+      // 書き戻し待ちを先に済ませる（終わると場面の版が変わる）。
+      await flushWriteBacksForScenes([entityId]);
       const node = await getNode(entityId);
+      const fileUri = isFileBackedNode(node?.sourceUri)
+        ? node!.sourceUri!
+        : null;
+      // 開いている画面と同じ key で、未保存の確認と再読込をする。
       const documentKey = {
         kind: "tree" as const,
         id: entityId,
-        storage: "database" as const,
+        storage: fileUri ? ("file" as const) : ("database" as const),
       };
       if (
         !node ||
@@ -416,6 +419,13 @@ export function RevisionHistoryModal() {
       }
       if (useEditorSessionStore.getState().isDocumentDirty(documentKey)) {
         throw new Error("Save the current scene before restoring a revision");
+      }
+      const checkedFile = fileUri
+        ? await readOverwritableSceneFile(entityId, fileUri, node.content)
+        : null;
+      if (fileUri && checkedFile === null) {
+        toast.error(t("revision.restoreFileChanged"));
+        return;
       }
       await restoreSceneRevisionNative({
         requestId: crypto.randomUUID(),
@@ -434,29 +444,36 @@ export function RevisionHistoryModal() {
         })(),
       });
 
+      // 開いている画面は、Native の確定の後に文書ごとの再読込で変える。主の
+      // エディタへ直接入れると、分割表示で別の場面の画面を書き換える。
+      notifySameRendererDocumentWrite(documentKey, {
+        domain: "revision",
+        opType: "content.restore",
+        entityId,
+      });
+      let fileWritten = true;
+      if (fileUri) {
+        try {
+          await writeRestoredSceneFile(
+            entityId,
+            fileUri,
+            selectedContent,
+            checkedFile!,
+          );
+        } catch (writeError) {
+          fileWritten = false;
+          debugLog.error(
+            "RevisionHistory",
+            "restored file was not written",
+            errorDetail(writeError),
+          );
+        }
+      }
       try {
-        // The editor changes only after the Native commit. `emitUpdate:false`
-        // prevents a second autosave / Change Event for the same restore.
-        const restoredJson = JSON.parse(selectedContent) as object;
-        mainEditor.commands.setContent(restoredJson, {
-          emitUpdate: false,
-          errorOnInvalidContent: true,
-        });
-        notifySameRendererDocumentWrite(documentKey, {
-          domain: "revision",
-          opType: "content.restore",
-          entityId,
-        });
         await useTreeStore.getState().reloadTreeOrThrow(node.projectId);
       } catch (projectionError) {
         // Native already committed. Never report the domain operation as
-        // failed (which could invite a duplicate restore); force a clean
-        // persisted reload and log only the renderer projection failure.
-        notifySameRendererDocumentWrite(documentKey, {
-          domain: "revision",
-          opType: "content.restore",
-          entityId,
-        });
+        // failed (which could invite a duplicate restore).
         debugLog.error(
           "RevisionHistory",
           "restore committed but renderer resync failed",
@@ -465,7 +482,8 @@ export function RevisionHistoryModal() {
       }
 
       setConfirmRestore(false);
-      toast.success(t("revision.restored"));
+      if (fileWritten) toast.success(t("revision.restored"));
+      else toast.error(t("revision.restoredFileNotWritten"));
       closeHistory();
     } catch (err) {
       debugLog.error("RevisionHistory", "restore failed", errorDetail(err));
@@ -478,7 +496,6 @@ export function RevisionHistoryModal() {
     entityId,
     entityType,
     selectedRevisionId,
-    mainEditor,
     closeHistory,
     t,
   ]);

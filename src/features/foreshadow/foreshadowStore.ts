@@ -23,24 +23,28 @@ import {
   getCreateResultMetadata,
   isCreateResultEntityPresent,
 } from "@/lib/createResultMetadata";
-import { loadSceneContents, saveSceneContent } from "@/features/tree/api";
+import { loadSceneContents } from "@/features/tree/api";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { rebaselineScenesAtTail } from "@/features/timelapse/rebaseline";
 import { saveScene } from "@/features/editor/editorSaveRegistry";
 import { listScenesBeforeInReadingOrder } from "@/features/codex/context/sceneTimeIndex";
 import { prosemirrorToText } from "@/lib/prosemirror";
 import {
-  refreshForeshadowPayoffMarkVersions,
-  saveForeshadowAnchors,
-  unsetForeshadowPayoffMarksByForeshadowIds,
-} from "./saveAnchors";
+  insertForeshadowText,
+  prepareForeshadowBody,
+  writeForeshadowBody,
+  writePayoffBody,
+} from "./foreshadowSceneBody";
 import { createRevision } from "@/features/revision/api";
 import { captureWorkspaceWriteScope } from "@/features/concurrency/mutationAuthority";
-import { aiAuthorshipAttrs } from "@/features/attribution/aiAuthorship";
 import type { ProposedSetup } from "./api";
 import { safeParseAiEvaluation } from "./types";
 import type { AuditCandidate } from "./types";
 import { deriveLabel } from "./deriveLabel";
+import {
+  foreshadowHistoryStep,
+  resetForeshadowHistoryStops,
+} from "./historyConflict";
 import { getActiveEditor } from "@/features/editor/editorProjection";
 import {
   getActiveTreeSceneId,
@@ -71,9 +75,8 @@ export { publishAuthoritativeForeshadowRows } from "./authoritativeRows";
 
 /**
  * Foreshadow undo/redo re-bakes payoff marks by writing scene content directly
- * (`saveSceneContent`) and, when the editor is live, `setContent(..., {
- * emitUpdate: false })` — both bypass the editor's doc.step recording. This is
- * an out-of-band body write. The canonical native scene writer owns the one
+ * (`saveSceneContent`) and handing off the persisted body to any live editor.
+ * Both bypass the editor's doc.step recording. This is an out-of-band body write. The canonical native scene writer owns the one
  * Change Event; this helper only re-anchors the editor baseline at that chain
  * tail (same treatment as a snapshot restore).
  */
@@ -218,6 +221,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     foreshadowLoadTracker.clear();
     pendingForeshadowCreates.clear();
     foreshadowHistoryVersions.clear();
+    resetForeshadowHistoryStops();
     set({
       items: [],
       isLoading: false,
@@ -338,18 +342,26 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         }
         const cap = { ...row };
         let deleteJournalId: string | undefined;
+        const step = foreshadowHistoryStep(cap.id);
         useGlobalHistoryStore.getState().push({
           kind: "foreshadow",
           label: i18next.t("foreshadow.store.historyCreate"),
           async undo() {
             if (deleteJournalId) {
-              await applyUndoJournal(deleteJournalId, "redo");
+              const journalId = deleteJournalId;
+              await step(() => applyUndoJournal(journalId, "redo"));
             } else {
-              const receipt = await deleteForeshadow(
-                cap.id,
-                getForeshadowHistoryVersion(cap.projectId, cap.id, cap.version),
-                cap.projectId,
-                { origin: "undo", originalTransactionId },
+              const receipt = await step(() =>
+                deleteForeshadow(
+                  cap.id,
+                  getForeshadowHistoryVersion(
+                    cap.projectId,
+                    cap.id,
+                    cap.version,
+                  ),
+                  cap.projectId,
+                  { origin: "undo", originalTransactionId },
+                ),
               );
               deleteJournalId = receipt.undoJournalId;
               foreshadowHistoryVersions.set(
@@ -363,7 +375,8 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
             if (!deleteJournalId) {
               throw new Error("foreshadow create redo has no delete journal");
             }
-            await applyUndoJournal(deleteJournalId, "undo");
+            const journalId = deleteJournalId;
+            await step(() => applyUndoJournal(journalId, "undo"));
             await get().load(cap.projectId, { propagateError: true });
             const restored = get().items.find((item) => item.id === cap.id);
             if (!restored) {
@@ -388,40 +401,31 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
   },
 
   update: async (id, patch, projectId) => {
-    const before = get().items.find((i) => i.id === id);
-    if (!before) {
+    const item = get().items.find((i) => i.id === id);
+    if (!item) {
       debugLog.error("ForeshadowStore", `update target not loaded: ${id}`);
       return;
     }
     const undoPatch: typeof patch = {};
-    const restoreField = <K extends keyof typeof undoPatch>(key: K) => {
-      const previous: (typeof undoPatch)[K] = before[key];
-      // 履歴では、保存前の行で欠けていた値も null として復元する。
-      undoPatch[key] = previous ?? (null as (typeof undoPatch)[K]);
-    };
-    (Object.keys(patch) as (keyof typeof patch)[]).forEach(restoreField);
+    const payoffSceneId =
+      patch.payoffSceneId === null ? item.payoffSceneId : null;
 
     let updated: ForeshadowRow;
     try {
+      const body = payoffSceneId
+        ? await prepareForeshadowBody(payoffSceneId, projectId)
+        : undefined;
+      const before = get().items.find((i) => i.id === id) ?? item;
+      const restoreField = <K extends keyof typeof undoPatch>(key: K) => {
+        const previous: (typeof undoPatch)[K] = before[key];
+        // 履歴では、保存前の行で欠けていた値も null として復元する。
+        undoPatch[key] = previous ?? (null as (typeof undoPatch)[K]);
+      };
+      (Object.keys(patch) as (keyof typeof patch)[]).forEach(restoreField);
+
       updated = await updateForeshadow(id, patch, before.version, projectId);
       setForeshadowHistoryVersion(updated);
-
-      if (patch.payoffSceneId === null) {
-        const editor = getActiveEditor();
-        const activeSceneId = getActiveTreeSceneId();
-        if (editor && activeSceneId) {
-          unsetForeshadowPayoffMarksByForeshadowIds(
-            (fn) => {
-              const tr = editor.state.tr;
-              fn(tr);
-              editor.view.dispatch(tr);
-            },
-            [id],
-          );
-          const contentJson = JSON.stringify(editor.getJSON());
-          await saveSceneContent(activeSceneId, contentJson);
-        }
-      }
+      if (body) await writePayoffBody(body, updated);
 
       await get().load(projectId);
     } catch (e) {
@@ -440,99 +444,53 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       throw new Error("foreshadow update did not return complete undo lineage");
     }
 
-    // payoffSceneId を null にした更新の場合、本文の payoff mark を物理削除
-    // しているため、Undo 側で「対象シーンが現在開かれていれば mark を再付与
-    // して saveSceneContent」を行う必要がある。対象シーンが開かれていない
-    // 場合は DB だけ巻き戻せば、ロード時に loadForeshadowAnchors が DB から
-    // mark を復元する。
-    const releasedPayoff =
-      patch.payoffSceneId === null &&
-      typeof before.payoffSceneId === "string" &&
-      before.payoffFromPos != null &&
-      before.payoffToPos != null;
-    const releasedPayoffSnapshot = releasedPayoff
-      ? {
-          sceneId: before.payoffSceneId as string,
-          fromPos: before.payoffFromPos as number,
-          toPos: before.payoffToPos as number,
-        }
-      : null;
-
+    // 開いている場面には復元した mark を保存する。閉じた場面では DB の伏線行から
+    // 次回のロード時に loadForeshadowAnchors が mark を復元する。
+    // 取り消し・やり直しは今の本文の印だけを変えるので、版を履歴に固定しない。
     let undoBaseVersion = updated.version;
     let redoBaseVersion: number | undefined;
+    const step = foreshadowHistoryStep(id);
     useGlobalHistoryStore.getState().push({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyUpdate"),
       async undo() {
-        const restored = await updateForeshadow(
-          id,
-          undoPatch,
-          getForeshadowHistoryVersion(projectId, id, undoBaseVersion),
-          projectId,
-          { origin: "undo", originalTransactionId, undoJournalId },
+        const body = payoffSceneId
+          ? await step(() => prepareForeshadowBody(payoffSceneId, projectId))
+          : undefined;
+        const restored = await step(() =>
+          updateForeshadow(
+            id,
+            undoPatch,
+            getForeshadowHistoryVersion(projectId, id, undoBaseVersion),
+            projectId,
+            { origin: "undo", originalTransactionId, undoJournalId },
+          ),
         );
         redoBaseVersion = restored.version;
         setForeshadowHistoryVersion(restored);
-        if (releasedPayoffSnapshot) {
-          const editor = getActiveEditor();
-          const activeSceneId = getActiveTreeSceneId();
-          if (
-            editor &&
-            activeSceneId &&
-            activeSceneId === releasedPayoffSnapshot.sceneId
-          ) {
-            const payoffType = editor.state.schema.marks["foreshadowPayoff"];
-            if (payoffType) {
-              const tr = editor.state.tr;
-              tr.addMark(
-                releasedPayoffSnapshot.fromPos,
-                releasedPayoffSnapshot.toPos,
-                payoffType.create({
-                  foreshadowId: id,
-                  baseVersion: restored.version,
-                }),
-              );
-              editor.view.dispatch(tr);
-              const contentJson = JSON.stringify(editor.getJSON());
-              await saveSceneContent(activeSceneId, contentJson);
-            }
-          }
-        }
+        if (body) await writePayoffBody(body, restored);
         await get().load(projectId);
       },
       async redo() {
         if (redoBaseVersion === undefined) {
           throw new Error("foreshadow redo has no authoritative baseVersion");
         }
-        const reapplied = await updateForeshadow(
-          id,
-          patch,
-          getForeshadowHistoryVersion(projectId, id, redoBaseVersion),
-          projectId,
-          { origin: "redo", originalTransactionId, undoJournalId },
+        const body = payoffSceneId
+          ? await step(() => prepareForeshadowBody(payoffSceneId, projectId))
+          : undefined;
+        const fallbackVersion = redoBaseVersion;
+        const reapplied = await step(() =>
+          updateForeshadow(
+            id,
+            patch,
+            getForeshadowHistoryVersion(projectId, id, fallbackVersion),
+            projectId,
+            { origin: "redo", originalTransactionId, undoJournalId },
+          ),
         );
         undoBaseVersion = reapplied.version;
         setForeshadowHistoryVersion(reapplied);
-        if (releasedPayoffSnapshot) {
-          const editor = getActiveEditor();
-          const activeSceneId = getActiveTreeSceneId();
-          if (
-            editor &&
-            activeSceneId &&
-            activeSceneId === releasedPayoffSnapshot.sceneId
-          ) {
-            unsetForeshadowPayoffMarksByForeshadowIds(
-              (fn) => {
-                const tr = editor.state.tr;
-                fn(tr);
-                editor.view.dispatch(tr);
-              },
-              [id],
-            );
-            const contentJson = JSON.stringify(editor.getJSON());
-            await saveSceneContent(activeSceneId, contentJson);
-          }
-        }
+        if (body) await writePayoffBody(body, reapplied);
         await get().load(projectId);
       },
     });
@@ -578,13 +536,16 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     // The protected delete journal owns the complete aggregate snapshot, so
     // every replay restores setups, payoffs, support edges, and Codex links.
     const cap = { ...before };
+    const step = foreshadowHistoryStep(cap.id);
     useGlobalHistoryStore.getState().push({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyDelete"),
       async undo() {
-        // 1500ms 以内 Ctrl+Z 吸収: trash 保留を cancel
-        cancelPendingTrash(trashTempId);
-        await applyUndoJournal(deleteReceipt.undoJournalId, "undo");
+        await step(() => {
+          // 1500ms 以内 Ctrl+Z 吸収: trash 保留を cancel
+          cancelPendingTrash(trashTempId);
+          return applyUndoJournal(deleteReceipt.undoJournalId, "undo");
+        });
         await get().load(cap.projectId, { propagateError: true });
         const restored = get().items.find((item) => item.id === cap.id);
         if (!restored) {
@@ -593,7 +554,7 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         setForeshadowHistoryVersion(restored);
       },
       async redo() {
-        await applyUndoJournal(deleteReceipt.undoJournalId, "redo");
+        await step(() => applyUndoJournal(deleteReceipt.undoJournalId, "redo"));
         set((s) => ({ items: s.items.filter((i) => i.id !== cap.id) }));
       },
     });
@@ -1062,13 +1023,13 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
 
     const capCandidate = { ...candidate };
     const capIdx = candidateIdx;
+    const step = foreshadowHistoryStep(foreshadowId);
     useGlobalHistoryStore.getState().push({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyAdoptSetup"),
       async undo() {
-        const row = await deleteSetup(
-          setupPayload.id,
-          loadedForeshadowVersion(foreshadowId),
+        const row = await step(() =>
+          deleteSetup(setupPayload.id, loadedForeshadowVersion(foreshadowId)),
         );
         if (row) publishAuthoritativeForeshadowRows([row]);
         await get().loadSetups(foreshadowId);
@@ -1082,9 +1043,11 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         });
       },
       async redo() {
-        const created = await createForeshadowSetup(
-          setupPayload,
-          loadedForeshadowVersion(foreshadowId),
+        const created = await step(() =>
+          createForeshadowSetup(
+            setupPayload,
+            loadedForeshadowVersion(foreshadowId),
+          ),
         );
         publishAuthoritativeForeshadowRows([created.foreshadow]);
         await get().loadSetups(foreshadowId);
@@ -1133,30 +1096,34 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
     const suggestedText = candidate.suggestedText ?? "";
     if (!suggestedText) return;
 
-    const setupId = crypto.randomUUID();
-    const { from } = editor.state.selection;
-    // Snapshot the scene's JSON content BEFORE the insert so undo can restore.
-    const beforeContent = JSON.stringify(editor.getJSON());
-
-    const setupPayload = {
-      id: setupId,
-      foreshadowId,
-      sceneId: activeSceneId,
-      fromPos: from,
-      toPos: from + suggestedText.length,
-      kind: "inserted_new" as const,
-      strength: candidate.predictedStrength,
-      aiStrength: candidate.predictedStrength,
-      aiReasoning: null,
-      attribution: "ai" as const,
-      aiRationale: candidate.rationale,
-      lastEvaluatedAt: null,
-      isOrphan: false,
-    };
-
-    let afterContent: string;
-
+    let committed;
     try {
+      const body = await prepareForeshadowBody(
+        activeSceneId,
+        revisionScope.projectId,
+        undefined,
+        editor,
+      );
+      // Snapshot the scene's document BEFORE the insert so undo can restore.
+      const state = body.state!;
+      const before = state.doc;
+      const { from } = state.selection;
+      const setupPayload = {
+        id: crypto.randomUUID(),
+        foreshadowId,
+        sceneId: activeSceneId,
+        fromPos: from,
+        toPos: from + suggestedText.length,
+        kind: "inserted_new" as const,
+        strength: candidate.predictedStrength,
+        aiStrength: candidate.predictedStrength,
+        aiReasoning: null,
+        attribution: "ai" as const,
+        aiRationale: candidate.rationale,
+        lastEvaluatedAt: null,
+        isOrphan: false,
+      };
+
       // Pre-create DB record with AI metadata before inserting text.
       // The saveForeshadowAnchors UPSERT will only update fromPos/toPos — metadata is preserved.
       const created = await createForeshadowSetup(
@@ -1165,38 +1132,28 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       );
       publishAuthoritativeForeshadowRows([created.foreshadow]);
 
-      // Insert text and apply foreshadowSetup + authorship marks in the editor.
-      // The suggestedText is AI-generated (setupPayload.attribution === "ai"),
-      // so tag it source='ai'; without this the AuthorshipMark default 'human'
-      // would mis-count it in authorship_spans / loadBatchAiRatio. The
-      // programmaticInsert meta keeps AiEditedPlugin from splitting the mark.
-      editor
-        .chain()
-        .command(({ tr }) => {
-          tr.setMeta("programmaticInsert", true);
-          return true;
-        })
-        .insertContentAt(from, suggestedText)
-        .setTextSelection({ from, to: from + suggestedText.length })
-        .setMark("foreshadowSetup", {
-          setupId,
-          foreshadowId,
-          baseVersion: created.foreshadow.version,
-        })
-        .setMark("authorship", aiAuthorshipAttrs())
-        .run();
+      const after = insertForeshadowText(editor, state, suggestedText, {
+        setupId: setupPayload.id,
+        foreshadowId,
+        baseVersion: created.foreshadow.version,
+      });
 
       // Sync mark positions to DB (UPSERT preserves AI metadata)
-      await saveForeshadowAnchors(activeSceneId, editor.state.doc);
-
       // Persist scene content and record a revision
-      afterContent = JSON.stringify(editor.getJSON());
-      await saveSceneContent(activeSceneId, afterContent);
+      // 挿入した文は選んだままにする。
+      const saved = await writeForeshadowBody(
+        body,
+        after,
+        [created.foreshadow],
+        true,
+        { from, to: from + suggestedText.length },
+      );
+      committed = { setupPayload, before, after, version: saved.version };
       await createRevision({
         scope: revisionScope,
         entityType: "scene",
         entityId: activeSceneId,
-        content: afterContent,
+        content: saved.contentJson,
         snapshotType: "auto",
       });
 
@@ -1224,38 +1181,34 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
       return;
     }
 
+    const { setupPayload, before, after } = committed;
+    let sceneVersion = committed.version;
     if (useGlobalHistoryStore.getState().isReplaying) return;
 
     const capCandidate = { ...candidate };
     const capIdx = candidateIdx;
     const capSceneId = activeSceneId;
-    const capBefore = beforeContent;
-    const capAfter = afterContent;
 
+    const step = foreshadowHistoryStep(foreshadowId);
     useGlobalHistoryStore.getState().push({
       kind: "foreshadow",
       label: i18next.t("foreshadow.store.historyAdoptSetupInsert"),
       async undo() {
-        const row = await deleteSetup(
-          setupPayload.id,
-          loadedForeshadowVersion(foreshadowId),
+        const body = await step(() =>
+          prepareForeshadowBody(
+            capSceneId,
+            revisionScope.projectId,
+            sceneVersion,
+          ),
+        );
+        const row = await step(() =>
+          deleteSetup(setupPayload.id, loadedForeshadowVersion(foreshadowId)),
         );
         if (row) publishAuthoritativeForeshadowRows([row]);
-        await saveSceneContent(capSceneId, capBefore);
+        sceneVersion = (
+          await writeForeshadowBody(body, before, row ? [row] : [])
+        ).version;
         await recordForeshadowMarkBake(capSceneId);
-        // If the editor is currently displaying this scene, also reset its content
-        // without firing onUpdate (second arg false).
-        const ed = getActiveEditor();
-        const curScene = getActiveTreeSceneId();
-        if (ed && curScene === capSceneId) {
-          try {
-            ed.commands.setContent(JSON.parse(capBefore), {
-              emitUpdate: false,
-            });
-          } catch {
-            // ignore parse errors — DB state is the truth
-          }
-        }
         await get().loadSetups(foreshadowId);
         set((s) => {
           const list = [...(s.proposeResults[foreshadowId] ?? [])];
@@ -1266,30 +1219,25 @@ export const useForeshadowStore = create<ForeshadowState>()((set, get) => ({
         });
       },
       async redo() {
-        const created = await createForeshadowSetup(
-          setupPayload,
-          loadedForeshadowVersion(foreshadowId),
+        const body = await step(() =>
+          prepareForeshadowBody(
+            capSceneId,
+            revisionScope.projectId,
+            sceneVersion,
+          ),
+        );
+        const created = await step(() =>
+          createForeshadowSetup(
+            setupPayload,
+            loadedForeshadowVersion(foreshadowId),
+            crypto.randomUUID(),
+          ),
         );
         publishAuthoritativeForeshadowRows([created.foreshadow]);
-        await saveSceneContent(capSceneId, capAfter);
+        sceneVersion = (
+          await writeForeshadowBody(body, after, [created.foreshadow])
+        ).version;
         await recordForeshadowMarkBake(capSceneId);
-        const ed = getActiveEditor();
-        const curScene = getActiveTreeSceneId();
-        if (ed && curScene === capSceneId) {
-          try {
-            ed.commands.setContent(JSON.parse(capAfter), { emitUpdate: false });
-            refreshForeshadowPayoffMarkVersions(
-              (apply) => {
-                const tr = ed.state.tr;
-                apply(tr);
-                if (tr.steps.length > 0) ed.view.dispatch(tr);
-              },
-              [created.foreshadow],
-            );
-          } catch {
-            // ignore
-          }
-        }
         await get().loadSetups(foreshadowId);
         set((s) => ({
           proposeResults: {

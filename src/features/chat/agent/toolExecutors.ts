@@ -61,6 +61,10 @@ import {
 } from "@/features/agent-writes/codex";
 import { agentCreateSnippet } from "@/features/agent-writes/snippet";
 import { agentMarkdownToProseMirrorJson } from "@/features/agent-writes/richTextInput";
+import {
+  agentToolRequestIdInput,
+  type AgentToolRequestIdInput,
+} from "@/../electron/shared/agentToolRequestId";
 import { normalizeMastraAgentWriteInput } from "@/../electron/shared/agentWriteNormalization";
 import {
   agentCreateForeshadow,
@@ -1308,23 +1312,12 @@ const DURABLE_MUTATION_TOOLS: ReadonlySet<string> = new Set([
   "propose_scene_body",
 ]);
 
-/**
- * 出典の会話（`source_chat_message_id`、`chat_messages` への検証／FK）に実行中の
- * assistant message を使う書き込み tool。実行の前にその行が保存されている必要がある。
- */
-export const SOURCE_CHAT_MESSAGE_TOOLS: ReadonlySet<string> = new Set([
-  "create_codex_entry",
-  "create_snippet",
-]);
+export { SOURCE_CHAT_MESSAGE_TOOLS } from "./sourceChatMessageTools";
 
 async function toolMutationRequestId(
-  toolName: string,
-  toolCallId: string,
-  projectId: string,
+  input: AgentToolRequestIdInput,
 ): Promise<string> {
-  const bytes = new TextEncoder().encode(
-    `${toolName}\0${projectId}\0${toolCallId}`,
-  );
+  const bytes = new TextEncoder().encode(agentToolRequestIdInput(input));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const hex = Array.from(new Uint8Array(digest), (byte) =>
     byte.toString(16).padStart(2, "0"),
@@ -1361,13 +1354,15 @@ export async function executeTool(
     const mutationAuthority = DURABLE_MUTATION_TOOLS.has(name)
       ? captureMutationAuthority(getCurrentProjectId(), getCurrentProjectId)
       : null;
-    const requestId = mutationAuthority
-      ? await toolMutationRequestId(
-          name,
-          toolCallId,
-          mutationAuthority.projectId,
-        )
-      : undefined;
+    const requestId =
+      mutationAuthority && authorization?.executionId
+        ? await toolMutationRequestId({
+            toolName: name,
+            projectId: mutationAuthority.projectId,
+            executionId: authorization.executionId,
+            toolCallId,
+          })
+        : undefined;
     // SHA-256 yields before the domain writer captures its own Project. Do not
     // let a pre-switch tool call resume against a replacement Project/Workspace.
     if (mutationAuthority && !isCurrentMutationAuthority(mutationAuthority)) {
