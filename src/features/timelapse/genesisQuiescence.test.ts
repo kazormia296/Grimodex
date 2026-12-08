@@ -58,7 +58,10 @@ describe("genesis-safe production quiescence entry", () => {
       const next = beginTimelapseGenesisBarrier("project-1");
       next.complete();
     });
-    const unregister = registerTimelapseGenesisRetry(retry);
+    const unregister = registerTimelapseGenesisRetry(
+      retry,
+      () => import("@/features/timelapse/recorder"),
+    );
 
     const lease =
       await acquireQuiescenceLeaseAfterTimelapseGenesis("audit-export");

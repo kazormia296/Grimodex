@@ -17,6 +17,7 @@ import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
+import { PhaseVersionConflictError } from "../phaseOcc";
 import {
   listPhasesByEntry,
   updatePhase,
@@ -25,6 +26,17 @@ import {
 import { usePhaseStore } from "../phaseStore";
 import { CodexDetailContent } from "./CodexDetailContent";
 
+// 外れた段階の欄が預けた下書きは module に残るので、試験の終わりに捨てる。
+const heldDrafts = vi.hoisted(() => [] as { cancel: () => void }[]);
+vi.mock("@/hooks/detachedDrafts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/hooks/detachedDrafts")>();
+  const holdDetachedDraft: typeof actual.holdDetachedDraft = (key, source) => {
+    heldDrafts.push(source);
+    actual.holdDetachedDraft(key, source);
+  };
+  return { ...actual, holdDetachedDraft };
+});
 vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api")>()),
   getCodexEntry: vi.fn(),
@@ -165,6 +177,7 @@ beforeEach(() => {
 afterEach(async () => {
   discardAllAutoSaves();
   await act(async () => cleanup());
+  for (const draft of heldDrafts.splice(0)) draft.cancel();
   useCodexStore.setState(codexState);
   usePhaseStore.setState(phaseState);
   useTreeStore.setState(treeState);
@@ -459,6 +472,122 @@ describe("段階の詳細欄の読み直し", () => {
       vi.mocked(updatePhase).mock.calls.map((call) => call[2]?.baseVersion),
     ).toEqual([1]);
     usePhaseStore.setState({ sceneTimeIndex: index });
+  });
+
+  describe("版の競合で保存が拒まれた", () => {
+    beforeEach(() => {
+      vi.mocked(updatePhase).mockImplementation(async (_id, data, opts) => {
+        if (opts.baseVersion !== persistedPhase.version) {
+          throw new PhaseVersionConflictError(persistedPhase.id);
+        }
+        persistedPhase = {
+          ...persistedPhase,
+          ...data,
+          version: persistedPhase.version + 1,
+        };
+        return persistedPhase;
+      });
+    });
+    const externalWrite = () => {
+      persistedPhase = {
+        ...persistedPhase,
+        summaryOverride: "外の段階要約",
+        version: 2,
+      };
+    };
+
+    it("読み直し中に場面を移った後の打鍵は残して帯を出し、保持で書ける", async () => {
+      const index = usePhaseStore.getState().sceneTimeIndex;
+      usePhaseStore.setState({
+        sceneTimeIndex: buildSceneTimeIndex([
+          sceneNode(sceneId, "a0"),
+          sceneNode("scene-2", "a1"),
+        ]),
+      });
+      render(detail());
+      const { release } = holdNextPhaseRead();
+      externalWrite();
+      await bump(phaseKey);
+      await act(async () => {
+        useTreeStore.setState({ activeSceneId: "scene-2" });
+      });
+      await release();
+      change(
+        screen.getByDisplayValue(initialPhase.summaryOverride!),
+        "移った後に打った文",
+      );
+      await advance(3000);
+
+      expect(screen.getByDisplayValue("移った後に打った文")).toBeVisible();
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("external-edit-keep"));
+      });
+      await advance(3000);
+      expect(persistedPhase.summaryOverride).toBe("移った後に打った文");
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      usePhaseStore.setState({ sceneTimeIndex: index });
+    });
+
+    it("段階の無い場面へ移って戻っても、拒まれた文は残り、帯で選べる", async () => {
+      const index = usePhaseStore.getState().sceneTimeIndex;
+      usePhaseStore.setState({
+        sceneTimeIndex: buildSceneTimeIndex([
+          sceneNode("scene-0", "Z0"),
+          sceneNode(sceneId, "a0"),
+        ]),
+      });
+      render(detail());
+      externalWrite();
+      change(
+        screen.getByDisplayValue(initialPhase.summaryOverride!),
+        "拒まれた文",
+      );
+      await advance(3000);
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+
+      await act(async () => {
+        useTreeStore.setState({ activeSceneId: "scene-0" });
+      });
+      await advance(3000);
+      await act(async () => {
+        useTreeStore.setState({ activeSceneId: sceneId });
+      });
+      await advance(3000);
+
+      expect(screen.getByDisplayValue("拒まれた文")).toBeVisible();
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("external-edit-keep"));
+      });
+      await advance(3000);
+      expect(persistedPhase.summaryOverride).toBe("拒まれた文");
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      usePhaseStore.setState({ sceneTimeIndex: index });
+    });
+
+    it("知らせの無い外の書込みの後の打鍵も帯を出し、再読み込みで外の値になる", async () => {
+      render(detail());
+      externalWrite();
+      change(
+        screen.getByDisplayValue(initialPhase.summaryOverride!),
+        "打った文",
+      );
+      await advance(3000);
+
+      expect(screen.getByDisplayValue("打った文")).toBeVisible();
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+
+      await clickReload();
+      await advance(3000);
+      expect(screen.getByDisplayValue("外の段階要約")).toBeVisible();
+      expect(screen.queryByTestId(conflictTestId)).toBeNull();
+      expect(persistedPhase.summaryOverride).toBe("外の段階要約");
+    });
   });
 
   it("帯の再読み込みを選んでも、読む間に打った文は捨てない", async () => {

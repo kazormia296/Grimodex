@@ -413,62 +413,75 @@ describe("legacy の台帳更新", () => {
     const assertInvoke = vi.fn();
     const assertPlaintextPublication = vi.fn();
     const sender = { id: 715, isDestroyed: vi.fn(() => false) };
-    const recording = { enabled, recorder };
-    registerIpcRouter(
-      {
-        getAiSettings: async () =>
-          JSON.stringify({ provider: "openai", model: "gpt-test" }),
-        dbExecute,
-        getNarrativeMaintenanceWorkspaceBinding: workspaceBinding,
-        sendAgentMessage: async () =>
-          JSON.stringify({
-            blocks: [
-              { type: "tool_use", id: key.toolCallId, name: toolName, input },
-            ],
-          }),
-        [nativeMethod]: native,
-        agentRunReadToolCommitEvidence: evidence,
-      } as unknown as NapiBackendLike,
-      {},
-      {
-        resolveApiKeyForRequest: () => "test-key",
-        getApiKeyForRequest: () => null,
-      },
-      undefined,
-      undefined,
-      {
-        issueCallerIdentity: () => undefined,
-        isIssuedCallerIdentity: () => true,
-        assertInvoke,
-        assertPlaintextPublication,
-      } as unknown as Parameters<typeof registerIpcRouter>[5],
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      enabled
-        ? { ...recording, enabled: true }
-        : { ...recording, enabled: false },
-    );
-
-    const send = async () => {
-      const envelope = await invokeHandler()({ sender }, "send_agent_message", {
-        messages: [],
-        tools: [],
-        chatMessageId: "assistant-ledger",
-        auditContext: {
-          expectedWorkspacePath: "/tmp/workspace",
-          projectId: "p1",
-          operationId: "turn-ledger",
-          executionId: key.executionId,
-          parentExecutionId: null,
-          pathId: "chat_agent_main",
+    const backend = {
+      getAiSettings: async () =>
+        JSON.stringify({ provider: "openai", model: "gpt-test" }),
+      dbExecute,
+      getNarrativeMaintenanceWorkspaceBinding: workspaceBinding,
+      sendAgentMessage: async () =>
+        JSON.stringify({
+          blocks: [
+            { type: "tool_use", id: key.toolCallId, name: toolName, input },
+          ],
+        }),
+      [nativeMethod]: native,
+      agentRunReadToolCommitEvidence: evidence,
+    } as unknown as NapiBackendLike;
+    const register = (legacyApprovalEnabled = false) =>
+      registerIpcRouter(
+        backend,
+        {},
+        {
+          resolveApiKeyForRequest: () => "test-key",
+          getApiKeyForRequest: () => null,
         },
-      });
+        undefined,
+        undefined,
+        {
+          issueCallerIdentity: () => undefined,
+          isIssuedCallerIdentity: () => true,
+          assertInvoke,
+          assertPlaintextPublication,
+        } as unknown as Parameters<typeof registerIpcRouter>[5],
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        enabled ? { enabled: true, recorder } : { enabled: false },
+        undefined,
+        undefined,
+        {
+          legacyApprovalEnabled,
+          begin: vi.fn(),
+          answer: vi.fn(),
+          get: vi.fn(),
+        },
+      );
+    register();
+
+    const sendArgs = {
+      messages: [],
+      tools: [],
+      chatMessageId: "assistant-ledger",
+      auditContext: {
+        expectedWorkspacePath: "/tmp/workspace",
+        projectId: "p1",
+        operationId: "turn-ledger",
+        executionId: key.executionId,
+        parentExecutionId: null,
+        pathId: "chat_agent_main",
+      },
+    };
+    const send = async () => {
+      const envelope = await invokeHandler()(
+        { sender },
+        "send_agent_message",
+        sendArgs,
+      );
       if (!envelope.ok) throw new Error(envelope.error);
       const value = envelope.value as {
         agentAuthorityCapabilities?: Record<
@@ -514,12 +527,17 @@ describe("legacy の台帳更新", () => {
       assertPlaintextPublication,
       sender,
       isCurrent,
+      backend,
+      register,
+      sendArgs,
       send,
       run,
     };
   }
 
-  it.each([
+  const toolCases: ReadonlyArray<
+    [string, string, Record<string, unknown>, Record<string, unknown>?]
+  > = [
     [
       "create_codex_entry",
       "agentCodexCreate",
@@ -612,9 +630,9 @@ describe("legacy の台帳更新", () => {
       { sceneId: "s", text: "本文", mode: "append" },
       { sceneId: "s", proposedContent: "本文", mode: "append" },
     ],
-  ] satisfies ReadonlyArray<
-    [string, string, Record<string, unknown>, Record<string, unknown>?]
-  >)("%s の発行・消費・成功を順に書く", async (tool, method, input, wire?) => {
+  ];
+
+  it.each(toolCases)("%s の台帳遷移", async (tool, method, input, wire) => {
     const f = fixture(tool, input, method);
     const grant = await f.send();
     expect(grant?.capability).toEqual(expect.any(String));
@@ -661,6 +679,110 @@ describe("legacy の台帳更新", () => {
       "committed",
     ]);
     expect(f.evidence).not.toHaveBeenCalled();
+  });
+
+  it.each(
+    [...AGENT_APPROVAL_PROTECTED_TOOLS, "propose_scene_body"].flatMap((tool) =>
+      [true, false].map((recording) => ({ tool, recording })),
+    ),
+  )(
+    "承認の旗が開くと $tool の旧 grant の扱いは記録の旗 ($recording) に依存しない",
+    async ({ tool, recording }) => {
+      const toolCase = toolCases.find(([name]) => name === tool);
+      if (!toolCase) throw new Error(`Missing tool fixture: ${tool}`);
+      const [, method, input] = toolCase;
+      const f = fixture(tool, input, method, recording);
+      f.register(true);
+      const grant = await f.send();
+      if (AGENT_APPROVAL_PROTECTED_TOOLS.has(tool)) {
+        expect(grant).toBeUndefined();
+        expect(f.recorder.updateToolCall).not.toHaveBeenCalled();
+      } else {
+        expect(grant?.capability).toEqual(expect.any(String));
+      }
+    },
+  );
+
+  it("保護対象の旧 grant は台帳の前で拒まれ、一度きりで消える", async () => {
+    const f = fixture();
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    const invalid = await f.run(undefined);
+    expect(invalid).toMatchObject({ ok: false });
+    f.register(true);
+    expect(await f.run(grant)).toEqual(invalid);
+    f.register(false);
+    expect(await f.run(grant)).toEqual(invalid);
+    expect(f.calls).toEqual(["recordResponse", "issued"]);
+    expect(f.native).not.toHaveBeenCalled();
+    expect(await f.run(await f.send())).toMatchObject({ ok: true });
+  });
+
+  it("台帳がない場合も保護対象の旧 grant は Native の前で拒む", async () => {
+    const f = fixture(
+      defaultTool,
+      defaultInput,
+      "agentForeshadowCreate",
+      false,
+    );
+    const grant = await f.send();
+    expect(grant?.capability).toEqual(expect.any(String));
+    f.register(true);
+    await expect(f.run(grant)).resolves.toMatchObject({ ok: false });
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it("直前の検査を持たない交換の grant は、承認の旗が開いていれば拒む", async () => {
+    const f = fixture(
+      defaultTool,
+      defaultInput,
+      "agentForeshadowCreate",
+      false,
+    );
+    const issue = () =>
+      prepareApprovalCapability(defaultTool, defaultInput, null, f.sender.id);
+    f.register(true);
+    await expect(f.run(issue())).resolves.toMatchObject({ ok: false });
+    expect(f.native).not.toHaveBeenCalled();
+    // 同じ形の grant は、旗が閉じていれば通る（拒む理由が旗の判定だけであることの対照）。
+    f.register(false);
+    expect(await f.run(issue())).toMatchObject({ ok: true });
+    expect(f.native).toHaveBeenCalledOnce();
+  });
+
+  it("Mastra から画面に委譲された保護対象の grant は承認の旗が開いても通る", async () => {
+    const treeCase = toolCases.find(([name]) => name === "apply_ai_tree_plan");
+    if (!treeCase) throw new Error("Missing tree tool fixture");
+    const [tool, method, input, wire] = treeCase;
+    const f = fixture(tool, input, method, false);
+    f.register(true);
+    const reply = {
+      blocks: [{ type: "tool_use", id: key.toolCallId, name: tool, input }],
+    };
+    const issued = (await issueAgentAuthorityCapabilitiesForSender(
+      f.sender.id,
+      f.sendArgs,
+      reply,
+      f.backend,
+      undefined,
+      undefined,
+      { issuer: "mastra" },
+    )) as {
+      agentAuthorityCapabilities: Record<
+        string,
+        Awaited<ReturnType<typeof issueAgentCapability>>
+      >;
+    };
+    const grant = {
+      ...issued.agentAuthorityCapabilities[key.toolCallId],
+      requestId: agentAuthorityRequestId({
+        toolName: tool,
+        projectId: "p1",
+        ...key,
+      }),
+    };
+    expect(await f.run(grant, wire)).toMatchObject({ ok: true });
+    expect(f.native).toHaveBeenCalledOnce();
   });
 
   it("旗が閉じていると発行・書換えを通しても台帳に触らない", async () => {

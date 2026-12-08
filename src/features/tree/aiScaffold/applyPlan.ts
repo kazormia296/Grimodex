@@ -23,7 +23,7 @@ import { assignNodePlacements } from "./placement";
 import type { AiTreePlan, ApplyContext, ApplyResult } from "./types";
 import { runTreeTopologyMutation } from "@/application/tree/treeTopologyMutationRegistry";
 import { createCanonicalWriteContext } from "@/features/native-writes/writeContext";
-import { runTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 import {
   createOwnerStickyMemory,
   treeStickyKeys,
@@ -283,7 +283,7 @@ async function applyAiTreePlanWithAuthority(
     createPendingCreateRequestRegistry<Record<string, unknown>>();
 
   const runForwardBatch = async () => {
-    return runTimelapseMutation(ctx.projectId, async () => {
+    return runOrdinaryTimelapseMutation(ctx.projectId, async () => {
       const redo = originalMaintenanceTransactionId !== null;
       const updates = updateTemplates.map((update) => {
         const baseVersion = currentVersions.get(update.id);
@@ -411,7 +411,7 @@ async function applyAiTreePlanWithAuthority(
   };
 
   const runUndoBatch = async () => {
-    return runTimelapseMutation(ctx.projectId, async () => {
+    return runOrdinaryTimelapseMutation(ctx.projectId, async () => {
       if (!originalMaintenanceTransactionId || !originalUndoJournalId) {
         throw new Error("AI tree plan Native lineage is unavailable");
       }

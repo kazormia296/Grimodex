@@ -3,6 +3,10 @@ import type { NapiBackendLike } from "../shared/ipcContract.js";
 import type { AgentRunApprovalWaits } from "./agentRunApprovalWaits.js";
 import { AGENT_RUN_TAKEOVER_STALE_SECS } from "./agentRunHeartbeat.js";
 import { createAgentRunRecording } from "./agentRunRecording.js";
+import type {
+  AgentRunApprovalPort,
+  AgentRunResolver,
+} from "./agentRunRecorderPort.js";
 import { createAgentRunStartBindingResolver } from "./agentRunStartBinding.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
 import type { LegacyRunRecording } from "./ipc.js";
@@ -19,6 +23,7 @@ type RecordingBackend = Parameters<
 export interface ProductAgentRunRecording {
   /** `registerIpcRouter` の `legacyRunRecording`。閉じている時は今と同じ `{ enabled: false }`。 */
   readonly legacyRunRecording: LegacyRunRecording;
+  readonly approvalRecorder?: AgentRunApprovalPort & AgentRunResolver;
   /**
    * quit の finalizer が、画面と Mastra の終了の後・Native の shutdown の前に 1 回呼ぶ。
    * 閉じていれば何もしない。reject しない。
@@ -175,6 +180,7 @@ export function createProductAgentRunRecording({
       recorder: recording.recorder,
       lifecycle: recording.lifecycle,
     },
+    approvalRecorder: recording.recorder,
     shutdown: recording.shutdown,
   };
 }

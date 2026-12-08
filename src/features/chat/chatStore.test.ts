@@ -67,6 +67,7 @@ import {
   _resetTimelapseGenesisBarriersForTests,
   beginTimelapseGenesisBarrier,
   registerTimelapseGenesisRetry,
+  settleCurrentTimelapseGenesisBeforeQuiescence,
 } from "@/features/timelapse/genesisBarrier";
 
 const agentRun = vi.hoisted(() => ({ enabled: false }));
@@ -3433,6 +3434,42 @@ describe("useChatStore", () => {
   });
 
   describe("deleteSession", () => {
+    it("deletes one session and its input draft when recording is degraded", async () => {
+      useProjectStore.setState({ currentProjectId: "proj-1" });
+      useChatStore.setState({
+        sessions: [session1],
+        activeSessionId: session1.id,
+        messages: [msg1],
+      });
+      beginTimelapseGenesisBarrier("proj-1").fail(new Error("first failure"));
+      const unregister = registerTimelapseGenesisRetry(
+        async (projectId) => {
+          const error = new Error("second failure");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
+      try {
+        await settleCurrentTimelapseGenesisBeforeQuiescence({
+          allowDegraded: true,
+        });
+        await useChatStore.getState().deleteSession(session1.id);
+        expect(mockDeleteSession).toHaveBeenCalledWith(session1.id);
+        expect(codexAppApi.archiveCodexSessionThread).toHaveBeenCalledOnce();
+        expect(getChatInputDraftPurges()).toContainEqual([
+          hashChatInputDraftWorkspace("/workspace/chat-store-test"),
+          "proj-1",
+          session1.id,
+          true,
+        ]);
+        expect(useChatStore.getState().sessions).toEqual([]);
+      } finally {
+        unregister();
+        _resetTimelapseGenesisBarriersForTests();
+        useProjectStore.setState({ currentProjectId: null });
+      }
+    });
     it("deletes a session and clears selection if active", async () => {
       useChatStore.setState({
         sessions: [session1, session2],
@@ -3697,9 +3734,12 @@ describe("useChatStore", () => {
       useProjectStore.setState({ currentProjectId: "proj-1" });
       const genesis = beginTimelapseGenesisBarrier("proj-1");
       genesis.fail(new Error("initial genesis failed"));
-      const unregisterRetry = registerTimelapseGenesisRetry(async () => {
-        throw failure;
-      });
+      const unregisterRetry = registerTimelapseGenesisRetry(
+        async () => {
+          throw failure;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
       process.on("unhandledRejection", captureUnhandledRejection);
 
       try {

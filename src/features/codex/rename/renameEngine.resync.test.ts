@@ -25,7 +25,7 @@ vi.mock("@/features/timelapse/bodyWriteMode", async (importOriginal) => ({
     typeof import("@/features/timelapse/bodyWriteMode")
   >()),
   // fence と genesis の待ちは見ない。commit → project の順だけを写す。
-  runTimelapseBodyReplacement: async (
+  runOrdinaryTimelapseBodyReplacement: async (
     _input: unknown,
     callbacks: {
       commit(): Promise<unknown>;

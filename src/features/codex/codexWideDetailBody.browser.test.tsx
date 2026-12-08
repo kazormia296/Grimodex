@@ -1768,16 +1768,23 @@ describe("読み直しと版の組", () => {
   );
 
   it(
-    "失敗した Phase の要約が残る間は本文の保存も拒否され、タブを移り直すと下書きが戻り、帯で選ぶと書ける",
+    "失敗した Phase の要約が残る間は帯を出して本文を送らず、タブを移り直すと下書きが戻り、帯で選ぶと書ける",
     async () => {
       const s = await narrowWithRejectedPhaseSummary();
-      const toastError = vi.spyOn(toast, "error");
-      await s.typeAtEnd(s.detail()!, "(D1)");
+      // 要約が拒まれた時点で帯が出る。選ぶまで、打った本文は送らない。
       await waitFor(
         () =>
-          expect(toastError).toHaveBeenCalledWith(i18n.t("phase.editConflict")),
+          expect(
+            s.view.container.querySelector(
+              '[data-testid="external-edit-conflict"]',
+            ),
+          ).not.toBeNull(),
         SAVED,
       );
+      const sent = h.saves.length;
+      await s.typeAtEnd(s.detail()!, "(D1)");
+      await sleep(3000);
+      expect(h.saves.length).toBe(sent);
       expect(textOf(h.phase!.contentOverride)).toBe("phase.");
       await userEvent.click(s.view.getByTestId("detail-tab-tracking"));
       await sleep(1500);

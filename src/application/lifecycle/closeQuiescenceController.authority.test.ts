@@ -54,7 +54,11 @@ describe("close authority phase attribution", () => {
     expect(onFailure.mock.calls[0]?.[0]).toBe(authorityError);
     expect(onFailure.mock.calls[0]?.[1]).toBe("authority-quiescence");
     expect(getQuiescenceDiagnostics()).toEqual([
-      { closePhase: "authority-quiescence", errorName: "Error" },
+      {
+        closePhase: "authority-quiescence",
+        errorName: "Error",
+        closeAttemptId: 1,
+      },
     ]);
   });
 
@@ -102,6 +106,10 @@ describe("close authority phase attribution", () => {
     await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
 
     expect(order).toEqual(["open", "seal", "close"]);
+    expect(lease.release).not.toHaveBeenCalled();
+    controller.handleCloseRequest({ preventDefault: vi.fn() });
+    expect(controller.allowDiscardUnload()).toBe(true);
+    controller.commitDiscardOnPageHide();
     expect(lease.release).toHaveBeenCalledWith({
       disposition: "renderer-teardown",
     });

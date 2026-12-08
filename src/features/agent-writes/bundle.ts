@@ -1,6 +1,6 @@
 import { invoke } from "@/lib/tauri";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
-import { runTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 
 export interface BatchStatement {
   sql: string;
@@ -48,7 +48,7 @@ export interface AgentWriteResult {
 export async function agentWriteBundle(
   input: AgentWriteBundleInput,
 ): Promise<AgentWriteResult> {
-  return runTimelapseMutation(input.projectId, () =>
+  return runOrdinaryTimelapseMutation(input.projectId, () =>
     invoke<AgentWriteResult>("agent_write_bundle", {
       payload: {
         projectId: input.projectId,

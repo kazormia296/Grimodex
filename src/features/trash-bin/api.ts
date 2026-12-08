@@ -13,7 +13,7 @@ import type {
   TrashPayload,
 } from "./types";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
-import { runTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 /**
@@ -129,7 +129,7 @@ export async function createTrashItem(
       ? {}
       : { deletedAt: options.deletedAt }),
   };
-  return runTimelapseMutation(
+  return runOrdinaryTimelapseMutation(
     input.projectId,
     async () => {
       const created = await invoke<unknown>("trash_bin_create", { payload });
@@ -164,7 +164,7 @@ export async function restoreStructuralTrashItem(
       "trash_bin_restore: native shell (tauri/electron) required",
     );
   }
-  return runTimelapseMutation(item.projectId, () =>
+  return runOrdinaryTimelapseMutation(item.projectId, () =>
     invoke<RestoreStructuralTrashResult>("trash_bin_restore", {
       payload: {
         requestId: options.requestId ?? `trash-restore:${item.id}`,
@@ -181,14 +181,14 @@ export async function restoreStructuralTrashItem(
 
 export async function deleteTrashItem(id: string): Promise<void> {
   if (!supportsTrashBin()) return;
-  await runTimelapseMutation(getCurrentProjectId(), () =>
+  await runOrdinaryTimelapseMutation(getCurrentProjectId(), () =>
     invoke("trash_bin_delete", { id }),
   );
 }
 
 export async function clearAllTrashItems(projectId: string): Promise<void> {
   if (!supportsTrashBin()) return;
-  await runTimelapseMutation(projectId, () =>
+  await runOrdinaryTimelapseMutation(projectId, () =>
     invoke("trash_bin_clear_all", { projectId }),
   );
 }
@@ -199,11 +199,14 @@ export async function pruneTrashItems(
   maxCount = 10_000,
 ): Promise<number> {
   if (!supportsTrashBin()) return 0;
-  return runTimelapseMutation(projectId, () =>
-    invoke<number>("trash_bin_prune", {
-      projectId,
-      retentionDays,
-      maxCount,
-    }),
+  return runOrdinaryTimelapseMutation(
+    projectId,
+    () =>
+      invoke<number>("trash_bin_prune", {
+        projectId,
+        retentionDays,
+        maxCount,
+      }),
+    { didCommit: (count) => count > 0 },
   );
 }

@@ -18,6 +18,7 @@ use super::{
         append_application_change_feed, bind_payload_to_rule_entry, insert_application_record,
         ApplicationRecord,
         is_stale_append_error, proposal_set_summary, saved_catalog_ref_for_entry, Outcome,
+        SCENE_SPLIT_HOLD_REASON,
     },
     models::{AppendRevisionPayload, ReconciliationEnvelopeInheritance},
     nir1_entity_relation_index::{GraphWorkControl, GraphWorkStage},
@@ -100,6 +101,7 @@ struct RawCandidate {
     is_applied: bool,
     current_is_application_output: bool,
     current_is_rule_bound_output: bool,
+    current_is_already_bound: bool,
 }
 
 #[derive(Debug)]
@@ -119,6 +121,7 @@ struct Candidate {
     is_applied: bool,
     current_is_application_output: bool,
     current_is_rule_bound_output: bool,
+    current_is_already_bound: bool,
 }
 
 #[derive(Debug)]
@@ -261,15 +264,22 @@ pub fn identity_correction_rule_reapply_with_control(
                     counts.approved += 1;
                     continue;
                 }
-                if matches!(candidate.status.as_str(), "held" | "deferred")
-                    && (exclusion.is_some() || !candidate.current_is_rule_bound_output)
+                let surface_matches =
+                    target_surfaces.contains(&normalize_surface(&candidate.surface));
+                let held_by_author = matches!(candidate.status.as_str(), "held" | "deferred")
+                    && (exclusion.is_some() || !candidate.current_is_rule_bound_output);
+                // 結び先が同じだった保留も、場面で分かれた時だけ承認を止める。
+                if held_by_author
+                    && (exclusion.is_some()
+                        || !candidate.current_is_already_bound
+                        || !surface_matches)
                 {
                     counts.held_by_author += 1;
                     continue;
                 }
                 // 今の版の名前が規則の表記でない提案は名前を直したもの。結び先を変えず、
                 // 手を加えた側に数える。
-                if !target_surfaces.contains(&normalize_surface(&candidate.surface)) {
+                if !surface_matches {
                     counts.author_edited += 1;
                     continue;
                 }
@@ -286,22 +296,27 @@ pub fn identity_correction_rule_reapply_with_control(
                     continue;
                 }
 
+                let unsupported_count = if held_by_author {
+                    &mut counts.held_by_author
+                } else {
+                    &mut counts.unsupported
+                };
                 let Some(scene_ids) = evidence_scene_ids(
                     candidate.current_origin_kind.as_str(),
                     candidate.current_envelope_json.as_deref(),
                 ) else {
-                    counts.unsupported += 1;
+                    *unsupported_count += 1;
                     continue;
                 };
                 let Some(origin_payload) = candidate.origin_payload.as_ref() else {
-                    counts.unsupported += 1;
+                    *unsupported_count += 1;
                     continue;
                 };
                 let Some(origin_binding) = origin_payload
                     .pointer("/reviewPayload/binding")
                     .cloned()
                 else {
-                    counts.unsupported += 1;
+                    *unsupported_count += 1;
                     continue;
                 };
                 let Some(current_binding) = candidate
@@ -309,11 +324,11 @@ pub fn identity_correction_rule_reapply_with_control(
                     .pointer("/reviewPayload/binding")
                     .cloned()
                 else {
-                    counts.unsupported += 1;
+                    *unsupported_count += 1;
                     continue;
                 };
                 if candidate.current_envelope_digest.is_none() {
-                    counts.unsupported += 1;
+                    *unsupported_count += 1;
                     continue;
                 }
 
@@ -344,13 +359,27 @@ pub fn identity_correction_rule_reapply_with_control(
                         (target, _) => target,
                     }
                 };
+                let keep_scene_split = matches!(
+                    target,
+                    Target::Restore {
+                        reason: RestoreReason::SceneSplit,
+                        ..
+                    }
+                ) && (candidate.current_is_rule_bound_output || candidate.current_is_already_bound)
+                    && current_binding.get("kind").and_then(Value::as_str) == Some("bind-existing");
+                let held_without_split = held_by_author && !keep_scene_split;
+                let unsupported_count = if held_without_split {
+                    &mut counts.held_by_author
+                } else {
+                    &mut counts.unsupported
+                };
                 let (desired_binding, desired_payload, rule_revision_ids, rewrite) =
                     match target {
                         Target::Unbind { rule_revision_id } => {
                             let Some(binding) =
                                 unbind::unresolved_binding(summary, &origin_binding, excluded_entries)
                             else {
-                                counts.unsupported += 1;
+                                *unsupported_count += 1;
                                 continue;
                             };
                             let mut next = candidate.current_payload.clone();
@@ -366,12 +395,12 @@ pub fn identity_correction_rule_reapply_with_control(
                                 &candidate.current_payload,
                                 &entity_ref,
                             ) else {
-                                counts.unsupported += 1;
+                                *unsupported_count += 1;
                                 continue;
                             };
                             let Some(binding) = next.pointer("/reviewPayload/binding").cloned()
                             else {
-                                counts.unsupported += 1;
+                                *unsupported_count += 1;
                                 continue;
                             };
                             (binding, next, rule_revision_ids, Rewrite::Bind)
@@ -389,7 +418,7 @@ pub fn identity_correction_rule_reapply_with_control(
                                     &origin_binding,
                                     excluded_entries,
                                 ) else {
-                                    counts.unsupported += 1;
+                                    *unsupported_count += 1;
                                     continue;
                                 };
                                 binding
@@ -401,13 +430,35 @@ pub fn identity_correction_rule_reapply_with_control(
                             (binding, next, rule_revision_ids, Rewrite::Restore(reason))
                         }
                     };
+                if held_without_split {
+                    let clears_scene_split_hold = current_binding == desired_binding
+                        && conn.query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM identity_correction_applications
+                                 WHERE origin_proposal_revision_id = ?1
+                                   AND project_id = ?2
+                                   AND reason_code = ?3
+                            )",
+                            params![
+                                candidate.origin_revision_id,
+                                payload.project_id,
+                                SCENE_SPLIT_HOLD_REASON,
+                            ],
+                            |row| row.get::<_, bool>(0),
+                        )?;
+                    if !clears_scene_split_hold {
+                        counts.held_by_author += 1;
+                        continue;
+                    }
+                }
                 let rule_revision_ids = if rule_revision_ids.is_empty() {
                     vec![payload.rule_revision_id.clone()]
                 } else {
                     rule_revision_ids
                 };
 
-                if current_binding == desired_binding {
+                // 場面の分かれで止める時は版を足さないので、関係の判断の有無に左右されない。
+                if current_binding == desired_binding || keep_scene_split {
                     let (kind, outcome, reason) = match rewrite {
                         Rewrite::Bind | Rewrite::Unbind => ("unchanged", Outcome::Unchanged, Outcome::Unchanged.reason_code()),
                         // 版を足さない行は、2 本目の語に無い理由だけ固定の語で書く。
@@ -420,7 +471,11 @@ pub fn identity_correction_rule_reapply_with_control(
                         Rewrite::Restore(RestoreReason::SceneSplit) => (
                             "scene_split",
                             Outcome::SceneSplit,
-                            Outcome::SceneSplit.reason_code(),
+                            if keep_scene_split {
+                                SCENE_SPLIT_HOLD_REASON
+                            } else {
+                                Outcome::SceneSplit.reason_code()
+                            },
                         ),
                         Rewrite::Restore(RestoreReason::EntryUnavailable) => (
                             "entry_unavailable",
@@ -591,7 +646,11 @@ fn load_candidates(conn: &Connection, project_id: &str) -> anyhow::Result<Vec<Ca
                         WHERE application.output_proposal_revision_id = current_revision.id),
                 EXISTS(SELECT 1 FROM identity_correction_applications application
                         WHERE application.output_proposal_revision_id = current_revision.id
-                          AND application.reason_code = 'rule-bound')
+                          AND application.reason_code = 'rule-bound'),
+                EXISTS(SELECT 1 FROM identity_correction_applications application
+                        WHERE application.input_proposal_revision_id = current_revision.id
+                          AND application.output_proposal_revision_id IS NULL
+                          AND application.reason_code = 'already-bound')
            FROM narrative_extraction_runs r
            JOIN narrative_proposal_sets ps ON ps.run_id = r.id AND ps.project_id = r.project_id
            JOIN narrative_proposals p ON p.proposal_set_id = ps.id
@@ -625,6 +684,7 @@ fn load_candidates(conn: &Connection, project_id: &str) -> anyhow::Result<Vec<Ca
                 is_applied: row.get(11)?,
                 current_is_application_output: row.get(12)?,
                 current_is_rule_bound_output: row.get(13)?,
+                current_is_already_bound: row.get(14)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -658,6 +718,7 @@ fn load_candidates(conn: &Connection, project_id: &str) -> anyhow::Result<Vec<Ca
                 is_applied: row.is_applied,
                 current_is_application_output: row.current_is_application_output,
                 current_is_rule_bound_output: row.current_is_rule_bound_output,
+                current_is_already_bound: row.current_is_already_bound,
             })
         })
         .collect()
@@ -1789,6 +1850,357 @@ mod tests {
                 "rule-bound".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn retains_rule_bound_proposals_when_rule_changes_split_their_scenes() {
+        for (trigger, original, state, replacement, scope, scene) in [
+            (
+                "retire-global",
+                "rule-current",
+                "retired",
+                "entry-2",
+                "any",
+                None,
+            ),
+            (
+                "retire-scene",
+                "scene-2-rule",
+                "retired",
+                "entry-2",
+                "exact",
+                Some("scene-2"),
+            ),
+            (
+                "replace-scene",
+                "scene-2-rule",
+                "active",
+                "entry-1",
+                "exact",
+                Some("scene-2"),
+            ),
+        ] {
+            let db = fixture();
+            db.with_conn(|conn| {
+                insert_rule(
+                    conn,
+                    "scene-2-rule",
+                    "scene-2-rule",
+                    1,
+                    None,
+                    "active",
+                    "exact",
+                    Some("scene-2"),
+                    "Mira",
+                    "entry-2",
+                )?;
+                for (id, status, revision, changed, scenes) in [
+                    ("bound", "unreviewed", 2, true, &["scene-1", "scene-2"][..]),
+                    (
+                        "already-bound",
+                        "unreviewed",
+                        1,
+                        false,
+                        &["scene-1", "scene-2"],
+                    ),
+                    (
+                        "held-already-bound",
+                        "held",
+                        1,
+                        false,
+                        &["scene-1", "scene-2"],
+                    ),
+                    ("held", "held", 2, true, &["scene-1", "scene-2"]),
+                    ("approved", "approved", 2, true, &["scene-1", "scene-2"]),
+                    ("applied", "approved", 1, false, &["scene-1", "scene-2"]),
+                    ("edited", "unreviewed", 2, false, &["scene-1", "scene-2"]),
+                    ("related", "unreviewed", 2, true, &["scene-1", "scene-2"]),
+                    ("unsplit", "unreviewed", 2, true, &["scene-3"]),
+                ] {
+                    let bound = bound_to("Mira", "K0002")["reviewPayload"]["binding"].clone();
+                    let origin = if revision == 1 {
+                        bound.clone()
+                    } else {
+                        create_new("Mira")["reviewPayload"]["binding"].clone()
+                    };
+                    insert_entity(
+                        conn,
+                        RUN_ONE,
+                        id,
+                        "Mira",
+                        status,
+                        origin,
+                        bound,
+                        revision,
+                        changed,
+                        "enveloped",
+                        scenes,
+                    )?;
+                }
+                for revision in ["already-bound-r1", "held-already-bound-r1"] {
+                    insert_application_record(
+                        conn,
+                        &ApplicationRecord {
+                            project_id: PROJECT_ID,
+                            origin_proposal_revision_id: revision,
+                            input_proposal_revision_id: revision,
+                            output_proposal_revision_id: None,
+                            rule_revision_id: "rule-current",
+                            route: "extraction",
+                            outcome: Outcome::Unchanged,
+                            reason_code: "already-bound",
+                            reapply_batch_id: "already-bound-test",
+                        },
+                    )?;
+                }
+                mark_applied(conn, "applied")?;
+                insert_relation(
+                    conn,
+                    RUN_ONE,
+                    "auto-relation",
+                    "deferred",
+                    Some("already-satisfied"),
+                )?;
+                add_relation_dependency(conn, RUN_ONE, "auto-relation", "bound")?;
+                insert_relation(conn, RUN_ONE, "decided-relation", "held", None)?;
+                add_relation_dependency(conn, RUN_ONE, "decided-relation", "related")?;
+                let scene_one_entry = if trigger == "replace-scene" {
+                    "entry-2"
+                } else {
+                    "entry-1"
+                };
+                insert_rule(
+                    conn,
+                    "scene-1-rule",
+                    "scene-1-rule",
+                    1,
+                    None,
+                    "active",
+                    "exact",
+                    Some("scene-1"),
+                    "Mira",
+                    scene_one_entry,
+                )?;
+                insert_rule(
+                    conn,
+                    trigger,
+                    original,
+                    2,
+                    Some(original),
+                    state,
+                    scope,
+                    scene,
+                    "Mira",
+                    replacement,
+                )?;
+                Ok(())
+            })
+            .expect("場面例外と確認状態を用意");
+
+            // 撤回・置き換え後も、項目と関係の現行版を維持する。
+            let unchanged = [
+                "bound",
+                "already-bound",
+                "held-already-bound",
+                "held",
+                "approved",
+                "applied",
+                "edited",
+                "related",
+                "auto-relation",
+                "decided-relation",
+            ];
+            let before = unchanged.map(|id| proposal_state(&db, id));
+            let result = reapply(&db, trigger).expect("規則の当て直し");
+            assert_eq!(result["counts"]["sceneSplit"], 5, "{trigger}");
+            assert_eq!(result["counts"]["bound"], 0, "{trigger}");
+            assert_eq!(
+                result["counts"]["restored"],
+                if trigger == "retire-global" { 1 } else { 0 },
+                "{trigger}"
+            );
+            assert_eq!(
+                result["counts"]["unchanged"],
+                if trigger == "retire-global" { 0 } else { 1 },
+                "{trigger}"
+            );
+            assert_eq!(result["counts"]["approved"], 1, "{trigger}");
+            assert_eq!(result["counts"]["authorEdited"], 1, "{trigger}");
+            // 判断済みの関係があっても、分かれる提案は止める（関係の版は変えない）。
+            assert_eq!(result["counts"]["relatedDecided"], 0, "{trigger}");
+            assert_eq!(total_counts(&result), 8, "{trigger}");
+            assert_eq!(
+                unchanged.map(|id| proposal_state(&db, id)),
+                before,
+                "{trigger}"
+            );
+            assert_eq!(
+                proposal_state(&db, "unsplit").3["reviewPayload"]["binding"]["kind"],
+                if trigger == "retire-global" {
+                    "create-new"
+                } else {
+                    "bind-existing"
+                },
+                "{trigger}"
+            );
+
+            let review = super::super::repository::get_run_review_bundle(
+                &db,
+                RUN_ONE.to_owned(),
+                PROJECT_ID.to_owned(),
+            )
+            .expect("確認画面を読み直す");
+            for id in [
+                "bound",
+                "already-bound",
+                "held",
+                "held-already-bound",
+                "related",
+            ] {
+                let row = review["proposals"]
+                    .as_array()
+                    .expect("提案の一覧")
+                    .iter()
+                    .find(|row| row["proposalId"] == id)
+                    .expect("対象の提案");
+                assert_eq!(row["identityRuleBound"], true, "{trigger}: {id}");
+                assert_eq!(row["identityRuleChanged"], true, "{trigger}: {id}");
+            }
+        }
+    }
+
+    fn scene_split_held_fixture() -> Database {
+        let db = fixture();
+        db.with_conn(|conn| {
+            let binding = bound_to("Mira", "K0002")["reviewPayload"]["binding"].clone();
+            let (_, revision_id) = insert_entity(
+                conn,
+                RUN_ONE,
+                "held-already-bound",
+                "Mira",
+                "held",
+                binding.clone(),
+                binding,
+                1,
+                false,
+                "enveloped",
+                &["scene-1", "scene-2"],
+            )?;
+            insert_application_record(
+                conn,
+                &ApplicationRecord {
+                    project_id: PROJECT_ID,
+                    origin_proposal_revision_id: &revision_id,
+                    input_proposal_revision_id: &revision_id,
+                    output_proposal_revision_id: None,
+                    rule_revision_id: "rule-current",
+                    route: "extraction",
+                    outcome: Outcome::Unchanged,
+                    reason_code: "already-bound",
+                    reapply_batch_id: "already-bound-test",
+                },
+            )?;
+            insert_rule(
+                conn,
+                "scene-exception",
+                "scene-exception",
+                1,
+                None,
+                "active",
+                "exact",
+                Some("scene-1"),
+                "Mira",
+                "entry-1",
+            )
+        })
+        .expect("保留中の提案と場面例外を用意");
+        let result = reapply(&db, "scene-exception").expect("場面例外を当て直す");
+        assert_eq!(result["counts"]["sceneSplit"], 1);
+        assert_eq!(scene_split_held_review(&db)["identityRuleChanged"], true);
+        db
+    }
+
+    fn scene_split_held_review(db: &Database) -> Value {
+        let review = super::super::repository::get_run_review_bundle(
+            db,
+            RUN_ONE.to_owned(),
+            PROJECT_ID.to_owned(),
+        )
+        .expect("確認画面を読み直す");
+        review["proposals"]
+            .as_array()
+            .expect("提案の一覧")
+            .iter()
+            .find(|row| row["proposalId"] == "held-already-bound")
+            .expect("保留にした提案")
+            .clone()
+    }
+
+    #[test]
+    fn clears_resolved_scene_split_hold_without_appending_revision() {
+        let db = scene_split_held_fixture();
+        let before = proposal_state(&db, "held-already-bound");
+        assert_eq!(before.0, "held");
+        assert_eq!(before.2, 1);
+        db.with_conn(|conn| {
+            insert_rule(
+                conn,
+                "retire-scene-exception",
+                "scene-exception",
+                2,
+                Some("scene-exception"),
+                "retired",
+                "exact",
+                Some("scene-1"),
+                "Mira",
+                "entry-1",
+            )
+        })
+        .expect("残っていた場面例外を撤回");
+        let result = reapply(&db, "retire-scene-exception").expect("撤回を当て直す");
+        assert_eq!(scene_split_held_review(&db)["identityRuleChanged"], false);
+        assert_eq!(proposal_state(&db, "held-already-bound"), before);
+        assert_eq!(result["counts"]["unchanged"], 1);
+        assert_eq!(result["counts"]["heldByAuthor"], 0);
+    }
+
+    #[test]
+    fn keeps_scene_split_hold_for_summary_edit_until_binding_target_changes() {
+        let db = scene_split_held_fixture();
+        let (_, mut revision_id, _, mut payload) = proposal_state(&db, "held-already-bound");
+        for (revision_number, field, value, blocked) in [
+            (
+                2,
+                "/reviewPayload/binding/enrichment/summary",
+                json!({"kind": "fill-if-empty", "value": "要約の追記"}),
+                true,
+            ),
+            (3, "/reviewPayload/binding/entityRef", json!("K0001"), false),
+        ] {
+            *payload.pointer_mut(field).expect("編集する項目") = value;
+            let appended = super::super::repository::append_revision(
+                &db,
+                AppendRevisionPayload {
+                    run_id: RUN_ONE.to_owned(),
+                    project_id: PROJECT_ID.to_owned(),
+                    proposal_id: "held-already-bound".to_owned(),
+                    payload_json: payload.clone(),
+                    expected_current_revision_id: revision_id,
+                    created_by: None,
+                    reconciliation_envelope: None,
+                    inherit_reconciliation_envelope: None,
+                },
+            )
+            .expect("編集した版を追加");
+            revision_id = appended["revisionId"]
+                .as_str()
+                .expect("追加した版の ID")
+                .to_owned();
+            assert_eq!(appended["revisionNumber"], revision_number);
+            let row = scene_split_held_review(&db);
+            assert_eq!(row["currentRevisionId"], revision_id);
+            assert_eq!(row["identityRuleChanged"], blocked);
+        }
     }
 
     #[test]

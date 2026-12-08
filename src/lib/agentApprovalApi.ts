@@ -56,12 +56,12 @@ export async function beginAgentApproval(
   if (!electron) return unavailable;
   if (signal.aborted) return { kind: "aborted" };
 
-  return new Promise((resolve) => {
-    const finish = (result: AgentApprovalBeginResult) => {
-      signal.removeEventListener("abort", onAbort);
-      resolve(result);
+  return new Promise((resolve, reject) => {
+    const detach = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      detach();
+      resolve({ kind: "aborted" });
     };
-    const onAbort = () => finish({ kind: "aborted" });
     signal.addEventListener("abort", onAbort);
 
     // 承認の決着まで、renderer の IPC キューの枠を占有しない。
@@ -71,7 +71,11 @@ export async function beginAgentApproval(
       request,
       (value) => (signal.aborted ? null : parseAgentApprovalBeginResult(value)),
     ).then((result) => {
-      if (!signal.aborted) finish(result ?? unavailable);
+      if (signal.aborted) return;
+      detach();
+      // 呼び出しの失敗は、main の通常の返答（refused）と分ける。
+      if (result) resolve(result);
+      else reject(new Error("agent approval begin failed"));
     });
   });
 }
