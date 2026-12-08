@@ -48,6 +48,7 @@ vi.mock("sonner", () => ({ toast: toastMocks }));
 const inspectorMocks = vi.hoisted(() => ({
   draftRejected: vi.fn(),
   detailRejected: vi.fn(),
+  resolveBaseVersion: vi.fn<() => Promise<number>>(),
 }));
 
 // ── SR announcer をモック（読み込み完了/ズーム通知の発火を検証） ──
@@ -270,7 +271,7 @@ vi.mock("./ChronicleInspector", () => ({
     onPull,
     onPatchDraft,
     onPatchDetail,
-    onSetParticipants,
+    onChangeParticipants,
   }: {
     event: EventRow;
     isScene?: boolean;
@@ -282,9 +283,14 @@ vi.mock("./ChronicleInspector", () => ({
     onPatchDetail?: (
       detail: string,
       baseVersion: number,
-      options?: { preexistingDraft?: boolean },
+      options?: {
+        preexistingDraft?: boolean;
+        resolveBaseVersion?: () => Promise<number>;
+      },
     ) => Promise<{ version: number }>;
-    onSetParticipants?: (codexEntryIds: string[]) => void;
+    onChangeParticipants?: (
+      change: { add: string } | { remove: string },
+    ) => void;
     onDelete: () => void;
     onLinkScene?: (sceneId: string, mode: "event" | "scene") => void;
     onUnlinkScene?: (sceneId: string) => void;
@@ -349,10 +355,40 @@ vi.mock("./ChronicleInspector", () => ({
         parallel-patch
       </button>
       <button
+        data-testid="resolved-detail-btn"
+        onClick={() => {
+          void Promise.resolve(
+            onPatchDetail?.("確認詳細", event.version, {
+              resolveBaseVersion: inspectorMocks.resolveBaseVersion,
+            }),
+          ).catch(inspectorMocks.detailRejected);
+        }}
+      >
+        resolved-detail
+      </button>
+      <button
         data-testid="participants-btn"
-        onClick={() => onSetParticipants?.(["c1"])}
+        onClick={() => onChangeParticipants?.({ add: "c1" })}
       >
         participants
+      </button>
+      <button
+        data-testid="participants-add-c2-btn"
+        onClick={() => onChangeParticipants?.({ add: "c2" })}
+      >
+        add c2
+      </button>
+      <button
+        data-testid="participants-remove-a-btn"
+        onClick={() => onChangeParticipants?.({ remove: "a" })}
+      >
+        remove a
+      </button>
+      <button
+        data-testid="participants-remove-c1-btn"
+        onClick={() => onChangeParticipants?.({ remove: "c1" })}
+      >
+        remove c1
       </button>
       <button data-testid="delete-btn" onClick={() => onDelete()}>
         delete
@@ -1452,6 +1488,50 @@ describe("ChroniclePanel optimistic patch", () => {
   });
 });
 
+describe("ChroniclePanel の版を読み直して書く詳細の保存", () => {
+  async function openSelected() {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", title: "原題", detail: "旧詳細", version: 5 }),
+    ]);
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.getState().setSelectedEventId("ea");
+    });
+  }
+
+  it("知っている版との大きい方にせず、読み直した版で書く", async () => {
+    await openSelected();
+    inspectorMocks.resolveBaseVersion.mockResolvedValue(3);
+    eventMocks.uiUpdateEvent.mockResolvedValue({ version: 4 });
+
+    fireEvent.click(screen.getByTestId("resolved-detail-btn"));
+
+    await waitFor(() => {
+      expect(eventMocks.uiUpdateEvent).toHaveBeenCalledWith(
+        { eventId: "ea", baseVersion: 3, detail: "確認詳細" },
+        { suppressDocumentNotification: true },
+      );
+    });
+  });
+
+  it("書かないと決まった時は書かず、知らせを重ねない", async () => {
+    await openSelected();
+    inspectorMocks.resolveBaseVersion.mockRejectedValue(
+      new AlreadyNotifiedSaveError("held"),
+    );
+
+    fireEvent.click(screen.getByTestId("resolved-detail-btn"));
+
+    await waitFor(() => {
+      expect(inspectorMocks.detailRejected).toHaveBeenCalledTimes(1);
+    });
+    expect(eventMocks.uiUpdateEvent).not.toHaveBeenCalled();
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+});
+
 describe("ChroniclePanel の保存の通知", () => {
   it("本文を運ばない題の保存だけが保存前の版を知らせる", async () => {
     apiMocks.listEvents.mockResolvedValue([
@@ -1509,6 +1589,142 @@ describe("ChroniclePanel の保存の通知", () => {
       expect(seen).toEqual([{ to: 6, from: 5 }]);
     });
     unregisterPersistedBindingHandler(key, peer);
+  });
+});
+
+describe("ChroniclePanel の参加者の続けての操作", () => {
+  /** 参加者の DB を持つ差し替え。最初の書き込みは `release` まで返さない。 */
+  function participantDb(initial: Record<string, string[]>) {
+    const rows = { ...initial };
+    let release!: () => void;
+    let held: Promise<void> | null = new Promise((resolve) => {
+      release = resolve;
+    });
+    apiMocks.listEventParticipantsForProject.mockImplementation(
+      async (_projectId: string, eventIds?: string[]) =>
+        Object.entries(rows)
+          .filter(([eventId]) => !eventIds || eventIds.includes(eventId))
+          .flatMap(([eventId, ids]) =>
+            ids.map((codexEntryId) => ({ eventId, codexEntryId, role: null })),
+          ),
+    );
+    eventMocks.uiSetEventParticipants.mockImplementation(
+      async (
+        eventId: string,
+        ids: string[],
+        options: { baseVersion: number },
+      ) => {
+        const wait = held;
+        held = null;
+        if (wait) await wait;
+        rows[eventId] = ids;
+        return { version: options.baseVersion + 1 };
+      },
+    );
+    return { rows, release: () => release() };
+  }
+
+  async function openEventA() {
+    apiMocks.listEvents.mockResolvedValue([
+      makeEvent({ id: "ea", version: 5 }),
+      makeEvent({ id: "eb", version: 3 }),
+    ]);
+    useProjectStore.setState({ currentProjectId: "p1" });
+    render(<ChroniclePanel />);
+    await screen.findByTestId("viewport");
+    act(() => {
+      useChronicleStore.getState().setSelectedEventId("ea");
+    });
+  }
+
+  const click = (testId: string) => fireEvent.click(screen.getByTestId(testId));
+
+  const writes = () =>
+    eventMocks.uiSetEventParticipants.mock.calls.map(
+      ([eventId, ids, options]) => [eventId, ids, options.baseVersion],
+    );
+
+  it.each([
+    {
+      name: "足す→足す",
+      initial: ["a"],
+      first: "participants-btn",
+      second: "participants-add-c2-btn",
+      final: ["a", "c1", "c2"],
+    },
+    {
+      name: "足す→外す",
+      initial: ["a"],
+      first: "participants-btn",
+      second: "participants-remove-a-btn",
+      final: ["c1"],
+    },
+    {
+      name: "外す→外す",
+      initial: ["a", "c1"],
+      first: "participants-remove-c1-btn",
+      second: "participants-remove-a-btn",
+      final: [],
+    },
+  ])(
+    "1 件目の応答前の操作も、先の結果に当てはめる（$name）",
+    async ({ initial, first, second, final }) => {
+      const db = participantDb({ ea: initial });
+      await openEventA();
+      click(first);
+      await waitFor(() => expect(writes()).toHaveLength(1));
+      click(second);
+      await act(async () => db.release());
+      await waitFor(() => expect(writes()).toHaveLength(2));
+      await waitFor(() => expect(db.rows.ea).toEqual(final));
+      expect(writes().map(([, , base]) => base)).toEqual([5, 6]);
+      expect(toastMocks.error).not.toHaveBeenCalled();
+    },
+  );
+
+  it("1 件目が失敗したら、2 件目は失敗した操作を含めない", async () => {
+    const db = participantDb({ ea: ["a"] });
+    await openEventA();
+    eventMocks.uiSetEventParticipants.mockRejectedValueOnce(
+      new Error("write failed"),
+    );
+    click("participants-btn");
+    click("participants-add-c2-btn");
+    await act(async () => db.release());
+    await waitFor(() => expect(db.rows.ea).toEqual(["a", "c2"]));
+    expect(toastMocks.error).toHaveBeenCalledTimes(1);
+  });
+
+  it("保存中に別の出来事を選んでも、それぞれの出来事に当てはめる", async () => {
+    const db = participantDb({ ea: ["a"], eb: ["b"] });
+    await openEventA();
+    click("participants-btn");
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    act(() => {
+      useChronicleStore.getState().setSelectedEventId("eb");
+    });
+    click("participants-add-c2-btn");
+    await act(async () => db.release());
+    await waitFor(() => {
+      expect(db.rows.ea).toEqual(["a", "c1"]);
+      expect(db.rows.eb).toEqual(["b", "c2"]);
+    });
+  });
+
+  it("変化の無い操作は書かない", async () => {
+    participantDb({ ea: ["c1"] });
+    await openEventA();
+    click("participants-btn");
+    click("participants-remove-a-btn");
+    await waitFor(() =>
+      expect(
+        apiMocks.listEventParticipantsForProject.mock.calls.filter(
+          ([, eventIds]) => eventIds?.[0] === "ea",
+        ),
+      ).toHaveLength(2),
+    );
+    expect(eventMocks.uiSetEventParticipants).not.toHaveBeenCalled();
+    expect(toastMocks.error).not.toHaveBeenCalled();
   });
 });
 

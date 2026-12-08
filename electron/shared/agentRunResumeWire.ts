@@ -1,13 +1,22 @@
 import {
+  readCounters,
+  type AgentRunCheckpointCounters,
+} from "./agentRunCheckpointWire.js";
+import {
   AGENT_RUN_ID_MAX_LENGTH,
   isBoundedId,
   isBoundedText,
   isCanonicalDate,
   readMentionedIds,
+  readRequiredFields,
   parseAgentRunTurn,
   type AgentRunStartW0,
 } from "./agentRunLifecycleWire.js";
-import { AGENT_RUN_USER_MESSAGE_MAX_BYTES } from "./agentRunLimits.js";
+import {
+  AGENT_RUN_LEDGER_MAX_ENTRIES,
+  AGENT_RUN_START_LIMIT_CEILINGS,
+  AGENT_RUN_USER_MESSAGE_MAX_BYTES,
+} from "./agentRunLimits.js";
 import {
   AGENT_RUN_INTERRUPT_REASONS,
   AGENT_RUN_NOT_RESUMABLE_REASONS,
@@ -21,6 +30,19 @@ export const AGENT_RUN_RESUME_COMMANDS = {
   closeAfterPreserve: "agent_run_close_after_preserve",
   resume: "agent_run_resume",
 } as const;
+
+export const AGENT_RUN_FIXED_TEXT_KEYS = [
+  "alreadyExecuted",
+  "executionFailed",
+  "rejected",
+  "notExecuted",
+  "staleResult",
+] as const;
+
+export type AgentRunFixedTexts = Record<
+  (typeof AGENT_RUN_FIXED_TEXT_KEYS)[number],
+  string
+>;
 
 const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
@@ -45,6 +67,7 @@ export type AgentRunResumeRequests = {
     provider?: string | null;
     model?: string | null;
     endpointId?: string | null;
+    fixedTexts?: AgentRunFixedTexts;
   };
 };
 
@@ -114,7 +137,6 @@ export type InterruptedUserMessage = InterruptedMessageRef & {
 };
 export type AgentRunInterruptedContent = {
   status: "found";
-  assistantMessage: null;
 } & (
   | { scope: Extract<InterruptedSaveScope, "none">; userMessage: null }
   | {
@@ -123,8 +145,16 @@ export type AgentRunInterruptedContent = {
     }
 ) &
   (
-    | { next: "discard" }
-    | { next: "finish_replay"; stoppedAssistant: InterruptedMessageRef }
+    | {
+        next: "discard";
+        // 破棄する Run の assistant 行が部分保存の時だけ入る。`resuming` を外す対象の行（DR-A3R-12）。
+        assistantMessage: InterruptedMessageRef | null;
+      }
+    | {
+        next: "finish_replay";
+        assistantMessage: null;
+        stoppedAssistant: InterruptedMessageRef;
+      }
   );
 
 type InterruptedReadFailure = {
@@ -143,6 +173,30 @@ type CloseAfterPreserveResponse =
         | "needs_preserve";
     }
   | { status: "conflict"; reason: "waiting_for_recovery" };
+
+export interface AgentRunResumeBatch {
+  turns: {
+    /** 応答の executionId。最後の応答の道具を実行する時の台帳の鍵 (executionId, toolCallId) に使う。 */
+    executionId: string;
+    text: string;
+    thinkingBlocks: { thinking: string; signature: string }[];
+    toolUses: { id: string; name: string; input: Record<string, unknown> }[];
+    results: {
+      toolUseId: string;
+      content: string;
+      isError: boolean;
+      summary: string;
+      tokensUsed: number;
+    }[];
+  }[];
+  counters: AgentRunCheckpointCounters;
+  phase: "awaiting_response" | "batch";
+  savedLimits: {
+    tokenBudget: number;
+    maxToolCalls: number;
+    maxUserQuestions: number;
+  };
+}
 
 export type AgentRunResumeResponses = {
   [interruptedStatus]:
@@ -166,6 +220,7 @@ export type AgentRunResumeResponses = {
           userMessage: InterruptedUserMessage;
           assistantMessage: InterruptedMessageRef;
           turn: AgentRunStartW0["turn"];
+          batch?: AgentRunResumeBatch;
         };
       };
 };
@@ -302,7 +357,11 @@ function isContentResult(value: Record<string, unknown>): boolean {
 
   return (
     exactKeys(value, keys) &&
-    value.assistantMessage === null &&
+    (value.assistantMessage === null ||
+      (value.next === "discard" &&
+        isAgentRunReadRecord(value.assistantMessage) &&
+        exactKeys(value.assistantMessage, ["id", "createdAt"]) &&
+        projectInterruptedMessageRef(value.assistantMessage) !== undefined)) &&
     (value.scope === "none"
       ? value.userMessage === null
       : value.scope === "user_only" &&
@@ -314,6 +373,100 @@ function isContentResult(value: Record<string, unknown>): boolean {
           "mentionedSceneIds",
         ]) &&
         projectInterruptedUserMessage(value.userMessage) !== undefined)
+  );
+}
+
+function isBatchArray(
+  value: unknown,
+  isItem: (item: unknown) => boolean,
+  maxLength = Infinity,
+): boolean {
+  if (
+    !Array.isArray(value) ||
+    value.length > maxLength ||
+    Reflect.ownKeys(value).length !== value.length + 1
+  )
+    return false;
+  for (let index = 0; index < value.length; index++) {
+    const item = Object.getOwnPropertyDescriptor(value, index);
+    if (!item || !Object.hasOwn(item, "value") || !isItem(item.value))
+      return false;
+  }
+  return true;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+function isResumeBatchTurn(turn: unknown): boolean {
+  return (
+    isAgentRunReadRecord(turn) &&
+    exactKeys(turn, [
+      "executionId",
+      "text",
+      "thinkingBlocks",
+      "toolUses",
+      "results",
+    ]) &&
+    isBoundedId(turn.executionId) &&
+    typeof turn.text === "string" &&
+    isBatchArray(
+      turn.thinkingBlocks,
+      (block) =>
+        isAgentRunReadRecord(block) &&
+        exactKeys(block, ["thinking", "signature"]) &&
+        typeof block.thinking === "string" &&
+        isNonEmptyString(block.signature),
+    ) &&
+    isBatchArray(
+      turn.toolUses,
+      (tool) =>
+        isAgentRunReadRecord(tool) &&
+        exactKeys(tool, ["id", "name", "input"]) &&
+        isNonEmptyString(tool.id) &&
+        isNonEmptyString(tool.name) &&
+        isAgentRunReadRecord(tool.input),
+      AGENT_RUN_LEDGER_MAX_ENTRIES,
+    ) &&
+    isBatchArray(
+      turn.results,
+      (result) =>
+        isAgentRunReadRecord(result) &&
+        exactKeys(result, [
+          "toolUseId",
+          "content",
+          "isError",
+          "summary",
+          "tokensUsed",
+        ]) &&
+        isNonEmptyString(result.toolUseId) &&
+        typeof result.content === "string" &&
+        typeof result.isError === "boolean" &&
+        typeof result.summary === "string" &&
+        isAgentRunReadVersion(result.tokensUsed),
+    )
+  );
+}
+
+/** main も返す前に同じ形を確かめる（受け手の画面だけに任せない）。 */
+export function isAgentRunResumeBatch(batch: unknown): boolean {
+  if (
+    !isAgentRunReadRecord(batch) ||
+    !exactKeys(batch, ["turns", "counters", "phase", "savedLimits"]) ||
+    (batch.phase !== "awaiting_response" && batch.phase !== "batch") ||
+    !readCounters(batch.counters)
+  )
+    return false;
+  const { savedLimits } = batch;
+  return (
+    isAgentRunReadRecord(savedLimits) &&
+    exactKeys(savedLimits, Object.keys(AGENT_RUN_START_LIMIT_CEILINGS)) &&
+    Object.entries(AGENT_RUN_START_LIMIT_CEILINGS).every(([key, ceiling]) => {
+      const limit = savedLimits[key];
+      return isAgentRunReadVersion(limit) && limit > 0 && limit <= ceiling;
+    }) &&
+    isBatchArray(batch.turns, isResumeBatchTurn, AGENT_RUN_LEDGER_MAX_ENTRIES)
   );
 }
 
@@ -337,8 +490,18 @@ function isResumeResult(value: Record<string, unknown>): boolean {
     !exactKeys(value, ["status", "runId", "version", "bundle"]) ||
     !isBoundedId(value.runId) ||
     !isAgentRunReadVersion(value.version) ||
-    !isAgentRunReadRecord(bundle) ||
-    !exactKeys(bundle, ["userMessage", "assistantMessage", "turn"])
+    !isAgentRunReadRecord(bundle)
+  )
+    return false;
+  if (
+    Object.hasOwn(bundle, "batch")
+      ? !exactKeys(bundle, [
+          "userMessage",
+          "assistantMessage",
+          "turn",
+          "batch",
+        ]) || !isAgentRunResumeBatch(bundle.batch)
+      : !exactKeys(bundle, ["userMessage", "assistantMessage", "turn"])
   )
     return false;
   const { userMessage, assistantMessage, turn } = bundle;
@@ -411,6 +574,23 @@ const REQUIRED_KEYS = {
   [resume]: [...OPERATION_KEYS, "requestId"],
 } satisfies Record<AgentRunResumeCommand, readonly string[]>;
 const OVERRIDE_KEYS = ["provider", "model", "endpointId"];
+const FIXED_TEXT_MAX_BYTES = 1_024;
+const utf8 = new TextEncoder();
+
+function readFixedTexts(value: unknown): AgentRunFixedTexts | undefined {
+  const fields = readRequiredFields(value, AGENT_RUN_FIXED_TEXT_KEYS);
+  if (!fields) return;
+  for (const key of AGENT_RUN_FIXED_TEXT_KEYS) {
+    const text = fields[key];
+    if (
+      !isNonEmptyString(text) ||
+      text.length > FIXED_TEXT_MAX_BYTES ||
+      utf8.encode(text).byteLength > FIXED_TEXT_MAX_BYTES
+    )
+      return;
+  }
+  return fields as AgentRunFixedTexts;
+}
 
 export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
   command: C,
@@ -424,7 +604,7 @@ export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
   const required = REQUIRED_KEYS[command];
   const optional =
     command === resume
-      ? OVERRIDE_KEYS
+      ? [...OVERRIDE_KEYS, "fixedTexts"]
       : command === closeAfterPreserve
         ? ["historyCutMessageId"]
         : [];
@@ -436,12 +616,20 @@ export function parseAgentRunResumeRequest<C extends AgentRunResumeCommand>(
   )
     return;
 
-  const request: Record<string, string | number | null> = { __proto__: null };
+  const request: Record<string, string | number | null | AgentRunFixedTexts> = {
+    __proto__: null,
+  };
   for (const key of keys) {
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
     if (descriptor && !Object.hasOwn(descriptor, "value")) return;
     const field: unknown = descriptor?.value;
-    if (key === "historyCutMessageId") {
+    if (key === "fixedTexts") {
+      if (field === undefined) continue;
+      const fixedTexts = readFixedTexts(field);
+      if (!fixedTexts) return;
+      request[key] = fixedTexts;
+      continue;
+    } else if (key === "historyCutMessageId") {
       if (!descriptor) continue;
       if (!isBoundedId(field)) return;
     } else if (

@@ -367,6 +367,7 @@ describe("DetailsTab Phase preview", () => {
     fireEvent.click(screen.getByTestId("mock-content-change"));
     fireEvent.click(screen.getByTestId("mock-external-content"));
     act(() => {
+      // 相手はこの欄が持つ版 3 を照合して本文を保存した。
       announcePersistedBinding(
         { kind: "codex", id: entry.id, phaseId: phase.id },
         createEditorInstanceId("peer"),
@@ -376,6 +377,10 @@ describe("DetailsTab Phase preview", () => {
           phaseId: phase.id,
           loadedVersion: 4,
         },
+        undefined,
+        undefined,
+        undefined,
+        3,
       );
     });
     fireEvent.change(screen.getByDisplayValue("Preview summary"), {

@@ -601,6 +601,82 @@ it.each([
   },
 );
 
+// DR-A3R-12：破棄の content は、assistant 行が部分保存の時だけその行の参照を返す。
+it.each([
+  [
+    "部分保存",
+    { assistantContentPresent: true, assistantPartial: true },
+    { assistantMessage: assistant },
+  ],
+  [
+    "部分保存で本文なし",
+    { assistantPartial: true },
+    { assistantMessage: assistant },
+  ],
+  [
+    "完全に保存済み",
+    { assistantMessageComplete: true, assistantContentPresent: true },
+    { assistantMessage: null },
+  ],
+  ["assistant 行なし", {}, { assistantMessage: null }],
+])(
+  "破棄の content は %s の時、assistantMessage に期待どおりの参照か null を返す",
+  async (_name, persistence, expected) => {
+    const response = buildAgentRunResponseCheckpoint(checkpoint, {
+      executionId: "execution",
+      responseBlocks: [{ type: "text", content: "返答本文" }],
+      toolUses: [],
+    })!;
+    const f = fixture({
+      checkpointStep: 2,
+      checkpointBytes: Buffer.byteLength(JSON.stringify(response.checkpoint)),
+      ledgerEntryCount: 0,
+    });
+    f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+      JSON.stringify({
+        userMessageComplete: false,
+        assistantMessageComplete: false,
+        assistantContentPresent: false,
+        ...persistence,
+      }),
+    );
+    f.backend.agentRunReadResumeState.mockResolvedValue(
+      JSON.stringify({
+        ...f.readState,
+        checkpoint: response.checkpoint,
+        checkpointDigest: response.digest,
+        ledger: [],
+      }),
+    );
+    const result = await f.invoke(contentCommand, target);
+    expect(result).toMatchObject(
+      value("found", { next: "discard", ...expected }),
+    );
+  },
+);
+
+it("破棄の content は、複製から復元した Run では部分保存でも assistantMessage を null にする", async () => {
+  const f = fixture({
+    resumable: false,
+    notResumableReason: "restored_from_copy",
+  });
+  f.backend.agentRunReadTurnPersistence.mockResolvedValue(
+    JSON.stringify({
+      userMessageComplete: false,
+      assistantMessageComplete: false,
+      assistantContentPresent: true,
+      assistantPartial: true,
+    }),
+  );
+  await expect(f.invoke(contentCommand, target)).resolves.toMatchObject(
+    value("found", {
+      next: "discard",
+      scope: "none",
+      assistantMessage: null,
+    }),
+  );
+});
+
 it.each([
   ["対象なし", null],
   ["終端済み", { ...view, status: "completed", terminalReason: "completed" }],

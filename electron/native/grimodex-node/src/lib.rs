@@ -11031,7 +11031,7 @@ impl Backend {
             .await
     }
 
-    /// DA-2b CW: the extraction / insertion record (three metadata keys only).
+    /// DA-2b CW の抽出・挿入記録と、DR-INT-A2M-1 の再開印の遷移。
     #[napi]
     pub async fn chat_message_metadata_record(
         &self,
@@ -11435,12 +11435,23 @@ impl Backend {
 
     #[napi]
     pub async fn tree_node_patch(&self, payload: serde_json::Value) -> Result<String> {
+        let expected_fields = payload
+            .get("expectedFields")
+            .cloned()
+            .map(|value| from_wire("expectedFields", value))
+            .transpose()
+            .map_err(app_err_to_napi)?;
         canonical_agent_write_cmd(
             Arc::clone(&self.state),
             "payload",
             payload,
-            |db, payload: TreeNodePatchPayload, context| {
-                domain_writes::tree_node_patch_with_authority(db, payload, Some(context))
+            move |db, payload: TreeNodePatchPayload, context| {
+                domain_writes::tree_node_patch_with_expected_fields(
+                    db,
+                    payload,
+                    Some(context),
+                    expected_fields.as_ref(),
+                )
             },
         )
         .await
@@ -15483,7 +15494,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            agent_writes::renderer_codex_create_impl,
+            agent_writes::renderer_codex_create_wire_impl,
         )
         .await
     }
@@ -15494,7 +15505,7 @@ impl Backend {
             Arc::clone(&self.state),
             "payload",
             payload,
-            agent_writes::renderer_codex_update_impl,
+            agent_writes::renderer_codex_update_wire_impl,
         )
         .await
     }
@@ -15719,6 +15730,49 @@ impl Backend {
         run_blocking(move || {
             let result = with_db_state(&state.ws, |db| Ok(agent_event_update_preview(db, payload)))
                 .unwrap_or(AgentEventUpdatePreviewResult::Denied {
+                    reason: AgentEventWriteDenial::InvalidInput,
+                });
+            serde_json::to_string(&result).map_err(|error| AppError::Anyhow(error.into()))
+        })
+        .await
+    }
+
+    // Read-only final participant set for the author's approval card (author-only: it names hidden entries).
+    #[napi]
+    pub async fn agent_event_participants_preview(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<String> {
+        use grimodex_db::agent_event_participants_preview::{
+            agent_event_participants_preview, AgentEventParticipantsPreviewResult,
+        };
+        use grimodex_db::agent_event_write_probe::AgentEventWriteDenial;
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let result = with_db_state(&state.ws, |db| {
+                Ok(agent_event_participants_preview(db, payload))
+            })
+            .unwrap_or(AgentEventParticipantsPreviewResult::Denied {
+                reason: AgentEventWriteDenial::InvalidInput,
+            });
+            serde_json::to_string(&result).map_err(|error| AppError::Anyhow(error.into()))
+        })
+        .await
+    }
+
+    // Read-only planned values of an event creation for the author's approval card.
+    #[napi]
+    pub async fn agent_event_create_preview(&self, payload: serde_json::Value) -> Result<String> {
+        use grimodex_db::agent_event_create_preview::{
+            agent_event_create_preview, AgentEventCreatePreviewResult,
+        };
+        use grimodex_db::agent_event_write_probe::AgentEventWriteDenial;
+
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let result = with_db_state(&state.ws, |db| Ok(agent_event_create_preview(db, payload)))
+                .unwrap_or(AgentEventCreatePreviewResult::Denied {
                     reason: AgentEventWriteDenial::InvalidInput,
                 });
             serde_json::to_string(&result).map_err(|error| AppError::Anyhow(error.into()))

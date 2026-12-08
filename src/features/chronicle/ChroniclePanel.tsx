@@ -23,11 +23,13 @@ import {
   type ChroniclePatchOptions,
   type ChronicleWriteOptions,
   type ChronicleCommandPorts,
+  applyParticipantChange,
+  type ParticipantChange,
 } from "@/application/chronicle/chronicleCommands";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { useChronicleStore } from "./chronicleStore";
-import type { EventRow } from "./api";
+import { listEventParticipantsForProject, type EventRow } from "./api";
 // 手動 CRUD は tracked-write（undo/Linter 連動・surface="manual"）経由で書き込む。
 import {
   uiCreateEvent,
@@ -310,6 +312,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       eventId: string,
       suggestedBaseVersion: number | undefined,
       write: (baseVersion: number) => Promise<T>,
+      resolveBaseVersion?: () => Promise<number>,
     ): Promise<T> => {
       const writeScopeKey = scopeKey;
       const chainKey = `${writeScopeKey ?? ""}\u0000${eventId}`;
@@ -319,8 +322,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
         .catch(() => undefined)
         .then(async () => {
           const knownVersion = eventVersionsRef.current.get(eventId);
-          const baseVersion =
-            knownVersion === undefined
+          // 書く側が版を読み直す時は、知っている版との大きい方にしない。
+          const baseVersion = resolveBaseVersion
+            ? await resolveBaseVersion()
+            : knownVersion === undefined
               ? suggestedBaseVersion
               : suggestedBaseVersion === undefined
                 ? knownVersion
@@ -391,6 +396,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               );
               return result;
             },
+            options?.resolveBaseVersion,
           ),
         delete: (eventId, options) =>
           enqueueEventAggregateWrite(
@@ -400,20 +406,26 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           ),
         addRelation: uiAddEventRelation,
         removeRelation: uiRemoveEventRelation,
-        setParticipants: (eventId, codexEntryIds, options) =>
+        changeParticipants: (eventId, change, options) =>
           enqueueEventAggregateWrite(
             eventId,
             options?.baseVersion,
             async (baseVersion) => {
-              const result = await uiSetEventParticipants(
+              if (!projectId) throw new Error("project is not open");
+              // この読みは書き込みと同じ順番待ちの中にあり、前の操作の保存が反映されている。
+              const current = await listEventParticipantsForProject(projectId, [
                 eventId,
-                codexEntryIds,
-                {
-                  ...options,
-                  baseVersion,
-                  suppressDocumentNotification: true,
-                },
+              ]);
+              const next = applyParticipantChange(
+                current.map((row) => row.codexEntryId),
+                change,
               );
+              if (!next) return { version: baseVersion };
+              const result = await uiSetEventParticipants(eventId, next, {
+                ...options,
+                baseVersion,
+                suppressDocumentNotification: true,
+              });
               announcePersistedBinding(
                 { kind: "chronicle-event", id: eventId },
                 documentVersionOriginRef.current,
@@ -441,6 +453,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
       },
     }),
     [
+      projectId,
       enqueueEventAggregateWrite,
       updateNodeTitle,
       updateSynopsis,
@@ -519,6 +532,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     scopeKey !== null && snapshotScopeKey === scopeKey;
   const chronicleInteractive =
     isActive && chronicleSnapshotOwned && isSnapshotFresh;
+  // 同じ作品の読み直しの間も詳細画面は残す（外すと、打っている欄が作り直されて文が消える）。
+  const chronicleInspectorLive =
+    chronicleInteractive ||
+    (isActive && chronicleSnapshotOwned && queryStatus === "refreshing");
   const removedApprovalCount = useRemovedApprovalCount(
     projectId,
     chronicleInteractive,
@@ -571,6 +588,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             ...(options?.preexistingDraft === true
               ? { preexistingDraft: true }
               : {}),
+            ...(options?.resolveBaseVersion
+              ? { resolveBaseVersion: options.resolveBaseVersion }
+              : {}),
           },
         );
         if (result) {
@@ -594,7 +614,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               : event,
           ),
         );
-        if (!notifyIfWorkspaceQuarantined(error)) {
+        // 知らせ済み（帯を出して書かなかった時など）は重ねない。
+        if (
+          !(error instanceof AlreadyNotifiedSaveError) &&
+          !notifyIfWorkspaceQuarantined(error)
+        ) {
           toast.error(t("chronicle.actionFailed", "操作に失敗しました"));
         }
         if (options?.propagateFailure) {
@@ -1940,6 +1964,9 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           ...(options?.preexistingDraft === true
             ? { preexistingDraft: true }
             : {}),
+          ...(options?.resolveBaseVersion
+            ? { resolveBaseVersion: options.resolveBaseVersion }
+            : {}),
         },
       );
       if (!result) throw new Error("Chronicle detail save returned no version");
@@ -2152,13 +2179,13 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     () => (selected ? (participantsByEvent.get(selected.id) ?? []) : []),
     [selected, participantsByEvent],
   );
-  const handleSetParticipants = useCallback(
-    async (codexEntryIds: string[]) => {
+  const handleChangeParticipants = useCallback(
+    async (change: ParticipantChange) => {
       if (!selected || !projectId || isSceneEventId(selected.id)) return;
       try {
-        const result = await chronicleCommandPorts.event.setParticipants(
+        const result = await chronicleCommandPorts.event.changeParticipants(
           selected.id,
-          codexEntryIds,
+          change,
           { baseVersion: selected.version },
         );
         mutateEvents((current) =>
@@ -2402,7 +2429,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           />
         )}
         {showInspector &&
-          chronicleInteractive &&
+          chronicleInspectorLive &&
           selected &&
           multiCount <= 1 && (
             <ChronicleInspector
@@ -2435,7 +2462,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               allEvents={events}
               causeIds={selectedCauseIds}
               participantIds={selectedParticipants}
-              onSetParticipants={handleSetParticipants}
+              onChangeParticipants={handleChangeParticipants}
               onAddCause={handleAddCause}
               onRemoveCause={handleRemoveCause}
               onStamp={handleStamp}

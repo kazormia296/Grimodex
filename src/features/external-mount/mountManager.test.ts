@@ -162,6 +162,10 @@ vi.mock("sonner", () => ({
   },
 }));
 
+const mockCreateRevision = vi.fn().mockResolvedValue(null);
+vi.mock("@/features/revision/api", () => ({
+  createRevision: (params: unknown) => mockCreateRevision(params),
+}));
 const mockGetProjectSetting = vi.fn().mockResolvedValue(null);
 const mockSetProjectSetting = vi.fn().mockResolvedValue(undefined);
 vi.mock("@/features/settings/api", () => ({
@@ -190,7 +194,14 @@ import {
 import { useExternalRootStore } from "./externalRootStore";
 import { buildMountFolderUri, buildSourceUri } from "./sourceUri";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
-import { _resetWriteBackTimers, scheduleWriteBack } from "./writeBack";
+import {
+  _resetWriteBackTimers,
+  flushAllWriteBacksStrict,
+  scheduleWriteBack,
+} from "./writeBack";
+import { pmJsonToMarkdown } from "./markdownBridge";
+import { subscribeExternalDocumentReloads } from "@/lib/externalDocumentReloadRegistry";
+import { forgetDiskContents } from "./diskContentBaseline";
 import {
   createDocumentSaveSession,
   _resetDocumentSaveCoordinatorForTests,
@@ -216,6 +227,7 @@ import {
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 
 beforeEach(() => {
+  forgetDiskContents();
   _resetMountAuthorityForTests();
   _resetQuiescenceLeasesForTests();
   _resetTimelapseGenesisBarriersForTests();
@@ -464,6 +476,8 @@ describe("addExternalMount", () => {
         },
       ],
     });
+
+    mockReadExternalFile.mockResolvedValue(markdown);
 
     await addExternalMount("/mnt/novel", "Novel");
 
@@ -1149,6 +1163,53 @@ describe("handleFileEvent snapshot barriers", () => {
     releaseMetadataWrite();
     await expect(oldEvent).rejects.toThrow("old authority failed late");
     await expect(currentAuthorityDrain).resolves.toBeUndefined();
+  });
+});
+
+describe("読み直した結び付けの場面で打った後の、外の変更", () => {
+  const sourceUri = "external-root://root-1/chapter/selected.md";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    _resetWriteBackTimers();
+    useExternalRootStore.setState({
+      roots: [{ id: "root-1", path: "/mnt", label: "M" }],
+      mutedWrites: [],
+      conflicts: [],
+    });
+    mockListAllNodes.mockResolvedValue([
+      node({ id: "scene-typed", parentId: "mount-folder", sourceUri }),
+    ]);
+    mockReadExternalFile.mockResolvedValue("external winner\n");
+    mockGetExternalFileMtime.mockResolvedValue("2026-05-24T12:00:00.000Z");
+  });
+
+  it("file は上書きせず、競合に入る", async () => {
+    const key = {
+      kind: "tree",
+      id: "scene-typed",
+      storage: "file",
+    } as const;
+    useEditorSessionStore.getState().setDocumentDirty(key, true);
+    try {
+      await handleFileEvent({
+        rootId: "root-1",
+        relPath: "chapter/selected.md",
+        kind: "changed",
+      });
+      expect(useExternalRootStore.getState().conflicts).toHaveLength(1);
+
+      scheduleWriteBack(
+        "scene-typed",
+        sourceUri,
+        JSON.stringify({ type: "doc", content: [{ type: "paragraph" }] }),
+      );
+      await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+      expect(mockWriteExternalFile).not.toHaveBeenCalled();
+    } finally {
+      useEditorSessionStore.getState().setDocumentDirty(key, false);
+      _resetWriteBackTimers();
+    }
   });
 });
 
@@ -1988,6 +2049,55 @@ describe("reload conflict queue", () => {
     _resetDocumentSaveCoordinatorForTests();
   });
 
+  const conflictFor = (incomingContent: string) => ({
+    sceneId: "scene-1",
+    rootId: "root-1",
+    relPath: "chapter/01.md",
+    incomingContent,
+    incomingMtime: "2026-05-24T12:00:00.000Z",
+  });
+  const sceneUri1 = "external-root://root-1/chapter/01.md";
+  const pm = (md: string) => JSON.stringify(markdownToPmJson(md));
+
+  it("未回答の間は書き戻さず、終了前の書き出しを止める。残すと DB の本文を 1 回書く", async () => {
+    useExternalRootStore.getState().enqueueConflict(conflictFor("external\n"));
+    scheduleWriteBack("scene-1", sceneUri1, pm("older\n"));
+    await expect(flushAllWriteBacksStrict()).rejects.toThrow();
+    expect(mockWriteExternalFile).not.toHaveBeenCalled();
+
+    mockLoadSceneContent.mockResolvedValueOnce(pm("local\n"));
+    await resolveReloadConflict("keep-local");
+    await flushAllWriteBacksStrict();
+    expect(mockWriteExternalFile.mock.calls).toEqual([
+      ["root-1", "chapter/01.md", pmJsonToMarkdown(pm("local\n"))],
+    ]);
+    expect(useExternalRootStore.getState().conflicts).toEqual([]);
+  });
+
+  it("同じ場面の競合は最新の内容に置き換え、通知だけでは取り込まない", async () => {
+    useExternalRootStore.getState().enqueueConflict(conflictFor("older\n"));
+    await handleFileEvent({
+      rootId: "root-1",
+      relPath: "chapter/01.md",
+      kind: "changed",
+    });
+    expect(useExternalRootStore.getState().conflicts).toEqual([
+      expect.objectContaining({ incomingContent: "external winner\n" }),
+    ]);
+    expect(mockSaveSceneContent).not.toHaveBeenCalled();
+  });
+
+  it("再読込の間に置き換わった競合は残す", async () => {
+    useExternalRootStore.getState().enqueueConflict(conflictFor("older\n"));
+    mockWriteExternalFile.mockImplementationOnce(async () => {
+      useExternalRootStore.getState().enqueueConflict(conflictFor("newer\n"));
+    });
+    await resolveReloadConflict("reload");
+    expect(useExternalRootStore.getState().conflicts).toEqual([
+      expect.objectContaining({ incomingContent: "newer\n" }),
+    ]);
+  });
+
   it("queues multiple conflicts instead of overwriting", () => {
     const first = {
       sceneId: "s1",
@@ -2259,5 +2369,223 @@ describe("reload conflict queue", () => {
       }),
     ).rejects.toBeInstanceOf(StaleRetiredDocumentSaveError);
     expect(staleRetry).not.toHaveBeenCalled();
+  });
+});
+
+describe("再走査の本文の取り込み", () => {
+  const rootId =
+    "root-rescan" as `${string}-${string}-${string}-${string}-${string}`;
+  const sceneUri = buildSourceUri(rootId, "chapter/01.md");
+  const body = (...lines: string[]) =>
+    JSON.stringify({
+      type: "doc",
+      content: lines.map((line) =>
+        line
+          ? { type: "paragraph", content: [{ type: "text", text: line }] }
+          : { type: "paragraph" },
+      ),
+    });
+  const scanned = async (relPath: string, content: string) => ({
+    relPath,
+    content,
+    mtime: "2026-05-24T12:00:00.000Z",
+    contentHash: await contentHash(content),
+  });
+  let reloaded: string[] = [];
+  let unsubscribe = () => {};
+  const sceneSaves = () =>
+    mockSaveSceneContent.mock.calls.filter(([id]) => id === "scene-existing");
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(rootId);
+    mockCreateNode.mockImplementation(async (params: { id?: string }) => ({
+      ...params,
+      id: params.id ?? "node-new",
+    }));
+    mockListAllNodes.mockResolvedValue([
+      node({
+        id: "mount-folder",
+        nodeType: "folder",
+        sourceUri: buildMountFolderUri(rootId),
+        parentId: null,
+      }),
+      node({
+        id: "scene-existing",
+        sourceUri: sceneUri,
+        parentId: "mount-folder",
+      }),
+    ]);
+    const before = new Set<string>();
+    unsubscribe = subscribeExternalDocumentReloads((key) => before.add(key));
+    unsubscribe();
+    reloaded = [];
+    unsubscribe = subscribeExternalDocumentReloads((key) => {
+      if (!before.has(key)) reloaded.push(key);
+    });
+  });
+  afterEach(() => {
+    unsubscribe();
+    _resetWriteBackTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** DB の本文とディスクの内容を指定してマウントする（最初の走査）。 */
+  async function mount(db: string, disk: string) {
+    mockLoadSceneContents.mockResolvedValue(new Map([["scene-existing", db]]));
+    mockLoadSceneContent.mockResolvedValue(db);
+    mockReadExternalFile.mockResolvedValue(disk);
+    mockRegisterMount.mockResolvedValue({
+      dirs: [],
+      files: [await scanned("chapter/01.md", disk)],
+    });
+    await addExternalMount("/mnt/novel", "Novel");
+  }
+  /** 別の md が増えた時の再走査。 */
+  async function rescan(db: string, disk: string) {
+    mockLoadSceneContents.mockResolvedValue(new Map([["scene-existing", db]]));
+    mockLoadSceneContent.mockResolvedValue(db);
+    mockReadExternalFile.mockResolvedValue(disk);
+    mockScanMount.mockResolvedValue({
+      dirs: [],
+      files: [
+        await scanned("chapter/01.md", disk),
+        await scanned("chapter/02.md", "other\n"),
+      ],
+    });
+    await handleFileEvent({ rootId, relPath: "chapter/02.md", kind: "added" });
+  }
+
+  it("前に読んだ・書いた内容のままの file は、DB が先に進んでいても書かない", async () => {
+    await mount(body("old"), "old\n");
+    mockSaveSceneContent.mockClear();
+    // 保存済みで書き戻し前（ディスクは前に読んだまま）。
+    await rescan(body("old typed"), "old\n");
+    expect(sceneSaves()).toEqual([]);
+    // 書き戻した後は、書いた内容が控えになる。
+    scheduleWriteBack("scene-existing", sceneUri, body("old typed"));
+    await flushAllWriteBacksStrict();
+    await rescan(body("old typed again"), "old typed\n");
+    expect(sceneSaves()).toEqual([]);
+  });
+
+  it("競合に答える前の場面は、再走査で DB を書かない", async () => {
+    await mount(body("old"), "old\n");
+    mockSaveSceneContent.mockClear();
+    useExternalRootStore.getState().enqueueConflict({
+      sceneId: "scene-existing",
+      rootId,
+      relPath: "chapter/01.md",
+      incomingContent: "external\n",
+      incomingMtime: "2026-05-24T12:00:00.000Z",
+    });
+    await rescan(body("local"), "external\n");
+    expect(sceneSaves()).toEqual([]);
+    useExternalRootStore.setState({ conflicts: [] });
+  });
+
+  it("取り込みで置き換える前の本文を版の履歴に残し、同じ本文なら作らない", async () => {
+    await mount(body("old"), "old\n");
+    mockCreateRevision.mockClear();
+    await rescan(body("old"), "external\n");
+    expect(mockCreateRevision.mock.calls).toEqual([
+      [
+        expect.objectContaining({
+          entityType: "scene",
+          entityId: "scene-existing",
+          content: body("old"),
+          snapshotType: "auto",
+        }),
+      ],
+    ]);
+    mockCreateRevision.mockClear();
+    await rescan(body("external"), "external\n");
+    expect(mockCreateRevision).not.toHaveBeenCalled();
+  });
+
+  it("控えが無くても、往復で落ちる末尾の空の段落だけなら書かない", async () => {
+    const db = body("old", "tail", "");
+    await mount(db, pmJsonToMarkdown(db));
+    expect(sceneSaves()).toEqual([]);
+  });
+
+  it("外が変えて未保存が無ければ、取り込んで再読込を知らせる", async () => {
+    await mount(body("old"), "old\n");
+    mockSaveSceneContent.mockClear();
+    await rescan(body("old"), "external\n");
+    expect(sceneSaves()).toHaveLength(1);
+    expect(sceneSaves()[0][1].content).toBe(body("external"));
+    expect(reloaded.join()).toContain("scene-existing");
+  });
+
+  it("外が変えて書き戻し待ちがあれば、今までどおり再読込を知らせない", async () => {
+    await mount(body("old"), "old\n");
+    mockSaveSceneContent.mockClear();
+    scheduleWriteBack("scene-existing", sceneUri, body("local"));
+    await rescan(body("local"), "external\n");
+    expect(sceneSaves()).toHaveLength(1);
+    expect(reloaded).toEqual([]);
+  });
+
+  /** 走査が stale を読んだ後に、next の書き戻しが終わる再走査。 */
+  async function rescanOverWriteBack(db: string, stale: string, next: string) {
+    mockLoadSceneContents.mockResolvedValue(new Map([["scene-existing", db]]));
+    mockLoadSceneContent.mockResolvedValue(db);
+    mockReadExternalFile.mockResolvedValue(`${next}\n`);
+    mockScanMount.mockImplementationOnce(async () => {
+      const files = [
+        await scanned("chapter/01.md", stale),
+        await scanned("chapter/02.md", "other\n"),
+      ];
+      scheduleWriteBack("scene-existing", sceneUri, body(next));
+      await flushAllWriteBacksStrict();
+      return { dirs: [], files };
+    });
+    await handleFileEvent({ rootId, relPath: "chapter/02.md", kind: "added" });
+  }
+
+  // 一括で読んだ DB が、書き戻しの前（old）と後（new）の両方。
+  it.each(["old", "new"])(
+    "再走査の途中で書き戻しが終わった古い読みでは、DB も控えも戻さない（DB=%s）",
+    async (loaded) => {
+      await mount(body("old"), "old\n");
+      mockSaveSceneContent.mockClear();
+      await rescanOverWriteBack(body(loaded), "old\n", "new");
+      expect(sceneSaves()).toEqual([]);
+      // その後で外が old に戻したら、取り込む。
+      await rescan(body("new"), "old\n");
+      expect(sceneSaves()).toHaveLength(1);
+      expect(sceneSaves()[0][1].content).toBe(body("old"));
+    },
+  );
+
+  it("書き戻しに置き換えられた外の本文は、走査の読みを DB に残す", async () => {
+    await mount(body("old"), "old\n");
+    mockSaveSceneContent.mockClear();
+    await rescanOverWriteBack(body("local"), "external\n", "local");
+    expect(sceneSaves()).toHaveLength(1);
+    expect(sceneSaves()[0][1].content).toBe(body("external"));
+    expect(reloaded).toEqual([]);
+  });
+
+  it("走査の後に file が消えても、再走査を最後まで進める", async () => {
+    await mount(body("old"), "old\n");
+    mockCreateNode.mockClear();
+    mockReadExternalFile.mockRejectedValue(new Error("not found"));
+    mockScanMount.mockResolvedValue({
+      dirs: [],
+      files: [
+        await scanned("chapter/01.md", "external\n"),
+        await scanned("chapter/02.md", "other\n"),
+      ],
+    });
+    await handleFileEvent({ rootId, relPath: "chapter/02.md", kind: "added" });
+    expect(
+      mockCreateNode.mock.calls.some(
+        ([params]) =>
+          (params as { sourceUri?: string }).sourceUri ===
+          buildSourceUri(rootId, "chapter/02.md"),
+      ),
+    ).toBe(true);
   });
 });

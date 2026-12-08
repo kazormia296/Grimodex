@@ -1,10 +1,11 @@
-import { useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { createPaneSessionBinding } from "@/features/editor/sceneSession/paneSessionBinding";
-import { acquireSceneSession } from "@/features/editor/sceneSession/sceneSessionRegistry";
 import type { EditorMutationGate } from "./mutationGate";
+import type { SceneBodyBaseline } from "../sceneBodySaveRetry";
 
 export interface EditorDocumentSession {
   mutationGate: EditorMutationGate;
+  sceneBodyBaselineRef: React.RefObject<SceneBodyBaseline | null>;
   isDirty: boolean;
   isSaving: boolean;
   loadedPhaseId: string | null;
@@ -14,30 +15,10 @@ export interface EditorDocumentSession {
   setLoadedPhaseId: (phaseId: string | null) => void;
 }
 
-/**
- * React-facing view of the editor's session. The state lives in a non-React
- * scene session (`sceneSession.ts`) and the mutation rules in the
- * EditorMutationGate, so async save/load behavior stays directly testable.
- *
- * The pane hands out one set of handles for its whole life. `sharedKey` picks
- * which scene session they point at: panes that pass the same key share one
- * session (version, edit generation, unsaved, saving), and `null` keeps the
- * pane's own session. No caller passes a key yet, so each pane still has its
- * own session.
- */
-export function useEditorDocumentSession(
-  sharedKey: string | null = null,
-): EditorDocumentSession {
+/** 画面ごとに独立した session を持ち、その状態を購読する。 */
+export function useEditorDocumentSession(): EditorDocumentSession {
   const [pane] = useState(createPaneSessionBinding);
-  useLayoutEffect(() => {
-    if (sharedKey === null) return;
-    const lease = acquireSceneSession(sharedKey);
-    pane.bind(lease.session);
-    return () => {
-      pane.bindPrivate();
-      lease.release();
-    };
-  }, [pane, sharedKey]);
+  const sceneBodyBaselineRef = useRef<SceneBodyBaseline | null>(null);
   const { isDirty, isSaving, loadedPhaseId } = useSyncExternalStore(
     pane.subscribe,
     pane.getState,
@@ -45,6 +26,7 @@ export function useEditorDocumentSession(
 
   return {
     mutationGate: pane.mutationGate,
+    sceneBodyBaselineRef,
     isDirty,
     isSaving,
     loadedPhaseId,

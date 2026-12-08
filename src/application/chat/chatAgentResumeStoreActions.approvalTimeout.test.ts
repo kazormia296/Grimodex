@@ -1,14 +1,44 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi, beforeAll } from "vitest";
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import type {
   AgentRunInterruptedStatus,
+  AgentRunResumeBatch,
   AgentRunResumeResponses,
 } from "@/../electron/shared/agentRunResumeWire";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import { isBlankAssistantRow } from "@/features/chat/chatMessageRows";
+import {
+  agentResumeBatch,
+  savedResumeToolCalls,
+  seedResumeToolCalls,
+} from "./__fixtures__/agentResumeBatch";
 
-const executeTool = vi.hoisted(() =>
-  vi.fn<typeof import("@/features/chat/agent/toolExecutors").executeTool>(),
-);
+const { executeTool, adoptRun, reserveMessages } = vi.hoisted(() => ({
+  executeTool:
+    vi.fn<typeof import("@/features/chat/agent/toolExecutors").executeTool>(),
+  adoptRun: vi.fn<typeof import("./agentRunTurnWiring").adoptTurnAgentRun>(),
+  reserveMessages:
+    vi.fn<
+      typeof import("@/features/timelapse/captureChat").reserveChatMessageAdds
+    >(),
+}));
+vi.mock("./agentRunTurnWiring", async (original) => {
+  const wiring = await original<typeof import("./agentRunTurnWiring")>();
+  return {
+    ...wiring,
+    adoptTurnAgentRun: adoptRun.mockImplementation(wiring.adoptTurnAgentRun),
+  };
+});
+vi.mock("@/features/timelapse/captureChat", async (original) => {
+  const timelapse =
+    await original<typeof import("@/features/timelapse/captureChat")>();
+  return {
+    ...timelapse,
+    reserveChatMessageAdds: reserveMessages.mockImplementation(
+      timelapse.reserveChatMessageAdds,
+    ),
+  };
+});
 vi.mock("./agentRunNotifyAvailability", () => ({
   AGENT_RUN_NOTIFY_ENABLED: true,
 }));
@@ -85,18 +115,24 @@ const notify = vi.fn<
   (request: AgentRunNotifyRequest) => { status: "recorded" }
 >(() => ({ status: "recorded" }));
 const checkpoint = vi.fn(() => ({ status: "recorded" }));
+let offeredStatus = status;
+let offeredClaim: typeof claimed & { bundle: { batch?: AgentRunResumeBatch } } =
+  claimed;
+const resumeMark = vi.fn();
 vi.doMock("@/lib/tauri", async (original) => ({
   ...(await original<typeof import("@/lib/tauri")>()),
   invoke: async (command: string, args: AgentRunNotifyRequest) => {
     switch (command) {
       case "agent_run_interrupted_status":
-        return status;
+        return offeredStatus;
       case "agent_run_resume":
-        return claimed;
+        return offeredClaim;
       case "agent_run_notify":
         return notify(args);
       case "agent_run_checkpoint":
         return checkpoint();
+      case "chat_message_metadata_record":
+        return resumeMark(args);
       case "db_execute":
         return { rows: [] };
       default:
@@ -105,9 +141,11 @@ vi.doMock("@/lib/tauri", async (original) => ({
   },
 }));
 
-const runWiring = await import("./agentRunTurnWiring");
-const adoptRun = vi.spyOn(runWiring, "adoptTurnAgentRun");
+const runtimeModule = await import("./chatTurnRuntime");
+const createRuntime = vi.spyOn(runtimeModule, "createChatTurnRuntime");
 const { useChatStore } = await import("@/features/chat/chatStore");
+const runtime = createRuntime.mock.results[0]!.value;
+createRuntime.mockRestore();
 const chatApi = await import("@/features/chat/chatApi");
 const { DEFAULT_AI_SETTINGS, useAiSettingsStore } =
   await import("@/features/chat/store");
@@ -125,21 +163,55 @@ const { useAgentRunInterruptionStore } =
   await import("./agentRunInterruptionStore");
 
 afterEach(() => {
-  vi.doUnmock("@/application/chat/agentApprovalAvailability");
-  vi.doUnmock("@/lib/agentApprovalApi");
   vi.restoreAllMocks();
-  vi.doUnmock("@/lib/tauri");
+  vi.clearAllMocks();
 });
 
-it("再開した回の承認が満了すると中断を一度だけ通知して元の行に戻す", async () => {
-  const observeClose = () =>
-    vi.spyOn(adoptRun.mock.results[0]!.value, "closed");
-  let closed: ReturnType<typeof observeClose> | undefined;
-  begin.mockImplementation(async () => {
-    closed = observeClose();
-    return { kind: "timeout" };
-  });
+afterAll(() => {
+  vi.resetModules();
+});
 
+const textBeforeApproval = "再開して設定を確認しました。";
+const timeoutMetadata = JSON.stringify({
+  stopped: true,
+  stop_reason: "approval_timeout",
+});
+
+async function setup(
+  content = textBeforeApproval,
+  batch?: AgentRunResumeBatch,
+) {
+  offeredStatus = batch
+    ? { ...status, resumeKind: "batch_resume", waitingFor: "approval" }
+    : status;
+  offeredClaim = batch
+    ? { ...claimed, bundle: { ...claimed.bundle, batch } }
+    : claimed;
+  const row = batch
+    ? {
+        ...reservedRow,
+        content,
+        metadata: JSON.stringify({
+          ...JSON.parse(timeoutMetadata),
+          tool_calls: savedResumeToolCalls,
+        }),
+      }
+    : reservedRow;
+  const observeRun = () => {
+    const hooks = adoptRun.mock.results[0]!.value;
+    return {
+      closed: vi.spyOn(hooks, "closed"),
+      finalizing: vi.spyOn(hooks, "finalizing"),
+    };
+  };
+  let hooks: ReturnType<typeof observeRun> | undefined;
+  let decide!: (decision: Awaited<ReturnType<typeof begin>>) => void;
+  begin.mockImplementation(() => {
+    hooks = observeRun();
+    return new Promise((resolve) => {
+      decide = resolve;
+    });
+  });
   const session = {
     id: reservedRow.sessionId,
     projectId: "project",
@@ -174,18 +246,43 @@ it("再開した回の承認が満了すると中断を一度だけ通知して�
     activeProjectId: session.projectId,
     activeSceneId: session.nodeId,
     sessions: [session],
-    messages: [{ ...reservedRow }],
+    messages: [{ ...row }],
   });
   vi.spyOn(chatApi, "getSessionForProject").mockResolvedValue(session);
-  vi.spyOn(chatApi, "listMessages").mockResolvedValue([{ ...reservedRow }]);
+  vi.spyOn(chatApi, "listSummaries").mockResolvedValue([]);
+  const rows = new Map([[row.id, row]]);
+  resumeMark.mockImplementation(() => {
+    const metadata = JSON.parse(row.metadata ?? "{}");
+    delete metadata.stop_reason;
+    rows.set(row.id, {
+      ...row,
+      metadata: JSON.stringify({ ...metadata, resuming: true }),
+    });
+    return { updated: 1 };
+  });
+  vi.spyOn(chatApi, "listMessages").mockImplementation(async () => [
+    ...rows.values(),
+  ]);
   const add = vi
     .spyOn(chatApi, "addMessage")
-    .mockRejectedValue(new Error("満了後に保存が呼ばれました"));
+    .mockImplementation(async (sessionId, role, content, extra) => {
+      const row = {
+        id: extra!.id!,
+        createdAt: extra!.createdAt!,
+        sessionId,
+        role,
+        content,
+        model: extra?.model,
+        metadata: extra?.metadata,
+      };
+      rows.set(row.id, row);
+      return row;
+    });
   const send = vi
     .spyOn(chatApi, "sendAgentMessage")
     .mockResolvedValueOnce({
       blocks: [
-        { type: "text", content: "再開して設定を確認しました。" },
+        ...(content ? [{ type: "text" as const, content }] : []),
         {
           type: "tool_use",
           name: "update_codex_entry",
@@ -197,40 +294,246 @@ it("再開した回の承認が満了すると中断を一度だけ通知して�
     })
     .mockResolvedValue({ blocks: [], stopReason: "end_turn" });
 
+  await useAgentRunInterruptionStore.getState().refresh();
   const selection = await vi.waitFor(() => {
     const state = useAgentRunInterruptionStore.getState();
     const selection = state.selection;
     if (!selection) throw new Error("再開対象が選ばれていません");
-    expect(state.byConversation.get(selection.key)).toEqual(status);
+    expect(state.byConversation.get(selection.key)).toEqual(offeredStatus);
     return selection;
   });
   const task = useAgentRunInterruptionStore
     .getState()
-    .resume(selection, status);
-  await task;
-  await vi.dynamicImportSettled();
+    .resume(selection, offeredStatus);
+  await vi.waitFor(() => expect(begin).toHaveBeenCalledOnce());
   expect(adoptRun).toHaveBeenCalledOnce();
-  expect(send).toHaveBeenCalledOnce();
-  expect(begin).toHaveBeenCalledOnce();
-  const [, , audit] = send.mock.calls[0]!;
+  if (batch) expect(send).not.toHaveBeenCalled();
+  else expect(send).toHaveBeenCalledOnce();
+  const audit = send.mock.calls[0]?.[2];
   const [, signal] = begin.mock.calls[0]!;
   expect(begin).toHaveBeenCalledExactlyOnceWith(
-    { executionId: audit?.executionId, toolCallId: "tool" },
+    {
+      executionId: batch?.turns.at(-1)?.executionId ?? audit?.executionId,
+      toolCallId: "tool",
+    },
     signal,
   );
-  expect(signal.aborted).toBe(true);
-  expect(closed).toHaveBeenCalledExactlyOnceWith("abandoned");
+  return {
+    task,
+    decide,
+    add,
+    signal,
+    runtime,
+    useChatStore,
+    reserveMessages,
+    rows,
+    ...hooks!,
+  };
+}
+
+it("最後の executionId で承認を待ち、再満了時に本文と道具の記録を残す", async () => {
+  const batch = seedResumeToolCalls(agentResumeBatch());
+  batch.turns.push({
+    ...batch.turns[0]!,
+    executionId: "last-saved-execution",
+    results: [],
+    toolUses: [
+      { name: "list_chapters", id: "new-tool", input: {} },
+      {
+        name: "update_codex_entry",
+        id: "tool",
+        input: { id: "entry", summary: "新しい人物設定" },
+      },
+    ],
+  });
+  executeTool.mockResolvedValueOnce({
+    name: "list_chapters",
+    toolCallId: "new-tool",
+    content: null,
+    summary: "今回の結果",
+    tokensUsed: 1,
+  });
+  const run = await setup(textBeforeApproval, batch);
+  expect(run.add).not.toHaveBeenCalled();
+  const tool_calls = [
+    ...savedResumeToolCalls.map((record, index) => ({
+      ...record,
+      resultSummary: `固定結果 ${index}`,
+    })),
+    {
+      name: "list_chapters",
+      params: {},
+      resultSummary: "今回の結果",
+      tokensUsed: 1,
+    },
+  ];
+  expect(
+    JSON.parse(
+      run.useChatStore
+        .getState()
+        .messages.find(({ id }) => id === assistant.id)!.metadata!,
+    ),
+  ).toEqual({ tool_calls });
+  run.decide({ kind: "timeout" });
+  await run.task;
+  expectAbandoned(run, 1);
+  expect(executeTool).toHaveBeenCalledWith(
+    "list_chapters",
+    "new-tool",
+    {},
+    undefined,
+    expect.anything(),
+  );
+  expect(resumeMark).toHaveBeenCalledExactlyOnceWith({
+    payload: {
+      messageId: assistant.id,
+      sessionId: "session",
+      projectId: "project",
+      expectedWorkspacePath: "/workspace",
+      kind: "beginResume",
+    },
+  });
+  expect(run.add).toHaveBeenCalledExactlyOnceWith(
+    "session",
+    "assistant",
+    textBeforeApproval,
+    expect.objectContaining({
+      ...assistant,
+      replaceReservedAssistant: true,
+      replacePartialAssistant: true,
+    }),
+  );
+  expect(run.rows.get(assistant.id)).toMatchObject({
+    content: textBeforeApproval,
+  });
+  expect(JSON.parse(run.rows.get(assistant.id)!.metadata!)).toEqual({
+    ...JSON.parse(timeoutMetadata),
+    tool_calls,
+  });
+});
+
+function expectAbandoned(
+  hooks: Awaited<ReturnType<typeof setup>>,
+  completedTools = 0,
+) {
+  expect(hooks.signal.aborted).toBe(true);
+  expect(hooks.closed).toHaveBeenCalledExactlyOnceWith("abandoned");
+  expect(hooks.finalizing).not.toHaveBeenCalled();
   expect(
     notify.mock.calls.map(([request]) =>
       "word" in request ? [request.event, request.word] : [request.event],
     ),
   ).toEqual([["resume_ack"], ["closed", "abandoned"]]);
   expect(checkpoint).not.toHaveBeenCalled();
-  expect(executeTool).not.toHaveBeenCalled();
-  // 再開中に受け取った本文の保存は別の仕事で変わる。
-  expect(add).not.toHaveBeenCalled();
-  expect(useChatStore.getState()).toMatchObject({
-    messages: [reservedRow],
-    isStreaming: false,
+  expect(executeTool).toHaveBeenCalledTimes(completedTools);
+  expect(hooks.useChatStore.getState().isStreaming).toBe(false);
+}
+
+it.each([
+  { label: "本文なし", content: "" },
+  { label: "本文あり", content: textBeforeApproval },
+])(
+  "再開した回は$labelで承認が満了しても理由を保存してから閉じる",
+  async ({ content }) => {
+    const run = await setup(content);
+    const { useChatStore } = run;
+    run.decide({ kind: "timeout" });
+    await run.task;
+    await vi.dynamicImportSettled();
+    expectAbandoned(run);
+    // 再読込でも理由を表示するため、空の予約行も確定する。
+    expect(run.add).toHaveBeenCalledExactlyOnceWith(
+      reservedRow.sessionId,
+      "assistant",
+      content,
+      expect.objectContaining({
+        ...assistant,
+        metadata: timeoutMetadata,
+        replaceReservedAssistant: true,
+        requireReservedAssistantCreatedAt: true,
+      }),
+    );
+    expect(run.add).toHaveBeenCalledBefore(run.closed);
+    expect(run.reserveMessages).toHaveBeenCalledExactlyOnceWith([
+      expect.objectContaining({ messageId: assistant.id, text: content }),
+    ]);
+    const saved = { ...reservedRow, content, metadata: timeoutMetadata };
+    expect(useChatStore.getState().messages).toContainEqual(
+      expect.objectContaining(saved),
+    );
+    await useChatStore.getState().selectSession(reservedRow.sessionId);
+    const reloaded = useChatStore
+      .getState()
+      .messages.find(({ id }) => id === assistant.id);
+    expect(reloaded).toMatchObject(saved);
+    expect(isBlankAssistantRow(reloaded!)).toBe(false);
+  },
+);
+
+it("再開した回の承認満了と同時に会話の権限が失われると保存しない", async () => {
+  const run = await setup();
+  const { useChatStore, runtime } = run;
+  const { coordinator } = runtime;
+  const abort = coordinator.abort.bind(coordinator);
+  vi.spyOn(coordinator, "abort").mockImplementation((control, reason) => {
+    const aborted = abort(control, reason);
+    if (reason === "approval_timeout") {
+      useChatStore.setState({ activeSessionId: "next", messages: [] });
+    }
+    return aborted;
   });
+  run.decide({ kind: "timeout" });
+  await run.task;
+  expect(coordinator.abort).toHaveBeenCalledWith(
+    expect.anything(),
+    "approval_timeout",
+  );
+  expectAbandoned(run);
+  expect(run.add).not.toHaveBeenCalled();
+  expect(useChatStore.getState().messages).toEqual([]);
 });
+
+it("再開した回を作者が止めたときは承認満了の理由を付けない", async () => {
+  const run = await setup();
+  run.useChatStore.getState().stopGeneration();
+  run.decide({ kind: "aborted" });
+  await run.task;
+  expect(run.closed).not.toHaveBeenCalled();
+  expect(run.finalizing).toHaveBeenCalledExactlyOnceWith("author_stop");
+  const index = run.add.mock.calls.findIndex(
+    ([, role]) => role === "assistant",
+  );
+  const metadata = JSON.parse(run.add.mock.calls[index]![3]!.metadata!);
+  expect(metadata).toMatchObject({ stopped: true });
+  expect(metadata).not.toHaveProperty("stop_reason");
+  expect(executeTool).not.toHaveBeenCalled();
+});
+
+it("再開した回の満了を保存できなくても一度だけ閉じ、再試行で同じ行を保存する", async () => {
+  const run = await setup();
+  const { runtime } = run;
+  run.add.mockRejectedValueOnce(new Error("保存失敗"));
+  try {
+    run.decide({ kind: "timeout" });
+    await expect(run.task).rejects.toMatchObject({
+      name: "ChatTurnPersistenceError",
+      message: "保存失敗",
+    });
+    expectAbandoned(run);
+    expect(run.add).toHaveBeenCalledBefore(run.closed);
+    expect(runtime.hasPendingCompletedTurnPersistence()).toBe(true);
+    await runtime.retryPendingCompletedTurns();
+    expect(run.add.mock.calls).toHaveLength(2);
+    expect(run.add.mock.calls[1]).toEqual(run.add.mock.calls[0]);
+    expectAbandoned(run);
+    expect(runtime.hasPendingCompletedTurnPersistence()).toBe(false);
+  } finally {
+    runtime.discardPendingCompletedTurns();
+  }
+});
+
+// ツール実行部は起動時に読まないので、再開の module を最初に読む時間（試験の待ちの 1 秒を
+// 超えうる）を、試験の前に済ませる。
+beforeAll(async () => {
+  await import("./chatAgentResumeStoreActions");
+}, 120_000);

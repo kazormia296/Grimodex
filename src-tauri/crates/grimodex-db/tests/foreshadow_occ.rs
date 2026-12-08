@@ -8,6 +8,7 @@ use grimodex_db::{
     },
     foreshadow::{self, ForeshadowDeletePayload, RendererWriteContext},
     narrative_extraction::change_feed::NarrativeChangeOrigin,
+    scene_body::{save_scene_body_bundle, SaveSceneBodyBundlePayload},
     Database,
 };
 use serde_json::{json, Value};
@@ -232,6 +233,75 @@ fn manual_delete_restores_full_aggregate_and_advances_generation_each_cycle() {
         .to_string()
         .contains("FORESHADOW_VERSION_MISMATCH"));
     assert_full_aggregate(&db, 2, "Original");
+}
+
+#[test]
+fn scene_body_saves_with_deleted_marks_and_resumes_anchor_writes_after_undo() {
+    let db = test_db();
+    let receipt = foreshadow::delete(&db, delete_payload("f1", "p1", 0, "delete-f1"))
+        .expect("delete aggregate");
+    let mut content = json!({
+        "type": "doc", "content": [{ "type": "paragraph", "content": [
+            { "type": "text", "text": "x" },
+            { "type": "text", "text": "abc", "marks": [
+                { "type": "foreshadowSetup", "attrs": { "setupId": "su1", "foreshadowId": "f1" } },
+                { "type": "foreshadowPayoff", "attrs": { "foreshadowId": "f1" } }
+            ] }
+        ] }]
+    });
+    let mut input: SaveSceneBodyBundlePayload = serde_json::from_value(json!({
+        "projectId": "p1", "sceneId": "s1", "requestId": "save-while-deleted",
+        "eventUid": "save-while-deleted", "sessionId": "manual-session", "origin": "human",
+        "baseVersion": 0, "updatedAt": "2026-11-22T00:00:00.000Z",
+        "contentJson": content.to_string(), "charCount": 4, "docContentSize": 6,
+        "unplacedBeatsDoc": "[]", "includeSidecars": true, "authorshipSpans": [],
+        "foreshadowSetups": [{ "id": "su1", "foreshadowId": "f1", "fromPos": 2, "toPos": 5 }],
+        "foreshadowPayoffs": [{ "foreshadowId": "f1", "baseVersion": null, "fromPos": 2, "toPos": 5 }],
+        "foreshadowBaseVersions": { "f1": 0 }, "annotationAnchors": [],
+        "beatMentions": [], "beatPovOverrides": []
+    }))
+    .expect("decode legacy anchors with a cached root version");
+
+    let saved = save_scene_body_bundle(&db, input.clone()).expect("save while deleted");
+    assert_eq!(saved.content_version, 1);
+    assert!(saved.foreshadow_rows.is_empty());
+    assert_eq!(root_version(&db), None);
+    let stored = db
+        .execute("SELECT content FROM tree_nodes WHERE id = 's1'", &[], "get")
+        .expect("load saved body");
+    assert_eq!(stored[0]["content"], input.content_json);
+
+    let journal_id = receipt["undoJournalId"]
+        .as_str()
+        .expect("delete journal id");
+    apply_journal(&db, journal_id, "undo").expect("undo delete");
+    let restored_version = root_version(&db).expect("restored root");
+
+    let replay = save_scene_body_bundle(&db, input.clone()).expect("replay pre-undo request");
+    assert_eq!(replay.db_transaction_count, 0);
+    assert_eq!(replay.content_version, saved.content_version);
+    assert!(replay.foreshadow_rows.is_empty());
+
+    input.request_id = "save-after-undo".into();
+    input.event_uid = input.request_id.clone();
+    input.updated_at = "2026-11-22T00:00:00.001Z".into();
+    input.base_version = Some(saved.content_version);
+    input.foreshadow_setups[0].base_version = Some(restored_version);
+    input.foreshadow_payoffs[0].base_version = Some(restored_version);
+    input
+        .foreshadow_base_versions
+        .insert("f1".into(), restored_version);
+    for index in 0..2 {
+        content["content"][0]["content"][1]["marks"][index]["attrs"]["baseVersion"] =
+            json!(restored_version);
+    }
+    input.content_json = content.to_string();
+    let saved = save_scene_body_bundle(&db, input).expect("save after undo");
+    assert_eq!(saved.content_version, 2);
+    assert_eq!(saved.foreshadow_rows.len(), 1);
+    assert_eq!(saved.foreshadow_rows[0]["id"], "f1");
+    assert_eq!(saved.foreshadow_rows[0]["payoff_scene_id"], "s1");
+    assert_eq!(root_version(&db), Some(restored_version + 1));
 }
 
 #[test]

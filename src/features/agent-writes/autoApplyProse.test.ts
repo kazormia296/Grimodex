@@ -14,7 +14,6 @@ const h = vi.hoisted(() => ({
     sceneContent: "" as string,
     sceneVersion: 0 as number,
     treeNodes: [] as Array<{ id: string; sourceUri?: string }>,
-    liveSubscribers: [] as string[],
     fileBacked: false,
   },
   loadSceneFull: vi.fn(async () => ({
@@ -27,15 +26,20 @@ const h = vi.hoisted(() => ({
   persistSceneBody: vi.fn(
     async (
       _id: string,
-      _doc: ProseMirrorNode,
+      doc: ProseMirrorNode,
       _options?: {
         origin?: "human" | "ai-apply";
         timelapseSteps?: readonly unknown[];
       },
-    ) => ({ contentVersion: 1 }),
+    ) => ({
+      contentVersion: 1,
+      contentJson: JSON.stringify(doc.toJSON()),
+      foreshadowRows: [] as { id: string; version: number }[],
+    }),
   ),
   agentAcceptProseStage: vi.fn(async () => ({})),
-  setLiveContent: vi.fn(),
+  toastError: vi.fn(),
+  toastSuccess: vi.fn(),
 }));
 
 vi.mock("@/features/tree/api", () => ({
@@ -53,20 +57,16 @@ vi.mock("@/features/agent-writes/prose", () => ({
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => ({ nodes: h.state.treeNodes }) },
 }));
-vi.mock("@/features/editor/sceneContentStore", () => ({
-  useSceneContentStore: {
-    getState: () => ({ setLiveContent: h.setLiveContent }),
-  },
-  hasLiveContentSubscriber: (document: string | { kind: string; id: string }) =>
-    h.state.liveSubscribers.includes(
-      typeof document === "string" ? document : document.id,
-    ),
+vi.mock("sonner", () => ({
+  toast: { error: h.toastError, success: h.toastSuccess },
 }));
 vi.mock("@/features/external-mount/externalRootStore", () => ({
   isFileBackedNode: () => h.state.fileBacked,
 }));
 import { autoApplyProseProposal } from "@/features/agent-writes/autoApplyProse";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
+import { IpcInvokeError } from "@/lib/tauri";
 
 const HELLO_DOC = JSON.stringify({
   type: "doc",
@@ -121,7 +121,6 @@ beforeEach(() => {
   h.state.sceneContent = HELLO_DOC;
   h.state.sceneVersion = 0;
   h.state.treeNodes = [{ id: "scene-1", sourceUri: undefined }];
-  h.state.liveSubscribers = [];
   h.state.fileBacked = false;
   useExternalWriteStore.getState().clear();
 });
@@ -169,32 +168,72 @@ describe("autoApplyProseProposal — append", () => {
 
   it("finalizes the staging row BEFORE writing the body (dedup ordering)", async () => {
     const order: string[] = [];
-    h.agentAcceptProseStage.mockImplementation(async () => {
+    h.agentAcceptProseStage.mockImplementationOnce(async () => {
       order.push("accept");
       return {};
     });
-    h.persistSceneBody.mockImplementation(async () => {
+    const persist = h.persistSceneBody.getMockImplementation()!;
+    h.persistSceneBody.mockImplementationOnce(async (...args) => {
       order.push("persist");
-      return { contentVersion: 1 };
+      return persist(...args);
     });
     await autoApplyProseProposal(proposal());
     expect(order).toEqual(["accept", "persist"]);
   });
 
-  it("resyncs only when a live editor subscribes (tab pane or linear block)", async () => {
-    await autoApplyProseProposal(proposal());
-    expect(h.setLiveContent).not.toHaveBeenCalled();
-
-    // タブ/リニアを問わず「購読している live editor がいる」ことが条件。
-    h.state.liveSubscribers = ["scene-1"];
-    await autoApplyProseProposal(proposal());
-    expect(h.setLiveContent).toHaveBeenCalledTimes(1);
-    expect(h.setLiveContent.mock.calls[0][0]).toEqual({
-      kind: "tree",
-      id: "scene-1",
-      storage: "database",
+  it("hands off the committed body, versions, and sidecars together", async () => {
+    const receive = vi.fn();
+    const unsubscribe = onSceneVersionHandoff("scene-1", receive);
+    const foreshadowRows = [{ id: "clue", version: 6 }];
+    h.persistSceneBody.mockResolvedValueOnce({
+      contentVersion: 4,
+      contentJson: HELLO_DOC,
+      foreshadowRows,
     });
+    try {
+      await expect(autoApplyProseProposal(proposal())).resolves.toEqual({
+        applied: true,
+      });
+      expect(receive).toHaveBeenCalledExactlyOnceWith({
+        from: 0,
+        to: 4,
+        contentJson: HELLO_DOC,
+        unplacedBeatsDoc: "[]",
+        foreshadowRows,
+      });
+    } finally {
+      unsubscribe();
+    }
   });
+
+  it.each(["failed", "unknown"] as const)(
+    "does not announce a body or success when the write outcome is %s",
+    async (outcome) => {
+      const receive = vi.fn();
+      const unsubscribe = onSceneVersionHandoff("scene-1", receive);
+      const error = new IpcInvokeError("save_scene_body_bundle", {
+        code: "UNKNOWN",
+        message: "scene content conflict",
+        retryable: false,
+        outcome,
+      });
+      h.persistSceneBody.mockRejectedValue(error);
+      try {
+        await expect(autoApplyProseProposal(proposal())).rejects.toBe(error);
+        expect(h.agentAcceptProseStage).toHaveBeenCalledTimes(1);
+        expect(h.persistSceneBody).toHaveBeenCalledTimes(
+          outcome === "failed" ? 3 : 1,
+        );
+        expect(receive).not.toHaveBeenCalled();
+        expect(h.toastSuccess).not.toHaveBeenCalled();
+        // 失敗の知らせは足していない（呼び手が記録に残す。直しの前と同じ）。
+        expect(h.toastError).not.toHaveBeenCalled();
+      } finally {
+        h.persistSceneBody.mockReset();
+        unsubscribe();
+      }
+    },
+  );
 });
 
 describe("autoApplyProseProposal — authority", () => {
@@ -491,22 +530,7 @@ describe("autoApplyProseProposal — open editor (dirty ゲート付き flush �
   // saveScene() の外部 flush は dirty ゲート付き (editorSaveRegistry の
   // dirtyGatedSaveHandler)。externalWriteFeed の既存ポリシー
   // 「dirty なら conflict / clean なら自動反映」と揃える。
-  it("clean な open editor: flush は no-op → version 不変 → 自動適用 + live resync", async () => {
-    h.state.liveSubscribers = ["scene-1"];
-    h.state.sceneVersion = 2;
-    const result = await autoApplyProseProposal(proposal({ baseVersion: 2 }));
-    expect(result.applied).toBe(true);
-    expect(h.persistSceneBody).toHaveBeenCalledTimes(1);
-    expect(h.setLiveContent).toHaveBeenCalledTimes(1);
-    expect(h.setLiveContent.mock.calls[0][0]).toEqual({
-      kind: "tree",
-      id: "scene-1",
-      storage: "database",
-    });
-  });
-
   it("dirty な open editor: flush が保存 + bump → stale ブロック → 手動レビューへ", async () => {
-    h.state.liveSubscribers = ["scene-1"];
     h.state.sceneVersion = 2;
     h.saveScene.mockImplementationOnce(async () => {
       // dirty flush = 実保存 → saveSceneContent が version を bump する
@@ -517,7 +541,7 @@ describe("autoApplyProseProposal — open editor (dirty ゲート付き flush �
       const result = await autoApplyProseProposal(proposal({ baseVersion: 2 }));
       expect(result).toEqual({ applied: false, reason: "stale-base-version" });
       expect(h.persistSceneBody).not.toHaveBeenCalled();
-      expect(h.setLiveContent).not.toHaveBeenCalled();
+      expect(h.agentAcceptProseStage).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
     }

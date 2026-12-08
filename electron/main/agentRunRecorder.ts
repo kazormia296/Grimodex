@@ -15,6 +15,10 @@ import {
 } from "../shared/agentRunTypes.js";
 import type { CommandArgs, NapiBackendLike } from "../shared/ipcContract.js";
 import {
+  buildAgentRunAdoptBatch,
+  type AgentRunAdoptLedger,
+} from "./agentRunAdoptBatch.js";
+import {
   releaseApprovalWaits,
   type AgentRunApprovalWaits,
 } from "./agentRunApprovalWaits.js";
@@ -106,6 +110,7 @@ interface InterruptedRunScope {
     checkpoint: NonNullable<TrackedRun["checkpoint"]>,
     claimAt: number,
     endpoint: ResumeEndpoint,
+    ledger?: AgentRunAdoptLedger,
   ): void;
   close(
     input: { runId: string; version: number } & (
@@ -1431,7 +1436,7 @@ export function createAgentRunRecorder({
             ? "replay"
             : "conflict";
         },
-        adoptResume(input, fingerprint, checkpoint, claimAt, endpoint) {
+        adoptResume(input, fingerprint, checkpoint, claimAt, endpoint, ledger) {
           assertAdmission(scope);
           const {
             runId,
@@ -1470,7 +1475,12 @@ export function createAgentRunRecorder({
               userMessageId: user.id,
               assistantMessageId: assistant.id,
             },
-            checkpoint,
+            checkpoint: ledger
+              ? {
+                  ...checkpoint,
+                  batch: buildAgentRunAdoptBatch(checkpoint.value, ledger),
+                }
+              : checkpoint,
             issuedProvenance: new Map(),
             dirty: false,
             pendingTransitions: 0,

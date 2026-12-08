@@ -23,9 +23,10 @@
 mod test_support;
 
 use grimodex_db::chat_typed_writes::{
-    clear_project_history, delete_messages, delete_session, record_message_metadata, refusal_of,
-    rename_session, ChatWriteRefusal, ClearProjectHistoryRequest, DeleteMessagesRequest,
-    DeleteSessionRequest, RecordMessageMetadataRequest, RenameSessionRequest,
+    clear_project_history, delete_messages, delete_session, record_message_metadata,
+    record_resume_mark, refusal_of, rename_session, ChatWriteRefusal, ClearProjectHistoryRequest,
+    DeleteMessagesRequest, DeleteSessionRequest, RecordMessageMetadataRequest,
+    RenameSessionRequest, ResumeMark, ResumeMarkRequest,
 };
 use grimodex_db::Database;
 use rusqlite::params;
@@ -160,7 +161,9 @@ fn dump(db: &Database) -> Vec<String> {
         "SELECT id, source_chat_message_id FROM codex_entries ORDER BY id",
         "SELECT id, source_chat_message_id FROM map_stickies ORDER BY id",
         "SELECT id, session_id, terminal_json FROM nir1_generation_attempts ORDER BY id",
-        "SELECT entity_id, op_type, payload FROM change_events ORDER BY sequence",
+        // The typed deletions add one source-unlink record that the generic SQL
+        // never wrote; it is counted on its own.
+        "SELECT entity_id, op_type, payload FROM change_events WHERE op_type <> 'chat.source-unlink' ORDER BY sequence",
         "SELECT id, session_id, summary FROM chat_summaries ORDER BY id",
         "SELECT summary_id, message_id FROM chat_summary_messages ORDER BY summary_id, message_id",
         "SELECT message_id, session_id, project_id FROM chat_message_chunks ORDER BY message_id",
@@ -329,7 +332,17 @@ fn session_delete_and_clear_cascade_and_keep_attempts_and_feed() {
         count(&db, "SELECT count(*) FROM nir1_generation_attempts"),
         1
     );
-    assert_eq!(count(&db, "SELECT count(*) FROM change_events"), 1);
+    // One record for the rows that lost their chat source (CW condition 8),
+    // holding the ids of those rows only.
+    assert_eq!(count(&db, "SELECT count(*) FROM change_events"), 2);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT payload FROM change_events WHERE op_type = 'chat.source-unlink'"
+        )
+        .as_deref(),
+        Some(r#"{"codexEntryIds":["codex-1"],"snippetIds":["snippet-1"]}"#)
+    );
 
     let cleared = clear_project_history(
         &db,
@@ -358,6 +371,8 @@ fn session_delete_and_clear_cascade_and_keep_attempts_and_feed() {
         count(&db, "SELECT count(*) FROM chat_messages WHERE id = 'm5'"),
         1
     );
+    // Nothing linked is left, so clearing the history records nothing more.
+    assert_eq!(count(&db, "SELECT count(*) FROM change_events"), 2);
 }
 
 #[test]
@@ -722,6 +737,8 @@ fn metadata_record_rejects_other_keys_without_writing() {
         json!({ "thinking_blocks": [] }),
         json!({ "insertedToEditor": true, "role": "assistant" }),
         json!({ "keep": false }),
+        json!({ "stop_reason": "approval_timeout" }),
+        json!({ "insertedToEditor": true, "resuming": true }),
     ] {
         assert_refused(
             record_message_metadata(
@@ -758,6 +775,239 @@ fn metadata_record_rejects_other_keys_without_writing() {
     assert_eq!(
         scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm4'").as_deref(),
         Some("[1]")
+    );
+}
+
+fn resume_mark(kind: ResumeMark) -> ResumeMarkRequest {
+    ResumeMarkRequest {
+        kind,
+        project_id: "p1".into(),
+        session_id: "s1".into(),
+        message_id: "m2".into(),
+    }
+}
+
+fn set_resume_metadata(db: &Database, metadata: Option<&str>) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE chat_messages SET metadata = ?1 WHERE id = 'm2'",
+            [metadata],
+        )?;
+        Ok(())
+    })
+    .expect("seed resume metadata");
+}
+
+#[test]
+fn resume_marks_change_only_metadata_and_refuse_replays() {
+    let db = fixture();
+    let before = dump(&db);
+    set_resume_metadata(
+        &db,
+        Some(
+            r#"{"thinking_blocks":[{"type":"thinking","text":"t"}],"other":{"b":2,"a":1},"stop_reason":"approval_timeout"}"#,
+        ),
+    );
+    for (kind, expected) in [
+        (
+            ResumeMark::BeginResume,
+            r#"{"thinking_blocks":[{"type":"thinking","text":"t"}],"other":{"b":2,"a":1},"resuming":true}"#,
+        ),
+        (ResumeMark::ClearResuming, THINKING_METADATA),
+    ] {
+        assert_eq!(
+            record_resume_mark(&db, resume_mark(kind)).unwrap().updated,
+            1
+        );
+        assert_eq!(
+            scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").as_deref(),
+            Some(expected)
+        );
+        let current = dump(&db);
+        assert_refused(
+            record_resume_mark(&db, resume_mark(kind)),
+            ChatWriteRefusal::NotApplicable,
+        );
+        assert_eq!(dump(&db), current);
+    }
+    assert_eq!(dump(&db), before);
+    set_resume_metadata(&db, Some(r#"{"resuming":1,"stopped":true}"#));
+    assert_eq!(
+        record_resume_mark(&db, resume_mark(ResumeMark::ClearResuming))
+            .unwrap()
+            .updated,
+        1
+    );
+    assert_eq!(
+        scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some(r#"{"stopped":true}"#)
+    );
+}
+
+#[test]
+fn resume_marks_reject_wrong_scope_and_unrecognized_metadata() {
+    let db = fixture();
+    let timeout = r#"{"stopped":true,"stop_reason":"approval_timeout"}"#;
+    set_resume_metadata(&db, Some(timeout));
+    for kind in [ResumeMark::BeginResume, ResumeMark::ClearResuming] {
+        for (project, session, message) in [
+            ("p2", "s1", "m2"),
+            ("p1", "s2", "m2"),
+            ("p1", "s1", "m1"),
+            ("p1", "s1", "m3"),
+            ("p1", "s1", "missing"),
+        ] {
+            let before = dump(&db);
+            let request = ResumeMarkRequest {
+                kind,
+                project_id: project.into(),
+                session_id: session.into(),
+                message_id: message.into(),
+            };
+            assert_refused(
+                record_resume_mark(&db, request),
+                ChatWriteRefusal::ScopeMismatch,
+            );
+            assert_eq!(dump(&db), before);
+        }
+    }
+    for (metadata, kind, reason) in [
+        (
+            None,
+            ResumeMark::BeginResume,
+            ChatWriteRefusal::NotApplicable,
+        ),
+        (
+            Some("{}"),
+            ResumeMark::BeginResume,
+            ChatWriteRefusal::NotApplicable,
+        ),
+        (
+            Some(r#"{"stop_reason":"cancelled"}"#),
+            ResumeMark::BeginResume,
+            ChatWriteRefusal::NotApplicable,
+        ),
+        (
+            Some(r#"{"stop_reason":"approval_timeout","resuming":true}"#),
+            ResumeMark::BeginResume,
+            ChatWriteRefusal::NotApplicable,
+        ),
+        (
+            Some(r#"{"resuming":"true"}"#),
+            ResumeMark::ClearResuming,
+            ChatWriteRefusal::NotApplicable,
+        ),
+        (
+            Some(r#"{"resuming":"1"}"#),
+            ResumeMark::ClearResuming,
+            ChatWriteRefusal::NotApplicable,
+        ),
+        (
+            Some("{"),
+            ResumeMark::BeginResume,
+            ChatWriteRefusal::MetadataUnreadable,
+        ),
+        (
+            Some("{\"resuming\":true}\0garbage"),
+            ResumeMark::ClearResuming,
+            ChatWriteRefusal::MetadataUnreadable,
+        ),
+        (
+            Some("[1]"),
+            ResumeMark::ClearResuming,
+            ChatWriteRefusal::MetadataUnreadable,
+        ),
+        (
+            Some("null"),
+            ResumeMark::BeginResume,
+            ChatWriteRefusal::MetadataUnreadable,
+        ),
+        (
+            Some(r#"{"stop_reason":"approval_timeout","stop_reason":"cancelled"}"#),
+            ResumeMark::BeginResume,
+            ChatWriteRefusal::MetadataUnreadable,
+        ),
+        (
+            Some(r#"{"resuming":true,"other":[{"a":1,"\u0061":2}]}"#),
+            ResumeMark::ClearResuming,
+            ChatWriteRefusal::MetadataUnreadable,
+        ),
+        (
+            Some(r#"{"resuming":true,"resuming\u0000other":3}"#),
+            ResumeMark::ClearResuming,
+            ChatWriteRefusal::MetadataUnreadable,
+        ),
+    ] {
+        set_resume_metadata(&db, metadata);
+        assert_refused(record_resume_mark(&db, resume_mark(kind)), reason);
+        assert_eq!(
+            scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").as_deref(),
+            metadata
+        );
+    }
+}
+
+#[test]
+fn concurrent_resume_transitions_commit_once() {
+    let db = fixture();
+    set_resume_metadata(
+        &db,
+        Some(r#"{"stopped":true,"stop_reason":"approval_timeout"}"#),
+    );
+    for kind in [ResumeMark::BeginResume, ResumeMark::ClearResuming] {
+        let barrier = std::sync::Barrier::new(2);
+        let attempt = || {
+            barrier.wait();
+            record_resume_mark(&db, resume_mark(kind))
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(attempt);
+            let second = attempt();
+            (first.join().unwrap(), second)
+        });
+        match (first, second) {
+            (Ok(updated), Err(error)) | (Err(error), Ok(updated)) => {
+                assert_eq!(updated.updated, 1);
+                assert_eq!(refusal_of(&error), Some(ChatWriteRefusal::NotApplicable));
+            }
+            other => panic!("one transition may commit: {other:?}"),
+        }
+    }
+    assert_eq!(
+        scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some(r#"{"stopped":true}"#)
+    );
+}
+
+#[test]
+fn mastra_save_replaces_the_resume_mark_on_the_same_row() {
+    use grimodex_db::mastra_memory::{message_write, MessageWriteCommand};
+
+    let db = fixture();
+    set_resume_metadata(&db, Some(r#"{"stop_reason":"approval_timeout"}"#));
+    let sdk_save: MessageWriteCommand = serde_json::from_value(json!({
+        "operation": "save",
+        "messages": [{
+            "id": "m2", "threadId": "s1", "role": "assistant",
+            "createdAt": "2026-01-01T00:00:02.000Z",
+            "content": {"format": 2, "parts": [{"type": "text", "text": "finished"}], "metadata": {"finalized": true}}
+        }]
+    })).unwrap();
+    record_resume_mark(&db, resume_mark(ResumeMark::BeginResume)).unwrap();
+    message_write(&db, sdk_save).unwrap();
+    for kind in [ResumeMark::BeginResume, ResumeMark::ClearResuming] {
+        assert_refused(
+            record_resume_mark(&db, resume_mark(kind)),
+            ChatWriteRefusal::NotApplicable,
+        );
+    }
+    assert_eq!(
+        scalar(&db, "SELECT metadata FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some(r#"{"finalized":true}"#)
+    );
+    assert_eq!(
+        scalar(&db, "SELECT content FROM chat_messages WHERE id = 'm2'").as_deref(),
+        Some("finished")
     );
 }
 
@@ -985,6 +1235,13 @@ fn typed_writers_match_the_current_generic_sql_results() {
         generic(&current);
         typed(&next);
         assert_eq!(dump(&next), dump(&current), "{name}");
+        let unlinks = "SELECT count(*) FROM change_events WHERE op_type = 'chat.source-unlink'";
+        let deletion = matches!(
+            name,
+            "deleteMessage" | "deleteSession" | "clearProjectChatHistory"
+        );
+        assert_eq!(count(&next, unlinks), i64::from(deletion), "{name}");
+        assert_eq!(count(&current, unlinks), 0, "{name}");
     }
 }
 

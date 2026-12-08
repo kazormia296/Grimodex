@@ -12,6 +12,7 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
+import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { usePhaseStore } from "../phaseStore";
 import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -337,19 +338,26 @@ export function DetailsTab({
   useEffect(() => {
     if (!activePhaseDocumentKey || !activePhaseId) return;
     const instanceId = phaseEditorInstanceIdRef.current;
-    const handlePeerSave = (binding: LoadedEditorBinding) => {
+    const handlePeerSave = (
+      binding: LoadedEditorBinding,
+      _persistedContent?: object,
+      _context?: unknown,
+      _bodylessFrom?: number,
+      comparedVersion?: number,
+    ) => {
       if (
         binding.kind === "codex" &&
         binding.id === entry.id &&
         binding.phaseId === activePhaseId
       ) {
-        phaseVersionsRef.current.set(
-          activePhaseId,
-          Math.max(
-            phaseVersionsRef.current.get(activePhaseId) ?? 0,
-            binding.loadedVersion,
-          ),
-        );
+        // 相手が照合した版が自分の版の時だけ取り込む。違えば間に別の書込みがあり、
+        // この欄はその中身を持っていない。
+        if (
+          comparedVersion !== undefined &&
+          phaseVersionsRef.current.get(activePhaseId) === comparedVersion
+        ) {
+          phaseVersionsRef.current.set(activePhaseId, binding.loadedVersion);
+        }
         clearPhaseDirtyIfSettled(activePhaseId);
       }
     };
@@ -406,7 +414,9 @@ export function DetailsTab({
               { cause: failureCause },
             );
           }
-          phaseVersionsRef.current.set(phaseId, updated.version ?? 0);
+          // 読み直した版は間の外の書込みを含みうる。この書込みが作った版を持つ。
+          const written = writtenVersionOf(updated);
+          phaseVersionsRef.current.set(phaseId, written);
           const documentKey: DocumentKey = {
             kind: "codex",
             id: updated.entryId,
@@ -419,11 +429,12 @@ export function DetailsTab({
               kind: "codex",
               id: updated.entryId,
               phaseId,
-              loadedVersion: updated.version ?? 0,
+              loadedVersion: written,
             },
             undefined,
             undefined,
             data.contentOverride === undefined ? baseVersion : undefined,
+            baseVersion,
           );
           return updated;
         })
@@ -461,9 +472,10 @@ export function DetailsTab({
         activePhaseEditState?.summary ??
         "",
     );
-    // intentional: sync only when phase identity changes, not on value update
+    // intentional: sync only when phase identity changes, not on value update.
+    // activePhaseId はプレビューの開閉でも変わる。版を取り直す時に表示も差し替える。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePhase?.id]);
+  }, [activePhase?.id, activePhaseId]);
 
   // 中央が閉じて読み直した行は、版と要約を組で受ける。要約の下書き（未保存、
   // 失敗中）がある間は欄を残し、版も進めない（保存は版の拒否になり、通知が出る）。
@@ -1087,6 +1099,9 @@ export function DetailsTab({
         {/* フェーズによるcontentOverrideがある場合は左ボーダーで強調 */}
         <div
           hidden={bodyHidden}
+          data-codex-phase-content={
+            isActivePhaseContentMode || isPreviewMode || undefined
+          }
           className={
             isActivePhaseContentMode || contentExternalContent != null
               ? "border-l-2 border-primary pl-2"

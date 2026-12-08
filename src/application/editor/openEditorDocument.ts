@@ -23,10 +23,11 @@ export interface EditorNavigationPorts {
     openCodexTab(documentId: string, phaseId?: string | null): void;
     openSnippetTab(documentId: string): void;
     openChronicleEventTab(documentId: string, label?: string): void;
-    openInSecondaryGroup(documentId: string): void;
+    openInSecondaryGroup(documentId: string, onOpened: () => void): void;
     openInSecondaryGroupDirectional(
       documentId: string,
       direction: "right" | "below",
+      onOpened: () => void,
     ): void;
     requestEditorFocus(group: GroupIndex): void;
   };
@@ -37,32 +38,6 @@ export interface EditorNavigationPorts {
     setActiveScene(documentId: string): void;
   };
   isNavigationBlocked?(command: OpenEditorDocumentCommand): boolean;
-}
-
-function openScene(
-  command: OpenEditorDocumentCommand,
-  target: Extract<EditorDocumentTarget, { kind: "scene" }>,
-  ports: EditorNavigationPorts,
-): void {
-  const group = command.group ?? 0;
-  if (group === 1) {
-    if (command.splitDirection) {
-      ports.tabs.openInSecondaryGroupDirectional(
-        target.documentId,
-        command.splitDirection,
-      );
-    } else {
-      ports.tabs.openInSecondaryGroup(target.documentId);
-    }
-  } else if (command.mode === "preview") {
-    ports.tabs.openPreview(target.documentId);
-  } else {
-    ports.tabs.openPinned(target.documentId);
-  }
-
-  if (command.syncSceneContext) {
-    ports.tree.setActiveScene(target.documentId);
-  }
 }
 
 /**
@@ -76,10 +51,38 @@ export function openEditorDocument(
 ): void {
   if (ports.isNavigationBlocked?.(command)) return;
 
+  const revealAndFocus = () => {
+    if (command.revealEditor) ports.layout.showEditor();
+    if (command.focusEditor) ports.tabs.requestEditorFocus(command.group ?? 0);
+  };
+
   switch (command.target.kind) {
-    case "scene":
-      openScene(command, command.target, ports);
+    case "scene": {
+      const { documentId } = command.target;
+      const syncScene = () => {
+        if (command.syncSceneContext) ports.tree.setActiveScene(documentId);
+      };
+      if (command.group === 1) {
+        const onOpened = () => {
+          syncScene();
+          revealAndFocus();
+        };
+        if (command.splitDirection) {
+          ports.tabs.openInSecondaryGroupDirectional(
+            documentId,
+            command.splitDirection,
+            onOpened,
+          );
+        } else {
+          ports.tabs.openInSecondaryGroup(documentId, onOpened);
+        }
+        return;
+      }
+      if (command.mode === "preview") ports.tabs.openPreview(documentId);
+      else ports.tabs.openPinned(documentId);
+      syncScene();
       break;
+    }
     case "codex":
       ports.tabs.openCodexTab(
         command.target.documentId,
@@ -97,8 +100,5 @@ export function openEditorDocument(
       break;
   }
 
-  if (command.revealEditor) ports.layout.showEditor();
-  if (command.focusEditor) {
-    ports.tabs.requestEditorFocus(command.group ?? 0);
-  }
+  revealAndFocus();
 }

@@ -234,6 +234,7 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 - **DR-A2W-15** 画面の `get` が返すカードは、`layout` と `toolName` の組が 14 本のどれかであることまで検査し、内側は検査しない（main が作った値）。知らない組のカードには承認のボタンを出さない。
 - **DR-A2W-16** `get` は、`{ projectId, interactionId }` に加えて `{ projectId, executionId, toolCallId }`（呼び出しで引く形）を受ける（Pub-G Gap の質問への担当の判断。通信は 4 本のままで、利用者が決めた区分は変えない）。`changed` が届かない時（購読の前に開いた、窓の読み込み中）に、画面が begin の途中で `interactionId` を引き直すため。戻りは今の `AgentApprovalGetResult` のまま（`awaiting` が `interactionId` を含むので、以後の `answer` に使える）。`changed` の payload は `interactionId` の形だけで変えない。実体は第 3 段で、送り元の窓が自分で `hold` した呼び出しだけを引け、別の窓・見つからない・制限中・有効化中は `unavailable`（カードを返さない）。
 - **DR-A2W-17** 承認の対象 14 本の道具名は `electron/shared/agentApprovalChannel.ts` の `AGENT_APPROVAL_PROTECTED_TOOL_NAMES` を唯一の定義にする。`AgentApprovalCard` の union と layout の表（`CARD_LAYOUTS`）のキーに一致することを型で固定し、main の `AGENT_APPROVAL_PROTECTED_TOOLS` はそこから作る。「発行を止める集合＝交換が守る集合＝カードの `toolName`」を 1 つの定義にして、食い違いを作れなくする。
+- **DR-A2W-18**（2026-12-08、担当の技術判断。進め方は統合が確認した。利用者の回答ではない）`get` と `answer` は、呼び出しの失敗を main の通常の返答に写さない。上の表の 2 行（画面の wrapper：answer・get、main の入口）の失敗の扱いを改める。main の入口は、実体が投げた・戻りが不正の時、固定の文 1 つの失敗を返す（例外の中身は載せない）。画面の wrapper は、invoke の失敗・不正な戻りを reject にする。実体が無い・profile が閉じている・要求が不正・送り元が破棄済みの時の閉じた結果と、`begin` は変えない。理由：写すと、カードの決定（`gate-a2-card-decisions.md` DR-A2C-2 の「呼び出しの失敗は再送できる形に戻す」）の分岐に届かず、一時的な失敗でカードが消えるか固まる。**第 3 段の実体の条件**：一時的に読めない時は投げる（`unavailable` を返すとカードは消える）。回答を受理してから結果が決まるまでの間もこれに含む（持ち主の窓と作品に限って投げ、ほかの窓・作品は `unavailable` のまま。配線の担当と合意）。回答を受けた後の `get` は回答待ちを返さない。
 
 ## 12. カードの値と照合（配線の第 2 段）（2026-12-06）
 
@@ -306,3 +307,17 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 4. event 2 本と参加者の layout。
 
 カードの中身（hidden の名前を含む）が台帳 summary・AI への結果・記録に入らないことは第 3 段の spec で固定する。実 Native の保存値との一致は pipeline spec（CI のみ）で固定する。この表の `update_event`・`set_event_participants` は、書込みの許可の経路（承認後の `humanApproval` の flag が今の Native の更新側で false）を第 3 段で確かめる。
+
+### 12.7 出来事の 3 道具の読み（3-1c、2026-12-08）
+
+`create_event`・`update_event`・`set_event_participants` のカードの値は、main の中で Native の読みの口（12.6 の 3）を呼んで作る。観測（`summary`・`basis`・`baseVersions`・`expected`）と対象の拒否条件は変えない。口の失敗・拒否・版の不一致ではカードの値を付けず、`input_unsupported` で断る。持ち主の確認（`assertLive`）は口の呼び出しの前後に当て、失敗は飲み込まない。
+
+- **口に渡す入力は、承認の後に書かれる値と同じにする。** executor が欄を変える・落とす・失敗する入力はカードを作らない（`null`、前後の空白、列挙の外、有限でない数、`update_event` の `note`・`revealSceneId` 以外の空文字など）。`create_event` の題は trim して渡す。
+- **`update_event` の題に前後の空白がある時は作らない（閉じる側の読み）。** 12.4 の「更新は生の値」は、出来事の executor が更新の題も trim するので当てはまらない（コードの読み）。保存はできる入力を断る制限が残る。
+- **版**：`update_event` と参加者は、口の `eventVersion` が観測の行の版と同じ時だけ値を付ける。2 つの読みは別の取引なので、同じでない時は付けない。
+
+残る点：
+
+- 承認の経路（router と台帳）を通した、出来事の道具の往復の試験はまだ無い。実 Native の spec は、reader の値と、同じ形の入力で writer を直接呼んだ後の行の一致を固定する。
+- 名前の対応は id から名前の 1 つの表なので、Codex と場面が同じ id だと名前が入れ替わる。id は UUID（reader の他の道具と同じ性質）。
+- 書込みの `requestId` は道具名・作品・呼び出し ID の hash なので、別の応答が同じ呼び出し ID を使うと、違う内容の作成は書込みで断られる（承認の有無に関係なく前からある性質。コードの読み、未再現）。読みの口は再送の判定をしない。

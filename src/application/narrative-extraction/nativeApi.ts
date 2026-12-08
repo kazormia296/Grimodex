@@ -1,5 +1,6 @@
 import { invoke } from "@/lib/tauri";
 
+import type { CodexEntityIdentityReviewFlags } from "@/../electron/shared/ipcContract";
 import type {
   NarrativeExtractionRunProjection,
   NarrativeProposalDecision,
@@ -279,7 +280,6 @@ export type ChronicleBulkApprovalReasonCode =
   | "deferred"
   | "status-other"
   | "applied"
-  | "set-applied"
   | "edited"
   | "probable-duplicate"
   | "plan-unavailable"
@@ -302,7 +302,8 @@ export interface ChronicleBulkApproval {
   readonly reasons: readonly ChronicleBulkApprovalReasonCode[];
 }
 
-export interface ReviewBundleProposal extends Partial<RedecideStatus> {
+export interface ReviewBundleProposal
+  extends Partial<RedecideStatus>, CodexEntityIdentityReviewFlags {
   readonly proposalId: string;
   readonly proposalSetId: string;
   readonly proposalKey: string;
@@ -320,10 +321,6 @@ export interface ReviewBundleProposal extends Partial<RedecideStatus> {
   readonly application?: ReviewBundleProposalApplication | null;
   /** Native's bulk-approval judgement; current Chronicle reviews only. */
   readonly bulkApproval?: ChronicleBulkApproval;
-  /** Codex の項目の提案だけ。今の版の結び先は、作者の訂正の規則で決まった。 */
-  readonly identityRuleBound?: boolean;
-  /** Codex の項目の提案だけ。覚えた規則が変わったので、もう一度の解析が要る。 */
-  readonly identityRuleChanged?: boolean;
 }
 
 /** Explicit CAS mode for carrying an existing envelope to a new revision. */

@@ -2,7 +2,11 @@ import { lazy, Suspense, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { CodexExtractionEvidencePane } from "./CodexExtractionEvidencePane";
-import { BLOCKED_REASON_LEARNED_RULE_CHANGED } from "./extraction/blockedReasons";
+import {
+  BLOCKED_REASON_IDENTITY_RULE_EXCLUDED,
+  BLOCKED_REASON_LEARNED_RULE_CHANGED,
+  CodexIdentityRuleExcludedError,
+} from "./extraction/blockedReasons";
 import { isLearnedRuleChangeBlocked } from "./extraction/learnedRuleChange";
 import { computeProposalSceneNotes } from "./extraction/proposalSceneNotes";
 import { CodexEntityProposalCard } from "./CodexEntityProposalCard";
@@ -410,10 +414,14 @@ export function CodexEntityProposalReview({
                     toast.error(
                       error instanceof CodexSurfaceAliasNotAllowedError
                         ? surfaceAliasErrorMessage(error)
-                        : saveFailureMessage(
-                            error,
-                            t("codex.structureReview.errorSave"),
-                          ),
+                        : error instanceof CodexIdentityRuleExcludedError
+                          ? t(
+                              "codex.structureReview.blockedReason.identityRuleExcluded",
+                            )
+                          : saveFailureMessage(
+                              error,
+                              t("codex.structureReview.errorSave"),
+                            ),
                     );
                   });
                 }}
@@ -688,7 +696,9 @@ export function CodexEntityProposalReview({
                 isLearnedRuleChangeBlocked(selected)
                   ? {
                       ...selected,
-                      blockedReason: BLOCKED_REASON_LEARNED_RULE_CHANGED,
+                      blockedReason: selected.identityRuleExcluded
+                        ? BLOCKED_REASON_IDENTITY_RULE_EXCLUDED
+                        : BLOCKED_REASON_LEARNED_RULE_CHANGED,
                     }
                   : selected
               }

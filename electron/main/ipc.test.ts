@@ -1536,6 +1536,36 @@ describe("AgentRun 再開・破棄の IPC", () => {
   );
 });
 
+describe("プロット線の取り消し・やり直しの系譜", () => {
+  it.each([
+    ["plot_thread_update", "patch", "undo"],
+    ["plot_thread_link_update", "patch", "redo"],
+    ["plot_thread_branch_update", "patch", "undo"],
+    ["plot_thread_delete_snapshot", "payload", "redo"],
+  ] as const)(
+    "%s は画面の値を使わず main が id を作る",
+    (command, key, origin) => {
+      const bound = bindRendererAuthorityForIpc(
+        command,
+        { id: "row-1", [key]: { origin, undoJournalId: "renderer-value" } },
+        7,
+      )[key] as Record<string, unknown>;
+
+      expect(bound.origin).toBe(origin);
+      expect(bound.undoJournalId).toEqual(expect.any(String));
+      expect(bound.undoJournalId).not.toBe("renderer-value");
+      expect(bound).not.toHaveProperty("authorityRoute");
+    },
+  );
+
+  it("取り消しでない書込みは送られたまま渡す", () => {
+    const args = { payload: { origin: "human" } };
+    expect(bindRendererAuthorityForIpc("plot_thread_create", args, 7)).toBe(
+      args,
+    );
+  });
+});
+
 describe("Agent approval capability exchange helpers", () => {
   it.each([
     ["structureWrite", null, false],

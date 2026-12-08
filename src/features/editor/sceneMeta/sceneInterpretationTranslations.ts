@@ -17,6 +17,7 @@ export const SCENE_INTERPRETATION_TRANSLATIONS = {
     empty: "この場面を根拠にする提案はありません",
     loadFailed: "提案を読み込めませんでした",
     refreshFailed: "最新の状態を読み込めませんでした。表示は前に読んだものです",
+    anotherBatch: "別の場面のまとめて取り込みが進行中です",
     retry: "再読み込み",
     loadMore: "続きを読み込む",
     untitled: "（題なし）",
@@ -81,6 +82,7 @@ export const SCENE_INTERPRETATION_TRANSLATIONS = {
     loadFailed: "Could not load the proposals",
     refreshFailed:
       "Could not load the latest state. What is shown was read earlier",
+    anotherBatch: "A batch import for another scene is in progress.",
     retry: "Reload",
     loadMore: "Load more",
     untitled: "(untitled)",

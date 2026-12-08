@@ -154,6 +154,7 @@ function InlineLabel({
 
   useQuiescentDraftParticipant({
     id: participantId,
+    scope: { kind: "map-edge-label", entityId: participantId },
     enabled: editing,
     isDirty: () => editingRef.current && draftController.dirty,
     flush: commitEdit,

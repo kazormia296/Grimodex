@@ -1,5 +1,7 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { usePhaseStore } from "./phaseStore";
+import { PhaseVersionConflictError } from "./phaseOcc";
+import { attachWrittenVersion } from "./writtenVersion";
 
 vi.mock("./phaseApi", () => ({
   listPhasesByEntry: vi.fn(),
@@ -319,6 +321,89 @@ describe("phaseStore", () => {
         { label: "更新済み" },
         { baseVersion: 3 },
       );
+    });
+  });
+
+  describe("作成と削除の取り消しは、書込みの直後に入った外の変更を消さない", () => {
+    // 実物の API は書いた後に行を読み直すので、返る行は外の変更を含みうる。
+    let row: CodexEntryPhase | undefined;
+    let afterWrite: (() => void) | null = null;
+    const hideOutside = () => {
+      row = {
+        ...row!,
+        contextModeOverride: "hidden",
+        version: row!.version + 1,
+      };
+    };
+    const create = () =>
+      usePhaseStore.getState().createPhase({
+        entryId: "entry-1",
+        anchorNodeId: "scene-1",
+        label: "作った段階",
+      });
+    const replay = (direction: "undo" | "redo") =>
+      useGlobalHistoryStore.getState()[direction]();
+
+    beforeEach(() => {
+      row = undefined;
+      afterWrite = null;
+      mockCreatePhase.mockImplementation(async (data) => {
+        row = { ...mockPhase, ...data, version: data.version ?? 0 };
+        const written = row.version;
+        afterWrite?.();
+        afterWrite = null;
+        return attachWrittenVersion({ ...row }, written);
+      });
+      mockDeletePhase.mockImplementation(async (_id, opts) => {
+        if (!row) return false;
+        if (
+          opts?.expectedVersion !== undefined &&
+          opts.expectedVersion !== row.version
+        ) {
+          throw new PhaseVersionConflictError(row.id);
+        }
+        row = undefined;
+        return true;
+      });
+    });
+
+    afterEach(() => {
+      mockCreatePhase.mockReset();
+      mockDeletePhase.mockReset();
+    });
+
+    it("作成の直後に外が変えた段階を、Undo が消さない", async () => {
+      afterWrite = hideOutside;
+      await create();
+      await replay("undo");
+      expect(row?.contextModeOverride).toBe("hidden");
+    });
+
+    it("作成の Redo の直後に外が変えた段階を、次の Undo が消さない", async () => {
+      await create();
+      await replay("undo");
+      afterWrite = hideOutside;
+      await replay("redo");
+      await replay("undo");
+      expect(row?.contextModeOverride).toBe("hidden");
+    });
+
+    it("削除の Undo の直後に外が変えた段階を、Redo が消さない", async () => {
+      const phase = await create();
+      await usePhaseStore.getState().deletePhase(phase.id);
+      afterWrite = hideOutside;
+      await replay("undo");
+      await replay("redo");
+      expect(row?.contextModeOverride).toBe("hidden");
+    });
+
+    it("間に何も無ければ作成と削除の Undo／Redo は通る", async () => {
+      const phase = await create();
+      await usePhaseStore.getState().deletePhase(phase.id);
+      await replay("undo");
+      expect(row).toBeDefined();
+      await replay("redo");
+      expect(row).toBeUndefined();
     });
   });
 

@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { toast } from "sonner";
+import i18next from "@/lib/i18n";
+import { HISTORY_DROPPED_TOAST_ID } from "./notifyHistoryDropped";
 
 const h = vi.hoisted(() => ({
   reloadTree: vi.fn().mockResolvedValue(undefined),
@@ -43,6 +46,7 @@ vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: {
     getState: () => ({
       reloadTreeOrThrow: h.reloadTree,
+      nodes: [{ id: "scene-file", sourceUri: "external-root://root/a.md" }],
     }),
   },
 }));
@@ -398,6 +402,26 @@ describe("externalWriteFeed fan-out", () => {
         })
       ],
     ).toBeUndefined();
+  });
+
+  it("結び付けた場面は、file の key へ読み直しを知らせる", async () => {
+    await processExternalEventsForTest(
+      [
+        ev({
+          domain: "editor",
+          sceneId: "scene-file",
+          entityType: "scene",
+          entityId: "scene-file",
+          opType: "body.update",
+        }),
+      ],
+      "p1",
+    );
+    expect(
+      useExternalWriteStore.getState().reloadNonce[
+        editorStateKey({ kind: "tree", id: "scene-file", storage: "file" })
+      ],
+    ).toBeDefined();
   });
 
   it("bumps reload nonce for clean editor scene", async () => {
@@ -1040,6 +1064,20 @@ describe("undo version-conflict surfacing (registered handler)", () => {
       redo: async () => {},
     });
   }
+
+  it("帯を出す時も、段が外れた知らせを一緒に出す", async () => {
+    const warning = vi.spyOn(toast, "warning");
+    h.dirtyTabs.add("entry-1");
+    pushConflicting("entry-1");
+    await useGlobalHistoryStore.getState().undo();
+
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      i18next.t("history.droppedByConflict", { label: "stale" }),
+      { id: HISTORY_DROPPED_TOAST_ID },
+    );
+    warning.mockRestore();
+  });
 
   it("pushes a conflict banner when the entity's tab is dirty", async () => {
     h.dirtyTabs.add("entry-1");

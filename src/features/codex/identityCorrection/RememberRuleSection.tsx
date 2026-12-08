@@ -26,6 +26,11 @@ import {
   rememberRuleTarget,
   type RememberRuleState,
 } from "./rememberRule";
+import { RememberExclusionSection } from "./RememberExclusionSection";
+import {
+  hasSurfaceLinkRule,
+  isSurfaceLinkRuleConflict,
+} from "./surfaceLinkRule";
 
 const NO_PENDING: readonly PendingReapply[] = [];
 
@@ -33,6 +38,7 @@ export interface RememberRuleSectionProps {
   readonly proposal: CodexEntityReviewProposal;
   readonly catalog: CodexStructureCatalogSnapshot | null | undefined;
   readonly projectId: string;
+  readonly includeExclusion?: boolean;
 }
 
 function sameState(a: RememberRuleState | null, b: RememberRuleState | null) {
@@ -58,6 +64,7 @@ export default function RememberRuleSection({
   proposal,
   catalog,
   projectId,
+  includeExclusion,
 }: RememberRuleSectionProps) {
   const { t } = useTranslation();
   const target = useMemo(
@@ -157,6 +164,11 @@ export default function RememberRuleSection({
     let written: IdentityCorrectionRuleRevisionRow;
     try {
       const fresh = await listIdentityCorrectionRules(projectId);
+      if (hasSurfaceLinkRule(fresh, "cannot-link-surface", target)) {
+        toast.error(t("codex.rememberExclusion.negativeConflict"));
+        ledger.setBusy(projectId, false);
+        return;
+      }
       const now = rememberRuleState(
         fresh,
         target.surface,
@@ -183,8 +195,14 @@ export default function RememberRuleSection({
               fields,
             )
           : await createIdentityCorrectionRule(projectId, fields);
-    } catch {
-      toast.error(t("common.error"));
+    } catch (error) {
+      toast.error(
+        t(
+          isSurfaceLinkRuleConflict(error)
+            ? "codex.rememberExclusion.negativeConflict"
+            : "common.error",
+        ),
+      );
       ledger.setBusy(projectId, false);
       return;
     }
@@ -193,9 +211,19 @@ export default function RememberRuleSection({
   }, [existingEntryIds, projectId, reapply, state, t, target]);
 
   const showFailed = !busy && pending.length > 0;
-  if (!shown && !done && !busy && !showFailed) return null;
+  const exclusion =
+    includeExclusion && proposal.status === "rejected" ? (
+      <RememberExclusionSection
+        key={JSON.stringify([projectId, proposal.revisionId])}
+        projectId={projectId}
+        proposal={proposal}
+        catalog={catalog}
+        reapply={reapply}
+      />
+    ) : null;
+  if (!shown && !done && !busy && !showFailed) return exclusion;
 
-  return (
+  const rememberSection = (
     <section
       className="space-y-1.5 rounded border border-border px-2 py-1.5 text-xs"
       data-testid="codex-remember-rule"
@@ -267,5 +295,11 @@ export default function RememberRuleSection({
         </div>
       )}
     </section>
+  );
+  return (
+    <>
+      {exclusion}
+      {rememberSection}
+    </>
   );
 }

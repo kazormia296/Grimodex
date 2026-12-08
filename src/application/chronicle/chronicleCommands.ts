@@ -23,10 +23,31 @@ export interface ChronicleVersionedWriteResult {
 /** Context carried only by a draft that was queued before lifecycle quiescence. */
 export interface ChronicleWriteOptions {
   preexistingDraft?: boolean;
+  /** 出来事の更新だけ。順番待ちの中で版を決め、その版の完全一致で書く（reject は書かない）。 */
+  resolveBaseVersion?: () => Promise<number>;
 }
 
 export interface ChroniclePatchOptions extends ChronicleWriteOptions {
   baseVersion?: number;
+}
+
+/**
+ * 参加者の 1 回の操作。画面の一覧は保存の応答と再読み込みの後でしか新しくならないので、
+ * 全件ではなく操作を運び、書く直前の参加者に当てはめる。
+ */
+export type ParticipantChange = { add: string } | { remove: string };
+
+/** 操作を今の参加者に当てはめる。変化が無ければ null（書かない）。 */
+export function applyParticipantChange(
+  current: readonly string[],
+  change: ParticipantChange,
+): string[] | null {
+  if ("add" in change) {
+    return current.includes(change.add) ? null : [...current, change.add];
+  }
+  return current.includes(change.remove)
+    ? current.filter((id) => id !== change.remove)
+    : null;
 }
 
 export interface ChronicleCommandPorts {
@@ -42,9 +63,9 @@ export interface ChronicleCommandPorts {
     ): Promise<ChronicleVersionedWriteResult>;
     addRelation(causeId: string, effectId: string): Promise<void>;
     removeRelation(causeId: string, effectId: string): Promise<void>;
-    setParticipants(
+    changeParticipants(
       eventId: string,
-      codexEntryIds: string[],
+      change: ParticipantChange,
       options?: { baseVersion?: number },
     ): Promise<ChronicleVersionedWriteResult>;
     linkScene(sceneId: string, eventId: string): Promise<void>;
@@ -117,8 +138,14 @@ export async function patchChronicleItem(
         ? {}
         : { baseVersion: options.baseVersion }),
     };
-    return options?.preexistingDraft === true
-      ? ports.event.update(input, { preexistingDraft: true })
+    const writeOptions: ChronicleWriteOptions = {
+      ...(options?.preexistingDraft === true ? { preexistingDraft: true } : {}),
+      ...(options?.resolveBaseVersion
+        ? { resolveBaseVersion: options.resolveBaseVersion }
+        : {}),
+    };
+    return Object.keys(writeOptions).length > 0
+      ? ports.event.update(input, writeOptions)
       : ports.event.update(input);
   }
 
@@ -136,25 +163,21 @@ export async function patchChronicleItem(
       });
     else await ports.scene.updateSynopsis(target.id, patch.note ?? "");
   }
+  // 画面の「なし」「未割当」は空文字で届く。出来事の更新では空文字が消去
+  // だが、場面の列は空文字を受け付けないので null にそろえる。
   if ("primaryCodexId" in patch) {
+    const povId = patch.primaryCodexId || null;
     if (options?.preexistingDraft === true)
-      await ports.scene.updatePov(target.id, patch.primaryCodexId ?? null, {
-        preexistingDraft: true,
-      });
-    else await ports.scene.updatePov(target.id, patch.primaryCodexId ?? null);
+      await ports.scene.updatePov(target.id, povId, { preexistingDraft: true });
+    else await ports.scene.updatePov(target.id, povId);
   }
   if ("locationCodexId" in patch) {
+    const locationId = patch.locationCodexId || null;
     if (options?.preexistingDraft === true)
-      await ports.scene.updateLocation(
-        target.id,
-        patch.locationCodexId ?? null,
-        { preexistingDraft: true },
-      );
-    else
-      await ports.scene.updateLocation(
-        target.id,
-        patch.locationCodexId ?? null,
-      );
+      await ports.scene.updateLocation(target.id, locationId, {
+        preexistingDraft: true,
+      });
+    else await ports.scene.updateLocation(target.id, locationId);
   }
   const datePatch = sceneDatePatch(patch);
   if (Object.keys(datePatch).length > 0) {

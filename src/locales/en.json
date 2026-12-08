@@ -2592,6 +2592,10 @@
     "newEntry": "New entry",
     "editLockedOtherWindow": "This entry is being edited in another window (read-only)",
     "selectPrompt": "Select an entry",
+    "wide": {
+      "inCenterTab": "This entry is open in a center tab. Edit its content there.",
+      "bringToFront": "Switch to center tab"
+    },
     "deleteConfirmDesc": "Delete \"{{name}}\"? This cannot be undone.",
     "editEntry": "Edit Entry",
     "typeLabel": "Type",
@@ -2899,6 +2903,8 @@
       "applyButton": "Apply {{count}}",
       "applying": "Applying…",
       "applyStale": "The target was updated, so the rename was not applied (nothing was rewritten). Rename it to something else and back to get the candidates once more.",
+      "fileChanged": "Not applied to these scenes because their files were changed outside the app: {{titles}}",
+      "fileNotWritten": "Couldn't update the files of these scenes: {{titles}}",
       "applyFailed": "Could not confirm the result of applying the rename. Text may or may not have been rewritten. Please check the content.",
       "draftSaveFailed": "The name was changed, but unsaved content could not be saved, so the old name will not be replaced in the body or other text.",
       "kindSceneBody": "Body",
@@ -2927,6 +2933,8 @@
       "updated": "Codex updated",
       "created": "Codex created",
       "deleted": "Codex deleted",
+      "createUndoContentAdded": "Content was added after this entry was created, so its creation can't be undone. To remove the entry, use Delete.",
+      "deleteRedoContentAdded": "Content was added after the deletion was undone, so it can't be redone. To remove the entry, use Delete.",
       "pinAdded": "Pin added",
       "pinRemoved": "Pin removed",
       "renamePropagated": "Apply rename \"{{oldName}}\" → \"{{newName}}\" to body text"
@@ -3881,6 +3889,9 @@
       "sceneCreated": "Create scene",
       "folderCreated": "Create folder",
       "noteCreated": "Create note",
+      "sceneContentAdded": "Content was added to this scene after it was created, so creating it can't be undone. Use Delete to remove the scene.",
+      "noteContentAdded": "Content was added to this note after it was created, so creating it can't be undone. Use Delete to remove the note.",
+      "folderContentAdded": "Content was added to this folder after it was created, so creating it can't be undone. Use Delete to remove the folder.",
       "renamed": "Rename",
       "deleted": "Delete",
       "synopsisUpdated": "Update synopsis",
@@ -3960,6 +3971,7 @@
   "editor": {
     "placeholder": "Start writing here…",
     "loadingContent": "Loading…",
+    "insertTargetUnavailable": "Nothing was inserted: the pane you were working in can't take text.",
     "detailUnreadable": "This text can't be shown in the detail field, so it can't be edited here.",
     "stickyRestoreFailed": "Some sticky notes couldn't be restored",
     "linearBlockedUnsaved": "Couldn't switch to linear view because some text isn't saved.",
@@ -4166,7 +4178,6 @@
       "saved": "Saved"
     },
     "tabBar": {
-      "syncedIndicator": "Also open in another group",
       "split": "Split",
       "splitRight": "Split right",
       "splitBelow": "Split below",
@@ -4222,8 +4233,8 @@
       "closeLeft": "Close to the Left",
       "closeAll": "Close All",
       "pin": "Pin Tab",
-      "splitRight": "Split Right",
-      "splitBelow": "Split Below",
+      "splitRight": "Split and Move Right",
+      "splitBelow": "Split and Move Down",
       "moveRight": "Move to Right Group",
       "moveBelow": "Move to Bottom Group",
       "moveSaveFailed": "The tab was not moved because saving failed.",
@@ -4907,7 +4918,8 @@
   },
   "sceneLoad": {
     "failed": "Failed to load content (saving paused for this document): {{reason}}",
-    "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen."
+    "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen.",
+    "previousSaveRunning": "The previous save has not finished yet"
   },
   "debugLog": {
     "logCopied": "Logs copied",
@@ -4928,6 +4940,8 @@
     "noPrevVersion": "No previous version to compare",
     "restored": "Restored",
     "restoreFailed": "Restore failed",
+    "restoreFileChanged": "Can't restore: the file was changed outside the app",
+    "restoredFileNotWritten": "Restored, but the file couldn't be updated",
     "restoreTitle": "Restore Revision",
     "restoreConfirmMsg": "Restore to this revision?",
     "restoreNote": "Current content will be saved as a snapshot.",
@@ -5248,7 +5262,7 @@
     }
   },
   "externalWrite": {
-    "conflictBody": "Another AI session or MCP changed this content. Reload from the database or keep your edits.",
+    "conflictBody": "Another AI session or MCP changed this content. Reloading discards your unsaved edits to this content. Keeping your edits may overwrite this change when they are saved.",
     "keepMine": "Keep my edits",
     "reload": "Reload from database"
   },
@@ -5338,6 +5352,11 @@
     "redo": "Redo",
     "undoError": "Undo failed",
     "redoError": "Redo failed",
+    "droppedByConflict": "Removed “{{label}}” from history because the content was changed afterwards.",
+    "droppedByConflictUnnamed": "Removed this step from history because the content was changed afterwards.",
+    "stickies": {
+      "deleted": "Delete editor sticky"
+    },
     "snippets": {
       "created": "Create Snippet",
       "updated": "Update Snippet",
@@ -5458,6 +5477,7 @@
     "done": "Created {{created}} / Moved {{moved}} / Renamed {{renamed}}",
     "failed": "AI structure generation failed. Please try again.",
     "historyScaffold": "AI structure generation",
+    "undoContentAdded": "This AI outline change can't be undone because scenes or folders were added or edited afterwards. Use Delete to remove anything you don't need.",
     "historyReorganize": "AI reorganization"
   },
   "aiPolicy": {
@@ -5825,6 +5845,11 @@
       "aiBranchGenerate": "Generate AI Branch",
       "stickyCreate": "Create Sticky",
       "branchStickyCreate": "Create branch Sticky",
+      "stickyCreateBlocked": "Content was added to this sticky after it was created, so creating it can't be undone. Use Delete to remove the sticky.",
+      "stickyRedoDeleteBlocked": "Content was added after the deletion was undone, so the deletion can't be redone. Use Delete to remove the sticky.",
+      "aiBranchUndoBlocked": "Content was added to a sticky after it was generated, so the generation can't be undone. Use Delete to remove the sticky.",
+      "draftFlushFailed": "A draft could not be saved, so the history operation was canceled.",
+      "aiBranchRedoDeleteBlocked": "Content was added after the deletion was undone, so the deletion can't be redone. Use Delete to remove the AI branch.",
       "multiDelete": "Delete multiple",
       "nodeMove": "Move node",
       "frameCreate": "Create frame",
@@ -5867,6 +5892,8 @@
     "toast": {
       "removeFromBoardFailed": "Failed to remove from board",
       "aiBranchBulkDeleteFailed": "Failed to delete AI Branch and derived Stickies",
+      "aiBranchConnectionsMissing_one": "1 connection couldn't be restored because its target no longer exists.",
+      "aiBranchConnectionsMissing_other": "{{count}} connections couldn't be restored because their targets no longer exist.",
       "aiBranchGenerateFailed": "Failed to generate ideas",
       "aiBranchEmptyResponse": "The AI returned an empty response. If you are using a reasoning model, it may have hit its output token limit. Try a different model.",
       "stickiesAdopted": "Adopted {{count}} Stickies",
@@ -6080,6 +6107,7 @@
       "renameThread": "Rename thread",
       "colorThread": "Change thread color",
       "spanThread": "Change thread span",
+      "reorderThread": "Reorder thread",
       "deleteThread": "Delete thread",
       "importThreads": "Import threads",
       "addMarker": "Add marker",
@@ -7150,8 +7178,8 @@
       "toggleLeftOverlay": "Opens or closes the overlay on the left edge of the screen. Does nothing when no panel is placed in that overlay, or on a narrow (phone-width) screen.",
       "toggleRightOverlay": "Opens or closes the overlay on the right edge of the screen. Does nothing when no panel is placed in that overlay, or on a narrow (phone-width) screen.",
       "openSettings": "Opens the Settings screen. It opens on the Project category.",
-      "splitVertical": "Splits the editor into left and right. Opens the current tab in a second group on the right (creates an empty group if there is no tab). Does nothing on a narrow (phone-width) screen.",
-      "splitHorizontal": "Splits the editor into top and bottom. Opens the current tab in a second group below (creates an empty group if there is no tab). Does nothing on a narrow (phone-width) screen.",
+      "splitVertical": "Splits the editor side by side and moves the current tab to the right group. When the second group has focus, only the split direction changes. If there is no tab, an empty group opens. Unavailable on narrow screens and in linear mode.",
+      "splitHorizontal": "Splits the editor top to bottom and moves the current tab to the bottom group. When the second group has focus, only the split direction changes. If there is no tab, an empty group opens. Unavailable on narrow screens and in linear mode.",
       "nextTab": "Moves to the next tab in the current tab group, wrapping from the last tab to the first. Does nothing with fewer than 2 tabs, or on a narrow (phone-width) screen.",
       "prevTab": "Moves to the previous tab in the current tab group, wrapping from the first tab to the last. Does nothing with fewer than 2 tabs, or on a narrow (phone-width) screen.",
       "find": "Opens the find bar for the text when the editor has focus. When the Scenes tree has focus, it focuses the scene filter field instead.",

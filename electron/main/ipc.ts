@@ -1844,6 +1844,24 @@ function commandRequiresRendererAuthority(cmd: string): boolean {
 }
 
 /**
+ * Plot Thread writers take no authority route, but their contract requires a
+ * journal lineage id on Undo/Redo. The renderer has none and Native does not
+ * read it, so Main allocates one and never keeps a renderer value. A forward
+ * write is left as sent: the contract rejects a lineage id on it.
+ */
+function bindPlotHistoryLineage(cmd: string, args: CommandArgs): CommandArgs {
+  const key = cmd.endsWith("_update") ? "patch" : "payload";
+  const payload = args[key];
+  if (
+    !isRecord(payload) ||
+    (payload.origin !== "undo" && payload.origin !== "redo")
+  ) {
+    return args;
+  }
+  return { ...args, [key]: { ...payload, undoJournalId: randomUUID() } };
+}
+
+/**
  * Main-process trust boundary for canonical renderer writers. The preload
  * bridge intentionally remains a generic transport; this function is the
  * policy binding that prevents a renderer payload from selecting an arbitrary
@@ -1856,6 +1874,7 @@ export function bindRendererAuthorityForIpc(
   onCapability?: (capability: AgentAuthorityCapabilityRecord) => void,
   legacyApprovalEnabled = false,
 ): CommandArgs {
+  if (cmd.startsWith("plot_thread_")) return bindPlotHistoryLineage(cmd, args);
   const directPayloadCommand = cmd === "foreshadow_setup_create_ai";
   const payloadKey =
     cmd === "foreshadow_update" || cmd === "foreshadow_update_setup"

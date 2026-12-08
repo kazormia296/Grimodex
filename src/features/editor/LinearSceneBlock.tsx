@@ -14,6 +14,10 @@ import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { blankIfEmptyDoc } from "@/features/editor/document/blankIfEmptyDoc";
+import {
+  previousSceneSave,
+  workspaceSwitchSettled,
+} from "@/features/editor/document/previousSceneSave";
 import { getEditorExtensions } from "@/features/editor/extensions";
 import { createEditorProjectionGuardExtension } from "@/features/editor/editorProjectionGuard";
 import { resetEditorHistory } from "@/features/editor/editorDocumentLoad";
@@ -29,6 +33,11 @@ import {
 import { useTreeStore } from "@/features/tree/treeStore";
 import { getSceneVersion, loadSceneFull } from "@/features/tree/api";
 import { persistSceneBody } from "@/features/editor/persistSceneBody";
+import {
+  handOffBaseline,
+  isHandedOffFrom,
+  type SceneBodyBaseline,
+} from "./sceneBodySaveRetry";
 import {
   applyPendingForeshadowRefresh,
   applyPendingForeshadowRefreshForFlush,
@@ -52,10 +61,12 @@ import {
   registerPersistedBindingHandler,
   unregisterPersistedBindingHandler,
   announcePersistedBinding,
+  type PersistedPeerContext,
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { subscribeLiveContentRafCoalesced } from "@/features/editor/sceneContentStore";
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
+import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
 import {
   externalDocumentStateKey,
   useExternalWriteStore,
@@ -313,6 +324,8 @@ function MountedSceneBlock({
   // headless 適用の resync がその編集を上書き消失させる。
   const editGenerationRef = useRef(0);
   const sceneVersionRef = useRef(0);
+  const loadGenerationRef = useRef(0);
+  const sceneBodyBaselineRef = useRef<SceneBodyBaseline | null>(null);
   // 変換中に届いた peer の保存の通知（変換が終わったら処理し直す）。
   const deferredPeerPersistRef = useRef<{
     binding: LoadedEditorBinding;
@@ -329,6 +342,8 @@ function MountedSceneBlock({
   // 「0 chars」の一瞬の表示と、高さ崩壊によるスクロールのガタつきを防ぐ)。
   const [isLoading, setIsLoading] = useState(true);
   const [loadReady, setLoadReady] = useState(false);
+  // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
+  const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
   // Keep the authority that actually produced the loaded body.  The current
   // Project store can advance before React rerenders this block during a
   // workspace switch, so fence admission must not derive it from props/store.
@@ -347,6 +362,7 @@ function MountedSceneBlock({
     [],
   );
   const publishLoadReady = useCallback((ready: boolean) => {
+    if (!ready) loadGenerationRef.current++;
     loadReadyRef.current = ready;
     setLoadReady(ready);
   }, []);
@@ -429,8 +445,13 @@ function MountedSceneBlock({
       const docAtStart = ed.state.doc;
       const persistedContent = docAtStart.toJSON();
       const timelapseDescriptor = loadedTimelapseDescriptorRef.current;
+      const baselineAtStart = sceneBodyBaselineRef.current;
+      const unplacedBeatsDoc = JSON.stringify(
+        useUnplacedBeatsStore.getState().getBeats(sceneId),
+      );
       const persisted = await persistSceneBody(sceneId, docAtStart, {
         baseVersion: sceneVersionRef.current,
+        ...(baselineAtStart && { sceneBodyBaseline: baselineAtStart }),
         ...(timelapseDescriptor?.document
           ? { timelapseDocument: timelapseDescriptor.document }
           : {}),
@@ -439,9 +460,7 @@ function MountedSceneBlock({
           : {}),
         ...(context.preexistingDraft ? { preexistingDraft: true } : {}),
         writer: "editor-autosave",
-        unplacedBeatsDoc: JSON.stringify(
-          useUnplacedBeatsStore.getState().getBeats(sceneId),
-        ),
+        unplacedBeatsDoc,
       });
       if (persisted.foreshadowRows.length > 0 && !ed.isDestroyed) {
         // 変換中でなければ従来どおり直ちに適用する。変換中なら pending に残し、
@@ -451,6 +470,20 @@ function MountedSceneBlock({
       }
       if (persisted?.contentVersion !== undefined) {
         sceneVersionRef.current = persisted.contentVersion;
+        // 土台は、保存の開始から変わらないか、版の引き継ぎだけで進んだ時に置き換える。
+        const baseline = sceneBodyBaselineRef.current;
+        if (
+          !isFileBacked &&
+          treeNodeType === "scene" &&
+          (baseline === baselineAtStart ||
+            isHandedOffFrom(baseline, baselineAtStart))
+        ) {
+          sceneBodyBaselineRef.current = {
+            version: persisted.contentVersion,
+            contentJson: persisted.contentJson,
+            unplacedBeatsDoc,
+          };
+        }
         announcePersistedBinding(
           documentKey,
           editorInstanceIdRef.current,
@@ -701,51 +734,63 @@ function MountedSceneBlock({
     });
   }, [inputProjectionReady, markUnsaved, sceneId]);
 
-  // Grid や AI の反映が画面を通さず場面を書いた後の版を引き継ぐ。受け手の版が書き手の
-  // 基点と同じ時だけ。本文もある時は、未保存・変換中でなければ本文を当ててから版を進める
-  // （版だけ先に進めると、次の保存が反映された本文を上書きする）。
+  // Grid の本文を変えない書込みは、書き手の基点と同じ版を持つ時に引き継ぐ。
   useEffect(() => {
     if (!inputProjectionReady) return;
-    return onSceneVersionHandoff(sceneId, ({ from, to, content }) => {
-      const currentEditor = editorRef.current;
-      if (loadFailedRef.current || sceneVersionRef.current !== from) return;
-      if (content) {
-        if (
-          !currentEditor ||
-          currentEditor.isDestroyed ||
-          isDirtyRef.current ||
-          isEditorComposing(currentEditor)
-        ) {
-          return;
-        }
-        const finishExternalUpdate = beginApplyingExternalUpdate();
-        try {
-          runProgrammaticProjectionUpdate(() => {
-            currentEditor.commands.setContent(content, {
-              emitUpdate: false,
-              errorOnInvalidContent: true,
-            });
-          });
-          discardPendingForeshadowRefresh(currentEditor);
-        } catch (error) {
-          debugLog.error(
-            "LinearSceneBlock",
-            `version handoff failed ${sceneId.slice(0, 8)}`,
-            errorDetail(error),
-          );
-          return;
-        } finally {
-          finishExternalUpdate();
-        }
-        const count = getDocText(currentEditor.state.doc).length;
-        setCharCount(count);
-        useTreeStore.getState().setCharCount(sceneId, count);
+    return onSceneVersionHandoff(sceneId, (handoff) => {
+      const { from, to, contentJson, unplacedBeatsDoc } = handoff;
+      if (
+        contentJson !== undefined ||
+        loadFailedRef.current ||
+        sceneVersionRef.current !== from
+      )
+        return;
+      if (sceneBodyBaselineRef.current?.version === from) {
+        sceneBodyBaselineRef.current = handOffBaseline(
+          sceneBodyBaselineRef.current,
+          to,
+          unplacedBeatsDoc,
+        );
       }
       sceneVersionRef.current = to;
     });
+  }, [inputProjectionReady, sceneId]);
+
+  useEffect(() => {
+    if (!inputProjectionReady || isFileBacked) return;
+    return subscribeSceneBodyHandoff(
+      documentKey,
+      () => {
+        const editor = editorRef.current;
+        if (
+          !editor ||
+          !inputProjectionReadyRef.current ||
+          loadFailedRef.current
+        ) {
+          return null;
+        }
+        return {
+          editor,
+          version: sceneVersionRef.current,
+          generation: loadGenerationRef.current,
+          dirty: isDirtyRef.current,
+          commit: (baseline) => {
+            sceneVersionRef.current = baseline.version;
+            sceneBodyBaselineRef.current = baseline;
+            const count = getDocText(editor.state.doc).length;
+            setCharCount(count);
+            useTreeStore.getState().setCharCount(sceneId, count);
+          },
+        };
+      },
+      beginApplyingExternalUpdate,
+      runProgrammaticProjectionUpdate,
+    );
   }, [
     beginApplyingExternalUpdate,
+    documentKey,
     inputProjectionReady,
+    isFileBacked,
     runProgrammaticProjectionUpdate,
     sceneId,
   ]);
@@ -856,10 +901,15 @@ function MountedSceneBlock({
     const persistedBindingHandler = (
       binding: LoadedEditorBinding,
       persistedContent?: object,
+      context?: PersistedPeerContext,
     ) => {
       if (binding.kind !== "tree" || binding.id !== sceneId) return;
       if (isDirtyRef.current) return;
       if (binding.loadedVersion < sceneVersionRef.current) return;
+      // 本文の無い通知でも、context があれば本文を書いた保存。古い本文のまま版だけ進めると
+      // 次の保存が相手の保存済みの文を消すので、版を進めない（次の保存は拒まれて知らせる）。
+      // context の無い通知（読込み時の埋め戻し、改名など）は版を進める。
+      if (!persistedContent && context) return;
       const currentEditor = editorRef.current;
       if (persistedContent && currentEditor && !currentEditor.isDestroyed) {
         // 変換中の setContent は入力を乱すので、変換が終わった後に同じ通知を処理し直す
@@ -876,6 +926,7 @@ function MountedSceneBlock({
               errorOnInvalidContent: true,
             });
           });
+          sceneBodyBaselineRef.current = null;
           discardPendingForeshadowRefresh(currentEditor);
         } catch (error) {
           debugLog.error(
@@ -954,7 +1005,7 @@ function MountedSceneBlock({
     };
   }, []);
 
-  // agent 書き込み / Codex 改名波及の resync (setLiveContent) を受信して
+  // Codex 改名波及などの resync (setLiveContent) を受信して
   // editor doc を追従させる。受信しないと editor が古い doc を保持し続け、
   // 次の autosave が agent/改名の書き込みを上書きして消す (lost update)。
   useEffect(() => {
@@ -974,12 +1025,22 @@ function MountedSceneBlock({
         // update. The dirty editor remains the writer and must rebase or
         // surface an OCC conflict instead of adopting the peer version.
         if (isDirtyRef.current) return;
+        const ai = useInlineAiStore.getState();
+        if (
+          isInlineAiSaveBlocked({
+            inlineAiStatus: ai.status,
+            activeEditor: ai.activeEditor,
+            editor,
+          })
+        )
+          return;
         const finishExternalUpdate = beginApplyingExternalUpdate();
         try {
           editor.commands.setContent(
             next as Parameters<typeof editor.commands.setContent>[0],
             { emitUpdate: false },
           );
+          sceneBodyBaselineRef.current = null;
         } finally {
           finishExternalUpdate();
         }
@@ -1089,6 +1150,7 @@ function MountedSceneBlock({
   useEffect(() => {
     if (!editor) return;
     let cancelled = false;
+    const abandoned = new AbortController();
 
     async function load() {
       cancel();
@@ -1108,11 +1170,35 @@ function MountedSceneBlock({
       // window synchronously before the first await on both initial load and
       // external reload; only the shared hook may re-enable after success.
       editor.setEditable(false, false);
-      const finishExternalUpdate = beginApplyingExternalUpdate();
+      let finishExternalUpdate = () => {};
       try {
+        // 閉じた画面の保存を待つのは、反映中の目印を持つ前（pane と同じ形）。
+        const previous = isFileBacked
+          ? null
+          : previousSceneSave(documentKey, abandoned.signal, () =>
+              setSaveFinishedNonce((n) => n + 1),
+            );
+        if (previous) {
+          await previous;
+          if (cancelled) return;
+        }
+        // 待った読込みは、切替の最中にずれ込むことがある（上限の後の読み直しを含む）。
+        if (previous || saveFinishedNonce > 0) {
+          await workspaceSwitchSettled(abandoned.signal);
+          if (cancelled) return;
+        }
+        finishExternalUpdate = beginApplyingExternalUpdate();
         const full = await loadSceneFull(sceneId);
         if (cancelled) return;
         sceneVersionRef.current = full.version ?? 0;
+        sceneBodyBaselineRef.current =
+          !isFileBacked && treeNodeType === "scene" && full.projectId
+            ? {
+                version: full.version,
+                contentJson: full.content,
+                unplacedBeatsDoc: full.unplacedBeatsDoc,
+              }
+            : null;
         const content = full.content;
         // 保存は store の未配置ビートを渡して列を置き換えるため、保存前に必ず
         // store へロードしておく (空のままだと beat 消失)。
@@ -1144,6 +1230,7 @@ function MountedSceneBlock({
       } catch (e) {
         if (!cancelled) {
           loadFailedRef.current = true;
+          sceneBodyBaselineRef.current = null;
           publishLoadReady(false);
           setIsLoading(false);
           debugLog.error(
@@ -1241,6 +1328,7 @@ function MountedSceneBlock({
     load();
     return () => {
       cancelled = true;
+      abandoned.abort();
     };
   }, [
     sceneId,
@@ -1248,6 +1336,7 @@ function MountedSceneBlock({
     cancel,
     isFileBacked,
     externalReloadNonce,
+    saveFinishedNonce,
     documentKey,
     inputTargetProjectionKey,
     publishLoadReady,

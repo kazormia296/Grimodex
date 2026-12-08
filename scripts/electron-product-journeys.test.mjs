@@ -72,6 +72,7 @@ import {
   runProductJourneys,
   selectCreatedNodes,
   selectPersistedFolderScopeAnchor,
+  writeNoteAndAssertAutosave,
 } from "../electron/scripts/product-journeys.mjs";
 import {
   NARRATIVE_MAINTENANCE_FAULT_ENV,
@@ -162,6 +163,8 @@ function createFakeTreeUi({
   afterMenuItemClick = () => undefined,
   onEditorLoaded = () => undefined,
   renameInputVisible = false,
+  noteSavedStatus = true,
+  persistNoteBody = true,
 } = {}) {
   const nodes = existing.map((node) => ({
     projectId: "project-1",
@@ -195,11 +198,24 @@ function createFakeTreeUi({
       if (typedTitle !== null) nodes.at(-1).title = typedTitle;
     },
   };
+  let typedBody = "";
+  const editor = {
+    waitFor: async () => undefined,
+    click: async () => undefined,
+    filter: ({ hasText }) => ({
+      waitFor: async () => assert.equal(typedBody, hasText),
+    }),
+  };
   const editorSurface = {
     waitFor: async () => {
       await onEditorLoaded({ addNode });
     },
-    locator: () => ({ first: () => ({ waitFor: async () => undefined }) }),
+    locator: () => ({ first: () => editor }),
+    getByText(text, options) {
+      assert.equal(text, "保存済み");
+      assert.deepEqual(options, { exact: true });
+      return { isVisible: async () => noteSavedStatus };
+    },
   };
   const header = {
     waitFor: async () => undefined,
@@ -225,13 +241,26 @@ function createFakeTreeUi({
       click: async () => {
         clicks += 1;
         calls.push(`click ${name}`);
-        const node = addNode(name === "新しいシーン" ? "scene" : "folder");
+        const node = addNode(
+          {
+            "新しいシーン": "scene",
+            "新しいノート": "note",
+            "新しいフォルダー": "folder",
+          }[name],
+        );
         await afterMenuItemClick({ clickIndex: clicks, node, addNode });
       },
     }),
     keyboard: {
       press: async (key) => {
         calls.push(`press ${key}`);
+      },
+      insertText: async (value) => {
+        typedBody = value;
+        assert.equal(nodes.at(-1).nodeType, "note");
+        if (persistNoteBody) {
+          nodes.at(-1).content = JSON.stringify({ text: value });
+        }
       },
     },
   };
@@ -242,6 +271,7 @@ function createFakeTreeUi({
       return {
         rows: nodes
           .filter((node) => node.nodeType === nodeType)
+          .filter((node) => !sql.includes("AND id = ?") || node.id === params[0])
           .reverse()
           .map(({ id, projectId, title, content }) => ({
             id,
@@ -268,6 +298,24 @@ function createFakeTreeUi({
     clickCalls: () => calls.filter((call) => call.startsWith("click ")),
   };
 }
+
+test("note autosave requires saved status and the new note's SQLite body", async () => {
+  const saved = createFakeTreeUi({
+    existing: [{ id: "old-note", nodeType: "note" }],
+  });
+  assert.equal(
+    await writeNoteAndAssertAutosave(saved.harness, saved.page),
+    "note-created-1",
+  );
+
+  for (const options of [{ noteSavedStatus: false }, { persistNoteBody: false }]) {
+    const incomplete = createFakeTreeUi(options);
+    await assert.rejects(
+      writeNoteAndAssertAutosave(incomplete.harness, incomplete.page),
+      /timeout waiting for note autosave in SQLite and editor/,
+    );
+  }
+});
 
 test("created node selection compares ids as strings in the given order", () => {
   const existing = new Set(["1", "scene-old"]);

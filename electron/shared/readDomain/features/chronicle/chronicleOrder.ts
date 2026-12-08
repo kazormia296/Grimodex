@@ -2,8 +2,8 @@
  * 年表の出来事の並び（CED/1 の K1）と、現在地との前後の判定（K2・K2a、DR-CED-5・6）。
  *
  * 裏の並び（ordinal）は、同じ日時の出来事の間の順にだけ使う。前後は日時の幅で決める。
- * 「今の場面」の印（今の場面に結び付いた出来事）は、この関数では扱わない
- * （CPL/1 が、呼び出す側で付ける）。純粋な関数だけ。
+ * 「今の場面」の印（今の場面に結び付いた出来事）は、日時の前後とは別に、
+ * chronicleSceneMarker（CPL/1）が付ける。純粋な関数だけ。
  */
 import { cmpKeys } from "../tree/fractionalIndex.js";
 import {
@@ -14,7 +14,7 @@ import {
   eventSpan,
 } from "./chronicleSpan.js";
 import type { ChronicleCalendar } from "./chronicleTime.js";
-import type { EventRow } from "./eventRows.js";
+import type { EventRow, SceneEventRow } from "./eventRows.js";
 
 /** 現在地から見た出来事の位置。これまで／同時進行／これから／不明。 */
 export type ChronicleRelation = "before" | "concurrent" | "after" | "unknown";
@@ -110,4 +110,49 @@ export function classifyEventRelation(
     anchorSpan(anchor, calendar),
     anchor.source === "proxy",
   );
+}
+
+/** 基準の場面から見た出来事の印（CPL/1 の W1）。current は「今の場面」。 */
+export type ChronicleScenePosition = ChronicleRelation | "current";
+
+export interface ChronicleSceneMark {
+  /** AI の道具に渡す印。基準の場面に結び付いた出来事は current（W2）。 */
+  position: ChronicleScenePosition;
+  /** 日時だけの前後（K2・K2a）。印が current でも、この値は変わらない。 */
+  relation: ChronicleRelation;
+}
+
+/**
+ * 基準の場面から、出来事ごとの印を返す関数を作る（CPL/1 の W1〜W4、問 146）。
+ * 基準の場面に結び付いた出来事は、日時が無くても、日時が先でも、現在地が
+ * 決まらなくても current。ほかは日時の前後と同じ。基準の場面が無ければ、
+ * どれも current にしない。確度（W5）は、呼び出す側が並べて返す。
+ *
+ * 自動のまとめに入れる出来事は、position で選ばない。結び付いた「後」や
+ * 日時なしの出来事まで増える（問 146：測定の後の確認まで広げない）。
+ */
+export function chronicleSceneMarker({
+  sceneId,
+  sceneEvents,
+  anchor,
+  calendar,
+}: {
+  sceneId: string | null;
+  sceneEvents: readonly Pick<SceneEventRow, "sceneId" | "eventId">[];
+  anchor: ChronicleAnchorSpanInput | null;
+  calendar: ChronicleCalendar | null;
+}): (
+  event: ChronicleEventSpanRow & Pick<EventRow, "id">,
+) => ChronicleSceneMark {
+  const linked = new Set(
+    sceneEvents
+      .filter((link) => link.sceneId === sceneId)
+      .map((link) => link.eventId),
+  );
+  return (event) => {
+    const relation = anchor
+      ? classifyEventRelation(event, anchor, calendar)
+      : "unknown";
+    return { position: linked.has(event.id) ? "current" : relation, relation };
+  };
 }

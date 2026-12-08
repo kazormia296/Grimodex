@@ -42,6 +42,7 @@ vi.mock("sonner", () => ({ toast: { error: mocks.toastError } }));
 
 const COUNTS = {
   bound: 0,
+  unbound: 0,
   restored: 0,
   unchanged: 0,
   conflict: 0,
@@ -206,6 +207,33 @@ describe("LearnedRulesSection", () => {
       "retired-rev-1",
     );
     expect(useCodexStructureExtractionStore.getState().projection).toBeNull();
+  });
+
+  it("負の規則は読み上げ用の文と専用の撤回説明を出し、失敗時は撤回した版だけを再試行する", async () => {
+    mocks.list.mockResolvedValue([ruleRow({ kind: "cannot-link-surface" })]);
+    mocks.reapply.mockRejectedValueOnce(new Error("busy"));
+    const dialog = await openConfirm();
+    const row = screen.getByTestId("codex-learned-rule-rev-1");
+    expect(row).toHaveTextContent("「ミラ」× この項目");
+    expect(row).toHaveTextContent("作品全体");
+    expect(
+      within(row).getByText("「ミラ」をこの項目に結ばない"),
+    ).toBeInTheDocument();
+    expect(dialog).toHaveTextContent(
+      "次の解析から、この項目はまた候補になります。今の確認待ちで外した結び先はそのままです。",
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "撤回する" }));
+    const failed = await screen.findByTestId("codex-learned-rules-failed");
+    fireEvent.click(
+      within(failed).getByRole("button", { name: "もう一度反映する" }),
+    );
+    const done = await screen.findByTestId("codex-learned-rules-done");
+    expect(done).not.toHaveTextContent("結び先を外しました");
+    expect(mocks.retire).toHaveBeenCalledTimes(1);
+    expect(mocks.reapply.mock.calls).toEqual([
+      ["project-1", "retired-rev-1"],
+      ["project-1", "retired-rev-1"],
+    ]);
   });
 
   it("撤回そのものが失敗したら、当て直しを呼ばずに知らせ、確認画面の控えは捨てる", async () => {

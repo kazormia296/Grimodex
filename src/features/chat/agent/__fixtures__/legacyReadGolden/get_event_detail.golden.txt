@@ -13,7 +13,7 @@
       "result": {
         "name": "get_event_detail",
         "summary": "Event '老魔術師との出会い'",
-        "tokensUsed": 544,
+        "tokensUsed": 700,
         "content": {
           "id": "ev-meet",
           "title": "老魔術師との出会い",
@@ -29,6 +29,7 @@
           "startDate": "1015年第1日",
           "endDate": null,
           "precision": "exact",
+          "position": "current",
           "primaryCharacter": "アリア",
           "location": "古い塔",
           "participants": [
@@ -58,10 +59,20 @@
               "cause": "老魔術師との出会い",
               "effect": "老魔術師の死"
             }
-          ]
+          ],
+          "currentScene": {
+            "id": "n-s1",
+            "title": "出会い",
+            "time": {
+              "source": "stamped",
+              "startTime": 5400,
+              "formattedDate": "1015年第1日",
+              "precision": "exact"
+            }
+          }
         }
       },
-      "contentJson": "{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"note\":null,\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1015年第1日\",\"endDate\":null,\"precision\":\"exact\",\"primaryCharacter\":\"アリア\",\"location\":\"古い塔\",\"participants\":[{\"codexId\":\"c-aria\",\"name\":\"アリア\",\"role\":\"主役\"},{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"助言者\"}],\"scenes\":[{\"sceneId\":\"n-s1\",\"title\":\"出会い\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"},{\"cause\":\"老魔術師との出会い\",\"effect\":\"老魔術師の死\"}]}"
+      "contentJson": "{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"note\":null,\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1015年第1日\",\"endDate\":null,\"precision\":\"exact\",\"position\":\"current\",\"primaryCharacter\":\"アリア\",\"location\":\"古い塔\",\"participants\":[{\"codexId\":\"c-aria\",\"name\":\"アリア\",\"role\":\"主役\"},{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"助言者\"}],\"scenes\":[{\"sceneId\":\"n-s1\",\"title\":\"出会い\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"},{\"cause\":\"老魔術師との出会い\",\"effect\":\"老魔術師の死\"}],\"currentScene\":{\"id\":\"n-s1\",\"title\":\"出会い\",\"time\":{\"source\":\"stamped\",\"startTime\":5400,\"formattedDate\":\"1015年第1日\",\"precision\":\"exact\"}}}"
     },
     {
       "case": "rows: S3（戦争が見えるので relation も出る）",
@@ -75,7 +86,7 @@
       "result": {
         "name": "get_event_detail",
         "summary": "Event '老魔術師との出会い'",
-        "tokensUsed": 544,
+        "tokensUsed": 695,
         "content": {
           "id": "ev-meet",
           "title": "老魔術師との出会い",
@@ -91,6 +102,7 @@
           "startDate": "1015年第1日",
           "endDate": null,
           "precision": "exact",
+          "position": "after",
           "primaryCharacter": "アリア",
           "location": "古い塔",
           "participants": [
@@ -120,10 +132,20 @@
               "cause": "老魔術師との出会い",
               "effect": "老魔術師の死"
             }
-          ]
+          ],
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "1010年",
+              "precision": "exact"
+            }
+          }
         }
       },
-      "contentJson": "{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"note\":null,\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1015年第1日\",\"endDate\":null,\"precision\":\"exact\",\"primaryCharacter\":\"アリア\",\"location\":\"古い塔\",\"participants\":[{\"codexId\":\"c-aria\",\"name\":\"アリア\",\"role\":\"主役\"},{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"助言者\"}],\"scenes\":[{\"sceneId\":\"n-s1\",\"title\":\"出会い\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"},{\"cause\":\"老魔術師との出会い\",\"effect\":\"老魔術師の死\"}]}"
+      "contentJson": "{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"note\":null,\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1015年第1日\",\"endDate\":null,\"precision\":\"exact\",\"position\":\"after\",\"primaryCharacter\":\"アリア\",\"location\":\"古い塔\",\"participants\":[{\"codexId\":\"c-aria\",\"name\":\"アリア\",\"role\":\"主役\"},{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"助言者\"}],\"scenes\":[{\"sceneId\":\"n-s1\",\"title\":\"出会い\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"},{\"cause\":\"老魔術師との出会い\",\"effect\":\"老魔術師の死\"}],\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"1010年\",\"precision\":\"exact\"}}}"
     },
     {
       "case": "rows: 場所・主役・暦整形済みの日付",
@@ -137,7 +159,7 @@
       "result": {
         "name": "get_event_detail",
         "summary": "Event 'アリアの誕生'",
-        "tokensUsed": 370,
+        "tokensUsed": 522,
         "content": {
           "id": "ev-birth",
           "title": "アリアの誕生",
@@ -153,6 +175,7 @@
           "startDate": "1000年第1日",
           "endDate": null,
           "precision": "exact",
+          "position": "before",
           "primaryCharacter": "アリア",
           "location": null,
           "participants": [],
@@ -162,10 +185,20 @@
               "title": "出会い"
             }
           ],
-          "relations": []
+          "relations": [],
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "1010年",
+              "precision": "exact"
+            }
+          }
         }
       },
-      "contentJson": "{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"note\":\"春に生まれた\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1000年第1日\",\"endDate\":null,\"precision\":\"exact\",\"primaryCharacter\":\"アリア\",\"location\":null,\"participants\":[],\"scenes\":[{\"sceneId\":\"n-s1\",\"title\":\"出会い\"}],\"relations\":[]}"
+      "contentJson": "{\"id\":\"ev-birth\",\"title\":\"アリアの誕生\",\"note\":\"春に生まれた\",\"kind\":\"birth\",\"ordinal\":\"a0\",\"startTime\":0,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1000年第1日\",\"endDate\":null,\"precision\":\"exact\",\"position\":\"before\",\"primaryCharacter\":\"アリア\",\"location\":null,\"participants\":[],\"scenes\":[{\"sceneId\":\"n-s1\",\"title\":\"出会い\"}],\"relations\":[],\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"1010年\",\"precision\":\"exact\"}}}"
     },
     {
       "case": "rows: UI 言語が en",
@@ -180,7 +213,7 @@
       "result": {
         "name": "get_event_detail",
         "summary": "Event '老魔術師との出会い'",
-        "tokensUsed": 543,
+        "tokensUsed": 698,
         "content": {
           "id": "ev-meet",
           "title": "老魔術師との出会い",
@@ -196,6 +229,7 @@
           "startDate": "1, 1015",
           "endDate": null,
           "precision": "exact",
+          "position": "after",
           "primaryCharacter": "アリア",
           "location": "古い塔",
           "participants": [
@@ -225,10 +259,20 @@
               "cause": "老魔術師との出会い",
               "effect": "老魔術師の死"
             }
-          ]
+          ],
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "Year 1010",
+              "precision": "exact"
+            }
+          }
         }
       },
-      "contentJson": "{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"note\":null,\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1, 1015\",\"endDate\":null,\"precision\":\"exact\",\"primaryCharacter\":\"アリア\",\"location\":\"古い塔\",\"participants\":[{\"codexId\":\"c-aria\",\"name\":\"アリア\",\"role\":\"主役\"},{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"助言者\"}],\"scenes\":[{\"sceneId\":\"n-s1\",\"title\":\"出会い\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"},{\"cause\":\"老魔術師との出会い\",\"effect\":\"老魔術師の死\"}]}"
+      "contentJson": "{\"id\":\"ev-meet\",\"title\":\"老魔術師との出会い\",\"note\":null,\"kind\":\"generic\",\"ordinal\":\"a2\",\"startTime\":5400,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1, 1015\",\"endDate\":null,\"precision\":\"exact\",\"position\":\"after\",\"primaryCharacter\":\"アリア\",\"location\":\"古い塔\",\"participants\":[{\"codexId\":\"c-aria\",\"name\":\"アリア\",\"role\":\"主役\"},{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"助言者\"}],\"scenes\":[{\"sceneId\":\"n-s1\",\"title\":\"出会い\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"},{\"cause\":\"老魔術師との出会い\",\"effect\":\"老魔術師の死\"}],\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"Year 1010\",\"precision\":\"exact\"}}}"
     },
     {
       "case": "secret: S1 でも secret の戦争は読める",
@@ -242,7 +286,7 @@
       "result": {
         "name": "get_event_detail",
         "summary": "Event '魔術戦争'",
-        "tokensUsed": 453,
+        "tokensUsed": 608,
         "content": {
           "id": "ev-war",
           "title": "魔術戦争",
@@ -258,6 +302,7 @@
           "startDate": "1010年",
           "endDate": "1010年",
           "precision": "exact",
+          "position": "before",
           "primaryCharacter": null,
           "location": null,
           "participants": [
@@ -278,10 +323,20 @@
               "cause": "魔術戦争",
               "effect": "老魔術師との出会い"
             }
-          ]
+          ],
+          "currentScene": {
+            "id": "n-s1",
+            "title": "出会い",
+            "time": {
+              "source": "stamped",
+              "startTime": 5400,
+              "formattedDate": "1015年第1日",
+              "precision": "exact"
+            }
+          }
         }
       },
-      "contentJson": "{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"note\":\"昔の戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"endTime\":3700,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"year\",\"endGranularity\":\"year\",\"startDate\":\"1010年\",\"endDate\":\"1010年\",\"precision\":\"exact\",\"primaryCharacter\":null,\"location\":null,\"participants\":[{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"参戦者\"}],\"scenes\":[{\"sceneId\":\"n-s3\",\"title\":\"裏切り\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"}]}"
+      "contentJson": "{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"note\":\"昔の戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"endTime\":3700,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"year\",\"endGranularity\":\"year\",\"startDate\":\"1010年\",\"endDate\":\"1010年\",\"precision\":\"exact\",\"position\":\"before\",\"primaryCharacter\":null,\"location\":null,\"participants\":[{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"参戦者\"}],\"scenes\":[{\"sceneId\":\"n-s3\",\"title\":\"裏切り\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"}],\"currentScene\":{\"id\":\"n-s1\",\"title\":\"出会い\",\"time\":{\"source\":\"stamped\",\"startTime\":5400,\"formattedDate\":\"1015年第1日\",\"precision\":\"exact\"}}}"
     },
     {
       "case": "hidden: S3 では戦争が見える",
@@ -295,7 +350,7 @@
       "result": {
         "name": "get_event_detail",
         "summary": "Event '魔術戦争'",
-        "tokensUsed": 453,
+        "tokensUsed": 606,
         "content": {
           "id": "ev-war",
           "title": "魔術戦争",
@@ -311,6 +366,7 @@
           "startDate": "1010年",
           "endDate": "1010年",
           "precision": "exact",
+          "position": "current",
           "primaryCharacter": null,
           "location": null,
           "participants": [
@@ -331,10 +387,20 @@
               "cause": "魔術戦争",
               "effect": "老魔術師との出会い"
             }
-          ]
+          ],
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "1010年",
+              "precision": "exact"
+            }
+          }
         }
       },
-      "contentJson": "{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"note\":\"昔の戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"endTime\":3700,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"year\",\"endGranularity\":\"year\",\"startDate\":\"1010年\",\"endDate\":\"1010年\",\"precision\":\"exact\",\"primaryCharacter\":null,\"location\":null,\"participants\":[{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"参戦者\"}],\"scenes\":[{\"sceneId\":\"n-s3\",\"title\":\"裏切り\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"}]}"
+      "contentJson": "{\"id\":\"ev-war\",\"title\":\"魔術戦争\",\"note\":\"昔の戦争\",\"kind\":\"generic\",\"ordinal\":\"a1\",\"startTime\":3600,\"endTime\":3700,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"year\",\"endGranularity\":\"year\",\"startDate\":\"1010年\",\"endDate\":\"1010年\",\"precision\":\"exact\",\"position\":\"current\",\"primaryCharacter\":null,\"location\":null,\"participants\":[{\"codexId\":\"c-mage\",\"name\":\"老魔術師\",\"role\":\"参戦者\"}],\"scenes\":[{\"sceneId\":\"n-s3\",\"title\":\"裏切り\"}],\"relations\":[{\"cause\":\"魔術戦争\",\"effect\":\"老魔術師との出会い\"}],\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"1010年\",\"precision\":\"exact\"}}}"
     },
     {
       "case": "secret: 恒久秘匿の死もどの場面でも読める",
@@ -348,7 +414,7 @@
       "result": {
         "name": "get_event_detail",
         "summary": "Event '老魔術師の死'",
-        "tokensUsed": 381,
+        "tokensUsed": 532,
         "content": {
           "id": "ev-death",
           "title": "老魔術師の死",
@@ -364,6 +430,7 @@
           "startDate": "1020年第1日",
           "endDate": null,
           "precision": "exact",
+          "position": "after",
           "primaryCharacter": "老魔術師",
           "location": null,
           "participants": [],
@@ -373,10 +440,20 @@
               "cause": "老魔術師との出会い",
               "effect": "老魔術師の死"
             }
-          ]
+          ],
+          "currentScene": {
+            "id": "n-s3",
+            "title": "裏切り",
+            "time": {
+              "source": "stamped",
+              "startTime": 3600,
+              "formattedDate": "1010年",
+              "precision": "exact"
+            }
+          }
         }
       },
-      "contentJson": "{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"note\":\"恒久的に秘匿\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1020年第1日\",\"endDate\":null,\"precision\":\"exact\",\"primaryCharacter\":\"老魔術師\",\"location\":null,\"participants\":[],\"scenes\":[],\"relations\":[{\"cause\":\"老魔術師との出会い\",\"effect\":\"老魔術師の死\"}]}"
+      "contentJson": "{\"id\":\"ev-death\",\"title\":\"老魔術師の死\",\"note\":\"恒久的に秘匿\",\"kind\":\"death\",\"ordinal\":\"a3\",\"startTime\":7200,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":\"1020年第1日\",\"endDate\":null,\"precision\":\"exact\",\"position\":\"after\",\"primaryCharacter\":\"老魔術師\",\"location\":null,\"participants\":[],\"scenes\":[],\"relations\":[{\"cause\":\"老魔術師との出会い\",\"effect\":\"老魔術師の死\"}],\"currentScene\":{\"id\":\"n-s3\",\"title\":\"裏切り\",\"time\":{\"source\":\"stamped\",\"startTime\":3600,\"formattedDate\":\"1010年\",\"precision\":\"exact\"}}}"
     },
     {
       "case": "empty: 存在しない id",
@@ -440,7 +517,7 @@
       "result": {
         "name": "get_event_detail",
         "summary": "Event '他作品の出来事'",
-        "tokensUsed": 414,
+        "tokensUsed": 563,
         "content": {
           "id": "x-ev-1",
           "title": "他作品の出来事",
@@ -456,6 +533,7 @@
           "startDate": null,
           "endDate": null,
           "precision": "exact",
+          "position": "current",
           "primaryCharacter": "アリア",
           "location": null,
           "participants": [
@@ -471,10 +549,20 @@
               "title": "出会い"
             }
           ],
-          "relations": []
+          "relations": [],
+          "currentScene": {
+            "id": "x-s1",
+            "title": "出会い",
+            "time": {
+              "source": "stamped",
+              "startTime": 100,
+              "formattedDate": null,
+              "precision": "exact"
+            }
+          }
         }
       },
-      "contentJson": "{\"id\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"note\":null,\"kind\":\"generic\",\"ordinal\":\"a0\",\"startTime\":100,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":null,\"endDate\":null,\"precision\":\"exact\",\"primaryCharacter\":\"アリア\",\"location\":null,\"participants\":[{\"codexId\":\"x-c-aria\",\"name\":\"アリア\",\"role\":\"他作品の主役\"}],\"scenes\":[{\"sceneId\":\"x-s1\",\"title\":\"出会い\"}],\"relations\":[]}"
+      "contentJson": "{\"id\":\"x-ev-1\",\"title\":\"他作品の出来事\",\"note\":null,\"kind\":\"generic\",\"ordinal\":\"a0\",\"startTime\":100,\"endTime\":null,\"startMinute\":null,\"endMinute\":null,\"startGranularity\":\"day\",\"endGranularity\":\"none\",\"startDate\":null,\"endDate\":null,\"precision\":\"exact\",\"position\":\"current\",\"primaryCharacter\":\"アリア\",\"location\":null,\"participants\":[{\"codexId\":\"x-c-aria\",\"name\":\"アリア\",\"role\":\"他作品の主役\"}],\"scenes\":[{\"sceneId\":\"x-s1\",\"title\":\"出会い\"}],\"relations\":[],\"currentScene\":{\"id\":\"x-s1\",\"title\":\"出会い\",\"time\":{\"source\":\"stamped\",\"startTime\":100,\"formattedDate\":null,\"precision\":\"exact\"}}}"
     },
     {
       "case": "no-project",

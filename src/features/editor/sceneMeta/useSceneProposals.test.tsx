@@ -7,6 +7,7 @@ import {
   type SceneProposalPage,
 } from "@/application/narrative-extraction/nativeApi";
 import {
+  collectSceneProposals,
   useSceneProposals,
   type UseSceneProposalsArgs,
 } from "./useSceneProposals";
@@ -73,6 +74,33 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("collectSceneProposals", () => {
+  it("reads all pages for the given scene and keeps the first revision of each proposal", async () => {
+    const first = proposal("p1");
+    const second = proposal("p2");
+    list.mockResolvedValueOnce(page([first], "next"));
+    list.mockResolvedValueOnce(
+      page([{ ...first, revisionId: "repeat" }, second]),
+    );
+    await expect(collectSceneProposals(query, () => false)).resolves.toEqual([
+      first,
+      second,
+    ]);
+    expect(list.mock.calls).toEqual([[query], [{ ...query, cursor: "next" }]]);
+  });
+
+  it("stops before requesting another page when stopped during a read", async () => {
+    const pending = deferredPage();
+    list.mockReturnValueOnce(pending.promise);
+    let stop = false;
+    const scan = collectSceneProposals(query, () => stop);
+    stop = true;
+    pending.resolve(page([proposal("p1")], "next"));
+    await expect(scan).resolves.toBeNull();
+    expect(list).toHaveBeenCalledExactlyOnceWith(query);
+  });
+});
+
 describe("useSceneProposals", () => {
   it("waits until opening, then retains the result while closed and on reopening", async () => {
     const items = [proposal("p1")];
@@ -124,7 +152,7 @@ describe("useSceneProposals", () => {
     rerender(closed);
     expect(list).toHaveBeenCalledTimes(1);
     rerender({ ...closed, refreshKey: 1 });
-    expect(list.mock.calls).toEqual([[query], [query]]);
+    await waitFor(() => expect(list.mock.calls).toEqual([[query], [query]]));
     expect(result.current).toMatchObject({
       status: "idle",
       items: initialItems,
@@ -135,7 +163,7 @@ describe("useSceneProposals", () => {
       status: "idle",
       items: refreshedItems,
     });
-    expect(list).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
   });
 
   it("ignores refreshKey changes while closed before the initial read", async () => {
@@ -191,7 +219,7 @@ describe("useSceneProposals", () => {
       void result.current.loadMore();
     });
     expect(result.current.loadingMore).toBe(true);
-    expect(list).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
     expect(list).toHaveBeenLastCalledWith({ ...query, cursor: "next" });
 
     await act(async () =>
@@ -222,6 +250,7 @@ describe("useSceneProposals", () => {
       const { result, rerender } = mount();
       await waitFor(() => expect(result.current.status).toBe("ready"));
       act(() => void result.current.reload());
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
 
       rerender(next);
       expect(result.current).toMatchObject({
@@ -249,7 +278,7 @@ describe("useSceneProposals", () => {
     },
   );
 
-  it("uses refreshKey only when ready and keeps the visible result during refresh", async () => {
+  it("coalesces signals during the initial read and keeps the result during refresh", async () => {
     const initial = deferredPage();
     const refreshed = deferredPage();
     const items = [proposal("initial")];
@@ -265,11 +294,9 @@ describe("useSceneProposals", () => {
     await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
     expect(result.current.status).toBe("loading");
     rerender({ ...open, refreshKey: 2 });
+    rerender({ ...open, refreshKey: 3 });
     expect(list).toHaveBeenCalledTimes(1);
     await act(async () => initial.resolve(page(items, "next")));
-    expect(list).toHaveBeenCalledTimes(1);
-
-    rerender({ ...open, refreshKey: 3 });
     expect(list).toHaveBeenCalledTimes(2);
     expect(list).toHaveBeenLastCalledWith(query);
     expect(result.current).toMatchObject({
@@ -280,6 +307,7 @@ describe("useSceneProposals", () => {
     });
     const newItems = [proposal("refreshed")];
     await act(async () => refreshed.resolve(page(newItems)));
+    expect(list).toHaveBeenCalledTimes(2);
     expect(result.current).toMatchObject({
       status: "ready",
       items: newItems,
@@ -306,14 +334,13 @@ describe("useSceneProposals", () => {
       }),
     );
     rerender({ ...open, refreshKey: 1 });
-    expect(list).toHaveBeenCalledTimes(1);
-
-    await act(() => result.current.reload());
-    expect(result.current).toMatchObject({
-      status: "ready",
-      items,
-      error: null,
-    });
+    await waitFor(() =>
+      expect(result.current).toMatchObject({
+        status: "ready",
+        items,
+        error: null,
+      }),
+    );
     rerender({ ...open, refreshKey: 2 });
     await waitFor(() =>
       expect(result.current).toMatchObject({
@@ -361,30 +388,38 @@ describe("useSceneProposals", () => {
     });
   });
 
-  it("lets reload replace the loaded pages and discard an in-flight loadMore", async () => {
-    const late = deferredPage();
-    const reloaded = deferredPage();
+  it("queues one refresh behind loadMore and follows the new cursors for all visible pages", async () => {
+    const next = deferredPage();
+    const refreshed = deferredPage();
     list
       .mockResolvedValueOnce(page([proposal("p1")], "second"))
-      .mockResolvedValueOnce(page([proposal("p2")], "third"))
-      .mockReturnValueOnce(late.promise)
-      .mockReturnValueOnce(reloaded.promise);
-    const { result } = mount();
+      .mockReturnValueOnce(next.promise)
+      .mockReturnValueOnce(refreshed.promise)
+      .mockResolvedValueOnce(page([proposal("new-p2")]));
+    const { result, rerender } = mount();
     await waitFor(() => expect(result.current.status).toBe("ready"));
-    await act(() => result.current.loadMore());
 
     act(() => void result.current.loadMore());
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
     act(() => void result.current.reload());
-    await act(() => result.current.loadMore());
-    expect(list).toHaveBeenCalledTimes(4);
+    rerender({ ...open, refreshKey: 1 });
+    expect(list).toHaveBeenCalledTimes(2);
+    await act(async () => next.resolve(page([proposal("p2")], "third")));
+    expect(list).toHaveBeenCalledTimes(3);
     expect(list).toHaveBeenLastCalledWith(query);
+    expect(result.current.items.map((item) => item.proposalId)).toEqual([
+      "p1",
+      "p2",
+    ]);
 
-    const items = [proposal("reloaded")];
-    await act(async () => reloaded.resolve(page(items)));
-    await act(async () => late.resolve(page([proposal("late")], "stale")));
+    await act(async () =>
+      refreshed.resolve(page([proposal("new-p1")], "new-second")),
+    );
+    expect(list).toHaveBeenCalledTimes(4);
+    expect(list).toHaveBeenLastCalledWith({ ...query, cursor: "new-second" });
     expect(result.current).toMatchObject({
       status: "ready",
-      items,
+      items: [proposal("new-p1"), proposal("new-p2")],
       hasMore: false,
       loadingMore: false,
     });

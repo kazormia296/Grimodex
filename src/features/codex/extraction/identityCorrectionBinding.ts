@@ -7,6 +7,8 @@ import type { BindCodexEntityPayload } from "@/features/narrative-extraction/pro
 import type { IdentityCorrectionSurfaceResolution } from "../../../../electron/shared/ipcContract";
 import type { CodexStructureCatalogSnapshot } from "../codexStructureExtractionStore";
 
+export const MAX_RULE_REVISIONS_PER_ITEM = 16;
+
 export type IdentityCorrectionRuleSummary =
   | {
       readonly kind: "rule";
@@ -23,7 +25,10 @@ export function summarizeRuleOutcome(
 ): IdentityCorrectionRuleSummary | null {
   const ruleRevisionIds: string[] = [];
   const addRevisionId = (revisionId: string) => {
-    if (!ruleRevisionIds.includes(revisionId) && ruleRevisionIds.length < 16) {
+    if (
+      !ruleRevisionIds.includes(revisionId) &&
+      ruleRevisionIds.length < MAX_RULE_REVISIONS_PER_ITEM
+    ) {
       ruleRevisionIds.push(revisionId);
     }
   };

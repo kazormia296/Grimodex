@@ -5,6 +5,9 @@ import { debugLog, errorDetail } from "@/lib/debugLog";
 import type { TreeNodeData } from "@/features/tree/types";
 import type { CodexEntry } from "./api";
 import * as phaseApi from "./phaseApi";
+import { writtenVersionOf } from "./writtenVersion";
+import { createOwnerStickyMemory } from "@/features/editor/stickies/ownerStickyMemory";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "./phaseApi";
 import { PhaseVersionConflictError } from "./phaseOcc";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -20,6 +23,11 @@ import {
 } from "./context/sceneTimeIndex";
 import { notifyIfWorkspaceQuarantined } from "@/features/concurrency/notifyWorkspaceQuarantined";
 import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
+import {
+  createEditorInstanceId,
+  type DocumentKey,
+} from "@/features/editor/document/documentKey";
 
 export interface PhaseState {
   /** Project-bound async work is allowed to publish only within this epoch. */
@@ -140,6 +148,35 @@ function advancePhaseHistoryVersion(
   phaseHistoryVersionAliases.set(phaseId, aliases);
 }
 
+const phaseFieldsWriterId = createEditorInstanceId("phase-fields");
+
+/**
+ * 独自項目だけの書込み。段階の版は進むが要約と本文は変わらないので、開いている欄と
+ * 中央に版の進みを知らせる。受け手は、持つ版がこの書込みの照合した版の時だけ進む。
+ */
+async function patchPhaseFields(input: {
+  phaseId: string;
+  baseVersion: number;
+  detailOverrides: phaseApi.PatchPhaseAggregateInput["detailOverrides"];
+}): Promise<phaseApi.PatchPhaseAggregateResult> {
+  const result = await phaseApi.patchPhaseAggregate(input);
+  const documentKey = {
+    kind: "codex",
+    id: result.phase.entryId,
+    phaseId: input.phaseId,
+  } satisfies DocumentKey;
+  announcePersistedBinding(
+    documentKey,
+    phaseFieldsWriterId,
+    { ...documentKey, loadedVersion: result.phase.version },
+    undefined,
+    undefined,
+    input.baseVersion,
+    input.baseVersion,
+  );
+  return result;
+}
+
 function notifyPhaseDocumentWrite(
   phase: Pick<CodexEntryPhase, "id" | "entryId">,
   opType: string,
@@ -148,6 +185,21 @@ function notifyPhaseDocumentWrite(
     { kind: "codex", id: phase.entryId, phaseId: phase.id },
     { domain: "codex", opType, entityId: phase.id },
   );
+}
+
+/**
+ * 段階の削除で連鎖して消える付箋の控え（画面のメモリだけ）。`capture` は段階を消す操作の
+ * 直前だけで呼び、`restore` は段階を作り直した後に呼ぶ。どちらも throw しない。
+ */
+function createPhaseStickyMemory(phase: { id: string; entryId: string }) {
+  const memory = createOwnerStickyMemory(getCurrentProjectId());
+  return {
+    capture: () =>
+      memory.capture(phase.id, [
+        { kind: "codex", id: phase.entryId, phaseId: phase.id },
+      ]),
+    restore: () => memory.restore(phase.id),
+  };
 }
 
 export const usePhaseStore = create<PhaseState>()((set, get) => ({
@@ -253,8 +305,10 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       const cap = {
         phase: { ...phase },
         projectEpoch: epoch,
-        deleteVersion: phase.version,
-        logicalVersion: phase.version,
+        // 読み直した行でなく、作成が書いた版。直後の外の変更を取り消しで消さない。
+        deleteVersion: writtenVersionOf(phase),
+        logicalVersion: writtenVersionOf(phase),
+        stickies: createPhaseStickyMemory(phase),
       };
       useGlobalHistoryStore.getState().push({
         kind: "phase",
@@ -267,6 +321,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         },
         retainOnVersionConflict: true,
         async undo() {
+          if (get().projectEpoch !== cap.projectEpoch) return;
+          await cap.stickies.capture();
           if (get().projectEpoch !== cap.projectEpoch) return;
           invalidatePhaseEntryLoads(cap.phase.entryId);
           cap.deleteVersion = resolvePhaseHistoryVersion(
@@ -309,11 +365,11 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             createdAt: cap.phase.createdAt,
             updatedAt: cap.phase.updatedAt,
           });
-          cap.deleteVersion = restored.version;
+          cap.deleteVersion = writtenVersionOf(restored);
           advancePhaseHistoryVersion(
             cap.phase.id,
             cap.logicalVersion,
-            restored.version,
+            cap.deleteVersion,
           );
           if (get().projectEpoch !== cap.projectEpoch) return;
           invalidatePhaseEntryLoads(cap.phase.entryId);
@@ -332,6 +388,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
             };
           });
           notifyPhaseDocumentWrite(restored, "phase.create.redo");
+          // 付箋は通知の後に戻す。この後は段階の一覧を書かない。
+          await cap.stickies.restore();
         },
       });
     }
@@ -424,7 +482,8 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       redoPatch: { ...data },
       projectEpoch: epoch,
       logicalBaseVersion: before.version,
-      logicalResultVersion: updated.version,
+      // 読み直した行でなく、この書込みが作った版。間の外の変更を戻さない。
+      logicalResultVersion: writtenVersionOf(updated),
     };
     useGlobalHistoryStore.getState().push({
       kind: "phase",
@@ -451,7 +510,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           advancePhaseHistoryVersion(
             cap.id,
             cap.logicalBaseVersion,
-            restored.version,
+            writtenVersionOf(restored),
           );
           set((state) => {
             if (state.projectEpoch !== cap.projectEpoch) return state;
@@ -481,7 +540,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           advancePhaseHistoryVersion(
             cap.id,
             cap.logicalResultVersion,
-            reapplied.version,
+            writtenVersionOf(reapplied),
           );
           set((state) => {
             if (state.projectEpoch !== cap.projectEpoch) return state;
@@ -514,6 +573,12 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       }
     }
     const beforeOverrides = [...(get().detailOverrides[id] ?? [])];
+    // 付箋は段階の削除で連鎖して消えるので、消す前に控える。
+    const stickies = beforePhase ? createPhaseStickyMemory(beforePhase) : null;
+    if (stickies) {
+      await stickies.capture();
+      if (get().projectEpoch !== epoch) return;
+    }
     invalidatePhaseEntryLoads(entryId);
 
     let deleted: boolean;
@@ -554,10 +619,11 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       notifyPhaseDocumentWrite(beforePhase, "phase.delete");
     }
 
-    if (!beforePhase) return;
+    if (!beforePhase || !stickies) return;
     if (useGlobalHistoryStore.getState().isReplaying) return;
 
     const cap = {
+      stickies,
       phase: { ...beforePhase },
       overrides: beforeOverrides.map((ov) => ({ ...ov })),
       projectEpoch: epoch,
@@ -594,32 +660,43 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           createdAt: cap.phase.createdAt,
           updatedAt: cap.phase.updatedAt,
         });
-        cap.redoDeleteVersion = restored.version;
+        const createdVersion = writtenVersionOf(restored);
+        // 作り直した直後に外が書いていたら、履歴の版をそれ以上進めず、後の Redo を拒ませる。
+        const intervened = restored.version !== createdVersion;
+        cap.redoDeleteVersion = createdVersion;
         advancePhaseHistoryVersion(
           cap.phase.id,
           cap.logicalVersion,
-          restored.version,
+          createdVersion,
         );
         if (get().projectEpoch !== cap.projectEpoch) return;
         // Restore detail overrides in one aggregate write (single version bump).
         let restoredOverrides = cap.overrides;
         if (cap.overrides.length > 0) {
+          // 消えた欄の分は除く（1 つでもあると全体が拒まれ、付箋も戻らない）。読めなければ
+          // 除かない。空になっても書き、版の照合を残す。
+          const writable = await phaseApi
+            .filterOverridesWithDefinition(cap.overrides)
+            .catch(() => cap.overrides);
           if (get().projectEpoch !== cap.projectEpoch) return;
           const patched = await phaseApi.patchPhaseAggregate({
             phaseId: cap.phase.id,
-            baseVersion: restored.version,
-            detailOverrides: cap.overrides.map((ov) => ({
+            // 読み戻した版でなく、作成が書いた版。直後の外の保存を上書きしない。
+            baseVersion: createdVersion,
+            detailOverrides: writable.map((ov) => ({
               definitionId: ov.definitionId,
               value: ov.value ?? null,
             })),
           });
           restored = patched.phase;
           restoredOverrides = patched.overrides;
-          advancePhaseHistoryVersion(
-            cap.phase.id,
-            cap.logicalVersion,
-            restored.version,
-          );
+          if (!intervened) {
+            advancePhaseHistoryVersion(
+              cap.phase.id,
+              cap.logicalVersion,
+              restored.version,
+            );
+          }
         }
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.phase.entryId);
@@ -640,8 +717,13 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           };
         });
         notifyPhaseDocumentWrite(restored, "phase.delete.undo");
+        // 付箋は通知の後に戻す。この後は段階の一覧を書かない。
+        await cap.stickies.restore();
       },
       async redo() {
+        if (get().projectEpoch !== cap.projectEpoch) return;
+        // 戻した後に足した付箋も次の取り消しで戻せるように、控え直す。
+        await cap.stickies.capture();
         if (get().projectEpoch !== cap.projectEpoch) return;
         invalidatePhaseEntryLoads(cap.phase.entryId);
         cap.redoDeleteVersion = resolvePhaseHistoryVersion(
@@ -734,7 +816,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
     let result: phaseApi.PatchPhaseAggregateResult;
     try {
-      result = await phaseApi.patchPhaseAggregate({
+      result = await patchPhaseFields({
         phaseId,
         baseVersion: loadedVersion,
         detailOverrides,
@@ -816,7 +898,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
               ];
         invalidatePhaseEntryLoads(cap.entryId);
         try {
-          const patched = await phaseApi.patchPhaseAggregate({
+          const patched = await patchPhaseFields({
             phaseId: cap.phaseId,
             baseVersion: currentPhase.version,
             detailOverrides: next,
@@ -871,7 +953,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         ];
         invalidatePhaseEntryLoads(cap.entryId);
         try {
-          const patched = await phaseApi.patchPhaseAggregate({
+          const patched = await patchPhaseFields({
             phaseId: cap.phaseId,
             baseVersion: currentPhase.version,
             detailOverrides: next,
@@ -934,7 +1016,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
 
     let result: phaseApi.PatchPhaseAggregateResult;
     try {
-      result = await phaseApi.patchPhaseAggregate({
+      result = await patchPhaseFields({
         phaseId,
         baseVersion: loadedVersion,
         detailOverrides,
@@ -1006,7 +1088,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         ];
         invalidatePhaseEntryLoads(cap.entryId);
         try {
-          const patched = await phaseApi.patchPhaseAggregate({
+          const patched = await patchPhaseFields({
             phaseId: cap.override.phaseId,
             baseVersion: currentPhase.version,
             detailOverrides: next,
@@ -1058,7 +1140,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
           }));
         invalidatePhaseEntryLoads(cap.entryId);
         try {
-          const patched = await phaseApi.patchPhaseAggregate({
+          const patched = await patchPhaseFields({
             phaseId: cap.override.phaseId,
             baseVersion: currentPhase.version,
             detailOverrides: next,

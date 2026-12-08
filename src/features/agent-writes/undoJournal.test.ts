@@ -53,6 +53,21 @@ describe("applyUndoJournal request identity lease", () => {
     expect(requestIds()[1]).toBe(requestIds()[0]);
   });
 
+  it("rotates after a confirmed refusal for added Codex content", async () => {
+    const refused = Object.assign(
+      new Error("CODEX_HISTORY_CONTENT_ADDED: refused"),
+      {
+        code: "CODEX_HISTORY_CONTENT_ADDED",
+      },
+    );
+    (invoke as Mock).mockRejectedValueOnce(refused);
+    await expect(applyUndoJournal("journal-refused", "undo")).rejects.toBe(
+      refused,
+    );
+    await applyUndoJournal("journal-refused", "undo");
+    expect(requestIds()[1]).not.toBe(requestIds()[0]);
+  });
+
   it("rotates after success for undo -> redo -> undo logical cycles", async () => {
     await applyUndoJournal("journal-cycle", "undo");
     await applyUndoJournal("journal-cycle", "redo");

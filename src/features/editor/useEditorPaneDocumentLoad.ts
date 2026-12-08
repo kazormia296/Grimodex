@@ -8,7 +8,10 @@ import { extractPlacedBeatPreview } from "@/features/editor/beat/placedBeatPrevi
 import { useUnplacedBeatsStore } from "@/features/editor/beat/unplacedBeatsStore";
 import { holdSceneVersionHandoff } from "./useEditorPaneSceneVersionHandoff";
 import { useWorkspaceStore } from "@/features/workspace/store";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  externalDocumentStateKey,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import {
   loadEditorDocument,
   targetFromTab,
@@ -35,10 +38,12 @@ import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
 import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
+import { clearStaleBodyMark } from "./staleBodyMarks";
 import {
   isSameDocumentAsShown,
   type DocumentLoadFailure,
 } from "./document/loadFailure";
+import { previousSceneSave } from "./document/previousSceneSave";
 import { getDocText } from "@/features/editor/RubyNode";
 import { useForeshadowNavStore } from "@/features/foreshadow/foreshadowNavStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
@@ -78,7 +83,7 @@ export interface EditorCursorState {
 interface EditorPaneDocumentLoadOptions {
   documentSession: Pick<
     EditorDocumentSession,
-    "mutationGate" | "setDirtyRef" | "setLoadedPhaseId"
+    "mutationGate" | "sceneBodyBaselineRef" | "setDirtyRef" | "setLoadedPhaseId"
   >;
   editor: TiptapEditor | null;
   nodeId: string;
@@ -164,6 +169,7 @@ export function useEditorPaneDocumentLoad({
 }: EditorPaneDocumentLoadOptions) {
   const {
     mutationGate,
+    sceneBodyBaselineRef,
     setDirtyRef: setIsDirtyRef,
     setLoadedPhaseId,
   } = documentSession;
@@ -183,6 +189,8 @@ export function useEditorPaneDocumentLoad({
   const preserveCurrentLoadedDocumentRef = useRef<string | null>(null);
   // 失敗した文書の画面。editor に残る本文は、最後に読込みを確定した文書のもの。
   const [failure, setFailure] = useState<DocumentLoadFailure | null>(null);
+  // 前の画面の保存が上限より遅れて終わった時に進め、読み直す。
+  const [saveFinishedNonce, setSaveFinishedNonce] = useState(0);
   const shownRef = useRef<{ editor: TiptapEditor; key: DocumentKey } | null>(
     null,
   );
@@ -205,6 +213,7 @@ export function useEditorPaneDocumentLoad({
     if (!editor || !nodeId) return;
 
     let cancelled = false;
+    const abandoned = new AbortController();
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -349,6 +358,22 @@ export function useEditorPaneDocumentLoad({
         // 保存禁止 (coreSave が skip)。途中失敗した doc を autosave が
         // 書き戻すと本文消失になるため。
 
+        // 閉じた画面の保存を待つのは、下の目印を持つ前。持ったまま待つと、この画面が
+        // 別の文書へ移った後も目印が残り、移った先で打った分が保存されない。
+        if (
+          target.kind === "tree" &&
+          target.nodeType === "scene" &&
+          target.storage === "database"
+        ) {
+          const previous = previousSceneSave(target, abandoned.signal, () =>
+            setSaveFinishedNonce((n) => n + 1),
+          );
+          if (previous) {
+            await previous;
+            if (isLoadStale()) return;
+          }
+        }
+
         // Hold the external-update guard for the entire scene-switch sequence
         // (setContent + authorship load + foreshadow load). Releasing it earlier
         // lets a fast typist trigger autosave while marks are mid-load, which
@@ -378,6 +403,7 @@ export function useEditorPaneDocumentLoad({
           });
           releaseVersionHold();
           if (isLoadStale()) return;
+          sceneBodyBaselineRef.current = loaded.sceneBodyBaseline ?? null;
           attemptedKey = documentKeyFromBinding(loaded.binding);
           let loadedBinding = loaded.binding;
           if (loaded.title !== undefined) {
@@ -395,6 +421,11 @@ export function useEditorPaneDocumentLoad({
           });
           // editor の本文が入れ替わったのはここ。後の段で失敗しても、残る本文はこの文書のもの。
           shownRef.current = { editor: editor!, key: attemptedKey };
+          clearStaleBodyMark(
+            externalDocumentStateKey(attemptedKey),
+            editorInstanceIdRef.current,
+            "body",
+          );
           if (loaded.binding.kind === "tree") {
             const contentLength =
               typeof loaded.content === "string"
@@ -425,6 +456,14 @@ export function useEditorPaneDocumentLoad({
                   preview,
                 );
                 if (isLoadStale()) return;
+                // この書込みは本文もビートも変えず、版だけを進める。土台の版も進める。
+                const baseline = sceneBodyBaselineRef.current;
+                if (baseline?.version === loaded.binding.loadedVersion) {
+                  sceneBodyBaselineRef.current = {
+                    ...baseline,
+                    version: loadedBinding.loadedVersion,
+                  };
+                }
                 announcePersistedBinding(
                   documentKeyFromBinding(loadedBinding),
                   editorInstanceIdRef.current,
@@ -700,6 +739,7 @@ export function useEditorPaneDocumentLoad({
           }
           loadedTimelapseDescriptorRef.current = null;
           mutationGate.failLoad();
+          sceneBodyBaselineRef.current = null;
           centerBody?.fail();
           setLoadedProjection(null, null, "", "");
           if (getFocusedEditor() === editorRef.current) {
@@ -740,6 +780,7 @@ export function useEditorPaneDocumentLoad({
     void switchScene().catch(() => {});
     return () => {
       cancelled = true;
+      abandoned.abort();
     };
   }, [
     nodeId,
@@ -759,6 +800,7 @@ export function useEditorPaneDocumentLoad({
     groupIndex,
     effectiveInputScopeKey,
     externalReloadNonce,
+    saveFinishedNonce,
     inputTargetProjectionKey,
     workspaceOpenRevision,
     workspaceSwitchInProgress,
@@ -768,6 +810,7 @@ export function useEditorPaneDocumentLoad({
     phaseResolutionMode,
     beginApplyingExternalUpdate,
     mutationGate,
+    sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
     setIsDirtyRef,
     setLoadedPhaseId,

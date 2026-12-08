@@ -20,15 +20,16 @@ use super::source_revision::ForegroundValidationControl;
 use super::with_immediate_transaction;
 use crate::change_events::AppendChangeEvent;
 use crate::identity_correction_resolve::{
-    resolve_surfaces, BindingResolution, SceneResolution, SurfaceInput,
+    normalize_surface, resolve_surfaces, BindingResolution, SceneResolution, SurfaceInput,
+    SurfaceResolution,
 };
 use crate::narrative_runtime_policy::require_narrative_extraction_allowed;
 
 const MAX_ITEMS: usize = 2_000;
-const MAX_RULE_REVISIONS_PER_ITEM: usize = 16;
 const MAX_PAYLOAD_JSON_BYTES: usize = 256 * 1024;
 const MAX_SURFACE_CHARS: usize = 512;
 const MAX_SCENE_IDS_PER_ITEM: usize = 2_000;
+const MAX_RULE_REVISIONS_PER_ITEM: usize = 16;
 // Why a Native-owned `stale` record did not append.
 const STALE_REVISION: &str = "revision-stale";
 const STALE_RULES: &str = "rules-changed";
@@ -37,6 +38,7 @@ const APPEND_SAVEPOINT: &str = "identity_correction_extraction_item";
 const APPLICATION_ROUTE: &str = "extraction";
 const APPLICATION_EVENT_KIND: &str = "identity-correction-application";
 const APPLICATION_OP_TYPE: &str = "identity-correction.application";
+const SURFACE_ENTRY_EXCLUDED: &str = "surface-entry-excluded";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -50,6 +52,7 @@ pub struct IdentityCorrectionExtractionApplyPayload {
 pub(super) enum Outcome {
     Applied,
     Unchanged,
+    Excluded,
     Conflict,
     SceneSplit,
     Stale,
@@ -59,7 +62,7 @@ impl Outcome {
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Applied => "applied",
-            Self::Unchanged => "unchanged",
+            Self::Unchanged | Self::Excluded => "unchanged",
             Self::Conflict => "conflict",
             Self::SceneSplit => "scene-split",
             Self::Stale => "stale",
@@ -70,6 +73,7 @@ impl Outcome {
         match self {
             Self::Applied => "rule-bound",
             Self::Unchanged => "already-bound",
+            Self::Excluded => SURFACE_ENTRY_EXCLUDED,
             Self::Conflict => "rule-conflict",
             Self::SceneSplit => "scene-split",
             Self::Stale => STALE_REVISION,
@@ -79,6 +83,7 @@ impl Outcome {
     fn from_input(outcome: &str, reason_code: &str) -> anyhow::Result<Self> {
         let parsed = match outcome {
             "applied" => Self::Applied,
+            "unchanged" if reason_code == SURFACE_ENTRY_EXCLUDED => Self::Excluded,
             "unchanged" => Self::Unchanged,
             "conflict" => Self::Conflict,
             "scene-split" => Self::SceneSplit,
@@ -100,6 +105,7 @@ struct ApplyItem {
     surface: String,
     scene_ids: Vec<String>,
     rule_revision_ids: Vec<String>,
+    excluded_rule_revision_ids: Vec<String>,
     outcome: Outcome,
     payload_json: Option<Value>,
     inheritance: Option<ReconciliationEnvelopeInheritance>,
@@ -140,7 +146,7 @@ impl From<Outcome> for OutcomeWire {
     fn from(value: Outcome) -> Self {
         match value {
             Outcome::Applied => Self::Applied,
-            Outcome::Unchanged => Self::Unchanged,
+            Outcome::Unchanged | Outcome::Excluded => Self::Unchanged,
             Outcome::Conflict => Self::Conflict,
             Outcome::SceneSplit => Self::SceneSplit,
             Outcome::Stale => Self::Stale,
@@ -224,7 +230,9 @@ pub fn identity_correction_extraction_apply_with_control(
 
             for (item, resolution) in items.iter().zip(&resolutions) {
                 control.check(GraphWorkStage::Source)?;
-                require_known_binding_rules(conn, &payload.project_id, &item.rule_revision_ids)?;
+                if item.outcome != Outcome::Excluded {
+                    require_known_binding_rules(conn, &payload.project_id, &item.rule_revision_ids)?;
+                }
                 let lineage = proposal_lineage(
                     conn,
                     &payload.project_id,
@@ -245,11 +253,33 @@ pub fn identity_correction_extraction_apply_with_control(
                     &item.scene_ids,
                 )?;
 
-                let claim = resolve_claim(
-                    item.outcome,
-                    &item.rule_revision_ids,
-                    &resolution.by_scene,
-                );
+                let exclusions = if item.outcome == Outcome::Excluded {
+                    &item.rule_revision_ids
+                } else {
+                    &item.excluded_rule_revision_ids
+                };
+                let current_exclusions = if exclusions.is_empty() {
+                    Vec::new()
+                } else {
+                    if !set_summaries.contains_key(&lineage.proposal_set_id) {
+                        let summary = proposal_set_summary(conn, &lineage.proposal_set_id)?;
+                        set_summaries.insert(lineage.proposal_set_id.clone(), summary);
+                    }
+                    validate_exclusions(
+                        conn,
+                        &payload.project_id,
+                        &item.surface,
+                        exclusions,
+                        resolution,
+                        &set_summaries[&lineage.proposal_set_id],
+                        &expected,
+                    )?
+                };
+                let claim = if item.outcome == Outcome::Excluded {
+                    (!current_exclusions.is_empty()).then_some(None)
+                } else {
+                    resolve_claim(item.outcome, &item.rule_revision_ids, &resolution.by_scene)
+                };
                 // The author decided on this proposal; never reopen it.
                 let stale_reason = if lineage.status != "unreviewed" {
                     Some(STALE_DECIDED)
@@ -331,18 +361,36 @@ pub fn identity_correction_extraction_apply_with_control(
                     .get_mut(outcome.as_str())
                     .expect("all Native outcomes have a count") += 1;
                 let input_revision_id = item.expected_revision_id.clone();
-                for rule_revision_id in &item.rule_revision_ids {
+                for (rule_revision_id, record_outcome, record_stale_reason) in item
+                    .rule_revision_ids
+                    .iter()
+                    .filter(|_| item.outcome != Outcome::Excluded)
+                    .map(|id| (id, outcome, stale_reason))
+                    .chain(current_exclusions.into_iter().map(|id| {
+                        // A changed positive claim leaves a separately verified exclusion valid.
+                        if outcome == Outcome::Stale && stale_reason != Some(STALE_RULES) {
+                            (id, Outcome::Stale, stale_reason)
+                        } else {
+                            (id, Outcome::Excluded, None)
+                        }
+                    }))
+                {
                     application_ids.push(insert_application_record(
                         conn,
                         &ApplicationRecord {
                             project_id: &payload.project_id,
                             origin_proposal_revision_id: &lineage.origin_revision_id,
                             input_proposal_revision_id: &input_revision_id,
-                            output_proposal_revision_id: revision_id.as_deref(),
+                            output_proposal_revision_id: if record_outcome == Outcome::Applied {
+                                revision_id.as_deref()
+                            } else {
+                                None
+                            },
                             rule_revision_id,
                             route: APPLICATION_ROUTE,
-                            outcome,
-                            reason_code: stale_reason.unwrap_or_else(|| outcome.reason_code()),
+                            outcome: record_outcome,
+                            reason_code: record_stale_reason
+                                .unwrap_or_else(|| record_outcome.reason_code()),
                             reapply_batch_id: &payload.run_id,
                         },
                     )?);
@@ -382,12 +430,13 @@ fn parse_item(value: &Value) -> anyhow::Result<ApplyItem> {
     let outcome_name = required_string(object, "outcome")?;
     let reason_code = required_string(object, "reasonCode")?;
     let outcome = Outcome::from_input(&outcome_name, &reason_code)?;
-    const COMMON_KEYS: [&str; 7] = [
+    const COMMON_KEYS: [&str; 8] = [
         "proposalId",
         "expectedRevisionId",
         "surface",
         "sceneIds",
         "ruleRevisionIds",
+        "excludedRuleRevisionIds",
         "outcome",
         "reasonCode",
     ];
@@ -424,13 +473,32 @@ fn parse_item(value: &Value) -> anyhow::Result<ApplyItem> {
         .get("ruleRevisionIds")
         .and_then(Value::as_array)
         .context("ruleRevisionIds must be an array")?;
+    let excluded_rule_revision_ids = match object.get("excludedRuleRevisionIds") {
+        Some(value) => {
+            anyhow::ensure!(
+                outcome != Outcome::Excluded,
+                "surface-entry-excluded must use ruleRevisionIds"
+            );
+            value
+                .as_array()
+                .context("excludedRuleRevisionIds must be an array")?
+                .as_slice()
+        }
+        None => &[],
+    };
     anyhow::ensure!(
-        !rule_revision_ids.is_empty() && rule_revision_ids.len() <= MAX_RULE_REVISIONS_PER_ITEM,
+        !rule_revision_ids.is_empty()
+            && rule_revision_ids
+                .len()
+                .saturating_add(excluded_rule_revision_ids.len())
+                <= MAX_RULE_REVISIONS_PER_ITEM,
         "ruleRevisionIds must contain between 1 and {MAX_RULE_REVISIONS_PER_ITEM} ids"
     );
-    let mut seen_rule_ids = HashSet::with_capacity(rule_revision_ids.len());
-    let rule_revision_ids = rule_revision_ids
+    let mut seen_rule_ids = HashSet::new();
+    let primary_rule_count = rule_revision_ids.len();
+    let mut rule_revision_ids = rule_revision_ids
         .iter()
+        .chain(excluded_rule_revision_ids)
         .map(|value| {
             let rule_id = value
                 .as_str()
@@ -443,6 +511,7 @@ fn parse_item(value: &Value) -> anyhow::Result<ApplyItem> {
             Ok(rule_id.to_string())
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let excluded_rule_revision_ids = rule_revision_ids.split_off(primary_rule_count);
 
     let (payload_json, inheritance) = if outcome == Outcome::Applied {
         let payload_json = object
@@ -491,6 +560,7 @@ fn parse_item(value: &Value) -> anyhow::Result<ApplyItem> {
         surface,
         scene_ids,
         rule_revision_ids,
+        excluded_rule_revision_ids,
         outcome,
         payload_json,
         inheritance,
@@ -532,6 +602,74 @@ fn require_known_binding_rules(
         );
     }
     Ok(())
+}
+
+fn validate_exclusions<'a>(
+    conn: &Connection,
+    project_id: &str,
+    surface: &str,
+    rule_revision_ids: &'a [String],
+    resolution: &SurfaceResolution,
+    set_summary: &Value,
+    expected: &Value,
+) -> anyhow::Result<Vec<&'a String>> {
+    let binding = expected
+        .pointer("/reviewPayload/binding")
+        .context("proposal has no binding")?;
+    let surface_key = normalize_surface(surface);
+    let mut revision = conn.prepare_cached(
+        "SELECT revision.surface_text, revision.entry_id
+           FROM identity_correction_rule_revisions revision
+           LEFT JOIN codex_entries target ON target.id = revision.entry_id
+          WHERE revision.id = ?1 AND revision.project_id = ?2
+            AND revision.kind = 'cannot-link-surface' AND revision.state = 'active'
+            AND (target.project_id IS NULL OR target.project_id = revision.project_id)",
+    )?;
+    let mut current = Vec::new();
+    for id in rule_revision_ids {
+        // Validate the immutable revision before dropping exclusions that are no longer current.
+        let (rule_surface, entry_id): (String, String) = revision
+            .query_row(params![id, project_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?
+            .context(
+                "identity correction rule revision is not a surface exclusion of the project",
+            )?;
+        anyhow::ensure!(
+            normalize_surface(&rule_surface) == surface_key,
+            "identity correction exclusion surface does not match the proposal"
+        );
+        let reference = saved_catalog_ref_for_entry(set_summary, &entry_id)
+            .context("excluded entry is missing from the saved catalog")?;
+        anyhow::ensure!(
+            binding.get("entityRef").and_then(Value::as_str) != Some(reference)
+                && !binding
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .any(
+                        |candidate| candidate.get("ref").and_then(Value::as_str) == Some(reference)
+                    ),
+            "excluded entry is still a binding or candidate in the proposal"
+        );
+        if resolution
+            .excluded_entries
+            .iter()
+            .any(|entry| &entry.rule_revision_id == id)
+        {
+            current.push(id);
+        }
+    }
+    if resolution
+        .by_scene
+        .iter()
+        .all(|scene| matches!(scene.outcome, BindingResolution::Bound { .. }))
+    {
+        current.clear();
+    }
+    Ok(current)
 }
 
 /// Compares the caller's claim with the current resolution (the renderer folds
@@ -579,7 +717,7 @@ fn resolve_claim<'a>(
         Outcome::Applied | Outcome::Unchanged => single.map(Some),
         Outcome::Conflict => conflict.then_some(None),
         Outcome::SceneSplit => (!conflict && bound > 0 && single.is_none()).then_some(None),
-        Outcome::Stale => None,
+        Outcome::Excluded | Outcome::Stale => None,
     }
 }
 
@@ -866,7 +1004,7 @@ mod tests {
     const PROJECT_ID: &str = "identity-correction-apply-project";
     const RUN_ID: &str = "identity-correction-apply-run";
     // Saved with the proposal set: K0001 is the rule entry, K0002 another one.
-    const SET_SUMMARY: &str = r#"{"catalog":{"entities":[{"ref":"K0001","sourceKey":"entry-1"},{"ref":"K0002","sourceKey":"entry-2"}],"types":[]}}"#;
+    const SET_SUMMARY: &str = r#"{"catalog":{"entities":[{"ref":"K0001","sourceKey":"entry-1"},{"ref":"K0002","sourceKey":"entry-2"},{"ref":"K0003","sourceKey":"entry-3"}],"types":[]}}"#;
 
     fn review_payload(surface: &str, binding: Value) -> Value {
         json!({
@@ -966,7 +1104,7 @@ mod tests {
                  VALUES ('foreign-revision', 'foreign-proposal', 1, '{}', '2026-01-01T00:00:00.000Z', 'test')",
                 [],
             )?;
-            for (entry, name) in [("entry-1", "Mira"), ("entry-2", "Ren")] {
+            for (entry, name) in [("entry-1", "Mira"), ("entry-2", "Ren"), ("entry-3", "Split")] {
                 conn.execute(
                     "INSERT INTO codex_entries (id, project_id, type, name)
                      VALUES (?1, ?2, 'character', ?3)",
@@ -1080,6 +1218,41 @@ mod tests {
                 entry_id
             ],
         )?;
+        Ok(())
+    }
+
+    fn insert_surface_exclusion(
+        conn: &Connection,
+        id: &str,
+        project: &str,
+        state: &str,
+        surface: &str,
+        entry: &str,
+    ) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO identity_correction_rule_revisions
+                (id, project_id, rule_id, revision_no, state, kind, scope_kind,
+                 surface_text, entry_id, provenance_kind, actor_id, created_at, request_id)
+             VALUES (?1, ?2, ?1, 1, ?3, 'cannot-link-surface', 'any',
+                     ?4, ?5, 'test', 'test', 'now', ?1)",
+            params![id, project, state, surface, entry],
+        )?;
+        Ok(())
+    }
+
+    fn retire_fixture_rule(conn: &Connection, id: &str) -> anyhow::Result<()> {
+        let rows = conn.execute(
+            "INSERT INTO identity_correction_rule_revisions
+                (id, project_id, rule_id, revision_no, supersedes_revision_id, state, kind,
+                 scope_kind, scope_scene_id, surface_text, entry_id, provenance_kind, actor_id,
+                 created_at, request_id)
+             SELECT id || '-retired', project_id, rule_id, revision_no + 1, id, 'retired', kind,
+                    scope_kind, scope_scene_id, surface_text, entry_id, 'test', 'test', 'now',
+                    id || '-retired'
+               FROM identity_correction_rule_revisions WHERE id = ?1",
+            [id],
+        )?;
+        assert_eq!(rows, 1);
         Ok(())
     }
 
@@ -1323,6 +1496,319 @@ mod tests {
             Ok(())
         })
         .expect("inspect records and feed");
+    }
+
+    #[test]
+    fn records_each_surface_exclusion_without_an_output_revision() {
+        for with_scene_rule in [false, true] {
+            let db = fixture();
+            db.with_conn(|conn| {
+                insert_surface_exclusion(
+                    conn,
+                    "exclude-2",
+                    PROJECT_ID,
+                    "active",
+                    " SPLIT ",
+                    "entry-2",
+                )?;
+                insert_surface_exclusion(
+                    conn,
+                    "exclude-3",
+                    PROJECT_ID,
+                    "active",
+                    "Split",
+                    "entry-3",
+                )
+            })
+            .expect("seed exclusions for two entries");
+            let exclusions = json!(["exclude-2", "exclude-3"]);
+            let request = if with_scene_rule {
+                let mut request = item("proposal-4", "revision-5", "scene-split", "scene-split");
+                request["excludedRuleRevisionIds"] = exclusions;
+                request
+            } else {
+                let mut request = item(
+                    "proposal-4",
+                    "revision-5",
+                    "unchanged",
+                    SURFACE_ENTRY_EXCLUDED,
+                );
+                request["sceneIds"] = json!(["scene-1"]);
+                request["ruleRevisionIds"] = exclusions;
+                request
+            };
+            let result = apply(
+                &db,
+                vec![
+                    request,
+                    item("proposal-2", "revision-3", "unchanged", "already-bound"),
+                ],
+            )
+            .expect("record exclusions and preserve already-bound");
+            assert!(result["items"][0].get("revisionId").is_none());
+            assert_eq!(
+                result["items"][0]["outcome"],
+                if with_scene_rule {
+                    "scene-split"
+                } else {
+                    "unchanged"
+                }
+            );
+            assert_eq!(application_count(&db), if with_scene_rule { 4 } else { 3 });
+            db.with_conn(|conn| {
+                for id in ["exclude-2", "exclude-3"] {
+                    let record: (String, String, Option<String>, String) = conn.query_row(
+                        "SELECT outcome, reason_code, output_proposal_revision_id, input_proposal_revision_id
+                           FROM identity_correction_applications WHERE rule_revision_id = ?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )?;
+                    assert_eq!(record, ("unchanged".to_owned(), SURFACE_ENTRY_EXCLUDED.to_owned(), None, "revision-5".to_owned()));
+                }
+                Ok(())
+            }).expect("check one history row per exclusion");
+            assert!(reason_codes(&db).contains(&"already-bound".to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_stale_exclusion_does_not_rollback_an_unrelated_rule_application() {
+        for successor_state in [Some("retired"), Some("active"), None] {
+            let db = fixture();
+            db.with_conn(|conn| {
+                insert_surface_exclusion(conn, "exclude-split", PROJECT_ID, "active", "Split", "entry-2")?;
+                let resolved = resolve_surfaces(conn, PROJECT_ID, &[SurfaceInput {
+                    surface: "Split".to_owned(),
+                    scene_ids: vec!["scene-1".to_owned()],
+                }])?;
+                assert_eq!(resolved.resolutions[0].excluded_entries[0].rule_revision_id, "exclude-split");
+                if let Some(state) = successor_state {
+                    conn.execute(
+                        "INSERT INTO identity_correction_rule_revisions
+                            (id, project_id, rule_id, revision_no, supersedes_revision_id, state, kind,
+                             scope_kind, surface_text, entry_id, provenance_kind, actor_id, created_at, request_id)
+                         VALUES ('successor', ?1, 'exclude-split', 2, 'exclude-split', ?2, 'cannot-link-surface',
+                                 'any', 'Split', 'entry-2', 'test', 'test', 'now', 'successor')",
+                        params![PROJECT_ID, state],
+                    )?;
+                } else {
+                    conn.execute("DELETE FROM codex_entries WHERE id = 'entry-2'", [])?;
+                }
+                Ok(())
+            })
+            .expect("invalidate the exclusion after resolution");
+            let mut exclusion = item(
+                "proposal-4",
+                "revision-5",
+                "unchanged",
+                SURFACE_ENTRY_EXCLUDED,
+            );
+            exclusion["sceneIds"] = json!(["scene-1"]);
+            exclusion["ruleRevisionIds"] = json!(["exclude-split"]);
+            // An entry deletion also stales the catalog token for a new revision.
+            let positive = if successor_state.is_some() {
+                applied_item(&db)
+            } else {
+                item("proposal-2", "revision-3", "unchanged", "already-bound")
+            };
+            let result = apply(&db, vec![positive, exclusion])
+                .expect("stale exclusions do not roll back the batch");
+            assert_eq!(result["outcomeCounts"]["stale"], 1);
+            if successor_state.is_some() {
+                assert_eq!(result["outcomeCounts"]["applied"], 1);
+                assert_eq!(proposal_one_state(&db).1, 3);
+                assert_eq!(reason_codes(&db), ["rule-bound"]);
+            } else {
+                assert_eq!(result["outcomeCounts"]["unchanged"], 1);
+                assert_eq!(reason_codes(&db), ["already-bound"]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_current_exclusion_that_no_longer_applies_does_not_rollback_the_batch() {
+        let db = fixture();
+        let scene_ids = ["scene-1", "scene-3"];
+        db.with_conn(|conn| {
+            insert_rule(conn, PROJECT_ID, "bind-e", None, "Split", "entry-2")?;
+            insert_surface_exclusion(conn, "exclude-e", PROJECT_ID, "active", "Split", "entry-2")?;
+            insert_surface_exclusion(conn, "exclude-g", PROJECT_ID, "active", "Split", "entry-3")?;
+            let input = [SurfaceInput {
+                surface: "Split".to_owned(),
+                scene_ids: scene_ids.map(str::to_owned).to_vec(),
+            }];
+            let before = resolve_surfaces(conn, PROJECT_ID, &input)?;
+            assert_eq!(before.resolutions[0].excluded_entries.len(), 2);
+            assert!(before.resolutions[0].by_scene.iter().all(|scene| {
+                matches!(scene.outcome, BindingResolution::None)
+            }));
+            retire_fixture_rule(conn, "exclude-e")?;
+            let after = resolve_surfaces(conn, PROJECT_ID, &input)?;
+            assert_eq!(after.resolutions[0].excluded_entries.len(), 1);
+            assert_eq!(after.resolutions[0].excluded_entries[0].rule_revision_id, "exclude-g");
+            assert!(after.resolutions[0].by_scene.iter().all(|scene| {
+                matches!(&scene.outcome, BindingResolution::Bound { entry_id, .. } if entry_id == "entry-2")
+            }));
+            Ok(())
+        })
+        .expect("retire only E's exclusion after resolving the restored rules");
+
+        let mut exclusion = item("proposal-4", "revision-5", "unchanged", SURFACE_ENTRY_EXCLUDED);
+        exclusion["sceneIds"] = json!(scene_ids);
+        exclusion["ruleRevisionIds"] = json!(["exclude-e", "exclude-g"]);
+        let result = apply(&db, vec![applied_item(&db), exclusion])
+            .expect("an ineffective exclusion does not roll back the batch");
+        assert_eq!(result["outcomeCounts"]["stale"], 1);
+        assert_eq!(result["outcomeCounts"]["applied"], 1);
+        assert_eq!(proposal_one_state(&db).1, 3);
+        assert_eq!(reason_codes(&db), ["rule-bound"]);
+    }
+
+    #[test]
+    fn records_a_current_exclusion_when_a_positive_conflict_goes_stale() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            insert_rule(conn, PROJECT_ID, "bind-g", Some("scene-2"), "Split", "entry-2")?;
+            insert_surface_exclusion(conn, "exclude-e", PROJECT_ID, "active", "Split", "entry-3")?;
+            let before = resolve_surfaces(conn, PROJECT_ID, &[SurfaceInput {
+                surface: "Split".to_owned(),
+                scene_ids: vec!["scene-1".to_owned(), "scene-2".to_owned()],
+            }])?;
+            assert_eq!(before.resolutions[0].excluded_entries[0].rule_revision_id, "exclude-e");
+            assert!(matches!(before.resolutions[0].by_scene[0].outcome, BindingResolution::None));
+            assert!(matches!(before.resolutions[0].by_scene[1].outcome, BindingResolution::Conflict { .. }));
+            retire_fixture_rule(conn, "bind-g")
+        })
+        .expect("retire one positive rule after resolution");
+
+        let mut request = item("proposal-4", "revision-5", "conflict", "rule-conflict");
+        request["ruleRevisionIds"] = json!(["rule-s", "bind-g"]);
+        request["excludedRuleRevisionIds"] = json!(["exclude-e"]);
+        let result = apply(&db, vec![request]).expect("record history for the remaining exclusion");
+        assert_eq!(result["outcomeCounts"]["stale"], 1);
+        assert_eq!(
+            reason_codes(&db),
+            [STALE_RULES, STALE_RULES, SURFACE_ENTRY_EXCLUDED]
+        );
+        db.with_conn(|conn| {
+            let (outcome, output): (String, Option<String>) = conn.query_row(
+                "SELECT outcome, output_proposal_revision_id
+                   FROM identity_correction_applications WHERE rule_revision_id = 'exclude-e'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(outcome, "unchanged");
+            assert_eq!(output, None);
+            Ok(())
+        })
+        .expect("verify exclusion history has no output revision");
+    }
+
+    #[test]
+    fn records_conflict_and_exclusion_for_the_same_proposal_revision() {
+        let db = fixture();
+        db.with_conn(|conn| {
+            insert_surface_exclusion(
+                conn,
+                "exclude-conflict",
+                PROJECT_ID,
+                "active",
+                "Conflict",
+                "entry-3",
+            )
+        })
+        .expect("seed a negative rule for a third entry");
+        let mut request = item("proposal-3", "revision-4", "conflict", "rule-conflict");
+        request["excludedRuleRevisionIds"] = json!(["exclude-conflict"]);
+        let result = apply(&db, vec![request]).expect("record conflict and exclusion in one run");
+        assert_eq!(result["outcomeCounts"]["conflict"], 1);
+        db.with_conn(|conn| {
+            let records: Vec<(String, String, String, Option<String>)> = conn
+                .prepare(
+                    "SELECT rule_revision_id, outcome, reason_code, output_proposal_revision_id
+                       FROM identity_correction_applications
+                      WHERE reapply_batch_id = ?1 AND input_proposal_revision_id = 'revision-4'
+                      ORDER BY rule_revision_id",
+                )?
+                .query_map([RUN_ID], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                records,
+                [
+                    (
+                        "exclude-conflict".into(),
+                        "unchanged".into(),
+                        SURFACE_ENTRY_EXCLUDED.into(),
+                        None
+                    ),
+                    (
+                        "rule-c1".into(),
+                        "conflict".into(),
+                        "rule-conflict".into(),
+                        None
+                    ),
+                    (
+                        "rule-c2".into(),
+                        "conflict".into(),
+                        "rule-conflict".into(),
+                        None
+                    ),
+                ]
+            );
+            Ok(())
+        })
+        .expect("verify distinct rules share the run and input revision");
+    }
+
+    #[test]
+    fn rejects_surface_exclusions_that_do_not_ground_the_proposal() {
+        for (id, fields) in [
+            ("missing-exclusion", None),
+            ("rule-s", None),
+            (
+                "foreign-exclusion",
+                Some(("other-project", "active", "Split", "entry-2")),
+            ),
+            (
+                "retired-exclusion",
+                Some((PROJECT_ID, "retired", "Split", "entry-2")),
+            ),
+            (
+                "wrong-surface",
+                Some((PROJECT_ID, "active", "Other", "entry-2")),
+            ),
+            (
+                "wrong-entry",
+                Some((PROJECT_ID, "active", "Split", "missing-entry")),
+            ),
+            (
+                "still-bound",
+                Some((PROJECT_ID, "active", "Split", "entry-1")),
+            ),
+        ] {
+            let db = fixture();
+            if let Some((project, state, surface, entry)) = fields {
+                db.with_conn(|conn| insert_surface_exclusion(conn, id, project, state, surface, entry))
+                    .expect("seed one exclusion validation case");
+            }
+            for scene_id in ["scene-1", "scene-2"] {
+                let mut request = item(
+                    "proposal-4",
+                    "revision-5",
+                    "unchanged",
+                    SURFACE_ENTRY_EXCLUDED,
+                );
+                request["sceneIds"] = json!([scene_id]);
+                request["ruleRevisionIds"] = json!([id]);
+                assert!(
+                    apply(&db, vec![request]).is_err(),
+                    "accepted {id} in {scene_id}"
+                );
+            }
+            assert_eq!(application_count(&db), 0);
+        }
     }
 
     #[test]

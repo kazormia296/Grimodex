@@ -7,6 +7,7 @@ import {
   type AgentApprovalRequest,
 } from "./agentApprovalExchange.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import type { AgentApprovalEventPreviewBackend } from "./agentApprovalEventPreview.js";
 import {
   isAgentToolPolicyAllowed,
   prepareAgentAuthorityCapability,
@@ -26,7 +27,8 @@ type ToolCall = Pick<
 >;
 
 interface ApprovalReadOwner {
-  readonly backend: Pick<NapiBackendLike, "dbExecute">;
+  readonly backend: Pick<NapiBackendLike, "dbExecute"> &
+    AgentApprovalEventPreviewBackend;
   readonly profile: Pick<
     ProductProfileEgressGate,
     "isIssuedCallerIdentity" | "restricted" | "activating" | "unavailable"
@@ -69,6 +71,7 @@ export function createMainAgentApprovalExchange(
   const hooks = { assertLive, trackInFlight: owner.trackInFlight };
   const read = createAgentApprovalTargetReader({
     readDb: createMainReadDb({ backend, identity, ...hooks }),
+    eventPreviews: { backend, hooks },
   });
   const owns = (call: ToolCall) =>
     call.projectId === projectId && call.senderId === identity.senderId;
@@ -76,7 +79,7 @@ export function createMainAgentApprovalExchange(
     if (!owns(call)) return null;
     assertLive();
     const target = await read(call);
-    assertLive(); // Create-only calls have no Native read of their own.
+    assertLive(); // Some targets can be observed without a Native read.
     return target;
   };
   const exchange = createAgentApprovalExchange({

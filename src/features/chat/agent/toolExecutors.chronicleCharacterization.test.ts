@@ -182,7 +182,7 @@ describe("年表 4 本の legacy の特性（移す前に通し、移した後�
       expect(switched.content.events.map((e) => e.id)).toContain("ev-war");
     });
 
-    it("get_character_timeline：scene_events を読まず secret な出来事を返す", async () => {
+    it("get_character_timeline：scene_events 読みの最中に場面が切り替わっても secret な出来事を返す", async () => {
       await setLegacyReadWorld(MAIN_S1);
       const hook = onFirstRead("scene_events", () =>
         useTreeStore.setState({ activeSceneId: "n-s3" }),
@@ -191,9 +191,34 @@ describe("年表 4 本の legacy の特性（移す前に通し、移した後�
         "get_character_timeline",
         { codexId: "c-mage" },
       );
-      expect(hook.fired()).toBe(false);
+      expect(hook.fired()).toBe(true);
       expect(found.content.events.map((e) => e.id)).toContain("ev-war");
     });
+
+    it.each([
+      ["list_events", {}],
+      ["get_event_detail", { eventId: "ev-meet" }],
+      ["get_character_timeline", { codexId: "c-mage" }],
+    ] as const)(
+      "%s の位置は発言時に固定した場面を使う",
+      async (tool, params) => {
+        await setLegacyReadWorld(MAIN_S1);
+        const context = {
+          currentSceneId: useTreeStore.getState().activeSceneId,
+        };
+        const baseline = await run(tool, params, context);
+        await setLegacyReadWorld(MAIN_S1);
+        const hook = onFirstRead("events", () =>
+          useTreeStore.setState({ activeSceneId: "n-s3" }),
+        );
+        const switched = await run(tool, params, context);
+        expect(hook.fired()).toBe(true);
+        expect(switched.content).toMatchObject({
+          currentScene: { id: "n-s1" },
+        });
+        expect(switched).toEqual(baseline);
+      },
+    );
 
     it("get_chronicle_state：sceneId は最初の await の前に決める（activeSceneId を最初の読みの最中に変えても結果は変わらない）", async () => {
       await setLegacyReadWorld(MAIN_S3);

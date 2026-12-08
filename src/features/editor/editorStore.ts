@@ -10,6 +10,7 @@ import * as chatApi from "@/features/chat/chatApi";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { toast } from "sonner";
 import i18next from "@/lib/i18n";
+import { resolveInsertEditor } from "./insertTarget";
 
 export interface InsertRange {
   from: number;
@@ -19,10 +20,13 @@ export interface InsertRange {
 
 interface EditorState {
   editor: Editor | null;
+  /** 分割の右の区画の、書けるエディタ。 */
+  rightEditor: Editor | null;
   lastInsertRange: InsertRange | null;
   ghostPreview: { text: string; pos: number } | null;
 
   setEditor: (editor: Editor | null) => void;
+  setRightEditor: (editor: Editor | null) => void;
   showGhostPreview: (text: string) => void;
   clearGhostPreview: () => void;
   insertFromChat: (
@@ -37,8 +41,9 @@ interface EditorState {
     originalContent: string | null,
     dropPos?: number,
     sourceChatMessageId?: string | null,
+    origin?: Editor,
   ) => boolean;
-  insertFromPaste: (segments: AttributedSegment[]) => boolean;
+  insertFromPaste: (segments: AttributedSegment[], origin?: Editor) => boolean;
   clearInsertRange: () => void;
 }
 
@@ -47,6 +52,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
 
   return {
     editor: null,
+    rightEditor: null,
     lastInsertRange: null,
     ghostPreview: null,
 
@@ -54,8 +60,10 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       // Idempotent: skip notify when the same instance is re-registered.
       set((s) => (s.editor === editor ? s : { editor })),
 
+    setRightEditor: (rightEditor: Editor | null) => set({ rightEditor }),
+
     showGhostPreview: (text: string) => {
-      const { editor } = get();
+      const editor = resolveInsertEditor(get(), undefined, false);
       if (!editor) return;
       const pos = editor.state.selection.from;
       set({ ghostPreview: { text, pos } });
@@ -72,7 +80,7 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       } catch {
         return false;
       }
-      const { editor } = get();
+      const editor = resolveInsertEditor(get());
       if (!editor) return false;
 
       const { from } = editor.state.selection;
@@ -181,8 +189,9 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       originalContent: string | null,
       dropPos?: number,
       sourceChatMessageId?: string | null,
+      origin?: Editor,
     ) => {
-      const { editor } = get();
+      const editor = resolveInsertEditor(get(), origin);
       if (!editor) return false;
 
       // 保存形式（JSON・平文・HTML）は文字の行にしてから入れる。タグや JSON の記号を文字で
@@ -260,8 +269,8 @@ export const useEditorStore = create<EditorState>()((set, get) => {
       return true;
     },
 
-    insertFromPaste: (segments: AttributedSegment[]) => {
-      const { editor } = get();
+    insertFromPaste: (segments: AttributedSegment[], origin?: Editor) => {
+      const editor = resolveInsertEditor(get(), origin);
       if (!editor) return false;
 
       const { from, to } = editor.state.selection;

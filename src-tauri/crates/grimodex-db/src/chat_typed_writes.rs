@@ -22,6 +22,7 @@
 mod observations;
 pub(crate) use observations::clear_thread_observations;
 
+use crate::chat_source_unlink_feed::DoomedMessages;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -44,7 +45,7 @@ pub const MAX_MESSAGE_IDS: usize = 10_000;
 pub const MAX_TITLE_CHARS: usize = 4096;
 pub const MAX_RECORD_IDS: usize = 64;
 
-/// The only metadata keys the record writer may set (K3/2 CW condition 2).
+/// 抽出・挿入の patch で指定できるキー（K3/2 CW 条件 2）。
 pub const RECORD_METADATA_KEYS: [&str; 3] =
     ["extractedCodex", "extractedSnippets", "insertedToEditor"];
 
@@ -56,6 +57,7 @@ pub enum ChatWriteRefusal {
     GenerationPending,
     MetadataKeyNotAllowed,
     MetadataUnreadable,
+    NotApplicable,
 }
 
 impl ChatWriteRefusal {
@@ -67,6 +69,7 @@ impl ChatWriteRefusal {
             Self::GenerationPending => "generation-pending",
             Self::MetadataKeyNotAllowed => "metadata-key-not-allowed",
             Self::MetadataUnreadable => "metadata-unreadable",
+            Self::NotApplicable => "not-applicable",
         }
     }
 }
@@ -138,6 +141,22 @@ pub struct RecordMessageMetadataRequest {
     /// Checked key by key so an unknown key is a typed refusal, not a
     /// generic decode failure.
     pub patch: Map<String, Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResumeMarkRequest {
+    pub kind: ResumeMark,
+    pub project_id: String,
+    pub session_id: String,
+    pub message_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ResumeMark {
+    BeginResume,
+    ClearResuming,
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -221,6 +240,13 @@ fn delete_session_messages<T: AsRef<str>>(
     if !message_ids.is_empty() {
         observations::purge_if_affected(conn, session_id, message_ids)?;
     }
+    let unlink = crate::chat_source_unlink_feed::collect(
+        conn,
+        DoomedMessages::Listed {
+            session_id,
+            message_ids: message_ids.iter().map(AsRef::as_ref).collect(),
+        },
+    )?;
     let mut deleted = 0;
     for id in message_ids {
         deleted += conn.execute(
@@ -228,6 +254,7 @@ fn delete_session_messages<T: AsRef<str>>(
             params![id.as_ref(), session_id],
         )?;
     }
+    unlink.append(conn)?;
     Ok(deleted)
 }
 
@@ -338,10 +365,15 @@ pub fn delete_session(db: &Database, request: DeleteSessionRequest) -> Result<De
         if session_has_pending_attempt(conn, &request.session_id)? {
             return refuse(ChatWriteRefusal::GenerationPending);
         }
+        let unlink = crate::chat_source_unlink_feed::collect(
+            conn,
+            DoomedMessages::Session(&request.session_id),
+        )?;
         let deleted = conn.execute(
             "DELETE FROM chat_sessions WHERE id = ?1 AND project_id = ?2",
             params![request.session_id, request.project_id],
         )?;
+        unlink.append(conn)?;
         Ok(DeletedCount { deleted })
     })
 }
@@ -356,10 +388,15 @@ pub fn clear_project_history(
         if project_has_pending_attempt(conn, &request.project_id)? {
             return refuse(ChatWriteRefusal::GenerationPending);
         }
+        let unlink = crate::chat_source_unlink_feed::collect(
+            conn,
+            DoomedMessages::Project(&request.project_id),
+        )?;
         let deleted_sessions = conn.execute(
             "DELETE FROM chat_sessions WHERE project_id = ?1",
             params![request.project_id],
         )?;
+        unlink.append(conn)?;
         Ok(ClearedSessions { deleted_sessions })
     })
 }
@@ -490,6 +527,79 @@ pub fn record_message_metadata(
         values.push(request.message_id.clone());
         sql.push_str(&format!(") WHERE id = ?{}", values.len()));
         let updated = conn.execute(&sql, params_from_iter(values.iter()))?;
+        Ok(UpdatedCount { updated })
+    })
+}
+
+pub fn record_resume_mark(db: &Database, request: ResumeMarkRequest) -> Result<UpdatedCount> {
+    for id in [
+        &request.project_id,
+        &request.session_id,
+        &request.message_id,
+    ] {
+        if id.is_empty() || id.encode_utf16().count() > MAX_ID_CHARS {
+            return refuse(ChatWriteRefusal::InvalidRequest);
+        }
+    }
+    with_immediate_transaction(db, |conn| {
+        let row = conn
+            .query_row(
+                "SELECT message.metadata
+                   FROM chat_messages message
+                   JOIN chat_sessions session ON session.id = message.session_id
+                  WHERE message.id = ?1 AND message.session_id = ?2
+                    AND session.project_id = ?3 AND message.role = 'assistant'",
+                params![request.message_id, request.session_id, request.project_id],
+                |row| {
+                    Ok(match row.get_ref(0)? {
+                        rusqlite::types::ValueRef::Null => Ok(None),
+                        rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                            .map(|text| Some(text.to_owned()))
+                            .map_err(|_| ChatWriteRefusal::MetadataUnreadable),
+                        _ => Err(ChatWriteRefusal::MetadataUnreadable),
+                    })
+                },
+            )
+            .optional()?;
+        let Some(metadata) = row.ok_or(ChatWriteRefusal::ScopeMismatch)?? else {
+            return refuse(ChatWriteRefusal::NotApplicable);
+        };
+        // SQLite が NUL 以降の文字やキーを見落として更新するのを防ぐ。
+        let readable: bool = conn.query_row(
+            "SELECT CASE
+               WHEN instr(?1, char(0)) > 0 OR NOT json_valid(?1) THEN 0
+               WHEN json_type(?1) <> 'object' THEN 0
+               ELSE NOT EXISTS (
+                 SELECT 1 FROM json_tree(?1)
+                  WHERE typeof(key) = 'text'
+                  GROUP BY parent, key
+                 HAVING count(*) > 1 OR (path = '$' AND (
+                    instr(CAST(key AS BLOB), CAST('resuming' || char(0) AS BLOB)) = 1
+                    OR instr(CAST(key AS BLOB), CAST('stop_reason' || char(0) AS BLOB)) = 1
+                 ))
+               ) END",
+            [&metadata],
+            |row| row.get(0),
+        )?;
+        if !readable {
+            return refuse(ChatWriteRefusal::MetadataUnreadable);
+        }
+        let sql = match request.kind {
+            ResumeMark::BeginResume => {
+                "UPDATE chat_messages
+                    SET metadata = json_set(json_remove(metadata, '$.stop_reason'), '$.resuming', json('true'))
+                  WHERE id = ?1 AND json_extract(metadata, '$.stop_reason') = 'approval_timeout'
+                    AND NOT coalesce(json_extract(metadata, '$.resuming') = 1, 0)"
+            }
+            ResumeMark::ClearResuming => {
+                "UPDATE chat_messages SET metadata = json_remove(metadata, '$.resuming')
+                  WHERE id = ?1 AND json_extract(metadata, '$.resuming') = 1"
+            }
+        };
+        let updated = conn.execute(sql, [&request.message_id])?;
+        if updated == 0 {
+            return refuse(ChatWriteRefusal::NotApplicable);
+        }
         Ok(UpdatedCount { updated })
     })
 }
