@@ -5144,7 +5144,7 @@ Your questions have been answered: "公開版（v2.0.10）からの不具合で�
 
 > **追補（問 156。2026-12-08）** 条件 2 の「行を挿入しない」と、条件 3 の「4〜6 は行を消すだけ」に、次の 1 つの例外を置く。K3/2 の本文の「行を挿入せず」（restricted の chat の書込みの箇条、RW の行、DSN の chat の書込みの行）も、この例外を除いて読む。
 >
-> 8. 出典が外れる記録: 4〜6 が消す `chat_messages` の行（5 と 6 では、会話の削除の連鎖で消える行を含む）を `source_chat_message_id` に持つ Codex の entry か snippet が 1 つでもあるときに限り、削除と同じ transaction で次を足す。
+> 8. 出典が外れる記録: 4〜6 が消す `chat_messages` の行（5 と 6 では、会話の削除の連鎖で消える行を含む）を `source_chat_message_id` に持つ Codex の entry か snippet が 1 つでもあるときに限り、削除と同じ transaction で次を足す。同じ削除の関数を使う、会話の記憶（Mastra）の発言の削除（main の中の `memoryMessageDelete`。renderer の command ではない）も同じに扱う。
 >    - `change_events` に、その entry や snippet を持つ project ごとに 1 行。domain は `narrative`、op_type は `chat.source-unlink`、entity は project。payload は `codexEntryIds` と `snippetIds`（ID の配列）だけ。ほかは行の共通の欄（通番、時刻、鎖の hash、行の ID）と、固定の session id `native-chat-source-unlink`。
 >    - Narrative Change Feed の通知：`narrative_change_transactions` に 1 行、`narrative_change_events` に対象ごとの行、`narrative_change_object_heads` の更新。入るのは対象の ID、版、指紋（前と後）、変わった欄 `/sourceChatMessageId`。
 >    - 会話と発言の ID、会話の題、本文、role、model は入れない。
