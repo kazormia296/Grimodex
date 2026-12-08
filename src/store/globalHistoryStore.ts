@@ -179,6 +179,23 @@ export function setHistoryDropHandler(
   historyDropHandler = handler;
 }
 
+/** 失敗で履歴を全部消した時の、error と段の名前。呼び手の知らせに使う。 */
+const clearedByFailure = new WeakMap<object, string>();
+
+function markHistoryCleared(error: unknown, cmd: HistoryCommand): void {
+  if (typeof error === "object" && error !== null) {
+    // 名前の扱いで失敗して、元の error を別の error にしない。
+    clearedByFailure.set(error, String(cmd.label ?? "").trim());
+  }
+}
+
+/** この失敗で履歴が全部消えたなら、失敗した段の名前（空もある）を返す。 */
+export function historyClearedLabel(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null
+    ? clearedByFailure.get(error)
+    : undefined;
+}
+
 /**
  * 段が自分で理由を知らせる時は、投げる error に `historyNoticeHandled: true`
  * を付ける。段の外し方（残る指定を含む）は変えず、上の共通の知らせと、衝突の
@@ -189,6 +206,19 @@ function isHistoryNoticeHandled(error: unknown): boolean {
     typeof error === "object" &&
     error !== null &&
     (error as { historyNoticeHandled?: unknown }).historyNoticeHandled === true
+  );
+}
+
+/**
+ * やり直しを断った段より後ろのやり直しが、その段が通った前提の時は、投げる
+ * error に `historyDropsLaterRedo: true` を付ける。段と一緒に後ろも捨てる。
+ */
+function isLaterRedoDropped(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { historyDropsLaterRedo?: unknown }).historyDropsLaterRedo ===
+      true
   );
 }
 
@@ -338,6 +368,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         throw err;
       } else {
         get().clear();
+        markHistoryCleared(err, cmd);
         throw err;
       }
     } finally {
@@ -406,6 +437,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     let keepEntry = false;
     let droppedByConflict = false;
     let noticeHandled = false;
+    let dropLaterRedo = false;
     try {
       await runTrackedHistoryReplay(cmd.redo);
     } catch (err) {
@@ -420,6 +452,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
       } else if (isVersionConflictError(err)) {
         versionConflict = true;
         noticeHandled = isHistoryNoticeHandled(err);
+        dropLaterRedo = isLaterRedoDropped(err);
         if (!noticeHandled && !isHistoryConflictSurfaceSkipped(err))
           surfaceUndoConflict(cmd);
       } else if (isUnknownIpcOutcomeError(err)) {
@@ -429,6 +462,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
         throw err;
       } else {
         get().clear();
+        markHistoryCleared(err, cmd);
         throw err;
       }
     } finally {
@@ -452,11 +486,14 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
               isReplaying: false,
             };
           }
+          const kept = dropLaterRedo
+            ? state.future.slice(0, state.future.indexOf(cmd))
+            : newFuture;
           return {
             past: state.past,
-            future: newFuture,
+            future: kept,
             canUndo: state.past.length > 0,
-            canRedo: newFuture.length > 0,
+            canRedo: kept.length > 0,
             isReplaying: false,
           };
         }

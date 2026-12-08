@@ -42,7 +42,7 @@ fn patch(db: &Database, id: &str, base_version: i64, fields: Value) {
     .unwrap();
 }
 
-fn save_body(db: &Database, id: &str, base_version: i64, body: &str) {
+pub(super) fn save_body(db: &Database, id: &str, base_version: i64, body: &str) {
     let request_id = format!("body-{id}-{base_version}");
     save_scene_body_bundle(
         db,
