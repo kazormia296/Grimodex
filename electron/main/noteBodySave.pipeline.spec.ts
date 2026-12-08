@@ -485,7 +485,7 @@ it("ノートの保存に渡した ProseMirror の打鍵ステップが doc.step
   expect(JSON.parse(events[0].payload)).toEqual({ steps });
 });
 
-it("版の無い伏線の印があるノートも保存でき、印は本文に残り行は作らない", async () => {
+it("存在しない伏線の版の無い印があるノートも保存でき、印は本文に残り行は作らない", async () => {
   const id = "note-foreshadow-mark";
   await create(id, "note");
   const { binding } = await load(id);
