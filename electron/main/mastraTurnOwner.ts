@@ -58,6 +58,7 @@ import {
   type MastraAgentWriteToolName,
 } from "../shared/mastraWriteToolDefinitions.js";
 import { NAPI_COMMANDS, type CommandArgs } from "../shared/ipcContract.js";
+import type { AgentToolRequestIdInput } from "../shared/agentToolRequestId.js";
 import { normalizeMastraAgentWriteInput } from "../shared/agentWriteNormalization.js";
 import type {
   MastraAgentTurnCitation,
@@ -99,6 +100,7 @@ import {
   recordToolUsesForResponse,
   resolveAgentStoppedReason,
   selectAgentControlMessage,
+  TOOL_RESULT_TOKEN_CAP_RATIO,
 } from "./mastra/agentLoopRules.js";
 import {
   createMainAgentAuditSink,
@@ -301,11 +303,7 @@ export interface MastraTurnOwnerOptions {
     callerIdentity: unknown,
     deferActivation?: (activate: () => void) => void,
   ) => Promise<unknown>;
-  readonly agentAuthorityRequestId?: (
-    toolName: string,
-    projectId: string,
-    toolCallId: string,
-  ) => string;
+  readonly agentAuthorityRequestId?: (input: AgentToolRequestIdInput) => string;
   readonly bindWriteCapability?: (
     command: string,
     payload: CommandArgs,
@@ -1738,6 +1736,12 @@ export function createMastraTurnOwner(
               currentSceneId: turn.currentSceneId,
               tokenizer,
               toolDefinitions: readToolDefinitions,
+              resultTokenCap: Math.max(
+                1,
+                Math.floor(
+                  request.loop.tokenBudget * TOOL_RESULT_TOKEN_CAP_RATIO,
+                ),
+              ),
             });
       let uiOperationAttempts = 0;
       const uiToolResults = new Map<string, MastraAgentTurnUiToolResult>();
@@ -1806,11 +1810,12 @@ export function createMastraTurnOwner(
             if (!args || typeof args !== "object" || Array.isArray(args)) {
               throw new Error("MASTRA_AGENT_WRITE_INPUT_INVALID");
             }
-            const requestId = options.agentAuthorityRequestId?.(
-              name,
-              turn.projectId,
+            const requestId = options.agentAuthorityRequestId?.({
+              toolName: name,
+              projectId: turn.projectId,
+              executionId: grant.executionId,
               toolCallId,
-            );
+            });
             if (!requestId || !options.bindWriteCapability) {
               throw new Error("MASTRA_AGENT_WRITE_BINDING_UNAVAILABLE");
             }

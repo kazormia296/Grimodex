@@ -202,7 +202,7 @@ export async function saveEditorDocument(
 
     case "codex": {
       // 本文の snapshot（toJSON）と同じ同期区間で hold を開く。await を挟まない（EAR-24）。
-      // phase の保存は fence を取らない（phaseApi は runTimelapseMutation）ので hold は要らない。
+      // phase の保存は fence を取らない（phaseApi は runOrdinaryTimelapseMutation）ので hold は要らない。
       const capture = binding.phaseId
         ? undefined
         : openBodyOwnSaveCapture(timelapseOptions);

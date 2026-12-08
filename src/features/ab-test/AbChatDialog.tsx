@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
@@ -90,7 +90,9 @@ export function AbChatDialog({
   });
   const adoptionPending = useRef(false);
   const currentResults = useRef<typeof state.results | null>(null);
-  useEffect(() => {
+  // 採用ボタンが画面に出た時点で控えがそろうように、layout の段で写す。
+  // useEffect だと、出た直後の click が何も知らせずに捨てられる。
+  useLayoutEffect(() => {
     if (!beforeAdopt || !open) return;
     currentResults.current = state.results;
     return () => {

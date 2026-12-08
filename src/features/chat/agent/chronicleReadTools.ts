@@ -52,12 +52,14 @@ function chronicleReadExecutor(
       context?.currentSceneId !== undefined
         ? context.currentSceneId
         : context?.scope?.currentSceneId;
+    const resultTokenCap = context?.resultTokenCap;
     const run =
-      currentSceneId === undefined
+      currentSceneId === undefined && resultTokenCap === undefined
         ? CHRONICLE_EXECUTORS[name]
-        : createChronicleReadExecutors(
-            createLegacyChronicleReadContext(currentSceneId),
-          )[name];
+        : createChronicleReadExecutors({
+            ...createLegacyChronicleReadContext(currentSceneId),
+            resultTokenCap,
+          })[name];
     try {
       return await run(params);
     } catch (e) {

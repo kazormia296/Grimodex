@@ -11618,6 +11618,22 @@ impl Backend {
         .await
     }
 
+    #[napi]
+    pub async fn agent_apply_prose_stage(&self, payload: serde_json::Value) -> Result<String> {
+        let state = Arc::clone(&self.state);
+        run_blocking(move || {
+            let _workspace_operation = state
+                .begin_workspace_operation()
+                .map_err(AppError::Anyhow)?;
+            let payload: scene_body::ApplyProseStagePayload = from_wire("payload", payload)?;
+            with_db_state(&state.ws, |db| {
+                let result = scene_body::apply_prose_stage_with_scene_body(db, payload)?;
+                Ok(serde_json::to_string(&result)?)
+            })
+        })
+        .await
+    }
+
     /// CI-only deterministic runtime fixture writer. The per-launch owner
     /// token makes the command fail closed outside the performance harness;
     /// the shared DB layer validates and commits the typed graph in one tx.

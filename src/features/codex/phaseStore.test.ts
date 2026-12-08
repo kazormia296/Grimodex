@@ -194,6 +194,77 @@ describe("phaseStore", () => {
         ]),
       );
     });
+
+    it("先に出した読み込みが後に返っても、古い行に戻さない", async () => {
+      const older = deferred<CodexEntryPhase[]>();
+      const newer = { ...mockPhase, summaryOverride: "外の要約", version: 1 };
+      mockListPhasesByEntry
+        .mockReturnValueOnce(older.promise)
+        .mockResolvedValueOnce([newer]);
+      mockListDetailOverridesByPhaseIds.mockResolvedValue([]);
+
+      const first = usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      await usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      older.resolve([mockPhase]);
+      await first;
+
+      expect(usePhaseStore.getState().phasesByEntry["entry-1"]).toEqual([
+        newer,
+      ]);
+    });
+
+    it("後に出した読み込みが失敗した時は、先の応答を使う", async () => {
+      const older = deferred<CodexEntryPhase[]>();
+      mockListPhasesByEntry
+        .mockReturnValueOnce(older.promise)
+        .mockRejectedValueOnce(new Error("read failed"));
+      mockListDetailOverridesByPhaseIds.mockResolvedValue([]);
+
+      const first = usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      await usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      older.resolve([mockPhase]);
+      await first;
+
+      expect(usePhaseStore.getState().phasesByEntry["entry-1"]).toEqual([
+        mockPhase,
+      ]);
+    });
+
+    it("読み込みの後に保存が済んだら、後に着く古い応答で戻さない", async () => {
+      const older = deferred<CodexEntryPhase[]>();
+      const saved = {
+        ...mockPhase,
+        summaryOverride: "保存した要約",
+        version: 1,
+      };
+      usePhaseStore.setState({ phasesByEntry: { "entry-1": [mockPhase] } });
+      mockListPhasesByEntry
+        .mockReturnValueOnce(older.promise)
+        .mockResolvedValue([saved]);
+      mockListDetailOverridesByPhaseIds.mockResolvedValue([]);
+      mockUpdatePhase.mockResolvedValue(saved);
+
+      const load = usePhaseStore.getState().loadPhasesForEntry("entry-1");
+      await usePhaseStore
+        .getState()
+        .updatePhase(
+          "phase-1",
+          { summaryOverride: "保存した要約" },
+          { baseVersion: 0 },
+        );
+      older.resolve([mockPhase]);
+      await load;
+
+      expect(usePhaseStore.getState().phasesByEntry["entry-1"]).toEqual([
+        saved,
+      ]);
+      await vi.waitFor(() =>
+        expect(mockListPhasesByEntry).toHaveBeenCalledTimes(2),
+      );
+      expect(usePhaseStore.getState().phasesByEntry["entry-1"]).toEqual([
+        saved,
+      ]);
+    });
   });
 
   describe("createPhase", () => {
@@ -544,7 +615,6 @@ describe("phaseStore", () => {
           id: "entry-1",
           phaseId: "phase-1",
         },
-        retainOnVersionConflict: true,
       });
     });
 
@@ -685,7 +755,7 @@ describe("phaseStore", () => {
       );
     });
 
-    it("履歴 undo の OCC 衝突時はコマンドを保持する", async () => {
+    it("履歴 undo の OCC 衝突時はコマンドを外す", async () => {
       const { PhaseVersionConflictError } = await import("./phaseOcc");
       usePhaseStore.setState({
         phasesByEntry: { "entry-1": [{ ...mockPhase, version: 2 }] },
@@ -701,7 +771,6 @@ describe("phaseStore", () => {
       await usePhaseStore
         .getState()
         .updatePhase("phase-1", { label: "更新済み" });
-      const command = useGlobalHistoryStore.getState().past.at(-1);
 
       await useGlobalHistoryStore.getState().undo();
 
@@ -710,7 +779,7 @@ describe("phaseStore", () => {
         { label: mockPhase.label },
         { baseVersion: 3 },
       );
-      expect(useGlobalHistoryStore.getState().past).toEqual([command]);
+      expect(useGlobalHistoryStore.getState().past).toEqual([]);
       expect(useGlobalHistoryStore.getState().future).toEqual([]);
     });
   });

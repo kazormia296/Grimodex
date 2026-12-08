@@ -248,7 +248,7 @@ function installBridge() {
         const { summaryOverride, contentOverride, baseVersion } = args.payload;
         const version = Number(h.phase.version);
         if (Number(baseVersion) !== version) {
-          return { ok: false, error: "PHASE_VERSION_CONFLICT" };
+          return { ok: false, error: "phase version conflict" };
         }
         h.phase = {
           ...h.phase,
@@ -586,6 +586,38 @@ describe("版通知の受け手: 項目", () => {
     );
     expect(h.toasts).toHaveLength(0);
   }, 30_000);
+
+  it.each([false, true])(
+    "中央の題で改名した後、詳細欄の名前に触れて離れても改名は戻らない（打ちかけ=%s）",
+    async (typing) => {
+      const d = seed(150);
+      const detail = await openDetail(d.a);
+      const tab = await openTab(d.a);
+      const name = () =>
+        detail.getByTestId("codex-detail-name") as HTMLInputElement;
+      if (typing) {
+        fireEvent.change(name(), { target: { value: "打ちかけ" } });
+      }
+      const pane = () =>
+        paneMockState.titles.filter((t) => t.editor === tab.editor).at(-1)!;
+      act(() => pane().handleTitleEditStart());
+      act(() => pane().setTitleDraft("新しい名前"));
+      await act(() => pane().handleTitleSave());
+      await waitFor(() => expect(h.rows.get(d.a)!.name).toBe("新しい名前"));
+      await sleep(100);
+      // 打っている名前は置き換えない。打っていなければ新しい名前を入れる。
+      expect(name().value).toBe(typing ? "打ちかけ" : "新しい名前");
+      if (typing) return;
+      fireEvent.focus(name());
+      await act(async () => {
+        fireEvent.blur(name());
+      });
+      await sleep(200);
+      expect(h.rows.get(d.a)!.name).toBe("新しい名前");
+      expect(h.toasts).toHaveLength(0);
+    },
+    30_000,
+  );
 
   it("A1 外の要約は、編集中の詳細欄の保存後も残る", async () => {
     const d = seed(150);
@@ -1046,5 +1078,77 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
         expect(plainText(String(h.phase!.contentOverride))).toBe("外の段階。"),
       { timeout: 8_000 },
     );
+  }, 30_000);
+
+  // 詳細欄の保存が版の競合で拒まれて出る帯（知らせの無い外の書込み）。
+  const outsidePhaseBody = () => {
+    h.phase = {
+      ...h.phase!,
+      contentOverride: pmDoc("外の段階。"),
+      version: Number(h.phase!.version) + 1,
+    };
+  };
+  const phaseBody = () => plainText(String(h.phase!.contentOverride));
+  async function openCentralAndDetail(centralDelay: number) {
+    const d = seed(centralDelay);
+    seedPhase(d.a);
+    const tab = await openTab(d.a, "phase.");
+    const detail = await openDetail(d.a, "phase.", false);
+    const summary = detail.getByDisplayValue("s0") as HTMLTextAreaElement;
+    const changePhaseSummary = () =>
+      act(() => {
+        fireEvent.change(summary, { target: { value: "手元の要約" } });
+      });
+    return { tab, detail, changePhaseSummary };
+  }
+
+  it("段階は、中央の本文に触れていなければ、要約の帯の保持で外の本文を上書きしない", async () => {
+    const { tab, detail, changePhaseSummary } = await openCentralAndDetail(150);
+    outsidePhaseBody();
+    changePhaseSummary();
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    await keep(detail);
+    await waitFor(() => expect(h.phase!.summaryOverride).toBe("手元の要約"), {
+      timeout: 8_000,
+    });
+    await sleep(1_000);
+    expect(phaseBody()).toBe("外の段階。");
+    // 中央は古い表示のままなので、打った後の保存は帯になる。
+    await type(tab.editor, "追記");
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    expect(phaseBody()).toBe("外の段階。");
+  }, 30_000);
+
+  it("段階は、要約の帯の保持で中央の未保存の本文を書いた後、取り消しで外の本文へ戻せる", async () => {
+    const { tab, detail, changePhaseSummary } =
+      await openCentralAndDetail(4_000);
+    await type(tab.editor, "中央の追記");
+    outsidePhaseBody();
+    changePhaseSummary();
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 3_000 });
+    await keep(detail);
+    await waitFor(() => expect(phaseBody()).toContain("中央の追記"), {
+      timeout: 8_000,
+    });
+    await act(async () => {
+      await useGlobalHistoryStore.getState().undo();
+    });
+    await waitFor(() => expect(phaseBody()).toBe("外の段階。"), {
+      timeout: 8_000,
+    });
+  }, 30_000);
+
+  it("段階の本文の保存が版の競合で拒まれたら帯を出し、保持で書く", async () => {
+    const d = seed();
+    seedPhase(d.a);
+    const detail = await openDetail(d.a, "phase.");
+    outsidePhaseBody();
+    await type(bodyEditor(detail), "手元");
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    expect(phaseBody()).toBe("外の段階。");
+    await keep(detail);
+    await waitFor(() => expect(phaseBody()).toBe("phase.手元"), {
+      timeout: 8_000,
+    });
   }, 30_000);
 });

@@ -152,6 +152,7 @@ describe("createProductAgentRunRecording（DR 5-4b-2）", () => {
       });
 
       expect(recording.legacyRunRecording).toEqual({ enabled: false });
+      expect(recording.approvalRecorder).toBeUndefined();
       expect(stub.registerMainEgressParticipant).not.toHaveBeenCalled();
       await expect(recording.shutdown()).resolves.toBeUndefined();
       for (const method of Object.values(backend)) {
@@ -170,6 +171,7 @@ describe("createProductAgentRunRecording（DR 5-4b-2）", () => {
     expect(name).toBe("agent-run-recorder");
 
     const { recorder } = openLifecycle(built.recording);
+    expect(built.recording.approvalRecorder).toBe(recorder);
     await expect(recorder.start(turn)).resolves.toMatchObject({
       kind: "recorded",
     });
@@ -191,6 +193,7 @@ describe("createProductAgentRunRecording（DR 5-4b-2）", () => {
       profile: stubProfile({ registerMainEgressParticipant }).profile,
     });
     expect(built.recording.legacyRunRecording).toEqual({ enabled: false });
+    expect(built.recording.approvalRecorder).toBeUndefined();
     expect(built.warn).toHaveBeenCalledWith(
       "AGENT_RUN_PROFILE_PARTICIPANT_FAILED",
     );

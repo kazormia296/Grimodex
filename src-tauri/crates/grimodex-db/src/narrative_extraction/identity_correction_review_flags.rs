@@ -2,6 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+use super::identity_correction_apply::SCENE_SPLIT_HOLD_REASON;
 use super::identity_correction_reapply::unbind::bound_entry;
 use crate::identity_correction_resolve::{
     normalize_surface, resolve_surfaces, SurfaceInput, SurfaceResolution,
@@ -13,6 +14,7 @@ const ENTITY_BIND_KIND: &str = "codex.entity.bind";
 enum EventKind {
     Bound,
     Unbound,
+    SceneSplitHold,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,9 +116,17 @@ pub(super) fn attach_identity_correction_review_flags(
 
     for (proposal_id, (index, current_target, name)) in proposals_by_id {
         let history = records_by_proposal.remove(&proposal_id).unwrap_or_default();
-        let last = history.iter().rev().find(|record| record.kind.is_some());
+        let last = history.iter().rev().find(|record| match record.kind {
+            Some(EventKind::SceneSplitHold) => record
+                .version_target
+                .as_ref()
+                .is_some_and(|target| current_target.as_ref() == Some(target)),
+            kind => kind.is_some(),
+        });
+        let scene_split_held =
+            last.is_some_and(|event| event.kind == Some(EventKind::SceneSplitHold));
         let identity_rule_bound = last.is_some_and(|event| {
-            event.kind == Some(EventKind::Bound)
+            matches!(event.kind, Some(EventKind::Bound | EventKind::SceneSplitHold))
                 && event
                     .version_target
                     .as_ref()
@@ -141,7 +151,8 @@ pub(super) fn attach_identity_correction_review_flags(
                     .and_then(|name| create_new_names.get(name))
                     .is_some_and(|count| *count > 1)
         });
-        let identity_rule_changed = changed_rule_version || restored_new_with_duplicate;
+        let identity_rule_changed =
+            scene_split_held || changed_rule_version || restored_new_with_duplicate;
 
         let proposal = proposals
             .get_mut(index)
@@ -393,7 +404,7 @@ fn load_application_rows(
             let kind = event_kind(&route, &reason_code, output_payload.is_some());
             let version_target = match reason_code.as_str() {
                 "rule-bound" => output_target.as_ref(),
-                "already-bound" => input_target.as_ref(),
+                "already-bound" | SCENE_SPLIT_HOLD_REASON => input_target.as_ref(),
                 _ => None,
             }
             .cloned();
@@ -420,6 +431,9 @@ fn load_application_rows(
 fn event_kind(route: &str, reason_code: &str, has_output: bool) -> Option<EventKind> {
     match reason_code {
         "rule-bound" | "already-bound" => Some(EventKind::Bound),
+        SCENE_SPLIT_HOLD_REASON if route == "reapply" && !has_output => {
+            Some(EventKind::SceneSplitHold)
+        }
         "rule-unbound" if route == "reapply" && has_output => Some(EventKind::Unbound),
         "restored-no-rule"
         | "restored-conflict"

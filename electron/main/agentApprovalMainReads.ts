@@ -36,6 +36,7 @@ interface ApprovalReadOwner {
   readonly identity: MainIssuedCallerIdentity;
   readonly projectId: string;
   readonly sender: { readonly id: number; isDestroyed(): boolean };
+  readonly senderIsCurrent?: () => boolean;
   readonly trackInFlight?: MainReadHooks["trackInFlight"];
 }
 
@@ -44,7 +45,7 @@ export function createMainAgentApprovalExchange(
   owner: ApprovalReadOwner,
   dependencies: Pick<
     AgentApprovalExchangeDependencies<AgentAuthorityCapabilityGrant>,
-    "port" | "onPending" | "newId" | "setTimer"
+    "port" | "onPending" | "newId" | "setTimer" | "buildCard" | "now"
   >,
 ) {
   const { identity, profile, sender, projectId, backend } = owner;
@@ -54,6 +55,7 @@ export function createMainAgentApprovalExchange(
       !identity.workspaceId ||
       sender.id !== identity.senderId ||
       sender.isDestroyed() ||
+      owner.senderIsCurrent?.() === false ||
       profile.restricted ||
       profile.activating ||
       profile.unavailable ||
@@ -105,6 +107,7 @@ export function createMainAgentApprovalExchange(
         canonicalInputDigest,
         approvedTarget: target,
         origin: "approval-exchange",
+        stillApproved: () => !call.signal.aborted && isLive(),
         ttlMs: AGENT_APPROVAL_CAPABILITY_TTL_MS,
       });
       if (!prepared) return null;
@@ -162,6 +165,9 @@ export function createMainAgentApprovalExchange(
     },
     resolve(input: Parameters<typeof exchange.resolve>[0]) {
       return isLive() ? exchange.resolve(input) : "unknown";
+    },
+    getAwaiting(query: Parameters<typeof exchange.getAwaiting>[0]) {
+      return isLive() ? exchange.getAwaiting(query) : null;
     },
     recordExecution: exchange.recordExecution,
   };

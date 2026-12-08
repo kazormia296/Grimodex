@@ -13,6 +13,9 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
+use grimodex_core::undo_journal::{
+    codex_tag_links, replay_codex_tag_delta_in_tx, with_codex_tag_delta, CodexTagLinks,
+};
 
 // 実装本体は src-tauri/src/commands/agent_writes.rs から本クレートへ移動した
 // (Electron 移行 Phase 3 バッチ1 — napi Backend と Tauri コマンドで共用)。
@@ -40,6 +43,9 @@ use crate::{BatchStatement, Database};
 mod codex_history_feed;
 #[cfg(test)]
 mod codex_history_feed_tests;
+#[cfg(test)]
+#[path = "agent_writes/codex_tag_history_tests.rs"]
+mod codex_tag_history_tests;
 #[cfg(test)]
 mod creation_feed_tests;
 #[cfg(test)]
@@ -1163,6 +1169,10 @@ fn append_agent_forward_change_result_in_tx(
                 event.after_version = snapshot_version(&snapshot);
                 event.after_digest = Some(narrative_snapshot_digest(&snapshot)?);
             }
+            if row.entity_kind == "codex_entry" && event.mutation_kind == "create" {
+                let snapshot = collect_codex_entry_snapshot(conn, &row.entity_id)?;
+                event.after_digest = Some(narrative_snapshot_digest(&snapshot)?);
+            }
             vec![event]
         }
     };
@@ -1614,6 +1624,40 @@ fn require_agent_request_id(request_id: Option<&str>) -> anyhow::Result<&str> {
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| anyhow::anyhow!("requestId is required"))?;
     Ok(request_id)
+}
+
+// Stamp MCP Markdown bodies after hashing the original request so retries keep the same identity.
+fn stamp_mcp_body(
+    content: &mut Option<String>,
+    spans: &mut [AuthorshipSpanInput],
+    now: &str,
+) -> anyhow::Result<()> {
+    let (Some(content), Some(span)) = (
+        content.as_mut(),
+        spans
+            .iter_mut()
+            .find(|span| span.source == "ai" && span.model.as_deref() == Some(LANE_CONTENT_MODEL)),
+    ) else {
+        return Ok(());
+    };
+    let mut doc: Value = serde_json::from_str(content)?;
+    let marks = json!([{"type": "authorship", "attrs": {
+        "source": "ai", "model": null, "timestamp": now,
+        "chatMessageId": null, "traceId": null,
+    }}]);
+    // MCP's Markdown converter stores literal Markdown in paragraph text nodes.
+    for paragraph in doc["content"].as_array_mut().into_iter().flatten() {
+        if paragraph["type"] == "paragraph" {
+            for node in paragraph["content"].as_array_mut().into_iter().flatten() {
+                if node["type"] == "text" {
+                    node["marks"] = marks.clone();
+                }
+            }
+        }
+    }
+    *content = doc.to_string();
+    span.timestamp = Some(now.to_owned());
+    Ok(())
 }
 
 fn codex_create_request_hash(
@@ -2128,38 +2172,36 @@ fn replace_codex_tags_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
     entry_id: &str,
-    tags: &[String],
-) -> anyhow::Result<()> {
-    conn.execute(
-        "DELETE FROM codex_entry_tags WHERE entry_id = ?1",
-        rusqlite::params![entry_id],
-    )?;
-    let mut normalized = tags
-        .iter()
-        .map(|tag| tag.trim())
-        .filter(|tag| !tag.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    normalized.sort();
-    normalized.dedup();
-    for tag_name in &normalized {
-        let tag_id = conn
-            .query_row(
-                "SELECT id FROM codex_tags WHERE project_id = ?1 AND name = ?2",
-                rusqlite::params![project_id, tag_name],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    tags: Option<&[String]>,
+) -> anyhow::Result<Option<CodexTagLinks>> {
+    let before = if let Some(tags) = tags {
+        let before = codex_tag_links(conn, project_id, entry_id)?;
         conn.execute(
-            "INSERT OR IGNORE INTO codex_tags (id, project_id, name) VALUES (?1, ?2, ?3)",
-            rusqlite::params![tag_id, project_id, tag_name],
+            "DELETE FROM codex_entry_tags WHERE entry_id = ?1",
+            rusqlite::params![entry_id],
         )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO codex_entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
-            rusqlite::params![entry_id, tag_id],
-        )?;
-    }
+        for tag_name in normalize_tag_set(tags) {
+            let tag_id = conn
+                .query_row(
+                    "SELECT id FROM codex_tags WHERE project_id = ?1 AND name = ?2",
+                    rusqlite::params![project_id, tag_name],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            conn.execute(
+                "INSERT OR IGNORE INTO codex_tags (id, project_id, name) VALUES (?1, ?2, ?3)",
+                rusqlite::params![tag_id, project_id, tag_name],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO codex_entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
+                rusqlite::params![entry_id, tag_id],
+            )?;
+        }
+        Some(before)
+    } else {
+        None
+    };
     let mut statement = conn.prepare(
         "SELECT tag.name, tag.color
            FROM codex_entry_tags link
@@ -2179,7 +2221,7 @@ fn replace_codex_tags_in_tx(
         "UPDATE codex_entries SET tags_cache = ?1 WHERE id = ?2 AND project_id = ?3",
         rusqlite::params![serde_json::to_string(&cache)?, entry_id, project_id],
     )?;
-    Ok(())
+    Ok(before)
 }
 
 #[derive(Debug, Clone)]
@@ -2318,9 +2360,11 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             trace_id: input.trace_id,
         },
     )?;
-    if let Some(tags) = input.tags {
-        replace_codex_tags_in_tx(conn, input.project_id, input.entry_id, tags)?;
-    }
+    let before_tags = input
+        .tags
+        .map(|tags| replace_codex_tags_in_tx(conn, input.project_id, input.entry_id, Some(tags)))
+        .transpose()?
+        .flatten();
 
     let after_snapshot = collect_codex_entry_snapshot(conn, input.entry_id)?;
 
@@ -2329,6 +2373,13 @@ pub(crate) fn apply_codex_entry_create_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+        )?;
+        let after_json = with_codex_tag_delta(
+            conn,
+            input.project_id,
+            input.entry_id,
+            after_json,
+            before_tags,
         )?;
         insert_undo_journal_in_tx(
             conn,
@@ -2640,9 +2691,11 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
             },
         )?;
     }
-    if let Some(tags) = input.tags {
-        replace_codex_tags_in_tx(conn, input.project_id, input.entry_id, tags)?;
-    }
+    let before_tags = input
+        .tags
+        .map(|tags| replace_codex_tags_in_tx(conn, input.project_id, input.entry_id, Some(tags)))
+        .transpose()?
+        .flatten();
 
     let after_snapshot = collect_codex_entry_snapshot(conn, input.entry_id)?;
 
@@ -2651,6 +2704,13 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
             conn,
             input.entry_id,
             &after_snapshot.to_string(),
+        )?;
+        let after_json = with_codex_tag_delta(
+            conn,
+            input.project_id,
+            input.entry_id,
+            after_json,
+            before_tags,
         )?;
         insert_undo_journal_in_tx(
             conn,
@@ -2931,10 +2991,18 @@ fn restore_deleted_codex_entry_from_snapshot(
             tag.get("entryId").and_then(Value::as_str) == Some(entry_id),
             "Codex tag restore snapshot escaped its entry"
         );
+        let tag_id = tag["tagId"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Codex tag restore snapshot has no tag id"))?;
         conn.execute(
-            "INSERT INTO codex_entry_tags (entry_id, tag_id) VALUES (?1, ?2)",
-            rusqlite::params![entry_id, tag.get("tagId").and_then(Value::as_str)],
+            "INSERT INTO codex_entry_tags (entry_id, tag_id)
+             SELECT ?1, id FROM codex_tags WHERE id = ?2 AND project_id = ?3",
+            rusqlite::params![entry_id, tag_id, project_id],
         )?;
+    }
+    // 削除の時に関連が無かった項目は、控えだけのタグを写しのまま残す。
+    if !cascade.tags.is_empty() {
+        replace_codex_tags_in_tx(conn, project_id, entry_id, None)?;
     }
     let scope_events = if entry.get("type").and_then(Value::as_str) == Some("character") {
         crate::narrative_extraction::invalidate_character_references_with_events_in_tx(
@@ -3485,27 +3553,40 @@ fn ensure_codex_history_content_preserved_in_tx(
             !is_empty_codex_detail_value(&detail["value"], is_text)
         });
         if undo_create {
-            let initial_tags: Vec<Value> = row
+            let after = row
                 .after_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|after| serde_json::from_str(after["tagsCache"].as_str()?).ok())
                 .unwrap_or_default();
+            let initial_tags: Vec<Value> = after["tagsCache"]
+                .as_str()
+                .and_then(|cache| serde_json::from_str(cache).ok())
+                .unwrap_or_default();
+            let initial_links = after
+                .get("codexReplayTagDelta")
+                .or_else(|| after.get("codexTagDelta"))
+                .and_then(|delta| delta["added"].as_object());
             let mut tags = conn.prepare(
-                "SELECT tag.name FROM codex_entry_tags link
+                "SELECT tag.id, tag.name FROM codex_entry_tags link
                  JOIN codex_tags tag ON tag.id = link.tag_id WHERE link.entry_id = ?1",
             )?;
-            let names = tags
-                .query_map([entry_id], |result| result.get::<_, String>(0))?
+            let links = tags
+                .query_map([entry_id], |result| {
+                    Ok((result.get::<_, String>(0)?, result.get::<_, String>(1)?))
+                })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             !current.phases.is_empty()
                 || details_with_content.next().is_some()
                 || !current.relations.is_empty()
                 || !current.children.is_empty()
-                || names.iter().any(|name| {
-                    !initial_tags
-                        .iter()
-                        .any(|tag| tag["name"].as_str() == Some(name.as_str()))
+                || links.iter().any(|(id, name)| {
+                    if let Some(added) = initial_links {
+                        added.get(id).and_then(Value::as_str) != Some(name.as_str())
+                    } else {
+                        !initial_tags
+                            .iter()
+                            .any(|tag| tag["name"].as_str() == Some(name.as_str()))
+                    }
                 })
         } else {
             let before: Value = serde_json::from_str(row.before_json.as_deref().unwrap_or("null"))?;
@@ -3719,7 +3800,7 @@ pub fn renderer_codex_create_wire_impl(
 
 fn agent_codex_create_internal(
     db: &Database,
-    payload: AgentCodexCreatePayload,
+    mut payload: AgentCodexCreatePayload,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
@@ -3771,6 +3852,9 @@ fn agent_codex_create_internal(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
+    if payload.surface.as_deref() == Some("mcp") {
+        stamp_mcp_body(&mut payload.content, &mut payload.authorship_spans, &now)?;
+    }
     let restore_payload = payload.clone();
     let content = payload.content.unwrap_or_else(|| "{}".to_string());
     let summary = payload.summary.unwrap_or_default();
@@ -4018,7 +4102,7 @@ pub fn renderer_codex_update_wire_impl(
 
 fn agent_codex_update_internal(
     db: &Database,
-    payload: AgentCodexUpdatePayload,
+    mut payload: AgentCodexUpdatePayload,
     legacy_request_id: Option<&str>,
     tags: Option<&[String]>,
     renderer_context: Option<RendererCanonicalWriteContext>,
@@ -4057,6 +4141,14 @@ fn agent_codex_update_internal(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
+    if payload.surface.as_deref() == Some("mcp")
+        && payload.content.is_some()
+        && payload.authorship_span_lanes.is_some()
+    {
+        // An empty replacement still clears the old content spans.
+        let spans = payload.authorship_spans.get_or_insert_with(Vec::new);
+        stamp_mcp_body(&mut payload.content, spans, &now)?;
+    }
     let timestamp = chrono::Utc::now().timestamp_millis();
 
     db.with_conn(|conn| {
@@ -4177,12 +4269,19 @@ fn agent_codex_update_internal(
                 &payload.project_id,
                 &patched.undo_journal_id,
             )?;
-            let mut narrative_events = vec![codex_history_feed::entry_event(
+            let mut entry_event = codex_history_feed::entry_event(
                 &journal_row,
                 cause_kind,
                 Some(&patched.before_snapshot),
                 &patched.after_snapshot,
-            )?];
+            )?;
+            if cause_kind == NarrativeChangeCauseKind::Forward {
+                entry_event.before_digest =
+                    Some(narrative_snapshot_digest(&patched.before_snapshot)?);
+                entry_event.after_digest =
+                    Some(narrative_snapshot_digest(&patched.after_snapshot)?);
+            }
+            let mut narrative_events = vec![entry_event];
             if codex_patch_invalidates_linked_foreshadows(&payload) {
                 narrative_events.extend(invalidate_linked_foreshadows_in_tx(
                     conn,
@@ -4585,12 +4684,14 @@ fn replace_snippet_authorship_spans(
     model: Option<&str>,
     chat_msg_id: Option<&str>,
     trace_id: Option<&str>,
+    mcp_timestamp: Option<&str>,
 ) -> anyhow::Result<()> {
     conn.execute(
         "DELETE FROM authorship_spans WHERE snippet_id = ?1",
         rusqlite::params![snippet_id],
     )?;
     let now = chrono::Utc::now().to_rfc3339();
+    let timestamp = mcp_timestamp.unwrap_or(&now);
     for span in spans {
         let span_id = uuid::Uuid::new_v4().to_string();
         conn.execute(
@@ -4606,7 +4707,7 @@ fn replace_snippet_authorship_spans(
                 span.model.as_deref().or(model),
                 span.chat_msg_id.as_deref().or(chat_msg_id),
                 span.trace_id.as_deref().or(trace_id),
-                now,
+                timestamp,
             ],
         )?;
     }
@@ -4658,7 +4759,7 @@ pub fn agent_snippet_create_with_surface_impl(
 
 fn agent_snippet_create_with_surface_and_renderer_context(
     db: &Database,
-    payload: AgentSnippetCreatePayload,
+    mut payload: AgentSnippetCreatePayload,
     surface: &str,
     renderer_context: Option<&RendererCanonicalWriteContext>,
 ) -> anyhow::Result<Value> {
@@ -4680,6 +4781,9 @@ fn agent_snippet_create_with_surface_and_renderer_context(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
+    if surface == "mcp" {
+        stamp_mcp_body(&mut payload.content, &mut payload.authorship_spans, &now)?;
+    }
     let content = payload.content.unwrap_or_else(|| "{}".to_string());
     let timestamp = chrono::Utc::now().timestamp_millis();
 
@@ -4790,6 +4894,7 @@ fn agent_snippet_create_with_surface_and_renderer_context(
                     .as_deref()
                     .or(payload.source_chat_message_id.as_deref()),
                 payload.trace_id.as_deref(),
+                (surface == "mcp").then_some(now.as_str()),
             )?;
 
             let after_snapshot = grimodex_core::undo_journal::snippet_create_after_snapshot(
@@ -4993,6 +5098,79 @@ pub fn agent_propose_scene_body_impl(
     })
 }
 
+/// NOTE: 部分文字列 "not in proposed status" に JS 側
+/// (useAgentProseStaging の isRowNotProposedError と自動適用) が依存。
+/// 文言を変える場合は両方更新すること。
+const PROSE_STAGE_NOT_PROPOSED: &str = "staging entry is not in proposed status";
+
+/// Refuses unless `staging_id` is a `proposed` row of this project and scene.
+/// A missing row is refused with the same message: there is nothing left to
+/// apply either way.
+pub(crate) fn ensure_prose_stage_proposed_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+    staging_id: &str,
+) -> anyhow::Result<()> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT scene_id, status FROM prose_staging
+             WHERE id = ?1 AND project_id = ?2",
+            rusqlite::params![staging_id, project_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    match row {
+        Some((staged_scene_id, status)) if status == "proposed" => {
+            anyhow::ensure!(
+                staged_scene_id == scene_id,
+                "staging entry belongs to another scene"
+            );
+            Ok(())
+        }
+        _ => anyhow::bail!(PROSE_STAGE_NOT_PROPOSED),
+    }
+}
+
+/// Flips a `proposed` row to `accepted` and appends `prose.accept`, inside the
+/// caller's transaction.
+pub(crate) fn accept_prose_stage_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    session_id: &str,
+    scene_id: &str,
+    staging_id: &str,
+    event_uid: &str,
+) -> anyhow::Result<()> {
+    ensure_prose_stage_proposed_in_tx(conn, project_id, scene_id, staging_id)?;
+    conn.execute(
+        "UPDATE prose_staging SET status = 'accepted', updated_at = ?1
+         WHERE id = ?2 AND project_id = ?3",
+        rusqlite::params![chrono::Utc::now().to_rfc3339(), staging_id, project_id],
+    )?;
+    let change_payload = json!({
+        "stagingId": staging_id,
+        "sceneId": scene_id,
+    });
+    let canonical_event = AppendChangeEvent {
+        event_uid: event_uid.to_string(),
+        scene_id: Some(scene_id.to_string()),
+        domain: "prose".to_string(),
+        op_type: "prose.accept".to_string(),
+        entity_type: Some("prose_staging".to_string()),
+        entity_id: Some(staging_id.to_string()),
+        payload: change_payload.to_string(),
+        timestamp: chrono::Utc::now().timestamp_millis(),
+    };
+    append_change_events_in_tx(
+        conn,
+        project_id,
+        session_id,
+        std::slice::from_ref(&canonical_event),
+    )?;
+    Ok(())
+}
+
 pub fn agent_accept_prose_stage_impl(
     db: &Database,
     payload: AgentProseStageIdPayload,
@@ -5015,8 +5193,6 @@ pub fn agent_accept_prose_stage_impl(
         conflict_marker: "AGENT_PROSE_ACCEPT_IDEMPOTENCY_CONFLICT",
     };
     let event_uid = request_id.clone();
-    let timestamp = chrono::Utc::now().timestamp_millis();
-    let now = chrono::Utc::now().to_rfc3339();
 
     db.with_conn(|conn| {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -5025,45 +5201,19 @@ pub fn agent_accept_prose_stage_impl(
             if let Some(existing) = load_idempotent_response(conn, &idempotency_request)? {
                 return serde_json::from_value(existing).map_err(Into::into);
             }
-            let (scene_id, status): (String, String) = conn.query_row(
-                "SELECT scene_id, status FROM prose_staging
+            let scene_id: String = conn.query_row(
+                "SELECT scene_id FROM prose_staging
                  WHERE id = ?1 AND project_id = ?2",
                 rusqlite::params![payload.staging_id, payload.project_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )?;
-
-            if status != "proposed" {
-                // NOTE: 部分文字列 "not in proposed status" に JS 側
-                // (useAgentProseStaging の isRowNotProposedError) が依存。
-                // 文言を変える場合は両方更新すること。
-                anyhow::bail!("staging entry is not in proposed status");
-            }
-
-            conn.execute(
-                "UPDATE prose_staging SET status = 'accepted', updated_at = ?1
-                 WHERE id = ?2 AND project_id = ?3",
-                rusqlite::params![now, payload.staging_id, payload.project_id],
-            )?;
-
-            let change_payload = json!({
-                "stagingId": payload.staging_id,
-                "sceneId": scene_id,
-            });
-            let canonical_event = AppendChangeEvent {
-                event_uid: event_uid.clone(),
-                scene_id: Some(scene_id.clone()),
-                domain: "prose".to_string(),
-                op_type: "prose.accept".to_string(),
-                entity_type: Some("prose_staging".to_string()),
-                entity_id: Some(payload.staging_id.clone()),
-                payload: change_payload.to_string(),
-                timestamp,
-            };
-            append_change_events_in_tx(
+            accept_prose_stage_in_tx(
                 conn,
                 &payload.project_id,
                 &payload.session_id,
-                std::slice::from_ref(&canonical_event),
+                &scene_id,
+                &payload.staging_id,
+                &event_uid,
             )?;
 
             let response = ProseStageResult {
@@ -5947,6 +6097,10 @@ fn replay_undo_journal_via_core_in_tx(
     let references = (guarded && row.op_kind == "create" && direction == "undo")
         .then(|| crate::reference_cascade_feed::collect_for_codex(conn, project_id, &row.entity_id))
         .transpose()?;
+    if guarded && row.op_kind == "create" && direction == "undo" {
+        // 項目を消す前に、まだ付いている初期タグを控える。
+        replay_codex_tag_delta_in_tx(conn, row, false)?;
+    }
     match direction {
         "undo" => {
             grimodex_core::undo_journal::revert_undo_journal_in_tx(conn, project_id, journal_id)?
@@ -5960,6 +6114,13 @@ fn replay_undo_journal_via_core_in_tx(
         return Ok(Vec::new());
     };
     let after_type = codex_entry_type_in_tx(conn, project_id, &row.entity_id)?;
+    // タグを変えていない履歴では控えに触らない（関連表の無い控えだけのタグを消さない）。
+    if after_type.is_some()
+        && matches!(row.op_kind.as_str(), "create" | "update")
+        && replay_codex_tag_delta_in_tx(conn, row, direction == "redo")?
+    {
+        replace_codex_tags_in_tx(conn, project_id, &row.entity_id, None)?;
+    }
     let was_character = before_type.as_deref() == Some("character");
     let is_character = after_type.as_deref() == Some("character");
     if was_character && !is_character {

@@ -83,6 +83,19 @@ const { registerChatContextPreparation } =
   await import("./chatContextPreparation");
 const { pendingCompletedTurnPersistence } =
   await import("./pendingCompletedTurnPersistence");
+// 最初の送信で初めて読むものを先に読んでおく。読まずに始めると、承認待ちを
+// 待つ時間（既定 1 秒）に読み込みが入り、遅い runner で超える。
+const { ensureTokenizer } = await import("@/features/chat/contextBuilder");
+await Promise.all([
+  ensureTokenizer(),
+  import("./chatTurnMastraEngine"),
+  import("@/lib/mastraAgentTurn"),
+  import("./mastraAgentTurnResponder"),
+  import("@/features/ai-audit/executionRegistry"),
+  import("./mastraTurnAuthorityWatcher"),
+  import("@/features/chat/agent/agentLoop"),
+  import("./agentApprovalGate"),
+]);
 const session = {
   id: "session",
   projectId: "project",

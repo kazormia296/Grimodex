@@ -36,6 +36,7 @@ import {
   deriveSceneBodySnapshot,
 } from "./sceneBodySnapshot";
 import {
+  applyProseStageWithSceneBody,
   saveSceneBodyBundle,
   type SaveSceneBodyBundlePayload,
 } from "./sceneBodyBundleApi";
@@ -67,11 +68,12 @@ import {
   getRecorderSessionId,
   recordChangeEvent,
 } from "@/features/timelapse/recorder";
+import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import {
-  runTimelapseBodyReplacement,
+  runOrdinaryTimelapseBodyReplacement,
   runTimelapseBodyWrite,
   runTimelapseEditorBodyWrite,
-  runTimelapseMutation,
+  runOrdinaryTimelapseMutation,
   type TimelapseDocumentIdentity,
 } from "@/features/timelapse/bodyWriteMode";
 import type {
@@ -127,6 +129,11 @@ export interface PersistSceneBodyOptions {
    * 画面を持たない書き手は本文と同じ読みから取る（読み込んでいない場面の置き場は空）。
    */
   unplacedBeatsDoc: string;
+  /**
+   * この本文が当てた提案（`prose_staging`）の id。Electron の経路だけが見る。
+   * 渡すと、本文と提案の確定を同じ transaction で書く（`baseVersion` が要る）。
+   */
+  proseStagingId?: string;
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
@@ -454,6 +461,9 @@ export async function persistSceneBody(
       // bundle and the browser fallback. Native must not independently sample
       // wall clock time after the JS monotonic clock has advanced past it.
       const contentUpdatedAt = nextTreeNodeMutationTimestamp();
+      const timelapseSteps = getTimelapseGenesisDegradation(projectId)
+        ? undefined
+        : options.timelapseSteps;
       let previews: DerivedPreviews & { rebasedBaseVersion?: number };
       let foreshadowRows: ForeshadowRow[] = [];
       if (nativeSnapshot) {
@@ -471,9 +481,7 @@ export async function persistSceneBody(
           sessionId: getRecorderSessionId(),
           eventUid: requestId,
           origin: options.origin ?? "human",
-          ...(options.timelapseSteps !== undefined && {
-            timelapseSteps: options.timelapseSteps,
-          }),
+          ...(timelapseSteps !== undefined && { timelapseSteps }),
           ...(coverage ? { timelapseDocStepCoverage: coverage } : {}),
           includeSidecars: !isFileBacked,
           updatedAt: contentUpdatedAt,
@@ -481,13 +489,19 @@ export async function persistSceneBody(
             baseVersion: options.baseVersion,
           }),
         };
-        const bundledPreviews = options.sceneBodyBaseline
-          ? await saveSceneBodyBundleWithRetry(
-              payload,
-              options.sceneBodyBaseline,
-              workspaceIdentity,
-            )
-          : await saveSceneBodyBundle(payload);
+        const bundledPreviews =
+          options.proseStagingId !== undefined
+            ? await applyProseStageWithSceneBody(
+                options.proseStagingId,
+                payload,
+              )
+            : options.sceneBodyBaseline
+              ? await saveSceneBodyBundleWithRetry(
+                  payload,
+                  options.sceneBodyBaseline,
+                  workspaceIdentity,
+                )
+              : await saveSceneBodyBundle(payload);
         recordCounter(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,
@@ -507,7 +521,7 @@ export async function persistSceneBody(
         // The Web Editor compatibility path has no Native transaction that can
         // adopt replay steps. Preserve its existing replay behavior after the
         // fallback domain write; Electron never takes this non-atomic branch.
-        if (options.timelapseSteps !== undefined) {
+        if (timelapseSteps !== undefined) {
           recordChangeEvent({
             domain: "editor",
             opType: "doc.step",
@@ -515,7 +529,7 @@ export async function persistSceneBody(
             sceneId: id,
             entityType: "scene",
             entityId: id,
-            payload: { steps: options.timelapseSteps },
+            payload: { steps: timelapseSteps },
           });
         }
       }
@@ -608,7 +622,7 @@ export async function persistSceneBody(
     };
   const committedScene = nativeSnapshot
     ? options.timelapseSteps !== undefined
-      ? runTimelapseBodyReplacement(
+      ? runOrdinaryTimelapseBodyReplacement(
           {
             projectId,
             documentIdentity,
@@ -624,6 +638,7 @@ export async function persistSceneBody(
         ? runTimelapseEditorBodyWrite(
             {
               projectId,
+              allowDegraded: true,
               documentIdentity,
               ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
             },
@@ -636,6 +651,7 @@ export async function persistSceneBody(
           ? runTimelapseBodyWrite(
               {
                 projectId,
+                allowDegraded: true,
                 coverageReceipt: options.timelapseDocument,
                 documentIdentity,
                 content: sceneJsonStr,
@@ -646,7 +662,7 @@ export async function persistSceneBody(
                 project: async (committed) => committed,
               },
             )
-          : runTimelapseBodyReplacement(
+          : runOrdinaryTimelapseBodyReplacement(
               {
                 projectId,
                 documentIdentity,
@@ -657,7 +673,7 @@ export async function persistSceneBody(
                 project: async (committed) => committed,
               },
             )
-    : runTimelapseMutation(
+    : runOrdinaryTimelapseMutation(
         projectId,
         () => commitScene(undefined),
         options.preexistingDraft ? { preexistingDraft: true } : undefined,

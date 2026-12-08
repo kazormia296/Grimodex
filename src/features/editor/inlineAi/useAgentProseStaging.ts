@@ -11,6 +11,7 @@ import {
 } from "@/features/agent-writes/prose";
 import {
   isAutoAcceptEnabled,
+  isAutoApplyUnapplied,
   isHeadlessAppliable,
   isProposalStale,
 } from "@/features/agent-writes/autoAcceptGate";
@@ -131,6 +132,8 @@ export function useAgentProseStaging(
    * 誰にも拾われない孤児になる。stale 行は suppress せず diff UI に乗せる —
    * これが backlog / live 両経路の not-applied フォールバック
    * (proseStagingStore.enqueue) の、シーンを開いた時の受け皿になる。
+   * この起動で自動適用が入れられなかった行 (isAutoApplyUnapplied) も、版が
+   * 変わっていなくても suppress しない — 次に試すのは再起動の後の drain。
    */
   const surfaceLatestProposal = useCallback(
     async (
@@ -142,6 +145,7 @@ export function useAgentProseStaging(
       if (useInlineAiStore.getState().status !== "idle") return;
       if (
         isHeadlessAppliable(proposal) &&
+        !isAutoApplyUnapplied(proposal.stagingId) &&
         (await isAutoAcceptEnabled(getCurrentProjectId()))
       ) {
         let stale: boolean;
