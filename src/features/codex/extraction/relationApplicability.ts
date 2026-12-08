@@ -190,13 +190,18 @@ export function evaluateCodexRelationApplicability(args: {
     args.existingRelations,
   );
   if (existingMatch.status === "already-satisfied") {
+    // 保留や却下の判断はそのまま表示し、作者が確認を終えられるようにする。
+    const declined =
+      relation.applicability !== "already-satisfied" &&
+      (relation.status === "rejected" ||
+        relation.status === "deferred" ||
+        relation.status === "held");
     return {
       ...relation,
-      applicability: "already-satisfied",
+      applicability: declined ? "applicable" : "already-satisfied",
       existingRelationRef: existingMatch.existingRef,
       blockedReason: RELATION_ALREADY_SATISFIED_REASON,
-      // Terminal UI state — not Appropriable; Native decision recorded separately.
-      status: "unreviewed",
+      status: declined ? relation.status : "unreviewed",
       compiledOperation: null,
     };
   }

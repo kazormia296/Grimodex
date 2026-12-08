@@ -14,13 +14,14 @@ use crate::{
 };
 
 use super::{
+    codex_relation_review::{has_non_noop_decision, record_reapplied_relation_match},
     identity_correction_apply::{
         append_application_change_feed, bind_payload_to_rule_entry, insert_application_record,
         ApplicationRecord,
         is_stale_append_error, proposal_set_summary, saved_catalog_ref_for_entry, Outcome,
         SCENE_SPLIT_HOLD_REASON,
     },
-    models::{AppendRevisionPayload, ReconciliationEnvelopeInheritance},
+    models::{AppendDecisionPayload, AppendRevisionPayload, ReconciliationEnvelopeInheritance},
     nir1_entity_relation_index::{GraphWorkControl, GraphWorkStage},
     reconciliation_envelope::CatalogTokenMemo,
     repository::{append_revision_on_conn_with_catalog_tokens, REVIEW_RESUMABLE_RUN_PREDICATE_SQL},
@@ -243,6 +244,7 @@ pub fn identity_correction_rule_reapply_with_control(
             let mut catalog_tokens = CatalogTokenMemo::new();
             let mut application_ids_by_run = BTreeMap::<String, Vec<String>>::new();
             let mut summaries = HashMap::<String, Value>::new();
+            let mut revised_relations = Vec::new();
 
             for candidate in candidates {
                 control.check(GraphWorkStage::Source)?;
@@ -536,6 +538,17 @@ pub fn identity_correction_rule_reapply_with_control(
                             reason_code,
                         )?;
                         conn.execute_batch(&format!("RELEASE SAVEPOINT {APPEND_SAVEPOINT}"))?;
+                        for (relation, revision_id) in related.into_iter().zip(output_revision_ids.into_iter().skip(1)) {
+                            revised_relations.push((candidate.proposal_set_id.clone(), relation.current_payload, AppendDecisionPayload {
+                                run_id: candidate.run_id.clone(),
+                                project_id: payload.project_id.clone(),
+                                proposal_id: relation.proposal_id,
+                                revision_id,
+                                decision: "deferred".to_owned(),
+                                decision_json: None,
+                                created_by: Some("identity-correction-reapply".to_owned()),
+                            }));
+                        }
                         application_ids_by_run
                             .entry(candidate.run_id.clone())
                             .or_default()
@@ -571,6 +584,14 @@ pub fn identity_correction_rule_reapply_with_control(
                 }
             }
 
+            // 同じ関係の両端を当て直す場合も、最後に確定した組で照合する。
+            for (set_id, relation_payload, decision) in revised_relations {
+                control.check(GraphWorkStage::Source)?;
+                record_reapplied_relation_match(
+                    conn, decision, &set_id, cached_summary(conn, &mut summaries, &set_id)?,
+                    relation_payload.get("reviewPayload").unwrap_or(&relation_payload),
+                )?;
+            }
             for (run_id, application_ids) in application_ids_by_run {
                 if !application_ids.is_empty() {
                     append_application_change_feed(
@@ -933,6 +954,8 @@ fn related_proposals(
         if is_applied
             || matches!(status.as_str(), "approved" | "rejected" | "held")
             || ((status == "deferred" || has_decision) && !already_satisfied)
+            || (already_satisfied
+                && has_non_noop_decision(conn, &relation_id, &current_revision_id)?)
         {
             return Ok(RelatedProposals::Decided);
         }
@@ -1141,6 +1164,69 @@ mod tests {
     const RUN_TWO: &str = "identity-correction-reapply-run-two";
     const SET_SUMMARY: &str = r#"{"catalog":{"entities":[{"ref":"K0001","sourceKey":"entry-1"},{"ref":"K0002","sourceKey":"entry-2"}],"types":[]}}"#;
     const NOW: &str = "2026-01-01T00:00:00.000Z";
+
+    #[test]
+    fn automatic_relation_noop_preserves_rejection_and_hold() {
+        use super::super::repository::{
+            append_decision, append_human_decision, is_run_resumable_for_review,
+        };
+        use super::super::{AppendDecisionPayload, IsRunResumableForReviewPayload};
+
+        for decision in ["rejected", "deferred", "held", "approved"] {
+            let db = fixture();
+            let revision_id = db
+                .with_conn(|conn| insert_relation(conn, RUN_ONE, "relation", "unreviewed", None))
+                .expect("seed relation");
+            let payload = |decision: &str, decision_json| AppendDecisionPayload {
+                run_id: RUN_ONE.to_owned(),
+                project_id: PROJECT_ID.to_owned(),
+                proposal_id: "relation".to_owned(),
+                revision_id: revision_id.clone(),
+                decision: decision.to_owned(),
+                decision_json,
+                created_by: None,
+            };
+            let human =
+                append_human_decision(&db, payload(decision, None)).expect("author decision");
+            let automatic = append_decision(
+                &db,
+                payload(
+                    "deferred",
+                    Some(json!({"reason": "already-satisfied", "existingRelationRef": "R0001"})),
+                ),
+            );
+            if decision == "approved" {
+                assert!(automatic.is_ok());
+                continue;
+            }
+            assert!(automatic.is_err(), "{decision}");
+            assert_eq!(proposal_state(&db, "relation").0, decision);
+            db.with_conn(|conn| {
+                let ids = conn
+                    .prepare("SELECT id FROM narrative_proposal_decisions WHERE proposal_id = 'relation'")?
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(ids, [human["decisionId"].as_str().expect("decision ID")]);
+                Ok(())
+            })
+            .expect("only the author's decision is present");
+            let is_resumable = || {
+                is_run_resumable_for_review(
+                    &db,
+                    IsRunResumableForReviewPayload {
+                        project_id: PROJECT_ID.to_owned(),
+                        run_id: RUN_ONE.to_owned(),
+                        surface_path_id: CODEX_STRUCTURE_SURFACE_PATH.to_owned(),
+                    },
+                )
+                .expect("check remaining review")
+                .resumable
+            };
+            assert_eq!(is_resumable(), decision != "rejected");
+            append_human_decision(&db, payload("rejected", None)).expect("finish review");
+            assert!(!is_resumable());
+        }
+    }
 
     fn entity_payload(surface: &str, binding: Value) -> Value {
         json!({
@@ -2352,6 +2438,176 @@ mod tests {
         assert_eq!(relation.2, 2);
         assert_eq!(relation.3, relation_payload);
         assert_eq!(reapply_application_count(&db), 2);
+    }
+
+    fn seed_relation_rematch(db: &Database, target_ref: &str, label: &str) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entries (id, project_id, type, name)
+                 VALUES ('entry-3', ?1, 'character', 'Other')", [PROJECT_ID],
+            )?;
+            for (id, name, reference) in [("left", "Ren", "K0001"), ("target", "Mira", target_ref)] {
+                insert_entity(
+                    conn, RUN_ONE, id, name, "unreviewed",
+                    bound_to(name, reference)["reviewPayload"]["binding"].clone(),
+                    Value::Null, 1, false, "enveloped", &["scene-1"],
+                )?;
+                let json = format!("json_set(payload_json, '$.reviewPayload.narrativeEntityId', '{id}')");
+                conn.execute(&format!("UPDATE narrative_proposals SET payload_json = {json} WHERE id = ?1"), [id])?;
+                conn.execute(&format!("UPDATE narrative_proposal_revisions SET payload_json = {json} WHERE proposal_id = ?1"), [id])?;
+            }
+            insert_relation(conn, RUN_ONE, "relation", "deferred", Some("already-satisfied"))?;
+            let relation = json!({
+                "version": 1,
+                "reviewPayload": {
+                    "subjectEntityId": "target", "objectEntityId": "missing",
+                    "relation": {"relationType": "knows", "directionality": "directed",
+                        "forwardLabel": label, "inverseLabel": "知られる"}
+                },
+                "compiledOperation": {"kind": "codex.relation.create", "payload": {}}
+            });
+            conn.execute("UPDATE narrative_proposals SET payload_json = ?1 WHERE id = 'relation'", [relation.to_string()])?;
+            conn.execute("UPDATE narrative_proposal_revisions SET payload_json = ?1 WHERE proposal_id = 'relation'", [relation.to_string()])?;
+            let mut summary: Value = serde_json::from_str(SET_SUMMARY)?;
+            summary["catalog"]["entities"].as_array_mut().expect("saved entries")
+                .push(json!({"ref": "K0003", "sourceKey": "entry-3"}));
+            summary["relationDependencies"] = json!({"relation": [
+                {"kind": "requires-resolution", "proposalId": "target"},
+                {"kind": "requires-resolution", "proposalId": "left"}
+            ]});
+            summary["existingRelations"] = json!([
+                {"ref": "R0001", "semanticKey": format!("d\t{PROJECT_ID}\tentry-2\tentry-1\tknows\t知人\t知られる")},
+                {"ref": "R0002", "semanticKey": format!("d\t{PROJECT_ID}\tentry-3\tentry-1\tknows\t知人\t知られる")}
+            ]);
+            conn.execute(
+                "UPDATE narrative_proposal_sets SET set_kind = 'codex.structure.extract.review@1', summary_json = ?1",
+                [summary.to_string()],
+            )?;
+            Ok(())
+        }).expect("seed saved catalog and relation");
+    }
+
+    #[test]
+    fn reapplied_relation_matches_saved_catalog_after_binding() {
+        for (label, expected_status) in [
+            ("　知人  ", "deferred"),
+            ("\u{feff}知人", "deferred"),
+            ("\u{85}知人", "unreviewed"),
+        ] {
+            let db = fixture();
+            seed_relation_rematch(&db, "K0001", label);
+            assert_eq!(
+                reapply(&db, "rule-current").expect("reapply")["counts"]["bound"],
+                1
+            );
+            let (status, revision, number, _) = proposal_state(&db, "relation");
+            assert_eq!(number, 2);
+            assert_eq!(status, expected_status, "{label}");
+            let decision = db.with_conn(|conn| Ok(conn.query_row(
+                "SELECT json_extract(decision_json, '$.existingRelationRef')
+                   FROM narrative_proposal_decisions WHERE revision_id = ?1 AND decision = 'deferred'",
+                [&revision], |row| row.get::<_, String>(0),
+            ).optional()?)).expect("read current decision");
+            assert_eq!(
+                decision.as_deref(),
+                (expected_status == "deferred").then_some("R0001")
+            );
+        }
+    }
+
+    #[test]
+    fn entity_rebind_reopens_only_automatic_relation_and_rejects_old_decision() {
+        use super::super::repository::{append_decision, append_human_decision, append_revision};
+
+        for status in [
+            "deferred",
+            "held",
+            "rejected",
+            "approved",
+            "approved-then-automatic",
+            "still-matched",
+        ] {
+            let db = fixture();
+            seed_relation_rematch(&db, "K0002", "　知人  ");
+            let decision = |status: &str| AppendDecisionPayload {
+                run_id: RUN_ONE.to_owned(),
+                project_id: PROJECT_ID.to_owned(),
+                proposal_id: "relation".to_owned(),
+                revision_id: "relation-r1".to_owned(),
+                decision: status.to_owned(),
+                decision_json: None,
+                created_by: None,
+            };
+            if status == "approved-then-automatic" {
+                append_human_decision(&db, decision("approved")).expect("author approval");
+                append_decision(
+                    &db,
+                    AppendDecisionPayload {
+                        decision_json: Some(
+                            json!({"reason": "already-satisfied", "existingRelationRef": "R0001"}),
+                        ),
+                        ..decision("deferred")
+                    },
+                )
+                .expect("existing approved-to-noop path");
+            } else if !matches!(status, "deferred" | "still-matched") {
+                append_human_decision(&db, decision(status))
+                    .expect("set protected author decision");
+            }
+            let before = proposal_state(&db, "relation");
+            let digest = |revision_id: &str| {
+                db.with_conn(|conn| Ok(conn.query_row(
+                "SELECT reconciliation_envelope_digest FROM narrative_proposal_revisions WHERE id = ?1",
+                [revision_id], |row| row.get::<_, String>(0),
+            )?)).expect("read evidence digest")
+            };
+            let next_ref = if status == "still-matched" {
+                "K0003"
+            } else {
+                "K0001"
+            };
+            let mut edited = bound_to("Mira", next_ref);
+            edited["reviewPayload"]["narrativeEntityId"] = json!("target");
+            append_revision(
+                &db,
+                AppendRevisionPayload {
+                    run_id: RUN_ONE.to_owned(),
+                    project_id: PROJECT_ID.to_owned(),
+                    proposal_id: "target".to_owned(),
+                    payload_json: edited,
+                    reconciliation_envelope: None,
+                    inherit_reconciliation_envelope: Some(ReconciliationEnvelopeInheritance {
+                        parent_revision_id: "target-r1".to_owned(),
+                        expected_envelope_digest: digest("target-r1"),
+                    }),
+                    expected_current_revision_id: "target-r1".to_owned(),
+                    created_by: None,
+                },
+            )
+            .expect("rebind endpoint");
+            let after = proposal_state(&db, "relation");
+            // 承認の後で自動の適用不要になった関係も、合わなくなれば未確認へ戻す。
+            if !matches!(status, "deferred" | "approved-then-automatic") {
+                assert_eq!(before, after);
+                continue;
+            }
+            assert_eq!(after.0, "unreviewed");
+            assert_eq!(after.2, 2);
+            assert_eq!(after.3["reviewPayload"], before.3["reviewPayload"]);
+            assert_eq!(after.3["compiledOperation"], Value::Null);
+            assert_eq!(digest(&after.1), digest(&before.1));
+            let stale = append_human_decision(&db, decision("rejected"))
+                .expect_err("old revision must fail");
+            assert!(stale.to_string().contains("NEX_PROPOSAL_REVISION_MISMATCH"));
+            db.with_conn(|conn| {
+                let old: String = conn.query_row(
+                    "SELECT revision_id FROM narrative_proposal_decisions WHERE id = 'decision-relation'",
+                    [], |row| row.get(0),
+                )?;
+                assert_eq!(old, "relation-r1");
+                Ok(())
+            }).expect("old decision preserved");
+        }
     }
 
     #[test]
