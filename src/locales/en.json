@@ -4799,7 +4799,7 @@
     "restoreFlushFailed": "Restore was cancelled because saving your unsaved edits did not complete.",
     "deleteError": "Delete failed",
     "restoreScopeHeading": "What to restore",
-    "restoreScopeLegacyNote": "This snapshot is in the legacy format. Only content will be restored.",
+    "restoreLegacyUnsupported": "This snapshot uses an old format and can't be restored in this version. Your current project is unchanged.",
     "scopeBody": "Body & structure",
     "scopeBodyDesc": "Scene / note bodies and structure, annotations, attribution",
     "scopeCodex": "Codex",

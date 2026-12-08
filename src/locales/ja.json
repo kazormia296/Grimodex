@@ -4787,7 +4787,7 @@
     "restoreFlushFailed": "未保存の編集の保存を完了できなかったため、復元を中止しました。",
     "deleteError": "削除に失敗しました",
     "restoreScopeHeading": "復元する範囲",
-    "restoreScopeLegacyNote": "このスナップショットは旧形式です。本文のみが復元されます。",
+    "restoreLegacyUnsupported": "このスナップショットは古い形式のため、この版では復元できません。今の作品は変わりません。",
     "scopeBody": "本文・章立て",
     "scopeBodyDesc": "シーン・覚書・章立ての本文と構造、注釈、帰属",
     "scopeCodex": "コーデックス",
