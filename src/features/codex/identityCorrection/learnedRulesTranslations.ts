@@ -54,6 +54,10 @@ export const LEARNED_RULES_TRANSLATIONS = {
           identityRuleExcluded:
             "この表記は、覚えた規則でこの項目への結び付けから除外されています。もう一度解析してください。",
         },
+        entityCard: {
+          ruleChangedCandidates:
+            "覚えた規則で候補が変わりました。この提案は 1 件ずつ確認してください。",
+        },
       },
       rememberRule: {
         title: "次からも覚える",
@@ -134,6 +138,10 @@ export const LEARNED_RULES_TRANSLATIONS = {
         blockedReason: {
           identityRuleExcluded:
             "A learned rule excludes this entry as a match for this surface. Run Analyze again.",
+        },
+        entityCard: {
+          ruleChangedCandidates:
+            "A learned rule changed the candidates. Review this proposal on its own.",
         },
       },
       rememberRule: {
