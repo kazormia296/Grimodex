@@ -5341,6 +5341,8 @@
     "redoError": "やり直し操作に失敗しました",
     "droppedByConflict": "後から別の変更があったため、「{{label}}」を履歴から外しました。",
     "droppedByConflictUnnamed": "後から別の変更があったため、この操作は履歴から外しました。",
+    "clearedByFailure": "「{{label}}」を反映できなかったため、取り消し・やり直しの履歴を消去しました。",
+    "clearedByFailureUnnamed": "この操作を反映できなかったため、取り消し・やり直しの履歴を消去しました。",
     "stickies": {
       "deleted": "Editor付箋を削除"
     },

@@ -5353,6 +5353,8 @@
     "redoError": "Redo failed",
     "droppedByConflict": "Removed “{{label}}” from history because the content was changed afterwards.",
     "droppedByConflictUnnamed": "Removed this step from history because the content was changed afterwards.",
+    "clearedByFailure": "“{{label}}” couldn't be applied, so the undo and redo history was cleared.",
+    "clearedByFailureUnnamed": "This action couldn't be applied, so the undo and redo history was cleared.",
     "stickies": {
       "deleted": "Delete editor sticky"
     },

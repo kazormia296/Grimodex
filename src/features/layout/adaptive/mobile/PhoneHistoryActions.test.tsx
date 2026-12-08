@@ -64,7 +64,7 @@ describe("PhoneHistoryActions", () => {
     expect(redoButton).toBeDisabled();
   });
 
-  it("uses the existing localized toast when undo fails", async () => {
+  it("says the history was cleared when undo fails", async () => {
     useGlobalHistoryStore.getState().push({
       kind: "scenes",
       label: "Create scene",
@@ -75,7 +75,12 @@ describe("PhoneHistoryActions", () => {
     render(<PhoneHistoryActions />);
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));
 
-    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Undo failed"));
+    await waitFor(() =>
+      expect(toastError).toHaveBeenCalledWith(
+        "“Create scene” couldn't be applied, so the undo and redo history was cleared.",
+      ),
+    );
+    expect(toastError).toHaveBeenCalledTimes(1);
   });
 
   it("disables replay actions while a destructive lifecycle lease is active", async () => {
