@@ -114,6 +114,7 @@ import { useTabStore } from "./tabStore";
 import { useSceneContentStore } from "./sceneContentStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { CodexDetailContent } from "@/features/codex/components/CodexDetailContent";
 import { useRenamePropagationStore } from "@/features/codex/rename/renamePropagationStore";
@@ -148,6 +149,7 @@ const h = Object.assign(paneMockState, {
   rows: new Map<string, Row>(),
   phase: null as null | Row,
   phaseB: null as null | Row,
+  phaseWrites: [] as string[][],
   /** 次の保存を、版の照合の前（DB に届く前）で待たせる。 */
   holdArrival: null as null | Promise<void>,
   /** 本文を運ぶ保存を失敗させる。 */
@@ -242,6 +244,7 @@ function installBridge() {
           h.failHeld = false;
           return { ok: false, error: "disk is full" };
         }
+        h.phaseWrites.push(Object.keys(args.payload));
         const { summaryOverride, contentOverride, baseVersion } = args.payload;
         const version = Number(h.phase.version);
         if (Number(baseVersion) !== version) {
@@ -511,6 +514,7 @@ afterEach(async () => {
   useRenamePropagationStore.getState().close();
   h.phase = null;
   h.phaseB = null;
+  h.phaseWrites.length = 0;
   useTreeStore.setState({ activeSceneId: undefined });
   usePhaseStore.setState({ phasesByEntry: {} });
   useTabStore.setState({
@@ -910,7 +914,9 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
       () => expect(h.phase!.summaryOverride).toBe("外の要約の追記"),
       { timeout: 8_000 },
     );
-    expect(h.phase!.contextModeOverride).toBe("hidden");
+    // 模擬は 2 欄しか反映しないので、送った欄の名前で確かめる。
+    expect(h.phaseWrites.flat()).toContain("summaryOverride");
+    expect(h.phaseWrites.flat()).not.toContain("contextModeOverride");
   }, 30_000);
 
   it("段階は、保持の読込中に別の段階へ移っても、前の段階の値を表示しない", async () => {
@@ -963,5 +969,52 @@ describe("競合の帯の「保持」: 項目の詳細欄の本文の欄", () =>
     await sleep(200);
     expect(detail.queryByDisplayValue("s0")).toBeNull();
     expect(detail.getByDisplayValue("b0")).toBeDefined();
+  }, 30_000);
+
+  it("中央の段階の本文も、打っていなければ保持で外の本文を上書きしない", async () => {
+    const d = seed(150);
+    seedPhase(d.a);
+    const tab = await openTab(d.a, "phase.");
+    const key: DocumentKey = { kind: "codex", id: d.a, phaseId: "phase-1" };
+    h.phase = {
+      ...h.phase!,
+      contentOverride: pmDoc("外の段階。"),
+      version: Number(h.phase!.version) + 1,
+    };
+    await conflict(d.a, key);
+    await act(() => keepMineInStandaloneEditor(key));
+    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    await sleep(1_000);
+    expect(plainText(String(h.phase!.contentOverride))).toBe("外の段階。");
+    await type(tab.editor, "追記");
+    await waitFor(() => expect(banners()).toBe(1), { timeout: 8_000 });
+    expect(plainText(String(h.phase!.contentOverride))).toBe("外の段階。");
+  }, 30_000);
+
+  it("一覧に無い項目も、外で改名された後の別名の保存で新しい名前の読みを残す", async () => {
+    const d = seed();
+    const language = useSettingsStore.getState().projectLanguage;
+    useSettingsStore.setState({ projectLanguage: "ja" });
+    onTestFinished(() => {
+      useSettingsStore.setState({ projectLanguage: language });
+    });
+    const detail = await openDetail(d.a);
+    // 検索の絞り込みで一覧から外れ、詳細欄は選択中の行を使う。
+    act(() => {
+      useCodexStore.setState((state) => ({
+        entries: state.entries.filter((row) => row.id !== d.a),
+      }));
+    });
+    external(d.a, {
+      name: "新名",
+      readings: JSON.stringify({ 新名: ["しんめい"] }),
+    });
+    await conflict(d.a, d.key);
+    await keep(detail);
+    await addAlias(detail, "通称");
+    await waitFor(() => expect(h.rows.get(d.a)!.aliases).toContain("通称"), {
+      timeout: 8_000,
+    });
+    expect(h.rows.get(d.a)!.readings).toContain("しんめい");
   }, 30_000);
 });
