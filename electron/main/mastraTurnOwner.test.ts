@@ -1787,6 +1787,32 @@ describe("M4 read bindings (T-b)", () => {
     expect(h.readBindingLoads.count).toBe(1);
   });
 
+  it("passes a quarter of the loop budget, at least 1, as the tool-result cap", async () => {
+    const real = await import("./mastraTurnReadBindings.js");
+    const caps: number[] = [];
+    const h = harness({
+      loadReadBindings: async () => ({
+        ...real,
+        createTurnReadBindings: (input) => {
+          caps.push(input.resultTokenCap);
+          return real.createTurnReadBindings(input);
+        },
+      }),
+    });
+    const { context } = h.newContext();
+    for (const tokenBudget of [2000, 2007, 1]) {
+      const turnId = uuid();
+      await h.owner.start(
+        context,
+        startRequest(turnId, {
+          tools: ["get_scene"],
+          loop: { ...startRequest(turnId).loop, tokenBudget },
+        }),
+      );
+    }
+    expect(caps).toEqual([500, 501, 1]);
+  });
+
   it("does not start when the loader is absent", async () => {
     const h = harness({ loadReadBindings: null });
     const { context } = h.newContext();
@@ -2081,6 +2107,7 @@ describe("M4 read bindings (T-b)", () => {
       currentSceneId: "scene-1",
       tokenizer: createPerCodePointTokenizer(),
       toolDefinitions: [{ name: "get_scene", description: "scene" }],
+      resultTokenCap: 500,
     });
     const mainGetScene = bindings[0]!;
     for (const params of [null, [], "raw", 7]) {

@@ -13,6 +13,7 @@ vi.mock("./documentCoverage", () => ({
   openOwnSaveCapture: h.openOwnSaveCapture,
 }));
 vi.mock("./genesisBarrier", () => ({
+  captureTimelapseDegradedWrite: () => undefined,
   runAfterTimelapseGenesis: h.runAfterTimelapseGenesis,
 }));
 vi.mock("./recorder", () => ({
@@ -335,7 +336,7 @@ describe("timelapse editor (own-save) body write", () => {
     expect(capture.release).toHaveBeenCalled();
   });
 
-  it("(T-6 1) preexistingDraft を genesis の coordinator へ既存の 2 関数と同じ形で渡す", async () => {
+  it("(T-6 1) 縮退の許可と preexistingDraft を個別に coordinator へ渡す", async () => {
     h.openOwnSaveCapture.mockReturnValue(makeCapture("draft"));
 
     await runTimelapseEditorBodyWrite(
@@ -343,6 +344,7 @@ describe("timelapse editor (own-save) body write", () => {
         projectId: "project-1",
         documentIdentity: IDENTITY,
         preexistingDraft: true,
+        allowDegraded: true,
       },
       { commit: async () => "ok", project: async (value) => value },
     );
@@ -355,13 +357,13 @@ describe("timelapse editor (own-save) body write", () => {
       1,
       "project-1",
       expect.any(Function),
-      { preexistingDraft: true },
+      { preexistingDraft: true, allowDegraded: true },
     );
     expect(h.runAfterTimelapseGenesis).toHaveBeenNthCalledWith(
       2,
       "project-1",
       expect.any(Function),
-      undefined,
+      { preexistingDraft: undefined, allowDegraded: undefined },
     );
   });
 

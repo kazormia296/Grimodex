@@ -5,6 +5,7 @@ import {
   type QuiescenceLease,
 } from "./quiescenceLease";
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
+import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import {
   clearQuiescenceDiagnostics,
   publishCloseQuiescenceDiagnostics,
@@ -21,12 +22,15 @@ export interface CloseQuiescenceController {
   retry: () => void;
   cancel: () => void;
   discardAndClose: () => void;
+  allowDiscardUnload: (canUnload?: boolean) => boolean;
+  commitDiscardOnPageHide: () => void;
 }
 
 interface CloseQuiescenceOptions {
   hasImmediateVeto: () => boolean;
   flush: () => Promise<void>;
   close: () => Promise<void>;
+  discard?: () => void;
   onFailure: (error: unknown, closePhase: ClosePhase) => void;
   /**
    * 静止の lease を取る前の確認。true なら続け、false ならこの終了の要求を取りやめる。
@@ -45,6 +49,10 @@ export function createCloseQuiescenceController(
   let waitAbortController: AbortController | null = null;
   let closePhase: ClosePhase = "genesis-prelude";
   let confirming = false;
+  let discardPhase: "requested" | "allowed" | "unloading" | "vetoed" | null =
+    null;
+  let nativeCloseRequested = false;
+  let nativeVetoPassed = false;
 
   const ensureLease = async (
     signal?: AbortSignal,
@@ -52,7 +60,7 @@ export function createCloseQuiescenceController(
     if (lease) return lease;
     const acquired = await acquireQuiescenceLeaseAfterTimelapseGenesis(
       "window-close",
-      { signal },
+      { signal, allowDegraded: true },
     );
     if (lease) {
       acquired.release();
@@ -93,18 +101,25 @@ export function createCloseQuiescenceController(
       failures = undefined;
     }
     try {
-      publishCloseQuiescenceDiagnostics(phase, error, failures);
+      publishCloseQuiescenceDiagnostics(phase, error, failures, generation);
     } catch {
       // A diagnostics failure must not change retry/cancel/discard behavior.
     }
     options.onFailure(error, phase);
   };
 
-  const runClose = async (attempt: number): Promise<void> => {
+  const runClose = async (attempt: number, discard = false): Promise<void> => {
     if (attempt !== generation) return;
+    if (discard) discardPhase = nativeVetoPassed ? "allowed" : "requested";
     approved = true;
     await options.close();
-    if (attempt === generation) releaseLease("renderer-teardown");
+    if (!discard && attempt === generation) releaseLease("renderer-teardown");
+  };
+
+  const reportDegradedClose = (attempt: number): void => {
+    const error = getTimelapseGenesisDegradation();
+    if (error)
+      publishCloseQuiescenceDiagnostics("genesis-prelude", error, [], attempt);
   };
 
   const start = (): void => {
@@ -122,6 +137,7 @@ export function createCloseQuiescenceController(
         else activeLease.release();
         return;
       }
+      reportDegradedClose(attempt);
       closePhase = "strict-quiescence";
       // A failed close leaves its authority barrier sealed. Re-open the
       // controlled read phase so retry can run persistence and so an existing
@@ -156,6 +172,7 @@ export function createCloseQuiescenceController(
       .catch((error: unknown) => {
         if (attempt !== generation) return;
         approved = false;
+        nativeCloseRequested = false;
         // Failure UI may offer an immediate retry. Release the single-flight
         // promise before notifying React so that action cannot be ignored. The
         // shared lifecycle lease itself remains held until retry, cancel, or a
@@ -172,9 +189,13 @@ export function createCloseQuiescenceController(
     inFlight = run;
   };
 
-  return {
+  const controller: CloseQuiescenceController = {
     handleCloseRequest(event) {
-      if (approved) return;
+      if (approved) {
+        nativeCloseRequested = true;
+        if (discardPhase === "requested") discardPhase = "allowed";
+        return;
+      }
       // Reply to Electron/Tauri synchronously. This cancels Electron's 1.5s
       // fallback timer; persistence may then take as long as required.
       event.preventDefault();
@@ -198,20 +219,30 @@ export function createCloseQuiescenceController(
           confirming = false;
         });
     },
-    retry: start,
+    retry() {
+      if (discardPhase) controller.cancel();
+      start();
+    },
     cancel() {
       // During real Electron teardown the page can unmount before the close
       // IPC promise settles. Preserve the approved-close disposition so that
       // cleanup cannot briefly restart cancelled background work.
-      const disposition = approved ? "renderer-teardown" : "resume";
+      const disposition =
+        approved && !discardPhase ? "renderer-teardown" : "resume";
       generation++;
       approved = false;
+      discardPhase = null;
+      nativeCloseRequested = false;
       waitAbortController?.abort();
       waitAbortController = null;
       releaseLease(disposition);
     },
     discardAndClose() {
-      if (inFlight) return;
+      if (inFlight || (approved && !discardPhase) || options.hasImmediateVeto())
+        return;
+      approved = false;
+      discardPhase = null;
+      nativeCloseRequested = false;
       clearQuiescenceDiagnostics();
       const attempt = ++generation;
       const abortController = new AbortController();
@@ -225,6 +256,7 @@ export function createCloseQuiescenceController(
           else activeLease.release();
           return;
         }
+        reportDegradedClose(attempt);
         closePhase = "authority-quiescence";
         activeLease.openTargetReadPhase();
         while (attempt === generation && !isAuthorityBlockingLifecycleIdle()) {
@@ -233,13 +265,15 @@ export function createCloseQuiescenceController(
         if (attempt !== generation) return;
         lease?.sealReadsForAuthorityCommit();
         closePhase = "native-close";
-        await runClose(attempt);
+        await runClose(attempt, true);
       };
       const run = Promise.resolve()
         .then(runDiscard)
         .catch((error: unknown) => {
           if (attempt !== generation) return;
           approved = false;
+          discardPhase = null;
+          nativeCloseRequested = false;
           if (inFlight === run) inFlight = null;
           // Keep the lease so the failure dialog can retry/cancel without an
           // edit entering between an explicit discard and the next close.
@@ -253,5 +287,30 @@ export function createCloseQuiescenceController(
         });
       inFlight = run;
     },
+    allowDiscardUnload(canUnload = true) {
+      // Once the forced close reaches beforeunload, Main's veto controller
+      // passes future close events through even if this unload is vetoed.
+      if (nativeCloseRequested) nativeVetoPassed = true;
+      nativeCloseRequested = false;
+      if (
+        discardPhase === "unloading" ||
+        (discardPhase === "allowed" && !canUnload)
+      ) {
+        discardPhase = "vetoed";
+      }
+      if (discardPhase !== "allowed") return false;
+      discardPhase = "unloading";
+      return true;
+    },
+    commitDiscardOnPageHide() {
+      if (discardPhase !== "unloading") return;
+      discardPhase = null;
+      try {
+        options.discard?.();
+      } finally {
+        releaseLease("renderer-teardown");
+      }
+    },
   };
+  return controller;
 }

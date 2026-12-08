@@ -164,21 +164,21 @@ it.each<{ name: string; respond: () => Promise<GrimodexInvokeEnvelope> }>([
     name: "an invalid result",
     respond: async () => ({ ok: true, value: { kind: "approved" } }),
   },
-])("closes begin and rejects answer and get for $name", async ({ respond }) => {
+])("rejects begin, answer and get for $name", async ({ respond }) => {
   const invoke = vi.fn(respond);
   installBridge({ invoke });
   const { signal } = new AbortController();
   const addListener = vi.spyOn(signal, "addEventListener");
   const removeListener = vi.spyOn(signal, "removeEventListener");
 
-  await expect(beginAgentApproval(beginRequest, signal)).resolves.toEqual(
-    beginUnavailable,
+  // 呼び出しの失敗は、main の返答に写さない。
+  await expect(beginAgentApproval(beginRequest, signal)).rejects.toThrow(
+    "agent approval begin failed",
   );
   expect(removeListener).toHaveBeenCalledExactlyOnceWith(
     "abort",
     addListener.mock.calls[0][1],
   );
-  // answer と get は、呼び出しの失敗を main の返答に写さない。
   await expect(answerAgentApproval(answerRequest)).rejects.toThrow(
     "agent approval answer failed",
   );

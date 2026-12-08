@@ -84,6 +84,7 @@ export function chronicleToolScene(
       : null;
   return {
     currentScene,
+    markOf: mark,
     positionOf: (event: EventRow) => mark(event).position,
   };
 }

@@ -297,13 +297,21 @@ describe("DetailsTab Phase preview", () => {
       1,
       "phase-1",
       { summaryOverride: "phase summary changed" },
-      { baseVersion: 3, onFailure: expect.any(Function) },
+      {
+        baseVersion: 3,
+        onFailure: expect.any(Function),
+        onConflict: expect.any(Function),
+      },
     );
     expect(phaseState.updatePhase).toHaveBeenNthCalledWith(
       2,
       "phase-1",
       { contentOverride: "phase content changed" },
-      { baseVersion: 4, onFailure: expect.any(Function) },
+      {
+        baseVersion: 4,
+        onFailure: expect.any(Function),
+        onConflict: expect.any(Function),
+      },
     );
     expect(from).toEqual([3, undefined]);
     unregisterPersistedBindingHandler(phaseKey, peer);
@@ -395,7 +403,11 @@ describe("DetailsTab Phase preview", () => {
     expect(phaseState.updatePhase).toHaveBeenCalledWith(
       phase.id,
       { summaryOverride: "summary after peer body" },
-      { baseVersion: 4, onFailure: expect.any(Function) },
+      {
+        baseVersion: 4,
+        onFailure: expect.any(Function),
+        onConflict: expect.any(Function),
+      },
     );
   });
 
@@ -552,7 +564,11 @@ describe("DetailsTab Phase preview", () => {
     expect(phaseState.updatePhase).toHaveBeenCalledWith(
       phase.id,
       { summaryOverride: "local winner" },
-      { baseVersion: 8, onFailure: expect.any(Function) },
+      {
+        baseVersion: 8,
+        onFailure: expect.any(Function),
+        onConflict: expect.any(Function),
+      },
     );
     expect(
       useEditorSessionStore.getState().isDocumentDirty(phaseDocumentKey),

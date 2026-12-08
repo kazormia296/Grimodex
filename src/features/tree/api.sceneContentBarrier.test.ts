@@ -77,14 +77,14 @@ vi.mock("@/features/timelapse/bodyWriteMode", () => ({
       project: (committed: unknown) => Promise<unknown>;
     },
   ) => callbacks.commit(undefined).then(callbacks.project),
-  runTimelapseBodyReplacement: (
+  runOrdinaryTimelapseBodyReplacement: (
     _input: unknown,
     callbacks: {
       commit: () => Promise<unknown>;
       project: (committed: unknown) => Promise<unknown>;
     },
   ) => callbacks.commit().then(callbacks.project),
-  runTimelapseMutation: (
+  runOrdinaryTimelapseMutation: (
     _projectId: string,
     operation: () => Promise<unknown>,
   ) => operation(),

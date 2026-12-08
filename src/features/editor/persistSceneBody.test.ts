@@ -68,9 +68,9 @@ const h = vi.hoisted(() => ({
   refreshContextLayers: vi.fn(() => Promise.resolve()),
   scheduleEditorAnalysisTask: vi.fn(),
   runTimelapseBodyWrite: vi.fn(),
-  runTimelapseBodyReplacement: vi.fn(),
+  runOrdinaryTimelapseBodyReplacement: vi.fn(),
   runTimelapseEditorBodyWrite: vi.fn(),
-  runTimelapseMutation: vi.fn(),
+  runOrdinaryTimelapseMutation: vi.fn(),
   deriveSceneAiRatio: vi.fn(() => 37 as number | undefined),
   deriveSceneBodySnapshot: vi.fn<
     typeof import("./sceneBodySnapshot").deriveSceneBodySnapshot
@@ -197,50 +197,33 @@ vi.mock("@/features/editor/sceneBodySnapshot", () => ({
 vi.mock("@/features/editor/sceneBodyBundleApi", () => ({
   saveSceneBodyBundle: h.saveSceneBodyBundle,
 }));
-vi.mock("@/features/timelapse/recorder", () => ({
+vi.mock("@/features/timelapse/recorder", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/features/timelapse/recorder")>()),
   getRecorderSessionId: () => "scene-recorder-session",
   recordChangeEvent: h.recordChangeEvent,
 }));
-vi.mock("@/features/timelapse/bodyWriteMode", () => ({
-  runTimelapseBodyWrite: (
-    input: unknown,
-    callbacks: {
-      commit: (coverage: undefined) => Promise<unknown>;
-      project: (committed: unknown) => Promise<unknown>;
-    },
-  ) => {
-    h.runTimelapseBodyWrite(input, callbacks);
-    return callbacks.commit(undefined).then(callbacks.project);
-  },
-  runTimelapseBodyReplacement: (
-    input: unknown,
-    callbacks: {
-      commit: () => Promise<unknown>;
-      project: (committed: unknown) => Promise<unknown>;
-    },
-  ) => {
-    h.runTimelapseBodyReplacement(input, callbacks);
-    return callbacks.commit().then(callbacks.project);
-  },
-  runTimelapseEditorBodyWrite: (
-    input: unknown,
-    callbacks: {
-      commit: () => Promise<unknown>;
-      project: (committed: unknown) => Promise<unknown>;
-    },
-  ) => {
-    h.runTimelapseEditorBodyWrite(input, callbacks);
-    return callbacks.commit().then(callbacks.project);
-  },
-  runTimelapseMutation: (
-    projectId: string,
-    operation: () => Promise<unknown>,
-    options?: unknown,
-  ) => {
-    h.runTimelapseMutation(projectId, operation, options);
-    return operation();
-  },
-}));
+vi.mock("@/features/timelapse/bodyWriteMode", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/timelapse/bodyWriteMode")>();
+  return {
+    ...actual,
+    runTimelapseBodyWrite: h.runTimelapseBodyWrite.mockImplementation(
+      actual.runTimelapseBodyWrite,
+    ),
+    runOrdinaryTimelapseBodyReplacement:
+      h.runOrdinaryTimelapseBodyReplacement.mockImplementation(
+        actual.runOrdinaryTimelapseBodyReplacement,
+      ),
+    runTimelapseEditorBodyWrite:
+      h.runTimelapseEditorBodyWrite.mockImplementation(
+        actual.runTimelapseEditorBodyWrite,
+      ),
+    runOrdinaryTimelapseMutation:
+      h.runOrdinaryTimelapseMutation.mockImplementation(
+        actual.runOrdinaryTimelapseMutation,
+      ),
+  };
+});
 vi.mock("@/features/matrix/matrixDataVersion", () => ({
   bumpMatrixDataVersion: h.bumpMatrixDataVersion,
 }));
@@ -255,6 +238,13 @@ import {
 } from "@/features/editor/persistSceneBody";
 import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  _resetTimelapseGenesisBarriersForTests,
+  beginTimelapseGenesisBarrier,
+  getTimelapseGenesisDegradation,
+  registerTimelapseGenesisRetry,
+  settleCurrentTimelapseGenesisBeforeQuiescence,
+} from "@/features/timelapse/genesisBarrier";
 
 /** 未配置ビートを対象にしない試験は、空の列を渡す。 */
 const persistSceneBody = (
@@ -294,6 +284,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  _resetTimelapseGenesisBarriersForTests();
   publishCurrentProjectId(null);
   setCurrentWorkspaceIdentity(null);
   _resetSceneBodyCommitRegistryForTests();
@@ -540,7 +531,7 @@ describe("persistSceneBody — DB-native scene", () => {
 
     await persistSceneBody("scene-1", fakeDoc, { preexistingDraft: true });
 
-    expect(h.runTimelapseBodyReplacement).toHaveBeenCalledWith(
+    expect(h.runOrdinaryTimelapseBodyReplacement).toHaveBeenCalledWith(
       expect.objectContaining({
         projectId: "proj-1",
         preexistingDraft: true,
@@ -571,13 +562,14 @@ describe("persistSceneBody — DB-native scene", () => {
       expect(h.runTimelapseEditorBodyWrite).toHaveBeenCalledWith(
         {
           projectId: "proj-1",
+          allowDegraded: true,
           documentIdentity: IDENTITY,
           preexistingDraft: true,
         },
         expect.anything(),
       );
       expect(h.runTimelapseBodyWrite).not.toHaveBeenCalled();
-      expect(h.runTimelapseBodyReplacement).not.toHaveBeenCalled();
+      expect(h.runOrdinaryTimelapseBodyReplacement).not.toHaveBeenCalled();
     });
 
     it("T-2：hold を開く（runTimelapseEditorBodyWrite の呼び出し）は doc の捕捉・serialize と同じ同期区間にある（top-level に await が入ったら落ちる）", () => {
@@ -603,7 +595,7 @@ describe("persistSceneBody — DB-native scene", () => {
       });
 
       expect(h.runTimelapseEditorBodyWrite).toHaveBeenCalledTimes(1);
-      expect(h.runTimelapseBodyReplacement).not.toHaveBeenCalled();
+      expect(h.runOrdinaryTimelapseBodyReplacement).not.toHaveBeenCalled();
     });
 
     it("file-backed の場面でも、descriptor の identity（storage: file）どおりの key で hold を開く", async () => {
@@ -629,7 +621,7 @@ describe("persistSceneBody — DB-native scene", () => {
       });
 
       expect(h.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
-      expect(h.runTimelapseBodyReplacement).toHaveBeenCalledTimes(1);
+      expect(h.runOrdinaryTimelapseBodyReplacement).toHaveBeenCalledTimes(1);
     });
 
     it("identity と receipt があっても writer が無ければ従来の fence（外部の呼び手の既定は外部）", async () => {
@@ -654,7 +646,7 @@ describe("persistSceneBody — DB-native scene", () => {
       });
 
       expect(h.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
-      expect(h.runTimelapseBodyReplacement).toHaveBeenCalledTimes(1);
+      expect(h.runOrdinaryTimelapseBodyReplacement).toHaveBeenCalledTimes(1);
     });
 
     it("web 経路（Electron でない）では writer を見ない", async () => {
@@ -664,7 +656,7 @@ describe("persistSceneBody — DB-native scene", () => {
       });
 
       expect(h.runTimelapseEditorBodyWrite).not.toHaveBeenCalled();
-      expect(h.runTimelapseMutation).toHaveBeenCalledTimes(1);
+      expect(h.runOrdinaryTimelapseMutation).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -916,6 +908,47 @@ describe("persistSceneBody — DB-native scene", () => {
     );
     expect(h.recordChangeEvent).not.toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    "persists a headless AI edit without replay steps after degradation (Electron: %s)",
+    async (electron) => {
+      h.state.electron = electron;
+      const projectId = "proj-1";
+      beginTimelapseGenesisBarrier(projectId).fail(new Error("first failure"));
+      const unregister = registerTimelapseGenesisRetry(
+        async () => {
+          const error = new Error("retry failed");
+          beginTimelapseGenesisBarrier(projectId).fail(error);
+          throw error;
+        },
+        () => import("@/features/timelapse/recorder"),
+      );
+      try {
+        await settleCurrentTimelapseGenesisBeforeQuiescence({
+          allowDegraded: true,
+        });
+        expect(getTimelapseGenesisDegradation(projectId)).toBeTruthy();
+        await persistSceneBody("scene-1", fakeDoc, {
+          origin: "ai-apply",
+          timelapseSteps: [{ stepType: "replace", from: 1, to: 1 }],
+        });
+        if (electron) {
+          expect(h.saveSceneBodyBundle).toHaveBeenCalledOnce();
+          const payload = h.saveSceneBodyBundle.mock.calls[0]?.[0];
+          expect(payload).toMatchObject({
+            origin: "ai-apply",
+            contentJson: JSON.stringify(DOC_JSON),
+          });
+          expect(payload).not.toHaveProperty("timelapseSteps");
+        } else {
+          expect(h.saveSceneContent).toHaveBeenCalledOnce();
+        }
+        expect(h.recordChangeEvent).not.toHaveBeenCalled();
+      } finally {
+        unregister();
+      }
+    },
+  );
 
   it("retains renderer replay capture only for the non-Native compatibility path", async () => {
     const steps = [{ stepType: "replace", from: 1, to: 1 }];
