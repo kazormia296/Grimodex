@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
   loadLatestProposedProse: vi.fn(async () => h.proposal),
   isAutoAcceptEnabled: vi.fn(async () => h.enabled),
   isProposalStale: vi.fn(async () => h.stale),
+  isProseDeferred: vi.fn(async () => false),
   agentAcceptProseStage: vi.fn(async () => ({})),
   agentDiscardProseStage: vi.fn(async () => ({})),
   saveScene: vi.fn(async () => {}),
@@ -40,6 +41,9 @@ vi.mock("@/features/agent-writes/proseStagingStore", () => {
     ),
   };
 });
+vi.mock("@/features/agent-writes/proseDeferral", () => ({
+  isProseDeferred: h.isProseDeferred,
+}));
 vi.mock("@/features/agent-writes/prose", () => ({
   loadLatestProposedProse: h.loadLatestProposedProse,
   agentAcceptProseStage: h.agentAcceptProseStage,
@@ -147,6 +151,27 @@ describe("useAgentProseStaging — diff-UI surfacing vs auto-apply", () => {
     await waitFor(() => expect(h.isAutoAcceptEnabled).toHaveBeenCalled());
     await flush();
     expect(h.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("自動適用オンでも開き直した場面では延期済みのアンカー付き insert を表示する", async () => {
+    h.enabled = true;
+    h.proposal = {
+      stagingId: "s1",
+      sceneId: "scene-1",
+      text: "x",
+      mode: "insert",
+      anchorText: "somewhere",
+    };
+    const first = renderHook(() =>
+      useAgentProseStaging(null, "scene-1", diffApi),
+    );
+    await waitFor(() => expect(h.isProposalStale).toHaveBeenCalled());
+    first.unmount();
+    h.isProseDeferred.mockResolvedValueOnce(true);
+    renderHook(() => useAgentProseStaging(null, "scene-1", diffApi));
+    await waitFor(() =>
+      expect(h.enqueue).toHaveBeenCalledExactlyOnceWith(h.proposal),
+    );
   });
 
   it("stale (base_version 不一致) な append proposal は auto-accept ON でも surface する", async () => {
