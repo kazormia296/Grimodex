@@ -7,6 +7,8 @@ import { useInlineAiStore } from "./inlineAiStore";
 
 export const STAGED_PROSE_PREVIEW = "stagedProsePreview";
 export const STAGED_PROSE_COMMITTED = "stagedProseCommitted";
+/** 執筆の時間記録に、この操作の steps の代わりに記録する steps。 */
+export const TIMELAPSE_STEPS = "timelapseSteps";
 
 interface Preview {
   sessionId: string;
