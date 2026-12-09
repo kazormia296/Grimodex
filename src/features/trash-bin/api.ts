@@ -97,6 +97,21 @@ export async function listTrashItems(
   return rows.map(normalizeTrashItem);
 }
 
+export async function originExists(data: TrashItemInput) {
+  const sceneId = data.originSceneId ?? null;
+  const id = sceneId ?? data.originCodexId ?? null;
+  if (id === null) return;
+  const { db } = await import("@/db/client");
+  const { treeNodes, codexEntries } = await import("@/db/schema");
+  const { and, eq } = await import("drizzle-orm");
+  const table = sceneId === null ? codexEntries : treeNodes;
+  const rows = await db
+    .select({ id: table.id })
+    .from(table)
+    .where(and(eq(table.projectId, data.projectId), eq(table.id, id)));
+  return rows.length > 0;
+}
+
 export async function createTrashItem(
   input: TrashItemInput,
   options: {

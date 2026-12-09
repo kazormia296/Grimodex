@@ -393,6 +393,59 @@ describe("ProjectSnapshotModal pending writes", () => {
     },
   );
 
+  it("保留元のシーンを削除したあともスナップショット復元が進む", async () => {
+    const handleInvoke = invoke.getMockImplementation()!;
+    const createTrash = vi.fn(async () => {
+      throw new Error("FOREIGN KEY constraint failed");
+    });
+    invoke.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) =>
+        command === "trash_bin_create"
+          ? createTrash()
+          : handleInvoke(command, args),
+    );
+    const flushFailed = deferred();
+    vi.spyOn(toast, "error").mockImplementation((message) => {
+      if (message === restoreFlushFailed) flushFailed.resolve();
+      return "";
+    });
+    shell.electron = true;
+    const trash = useTrashBinStore.getState();
+    trash.resetForProject(projectId);
+    vi.useFakeTimers();
+    expect(
+      trash.enqueuePending(
+        {
+          projectId,
+          kind: "text-fragment",
+          subKind: "text-fragment",
+          originSceneId: sceneId,
+          originCodexId: null,
+          previewText: "削除した文",
+          previewMeta: null,
+          payload: { text: "削除した文", spans: [] },
+        },
+        { tempId: "restore-deleted-scene-trash" },
+      ),
+    ).toBe(true);
+    // 画面のツリーにシーンが残ったまま、DB から先に消えた状態を作る。
+    await browser!.invoke("db_execute", {
+      sql: "DELETE FROM tree_nodes WHERE id = ?",
+      params: [sceneId],
+      method: "run",
+    });
+
+    const confirm = await openRestoreConfirm();
+    await act(async () => {
+      fireEvent.click(confirm);
+      await Promise.race([flushFailed.promise, reloadRequested]);
+    });
+
+    expect(createTrash).toHaveBeenCalledOnce();
+    expect(restoreApplied).toBe(true);
+    expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
+  });
+
   it("期限前に開始したファイル保存が再試行の新しい内容を上書きしない", async () => {
     const permit = deferred();
     const writeStarted = deferred();

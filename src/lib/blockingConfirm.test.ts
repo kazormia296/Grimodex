@@ -10,6 +10,7 @@ const EXPECTED: Record<string, string[]> = {
   "components/CloseSaveFailureDialog.tsx": ["app-close"],
   "features/project/ProjectMenuDialogs.tsx": ["data-delete"],
   "features/revision/ProjectSnapshotModal.tsx": ["snapshot-restore"],
+  "features/revision/RevisionHistoryModal.tsx": ["snapshot-restore"],
   "features/settings/categories/DataCategory.tsx": ["data-delete"],
   "features/trash-bin/ConfirmDialog.tsx": ["data-delete"],
   "features/workspace/WorkspaceTrustDialog.tsx": ["workspace-switch"],
