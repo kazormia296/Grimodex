@@ -8,8 +8,10 @@ import type { CodexMatchTarget } from "./codexMatcher";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   canScheduleQuiescenceMutation,
+  subscribeQuiescenceLease,
   waitForQuiescenceMutationAdmission,
 } from "@/application/lifecycle/quiescenceLease";
+import { isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -48,6 +50,8 @@ export const useRescanStore = create<RescanState>()(() => ({
 // - 静止の枠がある間は次の場面へ進まない。解けた後も持ち主が同じなら続ける。
 // - 持ち主が変わったら、そこで終える。印の無い場面は次の補いで走査する。
 // - 静止の手順は、実行中の 1 件だけを待つ（走査の全体は待たない）。
+// - 窓を閉じる枠が取られたら終え、解けても続けない。主窓が作業場を切り替える時、
+//   別窓は閉じるよう求められる。閉じ損ねて残った窓から、後で書かないため。
 // ---------------------------------------------------------------------------
 
 interface RescanOwner {
@@ -63,6 +67,8 @@ let running: {
 } | null = null;
 let activeStep: Promise<void> | null = null;
 const SCAN_BATCH_SIZE = 20;
+// 静止が始まる瞬間に断られた読みを、解けた後にやり直す回数。
+const CANCELLED_ATTEMPTS = 3;
 
 function isSameWorkspace(workspace: WorkspaceIdentity | null): boolean {
   return workspace === null
@@ -82,10 +88,18 @@ async function withRescanAdmission<T>(
   owner: RescanOwner,
   work: () => PromiseLike<T>,
 ): Promise<T | undefined> {
+  let cancelled = 0;
   while (await waitForQuiescenceMutationAdmission(owner.signal)) {
     if (!stillOwnsRescan(owner)) return;
     // 待ちが解けた直後に別の静止が始まる場合も、開始直前に確認する。
-    if (canScheduleQuiescenceMutation()) return work();
+    if (!canScheduleQuiescenceMutation()) continue;
+    try {
+      return await work();
+    } catch (error) {
+      cancelled += 1;
+      if (!isIpcLifecycleCancellation(error) || cancelled >= CANCELLED_ATTEMPTS)
+        throw error;
+    }
   }
 }
 
@@ -99,6 +113,12 @@ function runRescanStep(work: () => Promise<void>): Promise<void> {
     });
   return activeStep;
 }
+
+subscribeQuiescenceLease((change) => {
+  if (change.active && change.reason === "window-close") {
+    running?.controller.abort();
+  }
+});
 
 registerQuiescenceProvider({
   id: createQuiescenceProviderId("scene-mention-rescan"),
@@ -200,14 +220,18 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
   const successfulScans: BodyMentionSceneRevision[] = [];
   const writeScans = async () => {
     if (successfulScans.length === 0) return;
-    const batch = successfulScans.splice(0);
+    const batch = [...successfulScans];
     await withRescanAdmission(owner, () =>
-      runRescanStep(() =>
-        recordBodyMentionScans(owner.projectId, allEntries, batch),
-      ),
+      runRescanStep(async () => {
+        await recordBodyMentionScans(owner.projectId, allEntries, batch);
+        // 書けた分だけを手放す。断られた分は次の回でまとめて書く。
+        successfulScans.splice(0, batch.length);
+      }),
     );
   };
 
+  // 書けない状態が続いても、場面ごとに書き直しを試さない。
+  let writeAt = SCAN_BATCH_SIZE;
   for (const [index, scene] of scenes.entries()) {
     const admitted = await withRescanAdmission(owner, async () => {
       await runRescanStep(async () => {
@@ -230,8 +254,13 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
     });
     if (!admitted || !stillOwnsRescan(owner)) break;
     useRescanStore.setState({ progress: index + 1 });
-    if (successfulScans.length === SCAN_BATCH_SIZE) await writeScans();
+    if (successfulScans.length >= writeAt) {
+      await writeScans();
+      writeAt = successfulScans.length + SCAN_BATCH_SIZE;
+    }
   }
+  await writeScans();
+  // 末尾の書き込みが静止の始まりに当たった時の 1 回だけのやり直し。
   await writeScans();
 }
 
@@ -251,9 +280,14 @@ export function enqueueRescan(
   forEntryId: string | null = null,
   projectId: string = getCurrentProjectId(),
 ): Promise<void> {
+  // 作品を切り替える前の依頼が遅れて届いても、今の走査を止めない。
+  if (projectId !== getCurrentProjectId()) return Promise.resolve();
+
   const previous = running;
   if (
-    previous?.owner.projectId === projectId &&
+    previous &&
+    !previous.owner.signal.aborted &&
+    previous.owner.projectId === projectId &&
     isSameWorkspace(previous.owner.workspace)
   ) {
     return previous.promise;

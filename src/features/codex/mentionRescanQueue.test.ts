@@ -215,7 +215,11 @@ describe("本文の言及の再走査", () => {
     await expect(enqueueRescan()).resolves.toBeUndefined();
 
     expect(scannedIds()).toHaveLength(22);
-    expect(recordedIds()).toEqual([scannedIds().slice(1, 21), ["scene-22"]]);
+    // 断られた束は手放さず、次の回でまとめて書く。
+    expect(recordedIds()).toEqual([
+      scannedIds().slice(1, 21),
+      [...scannedIds().slice(1, 21), "scene-22"],
+    ]);
   });
 
   it("静止の口は実行中の印を待ち、書けなくても静止を失敗させない", async () => {
@@ -242,6 +246,43 @@ describe("本文の言及の再走査", () => {
       lease?.release();
       await running;
     }
-    expect(recordedIds()[1]).toEqual(["scene-21"]);
+    expect(recordedIds()[1]).toEqual(scannedIds());
+  });
+
+  it("切り替える前の作品の依頼が遅れて届いても、今の走査を止めない", async () => {
+    const match = deferred();
+    scanScene.mockImplementationOnce(async () => match.promise);
+    const running = enqueueRescan();
+    try {
+      await vi.waitFor(() => expect(scannedIds()).toEqual(["scene-1"]));
+      await enqueueRescan(null, "previous-project");
+    } finally {
+      match.resolve();
+      await running;
+    }
+    expect(scannedIds()).toEqual(["scene-1", "scene-2", "scene-3"]);
+  });
+
+  it("窓を閉じる枠が取られたら終え、解けても続けない", async () => {
+    const match = deferred();
+    scanScene.mockImplementationOnce(async () => match.promise);
+    const running = enqueueRescan();
+    let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
+    try {
+      await vi.waitFor(() => expect(scannedIds()).toEqual(["scene-1"]));
+      lease = acquireQuiescenceLease("window-close");
+      const flush = flushQuiescenceProviderStage("scene-writes");
+      match.resolve();
+      await flush;
+      lease.release();
+      await running;
+    } finally {
+      match.resolve();
+      lease?.release();
+    }
+    expect(scannedIds()).toEqual(["scene-1"]);
+    // 次の依頼は、打ち切った走査にまとめず、始め直す。
+    await enqueueRescan();
+    expect(scannedIds()).toEqual(["scene-1", "scene-1", "scene-2", "scene-3"]);
   });
 });

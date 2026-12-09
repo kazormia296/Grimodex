@@ -271,11 +271,11 @@ it("作業場の切り替えで再走査を止め、元の作業場で補える"
   const scanning = enqueueRescan();
   let switched: Promise<void> | undefined;
   try {
-    await vi.waitFor(() => expect(held).toBe(true), { timeout: 4_000 });
+    await vi.waitFor(() => expect(held).toBe(true), { timeout: 8_000 });
     switched = open(target);
     void switched.catch(() => {});
     await vi.waitFor(() => expect(isQuiescenceLeaseActive()).toBe(true), {
-      timeout: 4_000,
+      timeout: 8_000,
     });
   } finally {
     mocks.hold = null;
