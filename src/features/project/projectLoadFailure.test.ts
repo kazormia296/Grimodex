@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { switchRefusedError } from "@/application/lifecycle/quiescenceCoordinator";
+import { _resetSwitchBlockedNoticeForTests } from "@/application/lifecycle/switchBlockedNotice";
 import { registerQuiescenceParticipant } from "@/application/lifecycle/quiescenceParticipants";
 import { saveTextFile } from "@/lib/exportFile";
 import i18next from "@/lib/i18n";
@@ -9,7 +10,7 @@ import { runProjectLoadWithFailureToast } from "./projectLoadFailure";
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), dismiss: vi.fn() } }));
 vi.mock("@/lib/exportFile", () => ({ saveTextFile: vi.fn() }));
 
-const noticeId = "switch-blocked-by-unsaved";
+const noticeIdPattern = /^switch-blocked-by-unsaved:\d+$/;
 const toastError = vi.mocked(toast.error);
 const toastDismiss = vi.mocked(toast.dismiss);
 const exportFile = vi.mocked(saveTextFile);
@@ -19,6 +20,7 @@ let unregister: () => void;
 describe("作品の切替失敗", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    _resetSwitchBlockedNoticeForTests();
     exportFile.mockResolvedValue("/tmp/recovery.json");
     unregister = registerQuiescenceParticipant({
       id: "project-test-title",
@@ -39,7 +41,7 @@ describe("作品の切替失敗", () => {
       .mockRejectedValueOnce(switchRefusedError());
     toastDismiss.mockImplementation((id) => {
       order.push("通知を消す");
-      return id ?? noticeId;
+      return id ?? "";
     });
     exportFile.mockImplementationOnce(async () => {
       order.push("書き出し完了");
@@ -52,12 +54,11 @@ describe("作品の切替失敗", () => {
     };
     await runProjectLoadWithFailureToast(load);
 
-    expect(toastDismiss).toHaveBeenCalledExactlyOnceWith(noticeId);
-    expect(toastDismiss).toHaveBeenCalledBefore(load);
+    expect(toastDismiss).not.toHaveBeenCalled();
     expect(toastError).toHaveBeenCalledExactlyOnceWith(
       i18next.t("project.switchFailed"),
       {
-        id: noticeId,
+        id: expect.stringMatching(noticeIdPattern),
         duration: Infinity,
         action: {
           label: i18next.t("closeSaveFailure.switchExportDiscard"),
@@ -65,6 +66,7 @@ describe("作品の切替失敗", () => {
         },
       },
     );
+    const noticeId = toastError.mock.lastCall?.[1]?.id;
     const action = toastError.mock.lastCall?.[1]?.action;
     if (
       !action ||
@@ -77,14 +79,8 @@ describe("作品の切替失敗", () => {
     Reflect.apply(action.onClick, action, []);
     await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2));
 
-    expect(order).toEqual([
-      "通知を消す",
-      "書き出し完了",
-      "破棄",
-      "通知を消す",
-      "再試行",
-    ]);
-    expect(toastDismiss.mock.calls).toEqual([[noticeId], [noticeId]]);
+    expect(order).toEqual(["書き出し完了", "破棄", "通知を消す", "再試行"]);
+    expect(toastDismiss.mock.calls).toEqual([[noticeId]]);
     expect(exportFile).toHaveBeenCalledOnce();
     expect(JSON.parse(exportFile.mock.calls[0][2]).participants).toEqual([
       draft,
@@ -100,8 +96,20 @@ describe("作品の切替失敗", () => {
     expect(toastError).toHaveBeenCalledExactlyOnceWith(
       i18next.t("project.switchFailed"),
     );
-    expect(toastDismiss).toHaveBeenCalledExactlyOnceWith(noticeId);
-    expect(toastDismiss).toHaveBeenCalledBefore(load);
+    expect(toastDismiss).not.toHaveBeenCalled();
     expect(exportFile).not.toHaveBeenCalled();
+  });
+
+  it("次の試みの知らせは前の知らせと別の id を使い、前の id だけを消す", async () => {
+    // sonner の dismiss(id) は次のフレームで届くので、同じ id だと速く失敗した新しい知らせが消える。
+    const load = vi.fn().mockRejectedValue(switchRefusedError());
+
+    await runProjectLoadWithFailureToast(load);
+    await runProjectLoadWithFailureToast(load);
+
+    const ids = toastError.mock.calls.map(([, options]) => options?.id);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(toastDismiss).toHaveBeenCalledExactlyOnceWith(ids[0]);
   });
 });

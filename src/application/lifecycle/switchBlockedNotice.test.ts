@@ -24,7 +24,12 @@ import {
   collectQuiescenceParticipantRecovery,
   registerQuiescenceParticipant,
 } from "./quiescenceParticipants";
-import { notifySwitchFailure } from "./switchBlockedNotice";
+import {
+  _resetSwitchBlockedNoticeForTests,
+  notifySwitchFailure,
+} from "./switchBlockedNotice";
+
+const noticeIdPattern = /^switch-blocked-by-unsaved:\d+$/;
 
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
 vi.mock("@/lib/exportFile", () => ({ saveTextFile: vi.fn() }));
@@ -123,6 +128,7 @@ function recoveryContents() {
 describe("切替を拒んだ未保存分の通知", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    _resetSwitchBlockedNoticeForTests();
     exportFile.mockResolvedValue(recoveryPath);
   });
 
@@ -138,7 +144,7 @@ describe("切替を拒んだ未保存分の通知", () => {
       notifySwitchFailure(switchRefusedError(), message, vi.fn());
 
       expect(toastError).toHaveBeenCalledExactlyOnceWith(message, {
-        id: "switch-blocked-by-unsaved",
+        id: expect.stringMatching(noticeIdPattern),
         duration: Infinity,
         action: {
           label: i18next.t("closeSaveFailure.switchExportDiscard"),

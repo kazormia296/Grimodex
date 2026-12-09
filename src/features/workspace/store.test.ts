@@ -33,6 +33,7 @@ import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
+import { _resetSwitchBlockedNoticeForTests } from "@/application/lifecycle/switchBlockedNotice";
 import { saveTextFile } from "@/lib/exportFile";
 import i18next from "@/lib/i18n";
 import { toast } from "sonner";
@@ -136,6 +137,7 @@ function resetStore() {
 
 describe("useWorkspaceStore", () => {
   beforeEach(() => {
+    _resetSwitchBlockedNoticeForTests();
     _resetQuiescenceLeasesForTests();
     resetProjectLoadGateForTests();
     resetStore();
@@ -678,14 +680,11 @@ describe("useWorkspaceStore", () => {
       try {
         await expect(store.openWorkspace(path, source)).resolves.toBe("failed");
 
-        expect(toastDismiss).toHaveBeenCalledExactlyOnceWith(
-          "switch-blocked-by-unsaved",
-        );
-        expect(toastDismiss).toHaveBeenCalledBefore(flush);
+        expect(toastDismiss).not.toHaveBeenCalled();
         expect(toastError).toHaveBeenCalledExactlyOnceWith(
           i18next.t("autoSave.unresolvedChanges"),
           {
-            id: "switch-blocked-by-unsaved",
+            id: expect.stringMatching(/^switch-blocked-by-unsaved:\d+$/),
             duration: Infinity,
             action: {
               label: i18next.t("closeSaveFailure.switchExportDiscard"),
@@ -699,6 +698,7 @@ describe("useWorkspaceStore", () => {
         );
         expect(useWorkspaceStore.getState().view).toBe("editor");
 
+        const noticeId = toastError.mock.lastCall?.[1]?.id;
         const action = toastError.mock.lastCall?.[1]?.action;
         if (
           !action ||
@@ -716,10 +716,7 @@ describe("useWorkspaceStore", () => {
           [path, source],
           [path, source],
         ]);
-        expect(toastDismiss.mock.calls).toEqual([
-          ["switch-blocked-by-unsaved"],
-          ["switch-blocked-by-unsaved"],
-        ]);
+        expect(toastDismiss.mock.calls).toEqual([[noticeId]]);
         expect(exportFile).toHaveBeenCalledOnce();
         expect(JSON.parse(exportFile.mock.calls[0][2]).providers).toEqual([
           { text: "未保存の返信" },

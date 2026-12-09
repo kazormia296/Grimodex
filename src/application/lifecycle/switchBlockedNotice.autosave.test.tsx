@@ -26,7 +26,7 @@ import {
 } from "./quiescenceCoordinator";
 import { notifySwitchFailure } from "./switchBlockedNotice";
 
-vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { error: vi.fn(), dismiss: vi.fn() } }));
 vi.mock("@/lib/exportFile", () => ({ saveTextFile: vi.fn() }));
 
 const documentKey: DocumentKey = {

@@ -7,11 +7,22 @@ import {
   hasRecoverableDrafts,
 } from "./exportRecoveryDrafts";
 
-const NOTICE_ID = "switch-blocked-by-unsaved";
+let noticeSequence = 0;
+let shownNoticeId: string | undefined;
 
-/** 新しい切替の試みの前に、前の知らせを消す（古い操作が残って別の知らせと重ならないように）。 */
+export function _resetSwitchBlockedNoticeForTests(): void {
+  shownNoticeId = undefined;
+}
+
+/**
+ * 新しい切替の試みの前に、前の知らせを消す（古い操作が残って別の知らせと重ならないように）。
+ * sonner の dismiss(id) は次のフレームで配信されるので、同じ id を次の知らせに使うと、速く失敗した
+ * 新しい知らせが出た直後に消える。知らせごとに id を変える。id の無い dismiss() は全てを消すので呼ばない。
+ */
 export function dismissSwitchBlockedNotice(): void {
-  toast.dismiss(NOTICE_ID);
+  if (shownNoticeId === undefined) return;
+  toast.dismiss(shownNoticeId);
+  shownNoticeId = undefined;
 }
 
 async function exportDiscardAndRetry(
@@ -48,8 +59,10 @@ export function notifySwitchFailure(
     toast.error(message);
     return;
   }
+  dismissSwitchBlockedNotice();
+  shownNoticeId = `switch-blocked-by-unsaved:${(noticeSequence += 1)}`;
   toast.error(message, {
-    id: NOTICE_ID,
+    id: shownNoticeId,
     duration: Infinity,
     action: {
       label: i18next.t("closeSaveFailure.switchExportDiscard"),
