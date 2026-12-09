@@ -16,6 +16,7 @@ use grimodex_core::narrative_scene_scope::{
 use grimodex_core::narrative_scope_authority_basis::{
     NarrativeScopeAuthorityStoryTimeOrderV2, NarrativeScopeAuthorityUnresolvedReasonV2,
 };
+use grimodex_core::summary_document::summary_plain_opt;
 use grimodex_core::{
     canonical_json_digest, canonical_json_string,
     narrative_dependency::{canonicalize_dependency_selector, DependencyRole, DependencySelector},
@@ -4406,9 +4407,7 @@ fn validate_live_sources_from<'a>(
             entity.entity_id
         );
         validate_scope_binding(conn, project_id, &entity.scope, &scope)?;
-        let canonical_text = summary
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| name.clone());
+        let canonical_text = canonical_codex_text(summary.as_deref(), &name);
         for evidence in &entity.evidence {
             check_active_work(conn)?;
             anyhow::ensure!(
@@ -4631,6 +4630,12 @@ fn validate_scope_value(
     Ok(())
 }
 
+fn canonical_codex_text(summary: Option<&str>, name: &str) -> String {
+    summary_plain_opt(summary)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| name.to_owned())
+}
+
 fn exact_utf16_quote(text: &str, quote: &str, start: usize, end: usize) -> bool {
     if quote.is_empty() || start >= end || end - start != quote.encode_utf16().count() {
         return false;
@@ -4803,9 +4808,7 @@ fn build_live_typed_bundle(
         let Some((entity_type, name, summary, updated_at)) = row else {
             anyhow::bail!("NIR1_ENTITY_RELATION_PREPARE_ENTITY_MISSING: entity '{entity_id}'");
         };
-        let quote = summary
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| name.clone());
+        let quote = canonical_codex_text(summary.as_deref(), &name);
         let evidence_id = format!("nir1:evidence:codex:{entity_id}");
         entities.push(EntityInput {
             entity_id: entity_id.clone(),
@@ -7675,6 +7678,123 @@ pub(super) mod tests {
             .to_string()
             .contains("NIR1_ENTITY_EVIDENCE_ANCHOR_MISMATCH"));
         Ok(())
+    }
+
+    fn codex_summary_prepare_request() -> Nir1EntityRelationRevisionPrepareRequest {
+        Nir1EntityRelationRevisionPrepareRequest {
+            project_id: "default-project".into(),
+            scene_id: "nir1".into(),
+            proposal_key: None,
+            entity_ids: vec!["nir1-alice".into()],
+            relation_ids: vec![],
+        }
+    }
+
+    fn set_evidence_test_summary(conn: &rusqlite::Connection, summary: &str) -> anyhow::Result<()> {
+        conn.execute(
+            "UPDATE codex_entries SET summary = ?1 WHERE id = 'nir1-alice'",
+            [summary],
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn codex_summary_evidence_round_trips_plain_and_document_as_utf16() -> anyhow::Result<()> {
+        use grimodex_core::summary_document::summary_doc_from_plain;
+
+        let db = current_schema_memory()?;
+        seed_run_and_catalog(&db)?;
+        let request = codex_summary_prepare_request();
+        let plain = " テストの概要😀\n次の段落 ";
+        db.with_conn(|conn| {
+            for stored in [plain, &summary_doc_from_plain(plain)] {
+                set_evidence_test_summary(conn, stored)?;
+                let bundle = super::build_live_typed_bundle(conn, &request)?;
+                let evidence = &bundle.entities[0].evidence[0];
+                assert_eq!(evidence.quote, plain);
+                assert_eq!(evidence.start_utf16, 0);
+                assert_eq!(evidence.end_utf16, plain.encode_utf16().count());
+                super::validate_live_sources(conn, &request.project_id, &bundle, None)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn codex_summary_evidence_uses_name_for_an_empty_document() -> anyhow::Result<()> {
+        use grimodex_core::summary_document::summary_doc_from_plain;
+
+        let db = current_schema_memory()?;
+        seed_run_and_catalog(&db)?;
+        let request = codex_summary_prepare_request();
+        db.with_conn(|conn| {
+            set_evidence_test_summary(conn, &summary_doc_from_plain(""))?;
+            let bundle = super::build_live_typed_bundle(conn, &request)?;
+            let evidence = &bundle.entities[0].evidence[0];
+            assert_eq!(evidence.quote, "Alice");
+            assert_eq!((evidence.start_utf16, evidence.end_utf16), (0, 5));
+            super::validate_live_sources(conn, &request.project_id, &bundle, None)?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn codex_summary_evidence_rejects_raw_document_quote() -> anyhow::Result<()> {
+        use grimodex_core::summary_document::summary_doc_from_plain;
+
+        let db = current_schema_memory()?;
+        seed_run_and_catalog(&db)?;
+        let request = codex_summary_prepare_request();
+        db.with_conn(|conn| {
+            let document = summary_doc_from_plain("テストの概要");
+            set_evidence_test_summary(conn, &document)?;
+            let mut bundle = super::build_live_typed_bundle(conn, &request)?;
+            let evidence = &mut bundle.entities[0].evidence[0];
+            evidence.end_utf16 = document.encode_utf16().count();
+            evidence.quote = document;
+            let error = super::validate_live_sources(conn, &request.project_id, &bundle, None)
+                .map(|_| ())
+                .expect_err("the stored document is not canonical evidence");
+            assert!(error
+                .to_string()
+                .contains("NIR1_ENTITY_EVIDENCE_ANCHOR_MISMATCH"));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn codex_summary_evidence_excludes_hidden_and_suppressed_documents() -> anyhow::Result<()> {
+        use grimodex_core::summary_document::summary_doc_from_plain;
+
+        let db = current_schema_memory()?;
+        seed_run_and_catalog(&db)?;
+        let request = codex_summary_prepare_request();
+        let plain = "テストの概要";
+        db.with_conn(|conn| {
+            set_evidence_test_summary(conn, &summary_doc_from_plain(plain))?;
+            let visible_bundle = super::build_live_typed_bundle(conn, &request)?;
+            super::validate_live_sources(conn, &request.project_id, &visible_bundle, None)?;
+            for mode in ["hidden", "suppress"] {
+                conn.execute(
+                    "UPDATE codex_entries SET context_mode = ?1 WHERE id = 'nir1-alice'",
+                    [mode],
+                )?;
+                let prepare_error = super::build_live_typed_bundle(conn, &request)
+                    .expect_err("non-visible summary must not be prepared");
+                assert!(prepare_error
+                    .to_string()
+                    .contains("NIR1_ENTITY_RELATION_PREPARE_ENTITY_MISSING"));
+                let verify_error =
+                    super::validate_live_sources(conn, &request.project_id, &visible_bundle, None)
+                        .map(|_| ())
+                        .expect_err("evidence prepared while visible must not verify");
+                assert!(verify_error
+                    .to_string()
+                    .contains("NIR1_ENTITY_SOURCE_MISSING"));
+            }
+            assert_eq!(visible_bundle.entities[0].evidence[0].quote, plain);
+            Ok(())
+        })
     }
 
     #[test]
