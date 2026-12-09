@@ -422,15 +422,26 @@ async function performFlushPending(
       ? [...((data.payload as TextFragmentPayload).text ?? "")].length
       : [...data.previewText].length;
 
-  const created = await trashApi.createTrashItem(data, {
+  const create = trashApi.createTrashItem(data, {
     charCount,
     isInteresting,
     id: target.tempId,
     ...(options.preexistingDraft ? { preexistingDraft: true } : {}),
   });
-
   // Remove only after the durable create resolves. A rejection remains queued
   // so the lifecycle can veto the scope change and retry without data loss.
+  // The one exception: a failure whose origin row is confirmed gone in the DB
+  // (the scene was deleted before the delayed capture was saved) is dropped,
+  // exactly as ON DELETE CASCADE would have removed it had it been saved first.
+  const created = await create.catch(async (error: unknown) => {
+    const exists = await trashApi.originExists(data).catch(() => undefined);
+    if (exists !== false || !isCurrentMutationAuthority(authority)) throw error;
+    if (pendingAuthorities.get(tempId) !== authority) return;
+    removePendingCapture(tempId);
+    debugLog.warn("TrashBinStore", "元が消えた保留を破棄（1 件）");
+  });
+  if (!created) return;
+
   removePendingCapture(tempId);
   if (
     !isCreateResultEntityPresent(created) ||
@@ -465,6 +476,7 @@ function flushPending(
  * Forces every delayed capture to durable storage before a destructive
  * Project/Workspace/window boundary. A failed create stays queued and rejects
  * the boundary; it is retried only by a later strict-quiescence attempt.
+ * (A capture whose origin row is confirmed gone in the DB is dropped instead.)
  */
 export async function flushPendingTrashItemsStrict(
   options: QuiescenceProviderFlushOptions = {},

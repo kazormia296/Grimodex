@@ -127,6 +127,7 @@ export function ProjectMenuDialogs({
 
       <ResponsiveAlertDialog
         open={pendingDeleteId !== null}
+        data-blocking-confirm="data-delete"
         onClose={cancelDelete}
         title={t("project.delete.confirmTitle")}
         description={t("project.delete.confirmBody", {

@@ -23,8 +23,13 @@ import { useExternalRootStore } from "@/features/external-mount/externalRootStor
 import {
   _resetWriteBackTimers,
   hasPendingWriteBack,
+  scheduleWriteBack,
 } from "@/features/external-mount/writeBack";
 import { GridCardHeader } from "@/features/grid/GridCardHeader";
+import {
+  _resetTrashBinLifecycleForTests,
+  useTrashBinStore,
+} from "@/features/trash-bin/trashBinStore";
 import { getNode } from "@/features/tree/api";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useAutoSave } from "@/hooks/useAutoSave";
@@ -48,7 +53,12 @@ const { invoke, reload } = vi.hoisted(() => ({
   invoke: vi.fn(),
   reload: vi.fn(),
 }));
+const shell = vi.hoisted(() => ({ electron: false }));
 
+vi.mock("@/lib/shell", async (original) => {
+  const actual = await original<typeof import("@/lib/shell")>();
+  return { ...actual, isElectron: () => shell.electron || actual.isElectron() };
+});
 vi.mock("@/lib/tauri", async (original) => ({
   ...(await original<typeof import("@/lib/tauri")>()),
   invoke,
@@ -203,6 +213,8 @@ afterEach(async () => {
   finishMetadataWrite?.();
   await metadataWrite?.catch(() => {});
   cleanup();
+  shell.electron = false;
+  _resetTrashBinLifecycleForTests();
   _resetPendingSynopsisSavesForTests();
   _resetWriteBackTimers();
   _resetBodyMentionScanSchedulerForTests();
@@ -248,7 +260,244 @@ async function readSafetySnapshot() {
   );
 }
 
+function expectRestoreHasNotWritten() {
+  expect.soft(safetyId).toBeUndefined();
+  expect.soft(restoreApplied).toBe(false);
+  expect
+    .soft(invoke.mock.calls.map(([command]) => command))
+    .not.toContain("project_snapshot_apply_restore");
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 describe("ProjectSnapshotModal pending writes", () => {
+  it("確認を開く前に始まった Redo が終わるまで控え作成も復元も待つ", async () => {
+    const redo = vi.fn(() => allowMetadataWrite);
+    const history = useGlobalHistoryStore.getState();
+    history.push({
+      kind: "scenes",
+      label: "題名の編集",
+      undo: async () => {},
+      redo,
+    });
+    await history.undo();
+    const replay = history.redo();
+    expect(redo).toHaveBeenCalledOnce();
+
+    try {
+      const confirm = await openRestoreConfirm();
+      await act(async () => {
+        fireEvent.click(confirm);
+        await Promise.race([reloadRequested, wait(250)]);
+      });
+      expectRestoreHasNotWritten();
+    } finally {
+      await act(async () => {
+        finishMetadataWrite();
+        await replay;
+      });
+    }
+    await act(async () => reloadRequested);
+    expect(restoreApplied).toBe(true);
+    expect(safetyId).toBeDefined();
+  });
+
+  it.each([false, true])(
+    "保留したごみ箱保存を待ち、失敗なら同じ ID で再試行する（失敗=%s）",
+    async (fails) => {
+      const permit = deferred();
+      const trashStarted = deferred();
+      const flushFailed = deferred();
+      const handleInvoke = invoke.getMockImplementation()!;
+      const createTrash = vi.fn(async (payload: Record<string, unknown>) => {
+        trashStarted.resolve();
+        await permit.promise;
+        if (fails && createTrash.mock.calls.length === 1) {
+          throw new Error("ごみ箱への保存に失敗");
+        }
+        return payload;
+      });
+      invoke.mockImplementation(
+        async (command: string, args?: Record<string, unknown>) =>
+          command === "trash_bin_create"
+            ? createTrash(args?.payload as Record<string, unknown>)
+            : handleInvoke(command, args),
+      );
+      const toastError = vi
+        .spyOn(toast, "error")
+        .mockImplementation((message) => {
+          if (message === restoreFlushFailed) flushFailed.resolve();
+          return "";
+        });
+      shell.electron = true;
+      const trash = useTrashBinStore.getState();
+      trash.resetForProject(projectId);
+      vi.useFakeTimers();
+      const tempId = "restore-pending-trash";
+      expect(
+        trash.enqueuePending(
+          {
+            projectId,
+            kind: "text-fragment",
+            subKind: "text-fragment",
+            originSceneId: sceneId,
+            originCodexId: null,
+            previewText: "削除した文",
+            previewMeta: null,
+            payload: { text: "削除した文", spans: [] },
+          },
+          { tempId },
+        ),
+      ).toBe(true);
+
+      const confirm = await openRestoreConfirm();
+      await act(async () => {
+        fireEvent.click(confirm);
+        await Promise.race([trashStarted.promise, reloadRequested]);
+      });
+      expect
+        .soft(createTrash)
+        .toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ id: tempId }),
+        );
+      expectRestoreHasNotWritten();
+      await act(async () => {
+        permit.resolve();
+        await Promise.race([flushFailed.promise, reloadRequested]);
+      });
+
+      if (fails) {
+        expectRestoreHasNotWritten();
+        expect(toastError).toHaveBeenCalledWith(restoreFlushFailed);
+        expect(
+          useTrashBinStore.getState().pendingQueue.map((item) => item.tempId),
+        ).toEqual([tempId]);
+        await act(async () => {
+          fireEvent.click(confirm);
+          await reloadRequested;
+        });
+        expect(createTrash).toHaveBeenCalledTimes(2);
+        expect(createTrash).toHaveBeenLastCalledWith(
+          expect.objectContaining({ id: tempId }),
+        );
+      }
+      expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
+      expect(restoreApplied).toBe(true);
+      expect(safetyId).toBeDefined();
+    },
+  );
+
+  it("保留元のシーンを削除したあともスナップショット復元が進む", async () => {
+    const handleInvoke = invoke.getMockImplementation()!;
+    const createTrash = vi.fn(async () => {
+      throw new Error("FOREIGN KEY constraint failed");
+    });
+    invoke.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) =>
+        command === "trash_bin_create"
+          ? createTrash()
+          : handleInvoke(command, args),
+    );
+    const flushFailed = deferred();
+    vi.spyOn(toast, "error").mockImplementation((message) => {
+      if (message === restoreFlushFailed) flushFailed.resolve();
+      return "";
+    });
+    shell.electron = true;
+    const trash = useTrashBinStore.getState();
+    trash.resetForProject(projectId);
+    vi.useFakeTimers();
+    expect(
+      trash.enqueuePending(
+        {
+          projectId,
+          kind: "text-fragment",
+          subKind: "text-fragment",
+          originSceneId: sceneId,
+          originCodexId: null,
+          previewText: "削除した文",
+          previewMeta: null,
+          payload: { text: "削除した文", spans: [] },
+        },
+        { tempId: "restore-deleted-scene-trash" },
+      ),
+    ).toBe(true);
+    // 画面のツリーにシーンが残ったまま、DB から先に消えた状態を作る。
+    await browser!.invoke("db_execute", {
+      sql: "DELETE FROM tree_nodes WHERE id = ?",
+      params: [sceneId],
+      method: "run",
+    });
+
+    const confirm = await openRestoreConfirm();
+    await act(async () => {
+      fireEvent.click(confirm);
+      await Promise.race([flushFailed.promise, reloadRequested]);
+    });
+
+    expect(createTrash).toHaveBeenCalledOnce();
+    expect(restoreApplied).toBe(true);
+    expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
+  });
+
+  it("期限前に開始したファイル保存が再試行の新しい内容を上書きしない", async () => {
+    const permit = deferred();
+    const writeStarted = deferred();
+    const handleInvoke = invoke.getMockImplementation()!;
+    const startWrite = vi.fn();
+    invoke.mockImplementation(
+      async (command: string, args?: Record<string, unknown>) => {
+        if (command === "external_mount_write_file") {
+          const content = String(args?.content).trim();
+          startWrite(content);
+          if (content === previous) {
+            writeStarted.resolve();
+            await permit.promise;
+          }
+        }
+        return handleInvoke(command, args);
+      },
+    );
+    const toastError = vi.spyOn(toast, "error").mockReturnValue("");
+    vi.useFakeTimers();
+    scheduleWriteBack(sceneId, sourceUri, JSON.stringify(body(previous)));
+    const confirm = await openRestoreConfirm();
+
+    try {
+      await act(async () => {
+        fireEvent.click(confirm);
+        await writeStarted.promise;
+      });
+      expect(startWrite).toHaveBeenCalledExactlyOnceWith(previous);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(toastError).toHaveBeenCalledWith(restoreFlushFailed);
+      expect(confirm).toBeEnabled();
+      scheduleWriteBack(sceneId, sourceUri, JSON.stringify(body(typed)));
+      await act(async () => {
+        fireEvent.click(confirm);
+      });
+      expect.soft(startWrite).toHaveBeenCalledExactlyOnceWith(previous);
+      expectRestoreHasNotWritten();
+    } finally {
+      await act(async () => {
+        permit.resolve();
+      });
+    }
+    await act(async () => reloadRequested);
+    expect(diskWrites).toEqual([previous, typed]);
+    expect(diskAtSafety).toEqual([previous, typed]);
+    expect(diskWritesAfterRestore).toEqual([]);
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
   const metadataEditors = [
     [
       "synopsis",

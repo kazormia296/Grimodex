@@ -506,7 +506,10 @@ export function RevisionHistoryModal() {
   return (
     <>
       {isOpen && confirmRestore && selectedRevisionMeta && (
-        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center"
+          data-blocking-confirm="snapshot-restore"
+        >
           <div className="bg-background rounded-lg border border-border shadow-xl p-6 w-[440px] max-w-[95vw]">
             <h2 className="text-base font-semibold mb-3">
               {t("revision.restoreTitle")}
