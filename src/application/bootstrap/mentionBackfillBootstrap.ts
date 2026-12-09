@@ -4,10 +4,12 @@ import {
   type EditorInputScopeKey,
 } from "@/features/editor/editorInputReady";
 import { isPanelWindow } from "@/features/layout/multiwindow/panelWindow";
+import { ensureMentionBackfillOnOpen } from "@/features/codex/mentionBackfill";
 
 /**
  * 本文と項目の紐づけの不足を、作品を開いて本文入力の準備が整った後に補う。
- * 主窓だけで走らせる。走査の本体は起動時の読み込みに含めない。
+ * 主窓だけで走らせる。走査の本体は静的に読む（遅延読込にすると共有の module が
+ * 別の chunk に割れ、起動時の JS がかえって増える）。
  * Host の行数の上限のために分けている。
  */
 export function useMentionBackfillBootstrap(
@@ -26,8 +28,6 @@ export function useMentionBackfillBootstrap(
     })
       .then(async () => {
         if (controller.signal.aborted) return;
-        const { ensureMentionBackfillOnOpen } =
-          await import("@/features/codex/mentionBackfill");
         await ensureMentionBackfillOnOpen(
           projectId,
           { path: workspacePath, openRevision },
