@@ -59,9 +59,14 @@ export function usePhaseOverrideSave(
         await refreshStore();
         return latest;
       }
-      const saved = await readDb();
-      if (saved.value !== value) throw new PhaseVersionConflictError(phaseId);
-      return saved;
+      const savedVersion = usePhaseStore
+        .getState()
+        .phasesByEntry[entryId]?.find((phase) => phase.id === phaseId)?.version;
+      if (savedVersion !== undefined && savedVersion > version)
+        return { value, version: savedVersion };
+      const phase = await getPhase(phaseId);
+      if (phase?.entryId !== entryId) throw new PhaseVersionConflictError(phaseId);
+      return { value, version: phase.version };
     },
     isConflict: (error) => error instanceof PhaseVersionConflictError,
     normalize: (value) => value,

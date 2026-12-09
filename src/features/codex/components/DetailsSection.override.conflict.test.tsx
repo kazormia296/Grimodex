@@ -38,9 +38,11 @@ import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import type { CodexEntry } from "../api";
 import * as phaseApi from "../phaseApi";
+import { PhaseVersionConflictError } from "../phaseOcc";
 import { usePhaseStore } from "../phaseStore";
 import { DetailsSection } from "./DetailsSection";
 import { DetailsTab } from "./DetailsTab";
+import * as detailValueSave from "./useDetailValueSave";
 
 const sqlite = process.getBuiltinModule("node:sqlite");
 const entry = {
@@ -374,6 +376,50 @@ it("033-4: 読み直し中に隣だけがもう一度変わっても、DB の版
   expect(banner()).not.toBeInTheDocument();
   expect(savedValue()).toBe(local);
   expect(savedValue(neighborId)).toBe(latestNeighbor);
+});
+
+it("037: 上書きの保存成功後は adapter が DB を読み直さない", async () => {
+  await mountDetails();
+  const getPhase = vi.spyOn(phaseApi, "getPhase");
+  const listOverrides = vi.spyOn(phaseApi, "listDetailOverridesByPhase");
+  typeValue();
+  await blur();
+  expect(savedValue()).toBe(local);
+  // phaseApi 内部の呼び出しは spy を通らない。store は保存前に一覧だけ読む。
+  expect({ phase: getPhase.mock.calls.length, overrides: listOverrides.mock.calls.length }).toEqual({
+    phase: 0,
+    overrides: 1,
+  });
+});
+
+it("037: 保存成功直後に外が土台の値へ戻しても送り直さない", async () => {
+  await mountDetails();
+  const store = usePhaseStore.getState();
+  const upsert = store.upsertDetailOverride;
+  vi.spyOn(store, "upsertDetailOverride").mockImplementationOnce(async (...args) => {
+    await upsert(...args);
+    externalWrite(original);
+  });
+  const patch = vi.spyOn(phaseApi, "patchPhaseAggregate");
+  typeValue();
+  await blur();
+  expect({ writes: patch.mock.calls.length, value: savedValue() }).toEqual({
+    writes: 1,
+    value: original,
+  });
+  expect(savedPhase().version).toBe(3);
+  expect(await saveOutcome()).toBeUndefined();
+});
+
+it("037: 保存時の版競合を確認する読み直しが失敗しても元の競合を返す", async () => {
+  const rowSave = vi.spyOn(detailValueSave, "useDetailRowSave");
+  await mountDetails();
+  const conflict = new PhaseVersionConflictError(phaseId);
+  vi.spyOn(usePhaseStore.getState(), "upsertDetailOverride").mockRejectedValueOnce(conflict);
+  const getPhase = vi.spyOn(phaseApi, "getPhase").mockRejectedValueOnce(new Error("読み直し失敗"));
+  const options = rowSave.mock.lastCall![0];
+  await expect(options.write(local, 1, original)).rejects.toBe(conflict);
+  expect(getPhase).toHaveBeenCalledWith(phaseId);
 });
 
 it("段階の上書き欄が blur で競合しても、保存待ちと再表示時の入力を残す", async () => {

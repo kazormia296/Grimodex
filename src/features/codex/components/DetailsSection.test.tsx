@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import {
   act,
+  cleanup,
   render,
   screen,
   waitFor,
@@ -15,6 +16,7 @@ import type {
   CodexDetailDefinition,
   DetailValueWithDefinition,
 } from "@/features/codex/detailApi";
+import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
 
 const mockEntry: CodexEntry = {
   id: "entry-1",
@@ -216,6 +218,18 @@ describe("DetailsSection", () => {
         ];
       },
     );
+  });
+
+  afterEach(() => {
+    cleanup();
+    for (const entryId of [mockEntry.id, "entry-9", "ref-9", "ref-x"]) {
+      for (const definitionId of ["def-1", "def-2", "def-ref"]) {
+        discardDetachedDrafts(`codex:${entryId}:detail:${definitionId}`);
+        for (const phaseId of ["ph1", "ph2"]) {
+          discardDetachedDrafts(`codex:${entryId}:override:${phaseId}:${definitionId}`);
+        }
+      }
+    }
   });
 
   it("shows 'No fields' message when no definitions exist", async () => {
