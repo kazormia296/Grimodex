@@ -74,14 +74,18 @@ export function countDoc(doc: unknown): AuthorshipCounts {
   return counts;
 }
 
-export function countJsonOrPlain(text: string): AuthorshipCounts {
-  let doc: unknown;
+export function parseDoc(text: string): Record<string, unknown> | undefined {
   try {
-    doc = JSON.parse(text);
+    const doc = asObject(JSON.parse(text));
+    return doc?.type === "doc" ? doc : undefined;
   } catch {
-    // JSON として読めない入力は平文。
+    return undefined;
   }
-  if (asObject(doc)?.type === "doc") return countDoc(doc);
+}
+
+export function countJsonOrPlain(text: string): AuthorshipCounts {
+  const doc = parseDoc(text);
+  if (doc) return countDoc(doc);
   return {
     human: 0,
     ai: 0,
