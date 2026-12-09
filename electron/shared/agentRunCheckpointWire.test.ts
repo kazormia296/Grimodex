@@ -90,6 +90,27 @@ describe("agent_run_checkpoint の入力", () => {
     }
   });
 
+  it.each([0, 4, Number.MAX_SAFE_INTEGER])(
+    "注入の世代 %s を受け付ける",
+    (generation) => {
+      const cut = { ...injection, generation };
+      expect(parseCut(cut)).toStrictEqual({ ...scope, cut });
+    },
+  );
+
+  it.each([
+    -1,
+    1.5,
+    Number.MAX_SAFE_INTEGER + 1,
+    NaN,
+    Infinity,
+    "4",
+    null,
+    undefined,
+  ])("注入で不正な世代 %s を拒む", (generation) => {
+    expect(parseCut({ ...injection, generation })).toBeUndefined();
+  });
+
   it("basis の許可外の種類・キー・ID・版を拒む", () => {
     for (const changes of [
       { sourceKind: "phase" },

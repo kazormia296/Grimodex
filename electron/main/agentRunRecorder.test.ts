@@ -7,6 +7,7 @@ import type {
 import { parseAgentRunCheckpointRequest } from "../shared/agentRunCheckpointWire.js";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import loopCheckpoint from "../shared/__fixtures__/agentLoopCheckpoint.json" with { type: "json" };
+import { deferred } from "../test-fixtures/deferred.js";
 import * as checkpointModule from "./agentRunCheckpoint.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
@@ -371,13 +372,15 @@ describe("再開 ACK の executionId 登録", () => {
     const f = resumeFixture();
     const runId = "resumed-run";
     const key = f.adopt(runId, "resume");
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    onTestFinished(() => release.resolve());
     f.backend.agentRunAppendToolCalls.mockImplementationOnce(async () => {
-      expect(f.resolve()).toEqual({ kind: "unrecorded" });
-      expect(await f.recorder.acknowledgeResume(key, true)).toBe(true);
-      expect(f.resolve()).toMatchObject({ kind: "recorded", runId });
+      entered.resolve();
+      await release.promise;
       return "null";
     });
-    await f.recorder.appendToolCalls(runId, [
+    const append = f.recorder.appendToolCalls(runId, [
       {
         executionId: response.executionId,
         toolCallId: approval.toolCallId,
@@ -391,6 +394,14 @@ describe("再開 ACK の executionId 登録", () => {
         executionState: "pending",
       },
     ]);
+    await entered.promise;
+    const ack = f.recorder.acknowledgeResume(key, true);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    release.resolve();
+    await append;
+    await expect(ack).resolves.toBe(true);
+    expect(f.resolve()).toMatchObject({ kind: "recorded", runId });
   });
 
   it.each(["provider 制限", "期限切れ"])(
@@ -974,6 +985,7 @@ describe("途中経過のチェックポイント", () => {
       expect(await resumed.recorder.acknowledgeResume(resumedTurn, true)).toBe(
         true,
       );
+      resumed.backend.agentRunWriteCheckpoint.mockClear();
 
       const batches: (checkpointModule.AgentRunCheckpointBatch | undefined)[] =
         [];
@@ -995,9 +1007,10 @@ describe("途中経過のチェックポイント", () => {
       expect(batches[1]).toStrictEqual(batches[0]);
       expect(
         resumed.backend.agentRunWriteCheckpoint,
-      ).toHaveBeenCalledExactlyOnceWith(
-        live.backend.agentRunWriteCheckpoint.mock.lastCall![0],
-      );
+      ).toHaveBeenCalledExactlyOnceWith({
+        ...(live.backend.agentRunWriteCheckpoint.mock.lastCall![0] as object),
+        step: step + 2,
+      });
       expect(
         await resumed.recorder.recordCheckpointCut(resumedTurn, answer),
       ).toBe("recorded");

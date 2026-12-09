@@ -9,6 +9,7 @@ import {
   type AgentRunNotifyRequest,
   type AgentRunNotifyResponse,
 } from "../shared/agentRunLifecycleWire.js";
+import { AGENT_RUN_RESUME_ACK_REPLY_MS } from "../shared/agentRunLimits.js";
 import { resolveAgentRunStopWord } from "../shared/agentRunStopReason.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import {
@@ -237,7 +238,11 @@ export async function notifyAgentRun(
       notificationStateFor(lifecycle);
     const operationKey = JSON.stringify([senderId, operationId]);
     const previous = pending.get(operationKey);
-    const deadlineMs = lifecycle.deadlineMs ?? AGENT_RUN_NOTIFY_DEADLINE_MS;
+    const deadlineMs =
+      lifecycle.deadlineMs ??
+      (request.event === "resume_ack"
+        ? AGENT_RUN_RESUME_ACK_REPLY_MS
+        : AGENT_RUN_NOTIFY_DEADLINE_MS);
     const deadlineAt = performance.now() + deadlineMs;
     let expired = false;
     const run = async (): Promise<Status> => {

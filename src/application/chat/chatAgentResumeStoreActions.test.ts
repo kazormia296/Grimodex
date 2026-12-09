@@ -6,6 +6,7 @@ import type {
   AgentRunResumeResponses,
 } from "@/../electron/shared/agentRunResumeWire";
 import type { ChatMessage } from "@/features/chat/chatTypes";
+import type { AgentRunCheckpointRequest } from "@/../electron/shared/agentRunCheckpointWire";
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import { MAX_UI_OPERATIONS_PER_TURN } from "@/features/chat/agent/uiOperationTools";
 import {
@@ -84,6 +85,7 @@ vi.mock("@/features/chat/agent/toolExecutors", async (original) => ({
   executeTool: mocks.tool,
 }));
 vi.mock("@/features/chat/agent/agentLoop", { spy: true });
+vi.mock("./agentRunTurnWiring", { spy: true });
 
 const status: AgentRunInterruptedStatus = {
   status: "found",
@@ -149,6 +151,13 @@ const reply = {
   blocks: [{ type: "text", content: "続き" }],
   stopReason: "end_turn",
 };
+const preparedContext = {
+  prompt: "文脈",
+  contextPlan: { digest: "digest" },
+  totalTokens: 20,
+  layers: [],
+  fullyInjectedIds: [],
+};
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -170,6 +179,10 @@ const notificationRequests = () =>
     .filter(([command]) => command === "agent_run_notify")
     .map(([, request]) => request as AgentRunNotifyRequest);
 const events = () => notificationRequests().map(({ event }) => event);
+const checkpointRequests = () =>
+  mocks.invoke.mock.calls
+    .filter(([command]) => command === "agent_run_checkpoint")
+    .map(([, request]) => request as AgentRunCheckpointRequest);
 
 beforeEach(() => {
   vi.resetModules();
@@ -200,6 +213,7 @@ beforeEach(() => {
       return interrupted ? interruptedStatus : { status: "none" };
     if (command === "agent_run_resume") return claim();
     if (command === "agent_run_notify") return notify(request);
+    if (command === "agent_run_checkpoint") return { status: "recorded" };
     if (command === "chat_message_metadata_record")
       return mocks.mark(request.payload);
     if (
@@ -269,13 +283,7 @@ beforeEach(() => {
     summary: "作成済み",
     tokensUsed: 0,
   }));
-  mocks.prepare.mockResolvedValue({
-    prompt: "文脈",
-    contextPlan: { digest: "digest" },
-    totalTokens: 20,
-    layers: [],
-    fullyInjectedIds: [],
-  });
+  mocks.prepare.mockResolvedValue(preparedContext);
   vi.stubGlobal("grimodex", {
     shell: "electron",
     invoke: async (command: string, args: unknown) => ({
@@ -526,7 +534,65 @@ it.each(["claim", "ACK"])(
   },
 );
 
-it.each(["失敗応答", "応答喪失"])(
+it.each([
+  {
+    label: "項目あり",
+    exposure: {
+      items: [
+        {
+          entryId: "codex",
+          entryVersion: 1,
+          appliedPhases: [],
+          released: true,
+        },
+      ],
+      unrecorded: true,
+    },
+  },
+  { label: "項目なし", exposure: { items: [], unrecorded: false } },
+  { label: "露出なし", exposure: undefined },
+])("ACK 後、ループの前に注入を積む（$label）", async ({ exposure }) => {
+  const { resume } = await setup();
+  const { runAgentLoop } = await import("@/features/chat/agent/agentLoop");
+  const { adoptTurnAgentRun } = await import("./agentRunTurnWiring");
+  const adopted = vi.mocked(adoptTurnAgentRun);
+  mocks.prepare.mockImplementationOnce(async () => {
+    vi.spyOn(adopted.mock.results[0]!.value, "checkpoint");
+    return { ...preparedContext, injectionExposure: exposure };
+  });
+  const ack = deferred<{ status: "recorded" }>();
+  const base = notify;
+  notify = (request) =>
+    request.event === "resume_ack" ? ack.promise : base(request);
+  const task = resume!();
+  await vi.waitFor(() => expect(events()).toEqual(["resume_ack"]));
+  expect(adopted).not.toHaveBeenCalled();
+  expect(runAgentLoop).not.toHaveBeenCalled();
+  expect(checkpointRequests()).toEqual([]);
+  ack.resolve({ status: "recorded" });
+  await task;
+
+  expect(runAgentLoop).toHaveBeenCalledOnce();
+  const { checkpoint } = adopted.mock.results[0]!.value;
+  if (exposure) {
+    const cut = { kind: "injection", ...exposure, generation: claimed.version };
+    expect(checkpoint).toHaveBeenCalledExactlyOnceWith(cut);
+    expect(checkpoint).toHaveBeenCalledBefore(runAgentLoop);
+    expect(checkpointRequests()).toEqual([
+      {
+        operationId: notificationRequests()[0]!.operationId,
+        expectedWorkspacePath: "/workspace",
+        projectId: "project",
+        cut,
+      },
+    ]);
+  } else {
+    expect(checkpoint).not.toHaveBeenCalled();
+    expect(checkpointRequests()).toEqual([]);
+  }
+});
+
+it.each(["失敗応答", "拒否", "応答喪失"])(
   "ACK の%sでは同じ operation を中断する",
   async (result) => {
     const { resume } = await setup();
@@ -534,12 +600,13 @@ it.each(["失敗応答", "応答喪失"])(
     notify = (request) =>
       request.event !== "resume_ack"
         ? base(request)
-        : result === "失敗応答"
-          ? { status: "unrecorded" }
-          : Promise.reject(new Error("応答喪失"));
+        : result === "応答喪失"
+          ? Promise.reject(new Error("応答喪失"))
+          : { status: result === "拒否" ? "refused" : "unrecorded" };
     await resume!();
     expect(mocks.prepare).not.toHaveBeenCalled();
     expect(mocks.send).not.toHaveBeenCalled();
+    expect(checkpointRequests()).toEqual([]);
     expect(events()).toEqual(["resume_ack", "closed"]);
     expect(notificationRequests()[1]).toMatchObject({
       operationId: notificationRequests()[0]?.operationId,
@@ -1064,6 +1131,10 @@ it("保存済みの結果を再実行せず、本文・tool summary・使用量�
   claimBatch(batch, approvalTimeoutWithTools);
   mocks.irEnabled = true;
   const { chat, resume } = await setup();
+  mocks.prepare.mockResolvedValueOnce({
+    ...preparedContext,
+    injectionExposure: { items: [], unrecorded: false },
+  });
   chat.setState({ messages: [{ ...storedReply() }] });
   mocks.send.mockImplementationOnce(async () => {
     expect(chat.getState().messages).toContainEqual(
@@ -1081,6 +1152,25 @@ it("保存済みの結果を再実行せず、本文・tool summary・使用量�
     expect.objectContaining({ kind: "beginResume" }),
   );
   expect(mocks.mark).toHaveBeenCalledBefore(mocks.prepare);
+  expect(checkpointRequests().map(({ cut }) => cut)).toEqual([
+    {
+      kind: "injection",
+      items: [],
+      unrecorded: false,
+      generation: claimed.version,
+    },
+    expect.objectContaining({ kind: "tool_result", toolUseId: "pending" }),
+    expect.objectContaining({ kind: "tool_result", toolUseId: "research" }),
+    expect.objectContaining({ kind: "tool_result", toolUseId: "ui" }),
+    expect.objectContaining({
+      kind: "counters",
+      counters: expect.objectContaining({
+        research: { callCount: 4 },
+        uiOperations: { attempts: MAX_UI_OPERATIONS_PER_TURN + 1 },
+        ir: { calls: 3, chars: 40 },
+      }),
+    }),
+  ]);
   expect(mocks.tool).toHaveBeenCalledExactlyOnceWith(
     "list_chapters",
     "pending",

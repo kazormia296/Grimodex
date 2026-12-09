@@ -46,7 +46,10 @@ import type {
   AgentRunApprovalPort,
   AgentRunLedgerEntry,
 } from "./agentRunRecorderPort.js";
-import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
+import {
+  buildAdoptedBatchCheckpoint,
+  markAdoptedCheckpointAwaiting,
+} from "./agentRunResumeAdopted.js";
 import { readBatchResumeCandidate } from "./agentRunResumeBatchCandidate.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
@@ -1720,7 +1723,8 @@ describe("AgentRun recorder against the real Native addon", () => {
     ).resolves.toBe("recorded");
     const after = await readState();
     expect(after).toMatchObject({
-      checkpointStep: 3,
+      // ACK が採用した checkpoint を step + 1 で永続化し、応答の記録がさらに +1 する。
+      checkpointStep: 4,
       checkpoint: { conversation: [{ executionId, text: "再開した応答" }] },
     });
     expect(after.checkpoint).not.toHaveProperty("injection");
@@ -1950,7 +1954,7 @@ describe("AgentRun recorder against the real Native addon", () => {
         { ...resumeTurn, ...claim },
         "fingerprint",
         {
-          value: adopted,
+          value: markAdoptedCheckpointAwaiting(adopted, before.version + 1),
           step: before.checkpointStep,
         },
         claimAt,
@@ -1979,7 +1983,7 @@ describe("AgentRun recorder against the real Native addon", () => {
       await expect(recorder.acknowledgeResume(resumeTurn, true)).resolves.toBe(
         true,
       );
-      let step = before.checkpointStep;
+      let step = before.checkpointStep + 1;
       for (const [toolUseId, content] of [
         ["read", "新しい本文"],
         ["search", "検索結果"],
@@ -2000,7 +2004,11 @@ describe("AgentRun recorder against the real Native addon", () => {
       expect(after).toMatchObject({
         checkpointStep: step + 1,
         checkpoint: {
-          injection: { items: [], unrecorded: true },
+          injection: {
+            items: [],
+            unrecorded: false,
+            awaiting: before.version + 1,
+          },
           phase: "awaiting_response",
           counters,
         },
@@ -2026,7 +2034,7 @@ describe("AgentRun recorder against the real Native addon", () => {
       expect(savedLedger).toEqual(ledger);
       expect(judgeBatchResumeRecords(after.checkpoint, savedLedger!)).toEqual({
         ok: false,
-        reason: "injection_unrecorded",
+        reason: "injection_awaiting",
       });
 
       // 続きの応答も同じ回に記録でき、その後の中断は読み直しで止まる。
@@ -2051,7 +2059,7 @@ describe("AgentRun recorder against the real Native addon", () => {
       ).toEqual([]);
       await expect(readCandidate()).resolves.toEqual({
         kind: "stop",
-        reason: "records_incomplete",
+        reason: "injection_awaiting",
         markHidden: false,
       });
     },

@@ -394,6 +394,62 @@ describe("agent_run_notify route", () => {
     }
   });
 
+  it("ACK は開始・終了通知の 5 秒を超えても checkpoint の保存を待つ", async () => {
+    vi.useFakeTimers();
+    const { lifecycle, recorder, getContext, profile } = fixture();
+    const work = deferred<boolean>();
+    const acknowledgeResume = vi.fn(() => work.promise);
+    const settled = vi.fn();
+    const result = notifyAgentRun(
+      { ...scope, event: "resume_ack" },
+      {
+        ...lifecycle,
+        deadlineMs: undefined,
+        recorder: { ...recorder, acknowledgeResume },
+      },
+      getContext,
+      profile,
+    ).then(settled);
+    try {
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(acknowledgeResume).toHaveBeenCalledTimes(1);
+      expect(settled).not.toHaveBeenCalled();
+    } finally {
+      work.resolve(true);
+      await result;
+    }
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ status: "recorded" });
+  });
+
+  it("ACK の返事は画面が諦める 10 秒より前の 8 秒で打ち切る", async () => {
+    vi.useFakeTimers();
+    const { lifecycle, recorder, getContext, profile } = fixture();
+    const work = deferred<boolean>();
+    const acknowledgeResume = vi.fn(() => work.promise);
+    const settled = vi.fn();
+    const result = notifyAgentRun(
+      { ...scope, event: "resume_ack" },
+      {
+        ...lifecycle,
+        deadlineMs: undefined,
+        recorder: { ...recorder, acknowledgeResume },
+      },
+      getContext,
+      profile,
+    ).then(settled);
+    try {
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2);
+      await result;
+      expect(settled).toHaveBeenCalledExactlyOnceWith({
+        status: "unrecorded",
+      });
+    } finally {
+      work.resolve(true);
+    }
+  });
+
   it("never starts a run when a binding arrives after the deadline", async () => {
     vi.useFakeTimers();
     const { notify, lifecycle, recorder } = fixture();
