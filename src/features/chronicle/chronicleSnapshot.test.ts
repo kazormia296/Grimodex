@@ -572,7 +572,7 @@ const CAL_MONTHS: ChronicleCalendar = {
   weekdayNames: ["日", "月", "火", "水", "木", "金", "土"],
 };
 
-it("K4a: month and year spans overlap the anchor, and a linked later event counts as current", () => {
+it("K4a: overlapping spans count and a linked later event still contributes its character", () => {
   const anchor = stamped("a0", 10);
   const events = [
     mkEvent({
@@ -595,6 +595,12 @@ it("K4a: month and year spans overlap the anchor, and a linked later event count
     }),
     mkEvent({ id: "later", startTime: 61 }),
     mkEvent({ id: "undated" }),
+    mkEvent({
+      id: "earlier",
+      startTime: 9,
+      primaryCodexId: "l",
+      locationCodexId: "old-place",
+    }),
   ];
   const args = input({
     anchor,
@@ -603,7 +609,10 @@ it("K4a: month and year spans overlap the anchor, and a linked later event count
     sceneId: "s",
     sceneEvents: [{ sceneId: "s", eventId: "linked" }],
     characterIds: ["l"],
-    codexNames: new Map([["place", "城"]]),
+    codexNames: new Map([
+      ["place", "城"],
+      ["old-place", "村"],
+    ]),
     relations: [
       { causeId: "linked", effectId: "later" },
       { causeId: "month", effectId: "linked" },
@@ -612,20 +621,18 @@ it("K4a: month and year spans overlap the anchor, and a linked later event count
   });
   const snapshot = deriveChronicleSnapshot(args);
   expect(snapshot.recentEvents.map((e) => e.eventId)).toEqual([
+    "earlier",
     "year",
     "month",
   ]);
-  expect(snapshot.offpage.map((e) => e.eventId)).toEqual(["year", "month"]);
-  expect(snapshot.characters[0].location).toBe("城");
-  expect(pickSnapshotCharacters(args)).toEqual(["l", "y", "m"]);
-  expect(snapshot.unresolvedCausal).toEqual([
-    {
-      causeTitle: "linked",
-      effectTitle: "later",
-      causePrecision: "exact",
-      effectPrecision: "exact",
-    },
+  expect(snapshot.offpage.map((e) => e.eventId)).toEqual([
+    "earlier",
+    "year",
+    "month",
   ]);
+  expect(snapshot.characters[0].location).toBe("村");
+  expect(pickSnapshotCharacters(args)).toEqual(["l", "y", "m"]);
+  expect(snapshot.unresolvedCausal).toEqual([]);
 });
 
 describe("deriveChronicleSnapshot — formattedDate", () => {
