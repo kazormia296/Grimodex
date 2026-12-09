@@ -77,6 +77,7 @@ type RunBackend = Required<
 type InterruptedReadBackend = Pick<
   NapiBackendLike,
   | "agentRunGetRunView"
+  | "agentRunGetPendingApproval"
   | "agentRunReadResumeState"
   | "agentRunReadTurnPersistence"
   | "agentRunReadFinalizingOrigin"
@@ -107,7 +108,10 @@ interface InterruptedRunScope {
   enqueueClose<T>(runId: string, work: () => Promise<T>): Promise<T>;
   enqueueResume<T>(runId: string, work: () => Promise<T>): Promise<T>;
   claim(input: ResumeClaim, gate: ResumeGate): Promise<unknown>;
-  markHidden(runId: string, status: "interrupted" | "running"): Promise<void>;
+  markHidden(
+    runId: string,
+    status: "interrupted" | "running" | "waiting_approval",
+  ): Promise<void>;
   interruptClaim(
     input: ResumeAdoption,
     sameWorkspace: () => boolean,
@@ -1454,7 +1458,7 @@ export function createAgentRunRecorder({
             !run.interruptRequested &&
             !run.dirty &&
             run.pendingTransitions === 0 &&
-            run.state.status === "running" &&
+            isResumeAckStatus(run.state.status) &&
             run.state.runId === input.runId &&
             run.state.version === input.expectedVersion + 1 &&
             op.startFingerprint === fingerprint

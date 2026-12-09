@@ -58,6 +58,7 @@ export async function assembleBatchResume(
       kind: "ok";
       batch: AgentRunResumeBatch;
       hasReissueCard: boolean;
+      reissueCardToolCallId: string | null;
       strippedToolCallIds: readonly string[];
     }
   | ReturnType<typeof stop>
@@ -206,5 +207,11 @@ export async function assembleBatchResume(
     maxBytes,
   });
   if (folded.kind === "stop") return stop(folded.reason);
-  return { ...folded, strippedToolCallIds };
+  // fold は最後の未完了 batch だけのカードを見る。履歴を含む plan でも一意か確かめる。
+  const reissues = actions.filter(({ action }) => action === "reissue_card");
+  const reissueCardToolCallId =
+    folded.hasReissueCard && reissues.length === 1
+      ? reissues[0].toolCallId
+      : null;
+  return { ...folded, reissueCardToolCallId, strippedToolCallIds };
 }
