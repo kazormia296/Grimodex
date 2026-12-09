@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, notInArray } from "drizzle-orm";
 import { db } from "@/db/client";
 import { proseStaging } from "@/db/schema";
 import { invoke } from "@/lib/tauri";
@@ -151,6 +151,7 @@ export async function agentDiscardProseStage(
 /** Load the latest proposed staging row for a scene (MCP / deferred review). */
 export async function loadLatestProposedProse(
   sceneId: string,
+  excludeIds?: readonly string[],
 ): Promise<PendingProseProposal | null> {
   const projectId = getCurrentProjectId();
   const rows = await db
@@ -161,6 +162,9 @@ export async function loadLatestProposedProse(
         eq(proseStaging.projectId, projectId),
         eq(proseStaging.sceneId, sceneId),
         eq(proseStaging.status, "proposed"),
+        excludeIds?.length
+          ? notInArray(proseStaging.id, [...excludeIds])
+          : undefined,
       ),
     )
     .orderBy(desc(proseStaging.createdAt))

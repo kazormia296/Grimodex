@@ -173,6 +173,7 @@ export async function seedProjectSettingsFromDefaults(
   const defaults =
     (await globalSettingsRepository.read()).projectDefaults ?? {};
   for (const [key, value] of Object.entries(defaults)) {
+    if (key.startsWith(api.DEFERRED_PROSE_KEY_PREFIX)) continue;
     const existing = await api.getProjectSetting(projectId, key);
     if (existing === null) {
       await api.setProjectSetting(projectId, key, value);
