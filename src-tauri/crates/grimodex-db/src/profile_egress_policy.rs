@@ -63,11 +63,11 @@ const fn read_open(name: &'static str) -> ProfileEgressTable {
     }
 }
 
-/// The D2a table ledger: 43 `closed` and 58 `read-open` tables, enumerated by
+/// The D2a table ledger: 45 `closed` and 58 `read-open` tables, enumerated by
 /// name (never by prefix).  FTS shadow tables carry the class of their
 /// content table because they hold the same plaintext.
 pub const PROFILE_EGRESS_TABLES: &[ProfileEgressTable] = &[
-    // closed (43)
+    // closed (45)
     closed("agent_run_interactions"),
     closed("agent_runs"),
     closed("chronicle_date_migration_events"),
@@ -89,6 +89,8 @@ pub const PROFILE_EGRESS_TABLES: &[ProfileEgressTable] = &[
     closed("narrative_proposal_revisions"),
     closed("narrative_proposal_sets"),
     closed("narrative_proposals"),
+    closed(grimodex_core::workspace_schema::STRUCTURE_HEALTH_CHANGES),
+    closed(grimodex_core::workspace_schema::STRUCTURE_HEALTH_FINDINGS),
     closed("nir1_chat_input_captures"),
     closed("nir1_chat_input_submission_keys"),
     closed("nir1_generation_attempts"),
@@ -294,13 +296,14 @@ mod tests {
             .map(|table| table.name)
             .collect::<BTreeSet<_>>();
         assert_eq!(all.len(), PROFILE_EGRESS_TABLES.len(), "duplicate table");
-        assert_eq!(PROFILE_EGRESS_TABLES.len(), 101);
+        assert_eq!(PROFILE_EGRESS_TABLES.len(), 103);
         // K3/2 "表の台帳" plus the six closed MP-7 tables (32), plus the five
         // closed ERM tables (SCHEMA 48 / DR-M3-39; typed readers/writers only,
         // author-approved new storage), plus the CED/1 migration ledger and the
         // two closed AgentRun tables (DR-A3-1), and the three SessionTasks
         // tables (schema 52): 43 + 58 = 101.
-        assert_eq!(names_of(ProfileEgressTableClass::Closed).len(), 43);
+        // v54 で構造の健全性の 2 表を closed に追加する。
+        assert_eq!(names_of(ProfileEgressTableClass::Closed).len(), 45);
         assert_eq!(names_of(ProfileEgressTableClass::ReadOpen).len(), 58);
         for table in PROFILE_EGRESS_TABLES {
             assert_eq!(table.name, table.name.to_ascii_lowercase());
@@ -337,6 +340,8 @@ mod tests {
             "narrative_proposal_revisions",
             "narrative_proposal_sets",
             "narrative_proposals",
+            "narrative_structure_health_changes",
+            "narrative_structure_health_findings",
             "nir1_chat_input_captures",
             "nir1_chat_input_submission_keys",
             "nir1_generation_attempts",
@@ -471,7 +476,7 @@ mod tests {
     fn status_policy_is_version_three_with_three_separate_sets() {
         let policy = sql_policy_for_status();
         assert_eq!(policy.version, 3);
-        assert_eq!(policy.closed_tables.len(), 43);
+        assert_eq!(policy.closed_tables.len(), 45);
         assert_eq!(policy.read_open_tables.len(), 58);
         assert_eq!(policy.read_open_columns.len(), 2);
         let closed = policy.closed_tables.iter().collect::<BTreeSet<_>>();

@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 53,
+  "schemaVersion": 54,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -11769,6 +11769,173 @@
       "uniqueConstraints": [],
       "createSql": "CREATE TABLE narrative_semantic_index_metadata ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, index_key TEXT NOT NULL CHECK(length(index_key) > 0), generation INTEGER NOT NULL CHECK(generation >= 0), built_at TEXT NOT NULL, source_digest TEXT NOT NULL CHECK(length(source_digest) > 0), dependency_set_digest TEXT NOT NULL CHECK(length(dependency_set_digest) > 0), dirty_cache_flag INTEGER NOT NULL CHECK(dirty_cache_flag IN (0, 1)), producer_id TEXT, producer_version TEXT, PRIMARY KEY(project_id, index_key) )"
     },
+    "narrative_structure_health_changes": {
+      "kind": "table",
+      "columns": {
+        "change_kind": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "changed_at_ms": {
+          "ordinal": 4,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "finding_id": {
+          "ordinal": 1,
+          "declaredType": "BLOB",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "project_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "version": {
+          "ordinal": 2,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 3
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "narrative_structure_health_findings",
+          "from": "project_id",
+          "to": "project_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        },
+        {
+          "id": 0,
+          "sequence": 1,
+          "table": "narrative_structure_health_findings",
+          "from": "finding_id",
+          "to": "finding_id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE narrative_structure_health_changes ( project_id TEXT NOT NULL, finding_id BLOB NOT NULL CHECK(typeof(finding_id) = 'blob' AND length(finding_id) = 32), version INTEGER NOT NULL CHECK(typeof(version) = 'integer' AND version > 0), change_kind TEXT NOT NULL CHECK(change_kind IN ('opened', 'changed', 'resolved', 'recurred')), changed_at_ms INTEGER NOT NULL CHECK(typeof(changed_at_ms) = 'integer'), PRIMARY KEY (project_id, finding_id, version), FOREIGN KEY (project_id, finding_id) REFERENCES narrative_structure_health_findings(project_id, finding_id) ON DELETE CASCADE )"
+    },
+    "narrative_structure_health_findings": {
+      "kind": "table",
+      "columns": {
+        "basis_digest": {
+          "ordinal": 7,
+          "declaredType": "BLOB",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "disposition": {
+          "ordinal": 10,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "finding_id": {
+          "ordinal": 1,
+          "declaredType": "BLOB",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 2
+        },
+        "kind": {
+          "ordinal": 2,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "other_rule_id": {
+          "ordinal": 5,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "project_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        },
+        "snoozed_until_ms": {
+          "ordinal": 11,
+          "declaredType": "INTEGER",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "state": {
+          "ordinal": 8,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "subject_id": {
+          "ordinal": 4,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "subject_kind": {
+          "ordinal": 3,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        },
+        "surface_digest": {
+          "ordinal": 6,
+          "declaredType": "BLOB",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
+        "version": {
+          "ordinal": 9,
+          "declaredType": "INTEGER",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 0
+        }
+      },
+      "foreignKeys": [
+        {
+          "id": 0,
+          "sequence": 0,
+          "table": "projects",
+          "from": "project_id",
+          "to": "id",
+          "onUpdate": "NO ACTION",
+          "onDelete": "CASCADE",
+          "match": "NONE"
+        }
+      ],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE narrative_structure_health_findings ( project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, finding_id BLOB NOT NULL CHECK(typeof(finding_id) = 'blob' AND length(finding_id) = 32), kind TEXT NOT NULL, subject_kind TEXT NOT NULL, subject_id TEXT, other_rule_id TEXT, surface_digest BLOB CHECK(surface_digest IS NULL OR (typeof(surface_digest) = 'blob' AND length(surface_digest) = 32)), basis_digest BLOB NOT NULL CHECK(typeof(basis_digest) = 'blob' AND length(basis_digest) = 32), state TEXT NOT NULL CHECK(state IN ('active', 'resolved')), version INTEGER NOT NULL CHECK(typeof(version) = 'integer' AND version > 0), disposition TEXT CHECK(disposition IN ('snoozed', 'confirmed', 'dismissed')), snoozed_until_ms INTEGER CHECK(snoozed_until_ms IS NULL OR typeof(snoozed_until_ms) = 'integer'), PRIMARY KEY (project_id, finding_id), CHECK ( (kind IN ('entry-unmentioned-without-evidence', 'generic-surface') AND subject_kind = 'entry' AND subject_id IS NOT NULL AND other_rule_id IS NULL AND surface_digest IS NULL) OR (kind = 'ambiguous-identity' AND subject_kind = 'entry-surface' AND subject_id IS NULL AND other_rule_id IS NULL AND surface_digest IS NOT NULL) OR (kind = 'unsupported-relation' AND subject_kind = 'relation' AND subject_id IS NOT NULL AND other_rule_id IS NULL AND surface_digest IS NULL) OR (kind = 'correction-conflict' AND subject_kind = 'correction-rule-pair' AND subject_id IS NOT NULL AND other_rule_id IS NOT NULL AND subject_id < other_rule_id AND surface_digest IS NULL) ), CHECK ((disposition IS 'snoozed') = (snoozed_until_ms IS NOT NULL)), CHECK (state = 'active' OR disposition IS NULL) )"
+    },
     "narrative_temporal_constraints": {
       "kind": "table",
       "columns": {
@@ -18565,6 +18732,26 @@
       ],
       "createSql": "CREATE INDEX idx_narrative_stage_receipts_owner ON narrative_extraction_stage_receipts(project_id, run_id, task_id, attempt_id)"
     },
+    "idx_narrative_structure_health_findings_state": {
+      "table": "narrative_structure_health_findings",
+      "unique": false,
+      "partial": false,
+      "columns": [
+        {
+          "ordinal": 0,
+          "column": "project_id"
+        },
+        {
+          "ordinal": 1,
+          "column": "state"
+        },
+        {
+          "ordinal": 2,
+          "column": "finding_id"
+        }
+      ],
+      "createSql": "CREATE INDEX idx_narrative_structure_health_findings_state ON narrative_structure_health_findings(project_id, state, finding_id)"
+    },
     "idx_narrative_tasks_run_kind_status": {
       "table": "narrative_extraction_tasks",
       "unique": false,
@@ -20240,6 +20427,12 @@
     "grimodex_clock_narrative_semantic_index_metadata_ad": "CREATE TRIGGER \"grimodex_clock_narrative_semantic_index_metadata_ad\" AFTER DELETE ON \"narrative_semantic_index_metadata\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_semantic_index_metadata_ai": "CREATE TRIGGER \"grimodex_clock_narrative_semantic_index_metadata_ai\" AFTER INSERT ON \"narrative_semantic_index_metadata\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_semantic_index_metadata_au": "CREATE TRIGGER \"grimodex_clock_narrative_semantic_index_metadata_au\" AFTER UPDATE ON \"narrative_semantic_index_metadata\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_changes_ad": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_changes_ad\" AFTER DELETE ON \"narrative_structure_health_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_changes_ai": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_changes_ai\" AFTER INSERT ON \"narrative_structure_health_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_changes_au": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_changes_au\" AFTER UPDATE ON \"narrative_structure_health_changes\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_findings_ad": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_findings_ad\" AFTER DELETE ON \"narrative_structure_health_findings\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_findings_ai": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_findings_ai\" AFTER INSERT ON \"narrative_structure_health_findings\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_narrative_structure_health_findings_au": "CREATE TRIGGER \"grimodex_clock_narrative_structure_health_findings_au\" AFTER UPDATE ON \"narrative_structure_health_findings\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_temporal_constraints_ad": "CREATE TRIGGER \"grimodex_clock_narrative_temporal_constraints_ad\" AFTER DELETE ON \"narrative_temporal_constraints\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_temporal_constraints_ai": "CREATE TRIGGER \"grimodex_clock_narrative_temporal_constraints_ai\" AFTER INSERT ON \"narrative_temporal_constraints\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_narrative_temporal_constraints_au": "CREATE TRIGGER \"grimodex_clock_narrative_temporal_constraints_au\" AFTER UPDATE ON \"narrative_temporal_constraints\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
