@@ -262,6 +262,9 @@ fn next_version(version: i64) -> Result<i64> {
 }
 
 /// Returns the scoped finding ID, including when resolving an absent finding.
+/// Detectors must record `Resolved` at deletion, in the same transaction or a
+/// gap-free ordered change stream. Pruning cannot record an intervening deletion.
+///
 /// After cleanup, callers must supply a creation time above the deleted version
 /// to prevent stale decisions from matching a newly created finding.
 pub fn record_health_change_in_tx(
@@ -357,6 +360,7 @@ pub fn record_health_change_in_tx(
 }
 
 /// Removes findings whose stored object IDs have left the project, using FK cascades.
+/// This only sees currently missing subjects. Detectors must record deletions as `Resolved`.
 pub fn prune_missing_health_subjects_in_tx(conn: &Connection, project_id: &str) -> Result<usize> {
     require_transaction(conn)?;
     if !conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))? {
@@ -417,12 +421,22 @@ pub fn apply_health_decision_in_tx(
         return Ok(DecisionOutcome::Unchanged);
     }
     let version = next_version(expected_version)?;
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE narrative_structure_health_findings
             SET disposition = ?3, snoozed_until_ms = ?4, version = ?5
-          WHERE project_id = ?1 AND finding_id = ?2",
-        params![project_id, finding_id, desired.0, desired.1, version],
+          WHERE project_id = ?1 AND finding_id = ?2 AND version = ?6 AND state = 'active'",
+        params![
+            project_id,
+            finding_id,
+            desired.0,
+            desired.1,
+            version,
+            expected_version
+        ],
     )?;
+    if updated != 1 {
+        return Ok(DecisionOutcome::Stale);
+    }
     Ok(DecisionOutcome::Applied { version })
 }
 

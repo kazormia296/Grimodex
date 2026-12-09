@@ -1,5 +1,17 @@
 use super::*;
-use crate::{read_db_clock, test_support::current_schema_memory, Database};
+use crate::{
+    agent_writes::RendererCanonicalWriteContext,
+    identity_correction::{
+        create_rule_revision, retire_rule_revision, supersede_rule_revision,
+        RetireRuleRevisionPayload, RuleRevisionFields, RuleRevisionPayload,
+        RuleRevisionWriteContext,
+    },
+    narrative_extraction::change_feed::NarrativeChangeOrigin,
+    read_db_clock,
+    test_support::current_schema_memory,
+    write_clock::rotate_db_lineage,
+    Database,
+};
 use anyhow::Result;
 
 const PROJECT: &str = "project-zuno";
@@ -31,21 +43,73 @@ fn fixture() -> Result<Database> {
              VALUES ('relation-voru', ?1, ?2, 'entry-jiku')",
             params![PROJECT, ENTRY],
         )?;
-        conn.execute(
-            "INSERT INTO identity_correction_rule_revisions
-                (id, project_id, rule_id, revision_no, state, kind, scope_kind, surface_text,
-                 entry_id, provenance_kind, actor_id, created_at, request_id)
-             VALUES ('revision-kivi', ?1, 'rule-kivi', 1, 'active', 'must-link-surface', 'any',
-                     'Kivuna', ?3, 'manual', 'actor-dofu', '2000-01-01', 'request-kivi'),
-                    ('revision-zati', ?1, 'rule-zati', 1, 'active', 'must-link-surface', 'any',
-                     'Zatimu', ?3, 'manual', 'actor-dofu', '2000-01-01', 'request-zati'),
-                    ('revision-firi', ?2, 'rule-firi', 1, 'active', 'must-link-surface', 'any',
-                     'Firinu', 'entry-fexo', 'manual', 'actor-dofu', '2000-01-01', 'request-firi')",
-            params![PROJECT, OTHER_PROJECT, ENTRY],
-        )?;
         Ok(())
     })?;
     Ok(db)
+}
+
+fn rule_authority(request_id: &str) -> RendererCanonicalWriteContext {
+    RendererCanonicalWriteContext {
+        request_id: request_id.into(),
+        event_uid: format!("event-{request_id}"),
+        authority_session_id: None,
+        origin: NarrativeChangeOrigin::Human,
+        authority_route: "human-direct".into(),
+        caller: "human-ui".into(),
+        controls: [
+            "runtime-policy",
+            "actor-context",
+            "typed-writer",
+            "occ",
+            "change-event",
+            "change-feed",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+        provenance: None,
+        writes_authority_protected_field: false,
+        original_transaction_id: None,
+        undo_journal_id: None,
+        context_mode: None,
+        icon: None,
+        children_budget: None,
+        notes: None,
+        canonical_payload: None,
+    }
+}
+
+fn surface_rule(project_id: &str, entry_id: &str, surface: &str) -> RuleRevisionPayload {
+    RuleRevisionPayload {
+        project_id: project_id.into(),
+        fields: RuleRevisionFields {
+            kind: "must-link-surface".into(),
+            scope_kind: "any".into(),
+            scope_scene_id: None,
+            surface_text: Some(surface.into()),
+            entry_id: Some(entry_id.into()),
+            other_entry_id: None,
+            canonical_name: None,
+            keep_previous_as_alias: None,
+            reason: None,
+        },
+        context: RuleRevisionWriteContext {
+            session_id: "health-test-session".into(),
+        },
+    }
+}
+
+fn create_surface_rule(
+    db: &Database,
+    project_id: &str,
+    entry_id: &str,
+    surface: &str,
+) -> Result<serde_json::Value> {
+    create_rule_revision(
+        db,
+        surface_rule(project_id, entry_id, surface),
+        rule_authority(&format!("create-{surface}")),
+    )
 }
 
 fn generic() -> HealthSubject<'static> {
@@ -70,7 +134,16 @@ fn counters(conn: &Connection) -> Result<(u64, i64)> {
 
 #[test]
 fn finding_identity_uses_kind_project_and_canonical_subject() -> Result<()> {
-    fixture()?.with_conn(|conn| {
+    let db = fixture()?;
+    let kivi = create_surface_rule(&db, PROJECT, ENTRY, "Kivuna")?;
+    let zati = create_surface_rule(&db, PROJECT, ENTRY, "Zatimu")?;
+    let mut rules = [
+        kivi["rule_id"].as_str().expect("rule ID"),
+        zati["rule_id"].as_str().expect("rule ID"),
+    ];
+    rules.sort_unstable();
+    let [first_rule, second_rule] = rules;
+    db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         let cases = [
             (
@@ -96,11 +169,11 @@ fn finding_identity_uses_kind_project_and_canonical_subject() -> Result<()> {
                 None,
             ),
             (
-                HealthSubject::CorrectionConflict("rule-zati", "rule-kivi"),
+                HealthSubject::CorrectionConflict(second_rule, first_rule),
                 "correction-conflict",
                 "correction-rule-pair",
-                Some("rule-kivi"),
-                Some("rule-zati"),
+                Some(first_rule),
+                Some(second_rule),
             ),
         ];
         let mut ids = Vec::new();
@@ -140,7 +213,7 @@ fn finding_identity_uses_kind_project_and_canonical_subject() -> Result<()> {
             record_health_change_in_tx(
                 &tx,
                 PROJECT,
-                HealthSubject::CorrectionConflict("rule-kivi", "rule-zati"),
+                HealthSubject::CorrectionConflict(first_rule, second_rule),
                 present(A),
                 10,
             )?,
@@ -173,7 +246,12 @@ fn finding_identity_uses_kind_project_and_canonical_subject() -> Result<()> {
 
 #[test]
 fn invalid_subjects_and_resolving_an_absent_finding_are_write_free() -> Result<()> {
-    fixture()?.with_conn(|conn| {
+    let db = fixture()?;
+    let kivi = create_surface_rule(&db, PROJECT, ENTRY, "Kivuna")?;
+    let firi = create_surface_rule(&db, OTHER_PROJECT, "entry-fexo", "Firinu")?;
+    let kivi = kivi["rule_id"].as_str().expect("rule ID");
+    let firi = firi["rule_id"].as_str().expect("rule ID");
+    db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         let before = counters(&tx)?;
         for (project_id, subject) in [
@@ -186,10 +264,7 @@ fn invalid_subjects_and_resolving_an_absent_finding_are_write_free() -> Result<(
                 OTHER_PROJECT,
                 HealthSubject::UnsupportedRelation("relation-voru"),
             ),
-            (
-                PROJECT,
-                HealthSubject::CorrectionConflict("rule-kivi", "rule-firi"),
-            ),
+            (PROJECT, HealthSubject::CorrectionConflict(kivi, firi)),
         ] {
             assert!(matches!(
                 record_health_change_in_tx(&tx, project_id, subject, present(A), 100),
@@ -200,7 +275,7 @@ fn invalid_subjects_and_resolving_an_absent_finding_are_write_free() -> Result<(
             record_health_change_in_tx(
                 &tx,
                 PROJECT,
-                HealthSubject::CorrectionConflict("rule-kivi", "rule-kivi"),
+                HealthSubject::CorrectionConflict(kivi, kivi),
                 present(A),
                 100,
             ),
@@ -314,6 +389,22 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
             )?;
         }
         let latest = detail(&tx, &id, 130)?;
+        let stored_count: i64 = tx.query_row(
+            "SELECT count(*) FROM narrative_structure_health_changes
+              WHERE project_id = ?1 AND finding_id = ?2",
+            params![PROJECT, id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored_count, 8);
+        let mut stmt = tx.prepare(
+            "SELECT version FROM narrative_structure_health_changes
+              WHERE project_id = ?1 AND finding_id = ?2 ORDER BY version DESC",
+        )?;
+        let stored_versions = stmt
+            .query_map(params![PROJECT, id], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        assert_eq!(stored_versions, (109..=116).rev().collect::<Vec<_>>());
         assert_eq!(latest.finding.version, 116);
         assert_eq!(latest.finding.disposition, None);
         assert_eq!(
@@ -322,7 +413,7 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
                 .iter()
                 .map(|change| change.version)
                 .collect::<Vec<_>>(),
-            (109..=116).rev().collect::<Vec<_>>()
+            stored_versions
         );
         let before = counters(&tx)?;
         assert_eq!(
@@ -345,35 +436,85 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
 
 #[test]
 fn cleanup_cascades_history_and_keeps_surface_and_retired_rule_findings() -> Result<()> {
-    fixture()?.with_conn(|conn| {
+    let db = fixture()?;
+    let kivi = create_surface_rule(&db, PROJECT, ENTRY, "Kivuna")?;
+    let zati = create_surface_rule(&db, PROJECT, ENTRY, "Zatimu")?;
+    let kivi_rule = kivi["rule_id"].as_str().expect("rule ID");
+    let zati_rule = zati["rule_id"].as_str().expect("rule ID");
+    let pair = db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let pair = record_health_change_in_tx(
+            &tx,
+            PROJECT,
+            HealthSubject::CorrectionConflict(kivi_rule, zati_rule),
+            present(A),
+            100,
+        )?;
+        tx.commit()?;
+        Ok(pair)
+    })?;
+
+    let replacement = surface_rule(PROJECT, ENTRY, "Kivuni");
+    let context = replacement.context.clone();
+    let replaced = supersede_rule_revision(
+        &db,
+        kivi["id"].as_str().expect("revision ID"),
+        replacement,
+        rule_authority("replace-kivi"),
+    )?;
+    assert_eq!(replaced["rule_id"], kivi_rule);
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        assert_eq!(prune_missing_health_subjects_in_tx(&tx, PROJECT)?, 0);
+        assert_eq!(detail(&tx, &pair, 100)?.finding.state, "active");
+        tx.commit()?;
+        Ok(())
+    })?;
+    let retired = retire_rule_revision(
+        &db,
+        RetireRuleRevisionPayload {
+            project_id: PROJECT.into(),
+            previous_revision_id: replaced["id"].as_str().expect("revision ID").into(),
+            context,
+        },
+        rule_authority("retire-kivi"),
+    )?;
+    assert_eq!(retired["state"], "retired");
+
+    db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         let lineage = read_db_clock(&tx)?.lineage;
         let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
         let relation = record_health_change_in_tx(
-            &tx, PROJECT, HealthSubject::UnsupportedRelation("relation-voru"), present(A), 100,
+            &tx,
+            PROJECT,
+            HealthSubject::UnsupportedRelation("relation-voru"),
+            present(A),
+            100,
         )?;
         let surface = record_health_change_in_tx(
-            &tx, PROJECT, HealthSubject::AmbiguousIdentity("Zévumi"), present(A), 100,
-        )?;
-        let pair = record_health_change_in_tx(
-            &tx, PROJECT, HealthSubject::CorrectionConflict("rule-kivi", "rule-zati"), present(A), 100,
+            &tx,
+            PROJECT,
+            HealthSubject::AmbiguousIdentity("Zévumi"),
+            present(A),
+            100,
         )?;
         let before = counters(&tx)?;
         assert_eq!(prune_missing_health_subjects_in_tx(&tx, PROJECT)?, 0);
         assert_eq!(counters(&tx)?, before);
-        assert_eq!(apply_health_decision_in_tx(
-            &tx, PROJECT, &id, 100, &lineage, HealthDecision::Dismiss, 101,
-        )?, DecisionOutcome::Applied { version: 101 });
+        assert_eq!(
+            apply_health_decision_in_tx(
+                &tx,
+                PROJECT,
+                &id,
+                100,
+                &lineage,
+                HealthDecision::Dismiss,
+                101,
+            )?,
+            DecisionOutcome::Applied { version: 101 }
+        );
 
-        tx.execute(
-            "INSERT INTO identity_correction_rule_revisions
-                (id, project_id, rule_id, revision_no, supersedes_revision_id, state, kind,
-                 scope_kind, surface_text, entry_id, provenance_kind, actor_id, created_at, request_id)
-             VALUES ('revision-retired', ?1, 'rule-kivi', 2, 'revision-kivi', 'retired',
-                     'must-link-surface', 'any', 'Kivuna', ?2, 'manual', 'actor-dofu',
-                     '2000-01-02', 'request-retired')",
-            params![PROJECT, ENTRY],
-        )?;
         crate::agent_writes::delete_codex_entry_cascade(&tx, PROJECT, ENTRY, None, None)?;
         assert_eq!(prune_missing_health_subjects_in_tx(&tx, OTHER_PROJECT)?, 0);
         assert_eq!(prune_missing_health_subjects_in_tx(&tx, PROJECT)?, 2);
@@ -382,32 +523,114 @@ fn cleanup_cascades_history_and_keeps_surface_and_retired_rule_findings() -> Res
             let remaining: i64 = tx.query_row(
                 "SELECT count(*) FROM narrative_structure_health_changes
                   WHERE project_id = ?1 AND finding_id = ?2",
-                params![PROJECT, removed], |row| row.get(0),
+                params![PROJECT, removed],
+                |row| row.get(0),
             )?;
             assert_eq!(remaining, 0);
         }
         assert_eq!(detail(&tx, &pair, 200)?.finding.state, "active");
         assert_eq!(detail(&tx, &surface, 200)?.finding.state, "active");
 
-        tx.execute(
-            "DELETE FROM identity_correction_rule_revisions WHERE project_id = ?1 AND rule_id = 'rule-zati'",
-            [PROJECT],
-        )?;
+        // Simulate a missing rule. Retiring through the writer keeps all revisions.
+        assert_eq!(tx.execute(
+            "DELETE FROM identity_correction_rule_revisions WHERE project_id = ?1 AND rule_id = ?2",
+            params![PROJECT, zati_rule],
+        )?, 1);
         assert_eq!(prune_missing_health_subjects_in_tx(&tx, PROJECT)?, 1);
         assert!(read_health_finding(&tx, PROJECT, &pair, 200)?.is_none());
         insert_entry(&tx, PROJECT, ENTRY)?;
-        assert_eq!(record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 200)?, id);
+        assert_eq!(
+            record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 200)?,
+            id
+        );
         let reopened = detail(&tx, &id, 200)?;
         assert_eq!(reopened.finding.disposition, None);
         assert_eq!(reopened.finding.version, 200);
         assert_eq!(reopened.history.len(), 1);
         assert_eq!(reopened.history[0].change_kind, "opened");
-        assert_eq!(apply_health_decision_in_tx(
-            &tx, PROJECT, &id, 101, &lineage, HealthDecision::Confirm, 201,
-        )?, DecisionOutcome::Stale);
+        assert_eq!(
+            apply_health_decision_in_tx(
+                &tx,
+                PROJECT,
+                &id,
+                101,
+                &lineage,
+                HealthDecision::Confirm,
+                201,
+            )?,
+            DecisionOutcome::Stale
+        );
         tx.commit()?;
         Ok(())
     })
+}
+
+#[test]
+fn deleting_and_restoring_requires_recorded_resolution_to_clear_the_decision() -> Result<()> {
+    for record_resolution in [false, true] {
+        fixture()?.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let lineage = read_db_clock(&tx)?.lineage;
+            let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+            assert_eq!(
+                apply_health_decision_in_tx(
+                    &tx,
+                    PROJECT,
+                    &id,
+                    100,
+                    &lineage,
+                    HealthDecision::Confirm,
+                    101,
+                )?,
+                DecisionOutcome::Applied { version: 101 }
+            );
+            let original = detail(&tx, &id, 101)?;
+            tx.commit()?;
+
+            let tx = conn.unchecked_transaction()?;
+            crate::agent_writes::delete_codex_entry_cascade(&tx, PROJECT, ENTRY, None, None)?;
+            if record_resolution {
+                record_health_change_in_tx(&tx, PROJECT, generic(), HealthChange::Resolved, 102)?;
+            }
+            tx.commit()?;
+
+            let tx = conn.unchecked_transaction()?;
+            insert_entry(&tx, PROJECT, ENTRY)?;
+            let before = counters(&tx)?;
+            assert_eq!(
+                record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 103)?,
+                id
+            );
+            let restored = detail(&tx, &id, 103)?;
+            if record_resolution {
+                assert_eq!(restored.finding.state, "active");
+                assert_eq!(restored.finding.version, 103);
+                assert_eq!(restored.finding.disposition, None);
+                assert_eq!(restored.history[0].change_kind, "recurred");
+                assert_eq!(restored.history[1].change_kind, "resolved");
+                assert_eq!(
+                    apply_health_decision_in_tx(
+                        &tx,
+                        PROJECT,
+                        &id,
+                        101,
+                        &lineage,
+                        HealthDecision::Dismiss,
+                        104,
+                    )?,
+                    DecisionOutcome::Stale
+                );
+                assert_eq!(detail(&tx, &id, 104)?, restored);
+            } else {
+                // The detector must close the finding when deletion is committed.
+                assert_eq!(restored, original);
+                assert_eq!(counters(&tx)?, before);
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -416,9 +639,6 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
         let tx = conn.unchecked_transaction()?;
         let lineage = read_db_clock(&tx)?.lineage;
         let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
-        let decide = |version, decision, now| {
-            apply_health_decision_in_tx(&tx, PROJECT, &id, version, &lineage, decision, now)
-        };
         let before = counters(&tx)?;
         assert_eq!(
             apply_health_decision_in_tx(
@@ -444,6 +664,26 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
             )?,
             DecisionOutcome::Stale
         );
+        assert_eq!(counters(&tx)?, before);
+
+        let rotated = rotate_db_lineage(&tx)?;
+        assert_ne!(rotated, lineage);
+        let before = counters(&tx)?;
+        assert_eq!(
+            apply_health_decision_in_tx(
+                &tx,
+                PROJECT,
+                &id,
+                100,
+                &lineage,
+                HealthDecision::Confirm,
+                100,
+            )?,
+            DecisionOutcome::Stale
+        );
+        let decide = |version, decision, now| {
+            apply_health_decision_in_tx(&tx, PROJECT, &id, version, &rotated, decision, now)
+        };
         for until in [99, 100] {
             assert!(matches!(
                 decide(100, HealthDecision::Snooze(until), 100),
@@ -507,6 +747,102 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
         tx.commit()?;
         Ok(())
     })
+}
+
+#[test]
+fn ignored_decision_update_is_stale() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let lineage = read_db_clock(&tx)?.lineage;
+        let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+        let original = detail(&tx, &id, 100)?;
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER ignore_health_decision
+             BEFORE UPDATE OF disposition ON narrative_structure_health_findings
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )?;
+        assert_eq!(
+            apply_health_decision_in_tx(
+                &tx,
+                PROJECT,
+                &id,
+                100,
+                &lineage,
+                HealthDecision::Confirm,
+                101,
+            )?,
+            DecisionOutcome::Stale
+        );
+        assert_eq!(detail(&tx, &id, 101)?, original);
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn deferred_reader_cannot_overwrite_a_decision_committed_by_another_connection() -> Result<()> {
+    let workspace = crate::agent_runs_schema_tests::temp_workspace();
+    let path = workspace.join("health.db");
+    let run = || -> Result<()> {
+        let db = Database::new(&path)?;
+        db.migrate()?;
+        let id = db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute("INSERT INTO projects (id) VALUES (?1)", [PROJECT])?;
+            insert_entry(&tx, PROJECT, ENTRY)?;
+            let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+            tx.commit()?;
+            Ok(id)
+        })?;
+
+        let reader = Connection::open(&path)?;
+        let read_tx = reader.unchecked_transaction()?;
+        let lineage = read_db_clock(&read_tx)?.lineage;
+        let version = detail(&read_tx, &id, 100)?.finding.version;
+        db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            assert_eq!(
+                apply_health_decision_in_tx(
+                    &tx,
+                    PROJECT,
+                    &id,
+                    version,
+                    &lineage,
+                    HealthDecision::Confirm,
+                    101,
+                )?,
+                DecisionOutcome::Applied { version: 101 }
+            );
+            tx.commit()?;
+            Ok(())
+        })?;
+
+        assert!(matches!(
+            apply_health_decision_in_tx(
+                &read_tx,
+                PROJECT,
+                &id,
+                version,
+                &lineage,
+                HealthDecision::Dismiss,
+                102,
+            ),
+            Ok(DecisionOutcome::Stale)
+                | Err(HealthStorageError::Database(Some(
+                    rusqlite::ErrorCode::DatabaseBusy
+                )))
+        ));
+        read_tx.commit()?;
+        let current = detail(&reader, &id, 102)?.finding;
+        assert_eq!(current.version, 101);
+        assert_eq!(current.disposition.as_deref(), Some("confirmed"));
+        Ok(())
+    };
+    let result = run();
+    let cleanup = std::fs::remove_dir_all(workspace);
+    result?;
+    cleanup?;
+    Ok(())
 }
 
 #[test]
