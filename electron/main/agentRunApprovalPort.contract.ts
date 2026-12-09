@@ -355,6 +355,44 @@ export function describeAgentRunApprovalPortContract(
       });
     });
 
+    it.each([
+      ["committed", undefined, "awaiting_approval"],
+      ["committed", undefined, "issued"],
+      ["committed", undefined, "consumed"],
+      ["failed", "awaiting_approval", "issued"],
+    ] as const)(
+      "rejects capability advancement on a %s call (prior update %s, next %s)",
+      async (executionState, capabilityState, nextCapabilityState) => {
+        const h = makeHarness();
+        const runId = "settled-call";
+        const entry = ledgerEntry({
+          executionId: "e",
+          toolCallId: "call",
+          toolName: "tool",
+          argsDigest: "d",
+        });
+        h.createRunningRun(runId);
+        await h.port.appendToolCalls(runId, [entry]);
+        await h.port.updateToolCall(runId, entry, {
+          ...(capabilityState === undefined ? {} : { capabilityState }),
+          executionState,
+        });
+        const before = structuredClone(h.readToolCall(runId, entry));
+        expect(before).toMatchObject({
+          executionState,
+          capabilityState: capabilityState ?? "not_issued",
+        });
+        await expectCode(
+          h.port.updateToolCall(runId, entry, {
+            capabilityState: nextCapabilityState,
+            mainOwnedProvenanceId: "new-provenance",
+          }),
+          "AGENT_RUN_TOOL_CALL_TRANSITION_INVALID",
+        );
+        expect(h.readToolCall(runId, entry)).toEqual(before);
+      },
+    );
+
     it("validates batched ledger keys and blocks appends during a pending approval", async () => {
       const h = makeHarness();
       h.createRunningRun("batch");
