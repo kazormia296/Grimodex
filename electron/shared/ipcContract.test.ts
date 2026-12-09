@@ -5392,6 +5392,105 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     expect(calls).toHaveLength(1);
   });
 
+  describe("agent_revert_prose_stage", () => {
+    const command = "agent_revert_prose_stage";
+    const body = {
+      sceneId: "s1",
+      projectId: "p1",
+      requestId: "revert-request-1",
+      sessionId: "scene-session-1",
+      eventUid: "revert-event-1",
+      origin: "human",
+      includeSidecars: true,
+      updatedAt: "2026-07-28T00:00:00.000Z",
+      baseVersion: 1,
+      contentJson: '{"type":"doc"}',
+      charCount: 0,
+      docContentSize: 0,
+      unplacedBeatsDoc: "[]",
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      authorshipSpans: [],
+      foreshadowSetups: [],
+      foreshadowPayoffs: [],
+      foreshadowBaseVersions: {},
+      annotationAnchors: [],
+      beatMentions: [],
+      beatPovOverrides: [],
+      timelapseDocStepCoverage: {
+        eventUid: "undo-doc-step-1",
+        sessionId: "scene-session-1",
+        contentDigest: `sha256:${"a".repeat(64)}`,
+      },
+    };
+    const payload = { stagingId: "stage-1", body };
+
+    it("passes the validated bundle and parses the Native result", async () => {
+      const result = { contentVersion: 2, dbTransactionCount: 1 };
+      const agentRevertProseStage = vi.fn(async () => JSON.stringify(result));
+      const backend = { ...fakeBackend().backend, agentRevertProseStage };
+      await expect(
+        dispatchInvoke(command, { payload }, { backend, shell: noShell }),
+      ).resolves.toEqual({ ok: true, value: result });
+      expect(agentRevertProseStage).toHaveBeenCalledExactlyOnceWith(payload);
+    });
+
+    it.each([
+      ["stagingId", { payload: { ...payload, stagingId: "" } }],
+      ["stagingId", { payload: { ...payload, stagingId: " \t" } }],
+      [
+        "origin",
+        { payload: { ...payload, body: { ...body, origin: "ai-apply" } } },
+      ],
+      [
+        "baseVersion",
+        { payload: { ...payload, body: { ...body, baseVersion: undefined } } },
+      ],
+      ["authoritySessionId", { payload, authoritySessionId: "renderer" }],
+      [
+        "authoritySessionId",
+        { payload: { ...payload, authoritySessionId: "renderer" } },
+      ],
+      [
+        "authoritySessionId",
+        {
+          payload: {
+            ...payload,
+            body: { ...body, authoritySessionId: "renderer" },
+          },
+        },
+      ],
+    ])("rejects invalid %s before Native", async (key, args) => {
+      const agentRevertProseStage = vi.fn();
+      const backend = { ...fakeBackend().backend, agentRevertProseStage };
+      await expect(
+        dispatchInvoke(command, args, { backend, shell: noShell }),
+      ).resolves.toMatchObject({
+        ok: false,
+        error: expect.stringContaining(key),
+      });
+      expect(agentRevertProseStage).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { backend: null, detail: command },
+      {
+        backend: fakeBackend().backend,
+        detail: "native method agentRevertProseStage",
+      },
+    ])(
+      "reports backend unavailable for $detail",
+      async ({ backend, detail }) => {
+        await expect(
+          dispatchInvoke(command, { payload }, { backend, shell: noShell }),
+        ).resolves.toMatchObject({
+          ok: false,
+          error: `${IPC_BACKEND_UNAVAILABLE_MARKER} ${detail}`,
+        });
+      },
+    );
+  });
+
   describe("agent_apply_prose_stage", () => {
     const command = "agent_apply_prose_stage";
     const body = {
@@ -5446,6 +5545,15 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       );
       expect(env).toEqual({ ok: true, value: result });
       expect(agentApplyProseStage).toHaveBeenCalledExactlyOnceWith(payload);
+
+      // 作者の「反映」は、作者の保存と同じ human の出どころで通る。
+      const manual = { ...payload, body: { ...body, origin: "human" } };
+      await dispatchInvoke(
+        command,
+        { payload: manual },
+        { backend, shell: noShell },
+      );
+      expect(agentApplyProseStage).toHaveBeenLastCalledWith(manual);
     });
 
     it.each([
@@ -5463,7 +5571,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         { ...payload, body: { ...body, baseVersion: undefined } },
       ],
       ["baseVersion", { ...payload, body: { ...body, baseVersion: -1 } }],
-      ["origin", { ...payload, body: { ...body, origin: "human" } }],
+      ["origin", { ...payload, body: { ...body, origin: "restore" } }],
       [
         "timelapseDocStepCoverage",
         {
@@ -7801,6 +7909,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       "agent_foreshadow_create",
       "agent_foreshadow_update",
       "agent_propose_scene_body",
+      "agent_revert_prose_stage",
       "agent_scene_event_link",
       "agent_scene_event_link_batch",
       "agent_scene_event_unlink",
@@ -14121,6 +14230,39 @@ describe("NIR-1 two-result command boundary", () => {
       ownerKey,
       "handle",
     );
+  });
+
+  it("validates the bounded rule scene projection without dropping the begin ticket", async () => {
+    const row = { sceneId: "qirin", sceneTitle: "Kavor", synopsis: "Norel" };
+    const ir = { status: "pending", operationTicket: "ticket" };
+    const send = async (ruleScenes: unknown) =>
+      dispatchInvoke("related_scenes_begin", begin, {
+        backend: {
+          relatedScenesBegin: async () => JSON.stringify({ ir, ruleScenes }),
+        } as unknown as NapiBackendLike,
+        shell: {},
+      });
+    expect(await send([row])).toEqual({
+      ok: true,
+      value: { ir, ruleScenes: [row] },
+    });
+    for (const malformed of [
+      undefined,
+      {},
+      [null],
+      [row, row, row],
+      [{ ...row, reason: "Tavor" }],
+      [{ ...row, sceneId: " " }],
+      [{ ...row, sceneId: "x".repeat(201) }],
+      [{ ...row, sceneTitle: "𐀀".repeat(257) }],
+      [{ ...row, synopsis: "x".repeat(2049) }],
+      [{ ...row, synopsis: 7 }],
+    ]) {
+      expect(await send(malformed)).toEqual({
+        ok: true,
+        value: { ir, ruleScenes: [] },
+      });
+    }
   });
 
   it("rejects malformed begin bindings before Native execution", async () => {

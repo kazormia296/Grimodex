@@ -9,7 +9,10 @@
  */
 export class SnippetVersionConflictError extends Error {
   readonly snippetId: string;
-  constructor(snippetId: string) {
+  constructor(
+    snippetId: string,
+    readonly nativeMismatch = false,
+  ) {
     super(`Snippet '${snippetId}' version conflict`);
     this.name = "SnippetVersionConflictError";
     this.snippetId = snippetId;

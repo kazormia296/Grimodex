@@ -245,7 +245,8 @@ export function EditorContentArea({
                 )}
               </div>
             )}
-            {bodyHidden && (
+            {loadFailure?.choice}
+            {bodyHidden && !loadFailure?.choice && (
               <p role="alert" className="text-sm text-destructive">
                 {t("sceneLoad.failedNotice")}
               </p>

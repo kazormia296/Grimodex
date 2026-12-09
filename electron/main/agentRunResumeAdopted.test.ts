@@ -9,7 +9,10 @@ import {
   type AgentRunCheckpointV1,
 } from "./agentRunCheckpoint.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
-import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
+import {
+  buildAdoptedBatchCheckpoint,
+  markAdoptedCheckpointAwaiting,
+} from "./agentRunResumeAdopted.js";
 import { assembleBatchResume } from "./agentRunResumeAssemble.js";
 import { toBatchFixedTexts } from "./agentRunResumeFixedTexts.js";
 
@@ -217,7 +220,8 @@ it("fold の順で結果を採用し、露出と入力を保つ", async () => {
   const { input, batch, expected, deps } = await batchFixture();
   const { checkpoint } = input;
   const before = structuredClone({ checkpoint, batch });
-  const adopted = buildAdoptedBatchCheckpoint(checkpoint, batch)!;
+  const candidate = buildAdoptedBatchCheckpoint(checkpoint, batch)!;
+  const adopted = markAdoptedCheckpointAwaiting(candidate, 4);
 
   expect({ checkpoint, batch }).toEqual(before);
   expect(adopted).toEqual({
@@ -226,7 +230,11 @@ it("fold の順で結果を採用し、露出と入力を保つ", async () => {
       ...response,
       results: expected[index],
     })),
-    injection: { items: checkpoint.injection!.items, unrecorded: true },
+    injection: {
+      items: checkpoint.injection!.items,
+      unrecorded: false,
+      awaiting: 4,
+    },
     phase: "batch",
     question: null,
   });
@@ -242,10 +250,7 @@ it("fold の順で結果を採用し、露出と入力を保つ", async () => {
 
   const reread = await assembleBatchResume(deps, {
     ...input,
-    checkpoint: {
-      ...adopted,
-      injection: { ...adopted.injection!, unrecorded: false },
-    },
+    checkpoint: candidate,
   });
   if (reread.kind !== "ok") throw new Error(reread.reason);
   expect(reread.batch).toEqual(batch);
@@ -291,8 +296,10 @@ it("再実行・出し直しの結果を順に記録し、画面と同じ計数�
       kind: "tool_result",
       ...result,
     });
-    expect(next?.checkpoint.conversation[1].results.at(-1)?.toolUseId).toBe(id);
-    checkpoint = next!.checkpoint;
+    if (!next || typeof next === "string")
+      throw new Error("試験の結果を保存できません");
+    expect(next.checkpoint.conversation[1].results.at(-1)?.toolUseId).toBe(id);
+    checkpoint = next.checkpoint;
     if (name === "ask_user") counters.userQuestionCalls++;
     else counters.totalCalls++;
     counters.totalTokens += result.tokensUsed;
@@ -302,19 +309,22 @@ it("再実行・出し直しの結果を順に記録し、画面と同じ計数�
     buildAgentRunCutCheckpoint(checkpoint, cutBatch, {
       kind: "counters",
       counters,
-    })?.checkpoint,
+    }),
   ).toMatchObject({
-    phase: "awaiting_response",
-    counters: { ...counters, totalCalls: 7, userQuestionCalls: 1 },
+    checkpoint: {
+      phase: "awaiting_response",
+      counters: { ...counters, totalCalls: 7, userQuestionCalls: 1 },
+    },
   });
 });
 
-it.each(["injection_unrecorded", "injection_missing"] as const)(
+it.each(["injection_awaiting", "injection_missing"] as const)(
   "採用した checkpoint からの再開は %s で止まる",
   async (reason) => {
     const { input, batch, deps } = await batchFixture();
     if (reason === "injection_missing") delete input.checkpoint.injection;
-    const adopted = buildAdoptedBatchCheckpoint(input.checkpoint, batch)!;
+    const candidate = buildAdoptedBatchCheckpoint(input.checkpoint, batch)!;
+    const adopted = markAdoptedCheckpointAwaiting(candidate, 4);
     if (reason === "injection_missing")
       expect(adopted).not.toHaveProperty("injection");
     expect(judgeBatchResumeRecords(adopted, input.ledger)).toEqual({
@@ -325,11 +335,27 @@ it.each(["injection_unrecorded", "injection_missing"] as const)(
       assembleBatchResume(deps, { ...input, checkpoint: adopted }),
     ).resolves.toEqual({
       kind: "stop",
-      reason: "records_incomplete",
+      reason: reason === "injection_missing" ? "records_incomplete" : reason,
       markHidden: false,
     });
   },
 );
+
+it("到着待ちの印を立てても未記録の申告を維持する", async () => {
+  const { input, batch } = await batchFixture();
+  const candidate = buildAdoptedBatchCheckpoint(input.checkpoint, batch)!;
+  const checkpoint = {
+    ...candidate,
+    injection: { items: [], unrecorded: true },
+  };
+  const adopted = markAdoptedCheckpointAwaiting(checkpoint, 4);
+  expect(adopted.injection).toStrictEqual({
+    items: [],
+    unrecorded: true,
+    awaiting: 4,
+  });
+  expect(checkpoint.injection).toStrictEqual({ items: [], unrecorded: true });
+});
 
 it("固定結果だけで最後の応答が埋まると保存計数の下限で再開が止まる", async () => {
   const { input, deps } = fixture();

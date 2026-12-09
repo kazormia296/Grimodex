@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 // ---------------------------------------------------------------------------
 // Hoisted mocks (必ず vi.hoisted で参照を確保してから vi.mock)
@@ -360,6 +361,47 @@ describe("buildMultiPayload", () => {
       expect(result.codexPayload).toEqual(visible ? baseCodexPayload : []);
       expect(mockComputeInputHash).toHaveBeenCalledWith(
         expect.objectContaining({ codex: visible ? baseCodexPayload : [] }),
+      );
+    },
+  );
+
+  it.each(["base", "phase"])(
+    "caps the plain %s summary, not its stored document, for the payload and hash",
+    async (source) => {
+      await mockWithRealPhaseResolver();
+      mockPhaseGetState.mockReturnValue({
+        sceneTimeIndex: buildSceneTimeIndex([
+          makeNode("scene-1", "scene"),
+          makeNode("scene-2", "scene"),
+        ]),
+        resolutionMode: "reading",
+      });
+      const plain = `一行目\n${"あ".repeat(1020)}`;
+      const document = summaryDocFromPlain(plain);
+      expect(plain).toHaveLength(1024);
+      expect(document.length).toBeGreaterThan(1024);
+      mockConsistencyDb({
+        ...baseCodex,
+        summary: source === "base" ? document : baseCodex.summary,
+      });
+      if (source === "phase") {
+        mockListPhases.mockResolvedValue([
+          { ...hiddenPhase("scene-2", null), summaryOverride: document },
+        ]);
+      }
+
+      const result = await buildConsistencyPayload(
+        "proj-1",
+        "scene-2",
+        "model",
+      );
+
+      expect(result.codexPayload[0]?.summary).toBe(plain);
+      expect(result.codexPayloadJson).not.toContain('\\"type\\":\\"doc\\"');
+      expect(mockComputeInputHash).toHaveBeenCalledWith(
+        expect.objectContaining({
+          codex: [expect.objectContaining({ summary: plain })],
+        }),
       );
     },
   );

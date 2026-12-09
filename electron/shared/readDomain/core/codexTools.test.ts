@@ -16,6 +16,7 @@ import {
 } from "../../mastraRead/ports.js";
 import { checkReadSql } from "../../mastraRead/sql.js";
 import { MAIN_READ_TABLE_SET } from "../../mastraRead/tables.js";
+import { summaryDocFromPlain } from "../../summaryDocument.js";
 import { fuseCodexHybrid } from "../features/chat/agent/codexHybridSearch.js";
 import { CHRONICLE_READ_TOOL_NAMES } from "./chronicleReadExecutors.js";
 import {
@@ -377,6 +378,43 @@ describe("result strings and shape", () => {
 });
 
 describe("search_codex", () => {
+  it.each(["検", "テスト"])(
+    "returns plain sparse and dense summaries for %s",
+    async (query) => {
+      const sparse = "一行目\n二行目";
+      const dense = "テストの概要";
+      const h = harness({
+        entries: [
+          { id: "sparse", name: "検索", summary: summaryDocFromPlain(sparse) },
+          { id: "dense", name: "別項目" },
+        ],
+        fts: () => [
+          { sourceType: "codex", id: "sparse", title: "", excerpt: "" },
+        ],
+        dense: () => [
+          {
+            entryId: "dense",
+            entryName: "別項目",
+            entryType: "character",
+            summary: summaryDocFromPlain(dense),
+            score: 1,
+          },
+        ],
+        tags: false,
+      });
+      const result = await searchCodex(h.ctx, { query });
+      expect(result.content).toEqual(
+        expect.arrayContaining([
+          { id: "sparse", name: "検索", type: "character", summary: sparse },
+          { id: "dense", name: "別項目", type: "character", summary: dense },
+        ]),
+      );
+      const json = JSON.stringify(result.content);
+      expect(json).not.toContain('\\"type\\":\\"doc\\"');
+      expect(result.tokensUsed).toBe(json.length);
+    },
+  );
+
   it("asks fts for scope codex with limit 20 and the trimmed query, then the dense read with limit 30 and the same project, in that order; fts hits of other source types are dropped and the rows follow the hit order", async () => {
     const h = harness({
       fts: () => [

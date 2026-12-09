@@ -149,6 +149,7 @@ export function createAgentRunNotifier({
             expectedWorkspacePath: turn.expectedWorkspacePath,
           }
         : undefined;
+      // adopt は再開 ACK が記録された後にだけ呼ばれる。
       let startResult: Status | undefined = adopted ? "recorded" : undefined;
       let finalizingSent = false;
       let ending = false;
@@ -314,14 +315,7 @@ export function createAgentRunNotifier({
         },
         recorded: () => startResult === "recorded",
         checkpoint(cut, counts) {
-          if (
-            !scope ||
-            adopted ||
-            ending ||
-            stopped ||
-            startResult !== "recorded"
-          )
-            return;
+          if (!scope || ending || stopped || startResult !== "recorded") return;
           const captured = scope;
           void queue(getSession(), "checkpoint", () =>
             waitFor(

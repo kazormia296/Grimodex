@@ -46,7 +46,7 @@ type FoldStopReason =
   | "too_large";
 
 export type FoldedBatchResult =
-  | { kind: "ok"; batch: AgentRunResumeBatch }
+  | { kind: "ok"; batch: AgentRunResumeBatch; hasReissueCard: boolean }
   | { kind: "stop"; reason: FoldStopReason };
 
 const stop = (reason: FoldStopReason): FoldedBatchResult => ({
@@ -118,13 +118,21 @@ export function foldBatchResume(input: {
   checkpoint: Checkpoint;
   ledger: readonly AgentRunLedgerEntry[];
   actions: readonly { toolCallId: string; action: ApprovalLedgerAction }[];
+  fixedExecutedHistoryIds: ReadonlySet<string>;
   judgement: ResumeJudgement;
   fixedTexts: Readonly<Record<FixedResultKey, string>>;
   maxBytes: number;
 }): FoldedBatchResult {
   try {
-    const { checkpoint, ledger, actions, judgement, fixedTexts, maxBytes } =
-      input;
+    const {
+      checkpoint,
+      ledger,
+      actions,
+      fixedExecutedHistoryIds,
+      judgement,
+      fixedTexts,
+      maxBytes,
+    } = input;
     const { counters, limits, conversation } = checkpoint;
     if (judgement.kind !== "continue" && judgement.kind !== "strip") {
       return stop("blocked");
@@ -151,6 +159,7 @@ export function foldBatchResume(input: {
       actions.map(({ toolCallId, action }) => [toolCallId, action]),
     );
     const turns: AgentRunResumeBatch["turns"] = [];
+    let hasReissueCard = false;
     for (const [index, response] of conversation.entries()) {
       const { executionId, text, toolUseIds } = response;
       const pending = phase === "batch" && index === conversation.length - 1;
@@ -210,8 +219,12 @@ export function foldBatchResume(input: {
         turn.toolUses.push({ id, name, input: canonicalArgs });
 
         if (pending && !actionById.has(id)) return stop("malformed");
-        const action = pending ? actionById.get(id) : "reuse_result";
         const saved = savedResults.get(id);
+        const action = pending
+          ? actionById.get(id)
+          : saved?.isError === true && fixedExecutedHistoryIds.has(id)
+            ? "fixed_executed"
+            : "reuse_result";
         // 本文を保存しない結果（search_events）は、再開では必ず外す（A3 DR-A3-6、5-3a）。
         const stripped =
           saved !== undefined &&
@@ -219,7 +232,9 @@ export function foldBatchResume(input: {
         let fixed: FixedResultKey;
         switch (action) {
           case "execute":
+            continue;
           case "reissue_card":
+            hasReissueCard = true;
             continue;
           case "reuse_result": {
             if (!saved) return stop("malformed");
@@ -291,7 +306,7 @@ export function foldBatchResume(input: {
     if (Buffer.byteLength(JSON.stringify(batch), "utf8") > maxBytes) {
       return stop("too_large");
     }
-    return { kind: "ok", batch };
+    return { kind: "ok", batch, hasReissueCard };
   } catch {
     return stop("malformed");
   }

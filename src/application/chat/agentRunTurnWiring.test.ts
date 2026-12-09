@@ -1,3 +1,4 @@
+// @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { parseAgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import { DEFAULT_MAX_USER_QUESTIONS } from "@/features/chat/agent/agentLoopDefaults";
@@ -300,17 +301,26 @@ describe("AgentRun のターン配線", () => {
     expect(checkpoint).not.toHaveBeenCalled();
   });
 
-  it("引き継いだ回は注入の切れ目を受けても送らない", async () => {
-    const forTurn = createTurnAgentRunFactory(async () => "recorded");
-    const adopted = forTurn.adopt({
+  it("引き継ぎの戻り値の checkpoint から世代付きの注入を送る", async () => {
+    const { adoptTurnAgentRun } = await import("./agentRunTurnWiring");
+    vi.mocked(notifyAgentRun).mockResolvedValueOnce("recorded");
+    const adopted = adoptTurnAgentRun({
       operationId: turn.operationId,
       projectId: turn.projectId,
       chatSessionId: turn.chatSessionId,
       assistantMessageId: preflight.assistantMsg.id,
       expectedWorkspacePath: turn.workspacePath,
     });
-    adopted.checkpoint(injectionCut);
+    const cut = { ...injectionCut, generation: 4 };
+    adopted.checkpoint(cut);
+    await vi.waitFor(() =>
+      expect(checkpoint).toHaveBeenCalledExactlyOnceWith({
+        operationId: turn.operationId,
+        projectId: turn.projectId,
+        expectedWorkspacePath: turn.workspacePath,
+        cut,
+      }),
+    );
     await adopted.closed("project_switch");
-    expect(checkpoint).not.toHaveBeenCalled();
   });
 });

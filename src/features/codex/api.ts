@@ -1,7 +1,7 @@
 import { db } from "@/db/client";
 import { codexEntries } from "@/db/schema";
 import { eq, and, inArray } from "drizzle-orm";
-import { invoke } from "@/lib/tauri";
+import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { enqueueRescan } from "./mentionRescanQueue";
 import { scheduleCodexIndex } from "@/features/semantic-search/scheduler";
 import { CodexVersionConflictError } from "./occ";
@@ -505,8 +505,18 @@ async function commitCodexEntryUpdate(
       },
     });
   } catch (error) {
-    if (String(error).toLowerCase().includes("version conflict")) {
-      throw new CodexVersionConflictError(id);
+    const message = String(error);
+    if (message.toLowerCase().includes("version conflict")) {
+      const prefix = `Codex entry '${id}' version conflict: expected ${baseVersion} but database has `;
+      const actualVersion = message.slice(prefix.length);
+      throw new CodexVersionConflictError(
+        id,
+        message.startsWith(prefix) &&
+          /^-?\d+$/.test(actualVersion) &&
+          actualVersion !== String(baseVersion) &&
+          error instanceof IpcInvokeError &&
+          error.code === "UNKNOWN",
+      );
     }
     throw error;
   }

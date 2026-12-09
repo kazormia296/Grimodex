@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 
 import { BrowserWindow, app, dialog, safeStorage, webContents } from "electron";
 
+import { setAsideBrokenAiSettings } from "./aiSettingsBroken.js";
 import {
   getBackend,
   getBackendConstructionFailure,
@@ -132,6 +133,7 @@ import {
   type AgentApprovalRunsChange,
 } from "./agentApprovalRuns.js";
 import { createLegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
+import { createAgentApprovalResume } from "./agentApprovalResume.js";
 import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
 import {
   createAgentApprovalChangedHandler,
@@ -427,6 +429,7 @@ if (!gotSingleInstanceLock) {
     const backend = guardAiSettingsSave(
       modelCapability.backend,
       migrateKeyOrigins,
+      () => setAsideBrokenAiSettings(configuredUserDataDir),
     );
     // Packaged Linux copies the MCP binary out of a transient AppImage mount.
     // Resolution is lazy and singleflight so it cannot delay first window paint.
@@ -762,22 +765,36 @@ if (!gotSingleInstanceLock) {
             shutdown: async () => undefined,
           };
     // 閉じている間は、記録の組み立てが返した値をそのまま router へ渡す。
+    const { legacyRunRecording: recording, approvalRecorder } =
+      agentRunRecording;
     const legacyRunRecording: LegacyRunRecording =
       LEGACY_AGENT_APPROVAL_ENABLED &&
       backend &&
-      agentRunRecording.legacyRunRecording.enabled &&
-      agentRunRecording.approvalRecorder
+      recording.enabled &&
+      approvalRecorder
         ? {
-            ...agentRunRecording.legacyRunRecording,
+            ...recording,
             approvalHold: createLegacyAgentApprovalHold({
               backend,
               profile: profileEgress,
-              recorder: agentRunRecording.approvalRecorder,
+              recorder: approvalRecorder,
               runs: agentApprovalRuns,
               waits: agentApprovalWaits,
             }),
+            ...(recording.lifecycle && {
+              lifecycle: {
+                ...recording.lifecycle,
+                approvalResume: createAgentApprovalResume({
+                  backend,
+                  profile: profileEgress,
+                  recorder: approvalRecorder,
+                  runs: agentApprovalRuns,
+                  waits: agentApprovalWaits,
+                }),
+              },
+            }),
           }
-        : agentRunRecording.legacyRunRecording;
+        : recording;
     // DA-2 (DR-DA2-17, DR-DA2-18): the activation's notices. Stage 2 resets
     // every window title to the product name and ends the streams in flight
     // with a typed terminal; every change reaches every window as a closed

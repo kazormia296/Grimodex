@@ -8,6 +8,9 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerQuiescenceParticipant } from "@/application/lifecycle/quiescenceParticipants";
+import { GlobalCommandHost } from "@/features/editor/GlobalCommandHost";
+import { resolveRuntimeCapabilities } from "@/runtime/runtimeCapabilities";
 import { WorkspaceViewportProvider } from "@/runtime/workspaceViewportContext";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { emptySkipReport } from "./projectSnapshotScopes";
@@ -125,6 +128,101 @@ afterEach(() => {
 });
 
 describe("ProjectSnapshotModal restore loss notices", () => {
+  it.each([
+    { key: "z", code: "KeyZ", shiftKey: false, redo: false },
+    { key: "y", code: "KeyY", shiftKey: false, redo: true },
+    { key: "Z", code: "KeyZ", shiftKey: true, redo: true },
+  ])(
+    "復元確認中は Ctrl+$key で履歴を書かず、閉じると再生する",
+    async ({ redo, ...key }) => {
+      const save = deferred<void>();
+      const write = vi.fn(() => save.promise);
+      const history = useGlobalHistoryStore.getState();
+      history.push({
+        kind: "scenes",
+        label: "題名の編集",
+        undo: redo ? async () => {} : write,
+        redo: redo ? write : async () => {},
+      });
+      if (redo) await history.undo();
+
+      render(
+        <GlobalCommandHost
+          phoneWorkspace={false}
+          runtimeCapabilities={resolveRuntimeCapabilities("electron")}
+          onToggleExport={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+      await openRestoreConfirm();
+      const confirm = screen.getByRole("button", {
+        name: "snapshot.restoreConfirm",
+      });
+      confirm.focus();
+      expect(document.activeElement).toBe(confirm);
+      try {
+        expect
+          .soft(fireEvent.keyDown(confirm, { ...key, ctrlKey: true }))
+          .toBe(true);
+        expect.soft(write).not.toHaveBeenCalled();
+        expect.soft(useGlobalHistoryStore.getState().isReplaying).toBe(false);
+      } finally {
+        save.resolve();
+        await act(async () => save.promise);
+      }
+
+      fireEvent.click(screen.getByRole("button", { name: "snapshot.cancel" }));
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+      await act(async () => {
+        expect(fireEvent.keyDown(window, { ...key, ctrlKey: true })).toBe(
+          false,
+        );
+        expect(write).toHaveBeenCalledOnce();
+      });
+    },
+  );
+
+  it("期限後に古い AutoSave が終わっても次の保存を始めず、再試行だけが復元する", async () => {
+    const oldSave = deferred<void>();
+    mocks.flush.mockReturnValueOnce(oldSave.promise);
+    const flushParticipant = vi.fn(async () => {});
+    const unregister = registerQuiescenceParticipant({
+      id: "restore-timeout-participant",
+      flush: flushParticipant,
+    });
+    try {
+      await openRestoreConfirm();
+      const confirm = screen.getByRole("button", {
+        name: "snapshot.restoreConfirm",
+      });
+      vi.useFakeTimers();
+      fireEvent.click(confirm);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(mocks.toastError).toHaveBeenCalledWith(
+        "snapshot.restoreFlushFailed",
+      );
+      expect(confirm).toBeEnabled();
+
+      await act(async () => {
+        oldSave.resolve();
+        await oldSave.promise;
+      });
+      expect.soft(flushParticipant).not.toHaveBeenCalled();
+      expect(mocks.restore).not.toHaveBeenCalled();
+
+      await act(async () => {
+        fireEvent.click(confirm);
+      });
+      expect(flushParticipant).toHaveBeenCalledOnce();
+      expect(mocks.restore).toHaveBeenCalledOnce();
+      expect(mocks.reload).toHaveBeenCalledOnce();
+    } finally {
+      unregister();
+    }
+  });
+
   it("flushes pending autosaves before restoring", async () => {
     await openRestoreConfirm();
     fireEvent.click(

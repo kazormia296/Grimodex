@@ -22,6 +22,7 @@ import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import * as batchCandidate from "./agentRunResumeBatchCandidate.js";
 import { createAgentRunRecording } from "./agentRunRecording.js";
 import { createAgentRunStartBindingResolver } from "./agentRunStartBinding.js";
+import { agentToolInputDigest } from "./agentToolInputDigest.js";
 import { registerIpcRouter } from "./ipc.js";
 
 const { getWindow, handle } = vi.hoisted(() => ({
@@ -168,7 +169,11 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
       row.resumeBlockDetail = gate.detail!;
       return "null";
     }
-    const claimed = { ...running, version: expectedVersion + 1 };
+    const claimed = {
+      ...running,
+      status: row.pending ? "waiting_approval" : "running",
+      version: expectedVersion + 1,
+    };
     Object.assign(row, claimed, { ownedByCaller: true, interruptReason: null });
     return JSON.stringify(claimed);
   };
@@ -200,6 +205,7 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
     ),
     agentRunReadTurnPersistence: vi.fn(async () => JSON.stringify(persistence)),
     agentRunReadInteractions: vi.fn(async () => "[]"),
+    agentRunGetPendingApproval: vi.fn(async (_input: unknown) => "null"),
     agentRunClaim: vi.fn(async (payload: Parameters<typeof claim>[0]) =>
       claim(payload),
     ),
@@ -436,10 +442,12 @@ it("応答前に注入の記録だけが届いた回も続けられ、次の書�
       toolUses: [],
     }),
   ).resolves.toBe("recorded");
-  expect(f.backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
-  expect(
-    JSON.stringify(vi.mocked(f.backend.agentRunWriteCheckpoint).mock.calls[0]),
-  ).not.toContain('"injection"');
+  const writes = vi.mocked(f.backend.agentRunWriteCheckpoint).mock.calls;
+  expect(writes).toMatchObject([
+    [{ step: 3, checkpoint: { phase: "awaiting_response" } }],
+    [{ step: 4, checkpoint: { phase: "terminal" } }],
+  ]);
+  expect(JSON.stringify(writes)).not.toContain('"injection"');
 });
 
 it("注入のほかに W0 に無い欄がある checkpoint は続けない", async () => {
@@ -744,19 +752,62 @@ async function batchFixture() {
 const candidateReads = ["persistence", "checkpoint", "interactions"];
 const gateReads = ["license", "db", "settings"];
 
+function waitForApproval(f: Awaited<ReturnType<typeof batchFixture>>) {
+  const toolName = "update_foreshadow";
+  const canonicalArgs = { id: "foreshadow", baseVersion: 1, title: "伏線" };
+  const argsDigest = agentToolInputDigest(toolName, canonicalArgs)!;
+  const { executionId, toolCallId } = f.ledgerEntry;
+  const ledgerEntry: AgentRunLedgerEntry = {
+    ...f.ledgerEntry,
+    name: toolName,
+    canonicalArgs,
+    argsDigest,
+    capabilityState: "awaiting_approval",
+  };
+  f.state.ledger = [ledgerEntry];
+  const ref = { kind: "approval", interactionId: "approval", version: 1 };
+  f.row.pending = ref;
+  f.backend.agentRunReadInteractions.mockResolvedValue(
+    JSON.stringify([
+      { ...ref, toolCallId, status: "pending", resolution: null },
+    ]),
+  );
+  const interaction = {
+    interactionId: ref.interactionId,
+    executionId,
+    toolCallId,
+    toolName,
+    argsDigest,
+    targetBasis: null,
+  };
+  const pending = { ...interaction, interactionVersion: ref.version };
+  f.backend.agentRunGetPendingApproval.mockResolvedValue(
+    JSON.stringify(pending),
+  );
+  return {
+    pending,
+    approval: {
+      interaction: { ...interaction, version: ref.version },
+      ledgerEntry,
+    },
+  };
+}
+
 it.each([
   ["再開可能", true],
-  ["承認待ち", false],
+  ["承認待ち", true],
+  ["出し直すカードがない承認待ち", false],
   ["候補に pending ID だけ", false],
   ["候補に pending の版だけ", false],
-  ["部分保存", false],
+  ["部分保存", true],
   ["隠した項目", false],
   ["注入記録が欠落", false],
 ] as const)(
   "%s の照会と claim は同じ判定になる",
   async (condition, allowed) => {
     const f = await batchFixture();
-    if (condition === "承認待ち")
+    if (condition === "承認待ち") waitForApproval(f);
+    if (condition === "出し直すカードがない承認待ち")
       f.row.pending = {
         kind: "approval",
         interactionId: "approval",
@@ -800,6 +851,7 @@ it.each([
     expect(f.markHidden).not.toHaveBeenCalled();
     expect(f.claim).not.toHaveBeenCalled();
     expect(f.adoptResume).not.toHaveBeenCalled();
+    expect(f.backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
     if (allowed) {
       expect(f.readCandidate).toHaveBeenCalledOnce();
       const texts = f.readCandidate.mock.calls[0][1].fixedTexts!;
@@ -817,7 +869,9 @@ it.each([
       condition === "隠した項目" ? 1 : 0,
     );
     if (condition === "承認待ち")
-      expect(f.readCandidate).not.toHaveBeenCalled();
+      expect(
+        f.backend.agentRunGetPendingApproval,
+      ).toHaveBeenCalledExactlyOnceWith({ runId: request.runId });
   },
 );
 
@@ -996,48 +1050,51 @@ it.each([
   });
 });
 
-it.each(["fixedTexts なし", "承認待ち", "保存済み", "候補の pending"])(
-  "台帳付きの %s は門の確認前に止め、claim しない",
-  async (condition) => {
-    const f = await batchFixture();
-    f.license.status = "revoked";
-    if (condition === "承認待ち")
-      f.row.pending = {
-        interactionId: "approval",
-        kind: "approval",
-        version: 1,
-      };
-    if (condition === "保存済み") f.persistence.assistantMessageComplete = true;
-    if (condition === "候補の pending") {
-      // Native view では waitingFor と連動するため、候補にだけ値がある場合を作る。
-      f.readCandidate.mockImplementationOnce(
-        async (reader, input, view, backend) => {
-          return readBatchCandidate(
-            reader,
-            input,
-            {
-              ...view,
-              pendingId: "approval",
-              pendingVersion: 1,
-            },
-            backend,
-          );
-        },
-      );
-    }
-    await expect(
-      f.resume(condition === "fixedTexts なし" ? request : batchRequest),
-    ).resolves.toEqual(notResumable);
-    const reads =
-      condition === "保存済み"
-        ? ["persistence"]
-        : condition === "候補の pending"
-          ? candidateReads
-          : [];
-    expect(f.order()).toEqual(["view", ...reads]);
-    expect(f.row.version).toBe(request.expectedVersion);
-  },
-);
+it.each([
+  "fixedTexts なし",
+  "質問待ち",
+  "カードのない承認待ち",
+  "保存済み",
+  "候補の pending",
+])("台帳付きの %s は門の確認前に止め、claim しない", async (condition) => {
+  const f = await batchFixture();
+  f.license.status = "revoked";
+  if (condition === "カードのない承認待ち" || condition === "質問待ち")
+    f.row.pending = {
+      interactionId: "approval",
+      kind: condition === "質問待ち" ? "user_question" : "approval",
+      version: 1,
+    };
+  if (condition === "保存済み") f.persistence.assistantMessageComplete = true;
+  if (condition === "候補の pending") {
+    // Native view では waitingFor と連動するため、候補にだけ値がある場合を作る。
+    f.readCandidate.mockImplementationOnce(
+      async (reader, input, view, backend) => {
+        return readBatchCandidate(
+          reader,
+          input,
+          {
+            ...view,
+            pendingId: "approval",
+            pendingVersion: 1,
+          },
+          backend,
+        );
+      },
+    );
+  }
+  await expect(
+    f.resume(condition === "fixedTexts なし" ? request : batchRequest),
+  ).resolves.toEqual(notResumable);
+  const reads =
+    condition === "保存済み"
+      ? ["persistence"]
+      : condition === "候補の pending" || condition === "カードのない承認待ち"
+        ? candidateReads
+        : [];
+  expect(f.order()).toEqual(["view", ...reads]);
+  expect(f.row.version).toBe(request.expectedVersion);
+});
 
 it("台帳付きの候補が読めなければ unavailable を返して claim しない", async () => {
   const f = await batchFixture();
@@ -1046,10 +1103,11 @@ it("台帳付きの候補が読めなければ unavailable を返して claim �
   expect(f.order()).toEqual(["view", "persistence", "checkpoint"]);
 });
 
-it.each(["interrupted", "running"] as const)(
+it.each(["interrupted", "running", "waiting_approval"] as const)(
   "台帳付きの候補で非公開になった項目は %s で印を付ける",
   async (status) => {
     const f = await batchFixture();
+    if (status === "waiting_approval") waitForApproval(f);
     if (status === "interrupted") {
       f.license.status = "revoked";
       f.hideEntry();
@@ -1271,22 +1329,32 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
   if (before.kind !== "candidate" || after.kind !== "candidate")
     throw new Error("expected candidates");
   expect(before).toEqual(after);
+  expect(after.hasReissueCard).toBe(false);
   expect(after.batch.turns.at(-1)?.results).toMatchObject([
     { toolUseId: fixedCall.toolCallId, isError: true },
   ]);
   expect(before.adopted).not.toBe(after.adopted);
   expect(before.ledger).not.toBe(after.ledger);
   expect(f.adoptResume).toHaveBeenCalledExactlyOnceWith(
-    { ...batchRequest, senderId: f.sender.id },
+    { ...batchRequest, senderId: f.sender.id, status: "running" },
     canonicalJson(batchRequest),
-    { value: after.adopted, step: after.step },
+    {
+      value: {
+        ...after.adopted,
+        injection: { items: [], unrecorded: false, awaiting: 5 },
+      },
+      step: after.step,
+    },
     expect.any(Number),
     { providerId: f.row.modelProviderId, endpointHash: f.row.endpointHash },
     after.ledger,
-    f.ledgerEntry.executionId,
+    undefined,
   );
-  const [, , checkpoint, , , ledger] = f.adoptResume.mock.calls[0];
-  expect(checkpoint.value).toBe(after.adopted);
+  const [, , , , , ledger] = f.adoptResume.mock.calls[0];
+  expect(after.adopted.injection).toStrictEqual({
+    items: [],
+    unrecorded: false,
+  });
   expect(ledger).toBe(after.ledger);
   if (
     !isAgentRunResumeResponse(AGENT_RUN_RESUME_COMMANDS.resume, result) ||
@@ -1330,6 +1398,63 @@ it("最後の turn の結果がすべて固定された場合は executionId を
   });
   expect(f.adoptResume).toHaveBeenCalledOnce();
   expect(f.adoptResume.mock.calls[0][6]).toBeUndefined();
+});
+
+it("最後の応答に再発行するカードがあると実状態と承認の控えを渡す", async () => {
+  const f = await batchFixture();
+  const { approval } = waitForApproval(f);
+
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        phase: "batch",
+        turns: [
+          expect.anything(),
+          { toolUses: [{ id: f.ledgerEntry.toolCallId }], results: [] },
+        ],
+      },
+    },
+  });
+  expect(f.adoptResume).toHaveBeenCalledOnce();
+  expect(f.adoptResume.mock.calls[0][0]).toMatchObject({
+    status: "waiting_approval",
+    approval,
+  });
+  expect(f.adoptResume.mock.calls[0][6]).toBe(f.ledgerEntry.executionId);
+});
+
+it.each([
+  null,
+  { interactionId: "別の承認" },
+  { interactionVersion: 2 },
+  { executionId: "別の応答" },
+  { toolCallId: "別の呼び出し" },
+  { toolName: "get_scene" },
+  { argsDigest: "別の digest" },
+])("claim 後の保留承認 %j が候補と合わなければ中断へ戻す", async (change) => {
+  const f = await batchFixture();
+  const { pending } = waitForApproval(f);
+  f.backend.agentRunGetPendingApproval.mockResolvedValueOnce(
+    JSON.stringify(change === null ? null : { ...pending, ...change }),
+  );
+  await expect(f.resume()).resolves.toEqual({ status: "unavailable" });
+  expect(f.claim).toHaveBeenCalledOnce();
+  expect(f.adoptResume).not.toHaveBeenCalled();
+  expect(f.row).toMatchObject({ status: "interrupted", version: 6 });
+});
+
+it("承認 claim 後の view が running なら承認の詳細を読まずに中断へ戻す", async () => {
+  const f = await batchFixture();
+  waitForApproval(f);
+  f.afterClaim(() => {
+    f.row.status = "running";
+    f.row.pending = null;
+  });
+  await expect(f.resume()).resolves.toEqual({ status: "conflict" });
+  expect(f.backend.agentRunGetPendingApproval).not.toHaveBeenCalled();
+  expect(f.adoptResume).not.toHaveBeenCalled();
+  expect(f.row).toMatchObject({ status: "interrupted", version: 6 });
 });
 
 it.each(["awaiting_response", "最後より前の turn"])(

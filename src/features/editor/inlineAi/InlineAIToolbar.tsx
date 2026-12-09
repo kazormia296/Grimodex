@@ -7,15 +7,18 @@ import { useTranslation } from "react-i18next";
 import { aiFailureText } from "@/features/profile-egress/profileEgressAiStop";
 import { useInlineAiStore } from "./inlineAiStore";
 import { DURATIONS, SHAKE_KEYFRAMES, useReducedMotion } from "@/lib/animation";
+import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
 
 interface InlineAIToolbarProps {
   onAccept: () => void;
+  applying?: boolean;
   /**
    * status === "generating" のときはストリーミング中止、
    * status === "diffShown" のときは diff を取り消して元状態に戻す、
    * status === "error" のときは error を破棄して idle に戻す。
    */
   onReject: () => void;
+  onDefer?: () => void;
   onRetry: () => void;
   /**
    * 追従先 = owner エディタの本文スクロールコンテナ。この要素の下端中央に
@@ -81,14 +84,19 @@ function useBottomCenterStyle(
  */
 export function InlineAIToolbar({
   onAccept,
+  applying = false,
   onReject,
+  onDefer,
   onRetry,
   anchorRef,
   isOwner,
 }: InlineAIToolbarProps) {
   const { t } = useTranslation();
   const status = useInlineAiStore((s) => s.status);
+  const stagingId = useInlineAiStore((s) => s.stagingId);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const error = useInlineAiStore((s) => s.error);
+  const uncertain = useInlineAiStore((s) => s.stagedProseUncertain);
   const attentionNonce = useInlineAiStore((s) => s.attentionNonce);
   const reduced = useReducedMotion();
 
@@ -102,17 +110,24 @@ export function InlineAIToolbar({
   useEffect(() => {
     if (!isVisible) return;
     function handleKey(e: KeyboardEvent) {
+      if (isBlockingConfirmOpen()) return;
       if (e.key === "Tab" && status === "diffShown") {
+        if (
+          e.target instanceof Node &&
+          toolbarRef.current?.contains(e.target)
+        ) {
+          return;
+        }
         e.preventDefault();
-        onAccept();
+        if (!applying) onAccept();
       } else if (e.key === "Escape") {
         e.preventDefault();
-        onReject();
+        if (!applying && !uncertain) onReject();
       }
     }
     window.addEventListener("keydown", handleKey, true);
     return () => window.removeEventListener("keydown", handleKey, true);
-  }, [isVisible, status, onAccept, onReject]);
+  }, [isVisible, status, applying, uncertain, onAccept, onReject]);
 
   // 離脱系操作がブロックされたとき (attentionNonce++) に一瞬揺らす。
   const [shaking, setShaking] = useState(false);
@@ -130,10 +145,10 @@ export function InlineAIToolbar({
 
   const isGenerating = status === "generating";
   const isError = status === "error";
-  const canAccept = status === "diffShown";
+  const canAccept = status === "diffShown" && !applying;
 
   return createPortal(
-    <div style={style} className="-translate-x-1/2">
+    <div ref={toolbarRef} style={style} className="-translate-x-1/2">
       <motion.div
         animate={shaking ? { x: SHAKE_KEYFRAMES } : { x: 0 }}
         transition={{ duration: DURATIONS.slow }}
@@ -158,6 +173,7 @@ export function InlineAIToolbar({
         <div aria-hidden className="h-3 w-px bg-border" />
         <button
           type="button"
+          disabled={applying || uncertain}
           onClick={onReject}
           className="flex items-center gap-1 rounded px-2 py-0.5 text-xs font-medium text-red-500 hover:bg-red-50 dark:hover:bg-red-950"
         >
@@ -167,11 +183,23 @@ export function InlineAIToolbar({
             Esc
           </kbd>
         </button>
+        {status === "diffShown" && stagingId && onDefer && (
+          <button
+            type="button"
+            disabled={applying || uncertain}
+            onClick={onDefer}
+            title={t("inlineAi.deferTitle")}
+            className="rounded px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+          >
+            {t("inlineAi.defer")}
+          </button>
+        )}
         {!isGenerating && (
           <>
             <div aria-hidden className="h-3 w-px bg-border" />
             <button
               type="button"
+              disabled={applying || uncertain}
               onClick={onRetry}
               className="rounded px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
             >

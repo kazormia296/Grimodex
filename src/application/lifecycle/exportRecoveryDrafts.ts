@@ -38,3 +38,12 @@ export async function exportRecoveryDrafts(
     "application/json",
   );
 }
+
+/** 書き出せる未保存の分が、編集・参加者・提供元のどれかにあるか。 */
+export function hasRecoverableDrafts(): boolean {
+  return (
+    collectEditorRecoveryDrafts().length > 0 ||
+    collectQuiescenceParticipantRecovery().length > 0 ||
+    collectQuiescenceProviderRecovery().length > 0
+  );
+}

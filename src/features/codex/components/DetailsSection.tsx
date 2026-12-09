@@ -8,7 +8,6 @@ import {
 import { useTranslation } from "react-i18next";
 import { Bot, Settings, Plus, X, Layers, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
-import { useAutoSave } from "@/hooks/useAutoSave";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { detailValueToPlainText } from "../detailCleanup";
 import { usePhaseStore } from "../phaseStore";
@@ -19,142 +18,55 @@ import type {
 import {
   listDefinitionsByType,
   listValuesByEntry,
-  upsertValue,
   updateDefinition,
 } from "../detailApi";
-import {
-  DetailDefinitionVersionConflictError,
-  DetailValueVersionConflictError,
-} from "../detailOcc";
+import { DetailDefinitionVersionConflictError } from "../detailOcc";
 import { PhaseVersionConflictError } from "../phaseOcc";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { PinEntryDialog } from "./PinEntryDialog";
 import { ManageFieldsDialog } from "./ManageFieldsDialog";
+import { usePhaseOverrideSave } from "./usePhaseOverrideSave";
 import { FormFieldSkeletonList } from "@/components/ui/skeleton-patterns";
 import { useProjectStore } from "@/features/project/projectStore";
 
-interface TextFieldProps {
-  definition: CodexDetailDefinition;
-  initialValue: string;
-  entryId: string;
-  loadedVersion: number | null;
-  onVersionChange: (version: number) => void;
-}
+import {
+  useDetailValueSave,
+  type DetailValueBase,
+  type DetailValueFieldProps,
+} from "./useDetailValueSave";
 
-function TextField({
-  definition,
-  initialValue,
-  entryId,
-  loadedVersion,
-  onVersionChange,
-}: TextFieldProps) {
-  const { t } = useTranslation();
-  const [currentValue, setCurrentValue] = useState(initialValue);
-  const loadedVersionRef = useRef(loadedVersion);
-
-  useEffect(() => {
-    loadedVersionRef.current = loadedVersion;
-  }, [loadedVersion]);
-
-  const saveFn = useCallback(async () => {
-    try {
-      const saved = await upsertValue(
-        entryId,
-        definition.id,
-        currentValue,
-        loadedVersionRef.current === null
-          ? undefined
-          : { baseVersion: loadedVersionRef.current },
-      );
-      loadedVersionRef.current = saved.version;
-      onVersionChange(saved.version);
-    } catch (error) {
-      if (error instanceof DetailValueVersionConflictError) {
-        toast.error(t("codex.detail.editConflict"));
-      } else {
-        throw error;
-      }
-    }
-  }, [entryId, definition.id, currentValue, onVersionChange, t]);
-
-  const { schedule } = useAutoSave(saveFn, 2000);
+function TextField(props: DetailValueFieldProps) {
+  const { value, editorKey, change, banner } = useDetailValueSave(props);
 
   return (
-    <div data-testid={`detail-field-${definition.id}`} className="space-y-1">
+    <div
+      data-testid={`detail-field-${props.definition.id}`}
+      className="space-y-1"
+    >
       <CodexContentEditor
+        key={editorKey}
         basic
         compact
-        content={currentValue || "{}"}
-        onContentChange={(val) => {
-          setCurrentValue(val);
-          schedule();
-        }}
+        content={value || "{}"}
+        onContentChange={change}
       />
+      {banner}
     </div>
   );
 }
 
-interface DropdownFieldProps {
-  definition: CodexDetailDefinition;
-  initialValue: string;
-  entryId: string;
-  loadedVersion: number | null;
-  onVersionChange: (version: number) => void;
-}
-
-function DropdownField({
-  definition,
-  initialValue,
-  entryId,
-  loadedVersion,
-  onVersionChange,
-}: DropdownFieldProps) {
+function DropdownField(props: DetailValueFieldProps) {
   const { t } = useTranslation();
-  const [value, setValue] = useState(initialValue);
-  const loadedVersionRef = useRef(loadedVersion);
-
-  useEffect(() => {
-    loadedVersionRef.current = loadedVersion;
-  }, [loadedVersion]);
-
-  let options: string[];
-  try {
-    const config = JSON.parse(definition.fieldConfig ?? "{}") as {
-      options?: string[];
-    };
-    options = config.options ?? [];
-  } catch {
-    options = [];
-  }
-
-  const handleChange = async (newValue: string) => {
-    setValue(newValue);
-    try {
-      const saved = await upsertValue(
-        entryId,
-        definition.id,
-        newValue,
-        loadedVersionRef.current === null
-          ? undefined
-          : { baseVersion: loadedVersionRef.current },
-      );
-      loadedVersionRef.current = saved.version;
-      onVersionChange(saved.version);
-    } catch (error) {
-      if (error instanceof DetailValueVersionConflictError) {
-        toast.error(t("codex.detail.editConflict"));
-      } else {
-        throw error;
-      }
-    }
-  };
+  const { definition } = props;
+  const { value, commit, banner } = useDetailValueSave(props);
+  const options = parseDropdownOptions(definition.fieldConfig);
 
   return (
-    <div data-testid={`detail-field-${definition.id}`}>
+    <div data-testid={`detail-field-${definition.id}`} className="space-y-1">
       <select
         data-testid={`detail-field-dropdown-${definition.id}`}
         value={value}
-        onChange={(e) => void handleChange(e.target.value)}
+        onChange={(e) => commit(e.target.value)}
         className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
       >
         <option value="">{t("codex.detail.selectPlaceholder")}</option>
@@ -164,41 +76,30 @@ function DropdownField({
           </option>
         ))}
       </select>
+      {banner}
     </div>
   );
 }
 
-interface ReferenceFieldProps {
-  definition: CodexDetailDefinition;
-  initialValue: string;
-  entryId: string;
+interface ReferenceFieldProps extends DetailValueFieldProps {
   projectId: string;
-  loadedVersion: number | null;
-  onVersionChange: (version: number) => void;
 }
 
-function ReferenceField({
-  definition,
-  initialValue,
-  entryId,
-  projectId,
-  loadedVersion,
-  onVersionChange,
-}: ReferenceFieldProps) {
+function ReferenceField(props: ReferenceFieldProps) {
   const { t } = useTranslation();
-  const [refId, setRefId] = useState(initialValue);
-  const [resolvedName, setResolvedName] = useState<string | null>(null);
+  const { definition, projectId } = props;
+  const { value: refId, commit, banner } = useDetailValueSave(props);
+  const [resolvedName, setResolvedName] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
-  const loadedVersionRef = useRef(loadedVersion);
-
-  useEffect(() => {
-    loadedVersionRef.current = loadedVersion;
-  }, [loadedVersion]);
+  const name = resolvedName?.id === refId ? resolvedName.name : refId;
 
   // 保存されているのは entry ID。表示用に名前を解決する。
-  // 未解決時は上書きしない（選択直後の楽観表示を消さないため。
-  // refId の変更経路は選択/クリアのみなので stale 化しない）
+  // 未解決時は選択直後の楽観表示を残す。
+  // 再読み込みで参照先が変わった時は、今の参照先の名前だけを表示する。
   useEffect(() => {
     if (!refId) {
       setResolvedName(null);
@@ -206,79 +107,55 @@ function ReferenceField({
     }
     let cancelled = false;
     void getCodexEntry(projectId, refId).then((entry) => {
-      if (!cancelled && entry) setResolvedName(entry.name);
+      if (!cancelled && entry) setResolvedName({ id: refId, name: entry.name });
     });
     return () => {
       cancelled = true;
     };
   }, [refId, projectId]);
 
-  const persist = async (nextId: string) => {
-    try {
-      const saved = await upsertValue(
-        entryId,
-        definition.id,
-        nextId,
-        loadedVersionRef.current === null
-          ? undefined
-          : { baseVersion: loadedVersionRef.current },
-      );
-      loadedVersionRef.current = saved.version;
-      onVersionChange(saved.version);
-    } catch (error) {
-      if (error instanceof DetailValueVersionConflictError) {
-        toast.error(t("codex.detail.editConflict"));
-      } else {
-        throw error;
-      }
-    }
-  };
-
-  const handleSelect = async (selected: CodexEntry) => {
+  const handleSelect = (selected: CodexEntry) => {
     // パレットの FTS5 検索は project スコープを持たないため、ここで弾く
     if (selected.projectId !== projectId) {
       toast.error(t("codex.detail.referenceCrossProject"));
       return;
     }
-    setRefId(selected.id);
-    setResolvedName(selected.name);
+    setResolvedName({ id: selected.id, name: selected.name });
     setPickerOpen(false);
-    await persist(selected.id);
+    commit(selected.id);
   };
 
-  const handleClear = async () => {
-    setRefId("");
+  const handleClear = () => {
     setResolvedName(null);
-    await persist("");
+    commit("");
   };
 
   return (
-    <div
-      ref={anchorRef}
-      data-testid={`detail-field-${definition.id}`}
-      className="flex items-center gap-1"
-    >
-      <button
-        type="button"
-        data-testid={`detail-field-ref-${definition.id}`}
-        onClick={() => setPickerOpen(true)}
-        className={`min-w-0 flex-1 truncate rounded-md border border-input bg-background px-2 py-1.5 text-left text-sm hover:bg-accent ${
-          refId ? "" : "text-muted-foreground"
-        }`}
-      >
-        {refId ? (resolvedName ?? refId) : t("codex.detail.selectReference")}
-      </button>
-      {refId && (
+    <div data-testid={`detail-field-${definition.id}`} className="space-y-1">
+      <div ref={anchorRef} className="flex items-center gap-1">
         <button
           type="button"
-          data-testid={`detail-field-ref-clear-${definition.id}`}
-          onClick={() => void handleClear()}
-          className="rounded p-1 text-muted-foreground hover:bg-accent"
-          title={t("common.delete")}
+          data-testid={`detail-field-ref-${definition.id}`}
+          onClick={() => setPickerOpen(true)}
+          className={`min-w-0 flex-1 truncate rounded-md border border-input bg-background px-2 py-1.5 text-left text-sm hover:bg-accent ${
+            refId ? "" : "text-muted-foreground"
+          }`}
         >
-          <X className="h-3 w-3" />
+          {refId ? name : t("codex.detail.selectReference")}
         </button>
-      )}
+        {refId && (
+          <button
+            type="button"
+            data-testid={`detail-field-ref-clear-${definition.id}`}
+            onClick={handleClear}
+            className="rounded p-1 text-muted-foreground hover:bg-accent"
+            title={t("common.delete")}
+          >
+            <X className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+      {banner}
       <PinEntryDialog
         open={pickerOpen}
         anchorRef={anchorRef}
@@ -286,7 +163,7 @@ function ReferenceField({
         selectionMode="single"
         selectedId={refId || null}
         title={definition.name}
-        onSelect={(selected) => void handleSelect(selected)}
+        onSelect={handleSelect}
         onClose={() => setPickerOpen(false)}
       />
     </div>
@@ -298,7 +175,7 @@ interface DetailFieldRowProps {
   definition: CodexDetailDefinition;
   currentValue: string;
   loadedVersion: number | null;
-  onVersionChange: (definitionId: string, version: number) => void;
+  onValueSaved: (definitionId: string, row: DetailValueBase) => void;
   onToggleContext: (def: CodexDetailDefinition) => Promise<void>;
   /** フェーズプレビュー中の解決値（undefined = このフィールドに上書きなし） */
   previewValue?: string | null;
@@ -310,12 +187,7 @@ interface DetailFieldRowProps {
   overrideValue?: string | null;
   /** 以前の applicable Phase から継承した解決値（undefined = Base を継承） */
   inheritedValue?: string | null;
-  /** leftShowing は、欄が外れた後の保存の時だけ渡す（外れる時の保存済みの値）。 */
-  onUpsertOverride: (
-    definitionId: string,
-    value: string | null,
-    leftShowing?: string,
-  ) => void;
+  onUpsertOverride: (definitionId: string, value: string | null) => void;
   onDeleteOverride: (definitionId: string) => void;
 }
 
@@ -328,75 +200,64 @@ function parseDropdownOptions(fieldConfig: string | null): string[] {
   }
 }
 
-/** 段階の独自テキスト。打った時だけ保存し、打っていない間は今の値に追従する。 */
-function OverrideTextInput({
-  testId,
-  value,
-  onCommit,
-}: {
-  testId: string;
-  value: string;
-  onCommit: (value: string, leftShowing?: string) => void;
+function PhaseOverrideEditor({
+  entryId,
+  definition,
+  activePhase,
+  overrideValue,
+  basePlain,
+  onDraftChange,
+}: Pick<DetailFieldRowProps, "entryId" | "definition" | "overrideValue"> & {
+  activePhase: NonNullable<DetailFieldRowProps["activePhase"]>;
+  basePlain: string;
+  onDraftChange: (hasDraft: boolean) => void;
 }) {
-  const ref = useRef<HTMLInputElement>(null);
-  const typedRef = useRef(false);
-  const sentRef = useRef<string | null>(null);
-  const lastSentRef = useRef<string | null>(null);
-  // 欄が外れた後は、最後の描画の値と書き先（その段階）を使う。
-  const latestRef = useRef({ value, onCommit });
-  useLayoutEffect(() => {
-    latestRef.current = { value, onCommit };
-  });
-  // 打ち始めた時の値と書き先。打つ間に外で変わったら、こちらで書く（版の照合で拒まれる）。
-  const startRef = useRef<typeof latestRef.current | null>(null);
-  // 段階が切り替わると、欄は blur なしで外れる。打ちかけは前の段階へ保存する。
-  useLayoutEffect(() => {
-    const input = ref.current;
-    return () => {
-      const latest = latestRef.current;
-      if (!input || !typedRef.current) return;
-      if (input.value === latest.value || input.value === sentRef.current)
-        return;
-      const start = startRef.current;
-      const outside =
-        start &&
-        start.value !== latest.value &&
-        latest.value !== lastSentRef.current;
-      const from = outside ? start : latest;
-      from.onCommit(input.value, from.value);
-    };
-  }, []);
-  // Undo などで値が変わっても古い文字が残ると、離れた時に書き戻してしまう。
-  useEffect(() => {
-    const input = ref.current;
-    if (!input) return;
-    if (input.value === value) {
-      typedRef.current = false;
-      startRef.current = null;
-    } else if (!typedRef.current) input.value = value;
-  }, [value]);
+  const { t } = useTranslation();
+  const { value, change, commit, flush, banner, hasDraft } =
+    usePhaseOverrideSave(
+      entryId,
+      activePhase.id,
+      definition.id,
+      overrideValue,
+      activePhase.version,
+    );
+  // 外で行が消えても、下書きの所有者と帯はこの段階の欄に残す。
+  useLayoutEffect(() => onDraftChange(hasDraft), [onDraftChange, hasDraft]);
+  if (overrideValue === undefined && !hasDraft) return null;
+
   return (
-    <input
-      ref={ref}
-      type="text"
-      data-testid={testId}
-      defaultValue={value}
-      onChange={(e) => {
-        typedRef.current = e.target.value !== value;
-        if (typedRef.current) startRef.current ??= latestRef.current;
-        else startRef.current = null;
-        sentRef.current = null;
-      }}
-      onBlur={(e) => {
-        if (typedRef.current && e.target.value !== value) {
-          sentRef.current = e.target.value;
-          lastSentRef.current = e.target.value;
-          onCommit(e.target.value);
-        }
-        startRef.current = null;
-      }}
-      className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
-    />
+    <div className="border-l-2 border-primary pl-2">
+      {definition.fieldType === "dropdown" ? (
+        <select
+          data-testid={`detail-field-override-select-${definition.id}`}
+          value={value}
+          onChange={(e) => commit(e.target.value)}
+          className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+        >
+          <option value="">{t("codex.detail.selectPlaceholder")}</option>
+          {parseDropdownOptions(definition.fieldConfig).map((opt) => (
+            <option key={opt} value={opt}>
+              {opt}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <input
+          type="text"
+          data-testid={`detail-field-override-input-${definition.id}`}
+          value={value}
+          onChange={(e) => change(e.target.value)}
+          onBlur={() => void flush().catch(() => {})}
+          className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+        />
+      )}
+      {banner}
+      {basePlain && (
+        <p className="mt-0.5 text-[11px] text-muted-foreground">
+          Base: {basePlain}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -405,7 +266,7 @@ function DetailFieldRow({
   definition,
   currentValue,
   loadedVersion,
-  onVersionChange,
+  onValueSaved,
   onToggleContext,
   previewValue,
   previewMode,
@@ -416,8 +277,11 @@ function DetailFieldRow({
   onDeleteOverride,
 }: DetailFieldRowProps) {
   const { t } = useTranslation();
+  const [draftPhaseId, setDraftPhaseId] = useState<string | null>(null);
   const basePlain = detailValueToPlainText(currentValue);
   const hasOverride = overrideValue !== undefined;
+  const showOverride =
+    activePhase && (hasOverride || draftPhaseId === activePhase.id);
   const hasInheritedValue = inheritedValue !== undefined;
   const inheritedPlain = hasInheritedValue
     ? detailValueToPlainText(inheritedValue)
@@ -433,7 +297,7 @@ function DetailFieldRow({
       <div className="flex items-center justify-between">
         <label className="text-xs font-medium">{definition.name}</label>
         <div className="flex items-center gap-0.5">
-          {!previewMode && activePhase && !hasOverride && (
+          {!previewMode && activePhase && !showOverride && (
             <button
               type="button"
               data-testid={`detail-field-override-add-${definition.id}`}
@@ -479,6 +343,19 @@ function DetailFieldRow({
         </div>
       </div>
 
+      {!previewMode && activePhase && (
+        <PhaseOverrideEditor
+          key={activePhase.id}
+          activePhase={activePhase}
+          entryId={entryId}
+          definition={definition}
+          overrideValue={overrideValue}
+          basePlain={basePlain}
+          onDraftChange={(hasDraft) =>
+            setDraftPhaseId(hasDraft ? activePhase.id : null)
+          }
+        />
+      )}
       {previewMode ? (
         // フェーズプレビュー: 解決値（上書きなしは base）を読み取り専用表示
         <div
@@ -502,40 +379,7 @@ function DetailFieldRow({
             </p>
           )}
         </div>
-      ) : hasOverride && activePhase ? (
-        // アクティブフェーズの上書きを編集（base には触れない）
-        <div className="border-l-2 border-primary pl-2">
-          {definition.fieldType === "dropdown" ? (
-            <select
-              data-testid={`detail-field-override-select-${definition.id}`}
-              value={overrideValue ?? ""}
-              onChange={(e) => onUpsertOverride(definition.id, e.target.value)}
-              className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
-            >
-              <option value="">{t("codex.detail.selectPlaceholder")}</option>
-              {parseDropdownOptions(definition.fieldConfig).map((opt) => (
-                <option key={opt} value={opt}>
-                  {opt}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <OverrideTextInput
-              key={activePhase.id}
-              testId={`detail-field-override-input-${definition.id}`}
-              value={overrideValue ?? ""}
-              onCommit={(value, leftShowing) =>
-                onUpsertOverride(definition.id, value, leftShowing)
-              }
-            />
-          )}
-          {basePlain && (
-            <p className="mt-0.5 text-[11px] text-muted-foreground">
-              Base: {basePlain}
-            </p>
-          )}
-        </div>
-      ) : activePhase && hasInheritedValue ? (
+      ) : showOverride ? null : activePhase && hasInheritedValue ? (
         // The active Phase does not own an override, but an earlier applicable
         // Phase does. Show that effective value without editing the earlier
         // Phase (the Layers button creates a new override on activePhase).
@@ -561,35 +405,26 @@ function DetailFieldRow({
           {definition.fieldType === "text" && (
             <TextField
               definition={definition}
-              initialValue={currentValue}
               entryId={entryId}
-              loadedVersion={loadedVersion}
-              onVersionChange={(version) =>
-                onVersionChange(definition.id, version)
-              }
+              initial={{ value: currentValue, version: loadedVersion }}
+              onSaved={(row) => onValueSaved(definition.id, row)}
             />
           )}
           {definition.fieldType === "dropdown" && (
             <DropdownField
               definition={definition}
-              initialValue={currentValue}
               entryId={entryId}
-              loadedVersion={loadedVersion}
-              onVersionChange={(version) =>
-                onVersionChange(definition.id, version)
-              }
+              initial={{ value: currentValue, version: loadedVersion }}
+              onSaved={(row) => onValueSaved(definition.id, row)}
             />
           )}
           {definition.fieldType === "codex_reference" && (
             <ReferenceField
               definition={definition}
-              initialValue={currentValue}
               entryId={entryId}
               projectId={definition.projectId}
-              loadedVersion={loadedVersion}
-              onVersionChange={(version) =>
-                onVersionChange(definition.id, version)
-              }
+              initial={{ value: currentValue, version: loadedVersion }}
+              onSaved={(row) => onValueSaved(definition.id, row)}
             />
           )}
         </>
@@ -608,7 +443,11 @@ interface DetailsSectionProps {
   activeResolvedDetailValues?: ReadonlyMap<string, string | null> | null;
 }
 
-export function DetailsSection({
+export function DetailsSection(props: DetailsSectionProps) {
+  return <EntryDetailsSection key={props.entry.id} {...props} />;
+}
+
+function EntryDetailsSection({
   entry,
   activePhase = null,
   previewDetailValues = null,
@@ -617,8 +456,8 @@ export function DetailsSection({
   const { t } = useTranslation();
   const [definitions, setDefinitions] = useState<CodexDetailDefinition[]>([]);
   const [valuesMap, setValuesMap] = useState<Map<string, string>>(new Map());
-  const [valueVersions, setValueVersions] = useState<Map<string, number>>(
-    new Map(),
+  const [valueVersions, setValueVersions] = useState(
+    new Map<string, number | null>(),
   );
   const [isLoading, setIsLoading] = useState(true);
   const [isManageOpen, setIsManageOpen] = useState(false);
@@ -687,27 +526,11 @@ export function DetailsSection({
   const handleUpsertOverride = async (
     definitionId: string,
     value: string | null,
-    leftShowing?: string,
   ) => {
     if (!activePhase) return;
-    let baseVersion = activePhase.version;
-    // 欄が外れた後の保存：起点の変更などで段階の版が進んでいても、この項目の上書きが
-    // 残っていて値が変わっていなければ今の版で書く。
-    if (leftShowing !== undefined) {
-      const { phasesByEntry, detailOverrides } = usePhaseStore.getState();
-      const row = detailOverrides[activePhase.id]?.find(
-        (r) => r.definitionId === definitionId,
-      );
-      const phase = phasesByEntry?.[entry.id]?.find(
-        (p) => p.id === activePhase.id,
-      );
-      if (phase && row && (row.value ?? "") === leftShowing) {
-        baseVersion = phase.version;
-      }
-    }
     try {
       await upsertDetailOverride(activePhase.id, definitionId, value, {
-        baseVersion,
+        baseVersion: activePhase.version,
       });
     } catch (error) {
       if (error instanceof PhaseVersionConflictError) {
@@ -785,12 +608,13 @@ export function DetailsSection({
               definition={def}
               currentValue={valuesMap.get(def.id) ?? ""}
               loadedVersion={valueVersions.get(def.id) ?? null}
-              onVersionChange={(definitionId, version) => {
-                setValueVersions((prev) => {
-                  const next = new Map(prev);
-                  next.set(definitionId, version);
-                  return next;
-                });
+              onValueSaved={(definitionId, row) => {
+                setValuesMap((prev) =>
+                  new Map(prev).set(definitionId, row.value ?? ""),
+                );
+                setValueVersions((prev) =>
+                  new Map(prev).set(definitionId, row.version),
+                );
               }}
               onToggleContext={handleToggleContext}
               previewMode={previewMode}
@@ -809,8 +633,8 @@ export function DetailsSection({
                   ? activeResolvedDetailValues.get(def.id)
                   : undefined
               }
-              onUpsertOverride={(definitionId, value, leftShowing) => {
-                void handleUpsertOverride(definitionId, value, leftShowing);
+              onUpsertOverride={(definitionId, value) => {
+                void handleUpsertOverride(definitionId, value);
               }}
               onDeleteOverride={(definitionId) => {
                 void handleDeleteOverride(definitionId);

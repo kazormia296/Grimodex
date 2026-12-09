@@ -117,6 +117,12 @@ it.each([
   ],
   ["注入の欄がない", withoutInjection, ledger, "injection_missing"],
   [
+    "注入が世代 0 の到着を待っている",
+    { ...checkpoint, injection: { items: [], unrecorded: false, awaiting: 0 } },
+    ledger,
+    "injection_awaiting",
+  ],
+  [
     "注入に未記録の印がある",
     { ...checkpoint, injection: { items: [], unrecorded: true } },
     ledger,

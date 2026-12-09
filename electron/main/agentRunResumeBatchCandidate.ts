@@ -62,8 +62,8 @@ export async function readBatchResumeCandidate(
     return stop("ineligible_view");
 
   const saved = await readPersistence(reader, request, view);
-  if (saved.assistantMessageComplete || saved.assistantPartial)
-    return stop("assistant_persisted");
+  // 満了・再開中の部分保存は batch_resume で続けられる（DR-A3R-26）。
+  if (saved.assistantMessageComplete) return stop("assistant_persisted");
   const state = await readInterruptedOrigin(reader, view);
   if (!state.checkpoint) return unavailable();
   const { origin, checkpoint, digest } = state;
@@ -158,11 +158,13 @@ export async function readBatchResumeCandidate(
     pending: [view.pendingId, view.pendingVersion] as const,
     digest,
     batch: assembled.batch,
+    hasReissueCard: assembled.hasReissueCard,
+    reissueCardToolCallId: assembled.reissueCardToolCallId,
     strippedToolCallIds: assembled.strippedToolCallIds,
   };
 }
 
-type Candidate = Extract<
+export type BatchResumeCandidate = Extract<
   Awaited<ReturnType<typeof readBatchResumeCandidate>>,
   { kind: "candidate" }
 >;
@@ -171,20 +173,32 @@ export async function readBatchResumeBeforeClaim(
   view: RunView,
   readCandidate: () => ReturnType<typeof readBatchResumeCandidate>,
 ) {
-  if (view.waitingFor !== null) return stop("waiting");
+  if (view.waitingFor !== null && view.waitingFor !== "approval")
+    return stop("waiting");
   const result = await readCandidate();
-  return result.kind === "candidate" &&
-    result.pending.some((value) => value !== null)
-    ? stop("pending")
-    : result;
+  if (result.kind !== "candidate") return result;
+  const [id, version] = result.pending;
+  const matches =
+    view.waitingFor === "approval"
+      ? result.hasReissueCard &&
+        result.reissueCardToolCallId !== null &&
+        id !== null &&
+        version !== null
+      : id === null && version === null;
+  return matches ? result : stop("pending");
 }
 
-export function isSameBatchCandidate(a: Candidate, b: Candidate): boolean {
+export function isSameBatchCandidate(
+  a: BatchResumeCandidate,
+  b: BatchResumeCandidate,
+): boolean {
   const aStrips = new Set(a.strippedToolCallIds);
   const bStrips = new Set(b.strippedToolCallIds);
   return (
     a.step === b.step &&
     a.digest === b.digest &&
+    a.hasReissueCard === b.hasReissueCard &&
+    a.reissueCardToolCallId === b.reissueCardToolCallId &&
     canonicalJson(a.batch) === canonicalJson(b.batch) &&
     canonicalJson(a.adopted) === canonicalJson(b.adopted) &&
     canonicalJson(a.ledger) === canonicalJson(b.ledger) &&

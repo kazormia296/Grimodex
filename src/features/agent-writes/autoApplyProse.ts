@@ -30,6 +30,7 @@ export type AutoApplySkipReason =
   | "inline-ai-pending"
   | "stale-base-version"
   | "already-finalized"
+  | "deferred"
   | "authority-changed";
 
 export interface AutoApplyOutcome {
@@ -318,6 +319,9 @@ export async function autoApplyProseProposal(
       break;
     } catch (error) {
       if (!atomic || !isRejectedProseApply(error)) throw error;
+      if (error.message.includes("prose staging entry is deferred")) {
+        return { applied: false, reason: "deferred" };
+      }
       // ほかの適用や手動の採用・破棄が先に確定した。何も書かれていない。
       if (error.message.includes("not in proposed status")) {
         return { applied: false, reason: "already-finalized" };

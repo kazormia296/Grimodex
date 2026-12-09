@@ -380,4 +380,4 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 
 **残る制限**
 
-- `set_event_participants` の照合は、まだ event の版だけで、12.3 の参加者の hash が未接続。承認の旗を開ける前の必須。
+- `set_event_participants` の照合は、event の版に加えて参加者の hash（12.3）を使う（2026-12-09 に接続）。出し直しで参加者が読めない時は `unavailable` にする（`superseded` は呼び手が承認を無効にするので、一時的な読みの失敗で承認を消さない）。開く時の読みだけ参加者が読めないと、理由は `input_unsupported` でなく `target_changed` になる（開かないことは同じ）。

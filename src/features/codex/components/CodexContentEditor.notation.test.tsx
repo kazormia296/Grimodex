@@ -11,6 +11,7 @@ import { useSceneContentStore } from "@/features/editor/sceneContentStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import StarterKit from "@tiptap/starter-kit";
 import { getEditorExtensions } from "@/features/editor/extensions";
+import { AuthorshipCodeBlock } from "@/features/attribution/AuthorshipCodeBlock";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import {
@@ -598,7 +599,7 @@ describe("詳細欄の打鍵の自動変換（中央と同じ設定）", () => {
 });
 
 describe("素の欄（basic）", () => {
-  it("拡張、読み方、打鍵、守りは StarterKit と帰属だけのまま", async () => {
+  it("拡張は StarterKit と出典用の差し替えだけで、読み方、打鍵、守りは従来どおり", async () => {
     const { saved } = await open(JSON.stringify(docOf(para("元の本文"))), {
       basic: true,
     });
@@ -607,7 +608,11 @@ describe("素の欄（basic）", () => {
       currentEditor().extensionManager.extensions.map((e) => e.name),
     ).toEqual(
       new Editor({
-        extensions: [StarterKit.configure(), AuthorshipMark],
+        extensions: [
+          StarterKit.configure({ codeBlock: false }),
+          AuthorshipCodeBlock,
+          AuthorshipMark,
+        ],
       }).extensionManager.extensions.map((e) => e.name),
     );
     act(() => {

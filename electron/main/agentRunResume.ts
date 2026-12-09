@@ -181,15 +181,18 @@ export async function resumeInterruptedRun(
         const operation = reader.port.resumeOperation(adoption, fingerprint);
         if (operation === "conflict") return { status: "conflict" };
         const replay = operation === "replay";
+        const batchReplay = replay && view.ledgerEntryCount > 0;
         if (
           view.turnId === operationId ||
           (replay
             ? !view.ownedByCaller ||
-              view.status !== "running" ||
+              (view.status !== "running" &&
+                !(batchReplay && view.status === "waiting_approval")) ||
               view.version !== expectedVersion + 1
             : view.status !== "interrupted" || view.version !== expectedVersion)
         )
           return { status: "conflict" };
+        if (batchReplay) return { status: "not_resumable" };
         if (!replay && view.ledgerEntryCount > 0)
           return claimBatchResume({
             request,

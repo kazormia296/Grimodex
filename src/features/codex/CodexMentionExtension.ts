@@ -1,7 +1,9 @@
 import Mention from "@tiptap/extension-mention";
 import type { SuggestionProps } from "@tiptap/suggestion";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import { useCodexStore } from "@/features/codex/codexStore";
 
 export type MentionRole = "mentioned" | "actor" | "target";
@@ -242,7 +244,7 @@ export function createCodexMentionExtension(
         id: e.id,
         name: e.name,
         typeLabel: e.type,
-        summary: e.summary ?? undefined,
+        summary: summaryPlainOrNull(e.summary) ?? undefined,
         source: e,
       }));
     const extra = options?.extraItems

@@ -1,7 +1,13 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { useRef } from "react";
-import { render, screen, cleanup, fireEvent } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  cleanup,
+  fireEvent,
+} from "@testing-library/react";
 import { InlineAIToolbar } from "./InlineAIToolbar";
 import { useInlineAiStore } from "./inlineAiStore";
 import type { InlineAiStatus } from "./inlineAiTypes";
@@ -19,11 +25,15 @@ function Harness({
   onAccept = () => {},
   onReject = () => {},
   onRetry = () => {},
+  onDefer,
+  applying,
 }: {
   isOwner?: boolean;
   onAccept?: () => void;
   onReject?: () => void;
   onRetry?: () => void;
+  onDefer?: () => void;
+  applying?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   return (
@@ -33,6 +43,7 @@ function Harness({
         onAccept={onAccept}
         onReject={onReject}
         onRetry={onRetry}
+        {...{ onDefer, applying }}
         anchorRef={ref}
         isOwner={isOwner}
       />
@@ -55,6 +66,29 @@ afterEach(async () => {
 });
 
 describe("InlineAIToolbar visibility", () => {
+  it("stagingId のある差分だけに『あとで』を出し、反映中と成否不明の間は無効にする", () => {
+    const onDefer = vi.fn();
+    const later = () => screen.queryByRole("button", { name: "あとで" });
+    setStatus("diffShown");
+    const { rerender } = render(<Harness onDefer={onDefer} />);
+    expect(later()).toBeNull();
+
+    act(() => useInlineAiStore.setState({ stagingId: "ps1" }));
+    expect(later()).toBeEnabled();
+    fireEvent.click(later()!);
+    expect(onDefer).toHaveBeenCalledOnce();
+
+    rerender(<Harness onDefer={onDefer} applying />);
+    expect(later()).toBeDisabled();
+    rerender(<Harness onDefer={onDefer} />);
+    act(() => useInlineAiStore.setState({ stagedProseUncertain: true }));
+    expect(later()).toBeDisabled();
+
+    for (const status of ["generating", "error", "idle"] as const) {
+      act(() => setStatus(status));
+      expect(later()).toBeNull();
+    }
+  });
   it("renders nothing when idle", () => {
     setStatus("idle");
     render(<Harness />);
@@ -174,6 +208,21 @@ describe("InlineAIToolbar profile activation terminal (DA-2 D-10 (a))", () => {
 });
 
 describe("InlineAIToolbar keybindings", () => {
+  it("ボタンにフォーカスがある間は Tab と Shift+Tab を奪わず、Esc は破棄する", () => {
+    const onAccept = vi.fn();
+    const onReject = vi.fn();
+    setStatus("diffShown");
+    render(<Harness onAccept={onAccept} onReject={onReject} />);
+    const reject = screen.getByRole("button", { name: /^破棄/ });
+    reject.focus();
+    expect(reject).toHaveFocus();
+    for (const shiftKey of [false, true]) {
+      expect(fireEvent.keyDown(reject, { key: "Tab", shiftKey })).toBe(true);
+    }
+    expect(onAccept).not.toHaveBeenCalled();
+    fireEvent.keyDown(reject, { key: "Escape" });
+    expect(onReject).toHaveBeenCalledOnce();
+  });
   it("Tab accepts only while diffShown", () => {
     const onAccept = vi.fn();
     setStatus("diffShown");

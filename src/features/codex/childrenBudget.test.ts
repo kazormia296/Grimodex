@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   getChildrenFromArray,
   getDescendantsBFS,
@@ -199,6 +200,27 @@ describe("buildChildrenContext", () => {
     const result = buildChildrenContext([CHILD_A], 1000);
     expect(result).toContain("ChildA");
     expect(result).toContain("Child A summary");
+  });
+
+  it("counts the plain text of a child document summary against the budget", () => {
+    const child = { ...CHILD_A, summary: summaryDocFromPlain("テストの概要") };
+    const line = "  - ChildA: テストの概要";
+    expect(buildChildrenContext([child], line.length)).toBe(line);
+  });
+
+  it("uses resolved body when an empty document overrides a child summary", () => {
+    const resolved = new Map([
+      [
+        CHILD_A.id,
+        {
+          summary: summaryDocFromPlain(""),
+          content: '{"text":"テストの本文"}',
+        },
+      ],
+    ]);
+    expect(buildChildrenContext([CHILD_A], 1000, resolved)).toBe(
+      "  - ChildA: テストの本文",
+    );
   });
 
   it("stops adding entries when budget is exhausted", () => {

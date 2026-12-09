@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
+import { hasStagedProsePreview } from "../inlineAi/stagedProsePreview";
 import type { DocumentKey } from "../document/documentKey";
 import {
   bindInlineAiPrompt,
@@ -22,6 +24,7 @@ import { buildBeatMessages, type BeatPromptInput } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
 import {
   appendBeatChunk,
+  beginBeatStream,
   ensureGeneratedBlock,
   findBeatById,
   findGeneratedBlockForBeat,
@@ -135,14 +138,11 @@ export type BeatGenerationStatus = "idle" | "generating" | "error";
 export interface BeatGenerationState {
   status: BeatGenerationStatus;
   error: string | null;
-  /** Active stream cleanup; calling it stops listening (does not abort backend). */
-  cleanup: (() => void) | null;
 }
 
 const INITIAL_STATE: BeatGenerationState = {
   status: "idle",
   error: null,
-  cleanup: null,
 };
 
 /**
@@ -167,141 +167,137 @@ export function useBeatGeneration(
   // onDone / onError / re-entrant generate() can read+clear it without going
   // through React state (which is async and would race with chunk events).
   const cleanupRef = useRef<(() => void) | null>(null);
-  // In-flight guard: synchronously prevents a double-click from registering
-  // two parallel listeners while React is still flushing the "generating"
-  // state update.
-  const inFlightRef = useRef(false);
-
-  const releaseCleanup = useCallback(() => {
-    cleanupRef.current?.();
-    cleanupRef.current = null;
-    inFlightRef.current = false;
-  }, []);
+  const releaseCleanup = useCallback(() => cleanupRef.current?.(), []);
 
   // Tear down active listeners when the NodeView unmounts (otherwise a beat
   // deleted mid-stream leaves event listeners alive forever).
-  useEffect(() => {
-    return () => {
-      cleanupRef.current?.();
-      cleanupRef.current = null;
-      inFlightRef.current = false;
-    };
-  }, []);
+  useEffect(() => releaseCleanup, [editor, beatId, sceneId, releaseCleanup]);
 
   const generate = useCallback(async () => {
     if (!editor || !sceneId) return;
-    if (inFlightRef.current) return;
-    if (isEditorLockedByInlineAiPeer(editor)) return;
+    if (cleanupRef.current) return;
+    if (isEditorBusyWithInlineAi(editor)) {
+      guardInlineAiPending();
+      return;
+    }
     // Defense: bodyWrite がポリシーで OFF なら Beat 生成を弾く。生成ボタンは
     // hide されるが、その判定とは独立に実アクションを最上部でゲートする。
     if (blockIfPolicyOff("bodyWrite")) return;
     if (blockIfUnlicensed()) return;
     if (isInlineAiPhaseBodyBlocked(documentKey)) return;
 
-    const doc = editor.state.doc;
-    const auditAuthority = captureAiOperationAuthority(
-      useTreeStore.getState().projectId,
-      sceneId,
-    );
-    const result = await buildBeatContextForGeneration(
-      editor,
-      beatId,
-      sceneId,
-      auditAuthority.projectId,
-    );
-    if (!result.ok) {
-      // Only the missing-instructions case surfaces as an error; a vanished
-      // beat (deleted mid-flight) stays silent like before.
-      if (result.reason === "empty-instructions") {
-        setState({
-          status: "error",
-          error: "Beat has no instructions",
-          cleanup: null,
-        });
-      }
-      return;
-    }
-    const ctx = result.ctx;
-    const { instructions, beatType, node, codexEntries } = ctx;
-
-    // C-2: Build "pending beats" section if injection is enabled.
-    const injectEnabled = useSettingsStore
-      .getState()
-      .getBoolean("beat.injectIntoContext", true);
-    let pendingBeatsSection: string | undefined;
-    if (injectEnabled) {
-      const unplacedBeats = useUnplacedBeatsStore.getState().getBeats(sceneId);
-      pendingBeatsSection = buildPendingBeatsSection({
-        sceneDocJson: doc.toJSON(),
-        unplacedBeats,
-        resolveCharacterName: (id) =>
-          codexEntries.find((e) => e.id === id)?.name ?? null,
-        currentBeatId: beatId,
-        scenePovCharacterId: node?.povCharacterId ?? null,
-      });
-    }
-
-    const promptInput: BeatPromptInput = {
-      instructions,
-      beatType,
-      projectTitle: ctx.projectTitle,
-      sceneTitle: ctx.sceneTitle,
-      sceneTextSoFar: ctx.sceneTextSoFar,
-      povName: ctx.povName,
-      pendingBeatsSection,
-      lang: ctx.lang,
-      codexSummaries: ctx.codexSummaries,
-      customInstruction: useSettingsStore
-        .getState()
-        .get("aiPrompt.custom.beat", ""),
+    let endStream: (() => void) | undefined;
+    let streamCleanup: (() => void) | undefined;
+    const release = () => {
+      if (!isActive()) return;
+      cleanupRef.current = null;
+      editor.off("destroy", release);
+      endStream?.();
+      streamCleanup?.();
     };
-    const messages = bindInlineAiPrompt(
-      buildBeatMessages(promptInput),
-      documentKey,
-    );
-
-    assertAiOperationAuthorityCurrent(
-      auditAuthority,
-      useTreeStore.getState().projectId,
-    );
-    if (!ensureGeneratedBlock(editor, beatId)) return;
-
-    // Belt-and-suspenders: if a previous stream somehow left a cleanup behind
-    // (e.g. error path that bypassed releaseCleanup), unhook it now.
-    cleanupRef.current?.();
-    cleanupRef.current = null;
-
-    const beatModel = ctx.beatModel;
-    const resolvedModel = beatModel || null;
-    // マルチプロバイダ: beat がモデルを持つときは provider / variant / endpoint も
-    // 一緒に送る(別プロバイダのモデルがアクティブプロバイダの API へ誤送出される
-    // のを防ぐ)。継承(model=null)時は options 自体を渡さず backend 既定に委ねる。
-    const inlineAiOptions = resolvedModel
-      ? {
-          model: resolvedModel,
-          apiVariant: ctx.beatModelVariant,
-          provider: ctx.beatModelProvider,
-          endpointId: ctx.beatModelEndpointId,
-        }
-      : undefined;
-
-    const traceId = auditAuthority.operationId;
-    // One timestamp for the whole generation so streamed chunks share an
-    // identical authorship mark and merge into a single span (not one per chunk).
-    const generatedAt = new Date().toISOString();
-    inFlightRef.current = true;
-    setState({ status: "generating", error: null, cleanup: null });
-    let orphaned = false;
+    const isActive = () => cleanupRef.current === release;
     const reportError = (message: string, cause?: unknown) => {
-      releaseCleanup();
+      if (!isActive()) return;
+      release();
       setState({
         status: "error",
         error: cause instanceof InlineAiPhaseBodyBlockedError ? null : message,
-        cleanup: null,
       });
     };
+    cleanupRef.current = release;
+    editor.on("destroy", release);
 
     try {
+      const doc = editor.state.doc;
+      const auditAuthority = captureAiOperationAuthority(
+        useTreeStore.getState().projectId,
+        sceneId,
+      );
+      const result = await buildBeatContextForGeneration(
+        editor,
+        beatId,
+        sceneId,
+        auditAuthority.projectId,
+      );
+      if (!isActive() || editor.isDestroyed) return;
+      if (!result.ok) {
+        // Only the missing-instructions case surfaces as an error; a vanished
+        // beat (deleted mid-flight) stays silent like before.
+        if (result.reason === "empty-instructions") {
+          setState({
+            status: "error",
+            error: "Beat has no instructions",
+          });
+        }
+        return;
+      }
+      const ctx = result.ctx;
+      const { instructions, beatType, node, codexEntries } = ctx;
+
+      // C-2: Build "pending beats" section if injection is enabled.
+      const injectEnabled = useSettingsStore
+        .getState()
+        .getBoolean("beat.injectIntoContext", true);
+      let pendingBeatsSection: string | undefined;
+      if (injectEnabled) {
+        const unplacedBeats = useUnplacedBeatsStore
+          .getState()
+          .getBeats(sceneId);
+        pendingBeatsSection = buildPendingBeatsSection({
+          sceneDocJson: doc.toJSON(),
+          unplacedBeats,
+          resolveCharacterName: (id) =>
+            codexEntries.find((e) => e.id === id)?.name ?? null,
+          currentBeatId: beatId,
+          scenePovCharacterId: node?.povCharacterId ?? null,
+        });
+      }
+
+      const promptInput: BeatPromptInput = {
+        instructions,
+        beatType,
+        projectTitle: ctx.projectTitle,
+        sceneTitle: ctx.sceneTitle,
+        sceneTextSoFar: ctx.sceneTextSoFar,
+        povName: ctx.povName,
+        pendingBeatsSection,
+        lang: ctx.lang,
+        codexSummaries: ctx.codexSummaries,
+        customInstruction: useSettingsStore
+          .getState()
+          .get("aiPrompt.custom.beat", ""),
+      };
+      const messages = bindInlineAiPrompt(
+        buildBeatMessages(promptInput),
+        documentKey,
+      );
+
+      assertAiOperationAuthorityCurrent(
+        auditAuthority,
+        useTreeStore.getState().projectId,
+      );
+      if (!ensureGeneratedBlock(editor, beatId) || !isActive()) return;
+      endStream = beginBeatStream(editor);
+
+      const beatModel = ctx.beatModel;
+      const resolvedModel = beatModel || null;
+      // マルチプロバイダ: beat がモデルを持つときは provider / variant / endpoint も
+      // 一緒に送る(別プロバイダのモデルがアクティブプロバイダの API へ誤送出される
+      // のを防ぐ)。継承(model=null)時は options 自体を渡さず backend 既定に委ねる。
+      const inlineAiOptions = resolvedModel
+        ? {
+            model: resolvedModel,
+            apiVariant: ctx.beatModelVariant,
+            provider: ctx.beatModelProvider,
+            endpointId: ctx.beatModelEndpointId,
+          }
+        : undefined;
+
+      const traceId = auditAuthority.operationId;
+      // One timestamp for the whole generation so streamed chunks share an
+      // identical authorship mark and merge into a single span (not one per chunk).
+      const generatedAt = new Date().toISOString();
+      setState({ status: "generating", error: null });
       const cleanup = await sendInlineAiStream(
         messages,
         {
@@ -310,32 +306,36 @@ export function useBeatGeneration(
         },
         {
           onTextDelta: (delta) => {
-            if (orphaned) return;
+            if (!isActive()) return;
             // appendBeatChunk re-locates the block by beatId on every call,
             // so upstream edits don't drift the insertion point. If the block
             // (or its beat) has been deleted mid-stream, it returns false and
             // we stop applying further chunks.
-            const ok = appendBeatChunk(editor, beatId, delta, {
-              model: resolvedModel ?? DEFAULT_MODEL,
-              traceId,
-              timestamp: generatedAt,
-            });
-            if (!ok) {
-              orphaned = true;
-              releaseCleanup();
-              setState({
-                status: "error",
-                error: isEditorLockedByInlineAiPeer(editor)
-                  ? i18next.t("inlineAi.pendingBlocked")
-                  : "Beat was removed during generation",
-                cleanup: null,
+            try {
+              const ok = appendBeatChunk(editor, beatId, delta, {
+                model: resolvedModel ?? DEFAULT_MODEL,
+                traceId,
+                timestamp: generatedAt,
               });
+              if (!ok) {
+                reportError(
+                  hasStagedProsePreview(editor) ||
+                    isEditorBusyWithInlineAi(editor)
+                    ? i18next.t("inlineAi.pendingBlocked")
+                    : "Beat was removed during generation",
+                );
+              }
+            } catch (error) {
+              reportError(
+                error instanceof Error ? error.message : String(error),
+                error,
+              );
             }
           },
           onDone: (info) => {
-            if (orphaned) return;
-            releaseCleanup();
-            setState({ status: "idle", error: null, cleanup: null });
+            if (!isActive()) return;
+            release();
+            setState(INITIAL_STATE);
             // N4: Beat 生成の usage を台帳に記録する。
             void recordAiUsage({
               surface: "beat",
@@ -374,16 +374,17 @@ export function useBeatGeneration(
         },
         inlineAiOptions,
       );
-      cleanupRef.current = cleanup;
-      // If onDone fired between sendInlineAiStream resolving and us assigning
-      // the cleanup ref above, it would have set cleanupRef to null already
-      // and we'd just be storing a no-op. Still safe.
-      setState((s) => (s.status === "generating" ? { ...s, cleanup } : s));
+      if (!isActive()) {
+        cleanup();
+        return;
+      }
+      streamCleanup = cleanup;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      reportError(msg, err);
+      reportError(err instanceof Error ? err.message : String(err), err);
+    } finally {
+      if (!streamCleanup) release();
     }
-  }, [editor, beatId, sceneId, documentKey, isDocumentCurrent, releaseCleanup]);
+  }, [editor, beatId, sceneId, documentKey, isDocumentCurrent]);
 
   const reset = useCallback(() => {
     releaseCleanup();
