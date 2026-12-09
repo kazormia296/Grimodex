@@ -17,6 +17,8 @@ const RUST_ONLY_BROWSER_TABLES: &[&str] = &[
     "session_work_task_links",
     "session_work_tasks",
     "session_work_plans",
+    "narrative_structure_health_changes",
+    "narrative_structure_health_findings",
     "chat_message_chunks",
     "event_chunks",
     "fts_meta",
@@ -678,12 +680,26 @@ fn rejects_native_mastra_turn_admission_and_private_steps_before_publishing() {
 }
 
 #[test]
-fn rejects_rows_in_each_session_work_table_before_publishing() {
+fn rejects_native_only_rows_before_publishing() {
     let root = temp_dir("native-session-work");
-    for (supplied, canonical) in [
-        ("session_work_plans", "session_work_plans"),
-        ("session_work_tasks", "session_work_tasks"),
-        ("SESSION_WORK_TASK_LINKS", "session_work_task_links"),
+    for (supplied, canonical, code) in [
+        ("session_work_plans", "session_work_plans", "SESSION_WORK"),
+        ("session_work_tasks", "session_work_tasks", "SESSION_WORK"),
+        (
+            "SESSION_WORK_TASK_LINKS",
+            "session_work_task_links",
+            "SESSION_WORK",
+        ),
+        (
+            "NARRATIVE_STRUCTURE_HEALTH_FINDINGS",
+            "narrative_structure_health_findings",
+            "STRUCTURE_HEALTH",
+        ),
+        (
+            "narrative_structure_health_changes",
+            "narrative_structure_health_changes",
+            "STRUCTURE_HEALTH",
+        ),
     ] {
         let source = mutate_browser_database(&root.join(supplied), "project", "Book", |conn| {
             conn.execute_batch(&format!(
@@ -698,7 +714,7 @@ fn rejects_rows_in_each_session_work_table_before_publishing() {
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains("SESSION_WORK_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED")
+            error.contains(&format!("{code}_WEB_EDITOR_HANDOFF_AUTHORITY_REJECTED"))
                 && error.contains(canonical),
             "{error}"
         );

@@ -841,9 +841,16 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// Version 51 binds private Mastra step parts to their Run, project, and session.
 /// Version 52 adds the three session work tables (DR-RB-1).
 /// Version 53 extends the immutable identity rule CHECKs (DR-M3-50).
+/// v54 は構造の健全性の現在状態と変更履歴を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 53
-        && has_v3_physical_invariants(conn)?
+    Ok(SCHEMA_VERSION == 54
+        && has_v54_structure_health_storage(conn)?
+        && has_v53_schema_checkpoint_invariants(conn)?)
+}
+
+/// 健全な v53 は旧マイグレーションのデータ修復を再実行せずに更新できる。
+pub fn has_v53_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v3_physical_invariants(conn)?
         && has_v13_checkpoint_invariants(conn)?
         && table_exists(conn, "import_captures")?
         && has_v15_prepared_commit_columns(conn)?
@@ -922,6 +929,32 @@ pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Re
         && has_identity_correction_application_rule_fk(conn)?
         && has_change_events_scene_ref(conn)?
         && change_event_scene_ref_repair_settled(conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?)
+}
+
+pub const STRUCTURE_HEALTH_FINDINGS: &str = "narrative_structure_health_findings";
+pub const STRUCTURE_HEALTH_CHANGES: &str = "narrative_structure_health_changes";
+pub const STRUCTURE_HEALTH_V54_DDL: &str = include_str!("structure_health_v54.sql");
+
+fn has_v54_structure_health_storage(conn: &Connection) -> anyhow::Result<bool> {
+    let mut query =
+        conn.prepare("SELECT sql FROM main.sqlite_schema WHERE type = ?1 AND name = ?2")?;
+    let mut definitions = STRUCTURE_HEALTH_V54_DDL.split_terminator(';');
+    for (kind, name) in [
+        ("table", STRUCTURE_HEALTH_FINDINGS),
+        ("table", STRUCTURE_HEALTH_CHANGES),
+        ("index", "idx_narrative_structure_health_findings_state"),
+    ] {
+        let Some(ddl) = definitions.next() else {
+            return Ok(false);
+        };
+        // 移植時の索引再生成で空白は変わる。CHECK のリテラルの大文字小文字は維持する。
+        let expected = ddl.trim().replacen(" IF NOT EXISTS", "", 1);
+        let actual: Option<String> = query.query_row([kind, name], |row| row.get(0)).optional()?;
+        if !actual.is_some_and(|sql| sql.split_whitespace().eq(expected.split_whitespace())) {
+            return Ok(false);
+        }
+    }
+    Ok(definitions.all(|ddl| ddl.trim().is_empty()))
 }
 
 pub const CHANGE_EVENTS_SCENE_REF_REPAIR_ID: &str = "change-events-scene-ref-repair";

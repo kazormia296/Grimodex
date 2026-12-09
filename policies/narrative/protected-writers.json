@@ -439,6 +439,20 @@
     "enforcement": "active"
   },
   {
+    "aggregate": "narrative-structure-health",
+    "table": "narrative_structure_health_findings",
+    "protection": "table",
+    "writer": "narrative.structure-health-storage",
+    "enforcement": "active"
+  },
+  {
+    "aggregate": "narrative-structure-health",
+    "table": "narrative_structure_health_changes",
+    "protection": "table",
+    "writer": "narrative.structure-health-storage",
+    "enforcement": "active"
+  },
+  {
     "aggregate": "narrative-extraction-task",
     "table": "narrative_extraction_tasks",
     "protection": "table",
