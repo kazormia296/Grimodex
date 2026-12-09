@@ -6,7 +6,9 @@ import { parseAliases, type CodexMatchTarget } from "./codexMatcher";
 // v2 adds source='semantic' rows derived from ProseMirror marks. Using a new
 // marker key forces one complete backfill for projects indexed before the
 // feature existed, even when their scene revisions have not changed.
-const BODY_MENTION_INDEX_STATE_KEY = "internal.codex.bodyMentionIndex.v2";
+// v3: 照合器を作り直す途中の走査が紐づけの行を消し得たので、本文の版が同じでも
+// 全作品をもう 1 回走査し直す。
+const BODY_MENTION_INDEX_STATE_KEY = "internal.codex.bodyMentionIndex.v3";
 
 export interface BodyMentionSceneRevision {
   sceneId: string;
@@ -27,7 +29,7 @@ interface BodyMentionIndexState {
 
 const updateChains = new Map<string, Promise<void>>();
 
-async function matcherHash(
+export async function matcherHash(
   entries: readonly CodexMatchTarget[],
 ): Promise<string> {
   const canonical = [...entries]
@@ -172,15 +174,13 @@ export async function recordBodyMentionScans(
   });
 }
 
-/** Fail closed unless every current scene and matcher pattern is indexed. */
-export async function isBodyMentionIndexReady(
+/** 本文を読まず、現在の版と項目の組が印にそろっていない場面を返す。 */
+export async function listUnindexedBodyMentionScenes(
   projectId: string,
-  entries: readonly CodexMatchTarget[],
-): Promise<boolean> {
-  if (entries.length === 0) return true;
-  const [state, fingerprint, scenes] = await Promise.all([
+  fingerprint: string,
+): Promise<BodyMentionSceneRevision[]> {
+  const [state, scenes] = await Promise.all([
     loadState(projectId),
-    matcherHash(entries),
     db
       .select({
         sceneId: treeNodes.id,
@@ -195,13 +195,25 @@ export async function isBodyMentionIndexReady(
         ),
       ),
   ]);
-  if (scenes.length === 0) return true;
-  if (!state || state.matcherHash !== fingerprint) return false;
-  return scenes.every((scene) => {
+  if (!state || state.matcherHash !== fingerprint) return scenes;
+  return scenes.filter((scene) => {
     const indexed = state.scenes[scene.sceneId];
     return (
-      indexed?.version === scene.version &&
-      indexed.updatedAt === scene.updatedAt
+      indexed?.version !== scene.version ||
+      indexed.updatedAt !== scene.updatedAt
     );
   });
+}
+
+/** Fail closed unless every current scene and matcher pattern is indexed. */
+export async function isBodyMentionIndexReady(
+  projectId: string,
+  entries: readonly CodexMatchTarget[],
+): Promise<boolean> {
+  if (entries.length === 0) return true;
+  const unindexed = await listUnindexedBodyMentionScenes(
+    projectId,
+    await matcherHash(entries),
+  );
+  return unindexed.length === 0;
 }

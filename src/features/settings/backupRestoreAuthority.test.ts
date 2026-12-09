@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   _resetQuiescenceLeasesForTests,
+  isQuiescenceLeaseActive,
   isRendererTeardownStarted,
 } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -207,6 +208,48 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     expect(recorderMock.endWorkspaceSwitch).toHaveBeenCalledWith({
       restoreBinding: false,
     });
+  });
+
+  it.each([
+    "unchanged",
+    "revision changed",
+    "token changed",
+    "changed before invoke",
+    "status changed",
+  ])("handles a panel-blocked Restore with lifecycle %s", async (lifecycle) => {
+    const unchanged = ["unchanged", "revision changed"].includes(lifecycle);
+    const error = new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+    restoreMock.mockImplementationOnce(async () => {
+      if (lifecycle === "revision changed") {
+        useWorkspaceStore.setState({ workspaceLifecycleRevision: 4 });
+      } else if (lifecycle === "token changed") {
+        useWorkspaceStore.setState({
+          workspaceLifecycleBindingToken: "new-token",
+        });
+      } else if (lifecycle === "status changed") {
+        useWorkspaceStore.setState({
+          workspaceLifecycleStatus: "recovery-required",
+        });
+      }
+      throw error;
+    });
+
+    const restoring = restoreBackupWithWorkspaceAuthority("backup.db");
+    if (lifecycle === "changed before invoke") {
+      expect(restoreMock).not.toHaveBeenCalled();
+      useWorkspaceStore.setState({
+        workspaceLifecycleBindingToken: "new-token",
+      });
+    }
+    await expect(restoring).rejects.toBe(error);
+    expect(getCurrentWorkspaceIdentity()).toEqual(
+      unchanged ? { path: "/workspace/a", openRevision: 3 } : null,
+    );
+    expect(recorderMock.endWorkspaceSwitch).toHaveBeenCalledExactlyOnceWith({
+      restoreBinding: unchanged,
+    });
+    expect(isQuiescenceLeaseActive()).toBe(false);
+    expect(isRendererTeardownStarted()).toBe(false);
   });
 
   it("fails closed when unchanged proof has a stale binding token", async () => {

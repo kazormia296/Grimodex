@@ -12,6 +12,7 @@ import { randomUUID } from "node:crypto";
 
 import { BrowserWindow, app, dialog, safeStorage, webContents } from "electron";
 
+import { setAsideBrokenAiSettings } from "./aiSettingsBroken.js";
 import {
   getBackend,
   getBackendConstructionFailure,
@@ -427,6 +428,7 @@ if (!gotSingleInstanceLock) {
     const backend = guardAiSettingsSave(
       modelCapability.backend,
       migrateKeyOrigins,
+      () => setAsideBrokenAiSettings(configuredUserDataDir),
     );
     // Packaged Linux copies the MCP binary out of a transient AppImage mount.
     // Resolution is lazy and singleflight so it cannot delay first window paint.
