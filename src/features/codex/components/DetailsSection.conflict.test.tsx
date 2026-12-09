@@ -15,6 +15,7 @@ import i18next from "i18next";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   codexDetailDefinitions,
@@ -936,6 +937,68 @@ async function conflictChoice(choice: ChoiceField) {
   await choose(choice, choice.local);
   expect(banner(choice.id)).toBeInTheDocument();
 }
+
+it("切替の保存待ち中は選択を受け付けず、解除後は保存する", async () => {
+  seedChoiceField(dropdown);
+  await mountDetails();
+  expectChoice(dropdown, dropdown.initial);
+
+  let lease!: ReturnType<typeof acquireQuiescenceLease>;
+  act(() => {
+    lease = acquireQuiescenceLease("workspace-open");
+  });
+  try {
+    await choose(dropdown, dropdown.local);
+    expectChoice(dropdown, dropdown.initial);
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+    expect(mutate).not.toHaveBeenCalled();
+  } finally {
+    act(() => lease.release());
+  }
+
+  await choose(dropdown, dropdown.local);
+  expectChoice(dropdown, dropdown.local);
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedDetail(dropdown.id)).toMatchObject({
+    value: dropdown.local,
+    version: 2,
+  });
+});
+
+it("選択の保存が競合以外で失敗すると通知し、次の流しで保存する", async () => {
+  seedChoiceField(dropdown);
+  await mountDetails();
+  const reason = "fixture write failure";
+  mutate.mockReturnValueOnce({ ok: false, error: reason });
+  const toastCount = toast.getHistory().length;
+
+  await choose(dropdown, dropdown.local);
+
+  expectChoice(dropdown, dropdown.local);
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedDetail(dropdown.id)).toMatchObject({
+    value: dropdown.initial,
+    version: 1,
+  });
+  expect(toast.getHistory().slice(toastCount)).toEqual([
+    expect.objectContaining({
+      type: "error",
+      title: i18next.t("autoSave.failed", { reason }),
+    }),
+  ]);
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+  expect(banner(dropdown.id)).not.toBeInTheDocument();
+
+  expect(await saveOutcome()).toBeUndefined();
+  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(savedDetail(dropdown.id)).toMatchObject({
+    value: dropdown.local,
+    version: 2,
+  });
+  expectChoice(dropdown, dropdown.local);
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+  expect(banner(dropdown.id)).not.toBeInTheDocument();
+});
 
 it.each([dropdown, reference])(
   "$type の競合は欄の直下に帯を出し、再選択や流しで再送しない",

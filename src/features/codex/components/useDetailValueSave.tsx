@@ -229,7 +229,9 @@ export function useDetailValueSave({
     flush,
     change,
     commit: (next: string) => {
-      change(next);
+      if (!schedule()) return;
+      editGeneration.current++;
+      show(next);
       void flush().catch(() => {});
     },
   };
