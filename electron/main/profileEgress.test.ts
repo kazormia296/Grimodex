@@ -1548,6 +1548,17 @@ describe("D2a profile egress gate", () => {
     expect(() => gate.assertInvoke(command, {})).not.toThrow();
   });
 
+  it("classifies reverting a prose stage only as internal", async () => {
+    const command = "agent_revert_prose_stage";
+    const { internal, ...otherLedgers } = d2aRouteLedgersForTest();
+    expect(internal).toContain(command);
+    for (const [name, commands] of Object.entries(otherLedgers)) {
+      expect(commands, name).not.toContain(command);
+    }
+    const gate = await createProfileEgressGate(backend());
+    expect(() => gate.assertInvoke(command, {})).not.toThrow();
+  });
+
   it("allows trusted Electron project listing while denying egress routes", async () => {
     const gate = await createProfileEgressGate(backend());
     const callerIdentity = gate.issueCallerIdentity(11);

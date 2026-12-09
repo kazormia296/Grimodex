@@ -2311,6 +2311,42 @@
       }
     },
     {
+      "id": "scene.body.revert-prose-stage.renderer",
+      "authorityRoute": "human-direct",
+      "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],
+      "feedPolicy": "required",
+      "coverageStatus": "verified",
+      "reason": "Reverting a staged proposal atomically saves the scene body, returns the proposal to proposed, defers it, and emits prose.revert.",
+      "implementation": {
+        "module": "src-tauri/crates/grimodex-db/src/scene_body.rs",
+        "symbol": "revert_prose_stage_with_scene_body"
+      },
+      "routes": [
+        {
+          "surface": "electron-ipc",
+          "name": "agent_revert_prose_stage",
+          "module": "electron/shared/ipcContract.ts"
+        },
+        {
+          "surface": "napi",
+          "name": "agent_revert_prose_stage",
+          "module": "electron/native/grimodex-node/src/lib.rs"
+        }
+      ],
+      "writerIds": ["tree.node", "foreshadow.aggregate"],
+      "scope": "project",
+      "requiredIdentities": ["projectId", "requestId", "sessionId", "transactionId", "stagingId"],
+      "canonical": { "origin": "renderer", "opType": "scene-body.save" },
+      "runtimeEvidence": {
+        "schemaVersion": 1,
+        "status": "verified",
+        "evidenceId": "atomic-prose-stage-revert-boundary-regressions",
+        "commands": ["cargo test --manifest-path src-tauri/Cargo.toml --offline -p grimodex-db --lib scene_body", "pnpm exec vitest run --config vitest.electron.config.ts electron/shared/ipcContract.test.ts electron/main/profileEgress.test.ts"],
+        "testFiles": ["src-tauri/crates/grimodex-db/src/scene_body.rs", "electron/shared/ipcContract.test.ts", "electron/main/profileEgress.test.ts"],
+        "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"]
+      }
+    },
+    {
       "id": "plot.thread.create.renderer",
       "authorityRoute": "human-direct",
       "controls": ["runtime-policy","actor-context","typed-writer","occ","change-event","change-feed"],

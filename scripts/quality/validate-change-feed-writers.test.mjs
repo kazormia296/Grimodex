@@ -127,6 +127,26 @@ function validateFixture(root, options = {}) {
 }
 
 describe("validate-change-feed-writers", () => {
+  it("registers prose revert only through Electron IPC and N-API", () => {
+    const manifest = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, "policies/narrative/change-feed-writers.json"),
+        "utf8",
+      ),
+    );
+    const operation = manifest.operations.find(
+      ({ id }) => id === "scene.body.revert-prose-stage.renderer",
+    );
+    assert.equal(operation?.feedPolicy, "required");
+    assert.deepEqual(
+      operation.routes.map(({ surface, name }) => [surface, name]),
+      [
+        ["electron-ipc", "agent_revert_prose_stage"],
+        ["napi", "agent_revert_prose_stage"],
+      ],
+    );
+  });
+
   it("accepts the bundled Gate C1 declaration and inventories every policy class", () => {
     const result = validateChangeFeedWriters({ repoRoot: REPO_ROOT });
     assert.deepEqual(result.errors, []);
