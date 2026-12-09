@@ -89,7 +89,12 @@ import type { CodexEntry } from "@/features/codex/api";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
-import { findGeneratedBlockForBeat, findBeatById } from "./insertBeatStream";
+import {
+  findGeneratedBlockForBeat,
+  findBeatById,
+  isBeatStreaming,
+} from "./insertBeatStream";
+import { generateBeatOnce } from "./generateBeatOnce";
 import { useRoleSuggestionsStore } from "./roleSuggestionsStore";
 import { useBeatGeneration } from "./useBeatGeneration";
 import { seedWritableProject } from "@/test-utils/writableProject";
@@ -266,6 +271,7 @@ describe("useBeatGeneration", () => {
     });
 
     await waitFor(() => expect(result.current.state.status).toBe("generating"));
+    expect(isBeatStreaming(editor)).toBe(true);
     await waitFor(() =>
       expect(
         invokeMock.mock.calls.find((c) => c[0] === "send_inline_ai_stream"),
@@ -287,6 +293,7 @@ describe("useBeatGeneration", () => {
     });
 
     await waitFor(() => expect(result.current.state.status).toBe("idle"));
+    expect(isBeatStreaming(editor)).toBe(false);
 
     const block = findGeneratedBlockForBeat(editor, "b1");
     expect(block).not.toBeNull();
@@ -330,6 +337,7 @@ describe("useBeatGeneration", () => {
     });
 
     await waitFor(() => expect(result.current.state.status).toBe("generating"));
+    expect(isBeatStreaming(editor)).toBe(true);
 
     await act(async () => {
       emit("inline-ai:stream-error", { message: "boom" });
@@ -338,8 +346,79 @@ describe("useBeatGeneration", () => {
 
     await waitFor(() => expect(result.current.state.status).toBe("error"));
     expect(result.current.state.error).toBe("boom");
+    expect(isBeatStreaming(editor)).toBe(false);
     editor.destroy();
   });
+
+  it.each(["reset", "unmount", "missing block", "setup error"] as const)(
+    "releases the beat stream on %s",
+    async (reason) => {
+      const editor = createEditorWithBeat("b1");
+      const { result, unmount } = renderHook(() =>
+        useBeatGeneration(editor, "b1", "scene-1"),
+      );
+      let finishSetup!: () => void;
+      auditMocks.dispatched.mockImplementationOnce(async () => {
+        await new Promise<void>((resolve) => {
+          finishSetup = resolve;
+        });
+        if (reason === "setup error") throw new Error("setup failed");
+      });
+      let pending!: Promise<void>;
+      await act(async () => {
+        pending = result.current.generate();
+      });
+      await waitFor(() => expect(finishSetup).toBeTypeOf("function"));
+      expect(isBeatStreaming(editor)).toBe(true);
+
+      if (reason === "reset") act(() => result.current.reset());
+      if (reason === "unmount") unmount();
+      if (reason === "reset" || reason === "unmount")
+        expect(isBeatStreaming(editor)).toBe(false);
+      await act(async () => {
+        finishSetup();
+        await pending;
+      });
+      await act(async () => {
+        if (reason === "missing block") {
+          const { blockPos, blockSize } = findGeneratedBlockForBeat(
+            editor,
+            "b1",
+          )!;
+          editor.view.dispatch(
+            editor.state.tr.delete(blockPos, blockPos + blockSize),
+          );
+        }
+        emit("inline-ai:stream-chunk", {
+          delta: "late chunk",
+          block_type: "text",
+        });
+      });
+      await waitFor(() => expect(isBeatStreaming(editor)).toBe(false));
+      expect(editor.state.doc.textContent).not.toContain("late chunk");
+      editor.destroy();
+    },
+  );
+
+  it.each(["done", "error", "destroy"] as const)(
+    "one-shot generation releases the beat stream on %s",
+    async (reason) => {
+      const editor = createEditorWithBeat("b1");
+      await generateBeatOnce(editor, "b1", "scene-1");
+      expect(isBeatStreaming(editor)).toBe(true);
+      if (reason === "destroy") editor.destroy();
+      else {
+        emit(`inline-ai:stream-${reason}`, {
+          stop_reason: "end_turn",
+          input_tokens: 0,
+          output_tokens: 0,
+          message: "failed",
+        });
+      }
+      await waitFor(() => expect(isBeatStreaming(editor)).toBe(false));
+      editor.destroy();
+    },
+  );
 
   it("guard: empty instructions trigger error without invoking the stream", async () => {
     const editor = createEditorWithBeat("b1");
