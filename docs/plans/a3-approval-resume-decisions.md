@@ -188,6 +188,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 事実：注入の保存値（`checkpoint.injection` の `{items, unrecorded}`）に claim の世代（Run の version・step・応答の番号・到着順）は無く、`operationId` も残らない（`agentRunCheckpoint.ts:229`）。続けた回（adopt 済み）は注入の通知を送らない（`agentRunNotifier.ts:316`。A3 DR の 1098・1112 行）。
 - 帰結：A3 DR の 5-3e の前提（「claim で main だけが立てる印を足してから判定する」）は、印をメモリだけに持つと、claim の commit の後・印の書込みの前に落ちた時に閉じる側（判定できない）へ倒れない。印を保存するには保存の形（checkpoint の注入の各到着に claim の世代）を足す必要がある。また、続けた回が再び止まった時に、続けた後の注入の到着を確かめられないので、そのままでは**2 回目の再開は出ない**。
 - 決定：(1) 第 3 節の条件 6 の注入の判定は、到着を確かめられない回を「判定できない」（続けられない）側に倒す（安全側）。(2) 一度続けた回は**何度でも続けられる**（V8、問 141 で A が確認された）。注入の各到着に claim の世代（何回目の再開か。claim の後の Run の version か、再開の回数かは PR で決める）を記録し、adopt した回の通知を許す。claim の時に main だけが立てる印は、メモリだけに持たず、この記録の世代で判定する（claim の commit の後・印の書込みの前に落ちても、世代の合う到着が無い回は「判定できない」側に倒れる）。保存は `agent_runs` の行の中の 1 欄（checkpoint の注入の欄の中）に収める。**列・表・保存先を増やす形になるなら、実装の前に統合へ知らせる。** PR は第 8 節の 5b。
+- 追記（2026-12-09、DR-A3R-24。統合が了承）：決定 (2) の「claim の commit の後・印の書込みの前に落ちても、世代の合う到着が無い回は『判定できない』側に倒れる」は、DR-A3R-24 が置き換える。止める境界は「ACK の成功前」で、claim の commit から ACK の永続化までは AI へ何も送られないので止めない。上の文は経緯として残す。
 
 ### DR-A3R-9 claim 後の状態と、道具の種別
 
@@ -419,3 +420,29 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - 本文の提案で結果が無いか失敗の、確定の行は止める。
   - 「未実行」を返した回は、AI の応答が 1 回増える。
   - **Codex の項目の作成・更新**などの未対応の道具を含む回は、結果の有無に関係なく続けられない（5-3d のまま。今回は変えない）。この製品で AI に頼む書き換えの中心なので、見える残る制限の一覧の上の方に置き、旗を開ける前の V7 の測定でその回の割合を必ず出す。多ければ、旗の前に対応するかを利用者に伺う（統合の指示、2026-12-09）。
+
+### DR-A3R-24 5b：再開した回の注入の到着と、止める境界の移動（2026-12-09、コードの編集の前。DR-A3R-8 の決定 (2) を置き換える）
+
+- 事実：
+  - 実 Native の一時の試験（2026-12-09、試験は戻した）：ACK が `recorded` を返した直後の DB の checkpoint は claim 前の値のまま（`injection.unrecorded: false`、version・step も変わらない）。ACK の後に画面の通知なしで AI が提案し直し、書込みが `committed` になってから再中断すると、次の候補は `stop`／`records_incomplete`。前の書き換えが再び「未実行」になる形ではなく止まる。
+  - adopt 用 checkpoint の `injection.unrecorded: true`（`agentRunResumeAdopted.ts:55`）は main の追跡中の値（メモリ）で、次の記録が届くまで DB に出ない。`unrecorded` の merge は OR で、到着では下がらない（`agentRunCheckpoint.ts:235`）。
+  - 画面は再開した回に注入の通知を送らない。再開の側に `onCheckpoint` の接続は無く、adopt 済みの notifier は結果・counters の cut も捨てる（`agentRunNotifier.ts` の `checkpoint()` の `adopted` の早期 return。Codex の調査、2026-12-09）。
+  - `writeCheckpoint` は成否を返さず、失敗時は `agentRunMarkNotResumable` を試みる（`agentRunRecorder.ts:909`）。画面の loop が動くのは ACK の `recorded` を受けた後だけ。
+- 決定（Mastra の起案。保存の欄は checkpoint の JSON の中だけで、列・表・新しい送信先・認可の変更は無い。DR-A3R-8 の「保存の形に再開の世代を足す」と問 141 の範囲）：
+  1. **印が守るもの**：書込みの二重実行ではなく、再開後に AI へ送った文脈（注入）の記録の欠け。書込みは台帳が守る（DR-A3R-23）。読み取りと最初の送信の再実行は作品を書かない。
+  2. **境界**：止める境界を「claim の commit」から「ACK の成功前」へ移す。loop は ACK の `recorded` の後にしか始まらないので、claim の commit から ACK の永続化の間は AI へ何も送られていない。その間に落ちた回は、claim 前の checkpoint から同じ候補を読み直せる（止めない）。
+  3. **保存**：`checkpoint.injection` に `awaiting?: number`（到着待ちの claim の世代）を足す。世代は claim の結果の `version`（既存・検証済み）。adopt は `unrecorded: true` ではなく `awaiting` を立てる。`unrecorded` は「画面が記録できなかったと申告した」だけを表し、今のまま OR で下ろさない。`awaiting` が無ければ未再開として扱う。
+  4. **ACK の処理**（main。Run ごとの列の中で直列）：権限・Run の状態・期限を確かめる → adopt 用 checkpoint（`awaiting` あり）を、保存の大きさの検査に通して `step + 1` で永続化する（成否を返す口を足す）→ 成功した時だけ ACK のタイマーを解除し、`executionId` を登録し、`recorded` を返す。永続化の失敗・期限後の完了は ACK を成立させず中断へ戻す。同じ ACK の再送は、成功済みなら再び書かずに同じ応答を返す。
+  5. **到着**：画面は、文脈の準備の完了後・loop に入る前に、注入の cut（`items` は `prepared.injectionExposure`。空でも送る。`generation` に claim の版）を 1 回送る。main は世代が adopt の時に控えた値と一致する時だけ取り込み、`awaiting` を下ろす。不一致は取り込まない（`awaiting` を残す）。これは読み取りの再実行・カードの待ち・最初の送信のどれより前に届く。
+  6. **結果・counters**：adopt した回でも既存の cut を通す（notifier の `adopted` の早期 return を外し、再開の側に `onCheckpoint` を接続する）。これが無い間は、再開した回が再び中断すると 2 回目の再開は止まる（V8「何度でも続けられる」が満たされない）。
+  7. **判定**：`judgeBatchResumeRecords` は `awaiting` が残っていれば止める（理由 `injection_awaiting`）。`unrecorded !== false` と `injection` の欠落は今のまま。`injection` が undefined の回（露出オブジェクトなし）は印の対象外（adopt は `injection` がある時だけ印を立てる、今の動き）。counters の下限の判定は独立して残る。
+  8. **ACK の処理の順**：[権限・状態・期限] → [印の永続化] → [タイマー解除・`executionId` の登録] → [承認待ちの回の claim の組み立て＝段 8 の呼び出し、DR-A3R-21] → `recorded`。PR の順：突き合わせの直し → 5b → 承認待ちの回の claim → 満了の回 → 段 10。
+- 止まる経路として残るもの：
+  - ACK の永続化が commit した後、`recorded` の応答が画面に届く前に落ちた回（loop は始まっていなくても止まる）。
+  - 再開の後、最初の注入の到着が届く前に落ちた回。
+  - 世代が合わない到着、または画面が「記録できなかった」と申告した回。
+  - ACK の再送・期限（15 秒）の後に永続化が終わった回（ACK を成立させず中断へ戻す）。
+  - 世代の欄が無い古い形：欄なしは未再開として扱う。adopt の印が DB に残らなかった古い形とは区別できないが、再開は旗の裏で未公開なので、実データは無い。
+  - 6 が入る前の間の、再開した回の 2 回目の再開（確認済み）。
+- 試験（実 Native。advisor の条件）：再開 → カードの待ちで中断 → もう一度再開できる／ACK の再送で世代が二重に進まない／期限後の永続化で ACK が成立しない／世代の不一致の到着は取り込まない／古い形（`unrecorded: true` のまま）は止まる。
+- 未確認：カードの待ちで中断した回で counters の下限の判定が通るか（実装前に試験で確かめる）。起動時 JS（新しい静的 import は不要の見込み。実測は PR の時点）。ACK の永続化と中断の競合（遅延した書込みが実際に commit した場合）。
