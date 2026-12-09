@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import { OpenaiCompatibleEndpointsManager } from "./OpenaiCompatibleEndpointsManager";
 import type { OpenaiCompatibleEndpoint } from "@/features/chat/types";
 import { rootCause } from "@/lib/debugLog";
@@ -41,6 +47,33 @@ const EP2: OpenaiCompatibleEndpoint = {
   apiVariant: null,
 };
 
+it.each([false, true])(
+  "deletes the stored key only after endpoint settings succeed (%s)",
+  async (saved) => {
+    deleteApiKey.mockReset().mockResolvedValue(undefined);
+    hasApiKey.mockResolvedValue(false);
+    let finish!: (result: boolean) => void;
+    const saveSettings = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(
+      <OpenaiCompatibleEndpointsManager
+        endpoints={[EP]}
+        activeId="default"
+        onChange={saveSettings}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText("settings.ai.endpoints.delete"));
+    expect(saveSettings).toHaveBeenCalledWith([], null);
+    expect(deleteApiKey).not.toHaveBeenCalled();
+    await act(async () => finish(saved));
+    expect(deleteApiKey).toHaveBeenCalledTimes(saved ? 1 : 0);
+  },
+);
+
 describe("OpenaiCompatibleEndpointsManager — key delete error feedback", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -55,7 +88,7 @@ describe("OpenaiCompatibleEndpointsManager — key delete error feedback", () =>
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
 
@@ -81,7 +114,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP, EP2]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     await waitFor(() => expect(hasApiKey).toHaveBeenCalledTimes(2));
@@ -91,7 +124,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[{ ...EP, label: "renamed" }, EP2]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     await waitFor(() =>
@@ -106,7 +139,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     await waitFor(() => expect(hasApiKey).toHaveBeenCalledTimes(1));
@@ -115,7 +148,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP, EP2]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     await waitFor(() => expect(hasApiKey).toHaveBeenCalledTimes(2));
@@ -129,7 +162,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     const input = await screen.findByPlaceholderText("sk-...");
@@ -137,12 +170,31 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
     fireEvent.click(screen.getByText("settings.ai.saveKey"));
 
     await screen.findByText("settings.ai.keySet");
-    expect(saveApiKey).toHaveBeenCalledWith(
-      "openai-compatible",
-      "sk-test",
-      "default",
-    );
+    expect(saveApiKey.mock.lastCall?.slice(2)).toEqual(["default", EP.baseUrl]);
     expect(hasApiKey).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads a rejected key destination and keeps the draft for retry", async () => {
+    hasApiKey.mockResolvedValue(false);
+    saveApiKey.mockRejectedValueOnce(
+      Object.assign(new Error(), { code: "AI_KEY_DESTINATION_CHANGED" }),
+    );
+    const reloadSettings = vi.fn(async () => {});
+    render(
+      <OpenaiCompatibleEndpointsManager
+        endpoints={[EP]}
+        activeId={EP.id}
+        onChange={async () => true}
+        reloadSettings={reloadSettings}
+      />,
+    );
+    const input = (await screen.findByPlaceholderText(
+      "sk-...",
+    )) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "fake-draft" } });
+    fireEvent.click(screen.getByText("settings.ai.saveKey"));
+    await waitFor(() => expect(reloadSettings).toHaveBeenCalledOnce());
+    expect(input.value === "fake-draft").toBe(true);
   });
 
   it("URL の接続先が変わったら、設定の保存を待ってからその endpoint のキー有無を取り直す", async () => {
@@ -151,7 +203,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP, EP2]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     await waitFor(() => expect(hasApiKey).toHaveBeenCalledTimes(2));
@@ -162,7 +214,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[{ ...EP, baseUrl: `${EP.baseUrl}/extra` }, EP2]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     expect(hasApiKey).toHaveBeenCalledTimes(2);
@@ -177,7 +229,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[{ ...EP, baseUrl: "http://other.example:1234/v1" }, EP2]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
         whenSettingsSaved={() => saved}
       />,
     );
@@ -206,7 +258,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
         whenSettingsSaved={whenSettingsSaved}
       />,
     );
@@ -227,7 +279,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[{ ...EP, baseUrl: "" }]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     const input = await screen.findByPlaceholderText("sk-...");
@@ -246,7 +298,7 @@ describe("OpenaiCompatibleEndpointsManager — key presence fetching", () => {
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     const delBtn = await screen.findByText("settings.ai.deleteKey");
@@ -276,7 +328,7 @@ describe("OpenaiCompatibleEndpointsManager — a D2a refusal of the test", () =>
       <OpenaiCompatibleEndpointsManager
         endpoints={[EP]}
         activeId="default"
-        onChange={() => {}}
+        onChange={async () => true}
       />,
     );
     fireEvent.click(await screen.findByText("settings.ai.testConnection"));

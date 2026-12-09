@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, expectTypeOf, beforeEach, vi } from "vitest";
+import { AI_SETTINGS_FIELDS } from "@/../electron/shared/aiSettingsRoute";
 import {
   useAiSettingsStore,
   refreshDynamicCapsForProvider,
@@ -6,7 +7,7 @@ import {
   selectProviderReadiness,
   isRagCapableProvider,
 } from "./store";
-import type { AiSettings, AiModel } from "./types";
+import type { AiSettings, AiModel, AiNovelistSettings } from "./types";
 import { DEFAULT_AI_SETTINGS } from "./types";
 import {
   __resetDynamicModelCapsForTests,
@@ -81,8 +82,78 @@ describe("useAiSettingsStore", () => {
   beforeEach(() => {
     resetStore();
     __resetDynamicModelCapsForTests();
-    vi.clearAllMocks();
+    vi.resetAllMocks();
     mockListAiModels.mockResolvedValue([]);
+  });
+
+  it("classifies every setting and AI Novelist field", () => {
+    type FieldKind = "route" | "independent";
+    const fields = AI_SETTINGS_FIELDS satisfies Record<
+      keyof AiSettings,
+      FieldKind | Record<keyof AiNovelistSettings, FieldKind>
+    >;
+    expect(fields.aiNovelist.enableStructuredTasks).toBe("route");
+    expectTypeOf<keyof typeof fields>().toEqualTypeOf<keyof AiSettings>();
+    expectTypeOf<keyof typeof fields.aiNovelist>().toEqualTypeOf<
+      keyof AiNovelistSettings
+    >();
+  });
+
+  describe("writeback against the last submitted settings", () => {
+    it.each([false, true])(
+      "keeps consecutive edits chained even when another window writes (foreign write: %s)",
+      async (foreignWrite) => {
+        const old = {
+          ...defaultSettings,
+          provider: "anthropic" as const,
+          model: "original",
+          modelApiVariant: null,
+        };
+        const edited = { ...old, model: "typed" };
+        const next = { ...old, model: "typed more" };
+        const last = { ...old, model: "typed one more time" };
+        const foreign = { ...old, model: "other window" };
+        let persisted: AiSettings = old;
+        mockGetAiSettings.mockImplementation(async () => persisted);
+        mockHasApiKey.mockResolvedValue(false);
+        mockSaveAiSettings.mockImplementation(
+          async (settings, before = old) => {
+            if (before.model !== persisted.model)
+              throw Object.assign(new Error(), {
+                code: "AI_SETTINGS_CONFLICT",
+              });
+            const saved = { ...settings, reasoningEffortOverride: null };
+            // A different window wins between this save and the queued edits.
+            persisted = foreignWrite && settings === edited ? foreign : saved;
+            return saved;
+          },
+        );
+        const store = useAiSettingsStore.getState();
+        await store.loadSettings();
+        const outcomes = await Promise.allSettled([
+          store.saveSettings(edited),
+          store.saveSettings(next),
+          store.saveSettings(last),
+        ]);
+        expect(outcomes).toEqual([
+          { status: "fulfilled", value: true },
+          { status: "fulfilled", value: !foreignWrite },
+          { status: "fulfilled", value: !foreignWrite },
+        ]);
+        expect(mockSaveAiSettings).toHaveBeenNthCalledWith(1, edited, old);
+        expect(mockSaveAiSettings).toHaveBeenNthCalledWith(2, next, edited);
+        expect(mockSaveAiSettings).toHaveBeenNthCalledWith(3, last, next);
+        expect(useAiSettingsStore.getState().settings).toEqual(
+          foreignWrite ? foreign : { ...last, reasoningEffortOverride: null },
+        );
+        if (foreignWrite) {
+          await expect(
+            store.saveSettings({ ...foreign, model: "retry" }),
+          ).resolves.toBe(true);
+          expect(useAiSettingsStore.getState().settings?.model).toBe("retry");
+        }
+      },
+    );
   });
 
   describe("loadSettings", () => {
@@ -166,7 +237,7 @@ describe("useAiSettingsStore", () => {
             resolveHasApiKey = resolve;
           }),
       );
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       const staleLoad = useAiSettingsStore.getState().loadSettings();
       await vi.waitFor(() => expect(mockHasApiKey).toHaveBeenCalledOnce());
@@ -188,8 +259,8 @@ describe("useAiSettingsStore", () => {
       };
       mockSaveAiSettings.mockImplementationOnce(
         () =>
-          new Promise<void>((resolve) => {
-            resolveSave = resolve;
+          new Promise<null>((resolve) => {
+            resolveSave = () => resolve(null);
           }),
       );
       mockGetAiSettings.mockResolvedValueOnce(savedSettings);
@@ -232,8 +303,8 @@ describe("useAiSettingsStore", () => {
       let resolveFullSave!: () => void;
       mockSaveAiSettings.mockImplementationOnce(
         () =>
-          new Promise<void>((resolve) => {
-            resolveFullSave = resolve;
+          new Promise<null>((resolve) => {
+            resolveFullSave = () => resolve(null);
           }),
       );
       mockSetModelInfoAutoUpdate.mockResolvedValueOnce(undefined);
@@ -272,7 +343,7 @@ describe("useAiSettingsStore", () => {
             resolveToggle = resolve;
           }),
       );
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       const toggle = useAiSettingsStore
         .getState()
@@ -299,7 +370,7 @@ describe("useAiSettingsStore", () => {
       };
       useAiSettingsStore.setState({ settings: { ...stale } });
       mockSetModelInfoAutoUpdate.mockResolvedValueOnce(undefined);
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().setModelInfoAutoUpdate(false);
       await useAiSettingsStore
@@ -1123,13 +1194,16 @@ describe("useAiSettingsStore", () => {
     });
 
     it("round-trips an explicit hermes selection through saveSettings", async () => {
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
       const updated: AiSettings = {
         ...defaultSettings,
         toolProtocolMode: "hermes",
       };
       await useAiSettingsStore.getState().saveSettings(updated);
-      expect(mockSaveAiSettings).toHaveBeenCalledWith(updated);
+      expect(mockSaveAiSettings).toHaveBeenCalledWith(
+        updated,
+        DEFAULT_AI_SETTINGS,
+      );
       expect(useAiSettingsStore.getState().settings?.toolProtocolMode).toBe(
         "hermes",
       );
@@ -1165,7 +1239,7 @@ describe("useAiSettingsStore", () => {
         settings: { ...defaultSettings, provider: "openai", model: "gpt-4o" },
         chatModelOverride: "gpt-4o-mini",
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings({
         ...defaultSettings,
@@ -1181,7 +1255,7 @@ describe("useAiSettingsStore", () => {
         settings: { ...defaultSettings, provider: "openai", model: "gpt-4o" },
         chatModelOverride: "gpt-4o-mini",
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings({
         ...defaultSettings,
@@ -1242,7 +1316,7 @@ describe("useAiSettingsStore", () => {
         chatProviderOverride: "sakana",
         chatModelVariantOverride: "responses",
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings({
         ...defaultSettings,
@@ -1259,7 +1333,7 @@ describe("useAiSettingsStore", () => {
 
   describe("saveSettings", () => {
     it("saves settings via API and updates store", async () => {
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
       const newSettings: AiSettings = {
         provider: "openai",
         model: "gpt-4o",
@@ -1270,7 +1344,10 @@ describe("useAiSettingsStore", () => {
 
       await useAiSettingsStore.getState().saveSettings(newSettings);
 
-      expect(mockSaveAiSettings).toHaveBeenCalledWith(newSettings);
+      expect(mockSaveAiSettings).toHaveBeenCalledWith(
+        newSettings,
+        DEFAULT_AI_SETTINGS,
+      );
       expect(useAiSettingsStore.getState().settings).toEqual(newSettings);
     });
 
@@ -1289,8 +1366,8 @@ describe("useAiSettingsStore", () => {
       mockSaveAiSettings
         .mockImplementationOnce(
           () =>
-            new Promise<void>((resolve) => {
-              resolveFirst = resolve;
+            new Promise<null>((resolve) => {
+              resolveFirst = () => resolve(null);
             }),
         )
         .mockRejectedValueOnce(new Error("second save failed"));
@@ -1330,7 +1407,7 @@ describe("useAiSettingsStore", () => {
         isLoadingModels: true,
         connectionTestResult: { success: true, message: "old endpoint" },
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings({
         ...defaultSettings,
@@ -1365,6 +1442,7 @@ describe("useAiSettingsStore", () => {
       expect(mockSaveApiKey).toHaveBeenCalledWith(
         "openrouter",
         "sk-or-new-key",
+        undefined,
         undefined,
       );
       expect(useAiSettingsStore.getState().hasApiKey).toBe(true);
@@ -1905,7 +1983,7 @@ describe("useAiSettingsStore", () => {
       });
 
       const pending = useAiSettingsStore.getState().loadModels();
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
       await useAiSettingsStore.getState().saveSettings({
         ...defaultSettings,
         provider: "openrouter",
@@ -2164,7 +2242,7 @@ describe("useAiSettingsStore", () => {
     };
 
     it("re-detects when switching to CLI provider", async () => {
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
       mockDetectCliBinary.mockResolvedValueOnce("/usr/local/bin/claude");
 
       await useAiSettingsStore.getState().saveSettings(cliSettings);
@@ -2174,7 +2252,7 @@ describe("useAiSettingsStore", () => {
     });
 
     it("検出が reject しても保存は完了し、未検出として扱う", async () => {
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
       mockDetectCliBinary.mockRejectedValueOnce(
         new Error("CLI executable was not authorized: /usr/local/bin/claude"),
       );
@@ -2195,7 +2273,7 @@ describe("useAiSettingsStore", () => {
         ...cliSettings,
         cli: { kind: "codex" },
       };
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
       mockDetectCliBinary.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings(codexSettings);
@@ -2213,7 +2291,7 @@ describe("useAiSettingsStore", () => {
         ...cliSettings,
         cli: { kind: "claude", binaryPath: "/opt/claude/bin/claude" },
       };
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore
         .getState()
@@ -2231,7 +2309,7 @@ describe("useAiSettingsStore", () => {
         },
         cliBinaryAvailable: true,
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
       mockDetectCliBinary.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings(cliSettings);
@@ -2245,7 +2323,7 @@ describe("useAiSettingsStore", () => {
         settings: cliSettings,
         cliBinaryAvailable: true,
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings(defaultSettings);
 
@@ -2263,7 +2341,7 @@ describe("useAiSettingsStore", () => {
         settings: { ...defaultSettings, provider: "openai", model: "gpt-4o" },
         connectionTestResult: { success: true, message: "OpenAI OK" },
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings({
         ...defaultSettings,
@@ -2279,7 +2357,7 @@ describe("useAiSettingsStore", () => {
         settings: { ...defaultSettings, provider: "openai", model: "gpt-4o" },
         connectionTestResult: { success: true, message: "gpt-4o OK" },
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings({
         ...defaultSettings,
@@ -2300,7 +2378,7 @@ describe("useAiSettingsStore", () => {
         },
         connectionTestResult: { success: true, message: "chat/completions OK" },
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       await useAiSettingsStore.getState().saveSettings({
         ...defaultSettings,
@@ -2318,7 +2396,7 @@ describe("useAiSettingsStore", () => {
         settings: { ...defaultSettings, provider: "openai", model: "gpt-4o" },
         connectionTestResult: result,
       });
-      mockSaveAiSettings.mockResolvedValueOnce(undefined);
+      mockSaveAiSettings.mockResolvedValueOnce(null);
 
       // thinking トグルだけ変える(provider/model は不変)。
       await useAiSettingsStore.getState().saveSettings({

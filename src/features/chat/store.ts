@@ -1,5 +1,9 @@
 import { create } from "zustand";
 import * as api from "./api";
+import {
+  handleAiKeyDestinationChanged,
+  queueAiSettingsWriteback,
+} from "./aiSettingsWriteback";
 import { isD2aEgressDenied } from "@/lib/tauri";
 import {
   detectCliBinary,
@@ -91,7 +95,7 @@ export interface AiSettingsState {
   chatEndpointIdOverride: string | null;
 
   loadSettings: () => Promise<void>;
-  saveSettings: (settings: AiSettings) => Promise<void>;
+  saveSettings: (settings: AiSettings) => Promise<boolean>;
   /**
    * 「モデル情報の自動更新」の明示の切替。完全な設定の save では変わらず、この経路だけが変える。
    * 保存に成功したら、store の settings の項目も合わせる。
@@ -126,18 +130,6 @@ const DYNAMIC_CAPS_PROVIDERS = new Set<AiProvider>(["openrouter", "ollama"]);
 const capsRefreshInFlight = new Map<string, Promise<AiModel[] | null>>();
 let modelLoadRequestGeneration = 0;
 let settingsLoadGeneration = 0;
-/**
- * 「モデル情報の自動更新」は明示の切替（`setModelInfoAutoUpdate`）だけが変える。完全な設定の save の結果を
- * store に反映するときは、store が持つ現在の値を保つ（未設定なら save した設定のまま）。
- */
-function keepModelInfoAutoUpdate(
-  next: AiSettings,
-  current: AiSettings | null,
-): AiSettings {
-  const kept = current?.modelInfoAutoUpdate;
-  return kept === undefined ? next : { ...next, modelInfoAutoUpdate: kept };
-}
-
 let settingsWriteGeneration = 0;
 let settingsSaveTail: Promise<void> = Promise.resolve();
 
@@ -895,8 +887,11 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
 
   saveSettings: async (settings: AiSettings) => {
     settingsWriteGeneration += 1;
-    const saveTransaction = settingsSaveTail.then(async () => {
-      await api.saveAiSettings(settings);
+    const publish = async (
+      settings: AiSettings,
+      isLatest: () => boolean,
+      recovered: boolean,
+    ) => {
       const prev = get().settings;
       let cliBinaryAvailable: boolean | null = get().cliBinaryAvailable;
       if (settings.provider === "cli") {
@@ -910,6 +905,13 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
       } else {
         cliBinaryAvailable = null;
       }
+      const hasApiKey = recovered
+        ? await api.hasApiKey(
+            settings.provider,
+            settings.activeOpenaiCompatibleEndpointId,
+          )
+        : get().hasApiKey;
+      if (!isLatest()) return;
       // 接続テスト結果は provider / model / API 経路(modelApiVariant)に紐づく。これらが
       // 変わった後も前の結果を表示し続けると「別プロバイダなのに成功と出ている」誤解を生む
       // ので破棄する(例: OpenAI で成功 → Anthropic タブに切替えても OpenAI の成功表示が
@@ -931,9 +933,8 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
         prev?.model !== settings.model ||
         prev?.modelApiVariant !== settings.modelApiVariant;
       set({
-        // 呼び出し側が古い設定から作った `modelInfoAutoUpdate` で、直前の明示の切替を上書きしない
-        // （main も完全な設定に載った値を無視する。store の表示を main の実際の値に合わせる）。
-        settings: keepModelInfoAutoUpdate(settings, get().settings),
+        settings,
+        hasApiKey,
         cliBinaryAvailable,
         ...(testInvalidated ? { connectionTestResult: null } : {}),
         ...(ollamaEndpointChanged
@@ -959,9 +960,17 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
             }
           : {}),
       });
-    });
-    settingsSaveTail = saveTransaction.catch(() => undefined);
-    await saveTransaction;
+    };
+    const saveTransaction = queueAiSettingsWriteback(
+      settings,
+      settingsSaveTail,
+      () => get().settings,
+      publish,
+    );
+    settingsSaveTail = saveTransaction
+      .then(() => undefined)
+      .catch(() => undefined);
+    return saveTransaction;
   },
 
   setChatModelOverride: (model, opts) => {
@@ -977,11 +986,22 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
   saveApiKey: async (key: string) => {
     const { settings } = get();
     if (!settings) return;
-    await api.saveApiKey(
-      settings.provider,
-      key,
-      settings.activeOpenaiCompatibleEndpointId,
-    );
+    const endpoint =
+      settings.provider === "openai-compatible"
+        ? resolveActiveOpenaiCompatibleEndpoint(settings)
+        : undefined;
+    try {
+      await api.saveApiKey(
+        settings.provider,
+        key,
+        endpoint?.id ?? settings.activeOpenaiCompatibleEndpointId,
+        endpoint?.baseUrl,
+      );
+    } catch (error) {
+      if (!handleAiKeyDestinationChanged(error)) throw error;
+      await get().loadSettings();
+      return;
+    }
     set({ hasApiKey: true });
   },
 

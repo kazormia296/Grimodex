@@ -312,17 +312,7 @@ export function AiCategory() {
       },
       provider,
     );
-    settingsStore.set(MODEL_BY_PROVIDER_KEY, JSON.stringify(modelMap));
     const restoredModel = restored?.model ?? "";
-
-    // 「チャットと同じプロバイダ」モードの機能別モデルは旧プロバイダの名前空間に
-    // 属するため、持ち越すと新プロバイダへ旧モデル ID をそのまま送ってしまう
-    // （例: Ollama へ claude 系 ID → 400 invalid model name）。切替時にクリアする。
-    for (const key of sameProviderRoleModelKeys(
-      settingsStore.get(ROLE_PROVIDERS_KEY, ""),
-    )) {
-      if (settingsStore.get(key, "") !== "") settingsStore.set(key, "");
-    }
 
     // 履歴の無いプロバイダへ初めて切替えるときの既定 variant。
     // Sakana は Responses API が推奨/既定経路なので "responses" を既定 ON にする
@@ -358,7 +348,18 @@ export function AiCategory() {
       modelApiVariant: restored?.model ? restored.variant : baseVariant,
     };
     setLocalSettings(updated);
-    await saveSettings(updated);
+    if (!(await saveSettings(updated))) return;
+    settingsStore.set(MODEL_BY_PROVIDER_KEY, JSON.stringify(modelMap));
+
+    // 「チャットと同じプロバイダ」モードの機能別モデルは旧プロバイダの名前空間に
+    // 属するため、持ち越すと新プロバイダへ旧モデル ID をそのまま送ってしまう
+    // （例: Ollama へ claude 系 ID → 400 invalid model name）。切替時にクリアする。
+    for (const key of sameProviderRoleModelKeys(
+      settingsStore.get(ROLE_PROVIDERS_KEY, ""),
+    )) {
+      if (settingsStore.get(key, "") !== "") settingsStore.set(key, "");
+    }
+
     await loadSettings();
   }
 
@@ -368,10 +369,10 @@ export function AiCategory() {
     list: OpenaiCompatibleEndpoint[],
     activeId: string | null,
   ) {
-    if (!localSettings) return;
+    if (!localSettings) return false;
     const updated = applyEndpointsToSettings(localSettings, list, activeId);
     setLocalSettings(updated);
-    await saveSettings(updated);
+    return saveSettings(updated);
   }
 
   async function handleSaveKey() {
@@ -403,7 +404,7 @@ export function AiCategory() {
       modelApiVariant: apiVariant,
     };
     setLocalSettings(updated);
-    await saveSettings(updated);
+    if (!(await saveSettings(updated))) return;
     // 現在のプロバイダの選択(モデル+variant)を per-provider マップにも反映し、
     // 切替→復元で最新を戻せるようにする(切替を挟まず閉じても覚えておくため)。
     if (localSettings?.provider) {
@@ -596,6 +597,7 @@ export function AiCategory() {
               activeId={localSettings.activeOpenaiCompatibleEndpointId ?? null}
               onChange={handleEndpointsChange}
               whenSettingsSaved={whenAiSettingsSaveSettled}
+              reloadSettings={loadSettings}
             />
           </div>
         )}
@@ -621,7 +623,7 @@ export function AiCategory() {
                     modelApiVariant: variant,
                   };
                   setLocalSettings(updated);
-                  await saveSettings(updated);
+                  if (!(await saveSettings(updated))) return;
                   // モデル選択時(handleModelChange)と対称に per-provider 記憶も更新し、
                   // トグル状態が次回の切替→復元でそのまま戻るようにする。await を跨ぐので
                   // stale な localSettings ではなく直前に作った updated を参照する。

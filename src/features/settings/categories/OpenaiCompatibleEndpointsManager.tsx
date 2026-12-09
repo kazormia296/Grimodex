@@ -9,6 +9,7 @@ import {
   testAiConnection,
   listAiModels,
 } from "@/features/chat/api";
+import { handleAiKeyDestinationChanged } from "@/features/chat/aiSettingsWriteback";
 import type { OpenaiCompatibleEndpoint } from "@/features/chat/types";
 import {
   makeNewEndpoint,
@@ -26,7 +27,11 @@ interface ManagerProps {
   endpoints: OpenaiCompatibleEndpoint[];
   activeId: string | null;
   /** list / activeId が変わったら呼ぶ（呼び出し側が persist する）。 */
-  onChange: (list: OpenaiCompatibleEndpoint[], activeId: string | null) => void;
+  onChange: (
+    list: OpenaiCompatibleEndpoint[],
+    activeId: string | null,
+  ) => Promise<boolean>;
+  reloadSettings?: () => Promise<void>;
   /**
    * onChange で頼んだ保存が main に届くまで待つ。main は API キーを保存済みの
    * URL の接続先に結び付けるので、キーの保存・照会の前に待つ。
@@ -62,6 +67,7 @@ export function OpenaiCompatibleEndpointsManager({
   activeId,
   onChange,
   whenSettingsSaved,
+  reloadSettings,
 }: ManagerProps) {
   const { t } = useTranslation();
   const { browserDirectAi } = useRuntimeCapabilities();
@@ -144,13 +150,13 @@ export function OpenaiCompatibleEndpointsManager({
   const handleDelete = async (id: string): Promise<void> => {
     setError(id, null);
     try {
-      await deleteApiKey(PROVIDER, id);
       const { list, activeId: nextActive } = removeEndpoint(
         endpoints,
         activeId,
         id,
       );
-      onChange(list, nextActive);
+      if (!(await onChange(list, nextActive))) return;
+      await deleteApiKey(PROVIDER, id);
       // 消えた endpoint のローカル状態を掃除（次に同 id が来ることはないが、
       // keyPresent を現存 endpoint のみに保つ）。
       fetchedOriginsRef.current.delete(id);
@@ -160,8 +166,6 @@ export function OpenaiCompatibleEndpointsManager({
         return rest;
       });
     } catch (e) {
-      // 失敗時はエンドポイントを残したままエラーを表示（onChange を呼ばないので
-      // 一覧は不変＝楽観的に消えてしまう不整合を避ける）。
       setError(id, errMessage(e));
     }
   };
@@ -178,13 +182,17 @@ export function OpenaiCompatibleEndpointsManager({
     }
     try {
       await whenSettingsSaved?.();
-      await saveApiKey(PROVIDER, key, id);
+      await saveApiKey(PROVIDER, key, id, endpoint.baseUrl);
       setKeyInput((s) => ({ ...s, [id]: "" }));
       // 保存成功＝キー有りが確定しているので、全件 hasApiKey を撃ち直さない。
       setKeyPresent((s) => ({ ...s, [id]: true }));
     } catch (e) {
-      // 入力値は消さずに残し（再試行可能）、失敗理由を明示する。
-      setError(id, errMessage(e));
+      if (handleAiKeyDestinationChanged(e)) {
+        await reloadSettings?.();
+      } else {
+        // 入力値は消さずに残し（再試行可能）、失敗理由を明示する。
+        setError(id, errMessage(e));
+      }
     }
   };
 

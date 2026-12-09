@@ -30,6 +30,8 @@ import type {
   NapiBackendLike,
   ShellCommandHandlers,
 } from "../shared/ipcContract.js";
+import { AI_KEY_DESTINATION_CHANGED } from "../shared/aiSettingsRoute.js";
+import { queueAiSettingsSave } from "../shared/aiSettingsSave.js";
 import {
   effectiveProviderEndpoint,
   findApiKey,
@@ -542,12 +544,28 @@ export function buildKeyStoreShellHandlers(
       const provider = argString(args, "provider", "save_api_key");
       const endpointId = argEndpointId(args, "save_api_key");
       const key = argString(args, "key", "save_api_key");
-      let settings: AiSettingsLite | undefined;
       if (provider === OPENAI_COMPAT_PROVIDER) {
-        await secrets.migrateOpenaiCompatibleKeys(readSettings);
-        settings = await readSettings();
+        return queueAiSettingsSave(async () => {
+          const expected =
+            typeof args.expectedOrigin === "string"
+              ? URL.parse(args.expectedOrigin)
+              : null;
+          const settings =
+            expected?.protocol === "http:" || expected?.protocol === "https:"
+              ? await readSettings()
+              : null;
+          if (
+            !settings ||
+            requestOrigin(settings, endpointId) !== expected?.origin
+          ) {
+            throw new Error(AI_KEY_DESTINATION_CHANGED);
+          }
+          await secrets.migrateOpenaiCompatibleKeys(async () => settings);
+          secrets.saveApiKey(provider, endpointId, key, settings);
+          return null;
+        });
       }
-      secrets.saveApiKey(provider, endpointId, key, settings);
+      secrets.saveApiKey(provider, endpointId, key);
       return null;
     },
     delete_api_key: async (args) => {
