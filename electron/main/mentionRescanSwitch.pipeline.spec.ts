@@ -118,7 +118,7 @@ function renderer<K extends keyof RendererModules>(
 
 const PROJECT = "default-project";
 const SCENES = ["scene-1", "scene-2", "scene-3"];
-const MARKER = "internal.codex.bodyMentionIndex.v2";
+const MARKER = "internal.codex.bodyMentionIndex.v3";
 let root: string | undefined;
 let backend: Backend | undefined;
 let source = "";
