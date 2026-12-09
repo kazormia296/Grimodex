@@ -80,8 +80,16 @@ type NativeBackend = NapiBackendLike &
       | "getLicenseState"
     >
   >;
+
+const addon = path.join(
+  path.resolve(__dirname, "..", ".."),
+  "electron",
+  "native",
+  "grimodex-node",
+  "grimodex-node.node",
+);
 const require = createRequire(import.meta.url);
-const { Backend } = require("../native/grimodex-node/grimodex-node.node") as {
+const { Backend } = require(addon) as {
   Backend: new (appData: string) => NativeBackend;
 };
 
@@ -382,6 +390,7 @@ async function openRunFixture() {
     native,
     file,
     invoke,
+    route: invoke,
     approvalResume,
     waits,
     scope,
@@ -540,7 +549,7 @@ function writeFixtureForeshadow(f: Fixture, grant: AgentApprovalGrant) {
     projectId,
     toolName: writeTool.name,
   });
-  return f.invoke("agent_foreshadow_update", {
+  return f.route("agent_foreshadow_update", {
     payload: {
       ...writeCall,
       projectId,
