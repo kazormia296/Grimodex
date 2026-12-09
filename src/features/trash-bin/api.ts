@@ -1,4 +1,7 @@
 import { invoke, isTauri } from "@/lib/tauri";
+import { db } from "@/db/client";
+import { treeNodes, codexEntries } from "@/db/schema";
+import { and, eq } from "drizzle-orm";
 // isElectron は @/lib/tauri の re-export ではなく実体（@/lib/shell）から
 // import する。既存テストが `vi.mock("@/lib/tauri")` を部分 factory で当てて
 // も undefined 呼び出しにならないため（panelWindow.ts の supportsPanelWindows
@@ -102,9 +105,6 @@ export async function originExists(data: TrashItemInput) {
   const sceneId = data.originSceneId ?? null;
   const id = sceneId ?? data.originCodexId ?? null;
   if (id === null) return;
-  const { db } = await import("@/db/client");
-  const { treeNodes, codexEntries } = await import("@/db/schema");
-  const { and, eq } = await import("drizzle-orm");
   const table = sceneId === null ? codexEntries : treeNodes;
   const rows = await db
     .select({ id: table.id })
