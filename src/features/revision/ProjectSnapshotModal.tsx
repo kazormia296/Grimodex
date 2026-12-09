@@ -89,14 +89,19 @@ const FLUSH_BEFORE_RESTORE_TIMEOUT_MS = 30_000;
 
 async function flushAutoSavesBeforeRestore(): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  const shouldStop = () => expired;
   try {
     await Promise.race([
-      flushAllAutoSaves().then(flushWritersBeforeRestore),
+      flushAllAutoSaves().then(async () => {
+        if (shouldStop()) return;
+        await flushWritersBeforeRestore(shouldStop);
+      }),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error("flush before restore timed out")),
-          FLUSH_BEFORE_RESTORE_TIMEOUT_MS,
-        );
+        timer = setTimeout(() => {
+          expired = true;
+          reject(new Error("flush before restore timed out"));
+        }, FLUSH_BEFORE_RESTORE_TIMEOUT_MS);
       }),
     ]);
   } finally {
@@ -340,6 +345,7 @@ export function ProjectSnapshotModal({
     <>
       <ResponsiveAlertDialog
         open={open && confirmRestoreId !== null && restoreResult === null}
+        data-blocking-confirm="snapshot-restore"
         onClose={() => {
           if (!isRestoring) setConfirmRestoreId(null);
         }}
@@ -479,6 +485,7 @@ export function ProjectSnapshotModal({
       </ResponsiveAlertDialog>
       <ResponsiveAlertDialog
         open={open && restoreResult !== null}
+        data-blocking-confirm="snapshot-restore"
         onClose={finishRestoreResult}
         title={t("snapshot.loss.resultHeading")}
         description={
@@ -514,6 +521,7 @@ export function ProjectSnapshotModal({
       </ResponsiveAlertDialog>
       <ResponsiveAlertDialog
         open={open && confirmDeleteId !== null}
+        data-blocking-confirm="snapshot-restore"
         onClose={() => {
           if (!isDeleting) setConfirmDeleteId(null);
         }}

@@ -257,6 +257,8 @@ const SCOPED_WRITERS_DRAINED_BEFORE_SEAL: ReadonlySet<string> = new Set([
   "map-project-db-writes",
   "inline-synopsis-saves",
   "settings",
+  "global-history-replays",
+  "trash-bin-pending-captures",
 ]);
 
 const flushesBeforeReadSeal: readonly (() => Promise<void>)[] = [
@@ -276,9 +278,12 @@ const flushesBeforeReadSeal: readonly (() => Promise<void>)[] = [
  * 作品のスナップショット復元の前の流し。切替と違い、後で判定する場所が無いので、
  * 1 つでも失敗したら投げる（ほかの口は流しきる）。待ちの上限は呼び出し側が持つ。
  */
-export async function flushWritersBeforeRestore(): Promise<void> {
+export async function flushWritersBeforeRestore(
+  shouldStop?: () => boolean,
+): Promise<void> {
   const failures: unknown[] = [];
   for (const flush of flushesBeforeReadSeal) {
+    if (shouldStop?.()) return;
     await flush().catch((error: unknown) => failures.push(error));
   }
   if (failures.length > 0) throw failures[0];

@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { isVersionConflictError } from "@/lib/versionConflict";
 import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
+import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
 import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
@@ -333,7 +334,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
     // Project / Workspace replacement and window close own a destructive
     // lifecycle lease. Refuse before touching either stack so a shortcut
     // cannot create a post-quiescence DB write or consume a no-op command.
-    if (!canScheduleQuiescenceMutation()) return;
+    if (!canScheduleQuiescenceMutation() || isBlockingConfirmOpen()) return;
     // Tree history can replace the active Scene as part of create/delete
     // replay. Keep the source stack intact while either editor or Chat owns
     // authority that must not be navigated away from.
@@ -427,7 +428,7 @@ export const useGlobalHistoryStore = create<HistoryState>()((set, get) => ({
   async redo() {
     const { future, isReplaying } = get();
     if (future.length === 0 || isReplaying) return;
-    if (!canScheduleQuiescenceMutation()) return;
+    if (!canScheduleQuiescenceMutation() || isBlockingConfirmOpen()) return;
     // See undo: both guards must run before consuming the future entry.
     if (replayGuard?.() || isChatNavigationBlocked()) return;
     const cmd = future[0];
