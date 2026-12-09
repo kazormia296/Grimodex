@@ -287,6 +287,14 @@ describe("approval change notifications", () => {
     expect(waits.sweep).toHaveBeenCalledOnce();
   });
 
+  it("keeps a wait that another window has reopened under the same ID", () => {
+    const { runs, waits, changed } = fixture();
+    runs.closedState.mockReturnValue("suspended");
+    changed({ ...owner, senderId: owner.senderId + 1 });
+    expect(waits.drop).not.toHaveBeenCalled();
+    expect(waits.sweep).toHaveBeenCalledOnce();
+  });
+
   it("rejects malformed wire IDs but still cleans up the wait", () => {
     const { runs, waits, send, changed } = fixture();
     runs.closedState.mockReturnValue("cancelled");

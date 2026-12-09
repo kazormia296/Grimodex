@@ -7,6 +7,7 @@ import { CodexRelationProposalCard } from "./CodexRelationProposalCard";
 import { CodexRelationProposalReview } from "./CodexRelationProposalReview";
 import {
   BLOCKED_REASON_RELATION_DUPLICATE,
+  BLOCKED_REASON_RELATION_EXISTS,
   BLOCKED_REASON_RELATION_SELF,
 } from "./extraction/blockedReasons";
 import type { CodexRelationReviewProposal } from "./codexStructureExtractionStore";
@@ -142,6 +143,29 @@ describe("CodexRelationProposalCard", () => {
       screen.queryByRole("button", { name: "拒否" }),
     ).not.toBeInTheDocument();
     expect(screen.getByText("⊘")).toBeInTheDocument();
+  });
+});
+
+describe("却下・保留のまま登録済みになった関係", () => {
+  it.each([
+    { status: "held" as const, enabled: "拒否" },
+    { status: "rejected" as const, enabled: "保留" },
+  ])("理由を出し、承認は押せない（$status）", ({ status, enabled }) => {
+    render(
+      <CodexRelationProposalCard
+        proposal={{
+          ...relationReview(),
+          status,
+          existingRelationRef: "R0001",
+          blockedReason: BLOCKED_REASON_RELATION_EXISTS,
+        }}
+      />,
+    );
+    expect(
+      screen.getByText("既に同じ関係が登録されています（適用不要）"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "承認" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: enabled })).toBeEnabled();
   });
 });
 

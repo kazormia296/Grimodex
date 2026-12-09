@@ -237,7 +237,7 @@ test("restoreBackupは.dbをroundtripし復元直前の安全退避を残す", a
   );
   await seedVersion(fixture.backend, "v2");
 
-  await fixture.backend.codexRebuildMatcher([
+  const staleKey = await fixture.backend.codexRebuildMatcher([
     {
       id: "stale-entry",
       name: "旧DB人物",
@@ -247,16 +247,17 @@ test("restoreBackupは.dbをroundtripし復元直前の安全退避を残す", a
     },
   ]);
   assert.equal(
-    JSON.parse(await fixture.backend.codexMatchText("旧DB人物", [])).length,
+    JSON.parse(await fixture.backend.codexMatchText("旧DB人物", [], staleKey))
+      .length,
     1,
   );
 
   await fixture.backend.restoreBackup(backupName);
 
   assert.equal(await readVersion(fixture.backend), "v1");
-  assert.deepEqual(
-    JSON.parse(await fixture.backend.codexMatchText("旧DB人物", [])),
-    [],
+  assert.equal(
+    JSON.parse(await fixture.backend.codexMatchText("旧DB人物", [], staleKey)),
+    null,
     "restore hook clears the DB-derived matcher",
   );
   const listed = JSON.parse(await fixture.backend.listBackups());

@@ -46,10 +46,12 @@ export function GridSceneCardContextMenu({
 
   async function handleToggleLabel(labelId: string) {
     const current = useLabelStore.getState().nodeLabels[sceneId] ?? [];
-    const next = current.includes(labelId)
-      ? current.filter((id) => id !== labelId)
-      : [...current, labelId];
-    await useLabelStore.getState().setNodeLabels(sceneId, next);
+    await useLabelStore
+      .getState()
+      .changeNodeLabels(
+        sceneId,
+        current.includes(labelId) ? { remove: [labelId] } : { add: [labelId] },
+      );
   }
 
   return (

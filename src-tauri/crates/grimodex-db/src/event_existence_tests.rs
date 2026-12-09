@@ -388,7 +388,7 @@ fn only_the_native_existence_writer_can_append_after_apply() {
         + start;
     assert_eq!(
         hex::encode(Sha256::digest(&source.as_bytes()[start..end])),
-        "814a147386205edc0a3b004d39ffcfbc2d40bb670098a31f45226b968ad1f707"
+        "8993ffbe51ec916446ec82638952e4d438ebb12bf912ed4fad6c36fe6240ee65"
     );
     // Which production functions append decisions at all is pinned by
     // `proposal_decision_writer_inventory` (narrative_scope_storage_authority).

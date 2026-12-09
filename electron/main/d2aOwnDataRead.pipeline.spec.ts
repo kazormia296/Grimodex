@@ -484,7 +484,7 @@ function readCalls(ws: Workspace): ReadCall[] {
     {
       name: "codex highlight",
       cmd: "codex_match_text",
-      args: { text: "灯台の場面", excludeEntryIds: [] },
+      args: { text: "灯台の場面", excludeEntryIds: [], matcherKey: "m1" },
     },
     {
       name: "audit verify",

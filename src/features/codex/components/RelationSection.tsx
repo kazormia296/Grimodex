@@ -157,9 +157,13 @@ export function RelationSection({ entry }: RelationSectionProps) {
   const [mentionedEntries, setMentionedEntries] = useState<CodexEntry[]>([]);
   useEffect(() => {
     const text = extractPlainText(entry.content ?? "{}");
-    void findMentionedEntriesAsync(text, allEntries).then((mentioned) => {
-      setMentionedEntries(mentioned as CodexEntry[]);
-    });
+    void findMentionedEntriesAsync(text, allEntries).then(
+      (mentioned) => {
+        setMentionedEntries(mentioned as CodexEntry[]);
+      },
+      // 照合できない時は、前の候補のままにする。
+      () => undefined,
+    );
   }, [entry.content, allEntries]);
   const suggestions = mentionedEntries.filter(
     (e) => !excludedChildIds.has(e.id) && !dismissedIds.has(e.id),

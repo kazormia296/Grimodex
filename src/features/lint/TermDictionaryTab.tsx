@@ -330,9 +330,16 @@ export function TermDictionaryTab() {
                     <input
                       type="checkbox"
                       checked={row.enabled}
-                      onChange={(e) =>
-                        void toggleEnabled(row.id, e.target.checked)
-                      }
+                      onChange={(e) => {
+                        const { checked } = e.target;
+                        void toggleEnabled(row.id, checked);
+                        // 開いている欄が古い ON/OFF を書き戻さないようにする。
+                        setEditing((open) =>
+                          open?.id === row.id
+                            ? { ...open, enabled: checked }
+                            : open,
+                        );
+                      }}
                     />
                   </td>
                   <td className="px-2 py-1.5 text-right">
