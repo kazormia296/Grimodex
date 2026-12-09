@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { DEFAULT_SETTINGS } from "@/features/settings/types";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 const mockSendChatMessageWithThinking = vi.hoisted(() => vi.fn());
 
@@ -132,6 +133,36 @@ describe("auditChapter", () => {
     const prompt = calledWith[0].content as string;
     expect(prompt).not.toContain("empty-scene");
     expect(prompt).toContain("scene-1");
+  });
+
+  it("文書の概要を章監査のプロンプトに平文で渡す", async () => {
+    mockSendChatMessageWithThinking.mockResolvedValue({
+      text: '{"candidates":[]}',
+    });
+    await auditChapter({
+      chapterId: "ch-1",
+      scenes: [
+        {
+          sceneId: "scene-1",
+          title: "テスト",
+          bodyText: "一行目",
+          orderIndex: 1,
+        },
+      ],
+      existingForeshadows: [],
+      relatedCodex: [
+        {
+          id: "c-1",
+          name: "テスト項目",
+          summary: summaryDocFromPlain("テストの概要"),
+        },
+      ],
+    });
+
+    const prompt =
+      mockSendChatMessageWithThinking.mock.calls[0]?.[0][0].content;
+    expect(prompt).toContain("- テスト項目: テストの概要");
+    expect(prompt).not.toContain('"type":"doc"');
   });
 
   it("does not call AI when all scenes have empty bodyText", async () => {
