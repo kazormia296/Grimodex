@@ -12,6 +12,7 @@ import { getTableColumns, getTableName } from "drizzle-orm";
 import { toast } from "sonner";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   codexDetailDefinitions,
@@ -36,6 +37,7 @@ import {
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import type { CodexEntry } from "../api";
+import * as phaseApi from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import { DetailsSection } from "./DetailsSection";
 import { DetailsTab } from "./DetailsTab";
@@ -286,11 +288,100 @@ const expectedSaveFailure = expect.objectContaining({
   ]),
 });
 
+it("033-1: 版が土台と同じでも対象欄の DB の値が変わっていれば書かない", async () => {
+  await mountDetails();
+  typeValue();
+  db.prepare(
+    "UPDATE codex_phase_detail_overrides SET value = ? WHERE phase_id = ? AND definition_id = ?",
+  ).run(remote, phaseId, fieldId);
+  expect(savedPhase().version).toBe(1);
+  await blur();
+  expect(savedValue()).toBe(remote);
+  expect(mutate).not.toHaveBeenCalled();
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+});
+
+it("033-2: 終了の流しだけで上書きの初回保存と送り直しに既存下書きの許可を渡す", async () => {
+  seedNeighbor();
+  await mountDetails();
+  const patch = vi.spyOn(phaseApi, "patchPhaseAggregate");
+  typeValue();
+  await blur();
+  expect(patch.mock.calls[0]?.[0]).not.toHaveProperty("preexistingDraft");
+  expect(savedValue()).toBe(local);
+
+  typeValue("終了前の入力");
+  externalWrite(remote, neighborId);
+  const lease = acquireQuiescenceLease("window-close");
+  try {
+    const failure = await saveOutcome();
+    expect(patch.mock.calls.slice(1).map(([args]) => args)).toEqual([
+      expect.objectContaining({ baseVersion: 2, preexistingDraft: true }),
+      expect.objectContaining({ baseVersion: 3, preexistingDraft: true }),
+    ]);
+    expect(failure).toBeUndefined();
+    expect(savedValue()).toBe("終了前の入力");
+    expect(savedValue(neighborId)).toBe(remote);
+  } finally {
+    lease.release();
+  }
+});
+
+it("033-3: 保存後に隣が版を進めても保存済みとし、次の編集はその版で書く", async () => {
+  seedNeighbor();
+  await mountDetails();
+  mutate.mockImplementationOnce((payload) => {
+    const result = persist(payload);
+    externalWrite(remote, neighborId);
+    return result;
+  });
+  typeValue();
+  await blur();
+  expect(savedPhase().version).toBe(3);
+  expect(savedValue()).toBe(local);
+  expect(banner()).not.toBeInTheDocument();
+  expect(input(neighborId)).toHaveValue(remote);
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+
+  typeValue("次の入力");
+  await blur();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 3]);
+  expect(savedValue()).toBe("次の入力");
+  expect(savedValue(neighborId)).toBe(remote);
+});
+
+it("033-4: 読み直し中に隣だけがもう一度変わっても、DB の版で一度だけ送り直す", async () => {
+  seedNeighbor();
+  await mountDetails();
+  const store = usePhaseStore.getState();
+  const load = store.loadPhasesForEntry;
+  const latestNeighbor = "隣の二度目の変更";
+  vi.spyOn(store, "loadPhasesForEntry").mockImplementationOnce(async (id) => {
+    await load(id);
+    externalWrite(latestNeighbor, neighborId);
+  });
+  mutate.mockImplementationOnce(persist).mockImplementationOnce((payload) => {
+    expect(usePhaseStore.getState().phasesByEntry[entry.id]?.[0]?.version).toBe(2);
+    return persist(payload);
+  });
+  typeValue();
+  externalWrite(remote, neighborId);
+  await blur();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 3]);
+  expect(banner()).not.toBeInTheDocument();
+  expect(savedValue()).toBe(local);
+  expect(savedValue(neighborId)).toBe(latestNeighbor);
+});
+
 it("段階の上書き欄が blur で競合しても、保存待ちと再表示時の入力を残す", async () => {
   const view = await mountDetails();
   typeValue();
   expect(input()).toHaveValue(local);
-  externalWrite();
+  mutate.mockImplementationOnce((payload) => {
+    externalWrite();
+    return persist(payload);
+  });
   await blur();
   expect(mutate).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -369,7 +460,7 @@ it("同じ欄が null から空文字に変わった時は、表示が同じで�
   expect(banner()).toBeInTheDocument();
   expect(input()).toHaveValue(local);
   expect(savedValue()).toBe("");
-  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(mutate).not.toHaveBeenCalled();
 });
 
 async function conflict() {
@@ -389,7 +480,7 @@ it("同じ欄の競合では直下の帯を出し、打ち足しや流しでも�
   expect(await saveOutcome()).toEqual(expectedSaveFailure);
   expect(input()).toHaveValue("打ち足し");
   expect(savedValue()).toBe(remote);
-  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(mutate).not.toHaveBeenCalled();
 });
 
 it("保持は最新の版でその欄だけを書き、隣の欄・要約・本文を変えない", async () => {
@@ -401,7 +492,7 @@ it("保持は最新の版でその欄だけを書き、隣の欄・要約・本�
     "UPDATE codex_entry_phases SET summary_override = ?, content_override = ?, version = version + 1 WHERE id = ?",
   ).run("外の要約", "外の本文", phaseId);
   await choose("keep");
-  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 4]);
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([4]);
   expect(savedValue()).toBe(local);
   expect(savedValue(neighborId)).toBe(remote);
   expect(savedPhase()).toMatchObject({
@@ -425,7 +516,7 @@ it("保持の書き込み直前に版が進むと帯と下書きが残る", asyn
   expect(input()).toHaveValue(local);
   expect(savedValue()).toBe(remote);
   expect(savedValue(neighborId)).toBe("保持中の変更");
-  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(mutate).toHaveBeenCalledTimes(1);
 });
 
 it("再読み込みは読めてから適用し、読めない間は下書きを残す", async () => {
@@ -440,7 +531,7 @@ it("再読み込みは読めてから適用し、読めない間は下書きを�
   expect(input()).toHaveValue(remote);
   expect(banner()).not.toBeInTheDocument();
   expect(await saveOutcome()).toBeUndefined();
-  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(mutate).not.toHaveBeenCalled();
 });
 
 it("再読み込み中に打ち足した値を差し替えない", async () => {
@@ -462,7 +553,7 @@ it("再読み込み中に打ち足した値を差し替えない", async () => {
   expect(reload).toBeEnabled();
   expect(banner()).toBeInTheDocument();
   expect(input()).toHaveValue("読み込み中の入力");
-  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(mutate).not.toHaveBeenCalled();
 });
 
 it("外で行が消えても帯と下書きを表示し、再読み込みで欠落を受け入れる", async () => {
@@ -482,7 +573,7 @@ it("外で行が消えても帯と下書きを表示し、再読み込みで欠�
     screen.getByTestId(`detail-field-override-add-${fieldId}`),
   ).toBeInTheDocument();
   expect(await saveOutcome()).toBeUndefined();
-  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(mutate).not.toHaveBeenCalled();
 });
 
 it("二つの欄の競合は独立し、片方の保持で他方の行も帯も変わらない", async () => {
@@ -504,7 +595,7 @@ it("二つの欄の競合は独立し、片方の保持で他方の行も帯も�
   expect(savedValue(neighborId)).toBe("外の隣の値");
   expect(savedValue()).toBe(local);
   expect(await saveOutcome()).toEqual(expectedSaveFailure);
-  expect(mutate).toHaveBeenCalledTimes(3);
+  expect(mutate).toHaveBeenCalledTimes(1);
 });
 
 it.each(["段階", "項目"])(
@@ -527,7 +618,7 @@ it.each(["段階", "項目"])(
     expect(banner()).toBeInTheDocument();
     expect(savedValue()).toBe(remote);
     expect(savedValue(fieldId, otherPhase)).toBe(original);
-    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(mutate).not.toHaveBeenCalled();
   },
 );
 
@@ -615,7 +706,7 @@ it("欄の競合を項目・場面の守りに数えず、保持は段階の帯�
   expect(summary).toHaveValue("要約の下書き");
   expect(savedValue()).toBe(local);
   expect(savedPhase().summary_override).toBe(phaseSummary);
-  expect(mutate).toHaveBeenCalledTimes(2);
+  expect(mutate).toHaveBeenCalledTimes(1);
 });
 
 it("競合でない失敗は通知して下書きを残し、次の流しで再試行する", async () => {

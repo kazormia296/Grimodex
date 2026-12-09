@@ -101,7 +101,12 @@ interface DetailRowSaveOptions {
   opType: string;
   initial: DetailValueBase;
   read: () => Promise<DetailValueBase>;
-  write: (value: string, version: number | null) => Promise<DetailValueBase>;
+  write: (
+    value: string,
+    version: number | null,
+    baseValue: string | null,
+    opts?: { preexistingDraft?: boolean },
+  ) => Promise<DetailValueBase>;
   isConflict: (error: unknown) => boolean;
   normalize: (value: string | null) => string | null;
   onSaved?: (row: DetailValueBase) => void;
@@ -160,14 +165,15 @@ export function useDetailRowSave({
   };
 
   const autoSave = useAutoSave(
-    async () => {
+    async (options) => {
       const snapshot = valueRef.current;
       const base = baseRef.current;
+      const opts = options?.preexistingDraft ? { preexistingDraft: true } : undefined;
       const conflict = (): never => {
         pauseForConflict();
         throw new AlreadyNotifiedSaveError(conflictMessage);
       };
-      const saved = await write(snapshot, base.version).catch(
+      const saved = await write(snapshot, base.version, base.value, opts).catch(
         async (error: unknown) => {
           if (!isConflict(error)) throw error;
           if (!retryOnKeep && base.conflicted) return conflict();
@@ -178,7 +184,7 @@ export function useDetailRowSave({
             normalize(latest.value) !== normalize(base.value)
           )
             return conflict();
-          return write(snapshot, latest.version).catch(
+          return write(snapshot, latest.version, latest.value, opts).catch(
             (retryError: unknown) => {
               if (isConflict(retryError)) return conflict();
               throw retryError;

@@ -10,6 +10,18 @@ export function usePhaseOverrideSave(
   initialValue: string | null | undefined,
   initialVersion: number,
 ) {
+  const refreshStore = () =>
+    usePhaseStore.getState().loadPhasesForEntry(entryId).catch(() => {});
+  const readDb = async () => {
+    const phase = await getPhase(phaseId);
+    if (phase?.entryId !== entryId)
+      throw new PhaseVersionConflictError(phaseId);
+    const row = (await listDetailOverridesByPhase(phaseId)).find(
+      (override) => override.definitionId === definitionId,
+    );
+    return { value: row?.value ?? null, missing: !row, version: phase.version };
+  };
+
   return useDetailRowSave({
     id: `detail-override:${phaseId}:${definitionId}`,
     detachedKey: `codex:${entryId}:override:${phaseId}:${definitionId}`,
@@ -22,46 +34,29 @@ export function usePhaseOverrideSave(
     followInitial: true,
     retryOnKeep: false,
     read: async () => {
-      await usePhaseStore.getState().loadPhasesForEntry(entryId);
-      const phase = await getPhase(phaseId);
-      if (phase?.entryId !== entryId)
-        throw new PhaseVersionConflictError(phaseId);
-      const row = (await listDetailOverridesByPhase(phaseId)).find(
-        (override) => override.definitionId === definitionId,
-      );
-      // store の再読込は失敗や別の読込に置き換わっても成功を返す。
-      const { phasesByEntry, detailOverrides } = usePhaseStore.getState();
-      const loadedPhase = phasesByEntry[entryId]?.find((p) => p.id === phaseId);
-      const loadedRow = detailOverrides[phaseId]?.find(
-        (r) => r.definitionId === definitionId,
-      );
-      if (
-        loadedPhase?.version !== phase.version ||
-        loadedRow?.value !== row?.value
-      )
-        throw new PhaseVersionConflictError(phaseId);
-      return {
-        value: row?.value ?? null,
-        missing: !row,
-        version: phase.version,
-      };
+      await refreshStore();
+      return readDb();
     },
-    write: async (value, version) => {
+    write: async (value, version, baseValue, opts) => {
       if (version === null) throw new PhaseVersionConflictError(phaseId);
-      await usePhaseStore
-        .getState()
-        .upsertDetailOverride(phaseId, definitionId, value, {
+      try {
+        await usePhaseStore.getState().upsertDetailOverride(phaseId, definitionId, value, {
           baseVersion: version,
           throwOnConflict: true,
+          expectedValue: baseValue,
+          ...opts,
         });
-      const { phasesByEntry, detailOverrides } = usePhaseStore.getState();
-      const phase = phasesByEntry[entryId]?.find((p) => p.id === phaseId);
-      const row = detailOverrides[phaseId]?.find(
-        (r) => r.definitionId === definitionId,
-      );
-      if (!phase || row?.value !== value)
-        throw new PhaseVersionConflictError(phaseId);
-      return { value: row.value, version: phase.version };
+      } catch (error) {
+        if (!(error instanceof PhaseVersionConflictError)) throw error;
+        const latest = await readDb().catch(() => null);
+        if (!latest || latest.value !== value || latest.version <= version)
+          throw error;
+        await refreshStore();
+        return latest;
+      }
+      const saved = await readDb();
+      if (saved.value !== value) throw new PhaseVersionConflictError(phaseId);
+      return saved;
     },
     isConflict: (error) => error instanceof PhaseVersionConflictError,
     normalize: (value) => value,

@@ -82,7 +82,12 @@ export interface PhaseState {
     definitionId: string,
     value: string | null,
     /** 下書きを持つ欄へ競合や保存失敗を返し、通知を任せる。 */
-    opts?: { baseVersion?: number; throwOnConflict?: boolean },
+    opts?: {
+      baseVersion?: number;
+      throwOnConflict?: boolean;
+      expectedValue?: string | null;
+      preexistingDraft?: boolean;
+    },
   ): Promise<void>;
   deleteDetailOverride(
     phaseId: string,
@@ -172,6 +177,7 @@ async function patchPhaseFields(input: {
   phaseId: string;
   baseVersion: number;
   detailOverrides: phaseApi.PatchPhaseAggregateInput["detailOverrides"];
+  preexistingDraft?: boolean;
 }): Promise<phaseApi.PatchPhaseAggregateResult> {
   const result = await phaseApi.patchPhaseAggregate(input);
   const documentKey = {
@@ -883,10 +889,16 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
       : (get().detailOverrides[phaseId] ?? []);
     if (opts?.throwOnConflict && get().projectEpoch !== epoch)
       throw new Error("Phase project changed before saving the override");
-    invalidatePhaseEntryLoads(entryId);
     const beforeValue = existing.find(
       (ov) => ov.definitionId === definitionId,
     )?.value;
+    if (
+      opts?.throwOnConflict &&
+      opts.expectedValue !== undefined &&
+      (beforeValue ?? null) !== opts.expectedValue
+    )
+      throw new PhaseVersionConflictError(phaseId);
+    invalidatePhaseEntryLoads(entryId);
     const detailOverrides = [
       ...existing
         .filter((ov) => ov.definitionId !== definitionId)
@@ -903,6 +915,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         phaseId,
         baseVersion: loadedVersion,
         detailOverrides,
+        ...(opts?.preexistingDraft ? { preexistingDraft: true } : {}),
       });
     } catch (error) {
       if (opts?.throwOnConflict) throw error;
