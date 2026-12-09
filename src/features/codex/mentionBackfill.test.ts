@@ -1,0 +1,287 @@
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { scheduleEditorAnalysisTask } from "@/lib/editorAnalysisScheduler";
+import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  listUnindexedBodyMentionScenes,
+  matcherHash,
+  recordBodyMentionScans,
+} from "./bodyMentionIndexState";
+import { listCodexMatchTargets } from "./codexMatchTargets";
+import { ensureMentionBackfillOnOpen } from "./mentionBackfill";
+import { enqueueRescan, useRescanStore } from "./mentionRescanQueue";
+
+const fixtures = vi.hoisted(() => ({
+  scenes: [] as {
+    sceneId: string;
+    version: number;
+    updatedAt: string;
+    content: string;
+  }[],
+}));
+
+vi.mock("@/db/client", () => ({
+  db: {
+    select: () => ({
+      from: () => ({
+        where: async () =>
+          fixtures.scenes.map(({ sceneId }) => ({ id: sceneId })),
+      }),
+    }),
+  },
+}));
+vi.mock("./mentionRescanSource", async (importOriginal) => {
+  const find = async (id: string) =>
+    fixtures.scenes.find((scene) => scene.sceneId === id);
+  return {
+    ...(await importOriginal<typeof import("./mentionRescanSource")>()),
+    readRescanScene: vi.fn(find),
+    readRescanRevision: vi.fn(find),
+  };
+});
+vi.mock("./codexMatchTargets", () => ({ listCodexMatchTargets: vi.fn() }));
+vi.mock("./bodyMentionIndexState", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./bodyMentionIndexState")>()),
+  listUnindexedBodyMentionScenes: vi.fn(),
+  recordBodyMentionScans: vi.fn(),
+}));
+vi.mock("@/features/editor/beat/bodyMentionApi", () => ({
+  upsertSceneBodyMentions: vi.fn(),
+}));
+
+const readMissing = vi.mocked(listUnindexedBodyMentionScenes);
+const writeMarkers = vi.mocked(recordBodyMentionScans);
+const scan = vi.mocked(upsertSceneBodyMentions);
+const loadEntries = vi.mocked(listCodexMatchTargets);
+const project = "project";
+let workspace = { path: "/workspace", openRevision: 1 };
+let testNumber = 0;
+const alice = {
+  id: "entry",
+  name: "アリス",
+  type: "character",
+  aliases: null,
+  excludedAliases: null,
+};
+const chloe = { ...alice, name: "クロエ" };
+
+function makeScenes(count: number) {
+  fixtures.scenes = Array.from({ length: count }, (_, index) => ({
+    sceneId: `scene-${index + 1}`,
+    version: 1,
+    updatedAt: "2026-12-09",
+    content: "アリスが来た。",
+  }));
+}
+
+const start = () => ensureMentionBackfillOnOpen(project, workspace);
+const scannedIds = () => scan.mock.calls.map(([id]) => id);
+const recordedIds = () =>
+  writeMarkers.mock.calls.map(([, , batch]) =>
+    batch.map((scene) => scene.sceneId),
+  );
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
+
+beforeEach(() => {
+  workspace = { path: `/workspace-${++testNumber}`, openRevision: 1 };
+  setCurrentWorkspaceIdentity(workspace);
+  publishCurrentProjectId(project);
+  makeScenes(3);
+  loadEntries.mockReset().mockResolvedValue([alice]);
+  readMissing.mockReset().mockImplementation(async () => fixtures.scenes);
+  scan
+    .mockReset()
+    .mockImplementation(async (_id, _body, _entries, assertCanWrite) => {
+      assertCanWrite?.();
+    });
+  writeMarkers.mockReset().mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  setCurrentWorkspaceIdentity(null);
+  publishCurrentProjectId(null);
+  useEditorSessionStore.getState().resetForProject();
+});
+
+it("失敗した場面には印を進めず、照合と印の失敗を同じ起動中に繰り返さない", async () => {
+  makeScenes(22);
+  scan.mockRejectedValueOnce(new Error("照合の失敗"));
+  writeMarkers.mockRejectedValueOnce(new Error("印の書き込み失敗"));
+  await start();
+  expect(scannedIds()).toHaveLength(22);
+  expect(recordedIds()).toEqual([scannedIds().slice(1, 21), ["scene-22"]]);
+  expect(useRescanStore.getState()).toEqual({
+    isRunning: false,
+    total: 0,
+    progress: 0,
+  });
+
+  // 同じ作業場を開き直せば持ち主の世代は変わるが、失敗した版は同じ。
+  workspace = { ...workspace, openRevision: 2 };
+  setCurrentWorkspaceIdentity(workspace);
+  readMissing.mockResolvedValueOnce(fixtures.scenes.slice(0, 21));
+  await start();
+  expect(scannedIds()).toHaveLength(22);
+  expect(writeMarkers).toHaveBeenCalledTimes(2);
+
+  fixtures.scenes[0]!.version = 2;
+  await start();
+  expect(scannedIds().slice(22)).toEqual(["scene-1", "scene-22"]);
+  expect(writeMarkers.mock.calls.at(-1)?.[2][0]?.version).toBe(2);
+});
+
+it("一致した印の分を飛ばして続きだけを走査し、同じ持ち主の依頼をまとめる", async () => {
+  readMissing.mockResolvedValueOnce(fixtures.scenes.slice(2));
+  const run = start();
+  expect(start()).toBe(run);
+  await run;
+  expect(readMissing).toHaveBeenCalledWith(project, await matcherHash([alice]));
+  expect(scannedIds()).toEqual(["scene-3"]);
+  expect(recordedIds()).toEqual([["scene-3"]]);
+});
+
+it("打鍵と保存、静止の枠が終わるまで待ち、待機中は静止を止めない", async () => {
+  makeScenes(1);
+  const setDirty = useEditorSessionStore.getState().setDocumentDirty;
+  setDirty("scene-1", true);
+  const run = start();
+  const save = deferred();
+  const saving = vi.fn(() => save.promise);
+  let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
+  try {
+    await vi.waitFor(() => expect(readMissing).toHaveBeenCalledOnce());
+    await flushQuiescenceProviderStage("scene-writes");
+    expect(scan).not.toHaveBeenCalled();
+
+    scheduleEditorAnalysisTask({
+      key: "test-save",
+      kind: "save",
+      delayMs: 0,
+      run: saving,
+    });
+    setDirty("scene-1", false);
+    await vi.waitFor(() => expect(saving).toHaveBeenCalledOnce());
+    expect(scan).not.toHaveBeenCalled();
+
+    lease = acquireQuiescenceLease("workspace-open");
+    save.resolve();
+    await flushQuiescenceProviderStage("scene-writes");
+    expect(scan).not.toHaveBeenCalled();
+  } finally {
+    save.resolve();
+    setDirty("scene-1", false);
+    lease?.release();
+    await run;
+  }
+  expect(scannedIds()).toEqual(["scene-1"]);
+});
+
+it("持ち主が変わると打鍵待ちのまま終わり、戻れば中断した版を走査する", async () => {
+  const setDirty = useEditorSessionStore.getState().setDocumentDirty;
+  setDirty("scene-1", true);
+  const run = start();
+  await vi.waitFor(() => expect(readMissing).toHaveBeenCalledOnce());
+  setCurrentWorkspaceIdentity({ path: "/other", openRevision: 1 });
+  await run;
+  expect(scan).not.toHaveBeenCalled();
+
+  workspace = { ...workspace, openRevision: 2 };
+  setCurrentWorkspaceIdentity(workspace);
+  setDirty("scene-1", false);
+  await start();
+  expect(scannedIds()).toEqual(["scene-1", "scene-2", "scene-3"]);
+});
+
+it("窓を閉じると入力待ちを打ち切り、枠が解けても再開しない", async () => {
+  useEditorSessionStore.getState().setDocumentDirty("scene-1", true);
+  const run = start();
+  await vi.waitFor(() => expect(readMissing).toHaveBeenCalledOnce());
+  const lease = acquireQuiescenceLease("window-close");
+  try {
+    await flushQuiescenceProviderStage("scene-writes");
+    await run;
+  } finally {
+    lease.release();
+  }
+  useEditorSessionStore.getState().setDocumentDirty("scene-1", false);
+  expect(scan).not.toHaveBeenCalled();
+  expect(writeMarkers).not.toHaveBeenCalled();
+});
+
+it("明示の再走査が始まると古い組の書き込みを止め、静止は両方の実行中の場面を待つ", async () => {
+  makeScenes(1);
+  const automatic = deferred();
+  const explicit = deferred();
+  const applyOld = vi.fn();
+  scan
+    .mockImplementationOnce(async (_id, _body, _entries, guard) => {
+      await automatic.promise;
+      guard?.();
+      applyOld();
+    })
+    .mockReturnValueOnce(explicit.promise);
+  const run = start();
+  let rescan: Promise<void> | undefined;
+  let lease: ReturnType<typeof acquireQuiescenceLease> | undefined;
+  try {
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledOnce());
+    loadEntries.mockResolvedValue([chloe]);
+    rescan = enqueueRescan();
+    await vi.waitFor(() => expect(scan).toHaveBeenCalledTimes(2));
+    lease = acquireQuiescenceLease("workspace-open");
+    const drained = vi.fn();
+    const flush = flushQuiescenceProviderStage("scene-writes").then(drained);
+    automatic.resolve();
+    await automatic.promise;
+    expect(drained).not.toHaveBeenCalled();
+    explicit.resolve();
+    await flush;
+    expect(drained).toHaveBeenCalledOnce();
+    expect(applyOld).not.toHaveBeenCalled();
+    expect(writeMarkers).not.toHaveBeenCalled();
+    expect(readMissing).toHaveBeenCalledOnce();
+  } finally {
+    automatic.resolve();
+    explicit.resolve();
+    lease?.release();
+    await Promise.all([run, rescan]);
+  }
+  expect(readMissing.mock.calls).toEqual([
+    [project, await matcherHash([alice])],
+    [project, await matcherHash([chloe])],
+  ]);
+  expect(scan.mock.calls.map(([, , entries]) => entries[0]?.name)).toEqual([
+    "アリス",
+    "クロエ",
+    "クロエ",
+  ]);
+});
+
+it("項目の組が途中で変わったら対象を読み直し、項目が空なら照合も記録もしない", async () => {
+  makeScenes(1);
+  loadEntries
+    .mockResolvedValueOnce([alice])
+    .mockResolvedValueOnce([chloe])
+    .mockResolvedValue([chloe]);
+  await start();
+  expect(scannedIds()).toEqual(["scene-1", "scene-1"]);
+  expect(readMissing).toHaveBeenCalledTimes(2);
+
+  loadEntries.mockResolvedValue([]);
+  scan.mockClear();
+  writeMarkers.mockClear();
+  await start();
+  expect(scan).not.toHaveBeenCalled();
+  expect(writeMarkers).not.toHaveBeenCalled();
+});
