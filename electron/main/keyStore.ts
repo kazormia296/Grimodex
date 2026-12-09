@@ -591,11 +591,13 @@ export function readKeyStoreAiSettings(
 export function guardAiSettingsSave(
   backend: NapiBackendLike | null,
   migrate: () => Promise<void>,
+  setAsideBroken?: () => boolean,
 ): NapiBackendLike | null {
   if (!backend?.saveAiSettings) return backend;
   const save = backend.saveAiSettings.bind(backend);
   return new Proxy(backend, {
     get(target, property) {
+      if (property === "setAsideBrokenAiSettings") return setAsideBroken;
       if (property === "saveAiSettings") {
         return async (settings: unknown) => {
           await migrate();

@@ -1724,6 +1724,7 @@ export interface NapiBackendLike {
   // optional は旧 .node とのバージョンスキューを型境界で表すため。コマンド実行時は
   // requireNapiMethod が必ず存在確認し、欠落を明示エラーにする。
   saveAiSettings?(settings: unknown): Promise<void>;
+  setAsideBrokenAiSettings?(): boolean; // main が足す。Native には無い。
   sendInlineAiStream?(
     args: unknown,
     settings: unknown,
@@ -13776,6 +13777,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         a.before,
         () => b.getAiSettings(),
         requireNapiMethod(b, b.saveAiSettings, "saveAiSettings"),
+        () => b.setAsideBrokenAiSettings?.(),
       ),
   },
   send_inline_ai_stream: {

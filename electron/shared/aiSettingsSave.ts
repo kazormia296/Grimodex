@@ -63,6 +63,7 @@ export function saveAiSettings(
   before: unknown,
   read: () => Promise<string>,
   write: (settings: unknown) => Promise<void>,
+  broken?: () => boolean | undefined,
 ): Promise<unknown> {
   return queueAiSettingsSave(async () => {
     if (before !== undefined && !isPlainRecord(before)) {
@@ -70,7 +71,8 @@ export function saveAiSettings(
     }
     const keys = Object.keys(recordOrEmpty(settings));
     const toggle = keys.length === 1 && keys[0] === "modelInfoAutoUpdate";
-    if (before === undefined || toggle) {
+    // 保存値の file が壊れていたら、照合も重ね合わせもせず、画面の値を書く。
+    if (broken?.() || before === undefined || toggle) {
       await write(settings);
       return null;
     }

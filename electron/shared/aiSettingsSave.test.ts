@@ -37,7 +37,7 @@ function nativeRead(settings: typeof original) {
   };
 }
 
-function setup() {
+function setup(setAsideBroken?: () => boolean) {
   let persisted = original;
   const read = vi.fn(async () => JSON.stringify(nativeRead(persisted)));
   const write = vi.fn(async (settings: typeof original) => {
@@ -50,6 +50,7 @@ function setup() {
       getAiSettings: read,
     } as unknown as NapiBackendLike,
     migrate,
+    setAsideBroken,
   );
   const save = (settings: unknown, before?: unknown) =>
     dispatchInvoke(
@@ -254,6 +255,18 @@ describe("AI settings writeback through main dispatch", () => {
       "aiNovelist.sampling",
       next,
     );
+  });
+
+  // 壊れた file は既定値として読まれる。重ね合わせると、画面が持つ値を失う。
+  it("writes the screen's values as they are while the saved file is broken", async () => {
+    const setAsideBroken = vi.fn(() => true);
+    const { save, read, write } = setup(setAsideBroken);
+    const before = { ...original, model: "shown-before" };
+    const next = { ...before, ollamaEndpoint: "http://localhost:12000" };
+    expect(await save(next, before)).toEqual({ ok: true, value: null });
+    expect(setAsideBroken).toHaveBeenCalledOnce();
+    expect(write.mock.lastCall?.[0]).toEqual(next);
+    expect(read).not.toHaveBeenCalled();
   });
 
   // Native は読み直しで、無い sampling を null で補う。中身の null は利用者の値。
