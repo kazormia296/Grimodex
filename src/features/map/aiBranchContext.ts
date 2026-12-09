@@ -1,4 +1,5 @@
 import type { Node } from "@xyflow/react";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import {
   generateAiBranchCards,
   type AiBranchSeed,
@@ -90,7 +91,7 @@ export function collectAiBranchSeeds(
       if (isCodexContextModeHiddenFromAi(entry.contextMode)) continue;
       // summary を主、空なら content の本文を fallback。
       const rawBody =
-        (entry.summary && entry.summary.trim()) ||
+        summaryPlainOrNull(entry.summary)?.trim() ||
         (entry.content ? prosemirrorToText(entry.content).trim() : "");
       seeds.push({
         type: "codex",
@@ -192,7 +193,7 @@ export async function fetchActiveSessionSpotlight(): Promise<
       // hidden の pin は AI に渡さない（seed と同じ判定）。
       if (isCodexContextModeHiddenFromAi(entry.contextMode)) continue;
       const rawBody =
-        (entry.summary && entry.summary.trim()) ||
+        summaryPlainOrNull(entry.summary)?.trim() ||
         (entry.content ? prosemirrorToText(entry.content).trim() : "");
       out.push({
         type: "codex",
