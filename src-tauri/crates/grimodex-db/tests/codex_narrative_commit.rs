@@ -7,6 +7,10 @@ use grimodex_db::narrative_extraction::{
     ListResumableRunsPayload, PrepareCommitPayload, ProposalSeed, ReviseAndDecidePayload,
     RunRefPayload, SaveProposalSetPayload, UndoCommitPayload,
 };
+use grimodex_db::structure_health::{
+    apply_health_decision_in_tx, read_health_finding, record_health_change_in_tx, DecisionOutcome,
+    HealthBasis, HealthChange, HealthDecision, HealthSubject,
+};
 use grimodex_db::{
     load_narrative_runtime_policy_from_db, set_narrative_runtime_policy, Database,
     SetNarrativeRuntimePolicyInput,
@@ -801,6 +805,46 @@ fn undo_deletes_relation_before_entries() {
         ),
     );
     let commit_id = applied["commitId"].as_str().unwrap().to_string();
+    let subjects = || {
+        [
+            HealthSubject::GenericSurface("entry-u1"),
+            HealthSubject::UnsupportedRelation("rel-u"),
+        ]
+    };
+    let present = || {
+        HealthChange::Present(HealthBasis {
+            detector_version: "detector-1",
+            reason_code: "reason-zefa",
+            facts: &["fact-kivu"],
+        })
+    };
+    let confirmed = db
+        .with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let lineage = grimodex_db::read_db_clock(&tx)?.lineage;
+            let mut confirmed = Vec::new();
+            for subject in subjects() {
+                let id = record_health_change_in_tx(&tx, "project-1", subject, present(), 100)?;
+                let opened = read_health_finding(&tx, "project-1", &id, 100)?.unwrap();
+                let version = opened.finding.version + 1;
+                assert_eq!(
+                    apply_health_decision_in_tx(
+                        &tx,
+                        "project-1",
+                        &id,
+                        opened.finding.version,
+                        &lineage,
+                        HealthDecision::Confirm,
+                        101,
+                    )?,
+                    DecisionOutcome::Applied { version }
+                );
+                confirmed.push((id, version));
+            }
+            tx.commit()?;
+            Ok(confirmed)
+        })
+        .expect("confirm the entry and relation findings");
 
     let schema20_undone = narrative_extraction::narrative_extraction_undo_commit(
         &db,
@@ -814,6 +858,17 @@ fn undo_deletes_relation_before_entries() {
     )
     .expect("initial undo");
     assert_eq!(schema20_undone["status"], "undone");
+    db.with_conn(|conn| {
+        for (id, version) in &confirmed {
+            let resolved = read_health_finding(conn, "project-1", id, 102)?.unwrap();
+            assert_eq!(resolved.finding.state, "resolved");
+            assert_eq!(resolved.finding.version, version + 1);
+            assert_eq!(resolved.finding.disposition, None);
+            assert_eq!(resolved.history[0].change_kind, "resolved");
+        }
+        Ok(())
+    })
+    .expect("findings resolved by extraction undo");
 
     // Simulate a SCHEMA 20 commit that was already undone before 20→21. Its
     // receipt changeEventUid points at the latest Undo event, while the root
@@ -851,6 +906,21 @@ fn undo_deletes_relation_before_entries() {
     )
     .expect("redo");
     assert_eq!(redone["status"], "redone");
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        for (subject, (confirmed_id, version)) in subjects().into_iter().zip(confirmed) {
+            let id = record_health_change_in_tx(&tx, "project-1", subject, present(), 103)?;
+            assert_eq!(id, confirmed_id);
+            let reopened = read_health_finding(&tx, "project-1", &id, 103)?.unwrap();
+            assert_eq!(reopened.finding.state, "active");
+            assert_eq!(reopened.finding.version, version + 2);
+            assert_eq!(reopened.finding.disposition, None);
+            assert_eq!(reopened.history[0].change_kind, "recurred");
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .expect("same ID and basis recur without the old decision");
 
     let undone_again = narrative_extraction::narrative_extraction_undo_commit(
         &db,

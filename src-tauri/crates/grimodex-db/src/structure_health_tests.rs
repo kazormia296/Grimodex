@@ -1,29 +1,46 @@
 use super::*;
 use crate::{
-    agent_writes::RendererCanonicalWriteContext,
+    agent_writes::{
+        agent_codex_create_impl, agent_codex_delete_impl, agent_undo_journal_impl,
+        renderer_codex_delete_impl, AgentCodexDeletePayload, AgentUndoJournalPayload,
+        RendererCanonicalWriteContext,
+    },
+    codex_writes::{agent_codex_mutate_impl, AgentCodexMutationPayload},
     identity_correction::{
         create_rule_revision, retire_rule_revision, supersede_rule_revision,
         RetireRuleRevisionPayload, RuleRevisionFields, RuleRevisionPayload,
         RuleRevisionWriteContext,
     },
     narrative_extraction::change_feed::NarrativeChangeOrigin,
+    narrative_extraction::ensure_scope_registry_in_tx,
     read_db_clock,
     test_support::current_schema_memory,
     write_clock::rotate_db_lineage,
     Database,
 };
 use anyhow::Result;
+use serde_json::{json, Value};
 
 const PROJECT: &str = "project-zuno";
 const OTHER_PROJECT: &str = "project-kefa";
 const ENTRY: &str = "entry-fravi";
+const RELATION: &str = "relation-voru";
 const A: &[&str] = &["fact-velu", "fact-nepa"];
 const B: &[&str] = &["fact-tizu"];
 
 fn insert_entry(conn: &Connection, project_id: &str, entry_id: &str) -> Result<()> {
     conn.execute(
-        "INSERT INTO codex_entries (project_id, id, name) VALUES (?1, ?2, 'Zuvemi')",
+        "INSERT INTO codex_entries (project_id, id, name, version) VALUES (?1, ?2, 'Zuvemi', 1)",
         params![project_id, entry_id],
+    )?;
+    Ok(())
+}
+
+fn insert_relation(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO codex_relations (id, project_id, from_codex_id, to_codex_id)
+         VALUES (?1, ?2, ?3, 'entry-jiku')",
+        params![RELATION, PROJECT, ENTRY],
     )?;
     Ok(())
 }
@@ -35,14 +52,11 @@ fn fixture() -> Result<Database> {
             "INSERT INTO projects (id) VALUES (?1), (?2)",
             [PROJECT, OTHER_PROJECT],
         )?;
+        ensure_scope_registry_in_tx(conn, PROJECT, "2026-12-08T00:00:00.000Z")?;
         insert_entry(conn, PROJECT, ENTRY)?;
         insert_entry(conn, PROJECT, "entry-jiku")?;
         insert_entry(conn, OTHER_PROJECT, "entry-fexo")?;
-        conn.execute(
-            "INSERT INTO codex_relations (id, project_id, from_codex_id, to_codex_id)
-             VALUES ('relation-voru', ?1, ?2, 'entry-jiku')",
-            params![PROJECT, ENTRY],
-        )?;
+        insert_relation(conn)?;
         Ok(())
     })?;
     Ok(db)
@@ -807,7 +821,10 @@ fn deleting_and_restoring_requires_recorded_resolution_to_clear_the_decision() -
             tx.commit()?;
 
             let tx = conn.unchecked_transaction()?;
-            crate::agent_writes::delete_codex_entry_cascade(&tx, PROJECT, ENTRY, None, None)?;
+            tx.execute(
+                "DELETE FROM codex_entries WHERE project_id = ?1 AND id = ?2",
+                params![PROJECT, ENTRY],
+            )?;
             if record_resolution {
                 record_health_change_in_tx(&tx, PROJECT, generic(), HealthChange::Resolved, 102)?;
             }
@@ -841,7 +858,7 @@ fn deleting_and_restoring_requires_recorded_resolution_to_clear_the_decision() -
                 );
                 assert_eq!(detail(&tx, &id, 104)?, restored);
             } else {
-                // The detector must close the finding when deletion is committed.
+                // Raw SQL bypasses the deletion writer and its finding resolution.
                 assert_eq!(restored, original);
                 assert_eq!(counters(&tx)?, before);
             }
@@ -850,6 +867,412 @@ fn deleting_and_restoring_requires_recorded_resolution_to_clear_the_decision() -
         })?;
     }
     Ok(())
+}
+
+fn confirm_finding(
+    conn: &Connection,
+    project_id: &str,
+    subject: HealthSubject<'_>,
+) -> Result<HealthDetail> {
+    let id = record_health_change_in_tx(conn, project_id, subject, present(A), 100)?;
+    let version = read_health_finding(conn, project_id, &id, 100)?
+        .expect("present finding")
+        .finding
+        .version;
+    assert_eq!(
+        apply_health_decision_in_tx(
+            conn,
+            project_id,
+            &id,
+            version,
+            &read_db_clock(conn)?.lineage,
+            HealthDecision::Confirm,
+            101,
+        )?,
+        DecisionOutcome::Applied {
+            version: version + 1
+        }
+    );
+    Ok(read_health_finding(conn, project_id, &id, 101)?.expect("confirmed finding"))
+}
+
+fn assert_resolved(conn: &Connection, confirmed: &HealthDetail) -> Result<()> {
+    let resolved = detail(conn, &confirmed.finding.finding_id, 102)?;
+    assert_eq!(resolved.finding.state, "resolved");
+    assert_eq!(resolved.finding.version, confirmed.finding.version + 1);
+    assert_eq!(resolved.finding.disposition, None);
+    assert_eq!(resolved.history[0].change_kind, "resolved");
+    Ok(())
+}
+
+fn assert_recurred(
+    conn: &Connection,
+    subject: HealthSubject<'_>,
+    confirmed: &HealthDetail,
+) -> Result<()> {
+    let id = record_health_change_in_tx(conn, PROJECT, subject, present(A), 103)?;
+    assert_eq!(id, confirmed.finding.finding_id);
+    let reopened = detail(conn, &id, 103)?;
+    assert_eq!(reopened.finding.state, "active");
+    assert_eq!(reopened.finding.version, confirmed.finding.version + 2);
+    assert_eq!(reopened.finding.disposition, None);
+    assert_eq!(reopened.history[0].change_kind, "recurred");
+    assert_eq!(reopened.history[1].change_kind, "resolved");
+    assert_eq!(
+        apply_health_decision_in_tx(
+            conn,
+            PROJECT,
+            &id,
+            confirmed.finding.version,
+            &read_db_clock(conn)?.lineage,
+            HealthDecision::Dismiss,
+            104,
+        )?,
+        DecisionOutcome::Stale
+    );
+    Ok(())
+}
+
+fn entry_delete_payload() -> AgentCodexDeletePayload {
+    AgentCodexDeletePayload {
+        project_id: PROJECT.into(),
+        session_id: "health-test-session".into(),
+        surface: Some("manual".into()),
+        entry_id: ENTRY.into(),
+        base_version: 1,
+    }
+}
+
+fn replay(db: &Database, journal: &Value, direction: &str, request_id: &str) -> Result<Value> {
+    agent_undo_journal_impl(
+        db,
+        AgentUndoJournalPayload {
+            request_id: request_id.into(),
+            project_id: PROJECT.into(),
+            session_id: "health-test-session".into(),
+            journal_id: journal["undoJournalId"]
+                .as_str()
+                .expect("journal ID")
+                .into(),
+            direction: direction.into(),
+            origin: direction.into(),
+            authority_route: "history-replay".into(),
+            caller: "undo-redo-command".into(),
+            controls: [
+                "original-transaction",
+                "journal-lineage",
+                "typed-writer",
+                "occ",
+                "change-event",
+                "change-feed",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        },
+    )
+}
+
+#[test]
+fn entry_delete_and_c1_redo_resolve_entry_and_cascaded_relation() -> Result<()> {
+    for (renderer, incoming) in [(false, false), (false, true), (true, false), (true, true)] {
+        let db = fixture()?;
+        let (entry, relation, untouched, surface, other_project) = db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            if incoming {
+                tx.execute(
+                    "UPDATE codex_relations SET from_codex_id = to_codex_id,
+                         to_codex_id = from_codex_id WHERE id = ?1 AND project_id = ?2",
+                    params![RELATION, PROJECT],
+                )?;
+            }
+            let entry = confirm_finding(&tx, PROJECT, generic())?;
+            let relation =
+                confirm_finding(&tx, PROJECT, HealthSubject::UnsupportedRelation(RELATION))?;
+            let untouched =
+                confirm_finding(&tx, PROJECT, HealthSubject::GenericSurface("entry-jiku"))?;
+            let surface =
+                confirm_finding(&tx, PROJECT, HealthSubject::AmbiguousIdentity("Zuvemi"))?;
+            let other_project = confirm_finding(
+                &tx,
+                OTHER_PROJECT,
+                HealthSubject::GenericSurface("entry-fexo"),
+            )?;
+            tx.commit()?;
+            Ok((entry, relation, untouched, surface, other_project))
+        })?;
+        let deleted = if renderer {
+            renderer_codex_delete_impl(
+                &db,
+                entry_delete_payload(),
+                rule_authority("health-delete-to-trash"),
+            )?
+        } else {
+            agent_codex_delete_impl(&db, entry_delete_payload())?
+        };
+        db.with_conn(|conn| {
+            assert_resolved(conn, &entry)?;
+            assert_resolved(conn, &relation)?;
+            assert_eq!(detail(conn, &untouched.finding.finding_id, 102)?, untouched);
+            assert_eq!(detail(conn, &surface.finding.finding_id, 102)?, surface);
+            assert_eq!(
+                read_health_finding(conn, OTHER_PROJECT, &other_project.finding.finding_id, 102)?,
+                Some(other_project),
+            );
+            let active = list_active_health_findings(conn, PROJECT, 10, None, 102)?;
+            assert_eq!(active.findings.len(), 2);
+            Ok(())
+        })?;
+
+        replay(&db, &deleted, "undo", "health-undo-delete")?;
+        let relation_subject = || HealthSubject::UnsupportedRelation(RELATION);
+        let (entry, relation) = db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            assert_recurred(&tx, generic(), &entry)?;
+            assert_recurred(&tx, relation_subject(), &relation)?;
+            let entry = confirm_finding(&tx, PROJECT, generic())?;
+            let relation = confirm_finding(&tx, PROJECT, relation_subject())?;
+            tx.commit()?;
+            Ok((entry, relation))
+        })?;
+        replay(&db, &deleted, "redo", "health-redo-delete")?;
+        db.with_conn(|conn| {
+            assert_resolved(conn, &entry)?;
+            assert_resolved(conn, &relation)?;
+            Ok(())
+        })?;
+        replay(&db, &deleted, "undo", "health-undo-redo-delete")?;
+        db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            assert_recurred(&tx, generic(), &entry)?;
+            assert_recurred(&tx, relation_subject(), &relation)?;
+            tx.commit()?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn core_create_undo_resolves_entry_before_same_id_is_restored() -> Result<()> {
+    const CREATED: &str = "entry-lovar";
+    let db = fixture()?;
+    let created = agent_codex_create_impl(
+        &db,
+        serde_json::from_value(json!({
+            "requestId": "health-create-entry",
+            "entryId": CREATED,
+            "projectId": PROJECT,
+            "sessionId": "health-test-session",
+            "surface": "manual",
+            "typeSlug": "character",
+            "name": "Lovar",
+            "authorshipSpans": [],
+        }))?,
+    )?;
+    let subject = || HealthSubject::GenericSurface(CREATED);
+    let confirmed = db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let confirmed = confirm_finding(&tx, PROJECT, subject())?;
+        tx.commit()?;
+        Ok(confirmed)
+    })?;
+    replay(&db, &created, "undo", "health-undo-create")?;
+    db.with_conn(|conn| assert_resolved(conn, &confirmed))?;
+    replay(&db, &created, "redo", "health-redo-create")?;
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        assert_recurred(&tx, subject(), &confirmed)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn legacy_delete_redo_feed_failure_keeps_the_entry_decision() -> Result<()> {
+    const LEGACY: &str = "entry-lufan";
+    let db = fixture()?;
+    db.with_conn(|conn| insert_entry(conn, PROJECT, LEGACY))?;
+    let mut payload = entry_delete_payload();
+    payload.entry_id = LEGACY.into();
+    let deleted = agent_codex_delete_impl(&db, payload)?;
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE undo_journal SET before_json = json_extract(before_json, '$.entry')
+              WHERE id = ?1",
+            [deleted["undoJournalId"].as_str().expect("journal ID")],
+        )?;
+        Ok(())
+    })?;
+    replay(&db, &deleted, "undo", "health-legacy-undo-delete")?;
+    let confirmed = db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let id = confirm_finding(&tx, PROJECT, HealthSubject::GenericSurface(LEGACY))?
+            .finding
+            .finding_id;
+        tx.execute(
+            "UPDATE narrative_structure_health_findings SET version = ?1
+              WHERE project_id = ?2 AND finding_id = ?3",
+            params![i64::MAX, PROJECT, id],
+        )?;
+        let confirmed = detail(&tx, &id, 101)?;
+        tx.commit()?;
+        Ok(confirmed)
+    })?;
+    let error = replay(&db, &deleted, "redo", "health-legacy-redo-delete")
+        .expect_err("legacy root-only delete redo fails closed");
+    assert!(
+        error.to_string().contains("no before or after state"),
+        "{error:#}"
+    );
+    db.with_conn(|conn| {
+        assert_eq!(detail(conn, &confirmed.finding.finding_id, 102)?, confirmed);
+        assert!(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_entries WHERE id = ?1)",
+            [LEGACY],
+            |row| row.get::<_, bool>(0),
+        )?);
+        Ok(())
+    })
+}
+
+#[test]
+fn direct_relation_delete_resolves_only_the_relation() -> Result<()> {
+    let db = fixture()?;
+    let subject = || HealthSubject::UnsupportedRelation(RELATION);
+    let (relation, entry) = db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let relation = confirm_finding(&tx, PROJECT, subject())?;
+        let entry = confirm_finding(&tx, PROJECT, generic())?;
+        tx.commit()?;
+        Ok((relation, entry))
+    })?;
+    agent_codex_mutate_impl(
+        &db,
+        AgentCodexMutationPayload {
+            operation: "relation.delete".into(),
+            project_id: PROJECT.into(),
+            request_id: "health-delete-relation".into(),
+            session_id: "health-test-session".into(),
+            event_uid: "event-health-delete-relation".into(),
+            origin: NarrativeChangeOrigin::Human,
+            original_transaction_id: None,
+            undo_journal_id: None,
+            surface: Some("manual".into()),
+            fields: [("relationId".into(), json!(RELATION))]
+                .into_iter()
+                .collect(),
+        },
+    )?;
+    db.with_conn(|conn| {
+        assert_resolved(conn, &relation)?;
+        assert_eq!(detail(conn, &entry.finding.finding_id, 102)?, entry);
+        let tx = conn.unchecked_transaction()?;
+        insert_relation(&tx)?;
+        assert_recurred(&tx, subject(), &relation)?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn entry_delete_rolls_back_health_on_resolution_or_feed_failure() -> Result<()> {
+    for trigger in [
+        "CREATE TRIGGER fail_health_resolution BEFORE INSERT ON narrative_structure_health_changes
+         WHEN NEW.change_kind = 'resolved' AND EXISTS (
+           SELECT 1 FROM narrative_structure_health_findings
+            WHERE project_id = NEW.project_id AND finding_id = NEW.finding_id
+              AND subject_kind = 'relation'
+         ) BEGIN SELECT RAISE(ABORT, 'test resolution failure'); END;",
+        "CREATE TRIGGER fail_health_delete_feed BEFORE INSERT ON narrative_change_events
+         BEGIN SELECT RAISE(ABORT, 'test feed failure'); END;",
+    ] {
+        let db = fixture()?;
+        let (entry, relation) = db.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let entry = confirm_finding(&tx, PROJECT, generic())?;
+            let relation =
+                confirm_finding(&tx, PROJECT, HealthSubject::UnsupportedRelation(RELATION))?;
+            tx.execute_batch(trigger)?;
+            tx.commit()?;
+            Ok((entry, relation))
+        })?;
+        let error = agent_codex_delete_impl(&db, entry_delete_payload())
+            .expect_err("the injected error must abort the delete");
+        if trigger.contains("fail_health_resolution") {
+            assert!(
+                matches!(
+                    error.downcast_ref::<HealthStorageError>(),
+                    Some(HealthStorageError::Database(Some(
+                        rusqlite::ErrorCode::ConstraintViolation
+                    )))
+                ),
+                "{error:#}"
+            );
+        } else {
+            assert!(
+                format!("{error:#}").contains("test feed failure"),
+                "{error:#}"
+            );
+        }
+        db.with_conn(|conn| {
+            assert!(conn.is_autocommit());
+            let counts: (i64, i64) = conn.query_row(
+                "SELECT (SELECT count(*) FROM codex_entries WHERE id = ?1),
+                        (SELECT count(*) FROM codex_relations WHERE id = ?2)",
+                params![ENTRY, RELATION],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(counts, (1, 1));
+            assert_eq!(detail(conn, &entry.finding.finding_id, 102)?, entry);
+            assert_eq!(detail(conn, &relation.finding.finding_id, 102)?, relation);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn resolving_deleted_subjects_chunks_ids_and_skips_duplicates() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        assert!(matches!(
+            resolve_deleted_health_subjects_in_tx(conn, PROJECT, "entry", [ENTRY], 102),
+            Err(HealthStorageError::TransactionRequired)
+        ));
+        conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 410)?;
+        let tx = conn.unchecked_transaction()?;
+        let kept = confirm_finding(&tx, PROJECT, HealthSubject::GenericSurface("entry-jiku"))?;
+        let other = confirm_finding(
+            &tx,
+            OTHER_PROJECT,
+            HealthSubject::GenericSurface("entry-fexo"),
+        )?;
+        let entry = confirm_finding(&tx, PROJECT, generic())?;
+        let second = confirm_finding(
+            &tx,
+            PROJECT,
+            HealthSubject::EntryUnmentionedWithoutEvidence(ENTRY),
+        )?;
+        let ids: Vec<_> = (0..900).map(|i| format!("entry-az{i:03}")).collect();
+        resolve_deleted_health_subjects_in_tx(
+            &tx,
+            PROJECT,
+            "entry",
+            ids.iter()
+                .map(String::as_str)
+                .chain([ENTRY, ENTRY, "entry-fexo"]),
+            102,
+        )?;
+        assert_resolved(&tx, &entry)?;
+        assert_resolved(&tx, &second)?;
+        assert_eq!(detail(&tx, &kept.finding.finding_id, 102)?, kept);
+        assert_eq!(
+            read_health_finding(&tx, OTHER_PROJECT, &other.finding.finding_id, 102)?,
+            Some(other),
+        );
+        tx.commit()?;
+        Ok(())
+    })
 }
 
 #[test]

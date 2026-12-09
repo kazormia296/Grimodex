@@ -124,6 +124,13 @@ pub(crate) fn delete_codex_relation_checked(
         deleted == 1,
         "NEX_COMMIT_RELATION_EDITED: relation '{relation_id}' delete conflict"
     );
+    crate::structure_health::resolve_deleted_health_subjects_in_tx(
+        conn,
+        project_id,
+        "relation",
+        [relation_id],
+        chrono::Utc::now().timestamp_millis(),
+    )?;
     Ok(())
 }
 

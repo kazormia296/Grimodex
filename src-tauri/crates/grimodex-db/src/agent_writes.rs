@@ -3367,6 +3367,41 @@ fn codex_delete_cascade_ids(snapshot: &CodexDeleteCascadeSnapshot) -> Value {
     })
 }
 
+fn collect_cascading_codex_relation_ids(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entry_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM codex_relations WHERE project_id = ?1
+           AND (from_codex_id = ?2 OR to_codex_id = ?2)",
+    )?;
+    let ids = stmt
+        .query_map(rusqlite::params![project_id, entry_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+fn resolve_deleted_codex_entry_health_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    entry_id: &str,
+    relation_ids: &[String],
+) -> anyhow::Result<()> {
+    use crate::structure_health::resolve_deleted_health_subjects_in_tx;
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    resolve_deleted_health_subjects_in_tx(conn, project_id, "entry", [entry_id], now_ms)?;
+    resolve_deleted_health_subjects_in_tx(
+        conn,
+        project_id,
+        "relation",
+        relation_ids.iter().map(String::as_str),
+        now_ms,
+    )?;
+    Ok(())
+}
+
 pub(crate) fn delete_codex_entry_cascade(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -3378,6 +3413,7 @@ pub(crate) fn delete_codex_entry_cascade(
         &CodexDeleteCascadeSnapshot,
     )>,
 ) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
+    crate::structure_health::require_transaction(conn)?;
     let entry_type: Option<String> = conn
         .query_row(
             "SELECT type FROM codex_entries WHERE id = ?1 AND project_id = ?2",
@@ -3403,6 +3439,7 @@ pub(crate) fn delete_codex_entry_cascade(
         ensure_codex_history_content_preserved_in_tx(conn, row, direction, version, Some(current))?;
     }
     let references = crate::reference_cascade_feed::collect_for_codex(conn, project_id, entry_id)?;
+    let relation_ids = collect_cascading_codex_relation_ids(conn, project_id, entry_id)?;
     let deleted = match expected_version {
         Some(version) => conn.execute(
             "DELETE FROM codex_entries WHERE id = ?1 AND project_id = ?2 AND version = ?3",
@@ -3425,6 +3462,7 @@ pub(crate) fn delete_codex_entry_cascade(
             "codex entry '{entry_id}' not found in project '{project_id}' during restore"
         );
     }
+    resolve_deleted_codex_entry_health_in_tx(conn, project_id, entry_id, &relation_ids)?;
     let mut events = if pov_scene_ids.is_empty() {
         Vec::new()
     } else {
@@ -6040,14 +6078,15 @@ fn codex_entry_type_in_tx(
 ///
 /// History deletes also check for added content before the core delete.
 ///
-/// Returns the Scope and reference cascade feed events for the caller to append.
+/// Returns the Scope and reference cascade feed events and, for a deleted entry,
+/// the relation IDs needed to resolve findings after the Feed is written.
 fn replay_undo_journal_via_core_in_tx(
     conn: &rusqlite::Connection,
     project_id: &str,
     journal_id: &str,
     row: &grimodex_core::undo_journal::UndoJournalRow,
     direction: &str,
-) -> anyhow::Result<Vec<NarrativeChangeEventInput>> {
+) -> anyhow::Result<(Vec<NarrativeChangeEventInput>, Option<Vec<String>>)> {
     let guarded = row.entity_kind == "codex_entry";
     let before = if guarded {
         let before_type = codex_entry_type_in_tx(conn, project_id, &row.entity_id)?;
@@ -6097,6 +6136,13 @@ fn replay_undo_journal_via_core_in_tx(
     let references = (guarded && row.op_kind == "create" && direction == "undo")
         .then(|| crate::reference_cascade_feed::collect_for_codex(conn, project_id, &row.entity_id))
         .transpose()?;
+    let removed_relation_ids = (guarded
+        && matches!(
+            (row.op_kind.as_str(), direction),
+            ("create", "undo") | ("delete", "redo")
+        ))
+    .then(|| collect_cascading_codex_relation_ids(conn, project_id, &row.entity_id))
+    .transpose()?;
     if guarded && row.op_kind == "create" && direction == "undo" {
         // 項目を消す前に、まだ付いている初期タグを控える。
         replay_codex_tag_delta_in_tx(conn, row, false)?;
@@ -6111,7 +6157,7 @@ fn replay_undo_journal_via_core_in_tx(
         other => anyhow::bail!("invalid undo direction: {other}"),
     }
     let Some((before_type, pov_scene_ids)) = before else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let after_type = codex_entry_type_in_tx(conn, project_id, &row.entity_id)?;
     // タグを変えていない履歴では控えに触らない（関連表の無い控えだけのタグを消さない）。
@@ -6160,7 +6206,9 @@ fn replay_undo_journal_via_core_in_tx(
     if let Some(references) = references {
         events.extend(references.update_events(conn, project_id)?);
     }
-    Ok(events)
+    let removed_relation_ids =
+        removed_relation_ids.filter(|_| before_type.is_some() && after_type.is_none());
+    Ok((events, removed_relation_ids))
 }
 
 pub fn agent_undo_journal_impl(
@@ -6232,7 +6280,8 @@ pub fn agent_undo_journal_impl(
                 _ => None,
             };
             let mut replay_narrative_events = None;
-            let mut journal_scope_events: Vec<NarrativeChangeEventInput> = Vec::new();
+            let mut journal_scope_events = Vec::new();
+            let mut removed_relation_ids = None;
             // Chronicle events carry a composite snapshot (eventData +
             // participants + sceneLinks + relations) that the single-table
             // grimodex-core restorers don't understand, so they're handled by
@@ -6245,13 +6294,14 @@ pub fn agent_undo_journal_impl(
                     &payload.direction,
                 )?;
                 if replay_narrative_events.is_none() {
-                    journal_scope_events = replay_undo_journal_via_core_in_tx(
-                        conn,
-                        &payload.project_id,
-                        &payload.journal_id,
-                        &row,
-                        &payload.direction,
-                    )?;
+                    (journal_scope_events, removed_relation_ids) =
+                        replay_undo_journal_via_core_in_tx(
+                            conn,
+                            &payload.project_id,
+                            &payload.journal_id,
+                            &row,
+                            &payload.direction,
+                        )?;
                 }
             } else if row.entity_kind == "foreshadow" && row.op_kind == "delete" {
                 replay_foreshadow_delete_in_tx(
@@ -6291,7 +6341,7 @@ pub fn agent_undo_journal_impl(
                     &payload.direction,
                 )?);
             } else {
-                journal_scope_events = replay_undo_journal_via_core_in_tx(
+                (journal_scope_events, removed_relation_ids) = replay_undo_journal_via_core_in_tx(
                     conn,
                     &payload.project_id,
                     &payload.journal_id,
@@ -6435,6 +6485,14 @@ pub fn agent_undo_journal_impl(
                 "undoJournalId": payload.journal_id,
             });
             insert_idempotent_response(conn, &request, &payload.project_id, &response)?;
+            if let Some(relation_ids) = removed_relation_ids {
+                resolve_deleted_codex_entry_health_in_tx(
+                    conn,
+                    &payload.project_id,
+                    &row.entity_id,
+                    &relation_ids,
+                )?;
+            }
             Ok(response)
         })();
         match result {
@@ -24880,7 +24938,11 @@ pub(crate) mod tests {
             j1_set_pov(&db, &scene_id, "pov-direct");
             let events = db
                 .with_conn(|conn| {
-                    delete_codex_entry_cascade(conn, &project_id, "pov-direct", Some(1), None)
+                    let tx = conn.unchecked_transaction()?;
+                    let events =
+                        delete_codex_entry_cascade(&tx, &project_id, "pov-direct", Some(1), None)?;
+                    tx.commit()?;
+                    Ok(events)
                 })
                 .expect("direct cascade delete");
             assert_eq!(events.len(), 2);
