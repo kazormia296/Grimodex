@@ -116,9 +116,10 @@ export function registerQuiescenceProvider(
 export async function flushQuiescenceProviderStage(
   stage: QuiescenceProviderStage,
   options?: QuiescenceProviderFlushOptions,
+  only?: ReadonlySet<string>,
 ): Promise<void> {
   const selected = [...providers.values()].filter(
-    (provider) => provider.stage === stage,
+    (provider) => provider.stage === stage && (only?.has(provider.id) ?? true),
   );
   const results = await Promise.allSettled(
     selected.map((provider) => provider.flush(options)),

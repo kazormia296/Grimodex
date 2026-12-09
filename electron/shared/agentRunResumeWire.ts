@@ -574,7 +574,7 @@ const REQUIRED_KEYS = {
   [resume]: [...OPERATION_KEYS, "requestId"],
 } satisfies Record<AgentRunResumeCommand, readonly string[]>;
 const OVERRIDE_KEYS = ["provider", "model", "endpointId"];
-const FIXED_TEXT_MAX_BYTES = 1_024;
+export const FIXED_TEXT_MAX_BYTES = 1_024;
 const utf8 = new TextEncoder();
 
 function readFixedTexts(value: unknown): AgentRunFixedTexts | undefined {

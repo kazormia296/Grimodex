@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
   AGENT_RUN_FIXED_TEXT_KEYS,
+  FIXED_TEXT_MAX_BYTES,
   parseAgentRunResumeRequest,
 } from "@/../electron/shared/agentRunResumeWire";
 import i18next from "@/lib/i18n";
@@ -35,6 +36,24 @@ it.each([
     })?.fixedTexts,
   ).toEqual(fixedTexts);
 });
+
+// main の状態の照会は、上限の長さの代わりの文で大きさを見積もる（DR-A3R-22 の 5）。
+// JSON にすると伸びる文や、上限に近い文を足すと、その見積もりが成り立たなくなる。
+it.each(["ja", "en"])(
+  "%s の固定の文は、JSON にしても伸びず、上限の半分に収まる",
+  async (language) => {
+    await i18next.changeLanguage(language);
+    const texts = Object.values(readResumeFixedTexts() ?? {});
+
+    expect(texts).toHaveLength(AGENT_RUN_FIXED_TEXT_KEYS.length);
+    for (const text of texts) {
+      expect(JSON.stringify(text)).toBe(`"${text}"`);
+      expect(new TextEncoder().encode(text).byteLength).toBeLessThanOrEqual(
+        FIXED_TEXT_MAX_BYTES / 2,
+      );
+    }
+  },
+);
 
 it("文が 1 つでも欠けていれば、何も載せない", () => {
   const exists = i18next.exists.bind(i18next);
