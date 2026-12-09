@@ -6,6 +6,7 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
+use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -719,6 +720,7 @@ pub fn search_fts(
     scope: &str,
     limit: u32,
 ) -> Result<Vec<SearchResult>> {
+    grimodex_db::fts::register_summary_plain(conn)?;
     let mut results: Vec<SearchResult> = Vec::new();
     let lim = limit.min(50) as i64;
 
@@ -777,7 +779,7 @@ pub fn search_fts(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_entries e
                  WHERE e.project_id = ?1 AND {CODEX_VISIBLE_WITHOUT_SCENE}
-                   AND (e.name LIKE ?2 OR e.aliases LIKE ?2 OR e.summary LIKE ?2 OR e.content LIKE ?2)
+                   AND (e.name LIKE ?2 OR e.aliases LIKE ?2 OR grimodex_summary_plain(e.summary) LIKE ?2 OR e.content LIKE ?2)
                  LIMIT ?3"
             ))?;
             let rows = stmt.query_map(params![project_id, like_pattern, lim], |row| {
@@ -785,7 +787,7 @@ pub fn search_fts(
                     source_type: "codex".to_string(),
                     id: row.get(0)?,
                     title: row.get(1)?,
-                    excerpt: row.get(2)?,
+                    excerpt: summary_plain(&row.get::<_, String>(2)?),
                 })
             })?;
             for r in rows {
@@ -1434,6 +1436,7 @@ pub fn find_related_entries(
     entry_id: &str,
     type_filter: Option<&str>,
 ) -> Result<Vec<RelatedCodexEntry>> {
+    grimodex_db::fts::register_summary_plain(conn)?;
     let source = conn.query_row(
         &format!(
             "SELECT e.name, e.aliases FROM codex_entries e
@@ -1460,7 +1463,12 @@ pub fn find_related_entries(
         return Ok(Vec::new());
     }
 
-    let columns = ["e.name", "e.summary", "e.aliases", "e.tags_cache"];
+    let columns = [
+        "e.name",
+        "grimodex_summary_plain(e.summary)",
+        "e.aliases",
+        "e.tags_cache",
+    ];
     let (like_clause, like_params) = build_like_or_clause(&terms, &columns);
 
     let mut sql = format!(
@@ -3402,6 +3410,114 @@ pub(crate) mod tests {
     use rusqlite::Connection;
 
     mod phase_detail_hidden;
+
+    fn marked_summary() -> String {
+        serde_json::json!({
+            "type": "doc", "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": "概", "marks": [{"type": "authorship", "attrs": {"source": "human"}}]},
+                {"type": "text", "text": "要"}
+            ]}]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn search_codex_like_uses_plain_summary_in_project() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "テスト甲");
+        insert_project(&conn, "p2", "テスト乙");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, summary) VALUES
+             ('other', 'p2', '項目甲', 'character', ?1),
+             ('doc', 'p1', '項目乙', 'character', ?1),
+             ('plain', 'p1', '項目丙', 'character', '平文のテスト')",
+            [marked_summary()],
+        )
+        .unwrap();
+
+        for scope in ["codex", "all"] {
+            for (query, id, excerpt) in [("概要", "doc", "概要"), ("平文", "plain", "平文のテスト")]
+            {
+                let hits = search_fts(&conn, "p1", query, scope, 20).unwrap();
+                assert_eq!(hits.len(), 1, "{scope}: {query}");
+                assert_eq!(hits[0].id, id);
+                assert_eq!(hits[0].excerpt, excerpt);
+            }
+            // Full JSON keys take the MATCH arm; use prefixes to exercise LIKE.
+            for query in ["pa", "ty"] {
+                assert!(
+                    search_fts(&conn, "p1", query, scope, 20)
+                        .unwrap()
+                        .is_empty(),
+                    "{scope}: {query}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_codex_like_excludes_hidden_summary_documents() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "テスト");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, summary, context_mode) VALUES
+             ('hidden', 'p1', '項目甲', 'character', ?1, 'hidden'),
+             ('visible', 'p1', '項目乙', 'character', ?2, 'always')",
+            [
+                grimodex_core::summary_document::summary_doc_from_plain("テストの概要"),
+                marked_summary(),
+            ],
+        )
+        .unwrap();
+
+        let hits = search_fts(&conn, "p1", "概要", "codex", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "visible");
+    }
+
+    #[test]
+    fn related_codex_matches_plain_summary_and_excludes_source() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "テスト");
+        insert_codex_entry(&conn, "source", "p1", "概要", "character");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, summary)
+             VALUES ('doc', 'p1', '項目', 'character', ?1)",
+            [marked_summary()],
+        )
+        .unwrap();
+
+        let hits = find_related_entries(&conn, "p1", "source", None).unwrap();
+        assert_eq!(
+            hits.iter().map(|hit| hit.id.as_str()).collect::<Vec<_>>(),
+            ["doc"]
+        );
+    }
+
+    #[test]
+    fn related_codex_ignores_summary_document_keys() {
+        let conn = make_simple_db();
+        insert_project(&conn, "p1", "テスト");
+        insert_codex_entry(&conn, "type-source", "p1", "type", "character");
+        insert_codex_entry(&conn, "paragraph-source", "p1", "paragraph", "character");
+        conn.execute(
+            "INSERT INTO codex_entries (id, project_id, name, type, summary)
+             VALUES ('doc', 'p1', '項目', 'character', ?1)",
+            [grimodex_core::summary_document::summary_doc_from_plain(
+                "テストの概要",
+            )],
+        )
+        .unwrap();
+
+        for source in ["type-source", "paragraph-source"] {
+            assert!(
+                find_related_entries(&conn, "p1", source, None)
+                    .unwrap()
+                    .is_empty(),
+                "{source}"
+            );
+        }
+    }
 
     /// Simpler in-memory DB with just enough tables for our tests.
     /// pub(crate): tools/context.rs のテストも同じ fixture を使う（DDL 二重化を避ける）。

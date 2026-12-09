@@ -962,7 +962,7 @@ pub mod foreshadow;
 pub mod identity_correction;
 pub mod identity_correction_resolve;
 pub mod fs_replace;
-mod fts;
+pub mod fts;
 mod idempotency;
 pub mod ime_export;
 pub mod impact_review_baselines;
