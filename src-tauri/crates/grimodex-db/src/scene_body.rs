@@ -43,6 +43,7 @@ type PayoffRootState = (Option<String>, Option<i64>, Option<i64>, i64);
 
 const IDEMPOTENCY_DOMAIN: &str = "save_scene_body_bundle";
 const PROSE_APPLY_IDEMPOTENCY_DOMAIN: &str = "agent_apply_prose_stage";
+const PROSE_STAGING_DEFERRED: &str = "prose staging entry is deferred";
 
 fn event_timestamp(value: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(value)
@@ -510,6 +511,16 @@ fn write_scene_body_bundle(
                     &payload.scene_id,
                     staging_id,
                 )?;
+                if payload.origin == NarrativeChangeOrigin::AiApply
+                    && conn
+                        .prepare(
+                            "SELECT 1 FROM project_settings
+                             WHERE project_id = ?1 AND key = 'editor.deferredProse.' || ?2",
+                        )?
+                        .exists(params![payload.project_id, staging_id])?
+                {
+                    anyhow::bail!("{PROSE_STAGING_DEFERRED}");
+                }
                 anyhow::ensure!(!is_note, "prose staging can only be applied to scenes");
             }
             let foreshadow_anchors = validate_foreshadow_payload(conn, &payload)?;
@@ -2342,6 +2353,33 @@ mod tests {
         assert_eq!(replay.content_version, 1);
         assert_eq!(replay.db_transaction_count, 0);
         assert_eq!(apply_state(&db), applied);
+    }
+
+    #[test]
+    fn apply_prose_stage_deferral_blocks_only_automatic_apply() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "proposed");
+        db.execute(
+            "INSERT INTO project_settings (project_id, key, value)
+             VALUES ('p1', 'editor.deferredProse.ps1', '1')",
+            &[],
+            "run",
+        )
+        .expect("defer proposal");
+
+        let mut input = apply_payload("ps1", 0);
+        let error = apply_prose_stage_with_scene_body(&db, input.clone())
+            .expect_err("automatic apply of deferred proposal");
+        assert_eq!(error.to_string(), "prose staging entry is deferred");
+        assert_eq!(apply_state(&db), untouched("proposed"));
+
+        input.body.origin = NarrativeChangeOrigin::Human;
+        apply_prose_stage_with_scene_body(&db, input).expect("manual apply");
+        let applied = apply_state(&db);
+        assert_eq!(
+            (applied.0.as_str(), applied.1, applied.2.as_str(), applied.4),
+            ("{\"type\":\"doc\"}", 1, "accepted", 1)
+        );
     }
 
     #[test]
