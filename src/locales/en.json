@@ -4924,7 +4924,8 @@
     "retry": "Retry saving",
     "export": "Export recovery file",
     "discard": "Discard and close",
-    "exportFailed": "Could not export the recovery file"
+    "exportFailed": "Could not export the recovery file",
+    "switchExportDiscard": "Export, discard, and switch"
   },
   "sceneLoad": {
     "failed": "Failed to load content (saving paused for this document): {{reason}}",
