@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { toast } from "sonner";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import i18next from "@/lib/i18n";
@@ -22,6 +22,7 @@ import { useLinearEditorStore } from "./linearEditorStore";
 
 import { EditorPane } from "./EditorPane";
 import {
+  _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
   registerPersistedBindingHandler,
   unregisterPersistedBindingHandler,
@@ -41,6 +42,11 @@ import {
   ID,
   installSceneStorage,
 } from "./sceneBodyDateSave.testSupport";
+
+afterEach(() => {
+  cleanup();
+  _resetRetainedEditorRecoveryDraftsForTests();
+});
 
 const PROJECT = "scene-date-project";
 const WORKSPACE = "/scene-date.gdx";
@@ -491,12 +497,18 @@ describe.each(["central", "linear"] as const)("%s editor", (mode) => {
       version: 2,
     });
 
-    // 開き直すと DB の内容が出て（打った文は出ない）、新しく打った分は保存できる。
     cleanup();
-    const reopened = await open(mode, storage.node);
-    append(reopened, " + after");
+    const opening = open(mode, storage.node);
+    if (mode === "central") {
+      fireEvent.click(
+        await screen.findByText(i18next.t("sceneLoad.openSavedBody")),
+      );
+    }
+    append(await opening, " + after");
     // 閉じた画面の保存の控えは残り、まとめて流すと失敗のまま。
-    await expect(flush()).rejects.toThrow("scene content conflict");
+    await expect(flush()).rejects.toThrow(
+      mode === "central" ? "AutoSave is paused" : "scene content conflict",
+    );
     await waitFor(() =>
       expect(docText(storage.row.content)).toBe("old body + after"),
     );

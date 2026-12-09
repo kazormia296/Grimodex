@@ -18,6 +18,7 @@ import {
   allowsAgentRunProvider,
   type CallerGate,
 } from "./agentRunLifecycleRoute.js";
+import { markAdoptedCheckpointAwaiting } from "./agentRunResumeAdopted.js";
 import {
   isSameBatchCandidate,
   readBatchResumeBeforeClaim,
@@ -244,7 +245,7 @@ export async function claimBatchResume({
     if (!allowsAgentRunProvider(gate, reader.context.callerIdentity))
       return { status: "blocked", reason: "profile_egress" };
 
-    const { adopted: checkpoint, batch, ledger, step } = reread;
+    const { adopted: checkpoint, batch, hasReissueCard, ledger, step } = reread;
     const { origin, turn } = checkpoint;
     const response = {
       status: "claimed",
@@ -259,14 +260,9 @@ export async function claimBatchResume({
     } satisfies Response;
     if (!isAgentRunResumeResponse("agent_run_resume", response))
       return unavailable();
-    const last = batch.turns.at(-1);
-    const executionId =
-      batch.phase === "batch" &&
-      last?.toolUses.some(
-        ({ id }) => !last.results.some(({ toolUseId }) => toolUseId === id),
-      )
-        ? last.executionId
-        : undefined;
+    const executionId = hasReissueCard
+      ? batch.turns.at(-1)?.executionId
+      : undefined;
     revokeAgentRunCapabilities(
       capabilities,
       new Set(batch.turns.map(({ executionId }) => executionId)),
@@ -274,7 +270,7 @@ export async function claimBatchResume({
     reader.port.adoptResume(
       adoption,
       fingerprint,
-      { value: checkpoint, step },
+      { value: markAdoptedCheckpointAwaiting(checkpoint, state.version), step },
       claimAt,
       gateAfterClaim,
       ledger,

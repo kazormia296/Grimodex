@@ -3570,6 +3570,7 @@
       "setupsEmpty": "No setups",
       "editButton": "Edit",
       "jumpPayoff": "Jump to Payoff",
+      "payoffMarkMissing": "No mark in the text (mark the passage again to restore it)",
       "adoptSetup": "Adopt",
       "proposeSetups": "Propose setups",
       "tabChapter": "Chapter audit",
@@ -4394,6 +4395,9 @@
     "proposalApplyConflictReplace": "The scene text changed, so the preview was closed. The proposal is still available.",
     "proposalAlreadyFinalized": "This AI proposal was already applied or discarded elsewhere. The outdated preview has been dismissed.",
     "pendingBlocked": "You have an unconfirmed AI generation. Press Tab to accept or Esc to discard before continuing.",
+    "beatGeneratingBlocked": "Inline AI can't start while a beat is generating. Try again when it finishes.",
+    "driftStopped": "The text changed while the AI result was shown, so it wasn't applied. The generated text stays in the scene as is.",
+    "driftStoppedReplace": "The text changed while the AI result was shown, so it wasn't applied. Both the original and the generated text remain; please review and tidy them.",
     "peerLocked": "This pane is read-only while the other pane is showing an AI diff.",
     "unplacedBeatsLocked": "Unplaced beats can’t be changed in either pane while an AI diff is shown.",
     "additionalPrompt": "Additional instructions (optional)",
@@ -4924,12 +4928,16 @@
     "retry": "Retry saving",
     "export": "Export recovery file",
     "discard": "Discard and close",
-    "exportFailed": "Could not export the recovery file"
+    "exportFailed": "Could not export the recovery file",
+    "switchExportDiscard": "Export, discard, and switch"
   },
   "sceneLoad": {
     "failed": "Failed to load content (saving paused for this document): {{reason}}",
     "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen.",
-    "previousSaveRunning": "The previous save has not finished yet"
+    "previousSaveRunning": "The previous save has not finished yet",
+    "retainedDraft": "You have unsaved text. Choose which version to open.",
+    "restoreDraft": "Restore unsaved text",
+    "openSavedBody": "Open saved text"
   },
   "debugLog": {
     "logCopied": "Logs copied",

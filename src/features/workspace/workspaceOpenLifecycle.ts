@@ -3,6 +3,10 @@ import { invoke } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import { toast } from "sonner";
+import {
+  dismissSwitchBlockedNotice,
+  notifySwitchFailure,
+} from "@/application/lifecycle/switchBlockedNotice";
 import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
 import { workspaceOpenErrorText } from "./workspaceOpenErrorText";
 import {
@@ -94,6 +98,7 @@ export function createWorkspaceOpenHandler(
       return "blocked";
     }
     openWorkspaceInFlight = true;
+    dismissSwitchBlockedNotice();
     const previous = get();
     const previousWorkspaceHydrated = previous.workspaceHydrated;
     const previousImeWorkspaceIdentity = getCurrentImeWorkspaceIdentity();
@@ -469,11 +474,15 @@ export function createWorkspaceOpenHandler(
         // 執筆画面には `error` を出す場所が無いので、ここで知らせる。
         // 別窓を閉じられなかった中止は、上で専用の文を出し済み。
         if (!panelCloseBlocked && get().view === "editor") {
-          toast.error(
-            e instanceof Error && e.name === "StrictQuiescenceError"
-              ? i18next.t("autoSave.unresolvedChanges")
-              : workspaceOpenErrorText(error, (key) => i18next.t(key)),
-          );
+          if (e instanceof Error && e.name === "StrictQuiescenceError") {
+            notifySwitchFailure(
+              e,
+              i18next.t("autoSave.unresolvedChanges"),
+              () => get().openWorkspace(path, source),
+            );
+          } else {
+            toast.error(workspaceOpenErrorText(error, (key) => i18next.t(key)));
+          }
         }
       }
       if (!swapDone && !nativeOpenRequested && previousWorkspaceHydrated) {

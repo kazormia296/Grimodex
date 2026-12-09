@@ -98,7 +98,10 @@ vi.mock(
 );
 
 import { EditorPane } from "./EditorPane";
-import { announcePersistedBinding } from "./editorSaveRegistry";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  announcePersistedBinding,
+} from "./editorSaveRegistry";
 import { createEditorInstanceId } from "./document/documentKey";
 import type { Lineage } from "./document/splitLineage";
 import { getEditorExtensions } from "./extensions";
@@ -311,6 +314,7 @@ afterEach(async () => {
   await nextFrame();
   discardAllAutoSaves();
   _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetTimelapseBodyWriteTailsForTests();
   delete (window as unknown as { grimodex?: unknown }).grimodex;
   publishCurrentProjectId(null);

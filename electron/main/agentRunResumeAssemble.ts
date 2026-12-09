@@ -25,6 +25,8 @@ type FoldInput = Parameters<typeof foldBatchResume>[0];
 type AssembleStopReason =
   | Extract<FoldedBatchResult, { kind: "stop" }>["reason"]
   | "records_incomplete"
+  | "injection_awaiting"
+  | "injection_unrecorded"
   | "unverifiable"
   | "unavailable"
   | "blocked_hidden"
@@ -55,6 +57,7 @@ export async function assembleBatchResume(
   | {
       kind: "ok";
       batch: AgentRunResumeBatch;
+      hasReissueCard: boolean;
       strippedToolCallIds: readonly string[];
     }
   | ReturnType<typeof stop>
@@ -66,10 +69,39 @@ export async function assembleBatchResume(
     phase:
       input.checkpoint.phase === "approval" ? "batch" : input.checkpoint.phase,
   };
-  if (!judgeBatchResumeRecords(checkpoint, ledger).ok)
-    return stop("records_incomplete");
-
   const { conversation } = checkpoint;
+  const pending =
+    checkpoint.phase === "batch" ? conversation.at(-1) : undefined;
+  const pendingIds = pending && new Set(pending.toolUseIds);
+  const resultsByExecution = new Map<
+    string,
+    Map<string, ApprovalLedgerInput["savedResult"]>
+  >();
+  for (const response of conversation) {
+    const results = new Map<string, ApprovalLedgerInput["savedResult"]>();
+    for (const { toolUseId, isError } of response.results) {
+      if (typeof isError !== "boolean" || results.has(toolUseId)) {
+        return stop("malformed");
+      }
+      results.set(toolUseId, isError ? "error" : "success");
+    }
+    if (
+      response !== pending &&
+      response.toolUseIds.some((id) => !results.has(id))
+    ) {
+      return stop("malformed");
+    }
+    resultsByExecution.set(response.executionId, results);
+  }
+  const records = judgeBatchResumeRecords(checkpoint, ledger);
+  if (!records.ok)
+    return stop(
+      records.reason === "injection_awaiting" ||
+        records.reason === "injection_unrecorded"
+        ? records.reason
+        : "records_incomplete",
+    );
+
   const exposure = buildResumeExposure(checkpoint, ledger);
   const basis = conversation.flatMap(({ results }) =>
     results.flatMap(({ basis }) =>
@@ -114,45 +146,48 @@ export async function assembleBatchResume(
   // collectBasisStrips が応答をまたぐ ID の重複と台帳の曖昧な照合を拒否済み。
   const tools = new Map<
     string,
-    { row: (typeof ledger)[number]; kind: ApprovalLedgerInput["kind"] }
+    Omit<ApprovalLedgerInput, "interactionState">
   >();
-  for (const row of ledger) {
-    const kind = agentRunToolKind(row.name);
+  for (const {
+    toolCallId,
+    executionId,
+    capabilityState,
+    executionState,
+    name,
+  } of ledger) {
+    const kind = agentRunToolKind(name);
     if (kind === undefined) return stop("unknown_tool");
-    tools.set(row.toolCallId, { row, kind });
+    tools.set(toolCallId, {
+      toolCallId,
+      kind,
+      capabilityState,
+      executionState,
+      savedResult:
+        resultsByExecution.get(executionId)?.get(toolCallId) ?? "none",
+      isProposal: name === "propose_scene_body",
+    });
   }
   if (strippedToolCallIds.some((id) => tools.get(id)?.kind !== "read")) {
     return stop("strip_on_non_read");
   }
 
   const interactionState = await deps.readInteractionStates();
-  const resultIdsByExecution = new Map(
-    conversation.map(({ executionId, results }) => [
-      executionId,
-      new Set(results.map(({ toolUseId }) => toolUseId)),
-    ]),
-  );
   const actions = reconcileApprovalLedger(
-    Array.from(
-      tools.values(),
-      ({
-        row: { toolCallId, executionId, capabilityState, executionState },
-        kind,
-      }) => ({
-        toolCallId,
-        kind,
-        capabilityState,
-        executionState,
-        hasCheckpointResult:
-          resultIdsByExecution.get(executionId)?.has(toolCallId) === true,
-        interactionState: interactionState(toolCallId),
-      }),
-    ),
+    Array.from(tools.values(), (entry) => ({
+      ...entry,
+      interactionState: interactionState(entry.toolCallId),
+    })),
   );
-  const pendingIds =
-    checkpoint.phase === "batch"
-      ? new Set(conversation.at(-1)?.toolUseIds)
-      : undefined;
+  const fixedExecutedHistoryIds = new Set(
+    actions
+      .filter(
+        ({ toolCallId, action }) =>
+          !pendingIds?.has(toolCallId) &&
+          action === "fixed_executed" &&
+          tools.get(toolCallId)?.savedResult === "error",
+      )
+      .map(({ toolCallId }) => toolCallId),
+  );
   const judgement: ResumeJudgement =
     strippedToolCallIds.length > 0
       ? { kind: "strip", toolCallIds: strippedToolCallIds }
@@ -161,12 +196,11 @@ export async function assembleBatchResume(
     checkpoint,
     ledger,
     // fold は最後の応答の action を使うが、履歴の stop_and_show でも停止する。
-    actions: pendingIds
-      ? actions.filter(
-          ({ toolCallId, action }) =>
-            action === "stop_and_show" || pendingIds.has(toolCallId),
-        )
-      : actions,
+    actions: actions.filter(
+      ({ toolCallId, action }) =>
+        action === "stop_and_show" || pendingIds?.has(toolCallId),
+    ),
+    fixedExecutedHistoryIds,
     judgement,
     fixedTexts,
     maxBytes,

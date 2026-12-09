@@ -57,6 +57,7 @@ export interface EditorDocumentServices {
       baseVersion: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
+      onConflict?: () => void;
       onFailure?: (cause: unknown) => void;
     },
   ) => Promise<CodexEntryPhase | null>;
@@ -141,7 +142,10 @@ export const defaultEditorDocumentServices: EditorDocumentServices = {
   readUnplacedBeatsDoc: (sceneId) =>
     JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId)),
   updateCodexPhase: (phaseId, data, options) =>
-    usePhaseStore.getState().updatePhase(phaseId, data, options),
+    usePhaseStore.getState().updatePhase(phaseId, data, {
+      ...options,
+      onConflict: options.onFailure,
+    }),
   updateCodexText: (id, data, options) =>
     useCodexStore.getState().updateText(id, data, options),
   updateSnippet: (id, data, options) =>
@@ -302,6 +306,11 @@ async function saveCodexDocument(
         ...(timelapseOptions.preexistingDraft
           ? { preexistingDraft: true }
           : {}),
+        ...(binding.restoredFrom && {
+          onConflict: () => {
+            phaseCause = new Error("Phase version conflict");
+          },
+        }),
         onFailure: (cause) => {
           phaseCause = cause;
         },

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/core";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
 import { hasStagedProsePreview } from "../inlineAi/stagedProsePreview";
 import type { DocumentKey } from "../document/documentKey";
 import {
@@ -175,7 +176,10 @@ export function useBeatGeneration(
   const generate = useCallback(async () => {
     if (!editor || !sceneId) return;
     if (cleanupRef.current) return;
-    if (isEditorLockedByInlineAiPeer(editor)) return;
+    if (isEditorBusyWithInlineAi(editor)) {
+      guardInlineAiPending();
+      return;
+    }
     // Defense: bodyWrite がポリシーで OFF なら Beat 生成を弾く。生成ボタンは
     // hide されるが、その判定とは独立に実アクションを最上部でゲートする。
     if (blockIfPolicyOff("bodyWrite")) return;
@@ -316,7 +320,7 @@ export function useBeatGeneration(
               if (!ok) {
                 reportError(
                   hasStagedProsePreview(editor) ||
-                    isEditorLockedByInlineAiPeer(editor)
+                    isEditorBusyWithInlineAi(editor)
                     ? i18next.t("inlineAi.pendingBlocked")
                     : "Beat was removed during generation",
                 );

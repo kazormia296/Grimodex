@@ -247,18 +247,25 @@ fn begin_blocking(
             current_request(&state, &request)?,
             "RELATED_SCENES_WORKSPACE_CHANGED"
         );
-        let source_current = db.with_participant_read_transaction(&participant, |conn| {
-            let RetrievalSceneSourceRead::Available(current) =
-                read_retrieval_scene_source(conn, &dto.project_id, &dto.current_scene_id)?
-            else {
-                return Ok(false);
-            };
-            Ok(source.matches(&current))
-        })?;
+        let (source_current, rule_scenes) =
+            db.with_participant_read_transaction(&participant, |conn| {
+                let RetrievalSceneSourceRead::Available(current) =
+                    read_retrieval_scene_source(conn, &dto.project_id, &dto.current_scene_id)?
+                else {
+                    return Ok((false, Vec::new()));
+                };
+                if !source.matches(&current) {
+                    return Ok((false, Vec::new()));
+                }
+                Ok((
+                    true,
+                    grimodex_db::related_rule_scenes(conn, &current).unwrap_or_default(),
+                ))
+            })?;
         ensure!(source_current, "RELATED_SCENES_QUERY_SOURCE_CHANGED");
         let mut value = json!({"status":"raw-ready","denseHits":raw_wire_value(&hits)?,"snapshot":{
             "queryBinding":query_binding,"originalSnapshotUsable":snapshot.original_snapshot_usable,
-            "supportedProfile":snapshot.supported_profile},"ir":ir,
+            "supportedProfile":snapshot.supported_profile},"ir":ir,"ruleScenes":rule_scenes,
             "timing":{"clock":"native-monotonic","firstSnapshotElapsedMs":first_snapshot_elapsed_ms,
                 "rawReadyElapsedMs":accepted_at.elapsed().as_secs_f64()*1000.0}});
         if let Some(graph) = &graph_wire {

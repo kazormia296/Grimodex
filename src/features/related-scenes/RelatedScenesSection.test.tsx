@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { useLayoutEffect } from "react";
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
 import {
   render,
@@ -8,6 +9,9 @@ import {
   fireEvent,
   waitFor,
 } from "@testing-library/react";
+import { useProjectStore } from "@/features/project/projectStore";
+import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useWorkspaceStore } from "@/features/workspace/store";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { useSemanticNavStore } from "@/features/semantic-search/semanticNavStore";
 import type { RelatedScene } from "./selectRelatedScenes";
@@ -50,9 +54,16 @@ function setActive(id: string) {
   useTreeStore.setState({ activeSceneId: id });
 }
 
-/** 存在ガード用に tree に最小ノードを積む (navigateToScene は n.id だけ見る)。 */
+/** 過去判定と遷移に必要な最小ノードを読書順に積む。 */
 function seedNodes(ids: string[]) {
-  useTreeStore.setState({ nodes: ids.map((id) => ({ id })) } as never);
+  useTreeStore.setState({
+    nodes: ids.map((id, index) => ({
+      id,
+      nodeType: "scene",
+      parentId: null,
+      sortOrder: String(index).padStart(3, "0"),
+    })),
+  } as never);
 }
 
 beforeEach(() => {
@@ -65,6 +76,14 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  usePhaseStore.setState({
+    resolutionMode: usePhaseStore.getInitialState().resolutionMode,
+  });
+  useProjectStore.setState({ currentProjectId: null });
+  useWorkspaceStore.setState({
+    activeWorkspacePath: null,
+    workspaceOpenRevision: 0,
+  });
   vi.useRealTimers();
 });
 
@@ -80,6 +99,143 @@ async function finishFetch() {
 }
 
 describe("RelatedScenesSection", () => {
+  it.each([
+    {
+      count: 6,
+      additions: ["rule-a", "rule-b"],
+      keep: 6,
+      tail: ["rule-a", "rule-b"],
+    },
+    {
+      count: 7,
+      additions: ["rule-a", "rule-b"],
+      keep: 6,
+      tail: ["rule-a", "rule-b"],
+    },
+    {
+      count: 8,
+      additions: ["rule-a", "rule-b"],
+      keep: 6,
+      tail: ["rule-a", "rule-b"],
+    },
+    { count: 8, additions: ["base-7", "rule-a"], keep: 7, tail: ["rule-a"] },
+    { count: 7, additions: ["rule-a", "rule-a"], keep: 7, tail: ["rule-a"] },
+    { count: 8, additions: [], keep: 8, tail: [] },
+  ])(
+    "fits rule rows after $count normal rows with $additions",
+    async ({ count, additions, keep, tail }) => {
+      const scenes = Array.from({ length: count }, (_, i) => ({
+        sceneId: `base-${i}`,
+        sceneTitle: `Kavor-${i}`,
+        chunkText: "Zylar",
+        score: 0.91,
+      }));
+      mockFetch.mockResolvedValue({
+        ...rawResult(scenes),
+        origin: {
+          workspacePath: "/m3-related",
+          openRevision: 1,
+          projectId: "m3-project",
+          querySceneId: "current",
+          queryGeneration: 1,
+        },
+        ruleScenes: additions.map((sceneId) => ({
+          sceneId,
+          sceneTitle: "Qirin",
+          synopsis: "Norel",
+        })),
+      });
+      useProjectStore.setState({ currentProjectId: "m3-project" });
+      useWorkspaceStore.setState({
+        activeWorkspacePath: "/m3-related",
+        workspaceOpenRevision: 1,
+      });
+      seedNodes([...tail, "current"]);
+      setActive("current");
+      render(<RelatedScenesSection enabled />);
+      await finishFetch();
+
+      const rows = screen.getAllByTestId("related-scene-row");
+      expect(
+        rows.map((row) => row.getAttribute("data-related-scene-id")),
+      ).toEqual([
+        ...scenes.slice(0, keep).map(({ sceneId }) => sceneId),
+        ...tail,
+      ]);
+      expect(rows[0].textContent).toBe("Kavor-091%Zylar");
+      for (const row of rows.slice(keep)) {
+        expect(row.textContent).toBe("QirinNorel");
+        expect(row.querySelectorAll("button")).toHaveLength(1);
+      }
+      if (tail.length) {
+        fireEvent.click(rows[keep].querySelector("button")!);
+        expect(useTreeStore.getState().activeSceneId).toBe(tail[0]);
+        expect(useSemanticNavStore.getState().pendingJump).toBeNull();
+      }
+    },
+  );
+
+  it.each(["story", "archive"] as const)(
+    "removes the displayed rule row in the first %s render and blocks its old click",
+    async (change) => {
+      mockFetch.mockResolvedValue({
+        ...rawResult([]),
+        origin: {
+          workspacePath: "/m3-related",
+          openRevision: 1,
+          projectId: "m3-project",
+          querySceneId: "current",
+          queryGeneration: 1,
+        },
+        ruleScenes: [
+          { sceneId: "past", sceneTitle: "星玻璃", synopsis: "Vexa-7" },
+        ],
+      });
+      useProjectStore.setState({ currentProjectId: "m3-project" });
+      useWorkspaceStore.setState({
+        activeWorkspacePath: "/m3-related",
+        workspaceOpenRevision: 1,
+      });
+      usePhaseStore.setState({ resolutionMode: "reading" });
+      seedNodes(["past", "current"]);
+      useTreeStore.setState(({ nodes }) => ({
+        nodes: nodes.map((node) => ({
+          ...node,
+          storyTimeOrder: node.id === "past" ? "z" : "a",
+        })),
+      }));
+      setActive("current");
+      const visibleBeforeEffects: boolean[] = [];
+      function ObserveSection() {
+        const nodes = useTreeStore((state) => state.nodes);
+        const mode = usePhaseStore((state) => state.resolutionMode);
+        useLayoutEffect(() => {
+          visibleBeforeEffects.push(screen.queryByText("星玻璃") !== null);
+        }, [nodes, mode]);
+        return <RelatedScenesSection enabled />;
+      }
+      render(<ObserveSection />);
+      await finishFetch();
+      const button = screen.getByRole("button", { name: /星玻璃/ });
+      visibleBeforeEffects.length = 0;
+      act(() => {
+        if (change === "story") {
+          usePhaseStore.getState().setResolutionMode("story");
+        } else {
+          useTreeStore.setState(({ nodes }) => ({
+            nodes: nodes.map((node) =>
+              node.id === "past" ? { ...node, archivedAt: "2026-01-01" } : node,
+            ),
+          }));
+        }
+        button.click();
+        expect(useTreeStore.getState().activeSceneId).toBe("current");
+      });
+      expect(visibleBeforeEffects).toEqual([false]);
+      expect(screen.queryByText("星玻璃")).toBeNull();
+    },
+  );
+
   it("アクティブシーンが無いときは検索せず、行を出さない", async () => {
     setActive("");
     render(<RelatedScenesSection enabled />);

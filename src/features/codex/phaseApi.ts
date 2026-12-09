@@ -269,7 +269,7 @@ export async function updatePhase(
         });
       } catch (error) {
         if (String(error).toLowerCase().includes("version conflict")) {
-          throw new PhaseVersionConflictError(id);
+          throw new PhaseVersionConflictError(id, error);
         }
         throw error;
       }

@@ -8,6 +8,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  screen,
   waitFor,
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
@@ -428,7 +429,15 @@ vi.mock("@/features/editor/EditorPaneRibbon", () => ({
   },
 }));
 vi.mock("@/features/editor/EditorPaneViewport", () => ({
-  EditorPaneViewport: () => <div data-testid="tab-editor-viewport" />,
+  EditorPaneViewport: ({
+    contentAreaProps,
+  }: Parameters<
+    typeof import("./EditorPaneViewport").EditorPaneViewport
+  >[0]) => (
+    <div data-testid="tab-editor-viewport">
+      {contentAreaProps.loadFailure?.choice}
+    </div>
+  ),
 }));
 vi.mock("@/features/editor/EditorPaneStatusBar", () => ({
   EditorPaneStatusBar: ({
@@ -2534,6 +2543,9 @@ describe.each(["linear", "別の pane"] as const)(
       await releaseB();
 
       // 再試行は自動保存の間隔の後に走る。上限（10 秒）は待たない。
+      if (target === "別の pane") {
+        fireEvent.click(await screen.findByText("sceneLoad.openSavedBody"));
+      }
       await waitFor(
         () => expect(harness.editors[receiverIndex]?.isEditable).toBe(true),
         { timeout: 6_000 },

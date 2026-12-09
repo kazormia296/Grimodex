@@ -1,6 +1,8 @@
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { getSnippet } from "@/features/snippets/api";
 import { getCodexEntry } from "@/features/codex/api";
+import { CodexVersionConflictError } from "@/features/codex/occ";
+import { PhaseVersionConflictError } from "@/features/codex/phaseOcc";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "@/features/chronicle/api";
 import { getSceneVersion } from "@/features/tree/api";
@@ -21,8 +23,14 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
-import { useAutoSave, type AutoSaveSaveOptions } from "@/hooks/useAutoSave";
+import {
+  useAutoSave,
+  resolveRetiringEditorSave,
+  type AutoSaveSaveOptions,
+} from "@/hooks/useAutoSave";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import {
   defaultEditorDocumentServices,
   saveEditorDocument,
@@ -35,10 +43,14 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import { scheduleAutoRevision } from "@/features/revision/autoRevisionScheduler";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
 import { type LoadedTimelapseDescriptor } from "@/features/editor/sceneEditorTransactionPipeline";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useEditorSettings } from "@/features/settings/hooks/useEditorSettings";
 import { useInlineAiStore } from "@/features/editor/inlineAi/inlineAiStore";
 import { peerPersistedBindingDisposition } from "@/features/editor/inlineAi/inlineAiPeerGuard";
@@ -49,7 +61,9 @@ import {
   registerPersistedBindingHandler,
   registerDiscardHandler,
   registerRecoveryDraftProvider,
+  registeredEditorInstances,
   retainEditorRecoveryDraft,
+  draftScope,
   clearRetainedEditorRecoveryDraft,
   unregisterSaveHandler,
   unregisterPersistedBindingHandler,
@@ -61,7 +75,7 @@ import {
 import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
 import { registerStandaloneKeepMine } from "./standaloneKeepMine";
 import { peerSaveStep } from "./document/splitLineage";
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import {
   createDocumentSaveSession,
   runCoordinatedDocumentSave,
@@ -248,13 +262,22 @@ export function useEditorPaneSave({
         return { persisted: false, committed: false };
       }
       const heldKey = documentKeyFromBinding(snapshot.binding);
+      const codexBody = heldKey.kind === "codex" && heldKey.phaseId === null;
+      const heldStateKey = externalDocumentStateKey(heldKey);
+      if (
+        snapshot.binding.restoredFrom &&
+        hasExternalEditConflictForStateKey(heldStateKey)
+      ) {
+        throw new AlreadyNotifiedSaveError(
+          "Restored draft is waiting for conflict resolution",
+        );
+      }
+      if (codexBody && hasExternalEditConflictForStateKey(heldStateKey)) {
+        throw new AlreadyNotifiedSaveError("editor has an unresolved conflict");
+      }
       if (
         !staged &&
-        hasStaleBodyMark(
-          externalDocumentStateKey(heldKey),
-          editorInstanceIdRef.current,
-          "body",
-        )
+        hasStaleBodyMark(heldStateKey, editorInstanceIdRef.current, "body")
       ) {
         // 打っていないなら書くものが無い。打っていれば、帯を出し直して作者に選ばせる。
         if (!isDirtyRef.current) return { persisted: false, committed: false };
@@ -283,12 +306,49 @@ export function useEditorPaneSave({
       // 本文（doc）と同じ同期区間で取る。保存の完了後の表は、後の打鍵を含む。
       let savedLineage = splitLineage.current();
       const baselineAtStart = sceneBodyBaselineRef.current;
+      const workspaceAtStart =
+        heldKey.kind === "codex" ? getCurrentWorkspaceIdentity() : null;
+      // 取り消し・やり直しの返事を待つ間の拒否は、返事の後に版を取り直して通る。帯は出さない。
+      const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
       let result: Awaited<ReturnType<typeof coreSave>>;
       try {
         result = await coreSave(snapshot, doc, context, staged?.payload);
         splitLineage.noteSaveResult(true);
       } catch (error) {
         splitLineage.noteSaveResult(false);
+        if (
+          snapshot.binding.restoredFrom &&
+          (isVersionConflictError(error) ||
+            (heldKey.kind === "tree" &&
+              rootCause(error).includes("scene content conflict")))
+        ) {
+          notifySameRendererDocumentWrite(heldKey, {
+            domain: heldKey.kind,
+            opType: `${heldKey.kind}.update`,
+          });
+        } else if (
+          heldKey.kind === "codex" &&
+          error instanceof AlreadyNotifiedSaveError &&
+          ((error.cause instanceof CodexVersionConflictError &&
+            error.cause.nativeMismatch) ||
+            (error.cause instanceof PhaseVersionConflictError &&
+              String(error.cause.cause) === "phase version conflict")) &&
+          workspaceAtStart &&
+          !replayingAtStart &&
+          !useGlobalHistoryStore.getState().isReplaying &&
+          isCurrentWorkspaceIdentity(workspaceAtStart) &&
+          discardCountRef.current === discardCountAtIssue &&
+          mutationGate.captureSave()?.binding === snapshot.binding &&
+          registeredEditorInstances(heldKey.id).has(editorInstanceIdRef.current)
+        ) {
+          useExternalWriteStore.getState().pushConflict({
+            documentKey: heldKey,
+            sceneId: heldKey.id,
+            domain: "codex",
+            opType: heldKey.phaseId ? "phase.update" : "entry.update",
+            entityId: heldKey.phaseId ?? heldKey.id,
+          });
+        }
         throw error;
       } finally {
         setIsSaving(false);
@@ -493,6 +553,7 @@ export function useEditorPaneSave({
       onActivate: documentSaveSession.activate,
       onRetire: () => documentSaveSession.retire(loadedDocumentKeyRef.current),
       documentKey: () => loadedDocumentKeyRef.current,
+      detachedOwner: () => editorInstanceIdRef.current,
     },
   );
 
@@ -559,6 +620,18 @@ export function useEditorPaneSave({
       activeLoadedDocumentKey,
       editorInstanceId,
       recoveryProvider,
+    );
+    const restoredFrom = mutationGate.captureSave()?.binding.restoredFrom;
+    if (
+      restoredFrom &&
+      isDirtyRef.current &&
+      schedule() &&
+      clearRetainedEditorRecoveryDraft(activeLoadedDocumentKey, restoredFrom)
+    ) {
+      resolveRetiringEditorSave(activeLoadedDocumentKey, restoredFrom);
+    }
+    const recoveryScope = draftScope(
+      loadedTimelapseDescriptorRef.current?.projectId,
     );
     const encodedSceneKey =
       sceneDocumentKey && encodeDocumentKey(sceneDocumentKey);
@@ -844,10 +917,18 @@ export function useEditorPaneSave({
       deferredPeerPersistRef.current = null;
       const draft = recoveryProvider();
       if (draft) {
+        const pendingDiff =
+          useInlineAiStore.getState().activeEditor === editorRef.current;
+        const binding =
+          !pendingDiff &&
+          loadedDocumentKeyRef.current === activeLoadedDocumentKey
+            ? mutationGate.captureSave()?.binding
+            : undefined;
         retainEditorRecoveryDraft(
           activeLoadedDocumentKey,
           editorInstanceId,
           draft,
+          binding && { scope: recoveryScope, version: binding.loadedVersion },
         );
       }
       unregisterSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
@@ -871,6 +952,7 @@ export function useEditorPaneSave({
     inputProjectionReadyRef,
     isDirtyRef,
     loadedDocumentKeyRef,
+    loadedTimelapseDescriptorRef,
     mutationGate,
     sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,

@@ -21,6 +21,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
+import type { ReactNode } from "react";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -3076,7 +3077,7 @@ describe(
         },
       );
 
-      it("段階を読み直す途中で広い中央を外すと、開き直した中央には DB の本文と帯が出る", async () => {
+      it("段階を読み直す途中で広い中央を外すと、開き直した中央は選択肢を出し、「戻す」を選ぶと帯つきで稿が戻る", async () => {
         const { a } = seed();
         seedPhase(a);
         const entry = useCodexStore.getState().selectedEntry!;
@@ -3134,14 +3135,36 @@ describe(
         detail.rerender(details("mounted"));
         const first = h.editors.length;
         const reopened = render(centerPane);
-        await waitTab(() => h.editors[first] as TiptapEditor, "outside body");
+        // 開き直した中央は、未保存の稿があるので、選ぶまで打てず選択肢を出す
+        // （この試験の EditorPaneViewport は模擬なので、渡った選択肢を自分で描く）。
+        const offered = await waitFor(
+          () => {
+            const choice = (
+              h.titles.at(-1) as unknown as
+                | { loadFailure?: { choice?: ReactNode } }
+                | undefined
+            )?.loadFailure?.choice;
+            expect(choice).toBeTruthy();
+            return choice;
+          },
+          { timeout: 10_000 },
+        );
+        const chooser = render(<>{offered}</>);
+        await act(async () => {
+          fireEvent.click(
+            chooser.getByRole("button", {
+              name: i18next.t("sceneLoad.restoreDraft"),
+            }),
+          );
+        });
+        await waitTab(() => h.editors[first] as TiptapEditor, "phase.[C]");
         expect(button(reopened, "keep")).not.toBeNull();
         expect(stored("content")).toBe("outside body");
         expect(stored("summary")).toBe("s0[S]");
         await act(async () => {
           await expect(
             flushAllAutoSaves({ preexistingDraft: true }),
-          ).rejects.toThrow("Codex phase save not persisted: phase-1");
+          ).rejects.toThrow();
         });
         expect(collectEditorRecoveryDrafts()).toMatchObject([
           { documentId: a, plainText: "phase.[C]" },

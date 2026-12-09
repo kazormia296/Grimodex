@@ -11,6 +11,7 @@ import {
   type DocumentKey,
   type EditorInstanceId,
 } from "./document/documentKey";
+import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { LoadedEditorBinding } from "./document/types";
 import type { Lineage } from "./document/splitLineage";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
@@ -77,7 +78,24 @@ const recoveryDraftProviders = new Map<
     providers: Map<string, RecoveryDraftProvider>;
   }
 >();
-const retainedRecoveryDrafts = new Map<string, EditorRecoveryDraft>();
+type RetainedBase = { scope: string; version: number };
+const retainedRecoveryDrafts = new Map<
+  string,
+  EditorRecoveryDraft & { base?: RetainedBase }
+>();
+
+export const draftScope = (projectId?: string) =>
+  JSON.stringify([getCurrentWorkspaceIdentity(), projectId]);
+
+export function retainedDraftFor(key: DocumentKey, scope: string) {
+  const encoded = encodeDocumentKey(key);
+  return [...retainedRecoveryDrafts.values()]
+    .reverse()
+    .find(
+      (draft): draft is EditorRecoveryDraft & { base: RetainedBase } =>
+        draft.documentKey === encoded && draft.base?.scope === scope,
+    );
+}
 
 function referenceIdentity(reference: DocumentReference): {
   encoded: string;
@@ -265,7 +283,7 @@ export function unregisterRecoveryDraftProvider(
 
 function recoveryDraftIdentity(
   reference: DocumentReference,
-  instanceId: EditorInstanceId,
+  instanceId: string,
 ): string {
   return `${referenceIdentity(reference).encoded}\u0000${instanceId}`;
 }
@@ -280,6 +298,7 @@ export function retainEditorRecoveryDraft(
   reference: DocumentReference,
   instanceId: EditorInstanceId,
   draft: Omit<EditorRecoveryDraft, "documentId" | "documentKey" | "instanceId">,
+  base?: RetainedBase,
 ): void {
   const { encoded, documentId } = referenceIdentity(reference);
   retainedRecoveryDrafts.set(recoveryDraftIdentity(reference, instanceId), {
@@ -287,14 +306,17 @@ export function retainEditorRecoveryDraft(
     documentKey: encoded,
     instanceId,
     ...draft,
+    base,
   });
 }
 
 export function clearRetainedEditorRecoveryDraft(
   reference: DocumentReference,
-  instanceId: EditorInstanceId,
-): void {
-  retainedRecoveryDrafts.delete(recoveryDraftIdentity(reference, instanceId));
+  instanceId: string,
+): boolean {
+  return retainedRecoveryDrafts.delete(
+    recoveryDraftIdentity(reference, instanceId),
+  );
 }
 
 /** Whether an unmounted editor still owns a recovery snapshot for this document. */
@@ -339,7 +361,7 @@ export function collectEditorRecoveryDrafts(): EditorRecoveryDraft[] {
       }
     }
   }
-  for (const [key, draft] of retainedRecoveryDrafts) {
+  for (const [key, { base: _base, ...draft }] of retainedRecoveryDrafts) {
     if (!liveDraftKeys.has(key)) drafts.push(draft);
   }
   return drafts;

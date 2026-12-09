@@ -116,6 +116,7 @@ import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "@/features/editor/editorSaveRegistry";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import { useEditorStore } from "@/features/editor/editorStore";
 import { useTabStore } from "@/features/editor/tabStore";
@@ -307,6 +308,7 @@ afterEach(() => {
   discardAllAutoSaves();
   cleanup();
   _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetTimelapseBodyWriteTailsForTests();
   publishCurrentProjectId(null);
   setCurrentWorkspaceIdentity(null);
