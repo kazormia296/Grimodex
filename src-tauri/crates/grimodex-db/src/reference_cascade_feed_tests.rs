@@ -387,8 +387,26 @@ fn codex_delete_keeps_body_title_and_chronicle_writable() -> Result<()> {
         create_event(&db, "unrelated-event", json!({}))?;
         let scene_before = stamp(&db, "tree_nodes", "scene")?;
         let event_before = stamp(&db, "events", "event")?;
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO narrative_structure_health_findings
+                    (project_id, finding_id, kind, subject_kind, subject_id, basis_digest, state, version)
+                 VALUES (?1, zeroblob(32), 'generic-surface', 'entry', 'codex', zeroblob(32), 'active', 1)",
+                [PROJECT],
+            )?;
+            Ok(())
+        })?;
 
         let deleted = delete_codex(&db, human())?;
+        db.with_conn(|conn| {
+            let subject: String = conn.query_row(
+                "SELECT subject_id FROM narrative_structure_health_findings WHERE project_id = ?1",
+                [PROJECT],
+                |row| row.get(0),
+            )?;
+            assert_eq!(subject, "codex");
+            Ok(())
+        })?;
         let path = format!("/{tree_field}");
         assert_update(
             &db,

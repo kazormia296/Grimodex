@@ -193,6 +193,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 決定：`batch_resume` の claim は `waiting_approval` も受ける。adopt が済んでから、SessionTasks の結び直し（第 6 節）でカードを開く。adopt に失敗した時の戻し先は、既存の `interruptClaim` とする。Native の `interrupt_run` は `waiting_approval` からも中断へ移せる（`agent_runs.rs` の状態集合）。TS の `interruptClaim` が同じ口を通ることは、第 8 節の 5 の試験で確かめる（未確認）。`hasResponseAudit` の claim 前後の 2 か所は DR-A3R-7 の被覆の判定に置き換える。
 - 道具の種別（第 5 節の表の 1 行目「Interaction なし・`not_issued`・`pending` は通常どおり実行へ」の前提）：台帳に載る書き換え 14 種は、書込みの前に capability の発行と `consumed` を必ず通る（`ipc.ts`・`agentLedgerSettle.ts`。`not_issued`／`awaiting_approval` のまま作品の本文・項目を書く経路は見つからなかった）。通らない道具は `ask_user`（質問の表示。checkpoint の `question`）、画面状態の道具（`run_app_command` のパネル切替・`apply_layout_preset`。レイアウトの設定を保存する）、読み取りの道具で、台帳の行は `not_issued`／`pending` のまま実行が起きうる。これらの再実行は作者の作品の本文・項目を書き換えないので、「通常どおり実行」でよい（画面状態の道具は冪等。質問は Q10 に従って再表示する）。ただし**道具の種別の軸を第 10 節の総当たりに足す**。
 - 未確認：`create_codex_entry`・`create_snippet` は、grant を受けた後・消費の前に、出典用の空の assistant 行を別経路で予約する。再実行が同じ行を更新するか（`replaceReservedAssistant`）は、第 8 節の 6 の試験で確かめる。`apply_layout_preset` がゴミ箱パネルを新規に mount し、パネルの effect が期限切れの行を削除する別 IPC を走らせうる（調査の推測）。保持期限の規則の範囲内の動きで、④の安全の範囲外だが、画面状態の道具の再実行で起きうるので、第 8 節の 6 の試験で確かめる。
+- 追記（2026-12-08、DR-A3R-18。統合が旗の閉じた間の途中の形として了承）：`waiting_approval` の受理は 7b では**未実装**。段 8 と一緒にする。
 
 ### DR-A3R-10 wire の先行と起動時 JS
 
@@ -264,6 +265,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 残りの段の切り直し（第 8 節の 7 を 2 つに分ける）：
   - **7a**：adopt の側。台帳を adopt へ渡す、固定の結果も保存した結果として持つ、再実行する道具の保存結果を除く、counters、injection を落とす。候補の `checkpoint` は未加工（injection と、strip で外した結果の本文が残る）なので、adopt に渡す前に落とす。
   - **7b**：claim の流れ（`waiting_approval` の受理はこの段が持つ。`markHidden` には実際の状態を渡す。再送の扱いを決める）と、`classify`・`beforeResponse` の入口、`hasResponseAudit` の置き換え。**7b の編集の前に、GDX-PRECHECK-001 の持ち主と寿命の一覧表を本書に書く。**
+  - 追記（2026-12-08、DR-A3R-18）：`waiting_approval` の受理は 7b では**未実装**。段 8 と一緒にする。
 - 残る制限と未確認：候補の読みは複数の SELECT で、DB の 1 時点の写しではない（DR-A3R-14）。この段の試験は偽の reader を使い、実 Native で確かめたのは台帳の解析だけ。候補の読みの全体を本物の `readyRead` と実 Native で通すこと（承認の読みを含む）は 7b の合格条件にする。`RunView` は project・session を持たないので、view と要求の組は呼び手が同じ `reader` で作る（run の ID は関数が照合する）。
 
 ### DR-A3R-17 adopt に渡す checkpoint は、候補の読みの中で作る（2026-12-08、7a）
@@ -281,3 +283,93 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - 固定の結果だけで最後の応答が埋まる回は、計数の記録の前の形では下限の判定で止まる。通常の流れの「最後の結果の記録と計数の記録の間」と同じ扱い。adopt の後に注入の記録が先に届けば、adopt の形がそのまま保存され得るが、`unrecorded` なので次の再開は止まる。
   - 画面の通知（`agentRunNotifier.ts`）は、adopt した回の記録を**種類を問わず**送らない（DR-A3R-8 の事実は注入にだけ触れている）。今のままだと製品の経路では、adopt の後は main が受ける応答だけが記録され、結果と計数は残らない（次の再開は止まる側）。5b でこの条件を外す。
 - 未確認：adopt の後の質問の記録を通す試験は無い。再開→完了→計数→再中断の往復は、記録器を直接呼ぶ実 Native の試験で確かめる。画面からの製品の経路は 5b と 7b の後。
+
+### DR-A3R-18 7b の claim の流れ：範囲・順序・持ち主と寿命（2026-12-08、コードの編集の前）
+
+- 事実：段 8（カードの出し直し）は master に無い。記録器は adopt の後を `running` の前提で扱う（再送の照合、ACK の受理、timer、初回送信）。`revokeAgentRunCapabilities` には今は空の集合を渡している。画面は 5b まで、adopt した回の記録を送らない。
+- 決定（Mastra の起案。新しい送信先・保存の種類・閾値の変更・契約・authority・脅威モデルの変更は無いので、GDX-PRECHECK-001 の利用者の確認が要る変更ではない）：
+  1. 分岐は「再送でなく、`ledgerEntryCount > 0`」。台帳が空の回（`before_response`）と再送の経路は変えない。
+  2. **未回答の承認がある回は claim の前に `not_resumable`**。DR-A3R-9・16 の「この段が `waiting_approval` を受ける」を狭め、受理は段 8 と同じ時にする。claim の後の検査は `running` のままで、記録器は変えない。
+  3. claim の前の順：`fixedTexts` が無ければ何も読まずに止める → 一覧の読みが承認待ちなら止める → 候補の読み（`readBatchResumeCandidate`。止まる回は、隠す印が要れば実際の状態で付ける）→ 候補に待ちの承認があれば止める → 門（拒否は今と同じく `claim(blocked)`）→ claim。`hasResponseAudit` と起点だけの可視性の検査はこの経路で使わない（DR-A3R-7。台帳と checkpoint の被覆は候補の読みが判定する）。
+  4. claim の後の順：状態と版の検査 → 一覧の読み直し → 候補の読み直し（隠す印は `running` で付ける）→ `isSameBatchCandidate` が違えば中断へ戻す → 門 → 送信先の方針 → **`batch.turns` の全 `executionId` の古い許可を失効** → adopt（後で読んだ `adopted`・step・台帳）→ 後で読んだ `batch` を束に載せて返す。失効から adopt の間に await を置かない。
+  5. 再送：台帳のある回の再送は、今のコードのまま `not_resumable`（claim も中断も書込みもしない）。画面が最初の束を受け取れなければ ACK が来ず、15 秒で中断に戻る。
+  6. 一覧の分類が `batch_resume` を返す結線は別の commit にする。分類は `fixedTexts` を持たないので、帯の判定と claim の判定が食い違わない形をそこで決める。PR を作る前に統合へ予告する。
+- 持ち主と寿命（足すのは claim の流れの中の await だけ。新しい timer・子 process・外部通信・保存の欄は無い）：
+
+| 観点                     | 台帳のある回の claim の流れ                                                                                                                                                                                                                                            |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 入口・開始・再送・再入   | 「続ける」の要求。同じ sender と operation の直列の後、同じ Run の直列（`enqueueResume`）。再送は書き込まない（決定 5）。**回収**（状態の照会と切替で呼ぶ）はこの列を通らず、自分の持ち主の残りを中断に戻す（DR-A3R-19 で再開中の回を飛ばす）                          |
+| 受付の閉鎖               | 切替・終了で記録器が受付を止め、`conflict`。読みの前後で window・権限・workspace の binding・受付・期限を確認する。sender の世代は各段の後の外側の確認で見る。候補の読みの途中で世代が変わると読みは続き得るが、書込み（隠す印・claim・adopt）の前の外側の確認で止まる |
+| 開始前の仕事             | 候補の読み（複数の SELECT と動的 import）を claim の前後で 2 回。書くのは隠す印と `claim(blocked)` だけ。件数と byte は台帳の上限で有界                                                                                                                                |
+| 持っているもの           | claim の後は DB の持ち主と版。adopt の後は記録器のメモリの状態と ACK の timer（claim の応答から 15 秒）                                                                                                                                                                |
+| 取り消し                 | sender の破棄・再読込・切替で確認が失敗する。claim の後で adopt の前なら `finally` の `interruptClaim`                                                                                                                                                                 |
+| 有界の待ち               | 呼び手へは 5 秒で `unavailable`。処理は打ち切らず、同じ列で後始末まで待つ。期限の後に adopt が成立した時は、ACK が来ないので 15 秒で中断                                                                                                                               |
+| 終了の証拠               | 戻しは Native の中断の返り値（版が進んだ `interrupted`）。失敗は記録器が再試行の登録を残す。adopt の後は ACK・終わりの通知・timer の中断                                                                                                                               |
+| エラーと期限切れの持ち主 | `resumeInterruptedRun` の catch が wire の状態に写す。claim の後の失敗は `finally`                                                                                                                                                                                     |
+| 再起動で残るもの         | claim が書くのは持ち主・版・状態で、checkpoint と台帳は変わらない。落ちた回は、中断した回の読みと切替で呼ぶ回収（`agent_run_recover`。前の持ち主の lock が取れる時）が中断へ戻し、候補を同じ保存から読み直せる                                                         |
+
+- 合格条件（実装の PR で満たす。P2 も merge の前に解消する）：
+  - 実 Native と本物の `readyRead` で：台帳のある回の中断 → claim → `batch` → ACK → 記録 → 再中断。
+  - claim の前に止まる各条件（`fixedTexts` なし、承認待ち、隠した項目、候補の停止）で、版が変わらず `claim(blocked)` を呼ばない。
+  - claim の後に候補が違えば中断へ戻る。再送は書き込まない。古い許可が失効する。
+  - 承認待ちで止めた回は、版・状態・checkpoint・台帳・承認の行が変わらず、段 8 の後にそのまま再開できる（実 Native）。
+  - claim の後・adopt の前に持ち主が消えた回を回収して、候補を読み直せる。
+  - 正常な claim で、前後の比較の欄が変わらないことを実測する（今は SQL の読みだけ）。
+- 残る制限：画面は 5b まで adopt した回の記録を送らない。承認待ちの回は段 8 まで再開できない。**承認待ちの回の受理と試験 10 は、A3 の旗を開ける前の必須。**
+
+### DR-A3R-19 7b の点検の指摘：回収が claim と adopt の間に割り込む（2026-12-08、編集の前）
+
+- 事実（Codex の点検、コードで確認）：記録器の回収の掃除は、自分の持ち主の active な回のうち、記録器に登録が無く開始中の操作でもないものを中断に戻す。claim してから adopt するまでの回はどちらにも当たる。回収は Run の列を通らない。台帳が空の経路では adopt の直前の監査の読みが版と状態で絞るので窓はその読みの後だけだが、台帳のある経路はそれを外し、claim の後の門の読みが最後なので、中断済みの回を `claimed` として返せる。
+- 決定（Mastra の起案。送信先・保存・閾値・契約・authority・脅威モデルは変えない）：
+  1. 記録器は `enqueueResume` で実行中の Run を覚え、回収の掃除はそれを飛ばす（後の回収が拾う）。両方の経路に効く。DR-A3R-18 の「記録器は変えない」の例外で、承認の扱いと adopt は変えない。
+  2. 台帳のある経路は、失効と adopt の直前に版・状態・持ち主を読み直し、違えば adopt しない。
+- 持ち主と寿命：覚えるのは列の中の処理の開始から、`finally` の中断を含めて終わるまで。外すのは `finally`。workspace の切替では scope ごと捨てる。adopt の後は記録器の登録が引き継ぐ。
+- 合格条件：claim の後の門の読みの最中に回収を走らせる実 Native の試験が、直す前は落ち、直した後は通る。各守りを外すと対応する試験が落ちる。
+- 実測（2026-12-08、実 Native と製品の承認の交換）：承認を**却下**した回は、Interaction が `resolved`（rejected）、capability が `awaiting_approval`、実行状態が `failed` になる（交換が却下と `superseded` の後に `failed` を書く）。第 5 節の表は `pending` の行だけを固定文にするので、この回は「止めて見せる」で `not_resumable`（claim せず版も変わらない。結果の記録の有無に依らない）。コードは表どおりで、表の行が製品の書く値に無い。**7b では表を変えない。**一覧の結線と旗を開ける前に決める（案：`rejected`・`superseded` で `failed` かつ capability が `not_issued`／`awaiting_approval` なら、その語の固定文）。決まるまでは止まる側。
+- 残る限界（Codex の再点検）：`interruptSender` だけの呼び出しは sender の世代を変えないので、まだ登録の無い claim を止めない（前からの動き。sender の喪失・再読込は世代の確認が adopt を止める）。実 Native の試験のうち、承認の回答は交換の直接呼び、実行済みの状態は台帳の直接更新、持ち主が消える試験の claim は Native の直接呼びで、画面からの一連の操作は 5b の後まで未確認。
+- 決定（2026-12-08、統合の回答。A3 の旗を開ける前に実装する。**今は実装しない**）：`rejected`・`superseded` の Interaction で実行状態が `failed` の行は、**許可が一度も出ておらず、書込みを始めていないと記録で確かめられる場合だけ**、その語の固定文にする（再実行しない）。許可が出た後の `failed` と、書込みの有無が分からない行は、今までどおり再開させない。実装の時に、台帳の capability の状態（`not_issued`／`awaiting_approval`）だけで「一度も出ていない」と言えるか（状態が後戻りする経路が無いこと、発行の時に付く `mainOwnedProvenanceId` との関係）を確かめる。言えない行は止める側のままにする。
+
+### DR-A3R-20 再開した回で道具を書けるようにする順（2026-12-08、SessionTasks の指摘と読み取りの調査）
+
+- 事実：`adoptResume` は保存した応答の `executionId` を `scope.executions` に登録しないので、再開した回の `resolveRun` は `unrecorded`。記録が有効なら許可が出ず、書き込みは拒まれる（安全側）。登録だけでは保存済みの道具に許可は出ない（束は許可を持たず、古い許可は claim の流れで失効する）。
+- 事実（コードで確認、未実測）：Native の台帳の更新は、capability と実行状態を別々に検査する（`agent_runs.rs` の `update_tool_call`）。実行状態が `committed`／`failed` でも、capability が `not_issued`／`awaiting_approval` の行は、発行と消費へ進める。今は回が引けないので再開した回からは届かない。
+- 決定（順。①の前に②③を入れない）：① Native の台帳の更新で、`awaiting_approval`・`issued`・`consumed` への遷移に、同じ取引で実行状態 `pending` を要求する。② 記録器は、claim の後に照合した台帳から**再実行の対象の道具の `executionId` だけ**を、ACK の成功の時に登録する（衝突の `null` は保つ）。新しい許可は `(executionId, toolCallId, 道具名, 引数の digest)` が一致する行に限る。③ 許可の出し直し（承認の要る道具は段 8 のカード）。
+- ②で確かめる点（調査の指摘。自分では未確認）：`resolveRun` の `transact` の列の中の検査に `interruptRequested` が無い／`isCurrent`・`transact` は ACK を条件にしない／`propose_scene_body` は Native で `requestId` を使わず、届くたびに提案の行を作る（書いた後・台帳の更新の前に落ちると、再実行で提案が 2 件になり得る）。
+- 元の試行が書き込み済みで台帳が `pending` のまま落ちた時、Codex と木の書き手は provenance も照合するので、出し直した許可では「違う内容の再利用」で拒まれる（二重には書かない。画面には失敗に見える）。扱いは commit の証跡の段で決める。
+
+### DR-A3R-21 ②の登録の範囲と、段 8 の口を呼ぶ位置（2026-12-09、コードの編集の前）
+
+- 登録する `executionId`：`batch` の `phase` が `batch` で、最後の応答に結果の無い道具が 1 つ以上ある時の、その応答のものだけ。**初回の** ACK の成功の時にだけ登録する（再 ACK では何もしない）。別の回の登録があれば `null`。
+- 段 8 の口を呼ぶ位置を改める（`adoptResume` の直後 → ACK の成功の処理の中。登録の後、返事を返す前に、claim ごとに 1 回）。口は `resolveRun` が `recorded` でなければ `unavailable` を返すので、ACK の前に呼ぶと必ず失敗する。画面は ACK の返事を待ってから loop を始めるので、「`begin` の前に口が返る」は守れる。claim で読んだ Interaction と台帳の行は、ACK まで Main が持つ。SessionTasks は異論なし（コードの読み、2026-12-09）。
+- `unavailable` は中断に戻すだけで、承認の待ちは残す。`invalidate_approval` を呼ぶのは `superseded` の時だけ（第 6 節のまま）。
+- 組み立てで満たすこと（SessionTasks の指摘、コードの読み。未実測）：
+  - `resume_ack` は毎回 handler に届き、2 回目の ACK も成功を返す。claim ごとに口の実行中／済みを持ち、2 本目は 1 本目の結果を返す（2 本目の `unavailable` を失敗にすると、1 本目のカードを壊す）。
+  - 通知は 5 秒で打ち切られる。打ち切りの後に口が `opened` を返す場合を試験にする。
+  - 承認待ちの claim は、ACK の受理の条件（`running` だけ）と、`running` 以外で ACK の timer を消す扱いの両方に当たる。
+  - `runs` と `waits` は IPC の配線と同じ instance を渡す。
+- ③（許可の出し直し）の条件の追加：固定の結果にした行には、実行状態が `pending` のままのものがある（`fixed_unexecuted` など）。①の守りだけに頼らず、claim が結果を持たせなかった道具の行に限る。書き込みの行が `execute`／`reissue_card` になるのは、許可が未発行か承認待ちの時だけ（`agentRunReconcileApproval.ts`）。
+- 残る限界：`transact` の列の中の検査に `interruptRequested` は足さない（7b では変えない。③の配線の時に確かめる）。③が無いので、①②だけでは再開した回の書き込みはまだ通らない。
+
+### DR-A3R-22 一覧の分類が `batch_resume` を返す結線（2026-12-09、7b。コードの編集の前）
+
+- 事実：
+  - 一覧の分類（`agentRunInterrupted.ts` の `classify`）は、台帳のある回を `not_resumable` にする。claim は 7b で台帳のある回を受ける。
+  - 今の製品では利用者はこの経路に届かない。帯は `AGENT_RUN_NOTIFY_ENABLED`（`InterruptedRunSlot.tsx`）、main の再開の依存は記録の旗（`ipc.ts` の `agentRunResumeDeps`）の内側で、どちらも閉じている。
+  - 分類の呼び手は 3 つ。状態の照会は phase と `resumeKind` を返す。本文の読みと、閉じる前の照合は `plan` だけを使う。
+- 決定（Mastra の起案。新しい送信先・保存・閾値の変更・契約・authority・wire の欄の追加は無い）：
+  1. claim の前の判定（待ちが無い → 候補の読み → 待っている承認の ID と版が空）を 1 つの関数にして、claim と状態の照会の両方から呼ぶ。条件を別々に書かない。
+  2. 分類は書かない。候補が「隠す印が要る」と返しても、印を書くのは claim だけ。
+  3. 呼ぶのは状態の照会だけ。台帳のある回で、今の順（保存済み → 終端処理 → 再開不可の理由 → checkpoint の欠落 → 止めた理由）を過ぎた時に限る。
+  4. 通れば phase は `resumable`、`resumeKind` は `batch_resume`、`plan` は今の破棄の計画のまま。通らなければ今と同じ `not_resumable`。
+  5. 固定の結果の文：照会は画面の文を持たないので、main の代わりの文（上限の 1,024 byte）で判定する。大きさの上限の際では、claim が通る回でも「続ける」を出さない側になる。大きさは JSON にした後の byte 数で測るので、これが成り立つのは、画面の文が引用符・バックスラッシュ・制御文字（改行を含む）を含まず、上限より十分短い場合だけ。含む文では、帯が「続ける」を出して claim が `not_resumable` を返すことがあり得る（claim が拒む側）。今の日本語と英語の文は含まない（`chatAgentResumeFixedTexts.test.ts` で固定）。
+  6. 候補の読みが壊れた形で失敗した時は、`not_resumable` に落とす（今の帯と破棄の操作を壊さない）。版・窓の変化と期限は今の扱いのまま。
+  7. 承認待ちは、claim と同じく再開不可（DR-A3R-18 の 2）。段 8 は共有の関数を直して、両方を同時に変える。
+  8. 部分保存の行がある回は、claim と同じく再開不可（DR-A3R-16 の 4）。第 3 節の 5 の「部分保存は可」は、まだ満たさない。
+  9. 起点の user 行の保存は、claim も照会も条件にしない（画面が保存し直す。`chatAgentResumeStoreActions.ts` の `userMessageAlreadySaved`）。第 3 節の 5 の前半とは異なる（実装の時に確認）。
+- 持ち主と寿命：状態の照会に、候補の読み（複数の SELECT と動的 import）が加わる。書込み・timer・子 process・外部通信は無い。照会の期限と、窓・権限・workspace の確認の中で動く。呼ぶ回は、台帳のある中断の回だけ。
+- **旗を開ける前の必須**（DR-A3R-18 の「承認待ちの回の受理と試験 10」に加える。利用者の回答と食い違うので、**3 つとも残る制限に回さない**。統合の指示、2026-12-09）：
+  - 承認が満了した回の再開（問 127「両方できるように作る」）。満了した回は部分保存になる（#1529）ので、部分保存の回を一律に止める DR-A3R-16 の 4 を、満了で止まった回に限って通す形に直す。作者の Stop と権限の変更で止まった回は問 127 の対象外で、今のまま。
+  - ③ 許可の出し直し。再開した回の書き換えは、保存済みの道具でも必ず新しい承認カードを通し、前の許可を使い回さない。識別が残っていない時は、問 122 の問い 4 のとおり「未実行」を返して AI に提案し直させる。
+  - 5b（問 141「何度でも続けられる」）。2 回目の再開を止める守りで代えて旗を開けることはしない（第 8 節の 7 の「5b が間に合わない時は…」の守りは、5b までの間の安全のためなら入れてよい）。
+  - 保存の欄を増やすか承認の境界を変える場合は、実装の前に統合へ知らせる。
+- 残る制限：帯を出した後に状態が変わると、claim が拒み、画面は何も表示せずに戻る（帯と破棄の操作は残る）。候補の読みは 1 時点の写しではない（DR-A3R-14）。照会は 1 回分の期限の中で候補の読みが増えるので、期限を超えると照会全体が `unavailable` になる。
