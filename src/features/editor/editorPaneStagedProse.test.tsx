@@ -1319,4 +1319,55 @@ describe("作者の本文提案の反映", () => {
       useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(SCENE)),
     ).toBe(false);
   }, 20_000);
+
+  it("帯の「保持」で残した本文は、次の帯があっても取り消されず、保存してから差分が出て反映できる", async () => {
+    // 予約の時間が来る前に、次の帯が届く。
+    harness.autoSaveDelay = 60_000;
+    render(<Workspace />);
+    proposalGate = deferred();
+    act(() => useTabStore.getState().openPinned(SCENE));
+    await waitFor(() =>
+      expect(editorBody()?.getAttribute("contenteditable")).toBe("true"),
+    );
+    const external = paragraph("外で書いた文。");
+    const arrive = (entityId: string) =>
+      act(() => {
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: treeDocumentKey(SCENE),
+          sceneId: SCENE,
+          domain: "editor",
+          opType: "scene.update",
+          entityId,
+        });
+      });
+    const keep = () =>
+      act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: i18next.t("externalWrite.keepMine"),
+          }),
+        );
+      });
+    body = { ...body, content: external, version: body.version + 1 };
+    arrive("write-1");
+    await keep();
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
+    arrive("write-2");
+    await act(async () => {
+      proposalGate.release();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(diff()).toBeNull();
+    expect(body.content).toBe(external);
+
+    await keep();
+    // 予約の時間が来る。
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain(ORIGINAL);
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    expect(body.content).toContain(ORIGINAL);
+    expect(body.content).toContain(PROPOSAL);
+  }, 20_000);
 });
