@@ -784,11 +784,18 @@ it.each(
     const priorWrites = writes.length;
     await closeTab("saveAndClose");
     if (state === "failure") await until(savingFailed, "save and close failed");
-    else {
+    else if (kind === "tree") {
       await until(
         () => writes.slice(priorWrites).some(({ saved }) => !saved),
         "save and close rejected the stale version",
       );
+      expect(conflict(kind)).toBeVisible();
+    } else {
+      // 項目の本体は、帯が出ている間は書込みを試みず、保存して閉じるを止める。
+      await act(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 400));
+      });
+      expect(writes.length).toBe(priorWrites);
       expect(conflict(kind)).toBeVisible();
     }
     expect(wide(kind)).toBe(before);
