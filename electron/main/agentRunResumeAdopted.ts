@@ -10,7 +10,7 @@ export function buildAdoptedBatchCheckpoint(
   },
   batch: AgentRunResumeBatch,
 ): AgentRunCheckpointV1 | undefined {
-  const { conversation, injection } = checkpoint;
+  const { conversation } = checkpoint;
   if (
     conversation.length !== batch.turns.length ||
     conversation.some(
@@ -52,10 +52,19 @@ export function buildAdoptedBatchCheckpoint(
         ),
       };
     }),
-    ...(injection ? { injection: { ...injection, unrecorded: true } } : {}),
     phase: batch.phase,
     question: null,
   };
   // 保存の大きさの上限は、記録する時と同じ関数で確かめる。
   return prepareAgentRunCheckpoint(adopted)?.checkpoint;
+}
+
+export function markAdoptedCheckpointAwaiting(
+  checkpoint: AgentRunCheckpointV1,
+  generation: number,
+): AgentRunCheckpointV1 {
+  const { injection } = checkpoint;
+  return injection
+    ? { ...checkpoint, injection: { ...injection, awaiting: generation } }
+    : checkpoint;
 }

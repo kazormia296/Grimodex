@@ -96,6 +96,7 @@ type NativeBackend = NapiBackendLike &
       | "agentRunReadResumeState"
       | "agentRunReadTurnPersistence"
       | "agentRunUpdateToolCall"
+      | "agentRunWriteCheckpoint"
     >
   >;
 
@@ -857,7 +858,7 @@ async function expectNoClaim(
   }
 }
 
-it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後は claim しない", async () => {
+it("1 台帳のある回を再開し、同じ世代の注入と計数が届けば再中断後も claim できる", async () => {
   const f = await openFixture();
   const {
     runId,
@@ -867,6 +868,13 @@ it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後
     expectedWorkspacePath,
   } = f.request;
   const resumed = { operationId, projectId, expectedWorkspacePath };
+  const fixedWrite = {
+    toolUseId: writeTool.id,
+    content: fixedTexts.alreadyExecuted,
+    summary: fixedTexts.alreadyExecuted,
+    isError: false,
+    tokensUsed: 0,
+  };
   expect(f.before.run).toMatchObject({
     tool_call_ledger: expect.any(String),
   });
@@ -901,15 +909,7 @@ it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後
           turns: [
             {
               executionId,
-              results: [
-                {
-                  toolUseId: writeTool.id,
-                  content: fixedTexts.alreadyExecuted,
-                  summary: fixedTexts.alreadyExecuted,
-                  isError: false,
-                  tokensUsed: 0,
-                },
-              ],
+              results: [fixedWrite],
             },
           ],
         },
@@ -919,6 +919,29 @@ it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後
   await expect(
     f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...resumed, event: "resume_ack" }),
   ).resolves.toEqual(recorded);
+  const afterAck = f.snapshot().run;
+  expect(afterAck.checkpoint_step).toBe(f.before.run.checkpoint_step + 1);
+  expect(afterAck.version).toBe(expectedVersion + 1);
+  expect(JSON.parse(afterAck.checkpoint!).injection).toStrictEqual({
+    items: [],
+    unrecorded: false,
+    awaiting: expectedVersion + 1,
+  });
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...resumed,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: expectedVersion + 1,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  expect(JSON.parse(f.snapshot().run.checkpoint!).injection).toStrictEqual({
+    items: [],
+    unrecorded: false,
+  });
   const result = {
     toolUseId: readTool.id,
     content: "続きの本文",
@@ -951,9 +974,9 @@ it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後
     checkpointStep: number;
     checkpoint: AgentRunCheckpointV1;
   };
-  expect(checkpoint.checkpointStep).toBe(f.before.run.checkpoint_step + 2);
+  expect(checkpoint.checkpointStep).toBe(f.before.run.checkpoint_step + 4);
   expect(checkpoint.checkpoint.conversation[0]?.results).toEqual([
-    ...candidate.adopted.conversation[0]!.results,
+    fixedWrite,
     result,
   ]);
   await expect(
@@ -964,16 +987,200 @@ it("1 台帳のある回を claim し、ACK と結果を記録し、再中断後
     status: "interrupted",
     version: expectedVersion + 2,
   });
-  await expectNoClaim(
-    { ...f, before },
-    {
+  await expect(
+    f.invoke(resume, {
       ...f.request,
       expectedVersion: before.run.version,
       operationId: "second-resume",
       requestId: "second-request",
-    },
-  );
+    }),
+  ).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId, version: expectedVersion + 3 },
+  });
 });
+
+it("世代の違う注入は保存せず、次の再開は注入の到着待ちで止まる", async () => {
+  const f = await openFixture();
+  const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+    f.request;
+  const scope = { operationId, projectId, expectedWorkspacePath };
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", version: expectedVersion + 1 },
+  });
+  await expect(
+    f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...scope, event: "resume_ack" }),
+  ).resolves.toEqual(recorded);
+  const beforeCut = f.snapshot().run;
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...scope,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: true,
+        generation: expectedVersion,
+      },
+    }),
+  ).resolves.toEqual({ ok: true, value: { status: "unrecorded" } });
+  expect(f.snapshot().run).toEqual(beforeCut);
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  const before = f.snapshot();
+  const request = {
+    ...f.request,
+    expectedVersion: expectedVersion + 2,
+    operationId: "second-resume",
+    requestId: "second-request",
+  };
+  await expect(f.readCandidate(request)).resolves.toMatchObject({
+    kind: "stop",
+    reason: "injection_awaiting",
+  });
+  await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "found",
+      phase: "not_resumable",
+      resumable: false,
+      reason: { kind: "fixed", code: "injection_awaiting" },
+    },
+  });
+  await expectNoClaim({ ...f, before }, request);
+});
+
+it("保存中と保存済みの ACK を再送しても step と世代を進めない", async () => {
+  const f = await openFixture();
+  const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+    f.request;
+  const key = { senderId: f.sender.id, operationId, projectId };
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", version: expectedVersion + 1 },
+  });
+  const entered = deferred<void>();
+  const release = deferred<void>();
+  onTestFinished(() => release.resolve());
+  const writeNative = f.native.agentRunWriteCheckpoint.bind(f.native);
+  const write = vi
+    .spyOn(f.native, "agentRunWriteCheckpoint")
+    .mockImplementationOnce(async (input) => {
+      entered.resolve();
+      await release.promise;
+      return writeNative(input);
+    });
+  const first = f.recorder.acknowledgeResume(key, true);
+  await entered.promise;
+  const replay = f.recorder.acknowledgeResume(key, true);
+  expect(f.snapshot().run.checkpoint_step).toBe(f.before.run.checkpoint_step);
+  release.resolve();
+  await expect(Promise.all([first, replay])).resolves.toEqual([true, true]);
+  const after = f.snapshot().run;
+  await expect(
+    f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+      operationId,
+      projectId,
+      expectedWorkspacePath,
+      event: "resume_ack",
+    }),
+  ).resolves.toEqual(recorded);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(f.snapshot().run).toEqual(after);
+  expect(after.checkpoint_step).toBe(f.before.run.checkpoint_step + 1);
+  expect(after.version).toBe(expectedVersion + 1);
+  expect(JSON.parse(after.checkpoint!).injection).toStrictEqual({
+    items: [],
+    unrecorded: false,
+    awaiting: expectedVersion + 1,
+  });
+});
+
+it("ACK 用の checkpoint の保存が失敗すれば中断に戻る", async () => {
+  const f = await openFixture();
+  const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+    f.request;
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", version: expectedVersion + 1 },
+  });
+  const write = vi
+    .spyOn(f.native, "agentRunWriteCheckpoint")
+    .mockRejectedValueOnce(new Error("試験用の保存失敗"));
+  await expect(
+    f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+      operationId,
+      projectId,
+      expectedWorkspacePath,
+      event: "resume_ack",
+    }),
+  ).resolves.toEqual({ ok: true, value: { status: "unrecorded" } });
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(f.snapshot().run).toMatchObject({
+    status: "interrupted",
+    version: expectedVersion + 2,
+    checkpoint_step: f.before.run.checkpoint_step,
+    checkpoint: f.before.run.checkpoint,
+    resumable: 0,
+    not_resumable_reason: "checkpoint_write_failed",
+  });
+});
+
+it.each(["期限切れ", "中断要求"])(
+  "ACK の保存完了時に %s なら中断に戻る",
+  async (scenario) => {
+    const f = await openFixture();
+    const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+      f.request;
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: { status: "claimed", version: expectedVersion + 1 },
+    });
+    const writeNative = f.native.agentRunWriteCheckpoint.bind(f.native);
+    const now =
+      scenario === "期限切れ" ? vi.spyOn(performance, "now") : undefined;
+    let stopping: Promise<string[]> | undefined;
+    vi.spyOn(f.native, "agentRunWriteCheckpoint").mockImplementationOnce(
+      async (input) => {
+        const result = await writeNative(input);
+        if (now) now.mockReturnValue(performance.now() + 15_000);
+        else
+          stopping = f.recorder.interruptSender(
+            f.sender.id,
+            "profile_switched",
+          );
+        return result;
+      },
+    );
+    try {
+      await expect(
+        f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+          operationId,
+          projectId,
+          expectedWorkspacePath,
+          event: "resume_ack",
+        }),
+      ).resolves.toEqual({ ok: true, value: { status: "unrecorded" } });
+    } finally {
+      now?.mockRestore();
+    }
+    if (stopping) await expect(stopping).resolves.toEqual([]);
+    const after = f.snapshot().run;
+    expect(after).toMatchObject({
+      status: "interrupted",
+      version: expectedVersion + 2,
+      checkpoint_step: f.before.run.checkpoint_step + 1,
+      interrupt_reason:
+        scenario === "期限切れ" ? "renderer_lost" : "profile_switched",
+    });
+    expect(JSON.parse(after.checkpoint!).injection).toStrictEqual({
+      items: [],
+      unrecorded: false,
+      awaiting: expectedVersion + 1,
+    });
+  },
+);
 
 it("読み取りだけが未完了の batch は ACK 後も旧 executionId を引けない", async () => {
   const f = await openFixture();
@@ -1617,9 +1824,13 @@ it("2 保存済みの返答を検出し、claim の前に止まる", async () =>
 
 it("2 注入の記録が欠けた候補を検出し、claim の前に止まる", async () => {
   const f = await openFixture({ unrecorded: true });
+  expect(JSON.parse(f.before.run.checkpoint!).injection).toStrictEqual({
+    items: [],
+    unrecorded: true,
+  });
   await expect(f.readCandidate(f.request)).resolves.toMatchObject({
     kind: "stop",
-    reason: "records_incomplete",
+    reason: "injection_unrecorded",
   });
   await expectNoClaim(f);
 });
