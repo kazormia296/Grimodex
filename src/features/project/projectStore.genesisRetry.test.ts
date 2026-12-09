@@ -48,6 +48,7 @@ vi.mock("@/features/codex/typeApi", () => ({
 }));
 vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
   guardInlineAiBeforeLeave: vi.fn(),
+  isInlineAiBlockingLeave: () => false,
 }));
 vi.mock("@/features/license/gate", () => ({
   blockIfUnlicensed: () => false,
