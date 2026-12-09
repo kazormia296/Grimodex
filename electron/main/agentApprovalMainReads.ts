@@ -73,7 +73,7 @@ export function createMainAgentApprovalExchange(
     readDb: createMainReadDb({ backend, identity, ...hooks }),
     eventPreviews: { backend, hooks },
   });
-  const owns = (call: ToolCall) =>
+  const owns = (call: Pick<ToolCall, "projectId" | "senderId">) =>
     call.projectId === projectId && call.senderId === identity.senderId;
   const readTarget = async (call: ToolCall) => {
     if (!owns(call)) return null;
@@ -84,6 +84,7 @@ export function createMainAgentApprovalExchange(
   };
   const exchange = createAgentApprovalExchange({
     ...dependencies,
+    isOwnerLive: isLive,
     readTarget,
     inputDigest: agentToolInputDigest,
     setTimer(ms, expire) {
@@ -162,6 +163,14 @@ export function createMainAgentApprovalExchange(
       } catch {
         return null;
       }
+    },
+    async reopen(input: Parameters<typeof exchange.reopen>[0]) {
+      if (!owns(input) || !isLive() || input.signal.aborted)
+        return { kind: "unavailable" } as const;
+      return exchange.reopen({
+        ...input,
+        signal: AbortSignal.any([input.signal, lifetime.signal]),
+      });
     },
     resolve(input: Parameters<typeof exchange.resolve>[0]) {
       return isLive() ? exchange.resolve(input) : "unknown";
