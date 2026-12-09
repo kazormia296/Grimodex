@@ -766,5 +766,80 @@ describe("Scan import publish pipeline", () => {
     expect(await spans()).toEqual(createdSpans);
     await applyUndoJournal!(journal.id, "redo");
     expect(await spans()).toEqual(updatedSpans);
+
+    // 実際に保存された写しで、欄の key が codex_entry の最上位 authorshipSpans の
+    // 行にだけあり、監査の書き出しでは原文から key だけが除かれることを確かめる。
+    const journalRows = await query<{
+      id: string;
+      entity_kind: string;
+      surface: string;
+      op_kind: string;
+      before_json: string | null;
+      after_json: string | null;
+    }>(
+      "SELECT id, entity_kind, surface, op_kind, before_json, after_json FROM undo_journal WHERE entity_id = ?",
+    );
+    const fieldKey = /"codexField"/g;
+    const withoutField = (raw: string | null): string | null => {
+      if (raw === null) return null;
+      const parsed = JSON.parse(raw) as {
+        authorshipSpans?: Record<string, unknown>[];
+      };
+      const spanRows = parsed.authorshipSpans ?? [];
+      const present = spanRows.filter((row) => "codexField" in row);
+      // 最上位以外（入れ子・別の key）に同名の key が無い。
+      expect(raw.match(fieldKey)?.length ?? 0).toBe(present.length);
+      for (const row of present) {
+        expect(["content", "summary"]).toContain(row.codexField);
+      }
+      for (const row of present) delete row.codexField;
+      return JSON.stringify(parsed);
+    };
+    let carriers = 0;
+    for (const row of journalRows) {
+      for (const raw of [row.before_json, row.after_json]) {
+        if (raw?.includes('"codexField"')) {
+          carriers += 1;
+          expect(row.entity_kind).toBe("codex_entry");
+        }
+      }
+    }
+    expect(carriers).toBeGreaterThan(0);
+    const { loadLegacyEvidence } = await renderer(
+      "@/features/ai-audit/legacyEvidence",
+    );
+    const evidence = (await loadLegacyEvidence!(projectId, {
+      assertWorkspaceUnchanged: () => {},
+      querySource: {
+        async readTable(table: string, scopeProjectId: string) {
+          if (table !== "undo_journal") return [];
+          return journalRows.map((row) => ({
+            scopeProjectId,
+            row: {
+              id: row.id,
+              entityKind: row.entity_kind,
+              surface: row.surface,
+              opKind: row.op_kind,
+              beforeJson: row.before_json,
+              afterJson: row.after_json,
+            },
+          }));
+        },
+      },
+    })) as { artifacts: { sourceTable: string; jsonl: string }[] };
+    const artifact = evidence.artifacts.find(
+      (item) => item.sourceTable === "undo_journal",
+    );
+    const exported = artifact!.jsonl
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(exported).toHaveLength(journalRows.length);
+    expect(artifact!.jsonl).not.toContain("codexField");
+    for (const row of exported) {
+      const source = journalRows.find((item) => item.id === row.id)!;
+      expect(row.beforeJson ?? null).toBe(withoutField(source.before_json));
+      expect(row.afterJson ?? null).toBe(withoutField(source.after_json));
+    }
   });
 });
