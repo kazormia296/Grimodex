@@ -66,6 +66,7 @@ const backgroundH = vi.hoisted(() => ({
 const projectToastH = vi.hoisted(() => ({
   error: vi.fn(),
   warning: vi.fn(),
+  dismiss: vi.fn(),
 }));
 
 vi.mock("sonner", () => ({

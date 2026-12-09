@@ -4907,7 +4907,8 @@
     "retry": "保存を再試行",
     "export": "復旧用ファイルを書き出す",
     "discard": "破棄して終了",
-    "exportFailed": "復旧用ファイルを書き出せませんでした"
+    "exportFailed": "復旧用ファイルを書き出せませんでした",
+    "switchExportDiscard": "書き出してから破棄して切り替える"
   },
   "sceneLoad": {
     "failed": "本文の読み込みに失敗しました（この本文の保存は停止中）: {{reason}}",
