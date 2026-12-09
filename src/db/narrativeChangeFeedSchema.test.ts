@@ -59,7 +59,8 @@ describe("narrative maintenance Change Feed schema (SCHEMA 22)", () => {
     // SCHEMA 53 extends the identity rule CHECKs (DR-M3-50).
     // Keep this exact guard so each bump revisits the assertions below.
     // SCHEMA 54 は構造の健全性の非公開表を追加する。
-    expect(contractJson.schemaVersion).toBe(54);
+    // SCHEMA 55 は Codex の本文・要約の出典を区別する。
+    expect(contractJson.schemaVersion).toBe(55);
     expect(
       contractJson.tables.narrative_change_transactions.columns
         .source_change_event_uid,

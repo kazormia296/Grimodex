@@ -802,6 +802,8 @@ fn native_worldline_only_scope_change_denies_old_revision_after_feed_and_cold_re
 fn native_character_material_principal_is_only_scope_unsupported_after_fresh_approval() {
     let fixture = Fixture::new();
     let db = Database::new(&fixture.path).expect("Native private fixture");
+    // 凍結した fixture は古い形式のまま。作成の経路は現在の出典の欄を読むので、製品と同じく移行する。
+    db.migrate().expect("migrate frozen fixture");
     let character_id = "nir1-scope-principal-character";
     agent_codex_create_impl(
         &db,
@@ -824,6 +826,7 @@ fn native_character_material_principal_is_only_scope_unsupported_after_fresh_app
             model: None,
             chat_message_id: None,
             trace_id: None,
+            authorship_span_lanes: None,
             authorship_spans: Vec::new(),
         },
     )

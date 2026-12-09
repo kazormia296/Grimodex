@@ -98,6 +98,9 @@ pub struct AgentCodexCreatePayload {
     pub chat_message_id: Option<String>,
     pub trace_id: Option<String>,
     pub authorship_spans: Vec<AuthorshipSpanInput>,
+    // Derived from the request at the trusted boundary; keep existing create fingerprints.
+    #[serde(skip_serializing)]
+    pub authorship_span_lanes: Option<Vec<Option<String>>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -2099,6 +2102,9 @@ fn lane_model(lane: Option<&str>, span_model: Option<&str>) -> Option<String> {
 struct CodexSpanMerge<'a> {
     spans: &'a [AuthorshipSpanInput],
     lanes: Option<&'a [Option<String>]>,
+    trusted_lanes: bool,
+    preserve_model: bool,
+    skip_summary: bool,
     update_summary: bool,
     update_content: bool,
     model: Option<&'a str>,
@@ -2114,6 +2120,9 @@ fn merge_codex_authorship_spans(
     let CodexSpanMerge {
         spans,
         lanes,
+        trusted_lanes,
+        preserve_model,
+        skip_summary,
         update_summary,
         update_content,
         model,
@@ -2126,32 +2135,37 @@ fn merge_codex_authorship_spans(
             "codex authorship span must satisfy 0 <= fromPos <= toPos"
         );
     }
-    if update_summary && update_content {
-        conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
-            rusqlite::params![entry_id],
-        )?;
-    } else if update_summary {
-        conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
-            rusqlite::params![entry_id, LANE_SUMMARY_MODEL],
-        )?;
-    } else if update_content {
-        conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
-            rusqlite::params![entry_id, LANE_CONTENT_MODEL],
-        )?;
-    }
+    anyhow::ensure!(
+        !trusted_lanes || lanes.is_none_or(|lanes| lanes.len() == spans.len()),
+        "authorship span lane count mismatch"
+    );
+    grimodex_core::writes::codex::clear_codex_authorship_spans_for_update(
+        conn,
+        entry_id,
+        update_summary,
+        update_content,
+    )?;
     let now = chrono::Utc::now().to_rfc3339();
     for (i, span) in spans.iter().enumerate() {
         let span_lane = lanes.and_then(|l| l.get(i)).and_then(|x| x.as_deref());
+        let field = if trusted_lanes { span_lane } else { None };
+        match field {
+            Some("summary") if skip_summary => continue,
+            Some("summary") if update_summary => {}
+            Some("content") if update_content => {}
+            None => {}
+            _ => anyhow::bail!("invalid authorship span field for Codex write"),
+        }
         let span_id = uuid::Uuid::new_v4().to_string();
-        let resolved_model =
-            lane_model(span_lane, span.model.as_deref()).or_else(|| model.map(str::to_string));
+        let resolved_model = lane_model(
+            if preserve_model { None } else { span_lane },
+            span.model.as_deref(),
+        )
+        .or_else(|| model.map(str::to_string));
         conn.execute(
             "INSERT INTO authorship_spans
-             (id, codex_entry_id, from_pos, to_pos, source, model, chat_msg_id, trace_id, timestamp)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, codex_entry_id, from_pos, to_pos, source, model, chat_msg_id, trace_id, timestamp, codex_field)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             rusqlite::params![
                 span_id,
                 entry_id,
@@ -2162,6 +2176,7 @@ fn merge_codex_authorship_spans(
                 span.chat_msg_id.as_deref().or(chat_msg_id),
                 span.trace_id.as_deref().or(trace_id),
                 span.timestamp.as_deref().unwrap_or(&now),
+                field,
             ],
         )?;
     }
@@ -2243,6 +2258,7 @@ pub(crate) struct CodexEntryCreateTxInput<'a> {
     pub tags: Option<&'a [String]>,
     pub parent_id: Option<&'a str>,
     pub source_chat_message_id: Option<&'a str>,
+    pub authorship_span_lanes: Option<&'a [Option<String>]>,
     pub authorship_spans: &'a [AuthorshipSpanInput],
     pub model: Option<&'a str>,
     pub chat_message_id: Option<&'a str>,
@@ -2352,7 +2368,10 @@ pub(crate) fn apply_codex_entry_create_in_tx(
         input.entry_id,
         CodexSpanMerge {
             spans: input.authorship_spans,
-            lanes: None,
+            lanes: input.authorship_span_lanes,
+            trusted_lanes: true,
+            preserve_model: true,
+            skip_summary: false,
             update_summary: true,
             update_content: true,
             model: input.model,
@@ -2477,6 +2496,7 @@ pub(crate) struct CodexEntryPatchTxInput<'a> {
     pub notes: Option<&'a str>,
     pub authorship_spans: Option<&'a [AuthorshipSpanInput]>,
     pub authorship_span_lanes: Option<&'a [Option<String>]>,
+    pub trusted_authorship_span_lanes: bool,
     pub model: Option<&'a str>,
     pub chat_message_id: Option<&'a str>,
     pub trace_id: Option<&'a str>,
@@ -2683,6 +2703,9 @@ pub(crate) fn apply_codex_entry_patch_in_tx(
             CodexSpanMerge {
                 spans,
                 lanes: input.authorship_span_lanes,
+                trusted_lanes: input.trusted_authorship_span_lanes,
+                preserve_model: false,
+                skip_summary: input.summary.is_some() && effective_summary.is_none(),
                 update_summary: effective_summary.is_some(),
                 update_content: input.content.is_some(),
                 model: input.model,
@@ -3753,8 +3776,9 @@ fn restore_renderer_codex_delete_cascade_in_tx(
 
 pub fn agent_codex_create_impl(
     db: &Database,
-    payload: AgentCodexCreatePayload,
+    mut payload: AgentCodexCreatePayload,
 ) -> anyhow::Result<Value> {
+    payload.authorship_span_lanes = None;
     require_agent_request_id(payload.request_id.as_deref())?;
     agent_codex_create_internal(db, payload, None, None, false)
 }
@@ -3793,7 +3817,8 @@ pub fn renderer_codex_create_wire_impl(
     wire: RendererCodexCreateWire,
     context: RendererCanonicalWriteContext,
 ) -> anyhow::Result<Value> {
-    let payload = wire.payload;
+    let mut payload = wire.payload;
+    payload.authorship_span_lanes = None;
     validate_renderer_codex_identity(&payload.project_id, &payload.session_id, &context)?;
     agent_codex_create_internal(db, payload, None, Some(context), wire.require_scan_staging)
 }
@@ -3954,6 +3979,7 @@ fn agent_codex_create_internal(
                     parent_id: parent_id.as_deref(),
                     source_chat_message_id: source_chat_message_id.as_deref(),
                     authorship_spans: &payload.authorship_spans,
+                    authorship_span_lanes: payload.authorship_span_lanes.as_deref(),
                     model: payload.model.as_deref(),
                     chat_message_id: payload.chat_message_id.as_deref(),
                     trace_id: payload.trace_id.as_deref(),
@@ -4141,6 +4167,11 @@ fn agent_codex_update_internal(
         .map(|context| context.event_uid.clone())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let now = chrono::Utc::now().to_rfc3339();
+    let mcp = legacy_request_id.is_some() && payload.surface.as_deref() == Some("mcp");
+    let trusted_authorship_span_lanes = mcp
+        || renderer_context
+            .as_ref()
+            .is_some_and(|context| context.authority_route == "interactive-agent-command");
     if payload.surface.as_deref() == Some("mcp")
         && payload.content.is_some()
         && payload.authorship_span_lanes.is_some()
@@ -4233,6 +4264,7 @@ fn agent_codex_update_internal(
                     notes: payload.notes.as_deref(),
                     authorship_spans: payload.authorship_spans.as_deref(),
                     authorship_span_lanes: payload.authorship_span_lanes.as_deref(),
+                    trusted_authorship_span_lanes,
                     model: payload.model.as_deref(),
                     chat_message_id: payload.chat_message_id.as_deref(),
                     trace_id: payload.trace_id.as_deref(),
@@ -13063,6 +13095,7 @@ pub(crate) mod tests {
                 model: None,
                 chat_message_id: None,
                 trace_id: None,
+                authorship_span_lanes: None,
                 authorship_spans: vec![AuthorshipSpanInput {
                     from_pos: 0,
                     to_pos: 7,
@@ -13188,6 +13221,7 @@ pub(crate) mod tests {
                 model: None,
                 chat_message_id: None,
                 trace_id: None,
+                authorship_span_lanes: None,
                 authorship_spans: Vec::new(),
             },
             None,
@@ -13244,6 +13278,7 @@ pub(crate) mod tests {
             model: None,
             chat_message_id: None,
             trace_id: None,
+            authorship_span_lanes: None,
             authorship_spans: vec![],
         };
         let first = agent_codex_create_impl(&db, payload.clone()).expect("first create");
@@ -13337,6 +13372,7 @@ pub(crate) mod tests {
             model: None,
             chat_message_id: None,
             trace_id: None,
+            authorship_span_lanes: None,
             authorship_spans: vec![],
         };
         let mut context =
@@ -14321,6 +14357,7 @@ pub(crate) mod tests {
             model: None,
             chat_message_id: None,
             trace_id: None,
+            authorship_span_lanes: None,
             authorship_spans: vec![AuthorshipSpanInput {
                 from_pos: 0,
                 to_pos: span_to,
@@ -16905,6 +16942,7 @@ pub(crate) mod tests {
                 model: None,
                 chat_message_id: None,
                 trace_id: None,
+                authorship_span_lanes: None,
                 authorship_spans: vec![],
             },
         )
@@ -17033,6 +17071,7 @@ pub(crate) mod tests {
             model: None,
             chat_message_id: Some("assistant-not-persisted-yet".to_string()),
             trace_id: None,
+            authorship_span_lanes: None,
             authorship_spans: vec![],
         };
         let error = agent_codex_create_impl(&db, codex)
@@ -17108,6 +17147,7 @@ pub(crate) mod tests {
                 model: None,
                 chat_message_id: Some("assistant-not-persisted-yet".to_string()),
                 trace_id: None,
+                authorship_span_lanes: None,
                 authorship_spans: vec![],
             },
         )

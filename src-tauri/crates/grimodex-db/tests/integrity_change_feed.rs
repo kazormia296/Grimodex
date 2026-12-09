@@ -432,6 +432,7 @@ fn repair_integrity_chains_from_a_canonical_codex_feed_head() {
             model: None,
             chat_message_id: None,
             trace_id: None,
+            authorship_span_lanes: None,
             authorship_spans: Vec::new(),
         },
     )

@@ -2737,9 +2737,29 @@ mod tests {
     fn plain_restore_reverts_live_state_runs_hook_and_keeps_safety_copy() {
         let (dir, state) = fixture("plain");
         set_marker(&state, "v1");
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO codex_entries (id, project_id, type, name)
+                     VALUES ('entry', 'default-project', 'character', 'Nubo');
+                     INSERT INTO authorship_spans
+                       (id, codex_entry_id, from_pos, to_pos, source, codex_field)
+                     VALUES ('span', 'entry', 0, 4, 'ai', 'content');",
+                )?;
+                Ok(())
+            })
+        })
+        .expect("seed backup span");
         let backup_name = "grimodex-20200101-000000.db";
         backup_active(&state, &dir.join("backups").join(backup_name));
         set_marker(&state, "v2");
+        with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                conn.execute("UPDATE authorship_spans SET codex_field = NULL", [])?;
+                Ok(())
+            })
+        })
+        .expect("clear the live field");
 
         let hook_called = AtomicBool::new(false);
         restore_backup_core(&state, backup_name, || {
@@ -2748,6 +2768,17 @@ mod tests {
         .expect("restore plain backup");
 
         assert_eq!(marker(&state), "v1");
+        let field: String = with_db_state(&state, |db| {
+            db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT codex_field FROM authorship_spans WHERE id = 'span'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+        })
+        .expect("field from restored image");
+        assert_eq!(field, "content");
         assert!(hook_called.load(Ordering::SeqCst));
         assert!(!state.switching.load(Ordering::SeqCst));
         assert!(list_backups(&state).expect("list safety copies").len() >= 2);

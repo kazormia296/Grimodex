@@ -248,6 +248,7 @@ pub async fn create_codex_entry(
     let tags = params.tags;
     let summary_text = summary.as_deref().unwrap_or("");
     let mut spans = Vec::new();
+    let mut lanes = Vec::new();
     if !summary_text.is_empty() {
         spans.push(grimodex_db::agent_writes::AuthorshipSpanInput {
             from_pos: 0,
@@ -258,6 +259,7 @@ pub async fn create_codex_entry(
             chat_msg_id: None,
             trace_id: None,
         });
+        lanes.push(Some("summary".to_string()));
     }
     let content_text_len = grimodex_core::pm_text::pm_doc_text_len(&content_pm);
     if content_text_len > 0 {
@@ -270,6 +272,7 @@ pub async fn create_codex_entry(
             chat_msg_id: None,
             trace_id: None,
         });
+        lanes.push(Some("content".to_string()));
     }
 
     let request_id = params.request_id.trim();
@@ -300,6 +303,7 @@ pub async fn create_codex_entry(
             model: None,
             chat_message_id: None,
             trace_id: None,
+            authorship_span_lanes: Some(lanes),
             authorship_spans: spans,
         },
         tags.as_deref(),
@@ -840,7 +844,7 @@ mod tests {
             let conn = server.conn.lock().unwrap();
             let mut statement = conn
                 .prepare(
-                    "SELECT from_pos, to_pos, source, model, chat_msg_id, trace_id
+                    "SELECT from_pos, to_pos, source, model, chat_msg_id, trace_id, codex_field
                    FROM authorship_spans WHERE codex_entry_id = ?1
                   ORDER BY from_pos, to_pos, source, model, chat_msg_id, trace_id",
                 )
@@ -854,6 +858,7 @@ mod tests {
                         row.get::<_, Option<String>>(3)?,
                         row.get::<_, Option<String>>(4)?,
                         row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
                     ]))
                 })
                 .unwrap();
@@ -863,6 +868,8 @@ mod tests {
         let before = spans();
         let before_body = body();
         assert_eq!(before.len(), 2);
+        assert_eq!(before[0][6], "summary");
+        assert_eq!(before[1][6], "content");
         assert_mark(&before_body, &["前の本文"], 4);
         let updated = update_codex_entry(
             &server,
@@ -889,8 +896,8 @@ mod tests {
         assert_eq!(
             after,
             vec![
-                json!([0, 3, "ai", "__lane_summary__", null, null]),
-                json!([0, 18, "ai", "__lane_content__", null, null]),
+                json!([0, 3, "ai", "__lane_summary__", null, null, "summary"]),
+                json!([0, 18, "ai", "__lane_content__", null, null, "content"]),
             ]
         );
         let journal: String = server.conn.lock().unwrap().query_row(
@@ -940,7 +947,15 @@ mod tests {
         );
         assert_eq!(
             spans(),
-            vec![json!([0, 3, "ai", "__lane_summary__", null, null])]
+            vec![json!([
+                0,
+                3,
+                "ai",
+                "__lane_summary__",
+                null,
+                null,
+                "summary"
+            ])]
         );
     }
 

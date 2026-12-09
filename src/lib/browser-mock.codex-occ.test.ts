@@ -80,6 +80,71 @@ describe("browser mock Agent Codex entry OCC and journal replay", () => {
   let mock: PersistentBrowserMock;
   let onDatabaseDirty: ReturnType<typeof vi.fn<() => void>>;
 
+  it("derives the Codex field and restores it after a summary-only update", async () => {
+    const entryId = "codex-field-test";
+    const identity = {
+      projectId: "default-project",
+      sessionId: "codex-occ-session",
+      entryId,
+    };
+    const span = { fromPos: 0, toPos: 4, source: "ai", model: "model-a" };
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "text",
+          text: "nubo",
+          marks: [{ type: "authorship", attrs: { source: "ai" } }],
+        },
+      ],
+    });
+    await mock.invoke("agent_codex_create", {
+      payload: {
+        ...identity,
+        typeSlug: "character",
+        name: "Nubo",
+        summary: "zeta",
+        content,
+        authorshipSpans: [
+          { ...span, codexField: "content" },
+          { ...span, codexField: "summary" },
+        ],
+      },
+    });
+    const fieldRows = () =>
+      rows(
+        mock,
+        "SELECT codex_field, model FROM authorship_spans WHERE codex_entry_id = ? ORDER BY codex_field, model",
+        [entryId],
+      );
+    const created = [
+      { codex_field: "content", model: "model-a" },
+      { codex_field: "summary", model: "model-a" },
+    ];
+    const updated = [
+      created[0],
+      { codex_field: "summary", model: "__lane_summary__" },
+    ];
+    expect(await fieldRows()).toEqual(created);
+    const write = await mock.invoke<{ undoJournalId: string }>(
+      "agent_codex_update",
+      {
+        payload: {
+          ...identity,
+          baseVersion: 1,
+          summary: "rivo",
+          authorshipSpans: [span],
+          authorshipSpanLanes: ["summary"],
+        },
+      },
+    );
+    expect(await fieldRows()).toEqual(updated);
+    await replay(mock, write.undoJournalId, "undo", "codex-field-undo");
+    expect(await fieldRows()).toEqual(created);
+    await replay(mock, write.undoJournalId, "redo", "codex-field-redo");
+    expect(await fieldRows()).toEqual(updated);
+  });
+
   beforeEach(async () => {
     onDatabaseDirty = vi.fn<() => void>();
     mock = withCanonicalWriterTestContext(

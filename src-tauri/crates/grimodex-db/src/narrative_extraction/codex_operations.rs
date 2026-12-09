@@ -415,6 +415,7 @@ pub(crate) fn apply_codex_entry_create(
             parent_id: None,
             source_chat_message_id: None,
             authorship_spans: &[],
+            authorship_span_lanes: None,
             model: None,
             chat_message_id: None,
             trace_id: None,
@@ -539,6 +540,7 @@ pub(crate) fn apply_codex_entry_patch(
             notes: None,
             authorship_spans: None,
             authorship_span_lanes: None,
+            trusted_authorship_span_lanes: false,
             model: None,
             chat_message_id: None,
             trace_id: None,
@@ -829,6 +831,7 @@ pub(super) mod scope_journal_support {
                 model: None,
                 chat_message_id: None,
                 trace_id: None,
+                authorship_span_lanes: None,
                 authorship_spans: vec![AuthorshipSpanInput {
                     from_pos: 0,
                     to_pos: 3,

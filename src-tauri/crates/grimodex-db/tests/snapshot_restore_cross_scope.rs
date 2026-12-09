@@ -734,7 +734,7 @@ fn seed_rich(db: &Database) {
              INSERT INTO ai_usage (id, project_id, surface, scene_node_id) VALUES ('au1','{P}','chat','s1');
              INSERT INTO lint_action_log (rule_id, action, scene_id, occurred_at) VALUES ('r1','ignore','s1',1);
              INSERT INTO authorship_spans (id, node_id, from_pos, to_pos, source) VALUES ('a-node','s1',0,3,'ai');
-             INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source) VALUES ('a-codex','c1',0,3,'ai');
+             INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source, codex_field) VALUES ('a-codex','c1',0,3,'ai','summary');
              INSERT INTO authorship_spans (id, codex_entry_id, phase_id, from_pos, to_pos, source) VALUES ('a-phase','c1','ph1',0,3,'human');
              INSERT INTO authorship_spans (id, detail_value_id, from_pos, to_pos, source) VALUES ('a-dv','dv1',0,3,'human');
              INSERT INTO authorship_spans (id, snippet_id, from_pos, to_pos, source) VALUES ('a-snip','sn1',0,3,'ai');
@@ -866,6 +866,16 @@ fn selected_scope_is_back(db: &Database, scope: RestoreScope) {
         Some(want),
         "{scope:?}: the selected scope is back to the snapshot"
     );
+    if scope == RestoreScope::Codex {
+        assert_eq!(
+            scalar_text(
+                db,
+                "SELECT codex_field FROM authorship_spans WHERE id = 'a-codex'"
+            )
+            .as_deref(),
+            Some("summary")
+        );
+    }
 }
 
 const ALL_SCOPES: [RestoreScope; 7] = [

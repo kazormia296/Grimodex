@@ -13,6 +13,7 @@ import {
 } from "./exportBundle";
 import {
   createEmptyLegacyEvidenceCollection,
+  loadLegacyEvidence,
   type LegacyEvidenceCollection,
 } from "./legacyEvidence";
 import type { AiAuditStoredEvent } from "./types";
@@ -462,6 +463,84 @@ describe("AI audit bundle export", () => {
       ),
     };
   }
+
+  it("exports identical evidence bytes with or without the stored Codex field", async () => {
+    const projectId = "project-1";
+    const freeValue = String.raw`"free":{"codexField":"summary","authorshipSpans":[{"codexField":"content"}],"text":"\"codexField\":\"content\""}`;
+    const snapshot = (withField: boolean) =>
+      `{"authorshipSpans":[{${withField ? '"codexField":"content",' : ""}"fromPos":1e0,"toPos":9007199254740993},{"fromPos":-0,"toPos":3${withField ? ',"codexField":"summary"' : ""}},{ "fromPos":0 }],${freeValue}}`;
+    const build = (withField: boolean) =>
+      buildAiAuditBundle(projectId, {
+        generatedAt: "2026-08-03T03:00:00.000Z",
+        dependencies: {
+          ...emptyDependencies(),
+          buildLegacyEvidence: (id) =>
+            loadLegacyEvidence(id, {
+              assertWorkspaceUnchanged: () => {},
+              querySource: {
+                async readTable(table) {
+                  const scopeProjectId = id;
+                  if (table === "authorship_spans") {
+                    return [
+                      {
+                        scopeProjectId,
+                        row: {
+                          id: "span-1",
+                          codexEntryId: "entry-1",
+                          source: "ai",
+                          model: "model-1",
+                          ...(withField && { codexField: "content" }),
+                        },
+                      },
+                    ];
+                  }
+                  if (table === "undo_journal") {
+                    return [
+                      {
+                        scopeProjectId,
+                        row: {
+                          id: "undo-1",
+                          entityKind: "codex_entry",
+                          surface: "in-app-agent",
+                          beforeJson: snapshot(withField),
+                          afterJson: snapshot(withField),
+                        },
+                      },
+                    ];
+                  }
+                  return [];
+                },
+              },
+            }),
+        },
+      });
+    const baseline = await build(false);
+    const updated = await build(true);
+    for (const file of [
+      "legacy-evidence/authorship_spans.jsonl",
+      "legacy-evidence/undo_journal.jsonl",
+    ]) {
+      const archive = unzipSync(updated.bytes);
+      expect(archive[file]).toEqual(unzipSync(baseline.bytes)[file]);
+      expect(updated.manifest.files[file]).toEqual(
+        baseline.manifest.files[file],
+      );
+      expect(updated.manifest.legacyEvidence.artifacts).toContainEqual(
+        expect.objectContaining({ file, rowCount: 1 }),
+      );
+    }
+    expect(updated.bytes).toEqual(baseline.bytes);
+    // 比較元にも同じ除去処理が通るので、原文との一致も確かめる。
+    // 自由な値の中の同名の文字や key が、両側で削られていないこと。
+    const [journalLine] = strFromU8(
+      unzipSync(updated.bytes)["legacy-evidence/undo_journal.jsonl"],
+    )
+      .trim()
+      .split("\n");
+    const journalRow = JSON.parse(journalLine) as Record<string, unknown>;
+    expect(journalRow.beforeJson).toBe(snapshot(false));
+    expect(journalRow.afterJson).toBe(snapshot(false));
+  });
 
   it("records the renderer frozen-read proof without claiming a native atomic snapshot", async () => {
     const result = await runAiAuditExportBoundary(

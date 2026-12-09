@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 54,
+  "schemaVersion": 55,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -842,6 +842,13 @@
           "default": null,
           "primaryKey": 0
         },
+        "codex_field": {
+          "ordinal": 14,
+          "declaredType": "TEXT",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
         "detail_value_id": {
           "ordinal": 4,
           "declaredType": "TEXT",
@@ -990,7 +997,7 @@
         }
       ],
       "uniqueConstraints": [],
-      "createSql": "CREATE TABLE \"authorship_spans\" ( id TEXT PRIMARY KEY, node_id TEXT REFERENCES tree_nodes(id) ON DELETE CASCADE, codex_entry_id TEXT REFERENCES codex_entries(id) ON DELETE CASCADE, snippet_id TEXT REFERENCES snippets(id) ON DELETE CASCADE, detail_value_id TEXT REFERENCES codex_detail_values(id) ON DELETE CASCADE, sticky_id TEXT REFERENCES map_stickies(id) ON DELETE CASCADE, from_pos INTEGER NOT NULL, to_pos INTEGER NOT NULL, source TEXT NOT NULL CHECK(source IN ('human','ai','unknown')), model TEXT, timestamp TEXT, chat_msg_id TEXT, trace_id TEXT, phase_id TEXT REFERENCES codex_entry_phases(id) ON DELETE CASCADE, CHECK ( (CASE WHEN node_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN codex_entry_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN snippet_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN detail_value_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN sticky_id IS NOT NULL THEN 1 ELSE 0 END) = 1 ), CHECK (phase_id IS NULL OR codex_entry_id IS NOT NULL) )"
+      "createSql": "CREATE TABLE \"authorship_spans\" ( id TEXT PRIMARY KEY, node_id TEXT REFERENCES tree_nodes(id) ON DELETE CASCADE, codex_entry_id TEXT REFERENCES codex_entries(id) ON DELETE CASCADE, snippet_id TEXT REFERENCES snippets(id) ON DELETE CASCADE, detail_value_id TEXT REFERENCES codex_detail_values(id) ON DELETE CASCADE, sticky_id TEXT REFERENCES map_stickies(id) ON DELETE CASCADE, from_pos INTEGER NOT NULL, to_pos INTEGER NOT NULL, source TEXT NOT NULL CHECK(source IN ('human','ai','unknown')), model TEXT, timestamp TEXT, chat_msg_id TEXT, trace_id TEXT, phase_id TEXT REFERENCES codex_entry_phases(id) ON DELETE CASCADE, codex_field TEXT CHECK (codex_field IS NULL OR (codex_field IN ('content','summary') AND codex_entry_id IS NOT NULL AND phase_id IS NULL)), CHECK ( (CASE WHEN node_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN codex_entry_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN snippet_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN detail_value_id IS NOT NULL THEN 1 ELSE 0 END + CASE WHEN sticky_id IS NOT NULL THEN 1 ELSE 0 END) = 1 ), CHECK (phase_id IS NULL OR codex_entry_id IS NOT NULL) )"
     },
     "change_events": {
       "kind": "table",

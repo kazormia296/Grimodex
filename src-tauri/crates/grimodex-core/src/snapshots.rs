@@ -17,6 +17,8 @@ pub struct AuthorshipSpanSnap {
     pub model: Option<String>,
     pub chat_msg_id: Option<String>,
     pub trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_field: Option<String>,
 }
 
 pub fn load_codex_authorship_spans(
@@ -24,7 +26,7 @@ pub fn load_codex_authorship_spans(
     entry_id: &str,
 ) -> anyhow::Result<Vec<AuthorshipSpanSnap>> {
     let mut stmt = conn.prepare(
-        "SELECT from_pos, to_pos, source, model, chat_msg_id, trace_id
+        "SELECT from_pos, to_pos, source, model, chat_msg_id, trace_id, codex_field
          FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
     )?;
     let rows = stmt.query_map(params![entry_id], |row| {
@@ -35,6 +37,7 @@ pub fn load_codex_authorship_spans(
             model: row.get(3)?,
             chat_msg_id: row.get(4)?,
             trace_id: row.get(5)?,
+            codex_field: row.get(6)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -57,6 +60,7 @@ pub fn load_snippet_authorship_spans(
             model: row.get(3)?,
             chat_msg_id: row.get(4)?,
             trace_id: row.get(5)?,
+            codex_field: None,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -143,18 +147,27 @@ pub(crate) fn restore_unknown_codex_authorship_spans(
     content: Option<&str>,
 ) -> anyhow::Result<()> {
     let spans = [
-        (LANE_SUMMARY_MODEL, summary.map_or(0, utf16_text_len)),
-        (LANE_CONTENT_MODEL, content.map_or(0, pm_doc_text_len)),
+        (
+            "summary",
+            LANE_SUMMARY_MODEL,
+            summary.map_or(0, utf16_text_len),
+        ),
+        (
+            "content",
+            LANE_CONTENT_MODEL,
+            content.map_or(0, pm_doc_text_len),
+        ),
     ]
     .into_iter()
-    .filter(|&(_, len)| len > 0)
-    .map(|(model, len)| AuthorshipSpanSnap {
+    .filter(|&(_, _, len)| len > 0)
+    .map(|(field, model, len)| AuthorshipSpanSnap {
         from_pos: 0,
         to_pos: len,
         source: "unknown".to_string(),
         model: Some(model.to_string()),
         chat_msg_id: None,
         trace_id: None,
+        codex_field: Some(field.to_owned()),
     })
     .collect();
     replace_codex_authorship_spans(conn, entry_id, spans)
@@ -174,8 +187,8 @@ fn replace_codex_authorship_spans(
         let span_id = uuid::Uuid::new_v4().to_string();
         conn.execute(
             "INSERT INTO authorship_spans
-             (id, codex_entry_id, from_pos, to_pos, source, model, chat_msg_id, trace_id, timestamp)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, codex_entry_id, from_pos, to_pos, source, model, chat_msg_id, trace_id, timestamp, codex_field)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 span_id,
                 entry_id,
@@ -186,6 +199,7 @@ fn replace_codex_authorship_spans(
                 span.chat_msg_id,
                 span.trace_id,
                 now,
+                span.codex_field,
             ],
         )?;
     }

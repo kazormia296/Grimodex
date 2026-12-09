@@ -3619,7 +3619,8 @@ pub(crate) mod tests {
                 timestamp TEXT,
                 chat_msg_id TEXT,
                 trace_id TEXT,
-                phase_id TEXT
+                phase_id TEXT,
+                codex_field TEXT
             );
             CREATE TABLE foreshadows (
                 id TEXT PRIMARY KEY,

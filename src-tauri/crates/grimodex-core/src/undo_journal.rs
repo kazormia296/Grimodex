@@ -1327,7 +1327,8 @@ mod tests {
                 model TEXT,
                 chat_msg_id TEXT,
                 trace_id TEXT,
-                timestamp TEXT NOT NULL DEFAULT (datetime('now'))
+                timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+                codex_field TEXT
              );
              CREATE TABLE undo_journal (
                 id TEXT PRIMARY KEY,

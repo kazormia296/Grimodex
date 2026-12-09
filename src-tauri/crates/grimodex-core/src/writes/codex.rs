@@ -133,6 +133,36 @@ struct CodexSpanMerge<'a> {
     default_trace_id: Option<&'a str>,
 }
 
+pub fn clear_codex_authorship_spans_for_update(
+    conn: &Connection,
+    entry_id: &str,
+    update_summary: bool,
+    update_content: bool,
+) -> anyhow::Result<()> {
+    match (update_summary, update_content) {
+        (true, true) => {
+            conn.execute(
+                "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
+                [entry_id],
+            )?;
+        }
+        (true, false) | (false, true) => {
+            let (field, model) = if update_summary {
+                ("summary", LANE_SUMMARY_MODEL)
+            } else {
+                ("content", LANE_CONTENT_MODEL)
+            };
+            conn.execute(
+                "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL
+                   AND (codex_field = ?2 OR (codex_field IS NULL AND model = ?3))",
+                params![entry_id, field, model],
+            )?;
+        }
+        (false, false) => {}
+    }
+    Ok(())
+}
+
 fn merge_codex_authorship_spans(
     conn: &Connection,
     entry_id: &str,
@@ -146,25 +176,18 @@ fn merge_codex_authorship_spans(
         default_chat_msg_id,
         default_trace_id,
     } = merge;
-    if update_summary && update_content {
-        conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL",
-            params![entry_id],
-        )?;
-    } else if update_summary {
-        conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
-            params![entry_id, LANE_SUMMARY_MODEL],
-        )?;
-    } else if update_content {
-        conn.execute(
-            "DELETE FROM authorship_spans WHERE codex_entry_id = ?1 AND phase_id IS NULL AND model = ?2",
-            params![entry_id, LANE_CONTENT_MODEL],
-        )?;
-    }
+    clear_codex_authorship_spans_for_update(conn, entry_id, update_summary, update_content)?;
 
     let now = chrono::Utc::now().to_rfc3339();
     for span in spans {
+        let field = match span.lane.as_deref() {
+            Some("summary") if update_summary => Some("summary"),
+            Some("content") if update_content => Some("content"),
+            Some("summary" | "content") => {
+                anyhow::bail!("authorship span field is not being updated")
+            }
+            _ => None,
+        };
         let span_id = uuid::Uuid::new_v4().to_string();
         let model = span_lane_model(span)
             .map(str::to_string)
@@ -172,8 +195,8 @@ fn merge_codex_authorship_spans(
             .or_else(|| default_model.map(str::to_string));
         conn.execute(
             "INSERT INTO authorship_spans
-             (id, codex_entry_id, from_pos, to_pos, source, model, chat_msg_id, trace_id, timestamp)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, codex_entry_id, from_pos, to_pos, source, model, chat_msg_id, trace_id, timestamp, codex_field)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 span_id,
                 entry_id,
@@ -184,6 +207,7 @@ fn merge_codex_authorship_spans(
                 span.chat_msg_id.as_deref().or(default_chat_msg_id),
                 span.trace_id.as_deref().or(default_trace_id),
                 now,
+                field,
             ],
         )?;
     }
@@ -548,7 +572,8 @@ mod tests {
                 model TEXT,
                 chat_msg_id TEXT,
                 trace_id TEXT,
-                timestamp TEXT NOT NULL DEFAULT (datetime('now'))
+                timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+                codex_field TEXT
              );
              CREATE TABLE undo_journal (
                 id TEXT PRIMARY KEY,
@@ -605,6 +630,32 @@ mod tests {
             .collect();
         keys.sort();
         keys
+    }
+
+    #[test]
+    fn partial_replacement_keeps_untagged_rows_and_other_owners() -> anyhow::Result<()> {
+        let conn = setup_conn();
+        conn.execute_batch(
+            "INSERT INTO authorship_spans
+              (id, codex_entry_id, phase_id, from_pos, to_pos, source, model, codex_field)
+             VALUES
+              ('known-target', 'entry', NULL, 0, 4, 'ai', 'model-a', 'summary'),
+              ('legacy-target', 'entry', NULL, 0, 4, 'ai', '__lane_summary__', NULL),
+              ('legacy-unknown', 'entry', NULL, 0, 4, 'ai', 'model-a', NULL),
+              ('known-content', 'entry', NULL, 0, 4, 'ai', '__lane_summary__', 'content'),
+              ('other-entry', 'other', NULL, 0, 4, 'ai', '__lane_summary__', NULL),
+              ('phase', 'entry', 'phase', 0, 4, 'ai', '__lane_summary__', NULL);",
+        )?;
+        clear_codex_authorship_spans_for_update(&conn, "entry", true, false)?;
+        let mut query = conn.prepare("SELECT id FROM authorship_spans ORDER BY id")?;
+        let ids = query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            ids,
+            ["known-content", "legacy-unknown", "other-entry", "phase"]
+        );
+        Ok(())
     }
 
     #[test]

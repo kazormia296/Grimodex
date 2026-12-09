@@ -174,7 +174,22 @@ fn unpublished_workspace_count(root: &Path) -> usize {
 #[test]
 fn imports_a_browser_database_as_a_new_migrated_workspace() {
     let root = temp_dir("success");
-    let source = browser_database(&root.join("source"), "web-project", "White Lighthouse");
+    let source = mutate_browser_database(
+        &root.join("source"),
+        "web-project",
+        "White Lighthouse",
+        |conn| {
+            // BrowserMock も、Native だけの FTS 表への trigger を持たない。
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS codex_fts_ai;
+                 DROP TRIGGER IF EXISTS codex_fts_en_ai;
+                 INSERT INTO codex_entries (id, project_id, type, name)
+                 VALUES ('entry', 'web-project', 'character', 'Nubo');
+                 INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source, codex_field)
+                 VALUES ('span', 'entry', 0, 4, 'ai', 'content');",
+            )
+        },
+    );
     let result = import_web_editor_workspace(
         &settings_path(&root),
         &handoff_json(&source, "web-project", "White Lighthouse"),
@@ -205,6 +220,16 @@ fn imports_a_browser_database_as_a_new_migrated_workspace() {
         })
         .expect("project title");
     assert_eq!(title, "White Lighthouse");
+    let field: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT codex_field FROM authorship_spans WHERE id = 'span'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("imported Codex field");
+    assert_eq!(field, "content");
 
     std::fs::remove_dir_all(root).ok();
 }

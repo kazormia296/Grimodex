@@ -22,6 +22,7 @@ fn rewind_to_v53(db: &Database) -> anyhow::Result<()> {
         conn.execute_batch(
             "DROP TABLE narrative_structure_health_changes;
              DROP TABLE narrative_structure_health_findings;
+             ALTER TABLE authorship_spans DROP COLUMN codex_field;
              PRAGMA user_version = 53;",
         )?;
         Ok(())
@@ -52,7 +53,7 @@ fn fresh_and_v53_converge_without_mutating_existing_rows() -> anyhow::Result<()>
     db.migrate()?;
     assert_eq!(
         db.with_conn(version_and_total_changes)?,
-        (54, changes_before)
+        (55, changes_before)
     );
     assert_eq!(
         db.with_conn(inspect_connection)?,
@@ -85,6 +86,83 @@ fn fresh_and_v53_converge_without_mutating_existing_rows() -> anyhow::Result<()>
 }
 
 #[test]
+fn v54_codex_field_upgrade_preserves_rows_and_enforces_base_entry_ownership() -> anyhow::Result<()>
+{
+    let db = fresh_db()?;
+    let before = db.with_conn(|conn| {
+        conn.execute_batch(
+            "ALTER TABLE authorship_spans DROP COLUMN codex_field;
+             PRAGMA user_version = 54;
+             INSERT INTO codex_entries (id, project_id, type, name)
+             VALUES ('entry', 'default-project', 'character', 'Nubo');
+             INSERT INTO codex_entry_phases (id, entry_id, label)
+             VALUES ('phase', 'entry', 'Phase');
+             INSERT INTO authorship_spans (id, codex_entry_id, from_pos, to_pos, source, model)
+             VALUES ('span', 'entry', 0, 4, 'ai', 'model-a');",
+        )?;
+        version_and_total_changes(conn)
+    })?;
+
+    db.with_conn_mut(|conn| {
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Pragma {
+                pragma_name: "user_version",
+                pragma_value: Some("55"),
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        Ok(())
+    })?;
+    assert!(db.migrate().is_err());
+    db.with_conn_mut(|conn| {
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        assert_eq!(version_and_total_changes(conn)?, before);
+        let schema = inspect_connection(conn)?;
+        assert!(!schema.tables["authorship_spans"]
+            .columns
+            .contains_key("codex_field"));
+        Ok(())
+    })?;
+
+    db.migrate()?;
+    db.migrate()?;
+    db.with_conn(|conn| {
+        assert_eq!(version_and_total_changes(conn)?, (55, before.1));
+        let (model, field): (String, Option<String>) = conn.query_row(
+            "SELECT model, codex_field FROM authorship_spans WHERE id = 'span'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((model.as_str(), field), ("model-a", None));
+        conn.execute_batch(
+            "UPDATE authorship_spans SET codex_field = 'content' WHERE id = 'span';
+             UPDATE authorship_spans SET codex_field = 'summary' WHERE id = 'span';",
+        )?;
+        for set in [
+            "codex_field = 'other'",
+            "phase_id = 'phase'",
+            "codex_entry_id = NULL",
+        ] {
+            let error = conn.execute_batch(&format!(
+                "UPDATE authorship_spans SET {set} WHERE id = 'span'"
+            ));
+            // 参照先は実在するので、拒否の理由は CHECK だけになる。
+            let message = error.expect_err(set).to_string();
+            assert!(
+                message.contains("CHECK constraint failed"),
+                "{set}: {message}"
+            );
+        }
+        conn.execute_batch(
+            "ALTER TABLE authorship_spans DROP COLUMN codex_field;
+             ALTER TABLE authorship_spans ADD COLUMN codex_field TEXT;",
+        )?;
+        assert!(!has_current_schema_checkpoint_invariants(conn)?);
+        Ok(())
+    })
+}
+
+#[test]
 fn v53_upgrade_rolls_back_partial_creation_and_can_retry() -> anyhow::Result<()> {
     let db = fresh_db()?;
     rewind_to_v53(&db)?;
@@ -114,7 +192,7 @@ fn v53_upgrade_rolls_back_partial_creation_and_can_retry() -> anyhow::Result<()>
         Ok(())
     })?;
     db.migrate()?;
-    assert_eq!(db.with_conn(version_and_total_changes)?.0, 54);
+    assert_eq!(db.with_conn(version_and_total_changes)?.0, 55);
     Ok(())
 }
 
@@ -167,7 +245,7 @@ fn v53_upgrade_rolls_back_when_a_write_clock_trigger_fails() -> anyhow::Result<(
         Ok(())
     })?;
     db.migrate()?;
-    assert_eq!(db.with_conn(version_and_total_changes)?.0, 54);
+    assert_eq!(db.with_conn(version_and_total_changes)?.0, 55);
     assert_eq!(
         db.with_conn(clock_triggers)?.len(),
         triggers_before.len() + 6
@@ -176,7 +254,7 @@ fn v53_upgrade_rolls_back_when_a_write_clock_trigger_fails() -> anyhow::Result<(
 }
 
 #[test]
-fn v54_marker_requires_both_tables_and_exact_index() -> anyhow::Result<()> {
+fn current_marker_requires_both_v54_tables_and_exact_index() -> anyhow::Result<()> {
     for ddl in [
         format!("DROP TABLE {CHANGES}"),
         format!("DROP TABLE {FINDINGS}"),
@@ -188,7 +266,7 @@ fn v54_marker_requires_both_tables_and_exact_index() -> anyhow::Result<()> {
         db.with_conn(|conn| {
             assert!(has_current_schema_checkpoint_invariants(conn)?);
             conn.execute_batch(&ddl)?;
-            assert_eq!(version_and_total_changes(conn)?.0, 54);
+            assert_eq!(version_and_total_changes(conn)?.0, 55);
             assert!(!has_current_schema_checkpoint_invariants(conn)?);
             Ok(())
         })?;

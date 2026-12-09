@@ -10,6 +10,10 @@ import type {
   ReapproveAppliedProposalsResult,
 } from "@/application/narrative-extraction/nativeApi";
 import schemaContract from "@/db/generated/schema-contract.json";
+import {
+  extractAiSpansFromPmJson,
+  syntheticAiSpans,
+} from "@/features/agent-writes/authorshipSpans";
 import protectedWriterPolicy from "../../policies/narrative/protected-writers.json";
 import { CHRONICLE_EVENT_DATE_REQUIRED } from "@/../electron/shared/chronicleEventDate";
 import { nextEventOrdinal } from "@/features/chronicle/chronicleTime";
@@ -2133,6 +2137,17 @@ async function browserPayloadFingerprint(
 // database replays them on top of the canonical DDL; a persisted one runs
 // only the steps it is missing. `markDirty` fires once per applied step.
 function ensureBrowserSchema(db: Database, markDirty: () => void): void {
+  if (!browserTableColumns(db, "authorship_spans").includes("codex_field")) {
+    db.run(
+      `ALTER TABLE authorship_spans ADD COLUMN codex_field TEXT
+      CHECK (codex_field IS NULL OR (codex_field IN ('content','summary')
+        AND codex_entry_id IS NOT NULL AND phase_id IS NULL))`.replace(
+        /\s+/gu,
+        " ",
+      ),
+    );
+    markDirty();
+  }
   // HSR/1: a persisted database may predate the `scene_ref` column and its
   // capture trigger. Existing rows are not backfilled here.
   const changeEventColumns = browserTableColumns(db, "change_events");
@@ -3308,6 +3323,7 @@ export async function createBrowserMock(
     model: string | null;
     chatMsgId: string | null;
     traceId: string | null;
+    codexField?: "summary" | "content";
   }
 
   interface BrowserCodexEntrySnapshot {
@@ -4319,9 +4335,9 @@ export async function createBrowserMock(
     entryId: string,
   ): BrowserCodexAuthorshipSpanSnapshot[] {
     return queryAll(
-      `SELECT from_pos, to_pos, source, model, chat_msg_id, trace_id
+      `SELECT from_pos, to_pos, source, model, chat_msg_id, trace_id, codex_field
          FROM authorship_spans
-        WHERE codex_entry_id = ?
+        WHERE codex_entry_id = ? AND phase_id IS NULL
         ORDER BY from_pos, to_pos, source, coalesce(model, ''),
                  coalesce(chat_msg_id, ''), coalesce(trace_id, ''), id`,
       [entryId],
@@ -4332,12 +4348,47 @@ export async function createBrowserMock(
       model: browserCodexNullableString(row.model),
       chatMsgId: browserCodexNullableString(row.chat_msg_id),
       traceId: browserCodexNullableString(row.trace_id),
+      codexField: browserCodexAuthorshipField(row.codex_field),
+    }));
+  }
+
+  function browserCodexAuthorshipField(
+    value: unknown,
+  ): "summary" | "content" | undefined {
+    return value === "summary" || value === "content" ? value : undefined;
+  }
+
+  function withBrowserCodexAuthorshipFields(
+    spans: BrowserCodexAuthorshipSpanSnapshot[],
+    summary: string | null,
+    content: string | null,
+  ): BrowserCodexAuthorshipSpanSnapshot[] {
+    const summarySpans = summary ? syntheticAiSpans(summary) : [];
+    const contentSpans = content ? extractAiSpansFromPmJson(content) : [];
+    const expected = [...summarySpans, ...contentSpans];
+    if (
+      spans.length !== expected.length ||
+      !spans.every((span, index) => {
+        const match = expected[index];
+        return (
+          span.source === "ai" &&
+          span.fromPos === match.fromPos &&
+          span.toPos === match.toPos
+        );
+      })
+    ) {
+      return spans;
+    }
+    return spans.map((span, index) => ({
+      ...span,
+      codexField: index < summarySpans.length ? "summary" : "content",
     }));
   }
 
   function parseBrowserCodexAuthorshipSpans(
     raw: unknown,
     context: string,
+    fromSnapshot = false,
   ): BrowserCodexAuthorshipSpanSnapshot[] {
     if (!Array.isArray(raw)) {
       throw new Error(`${context} authorshipSpans must be an array`);
@@ -4382,6 +4433,14 @@ export async function createBrowserMock(
         }
         return value;
       };
+      const codexField = fromSnapshot
+        ? browserCodexAuthorshipField(item.codexField)
+        : undefined;
+      if (fromSnapshot && item.codexField != null && codexField === undefined) {
+        throw new Error(
+          `${context} authorship span ${index}.codexField is invalid`,
+        );
+      }
       return {
         fromPos: Number(fromPos),
         toPos: Number(toPos),
@@ -4389,6 +4448,7 @@ export async function createBrowserMock(
         model: optionalString("model"),
         chatMsgId: optionalString("chatMsgId"),
         traceId: optionalString("traceId"),
+        ...(codexField === undefined ? {} : { codexField }),
       };
     });
   }
@@ -4422,19 +4482,17 @@ export async function createBrowserMock(
     traceId: string | null;
     now: string;
   }): void {
+    const deleteBase =
+      "DELETE FROM authorship_spans WHERE codex_entry_id = ? AND phase_id IS NULL";
     if (input.updateSummary && input.updateContent) {
-      db.run("DELETE FROM authorship_spans WHERE codex_entry_id = ?", [
-        input.entryId,
-      ]);
-    } else if (input.updateSummary) {
+      db.run(deleteBase, [input.entryId]);
+    } else if (input.updateSummary || input.updateContent) {
+      const [field, model] = input.updateSummary
+        ? ["summary", BROWSER_CODEX_SUMMARY_LANE_MODEL]
+        : ["content", BROWSER_CODEX_CONTENT_LANE_MODEL];
       db.run(
-        "DELETE FROM authorship_spans WHERE codex_entry_id = ? AND model = ?",
-        [input.entryId, BROWSER_CODEX_SUMMARY_LANE_MODEL],
-      );
-    } else if (input.updateContent) {
-      db.run(
-        "DELETE FROM authorship_spans WHERE codex_entry_id = ? AND model = ?",
-        [input.entryId, BROWSER_CODEX_CONTENT_LANE_MODEL],
+        `${deleteBase} AND (codex_field = ? OR (codex_field IS NULL AND model = ?))`,
+        [input.entryId, field, model],
       );
     }
     input.spans.forEach((span, index) => {
@@ -4448,8 +4506,8 @@ export async function createBrowserMock(
       db.run(
         `INSERT INTO authorship_spans
           (id, codex_entry_id, from_pos, to_pos, source, model,
-           chat_msg_id, trace_id, timestamp)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           chat_msg_id, trace_id, timestamp, codex_field)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           crypto.randomUUID(),
           input.entryId,
@@ -4460,6 +4518,7 @@ export async function createBrowserMock(
           span.chatMsgId ?? input.chatMsgId,
           span.traceId ?? input.traceId,
           input.now,
+          span.codexField ?? null,
         ],
       );
       if (db.getRowsModified() !== 1) {
@@ -4475,7 +4534,10 @@ export async function createBrowserMock(
     spans: BrowserCodexAuthorshipSpanSnapshot[],
     now: string,
   ): void {
-    db.run("DELETE FROM authorship_spans WHERE codex_entry_id = ?", [entryId]);
+    db.run(
+      "DELETE FROM authorship_spans WHERE codex_entry_id = ? AND phase_id IS NULL",
+      [entryId],
+    );
     mergeBrowserCodexAuthorshipSpans({
       entryId,
       spans,
@@ -4563,6 +4625,7 @@ export async function createBrowserMock(
     parsed.authorshipSpans = parseBrowserCodexAuthorshipSpans(
       parsed.authorshipSpans,
       `codex undo journal '${journalId}' snapshot`,
+      true,
     );
     return parsed as BrowserCodexEntrySnapshot;
   }
@@ -7009,6 +7072,7 @@ export async function createBrowserMock(
 
   async function handleAgentCodexCreate(
     args: Record<string, unknown>,
+    agent: boolean,
   ): Promise<Record<string, unknown>> {
     const p = nativeCodexPayload(args);
     const canonicalIdentity = browserCanonicalWriteIdentity(
@@ -7180,7 +7244,13 @@ export async function createBrowserMock(
         }
         mergeBrowserCodexAuthorshipSpans({
           entryId,
-          spans: authorshipSpans,
+          spans: agent
+            ? withBrowserCodexAuthorshipFields(
+                authorshipSpans,
+                summary,
+                content,
+              )
+            : authorshipSpans,
           lanes: null,
           updateSummary: true,
           updateContent: true,
@@ -7275,6 +7345,7 @@ export async function createBrowserMock(
 
   async function handleAgentCodexUpdate(
     args: Record<string, unknown>,
+    agent: boolean,
   ): Promise<Record<string, unknown>> {
     const p = nativeCodexPayload(args);
     const canonicalIdentity = browserCanonicalWriteIdentity(
@@ -7425,7 +7496,13 @@ export async function createBrowserMock(
         if (authorshipSpans !== null) {
           mergeBrowserCodexAuthorshipSpans({
             entryId,
-            spans: authorshipSpans,
+            spans: agent
+              ? withBrowserCodexAuthorshipFields(
+                  authorshipSpans,
+                  typeof p.summary === "string" ? p.summary : null,
+                  typeof p.content === "string" ? p.content : null,
+                )
+              : authorshipSpans,
             lanes: authorshipSpanLanes,
             updateSummary: changedFields.includes("summary"),
             updateContent: changedFields.includes("content"),
@@ -14595,9 +14672,15 @@ export async function createBrowserMock(
             mapStatement(
               `UPDATE authorship_spans
               SET node_id = ?, codex_entry_id = ?, snippet_id = ?,
-                  sticky_id = NULL
+                  codex_field = ?, sticky_id = NULL
             WHERE sticky_id = ?`,
-              [treeNodeId, codexEntryId, snippetId, stickyId],
+              [
+                treeNodeId,
+                codexEntryId,
+                snippetId,
+                codexEntryId === null ? null : "content",
+                stickyId,
+              ],
             ),
             mapStatement(
               "DELETE FROM map_stickies WHERE id = ? AND board_id = ?",
@@ -14718,7 +14801,7 @@ export async function createBrowserMock(
             statements.push(
               mapStatement(
                 `UPDATE authorship_spans
-                SET codex_entry_id = ?, sticky_id = NULL
+                SET codex_entry_id = ?, codex_field = 'content', sticky_id = NULL
               WHERE sticky_id = ?`,
                 [codexId, stickyId],
               ),
@@ -28361,10 +28444,10 @@ export async function createBrowserMock(
       }
       case "agent_codex_create":
       case "codex_create":
-        return handleAgentCodexCreate(args) as T;
+        return handleAgentCodexCreate(args, cmd === "agent_codex_create") as T;
       case "agent_codex_update":
       case "codex_update":
-        return handleAgentCodexUpdate(args) as T;
+        return handleAgentCodexUpdate(args, cmd === "agent_codex_update") as T;
       case "agent_codex_delete":
       case "codex_delete":
         return handleAgentCodexDelete(args) as T;

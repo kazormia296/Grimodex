@@ -100,6 +100,8 @@ const RUST_ONLY_TABLES = new Set([
 const BROWSER_UNAVAILABLE_TABLES = new Set([...RUST_ONLY_TABLES]);
 
 const RUST_ONLY_COLUMNS: Record<string, Set<string>> = {
+  // Codex writers and undo snapshots own this column; renderer reads keep the legacy shape.
+  authorship_spans: new Set(["codex_field"]),
   change_events: new Set(["scene_ref"]),
   projects: new Set(["is_sample"]),
   // CB-1: Scene 本文の宣言は Native の宣言 writer だけが書く。renderer の

@@ -920,6 +920,7 @@ fn promote_sticky(tx: &Transaction<'_>, payload: &MapWritePayload) -> anyhow::Re
     tx.execute(
         "UPDATE authorship_spans
             SET node_id = ?1, codex_entry_id = ?2, snippet_id = ?3,
+                codex_field = CASE WHEN ?2 IS NOT NULL THEN 'content' END,
                 sticky_id = NULL
           WHERE sticky_id = ?4",
         params![tree_node_id, codex_entry_id, snippet_id, sticky_id],
@@ -1120,7 +1121,7 @@ fn extract_frame_to_codex(tx: &Transaction<'_>, payload: &MapWritePayload) -> an
     for sticky_id in &payload.sticky_ids {
         tx.execute(
             "UPDATE authorship_spans
-                SET codex_entry_id = ?1, sticky_id = NULL
+                SET codex_entry_id = ?1, codex_field = 'content', sticky_id = NULL
               WHERE sticky_id = ?2",
             params![codex_id, sticky_id],
         )?;
@@ -1910,6 +1911,14 @@ mod tests {
     #[test]
     fn sticky_promotion_migrates_position_and_deletes_source_atomically() {
         let db = fixture();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO authorship_spans (id, sticky_id, from_pos, to_pos, source, model)
+                 VALUES ('span', 'sticky-1', 0, 4, 'ai', 'model-a');",
+            )?;
+            Ok(())
+        })
+        .expect("seed sticky span");
         let payload = MapWritePayload {
             kind: "promote-sticky".to_string(),
             request_id: "req-promote-1".to_string(),
@@ -1966,6 +1975,15 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(codex_id, "codex-1");
+            let span: (String, String, String) = conn.query_row(
+                "SELECT codex_entry_id, codex_field, model FROM authorship_spans WHERE id = 'span'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(
+                (span.0.as_str(), span.1.as_str(), span.2.as_str()),
+                ("codex-1", "content", "model-a")
+            );
             assert_eq!(
                 conn.query_row(
                     "SELECT COUNT(*) FROM map_stickies WHERE id = 'sticky-1'",
@@ -2269,11 +2287,12 @@ mod tests {
     fn frame_extraction_creates_codex_position_in_the_same_feed_transaction() {
         let db = fixture();
         db.with_conn(|conn| {
-            conn.execute(
+            conn.execute_batch(
                 "INSERT INTO map_frames
                    (id, board_id, title, x, y, width, height)
-                 VALUES ('frame-extract', 'board-1', 'Arc', 0, 0, 400, 300)",
-                [],
+                 VALUES ('frame-extract', 'board-1', 'Arc', 0, 0, 400, 300);
+                 INSERT INTO authorship_spans (id, sticky_id, from_pos, to_pos, source, model)
+                 VALUES ('span', 'sticky-1', 0, 4, 'ai', 'model-a');",
             )?;
             Ok(())
         })
@@ -2331,6 +2350,15 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(position_codex, "codex-frame");
+            let span: (String, String, String) = conn.query_row(
+                "SELECT codex_entry_id, codex_field, model FROM authorship_spans WHERE id = 'span'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(
+                (span.0.as_str(), span.1.as_str(), span.2.as_str()),
+                ("codex-frame", "content", "model-a")
+            );
             let event_keys = conn
                 .prepare(
                     "SELECT object_key_json FROM narrative_change_events

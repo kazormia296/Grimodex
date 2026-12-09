@@ -596,12 +596,16 @@ describe("Scan import publish pipeline", () => {
     const agentCall = async (
       toolName: "create_codex_entry" | "update_codex_entry",
       extra: Record<string, unknown>,
+      patch: { summary?: string; content?: string } = {},
     ) => {
       const callId = `agent-call-${++calls}`;
       const input =
         toolName === "create_codex_entry"
-          ? { type: "character", name: callId }
-          : { id: agentEntryId, name: callId };
+          ? { type: "character", name: callId, ...patch }
+          : {
+              id: agentEntryId,
+              ...(Object.keys(patch).length ? patch : { name: callId }),
+            };
       modelToolUse = { id: callId, name: toolName, input };
       agentExtra = {};
       const issued = ok<{
@@ -618,6 +622,7 @@ describe("Scan import publish pipeline", () => {
           messages: [{ role: "user", content: "write" }],
           tools: [{ name: toolName }],
           provider: "openai",
+          model: "gpt-test",
           chatMessageId: "assistant-agent",
           auditContext: {
             expectedWorkspacePath: workspacePath,
@@ -647,12 +652,30 @@ describe("Scan import publish pipeline", () => {
       agentExtra = extra;
       return toolName === "create_codex_entry"
         ? agent.agentCreateCodexEntry!(
-            { requestId, ...input },
+            {
+              requestId,
+              ...input,
+              ...(patch.content && {
+                content: JSON.stringify({
+                  type: "doc",
+                  content: [
+                    {
+                      type: "paragraph",
+                      content: [{ type: "text", text: patch.content }],
+                    },
+                  ],
+                }),
+              }),
+            },
             "assistant-agent",
             writeOpts,
           )
         : agent.agentUpdateCodexEntry!(
-            { requestId, entryId: agentEntryId, name: callId },
+            {
+              requestId,
+              entryId: agentEntryId,
+              ...(patch.summary !== undefined ? patch : { name: callId }),
+            },
             "assistant-agent",
             { writeOpts },
           );
@@ -700,5 +723,48 @@ describe("Scan import publish pipeline", () => {
     const mutate = { ...captured.get("codex_mutate"), ...agentIdentity };
     const routed = await rig.route("agent_codex_mutate", { payload: mutate });
     expect(routed.ok).toBe(false);
+
+    const withBody = (await agentCall(
+      "create_codex_entry",
+      {},
+      {
+        summary: "zeta",
+        content: "nubo",
+      },
+    )) as Row;
+    const query = async <T>(sql: string) =>
+      ok<{ rows: T[] }>(
+        await rig.route("db_execute", {
+          sql,
+          params: [withBody.id],
+          method: "all",
+        }),
+      ).rows;
+    const spans = () =>
+      query<{ codex_field: string; model: string; to_pos: number }>(
+        "SELECT codex_field, model, to_pos FROM authorship_spans WHERE codex_entry_id = ? ORDER BY codex_field",
+      );
+    const createdSpans = [
+      { codex_field: "content", model: "gpt-test", to_pos: 4 },
+      { codex_field: "summary", model: "gpt-test", to_pos: 4 },
+    ];
+    const updatedSpans = [
+      createdSpans[0],
+      { codex_field: "summary", model: "__lane_summary__", to_pos: 6 },
+    ];
+    expect(await spans()).toEqual(createdSpans);
+    agentEntryId = withBody.id;
+    await agentCall("update_codex_entry", {}, { summary: "zetafo" });
+    expect(await spans()).toEqual(updatedSpans);
+    const [journal] = await query<{ id: string }>(
+      "SELECT id FROM undo_journal WHERE entity_id = ? AND op_kind = 'update'",
+    );
+    const { applyUndoJournal } = await renderer(
+      "@/features/agent-writes/undoJournal",
+    );
+    await applyUndoJournal!(journal.id, "undo");
+    expect(await spans()).toEqual(createdSpans);
+    await applyUndoJournal!(journal.id, "redo");
+    expect(await spans()).toEqual(updatedSpans);
   });
 });

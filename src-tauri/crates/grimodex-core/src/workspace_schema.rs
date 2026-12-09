@@ -842,10 +842,39 @@ pub fn has_v13_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> 
 /// Version 52 adds the three session work tables (DR-RB-1).
 /// Version 53 extends the immutable identity rule CHECKs (DR-M3-50).
 /// v54 は構造の健全性の現在状態と変更履歴を追加する。
+/// v55 は Codex 本体の出典行に本文・要約の区別を追加する。
 pub fn has_current_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
-    Ok(SCHEMA_VERSION == 54
-        && has_v54_structure_health_storage(conn)?
-        && has_v53_schema_checkpoint_invariants(conn)?)
+    Ok(SCHEMA_VERSION == 55
+        && has_v54_schema_checkpoint_invariants(conn)?
+        && has_v55_codex_authorship_field(conn)?)
+}
+
+pub fn has_v54_schema_checkpoint_invariants(conn: &Connection) -> anyhow::Result<bool> {
+    Ok(has_v54_structure_health_storage(conn)? && has_v53_schema_checkpoint_invariants(conn)?)
+}
+
+pub const CODEX_AUTHORSHIP_FIELD_V55_DEFINITION: &str =
+    "TEXT CHECK (codex_field IS NULL OR (codex_field IN ('content','summary') AND codex_entry_id IS NOT NULL AND phase_id IS NULL))";
+
+fn has_v55_codex_authorship_field(conn: &Connection) -> anyhow::Result<bool> {
+    let columns = table_columns(conn, "authorship_spans")?;
+    if !columns.last().is_some_and(|column| {
+        column.name == "codex_field"
+            && column.declared_type == "TEXT"
+            && !column.not_null
+            && column.default.is_none()
+            && column.primary_key == 0
+    }) {
+        return Ok(false);
+    }
+    // 他の CHECK 検査と同じく、空白と大文字小文字の違いは同じ定義として扱う。
+    let ddl = compact_sql(&table_sql(conn, "authorship_spans")?);
+    let definition = compact_sql(&format!(
+        ",codex_field {CODEX_AUTHORSHIP_FIELD_V55_DEFINITION}"
+    ));
+    Ok(ddl
+        .split_once(&definition)
+        .is_some_and(|(_, after)| after.starts_with([',', ')'])))
 }
 
 /// 健全な v53 は旧マイグレーションのデータ修復を再実行せずに更新できる。

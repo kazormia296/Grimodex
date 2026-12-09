@@ -695,7 +695,20 @@ const DRIZZLE_LEGACY_EVIDENCE_QUERY_SOURCE: LegacyEvidenceQuerySource = {
       case "authorship_spans": {
         const rows = await db
           .select({
-            ...getTableColumns(authorshipSpans),
+            id: authorshipSpans.id,
+            nodeId: authorshipSpans.nodeId,
+            codexEntryId: authorshipSpans.codexEntryId,
+            snippetId: authorshipSpans.snippetId,
+            detailValueId: authorshipSpans.detailValueId,
+            fromPos: authorshipSpans.fromPos,
+            toPos: authorshipSpans.toPos,
+            source: authorshipSpans.source,
+            model: authorshipSpans.model,
+            timestamp: authorshipSpans.timestamp,
+            chatMsgId: authorshipSpans.chatMsgId,
+            traceId: authorshipSpans.traceId,
+            phaseId: authorshipSpans.phaseId,
+            stickyId: authorshipSpans.stickyId,
             _scopeProjectId: sql<string>`coalesce(
               ${treeNodes.projectId},
               ${codexEntries.projectId},
@@ -1466,10 +1479,78 @@ const SEMANTIC_LEGACY_TABLES = new Set<LegacyEvidenceSourceTable>([
   "chat_message_chunks",
 ]);
 
+function withoutUndoCodexField(snapshot: unknown): unknown {
+  if (typeof snapshot !== "string" || !snapshot.includes('"codexField"')) {
+    return snapshot;
+  }
+
+  // Exception to verbatim undo evidence: remove the storage-only member from
+  // direct authorshipSpans rows. Copy all other bytes, including JSON spelling.
+  const tokens = /"(?:[^"\\]|\\[\s\S])*"|[[\]{}]/gu;
+  const arrayStart = /\s*:\s*\[/y;
+  const fieldValue = /\s*:\s*"(?:content|summary)"/y;
+  const comma = /\s*,/y;
+  let depth = 0;
+  let spanArrayStart = -1;
+  let inSpans = false;
+  let copiedUntil = 0;
+  const pieces: string[] = [];
+  for (const { 0: token, index } of snapshot.matchAll(tokens)) {
+    if (token === "{" || token === "[") {
+      depth += 1;
+      if (index === spanArrayStart) inSpans = true;
+    } else if (token === "]" || token === "}") {
+      if (depth === 2) inSpans = false;
+      depth -= 1;
+    } else if (depth === 1 && token === '"authorshipSpans"') {
+      arrayStart.lastIndex = index + token.length;
+      if (arrayStart.test(snapshot)) spanArrayStart = arrayStart.lastIndex - 1;
+    } else if (inSpans && depth === 3 && token === '"codexField"') {
+      fieldValue.lastIndex = index + token.length;
+      if (!fieldValue.test(snapshot)) continue;
+      const end = fieldValue.lastIndex;
+      comma.lastIndex = end;
+      if (comma.test(snapshot)) {
+        pieces.push(
+          snapshot.slice(copiedUntil, index),
+          snapshot.slice(end, comma.lastIndex - 1),
+        );
+        copiedUntil = comma.lastIndex;
+      } else {
+        let preceding = index - 1;
+        while (/\s/u.test(snapshot[preceding])) preceding -= 1;
+        if (snapshot[preceding] === ",") {
+          pieces.push(
+            snapshot.slice(copiedUntil, preceding),
+            snapshot.slice(preceding + 1, index),
+          );
+        } else {
+          pieces.push(snapshot.slice(copiedUntil, index));
+        }
+        copiedUntil = end;
+      }
+    }
+  }
+  return pieces.length
+    ? pieces.join("") + snapshot.slice(copiedUntil)
+    : snapshot;
+}
+
 function projectLegacyEvidenceRow(
   sourceTable: LegacyEvidenceSourceTable,
   row: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
+  if (sourceTable === "authorship_spans" && "codexField" in row) {
+    const { codexField: _codexField, ...projected } = row;
+    return projected;
+  }
+  if (sourceTable === "undo_journal" && row.entityKind === "codex_entry") {
+    const beforeJson = withoutUndoCodexField(row.beforeJson);
+    const afterJson = withoutUndoCodexField(row.afterJson);
+    if (beforeJson !== row.beforeJson || afterJson !== row.afterJson) {
+      return { ...row, beforeJson, afterJson };
+    }
+  }
   if (!SEMANTIC_LEGACY_TABLES.has(sourceTable) || !("embedding" in row)) {
     return row;
   }

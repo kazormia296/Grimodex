@@ -1542,6 +1542,7 @@ fn codex_create_payload(entity_id: &str, content: &str) -> AgentCodexCreatePaylo
         model: None,
         chat_message_id: None,
         trace_id: None,
+        authorship_span_lanes: None,
         authorship_spans: Vec::new(),
     }
 }

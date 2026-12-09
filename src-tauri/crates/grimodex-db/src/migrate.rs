@@ -1,6 +1,7 @@
 use anyhow::Context;
 use grimodex_core::workspace_schema::{
     has_current_schema_checkpoint_invariants, has_v53_schema_checkpoint_invariants,
+    has_v54_schema_checkpoint_invariants, CODEX_AUTHORSHIP_FIELD_V55_DEFINITION,
     STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
@@ -520,7 +521,7 @@ impl Database {
 
     /// Restore preflight operates on a disposable copy and must retain the
     /// historical full idempotent migration as its schema-compatibility probe.
-    /// 健全な v53 の版上げは、退避コピーでも追加 DDL だけで行う。
+    /// 健全な v53/v54 の版上げは、退避コピーでも追加 DDL だけで行う。
     /// Normal workspace open uses `migrate()` so current schemas stay on the
     /// read-only fast path.
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
@@ -578,15 +579,19 @@ impl Database {
             }
         }
 
-        if current == 53 && has_v53_schema_checkpoint_invariants(&conn)? {
-            // 健全な v53 では既存行に触れる旧 migration を通らない。
+        if (current == 53 && has_v53_schema_checkpoint_invariants(&conn)?)
+            || (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
+        {
+            // 健全な v53/v54 では既存行に触れる旧 migration を通らない。
             let upgrade = conn.savepoint()?;
-            Self::install_structure_health_v54(&upgrade)?;
-            // 新しい 2 表にも、標準の install で書込みの連番の TRIGGER を張る。
-            crate::write_clock::install_write_clock_in_tx(&upgrade)?;
+            if current == 53 {
+                Self::install_structure_health_v54(&upgrade)?;
+                crate::write_clock::install_write_clock_in_tx(&upgrade)?;
+            }
+            Self::install_codex_authorship_field_v55(&upgrade)?;
             anyhow::ensure!(
                 has_current_schema_checkpoint_invariants(&upgrade)?,
-                "workspace schema did not satisfy v54 invariants after migration"
+                "workspace schema did not satisfy v55 invariants after migration"
             );
             upgrade.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             upgrade.commit()?;
@@ -5039,6 +5044,7 @@ impl Database {
             }
             repair_change_event_scene_refs_if_due(&conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?;
             Self::install_structure_health_v54(&conn)?;
+            Self::install_codex_authorship_field_v55(&conn)?;
             // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
             // per-table triggers. Idempotent and last, so every table the
             // passes above created is covered; inside the same savepoint as
@@ -5087,6 +5093,15 @@ impl Database {
     fn install_structure_health_v54(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(STRUCTURE_HEALTH_V54_DDL)?;
         Ok(())
+    }
+
+    fn install_codex_authorship_field_v55(conn: &Connection) -> anyhow::Result<()> {
+        Self::add_column_if_missing(
+            conn,
+            "authorship_spans",
+            "codex_field",
+            CODEX_AUTHORSHIP_FIELD_V55_DEFINITION,
+        )
     }
 
     fn repair_narrative_v2_monotonicity_trigger(conn: &Connection) -> anyhow::Result<()> {

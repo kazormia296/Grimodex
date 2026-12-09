@@ -1293,11 +1293,9 @@ function bindMainOwnedAgentMutation(
     bound.authorshipSpans = hasAuthorshipPatch
       ? spans.map(({ lane: _lane, ...span }) => span)
       : null;
-    if (capability.toolName === "update_codex_entry" && hasAuthorshipPatch) {
-      bound.authorshipSpanLanes = spans.map((span) => span.lane);
-    } else if (capability.toolName === "update_codex_entry") {
-      bound.authorshipSpanLanes = null;
-    }
+    bound.authorshipSpanLanes = hasAuthorshipPatch
+      ? spans.map((span) => span.lane)
+      : null;
     if (capability.toolName === "create_codex_entry") {
       bound.sourceChatMessageId = capability.chatMessageId;
     }
