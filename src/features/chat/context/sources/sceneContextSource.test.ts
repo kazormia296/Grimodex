@@ -13,6 +13,7 @@ vi.mock(
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "@/db/schema";
 import type { CodexContextEntry } from "@/features/codex/api";
 import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { TreeNodeData } from "@/features/tree/treeStore";
 import type { PinnedCodexEntryWithData } from "../../chatApi";
@@ -281,6 +282,80 @@ function phaseDeps(phases: CodexEntryPhase[], options: PhaseDepsOptions = {}) {
 }
 
 describe("collectSceneContext", () => {
+  it("renders document summaries for base, child and manual Phase contexts as plain text", async () => {
+    const parent = entry({
+      id: "parent",
+      name: "親項目",
+      contextMode: "always",
+      summary: summaryDocFromPlain("テストの概要"),
+    });
+    const child = entry({
+      id: "child",
+      name: "子項目",
+      parentId: parent.id,
+      contextMode: "always",
+      summary: summaryDocFromPlain("子の概要"),
+    });
+    const manual = entry({ id: "manual", name: "手動項目" });
+    const manualChild = entry({
+      id: "manual-child",
+      name: "手動の子項目",
+      parentId: manual.id,
+      summary: summaryDocFromPlain("手動の子の概要"),
+    });
+    const result = await collectSceneContext(
+      request({
+        entries: [parent, child, manual, manualChild],
+        sessionId: "session-1",
+      }),
+      {
+        ...phaseDeps([
+          phase({
+            id: "phase-1",
+            entryId: manual.id,
+            summaryOverride: summaryDocFromPlain("一行目\n二行目"),
+          }),
+        ]),
+        listPinnedCodex: async () => [pinnedCodex(manual, "manual", true)],
+      },
+    );
+
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain("Summary: テストの概要");
+    expect(prompt).toContain("子項目: 子の概要");
+    expect(prompt).toContain("一行目\n二行目");
+    expect(prompt).toContain("手動の子の概要");
+    expect(prompt).not.toContain('"type":"doc"');
+  });
+
+  it("uses body fallback when a Phase clears the summary with an empty document", async () => {
+    const candidate = entry({
+      id: "candidate",
+      name: "テスト項目",
+      contextMode: "always",
+      summary: "テストの概要",
+      content: doc("テストの本文"),
+    });
+    const result = await collectSceneContext(
+      request({ entries: [candidate] }),
+      phaseDeps([
+        phase({
+          id: "clear",
+          entryId: candidate.id,
+          summaryOverride: summaryDocFromPlain(""),
+        }),
+      ]),
+    );
+
+    expect(result.promptInput.codexEntries?.[0]).toMatchObject({
+      summary: "",
+      contentFallback: "テストの本文",
+    });
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain("テストの本文");
+    expect(prompt).not.toContain("テストの概要");
+    expect(prompt).not.toContain('"type":"doc"');
+  });
   it("does not call the approved Codex filter while the rank flag is closed", async () => {
     approvedCodexFilterMock.mockClear();
     const alice = entry({ id: "alice", name: "Alice" });

@@ -1,4 +1,8 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import {
+  summaryPlain,
+  summaryPlainOrNull,
+} from "@/../electron/shared/summaryDocument";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
 import type {
   CodexContextEntry,
@@ -280,7 +284,9 @@ function buildChildrenCtxForEntry(
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
-    const resolvedSummary = resolved ? resolved.summary : descendant.summary;
+    const resolvedSummary = summaryPlainOrNull(
+      resolved ? resolved.summary : descendant.summary,
+    );
     const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
       resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
@@ -443,7 +449,7 @@ async function buildResolvedCodexScopeBlocks(input: {
       )?.title ??
       phase.anchorNodeId ??
       "",
-    summaryOverride: phase.summaryOverride,
+    summaryOverride: summaryPlainOrNull(phase.summaryOverride),
   }));
   const finalContent = extractPlainText(selected.content) || "";
   const timelineText =
@@ -452,10 +458,10 @@ async function buildResolvedCodexScopeBlocks(input: {
           {
             name: selected.name,
             type: selected.type,
-            summary: selected.summary,
+            summary: summaryPlainOrNull(selected.summary),
           },
           timelinePhases,
-          resolved,
+          { ...resolved, summary: summaryPlainOrNull(resolved.summary) },
           lang,
         )
       : "";
@@ -477,7 +483,7 @@ async function buildResolvedCodexScopeBlocks(input: {
     id: selected.id,
     type: selected.type,
     name: selected.name,
-    summary: selected.summary ?? "",
+    summary: summaryPlain(selected.summary ?? ""),
     fullContent:
       [finalContent, timelineText].filter(Boolean).join("\n\n") || undefined,
     withChildren: false,
@@ -1065,7 +1071,7 @@ export async function collectNonSceneContext(
         id: child.id,
         type: child.type,
         name: child.name,
-        summary: child.summary ?? "",
+        summary: summaryPlain(child.summary ?? ""),
         fullContent: extractPlainText(child.content) || undefined,
         ...(aliases ? { aliases } : {}),
         ...(tags ? { tags } : {}),
@@ -1095,7 +1101,7 @@ export async function collectNonSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary: entry.summary ?? "",
+      summary: summaryPlain(entry.summary ?? ""),
       fullContent: extractPlainText(entry.content) || undefined,
       withChildren,
       children: withChildren ? children : undefined,
@@ -1221,7 +1227,7 @@ export async function collectNonSceneContext(
     ...alwaysNotDetected,
   ].map((entry) => {
     const aliases = parseAliases(entry.aliases);
-    const summary = entry.summary ?? "";
+    const summary = summaryPlain(entry.summary ?? "");
     const resolved = resolvedContexts.resolvedById.get(entry.id);
     const phases = resolvedContexts.phasesByEntry.get(entry.id) ?? [];
     const activePhase = resolved?.activePhaseId
@@ -1281,7 +1287,9 @@ export async function collectNonSceneContext(
         activeTabContent = {
           type: "codex",
           title: entry.name,
-          content: extractPlainText(entry.content) || entry.summary || "",
+          content:
+            extractPlainText(entry.content) ||
+            summaryPlain(entry.summary ?? ""),
         };
       }
     } else if (
