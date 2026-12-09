@@ -452,3 +452,27 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 
 - **ACK の返事の期限を 8 秒にする**：画面は追跡付きの変更の返事を 10 秒で諦める（`src/lib/tauri.ts`、`IPC_TIMEOUT_MS`）。5b-1 で main の ACK の IPC 待ちを 15 秒にしたため、10〜15 秒の間に誰も受け取らない `recorded` が成立して `awaiting` が残り得た。`AGENT_RUN_RESUME_ACK_REPLY_MS = 8_000` を足し、(1) route の `resume_ack` の返事、(2) recorder が ACK を受けてから永続化を終えるまで、の両方をこの期限にする（claim の応答から ACK が届くまでの 15 秒は変えない）。過ぎた永続化は成立させず中断へ戻す（置き換え：止まる経路の「ACK の再送・期限（15 秒）の後」は、「ACK を受けてから 8 秒の後、または claim から 15 秒の後」）。
 - `before_response` の adopt も `checkpoint.value` を持つ（adopt が起点を読む）ので、ACK の永続化で checkpoint が無い回は生じない。ACK は同じ checkpoint を `step + 1` で書き直すだけで、大きさの上限は元の保存と同じ。
+
+### DR-A3R-25 承認待ちの回の claim の組み立て（2026-12-09、コードの編集の前。DR-A3R-21 の「段 8 の口の位置」と DR-A3R-24 の 8 を置き換える）
+
+- 事実（コードの読み。Codex の調査と自分の確認、2026-12-09。実測は無い）：
+  1. recorder の `interruptRun`（1 つの Run）は承認の待ち（`approvalRuns`）を閉じない。閉じるのは route の `closed`／`finalizing`、`interruptAll`／`interruptSender`／切替だけ。段 8 が開いた待ちを ACK の失敗の枝で中断へ戻すと、待ちが開いたまま残る。
+  2. 段 8 の口（`createAgentApprovalResume`）は `recorder.resolveRun`（同期）と、port を通して Run の列に積む交換（`reopen`）を使う。ACK の列の中で await すると、同じ列へ積み直して詰まる。
+  3. 印の永続化（DR-A3R-24）を段 8 より前に置くと、段 8 が `unavailable`／`superseded` を返した回に `awaiting` が残り、その回は二度と続けられない。印が守るのは loop が始まった後の注入の記録だけで、loop は `recorded` の後にしか始まらない。
+  4. Native の claim は承認待ちの回を `waiting_approval` の状態で返す（`agent_runs.rs` の claim）。ACK の生存判定、adopt の timer の発火条件、保存時の timer 解除は `running` だけを見ている。
+  5. 画面は ACK の返事を 10 秒で諦める（5b の点検で main を 8 秒にした）。
+- 決定（Mastra の起案。新しい送信先・保存の欄・閾値・契約・authority の変更は無い。承認の境界は変えない：カードは今までどおり利用者が決める）：
+  1. **ACK の順（DR-A3R-24 の 8 の置き換え）**：[列 1：権限・状態（`running` か `waiting_approval`）・期限の確認 → `executionId` の登録] → [列の外：段 8 の口。承認待ちの回だけ] → [列 2：状態・期限の再確認 → 印の永続化 → timer 解除] → `recorded`。**印の永続化は、`recorded` を返す直前の、最後に失敗し得る段**にする（DR-A3R-24 の「印の永続化 → 登録 → 段 8」を置き換える）。
+  2. **失敗の扱い**：段 8 が `opened` 以外、または列 2 が失敗した時は、開いた待ちがあれば `approvalRuns.close(key, "interrupted")` で閉じ、Run を中断へ戻す。承認の Interaction は DB に残す（待ちは残す）。この時点で印は書かれていないので、同じ候補を読み直せる（止めない）。`superseded` だけは承認を無効にして（`invalidateApproval`、Run と Interaction の版）、中断へ戻す。`superseded` の後に固定の結果（却下・superseded で failed の行）で続ける道は、旗の前の必須の別の段で作る（この段では中断までで止める）。
+  3. **段 8 を呼ぶ側**：recorder は段 8 に依存しない。route が `acknowledgeResume` へ口（claim に控えた Interaction と台帳の行を渡して `opened／unavailable／superseded` を返す関数）を渡す。口を渡さない配線で承認待ちの回を ACK した時は、中断へ戻す（開けない）。
+  4. **ACK の再送・競合**：claim ごとに ACK 全体（列 1 から列 2）の Promise と結果を 1 つ持ち、2 本目はそれに合流する（`timer === undefined` を成功の印に使い回さない）。返事の期限（8 秒）が先に切れた後に `opened` が返った場合は、待ちを閉じて中断へ戻す（誰も受け取らない `recorded` を残さない）。
+  5. **claim の組み立て**：claim の前の判定（待ちなし：ID・版とも空／承認待ち：ID・版が揃い、最後の未完了 batch に対応する `reissue_card` の行が一意）を 1 つの関数にして、claim と一覧の分類の両方から呼ぶ（DR-A3R-22 の 1）。claim の後は、候補が示す状態（`running`／`waiting_approval`）を要求し、adopt に実状態を渡す。claim の後に `get_pending_approval` の詳細を読み、候補の ID・版と台帳の `(executionId, toolCallId)・道具名・digest` を照合して adopt に控える。質問待ちと `fixedTexts` なしは今のまま止める。
+  6. **PR の割り方（小さい順）**：① 下支え：ACK の生存判定・timer・保存時の解除を `waiting_approval` まで広げる、adopt に承認の控えを持たせる（事前判定はまだ開けない＝承認待ちは claim の前に止まる）。② 段 8 の組み立て：2 段の ACK、口の配線、結果の共有、期限後の掃除、失敗時に待ちを閉じる。実 Native の試験が通ってから ③ 事前判定を開く（claim と一覧）。
+- 試験（実 Native。advisor の条件）：
+  - 承認待ちの回を再開 → 段 8 が待ちを開く → カードの待ちで再中断 → もう一度再開できる（受入れの試験の 1 つ）。
+  - 段 8 が `unavailable`／`superseded`／例外の時、印が書かれておらず（`awaiting` なし）、待ちが残らず、同じ候補を読み直せる。
+  - 返事の期限の後に `opened` が返った時、待ちが閉じて中断に戻る。
+  - 2 本目の ACK が段 8 を 2 回呼ばず、1 本目の結果を返す。
+  - 出し直すカードと旧式の `issued`／`pending` の行が同じ batch にある時（旧式の許可は拒まれ、出し直しは新しいカードだけ）。
+  - 承認待ちの回の claim の再送は、書き込みなしで `not_resumable`（DR-A3R-18 の 5）。
+- 未確認：段 8 の `opened` の後に列 2 が失敗した時の `reservation` の後始末（`approvalRuns.close` が `reservation.signal` を中止して交換の完了まで進めるか）。画面側で必要な変更は、承認専用の分岐は不要の見込み（ACK を待って loop が既存の道具の `begin` でカードを出す）。
