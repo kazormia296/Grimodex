@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { workspaceOpenErrorText } from "../workspaceOpenErrorText";
 import { toast } from "sonner";
+import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
 import { GrimodexLogo } from "@/components/GrimodexLogo";
 import { TitleBar } from "@/components/TitleBar";
 import { Button } from "@/components/ui/button";
@@ -71,10 +72,13 @@ export function RecoveryShell({
     try {
       return await work();
     } catch (error) {
-      const message = workspaceOpenErrorText(
-        error instanceof Error ? error.message : String(error),
-        t,
-      );
+      const message =
+        action.startsWith("restore:") && isPanelWindowsStillOpenError(error)
+          ? t("workspace.restoreBlockedByPanelWindow")
+          : workspaceOpenErrorText(
+              error instanceof Error ? error.message : String(error),
+              t,
+            );
       toast.error(message);
       setNotice(message);
       return null;
