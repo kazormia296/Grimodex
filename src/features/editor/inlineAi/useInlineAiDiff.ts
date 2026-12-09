@@ -48,6 +48,7 @@ import {
   STAGED_PROSE_PREVIEW,
   writeInlineAiAcceptance,
 } from "./stagedProsePreview";
+import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
 
 export interface ProvidedTextOptions {
   mode: "insert" | "replace";
@@ -479,7 +480,7 @@ export function useInlineAiDiff(
       rollback(state.sessionId);
       return;
     }
-    const { generatedRange, originalRange, mode, model } = state;
+    const { generatedRange, originalRange, mode, model, generatedText } = state;
     const authorshipType = editor.schema.marks["authorship"];
     const lastCall =
       lastCallRef.current?.ownerEditor === editor &&
@@ -502,19 +503,26 @@ export function useInlineAiDiff(
         replaceRange ||
         (authorshipType && generatedRange.from < generatedRange.to)
       ) {
-        editor
-          .chain()
-          .focus()
-          .command(({ tr }) => {
-            writeInlineAiAcceptance(
-              tr,
-              { generatedRange, originalRange: replaceRange },
-              resolvedModel,
-              traceId,
-            );
-            return true;
-          })
-          .run();
+        editor.commands.focus();
+        const acceptance = editor.state.tr;
+        writeInlineAiAcceptance(
+          acceptance,
+          { generatedRange, originalRange: replaceRange },
+          resolvedModel,
+          traceId,
+        );
+        const { from, to } = generatedRange;
+        // 範囲の文字が生成した文と違う時（別の書き込みで範囲が動いた、段落が作られた
+        // など）は、その範囲を消す戻しを作らず、確定だけを当てる。作者の文を消さない。
+        if (editor.state.doc.textBetween(from, to, "", "") === generatedText) {
+          dispatchAsOneUndoStep(
+            editor,
+            editor.state.tr.delete(from, to),
+            acceptance,
+          );
+        } else {
+          editor.view.dispatch(acceptance);
+        }
       }
 
       // generatedRange が無い時は mark が付かないので孤児ログを生まないよう
