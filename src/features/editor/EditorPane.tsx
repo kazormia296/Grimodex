@@ -1289,15 +1289,7 @@ export function EditorPane({
       };
     }
   }, [verticalMode]);
-  const {
-    generate,
-    retry,
-    showProvidedText,
-    isInlineAiOwner,
-    acceptWithStaging,
-    rejectWithStaging,
-    isApplyingStagedProse,
-  } = useEditorPaneInlineAi({
+  const inlineAi = useEditorPaneInlineAi({
     editor,
     dbNativeEditor,
     nodeId,
@@ -1315,6 +1307,13 @@ export function EditorPane({
     reloadStagedProse,
     cancel,
   });
+  const {
+    generate,
+    retry,
+    showProvidedText,
+    acceptWithStaging,
+    rejectWithStaging,
+  } = inlineAi;
   useEffect(() => {
     if (hasExternalConflict) pause();
     else resume();
@@ -1838,10 +1837,11 @@ export function EditorPane({
           onAdoptAb={handleAdoptAb}
           onAccept={acceptWithStaging}
           onReject={rejectWithStaging}
-          inlineAiApplying={isApplyingStagedProse}
+          onDefer={inlineAi.deferWithStaging}
+          inlineAiApplying={inlineAi.isApplyingStagedProse}
           onRetry={retry}
           anchorRef={editorContainerRef}
-          isInlineAiOwner={isInlineAiOwner}
+          isInlineAiOwner={inlineAi.isInlineAiOwner}
           mentionPopup={mentionPopup}
           mentionIndex={mentionIndex}
           onMentionSelect={handleMentionSelect}
