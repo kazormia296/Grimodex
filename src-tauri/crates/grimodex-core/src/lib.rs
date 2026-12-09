@@ -56,6 +56,7 @@ pub mod nir1_local_wire;
 pub mod pm_text;
 pub mod policy;
 pub mod snapshots;
+pub mod summary_document;
 pub mod undo_journal;
 pub mod workspace_schema;
 pub mod write_clock;
