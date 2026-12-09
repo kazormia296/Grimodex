@@ -933,10 +933,11 @@ describe("useWorkspaceStore", () => {
       "revision changed",
       "token changed",
       "changed before invoke",
+      "status changed",
     ])("handles a panel-blocked Open with lifecycle %s", async (lifecycle) => {
       const path = "/workspace/current";
       const identity = { path, openRevision: 3 };
-      const unchanged = lifecycle === "unchanged";
+      const unchanged = ["unchanged", "revision changed"].includes(lifecycle);
       useWorkspaceStore.setState({
         view: "editor",
         activeWorkspacePath: path,
@@ -960,6 +961,10 @@ describe("useWorkspaceStore", () => {
           useWorkspaceStore.setState({
             workspaceLifecycleBindingToken: "new-token",
           });
+        } else if (lifecycle === "status changed") {
+          useWorkspaceStore.setState({
+            workspaceLifecycleStatus: "closed",
+          });
         }
         throw new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
       });
@@ -976,7 +981,9 @@ describe("useWorkspaceStore", () => {
           .openWorkspace("/workspace/next");
         if (lifecycle === "changed before invoke") {
           expect(mockInvoke).not.toHaveBeenCalled();
-          useWorkspaceStore.setState({ workspaceLifecycleRevision: 8 });
+          useWorkspaceStore.setState({
+            workspaceLifecycleBindingToken: "new-token",
+          });
         }
         await expect(opening).resolves.toBe("failed");
         expect(useWorkspaceStore.getState()).toMatchObject({

@@ -45,7 +45,10 @@ import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { AgentRunResolver } from "./agentRunRecorderPort.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import type { AgentWireResponse } from "./mastra/agentWire.js";
-import type { PanelWorkspaceFollow } from "./panelWorkspaceFollow.js";
+import {
+  createPanelWorkspaceFollow,
+  type PanelWorkspaceFollow,
+} from "./panelWorkspaceFollow.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<
@@ -6810,6 +6813,30 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
       expect(t.freshnessQuiesce).not.toHaveBeenCalled();
     },
   );
+
+  it("keeps Native untouched when the real panel follow cannot close a window", async () => {
+    const close = vi.fn(async () => false);
+    const t = await fixture({
+      panelWorkspace: createPanelWorkspaceFollow({
+        windows: {
+          panelLabelOf: () => null,
+          openLabels: () => ["panel-chat"],
+          close,
+          reopen: vi.fn(),
+        },
+        readLifecycle: async () => null,
+        readTrustedWorkspaces: async () => [],
+      }),
+    });
+
+    await expect(t.invoke()).resolves.toEqual({
+      ok: false,
+      error: expect.stringMatching(/^PANEL_WINDOWS_STILL_OPEN:/),
+    });
+    expect(close).toHaveBeenCalledExactlyOnceWith("panel-chat", 10_000);
+    expect(t.openWorkspace).not.toHaveBeenCalled();
+    expect(t.maintenanceQuiesce).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])(
     "leaves all recorder methods untouched with disabled recording (dormant ports: %s)",

@@ -215,8 +215,9 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     "revision changed",
     "token changed",
     "changed before invoke",
+    "status changed",
   ])("handles a panel-blocked Restore with lifecycle %s", async (lifecycle) => {
-    const unchanged = lifecycle === "unchanged";
+    const unchanged = ["unchanged", "revision changed"].includes(lifecycle);
     const error = new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
     restoreMock.mockImplementationOnce(async () => {
       if (lifecycle === "revision changed") {
@@ -225,6 +226,10 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
         useWorkspaceStore.setState({
           workspaceLifecycleBindingToken: "new-token",
         });
+      } else if (lifecycle === "status changed") {
+        useWorkspaceStore.setState({
+          workspaceLifecycleStatus: "recovery-required",
+        });
       }
       throw error;
     });
@@ -232,7 +237,9 @@ describe("restoreBackupWithWorkspaceAuthority", () => {
     const restoring = restoreBackupWithWorkspaceAuthority("backup.db");
     if (lifecycle === "changed before invoke") {
       expect(restoreMock).not.toHaveBeenCalled();
-      useWorkspaceStore.setState({ workspaceLifecycleRevision: 4 });
+      useWorkspaceStore.setState({
+        workspaceLifecycleBindingToken: "new-token",
+      });
     }
     await expect(restoring).rejects.toBe(error);
     expect(getCurrentWorkspaceIdentity()).toEqual(

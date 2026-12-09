@@ -205,6 +205,42 @@ describe("panel windows ride the main window's workspace (DR-JF-14)", () => {
     await expect(t.ask("/b")).resolves.toMatchObject({ ok: true });
   });
 
+  it("lets a panel reopened during a blocked switch wait and load the previous workspace", async () => {
+    const t = setup({ "panel-codex": true });
+    await t.switchTo("/a", "token-a");
+    t.open.add("panel-chat");
+    let giveUp: (closed: boolean) => void = () => {};
+    vi.mocked(t.windows.close).mockImplementation((label) => {
+      if (label === "panel-chat")
+        return new Promise<boolean>((resolve) => {
+          giveUp = resolve;
+        });
+      t.open.delete(label);
+      return Promise.resolve(true);
+    });
+    const pending = t.follow.beginMainSwitch();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // 閉じ終えた label で、利用者が別窓を開き直す。
+    t.open.add("panel-codex");
+    let answer: unknown;
+    const asking = t.ask("/a").then((value) => {
+      answer = value;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(answer).toBeUndefined();
+
+    giveUp(false);
+    const run = await pending;
+    expect(run).toHaveProperty("blocked", true);
+    await run.settle({
+      command: "open_workspace",
+      path: "/b",
+      envelope: { ok: false },
+    });
+    await asking;
+    expect(answer).toMatchObject({ ok: true });
+  });
+
   it("ignores a false close result for a panel already gone from the registry", async () => {
     const t = setup({ "panel-codex": false });
     vi.mocked(t.windows.close).mockImplementationOnce(async (label) => {

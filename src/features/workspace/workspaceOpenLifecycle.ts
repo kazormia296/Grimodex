@@ -57,6 +57,7 @@ import {
   beginExplicitWorkspaceHydration,
   cancelExplicitWorkspaceHydration,
   isExplicitWorkspaceHydrationCurrent,
+  isSameLifecycleBinding,
   noteExplicitWorkspaceHydration,
   resolveExplicitWorkspaceHydrationReadyProof,
 } from "./workspaceLifecycleProjection";
@@ -199,12 +200,8 @@ export function createWorkspaceOpenHandler(
               if (isPanelWindowsStillOpenError(error)) {
                 panelCloseBlocked = true;
                 // 静止の前に控えた束縛と、見えている lifecycle が同じ時だけ、境界の前とみなす。
-                nativeOpenRequested = [before, get()].some(
-                  (state) =>
-                    state.workspaceLifecycleRevision !==
-                      previous.workspaceLifecycleRevision ||
-                    state.workspaceLifecycleBindingToken !==
-                      previous.workspaceLifecycleBindingToken,
+                nativeOpenRequested = ![before, get()].every((state) =>
+                  isSameLifecycleBinding(previous, state),
                 );
               }
               throw error;

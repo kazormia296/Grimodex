@@ -224,6 +224,8 @@ export function createPanelWorkspaceFollow(options: {
           try {
             if (await windows.close(label, closeTimeoutMs)) {
               closedLabels.add(label);
+              // 旧い窓は閉じた。待ちの間に同じ label で開いた窓は、拒まずに切替の後まで待たせる。
+              closing.delete(label);
               return true;
             }
           } catch (error) {

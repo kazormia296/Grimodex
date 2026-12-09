@@ -10,7 +10,10 @@ import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelaps
 import { useWorkspaceStore } from "@/features/workspace/store";
 import type { WorkspaceRestoreOutcome } from "@/../electron/shared/workspaceRestoreOutcome";
 import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
-import { applyWorkspaceLifecycleUnchangedProof } from "@/features/workspace/workspaceLifecycleProjection";
+import {
+  applyWorkspaceLifecycleUnchangedProof,
+  isSameLifecycleBinding,
+} from "@/features/workspace/workspaceLifecycleProjection";
 import {
   getCurrentWorkspaceIdentity,
   setCurrentWorkspaceIdentity,
@@ -145,15 +148,11 @@ export async function restoreBackupWithWorkspaceAuthority(
     try {
       const before = useWorkspaceStore.getState();
       // 別窓が閉じず Main が Native の前に断った時は、結果が返らない。固定の code に加えて、
-      // lifecycle の控えが変わっていない時だけ、旧い束縛を戻す。
+      // 見ている束縛（token と状態）が変わっていない時だけ、旧い束縛を戻す。
       const outcome = await restoreBackup(fileName).catch((error: unknown) => {
         if (isPanelWindowsStillOpenError(error)) {
           restorePreviousBinding = [before, useWorkspaceStore.getState()].every(
-            (state) =>
-              state.workspaceLifecycleRevision ===
-                previousLifecycle.workspaceLifecycleRevision &&
-              state.workspaceLifecycleBindingToken ===
-                previousLifecycle.workspaceLifecycleBindingToken,
+            (state) => isSameLifecycleBinding(previousLifecycle, state),
           );
         }
         throw error;

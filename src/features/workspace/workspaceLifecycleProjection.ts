@@ -458,6 +458,25 @@ export function applyWorkspaceLifecycleProjectionForTest(
  * a Ready proof may arrive after Transition, or it may arrive before a stale
  * Transition event. The revision gate makes the latter event inert.
  */
+/**
+ * 同じ束縛かを、token と状態で見る。revision だけの更新は同じ束縛（上の `sameReadyBinding`
+ * と同じ扱い）。token が無い時は手掛かりが revision だけなので、revision も比べる。
+ * Native を呼ぶ前に断られた操作の後に、旧い束縛を続けてよいかの判定に使う。
+ */
+export function isSameLifecycleBinding(
+  left: WorkspaceState,
+  right: WorkspaceState,
+): boolean {
+  return (
+    left.workspaceLifecycleBindingToken ===
+      right.workspaceLifecycleBindingToken &&
+    left.workspaceLifecycleStatus === right.workspaceLifecycleStatus &&
+    left.workspaceLifecycleActivation === right.workspaceLifecycleActivation &&
+    (!!left.workspaceLifecycleBindingToken ||
+      left.workspaceLifecycleRevision === right.workspaceLifecycleRevision)
+  );
+}
+
 export function applyWorkspaceLifecycleUnchangedProof(
   get: WorkspaceGetter,
   set: WorkspaceSetter,
