@@ -347,7 +347,7 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
  *
  * - If forEntryId is given, only scenes that currently reference that entry
  *   (or all scenes) are rescanned with the updated pattern set.
- * - forEntryId が null なら全場面を走査する（設定の「作り直し」、Matrix、相互参照の集計）。
+ * - forEntryId が null なら全場面を走査する（設定の「再構築」、Matrix、相互参照の集計）。
  *
  * Concurrent calls with the same owner (workspace and project) are coalesced.
  * A call with a different owner stops the current run and starts after it. The
