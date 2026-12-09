@@ -952,6 +952,13 @@ fn relation_delete(
         params![relation_id, payload.project_id],
     )?;
     anyhow::ensure!(deleted == 1, "codex relation '{relation_id}' not found");
+    crate::structure_health::resolve_deleted_health_subjects_in_tx(
+        conn,
+        &payload.project_id,
+        "relation",
+        [relation_id.as_str()],
+        chrono::Utc::now().timestamp_millis(),
+    )?;
     Ok((relation_id, 0))
 }
 
