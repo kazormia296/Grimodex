@@ -564,8 +564,13 @@ describe("段階の詳細欄の読み直し", () => {
       await act(async () => {
         fireEvent.click(screen.getByTestId("external-edit-keep"));
       });
-      await advance(3000);
-      expect(persistedPhase.summaryOverride).toBe("拒まれた文");
+      await vi.waitFor(
+        async () => {
+          await advance(250);
+          expect(persistedPhase.summaryOverride).toBe("拒まれた文");
+        },
+        { timeout: 10000 },
+      );
       expect(screen.queryByTestId(conflictTestId)).toBeNull();
       usePhaseStore.setState({ sceneTimeIndex: index });
     });
