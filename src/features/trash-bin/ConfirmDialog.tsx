@@ -60,7 +60,10 @@ export function useConfirmDialog(): UseConfirmDialogResult {
 
   const dialog = state ? (
     <Dialog open onOpenChange={(open) => !open && handleClose(false)}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent
+        className="sm:max-w-md"
+        data-blocking-confirm="data-delete"
+      >
         <DialogHeader>
           <DialogTitle>{state.title}</DialogTitle>
           <DialogDescription>{state.description}</DialogDescription>
