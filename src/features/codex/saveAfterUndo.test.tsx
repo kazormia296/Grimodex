@@ -1251,3 +1251,101 @@ it("an unversioned rename updates a clean title already being displayed", async 
   expect(row()).toMatchObject({ name: listName, version: 1 });
   expect(log).toHaveLength(1);
 });
+
+async function reopenDetail(name: string) {
+  await act(async () => {
+    useCodexStore.getState().setSelectedEntry(null);
+  });
+  expect(screen.queryByTestId("codex-detail-content")).toBeNull();
+  await click(screen.getByTestId("codex-entry-entry-1"));
+  await waitFor(() => expect(nameInput()).toHaveValue(name));
+}
+
+it("keeps the adopted alias when another alias is queued behind a detail type write", async () => {
+  candidateEnabled = true;
+  await open("central");
+
+  const typeReply = deferred<void>();
+  holdReply = typeReply.promise;
+  await changeDetailType("location");
+  expect(log).toMatchObject([
+    { base: 0, ok: true, sent: { type: "location" } },
+  ]);
+  await addAlias("queued alias");
+  expect(log).toHaveLength(1);
+
+  const candidateReply = deferred<void>();
+  holdReply = candidateReply.promise;
+  await outsideWrites.aliases();
+  expect(row()).toMatchObject({ aliases: outsideValues.aliases, version: 2 });
+
+  await act(async () => {
+    // The detail type receipt completes first. The candidate receipt then
+    // reaches the detail before its queued alias patch can start.
+    typeReply.resolve();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    candidateReply.resolve();
+  });
+
+  expect(row()).toMatchObject({ aliases: outsideValues.aliases, version: 2 });
+  expect(log.at(-1)).toMatchObject({
+    base: 1,
+    ok: false,
+    sent: { aliases: '["original alias","queued alias"]' },
+  });
+  expect(
+    screen.getByRole("button", { name: "Remove queued alias" }),
+  ).toBeVisible();
+  expect(toasts()).toContain(t("codex.store.editConflict"));
+  const count = log.length;
+  await edit("central", "central body after the candidate write");
+  await flush();
+  expect(log.slice(count)).toMatchObject([{ base: 2, ok: true }]);
+  expect(stored("content")).toBe("central body after the candidate write");
+
+  await reopenDetail(entry.name);
+  expect(screen.getByRole("button", { name: "Remove Rinny" })).toBeVisible();
+  await addAlias("queued alias");
+  expect(row()).toMatchObject({
+    aliases: '["original alias","Rinny","queued alias"]',
+    version: 4,
+  });
+});
+
+it("keeps a list rename when Escape restores the focused detail name", async () => {
+  await open("central");
+  const renameReply = deferred<void>();
+  holdReply = renameReply.promise;
+  await outsideWrites.name();
+  expect(row()).toMatchObject({ name: listName, version: 1 });
+  const input = nameInput();
+  act(() => input.focus());
+  expect(input).toHaveFocus();
+  await act(async () => renameReply.resolve());
+  expect(input).toHaveFocus();
+
+  await act(async () => {
+    fireEvent.keyDown(input, { key: "Escape" });
+  });
+  await act(async () => {
+    input.focus();
+    input.blur();
+  });
+  expect(row()).toMatchObject({ name: listName, version: 1 });
+  expect(log.at(-1)).toMatchObject({
+    base: 0,
+    ok: false,
+    sent: { name: entry.name },
+  });
+  expect(input).toHaveValue(entry.name);
+  expect(toasts()).toContain(t("codex.store.editConflict"));
+
+  const count = log.length;
+  await edit("central", "central body after the list rename");
+  await flush();
+  expect(log.slice(count)).toMatchObject([{ base: 1, ok: true }]);
+
+  await reopenDetail(listName);
+  await changeDetailName("Name after reopening");
+  expect(row()).toMatchObject({ name: "Name after reopening", version: 3 });
+});

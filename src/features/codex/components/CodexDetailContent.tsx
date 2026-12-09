@@ -485,6 +485,15 @@ export function CodexDetailContent({
         binding.phaseId === null &&
         comparedVersion === loadedVersionRef.current
       ) {
+        if (
+          bodylessFrom !== undefined &&
+          (queuedWritesRef.current > 0 ||
+            detailRef.current?.querySelector(
+              '[data-testid="codex-detail-name"]:focus',
+            ))
+        ) {
+          return;
+        }
         loadedVersionRef.current = binding.loadedVersion;
         if (bodylessFrom === undefined) return;
         const { selectedEntry, entries } = useCodexStore.getState();
