@@ -3,6 +3,10 @@ import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import type { Editor } from "@tiptap/core";
 import { isEditorLockedByInlineAiPeer } from "./inlineAiPeerGuard";
 import { useInlineAiStore } from "./inlineAiStore";
+import {
+  captureStagedPreviewTransaction,
+  getStagedProsePreview,
+} from "./stagedProsePreview";
 
 export const inlineAiDiffKey = new PluginKey<DecorationSet>("inlineAiDiff");
 
@@ -37,6 +41,7 @@ export function createInlineAIDiffPlugin(ownerEditor?: Editor): Plugin {
         return DecorationSet.empty;
       },
       apply(tr, _oldDecos, _oldState, newState) {
+        captureStagedPreviewTransaction(tr);
         const aiState = useInlineAiStore.getState();
 
         if (
@@ -54,7 +59,7 @@ export function createInlineAIDiffPlugin(ownerEditor?: Editor): Plugin {
 
         // Recalculate on forced update or doc change
         const isForced = tr.getMeta("inlineAiDiffUpdate") === true;
-        if (!tr.docChanged && !isForced) {
+        if (!isForced && !tr.docChanged) {
           return _oldDecos.map(tr.mapping, newState.doc);
         }
 
@@ -100,6 +105,8 @@ export function createInlineAIDiffPlugin(ownerEditor?: Editor): Plugin {
      * - `addToHistory:false`（**真にプログラマティックな chunk streaming**: AI / Beat
      *   の逐次挿入。これを止めると Beat 生成が無音で落ちる回帰になる）。
      *
+     * staged preview の持ち主は本文を凍結し、位置を変えない伏線の版更新だけを通す。
+     *
      * 握りつぶすもの: ユーザーのタイプ入力・ペースト・Fix 系 insertContentAt は
      * addToHistory が立つ通常 tr。Fix 系はさらに各ハンドラの guardInlineAiPending()
      * で先に弾く。
@@ -138,6 +145,12 @@ export function createInlineAIDiffPlugin(ownerEditor?: Editor): Plugin {
           tr.getMeta("preventUpdate") === true ||
           tr.getMeta("foreshadowVersionRefresh") === true
         );
+      }
+      if (
+        ownerEditor &&
+        getStagedProsePreview(ownerEditor, aiState.sessionId)
+      ) {
+        return tr.getMeta("foreshadowVersionRefresh") === true;
       }
       if (tr.getMeta("inlineAiInsert") === true) return true;
       if (tr.getMeta("addToHistory") === false) return true;
