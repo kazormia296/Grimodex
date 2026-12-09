@@ -386,8 +386,44 @@ describe("reopening a saved approval", () => {
     },
   );
 
+  it.each([false, true])(
+    "invalidates a changed target without opening a card (port failure: %s)",
+    async (portFails) => {
+      const f = await savedApproval({
+        target: { ...defaultTarget, basis: null },
+      });
+      if (portFails)
+        f.invalidate.mockRejectedValueOnce(new Error("test failure"));
+      await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+        kind: portFails ? "unavailable" : "superseded",
+      });
+      expect(f.invalidate).toHaveBeenCalledExactlyOnceWith({
+        runId: f.input.run.runId,
+        expectedVersion: f.runVersion,
+        interactionId: query.interactionId,
+        interactionVersion: f.input.interaction.version,
+        outcome: "superseded",
+      });
+      expect(f.port.readInteraction(query.interactionId)?.status).toBe(
+        portFails ? "pending" : "superseded",
+      );
+      if (portFails) expect(f.update).not.toHaveBeenCalled();
+      else
+        expect(f.update).toHaveBeenCalledExactlyOnceWith(
+          f.input.run.runId,
+          {
+            executionId: f.input.ledgerEntry.executionId,
+            toolCallId: f.input.ledgerEntry.toolCallId,
+          },
+          { executionState: "failed" },
+        );
+      expect(f.dependencies.buildCard).not.toHaveBeenCalled();
+      expect(f.dependencies.onPending).not.toHaveBeenCalled();
+      expect(f.timers).toEqual([]);
+    },
+  );
+
   it.each([
-    ["basis differs", { ...defaultTarget, basis: null }, "superseded"],
     ["target is missing", null, "unavailable"],
     [
       "target read throws",

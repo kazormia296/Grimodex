@@ -28,7 +28,7 @@ type ExpectedResults = readonly [
   ApprovalLedgerAction,
 ];
 
-// DR-A3R-23 と第5節。結果は「なし／成功／失敗」の順。
+// DR-A3R-23、DR-A3R-27 と第5節。結果は「なし／成功／失敗」の順。
 const writeTable: Partial<
   Record<WriteRow, ApprovalLedgerAction | ExpectedResults>
 > = {
@@ -89,10 +89,34 @@ const writeTable: Partial<
   "rejected/awaiting_approval/pending": "fixed_rejected",
   "rejected/issued/pending": "fixed_rejected",
   "rejected/consumed/pending": "fixed_rejected",
+  "rejected/not_issued/failed": [
+    "fixed_rejected",
+    "stop_and_show",
+    "fixed_rejected",
+  ],
+  "rejected/awaiting_approval/failed": [
+    "fixed_rejected",
+    "stop_and_show",
+    "fixed_rejected",
+  ],
+  "rejected/issued/failed": "stop_and_show",
+  "rejected/consumed/failed": "stop_and_show",
   "superseded/not_issued/pending": "fixed_superseded",
   "superseded/awaiting_approval/pending": "fixed_superseded",
   "superseded/issued/pending": "fixed_superseded",
   "superseded/consumed/pending": "fixed_superseded",
+  "superseded/not_issued/failed": [
+    "fixed_superseded",
+    "stop_and_show",
+    "fixed_superseded",
+  ],
+  "superseded/awaiting_approval/failed": [
+    "fixed_superseded",
+    "stop_and_show",
+    "fixed_superseded",
+  ],
+  "superseded/issued/failed": "stop_and_show",
+  "superseded/consumed/failed": "stop_and_show",
   "expired/not_issued/pending": "fixed_expired",
   "expired/awaiting_approval/pending": "fixed_expired",
   "expired/issued/pending": "fixed_expired",

@@ -249,7 +249,7 @@ impl<'a> SubjectKey<'a> {
     }
 }
 
-fn require_transaction(conn: &Connection) -> Result<()> {
+pub(crate) fn require_transaction(conn: &Connection) -> Result<()> {
     if conn.is_autocommit() {
         return Err(HealthStorageError::TransactionRequired);
     }
@@ -372,6 +372,47 @@ pub fn resolve_health_finding_in_tx(
         now_ms,
         update_finding,
     )
+}
+
+pub(crate) fn resolve_deleted_health_subjects_in_tx<'a>(
+    conn: &Connection,
+    project_id: &str,
+    subject_kind: &str,
+    subject_ids: impl IntoIterator<Item = &'a str>,
+    now_ms: i64,
+) -> Result<()> {
+    require_transaction(conn)?;
+    let other_kind = match subject_kind {
+        "entry" => "entry-surface",
+        "entry-surface" | "relation" => subject_kind,
+        _ => return Ok(()),
+    };
+    let mut ids: Vec<_> = subject_ids.into_iter().collect();
+    ids.sort_unstable();
+    ids.dedup();
+
+    const SUBJECT_ID_CHUNK_SIZE: usize = 400;
+    for chunk in ids.chunks(SUBJECT_ID_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT finding_id FROM narrative_structure_health_findings
+              WHERE project_id = ? AND state = 'active' AND subject_kind IN (?, ?)
+                AND subject_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let values = [project_id, subject_kind, other_kind]
+            .into_iter()
+            .chain(chunk.iter().copied());
+        let finding_ids = stmt
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                row.get::<_, FindingId>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for finding_id in finding_ids {
+            resolve_health_finding_in_tx(conn, project_id, &finding_id, now_ms)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_health_change(

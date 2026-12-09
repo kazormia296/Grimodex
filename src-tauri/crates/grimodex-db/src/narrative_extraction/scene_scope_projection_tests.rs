@@ -762,7 +762,10 @@ fn x13_pov_only_character_delete_invalidates_only_the_anchor() -> Result<()> {
     let before = generation(&db, "a3-source")?;
     let other_before = generation(&db, "a3-future")?;
     let events = db.with_conn(|conn| {
-        super::codex_snapshots::undo_created_codex_entry(conn, PROJECT, "x13-pov", 1)
+        let tx = conn.unchecked_transaction()?;
+        let events = super::codex_snapshots::undo_created_codex_entry(&tx, PROJECT, "x13-pov", 1)?;
+        tx.commit()?;
+        Ok(events)
     })?;
     assert_eq!(events.len(), 2);
     assert_eq!(generation(&db, "a3-source")?.version, before.version + 1);
