@@ -207,6 +207,7 @@ mod phase_undo;
 mod plot_thread_operations;
 mod plot_thread_undo;
 mod project_scope_authority;
+pub(crate) use project_scope_authority::related_past_scene_ids;
 #[cfg(feature = "native-current-human-capture")]
 pub(crate) use project_scope_authority::PROJECT_SCOPE_AUTHORITY_SNAPSHOT;
 mod publish_runtime;

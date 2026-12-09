@@ -1,4 +1,5 @@
 import i18next from "@/lib/i18n";
+import { IPC_TIMEOUT_MS } from "@/../electron/shared/ipcCallerTimeouts";
 import {
   awaitPendingEditorWrites,
   hasUnresolvedEditorChanges,
@@ -244,4 +245,127 @@ export async function flushStrictQuiescence(
   } finally {
     deactivateTransition?.();
   }
+}
+
+/**
+ * 閉じる前に流す scoped-mutations の口。打った内容や設定を書くものだけを挙げる。
+ * 処理を取り消す口（索引・会話の準備）と、作品の読み込みの終わりを待ち得る走査
+ * （本文の言及）は、ここでは呼ばない。
+ */
+const SCOPED_WRITERS_DRAINED_BEFORE_SEAL: ReadonlySet<string> = new Set([
+  "project-metadata-writes",
+  "map-project-db-writes",
+  "inline-synopsis-saves",
+  "settings",
+  "global-history-replays",
+  "trash-bin-pending-captures",
+]);
+
+const flushesBeforeReadSeal: readonly (() => Promise<void>)[] = [
+  defaultDependencies.flushAutoSaves,
+  defaultDependencies.flushParticipants,
+  defaultDependencies.flushExternalWriteBacks,
+  defaultDependencies.awaitEditorWrites,
+  () =>
+    flushQuiescenceProviderStage(
+      "scoped-mutations",
+      { preexistingDraft: true },
+      SCOPED_WRITERS_DRAINED_BEFORE_SEAL,
+    ),
+];
+
+/**
+ * 作品のスナップショット復元の前の流し。切替と違い、後で判定する場所が無いので、
+ * 1 つでも失敗したら投げる（ほかの口は流しきる）。待ちの上限は呼び出し側が持つ。
+ */
+export async function flushWritersBeforeRestore(
+  shouldStop?: () => boolean,
+): Promise<void> {
+  const failures: unknown[] = [];
+  for (const flush of flushesBeforeReadSeal) {
+    if (shouldStop?.()) return;
+    await flush().catch((error: unknown) => failures.push(error));
+  }
+  if (failures.length > 0) throw failures[0];
+}
+
+let drainingBeforeReadSeal: Promise<void> | null = null;
+let drainStoppers: Array<() => boolean> = [];
+
+/** 切替を、枠を取らずに止める時の失敗。 */
+export function switchRefusedError(
+  stage: QuiescenceStage = "autosave",
+  cause: unknown = new Error(i18next.t("autoSave.unresolvedChanges")),
+): StrictQuiescenceError {
+  return new StrictQuiescenceError([
+    { stage, error: cause, originalError: cause },
+  ]);
+}
+
+/**
+ * 作品や作業場の切替は、IPC の読み取りを閉じてから残りの保存を確かめる。書く前に
+ * 読む保存（断片・資料の本文、作品の設定など）は、そこでは拒まれる。そのため、
+ * 閉じる前にここで流す。
+ *
+ * 予約も読み取りも開いたままなので、流している間の入力は通常どおり予約される。
+ * 下書きが残る保存の失敗は、閉じた後の strict quiescence が判定する。1 回きりの
+ * 書込みの失敗は後で判定できないので、ここで切替を止める。上限までに終わらない
+ * 時も、枠を取らずに止める。
+ */
+export function drainWritersBeforeReadSeal(
+  shouldStop: () => boolean,
+  flushes: readonly (() => Promise<void>)[] = flushesBeforeReadSeal,
+): Promise<void> {
+  // 重なった要求は同じ流しを待ち、呼んだ順に先へ進む。途中でやめるのは、待っている
+  // 全員がやめる時だけ（1 つの要求の都合で、ほかの要求の保存を残さない）。
+  if (drainingBeforeReadSeal) {
+    drainStoppers.push(shouldStop);
+    return drainingBeforeReadSeal;
+  }
+  drainStoppers = [shouldStop];
+  drainingBeforeReadSeal = drainWithin(
+    () => drainStoppers.every((stop) => stop()),
+    flushes,
+  ).finally(() => {
+    drainingBeforeReadSeal = null;
+  });
+  return drainingBeforeReadSeal;
+}
+
+async function drainWithin(
+  shouldStop: () => boolean,
+  flushes: readonly (() => Promise<void>)[],
+): Promise<void> {
+  let expired = false;
+  let lostWrite: { error: unknown } | null = null;
+  const drain = async (): Promise<void> => {
+    let failed = false;
+    // 2 巡目は、1 巡目の途中で打たれた分。失敗がある時は、同じ保存を繰り返さない。
+    for (let round = 0; round < 2 && !failed; round += 1) {
+      for (const flush of flushes) {
+        if (expired || shouldStop()) return;
+        await flush().catch((error: unknown) => {
+          failed = true;
+          if (flush === defaultDependencies.awaitEditorWrites) {
+            lostWrite = { error };
+          }
+        });
+      }
+    }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve();
+    }, IPC_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([drain(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (expired) throw switchRefusedError();
+  const lost = lostWrite as { error: unknown } | null;
+  if (lost) throw switchRefusedError("editor-writes", lost.error);
 }

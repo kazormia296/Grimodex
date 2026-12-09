@@ -5,14 +5,21 @@ import type {
   AgentRunCheckpointCut,
 } from "../shared/agentRunCheckpointWire.js";
 import { parseAgentRunCheckpointRequest } from "../shared/agentRunCheckpointWire.js";
-import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
+import {
+  AGENT_RUN_RESUME_ACK_DEADLINE_MS,
+  AGENT_RUN_RESUME_ACK_REPLY_MS,
+  deriveCheckpointByteCap,
+} from "../shared/agentRunLimits.js";
 import loopCheckpoint from "../shared/__fixtures__/agentLoopCheckpoint.json" with { type: "json" };
+import { deferred } from "../test-fixtures/deferred.js";
 import * as checkpointModule from "./agentRunCheckpoint.js";
 import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunLedgerEntry,
   AgentRunState,
+  OpenResumeApproval,
+  ResumeApproval,
 } from "./agentRunRecorderPort.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
@@ -105,6 +112,7 @@ function fixture(
   readTurnPersistence?: Parameters<
     typeof createAgentRunRecorder
   >[0]["readTurnPersistence"],
+  approvalRuns?: Parameters<typeof createAgentRunRecorder>[0]["approvalRuns"],
 ) {
   let enabled = true;
   const rows = new Map<string, RunRow>();
@@ -274,6 +282,7 @@ function fixture(
     toolInputDigest,
     newRunId: () => `run-${++count}`,
     readTurnPersistence,
+    approvalRuns,
     logger: { warn },
   });
   async function recordedRun(
@@ -302,6 +311,378 @@ function fixture(
 function switchResponse(id: string) {
   return { ...response, operationId: id, chatSessionId: id, executionId: id };
 }
+
+describe("再開 ACK の executionId 登録", () => {
+  const pendingApproval = {
+    interaction: {
+      interactionId: approval.interactionId,
+      executionId: approval.executionId,
+      version: 2,
+      toolCallId: approval.toolCallId,
+      toolName: approval.toolName,
+      argsDigest: approval.argsDigest,
+      targetBasis: approval.targetBasis,
+    },
+    ledgerEntry: {
+      executionId: approval.executionId,
+      toolCallId: approval.toolCallId,
+      name: approval.toolName,
+      canonicalArgs: {},
+      argsDigest: approval.argsDigest,
+      chatMessageId: response.chatMessageId,
+      mainOwnedProvenanceId: "",
+      model: response.model,
+      capabilityState: "awaiting_approval",
+      executionState: "pending",
+    },
+  } satisfies ResumeApproval;
+
+  function resumeFixture() {
+    const approvalRuns = {
+      close: vi.fn(),
+      closeSender: vi.fn(),
+      closeAll: vi.fn(),
+    };
+    const f = fixture(undefined, approvalRuns);
+    onTestFinished(() => f.recorder.forgetAll());
+    const initial =
+      checkpointModule.buildInitialAgentRunCheckpoint(checkpointTurn);
+    if (!initial) throw new Error("expected checkpoint");
+    const { checkpoint } = initial;
+    function adopt(
+      runId: string,
+      operationId: string,
+      claimAt = performance.now(),
+      options: { status?: "waiting_approval"; approval?: ResumeApproval } = {},
+    ) {
+      const expectedVersion = f.rows.get(runId)?.version ?? 1;
+      const key = { ...turn, operationId, chatSessionId: runId };
+      f.rows.set(runId, {
+        ...key,
+        runId,
+        ownedByCaller: true,
+        version: expectedVersion + 1,
+        status: options.status ?? "running",
+      });
+      f.recorder.openInterruptedRun().adoptResume(
+        {
+          ...key,
+          runId,
+          expectedVersion,
+          requestId: operationId,
+          ...options,
+        },
+        "fingerprint",
+        { value: checkpoint, step: 2 },
+        claimAt,
+        turn,
+        undefined,
+        response.executionId,
+      );
+      return { senderId: key.senderId, operationId, projectId: key.projectId };
+    }
+    return {
+      backend: f.backend,
+      recorder: f.recorder,
+      rows: f.rows,
+      approvalRuns,
+      adopt,
+      resolve: () => f.recorder.resolveRun(resolveInput),
+    };
+  }
+
+  it("waiting_approval の ACK は印を保存し、timer を解除する", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const f = resumeFixture();
+    const runId = "waiting-run";
+    const key = f.adopt(runId, "resume", undefined, {
+      status: "waiting_approval",
+    });
+    const openApproval = vi.fn<OpenResumeApproval>().mockResolvedValue({
+      kind: "opened",
+    });
+
+    await expect(
+      f.recorder.acknowledgeResume(key, true, openApproval),
+    ).resolves.toBe(true);
+    expect(f.backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
+    expect(openApproval).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(AGENT_RUN_RESUME_ACK_DEADLINE_MS);
+    expect(f.backend.agentRunInterrupt).not.toHaveBeenCalled();
+    expect(f.rows.get(runId)?.status).toBe("waiting_approval");
+  });
+
+  it("waiting_approval の ACK が届かなければ実状態を使って中断する", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const f = resumeFixture();
+    const runId = "waiting-run";
+    f.adopt(runId, "resume", undefined, { status: "waiting_approval" });
+
+    await vi.advanceTimersByTimeAsync(AGENT_RUN_RESUME_ACK_DEADLINE_MS);
+    expect(f.backend.agentRunInterrupt).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ runId, expectedStatus: "waiting_approval" }),
+    );
+    expect(f.rows.get(runId)?.status).toBe("interrupted");
+  });
+
+  it("二重 ACK は列の外の段 8 と、その後の印の保存を共有する", async () => {
+    const f = resumeFixture();
+    const runId = "waiting-run";
+    const key = f.adopt(runId, "resume", undefined, {
+      status: "waiting_approval",
+      approval: pendingApproval,
+    });
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    onTestFinished(() => release.resolve());
+    const order: string[] = [];
+    const openApproval = vi.fn<OpenResumeApproval>(async () => {
+      const handle = f.resolve();
+      if (handle.kind !== "recorded") throw new Error("expected recorded Run");
+      await handle.transact(async (version) => ({
+        runId,
+        version,
+        status: "waiting_approval",
+      }));
+      order.push("open");
+      entered.resolve();
+      await release.promise;
+      return { kind: "opened" };
+    });
+    f.backend.agentRunWriteCheckpoint.mockImplementationOnce(async () => {
+      order.push("checkpoint");
+      return "null";
+    });
+
+    const first = f.recorder.acknowledgeResume(key, true, openApproval);
+    await Promise.race([entered.promise, first]);
+    expect(order).toEqual(["open"]);
+    const replay = f.recorder.acknowledgeResume(key, true, openApproval);
+    release.resolve();
+
+    await expect(Promise.all([first, replay])).resolves.toEqual([true, true]);
+    await expect(
+      f.recorder.acknowledgeResume(key, true, openApproval),
+    ).resolves.toBe(true);
+    expect(openApproval).toHaveBeenCalledExactlyOnceWith({
+      runId,
+      ...pendingApproval,
+    });
+    expect(order).toEqual(["open", "checkpoint"]);
+    expect(f.approvalRuns.close).not.toHaveBeenCalled();
+  });
+
+  it.each(["unavailable", "superseded", "例外", "配線なし"] as const)(
+    "段 8 が %s なら印を書かず、Interaction を残して中断する",
+    async (scenario) => {
+      const f = resumeFixture();
+      const runId = "waiting-run";
+      const key = f.adopt(runId, "resume", undefined, {
+        status: "waiting_approval",
+        approval: pendingApproval,
+      });
+      const openApproval =
+        scenario === "配線なし"
+          ? undefined
+          : vi.fn<OpenResumeApproval>(async () => {
+              if (scenario === "例外") throw new Error("open failed");
+              return { kind: scenario };
+            });
+
+      await expect(
+        f.recorder.acknowledgeResume(key, true, openApproval),
+      ).resolves.toBe(false);
+      expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+      expect(f.backend.agentRunInvalidateApproval).not.toHaveBeenCalled();
+      expect(f.approvalRuns.close).not.toHaveBeenCalled();
+      expect(f.rows.get(runId)?.status).toBe("interrupted");
+      expect(f.resolve()).toEqual({ kind: "unrecorded" });
+      const next = f.adopt("another-run", "next");
+      await expect(f.recorder.acknowledgeResume(next, true)).resolves.toBe(
+        true,
+      );
+      expect(f.resolve()).toMatchObject({
+        kind: "recorded",
+        runId: "another-run",
+      });
+    },
+  );
+
+  it.each(["印の保存に失敗", "返事の期限切れ", "通知の列で待って期限切れ"])(
+    "段 8 が opened を返した後に %s なら待ちを閉じて中断する",
+    async (scenario) => {
+      const f = resumeFixture();
+      const runId = "waiting-run";
+      const key = f.adopt(runId, "resume", undefined, {
+        status: "waiting_approval",
+        approval: pendingApproval,
+      });
+      const beganAt = performance.now();
+      const now = vi.spyOn(performance, "now").mockReturnValue(beganAt);
+      onTestFinished(() => {
+        now.mockRestore();
+      });
+      const expired = scenario !== "印の保存に失敗";
+      const routeDeadlineAt =
+        scenario === "通知の列で待って期限切れ" ? beganAt + 100 : undefined;
+      const openApproval = vi.fn<OpenResumeApproval>(async () => {
+        const replyBy =
+          routeDeadlineAt ?? beganAt + AGENT_RUN_RESUME_ACK_REPLY_MS;
+        if (expired) now.mockReturnValue(replyBy + 1);
+        return { kind: "opened" };
+      });
+      f.backend.agentRunWriteCheckpoint.mockRejectedValueOnce(
+        new Error("checkpoint failed"),
+      );
+
+      await expect(
+        f.recorder.acknowledgeResume(
+          { ...key, routeDeadlineAt },
+          true,
+          openApproval,
+        ),
+      ).resolves.toBe(false);
+      expect(f.backend.agentRunWriteCheckpoint).toHaveBeenCalledTimes(
+        expired ? 0 : 1,
+      );
+      expect(f.approvalRuns.close).toHaveBeenCalledExactlyOnceWith(
+        key,
+        "interrupted",
+      );
+      expect(f.approvalRuns.close.mock.invocationCallOrder[0]).toBeLessThan(
+        f.backend.agentRunInterrupt.mock.invocationCallOrder[0],
+      );
+      expect(f.backend.agentRunInvalidateApproval).not.toHaveBeenCalled();
+      expect(f.rows.get(runId)?.status).toBe("interrupted");
+      expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    },
+  );
+
+  it("初回 ACK で登録し、再 ACK では同じ登録を使う", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const f = resumeFixture();
+    const key = f.adopt("resumed-run", "resume");
+    const openApproval = vi.fn<OpenResumeApproval>();
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    expect(await f.recorder.acknowledgeResume(key, true, openApproval)).toBe(
+      true,
+    );
+    expect(openApproval).not.toHaveBeenCalled();
+    const handle = f.resolve();
+    expect(handle).toMatchObject({ kind: "recorded", runId: "resumed-run" });
+    if (handle.kind !== "recorded") throw new Error("expected recorded Run");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await f.recorder.acknowledgeResume(key, true)).toBe(true);
+    expect(handle.isCurrent()).toBe(true);
+    expect(f.resolve()).toMatchObject({
+      kind: "recorded",
+      runId: "resumed-run",
+    });
+  });
+
+  it("同じ回が予約した executionId は ACK 成功時に recorded になる", async () => {
+    const f = resumeFixture();
+    const runId = "resumed-run";
+    const key = f.adopt(runId, "resume");
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    onTestFinished(() => release.resolve());
+    f.backend.agentRunAppendToolCalls.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      return "null";
+    });
+    const append = f.recorder.appendToolCalls(runId, [
+      {
+        executionId: response.executionId,
+        toolCallId: approval.toolCallId,
+        name: approval.toolName,
+        argsDigest: approval.argsDigest,
+        canonicalArgs: {},
+        chatMessageId: response.chatMessageId,
+        mainOwnedProvenanceId: "",
+        model: response.model,
+        capabilityState: "not_issued",
+        executionState: "pending",
+      },
+    ]);
+    await entered.promise;
+    const ack = f.recorder.acknowledgeResume(key, true);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
+    release.resolve();
+    await append;
+    await expect(ack).resolves.toBe(true);
+    expect(f.resolve()).toMatchObject({ kind: "recorded", runId });
+  });
+
+  it.each(["provider 制限", "期限切れ"])(
+    "%s の ACK では登録しない",
+    async (reason) => {
+      const f = resumeFixture();
+      const expired = reason === "期限切れ";
+      const key = f.adopt(
+        "denied-run",
+        "denied",
+        expired ? performance.now() - 16_000 : undefined,
+      );
+      expect(await f.recorder.acknowledgeResume(key, expired)).toBe(false);
+      expect(f.resolve()).toEqual({ kind: "unrecorded" });
+
+      const allowed = f.adopt("allowed-run", "allowed");
+      expect(await f.recorder.acknowledgeResume(allowed, true)).toBe(true);
+      expect(f.resolve()).toMatchObject({
+        kind: "recorded",
+        runId: "allowed-run",
+      });
+    },
+  );
+
+  it("別の回と executionId が衝突したら、以後の ACK でも unrecorded のまま", async () => {
+    const f = resumeFixture();
+    const first = f.adopt("first-run", "first");
+    expect(await f.recorder.acknowledgeResume(first, true)).toBe(true);
+    expect(f.resolve()).toMatchObject({ kind: "recorded", runId: "first-run" });
+    const second = f.adopt("second-run", "second");
+    expect(await f.recorder.acknowledgeResume(second, true)).toBe(true);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    const third = f.adopt("third-run", "third");
+    expect(await f.recorder.acknowledgeResume(third, true)).toBe(true);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+  });
+
+  it("中断で解決できなくなり、再 claim で古い登録を外す", async () => {
+    const f = resumeFixture();
+    const first = f.adopt("resumed-run", "first");
+    expect(await f.recorder.acknowledgeResume(first, true)).toBe(true);
+    const handle = f.resolve();
+    if (handle.kind !== "recorded") throw new Error("expected recorded Run");
+    expect(handle.isCurrent()).toBe(true);
+
+    await expect(
+      f.recorder.interruptSender(turn.senderId, "renderer_lost"),
+    ).resolves.toEqual([]);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    const next = f.adopt("resumed-run", "next");
+    expect(handle.isCurrent()).toBe(false);
+    expect(f.resolve()).toEqual({ kind: "unrecorded" });
+    expect(await f.recorder.acknowledgeResume(next, true)).toBe(true);
+    expect(f.resolve()).toMatchObject({
+      kind: "recorded",
+      runId: "resumed-run",
+    });
+    expect(handle.isCurrent()).toBe(false);
+  });
+});
 
 describe("応答直後のチェックポイント", () => {
   const text = { type: "text", content: "本文の固有マーカー b933d4" };
@@ -825,6 +1206,7 @@ describe("途中経過のチェックポイント", () => {
       expect(await resumed.recorder.acknowledgeResume(resumedTurn, true)).toBe(
         true,
       );
+      resumed.backend.agentRunWriteCheckpoint.mockClear();
 
       const batches: (checkpointModule.AgentRunCheckpointBatch | undefined)[] =
         [];
@@ -846,9 +1228,10 @@ describe("途中経過のチェックポイント", () => {
       expect(batches[1]).toStrictEqual(batches[0]);
       expect(
         resumed.backend.agentRunWriteCheckpoint,
-      ).toHaveBeenCalledExactlyOnceWith(
-        live.backend.agentRunWriteCheckpoint.mock.lastCall![0],
-      );
+      ).toHaveBeenCalledExactlyOnceWith({
+        ...(live.backend.agentRunWriteCheckpoint.mock.lastCall![0] as object),
+        step: step + 2,
+      });
       expect(
         await resumed.recorder.recordCheckpointCut(resumedTurn, answer),
       ).toBe("recorded");
@@ -1931,6 +2314,59 @@ describe("AgentRun recorder", () => {
         [expect.objectContaining({ runId: "leftover" })],
       ]);
       expect(backend.agentRunRecoverFinalizing).not.toHaveBeenCalled();
+    });
+
+    it("skips a resuming Run through claim cleanup and recovers it afterward", async () => {
+      const setup = fixture();
+      const { backend, recorder, rows } = setup;
+      const run = owned("resuming");
+      const other = owned("leftover");
+      listOwned(setup, run, other);
+      const port = recorder.openInterruptedRun();
+      const cleaning = defer();
+      const releaseCleanup = defer();
+      backend.agentRunGetStatus.mockImplementationOnce(async () => {
+        cleaning.release();
+        await releaseCleanup.promise;
+        return JSON.stringify(rows.get(run.runId));
+      });
+      const work = port.enqueueResume(run.runId, async () => {
+        try {
+          throw new Error("resume failed");
+        } finally {
+          // A newer version leaves the Run for recovery to interrupt.
+          await port.interruptClaim(
+            {
+              runId: run.runId,
+              projectId: run.projectId,
+              chatSessionId: run.chatSessionId,
+              operationId: run.turnId,
+              requestId: "resume-request",
+              expectedVersion: run.version - 2,
+              senderId: turn.senderId,
+            },
+            () => true,
+          );
+        }
+      });
+      const rejected = expect(work).rejects.toThrow("resume failed");
+      await cleaning.promise;
+      try {
+        await expect(recorder.recoverWorkspace(input)).resolves.toMatchObject({
+          kind: "done",
+          ownLeftovers: [{ runId: other.runId, outcome: "interrupted" }],
+        });
+      } finally {
+        releaseCleanup.release();
+        await rejected;
+      }
+
+      listOwned(setup, run);
+      await expect(recorder.recoverWorkspace(input)).resolves.toMatchObject({
+        kind: "done",
+        ownLeftovers: [{ runId: run.runId, outcome: "interrupted" }],
+      });
+      expect(rows.get(run.runId)?.status).toBe("interrupted");
     });
 
     it("leaves an owned Run with a tracked runId untouched", async () => {

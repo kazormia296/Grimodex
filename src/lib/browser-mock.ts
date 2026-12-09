@@ -3,6 +3,7 @@
 // @ts-ignore — sql.js/dist/sql-asm.js has no dedicated type declarations
 import initSqlJs from "sql.js/dist/sql-asm.js";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
+import type { RelatedScenesBeginResponse } from "@/../electron/shared/relatedScenesSearchWire";
 import { sha256Hex } from "@grimodex/scan-contract";
 import type {
   GetRunReviewBundleResult,
@@ -160,6 +161,8 @@ const RUST_ONLY_BROWSER_TABLES = new Set([
   "session_work_plans",
   "session_work_tasks",
   "session_work_task_links",
+  "narrative_structure_health_findings",
+  "narrative_structure_health_changes",
   "fts_meta",
   "codex_fts",
   "codex_fts_en",
@@ -595,10 +598,13 @@ export interface BrowserAiAuthorizationRequest {
 }
 
 export interface BrowserMock {
-  invoke: <T = unknown>(
-    cmd: string,
-    args?: Record<string, unknown>,
-  ) => Promise<T>;
+  invoke: {
+    (
+      cmd: "related_scenes_begin",
+      args?: Record<string, unknown>,
+    ): Promise<RelatedScenesBeginResponse>;
+    <T = unknown>(cmd: string, args?: Record<string, unknown>): Promise<T>;
+  };
 }
 
 export interface PersistentBrowserMock extends BrowserMock {

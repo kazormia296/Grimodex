@@ -18,9 +18,8 @@ import {
 } from "./agentRunInterrupted.js";
 import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
 import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
-import { assembleBatchResume } from "./agentRunResumeAssemble.js";
+import type { assembleBatchResume } from "./agentRunResumeAssemble.js";
 import { toBatchFixedTexts } from "./agentRunResumeFixedTexts.js";
-import { readResumeCurrent } from "./agentRunResumeNow.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
 
 type Request = Pick<
@@ -33,6 +32,8 @@ type Checkpoint = Parameters<typeof assembleBatchResume>[1]["checkpoint"];
 function stop(
   reason:
     | "missing_fixed_texts"
+    | "waiting"
+    | "pending"
     | "ineligible_view"
     | "assistant_persisted"
     | "unsupported_checkpoint"
@@ -90,10 +91,14 @@ export async function readBatchResumeCandidate(
   let interactionStateOf:
     | Awaited<ReturnType<typeof readAgentRunInteractionStates>>
     | undefined;
-  const assembled = await assembleBatchResume(
+  // 組み立てと現在値の読み口は、読み取り道具の依存（Temporal など）を持つ。起動時の
+  // main に含めないよう、使う時に読み込む（mastraTurnOwner.bundle.test.ts の守り）。
+  const { assembleBatchResume: assemble } =
+    await import("./agentRunResumeAssemble.js");
+  const assembled = await assemble(
     {
-      readCurrent: (input) =>
-        readResumeCurrent(
+      readCurrent: async (input) =>
+        (await import("./agentRunResumeNow.js")).readResumeCurrent(
           {
             identity: reader.context.callerIdentity,
             dbExecute: (...args) =>
@@ -153,21 +158,47 @@ export async function readBatchResumeCandidate(
     pending: [view.pendingId, view.pendingVersion] as const,
     digest,
     batch: assembled.batch,
+    hasReissueCard: assembled.hasReissueCard,
+    reissueCardToolCallId: assembled.reissueCardToolCallId,
     strippedToolCallIds: assembled.strippedToolCallIds,
   };
 }
 
-type Candidate = Extract<
+export type BatchResumeCandidate = Extract<
   Awaited<ReturnType<typeof readBatchResumeCandidate>>,
   { kind: "candidate" }
 >;
 
-export function isSameBatchCandidate(a: Candidate, b: Candidate): boolean {
+export async function readBatchResumeBeforeClaim(
+  view: RunView,
+  readCandidate: () => ReturnType<typeof readBatchResumeCandidate>,
+) {
+  if (view.waitingFor !== null && view.waitingFor !== "approval")
+    return stop("waiting");
+  const result = await readCandidate();
+  if (result.kind !== "candidate") return result;
+  const [id, version] = result.pending;
+  const matches =
+    view.waitingFor === "approval"
+      ? result.hasReissueCard &&
+        result.reissueCardToolCallId !== null &&
+        id !== null &&
+        version !== null
+      : id === null && version === null;
+  return matches ? result : stop("pending");
+}
+
+export function isSameBatchCandidate(
+  a: BatchResumeCandidate,
+  b: BatchResumeCandidate,
+): boolean {
   const aStrips = new Set(a.strippedToolCallIds);
   const bStrips = new Set(b.strippedToolCallIds);
   return (
     a.step === b.step &&
     a.digest === b.digest &&
+    a.hasReissueCard === b.hasReissueCard &&
+    a.reissueCardToolCallId === b.reissueCardToolCallId &&
     canonicalJson(a.batch) === canonicalJson(b.batch) &&
     canonicalJson(a.adopted) === canonicalJson(b.adopted) &&
     canonicalJson(a.ledger) === canonicalJson(b.ledger) &&

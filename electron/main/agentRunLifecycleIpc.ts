@@ -3,10 +3,13 @@ import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.j
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
 import {
   AGENT_RUN_RESUME_COMMANDS,
+  AGENT_RUN_FIXED_TEXT_KEYS,
+  FIXED_TEXT_MAX_BYTES,
   parseAgentRunResumeRequest,
   type AgentRunResumeCommand,
   type AgentRunResumeRequests,
   type AgentRunResumeResponses,
+  type AgentRunFixedTexts,
 } from "../shared/agentRunResumeWire.js";
 import {
   dispatchInvoke,
@@ -24,6 +27,10 @@ import {
   type AgentRunResumeDeps,
 } from "./agentRunResume.js";
 import {
+  readBatchResumeBeforeClaim,
+  readBatchResumeCandidate,
+} from "./agentRunResumeBatchCandidate.js";
+import {
   notifyAgentRun,
   recordAgentRunCheckpoint,
 } from "./agentRunLifecycleRoute.js";
@@ -36,6 +43,13 @@ const resumeCommands = new Set<string>(
 );
 const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
+
+// 照会は画面の固定の文を持たないので、上限の長さの代わりの文で大きさを見積もる。
+// 画面の文が JSON で escape される文字を含まないことが前提（DR-A3R-22 の 5）。
+const statusFixedText = "x".repeat(FIXED_TEXT_MAX_BYTES);
+const statusFixedTexts = Object.fromEntries(
+  AGENT_RUN_FIXED_TEXT_KEYS.map((key) => [key, statusFixedText]),
+) as AgentRunFixedTexts;
 
 function readRequest<C extends AgentRunResumeCommand>(
   command: C,
@@ -91,8 +105,40 @@ export function dispatchAgentRunInvoke(
           return { status: "unavailable" };
         }
       };
+    const backend = resumeDeps?.backend;
     const shell = {
-      [interruptedStatus]: handler(interruptedStatus, readInterruptedStatus),
+      [interruptedStatus]: handler(
+        interruptedStatus,
+        (request, lifecycle, context, gate) =>
+          readInterruptedStatus(
+            request,
+            lifecycle,
+            context,
+            gate,
+            backend
+              ? async (reader, scope, row) => {
+                  const result = await readBatchResumeBeforeClaim(row, () =>
+                    readBatchResumeCandidate(
+                      reader,
+                      {
+                        ...scope,
+                        runId: row.runId,
+                        fixedTexts: statusFixedTexts,
+                      },
+                      row,
+                      backend,
+                    ),
+                  );
+                  if (
+                    result.kind === "stop" &&
+                    result.reason === "injection_awaiting"
+                  )
+                    return result.reason;
+                  return result.kind === "candidate";
+                }
+              : undefined,
+          ),
+      ),
       [interruptedContent]: handler(interruptedContent, readInterruptedContent),
       [closeAfterPreserve]: handler(
         closeAfterPreserve,

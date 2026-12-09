@@ -1,4 +1,7 @@
 import { invoke, isTauri } from "@/lib/tauri";
+import { db } from "@/db/client";
+import { treeNodes, codexEntries } from "@/db/schema";
+import { and, eq } from "drizzle-orm";
 // isElectron は @/lib/tauri の re-export ではなく実体（@/lib/shell）から
 // import する。既存テストが `vi.mock("@/lib/tauri")` を部分 factory で当てて
 // も undefined 呼び出しにならないため（panelWindow.ts の supportsPanelWindows
@@ -95,6 +98,19 @@ export async function listTrashItems(
 ): Promise<TrashItemData[]> {
   const rows = await invoke<unknown[]>("trash_bin_list", { projectId, limit });
   return rows.map(normalizeTrashItem);
+}
+
+export async function originExists(data: TrashItemInput) {
+  if (data.originSceneId && data.originCodexId) return; // 両方ある入力は確認しない
+  const sceneId = data.originSceneId ?? null;
+  const id = sceneId ?? data.originCodexId ?? null;
+  if (id === null) return;
+  const table = sceneId === null ? codexEntries : treeNodes;
+  const rows = await db
+    .select({ id: table.id })
+    .from(table)
+    .where(and(eq(table.projectId, data.projectId), eq(table.id, id)));
+  return rows.length > 0;
 }
 
 export async function createTrashItem(

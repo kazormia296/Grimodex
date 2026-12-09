@@ -20,6 +20,7 @@ import {
 } from "@/runtime/workspaceIdentity";
 import { debugLog } from "@/lib/debugLog";
 import {
+  isRelatedPastScene,
   selectRelatedPastScenesWithAnchor,
   type RelatedSceneSelection,
 } from "./selectRelatedScenes";
@@ -56,6 +57,7 @@ import {
   RELATED_SCENES_RELATIVE_GAP,
 } from "./relatedScenesConfig";
 import { useCodexStore } from "@/features/codex/codexStore";
+import type { RelatedRuleScene } from "@/../electron/shared/relatedScenesSearchWire";
 import { buildRelatedScenesSparseQuery } from "./relatedScenesSparseQuery";
 
 let nextQueryGeneration = 0;
@@ -89,6 +91,7 @@ export async function fetchNir1RelatedPastScenes(
   let queryBinding: string | null = null;
   let initialSnapshot: Nir1InitialUsabilitySnapshot | null = null;
   let raw: RelatedSceneSelection = { scenes: [], anchorSceneId: null };
+  let ruleScenes: readonly RelatedRuleScene[] = [];
   let rawStatus: Nir1RelatedScenesFetchResult["rawStatus"] = "not-started";
   let tRawReadyMs: number | null = null;
   let nativeTiming: Nir1RelatedScenesFetchResult["timing"]["native"];
@@ -124,6 +127,13 @@ export async function fetchNir1RelatedPastScenes(
     const result =
       completed?.result ??
       fuseNir1RelatedScenes(raw, { status: "unavailable", reason });
+    const displayRuleScenes =
+      status === "completed" &&
+      !options.signal?.aborted &&
+      session?.isActive() &&
+      isCurrent()
+        ? ruleScenes
+        : [];
     session?.completeFetch();
     // A Graph-only row keeps its navigation handle in the Native operation, so
     // the operation outlives an empty-IR "raw" result while the row is held.
@@ -145,6 +155,7 @@ export async function fetchNir1RelatedPastScenes(
       initialSnapshot,
       completion: completed?.completion ?? null,
       rawScenes: raw.scenes,
+      ruleScenes: displayRuleScenes,
       result,
       ...(completed?.graphOutcome
         ? { graphOutcome: completed.graphOutcome }
@@ -287,6 +298,17 @@ export async function fetchNir1RelatedPastScenes(
                 ? projectNir1UnavailableReason(response.ir.reason)
                 : "invalidated",
           });
+    const currentOrder = selectionOptions.sceneOrder.get(sceneId);
+    if (currentOrder !== undefined) {
+      ruleScenes = (response.ruleScenes ?? []).filter(
+        ({ sceneId: candidate }) =>
+          isRelatedPastScene(
+            selectionOptions.sceneOrder,
+            currentOrder,
+            candidate,
+          ),
+      );
+    }
     const sparseSceneIds = await sparse;
     raw = selectRelatedPastScenesWithAnchor(
       response.denseHits.map((hit) => ({ ...hit })),

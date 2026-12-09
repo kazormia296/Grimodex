@@ -239,6 +239,31 @@ describe("EditForeshadowDialog", () => {
     expect(cb.disabled).toBe(true);
   });
 
+  it("回収先だけ残り本文の位置が無い時は、場面名と「本文に印がありません」を出す", () => {
+    const item = makeItem({
+      payoffSceneId: "s-1",
+      payoffFromPos: null,
+      payoffToPos: null,
+    });
+    render(<EditForeshadowDialog open={true} item={item} onClose={vi.fn()} />);
+    expect(
+      screen.getByTestId("edit-foreshadow-payoff-mark-missing"),
+    ).toHaveTextContent("本文に印がありません");
+    expect(screen.queryByText("未設定")).not.toBeInTheDocument();
+  });
+
+  it("本文の位置がある時は「本文に印がありません」を出さない", () => {
+    const item = makeItem({
+      payoffSceneId: "s-1",
+      payoffFromPos: 0,
+      payoffToPos: 5,
+    });
+    render(<EditForeshadowDialog open={true} item={item} onClose={vi.fn()} />);
+    expect(
+      screen.queryByTestId("edit-foreshadow-payoff-mark-missing"),
+    ).not.toBeInTheDocument();
+  });
+
   it("payoff anchor があるとき payoffConfirmed が操作可能", () => {
     const item = makeItem({
       payoffSceneId: "s-1",

@@ -379,26 +379,41 @@ async function switchDuringScan(
   const { isProjectLoading } = await renderer(
     "@/features/project/projectLoadGate",
   );
-  let reached!: () => void;
+  let held = false;
   let release!: () => void;
-  const held = new Promise<void>((resolve) => (reached = resolve));
-  mocks.hold = {
-    reached,
-    release: new Promise<void>((resolve) => (release = resolve)),
-  };
-  await saveWithoutWaiting(text);
-  await held;
-  const switched = start().then(() => "switched");
-  await vi.waitFor(() => expect(isProjectLoading()).toBe(true), {
-    timeout: 15_000,
+  const reply = new Promise<void>((resolve) => {
+    release = resolve;
   });
-  release();
+  mocks.hold = {
+    reached: () => {
+      held = true;
+    },
+    release: reply,
+  };
+  let switched: Promise<string>;
+  let deadline: number;
+  try {
+    await saveWithoutWaiting(text);
+    await vi.waitFor(() => expect(held).toBe(true), { timeout: 8_000 });
+    deadline = Date.now() + 40_000;
+    switched = start().then(() => "switched");
+    void switched.catch(() => {});
+    await vi.waitFor(() => expect(isProjectLoading()).toBe(true), {
+      timeout: 8_000,
+    });
+  } finally {
+    mocks.hold = null;
+    release();
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   const stuck = new Promise<string>((resolve) => {
-    timer = setTimeout(() => resolve("stuck"), 15_000);
+    timer = setTimeout(() => resolve("stuck"), deadline - Date.now());
   });
-  expect(await Promise.race([switched, stuck])).toBe("switched");
-  clearTimeout(timer);
+  try {
+    expect(await Promise.race([switched, stuck])).toBe("switched");
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 it("保存後の走査の途中で切り替えを始めても、切り替えが終わる", async () => {

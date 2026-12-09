@@ -65,6 +65,7 @@ import type {
   MainWorkspaceSwitch,
   PanelWorkspaceFollow,
 } from "./panelWorkspaceFollow.js";
+import { PANEL_WINDOWS_STILL_OPEN_MESSAGE } from "../shared/panelWorkspaceSwitchError.js";
 import {
   focusPanelWindow,
   hasPanelWindow,
@@ -2598,6 +2599,8 @@ export function registerIpcRouter(
             // Before any lease: a panel may be saving, or asking the user.
             if (panelWorkspace)
               mainSwitch = await panelWorkspace.beginMainSwitch();
+            if (mainSwitch?.blocked)
+              throw new Error(PANEL_WINDOWS_STILL_OPEN_MESSAGE);
             const acquired: Array<
               | NarrativeMaintenanceQuiesceLease
               | NarrativeFreshnessQuiesceLease

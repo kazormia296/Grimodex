@@ -8,6 +8,7 @@ import {
   notifyAgentRun,
   type AgentRunLifecycle,
 } from "./agentRunLifecycleRoute.js";
+import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
 
 const scope = {
   operationId: "operation",
@@ -391,6 +392,139 @@ describe("agent_run_notify route", () => {
     } finally {
       work.resolve(undefined);
       await result;
+    }
+  });
+
+  it("ACK は開始・終了通知の 5 秒を超えても checkpoint の保存を待つ", async () => {
+    vi.useFakeTimers();
+    const { lifecycle, recorder, getContext, profile } = fixture();
+    const work = deferred<boolean>();
+    const acknowledgeResume = vi.fn(() => work.promise);
+    const settled = vi.fn();
+    const result = notifyAgentRun(
+      { ...scope, event: "resume_ack" },
+      {
+        ...lifecycle,
+        deadlineMs: undefined,
+        recorder: { ...recorder, acknowledgeResume },
+      },
+      getContext,
+      profile,
+    ).then(settled);
+    try {
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(acknowledgeResume).toHaveBeenCalledExactlyOnceWith(
+        projectKey,
+        true,
+        undefined,
+      );
+      expect(settled).not.toHaveBeenCalled();
+    } finally {
+      work.resolve(true);
+      await result;
+    }
+    expect(settled).toHaveBeenCalledExactlyOnceWith({ status: "recorded" });
+  });
+
+  it("ACK は段 8 に claim と送信元の世代確認を渡す", async () => {
+    const { lifecycle, recorder, context, profile } = fixture();
+    const sender = { ...context.sender, on: vi.fn(), removeListener: vi.fn() };
+    const callerIdentity = { senderId: sender.id, workspaceId: "/workspace" };
+    const senderIsCurrent = vi.fn(() => true);
+    const watchSender = vi.fn(() => senderIsCurrent);
+    const approvalResume = vi
+      .fn<NonNullable<AgentRunLifecycle["approvalResume"]>>()
+      .mockResolvedValue({ kind: "opened", expiresAt: "2026-12-09T00:00:00Z" });
+    const claim = {
+      runId: "claimed-run",
+      interaction: {
+        interactionId: "interaction",
+        version: 2,
+        executionId: "execution",
+        toolCallId: "tool-call",
+        toolName: "write",
+        argsDigest: "digest",
+        targetBasis: null,
+      },
+      ledgerEntry: {
+        executionId: "execution",
+        toolCallId: "tool-call",
+        name: "write",
+        canonicalArgs: {},
+        argsDigest: "digest",
+        chatMessageId: "assistant",
+        mainOwnedProvenanceId: "",
+        model: "model",
+        capabilityState: "awaiting_approval",
+        executionState: "pending",
+      },
+    } satisfies Parameters<OpenResumeApproval>[0];
+    const acknowledgeResume = vi.fn<
+      NonNullable<AgentRunLifecycle["recorder"]["acknowledgeResume"]>
+    >(
+      async (_key, _providerAllowed, openApproval) =>
+        (await openApproval?.(claim))?.kind === "opened",
+    );
+
+    await expect(
+      notifyAgentRun(
+        { ...scope, event: "resume_ack" },
+        {
+          ...lifecycle,
+          watchSender,
+          approvalResume,
+          recorder: { ...recorder, acknowledgeResume },
+        },
+        () => ({
+          sender,
+          win: { ...context.win, webContents: sender },
+          callerIdentity,
+        }),
+        profile,
+      ),
+    ).resolves.toEqual({ status: "recorded" });
+    expect(watchSender).toHaveBeenCalledExactlyOnceWith(sender);
+    expect(acknowledgeResume).toHaveBeenCalledExactlyOnceWith(
+      { ...projectKey, routeDeadlineAt: expect.any(Number) },
+      true,
+      expect.any(Function),
+    );
+    expect(approvalResume).toHaveBeenCalledExactlyOnceWith({
+      ...claim,
+      sender,
+      senderIsCurrent,
+      callerIdentity,
+      projectId: scope.projectId,
+      operationId: scope.operationId,
+    });
+  });
+
+  it("ACK の返事は画面が諦める 10 秒より前の 8 秒で打ち切る", async () => {
+    vi.useFakeTimers();
+    const { lifecycle, recorder, getContext, profile } = fixture();
+    const work = deferred<boolean>();
+    const acknowledgeResume = vi.fn(() => work.promise);
+    const settled = vi.fn();
+    const result = notifyAgentRun(
+      { ...scope, event: "resume_ack" },
+      {
+        ...lifecycle,
+        deadlineMs: undefined,
+        recorder: { ...recorder, acknowledgeResume },
+      },
+      getContext,
+      profile,
+    ).then(settled);
+    try {
+      await vi.advanceTimersByTimeAsync(7_999);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(2);
+      await result;
+      expect(settled).toHaveBeenCalledExactlyOnceWith({
+        status: "unrecorded",
+      });
+    } finally {
+      work.resolve(true);
     }
   });
 

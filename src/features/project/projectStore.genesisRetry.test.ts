@@ -47,7 +47,8 @@ vi.mock("@/features/codex/typeApi", () => ({
   ensureBuiltinTypes: vi.fn(),
 }));
 vi.mock("@/features/editor/inlineAi/pendingGuard", () => ({
-  guardInlineAiPending: vi.fn(),
+  guardInlineAiBeforeLeave: vi.fn(),
+  isInlineAiBlockingLeave: () => false,
 }));
 vi.mock("@/features/license/gate", () => ({
   blockIfUnlicensed: () => false,
@@ -441,13 +442,18 @@ describe("Project timelapse genesis retry quiescence", () => {
       expect(getTimelapseGenesisDegradation()).toBeTruthy();
       expect(isRecorderEnabled()).toBe(false);
     });
+    // 本物の書き手と同じく、残りがある時だけ書く。切替は 2 回以上呼ぶ。
+    let pending = true;
     const unregister = registerQuiescenceProvider({
       id: createQuiescenceProviderId("genesis-retry-test-draft"),
       stage: "autosave",
-      flush: () =>
-        runOrdinaryTimelapseMutation("project-1", save, {
+      flush: async () => {
+        if (!pending) return;
+        await runOrdinaryTimelapseMutation("project-1", save, {
           preexistingDraft: true,
-        }),
+        });
+        pending = false;
+      },
     });
     try {
       await useProjectStore.getState().loadProject("project-2");

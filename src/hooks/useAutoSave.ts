@@ -423,6 +423,23 @@ export function discardAutoSavesForDocument(documentKey: DocumentKey): void {
   }
 }
 
+export function resolveRetiringEditorSave(
+  key: DocumentKey,
+  owner: string,
+  keepDraft = false,
+) {
+  const target = encodeDocumentKey(key);
+  const save = [...retiringAutoSaves.keys()].find(
+    (instance) =>
+      autoSaveDetachedOwners.get(instance)?.() === owner &&
+      autoSaveTargetsDocument(instance, target),
+  );
+  if (!save) return;
+  if (keepDraft) return save.pause();
+  save.cancel();
+  finalizeRetiringAutoSave(save);
+}
+
 registerQuiescenceProvider({
   id: createQuiescenceProviderId("mounted-auto-saves"),
   stage: "autosave",

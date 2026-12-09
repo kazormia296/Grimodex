@@ -542,6 +542,14 @@ export async function resumeAgentRun(
           allowSceneRecallSeedFallback: false,
         });
         assertTurnAuthority();
+        const { injectionExposure } = prepared;
+        if (injectionExposure) {
+          agentRun.checkpoint({
+            kind: "injection",
+            ...injectionExposure,
+            generation: claim.version,
+          });
+        }
         promptSnapshot = prepared.prompt;
         totalTokens = prepared.totalTokens;
         const agentControl = getPromptCatalog(language).agentControl;
@@ -624,6 +632,10 @@ export async function resumeAgentRun(
             abortTurn: (why) => void coordinator.abort(control, why),
           },
         });
+        const executeWithUiLimit = withUiOperationLimit(
+          guardedExecuteTool,
+          continuation?.uiOperations.attempts,
+        );
         const prompt = prepared.prompt;
         const messages = buildAgentPayloadMessages({
           systemPrompt: prompt,
@@ -690,10 +702,18 @@ export async function resumeAgentRun(
               drift = value;
             },
           }),
-          executeTool: withUiOperationLimit(
-            guardedExecuteTool,
-            continuation?.uiOperations.attempts,
-          ),
+          executeTool: executeWithUiLimit,
+          onCheckpoint: (cut) =>
+            agentRun.checkpoint(
+              cut,
+              cut.kind === "counters"
+                ? [
+                    runResearchSubagent.callCount(),
+                    executeWithUiLimit.attempts(),
+                    toolContext.irCounts(),
+                  ]
+                : undefined,
+            ),
           onProgress: (agentProgress) => {
             if (!shouldAbortTurn()) set({ agentProgress });
           },

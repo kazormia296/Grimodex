@@ -93,6 +93,27 @@ fn had_payoff_mark(content_json: &str, foreshadow_id: &str) -> bool {
     serde_json::from_str::<Value>(content_json).is_ok_and(|doc| walk(&doc, foreshadow_id))
 }
 
+/// Foreshadow ids whose payoff mark the stored body carries.
+fn payoff_mark_ids(content_json: &str) -> HashSet<String> {
+    fn walk(node: &Value, ids: &mut HashSet<String>) {
+        for mark in node["marks"].as_array().into_iter().flatten() {
+            if mark["type"] == "foreshadowPayoff" {
+                if let Some(id) = mark["attrs"]["foreshadowId"].as_str() {
+                    ids.insert(id.to_string());
+                }
+            }
+        }
+        for child in node["content"].as_array().into_iter().flatten() {
+            walk(child, ids);
+        }
+    }
+    let mut ids = HashSet::new();
+    if let Ok(doc) = serde_json::from_str::<Value>(content_json) {
+        walk(&doc, &mut ids);
+    }
+    ids
+}
+
 fn snapshot_version(snapshot: Option<&Value>) -> Option<i64> {
     snapshot
         .and_then(|value| value.get("version"))
@@ -449,10 +470,9 @@ pub fn apply_prose_stage_with_scene_body(
         payload.body.base_version.is_some(),
         "applying a body proposal requires a scene baseVersion"
     );
-    anyhow::ensure!(
-        payload.body.origin == NarrativeChangeOrigin::AiApply,
-        "applying a body proposal requires the ai-apply origin"
-    );
+    // `validate_payload` limits the origin to human or ai-apply. The author's
+    // apply is `human` (the same Feed class as their own save); the automatic
+    // apply is `ai-apply`. The inserted prose keeps its AI authorship either way.
     write_scene_body_bundle(db, payload.body, Some(payload.staging_id))
 }
 
@@ -538,10 +558,15 @@ fn write_scene_body_bundle(
             };
             let mut before_foreshadows = BTreeMap::new();
             if write_foreshadows {
-                // Every root this save may change: the marked ones, and those
-                // with a row in this scene that may become orphaned.
-                let mut statement = conn
-                    .prepare("SELECT foreshadow_id FROM foreshadow_setups WHERE scene_id = ?1")?;
+                // Every root this save may change: the marked ones, those with
+                // a row in this scene that may become orphaned, and those whose
+                // payoff text position here may be emptied.
+                let mut statement = conn.prepare(
+                    "SELECT foreshadow_id FROM foreshadow_setups WHERE scene_id = ?1
+                     UNION
+                     SELECT id FROM foreshadows
+                      WHERE payoff_scene_id = ?1 AND payoff_from_pos IS NOT NULL",
+                )?;
                 let mut roots = statement
                     .query_map(params![payload.scene_id], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<BTreeSet<_>>>()?;
@@ -732,6 +757,11 @@ fn write_scene_body_bundle(
                     touched_roots.insert(setup.foreshadow_id.clone());
                     valid_setup_ids.push(setup.id.clone());
                 }
+                let marked_payoffs: HashSet<String> = foreshadow_anchors
+                    .payoffs
+                    .iter()
+                    .map(|payoff| payoff.foreshadow_id.clone())
+                    .collect();
                 for payoff in foreshadow_anchors.payoffs {
                     let current: Option<PayoffRootState> = conn
                         .query_row(
@@ -797,6 +827,31 @@ fn write_scene_body_bundle(
                         changed_roots.insert(payoff.foreshadow_id.clone());
                     }
                     touched_roots.insert(payoff.foreshadow_id.clone());
+                }
+                // The payoff mark left the body: keep where the payoff lives and
+                // empty only its text position, so a reopened scene does not put
+                // the mark on whatever text now sits at the old range.
+                for foreshadow_id in stored_content
+                    .as_deref()
+                    .map(payoff_mark_ids)
+                    .unwrap_or_default()
+                {
+                    if marked_payoffs.contains(&foreshadow_id) {
+                        continue;
+                    }
+                    let cleared = conn.execute(
+                        "UPDATE foreshadows
+                            SET payoff_from_pos = NULL,
+                                payoff_to_pos = NULL,
+                                updated_at = updated_at
+                          WHERE id = ?1 AND project_id = ?2 AND payoff_scene_id = ?3
+                            AND payoff_from_pos IS NOT NULL",
+                        params![foreshadow_id, payload.project_id, payload.scene_id],
+                    )?;
+                    if cleared == 1 {
+                        changed_roots.insert(foreshadow_id.clone());
+                        touched_roots.insert(foreshadow_id);
+                    }
                 }
                 // A deleted setup cannot make a non-empty document authoritative for orphaning.
                 if !valid_setup_ids.is_empty() || payload.doc_content_size <= 2 {
@@ -1802,6 +1857,114 @@ mod tests {
         assert_eq!(roots[1]["version"], 1);
     }
 
+    fn store_body_with_payoff_mark(db: &Database, foreshadow_id: &str) {
+        db.execute(
+            "UPDATE tree_nodes SET content = ?1 WHERE id = 's1'",
+            &[Value::String(
+                serde_json::json!({
+                    "type": "doc",
+                    "content": [{ "type": "paragraph", "content": [{
+                        "type": "text", "text": "payoff",
+                        "marks": [{ "type": "foreshadowPayoff",
+                                    "attrs": { "foreshadowId": foreshadow_id, "baseVersion": 1 } }],
+                    }]}],
+                })
+                .to_string(),
+            )],
+            "store a body that carries the payoff mark",
+        )
+        .expect("store a body that carries the payoff mark");
+    }
+
+    /// The payoff of f2 already lives in s1 at 6..9.
+    fn place_payoff_here(db: &Database) {
+        db.execute(
+            "UPDATE foreshadows
+                SET payoff_scene_id = 's1', payoff_from_pos = 6, payoff_to_pos = 9
+              WHERE id = 'f2'",
+            &[],
+            "place the payoff in the scene",
+        )
+        .expect("place the payoff in the scene");
+    }
+
+    fn payoff_row(db: &Database) -> Value {
+        db.execute(
+            "SELECT payoff_scene_id, payoff_from_pos, payoff_to_pos
+               FROM foreshadows WHERE id = 'f2'",
+            &[],
+            "load the payoff",
+        )
+        .expect("load the payoff")
+        .remove(0)
+        .into()
+    }
+
+    #[test]
+    fn removed_payoff_mark_keeps_the_payoff_scene_and_empties_its_position() {
+        let db = test_db();
+        place_payoff_here(&db);
+        store_body_with_payoff_mark(&db, "f2");
+
+        let mut without_mark = payload();
+        without_mark.foreshadow_payoffs.clear();
+        save_scene_body_bundle(&db, without_mark).expect("save without the mark");
+        let cleared = payoff_row(&db);
+        assert_eq!(cleared["payoff_scene_id"], "s1");
+        assert!(cleared["payoff_from_pos"].is_null());
+        assert!(cleared["payoff_to_pos"].is_null());
+
+        // Putting the mark back (an undo, or marking the text again) restores it.
+        save_scene_body_bundle(&db, payload()).expect("save with the mark again");
+        let restored = payoff_row(&db);
+        assert_eq!(restored["payoff_scene_id"], "s1");
+        assert_eq!(restored["payoff_from_pos"], 6);
+        assert_eq!(restored["payoff_to_pos"], 9);
+    }
+
+    #[test]
+    fn payoff_position_stays_when_the_stored_body_never_carried_the_mark() {
+        let db = test_db();
+        place_payoff_here(&db);
+        // The stored body has no payoff mark, so a save without one proves nothing.
+        let mut without_mark = payload();
+        without_mark.foreshadow_payoffs.clear();
+        save_scene_body_bundle(&db, without_mark).expect("save without the mark");
+        let row = payoff_row(&db);
+        assert_eq!(row["payoff_scene_id"], "s1");
+        assert_eq!(row["payoff_from_pos"], 6);
+        assert_eq!(row["payoff_to_pos"], 9);
+    }
+
+    #[test]
+    fn payoff_of_another_scene_is_not_emptied_by_this_scene() {
+        let db = test_db();
+        db.execute(
+            "INSERT INTO tree_nodes (id, project_id, node_type, title, content)
+             VALUES ('s2', 'p1', 'scene', 'Other Scene', '{}')",
+            &[],
+            "insert second scene",
+        )
+        .expect("insert second scene");
+        db.execute(
+            "UPDATE foreshadows
+                SET payoff_scene_id = 's2', payoff_from_pos = 10, payoff_to_pos = 12
+              WHERE id = 'f2'",
+            &[],
+            "the payoff lives in the other scene",
+        )
+        .expect("the payoff lives in the other scene");
+        store_body_with_payoff_mark(&db, "f2");
+
+        let mut without_mark = payload();
+        without_mark.foreshadow_payoffs.clear();
+        save_scene_body_bundle(&db, without_mark).expect("save without the mark");
+        let row = payoff_row(&db);
+        assert_eq!(row["payoff_scene_id"], "s2");
+        assert_eq!(row["payoff_from_pos"], 10);
+        assert_eq!(row["payoff_to_pos"], 12);
+    }
+
     #[test]
     fn rejects_stale_base_version_without_mutating_content() {
         let db = test_db();
@@ -2402,15 +2565,46 @@ mod tests {
     }
 
     #[test]
-    fn prose_apply_requires_a_base_version_the_ai_origin_and_the_staged_scene() {
+    fn prose_apply_by_the_author_keeps_the_human_origin() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "proposed");
+        let mut input = apply_payload("ps1", 0);
+        input.body.origin = NarrativeChangeOrigin::Human;
+
+        apply_prose_stage_with_scene_body(&db, input).expect("manual apply");
+
+        let applied = apply_state(&db);
+        assert_eq!((applied.1, applied.2.as_str()), (1, "accepted"));
+        let origin: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT origin FROM narrative_change_transactions",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("load Feed origin");
+        assert_eq!(origin, "human");
+    }
+
+    #[test]
+    fn prose_apply_requires_a_base_version_an_apply_origin_and_the_staged_scene() {
         let db = test_db();
         seed_stage(&db, "ps1", "s1", "proposed");
         let mut unversioned = apply_payload("ps1", 0);
         unversioned.body.base_version = None;
         assert!(apply_prose_stage_with_scene_body(&db, unversioned).is_err());
-        let mut human = apply_payload("ps1", 0);
-        human.body.origin = NarrativeChangeOrigin::Human;
-        assert!(apply_prose_stage_with_scene_body(&db, human).is_err());
+        for origin in [
+            NarrativeChangeOrigin::Import,
+            NarrativeChangeOrigin::Undo,
+            NarrativeChangeOrigin::Redo,
+            NarrativeChangeOrigin::Restore,
+            NarrativeChangeOrigin::Migration,
+        ] {
+            let mut other = apply_payload("ps1", 0);
+            other.body.origin = origin;
+            assert!(apply_prose_stage_with_scene_body(&db, other).is_err());
+        }
         assert!(apply_prose_stage_with_scene_body(&db, apply_payload(" ", 0)).is_err());
         assert_eq!(apply_state(&db), untouched("proposed"));
 

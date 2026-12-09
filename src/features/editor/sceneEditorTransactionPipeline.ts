@@ -1,3 +1,7 @@
+import {
+  STAGED_PROSE_PREVIEW,
+  TIMELAPSE_STEPS,
+} from "./inlineAi/stagedProsePreview";
 import type { Transaction } from "@tiptap/pm/state";
 import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { transactionTouchesSceneBeat } from "@/features/editor/beat/transactionTouchesSceneBeat";
@@ -166,6 +170,7 @@ export interface SceneEditorTransactionInput {
   beatSceneId: string | null;
   isApplyingExternalUpdate: boolean;
   beatIndexRef: SceneBeatIndexRef;
+  isStagedForeshadowRefresh?: boolean;
 }
 
 /**
@@ -181,23 +186,27 @@ export function handleSceneEditorTransaction(
     beatSceneId,
     isApplyingExternalUpdate,
     beatIndexRef,
+    isStagedForeshadowRefresh,
   }: SceneEditorTransactionInput,
   ports: SceneEditorTransactionPorts = defaultPorts,
 ): void {
   if (!transaction.docChanged) return;
 
   const binding = timelapseDescriptor?.binding ?? null;
-  const capture = binding
-    ? getEditorTimelapseCapture({
-        id: binding.id,
-        isEntryMode: binding.kind !== "tree",
-        isCodexMode: binding.kind === "codex",
-        isCodexPhaseMode: binding.kind === "codex" && binding.phaseId !== null,
-        isSnippetMode: binding.kind === "snippet",
-        isChronicleEventMode: binding.kind === "chronicle-event",
-        isApplyingExternalUpdate,
-      })
-    : null;
+  const isStagedPreview = transaction.getMeta(STAGED_PROSE_PREVIEW) === true;
+  const capture =
+    binding && !isStagedPreview
+      ? getEditorTimelapseCapture({
+          id: binding.id,
+          isEntryMode: binding.kind !== "tree",
+          isCodexMode: binding.kind === "codex",
+          isCodexPhaseMode:
+            binding.kind === "codex" && binding.phaseId !== null,
+          isSnippetMode: binding.kind === "snippet",
+          isChronicleEventMode: binding.kind === "chronicle-event",
+          isApplyingExternalUpdate,
+        })
+      : null;
   if (capture && binding) {
     const documentKey = documentKeyFromBinding(binding);
     if (
@@ -211,32 +220,40 @@ export function handleSceneEditorTransaction(
       // editor's synchronous editable/admission guard.
       return;
     }
-    try {
-      const receipt = ports.recordChangeEvent({
-        domain: capture.domain,
-        opType: "doc.step",
-        sceneId: capture.sceneId,
-        entityType: capture.entityType,
-        entityId: capture.entityId,
-        projectId: timelapseDescriptor!.projectId,
-        ...(binding.kind === "tree"
-          ? { documentStorage: binding.storage }
-          : {}),
-        payload: {
-          steps: serializeTransactionSteps(transaction.steps),
-        },
-      });
-      if (receipt?.document) {
-        timelapseDescriptor!.document = receipt.document;
-      }
-      timelapseDescriptor!.captureAccumulator.accept(receipt ?? null);
-      if (timelapseDescriptor!.captureAccumulator.broken) {
-        timelapseDescriptor!.document = undefined;
-      }
-    } catch (error) {
+    const recordedSteps: Transaction["steps"] =
+      transaction.getMeta(TIMELAPSE_STEPS) ?? transaction.steps;
+    if (isStagedForeshadowRefresh) {
+      // Foreshadow refresh positions include the transient proposal, which is absent from replay.
       timelapseDescriptor!.captureAccumulator.markBroken();
       timelapseDescriptor!.document = undefined;
-      ports.reportTimelapseFailure(error);
+    } else {
+      try {
+        const receipt = ports.recordChangeEvent({
+          domain: capture.domain,
+          opType: "doc.step",
+          sceneId: capture.sceneId,
+          entityType: capture.entityType,
+          entityId: capture.entityId,
+          projectId: timelapseDescriptor!.projectId,
+          ...(binding.kind === "tree"
+            ? { documentStorage: binding.storage }
+            : {}),
+          payload: {
+            steps: serializeTransactionSteps(recordedSteps),
+          },
+        });
+        if (receipt?.document) {
+          timelapseDescriptor!.document = receipt.document;
+        }
+        timelapseDescriptor!.captureAccumulator.accept(receipt ?? null);
+        if (timelapseDescriptor!.captureAccumulator.broken) {
+          timelapseDescriptor!.document = undefined;
+        }
+      } catch (error) {
+        timelapseDescriptor!.captureAccumulator.markBroken();
+        timelapseDescriptor!.document = undefined;
+        ports.reportTimelapseFailure(error);
+      }
     }
   }
 
@@ -290,7 +307,7 @@ export function handleSceneEditorTransaction(
 
   // Loads, peer sync, and sidecar mark application update the local index but
   // must never reconcile persisted unplaced state or publish live previews.
-  if (isApplyingExternalUpdate) return;
+  if (isApplyingExternalUpdate || isStagedPreview) return;
 
   ports.markStart("editor.onTransaction");
   const store = ports.getUnplacedBeatStore();

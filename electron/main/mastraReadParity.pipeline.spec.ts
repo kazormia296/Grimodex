@@ -37,6 +37,7 @@
 // The real addon is needed, so only `vitest.electron-native.config.ts` runs it.
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -49,6 +50,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { eq } from "drizzle-orm";
+import type { RelatedScenesBeginResponse } from "../shared/relatedScenesSearchWire.js";
 import { afterAll, describe, expect, it, vi } from "vitest";
 
 import {
@@ -205,7 +207,10 @@ const require = createRequire(import.meta.url);
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type NativeBackendInstance = NapiBackendLike & Record<string, any>;
 const { Backend: NativeBackend } = require(ADDON) as {
-  Backend: new (appData: string) => NativeBackendInstance;
+  Backend: new (
+    appData: string,
+    semanticResourceRoot?: string,
+  ) => NativeBackendInstance;
 };
 const backends: NativeBackendInstance[] = [];
 const roots: string[] = [];
@@ -225,6 +230,10 @@ function ok<T>(envelope: Envelope): T {
 
 interface Workspace {
   readonly backend: NativeBackendInstance;
+  readonly route: (
+    cmd: string,
+    args?: Record<string, unknown>,
+  ) => Promise<Envelope>;
   /** A spy in front of `dbExecute`; the real Backend behind it. */
   readonly dbExecute: ReturnType<typeof vi.fn>;
   readonly readBackend: Pick<NapiBackendLike, "dbExecute">;
@@ -244,6 +253,7 @@ async function startSeededWorkspace(
     sql: string;
     params: ReadonlyArray<string | number | null>;
   }> = [],
+  semanticResourceRoot?: string,
 ): Promise<Workspace> {
   const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-mp4b-parity-"));
   roots.push(root);
@@ -252,7 +262,7 @@ async function startSeededWorkspace(
   const otherDirectory = path.join(realpathSync(root), "other-workspace");
   mkdirSync(otherDirectory, { recursive: true });
   mocks.handlers.clear();
-  const backend = new NativeBackend(appData);
+  const backend = new NativeBackend(appData, semanticResourceRoot);
   backends.push(backend);
   const { createProfileEgressGate } = await import("./profileEgress.js");
   const { registerIpcRouter } = await import("./ipc.js");
@@ -293,6 +303,7 @@ async function startSeededWorkspace(
   );
   return {
     backend,
+    route,
     dbExecute,
     readBackend: { dbExecute },
     workspacePath: seeded.path,
@@ -2074,6 +2085,93 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
     expect(ftsCases).toEqual({ search_codex: 5 });
   });
 
+  it("applies author search rules without changing the Native-backed search_codex tool", async () => {
+    const query = "Vexa-7";
+    const ws = await startSeededWorkspace([
+      {
+        sql: "INSERT INTO codex_entries (id, project_id, name, summary) VALUES (?, ?, ?, ?), (?, ?, ?, ?)",
+        params: [
+          "m3-ordinary",
+          MAIN_PROJECT,
+          "Vexa-7B",
+          "Norel",
+          "m3-bound",
+          MAIN_PROJECT,
+          "Kavor",
+          "Zylar",
+        ],
+      },
+    ]);
+    const searchAsAuthor = async () =>
+      ok<unknown[]>(
+        await ws.route("fts_search", {
+          projectId: MAIN_PROJECT,
+          query,
+          scope: "all",
+          limit: 10,
+        }),
+      );
+    const turn = await codexTurn(
+      ws,
+      { projectId: MAIN_PROJECT, activeSceneId: "n-s1" },
+      answers("empty"),
+    );
+    const authorBefore = await searchAsAuthor();
+    expect(authorBefore).toEqual([
+      {
+        sourceType: "codex",
+        id: "m3-ordinary",
+        title: "Vexa-7B",
+        excerpt: "Norel",
+      },
+    ]);
+    const chatBefore = await turn.executors.search_codex({ query });
+    expect(chatBefore.content).toMatchObject([{ id: "m3-ordinary" }]);
+
+    const sessionId = "m3-search-test";
+    ok(
+      await ws.route("identity_correction_rule_create", {
+        payload: {
+          projectId: MAIN_PROJECT,
+          fields: {
+            kind: "must-link-surface",
+            scopeKind: "any",
+            surfaceText: query,
+            entryId: "m3-bound",
+            reason: "Qirin",
+          },
+          context: { sessionId },
+          sessionId,
+          writerSessionId: sessionId,
+          requestId: "m3-search-rule-create",
+          eventUid: "m3-search-rule-event",
+          origin: "human",
+          authorityRoute: "human-direct",
+          caller: "human-ui",
+          controls: [
+            "runtime-policy",
+            "actor-context",
+            "typed-writer",
+            "occ",
+            "change-event",
+            "change-feed",
+          ],
+          provenance: null,
+          writesAuthorityProtectedField: false,
+          originalTransactionId: null,
+          undoJournalId: null,
+        },
+      }),
+    );
+
+    expect(await searchAsAuthor()).toEqual([
+      ...authorBefore,
+      { sourceType: "codex", id: "m3-bound", title: "Kavor", excerpt: "Zylar" },
+    ]);
+    expect(await turn.executors.search_codex({ query })).toEqual(chatBefore);
+    expect(turn.ftsCalls.map(({ scope }) => scope)).toEqual(["codex", "codex"]);
+  });
+
   it("a dense hit that is another project's entry or a hidden one is dropped by the decision, whatever the index answered", async () => {
     const ws = await startSeededWorkspace();
     const turn = await codexTurn(
@@ -2343,3 +2441,144 @@ describe("Main adapter 上の5つ目の Codex entry tool", () => {
     }
   });
 });
+
+const relatedScenesModelRoot =
+  process.env.EMBED_RES_DIR ?? path.join(ROOT, "src-tauri/resources/semantic");
+const hasRelatedScenesModel = ["model_int8.onnx", "tokenizer.json"].every(
+  (file) => existsSync(path.join(relatedScenesModelRoot, "ruri-v3-30m", file)),
+);
+
+it.skipIf(!hasRelatedScenesModel)(
+  "projects only eligible rule scenes from real Native begin",
+  async () => {
+    const projectId = "m3-related";
+    const otherProjectId = "m3-other";
+    const surface = "Vexa-7";
+    const reason = "Qirin-9";
+    const nonMatching = "Suven-4";
+    // Keep the surface outside the 500 UTF-16 unit Raw query.
+    const rawQuery = "Zylar".repeat(100);
+    const doc = (text: string) =>
+      JSON.stringify({
+        type: "doc",
+        content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+      });
+    const ws = await startSeededWorkspace(
+      [
+        {
+          sql: "INSERT INTO projects (id, title, language, phase_resolution_mode) VALUES (?, 'Kavor', 'ja', 'story'), (?, 'Pavin', 'ja', 'reading')",
+          params: [projectId, otherProjectId],
+        },
+        {
+          sql: "INSERT INTO codex_entries (id, project_id, name) VALUES ('m3-target', ?, 'Norel'), ('m3-conflict', ?, 'Revik'), ('m3-foreign', ?, 'Torix')",
+          params: [projectId, projectId, otherProjectId],
+        },
+        ...[
+          ["m3-past", "a", "a", "Kavor-1", "Norel-1", doc("Norel")],
+          ["m3-spoiler", "b", "e", "Kavor-2", "Norel-2", doc("Norel")],
+          [
+            "m3-current",
+            "c",
+            "c",
+            "Kavor-3",
+            "Norel-3",
+            doc(`${surface} ${rawQuery}`),
+          ],
+          ["m3-missing", "d", "d", "Kavor-4", "Norel-4", doc(nonMatching)],
+          ["m3-future", "e", "f", "Kavor-5", "Norel-5", doc("Norel")],
+        ].map(([id, reading, story, title, synopsis, content]) => ({
+          sql: "INSERT INTO tree_nodes (id, project_id, node_type, sort_order, story_time_order, title, synopsis, content) VALUES (?, ?, 'scene', ?, ?, ?, ?, ?)",
+          params: [id, projectId, reading, story, title, synopsis, content],
+        })),
+        {
+          sql: "INSERT INTO scene_codex_pins (scene_id, entry_id, created_at) VALUES ('m3-past', 'm3-target', 'now'), ('m3-spoiler', 'm3-target', 'now'), ('m3-current', 'm3-target', 'now'), ('m3-future', 'm3-target', 'now')",
+          params: [],
+        },
+      ],
+      relatedScenesModelRoot,
+    );
+
+    const begin = async (currentSceneId = "m3-current", query = rawQuery) => {
+      const value = ok<RelatedScenesBeginResponse>(
+        await ws.route("related_scenes_begin", {
+          expectedWorkspacePath: ws.workspacePath,
+          projectId,
+          currentSceneId,
+          query,
+        }),
+      );
+      if (value.ir.status === "pending") {
+        ok(
+          await ws.route("related_scenes_release", {
+            operationTicket: value.ir.operationTicket,
+          }),
+        );
+      }
+      expect(JSON.stringify(value)).not.toContain(surface);
+      expect(JSON.stringify(value)).not.toContain(reason);
+      return value.ruleScenes;
+    };
+    const write = async (projectId: string, fields: Record<string, string>) => {
+      const sessionId = "m3-related-test";
+      const retire = "previousRevisionId" in fields;
+      const id = fields.entryId ?? fields.previousRevisionId;
+      return ok<{ id: string }>(
+        await ws.route(
+          retire
+            ? "identity_correction_rule_retire"
+            : "identity_correction_rule_create",
+          {
+            payload: {
+              projectId,
+              ...(retire
+                ? fields
+                : {
+                    fields: {
+                      kind: "must-link-surface",
+                      scopeKind: "any",
+                      surfaceText: surface,
+                      reason,
+                      ...fields,
+                    },
+                  }),
+              context: { sessionId },
+              sessionId,
+              writerSessionId: sessionId,
+              requestId: `m3-related-${retire ? "retire" : "create"}-${id}`,
+              eventUid: `m3-related-${retire ? "retire" : "create"}-event-${id}`,
+              origin: "human",
+              authorityRoute: "human-direct",
+              caller: "human-ui",
+              controls: [
+                "runtime-policy",
+                "actor-context",
+                "typed-writer",
+                "occ",
+                "change-event",
+                "change-feed",
+              ],
+              provenance: null,
+              writesAuthorityProtectedField: false,
+              originalTransactionId: null,
+              undoJournalId: null,
+            },
+          },
+        ),
+      );
+    };
+    const expected = [
+      { sceneId: "m3-past", sceneTitle: "Kavor-1", synopsis: "Norel-1" },
+    ];
+    await write(otherProjectId, { entryId: "m3-foreign" });
+    expect(await begin()).toEqual([]);
+    const rule = await write(projectId, { entryId: "m3-target" });
+    expect(await begin()).toEqual(expected);
+    expect(await begin("m3-missing", nonMatching)).toEqual([]);
+    const conflict = await write(projectId, { entryId: "m3-conflict" });
+    expect(await begin()).toEqual([]);
+    await write(projectId, { previousRevisionId: conflict.id });
+    expect(await begin()).toEqual(expected);
+    await write(projectId, { previousRevisionId: rule.id });
+    expect(await begin()).toEqual([]);
+  },
+);

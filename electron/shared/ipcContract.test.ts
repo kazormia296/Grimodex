@@ -5446,6 +5446,15 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       );
       expect(env).toEqual({ ok: true, value: result });
       expect(agentApplyProseStage).toHaveBeenCalledExactlyOnceWith(payload);
+
+      // 作者の「反映」は、作者の保存と同じ human の出どころで通る。
+      const manual = { ...payload, body: { ...body, origin: "human" } };
+      await dispatchInvoke(
+        command,
+        { payload: manual },
+        { backend, shell: noShell },
+      );
+      expect(agentApplyProseStage).toHaveBeenLastCalledWith(manual);
     });
 
     it.each([
@@ -5463,7 +5472,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         { ...payload, body: { ...body, baseVersion: undefined } },
       ],
       ["baseVersion", { ...payload, body: { ...body, baseVersion: -1 } }],
-      ["origin", { ...payload, body: { ...body, origin: "human" } }],
+      ["origin", { ...payload, body: { ...body, origin: "restore" } }],
       [
         "timelapseDocStepCoverage",
         {
@@ -14121,6 +14130,39 @@ describe("NIR-1 two-result command boundary", () => {
       ownerKey,
       "handle",
     );
+  });
+
+  it("validates the bounded rule scene projection without dropping the begin ticket", async () => {
+    const row = { sceneId: "qirin", sceneTitle: "Kavor", synopsis: "Norel" };
+    const ir = { status: "pending", operationTicket: "ticket" };
+    const send = async (ruleScenes: unknown) =>
+      dispatchInvoke("related_scenes_begin", begin, {
+        backend: {
+          relatedScenesBegin: async () => JSON.stringify({ ir, ruleScenes }),
+        } as unknown as NapiBackendLike,
+        shell: {},
+      });
+    expect(await send([row])).toEqual({
+      ok: true,
+      value: { ir, ruleScenes: [row] },
+    });
+    for (const malformed of [
+      undefined,
+      {},
+      [null],
+      [row, row, row],
+      [{ ...row, reason: "Tavor" }],
+      [{ ...row, sceneId: " " }],
+      [{ ...row, sceneId: "x".repeat(201) }],
+      [{ ...row, sceneTitle: "𐀀".repeat(257) }],
+      [{ ...row, synopsis: "x".repeat(2049) }],
+      [{ ...row, synopsis: 7 }],
+    ]) {
+      expect(await send(malformed)).toEqual({
+        ok: true,
+        value: { ir, ruleScenes: [] },
+      });
+    }
   });
 
   it("rejects malformed begin bindings before Native execution", async () => {
