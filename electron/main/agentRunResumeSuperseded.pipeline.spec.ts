@@ -63,8 +63,16 @@ type NativeBackend = NapiBackendLike &
       | "agentRunUpdateToolCall"
     >
   >;
+
+const addon = path.join(
+  path.resolve(__dirname, "..", ".."),
+  "electron",
+  "native",
+  "grimodex-node",
+  "grimodex-node.node",
+);
 const require = createRequire(import.meta.url);
-const { Backend } = require("../native/grimodex-node/grimodex-node.node") as {
+const { Backend } = require(addon) as {
   Backend: new (appData: string) => NativeBackend;
 };
 const { resume, interruptedStatus } = AGENT_RUN_RESUME_COMMANDS;
@@ -459,7 +467,7 @@ async function resumeFixed(f: Fixture, request: Request, text: string) {
 }
 
 it.each(["rejected", "superseded"] as const)(
-  "%s／failed の回を固定の結果で再開する",
+  "%s／実行失敗の回を固定の結果で再開する",
   async (state) => {
     const f = await openRunFixture(state);
     const { run, interactions, ledger } = f.snapshot();
