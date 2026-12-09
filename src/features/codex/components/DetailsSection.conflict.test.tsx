@@ -71,22 +71,32 @@ let db: DatabaseSync;
 // Only the native IPC boundary is replaced. Check the persisted version at
 // dispatch time, as both native writers do.
 type Payload = Record<string, SQLInputValue>;
+type WriteResult = { ok: true } | { ok: false; error: string };
 const versionConflict = { ok: false, error: "detail value version conflict" };
-function persistDetail(payload: Payload) {
+function persistDetail(payload: Payload): WriteResult {
   expect(payload).toMatchObject({
     operation: "detail.value.upsert",
     entryId: entry.id,
     projectId: entry.projectId,
   });
-  const row = savedDetail(String(payload.definitionId));
-  if (!row) throw new Error("Missing fixture detail row");
+  const definitionId = String(payload.definitionId);
+  const row = savedDetail(definitionId);
+  if (!row) {
+    insertDetail(definitionId, String(payload.value), payload.valueId);
+    return { ok: true };
+  }
+  if (payload.baseVersion === undefined)
+    return { ok: false, error: "baseVersion is required" };
   if (row.version !== payload.baseVersion) return versionConflict;
   db.prepare(
     "UPDATE codex_detail_values SET value = ?, version = version + 1 WHERE id = ?",
   ).run(payload.value, row.id);
   return { ok: true };
 }
-const mutate = vi.fn(persistDetail);
+const mutate =
+  vi.fn<(payload: Payload) => WriteResult | Promise<WriteResult>>(
+    persistDetail,
+  );
 
 const updateEntry = vi.fn((payload: Payload) => {
   const persisted = savedEntry();
@@ -109,11 +119,14 @@ const updateEntry = vi.fn((payload: Payload) => {
   return { ok: true, value: { version } };
 });
 
-const read = vi.fn((sql: string, params: SQLInputValue[]) => {
+function readRows(sql: string, params: SQLInputValue[]) {
   // Preserve duplicate SELECT columns in the joined detail read.
   const rows = db.prepare(`SELECT * FROM (${sql})`).all(...params);
   return { ok: true, value: { rows } };
-});
+}
+const read = vi.fn(async (sql: string, params: SQLInputValue[]) =>
+  readRows(sql, params),
+);
 
 function seedField(id: string, name: string, sortOrder: number) {
   db.prepare(
@@ -121,10 +134,24 @@ function seedField(id: string, name: string, sortOrder: number) {
     (id, project_id, type_slug, name, field_type, sort_order, include_in_context, version)
     VALUES (?, ?, ?, ?, 'text', ?, 0, 0)`,
   ).run(id, entry.projectId, entry.type, name, sortOrder);
+  insertDetail(id, doc(original));
+}
+
+function insertDetail(
+  id: string,
+  value: string,
+  valueId: SQLInputValue = `value-${id}`,
+) {
   db.prepare(
     `INSERT INTO codex_detail_values
     (id, entry_id, definition_id, value, version) VALUES (?, ?, ?, ?, 1)`,
-  ).run(`value-${id}`, entry.id, id, doc(original));
+  ).run(valueId, entry.id, id, value);
+}
+
+function deleteDetail() {
+  db.prepare("DELETE FROM codex_detail_values WHERE definition_id = ?").run(
+    fieldId,
+  );
 }
 
 function savedDetail(id = fieldId) {
@@ -242,10 +269,10 @@ function typeDetail(value: string, id = fieldId) {
   });
 }
 
-async function mountDetails() {
+async function mountDetails(initialText = original) {
   const view = render(<DetailsSection entry={entry} />);
   await screen.findByTestId(`detail-field-${fieldId}`);
-  expect(textEditor().getText()).toBe(original);
+  expect(textEditor().getText()).toBe(initialText);
   vi.useFakeTimers();
   return view;
 }
@@ -262,6 +289,26 @@ function clickFieldAction(action: string, id = fieldId) {
 
 function banner(id = fieldId) {
   return within(field(id)).queryByTestId(bannerId);
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
+async function startDelayedAction(action: string) {
+  const readStarted = deferred();
+  const finishRead = deferred();
+  read.mockImplementationOnce(async (sql, params) => {
+    const result = readRows(sql, params);
+    readStarted.resolve();
+    await finishRead.promise;
+    return result;
+  });
+  await clickFieldAction(action);
+  await readStarted.promise;
+  return () => act(async () => finishRead.resolve());
 }
 
 async function createConflict(id = fieldId) {
@@ -346,6 +393,85 @@ it("同じ値で版だけ進むと、新しい版で一度だけ送り直す", a
   expect(await saveOutcome()).toBeUndefined();
   expect(mutate).toHaveBeenCalledTimes(2);
 });
+
+it("空でない土台の行が削除されると、作り直さず帯で保存を止める", async () => {
+  await mountDetails();
+  typeDetail(local);
+  deleteDetail();
+  await elapse();
+
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(mutate).not.toHaveBeenCalled();
+  expect(savedDetail()).toBeUndefined();
+});
+
+it("空の土台の行が削除されると、行なしを読み直して一度だけ版なしで保存する", async () => {
+  deleteDetail();
+  insertDetail(fieldId, "{}");
+  await mountDetails("");
+  typeDetail(local);
+  deleteDetail();
+  read.mockClear();
+  await elapse();
+
+  expect(read).toHaveBeenCalledWith(
+    expect.stringContaining('inner join "codex_detail_definitions"'),
+    [entry.id],
+  );
+  expect(mutate.mock.calls.map(([payload]) => payload.baseVersion)).toEqual([
+    undefined,
+  ]);
+  expect(savedDetail()).toMatchObject({ value: doc(local), version: 1 });
+  expect(banner()).not.toBeInTheDocument();
+  expect(await saveOutcome()).toBeUndefined();
+});
+
+it("初回保存が Native に届く直前に相手が同じ行を作ると、入力を残して帯を出す", async () => {
+  deleteDetail();
+  await mountDetails("");
+  mutate.mockImplementationOnce((payload) => {
+    expect(savedDetail()).toBeUndefined();
+    insertDetail(fieldId, doc(remote));
+    return persistDetail(payload);
+  });
+  typeDetail(local);
+  await elapse();
+
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(mutate).toHaveBeenCalledTimes(1);
+  expect(savedDetail()).toMatchObject({ value: doc(remote), version: 1 });
+});
+
+it.each([{ content: undefined }, { content: [] }])(
+  "保存先の段落が空なら空の土台と同じ値として送り直す (%j)",
+  async ({ content }) => {
+    deleteDetail();
+    insertDetail(fieldId, "{}");
+    await mountDetails("");
+    typeDetail(local);
+    db.prepare(
+      "UPDATE codex_detail_values SET value = ?, version = 2 WHERE definition_id = ?",
+    ).run(
+      JSON.stringify({
+        type: "doc",
+        content: [{ type: "paragraph", content }],
+      }),
+      fieldId,
+    );
+    await elapse();
+
+    expect(mutate.mock.calls.map(([payload]) => payload.baseVersion)).toEqual([
+      1, 2,
+    ]);
+    expect(savedDetail()).toMatchObject({ value: doc(local), version: 3 });
+    expect(banner()).not.toBeInTheDocument();
+    expect(await saveOutcome()).toBeUndefined();
+  },
+);
 
 it("隣の欄の行が変わっても、編集した欄を一度で保存する", async () => {
   seedField(neighborId, "服装", 1);
@@ -487,6 +613,28 @@ it("再読み込みの読み取りに失敗すると、入力と保留と帯を�
   expect(mutate).toHaveBeenCalledTimes(1);
 });
 
+it("再読み込み中に追記すると帯と入力が残り、保持中にさらに打った値も保存できる", async () => {
+  await mountDetails();
+  await createConflict();
+  const finishReload = await startDelayedAction(reloadId);
+  const more = `${local}と追記`;
+  typeDetail(more);
+  await finishReload();
+
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(more);
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(mutate).toHaveBeenCalledTimes(1);
+
+  const finishKeep = await startDelayedAction(keepId);
+  const newest = `${more}ともう一文`;
+  typeDetail(newest);
+  await finishKeep();
+  expect(savedDetail()).toMatchObject({ value: doc(newest), version: 3 });
+  expect(banner()).not.toBeInTheDocument();
+  expect(await saveOutcome()).toBeUndefined();
+});
+
 it("二つの欄で同時に競合しても、一方の保持はもう一方の行と帯に触れない", async () => {
   seedField(neighborId, "服装", 1);
   await mountDetails();
@@ -535,6 +683,71 @@ it("競合中の欄を開き直すと、相手の変更を上書きせずに入�
   expect(banner()).not.toBeInTheDocument();
   expect(await saveOutcome()).toBeUndefined();
 });
+
+it.each([keepId, reloadId])(
+  "外れた欄の読み取りが終わっても開き直した欄の競合は解消されない (%s)",
+  async (action) => {
+    const old = await mountDetails();
+    await createConflict();
+    const finishRead = await startDelayedAction(action);
+    await act(async () => old.unmount());
+    await act(async () => {
+      render(<DetailsSection entry={entry} />);
+    });
+    expect(textEditor().getText()).toBe(local);
+    expect(banner()).toBeInTheDocument();
+    const reloadNonce = useExternalWriteStore.getState().reloadNonce;
+
+    await finishRead();
+    await elapse(6000);
+
+    expect(banner()).toBeInTheDocument();
+    expect(textEditor().getText()).toBe(local);
+    expect(useExternalWriteStore.getState().reloadNonce).toEqual(reloadNonce);
+    expect(await saveOutcome()).toEqual(expectedSaveFailure);
+    expect(mutate).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([keepId, reloadId])(
+  "開き直した欄の競合を解決すると、外れた欄の同じ鍵の保留も消える (%s)",
+  async (action) => {
+    const old = await mountDetails();
+    const oldWriteStarted = deferred();
+    const finishOldWrite = deferred();
+    mutate.mockImplementationOnce(async (payload) => {
+      oldWriteStarted.resolve();
+      await finishOldWrite.promise;
+      return persistDetail(payload);
+    });
+    typeDetail(local);
+    await act(async () => old.unmount());
+    await oldWriteStarted.promise;
+    await act(async () => {
+      render(<DetailsSection entry={entry} />);
+    });
+    expect(textEditor().getText()).toBe(original);
+    const newDraft = `${local}と開き直して追記`;
+    typeDetail(newDraft);
+    externalDetailWrite(remote);
+    await act(async () => finishOldWrite.resolve());
+    expect(textEditor().getText()).toBe(newDraft);
+    expect(banner()).not.toBeInTheDocument();
+    await elapse();
+    expect(banner()).toBeInTheDocument();
+    expect(await saveOutcome()).toEqual(expectedSaveFailure);
+    expect(mutate).toHaveBeenCalledTimes(2);
+
+    await clickFieldAction(action);
+
+    expect(banner()).not.toBeInTheDocument();
+    const chosen = action === keepId ? newDraft : remote;
+    expect(textEditor().getText()).toBe(chosen);
+    expect(savedDetail()).toMatchObject({ value: doc(chosen) });
+    expect(await saveOutcome()).toBeUndefined();
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+  },
+);
 
 it("競合以外の保存失敗で残った下書きを、開き直した欄で保存する", async () => {
   const view = await mountDetails();
