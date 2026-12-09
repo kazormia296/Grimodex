@@ -55,6 +55,15 @@ fn entry(db: &Database) -> Value {
 }
 
 fn create(db: &Database, name: &str, replay: Replay<'_>) -> Value {
+    create_with_summary(db, name, None, replay)
+}
+
+fn create_with_summary(
+    db: &Database,
+    name: &str,
+    summary: Option<&str>,
+    replay: Replay<'_>,
+) -> Value {
     let mut context = context(
         replay,
         json!({"type": "character", "name": name, "parentId": null}),
@@ -64,7 +73,7 @@ fn create(db: &Database, name: &str, replay: Replay<'_>) -> Value {
     let payload = serde_json::from_value(json!({
         "requestId": context.request_id, "projectId": PROJECT, "sessionId": "sess",
         "surface": "manual", "entryId": ENTRY, "typeSlug": "character", "name": name,
-        "authorshipSpans": [],
+        "summary": summary, "authorshipSpans": [],
     }))
     .unwrap();
     renderer_codex_create_impl(db, payload, context).expect("renderer create")
@@ -140,6 +149,32 @@ fn assert_feed(
         Ok(())
     })
     .unwrap();
+}
+
+#[test]
+fn codex_change_feed_after_digest_matches_current_document_summary() {
+    use grimodex_core::summary_document::summary_doc_from_plain;
+
+    let db = test_db();
+    let summary = "テストの概要";
+    let created = create_with_summary(&db, "Initial", Some(summary), None);
+    assert_eq!(entry(&db)["summary"], summary);
+
+    let document = summary_doc_from_plain(summary);
+    db.with_conn(|conn| {
+        assert_eq!(
+            conn.execute(
+                "UPDATE codex_entries SET summary = ?1 WHERE id = ?2 AND project_id = ?3",
+                rusqlite::params![document, ENTRY, PROJECT],
+            )?,
+            1,
+        );
+        Ok(())
+    })
+    .unwrap();
+    let current = entry(&db);
+    assert_eq!(current["summary"], document);
+    assert_feed(&db, &created, "create", None, Some(&current));
 }
 
 #[test]
