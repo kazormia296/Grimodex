@@ -3,6 +3,8 @@ use rusqlite::Connection;
 
 use super::Database;
 
+mod identity_search;
+
 impl Database {
     pub fn fts_optimize(&self) -> anyhow::Result<()> {
         let conn = self.lock_conn()?;
@@ -353,6 +355,9 @@ impl Database {
             }
         }
 
+        if scope == "all" && lim > 0 {
+            identity_search::augment(&conn, project_id, query, lim as usize, &mut results);
+        }
         Ok(results)
     }
 
