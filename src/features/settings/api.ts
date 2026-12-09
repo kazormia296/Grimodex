@@ -10,6 +10,7 @@ import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 export const NATIVE_OWNED_PROJECT_SETTING_ERROR =
   "NATIVE_OWNED_PROJECT_SETTING";
 export const TIMELAPSE_RESET_SEQUENCE_KEY = "timelapse.resetSequence";
+export const DEFERRED_PROSE_KEY_PREFIX = "editor.deferredProse.";
 
 function assertMutableProjectSettingKey(key: string): void {
   if (key === SCAN_IMPORT_STATE_KEY || key === TIMELAPSE_RESET_SEQUENCE_KEY) {
@@ -29,6 +30,7 @@ function isRecordableProjectSettingKey(key: string): boolean {
   return (
     key !== "editor.tabState" &&
     key !== CODEX_PENDING_REAPPLY_SETTING_KEY &&
+    !key.startsWith(DEFERRED_PROSE_KEY_PREFIX) &&
     !key.startsWith("timelapse.")
   );
 }
@@ -197,5 +199,9 @@ export async function getAllProjectSettings(
     .select()
     .from(projectSettings)
     .where(eq(projectSettings.projectId, projectId));
-  return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  return Object.fromEntries(
+    rows
+      .filter(({ key }) => !key.startsWith(DEFERRED_PROSE_KEY_PREFIX))
+      .map(({ key, value }) => [key, value]),
+  );
 }
