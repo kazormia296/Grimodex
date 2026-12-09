@@ -10,6 +10,7 @@ import CharacterCount from "@tiptap/extension-character-count";
 import Paragraph from "@tiptap/extension-paragraph";
 import { defaultMarkdownSerializer } from "prosemirror-markdown";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { AuthorshipCodeBlock } from "@/features/attribution/AuthorshipCodeBlock";
 import { RubyNode } from "@/features/editor/RubyNode";
 import { EmphasisDotsMark } from "@/features/editor/EmphasisDotsMark";
 import { TcyMark } from "@/features/editor/TcyMark";
@@ -193,12 +194,14 @@ export function getEditorExtensions(
 ): Extensions {
   const extensions: Extensions = [
     StarterKit.configure({
+      codeBlock: false,
       paragraph: false,
       link: {
         openOnClick: false,
         HTMLAttributes: { target: "_blank", rel: "noopener noreferrer" },
       },
     }),
+    AuthorshipCodeBlock,
     ParagraphWithEmptyLineSupport,
     Markdown.configure({ html: true }),
     Placeholder.configure({
@@ -282,7 +285,8 @@ export function getReadonlyEditorExtensions(
 /** Minimal TipTap preset for Sticky note editor. */
 export function getStickyEditorExtensions(): Extensions {
   return [
-    StarterKit,
+    StarterKit.configure({ codeBlock: false }),
+    AuthorshipCodeBlock,
     Markdown.configure({ html: false }),
     Table.configure({ resizable: false }),
     TableRow,
