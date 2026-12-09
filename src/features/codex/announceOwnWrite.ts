@@ -3,8 +3,7 @@ import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 
 /**
- * 開いている面の欄が値を持たない自分の書込み（親の付け外し）と、本文を変えない断片の
- * 取り消しを、版で知らせる。`written` は、その書込みが書いた版と確かめたものを渡す。
+ * 本文系の欄を変えない自分の書込みを、その書込みが書いたと確かめた版で知らせる。
  * 受け手は、手元の版が 1 つ前の時だけ進む。
  */
 export function announceOwnWrite(

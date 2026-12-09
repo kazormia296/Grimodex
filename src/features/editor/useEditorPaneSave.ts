@@ -913,7 +913,10 @@ export function useEditorPaneSave({
     setIsDirtyRef,
   ]);
 
+  const keepDraftOnlyRef = useRef<{ needsBodyChoice: boolean } | null>(null);
   const handleKeepExternalEdit = useCallback(async () => {
+    const detailKeep = keepDraftOnlyRef.current;
+    keepDraftOnlyRef.current = null;
     const snapshot = mutationGate.captureSave();
     if (!snapshot) {
       throw new Error("The editor document is not loaded");
@@ -948,6 +951,18 @@ export function useEditorPaneSave({
         ]?.find((phase) => phase.id === binding.phaseId);
       if (!row) {
         throw new Error(`Codex document '${binding.id}' no longer exists`);
+      }
+      if (detailKeep && isDirtyRef.current) {
+        // 段階の本文は読み込み時の内容と照合できないので、中央で選んでもらう。
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: documentKeyFromBinding(binding),
+          sceneId: binding.id,
+          domain: "codex",
+          opType: "codex.update",
+          entityId: binding.id,
+        });
+        detailKeep.needsBodyChoice = true;
+        return;
       }
       persistedBinding = { ...binding, loadedVersion: row.version ?? 0 };
       storedRow = { content: row.contentOverride };
@@ -1018,7 +1033,12 @@ export function useEditorPaneSave({
     }
     return registerStandaloneKeepMine(
       activeLoadedDocumentKey,
-      handleKeepExternalEdit,
+      async (draftOnly) => {
+        const detailKeep = draftOnly ? { needsBodyChoice: false } : null;
+        keepDraftOnlyRef.current = detailKeep;
+        await handleKeepExternalEdit();
+        return detailKeep?.needsBodyChoice;
+      },
       phaseIdOverride !== undefined,
       () => isDirtyRef.current,
     );

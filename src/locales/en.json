@@ -1170,6 +1170,7 @@
       "fusionCostWarning": "Billed for each panel member plus the judge (roughly 4–5× a single completion with the default setup).",
       "toolProtocolDesc": "Tool-call format for the agent. \"auto\" treats it as Hermes format (in-body <tool_call>) only when the model name contains \"hermes\". Select \"hermes\" explicitly for Qwen, etc.",
       "toolProtocolAuto": "auto (recommended)",
+      "connectionSettingsConflict": "Connection settings changed in another window, so this change was not saved. Review them and try again.",
       "modelInfoAutoUpdate": "Auto-update model information",
       "modelInfoAutoUpdateDesc": "In the packaged app, fetches public model information (context length, capabilities) from raw.githubusercontent.com (GitHub) shortly after each launch and then every 24 hours while the app is running (if a request fails, it is tried up to 3 times in the same cycle; development builds do not fetch). No manuscript text, settings, or API keys are sent. Turn this off to delete the fetched copy and use only the information bundled with the app.",
       "modelInfoAutoUpdateSaveFailed": "Could not save the model information auto-update setting: {{message}}",
@@ -4966,6 +4967,8 @@
   "workspace": {
     "invalidPath": "Workspace \"{{path}}\" does not exist or is invalid. Removed from the list.",
     "openInProgress": "A workspace is already being opened. Please wait for it to finish",
+    "switchBlockedByPanelWindow": "Another window couldn't be closed, so the workspace wasn't switched. Finish your work in that window, close it, and try again.",
+    "restoreBlockedByPanelWindow": "Another window couldn't be closed, so nothing was restored. Finish your work in that window, close it, and try again.",
     "leaseTimeoutHint": "Another app is using this workspace, so the operation could not start. Quit any client that uses the Grimodex MCP (such as Claude Desktop), then open the workspace again.",
     "trustTitle": "Do You Trust This Workspace?",
     "trustMessage": "This workspace was not created by you. It may contain content that could run malicious code.",
