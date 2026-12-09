@@ -8,7 +8,6 @@ import {
 import { useTranslation } from "react-i18next";
 import { Bot, Settings, Plus, X, Layers, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
-import { useAutoSave } from "@/hooks/useAutoSave";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { detailValueToPlainText } from "../detailCleanup";
 import { usePhaseStore } from "../phaseStore";
@@ -33,63 +32,28 @@ import { ManageFieldsDialog } from "./ManageFieldsDialog";
 import { FormFieldSkeletonList } from "@/components/ui/skeleton-patterns";
 import { useProjectStore } from "@/features/project/projectStore";
 
-interface TextFieldProps {
-  definition: CodexDetailDefinition;
-  initialValue: string;
-  entryId: string;
-  loadedVersion: number | null;
-  onVersionChange: (version: number) => void;
-}
+import {
+  useDetailValueSave,
+  type DetailValueBase,
+  type DetailValueFieldProps,
+} from "./useDetailValueSave";
 
-function TextField({
-  definition,
-  initialValue,
-  entryId,
-  loadedVersion,
-  onVersionChange,
-}: TextFieldProps) {
-  const { t } = useTranslation();
-  const [currentValue, setCurrentValue] = useState(initialValue);
-  const loadedVersionRef = useRef(loadedVersion);
-
-  useEffect(() => {
-    loadedVersionRef.current = loadedVersion;
-  }, [loadedVersion]);
-
-  const saveFn = useCallback(async () => {
-    try {
-      const saved = await upsertValue(
-        entryId,
-        definition.id,
-        currentValue,
-        loadedVersionRef.current === null
-          ? undefined
-          : { baseVersion: loadedVersionRef.current },
-      );
-      loadedVersionRef.current = saved.version;
-      onVersionChange(saved.version);
-    } catch (error) {
-      if (error instanceof DetailValueVersionConflictError) {
-        toast.error(t("codex.detail.editConflict"));
-      } else {
-        throw error;
-      }
-    }
-  }, [entryId, definition.id, currentValue, onVersionChange, t]);
-
-  const { schedule } = useAutoSave(saveFn, 2000);
+function TextField(props: DetailValueFieldProps) {
+  const { value, editorKey, change, banner } = useDetailValueSave(props);
 
   return (
-    <div data-testid={`detail-field-${definition.id}`} className="space-y-1">
+    <div
+      data-testid={`detail-field-${props.definition.id}`}
+      className="space-y-1"
+    >
       <CodexContentEditor
+        key={editorKey}
         basic
         compact
-        content={currentValue || "{}"}
-        onContentChange={(val) => {
-          setCurrentValue(val);
-          schedule();
-        }}
+        content={value || "{}"}
+        onContentChange={change}
       />
+      {banner}
     </div>
   );
 }
@@ -298,7 +262,8 @@ interface DetailFieldRowProps {
   definition: CodexDetailDefinition;
   currentValue: string;
   loadedVersion: number | null;
-  onVersionChange: (definitionId: string, version: number) => void;
+  onVersionChange: (definitionId: string, version: number | null) => void;
+  onValueSaved: (definitionId: string, row: DetailValueBase) => void;
   onToggleContext: (def: CodexDetailDefinition) => Promise<void>;
   /** フェーズプレビュー中の解決値（undefined = このフィールドに上書きなし） */
   previewValue?: string | null;
@@ -406,6 +371,7 @@ function DetailFieldRow({
   currentValue,
   loadedVersion,
   onVersionChange,
+  onValueSaved,
   onToggleContext,
   previewValue,
   previewMode,
@@ -561,12 +527,9 @@ function DetailFieldRow({
           {definition.fieldType === "text" && (
             <TextField
               definition={definition}
-              initialValue={currentValue}
               entryId={entryId}
-              loadedVersion={loadedVersion}
-              onVersionChange={(version) =>
-                onVersionChange(definition.id, version)
-              }
+              initial={{ value: currentValue, version: loadedVersion }}
+              onSaved={(row) => onValueSaved(definition.id, row)}
             />
           )}
           {definition.fieldType === "dropdown" && (
@@ -608,7 +571,11 @@ interface DetailsSectionProps {
   activeResolvedDetailValues?: ReadonlyMap<string, string | null> | null;
 }
 
-export function DetailsSection({
+export function DetailsSection(props: DetailsSectionProps) {
+  return <EntryDetailsSection key={props.entry.id} {...props} />;
+}
+
+function EntryDetailsSection({
   entry,
   activePhase = null,
   previewDetailValues = null,
@@ -617,8 +584,8 @@ export function DetailsSection({
   const { t } = useTranslation();
   const [definitions, setDefinitions] = useState<CodexDetailDefinition[]>([]);
   const [valuesMap, setValuesMap] = useState<Map<string, string>>(new Map());
-  const [valueVersions, setValueVersions] = useState<Map<string, number>>(
-    new Map(),
+  const [valueVersions, setValueVersions] = useState(
+    new Map<string, number | null>(),
   );
   const [isLoading, setIsLoading] = useState(true);
   const [isManageOpen, setIsManageOpen] = useState(false);
@@ -791,6 +758,14 @@ export function DetailsSection({
                   next.set(definitionId, version);
                   return next;
                 });
+              }}
+              onValueSaved={(definitionId, row) => {
+                setValuesMap((prev) =>
+                  new Map(prev).set(definitionId, row.value ?? ""),
+                );
+                setValueVersions((prev) =>
+                  new Map(prev).set(definitionId, row.version),
+                );
               }}
               onToggleContext={handleToggleContext}
               previewMode={previewMode}

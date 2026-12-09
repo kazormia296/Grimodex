@@ -1170,6 +1170,7 @@
       "fusionCostWarning": "Billed for each panel member plus the judge (roughly 4–5× a single completion with the default setup).",
       "toolProtocolDesc": "Tool-call format for the agent. \"auto\" treats it as Hermes format (in-body <tool_call>) only when the model name contains \"hermes\". Select \"hermes\" explicitly for Qwen, etc.",
       "toolProtocolAuto": "auto (recommended)",
+      "connectionSettingsConflict": "Connection settings changed in another window, so this change was not saved. Review them and try again.",
       "modelInfoAutoUpdate": "Auto-update model information",
       "modelInfoAutoUpdateDesc": "In the packaged app, fetches public model information (context length, capabilities) from raw.githubusercontent.com (GitHub) shortly after each launch and then every 24 hours while the app is running (if a request fails, it is tried up to 3 times in the same cycle; development builds do not fetch). No manuscript text, settings, or API keys are sent. Turn this off to delete the fetched copy and use only the information bundled with the app.",
       "modelInfoAutoUpdateSaveFailed": "Could not save the model information auto-update setting: {{message}}",
@@ -4387,8 +4388,15 @@
       "composition": "The AI diff could not start while text composition was still in progress.",
       "save": "The AI diff could not start because both panes could not be saved."
     },
+    "proposalApplyFailed": "Could not apply the proposal. The scene text is unchanged.",
+    "proposalApplyUnknown": "Could not confirm whether the proposal was applied. Select Accept to check again.",
+    "proposalApplyConflictRetry": "The scene text changed. It was reloaded and the proposal is shown again.",
+    "proposalApplyConflictReplace": "The scene text changed, so the preview was closed. The proposal is still available.",
     "proposalAlreadyFinalized": "This AI proposal was already applied or discarded elsewhere. The outdated preview has been dismissed.",
     "pendingBlocked": "You have an unconfirmed AI generation. Press Tab to accept or Esc to discard before continuing.",
+    "beatGeneratingBlocked": "Inline AI can't start while a beat is generating. Try again when it finishes.",
+    "driftStopped": "The text changed while the AI result was shown, so it wasn't applied. The generated text stays in the scene as is.",
+    "driftStoppedReplace": "The text changed while the AI result was shown, so it wasn't applied. Both the original and the generated text remain; please review and tidy them.",
     "peerLocked": "This pane is read-only while the other pane is showing an AI diff.",
     "unplacedBeatsLocked": "Unplaced beats can’t be changed in either pane while an AI diff is shown.",
     "additionalPrompt": "Additional instructions (optional)",
@@ -4919,12 +4927,16 @@
     "retry": "Retry saving",
     "export": "Export recovery file",
     "discard": "Discard and close",
-    "exportFailed": "Could not export the recovery file"
+    "exportFailed": "Could not export the recovery file",
+    "switchExportDiscard": "Export, discard, and switch"
   },
   "sceneLoad": {
     "failed": "Failed to load content (saving paused for this document): {{reason}}",
     "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen.",
-    "previousSaveRunning": "The previous save has not finished yet"
+    "previousSaveRunning": "The previous save has not finished yet",
+    "retainedDraft": "You have unsaved text. Choose which version to open.",
+    "restoreDraft": "Restore unsaved text",
+    "openSavedBody": "Open saved text"
   },
   "debugLog": {
     "logCopied": "Logs copied",

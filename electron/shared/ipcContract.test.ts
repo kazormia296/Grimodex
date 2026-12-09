@@ -5446,6 +5446,15 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       );
       expect(env).toEqual({ ok: true, value: result });
       expect(agentApplyProseStage).toHaveBeenCalledExactlyOnceWith(payload);
+
+      // 作者の「反映」は、作者の保存と同じ human の出どころで通る。
+      const manual = { ...payload, body: { ...body, origin: "human" } };
+      await dispatchInvoke(
+        command,
+        { payload: manual },
+        { backend, shell: noShell },
+      );
+      expect(agentApplyProseStage).toHaveBeenLastCalledWith(manual);
     });
 
     it.each([
@@ -5463,7 +5472,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
         { ...payload, body: { ...body, baseVersion: undefined } },
       ],
       ["baseVersion", { ...payload, body: { ...body, baseVersion: -1 } }],
-      ["origin", { ...payload, body: { ...body, origin: "human" } }],
+      ["origin", { ...payload, body: { ...body, origin: "restore" } }],
       [
         "timelapseDocStepCoverage",
         {

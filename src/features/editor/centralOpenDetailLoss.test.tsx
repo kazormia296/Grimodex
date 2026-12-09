@@ -21,9 +21,10 @@ import {
   waitFor,
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
+import type { ReactNode } from "react";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** 帯の「自分の版を残す」の届き先の観測。登録に通し番号を振る。 */
 const keepMine = vi.hoisted(() => ({
@@ -42,9 +43,9 @@ vi.mock("./standaloneKeepMine", async (importOriginal) => {
       const registration = (keepMine.registered += 1);
       return actual.registerStandaloneKeepMine(
         key,
-        () => {
+        (...args) => {
           keepMine.delivered.push(registration);
-          return handler();
+          return handler(...args);
         },
         ...rest,
       );
@@ -122,10 +123,12 @@ import {
 } from "./document/documentKey";
 import {
   _resetRetainedEditorRecoveryDraftsForTests,
+  collectEditorRecoveryDrafts,
   discardDocumentInGroup,
   saveScene,
   announcePersistedBinding,
 } from "./editorSaveRegistry";
+import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
 import { useEditorSessionStore } from "./editorSessionStore";
 import {
   activeDocumentHasExternalConflict,
@@ -189,7 +192,10 @@ const h = Object.assign(paneMockState, {
   failPhase: false,
   failHeld: false,
   /** Phase の読みを待たせる（再読み込みの途中を作る）。 */
-  phaseReadGate: null as Promise<void> | null,
+  phaseReadGate: null as
+    | Promise<void>
+    | (() => Promise<void> | undefined)
+    | null,
   saves: [] as Save[],
 });
 
@@ -232,7 +238,8 @@ function installBridge() {
           return { ok: true, value: { rows: [{ project_id: PROJECT_ID }] } };
         }
         if (h.phase && /from "codex_entry_phases"/.test(sql)) {
-          if (h.phaseReadGate) await h.phaseReadGate;
+          const gate = h.phaseReadGate;
+          if (gate) await (typeof gate === "function" ? gate() : gate);
           return {
             ok: true,
             value: { rows: [columnsOf(codexEntryPhases, h.phase)] },
@@ -273,7 +280,7 @@ function installBridge() {
         const { summaryOverride, contentOverride, baseVersion } = args.payload;
         const version = Number(h.phase.version);
         if (Number(baseVersion) !== version) {
-          return { ok: false, error: "PHASE_VERSION_CONFLICT" };
+          return { ok: false, error: "phase version conflict" };
         }
         h.phase = {
           ...h.phase,
@@ -2455,11 +2462,8 @@ describe(
         ? (h.phase!.summaryOverride as string)
         : plainText(h.phase!.contentOverride as string);
     const before = (field: Field) => (field === "summary" ? "s0" : "phase.");
-    const phaseKey = (id: string): DocumentKey => ({
-      kind: "codex",
-      id,
-      phaseId: "phase-1",
-    });
+    const phaseKey = (id: string) =>
+      ({ kind: "codex", id, phaseId: "phase-1" }) satisfies DocumentKey;
     const button = (view: View, which: "keep" | "reload") =>
       view.container.querySelector(
         `[data-testid="external-edit-${which}"]`,
@@ -2949,6 +2953,224 @@ describe(
       useExternalWriteStore
         .getState()
         .conflicts.map((conflict) => conflict.documentKey);
+
+    it.each([
+      ["詳細欄だけの帯から", false],
+      ["後から共有の帯も届いた時に", true],
+    ])(
+      "%s「保持」を一度押すと要約だけを保存し、中央で本文の選択を求める",
+      async (_label, shared) => {
+        const { a } = seed();
+        seedPhase(a);
+        const center = await openTab(a, "phase.");
+        const centerBanner = render(
+          <ExternalEditConflictBanner nodeId={a} documentKey={phaseKey(a)} />,
+        );
+        const detail = await openDetail(a, "phase.", false);
+        await type(center.editor, "[C]");
+        expect(
+          useEditorSessionStore.getState().isDocumentDirty(phaseKey(a)),
+        ).toBe(true);
+
+        h.phase = {
+          ...h.phase!,
+          summaryOverride: "outside summary",
+          contentOverride: pmDoc("outside body"),
+          version: 1,
+        };
+        await edit(detail, "summary");
+        const draftKey = detailDraftKey(phaseKey(a));
+        await waitFor(() => expect(button(detail, "keep")).not.toBeNull(), {
+          timeout: 8_000,
+        });
+        expect(conflictKeys()).toEqual([draftKey]);
+        expect(button(centerBanner, "keep")).toBeNull();
+        expect(stored("summary")).toBe("outside summary");
+        if (shared) {
+          pushOther(a, "phase-1");
+          expect(conflictKeys()).toEqual([draftKey, phaseKey(a)]);
+        }
+
+        await act(async () => fireEvent.click(button(detail, "keep")!));
+        await waitStored("summary", "s0[S]");
+        await waitFor(() =>
+          expect(conflictKeys()).not.toContainEqual(draftKey),
+        );
+        await act(async () => flushAllAutoSaves().catch(() => {}));
+
+        expect(stored("content")).toBe("outside body");
+        expect(center.editor.state.doc.textContent).toBe("phase.[C]");
+        expect(conflictKeys()).toEqual([phaseKey(a)]);
+        expect(button(centerBanner, "keep")).not.toBeNull();
+      },
+    );
+
+    describe("段階の衝突を中央リボンで解く", () => {
+      beforeEach(async () => {
+        const { EditorPaneRibbon } =
+          await vi.importActual<typeof import("./EditorPaneRibbon")>(
+            "./EditorPaneRibbon",
+          );
+        h.Ribbon = EditorPaneRibbon;
+      });
+      afterEach(() => {
+        h.Ribbon = null;
+      });
+
+      async function rejectSummary(
+        a: string,
+        editor: TiptapEditor,
+        detail: View,
+      ) {
+        await type(editor, "[C]");
+        h.phase = {
+          ...h.phase!,
+          summaryOverride: "outside summary",
+          contentOverride: pmDoc("outside body"),
+          version: 1,
+        };
+        await edit(detail, "summary");
+        await waitFor(
+          () => expect(conflictKeys()).toEqual([detailDraftKey(phaseKey(a))]),
+          { timeout: 8_000 },
+        );
+      }
+
+      it.each([
+        ["編集中の内容を保持", "keep", "phase.[C]"],
+        ["DB から再読み込み", "reload", "outside body"],
+      ] as const)(
+        "詳細欄の保持後、中央で「%s」を選んでから打ち足した本文も保存する",
+        async (_label, choice, text) => {
+          const { a } = seed();
+          seedPhase(a);
+          const center = await openTab(a, "phase.");
+          const detail = await openDetail(a, "phase.", false);
+          await rejectSummary(a, center.editor, detail);
+          expect(button(center.view, choice)).toBeNull();
+
+          await act(async () => fireEvent.click(button(detail, "keep")!));
+          await waitFor(
+            () => {
+              expect(conflictKeys()).toEqual([phaseKey(a)]);
+              expect(button(center.view, choice)).not.toBeNull();
+            },
+            { timeout: 8_000 },
+          );
+          expect(stored("summary")).toBe("s0[S]");
+          expect(stored("content")).toBe("outside body");
+
+          await act(async () => fireEvent.click(button(center.view, choice)!));
+          await waitFor(() => expect(conflictKeys()).toEqual([]), {
+            timeout: 8_000,
+          });
+          await act(async () => flushAllAutoSaves());
+          expect(center.editor.getText()).toBe(text);
+          expect(stored("content")).toBe(text);
+          expect(stored("summary")).toBe("s0[S]");
+
+          await type(center.editor, "[N]");
+          await act(async () => flushAllAutoSaves());
+          expect(stored("content")).toBe(`${text}[N]`);
+          expect(stored("summary")).toBe("s0[S]");
+          expect(button(center.view, choice)).toBeNull();
+        },
+      );
+
+      it("段階を読み直す途中で広い中央を外すと、開き直した中央は選択肢を出し、「戻す」を選ぶと帯つきで稿が戻る", async () => {
+        const { a } = seed();
+        seedPhase(a);
+        const entry = useCodexStore.getState().selectedEntry!;
+        const centerPane = (
+          <EditorPane
+            nodeId={a}
+            contentType="codex"
+            groupIndex={0}
+            onFocus={() => {}}
+            phaseIdOverride="phase-1"
+          />
+        );
+        const ready = vi.fn();
+        const details = (center: "mounted" | "none" | "preparing") => (
+          <CodexDetailContent
+            entry={entry}
+            center={center}
+            onCenterReady={ready}
+            onDelete={() => {}}
+          />
+        );
+        const center = render(centerPane);
+        const editor = () => h.editors[0] as TiptapEditor;
+        await waitTab(editor, "phase.");
+        const detail = render(details("mounted"));
+        await rejectSummary(a, editor(), detail);
+
+        const read = gate();
+        const priorDeliveries = keepMine.delivered.length;
+        h.phaseReadGate = () => {
+          if (keepMine.delivered.length === priorDeliveries) return;
+          h.phaseReadGate = null;
+          return read.promise;
+        };
+        await act(async () => fireEvent.click(button(detail, "keep")!));
+        await waitFor(() => expect(h.phaseReadGate).toBeNull());
+        expect(stored("summary")).toBe("s0[S]");
+        expect(conflictKeys()).toEqual([detailDraftKey(phaseKey(a))]);
+
+        center.unmount();
+        detail.rerender(details("none"));
+        expect(center.container).toBeEmptyDOMElement();
+        await keepMineInStandaloneEditor(phaseKey(a));
+        expect(keepMine.delivered).toHaveLength(priorDeliveries + 1);
+        expect(conflictKeys()).toEqual([detailDraftKey(phaseKey(a))]);
+        await act(async () => read.open());
+        await waitFor(() => expect(conflictKeys()).toEqual([phaseKey(a)]));
+        await waitDetail(detail, "outside body", true);
+        expect(collectEditorRecoveryDrafts()).toMatchObject([
+          { documentId: a, plainText: "phase.[C]" },
+        ]);
+
+        detail.rerender(details("preparing"));
+        await waitFor(() => expect(ready).toHaveBeenCalled());
+        detail.rerender(details("mounted"));
+        const first = h.editors.length;
+        const reopened = render(centerPane);
+        // 開き直した中央は、未保存の稿があるので、選ぶまで打てず選択肢を出す
+        // （この試験の EditorPaneViewport は模擬なので、渡った選択肢を自分で描く）。
+        const offered = await waitFor(
+          () => {
+            const choice = (
+              h.titles.at(-1) as unknown as
+                | { loadFailure?: { choice?: ReactNode } }
+                | undefined
+            )?.loadFailure?.choice;
+            expect(choice).toBeTruthy();
+            return choice;
+          },
+          { timeout: 10_000 },
+        );
+        const chooser = render(<>{offered}</>);
+        await act(async () => {
+          fireEvent.click(
+            chooser.getByRole("button", {
+              name: i18next.t("sceneLoad.restoreDraft"),
+            }),
+          );
+        });
+        await waitTab(() => h.editors[first] as TiptapEditor, "phase.[C]");
+        expect(button(reopened, "keep")).not.toBeNull();
+        expect(stored("content")).toBe("outside body");
+        expect(stored("summary")).toBe("s0[S]");
+        await act(async () => {
+          await expect(
+            flushAllAutoSaves({ preexistingDraft: true }),
+          ).rejects.toThrow();
+        });
+        expect(collectEditorRecoveryDrafts()).toMatchObject([
+          { documentId: a, plainText: "phase.[C]" },
+        ]);
+      });
+    });
 
     it("中央が同じ phase を持つ時に「保持」を選ぶと、戻した要約と中央の本文の両方が残る", async () => {
       const { center, view } = await phaseBannerBesideCenter();

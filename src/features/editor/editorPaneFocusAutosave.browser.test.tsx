@@ -203,6 +203,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
+import { _resetRetainedEditorRecoveryDraftsForTests } from "./editorSaveRegistry";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import { toast } from "sonner";
 import { runExclusiveDocumentMutation } from "./document/documentSaveCoordinator";
@@ -388,6 +389,7 @@ afterEach(async () => {
   cleanup();
   await nextFrame();
   _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetTimelapseBodyWriteTailsForTests();
   _resetRecorderForTests();
   delete (window as unknown as { grimodex?: unknown }).grimodex;

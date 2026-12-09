@@ -1271,6 +1271,7 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
   if (before.kind !== "candidate" || after.kind !== "candidate")
     throw new Error("expected candidates");
   expect(before).toEqual(after);
+  expect(after.hasReissueCard).toBe(false);
   expect(after.batch.turns.at(-1)?.results).toMatchObject([
     { toolUseId: fixedCall.toolCallId, isError: true },
   ]);
@@ -1283,7 +1284,7 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
     expect.any(Number),
     { providerId: f.row.modelProviderId, endpointHash: f.row.endpointHash },
     after.ledger,
-    f.ledgerEntry.executionId,
+    undefined,
   );
   const [, , checkpoint, , , ledger] = f.adoptResume.mock.calls[0];
   expect(checkpoint.value).toBe(after.adopted);
@@ -1330,6 +1331,44 @@ it("最後の turn の結果がすべて固定された場合は executionId を
   });
   expect(f.adoptResume).toHaveBeenCalledOnce();
   expect(f.adoptResume.mock.calls[0][6]).toBeUndefined();
+});
+
+it("最後の応答に再発行するカードがあると executionId を渡す", async () => {
+  const f = await batchFixture();
+  f.state.ledger = [
+    {
+      ...f.ledgerEntry,
+      name: "update_foreshadow",
+      capabilityState: "awaiting_approval",
+    },
+  ];
+  f.backend.agentRunReadInteractions.mockResolvedValue(
+    JSON.stringify([
+      {
+        interactionId: "approval",
+        toolCallId: f.ledgerEntry.toolCallId,
+        kind: "approval",
+        status: "pending",
+        resolution: null,
+        version: 1,
+      },
+    ]),
+  );
+
+  await expect(f.resume()).resolves.toMatchObject({
+    status: "claimed",
+    bundle: {
+      batch: {
+        phase: "batch",
+        turns: [
+          expect.anything(),
+          { toolUses: [{ id: f.ledgerEntry.toolCallId }], results: [] },
+        ],
+      },
+    },
+  });
+  expect(f.adoptResume).toHaveBeenCalledOnce();
+  expect(f.adoptResume.mock.calls[0][6]).toBe(f.ledgerEntry.executionId);
 });
 
 it.each(["awaiting_response", "最後より前の turn"])(

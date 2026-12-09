@@ -27,13 +27,9 @@ export function HeroReading({
   const cancelNextBlurRef = useRef(false);
 
   const editingRef = useRef(false);
-  const shownNameRef = useRef(name);
   useEffect(() => {
-    const renamed = shownNameRef.current !== name;
-    shownNameRef.current = name;
-    // 打っている途中に改名が届いても、打ちかけは残す（離れた時に新しい名前の読みになる）。
-    if (renamed && editingRef.current) return;
-    editingRef.current = false;
+    // 改名や読みの取り消しが届いても、打ちかけは確定まで残す。
+    if (editingRef.current) return;
     setDraft(representative);
   }, [name, representative]);
 

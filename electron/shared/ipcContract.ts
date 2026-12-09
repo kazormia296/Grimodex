@@ -24,6 +24,11 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
+  AI_KEY_DESTINATION_CHANGED,
+  AI_SETTINGS_CONFLICT,
+} from "./aiSettingsRoute.js";
+import { saveAiSettings } from "./aiSettingsSave.js";
+import {
   RELATED_RULE_SCENE_LIMITS,
   type RelatedRuleScene,
   type RelatedScenesBeginResponse,
@@ -84,6 +89,8 @@ import {
 import { parseWorkspaceRestoreOutcome } from "./workspaceRestoreOutcome.js";
 
 export type IpcErrorCode =
+  | typeof AI_SETTINGS_CONFLICT
+  | typeof AI_KEY_DESTINATION_CHANGED
   | "WORKSPACE_SWITCHING"
   | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
@@ -253,6 +260,12 @@ export function classifyKnownIpcError(
     message,
     outcome: "failed" as const,
   };
+  if (
+    message === AI_SETTINGS_CONFLICT ||
+    message === AI_KEY_DESTINATION_CHANGED
+  ) {
+    return { ...base, code: message, retryable: false };
+  }
   if (message.includes("WORKSPACE_SWITCHING")) {
     return { ...base, code: "WORKSPACE_SWITCHING", retryable: true };
   }
@@ -1716,6 +1729,7 @@ export interface NapiBackendLike {
   // optional は旧 .node とのバージョンスキューを型境界で表すため。コマンド実行時は
   // requireNapiMethod が必ず存在確認し、欠落を明示エラーにする。
   saveAiSettings?(settings: unknown): Promise<void>;
+  setAsideBrokenAiSettings?(): boolean; // main が足す。Native には無い。
   sendInlineAiStream?(
     args: unknown,
     settings: unknown,
@@ -7017,11 +7031,7 @@ function requireApplyProseStagePayload(args: CommandArgs): CommandArgs {
     command,
   );
   requirePresent(body, "baseVersion", command);
-  if (body.origin !== "ai-apply") {
-    throw new Error(
-      `invalid args \`origin\` for command \`${command}\`: expected ai-apply`,
-    );
-  }
+  // 出どころは上の共通の検査が human／ai-apply に限る（作者の反映は human）。
   return payload;
 }
 
@@ -13792,14 +13802,14 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   // AI Phase 3b。inline/agent/test は必須キー規則、models だけoptional lookup。
   save_ai_settings: {
-    run: async (b, a) => {
-      await requireNapiMethod(
-        b,
-        b.saveAiSettings,
-        "saveAiSettings",
-      )(requirePresent(a, "settings", "save_ai_settings"));
-      return null;
-    },
+    run: (b, a) =>
+      saveAiSettings(
+        requirePresent(a, "settings", "save_ai_settings"),
+        a.before,
+        () => b.getAiSettings(),
+        requireNapiMethod(b, b.saveAiSettings, "saveAiSettings"),
+        () => b.setAsideBrokenAiSettings?.(),
+      ),
   },
   send_inline_ai_stream: {
     run: async (b, a, d) => {

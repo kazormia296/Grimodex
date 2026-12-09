@@ -473,6 +473,11 @@ it.each<[string, (candidate: Candidate) => Partial<Candidate>, boolean]>([
   ["digest", () => ({ digest: "different" }), false],
   ["batch", ({ batch }) => ({ batch: { ...batch, turns: [] } }), false],
   [
+    "カードの再発行",
+    ({ hasReissueCard }) => ({ hasReissueCard: !hasReissueCard }),
+    false,
+  ],
+  [
     "adopted",
     ({ adopted }) => ({ adopted: { ...adopted, injection: undefined } }),
     false,
