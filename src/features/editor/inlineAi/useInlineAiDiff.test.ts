@@ -424,3 +424,100 @@ describe("useInlineAiDiff", () => {
     ]);
   });
 });
+
+describe("useInlineAiDiff：確定の取り消し", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useInlineAiStore.getState().reset();
+    useTreeStore.setState({ activeSceneId: "scene-1", projectId: "project-1" });
+    useProjectStore.setState({ currentProjectId: null, projects: [] });
+    seedWritableProject();
+  });
+
+  afterEach(() => {
+    hookUnmounts.splice(0).forEach((unmount) => unmount());
+    createdEditors.splice(0).forEach((editor) => {
+      if (!editor.isDestroyed) editor.destroy();
+    });
+  });
+
+  /** 生成した文を履歴に残さず入れ、ストアに「挿入済みの範囲」として覚えさせる。 */
+  function generateAt(editor: Editor, pos: number, text: string) {
+    useInlineAiStore.getState().startGeneration({
+      commandId: "continue",
+      mode: "insert",
+      originalRange: null,
+      originalText: "",
+      insertPos: pos,
+      abortController: new AbortController(),
+    });
+    useInlineAiStore.getState().appendChunk(text);
+    editor.view.dispatch(
+      editor.state.tr
+        .insertText(text, pos)
+        .setMeta("inlineAiInsert", true)
+        .setMeta("programmaticInsert", true)
+        .setMeta("addToHistory", false),
+    );
+    useInlineAiStore
+      .getState()
+      .setGeneratedRange({ from: pos, to: pos + text.length });
+    useInlineAiStore.getState().finishGeneration("claude-sonnet-4-6");
+  }
+
+  it("範囲の文字が生成した文と同じなら、取り消し 1 回で確定の前に戻る", () => {
+    const editor = makeEditor("<p>作者の文。</p>");
+    const { result } = renderInlineAiDiffHook(editor);
+    generateAt(editor, 6, "生成");
+
+    act(() => result.current.accept());
+    expect(getText(editor)).toBe("作者の文。生成");
+    expect(findAuthorshipAt(editor, 7)?.source).toBe("ai");
+
+    act(() => {
+      editor.commands.undo();
+    });
+    expect(getText(editor)).toBe("作者の文。");
+    act(() => {
+      editor.commands.redo();
+    });
+    expect(getText(editor)).toBe("作者の文。生成");
+    expect(findAuthorshipAt(editor, 7)?.source).toBe("ai");
+  });
+
+  it("別の書き込みで範囲が動いて文字が違う時は、取り消しても作者の文を失わない", () => {
+    const editor = makeEditor("<p>作者の文。</p>");
+    const { result } = renderInlineAiDiffHook(editor);
+    generateAt(editor, 6, "生成");
+    // 生成の途中で、範囲の前に別の書き込み（ビートの追記など）が入り、範囲が動く。
+    editor.view.dispatch(
+      editor.state.tr
+        .insertText("前", 1)
+        .setMeta("programmaticInsert", true)
+        .setMeta("addToHistory", false),
+    );
+    expect(getText(editor)).toBe("前作者の文。生成");
+
+    act(() => result.current.accept());
+    act(() => {
+      editor.commands.undo();
+    });
+
+    expect(getText(editor)).toBe("前作者の文。生成");
+  });
+
+  it("段落の外への挿入で範囲が 1 つずれても、取り消しで文を失わない", () => {
+    const editor = makeEditor("<p>作者の文。</p>");
+    const { result } = renderInlineAiDiffHook(editor);
+    // 先頭（段落の外）への挿入は段落が作られ、挿入した範囲は文字数より後ろまで及ぶ。
+    generateAt(editor, 0, "生成");
+    expect(getText(editor)).toBe("生成\n作者の文。");
+
+    act(() => result.current.accept());
+    act(() => {
+      editor.commands.undo();
+    });
+
+    expect(getText(editor)).toBe("生成\n作者の文。");
+  });
+});

@@ -1,4 +1,7 @@
-import { STAGED_PROSE_PREVIEW } from "./inlineAi/stagedProsePreview";
+import {
+  STAGED_PROSE_PREVIEW,
+  TIMELAPSE_STEPS,
+} from "./inlineAi/stagedProsePreview";
 import type { Transaction } from "@tiptap/pm/state";
 import { extractUnplacedBeatPreview } from "@/features/editor/beat/unplacedBeatPreview";
 import { transactionTouchesSceneBeat } from "@/features/editor/beat/transactionTouchesSceneBeat";
@@ -217,6 +220,8 @@ export function handleSceneEditorTransaction(
       // editor's synchronous editable/admission guard.
       return;
     }
+    const recordedSteps: Transaction["steps"] =
+      transaction.getMeta(TIMELAPSE_STEPS) ?? transaction.steps;
     if (isStagedForeshadowRefresh) {
       // Foreshadow refresh positions include the transient proposal, which is absent from replay.
       timelapseDescriptor!.captureAccumulator.markBroken();
@@ -234,7 +239,7 @@ export function handleSceneEditorTransaction(
             ? { documentStorage: binding.storage }
             : {}),
           payload: {
-            steps: serializeTransactionSteps(transaction.steps),
+            steps: serializeTransactionSteps(recordedSteps),
           },
         });
         if (receipt?.document) {

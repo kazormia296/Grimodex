@@ -37,6 +37,7 @@ import {
   STAGED_PROSE_COMMITTED,
   writeInlineAiAcceptance,
 } from "./stagedProsePreview";
+import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
 
 export interface StagedProseApply {
   snapshot: SaveSnapshot;
@@ -284,15 +285,17 @@ export async function applyStagedProse(
           isCurrentScope: scopeIsCurrent,
           project() {
             if (!samePreview()) return false;
-            const transaction = acceptTransaction();
+            const acceptance = acceptTransaction();
+            const strip = editor.state.tr;
+            preview.inverse.forEach((step) => strip.step(step));
             clearStagedProsePreview(editor, sessionId);
             useInlineAiStore.getState().reset();
             closedDuringProjection = true;
-            editor.view.dispatch(
-              transaction
-                .setMeta("inlineAiDiffUpdate", true)
-                .setMeta(STAGED_PROSE_COMMITTED, true),
-            );
+            screenBehindStore = true;
+            dispatchAsOneUndoStep(editor, strip, acceptance, {
+              inlineAiDiffUpdate: true,
+              [STAGED_PROSE_COMMITTED]: true,
+            });
             screenBehindStore = !editor.state.doc.eq(doc);
             // 未配置ビートは保存済みの値にそろえる。食い違った画面から
             // 「保持」で保存しても、外れた配置済みのビートを失わない。

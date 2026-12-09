@@ -51,6 +51,7 @@ import {
 } from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { STAGED_PROSE_COMMITTED } from "./inlineAi/stagedProsePreview";
+import { INLINE_AI_COMMANDS } from "./inlineAi/inlineAiCommands";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
 import {
   guardInlineAiBeforeLeave,
@@ -67,6 +68,34 @@ const harness = vi.hoisted(() => ({
   toasts: [] as string[],
   toastError: vi.fn(),
   toastDismiss: vi.fn(),
+  recorded: [] as unknown[][],
+}));
+
+vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/timelapse/recorder")>();
+  return {
+    ...actual,
+    recordChangeEvent: (
+      input: Parameters<typeof actual.recordChangeEvent>[0],
+    ) => {
+      if (input.opType === "doc.step") {
+        harness.recorded.push((input.payload as { steps: unknown[] }).steps);
+      }
+      return actual.recordChangeEvent(input);
+    },
+  };
+});
+vi.mock("./inlineAi/inlineAiApi", () => ({
+  generateInlineAi: async (
+    _command: unknown,
+    _context: unknown,
+    onChunk: (chunk: string) => void,
+  ) => {
+    onChunk("白い鳥が");
+    onChunk("飛び立った。");
+    return { stopReason: "end", model: "test-model", promptText: "" };
+  },
 }));
 
 vi.mock("sonner", () => {
@@ -175,6 +204,8 @@ let recoveryReadFailures: number;
 let recoveryReads: number;
 let recoveryReadGate: ReturnType<typeof deferred> | null;
 let foreshadowVersion: number | null;
+/** 本文の保存が返す、版の進んだ伏線。 */
+let savedForeshadows: { id: string; version: number }[];
 let duringSidecarRead: (() => void) | undefined;
 let atomicPayloads: SaveSceneBodyBundlePayload[];
 let bodyReads: number;
@@ -285,7 +316,7 @@ function installBridge() {
           unplacedBeatPreview: null,
           contentVersion: body.version,
           contentUpdatedAt: body.updatedAt,
-          foreshadowRows: [],
+          foreshadowRows: savedForeshadows,
           dbTransactionCount: 1,
         });
       }
@@ -495,6 +526,7 @@ beforeEach(() => {
   recoveryReadFailures = recoveryReads = 0;
   recoveryReadGate = null;
   foreshadowVersion = null;
+  savedForeshadows = [];
   duringSidecarRead = undefined;
   bodyReads = 0;
   discards = 0;
@@ -712,8 +744,7 @@ describe("作者の本文提案の反映", () => {
     act(() => {
       expect(ed.commands.undo()).toBe(true);
     });
-    expect(ed.state.doc.textContent).toContain(ORIGINAL.slice(0, 2));
-    expect(ed.state.doc.textContent).toContain(PROPOSAL);
+    expect(ed.state.doc.textContent).toBe(ORIGINAL);
     await waitFor(() =>
       expect(saves.map(({ baseVersion }) => baseVersion)).toEqual([0, 1]),
     );
@@ -1369,5 +1400,248 @@ describe("作者の本文提案の反映", () => {
     await waitFor(() => expect(staging).toBe("accepted"));
     expect(body.content).toContain(ORIGINAL);
     expect(body.content).toContain(PROPOSAL);
+  }, 20_000);
+});
+
+describe("確定の後の取り消し", () => {
+  const editor = () => useEditorStore.getState().editor!;
+  const stored = () => editor().schema.nodeFromJSON(JSON.parse(body.content));
+  const replay = (from: ProseMirrorNode, steps: unknown[]) =>
+    steps.reduce<ProseMirrorNode>(
+      (doc, step) => Step.fromJSON(editor().schema, step).apply(doc).doc!,
+      from,
+    );
+  const settle = () =>
+    act(async () => {
+      await flushAllAutoSaves();
+      await awaitAllPendingSceneWrites();
+    });
+  const step = async (command: "undo" | "redo") => {
+    act(() => {
+      editor().commands[command]();
+    });
+    await settle();
+  };
+  const type = () => {
+    editor().commands.insertContentAt(
+      editor().state.doc.content.size - 1,
+      "先の打鍵。",
+    );
+  };
+  /** 保存と画面が同じで、期待の本文であること。 */
+  const expectBody = (expected: ProseMirrorNode) => {
+    expect(editor().getJSON()).toEqual(expected.toJSON());
+    expect(stored().toJSON()).toEqual(expected.toJSON());
+  };
+  const watchUpdates = () => {
+    const seen: unknown[] = [];
+    editor().on("update", ({ editor: e }) => seen.push(e.getJSON()));
+    return seen;
+  };
+  const aiMarks = (doc: ProseMirrorNode) => {
+    const found: unknown[] = [];
+    doc.descendants((node) => {
+      for (const mark of node.marks) {
+        if (mark.type.name === "authorship" && mark.attrs.source === "ai") {
+          found.push([node.text, mark.attrs.model, mark.attrs.traceId]);
+        }
+      }
+    });
+    return found;
+  };
+
+  beforeEach(() => {
+    harness.recorded.length = 0;
+  });
+
+  it.each([
+    ["append", null],
+    ["insert", null],
+    ["replace", null],
+    ["replace", 3],
+  ] as const)(
+    "提案の %s は取り消し 1 回で反映の前に戻り、やり直せる（伏線の版 %s）",
+    async (kind, version) => {
+      mode = kind;
+      foreshadowVersion = version;
+      render(<Workspace />);
+      let caret: unknown;
+      await openScene(ORIGINAL, true, () => {
+        type();
+        caret = editor().state.selection.toJSON();
+      });
+      const before = stored();
+      expect(before.textContent).toBe(ORIGINAL + "先の打鍵。");
+      harness.recorded.length = 0;
+      const seen = watchUpdates();
+
+      await apply();
+      await waitFor(() => expect(staging).toBe("accepted"));
+      await waitFor(() => expect(diff()).toBeNull());
+      const after = editor().state.doc;
+      const marks = aiMarks(after);
+      expect(marks).toHaveLength(1);
+      // 差分を戻しただけの本文は、画面の更新にも保存にも出ない。
+      expect(seen).toEqual([after.toJSON()]);
+      await settle();
+      expectBody(after);
+
+      await step("undo");
+      expectBody(before);
+      expect(editor().state.selection.toJSON()).toEqual(caret);
+      // 反映の分は保存と一緒に、取り消しとやり直しは打鍵と同じ経路で記録する。
+      const timeline = () => [
+        ...(atomicPayloads.at(-1)?.timelapseSteps ?? []),
+        ...harness.recorded.flat(),
+      ];
+      expect(replay(before, timeline()).toJSON()).toEqual(before.toJSON());
+      await step("redo");
+      expectBody(after);
+      expect(aiMarks(stored())).toEqual(marks);
+
+      const recorded = timeline();
+      expect(harness.recorded).toHaveLength(2);
+      expect(replay(before, recorded).toJSON()).toEqual(after.toJSON());
+
+      // 反映より前の打鍵の履歴も残る。
+      await step("undo");
+      await step("undo");
+      expect(editor().state.doc.textContent).toBe(ORIGINAL);
+    },
+    20_000,
+  );
+
+  it("反映の保存で伏線の版が進んでも、取り消し 1 回で反映の前の文に戻る", async () => {
+    foreshadowVersion = 3;
+    render(<Workspace />);
+    await openScene(ORIGINAL, true);
+    const versions = () => {
+      const found: unknown[] = [];
+      editor().state.doc.descendants((node) => {
+        for (const mark of node.marks) {
+          if (mark.type.name === "foreshadowPayoff")
+            found.push(mark.attrs.baseVersion);
+        }
+      });
+      return found;
+    };
+    savedForeshadows = [{ id: "foreshadow-1", version: 4 }];
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    await waitFor(() => expect(versions()).toEqual([4]));
+    await settle();
+
+    act(() => {
+      editor().commands.undo();
+    });
+    expect(editor().state.doc.textContent).toBe(ORIGINAL);
+    // 版の取込みは取り消されない。
+    expect(versions()).toEqual([4]);
+    await settle();
+    expect(stored().textContent).toBe(ORIGINAL);
+  }, 20_000);
+
+  it.each([
+    ["continue", false],
+    ["continue", true],
+    ["rewrite", false],
+  ] as const)(
+    "インライン AI の %s は取り消し 1 回で確定の前に戻り、やり直せる（文の途中 %s）",
+    async (id, middle) => {
+      staging = null;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false, type);
+      act(() => {
+        if (id === "rewrite") {
+          editor().commands.setTextSelection({ from: 1, to: 3 });
+        } else if (middle) {
+          editor().commands.setTextSelection(3);
+        }
+      });
+      await settle();
+      const before = editor().state.doc;
+      expectBody(before);
+      // 差分を出すとカーソルは生成した文の末尾へ移る。取り消すと元の位置、
+      // 書き換えは元の選択の末尾に戻る。
+      const caret =
+        id === "rewrite"
+          ? { type: "text", anchor: 3, head: 3 }
+          : editor().state.selection.toJSON();
+      harness.recorded.length = 0;
+      const command = INLINE_AI_COMMANDS.find((item) => item.id === id)!;
+      act(() => {
+        editor().view.dom.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command },
+            bubbles: true,
+          }),
+        );
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      // 差分の間は、持ち主の画面への打鍵は入らない。
+      const shown = editor().state.doc;
+      act(() => {
+        editor().commands.insertContent("打てない");
+      });
+      expect(editor().state.doc.eq(shown)).toBe(true);
+      const seen = watchUpdates();
+
+      await apply();
+      const after = editor().state.doc;
+      const marks = aiMarks(after);
+      expect(marks).toHaveLength(1);
+      expect(seen).toEqual([after.toJSON()]);
+      await settle();
+      expectBody(after);
+
+      await step("undo");
+      expectBody(before);
+      expect(editor().state.selection.toJSON()).toEqual(caret);
+      expect(replay(before, harness.recorded.flat()).toJSON()).toEqual(
+        before.toJSON(),
+      );
+      await step("redo");
+      expectBody(after);
+      expect(aiMarks(stored())).toEqual(marks);
+      expect(replay(before, harness.recorded.flat()).toJSON()).toEqual(
+        after.toJSON(),
+      );
+      await step("undo");
+      expectBody(before);
+      await step("undo");
+      expect(editor().state.doc.textContent).toBe(ORIGINAL);
+    },
+    20_000,
+  );
+
+  it("置換で外れた配置済みのビートは、取り消すと本文に戻り二重にならない", async () => {
+    mode = "replace";
+    replaceTo = 11;
+    render(<Workspace />);
+    await openScene(ORIGINAL, true, () => {
+      editor().commands.insertContentAt(3, {
+        type: "sceneBeat",
+        attrs: { id: "beat-1", beatType: "free" },
+        content: [{ type: "text", text: "ビート" }],
+      });
+    });
+    const before = stored();
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    await waitFor(() => expect(diff()).toBeNull());
+    await settle();
+    expect(savedBeats).toContain("beat-1");
+    const after = editor().state.doc;
+
+    await step("undo");
+    expectBody(before);
+    expect(savedBeats).not.toContain("beat-1");
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toEqual([]);
+    await step("redo");
+    expectBody(after);
+    expect(savedBeats).toContain("beat-1");
+    useTrashBinStore.setState({ activeProjectId: PROJECT, pendingQueue: [] });
+    await flushQuiescenceParticipants();
+    useTrashBinStore.setState({ pendingQueue: [] });
   }, 20_000);
 });
