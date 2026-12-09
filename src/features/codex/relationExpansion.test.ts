@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   expandCodexRelationsBFS,
   collectIntraContextRelations,
@@ -75,6 +76,30 @@ describe("expandCodexRelationsBFS", () => {
     expect(result[0]?.relationVia).toContain("師匠");
     expect(result[0]?.relationVia).toContain("Alice");
   });
+
+  it.each([
+    { plain: "テストの概要", fallback: undefined },
+    { plain: "", fallback: "テストの本文" },
+  ])(
+    "projects document summary $plain and falls back when empty",
+    ({ plain, fallback }) => {
+      const related = {
+        ...makeEntry("b", "テスト項目"),
+        summary: summaryDocFromPlain(plain),
+        content: summaryDocFromPlain("テストの本文"),
+      };
+      const [context] = expandCodexRelationsBFS(
+        ["a"],
+        [makeRel("a", "b", "関係")],
+        [makeEntry("a", "項目"), related],
+        new Set(["a"]),
+      );
+      expect(context).toMatchObject({
+        summary: plain,
+        contentFallback: fallback,
+      });
+    },
+  );
 
   it("skips ids already in L4 exclude set", () => {
     const relations = [makeRel("a", "b", "師匠")];

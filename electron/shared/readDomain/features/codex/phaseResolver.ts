@@ -1,3 +1,4 @@
+import { summaryPlain, summaryPlainOrNull } from "../../../summaryDocument.js";
 import type { TreeNodeData } from "../tree/types.js";
 import type {
   CodexEntryPhase,
@@ -112,7 +113,7 @@ export function resolveCodexState(
 ): ResolvedCodexState {
   // Base stateから初期化
   const state: ResolvedCodexState = {
-    summary: entry.summary,
+    summary: summaryPlainOrNull(entry.summary),
     content: entry.content,
     contextMode: entry.contextMode,
     detailValues: new Map(baseDetails),
@@ -130,7 +131,7 @@ export function resolveCodexState(
 
     // summaryOverrideがnon-null → summaryを上書き
     if (phase.summaryOverride !== null) {
-      state.summary = phase.summaryOverride;
+      state.summary = summaryPlain(phase.summaryOverride);
     }
 
     // contentOverrideがnon-null → contentを上書き
@@ -250,7 +251,7 @@ export function computePhaseExposureBreakdown(input: {
 }): PhaseExposureBreakdown {
   const { baseSummary, baseContextMode, phases } = input;
   let currentMode = baseContextMode;
-  let currentSummary = baseSummary ?? "";
+  let currentSummary = summaryPlain(baseSummary ?? "");
   const baseIsAiVisible = isAiVisibleMode(baseContextMode);
   let maxChars = baseIsAiVisible ? currentSummary.length : 0;
 
@@ -265,7 +266,7 @@ export function computePhaseExposureBreakdown(input: {
       currentMode = phase.contextModeOverride;
     }
     if (phase.summaryOverride !== null) {
-      currentSummary = phase.summaryOverride;
+      currentSummary = summaryPlain(phase.summaryOverride);
     }
     if (isAiVisibleMode(currentMode)) {
       aiVisible++;
@@ -311,7 +312,7 @@ export function formatTimelineContext(
     lines.push(isEn ? "## Changes" : "## 変遷");
     for (const phase of phases) {
       lines.push(
-        `- [${phase.label}] @ ${phase.anchorTitle}: ${phase.summaryOverride ?? (isEn ? "(no change)" : "(変更なし)")}`,
+        `- [${phase.label}] @ ${phase.anchorTitle}: ${summaryPlainOrNull(phase.summaryOverride) ?? (isEn ? "(no change)" : "(変更なし)")}`,
       );
     }
   }

@@ -4,6 +4,7 @@ import { getSchema, type JSONContent } from "@tiptap/core";
 import type { Schema } from "@tiptap/pm/model";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { AuthorshipCodeBlock } from "@/features/attribution/AuthorshipCodeBlock";
 import { useAttribution } from "@/features/attribution/useAttribution";
 import { useCodexHighlight } from "@/features/editor/useCodexHighlight";
 import {
@@ -113,7 +114,11 @@ function readBasicContent(raw: string): DetailContent {
   }
 }
 
-const basicExtensions = () => [StarterKit.configure(), AuthorshipMark];
+const basicExtensions = () => [
+  StarterKit.configure({ codeBlock: false }),
+  AuthorshipCodeBlock,
+  AuthorshipMark,
+];
 
 export function CodexContentEditor({
   content,

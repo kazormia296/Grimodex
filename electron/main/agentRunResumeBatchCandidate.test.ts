@@ -332,19 +332,23 @@ it.each<Partial<View>>([
   f.expectReads(0);
 });
 
-it.each(["assistantMessageComplete", "assistantPartial"] as const)(
-  "%s があれば起点を読まない",
-  async (evidence) => {
-    const f = fixture();
-    f.persistence[evidence] = true;
-    await expect(f.candidate()).resolves.toEqual({
-      kind: "stop",
-      reason: "assistant_persisted",
-      markHidden: false,
-    });
-    f.expectReads(1);
-  },
-);
+it("完全保存なら起点を読まない", async () => {
+  const f = fixture();
+  f.persistence.assistantMessageComplete = true;
+  await expect(f.candidate()).resolves.toEqual({
+    kind: "stop",
+    reason: "assistant_persisted",
+    markHidden: false,
+  });
+  f.expectReads(1);
+});
+
+it("本文があっても部分保存なら台帳から候補を組み立てる", async () => {
+  const f = fixture();
+  f.persistence.assistantContentPresent = true;
+  f.persistence.assistantPartial = true;
+  await expect(f.candidate()).resolves.toMatchObject({ kind: "candidate" });
+});
 
 it.each([
   ["phase", "terminal"],

@@ -370,7 +370,8 @@ export function decideCodexAiVisibility<
     return { hidden, texts, released, anchor };
   }
   const { resolvedById, phasesByEntry } = resolveCodexContexts({
-    entries: input.entries,
+    // Base summaries may already be plain. Resolve only the Phase overrides here.
+    entries: input.entries.map((entry) => ({ ...entry, summary: null })),
     phases: input.phases,
     anchor,
     sceneTimeIndex: input.sceneTimeIndex,
@@ -398,7 +399,7 @@ export function decideCodexAiVisibility<
     );
     if (releasedResolution) released.push(entry);
     texts.set(entry.id, {
-      summary: releasedResolution ? releasedResolution.summary : entry.summary,
+      summary: releasedResolution?.summary ?? entry.summary,
       content: releasedResolution ? releasedResolution.content : entry.content,
       released: releasedResolution !== undefined,
       mode,
