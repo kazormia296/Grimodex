@@ -298,7 +298,7 @@ fn authority_rows(conn: &Connection) -> anyhow::Result<Vec<Vec<rusqlite::types::
 }
 
 #[test]
-fn v53_workspace_open_preserves_history_and_repairs_old_checks_even_with_current_marker() {
+fn workspace_open_preserves_history_and_repairs_v53_checks_even_with_current_marker() {
     use crate::{
         migration_supervisor::{open_or_migrate_workspace_db, WorkspaceOpenDbOutcome},
         write_clock::read_db_clock,
@@ -332,6 +332,8 @@ fn v53_workspace_open_preserves_history_and_repairs_old_checks_even_with_current
         (52, RULES_V52_DDL),
         (53, RULES_V52_DDL),
         (53, incomplete.as_str()),
+        (grimodex_core::SCHEMA_VERSION, RULES_V52_DDL),
+        (grimodex_core::SCHEMA_VERSION, incomplete.as_str()),
     ] {
         let dir = std::env::temp_dir().join(format!("grimodex-rules-v53-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).expect("create workspace");
@@ -355,7 +357,10 @@ fn v53_workspace_open_preserves_history_and_repairs_old_checks_even_with_current
         else {
             panic!("expected migration of the physical rule table, got {result:?}");
         };
-        assert_eq!((from_schema, to_schema), (marker, 53));
+        assert_eq!(
+            (from_schema, to_schema),
+            (marker, grimodex_core::SCHEMA_VERSION)
+        );
         assert_eq!(
             opened.database.with_conn(authority_rows).unwrap(),
             rows_before
@@ -463,7 +468,7 @@ fn v53_workspace_open_preserves_external_rule_view_and_trigger() {
     else {
         panic!("expected migration with a rule view and trigger, got {result:?}");
     };
-    assert_eq!((from_schema, to_schema), (52, 53));
+    assert_eq!((from_schema, to_schema), (52, grimodex_core::SCHEMA_VERSION));
     opened
         .database
         .with_conn(|conn| {
