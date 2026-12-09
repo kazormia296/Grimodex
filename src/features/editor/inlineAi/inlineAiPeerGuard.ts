@@ -39,6 +39,17 @@ export function isEditorLockedByInlineAiPeer(
   return isInlineAiPeerLocked(ai, editor, getEditorDocumentKey(editor));
 }
 
+/** インライン AI がこの画面、または同じ本文の別の画面で生成中・差分表示中か。 */
+export function isEditorBusyWithInlineAi(
+  editor: Editor | null | undefined,
+  ai = useInlineAiStore.getState(),
+): boolean {
+  return (
+    (ai.status !== "idle" && !!editor && ai.activeEditor === editor) ||
+    isEditorLockedByInlineAiPeer(editor, ai)
+  );
+}
+
 export function isUnplacedBeatEditingLocked(
   sceneId: string,
   ai = useInlineAiStore.getState(),

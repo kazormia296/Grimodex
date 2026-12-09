@@ -1,6 +1,9 @@
 import type { Editor } from "@tiptap/core";
 import { BEAT_STREAM_META } from "@/features/editor/GeneratedProseBlockNode";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import {
+  isEditorBusyWithInlineAi,
+  isEditorLockedByInlineAiPeer,
+} from "../inlineAi/inlineAiPeerGuard";
 import { guardInlineAiPending } from "../inlineAi/pendingGuard";
 import { hasStagedProsePreview } from "../inlineAi/stagedProsePreview";
 
@@ -99,7 +102,7 @@ export function ensureGeneratedBlock(
   beatId: string,
 ): { blockPos: number; blockSize: number } | null {
   if (editor.isDestroyed || isEditorLockedByInlineAiPeer(editor)) return null;
-  if (hasStagedProsePreview(editor)) {
+  if (hasStagedProsePreview(editor) || isEditorBusyWithInlineAi(editor)) {
     guardInlineAiPending();
     return null;
   }
@@ -151,7 +154,7 @@ export function appendBeatChunk(
   if (
     editor.isDestroyed ||
     hasStagedProsePreview(editor) ||
-    isEditorLockedByInlineAiPeer(editor)
+    isEditorBusyWithInlineAi(editor)
   ) {
     return false;
   }
