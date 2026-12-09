@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { db } from "@/db/client";
 import { treeNodes, sceneCodexMentions } from "@/db/schema";
-import { eq, and, inArray } from "drizzle-orm";
+import { eq, and, inArray, type SQL } from "drizzle-orm";
 import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import { listCodexMatchTargets } from "./codexMatchTargets";
 import type { CodexMatchTarget } from "./codexMatcher";
@@ -20,6 +20,7 @@ import {
 import {
   getCurrentWorkspaceIdentity,
   isCurrentWorkspaceIdentity,
+  subscribeCurrentWorkspaceIdentity,
   type WorkspaceIdentity,
 } from "@/runtime/workspaceIdentity";
 import {
@@ -58,7 +59,7 @@ export const useRescanStore = create<RescanState>()(() => ({
 //   走査の行を消さないため）。書いた後に版が変わっていれば、新しい本文でやり直す。
 // ---------------------------------------------------------------------------
 
-interface RescanOwner {
+export interface RescanOwner {
   workspace: WorkspaceIdentity | null;
   projectId: string;
   signal: AbortSignal;
@@ -69,8 +70,10 @@ let running: {
   controller: AbortController;
   promise: Promise<void>;
 } | null = null;
-let activeStep: Promise<void> | null = null;
-const SCAN_BATCH_SIZE = 20;
+let explicitGeneration = 0;
+const activeSteps = new Set<Promise<unknown>>();
+const controllers = new Set<AbortController>();
+export const SCAN_BATCH_SIZE = 20;
 // 静止が始まる瞬間に断られた読みを、解けた後にやり直す回数。
 const CANCELLED_ATTEMPTS = 3;
 // 照合の間に保存が続く場面を、続けてやり直す回数。
@@ -82,7 +85,7 @@ function isSameWorkspace(workspace: WorkspaceIdentity | null): boolean {
     : isCurrentWorkspaceIdentity(workspace);
 }
 
-function stillOwnsRescan(owner: RescanOwner): boolean {
+export function stillOwnsRescan(owner: RescanOwner): boolean {
   return (
     !owner.signal.aborted &&
     owner.projectId === getCurrentProjectId() &&
@@ -90,7 +93,7 @@ function stillOwnsRescan(owner: RescanOwner): boolean {
   );
 }
 
-async function withRescanAdmission<T>(
+export async function withRescanAdmission<T>(
   owner: RescanOwner,
   work: () => PromiseLike<T>,
 ): Promise<T | undefined> {
@@ -109,15 +112,43 @@ async function withRescanAdmission<T>(
   }
 }
 
-function runRescanStep(work: () => Promise<void>): Promise<void> {
-  activeStep = work()
-    .catch(() => {
-      // 照合や印の書き込みに失敗した場面は、次の補いに任せる。
-    })
+export function runRescanStep<T>(work: () => Promise<T>): Promise<T> {
+  const step = work().finally(() => activeSteps.delete(step));
+  activeSteps.add(step);
+  return step;
+}
+
+export function startOwnedRescan(
+  projectId: string,
+  work: (owner: RescanOwner) => Promise<void>,
+  signal?: AbortSignal,
+) {
+  const controller = new AbortController();
+  const owner: RescanOwner = {
+    workspace: getCurrentWorkspaceIdentity(),
+    projectId,
+    signal: controller.signal,
+  };
+  const abort = () => controller.abort();
+  // 読み込み時には購読しない（静止の枠を一部だけ差し替える試験がある）。
+  const unsubscribeLease = subscribeQuiescenceLease((change) => {
+    if (change.active && change.reason === "window-close") abort();
+  });
+  const unsubscribeWorkspace = subscribeCurrentWorkspaceIdentity(() => {
+    if (!stillOwnsRescan(owner)) abort();
+  });
+  controllers.add(controller);
+  if (signal?.aborted || isQuiescenceLeaseActive("window-close")) abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  const promise = Promise.resolve()
+    .then(() => work(owner))
     .finally(() => {
-      activeStep = null;
+      unsubscribeLease();
+      unsubscribeWorkspace();
+      signal?.removeEventListener("abort", abort);
+      controllers.delete(controller);
     });
-  return activeStep;
+  return { owner, controller, promise };
 }
 
 registerQuiescenceProvider({
@@ -125,8 +156,11 @@ registerQuiescenceProvider({
   stage: "scene-writes",
   async flush() {
     // 別の枠が先にあると、閉じる枠の取得は購読に届かない。
-    if (isQuiescenceLeaseActive("window-close")) running?.controller.abort();
-    await activeStep;
+    if (isQuiescenceLeaseActive("window-close")) {
+      for (const controller of controllers) controller.abort();
+    }
+    // 照合や印の書き込みに失敗した場面は、次の補いに任せる。
+    await Promise.allSettled(activeSteps);
   },
 });
 
@@ -188,33 +222,45 @@ async function loadRescanScenes(owner: RescanOwner, forEntryId: string | null) {
 }
 
 /** 行を書き、その本文の版が書いた後も最新なら、印に使う版を返す。 */
-async function scanScene(
+export async function scanScene(
   owner: RescanOwner,
   sceneId: string,
   entries: CodexMatchTarget[],
+  options?: {
+    assertCanWrite: () => void;
+    shouldScan: (revision: BodyMentionSceneRevision) => boolean;
+    matcherGuard: SQL;
+  },
 ): Promise<BodyMentionSceneRevision | undefined> {
   const assertOwner = () => {
     if (!stillOwnsRescan(owner)) throw new Error("走査の持ち主が変わりました");
+    options?.assertCanWrite();
   };
   let scene = await readRescanScene(sceneId);
   for (let attempt = 0; scene && attempt < SCENE_ATTEMPTS; attempt++) {
+    const revision = {
+      sceneId,
+      version: scene.version,
+      updatedAt: scene.updatedAt,
+    };
+    assertOwner();
+    if (options && !options.shouldScan(revision)) return;
     await upsertSceneBodyMentions(
       sceneId,
       scene.content,
       entries,
       assertOwner,
-      { version: scene.version, updatedAt: scene.updatedAt },
+      { version: revision.version, updatedAt: revision.updatedAt },
+      options?.matcherGuard,
     );
-    const latest = await readRescanRevision(sceneId);
+    assertOwner();
+    const latest = await readRescanRevision(sceneId, options?.matcherGuard);
+    if (!latest) return;
     if (
-      latest?.version === scene.version &&
+      latest.version === scene.version &&
       latest.updatedAt === scene.updatedAt
     ) {
-      return {
-        sceneId,
-        version: scene.version,
-        updatedAt: scene.updatedAt,
-      };
+      return revision;
     }
     scene = await readRescanScene(sceneId);
   }
@@ -254,7 +300,7 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
         await recordBodyMentionScans(owner.projectId, allEntries, batch);
         // 書けた分だけを手放す。断られた分は次の回でまとめて書く。
         successfulScans.splice(0, batch.length);
-      }),
+      }).catch(() => {}),
     );
   };
 
@@ -278,7 +324,7 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
           cancelled.set(sceneId, count + 1);
           queue.push(sceneId);
         }
-      });
+      }).catch(() => {});
       return true;
     });
     if (!admitted || !stillOwnsRescan(owner)) break;
@@ -301,8 +347,7 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
  *
  * - If forEntryId is given, only scenes that currently reference that entry
  *   (or all scenes) are rescanned with the updated pattern set.
- * - If forEntryId is null, all scenes are rescanned (used by "Rebuild" button
- *   and startup backfill).
+ * - forEntryId が null なら全場面を走査する（設定の「再構築」、Matrix、相互参照の集計）。
  *
  * Concurrent calls with the same owner (workspace and project) are coalesced.
  * A call with a different owner stops the current run and starts after it. The
@@ -326,28 +371,25 @@ export function enqueueRescan(
   }
 
   previous?.controller.abort();
-  const controller = new AbortController();
-  const owner: RescanOwner = {
-    workspace: getCurrentWorkspaceIdentity(),
-    projectId,
-    signal: controller.signal,
-  };
-  // 読み込み時には購読しない（静止の枠を一部だけ差し替える試験がある）。
-  const unsubscribe = subscribeQuiescenceLease((change) => {
-    if (change.active && change.reason === "window-close") controller.abort();
+  explicitGeneration += 1;
+  const run = startOwnedRescan(projectId, async (owner) => {
+    await previous?.promise;
+    await runRescan(owner, forEntryId);
   });
-  const promise = Promise.resolve(previous?.promise)
-    .then(() => runRescan(owner, forEntryId))
+  const promise = run.promise
     .catch(() => {})
     .finally(() => {
-      unsubscribe();
       if (running?.promise === promise) {
         running = null;
         useRescanStore.setState({ isRunning: false, progress: 0, total: 0 });
       }
     });
-  running = { owner, controller, promise };
+  running = { ...run, promise };
   return promise;
+}
+
+export function explicitRescanState() {
+  return { generation: explicitGeneration, pending: running?.promise };
 }
 
 /**
