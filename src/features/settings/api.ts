@@ -10,6 +10,11 @@ import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 export const NATIVE_OWNED_PROJECT_SETTING_ERROR =
   "NATIVE_OWNED_PROJECT_SETTING";
 export const TIMELAPSE_RESET_SEQUENCE_KEY = "timelapse.resetSequence";
+/**
+ * 本文提案「あとで」印の project_settings キー接頭辞。
+ * NOTE: Rust 側 scene_body.rs の DEFERRED_PROSE_SETTING_KEY_PREFIX と一体。
+ */
+export const DEFERRED_PROSE_SETTING_KEY_PREFIX = "editor.deferredProse.";
 
 function assertMutableProjectSettingKey(key: string): void {
   if (key === SCAN_IMPORT_STATE_KEY || key === TIMELAPSE_RESET_SEQUENCE_KEY) {
@@ -29,7 +34,9 @@ function isRecordableProjectSettingKey(key: string): boolean {
   return (
     key !== "editor.tabState" &&
     key !== CODEX_PENDING_REAPPLY_SETTING_KEY &&
-    !key.startsWith("timelapse.")
+    !key.startsWith("timelapse.") &&
+    // 「あとで」印は提案ごとの単なる積み残し記録で、設定の変更ではない。
+    !key.startsWith(DEFERRED_PROSE_SETTING_KEY_PREFIX)
   );
 }
 
@@ -197,5 +204,10 @@ export async function getAllProjectSettings(
     .select()
     .from(projectSettings)
     .where(eq(projectSettings.projectId, projectId));
-  return Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  // 「あとで」印は設定ではない: 既定値としての保存・設定の一括読み込み
+  // (settingsStore のハイドレーション) に混ぜない。
+  const withoutDeferralMarks = rows.filter(
+    (r) => !r.key.startsWith(DEFERRED_PROSE_SETTING_KEY_PREFIX),
+  );
+  return Object.fromEntries(withoutDeferralMarks.map((r) => [r.key, r.value]));
 }

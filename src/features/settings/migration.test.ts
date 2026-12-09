@@ -260,6 +260,25 @@ describe("seedProjectSettingsFromDefaults", () => {
     );
   });
 
+  it("既定値に「あとで」の印があっても新規作品へ引継がない", async () => {
+    globalSettingsHarness.setSettings({
+      projectDefaults: {
+        "export.format": "epub",
+        "editor.deferredProse.s1": "1",
+      },
+    });
+    const { getProjectSetting } = await import("./api");
+    const { seedProjectSettingsFromDefaults } = await import("./migration");
+    await seedProjectSettingsFromDefaults();
+
+    expect(await getProjectSetting("default-project", "export.format")).toBe(
+      "epub",
+    );
+    expect(
+      await getProjectSetting("default-project", "editor.deferredProse.s1"),
+    ).toBeNull();
+  });
+
   it("skips keys already present in project_settings (idempotent)", async () => {
     const { setProjectSetting, getProjectSetting } = await import("./api");
     await setProjectSetting("default-project", "export.format", "plaintext");

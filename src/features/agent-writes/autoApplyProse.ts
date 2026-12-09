@@ -30,6 +30,7 @@ export type AutoApplySkipReason =
   | "inline-ai-pending"
   | "stale-base-version"
   | "already-finalized"
+  | "deferred"
   | "authority-changed";
 
 export interface AutoApplyOutcome {
@@ -117,6 +118,9 @@ const isRejectedProseApply = (error: unknown): error is IpcInvokeError =>
   error.command === "agent_apply_prose_stage" &&
   error.outcome === "failed" &&
   error.cause === undefined;
+
+/** NOTE: Rust 側 scene_body.rs の PROSE_STAGE_DEFERRED と一体。 */
+const PROSE_STAGE_DEFERRED_MESSAGE = "prose staging entry is deferred";
 
 /**
  * Apply a *proposed* prose-staging row to the scene body off-screen (no mounted
@@ -321,6 +325,9 @@ export async function autoApplyProseProposal(
       // ほかの適用や手動の採用・破棄が先に確定した。何も書かれていない。
       if (error.message.includes("not in proposed status")) {
         return { applied: false, reason: "already-finalized" };
+      }
+      if (error.message.includes(PROSE_STAGE_DEFERRED_MESSAGE)) {
+        return { applied: false, reason: "deferred" };
       }
       if (
         attempt >= WRITE_ATTEMPTS ||

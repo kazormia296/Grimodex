@@ -1,4 +1,4 @@
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, notInArray } from "drizzle-orm";
 import { db } from "@/db/client";
 import { proseStaging } from "@/db/schema";
 import { invoke } from "@/lib/tauri";
@@ -148,9 +148,14 @@ export async function agentDiscardProseStage(
   });
 }
 
-/** Load the latest proposed staging row for a scene (MCP / deferred review). */
+/**
+ * Load the latest proposed staging row for a scene (MCP / deferred review).
+ * `excludeIds` を渡すと、その stagingId を除いた中の最新 1 件を返す
+ * (この場面を開いている間の「あとで」済みの行を次候補の取得から除く)。
+ */
 export async function loadLatestProposedProse(
   sceneId: string,
+  excludeIds?: readonly string[],
 ): Promise<PendingProseProposal | null> {
   const projectId = getCurrentProjectId();
   const rows = await db
@@ -161,6 +166,9 @@ export async function loadLatestProposedProse(
         eq(proseStaging.projectId, projectId),
         eq(proseStaging.sceneId, sceneId),
         eq(proseStaging.status, "proposed"),
+        ...(excludeIds && excludeIds.length > 0
+          ? [notInArray(proseStaging.id, [...excludeIds])]
+          : []),
       ),
     )
     .orderBy(desc(proseStaging.createdAt))

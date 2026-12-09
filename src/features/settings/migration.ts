@@ -173,6 +173,9 @@ export async function seedProjectSettingsFromDefaults(
   const defaults =
     (await globalSettingsRepository.read()).projectDefaults ?? {};
   for (const [key, value] of Object.entries(defaults)) {
+    // 「あとで」印は提案記録で設定ではない。既定値の保存側も除くが、
+    // 古い既定値に紛れ込んだ印を引継がないようにここでも落とす。
+    if (key.startsWith(api.DEFERRED_PROSE_SETTING_KEY_PREFIX)) continue;
     const existing = await api.getProjectSetting(projectId, key);
     if (existing === null) {
       await api.setProjectSetting(projectId, key, value);

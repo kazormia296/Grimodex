@@ -10,6 +10,7 @@ vi.mock("@/features/timelapse/recorder", () => ({
 import {
   deleteProjectSetting,
   getSetting,
+  getAllProjectSettings,
   getProjectSetting,
   NATIVE_OWNED_PROJECT_SETTING_ERROR,
   setSetting,
@@ -61,6 +62,23 @@ describe("settings api", () => {
     expect(result["editor.fontSize"]).toBe("16");
     expect(result["editor.lineHeight"]).toBe("1.8");
     expect(result["display.theme"]).toBeUndefined();
+  });
+
+  it("stores prose deferral marks without timelapse noise", async () => {
+    await setProjectSetting("default-project", "editor.deferredProse.s1", "1");
+    expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+
+    await deleteProjectSetting("default-project", "editor.deferredProse.s1");
+    expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+  });
+
+  it("getAllProjectSettings does not return prose deferral marks", async () => {
+    await setProjectSetting("default-project", "export.format", "epub");
+    await setProjectSetting("default-project", "editor.deferredProse.s1", "1");
+
+    const all = await getAllProjectSettings("default-project");
+
+    expect(all).toEqual({ "export.format": "epub" });
   });
 
   it("stores editor tab UI state per project without timelapse noise", async () => {

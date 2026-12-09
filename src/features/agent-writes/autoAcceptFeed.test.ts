@@ -26,6 +26,9 @@ const h = vi.hoisted(() => ({
     async (_p: PendingProseProposal) => h.state.outcome,
   ),
   loadAllProposedProse: vi.fn(async () => h.state.backlog),
+  isProseDeferred: vi.fn(
+    async (_projectId?: string, _stagingId?: string) => false,
+  ),
 }));
 
 vi.mock("@/features/project/api", () => ({ getProject: h.getProject }));
@@ -44,6 +47,9 @@ vi.mock("@/features/concurrency/externalWriteFeed", () => ({
 }));
 vi.mock("@/features/agent-writes/prose", () => ({
   loadAllProposedProse: h.loadAllProposedProse,
+}));
+vi.mock("@/features/agent-writes/proseDeferral", () => ({
+  isProseDeferred: h.isProseDeferred,
 }));
 vi.mock("@/features/agent-writes/autoApplyProse", () => ({
   autoApplyProseProposal: h.autoApplyProseProposal,
@@ -83,6 +89,7 @@ beforeEach(() => {
   h.state.backlog = [];
   // clearAllMocks は実装を戻さない。試験で差し替えた実装を持ち越さない。
   h.autoApplyProseProposal.mockImplementation(async () => h.state.outcome);
+  h.isProseDeferred.mockImplementation(async () => false);
   useProseStagingStore.getState().clear();
 });
 
@@ -116,6 +123,16 @@ describe("auto-accept gate (live handler)", () => {
     const consumed = await h.handler!(proposal(), "proj-1");
     expect(consumed).toBe(true);
     expect(h.autoApplyProseProposal).toHaveBeenCalledTimes(1);
+  });
+
+  it("「あとで」印のある行は適用も diff の enqueue もしない (live handler)", async () => {
+    h.state.toggleOn = true;
+    setupAutoAcceptProseConsumer();
+    h.isProseDeferred.mockResolvedValue(true);
+    const consumed = await h.handler!(proposal(), "proj-1");
+    // 消費済みで返す (適用も手動レビューへの enqueue もしない)
+    expect(consumed).toBe(true);
+    expect(h.autoApplyProseProposal).not.toHaveBeenCalled();
   });
 
   it("leaves non-anchored insert/replace for human review (not consumed, not applied)", async () => {
@@ -179,6 +196,18 @@ describe("backlog drain", () => {
     expect(h.autoApplyProseProposal).toHaveBeenCalledTimes(2);
   });
 
+  it("「あとで」印のある backlog 行は適用も enqueue もしない", async () => {
+    h.state.toggleOn = true;
+    h.state.backlog = [proposal({ stagingId: "s-deferred" })];
+    h.isProseDeferred.mockImplementation(
+      async (_projectId?: string, stagingId?: string) =>
+        stagingId === "s-deferred",
+    );
+    await drainProposedProse("proj-1");
+    expect(h.autoApplyProseProposal).not.toHaveBeenCalled();
+    expect(useProseStagingStore.getState().pending).toBeNull();
+  });
+
   it("適用できなかった backlog 行は diff レビューへ enqueue する (live poller と同じ fallback)", async () => {
     h.state.toggleOn = true;
     h.state.backlog = [
@@ -229,6 +258,17 @@ describe("backlog drain", () => {
     await drainProposedProse("proj-1");
     expect(useProseStagingStore.getState().pending).toBeNull();
     expect(isAutoApplyUnapplied("s9")).toBe(false);
+  });
+
+  it("Rust の「あとで」拒否 (deferred) は enqueue も入れられなかった印も付けない", async () => {
+    // 印チェックと書込みの間の競合: 別の窓が「あとで」にした行は Rust が
+    // deferred で拒む。already-finalized と同じく消費済みとして扱う。
+    h.state.toggleOn = true;
+    h.state.backlog = [proposal({ stagingId: "s1" })];
+    h.state.outcome = { applied: false, reason: "deferred" };
+    await drainProposedProse("proj-1");
+    expect(useProseStagingStore.getState().pending).toBeNull();
+    expect(isAutoApplyUnapplied("s1")).toBe(false);
   });
 
   it("authority が変わった時点で残りの backlog 書込みを止める", async () => {

@@ -228,6 +228,22 @@ describe("autoApplyProseProposal — append", () => {
     }
   });
 
+  it('Rust の deferred 拒否は reason: "deferred" になり already-finalized と混ざらない', async () => {
+    h.electron = true;
+    const error = new IpcInvokeError("agent_apply_prose_stage", {
+      code: "UNKNOWN",
+      message: "prose staging entry is deferred",
+      retryable: false,
+      outcome: "failed",
+    });
+    h.persistSceneBody.mockRejectedValue(error);
+    await expect(autoApplyProseProposal(proposal())).resolves.toEqual({
+      applied: false,
+      reason: "deferred",
+    });
+    expect(h.persistSceneBody).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["failed", "unknown"] as const)(
     "does not announce a body or success when the write outcome is %s",
     async (outcome) => {

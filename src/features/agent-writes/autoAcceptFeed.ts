@@ -6,6 +6,8 @@ import {
   isHeadlessAppliable,
   setAutoApplyUnapplied,
 } from "@/features/agent-writes/autoAcceptGate";
+import { isProseDeferred } from "@/features/agent-writes/proseDeferral";
+import { getCurrentProjectId } from "@/features/project/projectStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import {
   useProseStagingStore,
@@ -41,6 +43,12 @@ async function applyOne(
   proposal: PendingProseProposal,
   isAuthoritative: () => boolean = () => true,
 ): Promise<boolean> {
+  if (!isAuthoritative()) return false;
+  // 「あとで」印のある提案は自動適用の対象外: 何もせず消費済みで返す
+  // (適用も diff への enqueue もしない。印は場面を開き直した時に diff に出る)。
+  if (await isProseDeferred(getCurrentProjectId(), proposal.stagingId)) {
+    return true;
+  }
   if (!isHeadlessAppliable(proposal)) return false;
   if (!isAuthoritative()) return false;
   if (inFlight.has(proposal.stagingId)) return true;
@@ -48,7 +56,15 @@ async function applyOne(
   setAutoApplyUnapplied(proposal.stagingId, false);
   try {
     const outcome = await autoApplyProseProposal(proposal, isAuthoritative);
-    if (outcome.applied || outcome.reason === "already-finalized") return true;
+    if (
+      outcome.applied ||
+      outcome.reason === "already-finalized" ||
+      // Rust の取引内の守りが「あとで」印を見て拒んだ行。印があるので
+      // 入れられなかった印 (unapplied) も付けない。
+      outcome.reason === "deferred"
+    ) {
+      return true;
+    }
     if (outcome.reason !== "authority-changed") {
       setAutoApplyUnapplied(proposal.stagingId, true);
     }
