@@ -405,7 +405,7 @@ function fakeBackend(overrides: Partial<NapiBackendLike> = {}): {
     // codex 名寄せマッチャ（Phase 3 バッチ1c）
     codexRebuildMatcher: record(
       "codexRebuildMatcher",
-      Promise.resolve(undefined),
+      Promise.resolve("m1"),
     ) as never,
     codexMatchText: record(
       "codexMatchText",
@@ -8940,7 +8940,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
     );
   });
 
-  it("codex_rebuild_matcher は {entries} を素通しし null を resolve する", async () => {
+  it("codex_rebuild_matcher は {entries} を素通しし照合器の鍵を返す", async () => {
     const { backend, calls } = fakeBackend();
     const entries = [
       {
@@ -8956,15 +8956,26 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       { entries },
       { backend, shell: noShell },
     );
-    expect(env).toEqual({ ok: true, value: null });
+    expect(env).toEqual({ ok: true, value: "m1" });
     expect(calls).toEqual([{ method: "codexRebuildMatcher", args: [entries] }]);
+  });
+
+  it("codex_match_text は鍵の無い呼び出しを native へ渡さない", async () => {
+    const { backend, calls } = fakeBackend();
+    const env = await dispatchInvoke(
+      "codex_match_text",
+      { text: "太郎は走った", excludeEntryIds: [] },
+      { backend, shell: noShell },
+    );
+    expect(env).toMatchObject({ ok: false });
+    expect(calls).toEqual([]);
   });
 
   it("codex_match_text は text + excludeEntryIds を写像し matches を parse して返す", async () => {
     const { backend, calls } = fakeBackend();
     const env = await dispatchInvoke(
       "codex_match_text",
-      { text: "太郎は走った", excludeEntryIds: ["c2"] },
+      { text: "太郎は走った", excludeEntryIds: ["c2"], matcherKey: "m1" },
       { backend, shell: noShell },
     );
     expect(env).toEqual({
@@ -8980,7 +8991,7 @@ describe("NAPI_COMMANDS 引数アダプタ", () => {
       ],
     });
     expect(calls).toEqual([
-      { method: "codexMatchText", args: ["太郎は走った", ["c2"]] },
+      { method: "codexMatchText", args: ["太郎は走った", ["c2"], "m1"] },
     ]);
   });
 

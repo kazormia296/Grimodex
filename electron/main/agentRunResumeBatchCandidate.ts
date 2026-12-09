@@ -17,6 +17,7 @@ import {
   type RunView,
 } from "./agentRunInterrupted.js";
 import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
+import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
 import { assembleBatchResume } from "./agentRunResumeAssemble.js";
 import { toBatchFixedTexts } from "./agentRunResumeFixedTexts.js";
 import { readResumeCurrent } from "./agentRunResumeNow.js";
@@ -34,7 +35,8 @@ function stop(
     | "missing_fixed_texts"
     | "ineligible_view"
     | "assistant_persisted"
-    | "unsupported_checkpoint",
+    | "unsupported_checkpoint"
+    | "invalid_adopted_checkpoint",
 ) {
   return { kind: "stop" as const, reason, markHidden: false };
 }
@@ -134,11 +136,16 @@ export async function readBatchResumeCandidate(
   if (assembled.kind === "stop") return assembled;
   // claim の前に main で形を確かめる（DR-A3R-13 の 3）。
   if (!isAgentRunResumeBatch(assembled.batch)) return unavailable();
+  const adopted = buildAdoptedBatchCheckpoint(
+    verifiedCheckpoint,
+    assembled.batch,
+  );
+  if (!adopted) return stop("invalid_adopted_checkpoint");
   if (!interactionStateOf) return unavailable();
   const states = interactionStateOf;
   return {
     kind: "candidate" as const,
-    checkpoint: verifiedCheckpoint,
+    adopted,
     ledger,
     step: view.checkpointStep,
     // execute と reissue_card はどちらも batch に結果を残さないので、承認の状態は別に持つ。
@@ -162,6 +169,7 @@ export function isSameBatchCandidate(a: Candidate, b: Candidate): boolean {
     a.step === b.step &&
     a.digest === b.digest &&
     canonicalJson(a.batch) === canonicalJson(b.batch) &&
+    canonicalJson(a.adopted) === canonicalJson(b.adopted) &&
     canonicalJson(a.ledger) === canonicalJson(b.ledger) &&
     canonicalJson(a.interactionStates) === canonicalJson(b.interactionStates) &&
     canonicalJson(a.pending) === canonicalJson(b.pending) &&

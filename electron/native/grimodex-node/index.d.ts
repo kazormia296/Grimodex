@@ -750,17 +750,19 @@ export declare class Backend {
    * 本体は grimodex-core::codex_matching を Tauri と共用)。`entries` は
    * camelCase の MatchEntry 配列 (rustMatcher.ts が entryType/excludedAliases
    * で送る)。Aho-Corasick 構築は CPU バウンドなので spawn_blocking。
+   * 返り値は、その項目の組の照合器を指名する鍵。同じ組なら作り直さない。
    * rebuild と match_text は AppState.codex_matcher の**同一インスタンス**を
    * 見る (Tauri の CodexMatcherState 相当)。
    */
-  codexRebuildMatcher(entries: any): Promise<void>
+  codexRebuildMatcher(entries: any): Promise<string>
   /**
-   * `text` を現在のマッチャで名寄せする (commands/codex_matching.rs の写像)。
-   * マッチャ未構築時は空配列 (Tauri 実装と同一の fail-soft)。高頻度 IPC だが
-   * 作法統一のため async + spawn_blocking。
-   * 返り値: `CodexMatch` (UTF-16 offset、camelCase) 配列の JSON 文字列。
+   * `text` を `matcher_key` の照合器で名寄せする。高頻度 IPC だが作法統一のため
+   * async + spawn_blocking。
+   * 返り値: `CodexMatch` (UTF-16 offset、camelCase) 配列の JSON 文字列。鍵の照合器が
+   * 無い時（未構築、作業場の開き直し、追い出し）は `null`。空配列は返さない
+   * （呼び手が「一致なし」と読んで紐づけを消すため）。
    */
-  codexMatchText(text: string, excludeEntryIds: Array<string>): Promise<string>
+  codexMatchText(text: string, excludeEntryIds: Array<string>, matcherKey: string): Promise<string>
   /**
    * Canonical Source View から決定的な Entity Seed を抽出する。
    * workspace/DB 状態を一切参照せず、strict DTO validation 後に blocking pool で

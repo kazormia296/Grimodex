@@ -216,4 +216,26 @@ describe("upsertSceneBodyMentions", () => {
     expect(insertChain.values).not.toHaveBeenCalled();
     expect(mockDb.insert).not.toHaveBeenCalled();
   });
+
+  it("writes and deletes nothing when the text cannot be matched", async () => {
+    mockInsertChain();
+    mockDeleteChain();
+    mockFindMentioned.mockRejectedValueOnce(new Error("matcher unavailable"));
+
+    await expect(
+      upsertSceneBodyMentions(
+        "s1",
+        JSON.stringify({
+          type: "doc",
+          content: [
+            { type: "paragraph", content: [{ type: "text", text: "太郎" }] },
+          ],
+        }),
+        [{ id: "e1", name: "太郎", type: "character" } as never],
+      ),
+    ).rejects.toThrow("matcher unavailable");
+
+    expect(mockDb.insert).not.toHaveBeenCalled();
+    expect(mockDb.delete).not.toHaveBeenCalled();
+  });
 });

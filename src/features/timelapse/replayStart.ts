@@ -60,11 +60,19 @@ const LEGACY_EDITOR_HTML_ROOTS = new Set([
   "span",
 ]);
 
-function looksLikeLegacyHtml(value: string): boolean {
+function looksLikeLegacyHtml(value: string, document: Document): boolean {
   const leadingTag = /^\s*<\/?([a-z][a-z0-9-]*)\b[^>]*>/i.exec(value);
+  if (!leadingTag) return false;
+  const tag = leadingTag[1].toLowerCase();
+  if (LEGACY_EDITOR_HTML_ROOTS.has(tag)) return true;
+  if (tag !== "div" || leadingTag[0].trimStart().startsWith("</")) return false;
+
+  const template = document.createElement("template");
+  template.innerHTML = value;
   return (
-    leadingTag !== null &&
-    LEGACY_EDITOR_HTML_ROOTS.has(leadingTag[1].toLowerCase())
+    template.content.firstElementChild?.matches(
+      'div.scene-break, div[data-type="scene-beat"], div[data-type="generated-prose-block"]',
+    ) ?? false
   );
 }
 
@@ -93,7 +101,7 @@ export function decodeReplaySnapshotPayload(
       "<body></body>",
       "text/html",
     );
-    if (looksLikeLegacyHtml(payload)) {
+    if (looksLikeLegacyHtml(payload, legacyDocument)) {
       const parsed = new globalThis.DOMParser().parseFromString(
         payload,
         "text/html",

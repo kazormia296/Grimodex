@@ -16,6 +16,14 @@ export const AGENT_APPROVAL_OBSERVE_BUDGET_MS = IPC_TIMEOUT_MS;
 
 type ExchangeOwner = Parameters<typeof createMainAgentApprovalExchange>[0];
 type ExchangeOptions = Parameters<typeof createMainAgentApprovalExchange>[1];
+// この呼び手は、中断した承認の出し直し（reopen）を使わない。
+type CreateExchange = (
+  owner: ExchangeOwner,
+  options: ExchangeOptions,
+) => Pick<
+  ReturnType<typeof createMainAgentApprovalExchange>,
+  "observeResponse" | "resolve" | "getAwaiting" | "recordExecution"
+>;
 
 export type LegacyAgentApprovalHold = (input: {
   sender: ExchangeOwner["sender"];
@@ -32,7 +40,7 @@ interface LegacyAgentApprovalHoldDependencies {
   recorder: AgentRunResolver & AgentRunApprovalPort;
   runs: Pick<ReturnType<typeof createAgentApprovalRuns>, "hold" | "opened">;
   waits: Pick<ReturnType<typeof createAgentApprovalWaits>, "register">;
-  createExchange?: typeof createMainAgentApprovalExchange;
+  createExchange?: CreateExchange;
   newId?: ExchangeOptions["newId"];
   setTimer?: ExchangeOptions["setTimer"];
   now?: ExchangeOptions["now"];

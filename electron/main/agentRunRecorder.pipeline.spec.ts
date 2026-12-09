@@ -37,12 +37,17 @@ import {
 } from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
+import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
+import type { AgentRunCheckpointV1 } from "./agentRunCheckpoint.js";
+import type { Reader, RunView } from "./agentRunInterrupted.js";
 import { parseAgentRunLedger } from "./agentRunLedgerRead.js";
 import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type {
   AgentRunApprovalPort,
   AgentRunLedgerEntry,
 } from "./agentRunRecorderPort.js";
+import { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
+import { readBatchResumeCandidate } from "./agentRunResumeBatchCandidate.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 import { agentToolInputDigest } from "./agentToolInputDigest.js";
 import {
@@ -1750,6 +1755,307 @@ describe("AgentRun recorder against the real Native addon", () => {
     ).resolves.toEqual({ ok: true, value: { rows: [] } });
     expect((await readRun()).rows).toEqual([]);
   });
+
+  it.each([
+    { label: "残りの cut を記録", writeCuts: true },
+    { label: "cut を書かずに再中断", writeCuts: false },
+  ])(
+    "台帳のある回を実 Native で adopt する（$label）",
+    async ({ writeCuts }) => {
+      const { native, recorder, turn, runId, digest } = await openFixture({
+        w0: {
+          userCreatedAt: "2026-12-03T03:00:00.000Z",
+          assistantCreatedAt: "2026-12-03T03:00:00.001Z",
+          turn: {
+            activeSceneId: null,
+            effectiveSceneId: null,
+            mentionedSceneIds: [],
+            mentionedCodexIds: [],
+            commandInstruction: null,
+          },
+          limits: {
+            tokenBudget: 19_200,
+            maxToolCalls: 12,
+            maxUserQuestions: 8,
+          },
+        },
+      });
+      const call = { executionId: "execution", toolCallId: "write" };
+      const toolName = "update_foreshadow";
+      const toolUses = [
+        { id: call.toolCallId, name: toolName, input: {} },
+        { id: "read", name: "get_scene", input: { sceneId: "s" } },
+        { id: "search", name: "search_events", input: {} },
+      ];
+      const record = (result: string, toolUseId: string) => ({
+        kind: "tool_result" as const,
+        toolUseId,
+        content: result,
+        summary: result,
+        isError: false,
+        tokensUsed: 3,
+      });
+      await expect(
+        recorder.recordCheckpointCut(turn, {
+          kind: "injection",
+          items: [],
+          unrecorded: false,
+        }),
+      ).resolves.toBe("recorded");
+      await expect(
+        recorder.recordResponse({
+          ...turn,
+          executionId: call.executionId,
+          chatMessageId: turn.assistantMessageId,
+          model: turn.modelId,
+          toolUses,
+        }),
+      ).resolves.toBe("recorded");
+      await expect(
+        recorder.recordCheckpointCut(turn, record("古い本文", "read")),
+      ).resolves.toBe("recorded");
+
+      const resolution = recorder.resolveRun({
+        ...turn,
+        executionId: call.executionId,
+      });
+      if (resolution.kind !== "recorded") throw new Error("台帳を引けません");
+      const interactionId = "approval";
+      const approval = await resolution.transact((expectedVersion) =>
+        recorder.openApproval({
+          ...call,
+          runId,
+          expectedVersion,
+          interactionId,
+          toolName,
+          argsDigest: digest,
+          request: "伏線を更新する",
+          targetBasis: null,
+        }),
+      );
+      await resolution.transact((expectedVersion) =>
+        recorder.decideApproval({
+          runId,
+          expectedVersion,
+          interactionId,
+          interactionVersion: approval.interactionVersion,
+          decision: "approved",
+        }),
+      );
+      await recorder.updateToolCall(runId, call, {
+        mainOwnedProvenanceId: "provenance",
+        capabilityState: "issued",
+      });
+      await recorder.updateToolCall(runId, call, {
+        capabilityState: "consumed",
+        executionState: "committed",
+      });
+      expect(
+        await recorder.interruptSender(turn.senderId, "renderer_lost"),
+      ).toEqual([]);
+
+      const port = recorder.openInterruptedRun();
+      const read = async (start: () => Promise<string>): Promise<unknown> =>
+        JSON.parse(await start());
+      const reader = {
+        port,
+        context: { callerIdentity: { senderId: 8 } },
+        check: () => {
+          expect(port.isCurrent()).toBe(true);
+          return undefined;
+        },
+        read,
+        native: (method, payload) => read(() => port.read(method, payload)),
+      } satisfies Pick<Reader, "port" | "check" | "read" | "native"> & {
+        context: unknown;
+      };
+      const request = {
+        projectId: turn.projectId,
+        chatSessionId: turn.chatSessionId,
+        runId,
+        fixedTexts: {
+          alreadyExecuted: "実行済み",
+          executionFailed: "失敗",
+          rejected: "却下",
+          notExecuted: "未実行",
+          staleResult: "古い結果",
+        },
+      };
+      const readCandidate = async () => {
+        const row = JSON.parse(
+          await port.read("agentRunGetRunView", { runId }),
+        ) as RunView & { pending: unknown };
+        expect(row).toMatchObject({ status: "interrupted", pending: null });
+        return readBatchResumeCandidate(
+          reader as Reader,
+          request,
+          {
+            ...row,
+            waitingFor: null,
+            pendingId: null,
+            pendingVersion: null,
+          },
+          native,
+        );
+      };
+      const readState = async () =>
+        JSON.parse(await native.agentRunReadResumeState!({ runId })) as {
+          status: string;
+          version: number;
+          checkpointStep: number;
+          checkpoint: AgentRunCheckpointV1;
+          checkpointDigest: string;
+          ledger: unknown[];
+        };
+      const before = await readState();
+      const ledger = parseAgentRunLedger(before.ledger);
+      if (!ledger) throw new Error("台帳を読めません");
+      expect(ledger).toHaveLength(toolUses.length);
+      expect(ledger).toContainEqual(
+        expect.objectContaining({
+          toolCallId: "write",
+          executionState: "committed",
+        }),
+      );
+      const candidate = await readCandidate();
+      if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+      const fixedResult = {
+        toolUseId: "write",
+        content: request.fixedTexts.alreadyExecuted,
+        summary: request.fixedTexts.alreadyExecuted,
+        isError: false,
+        tokensUsed: 0,
+      };
+      const adopted = buildAdoptedBatchCheckpoint(
+        before.checkpoint,
+        candidate.batch,
+      )!;
+      expect(adopted).toEqual(candidate.adopted);
+      expect(adopted.conversation[0].results).toEqual([fixedResult]);
+      const resumeTurn = { ...turn, senderId: 8, operationId: "resumed" };
+      const claim = {
+        runId,
+        expectedVersion: before.version,
+        requestId: "claim",
+      };
+      const claimAt = performance.now();
+      await expect(
+        port.claim(claim, { kind: "allowed" }),
+      ).resolves.toMatchObject({
+        runId,
+        version: before.version + 1,
+        status: "running",
+      });
+      port.adoptResume(
+        { ...resumeTurn, ...claim },
+        "fingerprint",
+        {
+          value: adopted,
+          step: before.checkpointStep,
+        },
+        claimAt,
+        turn,
+        ledger,
+      );
+
+      if (!writeCuts) {
+        expect(
+          await recorder.interruptSender(resumeTurn.senderId, "renderer_lost"),
+        ).toEqual([]);
+        const after = await readState();
+        expect(after).toMatchObject({
+          status: "interrupted",
+          checkpointStep: before.checkpointStep,
+          checkpointDigest: before.checkpointDigest,
+        });
+        expect(after.checkpoint).toEqual(before.checkpoint);
+        const reread = await readCandidate();
+        if (reread.kind !== "candidate") throw new Error(reread.reason);
+        expect(reread.batch).toEqual(candidate.batch);
+        expect(reread.batch.turns[0].results).toEqual([fixedResult]);
+        return;
+      }
+
+      await expect(recorder.acknowledgeResume(resumeTurn, true)).resolves.toBe(
+        true,
+      );
+      let step = before.checkpointStep;
+      for (const [toolUseId, content] of [
+        ["read", "新しい本文"],
+        ["search", "検索結果"],
+      ]) {
+        await expect(
+          recorder.recordCheckpointCut(resumeTurn, record(content, toolUseId)),
+        ).resolves.toBe("recorded");
+        expect(await readState()).toMatchObject({ checkpointStep: ++step });
+      }
+      const counters = { ...adopted.counters, totalCalls: 3, totalTokens: 6 };
+      await expect(
+        recorder.recordCheckpointCut(resumeTurn, {
+          kind: "counters",
+          counters,
+        }),
+      ).resolves.toBe("recorded");
+      const after = await readState();
+      expect(after).toMatchObject({
+        checkpointStep: step + 1,
+        checkpoint: {
+          injection: { items: [], unrecorded: true },
+          phase: "awaiting_response",
+          counters,
+        },
+      });
+      expect(after.checkpoint.conversation[0].results).toEqual([
+        fixedResult,
+        {
+          toolUseId: "read",
+          content: "新しい本文",
+          summary: "新しい本文",
+          isError: false,
+          tokensUsed: 3,
+        },
+        {
+          toolUseId: "search",
+          contentOmitted: true,
+          summary: "検索結果",
+          isError: false,
+          tokensUsed: 3,
+        },
+      ]);
+      const savedLedger = parseAgentRunLedger(after.ledger);
+      expect(savedLedger).toEqual(ledger);
+      expect(judgeBatchResumeRecords(after.checkpoint, savedLedger!)).toEqual({
+        ok: false,
+        reason: "injection_unrecorded",
+      });
+
+      // 続きの応答も同じ回に記録でき、その後の中断は読み直しで止まる。
+      await expect(
+        recorder.recordResponse({
+          ...resumeTurn,
+          executionId: "execution-after-resume",
+          chatMessageId: resumeTurn.assistantMessageId,
+          model: resumeTurn.modelId,
+          toolUses: [
+            { id: "next", name: "get_scene", input: { sceneId: "s" } },
+          ],
+        }),
+      ).resolves.toBe("recorded");
+      expect(
+        (await readState()).checkpoint.conversation.map(
+          ({ executionId }) => executionId,
+        ),
+      ).toEqual([call.executionId, "execution-after-resume"]);
+      expect(
+        await recorder.interruptSender(resumeTurn.senderId, "renderer_lost"),
+      ).toEqual([]);
+      await expect(readCandidate()).resolves.toEqual({
+        kind: "stop",
+        reason: "records_incomplete",
+        markHidden: false,
+      });
+    },
+  );
 
   it("実 Native では親の応答を台帳とチェックポイントに書き、研究の枝は監査だけに残す", async () => {
     const { native, recorder, turn, runId } = await openFixture({

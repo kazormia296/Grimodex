@@ -432,3 +432,161 @@ describe("agentApprovalRuns", () => {
     },
   );
 });
+
+describe("reserved approval waits", () => {
+  it("shares admission with hold and releases only its own seat", async () => {
+    const runs = setup();
+    const open = vi.fn(async () => approved);
+    const reservation = runs.reserve(run, call)!;
+    const otherRun = { ...run, operationId: "different" };
+    const otherCall = { ...call, toolCallId: "other" };
+    expect(runs.reserve(otherRun, call)).toBeNull();
+    expect(runs.hold(otherRun, call, open)).toBe(false);
+    expect(runs.hold(run, otherCall, open)).toBe(true);
+
+    reservation.release();
+    expect(reservation.signal.aborted).toBe(true);
+    const replacement = runs.reserve(run, call)!;
+    reservation.release();
+    expect(replacement.signal.aborted).toBe(false);
+    await expect(runs.begin(otherCall)).resolves.toEqual(approved);
+    expect(open.mock.calls).toHaveLength(1);
+    replacement.release();
+    expect(runs.closedState(change)).toBe("approved");
+    runs.close(run, "finished");
+    expect(runs.reserve(run, call)).toBeNull();
+  });
+
+  it("returns the open-run slot after the last provisional reservation rolls back", () => {
+    const runs = setup();
+    const first = runs.reserve(run, call)!;
+    const second = runs.reserve(run, { ...call, toolCallId: "second" })!;
+    for (let index = 1; index < AGENT_APPROVAL_OPEN_RUN_LIMIT; index++) {
+      expect(
+        runs.reserve(
+          { ...run, operationId: String(index) },
+          { ...call, toolCallId: String(index) },
+        ),
+      ).not.toBeNull();
+    }
+    const otherRun = { ...run, operationId: "other" };
+    const otherCall = { ...call, toolCallId: "other" };
+    first.release();
+    expect(runs.reserve(otherRun, otherCall)).toBeNull();
+    expect(second.signal.aborted).toBe(false);
+    second.release();
+    expect(runs.reserve(otherRun, otherCall)).not.toBeNull();
+  });
+
+  it("clears a closed interaction state from a run that is still open", async () => {
+    const onChanged = vi.fn(() => runs.closedState(change));
+    const runs = createAgentApprovalRuns({ onChanged });
+    runs.hold(run, call, async () => approved);
+    await runs.begin(call);
+    const reservation = runs.reserve({ ...run, operationId: "resume" }, call)!;
+    const pending = deferredResult();
+
+    expect(reservation.attach(change.interactionId, pending.promise)).toBe(
+      true,
+    );
+    expect(runs.closedState(change)).toBeUndefined();
+    expect(onChanged).toHaveBeenCalledOnce();
+    const begun = runs.begin(call);
+    expect(onChanged.mock.results.map(({ value }) => value)).toEqual([
+      "approved",
+      undefined,
+    ]);
+    pending.resolve({ kind: "rejected" });
+    await expect(begun).resolves.toEqual({ kind: "rejected" });
+  });
+
+  it("handles rejection before begin without reporting an unsettled wait", async () => {
+    const onChanged = vi.fn();
+    const runs = createAgentApprovalRuns({ onChanged });
+    const reservation = runs.reserve(run, call)!;
+    let reject!: (error: Error) => void;
+    const completion = new Promise<AgentApprovalBeginResult>(
+      (_resolve, fail) => {
+        reject = fail;
+      },
+    );
+    reservation.attach(change.interactionId, completion);
+    expect(runs.isUnsettled(change)).toBe(false);
+    expect(onChanged).not.toHaveBeenCalled();
+
+    reject(new Error("completion failed"));
+    await Promise.resolve();
+    expect(runs.isUnsettled(change)).toBe(false);
+    expect(onChanged.mock.calls).toEqual([[change]]);
+    await expect(runs.begin(call)).resolves.toEqual(unavailable);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["stopped", "interrupted"] as const)(
+    "records a late completion once after close as %s without begin",
+    async (reason) => {
+      const onChanged = vi.fn();
+      const runs = createAgentApprovalRuns({ onChanged });
+      const reservation = runs.reserve(run, call)!;
+      const pending = deferredResult();
+      reservation.attach(change.interactionId, pending.promise);
+
+      runs.close(run, reason);
+      expect(reservation.signal.aborted).toBe(true);
+      await expect(runs.begin(call)).resolves.toEqual(unavailable);
+      pending.resolve(approved);
+      await Promise.resolve();
+
+      expect(runs.closedState(change)).toBe(
+        reason === "stopped" ? "cancelled" : "suspended",
+      );
+      expect(onChanged.mock.calls).toEqual([[change]]);
+    },
+  );
+
+  it("rejects a previously attached call only for the same run record", async () => {
+    const runs = setup();
+    const otherCall = { ...call, toolCallId: "second" };
+    const otherInteractionId = "second-interaction";
+    const pending = deferredResult();
+    const second = deferredResult();
+    expect(
+      runs.reserve(run, call)?.attach(change.interactionId, pending.promise),
+    ).toBe(true);
+    const begun = runs.begin(call);
+    pending.resolve({ kind: "timeout" });
+    await expect(begun).resolves.toEqual({ kind: "timeout" });
+
+    expect(
+      runs.reserve(run, otherCall)?.attach(otherInteractionId, second.promise),
+    ).toBe(true);
+    expect(runs.reserve(run, call)).toBeNull();
+
+    const nextRun = { ...run, operationId: "resume" };
+    // Expiry consumes the call in the original operation but a resume has a new ID.
+    expect(
+      runs
+        .reserve(nextRun, call)
+        ?.attach(change.interactionId, Promise.resolve({ kind: "rejected" })),
+    ).toBe(true);
+    await expect(runs.begin(call)).resolves.toEqual({ kind: "rejected" });
+    const nextBegun = runs.begin(otherCall);
+    second.resolve({ kind: "rejected" });
+    await expect(nextBegun).resolves.toEqual({ kind: "rejected" });
+  });
+
+  it("does not return a grant if the settlement notification closes its run", async () => {
+    const runs = createAgentApprovalRuns({
+      onChanged: () => {
+        if (runs.closedState(change) === "approved") runs.close(run, "stopped");
+      },
+    });
+    const reservation = runs.reserve(run, call)!;
+    const pending = deferredResult();
+    reservation.attach(change.interactionId, pending.promise);
+    const begun = runs.begin(call);
+    pending.resolve(approved);
+
+    await expect(begun).resolves.toEqual(aborted);
+  });
+});
