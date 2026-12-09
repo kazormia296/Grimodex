@@ -55,6 +55,7 @@ export interface EditorDocumentServices {
       baseVersion: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
+      onConflict?: () => void;
       onFailure?: (cause: unknown) => void;
     },
   ) => Promise<CodexEntryPhase | null>;
@@ -284,6 +285,11 @@ async function saveCodexDocument(
         ...(timelapseOptions.preexistingDraft
           ? { preexistingDraft: true }
           : {}),
+        ...(binding.restoredFrom && {
+          onConflict: () => {
+            phaseCause = new Error("Phase version conflict");
+          },
+        }),
         onFailure: (cause) => {
           phaseCause = cause;
         },

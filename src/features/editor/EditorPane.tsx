@@ -1519,7 +1519,7 @@ export function EditorPane({
     loadedDocumentKeyRef,
     editorInstanceIdRef,
     mutationGate,
-    loadFailure,
+    loadFailure: loadFailure?.choice ? null : loadFailure,
     flush,
     setChronicleEventTitle,
   });
