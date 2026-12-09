@@ -187,16 +187,17 @@ it.each([
       expect(next).toBeUndefined();
       expect(batch.tools.get("tool")).not.toHaveProperty("cutDigest");
     } else {
-      expect(next).toBeDefined();
+      if (!next || typeof next === "string")
+        throw new Error("試験の結果を保存できません");
       const { kind: _kind, ...savedResult } = withoutBasis;
-      expect(next?.checkpoint.conversation.at(-1)?.results).toStrictEqual([
+      expect(next.checkpoint.conversation.at(-1)?.results).toStrictEqual([
         exposureTooLarge ? savedResult : { ...savedResult, exposure },
       ]);
       expect(
-        buildAgentRunCutCheckpoint(next!.checkpoint, batch, cut),
+        buildAgentRunCutCheckpoint(next.checkpoint, batch, cut),
       ).toBeNull();
       expect(
-        buildAgentRunCutCheckpoint(next!.checkpoint, batch, withoutBasis),
+        buildAgentRunCutCheckpoint(next.checkpoint, batch, withoutBasis),
       ).toBeUndefined();
     }
   },
@@ -224,12 +225,79 @@ it("新しい欄を持たない v1 を読み、従来の計数を併合する", 
     },
     { kind: "counters", counters },
   );
-  expect(next?.checkpoint).toStrictEqual({
+  if (!next || typeof next === "string")
+    throw new Error("試験の計数を保存できません");
+  expect(next.checkpoint).toStrictEqual({
     ...checkpoint,
     counters,
     phase: "awaiting_response",
   });
 });
+
+it.each([
+  [false, false, false],
+  [true, false, true],
+  [false, true, true],
+])(
+  "同じ世代の到着で注入を併合し、未記録を保存 %s と通知 %s の OR で残す",
+  (storedUnrecorded, cutUnrecorded, expectedUnrecorded) => {
+    const previous = {
+      entryId: "old",
+      entryVersion: 1,
+      appliedPhases: [],
+      released: false,
+    };
+    const added = {
+      entryId: "new",
+      entryVersion: 1,
+      appliedPhases: [],
+      released: false,
+    };
+    const checkpoint = {
+      ...w0,
+      injection: {
+        items: [previous],
+        unrecorded: storedUnrecorded,
+        awaiting: 4,
+      },
+    };
+    const next = buildAgentRunCutCheckpoint(checkpoint, undefined, {
+      kind: "injection",
+      items: [previous, added],
+      unrecorded: cutUnrecorded,
+      generation: 4,
+    });
+    if (!next || typeof next === "string")
+      throw new Error("同じ世代の注入を保存できません");
+    expect(next.checkpoint.injection).toStrictEqual({
+      items: [previous, added],
+      unrecorded: expectedUnrecorded,
+    });
+  },
+);
+
+it.each([{}, { generation: 3 }])(
+  "世代の省略・不一致（%j）で注入を取り込まない",
+  (generation) => {
+    const checkpoint = {
+      ...w0,
+      injection: { items: [], unrecorded: false, awaiting: 4 },
+    };
+    expect(
+      buildAgentRunCutCheckpoint(checkpoint, undefined, {
+        kind: "injection",
+        items: [],
+        unrecorded: true,
+        ...generation,
+      }),
+    ).toBe("injection_generation_mismatch");
+    expect(checkpoint.injection).toStrictEqual({
+      items: [],
+      unrecorded: false,
+      awaiting: 4,
+    });
+  },
+);
 
 it.each([
   ["台帳が空で有効な W0", [], w0, true],

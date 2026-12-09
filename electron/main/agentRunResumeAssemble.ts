@@ -25,6 +25,8 @@ type FoldInput = Parameters<typeof foldBatchResume>[0];
 type AssembleStopReason =
   | Extract<FoldedBatchResult, { kind: "stop" }>["reason"]
   | "records_incomplete"
+  | "injection_awaiting"
+  | "injection_unrecorded"
   | "unverifiable"
   | "unavailable"
   | "blocked_hidden"
@@ -91,8 +93,14 @@ export async function assembleBatchResume(
     }
     resultsByExecution.set(response.executionId, results);
   }
-  if (!judgeBatchResumeRecords(checkpoint, ledger).ok)
-    return stop("records_incomplete");
+  const records = judgeBatchResumeRecords(checkpoint, ledger);
+  if (!records.ok)
+    return stop(
+      records.reason === "injection_awaiting" ||
+        records.reason === "injection_unrecorded"
+        ? records.reason
+        : "records_incomplete",
+    );
 
   const exposure = buildResumeExposure(checkpoint, ledger);
   const basis = conversation.flatMap(({ results }) =>

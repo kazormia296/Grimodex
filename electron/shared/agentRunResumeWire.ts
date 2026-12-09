@@ -104,6 +104,7 @@ const REASON_CODES = {
   fixed: [
     "checkpoint_missing",
     "checkpoint_invalid",
+    "injection_awaiting",
     "waiting_for_recovery",
   ] as const,
 };

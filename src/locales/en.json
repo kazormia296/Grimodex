@@ -3570,6 +3570,7 @@
       "setupsEmpty": "No setups",
       "editButton": "Edit",
       "jumpPayoff": "Jump to Payoff",
+      "payoffMarkMissing": "No mark in the text (mark the passage again to restore it)",
       "adoptSetup": "Adopt",
       "proposeSetups": "Propose setups",
       "tabChapter": "Chapter audit",

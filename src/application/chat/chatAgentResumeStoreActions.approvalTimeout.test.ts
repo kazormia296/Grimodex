@@ -1,4 +1,5 @@
 import { afterAll, afterEach, expect, it, vi, beforeAll } from "vitest";
+import type { AgentRunCheckpointRequest } from "@/../electron/shared/agentRunCheckpointWire";
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
 import type {
   AgentRunInterruptedStatus,
@@ -114,23 +115,25 @@ vi.doMock("@/lib/agentApprovalApi", () => ({
 const notify = vi.fn<
   (request: AgentRunNotifyRequest) => { status: "recorded" }
 >(() => ({ status: "recorded" }));
-const checkpoint = vi.fn(() => ({ status: "recorded" }));
+const checkpoint = vi.fn((_request: AgentRunCheckpointRequest) => ({
+  status: "recorded",
+}));
 let offeredStatus = status;
 let offeredClaim: typeof claimed & { bundle: { batch?: AgentRunResumeBatch } } =
   claimed;
 const resumeMark = vi.fn();
 vi.doMock("@/lib/tauri", async (original) => ({
   ...(await original<typeof import("@/lib/tauri")>()),
-  invoke: async (command: string, args: AgentRunNotifyRequest) => {
+  invoke: async (command: string, args: unknown) => {
     switch (command) {
       case "agent_run_interrupted_status":
         return offeredStatus;
       case "agent_run_resume":
         return offeredClaim;
       case "agent_run_notify":
-        return notify(args);
+        return notify(args as AgentRunNotifyRequest);
       case "agent_run_checkpoint":
-        return checkpoint();
+        return checkpoint(args as AgentRunCheckpointRequest);
       case "chat_message_metadata_record":
         return resumeMark(args);
       case "db_execute":
@@ -424,7 +427,24 @@ function expectAbandoned(
       "word" in request ? [request.event, request.word] : [request.event],
     ),
   ).toEqual([["resume_ack"], ["closed", "abandoned"]]);
-  expect(checkpoint).not.toHaveBeenCalled();
+  expect(checkpoint.mock.calls.map(([request]) => request.cut)).toEqual([
+    expect.objectContaining({
+      kind: "injection",
+      generation: offeredClaim.version,
+    }),
+    ...(completedTools
+      ? [
+          {
+            kind: "tool_result",
+            toolUseId: "new-tool",
+            content: "今回の結果",
+            summary: "今回の結果",
+            tokensUsed: 1,
+            isError: false,
+          },
+        ]
+      : []),
+  ]);
   expect(executeTool).toHaveBeenCalledTimes(completedTools);
   expect(hooks.useChatStore.getState().isStreaming).toBe(false);
 }
