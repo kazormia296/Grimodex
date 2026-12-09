@@ -123,6 +123,29 @@ function contentHash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function eventParticipantsHash(preview: unknown): string | undefined {
+  if (!isRecord(preview) || !Array.isArray(preview.before)) return;
+  const rows: [string, string | null, boolean][] = [];
+  const seen = new Set<string>();
+  for (const row of preview.before as unknown[]) {
+    if (!isRecord(row)) return;
+    const { codexEntryId, role, hidden } = row;
+    if (
+      typeof codexEntryId !== "string" ||
+      codexEntryId === "" ||
+      !isNullableString(role) ||
+      typeof hidden !== "boolean" ||
+      seen.has(codexEntryId)
+    ) {
+      return;
+    }
+    seen.add(codexEntryId);
+    rows.push([codexEntryId, role, hidden]);
+  }
+  rows.sort(([left], [right]) => compareCodeUnits(left, right));
+  return contentHash(rows);
+}
+
 function versionedTarget(
   toolName: string,
   kind: string,
@@ -482,12 +505,29 @@ export function createAgentApprovalTargetReader({
         }
       }
       if (!observed || !eventPreviews) return observed;
+      const event = observed.baseVersions?.[0];
       const cardFacts = await readAgentApprovalEventPreview(
         eventPreviews,
-        { projectId, toolName, modelInput, event: observed.baseVersions?.[0] },
+        { projectId, toolName, modelInput, event },
         (select, ids) => readRefLabelsByIds(readDb, select, projectId, ids),
       );
-      return cardFacts ? { ...observed, cardFacts } : observed;
+      if (!cardFacts) return observed;
+      if (toolName !== "set_event_participants")
+        return { ...observed, cardFacts };
+      const hash = eventParticipantsHash(cardFacts.eventPreview);
+      if (hash === undefined || !event || !observed.basis) return observed;
+      return {
+        ...observed,
+        basis: [
+          ...observed.basis,
+          {
+            sourceKind: "event_participants",
+            sourceId: event.id,
+            contentHash: hash,
+          },
+        ],
+        cardFacts,
+      };
     }
 
     if (toolName === "create_foreshadow") {
