@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { Editor } from "@tiptap/core";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntry } from "@/features/codex/api";
 import { getEditorExtensions } from "@/features/editor/extensions";
@@ -60,6 +61,22 @@ describe("createCodexMentionExtension — suggestion provider", () => {
       signal: undefined as never,
     });
     expect(filtered.map((e: { name: string }) => e.name)).toEqual(["ドロシー"]);
+  });
+
+  it("shows a document summary as plain text without changing the source entry", async () => {
+    const summary = summaryDocFromPlain("テストの概要");
+    const entry = makeEntry({ summary });
+    useCodexStore.setState({ entries: [entry] });
+    const ext = createCodexMentionExtension(() => undefined);
+    const items = await ext.options.suggestion.items!({
+      query: "",
+      editor: null as never,
+      signal: undefined as never,
+    });
+    expect(items[0]).toMatchObject({
+      summary: "テストの概要",
+      source: { summary },
+    });
   });
 
   it("codex items are tagged with kind: 'codex'", async () => {
