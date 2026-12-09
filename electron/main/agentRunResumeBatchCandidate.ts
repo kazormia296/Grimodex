@@ -158,6 +158,7 @@ export async function readBatchResumeCandidate(
     pending: [view.pendingId, view.pendingVersion] as const,
     digest,
     batch: assembled.batch,
+    hasReissueCard: assembled.hasReissueCard,
     strippedToolCallIds: assembled.strippedToolCallIds,
   };
 }
@@ -185,6 +186,7 @@ export function isSameBatchCandidate(a: Candidate, b: Candidate): boolean {
   return (
     a.step === b.step &&
     a.digest === b.digest &&
+    a.hasReissueCard === b.hasReissueCard &&
     canonicalJson(a.batch) === canonicalJson(b.batch) &&
     canonicalJson(a.adopted) === canonicalJson(b.adopted) &&
     canonicalJson(a.ledger) === canonicalJson(b.ledger) &&
