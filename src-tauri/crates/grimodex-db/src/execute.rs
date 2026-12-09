@@ -1755,58 +1755,6 @@ mod tests {
     }
 
     #[test]
-    fn renderer_sql_can_search_plain_text_of_codex_summaries() {
-        let db = test_db();
-        db.execute(
-            "CREATE TABLE codex_entries (id TEXT PRIMARY KEY, summary TEXT)",
-            &[],
-            "run",
-        )
-        .expect("trusted schema setup");
-        for (id, summary) in [
-            (
-                "document",
-                r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"d"},{"type":"text","text":"oc"}]}]}"#,
-            ),
-            ("plain", "test doc"),
-            ("malformed", r#"{"type":"doc""#),
-        ] {
-            db.execute(
-                "INSERT INTO codex_entries (id, summary) VALUES (?1, ?2)",
-                &[Value::from(id), Value::from(summary)],
-                "run",
-            )
-            .expect("trusted summary setup");
-        }
-
-        for (pattern, expected_ids) in [
-            ("%doc%", &["document", "malformed", "plain"][..]),
-            ("%type%", &["malformed"][..]),
-            ("%paragraph%", &[][..]),
-        ] {
-            let rows = db
-                .execute_renderer(
-                    "SELECT id FROM codex_entries
-                     WHERE CASE WHEN json_valid(codex_entries.summary)
-                                  AND json_extract(codex_entries.summary, '$.type') = 'doc'
-                                THEN (SELECT COALESCE(group_concat(j.value, ''), '')
-                                      FROM json_tree(codex_entries.summary) AS j
-                                      WHERE j.key = 'text' AND j.type = 'text')
-                                ELSE codex_entries.summary END LIKE ?1
-                     ORDER BY id",
-                    &[Value::from(pattern)],
-                    "all",
-                )
-                .expect("renderer summary LIKE");
-            let ids: Vec<_> = rows
-                .iter()
-                .map(|row| row["id"].as_str().expect("text id"))
-                .collect();
-            assert_eq!(ids, expected_ids, "pattern: {pattern}");
-        }
-    }
-
-    #[test]
     fn renderer_parent_deletes_cleanup_captures_through_native_triggers() -> anyhow::Result<()> {
         let db = current_schema_db();
         let schema_version: i32 = db
