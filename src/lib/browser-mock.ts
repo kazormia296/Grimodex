@@ -165,6 +165,7 @@ const RUST_ONLY_BROWSER_TABLES = new Set([
   "narrative_structure_health_changes",
   "fts_meta",
   "codex_fts",
+  "codex_fts_dirty",
   "codex_fts_en",
   "snippets_fts",
   "snippets_fts_en",

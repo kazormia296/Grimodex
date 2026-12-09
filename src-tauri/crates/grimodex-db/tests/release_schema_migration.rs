@@ -206,8 +206,8 @@ fn previous_public_codex_index_survives_v55() -> anyhow::Result<()> {
 #[test]
 fn previous_release_shaped_database_migrates_and_preserves_rows() {
     assert_eq!(
-        SCHEMA_VERSION, 54,
-        "Gate C1 migration target was SCHEMA 22; later schemas through 54 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
+        SCHEMA_VERSION, 55,
+        "Gate C1 migration target was SCHEMA 22; later schemas through 55 migrate on top -- this guard exists so the next schema bump revisits this fixture too"
     );
     assert_eq!(
         LAST_PUBLIC_RELEASE_SCHEMA_VERSION, 2,

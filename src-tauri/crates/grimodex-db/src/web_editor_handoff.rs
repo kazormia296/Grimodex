@@ -367,6 +367,8 @@ fn validate_staged_sqlite(path: &Path) -> anyhow::Result<()> {
         collect_schema_object_names(&conn, "trigger")?,
     )?;
     drop_schema_objects(&conn, "TABLE", derived_fts_tables)?;
+    // Do not import a supplied Codex FTS queue; the native migration rebuilds it.
+    conn.execute_batch("DROP TABLE IF EXISTS codex_fts_dirty")?;
     drop_schema_objects(&conn, "INDEX", collect_schema_object_names(&conn, "index")?)?;
     Ok(())
 }

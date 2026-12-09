@@ -3,10 +3,7 @@
 //! CI を赤くする。seed スクリプト（Python）は同じ .sql を読み込むので、
 //! この 1 ファイルが単一正本になる。
 //!
-//! DDL の完全一致比較は意図的にしない: seed の codex_fts（と同期 trigger
-//! 3 本）は旧形状（content 列なし）で、起動時の migrate_codex_fts_add_content
-//! が DROP+再作成+rebuild して吸収する設計のため（「seed が列を持たない」
-//! 方向の差分は subset 検証に掛からない）。ゲートは 5 本:
+//! seed は起動時の移行で補う表や列をすべて持つ必要はない。ゲートは 5 本:
 //!   1. table/column subset — seed の全 table/column が from-scratch migrate
 //!      済み DB に存在する（migrate が知らない table/column が seed に
 //!      あれば superset 違反として即 fail）。
@@ -39,18 +36,8 @@ const SEED_SCHEMA_JA: &str = include_str!("../../../../scripts/schema-seed-ja.sq
 const SEED_SCHEMA_EN: &str = include_str!("../../../../scripts/schema-seed-en.sql");
 
 /// DEFAULT/NOT NULL/型 ドリフトゲートの意図的差分 allowlist（(table, column)）。
-/// 現状は空: seed の codex_fts 旧形状は「seed 側に列が無い」方向の差分なので
-/// このゲートには掛からない（欠落列は起動時 rebuild が吸収）。migrate.rs と
 /// 意図的に DEFAULT 等を変える場合のみここに追加し、理由をコメントすること。
 const DRIFT_ALLOWLIST: &[(&str, &str)] = &[];
-
-/// trigger 本体比較（ゲート3）の意図的差分 allowlist。
-/// codex_fts_ai/ad/au: seed の codex_fts は意図的に旧形状（content 列なし）で、
-/// 同期 trigger も旧形状のペアを保持する。migrate_codex_fts_add_content が
-/// 起動時に 3 本とも DROP→新形状で再作成するため、ここでは本体比較を免除する
-/// （同名 trigger の存在チェックは免除しない）。rescue 後に from-scratch と
-/// 一致することはゲート4の trigger 一致検証が担保する。
-const TRIGGER_ALLOWLIST: &[&str] = &["codex_fts_ai", "codex_fts_ad", "codex_fts_au"];
 
 /// ゲート4(iii) の列定義比較（from-scratch vs migrate-on-seeded）の
 /// DEFAULT だけの意図的差分 allowlist（(table, column)）。型と NOT NULL は
@@ -212,15 +199,9 @@ fn assert_seed_triggers_match_migrate(schema: &str, label: &str) {
                  (seed must be a subset of migrate)"
             );
         };
-        if TRIGGER_ALLOWLIST.contains(&name.as_str()) {
-            continue;
-        }
         assert_eq!(
             seed_sql, mig_sql,
-            "[{label}] trigger '{name}' body drift (seed vs migrate.rs; \
-             CREATE TRIGGER IF NOT EXISTS does not replace an existing trigger, \
-             so a stale seed body would persist — fix scripts/schema-seed-{label}.sql, \
-             or add to TRIGGER_ALLOWLIST with a reason if a startup rescue rebuilds it)"
+            "[{label}] trigger '{name}' body drift (seed vs migrate.rs; fix scripts/schema-seed-{label}.sql)"
         );
     }
 }

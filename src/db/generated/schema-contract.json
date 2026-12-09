@@ -1,5 +1,5 @@
 {
-  "schemaVersion": 54,
+  "schemaVersion": 55,
   "tables": {
     "ab_comparison_runs": {
       "kind": "table",
@@ -2736,6 +2736,13 @@
           "default": null,
           "primaryKey": 0
         },
+        "entry_id": {
+          "ordinal": 5,
+          "declaredType": "",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
         "name": {
           "ordinal": 0,
           "declaredType": "",
@@ -2760,7 +2767,22 @@
       },
       "foreignKeys": [],
       "uniqueConstraints": [],
-      "createSql": "CREATE VIRTUAL TABLE codex_fts USING fts5( name, aliases, summary, tags_cache, content, content=codex_entries, content_rowid=rowid, tokenize='trigram' )"
+      "createSql": "CREATE VIRTUAL TABLE codex_fts USING fts5( name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='trigram' )"
+    },
+    "codex_fts_dirty": {
+      "kind": "table",
+      "columns": {
+        "entry_id": {
+          "ordinal": 0,
+          "declaredType": "TEXT",
+          "notNull": true,
+          "default": null,
+          "primaryKey": 1
+        }
+      },
+      "foreignKeys": [],
+      "uniqueConstraints": [],
+      "createSql": "CREATE TABLE codex_fts_dirty (entry_id TEXT PRIMARY KEY) WITHOUT ROWID"
     },
     "codex_fts_en": {
       "kind": "virtual",
@@ -2779,6 +2801,13 @@
           "default": null,
           "primaryKey": 0
         },
+        "entry_id": {
+          "ordinal": 5,
+          "declaredType": "",
+          "notNull": false,
+          "default": null,
+          "primaryKey": 0
+        },
         "name": {
           "ordinal": 0,
           "declaredType": "",
@@ -2803,7 +2832,7 @@
       },
       "foreignKeys": [],
       "uniqueConstraints": [],
-      "createSql": "CREATE VIRTUAL TABLE codex_fts_en USING fts5( name, aliases, summary, tags_cache, content, tokenize='porter unicode61' )"
+      "createSql": "CREATE VIRTUAL TABLE codex_fts_en USING fts5( name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='porter unicode61' )"
     },
     "codex_phase_detail_overrides": {
       "kind": "table",
@@ -20054,12 +20083,10 @@
     "chat_messages_fts_en_ad": "CREATE TRIGGER chat_messages_fts_en_ad AFTER DELETE ON chat_messages BEGIN DELETE FROM chat_messages_fts_en WHERE rowid = old.rowid; END",
     "chat_messages_fts_en_ai": "CREATE TRIGGER chat_messages_fts_en_ai AFTER INSERT ON chat_messages WHEN (SELECT language FROM projects WHERE id = (SELECT project_id FROM chat_sessions WHERE id = new.session_id)) LIKE 'en%' BEGIN INSERT INTO chat_messages_fts_en(rowid, content) VALUES (new.rowid, new.content); END",
     "chat_messages_fts_en_au": "CREATE TRIGGER chat_messages_fts_en_au AFTER UPDATE ON chat_messages WHEN (old.content IS NOT new.content) AND (SELECT language FROM projects WHERE id = (SELECT project_id FROM chat_sessions WHERE id = new.session_id)) LIKE 'en%' BEGIN DELETE FROM chat_messages_fts_en WHERE rowid = old.rowid; INSERT INTO chat_messages_fts_en(rowid, content) VALUES (new.rowid, new.content); END",
-    "codex_fts_ad": "CREATE TRIGGER codex_fts_ad AFTER DELETE ON codex_entries BEGIN INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content) VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, '')); END",
-    "codex_fts_ai": "CREATE TRIGGER codex_fts_ai AFTER INSERT ON codex_entries BEGIN INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content) VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, '')); END",
-    "codex_fts_au": "CREATE TRIGGER codex_fts_au AFTER UPDATE ON codex_entries WHEN old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content BEGIN INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content) VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, '')); INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content) VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, '')); END",
-    "codex_fts_en_ad": "CREATE TRIGGER codex_fts_en_ad AFTER DELETE ON codex_entries BEGIN DELETE FROM codex_fts_en WHERE rowid = old.rowid; END",
-    "codex_fts_en_ai": "CREATE TRIGGER codex_fts_en_ai AFTER INSERT ON codex_entries WHEN (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%' BEGIN INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content) VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,'')); END",
-    "codex_fts_en_au": "CREATE TRIGGER codex_fts_en_au AFTER UPDATE ON codex_entries WHEN (old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content) AND (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%' BEGIN DELETE FROM codex_fts_en WHERE rowid = old.rowid; INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content) VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,'')); END",
+    "codex_fts_dirty_ad": "CREATE TRIGGER codex_fts_dirty_ad AFTER DELETE ON codex_entries BEGIN INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT OLD.id WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = OLD.id); END",
+    "codex_fts_dirty_ai": "CREATE TRIGGER codex_fts_dirty_ai AFTER INSERT ON codex_entries BEGIN INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = NEW.id); END",
+    "codex_fts_dirty_au": "CREATE TRIGGER codex_fts_dirty_au AFTER UPDATE ON codex_entries WHEN OLD.name IS NOT NEW.name OR OLD.aliases IS NOT NEW.aliases OR OLD.summary IS NOT NEW.summary OR OLD.tags_cache IS NOT NEW.tags_cache OR OLD.content IS NOT NEW.content OR OLD.project_id IS NOT NEW.project_id BEGIN INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT OLD.id WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = OLD.id); INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT NEW.id WHERE NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = NEW.id); END",
+    "codex_fts_dirty_project_language": "CREATE TRIGGER codex_fts_dirty_project_language AFTER UPDATE OF language ON projects WHEN OLD.language IS NOT NEW.language BEGIN INSERT OR IGNORE INTO codex_fts_dirty(entry_id) SELECT e.id FROM codex_entries e WHERE e.project_id = NEW.id AND NOT EXISTS (SELECT 1 FROM codex_fts_dirty WHERE entry_id = e.id); END",
     "delete_cv_on_codex_entry_delete": "CREATE TRIGGER delete_cv_on_codex_entry_delete AFTER DELETE ON codex_entries BEGIN DELETE FROM content_versions WHERE entity_type = 'codex_entry' AND entity_id = old.id AND id NOT IN (SELECT version_id FROM project_snapshot_entries) AND id NOT IN (SELECT body_version_id FROM project_snapshot_tree_nodes WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_codex_entries WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_snippets WHERE body_version_id IS NOT NULL); END",
     "delete_cv_on_snippet_delete": "CREATE TRIGGER delete_cv_on_snippet_delete AFTER DELETE ON snippets BEGIN DELETE FROM content_versions WHERE entity_type = 'snippet' AND entity_id = old.id AND id NOT IN (SELECT version_id FROM project_snapshot_entries) AND id NOT IN (SELECT body_version_id FROM project_snapshot_tree_nodes WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_codex_entries WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_snippets WHERE body_version_id IS NOT NULL); END",
     "delete_cv_on_tree_node_delete": "CREATE TRIGGER delete_cv_on_tree_node_delete AFTER DELETE ON tree_nodes BEGIN DELETE FROM content_versions WHERE entity_type IN ('scene', 'note') AND entity_id = old.id AND id NOT IN (SELECT version_id FROM project_snapshot_entries) AND id NOT IN (SELECT body_version_id FROM project_snapshot_tree_nodes WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_codex_entries WHERE body_version_id IS NOT NULL) AND id NOT IN (SELECT body_version_id FROM project_snapshot_snippets WHERE body_version_id IS NOT NULL); END",
@@ -20141,6 +20168,9 @@
     "grimodex_clock_codex_entry_tags_ad": "CREATE TRIGGER \"grimodex_clock_codex_entry_tags_ad\" AFTER DELETE ON \"codex_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_entry_tags_ai": "CREATE TRIGGER \"grimodex_clock_codex_entry_tags_ai\" AFTER INSERT ON \"codex_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_entry_tags_au": "CREATE TRIGGER \"grimodex_clock_codex_entry_tags_au\" AFTER UPDATE ON \"codex_entry_tags\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_fts_dirty_ad": "CREATE TRIGGER \"grimodex_clock_codex_fts_dirty_ad\" AFTER DELETE ON \"codex_fts_dirty\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_fts_dirty_ai": "CREATE TRIGGER \"grimodex_clock_codex_fts_dirty_ai\" AFTER INSERT ON \"codex_fts_dirty\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
+    "grimodex_clock_codex_fts_dirty_au": "CREATE TRIGGER \"grimodex_clock_codex_fts_dirty_au\" AFTER UPDATE ON \"codex_fts_dirty\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_phase_detail_overrides_ad": "CREATE TRIGGER \"grimodex_clock_codex_phase_detail_overrides_ad\" AFTER DELETE ON \"codex_phase_detail_overrides\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_phase_detail_overrides_ai": "CREATE TRIGGER \"grimodex_clock_codex_phase_detail_overrides_ai\" AFTER INSERT ON \"codex_phase_detail_overrides\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
     "grimodex_clock_codex_phase_detail_overrides_au": "CREATE TRIGGER \"grimodex_clock_codex_phase_detail_overrides_au\" AFTER UPDATE ON \"codex_phase_detail_overrides\" BEGIN UPDATE grimodex_write_clock SET seq = seq + 1 WHERE name = '*'; END",
