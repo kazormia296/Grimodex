@@ -3563,6 +3563,7 @@
       "setupsEmpty": "Setup なし",
       "editButton": "編集",
       "jumpPayoff": "Payoff へ移動",
+      "payoffMarkMissing": "本文に印がありません（印を付け直すと戻ります）",
       "adoptSetup": "採用",
       "proposeSetups": "Setup を提案",
       "tabChapter": "章別監査",
