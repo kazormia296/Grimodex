@@ -20,6 +20,7 @@ import { handleEditorTabSwitchKeydown } from "@/features/editor/tabSwitchKeybind
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { historyFailureMessage } from "@/features/history/historyFailureMessage";
+import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
 import { isMac } from "@/lib/platform";
 
 interface GlobalCommandHostProps {
@@ -117,7 +118,7 @@ export function GlobalCommandHost({
         : matchesBinding(event, merged.splitHorizontal ?? "", mac)
           ? "splitHorizontal"
           : null;
-      if (!splitCommandId) return;
+      if (!splitCommandId || isBlockingConfirmOpen()) return;
       // phone でも consume する（run 側で phone は何もしない）。
       event.preventDefault();
       runAppCommand(splitCommandId, ctx);
@@ -143,7 +144,7 @@ export function GlobalCommandHost({
         }
       }
 
-      if (!event.ctrlKey && !event.metaKey) return;
+      if ((!event.ctrlKey && !event.metaKey) || isBlockingConfirmOpen()) return;
       const key = event.key.toLowerCase();
       if (key === "z" && !event.shiftKey) {
         event.preventDefault();
@@ -172,7 +173,7 @@ export function GlobalCommandHost({
 
   useEffect(() => {
     function onTabSwitch(event: KeyboardEvent) {
-      if (!canScheduleQuiescenceMutation()) return;
+      if (!canScheduleQuiescenceMutation() || isBlockingConfirmOpen()) return;
       handleEditorTabSwitchKeydown(event, phoneWorkspace);
     }
 

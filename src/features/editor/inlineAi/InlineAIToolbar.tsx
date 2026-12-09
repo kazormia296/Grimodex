@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import { aiFailureText } from "@/features/profile-egress/profileEgressAiStop";
 import { useInlineAiStore } from "./inlineAiStore";
 import { DURATIONS, SHAKE_KEYFRAMES, useReducedMotion } from "@/lib/animation";
+import { isBlockingConfirmOpen } from "@/lib/blockingConfirm";
 
 interface InlineAIToolbarProps {
   onAccept: () => void;
@@ -105,6 +106,7 @@ export function InlineAIToolbar({
   useEffect(() => {
     if (!isVisible) return;
     function handleKey(e: KeyboardEvent) {
+      if (isBlockingConfirmOpen()) return;
       if (e.key === "Tab" && status === "diffShown") {
         e.preventDefault();
         if (!applying) onAccept();
