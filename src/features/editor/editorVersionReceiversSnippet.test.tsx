@@ -3,7 +3,10 @@
  * 断片の同じ本文を詳細欄と中央タブで開いても、打った文が失われないこと：中央は
  * 詳細欄の下書きを保存させてから読み、持つ間の詳細欄は本文を読むだけにする。
  */
-import { announcePersistedBinding } from "./editorSaveRegistry";
+import {
+  announcePersistedBinding,
+  _resetRetainedEditorRecoveryDraftsForTests,
+} from "./editorSaveRegistry";
 import { createEditorInstanceId } from "./document/documentKey";
 import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
 import { paneMockState } from "./editorPaneMocks.testSupport";
@@ -255,6 +258,7 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 2_100));
   discardAllAutoSaves();
   cleanup();
+  _resetRetainedEditorRecoveryDraftsForTests();
   await new Promise((resolve) => setTimeout(resolve, 30));
   _resetDocumentSaveCoordinatorForTests();
   useEditorSessionStore.getState().resetForProject();

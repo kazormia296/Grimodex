@@ -86,7 +86,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   for (const off of unregister) off();
-  useInlineAiStore.setState({ status: "idle" });
+  useInlineAiStore.setState({ status: "idle", stagedProseUncertain: false });
   registerActiveTurnStopper({ isActive: () => false, stop: () => {} });
   vi.useRealTimers();
   // 閉じないと、件数が増えた時に仮の DB のメモリが足りなくなる。
@@ -234,6 +234,19 @@ describe.each(["project-load", "workspace-open"] as const)(
       lease.release();
 
       expect(writer.admissions).toEqual([]);
+    });
+
+    it("反映を確かめられない提案の差分は切替を止めないので、閉じる前に流す", async () => {
+      useInlineAiStore.setState({
+        status: "diffShown",
+        stagedProseUncertain: true,
+      });
+      writer.pending = "after";
+
+      await switchScope(reason);
+
+      expect(await storedTitle()).toBe("after");
+      expect(writer.admissions[0]).toBe(true);
     });
   },
 );

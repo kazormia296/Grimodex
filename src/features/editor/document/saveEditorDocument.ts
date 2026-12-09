@@ -44,6 +44,8 @@ export interface EditorDocumentServices {
       preexistingDraft?: boolean;
       writer?: "editor-autosave";
       unplacedBeatsDoc: string;
+      proseStagingId?: string;
+      timelapseSteps?: readonly unknown[];
     },
   ) => Promise<PersistedSceneBody>;
   /** 場面の保存が書き戻す未配置ビート。`persistSceneBody` を呼ぶ時点で読む。 */
@@ -55,6 +57,7 @@ export interface EditorDocumentServices {
       baseVersion: number;
       timelapseDocument?: TimelapseDocumentRef;
       preexistingDraft?: boolean;
+      onConflict?: () => void;
       onFailure?: (cause: unknown) => void;
     },
   ) => Promise<CodexEntryPhase | null>;
@@ -89,6 +92,13 @@ export interface EditorDocumentServices {
     options?: { preexistingDraft?: boolean },
   ) => Promise<AgentWriteResult>;
   serializeSnippet: (doc: ProseMirrorNode) => string;
+}
+
+export interface StagedProseSave {
+  stagingId: string;
+  steps: readonly unknown[];
+  unplacedBeatsDoc: string;
+  beforeSend: () => void;
 }
 
 export interface SaveEditorDocumentResult {
@@ -158,14 +168,18 @@ export async function saveEditorDocument(
   services: EditorDocumentServices = defaultEditorDocumentServices,
   {
     sceneBodyBaseline,
+    stagedProse,
     ...timelapseOptions
   }: TimelapseDocumentSaveOptions & {
     sceneBodyBaseline?: SceneBodyBaseline;
+    stagedProse?: StagedProseSave;
   } = {},
 ): Promise<SaveEditorDocumentResult> {
   switch (binding.kind) {
     case "tree": {
-      const unplacedBeatsDoc = services.readUnplacedBeatsDoc(binding.id);
+      const unplacedBeatsDoc =
+        stagedProse?.unplacedBeatsDoc ??
+        services.readUnplacedBeatsDoc(binding.id);
       const persistedSceneBody = await services.persistSceneBody(
         binding.id,
         doc,
@@ -181,6 +195,11 @@ export async function saveEditorDocument(
             ? { sceneBodyBaseline }
             : {}),
           unplacedBeatsDoc,
+          ...(stagedProse && {
+            proseStagingId: stagedProse.stagingId,
+            timelapseSteps: stagedProse.steps,
+            beforeStagedProseSend: stagedProse.beforeSend,
+          }),
         },
       );
       return {
@@ -284,6 +303,11 @@ async function saveCodexDocument(
         ...(timelapseOptions.preexistingDraft
           ? { preexistingDraft: true }
           : {}),
+        ...(binding.restoredFrom && {
+          onConflict: () => {
+            phaseCause = new Error("Phase version conflict");
+          },
+        }),
         onFailure: (cause) => {
           phaseCause = cause;
         },
