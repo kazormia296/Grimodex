@@ -62,8 +62,8 @@ export async function readBatchResumeCandidate(
     return stop("ineligible_view");
 
   const saved = await readPersistence(reader, request, view);
-  if (saved.assistantMessageComplete || saved.assistantPartial)
-    return stop("assistant_persisted");
+  // 満了・再開中の部分保存は batch_resume で続けられる（DR-A3R-26）。
+  if (saved.assistantMessageComplete) return stop("assistant_persisted");
   const state = await readInterruptedOrigin(reader, view);
   if (!state.checkpoint) return unavailable();
   const { origin, checkpoint, digest } = state;

@@ -7,6 +7,7 @@ import {
   type CoreCodexEntryContext,
   type CoreReadDbClient,
 } from "../../mastraRead/ports.js";
+import { summaryDocFromPlain } from "../../summaryDocument.js";
 import { extractPlainText } from "../features/codex/prosemirrorTextExtractor.js";
 import {
   readCodexDetailValues,
@@ -133,6 +134,24 @@ function harness(
 }
 
 describe("get_codex_entry の共有 core", () => {
+  it("親と子の文書概要を平文で返す", async () => {
+    const { ctx, sqlite } = harness();
+    const update = sqlite.prepare(
+      "UPDATE codex_entries SET summary = ? WHERE id = ?",
+    );
+    update.run(summaryDocFromPlain("テストの概要"), "e-public");
+    update.run(summaryDocFromPlain("一行目\n二行目"), "e-child");
+
+    const result = await getCodexEntry(ctx, { id: "e-public" });
+    expect(result.content).toMatchObject({
+      summary: "テストの概要",
+      children: [{ id: "e-child", summary: "一行目\n二行目" }],
+    });
+    expect(JSON.stringify(result.content)).not.toContain(
+      '\\"type\\":\\"doc\\"',
+    );
+  });
+
   it("空 id を先に返し、project が無ければ読み出し前に専用エラーにする", async () => {
     const empty = harness({ projectId: "" });
     await expect(getCodexEntry(empty.ctx, { id: "  " })).resolves.toMatchObject(

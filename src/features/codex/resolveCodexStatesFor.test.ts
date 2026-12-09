@@ -1,5 +1,6 @@
 // src/features/codex/resolveCodexStatesFor.test.ts
 import { describe, it, expect } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { resolveCodexStatesFor } from "./resolveCodexStatesFor";
 import type { CodexEntryPhase } from "./phaseApi";
 import { buildSceneTimeIndex } from "./context/sceneTimeIndex";
@@ -74,6 +75,31 @@ describe("resolveCodexStatesFor", () => {
       appliedPhaseIds: [],
     });
   });
+  it("returns a plain badge summary for a base document without phases", () => {
+    const summary = summaryDocFromPlain("一行目\n二行目");
+    const entry = makeEntry({ summary });
+    const out = resolveCodexStatesFor([entry], {}, {}, index, "reading", {
+      kind: "base",
+    });
+    expect(out.get(entry.id)?.resolvedSummary).toBe("一行目\n二行目");
+    expect(entry.summary).toBe(summary);
+  });
+
+  it("keeps an empty Phase document as an explicit clear in the badge", () => {
+    const phases = {
+      e1: [makePhase({ summaryOverride: summaryDocFromPlain("") })],
+    };
+    const out = resolveCodexStatesFor(
+      [makeEntry()],
+      phases,
+      {},
+      index,
+      "reading",
+      { kind: "scene", sceneId: "s3" },
+    );
+    expect(out.get("e1")?.resolvedSummary).toBe("");
+  });
+
   it("現在シーン以下のフェーズで summary を上書きし phaseLabel を返す", () => {
     const phases = { e1: [makePhase({ summaryOverride: "第2幕の姿" })] };
     const out = resolveCodexStatesFor(

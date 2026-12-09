@@ -1,6 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 
 import type { CoreReadDb } from "../../mastraRead/ports.js";
+import { summaryPlainOrNull } from "../../summaryDocument.js";
 import {
   codexDetailValues,
   codexEntries,
@@ -32,7 +33,7 @@ export type CodexVisibilityEntryRow = {
 };
 
 /**
- * The entries of one project among `ids`: `id`, `summary` and `contextMode`
+ * The entries of one project among `ids`: `id`, plain `summary` and `contextMode`
  * (and `content` when `withContent`). The project condition is always in the
  * statement. An id the database does not return (not an entry, or an entry of
  * another project) is simply absent; the caller counts it as hidden.
@@ -50,7 +51,7 @@ export async function readCodexVisibilityEntries(
     contextMode: codexEntries.contextMode,
     ...(withVersion && { version: codexEntries.version }),
   };
-  return db
+  const rows = await db
     .select(
       withContent
         ? { ...baseColumns, content: codexEntries.content }
@@ -63,6 +64,10 @@ export async function readCodexVisibilityEntries(
         inArray(codexEntries.id, [...ids]),
       ),
     );
+  return rows.map((row) => ({
+    ...row,
+    summary: summaryPlainOrNull(row.summary),
+  }));
 }
 
 /**

@@ -799,7 +799,7 @@ it.each([
   ["出し直すカードがない承認待ち", false],
   ["候補に pending ID だけ", false],
   ["候補に pending の版だけ", false],
-  ["部分保存", false],
+  ["部分保存", true],
   ["隠した項目", false],
   ["注入記録が欠落", false],
 ] as const)(

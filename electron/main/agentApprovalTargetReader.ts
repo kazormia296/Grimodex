@@ -18,6 +18,7 @@ import {
 } from "./agentApprovalProtectedTools.js";
 import type { CoreReadDbClient } from "../shared/mastraRead/ports.js";
 import type { AnalysisReadBasisEntryV1 } from "../shared/agentRunTypes.js";
+import { summaryPlain } from "../shared/summaryDocument.js";
 
 type TargetRequest = Pick<
   AgentApprovalRequest,
@@ -577,7 +578,7 @@ export function createAgentApprovalTargetReader({
           codexBefore: {
             id: rowId,
             name,
-            summary: summary ?? "",
+            summary: summaryPlain(summary ?? ""),
             content,
             aliases: aliases ?? "[]",
           },
