@@ -98,6 +98,7 @@ export async function listTrashItems(
 }
 
 export async function originExists(data: TrashItemInput) {
+  if (data.originSceneId && data.originCodexId) return; // 両方ある入力は確認しない
   const sceneId = data.originSceneId ?? null;
   const id = sceneId ?? data.originCodexId ?? null;
   if (id === null) return;
