@@ -798,7 +798,7 @@ pub fn search_fts(
             let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
                  FROM codex_fts
-                 JOIN codex_entries e ON e.rowid = codex_fts.rowid
+                 JOIN codex_entries e ON e.id = codex_fts.entry_id
                  WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
                  ORDER BY rank LIMIT ?3"
             ))?;
@@ -5650,10 +5650,10 @@ pub(crate) mod tests {
     fn seed_codex_fts(conn: &Connection) {
         conn.execute_batch(
             "CREATE VIRTUAL TABLE codex_fts USING fts5(
-                 name, aliases, summary, tags_cache, content,
-                 content=codex_entries, content_rowid=rowid, tokenize='trigram'
+                 name, aliases, summary, tags_cache, content, entry_id UNINDEXED, tokenize='trigram'
              );
-             INSERT INTO codex_fts(codex_fts) VALUES('rebuild');",
+             INSERT INTO codex_fts(name, aliases, summary, tags_cache, content, entry_id)
+             SELECT name, aliases, summary, tags_cache, content, id FROM codex_entries;",
         )
         .unwrap();
     }

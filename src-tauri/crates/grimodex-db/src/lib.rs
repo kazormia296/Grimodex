@@ -230,17 +230,16 @@ const SLIM_CHUNK_TABLES: &[&str] = &["scene_chunks", "codex_chunks", "chat_messa
 /// slim で索引を空にする JA FTS（external content, `content=...`）。`'delete-all'` で
 /// 内容表に触れず索引だけ空にする（DROP は復元後の書き込みで `*_fts_ai/ad/au` トリガを
 /// 壊すため不可）。
-const SLIM_JA_FTS_TABLES: &[&str] = &[
-    "codex_fts",
+const SLIM_EXTERNAL_FTS_TABLES: &[&str] = &[
     "snippets_fts",
     "chat_messages_fts",
     "tree_nodes_fts",
     "post_effect_annotations_fts",
 ];
 
-/// slim で空にする EN FTS（非 external）。`'delete-all'` は external/contentless 専用で
-/// 使えないので素の DELETE（fts.rs の `_en` 非 external 前提と対）。
-const SLIM_EN_FTS_TABLES: &[&str] = &[
+/// 自前の文字を持つ FTS では `'delete-all'` が使えないため通常の DELETE を使う。
+const SLIM_STANDALONE_FTS_TABLES: &[&str] = &[
+    "codex_fts",
     "codex_fts_en",
     "snippets_fts_en",
     "chat_messages_fts_en",
@@ -285,13 +284,13 @@ fn slim_backup_copy(conn: &Connection) -> anyhow::Result<()> {
     for table in SLIM_CHUNK_TABLES {
         conn.execute(&format!("DELETE FROM {table}"), [])?;
     }
-    for fts in SLIM_JA_FTS_TABLES {
+    for fts in SLIM_EXTERNAL_FTS_TABLES {
         conn.execute(
             &format!("INSERT INTO {fts}({fts}) VALUES('delete-all')"),
             [],
         )?;
     }
-    for fts in SLIM_EN_FTS_TABLES {
+    for fts in SLIM_STANDALONE_FTS_TABLES {
         conn.execute(&format!("DELETE FROM {fts}"), [])?;
     }
     // 復元側が「FTS を rebuild すべき slim バックアップ」と確実に分かるようマーカーを立てる。
