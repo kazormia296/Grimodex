@@ -24,10 +24,11 @@ vi.mock("@/db/client", () => ({
     }),
   },
 }));
-vi.mock("./mentionRescanSource", () => {
+vi.mock("./mentionRescanSource", async (importOriginal) => {
   const find = async (id: string) =>
     fixtures.scenes.find((scene) => scene.id === id);
   return {
+    ...(await importOriginal<typeof import("./mentionRescanSource")>()),
     readRescanScene: vi.fn(find),
     readRescanRevision: vi.fn(find),
   };
