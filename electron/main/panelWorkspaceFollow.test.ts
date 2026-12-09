@@ -71,6 +71,7 @@ function setup(panels: Record<string, boolean> = {}) {
   return {
     follow,
     windows,
+    open,
     trusted,
     onTrustRead: (hook: () => void) => {
       trustRead = hook;
@@ -172,19 +173,77 @@ describe("panel windows ride the main window's workspace (DR-JF-14)", () => {
     await expect(answer).resolves.toMatchObject({ ok: true });
   });
 
-  it("closes panels before a switch and reopens only the ones that closed", async () => {
-    const t = setup({ "panel-codex": true, "panel-chat": false });
+  it("blocks on a panel still open, reopens the panels that closed, and allows a retry", async () => {
+    const t = setup({ "panel-codex": true });
+    await t.switchTo("/a", "token-a");
+    vi.mocked(t.windows.close).mockClear();
+    vi.mocked(t.windows.reopen).mockClear();
+    t.open.add("panel-chat");
     const run = await t.follow.beginMainSwitch();
-    expect(t.windows.close).toHaveBeenCalledTimes(2);
+    expect(run).toHaveProperty("blocked", true);
+    expect(t.windows.close).toHaveBeenCalledWith("panel-chat", 10_000);
     expect(t.windows.reopen).not.toHaveBeenCalled();
 
-    t.setView(ready("token-b"));
     await run.settle({
+      command: "open_workspace",
+      path: "/b",
+      envelope: { ok: false },
+    });
+    expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
+    t.open.delete("panel-chat");
+    await expect(t.ask("/a")).resolves.toMatchObject({ ok: true });
+    expect(t.windows.reopen).toHaveBeenCalledOnce();
+
+    const retry = await t.follow.beginMainSwitch();
+    expect(retry).toHaveProperty("blocked", false);
+    t.setView(ready("token-b"));
+    await retry.settle({
       command: "open_workspace",
       path: "/b",
       envelope: opened("token-b"),
     });
-    expect(t.windows.reopen).toHaveBeenCalledExactlyOnceWith("panel-codex");
+    await expect(t.ask("/b")).resolves.toMatchObject({ ok: true });
+  });
+
+  it("ignores a false close result for a panel already gone from the registry", async () => {
+    const t = setup({ "panel-codex": false });
+    vi.mocked(t.windows.close).mockImplementationOnce(async (label) => {
+      t.open.delete(label);
+      return false;
+    });
+    const run = await t.follow.beginMainSwitch();
+    expect(run).toHaveProperty("blocked", false);
+    await run.settle({
+      command: "restore_backup",
+      path: undefined,
+      envelope: { ok: true },
+    });
+    expect(t.windows.reopen).not.toHaveBeenCalled();
+  });
+
+  it("blocks when a previously closed label is open again and its current close throws", async () => {
+    const t = setup({ "panel-codex": true });
+    await t.switchTo("/a", "token-a");
+    vi.mocked(t.windows.reopen).mockClear();
+    const previous = await t.follow.beginMainSwitch();
+    t.open.add("panel-codex");
+    vi.mocked(t.windows.close).mockRejectedValueOnce(new Error("close failed"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const current = await t.follow.beginMainSwitch();
+      expect(current).toHaveProperty("blocked", true);
+      t.open.delete("panel-codex");
+      for (const run of [previous, current]) {
+        await run.settle({
+          command: "restore_backup",
+          path: undefined,
+          envelope: { ok: false },
+        });
+      }
+      expect(t.windows.reopen).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("reopens after a failed switch that left the old workspace ready", async () => {

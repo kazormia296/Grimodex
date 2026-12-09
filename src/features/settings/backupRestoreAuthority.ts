@@ -9,6 +9,7 @@ import {
 import { acquireQuiescenceLeaseAfterTimelapseGenesis } from "@/features/timelapse/genesisQuiescence";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import type { WorkspaceRestoreOutcome } from "@/../electron/shared/workspaceRestoreOutcome";
+import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
 import { applyWorkspaceLifecycleUnchangedProof } from "@/features/workspace/workspaceLifecycleProjection";
 import {
   getCurrentWorkspaceIdentity,
@@ -123,7 +124,7 @@ export async function restoreBackupWithWorkspaceAuthority(
   let switchStarted = false;
   let rendererTerminal = false;
   let rendererNotAdmitted = false;
-  let rendererUnchangedProof = false;
+  let restorePreviousBinding = false;
 
   try {
     // Stop debounced work before the first await. The lease blocks new scoped
@@ -142,7 +143,21 @@ export async function restoreBackupWithWorkspaceAuthority(
     switchStarted = true;
     lease.sealReadsForAuthorityCommit();
     try {
-      const outcome = await restoreBackup(fileName);
+      const before = useWorkspaceStore.getState();
+      // 別窓が閉じず Main が Native の前に断った時は、結果が返らない。固定の code に加えて、
+      // lifecycle の控えが変わっていない時だけ、旧い束縛を戻す。
+      const outcome = await restoreBackup(fileName).catch((error: unknown) => {
+        if (isPanelWindowsStillOpenError(error)) {
+          restorePreviousBinding = [before, useWorkspaceStore.getState()].every(
+            (state) =>
+              state.workspaceLifecycleRevision ===
+                previousLifecycle.workspaceLifecycleRevision &&
+              state.workspaceLifecycleBindingToken ===
+                previousLifecycle.workspaceLifecycleBindingToken,
+          );
+        }
+        throw error;
+      });
       const reason = outcome.reasonCode ? ` (${outcome.reasonCode})` : "";
       if (
         outcome.status === "restored" &&
@@ -171,7 +186,7 @@ export async function restoreBackupWithWorkspaceAuthority(
             `${RESTORE_FORENSIC_RECOVERY_REQUIRED}: unchanged proof could not resume the lifecycle projection`,
           );
         }
-        rendererUnchangedProof = true;
+        restorePreviousBinding = true;
         throw new Error(
           `${RESTORE_UNCHANGED}: restore left the exact binding unchanged${reason}`,
         );
@@ -217,10 +232,10 @@ export async function restoreBackupWithWorkspaceAuthority(
     if (switchStarted) {
       endWorkspaceSwitch({
         restoreBinding:
-          !rendererTerminal && !rendererNotAdmitted && rendererUnchangedProof,
+          !rendererTerminal && !rendererNotAdmitted && restorePreviousBinding,
       });
     }
-    if (!rendererTerminal && !rendererNotAdmitted && rendererUnchangedProof) {
+    if (!rendererTerminal && !rendererNotAdmitted && restorePreviousBinding) {
       setCurrentWorkspaceIdentity(previousIdentity);
     }
     lease.release({

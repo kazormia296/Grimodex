@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import "@/application/composition/runtimeStoreComposition";
 import { useWorkspaceStore } from "./store";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -37,6 +38,7 @@ import {
   registerTimelapseGenesisRetry,
 } from "@/features/timelapse/genesisBarrier";
 import { runOrdinaryTimelapseMutation } from "@/features/timelapse/bodyWriteMode";
+import * as recorder from "@/features/timelapse/recorder";
 import {
   LIFECYCLE_TRACE_OPT_IN_KEY,
   subscribeLifecycleTrace,
@@ -924,6 +926,109 @@ describe("useWorkspaceStore", () => {
       expect(state.workspaceHydrated).toBe(false);
       expect(state.workspaceSwitchInProgress).toBe(false);
       expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+    });
+
+    it.each([
+      "unchanged",
+      "revision changed",
+      "token changed",
+      "changed before invoke",
+    ])("handles a panel-blocked Open with lifecycle %s", async (lifecycle) => {
+      const path = "/workspace/current";
+      const identity = { path, openRevision: 3 };
+      const unchanged = lifecycle === "unchanged";
+      useWorkspaceStore.setState({
+        view: "editor",
+        activeWorkspacePath: path,
+        activeWorkspaceId: "current-id",
+        workspaceOpenRevision: 3,
+        workspaceHydrated: true,
+        workspaceLifecycleRevision: 7,
+        workspaceLifecycleStatus: "ready",
+        workspaceLifecycleActivation: "ready",
+        workspaceLifecycleBindingToken: "current-token",
+      });
+      setCurrentImeWorkspaceIdentity(identity);
+      const endSwitch = vi.spyOn(recorder, "endWorkspaceSwitch");
+      const showError = vi
+        .spyOn(toast, "error")
+        .mockImplementation(() => "toast");
+      mockInvoke.mockImplementationOnce(async () => {
+        if (lifecycle === "revision changed") {
+          useWorkspaceStore.setState({ workspaceLifecycleRevision: 8 });
+        } else if (lifecycle === "token changed") {
+          useWorkspaceStore.setState({
+            workspaceLifecycleBindingToken: "new-token",
+          });
+        }
+        throw new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+      });
+      const save = vi.fn(async () => {
+        expect(getCurrentImeWorkspaceIdentity()).toEqual(identity);
+      });
+      const autoSave = createAutoSave(save, 2000);
+      const unregister = registerAutoSaveForQuiesce(autoSave);
+      try {
+        const message =
+          "別の窓を閉じられなかったため、切り替えませんでした。別の窓の作業を終えて閉じてから、もう一度切り替えてください。";
+        const opening = useWorkspaceStore
+          .getState()
+          .openWorkspace("/workspace/next");
+        if (lifecycle === "changed before invoke") {
+          expect(mockInvoke).not.toHaveBeenCalled();
+          useWorkspaceStore.setState({ workspaceLifecycleRevision: 8 });
+        }
+        await expect(opening).resolves.toBe("failed");
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          view: unchanged ? "editor" : "launcher",
+          activeWorkspacePath: unchanged ? path : "/workspace/next",
+          activeWorkspaceId: unchanged ? "current-id" : null,
+          workspaceOpenRevision: 3,
+          workspaceHydrated: unchanged,
+          workspaceSwitchInProgress: false,
+          error: message,
+        });
+        expect(showError).toHaveBeenCalledExactlyOnceWith(message);
+        expect(endSwitch).toHaveBeenCalledExactlyOnceWith({
+          restoreBinding: unchanged,
+        });
+        expect(getCurrentImeWorkspaceIdentity()).toEqual(
+          unchanged ? identity : null,
+        );
+        expect(isQuiescenceLeaseActive()).toBe(false);
+        if (unchanged) {
+          autoSave.schedule();
+          await autoSave.flush();
+          expect(save).toHaveBeenCalledOnce();
+        }
+      } finally {
+        unregister();
+        autoSave.cancel();
+        endSwitch.mockRestore();
+        showError.mockRestore();
+      }
+    });
+
+    it("moves a panel-blocked startup Open to the launcher", async () => {
+      useWorkspaceStore.setState({ view: "loading", workspaceHydrated: false });
+      const showError = vi
+        .spyOn(toast, "error")
+        .mockImplementation(() => "toast");
+      mockInvoke.mockImplementationOnce(async () => {
+        throw new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+      });
+      try {
+        await expect(
+          useWorkspaceStore.getState().openWorkspace("/workspace/next"),
+        ).resolves.toBe("failed");
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          view: "launcher",
+          workspaceHydrated: false,
+          workspaceSwitchInProgress: false,
+        });
+      } finally {
+        showError.mockRestore();
+      }
     });
 
     it.each([

@@ -11,7 +11,7 @@
  */
 import type { WorkspaceLifecycleView } from "./workspaceLifecycleView.js";
 
-/** 別窓の「閉じる」（保存してから閉じる）を待つ上限。切れた窓は残して切替へ進む。 */
+/** 別窓の「閉じる」（保存してから閉じる）を待つ上限。切れた窓が残れば、切替を中止する。 */
 export const PANEL_CLOSE_TIMEOUT_MS = 10_000;
 
 const PANEL_COMMAND_REFUSED =
@@ -33,6 +33,7 @@ export type PanelWorkspaceEnvelope =
   | { ok: false; error: string };
 
 export interface MainWorkspaceSwitch {
+  readonly blocked: boolean;
   /** 切替の結果が決まった後に 1 回だけ呼ぶ。例外は投げない。 */
   settle(outcome: {
     command: string;
@@ -216,17 +217,26 @@ export function createPanelWorkspaceFollow(options: {
       // 印は、最初の await へ進む前に付ける。
       const targets = windows.openLabels();
       markClosing(targets);
-      await Promise.all(
+      const closed = await Promise.all(
         targets.map(async (label) => {
+          // 開いている窓が、同じ label の古い開き直しの予約に代わる。
+          closedLabels.delete(label);
           try {
-            if (await windows.close(label, closeTimeoutMs))
+            if (await windows.close(label, closeTimeoutMs)) {
               closedLabels.add(label);
+              return true;
+            }
           } catch (error) {
             console.warn(`[panel-workspace] could not close ${label}`, error);
           }
+          return false;
         }),
       );
+      const stillOpen = new Set(windows.openLabels());
       return {
+        blocked: targets.some(
+          (label, index) => !closed[index] && stillOpen.has(label),
+        ),
         async settle({ command, path, envelope }) {
           try {
             const opened =

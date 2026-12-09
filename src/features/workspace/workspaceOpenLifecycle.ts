@@ -3,6 +3,7 @@ import { invoke } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import { toast } from "sonner";
+import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
 import {
   beginWorkspaceSwitch,
   endWorkspaceSwitch,
@@ -91,7 +92,8 @@ export function createWorkspaceOpenHandler(
       return "blocked";
     }
     openWorkspaceInFlight = true;
-    const previousWorkspaceHydrated = get().workspaceHydrated;
+    const previous = get();
+    const previousWorkspaceHydrated = previous.workspaceHydrated;
     const previousImeWorkspaceIdentity = getCurrentImeWorkspaceIdentity();
     const previousProjectId = getCurrentProjectId();
     let swapDone = false;
@@ -102,6 +104,7 @@ export function createWorkspaceOpenHandler(
     let projectLoadLease: WorkspaceProjectLoadLease | null = null;
     let quiescenceLease: QuiescenceLease | null = null;
     let nativeOpenRequested = false;
+    let panelCloseBlocked = false;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
       const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
@@ -186,9 +189,27 @@ export function createWorkspaceOpenHandler(
         void compositionReady.catch(() => undefined);
         nativeOpenRequested = true;
         const nativeOpenOutcome = applyNativeOpenOutcome(
-          await runWorkspaceOpenTraceStep(trace, "native-ipc", () =>
-            invoke<NativeWorkspaceOpenResult>("open_workspace", { path }),
-          ),
+          await runWorkspaceOpenTraceStep(trace, "native-ipc", async () => {
+            const before = get();
+            try {
+              return await invoke<NativeWorkspaceOpenResult>("open_workspace", {
+                path,
+              });
+            } catch (error) {
+              if (isPanelWindowsStillOpenError(error)) {
+                panelCloseBlocked = true;
+                // 静止の前に控えた束縛と、見えている lifecycle が同じ時だけ、境界の前とみなす。
+                nativeOpenRequested = [before, get()].some(
+                  (state) =>
+                    state.workspaceLifecycleRevision !==
+                      previous.workspaceLifecycleRevision ||
+                    state.workspaceLifecycleBindingToken !==
+                      previous.workspaceLifecycleBindingToken,
+                );
+              }
+              throw error;
+            }
+          }),
           path,
         );
         if (nativeOpenOutcome.kind === "not-admitted") {
@@ -251,6 +272,7 @@ export function createWorkspaceOpenHandler(
         // before the IPC boundary may restore the old recorder binding;
         // admitted/unknown Native failures must remain fail-closed until the
         // lifecycle snapshot proves an exact Unchanged result.
+        // 別窓が閉じず Main が Native の前に断った時は、境界の前の失敗に当たる。
         endWorkspaceSwitch({
           restoreBinding: !swapDone && !nativeOpenRequested,
         });
@@ -389,7 +411,12 @@ export function createWorkspaceOpenHandler(
       // swap を括る endWorkspaceSwitch({restoreBinding}) が一元的に決めた。
       // swap 後の後続処理の失敗では束縛は無効のまま = 次の正規 rebind まで
       // イベントは warn 付きで破棄される (誤束縛での混入より安全側)。
-      const error = e instanceof Error ? e.message : String(e);
+      const error = panelCloseBlocked
+        ? i18next.t("workspace.switchBlockedByPanelWindow")
+        : e instanceof Error
+          ? e.message
+          : String(e);
+      if (panelCloseBlocked) toast.error(error);
       if (swapDone && openResult && targetOpenRevision !== null) {
         // Native authority has already changed. Publish the target session's
         // metadata even though hydration failed, so every renderer guard sees

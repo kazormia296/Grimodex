@@ -45,6 +45,7 @@ import { createAgentRunRecorder } from "./agentRunRecorder.js";
 import type { AgentRunResolver } from "./agentRunRecorderPort.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import type { AgentWireResponse } from "./mastra/agentWire.js";
+import type { PanelWorkspaceFollow } from "./panelWorkspaceFollow.js";
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<
@@ -5945,7 +5946,7 @@ describe("registerIpcRouter workspace-open main trace", () => {
         answerPanel: async () => null,
         beginMainSwitch: async () => {
           order.push("close-panels");
-          return { settle };
+          return { blocked: false, settle };
         },
         afterSettingsSaved: vi.fn(),
       },
@@ -5990,7 +5991,7 @@ describe("registerIpcRouter workspace-open main trace", () => {
       undefined,
       {
         answerPanel: async () => null,
-        beginMainSwitch: async () => ({ settle }),
+        beginMainSwitch: async () => ({ blocked: false, settle }),
         afterSettingsSaved: vi.fn(),
       },
     );
@@ -6632,6 +6633,7 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
     dormantPorts = false,
     value = ready as unknown,
     failBeforeDispatch = false,
+    panelWorkspace = undefined as PanelWorkspaceFollow | undefined,
   } = {}) {
     const order: string[] = [];
     const resume = vi.fn(async (retired: boolean) => {
@@ -6713,6 +6715,12 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
       order.push("dispatch");
       return JSON.stringify(value);
     });
+    const restoreBackup = vi.fn(async () => JSON.stringify(value));
+    const restoreRecoveryCandidate = vi.fn(async () => {});
+    const maintenanceQuiesce = vi.fn(async () => ({
+      resume: maintenanceResume,
+    }));
+    const freshnessQuiesce = vi.fn(async () => ({ resume: freshnessResume }));
     const gate = await createProfileEgressGate(null);
     vi.spyOn(gate, "assertInvoke").mockImplementation(() => undefined);
     const observe = vi
@@ -6721,7 +6729,11 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
         order.push("observe");
       });
     registerIpcRouter(
-      { openWorkspace } as unknown as NapiBackendLike,
+      {
+        openWorkspace,
+        restoreBackup,
+        restoreRecoveryCandidate,
+      } as unknown as NapiBackendLike,
       {},
       undefined,
       undefined,
@@ -6729,23 +6741,30 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
       gate,
       undefined,
       {
-        quiesceForWorkspaceSwitch: async () => ({ resume: maintenanceResume }),
+        quiesceForWorkspaceSwitch: maintenanceQuiesce,
         reconcileRecoveryBeforeWorkspaceOpen: async () => {
           if (failBeforeDispatch) throw new Error("reconcile failed");
         },
       },
-      { quiesceForWorkspaceSwitch: async () => ({ resume: freshnessResume }) },
+      { quiesceForWorkspaceSwitch: freshnessQuiesce },
       undefined,
       undefined,
       undefined,
       undefined,
       mastra,
       recording,
+      undefined,
+      panelWorkspace,
     );
     return {
       invoke: () =>
         invokeHandler()({ sender: {} }, "open_workspace", { path: "/target" }),
       openWorkspace,
+      restoreBackup,
+      restoreRecoveryCandidate,
+      mastraQuiesce: mastra.quiesceForWorkspaceSwitch,
+      maintenanceQuiesce,
+      freshnessQuiesce,
       observe,
       order,
       recorder,
@@ -6754,6 +6773,43 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
       existingResumes: [mastraResume, maintenanceResume, freshnessResume],
     };
   }
+
+  it.each([
+    ["open_workspace", { path: "/target" }],
+    ["restore_backup", { fileName: "grimodex-20260711-120000.db" }],
+    ["restore_recovery_candidate", { candidateId: "rc_auto_1" }],
+  ] as const)(
+    "settles a panel-blocked %s without quiescing or dispatching Native",
+    async (command, args) => {
+      const settle = vi.fn(async () => {});
+      const t = await fixture({
+        panelWorkspace: {
+          answerPanel: async () => null,
+          beginMainSwitch: async () => ({ blocked: true, settle }),
+          afterSettingsSaved: vi.fn(),
+        },
+      });
+
+      const envelope = await invokeHandler()({ sender: {} }, command, args);
+      expect(envelope).toEqual({
+        ok: false,
+        error: expect.stringMatching(/^PANEL_WINDOWS_STILL_OPEN:/),
+      });
+      expect(settle).toHaveBeenCalledExactlyOnceWith({
+        command,
+        path: "path" in args ? args.path : undefined,
+        envelope,
+      });
+      expect(t.openWorkspace).not.toHaveBeenCalled();
+      expect(t.restoreBackup).not.toHaveBeenCalled();
+      expect(t.restoreRecoveryCandidate).not.toHaveBeenCalled();
+      expect(t.mastraQuiesce).not.toHaveBeenCalled();
+      expect(t.recorder.beginSwitch).not.toHaveBeenCalled();
+      expect(t.switching.currentBindingToken).not.toHaveBeenCalled();
+      expect(t.maintenanceQuiesce).not.toHaveBeenCalled();
+      expect(t.freshnessQuiesce).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     "leaves all recorder methods untouched with disabled recording (dormant ports: %s)",
