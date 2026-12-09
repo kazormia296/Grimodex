@@ -7,6 +7,7 @@ import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
 import type { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
 import {
   isSameBatchCandidate,
+  readBatchResumeBeforeClaim,
   readBatchResumeCandidate,
 } from "./agentRunResumeBatchCandidate.js";
 import { canonicalJson, sha256Hex } from "./mainGrant.js";
@@ -268,6 +269,51 @@ it("承認の却下を読み、要求の固定文で結果を組み立てる", a
   f.expectReads(2, 0, 1);
 });
 
+it.each([
+  { count: 0, id: "approval", version: 1, accepted: false },
+  { count: 1, id: "approval", version: 1, accepted: true },
+  { count: 2, id: "approval", version: 1, accepted: false },
+  { count: 1, id: null, version: 1, accepted: false },
+  { count: 1, id: "approval", version: null, accepted: false },
+])(
+  "承認待ちの claim 前判定はカード $count 件と pending ($id, $version) を確認する",
+  async ({ count, id, version, accepted }) => {
+    const f = fixture();
+    Object.assign(f.view, {
+      waitingFor: "approval",
+      pendingId: id,
+      pendingVersion: version,
+    });
+    f.state.checkpoint.phase = "approval";
+    const first = { ...f.ledgerEntry, name: "update_foreshadow" };
+    const second = { ...first, toolCallId: "second" };
+    if (count === 2)
+      f.state.checkpoint.conversation[0]!.toolUseIds.push(second.toolCallId);
+    const ledger = count === 2 ? [first, second] : [first];
+    f.state.ledger = ledger;
+    f.view.ledgerEntryCount = ledger.length;
+    f.backend.agentRunReadInteractions.mockResolvedValueOnce(
+      JSON.stringify(
+        ledger.slice(0, count).map(({ toolCallId }, index) => ({
+          interactionId: index === 0 ? "approval" : "another-approval",
+          toolCallId,
+          kind: "approval",
+          status: "pending",
+          resolution: null,
+          version: 1,
+        })),
+      ),
+    );
+    await expect(
+      readBatchResumeBeforeClaim(f.view, f.candidate),
+    ).resolves.toMatchObject(
+      accepted
+        ? { kind: "candidate", reissueCardToolCallId: first.toolCallId }
+        : { kind: "stop", reason: "pending" },
+    );
+  },
+);
+
 it.each<Partial<View>>([
   { resumable: false },
   { route: "mastra" },
@@ -476,6 +522,11 @@ it.each<[string, (candidate: Candidate) => Partial<Candidate>, boolean]>([
   [
     "カードの再発行",
     ({ hasReissueCard }) => ({ hasReissueCard: !hasReissueCard }),
+    false,
+  ],
+  [
+    "出し直すカードの呼び出し ID",
+    () => ({ reissueCardToolCallId: "call" }),
     false,
   ],
   [

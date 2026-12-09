@@ -39,6 +39,20 @@ export interface PendingApproval {
   readonly targetBasis: readonly AnalysisReadBasisEntryV1[] | null;
 }
 
+export interface ResumeApproval {
+  readonly interaction: PendingApproval;
+  readonly ledgerEntry: AgentRunLedgerEntry;
+}
+
+export type ResumeApprovalResult =
+  | { kind: "opened" }
+  | { kind: "unavailable" }
+  | { kind: "superseded" };
+
+export type OpenResumeApproval = (
+  claim: ResumeApproval & { runId: string },
+) => Promise<ResumeApprovalResult>;
+
 /** 台帳の鍵。provider の toolCallId は応答をまたぐと重なる（Hermes の連番、ID なし）。 */
 export interface AgentRunToolCallKey {
   readonly executionId: string;
