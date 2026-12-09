@@ -11,11 +11,13 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from "@testing-library/react";
 import i18next from "i18next";
 import type { Editor as TiptapEditor } from "@tiptap/core";
+import type { ReactNode } from "react";
 import { getTableColumns } from "drizzle-orm";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ChronicleDetailField } from "@/features/chronicle/ChronicleDetailField";
 import type { EventRow } from "@/features/chronicle/api";
@@ -39,11 +41,17 @@ import { useTreeStore } from "@/features/tree/treeStore";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import { EditorPane } from "./EditorPane";
+import { TabBar } from "./TabBar";
+import { useTabStore } from "./tabStore";
 import { claimCenterBody } from "./centerBodyClaims";
 import { acquireQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
 import {
+  _resetRetainedEditorRecoveryDraftsForTests,
   announcePersistedBinding,
   discardDocumentInGroup,
+  draftScope,
+  retainEditorRecoveryDraft,
+  saveScene,
 } from "./editorSaveRegistry";
 import { createEditorInstanceId } from "./document/documentKey";
 import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
@@ -56,6 +64,7 @@ const h = Object.assign(paneMockState, {
   saves: [] as string[],
   attempts: [] as string[],
   failBody: false,
+  writeError: null as string | null,
   /** 本文の保存を待たせる。 */
   gate: null as Promise<void> | null,
   /** 出来事の読みを待たせる（再読み込みの途中を作る）。 */
@@ -113,8 +122,13 @@ function installBridge() {
         if (h.gate && payload.detail !== undefined) await h.gate;
         if (h.failBody && payload.detail !== undefined)
           return { ok: false, error: "disk is full" };
-        if (Number(payload.baseVersion) !== Number(row.version))
-          return { ok: false, error: "version conflict" };
+        if (h.writeError) return { ok: false, error: h.writeError };
+        if (Number(payload.baseVersion) !== Number(row.version)) {
+          return {
+            ok: false,
+            error: `event '${payload.eventId}' version conflict: expected ${payload.baseVersion}, found ${row.version}`,
+          };
+        }
         h.row = { ...row, ...payload, version: Number(row.version) + 1 };
         if (typeof payload.detail === "string")
           h.saves.push(plainText(payload.detail));
@@ -165,6 +179,7 @@ function seed(): EventRow {
   h.saves.length = 0;
   h.attempts.length = 0;
   h.failBody = false;
+  h.writeError = null;
   h.gate = null;
   h.editors.length = 0;
   h.toasts.length = 0;
@@ -174,7 +189,7 @@ function seed(): EventRow {
   setCurrentWorkspaceIdentity({ path: "/test.gdx", openRevision: 1 });
   useEditorSessionStore.getState().resetForProject();
   useSceneContentStore.getState().resetForProject();
-  useExternalWriteStore.setState({ conflicts: [] });
+  useExternalWriteStore.getState().clear();
   useProjectStore.setState({ currentProjectId: PROJECT_ID });
   useTreeStore.setState({ projectId: PROJECT_ID });
   installBridge();
@@ -285,7 +300,6 @@ async function waitCentralMirror() {
   );
 }
 async function saveCentral() {
-  const { saveScene } = await import("./editorSaveRegistry");
   await act(async () => saveScene(EVENT_ID));
 }
 const saved = () => plainText(h.row!.detail as string);
@@ -309,9 +323,182 @@ function pushOutsideWrite(text: string) {
 afterEach(async () => {
   discardAllAutoSaves();
   cleanup();
+  _resetRetainedEditorRecoveryDraftsForTests();
   await sleep(40);
   _resetDocumentSaveCoordinatorForTests();
   useEditorSessionStore.getState().resetForProject();
+});
+
+describe("出来事の中央保存が版違いで拒まれたとき", () => {
+  const banner = "external-edit-conflict";
+  const rejectSave = (message: string) =>
+    act(async () => {
+      await expect(saveScene(EVENT_ID)).rejects.toThrow(message);
+    });
+
+  beforeEach(async () => {
+    h.Ribbon = (
+      await vi.importActual<typeof import("./EditorPaneRibbon")>(
+        "./EditorPaneRibbon",
+      )
+    ).EditorPaneRibbon;
+  });
+  afterEach(() => {
+    h.Ribbon = null;
+    useTabStore.setState(useTabStore.getInitialState());
+  });
+
+  it.each(["keep", "reload"] as const)(
+    "競合の帯から %s を選べる",
+    async (choice) => {
+      seed();
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "下書き");
+      h.row = { ...h.row!, detail: doc("外の本文"), version: 1 };
+      await rejectSave("version conflict");
+      expect(pane.getByTestId(banner)).toBeTruthy();
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        {
+          documentKey: { kind: "chronicle-event", id: EVENT_ID },
+          domain: "event",
+          opType: "event.update",
+          entityId: EVENT_ID,
+        },
+      ]);
+      expect(editor()!.getText()).toBe("start.下書き");
+      expect(saved()).toBe("外の本文");
+      expect(h.attempts).toEqual(["start.下書き"]);
+      await rejectSave("editor has an unresolved conflict");
+      expect(h.attempts).toEqual(["start.下書き"]);
+
+      if (choice === "keep") {
+        useTabStore.getState().openChronicleEventTab(EVENT_ID, "事件");
+        const tabs = render(<TabBar />);
+        const tab = () =>
+          tabs.container.querySelector<HTMLElement>(
+            `[data-editor-tab-id="${EVENT_ID}"]`,
+          );
+        const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          fireEvent.click(within(tab()!).getByTitle(i18next.t("common.close")));
+          await act(async () => {
+            fireEvent.click(
+              tabs.getByRole("button", {
+                name: i18next.t("editor.tab.saveAndClose"),
+              }),
+            );
+          });
+          expect(logged).toHaveBeenCalledWith(
+            expect.objectContaining({
+              message: "editor has an unresolved conflict",
+            }),
+          );
+          expect(tab()).not.toBeNull();
+          expect(h.attempts).toEqual(["start.下書き"]);
+        } finally {
+          logged.mockRestore();
+        }
+      }
+
+      await act(async () =>
+        fireEvent.click(pane.getByTestId(`external-edit-${choice}`)),
+      );
+      await waitFor(() => expect(pane.queryByTestId(banner)).toBeNull());
+      if (choice === "keep") {
+        await saveCentral();
+        expect(h.attempts).toEqual(["start.下書き", "start.下書き"]);
+        expect(saved()).toBe("start.下書き");
+        expect(h.row!.version).toBe(2);
+      } else {
+        await waitEditor(editor, "外の本文");
+        expect(h.attempts).toEqual(["start.下書き"]);
+        expect(saved()).toBe("外の本文");
+      }
+    },
+  );
+
+  it.each(["復元時", "保存時"])(
+    "%s に版違いが分かった復元稿は、帯の再読み込みで保存済み本文になる",
+    async (when) => {
+      seed();
+      const key = { kind: "chronicle-event", id: EVENT_ID } as const;
+      const outsideWrite = () => {
+        h.row = { ...h.row!, detail: doc("外の本文"), version: 1 };
+      };
+      retainEditorRecoveryDraft(
+        key,
+        createEditorInstanceId(),
+        { plainText: "復元稿", prosemirror: JSON.parse(doc("復元稿")) },
+        { scope: draftScope(PROJECT_ID), version: 0 },
+      );
+      if (when === "復元時") outsideWrite();
+      const { pane, editor } = openCentral();
+      // 模擬の viewport が受け取った、実物の復元ボタンを描画する。
+      const choice = await waitFor(() => {
+        const offered = (
+          h.titles.at(-1) as { loadFailure?: { choice?: ReactNode } }
+        )?.loadFailure?.choice;
+        expect(offered).toBeTruthy();
+        return offered;
+      });
+      const chooser = render(<>{choice}</>);
+      fireEvent.click(
+        chooser.getByRole("button", {
+          name: i18next.t("sceneLoad.restoreDraft"),
+        }),
+      );
+      await waitEditor(editor, "復元稿");
+
+      if (when === "保存時") {
+        expect(pane.queryByTestId(banner)).toBeNull();
+        outsideWrite();
+        await rejectSave("version conflict");
+      } else {
+        await rejectSave("Restored draft is waiting for conflict resolution");
+      }
+      const attempts = when === "保存時" ? ["復元稿"] : [];
+      expect(h.attempts).toEqual(attempts);
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        {
+          documentKey: key,
+          domain: when === "保存時" ? "event" : "chronicle-event",
+        },
+      ]);
+      expect(pane.getByTestId(banner)).toBeTruthy();
+      expect(editor()!.getText()).toBe("復元稿");
+      expect(saved()).toBe("外の本文");
+      await act(async () =>
+        fireEvent.click(pane.getByTestId("external-edit-reload")),
+      );
+      await waitEditor(editor, "外の本文");
+      await waitFor(() => expect(pane.queryByTestId(banner)).toBeNull());
+      expect(h.attempts).toEqual(attempts);
+    },
+  );
+
+  it.each([
+    "IPC_BACKEND_UNAVAILABLE: connection failed",
+    "LICENSE_DENIED: version conflict is unavailable",
+    "WORKSPACE_QUARANTINED: mutations blocked",
+    "version conflict",
+    "event 'other' version conflict: expected 0, found 1",
+    `event '${EVENT_ID}' version conflict: expected 0, found 0`,
+    `event '${EVENT_ID}' version conflict: expected 0, found 1.5`,
+    `event '${EVENT_ID}' version conflict: expected 0.5, found 1`,
+  ])("%s では帯を出さない", async (error) => {
+    seed();
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.");
+    await type(editor()!, "下書き");
+    h.writeError = error;
+    await rejectSave(error);
+    expect(h.attempts).toEqual(["start.下書き"]);
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(pane.queryByTestId(banner)).toBeNull();
+    expect(editor()!.getText()).toBe("start.下書き");
+    expect(saved()).toBe("start.");
+  });
 });
 
 describe(
