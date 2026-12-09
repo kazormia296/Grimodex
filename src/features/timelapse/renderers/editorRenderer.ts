@@ -2,6 +2,7 @@ import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import type { TateChuYokoPolicy } from "@/features/editor/tateChuYokoPolicy";
 import {
   collectInline,
+  flowBlocks,
   makeNoPaintCtx,
   paintInline,
   type BlockTextStyle,
@@ -155,8 +156,8 @@ function renderBlocksFrom(
   height: number,
 ): void {
   let y = startY;
-  for (let bi = startIndex; bi < doc.childCount; bi += 1) {
-    y = renderBlock(ctx, doc.child(bi), theme, x, maxX, y, base);
+  for (const { node } of flowBlocks(doc).slice(startIndex)) {
+    y = renderBlock(ctx, node, theme, x, maxX, y, base);
     if (y > height + theme.lineHeightPx) {
       // Past the canvas bottom — later content is clipped anyway.
       break;
@@ -176,15 +177,12 @@ function measureBlocks(
   const measureCtx = makeNoPaintCtx(ctx);
   const blocks: BlockMeasurement[] = [];
   let y = startY;
-  let pos = 0;
 
-  for (let bi = 0; bi < doc.childCount; bi += 1) {
-    const node = doc.child(bi);
+  for (const { node, pos } of flowBlocks(doc)) {
     const yTop = y;
     y = renderBlock(measureCtx, node, theme, x, maxX, y, base);
     const posEnd = pos + node.nodeSize;
     blocks.push({ posStart: pos, posEnd, yTop, yBottom: y });
-    pos = posEnd;
   }
 
   return { blocks, totalHeight: y };
@@ -349,6 +347,31 @@ function renderBlock(
         );
       });
       yy = itemY > yy ? itemY : yy + theme.lineHeightPx + theme.paragraphGapPx;
+    });
+    return yy;
+  }
+
+  if (name === "sceneBreak") {
+    // エディタと同じ中央の「* * *」。
+    const label = "* * *";
+    ctx.font = `${theme.fontSizePx}px ${theme.fontFamily}`;
+    ctx.fillStyle = theme.textMuted;
+    const width = ctx.measureText(label).width;
+    ctx.fillText(label, x + (maxX - x - width) / 2, y);
+    return y + theme.lineHeightPx + theme.paragraphGapPx;
+  }
+
+  if (name === "horizontalRule") {
+    ctx.fillStyle = theme.border;
+    ctx.fillRect(x, y - theme.fontSizePx * 0.35, maxX - x, 1);
+    return y + theme.lineHeightPx + theme.paragraphGapPx;
+  }
+
+  // 生成した段落の枠のように、中に塊を持つものは中を順に描く。
+  if (!block.isTextblock) {
+    let yy = y;
+    block.forEach((child) => {
+      yy = renderBlock(ctx, child, theme, x, maxX, yy, inherited);
     });
     return yy;
   }
