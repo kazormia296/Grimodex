@@ -29,7 +29,8 @@ import { extractBeatPovOverrides } from "@/features/editor/beat/extractBeatPovOv
 import { upsertSceneBeatPovOverrides } from "@/features/editor/beat/beatPovCacheApi";
 import { useChatStore } from "@/features/chat/chatStore";
 import { scheduleSceneIndex } from "@/features/semantic-search/scheduler";
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import { isElectron } from "@/lib/shell";
 import {
   deriveSceneAiRatio,
@@ -37,6 +38,7 @@ import {
 } from "./sceneBodySnapshot";
 import {
   applyProseStageWithSceneBody,
+  revertProseStageWithSceneBody,
   saveSceneBodyBundle,
   type SaveSceneBodyBundlePayload,
 } from "./sceneBodyBundleApi";
@@ -62,7 +64,7 @@ import {
   createQuiescenceProviderId,
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
-import { isIpcLifecycleCancellation } from "@/lib/tauri";
+import { IpcInvokeError, isIpcLifecycleCancellation } from "@/lib/tauri";
 import { scheduleEditorAnalysisTask } from "@/lib/editorAnalysisScheduler";
 import {
   getRecorderSessionId,
@@ -94,6 +96,7 @@ export interface PersistedSceneBody {
   contentVersion: number;
   contentUpdatedAt: string;
   rebasedBaseVersion?: number;
+  proseReverted?: true;
   foreshadowRows: ForeshadowRow[];
 }
 
@@ -134,7 +137,35 @@ export interface PersistSceneBodyOptions {
    * 渡すと、本文と提案の確定を同じ transaction で書く（`baseVersion` が要る）。
    */
   proseStagingId?: string;
+  proseRevertStagingId?: string;
   beforeStagedProseSend?: () => void;
+}
+
+async function revertSceneBody(
+  stagingId: string,
+  body: SaveSceneBodyBundlePayload & { origin: "human"; baseVersion: number },
+) {
+  try {
+    return {
+      ...(await revertProseStageWithSceneBody(stagingId, body)),
+      proseReverted: true as const,
+    };
+  } catch (error) {
+    // Do not retry a transport rejection: the revert may already have committed.
+    if (
+      error instanceof IpcInvokeError &&
+      (error.outcome !== "failed" || error.cause !== undefined)
+    )
+      throw error;
+    const message = rootCause(error);
+    if (
+      isVersionConflictError(error) ||
+      /scene content conflict|FORESHADOW_VERSION_MISMATCH/.test(message) ||
+      !/staging entry is not in accepted status|deferred/.test(message)
+    )
+      throw error;
+    return saveSceneBodyBundle(body);
+  }
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
@@ -465,7 +496,10 @@ export async function persistSceneBody(
       const timelapseSteps = getTimelapseGenesisDegradation(projectId)
         ? undefined
         : options.timelapseSteps;
-      let previews: DerivedPreviews & { rebasedBaseVersion?: number };
+      let previews: DerivedPreviews & {
+        rebasedBaseVersion?: number;
+        proseReverted?: true;
+      };
       let foreshadowRows: ForeshadowRow[] = [];
       if (nativeSnapshot) {
         recordCounter("editor.coreSave.domainIpc");
@@ -497,13 +531,21 @@ export async function persistSceneBody(
                 options.proseStagingId,
                 payload,
               )
-            : options.sceneBodyBaseline
-              ? await saveSceneBodyBundleWithRetry(
-                  payload,
-                  options.sceneBodyBaseline,
-                  workspaceIdentity,
-                )
-              : await saveSceneBodyBundle(payload);
+            : options.proseRevertStagingId &&
+                !isFileBacked &&
+                payload.baseVersion !== undefined
+              ? await revertSceneBody(options.proseRevertStagingId, {
+                  ...payload,
+                  origin: "human",
+                  baseVersion: payload.baseVersion,
+                })
+              : options.sceneBodyBaseline
+                ? await saveSceneBodyBundleWithRetry(
+                    payload,
+                    options.sceneBodyBaseline,
+                    workspaceIdentity,
+                  )
+                : await saveSceneBodyBundle(payload);
         recordCounter(
           "editor.coreSave.dbTransaction",
           bundledPreviews.dbTransactionCount,
@@ -691,6 +733,7 @@ export async function persistSceneBody(
     contentVersion,
     contentUpdatedAt,
     rebasedBaseVersion,
+    proseReverted,
     foreshadowRows,
   } = await committedScene;
   if (fileBackedUri && isFileBacked) {
@@ -769,6 +812,7 @@ export async function persistSceneBody(
     contentVersion,
     contentUpdatedAt,
     ...(rebasedBaseVersion !== undefined && { rebasedBaseVersion }),
+    ...(proseReverted && { proseReverted }),
     foreshadowRows,
   };
 }
