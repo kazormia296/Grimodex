@@ -953,6 +953,7 @@ pub mod chronicle;
 pub mod chronicle_bulk;
 pub mod chronicle_date_migration;
 pub mod chronicle_read;
+pub mod codex_fts;
 pub mod codex_relation_keys;
 pub mod codex_writes;
 pub mod domain_writes;
