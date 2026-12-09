@@ -997,7 +997,7 @@ export const useCodexStore = create<CodexState>()((set, get) => ({
       if (e instanceof CodexVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
         codexEditConflictHandler(id);
-        return SAVE_NOT_PERSISTED;
+        return e.nativeMismatch ? notPersistedBecause(e) : SAVE_NOT_PERSISTED;
       }
       if (!notifyIfWorkspaceQuarantined(e)) {
         toast.error(i18next.t("codex.store.updateFailed"));

@@ -1,6 +1,8 @@
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { getSnippet } from "@/features/snippets/api";
 import { getCodexEntry } from "@/features/codex/api";
+import { CodexVersionConflictError } from "@/features/codex/occ";
+import { PhaseVersionConflictError } from "@/features/codex/phaseOcc";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "@/features/chronicle/api";
 import { getSceneVersion } from "@/features/tree/api";
@@ -34,7 +36,10 @@ import {
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
 import { scheduleAutoRevision } from "@/features/revision/autoRevisionScheduler";
-import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
 import { isInlineAiSaveBlocked } from "@/features/editor/editorEventPolicy";
 import { type LoadedTimelapseDescriptor } from "@/features/editor/sceneEditorTransactionPipeline";
 import { useSettingsStore } from "@/features/settings/settingsStore";
@@ -48,6 +53,7 @@ import {
   registerPersistedBindingHandler,
   registerDiscardHandler,
   registerRecoveryDraftProvider,
+  registeredEditorInstances,
   retainEditorRecoveryDraft,
   clearRetainedEditorRecoveryDraft,
   unregisterSaveHandler,
@@ -239,13 +245,12 @@ export function useEditorPaneSave({
         return { persisted: false, committed: false };
       }
       const heldKey = documentKeyFromBinding(snapshot.binding);
-      if (
-        hasStaleBodyMark(
-          externalDocumentStateKey(heldKey),
-          editorInstanceIdRef.current,
-          "body",
-        )
-      ) {
+      const codexBody = heldKey.kind === "codex" && heldKey.phaseId === null;
+      const heldStateKey = externalDocumentStateKey(heldKey);
+      if (codexBody && hasExternalEditConflictForStateKey(heldStateKey)) {
+        throw new AlreadyNotifiedSaveError("editor has an unresolved conflict");
+      }
+      if (hasStaleBodyMark(heldStateKey, editorInstanceIdRef.current, "body")) {
         // 打っていないなら書くものが無い。打っていれば、帯を出し直して作者に選ばせる。
         if (!isDirtyRef.current) return { persisted: false, committed: false };
         useExternalWriteStore.getState().pushConflict({
@@ -272,12 +277,35 @@ export function useEditorPaneSave({
       // 本文（doc）と同じ同期区間で取る。保存の完了後の表は、後の打鍵を含む。
       const savedLineage = splitLineage.current();
       const baselineAtStart = sceneBodyBaselineRef.current;
+      const workspaceAtStart =
+        heldKey.kind === "codex" ? getCurrentWorkspaceIdentity() : null;
       let result: Awaited<ReturnType<typeof coreSave>>;
       try {
         result = await coreSave(snapshot, doc, context);
         splitLineage.noteSaveResult(true);
       } catch (error) {
         splitLineage.noteSaveResult(false);
+        if (
+          heldKey.kind === "codex" &&
+          error instanceof AlreadyNotifiedSaveError &&
+          ((error.cause instanceof CodexVersionConflictError &&
+            error.cause.nativeMismatch) ||
+            (error.cause instanceof PhaseVersionConflictError &&
+              String(error.cause.cause) === "phase version conflict")) &&
+          workspaceAtStart &&
+          isCurrentWorkspaceIdentity(workspaceAtStart) &&
+          discardCountRef.current === discardCountAtIssue &&
+          mutationGate.captureSave()?.binding === snapshot.binding &&
+          registeredEditorInstances(heldKey.id).has(editorInstanceIdRef.current)
+        ) {
+          useExternalWriteStore.getState().pushConflict({
+            documentKey: heldKey,
+            sceneId: heldKey.id,
+            domain: "codex",
+            opType: heldKey.phaseId ? "phase.update" : "entry.update",
+            entityId: heldKey.phaseId ?? heldKey.id,
+          });
+        }
         throw error;
       } finally {
         setIsSaving(false);
