@@ -9,17 +9,23 @@ import {
   type AgentRunNotifyRequest,
   type AgentRunNotifyResponse,
 } from "../shared/agentRunLifecycleWire.js";
+import { AGENT_RUN_RESUME_ACK_REPLY_MS } from "../shared/agentRunLimits.js";
 import { resolveAgentRunStopWord } from "../shared/agentRunStopReason.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
+import type { createAgentApprovalResume } from "./agentApprovalResume.js";
 import {
   approvalCloseReason,
   releaseApprovalWaits,
   type AgentRunApprovalWaits,
 } from "./agentRunApprovalWaits.js";
 import type { createAgentRunRecorder } from "./agentRunRecorder.js";
+import type { OpenResumeApproval } from "./agentRunRecorderPort.js";
 import type { MastraAgentTurnInvokeContext } from "./mastraAgentTurnGate.js";
 import type { SenderLike } from "./agentRunRecording.js";
-import type { ProfileEgressGate } from "./profileEgress.js";
+import type {
+  MainIssuedCallerIdentity,
+  ProfileEgressGate,
+} from "./profileEgress.js";
 
 const AGENT_RUN_NOTIFY_DEADLINE_MS = 5_000;
 const RECORDED_EVENT_LIMIT = 256;
@@ -46,6 +52,8 @@ interface AgentRunNotificationLifecycle {
   readonly deadlineMs?: number;
   /** 承認の待ちを持つ側。渡されなければ何もしない。 */
   readonly approvalRuns?: Pick<AgentRunApprovalWaits, "close">;
+  readonly approvalResume?: ReturnType<typeof createAgentApprovalResume>;
+  watchSender?(sender: SenderLike): () => boolean;
 }
 
 export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
@@ -63,7 +71,6 @@ export interface AgentRunLifecycle extends AgentRunNotificationLifecycle {
         | "recordCheckpointCut"
       >
     >;
-  watchSender?(sender: SenderLike): () => boolean;
   readonly switching?: {
     currentBindingToken(): string | null;
     readLifecycleSnapshot(): Promise<
@@ -136,9 +143,12 @@ export function trackAgentRunOperation(
 
 export function admitsCaller(
   command: string,
-  { sender, win, callerIdentity }: MastraAgentTurnInvokeContext,
+  context: MastraAgentTurnInvokeContext,
   gate: CallerGate | undefined,
-): boolean {
+): context is MastraAgentTurnInvokeContext & {
+  callerIdentity: MainIssuedCallerIdentity;
+} {
+  const { sender, win, callerIdentity } = context;
   if (
     sender.isDestroyed() ||
     !win ||
@@ -159,6 +169,17 @@ export function admitsCaller(
   } catch {
     return false;
   }
+}
+
+function canWatchSender(
+  sender: MastraAgentTurnInvokeContext["sender"],
+): sender is SenderLike {
+  return (
+    "on" in sender &&
+    typeof sender.on === "function" &&
+    "removeListener" in sender &&
+    typeof sender.removeListener === "function"
+  );
 }
 
 export async function recordAgentRunCheckpoint(
@@ -237,8 +258,32 @@ export async function notifyAgentRun(
       notificationStateFor(lifecycle);
     const operationKey = JSON.stringify([senderId, operationId]);
     const previous = pending.get(operationKey);
-    const deadlineMs = lifecycle.deadlineMs ?? AGENT_RUN_NOTIFY_DEADLINE_MS;
+    const deadlineMs =
+      lifecycle.deadlineMs ??
+      (request.event === "resume_ack"
+        ? AGENT_RUN_RESUME_ACK_REPLY_MS
+        : AGENT_RUN_NOTIFY_DEADLINE_MS);
     const deadlineAt = performance.now() + deadlineMs;
+    const { approvalResume } = lifecycle;
+    const { sender } = context;
+    const senderIsCurrent =
+      request.event === "resume_ack" && approvalResume && canWatchSender(sender)
+        ? lifecycle.watchSender?.(sender)
+        : undefined;
+    const openApproval: OpenResumeApproval | undefined =
+      request.event === "resume_ack" && approvalResume
+        ? (claim) =>
+            senderIsCurrent
+              ? approvalResume({
+                  ...claim,
+                  sender,
+                  callerIdentity: context.callerIdentity,
+                  senderIsCurrent,
+                  projectId,
+                  operationId,
+                })
+              : Promise.resolve({ kind: "unavailable" })
+        : undefined;
     let expired = false;
     const run = async (): Promise<Status> => {
       switch (request.event) {
@@ -288,8 +333,12 @@ export async function notifyAgentRun(
         }
         case "resume_ack":
           return (await recorder.acknowledgeResume?.(
-            projectKey,
+            // 通知の列で待った時間も返事の期限に含める。
+            openApproval
+              ? { ...projectKey, routeDeadlineAt: deadlineAt }
+              : projectKey,
             allowsAgentRunProvider(gate, context.callerIdentity),
+            openApproval,
           ))
             ? "recorded"
             : "unrecorded";

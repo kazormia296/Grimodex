@@ -359,12 +359,140 @@ describe("prose body renderer authority through the real Native addon", () => {
     expect(committed[0][0].stageId).not.toBe(committed[1][0].stageId);
   });
 
-  it("commits the scene body and acceptance together and refuses a second apply", async () => {
+  it.each(["ai-apply", "human"] as const)(
+    "commits the scene body and acceptance together and refuses a second apply (%s)",
+    async (origin) => {
+      const rig = await startMain();
+      const { seeded, scene, readRows } = rig;
+      const { base, grant } = await prepareProposal(
+        rig,
+        "atomic-apply-execution",
+      );
+      const { stagingId } = ok<{ stagingId: string }>(
+        await rig.route("agent_propose_scene_body", {
+          payload: { ...base, agentAuthorityCapability: grant.capability },
+        }),
+      );
+      const readSceneAndStage = () =>
+        readRows<{
+          content: string;
+          version: number;
+          status: string;
+        }>(
+          `SELECT n.content, n.version, p.status,
+              n.updated_at AS body_updated_at, p.updated_at AS stage_updated_at
+         FROM tree_nodes n JOIN prose_staging p ON p.scene_id = n.id
+        WHERE n.project_id = ? AND n.id = ? AND p.id = ?`,
+          [seeded.projectId, scene.id, stagingId],
+        );
+      const readEvents = () =>
+        readRows(
+          "SELECT event_uid, op_type FROM change_events WHERE project_id = ? ORDER BY sequence",
+          [seeded.projectId],
+        );
+      const readWrites = () =>
+        readRows<{ feed: number; receipts: number }>(
+          `SELECT (SELECT count(*) FROM narrative_change_transactions WHERE project_id = ?) AS feed,
+              (SELECT count(*) FROM idempotency_requests WHERE project_id = ?) AS receipts`,
+          [seeded.projectId, seeded.projectId],
+        );
+      const [before] = await readSceneAndStage();
+      expect(before.status).toBe("proposed");
+      const eventsBefore = await readEvents();
+      const [writesBefore] = await readWrites();
+      const text = base.proposedContent;
+      // The inserted prose keeps its AI authorship mark whoever applies it.
+      const marks = [{ type: "authorship", attrs: { source: "ai" } }];
+      const contentJson = JSON.stringify({
+        type: "doc",
+        content: [
+          { type: "paragraph", content: [{ type: "text", marks, text }] },
+        ],
+      });
+      expect(before.content).not.toBe(contentJson);
+      const body = {
+        projectId: seeded.projectId,
+        sceneId: scene.id,
+        requestId: "atomic-apply-request",
+        eventUid: "atomic-apply-event",
+        sessionId: base.sessionId,
+        origin,
+        baseVersion: before.version,
+        updatedAt: new Date().toISOString(),
+        contentJson,
+        charCount: text.length,
+        docContentSize: text.length + 2,
+        unplacedBeatsDoc: "[]",
+        placedBeatPreview: null,
+        unplacedBeatPreview: null,
+        authorshipSpans: [],
+        foreshadowSetups: [],
+        foreshadowPayoffs: [],
+        foreshadowBaseVersions: {},
+        annotationAnchors: [],
+        beatMentions: [],
+        beatPovOverrides: [],
+        includeSidecars: true,
+      };
+      const command = "agent_apply_prose_stage";
+      const saved = ok<{ contentVersion: number }>(
+        await rig.route(command, { payload: { stagingId, body } }),
+      );
+      expect(saved).toMatchObject({
+        contentVersion: before.version + 1,
+        dbTransactionCount: 1,
+      });
+      const applied = await readSceneAndStage();
+      expect(applied).toMatchObject([
+        {
+          content: contentJson,
+          version: saved.contentVersion,
+          status: "accepted",
+        },
+      ]);
+      const events = [
+        ...eventsBefore,
+        { event_uid: body.eventUid, op_type: "scene-body.save" },
+        { event_uid: `${body.eventUid}:prose.accept`, op_type: "prose.accept" },
+      ];
+      expect(await readEvents()).toEqual(events);
+      const writes = [
+        { feed: writesBefore.feed + 1, receipts: writesBefore.receipts + 1 },
+      ];
+      expect(await readWrites()).toEqual(writes);
+      expect(
+        await readRows(
+          "SELECT origin FROM narrative_change_transactions WHERE project_id = ? AND request_id = ?",
+          [seeded.projectId, body.requestId],
+        ),
+      ).toEqual([{ origin }]);
+
+      const rejected = await rig.route(command, {
+        payload: {
+          stagingId,
+          body: {
+            ...body,
+            baseVersion: saved.contentVersion,
+            requestId: "second-apply-request",
+            eventUid: "second-apply-event",
+          },
+        },
+      });
+      expect(fail(rejected)).toContain(
+        "staging entry is not in proposed status",
+      );
+      expect(await readSceneAndStage()).toEqual(applied);
+      expect(await readEvents()).toEqual(events);
+      expect(await readWrites()).toEqual(writes);
+    },
+  );
+
+  it("reverts the scene body and proposal together without accepting renderer authority", async () => {
     const rig = await startMain();
     const { seeded, scene, readRows } = rig;
     const { base, grant } = await prepareProposal(
       rig,
-      "atomic-apply-execution",
+      "atomic-revert-execution",
     );
     const { stagingId } = ok<{ stagingId: string }>(
       await rig.route("agent_propose_scene_body", {
@@ -372,32 +500,13 @@ describe("prose body renderer authority through the real Native addon", () => {
       }),
     );
     const readSceneAndStage = () =>
-      readRows<{
-        content: string;
-        version: number;
-        status: string;
-      }>(
-        `SELECT n.content, n.version, p.status,
-              n.updated_at AS body_updated_at, p.updated_at AS stage_updated_at
-         FROM tree_nodes n JOIN prose_staging p ON p.scene_id = n.id
-        WHERE n.project_id = ? AND n.id = ? AND p.id = ?`,
+      readRows<{ content: string; version: number; status: string }>(
+        `SELECT n.content, n.version, p.status
+           FROM tree_nodes n JOIN prose_staging p ON p.scene_id = n.id
+          WHERE n.project_id = ? AND n.id = ? AND p.id = ?`,
         [seeded.projectId, scene.id, stagingId],
       );
-    const readEvents = () =>
-      readRows(
-        "SELECT event_uid, op_type FROM change_events WHERE project_id = ? ORDER BY sequence",
-        [seeded.projectId],
-      );
-    const readWrites = () =>
-      readRows<{ feed: number; receipts: number }>(
-        `SELECT (SELECT count(*) FROM narrative_change_transactions WHERE project_id = ?) AS feed,
-              (SELECT count(*) FROM idempotency_requests WHERE project_id = ?) AS receipts`,
-        [seeded.projectId, seeded.projectId],
-      );
     const [before] = await readSceneAndStage();
-    expect(before.status).toBe("proposed");
-    const eventsBefore = await readEvents();
-    const [writesBefore] = await readWrites();
     const text = base.proposedContent;
     const contentJson = JSON.stringify({
       type: "doc",
@@ -407,10 +516,10 @@ describe("prose body renderer authority through the real Native addon", () => {
     const body = {
       projectId: seeded.projectId,
       sceneId: scene.id,
-      requestId: "atomic-apply-request",
-      eventUid: "atomic-apply-event",
+      requestId: "atomic-apply-before-revert-request",
+      eventUid: "atomic-apply-before-revert-event",
       sessionId: base.sessionId,
-      origin: "ai-apply",
+      origin: "human",
       baseVersion: before.version,
       updatedAt: new Date().toISOString(),
       contentJson,
@@ -426,49 +535,60 @@ describe("prose body renderer authority through the real Native addon", () => {
       annotationAnchors: [],
       beatMentions: [],
       beatPovOverrides: [],
-      includeSidecars: true,
+      includeSidecars: false,
     };
-    const command = "agent_apply_prose_stage";
-    const saved = ok<{ contentVersion: number }>(
-      await rig.route(command, { payload: { stagingId, body } }),
+    const { contentVersion } = ok<{ contentVersion: number }>(
+      await rig.route("agent_apply_prose_stage", {
+        payload: { stagingId, body },
+      }),
     );
-    expect(saved).toMatchObject({
-      contentVersion: before.version + 1,
-      dbTransactionCount: 1,
-    });
-    const applied = await readSceneAndStage();
-    expect(applied).toMatchObject([
+    const applied = [
+      { content: contentJson, version: contentVersion, status: "accepted" },
+    ];
+    expect(await readSceneAndStage()).toEqual(applied);
+
+    const command = "agent_revert_prose_stage";
+    const revertBody = {
+      ...body,
+      requestId: "atomic-revert-request",
+      eventUid: "atomic-revert-event",
+      baseVersion: contentVersion,
+      contentJson: before.content,
+    };
+    expect(
+      fail(
+        await rig.route(command, {
+          payload: {
+            stagingId,
+            body: { ...revertBody, authoritySessionId: "renderer" },
+          },
+        }),
+      ),
+    ).toContain("authoritySessionId");
+    expect(await readSceneAndStage()).toEqual(applied);
+
+    const reverted = ok<{ contentVersion: number }>(
+      await rig.route(command, { payload: { stagingId, body: revertBody } }),
+    );
+    expect(reverted.contentVersion).toBe(contentVersion + 1);
+    expect(await readSceneAndStage()).toEqual([
       {
-        content: contentJson,
-        version: saved.contentVersion,
-        status: "accepted",
+        content: before.content,
+        version: reverted.contentVersion,
+        status: "proposed",
       },
     ]);
-    const events = [
-      ...eventsBefore,
-      { event_uid: body.eventUid, op_type: "scene-body.save" },
-      { event_uid: `${body.eventUid}:prose.accept`, op_type: "prose.accept" },
-    ];
-    expect(await readEvents()).toEqual(events);
-    const writes = [
-      { feed: writesBefore.feed + 1, receipts: writesBefore.receipts + 1 },
-    ];
-    expect(await readWrites()).toEqual(writes);
-
-    const rejected = await rig.route(command, {
-      payload: {
-        stagingId,
-        body: {
-          ...body,
-          baseVersion: saved.contentVersion,
-          requestId: "second-apply-request",
-          eventUid: "second-apply-event",
-        },
-      },
-    });
-    expect(fail(rejected)).toContain("staging entry is not in proposed status");
-    expect(await readSceneAndStage()).toEqual(applied);
-    expect(await readEvents()).toEqual(events);
-    expect(await readWrites()).toEqual(writes);
+    expect(
+      await readRows(
+        "SELECT value FROM project_settings WHERE project_id = ? AND key = ?",
+        [seeded.projectId, `editor.deferredProse.${stagingId}`],
+      ),
+    ).toEqual([{ value: "1" }]);
+    expect(
+      await readRows(
+        "SELECT op_type FROM change_events WHERE project_id = ? AND entity_id = ? AND op_type IN ('prose.accept', 'prose.revert') ORDER BY sequence",
+        [seeded.projectId, stagingId],
+      ),
+    ).toEqual([{ op_type: "prose.accept" }, { op_type: "prose.revert" }]);
   });
 });

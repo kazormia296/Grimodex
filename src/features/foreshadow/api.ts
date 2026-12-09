@@ -7,6 +7,7 @@ import { blockIfUnlicensed } from "@/features/license/gate";
 import { useCodexStore } from "@/features/codex/codexStore";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import { visibleCodexForAi } from "@/features/codex/context/codexHiddenFromAi";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { invoke } from "@/lib/tauri";
 import { getRecorderSessionId } from "@/features/timelapse/recorder";
 import { getPromptCatalog } from "@/prompts/index";
@@ -1268,9 +1269,9 @@ export async function detectRelatedCodex(
   for (const m of matched) {
     const entry = byId.get(m.id);
     if (!entry) continue;
-    const summary = (
-      (summaries.has(entry.id) ? summaries.get(entry.id) : entry.summary) ?? ""
-    ).trim();
+    const storedSummary =
+      (summaries.has(entry.id) ? summaries.get(entry.id) : entry.summary) ?? "";
+    const summary = summaryPlain(storedSummary).trim();
     if (!summary) continue;
     const line = `- ${entry.name}: ${summary}`;
     if (total + line.length + 1 > RELATED_CODEX_CHAR_LIMIT) break;
@@ -1316,7 +1317,7 @@ export async function proposePastSetups(
     .join("\n");
   const codexSummary = req.relatedCodex
     .slice(0, 20)
-    .map((entry) => `- ${entry.name}: ${entry.summary}`)
+    .map((entry) => `- ${entry.name}: ${summaryPlain(entry.summary)}`)
     .join("\n");
 
   const prompt = getPromptCatalog(
@@ -1494,7 +1495,9 @@ export async function auditChapter(
 
   const codexList =
     req.relatedCodex.length > 0
-      ? req.relatedCodex.map((e) => `- ${e.name}: ${e.summary}`).join("\n")
+      ? req.relatedCodex
+          .map((e) => `- ${e.name}: ${summaryPlain(e.summary)}`)
+          .join("\n")
       : "(なし)";
 
   const prompt = getPromptCatalog(

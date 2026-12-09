@@ -51,6 +51,8 @@ interface EditorPaneOverlaysProps {
   onAdoptAb: (text: string) => void | boolean | Promise<boolean>;
   onAccept: () => void;
   onReject: () => void;
+  onDefer?: () => void;
+  inlineAiApplying?: boolean;
   onRetry: () => void;
   anchorRef: RefObject<HTMLElement | null>;
   isInlineAiOwner: boolean;
@@ -90,6 +92,8 @@ export function EditorPaneOverlays({
   onAdoptAb,
   onAccept,
   onReject,
+  onDefer,
+  inlineAiApplying,
   onRetry,
   anchorRef,
   isInlineAiOwner,
@@ -133,6 +137,8 @@ export function EditorPaneOverlays({
       <InlineAIToolbar
         onAccept={onAccept}
         onReject={onReject}
+        onDefer={onDefer}
+        applying={inlineAiApplying}
         onRetry={onRetry}
         anchorRef={anchorRef}
         isOwner={isInlineAiOwner}

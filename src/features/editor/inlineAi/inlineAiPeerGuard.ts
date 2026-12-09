@@ -11,6 +11,7 @@ import {
   getSplitSceneEditors,
 } from "./editorDocumentRegistry";
 import { useInlineAiStore } from "./inlineAiStore";
+import { getStagedProsePreview } from "./stagedProsePreview";
 
 type InlineAiOwner = Pick<
   ReturnType<typeof useInlineAiStore.getState>,
@@ -38,6 +39,17 @@ export function isEditorLockedByInlineAiPeer(
   return isInlineAiPeerLocked(ai, editor, getEditorDocumentKey(editor));
 }
 
+/** インライン AI がこの画面、または同じ本文の別の画面で生成中・差分表示中か。 */
+export function isEditorBusyWithInlineAi(
+  editor: Editor | null | undefined,
+  ai = useInlineAiStore.getState(),
+): boolean {
+  return (
+    (ai.status !== "idle" && !!editor && ai.activeEditor === editor) ||
+    isEditorLockedByInlineAiPeer(editor, ai)
+  );
+}
+
 export function isUnplacedBeatEditingLocked(
   sceneId: string,
   ai = useInlineAiStore.getState(),
@@ -46,7 +58,10 @@ export function isUnplacedBeatEditingLocked(
   return (
     ai.status !== "idle" &&
     ai.activeDocumentKey === key &&
-    getSplitSceneEditors(key).length > 1
+    (getSplitSceneEditors(key).length > 1 ||
+      // 本文の提案の差分は読み直しで終わることがあり、保存していない欄の編集が失われる。
+      (ai.activeEditor !== null &&
+        getStagedProsePreview(ai.activeEditor, ai.sessionId) !== undefined))
   );
 }
 

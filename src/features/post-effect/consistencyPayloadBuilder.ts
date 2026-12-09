@@ -6,6 +6,7 @@
  */
 
 import { db } from "@/db/client";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import {
   codexEntries,
   treeNodes,
@@ -131,7 +132,7 @@ function boundCodexPayloadEntry(
       raw.summary === null
         ? null
         : truncatePayloadField(
-            raw.summary,
+            summaryPlain(raw.summary),
             CONSISTENCY_CODEX_SUMMARY_MAX_CHARS,
           ),
     content_plain: truncatePayloadField(

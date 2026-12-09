@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { attachCreateResultMetadata } from "@/lib/createResultMetadata";
+import { debugLog } from "@/lib/debugLog";
 import type { TrashItemData, TrashItemInput } from "./types";
 import { UNDO_ABSORB_WINDOW_MS } from "./types";
 import {
@@ -13,6 +14,7 @@ vi.mock("@/features/project/projectStore", () => ({
 }));
 vi.mock("./api", () => ({
   createTrashItem: vi.fn(),
+  originExists: vi.fn(),
   listTrashItems: vi.fn(async () => []),
   deleteTrashItem: vi.fn(async () => {}),
   clearAllTrashItems: vi.fn(async () => {}),
@@ -26,7 +28,7 @@ vi.mock("@/features/timelapse/recorder", () => ({
   recordChangeEvent: vi.fn(),
 }));
 vi.mock("@/lib/debugLog", () => ({
-  debugLog: { error: vi.fn() },
+  debugLog: { error: vi.fn(), warn: vi.fn() },
   errorDetail: vi.fn((error: unknown) => String(error)),
 }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn() } }));
@@ -267,6 +269,55 @@ describe("trashBinStore Project authority and delayed persistence", () => {
     expect(trashApi.createTrashItem).toHaveBeenCalledTimes(2);
     expect(useTrashBinStore.getState().pendingQueue).toHaveLength(0);
   });
+
+  it("保存に失敗した保留の元シーンが DB に無ければ厳密な流しが成功する", async () => {
+    const capture = { ...input, payload: { text: "保留の本文", spans: [] } };
+    vi.mocked(trashApi.createTrashItem).mockRejectedValueOnce(
+      new Error("FOREIGN KEY constraint failed"),
+    );
+    vi.mocked(trashApi.originExists).mockResolvedValueOnce(false);
+    useTrashBinStore
+      .getState()
+      .enqueuePending(capture, { tempId: "trash-request-1" });
+
+    await expect(flushPendingTrashItemsStrict()).resolves.toBeUndefined();
+
+    expect(trashApi.originExists).toHaveBeenCalledExactlyOnceWith(capture);
+    expect(useTrashBinStore.getState().pendingQueue).toEqual([]);
+    expect(debugLog.warn).toHaveBeenCalledExactlyOnceWith(
+      "TrashBinStore",
+      "元が消えた保留を破棄（1 件）",
+    );
+    expect(JSON.stringify(vi.mocked(debugLog.warn).mock.calls)).not.toContain(
+      capture.payload.text,
+    );
+  });
+
+  it.each(["元シーンが DB にある", "DB の確認に失敗する"])(
+    "%s時は保留を残し、元の保存エラーを返す",
+    async (condition) => {
+      const error = new Error("ごみ箱への保存に失敗");
+      vi.mocked(trashApi.createTrashItem).mockRejectedValueOnce(error);
+      const originExists = vi.mocked(trashApi.originExists);
+      if (condition === "元シーンが DB にある") {
+        originExists.mockResolvedValueOnce(true);
+      } else {
+        originExists.mockRejectedValueOnce(new Error("DB の確認に失敗"));
+      }
+      useTrashBinStore
+        .getState()
+        .enqueuePending(input, { tempId: "trash-request-1" });
+
+      await expect(flushPendingTrashItemsStrict()).rejects.toMatchObject({
+        errors: [error],
+      });
+      expect(originExists).toHaveBeenCalledExactlyOnceWith(input);
+      expect(
+        useTrashBinStore.getState().pendingQueue.map((p) => p.tempId),
+      ).toEqual(["trash-request-1"]);
+      expect(debugLog.warn).not.toHaveBeenCalled();
+    },
+  );
 
   it("clears old rows synchronously before target Project hydration settles", async () => {
     const targetItems = deferred<TrashItemData[]>();

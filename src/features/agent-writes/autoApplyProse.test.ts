@@ -187,6 +187,24 @@ describe("autoApplyProseProposal — append", () => {
     });
   });
 
+  it("Native の延期エラーは確定済みと区別し、再試行しない", async () => {
+    h.electron = true;
+    h.persistSceneBody.mockRejectedValueOnce(
+      new IpcInvokeError("agent_apply_prose_stage", {
+        code: "UNKNOWN",
+        message: "prose staging entry is deferred",
+        retryable: false,
+        outcome: "failed",
+      }),
+    );
+    await expect(autoApplyProseProposal(proposal())).resolves.toEqual({
+      applied: false,
+      reason: "deferred",
+    });
+    expect(h.persistSceneBody).toHaveBeenCalledTimes(1);
+    expect(h.toastSuccess).not.toHaveBeenCalled();
+  });
+
   it("finalizes the staging row BEFORE writing the body (browser fallback)", async () => {
     const order: string[] = [];
     h.agentAcceptProseStage.mockImplementationOnce(async () => {

@@ -207,7 +207,11 @@ import { LinearSceneBlock } from "./LinearSceneBlock";
 import { useTreeStore, type TreeNodeData } from "../tree/treeStore";
 import { useProjectStore } from "../project/projectStore";
 import { useEditorSessionStore } from "./editorSessionStore";
-import { announcePersistedBinding, saveScene } from "./editorSaveRegistry";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  announcePersistedBinding,
+  saveScene,
+} from "./editorSaveRegistry";
 import {
   COMPOSITION_QUIET_MS,
   hasPendingForeshadowRefresh,
@@ -456,6 +460,7 @@ afterEach(async () => {
   cleanup();
   await nextFrame();
   _resetDocumentSaveCoordinatorForTests();
+  _resetRetainedEditorRecoveryDraftsForTests();
   _resetTimelapseBodyWriteTailsForTests();
   _resetRecorderForTests();
   delete (window as unknown as { grimodex?: unknown }).grimodex;

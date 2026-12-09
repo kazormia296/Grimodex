@@ -11,12 +11,17 @@ import {
   deleteProjectSetting,
   getSetting,
   getProjectSetting,
+  getAllProjectSettings,
   NATIVE_OWNED_PROJECT_SETTING_ERROR,
   setSetting,
   setProjectSetting,
   getSettingsByPrefix,
   deleteSetting,
 } from "./api";
+import {
+  isProseDeferred,
+  markProseDeferred,
+} from "@/features/agent-writes/proseDeferral";
 import { SCAN_IMPORT_STATE_KEY } from "@/features/import/scan/scanImportState";
 import { CODEX_PENDING_REAPPLY_SETTING_KEY } from "@/features/codex/identityCorrection/pendingReapplyKey";
 
@@ -32,6 +37,22 @@ beforeEach(async () => {
 });
 
 describe("settings api", () => {
+  it("提案の印は個別に取得できるが、履歴と既定値に渡す一括取得には出ない", async () => {
+    const key = "editor.deferredProse.stage-1";
+    await markProseDeferred("stage-1");
+    expect(await getProjectSetting("default-project", key)).toBe("1");
+    expect(await isProseDeferred("default-project", "stage-1")).toBe(true);
+    expect(await isProseDeferred("project-b", "stage-1")).toBe(false);
+    expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+
+    await setProjectSetting("default-project", "export.format", "docx");
+    expect(await getAllProjectSettings("default-project")).toEqual({
+      "export.format": "docx",
+    });
+    mockRecordChangeEvent.mockClear();
+    await deleteProjectSetting("default-project", key);
+    expect(mockRecordChangeEvent).not.toHaveBeenCalled();
+  });
   it("returns null for missing key", async () => {
     expect(await getSetting("no.such.key")).toBeNull();
   });

@@ -1,0 +1,1737 @@
+// @vitest-environment happy-dom
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { Plugin } from "@tiptap/pm/state";
+import { Step } from "@tiptap/pm/transform";
+import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
+import { flushQuiescenceParticipants } from "@/application/lifecycle/quiescenceParticipants";
+import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
+import { DEFAULT_AI_POLICY } from "@/features/ai-policy/types";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { treeDocumentKey } from "./document/treeDocumentStorage";
+import { useProjectStore } from "@/features/project/projectStore";
+import {
+  awaitAllPendingSceneWrites,
+  serializeSceneWrite,
+} from "@/features/tree/pendingSceneWrites";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import {
+  discardAllAutoSaves,
+  flushAllAutoSaves,
+  hasAnyPendingOrFailedAutoSave,
+} from "@/hooks/useAutoSave";
+import { useTrashBinStore } from "@/features/trash-bin/trashBinStore";
+import {
+  appendBeatChunk,
+  beginBeatStream,
+  ensureGeneratedBlock,
+} from "./beat/insertBeatStream";
+import { useEditorStore } from "./editorStore";
+import { toggleLinearModeAfterSave } from "./toggleLinearModeAfterSave";
+import { useUnplacedBeatsStore } from "./beat/unplacedBeatsStore";
+import i18next from "@/lib/i18n";
+import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { EditorPane } from "./EditorPane";
+import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  saveScene,
+} from "./editorSaveRegistry";
+import { useEditorSessionStore } from "./editorSessionStore";
+import { STAGED_PROSE_COMMITTED } from "./inlineAi/stagedProsePreview";
+import { INLINE_AI_COMMANDS } from "./inlineAi/inlineAiCommands";
+import { useInlineAiStore } from "./inlineAi/inlineAiStore";
+import {
+  guardInlineAiBeforeLeave,
+  guardInlineAiPending,
+  isInlineAiBlockingLeave,
+  resetPendingGuardThrottle,
+} from "./inlineAi/pendingGuard";
+import { useSceneContentStore } from "./sceneContentStore";
+import type { SaveSceneBodyBundlePayload } from "./sceneBodyBundleApi";
+import { useTabStore } from "./tabStore";
+
+const harness = vi.hoisted(() => ({
+  autoSaveDelay: 50,
+  toasts: [] as string[],
+  toastError: vi.fn(),
+  toastDismiss: vi.fn(),
+  recorded: [] as unknown[][],
+}));
+
+vi.mock("@/features/timelapse/recorder", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/features/timelapse/recorder")>();
+  return {
+    ...actual,
+    recordChangeEvent: (
+      input: Parameters<typeof actual.recordChangeEvent>[0],
+    ) => {
+      if (input.opType === "doc.step") {
+        harness.recorded.push((input.payload as { steps: unknown[] }).steps);
+      }
+      return actual.recordChangeEvent(input);
+    },
+  };
+});
+vi.mock("./inlineAi/inlineAiApi", () => ({
+  generateInlineAi: async (
+    _command: unknown,
+    _context: unknown,
+    onChunk: (chunk: string) => void,
+  ) => {
+    onChunk("白い鳥が");
+    onChunk("飛び立った。");
+    return { stopReason: "end", model: "test-model", promptText: "" };
+  },
+}));
+
+vi.mock("sonner", () => {
+  const record = (message: unknown) => harness.toasts.push(String(message));
+  return {
+    toast: Object.assign(record, {
+      error: (message: string, options?: unknown) => {
+        record(message);
+        harness.toastError(message, options);
+      },
+      info: record,
+      warning: record,
+      success: record,
+      message: record,
+      custom: vi.fn(),
+      dismiss: harness.toastDismiss,
+    }),
+    Toaster: () => null,
+  };
+});
+
+vi.mock(
+  "@/features/settings/hooks/useEditorSettings",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("@/features/settings/hooks/useEditorSettings")
+      >();
+    return {
+      useEditorSettings: () => ({
+        ...actual.useEditorSettings(),
+        autoSaveDelay: harness.autoSaveDelay,
+      }),
+    };
+  },
+);
+
+vi.mock("@/runtime/workspaceViewportContext", () => ({
+  useWorkspaceViewportProfile: () => "wide",
+}));
+vi.mock("@/features/revision/autoRevisionScheduler", () => ({
+  scheduleAutoRevision: vi.fn(),
+}));
+vi.mock("@/features/editor/Toolbar", () => ({ Toolbar: () => null }));
+vi.mock("@/features/editor/SceneMetaPanel", () => ({
+  SceneMetaPanel: () => null,
+}));
+
+const SCENE = "scene-manual-apply";
+const PROJECT = "project-1";
+const STAGING = "proposal-1";
+const ORIGINAL = "窓が開いていた。";
+const PROPOSAL = "白い鳥が飛び立った。";
+const EXTERNAL = "外の書き手が窓を閉めた。";
+const UNKNOWN_NOTICE =
+  "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。";
+const UNKNOWN_NOTICE_ID = "staged-prose-apply-unknown";
+const DATE = "2026-12-09T00:00:00.000Z";
+
+const scene: TreeNodeData = {
+  id: SCENE,
+  projectId: PROJECT,
+  parentId: null,
+  nodeType: "scene",
+  title: "試験の場面",
+  synopsis: null,
+  intent: null,
+  sortOrder: "a0",
+  status: "draft",
+  storyTimeOrder: null,
+  storyTimeLabel: null,
+  povCharacterId: null,
+  locationId: null,
+  charCount: 0,
+  sourceUri: null,
+  sourceMtime: null,
+  archivedAt: null,
+  createdAt: DATE,
+  updatedAt: DATE,
+};
+
+function paragraph(text: string) {
+  return JSON.stringify({
+    type: "doc",
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+}
+
+function deferred() {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+const failure = (error: string) => ({ ok: false as const, error });
+const success = <T,>(value: T) => ({ ok: true as const, value });
+let body: { content: string; version: number; updatedAt: string };
+let staging: "proposed" | "accepted" | "discarded" | null;
+let mode: "append" | "insert" | "replace";
+let replaceTo: number;
+let savedBeats: string;
+let acceptFault: "none" | "lost" | "lostBeforeCommit" | "hold";
+let recoveryReadFailures: number;
+let recoveryReads: number;
+let recoveryReadGate: ReturnType<typeof deferred> | null;
+let foreshadowVersion: number | null;
+/** 本文の保存が返す、版の進んだ伏線。 */
+let savedForeshadows: { id: string; version: number }[];
+let duringSidecarRead: (() => void) | undefined;
+let atomicPayloads: SaveSceneBodyBundlePayload[];
+let bodyReads: number;
+let discards: number;
+let saveFault: "none" | "fail";
+let acceptGate: ReturnType<typeof deferred>;
+let proposalGate: ReturnType<typeof deferred>;
+let acceptRequests: string[];
+let saves: { baseVersion?: number; dbVersion: number; result: string }[];
+let proposalReads: number;
+const DEFERRAL_KEY = `editor.deferredProse.${STAGING}`;
+let deferralMarker: string | null;
+let deferralSaveFails: boolean;
+let deferralGate: ReturnType<typeof deferred> | null;
+
+function installBridge() {
+  vi.stubGlobal("grimodex", {
+    shell: "electron",
+    invoke: async (cmd: string, args?: Record<string, unknown>) => {
+      if (
+        cmd === "agent_accept_prose_stage" ||
+        cmd === "agent_discard_prose_stage"
+      ) {
+        const payload = args?.payload as {
+          stagingId: string;
+          projectId: string;
+          requestId: string;
+        };
+        expect(payload).toMatchObject({
+          stagingId: STAGING,
+          projectId: PROJECT,
+        });
+        if (cmd === "agent_accept_prose_stage") {
+          acceptRequests.push(payload.requestId);
+        }
+        if (staging !== "proposed") {
+          return failure("staging entry is not in proposed status");
+        }
+        if (cmd === "agent_discard_prose_stage") discards++;
+        staging = cmd === "agent_accept_prose_stage" ? "accepted" : "discarded";
+        if (cmd === "agent_accept_prose_stage" && acceptFault === "lost") {
+          throw new Error("probe: reply lost after accept commit");
+        }
+        if (cmd === "agent_accept_prose_stage" && acceptFault === "hold") {
+          await acceptGate.promise;
+        }
+        return success({ stagingId: STAGING, sceneId: SCENE, status: staging });
+      }
+      if (
+        cmd === "save_scene_body_bundle" ||
+        cmd === "agent_apply_prose_stage"
+      ) {
+        const atomic = cmd === "agent_apply_prose_stage";
+        const request = args?.payload as {
+          stagingId: string;
+          body: SaveSceneBodyBundlePayload;
+        };
+        const payload = atomic
+          ? request.body
+          : (args?.payload as SaveSceneBodyBundlePayload);
+        if (atomic) {
+          atomicPayloads.push(payload);
+          expect(request.stagingId).toBe(STAGING);
+          expect(payload.origin).toBe("human");
+          acceptRequests.push(payload.requestId);
+          if (acceptFault === "lostBeforeCommit")
+            throw new Error("reply lost before commit");
+          if (staging !== "proposed") return failure("already finalized");
+        }
+        expect(payload).toMatchObject({ sceneId: SCENE, projectId: PROJECT });
+        const save = {
+          baseVersion: payload.baseVersion,
+          dbVersion: body.version,
+          result: "pending",
+        };
+        saves.push(save);
+        if (
+          atomic &&
+          foreshadowVersion !== null &&
+          payload.foreshadowBaseVersions["foreshadow-1"] !== foreshadowVersion
+        ) {
+          return failure("sidecar write rejected");
+        }
+        if (saveFault === "fail") {
+          save.result = "failed";
+          return failure("probe: body write rejected");
+        }
+        if (
+          payload.baseVersion != null &&
+          payload.baseVersion !== body.version
+        ) {
+          save.result = "version conflict";
+          return failure(
+            `scene content conflict or scene not found in project: ${PROJECT} / ${SCENE}`,
+          );
+        }
+        savedBeats = payload.unplacedBeatsDoc;
+        body = {
+          content: payload.contentJson,
+          version: body.version + 1,
+          updatedAt: payload.updatedAt,
+        };
+        if (atomic) {
+          staging = "accepted";
+          if (acceptFault === "hold") await acceptGate.promise;
+          if (acceptFault === "lost")
+            throw new Error("reply lost after commit");
+        }
+        save.result = "saved";
+        return success({
+          placedBeatPreview: null,
+          unplacedBeatPreview: null,
+          contentVersion: body.version,
+          contentUpdatedAt: body.updatedAt,
+          foreshadowRows: savedForeshadows,
+          dbTransactionCount: 1,
+        });
+      }
+      if (cmd === "db_execute") {
+        const { sql, params } = args as { sql: string; params: unknown[] };
+        if (params.includes(DEFERRAL_KEY)) {
+          if (sql.startsWith('insert into "project_settings"')) {
+            expect(params.slice(0, 3)).toEqual([PROJECT, DEFERRAL_KEY, "1"]);
+            if (deferralGate) await deferralGate.promise;
+            if (deferralSaveFails)
+              return failure("could not save deferral marker");
+            deferralMarker = "1";
+            return success({ rows: [] });
+          }
+          if (sql.includes('from "project_settings"')) {
+            expect(params).toEqual([PROJECT, DEFERRAL_KEY]);
+            return success({
+              rows: deferralMarker
+                ? [
+                    {
+                      projectId: PROJECT,
+                      key: DEFERRAL_KEY,
+                      value: deferralMarker,
+                    },
+                  ]
+                : [],
+            });
+          }
+        }
+        if (sql.includes('from "prose_staging"')) {
+          expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
+          await proposalGate.promise;
+          const rows =
+            staging === "proposed"
+              ? [
+                  {
+                    id: STAGING,
+                    projectId: PROJECT,
+                    sceneId: SCENE,
+                    proposedContent: JSON.stringify({
+                      mode,
+                      replaceFrom: mode === "replace" ? 1 : undefined,
+                      replaceTo: mode === "replace" ? replaceTo : undefined,
+                      text: PROPOSAL,
+                    }),
+                    baseVersion: 0,
+                    status: staging,
+                    sourceSurface: "mcp",
+                    sourceSessionId: null,
+                    createdAt: DATE,
+                    updatedAt: DATE,
+                  },
+                ]
+              : [];
+          proposalReads++;
+          return success({ rows });
+        }
+        if (sql.includes('left join "prose_staging"')) {
+          expect(params).toEqual([STAGING, SCENE, PROJECT]);
+          recoveryReads++;
+          if (recoveryReadGate) await recoveryReadGate.promise;
+          if (recoveryReadFailures-- > 0) return failure("read failed");
+          bodyReads++;
+          return success({
+            rows: [[staging, body.content, "[]", body.version]],
+          });
+        }
+        if (sql.includes('from "foreshadows"')) {
+          return success({
+            rows:
+              foreshadowVersion === null
+                ? []
+                : [["foreshadow-1", foreshadowVersion]],
+          });
+        }
+        if (sql.includes('from "tree_nodes"') && params[0] === SCENE) {
+          if (sql.startsWith('select "version" from')) {
+            // 競合の帯の「保持」は場面の ID だけで版を読む。
+            expect(params).toEqual(
+              params.length === 1 ? [SCENE] : [SCENE, PROJECT],
+            );
+            return success({ rows: [[body.version]] });
+          }
+          if (
+            sql.startsWith(
+              'select "content", "unplaced_beats_doc", "project_id", "version"',
+            )
+          ) {
+            bodyReads++;
+            return success({
+              rows: [
+                {
+                  content: body.content,
+                  unplacedBeatsDoc: "[]",
+                  projectId: PROJECT,
+                  version: body.version,
+                },
+              ],
+            });
+          }
+          if (
+            sql.startsWith(
+              'select "version", "content", "unplaced_beats_doc", "source_uri", "updated_at"',
+            )
+          ) {
+            return success({
+              rows: [
+                {
+                  version: body.version,
+                  content: body.content,
+                  unplacedBeatsDoc: "[]",
+                  sourceUri: null,
+                  updatedAt: body.updatedAt,
+                },
+              ],
+            });
+          }
+        }
+        return success({ rows: [] });
+      }
+      if (cmd === "foreshadow_load_anchors_for_scene") duringSidecarRead?.();
+      if (
+        cmd === "foreshadow_load_anchors_for_scene" &&
+        foreshadowVersion !== null
+      ) {
+        return success([
+          {
+            from: 1,
+            to: 2,
+            markName: "foreshadowPayoff",
+            attrs: {
+              foreshadowId: "foreshadow-1",
+              baseVersion: foreshadowVersion,
+            },
+          },
+        ]);
+      }
+      if (cmd === "list_annotations_for_scene")
+        return success({ annotations: [] });
+      if (
+        [
+          "editor_sticky_list",
+          "foreshadow_load_anchors_for_scene",
+          "lint_ignore_list_scene",
+          "lint_text",
+        ].includes(cmd)
+      )
+        return success([]);
+      return success(null);
+    },
+  });
+}
+
+function Workspace() {
+  const id = useTabStore((state) => state.activeTabId);
+  return (
+    <>
+      {id && (
+        <EditorPane
+          nodeId={id}
+          contentType="scene"
+          groupIndex={0}
+          onFocus={() => {}}
+        />
+      )}
+    </>
+  );
+}
+
+const applyButton = () =>
+  screen.queryByRole<HTMLButtonElement>("button", { name: /^反映/ });
+const editorBody = () => document.querySelector(".tiptap.ProseMirror");
+const diff = () =>
+  editorBody()?.querySelector(".diff-add")?.textContent ?? null;
+const bodyHasProposal = () => body.content.includes(PROPOSAL);
+
+async function openScene(
+  expectedBase: string,
+  expectDiff: boolean,
+  beforeProposal?: () => void,
+) {
+  const readsBefore = proposalReads;
+  // 一覧の応答は、対象の本文が編集可能になってから返す。
+  proposalGate = deferred();
+  act(() => useTabStore.getState().openPinned(SCENE));
+  await waitFor(() => {
+    expect(editorBody()?.textContent ?? "").toContain(expectedBase);
+    expect(editorBody()?.getAttribute("contenteditable")).toBe("true");
+  });
+  if (beforeProposal) act(beforeProposal);
+  await act(async () => proposalGate.release());
+  await waitFor(() => {
+    expect(proposalReads).toBeGreaterThan(readsBefore);
+    expect(diff()).toBe(expectDiff ? PROPOSAL : null);
+    expect(Boolean(applyButton())).toBe(expectDiff);
+  });
+}
+
+async function start() {
+  const view = render(<Workspace />);
+  await openScene(ORIGINAL, true);
+  expect(staging).toBe("proposed");
+  expect(bodyHasProposal()).toBe(false);
+  expect(saves).toHaveLength(0);
+  return view;
+}
+
+async function apply() {
+  const button = applyButton();
+  expect(button).toBeInstanceOf(HTMLButtonElement);
+  await act(async () => {
+    fireEvent.click(button!);
+  });
+}
+
+beforeEach(() => {
+  harness.autoSaveDelay = 50;
+  harness.toasts.length = 0;
+  harness.toastError.mockClear();
+  harness.toastDismiss.mockClear();
+  body = { content: paragraph(ORIGINAL), version: 0, updatedAt: DATE };
+  replaceTo = 3;
+  savedBeats = "[]";
+  staging = "proposed";
+  mode = "insert";
+  acceptFault = saveFault = "none";
+  acceptGate = deferred();
+  proposalGate = deferred();
+  acceptRequests = [];
+  atomicPayloads = [];
+  recoveryReadFailures = recoveryReads = 0;
+  recoveryReadGate = null;
+  foreshadowVersion = null;
+  savedForeshadows = [];
+  duringSidecarRead = undefined;
+  bodyReads = 0;
+  discards = 0;
+  saves = [];
+  proposalReads = 0;
+  deferralMarker = null;
+  deferralSaveFails = false;
+  deferralGate = null;
+  installBridge();
+  publishCurrentProjectId(PROJECT);
+  setCurrentWorkspaceIdentity({ path: "/manual-apply.gdx", openRevision: 1 });
+  useProjectStore.setState({
+    currentProjectId: PROJECT,
+    projects: [
+      {
+        id: PROJECT,
+        title: "試験の作品",
+        genre: null,
+        pov: null,
+        tense: null,
+        language: "ja",
+        styleGuide: null,
+        aiInstructions: null,
+        outline: null,
+        targetReaders: null,
+        phaseResolutionMode: "auto",
+        aiPolicy: JSON.stringify(DEFAULT_AI_POLICY),
+        createdAt: DATE,
+        updatedAt: DATE,
+      },
+    ],
+  });
+  useTreeStore.setState({
+    nodes: [scene],
+    scenes: [scene],
+    activeSceneId: SCENE,
+    projectId: PROJECT,
+    nodePreviews: {},
+    charCounts: {},
+  });
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+
+function resetRenderer() {
+  discardAllAutoSaves();
+  useInlineAiStore.getState().reset();
+  useProseStagingStore.getState().clear();
+  useTabStore.setState(useTabStore.getInitialState());
+  useEditorSessionStore.getState().resetForProject();
+  useSceneContentStore.getState().resetForProject();
+  useUnplacedBeatsStore.getState().resetForProject();
+  useExternalWriteStore.getState().clear();
+  _resetRetainedEditorRecoveryDraftsForTests();
+  _resetDocumentSaveCoordinatorForTests();
+  // 終了処理を通す試験の後は、保存の受付を開け直す。
+  _resetQuiescenceLeasesForTests();
+  resetPendingGuardThrottle();
+}
+
+afterEach(async () => {
+  await act(async () => {
+    cleanup();
+    discardAllAutoSaves();
+    acceptGate.release();
+    proposalGate.release();
+    await awaitAllPendingSceneWrites().catch(() => {});
+  });
+  resetRenderer();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("本文提案を『あとで』にする", () => {
+  const later = () => screen.getByRole("button", { name: "あとで" });
+  const enqueue = (stagingId: string, text = PROPOSAL) =>
+    useProseStagingStore.getState().enqueue({
+      stagingId,
+      sceneId: SCENE,
+      text,
+      mode: "insert",
+    });
+
+  it("保存完了まで差分を保持し、本文を戻してからは新着だけを出す", async () => {
+    await start();
+    const readsBefore = proposalReads;
+    act(() => enqueue("already-queued"));
+    const gate = deferred();
+    deferralGate = gate;
+    try {
+      await act(async () => fireEvent.click(later()));
+      expect(diff()).toBe(PROPOSAL);
+      expect(deferralMarker).toBeNull();
+    } finally {
+      await act(async () => gate.release());
+    }
+    expect(deferralMarker).toBe("1");
+    expect(staging).toBe("proposed");
+    expect(discards).toBe(0);
+    expect(diff()).toBeNull();
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+    expect(proposalReads).toBe(readsBefore);
+    expect(harness.toasts).toContain(i18next.t("inlineAi.deferDone"));
+
+    await act(async () => enqueue(STAGING));
+    expect(diff()).toBeNull();
+    expect(useProseStagingStore.getState().pending).toBeNull();
+    await act(async () => enqueue("new-proposal", "新着の提案。"));
+    expect(diff()).toBe("新着の提案。");
+  });
+
+  it("印があっても場面を開き直すと同じ提案を表示する", async () => {
+    const view = await start();
+    await act(async () => fireEvent.click(later()));
+    expect(diff()).toBeNull();
+    view.unmount();
+    render(<Workspace />);
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+  });
+
+  it("印の保存に失敗したら差分を残して知らせる", async () => {
+    await start();
+    deferralSaveFails = true;
+    await act(async () => fireEvent.click(later()));
+    expect(deferralMarker).toBeNull();
+    expect(discards).toBe(0);
+    expect(diff()).toBe(PROPOSAL);
+    expect(later()).toBeEnabled();
+    expect(harness.toasts).toContain(i18next.t("inlineAi.deferFailed"));
+  });
+});
+
+describe("作者の本文提案の反映", () => {
+  it("差分中は履歴に残さない挿入も拒み、破棄で元の本文に戻る", async () => {
+    mode = "replace";
+    await start();
+    const ed = useEditorStore.getState().editor!;
+    const preview = ed.state.doc;
+    act(() => {
+      ed.view.dispatch(
+        ed.state.tr.insertText("別の追記", 2).setMeta("addToHistory", false),
+      );
+    });
+    expect(ed.state.doc.eq(preview)).toBe(true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^破棄/ }));
+    });
+    expect(ed.state.doc.textContent).toBe(ORIGINAL);
+    expect(staging).toBe("discarded");
+    expect(saves).toHaveLength(0);
+  });
+
+  it("ビート生成が全部終わってから差分を出し、差分中は生成を止めて知らせる", async () => {
+    render(<Workspace />);
+    let endFirst!: () => void;
+    let endSecond!: () => void;
+    await openScene(ORIGINAL, false, () => {
+      const ed = useEditorStore.getState().editor!;
+      ed.commands.insertContentAt(ed.state.doc.content.size, {
+        type: "sceneBeat",
+        attrs: { id: "beat-1", beatType: "free" },
+        content: [{ type: "text", text: "ビート" }],
+      });
+      expect(ensureGeneratedBlock(ed, "beat-1")).not.toBeNull();
+      endFirst = beginBeatStream(ed);
+      endSecond = beginBeatStream(ed);
+    });
+    expect(useProseStagingStore.getState().pending?.stagingId).toBe(STAGING);
+    await act(async () => {
+      endFirst();
+      endFirst();
+    });
+    expect(diff()).toBeNull();
+    await act(async () => endSecond());
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+
+    const ed = useEditorStore.getState().editor!;
+    const preview = ed.state.doc;
+    expect(ensureGeneratedBlock(ed, "beat-1")).toBeNull();
+    expect(harness.toasts).toContain(i18next.t("inlineAi.pendingBlocked"));
+    expect(
+      appendBeatChunk(ed, "beat-1", "生成の続き", {
+        model: "test",
+        traceId: "beat",
+      }),
+    ).toBe(false);
+    expect(ed.state.doc.eq(preview)).toBe(true);
+  });
+
+  it("本文の保存が失敗しても差分を残し、もう一度反映できる", async () => {
+    await start();
+    saveFault = "fail";
+    await apply();
+    await waitFor(() => expect(saves[0]?.result).toBe("failed"));
+    expect(staging).toBe("proposed");
+    expect(diff()).toBe(PROPOSAL);
+    expect(body.content).toBe(paragraph(ORIGINAL));
+    await waitFor(() =>
+      expect(harness.toasts).toContain(
+        "反映できませんでした。本文は変わっていません。",
+      ),
+    );
+    saveFault = "none";
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(bodyHasProposal()).toBe(true);
+  });
+
+  it("反映の応答待ちに連打しても呼び出しは 1 回", async () => {
+    await start();
+    acceptFault = "hold";
+    await apply();
+    await waitFor(() => expect(acceptRequests).toHaveLength(1));
+    const button = applyButton()!;
+    const discard = screen.getByRole<HTMLButtonElement>("button", {
+      name: /^破棄/,
+    });
+    expect(button.disabled).toBe(true);
+    expect(discard.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(button);
+      fireEvent.click(discard);
+      fireEvent.keyDown(window, { key: "Tab" });
+      fireEvent.keyDown(window, { key: "Escape" });
+    });
+    expect(acceptRequests).toHaveLength(1);
+    await act(toggleLinearModeAfterSave);
+    expect(useTabStore.getState().isLinearMode).toBe(false);
+    expect(discards).toBe(0);
+    expect(diff()).toBe(PROPOSAL);
+    await act(async () => acceptGate.release());
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(bodyHasProposal()).toBe(true);
+  });
+
+  it("本文・帰属・再生の手順と提案を一度で保存し、そのまま入力して保存できる", async () => {
+    await start();
+    const ed = useEditorStore.getState().editor!;
+    const before = ed.state.doc;
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(staging).toBe("accepted");
+    expect(atomicPayloads).toHaveLength(1);
+    const [payload] = atomicPayloads;
+    expect(payload.baseVersion).toBe(0);
+    expect(payload.authorshipSpans).toEqual(
+      expect.arrayContaining([expect.objectContaining({ source: "ai" })]),
+    );
+    const replayed = payload.timelapseSteps?.reduce<ProseMirrorNode>(
+      (doc, step) => Step.fromJSON(ed.schema, step).apply(doc).doc!,
+      ed.schema.nodeFromJSON(JSON.parse(paragraph(ORIGINAL))),
+    );
+    expect(replayed?.toJSON()).toEqual(JSON.parse(body.content));
+    expect(ed.state.doc.toJSON()).toEqual(JSON.parse(body.content));
+    expect(ed.state.doc.textContent).toBe(before.textContent);
+    await act(async () => {
+      ed.commands.insertContent("手入力");
+    });
+    await waitFor(() => expect(body.content).toContain("手入力"));
+    expect(saves.map((save) => save.baseVersion)).toEqual([0, 1]);
+    expect(atomicPayloads).toHaveLength(1);
+  });
+
+  it("置換の反映は差分だけを適用し、取り消すと元の範囲が戻る", async () => {
+    mode = "replace";
+    await start();
+    const ed = useEditorStore.getState().editor!;
+    const selection = ed.state.doc.content.size - 1;
+    act(() => {
+      ed.commands.setTextSelection(selection);
+    });
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(ed.state.doc.textContent).toBe(PROPOSAL + ORIGINAL.slice(2));
+    expect(ed.state.selection.from).toBe(selection - 2);
+    act(() => {
+      expect(ed.commands.undo()).toBe(true);
+    });
+    expect(ed.state.doc.textContent).toBe(ORIGINAL);
+    await waitFor(() =>
+      expect(saves.map(({ baseVersion }) => baseVersion)).toEqual([0, 1]),
+    );
+  });
+
+  it.each(["append", "insert", "replace"] as const)(
+    "本文の版が変わった場合の %s",
+    async (kind) => {
+      mode = kind;
+      await start();
+      body = { content: paragraph(EXTERNAL), version: 1, updatedAt: DATE };
+      await apply();
+      await waitFor(() =>
+        expect(editorBody()?.textContent).toContain(EXTERNAL),
+      );
+      expect(staging).toBe("proposed");
+      expect(body.content).toBe(paragraph(EXTERNAL));
+      if (kind === "replace") {
+        expect(diff()).toBeNull();
+        expect(harness.toasts).toContain(
+          "本文が更新されたため、提案を閉じました。提案は残っています。",
+        );
+      } else {
+        await waitFor(() => expect(diff()).toBe(PROPOSAL));
+        expect(harness.toasts).toContain(
+          "本文が更新されたため、読み直して提案を出し直しました。",
+        );
+        await apply();
+        await waitFor(() => expect(staging).toBe("accepted"));
+        expect(atomicPayloads.map(({ baseVersion }) => baseVersion)).toEqual([
+          0, 1,
+        ]);
+      }
+    },
+  );
+
+  it.each(["discarded", null] as const)(
+    "確定済みまたは消えた提案を閉じる (%s)",
+    async (status) => {
+      await start();
+      staging = status;
+      await apply();
+      await waitFor(() => expect(diff()).toBeNull());
+      expect(harness.toasts).toContain(
+        i18next.t("inlineAi.proposalAlreadyFinalized"),
+      );
+      expect(body.content).toBe(paragraph(ORIGINAL));
+      expect(editorBody()?.textContent).toBe(ORIGINAL);
+    },
+  );
+
+  it("エディタが差分の表示を拒んだら提案をキューに残す", async () => {
+    render(<Workspace />);
+    await openScene(ORIGINAL, false, () => {
+      useEditorStore.getState().editor!.registerPlugin(
+        new Plugin({
+          filterTransaction: (transaction) =>
+            transaction.getMeta("inlineAiInsert") !== true,
+        }),
+      );
+    });
+    expect(useProseStagingStore.getState().pending?.stagingId).toBe(STAGING);
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+    expect(staging).toBe("proposed");
+  });
+
+  it("未保存の本文を保存できてから差分を表示する", async () => {
+    saveFault = "fail";
+    render(<Workspace />);
+    await openScene(ORIGINAL, false, () => {
+      useEditorStore.getState().editor!.commands.insertContent("未保存");
+    });
+    await waitFor(() => expect(saves[0]?.result).toBe("failed"));
+    expect(diff()).toBeNull();
+    expect(body.content).toBe(paragraph(ORIGINAL));
+    expect(useProseStagingStore.getState().pending?.stagingId).toBe(STAGING);
+    saveFault = "none";
+    act(() => useEditorStore.getState().editor!.commands.insertContent("追加"));
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    expect(body.content).toContain("未保存");
+    expect(body.content).toContain("追加");
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    expect(body.content).toContain("未保存");
+    expect(body.content).toContain("追加");
+    expect(bodyHasProposal()).toBe(true);
+  });
+
+  it("保存待ちに本文が変わった置換は、提案を残して表示を見送る", async () => {
+    mode = "replace";
+    render(<Workspace />);
+    let blocker: Promise<void> | undefined;
+    try {
+      await openScene(ORIGINAL, false, () => {
+        blocker = serializeSceneWrite(SCENE, () => acceptGate.promise);
+        useEditorStore.getState().editor!.commands.insertContent("保存待ち");
+      });
+      expect(useProseStagingStore.getState().pending?.stagingId).toBe(STAGING);
+      act(() =>
+        useEditorStore.getState().editor!.commands.insertContent("追加"),
+      );
+    } finally {
+      await act(async () => {
+        acceptGate.release();
+        await blocker;
+      });
+    }
+    await waitFor(() =>
+      expect(useProseStagingStore.getState().pending).toBeNull(),
+    );
+    await waitFor(() => expect(body.content).toContain("追加"));
+    expect(diff()).toBeNull();
+    expect(staging).toBe("proposed");
+    expect(atomicPayloads).toHaveLength(0);
+  });
+
+  it("送信待ちに伏線の印の版が変わったら、本文を読み直して差分を出し直す", async () => {
+    foreshadowVersion = 1;
+    await start();
+    const ed = useEditorStore.getState().editor!;
+    let rolledBack: string | undefined;
+    ed.on("transaction", ({ transaction }) => {
+      if (transaction.getMeta("inlineAiRollback"))
+        rolledBack = transaction.doc.textContent;
+    });
+    const readsBefore = bodyReads;
+    const blocker = serializeSceneWrite(SCENE, () => acceptGate.promise);
+    try {
+      await apply();
+      expect(applyButton()?.disabled).toBe(true);
+      foreshadowVersion = 2;
+      act(() => {
+        const tr = ed.state.tr.setMeta("foreshadowVersionRefresh", true);
+        tr.before.descendants((node, pos) => {
+          for (const mark of node.marks) {
+            if (mark.type !== ed.schema.marks.foreshadowPayoff) continue;
+            tr.addMark(
+              pos,
+              pos + node.nodeSize,
+              mark.type.create({
+                ...mark.attrs,
+                baseVersion: foreshadowVersion,
+              }),
+            );
+          }
+        });
+        expect(tr.docChanged).toBe(true);
+        ed.view.dispatch(tr);
+        expect(ed.state.doc.eq(tr.doc)).toBe(true);
+      });
+    } finally {
+      await act(async () => {
+        acceptGate.release();
+        await blocker;
+      });
+    }
+    await waitFor(() =>
+      expect(harness.toasts).toContain(
+        i18next.t("inlineAi.proposalApplyConflictRetry"),
+      ),
+    );
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    expect(atomicPayloads).toHaveLength(0);
+    expect(bodyReads).toBeGreaterThan(readsBefore);
+    expect(rolledBack).toBe(ORIGINAL);
+    expect(bodyHasProposal()).toBe(false);
+  });
+
+  it("取引の応答が失われても、保存された本文を読み直して一度だけ表示する", async () => {
+    await start();
+    const readsBefore = bodyReads;
+    acceptFault = "lost";
+    recoveryReadFailures = 2;
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    await waitFor(() => expect(editorBody()?.textContent).toContain(PROPOSAL));
+    expect(editorBody()?.textContent?.split(PROPOSAL)).toHaveLength(2);
+    expect(staging).toBe("accepted");
+    expect(atomicPayloads).toHaveLength(1);
+    expect(bodyReads).toBeGreaterThan(readsBefore);
+    expect(recoveryReads).toBe(3);
+    expect(harness.toasts).not.toContain(
+      i18next.t("inlineAi.proposalAlreadyFinalized"),
+    );
+  });
+
+  it.each([
+    ["印なし", null],
+    ["伏線の印あり", 1],
+  ])(
+    "当てた本文が食い違った時は打鍵を残し、競合の帯で自分の編集を保存できる（%s）",
+    async (_, version) => {
+      foreshadowVersion = version;
+      await start();
+      const ed = useEditorStore.getState().editor!;
+      // 保存の後の当て込みでだけ本文を足し、保存した本文と食い違わせる。
+      act(() => {
+        ed.registerPlugin(
+          new Plugin({
+            appendTransaction: (transactions, _old, state) =>
+              transactions.some((tr) => tr.getMeta(STAGED_PROSE_COMMITTED))
+                ? state.tr.insertText("*", 1)
+                : null,
+          }),
+        );
+      });
+      const gate = (recoveryReadGate = deferred());
+      await apply();
+      await waitFor(() => expect(recoveryReads).toBe(1));
+      act(() => {
+        ed.commands.insertContent("窓の打鍵");
+      });
+      await act(async () => {
+        gate.release();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      expect(editorBody()?.textContent).toContain("窓の打鍵");
+      expect(editorBody()?.textContent?.split(PROPOSAL)).toHaveLength(2);
+      expect(body.content.split(PROPOSAL)).toHaveLength(2);
+      expect(staging).toBe("accepted");
+      // 版が古いままなので黙って上書きせず、競合の帯で作者に選ばせる。
+      const banner = () =>
+        document.querySelector('[data-testid="external-edit-conflict"]');
+      await waitFor(() => expect(banner()).not.toBeNull());
+      expect(body.content).not.toContain("窓の打鍵");
+      const keep = Array.from(banner()!.querySelectorAll("button")).find(
+        (button) =>
+          button.textContent?.includes(i18next.t("externalWrite.keepMine")),
+      );
+      await act(async () => {
+        fireEvent.click(keep!);
+      });
+      await waitFor(() => expect(body.content).toContain("窓の打鍵"), {
+        timeout: 10_000,
+      });
+      expect(body.content.split(PROPOSAL)).toHaveLength(2);
+      expect(body.content.includes("foreshadow-1")).toBe(version !== null);
+      expect(banner()).toBeNull();
+    },
+    20_000,
+  );
+
+  it("当てた本文が食い違っても打っていなければ、読み直して帯は出さない", async () => {
+    await start();
+    act(() => {
+      useEditorStore.getState().editor!.registerPlugin(
+        new Plugin({
+          appendTransaction: (transactions, _old, state) =>
+            transactions.some((tr) => tr.getMeta(STAGED_PROSE_COMMITTED))
+              ? state.tr.insertText("*", 1)
+              : null,
+        }),
+      );
+    });
+    await apply();
+    await waitFor(() => {
+      expect(editorBody()?.textContent).toContain(PROPOSAL);
+      expect(editorBody()?.textContent).not.toContain("*");
+    });
+    expect(
+      document.querySelector('[data-testid="external-edit-conflict"]'),
+    ).toBeNull();
+  });
+
+  it("当てた本文が食い違っても、置換で外れた配置済みのビートは未配置に残る", async () => {
+    mode = "replace";
+    replaceTo = 11;
+    render(<Workspace />);
+    // 段落「窓が」、ビート、段落「開いていた。」にする。置換の範囲がビートをまたぐ。
+    await openScene(ORIGINAL, true, () => {
+      useEditorStore.getState().editor!.commands.insertContentAt(3, {
+        type: "sceneBeat",
+        attrs: { id: "beat-1", beatType: "free" },
+        content: [{ type: "text", text: "ビート" }],
+      });
+    });
+    const ed = useEditorStore.getState().editor!;
+    act(() => {
+      ed.registerPlugin(
+        new Plugin({
+          appendTransaction: (transactions, _old, state) =>
+            transactions.some((tr) => tr.getMeta(STAGED_PROSE_COMMITTED))
+              ? state.tr.insertText("*", 1)
+              : null,
+        }),
+      );
+    });
+    const gate = (recoveryReadGate = deferred());
+    await apply();
+    await waitFor(() => expect(recoveryReads).toBe(1));
+    expect(atomicPayloads[0]?.unplacedBeatsDoc).toContain("beat-1");
+    act(() => {
+      ed.commands.insertContent("窓の打鍵");
+    });
+    await act(async () => {
+      gate.release();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    const banner = () =>
+      document.querySelector('[data-testid="external-edit-conflict"]');
+    await waitFor(() => expect(banner()).not.toBeNull());
+    const keep = Array.from(banner()!.querySelectorAll("button")).find(
+      (button) =>
+        button.textContent?.includes(i18next.t("externalWrite.keepMine")),
+    );
+    await act(async () => {
+      fireEvent.click(keep!);
+    });
+    await waitFor(() => expect(body.content).toContain("窓の打鍵"), {
+      timeout: 10_000,
+    });
+    expect(savedBeats).toContain("beat-1");
+    // 置換で消した文のゴミ箱への取り込みを、次の試験に残さない。
+    useTrashBinStore.setState({ activeProjectId: PROJECT, pendingQueue: [] });
+    await flushQuiescenceParticipants();
+    useTrashBinStore.setState({ pendingQueue: [] });
+  }, 20_000);
+
+  it("付随データの取得中に版が進んだら、新しい本文と印を一緒に読み直す", async () => {
+    mode = "replace";
+    await start();
+    body = { content: paragraph(EXTERNAL), version: 1, updatedAt: DATE };
+    const newest = "翌朝、白い鳥が戻ってきた。";
+    duringSidecarRead = () => {
+      duringSidecarRead = undefined;
+      body = { content: paragraph(newest), version: 2, updatedAt: DATE };
+      foreshadowVersion = 2;
+    };
+    await apply();
+    await waitFor(() => expect(editorBody()?.textContent).toBe(newest));
+    const ed = useEditorStore.getState().editor!;
+    expect(
+      ed.state.doc.firstChild?.firstChild?.marks[0]?.attrs.baseVersion,
+    ).toBe(2);
+    expect(staging).toBe("proposed");
+    expect(diff()).toBeNull();
+  });
+
+  it("置換の保存が失敗したらゴミ箱は空で、成功後に削除した断片が1件入る", async () => {
+    useTrashBinStore.setState({ activeProjectId: PROJECT, pendingQueue: [] });
+    const enqueueTrash = vi.spyOn(
+      useTrashBinStore.getState(),
+      "enqueuePending",
+    );
+    mode = "replace";
+    await start();
+    saveFault = "fail";
+    await apply();
+    await waitFor(() => expect(applyButton()?.disabled).toBe(false));
+    await flushQuiescenceParticipants();
+    expect(enqueueTrash).not.toHaveBeenCalled();
+
+    saveFault = "none";
+    await apply();
+    await waitFor(() => expect(diff()).toBeNull());
+    await flushQuiescenceParticipants();
+    expect(enqueueTrash).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ previewText: ORIGINAL.slice(0, 2) }),
+      expect.anything(),
+    );
+    useTrashBinStore.setState({ pendingQueue: [] });
+  });
+
+  it("本文が同じ版でも伏線の版が変わったら差分を出し直す", async () => {
+    foreshadowVersion = 1;
+    await start();
+    foreshadowVersion = 2;
+    await apply();
+    await waitFor(() =>
+      expect(harness.toasts).toContain(
+        "本文が更新されたため、読み直して提案を出し直しました。",
+      ),
+    );
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    expect(body.version).toBe(0);
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    expect(
+      atomicPayloads.map((p) => p.foreshadowBaseVersions["foreshadow-1"]),
+    ).toEqual([1, 2]);
+  });
+
+  it.each(["lost", "lostBeforeCommit"] as const)(
+    "成否不明の間は破棄を止め、再照合して一度だけ反映する (%s)",
+    async (fault) => {
+      await start();
+      acceptFault = fault;
+      recoveryReadFailures = Infinity;
+      await apply();
+      await waitFor(() =>
+        expect(harness.toastError).toHaveBeenCalledWith(UNKNOWN_NOTICE, {
+          id: UNKNOWN_NOTICE_ID,
+          duration: Infinity,
+          dismissible: false,
+        }),
+      );
+      expect(recoveryReads).toBe(3);
+      await waitFor(() => expect(applyButton()?.disabled).toBe(false));
+      expect(diff()).toBe(PROPOSAL);
+      const discard = screen.getByRole<HTMLButtonElement>("button", {
+        name: /^破棄/,
+      });
+      expect(discard.disabled).toBe(true);
+      act(() => {
+        fireEvent.click(discard);
+        fireEvent.keyDown(window, { key: "Escape" });
+        useEditorStore.getState().editor!.commands.insertContent("入力不可");
+      });
+      expect(editorBody()?.textContent).not.toContain("入力不可");
+      expect(diff()).toBe(PROPOSAL);
+      expect(discards).toBe(0);
+      expect(harness.toastDismiss).not.toHaveBeenCalled();
+
+      acceptFault = "none";
+      recoveryReadFailures = 0;
+      if (fault === "lost") await apply();
+      else
+        await act(async () => {
+          fireEvent.keyDown(window, { key: "Tab" });
+        });
+      await waitFor(() => expect(diff()).toBeNull());
+      expect(staging).toBe("accepted");
+      expect(body.version).toBe(1);
+      expect(atomicPayloads).toHaveLength(fault === "lost" ? 1 : 2);
+      expect(editorBody()?.textContent?.split(PROPOSAL)).toHaveLength(2);
+      expect(body.content.split(PROPOSAL)).toHaveLength(2);
+      expect(harness.toastDismiss).toHaveBeenCalledWith(UNKNOWN_NOTICE_ID);
+    },
+  );
+
+  it("成否不明のままアプリを閉じられ、差分前の打鍵は開き直しても残る", async () => {
+    const view = render(<Workspace />);
+    await openScene(ORIGINAL, true, () => {
+      useEditorStore.getState().editor!.commands.insertContent("差分前の打鍵");
+    });
+    acceptFault = "lostBeforeCommit";
+    recoveryReadFailures = Infinity;
+    await apply();
+    await waitFor(() => expect(harness.toasts).toContain(UNKNOWN_NOTICE));
+    expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+    const close = vi.fn();
+    const flush = vi.fn(flushAllAutoSaves);
+    const preventDefault = vi.fn();
+    const controller = createCloseQuiescenceController({
+      hasImmediateVeto: guardInlineAiBeforeLeave,
+      flush,
+      close,
+      onFailure: vi.fn(),
+    });
+    // 画面の切替は止めたまま、終了だけを通す。
+    expect(guardInlineAiPending({ silent: true })).toBe(true);
+    expect(isInlineAiBlockingLeave()).toBe(false);
+    expect(hasUnresolvedEditorChanges()).toBe(false);
+    await act(async () => controller.handleCloseRequest({ preventDefault }));
+    await waitFor(() => expect(close).toHaveBeenCalledOnce());
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(flush).toHaveBeenCalledOnce();
+    expect(saves).toHaveLength(1);
+    expect(body.content).toContain("差分前の打鍵");
+    expect(bodyHasProposal()).toBe(false);
+
+    view.unmount();
+    expect(harness.toastDismiss).toHaveBeenCalledWith(UNKNOWN_NOTICE_ID);
+    // 作品の切り替えで画面を外すと、差分の状態は残らない。
+    expect(useInlineAiStore.getState().status).toBe("idle");
+    expect(bodyHasProposal()).toBe(false);
+    resetRenderer();
+    render(<Workspace />);
+    await openScene("差分前の打鍵", true);
+    expect(staging).toBe("proposed");
+  });
+
+  it("提案の差分の間は 1 画面でも未配置ビートを編集できず、破棄すれば編集できる", async () => {
+    await start();
+    const beat = {
+      id: "beat-1",
+      beatType: "free",
+      pov: null,
+      collapsed: false,
+      content: [],
+    };
+    const add = () =>
+      act(() =>
+        useUnplacedBeatsStore
+          .getState()
+          .addBeat(
+            SCENE,
+            beat as unknown as Parameters<
+              ReturnType<typeof useUnplacedBeatsStore.getState>["addBeat"]
+            >[1],
+          ),
+      );
+    add();
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toHaveLength(0);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^破棄/ }));
+    });
+    await waitFor(() => expect(diff()).toBeNull());
+    add();
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toHaveLength(1);
+  });
+
+  it("差分の間に外で本文が変わった知らせは、破棄した後も残る", async () => {
+    await start();
+    act(() => {
+      body = {
+        ...body,
+        content: paragraph("外で書いた文。"),
+        version: body.version + 1,
+      };
+      notifySameRendererDocumentWrite(treeDocumentKey(SCENE), {
+        domain: "editor",
+        opType: "scene.update",
+      });
+    });
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^破棄/ }));
+    });
+    await waitFor(() => expect(diff()).toBeNull());
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    expect(body.content).toBe(paragraph("外で書いた文。"));
+    expect(saves).toHaveLength(0);
+  });
+
+  it.each(["反映", "破棄"] as const)(
+    "帯で自動保存の予約が残っていても、本文が保存済みなら差分を出して%sできる",
+    async (action) => {
+      // 予約の時間が来る前の状態を保つ。
+      harness.autoSaveDelay = 60_000;
+      render(<Workspace />);
+      proposalGate = deferred();
+      act(() => useTabStore.getState().openPinned(SCENE));
+      await waitFor(() =>
+        expect(editorBody()?.getAttribute("contenteditable")).toBe("true"),
+      );
+      act(() => {
+        useEditorStore.getState().editor!.commands.insertContent("打鍵。");
+      });
+      // 提案の通知の側は、本文を直接保存してから帯を出す。直接の保存は予約を残す。
+      await act(() => saveScene(SCENE));
+      expect(body.content).toContain("打鍵。");
+      act(() => {
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: treeDocumentKey(SCENE),
+          sceneId: SCENE,
+          domain: "prose",
+          opType: "prose.propose",
+          entityId: STAGING,
+        });
+      });
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+      await act(async () => proposalGate.release());
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      if (action === "反映") {
+        await apply();
+        await waitFor(() => expect(staging).toBe("accepted"));
+        expect(body.content).toContain(PROPOSAL);
+      } else {
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: /^破棄/ }));
+        });
+        await waitFor(() => expect(staging).toBe("discarded"));
+        expect(body.content).not.toContain(PROPOSAL);
+      }
+      await waitFor(() => expect(diff()).toBeNull());
+      expect(body.content).toContain("打鍵。");
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    },
+    20_000,
+  );
+
+  it("帯の「保持」は、残した本文を保存するまで未保存の印を立てる", async () => {
+    harness.autoSaveDelay = 60_000;
+    staging = null;
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    // 打っていない画面にも、差分の間に届いた書込みの帯は残る。
+    act(() => {
+      body = { ...body, content: paragraph("外で書いた文。"), version: 1 };
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: treeDocumentKey(SCENE),
+        sceneId: SCENE,
+        domain: "editor",
+        opType: "scene.update",
+        entityId: SCENE,
+      });
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: i18next.t("externalWrite.keepMine"),
+        }),
+      );
+    });
+    expect(
+      useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(SCENE)),
+    ).toBe(true);
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain(ORIGINAL);
+    expect(
+      useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(SCENE)),
+    ).toBe(false);
+  }, 20_000);
+
+  it("帯の「保持」で残した本文は、次の帯があっても取り消されず、保存してから差分が出て反映できる", async () => {
+    // 予約の時間が来る前に、次の帯が届く。
+    harness.autoSaveDelay = 60_000;
+    render(<Workspace />);
+    proposalGate = deferred();
+    act(() => useTabStore.getState().openPinned(SCENE));
+    await waitFor(() =>
+      expect(editorBody()?.getAttribute("contenteditable")).toBe("true"),
+    );
+    const external = paragraph("外で書いた文。");
+    const arrive = (entityId: string) =>
+      act(() => {
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: treeDocumentKey(SCENE),
+          sceneId: SCENE,
+          domain: "editor",
+          opType: "scene.update",
+          entityId,
+        });
+      });
+    const keep = () =>
+      act(async () => {
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: i18next.t("externalWrite.keepMine"),
+          }),
+        );
+      });
+    body = { ...body, content: external, version: body.version + 1 };
+    arrive("write-1");
+    await keep();
+    expect(useExternalWriteStore.getState().conflicts).toHaveLength(0);
+    arrive("write-2");
+    await act(async () => {
+      proposalGate.release();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(diff()).toBeNull();
+    expect(body.content).toBe(external);
+
+    await keep();
+    // 予約の時間が来る。
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain(ORIGINAL);
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    expect(body.content).toContain(ORIGINAL);
+    expect(body.content).toContain(PROPOSAL);
+  }, 20_000);
+});
+
+describe("確定の後の取り消し", () => {
+  const editor = () => useEditorStore.getState().editor!;
+  const stored = () => editor().schema.nodeFromJSON(JSON.parse(body.content));
+  const replay = (from: ProseMirrorNode, steps: unknown[]) =>
+    steps.reduce<ProseMirrorNode>(
+      (doc, step) => Step.fromJSON(editor().schema, step).apply(doc).doc!,
+      from,
+    );
+  const settle = () =>
+    act(async () => {
+      await flushAllAutoSaves();
+      await awaitAllPendingSceneWrites();
+    });
+  const step = async (command: "undo" | "redo") => {
+    act(() => {
+      editor().commands[command]();
+    });
+    await settle();
+  };
+  const type = () => {
+    editor().commands.insertContentAt(
+      editor().state.doc.content.size - 1,
+      "先の打鍵。",
+    );
+  };
+  /** 保存と画面が同じで、期待の本文であること。 */
+  const expectBody = (expected: ProseMirrorNode) => {
+    expect(editor().getJSON()).toEqual(expected.toJSON());
+    expect(stored().toJSON()).toEqual(expected.toJSON());
+  };
+  const watchUpdates = () => {
+    const seen: unknown[] = [];
+    editor().on("update", ({ editor: e }) => seen.push(e.getJSON()));
+    return seen;
+  };
+  const aiMarks = (doc: ProseMirrorNode) => {
+    const found: unknown[] = [];
+    doc.descendants((node) => {
+      for (const mark of node.marks) {
+        if (mark.type.name === "authorship" && mark.attrs.source === "ai") {
+          found.push([node.text, mark.attrs.model, mark.attrs.traceId]);
+        }
+      }
+    });
+    return found;
+  };
+
+  beforeEach(() => {
+    harness.recorded.length = 0;
+  });
+
+  it.each([
+    ["append", null],
+    ["insert", null],
+    ["replace", null],
+    ["replace", 3],
+  ] as const)(
+    "提案の %s は取り消し 1 回で反映の前に戻り、やり直せる（伏線の版 %s）",
+    async (kind, version) => {
+      mode = kind;
+      foreshadowVersion = version;
+      render(<Workspace />);
+      let caret: unknown;
+      await openScene(ORIGINAL, true, () => {
+        type();
+        caret = editor().state.selection.toJSON();
+      });
+      const before = stored();
+      expect(before.textContent).toBe(ORIGINAL + "先の打鍵。");
+      harness.recorded.length = 0;
+      const seen = watchUpdates();
+
+      await apply();
+      await waitFor(() => expect(staging).toBe("accepted"));
+      await waitFor(() => expect(diff()).toBeNull());
+      const after = editor().state.doc;
+      const marks = aiMarks(after);
+      expect(marks).toHaveLength(1);
+      // 差分を戻しただけの本文は、画面の更新にも保存にも出ない。
+      expect(seen).toEqual([after.toJSON()]);
+      await settle();
+      expectBody(after);
+
+      await step("undo");
+      expectBody(before);
+      expect(editor().state.selection.toJSON()).toEqual(caret);
+      // 反映の分は保存と一緒に、取り消しとやり直しは打鍵と同じ経路で記録する。
+      const timeline = () => [
+        ...(atomicPayloads.at(-1)?.timelapseSteps ?? []),
+        ...harness.recorded.flat(),
+      ];
+      expect(replay(before, timeline()).toJSON()).toEqual(before.toJSON());
+      await step("redo");
+      expectBody(after);
+      expect(aiMarks(stored())).toEqual(marks);
+
+      const recorded = timeline();
+      expect(harness.recorded).toHaveLength(2);
+      expect(replay(before, recorded).toJSON()).toEqual(after.toJSON());
+
+      // 反映より前の打鍵の履歴も残る。
+      await step("undo");
+      await step("undo");
+      expect(editor().state.doc.textContent).toBe(ORIGINAL);
+    },
+    20_000,
+  );
+
+  it("反映の保存で伏線の版が進んでも、取り消し 1 回で反映の前の文に戻る", async () => {
+    foreshadowVersion = 3;
+    render(<Workspace />);
+    await openScene(ORIGINAL, true);
+    const versions = () => {
+      const found: unknown[] = [];
+      editor().state.doc.descendants((node) => {
+        for (const mark of node.marks) {
+          if (mark.type.name === "foreshadowPayoff")
+            found.push(mark.attrs.baseVersion);
+        }
+      });
+      return found;
+    };
+    savedForeshadows = [{ id: "foreshadow-1", version: 4 }];
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    await waitFor(() => expect(versions()).toEqual([4]));
+    await settle();
+
+    act(() => {
+      editor().commands.undo();
+    });
+    expect(editor().state.doc.textContent).toBe(ORIGINAL);
+    // 版の取込みは取り消されない。
+    expect(versions()).toEqual([4]);
+    await settle();
+    expect(stored().textContent).toBe(ORIGINAL);
+  }, 20_000);
+
+  it.each([
+    ["continue", false],
+    ["continue", true],
+    ["rewrite", false],
+  ] as const)(
+    "インライン AI の %s は取り消し 1 回で確定の前に戻り、やり直せる（文の途中 %s）",
+    async (id, middle) => {
+      staging = null;
+      render(<Workspace />);
+      await openScene(ORIGINAL, false, type);
+      act(() => {
+        if (id === "rewrite") {
+          editor().commands.setTextSelection({ from: 1, to: 3 });
+        } else if (middle) {
+          editor().commands.setTextSelection(3);
+        }
+      });
+      await settle();
+      const before = editor().state.doc;
+      expectBody(before);
+      // 差分を出すとカーソルは生成した文の末尾へ移る。取り消すと元の位置、
+      // 書き換えは元の選択の末尾に戻る。
+      const caret =
+        id === "rewrite"
+          ? { type: "text", anchor: 3, head: 3 }
+          : editor().state.selection.toJSON();
+      harness.recorded.length = 0;
+      const command = INLINE_AI_COMMANDS.find((item) => item.id === id)!;
+      act(() => {
+        editor().view.dom.dispatchEvent(
+          new CustomEvent("inlineai:slash-command", {
+            detail: { command },
+            bubbles: true,
+          }),
+        );
+      });
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      // 差分の間は、持ち主の画面への打鍵は入らない。
+      const shown = editor().state.doc;
+      act(() => {
+        editor().commands.insertContent("打てない");
+      });
+      expect(editor().state.doc.eq(shown)).toBe(true);
+      const seen = watchUpdates();
+
+      await apply();
+      const after = editor().state.doc;
+      const marks = aiMarks(after);
+      expect(marks).toHaveLength(1);
+      expect(seen).toEqual([after.toJSON()]);
+      await settle();
+      expectBody(after);
+
+      await step("undo");
+      expectBody(before);
+      expect(editor().state.selection.toJSON()).toEqual(caret);
+      expect(replay(before, harness.recorded.flat()).toJSON()).toEqual(
+        before.toJSON(),
+      );
+      await step("redo");
+      expectBody(after);
+      expect(aiMarks(stored())).toEqual(marks);
+      expect(replay(before, harness.recorded.flat()).toJSON()).toEqual(
+        after.toJSON(),
+      );
+      await step("undo");
+      expectBody(before);
+      await step("undo");
+      expect(editor().state.doc.textContent).toBe(ORIGINAL);
+    },
+    20_000,
+  );
+
+  it("置換で外れた配置済みのビートは、取り消すと本文に戻り二重にならない", async () => {
+    mode = "replace";
+    replaceTo = 11;
+    render(<Workspace />);
+    await openScene(ORIGINAL, true, () => {
+      editor().commands.insertContentAt(3, {
+        type: "sceneBeat",
+        attrs: { id: "beat-1", beatType: "free" },
+        content: [{ type: "text", text: "ビート" }],
+      });
+    });
+    const before = stored();
+    await apply();
+    await waitFor(() => expect(staging).toBe("accepted"));
+    await waitFor(() => expect(diff()).toBeNull());
+    await settle();
+    expect(savedBeats).toContain("beat-1");
+    const after = editor().state.doc;
+
+    await step("undo");
+    expectBody(before);
+    expect(savedBeats).not.toContain("beat-1");
+    expect(useUnplacedBeatsStore.getState().getBeats(SCENE)).toEqual([]);
+    await step("redo");
+    expectBody(after);
+    expect(savedBeats).toContain("beat-1");
+    useTrashBinStore.setState({ activeProjectId: PROJECT, pendingQueue: [] });
+    await flushQuiescenceParticipants();
+    useTrashBinStore.setState({ pendingQueue: [] });
+  }, 20_000);
+});

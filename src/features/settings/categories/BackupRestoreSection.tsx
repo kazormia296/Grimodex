@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { RotateCcw } from "lucide-react";
+import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { debugLog, errorDetail } from "@/lib/debugLog";
 import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
@@ -100,13 +101,16 @@ export function BackupRestoreSection() {
       void reloadRendererAfterReleasingGpuSurfaces();
     } catch (err) {
       debugLog.error("backup-restore", "restore failed", errorDetail(err));
+      const title = isPanelWindowsStillOpenError(err)
+        ? t("workspace.restoreBlockedByPanelWindow")
+        : t("settings.data.restoreFail");
       const guidance = isRestoreRefusedInUse(err)
         ? t("workspace.leaseTimeoutHint")
         : null;
       if (guidance) {
-        toast.error(t("settings.data.restoreFail"), { description: guidance });
+        toast.error(title, { description: guidance });
       } else {
-        toast.error(t("settings.data.restoreFail"));
+        toast.error(title);
       }
       setRestoringFile(null);
       setConfirmFile(null);
@@ -116,7 +120,7 @@ export function BackupRestoreSection() {
       if (isTerminalRestoreError(err)) {
         if (guidance) {
           leaveNoticeForReload({
-            title: t("settings.data.restoreFail"),
+            title,
             description: guidance,
           });
         }

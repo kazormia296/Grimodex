@@ -1,8 +1,14 @@
 import { Mark, mergeAttributes } from "@tiptap/core";
+import { foreshadowHistoryVersionsPlugin } from "./foreshadowHistoryVersions.js";
 
 export const ForeshadowSetupMark = Mark.create({
   name: "foreshadowSetup",
   inclusive: false,
+
+  // 設置と回収の両方の版を扱う。印はいつも 2 つ一緒に登録する。
+  addProseMirrorPlugins() {
+    return [foreshadowHistoryVersionsPlugin()];
+  },
 
   addAttributes() {
     return {

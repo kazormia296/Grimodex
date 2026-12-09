@@ -40,19 +40,10 @@ export type EditorDocumentIdentity =
   | { kind: "snippet"; id: string }
   | { kind: "chronicle-event"; id: string };
 
-export type LoadedEditorBinding =
-  | (Extract<EditorDocumentIdentity, { kind: "tree" }> & {
-      loadedVersion: number;
-    })
-  | (Extract<EditorDocumentIdentity, { kind: "codex" }> & {
-      loadedVersion: number;
-    })
-  | (Extract<EditorDocumentIdentity, { kind: "snippet" }> & {
-      loadedVersion: number;
-    })
-  | (Extract<EditorDocumentIdentity, { kind: "chronicle-event" }> & {
-      loadedVersion: number;
-    });
+export type LoadedEditorBinding = EditorDocumentIdentity & {
+  loadedVersion: number;
+  restoredFrom?: string;
+};
 
 export type EditorDocumentContent = string | Record<string, unknown>;
 

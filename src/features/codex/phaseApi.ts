@@ -269,7 +269,7 @@ export async function updatePhase(
         });
       } catch (error) {
         if (String(error).toLowerCase().includes("version conflict")) {
-          throw new PhaseVersionConflictError(id);
+          throw new PhaseVersionConflictError(id, error);
         }
         throw error;
       }
@@ -376,6 +376,7 @@ export type PhaseDetailOverrideExactAfter = {
 export type PatchPhaseAggregateInput = {
   phaseId: string;
   baseVersion: number;
+  preexistingDraft?: boolean;
   label?: string;
   anchorNodeId?: string | null;
   summary?: string | null;
@@ -405,7 +406,7 @@ export async function patchPhaseAggregate(
   if (!projectId) {
     throw new Error(`Codex entry '${current.entryId}' not found`);
   }
-  return runOrdinaryTimelapseMutation(projectId, async () => {
+  const patch = async () => {
     if (Object.prototype.hasOwnProperty.call(input, "content")) {
       const rechecked = await getPhase(input.phaseId);
       if (!rechecked) {
@@ -486,7 +487,12 @@ export async function patchPhaseAggregate(
     }
 
     return { phase, overrides };
-  });
+  };
+  return runOrdinaryTimelapseMutation(
+    projectId,
+    patch,
+    input.preexistingDraft ? { preexistingDraft: true } : undefined,
+  );
 }
 
 /**

@@ -31,8 +31,8 @@ type AgentRunCheckpointQuestion = Omit<
 
 type AgentRunCheckpointInjection = Omit<
   Extract<AgentRunCheckpointCut, { kind: "injection" }>,
-  "kind"
->;
+  "kind" | "generation"
+> & { awaiting?: number };
 
 export interface AgentRunCheckpointBatch {
   tools: Map<string, { name: string; cutDigest?: string } | undefined>;
@@ -228,6 +228,11 @@ export function buildAgentRunCutCheckpoint(
 ) {
   if (cut.kind === "injection") {
     const previous = checkpoint.injection;
+    if (
+      previous?.awaiting !== undefined &&
+      cut.generation !== previous.awaiting
+    )
+      return "injection_generation_mismatch" as const;
     const items = new Map(
       previous?.items.map((item) => [canonicalJson(item), item]),
     );
@@ -235,6 +240,7 @@ export function buildAgentRunCutCheckpoint(
     const unrecorded = cut.unrecorded || (previous?.unrecorded ?? false);
     if (
       previous &&
+      previous.awaiting === undefined &&
       items.size === previous.items.length &&
       unrecorded === previous.unrecorded
     )

@@ -1168,6 +1168,7 @@
       "fusionCostWarning": "パネル数 + judge ぶん課金されます（既定構成で 1 回あたり約 4〜5 倍）。",
       "toolProtocolDesc": "Agent のツール呼び出し形式。auto は model 名に hermes を含む場合のみ Hermes 形式（本文 <tool_call>）として解釈。Qwen 等は hermes を明示選択。",
       "toolProtocolAuto": "auto（推奨）",
+      "connectionSettingsConflict": "ほかの画面で接続設定が変わったため、保存しませんでした。内容を確かめて、もう一度操作してください。",
       "modelInfoAutoUpdate": "モデル情報の自動更新",
       "modelInfoAutoUpdateDesc": "新しいモデルの文脈長や機能の情報を、配布版では raw.githubusercontent.com（GitHub）から、起動のしばらく後と、起動中は 24 時間ごとに取得します（失敗したときは、同じ周期の中で最大 3 回まで試みます。開発用の起動では取得しません）。取得するのは公開のモデル情報だけで、原稿・設定・API キーは送りません。オフにすると、取得した情報を削除し、アプリに同梱の情報だけを使います。",
       "modelInfoAutoUpdateSaveFailed": "モデル情報の自動更新の設定を保存できませんでした: {{message}}",
@@ -3562,6 +3563,7 @@
       "setupsEmpty": "Setup なし",
       "editButton": "編集",
       "jumpPayoff": "Payoff へ移動",
+      "payoffMarkMissing": "本文に印がありません（印を付け直すと戻ります）",
       "adoptSetup": "採用",
       "proposeSetups": "Setup を提案",
       "tabChapter": "章別監査",
@@ -4367,6 +4369,10 @@
   "inlineAi": {
     "accept": "反映",
     "reject": "破棄",
+    "defer": "あとで",
+    "deferTitle": "この提案を残して閉じます（場面を開き直すとまた表示されます）",
+    "deferDone": "提案を残しました。場面を開き直すと表示されます",
+    "deferFailed": "「あとで」を保存できませんでした。差分はそのままです",
     "generateFailed": "生成に失敗しました",
     "entryBodyHidden": "基本設定が「AI から除外」（hidden）の項目の本文は AI に送れません。AI に直させたいときは、項目の設定で「AI から除外」を一時的に外してください。",
     "entryVisibilityUnavailable": "項目の AI 露出設定を確認できないため、本文を送れません。項目一覧の読み込みが終わっていない可能性があります。少し待つか、プロジェクトを開き直してください。",
@@ -4379,8 +4385,15 @@
       "composition": "文字変換が続いているため、AIの差分を開始できませんでした",
       "save": "左右の画面の保存が終わらなかったため、AIの差分を開始できませんでした"
     },
+    "proposalApplyFailed": "反映できませんでした。本文は変わっていません。",
+    "proposalApplyUnknown": "反映できたかを確かめられません。「反映」を押すと、もう一度確かめます。",
+    "proposalApplyConflictRetry": "本文が更新されたため、読み直して提案を出し直しました。",
+    "proposalApplyConflictReplace": "本文が更新されたため、提案を閉じました。提案は残っています。",
     "proposalAlreadyFinalized": "このAI提案は別の経路で処理済みだったため、古いプレビューを閉じました",
     "pendingBlocked": "未確定のAI生成があります。Tab で反映 / Esc で破棄してから操作できます",
+    "beatGeneratingBlocked": "ビートを生成している間は、インライン AI を始められません。生成が終わってから操作してください",
+    "driftStopped": "本文が途中で変わったため、AI の差分の反映を止めました。生成した文は本文にそのまま残っています",
+    "driftStoppedReplace": "本文が途中で変わったため、AI の差分の反映を止めました。元の文と生成した文が両方残っているので、確かめて整えてください。",
     "peerLocked": "AI の差分を表示している間は、こちらでは編集できません",
     "unplacedBeatsLocked": "AI の差分を表示している間は、左右どちらでも未配置ビートを編集できません",
     "additionalPrompt": "追加の指示（省略可）",
@@ -4907,12 +4920,16 @@
     "retry": "保存を再試行",
     "export": "復旧用ファイルを書き出す",
     "discard": "破棄して終了",
-    "exportFailed": "復旧用ファイルを書き出せませんでした"
+    "exportFailed": "復旧用ファイルを書き出せませんでした",
+    "switchExportDiscard": "書き出してから破棄して切り替える"
   },
   "sceneLoad": {
     "failed": "本文の読み込みに失敗しました（この本文の保存は停止中）: {{reason}}",
     "failedNotice": "本文を読み込めませんでした。保存されている内容を守るため、この画面では本文の表示と編集、題名の変更を止めています。",
-    "previousSaveRunning": "前の保存がまだ終わっていません"
+    "previousSaveRunning": "前の保存がまだ終わっていません",
+    "retainedDraft": "保存できていない本文があります。どちらを表示するか選んでください。",
+    "restoreDraft": "保存できていない本文に戻す",
+    "openSavedBody": "保存済みの本文を開く"
   },
   "debugLog": {
     "logCopied": "ログをコピーしました",
@@ -4951,6 +4968,8 @@
   "workspace": {
     "invalidPath": "ワークスペース \"{{path}}\" は存在しないか無効です。一覧から削除しました。",
     "openInProgress": "ワークスペースを開いています。完了までお待ちください",
+    "switchBlockedByPanelWindow": "別の窓を閉じられなかったため、切り替えませんでした。別の窓の作業を終えて閉じてから、もう一度切り替えてください。",
+    "restoreBlockedByPanelWindow": "別の窓を閉じられなかったため、復元しませんでした。別の窓の作業を終えて閉じてから、もう一度復元してください。",
     "leaseTimeoutHint": "別のアプリがこのワークスペースを使用中のため、処理を始められませんでした。Grimodex の MCP を使う client（Claude Desktop など）を終了してから、開き直してください。",
     "trustTitle": "このワークスペースを信頼しますか？",
     "trustMessage": "このワークスペースはあなたが作成したものではありません。悪意のあるコードを実行するコンテンツが含まれている可能性があります。",

@@ -137,9 +137,23 @@ export type RelatedScenesBeginGraph =
       readonly reason: RelatedScenesGraphUnavailableReason;
     };
 
+export const RELATED_RULE_SCENE_LIMITS = {
+  count: 2,
+  sceneId: 200,
+  sceneTitle: 512,
+  synopsis: 2048,
+} as const;
+
+export interface RelatedRuleScene {
+  readonly sceneId: string;
+  readonly sceneTitle: string;
+  readonly synopsis: string;
+}
+
 export interface RelatedScenesBeginResponse {
   readonly status: "raw-ready";
   readonly denseHits: readonly RelatedScenesRawHit[];
+  readonly ruleScenes: readonly RelatedRuleScene[];
   readonly snapshot: RelatedScenesSnapshot;
   /** Relative Native durations only. Never subtract from a renderer clock. */
   readonly timing?: {

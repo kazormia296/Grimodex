@@ -104,6 +104,7 @@ function fixture(action: ApprovalLedgerAction = "reuse_result"): FoldInput {
     },
     ledger: [ledgerRow("last", "response-2"), ledgerRow("prior", "response-1")],
     actions: [{ toolCallId: "last", action }],
+    fixedExecutedHistoryIds: new Set(),
     judgement: { kind: "continue" },
     fixedTexts,
     maxBytes: 40_000,
@@ -162,9 +163,51 @@ describe("最後の応答の突き合わせ", () => {
   it.each(["execute", "reissue_card"] as const)(
     "%s を未完了のままにする",
     (action) => {
-      expect(fold(fixture(action)).turns[1].results).toEqual([]);
+      const input = fixture(action);
+      input.checkpoint.conversation[1].results = [];
+      const result = foldBatchResume(input);
+      expect(result.kind).toBe("ok");
+      if (result.kind !== "ok") throw new Error(result.reason);
+      expect(result.batch.phase).toBe("batch");
+      expect(result.batch.turns[1].results).toEqual([]);
+      expect(result.hasReissueCard).toBe(action === "reissue_card");
     },
   );
+
+  it("全て履歴なら reissue_card の action があっても再発行を知らせない", () => {
+    const input = fixture("reissue_card");
+    input.checkpoint.phase = "awaiting_response";
+    const result = foldBatchResume(input);
+    expect(result.kind).toBe("ok");
+    if (result.kind !== "ok") throw new Error(result.reason);
+    expect(result.hasReissueCard).toBe(false);
+    expect(result.batch.turns[1].results).toEqual([projected(savedResult)]);
+  });
+
+  it("指定された履歴の失敗を最後の応答と同じ固定の「実行済み」にする", () => {
+    const input = fixture("fixed_executed");
+    const [prior] = input.checkpoint.conversation;
+    prior.results[0].isError = true;
+    input.ledger = input.ledger.map((row) => ({
+      ...row,
+      name: "update_foreshadow",
+      capabilityState: "consumed",
+      executionState: "committed",
+    }));
+    input.fixedExecutedHistoryIds = new Set(["prior"]);
+    const batch = fold(input);
+    expect(batch.turns.map(({ results }) => results)).toEqual(
+      ["prior", "last"].map((toolUseId) => [
+        {
+          toolUseId,
+          content: fixedTexts.fixed_executed,
+          isError: false,
+          summary: fixedTexts.fixed_executed,
+          tokensUsed: 0,
+        },
+      ]),
+    );
+  });
 
   it.each(["stop_and_show", "unknown"] as const)(
     "%s が1件混じると回全体を止める",
@@ -468,7 +511,7 @@ it("renderer の done に再利用結果と固定結果だけを載せる", asyn
       .reverse()
       .map((id) => ({
         ...ledgerRow(id, "response-2"),
-        name: "update_foreshadow",
+        name: id === "execute" ? "get_scene" : "update_foreshadow",
       })),
   ];
 
