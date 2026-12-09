@@ -6,7 +6,7 @@ use grimodex_core::chronicle_time::{
     validate_canonical_chronicle_date_range, validate_chronicle_date_range, ChronicleDateRange,
     ChronicleTimestamp,
 };
-use grimodex_core::summary_document::summary_plain;
+use grimodex_core::summary_document::{summary_plain, summary_plain_opt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -420,7 +420,7 @@ fn map_codex_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodexEntrySumm
         type_slug: row.get(3)?,
         name: row.get(4)?,
         aliases: row.get(5)?,
-        summary: row.get(6)?,
+        summary: summary_plain_opt(row.get::<_, Option<String>>(6)?.as_deref()),
         tags_cache: row.get(7)?,
         context_mode: row.get(8)?,
         created_at: row.get(9)?,
@@ -480,7 +480,7 @@ pub fn get_codex_entry_full(
                         type_slug: row.get(3)?,
                         name: row.get(4)?,
                         aliases: row.get(5)?,
-                        summary: row.get(6)?,
+                        summary: summary_plain_opt(row.get::<_, Option<String>>(6)?.as_deref()),
                         tags_cache: row.get(7)?,
                         context_mode: row.get(8)?,
                         created_at: row.get(9)?,
@@ -544,7 +544,7 @@ pub fn get_codex_entry_full(
             Ok(CodexPhase {
                 id: row.get(0)?,
                 label: row.get(1)?,
-                summary_override: row.get(2)?,
+                summary_override: summary_plain_opt(row.get::<_, Option<String>>(2)?.as_deref()),
                 content_override: row.get(3)?,
                 context_mode_override: row.get(4)?,
                 anchor_node_id: row.get(5)?,
@@ -774,6 +774,14 @@ pub fn search_fts(
     }
 
     if scope == "all" || scope == "codex" {
+        let map_codex_hit = |row: &rusqlite::Row<'_>| {
+            Ok(SearchResult {
+                source_type: "codex".to_string(),
+                id: row.get(0)?,
+                title: row.get(1)?,
+                excerpt: summary_plain(&row.get::<_, String>(2)?),
+            })
+        };
         if use_like {
             let mut stmt = conn.prepare(&format!(
                 "SELECT e.id, e.name, COALESCE(e.summary, '')
@@ -782,14 +790,7 @@ pub fn search_fts(
                    AND (e.name LIKE ?2 OR e.aliases LIKE ?2 OR grimodex_summary_plain(e.summary) LIKE ?2 OR e.content LIKE ?2)
                  LIMIT ?3"
             ))?;
-            let rows = stmt.query_map(params![project_id, like_pattern, lim], |row| {
-                Ok(SearchResult {
-                    source_type: "codex".to_string(),
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    excerpt: summary_plain(&row.get::<_, String>(2)?),
-                })
-            })?;
+            let rows = stmt.query_map(params![project_id, like_pattern, lim], map_codex_hit)?;
             for r in rows {
                 results.push(r.context("search codex (like)")?);
             }
@@ -801,14 +802,7 @@ pub fn search_fts(
                  WHERE codex_fts MATCH ?1 AND e.project_id = ?2 AND {CODEX_VISIBLE_WITHOUT_SCENE}
                  ORDER BY rank LIMIT ?3"
             ))?;
-            let rows = stmt.query_map(params![match_expr, project_id, lim], |row| {
-                Ok(SearchResult {
-                    source_type: "codex".to_string(),
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    excerpt: row.get(2)?,
-                })
-            })?;
+            let rows = stmt.query_map(params![match_expr, project_id, lim], map_codex_hit)?;
             for r in rows {
                 results.push(r.context("search codex")?);
             }
@@ -1372,7 +1366,7 @@ pub fn search_codex_by_tags(
             id: row.get(0)?,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            summary: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            summary: summary_plain(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
         })
     })?;
 
@@ -1496,7 +1490,7 @@ pub fn find_related_entries(
             id: row.get(0)?,
             name: row.get(1)?,
             entry_type: row.get(2)?,
-            summary: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            summary: summary_plain(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
         })
     })?;
 
@@ -3407,9 +3401,11 @@ pub fn chronicle_event_relation(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use grimodex_core::summary_document::summary_doc_from_plain;
     use rusqlite::Connection;
 
     mod phase_detail_hidden;
+    mod summary_documents;
 
     fn marked_summary() -> String {
         serde_json::json!({
@@ -5640,7 +5636,7 @@ pub(crate) mod tests {
         .unwrap();
         conn.execute(
             "UPDATE codex_entries SET summary = ?1, context_mode = 'hidden' WHERE id = 'e-hidden'",
-            params![HIDDEN_SUMMARY],
+            params![summary_doc_from_plain(HIDDEN_SUMMARY)],
         )
         .unwrap();
         conn.execute(

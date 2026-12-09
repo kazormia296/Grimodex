@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
+use grimodex_core::summary_document::summary_plain;
 use rusqlite::{params, Connection, Row};
 use serde_json::{json, Value};
 use unicode_normalization::UnicodeNormalization;
@@ -186,7 +187,14 @@ fn codex_rows(
     )?;
     let rows = statement.query_map(
         params![project_id, targets, ordinary, CODEX_FETCH_LIMIT],
-        |row| search_row(row, "codex"),
+        |row| {
+            Ok(json!({
+                "sourceType": "codex",
+                "id": row.get::<_, String>(0)?,
+                "title": row.get::<_, String>(1)?,
+                "excerpt": summary_plain(&row.get::<_, String>(2)?),
+            }))
+        },
     )?;
     rows.collect()
 }
