@@ -119,6 +119,63 @@ fn v53_upgrade_rolls_back_partial_creation_and_can_retry() -> anyhow::Result<()>
 }
 
 #[test]
+fn v53_upgrade_rolls_back_when_a_write_clock_trigger_fails() -> anyhow::Result<()> {
+    fn clock_triggers(conn: &Connection) -> anyhow::Result<Vec<String>> {
+        let mut query = conn.prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'trigger'
+               AND name LIKE 'grimodex_clock_%' ORDER BY name",
+        )?;
+        let names = query
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(names)
+    }
+
+    let db = fresh_db()?;
+    rewind_to_v53(&db)?;
+    let triggers_before = db.with_conn(clock_triggers)?;
+    db.with_conn_mut(|conn| {
+        // 表と索引ができた後、新しい表の trigger を張る途中で失敗させる。
+        conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::CreateTrigger {
+                trigger_name,
+                table_name,
+            } if table_name == FINDINGS && trigger_name.ends_with("_au") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))?;
+        Ok(())
+    })?;
+
+    let error = db
+        .migrate()
+        .expect_err("連番の trigger の作成時に失敗させる");
+    assert_eq!(
+        error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(|err| err.sqlite_error_code()),
+        Some(ErrorCode::AuthorizationForStatementDenied)
+    );
+    db.with_conn_mut(|conn| {
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+        assert!(conn.is_autocommit());
+        assert_eq!(version_and_total_changes(conn)?.0, 53);
+        let schema = inspect_connection(conn)?;
+        assert!(!schema.tables.contains_key(FINDINGS));
+        assert!(!schema.tables.contains_key(CHANGES));
+        assert!(!schema.indexes.contains_key(INDEX));
+        assert_eq!(clock_triggers(conn)?, triggers_before);
+        Ok(())
+    })?;
+    db.migrate()?;
+    assert_eq!(db.with_conn(version_and_total_changes)?.0, 54);
+    assert_eq!(
+        db.with_conn(clock_triggers)?.len(),
+        triggers_before.len() + 6
+    );
+    Ok(())
+}
+
+#[test]
 fn v54_marker_requires_both_tables_and_exact_index() -> anyhow::Result<()> {
     for ddl in [
         format!("DROP TABLE {CHANGES}"),
