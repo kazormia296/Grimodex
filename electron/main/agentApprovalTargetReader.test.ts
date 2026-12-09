@@ -20,6 +20,8 @@ import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js"
 import type { CoreReadDbClient } from "../shared/mastraRead/ports.js";
 import { checkReadSql } from "../shared/mastraRead/sql.js";
 import { MAIN_READ_TABLE_SET } from "../shared/mastraRead/tables.js";
+import { summaryDocFromPlain } from "../shared/summaryDocument.js";
+import { buildAgentApprovalFieldsCard } from "./agentApprovalCard.js";
 
 const databases: DatabaseSync[] = [];
 afterEach(() => {
@@ -1014,6 +1016,25 @@ describe("createAgentApprovalTargetReader", () => {
       },
     });
     expect(statements).toHaveLength(2);
+  });
+
+  it("compares the Codex card's stored summary as plain text", async () => {
+    const { sqlite, readDb } = makeDb();
+    const summary = "テストの概要";
+    sqlite
+      .prepare("UPDATE codex_entries SET summary = ? WHERE id = 'entry-1'")
+      .run(summaryDocFromPlain(summary));
+    const readTarget = createAgentApprovalTargetReader({ readDb });
+    const tool = "update_codex_entry";
+    const input = { id: "entry-1", summary };
+    const observed = await readTarget(requestFor("p1", tool, input));
+    expect(observed?.cardFacts?.codexBefore?.summary).toBe(summary);
+    expect(
+      buildAgentApprovalFieldsCard(tool, input, observed!.cardFacts!),
+    ).toMatchObject({
+      kind: "card",
+      card: { fields: [] },
+    });
   });
 
   it("reads the foreshadow card's before values and version in one checked SELECT", async () => {
