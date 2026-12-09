@@ -2,7 +2,7 @@ import { attachWrittenVersion } from "@/features/codex/writtenVersion";
 import { db } from "@/db/client";
 import { snippets } from "@/db/schema";
 import { eq, and, sql, desc } from "drizzle-orm";
-import { invoke } from "@/lib/tauri";
+import { invoke, IpcInvokeError } from "@/lib/tauri";
 import { SnippetVersionConflictError } from "./occ";
 import { chatPersistenceDeletionGuard } from "@/lib/chatPersistenceDeletionGuard";
 import {
@@ -197,8 +197,19 @@ export async function updateSnippet(
         },
       });
     } catch (error) {
-      if (String(error).toLowerCase().includes("version conflict")) {
-        throw new SnippetVersionConflictError(id);
+      const message = String(error);
+      if (message.toLowerCase().includes("version conflict")) {
+        const prefix = `Snippet '${id}' version conflict: expected ${baseVersion} but database has `;
+        const actualVersion = message.slice(prefix.length);
+        throw new SnippetVersionConflictError(
+          id,
+          error instanceof IpcInvokeError &&
+            error.code === "UNKNOWN" &&
+            Number.isInteger(baseVersion) &&
+            message.startsWith(prefix) &&
+            /^-?\d+$/.test(actualVersion) &&
+            Number(actualVersion) !== baseVersion,
+        );
       }
       throw error;
     }

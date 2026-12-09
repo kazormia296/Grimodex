@@ -6,6 +6,7 @@
 import {
   announcePersistedBinding,
   _resetRetainedEditorRecoveryDraftsForTests,
+  saveScene,
 } from "./editorSaveRegistry";
 import { createEditorInstanceId } from "./document/documentKey";
 import { keepMineInStandaloneEditor } from "./standaloneKeepMine";
@@ -16,12 +17,16 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from "@testing-library/react";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { EditorPane } from "./EditorPane";
+import { TabBar } from "./TabBar";
+import { useTabStore } from "./tabStore";
+import i18next from "@/lib/i18n";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { useSceneContentStore } from "./sceneContentStore";
@@ -31,7 +36,7 @@ import type { Snippet } from "@/features/snippets/api";
 import { snippets } from "@/db/schema";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { __resetAnnouncerForTest } from "@/lib/a11y/announcer";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import { useTreeStore } from "@/features/tree/treeStore";
@@ -53,6 +58,7 @@ const h = Object.assign(paneMockState, {
   readGate: null as Promise<void> | null,
   attempts: 0,
   journals: new Map<string, { before: Row; after: Row }>(),
+  writeError: null as string | null,
 });
 
 function html(text: string) {
@@ -129,8 +135,12 @@ function installBridge() {
         ) {
           return { ok: false, error: "disk is full" };
         }
+        if (h.writeError) return { ok: false, error: h.writeError };
         if (Number(payload.baseVersion) !== Number(row.version)) {
-          throw new Error("version conflict");
+          return {
+            ok: false,
+            error: `Snippet '${payload.snippetId}' version conflict: expected ${payload.baseVersion} but database has ${row.version}`,
+          };
         }
         h.row = { ...row, ...payload, version: Number(row.version) + 1 };
         const written = Number(h.row.version);
@@ -194,6 +204,7 @@ function seed() {
   h.readGate = null;
   h.attempts = 0;
   h.journals.clear();
+  h.writeError = null;
   useSnippetStore.setState({
     entries: [row as unknown as Snippet],
     selectedSnippet: row as unknown as Snippet,
@@ -205,7 +216,7 @@ function seed() {
   useEditorSessionStore.getState().resetForProject();
   useGlobalHistoryStore.getState().clear();
   useSceneContentStore.getState().resetForProject();
-  useExternalWriteStore.setState({ conflicts: [] });
+  useExternalWriteStore.getState().clear();
   useProjectStore.setState({ currentProjectId: PROJECT_ID });
   useTreeStore.setState({ projectId: PROJECT_ID });
   installBridge();
@@ -250,7 +261,6 @@ async function type(editor: TiptapEditor, value: string) {
 }
 
 async function saveCentral(id: string) {
-  const { saveScene } = await import("./editorSaveRegistry");
   await act(async () => saveScene(id));
 }
 
@@ -290,19 +300,19 @@ async function openDetail() {
   return detail;
 }
 
-describe("版通知の受け手: 断片", { timeout: 35_000 }, () => {
-  const saveTitle = async (view: ReturnType<typeof render>, value: string) => {
-    const title = view.container.querySelector(
-      '[data-testid="snippet-detail-title"]',
-    ) as HTMLInputElement;
-    await act(async () => {
-      fireEvent.focus(title);
-      fireEvent.change(title, { target: { value } });
-      fireEvent.blur(title);
-    });
-    await waitFor(() => expect(h.row!.title).toBe(value), { timeout: 8_000 });
-  };
+async function saveTitle(view: ReturnType<typeof render>, value: string) {
+  const title = view.container.querySelector(
+    '[data-testid="snippet-detail-title"]',
+  ) as HTMLInputElement;
+  await act(async () => {
+    fireEvent.focus(title);
+    fireEvent.change(title, { target: { value } });
+    fireEvent.blur(title);
+  });
+  await waitFor(() => expect(h.row!.title).toBe(value), { timeout: 8_000 });
+}
 
+describe("版通知の受け手: 断片", { timeout: 35_000 }, () => {
   it("A3 外の本文は、中央が未編集でも題保存後に中央が保存すると残る", async () => {
     const detail = await openDetail();
     const { editor } = openCentral();
@@ -365,6 +375,162 @@ describe("版通知の受け手: 断片", { timeout: 35_000 }, () => {
   });
 });
 
+describe("断片の中央保存が版違いで拒まれたとき", { timeout: 15_000 }, () => {
+  const banner = "external-edit-conflict";
+  const rejectSave = (message: string) =>
+    act(async () => {
+      await expect(saveScene(SNIPPET_ID)).rejects.toThrow(message);
+    });
+
+  beforeEach(async () => {
+    h.Ribbon = (
+      await vi.importActual<typeof import("./EditorPaneRibbon")>(
+        "./EditorPaneRibbon",
+      )
+    ).EditorPaneRibbon;
+  });
+  afterEach(() => {
+    h.Ribbon = null;
+    useTabStore.setState(useTabStore.getInitialState());
+  });
+
+  it.each(["keep", "reload"] as const)(
+    "競合の帯から %s を選べる",
+    async (choice) => {
+      seed();
+      const { pane, editor } = openCentral();
+      await waitEditor(editor, "start.");
+      await type(editor()!, "下書き");
+      h.row = { ...h.row!, content: html("外の本文"), version: 1 };
+      await rejectSave("not persisted");
+      expect(pane.getByTestId(banner)).toBeTruthy();
+      expect(useExternalWriteStore.getState().conflicts).toMatchObject([
+        {
+          documentKey: { kind: "snippet", id: SNIPPET_ID },
+          domain: "snippet",
+          opType: "snippet.update",
+          entityId: SNIPPET_ID,
+        },
+      ]);
+      expect(editor()!.getText()).toBe("start.下書き");
+      expect(savedText()).toBe("外の本文");
+      expect(h.attempts).toBe(1);
+      await rejectSave("editor has an unresolved conflict");
+      expect(h.attempts).toBe(1);
+
+      if (choice === "keep") {
+        useTabStore.getState().openSnippetTab(SNIPPET_ID);
+        const tabs = render(<TabBar />);
+        const tab = () =>
+          tabs.container.querySelector<HTMLElement>(
+            `[data-editor-tab-id="${SNIPPET_ID}"]`,
+          );
+        const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          fireEvent.click(within(tab()!).getByTitle(i18next.t("common.close")));
+          await act(async () => {
+            fireEvent.click(
+              tabs.getByRole("button", {
+                name: i18next.t("editor.tab.saveAndClose"),
+              }),
+            );
+          });
+          expect(logged).toHaveBeenCalledWith(
+            expect.objectContaining({
+              message: "editor has an unresolved conflict",
+            }),
+          );
+          expect(tab()).not.toBeNull();
+          expect(h.attempts).toBe(1);
+        } finally {
+          logged.mockRestore();
+        }
+      }
+
+      await act(async () =>
+        fireEvent.click(pane.getByTestId(`external-edit-${choice}`)),
+      );
+      await waitFor(() => expect(pane.queryByTestId(banner)).toBeNull());
+      if (choice === "keep") {
+        await saveCentral(SNIPPET_ID);
+        expect(h.attempts).toBe(2);
+        expect(savedText()).toBe("start.下書き");
+        expect(h.row!.version).toBe(2);
+      } else {
+        await waitEditor(editor, "外の本文");
+        expect(h.attempts).toBe(1);
+        expect(savedText()).toBe("外の本文");
+      }
+    },
+  );
+
+  it.each([
+    "IPC_BACKEND_UNAVAILABLE: connection failed",
+    "LICENSE_DENIED: version conflict is unavailable",
+    "WORKSPACE_QUARANTINED: mutations blocked",
+    "version conflict",
+    "Snippet 'other' version conflict: expected 0 but database has 1",
+    `Snippet '${SNIPPET_ID}' version conflict: expected 0 but database has 0`,
+    `Snippet '${SNIPPET_ID}' version conflict: expected 0 but database has 1.5`,
+  ])("%s では帯を出さない", async (error) => {
+    seed();
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.");
+    await type(editor()!, "下書き");
+    h.writeError = error;
+    await rejectSave("not persisted");
+    expect(h.attempts).toBe(1);
+    expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(pane.queryByTestId(banner)).toBeNull();
+    expect(editor()!.getText()).toBe("start.下書き");
+    expect(savedText()).toBe("start.");
+  });
+
+  it("題の取り消しの返事待ちは帯を出さず、返事の後に打ち直さず保存できる", async () => {
+    const detail = await openDetail();
+    const { pane, editor } = openCentral();
+    await waitEditor(editor, "start.");
+    await saveTitle(detail, "取り消す題");
+    let reply!: () => void;
+    // IPC が取り消しを確定した後、中央へ版を知らせるための読みだけを待たせる。
+    h.gatedReads = 0;
+    h.readGate = new Promise<void>((resolve) => {
+      reply = resolve;
+    });
+    const history = useGlobalHistoryStore.getState();
+    let undo!: Promise<void>;
+    act(() => {
+      undo = history.undo();
+    });
+    try {
+      await waitFor(() => expect(h.gatedReads).toBe(1));
+      expect(h.row).toMatchObject({ title: "same snippet", version: 2 });
+      expect(useGlobalHistoryStore.getState().isReplaying).toBe(true);
+      h.readGate = null;
+      await type(editor()!, "返事待ちの下書き");
+      await act(async () => {
+        await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+      });
+      expect(h.attempts).toBe(2);
+      expect(pane.queryByTestId(banner)).toBeNull();
+      expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+      expect(savedText()).toBe("start.");
+    } finally {
+      h.readGate = null;
+      await act(async () => {
+        reply();
+        await undo;
+      });
+    }
+    expect(useGlobalHistoryStore.getState().isReplaying).toBe(false);
+    await act(async () => flushAllAutoSaves());
+    expect(h.attempts).toBe(3);
+    expect(h.row!.version).toBe(3);
+    expect(savedText()).toBe("start.返事待ちの下書き");
+    expect(pane.queryByTestId(banner)).toBeNull();
+  });
+});
+
 describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
   const key = { kind: "snippet", id: SNIPPET_ID } as const;
   const external = (patch: Row) => {
@@ -402,7 +568,7 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     await keepCentral();
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect(savedText()).toBe("外の本文");
-    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
 
     await type(editor(), "手元の追記");
     await trySave();
@@ -411,7 +577,7 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     expect(banners()).toBe(1);
 
     await keepCentral();
-    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
     await trySave();
     await waitFor(() => expect(savedText()).toContain("手元の追記"), {
       timeout: 8_000,
@@ -423,7 +589,7 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     external({ title: "外の題" });
     await conflict();
     await keepCentral();
-    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
     await type(editor(), "追記");
     await trySave();
     await waitFor(() => expect(savedText()).toContain("追記"), {
@@ -437,7 +603,7 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     external({ content: html("外の本文") });
     await conflict();
     await keepCentral();
-    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
     external({ content: html("start.") });
     await act(async () => {
       announcePersistedBinding(
