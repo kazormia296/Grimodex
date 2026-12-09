@@ -5130,6 +5130,14 @@ export async function decideCodexStructureProposal(args: {
         } else {
           const relation = proposal as CodexRelationReviewProposal;
           const rematched = relationApplicability ?? relation;
+          if (
+            rematched.existingRelationRef !== undefined &&
+            rematched.applicability !== "already-satisfied"
+          ) {
+            throw new Error(
+              `Cannot approve already-satisfied Relation ${args.proposalId}`,
+            );
+          }
           if (rematched.applicability === "already-satisfied") {
             if (!rematched.revisionId) {
               throw new Error(
@@ -5774,7 +5782,8 @@ export async function resolveCodexStructureBinding(args: {
 /**
  * 規則で結んだ提案の結び先を、別の既存の項目へ選び直す（この提案だけ）。作者の版を足すので、規則は
  * 変えない（次の解析では規則の結び先に戻る）。Native は結び先の違う版を受け付け、規則の印は
- * 外れる。結び先が変わると関係の「すでに満たされている」判定も変わるので、画面で組み直す。
+ * 外れる。結び先が変わると関係の「すでに満たされている」判定も変わるので、画面で組み直し、
+ * Native が改版した関係は新しい版を取り込む。
  */
 export async function rebindCodexStructureProposal(args: {
   readonly proposalId: string;
@@ -5836,10 +5845,69 @@ export async function rebindCodexStructureProposal(args: {
           : proposal,
       ),
     });
+    // Native が版を足すのは、自動の「適用不要」だった関係だけ。
+    await adoptRevisedRelations(
+      scope,
+      new Set(
+        before.relationProposals
+          .filter((row) => row.applicability === "already-satisfied")
+          .map((row) => row.proposalId),
+      ),
+    );
     const after = useCodexStructureExtractionStore.getState().projection;
     if (after && reviewEditScopeMatches(after, scope)) {
       await persistNewlySatisfiedRelationDecisions(before, after);
     }
+  });
+}
+
+/**
+ * 結び先の選び直しで Native が足した関係の新しい版を、その行だけ取り込む。対象は渡した行だけで、画面の
+ * 全体は差し替えない（読んでいる間の別の判断や、共有された古い読み取りで巻き戻さない）。読めなくても
+ * 投げない（結び先の保存は済んでいる。古い版への判断は Native が断り、その時に読み直す）。
+ */
+async function adoptRevisedRelations(
+  scope: ReviewEditScope,
+  candidates: ReadonlySet<string>,
+): Promise<void> {
+  if (candidates.size === 0) return;
+  const projection = useCodexStructureExtractionStore.getState().projection;
+  if (!reviewEditScopeMatches(projection, scope) || !projection) return;
+  const seen = new Map(
+    projection.relationProposals.map((row) => [row.proposalId, row.revisionId]),
+  );
+  let refreshed: CodexStructureExtractionReviewProjection;
+  try {
+    refreshed = await getCodexStructureExtractionReview(
+      scope.runId,
+      {
+        projectId: scope.projectId,
+        workspacePath: scope.workspacePath ?? undefined,
+        openRevision: scope.openRevision ?? undefined,
+        folderId: scope.folderId ?? undefined,
+      },
+      { forceNative: true },
+    );
+  } catch {
+    return;
+  }
+  const current = useCodexStructureExtractionStore.getState().projection;
+  if (!reviewEditScopeMatches(current, scope) || !current) return;
+  const next = new Map(
+    refreshed.relationProposals.map((row) => [row.proposalId, row]),
+  );
+  useCodexStructureExtractionStore.getState().setProjection({
+    ...current,
+    relationProposals: current.relationProposals.map((row) => {
+      const revised = next.get(row.proposalId);
+      // 読んでいる間に手元で版が進んだ行は、そのまま残す。
+      return revised &&
+        candidates.has(row.proposalId) &&
+        revised.revisionId !== row.revisionId &&
+        seen.get(row.proposalId) === row.revisionId
+        ? revised
+        : row;
+    }),
   });
 }
 
