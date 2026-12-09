@@ -36,7 +36,17 @@ import {
 } from "@/features/editor/editorLayout";
 import { useTabStore } from "@/features/editor/tabStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
-import { announcePersistedBinding } from "@/features/editor/editorSaveRegistry";
+import {
+  announcePersistedBinding,
+  clearRetainedEditorRecoveryDraft,
+  retainedDraftFor,
+  draftScope,
+} from "@/features/editor/editorSaveRegistry";
+import {
+  hasRetiringSave,
+  resolveRetiringEditorSave,
+} from "@/hooks/useAutoSave";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
 import { blankIfEmptyDoc } from "./document/blankIfEmptyDoc";
 import { clearStaleBodyMark } from "./staleBodyMarks";
 import {
@@ -218,6 +228,7 @@ export function useEditorPaneDocumentLoad({
 
     let cancelled = false;
     const abandoned = new AbortController();
+    const retryLoad = () => setSaveFinishedNonce((n) => n + 1);
     setIsSceneContentLoading(true);
     setFailure(null);
     const loadWorkspacePath = activeWorkspacePath;
@@ -369,8 +380,10 @@ export function useEditorPaneDocumentLoad({
           target.nodeType === "scene" &&
           target.storage === "database"
         ) {
-          const previous = previousSceneSave(target, abandoned.signal, () =>
-            setSaveFinishedNonce((n) => n + 1),
+          const previous = previousSceneSave(
+            target,
+            abandoned.signal,
+            retryLoad,
           );
           if (previous) {
             await previous;
@@ -421,6 +434,21 @@ export function useEditorPaneDocumentLoad({
           if (isLoadStale()) return;
           sceneBodyBaselineRef.current = loaded.sceneBodyBaseline ?? null;
           attemptedKey = documentKeyFromBinding(loaded.binding);
+          const nextDocumentKey = attemptedKey;
+          const committedProjectId = loaded.projectId ?? loadProjectId;
+          const scope = draftScope(committedProjectId);
+          const draft =
+            externalReloadRequested || isFileBacked
+              ? undefined
+              : retainedDraftFor(nextDocumentKey, scope);
+          const previous =
+            draft &&
+            previousSceneSave(nextDocumentKey, abandoned.signal, retryLoad);
+          if (previous) {
+            await previous;
+            if (!isLoadStale()) retryLoad();
+            return;
+          }
           let loadedBinding = loaded.binding;
           if (loaded.title !== undefined) {
             setChronicleEventTitle(loaded.title);
@@ -512,18 +540,45 @@ export function useEditorPaneDocumentLoad({
           // editable hook re-enable input while isApplyingExternalUpdate still
           // suppresses dirty/autosave, making those keystrokes losable.
           if (isLoadStale()) return;
+          const version = loadedBinding.loadedVersion;
+          if (draft) {
+            const { chooseDraft, restoreDraftBody } =
+              await import("./retainedEditorDraft");
+            if (isLoadStale()) return;
+            const restore = await chooseDraft(abandoned.signal, (choice) =>
+              setFailure({ nodeId, hideBody: true, choice }),
+            );
+            if (isLoadStale()) return;
+            if (
+              hasRetiringSave(nextDocumentKey) ||
+              retainedDraftFor(nextDocumentKey, scope) !== draft
+            ) {
+              return retryLoad();
+            }
+            if (restore) {
+              loadedBinding = mutationGate.runProgrammatic(() =>
+                restoreDraftBody(editor!, loadedBinding, draft),
+              );
+            } else {
+              resolveRetiringEditorSave(
+                nextDocumentKey,
+                draft.instanceId,
+                true,
+              );
+              useExternalWriteStore.getState().shiftConflict(nextDocumentKey);
+            }
+            setFailure(null);
+          }
           setLoadedPhaseId(
             loadedBinding.kind === "codex" ? loadedBinding.phaseId : null,
           );
           mutationGate.commitLoad(loadedBinding);
           splitLineage.load(loadedBinding.kind);
-          const committedProjectId = loaded.projectId ?? loadProjectId;
           loadedTimelapseDescriptorRef.current =
             createLoadedTimelapseDescriptor(committedProjectId, loadedBinding);
           if (isCodexMode && phaseIdOverride === undefined) {
             loadedCodexTabOverrideRef.current = overridePhaseId ?? null;
           }
-          const nextDocumentKey = documentKeyFromBinding(loadedBinding);
           if (loadedBinding.kind === "codex") {
             recordLoadedPhaseBodySource(
               nextDocumentKey,
@@ -541,7 +596,27 @@ export function useEditorPaneDocumentLoad({
           // 表示用の count 系は EditorStatsFooter が isLoading の false 遷移で
           // 再計算・tree 同期する。ここでは auto-draft 判定用の空判定だけ行う。
           const count = getDocText(editor!.state.doc).length;
-          setIsDirtyRef.current(false);
+          setIsDirtyRef.current(!!loadedBinding.restoredFrom);
+          if (loadedBinding.restoredFrom) {
+            useEditorSessionStore
+              .getState()
+              .setDocumentDirty(
+                nextDocumentKey,
+                true,
+                editorInstanceIdRef.current,
+              );
+            // 継承した本文の出所（項目本体や祖先の段階）の更新は、この文書自身の
+            // 版に出ない。復元した稿を黙って段階の本文にしないよう、帯で選ばせる。
+            const inheritedBody =
+              loadedBinding.kind === "codex" &&
+              loaded.codexContentSourcePhaseId !== undefined &&
+              loaded.codexContentSourcePhaseId !== loadedBinding.phaseId;
+            if (loadedBinding.loadedVersion !== version || inheritedBody)
+              notifySameRendererDocumentWrite(nextDocumentKey, {
+                domain: nextDocumentKey.kind,
+                opType: `${nextDocumentKey.kind}.update`,
+              });
+          }
           wasEmptyRef.current = count === 0;
           onStagedProseLoaded = prepared?.onLoaded;
         } finally {
@@ -666,6 +741,10 @@ export function useEditorPaneDocumentLoad({
         }
         if (externalReloadRequested && loadedDocumentKeyRef.current) {
           const reloadedDocumentKey = loadedDocumentKeyRef.current;
+          clearRetainedEditorRecoveryDraft(
+            reloadedDocumentKey,
+            editorInstanceIdRef.current,
+          );
           useEditorSessionStore
             .getState()
             .setDocumentDirty(

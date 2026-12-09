@@ -4917,7 +4917,10 @@
   "sceneLoad": {
     "failed": "本文の読み込みに失敗しました（この本文の保存は停止中）: {{reason}}",
     "failedNotice": "本文を読み込めませんでした。保存されている内容を守るため、この画面では本文の表示と編集、題名の変更を止めています。",
-    "previousSaveRunning": "前の保存がまだ終わっていません"
+    "previousSaveRunning": "前の保存がまだ終わっていません",
+    "retainedDraft": "保存できていない本文があります。どちらを表示するか選んでください。",
+    "restoreDraft": "保存できていない本文に戻す",
+    "openSavedBody": "保存済みの本文を開く"
   },
   "debugLog": {
     "logCopied": "ログをコピーしました",

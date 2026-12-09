@@ -4929,7 +4929,10 @@
   "sceneLoad": {
     "failed": "Failed to load content (saving paused for this document): {{reason}}",
     "failedNotice": "This content couldn’t be loaded. To protect what is saved, viewing and editing the text and renaming are turned off on this screen.",
-    "previousSaveRunning": "The previous save has not finished yet"
+    "previousSaveRunning": "The previous save has not finished yet",
+    "retainedDraft": "You have unsaved text. Choose which version to open.",
+    "restoreDraft": "Restore unsaved text",
+    "openSavedBody": "Open saved text"
   },
   "debugLog": {
     "logCopied": "Logs copied",
