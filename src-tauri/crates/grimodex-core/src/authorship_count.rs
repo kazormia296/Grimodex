@@ -79,12 +79,15 @@ pub fn count_doc(doc: &Value) -> AuthorshipCounts {
     counts
 }
 
+pub(crate) fn parse_doc(text: &str) -> Option<Value> {
+    let doc: Value = serde_json::from_str(text).ok()?;
+    (doc.get("type").and_then(Value::as_str) == Some("doc")).then_some(doc)
+}
+
 /// Count JSON docs by mark and all other input as unmarked plain text.
 pub fn count_json_or_plain(text: &str) -> AuthorshipCounts {
-    if let Ok(doc) = serde_json::from_str::<Value>(text) {
-        if doc.get("type").and_then(Value::as_str) == Some("doc") {
-            return count_doc(&doc);
-        }
+    if let Some(doc) = parse_doc(text) {
+        return count_doc(&doc);
     }
     AuthorshipCounts {
         unmarked: utf16_len(text),
