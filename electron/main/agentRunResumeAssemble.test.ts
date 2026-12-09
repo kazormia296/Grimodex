@@ -185,6 +185,21 @@ it.each([
     },
   },
   {
+    label: "最後の応答の isError が boolean 以外なら固定結果にせず止める",
+    reason: "malformed",
+    reads: [0, 0],
+    setup: ({ input }) => {
+      input.ledger[0] = {
+        ...ledgerRow("call", "update_foreshadow"),
+        capabilityState: "consumed",
+        executionState: "committed",
+      };
+      Object.assign(input.checkpoint.conversation[0].results[0], {
+        isError: "false",
+      });
+    },
+  },
+  {
     label: "現在値が検証不能",
     reason: "unverifiable",
     reads: [1, 0],
@@ -327,6 +342,7 @@ it("露出と basis が空なら現在値を読まず、承認待ちの道具を
 
   expect(await assembleBatchResume(deps, input)).toMatchObject({
     kind: "ok",
+    hasReissueCard: true,
     strippedToolCallIds: [],
     batch: {
       phase: "batch",
@@ -337,6 +353,99 @@ it("露出と basis が空なら現在値を読まず、承認待ちの道具を
   expect(deps.readInteractionStates).toHaveBeenCalledTimes(1);
   expect(interactionState).toHaveBeenCalledExactlyOnceWith("call");
 });
+
+it.each([false, true])(
+  "最後の応答に未完了の読み取りがあれば batch を返す（書き換えあり: %s）",
+  async (withWrite) => {
+    const { deps, input } = fixture();
+    const [last] = input.checkpoint.conversation;
+    last.results = [];
+    if (withWrite) {
+      last.toolUseIds.push("write");
+      input.ledger.push(ledgerRow("write", "update_foreshadow"));
+    }
+
+    const assembled = await assembleBatchResume(deps, input);
+    expect(assembled.kind).toBe("ok");
+    if (assembled.kind !== "ok") throw new Error(assembled.reason);
+    expect(assembled.hasReissueCard).toBe(false);
+    expect(assembled.batch.phase).toBe("batch");
+    expect(assembled.batch.turns[0].toolUses.map(({ id }) => id)).toEqual(
+      withWrite ? ["call", "write"] : ["call"],
+    );
+    expect(assembled.batch.turns[0].results).toEqual(
+      withWrite
+        ? [
+            {
+              toolUseId: "write",
+              content: "Error: 未実行",
+              isError: true,
+              summary: "未実行",
+              tokensUsed: 0,
+            },
+          ]
+        : [],
+    );
+  },
+);
+
+it.each([
+  ["none", "committed", true, "update_foreshadow", "fixed"],
+  ["approved", "committed", true, "update_foreshadow", "fixed"],
+  ["none", "committed", false, "update_foreshadow", "saved"],
+  ["approved", "committed", false, "update_foreshadow", "saved"],
+  ["none", "pending", true, "update_foreshadow", "saved"],
+  ["none", "pending", false, "update_foreshadow", "stop_and_show"],
+  ["approved", "pending", false, "update_foreshadow", "stop_and_show"],
+  ["none", "committed", true, "propose_scene_body", "stop_and_show"],
+  ["none", "committed", undefined, "update_foreshadow", "malformed"],
+] as const)(
+  "履歴の %s／%s／isError=%s／%s は %s",
+  async (interaction, executionState, isError, name, expected) => {
+    const { deps, input, interactionState } = fixture();
+    const result = { ...saved("earlier-call"), isError: isError === true };
+    input.checkpoint.conversation[0].results = [];
+    input.checkpoint.conversation.unshift({
+      executionId: "earlier",
+      text: "前の応答",
+      thinkingBlocks: [],
+      toolUseIds: [result.toolUseId],
+      results: isError === undefined ? [] : [result],
+    });
+    input.ledger.push({
+      ...ledgerRow(result.toolUseId, name, "earlier"),
+      capabilityState:
+        executionState === "committed" ? "consumed" : "awaiting_approval",
+      executionState,
+    });
+    interactionState.mockImplementation((id) =>
+      id === result.toolUseId ? interaction : "none",
+    );
+
+    const assembled = await assembleBatchResume(deps, input);
+    if (expected === "stop_and_show" || expected === "malformed") {
+      expect(assembled).toEqual({
+        kind: "stop",
+        reason: expected,
+        markHidden: false,
+      });
+      return;
+    }
+    expect(assembled.kind).toBe("ok");
+    if (assembled.kind !== "ok") throw new Error(assembled.reason);
+    expect(assembled.batch.turns[0].results).toEqual([
+      expected === "saved"
+        ? result
+        : {
+            toolUseId: result.toolUseId,
+            content: "実行済み",
+            isError: false,
+            summary: "実行済み",
+            tokensUsed: 0,
+          },
+    ]);
+  },
+);
 
 function deepFreeze(value: unknown): void {
   if (value !== null && typeof value === "object") {

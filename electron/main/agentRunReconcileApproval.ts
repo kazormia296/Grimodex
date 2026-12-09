@@ -15,7 +15,8 @@ export type ApprovalLedgerInput = Pick<
     | "none"
     | Exclude<AgentRunInteractionStatus, "resolved">
     | ApprovalResolution;
-  readonly hasCheckpointResult: boolean;
+  readonly savedResult: "none" | "success" | "error";
+  readonly isProposal: boolean;
 };
 
 export type ApprovalLedgerAction =
@@ -35,17 +36,21 @@ function reconcileEntry({
   interactionState,
   capabilityState,
   executionState,
-  hasCheckpointResult,
+  savedResult,
+  isProposal,
 }: ApprovalLedgerInput): ApprovalLedgerAction {
   if (
     !AGENT_RUN_CAPABILITY_STATES.includes(capabilityState) ||
     !AGENT_RUN_EXECUTION_STATES.includes(executionState) ||
-    typeof hasCheckpointResult !== "boolean"
+    (savedResult !== "none" &&
+      savedResult !== "success" &&
+      savedResult !== "error") ||
+    typeof isProposal !== "boolean"
   ) {
     return "stop_and_show";
   }
 
-  const normalAction = hasCheckpointResult ? "reuse_result" : "execute";
+  const normalAction = savedResult === "none" ? "execute" : "reuse_result";
   if (kind !== "write") {
     return (kind === "ask_user" || kind === "ui_state" || kind === "read") &&
       interactionState === "none" &&
@@ -56,9 +61,24 @@ function reconcileEntry({
 
   switch (interactionState) {
     case "none":
-      if (executionState !== "pending") break;
-      if (capabilityState === "not_issued") return normalAction;
-      if (capabilityState === "awaiting_approval") return "fixed_unexecuted";
+      if (capabilityState === "consumed" && executionState === "committed") {
+        if (savedResult === "success") return "reuse_result";
+        return isProposal ? "stop_and_show" : "fixed_executed";
+      }
+      if (savedResult === "success") break;
+      if (executionState === "pending") {
+        if (capabilityState === "awaiting_approval") return "fixed_unexecuted";
+        if (capabilityState === "not_issued" || capabilityState === "issued") {
+          return savedResult === "error" ? "reuse_result" : "fixed_unexecuted";
+        }
+      }
+      if (
+        executionState === "failed" &&
+        savedResult === "error" &&
+        (capabilityState === "issued" || capabilityState === "consumed")
+      ) {
+        return "reuse_result";
+      }
       break;
     case "pending":
       if (
@@ -71,6 +91,7 @@ function reconcileEntry({
       break;
     case "approved":
       if (executionState === "committed") return "fixed_executed";
+      if (savedResult === "success") return "stop_and_show";
       if (executionState === "failed") return "fixed_failed";
       // DR-A3R-6: commit 証跡は claim の前に読めない。
       if (capabilityState === "consumed") return "stop_and_show";
