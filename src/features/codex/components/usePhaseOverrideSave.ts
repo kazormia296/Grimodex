@@ -59,15 +59,9 @@ export function usePhaseOverrideSave(
         await refreshStore();
         return latest;
       }
-      const savedVersion = usePhaseStore
-        .getState()
-        .phasesByEntry[entryId]?.find((phase) => phase.id === phaseId)?.version;
-      if (savedVersion !== undefined && savedVersion > version)
-        return { value, version: savedVersion };
-      const phase = await getPhase(phaseId);
-      if (phase?.entryId !== entryId)
-        throw new PhaseVersionConflictError(phaseId);
-      return { value, version: phase.version };
+      // patchPhaseAggregate は基準版 + 1 を保証し、store の同期は
+      // upsertDetailOverride 自身が行う。
+      return { value, version: version + 1 };
     },
     isConflict: (error) => error instanceof PhaseVersionConflictError,
     normalize: (value) => value,

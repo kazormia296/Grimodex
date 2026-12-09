@@ -395,6 +395,34 @@ it("037: 上書きの保存成功後は adapter が DB を読み直さない", a
   });
 });
 
+it("039: store に段階がなくても終了の流しが成功し、次の保存は進んだ版を使う", async () => {
+  await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+  const phase = usePhaseStore.getState().phasesByEntry[entry.id][0];
+  usePhaseStore.setState({ phasesByEntry: {} });
+  render(<DetailsSection entry={entry} activePhase={phase} />);
+  expect(await screen.findByTestId(fieldTestId())).toHaveValue(original);
+
+  // store の保存前の取得だけ許し、追加の取得は失敗させる。
+  const readPhase = phaseApi.getPhase;
+  const getPhase = vi
+    .spyOn(phaseApi, "getPhase")
+    .mockImplementationOnce(readPhase)
+    .mockRejectedValue(new Error("追加の読み取り失敗"));
+  typeValue();
+  expect(await saveOutcome()).toBeUndefined();
+  expect(savedValue()).toBe(local);
+  expect(getPhase).toHaveBeenCalledExactlyOnceWith(phaseId);
+  expect(usePhaseStore.getState().phasesByEntry).toEqual({});
+
+  getPhase.mockClear().mockImplementationOnce(readPhase);
+  const next = "次の入力";
+  typeValue(next);
+  expect(await saveOutcome()).toBeUndefined();
+  expect(savedValue()).toBe(next);
+  expect(getPhase).toHaveBeenCalledExactlyOnceWith(phaseId);
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 2]);
+});
+
 it("037: 保存成功直後に外が土台の値へ戻しても送り直さない", async () => {
   await mountDetails();
   const store = usePhaseStore.getState();
