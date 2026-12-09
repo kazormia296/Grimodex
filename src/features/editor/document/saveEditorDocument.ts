@@ -142,7 +142,10 @@ export const defaultEditorDocumentServices: EditorDocumentServices = {
   readUnplacedBeatsDoc: (sceneId) =>
     JSON.stringify(useUnplacedBeatsStore.getState().getBeats(sceneId)),
   updateCodexPhase: (phaseId, data, options) =>
-    usePhaseStore.getState().updatePhase(phaseId, data, options),
+    usePhaseStore.getState().updatePhase(phaseId, data, {
+      ...options,
+      onConflict: options.onFailure,
+    }),
   updateCodexText: (id, data, options) =>
     useCodexStore.getState().updateText(id, data, options),
   updateSnippet: (id, data, options) =>

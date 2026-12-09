@@ -828,6 +828,30 @@ it("can save after a central write arrived before the replay reply", async () =>
   expect(stored("content")).toBe(draft);
 });
 
+it("saves the text typed while the replay reply was pending, with no banner and no new typing", async () => {
+  await open("central");
+  await rename();
+  const reply = deferred<void>();
+  holdReply = reply.promise;
+  await click(screen.getByTestId("history-undo"));
+  expect(row().version).toBe(2);
+  await edit("central", "draft during replay");
+  await act(async () => {
+    await expect(flushAllAutoSaves()).rejects.toThrow("not persisted");
+  });
+  expect(log.at(-1)).toMatchObject({ base: 1, ok: false });
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+  expect(screen.queryByTestId("external-edit-conflict")).toBeNull();
+  await act(async () => {
+    reply.resolve();
+  });
+  expect(useGlobalHistoryStore.getState().isReplaying).toBe(false);
+  await flush();
+  expect(log.at(-1)).toMatchObject({ base: 2, ok: true });
+  expect(stored("content")).toBe("draft during replay");
+  expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+});
+
 it("can save after undo, redo, and undo in succession", async () => {
   await open("central");
   await rename();
