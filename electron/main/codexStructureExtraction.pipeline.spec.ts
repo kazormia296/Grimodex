@@ -1366,6 +1366,203 @@ describe("Codex 構造抽出：実 Native で 保存 → 再読込 → 承認 �
     expect(afterException.bound).toBe(true);
   });
 
+  it("この提案だけ結び直すと適用不要の関係が実 Native で改版され未確認に戻る", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grimodex-codex-reopen-"));
+    roots.push(root);
+    const appData = path.join(realpathSync(root), "app-data");
+    mkdirSync(appData, { recursive: true });
+    const route = await startMain(appData);
+    const { path: workspacePath, projectId } = ok<{
+      path: string;
+      projectId: string;
+    }>(
+      await route("seed_sample_workspace", {
+        language: "ja",
+        aiPolicy: '{"preset":"full"}',
+      }),
+    );
+    ok(await route("open_workspace", { path: workspacePath }));
+    installRendererBridge(route);
+    const { setCurrentWorkspaceIdentity } = await renderer(
+      "@/runtime/workspaceIdentity",
+    );
+    const { setCurrentRuntimeProjectId } = await renderer(
+      "@/runtime/projectIdentity",
+    );
+    const { publishCurrentProjectId } = await renderer(
+      "@/application/project/currentProjectAuthority",
+    );
+    const { getCurrentProjectId, useProjectStore } = await renderer(
+      "@/features/project/projectStore",
+    );
+    const openRevision = 1;
+    setCurrentWorkspaceIdentity({ path: workspacePath, openRevision });
+    publishCurrentProjectId(projectId);
+    setCurrentRuntimeProjectId(projectId);
+    useProjectStore.setState({ currentProjectId: projectId });
+
+    const { captureMutationAuthority } = await renderer(
+      "@/features/concurrency/mutationAuthority",
+    );
+    const { createCodexEntry, listCodexEntries } = await renderer(
+      "@/features/codex/api",
+    );
+    const { listCodexTypes } = await renderer("@/features/codex/typeApi");
+    const { createCodexRelation } = await renderer(
+      "@/features/codex/codexRelationApi",
+    );
+    const { createIdentityCorrectionRule } = await renderer(
+      "@/features/codex/identityCorrectionApi",
+    );
+    const { createNode } = await renderer("@/features/tree/api");
+    const api = await renderer("@/features/codex/codexStructureExtractionApi");
+    const { useCodexStructureExtractionStore: store } = await renderer(
+      "@/features/codex/codexStructureExtractionStore",
+    );
+    const {
+      narrativeExtractionGetRunReviewBundle,
+      narrativeExtractionAppendHumanDecision,
+    } = await renderer("@/application/narrative-extraction/nativeApi");
+
+    const folderId = "csx-reopen-folder";
+    const sceneId = "csx-reopen-scene";
+    const fromId = "csx-reopen-from";
+    const toId = "csx-reopen-to";
+    const alternateId = "csx-reopen-alternate";
+    const fromSurface = "小鳥遊";
+    const toSurface = "月岡";
+    await createNode({
+      id: folderId,
+      projectId,
+      nodeType: "folder",
+      title: "試験用",
+      sortOrder: "zz-reopen",
+    });
+    await createNode({
+      id: sceneId,
+      projectId,
+      parentId: folderId,
+      nodeType: "scene",
+      title: "渡し船の二人",
+      sortOrder: "zz-reopen",
+      content: JSON.stringify({
+        type: "doc",
+        content: [
+          {
+            type: "paragraph",
+            content: [
+              { type: "text", text: `${fromSurface}と${toSurface}は友人だ。` },
+            ],
+          },
+        ],
+      }),
+    });
+    for (const [id, name, surface] of [
+      [fromId, `${fromSurface} 星箔`, fromSurface],
+      [toId, `${toSurface} 霧環`, toSurface],
+      [alternateId, "架月 夜汐", null],
+    ] as const) {
+      await createCodexEntry({
+        id,
+        projectId,
+        type: "character",
+        name,
+        aliases: surface ? JSON.stringify([surface]) : null,
+      });
+    }
+    await createCodexRelation({
+      projectId,
+      fromCodexId: fromId,
+      toCodexId: toId,
+      relationType: "friend",
+      directionality: "symmetric",
+      label: "友人",
+    });
+    await createIdentityCorrectionRule(projectId, {
+      kind: "must-link-surface",
+      scopeKind: "any",
+      surfaceText: fromSurface,
+      entryId: fromId,
+    });
+
+    const catalogs = api.buildCodexStructureCatalogs({
+      entries: await listCodexEntries(projectId),
+      projectTypes: await listCodexTypes(projectId),
+    });
+    store.getState().clearProjection();
+    const live = await api.startCodexStructureExtraction({
+      projectId,
+      workspacePath,
+      openRevision,
+      folderId,
+      sceneIds: [sceneId],
+      authority: captureMutationAuthority(projectId, getCurrentProjectId),
+      useAi: false,
+      existingEntries: catalogs.existingCatalog,
+      typeCatalog: catalogs.typeCatalog,
+      existingRelations: await readExistingRelationCatalog(projectId),
+    });
+    expect(live.relationProposals).toHaveLength(1);
+    const [relation] = live.relationProposals;
+    const run = { projectId, runId: live.runId };
+    const readRelation = async () => {
+      const { proposals } = await narrativeExtractionGetRunReviewBundle(run);
+      return proposals.find(
+        (row: { proposalId: string }) => row.proposalId === relation.proposalId,
+      );
+    };
+    const before = await readRelation();
+    expect(before).toMatchObject({
+      currentRevisionId: expect.any(String),
+      status: "deferred",
+      latestDecision: {
+        revisionId: relation.revisionId,
+        decision: "deferred",
+        decisionJson: { reason: "already-satisfied" },
+      },
+    });
+    const oldRevisionId = before.currentRevisionId;
+    expect(oldRevisionId).toBe(relation.revisionId);
+
+    const endpoint = live.proposals.find(
+      (row: { displayTitle: string }) => row.displayTitle === fromSurface,
+    );
+    expect(endpoint).toMatchObject({ learnedRuleBound: true });
+    const alternate = live.catalog.entities.find(
+      (entry: { sourceKey: string }) => entry.sourceKey === alternateId,
+    );
+    store.getState().setProjection(live);
+    await api.rebindCodexStructureProposal({
+      proposalId: endpoint.proposalId,
+      entityRef: alternate.ref,
+    });
+
+    const after = await readRelation();
+    expect(after).toMatchObject({
+      currentRevisionId: expect.any(String),
+      status: "unreviewed",
+    });
+    expect(after.currentRevisionId).not.toBe(oldRevisionId);
+    // latestDecision は提案全体での最新なので、旧版の自動判断が残る。
+    expect(after.latestDecision).toEqual(before.latestDecision);
+    expect(store.getState().projection?.relationProposals).toContainEqual(
+      expect.objectContaining({
+        proposalId: relation.proposalId,
+        revisionId: after.currentRevisionId,
+        status: "unreviewed",
+      }),
+    );
+
+    await expect(
+      narrativeExtractionAppendHumanDecision({
+        ...run,
+        proposalId: relation.proposalId,
+        revisionId: oldRevisionId,
+        decision: "rejected",
+      }),
+    ).rejects.toThrow(/NEX_PROPOSAL_REVISION_MISMATCH/);
+  });
+
   it.each([
     {
       label: "複数場面の例外：全体規則を維持",

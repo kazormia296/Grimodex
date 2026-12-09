@@ -175,6 +175,73 @@ function createNewEntity(
   };
 }
 
+it.each([
+  ["　知人  ", true],
+  ["\uFEFF知人", true],
+  ["\u0085知人", false],
+] as const)(
+  "解析時の名簿と関係の控えで未承認の両端を照合する（%j）",
+  (forwardLabel, matched) => {
+    const row = relation({
+      subjectEntityId: "target",
+      objectEntityId: "missing",
+      status: "unreviewed",
+      forwardLabel,
+    });
+    const result = evaluateCodexRelationApplicability({
+      projectId: "identity-correction-reapply-project",
+      relation: {
+        ...row,
+        proposal: {
+          ...row.proposal,
+          payload: {
+            ...row.proposal.payload,
+            relation: { ...row.proposal.payload.relation, forwardLabel },
+          },
+          dependencies: ["target", "left"].map((proposalId) => ({
+            kind: "requires-resolution" as const,
+            proposalId,
+          })),
+        },
+      },
+      entities: [
+        { ...entity("left", "left", "K0001"), status: "unreviewed" },
+        { ...entity("target", "target", "K0002"), status: "unreviewed" },
+      ],
+      catalog: {
+        entities: [
+          { ref: "K0001", sourceKey: "entry-1", name: "Ren", typeRef: "T0001" },
+          {
+            ref: "K0002",
+            sourceKey: "entry-2",
+            name: "Mira",
+            typeRef: "T0001",
+          },
+        ],
+        types: [],
+      },
+      existingRelations: [
+        {
+          ref: "R0001",
+          sourceKey: "existing",
+          semanticKey:
+            "d\tidentity-correction-reapply-project\tentry-2\tentry-1\tknows\t知人\t知られる",
+          fromCodexId: "entry-2",
+          toCodexId: "entry-1",
+          directionality: "directed",
+          relationType: "knows",
+          forwardLabel: "知人",
+          inverseLabel: "知られる",
+        },
+      ],
+    });
+    expect(result).toMatchObject({
+      applicability: matched ? "already-satisfied" : "blocked",
+      existingRelationRef: matched ? "R0001" : undefined,
+    });
+  },
+);
+
 function rematch(
   relations: readonly CodexRelationReviewProposal[],
   entities: readonly CodexEntityReviewProposal[],

@@ -10,7 +10,9 @@ vi.mock("./queryEvents", () => ({
   loadSceneChangeEvents: vi.fn(),
 }));
 vi.mock("./snapshots", () => ({
-  loadLatestSnapshot: vi.fn(async () => null),
+  readReplaySnapshots: vi.fn(async function* () {
+    yield* [];
+  }),
 }));
 vi.mock("@/features/editor/extensions", () => ({
   getEditorExtensions: () => [StarterKit],

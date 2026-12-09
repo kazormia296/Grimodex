@@ -2823,6 +2823,57 @@ describe("already-satisfied Relation auto-decision queue", () => {
     ).toBe("rev-e2b");
   });
 
+  it.each(["rejected", "deferred", "held"] as const)(
+    "%s の関係は登録済みになっても作者の判断を維持し、承認で重複を作らない",
+    async (status) => {
+      seedBindingRematchProjection();
+      const store = useCodexStructureExtractionStore.getState();
+      const projection = store.projection!;
+      store.setProjection({
+        ...projection,
+        relationProposals: projection.relationProposals.map((row) => ({
+          ...row,
+          status,
+        })),
+      });
+      appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-e2b" });
+      appendHumanDecisionMock.mockReset().mockResolvedValue({});
+      reviseAndDecideAsHumanMock.mockReset();
+
+      await resolveCodexStructureBinding({
+        proposalId: "ent-2",
+        resolution: { kind: "bind-existing", entityRef: "K0002" },
+      });
+      const relation =
+        useCodexStructureExtractionStore.getState().projection!
+          .relationProposals[0]!;
+      expect(relation.status).toBe(status);
+      expect(appendDecisionMock).not.toHaveBeenCalled();
+      await expect(
+        decideCodexStructureProposal({
+          proposalId: "rel-1",
+          kind: "relation",
+          status: "approved",
+        }),
+      ).rejects.toThrow(/already-satisfied/);
+      expect(reviseAndDecideAsHumanMock).not.toHaveBeenCalled();
+      expect(appendHumanDecisionMock).not.toHaveBeenCalled();
+      if (status !== "rejected") {
+        await decideCodexStructureProposal({
+          proposalId: "rel-1",
+          kind: "relation",
+          status: "rejected",
+        });
+        expect(appendHumanDecisionMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            revisionId: "rev-rel-1",
+            decision: "rejected",
+          }),
+        );
+      }
+    },
+  );
+
   it("keeps Entity Binding success when Relation auto-decision fails", async () => {
     seedBindingRematchProjection();
     appendRevisionMock.mockResolvedValueOnce({ revisionId: "rev-e2b" });

@@ -5639,7 +5639,9 @@ pub fn append_revision_with_control(
         with_immediate_transaction(conn, |conn| {
             require_narrative_extraction_allowed(conn)?;
             control.check(super::nir1_entity_relation_index::GraphWorkStage::Source)?;
-            append_revision_on_conn(conn, &payload, control)
+            let revision = append_revision_on_conn(conn, &payload, control)?;
+            super::codex_relation_review::reopen_after_entity_rebind(conn, &payload, control)?;
+            Ok(revision)
         })
     })
 }
@@ -5970,7 +5972,7 @@ fn append_decision_with_actor(
 /// Append a decision on an existing connection/transaction.
 /// Callers own the surrounding `with_immediate_transaction` so this can be
 /// composed atomically with a preceding revision (see `revise_and_decide`).
-fn append_decision_on_conn(
+pub(super) fn append_decision_on_conn(
     conn: &Connection,
     payload: &AppendDecisionPayload,
     actor: &TrustedDecisionActor,
@@ -6036,6 +6038,21 @@ fn append_decision_on_conn_with_reuse(
         "NEX_PROPOSAL_REVISION_MISMATCH: decision revision '{}' is not current",
         payload.revision_id
     );
+    if payload.decision == "deferred" && decision_value["reason"] == "already-satisfied" {
+        let declined: Option<bool> = conn.query_row(
+            "SELECT d.decision IN ('rejected', 'held') OR
+                    (d.decision = 'deferred' AND json_extract(d.decision_json, '$.reason') IS NOT 'already-satisfied')
+               FROM narrative_proposal_decisions d JOIN narrative_proposals p ON p.id = d.proposal_id
+              WHERE p.id = ?1 AND p.kind = 'codex.relation.create' AND d.revision_id = ?2
+              ORDER BY d.created_at DESC, d.id DESC LIMIT 1",
+            params![payload.proposal_id, payload.revision_id],
+            |row| row.get(0),
+        ).optional()?;
+        anyhow::ensure!(
+            declined != Some(true),
+            "Cannot mark a declined Relation already-satisfied"
+        );
+    }
     let authority = derive_decision_authority(
         actor,
         &payload.project_id,
