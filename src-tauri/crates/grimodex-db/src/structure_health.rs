@@ -1,0 +1,521 @@
+//! Internal SQLite storage for structure-health findings and author decisions.
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+const HISTORY_LIMIT: i64 = 8;
+
+pub type FindingId = [u8; 32];
+
+pub enum HealthSubject<'a> {
+    EntryUnmentionedWithoutEvidence(&'a str),
+    GenericSurface(&'a str),
+    AmbiguousIdentity(&'a str),
+    UnsupportedRelation(&'a str),
+    CorrectionConflict(&'a str, &'a str),
+}
+
+pub struct HealthBasis<'a> {
+    pub detector_version: &'a str,
+    pub reason_code: &'a str,
+    pub facts: &'a [&'a str],
+}
+
+pub enum HealthChange<'a> {
+    Present(HealthBasis<'a>),
+    Resolved,
+}
+
+pub enum HealthDecision {
+    Snooze(i64),
+    Confirm,
+    Dismiss,
+    Reopen,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecisionOutcome {
+    Stale,
+    Unchanged,
+    Applied { version: i64 },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HealthFinding {
+    pub finding_id: FindingId,
+    pub kind: String,
+    pub subject_kind: String,
+    pub subject_id: Option<String>,
+    pub other_rule_id: Option<String>,
+    pub state: String,
+    pub version: i64,
+    /// Effective disposition at the caller's read time.
+    pub disposition: Option<String>,
+    /// Stored deadline, including after it has expired.
+    pub snoozed_until_ms: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HealthHistoryItem {
+    pub version: i64,
+    pub change_kind: String,
+    pub changed_at_ms: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct HealthDetail {
+    pub finding: HealthFinding,
+    pub history: Vec<HealthHistoryItem>,
+}
+
+#[derive(Debug)]
+pub struct HealthPage {
+    pub findings: Vec<HealthFinding>,
+    pub next_cursor: Option<FindingId>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HealthStorageError {
+    #[error("structure health writes require an open transaction")]
+    TransactionRequired,
+    #[error("structure health cleanup requires foreign keys")]
+    ForeignKeysRequired,
+    #[error("structure health project or subject is missing")]
+    MissingSubject,
+    #[error("structure health surface is empty")]
+    EmptySurface,
+    #[error("structure health rule pair requires distinct rules")]
+    DuplicateRule,
+    #[error("structure health snooze deadline must be in the future")]
+    InvalidDeadline,
+    #[error("structure health page limit must be between 1 and 200")]
+    InvalidLimit,
+    #[error("structure health version overflow")]
+    VersionOverflow,
+    #[error("structure health database clock unavailable")]
+    ClockUnavailable,
+    #[error("structure health database operation failed")]
+    Database(Option<rusqlite::ErrorCode>),
+}
+
+impl From<rusqlite::Error> for HealthStorageError {
+    fn from(error: rusqlite::Error) -> Self {
+        // SQLite error text can include data supplied by a trigger.
+        Self::Database(error.sqlite_error_code())
+    }
+}
+
+type Result<T> = std::result::Result<T, HealthStorageError>;
+
+fn hash_fields<'a>(domain: &'a [u8], fields: impl IntoIterator<Item = &'a [u8]>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for field in std::iter::once(domain)
+        .chain(std::iter::once(&[1_u8][..]))
+        .chain(fields)
+    {
+        hash.update((field.len() as u64).to_be_bytes());
+        hash.update(field);
+    }
+    hash.finalize().into()
+}
+
+impl HealthBasis<'_> {
+    fn digest(&self) -> [u8; 32] {
+        let mut facts = self.facts.to_vec();
+        facts.sort_unstable();
+        facts.dedup();
+        hash_fields(
+            b"grimodex.structure-health.basis",
+            [self.detector_version, self.reason_code]
+                .into_iter()
+                .chain(facts)
+                .map(str::as_bytes),
+        )
+    }
+}
+
+struct SubjectKey<'a> {
+    kind: &'static str,
+    subject_kind: &'static str,
+    subject_id: Option<&'a str>,
+    other_rule_id: Option<&'a str>,
+    surface_digest: Option<[u8; 32]>,
+}
+
+impl<'a> SubjectKey<'a> {
+    fn new(project_id: &str, subject: HealthSubject<'a>) -> Result<Self> {
+        let (kind, subject_kind, subject_id, other_rule_id, surface_digest) = match subject {
+            HealthSubject::EntryUnmentionedWithoutEvidence(id) => (
+                "entry-unmentioned-without-evidence",
+                "entry",
+                Some(id),
+                None,
+                None,
+            ),
+            HealthSubject::GenericSurface(id) => ("generic-surface", "entry", Some(id), None, None),
+            HealthSubject::AmbiguousIdentity(text) => {
+                let normalized: String = text.trim().to_lowercase().nfc().collect();
+                if normalized.is_empty() {
+                    return Err(HealthStorageError::EmptySurface);
+                }
+                let digest = hash_fields(
+                    b"grimodex.structure-health.surface",
+                    [project_id.as_bytes(), normalized.as_bytes()],
+                );
+                (
+                    "ambiguous-identity",
+                    "entry-surface",
+                    None,
+                    None,
+                    Some(digest),
+                )
+            }
+            HealthSubject::UnsupportedRelation(id) => {
+                ("unsupported-relation", "relation", Some(id), None, None)
+            }
+            HealthSubject::CorrectionConflict(left, right) => {
+                if left == right {
+                    return Err(HealthStorageError::DuplicateRule);
+                }
+                let (first, second) = if left < right {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                (
+                    "correction-conflict",
+                    "correction-rule-pair",
+                    Some(first),
+                    Some(second),
+                    None,
+                )
+            }
+        };
+        Ok(Self {
+            kind,
+            subject_kind,
+            subject_id,
+            other_rule_id,
+            surface_digest,
+        })
+    }
+
+    fn finding_id(&self, project_id: &str) -> FindingId {
+        hash_fields(
+            b"grimodex.structure-health.finding",
+            [
+                project_id.as_bytes(),
+                self.kind.as_bytes(),
+                self.subject_kind.as_bytes(),
+                self.subject_id.unwrap_or_default().as_bytes(),
+                self.other_rule_id.unwrap_or_default().as_bytes(),
+                self.surface_digest
+                    .as_ref()
+                    .map_or(&[][..], |digest| digest.as_slice()),
+            ],
+        )
+    }
+
+    fn validate_subject(&self, conn: &Connection, project_id: &str) -> Result<()> {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)
+               AND CASE ?2
+                   WHEN 'entry' THEN EXISTS(
+                       SELECT 1 FROM codex_entries WHERE project_id = ?1 AND id = ?3)
+                   WHEN 'relation' THEN EXISTS(
+                       SELECT 1 FROM codex_relations WHERE project_id = ?1 AND id = ?3)
+                   WHEN 'correction-rule-pair' THEN EXISTS(
+                       SELECT 1 FROM identity_correction_rule_revisions
+                        WHERE project_id = ?1 AND rule_id = ?3)
+                   AND EXISTS(
+                       SELECT 1 FROM identity_correction_rule_revisions
+                        WHERE project_id = ?1 AND rule_id = ?4)
+                   WHEN 'entry-surface' THEN 1
+                   ELSE 0 END",
+            params![
+                project_id,
+                self.subject_kind,
+                self.subject_id,
+                self.other_rule_id
+            ],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(HealthStorageError::MissingSubject);
+        }
+        Ok(())
+    }
+}
+
+fn require_transaction(conn: &Connection) -> Result<()> {
+    if conn.is_autocommit() {
+        return Err(HealthStorageError::TransactionRequired);
+    }
+    Ok(())
+}
+
+fn next_version(version: i64) -> Result<i64> {
+    version
+        .checked_add(1)
+        .ok_or(HealthStorageError::VersionOverflow)
+}
+
+/// Returns the scoped finding ID, including when resolving an absent finding.
+/// After cleanup, callers must supply a creation time above the deleted version
+/// to prevent stale decisions from matching a newly created finding.
+pub fn record_health_change_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    subject: HealthSubject<'_>,
+    change: HealthChange<'_>,
+    now_ms: i64,
+) -> Result<FindingId> {
+    require_transaction(conn)?;
+    let key = SubjectKey::new(project_id, subject)?;
+    let finding_id = key.finding_id(project_id);
+    let incoming = match change {
+        HealthChange::Present(basis) => {
+            key.validate_subject(conn, project_id)?;
+            Some(basis.digest())
+        }
+        HealthChange::Resolved => None,
+    };
+    let current: Option<(i64, bool, [u8; 32])> = conn
+        .query_row(
+            "SELECT version, state = 'active', basis_digest
+           FROM narrative_structure_health_findings WHERE project_id = ?1 AND finding_id = ?2",
+            params![project_id, finding_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (version, state, basis, change_kind) = match (current, incoming) {
+        (None, Some(basis)) => (now_ms.max(1), "active", basis, "opened"),
+        (Some((_, true, old)), Some(basis)) if old == basis => return Ok(finding_id),
+        (Some((version, true, _)), Some(basis)) => {
+            (next_version(version)?, "active", basis, "changed")
+        }
+        (Some((version, false, _)), Some(basis)) => {
+            (next_version(version)?, "active", basis, "recurred")
+        }
+        (Some((version, true, basis)), None) => {
+            (next_version(version)?, "resolved", basis, "resolved")
+        }
+        (_, None) => return Ok(finding_id),
+    };
+
+    // Keep the row and history atomic even if the caller handles the error and commits.
+    conn.execute_batch("SAVEPOINT structure_health_change")?;
+    let write = || -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO narrative_structure_health_findings
+                (project_id, finding_id, kind, subject_kind, subject_id, other_rule_id,
+                 surface_digest, basis_digest, state, version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (project_id, finding_id) DO UPDATE SET
+                 basis_digest = excluded.basis_digest, state = excluded.state,
+                 version = excluded.version, disposition = NULL, snoozed_until_ms = NULL",
+            params![
+                project_id,
+                finding_id,
+                key.kind,
+                key.subject_kind,
+                key.subject_id,
+                key.other_rule_id,
+                key.surface_digest,
+                basis,
+                state,
+                version,
+            ],
+        )?;
+        conn.execute(
+            "INSERT INTO narrative_structure_health_changes
+                (project_id, finding_id, version, change_kind, changed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![project_id, finding_id, version, change_kind, now_ms],
+        )?;
+        conn.execute(
+            "DELETE FROM narrative_structure_health_changes
+              WHERE project_id = ?1 AND finding_id = ?2 AND version IN (
+                  SELECT version FROM narrative_structure_health_changes
+                   WHERE project_id = ?1 AND finding_id = ?2
+                   ORDER BY version DESC LIMIT -1 OFFSET ?3
+              )",
+            params![project_id, finding_id, HISTORY_LIMIT],
+        )?;
+        conn.execute_batch("RELEASE structure_health_change")
+    };
+    if let Err(error) = write() {
+        if !conn.is_autocommit() {
+            conn.execute_batch(
+                "ROLLBACK TO structure_health_change; RELEASE structure_health_change",
+            )?;
+        }
+        return Err(error.into());
+    }
+    Ok(finding_id)
+}
+
+/// Removes findings whose stored object IDs have left the project, using FK cascades.
+pub fn prune_missing_health_subjects_in_tx(conn: &Connection, project_id: &str) -> Result<usize> {
+    require_transaction(conn)?;
+    if !conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))? {
+        return Err(HealthStorageError::ForeignKeysRequired);
+    }
+    // Trash removes the live Codex row. Retirement keeps the rule's revisions.
+    Ok(conn.execute(
+        "DELETE FROM narrative_structure_health_findings AS finding
+          WHERE project_id = ?1 AND CASE subject_kind
+            WHEN 'entry' THEN NOT EXISTS(
+                SELECT 1 FROM codex_entries WHERE project_id = ?1 AND id = finding.subject_id)
+            WHEN 'relation' THEN NOT EXISTS(
+                SELECT 1 FROM codex_relations WHERE project_id = ?1 AND id = finding.subject_id)
+            WHEN 'correction-rule-pair' THEN NOT EXISTS(
+                SELECT 1 FROM identity_correction_rule_revisions
+                 WHERE project_id = ?1 AND rule_id = finding.subject_id)
+             OR NOT EXISTS(
+                SELECT 1 FROM identity_correction_rule_revisions
+                 WHERE project_id = ?1 AND rule_id = finding.other_rule_id)
+            ELSE 0 END",
+        [project_id],
+    )?)
+}
+
+pub fn apply_health_decision_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    finding_id: &FindingId,
+    expected_version: i64,
+    expected_lineage: &str,
+    decision: HealthDecision,
+    now_ms: i64,
+) -> Result<DecisionOutcome> {
+    require_transaction(conn)?;
+    let clock = crate::read_db_clock(conn).map_err(|_| HealthStorageError::ClockUnavailable)?;
+    if clock.lineage != expected_lineage {
+        return Ok(DecisionOutcome::Stale);
+    }
+    let current: Option<(Option<String>, Option<i64>)> = conn
+        .query_row(
+            "SELECT disposition, snoozed_until_ms FROM narrative_structure_health_findings
+          WHERE project_id = ?1 AND finding_id = ?2 AND version = ?3 AND state = 'active'",
+            params![project_id, finding_id, expected_version],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((disposition, deadline)) = current else {
+        return Ok(DecisionOutcome::Stale);
+    };
+    let desired = match decision {
+        HealthDecision::Snooze(until) if until > now_ms => (Some("snoozed"), Some(until)),
+        HealthDecision::Snooze(_) => return Err(HealthStorageError::InvalidDeadline),
+        HealthDecision::Confirm => (Some("confirmed"), None),
+        HealthDecision::Dismiss => (Some("dismissed"), None),
+        HealthDecision::Reopen => (None, None),
+    };
+    if (disposition.as_deref(), deadline) == desired {
+        return Ok(DecisionOutcome::Unchanged);
+    }
+    let version = next_version(expected_version)?;
+    conn.execute(
+        "UPDATE narrative_structure_health_findings
+            SET disposition = ?3, snoozed_until_ms = ?4, version = ?5
+          WHERE project_id = ?1 AND finding_id = ?2",
+        params![project_id, finding_id, desired.0, desired.1, version],
+    )?;
+    Ok(DecisionOutcome::Applied { version })
+}
+
+fn read_finding(row: &Row<'_>, now_ms: i64) -> rusqlite::Result<HealthFinding> {
+    let snoozed_until_ms: Option<i64> = row.get(8)?;
+    Ok(HealthFinding {
+        finding_id: row.get(0)?,
+        kind: row.get(1)?,
+        subject_kind: row.get(2)?,
+        subject_id: row.get(3)?,
+        other_rule_id: row.get(4)?,
+        state: row.get(5)?,
+        version: row.get(6)?,
+        disposition: if snoozed_until_ms.is_some_and(|until| now_ms >= until) {
+            None
+        } else {
+            row.get(7)?
+        },
+        snoozed_until_ms,
+    })
+}
+
+pub fn read_health_finding(
+    conn: &Connection,
+    project_id: &str,
+    finding_id: &FindingId,
+    now_ms: i64,
+) -> Result<Option<HealthDetail>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.finding_id, f.kind, f.subject_kind, f.subject_id, f.other_rule_id, f.state,
+                f.version, f.disposition, f.snoozed_until_ms,
+                c.version, c.change_kind, c.changed_at_ms
+           FROM narrative_structure_health_findings f
+           LEFT JOIN narrative_structure_health_changes c
+             ON c.project_id = f.project_id AND c.finding_id = f.finding_id
+          WHERE f.project_id = ?1 AND f.finding_id = ?2
+          ORDER BY c.version DESC LIMIT ?3",
+    )?;
+    let mut rows = stmt.query(params![project_id, finding_id, HISTORY_LIMIT])?;
+    let Some(mut row) = rows.next()? else {
+        return Ok(None);
+    };
+    let finding = read_finding(row, now_ms)?;
+    let mut history = Vec::new();
+    loop {
+        if let Some(version) = row.get(9)? {
+            history.push(HealthHistoryItem {
+                version,
+                change_kind: row.get(10)?,
+                changed_at_ms: row.get(11)?,
+            });
+        }
+        let Some(next) = rows.next()? else { break };
+        row = next;
+    }
+    Ok(Some(HealthDetail { finding, history }))
+}
+
+/// Reads active summaries in ID order, starting strictly after the cursor.
+pub fn list_active_health_findings(
+    conn: &Connection,
+    project_id: &str,
+    limit: u32,
+    after: Option<&FindingId>,
+    now_ms: i64,
+) -> Result<HealthPage> {
+    if !(1..=200).contains(&limit) {
+        return Err(HealthStorageError::InvalidLimit);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT finding_id, kind, subject_kind, subject_id, other_rule_id, state,
+                version, disposition, snoozed_until_ms
+           FROM narrative_structure_health_findings
+          WHERE project_id = ?1 AND state = 'active' AND finding_id > COALESCE(?2, X'')
+          ORDER BY finding_id LIMIT ?3",
+    )?;
+    let mut findings = stmt
+        .query_map(params![project_id, after, limit + 1], |row| {
+            read_finding(row, now_ms)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let next_cursor = if findings.len() > limit as usize {
+        findings.pop();
+        findings.last().map(|finding| finding.finding_id)
+    } else {
+        None
+    };
+    Ok(HealthPage {
+        findings,
+        next_cursor,
+    })
+}
+
+#[cfg(test)]
+#[path = "structure_health_tests.rs"]
+mod tests;
