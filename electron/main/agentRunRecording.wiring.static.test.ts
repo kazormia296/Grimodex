@@ -49,11 +49,16 @@ describe("index.ts: the recording is built once, closed by one constant", () => 
 
   it("adds the legacy approval hold only when its flag and recording are open", () => {
     expect(INDEX).toContain("const LEGACY_AGENT_APPROVAL_ENABLED = false;");
-    // 閉じている間は、記録の組み立てが返した値がそのまま router へ渡る。
     expect(INDEX).toContain(
-      "const legacyRunRecording: LegacyRunRecording = LEGACY_AGENT_APPROVAL_ENABLED && backend && agentRunRecording.legacyRunRecording.enabled && agentRunRecording.approvalRecorder ? { ...agentRunRecording.legacyRunRecording, approvalHold: createLegacyAgentApprovalHold({ backend, profile: profileEgress, recorder: agentRunRecording.approvalRecorder, runs: agentApprovalRuns, waits: agentApprovalWaits, }), } : agentRunRecording.legacyRunRecording;",
+      "const { legacyRunRecording: recording, approvalRecorder } = agentRunRecording;",
+    );
+    // 閉じている間は、記録の組み立てが返した値（recording）がそのまま router へ渡る。
+    expect(INDEX).toContain(
+      "const legacyRunRecording: LegacyRunRecording = LEGACY_AGENT_APPROVAL_ENABLED && backend && recording.enabled && approvalRecorder ? { ...recording, approvalHold: createLegacyAgentApprovalHold({ backend, profile: profileEgress, recorder: approvalRecorder, runs: agentApprovalRuns, waits: agentApprovalWaits, }), ...(recording.lifecycle && { lifecycle: { ...recording.lifecycle, approvalResume: createAgentApprovalResume({ backend, profile: profileEgress, recorder: approvalRecorder, runs: agentApprovalRuns, waits: agentApprovalWaits, }), }, }), } : recording;",
     );
     expect(INDEX.match(/createLegacyAgentApprovalHold\(/g)).toHaveLength(1);
+    // 再開の ACK で承認のカードを開く口も、同じ条件の中で 1 回だけ作る。
+    expect(INDEX.match(/createAgentApprovalResume\(/g)).toHaveLength(1);
     expect(codeOf("ipc.ts")).toContain(
       'import type { LegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";',
     );
