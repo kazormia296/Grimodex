@@ -6814,29 +6814,40 @@ describe("registerIpcRouter AgentRun workspace switch", () => {
     },
   );
 
-  it("keeps Native untouched when the real panel follow cannot close a window", async () => {
-    const close = vi.fn(async () => false);
-    const t = await fixture({
-      panelWorkspace: createPanelWorkspaceFollow({
-        windows: {
-          panelLabelOf: () => null,
-          openLabels: () => ["panel-chat"],
-          close,
-          reopen: vi.fn(),
-        },
-        readLifecycle: async () => null,
-        readTrustedWorkspaces: async () => [],
-      }),
-    });
+  it.each([
+    ["open_workspace", { path: "/target" }],
+    ["restore_backup", { fileName: "grimodex-20260711-120000.db" }],
+    ["restore_recovery_candidate", { candidateId: "rc_auto_1" }],
+  ] as const)(
+    "keeps Native untouched for %s when the real panel follow cannot close a window",
+    async (command, args) => {
+      const close = vi.fn(async () => false);
+      const t = await fixture({
+        panelWorkspace: createPanelWorkspaceFollow({
+          windows: {
+            panelLabelOf: () => null,
+            openLabels: () => ["panel-chat"],
+            close,
+            reopen: vi.fn(),
+          },
+          readLifecycle: async () => null,
+          readTrustedWorkspaces: async () => [],
+        }),
+      });
 
-    await expect(t.invoke()).resolves.toEqual({
-      ok: false,
-      error: expect.stringMatching(/^PANEL_WINDOWS_STILL_OPEN:/),
-    });
-    expect(close).toHaveBeenCalledExactlyOnceWith("panel-chat", 10_000);
-    expect(t.openWorkspace).not.toHaveBeenCalled();
-    expect(t.maintenanceQuiesce).not.toHaveBeenCalled();
-  });
+      await expect(
+        invokeHandler()({ sender: {} }, command, args),
+      ).resolves.toEqual({
+        ok: false,
+        error: expect.stringMatching(/^PANEL_WINDOWS_STILL_OPEN:/),
+      });
+      expect(close).toHaveBeenCalledExactlyOnceWith("panel-chat", 10_000);
+      expect(t.openWorkspace).not.toHaveBeenCalled();
+      expect(t.restoreBackup).not.toHaveBeenCalled();
+      expect(t.restoreRecoveryCandidate).not.toHaveBeenCalled();
+      expect(t.maintenanceQuiesce).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([false, true])(
     "leaves all recorder methods untouched with disabled recording (dormant ports: %s)",

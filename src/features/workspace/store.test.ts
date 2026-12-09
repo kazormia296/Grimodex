@@ -1016,6 +1016,61 @@ describe("useWorkspaceStore", () => {
       }
     });
 
+    it("keeps the strict handling when a Ready notification during the wait drops the scope", async () => {
+      resetWorkspaceLifecycleProjectionForTest();
+      const path = "/workspace/current";
+      useWorkspaceStore.setState({
+        view: "editor",
+        activeWorkspacePath: path,
+        activeWorkspaceId: "current-id",
+        workspaceOpenRevision: 3,
+        workspaceHydrated: true,
+        workspaceLifecycleRevision: 7,
+        workspaceLifecycleStatus: "ready",
+        workspaceLifecycleActivation: "ready",
+        workspaceLifecycleBindingToken: "current-token",
+      });
+      setCurrentImeWorkspaceIdentity({ path, openRevision: 3 });
+      const endSwitch = vi.spyOn(recorder, "endWorkspaceSwitch");
+      const showError = vi
+        .spyOn(toast, "error")
+        .mockImplementation(() => "toast");
+      mockInvoke.mockImplementationOnce(async () => {
+        // 同じ token の、revision だけが進んだ通知。切替の待ちの間は画面の scope が落ちる。
+        applyWorkspaceLifecycleProjectionForTest(
+          useWorkspaceStore.getState,
+          useWorkspaceStore.setState,
+          {
+            schemaVersion: 1,
+            revision: 8,
+            status: "ready",
+            bindingToken: "current-token",
+            activation: "ready",
+          },
+        );
+        throw new Error("PANEL_WINDOWS_STILL_OPEN: panel close blocked");
+      });
+      try {
+        await expect(
+          useWorkspaceStore.getState().openWorkspace("/workspace/next"),
+        ).resolves.toBe("failed");
+        expect(useWorkspaceStore.getState()).toMatchObject({
+          view: "launcher",
+          workspaceHydrated: false,
+          workspaceSwitchInProgress: false,
+        });
+        expect(endSwitch).toHaveBeenCalledExactlyOnceWith({
+          restoreBinding: false,
+        });
+        expect(getCurrentImeWorkspaceIdentity()).toBeNull();
+        expect(isQuiescenceLeaseActive()).toBe(false);
+      } finally {
+        endSwitch.mockRestore();
+        showError.mockRestore();
+        resetWorkspaceLifecycleProjectionForTest();
+      }
+    });
+
     it("moves a panel-blocked startup Open to the launcher", async () => {
       useWorkspaceStore.setState({ view: "loading", workspaceHydrated: false });
       const showError = vi
