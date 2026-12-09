@@ -1,0 +1,638 @@
+// @vitest-environment happy-dom
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { getTableColumns, getTableName } from "drizzle-orm";
+import { toast } from "sonner";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import {
+  codexDetailDefinitions,
+  codexDetailValues,
+  codexEntries,
+  codexEntryPhases,
+  codexPhaseDetailOverrides,
+  codexTypes,
+} from "@/db/schema";
+import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
+import { useTreeStore, type TreeNodeData } from "@/features/tree/treeStore";
+import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
+import {
+  discardAllAutoSaves,
+  hasAnyPendingOrFailedAutoSave,
+} from "@/hooks/useAutoSave";
+import {
+  hasExternalEditConflictForId,
+  hasExternalEditConflictForKind,
+} from "@/lib/externalEditConflictRegistry";
+import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
+import type { CodexEntry } from "../api";
+import { usePhaseStore } from "../phaseStore";
+import { DetailsSection } from "./DetailsSection";
+import { DetailsTab } from "./DetailsTab";
+
+const sqlite = process.getBuiltinModule("node:sqlite");
+const entry = {
+  id: "entry-1",
+  projectId: "project-1",
+  type: "character",
+  summary: "Base の要約",
+  content: "{}",
+} as CodexEntry;
+const otherEntry = { ...entry, id: "entry-2" };
+const phaseId = "phase-1";
+const otherPhase = "phase-2";
+const sceneId = "scene-1";
+const fieldId = "field-1";
+const neighborId = "field-2";
+const original = "最初の値";
+const local = "入力した値";
+const remote = "外で保存した値";
+const phaseSummary = "段階の要約";
+const bannerId = "external-edit-conflict";
+const versionConflict = { ok: false, error: "phase version conflict" };
+let db: DatabaseSync;
+
+type Payload = {
+  operation: string;
+  phaseId: string;
+  baseVersion: number;
+  detailOverrides: { definitionId: string; value: string | null }[];
+};
+
+function savedPhase(id = phaseId) {
+  const row = db
+    .prepare("SELECT * FROM codex_entry_phases WHERE id = ?")
+    .get(id);
+  if (!row) throw new Error(`Missing fixture phase: ${id}`);
+  return row;
+}
+
+function savedValue(id = fieldId, target = phaseId) {
+  return db
+    .prepare(
+      "SELECT value FROM codex_phase_detail_overrides WHERE phase_id = ? AND definition_id = ?",
+    )
+    .get(target, id)?.value;
+}
+
+// The native boundary checks the Phase version and replaces the entire collection.
+function persist(payload: Payload) {
+  const phase = savedPhase(payload.phaseId);
+  if (phase.version !== payload.baseVersion) return versionConflict;
+  expect(payload.operation).toBe("phase.aggregate");
+  expect(payload).not.toHaveProperty("summaryOverride");
+  expect(payload).not.toHaveProperty("contentOverride");
+  db.prepare("DELETE FROM codex_phase_detail_overrides WHERE phase_id = ?").run(
+    payload.phaseId,
+  );
+  for (const row of payload.detailOverrides) {
+    db.prepare("INSERT INTO codex_phase_detail_overrides VALUES (?, ?, ?)").run(
+      payload.phaseId,
+      row.definitionId,
+      row.value,
+    );
+  }
+  bumpVersion(payload.phaseId);
+  return { ok: true };
+}
+
+const mutate = vi.fn(persist);
+function readRows(sql: string, params: SQLInputValue[]) {
+  // Drizzle's joined detail read has duplicate column names.
+  return {
+    ok: true,
+    value: { rows: db.prepare(`SELECT * FROM (${sql})`).all(...params) },
+  };
+}
+const read = vi.fn(async (sql: string, params: SQLInputValue[]) =>
+  readRows(sql, params),
+);
+
+function seedPhase(id: string, entryId = entry.id) {
+  db.prepare(
+    "INSERT INTO codex_entry_phases (id, entry_id, label, anchor_node_id, summary_override, content_override, version) VALUES (?, ?, ?, ?, ?, ?, 1)",
+  ).run(id, entryId, "第一部", sceneId, phaseSummary, "{}");
+  db.prepare("INSERT INTO codex_phase_detail_overrides VALUES (?, ?, ?)").run(
+    id,
+    fieldId,
+    original,
+  );
+}
+
+function seedNeighbor() {
+  db.prepare(
+    "INSERT INTO codex_detail_definitions SELECT ?, project_id, type_slug, ?, field_type, field_config, 1, include_in_context, version, created_at, updated_at FROM codex_detail_definitions WHERE id = ?",
+  ).run(neighborId, "隣の欄", fieldId);
+  db.prepare("INSERT INTO codex_phase_detail_overrides VALUES (?, ?, ?)").run(
+    phaseId,
+    neighborId,
+    original,
+  );
+}
+
+function bumpVersion(id = phaseId) {
+  db.prepare(
+    "UPDATE codex_entry_phases SET version = version + 1 WHERE id = ?",
+  ).run(id);
+}
+
+function externalWrite(value: string | null = remote, id = fieldId) {
+  db.prepare(
+    "UPDATE codex_phase_detail_overrides SET value = ? WHERE phase_id = ? AND definition_id = ?",
+  ).run(value, phaseId, id);
+  bumpVersion();
+}
+
+beforeEach(() => {
+  db = new sqlite.DatabaseSync(":memory:");
+  for (const table of [
+    codexEntries,
+    codexDetailDefinitions,
+    codexDetailValues,
+    codexEntryPhases,
+    codexPhaseDetailOverrides,
+    codexTypes,
+  ]) {
+    const columns = Object.values(getTableColumns(table)).map(
+      (col) => `"${col.name}"`,
+    );
+    db.exec(`CREATE TABLE ${getTableName(table)} (${columns.join(",")})`);
+  }
+  for (const item of [entry, otherEntry]) {
+    db.prepare("INSERT INTO codex_entries (id, project_id) VALUES (?, ?)").run(
+      item.id,
+      item.projectId,
+    );
+  }
+  db.prepare(
+    `INSERT INTO codex_detail_definitions
+    (id, project_id, type_slug, name, field_type, sort_order, include_in_context, version)
+    VALUES (?, ?, ?, '口調', 'text', 0, 0, 0)`,
+  ).run(fieldId, entry.projectId, entry.type);
+  seedPhase(phaseId);
+  mutate.mockReset();
+  read.mockReset();
+  publishCurrentProjectId(entry.projectId);
+  setCurrentWorkspaceIdentity({
+    path: "/detail-conflict-test.gdx",
+    openRevision: 1,
+  });
+  Object.defineProperty(window, "grimodex", {
+    configurable: true,
+    value: {
+      shell: "electron",
+      invoke: async (
+        command: string,
+        args: { sql: string; params: SQLInputValue[]; payload: Payload },
+      ) => {
+        if (command === "db_execute") return read(args.sql, args.params);
+        if (command === "codex_mutate") return mutate(args.payload);
+        throw new Error(`Unexpected IPC: ${command}`);
+      },
+    },
+  });
+});
+
+afterEach(async () => {
+  discardAllAutoSaves();
+  await act(async () => cleanup());
+  for (const id of [fieldId, neighborId]) {
+    discardDetachedDrafts(`codex:${entry.id}:override:${phaseId}:${id}`);
+  }
+  useExternalWriteStore.getState().clear();
+  useEditorSessionStore.getState().resetForProject();
+  useGlobalHistoryStore.getState().clear();
+  usePhaseStore.getState().resetForProject();
+  useTreeStore.setState({ activeSceneId: undefined });
+  publishCurrentProjectId(null);
+  setCurrentWorkspaceIdentity(null);
+  Reflect.deleteProperty(window, "grimodex");
+  db.close();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+function PhaseDetails({
+  item = entry,
+  id = phaseId,
+}: {
+  item?: CodexEntry;
+  id?: string;
+}) {
+  const phase = usePhaseStore((state) =>
+    state.phasesByEntry[item.id]?.find((p) => p.id === id),
+  );
+  return <DetailsSection entry={item} activePhase={phase} />;
+}
+
+const fieldTestId = (id = fieldId) => `detail-field-override-input-${id}`;
+const input = (id = fieldId) =>
+  screen.getByTestId<HTMLInputElement>(fieldTestId(id));
+const typeValue = (value = local, id = fieldId) =>
+  fireEvent.change(input(id), { target: { value } });
+const blur = (id = fieldId) =>
+  act(async () => {
+    fireEvent.blur(input(id));
+  });
+function banner(control: HTMLElement = input()) {
+  const next = control.nextElementSibling;
+  return next?.getAttribute("data-testid") === bannerId
+    ? (next as HTMLElement)
+    : null;
+}
+const actionButton = (action: "keep" | "reload", control?: HTMLElement) => {
+  const conflict = banner(control);
+  expect(conflict).not.toBeNull();
+  return within(conflict!).getByTestId(`external-edit-${action}`);
+};
+const choose = (action: "keep" | "reload", control?: HTMLElement) =>
+  act(async () => {
+    fireEvent.click(actionButton(action, control));
+  });
+
+async function mountDetails(expected = original) {
+  await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+  const view = render(<PhaseDetails />);
+  expect(await screen.findByTestId(fieldTestId())).toHaveValue(expected);
+  return view;
+}
+
+async function saveOutcome() {
+  let failure: unknown;
+  await act(async () => {
+    try {
+      await flushStrictQuiescence();
+    } catch (error) {
+      failure = error;
+    }
+  });
+  return failure;
+}
+
+const expectedSaveFailure = expect.objectContaining({
+  name: "StrictQuiescenceError",
+  failures: expect.arrayContaining([
+    expect.objectContaining({ stage: "autosave" }),
+  ]),
+});
+
+it("段階の上書き欄が blur で競合しても、保存待ちと再表示時の入力を残す", async () => {
+  const view = await mountDetails();
+  typeValue();
+  expect(input()).toHaveValue(local);
+  externalWrite();
+  await blur();
+  expect(mutate).toHaveBeenCalledWith(
+    expect.objectContaining({
+      operation: "phase.aggregate",
+      baseVersion: 1,
+      phaseId,
+      detailOverrides: [{ definitionId: fieldId, value: local }],
+    }),
+  );
+  expect(mutate).toHaveReturnedWith(versionConflict);
+
+  const failure = await saveOutcome();
+  const pending = hasAnyPendingOrFailedAutoSave();
+  expect(input()).toHaveValue(local);
+  view.unmount();
+  await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+  render(<PhaseDetails />);
+  await screen.findByTestId(fieldTestId());
+  expect({ saveFailure: failure, pending, reopened: input().value }).toEqual({
+    saveFailure: expectedSaveFailure,
+    pending: true,
+    reopened: local,
+  });
+  expect(banner()).toBeInTheDocument();
+  expect(savedValue()).toBe(remote);
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+it("隣の欄だけが変わった時は新しい版で一度だけ送り直し、隣の変更を残す", async () => {
+  seedNeighbor();
+  await mountDetails();
+  typeValue();
+  externalWrite(remote, neighborId);
+  mutate.mockImplementationOnce(persist).mockImplementationOnce((payload) => {
+    expect(usePhaseStore.getState().detailOverrides[phaseId]).toContainEqual({
+      phaseId,
+      definitionId: neighborId,
+      value: remote,
+    });
+    return persist(payload);
+  });
+  await blur();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 2]);
+  expect(banner()).not.toBeInTheDocument();
+  expect(savedValue()).toBe(local);
+  expect(savedValue(neighborId)).toBe(remote);
+  expect(input(neighborId)).toHaveValue(remote);
+  expect(await saveOutcome()).toBeUndefined();
+});
+
+it("自動の送り直しも競合したら、再度送らずに帯を出す", async () => {
+  seedNeighbor();
+  await mountDetails();
+  typeValue();
+  externalWrite(remote, neighborId);
+  mutate.mockImplementationOnce(persist).mockImplementationOnce((payload) => {
+    externalWrite("隣の二度目の変更", neighborId);
+    return persist(payload);
+  });
+  await blur();
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 2]);
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  expect(savedValue()).toBe(original);
+  expect(savedValue(neighborId)).toBe("隣の二度目の変更");
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(mutate).toHaveBeenCalledTimes(2);
+});
+
+it("同じ欄が null から空文字に変わった時は、表示が同じでも自動で送り直さない", async () => {
+  externalWrite(null);
+  await mountDetails("");
+  typeValue();
+  externalWrite("");
+  await blur();
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  expect(savedValue()).toBe("");
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+async function conflict() {
+  typeValue();
+  externalWrite();
+  await blur();
+  expect(banner()).toBeInTheDocument();
+}
+
+it("同じ欄の競合では直下の帯を出し、打ち足しや流しでも書き直さない", async () => {
+  await mountDetails();
+  await conflict();
+  vi.useFakeTimers();
+  typeValue("打ち足し");
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  vi.useRealTimers();
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(input()).toHaveValue("打ち足し");
+  expect(savedValue()).toBe(remote);
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+it("保持は最新の版でその欄だけを書き、隣の欄・要約・本文を変えない", async () => {
+  seedNeighbor();
+  await mountDetails();
+  await conflict();
+  externalWrite(remote, neighborId);
+  db.prepare(
+    "UPDATE codex_entry_phases SET summary_override = ?, content_override = ?, version = version + 1 WHERE id = ?",
+  ).run("外の要約", "外の本文", phaseId);
+  await choose("keep");
+  expect(mutate.mock.calls.map(([p]) => p.baseVersion)).toEqual([1, 4]);
+  expect(savedValue()).toBe(local);
+  expect(savedValue(neighborId)).toBe(remote);
+  expect(savedPhase()).toMatchObject({
+    summary_override: "外の要約",
+    content_override: "外の本文",
+  });
+  expect(banner()).not.toBeInTheDocument();
+  expect(await saveOutcome()).toBeUndefined();
+});
+
+it("保持の書き込み直前に版が進むと帯と下書きが残る", async () => {
+  seedNeighbor();
+  await mountDetails();
+  await conflict();
+  mutate.mockImplementationOnce((payload) => {
+    externalWrite("保持中の変更", neighborId);
+    return persist(payload);
+  });
+  await choose("keep");
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  expect(savedValue()).toBe(remote);
+  expect(savedValue(neighborId)).toBe("保持中の変更");
+  expect(mutate).toHaveBeenCalledTimes(2);
+});
+
+it("再読み込みは読めてから適用し、読めない間は下書きを残す", async () => {
+  await mountDetails();
+  await conflict();
+  read.mockRejectedValue(new Error("読み込み失敗"));
+  await choose("reload");
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  read.mockImplementation(async (sql, params) => readRows(sql, params));
+  await choose("reload");
+  expect(input()).toHaveValue(remote);
+  expect(banner()).not.toBeInTheDocument();
+  expect(await saveOutcome()).toBeUndefined();
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+it("再読み込み中に打ち足した値を差し替えない", async () => {
+  await mountDetails();
+  await conflict();
+  let finishRead!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    finishRead = resolve;
+  });
+  read.mockImplementationOnce(async (sql, params) => {
+    await gate;
+    return readRows(sql, params);
+  });
+  const reload = actionButton("reload");
+  fireEvent.click(reload);
+  expect(reload).toBeDisabled();
+  typeValue("読み込み中の入力");
+  await act(async () => finishRead());
+  expect(reload).toBeEnabled();
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue("読み込み中の入力");
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+it("外で行が消えても帯と下書きを表示し、再読み込みで欠落を受け入れる", async () => {
+  await mountDetails();
+  typeValue();
+  db.prepare("DELETE FROM codex_phase_detail_overrides WHERE phase_id = ?").run(
+    phaseId,
+  );
+  bumpVersion();
+  await blur();
+  expect(banner()).toBeInTheDocument();
+  expect(input()).toHaveValue(local);
+  expect(savedValue()).toBeUndefined();
+  await choose("reload");
+  expect(screen.queryByTestId(fieldTestId())).not.toBeInTheDocument();
+  expect(
+    screen.getByTestId(`detail-field-override-add-${fieldId}`),
+  ).toBeInTheDocument();
+  expect(await saveOutcome()).toBeUndefined();
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+it("二つの欄の競合は独立し、片方の保持で他方の行も帯も変わらない", async () => {
+  seedNeighbor();
+  await mountDetails();
+  typeValue();
+  typeValue("隣の下書き", neighborId);
+  externalWrite();
+  externalWrite("外の隣の値", neighborId);
+  await act(async () => {
+    fireEvent.blur(input());
+    fireEvent.blur(input(neighborId));
+  });
+  expect(screen.getAllByTestId(bannerId)).toHaveLength(2);
+  await choose("keep");
+  expect(banner()).not.toBeInTheDocument();
+  expect(banner(input(neighborId))).toBeInTheDocument();
+  expect(input(neighborId)).toHaveValue("隣の下書き");
+  expect(savedValue(neighborId)).toBe("外の隣の値");
+  expect(savedValue()).toBe(local);
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(mutate).toHaveBeenCalledTimes(3);
+});
+
+it.each(["段階", "項目"])(
+  "%sを切り替えて戻ると下書きと帯が復元する",
+  async (target) => {
+    seedPhase(otherPhase, target === "段階" ? entry.id : otherEntry.id);
+    await usePhaseStore.getState().loadPhasesForEntry(otherEntry.id);
+    const view = await mountDetails();
+    await conflict();
+    view.rerender(
+      <PhaseDetails
+        item={target === "段階" ? entry : otherEntry}
+        id={otherPhase}
+      />,
+    );
+    expect(await screen.findByTestId(fieldTestId())).toHaveValue(original);
+    expect(banner()).not.toBeInTheDocument();
+    view.rerender(<PhaseDetails />);
+    expect(await screen.findByTestId(fieldTestId())).toHaveValue(local);
+    expect(banner()).toBeInTheDocument();
+    expect(savedValue()).toBe(remote);
+    expect(savedValue(fieldId, otherPhase)).toBe(original);
+    expect(mutate).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("blur せずに段階を切り替えた時は、元の段階へ保存する", async () => {
+  seedPhase(otherPhase);
+  const view = await mountDetails();
+  typeValue();
+  await act(async () => view.rerender(<PhaseDetails id={otherPhase} />));
+  expect(input()).toHaveValue(original);
+  expect(savedValue()).toBe(local);
+  expect(savedValue(fieldId, otherPhase)).toBe(original);
+  expect(mutate).toHaveBeenCalledTimes(1);
+});
+
+it("選択の上書きも競合し、保持と再読み込みを選べる", async () => {
+  db.prepare(
+    "UPDATE codex_detail_definitions SET field_type = 'dropdown', field_config = ? WHERE id = ?",
+  ).run(JSON.stringify({ options: [original, local, remote] }), fieldId);
+  await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+  render(<PhaseDetails />);
+  const select = await screen.findByTestId<HTMLSelectElement>(
+    `detail-field-override-select-${fieldId}`,
+  );
+  expect(select).toHaveValue(original);
+  const selectLocal = () =>
+    act(async () => {
+      fireEvent.change(select, { target: { value: local } });
+    });
+  externalWrite();
+  await selectLocal();
+  expect(select).toHaveValue(local);
+  expect(banner(select)).toBeInTheDocument();
+  await choose("reload", select);
+  expect(select).toHaveValue(remote);
+  expect(banner(select)).not.toBeInTheDocument();
+  externalWrite(original);
+  await selectLocal();
+  expect(banner(select)).toBeInTheDocument();
+  await choose("keep", select);
+  expect(savedValue()).toBe(local);
+  expect(banner(select)).not.toBeInTheDocument();
+  expect(await saveOutcome()).toBeUndefined();
+});
+
+it("欄の競合を項目・場面の守りに数えず、保持は段階の帯と要約の下書きを残す", async () => {
+  const scene = {
+    id: sceneId,
+    projectId: entry.projectId,
+    parentId: null,
+    nodeType: "scene",
+    sortOrder: "a0",
+  } as TreeNodeData;
+  usePhaseStore.getState().recomputeSceneOrder([scene]);
+  useTreeStore.setState({ activeSceneId: sceneId });
+  await usePhaseStore.getState().loadPhasesForEntry(entry.id);
+  render(
+    <DetailsTab
+      entry={entry}
+      summary={entry.summary ?? ""}
+      onSummaryChange={vi.fn()}
+      onContentChange={vi.fn()}
+    />,
+  );
+  await screen.findByTestId(fieldTestId());
+  await conflict();
+  expect(hasExternalEditConflictForId(entry.id)).toBe(false);
+  expect(hasExternalEditConflictForKind("tree", { includeLegacy: true })).toBe(
+    false,
+  );
+  const summary = screen.getByDisplayValue(phaseSummary);
+  fireEvent.change(summary, { target: { value: "要約の下書き" } });
+  act(() =>
+    useExternalWriteStore.getState().pushConflict({
+      documentKey: { kind: "codex", id: entry.id, phaseId },
+      sceneId: entry.id,
+      domain: "codex",
+      opType: "phase.update",
+      entityId: phaseId,
+    }),
+  );
+  expect(screen.getAllByTestId(bannerId)).toHaveLength(2);
+  await choose("keep");
+  expect(banner()).not.toBeInTheDocument();
+  expect(screen.getAllByTestId(bannerId)).toHaveLength(1);
+  expect(summary).toHaveValue("要約の下書き");
+  expect(savedValue()).toBe(local);
+  expect(savedPhase().summary_override).toBe(phaseSummary);
+  expect(mutate).toHaveBeenCalledTimes(2);
+});
+
+it("競合でない失敗は通知して下書きを残し、次の流しで再試行する", async () => {
+  await mountDetails();
+  const notify = vi.spyOn(toast, "error");
+  mutate.mockReturnValueOnce({ ok: false, error: "一時的な書き込み失敗" });
+  typeValue();
+  await blur();
+  expect(notify).toHaveBeenCalledWith(
+    expect.stringContaining("一時的な書き込み失敗"),
+  );
+  expect(input()).toHaveValue(local);
+  expect(banner()).not.toBeInTheDocument();
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+  expect(savedValue()).toBe(original);
+  expect(await saveOutcome()).toBeUndefined();
+  expect(savedValue()).toBe(local);
+  expect(hasAnyPendingOrFailedAutoSave()).toBe(false);
+  expect(mutate).toHaveBeenCalledTimes(2);
+});

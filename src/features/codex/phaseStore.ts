@@ -81,7 +81,8 @@ export interface PhaseState {
     phaseId: string,
     definitionId: string,
     value: string | null,
-    opts?: { baseVersion?: number },
+    /** 下書きを持つ欄へ競合や保存失敗を返し、通知を任せる。 */
+    opts?: { baseVersion?: number; throwOnConflict?: boolean },
   ): Promise<void>;
   deleteDetailOverride(
     phaseId: string,
@@ -870,17 +871,24 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         ? (get().phasesByEntry[entryId] ?? []).find((p) => p.id === phaseId)
         : undefined) ?? (await phaseApi.getPhase(phaseId));
     if (!phase) {
+      if (opts?.throwOnConflict) throw new PhaseVersionConflictError(phaseId);
       toast.error(i18next.t("phase.updateMissing"));
       return;
     }
     const loadedVersion = opts?.baseVersion ?? phase.version;
+    // store の版と集合は別々に更新され得る。版つきの下書き保存では、
+    // 照合版を進めずに DB の集合から exact-after を作る。
+    const existing = opts?.throwOnConflict
+      ? await phaseApi.listDetailOverridesByPhase(phaseId)
+      : (get().detailOverrides[phaseId] ?? []);
+    if (opts?.throwOnConflict && get().projectEpoch !== epoch)
+      throw new Error("Phase project changed before saving the override");
     invalidatePhaseEntryLoads(entryId);
-    const beforeOverride = (get().detailOverrides[phaseId] ?? []).find(
+    const beforeValue = existing.find(
       (ov) => ov.definitionId === definitionId,
-    );
-    const beforeValue = beforeOverride ? beforeOverride.value : undefined;
+    )?.value;
     const detailOverrides = [
-      ...(get().detailOverrides[phaseId] ?? [])
+      ...existing
         .filter((ov) => ov.definitionId !== definitionId)
         .map((ov) => ({
           definitionId: ov.definitionId,
@@ -897,6 +905,7 @@ export const usePhaseStore = create<PhaseState>()((set, get) => ({
         detailOverrides,
       });
     } catch (error) {
+      if (opts?.throwOnConflict) throw error;
       if (error instanceof PhaseVersionConflictError) {
         toast.error(i18next.t("phase.editConflict"));
       } else {

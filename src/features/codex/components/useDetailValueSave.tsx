@@ -20,6 +20,7 @@ import { DetailValueVersionConflictError } from "../detailOcc";
 export interface DetailValueBase {
   value: string | null;
   version: number | null;
+  missing?: boolean;
 }
 
 export interface DetailValueFieldProps {
@@ -102,8 +103,10 @@ interface DetailRowSaveOptions {
   read: () => Promise<DetailValueBase>;
   write: (value: string, version: number | null) => Promise<DetailValueBase>;
   isConflict: (error: unknown) => boolean;
-  normalize: (value: string | null) => string;
-  onSaved: (row: DetailValueBase) => void;
+  normalize: (value: string | null) => string | null;
+  onSaved?: (row: DetailValueBase) => void;
+  followInitial?: boolean;
+  retryOnKeep?: boolean;
 }
 
 export function useDetailRowSave({
@@ -116,6 +119,8 @@ export function useDetailRowSave({
   isConflict,
   normalize,
   onSaved,
+  followInitial = false,
+  retryOnKeep = true,
 }: DetailRowSaveOptions) {
   const { t } = useTranslation();
   const documentKey = useMemo(
@@ -165,8 +170,13 @@ export function useDetailRowSave({
       const saved = await write(snapshot, base.version).catch(
         async (error: unknown) => {
           if (!isConflict(error)) throw error;
+          if (!retryOnKeep && base.conflicted) return conflict();
           const latest = await read().catch(() => null);
-          if (!latest || normalize(latest.value) !== normalize(base.value))
+          if (
+            !latest ||
+            (!base.missing && latest.missing) ||
+            normalize(latest.value) !== normalize(base.value)
+          )
             return conflict();
           return write(snapshot, latest.version).catch(
             (retryError: unknown) => {
@@ -177,7 +187,7 @@ export function useDetailRowSave({
         },
       );
       baseRef.current = saved;
-      onSaved(saved);
+      onSaved?.(saved);
     },
     2000,
     {
@@ -190,7 +200,15 @@ export function useDetailRowSave({
       },
     },
   );
-  const { schedule, flush, pause, resume, cancel } = autoSave;
+  const { schedule, flush, pause, resume, cancel, status } = autoSave;
+  const { value: incoming, version, missing } = initial;
+  useEffect(() => {
+    if (!followInitial || status() !== "clean") return;
+    baseRef.current = { value: incoming, version, missing };
+    valueRef.current = incoming ?? "";
+    setValue(valueRef.current);
+  }, [followInitial, incoming, version, missing, status]);
+
   useEffect(() => {
     if (conflicted || baseRef.current.conflicted) pause();
     else resume();
@@ -243,7 +261,7 @@ export function useDetailRowSave({
         cancel();
         baseRef.current = latest;
         replace(latest.value ?? "");
-        onSaved(latest);
+        onSaved?.(latest);
         drop();
         resume();
       }}
@@ -252,11 +270,23 @@ export function useDetailRowSave({
 
   const change = (next: string) => {
     editGeneration.current++;
+    if (
+      followInitial &&
+      status() !== "saving" &&
+      !baseRef.current.conflicted &&
+      next === (baseRef.current.value ?? "")
+    ) {
+      cancel();
+      baseRef.current = initial;
+      show(initial.value ?? "");
+      return;
+    }
     show(next);
     schedule();
   };
 
   return {
+    hasDraft: status() !== "clean" || conflicted,
     value,
     editorKey,
     banner,
