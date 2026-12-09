@@ -2151,6 +2151,29 @@ describe("agent approval exchange", () => {
     }
   });
 
+  it("refuses a new participant approval without the participant basis even with no card builder", async () => {
+    const participants = await participantApproval();
+    participants.preview.mockRejectedValue(new Error("preview unavailable"));
+    const target = await participants.options.readTarget({
+      projectId: "project-1",
+      toolName: participants.options.toolName,
+      modelInput: participants.options.input,
+    });
+    if (!target) throw new Error("participant target is missing");
+    const f = makeFixture({
+      ...participants.options,
+      target,
+      buildCard: undefined,
+    });
+    await f.appendToolCall();
+    const openApproval = vi.spyOn(f.port, "openApproval");
+    await expect(f.exchange.request(f.request)).resolves.toEqual({
+      kind: "refused",
+      reason: "input_unsupported",
+    });
+    expect(openApproval).not.toHaveBeenCalled();
+  });
+
   it("supersedes an approved participant card when hidden changes before the reread", async () => {
     const participants = await participantApproval();
     const f = makeFixture(participants.options);

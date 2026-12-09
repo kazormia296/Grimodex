@@ -1605,7 +1605,17 @@ describe("createAgentApprovalTargetReader", () => {
 
   it("passes the same reader observation through the real exchange to pending for all 14 tools", async () => {
     const { readDb } = makeDb();
-    const readTarget = createAgentApprovalTargetReader({ readDb });
+    // 製品と同じく、参加者の予告の口を持つ読み手にする（参加者の hash が無いと開かない）。
+    const readTarget = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: {
+        backend: {
+          agentEventParticipantsPreview: vi
+            .fn()
+            .mockResolvedValue(JSON.stringify(participantsPreview)),
+        },
+      },
+    });
     for (const toolName of AGENT_APPROVAL_PROTECTED_TOOLS) {
       const modelInput = inputFor(toolName);
       const target = await readTarget(requestFor("p1", toolName, modelInput));

@@ -450,6 +450,16 @@ function createLiveWait(
   return live;
 }
 
+function lacksParticipantsBasis(
+  toolName: string,
+  target: AgentApprovalTarget,
+): boolean {
+  return (
+    toolName === "set_event_participants" &&
+    !target.basis?.some(({ sourceKind }) => sourceKind === "event_participants")
+  );
+}
+
 export function createAgentApprovalExchange<
   TGrant extends AgentApprovalGrantLike,
 >(dependencies: AgentApprovalExchangeDependencies<TGrant>) {
@@ -860,6 +870,9 @@ export function createAgentApprovalExchange<
           return { kind: "refused", reason: "input_unsupported" };
         }
       }
+      // 参加者の hash が無い承認は、カードを作る部品の有無に関係なく開かない。
+      if (lacksParticipantsBasis(captured.toolName, target))
+        return { kind: "refused", reason: "input_unsupported" };
 
       try {
         await dependencies.port.updateToolCall(
@@ -973,14 +986,7 @@ export function createAgentApprovalExchange<
       // JSON 複製では Map の中身が失われる。
       const cardFacts = resolved.cardFacts;
       const target = snapshotObservation(resolved);
-      if (
-        toolName === "set_event_participants" &&
-        !target.basis?.some(
-          ({ sourceKind }) => sourceKind === "event_participants",
-        )
-      ) {
-        return unavailable;
-      }
+      if (lacksParticipantsBasis(toolName, target)) return unavailable;
       if (!sameBasis(basis, target.basis)) return { kind: "superseded" };
       if (
         typeof target.summary !== "string" ||
