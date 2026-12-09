@@ -18,33 +18,73 @@ const interactionStates = [
   "expired",
   "cancelled",
 ] as const;
+const savedResults = ["none", "success", "error"] as const;
 
 type WriteRow =
   `${ApprovalLedgerInput["interactionState"]}/${ApprovalLedgerInput["capabilityState"]}/${ApprovalLedgerInput["executionState"]}`;
+type ExpectedResults = readonly [
+  ApprovalLedgerAction,
+  ApprovalLedgerAction,
+  ApprovalLedgerAction,
+];
 
-// 第5節。結果のペアは checkpoint 結果なし／ありの順。
+// DR-A3R-23 と第5節。結果は「なし／成功／失敗」の順。
 const writeTable: Partial<
-  Record<
-    WriteRow,
-    ApprovalLedgerAction | readonly [ApprovalLedgerAction, ApprovalLedgerAction]
-  >
+  Record<WriteRow, ApprovalLedgerAction | ExpectedResults>
 > = {
-  "none/not_issued/pending": ["execute", "reuse_result"],
-  "none/awaiting_approval/pending": "fixed_unexecuted",
+  "none/not_issued/pending": [
+    "fixed_unexecuted",
+    "stop_and_show",
+    "reuse_result",
+  ],
+  "none/awaiting_approval/pending": [
+    "fixed_unexecuted",
+    "stop_and_show",
+    "fixed_unexecuted",
+  ],
+  "none/issued/pending": ["fixed_unexecuted", "stop_and_show", "reuse_result"],
+  "none/consumed/pending": "stop_and_show",
+  "none/issued/failed": ["stop_and_show", "stop_and_show", "reuse_result"],
+  "none/consumed/failed": ["stop_and_show", "stop_and_show", "reuse_result"],
+  "none/consumed/committed": [
+    "fixed_executed",
+    "reuse_result",
+    "fixed_executed",
+  ],
   "pending/not_issued/pending": "reissue_card",
   "pending/awaiting_approval/pending": "reissue_card",
-  "approved/not_issued/pending": "fixed_unexecuted",
-  "approved/awaiting_approval/pending": "fixed_unexecuted",
-  "approved/issued/pending": "fixed_unexecuted",
+  "approved/not_issued/pending": [
+    "fixed_unexecuted",
+    "stop_and_show",
+    "fixed_unexecuted",
+  ],
+  "approved/awaiting_approval/pending": [
+    "fixed_unexecuted",
+    "stop_and_show",
+    "fixed_unexecuted",
+  ],
+  "approved/issued/pending": [
+    "fixed_unexecuted",
+    "stop_and_show",
+    "fixed_unexecuted",
+  ],
   "approved/consumed/pending": "stop_and_show",
   "approved/not_issued/committed": "fixed_executed",
   "approved/awaiting_approval/committed": "fixed_executed",
   "approved/issued/committed": "fixed_executed",
   "approved/consumed/committed": "fixed_executed",
-  "approved/not_issued/failed": "fixed_failed",
-  "approved/awaiting_approval/failed": "fixed_failed",
-  "approved/issued/failed": "fixed_failed",
-  "approved/consumed/failed": "fixed_failed",
+  "approved/not_issued/failed": [
+    "fixed_failed",
+    "stop_and_show",
+    "fixed_failed",
+  ],
+  "approved/awaiting_approval/failed": [
+    "fixed_failed",
+    "stop_and_show",
+    "fixed_failed",
+  ],
+  "approved/issued/failed": ["fixed_failed", "stop_and_show", "fixed_failed"],
+  "approved/consumed/failed": ["fixed_failed", "stop_and_show", "fixed_failed"],
   "rejected/not_issued/pending": "fixed_rejected",
   "rejected/awaiting_approval/pending": "fixed_rejected",
   "rejected/issued/pending": "fixed_rejected",
@@ -58,6 +98,9 @@ const writeTable: Partial<
   "expired/issued/pending": "fixed_expired",
   "expired/consumed/pending": "fixed_expired",
 };
+const proposalRows: Partial<Record<WriteRow, ExpectedResults>> = {
+  "none/consumed/committed": ["stop_and_show", "reuse_result", "stop_and_show"],
+};
 
 const baseEntry: ApprovalLedgerInput = {
   toolCallId: "tool",
@@ -65,36 +108,39 @@ const baseEntry: ApprovalLedgerInput = {
   interactionState: "none",
   capabilityState: "not_issued",
   executionState: "pending",
-  hasCheckpointResult: false,
+  savedResult: "none",
+  isProposal: false,
 };
 
 const combinations = interactionStates.flatMap((interactionState) =>
   AGENT_RUN_CAPABILITY_STATES.flatMap((capabilityState) =>
     AGENT_RUN_EXECUTION_STATES.flatMap((executionState) =>
-      [false, true].map((hasCheckpointResult) => ({
-        ...baseEntry,
-        interactionState,
-        capabilityState,
-        executionState,
-        hasCheckpointResult,
-      })),
+      savedResults.flatMap((savedResult) =>
+        [false, true].map((isProposal) => ({
+          ...baseEntry,
+          interactionState,
+          capabilityState,
+          executionState,
+          savedResult,
+          isProposal,
+        })),
+      ),
     ),
   ),
 );
 
 describe("reconcileApprovalLedger", () => {
   const caseLabel =
-    "$interactionState/$capabilityState/$executionState checkpoint=$hasCheckpointResult";
+    "$interactionState/$capabilityState/$executionState 結果=$savedResult 提案=$isProposal";
 
   it.each(combinations)(`write ${caseLabel}`, (entry) => {
+    const key: WriteRow = `${entry.interactionState}/${entry.capabilityState}/${entry.executionState}`;
     const row =
-      writeTable[
-        `${entry.interactionState}/${entry.capabilityState}/${entry.executionState}`
-      ];
+      (entry.isProposal ? proposalRows[key] : undefined) ?? writeTable[key];
     const action =
       typeof row === "string"
         ? row
-        : (row?.[Number(entry.hasCheckpointResult)] ?? "stop_and_show");
+        : (row?.[savedResults.indexOf(entry.savedResult)] ?? "stop_and_show");
     expect(reconcileApprovalLedger([entry])).toEqual([
       { toolCallId: "tool", action },
     ]);
@@ -104,9 +150,9 @@ describe("reconcileApprovalLedger", () => {
     it.each(combinations)(caseLabel, (entry) => {
       const action =
         entry.interactionState === "none" && entry.executionState === "pending"
-          ? entry.hasCheckpointResult
-            ? "reuse_result"
-            : "execute"
+          ? entry.savedResult === "none"
+            ? "execute"
+            : "reuse_result"
           : "stop_and_show";
       expect(reconcileApprovalLedger([{ ...entry, kind }])).toEqual([
         { toolCallId: "tool", action },
@@ -114,11 +160,37 @@ describe("reconcileApprovalLedger", () => {
     });
   });
 
+  it("2 回目の再開では保存済みの「未実行」を返す", () => {
+    expect(
+      reconcileApprovalLedger([{ ...baseEntry, savedResult: "error" }]),
+    ).toEqual([{ toolCallId: "tool", action: "reuse_result" }]);
+  });
+
+  it("承認済みで未実行なら承認を再利用せず、固定の「未実行」を返す", () => {
+    expect(
+      reconcileApprovalLedger([
+        {
+          ...baseEntry,
+          interactionState: "approved",
+          capabilityState: "issued",
+        },
+      ]),
+    ).toEqual([{ toolCallId: "tool", action: "fixed_unexecuted" }]);
+  });
+
+  it("版の食い違いで失敗し、消費済みで実行が pending の行は止める", () => {
+    expect(
+      reconcileApprovalLedger([
+        { ...baseEntry, capabilityState: "consumed", savedResult: "error" },
+      ]),
+    ).toEqual([{ toolCallId: "tool", action: "stop_and_show" }]);
+  });
+
   it("最後の応答の順序を保つ", () => {
     expect(
       reconcileApprovalLedger([
         { ...baseEntry, toolCallId: "z", interactionState: "pending" },
-        { ...baseEntry, toolCallId: "a", hasCheckpointResult: true },
+        { ...baseEntry, toolCallId: "a", savedResult: "error" },
         { ...baseEntry, toolCallId: "m", interactionState: "cancelled" },
       ]),
     ).toEqual([
@@ -133,7 +205,7 @@ describe("reconcileApprovalLedger", () => {
       reconcileApprovalLedger([
         baseEntry,
         { ...baseEntry, toolCallId: "other" },
-        { ...baseEntry, hasCheckpointResult: true },
+        { ...baseEntry, savedResult: "error" },
       ]),
     ).toEqual([
       { toolCallId: "tool", action: "stop_and_show" },
@@ -152,7 +224,8 @@ describe("reconcileApprovalLedger", () => {
     },
     { capabilityState: "unknown", kind: "read" },
     { executionState: "unknown", interactionState: "approved" },
-    { hasCheckpointResult: "true" },
+    { savedResult: "true" },
+    { isProposal: "true" },
   ])("型の外の値がある要素だけ止める（%j）", (fields) => {
     const invalidEntry = {
       ...baseEntry,
@@ -161,7 +234,7 @@ describe("reconcileApprovalLedger", () => {
     } as ApprovalLedgerInput;
     expect(reconcileApprovalLedger([invalidEntry, baseEntry])).toEqual([
       { toolCallId: "invalid", action: "stop_and_show" },
-      { toolCallId: "tool", action: "execute" },
+      { toolCallId: "tool", action: "fixed_unexecuted" },
     ]);
   });
 });
