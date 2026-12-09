@@ -1,5 +1,6 @@
 import { useEffect, useRef, useMemo } from "react";
 import type { Node } from "@xyflow/react";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { useChatStore } from "@/features/chat/chatStore";
 import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
@@ -460,7 +461,7 @@ export function useMapNodes({
               data: {
                 name: e.name,
                 type: e.type,
-                summary: e.summary ?? "",
+                summary: summaryPlain(e.summary ?? ""),
                 color: "#534AB7",
                 tagsCache: e.tagsCache ?? null,
                 icon: e.icon ?? null,

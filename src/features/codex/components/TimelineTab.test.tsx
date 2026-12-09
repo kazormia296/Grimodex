@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { resolvePhaseContentSeed, TimelineTab } from "./TimelineTab";
 import type { CodexEntry } from "@/features/codex/api";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
@@ -254,6 +255,34 @@ describe("TimelineTab", () => {
       expect(screen.getByText("基本状態")).toBeInTheDocument();
       expect(screen.getByText("変身後")).toBeInTheDocument();
     });
+  });
+
+  it("base と Phase の概要を平文で表示する", () => {
+    mockPhaseState.phasesByEntry = {
+      "entry-1": [
+        {
+          id: "phase-1",
+          entryId: "entry-1",
+          label: "テスト Phase",
+          anchorNodeId: "scene-1",
+          summaryOverride: summaryDocFromPlain("一行目"),
+          contentOverride: null,
+          contextModeOverride: null,
+          version: 0,
+          createdAt: mockEntry.createdAt,
+          updatedAt: mockEntry.updatedAt,
+        },
+      ],
+    };
+    const { container } = render(
+      <TimelineTab
+        entry={{ ...mockEntry, summary: summaryDocFromPlain("テストの概要") }}
+      />,
+    );
+
+    expect(screen.getByText("テストの概要")).toBeInTheDocument();
+    expect(screen.getByText("「一行目」")).toBeInTheDocument();
+    expect(container.textContent).not.toContain('"type":"doc"');
   });
 
   describe("現在地マーカー", () => {
