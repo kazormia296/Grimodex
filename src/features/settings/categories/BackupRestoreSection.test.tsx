@@ -250,31 +250,40 @@ describe("BackupRestoreSection", () => {
     await waitFor(() => expect(reloadSpy).toHaveBeenCalled());
   });
 
-  it("通常の復元エラーでは reload せずセッションを維持する", async () => {
-    const reloadSpy = vi
-      .spyOn(window.location, "reload")
-      .mockImplementation(() => {});
-    apiMock.restoreBackupWithWorkspaceAuthority.mockRejectedValue(
-      "復元DBの適用に失敗しました",
-    );
-    apiMock.listBackups.mockResolvedValue([
-      {
-        fileName: "grimodex-A.db",
-        sizeBytes: 100,
-        modifiedMs: 1,
-        format: "db",
-      },
-    ]);
-    render(<BackupRestoreSection />);
-    fireEvent.click(await screen.findByRole("button", { name: "復元" }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: "全体を置換して復元" }),
-    );
-    await waitFor(() => expect(toastMock.error).toHaveBeenCalled());
-    // 復元ボタンが戻る（再試行可能）＝ reload していない。
-    await screen.findByRole("button", { name: "復元" });
-    expect(reloadSpy).not.toHaveBeenCalled();
-  });
+  it.each([
+    ["復元DBの適用に失敗しました", "復元に失敗しました"],
+    [
+      "PANEL_WINDOWS_STILL_OPEN: panel close blocked",
+      "別の窓を閉じられなかったため、復元しませんでした。別の窓の作業を終えて閉じてから、もう一度復元してください。",
+    ],
+  ])(
+    "復元エラー %s の案内を出してセッションを維持する",
+    async (error, message) => {
+      const reloadSpy = vi
+        .spyOn(window.location, "reload")
+        .mockImplementation(() => {});
+      apiMock.restoreBackupWithWorkspaceAuthority.mockRejectedValue(error);
+      apiMock.listBackups.mockResolvedValue([
+        {
+          fileName: "grimodex-A.db",
+          sizeBytes: 100,
+          modifiedMs: 1,
+          format: "db",
+        },
+      ]);
+      render(<BackupRestoreSection />);
+      fireEvent.click(await screen.findByRole("button", { name: "復元" }));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "全体を置換して復元" }),
+      );
+      await waitFor(() =>
+        expect(toastMock.error).toHaveBeenCalledExactlyOnceWith(message),
+      );
+      // 復元ボタンが戻る（再試行可能）＝ reload していない。
+      await screen.findByRole("button", { name: "復元" });
+      expect(reloadSpy).not.toHaveBeenCalled();
+    },
+  );
 
   it("ほかのアプリが使っていて断られたら案内を添え、reload の後にも出せるように残す", async () => {
     const reloadSpy = vi
