@@ -31,6 +31,7 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
+import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
 import {
   discardAllAutoSaves,
   hasAnyPendingOrFailedAutoSave,
@@ -40,7 +41,7 @@ import {
   hasExternalEditConflictForKind,
 } from "@/lib/externalEditConflictRegistry";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
-import { getCodexEntry, type CodexEntry } from "../api";
+import { BUILTIN_CODEX_TYPES, getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { usePhaseStore } from "../phaseStore";
 import { CodexDetailContent } from "./CodexDetailContent";
@@ -128,13 +129,28 @@ const read = vi.fn(async (sql: string, params: SQLInputValue[]) =>
   readRows(sql, params),
 );
 
-function seedField(id: string, name: string, sortOrder: number) {
+function seedField(
+  id: string,
+  name: string,
+  sortOrder: number,
+  fieldType = "text",
+  value = doc(original),
+  fieldConfig: string | null = null,
+) {
   db.prepare(
     `INSERT INTO codex_detail_definitions
-    (id, project_id, type_slug, name, field_type, sort_order, include_in_context, version)
-    VALUES (?, ?, ?, ?, 'text', ?, 0, 0)`,
-  ).run(id, entry.projectId, entry.type, name, sortOrder);
-  insertDetail(id, doc(original));
+    (id, project_id, type_slug, name, field_type, field_config, sort_order, include_in_context, version)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)`,
+  ).run(
+    id,
+    entry.projectId,
+    entry.type,
+    name,
+    fieldType,
+    fieldConfig,
+    sortOrder,
+  );
+  insertDetail(id, value);
 }
 
 function insertDetail(
@@ -171,9 +187,13 @@ function savedEntry() {
 }
 
 function externalDetailWrite(value: string, id = fieldId) {
+  externalValueWrite(id, doc(value));
+}
+
+function externalValueWrite(id: string, value: string) {
   db.prepare(
     "UPDATE codex_detail_values SET value = ?, version = version + 1 WHERE entry_id = ? AND definition_id = ?",
-  ).run(doc(value), entry.id, id);
+  ).run(value, entry.id, id);
 }
 
 beforeEach(() => {
@@ -230,6 +250,9 @@ beforeEach(() => {
         if (command === "db_execute") return read(args.sql, args.params);
         if (command === "codex_mutate") return mutate(args.payload);
         if (command === "codex_update") return updateEntry(args.payload);
+        if (command === "codex_rebuild_matcher")
+          return { ok: true, value: "fixture-matcher" };
+        if (command === "codex_match_text") return { ok: true, value: [] };
         throw new Error(`Unexpected IPC: ${command}`);
       },
     },
@@ -240,7 +263,12 @@ afterEach(async () => {
   discardAllAutoSaves();
   await act(async () => cleanup());
   useExternalWriteStore.getState().clear();
-  useCodexStore.setState({ entries: [], selectedEntry: null });
+  useCodexStore.setState({
+    entries: [],
+    completionTargets: [],
+    types: [],
+    selectedEntry: null,
+  });
   usePhaseStore.getState().resetForProject();
   publishCurrentProjectId(null);
   setCurrentWorkspaceIdentity(null);
@@ -817,6 +845,330 @@ it("文字欄の競合は項目の鍵と場面の競合判定から独立する"
   expect(
     externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId),
   ).not.toBe(externalDocumentStateKey(itemKey));
+});
+
+const dropdown = {
+  id: "field-dropdown",
+  type: "dropdown",
+  initial: "味方",
+  local: "中立",
+  remote: "敵",
+  other: "不明",
+} as const;
+const reference = {
+  id: "field-reference",
+  type: "codex_reference",
+  initial: "ref-initial",
+  local: "ref-local",
+  remote: "ref-remote",
+  other: "ref-other",
+} as const;
+type ChoiceField = typeof dropdown | typeof reference;
+const referenceNames: Record<string, string> = {
+  [reference.initial]: "最初の参照先",
+  [reference.local]: "手元の参照先",
+  [reference.remote]: "相手の参照先",
+  [reference.other]: "別の参照先",
+};
+
+function seedChoiceField(choice: ChoiceField) {
+  if (choice.type === "dropdown") {
+    seedField(
+      choice.id,
+      "立場",
+      1,
+      choice.type,
+      choice.initial,
+      JSON.stringify({
+        options: [choice.initial, choice.local, choice.remote, choice.other],
+      }),
+    );
+    return;
+  }
+  seedField(choice.id, "参照先", 2, choice.type, choice.initial);
+  const insertEntry = db.prepare(
+    "INSERT INTO codex_entries (id, project_id, type, name) VALUES (?, ?, ?, ?)",
+  );
+  for (const [id, name] of Object.entries(referenceNames)) {
+    insertEntry.run(id, entry.projectId, entry.type, name);
+  }
+  const insertType = db.prepare(
+    "INSERT INTO codex_types (id, project_id, slug, label, palette_index) VALUES (?, ?, ?, ?, ?)",
+  );
+  BUILTIN_CODEX_TYPES.forEach((slug, index) =>
+    insertType.run(slug, entry.projectId, slug, slug, index),
+  );
+}
+
+function dropdownControl() {
+  return screen.getByTestId(`detail-field-dropdown-${dropdown.id}`);
+}
+
+function referenceControl() {
+  return screen.getByTestId(`detail-field-ref-${reference.id}`);
+}
+
+function expectChoice(choice: ChoiceField, value: string) {
+  if (choice.type === "dropdown") {
+    expect(dropdownControl()).toHaveValue(value);
+  } else {
+    expect(referenceControl()).toHaveTextContent(
+      referenceNames[value] ?? value,
+    );
+  }
+}
+
+async function choose(choice: ChoiceField, value: string) {
+  if (choice.type === "dropdown") {
+    await act(async () =>
+      fireEvent.change(dropdownControl(), { target: { value } }),
+    );
+  } else {
+    await act(async () => fireEvent.click(referenceControl()));
+    await act(async () =>
+      fireEvent.click(screen.getByTestId(`pin-entry-pick-${value}`)),
+    );
+  }
+}
+
+async function conflictChoice(choice: ChoiceField) {
+  externalValueWrite(choice.id, choice.remote);
+  await choose(choice, choice.local);
+  expect(banner(choice.id)).toBeInTheDocument();
+}
+
+it.each([dropdown, reference])(
+  "$type の競合は欄の直下に帯を出し、再選択や流しで再送しない",
+  async (choice) => {
+    seedChoiceField(choice);
+    await mountDetails();
+    await elapse(0);
+    expectChoice(choice, choice.initial);
+    await conflictChoice(choice);
+    const control =
+      choice.type === "dropdown" ? dropdownControl() : referenceControl();
+    const controlRow =
+      choice.type === "dropdown" ? control : control.parentElement;
+    expect(controlRow?.nextElementSibling).toBe(banner(choice.id));
+    expect(screen.getAllByTestId(bannerId)).toEqual([banner(choice.id)]);
+    expectChoice(choice, choice.local);
+    expect(mutate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        definitionId: choice.id,
+        value: choice.local,
+        baseVersion: 1,
+      }),
+    );
+    expect(hasExternalEditConflictForId(entry.id)).toBe(false);
+    expect(
+      hasExternalEditConflictForKind("tree", { includeLegacy: true }),
+    ).toBe(false);
+
+    await choose(choice, choice.other);
+    await elapse(6000);
+
+    expectChoice(choice, choice.other);
+    expect(banner(choice.id)).toBeInTheDocument();
+    expect(await saveOutcome()).toEqual(expectedSaveFailure);
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(savedDetail(choice.id)).toMatchObject({
+      value: choice.remote,
+      version: 2,
+    });
+  },
+);
+
+it.each([dropdown, reference])(
+  "$type の保持は最後に選び直した値を最新の版で保存する",
+  async (choice) => {
+    seedChoiceField(choice);
+    await mountDetails();
+    await conflictChoice(choice);
+    await choose(choice, choice.other);
+    externalValueWrite(choice.id, choice.remote);
+
+    await clickFieldAction(keepId, choice.id);
+
+    expect(mutate.mock.calls.map(([payload]) => payload.baseVersion)).toEqual([
+      1, 3,
+    ]);
+    expect(savedDetail(choice.id)).toMatchObject({
+      value: choice.other,
+      version: 4,
+    });
+    expectChoice(choice, choice.other);
+    expect(banner(choice.id)).not.toBeInTheDocument();
+    expect(await saveOutcome()).toBeUndefined();
+  },
+);
+
+it.each([dropdown, reference])(
+  "$type の再読み込みは失敗時に選択を残し、成功時に保存先の値を表示する",
+  async (choice) => {
+    seedChoiceField(choice);
+    await mountDetails();
+    await conflictChoice(choice);
+    read.mockImplementationOnce(() => {
+      throw new Error("fixture read failure");
+    });
+
+    await clickFieldAction(reloadId, choice.id);
+
+    expectChoice(choice, choice.local);
+    expect(banner(choice.id)).toBeInTheDocument();
+    expect(await saveOutcome()).toEqual(expectedSaveFailure);
+
+    await clickFieldAction(reloadId, choice.id);
+
+    expectChoice(choice, choice.remote);
+    expect(banner(choice.id)).not.toBeInTheDocument();
+    expect(await saveOutcome()).toBeUndefined();
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(savedDetail(choice.id)).toMatchObject({
+      value: choice.remote,
+      version: 2,
+    });
+  },
+);
+
+it.each([dropdown, reference])(
+  "$type の値が同じで版だけ進むと一度だけ送り直す",
+  async (choice) => {
+    seedChoiceField(choice);
+    await mountDetails();
+    externalValueWrite(choice.id, choice.initial);
+
+    await choose(choice, choice.local);
+
+    expect(mutate.mock.calls.map(([payload]) => payload.baseVersion)).toEqual([
+      1, 2,
+    ]);
+    expect(savedDetail(choice.id)).toMatchObject({
+      value: choice.local,
+      version: 3,
+    });
+    expect(banner(choice.id)).not.toBeInTheDocument();
+    expect(await saveOutcome()).toBeUndefined();
+    expect(mutate).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("再読み込みで参照先が見つからなければ、前の名前の代わりに現在の ID を表示する", async () => {
+  seedChoiceField(reference);
+  await mountDetails();
+  await conflictChoice(reference);
+  const missingId = "missing-reference";
+  externalValueWrite(reference.id, missingId);
+
+  await clickFieldAction(reloadId, reference.id);
+
+  expect(referenceControl()).toHaveTextContent(missingId);
+  expect(referenceControl()).not.toHaveTextContent(
+    referenceNames[reference.local],
+  );
+  expect(banner(reference.id)).not.toBeInTheDocument();
+});
+
+it("参照のクリアが競合すると、空の表示と帯を残して保存を止める", async () => {
+  seedChoiceField(reference);
+  await mountDetails();
+  externalValueWrite(reference.id, reference.remote);
+
+  await act(async () =>
+    fireEvent.click(
+      screen.getByTestId(`detail-field-ref-clear-${reference.id}`),
+    ),
+  );
+
+  expect(referenceControl()).toHaveTextContent(
+    i18next.t("codex.detail.selectReference"),
+  );
+  expect(banner(reference.id)).toBeInTheDocument();
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(mutate).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      definitionId: reference.id,
+      value: "",
+      baseVersion: 1,
+    }),
+  );
+  expect(savedDetail(reference.id)).toMatchObject({
+    value: reference.remote,
+    version: 2,
+  });
+});
+
+it("選択と参照を項目・欄ごとの鍵で預け、項目を切り替えて戻ると両方の入力と帯が戻る", async () => {
+  seedChoiceField(dropdown);
+  seedChoiceField(reference);
+  const view = await mountDetails();
+  await conflictChoice(dropdown);
+  await conflictChoice(reference);
+  const otherEntry = { ...entry, id: reference.other };
+  const switchTo = (target: CodexEntry) =>
+    act(async () => view.rerender(<DetailsSection entry={target} />));
+
+  await switchTo(otherEntry);
+  expect(dropdownControl()).toHaveValue("");
+  expect(screen.queryByTestId(bannerId)).not.toBeInTheDocument();
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+
+  await switchTo(entry);
+  for (const choice of [dropdown, reference]) {
+    expectChoice(choice, choice.local);
+    expect(banner(choice.id)).toBeInTheDocument();
+    expect(savedDetail(choice.id)).toMatchObject({
+      value: choice.remote,
+      version: 2,
+    });
+  }
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(mutate).toHaveBeenCalledTimes(2);
+
+  await switchTo(otherEntry);
+  for (const choice of [dropdown, reference]) {
+    discardDetachedDrafts(`codex:${entry.id}:detail:${choice.id}`);
+  }
+  await switchTo(entry);
+  for (const choice of [dropdown, reference]) {
+    expectChoice(choice, choice.remote);
+    expect(banner(choice.id)).not.toBeInTheDocument();
+  }
+  expect(await saveOutcome()).toBeUndefined();
+  expect(mutate).toHaveBeenCalledTimes(2);
+});
+
+it("選択・参照・文字が同時に競合しても、選択の保持はその欄だけを解決する", async () => {
+  seedChoiceField(dropdown);
+  seedChoiceField(reference);
+  await mountDetails();
+  await conflictChoice(dropdown);
+  await conflictChoice(reference);
+  await createConflict();
+  expect(screen.getAllByTestId(bannerId)).toHaveLength(3);
+  const referenceRow = savedDetail(reference.id);
+  const textRow = savedDetail();
+
+  await clickFieldAction(keepId, dropdown.id);
+
+  expect(banner(dropdown.id)).not.toBeInTheDocument();
+  expect(savedDetail(dropdown.id)).toMatchObject({
+    value: dropdown.local,
+    version: 3,
+  });
+  expect(banner(reference.id)).toBeInTheDocument();
+  expectChoice(reference, reference.local);
+  expect(savedDetail(reference.id)).toEqual(referenceRow);
+  expect(banner()).toBeInTheDocument();
+  expect(textEditor().getText()).toBe(local);
+  expect(savedDetail()).toEqual(textRow);
+  expect(await saveOutcome()).toEqual(expectedSaveFailure);
+  expect(mutate.mock.calls.map(([payload]) => payload.definitionId)).toEqual([
+    dropdown.id,
+    reference.id,
+    fieldId,
+    dropdown.id,
+  ]);
 });
 
 function SelectedDetail() {

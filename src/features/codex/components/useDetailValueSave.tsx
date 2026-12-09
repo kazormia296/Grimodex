@@ -216,15 +216,21 @@ export function useDetailValueSave({
     />
   );
 
+  const change = (next: string) => {
+    editGeneration.current++;
+    show(next);
+    schedule();
+  };
+
   return {
     value,
     editorKey,
     banner,
     flush,
-    change: (next: string) => {
-      editGeneration.current++;
-      show(next);
-      schedule();
+    change,
+    commit: (next: string) => {
+      change(next);
+      void flush().catch(() => {});
     },
   };
 }

@@ -18,13 +18,9 @@ import type {
 import {
   listDefinitionsByType,
   listValuesByEntry,
-  upsertValue,
   updateDefinition,
 } from "../detailApi";
-import {
-  DetailDefinitionVersionConflictError,
-  DetailValueVersionConflictError,
-} from "../detailOcc";
+import { DetailDefinitionVersionConflictError } from "../detailOcc";
 import { PhaseVersionConflictError } from "../phaseOcc";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { PinEntryDialog } from "./PinEntryDialog";
@@ -58,67 +54,18 @@ function TextField(props: DetailValueFieldProps) {
   );
 }
 
-interface DropdownFieldProps {
-  definition: CodexDetailDefinition;
-  initialValue: string;
-  entryId: string;
-  loadedVersion: number | null;
-  onVersionChange: (version: number) => void;
-}
-
-function DropdownField({
-  definition,
-  initialValue,
-  entryId,
-  loadedVersion,
-  onVersionChange,
-}: DropdownFieldProps) {
+function DropdownField(props: DetailValueFieldProps) {
   const { t } = useTranslation();
-  const [value, setValue] = useState(initialValue);
-  const loadedVersionRef = useRef(loadedVersion);
-
-  useEffect(() => {
-    loadedVersionRef.current = loadedVersion;
-  }, [loadedVersion]);
-
-  let options: string[];
-  try {
-    const config = JSON.parse(definition.fieldConfig ?? "{}") as {
-      options?: string[];
-    };
-    options = config.options ?? [];
-  } catch {
-    options = [];
-  }
-
-  const handleChange = async (newValue: string) => {
-    setValue(newValue);
-    try {
-      const saved = await upsertValue(
-        entryId,
-        definition.id,
-        newValue,
-        loadedVersionRef.current === null
-          ? undefined
-          : { baseVersion: loadedVersionRef.current },
-      );
-      loadedVersionRef.current = saved.version;
-      onVersionChange(saved.version);
-    } catch (error) {
-      if (error instanceof DetailValueVersionConflictError) {
-        toast.error(t("codex.detail.editConflict"));
-      } else {
-        throw error;
-      }
-    }
-  };
+  const { definition } = props;
+  const { value, commit, banner } = useDetailValueSave(props);
+  const options = parseDropdownOptions(definition.fieldConfig);
 
   return (
-    <div data-testid={`detail-field-${definition.id}`}>
+    <div data-testid={`detail-field-${definition.id}`} className="space-y-1">
       <select
         data-testid={`detail-field-dropdown-${definition.id}`}
         value={value}
-        onChange={(e) => void handleChange(e.target.value)}
+        onChange={(e) => commit(e.target.value)}
         className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
       >
         <option value="">{t("codex.detail.selectPlaceholder")}</option>
@@ -128,41 +75,30 @@ function DropdownField({
           </option>
         ))}
       </select>
+      {banner}
     </div>
   );
 }
 
-interface ReferenceFieldProps {
-  definition: CodexDetailDefinition;
-  initialValue: string;
-  entryId: string;
+interface ReferenceFieldProps extends DetailValueFieldProps {
   projectId: string;
-  loadedVersion: number | null;
-  onVersionChange: (version: number) => void;
 }
 
-function ReferenceField({
-  definition,
-  initialValue,
-  entryId,
-  projectId,
-  loadedVersion,
-  onVersionChange,
-}: ReferenceFieldProps) {
+function ReferenceField(props: ReferenceFieldProps) {
   const { t } = useTranslation();
-  const [refId, setRefId] = useState(initialValue);
-  const [resolvedName, setResolvedName] = useState<string | null>(null);
+  const { definition, projectId } = props;
+  const { value: refId, commit, banner } = useDetailValueSave(props);
+  const [resolvedName, setResolvedName] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const anchorRef = useRef<HTMLDivElement>(null);
-  const loadedVersionRef = useRef(loadedVersion);
-
-  useEffect(() => {
-    loadedVersionRef.current = loadedVersion;
-  }, [loadedVersion]);
+  const name = resolvedName?.id === refId ? resolvedName.name : refId;
 
   // 保存されているのは entry ID。表示用に名前を解決する。
-  // 未解決時は上書きしない（選択直後の楽観表示を消さないため。
-  // refId の変更経路は選択/クリアのみなので stale 化しない）
+  // 未解決時は選択直後の楽観表示を残す。
+  // 再読み込みで参照先が変わった時は、今の参照先の名前だけを表示する。
   useEffect(() => {
     if (!refId) {
       setResolvedName(null);
@@ -170,79 +106,55 @@ function ReferenceField({
     }
     let cancelled = false;
     void getCodexEntry(projectId, refId).then((entry) => {
-      if (!cancelled && entry) setResolvedName(entry.name);
+      if (!cancelled && entry) setResolvedName({ id: refId, name: entry.name });
     });
     return () => {
       cancelled = true;
     };
   }, [refId, projectId]);
 
-  const persist = async (nextId: string) => {
-    try {
-      const saved = await upsertValue(
-        entryId,
-        definition.id,
-        nextId,
-        loadedVersionRef.current === null
-          ? undefined
-          : { baseVersion: loadedVersionRef.current },
-      );
-      loadedVersionRef.current = saved.version;
-      onVersionChange(saved.version);
-    } catch (error) {
-      if (error instanceof DetailValueVersionConflictError) {
-        toast.error(t("codex.detail.editConflict"));
-      } else {
-        throw error;
-      }
-    }
-  };
-
-  const handleSelect = async (selected: CodexEntry) => {
+  const handleSelect = (selected: CodexEntry) => {
     // パレットの FTS5 検索は project スコープを持たないため、ここで弾く
     if (selected.projectId !== projectId) {
       toast.error(t("codex.detail.referenceCrossProject"));
       return;
     }
-    setRefId(selected.id);
-    setResolvedName(selected.name);
+    setResolvedName({ id: selected.id, name: selected.name });
     setPickerOpen(false);
-    await persist(selected.id);
+    commit(selected.id);
   };
 
-  const handleClear = async () => {
-    setRefId("");
+  const handleClear = () => {
     setResolvedName(null);
-    await persist("");
+    commit("");
   };
 
   return (
-    <div
-      ref={anchorRef}
-      data-testid={`detail-field-${definition.id}`}
-      className="flex items-center gap-1"
-    >
-      <button
-        type="button"
-        data-testid={`detail-field-ref-${definition.id}`}
-        onClick={() => setPickerOpen(true)}
-        className={`min-w-0 flex-1 truncate rounded-md border border-input bg-background px-2 py-1.5 text-left text-sm hover:bg-accent ${
-          refId ? "" : "text-muted-foreground"
-        }`}
-      >
-        {refId ? (resolvedName ?? refId) : t("codex.detail.selectReference")}
-      </button>
-      {refId && (
+    <div data-testid={`detail-field-${definition.id}`} className="space-y-1">
+      <div ref={anchorRef} className="flex items-center gap-1">
         <button
           type="button"
-          data-testid={`detail-field-ref-clear-${definition.id}`}
-          onClick={() => void handleClear()}
-          className="rounded p-1 text-muted-foreground hover:bg-accent"
-          title={t("common.delete")}
+          data-testid={`detail-field-ref-${definition.id}`}
+          onClick={() => setPickerOpen(true)}
+          className={`min-w-0 flex-1 truncate rounded-md border border-input bg-background px-2 py-1.5 text-left text-sm hover:bg-accent ${
+            refId ? "" : "text-muted-foreground"
+          }`}
         >
-          <X className="h-3 w-3" />
+          {refId ? name : t("codex.detail.selectReference")}
         </button>
-      )}
+        {refId && (
+          <button
+            type="button"
+            data-testid={`detail-field-ref-clear-${definition.id}`}
+            onClick={handleClear}
+            className="rounded p-1 text-muted-foreground hover:bg-accent"
+            title={t("common.delete")}
+          >
+            <X className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+      {banner}
       <PinEntryDialog
         open={pickerOpen}
         anchorRef={anchorRef}
@@ -250,7 +162,7 @@ function ReferenceField({
         selectionMode="single"
         selectedId={refId || null}
         title={definition.name}
-        onSelect={(selected) => void handleSelect(selected)}
+        onSelect={handleSelect}
         onClose={() => setPickerOpen(false)}
       />
     </div>
@@ -262,7 +174,6 @@ interface DetailFieldRowProps {
   definition: CodexDetailDefinition;
   currentValue: string;
   loadedVersion: number | null;
-  onVersionChange: (definitionId: string, version: number | null) => void;
   onValueSaved: (definitionId: string, row: DetailValueBase) => void;
   onToggleContext: (def: CodexDetailDefinition) => Promise<void>;
   /** フェーズプレビュー中の解決値（undefined = このフィールドに上書きなし） */
@@ -370,7 +281,6 @@ function DetailFieldRow({
   definition,
   currentValue,
   loadedVersion,
-  onVersionChange,
   onValueSaved,
   onToggleContext,
   previewValue,
@@ -535,24 +445,18 @@ function DetailFieldRow({
           {definition.fieldType === "dropdown" && (
             <DropdownField
               definition={definition}
-              initialValue={currentValue}
               entryId={entryId}
-              loadedVersion={loadedVersion}
-              onVersionChange={(version) =>
-                onVersionChange(definition.id, version)
-              }
+              initial={{ value: currentValue, version: loadedVersion }}
+              onSaved={(row) => onValueSaved(definition.id, row)}
             />
           )}
           {definition.fieldType === "codex_reference" && (
             <ReferenceField
               definition={definition}
-              initialValue={currentValue}
               entryId={entryId}
               projectId={definition.projectId}
-              loadedVersion={loadedVersion}
-              onVersionChange={(version) =>
-                onVersionChange(definition.id, version)
-              }
+              initial={{ value: currentValue, version: loadedVersion }}
+              onSaved={(row) => onValueSaved(definition.id, row)}
             />
           )}
         </>
@@ -752,13 +656,6 @@ function EntryDetailsSection({
               definition={def}
               currentValue={valuesMap.get(def.id) ?? ""}
               loadedVersion={valueVersions.get(def.id) ?? null}
-              onVersionChange={(definitionId, version) => {
-                setValueVersions((prev) => {
-                  const next = new Map(prev);
-                  next.set(definitionId, version);
-                  return next;
-                });
-              }}
               onValueSaved={(definitionId, row) => {
                 setValuesMap((prev) =>
                   new Map(prev).set(definitionId, row.value ?? ""),
