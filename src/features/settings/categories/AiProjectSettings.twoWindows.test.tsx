@@ -5,7 +5,13 @@
  * 画面は 1 つだけ出す。別の窓の保存は、この窓の store も保存の列も通さず、
  * 保存先を直接書き替えて表す（実際の別窓は、どちらも共有しない）。
  */
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,7 +22,7 @@ import { parseAiPolicy, serializeAiPolicy } from "@/features/ai-policy/parse";
 import { getAiFeatureBlockReason } from "@/features/ai-policy/policyGuard";
 import { expandPreset, inferPreset } from "@/features/ai-policy/preset";
 import type { AiPolicyToggles } from "@/features/ai-policy/types";
-import { updateProject } from "@/features/project/api";
+import * as projectApi from "@/features/project/api";
 import { useProjectStore } from "@/features/project/projectStore";
 import { nextProjectVersion } from "@/features/project/projectVersion";
 import {
@@ -70,17 +76,18 @@ beforeEach(async () => {
     updatedAt: OPENED_AT,
   });
   publishCurrentProjectId(PROJECT);
-  useProjectStore.setState({ currentProjectId: PROJECT });
+  useProjectStore.setState({ currentProjectId: PROJECT, projects: [] });
 });
 
 afterEach(() => {
   cleanup();
   _resetProjectMetadataWritesForTests();
+  vi.restoreAllMocks();
   // 閉じないと、件数が増えた時に仮の DB のメモリが足りなくなる。
   mock.close();
 });
 
-async function openWindow() {
+function renderWindow() {
   const view = render(
     <RuntimeCapabilitiesProvider target="electron">
       <AiProjectSettings />
@@ -96,8 +103,13 @@ async function openWindow() {
     }
     return input;
   };
-  await waitFor(() => toggle("本文書き込み"));
-  return { toggle };
+  return { toggle, unmount: view.unmount };
+}
+
+async function openWindow() {
+  const view = renderWindow();
+  await waitFor(() => view.toggle("本文書き込み"));
+  return view;
 }
 
 async function storedRow() {
@@ -119,6 +131,37 @@ async function otherWindowSaves(aiPolicy: string) {
 
 async function storedToggles() {
   return parseAiPolicy((await storedRow()).aiPolicy).toggles;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((finish) => {
+    resolve = finish;
+  });
+  return { promise, resolve };
+}
+
+function deferProjectRead() {
+  const read = deferred<projectApi.Project>();
+  vi.spyOn(projectApi, "getProject").mockReturnValueOnce(read.promise);
+  return read;
+}
+
+async function finishReadsWithNewerList(
+  read: ReturnType<typeof deferProjectRead>,
+  stale: projectApi.Project,
+) {
+  const fresh = await projectApi.listProjects();
+  const list = deferred<projectApi.Project[]>();
+  vi.spyOn(projectApi, "listProjects").mockReturnValueOnce(list.promise);
+
+  await act(async () => {
+    const refreshing = useProjectStore.getState().refreshProjects();
+    // 個別読込が一覧の控えを参照した直後、画面に反映する前に一覧が届く。
+    read.resolve(stale);
+    list.resolve(fresh);
+    await refreshing;
+  });
 }
 
 describe("AI 使用方針を 2 つの窓で開いた時の保存", () => {
@@ -152,6 +195,89 @@ describe("AI 使用方針を 2 つの窓で開いた時の保存", () => {
     await waitFor(() =>
       expect(view.toggle("本文書き込み").checked).toBe(false),
     );
+  });
+
+  it("初回表示は個別読込と一覧のうち新しい方針にそろう", async () => {
+    const stale = await storedRow();
+    const read = deferProjectRead();
+    const view = renderWindow();
+
+    await otherWindowSaves(
+      policyOf({ ...expandPreset("full"), bodyWrite: false }),
+    );
+    await act(async () => {
+      await useProjectStore.getState().refreshProjects();
+      read.resolve(stale);
+    });
+
+    expect(view.toggle("本文書き込み").checked).toBe(false);
+    view.unmount();
+
+    await otherWindowSaves(policyOf(expandPreset("full")));
+    const reopened = await openWindow();
+    expect(reopened.toggle("本文書き込み").checked).toBe(true);
+  });
+
+  it("作品を切り戻した時、個別読込の反映直前に届いた一覧の方針を残す", async () => {
+    const otherProject = "ai-policy-other-project";
+    const stale = await storedRow();
+    const [otherRow] = await db
+      .insert(projects)
+      .values({
+        id: otherProject,
+        title: "Other project",
+        createdAt: OPENED_AT,
+        updatedAt: OPENED_AT,
+      })
+      .returning();
+    await useProjectStore.getState().refreshProjects();
+    const view = await openWindow();
+    expect(view.toggle("本文書き込み").checked).toBe(true);
+
+    // 切替先の読込が返る前に戻ると、元の作品の表示値がまだ残っている。
+    act(() => useProjectStore.setState({ currentProjectId: otherProject }));
+    const read = deferProjectRead();
+    act(() => useProjectStore.setState({ currentProjectId: PROJECT }));
+
+    await otherWindowSaves(
+      policyOf({ ...expandPreset("full"), bodyWrite: false }),
+    );
+    await finishReadsWithNewerList(read, stale);
+
+    expect(view.toggle("本文書き込み").checked).toBe(false);
+
+    await otherWindowSaves(policyOf(expandPreset("full")));
+    const latest = await storedRow();
+    const otherRead = deferProjectRead();
+    act(() => useProjectStore.setState({ currentProjectId: otherProject }));
+    // 切替先を読んでいる間に一覧が届いても、元の作品の表示値は更新されない。
+    await act(async () => useProjectStore.getState().refreshProjects());
+    const nextRead = deferProjectRead();
+    act(() => useProjectStore.setState({ currentProjectId: PROJECT }));
+    await act(async () => {
+      otherRead.resolve(otherRow);
+      nextRead.resolve(latest);
+    });
+
+    expect(view.toggle("本文書き込み").checked).toBe(true);
+  });
+
+  it("保存後の個別読込の反映直前に届いた一覧の方針を残す", async () => {
+    const view = await openWindow();
+    expect(view.toggle("本文書き込み").checked).toBe(true);
+    const read = deferProjectRead();
+    fireEvent.click(view.toggle("分析"));
+    await act(async () => {
+      await flushProjectMetadataWrites();
+    });
+    const stale = await storedRow();
+
+    await otherWindowSaves(
+      policyOf({ ...parseAiPolicy(stale.aiPolicy).toggles, bodyWrite: false }),
+    );
+    await finishReadsWithNewerList(read, stale);
+
+    expect(view.toggle("本文書き込み").checked).toBe(false);
   });
 
   it("読んでから書くまでの間に別の保存が入っても、消さない", async () => {
@@ -302,7 +428,7 @@ describe("AI 使用方針を 2 つの窓で開いた時の保存", () => {
       .set({ updatedAt: ahead })
       .where(eq(projects.id, PROJECT));
 
-    await updateProject(PROJECT, { title: "Renamed" });
+    await projectApi.updateProject(PROJECT, { title: "Renamed" });
 
     expect((await storedRow()).updatedAt).toBe("2099-01-01T00:00:00.001Z");
   });
