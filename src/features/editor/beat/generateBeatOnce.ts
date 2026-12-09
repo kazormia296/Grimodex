@@ -2,7 +2,8 @@ import type { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { sendInlineAiStream } from "@/features/editor/inlineAi/inlineAiStreamLoader";
-import { isEditorLockedByInlineAiPeer } from "../inlineAi/inlineAiPeerGuard";
+import { isEditorBusyWithInlineAi } from "../inlineAi/inlineAiPeerGuard";
+import { guardInlineAiPending } from "../inlineAi/pendingGuard";
 import {
   insertGenerationLog,
   serializePromptMessages,
@@ -12,7 +13,11 @@ import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import { buildBeatMessages } from "./beatPromptBuilder";
 import { buildBeatContextForGeneration } from "./buildBeatContext";
-import { appendBeatChunk, ensureGeneratedBlock } from "./insertBeatStream";
+import {
+  appendBeatChunk,
+  beginBeatStream,
+  ensureGeneratedBlock,
+} from "./insertBeatStream";
 import { useTreeStore } from "@/features/tree/treeStore";
 import {
   aiAuditContextForOperation,
@@ -32,7 +37,10 @@ export async function generateBeatOnce(
   beatId: string,
   sceneId: string,
 ): Promise<void> {
-  if (isEditorLockedByInlineAiPeer(editor)) return;
+  if (isEditorBusyWithInlineAi(editor)) {
+    guardInlineAiPending();
+    return;
+  }
   // On-demand body prose generation — gate on bodyWrite like its sibling
   // useBeatGeneration.ts (the hook path). This fire-and-forget entry was the
   // one Beat path missing the gate.
@@ -71,7 +79,7 @@ export async function generateBeatOnce(
     auditAuthority,
     useTreeStore.getState().projectId,
   );
-  if (!ensureGeneratedBlock(editor, beatId)) return;
+  if (!ensureGeneratedBlock(editor, beatId) || editor.isDestroyed) return;
 
   const traceId = auditAuthority.operationId;
   // One timestamp for the whole generation so streamed chunks share an identical
@@ -83,11 +91,21 @@ export async function generateBeatOnce(
   // from the .then handler instead of leaking listeners.
   let cleanup: (() => void) | null = null;
   let released = false;
+  const endStream = beginBeatStream(editor);
   const release = () => {
+    if (released) return;
     released = true;
+    editor.off("destroy", release);
+    endStream();
     cleanup?.();
     cleanup = null;
   };
+  const reportError = (message: string) => {
+    if (released) return;
+    release();
+    toast.error(message);
+  };
+  editor.on("destroy", release);
 
   try {
     const c = await sendInlineAiStream(
@@ -99,14 +117,19 @@ export async function generateBeatOnce(
       {
         onTextDelta: (delta) => {
           if (released) return;
-          const ok = appendBeatChunk(editor, beatId, delta, {
-            model: beatModel ?? DEFAULT_MODEL,
-            traceId,
-            timestamp: generatedAt,
-          });
-          if (!ok) release();
+          try {
+            const ok = appendBeatChunk(editor, beatId, delta, {
+              model: beatModel ?? DEFAULT_MODEL,
+              traceId,
+              timestamp: generatedAt,
+            });
+            if (!ok) release();
+          } catch (error) {
+            reportError(error instanceof Error ? error.message : String(error));
+          }
         },
         onDone: (info) => {
+          if (released) return;
           release();
           // N4: Beat 生成 (one-shot) の usage を台帳に記録する。
           void recordAiUsage({
@@ -132,17 +155,13 @@ export async function generateBeatOnce(
             console.warn("beat generation log failed", err);
           });
         },
-        onError: (message) => {
-          release();
-          toast.error(message);
-        },
+        onError: reportError,
       },
       beatModel ? { model: beatModel } : undefined,
     );
     if (released) c();
     else cleanup = c;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    toast.error(msg);
+    reportError(err instanceof Error ? err.message : String(err));
   }
 }

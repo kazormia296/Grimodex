@@ -70,6 +70,7 @@ export type AgentRunCheckpointCut =
       kind: "injection";
       items: readonly CheckpointExposureItem[];
       unrecorded: boolean;
+      generation?: number;
     }
   | { kind: "counters"; counters: AgentRunCheckpointCounters }
   | {
@@ -352,10 +353,24 @@ function readCut(
       };
     }
     case "injection": {
-      const fields = readRequiredFields(value, ["kind", "items", "unrecorded"]);
+      const hasGeneration = Object.hasOwn(value, "generation");
+      const fields = readRequiredFields(
+        value,
+        hasGeneration
+          ? ["kind", "items", "unrecorded", "generation"]
+          : ["kind", "items", "unrecorded"],
+      );
       if (!fields || typeof fields.unrecorded !== "boolean") return;
+      const { generation } = fields;
+      if (hasGeneration && !isCount(generation)) return;
       const items = readExposureItems(fields.items, checkText);
-      if (items) return { kind, items, unrecorded: fields.unrecorded };
+      if (items)
+        return {
+          kind,
+          items,
+          unrecorded: fields.unrecorded,
+          ...(typeof generation === "number" ? { generation } : {}),
+        };
       return;
     }
     case "counters": {

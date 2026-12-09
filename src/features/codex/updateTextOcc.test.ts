@@ -126,7 +126,10 @@ describe("codexStore.updateText OCC", () => {
     setCodexEditConflictHandler(handler);
     await expect(
       useCodexStore.getState().updateText("e1", { content: "new" }),
-    ).resolves.toEqual({ persisted: false });
+    ).resolves.toEqual({
+      persisted: false,
+      cause: new CodexVersionConflictError("e1"),
+    });
     expect(handler).toHaveBeenCalledWith("e1");
     expect(useCodexStore.getState().entries[0].content).toBe("old"); // 非破壊
   });

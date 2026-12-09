@@ -18,7 +18,13 @@ export default function ChatStopConfirmDialog({
   const { t } = useTranslation();
   return (
     <Dialog open onOpenChange={(open) => !open && answer(false)}>
-      <DialogContent className="sm:max-w-md" data-testid="chat-stop-confirm">
+      <DialogContent
+        className="sm:max-w-md"
+        data-testid="chat-stop-confirm"
+        data-blocking-confirm={
+          kind === "close" ? "app-close" : "workspace-switch"
+        }
+      >
         <DialogHeader>
           <DialogTitle>{t("chatStop.title")}</DialogTitle>
           <DialogDescription>

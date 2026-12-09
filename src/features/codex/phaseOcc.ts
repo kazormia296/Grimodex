@@ -7,8 +7,8 @@
 export class PhaseVersionConflictError extends Error {
   readonly phaseId: string;
 
-  constructor(phaseId: string) {
-    super(`Phase '${phaseId}' version conflict`);
+  constructor(phaseId: string, cause?: unknown) {
+    super(`Phase '${phaseId}' version conflict`, { cause });
     this.name = "PhaseVersionConflictError";
     this.phaseId = phaseId;
   }

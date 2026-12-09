@@ -1,3 +1,4 @@
+import type { RelatedScenesBeginResponse } from "@/../electron/shared/relatedScenesSearchWire";
 import type { BrowserMock } from "./browser-mock";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { AGENT_RUN_CHECKPOINT_COMMAND as SharedAgentRunCheckpointCommand } from "@/../electron/shared/agentRunCheckpointWire";
@@ -99,6 +100,8 @@ export function isD2aEgressDenied(error: unknown): boolean {
 const CHAT_AGENT_IR_TIMEOUT_MS = 20_000;
 
 export type IpcInvokeErrorCode =
+  | "AI_SETTINGS_CONFLICT"
+  | "AI_KEY_DESTINATION_CHANGED"
   | "WORKSPACE_SWITCHING"
   | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
@@ -642,6 +645,15 @@ interface IpcDispatchGuard<T> {
   cancelledValue: T;
 }
 
+export function invoke(
+  cmd: "related_scenes_begin",
+  args?: Record<string, unknown>,
+): Promise<RelatedScenesBeginResponse>;
+export function invoke<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  guard?: IpcDispatchGuard<T>,
+): Promise<T>;
 export function invoke<T = unknown>(
   cmd: string,
   args?: Record<string, unknown>,

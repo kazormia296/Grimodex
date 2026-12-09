@@ -19,6 +19,7 @@ type BatchResumeRecordsJudgement =
         | "ledger_not_covered"
         | "counter_below_lower_bound"
         | "injection_missing"
+        | "injection_awaiting"
         | "injection_unrecorded"
         | "records_incomplete";
     };
@@ -67,6 +68,8 @@ export function judgeBatchResumeRecords(
 
   const { injection } = checkpoint;
   if (!injection) return { ok: false, reason: "injection_missing" };
+  if (injection.awaiting !== undefined)
+    return { ok: false, reason: "injection_awaiting" };
   if (injection.unrecorded !== false)
     return { ok: false, reason: "injection_unrecorded" };
   if (!Array.isArray(injection.items))

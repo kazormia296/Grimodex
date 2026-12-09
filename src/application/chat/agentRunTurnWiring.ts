@@ -3,7 +3,7 @@ import type { AgentLoopCut } from "@/features/chat/agent/agentLoop";
 import type { ChatStopCause } from "@/lib/activeTurnStopRegistry";
 import { notifyAgentRun } from "@/lib/agentRunNotifyApi";
 import { AGENT_RUN_NOTIFY_ENABLED } from "./agentRunNotifyAvailability";
-import { createAgentRunNotifier } from "./agentRunNotifier";
+import { createAgentRunNotifier, type TurnNotifier } from "./agentRunNotifier";
 import type { CheckpointCounts, QuestionCut } from "./agentRunCheckpointSend";
 import {
   terminalWordForAgentLoop,
@@ -166,7 +166,7 @@ export function createTurnAgentRun(turn: Turn): TurnAgentRun | undefined {
 
 export function adoptTurnAgentRun(
   turn: Parameters<Notifier["adopt"]>[0],
-): AgentRunTurnHooks {
+): TurnNotifier {
   forProductionTurn ??= createTurnAgentRunFactory(notifyAgentRun);
   return forProductionTurn.adopt(turn);
 }

@@ -1,5 +1,8 @@
 import i18next from "@/lib/i18n";
-import { toast } from "sonner";
+import {
+  dismissSwitchBlockedNotice,
+  notifySwitchFailure,
+} from "@/application/lifecycle/switchBlockedNotice";
 
 /**
  * Project load actions are often launched from a toast or menu callback that
@@ -9,9 +12,12 @@ import { toast } from "sonner";
 export async function runProjectLoadWithFailureToast(
   load: () => Promise<void>,
 ): Promise<void> {
+  dismissSwitchBlockedNotice();
   try {
     await load();
-  } catch {
-    toast.error(i18next.t("project.switchFailed"));
+  } catch (error) {
+    notifySwitchFailure(error, i18next.t("project.switchFailed"), () =>
+      runProjectLoadWithFailureToast(load),
+    );
   }
 }

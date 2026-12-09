@@ -84,10 +84,91 @@ struct Rule {
     revision_id: String,
     scope: RuleScope,
     scene_id: Option<String>,
-    surface_key: String,
     entry_id: String,
     target: TargetEntry,
     excludes_entry: bool,
+}
+
+/// Current surface rules for one project, loaded for a single read request.
+pub struct SurfaceRules {
+    by_surface: HashMap<String, Vec<Rule>>,
+}
+
+impl SurfaceRules {
+    pub fn load(conn: &Connection, project_id: &str) -> anyhow::Result<Self> {
+        let mut statement = conn.prepare(
+            "SELECT revision.id,
+                    revision.scope_kind,
+                    revision.scope_scene_id,
+                    revision.surface_text,
+                    revision.entry_id,
+                    target.project_id AS target_project_id,
+                    revision.kind
+               FROM identity_correction_rule_revisions revision
+               LEFT JOIN codex_entries target ON target.id = revision.entry_id
+              WHERE revision.project_id = ?1
+                AND revision.state = 'active'
+                AND revision.kind IN ('must-link-surface', 'cannot-link-surface')
+                AND NOT EXISTS (
+                    SELECT 1
+                      FROM identity_correction_rule_revisions successor
+                     WHERE successor.project_id = revision.project_id
+                       AND successor.supersedes_revision_id = revision.id
+                )
+              ORDER BY revision.id",
+        )?;
+        let rows = statement.query_map(params![project_id], |row| {
+            let scope_kind: String = row.get(1)?;
+            let target_project_id: Option<String> = row.get(5)?;
+            let revision_id = row.get(0)?;
+            let scene_id = row.get(2)?;
+            let surface_key = normalize_surface(&row.get::<_, String>(3)?);
+            Ok((
+                surface_key,
+                Rule {
+                    revision_id,
+                    scope: if scope_kind == "exact" {
+                        RuleScope::Scene
+                    } else {
+                        RuleScope::Project
+                    },
+                    scene_id,
+                    entry_id: row.get(4)?,
+                    target: match target_project_id.as_deref() {
+                        None => TargetEntry::Deleted,
+                        Some(target_project) if target_project == project_id => {
+                            TargetEntry::Present
+                        }
+                        Some(_) => TargetEntry::OtherProject,
+                    },
+                    excludes_entry: row.get::<_, String>(6)? == "cannot-link-surface",
+                },
+            ))
+        })?;
+
+        let mut by_surface: HashMap<String, Vec<Rule>> = HashMap::new();
+        for row in rows {
+            let (surface_key, rule) = row?;
+            by_surface.entry(surface_key).or_default().push(rule);
+        }
+        Ok(Self { by_surface })
+    }
+
+    /// Resolve positive rules only. The caller verifies that a supplied scene belongs to the project.
+    pub fn resolve_binding(&self, surface: &str, scene_id: Option<&str>) -> BindingResolution {
+        resolve_binding(self.matching(surface).iter(), scene_id, |_| {})
+    }
+
+    pub(crate) fn surface_keys(&self) -> impl Iterator<Item = &str> {
+        self.by_surface.keys().map(String::as_str)
+    }
+
+    fn matching(&self, surface: &str) -> &[Rule] {
+        self.by_surface
+            .get(&normalize_surface(surface))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
 }
 
 /// Resolves surface bindings and exclusions. Results are positionally aligned with inputs and their
@@ -97,65 +178,12 @@ pub fn resolve_surfaces(
     project_id: &str,
     inputs: &[SurfaceInput],
 ) -> anyhow::Result<ResolveSurfacesResult> {
-    let mut statement = conn.prepare(
-        "SELECT revision.id,
-                revision.scope_kind,
-                revision.scope_scene_id,
-                revision.surface_text,
-                revision.entry_id,
-                target.project_id AS target_project_id,
-                revision.kind
-           FROM identity_correction_rule_revisions revision
-           LEFT JOIN codex_entries target ON target.id = revision.entry_id
-          WHERE revision.project_id = ?1
-            AND revision.state = 'active'
-            AND revision.kind IN ('must-link-surface', 'cannot-link-surface')
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM identity_correction_rule_revisions successor
-                 WHERE successor.project_id = revision.project_id
-                   AND successor.supersedes_revision_id = revision.id
-            )
-          ORDER BY revision.id",
-    )?;
-    let rules = statement
-        .query_map(params![project_id], |row| {
-            let scope_kind: String = row.get(1)?;
-            let target_project_id: Option<String> = row.get(5)?;
-            Ok(Rule {
-                revision_id: row.get(0)?,
-                scope: if scope_kind == "exact" {
-                    RuleScope::Scene
-                } else {
-                    RuleScope::Project
-                },
-                scene_id: row.get(2)?,
-                surface_key: normalize_surface(&row.get::<_, String>(3)?),
-                entry_id: row.get(4)?,
-                target: match target_project_id.as_deref() {
-                    None => TargetEntry::Deleted,
-                    Some(target_project) if target_project == project_id => TargetEntry::Present,
-                    Some(_) => TargetEntry::OtherProject,
-                },
-                excludes_entry: row.get::<_, String>(6)? == "cannot-link-surface",
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut rules_by_surface: HashMap<&str, Vec<&Rule>> = HashMap::new();
-    for rule in &rules {
-        rules_by_surface
-            .entry(rule.surface_key.as_str())
-            .or_default()
-            .push(rule);
-    }
-
+    let rules = SurfaceRules::load(conn, project_id)?;
     let mut deleted_rule_ids = BTreeSet::new();
     let mut other_project_rule_ids = BTreeSet::new();
     let mut resolutions = Vec::with_capacity(inputs.len());
 
     for input in inputs {
-        let surface_key = normalize_surface(&input.surface);
         let contexts: Vec<Option<&str>> = if input.scene_ids.is_empty() {
             vec![None]
         } else {
@@ -166,10 +194,7 @@ pub fn resolve_surfaces(
                 .collect()
         };
         let mut by_scene = Vec::with_capacity(contexts.len());
-        let surface_rules = rules_by_surface
-            .get(surface_key.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let surface_rules = rules.matching(&input.surface);
         let mut excluded_entry_ids = BTreeSet::new();
         let excluded_entries = surface_rules
             .iter()
@@ -185,62 +210,21 @@ pub fn resolve_surfaces(
             .collect();
 
         for scene_id in contexts {
-            let mut candidates = Vec::new();
-            // A scene exception overrides the project rule even when its target
-            // is gone: the scene then stays unbound instead of falling back.
-            let mut scene_exception = false;
-            for &rule in surface_rules.iter().filter(|rule| {
-                !rule.excludes_entry
-                    && !excluded_entry_ids.contains(rule.entry_id.as_str())
-                    && applies_to_scene(rule, scene_id)
-            }) {
-                scene_exception |= rule.scope == RuleScope::Scene;
-                match rule.target {
-                    TargetEntry::Present => candidates.push(rule),
+            let outcome = resolve_binding(
+                surface_rules
+                    .iter()
+                    .filter(|rule| !excluded_entry_ids.contains(rule.entry_id.as_str())),
+                scene_id,
+                |rule| match rule.target {
                     TargetEntry::Deleted => {
                         deleted_rule_ids.insert(rule.revision_id.as_str());
                     }
                     TargetEntry::OtherProject => {
                         other_project_rule_ids.insert(rule.revision_id.as_str());
                     }
-                }
-            }
-
-            if scene_exception {
-                candidates.retain(|rule| rule.scope == RuleScope::Scene);
-            }
-            let outcome = if candidates.is_empty() {
-                BindingResolution::None
-            } else {
-                let entries = candidates
-                    .iter()
-                    .map(|rule| rule.entry_id.as_str())
-                    .collect::<BTreeSet<_>>();
-                if entries.len() > 1 {
-                    let mut rule_revision_ids = candidates
-                        .iter()
-                        .map(|rule| rule.revision_id.clone())
-                        .collect::<Vec<_>>();
-                    rule_revision_ids.sort();
-                    BindingResolution::Conflict { rule_revision_ids }
-                } else if let Some(rule) = candidates
-                    .iter()
-                    .min_by_key(|rule| rule.revision_id.as_str())
-                {
-                    BindingResolution::Bound {
-                        entry_id: rule.entry_id.clone(),
-                        rule_revision_id: rule.revision_id.clone(),
-                        scope: if scene_exception {
-                            BindingScope::Scene
-                        } else {
-                            BindingScope::Project
-                        },
-                    }
-                } else {
-                    BindingResolution::None
-                }
-            };
-
+                    TargetEntry::Present => {}
+                },
+            );
             by_scene.push(SceneResolution {
                 scene_id: scene_id.map(str::to_owned),
                 outcome,
@@ -259,6 +243,60 @@ pub fn resolve_surfaces(
             other_project_entry: other_project_rule_ids.len(),
         },
     })
+}
+
+fn resolve_binding<'a>(
+    rules: impl Iterator<Item = &'a Rule>,
+    scene_id: Option<&str>,
+    mut on_unmatched: impl FnMut(&'a Rule),
+) -> BindingResolution {
+    let mut candidates = Vec::new();
+    // A scene exception overrides the project rule even when its target
+    // is gone: the scene then stays unbound instead of falling back.
+    let mut scene_exception = false;
+    for rule in rules.filter(|rule| !rule.excludes_entry && applies_to_scene(rule, scene_id)) {
+        scene_exception |= rule.scope == RuleScope::Scene;
+        if rule.target == TargetEntry::Present {
+            candidates.push(rule);
+        } else {
+            on_unmatched(rule);
+        }
+    }
+
+    if scene_exception {
+        candidates.retain(|rule| rule.scope == RuleScope::Scene);
+    }
+    if candidates.is_empty() {
+        BindingResolution::None
+    } else {
+        let entries = candidates
+            .iter()
+            .map(|rule| rule.entry_id.as_str())
+            .collect::<BTreeSet<_>>();
+        if entries.len() > 1 {
+            let mut rule_revision_ids = candidates
+                .iter()
+                .map(|rule| rule.revision_id.clone())
+                .collect::<Vec<_>>();
+            rule_revision_ids.sort();
+            BindingResolution::Conflict { rule_revision_ids }
+        } else if let Some(rule) = candidates
+            .iter()
+            .min_by_key(|rule| rule.revision_id.as_str())
+        {
+            BindingResolution::Bound {
+                entry_id: rule.entry_id.clone(),
+                rule_revision_id: rule.revision_id.clone(),
+                scope: if scene_exception {
+                    BindingScope::Scene
+                } else {
+                    BindingScope::Project
+                },
+            }
+        } else {
+            BindingResolution::None
+        }
+    }
 }
 
 fn applies_to_scene(rule: &Rule, scene_id: Option<&str>) -> bool {
@@ -283,21 +321,14 @@ pub(crate) fn normalize_surface(surface: &str) -> String {
         .collect()
 }
 
-fn is_ecmascript_trim_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0009}'..='\u{000D}'
-            | '\u{0020}'
-            | '\u{00A0}'
-            | '\u{1680}'
-            | '\u{2000}'..='\u{200A}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202F}'
-            | '\u{205F}'
-            | '\u{3000}'
-            | '\u{FEFF}'
-    )
+pub(crate) const ECMASCRIPT_TRIM_CHARS: &str = concat!(
+    "\u{0009}\u{000A}\u{000B}\u{000C}\u{000D}\u{0020}\u{00A0}\u{1680}",
+    "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}",
+    "\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}",
+);
+
+pub(crate) fn is_ecmascript_trim_char(ch: char) -> bool {
+    ECMASCRIPT_TRIM_CHARS.contains(ch)
 }
 
 #[cfg(test)]

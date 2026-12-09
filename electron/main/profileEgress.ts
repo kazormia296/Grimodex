@@ -368,6 +368,7 @@ const INTERNAL_COMMANDS = new Set([
   AGENT_APPROVAL_BEGIN_COMMAND,
   AGENT_APPROVAL_GET_COMMAND,
   "agent_apply_prose_stage",
+  "agent_revert_prose_stage",
   "agent_apply_undo_journal",
   "agent_chronicle_bulk_mutate",
   "agent_codex_create",

@@ -107,6 +107,15 @@ export function selectRelatedPastScenes(
   return selectRelatedPastScenesWithAnchor(hits, opts).scenes;
 }
 
+export function isRelatedPastScene(
+  sceneOrder: ReadonlyMap<string, number>,
+  currentOrder: number,
+  sceneId: string,
+): boolean {
+  const rank = sceneOrder.get(sceneId);
+  return rank !== undefined && rank < currentOrder;
+}
+
 /** Exposes anchor provenance without changing the existing Raw list contract. */
 export function selectRelatedPastScenesWithAnchor(
   hits: SemanticSearchHit[],
@@ -133,11 +142,9 @@ export function selectRelatedPastScenesWithAnchor(
   // 必要とし、相対標準化の中央値も pool 全体から取るため。admit 判定は下の二段で行う。
   const bestByScene = new Map<string, SemanticSearchHit>();
   for (const h of hits) {
-    if (h.sceneId === currentSceneId) continue;
     if (!Number.isFinite(h.score)) continue;
-    const sceneRank = sceneOrder.get(h.sceneId);
     // 順序外 (folder/削除済) と、現在以降 (未読) を除外。
-    if (sceneRank === undefined || sceneRank >= currentOrder) continue;
+    if (!isRelatedPastScene(sceneOrder, currentOrder, h.sceneId)) continue;
     const prev = bestByScene.get(h.sceneId);
     // 最良スコアを採用。同スコアは charStart が小さい (先に出る) チャンクで決定化。
     if (
