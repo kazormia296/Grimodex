@@ -1,0 +1,236 @@
+{
+  "name": "linked events at a day-granularity scene that crosses midnight",
+  "input": {
+    "sceneId": "s1",
+    "nodes": [
+      {
+        "id": "s1",
+        "parentId": null,
+        "nodeType": "scene",
+        "sortOrder": "a0",
+        "chronicleStartTime": 10,
+        "chronicleStartGranularity": "day",
+        "chronicleEndTime": 11,
+        "chronicleEndGranularity": "day",
+        "chroniclePrecision": "exact"
+      }
+    ],
+    "events": [
+      {
+        "id": "past",
+        "title": "Past",
+        "ordinal": "a0",
+        "primaryCodexId": "past-person",
+        "locationCodexId": "place",
+        "startTime": 9,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "same-day",
+        "title": "Same day",
+        "ordinal": "a1",
+        "primaryCodexId": "day-person",
+        "locationCodexId": "place",
+        "startTime": 10,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "same-day-time",
+        "title": "Same day with time",
+        "ordinal": "a2",
+        "primaryCodexId": "time-person",
+        "locationCodexId": "place",
+        "startTime": 10,
+        "startMinute": 600,
+        "startGranularity": "time",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "next-day",
+        "title": "Next day",
+        "ordinal": "a3",
+        "primaryCodexId": "next-day-person",
+        "locationCodexId": "place",
+        "startTime": 11,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "uncertain-later",
+        "title": "Uncertain later",
+        "ordinal": "a4",
+        "primaryCodexId": "uncertain-person",
+        "locationCodexId": "place",
+        "startTime": 12,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "unknown"
+      },
+      {
+        "id": "later",
+        "title": "Later",
+        "ordinal": "a5",
+        "primaryCodexId": "later-person",
+        "locationCodexId": "place",
+        "startTime": 13,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "undated",
+        "title": "Undated",
+        "ordinal": "a6",
+        "primaryCodexId": "past-person",
+        "locationCodexId": "undated-place",
+        "startTime": null,
+        "startGranularity": "none",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "future-effect",
+        "title": "Future effect",
+        "ordinal": "a7",
+        "startTime": 15,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      }
+    ],
+    "participants": [],
+    "relations": [
+      { "causeId": "past", "effectId": "future-effect" },
+      { "causeId": "same-day", "effectId": "future-effect" },
+      { "causeId": "same-day-time", "effectId": "future-effect" },
+      { "causeId": "next-day", "effectId": "future-effect" },
+      { "causeId": "uncertain-later", "effectId": "future-effect" },
+      { "causeId": "later", "effectId": "future-effect" },
+      { "causeId": "undated", "effectId": "future-effect" },
+      { "causeId": "past", "effectId": "later" }
+    ],
+    "sceneEvents": [
+      { "sceneId": "s1", "eventId": "past" },
+      { "sceneId": "s1", "eventId": "same-day" },
+      { "sceneId": "s1", "eventId": "same-day-time" },
+      { "sceneId": "s1", "eventId": "next-day" },
+      { "sceneId": "s1", "eventId": "uncertain-later" },
+      { "sceneId": "s1", "eventId": "later" },
+      { "sceneId": "s1", "eventId": "undated" }
+    ],
+    "calendar": null,
+    "codexNames": {
+      "past-person": "Past person",
+      "day-person": "Day person",
+      "time-person": "Time person",
+      "next-day-person": "Next day person",
+      "uncertain-person": "Uncertain person",
+      "later-person": "Later person",
+      "place": "Library",
+      "undated-place": "Harbor"
+    }
+  },
+  "expected": {
+    "time": {
+      "source": "scene",
+      "startTime": 10,
+      "season": null,
+      "precision": "exact",
+      "formattedDate": null
+    },
+    "characters": [
+      {
+        "codexId": "later-person",
+        "name": "Later person",
+        "status": "unknown",
+        "age": null,
+        "location": null
+      },
+      {
+        "codexId": "uncertain-person",
+        "name": "Uncertain person",
+        "status": "unknown",
+        "age": null,
+        "location": null
+      },
+      {
+        "codexId": "next-day-person",
+        "name": "Next day person",
+        "status": "unknown",
+        "age": null,
+        "location": null
+      },
+      {
+        "codexId": "time-person",
+        "name": "Time person",
+        "status": "unknown",
+        "age": null,
+        "location": "Library"
+      },
+      {
+        "codexId": "day-person",
+        "name": "Day person",
+        "status": "unknown",
+        "age": null,
+        "location": "Library"
+      },
+      {
+        "codexId": "past-person",
+        "name": "Past person",
+        "status": "unknown",
+        "age": null,
+        "location": "Library"
+      }
+    ],
+    "recentEvents": [
+      {
+        "eventId": "same-day-time",
+        "title": "Same day with time",
+        "note": null,
+        "relTime": null,
+        "precision": "exact"
+      },
+      {
+        "eventId": "same-day",
+        "title": "Same day",
+        "note": null,
+        "relTime": null,
+        "precision": "exact"
+      },
+      {
+        "eventId": "past",
+        "title": "Past",
+        "note": null,
+        "relTime": null,
+        "precision": "exact"
+      }
+    ],
+    "unresolvedCausal": [
+      {
+        "causeTitle": "Past",
+        "effectTitle": "Future effect",
+        "causePrecision": "exact",
+        "effectPrecision": "exact"
+      },
+      {
+        "causeTitle": "Same day",
+        "effectTitle": "Future effect",
+        "causePrecision": "exact",
+        "effectPrecision": "exact"
+      },
+      {
+        "causeTitle": "Same day with time",
+        "effectTitle": "Future effect",
+        "causePrecision": "exact",
+        "effectPrecision": "exact"
+      }
+    ],
+    "offpage": []
+  }
+}
