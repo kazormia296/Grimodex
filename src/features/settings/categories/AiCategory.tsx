@@ -11,6 +11,7 @@ import {
   whenAiSettingsSaveSettled,
 } from "@/features/chat/store";
 import { useChatStore } from "@/features/chat/chatStore";
+import { captureAiSettingsBaseline } from "@/features/chat/aiSettingsWriteback";
 import { normalizeDomainList } from "@/features/chat/webSearchConfig";
 import { ModelPicker } from "@/features/chat/ModelPicker";
 import { getProviderLabel } from "@/features/chat/providerLabels";
@@ -28,6 +29,7 @@ import {
 } from "@/features/chat/types";
 import type {
   AiProvider,
+  AiSettings,
   CliKind,
   AiModel,
   OpenaiCompatibleEndpoint,
@@ -79,6 +81,12 @@ import {
 import { ensureLiveReaderTranslations } from "@/locales/liveReader";
 
 ensureLiveReaderTranslations();
+
+const captureShown = (shown: AiSettings) =>
+  captureAiSettingsBaseline(
+    shown,
+    () => useAiSettingsStore.getState().settings,
+  );
 
 async function archiveActiveCodexThreads(): Promise<void> {
   const projectId = getCurrentProjectId();
@@ -299,7 +307,9 @@ export function AiCategory() {
       localSettings.cli.codexTransport !== undefined &&
       provider !== "cli";
     if (leavingCodexAppServer) {
+      const isCurrent = captureShown(localSettings!);
       await archiveActiveCodexThreads();
+      if (!isCurrent()) return;
     }
     // 切替元の(モデル+variant)を per-provider マップへ焼き込み、切替先は前回の
     // 記憶を復元する。これにより別プロバイダへ移って戻っても選び直す必要がない。
@@ -312,17 +322,7 @@ export function AiCategory() {
       },
       provider,
     );
-    settingsStore.set(MODEL_BY_PROVIDER_KEY, JSON.stringify(modelMap));
     const restoredModel = restored?.model ?? "";
-
-    // 「チャットと同じプロバイダ」モードの機能別モデルは旧プロバイダの名前空間に
-    // 属するため、持ち越すと新プロバイダへ旧モデル ID をそのまま送ってしまう
-    // （例: Ollama へ claude 系 ID → 400 invalid model name）。切替時にクリアする。
-    for (const key of sameProviderRoleModelKeys(
-      settingsStore.get(ROLE_PROVIDERS_KEY, ""),
-    )) {
-      if (settingsStore.get(key, "") !== "") settingsStore.set(key, "");
-    }
 
     // 履歴の無いプロバイダへ初めて切替えるときの既定 variant。
     // Sakana は Responses API が推奨/既定経路なので "responses" を既定 ON にする
@@ -358,7 +358,18 @@ export function AiCategory() {
       modelApiVariant: restored?.model ? restored.variant : baseVariant,
     };
     setLocalSettings(updated);
-    await saveSettings(updated);
+    if (!(await saveSettings(updated))) return;
+    settingsStore.set(MODEL_BY_PROVIDER_KEY, JSON.stringify(modelMap));
+
+    // 「チャットと同じプロバイダ」モードの機能別モデルは旧プロバイダの名前空間に
+    // 属するため、持ち越すと新プロバイダへ旧モデル ID をそのまま送ってしまう
+    // （例: Ollama へ claude 系 ID → 400 invalid model name）。切替時にクリアする。
+    for (const key of sameProviderRoleModelKeys(
+      settingsStore.get(ROLE_PROVIDERS_KEY, ""),
+    )) {
+      if (settingsStore.get(key, "") !== "") settingsStore.set(key, "");
+    }
+
     await loadSettings();
   }
 
@@ -368,10 +379,10 @@ export function AiCategory() {
     list: OpenaiCompatibleEndpoint[],
     activeId: string | null,
   ) {
-    if (!localSettings) return;
+    if (!localSettings) return false;
     const updated = applyEndpointsToSettings(localSettings, list, activeId);
     setLocalSettings(updated);
-    await saveSettings(updated);
+    return saveSettings(updated);
   }
 
   async function handleSaveKey() {
@@ -403,7 +414,7 @@ export function AiCategory() {
       modelApiVariant: apiVariant,
     };
     setLocalSettings(updated);
-    await saveSettings(updated);
+    if (!(await saveSettings(updated))) return;
     // 現在のプロバイダの選択(モデル+variant)を per-provider マップにも反映し、
     // 切替→復元で最新を戻せるようにする(切替を挟まず閉じても覚えておくため)。
     if (localSettings?.provider) {
@@ -596,6 +607,7 @@ export function AiCategory() {
               activeId={localSettings.activeOpenaiCompatibleEndpointId ?? null}
               onChange={handleEndpointsChange}
               whenSettingsSaved={whenAiSettingsSaveSettled}
+              reloadSettings={loadSettings}
             />
           </div>
         )}
@@ -621,7 +633,7 @@ export function AiCategory() {
                     modelApiVariant: variant,
                   };
                   setLocalSettings(updated);
-                  await saveSettings(updated);
+                  if (!(await saveSettings(updated))) return;
                   // モデル選択時(handleModelChange)と対称に per-provider 記憶も更新し、
                   // トグル状態が次回の切替→復元でそのまま戻るようにする。await を跨ぐので
                   // stale な localSettings ではなく直前に作った updated を参照する。
@@ -797,7 +809,7 @@ export function AiCategory() {
             };
             const updateCli = async (
               patch: Partial<typeof cli>,
-            ): Promise<void> => {
+            ): Promise<boolean> => {
               const wasCodexAppServer =
                 cli.kind === "codex" &&
                 cli.codexTransport !== "exec" &&
@@ -807,14 +819,16 @@ export function AiCategory() {
                 (patch.codexTransport !== undefined &&
                   patch.codexTransport === "exec");
               if (wasCodexAppServer && leavesCodexAppServer) {
+                const isCurrent = captureShown(localSettings);
                 await archiveActiveCodexThreads();
+                if (!isCurrent()) return false;
               }
               const updated = {
                 ...localSettings,
                 cli: { ...cli, ...patch },
               };
               setLocalSettings(updated);
-              await saveSettings(updated);
+              return saveSettings(updated);
             };
             return (
               <>
@@ -830,7 +844,9 @@ export function AiCategory() {
                         // モデル一覧に "(custom)" として漏れ込む。
                         binaryPath: "",
                         model: "",
-                      }).then(() => handleLoadModels());
+                      }).then((saved) => {
+                        if (saved) handleLoadModels();
+                      });
                     }}
                     className="rounded-md border border-input bg-background px-2 py-1 text-sm focus:outline-none"
                   >
@@ -852,7 +868,9 @@ export function AiCategory() {
                             | "exec"
                             | "app-server"
                             | "auto",
-                        }).then(() => handleLoadModels())
+                        }).then((saved) => {
+                          if (saved) handleLoadModels();
+                        })
                       }
                       className="rounded-md border border-input bg-background px-2 py-1 text-sm focus:outline-none"
                     >
@@ -908,9 +926,11 @@ export function AiCategory() {
                     <button
                       type="button"
                       onClick={async () => {
+                        const isCurrent = captureShown(localSettings);
                         const path = await detectCliBinary(cli.kind);
+                        if (!isCurrent()) return;
                         if (path) {
-                          await updateCli({ binaryPath: path });
+                          if (!(await updateCli({ binaryPath: path }))) return;
                           handleLoadModels();
                           toast.success(
                             t("settings.ai.detectedToast", { path }),
