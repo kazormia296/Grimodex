@@ -188,11 +188,11 @@ fn finding_identity_uses_kind_project_and_canonical_subject() -> Result<()> {
             assert_eq!(finding.subject_kind, subject_kind);
             assert_eq!(finding.subject_id.as_deref(), subject_id);
             assert_eq!(finding.other_rule_id.as_deref(), other_rule_id);
-            assert_eq!(finding.version, 1);
+            assert!((1..=(1_i64 << 52)).contains(&finding.version));
             assert_eq!(
                 current.history,
                 vec![HealthHistoryItem {
-                    version: 1,
+                    version: finding.version,
                     change_kind: "opened".into(),
                     changed_at_ms: 0,
                 }]
@@ -293,6 +293,7 @@ fn invalid_subjects_and_resolving_an_absent_finding_are_write_free() -> Result<(
         ));
         let missing =
             record_health_change_in_tx(&tx, PROJECT, generic(), HealthChange::Resolved, 100)?;
+        resolve_health_finding_in_tx(&tx, PROJECT, &missing, 100)?;
         assert!(read_health_finding(&tx, PROJECT, &missing, 100)?.is_none());
         assert_eq!(counters(&tx)?, before);
         tx.commit()?;
@@ -306,17 +307,20 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
         let tx = conn.unchecked_transaction()?;
         let lineage = read_db_clock(&tx)?.lineage;
         let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+        let initial_version = detail(&tx, &id, 100)?.finding.version;
         assert_eq!(
             apply_health_decision_in_tx(
                 &tx,
                 PROJECT,
                 &id,
-                100,
+                initial_version,
                 &lineage,
                 HealthDecision::Confirm,
                 101,
             )?,
-            DecisionOutcome::Applied { version: 101 }
+            DecisionOutcome::Applied {
+                version: initial_version + 1
+            }
         );
 
         let before = counters(&tx)?;
@@ -341,7 +345,7 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
         record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 104)?;
         let returned = detail(&tx, &id, 104)?;
         assert_eq!(returned.finding.disposition, None);
-        assert_eq!(returned.finding.version, 103);
+        assert_eq!(returned.finding.version, initial_version + 3);
         assert_eq!(
             returned
                 .history
@@ -356,12 +360,14 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
                 &tx,
                 PROJECT,
                 &id,
-                103,
+                returned.finding.version,
                 &lineage,
                 HealthDecision::Snooze(150),
                 104,
             )?,
-            DecisionOutcome::Applied { version: 104 }
+            DecisionOutcome::Applied {
+                version: returned.finding.version + 1
+            }
         );
         record_health_change_in_tx(&tx, PROJECT, generic(), HealthChange::Resolved, 105)?;
         let resolved = detail(&tx, &id, 105)?;
@@ -374,7 +380,7 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
         record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 107)?;
         let recurred = detail(&tx, &id, 107)?;
         assert_eq!(recurred.finding.state, "active");
-        assert_eq!(recurred.finding.version, 106);
+        assert_eq!(recurred.finding.version, initial_version + 6);
         assert_eq!(recurred.finding.disposition, None);
         assert_eq!(recurred.history[0].change_kind, "recurred");
         assert_eq!(recurred.history[1].change_kind, "resolved");
@@ -404,8 +410,13 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
             .query_map(params![PROJECT, id], |row| row.get::<_, i64>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
-        assert_eq!(stored_versions, (109..=116).rev().collect::<Vec<_>>());
-        assert_eq!(latest.finding.version, 116);
+        assert_eq!(
+            stored_versions,
+            (initial_version + 9..=initial_version + 16)
+                .rev()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(latest.finding.version, initial_version + 16);
         assert_eq!(latest.finding.disposition, None);
         assert_eq!(
             latest
@@ -421,7 +432,7 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
                 &tx,
                 PROJECT,
                 &id,
-                101,
+                initial_version + 1,
                 &lineage,
                 HealthDecision::Dismiss,
                 130,
@@ -429,6 +440,205 @@ fn changed_and_recurred_findings_clear_decisions_and_keep_eight_history_items() 
             DecisionOutcome::Stale
         );
         assert_eq!(counters(&tx)?, before);
+        resolve_health_finding_in_tx(&tx, PROJECT, &id, 131)?;
+        let resolved = detail(&tx, &id, 131)?;
+        assert_eq!(resolved.history.len(), 8);
+        assert_eq!(resolved.history[0].change_kind, "resolved");
+        assert_eq!(resolved.history[7].version, initial_version + 10);
+        let stored_count: i64 = tx.query_row(
+            "SELECT count(*) FROM narrative_structure_health_changes
+              WHERE project_id = ?1 AND finding_id = ?2",
+            params![PROJECT, id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored_count, 8);
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn renamed_surface_can_be_resolved_by_id_and_recur_without_decision() -> Result<()> {
+    fixture()?.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let lineage = read_db_clock(&tx)?.lineage;
+        let set_name = |name: &str| {
+            tx.execute(
+                "UPDATE codex_entries SET name = ?3 WHERE project_id = ?1 AND id = ?2",
+                params![PROJECT, ENTRY, name],
+            )
+        };
+        set_name("Zévumi")?;
+        let id = record_health_change_in_tx(
+            &tx,
+            PROJECT,
+            HealthSubject::AmbiguousIdentity("Zévumi"),
+            present(A),
+            100,
+        )?;
+        let initial_version = detail(&tx, &id, 100)?.finding.version;
+        let decided_version = initial_version + 1;
+        assert_eq!(
+            apply_health_decision_in_tx(
+                &tx,
+                PROJECT,
+                &id,
+                initial_version,
+                &lineage,
+                HealthDecision::Snooze(150),
+                101,
+            )?,
+            DecisionOutcome::Applied {
+                version: decided_version
+            }
+        );
+
+        set_name("Xefuni")?;
+        let listed = list_active_health_findings(&tx, PROJECT, 10, None, 102)?;
+        assert_eq!(listed.findings.len(), 1);
+        let listed_id = listed.findings[0].finding_id;
+        assert_eq!(listed_id, id);
+        let before = counters(&tx)?;
+        resolve_health_finding_in_tx(&tx, OTHER_PROJECT, &listed_id, 102)?;
+        assert_eq!(counters(&tx)?, before);
+        resolve_health_finding_in_tx(&tx, PROJECT, &listed_id, 102)?;
+        let resolved = detail(&tx, &id, 102)?;
+        assert_eq!(resolved.finding.state, "resolved");
+        assert_eq!(resolved.finding.version, decided_version + 1);
+        assert_eq!(resolved.finding.disposition, None);
+        assert_eq!(resolved.finding.snoozed_until_ms, None);
+        assert_eq!(
+            resolved.history[0],
+            HealthHistoryItem {
+                version: decided_version + 1,
+                change_kind: "resolved".into(),
+                changed_at_ms: 102,
+            }
+        );
+        let before = counters(&tx)?;
+        resolve_health_finding_in_tx(&tx, PROJECT, &listed_id, 103)?;
+        assert_eq!(counters(&tx)?, before);
+
+        set_name("Zévumi")?;
+        assert_eq!(
+            record_health_change_in_tx(
+                &tx,
+                PROJECT,
+                HealthSubject::AmbiguousIdentity("Zévumi"),
+                present(A),
+                104,
+            )?,
+            id
+        );
+        let recurred = detail(&tx, &id, 104)?;
+        assert_eq!(recurred.finding.state, "active");
+        assert_eq!(recurred.finding.version, decided_version + 2);
+        assert_eq!(recurred.finding.disposition, None);
+        assert_eq!(recurred.history[0].change_kind, "recurred");
+        let before = counters(&tx)?;
+        assert_eq!(
+            apply_health_decision_in_tx(
+                &tx,
+                PROJECT,
+                &id,
+                decided_version,
+                &lineage,
+                HealthDecision::Dismiss,
+                105,
+            )?,
+            DecisionOutcome::Stale
+        );
+        assert_eq!(counters(&tx)?, before);
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn missing_relation_and_rule_pair_can_be_resolved_before_restoration() -> Result<()> {
+    let db = fixture()?;
+    let kivi = create_surface_rule(&db, PROJECT, ENTRY, "Kivuna")?;
+    let zati = create_surface_rule(&db, PROJECT, ENTRY, "Zatimu")?;
+    let kivi = kivi["rule_id"].as_str().expect("rule ID");
+    let zati = zati["rule_id"].as_str().expect("rule ID");
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        let lineage = read_db_clock(&tx)?.lineage;
+        let relation = record_health_change_in_tx(
+            &tx,
+            PROJECT,
+            HealthSubject::UnsupportedRelation("relation-voru"),
+            present(A),
+            100,
+        )?;
+        let pair = record_health_change_in_tx(
+            &tx,
+            PROJECT,
+            HealthSubject::CorrectionConflict(kivi, zati),
+            present(A),
+            100,
+        )?;
+        for id in [&relation, &pair] {
+            let version = detail(&tx, id, 100)?.finding.version;
+            assert_eq!(
+                apply_health_decision_in_tx(
+                    &tx, PROJECT, id, version, &lineage, HealthDecision::Confirm, 101,
+                )?,
+                DecisionOutcome::Applied {
+                    version: version + 1
+                }
+            );
+        }
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM codex_relations WHERE project_id = ?1 AND id = 'relation-voru'",
+                [PROJECT],
+            )?,
+            1
+        );
+        tx.execute(
+            "CREATE TEMP TABLE saved_rule AS SELECT * FROM identity_correction_rule_revisions
+              WHERE project_id = ?1 AND rule_id = ?2",
+            params![PROJECT, zati],
+        )?;
+        assert_eq!(
+            tx.execute(
+                "DELETE FROM identity_correction_rule_revisions WHERE project_id = ?1 AND rule_id = ?2",
+                params![PROJECT, zati],
+            )?,
+            1
+        );
+
+        for id in [&relation, &pair] {
+            resolve_health_finding_in_tx(&tx, PROJECT, id, 102)?;
+            let resolved = detail(&tx, id, 102)?;
+            assert_eq!(resolved.finding.state, "resolved");
+            assert_eq!(resolved.finding.disposition, None);
+            assert_eq!(resolved.history[0].change_kind, "resolved");
+        }
+
+        tx.execute(
+            "INSERT INTO codex_relations (id, project_id, from_codex_id, to_codex_id)
+             VALUES ('relation-voru', ?1, ?2, 'entry-jiku')",
+            params![PROJECT, ENTRY],
+        )?;
+        tx.execute_batch(
+            "INSERT INTO identity_correction_rule_revisions SELECT * FROM saved_rule;
+             DROP TABLE saved_rule;",
+        )?;
+        for (subject, id) in [
+            (HealthSubject::UnsupportedRelation("relation-voru"), relation),
+            (HealthSubject::CorrectionConflict(kivi, zati), pair),
+        ] {
+            assert_eq!(
+                record_health_change_in_tx(&tx, PROJECT, subject, present(A), 103)?,
+                id
+            );
+            let recurred = detail(&tx, &id, 103)?;
+            assert_eq!(recurred.finding.state, "active");
+            assert_eq!(recurred.finding.disposition, None);
+            assert_eq!(recurred.history[0].change_kind, "recurred");
+        }
         tx.commit()?;
         Ok(())
     })
@@ -485,6 +695,7 @@ fn cleanup_cascades_history_and_keeps_surface_and_retired_rule_findings() -> Res
         let tx = conn.unchecked_transaction()?;
         let lineage = read_db_clock(&tx)?.lineage;
         let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+        let initial_version = detail(&tx, &id, 100)?.finding.version;
         let relation = record_health_change_in_tx(
             &tx,
             PROJECT,
@@ -507,12 +718,14 @@ fn cleanup_cascades_history_and_keeps_surface_and_retired_rule_findings() -> Res
                 &tx,
                 PROJECT,
                 &id,
-                100,
+                initial_version,
                 &lineage,
                 HealthDecision::Dismiss,
                 101,
             )?,
-            DecisionOutcome::Applied { version: 101 }
+            DecisionOutcome::Applied {
+                version: initial_version + 1
+            }
         );
 
         crate::agent_writes::delete_codex_entry_cascade(&tx, PROJECT, ENTRY, None, None)?;
@@ -540,26 +753,29 @@ fn cleanup_cascades_history_and_keeps_surface_and_retired_rule_findings() -> Res
         assert!(read_health_finding(&tx, PROJECT, &pair, 200)?.is_none());
         insert_entry(&tx, PROJECT, ENTRY)?;
         assert_eq!(
-            record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 200)?,
+            record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?,
             id
         );
         let reopened = detail(&tx, &id, 200)?;
         assert_eq!(reopened.finding.disposition, None);
-        assert_eq!(reopened.finding.version, 200);
+        assert!((1..=(1_i64 << 52)).contains(&reopened.finding.version));
         assert_eq!(reopened.history.len(), 1);
         assert_eq!(reopened.history[0].change_kind, "opened");
-        assert_eq!(
-            apply_health_decision_in_tx(
-                &tx,
-                PROJECT,
-                &id,
-                101,
-                &lineage,
-                HealthDecision::Confirm,
-                201,
-            )?,
-            DecisionOutcome::Stale
-        );
+        assert_eq!(reopened.history[0].changed_at_ms, 100);
+        for old_version in [initial_version, initial_version + 1] {
+            assert_eq!(
+                apply_health_decision_in_tx(
+                    &tx,
+                    PROJECT,
+                    &id,
+                    old_version,
+                    &lineage,
+                    HealthDecision::Confirm,
+                    201,
+                )?,
+                DecisionOutcome::Stale
+            );
+        }
         tx.commit()?;
         Ok(())
     })
@@ -572,17 +788,20 @@ fn deleting_and_restoring_requires_recorded_resolution_to_clear_the_decision() -
             let tx = conn.unchecked_transaction()?;
             let lineage = read_db_clock(&tx)?.lineage;
             let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+            let initial_version = detail(&tx, &id, 100)?.finding.version;
             assert_eq!(
                 apply_health_decision_in_tx(
                     &tx,
                     PROJECT,
                     &id,
-                    100,
+                    initial_version,
                     &lineage,
                     HealthDecision::Confirm,
                     101,
                 )?,
-                DecisionOutcome::Applied { version: 101 }
+                DecisionOutcome::Applied {
+                    version: initial_version + 1
+                }
             );
             let original = detail(&tx, &id, 101)?;
             tx.commit()?;
@@ -604,7 +823,7 @@ fn deleting_and_restoring_requires_recorded_resolution_to_clear_the_decision() -
             let restored = detail(&tx, &id, 103)?;
             if record_resolution {
                 assert_eq!(restored.finding.state, "active");
-                assert_eq!(restored.finding.version, 103);
+                assert_eq!(restored.finding.version, initial_version + 3);
                 assert_eq!(restored.finding.disposition, None);
                 assert_eq!(restored.history[0].change_kind, "recurred");
                 assert_eq!(restored.history[1].change_kind, "resolved");
@@ -613,7 +832,7 @@ fn deleting_and_restoring_requires_recorded_resolution_to_clear_the_decision() -
                         &tx,
                         PROJECT,
                         &id,
-                        101,
+                        original.finding.version,
                         &lineage,
                         HealthDecision::Dismiss,
                         104,
@@ -639,13 +858,14 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
         let tx = conn.unchecked_transaction()?;
         let lineage = read_db_clock(&tx)?.lineage;
         let id = record_health_change_in_tx(&tx, PROJECT, generic(), present(A), 100)?;
+        let initial_version = detail(&tx, &id, 100)?.finding.version;
         let before = counters(&tx)?;
         assert_eq!(
             apply_health_decision_in_tx(
                 &tx,
                 PROJECT,
                 &id,
-                100,
+                initial_version,
                 "different-lineage",
                 HealthDecision::Confirm,
                 100,
@@ -657,7 +877,7 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
                 &tx,
                 OTHER_PROJECT,
                 &id,
-                100,
+                initial_version,
                 &lineage,
                 HealthDecision::Confirm,
                 100,
@@ -674,7 +894,7 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
                 &tx,
                 PROJECT,
                 &id,
-                100,
+                initial_version,
                 &lineage,
                 HealthDecision::Confirm,
                 100,
@@ -686,23 +906,25 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
         };
         for until in [99, 100] {
             assert!(matches!(
-                decide(100, HealthDecision::Snooze(until), 100),
+                decide(initial_version, HealthDecision::Snooze(until), 100),
                 Err(HealthStorageError::InvalidDeadline)
             ));
         }
         assert_eq!(counters(&tx)?, before);
 
         assert_eq!(
-            decide(100, HealthDecision::Snooze(120), 100)?,
-            DecisionOutcome::Applied { version: 101 }
+            decide(initial_version, HealthDecision::Snooze(120), 100)?,
+            DecisionOutcome::Applied {
+                version: initial_version + 1
+            }
         );
         let before = counters(&tx)?;
         assert_eq!(
-            decide(100, HealthDecision::Snooze(120), 100)?,
+            decide(initial_version, HealthDecision::Snooze(120), 100)?,
             DecisionOutcome::Stale
         );
         assert_eq!(
-            decide(101, HealthDecision::Snooze(120), 100)?,
+            decide(initial_version + 1, HealthDecision::Snooze(120), 100)?,
             DecisionOutcome::Unchanged
         );
         for (now, expected) in [(119, Some("snoozed")), (120, None), (121, None)] {
@@ -716,9 +938,17 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
         }
         assert_eq!(counters(&tx)?, before);
         for (version, decision, expected) in [
-            (101, HealthDecision::Confirm, Some("confirmed")),
-            (102, HealthDecision::Dismiss, Some("dismissed")),
-            (103, HealthDecision::Reopen, None),
+            (
+                initial_version + 1,
+                HealthDecision::Confirm,
+                Some("confirmed"),
+            ),
+            (
+                initial_version + 2,
+                HealthDecision::Dismiss,
+                Some("dismissed"),
+            ),
+            (initial_version + 3, HealthDecision::Reopen, None),
         ] {
             assert_eq!(
                 decide(version, decision, 121)?,
@@ -733,14 +963,14 @@ fn decisions_require_current_lineage_and_version_and_snoozes_expire_on_read() ->
         }
         let before = counters(&tx)?;
         assert_eq!(
-            decide(104, HealthDecision::Reopen, 121)?,
+            decide(initial_version + 4, HealthDecision::Reopen, 121)?,
             DecisionOutcome::Unchanged
         );
         assert_eq!(counters(&tx)?, before);
         record_health_change_in_tx(&tx, PROJECT, generic(), HealthChange::Resolved, 122)?;
         let before = counters(&tx)?;
         assert_eq!(
-            decide(105, HealthDecision::Confirm, 122)?,
+            decide(initial_version + 5, HealthDecision::Confirm, 122)?,
             DecisionOutcome::Stale
         );
         assert_eq!(counters(&tx)?, before);
@@ -766,7 +996,7 @@ fn ignored_decision_update_is_stale() -> Result<()> {
                 &tx,
                 PROJECT,
                 &id,
-                100,
+                original.finding.version,
                 &lineage,
                 HealthDecision::Confirm,
                 101,
@@ -811,7 +1041,9 @@ fn deferred_reader_cannot_overwrite_a_decision_committed_by_another_connection()
                     HealthDecision::Confirm,
                     101,
                 )?,
-                DecisionOutcome::Applied { version: 101 }
+                DecisionOutcome::Applied {
+                    version: version + 1
+                }
             );
             tx.commit()?;
             Ok(())
@@ -834,7 +1066,7 @@ fn deferred_reader_cannot_overwrite_a_decision_committed_by_another_connection()
         ));
         read_tx.commit()?;
         let current = detail(&reader, &id, 102)?.finding;
-        assert_eq!(current.version, 101);
+        assert_eq!(current.version, version + 1);
         assert_eq!(current.disposition.as_deref(), Some("confirmed"));
         Ok(())
     };
@@ -850,6 +1082,10 @@ fn transaction_is_required_and_failed_history_append_leaves_no_partial_change() 
     fixture()?.with_conn(|conn| {
         assert!(matches!(record_health_change_in_tx(conn, PROJECT, generic(), present(A), 100),
                          Err(HealthStorageError::TransactionRequired)));
+        assert!(matches!(
+            resolve_health_finding_in_tx(conn, PROJECT, &[0; 32], 100),
+            Err(HealthStorageError::TransactionRequired)
+        ));
         assert!(matches!(prune_missing_health_subjects_in_tx(conn, PROJECT),
                          Err(HealthStorageError::TransactionRequired)));
         assert!(matches!(apply_health_decision_in_tx(
@@ -871,6 +1107,10 @@ fn transaction_is_required_and_failed_history_append_leaves_no_partial_change() 
         assert!(record_health_change_in_tx(
             &tx, PROJECT, HealthSubject::AmbiguousIdentity("Xefuni"), present(A), 102,
         ).is_err());
+        assert!(matches!(
+            resolve_health_finding_in_tx(&tx, PROJECT, &id, 103),
+            Err(HealthStorageError::Database(_))
+        ));
         tx.commit()?;
         assert_eq!(detail(conn, &id, 102)?, original);
         assert_eq!(list_active_health_findings(conn, PROJECT, 10, None, 102)?.findings.len(), 1);

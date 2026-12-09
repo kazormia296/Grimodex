@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 
 const HISTORY_LIMIT: i64 = 8;
+const MAX_INITIAL_VERSION: i64 = 1 << 52;
 
 pub type FindingId = [u8; 32];
 
@@ -265,8 +266,7 @@ fn next_version(version: i64) -> Result<i64> {
 /// Detectors must record `Resolved` at deletion, in the same transaction or a
 /// gap-free ordered change stream. Pruning cannot record an intervening deletion.
 ///
-/// After cleanup, callers must supply a creation time above the deleted version
-/// to prevent stale decisions from matching a newly created finding.
+/// New versions start at a random value in `1..=2^52`, independent of the history timestamp.
 pub fn record_health_change_in_tx(
     conn: &Connection,
     project_id: &str,
@@ -277,13 +277,12 @@ pub fn record_health_change_in_tx(
     require_transaction(conn)?;
     let key = SubjectKey::new(project_id, subject)?;
     let finding_id = key.finding_id(project_id);
-    let incoming = match change {
-        HealthChange::Present(basis) => {
-            key.validate_subject(conn, project_id)?;
-            Some(basis.digest())
-        }
-        HealthChange::Resolved => None,
+    let HealthChange::Present(basis) = change else {
+        resolve_health_finding_in_tx(conn, project_id, &finding_id, now_ms)?;
+        return Ok(finding_id);
     };
+    key.validate_subject(conn, project_id)?;
+    let basis = basis.digest();
     let current: Option<(i64, bool, [u8; 32])> = conn
         .query_row(
             "SELECT version, state = 'active', basis_digest
@@ -292,31 +291,24 @@ pub fn record_health_change_in_tx(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    let (version, state, basis, change_kind) = match (current, incoming) {
-        (None, Some(basis)) => (now_ms.max(1), "active", basis, "opened"),
-        (Some((_, true, old)), Some(basis)) if old == basis => return Ok(finding_id),
-        (Some((version, true, _)), Some(basis)) => {
-            (next_version(version)?, "active", basis, "changed")
+    let (version, change_kind) = match current {
+        None => {
+            let random = uuid::Uuid::new_v4().as_u128() as i64;
+            ((random & (MAX_INITIAL_VERSION - 1)) + 1, "opened")
         }
-        (Some((version, false, _)), Some(basis)) => {
-            (next_version(version)?, "active", basis, "recurred")
-        }
-        (Some((version, true, basis)), None) => {
-            (next_version(version)?, "resolved", basis, "resolved")
-        }
-        (_, None) => return Ok(finding_id),
+        Some((_, true, old)) if old == basis => return Ok(finding_id),
+        Some((version, true, _)) => (next_version(version)?, "changed"),
+        Some((version, false, _)) => (next_version(version)?, "recurred"),
     };
 
-    // Keep the row and history atomic even if the caller handles the error and commits.
-    conn.execute_batch("SAVEPOINT structure_health_change")?;
-    let write = || -> rusqlite::Result<()> {
+    let update_finding = || {
         conn.execute(
             "INSERT INTO narrative_structure_health_findings
                 (project_id, finding_id, kind, subject_kind, subject_id, other_rule_id,
                  surface_digest, basis_digest, state, version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9)
              ON CONFLICT (project_id, finding_id) DO UPDATE SET
-                 basis_digest = excluded.basis_digest, state = excluded.state,
+                 basis_digest = excluded.basis_digest, state = 'active',
                  version = excluded.version, disposition = NULL, snoozed_until_ms = NULL",
             params![
                 project_id,
@@ -327,10 +319,74 @@ pub fn record_health_change_in_tx(
                 key.other_rule_id,
                 key.surface_digest,
                 basis,
-                state,
                 version,
             ],
-        )?;
+        )
+    };
+    write_health_change(
+        conn,
+        project_id,
+        &finding_id,
+        version,
+        change_kind,
+        now_ms,
+        update_finding,
+    )?;
+    Ok(finding_id)
+}
+
+/// Resolves an active finding by its stored ID, even after its subject has disappeared.
+pub fn resolve_health_finding_in_tx(
+    conn: &Connection,
+    project_id: &str,
+    finding_id: &FindingId,
+    now_ms: i64,
+) -> Result<()> {
+    require_transaction(conn)?;
+    let version: Option<i64> = conn
+        .query_row(
+            "SELECT version FROM narrative_structure_health_findings
+              WHERE project_id = ?1 AND finding_id = ?2 AND state = 'active'",
+            params![project_id, finding_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(version) = version else {
+        return Ok(());
+    };
+    let version = next_version(version)?;
+    let update_finding = || {
+        conn.execute(
+            "UPDATE narrative_structure_health_findings
+                SET state = 'resolved', version = ?3, disposition = NULL, snoozed_until_ms = NULL
+              WHERE project_id = ?1 AND finding_id = ?2 AND state = 'active'",
+            params![project_id, finding_id, version],
+        )
+    };
+    write_health_change(
+        conn,
+        project_id,
+        finding_id,
+        version,
+        "resolved",
+        now_ms,
+        update_finding,
+    )
+}
+
+fn write_health_change(
+    conn: &Connection,
+    project_id: &str,
+    finding_id: &FindingId,
+    version: i64,
+    change_kind: &str,
+    now_ms: i64,
+    update_finding: impl FnOnce() -> rusqlite::Result<usize>,
+) -> Result<()> {
+    // Keep the row and history atomic even if the caller handles the error and commits.
+    conn.execute_batch("SAVEPOINT structure_health_change")?;
+    let write = || -> rusqlite::Result<()> {
+        update_finding()?;
         conn.execute(
             "INSERT INTO narrative_structure_health_changes
                 (project_id, finding_id, version, change_kind, changed_at_ms)
@@ -356,7 +412,7 @@ pub fn record_health_change_in_tx(
         }
         return Err(error.into());
     }
-    Ok(finding_id)
+    Ok(())
 }
 
 /// Removes findings whose stored object IDs have left the project, using FK cascades.
