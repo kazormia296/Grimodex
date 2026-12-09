@@ -1296,6 +1296,7 @@ export function EditorPane({
     isInlineAiOwner,
     acceptWithStaging,
     rejectWithStaging,
+    deferWithStaging,
     isApplyingStagedProse,
   } = useEditorPaneInlineAi({
     editor,
@@ -1838,6 +1839,7 @@ export function EditorPane({
           onAdoptAb={handleAdoptAb}
           onAccept={acceptWithStaging}
           onReject={rejectWithStaging}
+          onDefer={deferWithStaging}
           inlineAiApplying={isApplyingStagedProse}
           onRetry={retry}
           anchorRef={editorContainerRef}

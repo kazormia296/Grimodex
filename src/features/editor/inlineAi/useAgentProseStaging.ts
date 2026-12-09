@@ -16,6 +16,10 @@ import {
   isProposalStale,
 } from "@/features/agent-writes/autoAcceptGate";
 import { getCurrentProjectId } from "@/features/project/projectStore";
+import {
+  isProseDeferred,
+  markProseDeferred,
+} from "@/features/agent-writes/proseDeferral";
 import { saveDocument, saveScene } from "@/features/editor/editorSaveRegistry";
 import { documentKeyForEditor } from "@/features/editor/document/documentKey";
 import {
@@ -121,6 +125,18 @@ export function useAgentProseStaging(
   const uncertain = useInlineAiStore(
     (s) => s.stagedProseUncertain && s.activeEditor === editor,
   );
+  /**
+   * このフックの寿命 (= この場面を開いている間) だけ差分に出さない
+   * 「あとで」済みの提案 ID。場面を開き直す (再マウント) と空に戻り、
+   * 提案はまた差分で出る。
+   */
+  const deferredIds = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    deferredIds.current = new Set();
+    return () => {
+      deferredIds.current = new Set();
+    };
+  }, [sceneId]);
   useEffect(() => {
     if (!uncertain) return;
     toast.error(i18next.t("inlineAi.proposalApplyUnknown"), {
@@ -167,19 +183,25 @@ export function useAgentProseStaging(
    * (proseStagingStore.enqueue) の、シーンを開いた時の受け皿になる。
    * この起動で自動適用が入れられなかった行 (isAutoApplyUnapplied) も、版が
    * 変わっていなくても suppress しない — 次に試すのは再起動の後の drain。
+   * 「あとで」印のある行 (isProseDeferred) も同じく suppress しない —
+   * applyOne は印のある行を何もせず消費済みにするので、隠すと孤児になる。
    */
   const surfaceLatestProposal = useCallback(
     async (
       targetSceneId: string,
       isCancelled?: () => boolean,
     ): Promise<void> => {
-      const proposal = await loadLatestProposedProse(targetSceneId);
+      // 「あとで」済みの行は、この場面を開いている間は取得から除く
+      // (このフックの寿命の間だけ。開き直すとまた候補になる)。
+      const excluded = [...deferredIds.current];
+      const proposal = await loadLatestProposedProse(targetSceneId, excluded);
       if (isCancelled?.() || !proposal) return;
       if (useInlineAiStore.getState().status !== "idle") return;
       if (
         isHeadlessAppliable(proposal) &&
         !isAutoApplyUnapplied(proposal.stagingId) &&
-        (await isAutoAcceptEnabled(getCurrentProjectId()))
+        (await isAutoAcceptEnabled(getCurrentProjectId())) &&
+        !(await isProseDeferred(getCurrentProjectId(), proposal.stagingId))
       ) {
         let stale: boolean;
         try {
@@ -207,8 +229,11 @@ export function useAgentProseStaging(
       // はまだしていないので、次の mount / チェーンが改めて判定して拾う。
       // レース窓はこの再読〜enqueue の同期区間まで縮み、残余は accept 側の
       // not-in-proposed backstop (acceptWithStaging) が拾う。
-      const fresh = await loadLatestProposedProse(targetSceneId);
+      const fresh = await loadLatestProposedProse(targetSceneId, excluded);
       if (isCancelled?.() || !fresh || fresh.stagingId !== proposal.stagingId) {
+        return;
+      }
+      if (deferredIds.current.has(fresh.stagingId)) {
         return;
       }
       if (
@@ -243,6 +268,12 @@ export function useAgentProseStaging(
     if (!idle || useInlineAiStore.getState().status !== "idle") return;
 
     const { stagingId, text, mode, replaceFrom, replaceTo } = pending;
+    if (deferredIds.current.has(stagingId)) {
+      // 「あとで」にした提案は、この場面を開いている間は差分に出さない
+      // (store に再び積まれても畳んだままにする)。
+      clearPending();
+      return;
+    }
     const originalRange =
       mode === "replace" && replaceFrom != null && replaceTo != null
         ? { from: replaceFrom, to: replaceTo }
@@ -537,8 +568,36 @@ export function useAgentProseStaging(
     if (stagingId) surfaceNextInChain();
   }, [diffApi, surfaceNextInChain]);
 
+  /**
+   * 「あとで」: 提案は proposed のまま残し、差分を畳む。印の保存が
+   * 成功したら、このフックの寿命の間は出さない。押した直後に別の提案を
+   * 自動で開かない (surfaceNextInChain を呼ばない)。
+   * 保存に失敗したら差分は残し、エラーのトーストを出す。
+   */
+  const deferWithStaging = useCallback(async () => {
+    if (applying.current || useInlineAiStore.getState().stagedProseUncertain)
+      return;
+    const stagingId = diffApi.getActiveStagingId();
+    if (!stagingId) return;
+    try {
+      await markProseDeferred(stagingId);
+    } catch (err) {
+      console.warn("[proseStaging] defer mark failed", err);
+      toast.error(i18next.t("inlineAi.deferFailed"));
+      return;
+    }
+    deferredIds.current.add(stagingId);
+    diffApi.rejectOrAbort();
+    toast.success(i18next.t("inlineAi.deferDone"));
+  }, [diffApi]);
+
   const isApplyingStagedProse = useInlineAiStore(
     (s) => applyingSession !== null && s.sessionId === applyingSession,
   );
-  return { acceptWithStaging, rejectWithStaging, isApplyingStagedProse };
+  return {
+    acceptWithStaging,
+    rejectWithStaging,
+    deferWithStaging,
+    isApplyingStagedProse,
+  };
 }

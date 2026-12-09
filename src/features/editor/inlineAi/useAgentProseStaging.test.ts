@@ -14,22 +14,26 @@ const h = vi.hoisted(() => ({
   enabled: false,
   stale: false,
   proposal: null as PendingProseProposal | null,
+  pending: null as PendingProseProposal | null,
   enqueue: vi.fn(),
   clear: vi.fn(),
-  loadLatestProposedProse: vi.fn(async () => h.proposal),
+  loadLatestProposedProse: vi.fn(async (..._args: unknown[]) => h.proposal),
   isAutoAcceptEnabled: vi.fn(async () => h.enabled),
   isProposalStale: vi.fn(async () => h.stale),
+  isProseDeferred: vi.fn(async () => false),
+  markProseDeferred: vi.fn(async () => {}),
   agentAcceptProseStage: vi.fn(async () => ({})),
   agentDiscardProseStage: vi.fn(async () => ({})),
   saveScene: vi.fn(async () => {}),
   unapplied: null as string | null,
   toastInfo: vi.fn(),
   toastError: vi.fn(),
+  toastSuccess: vi.fn(),
 }));
 
 vi.mock("@/features/agent-writes/proseStagingStore", () => {
   const getState = () => ({
-    pending: null,
+    pending: h.pending,
     clear: h.clear,
     enqueue: h.enqueue,
   });
@@ -45,8 +49,12 @@ vi.mock("@/features/agent-writes/prose", () => ({
   agentAcceptProseStage: h.agentAcceptProseStage,
   agentDiscardProseStage: h.agentDiscardProseStage,
 }));
+vi.mock("@/features/agent-writes/proseDeferral", () => ({
+  isProseDeferred: h.isProseDeferred,
+  markProseDeferred: h.markProseDeferred,
+}));
 vi.mock("sonner", () => ({
-  toast: { info: h.toastInfo, error: h.toastError },
+  toast: { info: h.toastInfo, error: h.toastError, success: h.toastSuccess },
 }));
 vi.mock("@/lib/i18n", () => ({
   default: { t: (k: string) => k },
@@ -90,7 +98,11 @@ beforeEach(() => {
   h.enabled = false;
   h.stale = false;
   h.proposal = null;
+  h.pending = null;
   h.unapplied = null;
+  // clearAllMocks は実装を戻さない。試験で差し替えた実装を持ち越さない。
+  h.isProseDeferred.mockImplementation(async () => false);
+  h.markProseDeferred.mockImplementation(async () => {});
 });
 
 describe("useAgentProseStaging — diff-UI surfacing vs auto-apply", () => {
@@ -176,6 +188,24 @@ describe("useAgentProseStaging — diff-UI surfacing vs auto-apply", () => {
       sceneId: "scene-1",
       text: "x",
       mode: "append",
+      baseVersion: 1,
+    };
+    renderHook(() => useAgentProseStaging(null, "scene-1", diffApi));
+    await waitFor(() => expect(h.enqueue).toHaveBeenCalledWith(h.proposal));
+  });
+
+  it("「あとで」印のある行 (anchor 付き insert) は auto-accept ON でも隠さない", async () => {
+    // 印のある行は自動適用が拾わない (applyOne が消費済みとして何もしない) ので、
+    // ここで隠すと「適用もされず diff にも出ない」孤児になる。場面を開き直した
+    // 時に diff で出るのが正しい。
+    h.enabled = true;
+    h.isProseDeferred.mockResolvedValue(true);
+    h.proposal = {
+      stagingId: "s1",
+      sceneId: "scene-1",
+      text: "x",
+      mode: "insert",
+      anchorText: "somewhere",
       baseVersion: 1,
     };
     renderHook(() => useAgentProseStaging(null, "scene-1", diffApi));
@@ -356,5 +386,146 @@ describe("useAgentProseStaging — accept/reject の staging 連携", () => {
     await waitFor(() => expect(order).toContain("load"));
     expect(order).toEqual(["saveScene", "load"]);
     expect(h.saveScene).toHaveBeenCalledWith("scene-1");
+  });
+});
+
+describe("useAgentProseStaging — 「あとで」 (defer)", () => {
+  it("defer は印を保存し、破棄の確定はせず差分を畳み、次の提案を自動で開かない", async () => {
+    const api = { ...diffApi, getActiveStagingId: () => "s1" };
+    const { result } = renderHook(() =>
+      useAgentProseStaging(null, "scene-1", api),
+    );
+    await flush(); // mount の surface はこの時点で終わっている
+    const loadsAfterMount = h.loadLatestProposedProse.mock.calls.length;
+
+    await result.current.deferWithStaging();
+
+    expect(h.markProseDeferred).toHaveBeenCalledWith("s1");
+    expect(h.agentDiscardProseStage).not.toHaveBeenCalled();
+    expect(api.rejectOrAbort).toHaveBeenCalledTimes(1);
+    expect(h.toastSuccess).toHaveBeenCalledWith("inlineAi.deferDone");
+    // 押した直後に別の提案を自動で開かない (surfaceNextInChain を呼ばない)
+    expect(h.loadLatestProposedProse).toHaveBeenCalledTimes(loadsAfterMount);
+    expect(h.enqueue).not.toHaveBeenCalled();
+  });
+
+  it("stagingId が無いと何もしない", async () => {
+    const { result } = renderHook(() =>
+      useAgentProseStaging(null, "scene-1", diffApi),
+    );
+    await result.current.deferWithStaging();
+    expect(h.markProseDeferred).not.toHaveBeenCalled();
+    expect(diffApi.rejectOrAbort).not.toHaveBeenCalled();
+  });
+
+  it("印の保存に失敗したら差分は残り、エラーのトーストが出る", async () => {
+    h.markProseDeferred.mockRejectedValueOnce(new Error("disk I/O error"));
+    const api = { ...diffApi, getActiveStagingId: () => "s1" };
+    const { result } = renderHook(() =>
+      useAgentProseStaging(null, "scene-1", api),
+    );
+    await flush();
+
+    await result.current.deferWithStaging();
+
+    expect(api.rejectOrAbort).not.toHaveBeenCalled();
+    expect(h.toastError).toHaveBeenCalledWith("inlineAi.deferFailed");
+    expect(h.toastSuccess).not.toHaveBeenCalled();
+    // 差分を畳まない = 次候補の取得でも除外されない
+    h.proposal = {
+      stagingId: "s2",
+      sceneId: "scene-1",
+      text: "y",
+      mode: "append",
+    } as PendingProseProposal;
+    await result.current.rejectWithStaging();
+    const calls = h.loadLatestProposedProse.mock.calls;
+    const excluded = [
+      ...((calls[calls.length - 1] as unknown[])[1] as Set<string>),
+    ];
+    expect(excluded).not.toContain("s1");
+  });
+
+  it("同じ場面を開いたまま、押した ID は再び出ず、別の新提案は出る", async () => {
+    const api = { ...diffApi, getActiveStagingId: () => "s1" };
+    const { result } = renderHook(() =>
+      useAgentProseStaging(null, "scene-1", api),
+    );
+    await flush();
+    await result.current.deferWithStaging(); // 集合に s1
+
+    const deferredProposal = {
+      stagingId: "s1",
+      sceneId: "scene-1",
+      text: "x",
+      mode: "append",
+    } as PendingProseProposal;
+    h.proposal = deferredProposal;
+    await result.current.rejectWithStaging(); // チェーン再ロード
+    await flush();
+    // 場面を開いたままなので、defer 済み ID は取得から除かれ、乗せない
+    const calls = h.loadLatestProposedProse.mock.calls;
+    const excluded = [
+      ...((calls[calls.length - 1] as unknown[])[1] as Set<string>),
+    ];
+    expect(excluded).toContain("s1");
+    expect(h.enqueue).not.toHaveBeenCalled();
+
+    // 別の新しい提案が来れば、その提案は差分に出る
+    const nextProposal = {
+      stagingId: "s2",
+      sceneId: "scene-1",
+      text: "y",
+      mode: "append",
+    } as PendingProseProposal;
+    h.proposal = nextProposal;
+    await result.current.rejectWithStaging();
+    await waitFor(() => expect(h.enqueue).toHaveBeenCalledWith(nextProposal));
+  });
+
+  it("同じ場面のまま store に再び積まれても、defer 済み ID は差分に出さない", async () => {
+    const api = { ...diffApi, getActiveStagingId: () => "s1" };
+    const fakeEditor = { state: {} } as unknown as Parameters<
+      typeof useAgentProseStaging
+    >[0];
+    const { result, rerender } = renderHook(() =>
+      useAgentProseStaging(fakeEditor, "scene-1", api),
+    );
+    await flush();
+    await result.current.deferWithStaging(); // 集合に s1
+
+    h.pending = {
+      stagingId: "s1",
+      sceneId: "scene-1",
+      text: "x",
+      mode: "append",
+    } as PendingProseProposal;
+    rerender();
+
+    await waitFor(() => expect(h.clear).toHaveBeenCalled());
+    expect(diffApi.showProvidedText).not.toHaveBeenCalled();
+  });
+
+  it("再マウント (場面を開き直す) で、印のある提案は差分でまた出る", async () => {
+    // 印は DB に残るので、自動適用 ON でも suppression から外れて mount の
+    // surface で乗る (フックの寿命の集合は空に戻っている)。
+    h.enabled = true;
+    h.isProseDeferred.mockResolvedValue(true);
+    h.proposal = {
+      stagingId: "s1",
+      sceneId: "scene-1",
+      text: "x",
+      mode: "insert",
+      anchorText: "somewhere",
+      baseVersion: 1,
+    };
+    const { unmount } = renderHook(() =>
+      useAgentProseStaging(null, "scene-1", diffApi),
+    );
+    await waitFor(() => expect(h.enqueue).toHaveBeenCalledTimes(1));
+    unmount();
+
+    renderHook(() => useAgentProseStaging(null, "scene-1", diffApi));
+    await waitFor(() => expect(h.enqueue).toHaveBeenCalledTimes(2));
   });
 });

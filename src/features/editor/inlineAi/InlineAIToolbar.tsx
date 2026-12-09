@@ -20,6 +20,11 @@ interface InlineAIToolbarProps {
   onReject: () => void;
   onRetry: () => void;
   /**
+   * 「あとで」: 提案 (proposed 行) を残したまま差分を畳む。stagingId のある
+   * diffShown の間だけ表示する (ただの AI 補助の差分には出さない)。
+   */
+  onDefer?: () => void;
+  /**
    * 追従先 = owner エディタの本文スクロールコンテナ。この要素の下端中央に
    * ツールバーを `position: fixed` で配置する (画面下部中央ではなくエディタ
    * 下部中央に出すことで、下 Stripe にツールがあっても本文との対応が分かる)。
@@ -86,6 +91,7 @@ export function InlineAIToolbar({
   applying = false,
   onReject,
   onRetry,
+  onDefer,
   anchorRef,
   isOwner,
 }: InlineAIToolbarProps) {
@@ -93,6 +99,8 @@ export function InlineAIToolbar({
   const status = useInlineAiStore((s) => s.status);
   const error = useInlineAiStore((s) => s.error);
   const uncertain = useInlineAiStore((s) => s.stagedProseUncertain);
+  const stagingId = useInlineAiStore((s) => s.stagingId);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const attentionNonce = useInlineAiStore((s) => s.attentionNonce);
   const reduced = useReducedMotion();
 
@@ -108,6 +116,14 @@ export function InlineAIToolbar({
     function handleKey(e: KeyboardEvent) {
       if (isBlockingConfirmOpen()) return;
       if (e.key === "Tab" && status === "diffShown") {
+        // ツールバー内のボタンにフォーカスがある間は Tab / Shift+Tab を
+        // 横取りしない (通常のフォーカス移動に任せる)。
+        if (
+          e.target instanceof Node &&
+          toolbarRef.current?.contains(e.target)
+        ) {
+          return;
+        }
         e.preventDefault();
         if (!applying) onAccept();
       } else if (e.key === "Escape") {
@@ -140,6 +156,7 @@ export function InlineAIToolbar({
   return createPortal(
     <div style={style} className="-translate-x-1/2">
       <motion.div
+        ref={toolbarRef}
         animate={shaking ? { x: SHAKE_KEYFRAMES } : { x: 0 }}
         transition={{ duration: DURATIONS.slow }}
         className="flex items-center gap-1 rounded-full border border-border bg-popover px-3 py-1.5 shadow-lg"
@@ -173,6 +190,20 @@ export function InlineAIToolbar({
             Esc
           </kbd>
         </button>
+        {status === "diffShown" && stagingId && onDefer && (
+          <>
+            <div aria-hidden className="h-3 w-px bg-border" />
+            <button
+              type="button"
+              disabled={applying || uncertain}
+              onClick={onDefer}
+              title={t("inlineAi.deferTitle")}
+              className="flex items-center gap-1 rounded px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+            >
+              {t("inlineAi.defer")}
+            </button>
+          </>
+        )}
         {!isGenerating && (
           <>
             <div aria-hidden className="h-3 w-px bg-border" />

@@ -1,7 +1,13 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { useRef } from "react";
-import { render, screen, cleanup, fireEvent } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  cleanup,
+  fireEvent,
+} from "@testing-library/react";
 import { InlineAIToolbar } from "./InlineAIToolbar";
 import { useInlineAiStore } from "./inlineAiStore";
 import type { InlineAiStatus } from "./inlineAiTypes";
@@ -16,14 +22,18 @@ import {
 
 function Harness({
   isOwner = true,
+  applying = false,
   onAccept = () => {},
   onReject = () => {},
   onRetry = () => {},
+  onDefer,
 }: {
   isOwner?: boolean;
+  applying?: boolean;
   onAccept?: () => void;
   onReject?: () => void;
   onRetry?: () => void;
+  onDefer?: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   return (
@@ -31,8 +41,10 @@ function Harness({
       <div ref={ref} data-testid="anchor" />
       <InlineAIToolbar
         onAccept={onAccept}
+        applying={applying}
         onReject={onReject}
         onRetry={onRetry}
+        onDefer={onDefer}
         anchorRef={ref}
         isOwner={isOwner}
       />
@@ -139,6 +151,72 @@ describe("InlineAIToolbar visibility", () => {
     expect(screen.getByRole("button", { name: /反映/ })).toBeDisabled();
     expect(screen.getByRole("button", { name: /破棄/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /再試行/ })).toBeTruthy();
+  });
+});
+
+describe("InlineAIToolbar あとで (defer)", () => {
+  it("stagingId の無い diffShown では「あとで」を出さない", () => {
+    setStatus("diffShown");
+    render(<Harness onDefer={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /あとで/ })).toBeNull();
+  });
+
+  it("stagingId のある diffShown でだけ「あとで」を出し、クリックで onDefer を呼ぶ", () => {
+    const onDefer = vi.fn();
+    setStatus("diffShown");
+    render(<Harness onDefer={onDefer} />);
+    act(() => {
+      useInlineAiStore.setState({ stagingId: "s1" });
+    });
+    const defer = screen.getByRole("button", { name: /あとで/ });
+    expect(defer).not.toBeDisabled();
+    fireEvent.click(defer);
+    expect(onDefer).toHaveBeenCalledTimes(1);
+  });
+
+  it("applying / uncertain の間は無効", () => {
+    setStatus("diffShown");
+    act(() => {
+      useInlineAiStore.setState({ stagingId: "s1" });
+    });
+    render(<Harness applying onDefer={vi.fn()} />);
+    expect(screen.getByRole("button", { name: /あとで/ })).toBeDisabled();
+
+    cleanup();
+    setStatus("diffShown");
+    act(() => {
+      useInlineAiStore.setState({
+        stagingId: "s1",
+        stagedProseUncertain: true,
+      });
+    });
+    render(<Harness onDefer={vi.fn()} />);
+    expect(screen.getByRole("button", { name: /あとで/ })).toBeDisabled();
+  });
+
+  it("英語では Later を出し、タイトルに説明を付ける", async () => {
+    await i18next.changeLanguage("en");
+    setStatus("diffShown");
+    act(() => {
+      useInlineAiStore.setState({ stagingId: "s1" });
+    });
+    render(<Harness onDefer={vi.fn()} />);
+    const defer = screen.getByRole("button", { name: /Later/ });
+    expect(defer).toHaveAttribute("title", i18next.t("inlineAi.deferTitle"));
+  });
+
+  it("ツールバー内のボタンにフォーカスがある時の Tab / Shift+Tab は横取りしない", () => {
+    const onAccept = vi.fn();
+    setStatus("diffShown");
+    act(() => {
+      useInlineAiStore.setState({ stagingId: "s1" });
+    });
+    render(<Harness onAccept={onAccept} onDefer={vi.fn()} />);
+    const defer = screen.getByRole("button", { name: /あとで/ });
+    defer.focus();
+    expect(fireEvent.keyDown(defer, { key: "Tab" })).toBe(true);
+    expect(fireEvent.keyDown(defer, { key: "Tab", shiftKey: true })).toBe(true);
+    expect(onAccept).not.toHaveBeenCalled();
   });
 });
 
