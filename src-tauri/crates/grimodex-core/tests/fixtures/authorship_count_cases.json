@@ -1,0 +1,445 @@
+{
+  "cases": [
+    {
+      "name": "plain-empty",
+      "value": "",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "plain-japanese",
+      "value": "テストの本文",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 6,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "plain-emoji",
+      "value": "😀",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "plain-json-array",
+      "value": "[1,2]",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 5,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "plain-json-paragraph",
+      "value": "{\"type\":\"paragraph\"}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 20,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "plain-json-null",
+      "value": "null",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 4,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "plain-invalid-json",
+      "value": "{\"type\":\"doc\"",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 13,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "plain-html",
+      "value": "<p>文</p>",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 8,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "doc-unmarked",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"テスト\"}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 3,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "non-authorship-mark",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"bold\"}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "human-mark",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"human\"}}]}]}]}",
+      "expected": {
+        "human": 1,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "ai-model",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "test/model-a": 1
+        }
+      }
+    },
+    {
+      "name": "unknown-mark",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"unknown\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 1,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "mark-without-attrs",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\"}]}]}]}",
+      "expected": {
+        "human": 1,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "mark-without-source",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 1,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "source-null",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":null}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "source-other-string",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"x\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "source-number",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":1}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "model-missing",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "model-null",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":null}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "model-empty",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "model-number",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":42}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "__unknown_model__": 1
+        }
+      }
+    },
+    {
+      "name": "model-same-across-text",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"本文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 3,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "test/model-a": 3
+        }
+      }
+    },
+    {
+      "name": "model-two",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]},{\"type\":\"text\",\"text\":\"本文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-b\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 3,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "test/model-a": 1,
+          "test/model-b": 2
+        }
+      }
+    },
+    {
+      "name": "paragraphs-and-hard-break",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"一行目\"},{\"type\":\"hardBreak\"},{\"type\":\"text\",\"text\":\"二行目\"}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"三行目\"}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 9,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "nested-blockquote-and-list",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"blockquote\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"human\"}}]}]},{\"type\":\"bulletList\",\"content\":[{\"type\":\"listItem\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"本文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"unknown\"}}]}]}]}]}]}]}",
+      "expected": {
+        "human": 1,
+        "ai": 0,
+        "unknown": 2,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "scene-beat-excluded",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"sceneBeat\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ビート\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "scene-beat-with-outside-text",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]},{\"type\":\"sceneBeat\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"ビート\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]},{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"本文\"}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 1,
+        "unknown": 0,
+        "unmarked": 2,
+        "aiByModel": {
+          "test/model-a": 1
+        }
+      }
+    },
+    {
+      "name": "generated-prose-included",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"generatedProseBlock\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"本文\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "test/model-a": 2
+        }
+      }
+    },
+    {
+      "name": "code-block-unmarked",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"codeBlock\",\"content\":[{\"type\":\"text\",\"text\":\"ab\\nc\"}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 4,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "code-block-marked",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"codeBlock\",\"content\":[{\"type\":\"text\",\"text\":\"ab\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]},{\"type\":\"text\",\"text\":\"c\"}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {
+          "test/model-a": 2
+        }
+      }
+    },
+    {
+      "name": "doc-no-content",
+      "value": "{\"type\":\"doc\"}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "doc-empty-content",
+      "value": "{\"type\":\"doc\",\"content\":[]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "doc-non-array-content",
+      "value": "{\"type\":\"doc\",\"content\":{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\"}]}}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "non-string-text",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":[\"文\",\"文\"],\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]},{\"type\":\"text\",\"text\":\"文\"}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "doc-reversed-keys",
+      "value": "{\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\"}]}],\"type\":\"doc\"}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "doc-leading-whitespace",
+      "value": " \n{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"文\"}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 0,
+        "unknown": 0,
+        "unmarked": 1,
+        "aiByModel": {}
+      }
+    },
+    {
+      "name": "ai-emoji",
+      "value": "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"😀\",\"marks\":[{\"type\":\"authorship\",\"attrs\":{\"source\":\"ai\",\"model\":\"test/model-a\"}}]}]}]}",
+      "expected": {
+        "human": 0,
+        "ai": 2,
+        "unknown": 0,
+        "unmarked": 0,
+        "aiByModel": {
+          "test/model-a": 2
+        }
+      }
+    }
+  ]
+}

@@ -84,14 +84,18 @@ export function useEditorPaneInlineAi({
       reloadStagedProse,
     ],
   );
-  const { acceptWithStaging, rejectWithStaging, isApplyingStagedProse } =
-    useAgentProseStaging(
-      dbNativeEditor,
-      nodeId,
-      inlineAiDiff,
-      stagingGroup,
-      stagedProse,
-    );
+  const {
+    acceptWithStaging,
+    rejectWithStaging,
+    deferWithStaging,
+    isApplyingStagedProse,
+  } = useAgentProseStaging(
+    dbNativeEditor,
+    nodeId,
+    inlineAiDiff,
+    stagingGroup,
+    stagedProse,
+  );
   // inline-AI がこのペインで生成/プレビュー中 (非 idle = 未 accept のテキスト
   // が doc に入っている) は、arm 済みの autosave タイマーも解除する。
   // onUpdate の gate は「新規 schedule の抑止」しかせず、直前の編集で arm
@@ -114,6 +118,7 @@ export function useEditorPaneInlineAi({
     isInlineAiOwner,
     acceptWithStaging,
     rejectWithStaging,
+    deferWithStaging,
     isApplyingStagedProse,
   };
 }
