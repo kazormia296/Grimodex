@@ -46,6 +46,18 @@ function remove(key: string, source: DetachedSource<unknown>): void {
   );
 }
 
+export function discardDetachedDrafts(key: string): void {
+  const held = sources.get(key) ?? [];
+  sources.delete(key);
+  for (const source of held) {
+    source.cancel();
+    if (source.status() === "saving") {
+      // 実行中の保存が失敗すると、取り消し後でも未保存に戻る。
+      void source.flush().catch(() => source.cancel());
+    }
+  }
+}
+
 /** 外れた欄の下書きを鍵で預かる。 */
 export function holdDetachedDraft<T>(
   key: string,
@@ -74,6 +86,7 @@ export function takeDetachedDraft<T>(
   isActive: () => boolean,
 ): void {
   const take = (found: DetachedSource<T>) => {
+    if (!sources.get(key)?.includes(found)) return;
     const current = target();
     if (!isActive() || found.status() !== "unsaved") return;
     // 切替などの間は予約が通らない。移すと下書きがどこにも数えられなくなる。
