@@ -12,10 +12,18 @@
  * 直接 gate する (plan のフォールバック方針)。
  */
 import { describe, it, expect, afterEach } from "vitest";
-import { render, screen, cleanup, waitFor } from "@testing-library/react";
+import {
+  render,
+  screen,
+  cleanup,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import { useRef } from "react";
 import { useFitFontSize } from "@/hooks/useFitFontSize";
 import { useAutoGrowHeight } from "@/hooks/useAutoGrowHeight";
+import type { CodexEntry } from "../api";
+import { CodexEntryHeader } from "./CodexEntryHeader";
 
 const BASE = 50;
 const MIN = 24;
@@ -136,4 +144,47 @@ describe("Codex 名前フィールドの自動フィット幾何", () => {
       expect(ta.scrollHeight - ta.clientHeight).toBeLessThan(MIN * 1.1);
     });
   });
+});
+
+it("keeps an inline alias input when incoming aliases no longer fit", async () => {
+  const noop = () => {};
+  const header = (aliases: string[]) => (
+    <div style={{ width: 600 }}>
+      <CodexEntryHeader
+        entry={{ id: "entry", name: "Entry" } as CodexEntry}
+        name="Entry"
+        type="character"
+        icon={null}
+        aliases={aliases}
+        readings={{}}
+        showReading={false}
+        selectedTags={[]}
+        tagsLoading
+        onNameChange={noop}
+        onNameCommit={noop}
+        onPrimaryReadingCommit={noop}
+        onTypeChange={noop}
+        onIconChange={noop}
+        onAliasesChange={noop}
+        onOpenReadings={noop}
+        onTagsChange={noop}
+      />
+    </div>
+  );
+  const { rerender } = render(header(["short"]));
+  fireEvent.click(screen.getByTestId("aliases-add-button"));
+  const input = screen.getByTestId("aliases-input");
+  await waitFor(() => expect(document.activeElement).toBe(input));
+  fireEvent.change(input, { target: { value: "my draft" } });
+  rerender(header(["long alias ".repeat(40)]));
+  // Let the measurement and ResizeObserver react before committing the input.
+  await new Promise<void>((done) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => done())),
+  );
+  expect(screen.getByTestId("aliases-input")).toBe(input);
+  expect(input).toHaveValue("my draft");
+  fireEvent.keyDown(input, { key: "Escape" });
+  await waitFor(() =>
+    expect(screen.queryByTestId("aliases-add-button")).toBeNull(),
+  );
 });

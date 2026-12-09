@@ -252,7 +252,14 @@ export function createTrashBinCapturePlugin(): Plugin<TrashBinCaptureState> {
           // rollback uses the same marker for its programmatic cleanup.
           if (tr.getMeta("preventUpdate") === true) continue;
           if (tr.getMeta("programmaticDelete") === true) continue;
-          if (tr.getMeta(META_SKIP) === true) continue;
+          const root = tr.getMeta("appendedTransaction") as
+            | Transaction
+            | undefined;
+          if (
+            tr.getMeta(META_SKIP) === true ||
+            root?.getMeta(META_SKIP) === true
+          )
+            continue;
 
           for (const step of tr.steps) {
             if (!(step instanceof ReplaceStep)) continue;

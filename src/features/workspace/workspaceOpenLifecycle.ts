@@ -3,6 +3,11 @@ import { invoke } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import { toast } from "sonner";
+import {
+  dismissSwitchBlockedNotice,
+  notifySwitchFailure,
+} from "@/application/lifecycle/switchBlockedNotice";
+import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
 import { workspaceOpenErrorText } from "./workspaceOpenErrorText";
 import {
   beginWorkspaceSwitch,
@@ -22,7 +27,7 @@ import {
 import { setImeExportRefreshPaused } from "@/features/ime/scheduler";
 import { flushStrictQuiescence } from "@/application/lifecycle/quiescenceCoordinator";
 import { type QuiescenceLease } from "@/application/lifecycle/quiescenceLease";
-import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { guardInlineAiBeforeLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { clearRetainedEditorRecoveryDraftsForScopeChange } from "@/features/editor/editorSaveRegistry";
 import {
   acquireWorkspaceProjectLoadLease,
@@ -57,6 +62,7 @@ import {
   beginExplicitWorkspaceHydration,
   cancelExplicitWorkspaceHydration,
   isExplicitWorkspaceHydrationCurrent,
+  isSameLifecycleBinding,
   noteExplicitWorkspaceHydration,
   resolveExplicitWorkspaceHydrationReadyProof,
 } from "./workspaceLifecycleProjection";
@@ -87,12 +93,14 @@ export function createWorkspaceOpenHandler(
     }
     const trace =
       getActiveWorkspaceOpenTrace() ?? beginWorkspaceOpenTrace(source);
-    if (guardInlineAiPending()) {
+    if (guardInlineAiBeforeLeave()) {
       trace.fail();
       return "blocked";
     }
     openWorkspaceInFlight = true;
-    const previousWorkspaceHydrated = get().workspaceHydrated;
+    dismissSwitchBlockedNotice();
+    const previous = get();
+    const previousWorkspaceHydrated = previous.workspaceHydrated;
     const previousImeWorkspaceIdentity = getCurrentImeWorkspaceIdentity();
     const previousProjectId = getCurrentProjectId();
     let swapDone = false;
@@ -103,6 +111,7 @@ export function createWorkspaceOpenHandler(
     let projectLoadLease: WorkspaceProjectLoadLease | null = null;
     let quiescenceLease: QuiescenceLease | null = null;
     let nativeOpenRequested = false;
+    let panelCloseBlocked = false;
     try {
       // 生成中の応答があれば、静止の lease の前に中断を確認する（断れば開かない）。
       const stopDecision = confirmStopActiveTurn("switch", "workspace_switch");
@@ -187,9 +196,23 @@ export function createWorkspaceOpenHandler(
         void compositionReady.catch(() => undefined);
         nativeOpenRequested = true;
         const nativeOpenOutcome = applyNativeOpenOutcome(
-          await runWorkspaceOpenTraceStep(trace, "native-ipc", () =>
-            invoke<NativeWorkspaceOpenResult>("open_workspace", { path }),
-          ),
+          await runWorkspaceOpenTraceStep(trace, "native-ipc", async () => {
+            const before = get();
+            try {
+              return await invoke<NativeWorkspaceOpenResult>("open_workspace", {
+                path,
+              });
+            } catch (error) {
+              if (isPanelWindowsStillOpenError(error)) {
+                panelCloseBlocked = true;
+                // 静止の前に控えた束縛と、見えている lifecycle が同じ時だけ、境界の前とみなす。
+                nativeOpenRequested = ![before, get()].every((state) =>
+                  isSameLifecycleBinding(previous, state),
+                );
+              }
+              throw error;
+            }
+          }),
           path,
         );
         if (nativeOpenOutcome.kind === "not-admitted") {
@@ -252,6 +275,7 @@ export function createWorkspaceOpenHandler(
         // before the IPC boundary may restore the old recorder binding;
         // admitted/unknown Native failures must remain fail-closed until the
         // lifecycle snapshot proves an exact Unchanged result.
+        // 別窓が閉じず Main が Native の前に断った時は、境界の前の失敗に当たる。
         endWorkspaceSwitch({
           restoreBinding: !swapDone && !nativeOpenRequested,
         });
@@ -390,7 +414,12 @@ export function createWorkspaceOpenHandler(
       // swap を括る endWorkspaceSwitch({restoreBinding}) が一元的に決めた。
       // swap 後の後続処理の失敗では束縛は無効のまま = 次の正規 rebind まで
       // イベントは warn 付きで破棄される (誤束縛での混入より安全側)。
-      const error = e instanceof Error ? e.message : String(e);
+      const error = panelCloseBlocked
+        ? i18next.t("workspace.switchBlockedByPanelWindow")
+        : e instanceof Error
+          ? e.message
+          : String(e);
+      if (panelCloseBlocked) toast.error(error);
       if (swapDone && openResult && targetOpenRevision !== null) {
         // Native authority has already changed. Publish the target session's
         // metadata even though hydration failed, so every renderer guard sees
@@ -443,12 +472,17 @@ export function createWorkspaceOpenHandler(
           ...(get().view === "loading" ? { view: "launcher" as const } : {}),
         });
         // 執筆画面には `error` を出す場所が無いので、ここで知らせる。
-        if (get().view === "editor") {
-          toast.error(
-            e instanceof Error && e.name === "StrictQuiescenceError"
-              ? i18next.t("autoSave.unresolvedChanges")
-              : workspaceOpenErrorText(error, (key) => i18next.t(key)),
-          );
+        // 別窓を閉じられなかった中止は、上で専用の文を出し済み。
+        if (!panelCloseBlocked && get().view === "editor") {
+          if (e instanceof Error && e.name === "StrictQuiescenceError") {
+            notifySwitchFailure(
+              e,
+              i18next.t("autoSave.unresolvedChanges"),
+              () => get().openWorkspace(path, source),
+            );
+          } else {
+            toast.error(workspaceOpenErrorText(error, (key) => i18next.t(key)));
+          }
         }
       }
       if (!swapDone && !nativeOpenRequested && previousWorkspaceHydrated) {

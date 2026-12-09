@@ -9,7 +9,7 @@ import {
   switchRefusedError,
 } from "@/application/lifecycle/quiescenceCoordinator";
 import type { LifecycleTransitionInput } from "@/application/lifecycle/lifecycleTrace";
-import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { isInlineAiBlockingLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { settleCurrentTimelapseGenesisBeforeQuiescence } from "./genesisBarrier";
 
@@ -31,7 +31,8 @@ export function acquireQuiescenceLeaseAfterTimelapseGenesis(
   options?: LeaseAfterGenesisOptions,
 ): Promise<QuiescenceLease> {
   const switching = reason === "project-load" || reason === "workspace-open";
-  const pendingDiff = () => guardInlineAiPending({ silent: true });
+  // 呼び手の入口と同じ条件にする。確かめられない提案の差分は切替を止めないので、流す。
+  const pendingDiff = isInlineAiBlockingLeave;
   // ほかの枠がある間は予約も読み取りも閉じているので、流さない。確定待ちの AI の
   // 差分がある間は呼び手が切替を断るので、保存も走らせない。
   if (!switching || !canScheduleQuiescenceMutation() || pendingDiff()) {

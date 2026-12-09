@@ -25,6 +25,8 @@ export const NATIVE_CLOSED_TABLES: readonly string[] = [
   "narrative_proposal_revisions",
   "narrative_proposal_sets",
   "narrative_proposals",
+  "narrative_structure_health_changes",
+  "narrative_structure_health_findings",
   "nir1_chat_input_captures",
   "nir1_chat_input_submission_keys",
   "nir1_generation_attempts",

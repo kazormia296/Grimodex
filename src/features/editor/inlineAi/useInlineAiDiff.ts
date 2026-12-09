@@ -41,6 +41,15 @@ import {
 
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 
+import {
+  clearStagedProsePreview,
+  dispatchStagedProsePreview,
+  getStagedProsePreview,
+  STAGED_PROSE_PREVIEW,
+  writeInlineAiAcceptance,
+} from "./stagedProsePreview";
+import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
+
 export interface ProvidedTextOptions {
   mode: "insert" | "replace";
   stagingId?: string;
@@ -49,6 +58,7 @@ export interface ProvidedTextOptions {
   appendAtEnd?: boolean;
   model?: string;
   isCurrent?: () => boolean;
+  captureStagedBase?: (sessionId: string) => boolean;
 }
 
 export interface InlineAiProjectionAuthority {
@@ -123,6 +133,8 @@ export function rollbackInlineAiSession(
     isProjectionCurrent(projection, state.projectionKey) &&
     generatedRange.to <= editor.state.doc.content.size;
 
+  const staged = getStagedProsePreview(editor, state.sessionId);
+  clearStagedProsePreview(editor, state.sessionId);
   state.reset();
   if (editor.isDestroyed || !isEditorViewReady(editor)) return true;
 
@@ -132,7 +144,16 @@ export function rollbackInlineAiSession(
       .setMeta("inlineAiRollback", true)
       .setMeta("preventUpdate", true)
       .setMeta("addToHistory", false);
-    if (canDeletePreview) {
+    if (staged) {
+      transaction.setMeta(STAGED_PROSE_PREVIEW, true);
+      if (isProjectionCurrent(projection, state.projectionKey)) {
+        if (transaction.doc.eq(staged.doc)) {
+          for (const step of staged.inverse) transaction.step(step);
+        } else if (canDeletePreview) {
+          transaction.delete(generatedRange.from, generatedRange.to);
+        }
+      }
+    } else if (canDeletePreview) {
       transaction.delete(generatedRange!.from, generatedRange!.to);
     }
     editor.view.dispatch(transaction);
@@ -459,7 +480,7 @@ export function useInlineAiDiff(
       rollback(state.sessionId);
       return;
     }
-    const { generatedRange, originalRange, mode, model } = state;
+    const { generatedRange, originalRange, mode, model, generatedText } = state;
     const authorshipType = editor.schema.marks["authorship"];
     const lastCall =
       lastCallRef.current?.ownerEditor === editor &&
@@ -477,51 +498,31 @@ export function useInlineAiDiff(
     dispatchDiffUpdate(editor);
 
     if (generatedRange) {
-      const { from: gFrom, to: gTo } = generatedRange;
-
-      if (mode === "replace" && originalRange) {
-        // 元テキスト削除 → 新テキストへの authorship 付与 を1トランザクションで。
-        // 元テキストを消すと生成テキストの doc 位置が左に shift するので、
-        // addMark の範囲は shift 後の座標で計算する。
-        const shift = originalRange.to - originalRange.from;
-        const newFrom = gFrom - shift;
-        const newTo = gTo - shift;
-        editor
-          .chain()
-          .focus()
-          .command(({ tr }) => {
-            tr.delete(originalRange.from, originalRange.to);
-            if (authorshipType && newFrom < newTo) {
-              tr.addMark(
-                newFrom,
-                newTo,
-                authorshipType.create({
-                  source: "ai",
-                  model: resolvedModel,
-                  traceId,
-                }),
-              );
-            }
-            return true;
-          })
-          .run();
-      } else if (authorshipType && gFrom < gTo) {
-        editor
-          .chain()
-          .focus()
-          .command(({ tr }) => {
-            tr.addMark(
-              gFrom,
-              gTo,
-              authorshipType.create({
-                source: "ai",
-                model: resolvedModel,
-                traceId,
-              }),
-            );
-            return true;
-          })
-          .run();
+      const replaceRange = mode === "replace" ? originalRange : null;
+      if (
+        replaceRange ||
+        (authorshipType && generatedRange.from < generatedRange.to)
+      ) {
+        editor.commands.focus();
+        const acceptance = editor.state.tr;
+        writeInlineAiAcceptance(
+          acceptance,
+          { generatedRange, originalRange: replaceRange },
+          resolvedModel,
+          traceId,
+        );
+        const { from, to } = generatedRange;
+        // 範囲の文字が生成した文と違う時（別の書き込みで範囲が動いた、段落が作られた
+        // など）は、その範囲を消す戻しを作らず、確定だけを当てる。作者の文を消さない。
+        if (editor.state.doc.textBetween(from, to, "", "") === generatedText) {
+          dispatchAsOneUndoStep(
+            editor,
+            editor.state.tr.delete(from, to),
+            acceptance,
+          );
+        } else {
+          editor.view.dispatch(acceptance);
+        }
       }
 
       // generatedRange が無い時は mark が付かないので孤児ログを生まないよう
@@ -550,6 +551,11 @@ export function useInlineAiDiff(
     const projectionKey = projection?.keyRef.current ?? null;
     if (!isSessionOwnedByEditor(editor, projection, projectionKey)) {
       rollback(state.sessionId);
+      return;
+    }
+    if (getStagedProsePreview(editor, state.sessionId)) {
+      rollback(state.sessionId);
+      editor.commands.focus();
       return;
     }
     const { generatedRange } = state;
@@ -605,6 +611,7 @@ export function useInlineAiDiff(
     const projectionKey = projection?.keyRef.current ?? null;
     const state = useInlineAiStore.getState();
     if (
+      getStagedProsePreview(editor, state.sessionId) ||
       lastCall.ownerEditor !== editor ||
       lastCall.projectionKey !== projectionKey ||
       (lastCall.splitSnapshot && state.sessionId !== lastCall.sessionId) ||
@@ -686,11 +693,24 @@ export function useInlineAiDiff(
         : (opts.insertPos ?? editor.state.selection.from);
       const start = () => {
         const insertPos =
-          silent && !originalRange
+          (silent || opts.captureStagedBase) && !originalRange
             ? opts.appendAtEnd
               ? editor.state.doc.content.size
               : (opts.insertPos ?? editor.state.selection.from)
             : initialInsertPos;
+        if (
+          originalRange &&
+          opts.captureStagedBase &&
+          (!Number.isInteger(originalRange.from) ||
+            !Number.isInteger(originalRange.to) ||
+            originalRange.from < 0 ||
+            originalRange.from > originalRange.to ||
+            originalRange.to > editor.state.doc.content.size)
+        )
+          return false;
+        if (opts.captureStagedBase?.(sessionId) === false) {
+          return false;
+        }
         const started = useInlineAiStore.getState().startGeneration({
           commandId: "agent-prose",
           mode: originalRange ? "replace" : "insert",
@@ -712,9 +732,21 @@ export function useInlineAiDiff(
 
         const insertedFrom =
           originalRange?.to ?? insertPos ?? editor.state.selection.from;
-        const insertedTo = text
-          ? insertChunkHistoryLess(editor, insertedFrom, text)
-          : insertedFrom;
+        let insertedTo = insertedFrom;
+        if (opts.captureStagedBase) {
+          const preview = editor.state.tr
+            .setMeta("addToHistory", false)
+            .setMeta("inlineAiInsert", true)
+            .setMeta("programmaticInsert", true);
+          if (text) preview.insertText(text, insertedFrom);
+          insertedTo = preview.mapping.map(insertedFrom, 1);
+          if (!dispatchStagedProsePreview(editor, sessionId, preview)) {
+            useInlineAiStore.getState().reset();
+            return false;
+          }
+        } else if (text) {
+          insertedTo = insertChunkHistoryLess(editor, insertedFrom, text);
+        }
 
         useInlineAiStore.getState().setGeneratedRange({
           from: insertedFrom,

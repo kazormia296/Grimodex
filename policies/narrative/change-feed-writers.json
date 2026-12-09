@@ -903,6 +903,7 @@
         "narrative.freshness",
         "narrative.field-authority",
         "narrative.maintenance-feed",
+        "narrative.structure-health-storage",
         "schema.migration"
       ],
       "scope": "migration",

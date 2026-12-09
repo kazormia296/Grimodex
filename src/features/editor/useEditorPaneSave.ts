@@ -21,11 +21,18 @@ import {
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
-import { useAutoSave, type AutoSaveSaveOptions } from "@/hooks/useAutoSave";
+import {
+  useAutoSave,
+  resolveRetiringEditorSave,
+  type AutoSaveSaveOptions,
+} from "@/hooks/useAutoSave";
 import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
+import { notifySameRendererDocumentWrite } from "@/features/concurrency/documentWriteNotification";
+import { isVersionConflictError } from "@/lib/versionConflict";
 import {
   defaultEditorDocumentServices,
   saveEditorDocument,
+  type StagedProseSave,
 } from "@/features/editor/document/saveEditorDocument";
 import { type SaveSnapshot } from "@/features/editor/document/mutationGate";
 import {
@@ -49,6 +56,7 @@ import {
   registerDiscardHandler,
   registerRecoveryDraftProvider,
   retainEditorRecoveryDraft,
+  draftScope,
   clearRetainedEditorRecoveryDraft,
   unregisterSaveHandler,
   unregisterPersistedBindingHandler,
@@ -60,7 +68,7 @@ import {
 import { applyPeerDocument, resetPeerUndo } from "./document/applyPeerDocument";
 import { registerStandaloneKeepMine } from "./standaloneKeepMine";
 import { peerSaveStep } from "./document/splitLineage";
-import { debugLog, errorDetail } from "@/lib/debugLog";
+import { debugLog, errorDetail, rootCause } from "@/lib/debugLog";
 import {
   createDocumentSaveSession,
   runCoordinatedDocumentSave,
@@ -91,6 +99,10 @@ import {
   markStaleBody,
 } from "./staleBodyMarks";
 import { showsStoredBody } from "./showsStoredBody";
+import type {
+  PreparedStagedProseReload,
+  StagedProseApply,
+} from "./inlineAi/applyStagedProse";
 import { notifyDiscardedSave } from "./notifyDiscardedSave";
 
 export interface DeferredPeerPersist {
@@ -166,6 +178,7 @@ export function useEditorPaneSave({
       snapshot: SaveSnapshot,
       doc: ProseMirrorNode,
       context: DocumentSaveContext = {},
+      stagedProse?: StagedProseSave,
     ) => {
       markStart("editor.coreSave");
       try {
@@ -175,6 +188,7 @@ export function useEditorPaneSave({
           defaultEditorDocumentServices,
           {
             sceneBodyBaseline: sceneBodyBaselineRef.current ?? undefined,
+            ...(stagedProse && { stagedProse }),
             timelapseDocument: loadedTimelapseDescriptorRef.current?.document,
             timelapseDocumentIdentity:
               loadedTimelapseDescriptorRef.current?.documentIdentity,
@@ -206,6 +220,7 @@ export function useEditorPaneSave({
       context: DocumentSaveContext = {},
       // 列に並んでいる間に閉じられた保存も数えるため、依頼の時の値を受ける。
       discardCountAtIssue: number = discardCountRef.current,
+      staged?: StagedProseApply,
     ): Promise<EditorSaveAttemptResult> => {
       // T0 の直前（doc の捕捉より前）：前の保存で未適用の伏線 mark の baseVersion を
       // 適用する。適用できない（日本語の変換中）背景の保存は、doc の捕捉・setIsSaving・
@@ -213,6 +228,7 @@ export function useEditorPaneSave({
       // にならないため。EAR-7）。flush（閉じる・切替・手動保存）は延期せず、変換を確定させて適用する。
       const preEditor = editorRef.current;
       if (
+        !staged &&
         preEditor &&
         !preEditor.isDestroyed &&
         hasPendingForeshadowRefresh(preEditor)
@@ -228,8 +244,8 @@ export function useEditorPaneSave({
           );
         }
       }
-      const snapshot = mutationGate.captureSave();
-      const doc = editorRef.current?.state.doc;
+      const snapshot = staged?.snapshot ?? mutationGate.captureSave();
+      const doc = staged?.doc ?? editorRef.current?.state.doc;
       if (!snapshot || !doc) {
         // coreSave 側でも skip するが、ここで弾かないと後続の auto-revision が
         // 未ロードの空 doc を getJSON してリビジョン履歴に書き込んでしまう
@@ -240,6 +256,15 @@ export function useEditorPaneSave({
       }
       const heldKey = documentKeyFromBinding(snapshot.binding);
       if (
+        snapshot.binding.restoredFrom &&
+        hasExternalEditConflictForStateKey(externalDocumentStateKey(heldKey))
+      ) {
+        throw new AlreadyNotifiedSaveError(
+          "Restored draft is waiting for conflict resolution",
+        );
+      }
+      if (
+        !staged &&
         hasStaleBodyMark(
           externalDocumentStateKey(heldKey),
           editorInstanceIdRef.current,
@@ -259,6 +284,7 @@ export function useEditorPaneSave({
       }
       const inlineAi = useInlineAiStore.getState();
       if (
+        !staged &&
         isInlineAiSaveBlocked({
           inlineAiStatus: inlineAi.status,
           activeEditor: inlineAi.activeEditor,
@@ -270,21 +296,54 @@ export function useEditorPaneSave({
       }
       setIsSaving(true);
       // 本文（doc）と同じ同期区間で取る。保存の完了後の表は、後の打鍵を含む。
-      const savedLineage = splitLineage.current();
+      let savedLineage = splitLineage.current();
       const baselineAtStart = sceneBodyBaselineRef.current;
       let result: Awaited<ReturnType<typeof coreSave>>;
       try {
-        result = await coreSave(snapshot, doc, context);
+        result = await coreSave(snapshot, doc, context, staged?.payload);
         splitLineage.noteSaveResult(true);
       } catch (error) {
         splitLineage.noteSaveResult(false);
+        if (
+          snapshot.binding.restoredFrom &&
+          (isVersionConflictError(error) ||
+            (heldKey.kind === "tree" &&
+              rootCause(error).includes("scene content conflict")))
+        ) {
+          notifySameRendererDocumentWrite(heldKey, {
+            domain: heldKey.kind,
+            opType: `${heldKey.kind}.update`,
+          });
+        }
         throw error;
       } finally {
         setIsSaving(false);
       }
+      let projected = !staged;
+      if (staged) {
+        const finish = beginApplyingExternalUpdate();
+        try {
+          if (mutationGate.mayClearDirty(snapshot)) {
+            runProgrammaticProjectionUpdate(() => {
+              projected = staged.project();
+              if (projected) {
+                splitLineage.edited();
+                savedLineage = splitLineage.current();
+              }
+            });
+          }
+          if (!projected) savedLineage = undefined;
+        } finally {
+          finish();
+        }
+      }
+      if (staged && !staged.isCurrentScope()) {
+        return { persisted: true, committed: false };
+      }
       const persistedForeshadows = result.persistedSceneBody?.foreshadowRows;
       const currentEditor = editorRef.current;
       if (
+        projected &&
         persistedForeshadows?.length &&
         currentEditor &&
         !currentEditor.isDestroyed
@@ -300,8 +359,9 @@ export function useEditorPaneSave({
         // Persisted version always advances for the same loaded document. Edits
         // that arrived while the write was in flight keep dirty set and will use
         // the new baseVersion on the coalesced follow-up save.
-        committed = mutationGate.commitSave(snapshot, result.binding);
-        if (result.sceneBodyBaseline) {
+        committed =
+          projected && mutationGate.commitSave(snapshot, result.binding);
+        if (projected && result.sceneBodyBaseline) {
           const baseline = sceneBodyBaselineRef.current;
           const handedOff = isHandedOffFrom(baseline, baselineAtStart);
           // 保存の途中の版の引き継ぎは束ねを差し替えるので、commitSave は確定しない。
@@ -343,7 +403,7 @@ export function useEditorPaneSave({
             documentKeyFromBinding(result.binding),
             editorInstanceIdRef.current,
             result.binding,
-            committed ? doc.toJSON() : undefined,
+            committed || (staged && !projected) ? doc.toJSON() : undefined,
             savedLineage && {
               baseVersion:
                 result.persistedSceneBody?.rebasedBaseVersion ??
@@ -395,6 +455,8 @@ export function useEditorPaneSave({
     },
     [
       coreSave,
+      beginApplyingExternalUpdate,
+      runProgrammaticProjectionUpdate,
       editorInstanceIdRef,
       isDirtyRef,
       editorRef,
@@ -457,8 +519,37 @@ export function useEditorPaneSave({
       onActivate: documentSaveSession.activate,
       onRetire: () => documentSaveSession.retire(loadedDocumentKeyRef.current),
       documentKey: () => loadedDocumentKeyRef.current,
+      detachedOwner: () => editorInstanceIdRef.current,
     },
   );
+
+  const persistStagedProse = useCallback(
+    async (staged: StagedProseApply) => {
+      const key = documentKeyFromBinding(staged.snapshot.binding);
+      await runCoordinatedDocumentSave(
+        key,
+        (context) => {
+          if (!staged.isCurrent()) throw new SaveDeferredError();
+          return saveLatestFn(context, discardCountRef.current, staged);
+        },
+        {
+          session: documentSaveSession,
+          didPersist: (attempt) => attempt.persisted,
+        },
+      );
+    },
+    [documentSaveSession, saveLatestFn],
+  );
+
+  const stagedProseReloadRef = useRef<PreparedStagedProseReload | null>(null);
+  const reloadStagedProse = useCallback((reload: PreparedStagedProseReload) => {
+    const key = documentKeyFromBinding(reload.loaded.binding);
+    const external = useExternalWriteStore.getState();
+    const nonce =
+      (external.reloadNonce[externalDocumentStateKey(key)] ?? 0) + 1;
+    stagedProseReloadRef.current = { ...reload, nonce };
+    external.bumpReloadNonce(key);
+  }, []);
 
   // Register this pane's save function so external callers (tab context menu,
   // agent writes, rename cascade, …) can flush it. dirty ゲート付き:
@@ -495,6 +586,18 @@ export function useEditorPaneSave({
       activeLoadedDocumentKey,
       editorInstanceId,
       recoveryProvider,
+    );
+    const restoredFrom = mutationGate.captureSave()?.binding.restoredFrom;
+    if (
+      restoredFrom &&
+      isDirtyRef.current &&
+      schedule() &&
+      clearRetainedEditorRecoveryDraft(activeLoadedDocumentKey, restoredFrom)
+    ) {
+      resolveRetiringEditorSave(activeLoadedDocumentKey, restoredFrom);
+    }
+    const recoveryScope = draftScope(
+      loadedTimelapseDescriptorRef.current?.projectId,
     );
     const encodedSceneKey =
       sceneDocumentKey && encodeDocumentKey(sceneDocumentKey);
@@ -780,10 +883,18 @@ export function useEditorPaneSave({
       deferredPeerPersistRef.current = null;
       const draft = recoveryProvider();
       if (draft) {
+        const pendingDiff =
+          useInlineAiStore.getState().activeEditor === editorRef.current;
+        const binding =
+          !pendingDiff &&
+          loadedDocumentKeyRef.current === activeLoadedDocumentKey
+            ? mutationGate.captureSave()?.binding
+            : undefined;
         retainEditorRecoveryDraft(
           activeLoadedDocumentKey,
           editorInstanceId,
           draft,
+          binding && { scope: recoveryScope, version: binding.loadedVersion },
         );
       }
       unregisterSaveHandler(activeLoadedDocumentKey, editorInstanceId, handler);
@@ -807,6 +918,7 @@ export function useEditorPaneSave({
     inputProjectionReadyRef,
     isDirtyRef,
     loadedDocumentKeyRef,
+    loadedTimelapseDescriptorRef,
     mutationGate,
     sceneBodyBaselineRef,
     runProgrammaticProjectionUpdate,
@@ -865,7 +977,10 @@ export function useEditorPaneSave({
     setIsDirtyRef,
   ]);
 
+  const keepDraftOnlyRef = useRef<{ needsBodyChoice: boolean } | null>(null);
   const handleKeepExternalEdit = useCallback(async () => {
+    const detailKeep = keepDraftOnlyRef.current;
+    keepDraftOnlyRef.current = null;
     const snapshot = mutationGate.captureSave();
     if (!snapshot) {
       throw new Error("The editor document is not loaded");
@@ -900,6 +1015,18 @@ export function useEditorPaneSave({
         ]?.find((phase) => phase.id === binding.phaseId);
       if (!row) {
         throw new Error(`Codex document '${binding.id}' no longer exists`);
+      }
+      if (detailKeep && isDirtyRef.current) {
+        // 段階の本文は読み込み時の内容と照合できないので、中央で選んでもらう。
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: documentKeyFromBinding(binding),
+          sceneId: binding.id,
+          domain: "codex",
+          opType: "codex.update",
+          entityId: binding.id,
+        });
+        detailKeep.needsBodyChoice = true;
+        return;
       }
       persistedBinding = { ...binding, loadedVersion: row.version ?? 0 };
       storedRow = { content: row.contentOverride };
@@ -947,6 +1074,17 @@ export function useEditorPaneSave({
     }
     // 残した本文は外部の版に含まれないので、自分の変更として数える。
     splitLineage.edited();
+    // 予約だけにすると、帯を外すまでの間に提案の差分が出て予約が取り消される。
+    if (persistedBinding.kind === "tree") {
+      setIsDirtyRef.current(true);
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(
+          documentKeyFromBinding(persistedBinding),
+          true,
+          editorInstanceIdRef.current,
+        );
+    }
     schedule();
   }, [
     editorInstanceIdRef,
@@ -954,6 +1092,7 @@ export function useEditorPaneSave({
     isDirtyRef,
     mutationGate,
     schedule,
+    setIsDirtyRef,
     splitLineage,
   ]);
 
@@ -970,7 +1109,12 @@ export function useEditorPaneSave({
     }
     return registerStandaloneKeepMine(
       activeLoadedDocumentKey,
-      handleKeepExternalEdit,
+      async (draftOnly) => {
+        const detailKeep = draftOnly ? { needsBodyChoice: false } : null;
+        keepDraftOnlyRef.current = detailKeep;
+        await handleKeepExternalEdit();
+        return detailKeep?.needsBodyChoice;
+      },
       phaseIdOverride !== undefined,
       () => isDirtyRef.current,
     );
@@ -996,5 +1140,8 @@ export function useEditorPaneSave({
     persistedBindingHandlerRef,
     handleKeepExternalEdit,
     handleReloadExternalEdit,
+    persistStagedProse,
+    reloadStagedProse,
+    stagedProseReloadRef,
   };
 }

@@ -1,6 +1,6 @@
 import { db } from "@/db/client";
 import { sceneCodexMentions, treeNodes } from "@/db/schema";
-import { and, eq, exists, notInArray, sql } from "drizzle-orm";
+import { and, eq, exists, notInArray, sql, type SQL } from "drizzle-orm";
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
 import { findMentionedEntriesAsync } from "@/features/codex/rustMatcher";
 import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
@@ -30,6 +30,8 @@ export async function upsertSceneBodyMentions(
   allEntries: CodexMatchTarget[],
   assertCanWrite?: () => void,
   onlyAt?: SceneBodyRevision,
+  /** onlyAt と併せて指定する。項目の組が変わっていれば何も書かない。 */
+  matcherGuard?: SQL,
 ): Promise<void> {
   if (allEntries.length === 0) return;
 
@@ -71,6 +73,7 @@ export async function upsertSceneBodyMentions(
               eq(treeNodes.id, sceneId),
               eq(treeNodes.version, onlyAt.version),
               eq(treeNodes.updatedAt, onlyAt.updatedAt),
+              matcherGuard,
             ),
           ),
       )
