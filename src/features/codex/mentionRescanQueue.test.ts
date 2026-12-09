@@ -328,4 +328,24 @@ describe("本文の言及の再走査", () => {
     expect(scannedIds()).toEqual(["scene-1", "scene-2", "scene-3", "scene-1"]);
     expect(recordedIds()).toEqual([["scene-2", "scene-3", "scene-1"]]);
   });
+
+  it("別の枠がある時に閉じる枠が取られても、走査を終える", async () => {
+    const match = deferred();
+    scanScene.mockImplementationOnce(async () => match.promise);
+    const running = enqueueRescan();
+    const leases: ReturnType<typeof acquireQuiescenceLease>[] = [];
+    try {
+      await vi.waitFor(() => expect(scannedIds()).toEqual(["scene-1"]));
+      leases.push(acquireQuiescenceLease("workspace-open"));
+      leases.push(acquireQuiescenceLease("window-close"));
+      const flush = flushQuiescenceProviderStage("scene-writes");
+      match.resolve();
+      await flush;
+    } finally {
+      match.resolve();
+      for (const lease of leases) lease.release();
+      await running;
+    }
+    expect(scannedIds()).toEqual(["scene-1"]);
+  });
 });

@@ -8,6 +8,7 @@ import type { CodexMatchTarget } from "./codexMatcher";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
   canScheduleQuiescenceMutation,
+  isQuiescenceLeaseActive,
   subscribeQuiescenceLease,
   waitForQuiescenceMutationAdmission,
 } from "@/application/lifecycle/quiescenceLease";
@@ -53,8 +54,8 @@ export const useRescanStore = create<RescanState>()(() => ({
 // - 静止の手順は、実行中の 1 件だけを待つ（走査の全体は待たない）。
 // - 窓を閉じる枠が取られたら終え、解けても続けない。主窓が作業場を切り替える時、
 //   別窓は閉じるよう求められる。閉じ損ねて残った窓から、後で書かないため。
-// - 本文は照合の直前に読み、書いた後に版を読み直す。途中で保存されていたら、
-//   新しい本文でやり直す（古い本文で、保存後の走査の行を消さないため）。
+// - 本文は照合の直前に読み、その版が最新の時だけ行を書く（古い本文で、保存後の
+//   走査の行を消さないため）。書いた後に版が変わっていれば、新しい本文でやり直す。
 // ---------------------------------------------------------------------------
 
 interface RescanOwner {
@@ -123,6 +124,8 @@ registerQuiescenceProvider({
   id: createQuiescenceProviderId("scene-mention-rescan"),
   stage: "scene-writes",
   async flush() {
+    // 別の枠が先にあると、閉じる枠の取得は購読に届かない。
+    if (isQuiescenceLeaseActive("window-close")) running?.controller.abort();
     await activeStep;
   },
 });
@@ -195,7 +198,13 @@ async function scanScene(
   };
   let scene = await readRescanScene(sceneId);
   for (let attempt = 0; scene && attempt < SCENE_ATTEMPTS; attempt++) {
-    await upsertSceneBodyMentions(sceneId, scene.content, entries, assertOwner);
+    await upsertSceneBodyMentions(
+      sceneId,
+      scene.content,
+      entries,
+      assertOwner,
+      { version: scene.version, updatedAt: scene.updatedAt },
+    );
     const latest = await readRescanRevision(sceneId);
     if (
       latest?.version === scene.version &&

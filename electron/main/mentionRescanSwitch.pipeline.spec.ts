@@ -96,6 +96,8 @@ interface RendererModules {
       sceneId: string,
       content: string,
       entries: unknown[],
+      assertCanWrite?: () => void,
+      onlyAt?: { version: number; updatedAt: string },
     ): Promise<void>;
   };
   "@/features/codex/bodyMentionIndexState": {
@@ -309,6 +311,12 @@ it("作業場の切り替えで再走査を止め、元の作業場で補える"
   await open(source);
   expect(await linkedEntries()).toHaveLength(1);
   expect(await needsBodyBackfill()).toBe(true);
+  // 本文に無い行は、走査で消える（版の条件つきの削除が効くこと）。
+  await query(
+    "INSERT INTO scene_codex_mentions (scene_id, codex_entry_id, source, role) VALUES (?, 'chloe', 'body', 'mentioned')",
+    [SCENES[1]!],
+    "run",
+  );
   await enqueueRescan();
   expect(await linkedEntries()).toEqual(
     SCENES.map((scene_id) => ({ scene_id, codex_entry_id: "alice" })),
@@ -358,6 +366,13 @@ it("照合の間に保存された場面の行を、古い本文で消さない"
         },
       ],
     });
+    const [stale] = await query<{
+      content: string;
+      version: number;
+      updated_at: string;
+    }>("SELECT content, version, updated_at FROM tree_nodes WHERE id = ?", [
+      sceneId,
+    ]);
     const { saveSceneContent } = await renderer("@/features/tree/api");
     await saveSceneContent(sceneId, content);
     const [saved] = await query<{ version: number; updated_at: string }>(
@@ -370,6 +385,14 @@ it("照合の間に保存された場面の行を、古い本文で消さない"
     await recordBodyMentionScans(PROJECT, entries, [
       { sceneId, version, updatedAt },
     ]);
+    // 古い本文の書き込みは、版が違うので行を足しも消しもしない。やり直しの
+    // 前に走査が止まっても、保存後の行が残る。
+    const afterSave = await linkedEntries();
+    await upsertSceneBodyMentions(sceneId, stale!.content, entries, undefined, {
+      version: stale!.version,
+      updatedAt: stale!.updated_at,
+    });
+    expect(await linkedEntries()).toEqual(afterSave);
     release();
     await scanning;
 
