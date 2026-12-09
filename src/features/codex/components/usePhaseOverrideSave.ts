@@ -11,7 +11,10 @@ export function usePhaseOverrideSave(
   initialVersion: number,
 ) {
   const refreshStore = () =>
-    usePhaseStore.getState().loadPhasesForEntry(entryId).catch(() => {});
+    usePhaseStore
+      .getState()
+      .loadPhasesForEntry(entryId)
+      .catch(() => {});
   const readDb = async () => {
     const phase = await getPhase(phaseId);
     if (phase?.entryId !== entryId)
@@ -40,12 +43,14 @@ export function usePhaseOverrideSave(
     write: async (value, version, baseValue, opts) => {
       if (version === null) throw new PhaseVersionConflictError(phaseId);
       try {
-        await usePhaseStore.getState().upsertDetailOverride(phaseId, definitionId, value, {
-          baseVersion: version,
-          throwOnConflict: true,
-          expectedValue: baseValue,
-          ...opts,
-        });
+        await usePhaseStore
+          .getState()
+          .upsertDetailOverride(phaseId, definitionId, value, {
+            baseVersion: version,
+            throwOnConflict: true,
+            expectedValue: baseValue,
+            ...opts,
+          });
       } catch (error) {
         if (!(error instanceof PhaseVersionConflictError)) throw error;
         const latest = await readDb().catch(() => null);

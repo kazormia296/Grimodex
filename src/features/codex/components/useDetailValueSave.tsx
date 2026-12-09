@@ -168,7 +168,9 @@ export function useDetailRowSave({
     async (options) => {
       const snapshot = valueRef.current;
       const base = baseRef.current;
-      const opts = options?.preexistingDraft ? { preexistingDraft: true } : undefined;
+      const opts = options?.preexistingDraft
+        ? { preexistingDraft: true }
+        : undefined;
       const conflict = (): never => {
         pauseForConflict();
         throw new AlreadyNotifiedSaveError(conflictMessage);

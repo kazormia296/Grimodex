@@ -362,7 +362,9 @@ it("033-4: 読み直し中に隣だけがもう一度変わっても、DB の版
     externalWrite(latestNeighbor, neighborId);
   });
   mutate.mockImplementationOnce(persist).mockImplementationOnce((payload) => {
-    expect(usePhaseStore.getState().phasesByEntry[entry.id]?.[0]?.version).toBe(2);
+    expect(usePhaseStore.getState().phasesByEntry[entry.id]?.[0]?.version).toBe(
+      2,
+    );
     return persist(payload);
   });
   typeValue();
