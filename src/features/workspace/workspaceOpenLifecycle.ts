@@ -4,6 +4,7 @@ import { debugLog } from "@/lib/debugLog";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import { toast } from "sonner";
 import { isPanelWindowsStillOpenError } from "@/../electron/shared/panelWorkspaceSwitchError";
+import { workspaceOpenErrorText } from "./workspaceOpenErrorText";
 import {
   beginWorkspaceSwitch,
   endWorkspaceSwitch,
@@ -465,6 +466,15 @@ export function createWorkspaceOpenHandler(
           workspaceHydrated: previousWorkspaceHydrated,
           ...(get().view === "loading" ? { view: "launcher" as const } : {}),
         });
+        // 執筆画面には `error` を出す場所が無いので、ここで知らせる。
+        // 別窓を閉じられなかった中止は、上で専用の文を出し済み。
+        if (!panelCloseBlocked && get().view === "editor") {
+          toast.error(
+            e instanceof Error && e.name === "StrictQuiescenceError"
+              ? i18next.t("autoSave.unresolvedChanges")
+              : workspaceOpenErrorText(error, (key) => i18next.t(key)),
+          );
+        }
       }
       if (!swapDone && !nativeOpenRequested && previousWorkspaceHydrated) {
         setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);

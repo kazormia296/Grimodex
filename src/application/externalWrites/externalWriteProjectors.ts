@@ -10,6 +10,8 @@ export interface ExternalWriteProjectors {
   bumpChronicleRevision: () => void;
   reloadPlotThreads: (projectId: string) => Promise<void>;
   reloadLabels: (projectId: string) => Promise<void>;
+  /** 作品の行（AI 使用方針など）。ほかの窓の保存を読み直す。 */
+  reloadProjects: () => Promise<void>;
 }
 
 let registeredProjectors: ExternalWriteProjectors | null = null;
