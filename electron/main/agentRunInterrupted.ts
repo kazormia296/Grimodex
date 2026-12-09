@@ -302,7 +302,7 @@ type CanResumeBatch = (
   reader: Reader,
   request: Scope,
   row: RunView,
-) => Promise<boolean>;
+) => Promise<boolean | "injection_awaiting">;
 
 export function readyRead<T extends MastraAgentTurnInvokeContext>(
   command:
@@ -660,7 +660,10 @@ async function classify(
     };
   if (row.ledgerEntryCount > 0 && canResumeBatch) {
     try {
-      if (await canResumeBatch(reader, request, row))
+      const candidate = await canResumeBatch(reader, request, row);
+      if (candidate === "injection_awaiting")
+        return discard("not_resumable", fixed(candidate), user);
+      if (candidate)
         return {
           ...discard("resumable", interrupted, user),
           resumeKind: "batch_resume",

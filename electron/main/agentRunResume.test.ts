@@ -436,10 +436,12 @@ it("応答前に注入の記録だけが届いた回も続けられ、次の書�
       toolUses: [],
     }),
   ).resolves.toBe("recorded");
-  expect(f.backend.agentRunWriteCheckpoint).toHaveBeenCalledOnce();
-  expect(
-    JSON.stringify(vi.mocked(f.backend.agentRunWriteCheckpoint).mock.calls[0]),
-  ).not.toContain('"injection"');
+  const writes = vi.mocked(f.backend.agentRunWriteCheckpoint).mock.calls;
+  expect(writes).toMatchObject([
+    [{ step: 3, checkpoint: { phase: "awaiting_response" } }],
+    [{ step: 4, checkpoint: { phase: "terminal" } }],
+  ]);
+  expect(JSON.stringify(writes)).not.toContain('"injection"');
 });
 
 it("注入のほかに W0 に無い欄がある checkpoint は続けない", async () => {
@@ -1280,14 +1282,23 @@ it("台帳付きの claim は batch 全応答の許可を失効し、再読し�
   expect(f.adoptResume).toHaveBeenCalledExactlyOnceWith(
     { ...batchRequest, senderId: f.sender.id },
     canonicalJson(batchRequest),
-    { value: after.adopted, step: after.step },
+    {
+      value: {
+        ...after.adopted,
+        injection: { items: [], unrecorded: false, awaiting: 5 },
+      },
+      step: after.step,
+    },
     expect.any(Number),
     { providerId: f.row.modelProviderId, endpointHash: f.row.endpointHash },
     after.ledger,
     undefined,
   );
-  const [, , checkpoint, , , ledger] = f.adoptResume.mock.calls[0];
-  expect(checkpoint.value).toBe(after.adopted);
+  const [, , , , , ledger] = f.adoptResume.mock.calls[0];
+  expect(after.adopted.injection).toStrictEqual({
+    items: [],
+    unrecorded: false,
+  });
   expect(ledger).toBe(after.ledger);
   if (
     !isAgentRunResumeResponse(AGENT_RUN_RESUME_COMMANDS.resume, result) ||

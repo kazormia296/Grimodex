@@ -18,6 +18,7 @@ import {
   allowsAgentRunProvider,
   type CallerGate,
 } from "./agentRunLifecycleRoute.js";
+import { markAdoptedCheckpointAwaiting } from "./agentRunResumeAdopted.js";
 import {
   isSameBatchCandidate,
   readBatchResumeBeforeClaim,
@@ -269,7 +270,7 @@ export async function claimBatchResume({
     reader.port.adoptResume(
       adoption,
       fingerprint,
-      { value: checkpoint, step },
+      { value: markAdoptedCheckpointAwaiting(checkpoint, state.version), step },
       claimAt,
       gateAfterClaim,
       ledger,

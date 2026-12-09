@@ -193,7 +193,8 @@ it("台帳と応答から wire 検証を通る候補を組み立てる", async (
     kind: "candidate",
     adopted: {
       ...f.state.checkpoint,
-      injection: { items: [], unrecorded: true },
+      // 到着待ちの印（awaiting）は claim の時に main が足す。候補の段階では付けない。
+      injection: { items: [], unrecorded: false },
     },
     ledger: [f.ledgerEntry],
     step: f.view.checkpointStep,

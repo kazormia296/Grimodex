@@ -129,6 +129,11 @@ export function dispatchAgentRunInvoke(
                       backend,
                     ),
                   );
+                  if (
+                    result.kind === "stop" &&
+                    result.reason === "injection_awaiting"
+                  )
+                    return result.reason;
                   return result.kind === "candidate";
                 }
               : undefined,
