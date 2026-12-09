@@ -1,3 +1,4 @@
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "./api";
 import type { CodexEntryPhase, CodexPhaseDetailOverride } from "./phaseApi";
 import { resolveCodexState } from "./phaseResolver";
@@ -28,7 +29,7 @@ export function resolveCodexStatesFor(
     const phases = phasesByEntry[entry.id] ?? [];
     if (phases.length === 0) {
       out.set(entry.id, {
-        resolvedSummary: entry.summary ?? null,
+        resolvedSummary: summaryPlainOrNull(entry.summary ?? null),
         appliedPhaseIds: [],
       });
       continue;
@@ -52,7 +53,7 @@ export function resolveCodexStatesFor(
     );
     out.set(entry.id, {
       phaseLabel: resolved.activePhaseLabel ?? undefined,
-      resolvedSummary: resolved.summary,
+      resolvedSummary: summaryPlainOrNull(resolved.summary),
       appliedPhaseIds: resolved.appliedPhaseIds,
     });
   }

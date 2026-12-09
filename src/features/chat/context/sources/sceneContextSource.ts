@@ -1,4 +1,8 @@
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
+import {
+  summaryPlain,
+  summaryPlainOrNull,
+} from "@/../electron/shared/summaryDocument";
 import type { InjectionExposureEvidence } from "../agentRunInjectionExposure";
 import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type {
@@ -464,7 +468,9 @@ function buildChildrenContextForEntry(
     const mode = resolved?.contextMode ?? descendant.contextMode;
     if (!canExposeResolvedCodexIdentity(mode, "child")) continue;
 
-    const resolvedSummary = resolved ? resolved.summary : descendant.summary;
+    const resolvedSummary = summaryPlainOrNull(
+      resolved ? resolved.summary : descendant.summary,
+    );
     const resolvedContent = resolved ? resolved.content : descendant.content;
     const summary =
       resolvedSummary?.trim() || extractPlainText(resolvedContent) || "";
@@ -871,7 +877,7 @@ export async function collectSceneContext(
   );
 
   const buildCodexContext = (entry: CodexContextEntry): CodexContext => {
-    const summary = entry.summary ?? "";
+    const summary = summaryPlain(entry.summary ?? "");
     const aliases = parseAliases(entry.aliases);
     const resolved = resolvedById.get(entry.id);
     const phases = phasesByEntry.get(entry.id) ?? [];
@@ -947,7 +953,7 @@ export async function collectSceneContext(
         id: child.id,
         type: child.type,
         name: child.name,
-        summary: child.summary ?? "",
+        summary: summaryPlain(child.summary ?? ""),
         fullContent: extractPlainText(child.content) || undefined,
         ...(aliases ? { aliases } : {}),
         ...(tags ? { tags } : {}),
@@ -977,7 +983,7 @@ export async function collectSceneContext(
       id: entry.id,
       type: entry.type,
       name: entry.name,
-      summary: entry.summary ?? "",
+      summary: summaryPlain(entry.summary ?? ""),
       fullContent: extractPlainText(entry.content) || undefined,
       withChildren,
       children: withChildren ? children : undefined,
@@ -1188,7 +1194,9 @@ export async function collectSceneContext(
         activeTabContent = {
           type: "codex",
           title: entry.name,
-          content: extractPlainText(entry.content) || entry.summary || "",
+          content:
+            extractPlainText(entry.content) ||
+            summaryPlain(entry.summary ?? ""),
         };
       }
     } else if (request.activeTab?.contentType === "snippet") {
