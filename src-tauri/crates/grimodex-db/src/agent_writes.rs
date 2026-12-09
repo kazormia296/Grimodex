@@ -5140,6 +5140,7 @@ pub fn agent_propose_scene_body_impl(
 /// (useAgentProseStaging の isRowNotProposedError と自動適用) が依存。
 /// 文言を変える場合は両方更新すること。
 const PROSE_STAGE_NOT_PROPOSED: &str = "staging entry is not in proposed status";
+const PROSE_STAGE_NOT_ACCEPTED: &str = "staging entry is not in accepted status";
 
 /// Refuses unless `staging_id` is a `proposed` row of this project and scene.
 /// A missing row is refused with the same message: there is nothing left to
@@ -5150,6 +5151,40 @@ pub(crate) fn ensure_prose_stage_proposed_in_tx(
     scene_id: &str,
     staging_id: &str,
 ) -> anyhow::Result<()> {
+    ensure_prose_stage_status_in_tx(
+        conn,
+        project_id,
+        scene_id,
+        staging_id,
+        "proposed",
+        PROSE_STAGE_NOT_PROPOSED,
+    )
+}
+
+pub(crate) fn ensure_prose_stage_accepted_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+    staging_id: &str,
+) -> anyhow::Result<()> {
+    ensure_prose_stage_status_in_tx(
+        conn,
+        project_id,
+        scene_id,
+        staging_id,
+        "accepted",
+        PROSE_STAGE_NOT_ACCEPTED,
+    )
+}
+
+fn ensure_prose_stage_status_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    scene_id: &str,
+    staging_id: &str,
+    expected_status: &str,
+    status_error: &str,
+) -> anyhow::Result<()> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT scene_id, status FROM prose_staging
@@ -5159,14 +5194,14 @@ pub(crate) fn ensure_prose_stage_proposed_in_tx(
         )
         .optional()?;
     match row {
-        Some((staged_scene_id, status)) if status == "proposed" => {
+        Some((staged_scene_id, status)) if status == expected_status => {
             anyhow::ensure!(
                 staged_scene_id == scene_id,
                 "staging entry belongs to another scene"
             );
             Ok(())
         }
-        _ => anyhow::bail!(PROSE_STAGE_NOT_PROPOSED),
+        _ => anyhow::bail!("{status_error}"),
     }
 }
 
@@ -5205,6 +5240,45 @@ pub(crate) fn accept_prose_stage_in_tx(
         project_id,
         session_id,
         std::slice::from_ref(&canonical_event),
+    )?;
+    Ok(())
+}
+
+pub(crate) fn revert_prose_stage_in_tx(
+    conn: &rusqlite::Connection,
+    project_id: &str,
+    session_id: &str,
+    scene_id: &str,
+    staging_id: &str,
+    event_uid: &str,
+) -> anyhow::Result<()> {
+    ensure_prose_stage_accepted_in_tx(conn, project_id, scene_id, staging_id)?;
+    let now = chrono::Utc::now();
+    conn.execute(
+        "UPDATE prose_staging SET status = 'proposed', updated_at = ?1
+         WHERE id = ?2 AND project_id = ?3",
+        rusqlite::params![now.to_rfc3339(), staging_id, project_id],
+    )?;
+    conn.execute(
+        "INSERT INTO project_settings (project_id, key, value)
+         VALUES (?1, 'editor.deferredProse.' || ?2, '1')
+         ON CONFLICT(project_id, key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![project_id, staging_id],
+    )?;
+    append_change_events_in_tx(
+        conn,
+        project_id,
+        session_id,
+        &[AppendChangeEvent {
+            event_uid: event_uid.to_string(),
+            scene_id: Some(scene_id.to_string()),
+            domain: "prose".to_string(),
+            op_type: "prose.revert".to_string(),
+            entity_type: Some("prose_staging".to_string()),
+            entity_id: Some(staging_id.to_string()),
+            payload: json!({ "stagingId": staging_id, "sceneId": scene_id }).to_string(),
+            timestamp: now.timestamp_millis(),
+        }],
     )?;
     Ok(())
 }

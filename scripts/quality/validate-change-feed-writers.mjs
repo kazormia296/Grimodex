@@ -251,6 +251,7 @@ const ELECTRON_MUTATING_ROUTES = [
   "agent_propose_scene_body",
   "agent_accept_prose_stage",
   "agent_apply_prose_stage",
+  "agent_revert_prose_stage",
   "agent_discard_prose_stage",
   "agent_apply_undo_journal",
   "agent_foreshadow_create",

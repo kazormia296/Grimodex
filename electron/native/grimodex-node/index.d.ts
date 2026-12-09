@@ -459,6 +459,11 @@ export declare class Backend {
   saveSceneBodyBundle(payload: any): Promise<string>
   agentApplyProseStage(payload: any): Promise<string>
   /**
+   * Save the reverted scene body and return its accepted proposal to
+   * proposed, with deferral and the Change Event in the same transaction.
+   */
+  agentRevertProseStage(payload: any): Promise<string>
+  /**
    * CI-only deterministic runtime fixture writer. The per-launch owner
    * token makes the command fail closed outside the performance harness;
    * the shared DB layer validates and commits the typed graph in one tx.
