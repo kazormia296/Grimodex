@@ -150,28 +150,30 @@ function fixture({ realExchange = false, register = true } = {}) {
   const onPending =
     vi.fn<Parameters<typeof createMainAgentApprovalExchange>[1]["onPending"]>();
   const setTimer = vi.fn((_ms: number, _expire: () => void) => vi.fn());
-  const createExchange = vi.fn<typeof createMainAgentApprovalExchange>(
-    (_, options) => {
-      onPending.mockImplementation(options.onPending);
-      open.mockImplementation(async (call) => {
-        onPending({
-          ...call,
-          interactionId: `pending-${call.toolCallId}`,
-          summary: "summary",
-        });
-        return { kind: "rejected" };
+  const createExchange = vi.fn<
+    NonNullable<
+      Parameters<typeof createLegacyAgentApprovalHold>[0]["createExchange"]
+    >
+  >((_, options) => {
+    onPending.mockImplementation(options.onPending);
+    open.mockImplementation(async (call) => {
+      onPending({
+        ...call,
+        interactionId: `pending-${call.toolCallId}`,
+        summary: "summary",
       });
-      observeResponse.mockImplementation(
-        async (call) => (handle, signal) => open(call, handle, signal),
-      );
-      return {
-        observeResponse,
-        resolve,
-        getAwaiting,
-        recordExecution: vi.fn(),
-      };
-    },
-  );
+      return { kind: "rejected" };
+    });
+    observeResponse.mockImplementation(
+      async (call) => (handle, signal) => open(call, handle, signal),
+    );
+    return {
+      observeResponse,
+      resolve,
+      getAwaiting,
+      recordExecution: vi.fn(),
+    };
+  });
   const hold = createLegacyAgentApprovalHold({
     backend: { dbExecute },
     profile,

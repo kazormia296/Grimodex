@@ -84,7 +84,7 @@ Gate C／Release B の Task Grant、Gate B の Agent Auto、stage の accept／�
 | 受付の閉鎖（admission）      | 対応表自身は閉じる状態を持たない。profile の制限・有効化・利用不能の間は、IPC の入口が実体を呼ばずに閉じた結果を返し、交換の `onPending` も `isLive()` で閉じる（新しい登録が起きない）。切替・quit は A3 が `closeAll` で回を閉じる（ここでは足さない）                                                                                                                                         |
 | 引く（answer／get）          | `answer` は ID が無いか持ち主の窓でなければ `unknown`、持ち主の窓なら交換の `resolve`（project の不一致は `mismatch`、決着済みは `unknown`）。`get` は ID があれば交換の `getAwaiting`、無ければ Runs の `closedState`、どちらも無い時、`begin` がまだ結果を返していない承認は持ち主の窓と作品に限って例外にし（`unavailable` は画面がカードを消すため。回答を受理してから結果が決まるまでがこれ）、それ以外は `unavailable`。call キー引き（画面が `changed` を取りこぼした時の polling）は sender・project・実行 ID・道具呼び出し ID が一致する 1 件の `getAwaiting` だけ（閉じた状態は ID 引き）。**対応表の整合は信頼しない**（持ち主の交換が sender・project・期限・決着を必ず再検査し、対応表が古くても fail-closed） |
 | 取消（cancellation）         | Stop・切替・窓喪失・quit は A3／Runs が回を閉じて live wait を abort し、交換が settle して `changed` を出す。対応表は取消を起こさない                                                                                                                                                                                                                                                           |
-| 落とす（termination の証拠） | `changed` を受けた時に、同じ interactionId の `Runs.closedState` が閉じた状態を返したら落とす。加えて、登録から 31 分（交換の待ち 30 分＋余裕）を過ぎた件を、登録と `changed` のたびに掃く。件数の上限を超えたら登録の古い順に落とす（落とされた待ちの `answer` は `unknown` で、待ちは交換の 30 分の timeout で決着する＝fail-closed）                                                          |
+| 落とす（termination の証拠） | `changed` を受けた時に、同じ interactionId の `Runs.closedState` が閉じた状態を返し、登録の持ち主が通知の窓なら落とす。加えて、登録から 31 分（交換の待ち 30 分＋余裕）を過ぎた件を、登録と `changed` のたびに掃く。件数の上限を超えたら登録の古い順に落とす（落とされた待ちの `answer` は `unknown` で、待ちは交換の 30 分の timeout で決着する＝fail-closed）                                                          |
 | 待ち（bounded wait）         | 対応表は待たない。`answer` は同期で返る。待ちの上限は交換の 30 分と許可の 60 秒の既存の値                                                                                                                                                                                                                                                                                                        |
 | 誤り・timeout の持ち主       | `resolve`・`getAwaiting`・`closedState` が throw したら wiring は丸めずに外へ出す（返し方は IPC の入口が持つ。画面の担当との取り決め）。結果の前の例外は `Runs` の預かりに結ぶので、`begin` がどの結末で終わっても残らない。`changed` の送信失敗は承認に影響しない（配信は保証せず、画面は `get` で確かめる）                                                                                                                                                                               |
 | 窓の再読込・別窓             | `changed` は `senderId` の窓だけに、wire の parser を通した `{projectId, interactionId}`（senderId は載せない）で送る。窓の喪失・再読込で `closeSender` するのは 3-4 が `hold` の入口で `watchSender` に乗せる。対応表は窓を知らない                                                                                                                                                             |
@@ -325,3 +325,59 @@ A3 PR 4 より前に進められるのは、main の pure decision／exchange lo
 - 承認の経路（router と台帳）を通した、出来事の道具の往復の試験はまだ無い。実 Native の spec は、reader の値と、同じ形の入力で writer を直接呼んだ後の行の一致を固定する。
 - 名前の対応は id から名前の 1 つの表なので、Codex と場面が同じ id だと名前が入れ替わる。id は UUID（reader の他の道具と同じ性質）。
 - 書込みの `requestId` は道具名・作品・呼び出し ID の hash なので、別の応答が同じ呼び出し ID を使うと、違う内容の作成は書込みで断られる（承認の有無に関係なく前からある性質。コードの読み、未再現）。読みの口は再送の判定をしない。
+
+## 13. 段 8：待ちの結び直しとカードの作り直し（A3 ④ の DR 第 6 節の実装。2026-12-08）
+
+担当の技術判断。利用者の回答ではない。新しい送信先・保存範囲・閾値・Native の口は足さない。旗は閉じたままで、呼び手は A3 の 7b の後に足す。
+
+**口（`electron/main/agentApprovalResume.ts`）**
+
+- 入力 `{ sender, callerIdentity, senderIsCurrent, projectId, operationId, runId, interaction: PendingApproval, ledgerEntry: AgentRunLedgerEntry }`（窓の束は応答を預かる口と同じ形。12-08 に Mastra と確認）。返り値 `opened`（期限）／`superseded`／`unavailable`。
+- executionId・toolCallId・道具名・引数は `ledgerEntry` から取る。`interaction` の値と合わなければ `unavailable`。
+- `canonical_args` から digest を再計算し、台帳と Interaction の両方と合わなければ `unavailable`。保護の道具でない、台帳が実行済み・許可を発行済み・使用済み、対象が読めない、カードが作れない、方針が拒む時も `unavailable`。
+- 対象が読めて、保存した `target_basis` と合わない時だけ `superseded`。`invalidate_approval` は呼ばない（呼び手が呼ぶ）。
+- `open_approval` を呼ばず、既存の Interaction ID と版を待ちに登録して、30 分を始め直す。
+- Run の handle（`resolveRun`）は、**結び直す時に 1 回だけ取り、待ちと一緒に持つ。回答の時に取り直さない**（Mastra の条件、12-08）。Run の版は、その handle の `transact` が渡す値を使う。handle は取った時の claim の世代に結び付き、adopt し直した後は `transact` が失敗するので、前の claim の**待ち**は何も書けない。取り直すと、新しい版で通ってしまう。古い**回答**は、下の不変条件が守る。
+- 台帳の executionId → 採用した Run の対応の登録は、A3 が 7b に足す（Mastra、12-08）。それまで `resolveRun` は `unrecorded` で、口は `unavailable`。`superseded` の時の `invalidate_approval` は、呼び手が claim の返り値の版で呼ぶ。
+- 口の中では、記録器の Run の待ち行列に何も積まない（`resolveRun` と対象の読みだけ）。
+- 画面は変えない。画面の loop は通常どおり `begin(executionId, toolCallId)` を呼ぶ。結び直していない道具の `begin` は `unavailable`。
+- `begin` が届くまで、回答は `unknown`、`get` は待ちを返さない。`begin` が届いた時に `changed` を 1 回出す。画面は `begin` を送った後にしかカードを知れないので、これより早い回答を受ける理由が無い（受けると、60 秒で失効する許可が `begin` より先に出る）。
+- 同じ回の記録（窓・operationId・作品）で一度開いた呼び出しは、開き直さない（閉じた承認の古い控えで呼び直されても、2 つ目の待ちとタイマーを作らない）。
+- 呼び手の約束：claim ごとに 1 回、claim の後の `get_pending_approval` の値で呼ぶ。operationId は再開の操作ごとに新しい。画面の loop が `begin` を呼ぶ前に、この口が返っている。
+- 例外とログに `target_basis` の値と引数の本文を入れない。
+
+**持ち主と寿命（新しい状態は「`begin` の前から開いている待ち」）**
+
+持ち主：回答待ちとタイマーは交換（1 窓・1 作品・1 回）、`interactionId` → 交換は対応表、`(senderId, executionId, toolCallId)` → 待ちの結果は `agentApprovalRuns`。`begin` が結果を受け取れるのは 1 回だけ。
+
+| 出来事                                 | 待ちとタイマー                     | 預かり                                              | Interaction                | Run                                      |
+| -------------------------------------- | ---------------------------------- | --------------------------------------------------- | -------------------------- | ---------------------------------------- |
+| 回答（承認・却下）                     | 決着、タイマーを消す               | `begin` が受け取って消える                          | resolved                   | running に戻る                           |
+| `begin` が届く前の回答と `get`         | 決着させない                       | 変えない                                            | pending のまま             | 変えない                                 |
+| 30 分（`begin` の有無によらない）      | timeout                            | `begin` が来れば timeout を返す。回が閉じれば消える | pending のまま             | 中断（approval_timeout）                 |
+| 回答の時に対象が変わっていた           | 決着 superseded                    | 同上                                                | superseded（交換が閉じる） | running                                  |
+| 登録の途中の失敗                       | 作ったものをすべて片づける         | 残さない                                            | pending のまま             | `unavailable` を返し、呼び手が中断へ戻す |
+| Stop                                   | aborted                            | 消える                                              | 記録器の停止の扱い         | 記録器の停止の扱い                       |
+| profile の切替・workspace の切替・quit | aborted（`closeAll`）              | 消える                                              | pending のまま             | 記録器が中断する                         |
+| 窓の破棄・再読込                       | aborted（`closeSender`）           | 消える                                              | pending のまま             | 記録器の扱い                             |
+| 回の終了・中断の通知                   | aborted（`close`）                 | 消える（対応表の登録も外す）                        | 変えない                   | 変えない                                 |
+| 同じ鍵の二重の結び直し                 | 先の待ちを残し、後は `unavailable` | 増やさない                                          | 変えない                   | 変えない                                 |
+| 前の `begin` が未決着の間の出し直し    | 作らない（`unavailable`）          | 前の預かりを残す                                    | pending のまま             | 呼び手が中断へ戻す。次の再開で通る       |
+| 同じ回の記録で開いた呼び出しの出し直し | 作らない（`unavailable`）          | 増やさない                                          | 変えない                   | 変えない                                 |
+
+結び直しの口は、待ちが決着した時に自分の登録を対応表から外す（`begin` の前後を問わない。自然な終了と拒否には閉じた状態が付かないため）。`changed` の掃除が外すのは、通知を受けた窓が持ち主の登録だけにする。同じ `interactionId` を別の窓が開き直した後に、前の窓の遅い決着が届くと、新しい待ちを消していた（最終の独立点検の指摘、2026-12-09）。応答の時点の読みを預ける呼び手の待ちは、閉じた状態の付かない終わりでは 31 分の掃除まで登録が残る（回答も `get` も閉じた返り。3-3 の表のとおり）。
+
+**古いカードの回答が、新しい待ちに当たらないこと（不変条件）**
+
+回答の内部通信は `interactionId` と判断だけを運び、出し直しは同じ `interactionId` を使う。次の 4 つで、前のカードの回答が新しい待ちに届かないようにする。
+
+1. 画面が回答待ちを登録簿に入れるのは承認の関門だけで、関門は `begin` を送った後にしか回答待ちを知らない。カードはその `begin` の結果が届くまでしか無い。回答は利用者の操作でだけ送り、自動の再送は無い。
+2. 内部通信の受け口は、受けてから待ちに回答を渡すまで `await` を挟まない。同じ窓の内部通信は送った順に処理される（Electron の前提）。
+3. main は、ある呼び出し（窓・executionId・toolCallId）の `begin` が決着するまで、同じ呼び出しの出し直しを断る（試験で固定）。
+4. 再開の要求は、画面が中断を受けた後にしか送られない。したがって前のカードの回答は、再開の要求より先に処理される。別の窓の回答は、持ち主が違うので受けない（試験で固定）。
+
+表示ごとの ID は足さない。1〜4 のどれかを崩す変更（回答の再送、登録簿に入れる経路の追加、受け口の `await`、同じ呼び出しの預かりの上書き）をする時は、先に表示ごとの ID を決める。
+
+**残る制限**
+
+- `set_event_participants` の照合は、まだ event の版だけで、12.3 の参加者の hash が未接続。承認の旗を開ける前の必須。
