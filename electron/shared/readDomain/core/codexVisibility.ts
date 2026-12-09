@@ -5,6 +5,7 @@ import {
   type CorePhaseState,
   type CoreTreeState,
 } from "../../mastraRead/ports.js";
+import { summaryPlain } from "../../summaryDocument.js";
 import type {
   CodexEntryPhase,
   CodexPhaseDetailOverride,
@@ -264,9 +265,9 @@ export async function listHiddenCodexIds(
 
 /**
  * `resolveCodexAiVisibility` over `rows`: hidden rows are dropped and the order is
- * kept. A row that has a `summary` and was released by a phase (hidden at base)
- * gets the summary after phase resolution, so it does not carry the base text the
- * author hid. Nothing is read for an empty list.
+ * kept. A result `summary` is projected to plain text from its input row, unless
+ * a phase released the entry (hidden at base), in which case the resolved plain
+ * summary replaces it. Nothing is read for an empty list.
  */
 export async function dropHiddenCodexRows<T extends { id: string }>(
   deps: CoreCodexVisibilityPorts & CodexExposureContext,
@@ -287,11 +288,20 @@ export async function dropHiddenCodexRows<T extends { id: string }>(
   for (const row of rows) {
     if (hidden.has(row.id)) continue;
     const text = texts.get(row.id);
-    out.push(
-      text?.released && "summary" in row
-        ? { ...row, summary: text.summary }
-        : row,
-    );
+    if ("summary" in row) {
+      if (text?.released) {
+        out.push({ ...row, summary: text.summary });
+        continue;
+      }
+      if (typeof row.summary === "string") {
+        const summary = summaryPlain(row.summary);
+        if (summary !== row.summary) {
+          out.push({ ...row, summary });
+          continue;
+        }
+      }
+    }
+    out.push(row);
   }
   return out;
 }

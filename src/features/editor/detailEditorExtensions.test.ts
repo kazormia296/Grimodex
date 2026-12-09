@@ -30,6 +30,7 @@ import {
 /** 中央の拡張のうち詳細欄にも載せるもの。中央に拡張を足したら、どちらかに分類する。 */
 const DETAIL_KEPT_EXTENSIONS = [
   "starterKit",
+  "codeBlock",
   "paragraph",
   "markdown",
   "typography",

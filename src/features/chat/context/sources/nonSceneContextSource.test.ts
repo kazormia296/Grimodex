@@ -14,6 +14,7 @@ import type { CodexMatchTarget } from "@/features/codex/codexMatcher";
 import type { CodexEntryPhase } from "@/features/codex/phaseApi";
 import type { CodexRelationRow } from "@/features/codex/codexRelationApi";
 import { decideCodexAiVisibility } from "@/../electron/shared/readDomain/features/codex/context/codexAiVisibility";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { buildSceneTimeIndex } from "@/features/codex/context/sceneTimeIndex";
 import type { Snippet } from "@/features/snippets/api";
 import type { TreeNodeData } from "@/features/tree/treeStore";
@@ -188,6 +189,80 @@ function request(
 }
 
 describe("collectNonSceneContext", () => {
+  it("renders document summaries for base, child, manual and selected Phase contexts as plain text", async () => {
+    const selected = codexEntry("selected");
+    const child = codexEntry("child", {
+      name: "子項目",
+      parentId: selected.id,
+      contextMode: "always",
+      summary: summaryDocFromPlain("子の概要"),
+    });
+    const base = codexEntry("base", {
+      contextMode: "always",
+      summary: summaryDocFromPlain("テストの概要"),
+    });
+    const manual = codexEntry("manual", {
+      summary: summaryDocFromPlain("手動の概要"),
+    });
+    const anchor = scene("scene-1", "a0");
+    const result = await collectNonSceneContext(
+      request({
+        scope: { kind: "codex", entryId: selected.id },
+        containerScope: "codex",
+        scopeAnchorId: selected.id,
+        sessionId: "session-1",
+      }),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "Project", language: "en" }),
+        listCodexEntries: async () => [selected, child, base, manual],
+        listPinnedCodex: async () => [pinnedCodex(manual, "manual")],
+        getTemporalResolution: () => ({
+          sceneTimeIndex: buildSceneTimeIndex([anchor]),
+          resolutionMode: "reading",
+        }),
+        listPhases: async () => [
+          phase("phase-1", selected.id, anchor.id, {
+            summaryOverride: summaryDocFromPlain("一行目\n二行目"),
+          }),
+        ],
+      }),
+    );
+
+    expect(result.promptInput.focusSubject).toMatchObject({
+      kind: "codex",
+      entry: { summary: "一行目\n二行目" },
+    });
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain("テストの概要");
+    expect(prompt).toContain("子項目: 子の概要");
+    expect(prompt).toContain("手動の概要");
+    expect(prompt).toContain("Current state: 一行目\n二行目");
+    expect(prompt).toContain("@ scene-1: 一行目\n二行目");
+    expect(prompt).not.toContain('"type":"doc"');
+  });
+
+  it("uses body fallback after flattening an empty document summary", async () => {
+    const candidate = codexEntry("candidate", {
+      contextMode: "always",
+      summary: summaryDocFromPlain(""),
+      content: doc("テストの本文"),
+    });
+    const result = await collectNonSceneContext(
+      request(),
+      createNonSceneContextSourceDeps({
+        fetchProjectContext: async () => ({ title: "Project", language: "en" }),
+        listCodexEntries: async () => [candidate],
+      }),
+    );
+
+    expect(result.promptInput.codexEntries?.[0]).toMatchObject({
+      summary: "",
+      contentFallback: "テストの本文",
+    });
+    const prompt = buildSystemPrompt(result.promptInput).prompt;
+    expect(prompt).toContain("テストの本文");
+    expect(prompt).not.toContain('"type":"doc"');
+  });
   it("uses Codex metadata first and loads full bodies only for selected non-scene context ids", async () => {
     const alice = codexEntry("alice");
     const bob = codexEntry("bob");
