@@ -973,6 +973,14 @@ export function createAgentApprovalExchange<
       // JSON 複製では Map の中身が失われる。
       const cardFacts = resolved.cardFacts;
       const target = snapshotObservation(resolved);
+      if (
+        toolName === "set_event_participants" &&
+        !target.basis?.some(
+          ({ sourceKind }) => sourceKind === "event_participants",
+        )
+      ) {
+        return unavailable;
+      }
       if (!sameBasis(basis, target.basis)) return { kind: "superseded" };
       if (
         typeof target.summary !== "string" ||

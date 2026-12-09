@@ -151,9 +151,15 @@ const participantsPreview = {
   before: [],
   after: [],
 };
+const participant = {
+  codexEntryId: "entry-1",
+  name: "Character",
+  role: "lead",
+  hidden: false,
+};
 
 describe("event approval previews", () => {
-  it("sends create defaults and update and participant patches without changing the observations", async () => {
+  it("sends create defaults and update and participant patches, adding basis only for participants", async () => {
     const { readDb, statements } = makeDb();
     const backend = {
       agentEventCreatePreview: vi
@@ -202,8 +208,22 @@ describe("event approval previews", () => {
           ? participantsPreview
           : plannedPreview,
       );
+      const expected =
+        tool === "set_event_participants"
+          ? {
+              ...previous,
+              basis: [
+                ...previous!.basis!,
+                {
+                  sourceKind: "event_participants",
+                  sourceId: "event-1",
+                  contentHash: createHash("sha256").update("[]").digest("hex"),
+                },
+              ],
+            }
+          : previous;
       expect(JSON.stringify({ ...observed, cardFacts: undefined })).toBe(
-        JSON.stringify(previous),
+        JSON.stringify(expected),
       );
     }
     expect(backend.agentEventCreatePreview).toHaveBeenCalledExactlyOnceWith({
@@ -247,6 +267,88 @@ describe("event approval previews", () => {
     });
     expect(statements).toHaveLength(4); // Two existing event reads per versioned tool, no label lookups.
   });
+
+  it("hashes the preview's sorted participant IDs, roles, and hidden flags", async () => {
+    const { readDb } = makeDb();
+    const preview = vi.fn();
+    const read = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend: { agentEventParticipantsPreview: preview } },
+    });
+    const other = { ...participant, codexEntryId: "entry-2", role: null };
+    const readHash = async (before: readonly unknown[]) => {
+      const snapshot = { ...participantsPreview, before };
+      preview.mockClear().mockResolvedValueOnce(JSON.stringify(snapshot));
+      const observed = await read(
+        requestFor("p1", "set_event_participants", eventParticipantsInput),
+      );
+      expect(preview).toHaveBeenCalledTimes(1);
+      expect(observed?.cardFacts?.eventPreview).toEqual(snapshot);
+      return observed?.basis?.find(
+        ({ sourceKind }) => sourceKind === "event_participants",
+      )?.contentHash;
+    };
+    const original = await readHash([other, participant]);
+    expect(original).toBe(
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            ["entry-1", "lead", false],
+            ["entry-2", null, false],
+          ]),
+        )
+        .digest("hex"),
+    );
+    expect(await readHash([participant, other])).toBe(original);
+    expect(
+      await readHash([
+        other,
+        { ...participant, name: "Renamed", retained: true },
+      ]),
+    ).toBe(original);
+    expect(await readHash([other, { ...participant, role: null }])).not.toBe(
+      original,
+    );
+    expect(await readHash([other, { ...participant, hidden: true }])).not.toBe(
+      original,
+    );
+  });
+
+  it.each([
+    ["missing preview", undefined],
+    ["non-array before", { before: {} }],
+    ["non-object row", { before: [null] }],
+    ["empty ID", { before: [{ ...participant, codexEntryId: "" }] }],
+    ["non-string ID", { before: [{ ...participant, codexEntryId: 1 }] }],
+    ["invalid role", { before: [{ ...participant, role: false }] }],
+    ["invalid hidden flag", { before: [{ ...participant, hidden: 0 }] }],
+    ["duplicate ID", { before: [participant, { ...participant, role: null }] }],
+  ] as const)(
+    "omits participant basis and card facts for %s",
+    async (_label, patch) => {
+      const { readDb } = makeDb();
+      const request = requestFor(
+        "p1",
+        "set_event_participants",
+        eventParticipantsInput,
+      );
+      const read = createAgentApprovalTargetReader({
+        readDb,
+        eventPreviews: {
+          backend: {
+            agentEventParticipantsPreview: vi
+              .fn()
+              .mockResolvedValue(
+                patch && JSON.stringify({ ...participantsPreview, ...patch }),
+              ),
+          },
+        },
+      });
+      expect(await read(request)).toStrictEqual(
+        await createAgentApprovalTargetReader({ readDb })(request),
+      );
+    },
+  );
 
   it.each([
     ["create_event", eventCreateInput, { extra: undefined }],
