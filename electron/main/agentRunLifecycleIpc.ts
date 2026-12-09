@@ -44,7 +44,8 @@ const resumeCommands = new Set<string>(
 const { interruptedStatus, interruptedContent, closeAfterPreserve, resume } =
   AGENT_RUN_RESUME_COMMANDS;
 
-// 画面の文が未指定の照会では、最大サイズで収まる候補だけを出す。
+// 照会は画面の固定の文を持たないので、上限の長さの代わりの文で大きさを見積もる。
+// 画面の文が JSON で escape される文字を含まないことが前提（DR-A3R-22 の 5）。
 const statusFixedText = "x".repeat(FIXED_TEXT_MAX_BYTES);
 const statusFixedTexts = Object.fromEntries(
   AGENT_RUN_FIXED_TEXT_KEYS.map((key) => [key, statusFixedText]),
