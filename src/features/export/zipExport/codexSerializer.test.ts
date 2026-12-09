@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { serializeCodexEntries } from "./codexSerializer";
 import { DEFAULT_ZIP_EXPORT_SETTINGS } from "./types";
 import type { CodexEntry } from "@/features/codex/api";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 function fakeEntry(overrides: Partial<CodexEntry> = {}): CodexEntry {
   return {
@@ -33,6 +34,18 @@ function paths(entries: CodexEntry[]): string[] {
     (file) => file.path,
   );
 }
+
+it("Markdown の front matter に概要の平文を JSON エスケープして出力する", () => {
+  const plain = "テストの概要\n一行目";
+  const [file] = serializeCodexEntries(
+    [fakeEntry({ summary: summaryDocFromPlain(plain) })],
+    DEFAULT_ZIP_EXPORT_SETTINGS,
+  );
+
+  expect(file.content.split("\n")).toContain(
+    `summary: ${JSON.stringify(plain)}`,
+  );
+});
 
 describe("serializeCodexEntries のフォルダ名", () => {
   it.each([

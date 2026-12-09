@@ -12,6 +12,7 @@ import {
   EyeOff,
 } from "lucide-react";
 import type { CodexEntry } from "../api";
+import { summaryPlainOrNull } from "@/../electron/shared/summaryDocument";
 import type { CodexEntryPhase } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
 import {
@@ -411,6 +412,7 @@ export function TimelineTab({ entry }: TimelineTabProps) {
     </div>
   ) : null;
 
+  const baseSummary = summaryPlainOrNull(entry.summary ?? null);
   return (
     <div className="space-y-0">
       {/* Exposure breakdown + Order mode badge + Scene 文脈なし pill */}
@@ -435,9 +437,9 @@ export function TimelineTab({ entry }: TimelineTabProps) {
           <p className="text-xs font-semibold">
             {t("codex.timeline.baseState")}
           </p>
-          {entry.summary && (
+          {baseSummary && (
             <p className="mt-0.5 text-[11px] text-muted-foreground line-clamp-2">
-              {entry.summary}
+              {baseSummary}
             </p>
           )}
         </div>
@@ -446,6 +448,9 @@ export function TimelineTab({ entry }: TimelineTabProps) {
       {/* Sorted phases */}
       {sortedPhases.map((phase, i) => {
         const isActive = phase.id === activePhaseId;
+        const summaryOverride = summaryPlainOrNull(
+          phase.summaryOverride ?? null,
+        );
         return (
           <Fragment key={phase.id}>
             {!currentMarker.missing &&
@@ -502,12 +507,12 @@ export function TimelineTab({ entry }: TimelineTabProps) {
 
                 {/* Diff view */}
                 <div className="mt-1 space-y-0.5">
-                  {phase.summaryOverride != null && (
+                  {summaryOverride !== null && (
                     <p className="text-[11px] text-muted-foreground">
                       <span className="text-foreground/60">summary →</span>{" "}
-                      {phase.summaryOverride
+                      {summaryOverride
                         ? t("codex.timeline.summaryQuoted", {
-                            value: phase.summaryOverride,
+                            value: summaryOverride,
                           })
                         : t("codex.timeline.empty")}
                     </p>
