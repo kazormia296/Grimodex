@@ -11762,7 +11762,7 @@ impl Backend {
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 trace.finish_span(matcher_span);
-                *matcher = None;
+                matcher.reset();
 
                 let semantic_span = trace.begin_span(NativeWorkspaceOpenSpanName::SemanticRotate);
                 state_for_hook.semantic.rotate_workspace_epoch();
@@ -12267,7 +12267,7 @@ impl Backend {
                         Ok(matcher) => matcher,
                         Err(poisoned) => poisoned.into_inner(),
                     };
-                    *matcher = None;
+                    matcher.reset();
                     state_for_hook.semantic.rotate_workspace_epoch();
                     // Restore publishes a replacement authority through a
                     // separate shared path; advance the maintenance gate here as
@@ -13591,47 +13591,52 @@ impl Backend {
     /// 本体は grimodex-core::codex_matching を Tauri と共用)。`entries` は
     /// camelCase の MatchEntry 配列 (rustMatcher.ts が entryType/excludedAliases
     /// で送る)。Aho-Corasick 構築は CPU バウンドなので spawn_blocking。
+    /// 返り値は、その項目の組の照合器を指名する鍵。同じ組なら作り直さない。
     /// rebuild と match_text は AppState.codex_matcher の**同一インスタンス**を
     /// 見る (Tauri の CodexMatcherState 相当)。
     #[napi]
-    pub async fn codex_rebuild_matcher(&self, entries: serde_json::Value) -> Result<()> {
+    pub async fn codex_rebuild_matcher(&self, entries: serde_json::Value) -> Result<String> {
         let state = Arc::clone(&self.state);
-        napi::tokio::task::spawn_blocking(move || -> Result<()> {
+        napi::tokio::task::spawn_blocking(move || -> Result<String> {
             let entries: Vec<MatchEntry> =
                 from_wire("entries", entries).map_err(app_err_to_napi)?;
+            let lock = || {
+                state
+                    .codex_matcher
+                    .lock()
+                    .map_err(|e| Error::from_reason(format!("{e}")))
+            };
+            if let Some(key) = lock()?.key_for(&entries) {
+                return Ok(key);
+            }
             let matcher =
                 CachedMatcher::build(&entries).map_err(|e| Error::from_reason(format!("{e}")))?;
-            let mut guard = state
-                .codex_matcher
-                .lock()
-                .map_err(|e| Error::from_reason(format!("{e}")))?;
-            *guard = Some(matcher);
-            Ok(())
+            Ok(lock()?.insert(entries, matcher))
         })
         .await
         .map_err(join_err_to_napi)?
     }
 
-    /// `text` を現在のマッチャで名寄せする (commands/codex_matching.rs の写像)。
-    /// マッチャ未構築時は空配列 (Tauri 実装と同一の fail-soft)。高頻度 IPC だが
-    /// 作法統一のため async + spawn_blocking。
-    /// 返り値: `CodexMatch` (UTF-16 offset、camelCase) 配列の JSON 文字列。
+    /// `text` を `matcher_key` の照合器で名寄せする。高頻度 IPC だが作法統一のため
+    /// async + spawn_blocking。
+    /// 返り値: `CodexMatch` (UTF-16 offset、camelCase) 配列の JSON 文字列。鍵の照合器が
+    /// 無い時（未構築、作業場の開き直し、追い出し）は `null`。空配列は返さない
+    /// （呼び手が「一致なし」と読んで紐づけを消すため）。
     #[napi]
     pub async fn codex_match_text(
         &self,
         text: String,
         exclude_entry_ids: Vec<String>,
+        matcher_key: String,
     ) -> Result<String> {
         let state = Arc::clone(&self.state);
         napi::tokio::task::spawn_blocking(move || -> Result<String> {
-            let guard = state
+            let mut guard = state
                 .codex_matcher
                 .lock()
                 .map_err(|e| Error::from_reason(format!("{e}")))?;
-            let matches: Vec<CodexMatch> = match guard.as_ref() {
-                None => vec![],
-                Some(matcher) => matcher.match_text(&text, &exclude_entry_ids),
-            };
+            let matches: Option<Vec<CodexMatch>> =
+                guard.match_text(&matcher_key, &text, &exclude_entry_ids);
             serde_json::to_string(&matches)
                 .map_err(|e| Error::from_reason(format!("failed to serialize matches: {e}")))
         })

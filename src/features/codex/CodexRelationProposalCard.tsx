@@ -48,6 +48,9 @@ export function CodexRelationProposalCard({
   const { t } = useTranslation();
   const blocked = proposal.applicability === "blocked";
   const alreadySatisfied = proposal.applicability === "already-satisfied";
+  // 却下・保留のまま登録済みになった関係にも理由を出し、承認は押せない（重ねて登録しない）。
+  const registered =
+    alreadySatisfied || proposal.existingRelationRef !== undefined;
   const applied = Boolean(proposal.application);
   const relation = proposal.proposal.payload.relation;
 
@@ -79,10 +82,10 @@ export function CodexRelationProposalCard({
               `codex.structureReview.relationCard.directionality.${relation.directionality}`,
             )}
           </span>
-          {(blocked || alreadySatisfied) && (
+          {(blocked || registered) && (
             <span className="block text-[10px] text-amber-700 dark:text-amber-400">
               {localizeBlockedReason(proposal.blockedReason, t) ??
-                (alreadySatisfied
+                (registered
                   ? t("codex.structureReview.blockedReason.relationExists")
                   : t(
                       "codex.structureReview.relationCard.unresolvedEndpoints",
@@ -104,7 +107,7 @@ export function CodexRelationProposalCard({
             <button
               type="button"
               className="rounded px-1.5 py-0.5 text-[10px] text-primary hover:bg-primary/10 disabled:opacity-40"
-              disabled={blocked || proposal.status === "approved"}
+              disabled={blocked || registered || proposal.status === "approved"}
               onClick={() => onDecide?.("approved")}
               data-testid={`codex-relation-approve-${proposal.proposalId}`}
             >

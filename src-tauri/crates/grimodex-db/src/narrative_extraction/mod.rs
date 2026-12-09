@@ -25,6 +25,7 @@ pub use codex_carryover::{
     CodexCarryoverSourceResult,
 };
 mod codex_operations;
+mod codex_relation_review;
 mod codex_snapshots;
 mod codex_undo;
 mod commit;

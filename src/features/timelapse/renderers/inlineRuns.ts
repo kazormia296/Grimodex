@@ -18,6 +18,23 @@ export type Ctx2D = Pick<
   "fillStyle" | "font" | "fillRect" | "fillText" | "measureText"
 >;
 
+/**
+ * 画面に積む塊と、その文書の位置。生成した段落の枠は装飾が無いので中の塊を並べ、
+ * 打っている位置へのスクロールが枠の中まで届くようにする。
+ */
+export function flowBlocks(
+  parent: ProseMirrorNode,
+  start = 0,
+): { node: ProseMirrorNode; pos: number }[] {
+  const blocks: { node: ProseMirrorNode; pos: number }[] = [];
+  parent.forEach((node, offset) => {
+    const pos = start + offset;
+    if (node.type.name !== "generatedProseBlock") blocks.push({ node, pos });
+    else blocks.push(...flowBlocks(node, pos + 1));
+  });
+  return blocks;
+}
+
 /** A ctx wrapper that keeps font/measure but swallows paints — for measuring. */
 export function makeNoPaintCtx(ctx: Ctx2D): Ctx2D {
   return {
