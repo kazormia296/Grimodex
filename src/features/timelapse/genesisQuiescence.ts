@@ -1,23 +1,60 @@
 import {
+  canScheduleQuiescenceMutation,
   prepareQuiescenceLease,
   type QuiescenceLease,
   type QuiescenceLeaseReason,
 } from "@/application/lifecycle/quiescenceLease";
+import {
+  drainWritersBeforeReadSeal,
+  switchRefusedError,
+} from "@/application/lifecycle/quiescenceCoordinator";
 import type { LifecycleTransitionInput } from "@/application/lifecycle/lifecycleTrace";
+import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { getActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import { settleCurrentTimelapseGenesisBeforeQuiescence } from "./genesisBarrier";
 
+interface LeaseAfterGenesisOptions {
+  transition?: LifecycleTransitionInput;
+  signal?: AbortSignal;
+  allowDegraded?: true;
+}
+
 /**
- * Canonical production lease entry. It blocks new renderer mutations first,
- * lets the current genesis read settle while Native reads remain open, then
- * atomically replaces that prelude with the requested lifecycle lease.
+ * Canonical production lease entry. For a Project or Workspace switch it first
+ * drains the pending writers while admission and reads are still open. It then
+ * blocks new renderer mutations, lets the current genesis read settle while
+ * Native reads remain open, and atomically replaces that prelude with the
+ * requested lifecycle lease.
  */
 export function acquireQuiescenceLeaseAfterTimelapseGenesis(
   reason: QuiescenceLeaseReason,
-  options?: {
-    transition?: LifecycleTransitionInput;
-    signal?: AbortSignal;
-    allowDegraded?: true;
-  },
+  options?: LeaseAfterGenesisOptions,
+): Promise<QuiescenceLease> {
+  const switching = reason === "project-load" || reason === "workspace-open";
+  const pendingDiff = () => guardInlineAiPending({ silent: true });
+  // ほかの枠がある間は予約も読み取りも閉じているので、流さない。確定待ちの AI の
+  // 差分がある間は呼び手が切替を断るので、保存も走らせない。
+  if (!switching || !canScheduleQuiescenceMutation() || pendingDiff()) {
+    return acquireAfterGenesis(reason, options);
+  }
+  const responding = () => getActiveTurnStopper()?.isActive() === true;
+  const wasResponding = responding();
+  // 枠を取るまでは画面が使える。その間に AI の差分や応答が始まると、呼び手の入口の
+  // 確認が古くなるので、枠を取らずに切替を止める。
+  const startedAi = () => pendingDiff() || (!wasResponding && responding());
+  const refuseIfAiStarted = () => {
+    if (startedAi()) throw switchRefusedError();
+  };
+  return drainWritersBeforeReadSeal(startedAi).then(() => {
+    refuseIfAiStarted();
+    return acquireAfterGenesis(reason, options, refuseIfAiStarted);
+  });
+}
+
+function acquireAfterGenesis(
+  reason: QuiescenceLeaseReason,
+  options: LeaseAfterGenesisOptions | undefined,
+  beforeAcquire?: () => void,
 ): Promise<QuiescenceLease> {
   const preparation = prepareQuiescenceLease(reason);
   return (async () => {
@@ -61,6 +98,7 @@ export function acquireQuiescenceLeaseAfterTimelapseGenesis(
           "AbortError",
         );
       }
+      beforeAcquire?.();
       return preparation.acquire(
         options?.transition ? { transition: options.transition } : undefined,
       );

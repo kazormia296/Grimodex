@@ -3,6 +3,7 @@ import { invoke } from "@/lib/tauri";
 import { debugLog } from "@/lib/debugLog";
 import { globalSettingsRepository } from "@/lib/globalSettings/repository";
 import { toast } from "sonner";
+import { workspaceOpenErrorText } from "./workspaceOpenErrorText";
 import {
   beginWorkspaceSwitch,
   endWorkspaceSwitch,
@@ -441,6 +442,14 @@ export function createWorkspaceOpenHandler(
           workspaceHydrated: previousWorkspaceHydrated,
           ...(get().view === "loading" ? { view: "launcher" as const } : {}),
         });
+        // 執筆画面には `error` を出す場所が無いので、ここで知らせる。
+        if (get().view === "editor") {
+          toast.error(
+            e instanceof Error && e.name === "StrictQuiescenceError"
+              ? i18next.t("autoSave.unresolvedChanges")
+              : workspaceOpenErrorText(error, (key) => i18next.t(key)),
+          );
+        }
       }
       if (!swapDone && !nativeOpenRequested && previousWorkspaceHydrated) {
         setCurrentImeWorkspaceIdentity(previousImeWorkspaceIdentity);
