@@ -26,6 +26,7 @@ import type { DocumentKey } from "@/features/editor/document/documentKey";
 // 版の衝突の見せ方を登録する（projectStore がこの module を import する）。
 import "./historyConflictSurface";
 import { getExternalWriteProjectors } from "@/application/externalWrites/externalWriteProjectors";
+import { reloadExternalLists } from "./externalWriteListReloads";
 import { isD2aEgressDenied, isIpcLifecycleCancellation } from "@/lib/tauri";
 import {
   fetchExternalRows,
@@ -375,11 +376,7 @@ async function fanOut(
     await projectors.reloadPlotThreads(projectId);
     if (!isAuthoritative()) return;
   }
-  if (domains.has("labels")) {
-    if (!isAuthoritative()) return;
-    await projectors.reloadLabels(projectId);
-    if (!isAuthoritative()) return;
-  }
+  await reloadExternalLists(domains, projectId, isAuthoritative);
 
   if (!isAuthoritative()) return;
   const editorEvents = events.filter(
