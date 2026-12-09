@@ -449,10 +449,9 @@ pub fn apply_prose_stage_with_scene_body(
         payload.body.base_version.is_some(),
         "applying a body proposal requires a scene baseVersion"
     );
-    anyhow::ensure!(
-        payload.body.origin == NarrativeChangeOrigin::AiApply,
-        "applying a body proposal requires the ai-apply origin"
-    );
+    // `validate_payload` limits the origin to human or ai-apply. The author's
+    // apply is `human` (the same Feed class as their own save); the automatic
+    // apply is `ai-apply`. The inserted prose keeps its AI authorship either way.
     write_scene_body_bundle(db, payload.body, Some(payload.staging_id))
 }
 
@@ -2402,15 +2401,46 @@ mod tests {
     }
 
     #[test]
-    fn prose_apply_requires_a_base_version_the_ai_origin_and_the_staged_scene() {
+    fn prose_apply_by_the_author_keeps_the_human_origin() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "proposed");
+        let mut input = apply_payload("ps1", 0);
+        input.body.origin = NarrativeChangeOrigin::Human;
+
+        apply_prose_stage_with_scene_body(&db, input).expect("manual apply");
+
+        let applied = apply_state(&db);
+        assert_eq!((applied.1, applied.2.as_str()), (1, "accepted"));
+        let origin: String = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT origin FROM narrative_change_transactions",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .expect("load Feed origin");
+        assert_eq!(origin, "human");
+    }
+
+    #[test]
+    fn prose_apply_requires_a_base_version_an_apply_origin_and_the_staged_scene() {
         let db = test_db();
         seed_stage(&db, "ps1", "s1", "proposed");
         let mut unversioned = apply_payload("ps1", 0);
         unversioned.body.base_version = None;
         assert!(apply_prose_stage_with_scene_body(&db, unversioned).is_err());
-        let mut human = apply_payload("ps1", 0);
-        human.body.origin = NarrativeChangeOrigin::Human;
-        assert!(apply_prose_stage_with_scene_body(&db, human).is_err());
+        for origin in [
+            NarrativeChangeOrigin::Import,
+            NarrativeChangeOrigin::Undo,
+            NarrativeChangeOrigin::Redo,
+            NarrativeChangeOrigin::Restore,
+            NarrativeChangeOrigin::Migration,
+        ] {
+            let mut other = apply_payload("ps1", 0);
+            other.body.origin = origin;
+            assert!(apply_prose_stage_with_scene_body(&db, other).is_err());
+        }
         assert!(apply_prose_stage_with_scene_body(&db, apply_payload(" ", 0)).is_err());
         assert_eq!(apply_state(&db), untouched("proposed"));
 
