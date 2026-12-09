@@ -433,7 +433,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   2. **境界**：止める境界を「claim の commit」から「ACK の成功前」へ移す。loop は ACK の `recorded` の後にしか始まらないので、claim の commit から ACK の永続化の間は AI へ何も送られていない。その間に落ちた回は、claim 前の checkpoint から同じ候補を読み直せる（止めない）。
   3. **保存**：`checkpoint.injection` に `awaiting?: number`（到着待ちの claim の世代）を足す。世代は claim の結果の `version`（既存・検証済み）。adopt は `unrecorded: true` ではなく `awaiting` を立てる。`unrecorded` は「画面が記録できなかったと申告した」だけを表し、今のまま OR で下ろさない。`awaiting` が無ければ未再開として扱う。
   4. **ACK の処理**（main。Run ごとの列の中で直列）：権限・Run の状態・期限を確かめる → adopt 用 checkpoint（`awaiting` あり）を、保存の大きさの検査に通して `step + 1` で永続化する（成否を返す口を足す）→ 成功した時だけ ACK のタイマーを解除し、`executionId` を登録し、`recorded` を返す。永続化の失敗・期限後の完了は ACK を成立させず中断へ戻す。同じ ACK の再送は、成功済みなら再び書かずに同じ応答を返す。
-  5. **到着**：画面は、文脈の準備の完了後・loop に入る前に、注入の cut（`items` は `prepared.injectionExposure`。空でも送る。`generation` に claim の版）を 1 回送る。main は世代が adopt の時に控えた値と一致する時だけ取り込み、`awaiting` を下ろす。不一致は取り込まない（`awaiting` を残す）。これは読み取りの再実行・カードの待ち・最初の送信のどれより前に届く。
+  5. **到着**：画面は、文脈の準備の完了後・loop に入る前に、注入の cut（`items` は `prepared.injectionExposure`。空でも送る。`generation` に claim の版）を 1 回送る。main は世代が adopt の時に控えた値と一致する時だけ取り込み、`awaiting` を下ろす。不一致は取り込まない（`awaiting` を残す）。画面はこれを読み取りの再実行・カードの待ち・最初の送信のどれより前に**積む**（IPC の列で順に並ぶ）。main の受理・永続化の完了までは待たないので、「届く」順までは保証しない。遅れて落ちた回は `awaiting` が残って止まる側（下の「止まる経路」）。
   6. **結果・counters**：adopt した回でも既存の cut を通す（notifier の `adopted` の早期 return を外し、再開の側に `onCheckpoint` を接続する）。これが無い間は、再開した回が再び中断すると 2 回目の再開は止まる（V8「何度でも続けられる」が満たされない）。
   7. **判定**：`judgeBatchResumeRecords` は `awaiting` が残っていれば止める（理由 `injection_awaiting`）。`unrecorded !== false` と `injection` の欠落は今のまま。`injection` が undefined の回（露出オブジェクトなし）は印の対象外（adopt は `injection` がある時だけ印を立てる、今の動き）。counters の下限の判定は独立して残る。
   8. **ACK の処理の順**：[権限・状態・期限] → [印の永続化] → [タイマー解除・`executionId` の登録] → [承認待ちの回の claim の組み立て＝段 8 の呼び出し、DR-A3R-21] → `recorded`。PR の順：突き合わせの直し → 5b → 承認待ちの回の claim → 満了の回 → 段 10。
@@ -445,4 +445,10 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - 世代の欄が無い古い形：欄なしは未再開として扱う。adopt の印が DB に残らなかった古い形とは区別できないが、再開は旗の裏で未公開なので、実データは無い。
   - 6 が入る前の間の、再開した回の 2 回目の再開（確認済み）。
 - 試験（実 Native。advisor の条件）：再開 → カードの待ちで中断 → もう一度再開できる／ACK の再送で世代が二重に進まない／期限後の永続化で ACK が成立しない／世代の不一致の到着は取り込まない／古い形（`unrecorded: true` のまま）は止まる。
-- 未確認：カードの待ちで中断した回で counters の下限の判定が通るか（実装前に試験で確かめる）。起動時 JS（新しい静的 import は不要の見込み。実測は PR の時点）。ACK の永続化と中断の競合（遅延した書込みが実際に commit した場合）。
+- 確認済み（実 Native、2026-12-09）：固定の結果だけで応答が揃う batch（書き込み 1 件の「実行済み」）は、注入と計数の cut が届いた後に再中断すれば次の再開が通り、計数の前に落ちた回は止まる（理由は問わない）。再開した loop は固定の batch を AI の呼び出しなしで処理した直後に計数を送るので、止まる窓は一瞬。結果が揃っていない batch への counters の cut は main が受理せず、保存失敗扱い（`checkpoint_write_failed`）になる（既存の動き。画面の loop は batch の完了後にだけ計数を送る）。
+- 未確認：再発行のカードを含む batch（承認待ちの回の claim）での同じ往復は、その段の試験で確かめる。起動時 JS（新しい静的 import は不要の見込み。実測は PR の時点）。ACK の永続化と中断の競合（遅延した書込みが実際に commit した場合）。
+
+#### 追記（2026-12-09、5b の点検。DR-A3R-24 の置き換え）
+
+- **ACK の返事の期限を 8 秒にする**：画面は追跡付きの変更の返事を 10 秒で諦める（`src/lib/tauri.ts`、`IPC_TIMEOUT_MS`）。5b-1 で main の ACK の IPC 待ちを 15 秒にしたため、10〜15 秒の間に誰も受け取らない `recorded` が成立して `awaiting` が残り得た。`AGENT_RUN_RESUME_ACK_REPLY_MS = 8_000` を足し、(1) route の `resume_ack` の返事、(2) recorder が ACK を受けてから永続化を終えるまで、の両方をこの期限にする（claim の応答から ACK が届くまでの 15 秒は変えない）。過ぎた永続化は成立させず中断へ戻す（置き換え：止まる経路の「ACK の再送・期限（15 秒）の後」は、「ACK を受けてから 8 秒の後、または claim から 15 秒の後」）。
+- `before_response` の adopt も `checkpoint.value` を持つ（adopt が起点を読む）ので、ACK の永続化で checkpoint が無い回は生じない。ACK は同じ checkpoint を `step + 1` で書き直すだけで、大きさの上限は元の保存と同じ。

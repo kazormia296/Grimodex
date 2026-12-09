@@ -368,6 +368,7 @@ async function openRunFixture({
   recordRejectedResult = false,
   responseSource,
   aiOwnedTitle = false,
+  writeOnly = false,
 }: {
   withLedger?: boolean;
   pending?: boolean;
@@ -378,6 +379,8 @@ async function openRunFixture({
   responseSource?: "legacy" | "approval";
   /** AI が書ける伏線にする。既存の値がある項目は、権限の行が無いと人の項目として拒まれる。 */
   aiOwnedTitle?: boolean;
+  /** 書き込み 1 件だけの応答にする（固定の結果だけで応答が揃う）。 */
+  writeOnly?: boolean;
 } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "grimodex-resume-claim-"));
   const close: (() => Promise<unknown>)[] = [];
@@ -496,7 +499,7 @@ async function openRunFixture({
         executionId,
         chatMessageId: turn.assistantMessageId,
         model: turn.modelId,
-        toolUses: [writeTool, readTool],
+        toolUses: writeOnly ? [writeTool] : [writeTool, readTool],
       }),
     ).resolves.toBe("recorded");
   }
@@ -1000,6 +1003,61 @@ it("1 台帳のある回を再開し、同じ世代の注入と計数が届け�
   });
 });
 
+it.each([
+  { when: "注入の後・計数の前", sendCounters: false },
+  { when: "計数の後", sendCounters: true },
+])(
+  "固定の結果だけで応答が揃う batch は、$when に再中断した時の次の再開を、計数の到着で分ける",
+  async ({ sendCounters }) => {
+    // 再開した loop は、固定の結果だけの batch を AI の呼び出しなしで処理し、直後に計数を送る。
+    const f = await interruptFixture(await openRunFixture({ writeOnly: true }));
+    const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
+      f.request;
+    const resumed = { operationId, projectId, expectedWorkspacePath };
+    const candidate = await f.readCandidate(f.request);
+    if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: { status: "claimed", version: expectedVersion + 1 },
+    });
+    await expect(
+      f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...resumed, event: "resume_ack" }),
+    ).resolves.toEqual(recorded);
+    await expect(
+      f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+        ...resumed,
+        cut: {
+          kind: "injection",
+          items: [],
+          unrecorded: false,
+          generation: expectedVersion + 1,
+        },
+      }),
+    ).resolves.toEqual(recorded);
+    if (sendCounters)
+      await expect(
+        f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+          ...resumed,
+          cut: {
+            kind: "counters",
+            counters: { ...candidate.adopted.counters, totalCalls: 1 },
+          },
+        }),
+      ).resolves.toEqual(recorded);
+    await expect(
+      f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+    ).resolves.toEqual([]);
+    const second = await f.readCandidate({
+      ...f.request,
+      expectedVersion: expectedVersion + 2,
+      operationId: "second-resume",
+      requestId: "second-request",
+    });
+    // 計数の前に落ちた回は、理由を問わず止まる側（計数が結果に追いつくまでの一瞬）。
+    expect(second.kind).toBe(sendCounters ? "candidate" : "stop");
+  },
+);
+
 it("世代の違う注入は保存せず、次の再開は注入の到着待ちで止まる", async () => {
   const f = await openFixture();
   const { operationId, projectId, expectedWorkspacePath, expectedVersion } =
@@ -1127,7 +1185,8 @@ it("ACK 用の checkpoint の保存が失敗すれば中断に戻る", async () 
   });
 });
 
-it.each(["期限切れ", "中断要求"])(
+// 返事の期限（8 秒）は claim の ACK 期限（15 秒）より短い。画面が諦めた後に recorded を残さない。
+it.each(["期限切れ", "返事の期限切れ", "中断要求"])(
   "ACK の保存完了時に %s なら中断に戻る",
   async (scenario) => {
     const f = await openFixture();
@@ -1139,12 +1198,15 @@ it.each(["期限切れ", "中断要求"])(
     });
     const writeNative = f.native.agentRunWriteCheckpoint.bind(f.native);
     const now =
-      scenario === "期限切れ" ? vi.spyOn(performance, "now") : undefined;
+      scenario !== "中断要求" ? vi.spyOn(performance, "now") : undefined;
     let stopping: Promise<string[]> | undefined;
     vi.spyOn(f.native, "agentRunWriteCheckpoint").mockImplementationOnce(
       async (input) => {
         const result = await writeNative(input);
-        if (now) now.mockReturnValue(performance.now() + 15_000);
+        if (now)
+          now.mockReturnValue(
+            performance.now() + (scenario === "期限切れ" ? 15_000 : 9_000),
+          );
         else
           stopping = f.recorder.interruptSender(
             f.sender.id,
@@ -1172,7 +1234,7 @@ it.each(["期限切れ", "中断要求"])(
       version: expectedVersion + 2,
       checkpoint_step: f.before.run.checkpoint_step + 1,
       interrupt_reason:
-        scenario === "期限切れ" ? "renderer_lost" : "profile_switched",
+        scenario === "中断要求" ? "profile_switched" : "renderer_lost",
     });
     expect(JSON.parse(after.checkpoint!).injection).toStrictEqual({
       items: [],

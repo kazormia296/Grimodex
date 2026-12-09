@@ -9,7 +9,7 @@ import {
   type AgentRunNotifyRequest,
   type AgentRunNotifyResponse,
 } from "../shared/agentRunLifecycleWire.js";
-import { AGENT_RUN_RESUME_ACK_DEADLINE_MS } from "../shared/agentRunLimits.js";
+import { AGENT_RUN_RESUME_ACK_REPLY_MS } from "../shared/agentRunLimits.js";
 import { resolveAgentRunStopWord } from "../shared/agentRunStopReason.js";
 import type { WorkspaceRestoreLifecycleSnapshot } from "../shared/workspaceRestoreOutcome.js";
 import {
@@ -241,7 +241,7 @@ export async function notifyAgentRun(
     const deadlineMs =
       lifecycle.deadlineMs ??
       (request.event === "resume_ack"
-        ? AGENT_RUN_RESUME_ACK_DEADLINE_MS
+        ? AGENT_RUN_RESUME_ACK_REPLY_MS
         : AGENT_RUN_NOTIFY_DEADLINE_MS);
     const deadlineAt = performance.now() + deadlineMs;
     let expired = false;

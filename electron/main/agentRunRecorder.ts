@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { AgentRunCheckpointCut } from "../shared/agentRunCheckpointWire.js";
 import type { AgentRunStartW0 } from "../shared/agentRunLifecycleWire.js";
-import { AGENT_RUN_RESUME_ACK_DEADLINE_MS } from "../shared/agentRunLimits.js";
+import {
+  AGENT_RUN_RESUME_ACK_DEADLINE_MS,
+  AGENT_RUN_RESUME_ACK_REPLY_MS,
+} from "../shared/agentRunLimits.js";
 import {
   isAgentRunReadRecord,
   isAgentRunReadVersion,
@@ -1670,10 +1673,14 @@ export function createAgentRunRecorder({
         return false;
       }
       if (ack.timer === undefined) return true;
-      if (performance.now() >= ack.deadlineAt) return false;
+      // 返事の期限は画面が待つ時間より短い。過ぎた保存は成立させず、中断に戻す。
+      const replyBy = Math.min(
+        ack.deadlineAt,
+        performance.now() + AGENT_RUN_RESUME_ACK_REPLY_MS,
+      );
+      if (performance.now() >= replyBy) return false;
       ack.pending = enqueue(scope, runId, async () => {
-        if (!canAcknowledge() || performance.now() >= ack.deadlineAt)
-          return false;
+        if (!canAcknowledge() || performance.now() >= replyBy) return false;
         const current = run.checkpoint;
         const written =
           current &&
@@ -1687,7 +1694,7 @@ export function createAgentRunRecorder({
         if (
           written !== true ||
           !canAcknowledge() ||
-          performance.now() >= ack.deadlineAt
+          performance.now() >= replyBy
         )
           return "interrupt" as const;
         clearTimeout(ack.timer);
