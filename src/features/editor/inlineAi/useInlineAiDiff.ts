@@ -1,6 +1,8 @@
 import { useEffect, useCallback, useRef } from "react";
 import type { Editor } from "@tiptap/core";
 import i18next from "i18next";
+import { toast } from "sonner";
+import { isBeatStreaming } from "../beat/insertBeatStream";
 import { isEditorViewReady } from "@/features/editor/isEditorViewReady";
 import { useInlineAiStore } from "./inlineAiStore";
 import {
@@ -49,6 +51,7 @@ import {
   writeInlineAiAcceptance,
 } from "./stagedProsePreview";
 import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
+import { rangeHoldsText, stopInlineAiAfterDrift } from "./inlineAiDrift";
 
 export interface ProvidedTextOptions {
   mode: "insert" | "replace";
@@ -250,6 +253,11 @@ export function useInlineAiDiff(
       // 塞ぐ。store 変異 (startGeneration) より前に判定する。
       if (blockIfPolicyOff("bodyWrite")) return;
       if (blockIfUnlicensed()) return;
+      // Beat の生成が同じ画面へ書いている間は始めない（書き込み先の位置が動く）。
+      if (isBeatStreaming(editor)) {
+        toast.info(i18next.t("inlineAi.beatGeneratingBlocked"));
+        return;
+      }
       if (
         (projection && !projection.readyRef.current) ||
         !isProjectionWritable(projection)
@@ -504,24 +512,29 @@ export function useInlineAiDiff(
         (authorshipType && generatedRange.from < generatedRange.to)
       ) {
         editor.commands.focus();
-        const acceptance = editor.state.tr;
-        writeInlineAiAcceptance(
-          acceptance,
-          { generatedRange, originalRange: replaceRange },
-          resolvedModel,
-          traceId,
-        );
         const { from, to } = generatedRange;
         // 範囲の文字が生成した文と違う時（別の書き込みで範囲が動いた、段落が作られた
-        // など）は、その範囲を消す戻しを作らず、確定だけを当てる。作者の文を消さない。
-        if (editor.state.doc.textBetween(from, to, "", "") === generatedText) {
+        // など）は、何も消さず、生成した文を探せた時だけ印を付けて閉じる。
+        if (rangeHoldsText(editor, generatedRange, generatedText)) {
+          const acceptance = editor.state.tr;
+          writeInlineAiAcceptance(
+            acceptance,
+            { generatedRange, originalRange: replaceRange },
+            resolvedModel,
+            traceId,
+          );
           dispatchAsOneUndoStep(
             editor,
             editor.state.tr.delete(from, to),
             acceptance,
           );
         } else {
-          editor.view.dispatch(acceptance);
+          stopInlineAiAfterDrift(editor, {
+            mode,
+            generatedText,
+            model: resolvedModel,
+            traceId,
+          });
         }
       }
 
@@ -558,7 +571,7 @@ export function useInlineAiDiff(
       editor.commands.focus();
       return;
     }
-    const { generatedRange } = state;
+    const { generatedRange, generatedText, mode, model } = state;
 
     // accept と同じく、先に idle に戻してから削除トランザクションを発行する。
     useInlineAiStore.getState().reset();
@@ -566,7 +579,14 @@ export function useInlineAiDiff(
 
     if (generatedRange) {
       const { from, to } = generatedRange;
-      if (from < to) {
+      if (from < to && !rangeHoldsText(editor, generatedRange, generatedText)) {
+        stopInlineAiAfterDrift(editor, {
+          mode,
+          generatedText,
+          model: model ?? DEFAULT_MODEL,
+          traceId: lastCallRef.current?.traceId ?? null,
+        });
+      } else if (from < to) {
         editor
           .chain()
           .focus()

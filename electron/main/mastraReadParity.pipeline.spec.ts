@@ -225,6 +225,10 @@ function ok<T>(envelope: Envelope): T {
 
 interface Workspace {
   readonly backend: NativeBackendInstance;
+  readonly route: (
+    cmd: string,
+    args?: Record<string, unknown>,
+  ) => Promise<Envelope>;
   /** A spy in front of `dbExecute`; the real Backend behind it. */
   readonly dbExecute: ReturnType<typeof vi.fn>;
   readonly readBackend: Pick<NapiBackendLike, "dbExecute">;
@@ -293,6 +297,7 @@ async function startSeededWorkspace(
   );
   return {
     backend,
+    route,
     dbExecute,
     readBackend: { dbExecute },
     workspacePath: seeded.path,
@@ -2072,6 +2077,93 @@ describe("the four Codex tools of the read core (PR-8b) on Main's adapter over t
     // The full-text comparison is not vacuous: the golden's `search_codex` cases that reach `fts` (老魔術師,
     // アリア trimmed, 存在しない語, 他作品 in the main project, アリア in the other project).
     expect(ftsCases).toEqual({ search_codex: 5 });
+  });
+
+  it("applies author search rules without changing the Native-backed search_codex tool", async () => {
+    const query = "Vexa-7";
+    const ws = await startSeededWorkspace([
+      {
+        sql: "INSERT INTO codex_entries (id, project_id, name, summary) VALUES (?, ?, ?, ?), (?, ?, ?, ?)",
+        params: [
+          "m3-ordinary",
+          MAIN_PROJECT,
+          "Vexa-7B",
+          "Norel",
+          "m3-bound",
+          MAIN_PROJECT,
+          "Kavor",
+          "Zylar",
+        ],
+      },
+    ]);
+    const searchAsAuthor = async () =>
+      ok<unknown[]>(
+        await ws.route("fts_search", {
+          projectId: MAIN_PROJECT,
+          query,
+          scope: "all",
+          limit: 10,
+        }),
+      );
+    const turn = await codexTurn(
+      ws,
+      { projectId: MAIN_PROJECT, activeSceneId: "n-s1" },
+      answers("empty"),
+    );
+    const authorBefore = await searchAsAuthor();
+    expect(authorBefore).toEqual([
+      {
+        sourceType: "codex",
+        id: "m3-ordinary",
+        title: "Vexa-7B",
+        excerpt: "Norel",
+      },
+    ]);
+    const chatBefore = await turn.executors.search_codex({ query });
+    expect(chatBefore.content).toMatchObject([{ id: "m3-ordinary" }]);
+
+    const sessionId = "m3-search-test";
+    ok(
+      await ws.route("identity_correction_rule_create", {
+        payload: {
+          projectId: MAIN_PROJECT,
+          fields: {
+            kind: "must-link-surface",
+            scopeKind: "any",
+            surfaceText: query,
+            entryId: "m3-bound",
+            reason: "Qirin",
+          },
+          context: { sessionId },
+          sessionId,
+          writerSessionId: sessionId,
+          requestId: "m3-search-rule-create",
+          eventUid: "m3-search-rule-event",
+          origin: "human",
+          authorityRoute: "human-direct",
+          caller: "human-ui",
+          controls: [
+            "runtime-policy",
+            "actor-context",
+            "typed-writer",
+            "occ",
+            "change-event",
+            "change-feed",
+          ],
+          provenance: null,
+          writesAuthorityProtectedField: false,
+          originalTransactionId: null,
+          undoJournalId: null,
+        },
+      }),
+    );
+
+    expect(await searchAsAuthor()).toEqual([
+      ...authorBefore,
+      { sourceType: "codex", id: "m3-bound", title: "Kavor", excerpt: "Zylar" },
+    ]);
+    expect(await turn.executors.search_codex({ query })).toEqual(chatBefore);
+    expect(turn.ftsCalls.map(({ scope }) => scope)).toEqual(["codex", "codex"]);
   });
 
   it("a dense hit that is another project's entry or a hidden one is dropped by the decision, whatever the index answered", async () => {
