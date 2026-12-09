@@ -476,3 +476,10 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - 出し直すカードと旧式の `issued`／`pending` の行が同じ batch にある時（旧式の許可は拒まれ、出し直しは新しいカードだけ）。
   - 承認待ちの回の claim の再送は、書き込みなしで `not_resumable`（DR-A3R-18 の 5）。
 - 未確認：段 8 の `opened` の後に列 2 が失敗した時の `reservation` の後始末（`approvalRuns.close` が `reservation.signal` を中止して交換の完了まで進めるか）。画面側で必要な変更は、承認専用の分岐は不要の見込み（ACK を待って loop が既存の道具の `begin` でカードを出す）。
+
+#### 追記（2026-12-09、①②③の点検。DR-A3R-25 の補足）
+
+- **`executionId` の登録の位置**：DR-A3R-20 は「ACK の成功の時」に登録するとしたが、段 8 の `resolveRun` が登録済みの claim を要るので、列 1（印の永続化より前）に移した。失敗した ACK は自分の登録を外す（`registeredExecution`。別の claim の登録は外さない）。その間に書込みが通らない理由：loop は `recorded` の後にしか始まらず、登録だけでは許可は出ない。許可は `(executionId, toolCallId, 道具名, 引数の digest)` が一致する行に、段 8 のカードの回答（利用者の承認）の後にだけ出る。承認の控えが無い回は、登録と永続化を 1 つの列に戻しても同じ（未実施）。
+- **カードの鍵**：出し直すカードは元の `(executionId, toolCallId)` で予約される。再開した画面の loop は `parentAuditExecutionId` を batch の最後の応答の `executionId` で初期化する（`chatAgentResumeBatch.ts`、`chatAgentResumeStoreActions.ts` の `continuation?.parentAuditExecutionId`。単体の試験は `chatAgentResumeBatch.test.ts`）。画面から実際にカードが開くところまでの試験は未実施（実 Native の試験は元の鍵で `begin` を手で呼ぶ）。
+- **実測**（実 Native）：`reopen` は Run の版を進めない（claim 時の版のまま、列 2 の `run.state.version === version` を満たす）。
+- **受入れの試験の範囲**：「再開 → カードの待ちで中断 → もう一度再開できる」は、2 回目の ACK で段 8 が開き直り、回答して書込みが 1 回だけ通るところまで通す（`agentRunResumeClaim.pipeline.spec.ts`）。
