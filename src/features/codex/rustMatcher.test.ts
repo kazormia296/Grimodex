@@ -23,7 +23,8 @@ vi.mock("@/features/project/projectLoadGate", () => ({
   whenProjectLoadDone: vi.fn().mockResolvedValue(undefined),
 }));
 
-import { invoke } from "@/lib/tauri";
+import { invoke, isTauri } from "@/lib/tauri";
+import { isElectron } from "@/lib/shell";
 import {
   rebuildMatcher,
   matchText,
@@ -46,6 +47,22 @@ describe("rebuildMatcher (non-Tauri)", () => {
     await rebuildMatcher(ENTRIES);
     expect(invoke).not.toHaveBeenCalled();
   });
+});
+
+it("旧 Tauri では照合の IPC を呼ばず JS で照合する", async () => {
+  vi.mocked(isTauri).mockReturnValue(true);
+  vi.mocked(isElectron).mockReturnValue(false);
+  try {
+    await rebuildMatcher(ENTRIES);
+    const matches = await matchText("太郎は走った", ENTRIES);
+    expect(matches.map((match) => match.entryId)).toEqual(["c1"]);
+    await expect(
+      findMentionedEntriesAsync("花子が来た", ENTRIES),
+    ).resolves.toEqual([ENTRIES[1]]);
+    expect(invoke).not.toHaveBeenCalled();
+  } finally {
+    vi.mocked(isTauri).mockReturnValue(false);
+  }
 });
 
 describe("matchText (non-Tauri fallback)", () => {
