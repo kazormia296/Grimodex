@@ -1607,6 +1607,7 @@ it("refreshes the mounted section on extraction, completed dialog writes, timeli
     reloadForeshadows: async () => {},
     reloadLabels: async () => {},
     reloadPlotThreads: async () => {},
+    reloadProjects: async () => {},
   });
   list.mockResolvedValue(page([item()]));
   render(<SceneInterpretationMount projectId="proj" sceneId="s1" />);

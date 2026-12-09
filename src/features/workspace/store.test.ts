@@ -28,6 +28,12 @@ import {
 } from "@/features/ime/workspaceScope";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { subscribeQuiescenceLease } from "@/application/lifecycle/quiescenceLease";
+import {
+  createQuiescenceProviderId,
+  registerQuiescenceProvider,
+} from "@/lib/quiescenceProviders";
+import i18next from "@/lib/i18n";
+import { toast } from "sonner";
 import { useChatStopConfirmStore } from "@/application/lifecycle/chatStopConfirm";
 import { registerActiveTurnStopper } from "@/lib/activeTurnStopRegistry";
 import {
@@ -613,6 +619,40 @@ describe("useWorkspaceStore", () => {
         });
       } finally {
         dataDeleteLease.release();
+      }
+    });
+
+    it("tells the writer on the editor screen that unsaved changes refused the switch", async () => {
+      useWorkspaceStore.setState({
+        view: "editor",
+        activeWorkspacePath: "D:\\Novels\\Existing",
+        workspaceHydrated: true,
+      });
+      const toastError = vi.spyOn(toast, "error");
+      const unregister = registerQuiescenceProvider({
+        id: createQuiescenceProviderId("store-test-broken-writer"),
+        stage: "autosave",
+        flush: async () => {
+          throw new Error("disk full");
+        },
+      });
+
+      try {
+        await useWorkspaceStore
+          .getState()
+          .openWorkspace("D:\\Novels\\Replacement");
+
+        expect(toastError).toHaveBeenCalledWith(
+          i18next.t("autoSave.unresolvedChanges"),
+        );
+        expect(mockInvoke).not.toHaveBeenCalledWith(
+          "open_workspace",
+          expect.anything(),
+        );
+        expect(useWorkspaceStore.getState().view).toBe("editor");
+      } finally {
+        unregister();
+        toastError.mockRestore();
       }
     });
 
@@ -1331,7 +1371,8 @@ describe("useWorkspaceStore", () => {
           .openWorkspace("D:\\Novels\\Replacement");
 
         const state = useWorkspaceStore.getState();
-        expect(save).toHaveBeenCalledOnce();
+        // 枠を取る前の流しと、枠の中の確かめの 2 回。
+        expect(save).toHaveBeenCalledTimes(2);
         expect(mockInvoke).not.toHaveBeenCalledWith(
           "open_workspace",
           expect.anything(),
@@ -1397,7 +1438,9 @@ describe("useWorkspaceStore", () => {
         .getState()
         .openWorkspace("D:\\Novels\\Replacement");
       try {
-        await vi.waitFor(() => expect(isQuiescenceLeaseActive()).toBe(true));
+        // 枠を取る前の流しが、この書込みを待つ。
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(isQuiescenceLeaseActive()).toBe(false);
         expect(mockInvoke).not.toHaveBeenCalledWith(
           "open_workspace",
           expect.anything(),

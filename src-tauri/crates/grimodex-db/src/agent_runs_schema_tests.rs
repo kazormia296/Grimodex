@@ -4208,6 +4208,63 @@ fn tool_call_update_monotonic_and_rejections() {
 }
 
 #[test]
+fn settled_tool_calls_cannot_advance_capability_state() {
+    let db = current_schema_memory().expect("schema");
+    seed(&db, &["s"]);
+    agent_runs::start_run(&db, &start("r", "s", "owner")).expect("start");
+    agent_runs::append_tool_calls(
+        &db,
+        "r",
+        "owner",
+        ["committed", "failed"]
+            .into_iter()
+            .map(|id| LedgerEntry {
+                main_owned_provenance_id: String::new(),
+                ..ledger_entry(id)
+            })
+            .collect(),
+    )
+    .expect("append");
+    let update = |tool_call_id, main_owned_provenance_id, capability_state, execution_state| {
+        agent_runs::update_tool_call(
+            &db,
+            ToolCallUpdate {
+                run_id: "r",
+                owner: "owner",
+                execution_id: EXECUTION_ID,
+                tool_call_id,
+                main_owned_provenance_id,
+                capability_state,
+                execution_state,
+            },
+        )
+    };
+    update("committed", None, None, Some(ExecutionState::Committed)).expect("commit");
+    update(
+        "failed",
+        None,
+        Some(CapabilityState::AwaitingApproval),
+        Some(ExecutionState::Failed),
+    )
+    .expect("settle while advancing capability from pending");
+    let before = 読み取り前後の状態(&db);
+    for (id, next) in [
+        ("committed", CapabilityState::AwaitingApproval),
+        ("committed", CapabilityState::Issued),
+        ("committed", CapabilityState::Consumed),
+        ("failed", CapabilityState::Issued),
+    ] {
+        assert_eq!(
+            update(id, Some("new-provenance"), Some(next), None)
+                .unwrap_err()
+                .to_string(),
+            "AGENT_RUN_TOOL_CALL_TRANSITION_INVALID"
+        );
+        assert!(読み取り前後の状態(&db) == before);
+    }
+}
+
+#[test]
 fn session_delete_cascades_run_and_interaction() {
     assert_delete_cascades_run_and_interaction("DELETE FROM chat_sessions WHERE id='s'");
 }

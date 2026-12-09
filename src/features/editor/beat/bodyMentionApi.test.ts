@@ -238,4 +238,33 @@ describe("upsertSceneBodyMentions", () => {
     expect(mockDb.insert).not.toHaveBeenCalled();
     expect(mockDb.delete).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["挿入前", 1, 0, 0],
+    ["本文の削除前", 2, 1, 0],
+    ["意味リンクの削除前", 3, 1, 1],
+  ] as const)(
+    "%sに持ち主が変わると残りを書かない",
+    async (_stage, denied, insertCount, deleteCount) => {
+      const insert = mockInsertChain();
+      const prune = mockDeleteChain();
+      const entries = [{ id: "e1", name: "太郎", type: "character" }];
+      mockFindMentioned.mockResolvedValue(entries);
+      let checks = 0;
+      const assertCanWrite = () => {
+        if (++checks === denied) throw new Error("持ち主が変わりました");
+      };
+
+      await expect(
+        upsertSceneBodyMentions(
+          "s1",
+          '{"type":"doc"}',
+          entries,
+          assertCanWrite,
+        ),
+      ).rejects.toThrow("持ち主が変わりました");
+      expect(insert.onConflictDoUpdate).toHaveBeenCalledTimes(insertCount);
+      expect(prune.where).toHaveBeenCalledTimes(deleteCount);
+    },
+  );
 });

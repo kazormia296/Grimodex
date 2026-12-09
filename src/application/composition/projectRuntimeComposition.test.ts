@@ -1,23 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { identityMock, toggleMock, recorderMock, seedMock } = vi.hoisted(() => ({
-  identityMock: vi.fn<() => { path: string; openRevision: number } | null>(
-    () => ({
-      path: "/workspace/captured.gdx",
-      openRevision: 7,
-    }),
-  ),
-  toggleMock: {
-    isTimelapseEnabled: vi.fn(async () => true),
-    ensureGenesisBaselines: vi.fn(async () => undefined),
-  },
-  recorderMock: {
-    flushNow: vi.fn(async () => undefined),
-    setRecorderEnabled: vi.fn(),
-    initRecorderForProject: vi.fn(async () => true),
-  },
-  seedMock: vi.fn(async () => undefined),
-}));
+const { identityMock, toggleMock, recorderMock, seedMock, reloadProjectsMock } =
+  vi.hoisted(() => ({
+    reloadProjectsMock: vi.fn(async () => undefined),
+    identityMock: vi.fn<() => { path: string; openRevision: number } | null>(
+      () => ({
+        path: "/workspace/captured.gdx",
+        openRevision: 7,
+      }),
+    ),
+    toggleMock: {
+      isTimelapseEnabled: vi.fn(async () => true),
+      ensureGenesisBaselines: vi.fn(async () => undefined),
+    },
+    recorderMock: {
+      flushNow: vi.fn(async () => undefined),
+      setRecorderEnabled: vi.fn(),
+      initRecorderForProject: vi.fn(async () => true),
+    },
+    seedMock: vi.fn(async () => undefined),
+  }));
 
 const feed = vi.hoisted(() => ({
   startExternalWriteFeed: vi.fn(async (_projectId: string) => {}),
@@ -50,6 +52,10 @@ vi.mock("@/features/timelapse/seedSession", () => ({
 vi.mock("@/features/concurrency/externalWriteFeed", () => feed);
 vi.mock("@/features/agent-writes/autoAcceptFeed", () => prose);
 
+vi.mock("@/features/project/reloadProjectList", () => ({
+  reloadProjectListEventually: reloadProjectsMock,
+}));
+
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { registerProjectRuntime } from "@/application/project/projectRuntime";
 import { createProjectTimelapseLifecycle } from "@/features/project/projectTimelapseLifecycle";
@@ -59,6 +65,38 @@ import {
 } from "@/features/timelapse/genesisBarrier";
 import { debugLog } from "@/lib/debugLog";
 import { projectRuntimeComposition } from "./projectRuntimeComposition";
+
+describe("projectRuntimeComposition.startExternalWriteFeed", () => {
+  it("受け口を開いた後で、作品の一覧を読み直す", async () => {
+    await projectRuntimeComposition.startExternalWriteFeed({
+      projectId: "p1",
+      canStart: () => true,
+      isMutationCurrent: () => true,
+    });
+
+    expect(reloadProjectsMock).toHaveBeenCalledOnce();
+    expect(
+      feed.startExternalWriteFeed.mock.invocationCallOrder[0],
+    ).toBeLessThan(reloadProjectsMock.mock.invocationCallOrder[0]);
+  });
+
+  it("受け口の開始に失敗しても、作品の一覧は読み直す", async () => {
+    reloadProjectsMock.mockClear();
+    feed.startExternalWriteFeed.mockRejectedValueOnce(
+      new Error("cursor read failed"),
+    );
+
+    await expect(
+      projectRuntimeComposition.startExternalWriteFeed({
+        projectId: "p1",
+        canStart: () => true,
+        isMutationCurrent: () => true,
+      }),
+    ).rejects.toThrow("cursor read failed");
+
+    expect(reloadProjectsMock).toHaveBeenCalledOnce();
+  });
+});
 
 describe("projectRuntimeComposition.initializeTimelapse", () => {
   beforeEach(() => {

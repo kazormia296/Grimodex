@@ -291,11 +291,18 @@ function preservationContent({ user }: Plan) {
 
 type Classification = {
   phase: AgentRunInterruptedStatus["phase"];
+  resumeKind?: NonNullable<AgentRunInterruptedStatus["resumeKind"]>;
   reason: InterruptedReason | null;
   userMessageComplete: boolean | null;
   plan: Plan | "unavailable" | null;
   recoveryBlocked?: true;
 };
+
+type CanResumeBatch = (
+  reader: Reader,
+  request: Scope,
+  row: RunView,
+) => Promise<boolean>;
 
 export function readyRead<T extends MastraAgentTurnInvokeContext>(
   command:
@@ -529,6 +536,7 @@ async function classify(
   reader: Reader,
   request: Scope,
   row: RunView,
+  canResumeBatch?: CanResumeBatch,
 ): Promise<Classification | undefined> {
   if (terminal(row.status) || row.route !== "legacy") return;
   if (row.status !== "interrupted") {
@@ -645,13 +653,28 @@ async function classify(
     );
   // 部分保存の行は応答前の再開に使わない（claim の `beforeResponse` と同じ判定にそろえる。
   // 台帳のある回の再開は `batch_resume` が別に扱う）。
-  return discard(
-    checkpoint.beforeResponse && !assistantPartial
-      ? "resumable"
-      : "not_resumable",
-    interrupted,
-    user,
-  );
+  if (checkpoint.beforeResponse && !assistantPartial)
+    return {
+      ...discard("resumable", interrupted, user),
+      resumeKind: "before_response",
+    };
+  if (row.ledgerEntryCount > 0 && canResumeBatch) {
+    try {
+      if (await canResumeBatch(reader, request, row))
+        return {
+          ...discard("resumable", interrupted, user),
+          resumeKind: "batch_resume",
+        };
+    } catch (error) {
+      const { status } = failureValue(error, true);
+      if (status === "refused") throw error;
+      if (status === "conflict")
+        throw error instanceof ReadFailure ? error : new ReadFailure(status);
+      // unavailable は読めない候補と期限切れの両方に使われる。
+      reader.check();
+    }
+  }
+  return discard("not_resumable", interrupted, user);
 }
 
 async function checkUnchanged(reader: Reader, row: RunView) {
@@ -680,8 +703,9 @@ async function projectStatus(
   reader: Reader,
   request: Scope,
   row: RunView,
+  canResumeBatch?: CanResumeBatch,
 ): Promise<Status> {
-  const state = await classify(reader, request, row);
+  const state = await classify(reader, request, row, canResumeBatch);
   if (!state) {
     reader.check();
     return { status: "none" };
@@ -699,7 +723,7 @@ async function projectStatus(
     phase: state.phase,
     waitingFor: row.waitingFor,
     resumable: state.phase === "resumable",
-    resumeKind: state.phase === "resumable" ? "before_response" : null,
+    resumeKind: state.resumeKind ?? null,
     contentAvailable: state.plan !== "unavailable" && state.plan?.user != null,
     savedPendingDiscard: state.phase === "saved_pending_discard",
     userMessageComplete,
@@ -734,6 +758,7 @@ export async function readInterruptedStatus(
   lifecycle: AgentRunLifecycle,
   getContext: Context,
   gate: CallerGate | undefined,
+  canResumeBatch?: CanResumeBatch,
 ): Promise<Status> {
   try {
     const reader = readyRead(
@@ -751,7 +776,7 @@ export async function readInterruptedStatus(
       reader.check();
       if (!run) return { status: "none" };
       const { view, activityAt } = run;
-      before = await projectStatus(reader, request, view);
+      before = await projectStatus(reader, request, view, canResumeBatch);
       reader.check();
       // SQLite の datetime('now') は UTC。本当の下限は Native が書込み時に判定する。
       const stale =
@@ -790,7 +815,7 @@ export async function readInterruptedStatus(
     try {
       const refreshed = await discoverRun(reader, request);
       const after = refreshed
-        ? await projectStatus(reader, request, refreshed.view)
+        ? await projectStatus(reader, request, refreshed.view, canResumeBatch)
         : ({ status: "none" } as const);
       reader.check();
       return after;
