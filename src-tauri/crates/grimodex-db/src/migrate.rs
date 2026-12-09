@@ -11048,10 +11048,9 @@ mod tests {
     };
     use std::time::{Duration, Instant};
 
-    fn codex_fts_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
-        let mut stmt = conn.prepare(
-            "SELECT name, sql FROM sqlite_master WHERE name GLOB 'codex_fts*' ORDER BY name",
-        )?;
+    fn sqlite_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt =
+            conn.prepare("SELECT name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name")?;
         let objects = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -11119,22 +11118,34 @@ mod tests {
     fn codex_fts_v54_migrates_and_v55_reopen_preserves_schema() -> anyhow::Result<()> {
         for restore in [false, true] {
             let db = codex_fts_populated_v54()?;
-            let matches = |base_key: &str, index_key: &str| -> anyhow::Result<Vec<String>> {
+            db.with_conn(|conn| {
+                assert!(has_v54_schema_checkpoint_invariants(conn)?);
+                conn.execute_batch(
+                    "INSERT INTO codex_entries(id, project_id, type, name) VALUES
+                       ('ja-alt', 'ja-test', 'character', '検索テスト 別の項目'),
+                       ('en-alt', 'en-test', 'character', 'connected example with other words');",
+                )?;
+                Ok(())
+            })?;
+            let matches = |base_key: &str, index_key: &str| -> anyhow::Result<Vec<Vec<String>>> {
                 db.with_conn(|conn| {
                     [("codex_fts", "検索テ"), ("codex_fts_en", "connect")]
                         .into_iter()
                         .map(|(table, query)| {
-                            Ok(conn.query_row(
-                                &format!("SELECT e.id FROM {table} JOIN codex_entries e
-                                          ON e.{base_key} = {table}.{index_key} WHERE {table} MATCH ?1"),
-                                [query], |row| row.get(0),
-                            )?)
+                            Ok(conn
+                                .prepare(&format!(
+                                    "SELECT e.id FROM {table} JOIN codex_entries e
+                                 ON e.{base_key} = {table}.{index_key} WHERE {table} MATCH ?1
+                                 ORDER BY rank"
+                                ))?
+                                .query_map([query], |row| row.get(0))?
+                                .collect::<rusqlite::Result<_>>()?)
                         })
                         .collect()
                 })
             };
             let expected = matches("rowid", "rowid")?;
-            assert_eq!(expected, ["ja-entry", "en-entry"]);
+            assert_eq!(expected, [["ja-entry", "ja-alt"], ["en-entry", "en-alt"]]);
             if restore {
                 db.migrate_for_restore_preflight()?;
             } else {
@@ -11142,10 +11153,23 @@ mod tests {
             }
             db.with_conn(codex_fts_assert_v55)?;
             assert_eq!(matches("id", "entry_id")?, expected);
-            let before = db.with_conn(codex_fts_schema_objects)?;
+            let before = db.with_conn(sqlite_schema_objects)?;
             db.migrate()?;
+            assert_eq!(db.with_conn(sqlite_schema_objects)?, before);
+            db.with_conn_mut(|conn| {
+                conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                    AuthAction::CreateTrigger { trigger_name, .. }
+                        if LEGACY_CODEX_FTS_TRIGGERS.contains(&trigger_name) =>
+                    {
+                        Authorization::Deny
+                    }
+                    _ => Authorization::Allow,
+                }))?;
+                Ok(())
+            })?;
+            // A final schema comparison alone would miss temporary recreation of old triggers.
             db.migrate_for_restore_preflight()?;
-            assert_eq!(db.with_conn(codex_fts_schema_objects)?, before);
+            assert_eq!(db.with_conn(sqlite_schema_objects)?, before);
         }
         Ok(())
     }
@@ -11153,7 +11177,7 @@ mod tests {
     #[test]
     fn codex_fts_v54_migration_rolls_back_on_failure() -> anyhow::Result<()> {
         let db = codex_fts_populated_v54()?;
-        let before = db.with_conn(codex_fts_schema_objects)?;
+        let before = db.with_conn(sqlite_schema_objects)?;
         db.with_conn_mut(|conn| {
             conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
                 AuthAction::CreateTrigger {
@@ -11180,7 +11204,7 @@ mod tests {
                 conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?,
                 54
             );
-            assert_eq!(codex_fts_schema_objects(conn)?, before);
+            assert_eq!(sqlite_schema_objects(conn)?, before);
             let hits: i64 = conn.query_row(
                 "SELECT count(*) FROM codex_fts_en WHERE codex_fts_en MATCH 'connect'",
                 [],

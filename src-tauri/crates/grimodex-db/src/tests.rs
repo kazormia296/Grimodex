@@ -1169,6 +1169,11 @@ fn test_crud_settings() {
     assert_eq!(rows[0]["value"], Value::String("18".into()));
 }
 
+fn flush_test_codex_fts(db: &Database) {
+    db.with_conn(|conn| Ok(crate::codex_fts::flush_codex_fts_dirty(conn)?))
+        .expect("flush Codex FTS");
+}
+
 #[test]
 fn test_fts5_codex_search() {
     let db = current_schema_db();
@@ -1205,6 +1210,7 @@ fn test_fts5_codex_search() {
     )
     .expect("insert");
 
+    flush_test_codex_fts(&db);
     // Search by summary
     let rows = db
         .execute(
@@ -1256,6 +1262,7 @@ fn test_fts5_codex_search_matches_body_content() {
     )
     .expect("insert");
 
+    flush_test_codex_fts(&db);
     // 主席卒業 appears only in the body content, not name/summary/tags.
     let rows = db
         .execute(
@@ -1576,6 +1583,7 @@ fn test_fts5_sync_on_update() {
         "run",
     )
     .expect("insert");
+    flush_test_codex_fts(&db);
 
     db.execute(
         "UPDATE codex_entries SET name = ? WHERE id = ?",
@@ -1587,6 +1595,7 @@ fn test_fts5_sync_on_update() {
     )
     .expect("update");
 
+    flush_test_codex_fts(&db);
     // Old name should not match
     let rows = db
         .execute(
@@ -1627,6 +1636,7 @@ fn test_fts5_sync_on_delete() {
         "run",
     )
     .expect("insert");
+    flush_test_codex_fts(&db);
 
     let rows = db
         .execute(
@@ -1643,6 +1653,7 @@ fn test_fts5_sync_on_delete() {
         "run",
     )
     .expect("delete");
+    flush_test_codex_fts(&db);
 
     let rows = db
         .execute(
