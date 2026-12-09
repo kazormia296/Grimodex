@@ -48,6 +48,21 @@ export function guardInlineAiPending(opts?: { silent?: boolean }): boolean {
   return true;
 }
 
+/**
+ * アプリの終了と作品の切り替えを止めるか。反映できたかを確かめられない提案の差分は、本文を
+ * 保存しておらず、開き直せば提案の状態から続けられるので止めない（ほかの離脱は止めたまま）。
+ */
+export function isInlineAiBlockingLeave(): boolean {
+  return (
+    isInlineAiPending() && !useInlineAiStore.getState().stagedProseUncertain
+  );
+}
+
+/** 終了と作品の切り替えの入口用の guardInlineAiPending。 */
+export function guardInlineAiBeforeLeave(): boolean {
+  return isInlineAiBlockingLeave() && guardInlineAiPending();
+}
+
 /** テスト専用: 通知スロットルをリセットする。 */
 export function resetPendingGuardThrottle(): void {
   notifyThrottled = false;

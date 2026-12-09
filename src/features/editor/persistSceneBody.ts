@@ -134,6 +134,7 @@ export interface PersistSceneBodyOptions {
    * 渡すと、本文と提案の確定を同じ transaction で書く（`baseVersion` が要る）。
    */
   proseStagingId?: string;
+  beforeStagedProseSend?: () => void;
 }
 
 /** 渡された列の値の preview。読めない形は null（列の値はそのまま書き戻す）。 */
@@ -489,6 +490,7 @@ export async function persistSceneBody(
             baseVersion: options.baseVersion,
           }),
         };
+        options.beforeStagedProseSend?.();
         const bundledPreviews =
           options.proseStagingId !== undefined
             ? await applyProseStageWithSceneBody(
@@ -620,8 +622,13 @@ export async function persistSceneBody(
       entityId: id,
       storage: isFileBacked ? "file" : "database",
     };
+  // The author's diff already blocks editing while its replay steps are committed.
+  const isManualProseApply =
+    options.proseStagingId !== undefined &&
+    options.writer === "editor-autosave" &&
+    options.origin !== "ai-apply";
   const committedScene = nativeSnapshot
-    ? options.timelapseSteps !== undefined
+    ? options.timelapseSteps !== undefined && !isManualProseApply
       ? runOrdinaryTimelapseBodyReplacement(
           {
             projectId,
