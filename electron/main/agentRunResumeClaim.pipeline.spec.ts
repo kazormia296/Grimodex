@@ -506,7 +506,10 @@ async function openFixture({
         {
           version: number;
           status: string;
+          execution_owner: string;
+          checkpoint: string | null;
           checkpoint_step: number;
+          checkpoint_digest: string | null;
           tool_call_ledger: string;
         },
         unknown[],
@@ -571,6 +574,14 @@ async function openFixture({
 }
 
 type Fixture = Awaited<ReturnType<typeof openFixture>>;
+
+function setFixtureChatPolicy(fixture: Fixture, enabled: boolean) {
+  fixtureSql(fixture.file, {
+    sql: "UPDATE projects SET ai_policy = json_set(ai_policy, '$.toggles.chat', json(?)) WHERE id = ?",
+    params: [enabled ? "true" : "false", fixture.request.projectId],
+  });
+}
+
 async function expectNoClaim(
   fixture: Fixture,
   request = fixture.request,
@@ -969,6 +980,77 @@ it("4 正常な claim の前後で候補の比較欄が一致する", async () =
   if (before.kind !== "candidate" || after?.kind !== "candidate")
     throw new Error("claim の前後で候補を読めません");
   expect(isSameBatchCandidate(before, after)).toBe(true);
+});
+
+it("台帳付きの claim 前に AI 方針が拒むと再開ブロックの印だけを保存する", async () => {
+  const f = await openFixture();
+  expect(f.before.interactions).toMatchObject([
+    { interaction_id: "approval", status: "resolved", resolution: "approved" },
+  ]);
+  setFixtureChatPolicy(f, false);
+
+  await expect(f.route(resume, f.request)).resolves.toEqual({
+    ok: true,
+    value: { status: "blocked", reason: "ai_policy" },
+  });
+  expect(f.snapshot()).toEqual({
+    ...f.before,
+    run: {
+      ...f.before.run,
+      resume_block_detail: "ai_policy",
+      resume_blocked_at: expect.any(String),
+    },
+  });
+});
+
+it("台帳付きの claim 後に AI 方針が拒むと中断に戻り、許可後に同じ候補を読める", async () => {
+  const f = await openFixture();
+  const { expectedVersion, requestId } = f.request;
+  const before = await f.readCandidate(f.request);
+  expect(before.kind).toBe("candidate");
+
+  // 2 回目の門の読みで、Native が claim を保存した後に方針を変える。
+  const readLicense = f.native.getLicenseState.bind(f.native);
+  const license = vi
+    .spyOn(f.native, "getLicenseState")
+    .mockImplementationOnce(readLicense)
+    .mockImplementationOnce(async () => {
+      expect(f.snapshot().run).toMatchObject({
+        status: "running",
+        version: expectedVersion + 1,
+        execution_owner: f.before.run.execution_owner,
+      });
+      setFixtureChatPolicy(f, false);
+      return readLicense();
+    });
+  await expect(f.route(resume, f.request)).resolves.toEqual({
+    ok: true,
+    value: { status: "blocked", reason: "ai_policy" },
+  });
+  expect(license).toHaveBeenCalledTimes(2);
+  license.mockRestore();
+
+  const after = f.snapshot();
+  expect(after.run).toMatchObject({
+    status: "interrupted",
+    version: expectedVersion + 2,
+    execution_owner: f.before.run.execution_owner,
+    interrupt_reason: "renderer_lost",
+    resumable: 1,
+    resume_block_detail: null,
+    resume_blocked_at: null,
+    checkpoint: f.before.run.checkpoint,
+    checkpoint_step: f.before.run.checkpoint_step,
+    checkpoint_digest: f.before.run.checkpoint_digest,
+    tool_call_ledger: f.before.run.tool_call_ledger,
+  });
+  expect(after.interactions).toEqual(f.before.interactions);
+  expect(after.claims).toMatchObject([{ request_id: requestId }]);
+
+  setFixtureChatPolicy(f, true);
+  await expect(
+    f.readCandidate({ ...f.request, expectedVersion: after.run.version }),
+  ).resolves.toEqual(before);
 });
 
 it.each([
