@@ -282,6 +282,7 @@ export function CodexDetailContent({
     initialValue: string;
     isReplacedBy: (latest: CodexEntry, displayedName: string) => boolean;
   } | null>(null);
+  const [heldReadingSurface, setHeldReadingSurface] = useState<string>();
   const summaryRef = useRef(summary);
   const loadedVersionRef = useRef(entry.version);
   const writeTailRef = useRef<Promise<void>>(Promise.resolve());
@@ -473,7 +474,7 @@ export function CodexDetailContent({
       binding: LoadedEditorBinding,
       _content?: object,
       _context?: unknown,
-      _bodylessFrom?: number,
+      bodylessFrom?: number,
       comparedVersion?: number,
     ) => {
       // 相手が照合した版が手元の版の時だけ進める。違えば手元が見ていない書込みがあり、
@@ -484,7 +485,33 @@ export function CodexDetailContent({
         binding.phaseId === null &&
         comparedVersion === loadedVersionRef.current
       ) {
+        if (
+          bodylessFrom !== undefined &&
+          (queuedWritesRef.current > 0 ||
+            detailRef.current?.querySelector(
+              '[data-testid="codex-detail-name"]:focus',
+            ))
+        ) {
+          return;
+        }
         loadedVersionRef.current = binding.loadedVersion;
+        if (bodylessFrom === undefined) return;
+        const { selectedEntry, entries } = useCodexStore.getState();
+        const latest =
+          selectedEntry?.id === entry.id
+            ? selectedEntry
+            : entries.find((row) => row.id === entry.id);
+        if (latest?.version !== binding.loadedVersion) return;
+        // Tracking groups are keyed by surface. Keep a reading input mounted
+        // while its user finishes typing, even if replay removed its surface.
+        const surface = readingDraftRef.current?.input.closest<HTMLElement>(
+          "[data-reading-surface]",
+        )?.dataset.readingSurface;
+        if (surface) setHeldReadingSurface(surface);
+        showStructural(latest, {
+          ...pendingStructuralPatchRef.current,
+          ...(nameDraftRef.current ? { name: true } : {}),
+        });
       }
     };
     registerPersistedBindingHandler(documentKey, instanceId, handlePeerSave);
@@ -498,7 +525,7 @@ export function CodexDetailContent({
         .getState()
         .setDocumentDirty(documentKey, false, instanceId);
     };
-  }, [documentKey, entry.id]);
+  }, [documentKey, entry.id, showStructural]);
 
   /** 読み直しの適用で取り消す自動保存。hook は下で作るので ref 経由。 */
   const cancelTextSavesRef = useRef<() => void>(() => {});
@@ -751,6 +778,7 @@ export function CodexDetailContent({
   useEffect(() => {
     if (previousEntryIdRef.current === entry.id) return;
     previousEntryIdRef.current = entry.id;
+    setHeldReadingSurface(undefined);
     if (controlledActiveTab === undefined) {
       setInternalActiveTab(initialTab);
     }
@@ -1409,6 +1437,12 @@ export function CodexDetailContent({
     }
   };
 
+  const finishReadingDraft = (target: EventTarget) => {
+    if (readingDraftRef.current?.input !== target) return;
+    readingDraftRef.current = null;
+    setHeldReadingSurface(undefined);
+  };
+
   // entry.type (slug) を表示用カテゴリラベルへ。AI 読み推定の曖昧性解消ヒント。
   const resolveCategoryLabel = useCallback((): string => {
     const ct = useCodexStore
@@ -1601,9 +1635,10 @@ export function CodexDetailContent({
       className="flex h-full flex-col"
       onChangeCapture={({ target }) => rememberReadingDraft(target)}
       onCompositionStartCapture={({ target }) => rememberReadingDraft(target)}
-      onBlurCapture={({ target }) => {
-        if (readingDraftRef.current?.input === target) {
-          readingDraftRef.current = null;
+      onBlurCapture={({ target }) => finishReadingDraft(target)}
+      onKeyDownCapture={({ target, key, nativeEvent }) => {
+        if (!nativeEvent.isComposing && (key === "Enter" || key === "Escape")) {
+          finishReadingDraft(target);
         }
       }}
     >
@@ -1730,7 +1765,10 @@ export function CodexDetailContent({
           <TrackingTab
             contextMode={contextMode}
             excludedAliases={excludedAliases}
-            surfaces={surfacesForEntry(name, aliases)}
+            surfaces={surfacesForEntry(
+              name,
+              heldReadingSurface ? [...aliases, heldReadingSurface] : aliases,
+            )}
             readings={readings}
             onContextModeChange={(mode) => void handleContextModeChange(mode)}
             onExcludedAliasesChange={(e) => void handleExcludedAliasesChange(e)}

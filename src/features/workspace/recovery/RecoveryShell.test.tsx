@@ -2,6 +2,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import { RecoveryShell } from "./RecoveryShell";
 import type { RecoveryShellState } from "./types";
 
@@ -64,42 +65,51 @@ describe("RecoveryShell", () => {
     expect(restoreRecoveryCandidateMock).toHaveBeenCalledWith("rc_snapshot_1");
   });
 
-  it("adds the in-use guidance when a restore is refused because another app holds the database", async () => {
-    const user = userEvent.setup();
-    restoreRecoveryCandidateMock.mockRejectedValueOnce(
-      new Error(
-        "WORKSPACE_DATABASE_IN_USE: another process is using grimodex.db",
-      ),
-    );
-    render(
-      <RecoveryShell
-        recovery={{
-          mode: "recovery-required",
-          workspacePath: "/workspace/novel",
-          reason: "RECOVERY_REQUIRED: migration failed",
-          errorCode: "MIGRATION_REPLACE_FAILED",
-          snapshotId: "rc_snapshot_1",
-          candidates: [
-            {
-              id: "rc_snapshot_1",
-              kind: "migration-snapshot",
-              createdAt: "2026-08-10T12:00:00Z",
-              schemaVersion: 42,
-              appVersion: "0.7.0",
-              sizeBytes: 8192,
-              checksumStatus: "unverified",
-            },
-          ],
-        }}
-      />,
-    );
+  it.each([
+    [
+      "WORKSPACE_DATABASE_IN_USE: another process is using grimodex.db",
+      /WORKSPACE_DATABASE_IN_USE.*別のアプリがこのワークスペースを使用中/,
+    ],
+    [
+      "PANEL_WINDOWS_STILL_OPEN: panel close blocked",
+      "別の窓を閉じられなかったため、復元しませんでした。別の窓の作業を終えて閉じてから、もう一度復元してください。",
+    ],
+  ] as const)(
+    "shows guidance and preserves the candidates after %s",
+    async (error, message) => {
+      const user = userEvent.setup();
+      vi.mocked(toast.error).mockClear();
+      restoreRecoveryCandidateMock.mockRejectedValueOnce(new Error(error));
+      render(
+        <RecoveryShell
+          recovery={{
+            mode: "recovery-required",
+            workspacePath: "/workspace/novel",
+            reason: "RECOVERY_REQUIRED: migration failed",
+            errorCode: "MIGRATION_REPLACE_FAILED",
+            snapshotId: "rc_snapshot_1",
+            candidates: [
+              {
+                id: "rc_snapshot_1",
+                kind: "migration-snapshot",
+                createdAt: "2026-08-10T12:00:00Z",
+                schemaVersion: 42,
+                appVersion: "0.7.0",
+                sizeBytes: 8192,
+                checksumStatus: "unverified",
+              },
+            ],
+          }}
+        />,
+      );
 
-    await user.click(screen.getByRole("button", { name: "復元" }));
+      await user.click(screen.getByRole("button", { name: "復元" }));
 
-    expect(
-      await screen.findByText(
-        /WORKSPACE_DATABASE_IN_USE.*別のアプリがこのワークスペースを使用中/,
-      ),
-    ).toBeInTheDocument();
-  });
+      const notice = await screen.findByText(message);
+      expect(notice).toBeInTheDocument();
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(notice.textContent);
+      expect(screen.getByText("移行前スナップショット")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "復元" })).toBeEnabled();
+    },
+  );
 });
