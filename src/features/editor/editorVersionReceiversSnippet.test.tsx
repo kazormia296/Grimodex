@@ -568,7 +568,7 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     await keepCentral();
     await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect(savedText()).toBe("外の本文");
-    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
 
     await type(editor(), "手元の追記");
     await trySave();
@@ -577,7 +577,7 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     expect(banners()).toBe(1);
 
     await keepCentral();
-    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
     await trySave();
     await waitFor(() => expect(savedText()).toContain("手元の追記"), {
       timeout: 8_000,
@@ -589,7 +589,7 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     external({ title: "外の題" });
     await conflict();
     await keepCentral();
-    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
     await type(editor(), "追記");
     await trySave();
     await waitFor(() => expect(savedText()).toContain("追記"), {
@@ -603,7 +603,7 @@ describe("競合の帯の「保持」: 断片", { timeout: 35_000 }, () => {
     external({ content: html("外の本文") });
     await conflict();
     await keepCentral();
-    act(() => useExternalWriteStore.setState({ conflicts: [] }));
+    act(() => useExternalWriteStore.getState().shiftConflict(key));
     external({ content: html("start.") });
     await act(async () => {
       announcePersistedBinding(
