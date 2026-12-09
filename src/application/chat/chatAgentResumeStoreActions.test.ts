@@ -8,6 +8,7 @@ import type {
 import type { ChatMessage } from "@/features/chat/chatTypes";
 import type { AgentRunCheckpointRequest } from "@/../electron/shared/agentRunCheckpointWire";
 import type { AgentRunNotifyRequest } from "@/../electron/shared/agentRunLifecycleWire";
+import { AGENT_APPROVAL_BEGIN_COMMAND } from "@/../electron/shared/agentApprovalChannel";
 import { MAX_UI_OPERATIONS_PER_TURN } from "@/features/chat/agent/uiOperationTools";
 import {
   agentResumeBatch,
@@ -18,6 +19,7 @@ import {
 const mocks = vi.hoisted(() => ({
   enabled: true,
   restricted: false,
+  approvalEnabled: false,
   irEnabled: false,
   load: vi.fn(),
   invoke: vi.fn(),
@@ -86,6 +88,11 @@ vi.mock("@/features/chat/agent/toolExecutors", async (original) => ({
 }));
 vi.mock("@/features/chat/agent/agentLoop", { spy: true });
 vi.mock("./agentRunTurnWiring", { spy: true });
+vi.mock("./agentApprovalAvailability", () => ({
+  get AGENT_APPROVAL_ENABLED() {
+    return mocks.approvalEnabled;
+  },
+}));
 
 const status: AgentRunInterruptedStatus = {
   status: "found",
@@ -189,6 +196,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.enabled = true;
   mocks.restricted = false;
+  mocks.approvalEnabled = false;
   mocks.irEnabled = false;
   vi.doMock("./chatAgentResumeStoreActions", async (original) => {
     mocks.load();
@@ -212,6 +220,7 @@ beforeEach(() => {
     if (command === "agent_run_interrupted_status")
       return interrupted ? interruptedStatus : { status: "none" };
     if (command === "agent_run_resume") return claim();
+    if (command === AGENT_APPROVAL_BEGIN_COMMAND) return { kind: "rejected" };
     if (command === "agent_run_notify") return notify(request);
     if (command === "agent_run_checkpoint") return { status: "recorded" };
     if (command === "chat_message_metadata_record")
@@ -286,6 +295,7 @@ beforeEach(() => {
   mocks.prepare.mockResolvedValue(preparedContext);
   vi.stubGlobal("grimodex", {
     shell: "electron",
+    listen: () => () => undefined,
     invoke: async (command: string, args: unknown) => ({
       ok: true,
       value: await mocks.invoke(command, args),
@@ -1036,6 +1046,33 @@ it("batch の再開は、固定の結果の文 5 つを claim に載せる", asy
   ]);
   for (const text of Object.values(ipc?.fixedTexts ?? {}))
     expect(text).not.toMatch(/^$|^chat\./);
+});
+
+it("再開した承認のカードは batch の最後の応答の executionId で開く", async () => {
+  mocks.approvalEnabled = true;
+  const batch = agentResumeBatch();
+  batch.turns.push({
+    executionId: "last-batch-execution",
+    text: "承認待ちの応答",
+    thinkingBlocks: [],
+    toolUses: [{ id: "pending-write", name: "update_foreshadow", input: {} }],
+    results: [],
+  });
+  claimBatch(batch);
+  const { resume } = await setup();
+  await resume!();
+
+  expect(
+    mocks.invoke.mock.calls.filter(
+      ([command]) => command === AGENT_APPROVAL_BEGIN_COMMAND,
+    ),
+  ).toEqual([
+    [
+      AGENT_APPROVAL_BEGIN_COMMAND,
+      { executionId: "last-batch-execution", toolCallId: "pending-write" },
+    ],
+  ]);
+  expect(mocks.tool).not.toHaveBeenCalled();
 });
 
 it.each(["before_response", "batch_resume"] as const)(
