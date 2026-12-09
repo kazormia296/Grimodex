@@ -2150,6 +2150,125 @@ it("承認待ちと旧式の許可が同じ batch にある時は出し直した
   expect(JSON.parse(f.snapshot().run.tool_call_ledger)).toContainEqual(oldRow);
 });
 
+it("承認待ちの回を再開し、カード待ちで再中断してもう一度再開すると、回答後に一度だけ書ける", async () => {
+  const live = await openRunFixture({
+    responseSource: "approval",
+    aiOwnedTitle: true,
+  });
+  await sendFixtureResponse(live, [writeTool]);
+  const original = live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall);
+  const interactionId = await readFixtureApproval(live);
+  const f = await interruptFixture(live);
+  const { approvalResume } = f;
+  if (!approvalResume) throw new Error("段 8 が配線されていません");
+  await expect(raceDeadline(original, 5_000)).resolves.toEqual({
+    ok: true,
+    value: { kind: "aborted" },
+  });
+  const writer = vi.spyOn(f.native, "agentForeshadowUpdate");
+  const foreshadow = readFixtureForeshadow(f);
+  const { runId, expectedVersion, operationId } = f.request;
+  const { projectId, expectedWorkspacePath } = f.scope;
+  await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "found",
+      version: expectedVersion,
+      waitingFor: "approval",
+    },
+  });
+  await expect(f.route(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId, version: expectedVersion + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+    recorded,
+  );
+  const firstWait = f.waits.get(interactionId);
+  if (!firstWait) throw new Error("1 回目に承認の待ちが開いていません");
+  const firstBegin = f.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall);
+  await expect(readFixtureApproval(f)).resolves.toBe(interactionId);
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      operationId,
+      projectId,
+      expectedWorkspacePath,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: expectedVersion + 1,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  await expect(raceDeadline(firstBegin, 5_000)).resolves.toEqual({
+    ok: true,
+    value: { kind: "aborted" },
+  });
+  expect(f.waits.get(interactionId)).toBeUndefined();
+  const interrupted = f.snapshot();
+  expect(interrupted.run.status).toBe("interrupted");
+  expect(interrupted.interactions).toMatchObject([
+    { interaction_id: interactionId, status: "pending", resolution: null },
+  ]);
+  const answer = { projectId, interactionId, decision: "approved" } as const;
+  await expect(
+    f.invoke(AGENT_APPROVAL_ANSWER_COMMAND, answer),
+  ).resolves.toEqual({
+    ok: true,
+    value: "unknown",
+  });
+
+  const secondRequest = {
+    ...f.request,
+    expectedVersion: interrupted.run.version,
+    operationId: "second-resume",
+    requestId: "second-request",
+  };
+  await expect(f.invoke(resume, secondRequest)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId, version: interrupted.run.version + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, secondRequest)).resolves.toEqual(
+    recorded,
+  );
+  expect(f.waits.get(interactionId)).toMatchObject(writeCall);
+  expect(approvalResume).toHaveBeenCalledTimes(2);
+  await expect(approvalResume.mock.results[1]?.value).resolves.toMatchObject({
+    kind: "opened",
+  });
+  // 回答 IPC は同じ ID を使うため、開き直し後は旧世代の待ちに直接回答する。
+  expect(firstWait.resolve({ ...answer, senderId: f.sender.id })).toBe(
+    "unknown",
+  );
+  expect(writer).not.toHaveBeenCalled();
+  expect(readFixtureForeshadow(f)).toEqual(foreshadow);
+
+  const grant = await approveFixtureWrite(f);
+  await expect(writeFixtureForeshadow(f, grant)).resolves.toMatchObject({
+    ok: true,
+  });
+  await expect(writeFixtureForeshadow(f, grant)).resolves.toEqual({
+    ok: false,
+    error: "AGENT_LEDGER_RUN_UNAVAILABLE",
+  });
+  expect(writer).toHaveBeenCalledOnce();
+  expect(readFixtureForeshadow(f)).toEqual({
+    title: writeTool.input.title,
+    version: foreshadow.version + 1,
+  });
+  expect(f.snapshot().interactions).toMatchObject([
+    {
+      interaction_id: interactionId,
+      status: "resolved",
+      resolution: "approved",
+    },
+  ]);
+});
+
 it.each([true, false])(
   "却下した回は再開しない（結果の記録: %s）",
   async (recordRejectedResult) => {
