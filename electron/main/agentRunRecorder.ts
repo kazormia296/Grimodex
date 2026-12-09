@@ -111,6 +111,7 @@ interface InterruptedRunScope {
     claimAt: number,
     endpoint: ResumeEndpoint,
     ledger?: AgentRunAdoptLedger,
+    executionId?: string,
   ): void;
   close(
     input: { runId: string; version: number } & (
@@ -255,7 +256,11 @@ interface TrackedRun {
   dirty: boolean;
   pendingTransitions: number;
   interruptRequested?: boolean;
-  resumeAck?: { deadlineAt: number; timer?: ReturnType<typeof setTimeout> };
+  resumeAck?: {
+    deadlineAt: number;
+    timer?: ReturnType<typeof setTimeout>;
+    executionId?: string;
+  };
 }
 
 interface Operation {
@@ -295,6 +300,7 @@ function createWorkspace() {
     tails: new Map<string, Promise<void>>(),
     pending: new Set<Promise<unknown>>(),
     pendingResumes: 0,
+    resumingRuns: new Set<string>(),
     resumeCleanup: new Map<
       string,
       { senderId: number; retry(): Promise<void> }
@@ -1242,6 +1248,7 @@ export function createAgentRunRecorder({
         // Native can list a new Run before start registers its runId.
         if (
           scope.runs.has(runId) ||
+          scope.resumingRuns.has(runId) ||
           [...scope.operations.values()].some(
             ({ binding }) =>
               binding.chatSessionId === run.chatSessionId &&
@@ -1347,7 +1354,14 @@ export function createAgentRunRecorder({
         enqueueResume(runId, work) {
           assertAdmission(scope);
           scope.pendingResumes++;
-          return enqueue(scope, runId, work).finally(() => {
+          return enqueue(scope, runId, async () => {
+            scope.resumingRuns.add(runId);
+            try {
+              return await work();
+            } finally {
+              scope.resumingRuns.delete(runId);
+            }
+          }).finally(() => {
             scope.pendingResumes--;
           });
         },
@@ -1436,7 +1450,15 @@ export function createAgentRunRecorder({
             ? "replay"
             : "conflict";
         },
-        adoptResume(input, fingerprint, checkpoint, claimAt, endpoint, ledger) {
+        adoptResume(
+          input,
+          fingerprint,
+          checkpoint,
+          claimAt,
+          endpoint,
+          ledger,
+          executionId,
+        ) {
           assertAdmission(scope);
           const {
             runId,
@@ -1514,7 +1536,7 @@ export function createAgentRunRecorder({
             Math.max(0, deadlineAt - performance.now()),
           );
           timer.unref();
-          run.resumeAck = { deadlineAt, timer };
+          run.resumeAck = { deadlineAt, timer, executionId };
           scope.runs.set(runId, run);
           scope.operations.set(key, {
             binding,
@@ -1639,6 +1661,15 @@ export function createAgentRunRecorder({
       if (performance.now() >= ack.deadlineAt) return false;
       clearTimeout(ack.timer);
       ack.timer = undefined;
+      const { executionId } = ack;
+      if (executionId !== undefined) {
+        const { executions } = workspace;
+        const existing = executions.get(executionId);
+        if (existing === undefined)
+          executions.set(executionId, { run, recorded: true });
+        else if (existing?.run === run) existing.recorded = true;
+        else if (existing !== null) executions.set(executionId, null);
+      }
       return true;
     },
 

@@ -66,6 +66,7 @@ const backgroundH = vi.hoisted(() => ({
 const projectToastH = vi.hoisted(() => ({
   error: vi.fn(),
   warning: vi.fn(),
+  dismiss: vi.fn(),
 }));
 
 vi.mock("sonner", () => ({
@@ -1010,6 +1011,35 @@ describe("useProjectStore", () => {
       }
     });
 
+    it("saves a draft that reads before writing, then switches the Project", async () => {
+      const now = new Date().toISOString();
+      await db.insert(projects).values({
+        id: "proj-b",
+        title: "Project B",
+        language: "en",
+        createdAt: now,
+        updatedAt: now,
+      });
+      let pending = true;
+      const unregister = registerQuiescenceProvider({
+        id: createQuiescenceProviderId("read-before-write-draft"),
+        stage: "autosave",
+        flush: async () => {
+          if (!pending) return;
+          // 枠の中ではこの読み取りが拒まれる。
+          await enqueueIpc("draft-read", async () => undefined, 1_000, "read");
+          pending = false;
+        },
+      });
+      try {
+        await useProjectStore.getState().loadProject("proj-b");
+      } finally {
+        unregister();
+      }
+      expect(pending).toBe(false);
+      expect(useProjectStore.getState().currentProjectId).toBe("proj-b");
+    });
+
     it("waits for every earlier Project preflush before opening the latest target read phase", async () => {
       const now = new Date().toISOString();
       await db.insert(projects).values({
@@ -1029,6 +1059,8 @@ describe("useProjectStore", () => {
         id: createQuiescenceProviderId("overlapping-project-preflush-order"),
         stage: "autosave",
         flush: async () => {
+          // 予約が開いている呼び出し（枠を取る前の流し）は数えない。
+          if (canScheduleQuiescenceMutation()) return;
           preflushCount += 1;
           if (preflushCount === 1) await firstPreflush.promise;
         },

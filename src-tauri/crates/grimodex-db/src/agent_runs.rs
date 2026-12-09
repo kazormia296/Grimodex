@@ -1642,7 +1642,8 @@ pub fn update_tool_call(db: &Database, update: ToolCallUpdate<'_>) -> Result<()>
                 CapabilityState::Consumed => 3,
             };
             ensure!(
-                rank(next) > rank(entry.capability_state),
+                matches!(entry.execution_state, ExecutionState::Pending)
+                    && rank(next) > rank(entry.capability_state),
                 "AGENT_RUN_TOOL_CALL_TRANSITION_INVALID"
             );
             entry.capability_state = next;

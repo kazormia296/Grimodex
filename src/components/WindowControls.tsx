@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Minus, Square, Copy, X } from "lucide-react";
 import { isMac } from "@/lib/platform";
-import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { guardInlineAiBeforeLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { isElectron } from "@/lib/shell";
 import { isTauri } from "@/lib/tauri";
 import {
@@ -60,7 +60,7 @@ export function WindowControls() {
   async function close() {
     // 未確定の inline-AI diff があれば終了を止める (即時フィードバック)。
     // Mac ネイティブ閉じる / OS 経由の close は App の onCloseRequested が veto する。
-    if (guardInlineAiPending()) return;
+    if (guardInlineAiBeforeLeave()) return;
     await closeWindow();
   }
 
