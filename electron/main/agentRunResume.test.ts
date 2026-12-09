@@ -261,12 +261,13 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
     command: string,
     input: unknown,
     resumeDeps: Parameters<typeof dispatchAgentRunInvoke>[5] = deps,
+    recordingEnabled = true,
   ) => {
     const result = await dispatchAgentRunInvoke(
       command,
       input,
       event,
-      { ...recording, enabled: true },
+      recordingEnabled ? { ...recording, enabled: true } : { enabled: false },
       gate as unknown as Parameters<typeof dispatchAgentRunInvoke>[4],
       resumeDeps,
     );
@@ -293,6 +294,9 @@ async function fixture(settings = { provider: "openai", model: "model" }) {
         ...deps,
         backend: withBackend ? deps.backend : null,
       }),
+    // 記録の旗が閉じた製品の照会。依存を渡しても、記録の側で止まる。
+    closedStatus: () =>
+      invoke(AGENT_RUN_RESUME_COMMANDS.interruptedStatus, scope, deps, false),
     replaceBinding: () => {
       binding = "workspace-2";
     },
@@ -868,6 +872,18 @@ it.each([
     expect(decide).not.toHaveBeenCalled();
   },
 );
+
+it("記録の旗が閉じている間の照会は、候補を判定せず、何も読まない", async () => {
+  const f = await batchFixture();
+  const decide = vi.spyOn(batchCandidate, "readBatchResumeBeforeClaim");
+  onTestFinished(() => decide.mockRestore());
+
+  await expect(f.closedStatus()).resolves.toEqual({ status: "not_recording" });
+  expect(decide).not.toHaveBeenCalled();
+  expect(f.backend.agentRunGetRunView).not.toHaveBeenCalled();
+  expect(f.backend.dbExecute).not.toHaveBeenCalled();
+  expect(f.backend.agentRunReadInteractions).not.toHaveBeenCalled();
+});
 
 it("backend があっても台帳が空の応答前は before_response のまま", async () => {
   const f = await fixture();
