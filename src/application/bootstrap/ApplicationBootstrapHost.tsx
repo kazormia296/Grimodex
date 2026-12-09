@@ -12,23 +12,18 @@ import {
 } from "@/features/import/webEditorHandoffRequest";
 import { useLicenseStateListener } from "@/features/license/useLicenseStateListener";
 import { useExternalMountListener } from "@/features/external-mount/useExternalMountListener";
-import { ensureSemanticIndexesOnOpen } from "@/features/semantic-search/autoIndex";
-import { subscribeSemanticRetryAfterLifecycle } from "@/features/semantic-search/semanticLifecycle";
 import { useModelDownloadListener } from "@/features/semantic-search/useModelDownloadListener";
 import { useReindexProgressListener } from "@/features/semantic-search/useReindexProgressListener";
 import { useReleaseNotesGate } from "@/features/release-notes/useReleaseNotesGate";
 import { useUpdateChecker } from "@/features/updater/useUpdateChecker";
 import { useWorkspaceStore } from "@/features/workspace/store";
 import { useTabStore } from "@/features/editor/tabStore";
-import {
-  createEditorInputScopeKey,
-  waitForForegroundEditorInputReady,
-} from "@/features/editor/editorInputReady";
+import { createEditorInputScopeKey } from "@/features/editor/editorInputReady";
 import { useProjectStore } from "@/features/project/projectStore";
 import { useSyncUiScale } from "@/features/workspace/useSyncUiScale";
 import type { RuntimeCapabilities } from "@/runtime/runtimeCapabilities";
-import { debugLog, useDebugLogStore } from "@/lib/debugLog";
-import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { useDebugLogStore } from "@/lib/debugLog";
+import { guardInlineAiBeforeLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { matchesMod } from "@/lib/platform";
 import { closeWindow, onWindowCloseRequested } from "@/lib/windowControls";
 import { exportRecoveryDrafts } from "@/application/lifecycle/exportRecoveryDrafts";
@@ -41,6 +36,8 @@ import {
 import { useApplicationTheme } from "./applicationTheme";
 import { useRootDisplaySettings } from "./rootDisplaySettings";
 import { useUnsavedEditsBootstrap } from "./unsavedEditsBootstrap";
+import { useMentionBackfillBootstrap } from "./mentionBackfillBootstrap";
+import { useSemanticIndexBootstrap } from "./semanticIndexBootstrap";
 import { discardCloseDrafts, shouldVetoBeforeUnload } from "./closeUnload";
 
 export { applyCloseFailureToDialogState, classifyCloseFailure };
@@ -89,16 +86,7 @@ export function ApplicationBootstrapHost({
   const [closeFailures, setCloseFailures] = useState<ReturnType<
     typeof classifyCloseFailure
   > | null>(null);
-  const [quiescenceSettledRevision, setQuiescenceSettledRevision] = useState(0);
   const closeControllerRef = useRef<CloseQuiescenceController | null>(null);
-
-  useEffect(
-    () =>
-      subscribeSemanticRetryAfterLifecycle(() => {
-        setQuiescenceSettledRevision((revision) => revision + 1);
-      }),
-    [],
-  );
 
   useEffect(
     () =>
@@ -121,46 +109,21 @@ export function ApplicationBootstrapHost({
     workspacePath: activeWorkspacePath,
     workspaceOpenRevision,
   });
-  useEffect(() => {
-    if (
-      runtimeCapabilities.localAi &&
-      workspaceHydrated &&
-      !workspaceSwitchInProgress &&
-      tabStateHydrated &&
-      currentProjectId &&
-      activeWorkspacePath
-    ) {
-      const controller = new AbortController();
-      void waitForForegroundEditorInputReady({
-        signal: controller.signal,
-        expectedProjection: {
-          authorities: ["workspace", "linear"],
-          scopeKey: foregroundEditorScopeKey,
-        },
-      }).then((editorReady) => {
-        if (controller.signal.aborted) return;
-        if (!editorReady) {
-          debugLog.warn(
-            "semantic-search",
-            "foreground Editor readiness timed out; starting background indexing",
-          );
-        }
-        void ensureSemanticIndexesOnOpen(currentProjectId, activeWorkspacePath);
-      });
-      return () => controller.abort();
-    }
-    return undefined;
-  }, [
-    activeWorkspacePath,
+  const workspaceReady =
+    workspaceHydrated && !workspaceSwitchInProgress && tabStateHydrated;
+  useSemanticIndexBootstrap(
     currentProjectId,
+    activeWorkspacePath,
     foregroundEditorScopeKey,
-    tabStateHydrated,
-    workspaceHydrated,
+    workspaceReady && runtimeCapabilities.localAi,
+  );
+  useMentionBackfillBootstrap(
+    currentProjectId,
+    activeWorkspacePath,
     workspaceOpenRevision,
-    workspaceSwitchInProgress,
-    quiescenceSettledRevision,
-    runtimeCapabilities.localAi,
-  ]);
+    foregroundEditorScopeKey,
+    workspaceReady,
+  );
 
   useEffect(() => {
     void changeUiLanguage(uiLanguage);
@@ -172,7 +135,7 @@ export function ApplicationBootstrapHost({
     void (async () => {
       try {
         const controller = createCloseQuiescenceController({
-          hasImmediateVeto: guardInlineAiPending,
+          hasImmediateVeto: guardInlineAiBeforeLeave,
           flush: flushStrictQuiescence,
           close: closeWindow,
           discard: discardCloseDrafts,

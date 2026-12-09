@@ -12,7 +12,7 @@ const mocks = vi.hoisted(() => ({
     modelApiVariant: null,
   },
   loadSettings: vi.fn(async () => undefined),
-  saveSettings: vi.fn(async () => undefined),
+  saveSettings: vi.fn(async () => true),
   saveApiKey: vi.fn(async () => undefined),
   deleteApiKey: vi.fn(async () => undefined),
   testConnection: vi.fn(async () => undefined),
