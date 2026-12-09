@@ -43,6 +43,7 @@ type PayoffRootState = (Option<String>, Option<i64>, Option<i64>, i64);
 
 const IDEMPOTENCY_DOMAIN: &str = "save_scene_body_bundle";
 const PROSE_APPLY_IDEMPOTENCY_DOMAIN: &str = "agent_apply_prose_stage";
+const PROSE_REVERT_IDEMPOTENCY_DOMAIN: &str = "agent_revert_prose_stage";
 const PROSE_STAGING_DEFERRED: &str = "prose staging entry is deferred";
 
 fn event_timestamp(value: &str) -> i64 {
@@ -444,7 +445,7 @@ pub fn save_scene_body_bundle(
     db: &Database,
     payload: SaveSceneBodyBundlePayload,
 ) -> anyhow::Result<SaveSceneBodyBundleResult> {
-    write_scene_body_bundle(db, payload, None)
+    write_scene_body_bundle(db, payload, ProseStageStep::None)
 }
 
 /// A body proposal (`prose_staging`) applied together with the body it
@@ -474,13 +475,38 @@ pub fn apply_prose_stage_with_scene_body(
     // `validate_payload` limits the origin to human or ai-apply. The author's
     // apply is `human` (the same Feed class as their own save); the automatic
     // apply is `ai-apply`. The inserted prose keeps its AI authorship either way.
-    write_scene_body_bundle(db, payload.body, Some(payload.staging_id))
+    write_scene_body_bundle(db, payload.body, ProseStageStep::Accept(payload.staging_id))
+}
+
+pub fn revert_prose_stage_with_scene_body(
+    db: &Database,
+    payload: ApplyProseStagePayload,
+) -> anyhow::Result<SaveSceneBodyBundleResult> {
+    anyhow::ensure!(
+        !payload.staging_id.trim().is_empty(),
+        "stagingId must not be empty"
+    );
+    anyhow::ensure!(
+        payload.body.base_version.is_some(),
+        "reverting a body proposal requires a scene baseVersion"
+    );
+    anyhow::ensure!(
+        payload.body.origin == NarrativeChangeOrigin::Human,
+        "prose revert origin must be human"
+    );
+    write_scene_body_bundle(db, payload.body, ProseStageStep::Revert(payload.staging_id))
+}
+
+enum ProseStageStep {
+    None,
+    Accept(String),
+    Revert(String),
 }
 
 fn write_scene_body_bundle(
     db: &Database,
     payload: SaveSceneBodyBundlePayload,
-    staging_id: Option<String>,
+    stage_step: ProseStageStep,
 ) -> anyhow::Result<SaveSceneBodyBundleResult> {
     validate_payload(&payload)?;
     // A recorder session and caller-proposed canonical event UID are transport
@@ -491,18 +517,28 @@ fn write_scene_body_bundle(
     fingerprint_payload.session_id.clear();
     fingerprint_payload.event_uid.clear();
     fingerprint_payload.timelapse_doc_step_coverage = None;
-    let (domain, conflict_marker) = if staging_id.is_some() {
-        (
+    let (domain, conflict_marker, staging_id) = match &stage_step {
+        ProseStageStep::Accept(id) => (
             PROSE_APPLY_IDEMPOTENCY_DOMAIN,
             "AGENT_PROSE_APPLY_IDEMPOTENCY_CONFLICT",
-        )
-    } else {
-        (IDEMPOTENCY_DOMAIN, "SCENE_BODY_BUNDLE_IDEMPOTENCY_CONFLICT")
+            Some(id.as_str()),
+        ),
+        ProseStageStep::Revert(id) => (
+            PROSE_REVERT_IDEMPOTENCY_DOMAIN,
+            "AGENT_PROSE_REVERT_IDEMPOTENCY_CONFLICT",
+            Some(id.as_str()),
+        ),
+        ProseStageStep::None => (
+            IDEMPOTENCY_DOMAIN,
+            "SCENE_BODY_BUNDLE_IDEMPOTENCY_CONFLICT",
+            None,
+        ),
     };
-    let request_hash = match staging_id.as_deref() {
+    let request_hash = match staging_id {
         Some(staging_id) => payload_fingerprint(domain, &(staging_id, &fingerprint_payload))?,
         None => payload_fingerprint(domain, &fingerprint_payload)?,
     };
+    let is_revert = matches!(&stage_step, ProseStageStep::Revert(_));
     let idempotency_request = IdempotencyRequest {
         domain,
         request_id: Some(&payload.request_id),
@@ -516,6 +552,11 @@ fn write_scene_body_bundle(
         let result = (|| -> anyhow::Result<SaveSceneBodyBundleResult> {
             let is_note = note_body_save::is_note(conn, &payload.project_id, &payload.scene_id)?;
             if let Some(response) = load_idempotent_response(conn, &idempotency_request)? {
+                if is_revert {
+                    let mut result: SaveSceneBodyBundleResult = serde_json::from_value(response)?;
+                    result.db_transaction_count = 0;
+                    return Ok(result);
+                }
                 return replay_scene_body_bundle_result(
                     conn,
                     &payload,
@@ -525,7 +566,7 @@ fn write_scene_body_bundle(
             // Before anything is written, and before the version check of the
             // body UPDATE: a proposal someone else finalized must not be told
             // apart as a version conflict (the caller would re-apply it).
-            if let Some(staging_id) = staging_id.as_deref() {
+            if let ProseStageStep::Accept(staging_id) = &stage_step {
                 crate::agent_writes::ensure_prose_stage_proposed_in_tx(
                     conn,
                     &payload.project_id,
@@ -543,6 +584,14 @@ fn write_scene_body_bundle(
                     anyhow::bail!("{PROSE_STAGING_DEFERRED}");
                 }
                 anyhow::ensure!(!is_note, "prose staging can only be applied to scenes");
+            } else if let ProseStageStep::Revert(staging_id) = &stage_step {
+                crate::agent_writes::ensure_prose_stage_accepted_in_tx(
+                    conn,
+                    &payload.project_id,
+                    &payload.scene_id,
+                    staging_id,
+                )?;
+                anyhow::ensure!(!is_note, "prose staging can only be reverted in scenes");
             }
             let foreshadow_anchors = validate_foreshadow_payload(conn, &payload)?;
             let write_foreshadows = payload.include_sidecars;
@@ -1152,7 +1201,12 @@ fn write_scene_body_bundle(
                 },
                 &AppendNarrativeChangeTransactionInput {
                     project_id: payload.project_id.clone(),
-                    request_id: payload.request_id.clone(),
+                    // The Feed's source domain is the shared body event operation.
+                    request_id: if is_revert {
+                        format!("{domain}:{}", payload.request_id)
+                    } else {
+                        payload.request_id.clone()
+                    },
                     source_domain: canonical_op_type.to_string(),
                     source_change_event_uid: payload.event_uid.clone(),
                     cause_kind: NarrativeChangeCauseKind::Forward,
@@ -1178,7 +1232,7 @@ fn write_scene_body_bundle(
                 )?;
             }
 
-            if let Some(staging_id) = staging_id.as_deref() {
+            if let ProseStageStep::Accept(staging_id) = &stage_step {
                 crate::agent_writes::accept_prose_stage_in_tx(
                     conn,
                     &payload.project_id,
@@ -1186,6 +1240,15 @@ fn write_scene_body_bundle(
                     &payload.scene_id,
                     staging_id,
                     &format!("{}:prose.accept", payload.event_uid),
+                )?;
+            } else if let ProseStageStep::Revert(staging_id) = &stage_step {
+                crate::agent_writes::revert_prose_stage_in_tx(
+                    conn,
+                    &payload.project_id,
+                    &payload.session_id,
+                    &payload.scene_id,
+                    staging_id,
+                    &format!("{}:prose.revert", payload.event_uid),
                 )?;
             }
 
@@ -1201,13 +1264,19 @@ fn write_scene_body_bundle(
                 conn,
                 &idempotency_request,
                 &payload.project_id,
-                &serde_json::to_value(SceneBodyIdempotencyReceipt {
-                    foreshadow_ids: response
-                        .foreshadow_rows
-                        .iter()
-                        .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_string))
-                        .collect(),
-                })?,
+                &if is_revert {
+                    serde_json::to_value(&response)?
+                } else {
+                    serde_json::to_value(SceneBodyIdempotencyReceipt {
+                        foreshadow_ids: response
+                            .foreshadow_rows
+                            .iter()
+                            .filter_map(|row| {
+                                row.get("id").and_then(Value::as_str).map(str::to_string)
+                            })
+                            .collect(),
+                    })?
+                },
             )?;
             Ok(response)
         })();
@@ -2495,6 +2564,207 @@ mod tests {
 
     fn untouched(status: &str) -> (String, i64, String, i64, i64) {
         ("{\"old\":true}".into(), 0, status.into(), 0, 0)
+    }
+
+    fn revert_payload(base_version: i64) -> ApplyProseStagePayload {
+        let mut input = apply_payload("ps1", base_version);
+        input.body.origin = NarrativeChangeOrigin::Human;
+        input.body.content_json = r#"{"type":"doc","content":[]}"#.into();
+        input.body.include_sidecars = false;
+        input
+    }
+
+    fn revert_rows(db: &Database) -> (Vec<Value>, Vec<Value>) {
+        let flag = db
+            .execute(
+                "SELECT value FROM project_settings
+                 WHERE project_id = 'p1' AND key = 'editor.deferredProse.ps1'",
+                &[],
+                "all",
+            )
+            .expect("read deferral");
+        let events = db
+            .execute(
+                "SELECT domain, entity_type, entity_id, scene_id, payload FROM change_events
+                 WHERE project_id = 'p1' AND op_type = 'prose.revert'",
+                &[],
+                "all",
+            )
+            .expect("read revert events");
+        (
+            flag.into_iter().map(Value::Object).collect(),
+            events.into_iter().map(Value::Object).collect(),
+        )
+    }
+
+    #[test]
+    fn prose_revert_saves_the_body_and_defers_the_proposal_once() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "proposed");
+        let apply = apply_payload("ps1", 0);
+        apply_prose_stage_with_scene_body(&db, apply.clone()).expect("apply");
+        db.execute(
+            "UPDATE prose_staging SET updated_at = 'then' WHERE id = 'ps1';",
+            &[],
+            "run",
+        )
+        .expect("set known staging timestamp");
+        let applied = apply_state(&db);
+
+        let mut input = revert_payload(1);
+        input.body.request_id = apply.body.request_id; // Domains must not collide.
+        let result = revert_prose_stage_with_scene_body(&db, input.clone()).expect("revert");
+        assert_eq!(
+            (result.content_version, result.db_transaction_count),
+            (2, 1)
+        );
+        let reverted = apply_state(&db);
+        assert_eq!(
+            reverted,
+            (
+                input.body.content_json.clone(),
+                2,
+                "proposed".into(),
+                applied.3 + 2,
+                1
+            )
+        );
+        let updated = db
+            .execute(
+                "SELECT updated_at FROM prose_staging WHERE id = 'ps1'",
+                &[],
+                "all",
+            )
+            .expect("read staging timestamp");
+        assert_ne!(updated[0]["updated_at"], "then");
+        let (flag, events) = revert_rows(&db);
+        assert_eq!(flag, vec![json!({"value": "1"})]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["domain"], "prose");
+        assert_eq!(events[0]["entity_type"], "prose_staging");
+        assert_eq!(events[0]["entity_id"], "ps1");
+        assert_eq!(events[0]["scene_id"], "s1");
+        assert_eq!(
+            serde_json::from_str::<Value>(events[0]["payload"].as_str().unwrap()).unwrap(),
+            json!({"stagingId": "ps1", "sceneId": "s1"})
+        );
+
+        let replay = revert_prose_stage_with_scene_body(&db, input.clone()).expect("replay revert");
+        assert_eq!(replay.content_version, result.content_version);
+        assert_eq!(replay.content_updated_at, result.content_updated_at);
+        assert_eq!(replay.db_transaction_count, 0);
+        assert_eq!(apply_state(&db), reverted);
+        assert_eq!(revert_rows(&db), (flag, events));
+
+        let mut reapply = apply_payload("ps1", 2);
+        let error = apply_prose_stage_with_scene_body(&db, reapply.clone())
+            .expect_err("automatic reapply must respect deferral");
+        assert_eq!(error.to_string(), PROSE_STAGING_DEFERRED);
+        assert_eq!(apply_state(&db), reverted);
+        reapply.body.origin = NarrativeChangeOrigin::Human;
+        apply_prose_stage_with_scene_body(&db, reapply).expect("manual reapply");
+        let reapplied = apply_state(&db);
+        assert_eq!(reapplied.2, "accepted");
+        let late_replay = revert_prose_stage_with_scene_body(&db, input).expect("late replay");
+        assert_eq!(late_replay.content_version, result.content_version);
+        assert_eq!(late_replay.db_transaction_count, 0);
+        assert_eq!(apply_state(&db), reapplied);
+    }
+
+    #[test]
+    fn prose_revert_rejects_a_stale_version_or_invalid_stage_without_writing() {
+        let db = test_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id, title) VALUES ('p2', 'Other project');
+                 INSERT INTO tree_nodes (id, project_id, node_type, title, content)
+                 VALUES ('s2', 'p1', 'scene', 'Other scene', '{}'),
+                        ('s3', 'p2', 'scene', 'Other project scene', '{}');",
+            )?;
+            Ok(())
+        })
+        .expect("seed other scene and project");
+        for (status, stage_scene, stage_project, version, expected) in [
+            ("accepted", "s1", "p1", 7, "scene content conflict"),
+            (
+                "proposed",
+                "s1",
+                "p1",
+                0,
+                "staging entry is not in accepted status",
+            ),
+            (
+                "discarded",
+                "s1",
+                "p1",
+                0,
+                "staging entry is not in accepted status",
+            ),
+            (
+                "accepted",
+                "s2",
+                "p1",
+                0,
+                "staging entry belongs to another scene",
+            ),
+            (
+                "accepted",
+                "s3",
+                "p2",
+                0,
+                "staging entry is not in accepted status",
+            ),
+        ] {
+            db.with_conn(|conn| {
+                conn.execute("DELETE FROM prose_staging WHERE id = 'ps1'", [])?;
+                conn.execute(
+                    "INSERT INTO prose_staging
+                        (id, project_id, scene_id, proposed_content, base_version, status,
+                         source_surface, source_session_id, created_at, updated_at)
+                     VALUES ('ps1', ?1, ?2, '{}', 0, ?3, 'mcp', 'proposer', 'then', 'then')",
+                    params![stage_project, stage_scene, status],
+                )?;
+                Ok(())
+            })
+            .expect("seed proposal");
+            let error = revert_prose_stage_with_scene_body(&db, revert_payload(version))
+                .expect_err("reject stale or unrelated proposal");
+            assert!(error.to_string().starts_with(expected), "{error}");
+            assert_eq!(apply_state(&db), untouched(status));
+            assert_eq!(revert_rows(&db), (vec![], vec![]));
+        }
+    }
+
+    #[test]
+    fn prose_revert_rolls_back_even_if_the_last_write_fails() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "accepted");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_revert BEFORE INSERT ON change_events
+                 WHEN NEW.op_type = 'prose.revert'
+                 BEGIN SELECT RAISE(ABORT, 'injected revert failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("inject failure");
+        let error = revert_prose_stage_with_scene_body(&db, revert_payload(0))
+            .expect_err("revert event fails");
+        assert!(error.to_string().contains("injected revert failure"));
+        assert_eq!(apply_state(&db), untouched("accepted"));
+        assert_eq!(revert_rows(&db), (vec![], vec![]));
+    }
+
+    #[test]
+    fn prose_revert_requires_human_origin_and_a_base_version() {
+        let db = test_db();
+        seed_stage(&db, "ps1", "s1", "accepted");
+        let mut unversioned = revert_payload(0);
+        unversioned.body.base_version = None;
+        assert!(revert_prose_stage_with_scene_body(&db, unversioned).is_err());
+        assert!(revert_prose_stage_with_scene_body(&db, apply_payload("ps1", 0)).is_err());
+        assert_eq!(apply_state(&db), untouched("accepted"));
+        assert_eq!(revert_rows(&db), (vec![], vec![]));
     }
 
     #[test]

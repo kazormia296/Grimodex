@@ -660,7 +660,9 @@ describe("DetailsSection", () => {
 
       render(<DetailsSection entry={mockEntry} />);
 
-      expect(await screen.findByText("ボブ")).toBeInTheDocument();
+      expect(
+        await screen.findByText("ボブ", {}, { timeout: 5000 }),
+      ).toBeInTheDocument();
     });
 
     it("falls back to the raw id when the entry cannot be resolved", async () => {

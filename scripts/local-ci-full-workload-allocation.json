@@ -41,11 +41,11 @@
     },
     {
       "path": "package.json",
-      "sha256": "9fb0b71cd1541c91f8a5a9e2ebd7b093280095a39444ad105bdf80e1f5f38b68"
+      "sha256": "51c221647dfea0e26800b4b804a667fb93abb8b9bdcaca0103c4a00959d41dfb"
     },
     {
       "path": "pnpm-lock.yaml",
-      "sha256": "5a8f924900186bf028179e75ae18c03f92c00c88b31cb32fc01304e5d75cc202"
+      "sha256": "f1a74ce401719975a79b64b7d0eda5148ca2ce71b00471d2855b41ad6cc43926"
     },
     {
       "path": "src-tauri/Cargo.toml",

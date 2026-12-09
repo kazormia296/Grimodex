@@ -73,3 +73,14 @@ export async function applyProseStageWithSceneBody(
     }),
   );
 }
+
+export async function revertProseStageWithSceneBody(
+  stagingId: string,
+  body: SaveSceneBodyBundlePayload & { origin: "human"; baseVersion: number },
+): Promise<SaveSceneBodyBundleResult> {
+  return normalizeBundleResult(
+    await invoke<NativeSceneBodyBundleResult>("agent_revert_prose_stage", {
+      payload: { stagingId, body },
+    }),
+  );
+}

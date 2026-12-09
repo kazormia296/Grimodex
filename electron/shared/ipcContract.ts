@@ -921,6 +921,7 @@ export interface NapiBackendLike {
   revisionSceneRestore?(payload: unknown): Promise<string>;
   saveSceneBodyBundle?(payload: unknown): Promise<string>;
   agentApplyProseStage?(payload: unknown): Promise<string>;
+  agentRevertProseStage?(payload: unknown): Promise<string>;
   runtimePerformanceSeed?(
     ownerToken: string,
     payload: unknown,
@@ -4931,12 +4932,14 @@ function requireTimelapseDocStepCoverage(
     | "snippet_update"
     | "save_scene_body_bundle"
     | "agent_apply_prose_stage"
+    | "agent_revert_prose_stage"
     | "tree_node_patch",
 ): void {
   if (!Object.hasOwn(payload, "timelapseDocStepCoverage")) return;
   const isSceneBodyBundle =
     command === "save_scene_body_bundle" ||
-    command === "agent_apply_prose_stage";
+    command === "agent_apply_prose_stage" ||
+    command === "agent_revert_prose_stage";
   const contentPayload =
     command === "tree_node_patch"
       ? requireRecord(payload, "patch", command)
@@ -6861,7 +6864,10 @@ function requireNullableSceneBundleString(
 
 function requireSceneBodyBundlePayload(
   payload: CommandArgs,
-  command: "save_scene_body_bundle" | "agent_apply_prose_stage",
+  command:
+    | "save_scene_body_bundle"
+    | "agent_apply_prose_stage"
+    | "agent_revert_prose_stage",
 ): CommandArgs {
   for (const key of [
     "sceneId",
@@ -7016,8 +7022,10 @@ function requireSceneBodyBundlePayload(
   return payload;
 }
 
-function requireApplyProseStagePayload(args: CommandArgs): CommandArgs {
-  const command = "agent_apply_prose_stage";
+function requireProseStageBodyPayload(
+  args: CommandArgs,
+  command: "agent_apply_prose_stage" | "agent_revert_prose_stage",
+): CommandArgs {
   const payload = requireRecord(args, "payload", command);
   if (
     requireNonEmptyString(payload, "stagingId", command).trim().length === 0
@@ -7032,6 +7040,45 @@ function requireApplyProseStagePayload(args: CommandArgs): CommandArgs {
   );
   requirePresent(body, "baseVersion", command);
   // 出どころは上の共通の検査が human／ai-apply に限る（作者の反映は human）。
+  if (command === "agent_revert_prose_stage") {
+    requireExactKeys(args, ["payload"], command);
+    requireExactKeys(payload, ["stagingId", "body"], command);
+    requireExactKeys(
+      body,
+      [
+        "sceneId",
+        "projectId",
+        "requestId",
+        "sessionId",
+        "eventUid",
+        "origin",
+        "timelapseSteps",
+        "timelapseDocStepCoverage",
+        "includeSidecars",
+        "baseVersion",
+        "updatedAt",
+        "contentJson",
+        "charCount",
+        "placedBeatPreview",
+        "unplacedBeatsDoc",
+        "unplacedBeatPreview",
+        "authorshipSpans",
+        "foreshadowSetups",
+        "foreshadowPayoffs",
+        "foreshadowBaseVersions",
+        "annotationAnchors",
+        "beatMentions",
+        "beatPovOverrides",
+        "docContentSize",
+      ],
+      command,
+    );
+    if (body.origin !== "human") {
+      throw new Error(
+        `invalid args \`origin\` for command \`${command}\`: expected human`,
+      );
+    }
+  }
   return payload;
 }
 
@@ -12645,7 +12692,17 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
           b,
           b.agentApplyProseStage,
           "agentApplyProseStage",
-        )(requireApplyProseStagePayload(a)),
+        )(requireProseStageBodyPayload(a, "agent_apply_prose_stage")),
+      ),
+  },
+  agent_revert_prose_stage: {
+    run: async (b, a) =>
+      parseWire(
+        await requireNapiMethod(
+          b,
+          b.agentRevertProseStage,
+          "agentRevertProseStage",
+        )(requireProseStageBodyPayload(a, "agent_revert_prose_stage")),
       ),
   },
   agent_discard_prose_stage: {
