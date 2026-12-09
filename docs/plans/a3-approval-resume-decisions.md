@@ -489,15 +489,15 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
 - 事実：
   - 満了した回の assistant 行は部分保存（metadata に `stop_reason: "approval_timeout"`。再開した回は `resuming`）。Rust の `read_turn_persistence` は、この 2 つを `assistant_partial` として完全保存から分けている（第 7 節の決定。Rust・napi の変更は要らない）。
   - 台帳のある回の候補の読み（`agentRunResumeBatchCandidate.ts`）は、`assistantMessageComplete || assistantPartial` で `assistant_persisted` として止める。第 7 節の R4（`batch_resume` は部分保存を許す）が、ここだけ未実装。claim の前後の読みは同じ関数を通る。
-  - 満了の Interaction は `expired`、実行は `pending`。突き合わせの関数は `fixed_expired`（実行していない旨の固定の結果）を返す（第 5 節）。
+  - 満了（30 分）では、Run を `approval_timeout` で中断するだけで、**Interaction は `pending` のまま保持される**（`agentApprovalExchange.ts` の `completeWait` → `interruptForApprovalTimeout`。`agentRunRecorderPort.ts` の注記「pending を保持する」）。`expired` を書く呼び手は main に無い（突き合わせの関数の `fixed_expired` の行は、その経路ができた時のため）。つまり満了した回は、承認待ちの回（DR-A3R-25）と同じ形で、再開の入口が部分保存の行で止まっているだけである。
 - 決定：
   1. 候補の停止条件から `assistantPartial` を外す（`assistantMessageComplete` は残す）。`before_response`（`agentRunResume.ts`）は変えない。
   2. 作者の Stop（`cancelled`。完全保存扱い）と権限の変更で止まった回は、今のまま止める。
   3. `resuming` の部分保存（満了から再開した回が再び中断した行）も `batch_resume` を許す（V8「何度でも」）。
-  4. 満了の承認はカードを出し直さず、固定の結果で続ける（利用者が放置した承認を、再開で突然カードとして出し直さない）。
-- 信頼境界：新しい送信先・保存の欄・認可の変更は無い。部分保存の行を完全保存として扱うことも、満了の承認を再利用することも無い。
+  4. 満了した回はカードを**出し直す**（第 6 節・V4：出し直したカードは新しい 30 分。再び満了すれば同じ形でもう一度中断する）。固定の結果にはしない。利用者が「続ける」を押した時にだけカードが出る。
+- 信頼境界：新しい送信先・保存の欄・認可の変更は無い。部分保存の行を完全保存として扱うことは無い。承認は再利用せず、出し直したカードへの利用者の回答だけが書込みの許可になる（DR-A3R-25 と同じ）。
 - 持ち主と寿命：読みの条件を 1 つ外すだけ。書込み・timer・子 process・外部通信は増えない。
-- 試験：満了の回の往復、部分保存の 5 通り（満了の印・`resuming`・印なし・JSON でない・assistant 行なし）、完全保存・Stop の回が止まること（実 Native）。
+- 試験：満了の回の往復（部分保存の行＋承認 pending の中断 → 一覧が `batch_resume` → claim → ACK で段 8 がカードを開く → 回答して 1 回だけ書ける）、部分保存の 5 通り（満了の印・`resuming`・印なし・JSON でない・assistant 行なし）、完全保存・Stop の回が止まること（実 Native）。
 - 未確認：画面側（`chatAgentResumeStoreActions.ts`）が満了の行の再開を受け付けるか。受け付けなければ別の段にする（この DR の範囲外）。
 
 ### DR-A3R-27 却下・superseded で failed の行の固定の結果と、再開の ACK での superseded の無効化（2026-12-09、コードの編集の前。DR-A3R-25 の決定 2 の「別の段」、実装は pi）
