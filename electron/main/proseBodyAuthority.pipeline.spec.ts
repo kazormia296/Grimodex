@@ -486,4 +486,109 @@ describe("prose body renderer authority through the real Native addon", () => {
       expect(await readWrites()).toEqual(writes);
     },
   );
+
+  it("reverts the scene body and proposal together without accepting renderer authority", async () => {
+    const rig = await startMain();
+    const { seeded, scene, readRows } = rig;
+    const { base, grant } = await prepareProposal(
+      rig,
+      "atomic-revert-execution",
+    );
+    const { stagingId } = ok<{ stagingId: string }>(
+      await rig.route("agent_propose_scene_body", {
+        payload: { ...base, agentAuthorityCapability: grant.capability },
+      }),
+    );
+    const readSceneAndStage = () =>
+      readRows<{ content: string; version: number; status: string }>(
+        `SELECT n.content, n.version, p.status
+           FROM tree_nodes n JOIN prose_staging p ON p.scene_id = n.id
+          WHERE n.project_id = ? AND n.id = ? AND p.id = ?`,
+        [seeded.projectId, scene.id, stagingId],
+      );
+    const [before] = await readSceneAndStage();
+    const text = base.proposedContent;
+    const contentJson = JSON.stringify({
+      type: "doc",
+      content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+    });
+    expect(before.content).not.toBe(contentJson);
+    const body = {
+      projectId: seeded.projectId,
+      sceneId: scene.id,
+      requestId: "atomic-apply-before-revert-request",
+      eventUid: "atomic-apply-before-revert-event",
+      sessionId: base.sessionId,
+      origin: "human",
+      baseVersion: before.version,
+      updatedAt: new Date().toISOString(),
+      contentJson,
+      charCount: text.length,
+      docContentSize: text.length + 2,
+      unplacedBeatsDoc: "[]",
+      placedBeatPreview: null,
+      unplacedBeatPreview: null,
+      authorshipSpans: [],
+      foreshadowSetups: [],
+      foreshadowPayoffs: [],
+      foreshadowBaseVersions: {},
+      annotationAnchors: [],
+      beatMentions: [],
+      beatPovOverrides: [],
+      includeSidecars: false,
+    };
+    const { contentVersion } = ok<{ contentVersion: number }>(
+      await rig.route("agent_apply_prose_stage", {
+        payload: { stagingId, body },
+      }),
+    );
+    const applied = [
+      { content: contentJson, version: contentVersion, status: "accepted" },
+    ];
+    expect(await readSceneAndStage()).toEqual(applied);
+
+    const command = "agent_revert_prose_stage";
+    const revertBody = {
+      ...body,
+      requestId: "atomic-revert-request",
+      eventUid: "atomic-revert-event",
+      baseVersion: contentVersion,
+      contentJson: before.content,
+    };
+    expect(
+      fail(
+        await rig.route(command, {
+          payload: {
+            stagingId,
+            body: { ...revertBody, authoritySessionId: "renderer" },
+          },
+        }),
+      ),
+    ).toContain("authoritySessionId");
+    expect(await readSceneAndStage()).toEqual(applied);
+
+    const reverted = ok<{ contentVersion: number }>(
+      await rig.route(command, { payload: { stagingId, body: revertBody } }),
+    );
+    expect(reverted.contentVersion).toBe(contentVersion + 1);
+    expect(await readSceneAndStage()).toEqual([
+      {
+        content: before.content,
+        version: reverted.contentVersion,
+        status: "proposed",
+      },
+    ]);
+    expect(
+      await readRows(
+        "SELECT value FROM project_settings WHERE project_id = ? AND key = ?",
+        [seeded.projectId, `editor.deferredProse.${stagingId}`],
+      ),
+    ).toEqual([{ value: "1" }]);
+    expect(
+      await readRows(
+        "SELECT op_type FROM change_events WHERE project_id = ? AND entity_id = ? AND op_type IN ('prose.accept', 'prose.revert') ORDER BY sequence",
+        [seeded.projectId, stagingId],
+      ),
+    ).toEqual([{ op_type: "prose.accept" }, { op_type: "prose.revert" }]);
+  });
 });
