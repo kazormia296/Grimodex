@@ -4377,6 +4377,10 @@
   "inlineAi": {
     "accept": "Accept",
     "reject": "Reject",
+    "defer": "Later",
+    "deferTitle": "Keep this proposal and close the diff (it shows again when you reopen the scene)",
+    "deferDone": "Proposal kept. It shows again when you reopen the scene",
+    "deferFailed": "Couldn't save “Later”. The diff is unchanged",
     "generateFailed": "Generation failed",
     "entryBodyHidden": "The body of an entry whose base visibility is set to \"Exclude from AI\" (hidden) can't be sent to AI. To have AI revise it, temporarily turn off \"Exclude from AI\" in the entry settings.",
     "entryVisibilityUnavailable": "The entry body can't be sent because its AI exposure setting couldn't be verified. The entry list may still be loading. Wait a moment or reopen the project.",

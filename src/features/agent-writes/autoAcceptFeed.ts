@@ -1,6 +1,7 @@
 import { setProseProposalHandler } from "@/features/concurrency/externalWriteFeed";
 import { loadAllProposedProse } from "@/features/agent-writes/prose";
 import { autoApplyProseProposal } from "@/features/agent-writes/autoApplyProse";
+import { isProseDeferred } from "./proseDeferral";
 import {
   isAutoAcceptEnabled,
   isHeadlessAppliable,
@@ -31,24 +32,41 @@ import {
 const inFlight = new Set<string>();
 
 /**
- * Apply one proposal. Returns true if the proposal was consumed (applied,
- * finalized by someone else, or already in flight) so the caller skips the
- * human-review enqueue; false if it should fall back to manual review
+ * Apply one proposal. Returns true if the caller should skip the human-review
+ * enqueue (applied, deferred, finalized elsewhere, or already in flight);
+ * false if it should fall back to manual review
  * (unsupported mode, file-backed, error). A row that was not applied stays
  * `proposed` and is marked so that opening its scene shows the diff.
  */
 async function applyOne(
   proposal: PendingProseProposal,
-  isAuthoritative: () => boolean = () => true,
+  projectId: string,
+  isAuthoritative: () => boolean,
+  checkAutoAccept = false,
 ): Promise<boolean> {
-  if (!isHeadlessAppliable(proposal)) return false;
   if (!isAuthoritative()) return false;
+  try {
+    if (await isProseDeferred(projectId, proposal.stagingId)) return true;
+  } catch (e) {
+    // 印を確認できない行は適用も表示もせず、場面を開き直した時に再確認する。
+    debugLog.warn("autoAcceptProse", "deferral lookup failed", errorDetail(e));
+    return true;
+  }
+  if (!isAuthoritative()) return false;
+  if (checkAutoAccept && !(await isAutoAcceptEnabled(projectId))) return false;
+  if (!isAuthoritative() || !isHeadlessAppliable(proposal)) return false;
   if (inFlight.has(proposal.stagingId)) return true;
   inFlight.add(proposal.stagingId);
   setAutoApplyUnapplied(proposal.stagingId, false);
   try {
     const outcome = await autoApplyProseProposal(proposal, isAuthoritative);
-    if (outcome.applied || outcome.reason === "already-finalized") return true;
+    if (
+      outcome.applied ||
+      outcome.reason === "already-finalized" ||
+      outcome.reason === "deferred"
+    ) {
+      return true;
+    }
     if (outcome.reason !== "authority-changed") {
       setAutoApplyUnapplied(proposal.stagingId, true);
     }
@@ -72,13 +90,8 @@ let registered = false;
 export function setupAutoAcceptProseConsumer(): void {
   if (registered) return;
   registered = true;
-  setProseProposalHandler(
-    async (proposal, projectId, isAuthoritative = () => true) => {
-      if (!isAuthoritative()) return false;
-      if (!(await isAutoAcceptEnabled(projectId))) return false;
-      if (!isAuthoritative()) return false;
-      return applyOne(proposal, isAuthoritative);
-    },
+  setProseProposalHandler((proposal, projectId, isAuthoritative = () => true) =>
+    applyOne(proposal, projectId, isAuthoritative, true),
   );
 }
 
@@ -98,11 +111,11 @@ export async function drainProposedProse(
     return;
   }
   if (proposals.length === 0) return;
-  let applied = 0;
+  let consumed = 0;
   for (const proposal of proposals) {
     if (!isAuthoritative()) return;
-    if (await applyOne(proposal, isAuthoritative)) {
-      applied += 1;
+    if (await applyOne(proposal, projectId, isAuthoritative)) {
+      consumed += 1;
     } else {
       if (!isAuthoritative()) return;
       // live poller (externalWriteFeed) と同じ not-applied フォールバック:
@@ -121,7 +134,7 @@ export async function drainProposedProse(
   }
   debugLog.info(
     "autoAcceptProse",
-    `backlog drained: ${applied}/${proposals.length} applied`,
+    `backlog drained: ${consumed}/${proposals.length} consumed`,
   );
 }
 
