@@ -22,6 +22,7 @@ export async function upsertSceneBodyMentions(
   sceneId: string,
   docJsonStr: string,
   allEntries: CodexMatchTarget[],
+  assertCanWrite?: () => void,
 ): Promise<void> {
   if (allEntries.length === 0) return;
 
@@ -53,6 +54,7 @@ export async function upsertSceneBodyMentions(
   ];
 
   if (rows.length > 0) {
+    assertCanWrite?.();
     markStart("bodyMention.dbInsert");
     await db
       .insert(sceneCodexMentions)
@@ -77,6 +79,7 @@ export async function upsertSceneBodyMentions(
       ids.length === 0
         ? baseCondition
         : and(baseCondition, notInArray(sceneCodexMentions.codexEntryId, ids));
+    assertCanWrite?.();
     await db.delete(sceneCodexMentions).where(condition);
   };
 

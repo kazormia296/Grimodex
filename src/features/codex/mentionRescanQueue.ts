@@ -7,6 +7,19 @@ import { listCodexMatchTargets } from "./codexMatchTargets";
 import type { CodexMatchTarget } from "./codexMatcher";
 import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import {
+  canScheduleQuiescenceMutation,
+  waitForQuiescenceMutationAdmission,
+} from "@/application/lifecycle/quiescenceLease";
+import {
+  createQuiescenceProviderId,
+  registerQuiescenceProvider,
+} from "@/lib/quiescenceProviders";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+  type WorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import {
   isBodyMentionIndexReady,
   recordBodyMentionScans,
   type BodyMentionSceneRevision,
@@ -30,47 +43,196 @@ export const useRescanStore = create<RescanState>()(() => ({
 
 // ---------------------------------------------------------------------------
 // Internal serial queue — prevents concurrent runs
+//
+// 持ち主（始めた時の作業場と作品）と終わる条件:
+// - 静止の枠がある間は次の場面へ進まない。解けた後も持ち主が同じなら続ける。
+// - 持ち主が変わったら、そこで終える。印の無い場面は次の補いで走査する。
+// - 静止の手順は、実行中の 1 件だけを待つ（走査の全体は待たない）。
 // ---------------------------------------------------------------------------
 
-let runningPromise: Promise<void> | null = null;
+interface RescanOwner {
+  workspace: WorkspaceIdentity | null;
+  projectId: string;
+  signal: AbortSignal;
+}
 
-async function runRescan(
-  projectId: string,
-  allEntries: CodexMatchTarget[],
-  scenes: Array<{
-    id: string;
-    content: string;
-    version: number;
-    updatedAt: string;
-  }>,
-): Promise<void> {
+let running: {
+  owner: RescanOwner;
+  controller: AbortController;
+  promise: Promise<void>;
+} | null = null;
+let activeStep: Promise<void> | null = null;
+const SCAN_BATCH_SIZE = 20;
+
+function isSameWorkspace(workspace: WorkspaceIdentity | null): boolean {
+  return workspace === null
+    ? getCurrentWorkspaceIdentity() === null
+    : isCurrentWorkspaceIdentity(workspace);
+}
+
+function stillOwnsRescan(owner: RescanOwner): boolean {
+  return (
+    !owner.signal.aborted &&
+    owner.projectId === getCurrentProjectId() &&
+    isSameWorkspace(owner.workspace)
+  );
+}
+
+async function withRescanAdmission<T>(
+  owner: RescanOwner,
+  work: () => PromiseLike<T>,
+): Promise<T | undefined> {
+  while (await waitForQuiescenceMutationAdmission(owner.signal)) {
+    if (!stillOwnsRescan(owner)) return;
+    // 待ちが解けた直後に別の静止が始まる場合も、開始直前に確認する。
+    if (canScheduleQuiescenceMutation()) return work();
+  }
+}
+
+function runRescanStep(work: () => Promise<void>): Promise<void> {
+  activeStep = work()
+    .catch(() => {
+      // 照合や印の書き込みに失敗した場面は、次の補いに任せる。
+    })
+    .finally(() => {
+      activeStep = null;
+    });
+  return activeStep;
+}
+
+registerQuiescenceProvider({
+  id: createQuiescenceProviderId("scene-mention-rescan"),
+  stage: "scene-writes",
+  async flush() {
+    await activeStep;
+  },
+});
+
+async function loadRescanScenes(owner: RescanOwner, forEntryId: string | null) {
+  const sceneScope = and(
+    eq(treeNodes.nodeType, "scene"),
+    eq(treeNodes.projectId, owner.projectId),
+  );
+  let targetIds: string[] | undefined;
+  if (forEntryId !== null) {
+    // Scenes that currently mention this entry (source='body').
+    const mentioned = await withRescanAdmission(owner, () =>
+      db
+        .select({ sceneId: sceneCodexMentions.sceneId })
+        .from(sceneCodexMentions)
+        .where(
+          and(
+            eq(sceneCodexMentions.codexEntryId, forEntryId),
+            eq(sceneCodexMentions.source, "body"),
+          ),
+        ),
+    );
+    if (!mentioned) return;
+    // Entry currently matches nothing: a name/alias change may newly match
+    // anywhere, and this also covers rename re-establishment (the prior
+    // rescan stripped every row before the new name existed in prose).
+    // Scan every scene.
+    if (mentioned.length > 0) {
+      // Rescan scenes that currently mention this entry (their rows may need
+      // pruning) OR have no body row yet (never scanned → may hold new
+      // matches). Resolve the target scene ids first, then load content for
+      // only those scenes via inArray instead of pulling every scene's body.
+      const indexed = await withRescanAdmission(owner, () =>
+        db
+          .select({ sceneId: sceneCodexMentions.sceneId })
+          .from(sceneCodexMentions)
+          .where(eq(sceneCodexMentions.source, "body")),
+      );
+      if (!indexed) return;
+      const sceneRows = await withRescanAdmission(owner, () =>
+        db.select({ id: treeNodes.id }).from(treeNodes).where(sceneScope),
+      );
+      if (!sceneRows) return;
+      const mentionedIds = new Set(mentioned.map((row) => row.sceneId));
+      const indexedIds = new Set(indexed.map((row) => row.sceneId));
+      targetIds = sceneRows
+        .map((row) => row.id)
+        .filter((id) => mentionedIds.has(id) || !indexedIds.has(id));
+      if (targetIds.length === 0) return [];
+    }
+  }
+  const targetScope = targetIds
+    ? and(sceneScope, inArray(treeNodes.id, targetIds))
+    : sceneScope;
+  return withRescanAdmission(owner, () =>
+    db
+      .select({
+        id: treeNodes.id,
+        content: treeNodes.content,
+        version: treeNodes.version,
+        updatedAt: treeNodes.updatedAt,
+      })
+      .from(treeNodes)
+      .where(targetScope),
+  );
+}
+
+async function runRescan(owner: RescanOwner, forEntryId: string | null) {
+  // For a partial rescan we still pass all entries to the matcher (changing
+  // one entry's pattern can affect other entries' matches via Aho-Corasick).
+  // We limit the *scene* set for performance only when a single entry changed.
+  const entries = await withRescanAdmission(owner, () =>
+    listCodexMatchTargets(owner.projectId),
+  );
+  if (!entries) return;
+  const allEntries: CodexMatchTarget[] = entries.map((entry) => ({
+    id: entry.id,
+    name: entry.name,
+    type: entry.type,
+    aliases: entry.aliases ?? undefined,
+    excludedAliases: entry.excludedAliases ?? undefined,
+  }));
+  const scenes = await loadRescanScenes(owner, forEntryId);
+  if (!scenes || !stillOwnsRescan(owner)) return;
   useRescanStore.setState({
     isRunning: true,
     progress: 0,
     total: scenes.length,
   });
 
+  // 印は、照合と行の書き込みが済んだ場面だけ。状態の JSON を 1 件ごとに
+  // 書き直さないよう束ねる。
   const successfulScans: BodyMentionSceneRevision[] = [];
-  try {
-    for (let i = 0; i < scenes.length; i++) {
-      const { id, content } = scenes[i];
-      try {
-        await upsertSceneBodyMentions(id, content, allEntries);
+  const writeScans = async () => {
+    if (successfulScans.length === 0) return;
+    const batch = successfulScans.splice(0);
+    await withRescanAdmission(owner, () =>
+      runRescanStep(() =>
+        recordBodyMentionScans(owner.projectId, allEntries, batch),
+      ),
+    );
+  };
+
+  for (const [index, scene] of scenes.entries()) {
+    const admitted = await withRescanAdmission(owner, async () => {
+      await runRescanStep(async () => {
+        await upsertSceneBodyMentions(
+          scene.id,
+          scene.content,
+          allEntries,
+          () => {
+            if (!stillOwnsRescan(owner))
+              throw new Error("走査の持ち主が変わりました");
+          },
+        );
         successfulScans.push({
-          sceneId: id,
-          version: scenes[i].version,
-          updatedAt: scenes[i].updatedAt,
+          sceneId: scene.id,
+          version: scene.version,
+          updatedAt: scene.updatedAt,
         });
-      } catch {
-        // Non-fatal: skip this scene, log nothing to avoid noise
-      }
-      useRescanStore.setState({ progress: i + 1 });
-    }
-    await recordBodyMentionScans(projectId, allEntries, successfulScans);
-  } finally {
-    runningPromise = null;
-    useRescanStore.setState({ isRunning: false, progress: 0, total: 0 });
+      });
+      return true;
+    });
+    if (!admitted || !stillOwnsRescan(owner)) break;
+    useRescanStore.setState({ progress: index + 1 });
+    if (successfulScans.length === SCAN_BATCH_SIZE) await writeScans();
   }
+  await writeScans();
 }
 
 /**
@@ -81,125 +243,40 @@ async function runRescan(
  * - If forEntryId is null, all scenes are rescanned (used by "Rebuild" button
  *   and startup backfill).
  *
- * Concurrent calls are coalesced: a new call while a run is in progress is a
- * no-op (the current run already covers the needed work).
+ * Concurrent calls with the same owner (workspace and project) are coalesced.
+ * A call with a different owner stops the current run and starts after it. The
+ * promise resolves also when the run is stopped.
  */
 export function enqueueRescan(
   forEntryId: string | null = null,
   projectId: string = getCurrentProjectId(),
 ): Promise<void> {
-  if (runningPromise !== null) return runningPromise;
+  const previous = running;
+  if (
+    previous?.owner.projectId === projectId &&
+    isSameWorkspace(previous.owner.workspace)
+  ) {
+    return previous.promise;
+  }
 
-  const scheduled = (async () => {
-    const allEntries = await listCodexMatchTargets(projectId);
-    const matchTargets: CodexMatchTarget[] = allEntries.map((e) => ({
-      id: e.id,
-      name: e.name,
-      type: e.type,
-      aliases: e.aliases ?? undefined,
-      excludedAliases: e.excludedAliases ?? undefined,
-    }));
-
-    // For a partial rescan we still pass all entries to the matcher (changing
-    // one entry's pattern can affect other entries' matches via Aho-Corasick).
-    // We limit the *scene* set for performance only when a single entry changed.
-    let scenes: Array<{
-      id: string;
-      content: string;
-      version: number;
-      updatedAt: string;
-    }>;
-    if (forEntryId !== null) {
-      // Scenes that currently mention this entry (source='body').
-      const mentioned = await db
-        .select({ sceneId: sceneCodexMentions.sceneId })
-        .from(sceneCodexMentions)
-        .where(
-          and(
-            eq(sceneCodexMentions.codexEntryId, forEntryId),
-            eq(sceneCodexMentions.source, "body"),
-          ),
-        );
-      const mentionedIds = new Set(mentioned.map((r) => r.sceneId));
-
-      if (mentionedIds.size === 0) {
-        // Entry currently matches nothing: a name/alias change may newly match
-        // anywhere, and this also covers rename re-establishment (the prior
-        // rescan stripped every row before the new name existed in prose).
-        // Scan every scene.
-        scenes = await db
-          .select({
-            id: treeNodes.id,
-            content: treeNodes.content,
-            version: treeNodes.version,
-            updatedAt: treeNodes.updatedAt,
-          })
-          .from(treeNodes)
-          .where(
-            and(
-              eq(treeNodes.nodeType, "scene"),
-              eq(treeNodes.projectId, projectId),
-            ),
-          );
-      } else {
-        // Rescan scenes that currently mention this entry (their rows may need
-        // pruning) OR have no body row yet (never scanned → may hold new
-        // matches). Resolve the target scene ids first, then load content for
-        // only those scenes via inArray instead of pulling every scene's body.
-        const indexed = await db
-          .select({ sceneId: sceneCodexMentions.sceneId })
-          .from(sceneCodexMentions)
-          .where(eq(sceneCodexMentions.source, "body"));
-        const indexedIds = new Set(indexed.map((r) => r.sceneId));
-        const sceneRows = await db
-          .select({ id: treeNodes.id })
-          .from(treeNodes)
-          .where(
-            and(
-              eq(treeNodes.nodeType, "scene"),
-              eq(treeNodes.projectId, projectId),
-            ),
-          );
-        const targetIds = sceneRows
-          .map((r) => r.id)
-          .filter((id) => mentionedIds.has(id) || !indexedIds.has(id));
-        scenes =
-          targetIds.length === 0
-            ? []
-            : await db
-                .select({
-                  id: treeNodes.id,
-                  content: treeNodes.content,
-                  version: treeNodes.version,
-                  updatedAt: treeNodes.updatedAt,
-                })
-                .from(treeNodes)
-                .where(inArray(treeNodes.id, targetIds));
+  previous?.controller.abort();
+  const controller = new AbortController();
+  const owner: RescanOwner = {
+    workspace: getCurrentWorkspaceIdentity(),
+    projectId,
+    signal: controller.signal,
+  };
+  const promise = Promise.resolve(previous?.promise)
+    .then(() => runRescan(owner, forEntryId))
+    .catch(() => {})
+    .finally(() => {
+      if (running?.promise === promise) {
+        running = null;
+        useRescanStore.setState({ isRunning: false, progress: 0, total: 0 });
       }
-    } else {
-      scenes = await db
-        .select({
-          id: treeNodes.id,
-          content: treeNodes.content,
-          version: treeNodes.version,
-          updatedAt: treeNodes.updatedAt,
-        })
-        .from(treeNodes)
-        .where(
-          and(
-            eq(treeNodes.nodeType, "scene"),
-            eq(treeNodes.projectId, projectId),
-          ),
-        );
-    }
-
-    await runRescan(projectId, matchTargets, scenes);
-  })().catch(() => {
-    runningPromise = null;
-    useRescanStore.setState({ isRunning: false, progress: 0, total: 0 });
-  });
-  runningPromise = scheduled;
-  return scheduled;
+    });
+  running = { owner, controller, promise };
+  return promise;
 }
 
 /**
