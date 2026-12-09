@@ -67,7 +67,10 @@ export function createAgentApprovalChangedHandler({
   send,
 }: {
   runs: Pick<AgentApprovalRuns, "closedState">;
-  waits: Pick<ReturnType<typeof createAgentApprovalWaits>, "drop" | "sweep">;
+  waits: Pick<
+    ReturnType<typeof createAgentApprovalWaits>,
+    "get" | "drop" | "sweep"
+  >;
   send: (webContentsId: number, channel: string, payload: unknown) => boolean;
 }): (change: AgentApprovalRunsChange) => void {
   return (change) => {
@@ -81,7 +84,11 @@ export function createAgentApprovalChangedHandler({
       // 窓が失われても待ちの掃除は続ける。
     }
     try {
-      if (runs.closedState(change) !== undefined) {
+      if (
+        runs.closedState(change) !== undefined &&
+        // 同じ ID を別の窓が開き直すので、通知を受けた窓の登録だけを外す。
+        waits.get(change.interactionId)?.senderId === change.senderId
+      ) {
         waits.drop(change.interactionId);
       }
     } catch {

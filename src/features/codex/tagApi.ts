@@ -85,6 +85,22 @@ export async function updateCodexTag(
   return rows[0];
 }
 
+/** どれかの項目か断片に付いているか。定義を消すと、紐づけも連鎖して消える。 */
+export async function isCodexTagAttached(id: string): Promise<boolean> {
+  const entries = await db
+    .select({ tagId: codexEntryTags.tagId })
+    .from(codexEntryTags)
+    .where(eq(codexEntryTags.tagId, id))
+    .limit(1);
+  if (entries.length > 0) return true;
+  const snippets = await db
+    .select({ tagId: snippetEntryTags.tagId })
+    .from(snippetEntryTags)
+    .where(eq(snippetEntryTags.tagId, id))
+    .limit(1);
+  return snippets.length > 0;
+}
+
 export async function deleteCodexTag(
   id: string,
   options: TagWriteOptions = {},

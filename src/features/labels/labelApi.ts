@@ -1,6 +1,6 @@
 import { db } from "@/db/client";
 import { labels, treeNodeLabels } from "@/db/schema";
-import { asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { recordChangeEvent } from "@/features/timelapse/recorder";
 
 export type Label = typeof labels.$inferSelect;
@@ -98,16 +98,36 @@ export async function listNodeLabelIds(nodeId: string): Promise<string[]> {
   return rows.map((r) => r.labelId);
 }
 
-export async function setNodeLabels(
+export interface NodeLabelChanges {
+  add?: string[];
+  remove?: string[];
+}
+
+/**
+ * 付けた分と外した分だけを書き、書いた後の一覧を返す。一覧を丸ごと入れ直すと、
+ * 別の窓で付けたラベルが消える。
+ */
+export async function changeNodeLabels(
   nodeId: string,
-  labelIds: string[],
-): Promise<void> {
-  await db.delete(treeNodeLabels).where(eq(treeNodeLabels.nodeId, nodeId));
-  if (labelIds.length > 0) {
+  { add = [], remove = [] }: NodeLabelChanges,
+): Promise<string[]> {
+  if (remove.length > 0) {
+    await db
+      .delete(treeNodeLabels)
+      .where(
+        and(
+          eq(treeNodeLabels.nodeId, nodeId),
+          inArray(treeNodeLabels.labelId, remove),
+        ),
+      );
+  }
+  if (add.length > 0) {
     await db
       .insert(treeNodeLabels)
-      .values(labelIds.map((labelId) => ({ nodeId, labelId })));
+      .values(add.map((labelId) => ({ nodeId, labelId })))
+      .onConflictDoNothing();
   }
+  const labelIds = await listNodeLabelIds(nodeId);
   recordChangeEvent({
     domain: "labels",
     opType: "node.labels.set",
@@ -117,6 +137,7 @@ export async function setNodeLabels(
     // scene FK — a bad FK would wedge the flush loop.
     payload: { nodeId, labelIds },
   });
+  return labelIds;
 }
 
 export async function reorderLabels(orderedIds: string[]): Promise<void> {

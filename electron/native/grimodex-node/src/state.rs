@@ -2625,8 +2625,9 @@ pub struct AppState {
     pub events: EventQueue,
     /// Codex 名寄せマッチャ (Tauri の CodexMatcherState 相当 — Phase 3 バッチ1c)。
     /// rebuild 側と match 側が**同一インスタンス**を見ることが正しさの条件
-    /// (別インスタンス化すると「rebuild したのに match が空」になる)。
-    pub codex_matcher: Mutex<Option<grimodex_core::codex_matching::CachedMatcher>>,
+    /// (別インスタンス化すると「rebuild したのに match できない」になる)。
+    /// 項目の組ごとに持ち、match は rebuild が返した鍵で指名する。
+    pub codex_matcher: Mutex<grimodex_core::codex_matching::MatcherCache>,
     /// AI 設定ファイル `<app_data>/ai-settings.json`（Tauri の `AiSettingsPath` 相当）。
     /// キーは含まず、renderer に返して安全（keyring/safeStorage と分離）。
     pub ai_settings_path: PathBuf,
@@ -2875,7 +2876,7 @@ impl AppState {
             ime_request_gate: ImeExportRequestGate::default(),
             // SemanticRuntime と renderer IPC は同じ queue を共有する。
             events,
-            codex_matcher: Mutex::new(None),
+            codex_matcher: Mutex::new(Default::default()),
             ai_settings_path: dir.join("ai-settings.json"),
             mastra_memory_consent: crate::mastra_background_consent::Store::new(&dir),
             profile_egress: ProfileEgressState::new(dir.join("profile-egress.json"))?,

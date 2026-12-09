@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
 import type { AgentApprovalGetResult } from "../shared/agentApprovalWire.js";
-import { createAgentApprovalExchange } from "./agentApprovalExchange.js";
+import {
+  createAgentApprovalExchange,
+  type AgentApprovalReopenRequest,
+} from "./agentApprovalExchange.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 
@@ -37,6 +40,7 @@ it("reads awaiting cards from the exchange only while the owner is live", () => 
   const getAwaiting = vi.fn(() => awaiting);
   vi.mocked(createAgentApprovalExchange).mockReturnValue({
     request: vi.fn(),
+    reopen: vi.fn(),
     resolve: vi.fn(),
     recordExecution: vi.fn(),
     getAwaiting,
@@ -82,3 +86,118 @@ it("reads awaiting cards from the exchange only while the owner is live", () => 
   expect(exchange.getAwaiting(query)).toBeNull();
   expect(getAwaiting).toHaveBeenCalledExactlyOnceWith(query);
 });
+
+it.each([
+  "window destroyed",
+  "window reloaded",
+  "profile restricted",
+  "identity revoked",
+])(
+  "blocks a reopen when the %s and aborts the earlier wait signal",
+  async (reason) => {
+    const signal = new AbortController();
+    const input: AgentApprovalReopenRequest = {
+      senderId: 42,
+      projectId: "project",
+      run: { runId: "run", transact: vi.fn() },
+      signal: signal.signal,
+      ledgerEntry: {
+        name: "create_event",
+        executionId: "execution",
+        toolCallId: "call",
+        chatMessageId: "message",
+        canonicalArgs: {},
+        argsDigest: "digest",
+        model: "model",
+        mainOwnedProvenanceId: "",
+        capabilityState: "not_issued",
+        executionState: "pending",
+      },
+      interaction: {
+        interactionId: "approval",
+        version: 0,
+        executionId: "execution",
+        toolCallId: "call",
+        toolName: "create_event",
+        argsDigest: "digest",
+        targetBasis: null,
+      },
+    };
+    const opened = {
+      kind: "opened",
+      expiresAt: "2026-12-08T00:30:00.000Z",
+      completion: Promise.resolve({ kind: "aborted" } as const),
+    } as const;
+    const reopen = vi.fn<
+      ReturnType<typeof createAgentApprovalExchange>["reopen"]
+    >(async () => opened);
+    vi.mocked(createAgentApprovalExchange).mockReturnValue({
+      request: vi.fn(),
+      reopen,
+      resolve: vi.fn(),
+      recordExecution: vi.fn(),
+      getAwaiting: vi.fn(),
+    });
+    const sender = { id: input.senderId, isDestroyed: vi.fn(() => false) };
+    const senderIsCurrent = vi.fn(() => true);
+    const profile = {
+      restricted: false,
+      activating: false,
+      unavailable: false,
+      isIssuedCallerIdentity: vi.fn(() => true),
+    };
+    const exchange = createMainAgentApprovalExchange(
+      {
+        sender,
+        senderIsCurrent,
+        profile,
+        projectId: input.projectId,
+        identity: {
+          senderId: sender.id,
+          workspaceId: "workspace",
+          profileId: "profile",
+          callerId: "caller",
+          callerEpoch: 1,
+          sessionId: "session",
+        },
+        backend: { dbExecute: vi.fn() },
+      },
+      {
+        port: new FakeAgentRunApprovalPort(),
+        newId: vi.fn(),
+        onPending: vi.fn(),
+        setTimer: vi.fn(),
+      },
+    );
+
+    const reopenForOwner = exchange.reopen;
+    if (!reopenForOwner) throw new Error("reopen is missing");
+    await expect(
+      reopenForOwner({ ...input, projectId: "other" }),
+    ).resolves.toEqual({ kind: "unavailable" });
+    await expect(reopenForOwner({ ...input, senderId: 43 })).resolves.toEqual({
+      kind: "unavailable",
+    });
+    await expect(
+      reopenForOwner({ ...input, signal: AbortSignal.abort() }),
+    ).resolves.toEqual({ kind: "unavailable" });
+    expect(reopen).not.toHaveBeenCalled();
+
+    await expect(reopenForOwner(input)).resolves.toBe(opened);
+    const passed = reopen.mock.calls[0]?.[0];
+    expect(passed).toEqual({ ...input, signal: expect.any(AbortSignal) });
+    expect(passed?.run).toBe(input.run);
+    expect(passed?.signal.aborted).toBe(false);
+    if (reason === "window destroyed") sender.isDestroyed.mockReturnValue(true);
+    if (reason === "window reloaded") senderIsCurrent.mockReturnValue(false);
+    if (reason === "profile restricted") profile.restricted = true;
+    if (reason === "identity revoked")
+      profile.isIssuedCallerIdentity.mockReturnValue(false);
+
+    await expect(reopenForOwner(input)).resolves.toEqual({
+      kind: "unavailable",
+    });
+    expect(reopen).toHaveBeenCalledTimes(1);
+    expect(passed?.signal.aborted).toBe(true);
+  },
+);
