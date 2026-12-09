@@ -998,26 +998,22 @@ export async function pinCodexEntry(
     // Older releases persisted current-input mentions in the same unique row
     // with pinSource=chat_mention. Promote that row atomically when the user
     // explicitly chooses Spotlight instead of silently ignoring the insert.
-    const conflictTarget =
+    const entityColumn =
       type === "snippet"
-        ? [chatSessionPinnedCodex.sessionId, chatSessionPinnedCodex.snippetId]
-        : [
-            chatSessionPinnedCodex.sessionId,
-            chatSessionPinnedCodex.codexEntryId,
-          ];
+        ? chatSessionPinnedCodex.snippetId
+        : chatSessionPinnedCodex.codexEntryId;
     await insert.onConflictDoUpdate({
-      target: conflictTarget,
+      target: [chatSessionPinnedCodex.sessionId, entityColumn],
       // The normalized pin table uses partial UNIQUE indexes so nullable
       // polymorphic columns can coexist. SQLite only matches an UPSERT target
       // when its predicate matches the index predicate exactly.
-      targetWhere:
-        type === "snippet"
-          ? isNotNull(chatSessionPinnedCodex.snippetId)
-          : isNotNull(chatSessionPinnedCodex.codexEntryId),
+      targetWhere: isNotNull(entityColumn),
       set: {
         pinSource: "manual",
         withChildren: withChildren ? 1 : 0,
       },
+      // 手動のピンは書き換えない（「子項目も含める」を外さない）。
+      setWhere: eq(chatSessionPinnedCodex.pinSource, "chat_mention"),
     });
   } else {
     await insert.onConflictDoNothing();
