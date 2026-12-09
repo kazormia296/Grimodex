@@ -65,7 +65,8 @@ export function usePhaseOverrideSave(
       if (savedVersion !== undefined && savedVersion > version)
         return { value, version: savedVersion };
       const phase = await getPhase(phaseId);
-      if (phase?.entryId !== entryId) throw new PhaseVersionConflictError(phaseId);
+      if (phase?.entryId !== entryId)
+        throw new PhaseVersionConflictError(phaseId);
       return { value, version: phase.version };
     },
     isConflict: (error) => error instanceof PhaseVersionConflictError,

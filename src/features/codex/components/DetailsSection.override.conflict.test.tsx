@@ -386,7 +386,10 @@ it("037: 上書きの保存成功後は adapter が DB を読み直さない", a
   await blur();
   expect(savedValue()).toBe(local);
   // phaseApi 内部の呼び出しは spy を通らない。store は保存前に一覧だけ読む。
-  expect({ phase: getPhase.mock.calls.length, overrides: listOverrides.mock.calls.length }).toEqual({
+  expect({
+    phase: getPhase.mock.calls.length,
+    overrides: listOverrides.mock.calls.length,
+  }).toEqual({
     phase: 0,
     overrides: 1,
   });
@@ -396,10 +399,12 @@ it("037: 保存成功直後に外が土台の値へ戻しても送り直さな�
   await mountDetails();
   const store = usePhaseStore.getState();
   const upsert = store.upsertDetailOverride;
-  vi.spyOn(store, "upsertDetailOverride").mockImplementationOnce(async (...args) => {
-    await upsert(...args);
-    externalWrite(original);
-  });
+  vi.spyOn(store, "upsertDetailOverride").mockImplementationOnce(
+    async (...args) => {
+      await upsert(...args);
+      externalWrite(original);
+    },
+  );
   const patch = vi.spyOn(phaseApi, "patchPhaseAggregate");
   typeValue();
   await blur();
@@ -415,8 +420,13 @@ it("037: 保存時の版競合を確認する読み直しが失敗しても元�
   const rowSave = vi.spyOn(detailValueSave, "useDetailRowSave");
   await mountDetails();
   const conflict = new PhaseVersionConflictError(phaseId);
-  vi.spyOn(usePhaseStore.getState(), "upsertDetailOverride").mockRejectedValueOnce(conflict);
-  const getPhase = vi.spyOn(phaseApi, "getPhase").mockRejectedValueOnce(new Error("読み直し失敗"));
+  vi.spyOn(
+    usePhaseStore.getState(),
+    "upsertDetailOverride",
+  ).mockRejectedValueOnce(conflict);
+  const getPhase = vi
+    .spyOn(phaseApi, "getPhase")
+    .mockRejectedValueOnce(new Error("読み直し失敗"));
   const options = rowSave.mock.lastCall![0];
   await expect(options.write(local, 1, original)).rejects.toBe(conflict);
   expect(getPhase).toHaveBeenCalledWith(phaseId);

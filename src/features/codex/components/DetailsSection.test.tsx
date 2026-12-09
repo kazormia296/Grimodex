@@ -226,7 +226,9 @@ describe("DetailsSection", () => {
       for (const definitionId of ["def-1", "def-2", "def-ref"]) {
         discardDetachedDrafts(`codex:${entryId}:detail:${definitionId}`);
         for (const phaseId of ["ph1", "ph2"]) {
-          discardDetachedDrafts(`codex:${entryId}:override:${phaseId}:${definitionId}`);
+          discardDetachedDrafts(
+            `codex:${entryId}:override:${phaseId}:${definitionId}`,
+          );
         }
       }
     }
