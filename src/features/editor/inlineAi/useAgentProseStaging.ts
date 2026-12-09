@@ -1,4 +1,10 @@
-import { useEffect, useCallback, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { toast } from "sonner";
@@ -9,6 +15,10 @@ import {
   agentDiscardProseStage,
   loadLatestProposedProse,
 } from "@/features/agent-writes/prose";
+import {
+  isProseDeferred,
+  markProseDeferred,
+} from "@/features/agent-writes/proseDeferral";
 import {
   isAutoAcceptEnabled,
   isAutoApplyUnapplied,
@@ -118,6 +128,12 @@ export function useAgentProseStaging(
   const [applyingSession, setApplyingSession] = useState<string | null>(null);
   const applying = useRef<string | null>(null);
   const stagedBase = useRef<ReturnType<typeof captureStagedProse>>(null);
+  const deferredInScene = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    return () => {
+      deferredInScene.current = new Set();
+    };
+  }, [sceneId]);
   const uncertain = useInlineAiStore(
     (s) => s.stagedProseUncertain && s.activeEditor === editor,
   );
@@ -173,13 +189,27 @@ export function useAgentProseStaging(
       targetSceneId: string,
       isCancelled?: () => boolean,
     ): Promise<void> => {
-      const proposal = await loadLatestProposedProse(targetSceneId);
-      if (isCancelled?.() || !proposal) return;
+      const deferred = deferredInScene.current;
+      const load = () => loadLatestProposedProse(targetSceneId, [...deferred]);
+      const cancelled = () =>
+        isCancelled?.() || deferred !== deferredInScene.current;
+      const isDeferredHere = (stagingId: string) => {
+        if (!deferred.has(stagingId)) return false;
+        if (useProseStagingStore.getState().pending?.stagingId === stagingId) {
+          clearPending();
+        }
+        return true;
+      };
+      const projectId = getCurrentProjectId();
+      const proposal = await load();
+      if (cancelled() || !proposal || isDeferredHere(proposal.stagingId))
+        return;
       if (useInlineAiStore.getState().status !== "idle") return;
       if (
         isHeadlessAppliable(proposal) &&
         !isAutoApplyUnapplied(proposal.stagingId) &&
-        (await isAutoAcceptEnabled(getCurrentProjectId()))
+        (await isAutoAcceptEnabled(projectId)) &&
+        !(await isProseDeferred(projectId, proposal.stagingId))
       ) {
         let stale: boolean;
         try {
@@ -198,7 +228,7 @@ export function useAgentProseStaging(
         }
         if (!stale) return;
       }
-      if (isCancelled?.()) return;
+      if (cancelled() || isDeferredHere(proposal.stagingId)) return;
       // 幽霊 diff レースの防止: 上の suppression 判定 (IPC await) の間に
       // drain/poller が適用済みにしている可能性がある。enqueue 直前に DB を
       // 再読し、同一 stagingId がまだ最新 proposed 行のときだけ乗せる
@@ -207,8 +237,13 @@ export function useAgentProseStaging(
       // はまだしていないので、次の mount / チェーンが改めて判定して拾う。
       // レース窓はこの再読〜enqueue の同期区間まで縮み、残余は accept 側の
       // not-in-proposed backstop (acceptWithStaging) が拾う。
-      const fresh = await loadLatestProposedProse(targetSceneId);
-      if (isCancelled?.() || !fresh || fresh.stagingId !== proposal.stagingId) {
+      const fresh = await load();
+      if (
+        cancelled() ||
+        !fresh ||
+        isDeferredHere(fresh.stagingId) ||
+        fresh.stagingId !== proposal.stagingId
+      ) {
         return;
       }
       if (
@@ -220,7 +255,7 @@ export function useAgentProseStaging(
       }
       enqueue(fresh);
     },
-    [enqueue],
+    [clearPending, enqueue],
   );
 
   useEffect(() => {
@@ -238,6 +273,10 @@ export function useAgentProseStaging(
 
   useEffect(() => {
     if (!editor || !sceneId || pending?.sceneId !== sceneId || !isRecipient) {
+      return;
+    }
+    if (deferredInScene.current.has(pending.stagingId)) {
+      clearPending();
       return;
     }
     if (!idle || useInlineAiStore.getState().status !== "idle") return;
@@ -465,11 +504,11 @@ export function useAgentProseStaging(
   );
 
   const acceptWithStaging = useCallback(async () => {
+    if (applying.current) return;
     const stagingId = diffApi.getActiveStagingId();
     if (stagingId && stagedProse) {
       const base = stagedBase.current;
       if (
-        applying.current ||
         !base ||
         base.proposal.stagingId !== stagingId ||
         base.sessionId !== useInlineAiStore.getState().sessionId
@@ -537,8 +576,55 @@ export function useAgentProseStaging(
     if (stagingId) surfaceNextInChain();
   }, [diffApi, surfaceNextInChain]);
 
+  const deferWithStaging = useCallback(async () => {
+    const { sessionId, status, stagedProseUncertain, activeEditor } =
+      useInlineAiStore.getState();
+    if (
+      applying.current ||
+      stagedProseUncertain ||
+      status !== "diffShown" ||
+      !sessionId ||
+      activeEditor !== editor
+    )
+      return;
+    const stagingId = diffApi.getActiveStagingId();
+    if (!stagingId) return;
+
+    const deferred = deferredInScene.current;
+    applying.current = sessionId;
+    setApplyingSession(sessionId);
+    const isCurrent = () =>
+      deferred === deferredInScene.current &&
+      useInlineAiStore.getState().sessionId === sessionId;
+    try {
+      try {
+        await markProseDeferred(stagingId);
+      } catch {
+        if (isCurrent()) toast.error(i18next.t("inlineAi.deferFailed"));
+        return;
+      }
+      if (deferred !== deferredInScene.current) return;
+      deferred.add(stagingId);
+      if (!isCurrent()) return;
+      // 閉じた直後は、同じ場面に積まれていた差分も開かない。
+      if (useProseStagingStore.getState().pending?.sceneId === sceneId) {
+        clearPending();
+      }
+      diffApi.rejectOrAbort();
+      toast.success(i18next.t("inlineAi.deferDone"));
+    } finally {
+      applying.current = null;
+      setApplyingSession(null);
+    }
+  }, [clearPending, diffApi, editor, sceneId]);
+
   const isApplyingStagedProse = useInlineAiStore(
     (s) => applyingSession !== null && s.sessionId === applyingSession,
   );
-  return { acceptWithStaging, rejectWithStaging, isApplyingStagedProse };
+  return {
+    acceptWithStaging,
+    rejectWithStaging,
+    deferWithStaging,
+    isApplyingStagedProse,
+  };
 }

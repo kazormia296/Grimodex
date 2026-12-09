@@ -98,8 +98,18 @@ function reconcileEntry({
       return "fixed_unexecuted";
     case "rejected":
     case "superseded":
+      if (
+        executionState === "pending" ||
+        (executionState === "failed" &&
+          savedResult !== "success" &&
+          (capabilityState === "not_issued" ||
+            capabilityState === "awaiting_approval"))
+      ) {
+        return `fixed_${interactionState}`;
+      }
+      break;
     case "expired":
-      if (executionState === "pending") return `fixed_${interactionState}`;
+      if (executionState === "pending") return "fixed_expired";
       break;
   }
 

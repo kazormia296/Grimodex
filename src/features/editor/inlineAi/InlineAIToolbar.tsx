@@ -18,6 +18,7 @@ interface InlineAIToolbarProps {
    * status === "error" のときは error を破棄して idle に戻す。
    */
   onReject: () => void;
+  onDefer?: () => void;
   onRetry: () => void;
   /**
    * 追従先 = owner エディタの本文スクロールコンテナ。この要素の下端中央に
@@ -85,12 +86,15 @@ export function InlineAIToolbar({
   onAccept,
   applying = false,
   onReject,
+  onDefer,
   onRetry,
   anchorRef,
   isOwner,
 }: InlineAIToolbarProps) {
   const { t } = useTranslation();
   const status = useInlineAiStore((s) => s.status);
+  const stagingId = useInlineAiStore((s) => s.stagingId);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const error = useInlineAiStore((s) => s.error);
   const uncertain = useInlineAiStore((s) => s.stagedProseUncertain);
   const attentionNonce = useInlineAiStore((s) => s.attentionNonce);
@@ -108,6 +112,12 @@ export function InlineAIToolbar({
     function handleKey(e: KeyboardEvent) {
       if (isBlockingConfirmOpen()) return;
       if (e.key === "Tab" && status === "diffShown") {
+        if (
+          e.target instanceof Node &&
+          toolbarRef.current?.contains(e.target)
+        ) {
+          return;
+        }
         e.preventDefault();
         if (!applying) onAccept();
       } else if (e.key === "Escape") {
@@ -138,7 +148,7 @@ export function InlineAIToolbar({
   const canAccept = status === "diffShown" && !applying;
 
   return createPortal(
-    <div style={style} className="-translate-x-1/2">
+    <div ref={toolbarRef} style={style} className="-translate-x-1/2">
       <motion.div
         animate={shaking ? { x: SHAKE_KEYFRAMES } : { x: 0 }}
         transition={{ duration: DURATIONS.slow }}
@@ -173,6 +183,17 @@ export function InlineAIToolbar({
             Esc
           </kbd>
         </button>
+        {status === "diffShown" && stagingId && onDefer && (
+          <button
+            type="button"
+            disabled={applying || uncertain}
+            onClick={onDefer}
+            title={t("inlineAi.deferTitle")}
+            className="rounded px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-40"
+          >
+            {t("inlineAi.defer")}
+          </button>
+        )}
         {!isGenerating && (
           <>
             <div aria-hidden className="h-3 w-px bg-border" />

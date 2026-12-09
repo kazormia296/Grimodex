@@ -565,16 +565,15 @@ describe("snippetStore", () => {
       ).resolves.toEqual({ persisted: true, version: 1 });
     });
 
-    it("OCC 衝突時は非保存を返す (呼び出し側が dirty を維持できる)", async () => {
+    it("OCC 衝突時は非保存とその原因を返す (呼び出し側が dirty を維持できる)", async () => {
       const original = fakeSnippet({ id: "snippet-1", version: 2 });
       useSnippetStore.setState({ entries: [original] });
-      mockUpdateSnippet.mockRejectedValueOnce(
-        new SnippetVersionConflictError("snippet-1"),
-      );
+      const cause = new SnippetVersionConflictError("snippet-1");
+      mockUpdateSnippet.mockRejectedValueOnce(cause);
 
       await expect(
         useSnippetStore.getState().update("snippet-1", { content: "new" }),
-      ).resolves.toEqual({ persisted: false });
+      ).resolves.toEqual({ persisted: false, cause });
     });
 
     it("その他の失敗と行なし (undefined) も非保存を返す", async () => {
@@ -617,22 +616,7 @@ describe("snippetStore", () => {
       );
     });
 
-    it("OCC 衝突と行なしは cause を持たない", async () => {
-      const original = fakeSnippet({ id: "snippet-1" });
-      useSnippetStore.setState({ entries: [original] });
-      mockUpdateSnippet.mockRejectedValueOnce(
-        new SnippetVersionConflictError("snippet-1"),
-      );
-      await expect(
-        useSnippetStore.getState().update("snippet-1", { content: "x" }),
-      ).resolves.not.toHaveProperty("cause");
-      mockUpdateSnippet.mockResolvedValueOnce(undefined);
-      await expect(
-        useSnippetStore.getState().update("snippet-1", { content: "x" }),
-      ).resolves.not.toHaveProperty("cause");
-    });
-
-    it("行なし (削除済み/スコープmiss) の非保存でもトーストで通知する", async () => {
+    it("行なし (削除済み/スコープmiss) の非保存は cause を持たず、トーストで通知する", async () => {
       // EditorPane は false → AlreadyNotifiedSaveError で「通知済み」を前提に
       // autoSave.failed トーストを抑止する。この経路が無音だと、削除済み
       // snippet を開いたまま編集したときの保存失敗が完全無音で継続する。
@@ -640,9 +624,11 @@ describe("snippetStore", () => {
       useSnippetStore.setState({ entries: [original] });
       mockUpdateSnippet.mockResolvedValueOnce(undefined);
 
-      await expect(
-        useSnippetStore.getState().update("snippet-1", { title: "x" }),
-      ).resolves.toEqual({ persisted: false });
+      const outcome = await useSnippetStore
+        .getState()
+        .update("snippet-1", { title: "x" });
+      expect(outcome).toEqual({ persisted: false });
+      expect(outcome).not.toHaveProperty("cause");
       expect(toastError).toHaveBeenCalledTimes(1);
     });
 

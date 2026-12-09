@@ -445,7 +445,11 @@ describe("agent approval target reader through the real Native addon", () => {
     const { backend, projectId, readDb } = ws;
     const readRows = async (sql: string, params: unknown[] = []) =>
       (await readDb(sql, params, "all")).rows;
-    const readTarget = createAgentApprovalTargetReader({ readDb });
+    // 製品の配線と同じく予告の口を渡す（参加者の hash は予告の `before` から作る）。
+    const readTarget = createAgentApprovalTargetReader({
+      readDb,
+      eventPreviews: { backend },
+    });
     let requestNumber = 0;
     const requestId = (name: string) =>
       `agent-tool:approval-target-${name}-${++requestNumber}`;

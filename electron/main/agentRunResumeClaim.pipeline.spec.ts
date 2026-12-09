@@ -2270,7 +2270,7 @@ it("承認待ちの回を再開し、カード待ちで再中断してもう一�
 });
 
 it.each([true, false])(
-  "却下した回は再開しない（結果の記録: %s）",
+  "却下した回は、固定の結果で再開できる（結果の記録: %s）",
   async (recordRejectedResult) => {
     const f = await openFixture({
       exchangeDecision: "rejected",
@@ -2301,24 +2301,33 @@ it.each([true, false])(
     const { checkpoint } = JSON.parse(
       await f.native.agentRunReadResumeState({ runId: f.request.runId }),
     ) as { checkpoint: AgentRunCheckpointV1 };
+    const fixedRejected = {
+      toolUseId: writeTool.id,
+      content: `Error: ${fixedTexts.rejected}`,
+      summary: fixedTexts.rejected,
+      isError: true,
+      tokensUsed: 0,
+    };
     expect(checkpoint.conversation[0]?.results).toEqual(
-      recordRejectedResult
-        ? [
-            {
-              toolUseId: writeTool.id,
-              content: `Error: ${fixedTexts.rejected}`,
-              summary: fixedTexts.rejected,
-              isError: true,
-              tokensUsed: 0,
-            },
-          ]
-        : [],
+      recordRejectedResult ? [fixedRejected] : [],
     );
+    const batch = {
+      phase: "batch",
+      turns: [{ executionId, results: [fixedRejected] }],
+    };
     await expect(f.readCandidate(f.request)).resolves.toMatchObject({
-      kind: "stop",
-      reason: "stop_and_show",
+      kind: "candidate",
+      batch,
     });
-    await expectNoClaim(f);
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "claimed",
+        runId: f.request.runId,
+        version: f.request.expectedVersion + 1,
+        bundle: { batch },
+      },
+    });
   },
 );
 
