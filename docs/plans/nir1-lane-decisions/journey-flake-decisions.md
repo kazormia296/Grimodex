@@ -352,10 +352,10 @@ dead-letter を作らなくしたが、すでに `NEX_INCREMENTAL_FRESHNESS_RETR
   4. その run の failed task の**最後の attempt**（`attempt_number` 最大）が `failed`／`retry_disposition = 'terminal'`／
      `failure_code = RETRY_EXHAUSTED`、かつ `error_message` が 4 つの guard の文言（`EDGE_CHANGED: `、`SOURCE_CHANGED: `、
      `TYPED_SOURCE_CHANGED: `、`NEX_SEMANTIC_EPOCH_CHANGED: Edge producer Epoch changed before publication`）のどれかで**始まる**。
-  比較は `substr(error_message, 1, length(prefix)) = prefix`（`LIKE` は使わない。`_` がワイルドカードで、`LIKE` は ASCII の大文字小文字も区別しない）。
-  接頭辞は `incremental_freshness.rs` の定数 `PUBLISH_GUARD_MESSAGE_PREFIXES` で、4 つの guard はその定数から文言を作る
-  （migration と guard の文言が食い違わない。文言を変えたら定数が変わり、試験が guard の出力との一致を見る）。
-  context で包まれた guard（`NEX_DB_TRANSACTION_CLEANUP_UNPROVEN: …`）、interrupted の枯渇、評価の失敗などの競合以外の dead-letter は接頭辞が違うので残る。
+     比較は `substr(error_message, 1, length(prefix)) = prefix`（`LIKE` は使わない。`_` がワイルドカードで、`LIKE` は ASCII の大文字小文字も区別しない）。
+     接頭辞は `incremental_freshness.rs` の定数 `PUBLISH_GUARD_MESSAGE_PREFIXES` で、4 つの guard はその定数から文言を作る
+     （migration と guard の文言が食い違わない。文言を変えたら定数が変わり、試験が guard の出力との一致を見る）。
+     context で包まれた guard（`NEX_DB_TRANSACTION_CLEANUP_UNPROVEN: …`）、interrupted の枯渇、評価の失敗などの競合以外の dead-letter は接頭辞が違うので残る。
 - 更新：条件に当たる cursor の `semantic_epoch_id`・`reserved_through_sequence`・`active_run_id`・`lease_owner`・`lease_expires_at` を NULL にし、
   `updated_at` を今にする（`release_cursor_reservation_in_tx` と同じ。`acknowledged_through_sequence` は動かさないので範囲は飛ばさない。
   `last_error` も残す。DR-JF-9 本体の競合の close と同じ形）。次の tick が新しい run を作り、同じ範囲を計算し直す
@@ -386,7 +386,7 @@ dead-letter を作らなくしたが、すでに `NEX_INCREMENTAL_FRESHNESS_RETR
 - 新しい actor・入口・送信先・権限・保存範囲は無い。renderer の入力、IPC、preload、Main、N-API の契約は変えない。
   migration は Native が開く自分の workspace の DB だけを読み書きする。秘密・データの送信は無い。
 - 動作契約（`narrative-run-kind-policy` の `cursorAfterExhaustion: reserved-lease-free`／`schedulerAfterExhaustion:
-  idle-until-new-semantic-epoch`、`narrative-failure-policy`）は変えない。契約が dead-letter を保持する規則は新しい run には
+idle-until-new-semantic-epoch`、`narrative-failure-policy`）は変えない。契約が dead-letter を保持する規則は新しい run には
   そのまま適用され、解くのは「契約の前の挙動で作られた、競合が原因の dead-letter」の既存の行だけ。閾値・Gold・gate・製品公開・製品認可・新しい契約の authority は変えない。
 - owner／lifecycle：新しい非同期・subprocess・背景の経路は無い。migration は workspace の open の中で同期的に走り、
   transaction（`BEGIN IMMEDIATE` か完全な migration の savepoint）が commit か rollback で閉じる（DR-JF-9 の matrix の「競合以外の terminal」の行と、他の経路は変わらない）。
@@ -493,12 +493,12 @@ dead-letter を作らなくしたが、すでに `NEX_INCREMENTAL_FRESHNESS_RETR
 
 entry の経路は DR-JF-9 と同じ（Native の freshness の周期。scheduler は single-flight）。
 
-| 状況                                                       | crate の返り値                   | permit                     | authority | lifecycle        | 通常の DB |
-| ---------------------------------------------------------- | -------------------------------- | -------------------------- | --------- | ---------------- | --------- |
-| 世代だけが回った、requeue が `Retryable`（**変わる**）     | `IncrementalFreshnessCycleRequeued`  | `release`              | 維持      | Ready            | 可        |
-| 世代だけが回った、通常の batch の上限の回で head が進んだ（**変わる**） | `IncrementalFreshnessCycleContended` | `release`              | 維持      | Ready            | 可        |
-| 世代だけが回った、上限の回で head が進まないか idle checkpoint | 元の `Err`                       | retire → recovery          | retire    | RecoveryRequired | 拒否      |
-| 予約の置き換え、run が running でない、読み直しの失敗      | 元の `Err`                       | retire → recovery          | retire    | RecoveryRequired | 拒否      |
+| 状況                                                                    | crate の返り値                       | permit            | authority | lifecycle        | 通常の DB |
+| ----------------------------------------------------------------------- | ------------------------------------ | ----------------- | --------- | ---------------- | --------- |
+| 世代だけが回った、requeue が `Retryable`（**変わる**）                  | `IncrementalFreshnessCycleRequeued`  | `release`         | 維持      | Ready            | 可        |
+| 世代だけが回った、通常の batch の上限の回で head が進んだ（**変わる**） | `IncrementalFreshnessCycleContended` | `release`         | 維持      | Ready            | 可        |
+| 世代だけが回った、上限の回で head が進まないか idle checkpoint          | 元の `Err`                           | retire → recovery | retire    | RecoveryRequired | 拒否      |
+| 予約の置き換え、run が running でない、読み直しの失敗                   | 元の `Err`                           | retire → recovery | retire    | RecoveryRequired | 拒否      |
 
 - 終了の証拠：requeue の transaction の commit（attempt は failed／retryable、task は queued、cursor は lease を外して
   予約を保つ）。型付きの `Err` は commit の後にだけ作る。
@@ -552,13 +552,13 @@ entry の経路は DR-JF-9 と同じ（Native の freshness の周期。schedule
 owner は各 renderer の recorder（queue と予約）。束縛の有効・無効を決めるのは lifecycle の投影と切替の呼び手。下の表は主窓で、別窓は
 1 行目と 4 行目が「捨てる」（従来どおり）。
 
-| 拒否を受けた時の状況                         | batch                        | 次に送る時                         |
-| -------------------------------------------- | ---------------------------- | ---------------------------------- |
-| 世代が同じ、一時停止も厳格な待ちも無い（**変わる**） | 残す                         | 次の記録、厳格な flush、再開       |
-| 世代が同じ、一時停止中                       | 残す（従来どおり）           | Unchanged の再開                   |
-| 世代が同じ、厳格な flush の中                | 残す（従来どおり）           | 次の明示の flush、次の記録         |
-| 送信中に一時停止と再開が済んだ（**変わる**） | 残す                         | その場で予約する                   |
-| 切替の開始・無効化で世代が進んだ             | 戻さない（従来どおり）       | 送らない                           |
+| 拒否を受けた時の状況                                 | batch                  | 次に送る時                   |
+| ---------------------------------------------------- | ---------------------- | ---------------------------- |
+| 世代が同じ、一時停止も厳格な待ちも無い（**変わる**） | 残す                   | 次の記録、厳格な flush、再開 |
+| 世代が同じ、一時停止中                               | 残す（従来どおり）     | Unchanged の再開             |
+| 世代が同じ、厳格な flush の中                        | 残す（従来どおり）     | 次の明示の flush、次の記録   |
+| 送信中に一時停止と再開が済んだ（**変わる**）         | 残す                   | その場で予約する             |
+| 切替の開始・無効化で世代が進んだ                     | 戻さない（従来どおり） | 送らない                     |
 
 ### 残る制限（この PR では変えない）
 
@@ -714,3 +714,62 @@ owner は Main の 1 つの状態（直近の open、閉じた別窓の名前、
 - 新しく作った作品で、信頼の保存が失敗した場合や主窓の読み込みが失敗した場合、閉じた別窓は次の切替の成功まで
   閉じたまま。
 - 別窓の設定画面や復旧の画面から復元を実行すると、断られて error になる（主窓で行う）。
+
+## DR-JF-15 閉じない別窓がある時は、Native の前に切替を中止する（2026-12-09。統合の決定、版の前の必須。DR-JF-14 の判断 4 を改める）
+
+### 不具合
+
+DR-JF-14 の判断 4 は、10 秒で閉じない別窓を残して切替へ進む。Main の通常の書き込みは送り元の窓の作品を確かめないので、
+残った別窓の書き込みは入れ替わった DB に向き得る。生成中のチャットの別窓は停止の確認で期限なく止まるため、普通の
+使い方で残る。作品の複製（同じ ID の行）では上書きになり得る。
+
+### 判断
+
+1. 主窓の切替系の 3 command は、閉じる要求を出した別窓が 1 つでも開いたままなら、lease を取る前・Native を呼ぶ前に
+   失敗で返す。error は固定の code `PANEL_WINDOWS_STILL_OPEN` で始め、新しい IPC command・引数・event は足さない。
+2. 先に閉じた別窓は、既存の条件（判断 5）で元の作品に開き直す。中止は待ちを残さないので、後で別窓が閉じても
+   切替は再開しない。
+3. 画面は、この code で、かつ見ている lifecycle の token・status・activation と、画面が持つ path・open revision が
+   要求の前と同じ時だけ、旧い束縛をそのまま続ける（Native の境界の前の失敗として扱う）。lifecycle の revision だけの
+   更新は同じ束縛とする（投影と同じ扱い）。token が無い時は revision も比べる。違えば、今までの厳しい扱いのままに
+   する。復元も同じ。
+4. 利用者に見せる文は操作で分ける。切り替えは「別の窓を閉じられなかったため、切り替えませんでした。別の窓の作業を
+   終えて閉じてから、もう一度切り替えてください。」、復元（バックアップ、回復候補）は「別の窓を閉じられなかったため、
+   復元しませんでした。別の窓の作業を終えて閉じてから、もう一度復元してください。」。
+5. 閉じ終えた label は「閉じる要求を出した別窓」の印から外す。待ちの間に同じ label で開いた別窓は、拒まずに切替の
+   終わりまで待たせる。
+
+採らない：残った窓の書き込みを Main が断る形（打った文と生成中の応答の行き場が無くなる）。残った窓を強制で
+閉じる形（未保存分が失われ得る）。
+
+### 信頼境界（脅威モデルの改訂は無い）
+
+できることは減るだけで、新しい保存・送信先・schema・権限は無い。別窓かどうかと閉じたかどうかは、Main の窓の登録で
+決める。
+
+### owner／lifecycle の matrix（GDX-PRECHECK-001）
+
+| 項目                 | 扱い                                                                                        |
+| -------------------- | ------------------------------------------------------------------------------------------- |
+| 入口                 | 主窓の `open_workspace`・`restore_backup`・`restore_recovery_candidate`。別窓の呼びは不変   |
+| 受付の閉鎖           | 既存の「進行中の切替」と「閉じる要求を出した別窓」。中止でも `settle` で必ず解く            |
+| 待ちの間に開いた別窓 | open の応答を切替の終わりまで待つ（同じ label の開き直しも）。中止なら元の作品で開く        |
+| 持っているもの       | 窓ごとの 10 秒の timer と `closed` の listener。上限で両方を外す                            |
+| 上限                 | 10 秒（変えない）                                                                           |
+| 終わりの証拠         | `closed`、または Main の窓の登録に無いこと。閉じる要求の失敗は終わりとみなさない            |
+| 中止の後の別窓       | 自分の閉じる手順（保存、停止の確認）は残る。後で終われば自分で閉じる。Main は何も再開しない |
+| lease・Mastra の回   | 中止は取る前なので、止めるものも戻すものも無い                                              |
+| 再試行               | 利用者がもう一度切り替える。毎回、開いている別窓へ閉じる要求を出し直す                      |
+| 再起動をまたぐ状態   | 無い                                                                                        |
+
+### 残る制限
+
+- 閉じない別窓がある間は、切替も復元もできない。
+- 切替の待ちの間に、lifecycle の revision だけの通知（別の作業場の裏の回復など）が届くと、投影が起動画面へ移すので、
+  中止の後は起動画面になる（元の作業場は開き直せる。投影の挙動は変えていない）。
+- 中止の後も、別窓の停止の確認や保存の失敗の画面は出たまま。後で答えれば、元の作品のまま閉じる。
+- 保存が 10 秒を超えただけの別窓は、中止の後に自分で閉じ、開き直さない。
+- この直しの外の既存の挙動：閉じる要求に別窓の画面が 1.5 秒（`CLOSE_VETO_TIMEOUT_MS`）以内に返事できないほど固まって
+  いると、Main は閉じる要求を出し直し、その時の終了前の確認は editor の文書の未保存しか見ない。付箋など
+  それ以外の下書きは失われ得る（切替でも OS の閉じる操作でも同じ。コードの読みで、実機の再現はしていない）。
+  この timer は応答しない別窓を閉じる逃げ道でもあるので、ここでは変えない。
