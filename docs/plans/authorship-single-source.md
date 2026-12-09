@@ -123,7 +123,8 @@
 **A：両形式を読める（全データは平文のまま。挙動は変わらない）**
 
 - A1a 概要の平文化 `summary_plain` と平文→文書 `summary_doc_from_plain`（Rust と TS、共通 fixture。判定は 3 節の 1 つの規則）。**A2〜A9 が要るのはこれだけ**
-- A1b 数える関数（3 節。呼び手が許す形式を渡す。Rust と TS、共通 fixture）と、codeBlock の mark を許す editor の schema
+- A1b-1 数える関数（3 節）の JSON 版（呼び手が許す形式を渡す。Rust と TS、共通 fixture。`sceneBeat` 配下を除く）、A1b-2 同じく HTML 版（断片の詳細欄。`<span data-authorship>` と実体参照。新しい依存を足さず、小さな字句解析を Rust と TS に 1 つずつ。共通 fixture）
+- A1c codeBlock の text に mark を許す editor の schema（組み立てる全箇所：場面、Codex の本文、断片、agent-writes の `richTextInput`、未配置ビート、外部ファイル連携の editor、詳細値の codec）と、その往復の試験
 - A2〜A6 TS の読む所を `summary_plain` に通す（文脈・AI の他用途・表示・Mastra の readDomain〔Mastra へ先に知らせる〕・書き出しとゴミ箱と baseline）
 - A7 Rust MCP の読み、A8 semantic・identity search・source revision・NIR の証拠、A9 Feed の snapshot と phase snapshot（9 節の保存の往復の試験）
 - A10a schema 55（DDL、`codex_fts_dirty`、FTS を自分の文字を持つ表に作り直し、`flush_codex_fts_dirty`、書き手・検索・起動からの呼び出し）、A10b LIKE を使う所を平文で比べる形に直す
