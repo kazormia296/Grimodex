@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import type { SQL } from "drizzle-orm";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 
 // loadLatestProposedProse / loadAllProposedProse の DB チェーンだけを差し替える
 // (prose_staging は browser-mock に無いため実 DB では読めない)。
@@ -9,9 +11,19 @@ vi.mock("@/db/client", () => ({
   db: {
     select: () => ({
       from: () => ({
-        where: () => ({
+        where: (condition: SQL) => ({
           orderBy: () => ({
-            limit: async () => h.rows,
+            limit: async (limit: number) => {
+              const { sql, params } = new SQLiteSyncDialect().sqlToQuery(
+                condition,
+              );
+              const exclusions = sql.includes('"prose_staging"."id" not in')
+                ? params.slice(3)
+                : [];
+              return h.rows
+                .filter(({ id }) => !exclusions.includes(id))
+                .slice(0, limit);
+            },
             then: (resolve: (v: unknown) => void) => resolve(h.rows),
           }),
         }),
@@ -74,6 +86,16 @@ describe("proposed prose loaders — base_version threading", () => {
       sceneId: "sc-1",
       mode: "append",
       baseVersion: 4,
+    });
+  });
+
+  it("loadLatestProposedProse は除外 ID を検索から外してから最新の 1 件を返す", async () => {
+    h.rows = [
+      { id: "newest", sceneId: "sc-1", proposedContent: "latest" },
+      { id: "older", sceneId: "sc-1", proposedContent: "older" },
+    ];
+    expect(await loadLatestProposedProse("sc-1", ["newest"])).toMatchObject({
+      stagingId: "older",
     });
   });
 

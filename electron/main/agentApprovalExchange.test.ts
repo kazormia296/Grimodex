@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentApprovalCard } from "../shared/agentApprovalWire.js";
 import type {
   AgentApprovalCardFacts,
@@ -15,6 +16,7 @@ import {
   type AgentApprovalTarget,
   type AgentApprovalRunHandle,
 } from "./agentApprovalExchange.js";
+import { createAgentApprovalTargetReader } from "./agentApprovalTargetReader.js";
 import type {
   AgentRunLedgerEntry,
   AgentRunState,
@@ -199,6 +201,65 @@ function makeFixture(
   };
 }
 
+async function participantApproval() {
+  const sqlite = new DatabaseSync(":memory:");
+  onTestFinished(() => sqlite.close());
+  sqlite.exec(`
+    CREATE TABLE events (id TEXT, project_id TEXT, version INTEGER);
+    INSERT INTO events VALUES ('event-1', 'project-1', 7);
+  `);
+  const input = { eventId: "event-1", codexEntryIds: [] };
+  const toolName = "set_event_participants";
+  let hidden = false;
+  const preview = vi.fn(async () => {
+    const row = {
+      codexEntryId: "entry-1",
+      name: "Character",
+      role: "lead",
+      hidden,
+    };
+    return JSON.stringify({
+      status: "preview",
+      classification: "allow",
+      eventTitle: "Event",
+      eventVersion: 7,
+      before: [row],
+      after: hidden ? [{ ...row, retained: true }] : [],
+    });
+  });
+  const readTarget = createAgentApprovalTargetReader({
+    async readDb(sql, params) {
+      return {
+        rows: sqlite
+          .prepare(sql)
+          .all(...(params as never[]))
+          .map((row) => Object.values(row)),
+      };
+    },
+    eventPreviews: { backend: { agentEventParticipantsPreview: preview } },
+  });
+  const target = await readTarget({
+    projectId: "project-1",
+    toolName,
+    modelInput: input,
+  });
+  if (!target) throw new Error("participant target is missing");
+  return {
+    options: {
+      toolName,
+      input,
+      readTarget,
+      target,
+      buildCard: buildAgentApprovalCard,
+    },
+    target,
+    preview,
+    hideParticipant() {
+      hidden = true;
+    },
+  };
+}
+
 describe("reopening a saved approval", () => {
   const query = {
     senderId: 11,
@@ -325,8 +386,44 @@ describe("reopening a saved approval", () => {
     },
   );
 
+  it.each([false, true])(
+    "invalidates a changed target without opening a card (port failure: %s)",
+    async (portFails) => {
+      const f = await savedApproval({
+        target: { ...defaultTarget, basis: null },
+      });
+      if (portFails)
+        f.invalidate.mockRejectedValueOnce(new Error("test failure"));
+      await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+        kind: portFails ? "unavailable" : "superseded",
+      });
+      expect(f.invalidate).toHaveBeenCalledExactlyOnceWith({
+        runId: f.input.run.runId,
+        expectedVersion: f.runVersion,
+        interactionId: query.interactionId,
+        interactionVersion: f.input.interaction.version,
+        outcome: "superseded",
+      });
+      expect(f.port.readInteraction(query.interactionId)?.status).toBe(
+        portFails ? "pending" : "superseded",
+      );
+      if (portFails) expect(f.update).not.toHaveBeenCalled();
+      else
+        expect(f.update).toHaveBeenCalledExactlyOnceWith(
+          f.input.run.runId,
+          {
+            executionId: f.input.ledgerEntry.executionId,
+            toolCallId: f.input.ledgerEntry.toolCallId,
+          },
+          { executionState: "failed" },
+        );
+      expect(f.dependencies.buildCard).not.toHaveBeenCalled();
+      expect(f.dependencies.onPending).not.toHaveBeenCalled();
+      expect(f.timers).toEqual([]);
+    },
+  );
+
   it.each([
-    ["basis differs", { ...defaultTarget, basis: null }, "superseded"],
     ["target is missing", null, "unavailable"],
     [
       "target read throws",
@@ -354,6 +451,28 @@ describe("reopening a saved approval", () => {
       expect(f.timers).toEqual([]);
     },
   );
+
+  it("keeps a saved participant approval unavailable on read failure and supersedes a hidden change", async () => {
+    const participants = await participantApproval();
+    const f = await savedApproval(
+      participants.options,
+      participants.target.basis,
+    );
+    participants.preview.mockRejectedValueOnce(
+      new Error("preview unavailable"),
+    );
+    await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+      kind: "unavailable",
+    });
+    expect(f.port.readInteraction(query.interactionId)?.status).toBe("pending");
+    expect(f.dependencies.onPending).not.toHaveBeenCalled();
+
+    participants.hideParticipant();
+    await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+      kind: "superseded",
+    });
+    expect(f.dependencies.onPending).not.toHaveBeenCalled();
+  });
 
   it("checks policy first and skips all start work for an aborted signal", async () => {
     const f = await savedApproval({ isPolicyAllowed: vi.fn(() => false) });
@@ -2066,6 +2185,49 @@ describe("agent approval exchange", () => {
       expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
       expect(f.activated).toEqual([]);
     }
+  });
+
+  it("refuses a new participant approval without the participant basis even with no card builder", async () => {
+    const participants = await participantApproval();
+    participants.preview.mockRejectedValue(new Error("preview unavailable"));
+    const target = await participants.options.readTarget({
+      projectId: "project-1",
+      toolName: participants.options.toolName,
+      modelInput: participants.options.input,
+    });
+    if (!target) throw new Error("participant target is missing");
+    const f = makeFixture({
+      ...participants.options,
+      target,
+      buildCard: undefined,
+    });
+    await f.appendToolCall();
+    const openApproval = vi.spyOn(f.port, "openApproval");
+    await expect(f.exchange.request(f.request)).resolves.toEqual({
+      kind: "refused",
+      reason: "input_unsupported",
+    });
+    expect(openApproval).not.toHaveBeenCalled();
+  });
+
+  it("supersedes an approved participant card when hidden changes before the reread", async () => {
+    const participants = await participantApproval();
+    const f = makeFixture(participants.options);
+    await f.appendToolCall();
+    const completion = f.exchange.request(f.request);
+    expect(await Promise.race([f.pendingEntered, completion])).toBeUndefined();
+    expect(
+      f.exchange.resolve({
+        interactionId: "interaction-1",
+        senderId: 11,
+        projectId: "project-1",
+        decision: "approved",
+      }),
+    ).toBe("accepted");
+    participants.hideParticipant();
+    await expect(completion).resolves.toEqual({ kind: "superseded" });
+    expect(f.port.readInteraction("interaction-1")?.status).toBe("superseded");
+    expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
   });
 
   it("supersedes if the approval policy throws and refuses an unpreparable grant", async () => {

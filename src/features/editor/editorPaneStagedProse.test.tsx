@@ -216,6 +216,10 @@ let proposalGate: ReturnType<typeof deferred>;
 let acceptRequests: string[];
 let saves: { baseVersion?: number; dbVersion: number; result: string }[];
 let proposalReads: number;
+const DEFERRAL_KEY = `editor.deferredProse.${STAGING}`;
+let deferralMarker: string | null;
+let deferralSaveFails: boolean;
+let deferralGate: ReturnType<typeof deferred> | null;
 
 function installBridge() {
   vi.stubGlobal("grimodex", {
@@ -322,6 +326,30 @@ function installBridge() {
       }
       if (cmd === "db_execute") {
         const { sql, params } = args as { sql: string; params: unknown[] };
+        if (params.includes(DEFERRAL_KEY)) {
+          if (sql.startsWith('insert into "project_settings"')) {
+            expect(params.slice(0, 3)).toEqual([PROJECT, DEFERRAL_KEY, "1"]);
+            if (deferralGate) await deferralGate.promise;
+            if (deferralSaveFails)
+              return failure("could not save deferral marker");
+            deferralMarker = "1";
+            return success({ rows: [] });
+          }
+          if (sql.includes('from "project_settings"')) {
+            expect(params).toEqual([PROJECT, DEFERRAL_KEY]);
+            return success({
+              rows: deferralMarker
+                ? [
+                    {
+                      projectId: PROJECT,
+                      key: DEFERRAL_KEY,
+                      value: deferralMarker,
+                    },
+                  ]
+                : [],
+            });
+          }
+        }
         if (sql.includes('from "prose_staging"')) {
           expect(params).toEqual([PROJECT, SCENE, "proposed", 1]);
           await proposalGate.promise;
@@ -532,6 +560,9 @@ beforeEach(() => {
   discards = 0;
   saves = [];
   proposalReads = 0;
+  deferralMarker = null;
+  deferralSaveFails = false;
+  deferralGate = null;
   installBridge();
   publishCurrentProjectId(PROJECT);
   setCurrentWorkspaceIdentity({ path: "/manual-apply.gdx", openRevision: 1 });
@@ -594,6 +625,65 @@ afterEach(async () => {
   resetRenderer();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+describe("本文提案を『あとで』にする", () => {
+  const later = () => screen.getByRole("button", { name: "あとで" });
+  const enqueue = (stagingId: string, text = PROPOSAL) =>
+    useProseStagingStore.getState().enqueue({
+      stagingId,
+      sceneId: SCENE,
+      text,
+      mode: "insert",
+    });
+
+  it("保存完了まで差分を保持し、本文を戻してからは新着だけを出す", async () => {
+    await start();
+    const readsBefore = proposalReads;
+    act(() => enqueue("already-queued"));
+    const gate = deferred();
+    deferralGate = gate;
+    try {
+      await act(async () => fireEvent.click(later()));
+      expect(diff()).toBe(PROPOSAL);
+      expect(deferralMarker).toBeNull();
+    } finally {
+      await act(async () => gate.release());
+    }
+    expect(deferralMarker).toBe("1");
+    expect(staging).toBe("proposed");
+    expect(discards).toBe(0);
+    expect(diff()).toBeNull();
+    expect(editorBody()?.textContent).toBe(ORIGINAL);
+    expect(proposalReads).toBe(readsBefore);
+    expect(harness.toasts).toContain(i18next.t("inlineAi.deferDone"));
+
+    await act(async () => enqueue(STAGING));
+    expect(diff()).toBeNull();
+    expect(useProseStagingStore.getState().pending).toBeNull();
+    await act(async () => enqueue("new-proposal", "新着の提案。"));
+    expect(diff()).toBe("新着の提案。");
+  });
+
+  it("印があっても場面を開き直すと同じ提案を表示する", async () => {
+    const view = await start();
+    await act(async () => fireEvent.click(later()));
+    expect(diff()).toBeNull();
+    view.unmount();
+    render(<Workspace />);
+    await waitFor(() => expect(diff()).toBe(PROPOSAL));
+  });
+
+  it("印の保存に失敗したら差分を残して知らせる", async () => {
+    await start();
+    deferralSaveFails = true;
+    await act(async () => fireEvent.click(later()));
+    expect(deferralMarker).toBeNull();
+    expect(discards).toBe(0);
+    expect(diff()).toBe(PROPOSAL);
+    expect(later()).toBeEnabled();
+    expect(harness.toasts).toContain(i18next.t("inlineAi.deferFailed"));
+  });
 });
 
 describe("作者の本文提案の反映", () => {

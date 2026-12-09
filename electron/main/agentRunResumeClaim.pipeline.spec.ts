@@ -15,6 +15,7 @@ import {
 } from "../shared/agentApprovalChannel.js";
 import { AGENT_RUN_CHECKPOINT_COMMAND } from "../shared/agentRunCheckpointWire.js";
 import { AGENT_RUN_NOTIFY_COMMAND } from "../shared/agentRunLifecycleWire.js";
+import { AGENT_RUN_RESUME_ACK_REPLY_MS } from "../shared/agentRunLimits.js";
 import {
   AGENT_RUN_RESUME_COMMANDS,
   type AgentRunResumeRequests,
@@ -28,6 +29,7 @@ import { deferred } from "../test-fixtures/deferred.js";
 import type { AgentApprovalPendingInfo } from "./agentApprovalExchange.js";
 import { createLegacyAgentApprovalHold } from "./agentApprovalLegacyHold.js";
 import { createMainAgentApprovalExchange } from "./agentApprovalMainReads.js";
+import { createAgentApprovalResume } from "./agentApprovalResume.js";
 import { createAgentApprovalRuns } from "./agentApprovalRuns.js";
 import { createAgentApprovalWaits } from "./agentApprovalWaits.js";
 import {
@@ -132,6 +134,7 @@ const fixedTexts = {
 };
 const notResumable = { ok: true, value: { status: "not_resumable" } };
 const recorded = { ok: true, value: { status: "recorded" } };
+const unrecordedAck = { ok: true, value: { status: "unrecorded" } };
 
 type Statement = {
   sql: string;
@@ -211,6 +214,17 @@ async function openMain(
   const recorder = legacyRunRecording.recorder as ReturnType<
     typeof createAgentRunRecorder
   >;
+  const approvalResume = legacyApprovalEnabled
+    ? vi.fn(
+        createAgentApprovalResume({
+          backend: native,
+          profile,
+          recorder: approvalRecorder,
+          runs,
+          waits,
+        }),
+      )
+    : undefined;
   const sender = Object.assign(new EventEmitter(), {
     id: 8,
     isDestroyed: () => false,
@@ -241,7 +255,7 @@ async function openMain(
     undefined,
     undefined,
     undefined,
-    legacyApprovalEnabled
+    approvalResume
       ? {
           ...legacyRunRecording,
           approvalHold: createLegacyAgentApprovalHold({
@@ -251,6 +265,10 @@ async function openMain(
             runs,
             waits,
           }),
+          lifecycle: {
+            ...lifecycle,
+            approvalResume,
+          },
         }
       : legacyRunRecording,
     undefined,
@@ -288,6 +306,8 @@ async function openMain(
     recorder,
     recording,
     approvalRuns: runs,
+    approvalResume,
+    waits,
     sender,
     invoke,
     // 画面が AI の命令を送るのと同じ製品の router。agentRunRecorder.pipeline.spec.ts と同じ呼び方。
@@ -419,7 +439,7 @@ async function openRunFixture({
       sql: "INSERT INTO codex_entries (id, project_id, context_mode, version) VALUES (?, ?, 'always', 1)",
       params: [entryId, projectId],
     });
-  if (exchangeDecision || responseSource)
+  if (pending || exchangeDecision || responseSource)
     fixtureSql(file, {
       sql: "INSERT INTO foreshadows (id, project_id, title, version, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0)",
       params: [
@@ -443,7 +463,7 @@ async function openRunFixture({
       native,
       appData,
       workspacePath,
-      responseSource === "approval",
+      pending || responseSource === "approval",
     );
     close.push(() => main.recording.shutdown());
     return main;
@@ -541,7 +561,15 @@ async function openRunFixture({
         toolName: writeTool.name,
         argsDigest: digest,
         request: "伏線を更新する",
-        targetBasis: null,
+        targetBasis: pending
+          ? [
+              {
+                sourceKind: "foreshadow",
+                sourceId: writeTool.input.id,
+                version: String(writeTool.input.baseVersion),
+              },
+            ]
+          : null,
       }),
     );
     if (!pending) {
@@ -664,7 +692,7 @@ const unexecuted = {
 
 async function sendFixtureResponse(
   f: RunFixture,
-  tools: (typeof writeTool | typeof readTool)[],
+  tools: { id: string; name: string; input: Record<string, unknown> }[],
   {
     responseId = executionId,
     parentExecutionId = null,
@@ -719,10 +747,9 @@ function requireLegacyGrant(
   return grant;
 }
 
-async function approveFixtureWrite(f: RunFixture, call = writeCall) {
-  const begin = f.invoke(AGENT_APPROVAL_BEGIN_COMMAND, call);
+function readFixtureApproval(f: RunFixture, call = writeCall) {
   const { projectId } = f.scope;
-  const interactionId = await vi.waitFor(
+  return vi.waitFor(
     async () => {
       const result = await f.invoke(AGENT_APPROVAL_GET_COMMAND, {
         projectId,
@@ -735,6 +762,12 @@ async function approveFixtureWrite(f: RunFixture, call = writeCall) {
     },
     { timeout: 5_000 },
   );
+}
+
+async function approveFixtureWrite(f: RunFixture, call = writeCall) {
+  const begin = f.invoke(AGENT_APPROVAL_BEGIN_COMMAND, call);
+  const { projectId } = f.scope;
+  const interactionId = await readFixtureApproval(f, call);
   await expect(
     f.invoke(AGENT_APPROVAL_ANSWER_COMMAND, {
       projectId,
@@ -1725,11 +1758,15 @@ it("2 fixedTexts が無ければ候補を読まずに止まる", async () => {
   expect(persistence).not.toHaveBeenCalled();
 });
 
-it("2・3 承認待ちで止め、Run と未回答の承認を保存したままにする", async () => {
+it("承認待ちを一覧から claim し、ACK で開いた待ちを再中断してもう一度 claim できる", async () => {
   const f = await openFixture({ pending: true });
+  const { runId, expectedVersion, operationId } = f.request;
+  const { projectId, expectedWorkspacePath } = f.scope;
+  const resumed = { operationId, projectId, expectedWorkspacePath };
+  const interactionId = "approval";
   expect(f.before.interactions).toMatchObject([
     {
-      interaction_id: "approval",
+      interaction_id: interactionId,
       kind: "approval",
       status: "pending",
       resolution: null,
@@ -1739,19 +1776,501 @@ it("2・3 承認待ちで止め、Run と未回答の承認を保存したまま
     ok: true,
     value: {
       status: "found",
+      version: expectedVersion,
       runStatus: "interrupted",
       waitingFor: "approval",
-      phase: "not_resumable",
-      resumable: false,
-      resumeKind: null,
+      phase: "resumable",
+      resumable: true,
+      resumeKind: "batch_resume",
     },
   });
   expect(f.snapshot()).toEqual(f.before);
-  await expectNoClaim(f);
+  await expect(f.route(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "claimed",
+      runId,
+      version: expectedVersion + 1,
+      bundle: {
+        batch: { phase: "batch", turns: [{ executionId, results: [] }] },
+      },
+    },
+  });
+  const claimed = f.snapshot();
+  expect(claimed.run).toMatchObject({
+    status: "waiting_approval",
+    version: expectedVersion + 1,
+    checkpoint: f.before.run.checkpoint,
+    checkpoint_step: f.before.run.checkpoint_step,
+    checkpoint_digest: f.before.run.checkpoint_digest,
+    tool_call_ledger: f.before.run.tool_call_ledger,
+  });
+  expect(claimed.interactions).toEqual(f.before.interactions);
+  expect(claimed.claims).toHaveLength(1);
+  expect(f.waits.get(interactionId)).toBeUndefined();
+  await expect(
+    f.invoke(AGENT_RUN_NOTIFY_COMMAND, { ...resumed, event: "resume_ack" }),
+  ).resolves.toEqual(recorded);
+  expect(f.waits.get(interactionId)).toMatchObject(writeCall);
+  const afterAck = f.snapshot();
+  expect(afterAck.run).toMatchObject({
+    status: "waiting_approval",
+    version: claimed.run.version,
+    checkpoint_step: claimed.run.checkpoint_step + 1,
+    tool_call_ledger: claimed.run.tool_call_ledger,
+  });
+  expect(JSON.parse(afterAck.run.checkpoint!).injection).toMatchObject({
+    awaiting: claimed.run.version,
+  });
+  expect(afterAck.interactions).toEqual(claimed.interactions);
+  // 再開した loop と同じ世代の注入を記録してから、カード待ちのまま中断する。
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      ...resumed,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: claimed.run.version,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  expect(f.waits.get(interactionId)).toBeUndefined();
+  const interrupted = f.snapshot();
+  expect(interrupted.run).toMatchObject({
+    status: "interrupted",
+    version: expectedVersion + 2,
+  });
+  expect(interrupted.interactions).toEqual(claimed.interactions);
+  await expect(
+    f.invoke(resume, {
+      ...f.request,
+      expectedVersion: interrupted.run.version,
+      operationId: "second-resume",
+      requestId: "second-request",
+    }),
+  ).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId, version: expectedVersion + 3 },
+  });
+});
+
+it("承認待ちの claim を ACK 前に再送しても書き込まず not_resumable を返す", async () => {
+  const f = await openFixture({ pending: true });
+  const claim = vi.spyOn(f.native, "agentRunClaim");
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed" },
+  });
+  const claimed = f.snapshot();
+  expect(claimed.run.status).toBe("waiting_approval");
+  await expect(f.invoke(resume, f.request)).resolves.toEqual(notResumable);
+  expect(claim).toHaveBeenCalledOnce();
+  expect(f.snapshot()).toEqual(claimed);
+});
+
+function acknowledgeFixtureResume(
+  f: RunFixture,
+  { operationId, projectId, expectedWorkspacePath }: Request,
+) {
+  return f.invoke(AGENT_RUN_NOTIFY_COMMAND, {
+    operationId,
+    projectId,
+    expectedWorkspacePath,
+    event: "resume_ack",
+  });
+}
+
+async function openClaimedApprovalFixture() {
+  const f = await openFixture({ pending: true });
+  const { approvalResume } = f;
+  if (!approvalResume) throw new Error("段 8 が配線されていません");
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId: f.runId },
+  });
+  const claimed = f.snapshot();
+  expect(claimed.run).toMatchObject({
+    status: "waiting_approval",
+    checkpoint: f.before.run.checkpoint,
+    checkpoint_step: f.before.run.checkpoint_step,
+  });
+  expect(claimed.interactions).toMatchObject([
+    {
+      interaction_id: "approval",
+      status: "pending",
+      version: expect.any(Number),
+    },
+  ]);
+  expect(claimed.interactions).toEqual(f.before.interactions);
+  return {
+    f,
+    approvalResume,
+    claimed,
+    ack: () => acknowledgeFixtureResume(f, f.request),
+  };
+}
+
+function expectInterruptedApproval(
+  f: Fixture,
+  claimed: ReturnType<Fixture["snapshot"]>,
+) {
+  const interrupted = f.snapshot();
+  expect(interrupted.run).toMatchObject({
+    status: "interrupted",
+    checkpoint: claimed.run.checkpoint,
+    checkpoint_step: claimed.run.checkpoint_step,
+  });
+  expect(JSON.parse(interrupted.run.checkpoint!).injection).not.toHaveProperty(
+    "awaiting",
+  );
+  expect(interrupted.interactions).toEqual(claimed.interactions);
+  expect(f.waits.get("approval")).toBeUndefined();
+  return interrupted;
+}
+
+async function retryFixtureApproval(f: Fixture, expectedVersion: number) {
+  const request = {
+    ...f.request,
+    expectedVersion,
+    operationId: "second-resume",
+    requestId: "second-request",
+  };
+  await expect(f.invoke(resume, request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId: f.runId, version: expectedVersion + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, request)).resolves.toEqual(recorded);
+  // 同じ呼び出しを予約し直せたことを確かめる。
+  expect(f.waits.get("approval")).toMatchObject(writeCall);
+}
+
+it.each(["unavailable", "superseded", "例外"] as const)(
+  "承認待ちの ACK で段 8 が %s なら印を残さず中断し、再送を拒んで再 claim できる",
+  async (failure) => {
+    const { f, approvalResume, claimed, ack } =
+      await openClaimedApprovalFixture();
+    const invalidate = vi.spyOn(f.recorder, "invalidateApproval");
+    if (failure === "例外") {
+      approvalResume.mockImplementationOnce(() => {
+        throw new Error("試験用の段 8 の失敗");
+      });
+    } else {
+      approvalResume.mockResolvedValueOnce({ kind: failure });
+    }
+
+    await expect(ack()).resolves.toEqual(unrecordedAck);
+    const interrupted = expectInterruptedApproval(f, claimed);
+    await expect(ack()).resolves.toEqual(unrecordedAck);
+    expect(approvalResume).toHaveBeenCalledOnce();
+    expect(f.snapshot()).toEqual(interrupted);
+
+    await retryFixtureApproval(f, interrupted.run.version);
+    expect(approvalResume).toHaveBeenCalledTimes(2);
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(f.snapshot().interactions).toEqual(claimed.interactions);
+  },
+);
+
+it("ACK の返事の期限後に段 8 が opened を返すと待ちを閉じて再 claim できる", async () => {
+  const { f, approvalResume, claimed, ack } =
+    await openClaimedApprovalFixture();
+  const openApproval = approvalResume.getMockImplementation()!;
+  const now = vi.spyOn(performance, "now");
+  let openedWait = false;
+  approvalResume.mockImplementationOnce(async (input) => {
+    const result = await openApproval(input);
+    openedWait =
+      result.kind === "opened" && f.waits.get("approval") !== undefined;
+    now.mockReturnValue(performance.now() + AGENT_RUN_RESUME_ACK_REPLY_MS + 1);
+    return result;
+  });
+  try {
+    await expect(ack()).resolves.toEqual(unrecordedAck);
+  } finally {
+    now.mockRestore();
+  }
+  expect(openedWait).toBe(true);
+  const interrupted = expectInterruptedApproval(f, claimed);
+  expect(
+    f.approvalRuns.closedState({
+      senderId: f.sender.id,
+      projectId: f.scope.projectId,
+      interactionId: "approval",
+    }),
+  ).toBe("suspended");
+
+  await retryFixtureApproval(f, interrupted.run.version);
+  expect(approvalResume).toHaveBeenCalledTimes(2);
+});
+
+it("承認待ちの ACK が同時に届いても保存後に再送されても段 8 と保存は一度だけ", async () => {
+  const { f, approvalResume, claimed, ack } =
+    await openClaimedApprovalFixture();
+  const write = vi.spyOn(f.native, "agentRunWriteCheckpoint");
+  await expect(Promise.all([ack(), ack()])).resolves.toEqual([
+    recorded,
+    recorded,
+  ]);
+  expect(approvalResume).toHaveBeenCalledOnce();
+  const after = f.snapshot();
+  expect(after.run.checkpoint_step).toBe(claimed.run.checkpoint_step + 1);
+  expect(JSON.parse(after.run.checkpoint!).injection).toMatchObject({
+    awaiting: claimed.run.version,
+  });
+
+  await expect(ack()).resolves.toEqual(recorded);
+  expect(approvalResume).toHaveBeenCalledOnce();
+  expect(write).toHaveBeenCalledOnce();
+  expect(f.snapshot()).toEqual(after);
+});
+
+it("承認待ちと旧式の許可が同じ batch にある時は出し直したカードだけで書ける", async () => {
+  const live = await openRunFixture({
+    responseSource: "approval",
+    aiOwnedTitle: true,
+  });
+  const { projectId } = live.scope;
+  const [scene] = fixtureSql<{ id: string }[]>(live.file, {
+    sql: "SELECT id FROM tree_nodes WHERE project_id = ? AND node_type = 'scene' ORDER BY id LIMIT 1",
+    params: [projectId],
+    mode: "get",
+  });
+  if (!scene) throw new Error("本文を提案するシーンがありません");
+  // 本文提案は承認の旗を開いていても旧式の許可が発行される書き込み。
+  const legacyTool = {
+    id: "legacy-write",
+    name: "propose_scene_body",
+    input: { sceneId: scene.id, text: "試験本文", mode: "append" },
+  };
+  const legacyCall = { executionId, toolCallId: legacyTool.id };
+  const tools = [legacyTool, writeTool];
+  const response = await sendFixtureResponse(live, tools);
+  const oldGrant = requireLegacyGrant(response, legacyTool.id);
+  expect(response.agentAuthorityCapabilities?.[writeTool.id]).toBeUndefined();
+
+  const original = live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall);
+  const interactionId = await readFixtureApproval(live);
+  const f = await interruptFixture(live);
+  await expect(raceDeadline(original, 5_000)).resolves.toEqual({
+    ok: true,
+    value: { kind: "aborted" },
+  });
+  const oldRow = expect.objectContaining({
+    ...legacyCall,
+    capabilityState: "issued",
+    executionState: "pending",
+    mainOwnedProvenanceId: oldGrant.mainOwnedProvenanceId,
+  });
+  expect(JSON.parse(f.before.run.tool_call_ledger)).toContainEqual(oldRow);
+  expect(f.before.interactions).toMatchObject([
+    {
+      interaction_id: interactionId,
+      tool_call_id: writeTool.id,
+      status: "pending",
+    },
+  ]);
+  await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "claimed",
+      runId: f.runId,
+      bundle: {
+        batch: {
+          phase: "batch",
+          turns: [
+            {
+              executionId,
+              toolUses: tools,
+              results: [{ ...unexecuted, toolUseId: legacyTool.id }],
+            },
+          ],
+        },
+      },
+    },
+  });
+  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+    recorded,
+  );
+  expect(f.waits.get(interactionId)).toMatchObject(writeCall);
+  await expect(
+    f.invoke(AGENT_APPROVAL_BEGIN_COMMAND, legacyCall),
+  ).resolves.toEqual({
+    ok: true,
+    value: { kind: "refused", reason: "unavailable" },
+  });
+
+  const legacyWriter = vi.spyOn(f.native, "agentProposeSceneBody");
+  const writer = vi.spyOn(f.native, "agentForeshadowUpdate");
+  const foreshadow = readFixtureForeshadow(f);
+  const beforeWrite = f.snapshot();
+  const requestId = agentAuthorityRequestId({
+    ...legacyCall,
+    projectId,
+    toolName: legacyTool.name,
+  });
+  await expect(
+    f.route("agent_propose_scene_body", {
+      payload: {
+        ...legacyCall,
+        projectId,
+        requestId,
+        eventUid: `${requestId}:event`,
+        sessionId: "writer-session",
+        origin: "ai-apply",
+        sceneId: legacyTool.input.sceneId,
+        proposedContent: legacyTool.input.text,
+        mode: legacyTool.input.mode,
+        sourceSurface: "in-app-agent",
+        chatMessageId: oldGrant.chatMessageId,
+        mainOwnedProvenanceId: oldGrant.mainOwnedProvenanceId,
+        agentAuthorityCapability: oldGrant.capability,
+      },
+    }),
+  ).resolves.toEqual({ ok: false, error: "AGENT_LEDGER_RUN_UNAVAILABLE" });
+  expect(legacyWriter).not.toHaveBeenCalled();
+  expect(f.snapshot()).toEqual(beforeWrite);
+
+  const grant = await approveFixtureWrite(f);
+  await expect(writeFixtureForeshadow(f, grant)).resolves.toMatchObject({
+    ok: true,
+  });
+  await expect(writeFixtureForeshadow(f, grant)).resolves.toEqual({
+    ok: false,
+    error: "AGENT_LEDGER_RUN_UNAVAILABLE",
+  });
+  expect(writer).toHaveBeenCalledOnce();
+  expect(readFixtureForeshadow(f)).toEqual({
+    title: writeTool.input.title,
+    version: foreshadow.version + 1,
+  });
+  expect(JSON.parse(f.snapshot().run.tool_call_ledger)).toContainEqual(oldRow);
+});
+
+it("承認待ちの回を再開し、カード待ちで再中断してもう一度再開すると、回答後に一度だけ書ける", async () => {
+  const live = await openRunFixture({
+    responseSource: "approval",
+    aiOwnedTitle: true,
+  });
+  await sendFixtureResponse(live, [writeTool]);
+  const original = live.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall);
+  const interactionId = await readFixtureApproval(live);
+  const f = await interruptFixture(live);
+  const { approvalResume } = f;
+  if (!approvalResume) throw new Error("段 8 が配線されていません");
+  await expect(raceDeadline(original, 5_000)).resolves.toEqual({
+    ok: true,
+    value: { kind: "aborted" },
+  });
+  const writer = vi.spyOn(f.native, "agentForeshadowUpdate");
+  const foreshadow = readFixtureForeshadow(f);
+  const { runId, expectedVersion, operationId } = f.request;
+  const { projectId, expectedWorkspacePath } = f.scope;
+  await expect(f.route(interruptedStatus, f.scope)).resolves.toMatchObject({
+    ok: true,
+    value: {
+      status: "found",
+      version: expectedVersion,
+      waitingFor: "approval",
+    },
+  });
+  await expect(f.route(resume, f.request)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId, version: expectedVersion + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, f.request)).resolves.toEqual(
+    recorded,
+  );
+  const firstWait = f.waits.get(interactionId);
+  if (!firstWait) throw new Error("1 回目に承認の待ちが開いていません");
+  const firstBegin = f.invoke(AGENT_APPROVAL_BEGIN_COMMAND, writeCall);
+  await expect(readFixtureApproval(f)).resolves.toBe(interactionId);
+  await expect(
+    f.invoke(AGENT_RUN_CHECKPOINT_COMMAND, {
+      operationId,
+      projectId,
+      expectedWorkspacePath,
+      cut: {
+        kind: "injection",
+        items: [],
+        unrecorded: false,
+        generation: expectedVersion + 1,
+      },
+    }),
+  ).resolves.toEqual(recorded);
+  await expect(
+    f.recorder.interruptSender(f.sender.id, "renderer_lost"),
+  ).resolves.toEqual([]);
+  await expect(raceDeadline(firstBegin, 5_000)).resolves.toEqual({
+    ok: true,
+    value: { kind: "aborted" },
+  });
+  expect(f.waits.get(interactionId)).toBeUndefined();
+  const interrupted = f.snapshot();
+  expect(interrupted.run.status).toBe("interrupted");
+  expect(interrupted.interactions).toMatchObject([
+    { interaction_id: interactionId, status: "pending", resolution: null },
+  ]);
+  const answer = { projectId, interactionId, decision: "approved" } as const;
+  await expect(
+    f.invoke(AGENT_APPROVAL_ANSWER_COMMAND, answer),
+  ).resolves.toEqual({
+    ok: true,
+    value: "unknown",
+  });
+
+  const secondRequest = {
+    ...f.request,
+    expectedVersion: interrupted.run.version,
+    operationId: "second-resume",
+    requestId: "second-request",
+  };
+  await expect(f.invoke(resume, secondRequest)).resolves.toMatchObject({
+    ok: true,
+    value: { status: "claimed", runId, version: interrupted.run.version + 1 },
+  });
+  await expect(acknowledgeFixtureResume(f, secondRequest)).resolves.toEqual(
+    recorded,
+  );
+  expect(f.waits.get(interactionId)).toMatchObject(writeCall);
+  expect(approvalResume).toHaveBeenCalledTimes(2);
+  await expect(approvalResume.mock.results[1]?.value).resolves.toMatchObject({
+    kind: "opened",
+  });
+  // 回答 IPC は同じ ID を使うため、開き直し後は旧世代の待ちに直接回答する。
+  expect(firstWait.resolve({ ...answer, senderId: f.sender.id })).toBe(
+    "unknown",
+  );
+  expect(writer).not.toHaveBeenCalled();
+  expect(readFixtureForeshadow(f)).toEqual(foreshadow);
+
+  const grant = await approveFixtureWrite(f);
+  await expect(writeFixtureForeshadow(f, grant)).resolves.toMatchObject({
+    ok: true,
+  });
+  await expect(writeFixtureForeshadow(f, grant)).resolves.toEqual({
+    ok: false,
+    error: "AGENT_LEDGER_RUN_UNAVAILABLE",
+  });
+  expect(writer).toHaveBeenCalledOnce();
+  expect(readFixtureForeshadow(f)).toEqual({
+    title: writeTool.input.title,
+    version: foreshadow.version + 1,
+  });
+  expect(f.snapshot().interactions).toMatchObject([
+    {
+      interaction_id: interactionId,
+      status: "resolved",
+      resolution: "approved",
+    },
+  ]);
 });
 
 it.each([true, false])(
-  "却下した回は再開しない（結果の記録: %s）",
+  "却下した回は、固定の結果で再開できる（結果の記録: %s）",
   async (recordRejectedResult) => {
     const f = await openFixture({
       exchangeDecision: "rejected",
@@ -1782,24 +2301,33 @@ it.each([true, false])(
     const { checkpoint } = JSON.parse(
       await f.native.agentRunReadResumeState({ runId: f.request.runId }),
     ) as { checkpoint: AgentRunCheckpointV1 };
+    const fixedRejected = {
+      toolUseId: writeTool.id,
+      content: `Error: ${fixedTexts.rejected}`,
+      summary: fixedTexts.rejected,
+      isError: true,
+      tokensUsed: 0,
+    };
     expect(checkpoint.conversation[0]?.results).toEqual(
-      recordRejectedResult
-        ? [
-            {
-              toolUseId: writeTool.id,
-              content: `Error: ${fixedTexts.rejected}`,
-              summary: fixedTexts.rejected,
-              isError: true,
-              tokensUsed: 0,
-            },
-          ]
-        : [],
+      recordRejectedResult ? [fixedRejected] : [],
     );
+    const batch = {
+      phase: "batch",
+      turns: [{ executionId, results: [fixedRejected] }],
+    };
     await expect(f.readCandidate(f.request)).resolves.toMatchObject({
-      kind: "stop",
-      reason: "stop_and_show",
+      kind: "candidate",
+      batch,
     });
-    await expectNoClaim(f);
+    await expect(f.invoke(resume, f.request)).resolves.toMatchObject({
+      ok: true,
+      value: {
+        status: "claimed",
+        runId: f.request.runId,
+        version: f.request.expectedVersion + 1,
+        bundle: { batch },
+      },
+    });
   },
 );
 

@@ -14132,6 +14132,39 @@ describe("NIR-1 two-result command boundary", () => {
     );
   });
 
+  it("validates the bounded rule scene projection without dropping the begin ticket", async () => {
+    const row = { sceneId: "qirin", sceneTitle: "Kavor", synopsis: "Norel" };
+    const ir = { status: "pending", operationTicket: "ticket" };
+    const send = async (ruleScenes: unknown) =>
+      dispatchInvoke("related_scenes_begin", begin, {
+        backend: {
+          relatedScenesBegin: async () => JSON.stringify({ ir, ruleScenes }),
+        } as unknown as NapiBackendLike,
+        shell: {},
+      });
+    expect(await send([row])).toEqual({
+      ok: true,
+      value: { ir, ruleScenes: [row] },
+    });
+    for (const malformed of [
+      undefined,
+      {},
+      [null],
+      [row, row, row],
+      [{ ...row, reason: "Tavor" }],
+      [{ ...row, sceneId: " " }],
+      [{ ...row, sceneId: "x".repeat(201) }],
+      [{ ...row, sceneTitle: "𐀀".repeat(257) }],
+      [{ ...row, synopsis: "x".repeat(2049) }],
+      [{ ...row, synopsis: 7 }],
+    ]) {
+      expect(await send(malformed)).toEqual({
+        ok: true,
+        value: { ir, ruleScenes: [] },
+      });
+    }
+  });
+
   it("rejects malformed begin bindings before Native execution", async () => {
     const relatedScenesBegin = vi.fn();
     const deps = {

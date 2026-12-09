@@ -463,7 +463,7 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   5. 画面は ACK の返事を 10 秒で諦める（5b の点検で main を 8 秒にした）。
 - 決定（Mastra の起案。新しい送信先・保存の欄・閾値・契約・authority の変更は無い。承認の境界は変えない：カードは今までどおり利用者が決める）：
   1. **ACK の順（DR-A3R-24 の 8 の置き換え）**：[列 1：権限・状態（`running` か `waiting_approval`）・期限の確認 → `executionId` の登録] → [列の外：段 8 の口。承認待ちの回だけ] → [列 2：状態・期限の再確認 → 印の永続化 → timer 解除] → `recorded`。**印の永続化は、`recorded` を返す直前の、最後に失敗し得る段**にする（DR-A3R-24 の「印の永続化 → 登録 → 段 8」を置き換える）。
-  2. **失敗の扱い**：段 8 が `opened` 以外、または列 2 が失敗した時は、開いた待ちがあれば `approvalRuns.close(key, "interrupted")` で閉じ、Run を中断へ戻す。承認の Interaction は DB に残す（待ちは残す）。この時点で印は書かれていないので、同じ候補を読み直せる（止めない）。`superseded` だけは承認を無効にして（`invalidateApproval`、Run と Interaction の版）、中断へ戻す。`superseded` の後に固定の結果（却下・superseded で failed の行）で続ける道は、旗の前の必須の別の段で作る（この段では中断までで止める）。
+  2. **失敗の扱い**：段 8 が `opened` 以外、または列 2 が失敗した時は、開いた待ちがあれば `approvalRuns.close(key, "interrupted")` で閉じ、Run を中断へ戻す。承認の Interaction は DB に残す（待ちは残す）。この時点で印は書かれていないので、同じ候補を読み直せる（止めない）。`superseded` も同じに扱う（この段では承認を無効にしない：無効化と、その後に固定の結果〔却下・superseded で failed の行〕で続ける道は、旗の前の必須の別の段でまとめて作る。無効化だけを先に入れると、台帳の行と Interaction の状態が食い違う候補が出る）。その間 `superseded` が続く回は再開できず止まる側（旗は閉じている）。
   3. **段 8 を呼ぶ側**：recorder は段 8 に依存しない。route が `acknowledgeResume` へ口（claim に控えた Interaction と台帳の行を渡して `opened／unavailable／superseded` を返す関数）を渡す。口を渡さない配線で承認待ちの回を ACK した時は、中断へ戻す（開けない）。
   4. **ACK の再送・競合**：claim ごとに ACK 全体（列 1 から列 2）の Promise と結果を 1 つ持ち、2 本目はそれに合流する（`timer === undefined` を成功の印に使い回さない）。返事の期限（8 秒）が先に切れた後に `opened` が返った場合は、待ちを閉じて中断へ戻す（誰も受け取らない `recorded` を残さない）。
   5. **claim の組み立て**：claim の前の判定（待ちなし：ID・版とも空／承認待ち：ID・版が揃い、最後の未完了 batch に対応する `reissue_card` の行が一意）を 1 つの関数にして、claim と一覧の分類の両方から呼ぶ（DR-A3R-22 の 1）。claim の後は、候補が示す状態（`running`／`waiting_approval`）を要求し、adopt に実状態を渡す。claim の後に `get_pending_approval` の詳細を読み、候補の ID・版と台帳の `(executionId, toolCallId)・道具名・digest` を照合して adopt に控える。質問待ちと `fixedTexts` なしは今のまま止める。
@@ -476,3 +476,40 @@ advisor の指摘と、Codex（gpt-6.2-sol、read-only）の 2 回の調査（`c
   - 出し直すカードと旧式の `issued`／`pending` の行が同じ batch にある時（旧式の許可は拒まれ、出し直しは新しいカードだけ）。
   - 承認待ちの回の claim の再送は、書き込みなしで `not_resumable`（DR-A3R-18 の 5）。
 - 未確認：段 8 の `opened` の後に列 2 が失敗した時の `reservation` の後始末（`approvalRuns.close` が `reservation.signal` を中止して交換の完了まで進めるか）。画面側で必要な変更は、承認専用の分岐は不要の見込み（ACK を待って loop が既存の道具の `begin` でカードを出す）。
+
+#### 追記（2026-12-09、①②③の点検。DR-A3R-25 の補足）
+
+- **`executionId` の登録の位置**：DR-A3R-20 は「ACK の成功の時」に登録するとしたが、段 8 の `resolveRun` が登録済みの claim を要るので、列 1（印の永続化より前）に移した。失敗した ACK は自分の登録を外す（`registeredExecution`。別の claim の登録は外さない）。その間に書込みが通らない理由：loop は `recorded` の後にしか始まらず、登録だけでは許可は出ない。許可は `(executionId, toolCallId, 道具名, 引数の digest)` が一致する行に、段 8 のカードの回答（利用者の承認）の後にだけ出る。承認の控えが無い回は、登録と永続化を 1 つの列に戻しても同じ（未実施）。
+- **カードの鍵**：出し直すカードは元の `(executionId, toolCallId)` で予約される。再開した画面の loop は `parentAuditExecutionId` を batch の最後の応答の `executionId` で初期化する（`chatAgentResumeBatch.ts`、`chatAgentResumeStoreActions.ts` の `continuation?.parentAuditExecutionId`。単体の試験は `chatAgentResumeBatch.test.ts`）。画面から実際にカードが開くところまでの試験は未実施（実 Native の試験は元の鍵で `begin` を手で呼ぶ）。
+- **実測**（実 Native）：`reopen` は Run の版を進めない（claim 時の版のまま、列 2 の `run.state.version === version` を満たす）。
+- **受入れの試験の範囲**：「再開 → カードの待ちで中断 → もう一度再開できる」は、2 回目の ACK で段 8 が開き直り、回答して書込みが 1 回だけ通るところまで通す（`agentRunResumeClaim.pipeline.spec.ts`）。
+
+### DR-A3R-26 承認が満了した回の再開（2026-12-09、コードの編集の前。問 127 の「両方できるように作る」、DR-A3R-16 の 4 を満了に限って緩める。実装は pi、brief は `pi-jobs/queue/`）
+
+- 事実：
+  - 満了した回の assistant 行は部分保存（metadata に `stop_reason: "approval_timeout"`。再開した回は `resuming`）。Rust の `read_turn_persistence` は、この 2 つを `assistant_partial` として完全保存から分けている（第 7 節の決定。Rust・napi の変更は要らない）。
+  - 台帳のある回の候補の読み（`agentRunResumeBatchCandidate.ts`）は、`assistantMessageComplete || assistantPartial` で `assistant_persisted` として止める。第 7 節の R4（`batch_resume` は部分保存を許す）が、ここだけ未実装。claim の前後の読みは同じ関数を通る。
+  - 満了（30 分）では、Run を `approval_timeout` で中断するだけで、**Interaction は `pending` のまま保持される**（`agentApprovalExchange.ts` の `completeWait` → `interruptForApprovalTimeout`。`agentRunRecorderPort.ts` の注記「pending を保持する」）。`expired` を書く呼び手は main に無い（突き合わせの関数の `fixed_expired` の行は、その経路ができた時のため）。つまり満了した回は、承認待ちの回（DR-A3R-25）と同じ形で、再開の入口が部分保存の行で止まっているだけである。
+- 決定：
+  1. 候補の停止条件から `assistantPartial` を外す（`assistantMessageComplete` は残す）。`before_response`（`agentRunResume.ts`）は変えない。
+  2. 作者の Stop（`cancelled`。完全保存扱い）と権限の変更で止まった回は、今のまま止める。
+  3. `resuming` の部分保存（満了から再開した回が再び中断した行）も `batch_resume` を許す（V8「何度でも」）。
+  4. 満了した回はカードを**出し直す**（第 6 節・V4：出し直したカードは新しい 30 分。再び満了すれば同じ形でもう一度中断する）。固定の結果にはしない。利用者が「続ける」を押した時にだけカードが出る。
+- 信頼境界：新しい送信先・保存の欄・認可の変更は無い。部分保存の行を完全保存として扱うことは無い。承認は再利用せず、出し直したカードへの利用者の回答だけが書込みの許可になる（DR-A3R-25 と同じ）。
+- 持ち主と寿命：読みの条件を 1 つ外すだけ。書込み・timer・子 process・外部通信は増えない。
+- 試験：満了の回の往復（部分保存の行＋承認 pending の中断 → 一覧が `batch_resume` → claim → ACK で段 8 がカードを開く → 回答して 1 回だけ書ける）、部分保存の 5 通り（満了の印・`resuming`・印なし・JSON でない・assistant 行なし）、完全保存・Stop の回が止まること（実 Native）。
+- 未確認：画面側（`chatAgentResumeStoreActions.ts`）が満了の行の再開を受け付けるか。受け付けなければ別の段にする（この DR の範囲外）。
+
+### DR-A3R-27 却下・superseded で failed の行の固定の結果と、再開の ACK での superseded の無効化（2026-12-09、コードの編集の前。DR-A3R-25 の決定 2 の「別の段」、実装は pi）
+
+- 事実：
+  - 却下・superseded は、Interaction を閉じた後に台帳の実行を `failed` にする（`agentApprovalExchange.ts` の `markFailed`）。突き合わせの関数は `rejected`／`superseded`／`expired` を実行が `pending` の行にしか当てないので、`failed` の組は「止めて見せる」になる。
+  - カードの出し直し（`reopen`）は、保存した対象が今と違えば何も更新せず `superseded` を返す。ACK はこれを中断に戻すだけで、承認は `pending` のまま残るため、その回は何度「続ける」を押しても再開できない。
+- 決定：
+  1. 突き合わせの関数に、`rejected`／`superseded` ＋ 実行 `failed` ＋ capability `not_issued`／`awaiting_approval` の行を足し、`fixed_rejected`／`fixed_superseded` を返す。`issued`／`consumed` の組は止めるまま。`expired`＋`failed` は、その組を作る経路があれば同じ扱い、無ければ変えない。
+  2. `reopen` が `superseded` を返す時、Interaction を `invalidateApproval(superseded)` で閉じ、台帳の実行を `failed` にする（`markFailed` の `superseded` と同じ 2 段。共有できる最小の関数に切り出す）。失敗した時は `unavailable`（承認は `pending` のまま中断）。
+  3. ACK は無効化の後も中断へ戻し、**次の「続ける」で `fixed_superseded` の回として通す**（1 回で最後まで続ける形は採らない）。
+- 信頼境界：承認の境界は変えない。却下・superseded の承認を実行にも再利用にも使わず、新しいカードも出さない。無効化は DR-A2W-4（対象が変わった承認は閉じる）の範囲。新しい IPC command・保存の欄・送信先は無い。
+- 持ち主と寿命：無効化は ACK の列の外の段 8 の中で、Native の既存の command を 2 回呼ぶ（待ちも timer も増えない）。
+- 画面に見える制限（統合へ一覧で）：対象が変わった承認待ちの回は、1 回目の「続ける」で止まり、2 回目で固定の結果として続く（1 回余分に押す）。
+- 試験：却下・superseded で failed の回の往復（実 Native）、対象が変わった承認待ちの回の 2 回の「続ける」、突き合わせの総当たりの表。

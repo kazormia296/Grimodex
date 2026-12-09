@@ -24,6 +24,7 @@ import {
   readBatchResumeBeforeClaim,
   readBatchResumeCandidate,
 } from "./agentRunResumeBatchCandidate.js";
+import { readResumeApproval } from "./agentRunResumePendingApproval.js";
 import { resolveAgentRunBinding } from "./agentRunStartBinding.js";
 import { aiPolicyAllowsChat } from "./mastraChatPolicy.js";
 
@@ -155,16 +156,13 @@ export async function claimBatchResume({
   const readCandidate = (view: View["view"]) =>
     readBatchResumeCandidate(reader, request, view, backend ?? unavailable());
   const acceptCandidate = async (
-    view: View["view"],
+    status: Parameters<Reader["port"]["markHidden"]>[1],
     candidate: Awaited<ReturnType<typeof readBatchResumeCandidate>>,
   ) => {
     check();
     if (candidate.kind === "candidate") return candidate;
     if (candidate.markHidden) {
-      await reader.port.markHidden(
-        runId,
-        view.status === "running" ? "running" : "interrupted",
-      );
+      await reader.port.markHidden(runId, status);
       check();
     }
   };
@@ -175,7 +173,7 @@ export async function claimBatchResume({
   });
   if (result.kind === "stop" && result.reason === "waiting")
     return { status: "not_resumable" };
-  const before = await acceptCandidate(current.view, result);
+  const before = await acceptCandidate("interrupted", result);
   check();
   if (!before) return { status: "not_resumable" };
   const gateBeforeClaim = await checkGates(
@@ -197,6 +195,8 @@ export async function claimBatchResume({
   }
 
   let adopted = false;
+  const expectedStatus =
+    current.view.waitingFor === "approval" ? "waiting_approval" : "running";
   try {
     const state = await reader.port.claim(claim, { kind: "allowed" });
     const claimAt = performance.now();
@@ -205,7 +205,7 @@ export async function claimBatchResume({
       !isRecord(state) ||
       state.runId !== runId ||
       state.version !== expectedVersion + 1 ||
-      state.status !== "running"
+      state.status !== expectedStatus
     )
       return unavailable();
     const after = await reader.readView(runId);
@@ -217,12 +217,17 @@ export async function claimBatchResume({
     )
       throw new ReadFailure("conflict");
     const reread = await acceptCandidate(
-      after.view,
+      expectedStatus,
       await readCandidate(after.view),
     );
     check();
     if (!reread) return { status: "not_resumable" };
     if (!isSameBatchCandidate(before, reread)) return unavailable();
+    const approval =
+      expectedStatus === "waiting_approval"
+        ? await readResumeApproval(reader, runId, reread)
+        : undefined;
+    check();
 
     const gateAfterClaim = await checkGates(
       request,
@@ -268,7 +273,7 @@ export async function claimBatchResume({
       new Set(batch.turns.map(({ executionId }) => executionId)),
     );
     reader.port.adoptResume(
-      adoption,
+      { ...adoption, status: expectedStatus, ...(approval && { approval }) },
       fingerprint,
       { value: markAdoptedCheckpointAwaiting(checkpoint, state.version), step },
       claimAt,
