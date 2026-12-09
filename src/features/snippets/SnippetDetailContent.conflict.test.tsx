@@ -8,13 +8,24 @@ import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
-import type {
-  GrimodexInvokeEnvelope,
-  GrimodexIpcErrorCode,
-} from "@/types/grimodex-bridge";
 import type { Snippet } from "./api";
 import { SnippetDetailContent } from "./SnippetDetailContent";
 import { useSnippetStore } from "./snippetStore";
+
+// bridge の `invoke` の戻り。`@/types` の import は scope の walker が解決できないので、ここで写す。
+type GrimodexIpcErrorCode = string;
+type GrimodexInvokeEnvelope =
+  | { ok: true; value: unknown }
+  | {
+      ok: false;
+      error: string;
+      errorInfo?: {
+        code: string;
+        message: string;
+        outcome: string;
+        retryable: boolean;
+      };
+    };
 
 const snippet: Snippet = {
   id: "snippet-1",
