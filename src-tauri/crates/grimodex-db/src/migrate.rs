@@ -1,7 +1,8 @@
 use anyhow::Context;
 use grimodex_core::workspace_schema::{
-    has_current_schema_checkpoint_invariants, has_v53_schema_checkpoint_invariants,
-    STRUCTURE_HEALTH_V54_DDL,
+    codex_fts_has_entry_id, has_current_schema_checkpoint_invariants, has_v53_common_invariants,
+    has_v54_schema_checkpoint_invariants, has_v55_codex_fts, CODEX_FTS_DIRTY_TRIGGERS,
+    LEGACY_CODEX_FTS_TRIGGERS, STRUCTURE_HEALTH_V54_DDL,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
 use std::time::Duration;
@@ -520,7 +521,7 @@ impl Database {
 
     /// Restore preflight operates on a disposable copy and must retain the
     /// historical full idempotent migration as its schema-compatibility probe.
-    /// 健全な v53 の版上げは、退避コピーでも追加 DDL だけで行う。
+    /// 健全な v53/v54 の版上げは、退避コピーでも差分の移行だけで行う。
     /// Normal workspace open uses `migrate()` so current schemas stay on the
     /// read-only fast path.
     pub(crate) fn migrate_for_restore_preflight(&self) -> anyhow::Result<()> {
@@ -578,17 +579,12 @@ impl Database {
             }
         }
 
-        if current == 53 && has_v53_schema_checkpoint_invariants(&conn)? {
-            // 健全な v53 では既存行に触れる旧 migration を通らない。
+        if (current == 54 && has_v54_schema_checkpoint_invariants(&conn)?)
+            || (current == 53 && has_v53_common_invariants(&conn)?)
+        {
+            // 健全な v53/v54 では既存行に触れる旧 migration を通らない。
             let upgrade = conn.savepoint()?;
-            Self::install_structure_health_v54(&upgrade)?;
-            // 新しい 2 表にも、標準の install で書込みの連番の TRIGGER を張る。
-            crate::write_clock::install_write_clock_in_tx(&upgrade)?;
-            anyhow::ensure!(
-                has_current_schema_checkpoint_invariants(&upgrade)?,
-                "workspace schema did not satisfy v54 invariants after migration"
-            );
-            upgrade.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            Self::finish_schema_upgrade(&upgrade)?;
             upgrade.commit()?;
             return Ok(());
         }
@@ -1259,12 +1255,6 @@ impl Database {
             );
 
             -- FTS5 full-text search indexes (trigram tokenizer for Japanese)
-            CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts USING fts5(
-                name, aliases, summary, tags_cache, content,
-                content=codex_entries, content_rowid=rowid,
-                tokenize='trigram'
-            );
-
             CREATE VIRTUAL TABLE IF NOT EXISTS snippets_fts USING fts5(
                 title, content, tags_cache,
                 content=snippets, content_rowid=rowid,
@@ -1282,26 +1272,6 @@ impl Database {
                 content=tree_nodes, content_rowid=rowid,
                 tokenize='trigram'
             );
-
-            -- Triggers to keep FTS indexes in sync: codex_entries
-            -- `content` (ProseMirror body JSON) is indexed alongside the metadata
-            -- columns so search_codex can match on the body, not just name/summary.
-            CREATE TRIGGER IF NOT EXISTS codex_fts_ai AFTER INSERT ON codex_entries BEGIN
-                INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content)
-                VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, ''));
-            END;
-            CREATE TRIGGER IF NOT EXISTS codex_fts_ad AFTER DELETE ON codex_entries BEGIN
-                INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content)
-                VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, ''));
-            END;
-            CREATE TRIGGER IF NOT EXISTS codex_fts_au AFTER UPDATE ON codex_entries
-              WHEN old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content
-            BEGIN
-                INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content)
-                VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, ''));
-                INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content)
-                VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, ''));
-            END;
 
             -- Triggers to keep FTS indexes in sync: snippets
             CREATE TRIGGER IF NOT EXISTS snippets_fts_ai AFTER INSERT ON snippets BEGIN
@@ -2473,7 +2443,10 @@ impl Database {
         // from the CREATE batch above; this rebuilds the virtual table + triggers
         // for existing DBs and re-indexes their rows. Must run after the codex_fts
         // CREATE above; idempotent once the `content` column is present.
-        Self::migrate_codex_fts_add_content(&conn)?;
+        if !codex_fts_has_entry_id(&conn)? {
+            Self::ensure_legacy_codex_fts(&conn)?;
+            Self::migrate_codex_fts_add_content(&conn)?;
+        }
 
         Self::ensure_en_fts(&conn)?;
 
@@ -5038,19 +5011,7 @@ impl Database {
                 conn.execute_batch(&ddl.replacen("INDEX ", "INDEX IF NOT EXISTS ", 1))?;
             }
             repair_change_event_scene_refs_if_due(&conn, CHANGE_EVENTS_SCENE_REF_REPAIR_VERSION)?;
-            Self::install_structure_health_v54(&conn)?;
-            // SCHEMA 46 / DR-DBC-3: the write clock, its lineage row and the
-            // per-table triggers. Idempotent and last, so every table the
-            // passes above created is covered; inside the same savepoint as
-            // the invariant check and the stamp, so a failure unwinds them
-            // together. A converged database executes no DDL here.
-            crate::write_clock::install_write_clock_in_tx(&conn)?;
-            anyhow::ensure!(
-                has_current_schema_checkpoint_invariants(&conn)?,
-                "workspace schema did not satisfy current schema invariants after migration"
-            );
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            Ok(())
+            Self::finish_schema_upgrade(&conn)
         })();
         match c2zb_result {
             Ok(()) => {
@@ -5084,8 +5045,31 @@ impl Database {
         Ok(())
     }
 
-    fn install_structure_health_v54(conn: &Connection) -> anyhow::Result<()> {
+    // Runs inside the caller's migration savepoint, including the schema stamp.
+    fn finish_schema_upgrade(conn: &Connection) -> anyhow::Result<()> {
         conn.execute_batch(STRUCTURE_HEALTH_V54_DDL)?;
+        if !has_v55_codex_fts(conn)? {
+            for trigger in LEGACY_CODEX_FTS_TRIGGERS
+                .into_iter()
+                .chain(CODEX_FTS_DIRTY_TRIGGERS)
+            {
+                conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {trigger};"))?;
+            }
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS codex_fts;
+                 DROP TABLE IF EXISTS codex_fts_en;
+                 DROP TABLE IF EXISTS codex_fts_dirty;",
+            )?;
+            crate::codex_fts::create_codex_fts_schema(conn)?;
+            crate::codex_fts::rebuild_codex_fts(conn)?;
+        }
+        // Install the per-table clock triggers last, including codex_fts_dirty.
+        crate::write_clock::install_write_clock_in_tx(conn)?;
+        anyhow::ensure!(
+            has_current_schema_checkpoint_invariants(conn)?,
+            "workspace schema did not satisfy current schema invariants after migration"
+        );
+        conn.pragma_update(None, "user_version", grimodex_core::SCHEMA_VERSION)?;
         Ok(())
     }
 
@@ -9310,12 +9294,32 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS fts_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
 
+        let legacy_codex = !codex_fts_has_entry_id(conn)?;
+        if legacy_codex {
+            conn.execute_batch(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts_en USING fts5(
+                     name, aliases, summary, tags_cache, content,
+                     tokenize='porter unicode61'
+                 );
+                 CREATE TRIGGER IF NOT EXISTS codex_fts_en_ai AFTER INSERT ON codex_entries
+                   WHEN (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%'
+                 BEGIN
+                     INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
+                     VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,''));
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS codex_fts_en_au AFTER UPDATE ON codex_entries
+                   WHEN (old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content)
+                    AND (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%'
+                 BEGIN
+                     DELETE FROM codex_fts_en WHERE rowid = old.rowid;
+                     INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
+                     VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,''));
+                 END;",
+            )?;
+        }
+
         conn.execute_batch(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts_en USING fts5(
-                 name, aliases, summary, tags_cache, content,
-                 tokenize='porter unicode61'
-             );
-             CREATE VIRTUAL TABLE IF NOT EXISTS snippets_fts_en USING fts5(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS snippets_fts_en USING fts5(
                  title, content, tags_cache,
                  tokenize='porter unicode61'
              );
@@ -9331,22 +9335,6 @@ impl Database {
                  content,
                  tokenize='porter unicode61'
              );
-
-             -- codex_entries (direct project_id)
-             CREATE TRIGGER IF NOT EXISTS codex_fts_en_ai AFTER INSERT ON codex_entries
-               WHEN (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%'
-             BEGIN
-                 INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
-                 VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,''));
-             END;
-             CREATE TRIGGER IF NOT EXISTS codex_fts_en_au AFTER UPDATE ON codex_entries
-               WHEN (old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content)
-                AND (SELECT language FROM projects WHERE id = new.project_id) LIKE 'en%'
-             BEGIN
-                 DELETE FROM codex_fts_en WHERE rowid = old.rowid;
-                 INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
-                 VALUES (new.rowid, COALESCE(new.name,''), COALESCE(new.aliases,''), COALESCE(new.summary,''), COALESCE(new.tags_cache,''), COALESCE(new.content,''));
-             END;
 
              -- snippets (direct project_id)
              CREATE TRIGGER IF NOT EXISTS snippets_fts_en_ai AFTER INSERT ON snippets
@@ -9409,7 +9397,10 @@ impl Database {
              END;",
         )?;
 
-        let rebuilt = Self::repair_en_fts_delete_triggers(conn)?;
+        let rebuilt = Self::repair_en_fts_delete_triggers(conn, legacy_codex)?;
+        if !legacy_codex {
+            return Ok(());
+        }
 
         // One-time backfill of pre-existing English content (flagged so it runs
         // exactly once, independent of content shape). A repair above already
@@ -9421,7 +9412,7 @@ impl Database {
         )?;
         if !done {
             if !rebuilt {
-                super::fts::rebuild_en_fts_sql(conn)?;
+                super::fts::rebuild_en_fts_for_migration(conn, true)?;
             }
             conn.execute(
                 "INSERT OR REPLACE INTO fts_meta(key, value) VALUES ('en_backfilled', '1')",
@@ -9463,9 +9454,12 @@ impl Database {
     ///
     /// 作り直しが既存の行を消した表には、FTS5 の `optimize` をかける。`DELETE` は segment の
     /// 索引に削除済みの本文の語を残すので、merge して取り除く。VACUUM はしない。
-    fn repair_en_fts_delete_triggers(conn: &Connection) -> anyhow::Result<bool> {
+    fn repair_en_fts_delete_triggers(
+        conn: &Connection,
+        legacy_codex: bool,
+    ) -> anyhow::Result<bool> {
         use grimodex_core::workspace_schema::{
-            en_fts_delete_trigger_sql, has_en_fts_delete_triggers, EN_FTS_DELETE_TRIGGERS,
+            en_fts_delete_trigger_sql, en_fts_delete_triggers_for_shape, has_en_fts_delete_triggers,
         };
         if has_en_fts_delete_triggers(conn)? {
             return Ok(false);
@@ -9473,7 +9467,7 @@ impl Database {
         const SAVEPOINT: &str = "en_fts_delete_trigger_repair";
         conn.execute_batch(&format!("SAVEPOINT {SAVEPOINT}"))?;
         let repair = (|| -> anyhow::Result<()> {
-            for (trigger, base_table, fts_table) in EN_FTS_DELETE_TRIGGERS {
+            for (trigger, base_table, fts_table) in en_fts_delete_triggers_for_shape(conn)? {
                 conn.execute_batch(&format!(
                     "DROP TRIGGER IF EXISTS {trigger}; {};",
                     en_fts_delete_trigger_sql(trigger, base_table, fts_table)
@@ -9481,7 +9475,7 @@ impl Database {
             }
             // 作り直しの前に、既存の行がある表を控える（optimize の対象）。
             let mut populated = Vec::new();
-            for (_, _, fts_table) in EN_FTS_DELETE_TRIGGERS {
+            for (_, _, fts_table) in en_fts_delete_triggers_for_shape(conn)? {
                 let has_rows: bool = conn.query_row(
                     &format!("SELECT EXISTS(SELECT 1 FROM {fts_table})"),
                     [],
@@ -9491,7 +9485,7 @@ impl Database {
                     populated.push(fts_table);
                 }
             }
-            super::fts::rebuild_en_fts_sql(conn)?;
+            super::fts::rebuild_en_fts_for_migration(conn, legacy_codex)?;
             for fts_table in populated {
                 conn.execute(
                     &format!("INSERT INTO {fts_table}({fts_table}) VALUES('optimize')"),
@@ -10115,6 +10109,32 @@ impl Database {
     pub(super) fn migrate_ai_usage_cache_tokens(conn: &Connection) -> anyhow::Result<()> {
         Self::add_column_if_missing(conn, "ai_usage", "cache_read_tokens", "INTEGER")?;
         Self::add_column_if_missing(conn, "ai_usage", "cache_write_tokens", "INTEGER")?;
+        Ok(())
+    }
+
+    fn ensure_legacy_codex_fts(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS codex_fts USING fts5(
+                name, aliases, summary, tags_cache, content,
+                content=codex_entries, content_rowid=rowid, tokenize='trigram'
+             );
+             CREATE TRIGGER IF NOT EXISTS codex_fts_ai AFTER INSERT ON codex_entries BEGIN
+                INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content)
+                VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, ''));
+             END;
+             CREATE TRIGGER IF NOT EXISTS codex_fts_ad AFTER DELETE ON codex_entries BEGIN
+                INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content)
+                VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, ''));
+             END;
+             CREATE TRIGGER IF NOT EXISTS codex_fts_au AFTER UPDATE ON codex_entries
+              WHEN old.name IS NOT new.name OR old.aliases IS NOT new.aliases OR old.summary IS NOT new.summary OR old.tags_cache IS NOT new.tags_cache OR old.content IS NOT new.content
+             BEGIN
+                INSERT INTO codex_fts(codex_fts, rowid, name, aliases, summary, tags_cache, content)
+                VALUES ('delete', old.rowid, COALESCE(old.name, ''), COALESCE(old.aliases, ''), COALESCE(old.summary, ''), COALESCE(old.tags_cache, ''), COALESCE(old.content, ''));
+                INSERT INTO codex_fts(rowid, name, aliases, summary, tags_cache, content)
+                VALUES (new.rowid, COALESCE(new.name, ''), COALESCE(new.aliases, ''), COALESCE(new.summary, ''), COALESCE(new.tags_cache, ''), COALESCE(new.content, ''));
+             END;",
+        )?;
         Ok(())
     }
 
@@ -11027,6 +11047,151 @@ mod tests {
         Arc,
     };
     use std::time::{Duration, Instant};
+
+    fn codex_fts_schema_objects(conn: &Connection) -> anyhow::Result<Vec<(String, String)>> {
+        let mut stmt = conn.prepare(
+            "SELECT name, sql FROM sqlite_master WHERE name GLOB 'codex_fts*' ORDER BY name",
+        )?;
+        let objects = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(objects)
+    }
+
+    fn codex_fts_populated_v54() -> anyhow::Result<Database> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.migrate()?;
+        db.with_conn(|conn| {
+            if conn
+                .prepare("SELECT 1 FROM pragma_table_info('codex_fts') WHERE name='entry_id'")?
+                .exists([])?
+            {
+                conn.execute_batch(
+                    "DROP TRIGGER codex_fts_dirty_ai;
+                     DROP TRIGGER codex_fts_dirty_au;
+                     DROP TRIGGER codex_fts_dirty_ad;
+                     DROP TRIGGER codex_fts_dirty_project_language;
+                     DROP TABLE codex_fts_dirty;
+                     DROP TABLE codex_fts;
+                     DROP TABLE codex_fts_en;
+                     CREATE VIRTUAL TABLE codex_fts USING fts5(
+                       name, aliases, summary, tags_cache, content=codex_entries,
+                       content_rowid=rowid, tokenize='trigram');",
+                )?;
+                Database::migrate_codex_fts_add_content(conn)?;
+                Database::ensure_en_fts(conn)?;
+                crate::write_clock::install_write_clock_in_tx(conn)?;
+            }
+            conn.execute_batch(
+                "PRAGMA user_version = 54;
+                 INSERT INTO projects(id, language) VALUES ('ja-test', 'ja'), ('en-test', 'en-US');
+                 INSERT INTO codex_entries(id, project_id, type, name) VALUES
+                     ('ja-entry', 'ja-test', 'character', '検索テスト'),
+                     ('en-entry', 'en-test', 'character', 'connected');",
+            )?;
+            Ok(())
+        })?;
+        Ok(db)
+    }
+
+    fn codex_fts_assert_v55(conn: &Connection) -> anyhow::Result<()> {
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?,
+            55
+        );
+        assert!(has_current_schema_checkpoint_invariants(conn)?);
+        assert!(!crate::codex_fts::codex_fts_pending(conn)?);
+        Ok(())
+    }
+
+    #[test]
+    fn codex_fts_seed_migrates_to_v55() -> anyhow::Result<()> {
+        let db = Database::new(std::path::Path::new(":memory:"))?;
+        db.with_conn(|conn| {
+            conn.execute_batch(include_str!("../../../../scripts/schema-seed-ja.sql"))?;
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(codex_fts_assert_v55)
+    }
+
+    #[test]
+    fn codex_fts_v54_migrates_and_v55_reopen_preserves_schema() -> anyhow::Result<()> {
+        for restore in [false, true] {
+            let db = codex_fts_populated_v54()?;
+            let matches = |base_key: &str, index_key: &str| -> anyhow::Result<Vec<String>> {
+                db.with_conn(|conn| {
+                    [("codex_fts", "検索テ"), ("codex_fts_en", "connect")]
+                        .into_iter()
+                        .map(|(table, query)| {
+                            Ok(conn.query_row(
+                                &format!("SELECT e.id FROM {table} JOIN codex_entries e
+                                          ON e.{base_key} = {table}.{index_key} WHERE {table} MATCH ?1"),
+                                [query], |row| row.get(0),
+                            )?)
+                        })
+                        .collect()
+                })
+            };
+            let expected = matches("rowid", "rowid")?;
+            assert_eq!(expected, ["ja-entry", "en-entry"]);
+            if restore {
+                db.migrate_for_restore_preflight()?;
+            } else {
+                db.migrate()?;
+            }
+            db.with_conn(codex_fts_assert_v55)?;
+            assert_eq!(matches("id", "entry_id")?, expected);
+            let before = db.with_conn(codex_fts_schema_objects)?;
+            db.migrate()?;
+            db.migrate_for_restore_preflight()?;
+            assert_eq!(db.with_conn(codex_fts_schema_objects)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn codex_fts_v54_migration_rolls_back_on_failure() -> anyhow::Result<()> {
+        let db = codex_fts_populated_v54()?;
+        let before = db.with_conn(codex_fts_schema_objects)?;
+        db.with_conn_mut(|conn| {
+            conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::CreateTrigger {
+                    table_name: "codex_fts_dirty",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))?;
+            Ok(())
+        })?;
+        let error = db
+            .migrate()
+            .expect_err("fail when installing the new table's write clock");
+        assert_eq!(
+            error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)
+        );
+        db.with_conn_mut(|conn| {
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+            assert!(conn.is_autocommit());
+            assert_eq!(
+                conn.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?,
+                54
+            );
+            assert_eq!(codex_fts_schema_objects(conn)?, before);
+            let hits: i64 = conn.query_row(
+                "SELECT count(*) FROM codex_fts_en WHERE codex_fts_en MATCH 'connect'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(hits, 1);
+            Ok(())
+        })?;
+        db.migrate()?;
+        db.with_conn(codex_fts_assert_v55)
+    }
 
     #[test]
     fn scene_ref_markers_gate_forced_restore_migration_and_retry_at_a_new_contract(

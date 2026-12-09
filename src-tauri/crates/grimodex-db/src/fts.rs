@@ -449,14 +449,24 @@ fn to_fts_match(raw: &str) -> String {
 /// so a plain `DELETE FROM` + filtered `INSERT ... SELECT` is correct and the
 /// FTS5 `('rebuild')` external-content footgun does not apply.
 pub fn rebuild_en_fts_sql(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "DELETE FROM codex_fts_en;
-         INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
-           SELECT rowid, COALESCE(name,''), COALESCE(aliases,''), COALESCE(summary,''), COALESCE(tags_cache,''), COALESCE(content,'')
-           FROM codex_entries
-           WHERE project_id IN (SELECT id FROM projects WHERE language LIKE 'en%');
+    rebuild_en_fts_for_migration(conn, true)
+}
 
-         DELETE FROM snippets_fts_en;
+pub(super) fn rebuild_en_fts_for_migration(
+    conn: &Connection,
+    legacy_codex: bool,
+) -> rusqlite::Result<()> {
+    if legacy_codex {
+        conn.execute_batch(
+            "DELETE FROM codex_fts_en;
+             INSERT INTO codex_fts_en(rowid, name, aliases, summary, tags_cache, content)
+               SELECT rowid, COALESCE(name,''), COALESCE(aliases,''), COALESCE(summary,''), COALESCE(tags_cache,''), COALESCE(content,'')
+               FROM codex_entries
+               WHERE project_id IN (SELECT id FROM projects WHERE language LIKE 'en%');",
+        )?;
+    }
+    conn.execute_batch(
+        "DELETE FROM snippets_fts_en;
          INSERT INTO snippets_fts_en(rowid, title, content, tags_cache)
            SELECT rowid, COALESCE(title,''), COALESCE(content,''), COALESCE(tags_cache,'')
            FROM snippets
