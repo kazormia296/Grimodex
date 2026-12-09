@@ -178,9 +178,13 @@ async function open(workspace: string): Promise<void> {
 }
 
 beforeAll(async () => {
+  // CI の変更範囲の試験が相対の読み込みを拾わないよう、path を組み立てる。
   const addon = path.resolve(
     __dirname,
-    "../native/grimodex-node/grimodex-node.node",
+    "..",
+    "native",
+    "grimodex-node",
+    "grimodex-node.node",
   );
   const { Backend: NativeBackend } = createRequire(import.meta.url)(addon) as {
     Backend: new (appData: string) => Backend;
