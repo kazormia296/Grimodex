@@ -508,6 +508,7 @@ describe("DetailsSection", () => {
       expect(mockUpsertOverride).toHaveBeenCalledWith("ph1", "def-1", "真祖", {
         baseVersion: 1,
         throwOnConflict: true,
+        expectedValue: "吸血鬼",
       });
       expect(mockUpsert).not.toHaveBeenCalled();
     });
@@ -609,6 +610,7 @@ describe("DetailsSection", () => {
       expect(mockUpsertOverride).toHaveBeenCalledWith("ph1", "def-2", "敵", {
         baseVersion: 1,
         throwOnConflict: true,
+        expectedValue: "味方",
       });
     });
 
