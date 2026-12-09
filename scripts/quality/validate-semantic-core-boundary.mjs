@@ -82,7 +82,8 @@ const REPO_ROOT = path.resolve(
 // The in-version change adds change_events.scene_ref and its capture trigger.
 // The existing Native-owned change_events table keeps the same concern matrix.
 // SCHEMA_VERSION 53 adds the cannot-link-surface rule kind (DR-M3-50).
-export const EXPECTED_SCHEMA_VERSION = 53;
+// v54 は構造の健全性の保存表を追加する。判定器と公開経路は増えない。
+export const EXPECTED_SCHEMA_VERSION = 54;
 
 // The manifest may add narrower roots as the architecture evolves, but it
 // may not remove the roots that currently contain semantic interpreters,
