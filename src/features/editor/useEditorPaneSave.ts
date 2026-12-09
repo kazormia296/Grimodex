@@ -1,8 +1,7 @@
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { getSnippet } from "@/features/snippets/api";
 import { getCodexEntry } from "@/features/codex/api";
-import { CodexVersionConflictError } from "@/features/codex/occ";
-import { PhaseVersionConflictError } from "@/features/codex/phaseOcc";
+import { centralSaveConflict } from "./document/centralSaveConflict";
 import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getEvent } from "@/features/chronicle/api";
 import { getSceneVersion } from "@/features/tree/api";
@@ -263,6 +262,8 @@ export function useEditorPaneSave({
       }
       const heldKey = documentKeyFromBinding(snapshot.binding);
       const codexBody = heldKey.kind === "codex" && heldKey.phaseId === null;
+      const snippetOrEvent =
+        heldKey.kind === "snippet" || heldKey.kind === "chronicle-event";
       const heldStateKey = externalDocumentStateKey(heldKey);
       if (
         snapshot.binding.restoredFrom &&
@@ -272,7 +273,10 @@ export function useEditorPaneSave({
           "Restored draft is waiting for conflict resolution",
         );
       }
-      if (codexBody && hasExternalEditConflictForStateKey(heldStateKey)) {
+      if (
+        (codexBody || snippetOrEvent) &&
+        hasExternalEditConflictForStateKey(heldStateKey)
+      ) {
         throw new AlreadyNotifiedSaveError("editor has an unresolved conflict");
       }
       if (
@@ -307,7 +311,7 @@ export function useEditorPaneSave({
       let savedLineage = splitLineage.current();
       const baselineAtStart = sceneBodyBaselineRef.current;
       const workspaceAtStart =
-        heldKey.kind === "codex" ? getCurrentWorkspaceIdentity() : null;
+        heldKey.kind === "tree" ? null : getCurrentWorkspaceIdentity();
       // 取り消し・やり直しの返事を待つ間の拒否は、返事の後に版を取り直して通る。帯は出さない。
       const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
       let result: Awaited<ReturnType<typeof coreSave>>;
@@ -316,8 +320,10 @@ export function useEditorPaneSave({
         splitLineage.noteSaveResult(true);
       } catch (error) {
         splitLineage.noteSaveResult(false);
+        const conflict = centralSaveConflict(snapshot.binding, error);
         if (
           snapshot.binding.restoredFrom &&
+          (heldKey.kind === "codex" || heldKey.kind === "tree") &&
           (isVersionConflictError(error) ||
             (heldKey.kind === "tree" &&
               rootCause(error).includes("scene content conflict")))
@@ -327,12 +333,7 @@ export function useEditorPaneSave({
             opType: `${heldKey.kind}.update`,
           });
         } else if (
-          heldKey.kind === "codex" &&
-          error instanceof AlreadyNotifiedSaveError &&
-          ((error.cause instanceof CodexVersionConflictError &&
-            error.cause.nativeMismatch) ||
-            (error.cause instanceof PhaseVersionConflictError &&
-              String(error.cause.cause) === "phase version conflict")) &&
+          conflict &&
           workspaceAtStart &&
           !replayingAtStart &&
           !useGlobalHistoryStore.getState().isReplaying &&
@@ -341,13 +342,15 @@ export function useEditorPaneSave({
           mutationGate.captureSave()?.binding === snapshot.binding &&
           registeredEditorInstances(heldKey.id).has(editorInstanceIdRef.current)
         ) {
-          useExternalWriteStore.getState().pushConflict({
-            documentKey: heldKey,
-            sceneId: heldKey.id,
-            domain: "codex",
-            opType: heldKey.phaseId ? "phase.update" : "entry.update",
-            entityId: heldKey.phaseId ?? heldKey.id,
-          });
+          if (snapshot.binding.restoredFrom && snippetOrEvent) {
+            notifySameRendererDocumentWrite(heldKey, conflict);
+          } else {
+            useExternalWriteStore.getState().pushConflict({
+              documentKey: heldKey,
+              sceneId: heldKey.id,
+              ...conflict,
+            });
+          }
         }
         throw error;
       } finally {
