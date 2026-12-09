@@ -23,7 +23,7 @@ import { useProjectStore } from "@/features/project/projectStore";
 import { useSyncUiScale } from "@/features/workspace/useSyncUiScale";
 import type { RuntimeCapabilities } from "@/runtime/runtimeCapabilities";
 import { useDebugLogStore } from "@/lib/debugLog";
-import { guardInlineAiPending } from "@/features/editor/inlineAi/pendingGuard";
+import { guardInlineAiBeforeLeave } from "@/features/editor/inlineAi/pendingGuard";
 import { matchesMod } from "@/lib/platform";
 import { closeWindow, onWindowCloseRequested } from "@/lib/windowControls";
 import { exportRecoveryDrafts } from "@/application/lifecycle/exportRecoveryDrafts";
@@ -135,7 +135,7 @@ export function ApplicationBootstrapHost({
     void (async () => {
       try {
         const controller = createCloseQuiescenceController({
-          hasImmediateVeto: guardInlineAiPending,
+          hasImmediateVeto: guardInlineAiBeforeLeave,
           flush: flushStrictQuiescence,
           close: closeWindow,
           discard: discardCloseDrafts,

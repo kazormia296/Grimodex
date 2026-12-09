@@ -855,8 +855,10 @@ export function DetailsTab({
         if (pending.size === 0) cancelPhaseSummarySave();
         clearPhaseDirtyIfSettled(phaseSessionId);
       }
-      await keepMineInStandaloneEditor(phaseSessionDocumentKey);
-      return;
+      return keepMineInStandaloneEditor(
+        phaseSessionDocumentKey,
+        draft.conflicted,
+      );
     }
     if (pendingPhaseSummariesRef.current.has(phaseSessionId)) {
       schedulePhaseSummarySave();
@@ -868,6 +870,7 @@ export function DetailsTab({
     bodyWriteBlocked,
     cancelPhaseSummarySave,
     clearPhaseDirtyIfSettled,
+    draft.conflicted,
     persistPhasePatch,
     phaseSessionDocumentKey,
     phaseSessionId,
@@ -1034,8 +1037,17 @@ export function DetailsTab({
           editorInstanceId={phaseEditorInstanceIdRef.current}
           // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
           onKeepMine={async () => {
-            await handlePhaseKeepMine();
+            const needsBodyChoice = await handlePhaseKeepMine();
             draft.drop();
+            if (
+              needsBodyChoice &&
+              entryPhaseConflict &&
+              !isDraftConflict(entryPhaseConflict)
+            ) {
+              throw new AlreadyNotifiedSaveError(
+                "The shared conflict is still open",
+              );
+            }
           }}
           onReload={handlePhaseReload}
         />
