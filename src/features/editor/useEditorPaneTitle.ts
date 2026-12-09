@@ -139,23 +139,6 @@ export function useEditorPaneTitle({
             snapshot.binding.loadedVersion,
             snapshot.binding.loadedVersion,
           );
-        } else {
-          const binding = {
-            kind: "codex",
-            id: nodeId,
-            phaseId: null,
-            loadedVersion: outcome.version,
-          } as const;
-          announcePersistedBinding(
-            documentKeyFromBinding(binding),
-            editorInstanceIdRef.current,
-            binding,
-            undefined,
-            undefined,
-            undefined,
-            // 版を渡さない改名は書く直前の行と照合する。それは書いた版の 1 つ前。
-            outcome.version - 1,
-          );
         }
       } else if (contentType === "snippet") {
         if (
@@ -391,10 +374,15 @@ export function useEditorPaneTitle({
     editorInstanceIdRef,
   ]);
 
+  const followsCodexTitle =
+    contentType === "codex" &&
+    !titleController.dirty &&
+    titleDraft === titleController.persistedValue;
   return {
     titleEditing: titleEditingCurrentDocument,
-    titleDraft,
+    titleDraft: followsCodexTitle ? editorTitle : titleDraft,
     setTitleDraft(value: string) {
+      if (followsCodexTitle) titleController.reset(editorTitle);
       titleController.markDirty(value.trim() ? value : editorTitle);
       updateTitleDraft(value);
     },

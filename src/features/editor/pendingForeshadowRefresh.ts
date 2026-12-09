@@ -1,4 +1,5 @@
 import type { Editor } from "@tiptap/core";
+import { FORESHADOW_VERSIONS_META } from "@/features/foreshadow/marks/foreshadowHistoryVersions";
 import { refreshForeshadowPayoffMarkVersions } from "@/features/foreshadow/saveAnchors";
 import type { ForeshadowRow } from "@/features/foreshadow/types";
 import { debugLog } from "@/lib/debugLog";
@@ -123,7 +124,10 @@ export function dispatchForeshadowRefresh(
   refreshForeshadowPayoffMarkVersions((apply) => {
     const tr = editor.state.tr;
     apply(tr);
-    if (tr.steps.length > 0) editor.view.dispatch(tr);
+    // 印が全部消えていても、受け取った版は画面に覚えさせる（取り消しで戻る印のため）。
+    if (tr.steps.length > 0 || tr.getMeta(FORESHADOW_VERSIONS_META)) {
+      editor.view.dispatch(tr);
+    }
   }, rows);
 }
 

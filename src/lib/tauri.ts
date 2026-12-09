@@ -99,6 +99,8 @@ export function isD2aEgressDenied(error: unknown): boolean {
 const CHAT_AGENT_IR_TIMEOUT_MS = 20_000;
 
 export type IpcInvokeErrorCode =
+  | "AI_SETTINGS_CONFLICT"
+  | "AI_KEY_DESTINATION_CHANGED"
   | "WORKSPACE_SWITCHING"
   | "TIMELAPSE_APPEND_AUTHORITY_CHANGED"
   | "WORKSPACE_QUARANTINED"
