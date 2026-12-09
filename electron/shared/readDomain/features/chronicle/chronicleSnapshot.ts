@@ -32,6 +32,7 @@ import type {
 // ───────── 出力上限（≤600 トークン gate の土台） ─────────
 const MAX_RECENT = 8;
 const MAX_OFFPAGE = 3;
+const MAX_LINKED_AFTER = 4;
 const MAX_CHARACTERS = 10;
 const TITLE_CAP = 40;
 const NOTE_CAP = 30;
@@ -219,6 +220,21 @@ function relTimeFor(
   );
 }
 
+function toSnapshotEvent(
+  e: EventRow,
+  relTime: string | null,
+  revealOf?: ReturnType<typeof chronicleRevealMarks>,
+): SnapshotEvent {
+  return {
+    eventId: e.id,
+    title: truncate(e.title, TITLE_CAP),
+    note: e.note ? truncate(e.note, NOTE_CAP) : null,
+    relTime,
+    precision: effectiveEventPrecision(e),
+    ...revealOf?.(e.id),
+  };
+}
+
 function deriveRecentEvents(
   anchor: ChronicleAnchor,
   events: EventRow[],
@@ -234,14 +250,27 @@ function deriveRecentEvents(
     )
     .sort((a, b) => compareChronicleEvents(b, a, calendar))
     .slice(0, MAX_RECENT)
-    .map((e) => ({
-      eventId: e.id,
-      title: truncate(e.title, TITLE_CAP),
-      note: e.note ? truncate(e.note, NOTE_CAP) : null,
-      relTime: relTimeFor(e, anchor, calendar, lang),
-      precision: effectiveEventPrecision(e),
-      ...revealOf(e.id),
-    }));
+    .map((e) =>
+      toSnapshotEvent(e, relTimeFor(e, anchor, calendar, lang), revealOf),
+    );
+}
+
+function pickLinkedAfterEvents(
+  events: readonly EventRow[],
+  calendar: ChronicleCalendar | null,
+  markOf: ReturnType<typeof chronicleSceneMarker>,
+): EventRow[] {
+  return events
+    .filter((e) => {
+      const { position, relation } = markOf(e);
+      return (
+        position === "current" &&
+        relation === "after" &&
+        effectiveEventPrecision(e) !== "unknown"
+      );
+    })
+    .sort((a, b) => compareChronicleEvents(a, b, calendar))
+    .slice(0, MAX_LINKED_AFTER);
 }
 
 function deriveUnresolvedCausal(
@@ -300,14 +329,9 @@ function deriveOffpageEvents(
       );
     })
     .slice(0, MAX_OFFPAGE)
-    .map((e) => ({
-      eventId: e.id,
-      title: truncate(e.title, TITLE_CAP),
-      note: e.note ? truncate(e.note, NOTE_CAP) : null,
-      relTime: relTimeFor(e, anchor, calendar, lang),
-      precision: effectiveEventPrecision(e),
-      ...revealOf(e.id),
-    }));
+    .map((e) =>
+      toSnapshotEvent(e, relTimeFor(e, anchor, calendar, lang), revealOf),
+    );
 }
 
 /**
@@ -511,7 +535,17 @@ export function assembleChronicleSnapshotText(args: {
       )
       .map((e) => e.id),
   );
-  const text = renderChronicleSnapshot(snapshot, args.lang, concurrentIds);
+  const linkedAfter = pickLinkedAfterEvents(args.events, args.calendar, markOf);
+  const revealView = args.revealSceneView;
+  const revealOf = revealView
+    ? chronicleRevealMarks(linkedAfter, () => revealView)
+    : undefined;
+  const text = renderChronicleSnapshot(
+    snapshot,
+    args.lang,
+    concurrentIds,
+    linkedAfter.map((e) => toSnapshotEvent(e, null, revealOf)),
+  );
   return text.trim() ? text : undefined;
 }
 
@@ -532,6 +566,8 @@ interface Labels {
   causalHeader: string;
   causalLine: (cause: string, effect: string) => string;
   offpageHeader: string;
+  linkedAfterHeader: string;
+  linkedAfterSuffix: string;
   unrevealedSuffix: string;
   unrevealedInstruction: string;
 }
@@ -554,6 +590,8 @@ const LABELS: Record<"ja" | "en", Labels> = {
     causalHeader: "未回収の因果:",
     causalLine: (c, e) => `「${c}」→ いずれ「${e}」`,
     offpageHeader: "本文未描写の背景:",
+    linkedAfterHeader: "今の場面に結び付いた出来事:",
+    linkedAfterSuffix: "（この場面の日付より後）",
     unrevealedSuffix: "（読者にはまだ明かされていない）",
     unrevealedInstruction:
       "まだ明かされていない出来事は、本文で、読者が知っていることとして書かない。",
@@ -581,6 +619,8 @@ const LABELS: Record<"ja" | "en", Labels> = {
     causalHeader: "Unresolved causes:",
     causalLine: (c, e) => `"${c}" → will lead to "${e}"`,
     offpageHeader: "Off-page background:",
+    linkedAfterHeader: "Events linked to the current scene:",
+    linkedAfterSuffix: " (after this scene's date)",
     unrevealedSuffix: " (not yet revealed to readers)",
     unrevealedInstruction:
       "Do not write events not yet revealed to readers as if readers already knew them.",
@@ -639,7 +679,8 @@ function renderAtLevel(
   snapshot: ChronicleSnapshot,
   L: Labels,
   o: RenderLevel,
-  concurrentIds?: ReadonlySet<string>,
+  concurrentIds: ReadonlySet<string> | undefined,
+  linkedAfter: readonly SnapshotEvent[],
 ): string {
   const lines: string[] = [];
   const precisionSuffix = (p: EventPrecision | null) =>
@@ -679,8 +720,11 @@ function renderAtLevel(
   }
 
   // 出来事行: タイトル（相対時間）（note）。相対時間は note より前・先に消えない。
-  const eventLine = (e: SnapshotEvent, includeDate = o.dates): string =>
-    `- ${e.title}${includeDate && e.relTime ? `（${e.relTime}）` : ""}${
+  const eventLine = (
+    e: SnapshotEvent,
+    dateSuffix = o.dates && e.relTime ? `（${e.relTime}）` : "",
+  ): string =>
+    `- ${e.title}${dateSuffix}${
       o.notes && e.note ? `（${e.note}）` : ""
     }${precisionSuffix(e.precision)}${unrevealed(e) ? L.unrevealedSuffix : ""}`;
 
@@ -694,7 +738,7 @@ function renderAtLevel(
   if (concurrent.length > 0) {
     lines.push(L.concurrentHeader, L.concurrentIntro);
     for (const e of concurrent) {
-      lines.push(eventLine(e, false));
+      lines.push(eventLine(e, ""));
     }
   }
 
@@ -715,13 +759,21 @@ function renderAtLevel(
     }
   }
 
+  if (linkedAfter.length > 0) {
+    lines.push(L.linkedAfterHeader);
+    for (const e of linkedAfter) {
+      lines.push(eventLine(e, L.linkedAfterSuffix));
+    }
+  }
+
   if (snapshot.time.source === "none" && lines.length > 0)
     lines.unshift(L.timeUndetermined);
 
   if (
     recent.some(unrevealed) ||
     concurrent.some(unrevealed) ||
-    offpage.some(unrevealed)
+    offpage.some(unrevealed) ||
+    linkedAfter.some(unrevealed)
   )
     lines.unshift(L.unrevealedInstruction);
 
@@ -741,11 +793,12 @@ export function renderChronicleSnapshot(
   snapshot: ChronicleSnapshot,
   lang: string,
   concurrentIds?: ReadonlySet<string>,
+  linkedAfter: readonly SnapshotEvent[] = [],
 ): string {
   const L = LABELS[lang === "en" ? "en" : "ja"];
   let out = "";
   for (const level of RENDER_LEVELS) {
-    out = renderAtLevel(snapshot, L, level, concurrentIds);
+    out = renderAtLevel(snapshot, L, level, concurrentIds, linkedAfter);
     if (estimateTokens(out) <= RENDER_TOKEN_BUDGET) return out;
   }
   return out;
