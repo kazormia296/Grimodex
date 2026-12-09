@@ -626,7 +626,7 @@ describe("agentApprovalResume", () => {
     expect(f.waits.size).toBe(0);
   });
 
-  it("returns superseded without invalidating the Interaction and releases the seat for a retry", async () => {
+  it("returns superseded after invalidating the Interaction and releases the reservation without a card", async () => {
     const f = await fixture();
     await expect(
       f.submit({
@@ -636,11 +636,23 @@ describe("agentApprovalResume", () => {
         },
       }),
     ).resolves.toEqual({ kind: "superseded" });
-    expect(f.transact).not.toHaveBeenCalled();
-    expect(f.invalidate).not.toHaveBeenCalled();
+    expect(f.transact).toHaveBeenCalledOnce();
+    expect(f.invalidate).toHaveBeenCalledExactlyOnceWith({
+      runId,
+      expectedVersion: f.saved.version,
+      interactionId,
+      interactionVersion: f.saved.interactionVersion,
+      outcome: "superseded",
+    });
+    expect(f.recorder.readInteraction(interactionId)?.status).toBe(
+      "superseded",
+    );
     expect(f.waits.size).toBe(0);
-    expect(f.recorder.readInteraction(interactionId)?.status).toBe("pending");
-    await expect(f.submit()).resolves.toEqual(opened);
+    expect(f.setTimer).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+    const reservation = f.runs.reserve(runKey, call);
+    expect(reservation).not.toBeNull();
+    reservation?.release();
   });
 
   it("unwinds a failed registration before retrying the same call", async () => {

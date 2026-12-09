@@ -538,28 +538,22 @@ export function createAgentApprovalExchange<
 
   const markFailed = async (
     request: AgentApprovalRequest,
-    live: LiveWait,
+    interactionId: string,
+    interactionVersion: number,
     outcome: "rejected" | "superseded",
-    resolution?: ApprovalResolution,
   ): Promise<"accepted" | "port_failed" | "aborted"> => {
     try {
-      await transact(live.run, request.signal, (expectedVersion) =>
-        outcome === "rejected"
-          ? dependencies.port.decideApproval({
-              runId: request.run.runId,
-              expectedVersion,
-              interactionId: live.info.interactionId,
-              interactionVersion: live.interactionVersion,
-              decision: resolution!,
-            })
-          : dependencies.port.invalidateApproval({
-              runId: request.run.runId,
-              expectedVersion,
-              interactionId: live.info.interactionId,
-              interactionVersion: live.interactionVersion,
-              outcome: "superseded",
-            }),
-      );
+      await transact(request.run, request.signal, (expectedVersion) => {
+        const input = {
+          runId: request.run.runId,
+          expectedVersion,
+          interactionId,
+          interactionVersion,
+        };
+        return outcome === "rejected"
+          ? dependencies.port.decideApproval({ ...input, decision: outcome })
+          : dependencies.port.invalidateApproval({ ...input, outcome });
+      });
     } catch {
       return request.signal.aborted ? "aborted" : "port_failed";
     }
@@ -580,7 +574,12 @@ export function createAgentApprovalExchange<
     live: LiveWait,
   ): Promise<AgentApprovalExchangeOutcome<TGrant>> => {
     if (request.signal.aborted) return { kind: "aborted" };
-    const result = await markFailed(request, live, "superseded");
+    const result = await markFailed(
+      request,
+      live.info.interactionId,
+      live.interactionVersion,
+      "superseded",
+    );
     if (result === "aborted") return { kind: "aborted" };
     return result === "port_failed"
       ? { kind: "refused", reason: "port_failed" }
@@ -764,12 +763,22 @@ export function createAgentApprovalExchange<
     }
     if (settlement.kind === "aborted") return { kind: "aborted" };
     if (settlement.kind === "notification_failed") {
-      const result = await markFailed(captured, live, "superseded");
+      const result = await markFailed(
+        captured,
+        live.info.interactionId,
+        live.interactionVersion,
+        "superseded",
+      );
       if (result === "aborted") return { kind: "aborted" };
       return { kind: "refused", reason: "port_failed" };
     }
     if (settlement.decision === "rejected") {
-      const result = await markFailed(captured, live, "rejected", "rejected");
+      const result = await markFailed(
+        captured,
+        live.info.interactionId,
+        live.interactionVersion,
+        "rejected",
+      );
       if (result === "aborted") return { kind: "aborted" };
       return result === "port_failed"
         ? { kind: "refused", reason: "port_failed" }
@@ -987,7 +996,20 @@ export function createAgentApprovalExchange<
       const cardFacts = resolved.cardFacts;
       const target = snapshotObservation(resolved);
       if (lacksParticipantsBasis(toolName, target)) return unavailable;
-      if (!sameBasis(basis, target.basis)) return { kind: "superseded" };
+      if (!sameBasis(basis, target.basis)) {
+        if (
+          dependencies.isOwnerLive?.() === false ||
+          liveByInteraction.has(interactionId)
+        )
+          return unavailable;
+        const result = await markFailed(
+          captured,
+          interactionId,
+          interactionVersion,
+          "superseded",
+        );
+        return result === "accepted" ? { kind: "superseded" } : unavailable;
+      }
       if (
         typeof target.summary !== "string" ||
         summaryBytes(target.summary) > 64 * 1024 ||

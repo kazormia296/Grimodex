@@ -386,7 +386,7 @@ export const useSnippetStore = create<SnippetState>()((set, get) => ({
       if (e instanceof SnippetVersionConflictError) {
         // 非破壊: store も timelapse も触らず、呼び出し側に再読み込みを促す。
         snippetEditConflictHandler(id);
-        return SAVE_NOT_PERSISTED;
+        return notPersistedBecause(e);
       }
       if (!notifyIfWorkspaceQuarantined(e)) {
         toast.error(i18next.t("snippets.store.updateFailed"));
