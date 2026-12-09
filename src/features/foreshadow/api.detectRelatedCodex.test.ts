@@ -1,6 +1,7 @@
 import { describe, expect, it, beforeEach, vi } from "vitest";
 import { useCodexStore } from "@/features/codex/codexStore";
 import type { CodexEntry } from "@/features/codex/api";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 vi.mock("@/features/chat/chatApi", () => ({
   sendChatMessageWithThinking: vi.fn(),
@@ -120,6 +121,26 @@ describe("detectRelatedCodex", () => {
 
     expect(result.map((e) => e.id)).toEqual(["c-1"]);
   });
+  it("文書の概要は平文で 3000 字の上限を数え、空段落は含めない", async () => {
+    const name = "テスト項目";
+    const plain = `一行目\n${"あ".repeat(2960)}`;
+    const document = summaryDocFromPlain(` ${plain} `);
+    expect(`- ${name}: ${document}\n`.length).toBeGreaterThan(3000);
+    expect(`- ${name}: ${plain}\n`.length).toBeLessThanOrEqual(3000);
+    setEntries([
+      makeEntry({
+        id: "c-empty",
+        name: "空の項目",
+        summary: summaryDocFromPlain(""),
+      }),
+      makeEntry({ name, summary: document }),
+    ]);
+
+    await expect(detectRelatedCodex(`空の項目と${name}`)).resolves.toEqual([
+      { id: "c-1", name, summary: plain },
+    ]);
+  });
+
   describe("Phase 解決後の hidden（伏線の提案の AI）", () => {
     const now = "2026-01-01T00:00:00.000Z";
     const node = (id: string, sortOrder: string) => ({

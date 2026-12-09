@@ -1,4 +1,5 @@
 import type { Edge, Node } from "@xyflow/react";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { layoutFor } from "./layouts";
 import type { LayoutUserEdge } from "./layouts/types";
 import { posToNodeKey } from "./layouts/posToNodeKey";
@@ -375,7 +376,7 @@ export function buildMapNodesFromData(input: BoardToReactFlowInput): Node[] {
           data: {
             name: e.name,
             type: e.type,
-            summary: e.summary ?? "",
+            summary: summaryPlain(e.summary ?? ""),
             color: "#534AB7",
             tagsCache: e.tagsCache ?? null,
             icon: e.icon ?? null,

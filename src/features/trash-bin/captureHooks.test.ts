@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import {
   captureCodexDeletion,
   captureForeshadowDeletion,
@@ -185,6 +186,31 @@ describe("captureSceneDeletion", () => {
 });
 
 describe("captureCodexDeletion", () => {
+  it("空段落の概要と空の本文ならゴミ箱に入れない", () => {
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex({ summary: summaryDocFromPlain(""), content: "{}" }),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-cx",
+    });
+    expect(enqueueSpy).not.toHaveBeenCalled();
+  });
+
+  it("概要のラベルは平文にし、payload には保存値を残す", () => {
+    const summary = summaryDocFromPlain("テストの概要");
+    captureCodexDeletion({
+      projectId: "p",
+      entry: makeCodex({ name: "", summary, content: "{}" }),
+      categoryLabel: null,
+      iconName: null,
+      tempId: "tmp-cx",
+    });
+    const [input] = enqueueSpy.mock.calls[0];
+    expect(input.previewText).toBe("テストの概要");
+    expect((input.payload as CodexEntryPayload).summary).toBe(summary);
+  });
+
   it("CodexEntryPayload を組み立てて enqueuePending を呼ぶ", () => {
     captureCodexDeletion({
       projectId: "p",

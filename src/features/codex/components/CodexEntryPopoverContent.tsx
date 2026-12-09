@@ -1,5 +1,6 @@
 import { ExternalLink, EyeOff } from "lucide-react";
 import type { CodexEntry } from "@/features/codex/api";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import { iconToDataUrl } from "../iconUtils";
 
 /**
@@ -29,6 +30,7 @@ export function CodexEntryPopoverContent({
   spoilerNote,
 }: CodexEntryPopoverContentProps) {
   const safeIcon = iconToDataUrl(entry.icon);
+  const summary = summaryPlain(resolvedSummary ?? entry.summary ?? "");
   return (
     <>
       <div className="mb-1.5 flex items-center gap-2">
@@ -57,9 +59,9 @@ export function CodexEntryPopoverContent({
           {phaseLabel}
         </span>
       )}
-      {(resolvedSummary ?? entry.summary) && (
+      {summary && (
         <p className="mb-2 line-clamp-3 text-xs text-muted-foreground">
-          {resolvedSummary ?? entry.summary}
+          {summary}
         </p>
       )}
       {spoilerNote && (

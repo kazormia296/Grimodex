@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { useSettingsStore } from "@/features/settings/settingsStore";
 import { DEFAULT_SETTINGS } from "@/features/settings/types";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 const mockSendChatMessageWithThinking = vi.hoisted(() => vi.fn());
 
@@ -71,6 +72,30 @@ describe("proposePastSetups", () => {
     };
 
     await expect(proposePastSetups(req)).resolves.toEqual([]);
+  });
+
+  it("文書の概要を提案のプロンプトに平文で渡す", async () => {
+    mockSendChatMessageWithThinking.mockResolvedValue({
+      text: '{"candidates":[]}',
+    });
+    await proposePastSetups({
+      intent: "テスト",
+      payoffSceneId: "scene-1",
+      payoffExcerpt: "一行目",
+      pastScenes: [],
+      relatedCodex: [
+        {
+          id: "c-1",
+          name: "テスト項目",
+          summary: summaryDocFromPlain("テストの概要"),
+        },
+      ],
+    });
+
+    const prompt =
+      mockSendChatMessageWithThinking.mock.calls[0]?.[0][0].content;
+    expect(prompt).toContain("- テスト項目: テストの概要");
+    expect(prompt).not.toContain('"type":"doc"');
   });
 
   it("includes foreshadow custom prompt instruction from settings", async () => {

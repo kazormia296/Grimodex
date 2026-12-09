@@ -32,6 +32,7 @@ pub fn now_rfc3339_millis() -> String {
 }
 
 pub mod authorship_count;
+pub mod authorship_count_html;
 pub mod canonical_json;
 pub mod change_events;
 pub mod chronicle_calendar;

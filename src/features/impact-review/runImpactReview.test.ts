@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { CodexSnapshot } from "./diff";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 
 // --- module mocks ---------------------------------------------------------
 vi.mock("./snapshot", () => ({ buildCodexSnapshot: vi.fn() }));
@@ -152,6 +153,55 @@ describe("runImpactReview", () => {
     ).toBe(true);
     // baseline only advances AFTER the run completes (onDone)
     expect(saveBaseline).not.toHaveBeenCalled();
+  });
+
+  it("sends a plain summary diff while retaining the stored summary for the baseline", async () => {
+    const current = {
+      ...snap,
+      summary: summaryDocFromPlain("テストの概要\n二行目"),
+    };
+    vi.mocked(buildCodexSnapshot).mockResolvedValue({
+      snapshot: current,
+      projectId: "p1",
+      entryType: "character",
+      entryName: snap.name,
+      sourceRevision,
+      contextMode: "mentioned",
+      hasRestrictedPhases: false,
+    });
+    vi.mocked(getBaseline).mockResolvedValue({
+      ...current,
+      summary: summaryDocFromPlain("一行目"),
+    });
+    vi.mocked(narrowCandidateScenes).mockResolvedValue([
+      { sceneId: "s1", score: 1, matchedBy: ["dense"] },
+    ]);
+    vi.mocked(runPostEffectMulti).mockResolvedValue({
+      runId: "r1",
+      cleanup: () => {},
+    });
+
+    expect((await runImpactReview("e1")).status).toBe("started");
+    const [req, callbacks] = vi.mocked(runPostEffectMulti).mock.calls[0];
+    expect(JSON.parse(req.scenes[0].codex_payload_json).changes).toEqual([
+      {
+        field: "summary",
+        name: null,
+        old: "一行目",
+        new: "テストの概要\n二行目",
+      },
+    ]);
+    expect(req.scenes[0].codex_payload_json).not.toContain(
+      '\\"type\\":\\"doc\\"',
+    );
+    await callbacks.onDone?.({ run_id: "r1", annotation_count: 0 });
+    expect(saveBaseline).toHaveBeenCalledWith(
+      "p1",
+      "e1",
+      current,
+      undefined,
+      sourceRevision,
+    );
   });
 
   it("fetches scene texts in a single batched query, preserving candidate order", async () => {

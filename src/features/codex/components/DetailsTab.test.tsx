@@ -7,6 +7,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "../api";
 import type { CodexEntryPhase } from "../phaseApi";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -218,6 +219,53 @@ describe("DetailsTab Phase preview", () => {
       "true",
     );
   });
+
+  it("同じ平文の Phase プレビューと文書の base を差分として表示しない", () => {
+    const summary = summaryDocFromPlain(phase.summaryOverride ?? "");
+    const { container } = render(
+      <DetailsTab
+        entry={{ ...entry, summary }}
+        summary={summary}
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId("codex-detail-summary")).toHaveValue(summary);
+    expect(container.textContent).not.toContain("Base:");
+  });
+
+  it.each([true, false])(
+    "Base の概要を平文で表示する (preview=%s)",
+    (preview) => {
+      if (!preview) codexState.previewPhaseByEntry = {};
+      const summary = summaryDocFromPlain("テストの概要");
+      phaseState.phasesByEntry = {
+        "entry-1": [
+          { ...phase, summaryOverride: summaryDocFromPlain("一行目") },
+        ],
+      };
+      render(
+        <DetailsTab
+          entry={{ ...entry, summary }}
+          summary={summary}
+          onSummaryChange={vi.fn()}
+          onContentChange={vi.fn()}
+        />,
+      );
+
+      const base = screen.getByText("Base: テストの概要");
+      expect(base).toBeInTheDocument();
+      if (preview) {
+        expect(screen.getByText("一行目")).toBeInTheDocument();
+        expect(base.parentElement).not.toHaveTextContent('"type":"doc"');
+      } else {
+        expect(
+          screen.getByPlaceholderText("このフェーズ以降の概要..."),
+        ).toHaveValue(summaryDocFromPlain("一行目"));
+      }
+    },
+  );
 
   it("carries the store's onFailure cause on the Phase save error", async () => {
     codexState.previewPhaseByEntry = {};
