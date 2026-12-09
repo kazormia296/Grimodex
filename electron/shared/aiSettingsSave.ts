@@ -72,7 +72,7 @@ export function saveAiSettings(
     const keys = Object.keys(recordOrEmpty(settings));
     const toggle = keys.length === 1 && keys[0] === "modelInfoAutoUpdate";
     // 保存値の file が壊れていたら、照合も重ね合わせもせず、画面の値を書く。
-    if (broken?.() || before === undefined || toggle) {
+    if (toggle || broken?.() || before === undefined) {
       await write(settings);
       return null;
     }

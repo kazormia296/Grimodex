@@ -269,6 +269,13 @@ describe("AI settings writeback through main dispatch", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
+  it("does not look at the saved file for a toggle that never writes it", async () => {
+    const setAsideBroken = vi.fn(() => true);
+    const { save } = setup(setAsideBroken);
+    await save({ modelInfoAutoUpdate: false }, original);
+    expect(setAsideBroken).not.toHaveBeenCalled();
+  });
+
   // Native は読み直しで、無い sampling を null で補う。中身の null は利用者の値。
   it("treats only a filled-in null sampling as missing", () => {
     expect(

@@ -54,11 +54,28 @@ describe("setAsideBrokenAiSettings", () => {
     '{"clientSecret":"fixture-value"',
     '{"access_token":"fixture-value"',
     '{"note":"sk-fixture-value"',
+    '{"note":"use sk-fixture-value here"',
+    '{"\\u0061piKey":"fixture-value"',
   ])("does not copy a file that mixes in a key: %s", (content) => {
     writeFileSync(file(), content);
     expect(setAsideBrokenAiSettings(dir)).toBe(true);
     expect(names()).toEqual(["ai-settings.json"]);
     expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("copies a file that only has model names like task-…", () => {
+    writeFileSync(file(), '{"model":"task-fixture-value-long","provider":"o');
+    expect(setAsideBrokenAiSettings(dir)).toBe(true);
+    expect(names()).toContain("ai-settings.json.broken");
+  });
+
+  it("treats invalid UTF-8 as broken, since Native reads defaults for it", () => {
+    const bytes = Buffer.from([
+      0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xff, 0x22, 0x7d,
+    ]);
+    writeFileSync(file(), bytes);
+    expect(setAsideBrokenAiSettings(dir)).toBe(true);
+    expect(readFileSync(copy())).toEqual(bytes);
   });
 
   it("copies a file whose sampling only names stop tokens", () => {
