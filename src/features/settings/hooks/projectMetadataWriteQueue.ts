@@ -1,8 +1,17 @@
+import {
+  applyAiPolicyChange,
+  disablingPart,
+  wantedPart,
+  type AiPolicyChange,
+  type AiPolicySeen,
+} from "@/features/ai-policy/policyChange";
 import { updateProject } from "@/features/project/api";
 import {
   getCurrentProjectId,
   useProjectStore,
 } from "@/features/project/projectStore";
+import { isReachedByOwnWrites } from "@/features/project/projectVersion";
+import { reloadProjectListEventually } from "@/features/project/reloadProjectList";
 import {
   captureMutationAuthority,
   isCurrentMutationAuthority,
@@ -13,6 +22,7 @@ import {
   registerQuiescenceProvider,
 } from "@/lib/quiescenceProviders";
 import { canScheduleQuiescenceMutation } from "@/application/lifecycle/quiescenceLease";
+import { rootCause } from "@/lib/debugLog";
 
 export type ProjectMetadataField =
   | "title"
@@ -24,23 +34,31 @@ export type ProjectMetadataField =
   | "aiInstructions"
   | "outline"
   | "targetReaders"
-  | "aiPolicy"
   | "phaseResolutionMode";
+
+/** AI 使用方針は丸ごとの値では受けない（`scheduleAiPolicyChange`）。 */
+type QueueField = ProjectMetadataField | "aiPolicy";
 
 // Keep the patch shape coupled to the Native project writer's accepted
 // fields. In particular, `title` is non-null at that boundary even though
 // the generic settings control accepts nullable values for other fields.
-type ProjectMetadataPatch = Parameters<typeof updateProject>[1];
-type PersistCallbacks = Partial<Record<ProjectMetadataField, () => void>>;
-type FailureCallbacks = Partial<
-  Record<ProjectMetadataField, (error: unknown) => void>
->;
-type GenerationByField = Partial<Record<ProjectMetadataField, number>>;
+type ProjectMetadataPatch = Omit<
+  Parameters<typeof updateProject>[1],
+  "aiPolicy"
+> & { aiPolicy?: AiPolicyChange };
+type PersistCallbacks = Partial<Record<QueueField, () => void>>;
+type FailureCallbacks = Partial<Record<QueueField, (error: unknown) => void>>;
+type GenerationByField = Partial<Record<QueueField, number>>;
+
+const AI_POLICY_WRITE_ATTEMPTS = 3;
+const AI_POLICY_OFF_RETRIES = 3;
+const AI_POLICY_OFF_RETRY_MS = 1000;
 
 interface PendingProjectMetadataWrite {
   authority: MutationAuthority;
   projectId: string;
   patch: ProjectMetadataPatch;
+  policySeen?: AiPolicySeen;
   generationByField: GenerationByField;
   onPersistByField: PersistCallbacks;
   onFailureByField: FailureCallbacks;
@@ -51,16 +69,19 @@ interface ProjectMetadataWriteLane {
   projectId: string;
   pending: PendingProjectMetadataWrite | null;
   failed: PendingProjectMetadataWrite | null;
-  latestGenerationByField: Map<ProjectMetadataField, number>;
+  latestGenerationByField: Map<QueueField, number>;
   failure: unknown;
+  /** 残ったオフを、操作を待たずに書き直せる残りの回数。 */
+  offRetriesLeft: number;
   timer: ReturnType<typeof setTimeout> | null;
   running: Promise<void> | null;
 }
 
 const lanesByKey = new Map<string, ProjectMetadataWriteLane>();
-
-function patchFields(patch: ProjectMetadataPatch): ProjectMetadataField[] {
-  return Object.keys(patch) as ProjectMetadataField[];
+/** 再試行に残さなかった失敗。実行中の flush に 1 回だけ伝える。 */
+let unretriedFailures: unknown[] = [];
+function patchFields(patch: ProjectMetadataPatch): QueueField[] {
+  return Object.keys(patch) as QueueField[];
 }
 
 function hasPatch(patch: ProjectMetadataPatch): boolean {
@@ -77,6 +98,7 @@ function getLane(key: string, projectId: string): ProjectMetadataWriteLane {
       failed: null,
       latestGenerationByField: new Map(),
       failure: undefined,
+      offRetriesLeft: AI_POLICY_OFF_RETRIES,
       timer: null,
       running: null,
     };
@@ -95,7 +117,13 @@ function mergeWrites(
     patch: {
       ...(base?.patch ?? {}),
       ...overlay.patch,
+      ...(base?.patch.aiPolicy && overlay.patch.aiPolicy
+        ? {
+            aiPolicy: { ...base.patch.aiPolicy, ...overlay.patch.aiPolicy },
+          }
+        : {}),
     },
+    policySeen: { ...base?.policySeen, ...overlay.policySeen },
     generationByField: {
       ...(base?.generationByField ?? {}),
       ...overlay.generationByField,
@@ -113,7 +141,7 @@ function mergeWrites(
 
 function withoutField(
   write: PendingProjectMetadataWrite,
-  field: ProjectMetadataField,
+  field: QueueField,
 ): PendingProjectMetadataWrite | null {
   const patch = { ...write.patch };
   delete patch[field];
@@ -175,25 +203,127 @@ function cleanupLaneIfIdle(lane: ProjectMetadataWriteLane): void {
 }
 
 async function executeProjectMetadataWrite(
+  lane: ProjectMetadataWriteLane,
   write: PendingProjectMetadataWrite,
 ): Promise<void> {
   if (!isCurrentMutationAuthority(write.authority)) {
     throw new Error("Project metadata write authority changed");
   }
-  const updated = await updateProject(write.projectId, write.patch);
+  const updated = await writePatch(lane, write);
   if (!updated) {
     throw new Error("Project metadata write target not found");
   }
   if (!isCurrentMutationAuthority(write.authority)) {
     throw new Error("Project metadata write authority changed");
   }
-  await useProjectStore.getState().refreshProjects();
+  if (write.patch.aiPolicy) {
+    // AI を止める判定は一覧の控えを読むので、読めるまで続ける。
+    await reloadProjectListEventually(() =>
+      isCurrentMutationAuthority(write.authority),
+    );
+  } else {
+    await useProjectStore.getState().refreshProjects();
+  }
   if (!isCurrentMutationAuthority(write.authority)) {
     throw new Error("Project metadata write authority changed");
   }
   for (const callback of Object.values(write.onPersistByField)) {
     callback?.();
   }
+}
+
+async function writePatch(
+  lane: ProjectMetadataWriteLane,
+  write: PendingProjectMetadataWrite,
+) {
+  const { aiPolicy: change, ...fields } = write.patch;
+  if (!change) return updateProject(write.projectId, fields);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await updateProject(write.projectId, fields, {
+        rebaseAiPolicy: (stored, version) => {
+          const wanted = wantedPart(change, (toggle) => {
+            const seen = write.policySeen?.[toggle];
+            return (
+              // 同じ窓の後のオフが待つ間は、古いオンを書かない。
+              lane.pending?.patch.aiPolicy?.[toggle] !== false &&
+              seen !== undefined &&
+              // 押した後にほかの窓が保存していたら、オンは書かない。
+              isReachedByOwnWrites(write.projectId, seen, version)
+            );
+          });
+          return stored !== null && Object.keys(wanted).length === 0
+            ? stored
+            : applyAiPolicyChange(stored, wanted);
+        },
+      });
+    } catch (error) {
+      // ほかの保存が先に入った時は、読み直して重ね直す。
+      if (
+        attempt >= AI_POLICY_WRITE_ATTEMPTS ||
+        !rootCause(error).includes("PROJECT_VERSION_MISMATCH")
+      ) {
+        throw error;
+      }
+    }
+  }
+}
+
+/**
+ * 後で操作なしに書き直す分。AI 使用方針は、オフにする側だけを残す。
+ */
+function retainedForRetry(
+  write: PendingProjectMetadataWrite,
+): PendingProjectMetadataWrite | null {
+  const change = write.patch.aiPolicy;
+  if (!change) return write;
+  const off = disablingPart(change);
+  return off
+    ? { ...write, patch: { ...write.patch, aiPolicy: off } }
+    : withoutField(write, "aiPolicy");
+}
+
+/** 後の変更が待っている時も、失敗したオフの操作は一緒に書く。 */
+function carryDisablingForward(
+  lane: ProjectMetadataWriteLane,
+  failed: PendingProjectMetadataWrite,
+): void {
+  const change = failed.patch.aiPolicy;
+  const waiting = lane.pending?.patch.aiPolicy;
+  if (!change || !lane.pending || !waiting) return;
+  lane.pending = {
+    ...lane.pending,
+    patch: {
+      ...lane.pending.patch,
+      aiPolicy: { ...disablingPart(change), ...waiting },
+    },
+  };
+}
+
+/**
+ * 残ったオフは、次の操作や切替を待たずに書き直す。切替や終了の前の保存は、
+ * 読み取りが閉じている間は通らない。
+ */
+function retryDisabling(lane: ProjectMetadataWriteLane): void {
+  if (lane.timer || lane.pending || !lane.failed?.patch.aiPolicy) return;
+  if (lane.offRetriesLeft <= 0) return;
+  lane.timer = setTimeout(() => {
+    lane.timer = null;
+    const failed = lane.failed;
+    if (!failed?.patch.aiPolicy) return;
+    if (!canScheduleQuiescenceMutation()) return retryDisabling(lane);
+    lane.offRetriesLeft -= 1;
+    let policyOnly: PendingProjectMetadataWrite | null = failed;
+    for (const field of patchFields(failed.patch)) {
+      if (field !== "aiPolicy" && policyOnly) {
+        policyOnly = withoutField(policyOnly, field);
+      }
+    }
+    lane.failed = withoutField(failed, "aiPolicy");
+    if (!lane.failed) lane.failure = undefined;
+    lane.pending = policyOnly;
+    void startLane(lane).catch(() => {});
+  }, AI_POLICY_OFF_RETRY_MS);
 }
 
 function notifyWriteFailure(
@@ -221,7 +351,7 @@ function startLane(lane: ProjectMetadataWriteLane): Promise<void> {
     lane.timer = null;
   }
 
-  const execution = executeProjectMetadataWrite(write);
+  const execution = executeProjectMetadataWrite(lane, write);
   const tracked = execution
     .then(() => {
       // A successful newer generation makes any same-field failed generation
@@ -234,12 +364,17 @@ function startLane(lane: ProjectMetadataWriteLane): Promise<void> {
       // lifecycle recovery; otherwise a later successful value could be
       // overwritten by this old failure on the next flush.
       const recoverable = retainLatestGenerations(lane, write);
-      if (recoverable) {
-        lane.failed = mergeWrites(lane.failed, recoverable);
+      carryDisablingForward(lane, write);
+      const retained = recoverable ? retainedForRetry(recoverable) : null;
+      if (retained) {
+        lane.failed = mergeWrites(lane.failed, retained);
         lane.failure = error;
-        notifyWriteFailure(recoverable, error);
       } else if (!lane.failed) {
         lane.failure = undefined;
+      }
+      if (recoverable) {
+        if (retained !== recoverable) unretriedFailures.push(error);
+        notifyWriteFailure(recoverable, error);
       }
       throw error;
     })
@@ -250,6 +385,8 @@ function startLane(lane: ProjectMetadataWriteLane): Promise<void> {
       if (lane.pending && lane.timer === null) {
         void startLane(lane).catch(() => {});
       } else {
+        // 別の項目の保存は書き直しの予定を消すので、終わるたびに立て直す。
+        retryDisabling(lane);
         cleanupLaneIfIdle(lane);
       }
     });
@@ -257,13 +394,45 @@ function startLane(lane: ProjectMetadataWriteLane): Promise<void> {
   return tracked;
 }
 
-export function scheduleProjectMetadataWrite(options: {
-  projectId: string;
-  field: ProjectMetadataField;
-  value: string | null;
+interface ScheduleCallbacks {
   onPersist?: () => void;
   onFailure?: (error: unknown) => void;
-}): void {
+}
+
+export function scheduleProjectMetadataWrite(
+  options: {
+    projectId: string;
+    field: ProjectMetadataField;
+    value: string | null;
+  } & ScheduleCallbacks,
+): void {
+  schedule(options, options.field, options.value);
+}
+
+export function scheduleAiPolicyChange(
+  options: {
+    projectId: string;
+    change: AiPolicyChange;
+    /** 押した時に画面が見ていた作品の版。 */
+    seen: string;
+  } & ScheduleCallbacks,
+): void {
+  schedule(
+    options,
+    "aiPolicy",
+    options.change,
+    Object.fromEntries(
+      Object.keys(options.change).map((toggle) => [toggle, options.seen]),
+    ),
+  );
+}
+
+function schedule(
+  options: { projectId: string } & ScheduleCallbacks,
+  field: QueueField,
+  value: string | null | AiPolicyChange,
+  policySeen?: AiPolicySeen,
+): void {
   if (!canScheduleQuiescenceMutation()) return;
   const authority = captureMutationAuthority(
     options.projectId,
@@ -275,14 +444,18 @@ export function scheduleProjectMetadataWrite(options: {
     options.projectId,
   ].join("\u0000");
   const lane = getLane(key, options.projectId);
-  const generation = (lane.latestGenerationByField.get(options.field) ?? 0) + 1;
-  lane.latestGenerationByField.set(options.field, generation);
+  lane.offRetriesLeft = AI_POLICY_OFF_RETRIES;
+  const generation = (lane.latestGenerationByField.get(field) ?? 0) + 1;
+  lane.latestGenerationByField.set(field, generation);
+  // 失敗して残っているオフの操作は、別のトグルの変更で捨てない。
+  const carried =
+    field === "aiPolicy" ? lane.failed?.patch.aiPolicy : undefined;
 
   // A newer value for the same field supersedes a failed value, but a failed
   // value for another field remains recoverable and will be retried with the
   // next Project-level patch.
   if (lane.failed) {
-    lane.failed = withoutField(lane.failed, options.field);
+    lane.failed = withoutField(lane.failed, field);
     if (!lane.failed) lane.failure = undefined;
   }
 
@@ -290,10 +463,13 @@ export function scheduleProjectMetadataWrite(options: {
   const next: PendingProjectMetadataWrite = {
     authority,
     projectId: options.projectId,
-    patch: { [options.field]: options.value } as ProjectMetadataPatch,
-    generationByField: { [options.field]: generation },
-    onPersistByField: { [options.field]: options.onPersist },
-    onFailureByField: { [options.field]: options.onFailure },
+    patch: {
+      [field]: carried ? { ...carried, ...(value as AiPolicyChange) } : value,
+    } as ProjectMetadataPatch,
+    policySeen,
+    generationByField: { [field]: generation },
+    onPersistByField: { [field]: options.onPersist },
+    onFailureByField: { [field]: options.onFailure },
   };
   lane.pending = mergeWrites(lane.pending, next);
   lane.timer = setTimeout(() => {
@@ -303,6 +479,7 @@ export function scheduleProjectMetadataWrite(options: {
 }
 
 export async function flushProjectMetadataWrites(): Promise<void> {
+  unretriedFailures = [];
   while (true) {
     const lanes = [...lanesByKey.values()];
     for (const lane of lanes) {
@@ -337,9 +514,14 @@ export async function flushProjectMetadataWrites(): Promise<void> {
         (lane) => lane.pending === null && lane.running === null,
       )
     ) {
-      const failures = currentLanes.flatMap((lane) =>
-        lane.failed && lane.failure !== undefined ? [lane.failure] : [],
-      );
+      const failures = [
+        ...new Set([
+          ...currentLanes.flatMap((lane) =>
+            lane.failed && lane.failure !== undefined ? [lane.failure] : [],
+          ),
+          ...unretriedFailures,
+        ]),
+      ];
       if (failures.length > 0) {
         throw new AggregateError(
           failures,
@@ -358,6 +540,7 @@ function discardProjectMetadataWrites(): void {
     if (lane.timer) clearTimeout(lane.timer);
   }
   lanesByKey.clear();
+  unretriedFailures = [];
 }
 
 registerQuiescenceProvider({
