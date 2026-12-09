@@ -447,6 +447,40 @@ it.each([
   },
 );
 
+it.each(["rejected", "superseded"] as const)(
+  "%s／failed の書き込みは固定のエラー結果を返す",
+  async (interaction) => {
+    const { deps, input, interactionState } = fixture();
+    input.checkpoint.conversation[0].results = [];
+    input.ledger[0] = {
+      ...ledgerRow("call", "update_foreshadow"),
+      capabilityState: "awaiting_approval",
+      executionState: "failed",
+    };
+    interactionState.mockReturnValue(interaction);
+    const text = input.fixedTexts[`fixed_${interaction}`];
+    expect(await assembleBatchResume(deps, input)).toMatchObject({
+      kind: "ok",
+      hasReissueCard: false,
+      batch: {
+        turns: [
+          {
+            results: [
+              {
+                toolUseId: "call",
+                content: `Error: ${text}`,
+                summary: text,
+                isError: true,
+                tokensUsed: 0,
+              },
+            ],
+          },
+        ],
+      },
+    });
+  },
+);
+
 function deepFreeze(value: unknown): void {
   if (value !== null && typeof value === "object") {
     Object.values(value).forEach(deepFreeze);
