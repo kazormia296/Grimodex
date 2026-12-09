@@ -4,7 +4,12 @@ import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { TagPill } from "./TagPill";
-import { listCodexTags, createCodexTag, deleteCodexTag } from "../tagApi";
+import {
+  listCodexTags,
+  createCodexTag,
+  deleteCodexTag,
+  isCodexTagAttached,
+} from "../tagApi";
 import type { CodexTag } from "../tagApi";
 import {
   applyEntityTagChange,
@@ -248,35 +253,46 @@ export function TagSelector({
     setShowCreate(false);
 
     // Atomic: tag definition creation + association in one history entry.
-    // Undo deletes both the association and the tag definition.
+    // Undo removes the association, and the definition too unless it has
+    // since been attached elsewhere.
     if (!useGlobalHistoryStore.getState().isReplaying) {
       const cap = {
         tag: { ...tag },
         entryId,
+        // この段がこの項目に付けた時だけ、取り消しで外す。
+        attached: applied.added.includes(tag.id),
       };
       useGlobalHistoryStore.getState().push({
         kind: "tags",
         label: t("codex.tag.historyCreate"),
         async undo() {
           const result = await applyChange(cap.entryId, {
-            remove: [cap.tag.id],
+            remove: cap.attached ? [cap.tag.id] : [],
           });
-          await deleteCodexTag(cap.tag.id);
-          setAllTags((prev) => prev.filter((t) => t.id !== cap.tag.id));
+          // 後から別の項目や断片にも付いていれば、定義は残す。
+          if (!(await isCodexTagAttached(cap.tag.id))) {
+            await deleteCodexTag(cap.tag.id);
+            setAllTags((prev) => prev.filter((t) => t.id !== cap.tag.id));
+          }
           showApplied(result);
         },
         async redo() {
-          await createCodexTag({
-            id: cap.tag.id,
-            projectId: cap.tag.projectId,
-            name: cap.tag.name,
-            color: cap.tag.color ?? undefined,
-            typeFilter: cap.tag.typeFilter
-              ? JSON.parse(cap.tag.typeFilter)
-              : undefined,
-          });
-          setAllTags((prev) => [...prev, cap.tag]);
-          showApplied(await applyChange(cap.entryId, { add: [cap.tag.id] }));
+          const defined = await listCodexTags(cap.tag.projectId);
+          if (!defined.some((t) => t.id === cap.tag.id)) {
+            await createCodexTag({
+              id: cap.tag.id,
+              projectId: cap.tag.projectId,
+              name: cap.tag.name,
+              color: cap.tag.color ?? undefined,
+              typeFilter: cap.tag.typeFilter
+                ? JSON.parse(cap.tag.typeFilter)
+                : undefined,
+            });
+            setAllTags((prev) => [...prev, cap.tag]);
+          }
+          const redone = await applyChange(cap.entryId, { add: [cap.tag.id] });
+          cap.attached = redone.added.includes(cap.tag.id);
+          showApplied(redone);
         },
       });
     }

@@ -33,10 +33,12 @@ export function GridCardMenu({ nodeId, onDelete }: Props) {
 
   async function handleToggleLabel(labelId: string) {
     const current = useLabelStore.getState().nodeLabels[nodeId] ?? [];
-    const next = current.includes(labelId)
-      ? current.filter((id) => id !== labelId)
-      : [...current, labelId];
-    await useLabelStore.getState().setNodeLabels(nodeId, next);
+    await useLabelStore
+      .getState()
+      .changeNodeLabels(
+        nodeId,
+        current.includes(labelId) ? { remove: [labelId] } : { add: [labelId] },
+      );
   }
 
   return (

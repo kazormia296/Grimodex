@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AgentApprovalCard } from "../shared/agentApprovalWire.js";
-import type { AgentApprovalCardFacts } from "./agentApprovalCard.js";
+import type {
+  AgentApprovalCardFacts,
+  AgentApprovalCardResult,
+} from "./agentApprovalCard.js";
 import { buildAgentApprovalCard } from "./agentApprovalCardDispatch.js";
 import {
   AGENT_APPROVAL_CAPABILITY_TTL_MS,
@@ -18,6 +21,7 @@ import type {
 } from "./agentRunRecorderPort.js";
 import { FakeAgentRunApprovalPort } from "./agentRunApprovalPort.fake.js";
 import type { AgentEventDeleteExpected } from "./agentApprovalProtectedTools.js";
+import { agentToolInputDigest } from "./agentToolInputDigest.js";
 
 interface TestGrant {
   readonly capability: string;
@@ -53,6 +57,7 @@ function makeFixture(
     readonly input?: Record<string, unknown>;
     readonly target?: AgentApprovalTarget | null;
     readonly observed?: AgentApprovalRequest["observed"];
+    readonly isOwnerLive?: AgentApprovalExchangeDependencies<TestGrant>["isOwnerLive"];
     readonly isPolicyAllowed?: AgentApprovalExchangeDependencies<TestGrant>["isPolicyAllowed"];
     readonly inputDigest?: AgentApprovalExchangeDependencies<TestGrant>["inputDigest"];
     readonly readTarget?: AgentApprovalExchangeDependencies<TestGrant>["readTarget"];
@@ -109,6 +114,7 @@ function makeFixture(
   const activated: TestGrant[] = [];
   const dependencies: AgentApprovalExchangeDependencies<TestGrant> = {
     port,
+    isOwnerLive: options.isOwnerLive,
     isPolicyAllowed: options.isPolicyAllowed ?? vi.fn(() => true),
     inputDigest: options.inputDigest ?? vi.fn(() => "digest-1"),
     readTarget:
@@ -192,6 +198,342 @@ function makeFixture(
     },
   };
 }
+
+describe("reopening a saved approval", () => {
+  const query = {
+    senderId: 11,
+    projectId: "project-1",
+    interactionId: "saved",
+  };
+  const card = {
+    layout: "fields",
+    toolName: "update_event",
+    target: null,
+    fields: [],
+  } satisfies AgentApprovalCard;
+
+  async function savedApproval(
+    options: Parameters<typeof makeFixture>[0] = {},
+    savedBasis = defaultTarget.basis,
+  ) {
+    const f = makeFixture({
+      inputDigest: agentToolInputDigest,
+      buildCard: vi.fn(() => ({ kind: "card", card }) as const),
+      ...options,
+    });
+    const { run, signal, executionId, toolCallId, toolName, modelInput } =
+      f.request;
+    const argsDigest = agentToolInputDigest(toolName, modelInput)!;
+    const ledgerEntry: AgentRunLedgerEntry = {
+      executionId,
+      toolCallId,
+      name: toolName,
+      canonicalArgs: modelInput,
+      argsDigest,
+      chatMessageId: "saved-message",
+      mainOwnedProvenanceId: "",
+      model: "saved-model",
+      capabilityState: "awaiting_approval",
+      executionState: "pending",
+    };
+    await f.port.appendToolCalls(run.runId, [ledgerEntry]);
+    await run.transact((expectedVersion) =>
+      f.port.openApproval({
+        runId: run.runId,
+        expectedVersion,
+        interactionId: query.interactionId,
+        executionId,
+        toolCallId,
+        toolName,
+        argsDigest,
+        request: "Saved card summary",
+        targetBasis: savedBasis,
+      }),
+    );
+    const interaction = (await f.port.getPendingApproval(run.runId))!;
+    const workingTransact = run.transact;
+    return {
+      ...f,
+      runVersion: f.runVersion,
+      input: { ...query, interaction, ledgerEntry, run, signal },
+      openApproval: vi.spyOn(f.port, "openApproval"),
+      invalidate: vi.spyOn(f.port, "invalidateApproval"),
+      update: vi.spyOn(f.port, "updateToolCall"),
+      readPending: vi.spyOn(f.port, "getPendingApproval"),
+      transact: vi.spyOn(run, "transact"),
+      workingTransact,
+    };
+  }
+
+  it.each(["approved", "rejected"] as const)(
+    "starts without recorder work and decides %s with the two saved versions",
+    async (decision) => {
+      const basis = [
+        ...defaultTarget.basis!,
+        {
+          sourceKind: "participant_set",
+          sourceId: "event-1",
+          contentHash: "test-hash",
+        },
+      ];
+      const now = () => Date.parse("2026-12-08T01:00:00.000Z");
+      const f = await savedApproval(
+        { target: { ...defaultTarget, basis }, now },
+        [...basis].reverse(),
+      );
+      const decide = vi.spyOn(f.port, "decideApproval");
+
+      const opened = await f.exchange.reopen(f.input);
+      expect(f.openApproval.mock.calls.length).toBe(0);
+      expect(f.invalidate).not.toHaveBeenCalled();
+      expect(f.update).not.toHaveBeenCalled();
+      expect(f.readPending).not.toHaveBeenCalled();
+      expect(f.transact).not.toHaveBeenCalled();
+      expect(decide).not.toHaveBeenCalled();
+      expect(f.dependencies.newId).not.toHaveBeenCalled();
+      expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+      if (opened.kind !== "opened")
+        throw new Error("saved approval did not open");
+      expect(opened.expiresAt).toBe("2026-12-08T01:30:00.000Z");
+      expect(f.exchange.getAwaiting(query)).toMatchObject({
+        kind: "awaiting",
+        chatMessageId: "saved-message",
+        expiresAt: opened.expiresAt,
+        card,
+      });
+      expect(f.dependencies.onPending).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ ...query, chatMessageId: "saved-message" }),
+      );
+      expect(f.runVersion).not.toBe(f.input.interaction.version);
+
+      expect(f.exchange.resolve({ ...query, decision })).toBe("accepted");
+      await expect(opened.completion).resolves.toMatchObject({
+        kind: decision,
+      });
+      expect(decide).toHaveBeenCalledExactlyOnceWith({
+        runId: f.input.run.runId,
+        expectedVersion: f.runVersion,
+        interactionId: query.interactionId,
+        interactionVersion: f.input.interaction.version,
+        decision,
+      });
+      expect(f.port.readInteraction(query.interactionId)).toMatchObject({
+        status: "resolved",
+        resolution: decision,
+      });
+      expect(f.timers[0]?.cancelled).toBe(true);
+    },
+  );
+
+  it.each([
+    ["basis differs", { ...defaultTarget, basis: null }, "superseded"],
+    ["target is missing", null, "unavailable"],
+    [
+      "target read throws",
+      new Error("private basis and arguments"),
+      "unavailable",
+    ],
+    [
+      "summary is too large",
+      { ...defaultTarget, summary: "あ".repeat(22_000) },
+      "unavailable",
+    ],
+  ] as const)(
+    "classifies %s without closing the Interaction",
+    async (_label, target, kind) => {
+      const readTarget = vi.fn(() => {
+        if (target instanceof Error) throw target;
+        return target;
+      });
+      const f = await savedApproval({ readTarget });
+      await expect(f.exchange.reopen(f.input)).resolves.toEqual({ kind });
+      expect(f.dependencies.buildCard).not.toHaveBeenCalled();
+      expect(f.dependencies.onPending).not.toHaveBeenCalled();
+      expect(f.transact).not.toHaveBeenCalled();
+      expect(f.invalidate).not.toHaveBeenCalled();
+      expect(f.timers).toEqual([]);
+    },
+  );
+
+  it("checks policy first and skips all start work for an aborted signal", async () => {
+    const f = await savedApproval({ isPolicyAllowed: vi.fn(() => false) });
+    await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+      kind: "unavailable",
+    });
+    f.signal.abort();
+    await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+      kind: "unavailable",
+    });
+    expect(f.dependencies.isPolicyAllowed).toHaveBeenCalledTimes(1);
+    expect(f.dependencies.readTarget).not.toHaveBeenCalled();
+    expect(f.dependencies.buildCard).not.toHaveBeenCalled();
+    expect(f.dependencies.onPending).not.toHaveBeenCalled();
+    expect(f.timers).toEqual([]);
+  });
+
+  it("checks the owner again before registering the rebuilt card", async () => {
+    const isOwnerLive = vi.fn(() => true);
+    const f = await savedApproval({
+      isOwnerLive,
+      buildCard: () => {
+        isOwnerLive.mockReturnValue(false);
+        return { kind: "card", card };
+      },
+    });
+    await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+      kind: "unavailable",
+    });
+    expect(f.dependencies.onPending).not.toHaveBeenCalled();
+    expect(f.exchange.getAwaiting(query)).toBeNull();
+    expect(f.timers).toEqual([]);
+  });
+
+  it("keeps the first wait when the same Interaction is reopened concurrently and again", async () => {
+    const f = await savedApproval();
+    const [first, duplicate] = await Promise.all([
+      f.exchange.reopen(f.input),
+      f.exchange.reopen(f.input),
+    ]);
+    if (first.kind !== "opened") throw new Error("saved approval did not open");
+    expect(duplicate).toEqual({ kind: "unavailable" });
+    await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+      kind: "unavailable",
+    });
+    expect(f.timers).toHaveLength(1);
+    expect(f.timers[0]?.cancelled).toBe(false);
+    expect(f.exchange.getAwaiting(query)?.expiresAt).toBe(first.expiresAt);
+    expect(f.dependencies.onPending).toHaveBeenCalledTimes(1);
+    f.signal.abort();
+    await expect(first.completion).resolves.toEqual({ kind: "aborted" });
+    expect(f.exchange.getAwaiting(query)).toBeNull();
+    expect(f.timers[0]?.cancelled).toBe(true);
+    expect(f.transact).not.toHaveBeenCalled();
+  });
+
+  it("interrupts the Run once after the new 30-minute wait and keeps the Interaction pending", async () => {
+    const f = await savedApproval();
+    const interrupt = vi.spyOn(f.port, "interruptForApprovalTimeout");
+    const opened = await f.exchange.reopen(f.input);
+    if (opened.kind !== "opened")
+      throw new Error("saved approval did not open");
+    expect(f.timers[0]?.ms).toBe(30 * 60 * 1000);
+    f.fireTimer();
+    await expect(opened.completion).resolves.toEqual({ kind: "timeout" });
+    expect(interrupt).toHaveBeenCalledExactlyOnceWith({
+      runId: f.input.run.runId,
+      expectedVersion: f.runVersion,
+    });
+    expect(f.port.readRun(f.input.run.runId).status).toBe("interrupted");
+    expect(f.port.readInteraction(query.interactionId)?.status).toBe("pending");
+    expect(f.invalidate).not.toHaveBeenCalled();
+    expect(f.timers[0]?.cancelled).toBe(true);
+  });
+
+  it("cannot grant approval with a replacement handle after the original handle becomes stale", async () => {
+    const f = await savedApproval();
+    const replacementUsed = vi.fn();
+    const replacement: AgentApprovalRunHandle = {
+      runId: f.input.run.runId,
+      transact(op) {
+        replacementUsed();
+        return f.workingTransact(op);
+      },
+    };
+    const opened = await f.exchange.reopen(f.input);
+    if (opened.kind !== "opened")
+      throw new Error("saved approval did not open");
+    f.input.run = replacement;
+    f.transact.mockRejectedValueOnce(new Error("stale claim"));
+    const decide = vi.spyOn(f.port, "decideApproval");
+
+    expect(f.exchange.resolve({ ...query, decision: "approved" })).toBe(
+      "accepted",
+    );
+    await expect(opened.completion).resolves.toEqual({
+      kind: "refused",
+      reason: "port_failed",
+    });
+    expect(f.transact).toHaveBeenCalledTimes(1);
+    expect(replacementUsed).not.toHaveBeenCalled();
+    expect(decide).not.toHaveBeenCalled();
+    expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+    expect(f.activated).toEqual([]);
+    expect(f.port.readInteraction(query.interactionId)?.status).toBe("pending");
+  });
+
+  it("invalidates a reopened approval if its target changes before the answer", async () => {
+    const readTarget = vi.fn(() => defaultTarget);
+    const f = await savedApproval({ readTarget });
+    const opened = await f.exchange.reopen(f.input);
+    if (opened.kind !== "opened")
+      throw new Error("saved approval did not open");
+    readTarget.mockReturnValue({ ...defaultTarget, basis: null });
+
+    expect(f.exchange.resolve({ ...query, decision: "approved" })).toBe(
+      "accepted",
+    );
+    await expect(opened.completion).resolves.toEqual({ kind: "superseded" });
+    expect(f.port.readInteraction(query.interactionId)?.status).toBe(
+      "superseded",
+    );
+    expect(f.dependencies.prepareCapability).not.toHaveBeenCalled();
+  });
+
+  it.each(["card", "oversized card", "timer", "notification"] as const)(
+    "rolls back local registration after %s failure and lets the same Interaction reopen",
+    async (failure) => {
+      const fail = () => {
+        throw new Error("private basis and arguments");
+      };
+      const buildCard = vi.fn(
+        (): AgentApprovalCardResult => ({
+          kind: "card",
+          card,
+        }),
+      );
+      const setTimer = vi.fn(() => vi.fn());
+      const onPending = vi.fn();
+      if (failure === "card") buildCard.mockImplementationOnce(fail);
+      if (failure === "oversized card")
+        buildCard.mockReturnValueOnce({
+          kind: "refused",
+          reason: "request_too_large",
+        });
+      if (failure === "timer") setTimer.mockImplementationOnce(fail);
+      if (failure === "notification") onPending.mockImplementationOnce(fail);
+      const f = await savedApproval(
+        {
+          buildCard,
+          setTimer,
+          onPending,
+          target: { ...defaultTarget, basis: null },
+        },
+        null,
+      );
+
+      await expect(f.exchange.reopen(f.input)).resolves.toEqual({
+        kind: "unavailable",
+      });
+      expect(f.exchange.getAwaiting(query)).toBeNull();
+      expect(f.exchange.resolve({ ...query, decision: "approved" })).toBe(
+        "unknown",
+      );
+      if (failure === "notification")
+        expect(setTimer.mock.results[0]?.value).toHaveBeenCalledOnce();
+      expect(f.transact).not.toHaveBeenCalled();
+      expect(f.invalidate).not.toHaveBeenCalled();
+      expect(f.port.readInteraction(query.interactionId)?.status).toBe(
+        "pending",
+      );
+
+      const retried = await f.exchange.reopen(f.input);
+      if (retried.kind !== "opened")
+        throw new Error("saved approval did not reopen");
+      f.signal.abort();
+      await expect(retried.completion).resolves.toEqual({ kind: "aborted" });
+    },
+  );
+});
 
 describe("agent approval exchange", () => {
   describe("awaiting cards", () => {
