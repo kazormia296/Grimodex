@@ -2,6 +2,7 @@ import { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { getSchema } from "@tiptap/core";
 import StarterKit from "@tiptap/starter-kit";
 import { AuthorshipMark } from "@/features/attribution/AuthorshipMark";
+import { AuthorshipCodeBlock } from "@/features/attribution/AuthorshipCodeBlock";
 import { agentMarkdownToProseMirrorJson as normalizeMarkdown } from "@/../electron/shared/agentMarkdownToProseMirror";
 
 /** Same order of magnitude as the MCP sanitizer; measured as UTF-8 bytes. */
@@ -18,7 +19,11 @@ let editorSchema: ReturnType<typeof getSchema> | null = null;
  */
 function getCanonicalEditorSchema(): ReturnType<typeof getSchema> {
   if (editorSchema === null) {
-    editorSchema = getSchema([StarterKit.configure(), AuthorshipMark]);
+    editorSchema = getSchema([
+      StarterKit.configure({ codeBlock: false }),
+      AuthorshipCodeBlock,
+      AuthorshipMark,
+    ]);
   }
   return editorSchema;
 }
