@@ -1073,6 +1073,7 @@ describe("Codex パネルの広い表示の詳細欄の本文欄", () => {
             bumpChronicleRevision: () => {},
             reloadPlotThreads: async () => {},
             reloadLabels: async () => {},
+            reloadProjects: async () => {},
           });
           h.row = { ...h.row, content: doc("external"), version: 5 };
           await processExternalEventsForTest(

@@ -5,6 +5,7 @@ import type {
   ProjectBackgroundActivation,
   ProjectRuntimePort,
 } from "@/application/project/projectRuntime";
+import { reloadProjectListEventually } from "@/features/project/reloadProjectList";
 
 async function initializeTimelapse({
   projectId,
@@ -59,7 +60,16 @@ async function startExternalWriteFeed({
   const feed = await import("@/features/concurrency/externalWriteFeed");
   if (!canStart()) return;
 
-  await feed.startExternalWriteFeed(projectId);
+  try {
+    await feed.startExternalWriteFeed(projectId);
+  } finally {
+    // 受け口は今の末尾から読み始める。この作品を開いていなかった間のほかの窓の
+    // 保存（AI 使用方針など）は、ここで一覧を読み直して取り込む。開始に失敗した
+    // 時も読み直す。
+    if (isMutationCurrent()) {
+      void reloadProjectListEventually(isMutationCurrent);
+    }
+  }
   if (!isMutationCurrent()) {
     feed.stopExternalWriteFeed();
     return;
