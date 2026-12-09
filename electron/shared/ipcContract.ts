@@ -24,6 +24,11 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
+  RELATED_RULE_SCENE_LIMITS,
+  type RelatedRuleScene,
+  type RelatedScenesBeginResponse,
+} from "./relatedScenesSearchWire.js";
+import {
   containsAgentSettingKey,
   findInvalidAgentSettingChanges,
 } from "./agentSettingCatalog.js";
@@ -8197,6 +8202,36 @@ function requireChatAgentIrSelectRequest(args: CommandArgs) {
   };
 }
 
+function isRelatedRuleScene(value: unknown): value is RelatedRuleScene {
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return false;
+  const row = value as Partial<RelatedRuleScene>;
+  return (
+    Object.keys(row).length === 3 &&
+    typeof row.sceneId === "string" &&
+    row.sceneId.trim().length > 0 &&
+    row.sceneId.length <= RELATED_RULE_SCENE_LIMITS.sceneId &&
+    typeof row.sceneTitle === "string" &&
+    row.sceneTitle.length <= RELATED_RULE_SCENE_LIMITS.sceneTitle &&
+    typeof row.synopsis === "string" &&
+    row.synopsis.length <= RELATED_RULE_SCENE_LIMITS.synopsis
+  );
+}
+
+function parseRelatedScenesBeginResponse(json: string): unknown {
+  const value = parseWire(json);
+  if (typeof value !== "object" || value === null || Array.isArray(value))
+    return value;
+  const { ruleScenes } = value as { ruleScenes?: unknown };
+  const rows: RelatedScenesBeginResponse["ruleScenes"] =
+    Array.isArray(ruleScenes) &&
+    ruleScenes.length <= RELATED_RULE_SCENE_LIMITS.count &&
+    ruleScenes.every(isRelatedRuleScene)
+      ? ruleScenes
+      : [];
+  return { ...value, ruleScenes: rows };
+}
+
 function requireRelatedScenesBeginRequest(args: CommandArgs) {
   const command = "related_scenes_begin";
   const query = requireNonEmptyString(args, "query", command);
@@ -11448,7 +11483,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   },
   related_scenes_begin: {
     run: async (b, a) =>
-      parseWire(
+      parseRelatedScenesBeginResponse(
         await callPublicationEntry1(
           requireNapiMethod(b, b.relatedScenesBegin, "relatedScenesBegin"),
           requireRelatedScenesBeginRequest(a),

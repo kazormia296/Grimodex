@@ -159,6 +159,10 @@ impl SurfaceRules {
         resolve_binding(self.matching(surface).iter(), scene_id, |_| {})
     }
 
+    pub(crate) fn surface_keys(&self) -> impl Iterator<Item = &str> {
+        self.by_surface.keys().map(String::as_str)
+    }
+
     fn matching(&self, surface: &str) -> &[Rule] {
         self.by_surface
             .get(&normalize_surface(surface))

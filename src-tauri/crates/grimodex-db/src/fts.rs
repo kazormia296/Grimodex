@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use super::Database;
 
 mod identity_search;
+pub use identity_search::{related_rule_scenes, RelatedRuleScene};
 
 impl Database {
     pub fn fts_optimize(&self) -> anyhow::Result<()> {

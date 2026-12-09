@@ -1,3 +1,4 @@
+import type { RelatedScenesBeginResponse } from "@/../electron/shared/relatedScenesSearchWire";
 import type { BrowserMock } from "./browser-mock";
 import { AGENT_RUN_NOTIFY_ENABLED } from "@/application/chat/agentRunNotifyAvailability";
 import type { AGENT_RUN_CHECKPOINT_COMMAND as SharedAgentRunCheckpointCommand } from "@/../electron/shared/agentRunCheckpointWire";
@@ -642,6 +643,15 @@ interface IpcDispatchGuard<T> {
   cancelledValue: T;
 }
 
+export function invoke(
+  cmd: "related_scenes_begin",
+  args?: Record<string, unknown>,
+): Promise<RelatedScenesBeginResponse>;
+export function invoke<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>,
+  guard?: IpcDispatchGuard<T>,
+): Promise<T>;
 export function invoke<T = unknown>(
   cmd: string,
   args?: Record<string, unknown>,

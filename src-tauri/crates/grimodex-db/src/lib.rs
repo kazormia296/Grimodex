@@ -1008,6 +1008,7 @@ pub mod state;
 pub mod web_editor_handoff;
 pub mod write_clock;
 pub use write_clock::{read_db_clock, DbClock};
+pub use fts::{related_rule_scenes, RelatedRuleScene};
 pub mod workspace;
 pub mod profile_lease;
 pub mod workspace_lease;
