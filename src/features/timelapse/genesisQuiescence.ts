@@ -16,6 +16,7 @@ export function acquireQuiescenceLeaseAfterTimelapseGenesis(
   options?: {
     transition?: LifecycleTransitionInput;
     signal?: AbortSignal;
+    allowDegraded?: true;
   },
 ): Promise<QuiescenceLease> {
   const preparation = prepareQuiescenceLease(reason);
@@ -27,7 +28,14 @@ export function acquireQuiescenceLeaseAfterTimelapseGenesis(
           "AbortError",
         );
       }
-      const settle = settleCurrentTimelapseGenesisBeforeQuiescence();
+      const settle = settleCurrentTimelapseGenesisBeforeQuiescence({
+        allowDegraded:
+          options?.allowDegraded &&
+          (reason === "window-close" ||
+            reason === "project-load" ||
+            reason === "workspace-open"),
+        signal: options?.signal,
+      });
       if (options?.signal) {
         const { signal } = options;
         await new Promise<void>((resolve, reject) => {

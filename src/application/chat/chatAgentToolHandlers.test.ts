@@ -89,11 +89,11 @@ describe("createChatResearchSubagentHandler", () => {
       result(name, id),
     );
     const set = vi.fn<Options["set"]>();
-    const createTurn = () =>
+    const createTurn = (executeReadOnlyTool: ExecuteReadOnlyTool = read) =>
       createChatResearchSubagentHandler({
         set,
         sendAgentMessage: send,
-        executeReadOnlyTool: read,
+        executeReadOnlyTool,
         recordAiUsage: vi.fn(),
         assertTurnAuthority: () => {},
         isCurrentTurn: () => true,
@@ -159,7 +159,14 @@ describe("createChatResearchSubagentHandler", () => {
     });
     await createTurn()("run_research", "child", { task: "Find references" });
 
-    expect(read).toHaveBeenCalledExactlyOnceWith("list_chapters", "read", {});
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      "list_chapters",
+      "read",
+      {},
+      {
+        resultTokenCap: 1_000,
+      },
+    );
     expect(set).toHaveBeenCalledWith({
       subAgentProgress: expect.objectContaining({
         maxCalls: 5,
@@ -182,6 +189,39 @@ describe("createChatResearchSubagentHandler", () => {
     });
     expect(second.parentExecutionId).toBe(first.executionId);
     expect(second.executionId).not.toBe(first.executionId);
+  });
+
+  it("forwards the child's result cap and the pinned scene to a chronicle read", async () => {
+    const { createTurn, read, send } = setup();
+    const context = createChatTurnToolContext({
+      executeTool: vi.fn(),
+      executeReadOnlyTool: read,
+      enabled: false,
+      projectId: "project",
+      workspacePath: null,
+      currentSceneId: "scene",
+      tokenBudget: 8_000,
+      assertTurnAuthority: () => {},
+    });
+    send.mockResolvedValueOnce({
+      blocks: [
+        { type: "tool_use", name: "list_events", id: "events", input: {} },
+      ],
+      stopReason: "tool_use",
+    });
+    await createTurn(context.executeReadOnlyTool)("run_research", "child", {
+      task: "Read the chronicle",
+    });
+
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      "list_events",
+      "events",
+      {},
+      {
+        resultTokenCap: 1_000,
+        currentSceneId: "scene",
+      },
+    );
   });
 });
 
@@ -380,7 +420,7 @@ describe("createChatTurnToolContext", () => {
     },
   );
 
-  it("passes only the pinned scene while the IR gate is false", async () => {
+  it("passes the pinned scene and the parent's result cap while the IR gate is false", async () => {
     const turn = { ...input };
     const context = createChatTurnToolContext(turn);
     turn.currentSceneId = "scene-2";
@@ -388,6 +428,7 @@ describe("createChatTurnToolContext", () => {
     await context.executeReadOnlyTool("search_events", "t2", {});
     expect(executeTool.mock.calls[0]![4]).toEqual({
       currentSceneId: "scene-1",
+      resultTokenCap: 2_000,
     });
     expect(executeReadOnlyTool.mock.calls[0]![3]).toEqual({
       currentSceneId: "scene-1",
@@ -406,13 +447,14 @@ describe("createChatTurnToolContext", () => {
     expect(context.irCounts()).toEqual(initialIrCounts);
   });
 
-  it("passes only the pinned scene for a send that is not a private Agent's", async () => {
+  it("passes the pinned scene and the parent's result cap for other sends", async () => {
     gate.enabled = true;
     const context = createChatTurnToolContext({ ...input, enabled: false });
     await context.executeTool("search_events", "t1", {});
     await context.executeReadOnlyTool("search_events", "t2", {});
     expect(executeTool.mock.calls[0]![4]).toEqual({
       currentSceneId: "scene-1",
+      resultTokenCap: 2_000,
     });
     expect(executeReadOnlyTool.mock.calls[0]![3]).toEqual({
       currentSceneId: "scene-1",
@@ -430,6 +472,7 @@ describe("createChatTurnToolContext", () => {
     expect(auth).toBe(authorization);
     expect(main).not.toHaveProperty("includeSourceBasis");
     expect(main?.currentSceneId).toBe("scene-1");
+    expect(main?.resultTokenCap).toBe(2_000);
     expect(main?.scope).toEqual({ projectId: "p1", currentSceneId: "scene-1" });
     expect(main?.ir).toMatchObject({
       workspacePath: "/w",
@@ -458,6 +501,7 @@ describe("createChatTurnToolContext", () => {
     await context.executeTool("search_events", "t1", {});
     const main = executeTool.mock.calls[0]![4];
     expect(main?.currentSceneId).toBeNull();
+    expect(main?.resultTokenCap).toBe(1);
     expect(main?.scope?.currentSceneId).toBeNull();
     expect(main?.ir?.workspacePath).toBeNull();
     expect(main?.ir?.tokenCap).toBe(1);

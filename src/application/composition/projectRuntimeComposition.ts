@@ -1,6 +1,8 @@
 import { usePhaseStore } from "@/features/codex/phaseStore";
 import { useSettingsStore } from "@/features/settings/settingsStore";
+import { debugLog } from "@/lib/debugLog";
 import { getCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
+import { getTimelapseGenesisDegradation } from "@/features/timelapse/genesisBarrier";
 import type {
   ProjectBackgroundActivation,
   ProjectRuntimePort,
@@ -13,7 +15,7 @@ async function initializeTimelapse({
   canStart,
   isMutationCurrent,
 }: ProjectBackgroundActivation): Promise<void> {
-  if (!canStart()) return;
+  if (!canStart() || getTimelapseGenesisDegradation(projectId)) return;
   const workspaceIdentity = getCurrentWorkspaceIdentity();
   const expectedWorkspacePath =
     providedWorkspacePath ?? workspaceIdentity?.path;
@@ -60,8 +62,16 @@ async function startExternalWriteFeed({
   const feed = await import("@/features/concurrency/externalWriteFeed");
   if (!canStart()) return;
 
+  const wasDegraded = Boolean(getTimelapseGenesisDegradation(projectId));
   try {
     await feed.startExternalWriteFeed(projectId);
+  } catch (error) {
+    if (!wasDegraded && !getTimelapseGenesisDegradation(projectId)) throw error;
+    debugLog.warn(
+      "externalWriteFeed",
+      "cursor read failed during degraded timelapse",
+    );
+    return;
   } finally {
     // 受け口は今の末尾から読み始める。この作品を開いていなかった間のほかの窓の
     // 保存（AI 使用方針など）は、ここで一覧を読み直して取り込む。開始に失敗した
