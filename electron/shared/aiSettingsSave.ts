@@ -35,7 +35,7 @@ function mergeChanges(
   for (const key of new Set([...Object.keys(before), ...Object.keys(next)])) {
     const previous = Object.hasOwn(before, key) ? before[key] : undefined;
     const edited = Object.hasOwn(next, key) ? next[key] : undefined;
-    if (sameAiSettingsValue(previous, edited)) continue;
+    if (sameAiSettingsValue(previous, edited, key)) continue;
     if (
       parent === undefined &&
       (key === "aiNovelist" || key === "ollamaContextLengths") &&

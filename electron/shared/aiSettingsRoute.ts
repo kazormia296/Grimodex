@@ -30,25 +30,41 @@ export function isAiRouteField(key: string, subkey: string): boolean {
   return fields[key === "aiNovelist" ? subkey : key] !== "independent";
 }
 
-// Native fills optional fields on read. Compare settings without their empty wire values.
-function normalize(value: unknown): unknown {
-  if (value == null || value === "" || value === false) return undefined;
+// Native fills optional fields on read. Keep array positions and opaque sampling JSON.
+function normalize(value: unknown, field = "", arrayItem = false): unknown {
+  const strict = [
+    "sampling",
+    "thinkingEnabled",
+    "modelInfoAutoUpdate",
+  ].includes(field);
+  const keepEmpty = arrayItem || (strict && value !== null);
+  if (!keepEmpty && (value == null || value === "" || value === false))
+    return undefined;
   if (Array.isArray(value)) {
-    const items = value.map(normalize).filter((item) => item !== undefined);
-    return items.length ? items : undefined;
+    return value.length || keepEmpty
+      ? value.map((item) => normalize(item, field, true))
+      : undefined;
   }
-  if (typeof value === "object") {
-    const entries = Object.keys(value)
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const entries = Object.keys(record)
       .sort()
       .flatMap((key) => {
-        const item = normalize((value as Record<string, unknown>)[key]);
+        const item = normalize(record[key], strict ? field : key, strict);
         return item === undefined ? [] : [[key, item]];
       });
-    return entries.length ? Object.fromEntries(entries) : undefined;
+    return entries.length || keepEmpty
+      ? Object.fromEntries(entries)
+      : undefined;
   }
   return value;
 }
 
-export function sameAiSettingsValue(left: unknown, right: unknown): boolean {
-  return JSON.stringify(normalize(left)) === JSON.stringify(normalize(right));
+export function sameAiSettingsValue(
+  left: unknown,
+  right: unknown,
+  field?: string,
+): boolean {
+  const normalized = JSON.stringify(normalize(left, field));
+  return normalized === JSON.stringify(normalize(right, field));
 }

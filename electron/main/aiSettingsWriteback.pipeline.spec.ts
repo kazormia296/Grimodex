@@ -60,7 +60,32 @@ describe("AI settings writeback with Native", () => {
         cli: { kind: "claude", binaryPath: "/opt/claude" },
       };
 
-      const edits = [first, second, third, fourth, fifth, sixth];
+      const seventh = {
+        ...sixth,
+        aiNovelist: { sampling: { stoptokens: ["a", ""] } },
+        fusion: { enabled: true, analysisModels: ["a", "b"] },
+      };
+      const eighth = {
+        ...seventh,
+        aiNovelist: { sampling: { stoptokens: ["a"] } },
+        fusion: { ...seventh.fusion, analysisModels: ["b", "a"] },
+      };
+      const ninth = {
+        ...eighth,
+        aiNovelist: { sampling: { stoptokens: [] } },
+        fusion: { enabled: false, analysisModels: [] },
+      };
+      const edits = [
+        first,
+        second,
+        third,
+        fourth,
+        fifth,
+        sixth,
+        seventh,
+        eighth,
+        ninth,
+      ];
       const results = await Promise.all(
         edits.map((settings, i) =>
           dispatch("save_ai_settings", {

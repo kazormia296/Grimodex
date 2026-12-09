@@ -1,5 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { useState } from "react";
+import { toast } from "sonner";
 import {
   act,
   render,
@@ -77,6 +79,36 @@ it.each([false, true])(
 describe("OpenaiCompatibleEndpointsManager — key delete error feedback", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("reports a key deletion failure after the endpoint row has disappeared", async () => {
+    const notify = vi.spyOn(toast, "error");
+    deleteApiKey.mockRejectedValueOnce(new Error("Key removal failed"));
+    function Manager() {
+      const [endpoints, setEndpoints] = useState([EP]);
+      return (
+        <OpenaiCompatibleEndpointsManager
+          endpoints={endpoints}
+          activeId={endpoints[0]?.id ?? null}
+          onChange={async (next) => {
+            setEndpoints(next);
+            return true;
+          }}
+        />
+      );
+    }
+    try {
+      render(<Manager />);
+      fireEvent.click(screen.getByLabelText("settings.ai.endpoints.delete"));
+      await waitFor(() =>
+        expect(notify).toHaveBeenCalledWith("Key removal failed"),
+      );
+      expect(
+        screen.queryByLabelText("settings.ai.endpoints.delete"),
+      ).toBeNull();
+    } finally {
+      notify.mockRestore();
+    }
   });
 
   it("shows an error message (and does not crash silently) when deleteApiKey rejects", async () => {

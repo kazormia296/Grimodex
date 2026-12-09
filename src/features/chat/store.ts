@@ -885,7 +885,7 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
     await toggleTransaction;
   },
 
-  saveSettings: async (settings: AiSettings) => {
+  saveSettings: async (requested: AiSettings) => {
     settingsWriteGeneration += 1;
     const publish = async (
       settings: AiSettings,
@@ -905,11 +905,17 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
       } else {
         cliBinaryAvailable = null;
       }
-      const hasApiKey = recovered
-        ? await api.hasApiKey(
-            settings.provider,
-            settings.activeOpenaiCompatibleEndpointId,
-          )
+      const active = resolveActiveOpenaiCompatibleEndpoint(settings);
+      const submitted = resolveActiveOpenaiCompatibleEndpoint(requested);
+      const activeId = active?.id ?? settings.activeOpenaiCompatibleEndpointId;
+      const checkKey =
+        recovered ||
+        settings.provider !== requested.provider ||
+        (settings.provider === "openai-compatible" &&
+          (active?.id !== submitted?.id ||
+            active?.baseUrl !== submitted?.baseUrl));
+      const hasApiKey = checkKey
+        ? await api.hasApiKey(settings.provider, activeId).catch(() => false)
         : get().hasApiKey;
       if (!isLatest()) return;
       // 接続テスト結果は provider / model / API 経路(modelApiVariant)に紐づく。これらが
@@ -962,7 +968,7 @@ export const useAiSettingsStore = create<AiSettingsState>()((set, get) => ({
       });
     };
     const saveTransaction = queueAiSettingsWriteback(
-      settings,
+      requested,
       settingsSaveTail,
       () => get().settings,
       publish,

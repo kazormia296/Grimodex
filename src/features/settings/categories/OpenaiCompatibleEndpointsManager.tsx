@@ -2,6 +2,7 @@ import { d2aFailureText } from "@/lib/d2aFailureText";
 import { Suspense, lazy, useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, Plus, Trash2, X } from "lucide-react";
+import { toast } from "sonner";
 import {
   hasApiKey,
   saveApiKey,
@@ -156,7 +157,9 @@ export function OpenaiCompatibleEndpointsManager({
         id,
       );
       if (!(await onChange(list, nextActive))) return;
-      await deleteApiKey(PROVIDER, id);
+      await deleteApiKey(PROVIDER, id).catch((e: unknown) =>
+        toast.error(errMessage(e)),
+      );
       // 消えた endpoint のローカル状態を掃除（次に同 id が来ることはないが、
       // keyPresent を現存 endpoint のみに保つ）。
       fetchedOriginsRef.current.delete(id);

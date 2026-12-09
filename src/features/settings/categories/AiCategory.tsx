@@ -11,6 +11,7 @@ import {
   whenAiSettingsSaveSettled,
 } from "@/features/chat/store";
 import { useChatStore } from "@/features/chat/chatStore";
+import { captureAiSettingsBaseline } from "@/features/chat/aiSettingsWriteback";
 import { normalizeDomainList } from "@/features/chat/webSearchConfig";
 import { ModelPicker } from "@/features/chat/ModelPicker";
 import { getProviderLabel } from "@/features/chat/providerLabels";
@@ -28,6 +29,7 @@ import {
 } from "@/features/chat/types";
 import type {
   AiProvider,
+  AiSettings,
   CliKind,
   AiModel,
   OpenaiCompatibleEndpoint,
@@ -79,6 +81,12 @@ import {
 import { ensureLiveReaderTranslations } from "@/locales/liveReader";
 
 ensureLiveReaderTranslations();
+
+const captureShown = (shown: AiSettings) =>
+  captureAiSettingsBaseline(
+    shown,
+    () => useAiSettingsStore.getState().settings,
+  );
 
 async function archiveActiveCodexThreads(): Promise<void> {
   const projectId = getCurrentProjectId();
@@ -299,7 +307,9 @@ export function AiCategory() {
       localSettings.cli.codexTransport !== undefined &&
       provider !== "cli";
     if (leavingCodexAppServer) {
+      const isCurrent = captureShown(localSettings!);
       await archiveActiveCodexThreads();
+      if (!isCurrent()) return;
     }
     // 切替元の(モデル+variant)を per-provider マップへ焼き込み、切替先は前回の
     // 記憶を復元する。これにより別プロバイダへ移って戻っても選び直す必要がない。
@@ -799,7 +809,7 @@ export function AiCategory() {
             };
             const updateCli = async (
               patch: Partial<typeof cli>,
-            ): Promise<void> => {
+            ): Promise<boolean> => {
               const wasCodexAppServer =
                 cli.kind === "codex" &&
                 cli.codexTransport !== "exec" &&
@@ -809,14 +819,16 @@ export function AiCategory() {
                 (patch.codexTransport !== undefined &&
                   patch.codexTransport === "exec");
               if (wasCodexAppServer && leavesCodexAppServer) {
+                const isCurrent = captureShown(localSettings);
                 await archiveActiveCodexThreads();
+                if (!isCurrent()) return false;
               }
               const updated = {
                 ...localSettings,
                 cli: { ...cli, ...patch },
               };
               setLocalSettings(updated);
-              await saveSettings(updated);
+              return saveSettings(updated);
             };
             return (
               <>
@@ -832,7 +844,9 @@ export function AiCategory() {
                         // モデル一覧に "(custom)" として漏れ込む。
                         binaryPath: "",
                         model: "",
-                      }).then(() => handleLoadModels());
+                      }).then((saved) => {
+                        if (saved) handleLoadModels();
+                      });
                     }}
                     className="rounded-md border border-input bg-background px-2 py-1 text-sm focus:outline-none"
                   >
@@ -854,7 +868,9 @@ export function AiCategory() {
                             | "exec"
                             | "app-server"
                             | "auto",
-                        }).then(() => handleLoadModels())
+                        }).then((saved) => {
+                          if (saved) handleLoadModels();
+                        })
                       }
                       className="rounded-md border border-input bg-background px-2 py-1 text-sm focus:outline-none"
                     >
@@ -910,9 +926,11 @@ export function AiCategory() {
                     <button
                       type="button"
                       onClick={async () => {
+                        const isCurrent = captureShown(localSettings);
                         const path = await detectCliBinary(cli.kind);
+                        if (!isCurrent()) return;
                         if (path) {
-                          await updateCli({ binaryPath: path });
+                          if (!(await updateCli({ binaryPath: path }))) return;
                           handleLoadModels();
                           toast.success(
                             t("settings.ai.detectedToast", { path }),

@@ -4,12 +4,32 @@ import { hasIpcErrorCode } from "@/lib/ipcOutcome";
 import {
   AI_KEY_DESTINATION_CHANGED,
   AI_SETTINGS_CONFLICT,
+  sameAiSettingsValue,
 } from "@/../electron/shared/aiSettingsRoute";
 import * as api from "./api";
 import { DEFAULT_AI_SETTINGS, type AiSettings } from "./types";
 
 let latest: { settings: AiSettings } | undefined;
 let confirmed: AiSettings | undefined;
+
+function settingsBaseline(current: () => AiSettings | null): AiSettings {
+  return latest?.settings ?? current() ?? DEFAULT_AI_SETTINGS;
+}
+
+/** 待ちをまたぐ操作用。画面が保存待ちの値より古いか、待つ間に値が変われば false を返す。 */
+export function captureAiSettingsBaseline(
+  shown: AiSettings,
+  current: () => AiSettings | null,
+): () => boolean {
+  const stale = latest && !sameAiSettingsValue(shown, latest.settings);
+  const before = settingsBaseline(current);
+  return () => {
+    // 「モデル情報の自動更新」は完全な保存では変わらないので比べない。
+    const { modelInfoAutoUpdate } = before;
+    const now = { ...settingsBaseline(current), modelInfoAutoUpdate };
+    return !stale && sameAiSettingsValue(before, now);
+  };
+}
 
 function showConflict() {
   toast.error(i18next.t("settings.ai.connectionSettingsConflict"), {
@@ -34,7 +54,7 @@ export function queueAiSettingsWriteback(
   ) => Promise<void>,
 ): Promise<boolean> {
   // Capture the submission chain now, including writes still waiting on IPC.
-  const before = latest?.settings ?? current() ?? DEFAULT_AI_SETTINGS;
+  const before = settingsBaseline(current);
   const write = { settings };
   latest = write;
   return tail.then(async () => {

@@ -100,6 +100,86 @@ describe("useAiSettingsStore", () => {
   });
 
   describe("writeback against the last submitted settings", () => {
+    it("publishes recovered settings when the key lookup rejects", async () => {
+      const previous = { ...defaultSettings, model: "before" };
+      const recovered = {
+        ...defaultSettings,
+        provider: "openai" as const,
+        model: "other",
+      };
+      useAiSettingsStore.setState({ settings: previous, hasApiKey: true });
+      mockSaveAiSettings.mockRejectedValueOnce(
+        Object.assign(new Error(), { code: "AI_SETTINGS_CONFLICT" }),
+      );
+      mockGetAiSettings.mockResolvedValueOnce(recovered);
+      mockHasApiKey.mockRejectedValueOnce(new Error("key lookup failed"));
+
+      await expect(
+        useAiSettingsStore.getState().saveSettings({
+          ...previous,
+          model: "edit",
+        }),
+      ).resolves.toBe(false);
+      expect(useAiSettingsStore.getState()).toMatchObject({
+        settings: recovered,
+        hasApiKey: false,
+      });
+    });
+
+    it.each(["provider", "active endpoint", "endpoint origin"])(
+      "looks up the key again when the saved %s differs from the submission",
+      async (changed) => {
+        const endpoint = {
+          id: "one",
+          label: "",
+          baseUrl: "https://one.example",
+        };
+        const sent: AiSettings = {
+          ...defaultSettings,
+          provider: "openai-compatible",
+          openaiCompatibleEndpoints: [endpoint],
+          activeOpenaiCompatibleEndpointId: "one",
+          thinkingEnabled: false,
+        };
+        const persisted: AiSettings = {
+          ...sent,
+          ...(changed === "provider"
+            ? { provider: "openai" }
+            : changed === "active endpoint"
+              ? {
+                  activeOpenaiCompatibleEndpointId: "two",
+                  openaiCompatibleEndpoints: [
+                    endpoint,
+                    { ...endpoint, id: "two" },
+                  ],
+                }
+              : {
+                  openaiCompatibleEndpoints: [
+                    { ...endpoint, baseUrl: "https://two.example" },
+                  ],
+                }),
+        };
+        useAiSettingsStore.setState({
+          settings: { ...sent, thinkingEnabled: true },
+          hasApiKey: true,
+        });
+        mockSaveAiSettings.mockResolvedValueOnce(persisted);
+        mockHasApiKey.mockResolvedValueOnce(false);
+
+        await expect(
+          useAiSettingsStore.getState().saveSettings(sent),
+        ).resolves.toBe(true);
+        expect(mockHasApiKey).toHaveBeenCalledWith(
+          persisted.provider,
+          persisted.activeOpenaiCompatibleEndpointId,
+        );
+        expect(useAiSettingsStore.getState()).toMatchObject({
+          settings: persisted,
+          hasApiKey: false,
+        });
+      },
+    );
+
     it.each([false, true])(
       "keeps consecutive edits chained even when another window writes (foreign write: %s)",
       async (foreignWrite) => {
