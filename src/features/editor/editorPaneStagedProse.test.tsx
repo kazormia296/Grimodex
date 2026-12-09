@@ -11,6 +11,7 @@ import { Plugin } from "@tiptap/pm/state";
 import { Step } from "@tiptap/pm/transform";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { _resetQuiescenceLeasesForTests } from "@/application/lifecycle/quiescenceLease";
 import { flushQuiescenceParticipants } from "@/application/lifecycle/quiescenceParticipants";
 import { createCloseQuiescenceController } from "@/application/lifecycle/closeQuiescenceController";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
@@ -44,7 +45,10 @@ import { hasUnresolvedEditorChanges } from "@/lib/editorQuiescence";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { EditorPane } from "./EditorPane";
 import { _resetDocumentSaveCoordinatorForTests } from "./document/documentSaveCoordinator";
-import { _resetRetainedEditorRecoveryDraftsForTests } from "./editorSaveRegistry";
+import {
+  _resetRetainedEditorRecoveryDraftsForTests,
+  saveScene,
+} from "./editorSaveRegistry";
 import { useEditorSessionStore } from "./editorSessionStore";
 import { STAGED_PROSE_COMMITTED } from "./inlineAi/stagedProsePreview";
 import { useInlineAiStore } from "./inlineAi/inlineAiStore";
@@ -474,6 +478,7 @@ async function apply() {
 }
 
 beforeEach(() => {
+  harness.autoSaveDelay = 50;
   harness.toasts.length = 0;
   harness.toastError.mockClear();
   harness.toastDismiss.mockClear();
@@ -541,6 +546,8 @@ function resetRenderer() {
   useExternalWriteStore.getState().clear();
   _resetRetainedEditorRecoveryDraftsForTests();
   _resetDocumentSaveCoordinatorForTests();
+  // 終了処理を通す試験の後は、保存の受付を開け直す。
+  _resetQuiescenceLeasesForTests();
   resetPendingGuardThrottle();
 }
 
@@ -1232,4 +1239,84 @@ describe("作者の本文提案の反映", () => {
     expect(body.content).toBe(paragraph("外で書いた文。"));
     expect(saves).toHaveLength(0);
   });
+
+  it.each(["反映", "破棄"] as const)(
+    "帯で自動保存の予約が残っていても、本文が保存済みなら差分を出して%sできる",
+    async (action) => {
+      // 予約の時間が来る前の状態を保つ。
+      harness.autoSaveDelay = 60_000;
+      render(<Workspace />);
+      proposalGate = deferred();
+      act(() => useTabStore.getState().openPinned(SCENE));
+      await waitFor(() =>
+        expect(editorBody()?.getAttribute("contenteditable")).toBe("true"),
+      );
+      act(() => {
+        useEditorStore.getState().editor!.commands.insertContent("打鍵。");
+      });
+      // 提案の通知の側は、本文を直接保存してから帯を出す。直接の保存は予約を残す。
+      await act(() => saveScene(SCENE));
+      expect(body.content).toContain("打鍵。");
+      act(() => {
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: treeDocumentKey(SCENE),
+          sceneId: SCENE,
+          domain: "prose",
+          opType: "prose.propose",
+          entityId: STAGING,
+        });
+      });
+      expect(hasAnyPendingOrFailedAutoSave()).toBe(true);
+      await act(async () => proposalGate.release());
+      await waitFor(() => expect(diff()).toBe(PROPOSAL));
+      if (action === "反映") {
+        await apply();
+        await waitFor(() => expect(staging).toBe("accepted"));
+        expect(body.content).toContain(PROPOSAL);
+      } else {
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: /^破棄/ }));
+        });
+        await waitFor(() => expect(staging).toBe("discarded"));
+        expect(body.content).not.toContain(PROPOSAL);
+      }
+      await waitFor(() => expect(diff()).toBeNull());
+      expect(body.content).toContain("打鍵。");
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(1);
+    },
+    20_000,
+  );
+
+  it("帯の「保持」は、残した本文を保存するまで未保存の印を立てる", async () => {
+    harness.autoSaveDelay = 60_000;
+    staging = null;
+    render(<Workspace />);
+    await openScene(ORIGINAL, false);
+    // 打っていない画面にも、差分の間に届いた書込みの帯は残る。
+    act(() => {
+      body = { ...body, content: paragraph("外で書いた文。"), version: 1 };
+      useExternalWriteStore.getState().pushConflict({
+        documentKey: treeDocumentKey(SCENE),
+        sceneId: SCENE,
+        domain: "editor",
+        opType: "scene.update",
+        entityId: SCENE,
+      });
+    });
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: i18next.t("externalWrite.keepMine"),
+        }),
+      );
+    });
+    expect(
+      useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(SCENE)),
+    ).toBe(true);
+    await act(flushAllAutoSaves);
+    expect(body.content).toContain(ORIGINAL);
+    expect(
+      useEditorSessionStore.getState().isDocumentDirty(treeDocumentKey(SCENE)),
+    ).toBe(false);
+  }, 20_000);
 });

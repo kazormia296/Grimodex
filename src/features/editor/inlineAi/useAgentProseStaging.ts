@@ -30,6 +30,8 @@ import {
 } from "@/hooks/useAutoSave";
 import { useTabStore, type GroupIndex } from "@/features/editor/tabStore";
 import { debugLog, errorDetail } from "@/lib/debugLog";
+import { externalDocumentStateKey } from "@/features/concurrency/externalWriteStore";
+import { hasExternalEditConflictForStateKey } from "@/lib/externalEditConflictRegistry";
 import {
   isSceneDisplayedInBothGroups,
   isSceneDisplayedInGroup,
@@ -265,9 +267,12 @@ export function useAgentProseStaging(
     }
 
     const key = documentKeyForEditor("scene", sceneId);
+    // 競合の帯は自動保存の予約を止め、帯を解決するまで予約が残る。直接の保存で
+    // 本文が保存済みなら、残った予約は数えずに差分を出す（未保存の印は数える）。
     const hasUnsaved = () =>
       useEditorSessionStore.getState().isDocumentDirty(key) ||
-      hasPendingOrFailedAutoSaveForDocument(key);
+      (!hasExternalEditConflictForStateKey(externalDocumentStateKey(key)) &&
+        hasPendingOrFailedAutoSaveForDocument(key));
     let cancelled = false;
     let attempting = false;
     let deferredByBeat = false;

@@ -1011,6 +1011,17 @@ export function useEditorPaneSave({
     }
     // 残した本文は外部の版に含まれないので、自分の変更として数える。
     splitLineage.edited();
+    // 予約だけにすると、帯を外すまでの間に提案の差分が出て予約が取り消される。
+    if (persistedBinding.kind === "tree") {
+      setIsDirtyRef.current(true);
+      useEditorSessionStore
+        .getState()
+        .setDocumentDirty(
+          documentKeyFromBinding(persistedBinding),
+          true,
+          editorInstanceIdRef.current,
+        );
+    }
     schedule();
   }, [
     editorInstanceIdRef,
@@ -1018,6 +1029,7 @@ export function useEditorPaneSave({
     isDirtyRef,
     mutationGate,
     schedule,
+    setIsDirtyRef,
     splitLineage,
   ]);
 
