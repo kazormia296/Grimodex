@@ -67,10 +67,12 @@ const projectId = "observe-project";
 const workspacePath = "/observe.gdx";
 const entryId = "entry-1";
 const sceneId = "scene-1";
+const phaseId = "phase-1";
 const scene = makeNodeData({ id: sceneId, projectId });
 
 function tableFor(id: string) {
-  return id === sceneId ? "tree_nodes" : "codex_entries";
+  if (id === sceneId) return "tree_nodes";
+  return id === phaseId ? "codex_entry_phases" : "codex_entries";
 }
 const original = "original body";
 const draft = "draft before narrowing";
@@ -104,8 +106,9 @@ function insert(table: SQLiteTable, values: Record<string, SQLInputValue>) {
 }
 
 const row = (id = entryId) => {
+  const contentColumn = id === phaseId ? "content_override" : "content";
   const [result] = db.exec(
-    `SELECT content, version FROM ${tableFor(id)} WHERE id = ?`,
+    `SELECT ${contentColumn} AS content, version FROM ${tableFor(id)} WHERE id = ?`,
     [id],
   );
   return Object.fromEntries(
@@ -223,15 +226,28 @@ beforeEach(async () => {
           return success({ rows: [] });
         }
         const sceneWrite = command === "save_scene_body_bundle";
-        if (sceneWrite || command === "codex_update") {
+        const phaseWrite =
+          command === "codex_mutate" &&
+          args.payload?.operation === "phase.update";
+        if (sceneWrite || phaseWrite || command === "codex_update") {
           const payload = args.payload!;
-          const id = String(sceneWrite ? payload.sceneId : payload.entryId);
+          const id = String(
+            sceneWrite
+              ? payload.sceneId
+              : phaseWrite
+                ? payload.phaseId
+                : payload.entryId,
+          );
           const { baseVersion, projectId: project } = payload;
-          const content = sceneWrite ? payload.contentJson : payload.content;
+          const content = sceneWrite
+            ? payload.contentJson
+            : phaseWrite
+              ? payload.contentOverride
+              : payload.content;
           const savedText = content === undefined ? null : body(content);
           events.push(["call", id, baseVersion, savedText]);
           if (savedText === draft && gate) await gate;
-          if (savedText === draft && failDraft) {
+          if (failDraft && (phaseWrite || savedText === draft)) {
             events.push(["general failure", id, row(id).version]);
             return { ok: false, error: "simulated database I/O failure" };
           }
@@ -248,6 +264,11 @@ beforeEach(async () => {
                 baseVersion,
               ],
             );
+          } else if (phaseWrite) {
+            db.run(
+              "UPDATE codex_entry_phases SET content_override = ?, version = version + 1 WHERE id = ? AND version = ? AND entry_id IN (SELECT id FROM codex_entries WHERE project_id = ?)",
+              [content, id, baseVersion, project],
+            );
           } else {
             db.run(
               "UPDATE codex_entries SET content = coalesce(?, content), name = coalesce(?, name), version = version + 1 WHERE id = ? AND project_id = ? AND version = ?",
@@ -263,6 +284,7 @@ beforeEach(async () => {
                 ? "scene content conflict or scene not found in project"
                 : "Codex entry version conflict",
             };
+          if (phaseWrite) return success({ version: row(id).version });
           return sceneWrite
             ? success({
                 placedBeatPreview: null,
@@ -785,5 +807,79 @@ it.each(
     expect(screen.queryByRole("button", { name: restoreLabel })).toBeNull();
     expect(stored(id)).toEqual(saved);
     expect(recovery()).toEqual([]);
+  },
+);
+
+it.each([true, false])(
+  "restores a phase draft after its entry changes (inherited=%s)",
+  async (inherited) => {
+    const initial = inherited ? original : "phase override";
+    const edited = `${initial} + author edit`;
+    const override = inherited ? null : doc(initial);
+    insert(codexEntryPhases, {
+      id: phaseId,
+      entryId,
+      anchorNodeId: sceneId,
+      label: "Phase P",
+      contentOverride: override,
+      version: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    });
+
+    usePhaseStore.getState().recomputeSceneOrder([scene]);
+    await resize(1400);
+    useLayoutStore.getState().setEditorOpen(true);
+    useTabStore.getState().openCodexTab(entryId, phaseId);
+    render(<EditorFrame />);
+    await until(
+      () => wide()?.isEditable && wide()?.getText() === initial,
+      "phase editor loaded",
+    );
+    const before = wide()!;
+    failDraft = true;
+    await input(before, edited);
+    await leave("frame");
+    expect(wide()).toBeUndefined();
+    await until(savingFailed, "phase save failed");
+    expect(recovery()).toEqual([edited]);
+    expect(row(phaseId)).toEqual({ content: override, version: 0 });
+
+    externalWrite("updated entry body");
+    const previousCalls = saveCalls().length;
+    failDraft = false;
+    await reopen("frame");
+    const restore = await choice();
+    expect(wide()).not.toBe(before);
+    expect(wide()?.getText()).toBe(inherited ? "updated entry body" : initial);
+    await click(restore);
+    await until(
+      () => wide()?.isEditable && wide()?.getText() === edited,
+      "phase draft restored",
+    );
+
+    if (inherited) {
+      await act(async () => {
+        await flushAllAutoSaves().catch((error: unknown) => {
+          expect(error).toMatchObject({
+            message: expect.stringContaining("AutoSave is paused"),
+          });
+        });
+      });
+      expect(row(phaseId)).toEqual({ content: null, version: 0 });
+      expect(saveCalls()).toHaveLength(previousCalls);
+      expect(conflict()).toBeVisible();
+      await click(center().getByTestId("external-edit-keep"));
+    } else {
+      expect(conflict()).toBeNull();
+    }
+
+    await until(
+      () => stored(phaseId).text === edited && recovery().length === 0,
+      "phase draft saved",
+    );
+    expect(conflict()).toBeNull();
+    expect(writes).toEqual([{ base: 0, before: 0, saved: true, body: edited }]);
+    expect(stored(entryId)).toEqual({ version: 1, text: "updated entry body" });
   },
 );

@@ -587,7 +587,13 @@ export function useEditorPaneDocumentLoad({
                 true,
                 editorInstanceIdRef.current,
               );
-            if (loadedBinding.loadedVersion !== version)
+            // 継承した本文の出所（項目本体や祖先の段階）の更新は、この文書自身の
+            // 版に出ない。復元した稿を黙って段階の本文にしないよう、帯で選ばせる。
+            const inheritedBody =
+              loadedBinding.kind === "codex" &&
+              loaded.codexContentSourcePhaseId !== undefined &&
+              loaded.codexContentSourcePhaseId !== loadedBinding.phaseId;
+            if (loadedBinding.loadedVersion !== version || inheritedBody)
               notifySameRendererDocumentWrite(nextDocumentKey, {
                 domain: nextDocumentKey.kind,
                 opType: `${nextDocumentKey.kind}.update`,
