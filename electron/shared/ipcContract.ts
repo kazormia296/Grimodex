@@ -1117,8 +1117,14 @@ export interface NapiBackendLike {
   ): Promise<string>;
   segmentBunsetsu(text: string): Promise<string>;
   listSystemFonts(): Promise<string>;
-  codexRebuildMatcher(entries: unknown): Promise<void>;
-  codexMatchText(text: string, excludeEntryIds: string[]): Promise<string>;
+  /** 返り値は、その項目の組の照合器を指名する鍵。 */
+  codexRebuildMatcher(entries: unknown): Promise<string>;
+  /** 鍵の照合器が無い時は JSON の null（空配列ではない）。 */
+  codexMatchText(
+    text: string,
+    excludeEntryIds: string[],
+    matcherKey: string,
+  ): Promise<string>;
   extractCodexCandidates(
     projectId: string,
     minCount?: number | null,
@@ -11348,13 +11354,10 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
   //   codex_rebuild_matcher(entries: Vec<MatchEntry>) — {entries} を素通し
   //   codex_match_text(text, exclude_entry_ids) — camelCase excludeEntryIds
   codex_rebuild_matcher: {
-    // unit 返りコマンドは null を resolve（ワイヤ同形）
-    run: async (b, a) => {
-      await b.codexRebuildMatcher(
+    run: async (b, a) =>
+      b.codexRebuildMatcher(
         requirePresent(a, "entries", "codex_rebuild_matcher"),
-      );
-      return null;
-    },
+      ),
   },
   codex_match_text: {
     run: async (b, a) => {
@@ -11366,6 +11369,7 @@ export const NAPI_COMMANDS: Readonly<Record<string, NapiCommandSpec>> = {
         await b.codexMatchText(
           requireString(a, "text", "codex_match_text"),
           excludeIds,
+          requireString(a, "matcherKey", "codex_match_text"),
         ),
       );
     },

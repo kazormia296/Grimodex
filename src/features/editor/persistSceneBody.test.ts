@@ -751,6 +751,22 @@ describe("persistSceneBody — DB-native scene", () => {
     );
   });
 
+  it("does not mark a scene as scanned when its text cannot be matched", async () => {
+    h.state.codexEntries = [{ id: "codex-1" }];
+    h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
+    h.upsertSceneBodyMentions.mockImplementationOnce(() =>
+      Promise.reject(new Error("matcher unavailable")),
+    );
+
+    await persistSceneBody("scene-1", {
+      toJSON: () => DOC_JSON,
+    } as unknown as ProseMirrorNode);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    expect(h.upsertSceneBodyMentions).toHaveBeenCalledTimes(1);
+    expect(h.recordBodyMentionScans).not.toHaveBeenCalled();
+  });
+
   it("coalesces deferred body mention scans to the latest saved document", async () => {
     h.state.codexEntries = [{ id: "codex-1" }];
     h.listCodexMatchTargets.mockResolvedValue(h.state.codexEntries);
