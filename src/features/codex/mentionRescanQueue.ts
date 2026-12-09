@@ -26,6 +26,7 @@ import {
   recordBodyMentionScans,
   type BodyMentionSceneRevision,
 } from "./bodyMentionIndexState";
+import { readRescanRevision, readRescanScene } from "./mentionRescanSource";
 
 // ---------------------------------------------------------------------------
 // Queue state (Zustand — drives status bar "Scanning... N/Total")
@@ -52,6 +53,8 @@ export const useRescanStore = create<RescanState>()(() => ({
 // - 静止の手順は、実行中の 1 件だけを待つ（走査の全体は待たない）。
 // - 窓を閉じる枠が取られたら終え、解けても続けない。主窓が作業場を切り替える時、
 //   別窓は閉じるよう求められる。閉じ損ねて残った窓から、後で書かないため。
+// - 本文は照合の直前に読み、書いた後に版を読み直す。途中で保存されていたら、
+//   新しい本文でやり直す（古い本文で、保存後の走査の行を消さないため）。
 // ---------------------------------------------------------------------------
 
 interface RescanOwner {
@@ -69,6 +72,8 @@ let activeStep: Promise<void> | null = null;
 const SCAN_BATCH_SIZE = 20;
 // 静止が始まる瞬間に断られた読みを、解けた後にやり直す回数。
 const CANCELLED_ATTEMPTS = 3;
+// 照合の間に保存が続く場面を、続けてやり直す回数。
+const SCENE_ATTEMPTS = 3;
 
 function isSameWorkspace(workspace: WorkspaceIdentity | null): boolean {
   return workspace === null
@@ -113,12 +118,6 @@ function runRescanStep(work: () => Promise<void>): Promise<void> {
     });
   return activeStep;
 }
-
-subscribeQuiescenceLease((change) => {
-  if (change.active && change.reason === "window-close") {
-    running?.controller.abort();
-  }
-});
 
 registerQuiescenceProvider({
   id: createQuiescenceProviderId("scene-mention-rescan"),
@@ -179,17 +178,37 @@ async function loadRescanScenes(owner: RescanOwner, forEntryId: string | null) {
   const targetScope = targetIds
     ? and(sceneScope, inArray(treeNodes.id, targetIds))
     : sceneScope;
-  return withRescanAdmission(owner, () =>
-    db
-      .select({
-        id: treeNodes.id,
-        content: treeNodes.content,
-        version: treeNodes.version,
-        updatedAt: treeNodes.updatedAt,
-      })
-      .from(treeNodes)
-      .where(targetScope),
+  const rows = await withRescanAdmission(owner, () =>
+    db.select({ id: treeNodes.id }).from(treeNodes).where(targetScope),
   );
+  return rows?.map((row) => row.id);
+}
+
+/** 行を書き、その本文の版が書いた後も最新なら、印に使う版を返す。 */
+async function scanScene(
+  owner: RescanOwner,
+  sceneId: string,
+  entries: CodexMatchTarget[],
+): Promise<BodyMentionSceneRevision | undefined> {
+  const assertOwner = () => {
+    if (!stillOwnsRescan(owner)) throw new Error("走査の持ち主が変わりました");
+  };
+  let scene = await readRescanScene(sceneId);
+  for (let attempt = 0; scene && attempt < SCENE_ATTEMPTS; attempt++) {
+    await upsertSceneBodyMentions(sceneId, scene.content, entries, assertOwner);
+    const latest = await readRescanRevision(sceneId);
+    if (
+      latest?.version === scene.version &&
+      latest.updatedAt === scene.updatedAt
+    ) {
+      return {
+        sceneId,
+        version: scene.version,
+        updatedAt: scene.updatedAt,
+      };
+    }
+    scene = await readRescanScene(sceneId);
+  }
 }
 
 async function runRescan(owner: RescanOwner, forEntryId: string | null) {
@@ -207,12 +226,12 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
     aliases: entry.aliases ?? undefined,
     excludedAliases: entry.excludedAliases ?? undefined,
   }));
-  const scenes = await loadRescanScenes(owner, forEntryId);
-  if (!scenes || !stillOwnsRescan(owner)) return;
+  const sceneIds = await loadRescanScenes(owner, forEntryId);
+  if (!sceneIds || !stillOwnsRescan(owner)) return;
   useRescanStore.setState({
     isRunning: true,
     progress: 0,
-    total: scenes.length,
+    total: sceneIds.length,
   });
 
   // 印は、照合と行の書き込みが済んだ場面だけ。状態の JSON を 1 件ごとに
@@ -232,28 +251,32 @@ async function runRescan(owner: RescanOwner, forEntryId: string | null) {
 
   // 書けない状態が続いても、場面ごとに書き直しを試さない。
   let writeAt = SCAN_BATCH_SIZE;
-  for (const [index, scene] of scenes.entries()) {
+  // 静止で断られた場面は末尾に足して、解けた後にやり直す（足した分も回る）。
+  const queue = [...sceneIds];
+  const cancelled = new Map<string, number>();
+  let processed = 0;
+  for (const sceneId of queue) {
     const admitted = await withRescanAdmission(owner, async () => {
       await runRescanStep(async () => {
-        await upsertSceneBodyMentions(
-          scene.id,
-          scene.content,
-          allEntries,
-          () => {
-            if (!stillOwnsRescan(owner))
-              throw new Error("走査の持ち主が変わりました");
-          },
-        );
-        successfulScans.push({
-          sceneId: scene.id,
-          version: scene.version,
-          updatedAt: scene.updatedAt,
-        });
+        try {
+          const scanned = await scanScene(owner, sceneId, allEntries);
+          if (scanned) successfulScans.push(scanned);
+        } catch (error) {
+          const count = cancelled.get(sceneId) ?? 0;
+          if (!isIpcLifecycleCancellation(error) || count >= CANCELLED_ATTEMPTS)
+            throw error;
+          // 版を読み直せないと、書いた行が古いか分からない。
+          cancelled.set(sceneId, count + 1);
+          queue.push(sceneId);
+        }
       });
       return true;
     });
     if (!admitted || !stillOwnsRescan(owner)) break;
-    useRescanStore.setState({ progress: index + 1 });
+    processed += 1;
+    useRescanStore.setState({
+      progress: Math.min(processed, sceneIds.length),
+    });
     if (successfulScans.length >= writeAt) {
       await writeScans();
       writeAt = successfulScans.length + SCAN_BATCH_SIZE;
@@ -300,10 +323,15 @@ export function enqueueRescan(
     projectId,
     signal: controller.signal,
   };
+  // 読み込み時には購読しない（静止の枠を一部だけ差し替える試験がある）。
+  const unsubscribe = subscribeQuiescenceLease((change) => {
+    if (change.active && change.reason === "window-close") controller.abort();
+  });
   const promise = Promise.resolve(previous?.promise)
     .then(() => runRescan(owner, forEntryId))
     .catch(() => {})
     .finally(() => {
+      unsubscribe();
       if (running?.promise === promise) {
         running = null;
         useRescanStore.setState({ isRunning: false, progress: 0, total: 0 });

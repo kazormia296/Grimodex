@@ -5,6 +5,7 @@ import { upsertSceneBodyMentions } from "@/features/editor/beat/bodyMentionApi";
 import { flushQuiescenceProviderStage } from "@/lib/quiescenceProviders";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { recordBodyMentionScans } from "./bodyMentionIndexState";
+import { readRescanRevision } from "./mentionRescanSource";
 import { enqueueRescan, useRescanStore } from "./mentionRescanQueue";
 
 const fixtures = vi.hoisted(() => ({
@@ -23,6 +24,14 @@ vi.mock("@/db/client", () => ({
     }),
   },
 }));
+vi.mock("./mentionRescanSource", () => {
+  const find = async (id: string) =>
+    fixtures.scenes.find((scene) => scene.id === id);
+  return {
+    readRescanScene: vi.fn(find),
+    readRescanRevision: vi.fn(find),
+  };
+});
 vi.mock("./codexMatchTargets", () => ({
   listCodexMatchTargets: async () => [
     { id: "entry", name: "アリス", type: "character" },
@@ -284,5 +293,39 @@ describe("本文の言及の再走査", () => {
     // 次の依頼は、打ち切った走査にまとめず、始め直す。
     await enqueueRescan();
     expect(scannedIds()).toEqual(["scene-1", "scene-1", "scene-2", "scene-3"]);
+  });
+
+  it("照合の間に保存された場面は、新しい本文でやり直して新しい版を記録する", async () => {
+    scanScene.mockImplementationOnce(async () => {
+      fixtures.scenes[0] = {
+        ...fixtures.scenes[0]!,
+        content: "クロエが来た。",
+        version: 2,
+      };
+    });
+    await enqueueRescan();
+
+    expect(
+      scanScene.mock.calls.slice(0, 2).map(([id, body]) => [id, body]),
+    ).toEqual([
+      ["scene-1", "アリスが来た。"],
+      ["scene-1", "クロエが来た。"],
+    ]);
+    expect(writeMarkers.mock.calls[0]![2][0]).toMatchObject({
+      sceneId: "scene-1",
+      version: 2,
+    });
+  });
+
+  it("版の読み直しが静止で断られた場面は、解けた後にやり直す", async () => {
+    vi.mocked(readRescanRevision).mockRejectedValueOnce(
+      Object.assign(new Error("読みを断りました"), {
+        code: "IPC_READ_CANCELLED",
+      }),
+    );
+    await enqueueRescan();
+
+    expect(scannedIds()).toEqual(["scene-1", "scene-2", "scene-3", "scene-1"]);
+    expect(recordedIds()).toEqual([["scene-2", "scene-3", "scene-1"]]);
   });
 });

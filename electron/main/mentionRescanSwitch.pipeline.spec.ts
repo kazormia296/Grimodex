@@ -79,6 +79,7 @@ interface RendererModules {
       sortOrder: string;
       content: string;
     }): Promise<unknown>;
+    saveSceneContent(sceneId: string, content: string): Promise<unknown>;
   };
   "@/features/codex/mentionRescanQueue": {
     enqueueRescan(): Promise<void>;
@@ -86,6 +87,23 @@ interface RendererModules {
   };
   "@/application/lifecycle/quiescenceLease": {
     isQuiescenceLeaseActive(): boolean;
+  };
+  "@/features/codex/codexMatchTargets": {
+    listCodexMatchTargets(projectId: string): Promise<unknown[]>;
+  };
+  "@/features/editor/beat/bodyMentionApi": {
+    upsertSceneBodyMentions(
+      sceneId: string,
+      content: string,
+      entries: unknown[],
+    ): Promise<void>;
+  };
+  "@/features/codex/bodyMentionIndexState": {
+    recordBodyMentionScans(
+      projectId: string,
+      entries: unknown[],
+      scans: { sceneId: string; version: number; updatedAt: string }[],
+    ): Promise<void>;
   };
 }
 
@@ -296,4 +314,72 @@ it("作業場の切り替えで再走査を止め、元の作業場で補える"
     SCENES.map((scene_id) => ({ scene_id, codex_entry_id: "alice" })),
   );
   expect(await needsBodyBackfill()).toBe(false);
+}, 60_000);
+
+it("照合の間に保存された場面の行を、古い本文で消さない", async () => {
+  const { enqueueRescan, needsBodyBackfill } = await renderer(
+    "@/features/codex/mentionRescanQueue",
+  );
+  const { listCodexMatchTargets } = await renderer(
+    "@/features/codex/codexMatchTargets",
+  );
+  const { upsertSceneBodyMentions } = await renderer(
+    "@/features/editor/beat/bodyMentionApi",
+  );
+  const { recordBodyMentionScans } = await renderer(
+    "@/features/codex/bodyMentionIndexState",
+  );
+  await open(source);
+
+  let held = false;
+  let release!: () => void;
+  const reply = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  mocks.hold = {
+    reached: () => {
+      held = true;
+    },
+    release: reply,
+  };
+  mocks.matchedTexts.length = 0;
+  const scanning = enqueueRescan();
+  try {
+    await vi.waitFor(() => expect(held).toBe(true), { timeout: 8_000 });
+    const heldText = mocks.matchedTexts[0]!;
+    const sceneId = SCENES.find((id) => heldText.includes(id))!;
+    // 走査が照合の返事を待つ間に、保存と保存後の走査が済む。
+    const content = JSON.stringify({
+      type: "doc",
+      content: [
+        {
+          type: "paragraph",
+          content: [{ type: "text", text: "クロエが来た。" }],
+        },
+      ],
+    });
+    const { saveSceneContent } = await renderer("@/features/tree/api");
+    await saveSceneContent(sceneId, content);
+    const [saved] = await query<{ version: number; updated_at: string }>(
+      "SELECT version, updated_at FROM tree_nodes WHERE id = ?",
+      [sceneId],
+    );
+    const { version, updated_at: updatedAt } = saved!;
+    const entries = await listCodexMatchTargets(PROJECT);
+    await upsertSceneBodyMentions(sceneId, content, entries);
+    await recordBodyMentionScans(PROJECT, entries, [
+      { sceneId, version, updatedAt },
+    ]);
+    release();
+    await scanning;
+
+    expect(
+      (await linkedEntries()).filter((row) => row.scene_id === sceneId),
+    ).toEqual([{ scene_id: sceneId, codex_entry_id: "chloe" }]);
+    expect(await needsBodyBackfill()).toBe(false);
+  } finally {
+    mocks.hold = null;
+    release();
+    await scanning;
+  }
 }, 60_000);
