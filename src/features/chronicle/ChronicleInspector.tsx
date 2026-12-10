@@ -153,6 +153,7 @@ export function DraftTextField({
       options?: ChronicleWriteOptions,
     ) => void | Promise<void>;
     value: string;
+    base: string;
   } | null>(null);
   // 外部更新（undo / 他ビュー編集）は未編集（pending なし）のときだけ取り込む。
   const lastValueRef = useRef(value);
@@ -164,6 +165,7 @@ export function DraftTextField({
         documentStateKey,
     ),
   );
+  const wasEventConflictedRef = useRef(false);
   const externalReloadNonce = useExternalWriteStore(
     (state) => state.reloadNonce[documentStateKey] ?? 0,
   );
@@ -181,9 +183,10 @@ export function DraftTextField({
         throw new SaveDeferredError();
       }
       const generation = editGenerationRef.current;
+      const current = lastValueRef.current;
 
       // 打ち消し合って元の値へ戻った下書きは書き込まない（無駄な再取得を防ぐ）。
-      if (p.value === lastValueRef.current) {
+      if (p.value === current) {
         if (pendingRef.current === p) pendingRef.current = null;
         if (
           editGenerationRef.current === generation &&
@@ -194,6 +197,17 @@ export function DraftTextField({
             .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
         }
         return;
+      }
+
+      if (documentKey.kind === "chronicle-event" && p.base !== current) {
+        useExternalWriteStore.getState().pushConflict({
+          documentKey,
+          sceneId: documentKey.id,
+          domain: "event",
+          opType: "event.update",
+          entityId: documentKey.id,
+        });
+        throw new AlreadyNotifiedSaveError("Chronicle title changed");
       }
 
       try {
@@ -216,6 +230,8 @@ export function DraftTextField({
       }
 
       if (pendingRef.current === p) pendingRef.current = null;
+      else if (pendingRef.current?.base === p.base)
+        pendingRef.current.base = p.value;
       if (
         editGenerationRef.current === generation &&
         pendingRef.current === null
@@ -234,8 +250,16 @@ export function DraftTextField({
   );
   useEffect(() => {
     if (hasExternalConflict) pause();
-    else resume();
-  }, [hasExternalConflict, pause, resume]);
+    else {
+      if (wasEventConflictedRef.current && pendingRef.current) {
+        pendingRef.current.base = lastValueRef.current;
+        schedule();
+      }
+      resume();
+    }
+    wasEventConflictedRef.current =
+      hasExternalConflict && documentKey.kind === "chronicle-event";
+  }, [documentKey.kind, hasExternalConflict, pause, resume, schedule]);
   useEffect(() => {
     if (seenExternalReloadRef.current === externalReloadNonce) return;
     seenExternalReloadRef.current = externalReloadNonce;
@@ -262,7 +286,8 @@ export function DraftTextField({
       useEditorSessionStore
         .getState()
         .setDocumentDirty(documentKey, true, editorInstanceIdRef.current);
-      pendingRef.current = { commit: onCommit, value: v };
+      const base = pendingRef.current?.base ?? lastValueRef.current;
+      pendingRef.current = { commit: onCommit, value: v, base };
       schedule();
     },
     [onCommit, schedule, documentKey],
