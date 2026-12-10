@@ -30,6 +30,30 @@ beforeEach(() => {
   useTreeStore.setState({ projectId: "p1" });
 });
 
+it("作品の取得後に保存状態を照合し、画面の同期確認と送信の間に待ちを挟まない", async () => {
+  const order: string[] = [];
+  vi.mocked(getProject).mockImplementationOnce(async () => {
+    order.push("project");
+    return undefined;
+  });
+  send.mockImplementationOnce(async () => {
+    order.push("send");
+    return { blocks: [], inputTokens: 0, outputTokens: 0 };
+  });
+  await generateSynopsisFromContent("項目", "本文", "p1", {
+    checkSaved: async () => {
+      order.push("saved");
+      return true;
+    },
+    canSendNow: () => {
+      order.push("current");
+      queueMicrotask(() => order.push("next"));
+      return true;
+    },
+  });
+  expect(order).toEqual(["project", "saved", "current", "send", "next"]);
+});
+
 it.each(["p1", undefined])(
   "概要の言語・監査・使用量は同じ作品に帰属する（指定値 %s）",
   async (checkedProjectId) => {

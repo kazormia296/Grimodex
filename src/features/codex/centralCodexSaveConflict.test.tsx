@@ -44,6 +44,7 @@ import { HistoryButtons } from "@/features/history/HistoryButtons";
 import { CodexManagementPanel } from "./CodexManagementPanel";
 import "@/application/composition/runtimeStoreComposition";
 import {
+  pollExternalWritesForTest,
   startExternalWriteFeed,
   stopExternalWriteFeed,
 } from "@/features/concurrency/externalWriteFeed";
@@ -439,6 +440,43 @@ async function typeEditor(editor: Editor, value: string) {
   });
   await waitFor(() => expect(editor.getText()).toBe(value));
 }
+
+it("一覧に外部の hidden 更新が届くと、未保存の本文は残して概要生成だけを隠す", async () => {
+  db.prepare("UPDATE codex_entries SET summary='' WHERE id=?").run(entry.id);
+  render(<CodexManagementPanel />);
+  await openDetail(1);
+  const buttonId = "codex-generate-summary";
+  await screen.findByTestId(buttonId);
+  const editor = () => editorIn(screen.getByTestId("codex-content-editor"))!;
+  await typeEditor(editor(), draft);
+  expect(screen.getByTestId(buttonId)).toBeEnabled();
+  await act(async () => {
+    db.prepare(
+      "UPDATE codex_entries SET context_mode='hidden', version=1 WHERE id=?",
+    ).run(entry.id);
+    insert(changeEvents, {
+      id: 1,
+      sequence: 1,
+      eventUid: "external-hidden",
+      projectId,
+      sessionId: "peer",
+      domain: "codex",
+      opType: "entry.update",
+      entityType: "codex_entry",
+      entityId: entry.id,
+      timestamp: Date.now(),
+      payload: JSON.stringify({ fields: ["contextMode"] }),
+    });
+    await pollExternalWritesForTest();
+  });
+  expect(
+    useCodexStore.getState().entries.find((e) => e.id === entry.id),
+  ).toMatchObject({ version: 1, contextMode: "hidden" });
+  expect(screen.getByTestId("external-edit-conflict")).toBeInTheDocument();
+  expect(editor().getText()).toBe(draft);
+  expect(body(row().content)).toBe(beforeBody);
+  expect(screen.queryByTestId(buttonId)).toBeNull();
+});
 
 function deleteOrRestore(
   command: "codex_delete" | "codex_create",

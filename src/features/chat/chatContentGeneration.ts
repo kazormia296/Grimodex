@@ -8,15 +8,32 @@ import { resolveRoleSendOverride } from "./modelRouting";
 import { sanitizeSceneContent } from "./contextBuilder";
 import { loadSingleShotTransport } from "./lazyTransportApi";
 
+interface SynopsisSendGuard {
+  checkSaved: () => Promise<boolean>;
+  canSendNow: () => boolean;
+}
+
 /**
  * B-8: One-shot synopsis generation from scene content.
  * Returns the generated synopsis text (100-200 chars).
  */
+export function generateSynopsisFromContent(
+  sceneTitle: string,
+  sceneContent: string,
+  checkedProjectId?: string,
+): Promise<string>;
+export function generateSynopsisFromContent(
+  sceneTitle: string,
+  sceneContent: string,
+  checkedProjectId: string,
+  beforeSend: SynopsisSendGuard,
+): Promise<string | null>;
 export async function generateSynopsisFromContent(
   sceneTitle: string,
   sceneContent: string,
   checkedProjectId?: string,
-): Promise<string> {
+  beforeSend?: SynopsisSendGuard,
+): Promise<string | null> {
   const { invokeSingleShotChat } = await loadSingleShotTransport();
   const projectId = checkedProjectId ?? useTreeStore.getState().projectId;
   const project = await getProject(projectId).catch(() => null);
@@ -31,6 +48,12 @@ export async function generateSynopsisFromContent(
     },
   ];
   const ov = resolveRoleSendOverride("synopsis");
+  // 保存状態を待った後、画面・権限の確認から送信までの間は待たない。
+  if (
+    beforeSend &&
+    (!(await beforeSend.checkSaved()) || !beforeSend.canSendNow())
+  )
+    return null;
   const response = await invokeSingleShotChat(
     {
       messages,

@@ -1,5 +1,14 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   act,
   fireEvent,
@@ -12,7 +21,12 @@ import { db } from "@/db/client";
 import { codexEntries, projects } from "@/db/schema";
 import { createBrowserMock } from "@/lib/browser-mock";
 import { installBrowserMock } from "@/lib/tauri";
-import { generateSynopsisFromContent } from "@/features/chat/chatApi";
+import i18next from "i18next";
+import { toast } from "sonner";
+import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
+import * as projectApi from "@/features/project/api";
+import * as codexApi from "../api";
+import { getPromptCatalog } from "@/prompts/index";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { blockIfUnlicensed } from "@/features/license/gate";
 import * as visibility from "../context/codexHiddenFromAi";
@@ -36,8 +50,14 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { createEditorInstanceId } from "@/features/editor/document/documentKey";
 
-vi.mock("@/features/chat/chatApi", () => ({
-  generateSynopsisFromContent: vi.fn(),
+const send = vi.hoisted(() =>
+  vi.fn(async () => ({ blocks: [{ type: "text", content: "概要" }] })),
+);
+vi.mock("@/features/chat/lazyTransportApi", () => ({
+  loadSingleShotTransport: async () => ({ invokeSingleShotChat: send }),
+}));
+vi.mock("@/features/ai-usage/recordAiUsage", () => ({
+  recordAiUsage: vi.fn(),
 }));
 vi.mock("@/features/ai-policy/policyGuard", () => ({
   blockIfPolicyOff: vi.fn(() => false),
@@ -165,9 +185,11 @@ vi.mock("../phaseStore", () => {
 });
 
 const codexState: {
+  entries: CodexEntry[];
   previewPhaseByEntry: Record<string, string | null>;
   setPreviewPhase: ReturnType<typeof vi.fn>;
 } = {
+  entries: [],
   previewPhaseByEntry: { "entry-1": phase.id },
   setPreviewPhase: vi.fn(),
 };
@@ -204,6 +226,9 @@ const entry: CodexEntry = {
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
 
+let fixture: Awaited<ReturnType<typeof createBrowserMock>>;
+afterAll(() => fixture?.close());
+
 describe("DetailsTab 概要生成", () => {
   const buttonId = "codex-generate-summary";
   const base = { ...entry, summary: "", content: summaryDocFromPlain("基底") };
@@ -217,14 +242,25 @@ describe("DetailsTab 概要生成", () => {
     />
   );
   const check = () => vi.spyOn(visibility, "listCodexIdsHiddenFromAi");
-  function holdCheck() {
-    let release!: (ids: Set<string>) => void;
-    check().mockReturnValueOnce(
-      new Promise((resolve) => {
-        release = resolve;
-      }),
-    );
-    return release;
+  function holdPhaseRead() {
+    let release!: () => void;
+    const pending = new Promise<CodexEntryPhase[]>((resolve) => {
+      release = () => resolve([]);
+    });
+    const read = vi
+      .spyOn(phaseApi, "listPhasesByEntryIds")
+      .mockReturnValueOnce(pending);
+    return { release, read };
+  }
+  function holdSavedRead() {
+    let release!: () => void;
+    const pending = new Promise<CodexEntry>((resolve) => {
+      release = () => resolve(base);
+    });
+    const read = vi
+      .spyOn(codexApi, "getCodexEntry")
+      .mockReturnValueOnce(pending);
+    return { release, read };
   }
   const setDbMode = (contextMode: string) =>
     db
@@ -232,18 +268,29 @@ describe("DetailsTab 概要生成", () => {
       .set({ contextMode })
       .where(eq(codexEntries.id, base.id));
 
+  beforeAll(async () => {
+    fixture = await createBrowserMock({
+      allowProtectedWriterTestFixtures: true,
+    });
+    installBrowserMock(fixture);
+    await db.insert(projects).values({ id: entry.projectId, title: "試験" });
+  });
+
   beforeEach(async () => {
     vi.clearAllMocks();
-    vi.mocked(generateSynopsisFromContent).mockResolvedValue("概要");
+    publishCurrentProjectId(base.projectId);
+    vi.mocked(blockIfPolicyOff).mockReset();
+    vi.mocked(blockIfUnlicensed).mockReset();
+    vi.spyOn(toast, "error");
     codexState.previewPhaseByEntry = {};
     phaseState.phasesByEntry = { "entry-1": [] };
-    installBrowserMock(
-      await createBrowserMock({ allowProtectedWriterTestFixtures: true }),
-    );
-    await db.insert(projects).values({ id: entry.projectId, title: "試験" });
+    await db.delete(codexEntries).where(eq(codexEntries.id, base.id));
     await db.insert(codexEntries).values(base);
   });
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    publishCurrentProjectId(null);
+    vi.restoreAllMocks();
+  });
 
   it.each(["hidden", "missing", "failure"])(
     "DB の判定が %s なら表示しない",
@@ -281,10 +328,18 @@ describe("DetailsTab 概要生成", () => {
     await act(async () => {
       fireEvent.click(button);
     });
-    expect(generateSynopsisFromContent).toHaveBeenCalledExactlyOnceWith(
-      base.name,
-      "基底",
-      base.projectId,
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        messages: [
+          {
+            role: "user",
+            content: getPromptCatalog(
+              "ja",
+            ).chatApi.buildSynopsisFromContentPrompt(base.name, "基底"),
+          },
+        ],
+      }),
+      { projectId: base.projectId, pathId: "synopsis" },
     );
     expect(onSummaryChange).toHaveBeenCalledWith("概要");
     phaseState.phasesByEntry = {
@@ -299,14 +354,14 @@ describe("DetailsTab 概要生成", () => {
     async (gate) => {
       render(tab());
       const button = await screen.findByTestId(buttonId);
-      const lookup = check();
+      const lookup = vi.spyOn(phaseApi, "listPhasesByEntryIds");
       if (gate === "方針")
         vi.mocked(blockIfPolicyOff).mockReturnValueOnce(true);
       else vi.mocked(blockIfUnlicensed).mockReturnValueOnce(true);
       fireEvent.click(button);
       expect(blockIfPolicyOff).toHaveBeenCalledWith("bodyWrite");
       expect(lookup).not.toHaveBeenCalled();
-      expect(generateSynopsisFromContent).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
       expect(button).toBeEnabled();
     },
   );
@@ -318,17 +373,88 @@ describe("DetailsTab 概要生成", () => {
     await act(async () => {
       fireEvent.click(button);
     });
-    expect(generateSynopsisFromContent).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.queryByTestId(buttonId)).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
-  it.each(["項目", "欄のモード", "版", "破棄"])(
-    "判定待ちの間に %s が変われば送らない",
+  it("送信準備の作品読み取り中に hidden になれば送らない", async () => {
+    render(tab());
+    const button = await screen.findByTestId(buttonId);
+    vi.spyOn(projectApi, "getProject").mockImplementationOnce(async () => {
+      await setDbMode("hidden");
+      return undefined;
+    });
+    await act(async () => fireEvent.click(button));
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.queryByTestId(buttonId)).toBeNull();
+  });
+
+  it.each(["hidden", "版違い", "削除"])(
+    "Phase 読み取り中に Base が %s になれば送らない",
+    async (change) => {
+      render(tab());
+      const button = await screen.findByTestId(buttonId);
+      const { read, release } = holdPhaseRead();
+      fireEvent.click(button);
+      await waitFor(() => expect(read).toHaveBeenCalled());
+      if (change === "削除")
+        await db.delete(codexEntries).where(eq(codexEntries.id, base.id));
+      else
+        await db
+          .update(codexEntries)
+          .set({
+            contextMode: change === "hidden" ? "hidden" : "mentioned",
+            version: base.version + 1,
+          })
+          .where(eq(codexEntries.id, base.id));
+      await act(async () => release());
+      expect(send).not.toHaveBeenCalled();
+      expect(onSummaryChange).not.toHaveBeenCalled();
+      if (change === "版違い") {
+        // 下書きは旧版のままでも、押し直した判定の版と保存版が一致すればよい。
+        expect(button).toBeEnabled();
+        await act(async () => fireEvent.click(button));
+        expect(send).toHaveBeenCalledOnce();
+      } else {
+        expect(screen.queryByTestId(buttonId)).toBeNull();
+        expect(toast.error).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each(["方針", "ライセンス"])(
+    "DB 判定待ちで %s が取り消されれば送らずロックを解く",
+    async (gate) => {
+      render(tab());
+      const button = await screen.findByTestId(buttonId);
+      const { read, release } = holdSavedRead();
+      fireEvent.click(button);
+      await waitFor(() =>
+        expect(read).toHaveBeenCalledExactlyOnceWith(base.projectId, base.id),
+      );
+      const guard = vi.mocked(
+        gate === "方針" ? blockIfPolicyOff : blockIfUnlicensed,
+      );
+      guard.mockReturnValueOnce(true);
+      await act(async () => release());
+      expect(send).not.toHaveBeenCalled();
+      expect(button).toBeEnabled();
+      await act(async () => fireEvent.click(button));
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["作品", "項目", "欄のモード", "版", "破棄"])(
+    "最後の照合待ちの間に %s が変われば送らない",
     async (change) => {
       const { rerender, unmount } = render(tab());
       const button = await screen.findByTestId(buttonId);
-      const release = holdCheck();
+      const { read, release } = holdSavedRead();
       fireEvent.click(button);
-      if (change === "破棄") unmount();
+      await waitFor(() => expect(read).toHaveBeenCalled());
+      if (change === "作品") publishCurrentProjectId("other-project");
+      else if (change === "破棄") unmount();
       else {
         const next = { ...base };
         if (change === "項目") next.id = "other";
@@ -337,47 +463,57 @@ describe("DetailsTab 概要生成", () => {
         rerender(tab(next));
         expect(screen.queryByTestId(buttonId)).toBeNull();
       }
-      await act(async () => release(new Set()));
-      expect(generateSynopsisFromContent).not.toHaveBeenCalled();
+      await act(async () => release());
+      expect(send).not.toHaveBeenCalled();
       if (change === "欄のモード")
         expect(screen.queryByTestId(buttonId)).toBeNull();
     },
   );
 
   it("表示の判定が別項目への切替後に返ってもボタンを出さない", async () => {
-    const release = holdCheck();
+    const { release, read } = holdPhaseRead();
     const { rerender } = render(tab());
+    await waitFor(() => expect(read).toHaveBeenCalled());
     rerender(tab({ ...base, id: "missing" }));
-    await act(async () => release(new Set()));
+    await act(async () => release());
     expect(screen.queryByTestId(buttonId)).toBeNull();
   });
 
-  it("クリック時の読取失敗では送らず、再判定で公開なら再び押せる", async () => {
-    const { rerender } = render(tab());
-    const button = await screen.findByTestId(buttonId);
-    check().mockRejectedValueOnce(new Error("読取失敗"));
-    await act(async () => {
-      fireEvent.click(button);
-    });
-    expect(generateSynopsisFromContent).not.toHaveBeenCalled();
-    expect(screen.queryByTestId(buttonId)).toBeNull();
-    rerender(tab({ ...base, version: base.version + 1 }));
-    expect(await screen.findByTestId(buttonId)).toBeEnabled();
-  });
+  it.each(["共通判定", "行照合"])(
+    "クリック時の %s の読取失敗は通知し、版を変えずに押し直せる",
+    async (step) => {
+      render(tab());
+      const button = await screen.findByTestId(buttonId);
+      const read =
+        step === "共通判定"
+          ? vi.spyOn(phaseApi, "listPhasesByEntryIds")
+          : vi.spyOn(codexApi, "getCodexEntry");
+      read.mockRejectedValueOnce(new Error("読取失敗"));
+      await act(async () => fireEvent.click(button));
+      expect(send).not.toHaveBeenCalled();
+      expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+        i18next.t("codex.detail.aiSummaryFailed"),
+      );
+      expect(screen.getByTestId(buttonId)).toBeEnabled();
+      await act(async () => fireEvent.click(button));
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledOnce();
+    },
+  );
 
   it("判定前は表示せず、クリック後の再判定中は連打しても一度だけ送る", async () => {
-    const show = holdCheck();
+    const show = holdPhaseRead();
     render(tab());
     expect(screen.queryByTestId(buttonId)).toBeNull();
-    await act(async () => show(new Set()));
+    await act(async () => show.release());
     const button = screen.getByTestId(buttonId);
-    const send = holdCheck();
+    const check = holdPhaseRead();
     fireEvent.click(button);
     expect(button).toBeDisabled();
     fireEvent.click(button);
-    expect(generateSynopsisFromContent).not.toHaveBeenCalled();
-    await act(async () => send(new Set()));
-    expect(generateSynopsisFromContent).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    await act(async () => check.release());
+    expect(send).toHaveBeenCalledTimes(1);
     expect(button).toBeEnabled();
   });
 });

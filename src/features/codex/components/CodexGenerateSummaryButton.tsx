@@ -2,11 +2,16 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Wand2 } from "lucide-react";
 import { toast } from "sonner";
+import { getCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { blockIfPolicyOff } from "@/features/ai-policy/policyGuard";
 import { generateSynopsisFromContent } from "@/features/chat/chatApi";
 import { blockIfUnlicensed } from "@/features/license/gate";
-import type { CodexEntry } from "../api";
-import { listCodexIdsHiddenFromAi } from "../context/codexHiddenFromAi";
+import { getCodexEntry, type CodexEntry } from "../api";
+import { useCodexStore } from "../codexStore";
+import {
+  listCodexIdsHiddenFromAi,
+  listCodexIdsHiddenFromAiWithEvidence,
+} from "../context/codexHiddenFromAi";
 import { isCodexContextModeHiddenFromAi } from "../context/codexVisibilityPolicy";
 import type { CodexEntryPhase } from "../phaseApi";
 import { extractPlainText } from "../prosemirrorTextExtractor";
@@ -18,7 +23,7 @@ interface CodexGenerateSummaryButtonProps {
   onSummaryChange: (value: string) => void;
 }
 
-async function canSendBase(id: string, projectId: string): Promise<boolean> {
+async function canShowButton(id: string, projectId: string): Promise<boolean> {
   try {
     const hidden = await listCodexIdsHiddenFromAi({
       entryIds: [id],
@@ -28,6 +33,28 @@ async function canSendBase(id: string, projectId: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function isSavedBaseVisible(
+  id: string,
+  projectId: string,
+): Promise<boolean> {
+  const { hidden, evidence } = await listCodexIdsHiddenFromAiWithEvidence({
+    entryIds: [id],
+    projectId,
+  });
+  if (hidden.has(id)) return false;
+  // Phase の読み取り中に別窓が Base を保存していないか照合する。
+  const row = await getCodexEntry(projectId, id);
+  if (!row || isCodexContextModeHiddenFromAi(row.contextMode)) return false;
+  const checkedVersion = evidence?.rows.find((r) => r.id === id)?.version;
+  if (checkedVersion === undefined || row.version !== checkedVersion)
+    throw new Error("Codex visibility version changed");
+  return true;
+}
+
+function writeBlocked() {
+  return blockIfPolicyOff("bodyWrite") || blockIfUnlicensed();
 }
 
 export function CodexGenerateSummaryButton({
@@ -40,6 +67,10 @@ export function CodexGenerateSummaryButton({
   const { id, projectId, version, contextMode } = entry;
   const eligible =
     emptyBaseSummaryWithBody && !isCodexContextModeHiddenFromAi(contextMode);
+  // 競合時、詳細欄は下書きの版を保つが、一覧には外部の保存が届く。
+  const saved = useCodexStore((s) =>
+    s.entries.find((e) => e.id === id && e.projectId === projectId),
+  );
   const [approval, setApproval] = useState<AbortSignal | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const busy = useRef(false);
@@ -49,11 +80,20 @@ export function CodexGenerateSummaryButton({
     setApproval(null);
     if (!eligible) return;
     const owner = new AbortController();
-    void canSendBase(id, projectId).then((visible) => {
+    void canShowButton(id, projectId).then((visible) => {
       if (visible && !owner.signal.aborted) setApproval(owner.signal);
     });
     return () => owner.abort();
-  }, [eligible, id, projectId, contextMode, version, phases]);
+  }, [
+    eligible,
+    id,
+    projectId,
+    contextMode,
+    version,
+    saved?.version,
+    saved?.contextMode,
+    phases,
+  ]);
 
   if (!eligible || !approval || approval.aborted) return null;
   return (
@@ -62,27 +102,28 @@ export function CodexGenerateSummaryButton({
       data-testid="codex-generate-summary"
       disabled={isGenerating}
       onClick={async () => {
-        if (
-          busy.current ||
-          blockIfPolicyOff("bodyWrite") ||
-          blockIfUnlicensed()
-        )
-          return;
+        if (busy.current || writeBlocked()) return;
         busy.current = true;
         setIsGenerating(true);
         try {
-          const visible = await canSendBase(id, projectId);
-          if (approval.aborted) return;
-          if (!visible) {
-            setApproval(null);
-            return;
-          }
           const generated = await generateSynopsisFromContent(
             entry.name,
             extractPlainText(entry.content ?? "{}"),
             projectId,
+            {
+              checkSaved: async () => {
+                if (approval.aborted) return false;
+                const visible = await isSavedBaseVisible(id, projectId);
+                if (!visible && !approval.aborted) setApproval(null);
+                return visible;
+              },
+              canSendNow: () =>
+                !approval.aborted &&
+                getCurrentProjectId() === projectId &&
+                !writeBlocked(),
+            },
           );
-          onSummaryChange(generated);
+          if (generated !== null) onSummaryChange(generated);
         } catch {
           toast.error(t("codex.detail.aiSummaryFailed"));
         } finally {
