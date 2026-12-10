@@ -543,6 +543,85 @@ mod tests {
     }
 
     #[test]
+    fn sample_seed_summary_storage() {
+        use grimodex_core::summary_document::{is_summary_document, summary_plain};
+        use serde_json::{json, Value};
+
+        let db = make_test_db();
+        let seed = parse_seed(
+            r#"{
+                "project": {"id":"seed-test","title":"Seed"},
+                "tree_nodes": [],
+                "codex_entries": [
+                    {"id":"text","type":"character","name":"Text","summary":"  概要🧪\n A "},
+                    {"id":"empty","type":"character","name":"Empty","summary":""},
+                    {"id":"null","type":"character","name":"Null","summary":null}
+                ],
+                "chat_sessions": [], "chat_messages": [], "foreshadows": []
+            }"#,
+        );
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO projects (id) VALUES ('other-project');
+                 INSERT INTO codex_entries (id, project_id) VALUES ('other-entry', 'other-project');
+                 INSERT INTO codex_entry_phases (id, entry_id, summary_override)
+                    VALUES ('other-phase', 'other-entry', 'Other');
+                 CREATE TEMP TRIGGER reject_unchanged_summary_update
+                    BEFORE UPDATE OF summary_override ON codex_entry_phases
+                    WHEN OLD.summary_override IS NEW.summary_override
+                    BEGIN SELECT RAISE(ABORT, 'unchanged Phase summary'); END;",
+            )?;
+            insert_seed_rows(
+                conn,
+                &seed,
+                "en",
+                FULL_AI_POLICY,
+                "2026-01-01T00:00:00Z",
+                0,
+                "INSERT INTO codex_entry_phases (id, entry_id, summary_override) VALUES
+                    ('phase-text', 'text', '  Phase🧪' || char(10) || ' B '),
+                    ('phase-empty', 'empty', ''),
+                    ('phase-null', 'null', NULL);",
+            )?;
+
+            let summaries = |id: &str| -> rusqlite::Result<(Option<String>, Option<String>)> {
+                conn.query_row(
+                    "SELECT e.summary, p.summary_override FROM codex_entries e
+                     JOIN codex_entry_phases p ON p.entry_id = e.id WHERE e.id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            };
+            assert_eq!(summaries("null")?, (None, None));
+            assert_eq!(
+                summaries("empty")?,
+                (Some(String::new()), Some(String::new()))
+            );
+            assert_eq!(summaries("other-entry")?, (None, Some("Other".to_owned())));
+
+            let (entry, phase) = summaries("text")?;
+            let stored = [entry.expect("entry summary"), phase.expect("Phase override")];
+            assert!(
+                stored.iter().all(|value| is_summary_document(value)),
+                "entry summary and Phase override must be documents: {stored:?}"
+            );
+            for (value, plain) in stored.iter().zip(["  概要🧪\n A ", "  Phase🧪\n B "]) {
+                let paragraphs: Vec<_> = plain
+                    .split('\n')
+                    .map(|line| json!({"type":"paragraph","content":[{"type":"text","text":line}]}))
+                    .collect();
+                assert_eq!(
+                    serde_json::from_str::<Value>(value)?,
+                    json!({"type":"doc","content":paragraphs})
+                );
+                assert_eq!(summary_plain(value).as_bytes(), plain.as_bytes());
+            }
+            Ok(())
+        })
+        .expect("synthetic seed and queries succeed");
+    }
+
+    #[test]
     fn seed_v2_assets_are_valid() {
         for (name, json, sql) in [
             ("v2", SEED_V2, SEED_V2_EXTRA),
