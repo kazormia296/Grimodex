@@ -157,6 +157,137 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
+    fn projects_utf16_without_reserializing_html() {
+        let html = "<p title='a > b'>L<strong>A&amp;<em>&#x1F600;😀</em></strong>R</p>";
+        let span = HtmlAuthorshipSpan {
+            from: 2,
+            to: 7,
+            source: HtmlAuthorshipSource::Ai,
+            timestamp: Some("2026-01-01T00:00:00Z"),
+            model: Some("a\"&<>'"),
+            chat_message_id: Some("m1"),
+            trace_id: Some("t1"),
+        };
+        let open = concat!(
+            "<span data-authorship=\"ai\" source=\"ai\" timestamp=\"2026-01-01T00:00:00Z\"",
+            " model=\"a&quot;&amp;&lt;&gt;&#39;\" chatmessageid=\"m1\" traceid=\"t1\">"
+        );
+        let projected = project_html_authorship(html, &[span]).expect("safe HTML");
+        assert_eq!(
+            projected,
+            format!("<p title='a > b'>L<strong>A{open}&amp;</span><em>{open}&#x1F600;😀</span></em></strong>R</p>")
+        );
+        assert_eq!(projected.replace(open, "").replace("</span>", ""), html);
+        let counts = count_html(&projected);
+        assert_eq!((counts.ai, counts.unmarked), (5, 3));
+        assert_eq!(counts.ai_by_model.get("a\"&<>'"), Some(&5));
+    }
+
+    fn legacy(from: i64, to: i64) -> HtmlAuthorshipSpan<'static> {
+        HtmlAuthorshipSpan {
+            from,
+            to,
+            source: HtmlAuthorshipSource::Ai,
+            timestamp: None,
+            model: None,
+            chat_message_id: None,
+            trace_id: None,
+        }
+    }
+
+    #[test]
+    fn preserves_existing_marks_across_nested_tags_and_comments() {
+        let html = concat!(
+            "<p>A<!-- > &#65; --><SPAN DATA-AUTHORSHIP='ai' model='old&amp;m'><span>B</span></SPAN>",
+            "<span data-authorship=human timestamp='t'>C</span>",
+            "<span data-authorship='unknown' traceid='old'>D</span><br>E</p>"
+        );
+        let projected = project_html_authorship(html, &[legacy(0, 5)]).expect("safe HTML");
+        assert_eq!(
+            projected,
+            concat!(
+                "<p><span data-authorship=\"ai\" source=\"ai\">A</span><!-- > &#65; -->",
+                "<SPAN DATA-AUTHORSHIP='ai' model='old&amp;m'><span>B</span></SPAN>",
+                "<span data-authorship=human timestamp='t'>C</span>",
+                "<span data-authorship='unknown' traceid='old'>D</span>",
+                "<br><span data-authorship=\"ai\" source=\"ai\">E</span></p>"
+            )
+        );
+    }
+
+    #[test]
+    fn projects_adjacent_ranges_in_code_and_table_cells() {
+        let html =
+            "<pre><code>AB</code></pre><table><tbody><tr><td><p>C</p></td></tr></tbody></table>";
+        let human = HtmlAuthorshipSpan {
+            source: HtmlAuthorshipSource::Human,
+            ..legacy(1, 3)
+        };
+        let projected = project_html_authorship(html, &[human, legacy(0, 1), legacy(2, 2)])
+            .expect("adjacent ranges and empty range inside a nonempty range");
+        assert_eq!(projected, concat!(
+            "<pre><code><span data-authorship=\"ai\" source=\"ai\">A</span>",
+            "<span data-authorship=\"human\" source=\"human\">B</span></code></pre>",
+            "<table><tbody><tr><td><p><span data-authorship=\"human\" source=\"human\">C</span></p></td></tr></tbody></table>"
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_ranges_and_reports_overlap_without_picking_a_winner() {
+        let html = "<p>A&#128512;😀Z</p>";
+        for (from, to) in [(-1, 1), (5, 3), (0, 7), (2, 3), (0, 4), (4, 4)] {
+            assert_eq!(
+                project_html_authorship(html, &[legacy(from, to)]),
+                Err(HtmlProjectionError::InvalidRange),
+                "{from}..{to}"
+            );
+        }
+        assert_eq!(
+            project_html_authorship(html, &[legacy(1, 5), legacy(0, 3)]),
+            Err(HtmlProjectionError::Overlap)
+        );
+        assert!(
+            matches!(project_html_authorship(html, &[legacy(3, 3)]), Ok(std::borrow::Cow::Borrowed(value)) if value == html)
+        );
+    }
+
+    #[test]
+    fn rejects_entire_html_when_later_markup_or_text_is_ambiguous() {
+        for tail in [
+            "<p",
+            "<p title='>",
+            "<p title='a'b=x></p>",
+            "<b>",
+            "<b></i>",
+            "<span/>",
+            "<!-- unfinished",
+            "<!-->B-->",
+            "<p><div>B</div></p>",
+            "<textarea>B</textarea>",
+            "<table>B<tr><td>C</td></tr></table>",
+            "<p>&copy;</p>",
+        ] {
+            let html = format!("<p>A</p>{tail}");
+            assert_eq!(
+                project_html_authorship(&html, &[legacy(0, 1)]),
+                Err(HtmlProjectionError::UnsafeHtml),
+                "{tail}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_consumed_ranges_means_no_changes_after_human_edit() {
+        let first = project_html_authorship("<p>A</p>", &[legacy(0, 1)]).expect("safe HTML");
+        let edited = first.replace("</p>", "12345</p>");
+        assert!(
+            matches!(project_html_authorship(&edited, &[]), Ok(std::borrow::Cow::Borrowed(value)) if value == edited)
+        );
+        let counts = count_html(&edited);
+        assert_eq!((counts.ai, counts.unmarked), (1, 5));
+    }
+
+    #[test]
     fn matches_shared_fixture() {
         let fixture: Value = serde_json::from_str(include_str!(
             "../tests/fixtures/authorship_count_html_cases.json"
