@@ -1,6 +1,6 @@
 use crate::authorship_count::{count_doc, parse_doc, AuthorshipCounts};
-use std::collections::{BTreeMap, HashSet};
-use std::{borrow::Cow, iter, ops::Range, rc::Rc};
+use std::{borrow::Cow, collections::HashMap, ops::Range};
+use std::{iter, rc::Rc};
 
 fn entity(tail: &str) -> Option<(char, usize)> {
     let end = tail.bytes().take(9).position(|byte| byte == b';')?;
@@ -177,37 +177,35 @@ pub enum HtmlProjectionError {
     InvalidRange,
     #[error("overlapping UTF-16 ranges")]
     Overlap,
-    #[error("authorship attribute contains a NUL")]
+    #[error("authorship attribute cannot round-trip as a string")]
     InvalidAttribute,
 }
 
-fn html_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
-}
+const SPACE: &[char] = &[' ', '\t', '\n', '\r', '\x0c'];
 
-fn projection_attributes(mut rest: &str) -> Option<(&str, bool, bool)> {
-    let mut names = HashSet::new();
+fn projection_attributes(mut rest: &str) -> Option<(&str, HashMap<String, &str>)> {
+    let mut attrs = HashMap::new();
     loop {
-        let next = rest.trim_start_matches(html_space);
-        let self_closing = next.starts_with("/>");
-        if let Some(tail) = next.strip_prefix(if self_closing { "/>" } else { ">" }) {
-            return Some((tail, names.contains("data-authorship"), self_closing));
+        let next = rest.trim_start_matches(SPACE);
+        if next.starts_with('>') || next.starts_with("/>") {
+            return Some((next, attrs));
         }
-        let name = prefix(next, |c| !html_space(c) && !"=/<>'\"`".contains(c));
-        if next.len() == rest.len() || name.is_empty() || !names.insert(name.to_ascii_lowercase()) {
-            return None;
-        }
+        let name = prefix(next, |c| !SPACE.contains(&c) && !"=/<>'\"`".contains(c));
+        (next.len() != rest.len() && !name.is_empty()).then_some(())?;
         rest = &next[name.len()..];
-        if let Some(tail) = rest.trim_start_matches(html_space).strip_prefix('=') {
-            let value = tail.trim_start_matches(html_space);
+        let mut raw = "";
+        if let Some(tail) = rest.trim_start_matches(SPACE).strip_prefix('=') {
+            let value = tail.trim_start_matches(SPACE);
             if let Some(quote @ ('\'' | '"')) = value.chars().next() {
-                rest = value[1..].split_once(quote)?.1;
+                (raw, rest) = value[1..].split_once(quote)?;
             } else {
-                let raw = prefix(value, |c| !html_space(c) && !"=<>\"'`".contains(c));
+                raw = prefix(value, |c| !SPACE.contains(&c) && !"=<>\"'`".contains(c));
                 (!raw.is_empty()).then_some(())?;
                 rest = &value[raw.len()..];
             }
         }
+        let duplicate = attrs.insert(name.to_ascii_lowercase(), raw);
+        duplicate.is_none().then_some(())?;
     }
 }
 
@@ -218,25 +216,15 @@ fn tag_in(tag: &str, names: &str) -> bool {
 const TABLE_STRUCTURE: &str = "table colgroup thead tbody tfoot tr";
 
 // Reject contexts where browser parsing can change nesting or interpret text in another mode.
-fn stable_start(tag: &str, stack: &[(bool, String)]) -> bool {
+fn stable_start(tag: &str, stack: &[(Mode, String)], in_p: bool) -> bool {
     let parent = stack.last().map_or("", |frame| frame.1.as_str());
+    let ancestors = stack.iter().rev().map(|frame| frame.1.as_str());
     let in_scope = |names: &[&str], stop: &[&str]| {
-        stack
-            .iter()
-            .rev()
-            .map(|frame| frame.1.as_str())
+        ancestors
+            .clone()
             .take_while(|name| !stop.contains(name))
             .any(|name| names.contains(&name))
     };
-    if !match tag {
-        "caption" | "colgroup" | "thead" | "tbody" | "tfoot" => parent == "table",
-        "col" => parent == "colgroup",
-        "tr" => matches!(parent, "table" | "thead" | "tbody" | "tfoot"),
-        "td" | "th" => parent == "tr",
-        _ => !tag_in(parent, TABLE_STRUCTURE),
-    } {
-        return false;
-    }
     const SPECIAL: &str = "html head body frameset frame template svg math script style title \
         textarea xmp iframe noembed noframes noscript plaintext select option optgroup image keygen isindex";
     const CLOSES_P: &str =
@@ -244,10 +232,15 @@ fn stable_start(tag: &str, stack: &[(bool, String)]) -> bool {
         fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li listing main \
         menu nav ol p pre search section summary table ul";
     const HEADINGS: &str = "h1 h2 h3 h4 h5 h6";
-    if tag_in(tag, SPECIAL) || (tag_in(tag, CLOSES_P) && in_scope(&["p"], &[])) {
+    if tag_in(tag, SPECIAL) || (in_p && tag_in(tag, CLOSES_P)) {
         return false;
     }
     match tag {
+        "caption" | "colgroup" | "thead" | "tbody" | "tfoot" => parent == "table",
+        "col" => parent == "colgroup",
+        "tr" => matches!(parent, "table" | "thead" | "tbody" | "tfoot"),
+        "td" | "th" => parent == "tr",
+        _ if tag_in(parent, TABLE_STRUCTURE) => false,
         "a" | "nobr" | "form" | "button" => !in_scope(&[tag], &[]),
         "li" => !in_scope(&["li"], &["ul", "ol", "menu"]),
         "dt" | "dd" => !in_scope(&["dt", "dd"], &["dl"]),
@@ -256,18 +249,27 @@ fn stable_start(tag: &str, stack: &[(bool, String)]) -> bool {
     }
 }
 
-fn projection_text_runs(html: &str) -> Option<Vec<(Range<usize>, bool)>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Text,
+    Pre,
+    InlineCode,
+    Marked,
+    Beat,
+}
+
+type Run = (Range<usize>, Mode);
+fn text_runs(html: &str, cuts: &mut HashMap<i64, usize>) -> Option<Vec<Run>> {
+    use Mode::*;
     let mut rest = (!html.contains('\0')).then_some(html)?;
-    let (mut stack, mut runs) = (Vec::<(bool, String)>::new(), Vec::new());
+    let (mut stack, mut runs, mut in_p) = (Vec::<(Mode, String)>::new(), Vec::new(), false);
+    let mut units = 0i64;
     while !rest.is_empty() {
-        let marked = stack.last().is_some_and(|frame| frame.0);
+        let mode = stack.last().map_or(Text, |frame| frame.0);
         if let Some(tail) = rest.strip_prefix("<!--") {
             let (body, next) = tail.split_once("-->")?;
-            if body.starts_with('>')
-                || body.starts_with("->")
-                || body.contains("<!--")
-                || body.contains("--!>")
-                || body.ends_with("<!-")
+            let bad_start = body.starts_with('>') || body.starts_with("->");
+            if bad_start || body.contains("<!--") || body.contains("--!>") || body.ends_with("<!-")
             {
                 return None;
             }
@@ -277,30 +279,41 @@ fn projection_text_runs(html: &str) -> Option<Vec<(Range<usize>, bool)>> {
             let tail = tail.strip_prefix('/').unwrap_or(tail);
             let name = prefix(tail, |c| c.is_ascii_alphanumeric() || c == '-');
             name.as_bytes()
-                .first()
-                .filter(|b| b.is_ascii_alphabetic())?;
+                .first()?
+                .is_ascii_alphabetic()
+                .then_some(())?;
             let tag = name.to_ascii_lowercase();
             let tail = &tail[name.len()..];
             if close {
                 (stack.pop()?.1 == tag).then_some(())?;
-                rest = tail.trim_start_matches(html_space).strip_prefix('>')?;
+                in_p &= tag != "p";
+                rest = tail.trim_start_matches(SPACE).strip_prefix('>')?;
             } else {
-                let (next, authorship, self_closing) = projection_attributes(tail)?;
-                let void = tag_in(
-                    &tag,
-                    "area base br col embed hr img input link meta param source track wbr",
-                );
-                if (self_closing && !void) || !stable_start(&tag, &stack) {
+                let (end, attrs) = projection_attributes(tail)?;
+                const VOID: &str =
+                    "area base br col embed hr img input link meta param source track wbr";
+                let void = tag_in(&tag, VOID);
+                let next = end
+                    .strip_prefix('>')
+                    .or_else(|| end.strip_prefix("/>").filter(|_| void))?;
+                stable_start(&tag, &stack, in_p).then_some(())?;
+                if matches!(tag.as_str(), "pre" | "listing") && decoded(next).next() == Some('\n') {
                     return None;
                 }
-                if matches!(tag.as_str(), "pre" | "listing") {
-                    let reference = next.strip_prefix('&').and_then(entity);
-                    if next.starts_with('\n') || matches!(reference, Some(('\n', _))) {
-                        return None;
-                    }
-                }
                 if !void {
-                    stack.push((marked || (tag == "span" && authorship), tag));
+                    let kind = attrs.get("data-type").copied().unwrap_or("");
+                    let mode = match tag.as_str() {
+                        _ if mode == Beat => Beat,
+                        "div" if kind == "scene-beat" => Beat,
+                        "div" if kind.contains('&') => return None,
+                        "ruby" if attrs.contains_key("data-base") => return None,
+                        "span" if attrs.contains_key("data-authorship") => Marked,
+                        "pre" if mode == Text => Pre,
+                        "code" if mode == Text => InlineCode,
+                        _ => mode,
+                    };
+                    in_p |= tag == "p";
+                    stack.push((mode, tag));
                 }
                 rest = next;
             }
@@ -311,38 +324,40 @@ fn projection_text_runs(html: &str) -> Option<Vec<(Range<usize>, bool)>> {
             if raw.contains('\r') || stack.last().is_some_and(|f| tag_in(&f.1, TABLE_STRUCTURE)) {
                 return None;
             }
-            // An unfamiliar reference may expand to a different number of UTF-16 units.
-            if raw.split('&').skip(1).any(|s| {
-                s.starts_with(|c: char| c == '#' || c.is_ascii_alphanumeric())
-                    && entity(s).is_none()
-            }) {
-                return None;
+            if mode != Beat {
+                let mut text = raw;
+                let reference = |c: char| c == '#' || c.is_ascii_alphanumeric();
+                while let Some(c) = text.chars().next() {
+                    let named = text.strip_prefix('&').filter(|s| s.starts_with(reference));
+                    let (c, bytes) = match named {
+                        Some(s) => entity(s).map(|(c, n)| (c, n + 1))?,
+                        None => (c, c.len_utf8()),
+                    };
+                    text = &text[bytes..];
+                    units += c.len_utf16() as i64;
+                    if let Some(cut) = cuts.get_mut(&units) {
+                        *cut = start + len - text.len();
+                    }
+                }
+                runs.push((start..start + len, mode));
             }
-            runs.push((start..start + len, marked));
             rest = &rest[len..];
         }
     }
     stack.is_empty().then_some(runs)
 }
 
-fn projection_atoms(html: &str, run: Range<usize>) -> impl Iterator<Item = (usize, usize)> + '_ {
-    let mut end = run.start;
-    iter::from_fn(move || {
-        let text = &html[end..run.end];
-        let c = text.chars().next()?;
-        let (c, len) = text
-            .strip_prefix('&')
-            .and_then(entity)
-            .map_or((c, c.len_utf8()), |(c, n)| (c, 1 + n));
-        end += len;
-        Some((end, c.len_utf16()))
-    })
+// Mirrors TipTap elementFromString's /^(\n\s\s|\n)$/ on a decoded DOM text node.
+fn removed_whitespace(raw: &str) -> bool {
+    let mut chars = decoded(raw);
+    let ws = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
+    chars.next() == Some('\n')
+        && chars
+            .next()
+            .is_none_or(|c| ws(c) && chars.next().is_some_and(ws) && chars.next().is_none())
 }
 
-fn push_authorship_start(
-    out: &mut String,
-    span: &HtmlAuthorshipSpan<'_>,
-) -> Result<(), HtmlProjectionError> {
+fn push_authorship_start(out: &mut String, span: &HtmlAuthorshipSpan<'_>) -> Option<()> {
     let source = match span.source {
         HtmlAuthorshipSource::Human => "human",
         HtmlAuthorshipSource::Ai => "ai",
@@ -358,28 +373,23 @@ fn push_authorship_start(
         ("traceid", span.trace_id),
     ] {
         let Some(value) = value else { continue };
-        out.push(' ');
-        out.push_str(name);
-        out.push_str("=\"");
-        for c in value.chars() {
-            out.push_str(match c {
-                '&' => "&amp;",
-                '<' => "&lt;",
-                '>' => "&gt;",
-                '"' => "&quot;",
-                '\'' => "&#39;",
-                '\r' => "&#13;",
-                '\0' => return Err(HtmlProjectionError::InvalidAttribute),
-                _ => {
-                    out.push(c);
-                    continue;
-                }
-            });
-        }
-        out.push('"');
+        // TipTap's fromString coerces signed decimals and the two boolean literals.
+        let number = value.strip_prefix(['+', '-']).unwrap_or(value);
+        let (whole, fraction) = number.split_once('.').unwrap_or(("", number));
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        let numeric = !fraction.is_empty() && digits(whole) && digits(fraction);
+        (!numeric && !matches!(value, "true" | "false") && !value.contains('\0')).then_some(())?;
+        let escaped = value
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&#39;")
+            .replace('\r', "&#13;");
+        out.extend([" ", name, "=\"", &escaped, "\""]);
     }
     out.push('>');
-    Ok(())
+    Some(())
 }
 
 /// Projects caller-matched legacy ranges without rewriting original bytes. Errors produce no replacement.
@@ -387,52 +397,42 @@ pub fn project_html_authorship<'a>(
     html: &'a str,
     spans: &[HtmlAuthorshipSpan<'_>],
 ) -> Result<Cow<'a, str>, HtmlProjectionError> {
-    use HtmlProjectionError::{InvalidRange, Overlap, UnsafeHtml};
+    use HtmlProjectionError::*;
     if spans.is_empty() {
         return Ok(Cow::Borrowed(html));
     }
-    if spans.iter().any(|s| s.from < 0 || s.from > s.to) {
-        return Err(InvalidRange);
-    }
-    let mut cuts: BTreeMap<_, _> = spans
-        .iter()
-        .flat_map(|s| [(s.from, 0), (s.to, 0)])
-        .collect();
-    let runs = projection_text_runs(html).ok_or(UnsafeHtml)?;
-    let mut atoms = runs
-        .iter()
-        .flat_map(|(run, _)| projection_atoms(html, run.clone()));
-    let (mut units, mut end) = (0, 0);
-    for (&target, cut) in &mut cuts {
-        let target = usize::try_from(target).map_err(|_| InvalidRange)?;
-        while units < target {
-            let (byte, len) = atoms.next().ok_or(InvalidRange)?;
-            (units, end) = (units + len, byte);
-        }
-        if units != target {
+    let mut cuts = HashMap::from([(0, 0)]);
+    for span in spans {
+        if span.from < 0 || span.from > span.to {
             return Err(InvalidRange);
         }
-        *cut = end;
+        cuts.entry(span.from).or_insert(usize::MAX);
+        cuts.entry(span.to).or_insert(usize::MAX);
     }
-    let mut ranges: Vec<_> = spans
-        .iter()
-        .filter(|s| s.from != s.to)
-        .map(|s| (cuts[&s.from], cuts[&s.to], s))
-        .collect();
-    ranges.sort_unstable_by_key(|&(from, _, _)| from);
-    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+    let runs = text_runs(html, &mut cuts).ok_or(UnsafeHtml)?;
+    if cuts.values().any(|&v| v == usize::MAX) {
+        return Err(InvalidRange);
+    }
+    let mut ranges: Vec<_> = spans.iter().filter(|s| s.from != s.to).collect();
+    ranges.sort_unstable_by_key(|s| s.from);
+    if ranges.windows(2).any(|p| p[0].to > p[1].from) {
         return Err(Overlap);
     }
     let mut ranges = ranges.into_iter().peekable();
     let (mut out, mut cursor) = (String::new(), 0);
-    for (run, marked) in runs {
-        while let Some(&(from, to, span)) = ranges.peek().filter(|range| range.0 < run.end) {
-            let (from, stop) = (from.max(run.start), to.min(run.end));
-            if !marked && from < stop {
+    for (run, mode) in runs {
+        while let Some(span) = ranges.peek().filter(|s| cuts[&s.from] < run.end) {
+            let to = cuts[&span.to];
+            let (from, stop) = (cuts[&span.from].max(run.start), to.min(run.end));
+            if mode != Mode::Marked && from < stop {
+                let gap = &html[cursor.max(run.start)..from];
+                let text = &html[from..stop];
+                if mode == Mode::InlineCode || removed_whitespace(gap) || removed_whitespace(text) {
+                    return Err(UnsafeHtml);
+                }
                 out.push_str(&html[cursor..from]);
-                push_authorship_start(&mut out, span)?;
-                out.push_str(&html[from..stop]);
-                out.push_str("</span>");
+                push_authorship_start(&mut out, span).ok_or(InvalidAttribute)?;
+                out.extend([text, "</span>"]);
                 cursor = stop;
             }
             if to > run.end {
@@ -440,13 +440,15 @@ pub fn project_html_authorship<'a>(
             }
             ranges.next();
         }
+        if cursor > run.start && removed_whitespace(&html[cursor..run.end]) {
+            return Err(UnsafeHtml);
+        }
     }
-    if cursor > 0 {
-        out.push_str(&html[cursor..]);
-        Ok(Cow::Owned(out))
-    } else {
-        Ok(Cow::Borrowed(html))
+    if cursor == 0 {
+        return Ok(Cow::Borrowed(html));
     }
+    out.push_str(&html[cursor..]);
+    Ok(Cow::Owned(out))
 }
 
 #[cfg(test)]
@@ -583,6 +585,123 @@ mod tests {
         );
         let counts = count_html(&edited);
         assert_eq!((counts.ai, counts.unmarked), (1, 5));
+    }
+
+    #[test]
+    fn rejects_new_whitespace_nodes_removed_by_tiptap() {
+        for (text, from, to) in [("A\n", 0, 1), ("A\n", 1, 2), ("&#10;  A", 3, 4)] {
+            let html = format!("<pre><code>{text}</code></pre>");
+            assert_eq!(
+                project_html_authorship(&html, &[legacy(from, to)]),
+                Err(HtmlProjectionError::UnsafeHtml)
+            );
+        }
+        let html = "<pre><code>A\nB</code></pre>";
+        // Two marks can isolate the newline even if neither range does so alone.
+        assert_eq!(
+            project_html_authorship(html, &[legacy(0, 1), legacy(2, 3)]),
+            Err(HtmlProjectionError::UnsafeHtml)
+        );
+        assert_eq!(
+            project_html_authorship(html, &[legacy(0, 2)]).unwrap(),
+            "<pre><code><span data-authorship=\"ai\" source=\"ai\">A\n</span>B</code></pre>"
+        );
+    }
+
+    #[test]
+    fn excludes_scene_beat_descendants_from_ranges() {
+        let beat = "<div DATA-TYPE='scene-beat'><em>X</em></div>";
+        let html = format!("<p>A</p>{beat}<p>Y</p>");
+        assert_eq!(
+            project_html_authorship(&html, &[legacy(1, 2)]).unwrap(),
+            format!("<p>A</p>{beat}<p><span data-authorship=\"ai\" source=\"ai\">Y</span></p>")
+        );
+        assert_eq!(
+            project_html_authorship(&html, &[legacy(2, 3)]),
+            Err(HtmlProjectionError::InvalidRange)
+        );
+    }
+
+    #[test]
+    fn refuses_only_targeted_inline_code() {
+        let html = "<p><code>ABC</code>D</p>";
+        assert_eq!(
+            project_html_authorship(html, &[legacy(1, 2)]),
+            Err(HtmlProjectionError::UnsafeHtml)
+        );
+        assert_eq!(
+            project_html_authorship(html, &[legacy(3, 4)]).unwrap(),
+            "<p><code>ABC</code><span data-authorship=\"ai\" source=\"ai\">D</span></p>"
+        );
+    }
+
+    #[test]
+    fn refuses_ambiguous_ruby_atom_coordinates() {
+        let html = "<p><ruby data-base='A' data-annotation='B'>A<rp>(</rp><rt>B</rt><rp>)</rp></ruby>C</p>";
+        assert_eq!(
+            project_html_authorship(html, &[legacy(0, 1)]),
+            Err(HtmlProjectionError::UnsafeHtml)
+        );
+    }
+
+    #[test]
+    fn rejects_attributes_coerced_by_tiptap() {
+        for span in [
+            HtmlAuthorshipSpan {
+                chat_message_id: Some("00042"),
+                ..legacy(0, 1)
+            },
+            HtmlAuthorshipSpan {
+                trace_id: Some("9007199254740993"),
+                ..legacy(0, 1)
+            },
+            HtmlAuthorshipSpan {
+                model: Some("-.5"),
+                ..legacy(0, 1)
+            },
+            HtmlAuthorshipSpan {
+                timestamp: Some("false"),
+                ..legacy(0, 1)
+            },
+        ] {
+            assert_eq!(
+                project_html_authorship("<p>A</p>", &[span]),
+                Err(HtmlProjectionError::InvalidAttribute)
+            );
+        }
+        for id in ["a00042", "1.2.3", "1e2", "0x10", "1.", ""] {
+            let span = HtmlAuthorshipSpan {
+                trace_id: Some(id),
+                ..legacy(0, 1)
+            };
+            assert!(project_html_authorship("<p>A</p>", &[span])
+                .unwrap()
+                .contains(&format!("traceid=\"{id}\"")));
+        }
+    }
+
+    #[test]
+    fn projects_deep_quotes_without_quadratic_ancestor_scans() {
+        let html = format!(
+            "{}A{}",
+            "<blockquote>".repeat(20000),
+            "</blockquote>".repeat(20000)
+        );
+        let start = std::time::Instant::now();
+        assert!(project_html_authorship(&html, &[legacy(0, 1)])
+            .unwrap()
+            .contains(">A</span>"));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "nested blockquotes exceeded regression budget"
+        );
+        assert_eq!(
+            project_html_authorship(
+                "<p><em><blockquote>A</blockquote></em></p>",
+                &[legacy(0, 1)]
+            ),
+            Err(HtmlProjectionError::UnsafeHtml)
+        );
     }
 
     #[test]
