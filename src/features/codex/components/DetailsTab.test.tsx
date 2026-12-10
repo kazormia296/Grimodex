@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "../api";
-import type { CodexEntryPhase } from "../phaseApi";
+import { listPhasesByEntry, type CodexEntryPhase } from "../phaseApi";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { DetailsTab } from "./DetailsTab";
 import {
@@ -61,6 +61,11 @@ vi.mock("./CodexContentEditor", () => ({
       </button>
     </>
   ),
+}));
+
+vi.mock("../phaseApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../phaseApi")>()),
+  listPhasesByEntry: vi.fn(),
 }));
 
 vi.mock("./DetailsSection", () => ({
@@ -566,11 +571,7 @@ describe("DetailsTab Phase preview", () => {
   it("rebases Keep Mine on the refreshed Phase version before resuming autosave", async () => {
     codexState.previewPhaseByEntry = {};
     phaseState.updatePhase.mockResolvedValue({ ...phase, version: 9 });
-    phaseState.loadPhasesForEntry.mockImplementation(async () => {
-      phaseState.phasesByEntry = {
-        "entry-1": [{ ...phase, version: 8 }],
-      };
-    });
+    vi.mocked(listPhasesByEntry).mockResolvedValue([{ ...phase, version: 8 }]);
     render(
       <DetailsTab
         entry={entry}
@@ -599,7 +600,7 @@ describe("DetailsTab Phase preview", () => {
     });
     fireEvent.click(screen.getByTestId("phase-keep-mine"));
     await waitFor(() =>
-      expect(phaseState.loadPhasesForEntry).toHaveBeenCalledWith(entry.id),
+      expect(listPhasesByEntry).toHaveBeenCalledWith(entry.id),
     );
 
     act(() => {

@@ -24,6 +24,7 @@ const h = vi.hoisted(() => ({
   row: null as null | Record<string, unknown>,
   /** Phase の試験だけが持つ Phase の行。 */
   phase: null as null | Record<string, unknown>,
+  phaseBaseVersions: [] as (number | undefined)[],
   /** codex_update の記録。 */
   saves: [] as { content?: string; summary?: string; ok: boolean }[],
   /** true の間は本文の保存を失敗させる。 */
@@ -185,6 +186,7 @@ function installBridge() {
           baseVersion?: number;
         };
         if (contentOverride !== undefined && h.hold) await h.hold;
+        h.phaseBaseVersions.push(baseVersion);
         const version = Number(h.phase.version);
         const ok = Number(baseVersion) === version;
         h.saves.push({
@@ -299,6 +301,7 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
   h.row = row;
   h.editors.length = 0;
   h.saves.length = 0;
+  h.phaseBaseVersions.length = 0;
   h.failContent = false;
   h.failRead = false;
   h.failPhaseRead = false;
@@ -334,15 +337,18 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
   });
   if (h.phase) {
     usePhaseStore.setState({
-      sceneTimeIndex: buildSceneTimeIndex([
-        {
-          id: "scene-1",
-          projectId: PROJECT_ID,
-          parentId: null,
-          nodeType: "scene",
-          sortOrder: "a0",
-        } as unknown as TreeNodeData,
-      ]),
+      sceneTimeIndex: buildSceneTimeIndex(
+        ["scene-0", "scene-1"].map(
+          (id, i) =>
+            ({
+              id,
+              projectId: PROJECT_ID,
+              parentId: null,
+              nodeType: "scene",
+              sortOrder: `a${i}`,
+            }) as TreeNodeData,
+        ),
+      ),
       phasesByEntry: { [row.id]: [h.phase as never] },
     });
   }
@@ -431,7 +437,7 @@ afterEach(async () => {
   await new Promise((resolve) => setTimeout(resolve, 100));
   _resetDocumentSaveCoordinatorForTests();
   _resetRetainedEditorRecoveryDraftsForTests();
-  useExternalWriteStore.setState({ conflicts: [] });
+  useExternalWriteStore.getState().clear();
   useCodexStore.setState({ entries: [], selectedEntry: null });
   useTabStore.setState({
     tabs: [],
@@ -1402,7 +1408,12 @@ describe("段階の保持の読取り待ち", () => {
       entityId: documentKey.phaseId,
     };
     const draft = { ...shared, documentKey: detailDraftKey(documentKey) };
-    act(() => useExternalWriteStore.setState({ conflicts: [draft, shared] }));
+    act(() => {
+      useTabStore.getState().openPinned("other");
+      const { pushConflict } = useExternalWriteStore.getState();
+      pushConflict(draft);
+      pushConflict(shared);
+    });
     h.phase = {
       ...h.phase,
       summaryOverride: "外の要約",
@@ -1487,19 +1498,16 @@ describe("段階の保持の読取り待ち", () => {
   );
 
   it.each([false, true])(
-    "プレビューへ移る（元に戻る: %s）と古い選択を通さない",
+    "別シーンの基底へ移る（元に戻る: %s）と古い選択を通さない",
     async (back) => {
       const s = await openConflict();
       await userEvent.type(s.summary(), "S1");
       const button = s.keep();
       const finish = await s.startKeep();
-      await userEvent.click(s.view.getByRole("button", { name: /Phase: P/ }));
-      await userEvent.click(s.view.getByRole("button", { name: "Base state" }));
+      act(() => useTreeStore.getState().setActiveScene("scene-0"));
       await s.detailReady("start.");
       if (back) {
-        await userEvent.click(
-          s.view.getByTitle(i18n.t("codex.phaseIndicator.exitPreview")),
-        );
+        act(() => useTreeStore.getState().setActiveScene("scene-1"));
         await s.detailReady("phase.");
       }
       await finish();
@@ -1507,13 +1515,76 @@ describe("段階の保持の読取り待ち", () => {
       s.expectUnresolved(button);
       await s.detailReady(back ? "phase." : "start.");
       if (back) expect(s.summary().value).toBe("S1");
-      // プレビューのままでも、残った旧段階の帯は改めて選べる。
+      // 移動先からでも、残った旧段階の帯は改めて選べる。
       await userEvent.click(button!);
       await waitFor(
         () => expect(h.saves).toEqual([{ summary: "S1", ok: true }]),
         SAVED,
       );
       if (!back) await s.detailReady("start.");
+    },
+    T,
+  );
+
+  it(
+    "読取り結果で別シーンに段階が現れても移動先の変換欄と帯を残す",
+    async () => {
+      const s = await openConflict();
+      const button = s.keep();
+      h.phase = { ...h.phase, anchorNodeId: "scene-0" };
+      const finish = await s.startKeep();
+      act(() => useTreeStore.getState().setActiveScene("scene-0"));
+      await s.detailReady("start.");
+      const body = s.detail()!.view.dom;
+      fireEvent.compositionStart(body);
+      await finish();
+      expect(s.detail()!.view.dom === body).toBe(true);
+      await s.detailReady("start.");
+      s.expectUnresolved(button);
+      fireEvent.compositionEnd(body, { data: "" });
+    },
+    T,
+  );
+
+  it(
+    "採用した要約・本文と版はシーンを往復しても一緒に戻る",
+    async () => {
+      const s = await openConflict();
+      await userEvent.click(s.keep()!);
+      await s.detailReady("外の本文");
+      act(() => useTreeStore.getState().setActiveScene("scene-0"));
+      await s.detailReady("start.");
+      act(() => useTreeStore.getState().setActiveScene("scene-1"));
+      await s.detailReady("外の本文");
+      expect(s.summary().value).toBe("外の要約");
+      await userEvent.type(s.summary(), "{End}1");
+      await waitFor(
+        () => expect(h.phase!.summaryOverride).toBe("外の要約1"),
+        SAVED,
+      );
+      expect(h.phaseBaseVersions).toEqual([1]);
+    },
+    T,
+  );
+
+  it(
+    "棄却後に帯だけを解くと元の版で保存を試み、外の要約を上書きしない",
+    async () => {
+      const s = await openConflict();
+      const button = s.keep();
+      const finish = await s.startKeep();
+      await userEvent.type(s.summary(), "S1");
+      await finish();
+      s.expectUnresolved(button);
+      act(() => {
+        const { shiftConflict } = useExternalWriteStore.getState();
+        shiftConflict(s.shared.documentKey);
+        shiftConflict(detailDraftKey(s.shared.documentKey));
+      });
+      await waitFor(() => expect(h.phaseBaseVersions).toEqual([0]), SAVED);
+      expect(h.saves).toEqual([{ summary: "S1", ok: false }]);
+      expect(h.phase!.summaryOverride).toBe("外の要約");
+      expect(h.phase!.version).toBe(1);
     },
     T,
   );

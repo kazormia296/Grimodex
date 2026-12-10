@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
@@ -25,6 +18,7 @@ import { openEditorDocument } from "@/application/editor/openEditorDocument";
 import { defaultEditorNavigationPorts } from "@/features/editor/editorNavigationPorts";
 import { writtenVersionOf } from "@/features/codex/writtenVersion";
 import { usePhaseStore } from "../phaseStore";
+import { listPhasesByEntry, type CodexEntryPhase } from "../phaseApi";
 import { useCodexStore } from "../codexStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { resolveCodexState } from "../phaseResolver";
@@ -32,6 +26,7 @@ import type { TemporalAnchor } from "../phaseResolver";
 import {
   resolveApplicablePhases,
   resolvePhaseEditState,
+  type PhaseEditState,
 } from "../context/resolveApplicablePhases";
 import { useAutoSave } from "@/hooks/useAutoSave";
 import { isCenterBodyClaimed } from "@/features/editor/centerBodyClaims";
@@ -158,7 +153,7 @@ export function DetailsTab({
     [activeSceneId, phases, sceneTimeIndex, resolutionMode],
   );
 
-  const activePhaseEditState = useMemo(
+  const storedEditState = useMemo(
     () =>
       currentPhaseResolution
         ? resolvePhaseEditState(currentPhaseResolution, {
@@ -168,7 +163,12 @@ export function DetailsTab({
         : null,
     [currentPhaseResolution, entry.summary, entry.content],
   );
-  const activePhase = activePhaseEditState?.targetPhase ?? null;
+  const activePhase = storedEditState?.targetPhase ?? null;
+  // 同じ保存行へ戻った時も採用した値と版を組で使う。独自項目の版は進めない。
+  const kept = useRef(new WeakMap<CodexEntryPhase, PhaseEditState>());
+  const activePhaseEditState =
+    (activePhase && kept.current.get(activePhase)) ?? storedEditState;
+  const fieldPhase = activePhaseEditState?.targetPhase;
   const activeResolvedDetailValues = useMemo(() => {
     if (!activePhase || !currentPhaseResolution) return null;
 
@@ -288,29 +288,15 @@ export function DetailsTab({
   const draft = useDetailDraftConflict(phaseSessionDocumentKey);
   const rootRef = useRef<HTMLDivElement>(null);
   const readComposition = useCompositionActivity(rootRef);
-  const compositionChanged = useCallback(
-    (generation: number) => {
-      const composition = readComposition();
-      return composition.isComposing || composition.generation !== generation;
-    },
-    [readComposition],
-  );
   const keepGeneration = useRef(0);
-  const invalidateKeep = useCallback(() => {
-    keepGeneration.current += 1;
-  }, []);
-  // 同じ段階へ戻った時も、前の表示で押した保持は無効。
-  useLayoutEffect(
-    () => invalidateKeep,
-    [
-      activePhaseId,
-      activeSceneId,
-      entry.id,
-      entry.projectId,
-      entryPhaseConflict,
-      invalidateKeep,
-      previewPhaseId,
-    ],
+  const invalidateKeep = useCallback(() => keepGeneration.current++, []);
+  const bindRoot = useCallback(
+    (node: HTMLDivElement | null) => {
+      rootRef.current = node;
+      invalidateKeep();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 表示や帯の交代で ref を付け直し、往復しても元の保持を無効にする。
+    [storedEditState, entryPhaseConflict, invalidateKeep, previewPhaseId],
   );
   useDropPhaseDraftConflicts(entry.id);
   const hasEntryPhaseConflict = entryPhaseConflict !== undefined;
@@ -371,7 +357,7 @@ export function DetailsTab({
     if (!activePhase || !activePhaseId) return;
     // Capture the version when this Phase editor session becomes active.
     // Same-id store refreshes must not advance the base under a stale buffer.
-    adoptPhaseVersion(activePhaseId, activePhase.version ?? 0);
+    adoptPhaseVersion(activePhaseId, fieldPhase?.version ?? 0);
     // intentional: reset only when the active Phase identity changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePhaseId]);
@@ -705,12 +691,12 @@ export function DetailsTab({
     async (phaseId: string, allowMissing = false, beforeRead?: () => void) => {
       await (phaseWriteTailsRef.current.get(phaseId) ?? Promise.resolve());
       beforeRead?.();
-      await loadPhasesForEntry(entry.id);
-
+      if (!beforeRead) await loadPhasesForEntry(entry.id);
       const phaseState = usePhaseStore.getState();
-      const latest = phaseState.phasesByEntry[entry.id]?.find(
-        (phase) => phase.id === phaseId,
-      );
+      const rows = beforeRead
+        ? await listPhasesByEntry(entry.id)
+        : (phaseState.phasesByEntry[entry.id] ?? []);
+      const latest = rows.find((phase) => phase.id === phaseId);
       if (!latest) {
         if (allowMissing) {
           return { latest: null, editState: null };
@@ -720,7 +706,7 @@ export function DetailsTab({
 
       const resolution = activeSceneId
         ? resolveApplicablePhases({
-            phases: phaseState.phasesByEntry[entry.id] ?? [],
+            phases: rows,
             index: phaseState.sceneTimeIndex,
             mode: phaseState.resolutionMode,
             anchor: { kind: "scene", sceneId: activeSceneId },
@@ -776,13 +762,15 @@ export function DetailsTab({
 
         // 読む間に打った文は捨てない。利用者が選んでいない読み直しでは、
         // 保存待ちの文も捨てない。帯に回る時は版を取り込まない。
+        const composition = readComposition();
         const pendingSummary =
           pendingPhaseSummariesRef.current.get(phaseSessionId);
         const pendingContent =
           pendingPhaseContentsRef.current.get(phaseSessionId);
         if (
           latest &&
-          (compositionChanged(compositionAtStart) ||
+          (composition.isComposing ||
+            composition.generation !== compositionAtStart ||
             (pendingSummary && pendingSummary.value !== summaryAtStart) ||
             (pendingContent && pendingContent.value !== contentAtStart) ||
             (!isExplicitReload && (pendingSummary || pendingContent)))
@@ -833,7 +821,6 @@ export function DetailsTab({
     };
   }, [
     activePhaseId,
-    compositionChanged,
     draft.draftKey,
     draft.reloadNonce,
     entry.id,
@@ -860,13 +847,11 @@ export function DetailsTab({
         usePhaseStore.getState().projectEpoch !== projectEpoch ||
         keepGeneration.current !== generation ||
         composition.isComposing ||
-        compositionChanged(composition.generation) ||
+        usePhaseStore.getState().phasesByEntry[entry.id] !== phases ||
         pendingPhaseSummariesRef.current.get(phaseSessionId) !== summaryDraft ||
         pendingPhaseContentsRef.current.get(phaseSessionId) !== contentDraft
       ) {
-        throw new AlreadyNotifiedSaveError(
-          "Phase keep selection is no longer current",
-        );
+        throw new AlreadyNotifiedSaveError("Stale Phase keep");
       }
     };
     const { latest, editState } = await refreshPhaseBinding(
@@ -877,6 +862,18 @@ export function DetailsTab({
     assertCurrent();
     if (latest) {
       phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
+      const source = phases?.find((phase) => phase.id === phaseSessionId);
+      if (source) {
+        const edit =
+          editState?.targetPhase?.id === phaseSessionId
+            ? editState
+            : {
+                targetPhase: latest,
+                summary: latest.summaryOverride,
+                content: latest.contentOverride ?? "",
+              };
+        kept.current.set(source, edit);
+      }
     }
     // 打って土台から変えた欄は、手元の版を残すと選んだので比べずに書く。
     for (const drafts of [pendingPhaseSummariesRef, pendingPhaseContentsRef]) {
@@ -930,9 +927,10 @@ export function DetailsTab({
     bodyWriteBlocked,
     cancelPhaseSummarySave,
     clearPhaseDirtyIfSettled,
-    compositionChanged,
     draft.conflicted,
+    entry.id,
     entry.projectId,
+    phases,
     persistPhasePatch,
     phaseSessionDocumentKey,
     phaseSessionId,
@@ -1019,7 +1017,7 @@ export function DetailsTab({
           ? prior.base
           : phaseDraftBase(
               "summary",
-              activePhase,
+              fieldPhase ?? activePhase,
               phaseVersionsRef.current.get(activePhase.id),
             ),
         verify: prior?.verify,
@@ -1051,7 +1049,7 @@ export function DetailsTab({
           ? prior.base
           : phaseDraftBase(
               "content",
-              activePhase,
+              fieldPhase ?? activePhase,
               phaseVersionsRef.current.get(activePhase.id),
             ),
         verify: prior?.verify,
@@ -1092,7 +1090,7 @@ export function DetailsTab({
 
   return (
     <div
-      ref={rootRef}
+      ref={bindRoot}
       onCompositionStartCapture={invalidateKeep}
       className="space-y-3"
     >
