@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 fn parse_summary_document(value: &str) -> Option<Value> {
     // 旧来の平文が偶然 doc の形をしている場合も文書として読む。
@@ -177,6 +178,27 @@ pub enum LegacySummaryProjection<'a> {
     },
 }
 
+fn requested_boundaries(
+    plain: &str,
+    spans: &[LegacySummarySpan<'_>],
+) -> BTreeMap<i64, Option<usize>> {
+    let mut boundaries: BTreeMap<_, _> = spans
+        .iter()
+        .flat_map(|span| [(span.from, None), (span.to, None)])
+        .collect();
+    let mut chars = plain.chars();
+    let (mut utf16, mut byte) = (0_i64, 0);
+    for (&offset, boundary) in &mut boundaries {
+        while utf16 < offset {
+            let Some(ch) = chars.next() else { break };
+            utf16 += ch.len_utf16() as i64;
+            byte += ch.len_utf8();
+        }
+        *boundary = (utf16 == offset).then_some(byte);
+    }
+    boundaries
+}
+
 /// 旧平文だけを文書へ写す。行の消費や記録は呼び手に委ねる。
 pub fn project_legacy_summary<'a>(
     value: Option<&'a str>,
@@ -188,27 +210,12 @@ pub fn project_legacy_summary<'a>(
 
     let mut ranges = Vec::new();
     let mut invalid_span_indices = Vec::new();
-    if !spans.is_empty() {
-        let mut boundaries = Vec::new();
-        for (byte, ch) in plain.char_indices() {
-            boundaries.push(Some(byte));
-            if ch.len_utf16() == 2 {
-                boundaries.push(None);
-            }
-        }
-        boundaries.push(Some(plain.len()));
-        let byte_at = |offset| {
-            boundaries
-                .get(usize::try_from(offset).ok()?)
-                .copied()
-                .flatten()
-        };
-        for (index, span) in spans.iter().enumerate() {
-            match (byte_at(span.from), byte_at(span.to)) {
-                (Some(from), Some(to)) if from < to => ranges.push((from, to, index)),
-                (Some(from), Some(to)) if from == to => {}
-                _ => invalid_span_indices.push(index),
-            }
+    let boundaries = requested_boundaries(plain, spans);
+    for (index, span) in spans.iter().enumerate() {
+        match (boundaries[&span.from], boundaries[&span.to]) {
+            (Some(from), Some(to)) if from < to => ranges.push((from, to, index)),
+            (Some(from), Some(to)) if from == to => {}
+            _ => invalid_span_indices.push(index),
         }
     }
 
@@ -654,6 +661,13 @@ mod tests {
                 ]},
             ])
         );
+    }
+
+    #[test]
+    fn boundary_table_only_stores_requested_endpoints() {
+        let plain = "a".repeat(64);
+        let boundaries = requested_boundaries(&plain, &[legacy_span(62, 63, "ai")]);
+        assert_eq!(boundaries.len(), 2);
     }
 
     #[test]
