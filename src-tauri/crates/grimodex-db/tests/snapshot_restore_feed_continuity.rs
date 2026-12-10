@@ -9,6 +9,9 @@
 //! restore could not be applied a second time. These tests pin what must be
 //! repaired and, as important, what must keep failing closed.
 
+#[path = "support/codex_fts.rs"]
+mod codex_fts;
+
 use grimodex_db::agent_writes::{
     agent_codex_create_impl, agent_codex_delete_impl, agent_codex_update_impl,
     agent_event_create_with_authority_impl, agent_event_delete_with_authority_impl,
@@ -1229,6 +1232,41 @@ fn scene_edited_or_deleted_after_the_snapshot_is_writable_after_the_restore() {
     must(body(&db, "r1", "S1"), "restore brings the scene back");
     must(scene_patch(&db, "s1", "post-1", "after"), "patch");
     must(scene_delete(&db, "s1", "post-del"), "delete");
+}
+
+#[test]
+fn codex_snapshot_restore_flushes_both_commit_paths() -> anyhow::Result<()> {
+    let db = new_db();
+    db.with_conn(|conn| {
+        conn.execute("UPDATE projects SET language='en' WHERE id=?1", [P])?;
+        // Match the restore plan's defaults so the row rewrite is a logical no-op.
+        conn.execute(
+            "INSERT INTO codex_entries(id, project_id, name, content) VALUES ('c1', ?1, 'Synthetic', '{}')",
+            [P],
+        )?;
+        grimodex_db::codex_fts::flush_codex_fts_dirty(conn)?;
+        Ok(())
+    })?;
+    snapshot(&db, "fts-snapshot");
+    for (id, extra_entry, expected) in [
+        ("no-op", false, "no_op=true"),
+        ("changed", true, "no_op=false"),
+    ] {
+        if extra_entry {
+            codex_create(&db, "remove-on-restore")?;
+            codex_update(&db, "remove-on-restore", "Plaintext removed on restore")?;
+        }
+        assert_eq!(
+            restore(&db, id, "fts-snapshot", vec![RestoreScope::Codex])?,
+            expected
+        );
+        codex_fts::assert_writer_fts(
+            &db,
+            id,
+            extra_entry.then_some("Plaintext removed on restore"),
+        )?;
+    }
+    Ok(())
 }
 
 #[test]

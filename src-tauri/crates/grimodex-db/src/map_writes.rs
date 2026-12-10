@@ -1838,6 +1838,11 @@ pub fn apply_map_write(db: &Database, payload: MapWritePayload) -> anyhow::Resul
             "undoJournalId": undo_journal_id,
         });
         insert_idempotent_response(&tx, &idempotency_request, &project_id, &response)?;
+        if payload.kind == "extract-frame-to-codex"
+            || (payload.kind == "promote-sticky" && payload.target_type.as_deref() == Some("codex"))
+        {
+            crate::codex_fts::flush_codex_fts_before_commit(&tx);
+        }
         tx.commit()?;
         Ok(response)
     })
