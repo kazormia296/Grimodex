@@ -2,6 +2,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -114,6 +115,12 @@ import {
 } from "@/features/concurrency/externalWriteStore";
 import type { SlotPanelProps } from "@/features/layout/layoutTypes";
 import { useRemovedApprovalCount } from "./useRemovedApprovalCount";
+import { isEventVersionMismatch } from "@/features/editor/document/centralSaveConflict";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 
 // 重いので、初めて開くときに読み込む。
 const ChronicleExtractDialog = lazy(() =>
@@ -370,6 +377,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
             input.eventId,
             input.baseVersion,
             async (baseVersion) => {
+              options?.onBaseVersion?.(baseVersion);
               const result = await uiUpdateEvent(
                 {
                   ...(input as Parameters<typeof uiUpdateEvent>[0]),
@@ -565,6 +573,7 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     [setEvents],
   );
 
+  const inspectorOwnerRef = useRef<{ id: string } | null>(null);
   const patchRealEvent = useCallback(
     async (
       id: string,
@@ -573,6 +582,10 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     ) => {
       const before = latestEventsRef.current.find((event) => event.id === id);
       if (!before) return;
+      const workspaceAtStart = getCurrentWorkspaceIdentity();
+      const inspectorAtStart = inspectorOwnerRef.current;
+      const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
+      let attemptedBase: number | undefined;
       mutateEvents((current) =>
         current.map((event) =>
           event.id === id ? { ...event, ...patch } : event,
@@ -584,13 +597,11 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
           patch,
           chronicleCommandPorts,
           {
+            ...options,
             baseVersion: options?.baseVersion ?? before.version,
-            ...(options?.preexistingDraft === true
-              ? { preexistingDraft: true }
-              : {}),
-            ...(options?.resolveBaseVersion
-              ? { resolveBaseVersion: options.resolveBaseVersion }
-              : {}),
+            onBaseVersion: (version) => {
+              attemptedBase = version;
+            },
           },
         );
         if (result) {
@@ -614,8 +625,26 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
               : event,
           ),
         );
-        // 知らせ済み（帯を出して書かなかった時など）は重ねない。
         if (
+          options?.propagateFailure &&
+          attemptedBase !== undefined &&
+          isEventVersionMismatch(error, id, attemptedBase) &&
+          workspaceAtStart &&
+          isCurrentWorkspaceIdentity(workspaceAtStart) &&
+          inspectorAtStart?.id === id &&
+          inspectorOwnerRef.current === inspectorAtStart &&
+          useChronicleStore.getState().selectedEventId === id &&
+          !replayingAtStart &&
+          !useGlobalHistoryStore.getState().isReplaying
+        ) {
+          useExternalWriteStore.getState().pushConflict({
+            documentKey: { kind: "chronicle-event", id },
+            sceneId: id,
+            domain: "event",
+            opType: "event.update",
+            entityId: id,
+          });
+        } else if (
           !(error instanceof AlreadyNotifiedSaveError) &&
           !notifyIfWorkspaceQuarantined(error)
         ) {
@@ -1097,6 +1126,17 @@ export function ChroniclePanel({ isActive = true }: SlotPanelProps = {}) {
     return new Set(selectedEventIds.filter((id) => existing.has(id)));
   }, [renderEvents, selectedEventIds]);
   const multiCount = selectedIdSet.size;
+  const inspectorEventId =
+    showInspector && chronicleInspectorLive && multiCount <= 1
+      ? selected?.id
+      : undefined;
+  useLayoutEffect(() => {
+    if (!inspectorEventId) return;
+    inspectorOwnerRef.current = { id: inspectorEventId };
+    return () => {
+      inspectorOwnerRef.current = null;
+    };
+  }, [inspectorEventId, scopeKey]);
 
   const activeLaneKey = useMemo(() => {
     if (!selected) return null;

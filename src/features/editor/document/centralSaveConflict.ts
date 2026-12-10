@@ -23,6 +23,7 @@ function isEventVersionMismatch(error: unknown, id: string, base: number) {
   );
 }
 
+export { isEventVersionMismatch };
 export function centralSaveConflict(
   binding: LoadedEditorBinding,
   error: unknown,
