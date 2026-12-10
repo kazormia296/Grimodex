@@ -14,6 +14,7 @@ import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import type { DetachedSource } from "@/hooks/detachedDrafts";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -24,10 +25,11 @@ import {
   type CodexEntryPhase,
 } from "../phaseApi";
 import { usePhaseStore } from "../phaseStore";
+import { attachWrittenVersion } from "../writtenVersion";
 import { CodexDetailContent } from "./CodexDetailContent";
 
 // 外れた段階の欄が預けた下書きは module に残るので、試験の終わりに捨てる。
-const heldDrafts = vi.hoisted(() => [] as { cancel: () => void }[]);
+const heldDrafts = vi.hoisted(() => [] as DetachedSource<unknown>[]);
 vi.mock("@/hooks/detachedDrafts", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/hooks/detachedDrafts")>();
@@ -353,6 +355,73 @@ describe("段階の詳細欄の読み直し", () => {
         }),
     };
   }
+
+  it.each([
+    { label: "書込み版と一致", version: 2, written: 2, known: true },
+    { label: "読み直した行が後の版", version: 3, written: 2, known: false },
+    { label: "書込み版が不明", version: 2, written: undefined, known: false },
+  ])(
+    "保存中に打ち足した段階概要の土台: $label",
+    async ({ version, written, known }) => {
+      let finishFirst!: (row: CodexEntryPhase) => void;
+      const first = new Promise<CodexEntryPhase>((resolve) => {
+        finishFirst = resolve;
+      });
+      vi.mocked(updatePhase)
+        .mockReturnValueOnce(first)
+        .mockRejectedValue(new PhaseVersionConflictError(initialPhase.id));
+      const view = render(detail());
+      const field = screen.getByDisplayValue(initialPhase.summaryOverride!);
+      change(field, "一打");
+      await advance(1000);
+      expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+        initialPhase.id,
+        { summaryOverride: "一打" },
+        { baseVersion: 1 },
+      );
+      change(field, "二打");
+      const raw = doc("一打");
+      await act(async () => {
+        finishFirst(attachWrittenVersion(
+          { ...initialPhase, summaryOverride: raw, version },
+          written,
+        ));
+      });
+      await advance(1000);
+      expect(screen.getByTestId(conflictTestId)).toBeVisible();
+      expect(vi.mocked(updatePhase).mock.calls[1]?.[2]?.baseVersion).toBe(
+        written ?? version,
+      );
+
+      await act(async () => view.unmount());
+      expect(heldDrafts.map((source) => source.read())).toContainEqual({
+        value: "二打",
+        base: known ? raw : undefined,
+      });
+    },
+  );
+
+  it("保持を選んでも土台と同じ平文に戻した段階概要は送らない", async () => {
+    const row = { ...initialPhase, summaryOverride: doc("元") };
+    usePhaseStore.setState({ phasesByEntry: { [initial.id]: [row] } });
+    render(detail());
+    const field = screen.getByDisplayValue("元");
+    change(field, "別");
+    change(field, "元");
+    persistedPhase = { ...row, summaryOverride: doc("外"), version: 2 };
+    vi.mocked(updatePhase).mockRejectedValueOnce(
+      new PhaseVersionConflictError(row.id),
+    );
+    await advance(1000);
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-edit-keep"));
+    });
+    await advance(1000);
+    expect(updatePhase).toHaveBeenCalledOnce();
+    expect(field).toHaveValue("外");
+  });
 
   it("入力なしなら読み直した値を表示し、読み直し中の入力は帯で再読み込みを選ぶまで残す", async () => {
     render(detail());
