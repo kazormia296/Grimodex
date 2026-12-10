@@ -209,6 +209,16 @@ describe("buildChronicleSnapshotTextForScene", () => {
         startTime: 10,
         startGranularity: "day",
       }),
+      event({
+        id: "linked-later",
+        title: "場面に結び付いた後の出来事",
+        primaryCodexId: "linked-person-id",
+        startTime: 101,
+        startGranularity: "day",
+      }),
+    ]);
+    m.listSceneEventsForProject.mockResolvedValue([
+      { sceneId: "scene-1", eventId: "linked-later" },
     ]);
     const sceneNode = {
       id: "scene-1",
@@ -241,6 +251,7 @@ describe("buildChronicleSnapshotTextForScene", () => {
     };
     const names = () =>
       new Map([
+        ["linked-person-id", "Linked Person Name"],
         ["primary-id", "Primary Name"],
         ["location-id", "Location Name"],
         ["participant-id", "Participant Name"],
@@ -258,6 +269,7 @@ describe("buildChronicleSnapshotTextForScene", () => {
         true,
       );
     const hiddenIds = [
+      "linked-person-id",
       "location-id",
       "mention-id",
       "name-id",
@@ -272,6 +284,7 @@ describe("buildChronicleSnapshotTextForScene", () => {
     expect(baseline).toContain("秘密の出来事");
     expect(baseline).toContain("（読者にはまだ明かされていない）");
     for (const value of [
+      "Linked Person Name",
       "Primary Name",
       "Participant Name",
       "Location Name",
@@ -291,8 +304,12 @@ describe("buildChronicleSnapshotTextForScene", () => {
       sceneId: "scene-1",
     });
     expect(text).toContain("秘密の出来事");
+    expect(text).toContain(
+      "今の場面に結び付いた出来事:\n- 場面に結び付いた後の出来事（この場面の日付より後）",
+    );
     for (const value of [
       ...hiddenIds,
+      "Linked Person Name",
       "Primary Name",
       "Location Name",
       "Participant Name",
@@ -1120,5 +1137,25 @@ describe("最初の送信に採択された Codex の露出", () => {
       items: [],
       unrecorded: false,
     });
+  });
+
+  it("rejects a scene from another project before reading its chronicle", async () => {
+    const dated = {
+      ...scene,
+      chronicleStartTime: 100,
+      chronicleStartGranularity: "day" as const,
+    };
+    useTreeStore.setState({ nodes: [folder, dated] });
+    setChronicleRows([event({ startTime: 101, startGranularity: "day" })]);
+    m.listSceneEventsForProject.mockResolvedValue([
+      { sceneId: scene.id, eventId: "secret-event" },
+    ]);
+    m.treeNode.mockResolvedValueOnce({
+      ...dated,
+      projectId: "foreign-project",
+    });
+
+    await expect(prepare()).rejects.toThrow("scene context project mismatch");
+    expect(m.listEvents).not.toHaveBeenCalled();
   });
 });
