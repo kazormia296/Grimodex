@@ -332,6 +332,17 @@ it.each<Partial<View>>([
   f.expectReads(0);
 });
 
+it.each([true, false])(
+  "DR-A3R-22 の決定 9：画面が保存し直すので起点の user 行を条件にしない（保存済み=%s）",
+  async (userMessageComplete) => {
+    const f = fixture();
+    f.persistence.userMessageComplete = userMessageComplete;
+    await expect(
+      readBatchResumeBeforeClaim(f.view, f.candidate),
+    ).resolves.toMatchObject({ kind: "candidate" });
+  },
+);
+
 it("完全保存なら起点を読まない", async () => {
   const f = fixture();
   f.persistence.assistantMessageComplete = true;
