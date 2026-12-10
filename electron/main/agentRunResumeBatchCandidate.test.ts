@@ -1,10 +1,19 @@
 import { expect, it, vi } from "vitest";
 import { deriveCheckpointByteCap } from "../shared/agentRunLimits.js";
 import { isAgentRunResumeResponse } from "../shared/agentRunResumeWire.js";
-import { buildInitialAgentRunCheckpoint } from "./agentRunCheckpoint.js";
+import { buildAgentRunAdoptBatch } from "./agentRunAdoptBatch.js";
+import { judgeBatchResumeRecords } from "./agentRunBatchResumeRecords.js";
+import {
+  buildAgentRunCutCheckpoint,
+  buildAgentRunResponseCheckpoint,
+  buildInitialAgentRunCheckpoint,
+} from "./agentRunCheckpoint.js";
 import { ReadFailure, type Reader } from "./agentRunInterrupted.js";
 import type { AgentRunLedgerEntry } from "./agentRunRecorderPort.js";
-import type { buildAdoptedBatchCheckpoint } from "./agentRunResumeAdopted.js";
+import {
+  markAdoptedCheckpointAwaiting,
+  type buildAdoptedBatchCheckpoint,
+} from "./agentRunResumeAdopted.js";
 import {
   isSameBatchCandidate,
   readBatchResumeBeforeClaim,
@@ -161,9 +170,10 @@ function fixture() {
     interactionCount = 0,
   ) => {
     expect(native.mock.calls.map(([method]) => method)).toEqual(
-      ["agentRunReadTurnPersistence", "agentRunReadResumeState"].slice(
-        0,
-        nativeCount,
+      Array.from({ length: nativeCount }, (_, index) =>
+        index % 2 === 0
+          ? "agentRunReadTurnPersistence"
+          : "agentRunReadResumeState",
       ),
     );
     expect(read).toHaveBeenCalledTimes(
@@ -268,6 +278,245 @@ it("承認の却下を読み、要求の固定文で結果を組み立てる", a
   });
   f.expectReads(2, 0, 1);
 });
+
+function fixedWriteFixture(
+  name: string,
+  approval: "rejected" | "superseded" | "expired" | "approved" | "none",
+  executionState: AgentRunLedgerEntry["executionState"],
+) {
+  const f = fixture();
+  const write = {
+    ...f.ledgerEntry,
+    name,
+    executionState,
+    capabilityState: executionState === "committed" ? "consumed" : "not_issued",
+  } satisfies AgentRunLedgerEntry;
+  f.state.ledger = [write];
+  if (approval !== "none") {
+    const resolved = approval === "approved" || approval === "rejected";
+    f.backend.agentRunReadInteractions.mockResolvedValue(
+      JSON.stringify([
+        {
+          interactionId: "approval",
+          toolCallId: write.toolCallId,
+          kind: "approval",
+          status: resolved ? "resolved" : approval,
+          resolution: resolved ? approval : null,
+          version: 1,
+        },
+      ]),
+    );
+  }
+  return { ...f, write };
+}
+
+function fixedError(toolUseId: string, summary: string) {
+  return {
+    toolUseId,
+    content: `Error: ${summary}`,
+    isError: true,
+    summary,
+    tokensUsed: 0,
+  };
+}
+
+it.each([
+  ["create_codex_entry", "rejected"],
+  ["create_codex_entry", "superseded"],
+  ["update_codex_entry", "rejected"],
+  ["update_codex_entry", "superseded"],
+] as const)(
+  "%s の %s の固定エラーを保存し、履歴から再々開する",
+  async (name, approval) => {
+    const f = fixedWriteFixture(name, approval, "failed");
+    const result = fixedError(
+      f.write.toolCallId,
+      approval === "rejected"
+        ? request.fixedTexts.rejected
+        : request.fixedTexts.notExecuted,
+    );
+    const candidate = await readBatchResumeBeforeClaim(f.view, f.candidate);
+    if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+    expect(candidate.batch.turns[0].results).toStrictEqual([result]);
+    expect(candidate.hasReissueCard).toBe(false);
+    expect(candidate.reissueCardToolCallId).toBeNull();
+    expect
+      .soft(candidate.adopted.conversation[0].results)
+      .toStrictEqual([{ ...result, exposure: [] }]);
+    f.expectReads(2, 0, 1);
+
+    // 採用後の注入到着と計数の cut を通し、次の応答で中断した状態にする。
+    const injected = buildAgentRunCutCheckpoint(
+      markAdoptedCheckpointAwaiting(candidate.adopted, 2),
+      undefined,
+      { kind: "injection", generation: 2, items: [], unrecorded: false },
+    );
+    if (!injected || typeof injected === "string")
+      throw new Error("注入の記録に失敗");
+    const counted = buildAgentRunCutCheckpoint(
+      injected.checkpoint,
+      buildAgentRunAdoptBatch(injected.checkpoint, [f.write]),
+      {
+        kind: "counters",
+        counters: { ...injected.checkpoint.counters, totalCalls: 1 },
+      },
+    );
+    if (!counted || typeof counted === "string")
+      throw new Error("計数の記録に失敗");
+    const next = {
+      ...f.ledgerEntry,
+      executionId: "later",
+      toolCallId: "later-call",
+    };
+    const interrupted = buildAgentRunResponseCheckpoint(counted.checkpoint, {
+      executionId: next.executionId,
+      toolUses: [{ id: next.toolCallId }],
+    })!;
+    const ledger = [f.write, next];
+    expect
+      .soft(judgeBatchResumeRecords(interrupted.checkpoint, ledger))
+      .toStrictEqual({ ok: true });
+    f.state.checkpoint = interrupted.checkpoint;
+    f.state.ledger = ledger;
+    f.view.ledgerEntryCount = ledger.length;
+    const resumed = await readBatchResumeBeforeClaim(f.view, f.candidate);
+    if (resumed.kind !== "candidate") throw new Error(resumed.reason);
+    expect(resumed.batch.turns.map(({ results }) => results)).toStrictEqual([
+      [result],
+      [],
+    ]);
+    expect(resumed.adopted.conversation[0].results).toStrictEqual([
+      { ...result, exposure: [] },
+    ]);
+    expect(resumed.hasReissueCard).toBe(false);
+    f.expectReads(4, 0, 2);
+  },
+);
+
+it.each([
+  ["update_foreshadow", "rejected", "failed", request.fixedTexts.rejected],
+  ["update_codex_entry", "none", "pending", request.fixedTexts.notExecuted],
+  ["update_codex_entry", "expired", "pending", request.fixedTexts.notExecuted],
+  [
+    "update_codex_entry",
+    "approved",
+    "failed",
+    request.fixedTexts.executionFailed,
+  ],
+  [
+    "update_codex_entry",
+    "approved",
+    "committed",
+    request.fixedTexts.alreadyExecuted,
+  ],
+] as const)(
+  "%s の %s / %s の対象外の固定結果に露出を足さない",
+  async (name, approval, execution, summary) => {
+    const f = fixedWriteFixture(name, approval, execution);
+    const result =
+      execution === "committed"
+        ? {
+            ...fixedError(f.write.toolCallId, summary),
+            content: summary,
+            isError: false,
+          }
+        : fixedError(f.write.toolCallId, summary);
+    const candidate = await f.candidate();
+    if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+    expect(candidate.batch.turns[0].results).toStrictEqual([result]);
+    expect(candidate.adopted.conversation[0].results).toStrictEqual([result]);
+  },
+);
+
+it("固定文と同じ通常 error cut は露出を記録せず、旧結果として拒む", async () => {
+  const f = fixedWriteFixture("update_codex_entry", "rejected", "failed");
+  const checkpoint = { ...f.state.checkpoint, phase: "batch" as const };
+  checkpoint.counters.totalCalls = 1;
+  const result = fixedError(f.write.toolCallId, request.fixedTexts.rejected);
+  const cut = buildAgentRunCutCheckpoint(
+    checkpoint,
+    buildAgentRunAdoptBatch(checkpoint, [f.write]),
+    { kind: "tool_result", ...result, exposure: [] },
+  );
+  if (!cut || typeof cut === "string") throw new Error("結果の記録に失敗");
+  expect(cut.checkpoint.conversation[0].results).toStrictEqual([result]);
+  f.state.checkpoint = cut.checkpoint;
+  await expect(f.candidate()).resolves.toStrictEqual({
+    kind: "stop",
+    reason: "records_incomplete",
+    markHidden: false,
+  });
+  f.expectReads(2);
+});
+
+it.each(["rejected", "none"] as const)(
+  "既存の Codex 結果 (%s) は、同じ固定文でも保存済みの露出と basis を保つ",
+  async (approval) => {
+    const rejected = approval === "rejected";
+    const f = fixedWriteFixture(
+      "create_codex_entry",
+      approval,
+      rejected ? "failed" : "committed",
+    );
+    const wire = rejected
+      ? fixedError(f.write.toolCallId, request.fixedTexts.rejected)
+      : {
+          toolUseId: f.write.toolCallId,
+          isError: false,
+          content: '{"id":"entry"}',
+          summary: "作成済み",
+          tokensUsed: 4,
+        };
+    const saved = {
+      ...wire,
+      exposure: [
+        {
+          entryId: "entry",
+          entryVersion: 1,
+          appliedPhases: [],
+          released: false,
+        },
+      ],
+      basis: [
+        { sourceKind: "codex_entry" as const, sourceId: "entry", version: "1" },
+      ],
+    };
+    f.state.checkpoint.conversation[0].results = [saved];
+    f.state.checkpoint.counters.totalCalls = 1;
+    f.state.checkpoint.counters.totalTokens = wire.tokensUsed;
+    f.state.checkpoint.turn.effectiveSceneId = "scene";
+    f.backend.dbExecute.mockImplementation(async (sql) =>
+      JSON.stringify({
+        rows: sql.includes("FROM codex_entries")
+          ? [
+              {
+                id: "entry",
+                version: 1,
+                context_mode: "always",
+                summary_present: null,
+              },
+            ]
+          : sql.includes("FROM tree_nodes")
+            ? [
+                {
+                  id: "scene",
+                  parent_id: null,
+                  node_type: "scene",
+                  sort_order: "a",
+                  story_time_order: null,
+                },
+              ]
+            : sql.includes("FROM projects")
+              ? [{ phase_resolution_mode: "reading" }]
+              : [],
+      }),
+    );
+    const candidate = await f.candidate();
+    if (candidate.kind !== "candidate") throw new Error(candidate.reason);
+    expect(candidate.batch.turns[0].results).toStrictEqual([wire]);
+    expect(candidate.adopted.conversation[0].results).toStrictEqual([saved]);
+  },
+);
 
 it.each([
   { count: 0, id: "approval", version: 1, accepted: false },

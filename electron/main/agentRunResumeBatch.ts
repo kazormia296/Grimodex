@@ -46,7 +46,13 @@ type FoldStopReason =
   | "too_large";
 
 export type FoldedBatchResult =
-  | { kind: "ok"; batch: AgentRunResumeBatch; hasReissueCard: boolean }
+  | {
+      kind: "ok";
+      batch: AgentRunResumeBatch;
+      hasReissueCard: boolean;
+      // 採用 checkpoint 専用。renderer に返す batch には含めない。
+      emptyExposureToolCallIds: ReadonlySet<string>;
+    }
   | { kind: "stop"; reason: FoldStopReason };
 
 const stop = (reason: FoldStopReason): FoldedBatchResult => ({
@@ -159,6 +165,7 @@ export function foldBatchResume(input: {
       actions.map(({ toolCallId, action }) => [toolCallId, action]),
     );
     const turns: AgentRunResumeBatch["turns"] = [];
+    const emptyExposureToolCallIds = new Set<string>();
     let hasReissueCard = false;
     for (const [index, response] of conversation.entries()) {
       const { executionId, text, toolUseIds } = response;
@@ -292,6 +299,13 @@ export function foldBatchResume(input: {
           summary,
           tokensUsed: 0,
         });
+        if (
+          !saved &&
+          (fixed === "fixed_rejected" || fixed === "fixed_superseded") &&
+          (name === "create_codex_entry" || name === "update_codex_entry")
+        ) {
+          emptyExposureToolCallIds.add(id);
+        }
       }
       turns.push(turn);
     }
@@ -306,7 +320,7 @@ export function foldBatchResume(input: {
     if (Buffer.byteLength(JSON.stringify(batch), "utf8") > maxBytes) {
       return stop("too_large");
     }
-    return { kind: "ok", batch, hasReissueCard };
+    return { kind: "ok", batch, hasReissueCard, emptyExposureToolCallIds };
   } catch {
     return stop("malformed");
   }

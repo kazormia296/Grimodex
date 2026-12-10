@@ -11,7 +11,6 @@ import {
 } from "./agentRunReconcileApproval.js";
 import {
   foldBatchResume,
-  type AgentRunResumeBatch,
   type FoldedBatchResult,
 } from "./agentRunResumeBatch.js";
 import {
@@ -54,13 +53,10 @@ export async function assembleBatchResume(
       Pick<FoldInput["checkpoint"], "phase">;
   },
 ): Promise<
-  | {
-      kind: "ok";
-      batch: AgentRunResumeBatch;
-      hasReissueCard: boolean;
+  | (Extract<FoldedBatchResult, { kind: "ok" }> & {
       reissueCardToolCallId: string | null;
       strippedToolCallIds: readonly string[];
-    }
+    })
   | ReturnType<typeof stop>
 > {
   const { projectId, ledger, fixedTexts, maxBytes } = input;
