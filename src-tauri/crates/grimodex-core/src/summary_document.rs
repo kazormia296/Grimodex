@@ -393,6 +393,214 @@ mod tests {
         );
     }
 
+    fn legacy_span(from: i64, to: i64, source: &str) -> LegacySummarySpan<'_> {
+        LegacySummarySpan {
+            from,
+            to,
+            source,
+            timestamp: "2026-01-01T00:00:00Z",
+            chat_message_id: Some("chat-1"),
+            trace_id: Some("trace-1"),
+        }
+    }
+
+    fn project_plain(
+        plain: &str,
+        spans: &[LegacySummarySpan<'_>],
+    ) -> (String, Vec<usize>, Vec<usize>) {
+        let LegacySummaryProjection::Plain {
+            storage,
+            invalid_span_indices,
+            overlapping_span_indices,
+        } = project_legacy_summary(Some(plain), spans)
+        else {
+            panic!("expected a legacy plain summary");
+        };
+        assert_eq!(summary_plain(&storage).as_bytes(), plain.as_bytes());
+        (storage, invalid_span_indices, overlapping_span_indices)
+    }
+
+    fn expected_authorship(source: &str, chat: Option<&str>, trace: Option<&str>) -> Value {
+        json!({"type": "authorship", "attrs": {
+            "source": source,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "model": null,
+            "chatMessageId": chat,
+            "traceId": trace,
+            "toolName": null,
+            "toolVersion": null,
+            "manualOverride": false,
+            "originalLength": null,
+        }})
+    }
+
+    #[test]
+    fn project_empty_or_unmarked_summary() {
+        assert!(matches!(
+            project_legacy_summary(None, &[]),
+            LegacySummaryProjection::Unchanged(None)
+        ));
+        assert_eq!(project_plain("", &[]), (String::new(), vec![], vec![]));
+        assert_eq!(
+            project_plain("", &[legacy_span(0, 1, "ai"), legacy_span(0, 0, "ai")]),
+            (String::new(), vec![0], vec![])
+        );
+        for plain in ["abc", "\n a\r \n\n", "\n", " \t "] {
+            assert_eq!(
+                project_plain(plain, &[]),
+                (summary_doc_from_plain(plain), vec![], vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn project_already_marked_document_is_unchanged() {
+        let stored = r#" { "type":"doc", "content":[{"type":"paragraph","content":[{"type":"text","text":"abc","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}] } "#;
+        let LegacySummaryProjection::Unchanged(Some(value)) =
+            project_legacy_summary(Some(stored), &[legacy_span(0, 3, "ai")])
+        else {
+            panic!("expected an unchanged document");
+        };
+        assert_eq!(value.as_bytes(), stored.as_bytes());
+    }
+
+    #[test]
+    fn project_utf16_spans_across_paragraphs() {
+        let spans = [
+            LegacySummarySpan {
+                chat_message_id: None,
+                trace_id: None,
+                ..legacy_span(7, 8, "human")
+            },
+            legacy_span(1, 6, "ai"),
+            legacy_span(9, 10, "unknown"),
+        ];
+        let (storage, invalid, overlaps) = project_plain("xA😀\nByCz!", &spans);
+        assert!(invalid.is_empty());
+        assert!(overlaps.is_empty());
+        let ai = expected_authorship("ai", Some("chat-1"), Some("trace-1"));
+        let human = expected_authorship("human", None, None);
+        let unknown = expected_authorship("unknown", Some("chat-1"), Some("trace-1"));
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        assert_eq!(
+            doc["content"],
+            json!([
+                {"type":"paragraph","content":[
+                    {"type":"text","text":"x"},
+                    {"type":"text","text":"A😀","marks":[ai]},
+                ]},
+                {"type":"paragraph","content":[
+                    {"type":"text","text":"B","marks":[ai]},
+                    {"type":"text","text":"y"},
+                    {"type":"text","text":"C","marks":[human]},
+                    {"type":"text","text":"z"},
+                    {"type":"text","text":"!","marks":[unknown]},
+                ]},
+            ])
+        );
+    }
+
+    #[test]
+    fn project_rejects_invalid_boundaries_without_rounding() {
+        let spans = [
+            legacy_span(-1, 1, "ai"),
+            legacy_span(4, 3, "ai"),
+            legacy_span(3, 6, "ai"),
+            legacy_span(2, 4, "ai"),
+            legacy_span(0, 2, "ai"),
+            legacy_span(2, 2, "ai"),
+            legacy_span(4, 4, "ai"),
+            legacy_span(5, 5, "ai"),
+            legacy_span(3, 4, "human"),
+        ];
+        let (storage, invalid, overlaps) = project_plain("a😀bc", &spans);
+        assert_eq!(invalid, [0, 1, 2, 3, 4, 5]);
+        assert!(overlaps.is_empty());
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        assert_eq!(
+            doc["content"][0]["content"],
+            json!([
+                {"type":"text","text":"a😀"},
+                {"type":"text","text":"b","marks":[expected_authorship("human", Some("chat-1"), Some("trace-1"))]},
+                {"type":"text","text":"c"},
+            ])
+        );
+    }
+
+    #[test]
+    fn project_rejects_all_overlapping_ranges_but_not_adjacent_ranges() {
+        let spans = [
+            legacy_span(3, 5, "ai"),
+            legacy_span(6, 7, "unknown"),
+            legacy_span(2, 4, "human"),
+            legacy_span(5, 8, "human"),
+            legacy_span(8, 9, "ai"),
+            legacy_span(0, 3, "ai"),
+            legacy_span(9, 10, "human"),
+            legacy_span(9, 9, "unknown"),
+        ];
+        let (storage, invalid, overlaps) = project_plain("abcdefghij", &spans);
+        assert!(invalid.is_empty());
+        assert_eq!(overlaps, [0, 1, 2, 3, 5]);
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        assert_eq!(
+            doc["content"][0]["content"],
+            json!([
+                {"type":"text","text":"abcdefgh"},
+                {"type":"text","text":"i","marks":[expected_authorship("ai", Some("chat-1"), Some("trace-1"))]},
+                {"type":"text","text":"j","marks":[expected_authorship("human", Some("chat-1"), Some("trace-1"))]},
+            ])
+        );
+    }
+
+    #[test]
+    fn project_newline_without_marking_empty_paragraphs() {
+        let spans = [legacy_span(0, 4, "ai"), legacy_span(4, 5, "human")];
+        let (storage, invalid, overlaps) = project_plain("\n a\n\n", &spans);
+        assert!(invalid.is_empty());
+        assert!(overlaps.is_empty());
+        let doc: Value = serde_json::from_str(&storage).unwrap();
+        assert_eq!(
+            doc["content"],
+            json!([
+                {"type":"paragraph"},
+                {"type":"paragraph","content":[
+                    {"type":"text","text":" a","marks":[expected_authorship("ai", Some("chat-1"), Some("trace-1"))]},
+                ]},
+                {"type":"paragraph"},
+                {"type":"paragraph"},
+            ])
+        );
+    }
+
+    #[test]
+    fn project_keeps_five_human_added_characters_unmarked_on_second_pass() {
+        let (storage, invalid, overlaps) = project_plain("ab", &[legacy_span(0, 2, "ai")]);
+        assert!(invalid.is_empty());
+        assert!(overlaps.is_empty());
+        let mut edited: Value = serde_json::from_str(&storage).unwrap();
+        edited["content"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"type":"text","text":"12345"}));
+        let edited_storage = edited.to_string();
+        let LegacySummaryProjection::Unchanged(Some(second)) =
+            project_legacy_summary(Some(&edited_storage), &[])
+        else {
+            panic!("expected the edited document to be unchanged");
+        };
+        assert_eq!(second.as_bytes(), edited_storage.as_bytes());
+        assert_eq!(summary_plain(second), "12345ab");
+        let second_doc: Value = serde_json::from_str(second).unwrap();
+        assert_eq!(
+            second_doc["content"][0]["content"],
+            json!([
+                {"type":"text","text":"12345"},
+                {"type":"text","text":"ab","marks":[expected_authorship("ai", Some("chat-1"), Some("trace-1"))]},
+            ])
+        );
+    }
+
     #[test]
     fn optional_summary() {
         assert_eq!(summary_plain_opt(None), None);
