@@ -7,7 +7,10 @@
  * 場面（tree_nodes）の版は scene-body／node-title／node-synopsis で進む（1 件ごとに +1）ので、
  * その場面の面（tree の DocumentKey）にも同じ契約で通知する。file-backed の場面は storage "file"。
  */
-import { summaryDocFromPlain, summaryPlain } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDocFromPlain,
+  summaryPlain,
+} from "@/../electron/shared/summaryDocument";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
@@ -190,7 +193,12 @@ afterEach(() => {
 it("概要の改名は UTF-16 の選択範囲だけを無印で置換し、出典と undo の原状を保つ", async () => {
   const left = {
     type: "text",
-    marks: [{ type: "authorship", attrs: { source: "ai", model: "Alice", traceId: "t1" } }],
+    marks: [
+      {
+        type: "authorship",
+        attrs: { source: "ai", model: "Alice", traceId: "t1" },
+      },
+    ],
     text: "😀 Al",
   };
   const right = {
@@ -206,7 +214,13 @@ it("概要の改名は UTF-16 の選択範囲だけを無印で置換し、出�
       { type: "paragraph" },
       {
         ...paragraph,
-        content: [hardBreak, left, right, hardBreak, { type: "text", text: "Alice!" }],
+        content: [
+          hardBreak,
+          left,
+          right,
+          hardBreak,
+          { type: "text", text: "Alice!" },
+        ],
       },
     ],
     type: "doc",
@@ -219,7 +233,9 @@ it("概要の改名は UTF-16 の選択範囲だけを無印で置換し、出�
     { ...base, id: "e2", summary: summaryDocFromPlain("") },
   ]);
   const sources = await gatherRenameSources(PROJECT_ID);
-  expect(sources.map((s) => s.text)).toEqual(["先\n\n\n😀 Alice / Alice\nAlice!"]);
+  expect(sources.map((s) => s.text)).toEqual([
+    "先\n\n\n😀 Alice / Alice\nAlice!",
+  ]);
 
   const params = {
     projectId: PROJECT_ID,
@@ -234,7 +250,9 @@ it("概要の改名は UTF-16 の選択範囲だけを無印で置換し、出�
     { from: 21, to: 26, hit: "Alice" },
   ]);
   const selected = [occurrences[2]!, occurrences[0]!];
-  expect(await applyRenamePropagation({ ...params, selected })).toEqual({ applied: 2 });
+  expect(await applyRenamePropagation({ ...params, selected })).toEqual({
+    applied: 2,
+  });
   const update = () => h.invoke.mock.lastCall?.[1].payload.updates[0];
   const forward: string = update().value;
   expect(summaryPlain(forward)).toBe("先\n\n\n😀 Bob / Alice\nBob!");
@@ -275,8 +293,16 @@ it("文書の概要で選択済みの表記が新名と同じなら書き換え�
     type: "doc",
     content: [{ type: "paragraph", content: [marked] }],
   });
-  const first = occurrence({ kind: "codex-summary", refId: "e1", text: marked.text, rawContent });
-  const selected = [{ ...first, hit: "ALICE" }, { ...first, from: 6, to: 11 }];
+  const first = occurrence({
+    kind: "codex-summary",
+    refId: "e1",
+    text: marked.text,
+    rawContent,
+  });
+  const selected = [
+    { ...first, hit: "ALICE" },
+    { ...first, from: 6, to: 11 },
+  ];
   const result = await applyRenamePropagation({
     projectId: PROJECT_ID,
     entryId: "e1",
@@ -285,7 +311,7 @@ it("文書の概要で選択済みの表記が新名と同じなら書き換え�
     selected,
   });
   expect(result).toEqual({ applied: 1 });
-  const { value } = h.invoke.mock.lastCall?.[1].payload.updates[0];
+  const value = h.invoke.mock.lastCall?.[1].payload.updates[0].value;
   expect(JSON.parse(value).content[0].content).toEqual([
     { ...marked, text: "ALICE " },
     { type: "text", text: "ALICE" },
@@ -295,35 +321,54 @@ it("文書の概要で選択済みの表記が新名と同じなら書き換え�
 it.each([
   ["異なる検出文字列", "Alice!", pmDoc("Alice?"), 0, 5, "Alice"],
   [
-    "未対応の node", "Alice",
+    "未対応の node",
+    "Alice",
     '{"type":"doc","content":[{"type":"text","text":"Alice"}]}',
-    0, 5, "Alice",
+    0,
+    5,
+    "Alice",
   ],
   ["段落境界", "Ali\nce", summaryDocFromPlain("Ali\nce"), 0, 6, "Ali\nce"],
   [
-    "hardBreak", "Ali\nce",
+    "hardBreak",
+    "Ali\nce",
     JSON.stringify({
       type: "doc",
-      content: [{
-        type: "paragraph",
-        content: [{ type: "text", text: "Ali" }, { type: "hardBreak" }, { type: "text", text: "ce" }],
-      }],
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            { type: "text", text: "Ali" },
+            { type: "hardBreak" },
+            { type: "text", text: "ce" },
+          ],
+        },
+      ],
     }),
-    0, 6, "Ali\nce",
+    0,
+    6,
+    "Ali\nce",
   ],
   ["範囲外", "Alice", pmDoc("Alice"), 0, 6, "Alice"],
   ["サロゲートの途中", "😀", pmDoc("😀"), 1, 2, "\uDE00"],
 ])(
   "概要で安全に対応づけられない選択（%s）は IPC に渡さない",
   async (_label, text, rawContent, from, to, oldName) => {
-    const item = occurrence({ kind: "codex-summary", refId: "e1", text, rawContent });
-    await expect(applyRenamePropagation({
-      projectId: PROJECT_ID,
-      entryId: "e1",
-      oldName,
-      newName: "Bob",
-      selected: [summaryOf("e2"), { ...item, from, to, hit: oldName }],
-    })).rejects.toThrow("Codex summary rename");
+    const item = occurrence({
+      kind: "codex-summary",
+      refId: "e1",
+      text,
+      rawContent,
+    });
+    await expect(
+      applyRenamePropagation({
+        projectId: PROJECT_ID,
+        entryId: "e1",
+        oldName,
+        newName: "Bob",
+        selected: [summaryOf("e2"), { ...item, from, to, hit: oldName }],
+      }),
+    ).rejects.toThrow("Codex summary rename");
     expect(h.invoke).not.toHaveBeenCalled();
   },
 );

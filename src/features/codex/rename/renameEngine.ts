@@ -1,5 +1,8 @@
 import { getSchema } from "@tiptap/core";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import {
+  isSummaryDocument,
+  summaryPlain,
+} from "@/../electron/shared/summaryDocument";
 import i18next from "@/lib/i18n";
 import { Node as ProseMirrorNode, type Schema } from "@tiptap/pm/model";
 import { eq } from "drizzle-orm";
@@ -38,6 +41,7 @@ import {
   applyReplacementsToString,
   type FlatSpan,
 } from "./applyReplacementsToDoc";
+import { applyReplacementsToSummaryDocument } from "./applyReplacementsToSummaryDocument";
 import {
   encodeDocumentKey,
   type DocumentKey,
@@ -416,6 +420,22 @@ export async function applyRenamePropagation(
           content: JSON.parse(oldValue) as object,
         });
       }
+    } else if (
+      source.kind === "codex-summary" &&
+      source.rawContent !== undefined &&
+      isSummaryDocument(source.rawContent)
+    ) {
+      oldValue = source.rawContent;
+      const res = applyReplacementsToSummaryDocument(
+        oldValue,
+        source.text,
+        spans,
+        oldName,
+        newName,
+      );
+      if (res.applied === 0) continue;
+      newValue = res.value;
+      applied += res.applied;
     } else {
       newValue = applyReplacementsToString(source.text, spans, newName);
       if (newValue === source.text) continue;

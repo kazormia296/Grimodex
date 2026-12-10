@@ -883,7 +883,10 @@ describe("改名の波及の後の保存", () => {
         type: "doc",
       });
       const rawSummary = ` ${JSON.stringify(summaryDoc([marked]), null, 2)}\n`;
-      const s = await setup(NARROW, { summary: rawSummary, notes: `note ${OLD}` });
+      const s = await setup(NARROW, {
+        summary: rawSummary,
+        notes: `note ${OLD}`,
+      });
       await s.detailReady(`start. ${OLD}`);
       expect(s.summaryField().value).toBe(`${OLD} met`);
       await commitName(s, NEW);
