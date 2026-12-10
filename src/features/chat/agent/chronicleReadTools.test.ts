@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import type { ChronicleCodexVisibility } from "@/../electron/shared/mastraRead/ports";
 
 // データソースを mock し、executor の orchestration（XPROJ fail-closed・整形）を検証する。
 const treeState = {
@@ -14,6 +15,14 @@ const hiddenCodex = vi.hoisted(() => ({
       sceneId?: string | null;
     }) => new Set<string>(),
   ),
+  listCodexIdsHiddenFromAiWithEvidence:
+    vi.fn<
+      (input: {
+        entryIds: readonly string[];
+        projectId: string;
+        sceneId?: string | null;
+      }) => Promise<ChronicleCodexVisibility>
+    >(),
 }));
 vi.mock("@/features/tree/treeStore", () => ({
   useTreeStore: { getState: () => treeState },
@@ -32,7 +41,13 @@ const participants: unknown[] = [];
 const sceneEvents: unknown[] = [];
 const relations: unknown[] = [];
 let calendarRow: unknown = null;
-const codexEntries: { id: string; name: string }[] = [];
+const codexEntries: { id: string; name: string; version?: number }[] = [];
+const selectCodexNames = vi.fn(async () =>
+  codexEntries.map((row) => ({ version: 1, ...row })),
+);
+vi.mock("@/db/client", () => ({
+  db: { select: () => ({ from: () => ({ where: selectCodexNames }) }) },
+}));
 
 vi.mock("@/features/chronicle/api", () => ({
   listEvents: vi.fn(async () => events),
@@ -41,12 +56,7 @@ vi.mock("@/features/chronicle/api", () => ({
   listEventRelations: vi.fn(async () => relations),
   getProjectCalendar: vi.fn(async () => calendarRow),
 }));
-vi.mock("@/features/codex/api", () => ({
-  listCodexMatchTargets: vi.fn(async () => codexEntries),
-}));
-
 import * as chronicleApi from "@/features/chronicle/api";
-import { listCodexMatchTargets } from "@/features/codex/api";
 import {
   createLegacyChronicleReadContext,
   LEGACY_CHRONICLE_READ_CONTEXT,
@@ -119,7 +129,8 @@ beforeEach(() => {
   invalidateChronicleToolCache();
   vi.mocked(chronicleApi.listEvents).mockClear();
   vi.mocked(chronicleApi.listSceneEventsForProject).mockClear();
-  vi.mocked(listCodexMatchTargets).mockClear();
+  selectCodexNames.mockClear();
+  hiddenCodex.listCodexIdsHiddenFromAiWithEvidence.mockReset();
   hiddenCodex.listCodexIdsHiddenFromAi.mockReset();
   hiddenCodex.listCodexIdsHiddenFromAi.mockResolvedValue(new Set());
 });
@@ -182,6 +193,70 @@ describe("the chronicle hidden-id port", () => {
       projectId: "p1",
       sceneId: "s1",
     });
+  });
+});
+
+describe("renderer Chronicle exposure", () => {
+  it.each([
+    [listEventsTool, {}],
+    [getEventDetailTool, { eventId: "event" }],
+    [getCharacterTimelineTool, { codexId: "character" }],
+  ] as const)(
+    "passes includeSourceBasis and keeps the cached name's version at the turn scene (%#)",
+    async (tool, input) => {
+      events.push(ev({ id: "event", primaryCodexId: "character" }));
+      codexEntries.push({ id: "character", name: "Old", version: 1 });
+      const plain = await tool(input);
+      codexEntries[0] = { id: "character", name: "New", version: 2 };
+      treeState.activeSceneId = "s2";
+      hiddenCodex.listCodexIdsHiddenFromAiWithEvidence.mockResolvedValue({
+        hidden: new Set(),
+        evidence: {
+          rows: [{ id: "character", version: 2 }],
+          texts: new Map([
+            ["character", { released: true, appliedPhaseIds: ["phase"] }],
+          ]),
+          phases: [{ id: "phase", version: 3 }],
+        },
+      });
+      const { exposure, ...recorded } = await tool(
+        input,
+        undefined,
+        undefined,
+        {
+          includeSourceBasis: true,
+          currentSceneId: "s1",
+        },
+      );
+      expect(recorded).toEqual(plain);
+      expect(exposure).toEqual([
+        {
+          entryId: "character",
+          entryVersion: 1,
+          released: true,
+          appliedPhases: [{ phaseId: "phase", phaseVersion: 3 }],
+        },
+      ]);
+      expect(selectCodexNames).toHaveBeenCalledTimes(1);
+      expect(hiddenCodex.listCodexIdsHiddenFromAi).toHaveBeenCalledTimes(1);
+      expect(
+        hiddenCodex.listCodexIdsHiddenFromAiWithEvidence,
+      ).toHaveBeenCalledExactlyOnceWith({
+        projectId: "p1",
+        sceneId: "s1",
+        entryIds: ["character"],
+      });
+    },
+  );
+
+  it("does not add exposure without a project", async () => {
+    treeState.projectId = "";
+    const result = await listEventsTool({}, undefined, undefined, {
+      includeSourceBasis: true,
+    });
+    expect(result.summary).toBe("No active project");
+    expect(result).not.toHaveProperty("exposure");
+    expect(selectCodexNames).not.toHaveBeenCalled();
   });
 });
 
@@ -418,7 +493,7 @@ describe("ターン内共有キャッシュ", () => {
     expect(
       vi.mocked(chronicleApi.listSceneEventsForProject),
     ).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(listCodexMatchTargets)).toHaveBeenCalledTimes(1);
+    expect(selectCodexNames).toHaveBeenCalledTimes(1);
   });
 });
 

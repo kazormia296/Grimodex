@@ -151,21 +151,15 @@ export async function readEventRelations(
   return rows.map(normalizeEventRelationRow);
 }
 
-/**
- * The id to name of the project's codex entries, for Main (two columns). The
- * renderer reads the same map through `listCodexMatchTargets` (six columns; the
- * name and the project condition are the same, and the last test of
- * `src/features/chat/agent/readCore.mainAdapter.test.ts` keeps the two maps
- * equal). Every entry of the project is in it, hidden ones
- * included: the four chronicle tools return a Codex name as it is (DR-MP4-37).
- */
-export async function readCodexNames(
-  db: CoreReadDb,
-  projectId: string,
-): Promise<Map<string, string>> {
+/** All project names, including hidden ones; visibility is checked separately. */
+export async function readCodexNames(db: CoreReadDb, projectId: string) {
   const rows = await db
-    .select({ id: codexEntries.id, name: codexEntries.name })
+    .select({
+      id: codexEntries.id,
+      name: codexEntries.name,
+      version: codexEntries.version,
+    })
     .from(codexEntries)
     .where(eq(codexEntries.projectId, projectId));
-  return new Map(rows.map((e) => [e.id, e.name] as const));
+  return { rows, names: new Map(rows.map(({ id, name }) => [id, name])) };
 }

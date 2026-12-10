@@ -354,6 +354,67 @@ it("露出と basis が空なら現在値を読まず、承認待ちの道具を
   expect(interactionState).toHaveBeenCalledExactlyOnceWith("call");
 });
 
+it.each(["list_events", "get_event_detail", "get_character_timeline"])(
+  "%s の後の承認待ち: 読みを固定文にして承認カードを再提示し、後から hidden なら停止",
+  async (name) => {
+    const { deps, input, interactionState } = fixture();
+    input.checkpoint.phase = "approval";
+    input.checkpoint.counters.totalCalls = 2;
+    input.checkpoint.conversation[0].results = [];
+    input.checkpoint.conversation.unshift({
+      executionId: "earlier",
+      text: "前の応答",
+      thinkingBlocks: [],
+      toolUseIds: ["chronicle"],
+      results: [saved("chronicle", { exposure: [exposedEntry] })],
+    });
+    input.ledger[0] = ledgerRow("call", "update_event");
+    input.ledger.unshift(ledgerRow("chronicle", name, "earlier"));
+    deps.readCurrent.mockResolvedValueOnce({
+      kind: "ok",
+      now: {
+        ...now,
+        entries: [{ ...entryNow, version: exposedEntry.entryVersion }],
+      },
+      current: new Map(),
+    });
+    interactionState.mockImplementation((id) =>
+      id === "call" ? "pending" : "none",
+    );
+    const assembled = await assembleBatchResume(deps, input);
+    if (assembled.kind === "stop") throw new Error(assembled.reason);
+    expect(assembled).toMatchObject({
+      kind: "ok",
+      hasReissueCard: true,
+      reissueCardToolCallId: "call",
+      strippedToolCallIds: ["chronicle"],
+      batch: {
+        turns: [
+          {
+            results: [
+              {
+                toolUseId: "chronicle",
+                content: `Error: ${input.fixedTexts.stripped}`,
+              },
+            ],
+          },
+          { results: [] },
+        ],
+      },
+    });
+    deps.readCurrent.mockResolvedValue({
+      kind: "ok",
+      now: { ...now, entries: [{ ...entryNow, contextMode: "hidden" }] },
+      current: new Map(),
+    });
+    expect(await assembleBatchResume(deps, input)).toEqual({
+      kind: "stop",
+      reason: "blocked_hidden",
+      markHidden: true,
+    });
+  },
+);
+
 it.each([false, true])(
   "最後の応答に未完了の読み取りがあれば batch を返す（書き換えあり: %s）",
   async (withWrite) => {

@@ -95,22 +95,35 @@ it.each([
 );
 
 it.each([
-  [[{ ...codexResult, exposure: [] }], { ok: true }],
-  [[codexResult], { ok: false, reason: "records_incomplete" }],
-] as const)(
-  "search_codex の露出欄で記録の完全性を判定する (%j)",
-  (results, expected) => {
-    expect(
-      judgeBatchResumeRecords(
-        {
-          ...checkpoint,
-          conversation: [{ ...read, results: [...results] }, question],
-        },
-        [{ ...readTool, name: "search_codex" }, questionTool],
-      ),
-    ).toEqual(expected);
-  },
-);
+  "search_codex",
+  "list_events",
+  "get_event_detail",
+  "get_character_timeline",
+])("%s の露出欄で記録の完全性を判定する", (name) => {
+  const tools = [{ ...readTool, name }, questionTool];
+  expect(judgeBatchResumeRecords(checkpoint, tools)).toEqual({ ok: true });
+  expect(
+    judgeBatchResumeRecords(
+      {
+        ...checkpoint,
+        conversation: [{ ...read, results: [codexResult] }, question],
+      },
+      tools,
+    ),
+  ).toEqual({ ok: false, reason: "records_incomplete" });
+});
+
+it("get_chronicle_state は露出欄があっても再開対象外のまま", () => {
+  expect(
+    judgeBatchResumeRecords(checkpoint, [
+      { ...readTool, name: "get_chronicle_state" },
+      questionTool,
+    ]),
+  ).toEqual({
+    ok: false,
+    reason: "records_incomplete",
+  });
+});
 
 const { injection: _injection, ...withoutInjection } = checkpoint;
 

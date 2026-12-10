@@ -3,6 +3,12 @@
 // and result shape. Renderer parity is updated separately in PR-3d. Relative
 // imports only (the electron vitest config has no `@` alias).
 import { describe, expect, it, vi } from "vitest";
+import {
+  MAX_APPLIED_PHASES,
+  MAX_EXPOSURE_ITEMS,
+} from "../../agentRunLimits.js";
+import { judgeResume } from "../../agentRunResumeJudge.js";
+import { buildSceneTimeIndex } from "../features/codex/context/sceneTimeIndex.js";
 
 import {
   CoreProjectRequiredError,
@@ -123,6 +129,19 @@ function makeCtx(world: World = {}) {
       log.push("listHiddenCodexIds");
       return new Set<string>();
     }),
+    getCodexNameRows: vi.fn(async (_p: string) =>
+      [...names].map(([id, name]) => ({ id, name, version: 1 })),
+    ),
+    listHiddenCodexIdsWithEvidence: vi.fn<
+      CoreChronicleReadContext["chronicle"]["listHiddenCodexIdsWithEvidence"]
+    >(async (_p, ids) => ({
+      hidden: new Set(),
+      evidence: {
+        rows: ids.map((id) => ({ id, version: 2 })),
+        texts: new Map(ids.map((id) => [id, { released: false }])),
+        phases: [],
+      },
+    })),
     getReadingOrder: vi.fn((ns: readonly CoreTreeNode[]) => {
       log.push("getReadingOrder");
       return (
@@ -166,6 +185,328 @@ function makeCtx(world: World = {}) {
     nodes,
   };
 }
+
+describe("Chronicle Codex exposure", () => {
+  const participants: ParticipantRow[] = [
+    { eventId: "event", codexEntryId: "withName", role: "witness" },
+    { eventId: "event", codexEntryId: "idOnly", role: null },
+    { eventId: "event", codexEntryId: "hiddenPerson", role: null },
+  ];
+  const world: World = {
+    names: {
+      primary: "Same name",
+      place: "Place",
+      withName: "Witness",
+      omitted: "Same name",
+      hiddenPerson: "Hidden",
+      hiddenPlace: "Hidden place",
+      unused: "Unused",
+    },
+    events: [
+      event("event", {
+        primaryCodexId: "primary",
+        locationCodexId: "place",
+        startTime: 1,
+      }),
+      event("no-primary", { locationCodexId: "hiddenPlace" }),
+      event("hidden-primary", { primaryCodexId: "hiddenPerson" }),
+      event("omitted", {
+        primaryCodexId: "omitted",
+        title: "long ".repeat(400),
+      }),
+    ],
+    participants,
+    resultTokenCap: 850,
+  };
+
+  it.each([
+    ["list_events", {}],
+    ["get_event_detail", { eventId: "event" }],
+    ["get_character_timeline", { codexId: "primary" }],
+    ["get_character_timeline", { codexId: "idOnly" }],
+  ] as const)(
+    "%s %j: output references and only those references are recorded",
+    async (name, params) => {
+      const c = makeCtx(world);
+      const decide = vi.fn(
+        (ids: readonly string[]) =>
+          new Set(ids.filter((id) => id.startsWith("hidden"))),
+      );
+      c.chronicle.listHiddenCodexIds.mockImplementation(async (_p, ids) =>
+        decide(ids),
+      );
+      c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+        async (_p, ids) => {
+          const hidden = decide(ids);
+          return {
+            hidden,
+            evidence: {
+              rows: ids.map((id) => ({ id, version: 2 })),
+              texts: new Map(
+                ids
+                  .filter((id) => !hidden.has(id))
+                  .map((id) => [
+                    id,
+                    id === "primary"
+                      ? { released: true, appliedPhaseIds: ["phase"] }
+                      : { released: false },
+                  ]),
+              ),
+              phases: [{ id: "phase", version: 7 }],
+            },
+          };
+        },
+      );
+      const plain = await c.executors[name](params);
+      expect(c.chronicle.getCodexNames).toHaveBeenCalledTimes(1);
+      expect(c.chronicle.getCodexNameRows).not.toHaveBeenCalled();
+      expect(c.chronicle.listHiddenCodexIdsWithEvidence).not.toHaveBeenCalled();
+      expect(decide).toHaveBeenCalledTimes(1);
+      const { exposure, ...recorded } = await c.executors[name](
+        params,
+        undefined,
+        true,
+      );
+      expect(recorded).toEqual(plain);
+      expect(JSON.stringify(recorded)).toBe(JSON.stringify(plain));
+      expect(c.chronicle.getCodexNames).toHaveBeenCalledTimes(1);
+      expect(c.chronicle.getCodexNameRows).toHaveBeenCalledTimes(1);
+      expect(c.chronicle.listHiddenCodexIds).toHaveBeenCalledTimes(1);
+      expect(c.chronicle.listHiddenCodexIdsWithEvidence).toHaveBeenCalledTimes(
+        1,
+      );
+      expect(decide).toHaveBeenCalledTimes(2);
+      expect(decide.mock.calls[0]).toEqual(decide.mock.calls[1]);
+
+      const ids = new Set<string>();
+      if (name === "list_events") {
+        const { events } = recorded.content as {
+          events: { id: string; primaryCharacter: string | null }[];
+        };
+        expect(events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: "event",
+              primaryCharacter: "Same name",
+            }),
+            expect.objectContaining({
+              id: "no-primary",
+              primaryCharacter: null,
+            }),
+            expect.objectContaining({
+              id: "hidden-primary",
+              primaryCharacter: null,
+            }),
+          ]),
+        );
+        expect(events.map(({ id }) => id)).not.toContain("omitted");
+        for (const output of events) {
+          if (output.primaryCharacter !== null)
+            ids.add(
+              world.events!.find(({ id }) => id === output.id)!.primaryCodexId!,
+            );
+        }
+      } else if (name === "get_event_detail") {
+        const content = recorded.content as {
+          id: string;
+          primaryCharacter: string | null;
+          location: string | null;
+          participants: { codexId: string; name: string | null }[];
+        };
+        expect(content).toMatchObject({
+          primaryCharacter: "Same name",
+          location: "Place",
+          participants: [
+            { codexId: "withName", name: "Witness" },
+            { codexId: "idOnly", name: null },
+          ],
+        });
+        const row = world.events!.find(({ id }) => id === content.id)!;
+        if (content.primaryCharacter !== null) ids.add(row.primaryCodexId!);
+        if (content.location !== null) ids.add(row.locationCodexId!);
+        for (const participant of content.participants)
+          ids.add(participant.codexId);
+      } else {
+        expect(recorded.content).toMatchObject({
+          character: world.names![params.codexId] ?? params.codexId,
+        });
+        ids.add(params.codexId);
+      }
+      expect(new Set(exposure?.map(({ entryId }) => entryId))).toEqual(ids);
+      for (const item of exposure ?? []) {
+        expect(item).toEqual({
+          entryId: item.entryId,
+          entryVersion: item.entryId === "idOnly" ? 2 : 1,
+          released: item.entryId === "primary",
+          appliedPhases:
+            item.entryId === "primary"
+              ? [{ phaseId: "phase", phaseVersion: 7 }]
+              : [],
+        });
+      }
+    },
+  );
+
+  it("keeps the version from before visibility, so a concurrent rename is stripped on resume", async () => {
+    const c = makeCtx(world);
+    const cached = { id: "primary", name: "Old", version: 1 };
+    c.chronicle.getCodexNameRows.mockResolvedValue([cached]);
+    const decide =
+      c.chronicle.listHiddenCodexIdsWithEvidence.getMockImplementation()!;
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (p, ids) => {
+        cached.name = "New";
+        cached.version = 2;
+        return decide(p, ids);
+      },
+    );
+    const result = await c.executors.get_character_timeline(
+      { codexId: "primary" },
+      undefined,
+      true,
+    );
+    expect(result.content).toMatchObject({ character: "Old" });
+    expect(result.exposure).toMatchObject([
+      { entryId: "primary", entryVersion: 1 },
+    ]);
+    expect(
+      judgeResume(
+        {
+          anchorSceneId: "s3",
+          complete: true,
+          items: result.exposure!.map((item) => ({
+            ...item,
+            source: "tool",
+            toolCallId: "timeline",
+          })),
+        },
+        {
+          entries: [
+            {
+              id: "primary",
+              version: 2,
+              contextMode: "always",
+              summary: null,
+              content: "",
+            },
+          ],
+          phases: [],
+          sceneTimeIndex: {
+            ...buildSceneTimeIndex([]),
+            readingOrder: new Map([["s3", 0]]),
+            liveSceneCount: 1,
+          },
+          resolutionMode: { kind: "resolved", mode: "reading" },
+        },
+      ),
+    ).toEqual({ kind: "strip", toolCallIds: ["timeline"] });
+  });
+
+  it("records an empty exposure for a hidden or missing subject and omits a hidden location", async () => {
+    const c = makeCtx(world);
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockImplementation(
+      async (_p, ids) => ({
+        hidden: new Set(ids),
+        evidence: { rows: [], texts: new Map(), phases: [] },
+      }),
+    );
+    for (const codexId of ["hiddenPerson", "missing"]) {
+      expect(
+        await c.executors.get_character_timeline({ codexId }, undefined, true),
+      ).toMatchObject({
+        content: null,
+        summary: "Character not found",
+        exposure: [],
+      });
+    }
+    expect(
+      await c.executors.get_event_detail(
+        { eventId: "no-primary" },
+        undefined,
+        true,
+      ),
+    ).toMatchObject({
+      content: { primaryCharacter: null, location: null },
+      exposure: [],
+    });
+  });
+
+  it.each(["version", "phaseVersion", "phaseLimit", "noEvidence"] as const)(
+    "keeps the result but omits incomplete exposure: %s",
+    async (missing) => {
+      const c = makeCtx(world);
+      if (missing === "version")
+        c.chronicle.getCodexNameRows.mockResolvedValue([
+          { id: "primary", name: "Same name", version: NaN },
+        ]);
+      const phases = Array.from(
+        { length: missing === "phaseLimit" ? MAX_APPLIED_PHASES + 1 : 1 },
+        (_, i) => ({ id: `phase-${i}`, version: 1 }),
+      );
+      c.chronicle.listHiddenCodexIdsWithEvidence.mockResolvedValue({
+        hidden: new Set(),
+        evidence:
+          missing === "noEvidence"
+            ? undefined
+            : {
+                rows: [{ id: "primary", version: 2 }],
+                texts: new Map([
+                  [
+                    "primary",
+                    {
+                      released: true,
+                      appliedPhaseIds: phases.map(({ id }) => id),
+                    },
+                  ],
+                ]),
+                phases: missing === "phaseVersion" ? [] : phases,
+              },
+      });
+      const result = await c.executors.get_character_timeline(
+        { codexId: "primary" },
+        undefined,
+        true,
+      );
+      expect(result.content).toMatchObject({ character: "Same name" });
+      expect(result).not.toHaveProperty("exposure");
+    },
+  );
+
+  it("does not turn too many exposed participants into a complete record", async () => {
+    const c = makeCtx({
+      events: [event("event")],
+      participants: Array.from({ length: MAX_EXPOSURE_ITEMS + 1 }, (_, i) => ({
+        eventId: "event",
+        codexEntryId: `entry-${i}`,
+        role: null,
+      })),
+    });
+    const result = await c.executors.get_event_detail(
+      { eventId: "event" },
+      undefined,
+      true,
+    );
+    expect(result).not.toHaveProperty("exposure");
+  });
+
+  it("does not turn a visibility error or missing project into a successful exposure", async () => {
+    const c = makeCtx(world);
+    const error = new Error("visibility unavailable");
+    c.chronicle.listHiddenCodexIdsWithEvidence.mockRejectedValue(error);
+    await expect(
+      c.executors.get_character_timeline(
+        { codexId: "primary" },
+        undefined,
+        true,
+      ),
+    ).rejects.toBe(error);
+    const noProject = makeCtx({ projectId: "" });
+    await expect(
+      noProject.executors.list_events({}, undefined, true),
+    ).rejects.toBeInstanceOf(CoreProjectRequiredError);
+    expect(noProject.chronicle.getCodexNameRows).not.toHaveBeenCalled();
+  });
+});
 
 describe("budgeted chronicle lists", () => {
   const largeTitle = '「昔の出来事」"🦉'.repeat(100);

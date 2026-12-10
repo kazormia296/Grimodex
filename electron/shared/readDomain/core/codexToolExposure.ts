@@ -48,7 +48,7 @@ function isVersion(version: number | undefined): version is number {
   return version !== undefined && Number.isSafeInteger(version) && version >= 0;
 }
 
-function createCodexToolExposure() {
+export function createCodexToolExposure() {
   const versions = new Map<string, number | undefined>();
   const items = new Map<string, CheckpointExposureItem>();
   let incomplete = false;
@@ -59,8 +59,11 @@ function createCodexToolExposure() {
       }
     },
     visible(
-      texts: ReadonlyMap<string, CodexTextForAi>,
-      phases: readonly CodexEntryPhase[],
+      texts: ReadonlyMap<
+        string,
+        Pick<CodexTextForAi, "released" | "appliedPhaseIds">
+      >,
+      phases: readonly Pick<CodexEntryPhase, "id" | "version">[],
     ) {
       const phaseVersions = new Map(
         phases.map(({ id, version }) => [id, version]),

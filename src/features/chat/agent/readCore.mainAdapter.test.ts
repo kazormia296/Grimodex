@@ -141,6 +141,11 @@ import { CODEX_ENTRY_SEED } from "./__fixtures__/codexEntrySeed";
 import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
 import { listCodexMatchTargets } from "@/features/codex/api";
 import {
+  getSharedCodexNameRows,
+  getSharedCodexNames,
+  invalidateChronicleToolCache,
+} from "./chronicleToolCache";
+import {
   LEGACY_READ_CANNED_CODEX_HITS,
   LEGACY_READ_CANNED_EVENT_HITS,
 } from "./__fixtures__/legacyReadSeed";
@@ -886,9 +891,10 @@ describe("共有 core の年表 4 本（main の DB adapter と turn の入力�
     });
   }
 
-  it("Codex 名の Map：main の 2 列の select が、renderer の listCodexMatchTargets 由来の Map（chronicleToolCache の codexNamesLoader と同じ作り方）と、同じ key・値・順になる（hidden の entry も含む）", async () => {
+  it("名前・版の投影は両側で一致し、名前 Map の key・値・順は従来どおり（hidden も含む）", async () => {
     setLegacyReadWorkspaceIdentity();
     await seedLegacyReadFixture();
+    invalidateChronicleToolCache();
     const projectIds = new Set(
       CHRONICLE_READ_TOOL_NAMES.flatMap((tool) =>
         goldenOf(tool).map((c) => c.world.projectId),
@@ -904,8 +910,17 @@ describe("共有 core の年表 4 本（main の DB adapter と turn の入力�
         ),
       );
       const main = await readCodexNames(mainDb, projectId);
-      expect([...main.entries()], projectId).toEqual([...legacy.entries()]);
-      named += main.size;
+      const rendererNames = await getSharedCodexNames(projectId);
+      expect([...rendererNames.entries()], projectId).toEqual([
+        ...legacy.entries(),
+      ]);
+      expect([...main.names.entries()], projectId).toEqual([
+        ...legacy.entries(),
+      ]);
+      expect(await getSharedCodexNameRows(projectId), projectId).toEqual(
+        main.rows,
+      );
+      named += main.names.size;
     }
     expect(named).toBeGreaterThan(0);
   });
@@ -1409,11 +1424,21 @@ describe("Codex の hidden 判定（main の DB adapter と turn の入力の上
         getUiLanguage: () => "ja",
       }).ctx;
 
-      const legacy =
-        await LEGACY_CHRONICLE_READ_CONTEXT.chronicle.listHiddenCodexIds(
-          "p-main",
-          ids,
-        );
+      const renderer = LEGACY_CHRONICLE_READ_CONTEXT.chronicle;
+      const rendererReadTables = () =>
+        legacyReadInvokeBridge
+          .calls("db_execute")
+          .map(({ args }) => /from "([a-z_]+)"/u.exec(String(args?.sql))?.[1]);
+      legacyReadInvokeBridge.reset();
+      const legacy = await renderer.listHiddenCodexIds("p-main", ids);
+      const legacyTables = rendererReadTables();
+      legacyReadInvokeBridge.reset();
+      const rendererRecorded = await renderer.listHiddenCodexIdsWithEvidence(
+        "p-main",
+        ids,
+      );
+      expect(rendererReadTables()).toEqual(legacyTables);
+      expect(legacyTables).toEqual(["codex_entries", "codex_entry_phases"]);
       const main = await read.chronicle.listHiddenCodexIds("p-main", ids);
       expect([...main].sort()).toEqual([...legacy].sort());
       // N1: c-aria の hidden Phase は base の可視性を変えない。
@@ -1423,7 +1448,25 @@ describe("Codex の hidden 判定（main の DB adapter と turn の入力の上
 
       sent.length = 0;
       await read.chronicle.listHiddenCodexIds("p-main", ids);
-      await read.chronicle.listHiddenCodexIds("p-main", ids);
+      const mainRecorded = await read.chronicle.listHiddenCodexIdsWithEvidence(
+        "p-main",
+        ids,
+      );
+      expect(mainRecorded.hidden).toEqual(main);
+      expect(rendererRecorded.hidden).toEqual(legacy);
+      const phaseEvidence = (result: typeof mainRecorded) => {
+        const released = result.evidence?.texts.get("c-released");
+        expect(released).toMatchObject({ released: true });
+        expect(released?.appliedPhaseIds?.length).toBeGreaterThan(0);
+        return released?.appliedPhaseIds?.map((id) => {
+          const phase = result.evidence?.phases.find((p) => p.id === id);
+          expect(phase?.version).toEqual(expect.any(Number));
+          return { id, version: phase?.version };
+        });
+      };
+      expect(phaseEvidence(mainRecorded)).toEqual(
+        phaseEvidence(rendererRecorded),
+      );
       expect(
         sent.filter((statement) =>
           /from\s+"codex_entries"/iu.test(statement.sql),
@@ -1434,7 +1477,25 @@ describe("Codex の hidden 判定（main の DB adapter と turn の入力の上
           /from\s+"codex_entry_phases"/iu.test(statement.sql),
         ),
       ).toHaveLength(2);
+      await expect(
+        read.chronicle.listHiddenCodexIdsWithEvidence("p-other", ["x-c-aria"]),
+      ).rejects.toThrow(/different project/u);
+
+      legacyReadInvokeBridge.setOnCall(({ args }) => {
+        if (/from "codex_entry_phases"/u.test(String(args?.sql))) {
+          usePhaseStore.setState(({ projectEpoch }) => ({
+            projectEpoch: projectEpoch + 1,
+          }));
+        }
+      });
+      const switched = await renderer.listHiddenCodexIdsWithEvidence(
+        "p-main",
+        ids,
+      );
+      expect(switched.hidden).toEqual(new Set(ids));
+      expect(switched.evidence).toBeUndefined();
     } finally {
+      legacyReadInvokeBridge.setOnCall(null);
       await invoke("db_execute", {
         sql: "DELETE FROM codex_entry_phases WHERE id = ?",
         params: [phaseId],

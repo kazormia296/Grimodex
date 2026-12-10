@@ -1,4 +1,5 @@
-import { listCodexMatchTargets } from "@/features/codex/api";
+import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
+import { db } from "@/db/client";
 import { computeGlobalSceneOrder } from "@/features/codex/phaseResolver";
 import {
   listEvents,
@@ -23,12 +24,8 @@ const eventsLoader = new SharedLoader<EventRow[]>((projectId) =>
 const sceneEventsLoader = new SharedLoader<SceneEventRow[]>((projectId) =>
   listSceneEventsForProject(projectId),
 );
-const codexNamesLoader = new SharedLoader<Map<string, string>>(
-  async (projectId) => {
-    // id→name の Map しか作らないので match projection (5 列) で十分。
-    const entries = await listCodexMatchTargets(projectId);
-    return new Map(entries.map((e) => [e.id, e.name] as const));
-  },
+const codexNamesLoader = new SharedLoader((projectId) =>
+  readCodexNames(db, projectId),
 );
 
 // readingOrder は nodes 配列の参照で key する（treeStore は immutable update
@@ -51,10 +48,12 @@ export function getSharedSceneEvents(
 }
 
 /** codex entryId → name の Map。ターン内共有。 */
-export function getSharedCodexNames(
-  projectId: string,
-): Promise<Map<string, string>> {
-  return codexNamesLoader.get(projectId);
+export async function getSharedCodexNames(projectId: string) {
+  return (await codexNamesLoader.get(projectId)).names;
+}
+
+export async function getSharedCodexNameRows(projectId: string) {
+  return (await codexNamesLoader.get(projectId)).rows;
 }
 
 /** 読む順 index（computeGlobalSceneOrder）。同一 nodes 参照の間は再計算しない。 */
