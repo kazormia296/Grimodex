@@ -25,8 +25,8 @@ import {
  * `vi.mock`（`@/features/chronicle/api`・`treeStore`・`phaseResolver`・
  * `./chronicleToolCache`）が今までどおり効く。
  *
- * この module は `@/db/client` を import しない（年表の tool は DB を直接読まない。`chronicle/api` が
- * 自分の `db` で共有の reader を呼ぶ）。UI 言語は `i18next.language === "en"` の完全一致だけが en
+ * この module は `@/db/client` を import しない（DB は、`chronicle/api` と `chronicleToolCache.ts` が自分の `db`
+ * で共有の reader を呼んで読む）。UI 言語は `i18next.language === "en"` の完全一致だけが en
  * （`"en-US"` は ja）。Main の出所は未決（Q4）で、ここでは置かない。
  */
 export function createLegacyChronicleReadContext(
