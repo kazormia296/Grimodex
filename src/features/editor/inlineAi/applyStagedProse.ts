@@ -38,6 +38,7 @@ import {
   writeInlineAiAcceptance,
 } from "./stagedProsePreview";
 import { dispatchAsOneUndoStep } from "./dispatchAsOneUndoStep";
+import { proseRevertWatch } from "./proseRevertWatch";
 
 export interface StagedProseApply {
   snapshot: SaveSnapshot;
@@ -313,6 +314,14 @@ export async function applyStagedProse(
         // An IPC rejection can arrive after the durable transaction committed.
       }
       if (projected) {
+        if (currentDocument()) {
+          proseRevertWatch.arm({
+            sceneId,
+            stagingId: proposal.stagingId,
+            preContentJson: JSON.stringify(preview.baseDoc.toJSON()),
+            editor,
+          });
+        }
         next(scopeIsCurrent);
         return "applied";
       }

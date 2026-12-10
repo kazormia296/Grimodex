@@ -28,12 +28,23 @@ export interface PendingProseProposal {
 
 interface ProseStagingState {
   pending: PendingProseProposal | null;
+  resurfaceNonce: number;
+  resurfaceSceneId: string | null;
+  requestResurface: (sceneId: string) => void;
   enqueue: (proposal: PendingProseProposal) => void;
   clear: () => void;
 }
 
 export const useProseStagingStore = create<ProseStagingState>((set) => ({
   pending: null,
+  resurfaceNonce: 0,
+  resurfaceSceneId: null,
+  requestResurface(sceneId) {
+    set((s) => ({
+      resurfaceSceneId: sceneId,
+      resurfaceNonce: s.resurfaceNonce + 1,
+    }));
+  },
   enqueue(proposal) {
     set({ pending: proposal });
   },
