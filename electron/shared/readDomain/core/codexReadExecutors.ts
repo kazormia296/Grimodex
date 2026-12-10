@@ -36,7 +36,7 @@ export function createCodexReadExecutors(
   ctx: CoreCodexReadContext,
 ): Readonly<Record<CodexReadToolName, CoreReadExecutor>> {
   return Object.freeze({
-    search_codex: (params) => searchCodex(ctx, params),
+    search_codex: codexExposureExecutor(ctx, searchCodex),
     list_codex_by_type: codexExposureExecutor(ctx, listCodexByType),
     list_codex_tags: (params) => listCodexTags(ctx, params),
     search_codex_by_tags: codexExposureExecutor(ctx, searchCodexByTags),
