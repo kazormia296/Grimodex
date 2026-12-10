@@ -14,12 +14,14 @@ import type { DocumentKey } from "@/features/editor/document/documentKey";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useTreeStore } from "@/features/tree/treeStore";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
-import type { DetachedSource } from "@/hooks/detachedDrafts";
+import { holdDetachedDraft, type DetachedSource } from "@/hooks/detachedDrafts";
+import i18n from "@/lib/i18n";
 import { getCodexEntry, type CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
 import { PhaseVersionConflictError } from "../phaseOcc";
 import {
+  getPhase,
   listPhasesByEntry,
   updatePhase,
   type CodexEntryPhase,
@@ -49,6 +51,7 @@ vi.mock("../tagApi", async (importOriginal) => ({
 }));
 vi.mock("../phaseApi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../phaseApi")>()),
+  getPhase: vi.fn(),
   listPhasesByEntry: vi.fn(),
   listDetailOverridesByPhaseIds: vi.fn(async () => []),
   updatePhase: vi.fn(),
@@ -104,6 +107,28 @@ const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
 const change = (field: HTMLElement, value: string) =>
   fireEvent.change(field, { target: { value } });
 const summary = () => screen.getByTestId("codex-detail-summary");
+const phaseSummary = () =>
+  screen.getByRole("textbox", { name: i18n.t("codex.detail.summaryLabel") });
+const setPhaseSummary = (raw: string) => {
+  const { editor } = phaseSummary() as HTMLElement & { editor: Editor };
+  act(() => editor.commands.setContent(JSON.parse(raw)));
+};
+const marked = (model: string, text = "元") =>
+  JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text,
+            marks: [{ type: "authorship", attrs: { source: "ai", model } }],
+          },
+        ],
+      },
+    ],
+  });
 const clickReload = () =>
   act(async () => {
     fireEvent.click(screen.getByTestId("external-edit-reload"));
@@ -157,6 +182,7 @@ beforeEach(() => {
   persistedPhase = { ...initialPhase };
   readEntry.mockReset().mockImplementation(async () => persisted);
   readPhases.mockReset().mockImplementation(async () => [persistedPhase]);
+  vi.mocked(getPhase).mockReset();
   vi.mocked(updatePhase)
     .mockReset()
     .mockRejectedValue(new Error("Unexpected phase write"));
@@ -371,16 +397,15 @@ describe("段階の詳細欄の読み直し", () => {
         .mockReturnValueOnce(first)
         .mockRejectedValue(new PhaseVersionConflictError(initialPhase.id));
       const view = render(detail());
-      const field = screen.getByDisplayValue(initialPhase.summaryOverride!);
-      change(field, "一打");
+      setPhaseSummary(marked("old", "一打"));
       await advance(1000);
       expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
         initialPhase.id,
-        { summaryOverride: "一打" },
+        { summaryOverride: expect.stringContaining('"model":"old"') },
         { baseVersion: 1 },
       );
-      change(field, "二打");
-      const raw = doc("一打");
+      setPhaseSummary(marked("old", "二打"));
+      const raw = marked("old", "一打");
       await act(async () => {
         finishFirst(
           attachWrittenVersion(
@@ -397,19 +422,18 @@ describe("段階の詳細欄の読み直し", () => {
 
       await act(async () => view.unmount());
       expect(heldDrafts.map((source) => source.read())).toContainEqual({
-        value: "二打",
+        value: { document: expect.stringContaining('"text":"二打"') },
         base: known ? raw : undefined,
       });
     },
   );
 
-  it("保持を選んでも土台と同じ平文に戻した段階概要は送らない", async () => {
-    const row = { ...initialPhase, summaryOverride: doc("元") };
+  it("保持を選んでも土台と同じ文書に戻した段階概要は送らない", async () => {
+    const row = { ...initialPhase, summaryOverride: marked("old") };
     usePhaseStore.setState({ phasesByEntry: { [initial.id]: [row] } });
     render(detail());
-    const field = screen.getByDisplayValue("元");
-    change(field, "別");
-    change(field, "元");
+    setPhaseSummary(doc("別"));
+    setPhaseSummary(row.summaryOverride);
     persistedPhase = { ...row, summaryOverride: doc("外"), version: 2 };
     vi.mocked(updatePhase).mockRejectedValueOnce(
       new PhaseVersionConflictError(row.id),
@@ -422,21 +446,74 @@ describe("段階の詳細欄の読み直し", () => {
     });
     await advance(1000);
     expect(updatePhase).toHaveBeenCalledOnce();
-    expect(field).toHaveValue("外");
+    expect(phaseSummary()).toHaveTextContent("外");
+  });
+
+  it("保持では平文が同じでも手元で変えた出典を送る", async () => {
+    const row = { ...initialPhase, summaryOverride: marked("old") };
+    usePhaseStore.setState({ phasesByEntry: { [initial.id]: [row] } });
+    render(detail());
+    setPhaseSummary(doc("元"));
+    persistedPhase = { ...row, summaryOverride: marked("outside"), version: 2 };
+    vi.mocked(updatePhase)
+      .mockRejectedValueOnce(new PhaseVersionConflictError(row.id))
+      .mockImplementationOnce(async (_id, patch) => ({
+        ...persistedPhase,
+        ...patch,
+        version: 3,
+      }));
+    await advance(1000);
+    expect(screen.getByTestId(conflictTestId)).toBeVisible();
+    await act(async () =>
+      fireEvent.click(screen.getByTestId("external-edit-keep")),
+    );
+    await advance(2000);
+    expect(updatePhase).toHaveBeenNthCalledWith(
+      2,
+      row.id,
+      { summaryOverride: doc("元") },
+      { baseVersion: 2 },
+    );
+  });
+
+  it("取り戻した JSON 形の平文は保存先が文書でも平文欄からそのまま送る", async () => {
+    const value = doc("下書き");
+    const raw = marked("old");
+    persistedPhase = { ...initialPhase, summaryOverride: raw, version: 2 };
+    usePhaseStore.setState({
+      phasesByEntry: { [initial.id]: [persistedPhase] },
+    });
+    vi.mocked(getPhase).mockResolvedValue(persistedPhase);
+    vi.mocked(updatePhase).mockImplementationOnce(async () => ({
+      ...persistedPhase,
+      version: 3,
+    }));
+    holdDetachedDraft(`codex-phase:${initial.id}:${initialPhase.id}:summary`, {
+      status: () => "unsaved",
+      cancel: vi.fn(),
+      flush: async () => {},
+      read: () => ({ value, base: raw }),
+    });
+    render(detail());
+    await advance(1000);
+    expect(screen.getByDisplayValue(value)).toBeVisible();
+    expect(updatePhase).toHaveBeenCalledExactlyOnceWith(
+      initialPhase.id,
+      { summaryOverride: value },
+      { baseVersion: 2 },
+    );
   });
 
   it("入力なしなら読み直した値を表示し、読み直し中の入力は帯で再読み込みを選ぶまで残す", async () => {
     render(detail());
-    expect(
-      screen.getByDisplayValue(initialPhase.summaryOverride!),
-    ).toBeVisible();
+    expect(phaseSummary()).toHaveTextContent(initialPhase.summaryOverride!);
     persistedPhase = {
       ...persistedPhase,
       summaryOverride: "外の段階要約",
       version: 2,
     };
     await bump(phaseKey);
-    expect(screen.getByDisplayValue("外の段階要約")).toBeVisible();
+    expect(phaseSummary()).toHaveTextContent("外の段階要約");
     expect(screen.queryByTestId(conflictTestId)).toBeNull();
 
     persistedPhase = {
@@ -447,23 +524,23 @@ describe("段階の詳細欄の読み直し", () => {
     const { started, release } = holdNextPhaseRead();
     await bump(phaseKey);
     expect(started).toHaveBeenCalledOnce();
-    change(screen.getByDisplayValue("外の段階要約"), "手元の段階要約");
+    setPhaseSummary(doc("手元の段階要約"));
     await release();
 
-    expect(screen.getByDisplayValue("手元の段階要約")).toBeVisible();
+    expect(phaseSummary()).toHaveTextContent("手元の段階要約");
     expect(screen.getByTestId(conflictTestId)).toBeVisible();
     await advance(3000);
     expect(updatePhase).not.toHaveBeenCalled();
 
     await clickReload();
-    expect(screen.getByDisplayValue("次の外の段階要約")).toBeVisible();
+    expect(phaseSummary()).toHaveTextContent("次の外の段階要約");
     expect(screen.queryByTestId(conflictTestId)).toBeNull();
     expect(isDirty(phaseKey)).toBe(false);
   });
 
   it("段階の要約の変換中は自動読み直しで値を差し替えず帯を出す", async () => {
     render(detail());
-    const field = screen.getByDisplayValue(initialPhase.summaryOverride!);
+    const field = phaseSummary();
     const { started, release } = holdNextPhaseRead();
     persistedPhase = {
       ...persistedPhase,
@@ -476,19 +553,19 @@ describe("段階の詳細欄の読み直し", () => {
     fireEvent.compositionStart(field);
     await release();
 
-    expect(field).toHaveValue(initialPhase.summaryOverride);
+    expect(field).toHaveTextContent(initialPhase.summaryOverride!);
     expect(screen.getByTestId(conflictTestId)).toBeVisible();
     expect(updatePhase).not.toHaveBeenCalled();
     fireEvent.compositionEnd(field);
 
     await clickReload();
-    expect(screen.getByDisplayValue("外の段階要約")).toBeVisible();
+    expect(phaseSummary()).toHaveTextContent("外の段階要約");
     expect(screen.queryByTestId(conflictTestId)).toBeNull();
   });
 
   it("変換中で帯に回った後の下書きは、閉じても書かず、開き直した欄に戻る", async () => {
     const view = render(detail());
-    const field = screen.getByDisplayValue(initialPhase.summaryOverride!);
+    const field = phaseSummary();
     const { release } = holdNextPhaseRead();
     persistedPhase = {
       ...persistedPhase,
@@ -499,7 +576,7 @@ describe("段階の詳細欄の読み直し", () => {
     fireEvent.compositionStart(field);
     await release();
     fireEvent.compositionEnd(field);
-    change(field, "元の段階要約の追記");
+    setPhaseSummary(doc("元の段階要約の追記"));
     await advance(3000);
     expect(updatePhase).not.toHaveBeenCalled();
 
@@ -509,7 +586,7 @@ describe("段階の詳細欄の読み直し", () => {
 
     render(detail());
     await advance(3000);
-    expect(screen.getByDisplayValue("元の段階要約の追記")).toBeVisible();
+    expect(phaseSummary()).toHaveTextContent("元の段階要約の追記");
     expect(updatePhase).not.toHaveBeenCalled();
   });
 
@@ -534,10 +611,7 @@ describe("段階の詳細欄の読み直し", () => {
     });
     await release();
 
-    change(
-      screen.getByDisplayValue(initialPhase.summaryOverride!),
-      "元の段階要約の追記",
-    );
+    setPhaseSummary(doc("元の段階要約の追記"));
     await advance(3000);
     expect(
       vi.mocked(updatePhase).mock.calls.map((call) => call[2]?.baseVersion),
@@ -583,13 +657,10 @@ describe("段階の詳細欄の読み直し", () => {
         useTreeStore.setState({ activeSceneId: "scene-2" });
       });
       await release();
-      change(
-        screen.getByDisplayValue(initialPhase.summaryOverride!),
-        "移った後に打った文",
-      );
+      setPhaseSummary(doc("移った後に打った文"));
       await advance(3000);
 
-      expect(screen.getByDisplayValue("移った後に打った文")).toBeVisible();
+      expect(phaseSummary()).toHaveTextContent("移った後に打った文");
       expect(screen.getByTestId(conflictTestId)).toBeVisible();
       expect(persistedPhase.summaryOverride).toBe("外の段階要約");
 
@@ -597,7 +668,7 @@ describe("段階の詳細欄の読み直し", () => {
         fireEvent.click(screen.getByTestId("external-edit-keep"));
       });
       await advance(3000);
-      expect(persistedPhase.summaryOverride).toBe("移った後に打った文");
+      expect(persistedPhase.summaryOverride).toBe(doc("移った後に打った文"));
       expect(screen.queryByTestId(conflictTestId)).toBeNull();
       usePhaseStore.setState({ sceneTimeIndex: index });
     });
@@ -612,10 +683,7 @@ describe("段階の詳細欄の読み直し", () => {
       });
       render(detail());
       externalWrite();
-      change(
-        screen.getByDisplayValue(initialPhase.summaryOverride!),
-        "拒まれた文",
-      );
+      setPhaseSummary(doc("拒まれた文"));
       await advance(3000);
       expect(screen.getByTestId(conflictTestId)).toBeVisible();
 
@@ -628,7 +696,7 @@ describe("段階の詳細欄の読み直し", () => {
       });
       await advance(3000);
 
-      expect(screen.getByDisplayValue("拒まれた文")).toBeVisible();
+      expect(phaseSummary()).toHaveTextContent("拒まれた文");
       expect(screen.getByTestId(conflictTestId)).toBeVisible();
       expect(persistedPhase.summaryOverride).toBe("外の段階要約");
 
@@ -638,7 +706,7 @@ describe("段階の詳細欄の読み直し", () => {
       await vi.waitFor(
         async () => {
           await advance(250);
-          expect(persistedPhase.summaryOverride).toBe("拒まれた文");
+          expect(persistedPhase.summaryOverride).toBe(doc("拒まれた文"));
         },
         { timeout: 10000 },
       );
@@ -649,18 +717,15 @@ describe("段階の詳細欄の読み直し", () => {
     it("知らせの無い外の書込みの後の打鍵も帯を出し、再読み込みで外の値になる", async () => {
       render(detail());
       externalWrite();
-      change(
-        screen.getByDisplayValue(initialPhase.summaryOverride!),
-        "打った文",
-      );
+      setPhaseSummary(doc("打った文"));
       await advance(3000);
 
-      expect(screen.getByDisplayValue("打った文")).toBeVisible();
+      expect(phaseSummary()).toHaveTextContent("打った文");
       expect(screen.getByTestId(conflictTestId)).toBeVisible();
 
       await clickReload();
       await advance(3000);
-      expect(screen.getByDisplayValue("外の段階要約")).toBeVisible();
+      expect(phaseSummary()).toHaveTextContent("外の段階要約");
       expect(screen.queryByTestId(conflictTestId)).toBeNull();
       expect(persistedPhase.summaryOverride).toBe("外の段階要約");
     });
@@ -684,13 +749,10 @@ describe("段階の詳細欄の読み直し", () => {
     });
     const { release } = holdNextPhaseRead();
     await clickReload();
-    change(
-      screen.getByDisplayValue(initialPhase.summaryOverride!),
-      "読む間に打った文",
-    );
+    setPhaseSummary(doc("読む間に打った文"));
     await release();
 
-    expect(screen.getByDisplayValue("読む間に打った文")).toBeVisible();
+    expect(phaseSummary()).toHaveTextContent("読む間に打った文");
     expect(screen.getByTestId(conflictTestId)).toBeVisible();
   });
 });

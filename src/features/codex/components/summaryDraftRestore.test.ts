@@ -168,6 +168,39 @@ it.each([
   },
 );
 
+it("文書の下書きを二重に包まず、同じ出典の保存済み文書と照合する", async () => {
+  const value = marked("draft");
+  live({ summaryOverride: ` ${value}\n` });
+  await expect(
+    assertPhaseStillBased(
+      "summary",
+      phaseId,
+      { ...draft("旧", value), summaryDocument: true },
+      view,
+    ),
+  ).resolves.toBeUndefined();
+});
+
+it.each([
+  [marked("old"), marked("draft"), marked("new")],
+  [undefined, marked("draft"), marked("draft")],
+  ["短文", ambiguous, "短文"],
+  [null, summaryDocFromPlain(""), null],
+])(
+  "出典・不明な土台・解釈不能な下書きを照合する (%j)",
+  async (base, value, stored) => {
+    live({ summaryOverride: stored });
+    const result = assertPhaseStillBased(
+      "summary",
+      phaseId,
+      { ...draft(base, value), summaryDocument: true },
+      view,
+    );
+    if (stored === null) await expect(result).resolves.toBeUndefined();
+    else await expect(result).rejects.toThrow("phase changed since the draft");
+  },
+);
+
 it("段階の行が無ければ継承が土台でも競合する", async () => {
   live(undefined);
   await expect(

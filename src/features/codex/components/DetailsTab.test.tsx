@@ -7,7 +7,9 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import type { Editor } from "@tiptap/core";
 import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import i18n from "@/lib/i18n";
 import type { CodexEntry } from "../api";
 import type { CodexEntryPhase } from "../phaseApi";
 import { buildSceneTimeIndex } from "../context/sceneTimeIndex";
@@ -184,6 +186,13 @@ const entry: CodexEntry = {
   updatedAt: "2026-01-01T00:00:00.000Z",
 };
 
+const phaseSummary = () =>
+  screen.getByRole("textbox", { name: i18n.t("codex.detail.summaryLabel") });
+const changePhaseSummary = (text: string) => {
+  const { editor } = phaseSummary() as HTMLElement & { editor: Editor };
+  act(() => editor.commands.setContent(JSON.parse(summaryDocFromPlain(text))));
+};
+
 describe("DetailsTab Phase preview", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -260,12 +269,37 @@ describe("DetailsTab Phase preview", () => {
         expect(screen.getByText("一行目")).toBeInTheDocument();
         expect(base.parentElement).not.toHaveTextContent('"type":"doc"');
       } else {
-        expect(
-          screen.getByPlaceholderText("このフェーズ以降の概要..."),
-        ).toHaveValue("一行目");
+        expect(phaseSummary()).toHaveTextContent("一行目");
+        expect(phaseSummary()).toHaveAttribute(
+          "aria-placeholder",
+          i18n.t("codex.detail.phaseSummaryPlaceholder"),
+        );
       }
     },
   );
+
+  it("解釈不能な保存文書を編集できる空欄に置き換えない", async () => {
+    codexState.previewPhaseByEntry = {};
+    phaseState.phasesByEntry = {
+      [entry.id]: [
+        {
+          ...phase,
+          summaryOverride: '{"type":"doc","content":[{"type":"unsupported"}]}',
+        },
+      ],
+    };
+    render(
+      <DetailsTab
+        entry={entry}
+        summary=""
+        onSummaryChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    );
+    expect(phaseSummary()).toHaveAttribute("readonly");
+    await act(async () => flushAllAutoSaves());
+    expect(phaseState.updatePhase).not.toHaveBeenCalled();
+  });
 
   it("carries the store's onFailure cause on the Phase save error", async () => {
     codexState.previewPhaseByEntry = {};
@@ -291,9 +325,7 @@ describe("DetailsTab Phase preview", () => {
       />,
     );
 
-    fireEvent.change(screen.getByDisplayValue("Preview summary"), {
-      target: { value: "phase summary changed" },
-    });
+    changePhaseSummary("phase summary changed");
     let reason: unknown;
     await act(async () => {
       reason = await flushAllAutoSaves().catch((e: unknown) =>
@@ -330,9 +362,7 @@ describe("DetailsTab Phase preview", () => {
       from.push(args[3]);
     });
 
-    fireEvent.change(screen.getByDisplayValue("Preview summary"), {
-      target: { value: "phase summary changed" },
-    });
+    changePhaseSummary("phase summary changed");
     await act(async () => {
       await flushAllAutoSaves();
     });
@@ -344,7 +374,7 @@ describe("DetailsTab Phase preview", () => {
     expect(phaseState.updatePhase).toHaveBeenNthCalledWith(
       1,
       "phase-1",
-      { summaryOverride: "phase summary changed" },
+      { summaryOverride: summaryDocFromPlain("phase summary changed") },
       {
         baseVersion: 3,
         onFailure: expect.any(Function),
@@ -439,9 +469,7 @@ describe("DetailsTab Phase preview", () => {
         3,
       );
     });
-    fireEvent.change(screen.getByDisplayValue("Preview summary"), {
-      target: { value: "summary after peer body" },
-    });
+    changePhaseSummary("summary after peer body");
 
     await act(async () => {
       await flushAllAutoSaves();
@@ -450,7 +478,7 @@ describe("DetailsTab Phase preview", () => {
     expect(phaseState.updatePhase).toHaveBeenCalledTimes(1);
     expect(phaseState.updatePhase).toHaveBeenCalledWith(
       phase.id,
-      { summaryOverride: "summary after peer body" },
+      { summaryOverride: summaryDocFromPlain("summary after peer body") },
       {
         baseVersion: 4,
         onFailure: expect.any(Function),
@@ -486,9 +514,7 @@ describe("DetailsTab Phase preview", () => {
       });
       await Promise.resolve();
     });
-    fireEvent.change(screen.getByDisplayValue("Preview summary"), {
-      target: { value: "paused draft" },
-    });
+    changePhaseSummary("paused draft");
 
     await expect(flushAllAutoSaves()).rejects.toThrow(
       "unresolved external edit conflict",
@@ -523,9 +549,7 @@ describe("DetailsTab Phase preview", () => {
       id: entry.id,
       phaseId: phase.id,
     };
-    fireEvent.change(screen.getByDisplayValue("Preview summary"), {
-      target: { value: "phase-1 draft" },
-    });
+    changePhaseSummary("phase-1 draft");
     act(() => {
       useExternalWriteStore.getState().pushConflict({
         documentKey: phaseDocumentKey,
@@ -585,9 +609,7 @@ describe("DetailsTab Phase preview", () => {
       id: entry.id,
       phaseId: phase.id,
     };
-    fireEvent.change(screen.getByDisplayValue("Preview summary"), {
-      target: { value: "local winner" },
-    });
+    changePhaseSummary("local winner");
     act(() => {
       useExternalWriteStore.getState().pushConflict({
         documentKey: phaseDocumentKey,
@@ -611,7 +633,7 @@ describe("DetailsTab Phase preview", () => {
 
     expect(phaseState.updatePhase).toHaveBeenCalledWith(
       phase.id,
-      { summaryOverride: "local winner" },
+      { summaryOverride: summaryDocFromPlain("local winner") },
       {
         baseVersion: 8,
         onFailure: expect.any(Function),
@@ -623,7 +645,7 @@ describe("DetailsTab Phase preview", () => {
     ).toBe(false);
   });
 
-  it("Phase の編集欄は再読込した概要文書も平文で表示する", async () => {
+  it("Phase の編集欄は再読込した概要文書を表示し、読込だけでは送らない", async () => {
     codexState.previewPhaseByEntry = {};
     phaseState.loadPhasesForEntry.mockImplementation(async () => {
       phaseState.phasesByEntry = {
@@ -658,9 +680,9 @@ describe("DetailsTab Phase preview", () => {
       fireEvent.click(screen.getByTestId("phase-reload"));
       useExternalWriteStore.getState().bumpReloadNonce(key);
     });
-    expect(
-      screen.getByPlaceholderText("このフェーズ以降の概要..."),
-    ).toHaveValue("合成の短い文");
+    expect(phaseSummary()).toHaveTextContent("合成の短い文");
+    await act(async () => flushAllAutoSaves());
+    expect(phaseState.updatePhase).not.toHaveBeenCalled();
   });
 
   it("reload discards the Phase draft only after applying refreshed content and version", async () => {
@@ -711,7 +733,7 @@ describe("DetailsTab Phase preview", () => {
     });
 
     await waitFor(() =>
-      expect(screen.getByDisplayValue("persisted winner")).toBeInTheDocument(),
+      expect(phaseSummary()).toHaveTextContent("persisted winner"),
     );
     expect(screen.getByTestId("mock-content-value")).toHaveTextContent(
       "persisted phase content",
@@ -745,9 +767,7 @@ describe("DetailsTab Phase preview", () => {
       id: entry.id,
       phaseId: phase.id,
     };
-    fireEvent.change(screen.getByDisplayValue("Preview summary"), {
-      target: { value: "discard deleted phase draft" },
-    });
+    changePhaseSummary("discard deleted phase draft");
     act(() => {
       useExternalWriteStore.getState().pushConflict({
         documentKey: phaseDocumentKey,
