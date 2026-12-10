@@ -767,32 +767,70 @@ async function batchFixture() {
   };
 }
 
-function savedRejection(f: Awaited<ReturnType<typeof batchFixture>>) {
+function fixedResult(toolUseId: string, key: keyof typeof ja, summary: string) {
+  const isError = key !== "alreadyExecuted";
+  return {
+    toolUseId,
+    content: isError ? `Error: ${summary}` : summary,
+    isError,
+    summary,
+    tokensUsed: 0,
+  };
+}
+
+function savedFixedResult(
+  f: Awaited<ReturnType<typeof batchFixture>>,
+  key: keyof typeof ja,
+) {
   const { checkpoint } = f.state;
   const { toolCallId } = f.ledgerEntry;
-  f.state.ledger = [{ ...f.ledgerEntry, name: "update_foreshadow" }];
-  f.backend.agentRunReadInteractions.mockResolvedValue(
-    JSON.stringify([
+  const response = checkpoint.conversation.at(-1)!;
+  if (key === "staleResult") {
+    // 本文を保存しない読み取り結果は、完了済みの履歴でだけ固定文に置き換わる。
+    checkpoint.phase = "awaiting_response";
+    f.state.ledger = [{ ...f.ledgerEntry, name: "search_events" }];
+    response.results = [
       {
-        interactionId: "approval",
-        kind: "approval",
-        status: "resolved",
-        resolution: "rejected",
-        version: 1,
-        toolCallId,
+        toolUseId: toolCallId,
+        contentOmitted: true,
+        isError: false,
+        summary: "旧",
+        tokensUsed: 1,
       },
-    ]),
-  );
+    ];
+  } else {
+    const writeStates = {
+      rejected: ["not_issued", "pending", "rejected"],
+      notExecuted: ["awaiting_approval", "pending", null],
+      alreadyExecuted: ["consumed", "committed", "approved"],
+      executionFailed: ["consumed", "failed", "approved"],
+    } as const;
+    const [capabilityState, executionState, resolution] = writeStates[key];
+    f.state.ledger = [
+      {
+        ...f.ledgerEntry,
+        name: "update_foreshadow",
+        capabilityState,
+        executionState,
+      },
+    ];
+    if (resolution) {
+      f.backend.agentRunReadInteractions.mockResolvedValue(
+        JSON.stringify([
+          {
+            interactionId: "approval",
+            kind: "approval",
+            status: "resolved",
+            resolution,
+            version: 1,
+            toolCallId,
+          },
+        ]),
+      );
+    }
+    response.results = [fixedResult(toolCallId, key, ja[key])];
+  }
   checkpoint.counters = { ...checkpoint.counters, totalCalls: 1 };
-  checkpoint.conversation.at(-1)!.results = [
-    {
-      toolUseId: toolCallId,
-      content: `Error: ${ja.rejected}`,
-      isError: true,
-      summary: ja.rejected,
-      tokensUsed: 0,
-    },
-  ];
   f.refreshDigest();
 }
 
@@ -815,7 +853,7 @@ it.each([
   "正規の保存結果があっても非正規の固定文（%s）では claim しない",
   async (_label, fixedTexts) => {
     const f = await batchFixture();
-    savedRejection(f);
+    savedFixedResult(f, "rejected");
     await expect(f.resume({ ...request, fixedTexts })).resolves.toEqual(
       notResumable,
     );
@@ -833,16 +871,21 @@ it("応答前に不要な非正規の固定文を載せても採用しない", a
   expect(f.backend.agentRunClaim).not.toHaveBeenCalled();
 });
 
-it.each([0, 1])(
-  "照会用の採用サイズが上限 +%i byte：実 claim は正本で再計算する",
-  async (extra) => {
+it.each(
+  AGENT_RUN_FIXED_TEXT_KEYS.flatMap((key) =>
+    [0, 1].map((extra) => [key, extra] as const),
+  ),
+)(
+  "%s の照会用の採用サイズが上限 +%i byte：実 claim は正本で再計算する",
+  async (key, extra) => {
     const f = await batchFixture();
-    savedRejection(f);
+    savedFixedResult(f, key);
     const { checkpoint } = f.state;
     const estimate = structuredClone(checkpoint);
-    const result = estimate.conversation.at(-1)!.results[0];
-    result.summary = "x".repeat(FIXED_TEXT_MAX_BYTES);
-    result.content = `Error: ${result.summary}`;
+    const { toolCallId } = f.ledgerEntry;
+    estimate.conversation.at(-1)!.results = [
+      fixedResult(toolCallId, key, "x".repeat(FIXED_TEXT_MAX_BYTES)),
+    ];
     checkpoint.conversation[0].text += "a".repeat(
       deriveCheckpointByteCap(checkpoint.limits.tokenBudget) +
         extra -
@@ -850,15 +893,29 @@ it.each([0, 1])(
     );
     f.refreshDigest();
     await expect(f.status()).resolves.toMatchObject({
+      phase: extra ? "not_resumable" : "resumable",
       resumeKind: extra ? null : "batch_resume",
       resumable: !extra,
     });
+    expect(f.estimate).toHaveBeenCalledOnce();
+    expect(f.readCandidate).not.toHaveBeenCalled();
     expect(f.claim).not.toHaveBeenCalled();
+    expect(f.interruptClaim).not.toHaveBeenCalled();
     expect(f.adoptResume).not.toHaveBeenCalled();
     expect(f.markHidden).not.toHaveBeenCalled();
     expect(f.backend.agentRunWriteCheckpoint).not.toHaveBeenCalled();
     expect(f.backend.dbExecute).not.toHaveBeenCalled();
-    await expect(f.resume()).resolves.toMatchObject({ status: "claimed" });
+    await expect(f.resume()).resolves.toMatchObject({
+      status: "claimed",
+      bundle: {
+        batch: {
+          turns: [
+            { results: [] },
+            { results: [fixedResult(toolCallId, key, ja[key])] },
+          ],
+        },
+      },
+    });
   },
 );
 
@@ -869,7 +926,7 @@ it.each([
   "%s の実 claim：7 種の本文・要約・計数は返却と採用で一致する",
   async (_language, fixedTexts) => {
     const f = await batchFixture();
-    savedRejection(f);
+    savedFixedResult(f, "rejected");
     const { checkpoint } = f.state;
     const [history, pending] = checkpoint.conversation;
     const writes = [
