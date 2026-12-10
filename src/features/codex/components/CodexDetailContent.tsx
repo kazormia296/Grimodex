@@ -297,6 +297,7 @@ export function CodexDetailContent({
   const queuedWritesRef = useRef(0);
   const editGenerationRef = useRef(0);
   const reloadEditGenerationRef = useRef(0);
+  const aliasInputGenerationRef = useRef(0);
   const pendingStructuralPatchRef = useRef<Parameters<typeof update>[1]>({});
   /** 最後に求めたタグの一覧。列で待った保存も、自分の古い値でなくこれを送る。 */
   const latestTagsCacheRef = useRef<string | null>(null);
@@ -1101,6 +1102,7 @@ export function CodexDetailContent({
     const editGeneration = reloadEditGenerationRef.current;
     const initialComposition = readComposition();
     const compositionStarts = detailCompositionStartsRef.current;
+    const aliasInputGeneration = aliasInputGenerationRef.current;
     let latest: Awaited<ReturnType<typeof getCodexEntry>>;
     try {
       latest = await getCodexEntry(projectId, entry.id);
@@ -1142,6 +1144,11 @@ export function CodexDetailContent({
     ) {
       throw new AlreadyNotifiedSaveError(
         `codex keep text changed: ${entry.id}`,
+      );
+    }
+    if (aliasInputGenerationRef.current !== aliasInputGeneration) {
+      throw new AlreadyNotifiedSaveError(
+        `codex keep alias input changed: ${entry.id}`,
       );
     }
     loadedVersionRef.current = latest.version;
@@ -1699,13 +1706,26 @@ export function CodexDetailContent({
     </>
   );
 
+  const recordAliasInput = (target: EventTarget) => {
+    if (
+      target instanceof HTMLInputElement &&
+      target.matches(
+        '[data-testid="aliases-input"], [data-testid="excluded-aliases-input"]',
+      )
+    ) {
+      aliasInputGenerationRef.current += 1;
+    }
+  };
+
   return (
     <div
       ref={detailRef}
       data-testid="codex-detail-content"
       className="flex h-full flex-col"
       onChangeCapture={({ target }) => rememberReadingDraft(target)}
+      onInputCapture={({ target }) => recordAliasInput(target)}
       onCompositionStartCapture={({ target }) => {
+        recordAliasInput(target);
         rememberReadingDraft(target);
         // 確定を伴わない変換開始も、押下後なら同意に含まれない。
         if (target instanceof Element && isDetailCompositionTarget(target)) {

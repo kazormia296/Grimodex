@@ -25,7 +25,13 @@ const h = vi.hoisted(() => ({
   /** Phase の試験だけが持つ Phase の行。 */
   phase: null as null | Record<string, unknown>,
   /** codex_update の記録。 */
-  saves: [] as { content?: string; summary?: string; ok: boolean }[],
+  saves: [] as {
+    content?: string;
+    summary?: string;
+    aliases?: string;
+    excludedAliases?: string;
+    ok: boolean;
+  }[],
   /** true の間は本文の保存を失敗させる。 */
   failContent: false,
   /** true の間は項目の読込みを失敗させる。 */
@@ -219,6 +225,8 @@ function installBridge() {
           notes?: string;
           name?: string;
           contextMode?: string;
+          aliases?: string;
+          excludedAliases?: string;
           readings?: string;
         };
         if (content !== undefined && h.hold) await h.hold;
@@ -236,6 +244,10 @@ function installBridge() {
         h.saves.push({
           ...(content !== undefined ? { content: textOf(content) } : {}),
           ...(summary !== undefined ? { summary } : {}),
+          ...(extra.aliases !== undefined ? { aliases: extra.aliases } : {}),
+          ...(extra.excludedAliases !== undefined
+            ? { excludedAliases: extra.excludedAliases }
+            : {}),
           ok,
         });
         if (!ok) {
@@ -276,7 +288,13 @@ function installBridge() {
 
 let counter = 0;
 
-async function setup(width: number, options: { phase?: boolean } = {}) {
+async function setup(
+  width: number,
+  options: {
+    phase?: boolean;
+    aliases?: Pick<CodexEntry, "aliases" | "excludedAliases" | "readings">;
+  } = {},
+) {
   counter += 1;
   const stamp = "2026-01-01T00:00:00.000Z";
   const row = {
@@ -299,6 +317,7 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
     version: 0,
     createdAt: stamp,
     updatedAt: stamp,
+    ...options.aliases,
   };
   h.row = row;
   h.editors.length = 0;
@@ -1997,6 +2016,139 @@ describe("保持中の文章入力", () => {
       );
       expect(h.saves).toEqual([{ summary: expected, ok: true }]);
       expect(toastError).not.toHaveBeenCalled();
+    },
+    T,
+  );
+});
+
+describe("保持中の別名入力", () => {
+  it.each([
+    ["aliases", "打鍵"],
+    ["excluded-aliases", "打鍵"],
+    ["aliases", "打った値を戻す"],
+    ["excluded-aliases", "変換開始後に取り消す"],
+    ["aliases", "開くだけ"],
+  ] as const)(
+    "%s：%s の後に読取りが返る",
+    async (field, mode) => {
+      useSettingsStore.setState({ projectLanguage: "ja" });
+      const s = await setup(NARROW, {
+        aliases: {
+          aliases: JSON.stringify(["内別名"]),
+          excludedAliases: JSON.stringify(["内除外"]),
+          readings: JSON.stringify({ 内別名: ["うちのよみ"] }),
+        },
+      });
+      await s.detailReady("start.");
+      const base = useCodexStore.getState();
+      const external = {
+        ...h.row,
+        summary: "外の概要",
+        aliases: JSON.stringify(["外別名"]),
+        excludedAliases: JSON.stringify(["外除外"]),
+        readings: JSON.stringify({ 外別名: ["そとのよみ"] }),
+        version: 1,
+      };
+      h.row = external;
+      act(() =>
+        useExternalWriteStore.getState().pushConflict({
+          documentKey: { kind: "codex", id: s.id, phaseId: null },
+          sceneId: s.id,
+          domain: "codex",
+          opType: "entry.update",
+          entityId: s.id,
+        }),
+      );
+      const summary = "テストの概要";
+      fireEvent.change(s.view.getByTestId("codex-detail-summary"), {
+        target: { value: summary },
+      });
+      await act(() =>
+        userEvent.click(s.view.getByTestId("detail-tab-tracking")),
+      );
+      const banner = s.view.getByTestId("external-edit-conflict");
+      const keep = s.view.getByTestId(
+        "external-edit-keep",
+      ) as HTMLButtonElement;
+      const toastError = vi.spyOn(toast, "error");
+      const toastWarning = vi.spyOn(toast, "warning");
+
+      let release!: () => void;
+      const read = new Promise<void>((resolve) => (release = resolve));
+      const started = new Promise<void>((resolve) => {
+        h.holdEntryReadOnce = () => {
+          resolve();
+          return read;
+        };
+      });
+      await act(() => userEvent.click(keep));
+      await started;
+      expect(keep.disabled).toBe(true);
+
+      await act(() =>
+        userEvent.click(s.view.getByTestId(`${field}-add-button`)),
+      );
+      const input = s.view.getByTestId(`${field}-input`) as HTMLInputElement;
+      await waitFor(() => expect(document.activeElement).toBe(input));
+      if (mode === "打鍵" || mode === "打った値を戻す") {
+        await act(() => userEvent.keyboard("a"));
+        expect(input.value).toBe("a");
+      }
+      if (mode === "打った値を戻す") {
+        await act(() => userEvent.keyboard("{Backspace}"));
+      }
+      if (mode === "変換開始後に取り消す") {
+        fireEvent.compositionStart(input);
+        fireEvent.compositionEnd(input, { data: "" });
+      }
+      await act(async () => release());
+
+      const latest = { ...external, version: mode === "開くだけ" ? 1 : 2 };
+      if (mode !== "開くだけ") {
+        const state = useCodexStore.getState();
+        expect(state.selectedEntry).toBe(base.selectedEntry);
+        expect(state.entries).toBe(base.entries);
+        expect(s.view.queryByTestId("external-edit-conflict")).toBe(banner);
+        expect(keep.disabled).toBe(false);
+        expect(s.view.queryByTestId(`${field}-input`)).toBe(input);
+        expect(input.value).toBe(mode === "打鍵" ? "a" : "");
+        expect(h.row).toBe(external);
+        expect(h.saves).toEqual([]);
+        expect(toastError).not.toHaveBeenCalled();
+        expect(toastWarning).not.toHaveBeenCalled();
+        expect(s.view.getByLabelText("Remove 内別名")).toBeTruthy();
+        expect(s.view.getByLabelText("Remove 内除外")).toBeTruthy();
+        expect(s.view.getByLabelText("Remove うちのよみ")).toBeTruthy();
+
+        // 入力を確定せず取り消し、要約の下書きだけを最新の行に保持する。
+        await act(() => userEvent.keyboard("{Escape}"));
+        expect(s.view.queryByTestId(`${field}-input`)).toBeNull();
+        await act(() =>
+          userEvent.click(s.view.getByTestId("detail-tab-details")),
+        );
+        expect(s.view.getByTestId("codex-detail-summary")).toHaveProperty(
+          "value",
+          summary,
+        );
+        h.row = latest;
+        await act(() => userEvent.click(keep));
+      }
+
+      await waitFor(() =>
+        expect(s.view.queryByTestId("external-edit-conflict")).toBeNull(),
+      );
+      await waitFor(
+        () =>
+          expect(h.row).toEqual({
+            ...latest,
+            summary,
+            version: latest.version + 1,
+          }),
+        SAVED,
+      );
+      expect(h.saves).toEqual([{ summary, ok: true }]);
+      expect(toastError).not.toHaveBeenCalled();
+      expect(toastWarning).not.toHaveBeenCalled();
     },
     T,
   );
