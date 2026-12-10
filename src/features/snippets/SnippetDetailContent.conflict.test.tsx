@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { snippets } from "@/db/schema";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { AnimatedSlotPanel } from "@/features/layout/AnimatedSlotPanel";
 import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
@@ -90,8 +91,8 @@ function delayWriteRejection() {
   return reply;
 }
 
-function openDetail() {
-  const detail = (current: Snippet) => (
+function detail(current: Snippet) {
+  return (
     <SnippetDetailContent
       key={current.id}
       snippet={current}
@@ -99,6 +100,16 @@ function openDetail() {
       onDelete={vi.fn()}
     />
   );
+}
+
+vi.mock("@/features/layout/panelComponents", () => ({
+  PANEL_COMPONENT_MAP: {
+    snippets: () => detail(snippet),
+    chat: () => null,
+  },
+}));
+
+function openDetail() {
   const view = render(detail(snippet));
   const title = view.getByTestId("snippet-detail-title");
   return {
@@ -115,7 +126,9 @@ function openDetail() {
   };
 }
 
-async function keepWithDelayedRead(detail: ReturnType<typeof openDetail>) {
+async function keepWithDelayedRead(
+  detail: Pick<ReturnType<typeof render>, "getByTestId">,
+) {
   let start!: () => void;
   let reply!: (failure?: GrimodexInvokeEnvelope) => void;
   const started = new Promise<void>((resolve) => (start = resolve));
@@ -325,6 +338,50 @@ describe("断片の詳細欄の保存競合", () => {
       expect(currentTitle()).toBe(title);
       expect(useExternalWriteStore.getState().conflicts).toEqual(conflicts);
       expect(notify).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    "保持の読取り待ちに同じスロットを切り替えたら無効（往復: %s、読取り失敗: %s）",
+    async (roundTrip, failed) => {
+      const slot = (panelId: "snippets" | "chat") => (
+        <AnimatedSlotPanel
+          panelId={panelId}
+          slotPanels={["snippets", "chat"]}
+        />
+      );
+      const view = render(slot("snippets"));
+      const title = view.getByTestId("snippet-detail-title");
+      fireEvent.change(title, { target: { value: draftTitle } });
+      await runDebounce();
+      const reply = await keepWithDelayedRead(view);
+      const notify = vi.spyOn(toast, "error");
+      view.rerender(slot("chat"));
+      expect(title.closest("[inert]")).not.toBeNull();
+      if (roundTrip) view.rerender(slot("snippets"));
+      await act(async () =>
+        reply(failed ? rejectedWrite("読取り失敗") : undefined),
+      );
+      await runDebounce();
+
+      expect(write).toHaveBeenCalledOnce();
+      expect(notify).not.toHaveBeenCalled();
+      expect(row.title).toBe("外の題");
+      if (!roundTrip) view.rerender(slot("snippets"));
+      expect(view.getByTestId("snippet-detail-title")).toBe(title);
+      expect(title).toHaveValue(draftTitle);
+      expect(view.getByTestId(banner)).toBeInTheDocument();
+      expect(view.getByTestId("external-edit-keep")).toBeEnabled();
+      await act(async () => {
+        fireEvent.click(view.getByTestId("external-edit-keep"));
+      });
+      expect(row.title).toBe(draftTitle);
+      expect(view.queryByTestId(banner)).not.toBeInTheDocument();
     },
   );
 

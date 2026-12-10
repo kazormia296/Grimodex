@@ -967,8 +967,11 @@ export function SnippetDetailContent({
     );
     const editGeneration = editGenerationRef.current;
     const compositionAtStart = readComposition();
+    const panel = detailRef.current?.closest("[data-animated-slot-panel]");
+    let leftPanel = panel?.hasAttribute("inert");
     const assertCurrentTarget = () => {
       if (
+        leftPanel ||
         openDocumentRef.current !== documentKey ||
         !isCurrentMutationAuthority(authority)
       ) {
@@ -976,13 +979,19 @@ export function SnippetDetailContent({
       }
     };
     assertCurrentTarget();
-    const latest = await getSnippet(authority.projectId, snippet.id).catch(
-      (error: unknown) => {
-        assertCurrentTarget();
-        throw error;
-      },
-    );
-    assertCurrentTarget();
+    // keepalive の層は unmount されない。inert が一度でも切り替われば往復後も無効。
+    const observer = new MutationObserver(() => {
+      leftPanel = true;
+    });
+    if (panel) observer.observe(panel, { attributeFilter: ["inert"] });
+    let latest: Snippet | undefined;
+    try {
+      latest = await getSnippet(authority.projectId, snippet.id);
+    } finally {
+      leftPanel ||= observer.takeRecords().length > 0;
+      observer.disconnect();
+      assertCurrentTarget();
+    }
     if (!latest) {
       throw new Error(`Snippet '${snippet.id}' no longer exists`);
     }
