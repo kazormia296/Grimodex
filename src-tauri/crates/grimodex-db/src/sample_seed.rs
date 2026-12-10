@@ -1,5 +1,6 @@
 //! Shell-independent sample-workspace seeding shared by desktop shells.
 
+use grimodex_core::summary_document::{normalize_summary_for_storage, SummaryOrigin};
 use serde::{Deserialize, Serialize};
 
 use crate::{workspace, AppResult, Database, GlobalSettingsPath};
@@ -280,6 +281,10 @@ fn insert_seed_rows(
     }
 
     for entry in &seed.codex_entries {
+        let summary = entry
+            .summary
+            .as_deref()
+            .map(|value| normalize_summary_for_storage(value, &SummaryOrigin::Unmarked, None));
         let content = entry
             .content
             .clone()
@@ -299,7 +304,7 @@ fn insert_seed_rows(
                 entry.entry_type,
                 entry.name,
                 entry.aliases,
-                entry.summary,
+                summary,
                 content,
                 entry.notes,
                 context_mode,
@@ -417,6 +422,28 @@ fn insert_seed_rows(
     // versions, Editor stickies, and Trash all live here. The SQL runs only
     // after every referenced base entity exists.
     conn.execute_batch(extra_seed_src)?;
+
+    // Finish reading the Phase rows before updating the same table.
+    let phase_summaries = {
+        let mut stmt = conn.prepare(
+            "SELECT id, summary_override FROM codex_entry_phases
+             WHERE entry_id IN (SELECT id FROM codex_entries WHERE project_id = ?1)
+               AND summary_override IS NOT NULL AND summary_override <> ''",
+        )?;
+        let rows = stmt.query_map([project_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (phase_id, summary) in phase_summaries {
+        let normalized = normalize_summary_for_storage(&summary, &SummaryOrigin::Unmarked, None);
+        if normalized != summary {
+            conn.execute(
+                "UPDATE codex_entry_phases SET summary_override = ?1 WHERE id = ?2",
+                rusqlite::params![normalized, phase_id],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -600,7 +627,10 @@ mod tests {
             assert_eq!(summaries("other-entry")?, (None, Some("Other".to_owned())));
 
             let (entry, phase) = summaries("text")?;
-            let stored = [entry.expect("entry summary"), phase.expect("Phase override")];
+            let stored = [
+                entry.expect("entry summary"),
+                phase.expect("Phase override"),
+            ];
             assert!(
                 stored.iter().all(|value| is_summary_document(value)),
                 "entry summary and Phase override must be documents: {stored:?}"
