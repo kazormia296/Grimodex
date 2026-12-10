@@ -16,6 +16,7 @@ use crate::agent_writes::{
     RendererCanonicalWriteContext, RendererMutationProvenance,
 };
 use crate::change_events::AppendChangeEvent;
+use crate::codex_fts::flush_codex_fts_before_commit;
 use crate::idempotency::{
     canonical_write_payload_fingerprint, insert_idempotent_response, load_idempotent_response,
     payload_fingerprint, IdempotencyRequest,
@@ -648,6 +649,9 @@ pub fn set_entity_tags(db: &Database, payload: SetEntityTagsPayload) -> anyhow::
             &project_id,
             &json!({ "eventUid": payload.event_uid }),
         )?;
+        if payload.entity_kind == "codex" {
+            flush_codex_fts_before_commit(&tx);
+        }
         tx.commit()?;
         Ok(())
     })
@@ -1231,6 +1235,7 @@ pub fn undo_codex_rename(db: &Database, payload: CodexRenameUndoPayload) -> anyh
             "maintenanceTransactionId": append.narrative.transaction_id,
         });
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
+        flush_codex_fts_before_commit(&tx);
         tx.commit()?;
         Ok(response)
     })
@@ -1430,6 +1435,7 @@ pub fn apply_codex_rename(
 
         match result {
             Ok(value) => {
+                flush_codex_fts_before_commit(conn);
                 grimodex_core::commit_or_rollback(conn)?;
                 Ok(value)
             }
@@ -2066,6 +2072,9 @@ pub fn project_patch(db: &Database, payload: ProjectPatchPayload) -> anyhow::Res
                 }),
             );
         insert_idempotent_response(&tx, &idempotency_request, &payload.project_id, &response)?;
+        if payload.patch.contains_key("language") {
+            flush_codex_fts_before_commit(&tx);
+        }
         tx.commit()?;
         Ok(response)
     })
@@ -2297,6 +2306,7 @@ pub fn project_delete(db: &Database, payload: ProjectDeletePayload) -> anyhow::R
             "DELETE FROM narrative_extraction_runs WHERE project_id = ?1",
             rusqlite::params![payload.project_id],
         )?;
+        flush_codex_fts_before_commit(&tx);
         tx.commit()?;
         Ok(())
     });

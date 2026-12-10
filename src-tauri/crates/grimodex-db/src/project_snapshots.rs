@@ -3310,6 +3310,9 @@ pub fn apply_project_snapshot_restore(
                 &payload.project_id,
                 &serde_json::to_value(&result)?,
             )?;
+            if scopes.contains(&RestoreScope::Codex) {
+                crate::codex_fts::flush_codex_fts_before_commit(&transaction);
+            }
             transaction.commit()?;
             return Ok(result);
         }
@@ -3422,6 +3425,9 @@ pub fn apply_project_snapshot_restore(
             &payload.project_id,
             &serde_json::to_value(&result)?,
         )?;
+        if scopes.contains(&RestoreScope::Codex) {
+            crate::codex_fts::flush_codex_fts_before_commit(&transaction);
+        }
         transaction.commit()?;
         Ok(result)
     })

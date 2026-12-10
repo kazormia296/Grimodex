@@ -1988,6 +1988,7 @@ pub fn narrative_extraction_apply_commit_with_control(
                 params![STATUS_APPLIED, receipt.to_string(), now, commit_id],
             )?;
 
+            crate::codex_fts::flush_codex_fts_before_commit(conn);
             Ok(receipt)
         })
     });

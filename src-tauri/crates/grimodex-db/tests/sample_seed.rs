@@ -1,3 +1,6 @@
+#[path = "support/codex_fts.rs"]
+mod codex_fts;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
@@ -275,6 +278,8 @@ fn assert_seeded_database(
         .matches("INSERT INTO authorship_spans")
         .count() as i64;
     let db = Database::new(db_path).expect("open seeded database");
+    codex_fts::assert_writer_fts(&db, language, None)
+        .expect("seed indexes are ready at publication");
     db.with_conn(|conn| {
         let project: (String, String, i64) = conn.query_row(
             "SELECT language, ai_policy, is_sample FROM projects WHERE id = 'default-project'",
