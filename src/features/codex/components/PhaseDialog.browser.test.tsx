@@ -1,4 +1,5 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
+import clipboardUserEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { summaryPlain } from "@/../electron/shared/summaryDocument";
@@ -138,6 +139,24 @@ it("実 Chromium の打鍵で挟んだ文字だけ無印になり、保存して
   await expect.element(summary()).toHaveTextContent("AxB");
   await expect.poll(decoratedText).toEqual(["A", "B"]);
   expect(update).toHaveBeenCalledOnce();
+});
+
+it("保存済み Phase の概要に貼った平文の空行を保って保存する", async () => {
+  render(dialog(phase));
+  await expect.element(summary()).toHaveTextContent("AB");
+  await summary().click();
+  await act(() => userEvent.keyboard("{Home}{ArrowRight}"));
+  await act(() => clipboardUserEvent.paste("X\n\nY"));
+
+  update.mockResolvedValue(phase);
+  await act(save);
+  await expect.poll(() => close.mock.calls.length).toBe(1);
+  expect(update).toHaveBeenCalledExactlyOnceWith(phase.id, {
+    summaryOverride: expect.any(String),
+  });
+  expect(summaryPlain(update.mock.calls[0]![1].summaryOverride!)).toBe(
+    "AX\n\nYB",
+  );
 });
 
 it("未編集なら live に追従し、編集中に別 Phase へ切り替えても古い下書きを送らない", async () => {

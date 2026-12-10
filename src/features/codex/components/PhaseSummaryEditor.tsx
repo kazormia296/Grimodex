@@ -1,7 +1,11 @@
+import { Slice } from "@tiptap/pm/model";
 import { useLayoutEffect, useMemo } from "react";
 import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import { useTranslation } from "react-i18next";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDocFromPlain,
+  summaryPlain,
+} from "@/../electron/shared/summaryDocument";
 import { useAttribution } from "@/features/attribution/useAttribution";
 import {
   phaseSummaryExtensions,
@@ -42,6 +46,15 @@ export function PhaseSummaryEditor({
         "aria-placeholder": placeholder,
         "aria-multiline": "true",
         class: `${height} overflow-y-auto ${fieldClass}`,
+      },
+      clipboardTextParser(text, _context, _plain, view) {
+        const normalized = text.replace(/\r\n?/g, "\n");
+        // 型は Slice 必須だが、実装は undefined なら既定のパーサーに戻る。
+        if (!normalized.includes("\n\n")) return undefined as unknown as Slice;
+        const doc = view.state.schema.nodeFromJSON(
+          JSON.parse(summaryDocFromPlain(normalized)),
+        );
+        return Slice.maxOpen(doc.content);
       },
     },
     onUpdate: ({ editor: current }) => {
