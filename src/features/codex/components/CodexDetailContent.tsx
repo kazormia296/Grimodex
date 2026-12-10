@@ -51,6 +51,7 @@ import { getCurrentProjectId } from "@/features/project/projectStore";
 import { getSessionTitleForMessage } from "@/features/chat/chatApi";
 import { getCodexEntry, type CodexEntry, type CodexEntryType } from "../api";
 import { usePhaseStore } from "../phaseStore";
+import { returnedWrittenVersionOf } from "../writtenVersion";
 import {
   useCenterBodyHandoff,
   type CodexCenterState,
@@ -710,7 +711,25 @@ export function CodexDetailContent({
               ...(context?.preexistingDraft ? { preexistingDraft: true } : {}),
               ...(capture ? { ownSaveCapture: capture } : {}),
             });
-            if (result.persisted) draftBase.wrote(data);
+            if (result.persisted) {
+              let writtenRow: CodexEntry | undefined;
+              if (data.summary !== undefined) {
+                // 既存の書込み後の読み直しを使う。先に進んだ別窓の行は土台にしない。
+                const { entries, selectedEntry } = useCodexStore.getState();
+                const row =
+                  selectedEntry?.id === entry.id
+                    ? selectedEntry
+                    : entries.find((candidate) => candidate.id === entry.id);
+                if (
+                  row?.projectId === entry.projectId &&
+                  row.version === result.version &&
+                  returnedWrittenVersionOf(row) === result.version
+                ) {
+                  writtenRow = row;
+                }
+              }
+              draftBase.wrote(data, writtenRow);
+            }
             return result;
           } finally {
             // api に届いた場合は内側で release 済み（冪等）。届かない経路

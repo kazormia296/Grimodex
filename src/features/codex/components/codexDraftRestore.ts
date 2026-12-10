@@ -3,7 +3,10 @@
  * DR-M4G-21〜27）。3 欄は 1 つの部品に同居するので、土台と印は欄ごとに持つ。
  */
 import i18next from "i18next";
-import { summaryPlain } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDocFromPlain,
+  summaryPlain,
+} from "@/../electron/shared/summaryDocument";
 import { toast } from "sonner";
 import { useDetachedDraft } from "@/hooks/detachedDrafts";
 import {
@@ -16,6 +19,7 @@ import {
   type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import { getCodexEntry } from "../api";
+import { samePhaseSummary } from "./phaseSummaryDocument";
 
 export type CodexTextField = "summary" | "content" | "notes";
 
@@ -29,14 +33,13 @@ function textOf(source: Texts, field: CodexTextField): string {
   return field !== "summary" && raw === "{}" ? "" : raw;
 }
 
-function storedTextOf(source: Texts, field: CodexTextField): string {
-  const text = textOf(source, field);
-  return field === "summary" ? summaryPlain(text) : text;
-}
+type DraftText = string | { plain: string; stored: string | null };
 
 export interface CodexDraftBase {
-  /** 欄ごとの土台：読んだ値か、最後に保存した値。 */
+  /** 表示・未保存判定の土台。概要は平文。 */
   saved: Record<CodexTextField, string>;
+  /** 照合用の概要の保存値。null は書込み版の値を確認できなかった場合だけ。 */
+  storedSummary: string | null;
   /** 戻した下書きで、まだ書けていない欄。書く前に保存先を読む。 */
   restored: Set<CodexTextField>;
   /** この表示で打った欄。打った欄には戻さない。 */
@@ -46,7 +49,7 @@ export interface CodexDraftBase {
   /** 保存先を読み直している数。読み直す間は下書きを移さない。 */
   reloading: number;
   load: (latest: Texts, fields?: readonly CodexTextField[]) => void;
-  wrote: (data: object) => void;
+  wrote: (data: object, writtenRow?: { summary: string | null }) => void;
   assertStillBased: (data: Texts) => Promise<void>;
 }
 
@@ -56,24 +59,31 @@ export function createCodexDraftBase(
 ): CodexDraftBase {
   const base: CodexDraftBase = {
     saved: {
-      summary: storedTextOf(entry, "summary"),
+      summary: summaryPlain(textOf(entry, "summary")),
       content: textOf(entry, "content"),
       notes: textOf(entry, "notes"),
     },
+    storedSummary: textOf(entry, "summary"),
     restored: new Set(),
     edited: new Set(),
     retired: false,
     reloading: 0,
     load(latest, fields = FIELDS) {
       for (const field of fields) {
-        base.saved[field] = storedTextOf(latest, field);
+        const stored = textOf(latest, field);
+        if (field === "summary") base.storedSummary = stored;
+        base.saved[field] = field === "summary" ? summaryPlain(stored) : stored;
         base.restored.delete(field);
       }
     },
-    wrote(data) {
+    wrote(data, writtenRow) {
       const written = data as Texts;
       for (const field of FIELDS) {
         if (written[field] === undefined) continue;
+        if (field === "summary") {
+          // 平文を送っても Native が現在の出典付き保存値を維持することがある。
+          base.storedSummary = writtenRow ? textOf(writtenRow, field) : null;
+        }
         base.saved[field] = textOf(written, field);
         base.restored.delete(field);
       }
@@ -88,8 +98,15 @@ export function createCodexDraftBase(
       const moved =
         !latest ||
         fields.some((field) => {
-          const stored = storedTextOf(latest, field);
-          return stored !== base.saved[field] && stored !== textOf(data, field);
+          const stored = textOf(latest, field);
+          const draft = textOf(data, field);
+          if (field === "summary") {
+            return (
+              !samePhaseSummary(stored, base.storedSummary) &&
+              !samePhaseSummary(stored, summaryDocFromPlain(draft))
+            );
+          }
+          return stored !== base.saved[field] && stored !== draft;
         });
       if (!moved) return;
       const message = `codex entry changed since the draft: ${entry.id}`;
@@ -125,13 +142,25 @@ export function useCodexFieldDraft(options: {
   show: (value: string) => void;
 }): void {
   const { entryId, field, base, autoSave, value, canRestore, show } = options;
-  useDetachedDraft<string>(`codex:${entryId}:${field}`, autoSave, {
-    read: () => ({ value: value.current, base: base.saved[field] }),
+  useDetachedDraft<DraftText>(`codex:${entryId}:${field}`, autoSave, {
+    read: () => ({
+      value: value.current,
+      base:
+        field === "summary"
+          ? { plain: base.saved.summary, stored: base.storedSummary }
+          : base.saved[field],
+    }),
     canRestore: () => base.reloading === 0 && canRestore(),
     isEdited: () => base.edited.has(field),
     restore: (draft) => {
+      if (typeof draft.value !== "string") return;
       value.current = draft.value;
-      base.saved[field] = draft.base;
+      if (typeof draft.base === "string") {
+        base.saved[field] = draft.base;
+      } else {
+        base.saved.summary = draft.base.plain;
+        base.storedSummary = draft.base.stored;
+      }
       base.restored.add(field);
       // 戻した下書きは手元の文。「保持」で書く側に数える。
       base.edited.add(field);

@@ -3,13 +3,16 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
-import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
+import {
+  summaryDocFromPlain,
+  summaryPlain,
+} from "@/../electron/shared/summaryDocument";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { codexEntries } from "@/db/schema";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useProjectStore } from "@/features/project/projectStore";
-import { discardAllAutoSaves } from "@/hooks/useAutoSave";
+import { discardAllAutoSaves, flushAllAutoSaves } from "@/hooks/useAutoSave";
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import type { CodexEntry } from "../api";
 import { useCodexStore } from "../codexStore";
@@ -21,7 +24,7 @@ const initial: CodexEntry = {
   type: "character",
   name: "Sample",
   summary: "Base",
-  content: null,
+  content: "",
   notes: null,
   aliases: "[]",
   excludedAliases: "[]",
@@ -38,6 +41,8 @@ const initial: CodexEntry = {
 };
 const draft = "Local draft";
 const field = () => screen.getByTestId("codex-detail-summary");
+const fillSummary = (value: string) =>
+  act(() => userEvent.fill(field(), value));
 const conflict = "external-edit-conflict";
 const patches: { summary?: string; baseVersion?: number }[] = [];
 let row: CodexEntry;
@@ -98,7 +103,11 @@ function installBridge() {
         }
         row = {
           ...row,
-          summary: summaryDocFromPlain(summary ?? ""),
+          // DR-M3-66: 同じ平文では保存値を変えない。
+          summary:
+            summary === undefined || summaryPlain(row.summary ?? "") === summary
+              ? row.summary
+              : summaryDocFromPlain(summary),
           version: row.version + 1,
         };
         return {
@@ -117,9 +126,12 @@ function installBridge() {
   };
 }
 
-function openDetail() {
-  useCodexStore.setState({ entries: [row], selectedEntry: row });
-  return render(<CodexDetailContent entry={row} onDelete={() => {}} />);
+async function openDetail() {
+  const view = render(<CodexDetailContent entry={row} onDelete={() => {}} />);
+  await act(async () => {
+    useCodexStore.setState({ entries: [row], selectedEntry: row });
+  });
+  return view;
 }
 
 beforeEach(() => {
@@ -144,25 +156,30 @@ afterEach(() => {
   setCurrentWorkspaceIdentity(null);
 });
 
-async function detachAndReopen(before: string, after: string) {
-  row = { ...initial, summary: before };
-  const view = openDetail();
-  expect(field()).toHaveValue("Base");
-  await userEvent.fill(field(), draft);
+async function detachAndReopen(
+  view: Awaited<ReturnType<typeof openDetail>>,
+  changed: Partial<CodexEntry>,
+) {
+  await fillSummary(draft);
   expect(field()).toHaveValue(draft);
 
   // 別窓が先に保存。離脱時の flush は旧版で拒まれ、下書きが預けられる。
-  row = { ...row, summary: after, version: 2 };
-  await act(async () => view.unmount());
-  expect(patches).toEqual([{ summary: draft, baseVersion: 1 }]);
-  expect(row.version).toBe(2);
+  const baseVersion = row.version;
+  row = { ...row, ...changed, version: baseVersion + 1 };
   patches.length = 0;
-  openDetail();
+  await act(async () => view.unmount());
+  expect(patches).toEqual([{ summary: draft, baseVersion }]);
+  expect(row.version).toBe(baseVersion + 1);
+  patches.length = 0;
+  await openDetail();
 }
 
 it("出典だけが変わった新しい版を開き直すと既存の競合帯を出し、下書きを送らず残す", async () => {
+  row = { ...initial, summary: markedSummary("mock/old") };
   const changed = markedSummary("mock/new");
-  await detachAndReopen(markedSummary("mock/old"), changed);
+  const view = await openDetail();
+  expect(field()).toHaveValue("Base");
+  await detachAndReopen(view, { summary: changed });
 
   expect(await screen.findByTestId(conflict)).toHaveTextContent(
     i18next.t("externalWrite.conflictBody"),
@@ -173,12 +190,35 @@ it("出典だけが変わった新しい版を開き直すと既存の競合帯�
 });
 
 it("無印の形式だけが変わった新しい版には取り戻した平文を送る", async () => {
-  await detachAndReopen("Base", summaryDocFromPlain("Base"));
+  row = { ...initial };
+  await detachAndReopen(await openDetail(), {
+    summary: summaryDocFromPlain("Base"),
+  });
 
   await waitFor(() =>
     expect(useCodexStore.getState().selectedEntry?.version).toBe(3),
   );
   expect(patches).toEqual([{ summary: draft, baseVersion: 2 }]);
+  expect(field()).toHaveValue(draft);
+  expect(screen.queryByTestId(conflict)).not.toBeInTheDocument();
+});
+
+it("同じ平文を送り直して出典が残った後も、次の取り戻しを保存できる", async () => {
+  const marked = markedSummary("mock/one");
+  row = { ...initial, summary: marked };
+  const view = await openDetail();
+  await fillSummary("Edit");
+  await fillSummary("Base");
+  await act(() => flushAllAutoSaves());
+  expect(patches).toEqual([{ summary: "Base", baseVersion: 1 }]);
+  expect(row.summary).toBe(marked);
+  expect(row.version).toBe(2);
+
+  await detachAndReopen(view, { notes: "Another field" });
+  await waitFor(() =>
+    expect(useCodexStore.getState().selectedEntry?.version).toBe(4),
+  );
+  expect(patches).toEqual([{ summary: draft, baseVersion: 3 }]);
   expect(field()).toHaveValue(draft);
   expect(screen.queryByTestId(conflict)).not.toBeInTheDocument();
 });
