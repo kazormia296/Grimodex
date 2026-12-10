@@ -664,6 +664,28 @@ it("再読み込み中に追記すると帯と入力が残り、保持中にさ�
   expect(await saveOutcome()).toBeUndefined();
 });
 
+it.each([keepId, reloadId])(
+  "同じ欄の帯の差替え後に %s の読取りが戻っても保存・破棄しない",
+  async (action) => {
+    await mountDetails();
+    await createConflict();
+    const finish = await startDelayedAction(action);
+    const store = useExternalWriteStore.getState();
+    const next = { ...store.conflicts[0]! };
+    act(() => {
+      store.shiftConflict(next.documentKey!);
+      store.pushConflict(next);
+    });
+    await finish();
+    await elapse();
+    expect(textEditor().getText()).toBe(local);
+    expect(savedDetail()).toMatchObject({ value: doc(remote), version: 2 });
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(await saveOutcome()).toEqual(expectedSaveFailure);
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+  },
+);
+
 it("二つの欄で同時に競合しても、一方の保持はもう一方の行と帯に触れない", async () => {
   seedField(neighborId, "服装", 1);
   await mountDetails();

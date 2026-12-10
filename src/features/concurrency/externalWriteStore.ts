@@ -1,8 +1,10 @@
 import { create } from "zustand";
 import {
+  detailDraftKey,
   encodeDocumentKey,
   type DocumentKey,
 } from "@/features/editor/document/documentKey";
+import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
 import {
   clearExternalEditConflictRegistry,
   registerExternalEditConflict,
@@ -100,6 +102,45 @@ export const useExternalWriteStore = create<ExternalWriteState>((set, get) => ({
     set({ conflicts: [], reloadNonce: {} });
   },
 }));
+
+/** 読取りの前後で、押下の対象（詳細欄では併存し得る専用帯も）を照合する。 */
+export function captureConflictChoice(
+  document: DocumentKey,
+  includeDraft = false,
+) {
+  const key = externalDocumentStateKey(document);
+  const draftKey =
+    includeDraft && (document.kind === "snippet" || document.kind === "codex")
+      ? externalDocumentStateKey(detailDraftKey(document))
+      : null;
+  const find = (key: string | null) =>
+    key === null
+      ? undefined
+      : useExternalWriteStore
+          .getState()
+          .conflicts.find(
+            (item) =>
+              externalDocumentStateKey(item.documentKey ?? item.sceneId) ===
+              key,
+          );
+  const conflict = find(key);
+  const draft = find(draftKey);
+  return {
+    conflict,
+    draft,
+    assertCurrent() {
+      if (find(key) !== conflict || find(draftKey) !== draft) {
+        throw new AlreadyNotifiedSaveError("Conflict choice changed");
+      }
+    },
+    // 中央への委譲が不要なら、共有帯を終えて後着の専用帯で選び直せる。
+    supersededByDraft() {
+      const next = find(draftKey);
+      return !!conflict && find(key) === conflict && !!next && next !== draft;
+    },
+    hasConflict: () => !!find(key) || !!find(draftKey),
+  };
+}
 
 /** 押下後に同じキーで登録された別の競合には、解除も再読込も渡さない。 */
 export function completeConflictChoice(

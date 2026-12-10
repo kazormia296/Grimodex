@@ -20,6 +20,7 @@ import {
   isEditorComposing,
 } from "@/features/editor/pendingForeshadowRefresh";
 import {
+  captureConflictChoice,
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
@@ -1021,15 +1022,22 @@ export function useEditorPaneSave({
     setIsDirtyRef,
   ]);
 
-  const keepDraftOnlyRef = useRef<{ needsBodyChoice: boolean } | null>(null);
+  const detailKeepRef = useRef<{
+    draftOnly?: true;
+    needsBodyChoice: boolean;
+  } | null>(null);
   const handleKeepExternalEdit = useCallback(async () => {
-    const detailKeep = keepDraftOnlyRef.current;
-    keepDraftOnlyRef.current = null;
+    const detailKeep = detailKeepRef.current;
+    detailKeepRef.current = null;
     const snapshot = mutationGate.captureSave();
     if (!snapshot) {
       throw new Error("The editor document is not loaded");
     }
 
+    const choice = captureConflictChoice(
+      documentKeyFromBinding(snapshot.binding),
+      !!detailKeep,
+    );
     let persistedBinding = snapshot.binding;
     // 項目・段階・断片・出来事は、版と本文を同じ 1 回の読みから取る（一覧は絞り込みで入れ替わる）。
     let storedRow: { content: string | null } | undefined;
@@ -1060,7 +1068,8 @@ export function useEditorPaneSave({
       if (!row) {
         throw new Error(`Codex document '${binding.id}' no longer exists`);
       }
-      if (detailKeep && isDirtyRef.current) {
+      if (detailKeep?.draftOnly && isDirtyRef.current) {
+        choice.assertCurrent();
         // 段階の本文は読み込み時の内容と照合できないので、中央で選んでもらう。
         useExternalWriteStore.getState().pushConflict({
           documentKey: documentKeyFromBinding(binding),
@@ -1094,6 +1103,7 @@ export function useEditorPaneSave({
       persistedBinding = { ...snapshot.binding, loadedVersion: version };
     }
 
+    choice.assertCurrent();
     if (!mutationGate.advancePeerSave(persistedBinding)) {
       throw new Error(
         "The editor document changed while resolving the conflict",
@@ -1154,10 +1164,10 @@ export function useEditorPaneSave({
     return registerStandaloneKeepMine(
       activeLoadedDocumentKey,
       async (draftOnly) => {
-        const detailKeep = draftOnly ? { needsBodyChoice: false } : null;
-        keepDraftOnlyRef.current = detailKeep;
+        const detailKeep = { draftOnly, needsBodyChoice: false };
+        detailKeepRef.current = detailKeep;
         await handleKeepExternalEdit();
-        return detailKeep?.needsBodyChoice;
+        return draftOnly ? detailKeep.needsBodyChoice : undefined;
       },
       phaseIdOverride !== undefined,
       () => isDirtyRef.current,

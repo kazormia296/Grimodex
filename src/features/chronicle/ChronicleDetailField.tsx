@@ -36,6 +36,7 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
+  captureConflictChoice,
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
@@ -121,8 +122,11 @@ export function ChronicleDetailField({
   const editGenerationRef = useRef(0);
   const compositionGenerationRef = useRef(0);
   const composingRef = useRef(false);
-  /** 「保持」で書く間は、押した時の編集の世代。 */
-  const keepGenerationRef = useRef<number | null>(null);
+  /** 「保持」の書込みキューでも、押した帯と入力世代を照合する。 */
+  const keepRef = useRef<{
+    generation: number;
+    assertCurrent: () => void;
+  } | null>(null);
   const editorInstanceIdRef = useRef(createEditorInstanceId("event-mini"));
   /** 中央がこの本文を持つ間と、その後の読み直しまで true。受け渡しの hook が設定する。 */
   const bodyBlockedRef = useRef(false);
@@ -135,13 +139,14 @@ export function ChronicleDetailField({
   const externalReloadNonce = useExternalWriteStore(
     (state) => state.reloadNonce[documentStateKey] ?? 0,
   );
-  const hasExternalConflict = useExternalWriteStore((state) =>
-    state.conflicts.some(
+  const conflict = useExternalWriteStore((state) =>
+    state.conflicts.find(
       (conflict) =>
         externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId) ===
         documentStateKey,
     ),
   );
+  const hasExternalConflict = !!conflict;
   const seenExternalReloadRef = useRef(externalReloadNonce);
 
   const applyPersistedReload = useCallback(
@@ -272,7 +277,7 @@ export function ChronicleDetailField({
       const saveGeneration = editGenerationRef.current;
       const detail = contentRef.current;
       const baseVersion = loadedVersionRef.current;
-      const keepGeneration = keepGenerationRef.current;
+      const keep = keepRef.current;
       // 欄が外れた後のやり直し、戻した下書き、触らず「保持」した後の最初の保存、手元より
       // 新しい版の行を見た後の保存は、土台の詳細が変わっていたら書かない。パネルは版を
       // 大きい方で書くので、版の衝突では上書きが止まらない。読みと書きは順番待ちの中で行う。
@@ -280,8 +285,9 @@ export function ChronicleDetailField({
         const latest = await getEvent(getCurrentProjectId(), event.id);
         if (!latest) throw new Error(`Event '${event.id}' no longer exists`);
         const currentDetail = latest.detail ?? "";
-        if (keepGeneration !== null) {
-          assertUntouchedSince(keepGeneration);
+        if (keep) {
+          keep.assertCurrent();
+          assertUntouchedSince(keep.generation);
           // 保持を選んだ時の詳細を、外れた後の比較の土台にする。
           savedDetailRef.current = currentDetail;
         } else if (
@@ -313,7 +319,7 @@ export function ChronicleDetailField({
         ...(options?.preexistingDraft === true
           ? { preexistingDraft: true }
           : {}),
-        ...(keepGeneration !== null ||
+        ...(keep !== null ||
         retiredRef.current ||
         verifyBaseRef.current ||
         rowVersionRef.current > loadedVersionRef.current
@@ -354,9 +360,9 @@ export function ChronicleDetailField({
   const { schedule, cancel, pause, resume, flush } = autoSave;
 
   useEffect(() => {
-    if (hasExternalConflict) pause();
+    if (conflict) pause();
     else resume();
-  }, [hasExternalConflict, pause, resume]);
+  }, [conflict, pause, resume]);
 
   useDetachedDraft<string>(`chronicle-event:${event.id}:detail`, autoSave, {
     read: () => ({ value: contentRef.current, base: savedDetailRef.current }),
@@ -385,6 +391,7 @@ export function ChronicleDetailField({
   }, [event.id, event.projectId]);
 
   const handleKeepMine = useCallback(async () => {
+    const choice = captureConflictChoice(documentKey);
     const owner = keepOwnerRef.current;
     const authority = captureMutationAuthority(
       getCurrentProjectId(),
@@ -394,6 +401,7 @@ export function ChronicleDetailField({
     const compositionGeneration = compositionGenerationRef.current;
     const titleActivity = readTitleActivity?.();
     const assertCurrentOwner = () => {
+      choice.assertCurrent();
       if (
         owner === null ||
         keepOwnerRef.current !== owner ||
@@ -429,20 +437,19 @@ export function ChronicleDetailField({
       detailDirtyRef.current &&
       !isSameDetail(contentRef.current, savedDetailRef.current)
     ) {
-      keepGenerationRef.current = generation;
+      keepRef.current = { generation, assertCurrent: choice.assertCurrent };
       try {
         resume();
         schedule();
         await flush();
       } catch (error) {
-        // 打ち足した分は、帯を残したまま自動で書かない。
-        if (editGenerationRef.current !== generation || composingRef.current) {
+        if (editGenerationRef.current !== generation || composingRef.current)
           pause();
-        }
         throw error;
       } finally {
-        keepGenerationRef.current = null;
+        keepRef.current = null;
       }
+      choice.assertCurrent();
     } else {
       // 触っていない本文は書かず、外の変更を残す。土台は動かさず、次の保存は照合する。
       verifyBaseRef.current = true;

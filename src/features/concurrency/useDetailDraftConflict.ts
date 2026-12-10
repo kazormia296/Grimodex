@@ -4,7 +4,6 @@ import {
   type DetailDraftSource,
 } from "@/features/editor/document/documentKey";
 import {
-  completeConflictChoice,
   externalDocumentStateKey,
   type ExternalEditConflict,
   isDraftConflict,
@@ -36,7 +35,10 @@ export function useDropPhaseDraftConflicts(entryId: string): void {
  * 詳細欄が自分の下書きの衝突（`detailDraftKey`）を読む。帯を出すのはこの欄だけ
  * なので、外れる時に片付ける（下書きは、戻し直す時にもう一度確かめる）。
  */
-export function useDetailDraftConflict(documentKey: DetailDraftSource | null) {
+export function useDetailDraftConflict(
+  documentKey: DetailDraftSource | null,
+  owner: "document" | "allPhases" = "document",
+) {
   const draftKey = useMemo(
     () => (documentKey ? detailDraftKey(documentKey) : null),
     [documentKey],
@@ -45,24 +47,20 @@ export function useDetailDraftConflict(documentKey: DetailDraftSource | null) {
   const matches = (conflict: ExternalEditConflict) =>
     externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId) ===
     stateKey;
-  const conflicted = useExternalWriteStore((state) =>
-    state.conflicts.some(matches),
+  const conflict = useExternalWriteStore((state) =>
+    state.conflicts.find(matches),
   );
   const reloadNonce = useExternalWriteStore((state) =>
     stateKey ? (state.reloadNonce[stateKey] ?? 0) : 0,
   );
-  // 保持・再読込は押下時の実体だけを片付ける。離脱はその欄のキーを片付ける。
-  const captureDrop = () => {
-    const conflict = useExternalWriteStore.getState().conflicts.find(matches);
-    return () => {
-      if (conflict) completeConflictChoice(conflict, "keep");
-    };
-  };
+  // 全段階の所有者では、表示段階の変更は離脱ではない。
+  const cleanupKey = owner === "document" ? stateKey : null;
   useEffect(
     () => () => {
-      if (stateKey) useExternalWriteStore.getState().shiftConflict(stateKey);
+      if (cleanupKey)
+        useExternalWriteStore.getState().shiftConflict(cleanupKey);
     },
-    [stateKey],
+    [cleanupKey],
   );
-  return { draftKey, conflicted, reloadNonce, captureDrop };
+  return { draftKey, conflict, reloadNonce };
 }

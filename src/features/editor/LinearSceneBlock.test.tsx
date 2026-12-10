@@ -66,8 +66,10 @@ vi.mock("@tiptap/react", async (importOriginal) => {
 });
 
 const mockSaveBeatsOnly = vi.hoisted(() => vi.fn());
+const mockGetSceneVersion = vi.hoisted(() => vi.fn());
 vi.mock("@/features/tree/api", () => ({
   loadSceneFull: mockLoadSceneFull,
+  getSceneVersion: mockGetSceneVersion,
   saveSceneBeatsOnly: mockSaveBeatsOnly,
 }));
 vi.mock("@/features/agent-writes/prose", () => ({
@@ -279,11 +281,6 @@ vi.mock("@/features/editor/editorSessionStore", () => ({
       dirtyDocumentIds: mockDirtyTabIds,
     }),
   },
-}));
-// conflict バナーは i18n + tabStore に依存するので描画だけ落とす
-// (バナー自体の挙動は ExternalEditConflictBanner 側の責務)。
-vi.mock("@/features/editor/ExternalEditConflictBanner", () => ({
-  ExternalEditConflictBanner: () => null,
 }));
 
 class StubResizeObserver {
@@ -1551,6 +1548,44 @@ describe("LinearSceneBlock: 未配置ビートだけの変更", () => {
         editor?.setEditable(!forceReadOnly, false);
       });
     }
+  });
+
+  it("連続表示の保持を読む間に帯が替わったら保存基底を進めない", async () => {
+    const view = await renderLoaded();
+    const documentKey = {
+      kind: "tree",
+      id: SCENE_ID,
+      storage: "database",
+    } as const;
+    const store = useExternalWriteStore.getState();
+    const conflict = {
+      documentKey,
+      sceneId: SCENE_ID,
+      domain: "prose",
+      opType: "update",
+      entityId: SCENE_ID,
+    };
+    addBeat();
+    act(() => store.pushConflict(conflict));
+    let finish!: (version: number) => void;
+    mockGetSceneVersion.mockReturnValueOnce(
+      new Promise<number>((done) => {
+        finish = done;
+      }),
+    );
+    await act(async () => view.getByTestId("external-edit-keep").click());
+    expect(mockGetSceneVersion).toHaveBeenCalledWith(SCENE_ID);
+    const next = { ...conflict };
+    await act(async () => {
+      store.shiftConflict(documentKey);
+      store.pushConflict(next);
+      finish(9);
+    });
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+    act(() => store.shiftConflict(documentKey));
+    await act(async () => autoSaveCtl.last!.flush());
+    expect(mockPersist.mock.lastCall?.[2]).toMatchObject({ baseVersion: 0 });
+    view.unmount();
   });
 
   it("外部の書き換えとの競合で止めている間は自動保存しない", async () => {

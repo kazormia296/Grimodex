@@ -81,6 +81,8 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
+  captureConflictChoice,
+  completeConflictChoice,
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
@@ -190,6 +192,7 @@ export function SnippetDetailContent({
   const cancelAutoSaveRef = useRef<() => void>(() => {});
   /** 中央がこの本文を持つ間と、その後の読み直しまで true。受け渡しの hook が設定する。 */
   const bodyBlockedRef = useRef(false);
+  const keepCheckRef = useRef<(() => void) | null>(null);
   /** 描画の値と、再描画の前の登録の両方を見る。 */
   const isBodyBlockedNow = useCallback(
     () => bodyBlockedRef.current || isCenterBodyClaimed("snippet", snippet.id),
@@ -210,17 +213,16 @@ export function SnippetDetailContent({
   const externalReloadNonce = useExternalWriteStore(
     (state) => state.reloadNonce[documentStateKey] ?? 0,
   );
-  const hasSharedConflict = useExternalWriteStore((state) =>
-    state.conflicts.some(
+  const sharedConflict = useExternalWriteStore((state) =>
+    state.conflicts.find(
       (conflict) =>
         externalDocumentStateKey(conflict.documentKey ?? conflict.sceneId) ===
         documentStateKey,
     ),
   );
   const draft = useDetailDraftConflict(documentKey);
-  const hasExternalConflict = hasSharedConflict || draft.conflicted;
   const draftConflictKey =
-    draft.conflicted && !hasSharedConflict ? draft.draftKey : null;
+    draft.conflict && !sharedConflict ? draft.draftKey : null;
   const seenExternalReloadRef = useRef({
     stateKey: documentStateKey,
     nonce: externalReloadNonce,
@@ -668,6 +670,7 @@ export function SnippetDetailContent({
       const content = editor && !editor.isDestroyed
         ? editor.getHTML()
         : latestContentRef.current;
+      keepCheckRef.current?.();
       const saveGeneration = editGenerationRef.current;
       const saveTitle = titleDirtyRef.current;
       // 読めない本文の間は、editor の中身で原文を上書きしない。
@@ -901,12 +904,14 @@ export function SnippetDetailContent({
   }, [editor, snippet.id]);
 
   useLayoutEffect(() => {
+    const hasExternalConflict = sharedConflict || draft.conflict;
     if (hasExternalConflict || isReloading) pauseAutoSave();
     else resumeAutoSave();
     if (isReloading && !hasExternalConflict) return resumeAutoSave;
   }, [
     documentKey,
-    hasExternalConflict,
+    sharedConflict,
+    draft.conflict,
     isReloading,
     pauseAutoSave,
     resumeAutoSave,
@@ -957,7 +962,10 @@ export function SnippetDetailContent({
   });
 
   const handleKeepMine = useCallback(async () => {
+    const choice = captureConflictChoice(documentKey, true);
     const latest = await getSnippet(getCurrentProjectId(), snippet.id);
+    if (!bodyBlockedRef.current && choice.supersededByDraft()) return;
+    choice.assertCurrent();
     if (!latest) {
       throw new Error(`Snippet '${snippet.id}' no longer exists`);
     }
@@ -988,13 +996,23 @@ export function SnippetDetailContent({
         .getState()
         .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
     }
-    resumeAutoSave();
     if (titleChanged || (!bodyBlockedRef.current && contentChanged)) {
-      scheduleAutoSave();
-      await flushAutoSave();
+      keepCheckRef.current = choice.assertCurrent;
+      try {
+        resumeAutoSave();
+        scheduleAutoSave();
+        await flushAutoSave();
+      } finally {
+        keepCheckRef.current = null;
+      }
+      choice.assertCurrent();
     }
     // 本文は中央が持つ。題を書き切った後に、中央に版を取り直させて保存させる。
-    if (bodyBlockedRef.current) await keepMineInStandaloneEditor(documentKey);
+    if (bodyBlockedRef.current) {
+      await keepMineInStandaloneEditor(documentKey);
+      choice.assertCurrent();
+    }
+    if (choice.draft) completeConflictChoice(choice.draft, "keep");
   }, [
     documentKey,
     draftBase,
@@ -1080,9 +1098,7 @@ export function SnippetDetailContent({
             setIsReloading(true);
             return bumpReloadNonce(draftConflictKey);
           }
-          const dropDraft = draft.captureDrop();
           await handleKeepMine();
-          dropDraft();
         }}
       />
       {/* ===== Header (Codex-aligned) ===== */}

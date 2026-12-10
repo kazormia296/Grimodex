@@ -1989,6 +1989,29 @@ describe(
       expect(stored(d.a, "summary")).toBe("outside.");
     });
 
+    it("項目の保持を読む間に共有帯が替わると要約と中央本文を書かない", async () => {
+      const { d, detail } = await bannerBesideCenter("summary");
+      pushShared(d);
+      const read = gate();
+      const started = gate();
+      reads.hold = read.promise;
+      reads.onHold = started.open;
+      await act(async () => fireEvent.click(banner(detail, "keep")!));
+      await started.promise;
+      const saves = h.saves.length;
+      act(() => {
+        useExternalWriteStore.getState().shiftConflict(d.key);
+        pushShared(d);
+      });
+      reads.hold = null;
+      await act(async () => read.open());
+      await waitFor(() => expect(banner(detail, "keep")).toBeEnabled());
+      expect(h.saves).toHaveLength(saves);
+      expect(stored(d.a, "summary")).toBe("outside.");
+      expect(shown(detail, "summary")).toBe("[D]");
+      expect(useExternalWriteStore.getState().conflicts).toHaveLength(2);
+    });
+
     it("外の衝突の帯で「保持」を選ぶと、下書きの衝突も残らない", async () => {
       const { d, detail } = await bannerBesideCenter("summary");
       pushShared(d);
@@ -2954,6 +2977,78 @@ describe(
         .getState()
         .conflicts.map((conflict) => conflict.documentKey);
 
+    it("共有帯の押下直前に専用帯が届いたら要約だけを保存し、中央に本文の選択を残す", async () => {
+      const { a } = seed();
+      seedPhase(a);
+      const center = await openTab(a, "phase.");
+      const detail = await openDetail(a, "phase.", false);
+      await type(center.editor, "[C]");
+      await edit(detail, "summary");
+      h.phase = {
+        ...h.phase!,
+        contentOverride: pmDoc("outside body"),
+        version: 1,
+      };
+      pushOther(a, "phase-1");
+      const shared = useExternalWriteStore.getState().conflicts[0]!;
+      const keep = button(detail, "keep")!;
+      await act(async () => {
+        useExternalWriteStore.getState().pushConflict({
+          ...shared,
+          documentKey: detailDraftKey(phaseKey(a)),
+        });
+        fireEvent.click(keep);
+      });
+      await waitStored("summary", "s0[S]");
+      await waitFor(() =>
+        expect(useExternalWriteStore.getState().conflicts).toEqual([shared]),
+      );
+      await act(async () => flushAllAutoSaves().catch(() => {}));
+      expect(stored("content")).toBe("outside body");
+      expect(center.editor.getText()).toBe("phase.[C]");
+    });
+
+    it("ほかの段階の共有帯を解いた後も保持中に届いた専用帯と台帳が残る", async () => {
+      const { a } = seed();
+      seedPhase(a);
+      const detail = await openDetail(a, "phase.");
+      pushOther(a, "phase-1");
+      const store = useExternalWriteStore.getState();
+      const draft = {
+        ...store.conflicts[0]!,
+        documentKey: detailDraftKey(phaseKey(a)),
+      };
+      const read = gate();
+      const started = gate();
+      h.phaseReadGate = () => {
+        started.open();
+        return read.promise;
+      };
+      await act(async () => fireEvent.click(button(detail, "keep")!));
+      await started.promise;
+      act(() => store.pushConflict(draft));
+      pushOther(a, "phase-other");
+      h.phaseReadGate = null;
+      await act(async () => read.open());
+      await waitFor(() =>
+        expect(conflictKeys()).not.toContainEqual(phaseKey(a)),
+      );
+      await act(async () => fireEvent.click(button(detail, "reload")!));
+      await waitFor(() =>
+        expect(conflictKeys()).not.toContainEqual({
+          ...phaseKey(a),
+          phaseId: "phase-other",
+        }),
+      );
+      expect(useExternalWriteStore.getState().conflicts[0]).toBe(draft);
+      expect(hasExternalEditConflictForId(a)).toBe(true);
+      act(() => useCodexStore.getState().setPreviewPhase(a, "phase-other"));
+      expect(useCodexStore.getState().previewPhaseByEntry[a]).toBeUndefined();
+      expect(button(detail, "keep")).toBeEnabled();
+      detail.unmount();
+      expect(hasExternalEditConflictForId(a)).toBe(false);
+    });
+
     it.each([
       ["詳細欄だけの帯から", false],
       ["後から共有の帯も届いた時に", true],
@@ -3035,6 +3130,40 @@ describe(
           { timeout: 8_000 },
         );
       }
+
+      it("中央が版を読む間に帯が替わったら次の保存基底を進めない", async () => {
+        const { a } = seed();
+        seedPhase(a);
+        const center = await openTab(a, "phase.");
+        await type(center.editor, "[C]");
+        h.phase = {
+          ...h.phase!,
+          contentOverride: pmDoc("outside body"),
+          version: 1,
+        };
+        pushOther(a, "phase-1");
+        const store = useExternalWriteStore.getState();
+        const next = { ...store.conflicts[0]! };
+        const read = gate();
+        const started = gate();
+        h.phaseReadGate = () => {
+          started.open();
+          return read.promise;
+        };
+        await act(async () => fireEvent.click(button(center.view, "keep")!));
+        await started.promise;
+        act(() => {
+          store.shiftConflict(phaseKey(a));
+          store.pushConflict(next);
+        });
+        h.phaseReadGate = null;
+        await act(async () => read.open());
+        expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+        // 別の面で解決して保存を再開しても、古い押下で読み取った版では書けない。
+        act(() => store.shiftConflict(phaseKey(a)));
+        await act(async () => flushAllAutoSaves().catch(() => {}));
+        expect(stored("content")).toBe("outside body");
+      });
 
       it.each([
         ["編集中の内容を保持", "keep", "phase.[C]"],

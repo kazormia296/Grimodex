@@ -2,7 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { JSONContent } from "@tiptap/core";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import {
+  captureConflictChoice,
+  completeConflictChoice,
+  useExternalWriteStore,
+} from "@/features/concurrency/externalWriteStore";
 import { useDetailDraftConflict } from "@/features/concurrency/useDetailDraftConflict";
 import { ExternalEditConflictBanner } from "@/features/editor/ExternalEditConflictBanner";
 import {
@@ -132,8 +136,9 @@ export function useDetailRowSave({
     () => ({ kind: "codex" as const, id, phaseId: null }),
     [id],
   );
-  const { draftKey, conflicted, captureDrop } =
+  const { draftKey, conflict: draftConflict } =
     useDetailDraftConflict(documentKey);
+  const keepCheckRef = useRef<(() => void) | null>(null);
   const [value, setValue] = useState(initial.value ?? "");
   const [editorKey, setEditorKey] = useState(0);
   const valueRef = useRef(value);
@@ -167,6 +172,7 @@ export function useDetailRowSave({
 
   const autoSave = useAutoSave(
     async (options) => {
+      keepCheckRef.current?.();
       const snapshot = valueRef.current;
       const base = baseRef.current;
       const opts = options?.preexistingDraft
@@ -187,6 +193,7 @@ export function useDetailRowSave({
             normalize(latest.value) !== normalize(base.value)
           )
             return conflict();
+          keepCheckRef.current?.();
           return write(snapshot, latest.version, latest.value, opts).catch(
             (retryError: unknown) => {
               if (isConflict(retryError)) return conflict();
@@ -219,9 +226,9 @@ export function useDetailRowSave({
   }, [followInitial, incoming, version, missing, status]);
 
   useEffect(() => {
-    if (conflicted || baseRef.current.conflicted) pause();
+    if (draftConflict || baseRef.current.conflicted) pause();
     else resume();
-  }, [conflicted, pause, resume]);
+  }, [draftConflict, pause, resume]);
 
   useDetachedDraft<typeof baseRef.current>(detachedKey, autoSave, {
     read: () => ({
@@ -240,30 +247,37 @@ export function useDetailRowSave({
     },
   });
 
-  const banner = conflicted && draftKey && (
+  const banner = draftConflict && draftKey && (
     <ExternalEditConflictBanner
       nodeId={id}
       documentKey={draftKey}
       onKeepMine={async () => {
+        const choice = captureConflictChoice(draftKey);
         const latest = await read();
+        choice.assertCurrent();
         if (retired.current)
           throw new AlreadyNotifiedSaveError(conflictMessage);
         baseRef.current = { ...latest, conflicted: true };
+        keepCheckRef.current = choice.assertCurrent;
         resume();
         try {
           await flush();
         } catch (error) {
           pause();
           throw error;
+        } finally {
+          keepCheckRef.current = null;
         }
+        choice.assertCurrent();
         if (retired.current)
           throw new AlreadyNotifiedSaveError(conflictMessage);
         discardDetachedDrafts(detachedKey);
       }}
       onReload={async () => {
-        const drop = captureDrop();
+        const choice = captureConflictChoice(draftKey);
         const generation = editGeneration.current;
         const latest = await read();
+        choice.assertCurrent();
         if (retired.current || generation !== editGeneration.current) {
           throw new AlreadyNotifiedSaveError(conflictMessage);
         }
@@ -272,8 +286,8 @@ export function useDetailRowSave({
         baseRef.current = latest;
         replace(latest.value ?? "");
         onSaved?.(latest);
-        drop();
-        resume();
+        if (choice.conflict) completeConflictChoice(choice.conflict, "keep");
+        if (!choice.hasConflict()) resume();
       }}
     />
   );
@@ -296,7 +310,7 @@ export function useDetailRowSave({
   };
 
   return {
-    hasDraft: status() !== "clean" || conflicted,
+    hasDraft: status() !== "clean" || !!draftConflict,
     value,
     editorKey,
     banner,

@@ -50,6 +50,8 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
+  captureConflictChoice,
+  completeConflictChoice,
   externalDocumentStateKey,
   useExternalWriteStore,
   isDraftConflict,
@@ -280,7 +282,7 @@ export function DetailsTab({
       ? (state.reloadNonce[phaseSessionDocumentStateKey] ?? 0)
       : 0,
   );
-  const draft = useDetailDraftConflict(phaseSessionDocumentKey);
+  const draft = useDetailDraftConflict(phaseSessionDocumentKey, "allPhases");
   const rootRef = useRef<HTMLDivElement>(null);
   const readComposition = useCompositionActivity(rootRef);
   useDropPhaseDraftConflicts(entry.id);
@@ -397,6 +399,7 @@ export function DetailsTab({
       initialVersion: number,
       data: Parameters<typeof updatePhase>[1],
       context?: QuiescenceProviderFlushOptions,
+      assertChoice?: () => void,
     ) => {
       if (!phaseVersionsRef.current.has(phaseId)) {
         phaseVersionsRef.current.set(phaseId, initialVersion);
@@ -410,6 +413,7 @@ export function DetailsTab({
       const run = prior
         .catch(() => {})
         .then(async () => {
+          assertChoice?.();
           let failureCause: unknown;
           const baseVersion =
             phaseVersionsRef.current.get(phaseId) ?? initialVersion;
@@ -818,8 +822,11 @@ export function DetailsTab({
   ]);
 
   const handlePhaseKeepMine = useCallback(async () => {
-    if (!phaseSessionId) return;
+    if (!phaseSessionId || !phaseSessionDocumentKey) return;
+    const choice = captureConflictChoice(phaseSessionDocumentKey, true);
     const { latest, editState } = await refreshPhaseBinding(phaseSessionId);
+    if (!bodyWriteBlocked && choice.supersededByDraft()) return;
+    choice.assertCurrent();
     if (latest) {
       phaseVersionsRef.current.set(phaseSessionId, latest.version ?? 0);
     }
@@ -847,34 +854,46 @@ export function DetailsTab({
       }
     }
     clearPhaseDirtyIfSettled(phaseSessionId);
-    if (bodyWriteBlocked && phaseSessionDocumentKey) {
+    if (bodyWriteBlocked) {
       // base の帯と同じ順：要約を書き切ってから、中央に版を取り直させる。
       const summaryDraft = pendingPhaseSummariesRef.current.get(phaseSessionId);
       if (summaryDraft) {
-        await persistPhasePatch(phaseSessionId, summaryDraft.initialVersion, {
-          summaryOverride: summaryDraft.value,
-        });
+        await persistPhasePatch(
+          phaseSessionId,
+          summaryDraft.initialVersion,
+          {
+            summaryOverride: summaryDraft.value,
+          },
+          undefined,
+          choice.assertCurrent,
+        );
         const pending = pendingPhaseSummariesRef.current;
         settlePhaseDraft(pending, phaseSessionId, summaryDraft);
         if (pending.size === 0) cancelPhaseSummarySave();
         clearPhaseDirtyIfSettled(phaseSessionId);
       }
-      return keepMineInStandaloneEditor(
+      choice.assertCurrent();
+      const needsBodyChoice = await keepMineInStandaloneEditor(
         phaseSessionDocumentKey,
-        draft.conflicted,
+        !!choice.draft,
       );
-    }
-    if (pendingPhaseSummariesRef.current.has(phaseSessionId)) {
-      schedulePhaseSummarySave();
-    }
-    if (pendingPhaseContentsRef.current.has(phaseSessionId)) {
-      schedulePhaseContentSave();
+      // 専用帯だけなら中央がここで共有帯を新設する。
+      if (!needsBodyChoice) choice.assertCurrent();
+      if (choice.draft) completeConflictChoice(choice.draft, "keep");
+      if (needsBodyChoice && choice.conflict) {
+        throw new AlreadyNotifiedSaveError("The shared conflict is still open");
+      }
+    } else {
+      if (pendingPhaseSummariesRef.current.has(phaseSessionId))
+        schedulePhaseSummarySave();
+      if (pendingPhaseContentsRef.current.has(phaseSessionId))
+        schedulePhaseContentSave();
+      if (choice.draft) completeConflictChoice(choice.draft, "keep");
     }
   }, [
     bodyWriteBlocked,
     cancelPhaseSummarySave,
     clearPhaseDirtyIfSettled,
-    draft.conflicted,
     persistPhasePatch,
     phaseSessionDocumentKey,
     phaseSessionId,
@@ -1040,21 +1059,7 @@ export function DetailsTab({
               : phaseSessionDocumentKey
           }
           editorInstanceId={phaseEditorInstanceIdRef.current}
-          // 共有の帯で保持を選んだ時も、下書きの衝突を残さない。
-          onKeepMine={async () => {
-            const dropDraft = draft.captureDrop();
-            const needsBodyChoice = await handlePhaseKeepMine();
-            dropDraft();
-            if (
-              needsBodyChoice &&
-              entryPhaseConflict &&
-              !isDraftConflict(entryPhaseConflict)
-            ) {
-              throw new AlreadyNotifiedSaveError(
-                "The shared conflict is still open",
-              );
-            }
-          }}
+          onKeepMine={handlePhaseKeepMine}
           onReload={handlePhaseReload}
         />
       )}

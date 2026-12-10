@@ -48,6 +48,7 @@ const documentKey = { kind: "snippet", id: snippet.id } as const;
 const banner = "external-edit-conflict";
 const draftTitle = "手元の題";
 let row: Snippet;
+let holdRead: (() => Promise<void>) | undefined;
 
 function versionMismatch(id = snippet.id, base = 3, actual = 7) {
   return `Snippet '${id}' version conflict: expected ${base} but database has ${actual}`;
@@ -114,6 +115,7 @@ const runDebounce = () => act(() => vi.advanceTimersByTimeAsync(2_000));
 beforeEach(() => {
   vi.useFakeTimers();
   write.mockClear();
+  holdRead = undefined;
   row = { ...snippet, title: "外の題", version: 7 };
   publishCurrentProjectId(snippet.projectId);
   setCurrentWorkspaceIdentity(workspace);
@@ -128,6 +130,7 @@ beforeEach(() => {
     ) => {
       if (cmd === "snippet_update") return write(args.payload);
       if (cmd === "db_execute") {
+        if (/from "snippets"/.test(args.sql ?? "")) await holdRead?.();
         const columns = getTableColumns(snippets);
         const data = Object.fromEntries(
           Object.entries(columns).map(([key, column]) => [
@@ -196,6 +199,58 @@ describe("断片の詳細欄の保存競合", () => {
     });
     expect(detail.queryByTestId(banner)).not.toBeInTheDocument();
   });
+
+  it.each(["共有の差替え", "専用の差替え", "専用の後着", "専用から共有の後着"])(
+    "保持の読取り中の%sでは新しい帯を選ぶまで題を書かない",
+    async (scenario) => {
+      const detail = openDetail();
+      detail.editTitle();
+      const store = useExternalWriteStore.getState();
+      const shared = {
+        documentKey,
+        sceneId: snippet.id,
+        domain: "snippet",
+        opType: "update",
+        entityId: snippet.id,
+      };
+      const draft = { ...shared, documentKey: detailDraftKey(documentKey) };
+      const next = { ...(scenario.includes("共有") ? shared : draft) };
+      act(() => {
+        if (scenario !== "専用から共有の後着") store.pushConflict(shared);
+        if (scenario === "専用の差替え" || scenario === "専用から共有の後着")
+          store.pushConflict(draft);
+      });
+      let finish!: () => void;
+      const read = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      holdRead = vi.fn(() => read);
+      await act(async () =>
+        fireEvent.click(detail.getByTestId("external-edit-keep")),
+      );
+      expect(holdRead).toHaveBeenCalledOnce();
+      await act(async () => {
+        if (scenario.endsWith("差替え")) store.shiftConflict(next.documentKey);
+        store.pushConflict(next);
+        row = { ...row, title: "後の題", version: 8 };
+        finish();
+      });
+      await runDebounce();
+      await expect(flushAllAutoSaves()).rejects.toThrow(
+        "unresolved external edit conflict",
+      );
+      expect(write).not.toHaveBeenCalled();
+      expect(row.title).toBe("後の題");
+      expect(detail.title).toHaveValue(draftTitle);
+      expect(useExternalWriteStore.getState().conflicts).toContain(next);
+      expect(hasExternalEditConflictForId(snippet.id)).toBe(true);
+      await act(async () =>
+        fireEvent.click(detail.getByTestId("external-edit-keep")),
+      );
+      expect(write).toHaveBeenCalledOnce();
+      expect(row.title).toBe(draftTitle);
+    },
+  );
 
   it.each(["存続", "差替え", "後から登録", "押下直前に登録"])(
     "共有帯の保持で片付けるのは押下時の専用帯だけ（%s）",

@@ -87,6 +87,8 @@ import {
 } from "@/features/editor/editorSaveRegistry";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import {
+  captureConflictChoice,
+  completeConflictChoice,
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
@@ -310,9 +312,9 @@ export function CodexDetailContent({
     ),
   );
   const draft = useDetailDraftConflict(documentKey);
-  const hasExternalConflict = hasSharedConflict || draft.conflicted;
+  const hasExternalConflict = hasSharedConflict || !!draft.conflict;
   const draftConflictKey =
-    draft.conflicted && !hasSharedConflict ? draft.draftKey : null;
+    draft.conflict && !hasSharedConflict ? draft.draftKey : null;
   const seenExternalReloadRef = useRef({
     stateKey: documentStateKey,
     nonce: externalReloadNonce,
@@ -679,6 +681,7 @@ export function CodexDetailContent({
     async (
       data: Parameters<typeof updateText>[1],
       context?: QuiescenceProviderFlushOptions,
+      assertChoice?: () => void,
     ) => {
       // content を捕捉した呼び手と同じ同期区間で hold を開く（EAR-12）。
       // `writeTailRef` の先行書込みを待つ間に打たれた step も hold に預かり、
@@ -699,6 +702,7 @@ export function CodexDetailContent({
         const outcome = await enqueueVersionedWrite(async (baseVersion) => {
           try {
             await draftBase.assertStillBased(data);
+            assertChoice?.();
             const result = await updateText(entry.id, data, {
               baseVersion,
               ...(data.content !== undefined && timelapseDocumentRef.current
@@ -730,7 +734,7 @@ export function CodexDetailContent({
   );
 
   const persistStructuralPatch = useCallback(
-    (data: Parameters<typeof update>[1]) => {
+    (data: Parameters<typeof update>[1], assertChoice?: () => void) => {
       const patch = { ...data };
       pendingStructuralPatchRef.current = {
         ...pendingStructuralPatchRef.current,
@@ -749,6 +753,7 @@ export function CodexDetailContent({
         if (patch.tagsCache !== undefined) {
           patch.tagsCache = latestTagsCacheRef.current ?? patch.tagsCache;
         }
+        assertChoice?.();
         const outcome = await update(entry.id, patch, { baseVersion });
         if (outcome.persisted) {
           if (typeof patch.name === "string") savedNameRef.current = patch.name;
@@ -1070,7 +1075,10 @@ export function CodexDetailContent({
   });
 
   const handleKeepMine = useCallback(async () => {
+    const choice = captureConflictChoice(documentKey, true);
     const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
+    if (!bodyWriteBlockedRef.current && choice.supersededByDraft()) return;
+    choice.assertCurrent();
     if (!latest) {
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
     }
@@ -1136,7 +1144,10 @@ export function CodexDetailContent({
     delete pendingStructuralPatch.tagsCache;
     pendingStructuralPatchRef.current = { ...pendingStructuralPatch };
     if (Object.keys(pendingStructuralPatch).length > 0) {
-      const outcome = await persistStructuralPatch(pendingStructuralPatch);
+      const outcome = await persistStructuralPatch(
+        pendingStructuralPatch,
+        choice.assertCurrent,
+      );
       if (!outcome.persisted) {
         throw new AlreadyNotifiedSaveError(
           `codex structural save not persisted: ${entry.id}`,
@@ -1145,6 +1156,7 @@ export function CodexDetailContent({
       }
     }
 
+    choice.assertCurrent();
     // 構造の保存が共有の未保存の印を消すので、書く欄があれば付け直す。
     if (local.size > 0) {
       markDirty();
@@ -1165,7 +1177,8 @@ export function CodexDetailContent({
         ...(local.has("summary") && { summary }),
         ...(local.has("notes") && { notes }),
       };
-      if (Object.keys(texted).length > 0) await persistTextPatch(texted);
+      if (Object.keys(texted).length > 0)
+        await persistTextPatch(texted, undefined, choice.assertCurrent);
       // 書けた分の予約だけを捨てる（失敗した時と、待つ間の入力は予約に残る）。
       if (local.has("summary") && summaryRef.current === summary) {
         cancelSummarySave();
@@ -1179,12 +1192,15 @@ export function CodexDetailContent({
           .getState()
           .setDocumentDirty(documentKey, false, editorInstanceIdRef.current);
       }
+      choice.assertCurrent();
       await keepMineInStandaloneEditor(documentKey);
-      return;
+      choice.assertCurrent();
+    } else {
+      if (local.has("summary")) scheduleSummarySave();
+      if (local.has("content")) scheduleContentSave();
+      if (local.has("notes")) scheduleNotesSave();
     }
-    if (local.has("summary")) scheduleSummarySave();
-    if (local.has("content")) scheduleContentSave();
-    if (local.has("notes")) scheduleNotesSave();
+    if (choice.draft) completeConflictChoice(choice.draft, "keep");
   }, [
     cancelContentSave,
     bodyWriteBlockedRef,
@@ -1660,9 +1676,7 @@ export function CodexDetailContent({
             setIsReloading(true);
             return bumpReloadNonce(draftConflictKey);
           }
-          const dropDraft = draft.captureDrop();
           await handleKeepMine();
-          dropDraft();
         }}
       />
       {readOnly && <CodexEditLockBanner />}

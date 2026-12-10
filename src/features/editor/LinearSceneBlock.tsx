@@ -68,6 +68,7 @@ import { subscribeLiveContentRafCoalesced } from "@/features/editor/sceneContent
 import { onSceneVersionHandoff } from "@/features/editor/sceneVersionHandoff";
 import { subscribeSceneBodyHandoff } from "./useEditorPaneSceneVersionHandoff";
 import {
+  captureConflictChoice,
   externalDocumentStateKey,
   useExternalWriteStore,
 } from "@/features/concurrency/externalWriteStore";
@@ -546,9 +547,12 @@ function MountedSceneBlock({
   }, [hasExternalConflict, pause, resume]);
 
   const handleKeepExternalEdit = useCallback(async () => {
-    sceneVersionRef.current = await getSceneVersion(sceneId);
+    const choice = captureConflictChoice(documentKey);
+    const version = await getSceneVersion(sceneId);
+    choice.assertCurrent();
+    sceneVersionRef.current = version;
     schedule();
-  }, [schedule, sceneId]);
+  }, [documentKey, schedule, sceneId]);
 
   const handleReloadExternalEdit = useCallback(() => {
     cancel();

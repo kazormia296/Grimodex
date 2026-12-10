@@ -475,6 +475,21 @@ describe("保持中の詳細欄の切替", () => {
     expect(w.field()).toHaveTextContent(draft);
   }, 20_000);
 
+  it("同じ出来事でも帯の差替え後に戻った保持は本文を書かない", async () => {
+    const w = await startKeep();
+    const store = useExternalWriteStore.getState();
+    const next = { ...store.conflicts[0]! };
+    act(() => {
+      store.shiftConflict(next.documentKey!);
+      store.pushConflict(next);
+    });
+    await w.read.finish();
+    expect(w.writes).toEqual([]);
+    expect(docText(w.row.detail)).toBe(outside);
+    expect(w.field()).toHaveTextContent(draft);
+    expect(useExternalWriteStore.getState().conflicts[0]).toBe(next);
+  }, 20_000);
+
   it("同じ欄なら、保持で打った本文だけを最新の版に保存する", async () => {
     const w = await startKeep();
     const baseVersion = w.row.version;
