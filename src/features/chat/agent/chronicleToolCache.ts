@@ -1,4 +1,5 @@
 import { readCodexNames } from "@/../electron/shared/readDomain/core/chronicleReaders";
+import { db } from "@/db/client";
 import { computeGlobalSceneOrder } from "@/features/codex/phaseResolver";
 import {
   listEvents,
@@ -23,10 +24,9 @@ const eventsLoader = new SharedLoader<EventRow[]>((projectId) =>
 const sceneEventsLoader = new SharedLoader<SceneEventRow[]>((projectId) =>
   listSceneEventsForProject(projectId),
 );
-const codexNamesLoader = new SharedLoader(async (projectId) => {
-  const { db } = await import("@/db/client");
-  return readCodexNames(db, projectId);
-});
+const codexNamesLoader = new SharedLoader((projectId) =>
+  readCodexNames(db, projectId),
+);
 
 // readingOrder は nodes 配列の参照で key する（treeStore は immutable update
 // なので、ツリーが変われば参照も変わり自動的に再計算される）。
