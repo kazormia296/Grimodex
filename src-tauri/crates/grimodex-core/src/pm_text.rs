@@ -1,4 +1,8 @@
-//! ProseMirror document text-length helpers (UTF-16 code units, matching in-app walkPm).
+//! ProseMirror text coordinates and legacy authorship projection (matching in-app walkPm).
+
+use std::{collections::BTreeMap, ops::Range};
+
+use serde_json::{json, Value};
 
 /// UTF-16 code-unit length (matches in-app `String.length` / walkPm positions).
 pub fn utf16_text_len(s: &str) -> i64 {
@@ -34,58 +38,241 @@ pub fn pm_doc_text_len(pm_json: &str) -> i64 {
     walk_pm_text_len(&doc)
 }
 
+#[derive(Clone, Copy)]
+pub enum AuthorshipSource {
+    Human,
+    Ai,
+    Unknown,
+}
+
+/// 文書順の text だけを累積した UTF-16 半開区間 `[from, to)`。
+/// 欄の所属とモデル名（番兵の除外を含む）は呼び手が確定する。
+pub struct LegacyAuthorshipSpan<'a> {
+    pub from: i64,
+    pub to: i64,
+    pub source: AuthorshipSource,
+    pub timestamp: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub chat_message_id: Option<&'a str>,
+    pub trace_id: Option<&'a str>,
+}
+
+#[derive(Debug, Default)]
+pub struct AuthorshipProjection {
+    /// `None` なら元の保存値をそのまま使う。
+    pub updated_json: Option<String>,
+    /// 負・逆順・範囲外・サロゲートペア途中。入力スライス内の添字。
+    pub invalid_ranges: Vec<usize>,
+    /// 数値上の競合に関わる全範囲の添字。不正な非空区間も競合しうる。
+    pub overlapping_ranges: Vec<usize>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("not a structurally valid TipTap JSON document")]
+pub struct InvalidPmDocument;
+
+/// TipTap JSON の未記録の text にだけ旧出典を写す。DB 行の消費は扱わない。
+pub fn project_legacy_authorship(
+    pm_json: &str,
+    spans: &[LegacyAuthorshipSpan<'_>],
+) -> Result<AuthorshipProjection, InvalidPmDocument> {
+    let mut doc: Value = serde_json::from_str(pm_json).map_err(|_| InvalidPmDocument)?;
+    // 必要な UTF-16 境界だけを、連結 text 上の UTF-8 バイト位置に写す。
+    let mut offsets: BTreeMap<_, _> = spans
+        .iter()
+        .flat_map(|span| [(span.from, None), (span.to, None)])
+        .collect();
+    let mut pending = offsets.iter_mut().peekable();
+    let mut record = |units, bytes| {
+        while let Some((position, offset)) = pending.next_if(|(position, _)| **position <= units) {
+            if *position == units {
+                *offset = Some(bytes);
+            }
+        }
+    };
+    let (mut units, mut bytes) = (0, 0);
+    visit_document_text(&doc, true, &mut |text| {
+        for (index, c) in text.char_indices() {
+            record(units, bytes + index);
+            units += c.len_utf16() as i64;
+        }
+        bytes += text.len();
+    })
+    .ok_or(InvalidPmDocument)?;
+    record(units, bytes);
+
+    let mut result = AuthorshipProjection::default();
+    let overlapping = find_overlaps(spans);
+    let mut applicable = Vec::new();
+    let offset = |position| offsets.get(&position).copied().flatten();
+    for (index, span) in spans.iter().enumerate() {
+        if overlapping[index] {
+            result.overlapping_ranges.push(index);
+        }
+        match (offset(span.from), offset(span.to)) {
+            (Some(start), Some(end)) if start <= end => {
+                if start < end && !overlapping[index] {
+                    applicable.push((start..end, span));
+                }
+            }
+            _ => result.invalid_ranges.push(index),
+        }
+    }
+    applicable.sort_unstable_by_key(|(range, _)| range.start);
+    let mut cursor = 0;
+    let mut pending = applicable.as_slice();
+    if project_node_content(&mut doc, &mut cursor, &mut pending) {
+        result.updated_json = Some(doc.to_string());
+    }
+    Ok(result)
+}
+
+fn typed_object(value: &Value) -> Option<&str> {
+    if value.get("attrs").is_some_and(|attrs| !attrs.is_object()) {
+        return None;
+    }
+    value.get("type")?.as_str().filter(|kind| !kind.is_empty())
+}
+
+// 拡張ノード固有のスキーマには依存せず、text 座標を確定するための構造を検証する。
+fn visit_document_text(node: &Value, root: bool, visit: &mut impl FnMut(&str)) -> Option<()> {
+    let kind = typed_object(node)?;
+    if (kind == "doc") != root {
+        return None;
+    }
+    if let Some(marks) = node.get("marks") {
+        for mark in marks.as_array()? {
+            typed_object(mark)?;
+        }
+    }
+    if kind == "text" {
+        if node.get("content").is_some() {
+            return None;
+        }
+        visit(node.get("text")?.as_str().filter(|text| !text.is_empty())?);
+    } else {
+        if node.get("text").is_some() {
+            return None;
+        }
+        if let Some(content) = node.get("content") {
+            let children = content.as_array()?;
+            if kind == "hardBreak" && !children.is_empty() {
+                return None;
+            }
+            for child in children {
+                visit_document_text(child, false, visit)?;
+            }
+        }
+    }
+    Some(())
+}
+
+fn find_overlaps(spans: &[LegacyAuthorshipSpan<'_>]) -> Vec<bool> {
+    let mut ordered: Vec<_> = (0..spans.len())
+        .filter(|&index| spans[index].from < spans[index].to)
+        .collect();
+    ordered.sort_unstable_by_key(|&index| spans[index].from);
+    let mut overlaps = vec![false; spans.len()];
+    let mut furthest_end = i64::MIN;
+    for (i, &index) in ordered.iter().enumerate() {
+        let span = &spans[index];
+        overlaps[index] = span.from < furthest_end
+            || ordered
+                .get(i + 1)
+                .is_some_and(|&next| spans[next].from < span.to);
+        furthest_end = furthest_end.max(span.to);
+    }
+    overlaps
+}
+
+type ByteSpan<'a> = (Range<usize>, &'a LegacyAuthorshipSpan<'a>);
+
+fn project_node_content(node: &mut Value, cursor: &mut usize, spans: &mut &[ByteSpan<'_>]) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    let Some(children) = node.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for mut child in std::mem::take(children) {
+        let Some(Value::String(text)) = child.get_mut("text").map(std::mem::take) else {
+            changed |= project_node_content(&mut child, cursor, spans);
+            children.push(child);
+            continue;
+        };
+        let start = *cursor;
+        *cursor += text.len();
+        let marked = child
+            .get("marks")
+            .and_then(Value::as_array)
+            .is_some_and(|marks| marks.iter().any(|mark| mark["type"] == "authorship"));
+        let mut written = 0;
+        while let Some(((range, span), remaining)) = spans.split_first() {
+            if range.start >= *cursor {
+                break;
+            }
+            if !marked {
+                let from = range.start.saturating_sub(start);
+                let to = range.end.min(*cursor) - start;
+                if written < from {
+                    children.push(text_piece(&child, &text[written..from], None));
+                }
+                children.push(text_piece(&child, &text[from..to], Some(span)));
+                written = to;
+            }
+            if range.end > *cursor {
+                break;
+            }
+            *spans = remaining;
+        }
+        if written == 0 {
+            child["text"] = Value::String(text);
+            children.push(child);
+        } else {
+            changed = true;
+            if written < text.len() {
+                children.push(text_piece(&child, &text[written..], None));
+            }
+        }
+    }
+    changed
+}
+
+fn text_piece(node: &Value, text: &str, span: Option<&LegacyAuthorshipSpan<'_>>) -> Value {
+    let mut piece = node.clone();
+    piece["text"] = Value::from(text);
+    if let Some(span) = span {
+        let source = match span.source {
+            AuthorshipSource::Human => "human",
+            AuthorshipSource::Ai => "ai",
+            AuthorshipSource::Unknown => "unknown",
+        };
+        let mark = json!({"type": "authorship", "attrs": {
+            "source": source,
+            "timestamp": span.timestamp,
+            "model": span.model,
+            "chatMessageId": span.chat_message_id,
+            "traceId": span.trace_id,
+            "toolName": null,
+            "toolVersion": null,
+            "manualOverride": false,
+            "originalLength": null,
+        }});
+        let marks = &mut piece["marks"];
+        if let Some(marks) = marks.as_array_mut() {
+            marks.push(mark);
+        } else {
+            *marks = Value::Array(vec![mark]);
+        }
+    }
+    piece
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
-
-    // 未実装の段でも公開予定の契約をアサーションで試す。
-    #[derive(Clone, Copy)]
-    enum AuthorshipSource {
-        Human,
-        Ai,
-        Unknown,
-    }
-
-    struct LegacyAuthorshipSpan<'a> {
-        from: i64,
-        to: i64,
-        source: AuthorshipSource,
-        timestamp: Option<&'a str>,
-        model: Option<&'a str>,
-        chat_message_id: Option<&'a str>,
-        trace_id: Option<&'a str>,
-    }
-
-    #[derive(Debug)]
-    struct AuthorshipProjection {
-        updated_json: Option<String>,
-        invalid_ranges: Vec<usize>,
-        overlapping_ranges: Vec<usize>,
-    }
-
-    fn project_legacy_authorship(
-        _: &str,
-        spans: &[LegacyAuthorshipSpan<'_>],
-    ) -> Result<AuthorshipProjection, ()> {
-        for span in spans {
-            let _ = (
-                span.from,
-                span.to,
-                span.source,
-                span.timestamp,
-                span.model,
-                span.chat_message_id,
-                span.trace_id,
-            );
-        }
-        Ok(AuthorshipProjection {
-            updated_json: None,
-            invalid_ranges: vec![],
-            overlapping_ranges: vec![],
-        })
-    }
 
     fn span(from: i64, to: i64, source: AuthorshipSource) -> LegacyAuthorshipSpan<'static> {
         LegacyAuthorshipSpan {
@@ -185,29 +372,22 @@ mod tests {
         ]});
         let link = json!({"type":"link","attrs":{"href":"#x"}});
         let doc = json!({"type":"doc","content":[{"type":"paragraph","content":[
-            ai,
             {"type":"text","text":"あbc","marks":[link]},
-            human, unknown,
+            ai, human, unknown,
             {"type":"text","text":"w"}
         ]}]});
-        let updated = project_legacy_authorship(
-            &doc.to_string(),
-            &[
-                span(0, 1, AuthorshipSource::Human),
-                span(2, 7, AuthorshipSource::Unknown),
-            ],
-        )
-        .unwrap()
-        .updated_json
-        .unwrap();
+        let updated =
+            project_legacy_authorship(&doc.to_string(), &[span(1, 7, AuthorshipSource::Unknown)])
+                .unwrap()
+                .updated_json
+                .unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&updated).unwrap(),
             json!({
                 "type":"doc","content":[{"type":"paragraph","content":[
-                    ai,
                     {"type":"text","text":"あ","marks":[link]},
                     {"type":"text","text":"bc","marks":[link, mark("unknown")]},
-                    human, unknown,
+                    ai, human, unknown,
                     {"type":"text","text":"w","marks":[mark("unknown")]}
                 ]}]
             })
@@ -254,7 +434,7 @@ mod tests {
 
     #[test]
     fn rejects_all_overlapping_ranges_but_projects_adjacent_ranges() {
-        let raw = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"abcdefg"}]}]}"#;
+        let raw = r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"abcdefghi"}]}]}"#;
         let result = project_legacy_authorship(
             raw,
             &[
@@ -263,6 +443,7 @@ mod tests {
                 span(6, 7, AuthorshipSource::Human),
                 span(1, 2, AuthorshipSource::Unknown),
                 span(1, 2, AuthorshipSource::Unknown),
+                span(7, 8, AuthorshipSource::Unknown),
             ],
         )
         .unwrap();
@@ -273,7 +454,9 @@ mod tests {
             json!({
                 "type":"doc","content":[{"type":"paragraph","content":[
                     {"type":"text","text":"abcdef"},
-                    {"type":"text","text":"g","marks":[mark("human")]}
+                    {"type":"text","text":"g","marks":[mark("human")]},
+                    {"type":"text","text":"h","marks":[mark("unknown")]},
+                    {"type":"text","text":"i"}
                 ]}]
             })
         );
