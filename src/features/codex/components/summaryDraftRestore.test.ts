@@ -10,8 +10,40 @@ vi.mock("../phaseApi", () => ({ getPhase: vi.fn() }));
 
 const documentKey = { kind: "codex", id: "entry", phaseId: null } as const;
 const view = { documentKey, entryId: "entry", retired: true };
+const entryIds = { id: "entry", projectId: "project" };
 
-beforeEach(() => vi.clearAllMocks());
+function markedSummary(model: string) {
+  return JSON.stringify({
+    type: "doc",
+    content: [
+      {
+        type: "paragraph",
+        content: [
+          {
+            type: "text",
+            text: "元の文",
+            marks: [{ type: "authorship", attrs: { source: "ai", model } }],
+          },
+        ],
+      },
+    ],
+  });
+}
+
+function storedRow(summary: string | null) {
+  return { ...entryIds, summary } as NonNullable<
+    Awaited<ReturnType<typeof getCodexEntry>>
+  >;
+}
+
+function restoredSummary(summary: string | null) {
+  const base = createCodexDraftBase(storedRow(summary), documentKey);
+  base.retired = true;
+  base.restored.add("summary");
+  return base;
+}
+
+beforeEach(() => vi.resetAllMocks());
 
 it("Codex の下書きは文書の平文を土台にし、保存形式だけ変わっても復元できる", async () => {
   const plain = "合成の短い文";
@@ -28,6 +60,156 @@ it("Codex の下書きは文書の平文を土台にし、保存形式だけ変�
     .resolves.toBeUndefined();
   base.load(latest);
   expect(base.saved.summary).toBe(plain);
+});
+
+it("Codex の表示が同じでも出典の属性だけ変わったら競合にする", async () => {
+  const base = restoredSummary(markedSummary("mock/old"));
+  vi.mocked(getCodexEntry).mockResolvedValue(
+    storedRow(markedSummary("mock/new")),
+  );
+
+  expect(base.saved.summary).toBe("元の文");
+  await expect(base.assertStillBased({ summary: "下書き" })).rejects.toThrow(
+    "codex entry changed since the draft",
+  );
+});
+
+it("Codex の同じ mark のキー順・空白の差は競合にしない", async () => {
+  const base = restoredSummary(markedSummary("mock/one"));
+  const serialized = JSON.stringify(
+    {
+      content: [
+        {
+          content: [
+            {
+              marks: [
+                {
+                  attrs: { model: "mock/one", source: "ai" },
+                  type: "authorship",
+                },
+              ],
+              text: "元の文",
+              type: "text",
+            },
+          ],
+          type: "paragraph",
+        },
+      ],
+      type: "doc",
+    },
+    null,
+    2,
+  );
+  vi.mocked(getCodexEntry).mockResolvedValue(storedRow(serialized));
+
+  await expect(
+    base.assertStillBased({ summary: "下書き" }),
+  ).resolves.toBeUndefined();
+});
+
+it.each([
+  ["表示も変わった", storedRow("別の文")],
+  ["行が消えた", undefined],
+  [
+    "平文化で落ちる属性がある",
+    storedRow(markedSummary("mock/one").replace('"source"', '"unrecognized"')),
+  ],
+])("Codex の取り戻しを保存しない: %s", async (_label, latest) => {
+  const base = restoredSummary(markedSummary("mock/one"));
+  vi.mocked(getCodexEntry).mockResolvedValue(latest);
+
+  await expect(base.assertStillBased({ summary: "下書き" })).rejects.toThrow(
+    "codex entry changed since the draft",
+  );
+});
+
+it("Codex の保存先が下書きと同等なら許すが、出典付きの同じ平文は許さない", async () => {
+  const base = restoredSummary("前の文");
+  vi.mocked(getCodexEntry)
+    .mockResolvedValueOnce(storedRow(summaryDocFromPlain("元の文")))
+    .mockResolvedValueOnce(storedRow(markedSummary("mock/one")));
+  const draft = { summary: "元の文" };
+
+  await expect(base.assertStillBased(draft)).resolves.toBeUndefined();
+  await expect(base.assertStillBased(draft)).rejects.toThrow(
+    "codex entry changed since the draft",
+  );
+});
+
+it("Codex 本体の NULL と空文書は区別しない", async () => {
+  const base = restoredSummary(null);
+  vi.mocked(getCodexEntry).mockResolvedValue(
+    storedRow(summaryDocFromPlain("")),
+  );
+
+  await expect(
+    base.assertStillBased({ summary: "下書き" }),
+  ).resolves.toBeUndefined();
+});
+
+it("別欄の保存と読み直しでは Codex の概要の土台を替えない", async () => {
+  const base = restoredSummary(markedSummary("mock/old"));
+  const latest = storedRow(markedSummary("mock/new"));
+  vi.mocked(getCodexEntry).mockResolvedValue(latest);
+  await base.assertStillBased({ notes: "短いメモ" });
+  expect(getCodexEntry).not.toHaveBeenCalled();
+
+  base.wrote({ notes: "短いメモ" });
+  base.load(latest, ["content"]);
+  await expect(base.assertStillBased({ summary: "下書き" })).rejects.toThrow(
+    "codex entry changed since the draft",
+  );
+});
+
+it.each([
+  ["別の平文を書いた", "前の文", "新しい文", summaryDocFromPlain("新しい文")],
+  [
+    "Native が出典を維持した",
+    markedSummary("mock/one"),
+    "元の文",
+    markedSummary("mock/one"),
+  ],
+  [
+    "手元を保持した行に同じ平文があった",
+    "前の文",
+    "元の文",
+    markedSummary("mock/one"),
+  ],
+])(
+  "Codex の保存成功後も、次の取り戻しに保存値を使う: %s",
+  async (_label, initial, plain, stored) => {
+    const base = restoredSummary(initial);
+    const latest = storedRow(stored);
+    base.wrote({ summary: plain }, latest);
+    expect(base.saved.summary).toBe(plain);
+    expect(base.restored.has("summary")).toBe(false);
+    base.restored.add("summary");
+    vi.mocked(getCodexEntry).mockResolvedValue(latest);
+
+    await expect(
+      base.assertStillBased({ summary: "次の文" }),
+    ).resolves.toBeUndefined();
+    vi.mocked(getCodexEntry).mockResolvedValue(
+      storedRow(markedSummary("mock/another")),
+    );
+    await expect(base.assertStillBased({ summary: "次の文" })).rejects.toThrow(
+      "codex entry changed since the draft",
+    );
+  },
+);
+
+it("Codex の書込み版の保存値を確認できなければ送った平文を土台にしない", async () => {
+  const base = restoredSummary("前の文");
+  base.wrote({ summary: "新しい文" });
+  expect(base.saved.summary).toBe("新しい文");
+  base.restored.add("summary");
+  vi.mocked(getCodexEntry).mockResolvedValue(
+    storedRow(summaryDocFromPlain("新しい文")),
+  );
+
+  await expect(base.assertStillBased({ summary: "次の文" })).rejects.toThrow(
+    "codex entry changed since the draft",
+  );
 });
 
 it.each([null, "", "合成の短い文"])(
