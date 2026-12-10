@@ -1,4 +1,5 @@
 import { usePhaseStore } from "@/features/codex/phaseStore";
+import { useProseStagingStore } from "@/features/agent-writes/proseStagingStore";
 import { getSnippet } from "@/features/snippets/api";
 import { getCodexEntry } from "@/features/codex/api";
 import { centralSaveConflict } from "./document/centralSaveConflict";
@@ -452,6 +453,12 @@ export function useEditorPaneSave({
             undefined,
             snapshot.binding.loadedVersion,
           );
+        }
+        if (
+          result.persistedSceneBody?.proseReverted &&
+          mutationGate.captureSave()?.binding === result.binding
+        ) {
+          useProseStagingStore.getState().requestResurface(result.binding.id);
         }
       } finally {
         markEnd("editor.save.durableComplete");

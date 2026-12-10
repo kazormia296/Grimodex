@@ -25,6 +25,7 @@ import { PhaseVersionConflictError } from "../phaseOcc";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { PinEntryDialog } from "./PinEntryDialog";
 import { ManageFieldsDialog } from "./ManageFieldsDialog";
+import { usePhaseOverrideSave } from "./usePhaseOverrideSave";
 import { FormFieldSkeletonList } from "@/components/ui/skeleton-patterns";
 import { useProjectStore } from "@/features/project/projectStore";
 
@@ -186,12 +187,7 @@ interface DetailFieldRowProps {
   overrideValue?: string | null;
   /** 以前の applicable Phase から継承した解決値（undefined = Base を継承） */
   inheritedValue?: string | null;
-  /** leftShowing は、欄が外れた後の保存の時だけ渡す（外れる時の保存済みの値）。 */
-  onUpsertOverride: (
-    definitionId: string,
-    value: string | null,
-    leftShowing?: string,
-  ) => void;
+  onUpsertOverride: (definitionId: string, value: string | null) => void;
   onDeleteOverride: (definitionId: string) => void;
 }
 
@@ -204,75 +200,64 @@ function parseDropdownOptions(fieldConfig: string | null): string[] {
   }
 }
 
-/** 段階の独自テキスト。打った時だけ保存し、打っていない間は今の値に追従する。 */
-function OverrideTextInput({
-  testId,
-  value,
-  onCommit,
-}: {
-  testId: string;
-  value: string;
-  onCommit: (value: string, leftShowing?: string) => void;
+function PhaseOverrideEditor({
+  entryId,
+  definition,
+  activePhase,
+  overrideValue,
+  basePlain,
+  onDraftChange,
+}: Pick<DetailFieldRowProps, "entryId" | "definition" | "overrideValue"> & {
+  activePhase: NonNullable<DetailFieldRowProps["activePhase"]>;
+  basePlain: string;
+  onDraftChange: (hasDraft: boolean) => void;
 }) {
-  const ref = useRef<HTMLInputElement>(null);
-  const typedRef = useRef(false);
-  const sentRef = useRef<string | null>(null);
-  const lastSentRef = useRef<string | null>(null);
-  // 欄が外れた後は、最後の描画の値と書き先（その段階）を使う。
-  const latestRef = useRef({ value, onCommit });
-  useLayoutEffect(() => {
-    latestRef.current = { value, onCommit };
-  });
-  // 打ち始めた時の値と書き先。打つ間に外で変わったら、こちらで書く（版の照合で拒まれる）。
-  const startRef = useRef<typeof latestRef.current | null>(null);
-  // 段階が切り替わると、欄は blur なしで外れる。打ちかけは前の段階へ保存する。
-  useLayoutEffect(() => {
-    const input = ref.current;
-    return () => {
-      const latest = latestRef.current;
-      if (!input || !typedRef.current) return;
-      if (input.value === latest.value || input.value === sentRef.current)
-        return;
-      const start = startRef.current;
-      const outside =
-        start &&
-        start.value !== latest.value &&
-        latest.value !== lastSentRef.current;
-      const from = outside ? start : latest;
-      from.onCommit(input.value, from.value);
-    };
-  }, []);
-  // Undo などで値が変わっても古い文字が残ると、離れた時に書き戻してしまう。
-  useEffect(() => {
-    const input = ref.current;
-    if (!input) return;
-    if (input.value === value) {
-      typedRef.current = false;
-      startRef.current = null;
-    } else if (!typedRef.current) input.value = value;
-  }, [value]);
+  const { t } = useTranslation();
+  const { value, change, commit, flush, banner, hasDraft } =
+    usePhaseOverrideSave(
+      entryId,
+      activePhase.id,
+      definition.id,
+      overrideValue,
+      activePhase.version,
+    );
+  // 外で行が消えても、下書きの所有者と帯はこの段階の欄に残す。
+  useLayoutEffect(() => onDraftChange(hasDraft), [onDraftChange, hasDraft]);
+  if (overrideValue === undefined && !hasDraft) return null;
+
   return (
-    <input
-      ref={ref}
-      type="text"
-      data-testid={testId}
-      defaultValue={value}
-      onChange={(e) => {
-        typedRef.current = e.target.value !== value;
-        if (typedRef.current) startRef.current ??= latestRef.current;
-        else startRef.current = null;
-        sentRef.current = null;
-      }}
-      onBlur={(e) => {
-        if (typedRef.current && e.target.value !== value) {
-          sentRef.current = e.target.value;
-          lastSentRef.current = e.target.value;
-          onCommit(e.target.value);
-        }
-        startRef.current = null;
-      }}
-      className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
-    />
+    <div className="border-l-2 border-primary pl-2">
+      {definition.fieldType === "dropdown" ? (
+        <select
+          data-testid={`detail-field-override-select-${definition.id}`}
+          value={value}
+          onChange={(e) => commit(e.target.value)}
+          className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+        >
+          <option value="">{t("codex.detail.selectPlaceholder")}</option>
+          {parseDropdownOptions(definition.fieldConfig).map((opt) => (
+            <option key={opt} value={opt}>
+              {opt}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <input
+          type="text"
+          data-testid={`detail-field-override-input-${definition.id}`}
+          value={value}
+          onChange={(e) => change(e.target.value)}
+          onBlur={() => void flush().catch(() => {})}
+          className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
+        />
+      )}
+      {banner}
+      {basePlain && (
+        <p className="mt-0.5 text-[11px] text-muted-foreground">
+          Base: {basePlain}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -292,8 +277,11 @@ function DetailFieldRow({
   onDeleteOverride,
 }: DetailFieldRowProps) {
   const { t } = useTranslation();
+  const [draftPhaseId, setDraftPhaseId] = useState<string | null>(null);
   const basePlain = detailValueToPlainText(currentValue);
   const hasOverride = overrideValue !== undefined;
+  const showOverride =
+    activePhase && (hasOverride || draftPhaseId === activePhase.id);
   const hasInheritedValue = inheritedValue !== undefined;
   const inheritedPlain = hasInheritedValue
     ? detailValueToPlainText(inheritedValue)
@@ -309,7 +297,7 @@ function DetailFieldRow({
       <div className="flex items-center justify-between">
         <label className="text-xs font-medium">{definition.name}</label>
         <div className="flex items-center gap-0.5">
-          {!previewMode && activePhase && !hasOverride && (
+          {!previewMode && activePhase && !showOverride && (
             <button
               type="button"
               data-testid={`detail-field-override-add-${definition.id}`}
@@ -355,6 +343,19 @@ function DetailFieldRow({
         </div>
       </div>
 
+      {!previewMode && activePhase && (
+        <PhaseOverrideEditor
+          key={activePhase.id}
+          activePhase={activePhase}
+          entryId={entryId}
+          definition={definition}
+          overrideValue={overrideValue}
+          basePlain={basePlain}
+          onDraftChange={(hasDraft) =>
+            setDraftPhaseId(hasDraft ? activePhase.id : null)
+          }
+        />
+      )}
       {previewMode ? (
         // フェーズプレビュー: 解決値（上書きなしは base）を読み取り専用表示
         <div
@@ -378,40 +379,7 @@ function DetailFieldRow({
             </p>
           )}
         </div>
-      ) : hasOverride && activePhase ? (
-        // アクティブフェーズの上書きを編集（base には触れない）
-        <div className="border-l-2 border-primary pl-2">
-          {definition.fieldType === "dropdown" ? (
-            <select
-              data-testid={`detail-field-override-select-${definition.id}`}
-              value={overrideValue ?? ""}
-              onChange={(e) => onUpsertOverride(definition.id, e.target.value)}
-              className="w-full rounded-md border border-input bg-background px-2 py-1.5 text-sm"
-            >
-              <option value="">{t("codex.detail.selectPlaceholder")}</option>
-              {parseDropdownOptions(definition.fieldConfig).map((opt) => (
-                <option key={opt} value={opt}>
-                  {opt}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <OverrideTextInput
-              key={activePhase.id}
-              testId={`detail-field-override-input-${definition.id}`}
-              value={overrideValue ?? ""}
-              onCommit={(value, leftShowing) =>
-                onUpsertOverride(definition.id, value, leftShowing)
-              }
-            />
-          )}
-          {basePlain && (
-            <p className="mt-0.5 text-[11px] text-muted-foreground">
-              Base: {basePlain}
-            </p>
-          )}
-        </div>
-      ) : activePhase && hasInheritedValue ? (
+      ) : showOverride ? null : activePhase && hasInheritedValue ? (
         // The active Phase does not own an override, but an earlier applicable
         // Phase does. Show that effective value without editing the earlier
         // Phase (the Layers button creates a new override on activePhase).
@@ -558,27 +526,11 @@ function EntryDetailsSection({
   const handleUpsertOverride = async (
     definitionId: string,
     value: string | null,
-    leftShowing?: string,
   ) => {
     if (!activePhase) return;
-    let baseVersion = activePhase.version;
-    // 欄が外れた後の保存：起点の変更などで段階の版が進んでいても、この項目の上書きが
-    // 残っていて値が変わっていなければ今の版で書く。
-    if (leftShowing !== undefined) {
-      const { phasesByEntry, detailOverrides } = usePhaseStore.getState();
-      const row = detailOverrides[activePhase.id]?.find(
-        (r) => r.definitionId === definitionId,
-      );
-      const phase = phasesByEntry?.[entry.id]?.find(
-        (p) => p.id === activePhase.id,
-      );
-      if (phase && row && (row.value ?? "") === leftShowing) {
-        baseVersion = phase.version;
-      }
-    }
     try {
       await upsertDetailOverride(activePhase.id, definitionId, value, {
-        baseVersion,
+        baseVersion: activePhase.version,
       });
     } catch (error) {
       if (error instanceof PhaseVersionConflictError) {
@@ -681,8 +633,8 @@ function EntryDetailsSection({
                   ? activeResolvedDetailValues.get(def.id)
                   : undefined
               }
-              onUpsertOverride={(definitionId, value, leftShowing) => {
-                void handleUpsertOverride(definitionId, value, leftShowing);
+              onUpsertOverride={(definitionId, value) => {
+                void handleUpsertOverride(definitionId, value);
               }}
               onDeleteOverride={(definitionId) => {
                 void handleDeleteOverride(definitionId);

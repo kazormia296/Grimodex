@@ -2,6 +2,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { summaryDocFromPlain } from "@/../electron/shared/summaryDocument";
 import { CodexEntryPopoverContent } from "./CodexEntryPopoverContent";
 import type { CodexEntry } from "@/features/codex/api";
 
@@ -49,6 +50,28 @@ describe("CodexEntryPopoverContent", () => {
       />,
     );
     expect(screen.getByText("主人公の少女")).toBeInTheDocument();
+  });
+
+  it("解決済みの概要と base の概要を平文で表示する", () => {
+    const entry = {
+      ...mockEntry,
+      summary: summaryDocFromPlain("テストの概要"),
+    };
+    const props = { entry, dotColor: "#000", typeLabel: "人物" };
+    const { container, rerender } = render(
+      <CodexEntryPopoverContent {...props} />,
+    );
+    expect(screen.getByText("テストの概要")).toBeInTheDocument();
+    expect(container.textContent).not.toContain('"type":"doc"');
+
+    rerender(
+      <CodexEntryPopoverContent
+        {...props}
+        resolvedSummary={summaryDocFromPlain("一行目")}
+      />,
+    );
+    expect(screen.getByText("一行目")).toBeInTheDocument();
+    expect(container.textContent).not.toContain('"type":"doc"');
   });
 
   it("summaryがない場合は表示しない", () => {

@@ -3,6 +3,10 @@ import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { ChevronDown, ChevronRight, ExternalLink, Wand2 } from "lucide-react";
 import type { CodexEntry } from "../api";
+import {
+  summaryPlain,
+  summaryPlainOrNull,
+} from "@/../electron/shared/summaryDocument";
 import { CodexContentEditor } from "./CodexContentEditor";
 import { DetailsSection } from "./DetailsSection";
 import { PhaseIndicator } from "./PhaseIndicator";
@@ -904,12 +908,13 @@ export function DetailsTab({
   const [showBaseContent, setShowBaseContent] = useState(false);
 
   // プレビューsummary（プレビューモードのみ）
+  const baseSummary = summaryPlain(entry.summary ?? "");
   const previewSummary =
     isPreviewMode && previewResolvedState != null
-      ? previewResolvedState.summary
+      ? summaryPlainOrNull(previewResolvedState.summary)
       : null;
   const hasPreviewSummary =
-    previewSummary != null && previewSummary !== (entry.summary ?? "");
+    previewSummary != null && previewSummary !== baseSummary;
 
   // Contentエディタのkeyとinitial content
   // - activePhaseContentMode: フェーズのcontentOverrideで初期化、フェーズ変更時に再マウント
@@ -1073,9 +1078,9 @@ export function DetailsTab({
                 </span>
               )}
             </p>
-            {entry.summary && (
+            {baseSummary && (
               <p className="mt-0.5 text-[11px] text-muted-foreground">
-                Base: {entry.summary}
+                Base: {baseSummary}
               </p>
             )}
           </div>
@@ -1089,9 +1094,9 @@ export function DetailsTab({
               className="w-full resize-none rounded-md border border-input bg-background px-2 py-1.5 text-sm"
               placeholder={t("codex.detail.phaseSummaryPlaceholder")}
             />
-            {entry.summary && (
+            {baseSummary && (
               <p className="mt-0.5 text-[11px] text-muted-foreground">
-                Base: {entry.summary}
+                Base: {baseSummary}
               </p>
             )}
           </div>

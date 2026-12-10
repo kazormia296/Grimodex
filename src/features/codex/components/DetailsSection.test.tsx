@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import {
+  act,
+  cleanup,
   render,
   screen,
   waitFor,
@@ -14,6 +16,7 @@ import type {
   CodexDetailDefinition,
   DetailValueWithDefinition,
 } from "@/features/codex/detailApi";
+import { discardDetachedDrafts } from "@/hooks/detachedDrafts";
 
 const mockEntry: CodexEntry = {
   id: "entry-1",
@@ -92,6 +95,10 @@ const { mockUpsertOverride, mockDeleteOverride, phaseStoreState } = vi.hoisted(
     mockUpsertOverride: vi.fn(),
     mockDeleteOverride: vi.fn(),
     phaseStoreState: {
+      phasesByEntry: {} as Record<
+        string,
+        Array<{ id: string; version: number }>
+      >,
       detailOverrides: {} as Record<
         string,
         Array<{ phaseId: string; definitionId: string; value: string | null }>
@@ -111,7 +118,7 @@ vi.mock("@/features/codex/phaseStore", () => ({
     ),
     {
       getState: vi.fn(() => ({
-        detailOverrides: phaseStoreState.detailOverrides,
+        ...phaseStoreState,
         upsertDetailOverride: mockUpsertOverride,
         deleteDetailOverride: mockDeleteOverride,
       })),
@@ -194,6 +201,37 @@ describe("DetailsSection", () => {
     });
     mockGetEntry.mockResolvedValue(undefined);
     phaseStoreState.detailOverrides = {};
+    phaseStoreState.phasesByEntry = {};
+    mockUpsertOverride.mockImplementation(
+      async (
+        phaseId: string,
+        definitionId: string,
+        value: string | null,
+        opts: { baseVersion: number; throwOnConflict?: boolean },
+      ) => {
+        if (!opts.throwOnConflict) return;
+        phaseStoreState.phasesByEntry[mockEntry.id] = [
+          { id: phaseId, version: opts.baseVersion + 1 },
+        ];
+        phaseStoreState.detailOverrides[phaseId] = [
+          { phaseId, definitionId, value },
+        ];
+      },
+    );
+  });
+
+  afterEach(() => {
+    cleanup();
+    for (const entryId of [mockEntry.id, "entry-9", "ref-9", "ref-x"]) {
+      for (const definitionId of ["def-1", "def-2", "def-ref"]) {
+        discardDetachedDrafts(`codex:${entryId}:detail:${definitionId}`);
+        for (const phaseId of ["ph1", "ph2"]) {
+          discardDetachedDrafts(
+            `codex:${entryId}:override:${phaseId}:${definitionId}`,
+          );
+        }
+      }
+    }
   });
 
   it("shows 'No fields' message when no definitions exist", async () => {
@@ -479,10 +517,14 @@ describe("DetailsSection", () => {
       ).not.toBeInTheDocument();
 
       fireEvent.change(input, { target: { value: "真祖" } });
-      fireEvent.blur(input);
+      await act(async () => {
+        fireEvent.blur(input);
+      });
 
       expect(mockUpsertOverride).toHaveBeenCalledWith("ph1", "def-1", "真祖", {
         baseVersion: 1,
+        throwOnConflict: true,
+        expectedValue: "吸血鬼",
       });
       expect(mockUpsert).not.toHaveBeenCalled();
     });
@@ -577,10 +619,14 @@ describe("DetailsSection", () => {
       )) as HTMLSelectElement;
       expect(select.value).toBe("味方");
 
-      fireEvent.change(select, { target: { value: "敵" } });
+      await act(async () => {
+        fireEvent.change(select, { target: { value: "敵" } });
+      });
 
       expect(mockUpsertOverride).toHaveBeenCalledWith("ph1", "def-2", "敵", {
         baseVersion: 1,
+        throwOnConflict: true,
+        expectedValue: "味方",
       });
     });
 

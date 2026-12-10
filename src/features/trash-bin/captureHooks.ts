@@ -9,6 +9,7 @@
  */
 
 import { extractPlainText } from "@/features/codex/prosemirrorTextExtractor";
+import { summaryPlain } from "@/../electron/shared/summaryDocument";
 import type { CodexEntry } from "@/features/codex/api";
 import type { Snippet } from "@/features/snippets/api";
 import type { MapSticky, MapNodePosition } from "@/db/schema";
@@ -252,6 +253,7 @@ export interface CaptureCodexOpts {
 
 export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   const { projectId, entry, categoryLabel, iconName, tempId } = opts;
+  const summary = summaryPlain(entry.summary ?? "");
   const bodyText = extractPlainText(entry.content ?? "");
   // base の付箋は記録の直下に、段階の付箋はその段階の欄の中に残す。
   const kept = stickyField(codexStickiesOf(opts.stickies, null));
@@ -261,11 +263,10 @@ export function captureCodexDeletion(opts: CaptureCodexOpts): void {
   // 概要 + 本文の両方が空の Codex は保存しない。
   // 名前 (entry.name) はデフォルト名で常に埋まっているため判定に含めない。
   // 付箋があれば保存する。フェーズがあれば（読めなかった時も）保存する。
-  if (allBlank(entry.summary, bodyText) && !kept.stickies && !hasPhaseData)
-    return;
+  if (allBlank(summary, bodyText) && !kept.stickies && !hasPhaseData) return;
   const bodyPreview = truncate(bodyText, BODY_PREVIEW_MAX);
   const previewText = truncate(
-    entry.name || entry.summary || bodyPreview,
+    entry.name || summary || bodyPreview,
     PREVIEW_TEXT_MAX,
   );
 

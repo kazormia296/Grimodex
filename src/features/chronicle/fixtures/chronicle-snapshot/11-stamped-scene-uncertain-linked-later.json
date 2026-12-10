@@ -1,0 +1,121 @@
+{
+  "name": "scene without a date: the latest exact linked event is the anchor, and a linked event of uncertain precision dated after it drops out of location and causes",
+  "input": {
+    "sceneId": "s1",
+    "nodes": [
+      {
+        "id": "s1",
+        "parentId": null,
+        "nodeType": "scene",
+        "sortOrder": "a0",
+        "chronicleStartTime": null,
+        "chronicleStartGranularity": "none",
+        "chroniclePrecision": "exact"
+      }
+    ],
+    "events": [
+      {
+        "id": "uncertain-linked",
+        "title": "Uncertain linked",
+        "ordinal": "a0",
+        "primaryCodexId": "uncertain-person",
+        "locationCodexId": "tower",
+        "startTime": 20,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "unknown"
+      },
+      {
+        "id": "anchor",
+        "title": "Anchor",
+        "ordinal": "a1",
+        "primaryCodexId": "anchor-person",
+        "locationCodexId": "library",
+        "startTime": 10,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      },
+      {
+        "id": "future-effect",
+        "title": "Future effect",
+        "ordinal": "a2",
+        "startTime": 30,
+        "startGranularity": "day",
+        "kind": "generic",
+        "precision": "exact"
+      }
+    ],
+    "participants": [],
+    "relations": [
+      {
+        "causeId": "uncertain-linked",
+        "effectId": "future-effect"
+      },
+      {
+        "causeId": "anchor",
+        "effectId": "future-effect"
+      }
+    ],
+    "sceneEvents": [
+      {
+        "sceneId": "s1",
+        "eventId": "uncertain-linked"
+      },
+      {
+        "sceneId": "s1",
+        "eventId": "anchor"
+      }
+    ],
+    "calendar": null,
+    "codexNames": {
+      "uncertain-person": "Uncertain person",
+      "anchor-person": "Anchor person",
+      "tower": "Tower",
+      "library": "Library"
+    }
+  },
+  "expected": {
+    "time": {
+      "source": "stamped",
+      "startTime": 10,
+      "season": null,
+      "precision": "exact",
+      "formattedDate": null
+    },
+    "characters": [
+      {
+        "codexId": "uncertain-person",
+        "name": "Uncertain person",
+        "status": "unknown",
+        "age": null,
+        "location": null
+      },
+      {
+        "codexId": "anchor-person",
+        "name": "Anchor person",
+        "status": "unknown",
+        "age": null,
+        "location": "Library"
+      }
+    ],
+    "recentEvents": [
+      {
+        "eventId": "anchor",
+        "title": "Anchor",
+        "note": null,
+        "relTime": null,
+        "precision": "exact"
+      }
+    ],
+    "unresolvedCausal": [
+      {
+        "causeTitle": "Anchor",
+        "effectTitle": "Future effect",
+        "causePrecision": "exact",
+        "effectPrecision": "exact"
+      }
+    ],
+    "offpage": []
+  }
+}

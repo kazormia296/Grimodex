@@ -63,6 +63,12 @@ import { useLicenseEditableSync } from "@/features/license/useLicenseEditableSyn
 import { formatInstant } from "@/lib/time";
 import { saveOutcomeCause, type VersionedSaveOutcome } from "@/lib/saveOutcome";
 import { AlreadyNotifiedSaveError } from "@/features/editor/document/saveErrors";
+import { centralSaveConflict } from "@/features/editor/document/centralSaveConflict";
+import {
+  getCurrentWorkspaceIdentity,
+  isCurrentWorkspaceIdentity,
+} from "@/runtime/workspaceIdentity";
+import { useGlobalHistoryStore } from "@/store/globalHistoryStore";
 import {
   createEditorInstanceId,
   type DetailDraftSource,
@@ -193,6 +199,13 @@ export function SnippetDetailContent({
     () => ({ kind: "snippet", id: snippet.id }),
     [snippet.id],
   );
+  const openDocumentRef = useRef<DetailDraftSource | null>(null);
+  useLayoutEffect(() => {
+    openDocumentRef.current = documentKey;
+    return () => {
+      openDocumentRef.current = null;
+    };
+  }, [documentKey]);
   const documentStateKey = externalDocumentStateKey(documentKey);
   const externalReloadNonce = useExternalWriteStore(
     (state) => state.reloadNonce[documentStateKey] ?? 0,
@@ -632,6 +645,8 @@ export function SnippetDetailContent({
     // prettier-ignore
     useCallback(async (context?: QuiescenceProviderFlushOptions) => {
       const snippetId = snippet.id;
+      const workspaceAtStart = getCurrentWorkspaceIdentity();
+      const replayingAtStart = useGlobalHistoryStore.getState().isReplaying;
       // The snippet's project and the workspace of this save (DR-DA2B-R3).
       const revisionScope = captureWorkspaceWriteScope(snippet.projectId);
       // 下の本文の捕捉と hold の間には待ちを挟めないので、先に比べる。
@@ -698,10 +713,26 @@ export function SnippetDetailContent({
         capture?.release();
       }
       if (!outcome.persisted) {
-        throw new AlreadyNotifiedSaveError(
+        const error = new AlreadyNotifiedSaveError(
           `snippet detail save not persisted: ${snippetId}`,
           { cause: saveOutcomeCause(outcome) },
         );
+        const conflict = centralSaveConflict({ ...documentKey, loadedVersion: baseVersion }, error);
+        if (
+          conflict &&
+          workspaceAtStart &&
+          isCurrentWorkspaceIdentity(workspaceAtStart) &&
+          openDocumentRef.current === documentKey &&
+          !replayingAtStart &&
+          !useGlobalHistoryStore.getState().isReplaying
+        ) {
+          useExternalWriteStore.getState().pushConflict({
+            documentKey,
+            sceneId: snippetId,
+            ...conflict,
+          });
+        }
+        throw error;
       }
       loadedVersionRef.current = outcome.version;
       draftBase.load(data);
