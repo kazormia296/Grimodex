@@ -65,6 +65,10 @@ pub struct AuthorshipProjection {
     pub invalid_ranges: Vec<usize>,
     /// 数値上の競合に関わる全範囲の添字。不正な非空区間も競合しうる。
     pub overlapping_ranges: Vec<usize>,
+    /// 共存できない mark があり、一部または全部を写せなかった旧範囲の添字。
+    pub blocked_ranges: Vec<usize>,
+    /// 妥当な非競合の非空範囲のうち、元から全て出典付きだったものの添字。
+    pub covered_ranges: Vec<usize>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,19 +95,22 @@ pub fn project_legacy_authorship(
         }
     };
     let (mut units, mut bytes) = (0, 0);
-    visit_document_text(&doc, true, &mut |text| {
+    let root = visit_document_text(&doc, &mut |text| {
         for (index, c) in text.char_indices() {
             record(units, bytes + index);
             units += c.len_utf16() as i64;
         }
         bytes += text.len();
-    })
-    .ok_or(InvalidPmDocument)?;
+    });
+    if root != Some("doc") {
+        return Err(InvalidPmDocument);
+    }
     record(units, bytes);
 
     let mut result = AuthorshipProjection::default();
     let overlapping = find_overlaps(spans);
     let mut applicable = Vec::new();
+    let mut coverage = vec![Coverage::default(); spans.len()];
     let offset = |position| offsets.get(&position).copied().flatten();
     for (index, span) in spans.iter().enumerate() {
         if overlapping[index] {
@@ -112,17 +119,29 @@ pub fn project_legacy_authorship(
         match (offset(span.from), offset(span.to)) {
             (Some(start), Some(end)) if start <= end => {
                 if start < end && !overlapping[index] {
-                    applicable.push((start..end, span));
+                    coverage[index].fully_covered = true;
+                    applicable.push((start..end, index, span));
                 }
             }
             _ => result.invalid_ranges.push(index),
         }
     }
-    applicable.sort_unstable_by_key(|(range, _)| range.start);
+    applicable.sort_unstable_by_key(|(range, ..)| range.start);
     let mut cursor = 0;
-    let mut pending = applicable.as_slice();
-    if project_node_content(&mut doc, &mut cursor, &mut pending) {
+    if project_node_content(
+        &mut doc,
+        &mut cursor,
+        &mut applicable.as_slice(),
+        &mut coverage,
+    ) {
         result.updated_json = Some(doc.to_string());
+    }
+    for (index, state) in coverage.iter().enumerate() {
+        if state.blocked {
+            result.blocked_ranges.push(index);
+        } else if state.fully_covered {
+            result.covered_ranges.push(index);
+        }
     }
     Ok(result)
 }
@@ -134,15 +153,15 @@ fn typed_object(value: &Value) -> Option<&str> {
     value.get("type")?.as_str().filter(|kind| !kind.is_empty())
 }
 
-// 拡張ノード固有のスキーマには依存せず、text 座標を確定するための構造を検証する。
-fn visit_document_text(node: &Value, root: bool, visit: &mut impl FnMut(&str)) -> Option<()> {
+// 子から返るグループを Codex 詳細欄の content 式と照合する。
+fn visit_document_text(node: &Value, visit: &mut impl FnMut(&str)) -> Option<&'static str> {
     let kind = typed_object(node)?;
-    if (kind == "doc") != root {
-        return None;
-    }
     if let Some(marks) = node.get("marks") {
-        for mark in marks.as_array()? {
-            typed_object(mark)?;
+        let marks = marks.as_array()?;
+        for mark in marks {
+            if typed_object(mark)? == "code" && marks.len() != 1 {
+                return None;
+            }
         }
     }
     if kind == "text" {
@@ -150,21 +169,47 @@ fn visit_document_text(node: &Value, root: bool, visit: &mut impl FnMut(&str)) -
             return None;
         }
         visit(node.get("text")?.as_str().filter(|text| !text.is_empty())?);
-    } else {
-        if node.get("text").is_some() {
+        return Some("text");
+    }
+    if node.get("text").is_some() {
+        return None;
+    }
+    let children = match node.get("content") {
+        Some(content) => content.as_array()?.as_slice(),
+        None => &[],
+    };
+    let (group, child_group, min_children) = match kind {
+        "doc" => ("doc", "block", 0), // 空の保存値も読み戻せる。
+        "paragraph" | "heading" | "sceneBeat" => ("block", "inline", 0),
+        "codeBlock" => ("block", "text", 0),
+        "blockquote" | "generatedProseBlock" => ("block", "block", 1),
+        "orderedList" | "bulletList" => ("block", "listItem", 1),
+        "listItem" if children.first()?["type"] == "paragraph" => ("listItem", "block", 1),
+        "table" => ("block", "tableRow", 1),
+        "tableRow" => ("tableRow", "cell", 0),
+        "tableCell" | "tableHeader" => ("cell", "block", 1),
+        "horizontalRule" | "sceneBreak" => ("block", "", 0),
+        "hardBreak" | "ruby" | "mention" | "image" => ("inline", "", 0),
+        _ => return None,
+    };
+    if children.len() < min_children {
+        return None;
+    }
+    for child in children {
+        let actual = visit_document_text(child, visit)?;
+        if actual != child_group && !(actual == "text" && child_group == "inline") {
             return None;
         }
-        if let Some(content) = node.get("content") {
-            let children = content.as_array()?;
-            if kind == "hardBreak" && !children.is_empty() {
+        if let Some(marks) = child["marks"].as_array() {
+            let allowed = |mark: &Value| {
+                child_group == "inline" || (kind == "codeBlock" && mark["type"] == "authorship")
+            };
+            if !marks.iter().all(allowed) {
                 return None;
-            }
-            for child in children {
-                visit_document_text(child, false, visit)?;
             }
         }
     }
-    Some(())
+    Some(group)
 }
 
 fn find_overlaps(spans: &[LegacyAuthorshipSpan<'_>]) -> Vec<bool> {
@@ -185,9 +230,20 @@ fn find_overlaps(spans: &[LegacyAuthorshipSpan<'_>]) -> Vec<bool> {
     overlaps
 }
 
-type ByteSpan<'a> = (Range<usize>, &'a LegacyAuthorshipSpan<'a>);
+type ByteSpan<'a> = (Range<usize>, usize, &'a LegacyAuthorshipSpan<'a>);
 
-fn project_node_content(node: &mut Value, cursor: &mut usize, spans: &mut &[ByteSpan<'_>]) -> bool {
+#[derive(Clone, Default)]
+struct Coverage {
+    fully_covered: bool,
+    blocked: bool,
+}
+
+fn project_node_content(
+    node: &mut Value,
+    cursor: &mut usize,
+    spans: &mut &[ByteSpan<'_>],
+    coverage: &mut [Coverage],
+) -> bool {
     if spans.is_empty() {
         return false;
     }
@@ -197,22 +253,27 @@ fn project_node_content(node: &mut Value, cursor: &mut usize, spans: &mut &[Byte
     let mut changed = false;
     for mut child in std::mem::take(children) {
         let Some(Value::String(text)) = child.get_mut("text").map(std::mem::take) else {
-            changed |= project_node_content(&mut child, cursor, spans);
+            changed |= project_node_content(&mut child, cursor, spans, coverage);
             children.push(child);
             continue;
         };
         let start = *cursor;
         *cursor += text.len();
-        let marked = child
-            .get("marks")
-            .and_then(Value::as_array)
-            .is_some_and(|marks| marks.iter().any(|mark| mark["type"] == "authorship"));
+        let has_mark = |kind: &str| {
+            child["marks"]
+                .as_array()
+                .is_some_and(|marks| marks.iter().any(|mark| mark["type"] == kind))
+        };
+        let marked = has_mark("authorship");
+        let blocked = has_mark("code");
         let mut written = 0;
-        while let Some(((range, span), remaining)) = spans.split_first() {
+        while let Some(((range, index, span), remaining)) = spans.split_first() {
             if range.start >= *cursor {
                 break;
             }
-            if !marked {
+            coverage[*index].fully_covered &= marked;
+            coverage[*index].blocked |= blocked;
+            if !marked && !blocked {
                 let from = range.start.saturating_sub(start);
                 let to = range.end.min(*cursor) - start;
                 if written < from {
@@ -410,6 +471,98 @@ mod tests {
         assert!(result.updated_json.is_none());
         assert!(result.invalid_ranges.is_empty());
         assert!(result.overlapping_ranges.is_empty());
+    }
+
+    #[test]
+    fn preserves_inline_code_and_reports_the_crossing_span() {
+        let code = json!({"type":"text","text":"😀","marks":[{"type":"code"}]});
+        let doc = json!({"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"text","text":"a"}, code, {"type":"text","text":"b"}
+        ]}]});
+        let project = |from, to| {
+            project_legacy_authorship(&doc.to_string(), &[span(from, to, AuthorshipSource::Ai)])
+                .unwrap()
+        };
+        let result = project(0, 4);
+        let updated: Value = serde_json::from_str(&result.updated_json.unwrap()).unwrap();
+        assert_eq!(
+            updated,
+            json!({"type":"doc","content":[{"type":"paragraph","content":[
+                {"type":"text","text":"a","marks":[mark("ai")]}, code,
+                {"type":"text","text":"b","marks":[mark("ai")]}
+            ]}]})
+        );
+        assert_eq!(result.blocked_ranges, [0]);
+        assert!(result.covered_ranges.is_empty());
+        let code_only = project(1, 3);
+        assert!(code_only.updated_json.is_none());
+        assert_eq!(code_only.blocked_ranges, [0]);
+        assert!(code_only.covered_ranges.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_parent_child_pairs_before_any_update() {
+        let text = json!({"type":"text","text":"a"});
+        let paragraph = json!({"type":"paragraph","content":[text]});
+        let nested = json!({"type":"paragraph","content":[paragraph]});
+        for content in [json!([text]), json!([nested]), json!([paragraph, nested])] {
+            let raw = json!({"type":"doc","content":content}).to_string();
+            assert!(
+                matches!(
+                    project_legacy_authorship(&raw, &[span(0, 1, AuthorshipSource::Ai)]),
+                    Err(InvalidPmDocument)
+                ),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_container_content_and_parent_mark_restrictions() {
+        let paragraph = json!({"type":"paragraph","content":[{"type":"text","text":"a"}]});
+        let item = json!({"type":"listItem","content":[paragraph]});
+        let list = json!({"type":"bulletList","content":[item]});
+        let cell = json!({"type":"tableCell","content":[list]});
+        let row = json!({"type":"tableRow","content":[cell]});
+        let project = |block| {
+            let raw = json!({"type":"doc","content":[block]}).to_string();
+            project_legacy_authorship(&raw, &[span(0, 1, AuthorshipSource::Ai)])
+        };
+        assert!(project(json!({"type":"table","content":[row]}))
+            .unwrap()
+            .updated_json
+            .is_some());
+        for block in [
+            json!({"type":"bulletList","content":[paragraph]}),
+            json!({"type":"table","content":[cell]}),
+            json!({"type":"blockquote","content":[]}),
+            json!({"type":"codeBlock","content":[{"type":"text","text":"a","marks":[{"type":"code"}]}]}),
+            json!({"type":"paragraph","marks":[{"type":"bold"}]}),
+        ] {
+            assert!(matches!(project(block), Err(InvalidPmDocument)));
+        }
+    }
+
+    #[test]
+    fn distinguishes_covered_from_new_and_partially_marked_spans() {
+        let doc = json!({"type":"doc","content":[{"type":"paragraph","content":[
+            {"type":"text","text":"a","marks":[mark("ai")]},
+            {"type":"text","text":"bc","marks":[mark("human")]},
+            {"type":"text","text":"de"}
+        ]}]});
+        let result = project_legacy_authorship(
+            &doc.to_string(),
+            &[
+                span(4, 5, AuthorshipSource::Human),
+                span(0, 2, AuthorshipSource::Unknown),
+                span(2, 4, AuthorshipSource::Ai),
+                span(5, 5, AuthorshipSource::Ai),
+            ],
+        )
+        .unwrap();
+        assert!(result.updated_json.is_some());
+        assert_eq!(result.covered_ranges, [1]);
+        assert!(result.blocked_ranges.is_empty());
     }
 
     #[test]
