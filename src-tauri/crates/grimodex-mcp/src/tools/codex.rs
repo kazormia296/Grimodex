@@ -246,19 +246,7 @@ pub async fn create_codex_entry(
     };
 
     let tags = params.tags;
-    let summary_text = summary.as_deref().unwrap_or("");
     let mut spans = Vec::new();
-    if !summary_text.is_empty() {
-        spans.push(grimodex_db::agent_writes::AuthorshipSpanInput {
-            from_pos: 0,
-            to_pos: grimodex_core::pm_text::utf16_text_len(summary_text),
-            source: "ai".to_string(),
-            model: Some(grimodex_core::writes::LANE_SUMMARY_MODEL.to_string()),
-            timestamp: None,
-            chat_msg_id: None,
-            trace_id: None,
-        });
-    }
     let content_text_len = grimodex_core::pm_text::pm_doc_text_len(&content_pm);
     if content_text_len > 0 {
         spans.push(grimodex_db::agent_writes::AuthorshipSpanInput {
@@ -289,7 +277,7 @@ pub async fn create_codex_entry(
             surface: Some("mcp".to_string()),
             type_slug,
             name: name.clone(),
-            summary: Some(summary_text.to_string()),
+            summary: Some(summary.unwrap_or_default()),
             content: Some(content_pm),
             aliases: aliases_str,
             excluded_aliases: None,
@@ -397,21 +385,7 @@ pub async fn update_codex_entry(
     };
 
     let mut spans = Vec::new();
-    let mut lanes: Vec<Option<String>> = Vec::new();
-    if let Some(ref s) = summary {
-        if !s.is_empty() {
-            spans.push(grimodex_db::agent_writes::AuthorshipSpanInput {
-                from_pos: 0,
-                to_pos: grimodex_core::pm_text::utf16_text_len(s),
-                source: "ai".to_string(),
-                model: Some(grimodex_core::writes::LANE_SUMMARY_MODEL.to_string()),
-                timestamp: None,
-                chat_msg_id: None,
-                trace_id: None,
-            });
-            lanes.push(Some("summary".to_string()));
-        }
-    }
+    let mut lanes = Vec::new();
     if let Some(ref c) = content_pm {
         let content_text_len = grimodex_core::pm_text::pm_doc_text_len(c);
         if content_text_len > 0 {
@@ -427,11 +401,6 @@ pub async fn update_codex_entry(
             lanes.push(Some("content".to_string()));
         }
     }
-    let span_ref = if spans.is_empty() {
-        None
-    } else {
-        Some(spans.as_slice())
-    };
 
     let request_id = params.request_id.trim();
     if request_id.is_empty() {
@@ -474,7 +443,7 @@ pub async fn update_codex_entry(
             model: None,
             chat_message_id: None,
             trace_id: None,
-            authorship_spans: span_ref.map(|items| items.to_vec()),
+            authorship_spans: (!spans.is_empty()).then_some(spans),
             authorship_span_lanes: Some(lanes),
         },
         Some(request_id),

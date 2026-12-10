@@ -1664,11 +1664,42 @@ fn stamp_mcp_body(
     Ok(())
 }
 
+// Recreate the pre-B1b-2 MCP summary span only on the fingerprint copy.
+fn legacy_mcp_summary_span(
+    summary: Option<&str>,
+    spans: &[AuthorshipSpanInput],
+) -> Option<AuthorshipSpanInput> {
+    let summary = summary.filter(|s| !s.is_empty())?;
+    if spans
+        .iter()
+        .any(|span| span.model.as_deref() == Some(LANE_SUMMARY_MODEL))
+    {
+        return None;
+    }
+    Some(AuthorshipSpanInput {
+        from_pos: 0,
+        to_pos: grimodex_core::pm_text::utf16_text_len(summary),
+        source: "ai".to_string(),
+        model: Some(LANE_SUMMARY_MODEL.to_string()),
+        timestamp: None,
+        chat_msg_id: None,
+        trace_id: None,
+    })
+}
+
 fn codex_create_request_hash(
     payload: &AgentCodexCreatePayload,
     tags: Option<&[String]>,
+    mcp_tag_writer: bool,
 ) -> anyhow::Result<String> {
     let mut normalized = payload.clone();
+    if mcp_tag_writer && normalized.surface.as_deref() == Some("mcp") {
+        if let Some(span) =
+            legacy_mcp_summary_span(normalized.summary.as_deref(), &normalized.authorship_spans)
+        {
+            normalized.authorship_spans.insert(0, span);
+        }
+    }
     normalized.request_id = None;
     normalized.entry_id = None;
     normalized.session_id.clear();
@@ -1689,6 +1720,21 @@ fn codex_update_request_hash(
     tags: Option<&[String]>,
 ) -> anyhow::Result<String> {
     let mut normalized = payload.clone();
+    if normalized.surface.as_deref() == Some("mcp") {
+        if let (Some(lanes), Some(span)) = (
+            normalized.authorship_span_lanes.as_mut(),
+            legacy_mcp_summary_span(
+                normalized.summary.as_deref(),
+                normalized.authorship_spans.as_deref().unwrap_or_default(),
+            ),
+        ) {
+            normalized
+                .authorship_spans
+                .get_or_insert_with(Vec::new)
+                .insert(0, span);
+            lanes.insert(0, Some("summary".to_string()));
+        }
+    }
     normalized.session_id.clear();
     normalized.surface = None;
     normalized.timelapse_doc_step_coverage = None;
@@ -3845,7 +3891,15 @@ pub fn agent_codex_create_impl(
     payload: AgentCodexCreatePayload,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, None, None, false, CodexSummaryOrigin::Ai)
+    agent_codex_create_internal(
+        db,
+        payload,
+        None,
+        None,
+        false,
+        CodexSummaryOrigin::Ai,
+        false,
+    )
 }
 
 pub fn agent_codex_create_with_tags_impl(
@@ -3854,7 +3908,7 @@ pub fn agent_codex_create_with_tags_impl(
     tags: Option<&[String]>,
 ) -> anyhow::Result<Value> {
     require_agent_request_id(payload.request_id.as_deref())?;
-    agent_codex_create_internal(db, payload, tags, None, false, CodexSummaryOrigin::Ai)
+    agent_codex_create_internal(db, payload, tags, None, false, CodexSummaryOrigin::Ai, true)
 }
 
 pub fn renderer_codex_create_impl(
@@ -3870,6 +3924,7 @@ pub fn renderer_codex_create_impl(
         Some(context),
         false,
         CodexSummaryOrigin::Ai,
+        false,
     )
 }
 
@@ -3898,6 +3953,7 @@ pub fn renderer_codex_create_wire_impl(
         Some(context),
         wire.require_scan_staging,
         CodexSummaryOrigin::Unmarked,
+        false,
     )
 }
 
@@ -3908,12 +3964,13 @@ fn agent_codex_create_internal(
     renderer_context: Option<RendererCanonicalWriteContext>,
     require_scan_staging: bool,
     summary_origin: CodexSummaryOrigin,
+    mcp_tag_writer: bool,
 ) -> anyhow::Result<Value> {
     let request_hash = match renderer_context.as_ref() {
         Some(context) => {
             renderer_codex_request_hash("renderer_agent_codex_create", &payload, context, tags)?
         }
-        None => codex_create_request_hash(&payload, tags)?,
+        None => codex_create_request_hash(&payload, tags, mcp_tag_writer)?,
     };
     let legacy_entity_request = payload.request_id.is_none() && payload.entry_id.is_some();
     let feed_request_id = renderer_context
@@ -11855,7 +11912,7 @@ pub(crate) mod tests {
                 })).unwrap();
                 let tags = has_body.then_some(tags.as_slice());
                 assert_eq!(
-                    codex_create_request_hash(&create, tags).unwrap(),
+                    codex_create_request_hash(&create, tags, true).unwrap(),
                     create_hash,
                     "summary={summary:?}, has_body={has_body}, legacy={legacy}"
                 );
