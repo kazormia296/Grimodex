@@ -571,7 +571,9 @@ mod tests {
 
     #[test]
     fn sample_seed_summary_storage() {
-        use grimodex_core::summary_document::{is_summary_document, summary_plain};
+        use grimodex_core::summary_document::{
+            is_summary_document, summary_doc_from_plain, summary_plain,
+        };
         use serde_json::{json, Value};
 
         let db = make_test_db();
@@ -581,6 +583,7 @@ mod tests {
                 "tree_nodes": [],
                 "codex_entries": [
                     {"id":"text","type":"character","name":"Text","summary":"  概要🧪\n A "},
+                    {"id":"doc","type":"character","name":"Doc","summary":"Doc"},
                     {"id":"empty","type":"character","name":"Empty","summary":""},
                     {"id":"null","type":"character","name":"Null","summary":null}
                 ],
@@ -608,7 +611,9 @@ mod tests {
                 "INSERT INTO codex_entry_phases (id, entry_id, summary_override) VALUES
                     ('phase-text', 'text', '  Phase🧪' || char(10) || ' B '),
                     ('phase-empty', 'empty', ''),
-                    ('phase-null', 'null', NULL);",
+                    ('phase-null', 'null', NULL);
+                 INSERT INTO codex_entry_phases (id, entry_id, summary_override)
+                    SELECT 'phase-doc', id, summary FROM codex_entries WHERE id = 'doc';",
             )?;
 
             let summaries = |id: &str| -> rusqlite::Result<(Option<String>, Option<String>)> {
@@ -625,6 +630,8 @@ mod tests {
                 (Some(String::new()), Some(String::new()))
             );
             assert_eq!(summaries("other-entry")?, (None, Some("Other".to_owned())));
+            let doc = summary_doc_from_plain("Doc");
+            assert_eq!(summaries("doc")?, (Some(doc.clone()), Some(doc)));
 
             let (entry, phase) = summaries("text")?;
             let stored = [
