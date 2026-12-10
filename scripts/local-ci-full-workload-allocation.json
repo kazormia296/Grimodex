@@ -69,7 +69,7 @@
     },
     {
       "path": "src-tauri/crates/grimodex-db/Cargo.toml",
-      "sha256": "e21df6b68adb25b730f664323bc73c9a47f181fcf1fb600208d52c3492db55ff"
+      "sha256": "455f779a280980acfd1ade81d8dde7510f5904776178acb03bb89240cb9b112a"
     },
     {
       "path": "src-tauri/crates/grimodex-lint/Cargo.toml",
