@@ -28,6 +28,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from seed_summary_document import seed_summary_document
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -329,7 +331,7 @@ def _seed_bulk_content(conn, project_id, now, ctx) -> None:
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (cid, project_id, "character", name,
              json.dumps(aliases, ensure_ascii=False) if aliases else None,
-             summary, content, "mentioned", "compact", now, now),
+             seed_summary_document(summary), content, "mentioned", "compact", now, now),
         )
         _attach_tags(cid, tags)
 
@@ -364,7 +366,7 @@ def _seed_bulk_content(conn, project_id, now, ctx) -> None:
                (id,project_id,type,name,aliases,summary,content,context_mode,children_budget,
                 created_at,updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (cid, project_id, "location", name, None, summary,
+            (cid, project_id, "location", name, None, seed_summary_document(summary),
              doc_nodes(para(summary), para("[bulk seed]")),
              "mentioned", "compact", now, now),
         )
@@ -392,7 +394,7 @@ def _seed_bulk_content(conn, project_id, now, ctx) -> None:
                (id,project_id,type,name,aliases,summary,content,context_mode,children_budget,
                 created_at,updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (cid, project_id, "item", name, None, summary,
+            (cid, project_id, "item", name, None, seed_summary_document(summary),
              doc_nodes(para(summary), para("[bulk seed]")),
              "mentioned", "compact", now, now),
         )
@@ -422,7 +424,7 @@ def _seed_bulk_content(conn, project_id, now, ctx) -> None:
                (id,project_id,type,name,aliases,summary,content,context_mode,children_budget,
                 created_at,updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (cid, project_id, "lore", name, None, summary,
+            (cid, project_id, "lore", name, None, seed_summary_document(summary),
              doc_nodes(para(summary), para("[bulk seed]")),
              "mentioned", "compact", now, now),
         )
@@ -990,9 +992,9 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             eleanor_id, project_id, "character", "Eleanor Ashveil",
             json.dumps(["Eleanor", "Eleanor Marin Ashveil", "Nell", "the Archivist"]),
-            "The last of a line that kept the Sundering Rite. For ten years she has lived in "
+            seed_summary_document("The last of a line that kept the Sundering Rite. For ten years she has lived in "
             "Ironhaven as a quiet archivist. Word that her family hall has burned sends her "
-            "back to Greymoor for the first time in a decade.",
+            "back to Greymoor for the first time in a decade."),
             doc_nodes(
                 para("Eleanor is in her late twenties and has spent most of her adult life making "
                      "herself unremarkable. Competent, methodical, never the one to say the extra "
@@ -1027,9 +1029,9 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             aldric_id, project_id, "character", "Lord Aldric Morvaine",
             json.dumps(["Aldric", "the Old Knight", "the ward-walker"]),
-            "A knight of the Citadel. A functionary on the surface, but he has tracked the "
+            seed_summary_document("A knight of the Citadel. A functionary on the surface, but he has tracked the "
             "Hollow's movements on his own for years. He has had dealings with Eleanor's line "
-            "since the night of the fire.",
+            "since the night of the fire."),
             doc_nodes(
                 para("Aldric is in his early sixties and known as a steady hand at the Citadel. "
                      "Able, courteous, trusted by superiors and peers alike. He is very good at "
@@ -1061,9 +1063,9 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             mira_id, project_id, "character", "Mira Voss",
             json.dumps(["the Iron Hand", "Commander Voss", "the Commander"]),
-            "Commander of the Iron Guard. Self-made and relentless. She has known about Eleanor "
+            seed_summary_document("Commander of the Iron Guard. Self-made and relentless. She has known about Eleanor "
             "for years, and is bound up with the Greymoor fire and the Hollow that came after "
-            "it more deeply than anyone guesses.",
+            "it more deeply than anyone guesses."),
             doc_nodes(
                 para("Mira is not a name so much as a force people learned to fear. The records "
                      "call her the Iron Hand, and the records, for once, are restrained."),
@@ -1099,8 +1101,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             wren_id, project_id, "character", "Wrenna Cole",
             json.dumps(["Wrenna", "Wren", "the keeper"]),
-            "Eleanor's old friend, now a healer and the keeper of the records at Greymoor. She "
-            "waited ten years for Eleanor to come back. She will not admit that she waited.",
+            seed_summary_document("Eleanor's old friend, now a healer and the keeper of the records at Greymoor. She "
+            "waited ten years for Eleanor to come back. She will not admit that she waited."),
             doc_nodes(
                 para("Wrenna is the same age as Eleanor and grew up in the Greymoor settlement. "
                      "When Eleanor left for the city, Wrenna stayed, and now lives alone as a "
@@ -1129,8 +1131,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             ironhaven_id, project_id, "location", "Ironhaven",
             json.dumps(["the capital", "the grey city"]),
-            "The realm's capital and seat of the Citadel and the court. Calm on the surface, but "
-            "the Hollow's shadow draws nearer. Where Eleanor has lived for ten years.",
+            seed_summary_document("The realm's capital and seat of the Citadel and the court. Calm on the surface, but "
+            "the Hollow's shadow draws nearer. Where Eleanor has lived for ten years."),
             doc_nodes(
                 para("Ironhaven is large and crowded, and no one remembers another's face. Eleanor "
                      "found that she liked it. Asked her name she gave it; asked her history she "
@@ -1158,8 +1160,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             citadel_id, project_id, ironhaven_id, "location", "The Citadel",
             json.dumps(["the fortress", "the ward office"]),
-            "The fortress at Ironhaven's heart, home to the realm's arcane office. It keeps "
-            "records of the Hollow in secret. Aldric's posting.",
+            seed_summary_document("The fortress at Ironhaven's heart, home to the realm's arcane office. It keeps "
+            "records of the Hollow in secret. Aldric's posting."),
             doc_nodes(
                 para("On the surface the Citadel is an office of the realm — astronomy, the "
                      "calendar, the rites. It advises the court, performs the wardings, reads the "
@@ -1184,8 +1186,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             greymoor_id, project_id, "location", "Greymoor",
             json.dumps(["Eleanor's home", "the moor village"]),
-            "Eleanor's home settlement in the Vale hills. The ruined Ashveil Hall stands above "
-            "it. Since the fire ten years ago its people have dwindled year on year.",
+            seed_summary_document("Eleanor's home settlement in the Vale hills. The ruined Ashveil Hall stands above "
+            "it. Since the fire ten years ago its people have dwindled year on year."),
             doc_nodes(
                 para("Greymoor lies three days' road from Ironhaven, a small settlement in the "
                      "hills. There are many elms; it is cool even in summer and the winters lie "
@@ -1217,7 +1219,7 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             ashveil_hall_id, project_id, greymoor_id, "location", "Ashveil Hall",
             json.dumps(["the hall", "the ruined hall", "the keeping-room", "the Ashveil seat"]),
-            ashveil_hall_builder_summary,
+            seed_summary_document(ashveil_hall_builder_summary),
             doc_nodes(
                 para("Ashveil Hall stands beyond Greymoor, deep in the elm wood. The gateposts "
                      "remain, mossed over, and the front steps are half fallen. The east wing, "
@@ -1242,8 +1244,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             compass_id, project_id, "item", "Aldric's Compass",
             json.dumps(["the compass", "the blood-compass", "the Ashveil compass"]),
-            "A compass handed down in Eleanor's line. It binds a Hollow and holds memory. Eleanor "
-            "left it on the hall's hearthstone ten years ago. 'It will always find your blood.'",
+            seed_summary_document("A compass handed down in Eleanor's line. It binds a Hollow and holds memory. Eleanor "
+            "left it on the hall's hearthstone ten years ago. 'It will always find your blood.'"),
             doc_nodes(
                 para("The compass is alive. There is no other way to put it. It is faintly warm to "
                      "the touch and turns as if it means to. The case is no wider than a palm, but "
@@ -1273,8 +1275,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             writ_id, project_id, "item", "The Sealed Writ",
             json.dumps(["the writ", "the sealed letter", "that letter"]),
-            "A sealed writ Eleanor finds on the hall's hearthstone. It names her, and sets out "
-            "instructions tied to the Sundering Rite. The sender is unknown.",
+            seed_summary_document("A sealed writ Eleanor finds on the hall's hearthstone. It names her, and sets out "
+            "instructions tied to the Sundering Rite. The sender is unknown."),
             doc_nodes(
                 para("The writ lay under the compass. The paper has not yellowed in ten years, and "
                      "the ink has not run. It is not ordinary paper."),
@@ -1303,9 +1305,9 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             rite_id, project_id, "lore", "The Sundering Rite",
             json.dumps(["the Rite", "the binding rite", "the Ashveil rite"]),
-            "The Hollow-binding rite Eleanor's line has worked for over a century. Using the "
+            seed_summary_document("The Hollow-binding rite Eleanor's line has worked for over a century. Using the "
             "compass, it seals a Hollow together with its memory. The last full working failed "
-            "ten years ago.",
+            "ten years ago."),
             doc_nodes(
                 para("The Sundering Rite takes two. One holds the compass, the other speaks. With "
                      "either one missing it cannot be completed. For that reason Eleanor's line "
@@ -1332,8 +1334,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             hollowing_id, project_id, "lore", "The Hollowing",
             json.dumps(["the hollowing", "the thinning", "the open gate"]),
-            "The unseen way that opens when a Hollow feeds. Once opened it cannot be closed "
-            "without the compass. An open hollowing thins the memory of everyone near it.",
+            seed_summary_document("The unseen way that opens when a Hollow feeds. Once opened it cannot be closed "
+            "without the compass. An open hollowing thins the memory of everyone near it."),
             doc_nodes(
                 para("The hollowing is not a physical thing. If it must be named, it is a warp in "
                      "the air, sensed only by one who holds the compass. Eleanor saw it once, long "
@@ -2165,8 +2167,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             suppress_lore_id, project_id, "lore", "The Forbidden Name",
             json.dumps(["the forbidden name", "the name not spoken"]),
-            "An old name said to draw the Hollow's notice when spoken aloud. "
-            "[debug] a typical case for context_mode=suppress, kept out of the AI context.",
+            seed_summary_document("An old name said to draw the Hollow's notice when spoken aloud. "
+            "[debug] a typical case for context_mode=suppress, kept out of the AI context."),
             doc_nodes(
                 para("A set of proper nouns hinted at to the reader only. Showing them to the AI "
                      "invites it to leap ahead of the plot, so context_mode=suppress keeps them "
@@ -2184,8 +2186,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             hidden_char_id, project_id, "character", "Lady Ashveil (deceased)",
             json.dumps(["Eleanor's mother", "the Lady", "the late Lady Ashveil"]),
-            "[spoiler / debug] The true architect of the rite ten years ago. "
-            "For checking context_mode=hidden: shown in the UI but never sent to the AI.",
+            seed_summary_document("[spoiler / debug] The true architect of the rite ten years ago. "
+            "For checking context_mode=hidden: shown in the UI but never sent to the AI."),
             doc_nodes(
                 para("The final piece of the plot. Intended to be disclosed from Part Three on. "
                      "With context_mode=hidden the AI never sees it."),
@@ -2202,8 +2204,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             none_budget_loc_id, project_id, "location", "Ironhaven, the North Causeway",
             json.dumps(["the North Causeway", "the causeway"]),
-            "The avenue lined with the court's buildings. [debug] a sample for confirming "
-            "children_budget=none.",
+            seed_summary_document("The avenue lined with the court's buildings. [debug] a sample for confirming "
+            "children_budget=none."),
             doc_nodes(
                 para("Named on stage but never made the centre of a scene. For checking "
                      "children_budget=none, which cuts child exposure to the AI entirely."),
@@ -2220,8 +2222,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             generous_budget_lore_id, project_id, "lore", "The Ashveil Inheritance",
             json.dumps(["the Ashveil inheritance", "the line's keeping", "the vermilion craft"]),
-            "Core setting referenced again and again. "
-            "[debug] used to confirm children_budget=generous passes more child elements.",
+            seed_summary_document("Core setting referenced again and again. "
+            "[debug] used to confirm children_budget=generous passes more child elements."),
             doc_nodes(
                 para("The line carries several lore, lineage, and rite elements, all of which bear "
                      "on the main thread. When delivering context, allow children generously."),
@@ -2262,8 +2264,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             eleanor_phase_pre, eleanor_id, None, "Before the return (ten years in Ironhaven)",
-            "Eleanor living quietly as a records clerk in the city. She has sealed the compass "
-            "away and lives without touching her power.",
+            seed_summary_document("Eleanor living quietly as a records clerk in the city. She has sealed the compass "
+            "away and lives without touching her power."),
             None, "mentioned", now, now,
         ),
     )
@@ -2279,9 +2281,9 @@ def seed(db_path: Path, scale: str = "default") -> None:
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             eleanor_phase_post, eleanor_id, scene1_id, "After the return (the compass at the hall)",
-            "Eleanor from the moment she touches the compass at the hall. The power she had "
+            seed_summary_document("Eleanor from the moment she touches the compass at the hall. The power she had "
             "sealed begins to move again, and she enters the stage of facing the memory of ten "
-            "years ago.",
+            "years ago."),
             eleanor_phase_post_content, "always", now, now,
         ),
     )
@@ -2300,7 +2302,7 @@ def seed(db_path: Path, scale: str = "default") -> None:
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             aldric_phase, aldric_id, scene3_id, "From chapter three (re-contact with Eleanor)",
-            "The stage where, sensing Eleanor's return to Ironhaven, he begins to act on his own.",
+            seed_summary_document("The stage where, sensing Eleanor's return to Ironhaven, he begins to act on his own."),
             None, None, now, now,
         ),
     )

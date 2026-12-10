@@ -19,6 +19,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from seed_summary_document import seed_summary_document
+
 
 # ---------------------------------------------------------------------------
 # ヘルパー
@@ -317,7 +319,7 @@ def _seed_bulk_content(conn, project_id, now, ctx) -> None:
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (cid, project_id, "character", name,
              json.dumps(aliases, ensure_ascii=False) if aliases else None,
-             summary, content, "mentioned", "compact", now, now),
+             seed_summary_document(summary), content, "mentioned", "compact", now, now),
         )
         _attach_tags(cid, tags)
 
@@ -351,7 +353,7 @@ def _seed_bulk_content(conn, project_id, now, ctx) -> None:
                (id,project_id,type,name,aliases,summary,content,context_mode,children_budget,
                 created_at,updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (cid, project_id, "location", name, None, summary,
+            (cid, project_id, "location", name, None, seed_summary_document(summary),
              doc_nodes(para(summary), para("[bulk seed]")),
              "mentioned", "compact", now, now),
         )
@@ -377,7 +379,7 @@ def _seed_bulk_content(conn, project_id, now, ctx) -> None:
                (id,project_id,type,name,aliases,summary,content,context_mode,children_budget,
                 created_at,updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (cid, project_id, "item", name, None, summary,
+            (cid, project_id, "item", name, None, seed_summary_document(summary),
              doc_nodes(para(summary), para("[bulk seed]")),
              "mentioned", "compact", now, now),
         )
@@ -406,7 +408,7 @@ def _seed_bulk_content(conn, project_id, now, ctx) -> None:
                (id,project_id,type,name,aliases,summary,content,context_mode,children_budget,
                 created_at,updated_at)
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (cid, project_id, "lore", name, None, summary,
+            (cid, project_id, "lore", name, None, seed_summary_document(summary),
              doc_nodes(para(summary), para("[bulk seed]")),
              "mentioned", "compact", now, now),
         )
@@ -992,8 +994,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             akane_id, project_id, "character", "朱音",
             json.dumps(["あかね", "朱音", "朱紐使い", "紅の娘"], ensure_ascii=False),
-            "朱紐を操る一族の最後の生き残り。十年間、都で記録師として生きてきた。"
-            "故郷の廃社が燃えたという知らせを受け、十年ぶりに桐野へ帰る。",
+            seed_summary_document("朱紐を操る一族の最後の生き残り。十年間、都で記録師として生きてきた。"
+            "故郷の廃社が燃えたという知らせを受け、十年ぶりに桐野へ帰る。"),
             doc_nodes(
                 para("朱音は二十代の後半で、十年前から都の記録所に勤めている。仕事は書物の写しと整理で、"
                      "目立たない、誰にでも礼儀正しい、余計なことを言わない——そういう人間として通っている。"),
@@ -1025,8 +1027,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             fuuya_id, project_id, "character", "冬弥",
             json.dumps(["ふゆや", "冬弥", "冬の陰陽師", "陰陽寮の術師"], ensure_ascii=False),
-            "陰陽寮に属する術師。表向きは官僚だが、朱鬼の動向を独自に追っている。"
-            "朱音の一族とは十年前から因縁がある。",
+            seed_summary_document("陰陽寮に属する術師。表向きは官僚だが、朱鬼の動向を独自に追っている。"
+            "朱音の一族とは十年前から因縁がある。"),
             doc_nodes(
                 para("冬弥は三十代の前半で、陰陽寮の中堅として通っている。有能で礼儀正しく、"
                      "上司にも同僚にも信頼されている。嘘をつくのが得意だ。"),
@@ -1057,8 +1059,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             shuki_id, project_id, "character", "朱鬼",
             json.dumps(["しゅき", "朱鬼", "記憶喰い", "赤い影", "あの鬼"], ensure_ascii=False),
-            "人の記憶を喰らい、その人物に成り代わる鬼。十年前の廃社の火事に関わっている。"
-            "現在の居場所は不明。",
+            seed_summary_document("人の記憶を喰らい、その人物に成り代わる鬼。十年前の廃社の火事に関わっている。"
+            "現在の居場所は不明。"),
             doc_nodes(
                 para("朱鬼は名前ではなく、その鬼が何者かを表す言葉だ。記録には「人の記憶を喰らい、"
                      "その皮を被って生きる鬼」とある。何百年も前から各地に出没の記録がある。"),
@@ -1092,8 +1094,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             otowa_id, project_id, "character", "音羽",
             json.dumps(["おとわ", "音羽", "音羽の娘", "薬師の音羽"], ensure_ascii=False),
-            "朱音の幼なじみ。今は桐野で薬師をしている。"
-            "十年間、朱音が帰ってくるのを待っていた。待っていたことを本人は認めない。",
+            seed_summary_document("朱音の幼なじみ。今は桐野で薬師をしている。"
+            "十年間、朱音が帰ってくるのを待っていた。待っていたことを本人は認めない。"),
             doc_nodes(
                 para("音羽は朱音と同い年で、桐野の村で育った。朱音が都に出た後も村に残り、"
                      "今は薬師として一人で暮らしている。"),
@@ -1121,8 +1123,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             miyako_id, project_id, "location", "都",
             json.dumps(["みやこ", "都", "帝都", "京"], ensure_ascii=False),
-            "陰陽寮と朝廷がある政治の中心。表向きは平穏だが、朱鬼の影が近づいている。"
-            "朱音が十年間暮らした場所。",
+            seed_summary_document("陰陽寮と朝廷がある政治の中心。表向きは平穏だが、朱鬼の影が近づいている。"
+            "朱音が十年間暮らした場所。"),
             doc_nodes(
                 para("都は大きく、人が多く、誰も互いの顔を覚えない。朱音にはそこが気に入っていた。"
                      "名前を聞かれれば答え、素性を聞かれれば笑ってごまかす。十年間、それで通ってきた。"),
@@ -1147,8 +1149,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             onmyoryo_id, project_id, miyako_id, "location", "陰陽寮",
             json.dumps(["おんみょうりょう", "陰陽寮", "寮", "術師の寮"], ensure_ascii=False),
-            "都にある官営の呪術機関。朱鬼に関する記録を秘密裏に保管している。"
-            "冬弥の職場。",
+            seed_summary_document("都にある官営の呪術機関。朱鬼に関する記録を秘密裏に保管している。"
+            "冬弥の職場。"),
             doc_nodes(
                 para("陰陽寮は表向き、天文・暦・呪術に関わる官庁だ。朝廷に助言し、"
                      "祓いを行い、凶事を読む。実務は地味で、華やかさはない。"),
@@ -1172,7 +1174,7 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             kirino_id, project_id, "location", "桐野",
             json.dumps(["きりの", "桐野", "朱音の故郷", "山の村"], ensure_ascii=False),
-            "朱音の故郷の山村。廃社がある。十年前の火事以来、村の人口は減り続けている。",
+            seed_summary_document("朱音の故郷の山村。廃社がある。十年前の火事以来、村の人口は減り続けている。"),
             doc_nodes(
                 para("桐野は都から三日の山道を行った先にある、小さな村だ。杉の木が多く、"
                      "夏でも涼しく、冬は雪が深い。記録所の台帳には百二十戸とあるが、"
@@ -1197,8 +1199,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             haisha_id, project_id, kirino_id, "location", "桐野の廃社",
             json.dumps(["廃社", "はいしゃ", "桐野の社", "朱音の廃社", "拝殿", "社"], ensure_ascii=False),
-            "朱音の一族が代々守ってきた山中の社。十年前の火事で本殿が焼け、今は誰も参拝しない。"
-            "祭壇には朱音が置いていった朱紐が残っていた。",
+            seed_summary_document("朱音の一族が代々守ってきた山中の社。十年前の火事で本殿が焼け、今は誰も参拝しない。"
+            "祭壇には朱音が置いていった朱紐が残っていた。"),
             doc_nodes(
                 para("廃社は桐野の外れ、杉林の奥にある。鳥居は残っているが、苔が生えて、"
                      "石段は半ば崩れている。本殿は十年前の火事で焼けたまま再建されていない。"),
@@ -1221,8 +1223,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             akahimo_id, project_id, "item", "朱紐",
             json.dumps(["あかひも", "朱紐", "朱の紐", "封じ紐", "赤い紐"], ensure_ascii=False),
-            "朱音の一族が代々受け継いできた赤い紐。鬼を縛り、記憶を封じる力がある。"
-            "朱音が十年前に廃社の祭壇に置いていったもの。",
+            seed_summary_document("朱音の一族が代々受け継いできた赤い紐。鬼を縛り、記憶を封じる力がある。"
+            "朱音が十年前に廃社の祭壇に置いていったもの。"),
             doc_nodes(
                 para("朱紐は生きている。そう表現する以外に言いようがない。触れると微かに温かく、"
                      "意思があるように動く。長さは一尺ほどだが、必要に応じて伸びる。"),
@@ -1250,8 +1252,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             fuujibumi_id, project_id, "item", "封じ文",
             json.dumps(["ふうじぶみ", "封じ文", "封書", "あの文"], ensure_ascii=False),
-            "廃社の祭壇で朱音が見つけた封書。朱音の名と、朱縄の儀に関わる指示が書かれている。"
-            "差出人は不明。",
+            seed_summary_document("廃社の祭壇で朱音が見つけた封書。朱音の名と、朱縄の儀に関わる指示が書かれている。"
+            "差出人は不明。"),
             doc_nodes(
                 para("封じ文は朱紐の下に置かれていた。紙は十年経っても黄ばんでおらず、"
                      "墨も滲んでいない。普通の紙ではない。"),
@@ -1279,8 +1281,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             akanawa_id, project_id, "lore", "朱縄の儀",
             json.dumps(["あかなわのぎ", "朱縄の儀", "封じの儀", "儀式"], ensure_ascii=False),
-            "朱音の一族が百年以上行ってきた鬼封じの儀式。朱紐を使い、鬼の記憶ごと封じ込める。"
-            "最後の完全な儀は十年前に失敗した。",
+            seed_summary_document("朱音の一族が百年以上行ってきた鬼封じの儀式。朱紐を使い、鬼の記憶ごと封じ込める。"
+            "最後の完全な儀は十年前に失敗した。"),
             doc_nodes(
                 para("朱縄の儀は二人で行う。一人が朱紐を持ち、もう一人が詠唱する。"
                      "どちらが欠けても完成しない。朱音の一族はそのため、必ず複数で動いていた。"),
@@ -1304,8 +1306,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             kioku_mon_id, project_id, "lore", "記憶の門",
             json.dumps(["きおくのもん", "記憶の門", "門", "赤い門"], ensure_ascii=False),
-            "朱鬼が記憶を喰うとき開く、目に見えない入口。一度開くと朱縄がなければ閉じられない。"
-            "開いたままの門は、周囲の人間の記憶を少しずつ侵食する。",
+            seed_summary_document("朱鬼が記憶を喰うとき開く、目に見えない入口。一度開くと朱縄がなければ閉じられない。"
+            "開いたままの門は、周囲の人間の記憶を少しずつ侵食する。"),
             doc_nodes(
                 para("記憶の門は物理的なものではない。強いて言えば、空気の歪みのようなもので、"
                      "朱紐を持つ者にしか感知できない。朱音はかつて一度だけ、それを見たことがある。"),
@@ -2110,8 +2112,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             suppress_lore_id, project_id, "lore", "禁忌の名",
             json.dumps(["きんきのな", "禁忌の名"], ensure_ascii=False),
-            "口にすると朱鬼の注意を引くとされる古い名。"
-            "[デバッグ用] context_mode=suppress を付けて AI コンテキストへの混入を抑制する典型例。",
+            seed_summary_document("口にすると朱鬼の注意を引くとされる古い名。"
+            "[デバッグ用] context_mode=suppress を付けて AI コンテキストへの混入を抑制する典型例。"),
             doc_nodes(
                 para("作中で読者にだけ匂わせる固有名詞群。"
                      "AI に提示するとプロットの先回り提案を誘発するため、context_mode=suppress で常時封印する。"),
@@ -2128,8 +2130,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             hidden_char_id, project_id, "character", "朱音の母（故人）",
             json.dumps(["朱音の母", "母", "亡き母"], ensure_ascii=False),
-            "[ネタバレ・デバッグ用] 十年前の儀の真の主導者。"
-            "context_mode=hidden で UI に出すが AI には絶対送らない設定の確認用。",
+            seed_summary_document("[ネタバレ・デバッグ用] 十年前の儀の真の主導者。"
+            "context_mode=hidden で UI に出すが AI には絶対送らない設定の確認用。"),
             doc_nodes(
                 para("プロットの最終ピース。第三部以降で開示する想定。"
                      "context_mode=hidden で AI には決して見せない。"),
@@ -2146,7 +2148,7 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             none_budget_loc_id, project_id, "location", "都・北の大路",
             json.dumps(["北の大路", "大路"], ensure_ascii=False),
-            "朝廷の建物が並ぶ通り。[デバッグ用] children_budget=none を確認するためのサンプル。",
+            seed_summary_document("朝廷の建物が並ぶ通り。[デバッグ用] children_budget=none を確認するためのサンプル。"),
             doc_nodes(
                 para("舞台に名前は出るが、シーンの中心にはしない。"
                      "children_budget=none で子要素の AI 露出を完全に切る確認用。"),
@@ -2163,8 +2165,8 @@ def seed(db_path: Path, scale: str = "default") -> None:
         (
             generous_budget_lore_id, project_id, "lore", "朱音の一族",
             json.dumps(["朱音の一族", "朱紐使い", "紅の一族"], ensure_ascii=False),
-            "作中で繰り返し参照する基幹設定。"
-            "[デバッグ用] children_budget=generous で子要素を多めに渡す動作確認に使う。",
+            seed_summary_document("作中で繰り返し参照する基幹設定。"
+            "[デバッグ用] children_budget=generous で子要素を多めに渡す動作確認に使う。"),
             doc_nodes(
                 para("一族にまつわる伝承・系譜・儀式が複数あり、いずれも本筋に絡む。"
                      "context 配信時は子要素を寛容に許可する。"),
@@ -2204,7 +2206,7 @@ def seed(db_path: Path, scale: str = "default") -> None:
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             akane_phase_pre, akane_id, None, "帰還前（都での十年）",
-            "都の記録師として静かに暮らしていた頃の朱音。朱紐を封印し、自分の力に触れないように生きている。",
+            seed_summary_document("都の記録師として静かに暮らしていた頃の朱音。朱紐を封印し、自分の力に触れないように生きている。"),
             None, "mentioned", now, now,
         ),
     )
@@ -2219,7 +2221,7 @@ def seed(db_path: Path, scale: str = "default") -> None:
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             akane_phase_post, akane_id, scene1_id, "帰還後（廃社で朱紐に再会）",
-            "廃社で朱紐に触れて以降の朱音。封じていた力が再び動き始め、十年前の記憶と向き合う段階に入る。",
+            seed_summary_document("廃社で朱紐に触れて以降の朱音。封じていた力が再び動き始め、十年前の記憶と向き合う段階に入る。"),
             akane_phase_post_content, "always", now, now,
         ),
     )
@@ -2238,7 +2240,7 @@ def seed(db_path: Path, scale: str = "default") -> None:
            VALUES (?,?,?,?,?,?,?,?,?)""",
         (
             fuuya_phase, fuuya_id, scene3_id, "三章以降（朱音と再接触）",
-            "朱音が都に戻ったことを察知し、独自に行動を始めた段階。",
+            seed_summary_document("朱音が都に戻ったことを察知し、独自に行動を始めた段階。"),
             None, None, now, now,
         ),
     )
