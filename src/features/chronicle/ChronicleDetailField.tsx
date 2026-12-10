@@ -74,6 +74,8 @@ function isSameDetail(a: string, b: string): boolean {
 
 interface ChronicleDetailFieldProps {
   event: EventRow;
+  /** Event title input and composition starts in the owning inspector. */
+  readTitleActivity?: () => number;
   /** 詳細を patch 保存する（ChroniclePanel.handlePatch 経由の tracked-write）。 */
   onPatchDetail: (
     detail: string,
@@ -95,6 +97,7 @@ interface ChronicleDetailFieldProps {
  */
 export function ChronicleDetailField({
   event,
+  readTitleActivity,
   onPatchDetail,
   onResolveExternalVersion,
 }: ChronicleDetailFieldProps) {
@@ -389,6 +392,7 @@ export function ChronicleDetailField({
     );
     const generation = editGenerationRef.current;
     const compositionGeneration = compositionGenerationRef.current;
+    const titleActivity = readTitleActivity?.();
     const assertCurrentOwner = () => {
       if (
         owner === null ||
@@ -412,6 +416,11 @@ export function ChronicleDetailField({
     if (compositionGenerationRef.current !== compositionGeneration) {
       throw new AlreadyNotifiedSaveError(
         "Chronicle detail composition started while it was being kept",
+      );
+    }
+    if (readTitleActivity?.() !== titleActivity) {
+      throw new AlreadyNotifiedSaveError(
+        "Chronicle title was edited while its detail was being kept",
       );
     }
     loadedVersionRef.current = latest.version;
@@ -455,6 +464,7 @@ export function ChronicleDetailField({
     flush,
     onResolveExternalVersion,
     pause,
+    readTitleActivity,
     resume,
     schedule,
   ]);

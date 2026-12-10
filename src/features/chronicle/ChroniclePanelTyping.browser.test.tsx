@@ -10,6 +10,7 @@ import { cdp, userEvent } from "vitest/browser";
 import { publishCurrentProjectId } from "@/application/project/currentProjectAuthority";
 import { events } from "@/db/schema";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
+import { encodeDocumentKey } from "@/features/editor/document/documentKey";
 import { _resetDocumentSaveCoordinatorForTests } from "@/features/editor/document/documentSaveCoordinator";
 import { useEditorSessionStore } from "@/features/editor/editorSessionStore";
 import { useProjectStore } from "@/features/project/projectStore";
@@ -533,6 +534,93 @@ describe("保持中の詳細欄の切替", () => {
     ]);
     expect(w.toastError).not.toHaveBeenCalled();
   }, 20_000);
+
+  it.each(["入力", "入力して元に戻す", "未確定の変換を取り消す"])(
+    "保持中の題の入力（%s）では、旧い押下で解決しない",
+    async (activity) => {
+      const w = await startKeep();
+      const band = w.conflict();
+      const originalTitle = w.row.title;
+      const title = w.view.getByDisplayValue(originalTitle);
+      const key = encodeDocumentKey({ kind: "chronicle-event", id: w.row.id });
+      const dirtyCount = () =>
+        useEditorSessionStore.getState().dirtyEditorInstances[key]?.size ?? 0;
+      const cancelledComposition = activity === "未確定の変換を取り消す";
+      const expectedTitle =
+        activity === "入力" ? `${originalTitle}X` : originalTitle;
+      await act(() => userEvent.click(title));
+      if (cancelledComposition) {
+        act(() => {
+          // 確定しない変換では input を送らず、値も dirty も変えない。
+          title.dispatchEvent(
+            new CompositionEvent("compositionstart", { bubbles: true }),
+          );
+          title.dispatchEvent(
+            new CompositionEvent("compositionend", { bubbles: true, data: "" }),
+          );
+        });
+      } else {
+        await act(() => userEvent.keyboard("{End}X"));
+        expect(title).toHaveValue(`${originalTitle}X`);
+        if (activity === "入力して元に戻す")
+          await act(() => userEvent.keyboard("{Backspace}"));
+      }
+      expect(title).toHaveValue(expectedTitle);
+      expect(dirtyCount()).toBe(cancelledComposition ? 1 : 2);
+
+      const baseVersion = w.row.version;
+      await w.read.finish(99);
+      expect(w.writes).toEqual([]);
+      expect(w.conflict()).toBe(band);
+      expect(w.field()).toBe(w.dom);
+      expect(w.dom).toHaveTextContent(draft);
+      expect(title).toHaveValue(expectedTitle);
+      expect(dirtyCount()).toBe(cancelledComposition ? 1 : 2);
+      expect(w.row).toMatchObject({
+        version: baseVersion,
+        title: originalTitle,
+        detail: doc(outside),
+      });
+      expect(w.toastError).not.toHaveBeenCalled();
+      expect(w.view.getByTestId("external-edit-keep")).toBeEnabled();
+
+      // 本文の保持は読み直すので、旧い応答の版をパネルが採用していないかは種別変更で見る。
+      const kind = within(
+        w.view.getByTestId("chronicle-inspector"),
+      ).getByRole<HTMLSelectElement>("combobox", {
+        name: i18n.t("chronicle.kindLabel"),
+      });
+      const nextKind = kind.options[1]!.value;
+      await act(() => userEvent.selectOptions(kind, nextKind));
+      expect(w.writes).toEqual([
+        expect.objectContaining({ baseVersion, kind: nextKind }),
+      ]);
+      expect(w.conflict()).toBe(band);
+
+      const retryVersion = w.row.version;
+      await w.keep();
+      await waitFor(() => expect(w.conflict()).toBeNull());
+      await act(() => vi.waitFor(() => expect(dirtyCount()).toBe(0)));
+      expect(w.writes.slice(1)).toEqual([
+        expect.objectContaining({
+          baseVersion: retryVersion,
+          detail: w.row.detail,
+        }),
+        ...(activity === "入力"
+          ? [
+              expect.objectContaining({
+                baseVersion: retryVersion + 1,
+                title: expectedTitle,
+              }),
+            ]
+          : []),
+      ]);
+      expect(docText(w.row.detail)).toBe(draft);
+      expect(w.row.title).toBe(expectedTitle);
+      expect(w.toastError).not.toHaveBeenCalled();
+    },
+    20_000,
+  );
 
   it("同じ欄で読取りが失敗したら、通知し、下書きと帯を残して押し直せる", async () => {
     const w = await startKeep();
