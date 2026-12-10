@@ -3,6 +3,7 @@
  * 保存の後の一覧の読み直しで欄が作り直されると、フォーカスが外れ、続きの打鍵が消える。
  */
 import { act, cleanup, render, waitFor, within } from "@testing-library/react";
+import type { TiptapEditorHTMLElement } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -93,6 +94,8 @@ async function open({
 } = {}) {
   const row = makeRow("event-1", "project-1");
   const rows = [row, makeRow("event-2", "project-2"), ...extraRows];
+  const findRow = (projectId: unknown, eventId: unknown) =>
+    rows.find((r) => r.projectId === projectId && r.id === eventId);
   const saved: string[] = [];
   const writes: Record<string, unknown>[] = [];
   const columns = Object.entries(getTableColumns(events));
@@ -118,6 +121,8 @@ async function open({
     invoke: async (
       command: string,
       args?: {
+        projectId?: string;
+        eventId?: string;
         sql?: string;
         params?: unknown[];
         payload?: Record<string, unknown>;
@@ -162,27 +167,32 @@ async function open({
         };
       }
       if (command === "event_get_version")
-        return { ok: true, value: row.version };
+        return {
+          ok: true,
+          value: findRow(args?.projectId, args?.eventId)?.version ?? null,
+        };
       if (command === "event_update") {
         const payload = args!.payload!;
         writes.push(payload);
-        if (payload.baseVersion !== row.version)
+        const target = findRow(payload.projectId, payload.eventId);
+        if (!target) return { ok: false, error: "event not found" };
+        if (payload.baseVersion !== target.version)
           return { ok: false, error: "event version conflict" };
         for (const [field] of columns) {
-          if (payload[field] !== undefined) row[field] = payload[field];
+          if (payload[field] !== undefined) target[field] = payload[field];
         }
-        row.version += 1;
+        target.version += 1;
         saved.push(
-          payload.detail !== undefined ? docText(row.detail) : row.title,
+          payload.detail !== undefined ? docText(target.detail) : target.title,
         );
         return {
           ok: true,
           value: {
-            entityId: row.id,
-            version: row.version,
-            changeEventUid: `event-${row.version}`,
-            maintenanceTransactionId: `tx-${row.version}`,
-            undoJournalId: `undo-${row.version}`,
+            entityId: target.id,
+            version: target.version,
+            changeEventUid: `event-${target.version}`,
+            maintenanceTransactionId: `tx-${target.version}`,
+            undoJournalId: `undo-${target.version}`,
           },
         };
       }
@@ -217,7 +227,7 @@ async function open({
   const field = () =>
     view
       .queryByTestId("chronicle-inspector")
-      ?.querySelector<HTMLElement>(".tiptap") ?? null;
+      ?.querySelector<TiptapEditorHTMLElement>(".tiptap") ?? null;
   await waitFor(() => expect(field()?.textContent).toBe("body"));
   const dom = field()!;
   /** 欄が同じ要素のまま、フォーカスを持っている。 */
@@ -384,13 +394,14 @@ describe("保持中の詳細欄の切替", () => {
     const conflict = () => w.view.queryByTestId("external-edit-conflict");
     const keep = () =>
       act(() => userEvent.click(w.view.getByTestId("external-edit-keep")));
+    const draftDetail = JSON.stringify(w.dom.editor!.getJSON());
     const read = w.holdNextEventRead();
     await keep();
     await read.started;
     expect(w.view.getByTestId("external-edit-keep")).toBeDisabled();
     expect(w.field()).toHaveTextContent(draft);
     expect(w.writes).toEqual([]);
-    return { ...w, peer, toastError, read, conflict, keep };
+    return { ...w, peer, toastError, read, conflict, keep, draftDetail };
   }
 
   it.each([
@@ -477,12 +488,27 @@ describe("保持中の詳細欄の切替", () => {
 
   it("同じ欄なら、保持で打った本文だけを最新の版に保存する", async () => {
     const w = await startKeep();
-    const baseVersion = w.row.version;
+    const { id: eventId, projectId, version: baseVersion } = w.row;
+    const expectedRows = w.rows.map((r) =>
+      r === w.row
+        ? { ...r, detail: w.draftDetail, version: baseVersion + 1 }
+        : { ...r },
+    );
     await w.read.finish();
-    expect(w.saved).toEqual([draft]);
     expect(w.writes).toEqual([
-      expect.objectContaining({ baseVersion, detail: w.row.detail }),
+      expect.objectContaining({
+        projectId,
+        eventId,
+        baseVersion,
+        detail: w.draftDetail,
+      }),
     ]);
+    const writtenColumns = Object.keys(getTableColumns(events)).filter(
+      (key) => key in w.writes[0]!,
+    );
+    expect(writtenColumns.sort()).toEqual(["detail", "projectId"]);
+    expect(w.rows).toEqual(expectedRows);
+    expect(w.saved).toEqual([draft]);
     expect(w.conflict()).toBeNull();
     expect(w.field()).toHaveTextContent(draft);
     expect(w.toastError).not.toHaveBeenCalled();
@@ -517,7 +543,7 @@ describe("保持中の詳細欄の切替", () => {
     await waitFor(() => expect(w.conflict()).toBeNull());
     expect(w.saved).toEqual([draft]);
     expect(w.writes).toEqual([
-      expect.objectContaining({ baseVersion, detail: w.row.detail }),
+      expect.objectContaining({ baseVersion, detail: w.draftDetail }),
     ]);
 
     // 本文の保存は版を読み直すため、旧い応答の 99 がパネルに残っていないかは種別変更で見る。
@@ -604,7 +630,7 @@ describe("保持中の詳細欄の切替", () => {
       expect(w.writes.slice(1)).toEqual([
         expect.objectContaining({
           baseVersion: retryVersion,
-          detail: w.row.detail,
+          detail: w.draftDetail,
         }),
         ...(activity === "入力"
           ? [
