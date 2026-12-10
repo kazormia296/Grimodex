@@ -1,5 +1,6 @@
 use super::*;
 use crate::codex_writes::{agent_codex_mutate_impl, AgentCodexMutationPayload};
+use grimodex_core::summary_document::{normalize_summary_for_storage, SummaryOrigin};
 
 fn codex_payload() -> Value {
     json!({ "name": "Codex", "category": "lore", "contextMode": "mentioned" })
@@ -197,6 +198,27 @@ fn restores_every_phase_and_override_column() {
             }),
         ]
     );
+}
+
+#[test]
+fn restores_normalized_phase_summary_byte_for_byte_and_preserves_null() {
+    let db = test_db();
+    let summary = normalize_summary_for_storage(
+        r#"{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Note",
+           "marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}]}"#,
+        &SummaryOrigin::Unmarked,
+        None,
+    );
+    let mut fields = codex_payload();
+    fields["phases"] = json!([
+        { "label": "Document", "summaryOverride": summary },
+        { "label": "Inherited", "summaryOverride": null }
+    ]);
+    let restored = restore_codex(&db, "summaries", fields);
+    let rows = phase_rows(&db, &restored.new_id);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["summary_override"], json!(summary));
+    assert!(rows[1]["summary_override"].is_null());
 }
 
 #[test]

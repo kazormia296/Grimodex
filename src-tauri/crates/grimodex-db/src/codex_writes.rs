@@ -4,6 +4,7 @@
 //! aggregates crosses this module.  The payload deliberately contains data,
 //! not SQL, so the renderer cannot bypass the writer boundary.
 
+use grimodex_core::summary_document::{normalize_summary_for_storage, SummaryOrigin};
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -985,6 +986,8 @@ fn phase_create(
         )?;
     }
     let label = optional_string(&payload.fields, "label")?.unwrap_or_default();
+    let summary = optional_string(&payload.fields, "summaryOverride")?
+        .map(|value| normalize_summary_for_storage(&value, &SummaryOrigin::Unmarked, None));
     let now = optional_string(&payload.fields, "createdAt")?
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
     conn.execute(
@@ -997,7 +1000,7 @@ fn phase_create(
             entry_id,
             anchor,
             label,
-            optional_string(&payload.fields, "summaryOverride")?,
+            summary,
             optional_string(&payload.fields, "contentOverride")?,
             optional_string(&payload.fields, "contextModeOverride")?,
             optional_i64(&payload.fields, "version")?.unwrap_or(0),
@@ -1085,7 +1088,13 @@ fn phase_patch(
     if let Some(anchor_id) = anchor.as_deref() {
         ensure_scene_in_project(conn, anchor_id, &payload.project_id)?;
     }
-    let summary = nullable_sql_string(&payload.fields, "summaryOverride", current.3)?;
+    let summary = if payload.fields.contains_key("summaryOverride") {
+        nullable_sql_string(&payload.fields, "summaryOverride", None)?.map(|value| {
+            normalize_summary_for_storage(&value, &SummaryOrigin::Unmarked, current.3.as_deref())
+        })
+    } else {
+        current.3
+    };
     let content = nullable_sql_string(&payload.fields, "contentOverride", current.4)?;
     let context = nullable_sql_string(&payload.fields, "contextModeOverride", current.5)?;
     let next_version = base_version + 1;
@@ -1707,6 +1716,11 @@ fn agent_codex_mutate_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use grimodex_core::summary_document::{summary_doc_from_plain, summary_plain};
+
+    const MARKED_PHASE_SUMMARY: &str = r#"{ "type":"doc", "content":[{"type":"paragraph",
+        "content":[{"type":"text", "text":"Note", "marks":[
+          {"type":"bold"}, {"type":"authorship", "attrs":{"source":"human"}}]}]}]}"#;
 
     fn test_db() -> Database {
         let db = crate::test_support::current_schema_memory().expect("current schema fixture");
@@ -1833,6 +1847,157 @@ mod tests {
             .expect("count relations"),
             0
         );
+    }
+
+    fn stored_phase_summary(db: &Database) -> Option<String> {
+        db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT summary_override FROM codex_entry_phases WHERE id = 'phase-summary'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("read phase summary")
+    }
+
+    #[test]
+    fn phase_create_stores_unmarked_document_empty_or_null() {
+        let plain_doc = summary_doc_from_plain("Note\nMore");
+        for (input, expected) in [
+            (Some(json!("Note\nMore")), Some(plain_doc.as_str())),
+            (Some(json!("")), Some("")),
+            (Some(json!(r#"{"type":"doc","content":[]}"#)), Some("")),
+            (Some(Value::Null), None),
+            (None, None),
+        ] {
+            let db = test_db();
+            let mut fields = json!({ "phaseId": "phase-summary", "entryId": "e1" });
+            if let Some(value) = &input {
+                fields["summaryOverride"] = value.clone();
+            }
+            agent_codex_mutate_impl(&db, mutation("p1", "phase.create", fields))
+                .expect("create phase");
+            assert_eq!(stored_phase_summary(&db).as_deref(), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn phase_patch_preserves_omitted_and_same_text_and_normalizes_explicit_values() {
+        let db = test_db();
+        // A preexisting document need not already use the canonical encoding.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO codex_entry_phases (id, entry_id, summary_override)
+                 VALUES ('phase-summary', 'e1', ?1)",
+                [MARKED_PHASE_SUMMARY],
+            )?;
+            Ok(())
+        })
+        .expect("seed phase with preexisting document");
+
+        let marked =
+            normalize_summary_for_storage(MARKED_PHASE_SUMMARY, &SummaryOrigin::Unmarked, None);
+        let plain = summary_doc_from_plain("New");
+        for (version, operation, extra, expected) in [
+            (
+                0,
+                "phase.update",
+                json!({"label": "Renamed"}),
+                Some(MARKED_PHASE_SUMMARY),
+            ),
+            (
+                1,
+                "phase.update",
+                json!({"summaryOverride": "Note"}),
+                Some(MARKED_PHASE_SUMMARY),
+            ),
+            (
+                2,
+                "phase.aggregate",
+                json!({"summaryOverride": MARKED_PHASE_SUMMARY}),
+                Some(marked.as_str()),
+            ),
+            (
+                3,
+                "phase.update",
+                json!({"summaryOverride": "Note"}),
+                Some(marked.as_str()),
+            ),
+            (
+                4,
+                "phase.update",
+                json!({"summaryOverride": "New"}),
+                Some(plain.as_str()),
+            ),
+            // Undo of the edit resends the saved document to the ordinary writer.
+            (
+                5,
+                "phase.update",
+                json!({"summaryOverride": marked}),
+                Some(marked.as_str()),
+            ),
+            (6, "phase.update", json!({"summaryOverride": ""}), Some("")),
+            (7, "phase.update", json!({"summaryOverride": null}), None),
+        ] {
+            let mut fields = json!({ "phaseId": "phase-summary", "baseVersion": version });
+            fields
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            agent_codex_mutate_impl(&db, mutation("p1", operation, fields)).expect("patch phase");
+            assert_eq!(
+                stored_phase_summary(&db).as_deref(),
+                expected,
+                "version {version}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_delete_undo_recreates_saved_document_legacy_text_and_null() {
+        let marked =
+            normalize_summary_for_storage(MARKED_PHASE_SUMMARY, &SummaryOrigin::Unmarked, None);
+        for (stored, legacy) in [
+            (Some(marked.as_str()), false),
+            (Some("Legacy"), true),
+            (None, false),
+        ] {
+            let db = test_db();
+            // Seed the captured value, including rows from before the new writer.
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO codex_entry_phases (id, entry_id, summary_override)
+                     VALUES ('phase-summary', 'e1', ?1)",
+                    [stored],
+                )?;
+                Ok(())
+            })
+            .expect("seed phase for deletion");
+            let captured = stored_phase_summary(&db);
+            agent_codex_mutate_impl(
+                &db,
+                mutation(
+                    "p1",
+                    "phase.delete",
+                    json!({ "phaseId": "phase-summary", "expectedVersion": 0 }),
+                ),
+            )
+            .expect("delete phase");
+            // The renderer's deletion undo sends the captured value to phase.create.
+            agent_codex_mutate_impl(
+                &db,
+                mutation("p1", "phase.create", json!({
+                    "phaseId": "phase-summary", "entryId": "e1", "summaryOverride": captured, "version": 1,
+                })),
+            )
+            .expect("recreate deleted phase");
+            let restored = stored_phase_summary(&db);
+            if legacy {
+                assert_eq!(restored.as_deref().map(summary_plain).as_deref(), stored);
+            } else {
+                assert_eq!(restored, captured);
+            }
+        }
     }
 
     #[test]
@@ -2096,7 +2261,7 @@ mod tests {
             (
                 "secret".to_string(),
                 Some("hidden".to_string()),
-                Some("summary only".to_string())
+                Some(summary_doc_from_plain("summary only"))
             )
         );
     }
