@@ -19,6 +19,7 @@ import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor, JSONContent } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
 import i18next from "i18next";
+import { toast } from "sonner";
 
 const PROJECT_ID = "project-1";
 const ID_A = "entry-a";
@@ -44,6 +45,7 @@ const h = vi.hoisted(() => ({
   commands: [] as string[],
   /** 読込みを遅らせる（読込み中の画面を作る）。 */
   gate: null as Promise<void> | null,
+  writeReply: null as Promise<void> | null,
 }));
 
 vi.mock("@tiptap/react", async (importOriginal) => {
@@ -266,6 +268,15 @@ function installBridge() {
           (cmd === "snippet_update" ? payload.content : payload.detail) ?? "";
         h.writes.push({ command: cmd, id, content });
         const row = h.rows[id];
+        if (
+          cmd === "event_update" &&
+          row &&
+          payload.baseVersion !== row.version
+        ) {
+          const error = `event '${id}' version conflict: expected ${payload.baseVersion}, found ${row.version}`;
+          await h.writeReply;
+          return { ok: false, error };
+        }
         const version = Number(payload.baseVersion ?? 0) + 1;
         if (row) h.rows[id] = { ...row, content, version };
         return {
@@ -462,6 +473,7 @@ beforeEach(() => {
   h.writes.length = 0;
   h.commands.length = 0;
   h.gate = null;
+  h.writeReply = null;
   publishCurrentProjectId(PROJECT_ID);
   setCurrentWorkspaceIdentity({ path: "/unreadable.gdx", openRevision: 1 });
   useEditorSessionStore.getState().resetForProject();
@@ -676,6 +688,44 @@ describe.each<[string, Kind]>([
     expect(h.writes).toEqual([]);
   }, 40_000);
 });
+
+it("出来事の通常の背景保存を初めて拒否したとき、保存元に見える帯と失敗トーストを重ねない", async () => {
+  const kind = "chronicle_event";
+  const key = { kind: "chronicle-event", id: ID_A } as const;
+  const view = await open(kind, { [ID_A]: readable(kind, TEXT_A) });
+  const outside = {
+    ...h.rows[ID_A]!,
+    content: readable(kind, "外部"),
+    version: 4,
+  };
+  h.rows[ID_A] = outside;
+  let release!: () => void;
+  h.writeReply = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const errors = vi.spyOn(toast, "error");
+  try {
+    await userEvent.click(proseMirror(view));
+    await userEvent.keyboard("Z");
+    await waitFor(
+      () =>
+        expect(h.writes).toMatchObject([{ command: "event_update", id: ID_A }]),
+      { timeout: 8_000 },
+    );
+    expect(view.queryByTestId("external-edit-conflict")).toBeNull();
+    release();
+    const banner = await view.findByTestId("external-edit-conflict");
+    await frames();
+    expectVisible(banner);
+    expect(useEditorSessionStore.getState().isDocumentDirty(key)).toBe(true);
+    expect(proseMirror(view).textContent).toContain("Z");
+    expect(h.rows[ID_A]).toEqual(outside);
+    expect(errors).not.toHaveBeenCalled();
+  } finally {
+    release();
+    errors.mockRestore();
+  }
+}, 40_000);
 
 describe("中央の断片の題名の入力欄（実 Chromium）", () => {
   it("読込み中に開いた題名の入力欄は、失敗で消え、打った題名は保存されない", async () => {
