@@ -1,5 +1,6 @@
 use super::*;
 use crate::{test_support::current_schema_memory, Database};
+use grimodex_core::summary_document::summary_doc_from_plain;
 
 fn setup() -> Database {
     let db = current_schema_memory().expect("current schema");
@@ -150,6 +151,40 @@ fn all_uses_current_unambiguous_rules_and_preserves_other_scopes() {
             "{scope}"
         );
     }
+}
+
+#[test]
+fn summary_document_is_plain_in_identity_excerpt() {
+    let db = setup();
+    let summary = "テストの概要";
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE codex_entries SET summary = ? WHERE id IN ('bound', 'foreign')",
+            [summary_doc_from_plain(summary)],
+        )?;
+        rule(conn, "local", "p", "Test-1", "bound");
+        rule(conn, "foreign-target", "p", "Test-2", "foreign");
+        conn.execute_batch(
+            "INSERT INTO tree_nodes (id, project_id, node_type, archived_at)
+             VALUES ('archived', 'p', 'scene', 'now');
+             INSERT INTO scene_codex_pins (scene_id, entry_id, created_at)
+             VALUES ('archived', 'bound', 'now');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(db
+        .search_fts("p", "Test-1", "codex", 20)
+        .unwrap()
+        .is_empty());
+    let rows = db.search_fts("p", "Test-1", "all", 20).unwrap();
+    assert!(ids(&rows, "scene").is_empty());
+    assert!(db.search_fts("p", "Test-2", "all", 20).unwrap().is_empty());
+    assert_eq!(
+        rows,
+        vec![json!({"sourceType": "codex", "id": "bound", "title": "Kavor", "excerpt": summary})]
+    );
 }
 
 #[test]

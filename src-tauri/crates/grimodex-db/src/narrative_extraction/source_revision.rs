@@ -5,6 +5,7 @@
 //! without adding foreign keys from provenance history into source/domain
 //! tables.  Unknown kinds and malformed keys fail closed.
 
+use grimodex_core::summary_document::summary_plain_opt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::Digest;
@@ -950,7 +951,7 @@ fn resolve_codex_catalog_in_snapshot(
                 "aliases": row.get::<_, Option<String>>(4)?,
                 "excludedAliases": row.get::<_, Option<String>>(5)?,
                 "readings": row.get::<_, Option<String>>(6)?,
-                "summary": row.get::<_, Option<String>>(7)?,
+                "summary": summary_plain_opt(row.get::<_, Option<String>>(7)?.as_deref()),
                 "content": row.get::<_, String>(8)?,
                 "icon": row.get::<_, Option<String>>(9)?,
                 "contextMode": row.get::<_, String>(10)?,
@@ -1001,7 +1002,7 @@ fn resolve_codex_catalog_in_snapshot(
                 "entryId": row.get::<_, String>(1)?,
                 "anchorNodeId": row.get::<_, Option<String>>(2)?,
                 "label": row.get::<_, String>(3)?,
-                "summaryOverride": row.get::<_, Option<String>>(4)?,
+                "summaryOverride": summary_plain_opt(row.get::<_, Option<String>>(4)?.as_deref()),
                 "contentOverride": row.get::<_, Option<String>>(5)?,
                 "contextModeOverride": row.get::<_, Option<String>>(6)?,
                 "version": row.get::<_, i64>(7)?,
@@ -1601,46 +1602,63 @@ mod tests {
         .expect("compare Codex aggregate revisions");
     }
 
-    /// DR-CSX-1: the renderer-facing read returns exactly the token the
-    /// ReadSet check resolves, and only for the named Project's catalog.
+    /// DR-CSX-1: the renderer-facing read and ReadSet check agree for the
+    /// named Project, regardless of which summary format is stored.
     #[test]
-    fn codex_catalog_revision_read_matches_the_read_set_resolver() {
+    fn codex_catalog_revision_is_stable_across_summary_formats() -> anyhow::Result<()> {
         use super::super::{
-            narrative_extraction_resolve_codex_catalog_revision,
-            ResolveCodexCatalogRevisionPayload,
+            narrative_extraction_resolve_codex_catalog_revision, ResolveCodexCatalogRevisionPayload,
         };
+        use grimodex_core::summary_document::summary_doc_from_plain;
+
         let db = test_db();
+        let base = "テストの概要\n次の段落";
+        let phase = "Phase の概要";
         db.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO codex_entries (id, project_id, type, name, content, version)
-                 VALUES ('entry-1', 'p1', 'character', 'Laika', '{}', 1)",
-                [],
+                "INSERT INTO codex_entries (id, project_id, type, name, summary, content, version)
+                 VALUES ('entry-1', 'p1', 'character', 'Laika', ?1, '{}', 1)",
+                [base],
+            )?;
+            conn.execute(
+                "INSERT INTO codex_entry_phases (id, entry_id, summary_override)
+                 VALUES ('phase-1', 'entry-1', ?1)",
+                [phase],
             )?;
             Ok(())
-        })
-        .expect("seed Codex entry");
-        let read = narrative_extraction_resolve_codex_catalog_revision(
-            &db,
-            ResolveCodexCatalogRevisionPayload {
-                project_id: "p1".to_owned(),
-            },
-        )
-        .expect("read Codex catalog revision");
-        assert_eq!(read.source_kind, "codex-catalog");
-        assert_eq!(read.source_key, "project:codex-catalog:p1");
-        let resolved = db
-            .with_conn(|conn| {
-                resolve_source_revision(
-                    conn,
-                    "p1",
-                    "",
-                    "codex-catalog",
-                    "project:codex-catalog:p1",
-                )
-            })
-            .expect("resolve Codex catalog");
-        assert_eq!(read.revision_token, resolved.revision_token);
-        assert!(read.revision_token.starts_with("sha256:"));
+        })?;
+        let read_revision = || -> anyhow::Result<String> {
+            let read = narrative_extraction_resolve_codex_catalog_revision(
+                &db,
+                ResolveCodexCatalogRevisionPayload {
+                    project_id: "p1".to_owned(),
+                },
+            )?;
+            assert_eq!(read.source_kind, "codex-catalog");
+            assert_eq!(read.source_key, "project:codex-catalog:p1");
+            let resolved = db.with_conn(|conn| {
+                resolve_source_revision(conn, "p1", "", &read.source_kind, &read.source_key)
+            })?;
+            assert_eq!(read.revision_token, resolved.revision_token);
+            Ok(read.revision_token)
+        };
+        let plain_digest = read_revision()?;
+        assert_eq!(
+            plain_digest,
+            "sha256:6e68059c63aeb586423595098eb74fd0fed4cd1672b1d19b20d1d10d7752729f"
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE codex_entries SET summary = ?1 WHERE id = 'entry-1'",
+                [summary_doc_from_plain(base)],
+            )?;
+            conn.execute(
+                "UPDATE codex_entry_phases SET summary_override = ?1 WHERE id = 'phase-1'",
+                [summary_doc_from_plain(phase)],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(read_revision()?, plain_digest);
 
         for project_id in ["", " p1", "p1 "] {
             let error = narrative_extraction_resolve_codex_catalog_revision(
@@ -1652,6 +1670,7 @@ mod tests {
             .expect_err("a non-exact Project id must be rejected");
             assert!(error.to_string().contains("NEX_SOURCE_KEY_INVALID"));
         }
+        Ok(())
     }
 
     #[test]
