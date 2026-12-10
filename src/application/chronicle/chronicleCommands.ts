@@ -25,6 +25,8 @@ export interface ChronicleWriteOptions {
   preexistingDraft?: boolean;
   /** 出来事の更新だけ。順番待ちの中で版を決め、その版の完全一致で書く（reject は書かない）。 */
   resolveBaseVersion?: () => Promise<number>;
+  /** 出来事の更新が実際に使う版。保存失敗の照合に使う。 */
+  onBaseVersion?: (version: number) => void;
 }
 
 export interface ChroniclePatchOptions extends ChronicleWriteOptions {
@@ -143,6 +145,7 @@ export async function patchChronicleItem(
       ...(options?.resolveBaseVersion
         ? { resolveBaseVersion: options.resolveBaseVersion }
         : {}),
+      ...(options?.onBaseVersion && { onBaseVersion: options.onBaseVersion }),
     };
     return Object.keys(writeOptions).length > 0
       ? ports.event.update(input, writeOptions)
