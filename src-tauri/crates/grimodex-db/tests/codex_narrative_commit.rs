@@ -3,6 +3,7 @@ mod codex_fts;
 #[path = "../test-support/adapter.rs"]
 mod test_support;
 
+use grimodex_core::summary_document::summary_plain;
 use grimodex_db::narrative_extraction::{
     self, AppendDecisionPayload, AppendRevisionPayload, ApplyCommitPayload, CommitApplicationRef,
     CommitOperation, CreateRunPayload, CreateTaskSeed, EntityBindingSeed, GetCommitStatusPayload,
@@ -2718,6 +2719,123 @@ fn entry_aliases(db: &Database, entry_id: &str) -> String {
         )?)
     })
     .expect("read aliases")
+}
+
+fn apply_summary_patch_case(
+    stored_summary: Option<&str>,
+    summary_patch: Option<Value>,
+) -> (Database, anyhow::Result<Value>) {
+    let db = migrated_db();
+    seed_existing_entry(&db, "entry-summary", 3);
+    db.execute(
+        "UPDATE codex_entries SET summary = ? WHERE id = 'entry-summary'",
+        &[json!(stored_summary)],
+        "run",
+    )
+    .expect("seed stored summary");
+
+    let mut patch = alias_patch_op("entry-summary", "ent:summary", 3, &["旧", "新"]);
+    if let Some(summary_patch) = summary_patch {
+        patch["summary"] = summary_patch;
+    } else {
+        patch.as_object_mut().unwrap().remove("summary");
+    }
+    let items = [("codex.entry.patch", patch)];
+    let pairs = seed_approved_proposals(&db, "run-summary", "set-summary", &items);
+    let result = prepare_then_apply(
+        &db,
+        build_prepare(
+            "req-summary",
+            "dg-summary",
+            "set-summary",
+            "run-summary",
+            ops_from_pairs(&pairs, &items),
+            vec![existing_binding("ent:summary", "entry-summary")],
+        ),
+    );
+    (db, result)
+}
+
+fn stored_patch_summary(db: &Database) -> Option<String> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT summary FROM codex_entries WHERE id = 'entry-summary'",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .expect("read stored summary")
+}
+
+fn assert_alias_patch_preserves_null(summary_patch: Option<Value>) {
+    let (db, applied) = apply_summary_patch_case(None, summary_patch);
+    assert_eq!(applied.expect("apply alias patch")["status"], "applied");
+    assert_eq!(entry_aliases(&db, "entry-summary"), "[\"旧\",\"新\"]");
+    assert_eq!(
+        count_rows(
+            &db,
+            "SELECT version FROM codex_entries WHERE id = 'entry-summary'"
+        ),
+        4
+    );
+    assert_eq!(stored_patch_summary(&db), None);
+}
+
+#[test]
+fn nex_patch_nullable_summary_leave_preserves_null() {
+    assert_alias_patch_preserves_null(Some(json!({ "kind": "leave" })));
+}
+
+#[test]
+fn nex_patch_nullable_summary_omission_preserves_null() {
+    assert_alias_patch_preserves_null(None);
+}
+
+fn assert_patch_writes_summary(stored_summary: Option<&str>, kind: &str) {
+    let (db, applied) = apply_summary_patch_case(
+        stored_summary,
+        Some(json!({ "kind": kind, "value": "短い概要" })),
+    );
+    assert_eq!(applied.expect("apply summary patch")["status"], "applied");
+    assert_eq!(summary_plain(&stored_patch_summary(&db).unwrap()), "短い概要");
+}
+
+#[test]
+fn nex_patch_nullable_summary_fill_if_empty_fills_null() {
+    assert_patch_writes_summary(None, "fill-if-empty");
+}
+
+#[test]
+fn nex_patch_nullable_summary_set_fills_null() {
+    assert_patch_writes_summary(None, "set");
+}
+
+#[test]
+fn nex_patch_nullable_summary_set_accepts_blank_document() {
+    let blank = grimodex_core::summary_document::summary_doc_from_plain(" \t");
+    assert_patch_writes_summary(Some(&blank), "set");
+}
+
+#[test]
+fn nex_patch_nullable_summary_preserves_nonempty_marked_document() {
+    let marked = r#"{ "type":"doc", "content":[{"type":"paragraph","content":[{"type":"text","text":"既存","marks":[{"type":"authorship","attrs":{"source":"human"}}]}]}] }"#;
+    let (db, applied) = apply_summary_patch_case(
+        Some(marked),
+        Some(json!({ "kind": "fill-if-empty", "value": "別の概要" })),
+    );
+    assert_eq!(applied.expect("apply alias patch")["status"], "applied");
+    assert_eq!(stored_patch_summary(&db).as_deref(), Some(marked));
+
+    let (db, rejected) = apply_summary_patch_case(
+        Some(marked),
+        Some(json!({ "kind": "set", "value": "別の概要" })),
+    );
+    let err = rejected.expect_err("set must refuse a nonempty summary");
+    assert!(
+        format!("{err:#}").contains("NEX_CODEX_PATCH_SUMMARY_OVERWRITE"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(stored_patch_summary(&db).as_deref(), Some(marked));
 }
 
 /// 同じ Entry に別名を足す patch が 2 件ある commit は、1 件目が版を上げた後に
