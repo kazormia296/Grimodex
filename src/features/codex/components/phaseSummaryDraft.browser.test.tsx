@@ -1,4 +1,5 @@
 import { act, cleanup, render, waitFor } from "@testing-library/react";
+import clipboardUserEvent from "@testing-library/user-event";
 import { getTableColumns } from "drizzle-orm";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
@@ -319,6 +320,56 @@ it("実 Chromium の詳細欄で既存の色と属性を保ち、版付き IPC �
   await act(() => richField().fill("  "));
   await expect.poll(() => db.row().version).toBe(4);
   expect(summaryPlain(db.write.mock.calls[3]![0].summaryOverride)).toBe("  ");
+});
+
+it("詳細欄に貼った平文の空行を、両隣の出典と一緒に保存する", async () => {
+  const db = stubBridge({ ...phase, summaryOverride: marked("old") });
+  await loadScene();
+  const view = open();
+  await expect.poll(() => decoratedText(view.container)).toEqual(["短文"]);
+  expect(db.write).not.toHaveBeenCalled();
+
+  await richField().click();
+  await act(() => userEvent.keyboard("{Home}{ArrowRight}"));
+  await act(() => clipboardUserEvent.paste("X\n\nY"));
+
+  await expect.poll(() => db.row().version, { timeout: 5000 }).toBe(2);
+  const raw = db.row().summaryOverride!;
+  expect(db.write).toHaveBeenCalledExactlyOnceWith({
+    phaseId: phase.id,
+    baseVersion: 1,
+    summaryOverride: raw,
+  });
+  expect(summaryPlain(raw)).toBe("短X\n\nY文");
+  const mark = {
+    type: "authorship",
+    attrs: expect.objectContaining({ ...attrs, model: "old" }),
+  };
+  const paragraphs = JSON.parse(raw).content;
+  expect(paragraphs).toHaveLength(3);
+  expect(paragraphs[0].content).toEqual([
+    { type: "text", text: "短", marks: [mark] },
+    { type: "text", text: "X" },
+  ]);
+  expect(paragraphs[1]).toEqual({ type: "paragraph" });
+  expect(paragraphs[2].content).toEqual([
+    { type: "text", text: "Y" },
+    { type: "text", text: "文", marks: [mark] },
+  ]);
+
+  view.unmount();
+  await load();
+  const reopen = open();
+  await expect
+    .poll(() =>
+      Array.from(
+        richField().element().querySelectorAll("p"),
+        (p) => p.textContent,
+      ),
+    )
+    .toEqual(["短X", "", "Y文"]);
+  expect(decoratedText(reopen.container)).toEqual(["短", "文"]);
+  expect(db.write).toHaveBeenCalledOnce();
 });
 
 it.each([
