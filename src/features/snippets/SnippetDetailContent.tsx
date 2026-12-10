@@ -216,10 +216,14 @@ export function SnippetDetailContent({
     [snippet.id],
   );
   const openDocumentRef = useRef<DetailDraftSource | null>(null);
+  const keepReadSubscriptionsRef = useRef(new Set<() => void>());
   useLayoutEffect(() => {
     openDocumentRef.current = documentKey;
+    const subscriptions = keepReadSubscriptionsRef.current;
     return () => {
       openDocumentRef.current = null;
+      subscriptions.forEach((stop) => stop());
+      subscriptions.clear();
     };
   }, [documentKey]);
   const documentStateKey = externalDocumentStateKey(documentKey);
@@ -989,13 +993,29 @@ export function SnippetDetailContent({
       }
     };
     assertCurrentTarget();
-    const latest = await getSnippet(authority.projectId, snippet.id).catch(
-      (error: unknown) => {
-        assertCurrentTarget();
-        throw error;
-      },
-    );
+    // 応答前に中央が読まずに下りても、この押下での保持は無効にする。
+    let centerClaimAppeared = false;
+    const stopWatching = isBodyBlockedNow()
+      ? undefined
+      : subscribeCenterBodyClaims(() => {
+          if (isCenterBodyClaimed("snippet", snippet.id))
+            centerClaimAppeared = true;
+        });
+    const subscriptions = keepReadSubscriptionsRef.current;
+    if (stopWatching) subscriptions.add(stopWatching);
+    let latest: Awaited<ReturnType<typeof getSnippet>>;
+    try {
+      latest = await getSnippet(authority.projectId, snippet.id);
+    } catch (error) {
+      assertCurrentTarget();
+      throw error;
+    } finally {
+      if (stopWatching && subscriptions.delete(stopWatching)) stopWatching();
+    }
     assertCurrentTarget();
+    if (centerClaimAppeared) {
+      throw new AlreadyNotifiedSaveError("Snippet keep body claim changed");
+    }
     if (!latest) {
       throw new Error(`Snippet '${snippet.id}' no longer exists`);
     }
@@ -1049,6 +1069,7 @@ export function SnippetDetailContent({
     draftBase,
     editor,
     flushAutoSave,
+    isBodyBlockedNow,
     readComposition,
     resumeAutoSave,
     scheduleAutoSave,

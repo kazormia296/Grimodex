@@ -77,6 +77,7 @@ import { publishCurrentProjectId } from "@/application/project/currentProjectAut
 import { setCurrentWorkspaceIdentity } from "@/runtime/workspaceIdentity";
 import { discardAllAutoSaves } from "@/hooks/useAutoSave";
 import { claimCenterBody } from "@/features/editor/centerBodyClaims";
+import { registerStandaloneKeepMine } from "@/features/editor/standaloneKeepMine";
 import { useExternalWriteStore } from "@/features/concurrency/externalWriteStore";
 import { _resetTimelapseBodyWriteTailsForTests } from "@/features/timelapse/bodyWriteMode";
 import {
@@ -449,6 +450,113 @@ describe("断片本文の autosave と editor focus（実 Chromium）", () => {
     expect(isDirty()).toBe(false);
     expect(notify).not.toHaveBeenCalled();
   }, 30_000);
+
+  it.each(["応答まで残る", "読まずに解除", "別の断片・種類"])(
+    "断片の保持中の中央登録：%s",
+    async (registration) => {
+      installBridge();
+      const { editor, pm, view } = await mountDetail();
+      const external = {
+        content: "<p>外の本文</p>",
+        title: "外の題",
+        version: 1,
+      };
+      h.row = { ...h.row, ...external };
+      editor.commands.focus("end");
+      await nextFrame();
+      expect(document.activeElement).toBe(pm);
+      await userEvent.keyboard("AB");
+      const content = editor.getHTML();
+      expect(content).toContain("startAB");
+      const keep = await view.findByTestId(
+        "external-edit-keep",
+        {},
+        { timeout: 8_000 },
+      );
+      const banner = view.getByTestId("external-edit-conflict");
+      expect(h.saves).toHaveLength(1);
+      expect(h.saves[0]).toMatchObject({ baseVersion: 0, content });
+
+      const notify = vi.spyOn(toast, "error");
+      const delegate = vi.fn(async () => {});
+      const unregister = registerStandaloneKeepMine(KEY, delegate);
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => (release = resolve));
+      const read = vi.fn(() => pending);
+      h.nextSnippetRead = read;
+      const claims: ReturnType<typeof claimCenterBody>[] = [];
+      const other = registration === "別の断片・種類";
+      try {
+        await act(async () => userEvent.click(keep));
+        await waitFor(() => expect(read).toHaveBeenCalledOnce());
+        expect(keep).toBeDisabled();
+
+        await act(async () => {
+          if (other) {
+            claims.push(claimCenterBody("snippet", "other-snippet"));
+            claims.push(claimCenterBody("codex", SNIPPET_ID));
+          } else {
+            claims.push(claimCenterBody("snippet", SNIPPET_ID));
+          }
+        });
+        expect(editor.isEditable).toBe(other);
+        if (registration === "読まずに解除") {
+          await act(async () => claims[0]!.release());
+          expect(editor.isEditable).toBe(true);
+        }
+        await act(async () => release());
+        await waitFor(() =>
+          expect(
+            view.queryByTestId("external-edit-keep")?.hasAttribute("disabled"),
+          ).not.toBe(true),
+        );
+
+        if (!other) {
+          expect(h.saves).toHaveLength(1);
+          expect(delegate).not.toHaveBeenCalled();
+          expect(notify).not.toHaveBeenCalled();
+          expect(view.getByTestId("external-edit-conflict")).toBe(banner);
+          expect(keep).toBeEnabled();
+          expect(editor.getHTML()).toBe(content);
+          expect(isDirty()).toBe(true);
+          expect(h.row).toMatchObject(external);
+          if (registration === "応答まで残る") return;
+
+          // 押し直しは止めた応答の版ではなく、その後に進んだ版を使う。
+          external.version = 2;
+          h.row = { ...h.row, ...external };
+          await act(async () => userEvent.click(keep));
+        }
+        await waitFor(() =>
+          expect(
+            view.queryByTestId("external-edit-conflict"),
+          ).not.toBeInTheDocument(),
+        );
+        expect(h.saves).toHaveLength(2);
+        expect(h.saves[1]).toMatchObject({
+          baseVersion: external.version,
+          title: undefined,
+          content,
+        });
+        expect(h.row).toMatchObject({
+          ...external,
+          content,
+          version: external.version + 1,
+        });
+        expect(isDirty()).toBe(false);
+        expect(delegate).not.toHaveBeenCalled();
+        expect(notify).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => {
+          claims.forEach((claim) => claim.release());
+          release();
+        });
+        unregister();
+        notify.mockRestore();
+      }
+    },
+    30_000,
+  );
 });
 
 describe("中央のタブが持つ断片の詳細欄（実 Chromium）", () => {
