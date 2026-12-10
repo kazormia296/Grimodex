@@ -6,7 +6,13 @@
  * 偽物：native の IPC（版の一致だけを見る）と、一覧側の報告 2 つ。
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { userEvent } from "vitest/browser";
 import type { Editor as TiptapEditor } from "@tiptap/core";
 import { getTableColumns } from "drizzle-orm";
@@ -29,6 +35,8 @@ const h = vi.hoisted(() => ({
   failText: false,
   /** 設定すると要約とメモの保存の応答を待たせる。 */
   holdText: null as null | Promise<void>,
+  /** 次の項目の全列読取りだけを待たせる。 */
+  holdEntryReadOnce: null as null | (() => Promise<void>),
   /** 次の Phase の行の読込み 1 回だけを待たせる（行は要求の時点のもの）。 */
   holdPhaseReadOnce: null as null | Promise<void>,
   /** 設定すると、項目の読込みはこの古い行を返す。 */
@@ -144,6 +152,9 @@ function installBridge() {
           for (const [key, column] of columns) {
             row[column.name] = key in source ? source[key] : null;
           }
+          const once = h.holdEntryReadOnce;
+          h.holdEntryReadOnce = null;
+          if (once) await once();
           return { ok: true, value: { rows: [row] } };
         }
         const phaseColumns = Object.entries(getTableColumns(codexEntryPhases));
@@ -297,6 +308,7 @@ async function setup(width: number, options: { phase?: boolean } = {}) {
   h.failPhaseRead = false;
   h.failText = false;
   h.holdText = null;
+  h.holdEntryReadOnce = null;
   h.holdPhaseRead = null;
   h.holdPhaseReadOnce = null;
   h.oldRead = null;
@@ -1890,6 +1902,128 @@ describe("読み直しと版の組", () => {
         screen: reading().value,
         db: String(h.row!.readings).includes(`${typed}い`),
       }).toEqual({ screen: `${typed}い`, db: true });
+    },
+    T,
+  );
+});
+
+describe("保持中の追跡読み", () => {
+  const conflictFor = (id: string) => ({
+    documentKey: { kind: "codex", id, phaseId: null } as const,
+    sceneId: id,
+    domain: "codex" as const,
+    opType: "entry.update",
+    entityId: id,
+  });
+
+  async function setupPendingKeep(outsideName = "外の項目") {
+    useSettingsStore.setState({ projectLanguage: "ja" });
+    const s = await setup(NARROW);
+    await s.detailReady("start.");
+    await userEvent.click(s.view.getByTestId("codex-hero-reading-manage"));
+    const row = useCodexStore.getState().selectedEntry!;
+    act(() => useExternalWriteStore.getState().pushConflict(conflictFor(s.id)));
+    h.row = {
+      ...h.row,
+      name: outsideName,
+      readings: JSON.stringify({ [outsideName]: ["そとのよみ"] }),
+      version: 1,
+    };
+    let release!: () => void;
+    const read = new Promise<void>((resolve) => (release = resolve));
+    const started = new Promise<void>((resolve) => {
+      h.holdEntryReadOnce = () => {
+        resolve();
+        return read;
+      };
+    });
+    const keep = () =>
+      s.view.getByTestId("external-edit-keep") as HTMLButtonElement;
+    await userEvent.click(keep());
+    await started;
+    expect(keep().disabled).toBe(true);
+    return { ...s, row, keep, reply: () => act(async () => release()) };
+  }
+
+  it.each(["入力中", "変換中", "未入力", "表記が残る入力中"])(
+    "%sの欄と帯は、入力が失われる時だけ残す",
+    async (mode) => {
+      const sameSurface = mode === "表記が残る入力中";
+      const s = await setupPendingKeep(sameSurface ? "N" : undefined);
+      const toastError = vi.spyOn(toast, "error");
+      await userEvent.click(s.view.getByTestId("reading-0-add-button"));
+      const reading = s.view.getByTestId("reading-0-input") as HTMLInputElement;
+      await waitFor(() => expect(document.activeElement).toBe(reading));
+      const composing = mode === "変換中";
+      const typed = mode === "入力中" || sameSurface;
+      if (composing) fireEvent.compositionStart(reading);
+      if (typed) await userEvent.type(reading, "tesuto");
+      await s.reply();
+
+      if (mode === "入力中" || composing) {
+        expect(s.view.queryByTestId("reading-0-input")).toBe(reading);
+        expect(reading.value).toBe(typed ? "tesuto" : "");
+        expect(s.keep().disabled).toBe(false);
+        expect(useCodexStore.getState().selectedEntry).toBe(s.row);
+        expect(h.saves).toEqual([]);
+        if (composing) fireEvent.compositionEnd(reading);
+        await userEvent.keyboard("{Escape}");
+        expect(s.view.queryByTestId("reading-0-input")).toBeNull();
+        await userEvent.click(s.keep());
+      }
+
+      await waitFor(() =>
+        expect(s.view.queryByTestId("external-edit-conflict")).toBeNull(),
+      );
+      expect(
+        (s.view.getByTestId("codex-detail-name") as HTMLInputElement).value,
+      ).toBe(sameSurface ? "N" : "外の項目");
+      expect(s.view.getByTestId("codex-detail-content").textContent).toContain(
+        "そとのよみ",
+      );
+      if (sameSurface) {
+        expect(s.view.queryByTestId("reading-0-input")).toBe(reading);
+        expect(reading.value).toBe("tesuto");
+      }
+      expect(h.saves).toEqual([]);
+      expect(toastError).not.toHaveBeenCalled();
+    },
+    T,
+  );
+
+  it.each(["別の項目へ移る", "元の項目を開き直す"])(
+    "%s場合、遅い保持の応答で行や帯が変わらない",
+    async (destination) => {
+      const s = await setupPendingKeep();
+      const toastError = vi.spyOn(toast, "error");
+      const other = { ...s.row, id: "other-entry", name: "別の項目" };
+      const name = () =>
+        s.view.getByTestId("codex-detail-name") as HTMLInputElement;
+      // 帯が通常の一覧クリックを止めていても、画面の所有者は交代し得る。
+      act(() => {
+        useCodexStore.setState({
+          entries: [s.row, other],
+          selectedEntry: other,
+        });
+        useExternalWriteStore.getState().pushConflict(conflictFor(other.id));
+      });
+      expect(name().value).toBe(other.name);
+      const selected = destination === "別の項目へ移る" ? other : s.row;
+      if (selected === s.row) {
+        act(() => useCodexStore.setState({ selectedEntry: s.row }));
+        expect(name().value).toBe(s.row.name);
+      }
+      const banner = s.view.getByTestId("external-edit-conflict");
+      const conflicts = useExternalWriteStore.getState().conflicts;
+      await s.reply();
+      const state = useCodexStore.getState();
+      expect(state.entries).toEqual([s.row, other]);
+      expect(state.selectedEntry).toBe(selected);
+      expect(name().value).toBe(selected.name);
+      expect(s.view.getByTestId("external-edit-conflict")).toBe(banner);
+      expect(useExternalWriteStore.getState().conflicts).toBe(conflicts);
+      expect(h.saves).toEqual([]);
+      expect(toastError).not.toHaveBeenCalled();
     },
     T,
   );

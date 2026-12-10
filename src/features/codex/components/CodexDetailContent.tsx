@@ -119,6 +119,9 @@ function isDetailCompositionTarget(target: Element) {
   );
 }
 
+const isTrackingReadingTarget = (target: Element) =>
+  target.matches("[data-reading-surface] input");
+
 type VersionedWriter = (baseVersion: number) => Promise<VersionedSaveOutcome>;
 
 function getTabs() {
@@ -269,6 +272,10 @@ export function CodexDetailContent({
   const readComposition = useCompositionActivity(
     detailRef,
     isDetailCompositionTarget,
+  );
+  const readTrackingComposition = useCompositionActivity(
+    detailRef,
+    isTrackingReadingTarget,
   );
   // tab を移して外れた DetailsTab の、保存が走行中の分も待つ。
   const phaseBodyFlushesRef = useRef(new Set<() => Promise<void>>());
@@ -1070,9 +1077,56 @@ export function CodexDetailContent({
   });
 
   const handleKeepMine = useCallback(async () => {
-    const latest = await getCodexEntry(getCurrentProjectId(), entry.id);
+    const root = detailRef.current;
+    const projectId = getCurrentProjectId();
+    const workspace = captureWorkspaceWriteScope(projectId);
+    const assertCurrent = () => {
+      const selected = useCodexStore.getState().selectedEntry;
+      if (
+        !root?.isConnected ||
+        detailRef.current !== root ||
+        selected?.id !== entry.id ||
+        selected.projectId !== entry.projectId ||
+        getCurrentProjectId() !== projectId ||
+        !workspace.isCurrent()
+      ) {
+        throw new AlreadyNotifiedSaveError(
+          `codex keep target changed: ${entry.id}`,
+        );
+      }
+    };
+    assertCurrent();
+    const initialReadingDraft = readingDraftRef.current;
+    let latest: Awaited<ReturnType<typeof getCodexEntry>>;
+    try {
+      latest = await getCodexEntry(projectId, entry.id);
+    } finally {
+      assertCurrent();
+    }
     if (!latest) {
       throw new Error(`Codex entry '${entry.id}' no longer exists`);
+    }
+    const typedName = nameDraftRef.current?.value;
+    const typing =
+      typedName !== undefined && typedName !== savedNameRef.current;
+    const readingDraft = readingDraftRef.current;
+    const pendingAliases = pendingStructuralPatchRef.current.aliases;
+    if (
+      readingDraft &&
+      readingDraft !== initialReadingDraft &&
+      root?.contains(readingDraft.input) &&
+      isTrackingReadingTarget(readingDraft.input) &&
+      readingDraft.isReplacedBy(
+        pendingAliases === undefined
+          ? latest
+          : { ...latest, aliases: pendingAliases },
+        typing ? typedName : latest.name,
+      ) &&
+      (readTrackingComposition().isComposing || readChangedReadingDraft())
+    ) {
+      throw new AlreadyNotifiedSaveError(
+        `codex keep would discard a reading: ${entry.id}`,
+      );
     }
     loadedVersionRef.current = latest.version;
     // 打った（戻した下書きの）欄で土台と違うものだけが手元の変更。ほかの本文の欄は
@@ -1124,9 +1178,6 @@ export function CodexDetailContent({
       pendingStructuralPatchRef.current = unsent;
       setReadings(merged);
     }
-    const typedName = nameDraftRef.current?.value;
-    const typing =
-      typedName !== undefined && typedName !== savedNameRef.current;
     showStructural(latest, typing ? { ...unsent, name: typedName } : unsent);
 
     const pendingStructuralPatch = {
@@ -1194,8 +1245,11 @@ export function CodexDetailContent({
     draftBase,
     persistTextPatch,
     entry.id,
+    entry.projectId,
     markDirty,
     persistStructuralPatch,
+    readChangedReadingDraft,
+    readTrackingComposition,
     scheduleContentSave,
     scheduleNotesSave,
     scheduleSummarySave,
