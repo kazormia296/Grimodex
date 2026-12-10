@@ -710,12 +710,11 @@ export function SnippetDetailContent({
           !replayingAtStart &&
           !useGlobalHistoryStore.getState().isReplaying
         ) {
-          useExternalWriteStore.getState().pushConflict({
-            documentKey,
-            sceneId: snippetId,
-            ...conflict,
-          });
-          return true;
+          const entry = { documentKey, sceneId: snippetId, ...conflict };
+          useExternalWriteStore.getState().pushConflict(entry);
+          // 既存の帯が残るだけの再拒否と、非表示のスロットではトーストを残す。
+          return useExternalWriteStore.getState().conflicts.includes(entry) &&
+            detailRef.current?.closest('[inert], [aria-hidden="true"]') === null;
         }
         return false;
       };

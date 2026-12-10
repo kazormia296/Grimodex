@@ -92,18 +92,22 @@ function delayWriteRejection() {
 }
 
 function openDetail() {
-  const detail = (current: Snippet) => (
-    <SnippetDetailContent
-      snippet={current}
-      onSave={useSnippetStore.getState().update}
-      onDelete={vi.fn()}
-    />
+  const detail = (current: Snippet, inactive = false) => (
+    <div inert={inactive} aria-hidden={inactive}>
+      <SnippetDetailContent
+        snippet={current}
+        onSave={useSnippetStore.getState().update}
+        onDelete={vi.fn()}
+      />
+    </div>
   );
   const view = render(detail(snippet));
   const title = view.getByTestId("snippet-detail-title");
   return {
     ...view,
     title,
+    setInactive: (inactive: boolean) =>
+      view.rerender(detail(snippet, inactive)),
     switchSnippet: () => view.rerender(detail({ ...snippet, id: "other" })),
     editTitle: (value = draftTitle) =>
       fireEvent.change(title, { target: { value } }),
@@ -189,6 +193,50 @@ describe("断片の詳細欄の保存競合", () => {
 
     expect(outcome.persisted).toBe(false);
     expect(useExternalWriteStore.getState().conflicts).toEqual([]);
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(conflictToast());
+  });
+
+  it("通知の重複: 保存中にスロットが非表示ならトーストを出し、戻ると帯と下書きが残る", async () => {
+    const reply = delayWriteRejection();
+    const detail = openDetail();
+    detail.editTitle();
+    await runDebounce();
+    expect(write).toHaveBeenCalledOnce();
+
+    detail.setInactive(true);
+    await act(async () => reply());
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(conflictToast());
+
+    detail.setInactive(false);
+    expect(detail.getByTestId(banner)).toBeInTheDocument();
+    expect(detail.title).toHaveValue(draftTitle);
+    await runDebounce();
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("通知の重複: 「保持」が再び版違いならトーストを1回出し、帯と下書きを残す", async () => {
+    const detail = openDetail();
+    detail.editTitle();
+    await runDebounce();
+    expect(detail.getByTestId(banner)).toBeInTheDocument();
+    expect(toast.error).not.toHaveBeenCalled();
+
+    write.mockImplementationOnce(async ({ snippetId, baseVersion }) => {
+      row = { ...row, version: 8 };
+      return rejectedWrite(
+        versionMismatch(snippetId, baseVersion, row.version),
+      );
+    });
+    await act(async () => {
+      fireEvent.click(detail.getByTestId("external-edit-keep"));
+    });
+
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(write).toHaveBeenLastCalledWith(
+      expect.objectContaining({ baseVersion: 7, title: draftTitle }),
+    );
+    expect(detail.getByTestId(banner)).toBeInTheDocument();
+    expect(detail.title).toHaveValue(draftTitle);
     expect(toast.error).toHaveBeenCalledExactlyOnceWith(conflictToast());
   });
 
